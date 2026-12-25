@@ -122,27 +122,38 @@ fi
 
 kill $SERVER_PID 2>/dev/null || true
 wait $SERVER_PID 2>/dev/null || true
-"$BINARY" --model "$MODEL" --serve --port "$PORT" --host 127.0.0.1 --prefix-cache-entries 2 --no-batched-decode --prefix-cache-disk off --log-level info ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --host 127.0.0.1 --prefix-cache-entries 2 --no-batched-decode --metrics --prefix-cache-disk off --log-level info ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
 SERVER_PID=$!
 srv_wait_health "$BASE" 90 1 || { echo -e "${RED}FAIL${NC} [6] server did not become healthy"; tail -30 "$LOGFILE"; exit 1; }
 c6=$(python3 - "$BASE" <<'PY'
-import json, sys, threading, time, urllib.request
+import json, re, sys, threading, time, urllib.request
 def turn(messages, n):
     body = json.dumps({'messages': messages, 'max_tokens': n, 'temperature': 0, 'ignore_eos': True}).encode()
     request = urllib.request.Request(sys.argv[1] + '/v1/chat/completions', body, {'Content-Type': 'application/json'})
     reply = json.load(urllib.request.urlopen(request, timeout=600))
     messages += [{'role': 'assistant', 'content': reply['choices'][0]['message'].get('content') or ''}, {'role': 'user', 'content': 'And the next one?'}]
-    return reply['usage']['prompt_tokens_details']['cached_tokens']
+    return reply['usage']
 def chat(topic):
     return [{'role': 'user', 'content': ' '.join(f'{topic} item {i} costs {i * 7 % 97} coins.' for i in range(40))}]
-a, b, c = chat('apple'), chat('birch'), chat('copper')
+def seen(gauge):  # False when C has ended first
+    while answering.is_alive():
+        text = urllib.request.urlopen(sys.argv[1] + '/metrics', timeout=60).read().decode()
+        if float(re.search(rf'^vllm:num_requests_{gauge} (\S+)', text, re.M)[1]) >= 1: return True
+        time.sleep(0.02)
+    return False
+a, b, c, answers = chat('apple'), chat('birch'), chat('copper'), {}
 turn(a, 4); turn(a, 4); turn(b, 4)
-answering = threading.Thread(target=turn, args=(c, 400)); answering.start()
-time.sleep(1)
-print(turn(a, 4))
-answering.join()
+answering = threading.Thread(target=lambda: answers.update(c=turn(c, 400)))
+waiting = threading.Thread(target=lambda: answers.update(a=turn(a, 4)))
+answering.start(); running = seen('running')
+waiting.start(); waited = running and seen('waiting')
+answering.join(); waiting.join()
+whole = answers.get('c', {}).get('completion_tokens') == 400
+print(answers['a']['prompt_tokens_details']['cached_tokens'] if waited and whole and 'a' in answers else -1)
 PY
 )
-if [ "$c6" -gt 300 ]; then echo -e "${GREEN}PASS${NC} [6] a waiting turn keeps its entry (cached_tokens=$c6)"; else echo -e "${RED}FAIL${NC} [6] C's save evicted the entry A's waiting turn goes on from (cached_tokens=$c6)"; grep 'evicted LRU' "$LOGFILE"; FAIL=1; fi
+if [ "$c6" = "-1" ]; then echo -e "${RED}FAIL${NC} [6] nothing tested: A's turn did not wait, or an answer failed"; tail -20 "$LOGFILE"; FAIL=1
+elif [ "$c6" -gt 300 ]; then echo -e "${GREEN}PASS${NC} [6] a waiting turn keeps its entry (cached_tokens=$c6)"
+else echo -e "${RED}FAIL${NC} [6] C's save evicted the entry A's waiting turn goes on from (cached_tokens=$c6)"; grep 'evicted LRU' "$LOGFILE"; FAIL=1; fi
 
 [ "$FAIL" = "0" ] && echo -e "${GREEN}ALL PASS${NC} test_prefix_cache_workloads" || { tail -40 "$LOGFILE"; exit 1; }

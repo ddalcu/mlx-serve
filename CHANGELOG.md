@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A conversation whose next message is already waiting keeps its saved prompt**: when the prompt cache is full it evicts entries that no waiting request goes on from first, so that message does not read its whole prompt again.
+- **A conversation whose next message is already waiting keeps its saved prompt** (text requests): when the prompt cache is full it evicts entries that none of the next 8 waiting requests goes on from first, so that message does not read its whole prompt again.
 
 - **A long chat keeps its cache when you attach an image or video on Qwen vision and MiniCPM-V models**: the server could re-read almost the whole conversation when an earlier answer was spelled in unusual tokens (#2065).
 

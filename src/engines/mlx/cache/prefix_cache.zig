@@ -2321,12 +2321,23 @@ pub const HotPrefixCache = struct {
     }
 
     /// Marks the entry the text prompt at `place` in line restores from, if it goes on from most of it (`arcReuse`): a
-    /// chat template's first tokens match every entry. An eviction takes marked entries last.
+    /// chat template's first tokens match every entry. An eviction takes marked entries last. A plugin state
+    /// already on SSD is not marked: it comes back from there, and another one's write would be cancelled to keep it.
     pub fn awaitEntry(self: *HotPrefixCache, binding: ?ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, hybrid: bool, place: u32) void {
-        const request: ?ModuleRequest = if (binding) |b| .{ .binding = b, .media_rows = null, .cuts = b.cuts() } else null;
-        const m = self.findBestRestorableMatchWithModule(ids, has_tools, &.{}, quant_config, hybrid, null, request) orelse return;
-        const e = &self.entries.items[m.idx];
-        if (e.awaited == 0 and arcReuse(m.shared, e.tokens.len)) e.awaited = place;
+        var request: ?ModuleRequest = if (binding) |b| .{ .binding = b, .media_rows = null, .cuts = b.cuts() } else null;
+        while (self.findBestRestorableMatchWithModule(ids, has_tools, &.{}, quant_config, hybrid, null, request)) |m| {
+            const e = &self.entries.items[m.idx];
+            if (e.awaited == 0 and arcReuse(m.shared, e.tokens.len) and !self.onDisk(e)) e.awaited = place;
+            // The plugin may refuse the cut: the entry that restores whole is needed then.
+            if (m.cut == 0) return;
+            request.?.cuts = false;
+        }
+    }
+
+    fn onDisk(self: *const HotPrefixCache, e: *const Entry) bool {
+        const id = (e.module orelse return false).disk_id orelse return false;
+        const d = if (self.disk) |*dd| dd else return false;
+        return (d.moduleState(id) orelse return false) == .committed;
     }
 
     pub const KvExportMatch = struct { entry: *const Entry, n: usize, checkpoints: []const SSMCheckpoint };
@@ -3178,6 +3189,7 @@ pub const HotPrefixCache = struct {
         while (true) {
             var lens: [MODULE_RUNGS_KEPT + 2]usize = undefined;
             var idxs: [MODULE_RUNGS_KEPT + 2]usize = undefined;
+            var awaited: [MODULE_RUNGS_KEPT + 2]bool = undefined;
             var n: usize = 0;
             for (self.entries.items, 0..) |*e, j| {
                 const m = e.module orelse continue;
@@ -3186,10 +3198,11 @@ pub const HotPrefixCache = struct {
                 if (n == lens.len) break;
                 lens[n] = e.tokens.len;
                 idxs[n] = j;
+                awaited[n] = e.awaited > 0;
                 n += 1;
             }
             if (n <= MODULE_RUNGS_KEPT) return;
-            const victim = ladderVictim(lens[0..n]) orelse return;
+            const victim = ladderVictim(lens[0..n], awaited[0..n]) orelse ladderVictim(lens[0..n], &.{}) orelse return;
             self.evictAt(idxs[victim], "module ladder thinned");
         }
     }
@@ -3197,8 +3210,8 @@ pub const HotPrefixCache = struct {
     /// Which rung to drop from a ladder over capacity, by index into `lens` (any order). The
     /// lowest rung (the shared system prompt) and the newest (the previous tip, where recaps and
     /// regenerates fork) stay; of the rest, the one closest to the rung below it goes, so the
-    /// survivors spread out.
-    pub fn ladderVictim(lens: []const usize) ?usize {
+    /// survivors spread out. A rung set in `awaited` (empty = none) stays too.
+    pub fn ladderVictim(lens: []const usize, awaited: []const bool) ?usize {
         if (lens.len < 3) return null;
         var lo: usize = 0;
         var hi: usize = 0;
@@ -3209,7 +3222,7 @@ pub const HotPrefixCache = struct {
         var best: ?usize = null;
         var best_gap: usize = std.math.maxInt(usize);
         for (lens, 0..) |l, k| {
-            if (k == lo or k == hi) continue;
+            if (k == lo or k == hi or (awaited.len > 0 and awaited[k])) continue;
             var below: usize = 0;
             for (lens) |o| if (o < l and o > below) {
                 below = o;
@@ -5389,7 +5402,8 @@ pub const HotPrefixCache = struct {
             // Accounting bytes are what the entry was billed; live bytes are what the allocator got back.
             const live_before = system.memoryNow().active;
             const acct_before = self.residentBytes();
-            if (!self.evictForAdmission(if (protect_restored) self.last_restored_used else null)) break;
+            const protect = if (protect_restored) self.last_restored_used else null;
+            if (!(if (report.shared_stop) self.evictAwaited(protect) else self.evictForAdmission(protect))) break;
             const freed_live: u64 = live_before -| system.memoryNow().active;
             report.entries += 1;
             report.bytes += freed_live;
@@ -5399,8 +5413,8 @@ pub const HotPrefixCache = struct {
             if (acct_delta >= SHARED_RATIO_MIN_BYTES and
                 freed_live * SHARED_RETURN_DIVISOR < acct_delta)
             {
+                // The awaited entries come after this one, and may hold what the request needs.
                 report.shared_stop = true;
-                break;
             }
         }
         report.admitted = fits(ctx);
@@ -5410,7 +5424,7 @@ pub const HotPrefixCache = struct {
                 report.bytes / (1024 * 1024),
                 report.accounted_bytes / (1024 * 1024),
                 seq_tokens,
-                if (report.shared_stop) " — stopped: the next entry is shared with a live request" else "",
+                if (report.shared_stop and !report.admitted) " — stopped: the next entry is shared with a live request" else "",
             });
         }
         return report;
@@ -5426,8 +5440,14 @@ pub const HotPrefixCache = struct {
             return true;
         };
         const idx = self.lruIndexWithFilter(protect, null, true, false, null) orelse
-            self.lruIndexWithFilter(protect, null, false, false, null) orelse self.lastAwaited(protect) orelse return false;
+            self.lruIndexWithFilter(protect, null, false, false, null) orelse return self.evictAwaited(protect);
         self.evictAtWithCancellation(idx, "admitting a long prefill", .memory_pressure);
+        return true;
+    }
+
+    fn evictAwaited(self: *HotPrefixCache, protect: ?u64) bool {
+        const idx = self.lastAwaited(protect) orelse return false;
+        self.evictAtWithCancellation(idx, "admitting a long prefill, a waiting request goes on from it", .memory_pressure);
         return true;
     }
 
@@ -5514,7 +5534,7 @@ pub const HotPrefixCache = struct {
             }
             var count: usize = if (incoming_key != null and incoming_key.? == e.cache_key) 1 else 0;
             for (self.entries.items) |*o| {
-                if (o.checked_out_by != null or o.cache_key != e.cache_key) continue;
+                if (o.checked_out_by != null or o.awaited > 0 or o.cache_key != e.cache_key) continue;
                 if (skip_exporting and self.entryExportOwed(o)) continue;
                 if (protect) |p| {
                     if (o.last_used == p) continue;
@@ -10612,6 +10632,40 @@ test "evictLruToAdmit: oldest first, never the entry THIS request restored, and 
     try testing.expect(rest.shared_stop);
 }
 
+test "evictLruToAdmit: past an entry a finished request still shares, the awaited ones are tried before a refusal" {
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    var toks: [2][4097]u32 = undefined;
+    for (&toks, 0..) |*ids, c| for (ids, 0..) |*t, i| {
+        t.* = @intCast(1_000_000 * c + i + 1);
+    };
+    for (&toks) |*ids| {
+        var cache = try KVCache.init(testing.allocator, 8);
+        defer cache.deinit();
+        try testFillCache(&cache, s, 8, 4096);
+        for (cache.entries) |*e| for ([_]mlx.mlx_array{ e.keys, e.values }) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_eval(x);
+        };
+        _ = try hc.commit(&cache, ids[0..4096], false);
+    }
+    // The newer entry is shared; a waiting request goes on from the older one.
+    var live = try KVCache.init(testing.allocator, 8);
+    defer live.deinit();
+    var off: usize = 0;
+    _ = try hc.lookupAndRestore(&live, &off, null, s, toks[1][0..4096], false, &.{}, null, null);
+    hc.awaitEntry(null, &toks[0], false, kv_quant.KVQuantConfig.dense, false, 1);
+    const Need = struct {
+        fn fits(ctx: ?*anyopaque) bool {
+            return system.memoryNow().active <= @as(*const u64, @ptrCast(@alignCast(ctx.?))).*;
+        }
+    };
+    var limit: u64 = system.memoryNow().active - hc.entries.items[0].kv_bytes / 2;
+    const report = hc.evictLruToAdmit(8192, &limit, Need.fits, false);
+    try testing.expect(report.admitted and report.shared_stop);
+    try testing.expectEqual(@as(usize, 2), report.entries);
+}
+
 test "a trivial share of a whole session is a LIEN, and the admission pass gets the entry back" {
     // Live shape: a cold 786k prompt shared eleven tokens with the one resident 524k entry, the
     // restore shared the whole 11.5 GB into the slot, and the admission pass could not touch it.
@@ -13249,6 +13303,13 @@ test "HotPrefixCache: eviction picks the LRU of the key holding the most entries
     cache.entries.items[1].checked_out_by = 7;
     try testing.expectEqual(@as(?usize, 2), cache.lruIndexExcluding(null, key_b, null));
     cache.entries.items[1].checked_out_by = null;
+    // Awaited entries make their key no larger.
+    for (cache.entries.items, [_]u64{ key_a, key_a, key_a, key_b }, [_]u32{ 0, 1, 2, 0 }) |*e, k, place| {
+        e.cache_key = k;
+        e.awaited = place;
+    }
+    try testing.expectEqual(@as(?usize, 3), cache.lruIndexExcluding(null, key_b, null));
+    cache.clearAwaited();
     // One workload = plain LRU: C goes first.
     for (cache.entries.items) |*e| e.cache_key = 0;
     try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, 0, null));
@@ -14308,11 +14369,82 @@ test "HotPrefixCache module: replacement count byte invalidation and deinit free
 }
 
 test "HotPrefixCache module: ladderVictim keeps the lowest and newest rungs and drops the most crowded" {
-    try testing.expect(HotPrefixCache.ladderVictim(&.{ 100, 900 }) == null);
+    try testing.expect(HotPrefixCache.ladderVictim(&.{ 100, 900 }, &.{}) == null);
     // 500 sits 100 above 400; 400 sits 300 above 100: 500 is the most crowded.
-    try testing.expectEqual(@as(?usize, 2), HotPrefixCache.ladderVictim(&.{ 100, 400, 500, 900 }));
+    try testing.expectEqual(@as(?usize, 2), HotPrefixCache.ladderVictim(&.{ 100, 400, 500, 900 }, &.{}));
     // Order-free: the same ladder shuffled picks the same length.
-    try testing.expectEqual(@as(?usize, 0), HotPrefixCache.ladderVictim(&.{ 500, 900, 100, 400 }));
+    try testing.expectEqual(@as(?usize, 0), HotPrefixCache.ladderVictim(&.{ 500, 900, 100, 400 }, &.{}));
+    try testing.expectEqual(@as(?usize, 1), HotPrefixCache.ladderVictim(&.{ 100, 400, 500, 900 }, &.{ false, false, true, false }));
+    try testing.expect(HotPrefixCache.ladderVictim(&.{ 100, 400, 500, 900 }, &.{ false, true, true, false }) == null);
+}
+
+test "HotPrefixCache module: a waiting fork keeps its rung in the ladder, and a full ladder is thinned all the same" {
+    for ([_]bool{ false, true }) |all| {
+        var fake: ModuleFake = .{};
+        var bound: plugin_driver.Bound = undefined;
+        var xfm: transformer_mod.Transformer = undefined;
+        const binding = fake.bind(&bound, &xfm);
+        var cache = HotPrefixCache.initWithMem(testing.allocator, 8, 0);
+        defer cache.deinit();
+        const ids = [_]u32{ 1, 2, 3, 4, 5 };
+        var snaps: [ids.len]ModuleFake.Snap = undefined;
+        for (&snaps, 1..) |*snap, n| {
+            snap.* = .{ .owner = &fake, .ids = ids[0..n], .key = @intCast(n * (n + 1) / 2) };
+            if (n == ids.len) {
+                cache.awaitEntry(binding, &.{ 1, 2, 9 }, false, .dense, false, 1);
+                if (all) cache.awaitEntry(binding, &.{ 1, 2, 3, 9 }, false, .dense, false, 2);
+            }
+            _ = try snap.put(&cache, binding, &.{});
+        }
+        try testing.expectEqual(@as(usize, HotPrefixCache.MODULE_RUNGS_KEPT + 1), cache.entryCount());
+        try testing.expectEqual(@as(usize, if (all) 1 else 2), cache.peekModuleTokens(binding, &.{ 1, 2, 9 }, false, .dense));
+    }
+}
+
+test "HotPrefixCache module: a cut the plugin may refuse holds back the entry that restores whole too" {
+    var fake: ModuleFake = .{ .text_key = 7 };
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.initWithMem(testing.allocator, 8, 0);
+    defer cache.deinit();
+    var ids: [2000]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    var whole: ModuleFake.Snap = .{ .owner = &fake, .ids = ids[0..1000], .key = 7 };
+    var longer: ModuleFake.Snap = .{ .owner = &fake, .ids = &ids, .key = 7 };
+    _ = try whole.put(&cache, binding, &.{});
+    _ = try longer.put(&cache, binding, &.{});
+    var fork = ids;
+    @memset(fork[1800..], 9999);
+    cache.awaitEntry(binding, &fork, false, .dense, false, 1);
+    for (cache.entries.items) |*e| try testing.expectEqual(@as(u32, 1), e.awaited);
+}
+
+test "HotPrefixCache module: an awaited entry the SSD tier has leaves before a write in flight is cancelled" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const ids = [_][513]u32{ ModuleDiskTest.ids(100), ModuleDiskTest.ids(1000) };
+    var snaps = [_]ModuleFake.Snap{ ModuleDiskTest.snap(&fake, ids[0][0..512]), ModuleDiskTest.snap(&fake, ids[1][0..512]) };
+    var hc = try ModuleDiskTest.init(&tmp, 8);
+    defer hc.deinit();
+    _ = try snaps[0].put(&hc, binding, &.{});
+    hc.awaitEntry(binding, &ids[0], false, .dense, false, 1);
+    try testing.expectEqual(@as(u32, 1), hc.entries.items[0].awaited);
+    try ModuleDiskTest.finish(&hc, cpu);
+    hc.module_quiet_ms = 60_000;
+    _ = try snaps[1].put(&hc, binding, &.{});
+    hc.clearAwaited();
+    hc.awaitEntry(binding, &ids[0], false, .dense, false, 1);
+    hc.setBudget(snaps[1].bytes);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(ids[1][0], hc.entries.items[0].tokens[0]);
+    try testing.expect(hc.entryExportOwed(&hc.entries.items[0]));
 }
 
 test "HotPrefixCache module: a long conversation keeps a thinned ladder and every tip survives rung eviction" {

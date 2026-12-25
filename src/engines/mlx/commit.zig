@@ -199,7 +199,10 @@ pub fn commitModuleBoundary(slot: *Slot, prompt: []const u32, id: u32, binding: 
     return if (st == .ok) .{ .seq = st.ok.seq, .entry_id = st.ok.entry_id, .disk_id = st.ok.disk_id } else .{};
 }
 
-/// Marks the entries of `slot`'s cache that the other requests in line go on from, before `slot` makes room there. A
+/// The requests looked at: the next to run. All of a long line would compare gigabytes of tokens under `queue_mu`.
+const AWAITED_MAX = 8;
+
+/// Marks the entries of `slot`'s cache that the next requests in line go on from, before `slot` makes room there. A
 /// mark stands until the next look. Images are not looked at: their entries are not matched by token alone.
 pub fn noteAwaited(sch: *Scheduler, slot: *const Slot) void {
     const hc = slot.prefix_cache orelse return;
@@ -212,6 +215,7 @@ pub fn noteAwaited(sch: *Scheduler, slot: *const Slot) void {
         if (s.media.len > 0 or s.vision_embeddings != null) continue;
         const binding = prefix_cache_mod.ModuleBinding.forVariant(s.model.transformer orelse continue, s.cache_variant);
         if (binding == null and s.cache_variant != 0) continue;
+        if (place == AWAITED_MAX) return;
         place += 1;
         hc.awaitEntry(binding, s.full_prompt, s.has_tools, s.cache.config, s.ssm_entries != null, place);
     };
@@ -833,7 +837,7 @@ test "commitPromptBoundary: a saved prompt that a request in line goes on from l
     const a = testing.allocator;
     var prompts = [_][4]u32{ .{ 1, 2, 3, 4 }, .{ 5, 6, 7, 8 }, .{ 9, 10, 11, 12 } };
     var turns = [_][6]u32{ .{ 1, 2, 3, 4, 20, 21 }, .{ 5, 6, 7, 8, 20, 21 } };
-    const Case = enum { none, first, both, skips, cancelled, prefilling };
+    const Case = enum { none, first, both, skips, cancelled, prefilling, far };
     for (std.enums.values(Case)) |case| {
         var fake: DecodeEndFake = .{ .allocator = a };
         var bound: plugin_driver.Bound = .{ .table = &DecodeEndFake.table, .model = &fake };
@@ -875,6 +879,8 @@ test "commitPromptBoundary: a saved prompt that a request in line goes on from l
                     sch.n_prefilling = 1;
                 },
                 else => {
+                    slots[4].full_prompt = if (case == .far) &prompts[2] else &turns[1];
+                    if (case == .far) for (0..AWAITED_MAX) |_| try sch.pending.append(a, &slots[4]);
                     slots[3].skip_prefix_cache = case == .skips;
                     slots[3].cancelled = .init(case == .cancelled);
                     try sch.pending.append(a, &slots[3]);
