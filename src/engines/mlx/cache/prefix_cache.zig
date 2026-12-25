@@ -5272,11 +5272,26 @@ pub const HotPrefixCache = struct {
         return self.entries.items[self.admissionVictim(null) orelse return null].touched_ms;
     }
 
-    /// Drops the entry `nextLeaves` named for another model's work. A running SSD write goes on: only this model's own
-    /// prompts give one up (`evictForAdmission`).
+    /// Drops the entry `nextLeaves` named for another model's work.
     pub fn evictNext(self: *HotPrefixCache) bool {
-        self.evictAtWithCancellation(self.admissionVictim(null) orelse return false, "making room", .memory_pressure);
+        self.evictAt(self.admissionVictim(null) orelse return false, "making room");
         return true;
+    }
+
+    /// Only this model's own prompts give up an SSD write that is owed (`evictForAdmission`): the state would be lost.
+    pub fn markOwed(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| if (self.entryExportOwed(e)) {
+            e.in_use = true;
+        };
+    }
+
+    /// What `markOwed` keeps, and what left RAM's entries but is held until it is written.
+    pub fn owedBytes(self: *const HotPrefixCache) u64 {
+        var bytes = self.residentBytes() -| self.current_kv_bytes;
+        for (self.entries.items) |*e| if (self.entryExportOwed(e)) {
+            bytes +|= e.kv_bytes;
+        };
+        return bytes;
     }
 
     pub fn markInUse(self: *HotPrefixCache, entry_id: u64) void {
@@ -5335,17 +5350,20 @@ pub const HotPrefixCache = struct {
         return h;
     }
 
-    /// Appends the resident entries for publication. `model` keeps equal prompts of two models apart.
-    pub fn appendDigests(self: *const HotPrefixCache, allocator: std.mem.Allocator, out: *std.ArrayList(EntryDigest), model: u64) !void {
+    /// Snapshot the resident entries for publication. Caller owns the slice.
+    pub fn digestsAlloc(self: *const HotPrefixCache, allocator: std.mem.Allocator) ![]EntryDigest {
+        var out = std.ArrayList(EntryDigest).empty;
+        errdefer out.deinit(allocator);
         for (self.entries.items) |*e| {
             if (e.checked_out_by != null) continue;
             const fp = prefixFingerprint(e.tokens) orelse continue;
             try out.append(allocator, .{
-                .fingerprint = fp ^ model,
+                .fingerprint = fp,
                 .len = @intCast(@min(e.tokens.len, std.math.maxInt(u32))),
                 .kv_bytes = e.kv_bytes,
             });
         }
+        return out.toOwnedSlice(allocator);
     }
 
     /// The connection thread's half of the rule: residency minus the largest entry this prompt
@@ -11835,15 +11853,15 @@ test "EntryDigest: the published snapshot answers the reclaimable question witho
     _ = try hc.commit(&cache, &tokens_a, false);
     const resident = hc.residentBytes();
 
-    var digests: std.ArrayList(HotPrefixCache.EntryDigest) = .empty;
-    defer digests.deinit(A);
-    try hc.appendDigests(A, &digests, 0);
-    try testing.expectEqual(@as(usize, 1), digests.items.len);
-    try testing.expectEqual(resident, digests.items[0].kv_bytes);
+    // Publish, then replace: the superseded slice is the caller's to free.
+    var d1 = try hc.digestsAlloc(A);
+    try testing.expectEqual(@as(usize, 1), d1.len);
+    try testing.expectEqual(resident, d1[0].kv_bytes);
     _ = try hc.commit(&cache, &tokens_b, false);
-    digests.clearRetainingCapacity();
-    try hc.appendDigests(A, &digests, 0);
-    const d1 = digests.items;
+    const d2 = try hc.digestsAlloc(A);
+    A.free(d1);
+    d1 = d2;
+    defer A.free(d1);
     try testing.expectEqual(@as(usize, 2), d1.len);
 
     const fp_a = HotPrefixCache.prefixFingerprint(&tokens_a).?;
@@ -12879,10 +12897,9 @@ test "restore by move: a checked-out entry is invisible to a second slot, to evi
     try testing.expectEqual(@as(?usize, 42), hc.entries.items[0].checked_out_by);
 
     // (d) nothing to reclaim, no digest to publish.
-    var digests: std.ArrayList(HotPrefixCache.EntryDigest) = .empty;
-    defer digests.deinit(testing.allocator);
-    try hc.appendDigests(testing.allocator, &digests, 0);
-    try testing.expectEqual(@as(usize, 0), digests.items.len);
+    const digests = try hc.digestsAlloc(testing.allocator);
+    defer testing.allocator.free(digests);
+    try testing.expectEqual(@as(usize, 0), digests.len);
     try testing.expectEqual(@as(u64, 0), hc.reclaimableBytes());
     try testing.expectEqual(@as(u64, 0), hc.reclaimableBytesFor(&prompt));
     // The bill still counts it: the bytes really are resident, in the slot.
@@ -16295,7 +16312,7 @@ test "module eviction under byte budget and count cap prefers non-exporting entr
     try testing.expect(hc.disk.?.entryWholeOnDisk(id_c));
 }
 
-test "another model's work takes old prompts and leaves a running SSD write; the model's own prompt takes that too" {
+test "another model's work leaves what the SSD still owes, and neither its plan nor the guard counts it; the model's own prompt takes it" {
     const budget = @import("budget.zig");
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -16314,13 +16331,18 @@ test "another model's work takes old prompts and leaves a running SSD write; the
     for (&snaps) |*snap| _ = try snap.put(hc, binding, &.{});
     hc.evictAt(1, "test: park exporting entry");
     try testing.expect(hc.finishing_disk != null);
-    _ = budget.yieldCaches(&t.sch, 1, null, false);
-    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
-    try testing.expect(hc.finishing_disk != null);
-    const own = try t.request(0, &.{1});
-    defer own.deinit();
-    _ = budget.yieldCaches(&t.sch, 1, own, false);
-    try testing.expect(hc.finishing_disk == null);
+    try testing.expect(hc.entryExportOwed(&hc.entries.items[0]));
+    budget.publishHotCacheResidency(&t.sch);
+    try testing.expectEqual(0, t.model[0].cache_leaves.load(.monotonic));
+    for ([_]u64{ hc.residentBytes(), 0 }, &t.cfg) |bytes, *cfg| try testing.expectEqual(bytes, budget.hotCacheRoomFor(&t.sch, cfg, &.{1}).reclaimable);
+    for ([_]usize{ 1, 0 }, [_]usize{ 1, 0 }) |m, left| {
+        const asks = try t.request(m, &.{1});
+        defer asks.deinit();
+        _ = budget.yieldCaches(&t.sch, 1, asks, true);
+        try testing.expectEqual(left, hc.entries.items.len);
+        try testing.expectEqual(left, @intFromBool(hc.finishing_disk != null));
+        for (hc.entries.items) |*e| try testing.expect(hc.entryExportOwed(e));
+    }
 }
 
 test "budget shrink and byte-budget commit keep parked exports when persisted entries cover the room" {

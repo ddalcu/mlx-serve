@@ -688,7 +688,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                         return error.PrefillHeldForMemory;
                     }
                     // Other work may have taken the prompts the guard counted on: idle models go, as it would have had them.
-                    while (!fits and scheduler_mod.loads.unloadIdle(sch, slot.model.id)) fits = probe.makeRoom(sch, slot, &evicted_live_bytes);
+                    while (!fits and try scheduler_mod.loads.unloadIdle(sch, slot.model.id)) fits = probe.makeRoom(sch, slot, &evicted_live_bytes);
                 }
                 if (!fits) {
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
@@ -1269,11 +1269,17 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
         try testing.expectEqual(c.fits, admit.admitPrompt(&t.cfg[0], "a", &ids, 16, .dense, false, 0, &bill));
         const slot = try t.request(0, &ids);
         defer slot.deinit();
-        if (c.b == null) for (t.model[1].prefix_cache.?.entries.items) |*e| {
-            e.checked_out_by = 1;
-        };
         // Past the memory check a cancelled request ends before its first forward.
         slot.cancelled.store(true, .release);
+        defer t.sch.cleanup_queue.deinit(testing.allocator);
+        if (c.b == null) {
+            for (t.model[1].prefix_cache.?.entries.items) |*e| e.checked_out_by = 1;
+            // Its last request is over, but the loop has not freed the slot, which points into its cache.
+            try t.sch.cleanup_queue.append(testing.allocator, try t.request(1, &.{1}));
+            try testing.expectError(error.PrefillHeldForMemory, runPrefill(&t.sch, slot));
+            try testing.expect(t.model[1].state == .ready);
+            _ = scheduler_mod.loop.drainSideQueues(&t.sch);
+        }
         try testing.expectError(if (c.fits) error.Cancelled else error.PrefillDoesNotFit, runPrefill(&t.sch, slot));
         if (c.b) |b| try t.expectHeld(1, b) else try testing.expect(t.model[1].state == .unloaded);
         try t.expectHeld(0, c.a);

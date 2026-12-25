@@ -25,10 +25,19 @@ const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
 const warm_requests = @import("../warm_requests.zig");
 
+/// A finished request of `entry` still waits for the loop's drain, which touches the model's cache.
+fn slotQueued(sch: *Scheduler, entry: *const LoadedModel) bool {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    for (sch.cleanup_queue.items) |s| if (s.model == entry) return true;
+    return false;
+}
+
 /// Free `victims` (each marked `.evicting`, nobody holding it) on this thread.
 fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     const deadline_ms = cache_budget.unloadPersistDeadline(sch.io);
     for (victims) |victim| {
+        while (slotQueued(sch, victim)) _ = scheduler_mod.loop.drainSideQueues(sch);
         const victim_bytes = victim.bytes_resident; // unloadResident zeroes it
         log.info("[registry] evicting model id={s} ({d:.2} GB resident)\n", .{
             victim.id,
@@ -67,7 +76,7 @@ fn makeRoomBeside(sch: *Scheduler, keep_id: []const u8, room: u64, need: u64) vo
     sch.registry.mutex.unlock(sch.io);
     // Counted, not read again: the pages of an unload reach the OS late.
     var free = room;
-    for (victims[0..n]) |v| free +|= v.bytes_resident +| v.cache_leaves.load(.monotonic);
+    for (victims[0..n]) |v| free +|= v.bytes_resident +| if (v.prefix_cache) |hc| hc.residentBytes() else 0;
     defer _ = cache_budget.yieldForLoad(sch, need -| free);
     if (n == 0) return;
     log.info("[registry] {s} needs ~{d:.1} GB beside {d:.1} GB of free RAM: unloading {d} idle model(s)\n", .{
@@ -104,14 +113,22 @@ fn makeRoomInCap(sch: *Scheduler, entry: *LoadedModel) bool {
 }
 
 /// Unloads the least recently used model nobody holds, but `keep_id`; false when there is none. Inference thread only.
-pub fn unloadIdle(sch: *Scheduler, keep_id: []const u8) bool {
+/// A prefill cannot drain, so it is held for the loop's next drain while the model has a finished request to free.
+pub fn unloadIdle(sch: *Scheduler, keep_id: []const u8) error{PrefillHeldForMemory}!bool {
     const reg = sch.registry;
     reg.refreshKeepResident();
     reg.mutex.lockUncancelable(sch.io);
-    const victim = reg.pickLruEvictable(keep_id, false);
-    if (victim) |v| reg.markEvictingLocked(v);
+    const picked = reg.pickLruEvictable(keep_id, false);
+    if (picked) |v| reg.markEvictingLocked(v);
     reg.mutex.unlock(sch.io);
-    unloadEntry(sch, victim orelse return false);
+    const victim = picked orelse return false;
+    if (slotQueued(sch, victim)) {
+        reg.mutex.lockUncancelable(sch.io);
+        defer reg.mutex.unlock(sch.io);
+        reg.unmarkEvictingLocked(victim);
+        return error.PrefillHeldForMemory;
+    }
+    unloadEntry(sch, victim);
     sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
     return true;
 }
@@ -388,22 +405,21 @@ test "a load admitted on prompts that give back less than their bills unloads id
         reg.current_resident_bytes = 16 * MIB;
         try t.save(1, 1000, 32, 20_000);
         try t.save(1, 2000, 32, 10_000);
-        const kv = &t.model[1].prefix_cache.?.entries.items[0].snapshot.entries[0];
-        var held: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
-        defer for (held) |x| {
-            _ = mlx.mlx_array_free(x);
-        };
         if (c.outside) {
             const other = try reg.registerStub("other", "other", 0);
             other.state = .ready;
             other.bytes_resident = 64 * MIB;
             try t.save(0, 3000, 40, 0);
             t.model[0].prefix_cache.?.entries.items[0].checked_out_by = 1; // goes with its model only
-        } else for (&held, [_]mlx.mlx_array{ kv.keys, kv.values }) |*to, from| try mlx.check(mlx.mlx_array_set(to, from));
+        } else try t.share(1);
         const new = try beginTestLoad(&t, c.short, 0);
         if (c.outside) reg.max_resident_mem -= 40 * MIB; // less than the plan saw
+        // A request that ended while the load was under way: the loop has not freed its slot.
+        defer t.sch.cleanup_queue.deinit(testing.allocator);
+        if (c.idle) try t.sch.cleanup_queue.append(testing.allocator, try t.request(0, &.{1}));
         try testing.expectEqual(c.idle, makeRoomInCap(&t.sch, new));
         try testing.expectEqual(c.idle, t.model[0].state == .unloaded);
+        try testing.expectEqual(0, t.sch.cleanup_queue.items.len);
         try t.expectHeld(1, &.{});
     }
 }

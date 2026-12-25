@@ -73,19 +73,10 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const needed: u64 = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, chunk, warm);
     // Published number, never the pointer: `hot_prefix_cache` is inference-thread state, freed
     // on every model switch. Stale by at most one entry, which is all a hint has to be.
-    var evictable: u64 = 0;
-    var reclaimable: u64 = 0;
     // Prompt-aware when the caller has the ids: an entry this prompt could not restore from is
     // genuinely evictable, another model's too. Still a published snapshot, never the cache pointer.
-    if (http_server.launch().global_scheduler) |sch| if (prompt_tokens) |toks| {
-        const room = scheduler_mod.hotCacheRoomFor(sch, config, toks);
-        evictable = room.resident;
-        reclaimable = room.reclaimable;
-    } else {
-        evictable = sch.resident_hot_cache_bytes.load(.monotonic);
-        reclaimable = sch.reclaimable_hot_cache_bytes.load(.monotonic);
-    };
-    return .{ .needed = needed, .available = available, .evictable = evictable, .reclaimable = reclaimable, .chunk = chunk };
+    const room = scheduler_mod.hotCacheRoomFor(http_server.launch().global_scheduler, config, prompt_tokens);
+    return .{ .needed = needed, .available = available, .evictable = room.resident, .reclaimable = room.reclaimable, .chunk = chunk };
 }
 
 /// Bytes of the resident hot cache this prompt pins: residency less what an eviction can prove

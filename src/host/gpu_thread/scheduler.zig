@@ -136,6 +136,8 @@ pub const HotCacheDigest = struct {
     fingerprint: u64,
     len: u32,
     kv_bytes: u64,
+    /// Not an entry when set: all bytes this model still has to write to the SSD, which no other model's work can take.
+    owed_to: u64 = 0,
 };
 
 /// One per server. Created by the engine (`mlx.start`), which spawns the GPU thread that drains these queues.
