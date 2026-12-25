@@ -36,6 +36,7 @@ comptime {
     touch(kit.bases.blocks, 1);
     touch(kit.bases.run, 2);
     touch(kit.bases.kda_hybrid, 1);
+    touch(kit.bases.tp, 1);
     touch(kit.bill, 1);
     touch(kit.outside_model, 2);
     touch(kit.testing.kernel_contract, 1);
