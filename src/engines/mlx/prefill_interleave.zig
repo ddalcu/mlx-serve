@@ -83,12 +83,13 @@ fn groupRoundSlot(slot: *const Slot) bool {
 }
 
 /// The first request of a burst was admitted alone, so it armed speculation and ticks
-/// serial beside the group; once company is steady it yields. Ticks between another prompt's chunks count for a
-/// tensor group's drafter only.
+/// serial beside the group; once company is steady it yields. A tensor group's drafter runs one request a round and
+/// resumes by itself once alone: it yields on its first tick in company, also between another prompt's chunks.
 pub fn specYieldTick(active: []const *Slot, tick: enum { main, interleaved }) void {
     for (active) |s| {
         const gen = if (s.legacy_gen) |*g| g else continue;
-        if (tick == .interleaved and !plugin_driver.tensorDrafts(gen.xfm)) continue;
+        const on_ranks = plugin_driver.tensorDrafts(gen.xfm);
+        if (tick == .interleaved and !on_ranks) continue;
         const mode = slotSpecMode(s, gen);
         // An exact-solo model batches no decode (`dspark_group.exactSolo`): its DSpark slots keep drafting beside company.
         if (mode == .dspark) if (s.model.transformer) |t| if (dspark_group.exactSolo(t)) {
@@ -118,7 +119,7 @@ pub fn specYieldTick(active: []const *Slot, tick: enum { main, interleaved }) vo
             continue;
         }
         s.company_ticks = companyStreak(s.company_ticks, company.others > 0);
-        if (s.company_ticks >= COMPANY_YIELD_TICKS) gen.yieldSpecToCompany(@tagName(mode));
+        if (s.company_ticks >= if (on_ranks) 1 else COMPANY_YIELD_TICKS) gen.yieldSpecToCompany(@tagName(mode));
     }
 }
 

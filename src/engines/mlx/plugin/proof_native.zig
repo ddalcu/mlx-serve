@@ -1065,9 +1065,9 @@ test "plugin native drafter: a tensor pair's sampled rounds end at rank zero's c
     try p.end(next);
 }
 
-// Bar: a request drafts alone, joins the batched decode on its second tick beside another, in the main loop and between
-// another prompt's chunks, and drafts again once alone; both streams stay the direct decode's across the switches. A
-// drafter on one device keeps its rounds between chunks.
+// Bar: a request drafts alone, joins the batched decode on its first tick beside another, in the main loop and between
+// another prompt's chunks, and drafts again once alone; one that starts beside another drafts no round before it joins.
+// Both streams stay the direct decode's across the switches. A drafter on one device keeps its rounds between chunks.
 test "plugin native drafter: a tensor pair's drafter yields to batched decode and comes back" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
     defer saved.restore();
@@ -1089,15 +1089,13 @@ test "plugin native drafter: a tensor pair's drafter yields to batched decode an
         x.plugin.?.dist_peer = &p.peer;
         const steps = p.count(.step);
         const batched = p.count(.batched);
-        try p.tick(kind);
-        try testing.expectEqual(steps + 2, p.count(.step));
-        for (0..4) |_| try p.tick(kind);
-        try testing.expectEqual(steps + 2, p.count(.step));
-        try testing.expectEqual(batched + 4, p.count(.batched));
+        for (0..5) |_| try p.tick(kind);
+        try testing.expectEqual(steps, p.count(.step));
+        try testing.expectEqual(batched + 5, p.count(.batched));
         try Pair.expectTokens(&want, second);
         try p.end(second);
         for (0..3) |_| try p.tick(kind);
-        try testing.expectEqual(steps + 5, p.count(.step));
+        try testing.expectEqual(steps + 3, p.count(.step));
         try Pair.expectTokens(&want, first);
         try p.end(first);
     }
