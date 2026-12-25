@@ -566,7 +566,7 @@ const EagerInput = struct {
                 return true;
             }
         }
-        // 已发片段无法撤回，不能补成空调用或让客户端执行修复前的参数。
+        // Sent fragments cannot be taken back: never close the block on arguments the parser did not confirm.
         try sendAnthropicEvent(conn, "error",
             \\{"type":"error","error":{"type":"api_error","message":"Streamed tool input could not be confirmed. Retry without eager input streaming."}}
         );
@@ -591,7 +591,7 @@ const EagerInput = struct {
     fn feed(self: *@This(), a: std.mem.Allocator, conn: *Conn, index: u32, tools: []const std.json.Value, buf: []const u8) !void {
         if (buf.len < self.next) return;
         self.next = buf.len + 128;
-        // 留出跨 token 的结束标签和 CRLF，分片不能切断 UTF-8。
+        // Hold back a closing tag split across tokens and its CRLF, and never cut a UTF-8 character.
         var end = buf.len - 16;
         while (end > 0 and buf[end] & 0xc0 == 0x80) end -= 1;
         if (self.name != null) {
@@ -608,7 +608,7 @@ const EagerInput = struct {
             return;
         }
 
-        // 只探测首个规范调用的有限前缀，长正文和其他方言沿用整包解析。
+        // Only a bounded prefix of a leading canonical call is probed; all else keeps the whole-buffer parse.
         const text = std.mem.trimStart(u8, buf[0..end], " \r\n\t");
         if (buf.len > 4096 or !std.mem.startsWith(u8, text, "<tool_call>") or
             std.mem.indexOf(u8, text, "</function>") != null or std.mem.indexOf(u8, text, "</tool_call>") != null)
@@ -623,7 +623,7 @@ const EagerInput = struct {
         const key_start = pos + param.len;
         const gt = std.mem.indexOfScalarPos(u8, fn_tag, key_start, '>') orelse return;
         if (fn_tag.len - gt < 96 or std.mem.indexOf(u8, buf[end - fn_tag.len + gt ..], "</parameter>") != null) return;
-        // 临时补齐标签，让现有解析器处理前面的参数；尾字符保护原文末尾的换行。
+        // Close the tags so the one parser reads the arguments so far; the `x` keeps a final newline in the value.
         const probe = try std.mem.concat(a, u8, &.{ fn_tag, "x</parameter></function>" });
         defer a.free(probe);
         const call = @import("../chat/tools/hermes.zig").parseHermesToolCall(a, probe) orelse return;

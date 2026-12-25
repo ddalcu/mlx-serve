@@ -1,5 +1,5 @@
 #!/bin/bash
-# 在本地 Qwen 服务上验证参数分片、块顺序和默认行为，不执行工具。
+# Argument fragments, block order and the default behaviour against a local Qwen server. No tool is executed.
 set -eu
 source "$(dirname "$0")/lib/server.sh"
 model="${1:?Qwen model directory}"
@@ -62,7 +62,7 @@ for eager, thinking in ((False, False), (True, False), (False, True), (True, Tru
         assert len(parts)>2 and times[-1]-times[0] > 0.1 and '你好' in parts[0]
     else:
         assert len(parts)==1
-    # 相同提示的两次采样可能不同，逐字核对本次生成的原始参数。
+    # Two samples of one prompt may differ, so compare with the raw text of this same generation.
     with open(dump,'rb') as f:
         f.seek(offset)
         assert f.readline() == b'\n'
