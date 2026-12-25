@@ -2606,6 +2606,14 @@
 "Gradium's Phonon 31M reads English aloud using its built-in voice." = "Gradium의 Phonon 31M이 내장 음성으로 영어를 읽어 줍니다.";
 "Show 3D in Sidebar" = "사이드바에 3D 표시";
 "Add 3D Model under Create in the sidebar." = "사이드바의 생성 아래에 3D 모델을 추가합니다.";
+"Terminal Clipboard" = "터미널 클립보드";
+"Let programs in a terminal set your clipboard (OSC 52, e.g. a yank over ssh). Off keeps anything printed in a pane — a sandbox guest's output included — from replacing it." = "터미널 프로그램이 OSC 52를 통해 클립보드에 내용을 쓸 수 있도록 허용합니다. 예를 들어 SSH 세션에서 텍스트를 복사할 수 있습니다. 끄면 샌드박스 가상 머신을 비롯해 터미널 창에 출력되는 내용이 클립보드를 덮어쓸 수 없습니다.";
+"Space" = "스페이스";
+"Key %u" = "키 %u";
+"Server is not running — start it from the menu bar tray." = "서버가 실행 중이 아닙니다. 메뉴 막대에서 서버를 시작하세요.";
+"Qwen3-ASR + aligner + diarizer" = "Qwen3-ASR + 시간 정렬 + 화자 분리";
+"Transcription model" = "음성 인식 모델";
+"What turns speech into words for dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py)." = "받아쓰기, 음성 모드, Telegram 음성 메시지와 메뉴 막대 녹음에 사용할 음성 인식 모델입니다. Nemotron 3.5 Transcribe는 단어별 시간 표시, 화자 구분, 회의록 작성도 지원합니다. 이 Mac에 모델이 있어야 합니다(scripts/convert_nemotron_transcribe.py로 NVIDIA 체크포인트 변환).";
 "System dictation" = "시스템 받아쓰기";
 "Dictate into the focused app using the transcription model above. Requires a running server and microphone access." = "위의 음성 인식 모델로 현재 앱에 받아씁니다. 서버 실행 및 마이크 접근 권한이 필요합니다.";
 "Dictation shortcut" = "받아쓰기 단축키";

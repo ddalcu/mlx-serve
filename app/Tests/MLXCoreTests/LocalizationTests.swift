@@ -57,6 +57,23 @@ final class LocalizationTests: XCTestCase {
         return nil
     }
 
+    func testVoiceAndInterfaceCopyInBothCatalogs() throws {
+        let decision = QuickLauncherLogic.submitDecision(text: "Hi", serverRunning: false, composer: .idle)
+        guard case let .blocked(reason) = decision else { return XCTFail("Expected offline notice") }
+        let keys = ["Terminal Clipboard", "Transcription model",
+                    "Let programs in a terminal set your clipboard (OSC 52, e.g. a yank over ssh). Off keeps anything printed in a pane — a sandbox guest's output included — from replacing it.",
+                    reason, ServerOptions.TranscribeEngine.combo.label, HotKeyDisplay.keySymbol(49),
+                    "Key %u"]
+        let resources = Self.catalogURL.deletingLastPathComponent().deletingLastPathComponent()
+        for lang in ["zh-Hans", "ko"] {
+            let data = try Data(contentsOf: resources.appendingPathComponent("\(lang).lproj/Localizable.strings"))
+            let entries = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String])
+            for key in keys {
+                XCTAssertNotNil(entries[key], "\(lang): \(key)")
+            }
+        }
+    }
+
     func testDictationCopyInBothCatalogs() throws {
         let keys = [VoicePreflight.shortMessage(for: .microphoneDenied), "Change shortcut…",
                     "System dictation", "Dictation shortcut", "Refine dictation", "Editing instructions",

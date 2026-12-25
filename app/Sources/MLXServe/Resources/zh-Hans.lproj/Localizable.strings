@@ -3042,6 +3042,12 @@
 "Gradium's Phonon 31M reads English aloud using its built-in voice." = "Gradium 的 Phonon 31M 使用内置语音朗读英语。";
 "Show 3D in Sidebar" = "在侧边栏显示 3D";
 "Add 3D Model under Create in the sidebar." = "在侧边栏的“新建”下添加“3D 模型”。";
+"Terminal Clipboard" = "终端剪贴板";
+"Let programs in a terminal set your clipboard (OSC 52, e.g. a yank over ssh). Off keeps anything printed in a pane — a sandbox guest's output included — from replacing it." = "允许终端程序通过 OSC 52 写入剪贴板，例如在 SSH 会话中复制文本。关闭后，终端窗格中的任何输出（包括沙盒虚拟机的输出）都无法覆盖剪贴板内容。";
+"Space" = "空格";
+"Key %u" = "按键 %u";
+"Server is not running — start it from the menu bar tray." = "服务器未运行，请从菜单栏启动。";
+"Qwen3-ASR + aligner + diarizer" = "Qwen3-ASR + 时间对齐 + 说话人分离";
 "System dictation" = "全局听写";
 "Dictate into the focused app using the transcription model above. Requires a running server and microphone access." = "使用上方的转写模型向当前应用听写。请先启动服务器并允许使用麦克风。";
 "Dictation shortcut" = "听写快捷键";
