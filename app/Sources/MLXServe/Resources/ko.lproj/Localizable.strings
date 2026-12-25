@@ -2617,6 +2617,8 @@
 "System dictation" = "시스템 받아쓰기";
 "Dictate into the focused app using the transcription model above. Requires a running server and microphone access." = "위의 음성 인식 모델로 현재 앱에 받아씁니다. 서버 실행 및 마이크 접근 권한이 필요합니다.";
 "Dictation shortcut" = "받아쓰기 단축키";
+"Choose a shortcut to dictate in any app." = "어느 앱에서나 받아쓰기를 시작할 단축키를 설정하세요.";
+"Recording mode" = "녹음 모드";
 "Hold to record and release to insert, or press once to start and again to finish. Stops after two minutes." = "누르고 있다가 놓으면 입력하거나, 한 번 눌러 시작하고 다시 눌러 마칩니다. 2분 후 자동으로 멈춥니다.";
 "Hold to talk" = "누르고 말하기";
 "Toggle recording" = "녹음 전환";

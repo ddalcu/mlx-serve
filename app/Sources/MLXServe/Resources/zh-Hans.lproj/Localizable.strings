@@ -3051,6 +3051,8 @@
 "System dictation" = "全局听写";
 "Dictate into the focused app using the transcription model above. Requires a running server and microphone access." = "使用上方的转写模型向当前应用听写。请先启动服务器并允许使用麦克风。";
 "Dictation shortcut" = "听写快捷键";
+"Choose a shortcut to dictate in any app." = "设置在任意应用中启动听写的快捷键。";
+"Recording mode" = "录音模式";
 "Hold to record and release to insert, or press once to start and again to finish. Stops after two minutes." = "按住录音，松开插入；或按一次开始，再按一次结束。两分钟后自动停止。";
 "Hold to talk" = "按住说话";
 "Toggle recording" = "按键切换";

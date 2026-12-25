@@ -76,7 +76,8 @@ final class LocalizationTests: XCTestCase {
 
     func testDictationCopyInBothCatalogs() throws {
         let keys = [VoicePreflight.shortMessage(for: .microphoneDenied), "Change shortcut…",
-                    "System dictation", "Dictation shortcut", "Refine dictation", "Editing instructions",
+                    "System dictation", "Dictation shortcut", "Choose a shortcut to dictate in any app.",
+                    "Recording mode", "Hold to talk", "Toggle recording", "Refine dictation", "Editing instructions",
                     "Preparing microphone…", "Listening…", "Transcribing…", "Refining…", "Insert unavailable",
                     "No speech detected", "No transcript returned", "Microphone in use", "Secure input is active",
                     "Start the server first", "Shortcut unavailable", "%@ was not enabled (%@). %@"]

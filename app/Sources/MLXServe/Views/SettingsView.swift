@@ -3466,14 +3466,16 @@ private struct SystemDictationSettings: View {
 
     var body: some View {
         ShortcutSettings(dictation: $options, title: "System dictation", explainer: "Dictate into the focused app using the transcription model above. Requires a running server and microphone access.") {
-            SettingsRow(title: "Dictation shortcut", explainer: "Hold to record and release to insert, or press once to start and again to finish. Stops after two minutes.") {
-                VStack(alignment: .trailing) {
-                    HotKeyRecorderControl(dictation: $options) { appState.systemDictation.registered }
-                    Picker("", selection: $options.hold) {
-                        Text(L10n.text("Hold to talk")).tag(true)
-                        Text(L10n.text("Toggle recording")).tag(false)
-                    }.labelsHidden().pickerStyle(.segmented)
+            SettingsRow(title: "Dictation shortcut", explainer: "Choose a shortcut to dictate in any app.") {
+                HotKeyRecorderControl(dictation: $options) { appState.systemDictation.registered }
+            }
+            SettingsRow(title: "Recording mode", explainer: "Hold to record and release to insert, or press once to start and again to finish. Stops after two minutes.") {
+                Picker(L10n.text("Recording mode"), selection: $options.hold) {
+                    Text(L10n.text("Hold to talk")).tag(true)
+                    Text(L10n.text("Toggle recording")).tag(false)
                 }
+                .labelsHidden()
+                .pickerStyle(.menu)
             }
         }
         if options.enabled {
