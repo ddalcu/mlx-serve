@@ -13,8 +13,8 @@ const Array = ops.Array;
 const Graph = ops.Graph;
 const sdpaRaw = da.sdpaRaw;
 
-/// Slots a batched forward takes (the engine's `MAX_BATCH_ROWS`).
-pub const MAX_SLOTS = 32;
+/// Slots a batched forward takes.
+pub const MAX_SLOTS = @import("../run.zig").MAX_BATCH_ROWS;
 
 /// Each slot's query rows attend its own view: descriptor multi-slot dispatch where eligible, per-slot fallback elsewhere.
 pub fn perSlot(parent: *Graph, q: Array, views: []const DenseKVView, packed_reads: []const bool, seq: c_int, scale: f32) !Array {

@@ -104,14 +104,15 @@ pub fn missKind(candidates: usize, best_raw: usize) MissKind {
 /// The most tokens either side of one respelled span may take.
 const RESPELL_MAX_TOKENS = 64;
 
-/// A prompt `respell` changed, with its media items where the new spelling puts them. Caller owns both.
-pub const Respelled = struct { ids: []u32, media: []MediaSpan };
+/// A prompt `respell` changed, with its media items and M-RoPE positions where the new spelling puts them. Caller owns all.
+pub const Respelled = struct { ids: []u32, media: []MediaSpan, mrope: ?[]i32 };
 
 /// `prompt` spelled as `entry` spells the bytes they share, or null when nothing changes. A sampled answer need not
 /// use the tokenizer's canonical tokens (" ----" "--------" where encoding the text gives " " "--------" "----"), so its
 /// re-rendered turn left the cache inside that answer. `spelling.tokenSpelling(id)` is a token's text, null for a
 /// special token, which never respells; a media item (`media`, the prompt's) moves with the run it sits in.
-pub fn respell(allocator: std.mem.Allocator, entry: []const u32, prompt: []const u32, media: []const MediaSpan, spelling: anytype) !?Respelled {
+/// `mrope` is the prompt's flat `[3 x len]` position table, if it has one; its decode delta still holds.
+pub fn respell(allocator: std.mem.Allocator, entry: []const u32, prompt: []const u32, media: []const MediaSpan, mrope: ?[]const i32, spelling: anytype) !?Respelled {
     var i = std.mem.indexOfDiff(u32, entry, prompt) orelse return null;
     var span = sameBytes(entry[i..], prompt[i..], spelling) orelse return null;
     var out: std.ArrayList(u32) = .empty;
@@ -119,34 +120,49 @@ pub fn respell(allocator: std.mem.Allocator, entry: []const u32, prompt: []const
     const moved = try allocator.alloc(MediaSpan, media.len);
     errdefer allocator.free(moved);
     for (moved, media) |*m, src| m.* = .{ .start = std.math.maxInt(u32), .key = src.key };
-    try copyRun(allocator, &out, prompt, 0, i, media, moved);
+    // The prompt token each output token stands for: all of a respelled run stands for the run's first.
+    var from: std.ArrayList(u32) = .empty;
+    defer from.deinit(allocator);
+    try copyRun(allocator, &out, &from, prompt, 0, i, media, moved);
     var j = i;
     while (true) {
         try out.appendSlice(allocator, entry[i..][0..span[0]]);
+        try from.appendNTimes(allocator, @intCast(j), span[0]);
         i += span[0];
         j += span[1];
         const k = std.mem.indexOfDiff(u32, entry[i..], prompt[j..]) orelse break;
-        try copyRun(allocator, &out, prompt, j, k, media, moved);
+        try copyRun(allocator, &out, &from, prompt, j, k, media, moved);
         i += k;
         j += k;
         span = sameBytes(entry[i..], prompt[j..], spelling) orelse break;
     }
-    try copyRun(allocator, &out, prompt, j, prompt.len - j, media, moved);
+    try copyRun(allocator, &out, &from, prompt, j, prompt.len - j, media, moved);
     // An item that starts inside a respelled run has no place in the new spelling.
     for (moved) |m| if (m.start == std.math.maxInt(u32)) {
         allocator.free(moved);
         out.deinit(allocator);
         return null;
     };
-    return .{ .ids = try out.toOwnedSlice(allocator), .media = moved };
+    // A position moves with its token; a respelled run is plain text, so it counts on from where it started.
+    const table: ?[]i32 = if (mrope) |sent| table: {
+        const n = from.items.len;
+        const t = try allocator.alloc(i32, 3 * n);
+        for (from.items, 0..) |f, at| for (0..3) |axis| {
+            t[axis * n + at] = sent[axis * prompt.len + f] + @as(i32, @intCast(at)) - @as(i32, @intCast(f));
+        };
+        break :table t;
+    } else null;
+    errdefer if (table) |t| allocator.free(t);
+    return .{ .ids = try out.toOwnedSlice(allocator), .media = moved, .mrope = table };
 }
 
 /// Appends `prompt[from..][0..len]` to `out`; an item of `media` starting in it lands at its new place in `moved`.
-fn copyRun(allocator: std.mem.Allocator, out: *std.ArrayList(u32), prompt: []const u32, from: usize, len: usize, media: []const MediaSpan, moved: []MediaSpan) !void {
+fn copyRun(allocator: std.mem.Allocator, out: *std.ArrayList(u32), sources: *std.ArrayList(u32), prompt: []const u32, from: usize, len: usize, media: []const MediaSpan, moved: []MediaSpan) !void {
     for (media, moved) |m, *to| if (m.start >= from and m.start < from + len) {
         to.start = @intCast(m.start - from + out.items.len);
     };
     try out.appendSlice(allocator, prompt[from..][0..len]);
+    for (from..from + len) |f| try sources.append(allocator, @intCast(f));
 }
 
 /// The shortest token runs at the head of `a` and `b` that spell the same bytes, as their lengths.
@@ -308,6 +324,13 @@ pub const ModuleMatch = struct {
     cut: usize = 0,
 };
 
+/// The start `ids` shares with another prompt; nothing where the other holds all of it, which its own boundary serves.
+pub fn sharedStart(other: []const u32, ids: []const u32) usize {
+    // The other prompt needs a token past the start to run.
+    const n = @min(token_scan.commonPrefixLen(u32, other, ids), other.len -| 1);
+    return if (n + 1 >= ids.len) 0 else n;
+}
+
 /// What restoring through a cut costs, in prompt tokens: the plugin rebuilds what the cut dropped (DeepSeek-V4.1
 /// replays a window through every layer), so a whole entry within this many tokens of the cut is the better restore.
 pub const MODULE_CUT_COST: usize = 512;
@@ -334,6 +357,8 @@ pub const ModulePayload = struct {
     boundary_seq: u64 = 0,
     /// The request that read this prompt is still answering (`holdModuleBoundary`).
     answering: bool = false,
+    /// The start of several prompts (`holdSharedStart`), no rung of the ones that extend it.
+    shared: bool = false,
 };
 
 const ModuleRequest = struct { binding: ModuleBinding, media_rows: ?Array, cuts: bool = true };
@@ -849,6 +874,8 @@ pub const HotPrefixCache = struct {
     /// evicts itself.
     arc_cold_floor: ?u64 = 0,
     max_entries: u32,
+    /// The plugin refused to go on from a cut in a prompt (`prefill.readSharedStart`).
+    whole_prompts: bool = false,
     /// An entry untouched this long is evicted before the workload-fair rule applies.
     stale_after_ms: i64 = 30 * 60 * 1000,
     /// The module commit that is making room: its tip is not resident yet, but the entries it extends are its
@@ -1641,6 +1668,18 @@ pub const HotPrefixCache = struct {
         return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = false }, prompt_ids, has_tools, media, quant_config);
     }
 
+    /// The longest start the text prompt `ids` shares with an entry, whether or not anything restores there.
+    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
+        var best: usize = 0;
+        for (self.entries.items) |*e| {
+            const m = e.module orelse continue;
+            if (e.checked_out_by != null or e.has_tools != has_tools or e.media.len > 0) continue;
+            if (!std.meta.eql(e.quant_config, quant_config) or !ModuleBinding.same(m.binding, binding)) continue;
+            best = @max(best, sharedStart(e.tokens, ids));
+        }
+        return best;
+    }
+
     fn moduleMatch(self: *HotPrefixCache, request: ModuleRequest, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?ModuleMatch {
         const binding = request.binding;
         const media_rows = request.media_rows;
@@ -2203,7 +2242,7 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*e, i| {
             if (e.last_used != used) continue;
             const m = e.module orelse return null;
-            if (m.n != n or !ModuleBinding.same(m.binding, binding) or self.moduleExportOwed(m) or m.answering) return null;
+            if (m.n != n or !ModuleBinding.same(m.binding, binding) or self.moduleExportOwed(m) or m.answering or m.shared) return null;
             return i;
         }
         return null;
@@ -2334,7 +2373,7 @@ pub const HotPrefixCache = struct {
     }
 
     /// `respell` the prompt against the RAM entry it follows furthest, when it leaves that entry inside it.
-    pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype) !?Respelled {
+    pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, mrope: ?[]const i32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype) !?Respelled {
         var best: ?*const Entry = null;
         var best_shared: usize = 0;
         for (self.entries.items) |*e| {
@@ -2347,7 +2386,7 @@ pub const HotPrefixCache = struct {
                 best_shared = shared;
             }
         }
-        return respell(allocator, (best orelse return null).tokens, prompt_ids, media, spelling);
+        return respell(allocator, (best orelse return null).tokens, prompt_ids, media, mrope, spelling);
     }
 
     /// Try to restore a matching entry into `target_cache`. On success, returns
@@ -2928,11 +2967,15 @@ pub const HotPrefixCache = struct {
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
         const boundary_key = boundary_mod.id(variantKey(prefix_key, binding.variant), ids, eff_media, has_tools, quant_config);
         var reused = false;
+        var is_start = false;
         var resident_shared: usize = 0;
         for (self.entries.items) |*e| {
-            if (e.cache_key != cache_key) continue;
             const m = e.module orelse continue;
-            if (moduleRungOf(e, binding, ids, eff_media, has_tools, quant_config)) reused = true;
+            const rung = moduleRungOf(e, binding, ids, eff_media, has_tools, quant_config);
+            // The same checkpoint, saved again by a prompt that ends where several start, whatever workload it is of.
+            is_start = is_start or (rung and m.shared and m.n == ids.len);
+            if (e.cache_key != cache_key) continue;
+            reused = reused or rung;
             if (m.prefix_key != variantKey(prefix_key, binding.variant) or !ModuleBinding.same(m.binding, binding)) continue;
             if (e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config) or e.media.len != eff_media.len) continue;
             resident_shared = @max(resident_shared, std.mem.indexOfDiff(u32, e.tokens, ids) orelse @min(e.tokens.len, ids.len));
@@ -2982,7 +3025,7 @@ pub const HotPrefixCache = struct {
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
             .snapshot = .{ .entries = &.{}, .step = 0, .allocator = self.allocator, .config = quant_config },
-            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .mirror_id = mirror_id, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0 },
+            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .mirror_id = mirror_id, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0, .shared = is_start },
             .kv_bytes = aux_bytes,
         });
         retained = true;
@@ -3054,7 +3097,7 @@ pub const HotPrefixCache = struct {
     /// failed restore, the stale or idle passes) turns its rungs back into ordinary entries.
     fn isModuleRung(self: *const HotPrefixCache, i: usize) bool {
         const e = &self.entries.items[i];
-        if (e.module == null) return false;
+        if (e.module == null or isSharedStart(e)) return false;
         if (self.incoming_tip) |t| {
             if (t.ids.len > e.tokens.len and moduleRungOf(e, t.binding, t.ids, t.media, t.has_tools, t.quant_config)) return true;
         }
@@ -3123,7 +3166,7 @@ pub const HotPrefixCache = struct {
             var n: usize = 0;
             for (self.entries.items, 0..) |*e, j| {
                 const m = e.module orelse continue;
-                if (m.tail_from > 0 or e.checked_out_by != null or self.heldByOtherSession(e, session)) continue;
+                if (m.tail_from > 0 or m.shared or e.checked_out_by != null or self.heldByOtherSession(e, session)) continue;
                 if (!moduleRungOf(e, binding, ids, media, has_tools, quant_config)) continue;
                 if (n == lens.len) break;
                 lens[n] = e.tokens.len;
@@ -5065,6 +5108,17 @@ pub const HotPrefixCache = struct {
         }) catch {};
     }
 
+    /// Entry `id` starts several prompts: it leaves a full cache only as the one used longest ago.
+    pub fn holdSharedStart(self: *HotPrefixCache, id: u64) void {
+        for (self.entries.items) |*e| if (e.id == id) if (e.module) |*m| {
+            m.shared = true;
+        };
+    }
+
+    fn isSharedStart(e: *const Entry) bool {
+        return if (e.module) |m| m.shared else false;
+    }
+
     /// Drops a committed boundary on both tiers: a suspect state must not come back. The entry may have left RAM since,
     /// with its record written or its export still held for the writer, or have been read back under a new id.
     pub fn dropModuleBoundary(self: *HotPrefixCache, b: ModuleBoundary, reason: []const u8) void {
@@ -5449,12 +5503,12 @@ pub const HotPrefixCache = struct {
                 best_used = e.last_used;
                 best = i;
             }
-            if (!use_arc or self.evictionOwesDisk(e)) continue;
+            if (!use_arc or self.evictionOwesDisk(e) or isSharedStart(e)) continue;
             const candidate = &arc_best[@backingInt(e.arc_list)];
             if (candidate.* == null or e.last_used < self.entries.items[candidate.*.?].last_used) candidate.* = i;
         }
         const lru = best orelse return null;
-        if (!use_arc or self.evictionOwesDisk(&self.entries.items[lru])) return lru;
+        if (!use_arc or self.evictionOwesDisk(&self.entries.items[lru]) or isSharedStart(&self.entries.items[lru])) return lru;
         const recent = listed[@backingInt(ArcList.recent)];
         const cold_floor = if (self.arc_cold_floor) |floor|
             @min(@max(floor, listed[@backingInt(ArcList.frequent)]), self.arcCapacity())
@@ -5537,13 +5591,14 @@ const TestSpelling = struct {
 fn freeRespelled(r: Respelled) void {
     testing.allocator.free(r.ids);
     testing.allocator.free(r.media);
+    if (r.mrope) |m| testing.allocator.free(m);
 }
 
 test "respell: a prompt takes the entry's spelling of the bytes they share, to the entry's end" {
     // " ----" "--------" "--" and " " "--------" "------" are the same 15 bytes.
     const entry = [_]u32{ 0, 1, 2, 3, 6 };
     const prompt = [_]u32{ 0, 4, 2, 5, 6, 8 };
-    const got = (try respell(testing.allocator, &entry, &prompt, &.{}, TestSpelling{})).?;
+    const got = (try respell(testing.allocator, &entry, &prompt, &.{}, null, TestSpelling{})).?;
     defer freeRespelled(got);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 6, 8 }, got.ids);
 }
@@ -5551,7 +5606,7 @@ test "respell: a prompt takes the entry's spelling of the bytes they share, to t
 test "respell: two respelled runs in one answer, with plain tokens between them" {
     const entry = [_]u32{ 0, 1, 2, 3, 6, 0, 1, 2, 3, 6 };
     const prompt = [_]u32{ 0, 4, 2, 5, 6, 0, 4, 2, 5, 6, 8 };
-    const got = (try respell(testing.allocator, &entry, &prompt, &.{}, TestSpelling{})).?;
+    const got = (try respell(testing.allocator, &entry, &prompt, &.{}, null, TestSpelling{})).?;
     defer freeRespelled(got);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 6, 0, 1, 2, 3, 6, 8 }, got.ids);
 }
@@ -5561,19 +5616,42 @@ test "respell: an image after a respelled answer moves by the tokens the respell
     const entry = [_]u32{ 0, 7, 7, 0, 1, 2, 3, 6 };
     const prompt = [_]u32{ 0, 7, 7, 0, 4, 5, 5, 3, 6, 0, 7, 7, 8 };
     const media = [_]MediaSpan{ .{ .start = 1, .key = 9 }, .{ .start = 10, .key = 11 } };
-    const got = (try respell(testing.allocator, &entry, &prompt, &media, TestSpelling{})).?;
+    const got = (try respell(testing.allocator, &entry, &prompt, &media, null, TestSpelling{})).?;
     defer freeRespelled(got);
     try testing.expectEqualSlices(u32, &.{ 0, 7, 7, 0, 1, 2, 3, 6, 0, 7, 7, 8 }, got.ids);
     try testing.expectEqualSlices(MediaSpan, &.{ .{ .start = 1, .key = 9 }, .{ .start = 9, .key = 11 } }, got.media);
 }
 
+test "respell: an M-RoPE prompt's positions are those of the respelled ids" {
+    const mrope = @import("../../../sdk/vision/mrope.zig");
+    const a = testing.allocator;
+    // 9 7 7 7 7 10 is an image; the answer starts where its positions jump, and a second image follows.
+    const entry = [_]u32{ 0, 9, 7, 7, 7, 7, 10, 1, 2, 3, 6 };
+    const prompt = [_]u32{ 0, 9, 7, 7, 7, 7, 10, 4, 5, 5, 3, 6, 9, 7, 7, 7, 7, 10, 8 };
+    const media = [_]MediaSpan{ .{ .start = 2, .key = 9 }, .{ .start = 13, .key = 11 } };
+    const grids: [2]mrope.ImageGrid = @splat(.{ .t = 1, .h = 4, .w = 4 });
+    var sent = try mrope.getRopeIndex(a, &prompt, &grids, &.{}, 7, 11, 9, 2);
+    defer sent.deinit();
+    const table = try std.mem.concat(a, i32, &sent.pos);
+    defer a.free(table);
+
+    const got = (try respell(a, &entry, &prompt, &media, table, TestSpelling{})).?;
+    defer freeRespelled(got);
+    var want = try mrope.getRopeIndex(a, got.ids, &grids, &.{}, 7, 11, 9, 2);
+    defer want.deinit();
+    const n = got.ids.len;
+    for (want.pos, 0..) |row, axis| try testing.expectEqualSlices(i32, row, got.mrope.?[axis * n ..][0..n]);
+    // The server keeps the decode offset it computed for the prompt as sent.
+    try testing.expectEqual(want.delta, sent.delta);
+}
+
 test "respell: different bytes, a special token, an identical prompt or an item inside the run leave the prompt" {
     const entry = [_]u32{ 0, 1, 2, 3, 6 };
-    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 6 }, &.{}, TestSpelling{}));
-    try testing.expectEqual(null, try respell(testing.allocator, &.{ 0, 7, 6 }, &.{ 0, 4, 6 }, &.{}, TestSpelling{}));
-    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 1, 2, 3, 6, 8 }, &.{}, TestSpelling{}));
+    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 6 }, &.{}, null, TestSpelling{}));
+    try testing.expectEqual(null, try respell(testing.allocator, &.{ 0, 7, 6 }, &.{ 0, 4, 6 }, &.{}, null, TestSpelling{}));
+    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 1, 2, 3, 6, 8 }, &.{}, null, TestSpelling{}));
     const inside = [_]MediaSpan{.{ .start = 2, .key = 9 }};
-    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 5, 6 }, &inside, TestSpelling{}));
+    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 5, 6 }, &inside, null, TestSpelling{}));
 }
 
 test "HotPrefixCache: shouldUse gates hybrid by enable_ssm_checkpoints" {
@@ -6611,6 +6689,8 @@ test "HotPrefixCache: findBestMatch isolates affine 4-bit from affine 8-bit" {
     // Same Scheme (.affine) but different bits MUST NOT hit — that's the
     // cross-scheme buffer-layout crash this filter guards against.
     try testing.expectEqual(@as(?@TypeOf(hit), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.affine(8)));
+    // sym_i8 query against an affine entry: also null.
+    try testing.expectEqual(@as(?@TypeOf(hit), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.symI8()));
     // Dense query against an affine entry: also null (existing guarantee).
     try testing.expectEqual(@as(?@TypeOf(hit), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.dense));
 }
@@ -11935,6 +12015,7 @@ test "prefix cache: the trim's row price is the entry's own bytes divided by its
         kv_quant.KVQuantConfig.dense,
         kv_quant.KVQuantConfig.affine(8),
         kv_quant.KVQuantConfig.affine(4),
+        kv_quant.KVQuantConfig.symI8(),
     }) |cfg| {
         var cache = try KVCache.initWithConfig(testing.allocator, 2, cfg);
         defer cache.deinit();
@@ -11971,13 +12052,19 @@ test "prefix cache: the trim's row price is the entry's own bytes divided by its
         try testing.expect(cap >= 104);
         try testing.expectEqual(total, row_bytes * cap);
 
-        // Per token: 2 layers of (K+V) at 2 heads x 256 dims; affine packs to `bits` plus scale and bias per group of 64.
+        // Per token: 2 layers of (K+V) at 2 heads x 256 dims; affine packs to `bits` plus scale and bias per group of 64,
+        // sym_i8 packs 8-bit codes plus fp16 scale (no bias) per group of 16.
         const per_layer: u64 = switch (cfg.scheme) {
             .off => 2 * (2 * 256 * 2),
-            else => blk: {
+            .affine => blk: {
                 const packed_b: u64 = 2 * 256 * @as(u64, cfg.bits) / 8;
                 const groups: u64 = 2 * 256 / cfg.group_size;
                 break :blk 2 * (packed_b + groups * 2 * 2);
+            },
+            .sym_i8 => blk: {
+                const packed_b: u64 = 2 * 256;
+                const groups: u64 = 2 * 256 / cfg.group_size;
+                break :blk 2 * (packed_b + groups * 2);
             },
         };
         try testing.expectEqual(2 * per_layer, row_bytes);
@@ -13893,7 +13980,7 @@ test "HotPrefixCache module: a prompt whose request still answers is not taken o
     defer cache.deinit();
     var snap: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10, .capacity = 8 };
     var others: [4]ModuleFake.Snap = undefined;
-    for (&others, [_][]const u32{ &.{ 20, 21 }, &.{ 30, 31 }, &.{ 40, 41 }, &.{ 50, 51 } }) |*o, ids| o.* = .{ .owner = &fake, .ids = ids, .key = ids[0] + ids[1] };
+    for (&others, [_][]const u32{ &.{ 20, 21 }, &.{ 30, 31 }, &.{ 40, 41 }, &.{ 50, 51 } }) |*o, ids| o.* = .{ .owner = &fake, .ids = ids, .key = ids[0] + ids[1], .capacity = 8 };
     const b: ModuleBoundary = .{ .entry_id = (try snap.put(&cache, binding, &.{})).ok.entry_id };
     for ([_]bool{ false, true }) |answering| {
         cache.holdModuleBoundary(b, answering);
@@ -13909,6 +13996,17 @@ test "HotPrefixCache module: a prompt whose request still answers is not taken o
     try testing.expectEqual([2]usize{ 0, 1 }, [2]usize{ snap.frees, others[1].frees });
     _ = try others[3].put(&cache, binding, &.{});
     try testing.expectEqual([2]usize{ 1, 0 }, [2]usize{ snap.frees, others[2].frees });
+    // Nor is the start of several prompts taken over by the one that restores it.
+    const id = cache.entries.items[cache.entries.items.len - 1].id;
+    try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, id, 0));
+    try testing.expect(cache.restoredModuleCapacity(binding, 2) != null);
+    cache.holdSharedStart(id);
+    try testing.expect(cache.restoredModuleCapacity(binding, 2) == null);
+    // Nor after a prompt of another workload that ends there saved it again.
+    var again: ModuleFake.Snap = .{ .owner = &fake, .ids = others[3].ids, .key = others[3].key, .capacity = 8 };
+    const b2 = (try cache.commitModule(binding, &again, again.ids, again.key, &.{}, false, kv_quant.KVQuantConfig.dense, 7, 0)).ok;
+    try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, b2.entry_id, 0));
+    try testing.expect(cache.restoredModuleCapacity(binding, 2) == null);
 }
 
 test "HotPrefixCache module: a decode-end entry evicts another entry before a prompt that still answers" {
@@ -15947,6 +16045,7 @@ test "failed and cancelled requests keep the restored module entry and its expor
         slot.model = &model;
         slot.prefix_cache = &hc;
         slot.module_boundary = null;
+        slot.module_start = null;
         slot.error_code = if (cancelled) null else "test_failed_request";
         slot.cancelled = std.atomic.Value(bool).init(cancelled);
         slot.legacy_gen = null;

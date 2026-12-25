@@ -66,7 +66,7 @@ The defaults are already the fast path. **If you have plenty of RAM, the fastest
 
 | Knob (CLI flag / Settings) | Default | What it does to speed | Flip it when… |
 |---|---|---|---|
-| **KV cache quantization** (`--kv-quant`) | off | ≈ **−10% decode** at 2–4K context; at long context the fused packed reads (auto from 8K) cut the penalty to ≈ −18% at 42K (was −47%). Saves 2× (8-bit) / 4× (4-bit) KV RAM. | …memory is the constraint: long contexts or big models on a 16 GB Mac. |
+| **KV cache quantization** (`--kv-quant`) | off | ≈ **−10% decode** at 2–4K context; at long context the fused packed reads (auto from 8K) cut the penalty to ≈ −18% at 42K (was −47%). Saves ~2× (`8`), ~4× (`4`), or 7/16 (`sym8gs16`: 9/16 of dense bf16, symmetric INT8 gs=16 with fp16 scales and direct Qwen4 QSA packed kernels). | …memory is the constraint: long contexts or big models on a 16 GB Mac, or near-bf16 8-bit KV on Qwen4 QSA. |
 | **PLD** (`--pld`) | on | Large wins on agent loops, code editing and RAG. Auto-gates itself off on novel prose. | Leave on. `--no-pld` only for apples-to-apples benchmarks. |
 | **Sampling** (`temperature` / `top_p` / `top_k`) | model defaults | Full sampling costs **~6% decode** vs greedy. | Temp 0 for benchmarks; keep sampling for chat quality. |
 | **Continuous batching** (`--max-concurrent`) | 1 | ~1.6× *total* throughput at 4-way on dense models, at some per-request latency cost. | …several clients share the server. |

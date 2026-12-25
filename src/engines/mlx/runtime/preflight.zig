@@ -4,7 +4,6 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const system = @import("../../../sdk/util/system.zig");
 const ple_gpu = @import("../../../plugins/qwen4_exp/ple_gpu.zig");
-const gen_mod = @import("../../../host/media_jobs/gen.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const plugin_driver = @import("../plugin/driver.zig");
@@ -197,7 +196,7 @@ fn baseShardBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u
         const b = config.plugin orelse return streamRefused();
         if (!b.parsed.caps.experts_stream) return streamRefused();
         // The routed experts stay on disk; their slot rows are resident.
-        const s = try streamed.Streamed.packBytes(allocator, model_dir, st);
+        const s = try streamed.Streamed.packBytes(allocator, model_dir, st, b.parsed.caps.experts_stream_prefetch);
         shards = shards -| s.experts +| s.slots;
     }
     return shards;
@@ -279,10 +278,10 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 /// it bind below free RAM, and weights past it OOM in warmup instead of refusing by name.
 /// Memory a load of `need` bytes can use. A resident media cache is opportunistic, so a load that
 /// would be refused makes it let go first and the figure is read again.
-pub fn availForLoad(io: std.Io, need: u64) u64 {
+pub fn availForLoad(registry: *model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
     var avail = loadAvail(io);
     if (memInsufficientForLoad(need, avail)) {
-        const released = gen_mod.releaseMediaResidency(null);
+        const released = registry.releaseMediaSets(io, null);
         if (released > 0) {
             model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
             avail = loadAvail(io);
@@ -949,12 +948,26 @@ test "availForLoad: only a load that would be refused makes media residency let 
     overrides.load_available = 64 << 30;
     var held = @import("../../../plugins/minimax_h3/h3.zig").Resident.init(std.testing.allocator);
     held.bytes = 1000;
+    held.owner = &held;
     @import("../../../plugins/minimax_h3/h3.zig").registerResident(&held);
     defer @import("../../../plugins/minimax_h3/h3.zig").unregisterResident(&held);
-    _ = availForLoad(testing.io, 1); // fits anywhere: the cache stays
+    var engine: @import("../../../host/media_jobs/plugin/engine.zig").Engine = undefined;
+    engine.handle = &held;
+    const registry = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
+    defer registry.deinit();
+    const video = try registry.registerStub("video", "video", 0);
+    video.media_plugin = &engine;
+    defer video.media_plugin = null;
+    registry.noteMediaBytes(testing.io, video, 0, 1000);
+    _ = availForLoad(registry, testing.io, 1); // fits anywhere: the cache stays
     try std.testing.expectEqual(@as(u64, 1000), held.bytes);
-    _ = availForLoad(testing.io, 1 << 50); // can never fit: the cache is released before the refusal
+    try std.testing.expectEqual(@as(u64, 1000), video.bytes_live);
+    _ = availForLoad(registry, testing.io, 1 << 50); // can never fit: the cache is released before the refusal
     try std.testing.expectEqual(@as(u64, 0), held.bytes);
+    // The next job reads the set again and counts it once.
+    held.bytes = 1000;
+    registry.noteMediaBytes(testing.io, video, 0, 1000);
+    try std.testing.expectEqual(@as(u64, 1000), video.bytes_live);
 }
 
 test "a refusal right after a two-model eviction waits for the memory to come back" {
@@ -981,12 +994,12 @@ test "residentModelDiskBytes: with stream_experts a pack whose plugin streams th
     config.plugin = &binding;
     try std.testing.expectError(error.StreamExpertsUnsupported, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
     binding.parsed.caps.experts_stream = true;
-    const b = try streamed.Streamed.packBytes(std.testing.allocator, dir, .{ .rows = 2 });
+    const b = try streamed.Streamed.packBytes(std.testing.allocator, dir, .{ .rows = 2 }, false);
     try std.testing.expectEqual(modelDiskBytes(io, dir) - b.experts + b.slots, try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
     // A plugin's adapted config names no expert count: the bank's own sizes the rows.
     config.num_experts = 0;
     config.stream_experts_override = .on;
-    const on = try streamed.Streamed.packBytes(std.testing.allocator, dir, .on);
+    const on = try streamed.Streamed.packBytes(std.testing.allocator, dir, .on, false);
     try std.testing.expect(on.slots > 0);
     try std.testing.expectEqual(modelDiskBytes(io, dir) - on.experts + on.slots, try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
     config.stream_experts_override = null;

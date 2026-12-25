@@ -1,6 +1,7 @@
 //! transcriptions, aligner, diarizer companions
 
 const speech_api = @import("speech.zig");
+const speech_stream = @import("speech_stream.zig");
 const wav_mod = @import("../../sdk/media/wav.zig");
 const cachedFormatChat = @import("format.zig").cachedFormatChat;
 const std = @import("std");
@@ -133,7 +134,7 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
     defer if (aligner) |al| if (al.lm) |m| http_server.launch().global_scheduler.?.release(m);
     var start: usize = 0;
     for (ends) |end| {
-        const heard = (try transcribeClip(allocator, stream, lm, form, pcm[start..end])) orelse return;
+        const heard = (try transcribeClip(allocator, stream, lm, form, pcm[start..end], null)) orelse return;
         defer allocator.free(heard.raw);
         const t = heard.t;
         var timed: ?Aligned = null;
@@ -193,7 +194,8 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
 const Heard = struct { raw: []u8, t: transcription_mod.Transcript };
 
 /// One pass of the ASR over `pcm`; null when it already sent the error.
-pub fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, pcm: []const f32) !?Heard {
+pub fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, pcm: []const f32, superseded: ?*const std.atomic.Value(bool)) !?Heard {
+    if (superseded) |flag| if (flag.load(.acquire)) return null;
     const config = lm.config.?;
     const tok = lm.tokenizer.?;
     const audio = chat_mod.AudioData{ .samples = std.mem.sliceAsBytes(pcm) };
@@ -222,6 +224,7 @@ pub fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedMo
     const max_tokens = clampMaxTokens(TRANSCRIPTION_MAX_TOKENS, prompt_ids.len, effective_ctx);
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, max_tokens, config, false, null, lm, false, mm.bytes(config))) return null;
 
+    if (superseded) |flag| if (flag.load(.acquire)) return null;
     // Ownership of the soft tokens moves to the slot. The reference decodes plainly: no thinking, no drafts.
     const slot_ve = mm.embeddings;
     mm.embeddings = null;
@@ -230,7 +233,8 @@ pub fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedMo
     const spec = false;
     const mtp = config.isNemoSpeech();
     var timer = Stopwatch.init(stream.io);
-    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, 0, .{}, 0, false, null, null, .text, stream) catch |err| {
+    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, 0, .{}, 0, false, null, null, if (superseded) |flag| .{ .partial_ids = flag } else .token_ids, stream) catch |err| {
+        if (err == error.Superseded) return null;
         log.err("  -> {s}\n", .{@errorName(err)});
         sendGenerationError(allocator, stream, err, .openai) catch {};
         return null;
@@ -268,9 +272,9 @@ pub fn handleSpeech(allocator: std.mem.Allocator, stream: *Conn, body: []const u
     if (root.get("speed")) |sp| if (!(sp == .integer and sp.integer == 1) and !(sp == .float and sp.float == 1.0))
         return refuse(allocator, stream, "this model speaks at one speed: 'speed' must be 1");
     if (root.get("instructions") != null) return refuse(allocator, stream, "this model takes no 'instructions': its voice is the 'voice' field");
-    // `stream: true` answers like every TTS backend: one SSE `complete` event carrying the WAV (`gen.sendWavWith`).
+    // `stream: true` sends the audio as it is made: raw PCM chunks, or SSE `audio` events and a `complete` event
+    // carrying the whole WAV, as every streaming TTS backend answers.
     const want_stream = if (root.get("stream")) |sv| sv == .bool and sv.bool else false;
-    if (want_stream and format != .wav) return refuse(allocator, stream, "a streamed answer is WAV: 'response_format' must be \"wav\"");
 
     const system = try std.fmt.allocPrint(allocator, "Perform TTS in {s} using a {s} voice.", .{ v.language, v.gender });
     defer allocator.free(system);
@@ -290,9 +294,11 @@ pub fn handleSpeech(allocator: std.mem.Allocator, stream: *Conn, body: []const u
     const max_tokens = clampMaxTokens(SPEECH_MAX_FRAMES, prompt_ids.len, effective_ctx);
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, max_tokens, config, false, null, lm, false, 0)) return;
     var timer = Stopwatch.init(stream.io);
-    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = 0 }, config.eosTokenSlice(), 0, false, false, false, false, false, false, getTimeoutNs(), null, &.{}, 0, .{}, 0, false, null, null, .{ .speech = .{} }, stream) catch |err| {
+    var live: speech_stream.Live = .{ .conn = stream, .sse = format == .wav };
+    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = 0 }, config.eosTokenSlice(), 0, false, false, false, false, false, false, getTimeoutNs(), null, &.{}, 0, .{}, 0, false, null, null, .{ .speech = .{ .live = if (want_stream) &live else null } }, stream) catch |err| {
         log.err("  -> {s}\n", .{@errorName(err)});
-        sendGenerationError(allocator, stream, err, .openai) catch {};
+        // A raw PCM body carries no error: without its zero chunk the reader sees it cut short.
+        if (live.sse or !live.began) sendGenerationError(allocator, stream, err, .openai) catch {};
         return;
     };
     defer allocator.free(result.text);
@@ -301,13 +307,19 @@ pub fn handleSpeech(allocator: std.mem.Allocator, stream: *Conn, body: []const u
     defer if (result.audio_codes) |x| allocator.free(x);
     const samples = result.audio_samples orelse &.{};
     log.info("  <- {d}+{d} tokens ({d}ms) [{s}] {d:.2} s of speech\n", .{ result.prompt_tokens, result.completion_tokens, timer.read() / std.time.ns_per_ms, result.finish_reason, @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(f.sample_rate)) });
+    if (want_stream and format == .pcm16) {
+        if (!live.began) return sendErrorResponse(allocator, stream, "500 Internal Server Error", "server_error", "no audio frames", 500);
+        try stream.writeAll("0\r\n\r\n");
+        stream.length_framed = true;
+        return;
+    }
     const bytes = switch (format) {
         .wav => try wav_mod.encodePcm16Mono(allocator, samples, f.sample_rate),
         .pcm16 => try speech_api.pcm16(allocator, samples),
     };
     defer allocator.free(bytes);
     if (want_stream) {
-        try respond.sendSseHeaders(stream, "audio.speech", respond.SSE_ALLOW_HEADERS_DEFAULT);
+        try live.begin();
         return gen.sendWavWith(allocator, stream, bytes, true, "");
     }
     try sendResponse(stream, "200 OK", if (format == .wav) "audio/wav" else "audio/pcm", bytes);

@@ -266,11 +266,12 @@ pub fn writeEnvelopePrefix(out: []u8, in: EnvelopeInput) !usize {
     const scheme_byte: u8 = switch (in.quant_config.scheme) {
         .off => 0,
         .affine => 1,
+        .sym_i8 => 2,
     };
-    if (in.quant_config.scheme == .off) {
-        if (in.quant_config.bits != 0 or in.quant_config.group_size != 0) return error.BadQuantConfig;
-    } else {
-        if ((in.quant_config.bits != 4 and in.quant_config.bits != 8) or in.quant_config.group_size == 0) return error.BadQuantConfig;
+    switch (in.quant_config.scheme) {
+        .off => if (in.quant_config.bits != 0 or in.quant_config.group_size != 0) return error.BadQuantConfig,
+        .affine => if ((in.quant_config.bits != 4 and in.quant_config.bits != 8) or in.quant_config.group_size == 0) return error.BadQuantConfig,
+        .sym_i8 => if (in.quant_config.bits != 8 or in.quant_config.group_size != kv_quant.sym_i8_group_size) return error.BadQuantConfig,
     }
 
     @memcpy(out[0..8], &MAGIC);
@@ -385,6 +386,10 @@ pub fn decode(a: std.mem.Allocator, body: []const u8) DecodeError!DecodedEnvelop
         1 => blk: {
             if ((quant_bits != 4 and quant_bits != 8) or quant_gs == 0) return error.BadQuantConfig;
             break :blk .{ .scheme = .affine, .bits = quant_bits, .group_size = quant_gs };
+        },
+        2 => blk: {
+            if (quant_bits != 8 or quant_gs != kv_quant.sym_i8_group_size) return error.BadQuantConfig;
+            break :blk kv_quant.KVQuantConfig.symI8();
         },
         else => return error.BadQuantConfig,
     };
@@ -759,4 +764,37 @@ test "peer wire v2: spans that are descending, repeated or past the ids are refu
     std.mem.writeInt(u32, wire[second_start..][0..4], 1, .little);
     stampChecksum(wire);
     try testing.expectError(error.BadMediaSpans, decode(testing.allocator, wire));
+}
+
+test "peer wire: sym_i8 gs=16 round-trips with scheme_byte=2 and rejects mismatched gs/bits" {
+    const s0 = [_]u64{3};
+    const tensors = [_]module_record.Tensor{.{ .name = "kv.0.k", .dtype = "U32", .shape = &s0, .bytes = 12 }};
+    const p0 = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const wire = try encodeAlloc(testing.allocator, .{
+        .layout_key = 1,
+        .pack_identity = 2,
+        .settings = 3,
+        .prefix_key = 4,
+        .cache_key = 5,
+        .variant = 0,
+        .has_tools = false,
+        .quant_config = kv_quant.KVQuantConfig.symI8(),
+        .ids = &.{ 10, 20, 30 },
+        .plugin_header = "hdr",
+        .tensors = &tensors,
+    }, &.{&p0});
+    defer testing.allocator.free(wire);
+    try testing.expectEqual(@as(u8, 2), wire[13]);
+    try testing.expectEqual(@as(u8, 8), wire[14]);
+    try testing.expectEqual(@as(u32, 16), std.mem.readInt(u32, wire[16..20], .little));
+    var dec = try decode(testing.allocator, wire);
+    defer dec.deinit();
+    try testing.expectEqual(kv_quant.KVQuantConfig.symI8(), dec.quant_config);
+
+    // Mutate group_size to 64 under scheme_byte=2 -> BadQuantConfig.
+    const bad_gs = try testing.allocator.dupe(u8, wire);
+    defer testing.allocator.free(bad_gs);
+    std.mem.writeInt(u32, bad_gs[16..20], 64, .little);
+    stampChecksum(bad_gs);
+    try testing.expectError(error.BadQuantConfig, decode(testing.allocator, bad_gs));
 }

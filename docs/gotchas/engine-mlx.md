@@ -59,9 +59,10 @@ Defect: a pi session on Inkling 2 with 64 screenshots cold-prefilled ten prompts
 each diverging inside the previous answer. Cause: `respell` skipped any prompt with media, since a respelled answer
 moves every image after it; and the fallback, the previous prompt's end checkpoint, had been thinned away: the cap
 spread 16 checkpoints over the whole prompt, though a sliding ring restores nothing below its floor. Fix: `respell`
-moves each media span with the run that carries it (refused when one starts inside a respelled run; M-RoPE prompts
-stay out), and `mergeCheckpointLists` drops checkpoints below the entry's `ringFloor` before the cap thins. Guards:
-`respell: an image after a respelled answer…`, `HotPrefixCache: a sliding entry's checkpoint cap keeps…`.
+moves each media span with the run that carries it (refused when one starts inside a respelled run) and each M-RoPE
+position with its token, and `mergeCheckpointLists` drops checkpoints below the entry's `ringFloor` before the cap
+thins. Guards: `respell: an image after a respelled answer…`, `respell: an M-RoPE prompt's positions…`,
+`HotPrefixCache: a sliding entry's checkpoint cap keeps…`.
 
 ### Sliding layers keep the full buffer; the view is what is trimmed
 Defect: (design) Gemma 4 E4B's 512-token window. Fix: the buffer keeps every row, as mlx-lm's `RotatingKVCache` does;
@@ -1985,11 +1986,3 @@ whether 128 columns could split four ways into whole groups of 64. That failed a
 collectives. A pair hid the bug because its 256 columns still divide by twice the group width.
 Use the validated shard size when binding the leader. Guard: `dist N-rank: Qwen4 stays in lockstep after the host
 applies its expert shard` (groups of two, four and eight, before and after sharding).
-
-### An image job on CUDA ran 1.5 times as long when another model was loaded
-Defect: a MiniMax-H3-Image request took about 45 s beside an idle Krea 2 and 30 s alone. Cause: a media job on CUDA runs
-under an MLX memory limit equal to its own bill, and MLX compares that limit with every live array of the process, the
-other models' weights included. Past it, MLX empties its buffer pool at each allocation and waits for work in flight.
-Fix: `JobMemory` (`runtime/media_runner.zig`) adds what the other models hold, up to MLX's own limit, and a kept H3 set
-lifts it to its plan (`Resident.liftLimit`). Guard: `a media job's limit leaves room for what other models hold, never
-twice for its own weights`.

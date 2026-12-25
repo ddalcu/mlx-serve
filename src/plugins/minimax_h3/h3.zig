@@ -4045,8 +4045,8 @@ pub const Resident = struct {
         self.realita_prefix = null;
     }
 
-    /// `config.plan` with this set in `in.cache_now`; a staged plan frees the set. The other engines' idle sets go
-    /// only for a request that fits without them.
+    /// `config.plan` with this set in `in.cache_now`; a staged plan frees the set. A refused request
+    /// frees the other engines' idle sets, if it fits once they are gone.
     pub fn plan(self: *Resident, in: config.PlanIn) config.Plan {
         const p = config.plan(in);
         if (p.resident == null) _ = self.release();
@@ -4061,9 +4061,11 @@ pub const Resident = struct {
         return retry;
     }
 
-    /// Lifts the load bill a CUDA media job runs under to this plan's own, beside what the other models hold.
+    /// Lifts the limit a CUDA media job runs under to this plan's own beside what the other models hold, never past the
+    /// job's reach: the plan does not see what other processes hold of the card.
     pub fn liftLimit(self: *const Resident, p: config.Plan) pool.Limit {
-        return .raise(pool.Limit.beside(p.ceiling, system.memoryNow().active -| self.bytes, pool.Limit.base()));
+        const others = system.memoryNow().active -| self.bytes;
+        return .raise(@intCast(@min(p.ceiling +| others, pool.Limit.reach())));
     }
 
     /// Frees everything held; returns the bytes it was holding.
@@ -9595,7 +9597,7 @@ test "realita tiny DiT reuses clean history and responds to driving audio" {
     }
 }
 
-test "minimax_h3: beside other models a kept set lifts the job's limit to MLX's own, not to the whole device" {
+test "minimax_h3: a plan lifts the job's limit to its own beside other models, no further than the job reaches" {
     const gb = 1 << 30;
     const saved = system.memoryOverrides().*;
     defer system.memoryOverrides().* = saved;
@@ -9607,14 +9609,14 @@ test "minimax_h3: beside other models a kept set lifts the job's limit to MLX's 
     defer _ = mlx.mlx_set_memory_limit(&t, orig);
     var r = Resident.init(testing.allocator);
     r.bytes = gb;
-    const job = pool.Limit.set(20 * gb);
-    for ([_]u64{ 30, 50, 62 }, [_]usize{ 42, 60, 62 }) |ceiling, want| {
+    const job = pool.Limit.setWithin(20 * gb, 40 * gb);
+    for ([_]u64{ 5, 25, 30, 50 }, [_]usize{ 20, 37, 40, 40 }) |ceiling, want| {
         const lift = r.liftLimit(.{ .ceiling = ceiling * gb });
         try testing.expectEqual(if (mlx.cudaAvailable()) want * gb else 20 * gb, pool.Limit.now());
         lift.restore();
     }
     job.restore();
-    try testing.expectEqual(@as(usize, 60 * gb), pool.Limit.base());
+    try testing.expectEqual(@as(usize, 60 * gb), pool.Limit.reach());
 }
 
 test "minimax_h3 releases resident codecs even after partial load" {

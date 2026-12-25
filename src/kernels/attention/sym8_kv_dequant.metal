@@ -1,0 +1,16 @@
+const uint w = thread_position_in_grid.x;
+const uint row = thread_position_in_grid.y;
+const uint rows = uint(q_shape[0]);
+const uint words = uint(q_shape[1]);
+if (w >= words || row >= rows) return;
+const uint n_groups = uint(sc_shape[1]);
+const uint g = (w * 4u) / uint(GS);
+const float scale_raw = float(sc[size_t(row) * size_t(n_groups) + size_t(g)]);
+const float scale = metal::isfinite(scale_raw) ? scale_raw : 0.0f;
+const float limit = metal::is_same<T, half>::value ? 65504.0f : (127.0f * 65504.0f);
+const char4 b = as_type<char4>(q[size_t(row) * size_t(words) + size_t(w)]);
+device T* dst = out + size_t(row) * size_t(words) * 4u + size_t(w) * 4u;
+dst[0] = static_cast<T>(metal::clamp(float(b.x) * scale, -limit, limit));
+dst[1] = static_cast<T>(metal::clamp(float(b.y) * scale, -limit, limit));
+dst[2] = static_cast<T>(metal::clamp(float(b.z) * scale, -limit, limit));
+dst[3] = static_cast<T>(metal::clamp(float(b.w) * scale, -limit, limit));

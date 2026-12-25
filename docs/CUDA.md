@@ -224,6 +224,13 @@ Cause: MLX writes its own JIT kernels to the disk kernel cache but never a `cuda
 Fix: `mlx-cuda-custom-kernel-disk-cache.patch` writes them to the cache (the module name hashes the generated source; the directory is keyed by the MLX stamp), and the hc read takes its row count from the input's shape. A second start: warmup 1.3 s, verify warmup 1.6 s, healthy after 58 s.
 Guard: `a custom CUDA kernel is written to MLX's kernel cache, so the next process loads it instead of compiling it`.
 
+### Every new prompt length compiled another SwiGLU kernel
+
+Defect: on a GB10 the first request of each prompt length took 0.7 s (a 530-token decision) to 1.5 s (a 35B chat model) longer than the next one.
+Cause: `swiglu.cu` took its element count as a template argument, so NVRTC compiled one module per token count.
+Fix: the last block reads the count from the input's shape, as `swiglu_joined.cu` does.
+Guard: `tests/test_cuda_swiglu.sh` (many counts, one module per dtype).
+
 ### Every weight on a DGX Spark read at two thirds of the bandwidth
 
 Defect: Flash Next FP4 decoded at 14 tok/s on a GB10; its `lm_head` gemv took 7.8 ms in the model and 5.3 ms in a microbench of the same shape.
@@ -237,6 +244,13 @@ Defect: on a GB10 Flash Next's prefill GEMMs took 4.2 ms in the server against 1
 Cause: not found. MLX on the GB10 commits a graph per 20 ops or 25 MB of inputs, so prefill launched a small graph per op; clocks, power, carveout, page size, buffer kind and graph shape all checked out, and no isolated graph reproduced it.
 Fix: `mlx_cuda_set_graphs` (`patches/mlx-cuda-graphs-switch.patch`) turns graphs off at runtime, committing pending nodes first; `runPrefill` drops them on an integrated GPU (`mlx.prefillKeepsCudaGraphs`) and `interleaveDecodeTickCb` restores them for its ticks. Outputs are unchanged: the same kernels launch either way.
 Guard: `setCudaGraphs: work evaluated with the graphs off, on and off again is bit-identical`.
+
+### A media job ran slower with a second model loaded
+
+Defect: on a GB10 a Krea image took 8.7 s instead of 7.2 s once an 8B embedding model was loaded beside it.
+Cause: MLX counts the whole process against its memory limit, and a media job set that to its own model's estimate. With more than that already active, MLX keeps almost no freed buffers for reuse and waits for running work.
+Fix: the limit adds what the other loaded models and paused chats really hold. It stays within MLX's own limit, less what the process cannot get of the device and the headroom a load wants, since a failed CUDA allocation throws without freeing the buffer pool (`JobRoom`). A card without that room keeps the estimate.
+Guard: `a media job's memory limit is its estimate plus what the others really hold, within reach`.
 
 ### ModelOpt's FP8 linears read from managed memory
 

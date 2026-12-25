@@ -40,6 +40,7 @@ pub const Codec = struct {
     trunk: trunk_mod.Trunk = undefined,
     lin: Linear = .{},
     window: Array = .{},
+    window_squared: []const f32 = &.{},
     s: mlx.mlx_stream = .{ .ctx = null },
 
     /// The codec beside the model (`audio_tokenizer/`): its config and decode-side tensors; null when absent.
@@ -69,6 +70,16 @@ pub const Codec = struct {
         const window = try r.need("decoder.istft.window");
         c.window = window;
         try owned.own(window);
+        // The same envelope weights serve every chunk of every speaker.
+        if (mlx.mlx_array_size(window) != c.n_fft) return error.UnsupportedCodec;
+        var f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f);
+        try mlx.check(mlx.mlx_astype(&f, .{ .ctx = window.ctx }, .float32, c.s));
+        try mlx.check(mlx.mlx_array_eval(f));
+        const data = mlx.mlx_array_data_float32(f) orelse return error.NoData;
+        const squared = try gpa.alloc(f32, c.n_fft);
+        for (squared, data[0..c.n_fft]) |*o, x| o.* = x * x;
+        c.window_squared = squared;
         // Each conv layer reaches its kernel minus one rows back, each attention layer its window minus one.
         var reach: u32 = 0;
         for (c.trunk.layers) |L| reach += switch (L.mixer) {
@@ -107,6 +118,7 @@ pub const Codec = struct {
     }
 
     pub fn deinit(c: *Codec) void {
+        gpa.free(c.window_squared);
         c.trunk.deinit();
     }
 
@@ -134,21 +146,20 @@ pub const Codec = struct {
 
     /// The STFT frames `[rows, n_fft]` (f32, windowed time domain, host) of frames `[from, codes.len / n_q)`, decoded
     /// over `context` frames before `from`.
-    fn stftFrames(c: *const Codec, a: std.mem.Allocator, codes: []const u32, from: usize) ![]f32 {
+    fn stftFrames(c: *const Codec, a: std.mem.Allocator, codes: []const u32, from: usize, offset: usize) ![]f32 {
         const total = codes.len / c.n_q;
-        const start = from -| c.context;
         var g = Graph.init(gpa, c.s);
         defer g.deinit();
-        const lat = try c.latents(a, codes[start * c.n_q ..]);
+        const lat = try c.latents(a, codes);
         defer a.free(lat);
-        const frames: c_int = @intCast(total - start);
+        const frames: c_int = @intCast(total);
         // The two projections run in f32 and round once into the trunk, which amplifies its input's rounding.
         const dt = mlx.mlx_array_dtype(.{ .ctx = c.project_out.w.ctx });
         var x = try g.fromSlice(f32, lat, &.{ 1, frames, @intCast(c.n_q * c.n_levels) });
         x = try g.astype(try c.from_quantizer.forward(&g, try c.project_out.forward(&g, x)), dt);
         x = try g.repeat(x, @intCast(c.stack), 1);
-        const h = try c.trunk.forward(&g, x, @intCast(start * c.stack));
-        const keep_from: c_int = @intCast((from - start) * c.stack);
+        const h = try c.trunk.forward(&g, x, @intCast(offset));
+        const keep_from: c_int = @intCast(from * c.stack);
         const rows = try g.sliceAxis(try g.astype(try c.lin.forward(&g, h), .float32), 1, keep_from, frames * @as(c_int, @intCast(c.stack)));
         const bins: c_int = @intCast(c.n_fft / 2 + 1);
         const mag = try g.exp(try g.sliceAxis(rows, 2, 0, bins));
@@ -183,15 +194,16 @@ pub const Stream = struct {
     a: std.mem.Allocator,
     c: *const Codec,
     codes: std.ArrayList(u32) = .empty,
-    /// The overlap-add of every STFT frame so far, and the window envelope under it, from sample 0 (untrimmed).
+    /// Absolute STFT position of the first retained code frame.
+    offset: usize = 0,
+    /// Only the overlap with the next STFT frame survives a push.
     audio: std.ArrayList(f32) = .empty,
     envelope: std.ArrayList(f32) = .empty,
-    /// Untrimmed samples handed out so far.
-    emitted: usize = 0,
-    stft_frames: usize = 0,
+    /// Leading padding still to discard, even when a push is shorter than the trim.
+    skip: usize,
 
     pub fn init(a: std.mem.Allocator, c: *const Codec) !Stream {
-        return .{ .a = a, .c = c };
+        return .{ .a = a, .c = c, .skip = (c.n_fft - c.hop) / 2 };
     }
 
     pub fn deinit(st: *Stream) void {
@@ -210,52 +222,44 @@ pub const Stream = struct {
         if (codes.len % st.c.n_q != 0) return error.PartialFrame;
         const from = st.codes.items.len / st.c.n_q;
         try st.codes.appendSlice(st.a, codes);
-        const frames = try st.c.stftFrames(st.a, st.codes.items, from);
+        const frames = try st.c.stftFrames(st.a, st.codes.items, from, st.offset);
         defer st.a.free(frames);
-        const n_fft = st.c.n_fft;
-        const hop = st.c.hop;
-        const window = try st.windowSquared();
-        defer st.a.free(window);
-        const rows = frames.len / n_fft;
-        for (0..rows) |r| {
-            const at = (st.stft_frames + r) * hop;
-            const need = at + n_fft;
-            if (st.audio.items.len < need) {
-                try st.audio.appendNTimes(st.a, 0, need - st.audio.items.len);
-                try st.envelope.appendNTimes(st.a, 0, need - st.envelope.items.len);
-            }
-            for (0..n_fft) |i| {
-                st.audio.items[at + i] += frames[r * n_fft + i];
-                st.envelope.items[at + i] += window[i];
-            }
-        }
-        st.stft_frames += rows;
-        // A sample before the next STFT frame's start is reached by no later frame.
-        try st.emit(st.stft_frames * hop, out);
+        const drop = st.codes.items.len / st.c.n_q -| st.c.context;
+        st.codes.replaceRangeAssumeCapacity(0, drop * st.c.n_q, &.{});
+        st.offset += drop * st.c.stack;
+        try st.overlapAdd(frames, out);
     }
 
-    /// Appends the samples still held, up to the end less the trim.
+    fn overlapAdd(st: *Stream, frames: []const f32, out: *std.ArrayList(f32)) !void {
+        const n = st.c.n_fft;
+        const hop = st.c.hop;
+        const rows = frames.len / n;
+        const ready = rows * hop;
+        const need = ready + n - hop;
+        try st.audio.appendNTimes(st.a, 0, need - st.audio.items.len);
+        try st.envelope.appendNTimes(st.a, 0, need - st.envelope.items.len);
+        for (0..rows) |r| {
+            const at = r * hop;
+            for (st.audio.items[at..][0..n], frames[r * n ..][0..n]) |*sample, x| sample.* += x;
+            for (st.envelope.items[at..][0..n], st.c.window_squared) |*weight, x| weight.* += x;
+        }
+        // No later frame reaches the samples before the next hop.
+        try st.emit(ready, out);
+        st.audio.replaceRangeAssumeCapacity(0, ready, &.{});
+        st.envelope.replaceRangeAssumeCapacity(0, ready, &.{});
+    }
+
     pub fn finish(st: *Stream, out: *std.ArrayList(f32)) !void {
         try st.emit(st.audio.items.len -| st.trim(), out);
+        st.audio.clearRetainingCapacity();
+        st.envelope.clearRetainingCapacity();
     }
 
     fn emit(st: *Stream, upto: usize, out: *std.ArrayList(f32)) !void {
-        const from = @max(st.emitted, st.trim());
-        if (upto <= from) return;
-        for (st.audio.items[from..upto], st.envelope.items[from..upto]) |s, e| try out.append(st.a, s / e);
-        st.emitted = upto;
-    }
-
-    fn windowSquared(st: *const Stream) ![]f32 {
-        const w = st.c.window;
-        var f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(f);
-        try mlx.check(mlx.mlx_astype(&f, .{ .ctx = w.ctx }, .float32, st.c.s));
-        try mlx.check(mlx.mlx_array_eval(f));
-        const data = mlx.mlx_array_data_float32(f) orelse return error.NoData;
-        const out = try st.a.alloc(f32, st.c.n_fft);
-        for (out, data[0..st.c.n_fft]) |*o, x| o.* = x * x;
-        return out;
+        const from = @min(st.skip, upto);
+        st.skip -= from;
+        const dst = try out.addManyAsSlice(st.a, upto - from);
+        for (dst, st.audio.items[from..upto], st.envelope.items[from..upto]) |*v, s, e| v.* = s / e;
     }
 };
 
@@ -265,4 +269,23 @@ fn biased(r: *reader.Reader, owned: *reader.Owned, base: []const u8, in_dim: u32
     l.bias = try r.need(try std.fmt.bufPrint(&nb, "{s}.bias", .{base}));
     try owned.linear(l);
     return l;
+}
+
+test "lfm3 codec: retain only the overlap, including a first push shorter than the trim" {
+    const a = std.testing.allocator;
+    const c: Codec = .{ .n_fft = 8, .hop = 2, .window_squared = &@as([8]f32, @splat(1)) };
+    var st = try Stream.init(a, &c);
+    defer st.deinit();
+    var out: std.ArrayList(f32) = .empty;
+    defer out.deinit(a);
+    for (1..5) |i| {
+        const row: [8]f32 = @splat(@floatFromInt(i));
+        try st.overlapAdd(&row, &out);
+        try std.testing.expectEqual(6, st.audio.items.len);
+        try std.testing.expectEqual(6, st.envelope.items.len);
+        try std.testing.expectEqual(i * 2 -| 3, out.items.len);
+    }
+    try st.finish(&out);
+    try st.finish(&out);
+    try std.testing.expectEqualSlices(f32, &.{ 1.5, 2, 2, 2.5, 2.5, 3, 3, 3.5 }, out.items);
 }

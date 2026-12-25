@@ -133,15 +133,17 @@ pub const GenRequest = struct {
     model: *model_registry_mod.LoadedModel,
     /// A decision job: its buffers are reused by the next request (`shouldClearCache`).
     decision: bool = false,
-    /// Set on jobs that can share one pass (decision requests): jobs queued
+    /// Set on jobs that can share one pass (decisions or speech): jobs queued
     /// back to back for the same model and `run_many` run as one call.
     merge: ?Merge = null,
-    /// If present, run advances a live PCM stream one frame. A non-null
+    /// If present, run or run_many advances speech. A non-null
     /// value after a call means the job has more frames and must be resumed.
-    pcm_slot: ?*?*anyopaque = null,
+    stream_slot: ?*?*anyopaque = null,
     /// This job's own MLX peak when the request moves it (a 1536 cascade peaks 12 GB above a 1024 one);
     /// 0 bills the model's resident estimate.
     peak_bytes: u64 = 0,
+    /// What this speech job adds to a running batch (`speech_join_bytes`); 0 adds its `peak_bytes`.
+    join_bytes: u64 = 0,
     /// A short job a live stream waits on (a motion chunk): queued ahead of other media jobs, and run between a
     /// media job's steps and at a prefill's chunk boundaries.
     live: bool = false,

@@ -19,17 +19,7 @@ const gpa = std.heap.c_allocator;
 
 pub const max_codebooks = 32;
 
-/// How one frame samples: the speech sampling of the request (`audio_temperature`, `audio_top_k`,
-/// `audio_repetition_penalty`), and the frame's MaskGIT reveal order and random key.
-pub const Sampling = struct {
-    temperature: f32,
-    /// 0 = every code.
-    top_k: u32 = 0,
-    repetition_penalty: f32 = 1.0,
-    /// A permutation of the codebooks; the first `schedule[0]` are revealed by the first pass, and so on.
-    order: []const u32,
-    key: u64,
-};
+const max_frames = abi.SpeechHooks.max_frames;
 
 pub const Depth = struct {
     linear: Linear,
@@ -104,53 +94,76 @@ pub const Depth = struct {
         d.trunk.deinit();
     }
 
-    /// One frame's codes into `out` (`codebooks` of them) from the trunk's hidden row `[1, hidden]` (final-normed);
-    /// `history` holds earlier frames' codes, frame after frame, for the per-codebook repetition penalty.
-    pub fn frame(d: *const Depth, hidden: Array, sp: Sampling, history: []const u32, out: []u32) !void {
+    /// Share the depth trunk, keeping the codebook axis inside each speaker.
+    /// Each draw retains the solo [codebooks, vocab] shape and random key.
+    pub fn frames(d: *const Depth, rows: []const abi.SpeechFrame) !void {
+        if (rows.len == 0 or rows.len > max_frames) return error.BadFrameCount;
         const k: c_int = @intCast(d.codebooks);
+        const batch: c_int = @intCast(rows.len);
         var g = Graph.init(gpa, d.s);
         defer g.deinit();
-        const x0 = try g.reshape(try d.linear.forward(&g, hidden), &.{ 1, k, d.dim });
+        var projected: [max_frames]Array = undefined;
+        var histories: [max_frames]?Array = @splat(null);
+        var orders: [max_frames][max_codebooks]u32 = undefined;
+        for (rows, 0..) |r, i| {
+            // Keep the initial single-row projection's reduction order.
+            projected[i] = try d.linear.forward(&g, .{ .ctx = r.hidden.ctx });
+            const order = orders[i][0..d.codebooks];
+            if (r.how.order.len == d.codebooks) {
+                @memcpy(order, r.how.order.slice());
+            } else _ = randomOrder(order, r.how.key);
+            if (r.how.repetition_penalty != 1.0 and r.history.len >= d.codebooks) {
+                const h = try g.fromSlice(u32, r.history.slice(), &.{ @intCast(r.history.len / d.codebooks), k });
+                histories[i] = try g.astype(try g.transpose(h, &.{ 1, 0 }), .int32);
+            }
+        }
+        const flat = if (rows.len == 1) projected[0] else try g.concat(projected[0..rows.len], 0);
+        const x0 = try g.reshape(flat, &.{ batch, k, d.dim });
         var offs: [max_codebooks]i32 = undefined;
         for (offs[0..d.codebooks], 0..) |*o, i| o.* = @intCast(i * d.vocab);
         const offsets = try g.fromSlice(i32, offs[0..d.codebooks], &.{k});
-        const hist: ?Array = if (sp.repetition_penalty != 1.0 and history.len >= d.codebooks) blk: {
-            const n: c_int = @intCast(history.len / d.codebooks);
-            const h = try g.fromSlice(u32, history, &.{ n, k });
-            break :blk try g.astype(try g.transpose(h, &.{ 1, 0 }), .int32);
-        } else null;
-        var codes = try g.zeros(&.{k}, .int32);
-        var revealed: [max_codebooks]bool = @splat(false);
+        var codes = try g.zeros(&.{ batch, k }, .int32);
+        const slots = rows.len * d.codebooks;
+        var revealed: [max_frames * max_codebooks]bool = @splat(false);
         var start: usize = 0;
         for (d.schedule, 0..) |size, pass| {
             var pg = g.scope();
             defer pg.deinit();
-            const shown = try pg.fromSlice(bool, revealed[0..d.codebooks], &.{ k, 1 });
+            const shown = try pg.fromSlice(bool, revealed[0..slots], &.{ batch, k, 1 });
             const embeds = try pg.take(d.tables, try pg.add(codes, offsets), 0);
             const mixed = try pg.where(shown, embeds, try pg.astype(d.mask, mlx.mlx_array_dtype(.{ .ctx = embeds.ctx })));
-            const h = try d.trunk.forward(&pg, try pg.add(x0, try pg.expandDims(mixed, 0)), 0);
+            const h = try d.trunk.forward(&pg, try pg.add(x0, mixed), 0);
             const logits = try d.headLogits(&pg, h);
-            const sampled = try sample(&pg, logits, sp, hist, pass);
-            var pick: [max_codebooks]bool = @splat(false);
-            for (sp.order[start .. start + size]) |c| pick[c] = true;
+            var draws: [max_frames]Array = undefined;
+            var pick: [max_frames * max_codebooks]bool = @splat(false);
+            for (rows, 0..) |r, i| {
+                const at: c_int = @intCast(i * d.codebooks);
+                const scores = if (rows.len == 1) logits else try pg.sliceAxis(logits, 0, at, at + k);
+                draws[i] = try sample(&pg, scores, r.how, histories[i], pass);
+                for (orders[i][start .. start + size]) |c| {
+                    const j = i * d.codebooks + c;
+                    pick[j] = true;
+                    revealed[j] = true;
+                }
+            }
             start += size;
-            const picked = try pg.fromSlice(bool, pick[0..d.codebooks], &.{k});
+            const sampled = if (rows.len == 1) draws[0] else try pg.reshape(try pg.concat(draws[0..rows.len], 0), &.{ batch, k });
+            const picked = try pg.fromSlice(bool, pick[0..slots], &.{ batch, k });
             codes = try g.keep(try pg.where(picked, sampled, codes));
-            for (0..d.codebooks) |c| revealed[c] = revealed[c] or pick[c];
         }
         const host = try g.astype(codes, .uint32);
         try mlx.check(mlx.mlx_array_eval(host));
         const data = mlx.mlx_array_data_uint32(host) orelse return error.NoData;
-        @memcpy(out[0..d.codebooks], data[0..d.codebooks]);
+        for (rows, 0..) |r, i| @memcpy(r.out[0..d.codebooks], data[i * d.codebooks ..][0..d.codebooks]);
     }
 
-    /// Every slot's logits `[K, V]`: its row normed in f32 by its head's weight, rounded once, against its table.
+    /// [batch * codebooks, vocab], each codebook against its own table.
     fn headLogits(d: *const Depth, g: *Graph, h: Array) !Array {
         const dt = mlx.mlx_array_dtype(.{ .ctx = h.ctx });
-        const x = try g.astype(try g.reshape(h, &.{ @intCast(d.codebooks), d.dim }), .float32);
+        const x = try g.astype(h, .float32);
         const ms = try g.mean(try g.square(x), -1, true);
         const normed = try g.astype(try g.mul(try g.mul(x, try g.rsqrt(try g.addScalar(ms, d.eps))), d.head_norms), dt);
-        return g.reshape(try g.matmul(try g.expandDims(normed, 1), d.heads), &.{ @intCast(d.codebooks), @intCast(d.vocab) });
+        return g.reshape(try g.matmul(try g.expandDims(normed, 2), d.heads), &.{ -1, @intCast(d.vocab) });
     }
 
     /// Whole frames' input rows `[1, frames, hidden]`: each the sum of its codes' rows of `codebook_embedding`.
@@ -164,10 +177,10 @@ pub const Depth = struct {
             if (c >= d.vocab) return error.CodeOutOfRange;
             id.* = @intCast(c + @as(u32, @intCast(i % d.codebooks)) * d.vocab);
         }
-        const frames: c_int = @intCast(codes.len / d.codebooks);
+        const count: c_int = @intCast(codes.len / d.codebooks);
         const rows = try bases.blocks.embed.gatherRows(&g, &d.frame_table, try g.fromSlice(i32, ids, &.{@intCast(codes.len)}), .bfloat16);
-        const summed = try g.sum(try g.reshape(rows, &.{ frames, @intCast(d.codebooks), -1 }), 1, false);
-        return g.escape(try g.reshape(summed, &.{ 1, frames, -1 }));
+        const summed = try g.sum(try g.reshape(rows, &.{ count, @intCast(d.codebooks), -1 }), 1, false);
+        return g.escape(try g.reshape(summed, &.{ 1, count, -1 }));
     }
 };
 
@@ -180,7 +193,7 @@ fn stack(g: *Graph, xs: []const Array) !Array {
 
 /// mlx-vlm's `sample` per row of `logits` `[K, V]`: the repetition penalty over each row's own history (greedy too),
 /// then argmax at temperature 0, else temperature, log-softmax, top-k and a categorical draw.
-fn sample(g: *Graph, logits: Array, sp: Sampling, history: ?Array, pass: usize) !Array {
+fn sample(g: *Graph, logits: Array, sp: abi.SpeechSampling, history: ?Array, pass: usize) !Array {
     var scores = try g.astype(logits, .float32);
     if (history) |ids| {
         const picked = try g.takeAlong(scores, ids, 1);

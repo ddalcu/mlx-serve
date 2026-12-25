@@ -104,6 +104,10 @@ pub const State = struct {
     open: bool = false,
     samples: std.ArrayList(f32) = .empty,
     drawn: u64 = 0,
+    codes: [MAX_CODEBOOKS]u32 = undefined,
+    prepared: ?Prepared = null,
+
+    const Prepared = struct { slot: Machine.Slot, forwarded: bool = false };
 
     /// `reserved` = the model's reserved-token mask (null = none); the markers a turn emits are allowed through it.
     pub fn init(a: std.mem.Allocator, hooks: *const abi.SpeechHooks, model: *anyopaque, f: abi.SpeechFacts, placeholder_audio: u32, vocab: usize, reserved: ?mlx.mlx_array, last_prompt_id: u32, req: Request, seed: u64, s: mlx.mlx_stream) !State {
@@ -150,47 +154,144 @@ pub const State = struct {
         stop: bool = false,
     };
 
+    fn frameInput(st: *State, gen: *Generator) abi.SpeechFrame {
+        const f = st.machine.f;
+        const k = f.codebooks;
+        const window = @min(st.frames.items.len, @as(usize, f.repetition_window) * k);
+        var how = st.how;
+        how.key = st.how.key +% st.drawn *% 0x9E3779B97F4A7C15;
+        if (st.order.len >= (st.drawn + 1) * k) how.order = .of(st.order[st.drawn * k ..][0..k]);
+        return .{ .hidden = .{ .ctx = gen.last_hidden.ctx }, .how = how, .history = .of(st.frames.items[st.frames.items.len - window ..]), .out = &st.codes };
+    }
+
+    fn frameRows(st: *State) !mlx.mlx_array {
+        var input: abi.Array = .{};
+        try check(st.hooks.frame_rows(st.model, .of(st.codes[0..st.machine.f.codebooks]), &input));
+        return .{ .ctx = input.ctx };
+    }
+
+    fn frameSlot(st: *const State) Machine.Slot {
+        return .{ .frame = .{ .eos = st.codes[0] == st.machine.f.eos_code } };
+    }
+
+    fn textSlot(gen: *const Generator, tok: mlx.mlx_array) !Machine.Slot {
+        var v: i32 = 0;
+        try mlx.check(mlx.mlx_array_item_int32(&v, tok));
+        const id: u32 = @intCast(v);
+        return .{ .text = .{ .token = id, .eos = std.mem.indexOfScalar(u32, gen.eos_token_ids, id) != null } };
+    }
+
+    /// Same-model rows at a common step. Draw each speaker's text with
+    /// its own penalties and key, then read the resulting ids together.
+    pub fn prepare(gens: []const *Generator) !void {
+        const first = gens[0].speech.?;
+        const xfm = gens[0].xfm;
+        const max = abi.SpeechHooks.max_frames;
+        const n = gens.len;
+        const ops = @import("../../../mlx/ops.zig");
+        var g = ops.Graph.init(xfm.allocator, xfm.s);
+        defer g.deinit();
+        const frames = first.machine.wantsFrame();
+        if (frames) {
+            const draw = first.hooks.framesOf() orelse return;
+            var rows: [max]abi.SpeechFrame = undefined;
+            for (gens, 0..) |gen, i| rows[i] = gen.speech.?.frameInput(gen);
+            try check(draw(first.model, .of(rows[0..n])));
+            for (gens) |gen| gen.speech.?.prepared = .{ .slot = gen.speech.?.frameSlot() };
+        }
+        const b = xfm.plugin orelse return;
+        if (b.dist_peer != null or !xfm.config.plugin.?.parsed.caps.batches_decode or !mlx.streamIsGpu(xfm.s)) return;
+        for (gens) |gen| {
+            if (gen.xfm != xfm or gen.ctx.adapter_id != 0 or gen.step + 1 >= gen.max_tokens) return;
+        }
+        if (!frames) {
+            var ids: [max]mlx.mlx_array = undefined;
+            for (gens, 0..) |gen, i| ids[i] = try g.adopt(try gen.speech.?.sampleText(gen));
+            try ops.evalMany(ids[0..n]);
+            for (gens, ids[0..n]) |gen, tok| gen.speech.?.prepared = .{ .slot = try textSlot(gen, tok) };
+        }
+
+        // A stop token never enters the cache. Let next() settle the
+        // group individually in that case, reusing the sampled ids.
+        var wants_frame: [max]bool = undefined;
+        var ctxs: [max]*@import("../forward_ctx.zig").ForwardCtx = undefined;
+        var positions: [max]u32 = undefined;
+        var tokens: [max]u32 = undefined;
+        var inputs: [max]mlx.mlx_array = undefined;
+        for (gens, 0..) |gen, i| {
+            const st = gen.speech.?;
+            const slot = st.prepared.?.slot;
+            var next_machine = st.machine;
+            if (next_machine.after(slot)) return;
+            wants_frame[i] = next_machine.wantsFrame();
+            if (frames) inputs[i] = try g.adopt(try st.frameRows());
+            tokens[i] = if (frames) st.machine.f.frame_token else slot.text.token;
+            ctxs[i] = &gen.ctx;
+            positions[i] = @intCast(if (b.positions == .kv_step) gen.ctx.cache.step else gen.ctx.moe_seq_offset.*);
+        }
+        var hidden: ?[]mlx.mlx_array = null;
+        const embeds = if (frames) try g.concat(inputs[0..n], 0) else mlx.mlx_array{ .ctx = null };
+        const logits = try @import("../plugin/driver.zig").forwardBatchedEmbeds(xfm, b, tokens[0..n], ctxs[0..n], positions[0..n], &hidden, embeds);
+        defer xfm.allocator.free(logits);
+        defer xfm.allocator.free(hidden.?);
+        var pending: [max]mlx.mlx_array = undefined;
+        for (gens, logits, hidden.?, 0..) |gen, l, h, i| {
+            gen.ctx.moe_seq_offset.* += 1;
+            replacePending(gen, l, h);
+            gen.speech.?.prepared.?.forwarded = true;
+            pending[i] = if (wants_frame[i]) h else l;
+        }
+        try ops.asyncMany(pending[0..n]);
+    }
+
     /// Draws one slot from the last row, and unless it ends the turn (or the budget), forwards it.
     pub fn next(st: *State, gen: *Generator) !Out {
         const f = st.machine.f;
         const k = f.codebooks;
-        var out: Out = undefined;
+        const draw: Prepared = st.prepared orelse if (st.machine.wantsFrame()) blk: {
+            const r = st.frameInput(gen);
+            try check(st.hooks.frame(st.model, r.hidden, &r.how, r.history, r.out));
+            break :blk .{ .slot = st.frameSlot() };
+        } else blk: {
+            const tok = try st.sampleText(gen);
+            defer _ = mlx.mlx_array_free(tok);
+            try mlx.check(mlx.mlx_array_eval(tok));
+            break :blk .{ .slot = try textSlot(gen, tok) };
+        };
+        st.prepared = null;
+        var out = Out{
+            .token = if (draw.slot == .frame) f.frame_token else draw.slot.text.token,
+            .finished = st.machine.after(draw.slot),
+        };
         var rows: mlx.mlx_array = .{ .ctx = null };
         defer if (rows.ctx != null) {
             _ = mlx.mlx_array_free(rows);
         };
-        if (st.machine.wantsFrame()) {
-            var codes: [MAX_CODEBOOKS]u32 = undefined;
-            const window = @min(st.frames.items.len, @as(usize, f.repetition_window) * k);
-            var how = st.how;
-            how.key = st.how.key +% st.drawn *% 0x9E3779B97F4A7C15;
-            if (st.order.len >= (st.drawn + 1) * k) how.order = .of(st.order[st.drawn * k ..][0..k]);
-            st.drawn += 1;
-            try check(st.hooks.frame(st.model, .{ .ctx = gen.last_hidden.ctx }, &how, .of(st.frames.items[st.frames.items.len - window ..]), &codes));
-            const eos = codes[0] == f.eos_code;
-            out = .{ .token = f.frame_token, .finished = st.machine.after(.{ .frame = .{ .eos = eos } }) };
-            if (!eos) try st.frames.appendSlice(st.a, codes[0..k]);
-            var rows_abi: abi.Array = .{};
-            try check(st.hooks.frame_rows(st.model, .of(codes[0..k]), &rows_abi));
-            rows = .{ .ctx = rows_abi.ctx };
-            // The speech ends at its end-of-speech frame: the codec's tail goes out with it.
-            if (eos or st.frames.items.len / k - st.pushed >= CODEC_CHUNK) try st.push(&out, eos);
-        } else {
-            const token = try st.sampleText(gen);
-            const eos = for (gen.eos_token_ids) |e| {
-                if (e == token) break true;
-            } else false;
-            out = .{ .token = token, .finished = st.machine.after(.{ .text = .{ .token = token, .eos = eos } }) };
-            out.stop = out.finished;
-            try st.text_window.append(st.a, token);
-            if (st.text_window.items.len > TEXT_WINDOW) _ = st.text_window.orderedRemove(0);
+        switch (draw.slot) {
+            .frame => |fr| {
+                st.drawn += 1;
+                if (!fr.eos) try st.frames.appendSlice(st.a, st.codes[0..k]);
+                if (!draw.forwarded) rows = try st.frameRows();
+                if (fr.eos or st.frames.items.len / k - st.pushed >= CODEC_CHUNK) try st.push(&out, fr.eos);
+            },
+            .text => |t| {
+                out.stop = out.finished;
+                try st.text_window.append(st.a, t.token);
+                if (st.text_window.items.len > TEXT_WINDOW) _ = st.text_window.orderedRemove(0);
+            },
         }
         gen.advanceStep(1);
         if (out.finished or gen.step >= gen.max_tokens) {
             gen.finish_reason = if (out.finished) "stop" else "length";
             out.finished = true;
             try st.finishTurn(&out);
-        } else try forward(gen, out.token, rows);
+        } else if (!draw.forwarded) {
+            try forward(gen, out.token, rows);
+            // Submit only the next slot's input while the host prepares its
+            // depth decoder or visits other speakers. Speech skips the LM head.
+            const pending = if (st.machine.wantsFrame()) gen.last_hidden else gen.pending_logits;
+            try @import("../../../mlx/ops.zig").asyncMany(&.{pending});
+        }
         return out;
     }
 
@@ -219,7 +320,7 @@ pub const State = struct {
         out.samples = st.samples.items[0..len];
     }
 
-    fn sampleText(st: *State, gen: *Generator) !u32 {
+    fn sampleText(st: *State, gen: *Generator) !mlx.mlx_array {
         var sampling = gen.sampling;
         sampling.suppress_mask = st.mask;
         defer gen.sampling.draw +%= 1;
@@ -229,12 +330,7 @@ pub const State = struct {
             try applyPenalties(&pen, gen.pending_logits, st.text_window.items, sampling, gen.xfm.s);
             break :blk pen;
         } else gen.pending_logits;
-        const tok = sampleTokenLazy(logits, sampling, gen.xfm.s);
-        defer _ = mlx.mlx_array_free(tok);
-        try mlx.check(mlx.mlx_array_eval(tok));
-        var v: i32 = 0;
-        try mlx.check(mlx.mlx_array_item_int32(&v, tok));
-        return @intCast(v);
+        return sampleTokenLazy(logits, sampling, gen.xfm.s);
     }
 };
 
@@ -248,6 +344,10 @@ fn forward(gen: *Generator, token: u32, rows: mlx.mlx_array) !void {
     var hidden = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(hidden);
     const logits = try gen.xfm.forwardWithCapture(&gen.ctx, ids, &hidden);
+    replacePending(gen, logits, hidden);
+}
+
+fn replacePending(gen: *Generator, logits: mlx.mlx_array, hidden: mlx.mlx_array) void {
     if (gen.has_pending_logits) _ = mlx.mlx_array_free(gen.pending_logits);
     if (gen.has_last_hidden) _ = mlx.mlx_array_free(gen.last_hidden);
     gen.pending_logits = logits;
@@ -476,6 +576,28 @@ test "speech codec: a turn ending right after a regular push still releases the 
     try testing.expectEqual(@as(usize, 2), FakeCodec.opened);
     try st.finishTurn(&out);
     try testing.expectEqual([2]usize{ 0, 1 }, FakeCodec.pushes[3]);
+}
+
+test "speech consumes each grouped text choice once and ends on the stop token" {
+    var dummy: u8 = 0;
+    var st: State = .{ .a = testing.allocator, .hooks = &FakeCodec.hooks, .model = &dummy, .machine = Machine.init(facts, 7, null), .how = .{}, .order = &.{}, .mask = .{ .ctx = null } };
+    defer st.text_window.deinit(st.a);
+    var gen: Generator = undefined;
+    gen.step = 0;
+    gen.completion_tokens = 0;
+    gen.last_cache_clear_step = 0;
+    gen.max_tokens = 12;
+
+    st.prepared = .{ .slot = .{ .text = .{ .token = 54, .eos = false } }, .forwarded = true };
+    const word = try st.next(&gen);
+    try testing.expect(word.token == 54 and !word.finished and !word.stop);
+    try testing.expect(st.prepared == null);
+
+    st.prepared = .{ .slot = .{ .text = .{ .token = facts.text_end, .eos = true } } };
+    const end = try st.next(&gen);
+    try testing.expect(end.finished and end.stop);
+    try testing.expect(st.prepared == null and gen.step == 2 and gen.completion_tokens == 2);
+    try testing.expectEqualSlices(u32, &.{ 54, facts.text_end }, st.text_window.items);
 }
 
 test "speech facts: a plugin's codebook count must fit the frame the host draws into" {

@@ -85,5 +85,4 @@ pub fn unloadResident(self: *LoadedModel) void {
     if (self.bytes_resident > 0) registry.generations().last_unload.record(registry.monotonicMs(), self.bytes_resident);
     self.bytes_resident = 0;
     self.bytes_live = 0;
-    self.gen_held = 0;
 }

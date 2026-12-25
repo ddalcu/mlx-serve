@@ -36,7 +36,7 @@ Pack: `ddalcu/MiniMax-H3-Image-MLX-Serve-4bit`, converter `tests/convert_minimax
 - The VAE decoder runs in f32 as released. On CUDA its blocks multiply in bf16 around an f32 stream (`bf16_blocks`),
   a few tiles at a time; a bf16 stream would err by more than the picture's 8-bit rounding.
 - The pack has one schedule, so a kept DiT still frees its modulation weights: `scheduleTs` holds the steps and the
-  references' clock, and other adapters reload the DiT. A load that fails releases the whole set.
+  references' clock, and other adapters reload the DiT. A load that fails before the DiT is in releases the whole set.
 
 ## Fixtures
 - `conformanceFixture`: H3's tiny DiT without audio and two PDD heads, H3's tiny text encoder, a one-block image VAE

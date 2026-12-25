@@ -15,6 +15,8 @@ const attn256 = @import("attn256.zig");
 const row_attn = @import("row_attn.zig");
 const lane_attn = @import("lane_attn.zig");
 const kvq = @import("kv_quant_attn.zig");
+const kvq_sym8 = @import("kv_quant_sym8_attn.zig");
+const kv_quant = @import("kv_quant.zig");
 const nax = @import("nax_attention.zig");
 const batched = @import("batched.zig");
 const verify_projection = @import("../linear/verify_projection.zig");
@@ -3321,6 +3323,1282 @@ const batched_merge_registrations = .{
     .{ "msv_batched_desc_merge f16 (2 chunks, DK 128)", bd_merge_f16_128_c, qk(&.{ .{ 8, 8, 8 }, .{ 6, 8, 16 } }) },
 };
 
+// ── sym_i8 (gs=16, FP16 scales, zero bias) KV quant/dequant/append & packed attention ──
+
+fn rintEven(x: f32) f32 {
+    const f = @floor(x);
+    const frac = x - f;
+    if (frac > 0.5) return f + 1.0;
+    if (frac < 0.5) return f;
+    const fi: i64 = @intFromFloat(f);
+    return if (@rem(fi, 2) == 0) f else f + 1.0;
+}
+
+const Sym8Packed = struct {
+    words: []f64,
+    scales: []f64,
+    w: []f64,
+};
+
+fn drawSym8(a: std.mem.Allocator, rng: std.Random, rows: usize, cols: usize, gs: usize, stress: bool, plant_scales: bool) !Sym8Packed {
+    const wpr = cols / 4;
+    const gpr = cols / gs;
+    const words = try a.alloc(f64, rows * wpr);
+    const scales = try a.alloc(f64, rows * gpr);
+    const w = try a.alloc(f64, rows * cols);
+    if (stress) {
+        @memset(scales, 1.0);
+    } else {
+        for (scales) |*sc| sc.* = host.rt(.float16, (0.5 + rng.float(f64)) * 0.02);
+    }
+    if (plant_scales) {
+        host.plant(scales, rows, gpr);
+        if (rows > 8) host.plant(scales[(rows / 2) * gpr ..], rows - rows / 2, gpr);
+    }
+
+    const codes = try a.alloc(i8, rows * cols);
+    defer a.free(codes);
+    for (codes) |*c| c.* = if (stress) @intCast(rng.intRangeAtMost(i32, 0, 14)) else @intCast(rng.intRangeAtMost(i32, -127, 127));
+    if (stress) {
+        const half = cols / 2;
+        for (0..rows) |r| for (0..half) |j| {
+            codes[r * cols + half + j] = codes[r * cols + j] + @as(i8, if (j < 2) @intCast(rng.uintLessThan(u32, 2)) else 0);
+        };
+    }
+    for (0..rows) |r| {
+        for (0..wpr) |wi| {
+            const b0: u32 = @as(u8, @bitCast(codes[r * cols + wi * 4 + 0]));
+            const b1: u32 = @as(u8, @bitCast(codes[r * cols + wi * 4 + 1]));
+            const b2: u32 = @as(u8, @bitCast(codes[r * cols + wi * 4 + 2]));
+            const b3: u32 = @as(u8, @bitCast(codes[r * cols + wi * 4 + 3]));
+            words[r * wpr + wi] = @floatFromInt(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        }
+        for (0..cols) |c| {
+            const sc = scales[r * gpr + c / gs];
+            const s_eff: f64 = if (std.math.isFinite(sc)) sc else 0.0;
+            w[r * cols + c] = @as(f64, @floatFromInt(codes[r * cols + c])) * s_eff;
+        }
+    }
+    return .{ .words = words, .scales = scales, .w = w };
+}
+
+fn sym8QuantRowRef(src: []const f64, dim: usize, gs: usize, out_words: []f64, out_scales: []f64) void {
+    const ng = dim / gs;
+    const g_words = gs / 4;
+    for (0..ng) |g| {
+        var peak: f32 = 0.0;
+        for (0..gs) |j| {
+            const vf: f32 = @floatCast(src[g * gs + j]);
+            if (std.math.isFinite(vf)) peak = @max(peak, @abs(vf));
+        }
+        var sc_h: f16 = 0.0;
+        var sc: f32 = 0.0;
+        if (peak > 0.0) {
+            const raw: f32 = @min(peak / 127.0, 65504.0);
+            sc_h = @floatCast(raw);
+            sc = @floatCast(sc_h);
+            if (sc == 0.0) {
+                sc_h = @bitCast(@as(u16, 1));
+                sc = @floatCast(sc_h);
+            }
+        }
+        out_scales[g] = @as(f64, sc);
+        for (0..g_words) |wi| {
+            var word: u32 = 0;
+            for (0..4) |u| {
+                const vf: f32 = @floatCast(src[g * gs + wi * 4 + u]);
+                const qi: i8 = if (!std.math.isFinite(vf) or sc == 0.0)
+                    0
+                else
+                    @intFromFloat(std.math.clamp(rintEven(vf / sc), -127.0, 127.0));
+                word |= @as(u32, @as(u8, @bitCast(qi))) << @intCast(u * 8);
+            }
+            out_words[g * g_words + wi] = @floatFromInt(word);
+        }
+    }
+}
+
+const Sym8KvKind = enum { quant, dequant, append };
+const Sym8KvCfg = struct { kind: Sym8KvKind, dt: mlx.mlx_dtype = .bfloat16 };
+
+const sym8_quant_launch = metal.Launch{
+    .name = "msv_kv_sym_i8_quantize",
+    .inputs = &.{"x"},
+    .outputs = &.{ "q_out", "sc_out" },
+    .source = kv_quant.SYM8_KV_QUANT_SOURCE,
+    .contiguous = true,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const sym8_dequant_launch = metal.Launch{
+    .name = "msv_kv_sym_i8_dequantize",
+    .inputs = &.{ "q", "sc" },
+    .outputs = &.{"out"},
+    .source = kv_quant.SYM8_KV_DEQUANT_SOURCE,
+    .contiguous = true,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const sym8_append_launch = metal.Launch{
+    .name = "msv_kv_sym_i8_append",
+    .inputs = &.{ "src_k", "src_v" },
+    .outputs = &.{ "k_q", "k_sc", "v_q", "v_sc" },
+    .source = kv_quant.SYM8_KV_APPEND_SOURCE,
+    .contiguous = false,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+fn sym8QuantWordsCount(sh: Shape) usize {
+    return sh.rows * (sh.n / 4);
+}
+fn sym8QuantGroupsCount(sh: Shape) usize {
+    return sh.rows * (sh.n / sh.k);
+}
+fn sym8AppendWordsCount(sh: Shape) usize {
+    return 2 * sh.rows * (sh.n / 4);
+}
+fn sym8AppendGroupsCount(sh: Shape) usize {
+    return 2 * sh.rows * (sh.n / sh.k);
+}
+
+const sym8_quant_outs = [_]spec.Part{
+    .{ .elem = .u32, .count = sym8QuantWordsCount },
+    .{ .elem = .f16, .count = sym8QuantGroupsCount },
+};
+const sym8_append_outs = [_]spec.Part{
+    .{ .elem = .u32, .count = sym8AppendWordsCount },
+    .{ .elem = .f16, .count = sym8AppendGroupsCount },
+    .{ .elem = .u32, .count = sym8AppendWordsCount },
+    .{ .elem = .f16, .count = sym8AppendGroupsCount },
+};
+
+/// Contract harness for `msv_kv_sym_i8_{quantize,dequantize,append}`.
+/// `shape.rows`: rows (or S for append at B=1, H=2); `shape.n`: head dim D; `shape.k`: group_size (16).
+const Sym8Kv = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    cfg: Sym8KvCfg,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    xk: []f64 = &.{},
+    xv: []f64 = &.{},
+    packed_in: Sym8Packed = undefined,
+    args: [2]mlx.mlx_array = undefined,
+    views: [2]mlx.mlx_array = .{ .{ .ctx = null }, .{ .ctx = null } },
+
+    fn init(a: std.mem.Allocator, launch: *const metal.Launch, cfg: Sym8KvCfg) Sym8Kv {
+        return .{ .rig = metal.Rig.init(a), .launch = launch, .cfg = cfg, .arena = .init(a) };
+    }
+
+    fn freeViews(self: *Sym8Kv) void {
+        for (&self.views) |*v| if (v.ctx != null) {
+            _ = mlx.mlx_array_free(v.*);
+            v.* = .{ .ctx = null };
+        };
+    }
+
+    pub fn deinit(self: *Sym8Kv) void {
+        self.freeViews();
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const Sym8Kv, shape: Shape) ?metal.Geometry {
+        const c = self.cfg;
+        if (shape.rows == 0 or shape.n == 0 or shape.k != 16 or shape.n % shape.k != 0) return null;
+        const rows = cInt(shape.rows);
+        const dim = cInt(shape.n);
+        const gs = cInt(shape.k);
+        const words = @divExact(dim, 4);
+        const groups = @divExact(dim, gs);
+        switch (c.kind) {
+            .quant => {
+                const gx = groups * 32;
+                var g = metal.Geometry{ .grid = .{ gx, rows, 1 }, .tg = .{ @min(gx, 256), 1, 1 } };
+                g.out(&.{ rows, words }, .uint32);
+                g.out(&.{ rows, groups }, .float16);
+                g.dtype("T", c.dt);
+                g.int("GS", gs);
+                return g;
+            },
+            .dequant => {
+                const tg_x = @min(words, 128);
+                const tg_y = @min(rows, @divTrunc(256, tg_x));
+                var g = metal.Geometry{ .grid = .{ words, rows, 1 }, .tg = .{ tg_x, tg_y, 1 } };
+                g.out(&.{ rows, dim }, c.dt);
+                g.dtype("T", c.dt);
+                g.int("GS", gs);
+                return g;
+            },
+            .append => {
+                const h: c_int = 2;
+                const gx = 2 * groups * 32;
+                var g = metal.Geometry{ .grid = .{ gx, h * rows, 1 }, .tg = .{ @min(gx, 256), 1, 1 } };
+                g.out(&.{ 1, h, rows, words }, .uint32);
+                g.out(&.{ 1, h, rows, groups }, .float16);
+                g.out(&.{ 1, h, rows, words }, .uint32);
+                g.out(&.{ 1, h, rows, groups }, .float16);
+                g.dtype("T", c.dt);
+                g.int("GS", gs);
+                return g;
+            },
+        }
+    }
+
+    pub fn prepare(self: *Sym8Kv, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        self.freeViews();
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const c = self.cfg;
+        self.rig.reset();
+        const rig = &self.rig;
+        switch (c.kind) {
+            .quant => {
+                self.xk = try host.uniform(a, rng, shape.rows * shape.n, -4, 4, c.dt);
+                if (fill == .nonfinite) host.plant(self.xk, shape.rows, shape.n);
+                self.args[0] = try rig.input(c.dt, &.{ cInt(shape.rows), cInt(shape.n) }, self.xk);
+            },
+            .dequant => {
+                self.packed_in = try drawSym8(a, rng, shape.rows, shape.n, shape.k, false, fill == .nonfinite);
+                self.args[0] = try rig.input(.uint32, &.{ cInt(shape.rows), cInt(shape.n / 4) }, self.packed_in.words);
+                self.args[1] = try rig.input(.float16, &.{ cInt(shape.rows), cInt(shape.n / shape.k) }, self.packed_in.scales);
+            },
+            .append => {
+                const h: usize = 2;
+                const seq = shape.rows;
+                self.xk = try host.uniform(a, rng, h * seq * shape.n, -4, 4, c.dt);
+                self.xv = try host.uniform(a, rng, h * seq * shape.n, -4, 4, c.dt);
+                if (fill == .nonfinite) {
+                    host.plant(self.xk, h * seq, shape.n);
+                    host.plant(self.xv, h * seq, shape.n);
+                }
+                // Bind transposed [1, S, H, D] -> [1, H, S, D] views to exercise strided input reads.
+                for ([_][]const f64{ self.xk, self.xv }, 0..) |src, idx| {
+                    const tr = try a.alloc(f64, src.len);
+                    for (0..h) |hh| for (0..seq) |s_i| {
+                        @memcpy(tr[(s_i * h + hh) * shape.n ..][0..shape.n], src[(hh * seq + s_i) * shape.n ..][0..shape.n]);
+                    };
+                    const base = try rig.input(c.dt, &.{ 1, cInt(seq), cInt(h), cInt(shape.n) }, tr);
+                    self.views[idx] = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_transpose_axes(&self.views[idx], base, &[_]c_int{ 0, 2, 1, 3 }, 4, rig.stream()));
+                    self.args[idx] = self.views[idx];
+                }
+            },
+        }
+        return true;
+    }
+
+    pub fn run(self: *Sym8Kv) !void {
+        const nargs: usize = if (self.cfg.kind == .quant) 1 else 2;
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..nargs]);
+    }
+
+    pub fn count(self: *const Sym8Kv) usize {
+        const sh = self.shape;
+        return switch (self.cfg.kind) {
+            .quant => sym8QuantWordsCount(sh) + sym8QuantGroupsCount(sh),
+            .dequant => sh.rows * sh.n,
+            .append => 2 * (sym8AppendWordsCount(sh) + sym8AppendGroupsCount(sh)),
+        };
+    }
+
+    pub fn reference(self: *const Sym8Kv, want: []f64, mag: []f64) !void {
+        const sh = self.shape;
+        const c = self.cfg;
+        @memset(mag, 0);
+        switch (c.kind) {
+            .quant => {
+                const nw = sym8QuantWordsCount(sh);
+                const wpr = sh.n / 4;
+                const gpr = sh.n / sh.k;
+                for (0..sh.rows) |r| {
+                    sym8QuantRowRef(self.xk[r * sh.n ..][0..sh.n], sh.n, sh.k, want[r * wpr ..][0..wpr], want[nw + r * gpr ..][0..gpr]);
+                }
+            },
+            .dequant => {
+                const lim: f64 = if (c.dt == .float16) 65504.0 else 127.0 * 65504.0;
+                for (want, self.packed_in.w) |*o, v| {
+                    o.* = host.rt(c.dt, std.math.clamp(v, -lim, lim));
+                }
+            },
+            .append => {
+                const rows = 2 * sh.rows;
+                const nw = sym8AppendWordsCount(sh);
+                const ng = sym8AppendGroupsCount(sh);
+                const wpr = sh.n / 4;
+                const gpr = sh.n / sh.k;
+                for (0..rows) |r| {
+                    sym8QuantRowRef(self.xk[r * sh.n ..][0..sh.n], sh.n, sh.k, want[r * wpr ..][0..wpr], want[nw + r * gpr ..][0..gpr]);
+                    sym8QuantRowRef(self.xv[r * sh.n ..][0..sh.n], sh.n, sh.k, want[nw + ng + r * wpr ..][0..wpr], want[2 * nw + ng + r * gpr ..][0..gpr]);
+                }
+            },
+        }
+    }
+
+    pub fn check(self: *Sym8Kv, at: spec.Gate) !?[]const u8 {
+        if (at != .nonfinite) return null;
+        const n = self.count();
+        const a = self.rig.a;
+        const want = try a.alloc(f64, n);
+        defer a.free(want);
+        const mag = try a.alloc(f64, n);
+        defer a.free(mag);
+        try self.reference(want, mag);
+        const sp = sym8KvSpec("check", self.cfg, &.{self.shape});
+        const bytes = self.rig.outputBytes();
+        for (want, 0..) |w, i| {
+            const got = spec.readOut(sp, self.shape, bytes, i).v;
+            if (!std.math.isFinite(got)) return "non-finite output survived sanitization";
+            if (got != w) return "sanitized output differs from float64 reference";
+        }
+        return null;
+    }
+
+    fn wrapper(self: *Sym8Kv) ![]const u8 {
+        const st = self.rig.stream();
+        const gs: u32 = @intCast(self.shape.k);
+        switch (self.cfg.kind) {
+            .quant => {
+                var res = try kv_quant.quantizeSymI8(st, self.args[0], gs);
+                defer res.deinit();
+                return self.rig.bytesOf(&.{ res.q, res.scales });
+            },
+            .dequant => {
+                const res = try kv_quant.dequantizeSymI8(st, self.args[0], self.args[1], gs, self.cfg.dt);
+                defer _ = mlx.mlx_array_free(res);
+                return self.rig.bytesOf(&.{res});
+            },
+            .append => {
+                var res = try kv_quant.quantizeSymI8Pair(st, self.args[0], self.args[1], gs);
+                defer res.deinit();
+                return self.rig.bytesOf(&.{ res.k.q, res.k.scales, res.v.q, res.v.scales });
+            },
+        }
+    }
+};
+
+fn sym8KvSpec(comptime name: []const u8, cfg: Sym8KvCfg, served: []const Shape) spec.Spec {
+    return .{
+        .name = name,
+        .accum = .none,
+        .depth = host.depthOne,
+        .out = switch (cfg.kind) {
+            .dequant => host.elemOf(cfg.dt),
+            .quant, .append => .u32,
+        },
+        .outs = switch (cfg.kind) {
+            .quant => &sym8_quant_outs,
+            .dequant => &.{},
+            .append => &sym8_append_outs,
+        },
+        .nan = .{
+            .stated = if (cfg.kind == .dequant)
+                "non-finite fp16 scales sanitize to zero"
+            else
+                "non-finite inputs quantize to zero and are excluded from group absmax",
+        },
+        .served = served,
+    };
+}
+
+const sym8_kv_registrations = .{
+    .{ "msv_kv_sym_i8_quantize bf16 (D 256, GS 16)", Sym8KvCfg{ .kind = .quant, .dt = .bfloat16 }, qk(&.{ .{ 4, 256, 16 }, .{ 16, 128, 16 } }), &sym8_quant_launch },
+    .{ "msv_kv_sym_i8_quantize f16 (D 256, GS 16)", Sym8KvCfg{ .kind = .quant, .dt = .float16 }, qk(&.{.{ 4, 256, 16 }}), &sym8_quant_launch },
+    .{ "msv_kv_sym_i8_dequantize bf16 (D 256, GS 16)", Sym8KvCfg{ .kind = .dequant, .dt = .bfloat16 }, qk(&.{ .{ 4, 256, 16 }, .{ 16, 128, 16 } }), &sym8_dequant_launch },
+    .{ "msv_kv_sym_i8_dequantize f16 (D 256, GS 16)", Sym8KvCfg{ .kind = .dequant, .dt = .float16 }, qk(&.{.{ 4, 256, 16 }}), &sym8_dequant_launch },
+    .{ "msv_kv_sym_i8_append bf16 (D 256, GS 16, strided 4D)", Sym8KvCfg{ .kind = .append, .dt = .bfloat16 }, qk(&.{ .{ 4, 256, 16 }, .{ 1, 256, 16 } }), &sym8_append_launch },
+    .{ "msv_kv_sym_i8_append f16 (D 128, GS 16, strided 4D)", Sym8KvCfg{ .kind = .append, .dt = .float16 }, qk(&.{.{ 4, 128, 16 }}), &sym8_append_launch },
+};
+
+const Sym8MaskKind = enum { none, add_row, bool_row };
+const QkvSym8Cfg = struct {
+    kind: QkvKind,
+    dt: mlx.mlx_dtype = .bfloat16,
+    gs: usize = 16,
+    dk: usize,
+    gqa: usize,
+    mask: Sym8MaskKind = .none,
+};
+
+fn qkvSym8DecBlock(gqa: usize, dk: usize) ?usize {
+    const b = kvq_sym8.qkvDecSym8BlockFor(cInt(gqa), cInt(dk)) orelse return null;
+    return @intCast(b);
+}
+
+fn qkvSym8Launch(comptime kind: QkvKind, comptime tg: u32, comptime m: u32) metal.Launch {
+    return switch (kind) {
+        .dec => .{
+            .name = "qkv_attn_dec_sym8",
+            .inputs = &.{ "q", "kq", "ksc", "vq", "vsc", "scl", "tk", "msk" },
+            .outputs = &.{ "m_out", "l_out", "o_out" },
+            .source = kvq_sym8.QKV_DEC_SYM8_KERNEL_SOURCE,
+            .contiguous = false,
+            .tg_bytes = tg,
+            .m1 = m,
+            .m2 = m,
+        },
+        .mma => .{
+            .name = "qkv_attn_dec_mma_sym8",
+            .inputs = &.{ "q", "kq", "ksc", "vq", "vsc", "scl", "tk", "msk" },
+            .outputs = &.{ "m_out", "l_out", "o_out" },
+            .source = kvq_sym8.QKV_DEC_MMA_SYM8_KERNEL_SOURCE,
+            .header = "#include <metal_simdgroup_matrix>\n",
+            .contiguous = false,
+            .tg_bytes = tg,
+            .m1 = m,
+            .m2 = m,
+        },
+        .verify => .{
+            .name = "qkv_attn_verify_sym8",
+            .inputs = &.{ "q", "kq", "ksc", "vq", "vsc", "scl", "tk" },
+            .outputs = &.{ "m_out", "l_out", "o_out" },
+            .source = kvq_sym8.QKV_VERIFY_SYM8_KERNEL_SOURCE,
+            .contiguous = false,
+            .tg_bytes = tg,
+            .m1 = m,
+            .m2 = m,
+        },
+        .mpp => .{
+            .name = "msv_qkv_mpp_sym8",
+            .inputs = &.{ "q", "kq", "ksc", "vq", "vsc", "scl", "tk" },
+            .outputs = &.{ "m_out", "l_out", "o_out" },
+            .source = kvq_sym8.QKV_MPP_SYM8_KERNEL_SOURCE,
+            .header = qsa_score.QSA_SCORE_KERNEL_HEADER,
+            .contiguous = false,
+            .tg_bytes = tg,
+            .offline = false,
+            .min_gen = 16,
+        },
+    };
+}
+
+/// Packed sym_i8 (gs=16, FP16 scales, zero bias) attention contract harness.
+const QkvSym8 = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    cfg: QkvSym8Cfg,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    cap: usize = 0,
+    scale: f64 = 0,
+    q: []f64 = &.{},
+    kq: Sym8Packed = undefined,
+    vq: Sym8Packed = undefined,
+    kv: [2][]f64 = undefined,
+    ke: [2][]f64 = undefined,
+    mask: []f64 = &.{},
+    mask_bool: []bool = &.{},
+    args: [8]mlx.mlx_array = undefined,
+    owned: [5]mlx.mlx_array = @splat(.{ .ctx = null }),
+
+    fn init(a: std.mem.Allocator, launch: *const metal.Launch, cfg: QkvSym8Cfg) QkvSym8 {
+        return .{ .rig = metal.Rig.init(a), .launch = launch, .cfg = cfg, .arena = .init(a) };
+    }
+
+    fn freeOwned(self: *QkvSym8) void {
+        for (&self.owned) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = .{ .ctx = null };
+        };
+    }
+
+    pub fn deinit(self: *QkvSym8) void {
+        self.freeOwned();
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    fn mpad(self: *const QkvSym8, tq: usize) usize {
+        return (self.cfg.gqa * tq + 7) / 8 * 8;
+    }
+
+    fn grid(self: *const QkvSym8, shape: Shape) ?[2]usize {
+        const c = self.cfg;
+        const tq = shape.n;
+        const tk = shape.k;
+        if (tk < tq or tq < 1 or tq > 8) return null;
+        switch (c.kind) {
+            .dec => {
+                if (tq != 1) return null;
+                const b = qkvSym8DecBlock(c.gqa, c.dk) orelse return null;
+                return .{ shape.rows * c.gqa, (tk + b - 1) / b };
+            },
+            .mma => {
+                if (tq != 1 or !kvq.qkvDecMmaFits(cInt(c.gqa), cInt(c.dk), cInt(c.dk), cInt(c.gs))) return null;
+                return .{ shape.rows * c.gqa, @intCast(kvq.qkvDecMmaSplits(cInt(tk))) };
+            },
+            .verify => {
+                if (tq < 2 or c.gqa * tq > QKV_NT) return null;
+                const b = qkvVerifyBlock(c.gqa * tq) orelse return null;
+                return .{ shape.rows * c.gqa * tq, (tk + b - 1) / b };
+            },
+            .mpp => {
+                if (self.mpad(tq) > @as(usize, @intCast(kvq_sym8.QKV_MPP_SYM8_MAX_MPAD))) return null;
+                return .{ shape.rows * self.mpad(tq), mppSplits(tk) };
+            },
+        }
+    }
+
+    fn block(self: *const QkvSym8, tq: usize) usize {
+        return switch (self.cfg.kind) {
+            .dec => qkvSym8DecBlock(self.cfg.gqa, self.cfg.dk).?,
+            .mma => blk: {
+                const ns: usize = @intCast(kvq.qkvDecMmaSplits(cInt(self.shape.k)));
+                break :blk 4 * (((self.shape.k + ns * 4 - 1) / (ns * 4) + 7) / 8 * 8);
+            },
+            .verify => qkvVerifyBlock(self.cfg.gqa * tq).?,
+            .mpp => MPP_PAGE,
+        };
+    }
+
+    fn maskCode(m: Sym8MaskKind) usize {
+        return switch (m) {
+            .none => 0,
+            .add_row => 1,
+            .bool_row => 3,
+        };
+    }
+
+    pub fn geometry(self: *const QkvSym8, shape: Shape) ?metal.Geometry {
+        const c = self.cfg;
+        const rb = self.grid(shape) orelse return null;
+        const hkv = cInt(shape.rows);
+        const nb = cInt(rb[1]);
+        const dk = cInt(c.dk);
+        var g = metal.Geometry{
+            .grid = .{ if (c.kind == .mpp) 256 else QKV_NT, hkv, nb },
+            .tg = .{ if (c.kind == .mpp) 256 else QKV_NT, 1, 1 },
+        };
+        if (c.kind == .mpp) {
+            const m = cInt(self.mpad(shape.n));
+            g.out(&.{ hkv, nb, m }, .float32);
+            g.out(&.{ hkv, nb, m }, .float32);
+            g.out(&.{ hkv, nb, m, dk }, .float32);
+        } else {
+            const rows = cInt(rb[0]);
+            g.out(&.{ rows, nb }, .float32);
+            g.out(&.{ rows, nb }, .float32);
+            g.out(&.{ rows, nb, dk }, .float32);
+        }
+        g.dtype("T", c.dt);
+        g.int("GS", c.gs);
+        g.int("DK", c.dk);
+        if (c.kind != .mpp) g.int("DV", c.dk);
+        g.int("GQA", c.gqa);
+        switch (c.kind) {
+            .dec => {
+                g.int("BLOCK", self.block(1));
+                g.int("HAS_MASK", maskCode(c.mask));
+            },
+            .mma => g.int("HAS_MASK", maskCode(c.mask)),
+            .verify => {
+                g.int("TQ", shape.n);
+                g.int("BLOCK", self.block(shape.n));
+            },
+            .mpp => {
+                g.int("TQ", shape.n);
+                g.int("MPAD", self.mpad(shape.n));
+            },
+        }
+        return g;
+    }
+
+    pub fn prepare(self: *QkvSym8, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        self.freeOwned();
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const c = self.cfg;
+        const hkv = shape.rows;
+        const tq = shape.n;
+        const tk = shape.k;
+        self.cap = tk + 40;
+        self.scale = host.rt(.float32, 1 / @sqrt(@as(f64, @floatFromInt(c.dk))));
+        const rows = hkv * self.cap;
+        if (fill == .stress) {
+            self.q = try a.alloc(f64, hkv * c.gqa * tq * c.dk);
+            for (self.q, 0..) |*x, i| x.* = if (i % c.dk < c.dk / 2) 151 else -151;
+        } else {
+            self.q = try host.uniform(a, rng, hkv * c.gqa * tq * c.dk, -2, 2, c.dt);
+        }
+        if (fill == .nonfinite) host.plant(self.q, hkv * c.gqa * tq, c.dk);
+        for ([_]*Sym8Packed{ &self.kq, &self.vq }, 0..) |qt, i| {
+            // Plant non-finite FP16 scales in nonfinite mode to prove scale sanitization alongside Q propagation.
+            qt.* = try drawSym8(a, rng, rows, c.dk, c.gs, fill == .stress and i == 0, fill == .nonfinite);
+            self.kv[i] = try a.alloc(f64, qt.w.len);
+            self.ke[i] = try a.alloc(f64, qt.w.len);
+            const lim: f64 = if (c.dt == .float16) 65504.0 else 127.0 * 65504.0;
+            for (self.kv[i], self.ke[i], qt.w) |*v, *e, w| {
+                const wc = std.math.clamp(w, -lim, lim);
+                const x = host.Val{ .v = wc, .e = host.U * @abs(wc) };
+                const r = if (c.kind == .mpp) host.round(c.dt, x) else x;
+                v.* = r.v;
+                e.* = r.e;
+            }
+        }
+        self.mask = try a.alloc(f64, tk);
+        self.mask_bool = try a.alloc(bool, tk);
+        for (self.mask, self.mask_bool, 0..) |*m, *mb, t| {
+            m.* = if (t < 3) -inf else if (t % 7 == 0) -2.5 else 0;
+            mb.* = t >= 3 and t % 5 != 0;
+        }
+        try self.bind();
+        return true;
+    }
+
+    fn bind(self: *QkvSym8) !void {
+        const rig = &self.rig;
+        rig.reset();
+        const c = self.cfg;
+        const hkv = cInt(self.shape.rows);
+        const tq = self.shape.n;
+        const st = rig.stream();
+        const a = self.arena.allocator();
+        if (c.kind == .mpp) {
+            const mp = self.mpad(tq);
+            const mr = c.gqa * tq;
+            const qp = try a.alloc(f64, self.shape.rows * mp * c.dk);
+            @memset(qp, 0);
+            for (0..self.shape.rows) |hk| for (0..mr) |m| @memcpy(qp[(hk * mp + m) * c.dk ..][0..c.dk], self.q[(hk * mr + m) * c.dk ..][0..c.dk]);
+            self.args[0] = try rig.input(c.dt, &.{ hkv, cInt(mp), cInt(c.dk) }, qp);
+        } else {
+            self.args[0] = try rig.input(c.dt, &.{ 1, hkv * cInt(c.gqa), cInt(tq), cInt(c.dk) }, self.q);
+        }
+        const cap = cInt(self.cap);
+        const tk = cInt(self.shape.k);
+        const wpr = cInt(c.dk / 4);
+        const gpr = cInt(c.dk / c.gs);
+        for ([_]*const Sym8Packed{ &self.kq, &self.vq }, 0..) |qt, i| {
+            const parts = [_]struct { mlx.mlx_dtype, c_int, []const f64 }{ .{ .uint32, wpr, qt.words }, .{ .float16, gpr, qt.scales } };
+            for (parts, 0..) |p, j| {
+                const full = try rig.input(p[0], &.{ 1, hkv, cap, p[1] }, p[2]);
+                const o = &self.owned[i * 2 + j];
+                o.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(o, full, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, tk, p[1] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+                self.args[1 + i * 2 + j] = o.*;
+            }
+        }
+        self.args[5] = try rig.input(.float32, &.{1}, &.{self.scale});
+        self.args[6] = try rig.input(.int32, &.{1}, &.{@floatFromInt(self.shape.k)});
+        if (c.kind == .dec or c.kind == .mma) {
+            self.args[7] = switch (c.mask) {
+                .none => try rig.input(.float32, &.{1}, &.{0}),
+                .add_row => try rig.input(c.dt, &.{ 1, 1, 1, tk }, self.mask),
+                .bool_row => blk: {
+                    self.owned[4] = mlx.mlx_array_new_data(self.mask_bool.ptr, &[_]c_int{ 1, 1, 1, tk }, 4, .bool_);
+                    break :blk self.owned[4];
+                },
+            };
+        }
+    }
+
+    pub fn run(self: *QkvSym8) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..if (self.cfg.kind == .dec or self.cfg.kind == .mma) 8 else 7]);
+    }
+
+    pub fn count(self: *const QkvSym8) usize {
+        const rb = self.grid(self.shape).?;
+        return rb[0] * rb[1] * (2 + self.cfg.dk);
+    }
+
+    fn emit(self: *const QkvSym8, want: []f64, mag: ?[]f64, sim: Sim) !void {
+        const a = self.rig.a;
+        const c = self.cfg;
+        const d = c.dk;
+        const tq = self.shape.n;
+        const tk = self.shape.k;
+        const rb = self.grid(self.shape).?;
+        const nrows = rb[0] * rb[1];
+        const blk = self.block(tq);
+        const keys = try a.alloc(Key, blk + tk + 2 * MPP_PAGE);
+        defer a.free(keys);
+        const ends = try a.alloc(usize, tk / MPP_PAGE + 2);
+        defer a.free(ends);
+        const terms = try a.alloc(f64, d);
+        defer a.free(terms);
+        const zeros = try a.alloc(f64, d);
+        defer a.free(zeros);
+        @memset(zeros, 0);
+        const o = try a.alloc(f64, d);
+        defer a.free(o);
+        const eo = try a.alloc(f64, d);
+        defer a.free(eo);
+        const qs = try a.alloc(f64, d);
+        defer a.free(qs);
+        const kr = struct {
+            fn f(x: []const f64, cap: usize, dd: usize, hk: usize, t: usize) []const f64 {
+                return x[(hk * cap + t) * dd ..][0..dd];
+            }
+        }.f;
+        if (c.kind == .mpp) {
+            const mp = self.mpad(tq);
+            const mr = c.gqa * tq;
+            const ns = rb[1];
+            const pages = (tk + MPP_PAGE - 1) / MPP_PAGE;
+            const per = (pages + ns - 1) / ns;
+            for (0..self.shape.rows) |hk| for (0..ns) |split| for (0..mp) |m| {
+                const qrow = if (m < mr) self.q[(hk * mr + m) * d ..][0..d] else zeros;
+                const lim = if (m < mr) tk - tq + 1 + m % tq else tk;
+                var n: usize = 0;
+                var nb: usize = 0;
+                var page = split * per;
+                while (page < @min(pages, split * per + per)) : (page += 1) {
+                    for (page * MPP_PAGE..page * MPP_PAGE + MPP_PAGE) |tok| {
+                        const r = @min(tok, tk - 1);
+                        const v = kr(self.kv[1], self.cap, d, hk, r);
+                        const ve = kr(self.ke[1], self.cap, d, hk, r);
+                        keys[n] = if (tok < lim) blk2: {
+                            const x = dotErr(qrow, kr(self.kv[0], self.cap, d, hk, r), kr(self.ke[0], self.cap, d, hk, r), self.scale, d, 1, sim, terms);
+                            break :blk2 .{ .s = x.v, .e = x.e, .v = v, .ve = ve };
+                        } else .{ .s = -inf, .on = false, .v = v };
+                        n += 1;
+                    }
+                    ends[nb] = n;
+                    nb += 1;
+                }
+                var st = online(.{}, .{ .m = -inf }, keys[0..n], ends[0..nb], o, eo);
+                st.m = @max(st.m, -1e30);
+                putQkv(want, mag, nrows, d, (hk * ns + split) * mp + m, st, o, eo);
+            };
+            return;
+        }
+        const nblk = rb[1];
+        for (0..self.shape.rows) |hk| for (0..c.gqa) |gi| for (0..tq) |t| for (0..nblk) |b| {
+            const qrow = self.q[(((hk * c.gqa + gi) * tq) + t) * d ..][0..d];
+            for (qs, qrow) |*x, y| x.* = host.rt(.float32, y * self.scale);
+            const t0 = b * blk;
+            var n: usize = 0;
+            for (@min(t0, tk)..@min(t0 + blk, tk)) |pos| {
+                const v = kr(self.kv[1], self.cap, d, hk, pos);
+                const ve = kr(self.ke[1], self.cap, d, hk, pos);
+                const x = if (c.kind == .dec or c.kind == .mma)
+                    dotErr(qs, kr(self.kv[0], self.cap, d, hk, pos), kr(self.ke[0], self.cap, d, hk, pos), 1, d, 0, sim, terms)
+                else
+                    dotErr(qrow, kr(self.kv[0], self.cap, d, hk, pos), kr(self.ke[0], self.cap, d, hk, pos), self.scale, d, 1, sim, terms);
+                const madd: f64 = if ((c.kind == .dec or c.kind == .mma) and c.mask == .add_row) self.mask[pos] else 0;
+                const vis = switch (c.kind) {
+                    .verify => pos < tk - tq + 1 + t,
+                    .dec, .mma => switch (c.mask) {
+                        .none => true,
+                        .add_row => madd != -inf,
+                        .bool_row => self.mask_bool[pos],
+                    },
+                    .mpp => true,
+                };
+                keys[n] = if (vis) .{ .s = x.v + madd, .e = x.e + host.U * @abs(x.v + madd), .v = v, .ve = ve } else .{ .s = -inf, .on = false, .v = v };
+                n += 1;
+            }
+            const st = online(.{}, .{ .m = -1e30 }, keys[0..n], &.{n}, o, eo);
+            const row = (hk * c.gqa + gi) * tq + t;
+            putQkv(want, mag, nrows, d, row * nblk + b, st, o, eo);
+        };
+    }
+
+    pub fn reference(self: *const QkvSym8, want: []f64, mag: []f64) !void {
+        try self.emit(want, mag, null);
+    }
+
+    pub fn simulate(self: *const QkvSym8, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.emit(out, null, .{ .acc = acc, .order = order });
+    }
+
+    fn view(self: *const QkvSym8) kv_view.DenseKVView {
+        const x = self.args;
+        return .{
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .owned = false,
+            .k_triple_q = x[1],
+            .k_triple_scales = x[2],
+            .v_triple_q = x[3],
+            .v_triple_scales = x[4],
+            .has_quant_triple = false,
+            .scheme = .sym_i8,
+            .dense_dtype = self.cfg.dt,
+            .bits = 8,
+            .group_size = @intCast(self.cfg.gs),
+        };
+    }
+
+    fn merged(self: *QkvSym8) ![]const u8 {
+        try self.run();
+        const c = self.cfg;
+        const st = self.rig.stream();
+        var g = ops.Graph.init(self.rig.a, st);
+        defer g.deinit();
+        const hkv = cInt(self.shape.rows);
+        const tq = cInt(self.shape.n);
+        const hq = hkv * cInt(c.gqa);
+        const d = cInt(c.dk);
+        var m = self.rig.output(0);
+        var l = self.rig.output(1);
+        var o = self.rig.output(2);
+        if (c.kind == .mpp) {
+            const ns = cInt(self.grid(self.shape).?[1]);
+            const mr = cInt(c.gqa) * tq;
+            m = try g.reshape(try g.slice(try g.transpose(m, &.{ 0, 2, 1 }), &.{ 0, 0, 0 }, &.{ hkv, mr, ns }), &.{ hkv * mr, ns });
+            l = try g.reshape(try g.slice(try g.transpose(l, &.{ 0, 2, 1 }), &.{ 0, 0, 0 }, &.{ hkv, mr, ns }), &.{ hkv * mr, ns });
+            o = try g.reshape(try g.slice(try g.transpose(o, &.{ 0, 2, 1, 3 }), &.{ 0, 0, 0, 0 }, &.{ hkv, mr, ns, d }), &.{ hkv * mr, ns, d });
+        }
+        const out = try g.adopt(if (c.kind == .mma) try kvq.qkvMergeFused(st, m, l, o, c.dt) else try kvq.qkvMergeArrays(st, m, l, o, c.dt));
+        return self.rig.bytesOf(&.{try g.reshape(out, &.{ 1, hq, tq, d })});
+    }
+
+    fn wrapper(self: *QkvSym8) ![]const u8 {
+        const c = self.cfg;
+        const vw = self.view();
+        kvq.qkv_ver_override = true;
+        defer kvq.qkv_ver_override = null;
+        kvq.qkv_dec_mma_override = c.kind == .mma;
+        defer kvq.qkv_dec_mma_override = null;
+        const st = self.rig.stream();
+        const got = switch (c.kind) {
+            .dec, .mma => try kvq.qkvAttnDecodeKernel(st, self.args[0], &vw, @floatCast(self.scale), if (c.mask != .none) "array" else "", if (c.mask != .none) self.args[7] else .{ .ctx = null }),
+            .verify => try kvq.qkvAttnVerifyKernel(st, self.args[0], &vw, @floatCast(self.scale), "causal"),
+            .mpp => blk: {
+                const q = try self.rig.input(c.dt, &.{ 1, cInt(self.shape.rows * c.gqa), cInt(self.shape.n), cInt(c.dk) }, self.q);
+                break :blk try kvq.qkvAttnMppKernel(st, q, &vw, @floatCast(self.scale), "causal");
+            },
+        } orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(got);
+        return self.rig.bytesOf(&.{got});
+    }
+};
+
+fn qkvSym8Tg(comptime c: QkvSym8Cfg, comptime tq: usize) u32 {
+    return switch (c.kind) {
+        .dec => c.gqa * c.dk * 4 + c.gqa * qkvSym8DecBlock(c.gqa, c.dk).? * 4 + QKV_NT * 4 + 8 * c.gqa,
+        .mma => @intCast(kvq.qkvDecMmaTgBytes(cInt(c.gqa), cInt(c.dk), cInt(c.dk))),
+        .verify => c.gqa * tq * qkvVerifyBlock(c.gqa * tq).? * 4 + QKV_NT * 4 + 8 * c.gqa * tq,
+        // tile [32 * D] T + single sp [MPAD * 32] f32 + rmax/rsum/pscale [MPAD] f32.
+        .mpp => MPP_PAGE * c.dk * 2 + ((c.gqa * tq + 7) / 8 * 8) * MPP_PAGE * 4 + 3 * ((c.gqa * tq + 7) / 8 * 8) * 4,
+    };
+}
+
+fn qkvSym8Spec(comptime name: []const u8, cfg: QkvSym8Cfg, served: []const Shape) spec.Spec {
+    return .{
+        .name = name,
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .tiles = .{ .{}, .{}, .{ .size = if (cfg.kind == .mpp) MPP_PAGE else 128, .min = 16 } },
+        .served = served,
+        .sums = if ((cfg.kind == .dec or cfg.kind == .mma) and cfg.dk == 128)
+            .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "q is staged as q / sqrt(128) in f32, so no input makes its sums exact in f32" }
+        else
+            .{ .exact = false },
+    };
+}
+
+const qkv_s8_dec_256_g8 = QkvSym8Cfg{ .kind = .dec, .dk = 256, .gqa = 8 };
+const qkv_s8_dec_128_am = QkvSym8Cfg{ .kind = .dec, .dk = 128, .gqa = 4, .mask = .add_row };
+const qkv_s8_dec_128_bm = QkvSym8Cfg{ .kind = .dec, .dk = 128, .gqa = 4, .mask = .bool_row };
+const qkv_s8_mma_256_g8 = QkvSym8Cfg{ .kind = .mma, .dk = 256, .gqa = 8 };
+const qkv_s8_mma_256_g12 = QkvSym8Cfg{ .kind = .mma, .dk = 256, .gqa = 12 };
+const qkv_s8_mma_128_am = QkvSym8Cfg{ .kind = .mma, .dk = 128, .gqa = 4, .mask = .add_row };
+const qkv_s8_mma_128_bm = QkvSym8Cfg{ .kind = .mma, .dk = 128, .gqa = 4, .mask = .bool_row };
+const qkv_s8_ver_256_g6 = QkvSym8Cfg{ .kind = .verify, .dk = 256, .gqa = 6 };
+const qkv_s8_ver_128_g4 = QkvSym8Cfg{ .kind = .verify, .dk = 128, .gqa = 4 };
+const qkv_s8_mpp_256_g8 = QkvSym8Cfg{ .kind = .mpp, .dk = 256, .gqa = 8 };
+const qkv_s8_mpp_256_g8_f16 = QkvSym8Cfg{ .kind = .mpp, .dt = .float16, .dk = 256, .gqa = 8 };
+
+const qkv_s8_dec_256_l = qkvSym8Launch(.dec, qkvSym8Tg(qkv_s8_dec_256_g8, 1), 1024);
+const qkv_s8_dec_128_l = qkvSym8Launch(.dec, qkvSym8Tg(qkv_s8_dec_128_am, 1), 1024);
+const qkv_s8_mma_256_g8_l = qkvSym8Launch(.mma, qkvSym8Tg(qkv_s8_mma_256_g8, 1), QKV_NT);
+const qkv_s8_mma_256_g12_l = qkvSym8Launch(.mma, qkvSym8Tg(qkv_s8_mma_256_g12, 1), QKV_NT);
+const qkv_s8_mma_128_l = qkvSym8Launch(.mma, qkvSym8Tg(qkv_s8_mma_128_am, 1), QKV_NT);
+const qkv_s8_ver_256_l = qkvSym8Launch(.verify, qkvSym8Tg(qkv_s8_ver_256_g6, 2), 576);
+const qkv_s8_ver_128_l = qkvSym8Launch(.verify, qkvSym8Tg(qkv_s8_ver_128_g4, 3), 576);
+const qkv_s8_mpp_l = qkvSym8Launch(.mpp, qkvSym8Tg(qkv_s8_mpp_256_g8, 8), 0);
+
+const qkv_sym8_registrations = .{
+    .{ "qkv_attn_dec_sym8 bf16 (gs16, DK 256, GQA 8)", qkv_s8_dec_256_g8, qk(&.{ .{ 2, 1, 300 }, .{ 2, 1, 700 } }), &qkv_s8_dec_256_l },
+    .{ "qkv_attn_dec_sym8 bf16 (gs16, DK 128, GQA 4, add mask)", qkv_s8_dec_128_am, qk(&.{ .{ 1, 1, 300 }, .{ 2, 1, 600 } }), &qkv_s8_dec_128_l },
+    .{ "qkv_attn_dec_sym8 bf16 (gs16, DK 128, GQA 4, bool mask)", qkv_s8_dec_128_bm, qk(&.{.{ 1, 1, 300 }}), &qkv_s8_dec_128_l },
+    .{ "qkv_attn_dec_mma_sym8 bf16 (gs16, DK 256, GQA 8)", qkv_s8_mma_256_g8, qk(&.{ .{ 2, 1, 300 }, .{ 2, 1, 2100 } }), &qkv_s8_mma_256_g8_l },
+    .{ "qkv_attn_dec_mma_sym8 bf16 (gs16, DK 256, GQA 12)", qkv_s8_mma_256_g12, qk(&.{ .{ 1, 1, 300 }, .{ 2, 1, 1000 } }), &qkv_s8_mma_256_g12_l },
+    .{ "qkv_attn_dec_mma_sym8 bf16 (gs16, DK 128, GQA 4, add mask)", qkv_s8_mma_128_am, qk(&.{ .{ 1, 1, 300 }, .{ 2, 1, 600 } }), &qkv_s8_mma_128_l },
+    .{ "qkv_attn_dec_mma_sym8 bf16 (gs16, DK 128, GQA 4, bool mask)", qkv_s8_mma_128_bm, qk(&.{.{ 1, 1, 300 }}), &qkv_s8_mma_128_l },
+    .{ "qkv_attn_verify_sym8 bf16 (gs16, DK 256, GQA 6)", qkv_s8_ver_256_g6, qk(&.{ .{ 1, 2, 300 }, .{ 1, 2, 700 } }), &qkv_s8_ver_256_l },
+    .{ "qkv_attn_verify_sym8 bf16 (gs16, DK 128, GQA 4)", qkv_s8_ver_128_g4, qk(&.{ .{ 1, 3, 300 }, .{ 1, 2, 500 } }), &qkv_s8_ver_128_l },
+    .{ "msv_qkv_mpp_sym8 bf16 (gs16, DK 256, GQA 8)", qkv_s8_mpp_256_g8, qk(&.{ .{ 2, 4, 2100 }, .{ 2, 8, 2048 }, .{ 2, 2, 8200 }, .{ 2, 1, 16400 } }), &qkv_s8_mpp_l },
+    .{ "msv_qkv_mpp_sym8 f16 (gs16, DK 256, GQA 8)", qkv_s8_mpp_256_g8_f16, qk(&.{.{ 2, 4, 2100 }}), &qkv_s8_mpp_l },
+};
+
+const BatchedDescSym8Cfg = struct {
+    dt: mlx.mlx_dtype = .bfloat16,
+    slots: usize,
+    gqa: usize,
+    d: usize,
+    gs: usize = 16,
+};
+
+const batched_sym8_launch = metal.Launch{
+    .name = "msv_batched_desc_sym8_split",
+    .inputs = &batched.SYM8_INPUT_NAMES,
+    .outputs = &.{ "pacc", "pml" },
+    .source = batched.SYM8_SPLIT_SOURCE,
+    .contiguous = false,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+/// Multi-slot descriptor sym8 split pass (`msv_batched_desc_sym8_split`, 4 buffers/slot, up to 6 slots/chunk).
+const BatchedDescSym8Split = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    cfg: BatchedDescSym8Cfg,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    scale: f64 = 0,
+    lens: [batched.SYM8_CHUNK_MAX]usize = undefined,
+    caps: [batched.SYM8_CHUNK_MAX]usize = undefined,
+    q: []f64 = &.{},
+    ks: [batched.SYM8_CHUNK_MAX][]f64 = undefined,
+    vs: [batched.SYM8_CHUNK_MAX][]f64 = undefined,
+    kes: [batched.SYM8_CHUNK_MAX][]f64 = undefined,
+    ves: [batched.SYM8_CHUNK_MAX][]f64 = undefined,
+    kqs: [batched.SYM8_CHUNK_MAX]Sym8Packed = undefined,
+    vqs: [batched.SYM8_CHUNK_MAX]Sym8Packed = undefined,
+    args: [2 + 4 * batched.SYM8_CHUNK_MAX]mlx.mlx_array = undefined,
+    owned: [4 * batched.SYM8_CHUNK_MAX]mlx.mlx_array = @splat(.{ .ctx = null }),
+    n_owned: usize = 0,
+
+    fn init(a: std.mem.Allocator, launch: *const metal.Launch, cfg: BatchedDescSym8Cfg) BatchedDescSym8Split {
+        return .{ .rig = metal.Rig.init(a), .launch = launch, .cfg = cfg, .arena = .init(a) };
+    }
+
+    fn freeOwned(self: *BatchedDescSym8Split) void {
+        for (self.owned[0..self.n_owned]) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = .{ .ctx = null };
+        };
+        self.n_owned = 0;
+    }
+
+    pub fn deinit(self: *BatchedDescSym8Split) void {
+        self.freeOwned();
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    fn fillSlotLens(self: *const BatchedDescSym8Split, shape: Shape, out_lens: *[batched.SYM8_CHUNK_MAX]c_int) void {
+        const c = self.cfg;
+        for (0..c.slots) |bb| {
+            const len = if (bb + 1 == c.slots) shape.k else @max(shape.n, shape.k * (bb + 1) / c.slots);
+            out_lens[bb] = @intCast(len);
+        }
+    }
+
+    fn planOf(self: *const BatchedDescSym8Split, shape: Shape) ?batched.WorkPlan {
+        const c = self.cfg;
+        if (shape.rows < 1 or shape.n != 1 or shape.k < 1 or c.slots > batched.SYM8_CHUNK_MAX) return null;
+        var slot_lens: [batched.SYM8_CHUNK_MAX]c_int = undefined;
+        self.fillSlotLens(shape, &slot_lens);
+        const hkv: c_int = @intCast(shape.rows);
+        const hq: c_int = @intCast(shape.rows * c.gqa);
+        return batched.descBuildWorkPlan(slot_lens[0..c.slots], hq, hkv);
+    }
+
+    pub fn geometry(self: *const BatchedDescSym8Split, shape: Shape) ?metal.Geometry {
+        const plan = self.planOf(shape) orelse return null;
+        const c = self.cfg;
+        const total_w: c_int = @intCast(plan.total_work);
+        const hkv: c_int = @intCast(shape.rows);
+        const hq: c_int = @intCast(shape.rows * c.gqa);
+        const d: c_int = @intCast(c.d);
+        const rl = batched.descRowLayout(@intCast(c.gqa));
+        var g = metal.Geometry{
+            .grid = .{ total_w * 32 * rl.nsg, hkv, 1 },
+            .tg = .{ 32 * rl.nsg, 1, 1 },
+        };
+        g.out(&.{ total_w, hq, d }, .float32);
+        g.out(&.{ total_w, hq, 2 }, .float32);
+        g.dtype("T", c.dt);
+        g.int("D", c.d);
+        g.int("R", rl.r_per_tg);
+        g.int("NSG", rl.nsg);
+        g.int("GS", c.gs);
+        return g;
+    }
+
+    pub fn prepare(self: *BatchedDescSym8Split, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        self.freeOwned();
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const c = self.cfg;
+        const hkv = shape.rows;
+        const hq = hkv * c.gqa;
+        const kl = shape.k;
+        self.scale = host.rt(.float32, 1 / @sqrt(@as(f64, @floatFromInt(c.d))));
+        if (fill == .stress) {
+            self.q = try a.alloc(f64, c.slots * hq * c.d);
+            for (self.q, 0..) |*x, i| x.* = if (i % c.d < c.d / 2) @as(f64, 151) else -@as(f64, 151);
+        } else {
+            self.q = try host.uniform(a, rng, c.slots * hq * c.d, -2, 2, c.dt);
+        }
+        if (fill == .nonfinite) host.plant(self.q, c.slots * hq, c.d);
+        for (0..c.slots) |bb| {
+            const len = if (bb + 1 == c.slots) kl else @max(@as(usize, 1), kl * (bb + 1) / c.slots);
+            self.lens[bb] = len;
+            self.caps[bb] = len + 24;
+            const rows = hkv * len;
+            for ([2]*Sym8Packed{ &self.kqs[bb], &self.vqs[bb] }, [2]*[]f64{ &self.ks[bb], &self.vs[bb] }, [2]*[]f64{ &self.kes[bb], &self.ves[bb] }, 0..) |qt, dst, derr, i| {
+                qt.* = try drawSym8(a, rng, rows, c.d, c.gs, fill == .stress and i == 0, fill == .nonfinite and bb == 0);
+                dst.* = try a.alloc(f64, qt.w.len);
+                derr.* = try a.alloc(f64, qt.w.len);
+                for (dst.*, derr.*, qt.w) |*v, *e, w| {
+                    v.* = w;
+                    e.* = host.U * @abs(w);
+                }
+            }
+        }
+        try self.bind();
+        return true;
+    }
+
+    fn bind(self: *BatchedDescSym8Split) !void {
+        const rig = &self.rig;
+        rig.reset();
+        const a = self.arena.allocator();
+        const st = rig.stream();
+        const c = self.cfg;
+        const hkv = cInt(self.shape.rows);
+        const hq = hkv * cInt(c.gqa);
+        const d = cInt(c.d);
+        self.args[0] = try rig.input(c.dt, &.{ cInt(c.slots), hq, 1, d }, self.q);
+
+        const plan = self.planOf(self.shape).?;
+        const work_off: usize = 7 + 2 * batched.SYM8_CHUNK_MAX;
+        const n_meta = work_off + 3 * plan.total_work;
+        const meta_vals = try a.alloc(f64, n_meta);
+        @memset(meta_vals, 0);
+        meta_vals[0] = @floatFromInt(plan.total_work);
+        meta_vals[1] = @floatFromInt(hq);
+        meta_vals[3] = @floatFromInt(c.gqa);
+        const scale_bits: i32 = @bitCast(@as(f32, @floatCast(self.scale)));
+        meta_vals[4] = @floatFromInt(scale_bits);
+        meta_vals[6] = @floatFromInt(work_off);
+        for (0..plan.total_work) |w| {
+            meta_vals[work_off + 3 * w] = @floatFromInt(plan.items[w].bb);
+            meta_vals[work_off + 3 * w + 1] = @floatFromInt(plan.items[w].s0);
+            meta_vals[work_off + 3 * w + 2] = @floatFromInt(plan.items[w].s1);
+        }
+
+        const wpr = cInt(c.d / 4);
+        const gpr = cInt(c.d / c.gs);
+        var q_slots: [batched.SYM8_CHUNK_MAX][4]mlx.mlx_array = undefined;
+        for (0..c.slots) |bb| {
+            const len = self.lens[bb];
+            const cap = self.caps[bb];
+            for ([_]*const Sym8Packed{ &self.kqs[bb], &self.vqs[bb] }, 0..) |qt, i| {
+                const parts = [_]struct { mlx.mlx_dtype, c_int, []const f64, usize }{
+                    .{ .uint32, wpr, qt.words, c.d / 4 },
+                    .{ .float16, gpr, qt.scales, c.d / c.gs },
+                };
+                for (parts, 0..) |p, j| {
+                    const buf = try a.alloc(f64, self.shape.rows * cap * p[3]);
+                    @memset(buf, 0);
+                    for (0..self.shape.rows) |h| @memcpy(buf[h * cap * p[3] ..][0 .. len * p[3]], p[2][h * len * p[3] ..][0 .. len * p[3]]);
+                    const full = try rig.input(p[0], &.{ 1, hkv, cInt(cap), p[1] }, buf);
+                    self.owned[self.n_owned] = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_slice(&self.owned[self.n_owned], full, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, hkv, cInt(len), p[1] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+                    q_slots[bb][i * 2 + j] = self.owned[self.n_owned];
+                    self.n_owned += 1;
+                }
+            }
+        }
+        for (0..batched.SYM8_CHUNK_MAX) |i| {
+            const idx = if (i < c.slots) i else 0;
+            meta_vals[7 + 2 * i] = @floatFromInt(self.lens[idx]);
+            meta_vals[7 + 2 * i + 1] = @floatFromInt(self.caps[idx]);
+            self.args[2 + i] = q_slots[idx][0];
+            self.args[2 + batched.SYM8_CHUNK_MAX + i] = q_slots[idx][1];
+            self.args[2 + 2 * batched.SYM8_CHUNK_MAX + i] = q_slots[idx][2];
+            self.args[2 + 3 * batched.SYM8_CHUNK_MAX + i] = q_slots[idx][3];
+        }
+        self.args[1] = try rig.input(.int32, &.{@intCast(n_meta)}, meta_vals);
+    }
+
+    pub fn run(self: *BatchedDescSym8Split) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const BatchedDescSym8Split) usize {
+        const plan = self.planOf(self.shape).?;
+        const hq = self.shape.rows * self.cfg.gqa;
+        return plan.total_work * hq * self.shape.n * (self.cfg.d + 2);
+    }
+
+    fn emit(self: *const BatchedDescSym8Split, want: []f64, mag: ?[]f64, sim: Sim) !void {
+        const a = self.rig.a;
+        const c = self.cfg;
+        const d = c.d;
+        const hkv = self.shape.rows;
+        const hq = hkv * c.gqa;
+        const seq = self.shape.n;
+        const plan = self.planOf(self.shape).?;
+        const pacc_elems = plan.total_work * hq * seq * d;
+        const max_len = self.shape.k;
+        const keys = try a.alloc(Key, max_len);
+        defer a.free(keys);
+        const ends = try a.alloc(usize, max_len);
+        defer a.free(ends);
+        const terms = try a.alloc(f64, d);
+        defer a.free(terms);
+        const qs = try a.alloc(f64, d);
+        defer a.free(qs);
+        const o_fin = try a.alloc(f64, d);
+        defer a.free(o_fin);
+        const eo_fin = try a.alloc(f64, d);
+        defer a.free(eo_fin);
+
+        for (0..plan.total_work) |w| {
+            const item = plan.items[w];
+            const bb: usize = @intCast(item.bb);
+            const len = self.lens[bb];
+            const s0: usize = @intCast(item.s0);
+            const s1: usize = @intCast(item.s1);
+            for (0..hkv) |hk| for (0..c.gqa) |gi| {
+                const qh = hk * c.gqa + gi;
+                const qrow = self.q[(bb * hq + qh) * d ..][0..d];
+                for (qs, qrow) |*x, y| x.* = host.rt(.float32, y * self.scale);
+                var nk: usize = 0;
+                for (s0..s1) |t| {
+                    const krow = self.ks[bb][(hk * len + t) * d ..][0..d];
+                    const kerr = self.kes[bb][(hk * len + t) * d ..][0..d];
+                    const vrow = self.vs[bb][(hk * len + t) * d ..][0..d];
+                    const verr = self.ves[bb][(hk * len + t) * d ..][0..d];
+                    const x = dotErr(qs, krow, kerr, 1, d, 0, sim, terms);
+                    keys[nk] = .{ .s = x.v, .e = x.e, .v = vrow, .ve = verr };
+                    ends[nk] = nk + 1;
+                    nk += 1;
+                }
+                const fin = online(.{}, .{ .m = -inf }, keys[0..nk], ends[0..nk], o_fin, eo_fin);
+                const slot_at = w * hq + qh;
+                putSplitOut(want, mag, pacc_elems, slot_at, d, fin, o_fin, eo_fin);
+            };
+        }
+    }
+
+    pub fn reference(self: *const BatchedDescSym8Split, want: []f64, mag: []f64) !void {
+        try self.emit(want, mag, null);
+    }
+
+    pub fn simulate(self: *const BatchedDescSym8Split, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.emit(out, null, .{ .acc = acc, .order = order });
+    }
+
+    fn merged(self: *BatchedDescSym8Split) ![]const u8 {
+        try self.run();
+        const c = self.cfg;
+        const plan = self.planOf(self.shape).?;
+        var slots: [batched.SYM8_CHUNK_MAX]batched.MergeSlot = undefined;
+        for (0..c.slots) |bb| {
+            slots[bb] = .{ .ch = 0, .w_start = plan.slots[bb].start, .w_count = plan.slots[bb].count };
+        }
+        const merged_out = try batched.mergeChunks(
+            self.rig.stream(),
+            &.{self.rig.output(0)},
+            &.{self.rig.output(1)},
+            slots[0..c.slots],
+            @intCast(self.shape.rows * c.gqa),
+            @intCast(c.d),
+            c.dt,
+        );
+        defer _ = mlx.mlx_array_free(merged_out);
+        return self.rig.bytesOf(&.{merged_out});
+    }
+
+    fn wrapper(self: *BatchedDescSym8Split) ![]const u8 {
+        const saved_gen = device.device_gen_override;
+        const saved_arch = verify_projection.arch_override;
+        device.device_gen_override = .{ .gen = 17, .phone = false };
+        verify_projection.arch_override = "applegpu_g17d";
+        defer {
+            device.device_gen_override = saved_gen;
+            verify_projection.arch_override = saved_arch;
+        }
+        const c = self.cfg;
+        var views: [batched.SYM8_CHUNK_MAX]kv_view.DenseKVView = undefined;
+        var packed_reads: [batched.SYM8_CHUNK_MAX]bool = @splat(true);
+        for (0..c.slots) |bb| {
+            views[bb] = .{
+                .k = .{ .ctx = null },
+                .v = .{ .ctx = null },
+                .owned = false,
+                .k_triple_q = self.args[2 + bb],
+                .k_triple_scales = self.args[2 + batched.SYM8_CHUNK_MAX + bb],
+                .v_triple_q = self.args[2 + 2 * batched.SYM8_CHUNK_MAX + bb],
+                .v_triple_scales = self.args[2 + 3 * batched.SYM8_CHUNK_MAX + bb],
+                .has_quant_triple = false,
+                .scheme = .sym_i8,
+                .dense_dtype = c.dt,
+                .kv_cap = @intCast(self.caps[bb]),
+                .bits = 8,
+                .group_size = @intCast(c.gs),
+            };
+        }
+        const got = (try batched.descBatchedAttn(
+            self.rig.stream(),
+            self.args[0],
+            views[0..c.slots],
+            packed_reads[0..c.slots],
+            1,
+            @floatCast(self.scale),
+        )) orelse return error.ExpectedDescAttn;
+        defer _ = mlx.mlx_array_free(got);
+        return self.rig.bytesOf(&.{got});
+    }
+};
+
+fn batchedSym8SplitSpec(comptime name: []const u8, cfg: BatchedDescSym8Cfg, served: []const Shape) spec.Spec {
+    return .{
+        .name = name,
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .tiles = .{ .{}, .{}, .{ .size = 64, .min = 64 } },
+        .served = served,
+        .sums = if (cfg.d == 128) .{
+            .f16 = 0,
+            .bf16 = 0,
+            .exact = false,
+            .why = "q is staged as q / sqrt(128) in f32, so no input makes its sums exact in f32",
+        } else .{ .exact = false },
+    };
+}
+
+const bd_sym8_256_g8_c = BatchedDescSym8Cfg{ .slots = 6, .gqa = 8, .d = 256 };
+const bd_sym8_128_g4_c = BatchedDescSym8Cfg{ .slots = 4, .gqa = 4, .d = 128 };
+const bd_sym8_128_g4_f16 = BatchedDescSym8Cfg{ .dt = .float16, .slots = 4, .gqa = 4, .d = 128 };
+const bd_sym8_256_g6_c = BatchedDescSym8Cfg{ .slots = 4, .gqa = 6, .d = 256 };
+
+const batched_sym8_registrations = .{
+    .{ "msv_batched_desc_sym8_split bf16 (6 slots, gs16, DK 256, GQA 8)", bd_sym8_256_g8_c, qk(&.{ .{ 2, 1, 2048 }, .{ 2, 1, 2240 } }), &batched_sym8_launch },
+    .{ "msv_batched_desc_sym8_split bf16 (4 slots, gs16, DK 128, GQA 4)", bd_sym8_128_g4_c, qk(&.{ .{ 2, 1, 2048 }, .{ 2, 1, 2176 } }), &batched_sym8_launch },
+    .{ "msv_batched_desc_sym8_split f16 (4 slots, gs16, DK 128, GQA 4)", bd_sym8_128_g4_f16, qk(&.{ .{ 2, 1, 2048 }, .{ 2, 1, 2176 } }), &batched_sym8_launch },
+    .{ "msv_batched_desc_sym8_split bf16 (4 slots, gs16, DK 256, GQA 6)", bd_sym8_256_g6_c, qk(&.{ .{ 2, 1, 2048 }, .{ 2, 1, 2240 } }), &batched_sym8_launch },
+};
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     inline for (gate_registrations) |r| try set.add(Gate, .init(a, r[3], r[1]), gateSpec(r[0], r[1], r[2]), null);
@@ -3336,6 +4614,9 @@ pub fn register(set: *kc.Set) !void {
     }
     inline for (batched_split_registrations) |r| try set.add(BatchedDescSplit, .init(a, r[3], r[1]), batchedSplitSpec(r[0], r[1], r[2]), null);
     inline for (batched_merge_registrations) |r| try set.add(BatchedDescMerge, .init(a, &batched_merge_launch, r[1]), batchedMergeSpec(r[0], r[1], r[2]), null);
+    inline for (sym8_kv_registrations) |r| try set.add(Sym8Kv, .init(a, r[3], r[1]), sym8KvSpec(r[0], r[1], r[2]), null);
+    inline for (qkv_sym8_registrations) |r| try set.add(QkvSym8, .init(a, r[3], r[1]), qkvSym8Spec(r[0], r[1], r[2]), null);
+    inline for (batched_sym8_registrations) |r| try set.add(BatchedDescSym8Split, .init(a, r[3], r[1]), batchedSym8SplitSpec(r[0], r[1], r[2]), null);
 }
 
 // ── tests ──
@@ -3349,7 +4630,20 @@ test "kernel contract attention: each declared launch is the shipped wrapper's, 
     defer set.deinit();
     try register(&set);
     var at: usize = 0;
-    inline for (.{ .{ Gate, gate_registrations.len }, .{ A256, a256_registrations.len }, .{ RowPart, row_registrations.len }, .{ RowMerge, 1 }, .{ Qkv, qkv_registrations.len }, .{ NaxAttn, nax_registrations.len }, .{ Lane, lane_registrations.len }, .{ BatchedDescSplit, batched_split_registrations.len }, .{ BatchedDescMerge, batched_merge_registrations.len } }) |fam| {
+    inline for (.{
+        .{ Gate, gate_registrations.len },
+        .{ A256, a256_registrations.len },
+        .{ RowPart, row_registrations.len },
+        .{ RowMerge, 1 },
+        .{ Qkv, qkv_registrations.len },
+        .{ NaxAttn, nax_registrations.len },
+        .{ Lane, lane_registrations.len },
+        .{ BatchedDescSplit, batched_split_registrations.len },
+        .{ BatchedDescMerge, batched_merge_registrations.len },
+        .{ Sym8Kv, sym8_kv_registrations.len },
+        .{ QkvSym8, qkv_sym8_registrations.len },
+        .{ BatchedDescSym8Split, batched_sym8_registrations.len },
+    }) |fam| {
         for (set.kernels.items[at..][0..fam[1]]) |k| {
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // The NAX wrappers decline on a GPU without NAX.
@@ -3360,12 +4654,12 @@ test "kernel contract attention: each declared launch is the shipped wrapper's, 
                 try std.testing.expect(try t.prepare(shape, .random, 7));
                 if (fam[0] == NaxAttn and t.cfg.q8) try t.quantizeLikeWrapper();
                 // A wrapper that declines here (a lane this GPU lacks) is never launched by the engine on it.
-                if (fam[0] == Qkv) _ = t.wrapper() catch |e| if (e == error.Declined) continue else return e;
+                if (fam[0] == Qkv or fam[0] == QkvSym8) _ = t.wrapper() catch |e| if (e == error.Declined) continue else return e;
                 const ours, const theirs = if (fam[0] == RowMerge or fam[0] == BatchedDescMerge) continue else if (fam[0] == NaxAttn) switch (t.cfg.phase) {
                     // The passes ride the last pass's registration.
                     .out, .through => continue,
                     .single, .in => .{ try t.declared(a), try t.wrapper() },
-                } else if (fam[0] == BatchedDescSplit or fam[0] == Qkv)
+                } else if (fam[0] == BatchedDescSplit or fam[0] == BatchedDescSym8Split or fam[0] == Qkv or fam[0] == QkvSym8)
                     .{ try a.dupe(u8, try t.merged()), try t.wrapper() }
                 else if (fam[0] == RowPart)
                     .{ try t.chained(a), try t.wrapper() }
