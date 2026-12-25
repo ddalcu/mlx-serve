@@ -22,7 +22,8 @@ const Generator = generate_mod.Generator;
 const dflash_mod = @import("spec/dflash/dflash.zig");
 const testing = std.testing;
 
-const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
+const cache_budget = @import("cache/budget.zig");
+const publishHotCacheResidency = cache_budget.publishHotCacheResidency;
 const commitModuleBoundary = @import("commit.zig").commitModuleBoundary;
 const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
 const InterleaveCtx = @import("prefill_interleave.zig").InterleaveCtx;
@@ -94,6 +95,7 @@ pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_m
         try beginModulePrompt(slot, binding, slot.full_prompt, 0);
     };
     if (n > 0) if (selected) |match| {
+        if (match.source == .ram) slot.restored_entry = match.entry_id;
         log.info("[hot-cache] module restored source={s} id={d} position={d}{s}\n", .{ @tagName(match.source), if (match.source == .ram) match.entry_id else match.disk_id, n, if (match.cut > 0) " (cut from a longer entry)" else "" });
     };
     return n;
@@ -566,9 +568,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const cp_stride: u32 = if (slot.prefix_cache != null) slot.model.ssm_checkpoint_stride else 0;
     const cp_max: u32 = slot.model.ssm_checkpoint_max;
 
-    // Evict the hot cache to admit (#353). Here, not on the connection thread: the inference
+    // Evict old prompts of all models to admit (#353). Here, not on the connection thread: the inference
     // thread is the sole mlx caller and the restore has already happened, so the entry this
-    // request uses is the MRU one. The estimator is re-asked after every eviction.
+    // request uses is known and stays.
     // `admitted_prefill_chunk` is the pre-eviction width (0 = no pass ran); the width is
     // re-asked after the pass against the live delta.
     var admitted_prefill_chunk: u32 = 0;
@@ -592,6 +594,23 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 fn call(ctx: ?*anyopaque) bool {
                     const self: *@This() = @ptrCast(@alignCast(ctx.?));
                     return self.fits(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp);
+                }
+                /// Bytes the request still lacks; 1 where only the answer is known.
+                fn missing(self: *@This()) u64 {
+                    if (call(self)) return 0;
+                    const ask = scheduler_mod.prefill_admission_numbers orelse return 1;
+                    const bill = ask(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp);
+                    return @max(1, bill[0] -| bill[1]);
+                }
+                /// Old prompts leave until the request fits; none does when all of them are too few.
+                fn makeRoom(self: *@This(), on: *Scheduler, asking: *const Slot, back: *u64) bool {
+                    while (true) {
+                        const short = self.missing();
+                        if (short == 0) return true;
+                        const got = cache_budget.yieldCaches(on, short, asking, false);
+                        if (got == 0) return false;
+                        back.* += got;
+                    }
                 }
             };
             const will_split = slot.cache.willSplitSharedPrefix(hot_matched);
@@ -631,24 +650,13 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 if (scheduler_mod.prefill_request_chunk) |pick_pre| {
                     admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
                 }
-                // Per-model, off the slot: `sch.hot_prefix_cache` is whichever model loaded last.
-                // Captured by pointer: a `|hc|` capture would evict from a stack copy.
-                const report = if (slot.prefix_cache) |hc|
-                    // Never evict the entry this request restored from: its buffers are shared.
-                    hc.evictLruToAdmit(slot.full_prompt.len, &probe, Probe.call, true)
-                else
-                    prefix_cache_mod.EvictionReport{ .admitted = false };
-                publishHotCacheResidency(sch);
-                // What the allocator returned, not what the cache was billed for.
-                evicted_live_bytes = report.bytes;
-                fits = report.admitted;
+                fits = probe.makeRoom(sch, slot, &evicted_live_bytes);
                 // A shared module restore is billed a whole second copy; taking its entry over moves it instead.
-                // Billed before the entry goes (the pass above left nothing else to evict): while the slot shares
-                // it, dropping it frees nothing.
+                // Billed before the entry goes: while the slot shares it, dropping it frees nothing.
                 if (!fits and hot_matched > 0) if (module_binding) |binding| if (slot.prefix_cache.?.restoredModuleCapacity(binding, hot_matched)) |cap| if (cap >= slot.full_prompt.len) {
                     probe.warm_capacity = cap;
                     probe.warm_will_donate = true;
-                    fits = Probe.call(&probe);
+                    fits = probe.makeRoom(sch, slot, &evicted_live_bytes);
                     if (fits) fits = slot.prefix_cache.?.moveRestoredModule(binding, hot_matched);
                     if (fits) {
                         log.info("[hot-cache] module restore of {d} tokens took its entry over for admission (capacity {d})\n", .{ hot_matched, cap });
@@ -668,10 +676,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     probe.warm_will_donate = false;
                     publishHotCacheResidency(sch);
                     // Dropping the restore can also unpin buffers shared with remaining entries.
-                    const cold_report = slot.prefix_cache.?.evictLruToAdmit(slot.full_prompt.len, &probe, Probe.call, false);
-                    evicted_live_bytes += cold_report.bytes;
-                    fits = cold_report.admitted;
-                    publishHotCacheResidency(sch);
+                    fits = probe.makeRoom(sch, slot, &evicted_live_bytes);
                 };
                 if (!fits) {
                     const live_peers = scheduler_mod.liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null) + @as(usize, if (pr_group) |g| g.n else 0);
@@ -1216,4 +1221,52 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         try testing.expectEqual(hc.entryCount(), rank.held.held.count());
         try testing.expect(!peer.failed);
     }
+}
+
+test "a prompt takes the room of another model's old prompts, the oldest first, and the guard and the prefill agree" {
+    const TwoModels = @import("cache/budget.zig").TwoModels;
+    const admit = @import("admission/admit.zig");
+    const MIB = TwoModels.MIB;
+    admit.installSchedulerHooks(true);
+    defer admit.installSchedulerHooks(false);
+    var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(testing.allocator, .byte_level_bpe);
+    defer tok.deinit();
+    const ids = TwoModels.prompt(4096, 100_000);
+    const Case = struct { short: u64, fits: bool = true, a: []const u32 = &.{3000}, b: []const u32 };
+    // The model that did not get the prompt loaded last, then first.
+    for ([_]usize{ 1, 0 }) |current| for ([_]Case{
+        .{ .short = 0, .b = &.{ ids[0], 2000, 4000 } },
+        .{ .short = 40, .b = &.{4000} },
+        .{ .short = 100, .a = &.{}, .b = &.{} },
+        .{ .short = 110, .fits = false, .b = &.{ ids[0], 2000, 4000 } },
+    }) |c| {
+        var t: TwoModels = .{};
+        try t.init(current);
+        defer t.deinit();
+        const chat = t.model[0];
+        var xfm = try @import("modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], mlx.mlx_default_cpu_stream_new());
+        defer xfm.deinit();
+        chat.transformer = &xfm;
+        chat.tokenizer = &tok;
+        defer {
+            chat.transformer = null;
+            chat.tokenizer = null;
+        }
+        t.model[1].refcount.store(1, .release); // busy: only its old prompts can go
+        try t.save(1, ids[0], 32, 40_000); // the other model's prompt with these ids serves this one nothing
+        try t.save(1, 2000, 32, 30_000);
+        try t.save(0, 3000, 8, 20_000);
+        try t.save(1, 4000, 32, 10_000);
+        const need = admit.prefillAdmissionBill(&t.cfg[0], ids.len, 16, .dense, null, .{}).needed;
+        t.leaveFree(need - c.short * MIB);
+        var bill: admit.AdmissionBill = .{};
+        try testing.expectEqual(c.fits, admit.admitPrompt(&t.cfg[0], "a", &ids, 16, .dense, false, 0, &bill));
+        const slot = try Slot.init(testing.allocator, testing.io, &t.cfg[0], .{ .model = chat, .prompt_ids = &ids, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 16 }, .dense);
+        defer slot.deinit();
+        // Past the memory check a cancelled request ends before its first forward.
+        slot.cancelled.store(true, .release);
+        try testing.expectError(if (c.fits) error.Cancelled else error.PrefillDoesNotFit, runPrefill(&t.sch, slot));
+        try t.expectHeld(1, c.b);
+        try t.expectHeld(0, c.a);
+    };
 }

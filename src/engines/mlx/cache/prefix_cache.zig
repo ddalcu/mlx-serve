@@ -552,6 +552,12 @@ const Entry = struct {
     checkout_donated: bool = false,
     /// A module state larger than the byte budget, resident only until the SSD tier has it (`dropWrittenOverBudget`).
     over_budget: bool = false,
+    /// A live request goes on from this entry. Set only while `budget.markInUse`'s caller looks for room.
+    in_use: bool = false,
+
+    fn stays(e: *const Entry) bool {
+        return e.checked_out_by != null or e.in_use;
+    }
 };
 
 /// What a spec-snap adoption may do, decided before any mlx call.
@@ -5252,6 +5258,31 @@ pub const HotPrefixCache = struct {
         return 0;
     }
 
+    /// What the entries that can leave were billed.
+    pub fn leavingBytes(self: *const HotPrefixCache) u64 {
+        var bytes: u64 = 0;
+        for (self.entries.items) |*e| if (!e.stays()) {
+            bytes += e.kv_bytes;
+        };
+        return bytes;
+    }
+
+    /// When the entry `evictForAdmission` drops next was last used; null when none can leave.
+    pub fn nextLeaves(self: *const HotPrefixCache) ?i64 {
+        return self.entries.items[self.admissionVictim(null) orelse return null].touched_ms;
+    }
+
+    /// A request that took only a chat template's first tokens from the entry does not use it.
+    pub fn markInUse(self: *HotPrefixCache, entry_id: u64, matched: usize) void {
+        for (self.entries.items) |*e| if (e.id == entry_id and arcReuse(matched, e.tokens.len)) {
+            e.in_use = true;
+        };
+    }
+
+    pub fn clearInUse(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| e.in_use = false;
+    }
+
     /// Bytes an eviction pass can prove it will get back: the residency minus the largest
     /// single entry (a restore pins at most one, and the guard cannot know which).
     pub fn reclaimableBytes(self: *const HotPrefixCache) u64 {
@@ -5286,20 +5317,18 @@ pub const HotPrefixCache = struct {
         return h;
     }
 
-    /// Snapshot the resident entries for publication. Caller owns the slice.
-    pub fn digestsAlloc(self: *const HotPrefixCache, allocator: std.mem.Allocator) ![]EntryDigest {
-        var out = std.ArrayList(EntryDigest).empty;
-        errdefer out.deinit(allocator);
+    /// Appends the resident entries for publication. `model` keeps equal prompts of two models apart.
+    pub fn appendDigests(self: *const HotPrefixCache, allocator: std.mem.Allocator, out: *std.ArrayList(EntryDigest), model: u64) !void {
         for (self.entries.items) |*e| {
             if (e.checked_out_by != null) continue;
             const fp = prefixFingerprint(e.tokens) orelse continue;
             try out.append(allocator, .{
-                .fingerprint = fp,
+                .fingerprint = fp ^ model,
                 .len = @intCast(@min(e.tokens.len, std.math.maxInt(u32))),
                 .kv_bytes = e.kv_bytes,
+                .in_use = e.in_use,
             });
         }
-        return out.toOwnedSlice(allocator);
     }
 
     /// The connection thread's half of the rule: residency minus the largest entry this prompt
@@ -5313,7 +5342,8 @@ pub const HotPrefixCache = struct {
         const fp = prompt_fingerprint orelse return residency;
         var pinned: u64 = 0;
         for (digests) |d| {
-            if (d.fingerprint == fp) pinned = @max(pinned, d.kv_bytes);
+            // An entry in use is not part of `residency`.
+            if (d.fingerprint == fp and !d.in_use) pinned = @max(pinned, d.kv_bytes);
         }
         return residency -| pinned;
     }
@@ -5401,7 +5431,7 @@ pub const HotPrefixCache = struct {
         return report;
     }
 
-    fn evictForAdmission(self: *HotPrefixCache, protect: ?u64) bool {
+    pub fn evictForAdmission(self: *HotPrefixCache, protect: ?u64) bool {
         if (self.finishing_disk) |p| if (p.module != null) {
             self.cancelPendingModule(&self.finishing_disk, .memory_pressure);
             return true;
@@ -5410,10 +5440,13 @@ pub const HotPrefixCache = struct {
             self.cancelPendingModule(&self.pending_disk, .memory_pressure);
             return true;
         };
-        const idx = self.lruIndexWithFilter(protect, null, true, false, null) orelse
-            self.lruIndexWithFilter(protect, null, false, false, null) orelse return false;
-        self.evictAtWithCancellation(idx, "admitting a long prefill", .memory_pressure);
+        self.evictAtWithCancellation(self.admissionVictim(protect) orelse return false, "making room", .memory_pressure);
         return true;
+    }
+
+    fn admissionVictim(self: *const HotPrefixCache, protect: ?u64) ?usize {
+        return self.lruIndexWithFilter(protect, null, true, false, null) orelse
+            self.lruIndexWithFilter(protect, null, false, false, null);
     }
 
     /// Prefer capacity victims without an active SSD module export.
@@ -5439,7 +5472,7 @@ pub const HotPrefixCache = struct {
         var best: ?usize = null;
         for (self.entries.items, 0..) |*e, j| {
             const m = e.module orelse continue;
-            if (m.tail_from == 0 or e.checked_out_by != null or e.last_used == protect) continue;
+            if (m.tail_from == 0 or e.stays() or e.last_used == protect) continue;
             if (self.ownBoundary(m.binding, e.tokens, e.media, e.has_tools, e.quant_config, m.tail_from) != boundary.last_used) continue;
             if (best == null or e.last_used < self.entries.items[best.?].last_used) best = j;
         }
@@ -5453,7 +5486,7 @@ pub const HotPrefixCache = struct {
         if (self.stale_after_ms > 0) {
             const now = crt.monotonicMs();
             for (self.entries.items, 0..) |*e, i| {
-                if (e.checked_out_by != null) continue;
+                if (e.stays()) continue;
                 if (skip_exporting and self.entryExportOwed(e)) continue;
                 if (protect) |p| if (e.last_used == p) continue;
                 if (now - e.touched_ms > self.stale_after_ms and e.last_used < best_used) {
@@ -5466,7 +5499,7 @@ pub const HotPrefixCache = struct {
         // A rung goes before any conversation's tip, so every live conversation keeps its newest
         // checkpoint while rungs remain.
         for (self.entries.items, 0..) |*e, i| {
-            if (e.checked_out_by != null) continue;
+            if (e.stays()) continue;
             if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| if (e.last_used == p) continue;
             if (e.last_used >= best_used or !self.isModuleRung(i)) continue;
@@ -5482,14 +5515,14 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*e, i| {
             if (use_arc) listed[@backingInt(e.arc_list)] +|= self.arcCost(e.kv_bytes);
             // Held by a live slot that owns its buffers: evicting it frees nothing.
-            if (e.checked_out_by != null) continue;
+            if (e.stays()) continue;
             if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| {
                 if (e.last_used == p) continue;
             }
             var count: usize = if (incoming_key != null and incoming_key.? == e.cache_key) 1 else 0;
             for (self.entries.items) |*o| {
-                if (o.checked_out_by != null or o.cache_key != e.cache_key) continue;
+                if (o.stays() or o.cache_key != e.cache_key) continue;
                 if (skip_exporting and self.entryExportOwed(o)) continue;
                 if (protect) |p| {
                     if (o.last_used == p) continue;
@@ -11786,15 +11819,15 @@ test "EntryDigest: the published snapshot answers the reclaimable question witho
     _ = try hc.commit(&cache, &tokens_a, false);
     const resident = hc.residentBytes();
 
-    // Publish, then replace: the superseded slice is the caller's to free.
-    var d1 = try hc.digestsAlloc(A);
-    try testing.expectEqual(@as(usize, 1), d1.len);
-    try testing.expectEqual(resident, d1[0].kv_bytes);
+    var digests: std.ArrayList(HotPrefixCache.EntryDigest) = .empty;
+    defer digests.deinit(A);
+    try hc.appendDigests(A, &digests, 0);
+    try testing.expectEqual(@as(usize, 1), digests.items.len);
+    try testing.expectEqual(resident, digests.items[0].kv_bytes);
     _ = try hc.commit(&cache, &tokens_b, false);
-    const d2 = try hc.digestsAlloc(A);
-    A.free(d1);
-    d1 = d2;
-    defer A.free(d1);
+    digests.clearRetainingCapacity();
+    try hc.appendDigests(A, &digests, 0);
+    const d1 = digests.items;
     try testing.expectEqual(@as(usize, 2), d1.len);
 
     const fp_a = HotPrefixCache.prefixFingerprint(&tokens_a).?;
@@ -12830,9 +12863,10 @@ test "restore by move: a checked-out entry is invisible to a second slot, to evi
     try testing.expectEqual(@as(?usize, 42), hc.entries.items[0].checked_out_by);
 
     // (d) nothing to reclaim, no digest to publish.
-    const digests = try hc.digestsAlloc(testing.allocator);
-    defer testing.allocator.free(digests);
-    try testing.expectEqual(@as(usize, 0), digests.len);
+    var digests: std.ArrayList(HotPrefixCache.EntryDigest) = .empty;
+    defer digests.deinit(testing.allocator);
+    try hc.appendDigests(testing.allocator, &digests, 0);
+    try testing.expectEqual(@as(usize, 0), digests.items.len);
     try testing.expectEqual(@as(u64, 0), hc.reclaimableBytes());
     try testing.expectEqual(@as(u64, 0), hc.reclaimableBytesFor(&prompt));
     // The bill still counts it: the bytes really are resident, in the slot.

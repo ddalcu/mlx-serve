@@ -26,7 +26,7 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     // A prefill hosting a nested admission holds memory but is in no list: it is company too.
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
     if (live == 0) sch.promise_ledger = .{};
-    const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
+    const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, 0, 0, false, slot.enable_mtp);
     const active_now = system.memoryNow().active;
     const fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
     if (!holdsForMemory(fits, live > 0 or sch.gen_reserve_bytes > 0)) {

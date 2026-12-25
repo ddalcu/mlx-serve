@@ -136,6 +136,8 @@ pub const HotCacheDigest = struct {
     fingerprint: u64,
     len: u32,
     kv_bytes: u64,
+    /// A live request shares it: not in `digest_residency`.
+    in_use: bool = false,
 };
 
 /// One per server. Created by the engine (`mlx.start`), which spawns the GPU thread that drains these queues.
@@ -268,7 +270,7 @@ pub const Scheduler = struct {
     /// Per-entry digest snapshot the connection-thread guard reads instead of the cache.
     /// Replaced under `digest_mu` by the inference thread; readers copy under the lock.
     hot_cache_digests: []HotCacheDigest = &.{},
-    /// The residency the digests describe, published in the same critical section.
+    /// What the entries of all models that can leave were billed, published in the same critical section.
     digest_residency: u64 = 0,
     digest_mu: std.Io.Mutex = .init,
 
