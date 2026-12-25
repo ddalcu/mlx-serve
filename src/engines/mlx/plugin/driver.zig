@@ -1930,11 +1930,6 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
 }
 
 /// Rank zero's peer when this model's rounds run on every rank of a tensor group.
-fn boundPeer(b: *const Bound) ?*distributed.Peer {
-    const p = b.dist_peer orelse return null;
-    return if (p.mode == .tensor) p else null;
-}
-
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one, or where a rank of its tensor
 /// group does not draft alike.
 pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
@@ -2494,6 +2489,11 @@ pub fn auxBinding(xfm: *const Transformer) ?AuxBinding {
 
 pub fn tensorPeer(xfm: *const Transformer) ?*distributed.Peer {
     return boundPeer(xfm.plugin orelse return null);
+}
+
+pub fn boundPeer(b: *const Bound) ?*distributed.Peer {
+    const peer = b.dist_peer orelse return null;
+    return if (peer.mode == .tensor) peer else null;
 }
 
 // Even if a worker declined mirroring, rank zero cannot resume or draft from its own state alone.
