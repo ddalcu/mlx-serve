@@ -415,7 +415,7 @@ struct MLXCoreApp: App {
                 // frontmost, so the combo rides the title instead.
                 Button {
                     appState.setQuickLauncherEnabled(true)
-                    if appState.quickLauncherEnabled { appState.quickLauncher.show() }
+                    appState.quickLauncher.show()
                 } label: { Text("Quick Launcher (\(QuickLauncherHotKey.display))")
                     .font(.app(.body)) }
             }

@@ -349,13 +349,17 @@ class AppState: ObservableObject {
                                         available: key.availableForRegistration) {
                 quickLauncher.setEnabled(true)
             }
-            if let conflict { showShortcutConflict(conflict, dictation: false) }
-            quickLauncherEnabled = conflict == nil
+            // A refusal leaves the saved choice alone, so a launch that loses the chord retries next time.
+            if let conflict {
+                showShortcutConflict(conflict, dictation: false)
+                quickLauncherEnabled = false
+                return
+            }
         } else {
             quickLauncher.setEnabled(false)
-            quickLauncherEnabled = false
         }
-        UserDefaults.standard.set(quickLauncherEnabled, forKey: "quickLauncherEnabled")
+        quickLauncherEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "quickLauncherEnabled")
     }
 
     /// "Open the chat window" for callers that can't reach SwiftUI's

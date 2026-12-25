@@ -74,7 +74,8 @@ extension AppState {
             }
             if let conflict {
                 showShortcutConflict(conflict, dictation: true)
-                next.enabled = false
+                // Keeps the saved choice, like the launcher.
+                next = serverOptions.dictation
             }
         }
         serverOptions.dictation = next
