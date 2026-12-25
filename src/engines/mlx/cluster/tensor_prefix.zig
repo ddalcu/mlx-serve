@@ -2,6 +2,7 @@
 const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
 const wire = @import("../../../sdk/util/wire.zig");
+const log = @import("../../../sdk/util/log.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const driver = @import("../plugin/driver.zig");
 const Transformer = @import("../transformer.zig").Transformer;
@@ -111,7 +112,12 @@ pub const Worker = struct {
         var actual: u64 = 0;
         if (!driver.auxPrefixKey(w.xfm, info.ids.slice(), null, &actual).isOk() or actual != key) return null;
         const bytes = driver.auxBytes(w.xfm, snap);
-        if (bytes == 0 or bytes > room or bytes > std.math.maxInt(i63) or mlx.errorPending()) return null;
+        if (bytes == 0 or bytes > std.math.maxInt(i63) or mlx.errorPending()) return null;
+        if (bytes > room) {
+            const mb = 1024.0 * 1024.0;
+            log.info("  [hot-cache] this worker kept no copy of a {d}-token prompt: it needs {d:.2} MB and has room for {d:.2} MB\n", .{ n, @as(f64, @floatFromInt(bytes)) / mb, @as(f64, @floatFromInt(room)) / mb });
+            return null;
+        }
         w.held.putNoClobber(w.allocator, id, snap) catch return null;
         retained = true;
         return bytes;
