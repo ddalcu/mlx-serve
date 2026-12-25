@@ -364,6 +364,12 @@ test "kvBytesPerTokenAtBits: the KV bill follows the CONFIGURED quant width" {
     // guard must not disagree about what one token costs.
     try t.expectEqual(dense * 9 / 32, kvBytesPerTokenAtBits(dense, 4)); // 18432
     try t.expectEqual(dense * 17 / 32, kvBytesPerTokenAtBits(dense, 8));
+    // sym_i8 gs=16: D + 2*(D/16) = 9/8*D bytes vs 2*D dense -> exact 9/16 (9 bits/elem).
+    try t.expectEqual(dense * 9 / 16, kvBytesPerTokenAtBits(dense, 9));
+    try t.expectEqual(dense * 9 / 16, @import("bills.zig").kvBytesPerTokenForConfig(dense, transformer_mod.KVQuantConfig.symI8()));
+    try t.expectEqual(@as(u64, 576), @import("bills.zig").kvBytesPerTokenForConfig(256 * 2 * 2, transformer_mod.KVQuantConfig.symI8()));
+    try t.expectEqual(@as(u64, 432), @import("bills.zig").kvBytesPerTokenForConfig(192 * 2 * 2, transformer_mod.KVQuantConfig.symI8()));
+    try t.expectEqual(@as(u64, 9), @import("bills.zig").billedKvBits(transformer_mod.KVQuantConfig.symI8()));
     // 4-bit is what makes the 16 GB tier reachable: under a third of dense.
     try t.expect(kvBytesPerTokenAtBits(dense, 4) * 3 < dense);
 }

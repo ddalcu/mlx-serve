@@ -47,6 +47,7 @@ const specInitWiring = @import("spec/wiring.zig").specInitWiring;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const finish_mod = @import("finish.zig");
 const scheduler_mod = @import("scheduler.zig");
+const billedKvBits = @import("admission/bills.zig").billedKvBits;
 const intree = @import("plugin/intree.zig");
 
 /// Hands the plugin `prompt`, the slot's prompt or a start of it, of which its state holds the first `n` tokens.
@@ -735,7 +736,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     var width_ctx = ChunkWidthCtx{
         .sch = sch,
         .cfg = slot.model.config,
-        .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+        .kv_bits = @intCast(billedKvBits(slot.cache.config)),
     };
     const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
     defer _ = mlx.setCudaGraphs(graphs_were);
@@ -771,7 +772,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
         .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
         .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch) + liveStreams(sch)),
-        .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+        .kv_bits = @intCast(billedKvBits(slot.cache.config)),
         .repeats = slot.sampling.repeats(),
         .seed = slot.sampling.seed,
         .spec = if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
