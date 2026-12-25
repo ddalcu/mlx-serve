@@ -75,7 +75,7 @@ fn verifyAt(t: *Trunk, slots: []const *Slot, seq: usize) !void {
     var logits: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
     var last: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
     var all: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
-    // 预热没有采样阶段接管合并结果，单行验证也不会覆盖它。
+    // Warmup has no sampling step to consume the joined logits, and solo verify leaves them untouched.
     defer freeArrays(&.{t.takeJoinedVerifyLogits()});
     try t.forwardRowAxisVerify(rows[0..slots.len], ctxs[0..slots.len], logits[0..slots.len], last[0..slots.len], all[0..slots.len], null, null);
     defer freeArrays(logits[0..slots.len]);
