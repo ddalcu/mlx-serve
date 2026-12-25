@@ -1929,7 +1929,6 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
     for (results[0..n], 0..) |r, k| logits_out[k] = r;
 }
 
-/// Rank zero's peer when this model's rounds run on every rank of a tensor group.
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one, or where a rank of its tensor
 /// group does not draft alike.
 pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
