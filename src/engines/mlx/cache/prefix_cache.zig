@@ -2271,9 +2271,9 @@ pub const HotPrefixCache = struct {
                 self.evictAt(i, "module restore failed");
                 return 0;
             };
-            e.last_used = self.bumpCounter();
-            e.touched_ms = crt.monotonicMs();
             if (arcReuse(n, e.tokens.len)) {
+                e.last_used = self.bumpCounter();
+                e.touched_ms = crt.monotonicMs();
                 e.arc_list = .frequent;
                 self.arcNoteServed(e, n);
             }
@@ -2659,8 +2659,11 @@ pub const HotPrefixCache = struct {
             }
         }
         const used_before_restore = e.last_used;
-        e.last_used = self.bumpCounter();
-        e.touched_ms = crt.monotonicMs();
+        // A chat template's first tokens match every entry: only a request that goes on from most of one renews its age.
+        if (arcReuse(deliverable, e.tokens.len)) {
+            e.last_used = self.bumpCounter();
+            e.touched_ms = crt.monotonicMs();
+        }
         // Identity of the entry this request runs on: evicting it frees nothing (shared buffers).
         self.last_restored_used = e.last_used;
         self.last_restored_shared = m.shared;
@@ -13702,6 +13705,55 @@ test "HotPrefixCache module: peekModuleTokens reads a whole restore's length and
     keyed.variant = 7;
     try testing.expectEqual(@as(usize, 0), cache.peekModuleTokens(keyed, &.{ 1, 2, 3, 4, 5 }, false, dense));
     try testing.expect(fake.restored == null and fake.n_cuts == 0 and cache.entries.items[0].last_used == used);
+}
+
+test "HotPrefixCache: an entry ages while new chats share only the template's first tokens with it" {
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.init(testing.allocator, 2);
+    defer hc.deinit();
+    var chats: [4][320]u32 = undefined;
+    for (&chats, 0..) |*ids, c| {
+        for (ids, 0..) |*t, i| t.* = @intCast(if (i < 5) i else 1000 * (c + 1) + i);
+        var restored = try KVCache.init(testing.allocator, 1);
+        defer restored.deinit();
+        var off: usize = 0;
+        const hit = try hc.lookupAndRestore(&restored, &off, null, s, ids, false, &.{}, null, null);
+        try testing.expectEqual(@as(usize, if (c == 0) 0 else 5), hit.matched);
+        var kv = try KVCache.init(testing.allocator, 1);
+        defer kv.deinit();
+        try testFillCache(&kv, s, 1, ids.len);
+        _ = try hc.commit(&kv, ids, false);
+    }
+    for (hc.entries.items) |*e| try testing.expect(e.tokens[5] == chats[2][5] or e.tokens[5] == chats[3][5]);
+    // A turn that goes on from most of an entry renews it.
+    const used = hc.entries.items[0].last_used;
+    var next: [330]u32 = @splat(7);
+    @memcpy(next[0..320], hc.entries.items[0].tokens);
+    var kv = try KVCache.init(testing.allocator, 1);
+    defer kv.deinit();
+    var off: usize = 0;
+    _ = try hc.lookupAndRestore(&kv, &off, null, s, &next, false, &.{}, null, null);
+    try testing.expect(hc.entries.items[0].last_used > used);
+}
+
+test "HotPrefixCache module: a cut renews its entry's age only when it takes most of it" {
+    var fake: ModuleFake = .{ .text_key = 7 };
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    var ids: [1000]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    var snap: ModuleFake.Snap = .{ .owner = &fake, .ids = &ids, .key = 7 };
+    _ = try snap.put(&cache, binding, &.{});
+    const e = &cache.entries.items[0];
+    for ([_]usize{ 600, 900 }) |cut| {
+        const used = e.last_used;
+        try testing.expectEqual(cut, cache.restoreModuleCut(binding, e.id, 1, cut));
+        try testing.expectEqual(cut == 900, e.last_used > used);
+        try testing.expectEqual(e.last_used, cache.last_restored_used.?);
+    }
 }
 
 test "HotPrefixCache module: an entry that outruns the prompt or leaves it is restored at what the plugin cuts it to" {
