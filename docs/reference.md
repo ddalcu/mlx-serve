@@ -265,7 +265,8 @@ A model whose table declares `SpeechHooks` (LFM3-Audio, LFM3-Omni) answers in sp
 - **History**: an assistant turn `{"audio":{"id"}}` replays as its stored transcript (`Store`, 256 replies x 1 h); an
   id it does not hold is a named 400 naming it. Known gap: the reference replays the reply's own codes.
 - **`/v1/audio/speech`**: `input`, `voice`, `response_format` `wav|pcm`; the TTS recipe, `<|audio_start|>` prefilled.
-  `stream: true` answers like every TTS backend: one SSE `complete` event with the base64 WAV.
+  `stream: true` sends each 4-frame chunk as the codec decodes it (`api/speech_stream.zig` `Live`): with `pcm`, a
+  chunked `audio/pcm` body; with `wav`, SSE `audio` events and then `complete` with the whole WAV.
 - **`/v1/audio/transcriptions`** on such a model: the ASR recipe (`Perform ASR in <Language>.` from `language`);
   `prompt` is a named 400 (the recipe is the prompt).
 - **App**: voice transcribes every utterance with Qwen3-ASR on our server (`VoiceASR`, no Apple dictation; missing =

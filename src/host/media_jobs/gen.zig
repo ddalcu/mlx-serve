@@ -526,6 +526,26 @@ pub const MUSIC_ROUTE_HINT = "loaded audio model is a music generator; POST /v1/
 pub const TTS_ROUTE_HINT = "loaded audio model is a TTS voice; POST /v1/audio/speech";
 pub const SOUND_ROUTE_HINT = "loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations";
 
+/// A raw PCM stream's head; its chunks follow, and the zero chunk only when the audio is complete.
+pub const PCM_STREAM_HEAD = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+
+/// Streamed speech, 16-bit mono: an SSE `audio` event, or one chunk of a raw PCM body.
+pub fn sendAudioFrame(allocator: std.mem.Allocator, conn: *Conn, want_sse: bool, sample_rate: u32, pcm: []const u8) !void {
+    if (want_sse) {
+        const encoder = std.base64.standard.Encoder;
+        const data = try allocator.alloc(u8, encoder.calcSize(pcm.len));
+        defer allocator.free(data);
+        var head: [96]u8 = undefined;
+        try conn.writeAllNoFlush(try std.fmt.bufPrint(&head, "data: {{\"type\":\"audio\",\"format\":\"pcm16\",\"sample_rate\":{d},\"data\":\"", .{sample_rate}));
+        try conn.writeAllNoFlush(encoder.encode(data, pcm));
+        return conn.writeAll("\"}\n\n");
+    }
+    var size: [24]u8 = undefined;
+    try conn.writeAllNoFlush(try std.fmt.bufPrint(&size, "{x}\r\n", .{pcm.len}));
+    try conn.writeAllNoFlush(pcm);
+    try conn.writeAll("\r\n");
+}
+
 /// `extra` is a JSON fragment (`,"key":value`) spliced into the streaming `complete` event.
 pub fn sendWavWith(allocator: std.mem.Allocator, conn: *Conn, wav: []const u8, want_stream: bool, extra: []const u8) !void {
     if (want_stream) {
