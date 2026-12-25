@@ -24,7 +24,8 @@ struct ShortcutChord: Equatable, Codable {
     }
 
     func availableForRegistration() -> Bool {
-        // 普通注册在其他进程独占时仍会成功。仅在启用或改键前短暂请求独占，不能用它识别非独占注册。
+        // Shared registration can succeed even when another process owns the shortcut exclusively.
+        // Probe briefly before enabling or rebinding. This cannot detect shared bindings.
         var ref: EventHotKeyRef?
         let id = EventHotKeyID(signature: 0x4D4C_5851, id: 3)
         let status = RegisterEventHotKey(code, modifiers, id, GetEventDispatcherTarget(),
@@ -37,10 +38,10 @@ struct ShortcutChord: Equatable, Codable {
                      system: [[String: Any]], approved: Self? = nil, available: () -> Bool) -> Conflict? {
         guard enabled else { return nil }
         if let issue = conflict(other: other, system: system) {
-            // 部分系统组合拒绝独占探测，但可正常共享注册。应用内重键始终优先拦截。
+            // Some system shortcuts allow shared registration but reject exclusive probes. App shortcuts always take precedence in conflict checks.
             return issue == .system && self == approved ? nil : issue
         }
-        // 已注册的当前组合不能再注册一次，否则会把自己当成冲突。
+        // Probing our own registration would report a false conflict.
         return self == current || available() ? nil : .unavailable
     }
 

@@ -211,7 +211,7 @@ final class HotKeyCenter {
         hotKeyID = EventHotKeyID(signature: OSType(0x4D4C_5851), id: id)
     }
 
-    /// 正式绑定保持非独占。注册成功不代表按键一定能送达。
+    /// Shared registration does not guarantee delivery of key events.
     @discardableResult
     func register(keyCode: UInt32, carbonModifiers: UInt32) -> Bool {
         unregister()
@@ -226,14 +226,14 @@ final class HotKeyCenter {
             GetEventParameter(event, EventParamName(kEventParamDirectObject),
                               EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &pressed)
-            // 其他快捷键必须继续传给下一个处理器。
+            // Let the next handler process unrelated shortcuts.
             guard pressed.signature == center.hotKeyID.signature,
                   pressed.id == center.hotKeyID.id else { return OSStatus(eventNotHandledErr) }
             let down = GetEventKind(event) == UInt32(kEventHotKeyPressed)
             let chord = center.chord
             DispatchQueue.main.async {
                 guard let chord, center.chord == chord else { return }
-                // 录制组合键时把已注册的按键交给设置页，避免误开听写或启动器。
+                // Route registered shortcuts to Settings while recording a new binding so neither feature fires.
                 if down, NSApp?.isActive == true, let view = NSApp.keyWindow?.firstResponder as? HotKeyCaptureView {
                     view.onCapture?(chord.code, chord.modifiers)
                     return

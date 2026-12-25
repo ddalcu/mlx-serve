@@ -61,7 +61,7 @@ extension HotKeyRecorderTests {
 }
 
 extension HotKeyRecorderTests {
-    // 同进程内重复注册总是失败，必须让另一个进程独占才能复现漏报。
+    // Duplicate registrations always fail within one process. Use a second process to reproduce a missed exclusive binding.
     @MainActor func testExclusiveShortcutInAnotherProcessIsRejectedUntilRelease() async throws {
         let chord = ShortcutChord(code: UInt32(kVK_F18), modifiers: UInt32(controlKey | optionKey | shiftKey | cmdKey))
         let child = Process()

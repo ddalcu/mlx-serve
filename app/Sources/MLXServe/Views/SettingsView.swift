@@ -3439,7 +3439,7 @@ private struct ShortcutSettings<Editor: View>: View {
         let mode = ShortcutSettingsMode(enabled: enabled, rejected: rejected)
         SettingsRow(title: title, explainer: explainer) {
             HStack {
-                // 旧组合被占用时允许换键，仍需重新打开开关才能注册。
+                // Changing a blocked shortcut leaves the feature off until the user enables it again.
                 if mode == .recovery {
                     Button(L10n.text("Change shortcut…")) { choosing = true }
                         .popover(isPresented: $choosing) {

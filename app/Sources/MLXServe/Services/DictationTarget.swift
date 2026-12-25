@@ -1,7 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 
-/// 只向录音开始时的控件写入，不向未知窗口模拟粘贴或回车。
+/// Write only to the field focused when recording began. Never simulate Paste or Return in an unknown window.
 struct DictationTarget {
     private let field: AXUIElement
     private let selection: CFTypeRef?

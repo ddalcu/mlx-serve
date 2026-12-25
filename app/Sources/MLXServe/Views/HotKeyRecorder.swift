@@ -197,7 +197,7 @@ struct HotKeyRecorderControl: View {
         recording = false
         system = ShortcutChord.systemShortcuts
         let candidate = ShortcutChord(code: keyCode, modifiers: carbonModifiers)
-        // 重新启用失败后的换键弹窗也不能选用另一项正在使用的组合。
+        // The recovery dialog must also reject the other active shortcut.
         guard candidate != other else {
             refusal = .otherBinding
             return
