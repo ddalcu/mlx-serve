@@ -183,6 +183,7 @@ struct SettingsView: View {
                     .font(.app(.body))
             }
             TranscribeSectionContent()
+            SystemDictationSettings(options: $appState.serverOptions.dictation)
         }
 
         SettingsSection(
@@ -3341,9 +3342,11 @@ private struct InterfaceSectionContent: View {
                 .labelsHidden()
                 .toggleStyle(.switch).font(.app(.body))
         }
-        SettingsRow(title: "Quick Launcher Shortcut",
-                    explainer: "The key combo that opens the Quick Launcher from any app.") {
-            HotKeyRecorderControl(onChange: { appState.quickLauncher.updateHotKey() })
+        ShortcutSettings(title: "Quick Launcher", explainer: "Open the Quick Launcher from any app.") {
+            SettingsRow(title: "Quick Launcher Shortcut",
+                        explainer: "The key combo that opens the Quick Launcher from any app.") {
+                HotKeyRecorderControl(onChange: { appState.quickLauncher.updateHotKey() })
+            }
         }
     }
 }
@@ -3400,6 +3403,108 @@ private struct WakePhraseSectionContent: View {
                     .frame(maxWidth: 220)
                 Text(L10n.text(Self.explainer))
                     .font(.app(.caption2)).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+enum ShortcutSettingsMode {
+    case hidden, recovery, editor
+
+    init(enabled: Bool, rejected: Bool) {
+        self = enabled ? .editor : (rejected ? .recovery : .hidden)
+    }
+}
+
+private struct ShortcutSettings<Editor: View>: View {
+    @EnvironmentObject private var app: AppState
+    var dictation: Binding<DictationOptions>? = nil
+    let title: String
+    let explainer: String
+    @ViewBuilder let editor: () -> Editor
+    @State private var rejected = false
+    @State private var choosing = false
+
+    private var enabled: Bool {
+        dictation == nil ? app.quickLauncherEnabled : app.serverOptions.dictation.enabled
+    }
+
+    private func setEnabled(_ on: Bool) {
+        if dictation == nil { app.setQuickLauncherEnabled(on) }
+        else { app.setDictationEnabled(on) }
+        rejected = on && !enabled
+    }
+
+    var body: some View {
+        let mode = ShortcutSettingsMode(enabled: enabled, rejected: rejected)
+        SettingsRow(title: title, explainer: explainer) {
+            HStack {
+                // 旧组合被占用时允许换键，仍需重新打开开关才能注册。
+                if mode == .recovery {
+                    Button(L10n.text("Change shortcut…")) { choosing = true }
+                        .popover(isPresented: $choosing) {
+                            HotKeyRecorderControl(dictation: dictation) {
+                                choosing = false
+                                rejected = false
+                                return true
+                            }.padding()
+                        }
+                }
+                Toggle("", isOn: Binding(get: { enabled }, set: setEnabled))
+                    .labelsHidden().toggleStyle(.switch)
+            }
+        }
+        .onChange(of: enabled) { rejected = false }
+        if mode == .editor { editor() }
+    }
+}
+
+private struct SystemDictationSettings: View {
+    @EnvironmentObject var appState: AppState
+    @Binding var options: DictationOptions
+    @State private var trusted = AXIsProcessTrusted()
+
+    var body: some View {
+        ShortcutSettings(dictation: $options, title: "System dictation", explainer: "Dictate into the focused app using the transcription model above. Requires a running server and microphone access.") {
+            SettingsRow(title: "Dictation shortcut", explainer: "Hold to record and release to insert, or press once to start and again to finish. Stops after two minutes.") {
+                VStack(alignment: .trailing) {
+                    HotKeyRecorderControl(dictation: $options) { appState.systemDictation.registered }
+                    Picker("", selection: $options.hold) {
+                        Text(L10n.text("Hold to talk")).tag(true)
+                        Text(L10n.text("Toggle recording")).tag(false)
+                    }.labelsHidden().pickerStyle(.segmented)
+                }
+            }
+        }
+        if options.enabled {
+            SettingsRow(title: "Insert at cursor", explainer: "Allow Accessibility access for direct insertion. If the field changes or does not support insertion, choose Copy instead.") {
+                Button(L10n.text(trusted ? "Access granted" : "Check access")) {
+                    let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                    trusted = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
+                    if !trusted,
+                       let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    trusted = AXIsProcessTrusted()
+                }
+            }
+            SettingsRow(title: "Refine dictation", explainer: "Choose a local chat model to edit the transcript. Off or unavailable keeps the original text.") {
+                let models = appState.localModels.filter(\.isChatPickable)
+                Picker("", selection: $options.model) {
+                    Text(L10n.text("Off")).tag("")
+                    ForEach(models) { Text(verbatim: $0.displayLabel).tag($0.path) }
+                    if !options.model.isEmpty && !models.contains(where: { $0.path == options.model }) {
+                        Text(L10n.text("Model unavailable")).tag(options.model)
+                    }
+                }.labelsHidden()
+            }
+            if !options.model.isEmpty {
+                SettingsRow(title: "Refinement prompt", explainer: "Leave blank to remove filler words and fix punctuation while keeping the original language and meaning.") {
+                    TextField(L10n.text("Editing instructions"), text: $options.prompt, axis: .vertical)
+                        .lineLimit(2...6).textFieldStyle(.roundedBorder)
+                }
             }
         }
     }

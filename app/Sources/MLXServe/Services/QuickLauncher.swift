@@ -203,34 +203,53 @@ final class HotKeyCenter {
     var onHotKey: (() -> Void)?
     private var hotKeyRef: EventHotKeyRef?
     private var handlerRef: EventHandlerRef?
-    private static let hotKeyID = EventHotKeyID(signature: OSType(0x4D4C_5851), id: 1) // 'MLXQ'
+    var onRelease: (() -> Void)?
+    private let hotKeyID: EventHotKeyID
+    private var chord: ShortcutChord?
 
-    /// Returns false when the system refuses the registration (combo already
-    /// taken by another app). Note a *system* shortcut on the same combo does
-    /// not fail here — it just swallows the keystroke before us.
+    init(id: UInt32 = 1) {
+        hotKeyID = EventHotKeyID(signature: OSType(0x4D4C_5851), id: id)
+    }
+
+    /// 正式绑定保持非独占。注册成功不代表按键一定能送达。
     @discardableResult
     func register(keyCode: UInt32, carbonModifiers: UInt32) -> Bool {
         unregister()
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                 eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetEventDispatcherTarget(), { _, event, userData in
+        chord = ShortcutChord(code: keyCode, modifiers: carbonModifiers)
+        var specs = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
+        let installed = InstallEventHandler(GetEventDispatcherTarget(), { _, event, userData in
+            guard let userData else { return OSStatus(eventNotHandledErr) }
+            let center = Unmanaged<HotKeyCenter>.fromOpaque(userData).takeUnretainedValue()
             var pressed = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject),
                               EventParamType(typeEventHotKeyID), nil,
                               MemoryLayout<EventHotKeyID>.size, nil, &pressed)
-            guard let userData,
-                  pressed.signature == HotKeyCenter.hotKeyID.signature,
-                  pressed.id == HotKeyCenter.hotKeyID.id else { return noErr }
-            let center = Unmanaged<HotKeyCenter>.fromOpaque(userData).takeUnretainedValue()
-            DispatchQueue.main.async { center.onHotKey?() }
+            // 其他快捷键必须继续传给下一个处理器。
+            guard pressed.signature == center.hotKeyID.signature,
+                  pressed.id == center.hotKeyID.id else { return OSStatus(eventNotHandledErr) }
+            let down = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            let chord = center.chord
+            DispatchQueue.main.async {
+                guard let chord, center.chord == chord else { return }
+                // 录制组合键时把已注册的按键交给设置页，避免误开听写或启动器。
+                if down, NSApp?.isActive == true, let view = NSApp.keyWindow?.firstResponder as? HotKeyCaptureView {
+                    view.onCapture?(chord.code, chord.modifiers)
+                    return
+                }
+                (down ? center.onHotKey : center.onRelease)?()
+            }
             return noErr
-        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handlerRef)
-        let status = RegisterEventHotKey(keyCode, carbonModifiers, Self.hotKeyID,
+        }, specs.count, &specs, Unmanaged.passUnretained(self).toOpaque(), &handlerRef)
+        guard installed == noErr else { return false }
+        let status = RegisterEventHotKey(keyCode, carbonModifiers, hotKeyID,
                                          GetEventDispatcherTarget(), 0, &hotKeyRef)
         return status == noErr && hotKeyRef != nil
     }
 
     func unregister() {
+        chord = nil
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef); self.hotKeyRef = nil }
         if let handlerRef { RemoveEventHandler(handlerRef); self.handlerRef = nil }
     }
@@ -299,14 +318,15 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
         }
     }
 
-    func setEnabled(_ on: Bool) {
+    @discardableResult
+    func setEnabled(_ on: Bool) -> Bool {
         if on {
-            hotKey.register(keyCode: QuickLauncherHotKey.keyCode,
-                            carbonModifiers: QuickLauncherHotKey.carbonModifiers)
-        } else {
-            hotKey.unregister()
-            hide()
+            return hotKey.register(keyCode: QuickLauncherHotKey.keyCode,
+                                   carbonModifiers: QuickLauncherHotKey.carbonModifiers)
         }
+        hotKey.unregister()
+        hide()
+        return true
     }
 
     /// Re-registers with whatever combo `QuickLauncherHotKeyStore` currently

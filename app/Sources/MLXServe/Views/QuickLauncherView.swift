@@ -152,7 +152,7 @@ struct QuickLauncherTrayRow: View {
             subtitle: L10n.format("%@ — ask from anywhere", QuickLauncherHotKey.display),
             isOn: appState.quickLauncherEnabled
         ) {
-            Toggle("", isOn: $appState.quickLauncherEnabled)
+            Toggle("", isOn: Binding(get: { appState.quickLauncherEnabled }, set: appState.setQuickLauncherEnabled))
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small).font(.app(.body))
