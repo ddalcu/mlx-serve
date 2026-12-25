@@ -38,6 +38,7 @@ const Relu2CfgKey = struct { shape: ShapeKey, out_dt: mlx.mlx_dtype };
 const RmsNormGatedCfgKey = struct { t: c_int, h: c_int, dv: c_int, out_dt: mlx.mlx_dtype, per_head_w: bool };
 const LmHeadCfgKey = struct { m: c_int, v: c_int, k: c_int, x_dt: mlx.mlx_dtype };
 const MxExpertKey = struct { runs: bool, mapped: bool, rows: c_int, picks: c_int, slots: c_int, n: c_int, k: c_int };
+const MxExpertFusedKey = struct { down: bool, rows: c_int, picks: c_int, n: c_int, k: c_int };
 
 var gdp_conv_cfgs = KernelCfgCache(GdpConvCfgKey, 1, 8){};
 var gdp_blk_cfgs = KernelCfgCache(GdpBlkCfgKey, 1, 8){};
@@ -50,6 +51,7 @@ var rms_norm_gated_cfgs = KernelCfgCache(RmsNormGatedCfgKey, 1, 8){};
 var lm_head_small_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
 var lm_head_wide_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
 var mx_expert_cfgs = KernelCfgCache(MxExpertKey, 1, 8){};
+var mx_expert_fused_cfgs = KernelCfgCache(MxExpertFusedKey, 1, 8){};
 
 pub const GdpResult = struct {
     /// Output `[1, T, H, Dv]` float32.
@@ -1742,6 +1744,8 @@ fn wideWriteOps(sc: *Scope, r_streams: Array, u: Array, ret: Array, w_w: Array) 
 
 // ── 3. Fused Clamped-ReLU² and Gate-First RMSNormGated ──
 
+pub const MOE_FUSION_HEADER = kernelSource("plugins/nemochonk/kernels/moe_fusion.metal");
+
 pub const CLAMPED_RELU2_SOURCE: [:0]const u8 =
     \\const uint base = thread_position_in_grid.x * 4;
     \\const uint N = uint(N_elem);
@@ -1750,16 +1754,7 @@ pub const CLAMPED_RELU2_SOURCE: [:0]const u8 =
     \\const float inv_C = params[1];
     \\const uint lim = min(uint(4), N - base);
     \\for (uint i = 0; i < lim; ++i) {
-    \\  const float v = float(z[base + i]);
-    \\  float y = 0.0f;
-    \\  if (v > 0.0f) {
-    \\    float c = C * metal::precise::tanh(v * inv_C);
-    \\    if constexpr (metal::is_same_v<OutT, bfloat>) c = float(bfloat(c));
-    \\    y = c * c;
-    \\  } else if (v != v) {
-    \\    y = v;
-    \\  }
-    \\  out[base + i] = OutT(y);
+    \\  out[base + i] = nc_clamped_relu2<OutT>(float(z[base + i]), C, inv_C);
     \\}
 ;
 
@@ -1770,7 +1765,7 @@ fn getClampedRelu2Kernel() !mlx.mlx_fast_metal_kernel {
     if (Cache.kernel) |k| return k;
     const in_names = [_][*:0]const u8{ "z", "params", "N_elem" };
     const out_names = [_][*:0]const u8{"out"};
-    const k = try compileKernel("nemochonk_clamped_relu2", &in_names, &out_names, CLAMPED_RELU2_SOURCE);
+    const k = try compileKernelEx("nemochonk_clamped_relu2", &in_names, &out_names, CLAMPED_RELU2_SOURCE, MOE_FUSION_HEADER, true);
     Cache.kernel = k;
     return k;
 }
@@ -2182,11 +2177,15 @@ pub fn lmHeadBf16F32(sc: *Scope, x: Array, w: Array) !Array {
 
 pub const EXPERT_RUN_ROWS = 4;
 pub const MX_PICKS_INS = [_][*:0]const u8{ "x", "w", "s", "ids" };
+pub const MX_PICKS_ACT_INS = [_][*:0]const u8{ "x", "w", "s", "ids", "params" };
+pub const MX_PICKS_DOWN_SUM_INS = [_][*:0]const u8{ "act", "w", "s", "ids", "wts" };
 pub const MX_RUNS_INS = [_][*:0]const u8{ "x", "w", "s", "lhs", "tiles", "tile_count" };
 
 const kernelSource = @import("../../mlx/kernels.zig").source;
-pub const MX_EXPERT_HEADER = @import("../../sdk/quant/fp4.zig").SCALE_HEADER ++ kernelSource("plugins/nemochonk/kernels/mx_expert_header.metal");
+pub const MX_EXPERT_HEADER = @import("../../sdk/quant/fp4.zig").SCALE_HEADER ++ MOE_FUSION_HEADER ++ kernelSource("plugins/nemochonk/kernels/mx_expert_header.metal");
 pub const MX_PICKS_SOURCE = kernelSource("plugins/nemochonk/kernels/mx_expert_picks.metal");
+pub const MX_PICKS_ACT_SOURCE = kernelSource("plugins/nemochonk/kernels/mx_expert_picks_act.metal");
+pub const MX_PICKS_DOWN_SUM_SOURCE = kernelSource("plugins/nemochonk/kernels/mx_expert_picks_down_sum.metal");
 pub const MX_RUNS_SOURCE = kernelSource("plugins/nemochonk/kernels/mx_expert_runs.metal");
 
 const ExpertBank = @import("weights.zig").ExpertBank;
@@ -2207,7 +2206,7 @@ pub fn mxExpertGrid(runs: bool, n: c_int, slots: c_int) struct { grid: [3]c_int,
     return .{ .grid = .{ cols * 8, @divExact(n, cols), slots }, .tg = .{ cols * 8, 1, 1 } };
 }
 
-pub var expert_launches: struct { picks: usize = 0, runs: usize = 0 } = .{};
+pub var expert_launches: struct { picks: usize = 0, runs: usize = 0, fused_picks: usize = 0 } = .{};
 
 fn mxExpertLaunch(sc: *Scope, key: MxExpertKey, inputs: []const Array) !Array {
     const Cache = struct {
@@ -2286,6 +2285,97 @@ pub fn mxExpertRuns(sc: *Scope, x: Array, bank: *const ExpertBank, lhs: Array, m
         .k = xs[xs.len - 1],
     };
     return try mxExpertLaunch(sc, key, &.{ x, bank.w, bank.s, lhs, runs.tiles, runs.count });
+}
+
+/// Fused MXFP4 w1 + post-w1 BF16 rounding + BF16 clamped_relu2. Bit-equal to `mxExpertPicks` + `clampedRelu2`.
+pub fn mxExpertPicksAct(sc: *Scope, x: Array, bank: *const ExpertBank, ids: Array, clamp_scale: f32) !?Array {
+    if (!useMetal(sc.s) or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(ids) != .uint32 or
+        !std.math.isFinite(clamp_scale) or !(clamp_scale > 0.0) or !std.math.isFinite(1.0 / clamp_scale)) return null;
+    const xs = mlx.getShape(x);
+    const is = mlx.getShape(ids);
+    if (xs.len != 4 or is.len != 2 or is[0] <= 0 or is[1] < 1 or is[1] > 16 or
+        @as(i64, is[0]) * @as(i64, is[1]) > 65535 or
+        xs[0] != is[0] or xs[1] != 1 or xs[2] != 1 or !mxExpertFits(bank, xs[3])) return null;
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel == null) {
+        Cache.kernel = try compileKernelEx("nemochonk_mx_expert_picks_act", &MX_PICKS_ACT_INS, &.{"out"}, MX_PICKS_ACT_SOURCE, MX_EXPERT_HEADER, true);
+    }
+    const n = mlx.getShape(bank.w)[1];
+    const k = xs[3];
+    const key: MxExpertFusedKey = .{ .down = false, .rows = is[0], .picks = is[1], .n = n, .k = k };
+    const cfg = if (mx_expert_fused_cfgs.get(key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ is[0], is[1], 1, n }, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 64, @divExact(n, 8), is[0] * is[1]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 64, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", n));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "PICKS", is[1]));
+        mx_expert_fused_cfgs.put(key, .{c});
+        break :blk c;
+    };
+    const pvals = [_]f32{ clamp_scale, 1.0 / clamp_scale };
+    const psh = [_]c_int{2};
+    const params = try sc.keep(mlx.mlx_array_new_data(&pvals, &psh, 1, .float32));
+    const ins = [_]Array{ x, bank.w, bank.s, ids, params };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, Cache.kernel.?, iv, cfg, sc.s));
+    if (@import("builtin").is_test) {
+        expert_launches.picks += 1;
+        expert_launches.fused_picks += 1;
+    }
+    var raw = mlx.mlx_array_new();
+    return try sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
+}
+
+/// Fused MXFP4 w2 + post-w2 BF16 rounding + FP32 weighted sum across `1..16` picks per token.
+pub fn mxExpertPicksDownSum(sc: *Scope, act: Array, bank: *const ExpertBank, ids: Array, wts: Array) !?Array {
+    if (!useMetal(sc.s) or mlx.mlx_array_dtype(act) != .bfloat16 or mlx.mlx_array_dtype(ids) != .uint32 or mlx.mlx_array_dtype(wts) != .float32) return null;
+    const as = mlx.getShape(act);
+    const is = mlx.getShape(ids);
+    const ws = mlx.getShape(wts);
+    if (as.len != 4 or is.len != 2 or ws.len != 3 or is[0] <= 0 or is[0] > 65535 or is[1] < 1 or is[1] > 16 or
+        as[0] != is[0] or as[1] != is[1] or as[2] != 1 or ws[0] != is[0] or ws[1] != is[1] or ws[2] != 1 or
+        !mxExpertFits(bank, as[3])) return null;
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel == null) {
+        Cache.kernel = try compileKernelEx("nemochonk_mx_expert_picks_down_sum", &MX_PICKS_DOWN_SUM_INS, &.{"out"}, MX_PICKS_DOWN_SUM_SOURCE, MX_EXPERT_HEADER, true);
+    }
+    const n = mlx.getShape(bank.w)[1];
+    const k = as[3];
+    const key: MxExpertFusedKey = .{ .down = true, .rows = is[0], .picks = is[1], .n = n, .k = k };
+    const cfg = if (mx_expert_fused_cfgs.get(key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ is[0], n }, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * is[1], @divExact(n, 4), is[0]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * is[1], 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", n));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "PICKS", is[1]));
+        mx_expert_fused_cfgs.put(key, .{c});
+        break :blk c;
+    };
+    const ins = [_]Array{ act, bank.w, bank.s, ids, wts };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, Cache.kernel.?, iv, cfg, sc.s));
+    if (@import("builtin").is_test) {
+        expert_launches.picks += 1;
+        expert_launches.fused_picks += 1;
+    }
+    var raw = mlx.mlx_array_new();
+    return try sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
 }
 
 // ── Tests ──
@@ -3000,5 +3090,80 @@ test "nemochonk CUDA: wide read RMS and write keep the stream order and separate
                 }
             }
         }
+    }
+}
+
+test "nemochonk experts: fused picks kernels match unfused ops byte for byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const parity = @import("../../sdk/testing/parity.zig");
+    const bytes = @import("../../sdk/testing/kernel_contract/metal.zig").bytes;
+    var prng = std.Random.DefaultPrng.init(0x2b2b);
+    const rng = prng.random();
+    const E: c_int = 16;
+    const N_INTER: c_int = 512;
+    const LAT: c_int = 1536;
+    const a = testing.allocator;
+    var banks = Scope.init(a, s);
+    defer banks.deinit();
+    const makeB = struct {
+        fn mk(sc: *Scope, r: std.Random, e: c_int, n: c_int, k: c_int) !ExpertBank {
+            const words = try sc.a.alloc(u32, @intCast(@as(i64, e) * n * @divExact(k, 8)));
+            defer sc.a.free(words);
+            r.bytes(std.mem.sliceAsBytes(words));
+            const scs = try sc.a.alloc(u8, @intCast(@as(i64, e) * n * @divExact(k, 32)));
+            defer sc.a.free(scs);
+            for (scs) |*v| v.* = 120 + @as(u8, r.int(u2));
+            return .{
+                .w = try sc.keep(mlx.mlx_array_new_data(words.ptr, &.{ e, n, @divExact(k, 8) }, 3, .uint32)),
+                .s = try sc.keep(mlx.mlx_array_new_data(scs.ptr, &.{ e, n, @divExact(k, 32) }, 3, .uint8)),
+                .bits = 4,
+                .group_size = 32,
+                .mode = .mxfp4,
+            };
+        }
+    }.mk;
+    const w1 = try makeB(&banks, rng, E, N_INTER, LAT);
+    const w2 = try makeB(&banks, rng, E, LAT, N_INTER);
+    for ([_]c_int{ 1, 2, 8, 9, 10, 16 }) |P| {
+        for ([_]c_int{ 1, 4, 8 }) |M| {
+            var sc = Scope.init(a, s);
+            defer sc.deinit();
+            const total = M * P;
+            const z = try sc.keep(try parity.testRandWeightBf16(rng, &.{ M, 1, 1, LAT }, s));
+            const ids_buf = try a.alloc(u32, @intCast(total));
+            defer a.free(ids_buf);
+            for (ids_buf, 0..) |*id, i| id.* = @intCast((i * 5 + 3) % @as(usize, @intCast(E)));
+            const topk_ids = try sc.keep(mlx.mlx_array_new_data(ids_buf.ptr, &.{ M, P }, 2, .uint32));
+            const wts_f = try sc.astype(try sc.keep(try parity.testRandWeightBf16(rng, &.{ M, P, 1 }, s)), .float32);
+            const h_ref = (try mxExpertPicks(&sc, z, &w1, topk_ids)).?;
+            const act_ref = try clampedRelu2(&sc, h_ref, 16.0, .bfloat16);
+            const act_got = (try mxExpertPicksAct(&sc, z, &w1, topk_ids, 16.0)).?;
+            try testing.expectEqualSlices(u8, try bytes(act_ref), try bytes(act_got));
+            const y_ref = (try mxExpertPicks(&sc, act_ref, &w2, topk_ids)).?;
+            var sum_raw = mlx.mlx_array_new();
+            const sum_ref = try sc.res(mlx.mlx_sum_axis(&sum_raw, try sc.mul(try sc.astype(try sc.reshape(y_ref, &.{ M, P, LAT }), .float32), wts_f), 1, false, s), &sum_raw);
+            const sum_got = (try mxExpertPicksDownSum(&sc, act_got, &w2, topk_ids, wts_f)).?;
+            try testing.expectEqualSlices(u8, try bytes(sum_ref), try bytes(sum_got));
+        }
+    }
+    // Signed-zero sign bit: P == 1 preserves -0.0f (identity path), P >= 2 normalizes -0.0f to +0.0f.
+    for ([_]c_int{ 1, 2 }) |P| {
+        var sc = Scope.init(a, s);
+        defer sc.deinit();
+        const neg_zero = try a.alloc(u16, @intCast(P * N_INTER));
+        defer a.free(neg_zero);
+        @memset(neg_zero, 0x8000);
+        const act_nz = try sc.keep(mlx.mlx_array_new_data(neg_zero.ptr, &.{ 1, P, 1, N_INTER }, 4, .bfloat16));
+        const ids_nz_buf = [_]u32{ 0, 1 };
+        const ids_nz = try sc.keep(mlx.mlx_array_new_data(&ids_nz_buf, &.{ 1, P }, 2, .uint32));
+        const wts_nz_buf = [_]f32{ -0.0, -0.0 };
+        const wts_nz = try sc.keep(mlx.mlx_array_new_data(&wts_nz_buf, &.{ 1, P, 1 }, 3, .float32));
+        const y_ref = (try mxExpertPicks(&sc, act_nz, &w2, ids_nz)).?;
+        var sum_raw = mlx.mlx_array_new();
+        const sum_ref = try sc.res(mlx.mlx_sum_axis(&sum_raw, try sc.mul(try sc.astype(try sc.reshape(y_ref, &.{ 1, P, LAT }), .float32), wts_nz), 1, false, s), &sum_raw);
+        const sum_got = (try mxExpertPicksDownSum(&sc, act_nz, &w2, ids_nz, wts_nz)).?;
+        try testing.expectEqualSlices(u8, try bytes(sum_ref), try bytes(sum_got));
     }
 }

@@ -280,9 +280,28 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
     const nax_sorted = nax_avail and total >= 16 and (w.compact != null or w.w1.s.ctx != null) and (w.w1.mode == .affine or w.w1.mode.isFp4());
     const sort_past_runs = sortPastRuns(n_tok, nax_sorted, path == .runs, w.compact != null or w.w1.s.ctx != null, w.w1.mode == .affine or w.w1.mode.isFp4());
     const y_experts = if (readsInPlace(n_tok, k, n_exp, nax_sorted or path == .runs) and !sort_past_runs) blk: {
-        if (w.compact) |*cb| if (try compact.decode(sc, cb, z, topk_ids, cfg.activation_tanh_clamp_scale)) |y| {
-            break :blk try sc.reshape(y, &.{ n_tok, k, latent });
-        };
+        if (w.compact) |*cb| {
+            if (metal and !f32_parts and k >= 1 and k <= 16) {
+                if (try compact.decodeSum(sc, cb, z, topk_ids, topk_w3, cfg.activation_tanh_clamp_scale)) |y_sum| return y_sum;
+            }
+            if (try compact.decode(sc, cb, z, topk_ids, cfg.activation_tanh_clamp_scale)) |y| {
+                break :blk try sc.reshape(y, &.{ n_tok, k, latent });
+            }
+        }
+        if (path == .picks and !f32_parts and w.compact == null and k >= 1 and k <= 16 and
+            mlx.mlx_array_dtype(topk_w3) == .float32 and
+            kernels.mxExpertFits(&w.w2, mlx.getShape(w.w1.w)[1]))
+        {
+            const ws = mlx.getShape(topk_w3);
+            if (ws.len == 3 and ws[0] == n_tok and ws[1] == k and ws[2] == 1) {
+                const x_rep_f = try sc.reshape(z, &.{ n_tok, 1, 1, latent });
+                if (try kernels.mxExpertPicksAct(sc, x_rep_f, &w.w1, topk_ids, cfg.activation_tanh_clamp_scale)) |act| {
+                    if (try kernels.mxExpertPicksDownSum(sc, act, &w.w2, topk_ids, topk_w3)) |y_sum| {
+                        return y_sum;
+                    }
+                }
+            }
+        }
         const bk = try denseBanks(&rebuilt, w, topk_ids);
         const x_rep = try sc.reshape(z, &.{ n_tok, 1, 1, latent });
         const mode: Gather = if (path == .picks) .picks else .unsorted;
@@ -627,4 +646,66 @@ test "nemochonk tensor: MXFP4 w2 stays F32 through weighting on Metal" {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     try expectTensorExpertSum(s);
+}
+
+test "nemochonk experts: expertSum fused picks match unfused ops bit for bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const parity = @import("../../sdk/testing/parity.zig");
+    const bytes = @import("../../sdk/testing/kernel_contract/metal.zig").bytes;
+    var prng = std.Random.DefaultPrng.init(0x7e57);
+    const rng = prng.random();
+    const E: c_int = 16;
+    const P: c_int = 10;
+    const latent: c_int = 768;
+    const cfg: config.Config = .{ .num_experts = E, .num_experts_per_tok = P };
+    var banks = Scope.init(std.testing.allocator, s);
+    defer banks.deinit();
+    const w: weights.MoeWeights = .{
+        .w1 = try testBank(&banks, rng, E, 512, latent),
+        .w2 = try testBank(&banks, rng, E, latent, 512),
+    };
+    for ([_]c_int{ 1, 4, 8 }) |rows| {
+        var sc = Scope.init(std.testing.allocator, s);
+        defer sc.deinit();
+        const ids_buf = try sc.a.alloc(u32, @intCast(rows * P));
+        defer sc.a.free(ids_buf);
+        for (ids_buf, 0..) |*id, i| id.* = @intCast((i * 7 + 3) % @as(usize, @intCast(E)));
+        const z = try sc.keep(try parity.testRandWeightBf16(rng, &.{ rows, latent }, s));
+        const id = try sc.keep(mlx.mlx_array_new_data(ids_buf.ptr, &.{ rows, P }, 2, .uint32));
+        const wt = try sc.astype(try sc.keep(try parity.testRandWeightBf16(rng, &.{ rows, P, 1 }, s)), .float32);
+        const before = kernels.expert_launches;
+        const got = try expertSum(&sc, &cfg, &w, z, id, wt, .bfloat16, false);
+        try mlx.check(mlx.mlx_array_eval(got));
+        try std.testing.expectEqual(before.fused_picks + 2, kernels.expert_launches.fused_picks);
+        const x = try sc.reshape(z, &.{ rows, 1, 1, latent });
+        const h = try gatherBank(&sc, x, &w.w1, id, .unsorted);
+        const act = try clampedRelu2(&sc, h, cfg.activation_tanh_clamp_scale, .bfloat16);
+        const y = try gatherBank(&sc, act, &w.w2, id, .unsorted);
+        const ref = try sc.sumAxis(try sc.mul(try sc.reshape(try sc.astype(y, .float32), &.{ rows, P, latent }), wt), 1);
+        try std.testing.expectEqualSlices(u8, try bytes(ref), try bytes(got));
+    }
+    var sc = Scope.init(std.testing.allocator, s);
+    defer sc.deinit();
+    const z_host = try sc.a.alloc(f32, @intCast(latent));
+    defer sc.a.free(z_host);
+    for (z_host, 0..) |*v, i| v.* = if (i % 2 == 0) 256.0 else -256.0;
+    z_host[0] = std.math.nan(f32);
+    const z_bf = try sc.astype(try sc.keep(mlx.mlx_array_new_data(z_host.ptr, &.{ 1, latent }, 2, .float32)), .bfloat16);
+    var ids_arr: [P]u32 = undefined;
+    for (&ids_arr, 0..) |*id, i| id.* = @intCast(i % @as(usize, @intCast(E)));
+    const id = try sc.keep(mlx.mlx_array_new_data(&ids_arr, &.{ 1, P }, 2, .uint32));
+    const wt = try sc.astype(try sc.keep(try parity.testRandWeightBf16(rng, &.{ 1, P, 1 }, s)), .float32);
+    const got = try expertSum(&sc, &cfg, &w, z_bf, id, wt, .bfloat16, false);
+    const h = try gatherBank(&sc, try sc.reshape(z_bf, &.{ 1, 1, 1, latent }), &w.w1, id, .unsorted);
+    const act = try clampedRelu2(&sc, h, cfg.activation_tanh_clamp_scale, .bfloat16);
+    const y = try gatherBank(&sc, act, &w.w2, id, .unsorted);
+    const ref = try sc.sumAxis(try sc.mul(try sc.reshape(try sc.astype(y, .float32), &.{ 1, P, latent }), wt), 1);
+    const rf = std.mem.bytesAsSlice(f32, try bytes(ref));
+    const gf = std.mem.bytesAsSlice(f32, try bytes(got));
+    try std.testing.expectEqual(rf.len, gf.len);
+    for (rf, gf) |rv, gv| {
+        if (std.math.isNan(rv)) try std.testing.expect(std.math.isNan(gv)) else try std.testing.expectEqual(@as(u32, @bitCast(rv)), @as(u32, @bitCast(gv)));
+    }
 }

@@ -604,9 +604,11 @@ const expert_widths = [_]usize{ 768, 1536, 4096, 7168 };
 const Expert = struct {
     const E = 10;
     const P = 10;
+    pub const Mode = enum { plain, act, down_sum };
     pub const Params = struct {
         runs: bool,
         mapped: bool = true,
+        mode: Mode = .plain,
         pattern: enum { random, cancel, edge } = .random,
     };
 
@@ -616,6 +618,15 @@ const Expert = struct {
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.n == 0 or s.n % 8 != 0 or s.k == 0 or s.k % 256 != 0) return null;
+        if (p.mode == .down_sum) {
+            if (p.runs) return null;
+            var g = metal.Geometry{ .grid = .{ 32 * P, ci(s.n / 4), ci(s.rows) }, .tg = .{ 32 * P, 1, 1 } };
+            g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
+            g.int("N", s.n);
+            g.int("K", s.k);
+            g.int("PICKS", P);
+            return g;
+        }
         const slots = if (p.runs) @min(maxRuns(s.rows), s.rows) else s.rows * P;
         const grid = kernels.mxExpertGrid(p.runs, ci(s.n), ci(slots));
         var g = metal.Geometry{ .grid = grid.grid, .tg = grid.tg };
@@ -640,7 +651,10 @@ const Expert = struct {
     pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
         const s = c.shape;
         const tokens = if (c.p.mapped) @min(8, s.rows) else s.rows;
-        const x = if (c.p.runs) try c.add(act, &.{ tokens, 1, s.k }) else try c.add(act, &.{ s.rows, if (c.p.mapped) 1 else P, 1, s.k });
+        const x = if (c.p.runs)
+            try c.add(act, &.{ tokens, 1, s.k })
+        else
+            try c.add(act, &.{ s.rows, if (c.p.mode == .down_sum or !c.p.mapped) @as(usize, P) else 1, 1, s.k });
         const w = try c.add(.uint32, &.{ E, s.n, s.k / 8 });
         const scales = try c.add(.uint8, &.{ E, s.n, s.k / 32 });
         if (c.p.runs) {
@@ -652,6 +666,14 @@ const Expert = struct {
         } else {
             for (try c.add(.uint32, &.{ s.rows, P }), 0..) |*v, i| v.* = @floatFromInt((i * 3 + i / P) % E);
         }
+        if (c.p.mode == .act) {
+            const p = try c.add(.float32, &.{2});
+            p[0] = CLAMP;
+            p[1] = 1 / CLAMP;
+        } else if (c.p.mode == .down_sum) {
+            const wts = try c.add(.float32, &.{ s.rows, P, 1 });
+            if (f == .stress) @memset(wts, 1) else kit.uniform(rng, wts, 0.05, 0.25);
+        }
         kit.uniform(rng, x, -1, 1);
         for (w) |*v| v.* = @floatFromInt(rng.int(u32));
         for (scales) |*v| v.* = @floatFromInt(119 + @as(u8, rng.int(u3)));
@@ -660,7 +682,10 @@ const Expert = struct {
         if (f == .stress) {
             @memset(scales, 127);
             @memset(w, 0x77777777);
-            for (0..rows) |r| {
+            if (c.p.mode == .act) {
+                fillActStressRow(x[0..s.k]);
+                for (1..rows) |r| stressRow(rng, x[r * s.k ..][0..s.k]);
+            } else for (0..rows) |r| {
                 const v = x[r * s.k ..][0..s.k];
                 for (v[0 .. s.k / 2], v[s.k / 2 ..]) |*p, *q| {
                     p.* = @floatFromInt(rng.intRangeAtMost(u8, 1, 128));
@@ -703,6 +728,7 @@ const Expert = struct {
     }
 
     pub fn count(p: Params, s: Shape) usize {
+        if (p.mode == .down_sum) return s.rows * s.n;
         return s.rows * s.n * (if (p.runs) @as(usize, 1) else P);
     }
 
@@ -710,6 +736,32 @@ const Expert = struct {
         const k = c.shape.k;
         const terms = try c.scratch().alloc(f64, k);
         defer c.scratch().free(terms);
+        if (c.p.mode == .down_sum) {
+            var picks_v: [P]f64 = undefined;
+            for (out, mag, 0..) |*y, *m, i| {
+                const r = i / c.shape.n;
+                const col = i % c.shape.n;
+                var pm: f64 = 0;
+                for (0..P) |p| {
+                    const slot = r * P + p;
+                    const expert: usize = @intFromFloat(c.in(3)[slot]);
+                    const row = expert * c.shape.n + col;
+                    var tm: f64 = 0;
+                    for (terms, c.in(0)[slot * k ..][0..k], 0..) |*t, x, j| {
+                        const word: u32 = @intFromFloat(c.in(1)[row * (k / 8) + j / 8]);
+                        const code: u4 = @truncate(word >> @intCast(j % 8 * 4));
+                        t.* = x * host.e2m1(code) * host.e8m0(@intFromFloat(c.in(2)[row * (k / 32) + j / 32]));
+                        tm += @abs(t.*);
+                    }
+                    const wt = c.in(4)[slot];
+                    picks_v[p] = spec.roundTo(.bf16, sum.of(terms)) * wt;
+                    pm += tm * @abs(wt);
+                }
+                y.* = sum.of(&picks_v);
+                m.* = pm;
+            }
+            return;
+        }
         for (out, mag, 0..) |*y, *m, i| {
             const slot = i / c.shape.n;
             const input = if (!c.p.mapped) slot else if (c.p.runs) @as(usize, @intFromFloat(c.in(3)[slot])) else slot / P;
@@ -721,7 +773,15 @@ const Expert = struct {
                 p.* = x * host.e2m1(code) * host.e8m0(@intFromFloat(c.in(2)[row * (k / 32) + j / 32]));
                 m.* += @abs(p.*);
             }
-            y.* = sum.of(terms);
+            const raw = sum.of(terms);
+            if (c.p.mode == .act) {
+                const v = spec.roundTo(.bf16, raw);
+                const clamped = spec.roundTo(.bf16, CLAMP * std.math.tanh(v / CLAMP));
+                const r = if (std.math.isNan(v)) v else @max(clamped, 0);
+                y.* = r * r;
+            } else {
+                y.* = raw;
+            }
         }
     }
 
@@ -729,9 +789,28 @@ const Expert = struct {
         const bank: @import("weights.zig").ExpertBank = .{ .w = c.args[1], .s = c.args[2], .mode = .mxfp4, .bits = 4, .group_size = 32 };
         const y = if (c.p.runs)
             try kernels.mxExpertRuns(sc, c.args[0], &bank, c.args[3], c.p.mapped, .{ .tiles = c.args[4], .count = c.args[5], .max_tiles = ci(maxRuns(c.shape.rows)) })
-        else
-            try kernels.mxExpertPicks(sc, c.args[0], &bank, c.args[3]);
+        else switch (c.p.mode) {
+            .plain => try kernels.mxExpertPicks(sc, c.args[0], &bank, c.args[3]),
+            .act => try kernels.mxExpertPicksAct(sc, c.args[0], &bank, c.args[3], CLAMP),
+            .down_sum => try kernels.mxExpertPicksDownSum(sc, c.args[0], &bank, c.args[3], c.args[4]),
+        };
         o.add(y orelse return error.KernelDeclined);
+    }
+
+    pub fn replaced(c: *kit.Case(Expert)) ![]const u8 {
+        var sc = Scope.init(c.scratch(), c.rig.stream());
+        defer sc.deinit();
+        const bank: @import("weights.zig").ExpertBank = .{ .w = c.args[1], .s = c.args[2], .mode = .mxfp4, .bits = 4, .group_size = 32 };
+        const y = switch (c.p.mode) {
+            .plain => return error.NotAReplacement,
+            .act => try kernels.clampedRelu2(&sc, (try kernels.mxExpertPicks(&sc, c.args[0], &bank, c.args[3])) orelse return error.KernelDeclined, CLAMP, act),
+            .down_sum => blk: {
+                const d = (try kernels.mxExpertPicks(&sc, c.args[0], &bank, c.args[3])) orelse return error.KernelDeclined;
+                const y32 = try sc.reshape(try sc.astype(d, .float32), &.{ ci(c.shape.rows), P, ci(c.shape.n) });
+                break :blk try sc.sumAxis(try sc.mul(y32, c.args[4]), 1);
+            },
+        };
+        return c.rig.bytesOf(&.{y});
     }
 };
 
@@ -747,6 +826,35 @@ fn expertSpec(comptime runs: bool) spec.Spec {
         .depth = Expert.depth,
         .out = .bf16,
         .tiles = .{ if (runs) .{ .size = kernels.EXPERT_RUN_ROWS } else .{}, .{ .size = 32, .step = 8, .min = 8 }, .{ .size = 256, .step = 256, .min = 256 } },
+        .served = &served,
+    };
+}
+
+fn expertDepthSum(s: Shape) usize {
+    return Expert.depth(s) + Expert.P;
+}
+
+fn expertFusedSpec(comptime mode: Expert.Mode) spec.Spec {
+    const served = comptime blk: {
+        var shapes: [expert_widths.len]Shape = undefined;
+        for (&shapes, expert_widths, 0..) |*s, k, i| s.* = .{ .rows = 4, .n = if (i == 0) 16 else 32, .k = k };
+        break :blk shapes;
+    };
+    return .{
+        .name = if (mode == .act)
+            "nemochonk MXFP4 expert picks act"
+        else
+            "nemochonk MXFP4 expert picks down sum",
+        .accum = .f32,
+        .depth = if (mode == .down_sum) expertDepthSum else Expert.depth,
+        .ops = if (mode == .act) 21 else 1,
+        .mids = if (mode == .act) 2 else 0,
+        .out = if (mode == .down_sum) .f32 else .bf16,
+        .replaces = if (mode == .act)
+            "nemochonk_mx_expert_picks + clamped_relu2"
+        else
+            "nemochonk_mx_expert_picks + col_reduce_small",
+        .tiles = .{ .{}, .{ .size = if (mode == .down_sum) 4 else 32, .step = 8, .min = 8 }, .{ .size = 256, .step = 256, .min = 256 } },
         .served = &served,
     };
 }
@@ -1055,7 +1163,7 @@ fn padded(e: usize, n: usize) usize {
 /// The layer's compact W1 rows; rows past an expert's width come out zero. Shape: rows the tokens, n the dense
 /// channels per expert (the widest compact one), k the latent.
 const CompactUp = struct {
-    pub const Params = struct {};
+    pub const Params = struct { act_fused: bool = false };
 
     pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.n == 0 or s.n % 8 != 0 or s.k == 0 or s.k % 512 != 0) return null;
@@ -1076,6 +1184,11 @@ const CompactUp = struct {
         const scales = try c.add(.uint8, &.{ off_v[CE], s.k / 32 });
         const off = try c.add(.int32, &.{CE + 1});
         const ids = try c.add(.uint32, &.{ s.rows, CTOPK });
+        if (c.p.act_fused) {
+            const p = try c.add(.float32, &.{2});
+            p[0] = CLAMP;
+            p[1] = 1 / CLAMP;
+        }
         kit.uniform(rng, x, -2, 2);
         for (w) |*v| v.* = @floatFromInt(rng.int(u32));
         for (scales) |*v| v.* = @floatFromInt(119 + @as(u8, rng.int(u3)));
@@ -1085,7 +1198,10 @@ const CompactUp = struct {
         if (f == .stress) {
             @memset(scales, 127);
             @memset(w, 0x77777777);
-            for (0..s.rows) |r| stressRow(rng, x[r * s.k ..][0..s.k]);
+            if (c.p.act_fused) {
+                fillActStressRow(x[0..s.k]);
+                for (1..s.rows) |r| stressRow(rng, x[r * s.k ..][0..s.k]);
+            } else for (0..s.rows) |r| stressRow(rng, x[r * s.k ..][0..s.k]);
         }
     }
 
@@ -1113,24 +1229,52 @@ const CompactUp = struct {
                     q.* = c.in(0)[p / CTOPK * s.k + k] * host.e2m1(code) * host.e8m0(@intFromFloat(c.in(2)[row * (s.k / 32) + k / 32]));
                     mag[i] += @abs(q.*);
                 }
-                out[i] = sum.of(t);
+                const raw = sum.of(t);
+                if (c.p.act_fused) {
+                    const v = spec.roundTo(.bf16, raw);
+                    const clamped = spec.roundTo(.bf16, CLAMP * std.math.tanh(v / CLAMP));
+                    const r = if (std.math.isNan(v)) v else @max(clamped, 0);
+                    out[i] = r * r;
+                } else {
+                    out[i] = raw;
+                }
             }
         }
     }
 
     pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
         const bank: compact.Bank = .{ .latent = ci(c.shape.k), .cap = ci(c.shape.n), .w1 = c.args[1], .s1 = c.args[2], .off = c.args[3] };
-        o.add(try compact.up(sc, &bank, c.args[0], c.args[4]));
+        o.add(if (c.p.act_fused)
+            try compact.upAct(sc, &bank, c.args[0], c.args[4], CLAMP)
+        else
+            try compact.up(sc, &bank, c.args[0], c.args[4]));
+    }
+
+    pub fn replaced(c: *kit.Case(CompactUp)) ![]const u8 {
+        if (!c.p.act_fused) return error.NotAReplacement;
+        var sc = Scope.init(c.scratch(), c.rig.stream());
+        defer sc.deinit();
+        const bank: compact.Bank = .{ .latent = ci(c.shape.k), .cap = ci(c.shape.n), .w1 = c.args[1], .s1 = c.args[2], .off = c.args[3] };
+        return c.rig.bytesOf(&.{try kernels.clampedRelu2(&sc, try compact.up(&sc, &bank, c.args[0], c.args[4]), CLAMP, act)});
     }
 };
 
 /// The compact W2 columns against the compact activations. Shape: rows the tokens, n the output rows (the latent),
 /// k the dense channels per expert.
 const CompactDown = struct {
-    pub const Params = struct {};
+    pub const Params = struct { sum_fused: bool = false };
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.n == 0 or s.n % 8 != 0 or s.k == 0 or s.k % 512 != 0) return null;
+        if (p.sum_fused) {
+            var g = metal.Geometry{ .grid = .{ 32 * CTOPK, ci(s.n / 4), ci(s.rows) }, .tg = .{ 32 * CTOPK, 1, 1 } };
+            g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
+            g.int("N", s.n);
+            g.int("K", s.k);
+            g.int("CAP", s.k);
+            g.int("PICKS", CTOPK);
+            return g;
+        }
         var g = metal.Geometry{ .grid = .{ 64, ci(s.n / 8), ci(s.rows * CTOPK) }, .tg = .{ 64, 1, 1 } };
         g.out(&.{ ci(s.rows), CTOPK, 1, ci(s.n) }, act);
         g.int("N", s.n);
@@ -1151,6 +1295,10 @@ const CompactDown = struct {
         const seg = try c.add(.uint32, &.{ CE, spans });
         const off = try c.add(.int32, &.{CE + 1});
         const ids = try c.add(.uint32, &.{ s.rows, CTOPK });
+        if (c.p.sum_fused) {
+            const wts = try c.add(.float32, &.{ s.rows, CTOPK, 1 });
+            if (f == .stress) @memset(wts, 1) else kit.uniform(rng, wts, 0.05, 0.25);
+        }
         kit.uniform(rng, hc, -2, 2);
         for (w) |*v| v.* = @floatFromInt(rng.int(u32));
         @memset(w[w.len - 2 ..], 0);
@@ -1179,7 +1327,8 @@ const CompactDown = struct {
         }
     }
 
-    pub fn count(_: Params, s: Shape) usize {
+    pub fn count(p: Params, s: Shape) usize {
+        if (p.sum_fused) return s.rows * s.n;
         return s.rows * CTOPK * s.n;
     }
 
@@ -1188,6 +1337,41 @@ const CompactDown = struct {
         const spans = s.k / 16;
         const t = try c.scratch().alloc(f64, s.k);
         defer c.scratch().free(t);
+        if (c.p.sum_fused) {
+            var picks_v: [CTOPK]f64 = undefined;
+            for (0..s.rows) |row| for (0..s.n) |r| {
+                var pm: f64 = 0;
+                for (0..CTOPK) |pick| {
+                    const p = row * CTOPK + pick;
+                    const e: usize = @intFromFloat(c.in(5)[p]);
+                    const base: usize = @intFromFloat(c.in(4)[e]);
+                    const words = (@as(usize, @intFromFloat(c.in(4)[e + 1])) - base) / 8;
+                    var n_t: usize = 0;
+                    var tm: f64 = 0;
+                    for (0..spans) |sp| {
+                        const span: u32 = @intFromFloat(c.in(3)[e * spans + sp]);
+                        var rank: usize = span & 0xffff;
+                        for (0..16) |j| if ((span >> 16) >> @intCast(j) & 1 == 1) {
+                            const word: u32 = @intFromFloat(c.in(1)[base * (s.n / 8) + r * words + rank / 8]);
+                            const code: u4 = @truncate(word >> @intCast(rank % 8 * 4));
+                            const scale = c.in(2)[(e * s.n + r) * (s.k / 32) + (sp * 16 + j) / 32];
+                            const term = c.in(0)[p * s.k + rank] * host.e2m1(code) * host.e8m0(@intFromFloat(scale));
+                            t[n_t] = term;
+                            tm += @abs(term);
+                            n_t += 1;
+                            rank += 1;
+                        };
+                    }
+                    const wt = c.in(6)[p];
+                    picks_v[pick] = spec.roundTo(.bf16, sum.of(t[0..n_t])) * wt;
+                    pm += tm * @abs(wt);
+                }
+                const i = row * s.n + r;
+                out[i] = sum.of(&picks_v);
+                mag[i] = pm;
+            };
+            return;
+        }
         for (0..s.rows * CTOPK) |p| {
             const e: usize = @intFromFloat(c.in(5)[p]);
             const base: usize = @intFromFloat(c.in(4)[e]);
@@ -1215,7 +1399,20 @@ const CompactDown = struct {
 
     pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
         const bank: compact.Bank = .{ .latent = ci(c.shape.n), .inter = ci(c.shape.k), .cap = ci(c.shape.k), .w2 = c.args[1], .s2 = c.args[2], .seg = c.args[3], .off = c.args[4] };
-        o.add(try compact.down(sc, &bank, c.args[0], c.args[5]));
+        o.add(if (c.p.sum_fused)
+            try compact.downSum(sc, &bank, c.args[0], c.args[5], c.args[6])
+        else
+            try compact.down(sc, &bank, c.args[0], c.args[5]));
+    }
+
+    pub fn replaced(c: *kit.Case(CompactDown)) ![]const u8 {
+        if (!c.p.sum_fused) return error.NotAReplacement;
+        var sc = Scope.init(c.scratch(), c.rig.stream());
+        defer sc.deinit();
+        const bank: compact.Bank = .{ .latent = ci(c.shape.n), .inter = ci(c.shape.k), .cap = ci(c.shape.k), .w2 = c.args[1], .s2 = c.args[2], .seg = c.args[3], .off = c.args[4] };
+        const d = try compact.down(&sc, &bank, c.args[0], c.args[5]);
+        const y32 = try sc.reshape(try sc.astype(d, .float32), &.{ ci(c.shape.rows), CTOPK, ci(c.shape.n) });
+        return c.rig.bytesOf(&.{try sc.sumAxis(try sc.mul(y32, c.args[6]), 1)});
     }
 };
 
@@ -1608,9 +1805,21 @@ fn stressRow(rng: std.Random, v: []f64) void {
     v[0] += 1;
 }
 
+// Exact zero in fp32; 16384*6 overflows fp16 to +Inf, and bf16 drops -16*6 terms next to 98304 in every sum order.
+fn fillActStressRow(v: []f64) void {
+    @memset(v, 0);
+    const n: usize = @min(v.len - 1, 1024);
+    v[0] = @floatFromInt(16 * n);
+    @memset(v[1 .. 1 + n], -16);
+}
+
 /// A four-term dot, four of them, the scale, a stripe of 512 channels per iteration and a 32-lane reduction.
 fn depthCompact(s: Shape) usize {
     return 4 + 4 + 1 + s.k / 512 + 5;
+}
+
+fn compactDepthSum(s: Shape) usize {
+    return depthCompact(s) + CTOPK;
 }
 
 // ── launches ──
@@ -1635,11 +1844,15 @@ const conv_l = launch("nemochonk_gdp_conv_silu_l2", &.{ "prev_conv", "qkv_src", 
 const norm_l = launch("nemochonk_rms_norm_gated_post_strided", &.{ "o_f32", "gate_src", "weight", "gate_col_offset", "eps" }, &.{"out"}, kernels.RMS_NORM_GATED_POST_SOURCE, "", false, 0, 1024);
 const read_l = launch("nemochonk_wide_read_rms", &.{ "r_streams", "w_r", "norm_w", "eps" }, &.{"out"}, kernels.WIDE_READ_RMS_SOURCE, "", true, 4 * 32, 1024);
 const write_l = launch("nemochonk_wide_write", &.{ "r_streams", "u", "ret", "w_w" }, &.{"out"}, kernels.WIDE_WRITE_SOURCE, "", true, 0, 1024);
-const relu2_l = launch("nemochonk_clamped_relu2", &.{ "z", "params", "N_elem" }, &.{"out"}, kernels.CLAMPED_RELU2_SOURCE, "", true, 0, 1024);
+const relu2_l = launch("nemochonk_clamped_relu2", &.{ "z", "params", "N_elem" }, &.{"out"}, kernels.CLAMPED_RELU2_SOURCE, kernels.MOE_FUSION_HEADER, true, 0, 1024);
 const picks_l = launch("nemochonk_mx_expert_picks", &kernels.MX_PICKS_INS, &.{"out"}, kernels.MX_PICKS_SOURCE, kernels.MX_EXPERT_HEADER, true, 0, 1024);
+const picks_act_l = launch("nemochonk_mx_expert_picks_act", &kernels.MX_PICKS_ACT_INS, &.{"out"}, kernels.MX_PICKS_ACT_SOURCE, kernels.MX_EXPERT_HEADER, true, 0, 1024);
+const picks_down_sum_l = launch("nemochonk_mx_expert_picks_down_sum", &kernels.MX_PICKS_DOWN_SUM_INS, &.{"out"}, kernels.MX_PICKS_DOWN_SUM_SOURCE, kernels.MX_EXPERT_HEADER, true, 4 * 16 * 4, 1024);
 const runs_l = launch("nemochonk_mx_expert_runs", &kernels.MX_RUNS_INS, &.{"out"}, kernels.MX_RUNS_SOURCE, kernels.MX_EXPERT_HEADER, true, 0, 1024);
 const compact_up_l = launch("nemochonk_compact_up", &.{ "x", "w", "s", "off", "ids" }, &.{"out"}, compact.UP_SOURCE, compact.HEADER, true, 0, 1024);
+const compact_up_act_l = launch("nemochonk_compact_up_act", &.{ "x", "w", "s", "off", "ids", "params" }, &.{"out"}, compact.UP_ACT_SOURCE, compact.HEADER, true, 0, 1024);
 const compact_down_l = launch("nemochonk_compact_down", &.{ "hc", "w", "s", "seg", "off", "ids" }, &.{"out"}, compact.DOWN_SOURCE, compact.HEADER, true, 0, 512);
+const compact_down_sum_l = launch("nemochonk_compact_down_sum", &.{ "hc", "w", "s", "seg", "off", "ids", "wts" }, &.{"out"}, compact.DOWN_SUM_SOURCE, compact.HEADER, true, 4 * 16 * 4, 512);
 const compact_masks_l = launch("nemochonk_compact_masks", &.{"w"}, &.{"out"}, compact.MASKS_SOURCE, compact.HEADER, true, 0, 1024);
 const compact_pack2_l = launch("nemochonk_compact_pack2", &.{ "w", "src", "off" }, &.{"out"}, compact.PACK2_SOURCE, compact.HEADER, true, 0, 1024);
 const compact_expand1_l = launch("nemochonk_compact_expand1", &.{ "w1", "s1", "seg", "off", "need" }, &.{ "out_w", "out_s" }, compact.EXPAND1_SOURCE, compact.HEADER, true, 0, 1024);
@@ -1675,6 +1888,8 @@ pub fn register(set: *kc.Set) !void {
     try kc.limits.checkCudaAll(set.a, .{ .name = fusion.read_kernel.name, .threads = fusion.rms_threads }, 4 * @sizeOf(f32));
 
     try kit.add(set, Expert, &picks_l, .{ .runs = false }, expertSpec(false));
+    try kit.add(set, Expert, &picks_act_l, .{ .runs = false, .mode = .act }, expertFusedSpec(.act));
+    try kit.add(set, Expert, &picks_down_sum_l, .{ .runs = false, .mode = .down_sum }, expertFusedSpec(.down_sum));
     try kit.add(set, Expert, &runs_l, .{ .runs = true }, expertSpec(true));
     try kit.add(set, CompactUp, &compact_up_l, .{}, .{
         .name = "nemochonk compact experts up",
@@ -1684,12 +1899,33 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{}, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 512, .step = 512, .min = 512 } },
         .served = &.{ .{ .rows = 1, .n = 16, .k = 1536 }, .{ .rows = 8, .n = 40, .k = 1536 }, .{ .rows = 24, .n = 16, .k = 1536 } },
     });
+    try kit.add(set, CompactUp, &compact_up_act_l, .{ .act_fused = true }, .{
+        .name = "nemochonk compact experts up act",
+        .accum = .f32,
+        .depth = depthCompact,
+        .ops = 21,
+        .mids = 2,
+        .out = .bf16,
+        .replaces = "nemochonk_compact_up + clamped_relu2",
+        .tiles = .{ .{}, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 512, .step = 512, .min = 512 } },
+        .served = &.{ .{ .rows = 1, .n = 16, .k = 1536 }, .{ .rows = 8, .n = 40, .k = 1536 }, .{ .rows = 24, .n = 16, .k = 1536 } },
+    });
     try kit.add(set, CompactDown, &compact_down_l, .{}, .{
         .name = "nemochonk compact experts down",
         .accum = .f32,
         .depth = depthCompact,
         .out = .bf16,
         .tiles = .{ .{}, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 512, .step = 512, .min = 512 } },
+        .served = &.{ .{ .rows = 1, .n = 16, .k = 1024 }, .{ .rows = 8, .n = 24, .k = 1536 }, .{ .rows = 24, .n = 16, .k = 512 } },
+    });
+    try kit.add(set, CompactDown, &compact_down_sum_l, .{ .sum_fused = true }, .{
+        .name = "nemochonk compact experts down sum",
+        .accum = .f32,
+        .depth = compactDepthSum,
+        .ops = 1,
+        .out = .f32,
+        .replaces = "nemochonk_compact_down + col_reduce_small",
+        .tiles = .{ .{}, .{ .size = 4, .step = 8, .min = 8 }, .{ .size = 512, .step = 512, .min = 512 } },
         .served = &.{ .{ .rows = 1, .n = 16, .k = 1024 }, .{ .rows = 8, .n = 24, .k = 1536 }, .{ .rows = 24, .n = 16, .k = 512 } },
     });
     // Flash's latent and expert width, the experts cut to a few: each expert runs the same code at its own index.
@@ -1833,8 +2069,12 @@ test "kernel contract nemochonk: each declared launch is the shipped wrapper's, 
         try expectWrapper(Expert, &picks_l, .{ .runs = false, .mapped = mapped }, .{ .rows = 4, .n = 32, .k = 768 });
         try expectWrapper(Expert, &runs_l, .{ .runs = true, .mapped = mapped }, .{ .rows = 37, .n = 64, .k = 1536 });
     }
+    try expectWrapper(Expert, &picks_act_l, .{ .runs = false, .mapped = true, .mode = .act }, .{ .rows = 4, .n = 32, .k = 768 });
+    try expectWrapper(Expert, &picks_down_sum_l, .{ .runs = false, .mapped = true, .mode = .down_sum }, .{ .rows = 4, .n = 32, .k = 768 });
     try expectWrapper(CompactUp, &compact_up_l, .{}, .{ .rows = 4, .n = 32, .k = 1536 });
+    try expectWrapper(CompactUp, &compact_up_act_l, .{ .act_fused = true }, .{ .rows = 4, .n = 32, .k = 1536 });
     try expectWrapper(CompactDown, &compact_down_l, .{}, .{ .rows = 4, .n = 32, .k = 1024 });
+    try expectWrapper(CompactDown, &compact_down_sum_l, .{ .sum_fused = true }, .{ .rows = 4, .n = 32, .k = 1024 });
     try expectWrapper(CompactMasks, &compact_masks_l, .{}, .{ .rows = 3, .n = 1024, .k = 1536 });
     try expectWrapper(CompactPack2, &compact_pack2_l, .{}, .{ .rows = 3, .n = 1024, .k = 1536 });
     try expectWrapper(CompactExpand1, &compact_expand1_l, .{}, .{ .rows = 3, .n = 1024, .k = 1536 });
@@ -1864,7 +2104,7 @@ test "nemochonk GDP contract models the dual-die interleaved prefill grid" {
     try std.testing.expectEqual([3]c_int{ 128, 4, 24 }, grid.grid);
 }
 
-test "kernel contract nemochonk: both MXFP4 launches fit Nano and Flash on every Metal family" {
+test "kernel contract nemochonk: all four MXFP4 launches fit Nano and Flash on every Metal family" {
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();
@@ -1883,7 +2123,7 @@ test "kernel contract nemochonk: both MXFP4 launches fit Nano and Flash on every
         };
         found += 1;
     }
-    try std.testing.expectEqual(@as(usize, 2), found);
+    try std.testing.expectEqual(@as(usize, 4), found);
 }
 
 const ExpertCase = kit.Case(Expert);

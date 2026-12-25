@@ -63,7 +63,7 @@ fn nbytes(a: Array) usize {
 
 // Dequantization as MLX's `fp_qmv_fast` does it (fp4.h, fp8.h): every kernel below keeps its operand order, so each
 // output is the dense gather's bit for bit.
-pub const HEADER = kernelSource("plugins/nemochonk/kernels/compact_header.metal");
+pub const HEADER = kernels.MOE_FUSION_HEADER ++ kernelSource("plugins/nemochonk/kernels/compact_header.metal");
 
 /// Per word of 8 channels, the channels any row of W2 gives a nonzero magnitude (bit j of the low byte).
 pub const MASKS_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_masks.metal");
@@ -75,9 +75,15 @@ pub const PACK2_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_pack2.m
 /// layout and sums.
 pub const UP_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_up.metal");
 
+/// The compact W1 rows with post-w1 BF16 rounding and BF16 clamped_relu2.
+pub const UP_ACT_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_up_act.metal");
+
 /// The compact W2 columns against the compact activations: a lane takes a span of 16 channels, rebuilds the span's
 /// dense 16 terms (a dead channel is an exact zero) from its mask, and skips it when none is live.
 pub const DOWN_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_down.metal");
+
+/// The compact W2 columns with post-w2 BF16 rounding and weighted FP32 reduction across picks.
+pub const DOWN_SUM_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_down_sum.metal");
 
 /// The dense W1 rows and scales from the compact ones; a dead channel takes its expert's first row (W2's column
 /// there is zero). An expert `need` leaves at 0 is not written.
@@ -265,10 +271,12 @@ pub fn expandW2(sc: *Scope, bank: *const Bank, need: Array) !Array {
 const UpKey = struct { pairs: c_int, cap: c_int, k: c_int, topk: c_int };
 const DownKey = struct { n_tok: c_int, topk: c_int, cap: c_int, n: c_int, k: c_int };
 var up_cfgs = KernelCfgCache(UpKey, 1, 8){};
+var up_act_cfgs = KernelCfgCache(UpKey, 1, 8){};
 var down_cfgs = KernelCfgCache(DownKey, 1, 8){};
+var down_sum_cfgs = KernelCfgCache(DownKey, 1, 8){};
 
 /// How often each path ran: the decode kernels, and the rebuild a wide batch costs. The first of each says so.
-pub var engaged = [_]usize{ 0, 0 };
+pub var engaged = [_]usize{ 0, 0, 0 };
 
 fn engage(path: usize, comptime msg: []const u8) void {
     engaged[path] += 1;
@@ -304,6 +312,36 @@ pub fn down(sc: *Scope, bank: *const Bank, act: Array, ids: Array) !Array {
     return y[0];
 }
 
+/// `[n_tok * topk, cap]` bf16: compact W1 rows with post-w1 BF16 rounding and BF16 clamped_relu2.
+pub fn upAct(sc: *Scope, bank: *const Bank, z: Array, ids: Array, clamp: f32) !Array {
+    const is = mlx.getShape(ids);
+    const key: UpKey = .{ .pairs = is[0] * is[1], .cap = bank.cap, .k = bank.latent, .topk = is[1] };
+    const cfg = up_act_cfgs.get(key) orelse blk: {
+        const c = try newCfg(&.{ .{ .name = "K", .v = key.k }, .{ .name = "CAP", .v = key.cap }, .{ .name = "TOPK", .v = key.topk } }, &.{.{ .shape = &.{ key.pairs, key.cap }, .dt = .bfloat16 }}, .{ 64, @divExact(key.cap, 8), key.pairs }, .{ 64, 1, 1 }, null);
+        up_act_cfgs.put(key, .{c});
+        break :blk [1]mlx.mlx_fast_metal_kernel_config{c};
+    };
+    const pvals = [_]f32{ clamp, 1.0 / clamp };
+    const params_a = try sc.keep(mlx.mlx_array_new_data(&pvals, &.{2}, 1, .float32));
+    var out: [1]Array = undefined;
+    try run(sc, try kernel("nemochonk_compact_up_act", &.{ "x", "w", "s", "off", "ids", "params" }, &.{"out"}, UP_ACT_SOURCE), cfg[0], &.{ z, bank.w1, bank.s1, bank.off, ids, params_a }, &out);
+    return out[0];
+}
+
+/// `[n_tok, L]` f32: compact W2 columns with post-w2 BF16 rounding and FP32 weighted sum across picks.
+pub fn downSum(sc: *Scope, bank: *const Bank, act: Array, ids: Array, wts: Array) !Array {
+    const is = mlx.getShape(ids);
+    const key: DownKey = .{ .n_tok = is[0], .topk = is[1], .cap = bank.cap, .n = bank.latent, .k = bank.inter };
+    const cfg = down_sum_cfgs.get(key) orelse blk: {
+        const c = try newCfg(&.{ .{ .name = "N", .v = key.n }, .{ .name = "K", .v = key.k }, .{ .name = "CAP", .v = key.cap }, .{ .name = "PICKS", .v = key.topk } }, &.{.{ .shape = &.{ key.n_tok, key.n }, .dt = .float32 }}, .{ 32 * key.topk, @divExact(key.n, 4), key.n_tok }, .{ 32 * key.topk, 1, 1 }, null);
+        down_sum_cfgs.put(key, .{c});
+        break :blk [1]mlx.mlx_fast_metal_kernel_config{c};
+    };
+    var y: [1]Array = undefined;
+    try run(sc, try kernel("nemochonk_compact_down_sum", &.{ "hc", "w", "s", "seg", "off", "ids", "wts" }, &.{"out"}, DOWN_SUM_SOURCE), cfg[0], &.{ act, bank.w2, bank.s2, bank.seg, bank.off, ids, wts }, &y);
+    return y[0];
+}
+
 /// `[n_tok, K, 1, L]` bf16: the experts `ids` pick, applied to `z` `[n_tok, L]` (up, clamped ReLU², down); null for
 /// inputs other than a bf16 latent and u32 ids.
 pub fn decode(sc: *Scope, bank: *const Bank, z: Array, ids: Array, clamp: f32) !?Array {
@@ -314,6 +352,27 @@ pub fn decode(sc: *Scope, bank: *const Bank, z: Array, ids: Array, clamp: f32) !
     const act = try kernels.clampedRelu2(sc, try up(sc, bank, z, ids), clamp, .bfloat16);
     const y = try down(sc, bank, act, ids);
     engage(0, "decode reads the compact banks in place");
+    return y;
+}
+
+/// 2-launch fused compact decode + weighted FP32 reduction: `[n_tok, latent]` f32.
+/// Matches `decode` -> `astype(f32)` -> `mul(wts)` -> `sum_axis(1)` byte for byte.
+pub fn decodeSum(sc: *Scope, bank: *const Bank, z: Array, ids: Array, wts: Array, clamp: f32) !?Array {
+    const zs = mlx.getShape(z);
+    const is = mlx.getShape(ids);
+    const ws = mlx.getShape(wts);
+    if (!kernels.useMetal(sc.s) or mlx.noGpuBackend() or mlx.virtualGpu() or
+        zs.len != 2 or zs[1] != bank.latent or is.len != 2 or is[0] <= 0 or is[0] != zs[0] or is[1] < 1 or is[1] > 16 or
+        bank.cap <= 0 or bank.latent <= 0 or bank.inter <= 0 or
+        @rem(bank.cap, 8) != 0 or @rem(bank.latent, 512) != 0 or @rem(bank.inter, 512) != 0 or
+        ws.len != 3 or ws[0] != is[0] or ws[1] != is[1] or ws[2] != 1 or
+        !std.math.isFinite(clamp) or !(clamp > 0.0) or !std.math.isFinite(1.0 / clamp) or
+        @as(i64, is[0]) * @as(i64, is[1]) > 65535 or
+        mlx.mlx_array_dtype(z) != .bfloat16 or mlx.mlx_array_dtype(ids) != .uint32 or mlx.mlx_array_dtype(wts) != .float32) return null;
+    const act = try upAct(sc, bank, z, ids, clamp);
+    const y = try downSum(sc, bank, act, ids, wts);
+    engaged[0] += 1;
+    engage(2, "fused decodeSum reads the compact banks in place");
     return y;
 }
 
@@ -672,4 +731,36 @@ test "nemochonk compact: a layer read from a pack keeps only its compact form" {
     try testing.expect(try weights.compactBanks(&r, &mw, &.{"layers.6"}) > 0);
     try testing.expect(mw.compact != null and mw.w1.w.ctx == null and mw.w2.w.ctx == null);
     try testing.expectEqual(0, res.weights.map.count());
+}
+
+test "nemochonk compact: 2-launch fused decodeSum matches compact.decode bit for bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const bytes = @import("../../sdk/testing/kernel_contract/metal.zig").bytes;
+    var sy = try Synth.make(16, 16);
+    defer sy.deinit();
+    var bank = (try pack(s, sy.w1w, sy.w1s, sy.w2w, sy.w2s)) orelse return error.TestUnexpectedResult;
+    defer bank.deinit();
+    for ([_]c_int{ 1, 4, 8 }) |n_tok| {
+        var sc = Scope.init(testing.allocator, s);
+        defer sc.deinit();
+        const z = try randomBf16(&sc, &.{ n_tok, T_L }, @intCast(500 + n_tok), 0.7);
+        const ids_buf = try sc.a.alloc(u32, @intCast(n_tok * T_K));
+        defer sc.a.free(ids_buf);
+        for (ids_buf, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % 16);
+        const ids = try sc.keep(mlx.mlx_array_new_data(ids_buf.ptr, &.{ n_tok, T_K }, 2, .uint32));
+        const w_buf = try sc.a.alloc(f32, @intCast(n_tok * T_K));
+        defer sc.a.free(w_buf);
+        for (w_buf, 0..) |*v, i| v.* = 0.05 + 0.01 * @as(f32, @floatFromInt(i % 9));
+        const wts = try sc.keep(mlx.mlx_array_new_data(w_buf.ptr, &.{ n_tok, T_K, 1 }, 3, .float32));
+        const y_raw = (try decode(&sc, &bank, z, ids, 16.0)).?;
+        const y_f32 = try sc.reshape(try sc.astype(y_raw, .float32), &.{ n_tok, T_K, T_L });
+        var sum_raw = mlx.mlx_array_new();
+        const ref = try sc.res(mlx.mlx_sum_axis(&sum_raw, try sc.mul(y_f32, wts), 1, false, s), &sum_raw);
+        const before = engaged[2];
+        const got = (try decodeSum(&sc, &bank, z, ids, wts, 16.0)).?;
+        try testing.expectEqual(before + 1, engaged[2]);
+        try testing.expectEqualSlices(u8, try bytes(ref), try bytes(got));
+    }
 }

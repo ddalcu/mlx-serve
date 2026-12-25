@@ -1,10 +1,11 @@
 // MLX's qmv_fast_k_alignment assigns 16 inputs per lane at multiples of 512, otherwise 8.
 // Keep its four-term dots and explicit fma order for every run length.
-template <int M, int N, int K>
-inline void nc_expert(const device bfloat* x, const thread uint* rows, const device uint* w,
-                      const device uint8_t* s, device bfloat* out, uint lane) {
+template <int M, int K>
+inline void nc_expert_sums(const device bfloat* x, const thread uint* rows, const device uint* w,
+                           const device uint8_t* s, thread float sums[M][4], uint lane) {
   constexpr uint words = K % 512 == 0 ? 2 : 1;
-  float sums[M][4] = {};
+  for (uint m = 0; m < M; ++m)
+    for (uint r = 0; r < 4; ++r) sums[m][r] = 0.0f;
   for (uint stripe = 0; stripe < K / (256 * words); ++stripe) {
     const uint start = (stripe * 32 + lane) * words;
     float dots[M][4] = {};
@@ -28,9 +29,30 @@ inline void nc_expert(const device bfloat* x, const thread uint* rows, const dev
       for (uint m = 0; m < M; ++m) sums[m][r] = fma(scale, dots[m][r], sums[m][r]);
     }
   }
+}
+
+template <int M, int N, int K>
+inline void nc_expert(const device bfloat* x, const thread uint* rows, const device uint* w,
+                      const device uint8_t* s, device bfloat* out, uint lane) {
+  float sums[M][4];
+  nc_expert_sums<M, K>(x, rows, w, s, sums, lane);
   for (uint m = 0; m < M; ++m)
     for (uint r = 0; r < 4; ++r) {
       const float value = simd_sum(sums[m][r]);
       if (lane == 0) out[m * N + r] = bfloat(value);
     }
+}
+
+template <int M, int K>
+inline float nc_expert_lane_sum(const device bfloat* x, const thread uint* rows, const device uint* w,
+                                const device uint8_t* s, uint lane) {
+  float sums[M][4];
+  nc_expert_sums<M, K>(x, rows, w, s, sums, lane);
+  float mine = 0.0f;
+  for (uint m = 0; m < M; ++m)
+    for (uint r = 0; r < 4; ++r) {
+      const float value = simd_sum(sums[m][r]);
+      if (lane == m * 4 + r) mine = value;
+    }
+  return mine;
 }
