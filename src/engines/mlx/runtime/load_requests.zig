@@ -25,19 +25,10 @@ const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
 const warm_requests = @import("../warm_requests.zig");
 
-/// A finished request of `entry` still waits for the loop's drain, which touches the model's cache.
-fn slotQueued(sch: *Scheduler, entry: *const LoadedModel) bool {
-    sch.queue_mu.lockUncancelable(sch.io);
-    defer sch.queue_mu.unlock(sch.io);
-    for (sch.cleanup_queue.items) |s| if (s.model == entry) return true;
-    return false;
-}
-
 /// Free `victims` (each marked `.evicting`, nobody holding it) on this thread.
 fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     const deadline_ms = cache_budget.unloadPersistDeadline(sch.io);
     for (victims) |victim| {
-        while (slotQueued(sch, victim)) _ = scheduler_mod.loop.drainSideQueues(sch);
         const victim_bytes = victim.bytes_resident; // unloadResident zeroes it
         log.info("[registry] evicting model id={s} ({d:.2} GB resident)\n", .{
             victim.id,
@@ -122,7 +113,7 @@ pub fn unloadIdle(sch: *Scheduler, keep_id: []const u8) error{PrefillHeldForMemo
     if (picked) |v| reg.markEvictingLocked(v);
     reg.mutex.unlock(sch.io);
     const victim = picked orelse return false;
-    if (slotQueued(sch, victim)) {
+    if (cache_budget.slotQueued(sch, victim)) {
         reg.mutex.lockUncancelable(sch.io);
         defer reg.mutex.unlock(sch.io);
         reg.unmarkEvictingLocked(victim);
@@ -414,12 +405,8 @@ test "a load admitted on prompts that give back less than their bills unloads id
         } else try t.share(1);
         const new = try beginTestLoad(&t, c.short, 0);
         if (c.outside) reg.max_resident_mem -= 40 * MIB; // less than the plan saw
-        // A request that ended while the load was under way: the loop has not freed its slot.
-        defer t.sch.cleanup_queue.deinit(testing.allocator);
-        if (c.idle) try t.sch.cleanup_queue.append(testing.allocator, try t.request(0, &.{1}));
         try testing.expectEqual(c.idle, makeRoomInCap(&t.sch, new));
         try testing.expectEqual(c.idle, t.model[0].state == .unloaded);
-        try testing.expectEqual(0, t.sch.cleanup_queue.items.len);
         try t.expectHeld(1, &.{});
     }
 }
