@@ -901,6 +901,8 @@ struct SidebarClearBandBottomKey: PreferenceKey {
 }
 
 struct ChatSidebar: View {
+    @AppStorage(InterfacePrefKey.sidebarShow3D) private var sidebarShow3D = false
+
     private enum GroupSheet: Identifiable {
         case create(Set<UUID>)
         case rename(UUID, String)
@@ -1255,7 +1257,7 @@ struct ChatSidebar: View {
             // `mediaItems`, so the three surfaces cannot drift). Each row is
             // the mode switch for its generator page, exactly like Models.
             sectionHeader("Create")
-            ForEach(ChatEmptyState.sidebarCreateItems) { item in
+            ForEach(ChatEmptyState.sidebarCreateItems(include3D: sidebarShow3D)) { item in
                 if case .create(let experiment) = item.action {
                     destinationRow(item.title, icon: item.systemImage,
                                    selected: appState.chatWorkspace.experiment == experiment) {

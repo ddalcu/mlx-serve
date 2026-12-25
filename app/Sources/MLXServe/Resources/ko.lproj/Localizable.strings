@@ -2570,3 +2570,5 @@
 "Characters" = "캐릭터";
 "Gradium's compact English speech model with a built-in voice." = "Gradium의 소형 영어 음성 모델로, 내장 음성을 제공합니다.";
 "Gradium's Phonon 31M reads English aloud using its built-in voice." = "Gradium의 Phonon 31M이 내장 음성으로 영어를 읽어 줍니다.";
+"Show 3D in Sidebar" = "사이드바에 3D 표시";
+"Add 3D Model under Create in the sidebar." = "사이드바의 생성 아래에 3D 모델을 추가합니다.";
