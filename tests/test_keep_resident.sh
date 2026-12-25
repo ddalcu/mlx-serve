@@ -2,7 +2,8 @@
 # test_keep_resident.sh — `"keep_resident": true` in model-settings.json: with --max-resident-models 1 and a 2 s
 # --idle-evict-secs, the pinned model outlives the idle sweep, a second model is refused (503) rather than evicting it
 # and the log names it, an explicit /v1/unload-model still unloads it. The second model, already loaded, is then pinned
-# in the file with no reload and outlives the sweep, and once unpinned the same way it idle-evicts.
+# in the file with no reload and outlives the sweep, and once unpinned the same way it idle-evicts. Last, a pinned
+# model whose saved prompts hold the room of the second: the oldest of them leave for it, and both models stay.
 # Runs under a scratch HOME so its model-settings.json is the only one read.
 #
 #   ./tests/test_keep_resident.sh [root] [port] [pinned] [other]   # root holds >= 2 small models; ids default to
@@ -96,8 +97,36 @@ for _ in $(seq 1 40); do
 done
 [ "$GONE" = "0" ] && echo "  $OTHER unpinned while loaded: idle-evicted" || { echo -e "${RED}FAIL${NC} unpinned $OTHER never idle-evicted"; FAIL=1; }
 
+active() { curl -fs "$BASE/props" | python3 -c 'import json, sys; print(json.load(sys.stdin)["memory"]["active_bytes"])'; }
+beside() {  # $1 = cap in MB; four chats fill the pinned model's cache (EMPTY to FULL bytes live), then CODE = the other's status
+    srv_stop "$SERVER_PID"
+    HOME="$SCRATCH_HOME" "$BINARY" --model-dir "$ROOT" --model "$ROOT/$PINNED" --serve --port "$PORT" \
+        --max-resident-mem "${1}MB" --prefix-cache-disk off ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
+    SERVER_PID=$!
+    srv_wait_health "$BASE" 120 1 "$SERVER_PID" || true
+    chat "$PINNED" >/dev/null
+    EMPTY=$(active)
+    for t in apple birch copper dune; do
+        curl -fs -o /dev/null -X POST "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+            -d "{\"model\":\"$PINNED\",\"messages\":[{\"role\":\"user\",\"content\":\"$(printf "$t %s costs a coin. " $(seq "${PROMPT_LINES:-150}"))\"}],\"max_tokens\":2}"
+    done
+    sleep 1
+    FULL=$(active)
+    CODE=$(chat "$OTHER" || true)
+}
+# Nothing fits beside the first server: its refusal names the size of $OTHER, and the cap leaves half the cache too much.
+beside 1
+NEED=$(grep -o 'needs ~[0-9.]* GB' "$LOGFILE" | tail -1 | tr -dc '0-9.')
+beside "$(python3 -c "print(int(($FULL + $EMPTY) / 2 / 2**20 + ${NEED:-0} * 1024))")"
+LEFT=$(grep -c 'evicted LRU entry (making room' "$LOGFILE" || true)
+if [ "$CODE" = "200" ] && [ "$(resident "$PINNED")" = "1" ] && [ "$LEFT" -gt 0 ] && [ "$LEFT" -lt 4 ]; then
+    echo "  $OTHER took the room of $LEFT old prompts of the pinned model"
+else
+    echo -e "${RED}FAIL${NC} loading $OTHER beside a full prompt cache: HTTP $CODE, pinned resident=$(resident "$PINNED"), $LEFT prompts left"; FAIL=1
+fi
+
 if [ "$FAIL" = "0" ]; then
-    echo -e "${GREEN}PASS${NC} keep-resident: survives the idle sweep and the model cap, explicit unload still works, a pin or unpin on a loaded model applies without a reload"
+    echo -e "${GREEN}PASS${NC} keep-resident: survives the idle sweep and the model cap, explicit unload still works, a pin or unpin on a loaded model applies without a reload, its old prompts make room"
 else
     echo -e "${RED}FAIL${NC} keep-resident"
     echo "--- server log (tail) ---"; tail -40 "$LOGFILE"
