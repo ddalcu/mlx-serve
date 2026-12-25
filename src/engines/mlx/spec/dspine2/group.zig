@@ -198,7 +198,6 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
         return;
     };
     defer built.deinit(gpa);
-    if (std.c.getenv("DSPINE2_GROUP_DEBUG") != null) log.info("[dspine2-group-dbg] inputs built\n", .{});
     var out = graph.draft(gpa, s, &model.pack, built.inp) catch |e| {
         if (mlx.errorPending()) return e;
         built.deinit(gpa);
@@ -212,7 +211,6 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
         if (out.cand.ctx != null) _ = mlx.mlx_array_free(out.cand);
     }
     try mlx.check(mlx.mlx_array_eval(out.tokens));
-    if (std.c.getenv("DSPINE2_GROUP_DEBUG") != null) log.info("[dspine2-group-dbg] draft evaluated\n", .{});
     {
         const tsh = mlx.getShape(out.tokens);
         if (tsh.len != 2 or tsh[0] != @as(c_int, @intCast(n)) or tsh[1] != @as(c_int, @intCast(m))) return error.Dspine2DraftShape;
@@ -297,9 +295,7 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
         if (out_last[k].ctx != null) _ = mlx.mlx_array_free(out_last[k]);
         if (out_all[k].ctx != null) _ = mlx.mlx_array_free(out_all[k]);
     };
-    if (std.c.getenv("DSPINE2_GROUP_DEBUG") != null) log.info("[dspine2-group-dbg] verify start\n", .{});
     try xfm.forwardRowAxisVerify(rows[0..n], ctxs[0..n], out_logits[0..n], out_last[0..n], out_all[0..n], null, null);
-    if (std.c.getenv("DSPINE2_GROUP_DEBUG") != null) log.info("[dspine2-group-dbg] verify done\n", .{});
 
     // ── per-slot greedy verdict on its own row's logits ──
     var accepted: [MAX_SLOTS]u32 = @splat(0);

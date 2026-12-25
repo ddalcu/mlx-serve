@@ -73,7 +73,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const ChatConfig = chat_mod.ChatConfig;
 const VisionEncoder = handles.VisionEncoder;
 const DrafterModel = handles.DrafterModel;
-const DflashModel = handles.DflashModel;
+const BlockDrafter = handles.BlockDrafter;
 const mtp_mod = @import("../../sdk/spec/mtp/mtp.zig");
 const HotPrefixCache = handles.HotPrefixCache;
 const TokenizeCache = tokenize_cache_mod.TokenizeCache;
@@ -206,7 +206,7 @@ pub const LoadedModel = struct {
     /// DFlash block-drafter sidecar. Mutually exclusive with `drafter` by the
     /// loader's config-contract probe; `drafter_path`/`drafter_block_size`
     /// are shared between the two sidecar kinds.
-    dflash: ?*DflashModel = null,
+    dflash: ?*BlockDrafter = null,
     /// Echoed in `/v1/models` so the Swift app can show the drafter checkpoint
     /// path; empty when no drafter is loaded. Allocator-owned dupe.
     drafter_path: []const u8,

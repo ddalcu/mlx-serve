@@ -200,7 +200,6 @@ fn buildInputs(
 
     var self = Built{ .inp = undefined, .owned = .empty };
     errdefer self.deinit(allocator);
-    const dbg = std.c.getenv("DSPINE2_GROUP_DEBUG") != null;
 
     // anc_tok [1] i32, anc_pos [1] i32, valid_prev [1] bool.
     const anc_tok_v: i32 = @intCast(gen.next_token_id);
@@ -262,7 +261,6 @@ fn buildInputs(
         qsa_sel[l] = try self.track(allocator, sel_a);
         const cnt_a = mlx.mlx_array_new_data(&tap.cnt[l], &[_]c_int{1}, 1, .int32);
         qsa_cnt[l] = try self.track(allocator, cnt_a);
-        if (dbg) log.info("[dspine2-group-dbg] qsa layer {d} done\n", .{l});
     }
 
     // GDN state tables (borrowed from the target's SSM entries) + boundary ring.
@@ -338,7 +336,6 @@ pub fn buildInputsBatched(
 
     var self = Built{ .inp = undefined, .owned = .empty };
     errdefer self.deinit(allocator);
-    const dbg = std.c.getenv("DSPINE2_GROUP_DEBUG") != null;
 
     // ── host-side per-slot scalars ──
     var anc_tok_h: [16]i32 = undefined;
@@ -379,7 +376,6 @@ pub fn buildInputsBatched(
         }
         break :blk try self.track(allocator, try concatAxis0(rows[0..c], s));
     };
-    if (dbg) log.info("[dspine2-group-dbg] h_prev done\n", .{});
     const aux_prev: A = blk: {
         var rows: [16]A = undefined;
         var n_rows: usize = 0;
@@ -396,7 +392,6 @@ pub fn buildInputsBatched(
         }
         break :blk try self.track(allocator, try concatAxis0(rows[0..c], s));
     };
-    if (dbg) log.info("[dspine2-group-dbg] aux done\n", .{});
 
     // ── QSA: per-slot gather of the selected rows from that slot's dense view,
     // then stack to `[c,2048,2,256]` (the graph's batched rank-4 form). ──
@@ -458,7 +453,6 @@ pub fn buildInputsBatched(
         qsa_sel[l] = try self.track(allocator, sel_a);
         const cnt_a = mlx.mlx_array_new_data(&cnt_h, &[_]c_int{c_i}, 1, .int32);
         qsa_cnt[l] = try self.track(allocator, cnt_a);
-        if (dbg) log.info("[dspine2-group-dbg] qsa layer {d} done\n", .{l});
     }
 
     // ── GDN: pooled states (one row per slot) + boundary ring ──
@@ -480,7 +474,6 @@ pub fn buildInputsBatched(
         }
         gdn_ssm[g] = try self.track(allocator, try concatAxis0(pool[0..c], s));
         gdn_bnd_x[g] = try self.track(allocator, try concatAxis0(bnd[0..c], s));
-        if (dbg) log.info("[dspine2-group-dbg] gdn layer {d} done\n", .{g});
     }
 
     self.inp = .{
