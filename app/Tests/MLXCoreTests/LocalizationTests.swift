@@ -74,6 +74,25 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    func testDictationCopyInBothCatalogs() throws {
+        let keys = [VoicePreflight.shortMessage(for: .microphoneDenied), "Change shortcut…",
+                    "System dictation", "Dictation shortcut", "Choose a shortcut to dictate in any app.",
+                    "Recording mode", "Hold to talk", "Toggle recording", "Refine dictation", "Editing instructions",
+                    "Preparing microphone…", "Listening…", "Transcribing…", "Refining…", "Insert unavailable",
+                    "No speech detected", "No transcript returned", "Microphone in use", "Secure input is active",
+                    "Start the server first", "Shortcut unavailable", "%@ was not enabled (%@). %@"]
+        let resources = Self.catalogURL.deletingLastPathComponent().deletingLastPathComponent()
+        for lang in ["zh-Hans", "ko"] {
+            let data = try Data(contentsOf: resources.appendingPathComponent("\(lang).lproj/Localizable.strings"))
+            let entries = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String])
+            for key in keys {
+                XCTAssertNotNil(entries[key], "\(lang): \(key)")
+            }
+            let launcher = try XCTUnwrap(entries["Quick Launcher"])
+            XCTAssertTrue(entries["Already assigned to Quick Launcher."]?.contains(launcher) == true, lang)
+        }
+    }
+
     func testCatalogParsesAndEveryEntryHasText() throws {
         let entries = try catalog()
         XCTAssertGreaterThan(entries.count, 500, "the zh-Hans catalog looks truncated")
