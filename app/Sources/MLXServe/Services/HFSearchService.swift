@@ -162,7 +162,8 @@ class HFSearchService: ObservableObject {
         }
     }
 
-    /// 裸仓库名可能是搜索词，只有它在返回 404 时才回退到标签搜索。
+    /// A bare `org/repo` may be a search phrase, so one the Hub does not show falls back to keyword search.
+    /// The Hub answers 401, not 404, when an anonymous caller asks for a repo that does not exist.
     private func fetchDirectRepo(_ repoId: String, isExplicitURL: Bool, environment: [String: String]) async {
         guard let url = Self.directModelURL(repoId: repoId, environment: environment) else {
             error = L10n.text("Invalid search URL")
@@ -179,7 +180,7 @@ class HFSearchService: ObservableObject {
                 isLoading = false
                 return
             }
-            if httpResponse.statusCode == 404 && !isExplicitURL {
+            if [401, 404].contains(httpResponse.statusCode) && !isExplicitURL {
                 fallbackToTagSearch = true
             } else if httpResponse.statusCode != 200 {
                 error = Self.directLookupError(statusCode: httpResponse.statusCode, repoId: repoId)

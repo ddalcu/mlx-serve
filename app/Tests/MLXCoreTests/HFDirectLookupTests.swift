@@ -295,6 +295,17 @@ final class HFDirectLookupTests: XCTestCase {
         XCTAssertFalse(service.isDirectLookup)
         XCTAssertEqual(service.models.map(\.id), ["mlx-community/gemma-4-e2b-it-4bit"])
 
+        // What the Hub really sends a caller without a token.
+        HFDirectStubProtocol.setHandler(path: "/api/models/\(missingRepo)") { _ in
+            .init(statusCode: 401, body: Data())
+        }
+        await service.search()
+        XCTAssertNil(service.error)
+        XCTAssertEqual(service.models.map(\.id), ["mlx-community/gemma-4-e2b-it-4bit"])
+        HFDirectStubProtocol.setHandler(path: "/api/models/\(missingRepo)") { _ in
+            .init(statusCode: 404, body: Data())
+        }
+
         service.searchQuery = "https://huggingface.co/\(missingRepo)"
         await service.search()
 
@@ -310,7 +321,7 @@ final class HFDirectLookupTests: XCTestCase {
         }
 
         let service = HFSearchService(environmentProvider: { [:] })
-        service.searchQuery = repoId
+        service.searchQuery = "https://huggingface.co/\(repoId)"
         await service.search()
 
         XCTAssertTrue(service.models.isEmpty)
