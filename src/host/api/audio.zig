@@ -133,7 +133,7 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
     defer if (aligner) |al| if (al.lm) |m| http_server.launch().global_scheduler.?.release(m);
     var start: usize = 0;
     for (ends) |end| {
-        const heard = (try transcribeClip(allocator, stream, lm, form, pcm[start..end])) orelse return;
+        const heard = (try transcribeClip(allocator, stream, lm, form, pcm[start..end], null)) orelse return;
         defer allocator.free(heard.raw);
         const t = heard.t;
         var timed: ?Aligned = null;
@@ -193,7 +193,8 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
 const Heard = struct { raw: []u8, t: transcription_mod.Transcript };
 
 /// One pass of the ASR over `pcm`; null when it already sent the error.
-pub fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, pcm: []const f32) !?Heard {
+pub fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, pcm: []const f32, superseded: ?*const std.atomic.Value(bool)) !?Heard {
+    if (superseded) |flag| if (flag.load(.acquire)) return null;
     const config = lm.config.?;
     const tok = lm.tokenizer.?;
     const audio = chat_mod.AudioData{ .samples = std.mem.sliceAsBytes(pcm) };
@@ -222,6 +223,7 @@ pub fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedMo
     const max_tokens = clampMaxTokens(TRANSCRIPTION_MAX_TOKENS, prompt_ids.len, effective_ctx);
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, max_tokens, config, false, null, lm, false, mm.bytes(config))) return null;
 
+    if (superseded) |flag| if (flag.load(.acquire)) return null;
     // Ownership of the soft tokens moves to the slot. The reference decodes plainly: no thinking, no drafts.
     const slot_ve = mm.embeddings;
     mm.embeddings = null;
@@ -230,7 +232,8 @@ pub fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedMo
     const spec = false;
     const mtp = config.isNemoSpeech();
     var timer = Stopwatch.init(stream.io);
-    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, 0, .{}, 0, false, null, null, .text, stream) catch |err| {
+    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, 0, .{}, 0, false, null, null, if (superseded) |flag| .{ .partial_ids = flag } else .token_ids, stream) catch |err| {
+        if (err == error.Superseded) return null;
         log.err("  -> {s}\n", .{@errorName(err)});
         sendGenerationError(allocator, stream, err, .openai) catch {};
         return null;

@@ -176,6 +176,18 @@ On `POST /v1/audio/speech`, a Qwen3-TTS Base pack clones from `ref_audio` (a bas
 - `voice` (or `speaker`) and `instructions` are honoured or refused, never dropped. A CustomVoice pack needs `voice`, one of its `talker_config.spk_id` names (the 400 lists them); its 1.7B size also takes `instructions` as a speaking style. A VoiceDesign pack needs `instructions`, a description of the voice. A Base pack takes neither (`voice` may be absent or `default`).
 - To check a reference without generating speech, send `"warm_only": true` with `ref_audio` to the same endpoint. Missing or undecodable reference audio and a missing speaker encoder return HTTP 400 instead of silently falling back. This checks reference handling, not pronunciation or accent quality.
 
+On Metal the Base 1.7B affine 8-bit pack can generate up to eight WAV
+requests together when memory permits. Each request keeps its own seed,
+reference clip, progress and cancellation. A new request can use a free
+slot during another answer. With `stream: true`, progress counts generated
+80 ms frames and the complete event carries the WAV. PCM requests and
+warm-ups follow their usual paths.
+
+For spoken chat replies from LFM3, an explicit `seed` makes the server
+process the whole prompt each turn. This prevents different prefix cache
+hits from changing the sampled audio. Long histories can take longer to
+process. Omit the seed to allow prefix reuse.
+
 ### Live conversation
 
 Connect a WebSocket to `/v1/audio/conversation?model=mlx-community/Qwen3-ASR-0.6B-8bit&language=en`. Use the registered speech recognition model's ID. Omit `language` for automatic language detection.
@@ -199,7 +211,7 @@ The Stella model itself is not published; this is the serving code only.
 | Query | Meaning |
 |---|---|
 | `sample_rate` | `16000` (default) or `24000` |
-| `session` | Up to 64 characters: chunks of one session continue one timeline. Without it the body is a whole clip. The server keeps the 16 most recently used |
+| `session` | Use a unique ID of up to 64 bytes per timeline. Each pack holds up to 16 unfinished timelines. At capacity a new timeline gets HTTP 503 (`server_busy`) unless the oldest has been idle for at least 30 seconds. Send `final=1` to release a slot immediately. Omit for a whole clip. |
 | `reset=1` | Start the session over |
 | `final=1` | Emit every frame the audio covers. Otherwise a session holds back the pack's `lookahead` (2 frames at 15 fps, 4 at 30) until it has heard past them |
 | `cfg`, `steps` | Guidance 0 to 10 (default 2) and sampler steps 1 to 32 (default 6) |
@@ -214,6 +226,7 @@ The Stella model itself is not published; this is the serving code only.
 ```
 
 - Streamed PCM uses HTTP chunked transfer with signed little-endian 16-bit mono samples at 24 kHz. Queue samples as they arrive. The decoder emits 1,920 samples (80 ms) per frame. Network reads can split or combine frames.
+- The MLX server can interleave up to twelve live Phonon streams for one model when memory allows. It advances each by one frame per round. This is a scheduling limit. End-to-end call capacity also depends on transcription, chat, motion and playback buffering.
 - With `stream: true` and the default WAV format, SSE `audio` events contain base64 PCM in `data`, `format: "pcm16"` and `sample_rate: 24000`. The final `complete` event carries the entire WAV for compatibility. Play either the frames or the final file once.
 - Without streaming, choose WAV (default) or PCM. Omit `voice` to use the checkpoint’s default speaker.
 - In **Audio & Music → Voice**, select a local Phonon model to see its built-in voices or compatible speakers from [Gradium’s voice catalog](https://huggingface.co/gradium/phonon-voices). The app downloads each selected embedding on first use and saves it under `voices/<voice_id>.safetensors` in the model directory.

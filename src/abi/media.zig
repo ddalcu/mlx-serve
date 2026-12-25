@@ -169,6 +169,20 @@ pub const Progress = extern struct {
     pcm: ?*const fn (ctx: ?*anyopaque, bytes: Str) callconv(.c) bool = null,
 };
 
+/// Each speaker has its own cancellation and completion. The result is
+/// valid only during finish. The plugin sets state to resume the caller
+/// on the next tick. On completion it clears state and calls finish once.
+pub const SpeechJob = extern struct {
+    size: u32 = @sizeOf(SpeechJob),
+    request: *const Request,
+    state: *?*anyopaque,
+    progress: Progress,
+    ctx: *anyopaque,
+    finish: *const fn (*anyopaque, Verdict, Str) callconv(.c) void,
+};
+
+pub const max_speakers = 8;
+
 /// A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps` and the bills never reach MLX.
 pub const MediaTable = extern struct {
     size: u32 = @sizeOf(MediaTable),
@@ -206,6 +220,10 @@ pub const MediaTable = extern struct {
     /// Raw PCM only. Advance one frame on the inference thread. Null state
     /// starts a stream. Release and clear it at EOS, cancellation or error.
     pcm_tick: ?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict = null,
+    /// Advance up to max_speakers WAV jobs on one model. Optional tail.
+    speech_batch: ?*const fn (*anyopaque, Span(SpeechJob)) callconv(.c) void = null,
+    /// Query the loaded pack before choosing the frame scheduler. Read-only, no MLX calls.
+    can_batch_speech: ?*const fn (*const anyopaque) callconv(.c) bool = null,
     pub const min_size = @offsetOf(MediaTable, "pcm_tick");
 };
 
@@ -218,7 +236,7 @@ test "abi media: every struct opens with its size" {
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);
     }
-    inline for (.{ Routes, MediaCaps, Machine, LoadCtx, Lora, Message, Request, PreviewOpts, PreviewFrame, Progress, MediaTable }) |T|
+    inline for (.{ Routes, MediaCaps, Machine, LoadCtx, Lora, Message, Request, PreviewOpts, PreviewFrame, Progress, SpeechJob, MediaTable }) |T|
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
 }
 

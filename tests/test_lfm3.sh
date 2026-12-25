@@ -95,12 +95,27 @@ if speaks:
     heard = json.loads(body).get("text", "") if st == 200 else body
     ok("[5] transcription hears the speech", st == 200 and words(heard) == words(line), heard)
 
-    st, r = chat([{"role": "user", "content": [said(wav), {"type": "text", "text": "Where does the train go?"}]}],
-                 modalities=["text", "audio"], audio={"voice": "default", "format": "wav"})
+    question = [{"role": "user", "content": [said(wav), {"type": "text", "text": "Where does the train go?"}]}]
+    st, r = chat(question, modalities=["text", "audio"], audio={"voice": "default", "format": "wav"})
     a = r["choices"][0]["message"].get("audio") or {} if st == 200 else {}
     reply = base64.b64decode(a.get("data", ""))
     ok("[6] spoken reply is message.audio", st == 200 and r["choices"][0]["message"]["content"] is None
        and reply[:4] == b"RIFF" and len(reply) > 44 + 24000 and a.get("transcript"), r if st != 200 else a.get("transcript"))
+    # The unseeded request above can leave a warm prefix. Replay it with a fixed seed,
+    # both alone and with another speaker, and compare the payload without the audio id.
+    from concurrent.futures import ThreadPoolExecutor
+    def replay(seed):
+        code, res = chat(question, seed=seed, modalities=["text", "audio"], audio={"format": "wav"})
+        if code != 200: return None
+        data = res["choices"][0]["message"]["audio"]
+        return res["usage"]["prompt_tokens_details"]["cached_tokens"], data["transcript"], data["data"]
+    solo = [replay(i) for i in (16, 9)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        together = list(pool.map(replay, (9, 16)))
+    ok("[6] seeded speech ignores warm prefixes and matches solo bytes",
+       all(v and v[0] == 0 and v[1] and v[2] for v in solo) and together == solo[::-1],
+       [v and (v[0], len(v[2])) for v in solo + together])
+
     if reply:
         st2, r2 = chat([{"role": "system", "content": "Perform ASR in English."}, {"role": "user", "content": [said(reply)]}])
         back = r2["choices"][0]["message"]["content"] if st2 == 200 else r2

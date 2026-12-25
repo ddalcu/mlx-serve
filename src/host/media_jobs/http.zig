@@ -44,7 +44,7 @@ fn genJobRun(ctx: *anyopaque) void {
     };
 }
 
-/// Inference-thread entry point for decision jobs queued back to back for one
+/// Inference-thread entry point for mergeable jobs queued back to back for one
 /// model (`GenRequest.merge`): they are answered in one pass.
 fn genJobRunMany(ctxs: []const *anyopaque) void {
     const first: *GenJob = @ptrCast(@alignCast(ctxs[0]));
@@ -52,8 +52,9 @@ fn genJobRunMany(ctxs: []const *anyopaque) void {
     var queued: [scheduler_mod.MAX_MERGED_WEIGHT]plugin_http.Queued = undefined;
     for (ctxs, queued[0..ctxs.len]) |c, *q| {
         const job: *GenJob = @ptrCast(@alignCast(c));
-        q.* = .{ .allocator = job.allocator, .conn = job.conn, .body = job.body };
+        q.* = .{ .allocator = job.allocator, .conn = job.conn, .body = job.body, .live = if (job.live) |*l| l else null };
     }
+    if (first.route == .speech) return plugin_http.handleSpeakers(p, first.lm.id, queued[0..ctxs.len]);
     plugin_http.handleMany(p, first.lm.id, queued[0..ctxs.len]);
 }
 
@@ -74,9 +75,13 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
     var req = scheduler_mod.GenRequest{ .ctx = &job, .run = genJobRun, .model = lm, .decision = route == .decisions };
     if (lm.media_plugin) |p| {
         req.peak_bytes = p.requestPeak(body);
-        if (route == .speech and plugin_http.canTick(allocator, body, p)) {
-            job.live = .{};
-            req.pcm_slot = &job.live.?.state;
+        if (route == .speech) {
+            const grouped = req.peak_bytes != 0 and plugin_http.canBatchSpeech(allocator, body, p);
+            if (grouped or plugin_http.canTick(allocator, body, p)) {
+                job.live = .{};
+                req.stream_slot = &job.live.?.state;
+                if (grouped) req.merge = .{ .run_many = genJobRunMany, .weight = 1 };
+            }
         }
     }
     if (route == .decisions) if (lm.media_plugin) |p| {

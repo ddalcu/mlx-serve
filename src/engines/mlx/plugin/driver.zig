@@ -2595,6 +2595,10 @@ fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
 }
 
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
+    return forwardBatchedEmbeds(xfm, b, next_tokens, ctxs, rope_offsets, hidden_rows, .{ .ctx = null });
+}
+
+pub fn forwardBatchedEmbeds(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array, embeds: Array) ![]Array {
     const n = next_tokens.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
     var slots: [MAX_BATCH_ROWS]cache_ops.Slot = undefined;
@@ -2624,6 +2628,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .row_exact = xfm.config.dflash_bound,
         .rows = 1,
         .tokens = .of(next_tokens),
+        .embeds = .{ .ctx = embeds.ctx },
         .slots = .of(slot_ids[0..n]),
         .positions = .of(positions[0..n]),
         .defer_host = b.dist_peer == null and settle.defersHost(xfm),
@@ -2663,8 +2668,13 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
     };
     const logits: Array = .{ .ctx = out.logits.ctx };
     defer _ = mlx.mlx_array_free(logits);
+    const result = try perSlot(xfm, logits, n);
+    errdefer {
+        for (result) |r| _ = mlx.mlx_array_free(r);
+        xfm.allocator.free(result);
+    }
     if (hidden_rows) |dst| dst.* = try perSlot(xfm, hidden, n);
-    return perSlot(xfm, logits, n);
+    return result;
 }
 
 /// `forwardMoeBatchedVerify` for a served model: every slot's `[t1, drafts…]` row of `token_arr` `[N, S]` at its own

@@ -26,7 +26,7 @@ const MropeData = @import("../media/encode.zig").MropeData;
 const SpeechRequest = @import("../../sdk/request/speech.zig").Request;
 
 /// Atomic reasoning replay decodes the emitted IDs itself.
-const Output = union(enum) { text, token_ids, speech: SpeechRequest };
+const Output = union(enum) { text, token_ids, partial_ids: *const std.atomic.Value(bool), speech: SpeechRequest };
 
 /// Run a non-streaming generation through the scheduler. Returns the same
 /// shape as `generate.generate` so the calling handler's response builder
@@ -121,8 +121,15 @@ pub fn nonStreamingViaScheduler(
     defer output_ids.deinit(allocator);
 
     var client_gone = false;
+    // A committed utterance replaces its interim caption. While waiting
+    // for the first token, check once per 20 ms microphone frame.
+    const wait_ms: i64 = if (output == .partial_ids) 20 else Conn.STREAM_KEEPALIVE_MS;
     wait: while (true) {
-        const nr = slot.waitNextTimeout(Conn.STREAM_KEEPALIVE_MS) orelse {
+        if (output == .partial_ids and output.partial_ids.load(.acquire)) {
+            slot.cancel();
+            return error.Superseded;
+        }
+        const nr = slot.waitNextTimeout(wait_ms) orelse {
             // Idle (long prefill). If the client is gone, cancel and serve
             // whatever accumulated — the response write will fail upstream,
             // which is fine; the win is freeing the GPU.
@@ -173,7 +180,7 @@ pub fn nonStreamingViaScheduler(
         if (t != f.frame_token and t != f.audio_start and t != f.mixed_start and t != f.text_end) try spoken.append(allocator, t);
     };
     const text: []u8 = switch (output) {
-        .token_ids => &[_]u8{},
+        .token_ids, .partial_ids => &[_]u8{},
         .speech => try decodeTokens(allocator, lm, tok, spoken.items, strip_leading),
         .text => try decodeTokens(allocator, lm, tok, emit_ids, strip_leading),
     };

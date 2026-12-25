@@ -1420,6 +1420,15 @@ pub const SpeechSampling = extern struct {
     order: Span(u32) = .{},
 };
 
+/// Independent inputs and caller-owned code buffer for one speaker.
+pub const SpeechFrame = extern struct {
+    size: u32 = @sizeOf(SpeechFrame),
+    hidden: Array,
+    how: SpeechSampling,
+    history: Span(u32),
+    out: [*]u32,
+};
+
 /// Speech output (`Parsed.speech`); every hook runs on the inference thread.
 pub const SpeechHooks = extern struct {
     size: u32 = @sizeOf(SpeechHooks),
@@ -1433,6 +1442,15 @@ pub const SpeechHooks = extern struct {
     codec_open: *const fn (m: *anyopaque, out: *Handle) callconv(.c) Verdict,
     codec_push: *const fn (m: *anyopaque, h: Handle, codes: Span(u32), finish: bool, out: [*]f32, cap: usize, len: *usize) callconv(.c) Verdict,
     codec_close: *const fn (m: *anyopaque, h: Handle) callconv(.c) void,
+    /// Like frame for up to max_frames speakers on this model, one row per speaker.
+    frames: ?*const fn (m: *anyopaque, rows: Span(SpeechFrame)) callconv(.c) Verdict = null,
+
+    pub const min_size = @offsetOf(SpeechHooks, "frames");
+    pub const max_frames = 8;
+
+    pub fn framesOf(h: *const SpeechHooks) @FieldType(SpeechHooks, "frames") {
+        return if (h.size >= @sizeOf(SpeechHooks)) h.frames else null;
+    }
 };
 
 pub const EmbedHooks = extern struct {
