@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Song, image and 3D models run on a build without a GPU** (`MLX_BACKEND=cpu`): Qwen-Image, MOSS-Image, Ming-Image, TRELLIS.2 and Pixal3D jobs were refused as too large, and ACE-Step, Music3 and YuE2 did not load.
+
 - **A long chat keeps its cache when you attach an image or video on Qwen vision and MiniCPM-V models**: the server could re-read almost the whole conversation when an earlier answer was spelled in unusual tokens (#2065).
 
 - **Edits are written faster when the reply repeats a file with small changes**: a draft copied from the prompt goes on past a single changed token, and later copies carry the new one (Qwen3.6-27B with MTP: 28% more tok/s over five file edits on an M5 Ultra).
