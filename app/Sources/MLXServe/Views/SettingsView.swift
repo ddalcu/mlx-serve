@@ -201,6 +201,13 @@ struct SettingsView: View {
             MessagingSectionContent(bridge: appState.telegramBridge)
         }
 
+        SettingsSection(
+            category: .backup,
+            subtitle: "Credentials, network and sandbox settings, model folders and chats stay on this Mac."
+        ) {
+            SettingsBackupContent()
+        }
+
         // The Mac App Store updates the app itself; a pane offering a
         // DMG self-update would be dead UI there (and an App Review flag).
         // `SettingsCategory.visible(selfUpdate:)` mirrors this so the
@@ -414,6 +421,72 @@ private struct NoSearchResults: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 48)
+    }
+}
+
+private struct SettingsBackupContent: View {
+    @EnvironmentObject var appState: AppState
+    @Environment(\.settingsSearchQuery) private var query
+    @State private var pending: (backup: SettingsBackup, name: String)?
+    @State private var confirming = false
+    @State private var message: String?
+
+    var body: some View {
+        SettingsRow(title: "Export Settings", explainer: "Save inference options, generation defaults and display preferences to a JSON file.") {
+            Button("Export…", action: exportSettings)
+                .font(.app(.body))
+        }
+        SettingsRow(title: "Import Settings", explainer: "Review the file name and confirm before replacing your preferences.") {
+            Button("Import…", action: importSettings)
+                .font(.app(.body))
+        }
+        .confirmationDialog("Import settings?", isPresented: $confirming, titleVisibility: .visible, presenting: pending) { input in
+            Button("Import", role: .destructive) {
+                do {
+                    appState.serverOptions = try input.backup.apply(to: appState.serverOptions)
+                    message = L10n.text("Settings imported.")
+                } catch { message = error.localizedDescription }
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) {}
+        } message: { input in
+            Text(verbatim: input.name + "\n\n" + L10n.text("This replaces inference options, generation defaults and display preferences. Credentials, network access and sandbox permissions stay unchanged."))
+        }
+        if let message {
+            Text(verbatim: message)
+                .font(.app(.explainer))
+                .textSelection(.enabled)
+                .onChange(of: query) { self.message = nil }
+        }
+    }
+
+    private func exportSettings() {
+        message = nil
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.showsHiddenFiles = true
+        panel.nameFieldStringValue = "mlx-serve-settings.json"
+        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
+        do {
+            let data = try SettingsBackup.export(appState.serverOptions, generation: GenerationDefaultsFile.load())
+            try data.write(to: url, options: .atomic)
+            message = L10n.text("Settings exported.")
+        } catch { message = error.localizedDescription }
+    }
+
+    private func importSettings() {
+        message = nil
+        let panel = OpenPanel.make()
+        panel.allowedContentTypes = [.json]
+        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
+        do {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            let data = try file.read(upToCount: 65537) ?? Data()
+            guard data.count <= 65536 else { throw SettingsBackup.Failure.invalid }
+            pending = (try SettingsBackup.read(data), url.lastPathComponent)
+            confirming = true
+        } catch { message = error.localizedDescription }
     }
 }
 
@@ -2517,7 +2590,7 @@ private struct SpecDecodeSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.pldDraftLen)
             ) {
-                Stepper(value: opts.pldDraftLen, in: 1...16) {
+                Stepper(value: opts.pldDraftLen, in: ServerOptions.pldDraftLenRange) {
                     Text("\(appState.serverOptions.pldDraftLen)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2530,7 +2603,7 @@ private struct SpecDecodeSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.pldKeyLen)
             ) {
-                Stepper(value: opts.pldKeyLen, in: 1...8) {
+                Stepper(value: opts.pldKeyLen, in: ServerOptions.pldKeyLenRange) {
                     Text("\(appState.serverOptions.pldKeyLen)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2575,7 +2648,7 @@ private struct SpecDecodeSectionContent: View {
                     } else {
                         Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
                     }
-                    ForEach(1...6, id: \.self) { n in
+                    ForEach(ServerOptions.mtpDepthRange, id: \.self) { n in
                         Text("\(n) token\(n == 1 ? "" : "s")").font(.app(.body)).tag(n)
                     }
                 }
@@ -2792,7 +2865,7 @@ private struct MemorySectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.maxResidentModels)
             ) {
-                Stepper(value: opts.maxResidentModels, in: 1...8) {
+                Stepper(value: opts.maxResidentModels, in: ServerOptions.maxResidentModelsRange) {
                     Text("\(appState.serverOptions.maxResidentModels)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2992,7 +3065,7 @@ private struct NeuralEngineSectionContent: View {
         }
         if let m = meta["aneSlots"] {
             SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.aneSlots)) {
-                Stepper(value: opts.aneSlots, in: 1...4) {
+                Stepper(value: opts.aneSlots, in: ServerOptions.aneSlotsRange) {
                     Text("\(appState.serverOptions.aneSlots)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -3018,7 +3091,7 @@ private struct CommonPerformanceSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.tokenizeCacheEntries)
             ) {
-                Stepper(value: opts.tokenizeCacheEntries, in: 0...32) {
+                Stepper(value: opts.tokenizeCacheEntries, in: ServerOptions.tokenizeCacheEntriesRange) {
                     Text("\(appState.serverOptions.tokenizeCacheEntries)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -3028,7 +3101,7 @@ private struct CommonPerformanceSectionContent: View {
             SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.prefillChunk)) {
                 Picker("", selection: opts.prefillChunk) {
                     Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
-                    ForEach([1024, 2048, 4096, 8192, 16384, 32768], id: \.self) { n in
+                    ForEach(ServerOptions.prefillChunkPresets, id: \.self) { n in
                         Text(verbatim: "\(n)").font(.app(.body)).tag(n)
                     }
                 }
@@ -3081,7 +3154,7 @@ private struct EnginesSectionContent: View {
             }
             if let m = meta["llamaCacheEntries"] {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaCacheEntries)) {
-                    Stepper(value: opts.llamaCacheEntries, in: 1...8) {
+                    Stepper(value: opts.llamaCacheEntries, in: ServerOptions.llamaCacheEntriesRange) {
                         Text("\(appState.serverOptions.llamaCacheEntries)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -3089,7 +3162,7 @@ private struct EnginesSectionContent: View {
             }
             if let m = meta["llamaMtpDrafts"] {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaMtpDrafts)) {
-                    Stepper(value: opts.llamaMtpDrafts, in: 0...8) {
+                    Stepper(value: opts.llamaMtpDrafts, in: ServerOptions.llamaMtpDraftsRange) {
                         Text(appState.serverOptions.llamaMtpDrafts == 0 ? L10n.text("Off") : "\(appState.serverOptions.llamaMtpDrafts)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -3099,7 +3172,7 @@ private struct EnginesSectionContent: View {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaUbatch)) {
                     Picker("", selection: opts.llamaUbatch) {
                         Text(L10n.text("Default (512)")).font(.app(.body)).tag(0)
-                        ForEach([1024, 2048, 4096], id: \.self) { n in
+                        ForEach(ServerOptions.llamaUbatchPresets, id: \.self) { n in
                             Text(verbatim: "\(n)").font(.app(.body)).tag(n)
                         }
                     }

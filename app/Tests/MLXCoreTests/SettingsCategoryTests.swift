@@ -63,7 +63,7 @@ final class SettingsCategoryTests: XCTestCase {
     func testSidebarOrderMatchesRenderOrder() {
         XCTAssertEqual(SettingsCategory.visible(engine: .mlx, selfUpdate: true), [
             .server, .memory, .lanSharing, .providers, .specDecode, .performance,
-            .neuralEngine, .engines, .requestDefaults, .interface, .voice, .sandbox, .messaging, .updates, .about,
+            .neuralEngine, .engines, .requestDefaults, .interface, .voice, .sandbox, .messaging, .backup, .updates, .about,
         ])
     }
 
