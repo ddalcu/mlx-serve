@@ -688,7 +688,7 @@ fn gdnConv(o: *Ops, cur: A, bnd: A, bnd_valid: A, w: A) !A {
     const C = cs[2];
     const bv = try o.expand(bnd_valid, 2); // [c,3,1]
     const bf = try o.astype(bnd, .float32);
-    const bm = try o.where(bv, bf, try o.mulConst(bf, 0.0));
+    const bm = try o.whereConst(bv, bf, 0.0);
     const cf = try o.astype(cur, .float32);
     const seq = try o.concat(&[_]A{ bm, cf }, 1); // [c,10,C]
     var acc: ?A = null;
@@ -810,7 +810,9 @@ fn gdnReader(
         const cgi = try o.expand(cg, 3); // [c,32,7,1]
         const cgj = try o.expand(cg, 2); // [c,32,1,7]
         const ediff = try o.exp(try o.sub(cgi, cgj));
-        const pd = try o.where(gm.strict, ediff, try o.mulConst(ediff, 0.0));
+        // Literal 0 on the masked (upper) triangle: `ediff * 0.0` is NaN when the
+        // exponent overflowed to inf, and `where` would select that NaN into `L`.
+        const pd = try o.whereConst(gm.strict, ediff, 0.0);
         const eyeB = gm.eyeB; // [1,1,7,7]
         const kkT = try o.matmul(kh, try o.swap(kh, 2, 3));
         const qkT = try o.matmul(try o.mulConst(qh, 0.08838834764831845), try o.swap(kh, 2, 3));
