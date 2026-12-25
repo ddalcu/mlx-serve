@@ -1469,12 +1469,16 @@ pub fn pipelineHostSpan(model_dir: []const u8, config: *const model_mod.ModelCon
 
 /// What this Mac holds of `whole` resident bytes of `model_dir` when its group serves it: its run
 /// of layers (or tensor share), chosen as the plan chooses it (or the plan itself once made); `whole` otherwise.
-pub fn hostShare(model_dir: []const u8, config: *const model_mod.ModelConfig, whole: u64) u64 {
+/// With no whole bill yet, only a plugin's exact tensor bill can answer.
+pub fn hostShare(model_dir: []const u8, config: *const model_mod.ModelConfig, whole: ?u64) !?u64 {
     if (!holds(model_dir)) return whole;
     const g = cluster().group.?;
     const n: u64 = config.num_hidden_layers;
     if (n == 0) return whole;
-    if (peer()) |p| if (p.planned) return if (p.mode == .tensor) tensorShare(whole, g.size) else whole * p.span.len() / n;
+    if (peer()) |p| if (p.planned) {
+        if (p.mode == .tensor) return tensorShare(model_dir, config, whole, g.size);
+        return (whole orelse return null) * p.span.len() / n;
+    };
     if (g.size < 2 or g.size > max_ranks) return whole;
     var avail: [max_ranks]u64 = @splat(0);
     avail[0] = status.getAvailableMemBytes() >> 20;
@@ -1482,10 +1486,24 @@ pub fn hostShare(model_dir: []const u8, config: *const model_mod.ModelConfig, wh
     return shareForRanks(g, config, whole, avail[0..g.size]);
 }
 
-/// A tensor rank's bill: its 1/`size` of `whole`, plus a tenth of `whole` for the tensors every rank keeps unsplit.
-fn tensorShare(whole: u64, size: u32) u64 {
-    const unsplit = whole / 10;
-    return whole / size + unsplit;
+fn pluginRankBytes(dir: []const u8, config: *const model_mod.ModelConfig, sh: Shard) !?u64 {
+    const b = config.plugin orelse return null;
+    const d = plugin_config.tableDist(b.table) orelse return null;
+    const bill = d.rankBytes() orelse return null;
+    var bytes: u64 = 0;
+    const v = bill(&b.parsed, .of(dir), sh.rank, sh.size, &bytes);
+    if (!v.isOk()) {
+        log.err("[preflight] {s} rank {d}/{d}: {s}\n", .{ b.table.name.slice(), sh.rank, sh.size, v.why.slice() });
+        return error.ResidentBytesRefused;
+    }
+    log.info("[preflight] {s} rank {d}/{d}: weights {d} bytes\n", .{ b.table.name.slice(), sh.rank, sh.size, bytes });
+    return bytes;
+}
+
+fn tensorShare(dir: []const u8, config: *const model_mod.ModelConfig, whole: ?u64, size: u32) !?u64 {
+    if (try pluginRankBytes(dir, config, .{ .rank = 0, .size = size })) |bytes| return bytes;
+    const bytes = whole orelse return null;
+    return bytes / size + bytes / 10;
 }
 
 /// Whether `config` is served by a plugin that declares `ModelTable.dist`.
@@ -1519,28 +1537,26 @@ pub fn supportsPipeline(config: *const model_mod.ModelConfig) bool {
     return config.isQwen4() or plugin_config.supportsPipeline(config, 2);
 }
 
-/// Pure, side-effect-free estimate of rank 0's share of `whole` across `avail` (`2..max_ranks`, free MiB per rank).
+/// Rank 0's share of `whole` across `avail` (`2..max_ranks`, free MiB per rank).
 /// Derives pipeline cuts through `chooseSplits` so the preflight bill matches `plan()`.
-pub fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64, avail: []const u64) u64 {
+pub fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: ?u64, avail: []const u64) !?u64 {
     const n: u64 = config.num_hidden_layers;
     if (n == 0 or avail.len < 2 or avail.len > max_ranks or avail.len != g.size) return whole;
     for (avail[1..]) |m| if (m == 0) return whole;
+    if (g.mode == .tensor) {
+        if (nativeDsv41(config, g.mode) or lockstepTensor(config, g.size)) return tensorShare(g.model, config, whole, g.size);
+        return whole;
+    }
+    const bytes = whole orelse return null;
     if (nativeDsv41(config, g.mode)) {
-        if (g.mode == .tensor) return tensorShare(whole, g.size);
         if (g.mode != .pipeline or g.size != 2) return whole;
         const r = dsv41_mod.pairRange(config, avail[0], avail[1]) orelse return whole;
-        return whole * (n - (r[1] - r[0])) / n;
+        return bytes * (n - (r[1] - r[0])) / n;
     }
-    return switch (g.mode) {
-        .tensor => if (lockstepTensor(config, g.size)) tensorShare(whole, g.size) else whole,
-        .rows => whole,
-        .pipeline => blk: {
-            if (!supportsPipeline(config)) return whole;
-            var spans_buf: [max_ranks]LayerSpan = undefined;
-            const spans = chooseSplits(@intCast(n), config.full_attention_interval, avail, g.split, &spans_buf) catch return whole;
-            break :blk @intCast(@as(u128, whole) * spans[0].len() / n);
-        },
-    };
+    if (g.mode != .pipeline or !supportsPipeline(config)) return whole;
+    var spans_buf: [max_ranks]LayerSpan = undefined;
+    const spans = chooseSplits(@intCast(n), config.full_attention_interval, avail, g.split, &spans_buf) catch return whole;
+    return @intCast(@as(u128, bytes) * spans[0].len() / n);
 }
 
 /// Whether a Thunderbolt pair holds `model_dir`: the worker joined, so no other load unloads it
@@ -3226,6 +3242,19 @@ fn servePrefix(link: *const Link, worker: *TensorWorker, m: Msg) !Msg {
     return p.accept(worker, m, &.{}, room);
 }
 
+fn workerTensorPreflight(io: std.Io, dir: []const u8, config: *model_mod.ModelConfig) !void {
+    const preflight = @import("../runtime/preflight.zig");
+    const sh = config.dist_shard.?;
+    const bytes = try pluginRankBytes(dir, config, sh) orelse return;
+    config.resident_bill = bytes;
+    if (@import("../scheduler.zig").skip_mem_preflight) return;
+    const avail = preflight.availForLoad(null, io, bytes);
+    if (preflight.memInsufficientForLoad(bytes, avail)) {
+        log.err("[preflight] worker rank {d}/{d} needs {d} bytes including headroom, available {d}\n", .{ sh.rank, sh.size, preflight.loadRequirementBytes(bytes), avail });
+        return error.InsufficientMemory;
+    }
+}
+
 /// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards.
 fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan) !bool {
     const fail = struct {
@@ -3234,6 +3263,10 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         }
     };
     config.dist_shard = .{ .rank = link.rank, .size = link.size };
+    workerTensorPreflight(io, dir, config) catch |err| {
+        fail.send(link, LOAD_FAILED);
+        return err;
+    };
     const b_cfg = config.plugin orelse {
         fail.send(link, LOAD_FAILED);
         return error.NotPluginServed;
@@ -4625,6 +4658,75 @@ test "dist N-rank: plugin with DistHooks.supports_tensor takes tensor mode and 1
     try std.testing.expectError(error.DistArchUnsupported, tensorPlanShard(&pp_cfg, 4));
 }
 
+test "dist preflight: plugin rank bytes on the host before and after planning and on the worker" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest; // a cluster exists only on macOS
+    const T = struct {
+        fn supports(_: *const abi.Parsed, n: u32) callconv(.c) bool {
+            return n == 2;
+        }
+        fn bill(_: *const abi.Parsed, dir: abi.Str, rank: u32, size: u32, out: *u64) callconv(.c) abi.Verdict {
+            if (!std.mem.eql(u8, dir.slice(), "/m/Toy") or size != 2) return abi.Verdict.refuse(.failed, "wrong pack or group");
+            out.* = 311 + rank;
+            return .ok;
+        }
+        fn whole(_: *const abi.Parsed, _: abi.Str, _: abi.Str, _: u64, _: *u64) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(.failed, "unexpected whole pack scan");
+        }
+        fn refuse(_: *const abi.Parsed, _: abi.Str, _: u32, _: u32, _: *u64) callconv(.c) abi.Verdict {
+            return abi.Verdict.refuse(.failed, "bad rank header");
+        }
+    };
+    const preflight = @import("../runtime/preflight.zig");
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const dir = "/m/Toy";
+    var hooks: abi.DistHooks = .{ .plan = undefined, .serve = undefined, .supports_tensor = &T.supports };
+    const table: abi.ModelTable = .{
+        .name = .of("toy_tp"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = undefined,
+        .weights = &.{ .resident_bytes = &T.whole },
+        .dist = &hooks,
+    };
+    var binding: plugin_config.Binding = .{ .table = &table };
+    var cfg: model_mod.ModelConfig = .{ .num_hidden_layers = 8, .plugin = &binding };
+    cluster().group = .{ .io = io, .allocator = a, .mode = .tensor, .model = dir, .split = null };
+    defer cluster().group = null;
+    cluster().joined.store(true, .release);
+    defer cluster().joined.store(false, .release);
+    cluster().free_mib[1].store(40, .release);
+    defer cluster().free_mib[1].store(0, .release);
+    try std.testing.expectEqual(480, try hostShare(dir, &cfg, 800));
+    hooks.rank_bytes = &T.bill;
+    try std.testing.expectEqual(311, try hostShare(dir, &cfg, 800));
+    try std.testing.expectEqual(311, try preflight.residentModelDiskBytes(a, io, dir, &cfg));
+    cluster().peer_slot = .{ .link = undefined, .mode = .tensor, .model = dir, .split = null, .planned = true };
+    defer cluster().peer_slot = null;
+    try std.testing.expectEqual(311, try hostShare(dir, &cfg, 800));
+    try std.testing.expectEqual(800, try hostShare("/m/Other", &cfg, 800));
+    cfg.dist_shard = .{ .rank = 1, .size = 2 };
+    const mem = @import("../../../sdk/util/system.zig").memoryOverrides();
+    const saved = mem.*;
+    defer mem.* = saved;
+    mem.load_available = preflight.loadRequirementBytes(312);
+    try workerTensorPreflight(io, dir, &cfg);
+    try std.testing.expectEqual(312, cfg.resident_bill);
+    mem.load_available = preflight.loadRequirementBytes(312) - 1;
+    try std.testing.expectError(error.InsufficientMemory, workerTensorPreflight(io, dir, &cfg));
+    hooks.rank_bytes = null;
+    try workerTensorPreflight(io, dir, &cfg);
+    hooks.rank_bytes = &T.refuse;
+    try std.testing.expectError(error.ResidentBytesRefused, workerTensorPreflight(io, dir, &cfg));
+    cfg.dist_shard = null;
+    try std.testing.expectError(error.ResidentBytesRefused, preflight.residentModelDiskBytes(a, io, dir, &cfg));
+}
+
 test "after the stop message rank 0 sends the worker nothing more" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest; // a cluster exists only on macOS
     // A read-only bell fails to ring, so no message reaches the (absent) RDMA link.
@@ -4795,7 +4897,7 @@ test "dist N-rank: groupFits, hostShare, and /props scale across 2, 4, 8 pipelin
         const wmem: u32 = @intCast(@min(@max(mine, 1024), std.math.maxInt(u32)));
         for (1..4) |r| cluster().free_mib[r].store(wmem, .release);
         defer for (1..4) |r| cluster().free_mib[r].store(0, .release);
-        const s4 = hostShare(mdir, &q, 4800);
+        const s4 = (try hostShare(mdir, &q, 4800)).?;
         try std.testing.expect(s4 > 0 and s4 < 2400);
         // Zeroing rank 3 alone while ranks 1 and 2 remain populated falls back to billing whole.
         cluster().free_mib[3].store(0, .release);

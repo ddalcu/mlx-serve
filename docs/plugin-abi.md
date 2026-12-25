@@ -1108,6 +1108,7 @@ For batched text decode under `--dist tensor`, supply `ModelTable.dist`, return 
 | `serve` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | This machine's part of a pipeline forward. |
 | `supports_tensor` | `?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool` | `null` | Whether this parsed model can be tensor-sharded across `hosts` ranks (every sharded dim divides evenly). Null = pipeline-only plugin. Read through `supportsTensor`. |
 | `supports_pipeline` | `?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool` | `null` | Whether this parsed model supports pipeline parallelism across `hosts` ranks. Null or absent on older structs = true (legacy pipeline plugins). Read through `supportsPipeline`. |
+| `rank_bytes` | `?*const fn (p: *const Parsed, model_dir: Str, rank: u32, size: u32, out: *u64) callconv(.c) Verdict` | `null` | Weight bytes tensor rank `rank` of `size` holds after its load, without KV and transients, read from the pack at `model_dir`. Null = the host bills its share of the whole pack. Read through `rankBytes`. |
 
 ### `LayerWeight` (enum(u8))
 
