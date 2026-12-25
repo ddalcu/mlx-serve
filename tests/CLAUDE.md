@@ -203,7 +203,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `qwen38_flash_next_imatrix_collect.py`, `qwen38_flash_next_iq_allocate.py`, `qwen38_flash_next_score.py` Flash Next iQ
 
 **Reference oracles** (write fixtures for env-gated Zig parity tests; each header names its test)
-- `dump_*_fixtures.py` / `dump_*_fixture.py`, one per port: acestep, csf32, d1 (+ set), dflash, dflash2, dsv41 (+ token map, vision),
+- `dump_*_fixtures.py` / `dump_*_fixture.py`, one per port: acestep, csf32, d1 (+ set), dflash, dflash2, dspine2, dsv41 (+ token map, vision),
   embeddinggemma (+ 2, 2 media), flint, flito, glm5_next (+ vision), h3_vsa, hunyuan3d (+ paint), idol, inkling2_dflash2, kokoro, krea,
   laguna, latent_rgb_factors, lfm2_vision, lilicorr, ltx (audio, audio encoder, diffvae, upsampler, vae
   encoder), mageflow (dit, e2e, edit e2e, te, te edit, vae, vae encoder, vit), ming_image, minicpmv4_7_vision, minimax_h3

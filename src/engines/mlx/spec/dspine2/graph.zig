@@ -31,6 +31,7 @@ const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
 const Pack = weights_mod.Pack;
 const model_mod = @import("../../../../sdk/config/model.zig");
+const env = @import("../../../../env.zig");
 
 const H: c_int = 2048;
 const NH: c_int = 16;
@@ -1336,27 +1337,61 @@ fn blkF32(x: A) !A {
     return y;
 }
 
+/// Absolute path of a fixture path: `path` as given when absolute, else
+/// joined onto the process cwd (the repo root under `zig build test`).
+fn fixtureAbsPath(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return alloc.dupe(u8, path);
+    const cwd = try std.process.currentPathAlloc(io, alloc);
+    defer alloc.free(cwd);
+    return std.fs.path.join(alloc, &.{ cwd, path });
+}
+
+/// The golden case dir: `DSPINE2_CASE` when set, else the repo-relative
+/// `src/fixtures/dspine2` that `tests/dump_dspine2_fixtures.py` writes.
+fn fixtureCaseDir(alloc: std.mem.Allocator, io: std.Io) ![]u8 {
+    const path = if (env.get(.DSPINE2_CASE)) |d| std.mem.span(d) else "src/fixtures/dspine2";
+    return fixtureAbsPath(alloc, io, path);
+}
+
+/// The DSpine2 checkpoint (`DSPINE2_CHECKPOINT`, else the first Hugging Face
+/// cache snapshot of `tencent/Qwen4-35B-A3B-DSpine2-b8`); null when unset and
+/// nothing is cached (the test skips).
+fn fixtureCheckpointDir(alloc: std.mem.Allocator, io: std.Io) !?[]u8 {
+    if (env.get(.DSPINE2_CHECKPOINT)) |d| return try fixtureAbsPath(alloc, io, std.mem.span(d));
+    const home = std.c.getenv("HOME") orelse return null;
+    const snaps = try std.fmt.allocPrint(alloc, "{s}/.cache/huggingface/hub/models--tencent--Qwen4-35B-A3B-DSpine2-b8/snapshots", .{std.mem.span(home)});
+    defer alloc.free(snaps);
+    var dir = std.Io.Dir.openDirAbsolute(io, snaps, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        const cand = try std.fs.path.join(alloc, &.{ snaps, e.name });
+        const cfg = try std.fs.path.join(alloc, &.{ cand, "config.json" });
+        defer alloc.free(cfg);
+        if (std.Io.Dir.openFileAbsolute(io, cfg, .{})) |f| {
+            f.close(io);
+            return cand;
+        } else |_| {}
+        alloc.free(cand);
+    }
+    return null;
+}
+
 test "dspine2 graph: draft matches the dspine2-mlx reference case" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const case_dir = blk: {
-        if (std.c.getenv("DSPINE2_CASE")) |d| break :blk std.mem.span(d);
-        break :blk "/private/var/folders/dz/nm8fcym10f19kp7lh6xl9y2h0000gn/T/opencode/dspine2-num/case";
-    };
-    { // skip when the case was not generated
-        var buf: [512]u8 = undefined;
-        const path = std.fmt.bufPrint(&buf, "{s}/inputs.safetensors", .{case_dir}) catch return error.SkipZigTest;
+    const case_dir = try fixtureCaseDir(alloc, io);
+    defer alloc.free(case_dir);
+    { // skip when the fixture was not generated
+        const path = try std.fs.path.join(alloc, &.{ case_dir, "inputs.safetensors" });
+        defer alloc.free(path);
         const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return error.SkipZigTest;
         f.close(io);
     }
-    const ckpt_dir = blk: {
-        if (std.c.getenv("DSPINE2_CHECKPOINT")) |d| break :blk std.mem.span(d);
-        var dir_buf: [512]u8 = undefined;
-        const home = std.c.getenv("HOME") orelse return error.SkipZigTest;
-        break :blk std.fmt.bufPrint(&dir_buf, "{s}/.cache/huggingface/hub/models--tencent--Qwen4-35B-A3B-DSpine2-b8/snapshots/52c91fbb36fb9e9e6de6300869b931fd9b18c97e", .{std.mem.span(home)}) catch return error.SkipZigTest;
-    };
+    const ckpt_dir = try fixtureCheckpointDir(alloc, io) orelse return error.SkipZigTest;
+    defer alloc.free(ckpt_dir);
 
     const s = mlx.gpuStream();
     var p = try weights_mod.load(io, alloc, s, ckpt_dir);
@@ -1496,22 +1531,16 @@ test "dspine2 graph: rank-4 per-slot QSA tables match rank-3 shared tables (c=2 
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
-    const case_dir = blk: {
-        if (std.c.getenv("DSPINE2_CASE")) |d| break :blk std.mem.span(d);
-        break :blk "/private/var/folders/dz/nm8fcym10f19kp7lh6xl9y2h0000gn/T/opencode/dspine2-num/case";
-    };
-    {
-        var buf: [512]u8 = undefined;
-        const path = std.fmt.bufPrint(&buf, "{s}/inputs.safetensors", .{case_dir}) catch return error.SkipZigTest;
+    const case_dir = try fixtureCaseDir(alloc, io);
+    defer alloc.free(case_dir);
+    { // skip when the fixture was not generated
+        const path = try std.fs.path.join(alloc, &.{ case_dir, "inputs.safetensors" });
+        defer alloc.free(path);
         const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return error.SkipZigTest;
         f.close(io);
     }
-    const ckpt_dir = blk: {
-        if (std.c.getenv("DSPINE2_CHECKPOINT")) |d| break :blk std.mem.span(d);
-        var dir_buf: [512]u8 = undefined;
-        const home = std.c.getenv("HOME") orelse return error.SkipZigTest;
-        break :blk std.fmt.bufPrint(&dir_buf, "{s}/.cache/huggingface/hub/models--tencent--Qwen4-35B-A3B-DSpine2-b8/snapshots/52c91fbb36fb9e9e6de6300869b931fd9b18c97e", .{std.mem.span(home)}) catch return error.SkipZigTest;
-    };
+    const ckpt_dir = try fixtureCheckpointDir(alloc, io) orelse return error.SkipZigTest;
+    defer alloc.free(ckpt_dir);
 
     const s = mlx.gpuStream();
     var p = try weights_mod.load(io, alloc, s, ckpt_dir);
