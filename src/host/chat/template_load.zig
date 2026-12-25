@@ -83,6 +83,8 @@ fn dirModelType(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8)
 
 /// Mistral Tekken v15 chat prompt template for raw consolidated checkpoints (`params.json` + `tekken.json`,
 /// no `tokenizer_config.json` / `chat_template.jinja`).
+/// mistral-common allows a late system turn only after a user or system one; elsewhere the note is a user turn, so it
+/// keeps its place and the prompt before it stays reusable.
 pub const MISTRAL_V15_CHAT_TEMPLATE =
     "{{ bos_token }}" ++
     "{%- if messages and messages[0]['role'] == 'system' -%}" ++
@@ -103,8 +105,9 @@ pub const MISTRAL_V15_CHAT_TEMPLATE =
     "[MODEL_SETTINGS]{\"reasoning_effort\": \"{{ reasoning_effort }}\"}[/MODEL_SETTINGS]" ++
     "{%- endif -%}" ++
     "{%- for message in loop_messages -%}" ++
-    "{%- if message['role'] == 'user' -%}" ++
-    "[INST]" ++
+    "{%- if message['role'] in ['user', 'system'] -%}" ++
+    "{%- set system_turn = message['role'] == 'system' and (loop.first or loop.previtem['role'] in ['user', 'system']) -%}" ++
+    "{{ '[SYSTEM_PROMPT]' if system_turn else '[INST]' }}" ++
     "{%- if message['content'] is string -%}{{ message['content'] }}" ++
     "{%- elif message['content'] is not none -%}" ++
     "{%- for part in message['content'] -%}" ++
@@ -113,7 +116,7 @@ pub const MISTRAL_V15_CHAT_TEMPLATE =
     "{%- endif -%}" ++
     "{%- endfor -%}" ++
     "{%- endif -%}" ++
-    "[/INST]" ++
+    "{{ '[/SYSTEM_PROMPT]' if system_turn else '[/INST]' }}" ++
     "{%- elif message['role'] == 'assistant' -%}" ++
     "{%- if message.get('reasoning_content') -%}[THINK]{{ message['reasoning_content'] }}[/THINK]{%- endif -%}" ++
     "{%- if message.get('content') -%}{{ message['content'] }}{%- endif -%}" ++
@@ -765,6 +768,33 @@ test "loadChatConfig: raw Mistral 5 params.json without tokenizer_config.json us
     const no_think = try renderChatTemplate(allocator, &.{.{ .role = "user", .content = "Hi" }}, &cc, null, null, false, null, false);
     defer allocator.free(no_think);
     try testing.expectEqualStrings("<s>[INST]Hi[/INST]", no_think);
+}
+
+test "MISTRAL_V15_CHAT_TEMPLATE: a late system note stays where it was sent and never rewrites the prompt before it" {
+    const allocator = testing.allocator;
+    const cc = ChatConfig{ .chat_template = MISTRAL_V15_CHAT_TEMPLATE, .bos_token = "<s>", .eos_token = "</s>", .add_bos_token = false, .allocator = allocator, .renders_tool_turn = true };
+    const calls = [_]ToolCall{.{ .id = "abc123456", .name = "read", .arguments = "{}" }};
+    const msgs = [_]Message{
+        .{ .role = "system", .content = "Be concise." },
+        .{ .role = "user", .content = "Go" },
+        .{ .role = "system", .content = "note 1" },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "ok", .tool_call_id = "abc123456" },
+        .{ .role = "system", .content = "note 2" },
+        .{ .role = "system", .content = "note 3" },
+        .{ .role = "assistant", .content = "Done" },
+        .{ .role = "system", .content = "note 4" },
+        .{ .role = "user", .content = "Next" },
+    };
+    const want = "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][INST]Go[/INST][SYSTEM_PROMPT]note 1[/SYSTEM_PROMPT]" ++
+        "[TOOL_CALLS]read[ARGS]{}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS][INST]note 2[/INST]" ++
+        "[SYSTEM_PROMPT]note 3[/SYSTEM_PROMPT]Done</s>[INST]note 4[/INST][INST]Next[/INST]";
+    for ([_]usize{ 2, 3, 5, 6, 7, 8, 9, 10 }) |n| {
+        const rendered = try renderChatTemplate(allocator, msgs[0..n], &cc, null, null, false, null, false);
+        defer allocator.free(rendered);
+        try testing.expectEqualStrings(want[0..rendered.len], rendered);
+        if (n == msgs.len) try testing.expectEqual(want.len, rendered.len);
+    }
 }
 
 test "MISTRAL_V15_CHAT_TEMPLATE: renders image placeholders cleanly and sanitizes literal [IMG] in user text" {
