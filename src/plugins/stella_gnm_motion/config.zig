@@ -333,6 +333,7 @@ test "stella config: a pack's numbers, and a geometry this plugin does not serve
         .{ "\"subframes\":2", "\"subframes\":4" },
         .{ "\"dilations\":[4,8]", "\"dilations\":[4]" },
         .{ "\"attn_window\":192", "\"attn_window\":0" },
+        .{ "\"affect_dim\":6", "\"affect_dim\":8" },
         .{ "\"temp_head\":0.7", "\"temp_head\":-1" },
         .{ "\"eye_fc\":2.5", "\"eye_fc\":0" },
     }) |edit| {

@@ -324,6 +324,13 @@ pub const ModuleMatch = struct {
     cut: usize = 0,
 };
 
+/// The start `ids` shares with another prompt; nothing where the other holds all of it, which its own boundary serves.
+pub fn sharedStart(other: []const u32, ids: []const u32) usize {
+    // The other prompt needs a token past the start to run.
+    const n = @min(token_scan.commonPrefixLen(u32, other, ids), other.len -| 1);
+    return if (n + 1 >= ids.len) 0 else n;
+}
+
 /// What restoring through a cut costs, in prompt tokens: the plugin rebuilds what the cut dropped (DeepSeek-V4.1
 /// replays a window through every layer), so a whole entry within this many tokens of the cut is the better restore.
 pub const MODULE_CUT_COST: usize = 512;
@@ -350,6 +357,8 @@ pub const ModulePayload = struct {
     boundary_seq: u64 = 0,
     /// The request that read this prompt is still answering (`holdModuleBoundary`).
     answering: bool = false,
+    /// The start of several prompts (`holdSharedStart`), no rung of the ones that extend it.
+    shared: bool = false,
 };
 
 const ModuleRequest = struct { binding: ModuleBinding, media_rows: ?Array, cuts: bool = true };
@@ -865,6 +874,8 @@ pub const HotPrefixCache = struct {
     /// evicts itself.
     arc_cold_floor: ?u64 = 0,
     max_entries: u32,
+    /// The plugin refused to go on from a cut in a prompt (`prefill.readSharedStart`).
+    whole_prompts: bool = false,
     /// An entry untouched this long is evicted before the workload-fair rule applies.
     stale_after_ms: i64 = 30 * 60 * 1000,
     /// The module commit that is making room: its tip is not resident yet, but the entries it extends are its
@@ -1657,6 +1668,18 @@ pub const HotPrefixCache = struct {
         return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = false }, prompt_ids, has_tools, media, quant_config);
     }
 
+    /// The longest start the text prompt `ids` shares with an entry, whether or not anything restores there.
+    pub fn sharedModuleStart(self: *const HotPrefixCache, binding: ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
+        var best: usize = 0;
+        for (self.entries.items) |*e| {
+            const m = e.module orelse continue;
+            if (e.checked_out_by != null or e.has_tools != has_tools or e.media.len > 0) continue;
+            if (!std.meta.eql(e.quant_config, quant_config) or !ModuleBinding.same(m.binding, binding)) continue;
+            best = @max(best, sharedStart(e.tokens, ids));
+        }
+        return best;
+    }
+
     fn moduleMatch(self: *HotPrefixCache, request: ModuleRequest, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?ModuleMatch {
         const binding = request.binding;
         const media_rows = request.media_rows;
@@ -2219,7 +2242,7 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*e, i| {
             if (e.last_used != used) continue;
             const m = e.module orelse return null;
-            if (m.n != n or !ModuleBinding.same(m.binding, binding) or self.moduleExportOwed(m) or m.answering) return null;
+            if (m.n != n or !ModuleBinding.same(m.binding, binding) or self.moduleExportOwed(m) or m.answering or m.shared) return null;
             return i;
         }
         return null;
@@ -2944,11 +2967,15 @@ pub const HotPrefixCache = struct {
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
         const boundary_key = boundary_mod.id(variantKey(prefix_key, binding.variant), ids, eff_media, has_tools, quant_config);
         var reused = false;
+        var is_start = false;
         var resident_shared: usize = 0;
         for (self.entries.items) |*e| {
-            if (e.cache_key != cache_key) continue;
             const m = e.module orelse continue;
-            if (moduleRungOf(e, binding, ids, eff_media, has_tools, quant_config)) reused = true;
+            const rung = moduleRungOf(e, binding, ids, eff_media, has_tools, quant_config);
+            // The same checkpoint, saved again by a prompt that ends where several start, whatever workload it is of.
+            is_start = is_start or (rung and m.shared and m.n == ids.len);
+            if (e.cache_key != cache_key) continue;
+            reused = reused or rung;
             if (m.prefix_key != variantKey(prefix_key, binding.variant) or !ModuleBinding.same(m.binding, binding)) continue;
             if (e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config) or e.media.len != eff_media.len) continue;
             resident_shared = @max(resident_shared, std.mem.indexOfDiff(u32, e.tokens, ids) orelse @min(e.tokens.len, ids.len));
@@ -2998,7 +3025,7 @@ pub const HotPrefixCache = struct {
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
             .snapshot = .{ .entries = &.{}, .step = 0, .allocator = self.allocator, .config = quant_config },
-            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .mirror_id = mirror_id, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0 },
+            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .mirror_id = mirror_id, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0, .shared = is_start },
             .kv_bytes = aux_bytes,
         });
         retained = true;
@@ -3070,7 +3097,7 @@ pub const HotPrefixCache = struct {
     /// failed restore, the stale or idle passes) turns its rungs back into ordinary entries.
     fn isModuleRung(self: *const HotPrefixCache, i: usize) bool {
         const e = &self.entries.items[i];
-        if (e.module == null) return false;
+        if (e.module == null or isSharedStart(e)) return false;
         if (self.incoming_tip) |t| {
             if (t.ids.len > e.tokens.len and moduleRungOf(e, t.binding, t.ids, t.media, t.has_tools, t.quant_config)) return true;
         }
@@ -3139,7 +3166,7 @@ pub const HotPrefixCache = struct {
             var n: usize = 0;
             for (self.entries.items, 0..) |*e, j| {
                 const m = e.module orelse continue;
-                if (m.tail_from > 0 or e.checked_out_by != null or self.heldByOtherSession(e, session)) continue;
+                if (m.tail_from > 0 or m.shared or e.checked_out_by != null or self.heldByOtherSession(e, session)) continue;
                 if (!moduleRungOf(e, binding, ids, media, has_tools, quant_config)) continue;
                 if (n == lens.len) break;
                 lens[n] = e.tokens.len;
@@ -5081,6 +5108,17 @@ pub const HotPrefixCache = struct {
         }) catch {};
     }
 
+    /// Entry `id` starts several prompts: it leaves a full cache only as the one used longest ago.
+    pub fn holdSharedStart(self: *HotPrefixCache, id: u64) void {
+        for (self.entries.items) |*e| if (e.id == id) if (e.module) |*m| {
+            m.shared = true;
+        };
+    }
+
+    fn isSharedStart(e: *const Entry) bool {
+        return if (e.module) |m| m.shared else false;
+    }
+
     /// Drops a committed boundary on both tiers: a suspect state must not come back. The entry may have left RAM since,
     /// with its record written or its export still held for the writer, or have been read back under a new id.
     pub fn dropModuleBoundary(self: *HotPrefixCache, b: ModuleBoundary, reason: []const u8) void {
@@ -5465,12 +5503,12 @@ pub const HotPrefixCache = struct {
                 best_used = e.last_used;
                 best = i;
             }
-            if (!use_arc or self.evictionOwesDisk(e)) continue;
+            if (!use_arc or self.evictionOwesDisk(e) or isSharedStart(e)) continue;
             const candidate = &arc_best[@backingInt(e.arc_list)];
             if (candidate.* == null or e.last_used < self.entries.items[candidate.*.?].last_used) candidate.* = i;
         }
         const lru = best orelse return null;
-        if (!use_arc or self.evictionOwesDisk(&self.entries.items[lru])) return lru;
+        if (!use_arc or self.evictionOwesDisk(&self.entries.items[lru]) or isSharedStart(&self.entries.items[lru])) return lru;
         const recent = listed[@backingInt(ArcList.recent)];
         const cold_floor = if (self.arc_cold_floor) |floor|
             @min(@max(floor, listed[@backingInt(ArcList.frequent)]), self.arcCapacity())
@@ -13933,7 +13971,7 @@ test "HotPrefixCache module: a prompt whose request still answers is not taken o
     defer cache.deinit();
     var snap: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10, .capacity = 8 };
     var others: [4]ModuleFake.Snap = undefined;
-    for (&others, [_][]const u32{ &.{ 20, 21 }, &.{ 30, 31 }, &.{ 40, 41 }, &.{ 50, 51 } }) |*o, ids| o.* = .{ .owner = &fake, .ids = ids, .key = ids[0] + ids[1] };
+    for (&others, [_][]const u32{ &.{ 20, 21 }, &.{ 30, 31 }, &.{ 40, 41 }, &.{ 50, 51 } }) |*o, ids| o.* = .{ .owner = &fake, .ids = ids, .key = ids[0] + ids[1], .capacity = 8 };
     const b: ModuleBoundary = .{ .entry_id = (try snap.put(&cache, binding, &.{})).ok.entry_id };
     for ([_]bool{ false, true }) |answering| {
         cache.holdModuleBoundary(b, answering);
@@ -13949,6 +13987,17 @@ test "HotPrefixCache module: a prompt whose request still answers is not taken o
     try testing.expectEqual([2]usize{ 0, 1 }, [2]usize{ snap.frees, others[1].frees });
     _ = try others[3].put(&cache, binding, &.{});
     try testing.expectEqual([2]usize{ 1, 0 }, [2]usize{ snap.frees, others[2].frees });
+    // Nor is the start of several prompts taken over by the one that restores it.
+    const id = cache.entries.items[cache.entries.items.len - 1].id;
+    try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, id, 0));
+    try testing.expect(cache.restoredModuleCapacity(binding, 2) != null);
+    cache.holdSharedStart(id);
+    try testing.expect(cache.restoredModuleCapacity(binding, 2) == null);
+    // Nor after a prompt of another workload that ends there saved it again.
+    var again: ModuleFake.Snap = .{ .owner = &fake, .ids = others[3].ids, .key = others[3].key, .capacity = 8 };
+    const b2 = (try cache.commitModule(binding, &again, again.ids, again.key, &.{}, false, kv_quant.KVQuantConfig.dense, 7, 0)).ok;
+    try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, b2.entry_id, 0));
+    try testing.expect(cache.restoredModuleCapacity(binding, 2) == null);
 }
 
 test "HotPrefixCache module: a decode-end entry evicts another entry before a prompt that still answers" {
@@ -15987,6 +16036,7 @@ test "failed and cancelled requests keep the restored module entry and its expor
         slot.model = &model;
         slot.prefix_cache = &hc;
         slot.module_boundary = null;
+        slot.module_start = null;
         slot.error_code = if (cancelled) null else "test_failed_request";
         slot.cancelled = std.atomic.Value(bool).init(cancelled);
         slot.legacy_gen = null;

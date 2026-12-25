@@ -348,7 +348,9 @@ pub fn DecoderAttention(comptime opts: Options) type {
                 dense[i] = kv.dense(views[i]);
                 packed_reads[i] = views[i].packed_reads;
             }
-            const attn = if (batched.batchedAttnPerSlot(dense[0..got]))
+            // A spoken frame must retain the solo reduction order even for
+            // short prompts. Padding to a neighbour's length can change its codes.
+            const attn = if (w.q.independent_rows or batched.batchedAttnPerSlot(dense[0..got]))
                 try slot_reads.perSlot(g, q_rope, dense[0..got], packed_reads[0..got], s, geo.scale)
             else
                 try slot_reads.stacked(g, q_rope, dense[0..got], s, geo.scale);

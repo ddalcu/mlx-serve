@@ -69,8 +69,19 @@ enum CustomMediaModels {
         case "dense": return .mingTTS8bit
         case "kokoro": return .kokoro82M
         case "gradium_phonon_tts": return .phonon31M
+        case "supertonic": return .supertonic
         default: return nil
         }
+    }
+
+    // speech 只表示能合成语音，参考音频仅交给已知支持克隆的模型族。
+    private static func audioFamily(for info: ModelInfo) -> AudioModelPreset? {
+        if let modality = info.modality, modality != "speech" { return nil }
+        if let known = audioFamily(arch: info.architecture) { return known }
+        guard info.modality == "speech" else { return nil }
+        let gb = info.bytesOnDisk.map { max(0.1, Double($0) / 1_000_000_000.0) } ?? 2.0
+        let ram = info.bytesOnDisk.map { max(1, Int(ceil(Double($0) / 1_000_000_000.0)) + 1) } ?? 4
+        return .customSpeech(id: info.name, approxDownloadGB: gb, approxRAMGB: ram)
     }
 
     private static func musicFamily(arch: String) -> MusicModelPreset? {
@@ -126,7 +137,7 @@ enum CustomMediaModels {
     }
 
     static func audioPreset(for id: String, from models: [ModelInfo]) -> AudioModelPreset? {
-        entry(for: id, in: models).flatMap { audioFamily(arch: $0.architecture) }?.asCustom(id: id)
+        entry(for: id, in: models).flatMap { audioFamily(for: $0) }?.asCustom(id: id)
     }
 
     static func musicPreset(for id: String, from models: [ModelInfo]) -> MusicModelPreset? {

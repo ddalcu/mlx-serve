@@ -103,6 +103,11 @@ final class ChatEmptyStateTests: XCTestCase {
                 return XCTFail("\(item.id) is not a Create page — the sidebar rows only link to generators")
             }
         }
+        XCTAssertEqual(ChatEmptyState.sidebarCreateItems(include3D: false).map(\.id),
+                       ChatEmptyState.sidebarCreateItems.map(\.id))
+        XCTAssertEqual(ChatEmptyState.sidebarCreateItems(include3D: true).map(\.id),
+                       ChatEmptyState.mediaItems.map(\.id),
+                       "opting into 3D includes all four generators in catalogue order")
     }
 
     /// Window ids are string literals on both sides; a renamed scene id would

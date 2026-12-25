@@ -178,14 +178,14 @@ fn commitCancelledModule(sch: *Scheduler, slot: *Slot, xfm: *transformer_mod.Tra
 
 /// A module slot's captured prompt boundary, committed: what the snapshot describes, without anything generated after
 /// it. Null when the slot holds none; a zero entry when the cache declined it.
-fn commitModuleBoundary(slot: *Slot, id: u32, binding: prefix_cache_mod.ModuleBinding, hc: *prefix_cache_mod.HotPrefixCache) ?prefix_cache_mod.ModuleBoundary {
+pub fn commitModuleBoundary(slot: *Slot, prompt: []const u32, id: u32, binding: prefix_cache_mod.ModuleBinding, hc: *prefix_cache_mod.HotPrefixCache) ?prefix_cache_mod.ModuleBoundary {
     const xfm = binding.xfm;
     const snap = plugin_driver.auxSnapshot(xfm, id) orelse return null;
     var info: plugin_abi.AuxSnapshotInfo = .{};
     if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or
-        (binding.peer != null and xfm.plugin.?.host_prefix == null and info.n != slot.full_prompt.len - 1) or
-        info.n == 0 or info.n != info.ids.len or info.n > slot.full_prompt.len or
-        !std.mem.eql(u32, info.ids.slice(), slot.full_prompt[0..@intCast(info.n)]) or mlx.errorPending())
+        (binding.peer != null and xfm.plugin.?.host_prefix == null and info.n != prompt.len - 1) or
+        info.n == 0 or info.n != info.ids.len or info.n > prompt.len or
+        !std.mem.eql(u32, info.ids.slice(), prompt[0..@intCast(info.n)]) or mlx.errorPending())
     {
         plugin_driver.auxFree(xfm, snap);
         return null;
@@ -212,7 +212,7 @@ pub fn commitPromptBoundary(sch: *Scheduler, slot: *Slot) void {
     if (binding.xfm.plugin.?.host_prefix != null) if (@import("scheduler.zig").prefill_admission_fits) |fits| if (slot.model.config) |cfg| {
         if (!fits(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, 0, 0, false, slot.enable_mtp)) return;
     };
-    slot.module_boundary = commitModuleBoundary(slot, gen.ctx.plugin_slot, binding, hc);
+    slot.module_boundary = commitModuleBoundary(slot, slot.full_prompt, gen.ctx.plugin_slot, binding, hc);
     if (slot.module_boundary) |b| {
         hc.holdModuleBoundary(b, true);
         publishHotCacheResidency(sch);
@@ -230,10 +230,10 @@ pub fn commitSlotEligible(slot: *const Slot) bool {
 }
 
 /// What an ended slot leaves in the cache: its commit when `commit`. An all-pad answer says the prompt's state is
-/// bad, so the boundary committed when the prompt was read goes again, whether the slot commits, was not picked to or
-/// failed.
+/// bad, so what was committed while the prompt was read goes again, whether the slot commits, was not picked to or failed.
 pub fn settleSlotCache(sch: *Scheduler, slot: *Slot, commit: bool) void {
-    if (slot.module_boundary) |b| if (slot.legacy_gen) |*g| {
+    if (slot.legacy_gen) |*g| for ([_]?prefix_cache_mod.ModuleBoundary{ slot.module_start, slot.module_boundary }) |saved| {
+        const b = saved orelse continue;
         if (commitDeclinesPadOnly(g.generated_ids.items.len, slot.was_pad_only))
             slot.prefix_cache.?.dropModuleBoundary(b, "its answer was all padding")
         else
@@ -262,7 +262,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         if (binding.peer != null and !slot.tensorPrefixEligible()) return;
         const gen = if (slot.legacy_gen) |*g| g else return;
         if (commitDeclinesPadOnly(gen.generated_ids.items.len, slot.was_pad_only)) return;
-        const boundary = slot.module_boundary orelse commitModuleBoundary(slot, gen.ctx.plugin_slot, binding, hc) orelse return;
+        const boundary = slot.module_boundary orelse commitModuleBoundary(slot, slot.full_prompt, gen.ctx.plugin_slot, binding, hc) orelse return;
         if (binding.peer == null) commitModuleDecodeEnd(sch, slot, gen, binding, hc, boundary.seq);
         publishHotCacheResidency(sch);
         return;
@@ -523,7 +523,7 @@ test "decode-end checkpoint: taken only where the live state is the committed pr
 }
 
 /// A scheduler with what a commit publishes to, and no cache of its own.
-fn cacheScheduler(a: std.mem.Allocator) Scheduler {
+pub fn cacheScheduler(a: std.mem.Allocator) Scheduler {
     var sch: Scheduler = undefined;
     sch.allocator = a;
     sch.io = testing.io;
@@ -762,6 +762,7 @@ test "commitPromptBoundary: a prompt is in the cache before its answer, and leav
         slot.model = &lm;
         slot.prefix_cache = &hc;
         slot.module_boundary = null;
+        slot.module_start = null;
         slot.error_code = null;
         slot.cancelled = .init(false);
         slot.was_pad_only = true;
@@ -1003,6 +1004,7 @@ test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and
             slot.model = &lm;
             slot.prefix_cache = &hc;
             slot.module_boundary = null;
+            slot.module_start = null;
             slot.error_code = null;
             slot.was_pad_only = false;
             slot.cache_variant = 0;
