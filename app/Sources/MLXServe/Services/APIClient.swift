@@ -211,7 +211,17 @@ class APIClient {
                                   url: (p["url"] as? String).flatMap(URL.init(string:)),
                                   freeBytes: Int64(p["free_mib"] as? Int ?? 0) << 20)
         }
-        return (dataArr.map { parseModelInfo($0) }, json["lan_needs_key"] as? [String] ?? [], peers)
+        let rows = dataArr.map { parseModelInfo($0) }
+        let local = Set(rows.filter { $0.lanPeer == nil }.map(\.name))
+        let models = rows.compactMap { row -> ModelInfo? in
+            guard row.lanPeer == nil else { return row }
+            if row.name.hasSuffix("+glp"), local.contains(String(row.name.dropLast(4))) { return nil }
+            var model = row
+            let alias = row.name + "+glp"
+            if local.contains(alias) { model.glpID = alias }
+            return model
+        }
+        return (models, json["lan_needs_key"] as? [String] ?? [], peers)
     }
 
     // Internal (not private) so unit tests can exercise the capability/meta

@@ -9,7 +9,12 @@ class ServerManager: ObservableObject {
     /// Plan 05 Phase G — full registry snapshot, refreshed on the slow-poll
     /// loop. UI uses this for the "Loaded Models" section and the model
     /// picker. First entry mirrors `modelInfo` (server sorts default first).
-    @Published var allModels: [ModelInfo] = []
+    @Published var allModels: [ModelInfo] = [] {
+        didSet {
+            if let chatGLP, !allModels.contains(where: { $0.glpID == chatGLP.id }) { self.chatGLP = nil }
+        }
+    }
+    @Published var chatGLP: GLPVariant?
     /// Each model mid-load, by path, whichever client asked for it, while the server process is up.
     @Published private(set) var loadProgress: [String: LoadProgress] = [:]
     private var loadsInFlight = 0
@@ -36,7 +41,9 @@ class ServerManager: ObservableObject {
     /// PATH (the server cold-loads it, or waits out a load in flight). Never the
     /// bare alias while something is picked: a headless server has no default.
     func chatRequestModelId(selectedPath: String) -> String? {
-        lanChatModelId ?? (selectedPath.isEmpty ? residentChatModel?.name : selectedPath)
+        if let lanChatModelId { return lanChatModelId }
+        if let chatGLP, chatGLP.path == selectedPath { return chatGLP.id }
+        return selectedPath.isEmpty ? residentChatModel?.name : selectedPath
     }
     /// Metadata for the chat model (context length, vision, architecture):
     /// the LAN entry when one is selected and discovered, else the local
