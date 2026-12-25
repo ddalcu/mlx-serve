@@ -11,6 +11,7 @@ const io_util = @import("../../../sdk/util/io_util.zig");
 const system = @import("../../../sdk/util/system.zig");
 const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 const admissionFits = @import("../batching/verdict.zig").admissionFits;
+const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const status = @import("../../../host/status.zig");
 const testing = std.testing;
 
@@ -250,7 +251,11 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     const pool_cap = pool.forMediaJob(status.getTotalMemBytes());
     var prev_mem_limit: usize = 0;
     const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
-    if (gen_mem_limit) |lim| _ = mlx.mlx_set_memory_limit(&prev_mem_limit, lim);
+    if (gen_mem_limit) |est| {
+        _ = mlx.mlx_set_memory_limit(&prev_mem_limit, est);
+        var tmp: usize = 0;
+        _ = mlx.mlx_set_memory_limit(&tmp, @intCast(jobRoom(sch, req.model, est, prev_mem_limit).limit()));
+    }
     var active_before: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_before);
     if (req.pcm_slot != null) {
@@ -272,6 +277,7 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     var cached: usize = 0;
     if (reqs[0].decision) _ = mlx.mlx_get_cache_memory(&cached);
     if (shouldClearCache(reqs[0].decision, cached)) _ = mlx.mlx_clear_cache();
+    if (gen_mem_limit != null) sch.registry.noteMediaBytes(sch.io, reqs[0].model, active_before, system.memoryNow().active);
     for (reqs) |r| finishRequest(sch, r);
     // A media model's weights become resident at its first job, after its load's re-check.
     var active_after: usize = 0;
@@ -351,6 +357,47 @@ fn runGenJobs(reqs: []*GenRequest) void {
     }
 }
 
+/// What a CUDA media job's memory limit is made of. MLX counts the whole process against it, the estimate only this
+/// job's model.
+const JobRoom = struct {
+    est: u64,
+    /// What the server counts for the other models and the paused chats: 0 with one model, else it can be too much.
+    beside: u64,
+    active: u64,
+    /// The job model's part of `active`.
+    own: u64,
+    mlx_limit: u64,
+    device: u64,
+    /// What this process holds of the device and can still get.
+    reachable: u64,
+    /// What a load wants free above the estimate: a job's peak and its buffer pool pass the limit.
+    headroom: u64,
+
+    fn limit(r: JobRoom) u64 {
+        const held = @min(r.beside, r.active -| r.own);
+        // MLX sets its own limit from the device's size, and a failed CUDA allocation throws with the buffer pool full.
+        const cap = r.mlx_limit -| (r.device -| r.reachable) -| r.headroom;
+        return @max(r.est, @min(cap, r.est +| held));
+    }
+};
+
+/// Read when the job starts: on CUDA no chat, load or unload runs beside it.
+fn jobRoom(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, est: u64, mlx_limit: u64) JobRoom {
+    const now = system.memoryNow();
+    var reachable = currentGpuMemoryCeiling(null, now.active);
+    if (!mlx.cudaIntegrated()) reachable = @min(reachable, now.active +| now.pool +| mlx.freeDeviceMemory());
+    return .{
+        .est = est,
+        .beside = sch.registry.bytesBeside(sch.io, model) +| sch.resident_live_kv_bytes.load(.monotonic),
+        .active = now.active,
+        .own = model.bytes_live,
+        .mlx_limit = mlx_limit,
+        .device = mlx.maxRecommendedWorkingSet(),
+        .reachable = reachable,
+        .headroom = loadRequirementBytes(est) - est,
+    };
+}
+
 /// MLX memory limit for a media job, null = keep MLX's own. MLX only waits on
 /// in-flight work (whose graphs pin their inputs) once active memory passes this
 /// limit; CUDA's default is 95% of VRAM, so a diffusion step fills the card.
@@ -371,6 +418,76 @@ test "a media job on CUDA throttles MLX at its estimated peak; Metal keeps MLX's
     // No estimate (the forced aligner's pass) keeps MLX's limit: 0 would throttle every allocation.
     try testing.expectEqual(@as(?usize, null), genMemoryLimit(true, 0));
     try testing.expectEqual(@as(?usize, null), genMemoryLimit(false, 4 << 30));
+}
+
+test "a media job's memory limit is its estimate plus what the others really hold, within reach" {
+    // In GB: a job estimated at 5 whose model holds 4, beside a model that holds 8, on a device of 100.
+    const two: JobRoom = .{ .est = 5, .beside = 8, .active = 12, .own = 4, .mlx_limit = 95, .device = 100, .reachable = 100, .headroom = 2 };
+    const Case = struct { want: u64, room: JobRoom };
+    const with = struct {
+        fn f(comptime field: []const u8, v: u64) JobRoom {
+            var r = two;
+            @field(r, field) = v;
+            return r;
+        }
+    }.f;
+    for ([_]Case{
+        .{ .want = 13, .room = two },
+        .{ .want = 5, .room = with("beside", 0) }, // alone: the estimate, whatever else is active
+        .{ .want = 13, .room = with("beside", 8 + 6) }, // an idle image model's bill holds request scratch
+        .{ .want = 13, .room = with("beside", 8 + 2) }, // a checked-out prefix is in the cache's bill and the chat's
+        .{ .want = 13, .room = with("beside", 8 + 3) }, // a cancelled chat's KV is still in the gauge
+        .{ .want = 8, .room = with("active", 4 + 3) }, // the other model has read 3 of its 8 so far
+        .{ .want = 8, .room = with("mlx_limit", 10) },
+        .{ .want = 5, .room = with("mlx_limit", 3) }, // an estimate above MLX's limit stays, as with one model
+        .{ .want = 9, .room = with("reachable", 16) }, // other processes hold 84
+        .{ .want = 5, .room = with("reachable", 0) },
+        // In MB, FLUX.2 klein and a small embedding model on 16 GiB: at 14811 the process outgrew the card.
+        .{ .want = 13619, .room = .{ .est = 13619, .beside = 1192, .active = 14661, .own = 13469, .mlx_limit = 16320, .device = 17179, .reachable = 16550, .headroom = 2776 } },
+    }) |c| try testing.expectEqual(c.want, c.room.limit());
+}
+
+test "a CUDA media job runs under a limit with room for the other loaded models, then MLX's own is back" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const gib = 1 << 30;
+    const registry = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 4, 100 * gib, null);
+    defer registry.deinit();
+    const job_model = try registry.registerStub("media", "media", 0);
+    const other = try registry.registerStub("chat", "chat", 0);
+    registry.mutex.lockUncancelable(testing.io);
+    registry.markReadyLocked(job_model, 1 * gib);
+    registry.markReadyLocked(other, 1 * gib);
+    registry.mutex.unlock(testing.io);
+    job_model.bytes_live = 1 * gib;
+    const saved = system.memoryOverrides().mlx;
+    defer system.memoryOverrides().mlx = saved;
+    system.memoryOverrides().mlx = .{ .active = 2 * gib, .pool = 0 };
+
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.registry = registry;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    sch.resident_live_kv_bytes = .init(0);
+    const Job = struct {
+        fn limitNow() usize {
+            var now: usize = 0;
+            var tmp: usize = 0;
+            _ = mlx.mlx_set_memory_limit(&now, 0);
+            _ = mlx.mlx_set_memory_limit(&tmp, now);
+            return now;
+        }
+        fn run(ctx: *anyopaque) void {
+            @as(*usize, @ptrCast(@alignCast(ctx))).* = limitNow();
+        }
+    };
+    const before = Job.limitNow();
+    var seen: usize = 0;
+    var req: GenRequest = .{ .ctx = &seen, .run = Job.run, .model = job_model, .peak_bytes = 2 * gib };
+    var reqs = [_]*GenRequest{&req};
+    runGenRequests(&sch, &reqs);
+    try testing.expectEqual(@as(usize, 3 * gib), seen);
+    try testing.expectEqual(before, Job.limitNow());
 }
 
 test "a media job always clears the allocator cache, a decision job only from 256 MiB" {
