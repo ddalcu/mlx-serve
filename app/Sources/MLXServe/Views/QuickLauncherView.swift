@@ -72,7 +72,7 @@ struct QuickLauncherView: View {
     }
 
     private func noticeRow(_ message: String) -> some View {
-        Label(message, systemImage: "exclamationmark.triangle.fill")
+        Label(L10n.text(message), systemImage: "exclamationmark.triangle.fill")
             .font(.app(.caption))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 20)
