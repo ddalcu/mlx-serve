@@ -28,8 +28,10 @@ class AppState: ObservableObject {
     @Published var selectedModelPath: String = "" {
         didSet {
             UserDefaults.standard.set(selectedModelPath, forKey: "selectedModelPath")
+            guard oldValue != selectedModelPath else { return }
+            server.chatGLP = nil
             // 模型库刷新只修正并保存选中项，不能触发热加载或重启。
-            guard !repairingSelection, oldValue != selectedModelPath, !selectedModelPath.isEmpty else { return }
+            guard !repairingSelection, !selectedModelPath.isEmpty else { return }
             // The drafter follows the model: the server reads its `drafter`
             // entry in model-settings.json at every load, hot switch included.
             switch Self.modelSwitchAction(forStatus: server.status, path: selectedModelPath) {
@@ -398,6 +400,11 @@ class AppState: ObservableObject {
         pendingChatOpenTick += 1
     }
 
+    var chatModelTag: String {
+        ChatModelSelection.tag(localPath: server.chatGLP?.tag ?? selectedModelPath,
+                               lanChatModelId: server.lanChatModelId)
+    }
+
     /// Apply a `ChatModelSelection` tag — what picking a model MEANS, in one
     /// place. The tray, the composer's pill and the ⌘L palette all call this:
     /// each had its own copy of "clear the LAN id, then set the path", which is
@@ -405,8 +412,15 @@ class AppState: ObservableObject {
     func applyChatModelPick(_ tag: String) {
         switch ChatModelSelection.action(for: tag) {
         case .selectLan(let id):
+            server.chatGLP = nil
             selectLanModel(id)
+        case .selectGLP(let path):
+            guard let variant = localModels.first(where: { $0.path == path })?.glpVariant(in: server.allModels) else { return }
+            server.lanChatModelId = nil
+            selectedModelPath = path
+            server.chatGLP = variant
         case .selectLocal(let path):
+            server.chatGLP = nil
             // Picking a local model always clears the LAN choice, or the chat
             // keeps being answered by the other Mac.
             server.lanChatModelId = nil

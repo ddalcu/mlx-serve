@@ -72,10 +72,12 @@ extension ModelSelectionReconcileTests {
         app.server = server
         app.selectedModelPath = "/m/gone"
         for (status, path) in [(ServerStatus.starting, "/m/a"), (.running, "/m/b")] {
+            server.chatGLP = GLPVariant(path: app.selectedModelPath, id: app.selectedModelPath + "+glp")
             server.status = status
             app.localModels = [LocalModel(id: path, name: path, path: path, sizeFormatted: "1 GB",
                                           modelType: "llama", source: .mlxServe, kind: .base)]
             app.repairModelSelection()
+            XCTAssertNil(server.chatGLP)
             XCTAssertEqual(app.selectedModelPath, path)
             XCTAssertEqual(defaults.string(forKey: "selectedModelPath"), path)
             XCTAssertTrue(server.starts.isEmpty)
