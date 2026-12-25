@@ -393,7 +393,7 @@ class HFSearchService: ObservableObject {
                         verified = Self.mediaStructureSatisfied(
                             markers: bundle.components[0].readyMarkers, files: entries)
                     }
-                    // 原生 Mistral 仓库可能只有 params.json，且没有架构标签。
+                    // Native Mistral repositories may have only params.json and no architecture tag.
                     var probedModelType: String? = nil
                     if model.config?.modelType == nil,
                        entries.contains(where: { $0.path == "params.json" }),
