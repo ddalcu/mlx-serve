@@ -18,6 +18,7 @@ const KV_ATTN_FUSED_MIN_TK = @import("kv_quant_attn.zig").KV_ATTN_FUSED_MIN_TK;
 const logKvAttnFusedEngaged = @import("kv_quant_attn.zig").logKvAttnFusedEngaged;
 const qkvAttnDecodeKernel = @import("kv_quant_attn.zig").qkvAttnDecodeKernel;
 const qkvAttnVerifyKernel = @import("kv_quant_attn.zig").qkvAttnVerifyKernel;
+const kv_quant = @import("kv_quant.zig");
 const DenseKVView = @import("kv_view.zig").DenseKVView;
 const sdpaForceFused = @import("sdpa.zig").sdpaForceFused;
 const splitCausalSdpa = @import("sdpa.zig").splitCausalSdpa;
@@ -27,6 +28,8 @@ const splitCausalSdpa = @import("sdpa.zig").splitCausalSdpa;
 pub const BATCHED_PER_SLOT_ATTN_MIN_KV: c_int = 1024;
 
 pub const QUANT_CHUNK_MAX: usize = 4;
+pub const SYM8_CHUNK_MAX: usize = 6;
+pub const DESC_CHUNK_CAP: usize = @max(QUANT_CHUNK_MAX, SYM8_CHUNK_MAX);
 pub const MERGE_MAX_CHUNKS: usize = 4;
 pub const DESC_MAX_SLOTS: usize = QUANT_CHUNK_MAX * MERGE_MAX_CHUNKS;
 pub const DESC_MAX_KV: c_int = 32768;
@@ -34,10 +37,14 @@ pub const DESC_MAX_NSG: c_int = 12;
 pub const DESC_MAX_WORK: usize = 256;
 
 pub const QUANT_SPLIT_SOURCE = kernelSource("kernels/attention/batched_desc_quant_split.metal");
+pub const SYM8_SPLIT_SOURCE = kernelSource("kernels/attention/batched_desc_sym8_split.metal");
 pub const MERGE_SOURCE = kernelSource("kernels/attention/batched_desc_merge.metal");
 
 pub fn batchedAttnPerSlot(views: []const DenseKVView) bool {
-    for (views) |dv| if (mlx.getShape(dv.k)[2] >= BATCHED_PER_SLOT_ATTN_MIN_KV) return true;
+    for (views) |dv| {
+        const src = if (dv.k.ctx != null) dv.k else dv.k_triple_q;
+        if (src.ctx != null and mlx.mlx_array_ndim(src) >= 3 and mlx.getShape(src)[2] >= BATCHED_PER_SLOT_ATTN_MIN_KV) return true;
+    }
     return false;
 }
 
@@ -54,17 +61,17 @@ pub const SlotRange = struct { start: i32, count: i32 };
 pub const WorkPlan = struct {
     total_work: usize,
     items: [DESC_MAX_WORK]WorkItem,
-    slots: [QUANT_CHUNK_MAX]SlotRange,
+    slots: [DESC_CHUNK_CAP]SlotRange,
 };
 
 /// Distributes contiguous split-K tiles proportionally to each slot's KV length
 /// so short and long slots finish together and keep the GPU busy.
 pub fn descBuildWorkPlan(lens: []const c_int, hq: c_int, hkv: c_int) WorkPlan {
     const c_len = lens.len;
-    std.debug.assert(c_len >= 1 and c_len <= QUANT_CHUNK_MAX);
+    std.debug.assert(c_len >= 1 and c_len <= DESC_CHUNK_CAP);
     var plan: WorkPlan = .{ .total_work = 0, .items = undefined, .slots = undefined };
-    var counts: [QUANT_CHUNK_MAX]c_int = @splat(1);
-    var max_cnt: [QUANT_CHUNK_MAX]c_int = undefined;
+    var counts: [DESC_CHUNK_CAP]c_int = @splat(1);
+    var max_cnt: [DESC_CHUNK_CAP]c_int = undefined;
     var total_work: usize = c_len;
     var total_kv: i64 = 0;
     for (lens, 0..) |len, i| {
@@ -112,14 +119,18 @@ pub fn descBuildWorkPlan(lens: []const c_int, hq: c_int, hkv: c_int) WorkPlan {
 }
 
 var quant_split_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sym8_split_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var merge_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 const QuantCfgKey = struct { work: c_int, hq: c_int, hkv: c_int, d: c_int, r_tg: c_int, nsg: c_int, bits: u8, gs: u32, dt: mlx.mlx_dtype };
+const Sym8CfgKey = struct { work: c_int, hq: c_int, hkv: c_int, d: c_int, r_tg: c_int, nsg: c_int, gs: u32, dt: mlx.mlx_dtype };
 const MergeCfgKey = struct { slots: c_int, hq: c_int, d: c_int, dt: mlx.mlx_dtype };
 
 var quant_cfgs = KernelCfgCache(QuantCfgKey, 1, 16){};
+var sym8_cfgs = KernelCfgCache(Sym8CfgKey, 1, 16){};
 var merge_cfgs = KernelCfgCache(MergeCfgKey, 1, 16){};
 var desc_quant_engaged_logged: bool = false;
+var desc_sym8_engaged_logged: bool = false;
 
 fn getNamedKernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (slot.*) |k| return k;
@@ -144,6 +155,19 @@ pub const QUANT_INPUT_NAMES = blk: {
         nm[2 + 3 * QUANT_CHUNK_MAX + i] = std.fmt.comptimePrint("vq{d}", .{i});
         nm[2 + 4 * QUANT_CHUNK_MAX + i] = std.fmt.comptimePrint("vsc{d}", .{i});
         nm[2 + 5 * QUANT_CHUNK_MAX + i] = std.fmt.comptimePrint("vbi{d}", .{i});
+    }
+    break :blk nm;
+};
+
+pub const SYM8_INPUT_NAMES = blk: {
+    var nm: [2 + 4 * SYM8_CHUNK_MAX][*:0]const u8 = undefined;
+    nm[0] = "q";
+    nm[1] = "meta";
+    for (0..SYM8_CHUNK_MAX) |i| {
+        nm[2 + i] = std.fmt.comptimePrint("kq{d}", .{i});
+        nm[2 + SYM8_CHUNK_MAX + i] = std.fmt.comptimePrint("ksc{d}", .{i});
+        nm[2 + 2 * SYM8_CHUNK_MAX + i] = std.fmt.comptimePrint("vq{d}", .{i});
+        nm[2 + 3 * SYM8_CHUNK_MAX + i] = std.fmt.comptimePrint("vsc{d}", .{i});
     }
     break :blk nm;
 };
@@ -354,6 +378,123 @@ fn runQuantGroup(
     return mergeChunks(s, paccs[0..n_chunks], pmls[0..n_chunks], merge_slots[0..n], hq, d, dt);
 }
 
+fn sym8SplitConfig(
+    total_w: c_int,
+    hq: c_int,
+    hkv: c_int,
+    d: c_int,
+    rl: RowLayout,
+    gs: u32,
+    dt: mlx.mlx_dtype,
+) !mlx.mlx_fast_metal_kernel_config {
+    const key = Sym8CfgKey{ .work = total_w, .hq = hq, .hkv = hkv, .d = d, .r_tg = rl.r_per_tg, .nsg = rl.nsg, .gs = gs, .dt = dt };
+    if (sym8_cfgs.get(key)) |cached| return cached[0];
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_w, hq, d }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ total_w, hq, 2 }, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, total_w * 32 * rl.nsg, hkv, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * rl.nsg, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "D", d));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "R", rl.r_per_tg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", rl.nsg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "GS", @intCast(gs)));
+    sym8_cfgs.put(key, .{c});
+    return c;
+}
+
+fn runSym8Group(
+    s: mlx.mlx_stream,
+    q_c: mlx.mlx_array,
+    views: []const DenseKVView,
+    slots_meta: []const SlotMeta,
+    hq: c_int,
+    hkv: c_int,
+    d: c_int,
+    gs: u32,
+    dt: mlx.mlx_dtype,
+    scale: f32,
+) !mlx.mlx_array {
+    const n = views.len;
+    const gqa = @divExact(hq, hkv);
+    const rl = descRowLayout(gqa);
+    const sk = try getNamedKernel(&sym8_split_kernel, "msv_batched_desc_sym8_split", &SYM8_INPUT_NAMES, &.{ "pacc", "pml" }, SYM8_SPLIT_SOURCE);
+
+    const n_chunks = (n + SYM8_CHUNK_MAX - 1) / SYM8_CHUNK_MAX;
+    var paccs: [MERGE_MAX_CHUNKS]mlx.mlx_array = @splat(.{ .ctx = null });
+    var pmls: [MERGE_MAX_CHUNKS]mlx.mlx_array = @splat(.{ .ctx = null });
+    var made: usize = 0;
+    defer for (0..made) |i| {
+        _ = mlx.mlx_array_free(paccs[i]);
+        _ = mlx.mlx_array_free(pmls[i]);
+    };
+    var merge_slots: [MAX_BATCH_ROWS]MergeSlot = undefined;
+    const scale_bits: i32 = @bitCast(scale);
+    const work_off: c_int = 7 + 2 * SYM8_CHUNK_MAX;
+
+    var start: usize = 0;
+    for (0..n_chunks) |ch| {
+        const rem_chunks = n_chunks - ch;
+        const rem_slots = n - start;
+        const c_len = (rem_slots + rem_chunks - 1) / rem_chunks;
+        const end = start + c_len;
+
+        var lens: [SYM8_CHUNK_MAX]c_int = undefined;
+        for (0..c_len) |i| lens[i] = slots_meta[start + i].kv_len;
+        const plan = descBuildWorkPlan(lens[0..c_len], hq, hkv);
+        const total_w: c_int = @intCast(plan.total_work);
+
+        const q_sub = try sliceSlotBatch(s, q_c, start, end);
+        defer _ = mlx.mlx_array_free(q_sub);
+        const cfg = try sym8SplitConfig(total_w, hq, hkv, d, rl, gs, dt);
+
+        var meta_buf: [7 + 2 * SYM8_CHUNK_MAX + 3 * DESC_MAX_WORK]i32 = @splat(0);
+        meta_buf[0] = total_w;
+        meta_buf[1] = hq;
+        meta_buf[3] = gqa;
+        meta_buf[4] = scale_bits;
+        meta_buf[6] = work_off;
+        var ins: [2 + 4 * SYM8_CHUNK_MAX]mlx.mlx_array = undefined;
+        ins[0] = q_sub;
+        for (0..SYM8_CHUNK_MAX) |i| {
+            const idx = if (i < c_len) start + i else start;
+            meta_buf[7 + 2 * i] = slots_meta[idx].kv_len;
+            meta_buf[7 + 2 * i + 1] = slots_meta[idx].cap;
+            ins[2 + i] = views[idx].k_triple_q;
+            ins[2 + SYM8_CHUNK_MAX + i] = views[idx].k_triple_scales;
+            ins[2 + 2 * SYM8_CHUNK_MAX + i] = views[idx].v_triple_q;
+            ins[2 + 3 * SYM8_CHUNK_MAX + i] = views[idx].v_triple_scales;
+        }
+        for (0..plan.total_work) |w| {
+            meta_buf[@as(usize, @intCast(work_off)) + 3 * w] = plan.items[w].bb;
+            meta_buf[@as(usize, @intCast(work_off)) + 3 * w + 1] = plan.items[w].s0;
+            meta_buf[@as(usize, @intCast(work_off)) + 3 * w + 2] = plan.items[w].s1;
+        }
+        for (0..c_len) |i| {
+            merge_slots[start + i] = .{ .ch = @intCast(ch), .w_start = plan.slots[i].start, .w_count = plan.slots[i].count };
+        }
+        const meta_len: usize = @as(usize, @intCast(work_off)) + 3 * plan.total_work;
+        const meta = mlx.mlx_array_new_data(&meta_buf, &[_]c_int{@intCast(meta_len)}, 1, .int32);
+        defer _ = mlx.mlx_array_free(meta);
+        ins[1] = meta;
+
+        const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(in_vec);
+        var outs = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(outs);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, sk, in_vec, cfg, s));
+        paccs[ch] = mlx.mlx_array_new();
+        pmls[ch] = mlx.mlx_array_new();
+        made = ch + 1;
+        try mlx.check(mlx.mlx_vector_array_get(&paccs[ch], outs, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&pmls[ch], outs, 1));
+        start = end;
+    }
+
+    return mergeChunks(s, paccs[0..n_chunks], pmls[0..n_chunks], merge_slots[0..n], hq, d, dt);
+}
+
 /// Measured on the Max (`g17s`) and the Ultra (`g17d`); the base M5 (`g17g`) is not.
 fn isM5MaxOrUltra() bool {
     const g = device.deviceGeneration();
@@ -386,7 +527,56 @@ pub fn descBatchedAttn(
     if (dt != .bfloat16 and dt != .float16) return null;
 
     const v0 = &views[0];
-    if (!packed_reads[0] or !v0.has_quant_triple) return null;
+    if (!packed_reads[0]) return null;
+    if (v0.isSym8()) {
+        if (v0.bits != 8 or v0.group_size != kv_quant.sym_i8_group_size) return null;
+        if (mlx.mlx_array_ndim(v0.k_triple_q) != 4) return null;
+        const hkv = mlx.getShape(v0.k_triple_q)[1];
+        if (hkv <= 0 or @rem(hq, hkv) != 0) return null;
+        const kq_d = @divExact(d, 4);
+        const ks_d = @divExact(d, @as(c_int, @intCast(v0.group_size)));
+
+        var slots_meta: [DESC_MAX_SLOTS]SlotMeta = undefined;
+        var max_kv: c_int = 0;
+        for (views, 0..) |*dv, i| {
+            if (!packed_reads[i] or !dv.isSym8()) return null;
+            if (dv.bits != 8 or dv.group_size != v0.group_size) return null;
+            const arrs = [4]mlx.mlx_array{
+                dv.k_triple_q, dv.k_triple_scales,
+                dv.v_triple_q, dv.v_triple_scales,
+            };
+            for (arrs) |a| {
+                if (a.ctx == null or mlx.mlx_array_ndim(a) != 4 or mlx.mlx_array_size(a) < 8) return null;
+            }
+            if (mlx.mlx_array_dtype(dv.k_triple_q) != .uint32 or mlx.mlx_array_dtype(dv.v_triple_q) != .uint32) return null;
+            if (mlx.mlx_array_dtype(dv.k_triple_scales) != .float16 or mlx.mlx_array_dtype(dv.v_triple_scales) != .float16) return null;
+            const kqs = mlx.getShape(dv.k_triple_q);
+            const vqs = mlx.getShape(dv.v_triple_q);
+            const kss = mlx.getShape(dv.k_triple_scales);
+            const vss = mlx.getShape(dv.v_triple_scales);
+            if (kqs[0] != 1 or kqs[1] != hkv or kqs[2] < 1 or kqs[3] != kq_d) return null;
+            if (vqs[0] != 1 or vqs[1] != hkv or vqs[2] != kqs[2] or vqs[3] != kq_d) return null;
+            if (kss[0] != 1 or kss[1] != hkv or kss[2] != kqs[2] or kss[3] != ks_d) return null;
+            if (vss[0] != 1 or vss[1] != hkv or vss[2] != kqs[2] or vss[3] != ks_d) return null;
+            if (dv.kv_cap < kqs[2]) return null;
+            slots_meta[i] = .{ .kv_len = kqs[2], .cap = dv.kv_cap };
+            max_kv = @max(max_kv, kqs[2]);
+        }
+        if (max_kv < KV_ATTN_FUSED_MIN_TK or max_kv > DESC_MAX_KV) return null;
+
+        var q_c = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_c);
+        try mlx.check(mlx.mlx_contiguous(&q_c, q, false, s));
+
+        const out = try runSym8Group(s, q_c, views, slots_meta[0..n], hq, hkv, d, v0.group_size, dt, scale);
+        if (!desc_sym8_engaged_logged) {
+            desc_sym8_engaged_logged = true;
+            log.info("[batched] descriptor sym8 batched attention engaged (slots={d}, gs={d}, hq={d}, hkv={d}, d={d})\n", .{ n, v0.group_size, hq, hkv, d });
+        }
+        return out;
+    }
+
+    if (!v0.has_quant_triple) return null;
     if (v0.bits != 4 and v0.bits != 8) return null;
     if (v0.group_size != 64) return null;
     if (v0.k_triple_q.ctx == null or mlx.mlx_array_ndim(v0.k_triple_q) != 4) return null;
@@ -468,15 +658,20 @@ pub fn perSlotAttn(
         } else if (packed_reads[i] and kvAttnVerifyEligible(dv, seq_len)) {
             out = try qkvAttnVerifyKernel(s, q_i, dv, attn_scale, mode);
         }
-        if (out == null and seq_len > 1) {
-            out = try fusedSdpa256Prefill(s, q_i, dv.k, dv.v, attn_scale, 0);
-            if (out == null) out = try splitCausalSdpa(s, q_i, dv.k, dv.v, attn_scale);
-        }
         if (out == null) {
-            var o = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(o);
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, q_i, dv.k, dv.v, attn_scale, mode.ptr, none_mask, .{ .ctx = null }, seq_len > 1 and sdpaForceFused(q_i, dv.k), s));
-            out = o;
+            var dv_mut = dv.*;
+            defer if (!dv.owned and dv_mut.owned) dv_mut.deinit();
+            const dkv = try dv_mut.dense(s);
+            if (seq_len > 1) {
+                out = try fusedSdpa256Prefill(s, q_i, dkv.k, dkv.v, attn_scale, 0);
+                if (out == null) out = try splitCausalSdpa(s, q_i, dkv.k, dkv.v, attn_scale);
+            }
+            if (out == null) {
+                var o = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(o);
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, q_i, dkv.k, dkv.v, attn_scale, mode.ptr, none_mask, .{ .ctx = null }, seq_len > 1 and sdpaForceFused(q_i, dkv.k), s));
+                out = o;
+            }
         }
         outs[n] = out.?;
         n += 1;

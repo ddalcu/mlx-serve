@@ -1888,3 +1888,118 @@ test "KVCache: two-segment shared-prefix update, truncate, snapshot, trimmedCopy
     try testing.expect(!split.entries[0].initialized);
     try testing.expectEqual(@as(usize, 0), split.entries[0].prefix_len);
 }
+
+test "KVCache sym_i8 (gs=16): 4-buffer lifecycle, dtype preservation, snapshot/COW, compactRows, batched append, and lazy DenseKVView.dense" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const cfg = KVQuantConfig.symI8();
+
+    // 1. Update + 4-buffer invariant + asymmetric K/V (192/128) + dtype preservation.
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+        defer cache.deinit();
+
+        const k_sh = [_]c_int{ 1, 2, 4, 192 };
+        const v_sh = [_]c_int{ 1, 2, 4, 128 };
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        var v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v);
+        try mlx.check(mlx.mlx_ones(&k, &k_sh, 4, dt, s));
+        try mlx.check(mlx.mlx_ones(&v, &v_sh, 4, dt, s));
+
+        var dv = try cache.update(0, k, v, s, 0);
+        defer dv.deinit();
+        try testing.expect(dv.isSym8());
+        try testing.expect(dv.isQuant());
+        try testing.expect(!dv.has_quant_triple);
+        try testing.expect(dv.k_triple_biases.ctx == null);
+        try testing.expect(dv.v_triple_biases.ctx == null);
+        try testing.expectEqual(@as(u8, 8), dv.bits);
+        try testing.expectEqual(@as(u32, 16), dv.group_size);
+        try testing.expectEqual(dt, dv.dense_dtype);
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(dv.k));
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(dv.v));
+        try testing.expectEqual(@as(c_int, 48), mlx.getShape(dv.k_triple_q)[3]);
+        try testing.expectEqual(@as(c_int, 12), mlx.getShape(dv.k_triple_scales)[3]);
+        try testing.expectEqual(@as(c_int, 32), mlx.getShape(dv.v_triple_q)[3]);
+        try testing.expectEqual(@as(c_int, 8), mlx.getShape(dv.v_triple_scales)[3]);
+        try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(dv.k_triple_q));
+        try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(dv.k_triple_scales));
+        try testing.expect(cache.entries[0].keys_biases.ctx == null);
+        try testing.expect(cache.entries[0].values_biases.ctx == null);
+        try testing.expect(cache.residentBytes() > 0);
+        cache.evalState();
+
+        // Deferred DenseKVView.dense(s) path materializes lazily on demand.
+        var deferred: DenseKVView = .{
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .owned = false,
+            .k_triple_q = dv.k_triple_q,
+            .k_triple_scales = dv.k_triple_scales,
+            .v_triple_q = dv.v_triple_q,
+            .v_triple_scales = dv.v_triple_scales,
+            .scheme = .sym_i8,
+            .dense_dtype = dt,
+            .bits = 8,
+            .group_size = 16,
+        };
+        defer deferred.deinit();
+        const mat = try deferred.dense(s);
+        try testing.expect(deferred.owned);
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(mat.k));
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(mat.v));
+        try mlx.check(mlx.mlx_array_eval(mat.k));
+        try mlx.check(mlx.mlx_array_eval(mat.v));
+    }
+
+    // 2. Snapshot / restore / COW / trimmedCopy / compactRows / truncate / appendBatched.
+    var cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer cache.deinit();
+    const k0 = try kvAppendPacked(1, 14, 0x1111, s);
+    defer _ = mlx.mlx_array_free(k0);
+    const v0 = try kvAppendPacked(1, 14, 0x2222, s);
+    defer _ = mlx.mlx_array_free(v0);
+    {
+        var dv = try cache.update(0, k0, v0, s, 0);
+        dv.deinit();
+    }
+    var snap = try cache.snapshot();
+    defer snap.deinit();
+    try testing.expect(snap.bytes() > 0);
+    try testing.expect(snap.entries[0].keys_biases.ctx == null);
+
+    var trimmed = try snap.trimmedCopy(6, s);
+    defer trimmed.deinit();
+    try testing.expectEqual(@as(usize, 6), trimmed.entries[0].offset);
+    try testing.expectEqual(@as(c_int, 6), mlx.getShape(trimmed.entries[0].keys_scales)[2]);
+    try testing.expect(trimmed.entries[0].keys_biases.ctx == null);
+
+    var restored = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer restored.deinit();
+    try restored.restore(&snap);
+    try restored.compactRows(6, &.{ 2, 5 }, s);
+    try restored.truncate(9, s);
+    try testing.expectEqual(@as(usize, 9), restored.entries[0].offset);
+    try testing.expect(restored.entries[0].keys_biases.ctx == null);
+
+    // Batched append across 2 slots matches per-slot update.
+    var b0 = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer b0.deinit();
+    var b1 = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer b1.deinit();
+    const sk = try kvAppendPacked(2, 1, 0x3333, s);
+    defer _ = mlx.mlx_array_free(sk);
+    const sv = try kvAppendPacked(2, 1, 0x4444, s);
+    defer _ = mlx.mlx_array_free(sv);
+    try KVCache.appendBatched(sk, sv, &.{ &b0, &b1 }, 0, s, 0, cfg);
+    try testing.expectEqual(@as(usize, 1), b0.entries[0].offset);
+    try testing.expectEqual(@as(usize, 1), b1.entries[0].offset);
+    try testing.expect(b0.entries[0].keys_biases.ctx == null);
+    var b0v = try b0.denseView(0, s);
+    defer b0v.deinit();
+    try testing.expect(b0v.isSym8());
+    try mlx.check(mlx.mlx_array_eval(b0v.k));
+    try mlx.check(mlx.mlx_array_eval(b0v.v));
+}

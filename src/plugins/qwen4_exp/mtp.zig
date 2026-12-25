@@ -2712,6 +2712,11 @@ test "qwen4 MTP head KV: the head cache is rebuilt under the scheme it is handed
     try xfm.qwen4MtpApplyKvQuant(trunk);
     try t.expectEqual(trunk.scheme, xfm.qwen4_mtp.?.cache.config.scheme);
     try t.expectEqual(trunk.bits, xfm.qwen4_mtp.?.cache.config.bits);
+    const sym8 = kv_quant.KVQuantConfig.symI8();
+    try xfm.qwen4MtpApplyKvQuant(sym8);
+    try t.expectEqual(kv_quant.Scheme.sym_i8, xfm.qwen4_mtp.?.cache.config.scheme);
+    try t.expectEqual(@as(u8, 8), xfm.qwen4_mtp.?.cache.config.bits);
+    try t.expectEqual(@as(u32, 16), xfm.qwen4_mtp.?.cache.config.group_size);
 }
 
 test "qwen4 MTP head: quantized KV rollback + re-append matches dense draft ids (QWEN4_TEST_MODEL)" {

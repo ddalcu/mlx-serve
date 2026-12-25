@@ -39,8 +39,9 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
 - QSA's generic half is the SDK's block-sparse attention (`sdk/blocks/attention/sparse_block/`: `Blocks`/`Params`,
   score sheet, exact select, masks, decode kernel, float64 reference, its own contract); the indexer (YaRN/M-RoPE,
   pooled keys, hc reads), the key history and checkpoints, the gather and verify arms stay here.
-- Kernel contract: every Metal kernel registered (`contract*.zig` here and in `sparse_block/`); the multi-launch ones
-  (qsa_decode, qsa_select's split pair, qsa_attn) chained against their wrappers. Unregistered: qsa_decode's CUDA pair.
+- Kernel contract: every Metal kernel registered (`contract*.zig` here and in `sparse_block/`, including `sym8gs16`
+  `qsa_nax_sym8`/`attn_qsa256_sym8`, `qsa_decode_parts_sym8`, `qsa_attn_sym8_*`); the multi-launch ones
+  (qsa_decode, qsa_decode_parts_sym8, qsa_select's split pair, qsa_attn) chained against their wrappers. Unregistered: qsa_decode's CUDA pair.
 
 ## Rules (from the root AGENTS.md)
 
@@ -61,8 +62,15 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   the score sheet stays ONE NAX kernel at every width (`msv_qsa_score`): decode, verify, prefill pick the same blocks.
 - QSA's visible tail is PER QUERY; scores in f32; `torch.topk` keeps the LOWER index on ties; n-gram eos is the TEXT
   config's (`ngram_eos`). One YaRN mscale on every indexer arm; pooled keys rope with attention's M-RoPE table.
-- Past the budget a solo dense-KV decode row skips mask, gather and SDPA (`sparse_block/decode.zig` `attend`): reduce BEFORE the
-  select (a shuffle in divergent code returns garbage).
+- Past the budget a solo decode row skips mask, gather and SDPA: dense KV via `sparse_block/decode.zig` `attend`, `sym8gs16`
+  KV via `qsaDecodeSym8` (`qsa_decode_parts_sym8.metal`, `PLACED=0/1` for `--mtp-head-kv-quant`, reusing `qsa_decode.MERGE_SOURCE`):
+  reduce BEFORE the select (a shuffle in divergent code returns garbage).
+- `sym8gs16` QSA (`bits=8, gs=16`, 4 buffers `k/v/ks/vs` with fp16 scales, zero biases, `size_t` indexing): verify uses
+  `qsa_attn_sym8_*` (`msv_attn_qsa256_sym8_split`) and batched `S=1..15` packs up to 6 slots (`msv_attn_qsa256_sym8_slots`,
+  30 Metal bufs <= 31), both reusing `qsa_attn_merge.metal`; prefill routes via `qsaPackedGatherServesView` (`kv > 64k`,
+  reuse `<= 4x`, or M5+ NAX `gqa in 9..16`) to `qsa_nax_sym8` (`msv_qsa_nax_sym8`, 8192 B TG SRAM) or non-NAX
+  `attn_qsa256_sym8` (`msv_attn_qsa256_sym8`). The `sym_i8` NAX runtime probe (`QSA_NAX_SYM_I8_PROBE_FLOOR = 2.0e-3`,
+  `Hq=16,24`) latches independently in bits `2..3` of `qsa_nax_probe_shared` without disturbing dense NAX.
 - On CUDA an IQ4_NL table is pinned host memory read by `ple_gather.cu` (`loadCuda`), RAM no gate gets back: auto takes
   the Metal arm's room test (`chooseCudaArm`), since Linux bills weights and prompts against host RAM; table + 8 GB alone
   left prompts refused. Guard: `ple gpu CUDA arm gate`.

@@ -817,7 +817,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             .model_path = params.entry.path,
             .model_type = params.config.model_type,
             .verify_rows = verify_rows,
-            .kv_bits = kv_quant_config.bits,
+            .kv_bits = if (kv_quant_config.isSym8()) 9 else kv_quant_config.bits,
         });
         // The sweep runs here only ahead of the full plan; the minimal one runs it once the model is ready.
         const warmup_had_error = mlx.errorPending();
