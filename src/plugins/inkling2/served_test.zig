@@ -171,9 +171,7 @@ test "inkling2 served: a greedy prompt that does not fit is refused as a sampled
     sch.max_concurrent = 4;
     sch.boundary_depth = 0;
     sch.boundary_outer = null;
-    sch.boundary_slot = null;
-    sch.prefilling_from = 0;
-    sch.n_prefilling = 0;
+    @import("../../engines/mlx/cache/budget.zig").emptyQueues(&sch);
     sch.decode_tick = null;
     sch.hot_prefix_cache = null;
     sch.digest_mu = .init;

@@ -708,6 +708,22 @@ pub extern "c" fn mlx_get_cache_memory(res: *usize) c_int;
 pub extern "c" fn mlx_get_peak_memory(res: *usize) c_int;
 pub extern "c" fn mlx_reset_peak_memory() c_int;
 
+/// The highest peak `resetPeak` cleared.
+pub const kept_peak = @import("../sdk/util/shared.zig").Shared(u64, "mlx_kept_peak", 0, @This());
+
+/// MLX's peak since the server started, past every `resetPeak`.
+pub fn peakMemory() u64 {
+    var peak: usize = 0;
+    _ = mlx_get_peak_memory(&peak);
+    return @max(peak, kept_peak.get().*);
+}
+
+/// What served code resets the peak by to measure one stage: a media job's measured peak needs all of them.
+pub fn resetPeak() void {
+    kept_peak.get().* = peakMemory();
+    _ = mlx_reset_peak_memory();
+}
+
 // ── Device info ──
 pub const mlx_device_info = extern struct { ctx: ?*anyopaque = null };
 pub extern "c" fn mlx_device_info_new() mlx_device_info;

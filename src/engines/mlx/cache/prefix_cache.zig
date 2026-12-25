@@ -552,7 +552,7 @@ const Entry = struct {
     checkout_donated: bool = false,
     /// A module state larger than the byte budget, resident only until the SSD tier has it (`dropWrittenOverBudget`).
     over_budget: bool = false,
-    /// A live request goes on from this entry. Set only while `budget.markInUse`'s caller looks for room.
+    /// A live or waiting request needs this entry. Set only while `budget.markInUse`'s caller looks for room.
     in_use: bool = false,
 
     fn stays(e: *const Entry) bool {
@@ -5267,16 +5267,34 @@ pub const HotPrefixCache = struct {
         return bytes;
     }
 
-    /// When the entry `evictForAdmission` drops next was last used; null when none can leave.
+    /// When the entry that leaves next was last used; null when none can leave.
     pub fn nextLeaves(self: *const HotPrefixCache) ?i64 {
         return self.entries.items[self.admissionVictim(null) orelse return null].touched_ms;
     }
 
-    /// A request that took only a chat template's first tokens from the entry does not use it.
-    pub fn markInUse(self: *HotPrefixCache, entry_id: u64, matched: usize) void {
-        for (self.entries.items) |*e| if (e.id == entry_id and arcReuse(matched, e.tokens.len)) {
+    /// Drops the entry `nextLeaves` named for another model's work. A running SSD write goes on: only this model's own
+    /// prompts give one up (`evictForAdmission`).
+    pub fn evictNext(self: *HotPrefixCache) bool {
+        self.evictAtWithCancellation(self.admissionVictim(null) orelse return false, "making room", .memory_pressure);
+        return true;
+    }
+
+    pub fn markInUse(self: *HotPrefixCache, entry_id: u64) void {
+        for (self.entries.items) |*e| if (e.id == entry_id) {
             e.in_use = true;
         };
+    }
+
+    /// Marks the entry a waiting request would restore, when it shares what the connection threads' guard goes by
+    /// (`prefixFingerprint`).
+    pub fn markMatch(self: *HotPrefixCache, binding: ?ModuleBinding, media_rows: ?Array, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig, hybrid: bool) void {
+        var module: ?ModuleRequest = if (binding) |b| .{ .binding = b, .media_rows = media_rows, .cuts = b.cuts() } else null;
+        while (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, hybrid, null, module)) |m| {
+            if (m.shared >= DIGEST_PREFIX_TOKENS) self.entries.items[m.idx].in_use = true;
+            // The plugin may refuse the cut: the entry that restores whole is needed then.
+            if (m.cut == 0) return;
+            module.?.cuts = false;
+        }
     }
 
     pub fn clearInUse(self: *HotPrefixCache) void {
@@ -5326,7 +5344,6 @@ pub const HotPrefixCache = struct {
                 .fingerprint = fp ^ model,
                 .len = @intCast(@min(e.tokens.len, std.math.maxInt(u32))),
                 .kv_bytes = e.kv_bytes,
-                .in_use = e.in_use,
             });
         }
     }
@@ -5342,8 +5359,7 @@ pub const HotPrefixCache = struct {
         const fp = prompt_fingerprint orelse return residency;
         var pinned: u64 = 0;
         for (digests) |d| {
-            // An entry in use is not part of `residency`.
-            if (d.fingerprint == fp and !d.in_use) pinned = @max(pinned, d.kv_bytes);
+            if (d.fingerprint == fp) pinned = @max(pinned, d.kv_bytes);
         }
         return residency -| pinned;
     }
@@ -13785,6 +13801,9 @@ test "HotPrefixCache module: an entry that outruns the prompt or leaves it is re
     try testing.expectEqual(@as(usize, 0), cache.restoreModuleCut(binding, cut.entry_id, 7, cut.cut));
     try testing.expectEqual(@as(usize, 2), cache.entries.items.len);
     try testing.expectEqual(@as(usize, 1200), cache.findWholeModuleMatch(binding, &far, false, &.{}, null, dense).?.n);
+    // So a waiting request holds both.
+    cache.markMatch(binding, null, &far, false, &.{}, dense, false);
+    for (cache.entries.items) |*e| try testing.expect(e.in_use);
 }
 
 test "HotPrefixCache module: a keyed request is never restored through a cut, a plain one with the same shape still is" {
@@ -16274,6 +16293,34 @@ test "module eviction under byte budget and count cap prefers non-exporting entr
     try ModuleDiskTest.finish(&hc, cpu);
     try testing.expect(hc.disk.?.entryWholeOnDisk(id_b));
     try testing.expect(hc.disk.?.entryWholeOnDisk(id_c));
+}
+
+test "another model's work takes old prompts and leaves a running SSD write; the model's own prompt takes that too" {
+    const budget = @import("budget.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const ids = [_][513]u32{ ModuleDiskTest.ids(700), ModuleDiskTest.ids(1700) };
+    var snaps = [_]ModuleFake.Snap{ ModuleDiskTest.snap(&fake, ids[0][0..512]), ModuleDiskTest.snap(&fake, ids[1][0..512]) };
+    var t: budget.TwoModels = .{};
+    try t.init(0);
+    defer t.deinit();
+    const hc = t.model[0].prefix_cache.?;
+    hc.deinit();
+    hc.* = try ModuleDiskTest.init(&tmp, 4);
+    for (&snaps) |*snap| _ = try snap.put(hc, binding, &.{});
+    hc.evictAt(1, "test: park exporting entry");
+    try testing.expect(hc.finishing_disk != null);
+    _ = budget.yieldCaches(&t.sch, 1, null, false);
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    try testing.expect(hc.finishing_disk != null);
+    const own = try t.request(0, &.{1});
+    defer own.deinit();
+    _ = budget.yieldCaches(&t.sch, 1, own, false);
+    try testing.expect(hc.finishing_disk == null);
 }
 
 test "budget shrink and byte-budget commit keep parked exports when persisted entries cover the room" {

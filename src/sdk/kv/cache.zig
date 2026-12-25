@@ -183,6 +183,13 @@ pub const KVCache = struct {
         return self.min_split_prefix orelse splitPrefixMin(naxAvailable());
     }
 
+    /// Whether rows of the entry this cache was restored from are still read here: until the first write, or for good
+    /// behind a split prefix.
+    pub fn sharesRestored(self: *const KVCache) bool {
+        for (self.entries) |*e| if (e.initialized and (e.shared_view or e.prefix_len > 0)) return true;
+        return false;
+    }
+
     /// Whether a warm restore of `matched` tokens will freeze its prefix read-only on first write
     /// instead of copying the full prefix buffer (used by admission billing).
     pub fn willSplitSharedPrefix(self: *const KVCache, matched: usize) bool {

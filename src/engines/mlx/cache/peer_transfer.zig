@@ -1212,13 +1212,7 @@ const PeerBundleTest = struct {
             self.sch.digest_mu = .init;
             self.sch.hot_cache_digests = &.{};
             self.sch.digest_residency = 0;
-            self.sch.queue_mu = .init;
-            self.sch.decoding = .empty;
-            self.sch.cleanup_queue = .empty;
-            self.sch.prefilling_from = 0;
-            self.sch.n_prefilling = 0;
-            self.sch.boundary_slot = null;
-            self.sch.boundary_outer = null;
+            @import("budget.zig").emptyQueues(&self.sch);
             self.sch.metrics = null;
             self.lm = try alloc.create(LoadedModel);
             self.lm.* = undefined;

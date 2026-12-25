@@ -187,7 +187,8 @@ fn publishCachedSessions(sch: *Scheduler) void {
     sch.cached_session_count = n;
 }
 
-/// Publish what old prompts of all models can give back, and swap in a fresh digest snapshot (inference thread only).
+/// Publish what old prompts of each model can give a load, and swap in a fresh digest snapshot (inference thread only).
+/// The digests count every entry: a prompt admitted on one a live request still needs waits for that request.
 /// An allocation failure keeps the previous snapshot: a stale digest is a hint, an empty one
 /// credits bytes that exist.
 fn publishLeaving(sch: *Scheduler) void {
@@ -197,11 +198,10 @@ fn publishLeaving(sch: *Scheduler) void {
     defer for (caches) |c| c.hc.clearInUse();
     var fresh: std.ArrayList(prefix_cache_mod.HotPrefixCache.EntryDigest) = .empty;
     defer fresh.deinit(sch.allocator);
-    var leaving: u64 = 0;
+    var residency: u64 = 0;
     for (caches) |c| {
-        const bytes = c.hc.leavingBytes();
-        leaving +|= bytes;
-        if (c.model) |m| m.cache_leaves.store(bytes, .monotonic);
+        residency +|= c.hc.residentBytes();
+        if (c.model) |m| m.cache_leaves.store(c.hc.leavingBytes(), .monotonic);
         c.hc.appendDigests(sch.allocator, &fresh, if (c.model) |m| @intFromPtr(m.config) else 0) catch return;
     }
     const digests = fresh.toOwnedSlice(sch.allocator) catch return;
@@ -209,23 +209,19 @@ fn publishLeaving(sch: *Scheduler) void {
     const old = sch.hot_cache_digests;
     sch.hot_cache_digests = digests;
     // Published under the same lock as the digests it describes.
-    sch.digest_residency = leaving;
+    sch.digest_residency = residency;
     sch.digest_mu.unlock(sch.io);
     if (old.len > 0) sch.allocator.free(old);
 }
 
-/// Connection-thread entry point: `reclaimable` is what old prompts of all models can prove to give back for this
-/// prompt of `config`'s model, `resident` adds the one it could restore from.
+/// Connection-thread entry point: `resident` is what all models' caches hold, `reclaimable` what of it an eviction pass
+/// can prove it will get back for this prompt of `config`'s model.
 pub fn hotCacheRoomFor(sch: *Scheduler, config: *const model_mod.ModelConfig, prompt_tokens: []const u32) struct { resident: u64, reclaimable: u64 } {
     const fp: ?u64 = if (prefix_cache_mod.HotPrefixCache.prefixFingerprint(prompt_tokens)) |f| f ^ @intFromPtr(config) else null;
     sch.digest_mu.lockUncancelable(sch.io);
     defer sch.digest_mu.unlock(sch.io);
     const reclaimable = prefix_cache_mod.HotPrefixCache.reclaimableFromDigests(sch.hot_cache_digests, sch.digest_residency, fp);
-    var own: u64 = 0;
-    for (sch.hot_cache_digests) |d| if (d.fingerprint == fp) {
-        own = @max(own, d.kv_bytes);
-    };
-    return .{ .resident = reclaimable +| own, .reclaimable = reclaimable };
+    return .{ .resident = sch.digest_residency, .reclaimable = reclaimable };
 }
 
 /// A ready model's prefix cache; `model` is null for one the registry does not list.
@@ -255,24 +251,28 @@ fn readyCaches(sch: *Scheduler, own: ?*prefix_cache_mod.HotPrefixCache, out: []M
     return out[0..n];
 }
 
-/// Marks the entries live requests go on from, `keep`'s with them. The caller clears the marks.
+/// Marks what stays: the entries whose buffers live requests still share, which would give nothing back, and the best
+/// match of every request that waits, which may have been admitted on it. `keep`, a prompt that asks for room, takes
+/// what its own model's prompts or later requests wait for. The caller clears the marks.
 fn markInUse(sch: *Scheduler, caches: []const ModelCache, keep: ?*const Slot) void {
     if (caches.len == 0) return;
-    const mark = struct {
-        /// `matched` null: the prompt is still being read, and any match shares the entry's buffers until then.
-        fn f(slot: ?*const Slot, matched: ?usize) void {
+    const markShared = struct {
+        fn f(slot: ?*const Slot) void {
             const s = slot orelse return;
-            if (s.restored_entry != 0) if (s.prefix_cache) |hc| hc.markInUse(s.restored_entry, matched orelse std.math.maxInt(usize));
+            if (s.cache.sharesRestored()) if (s.prefix_cache) |hc| hc.markInUse(s.restored_entry);
         }
     }.f;
-    mark(keep, null);
+    if (keep) |s| if (s.prefix_cache) |hc| hc.markInUse(s.restored_entry);
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
-    for (sch.decoding.items) |s| mark(s, s.cached_tokens);
-    for (sch.cleanup_queue.items) |s| mark(s, s.cached_tokens);
-    if (sch.prefilling_from < sch.n_prefilling) for (sch.prefilling[sch.prefilling_from..sch.n_prefilling]) |s| mark(s, null);
-    mark(sch.boundary_slot, null);
-    mark(sch.boundary_outer, null);
+    for ([_][]const *Slot{ sch.decoding.items, sch.cleanup_queue.items }) |live| for (live) |s| markShared(s);
+    for ([_]?*const Slot{ sch.boundary_slot, sch.boundary_outer }) |s| markShared(s);
+    for ([_][]const *Slot{ sch.pending.items, sch.prefilling[sch.prefilling_from..sch.n_prefilling] }) |waiting| for (waiting) |s| {
+        if (keep) |k| if (s.prefix_cache == k.prefix_cache or s.request_start_ts.nanoseconds > k.request_start_ts.nanoseconds) continue;
+        const hc = if (s.skip_prefix_cache) continue else s.prefix_cache orelse continue;
+        const binding = if (s.model.transformer) |xfm| prefix_cache_mod.ModuleBinding.forVariant(xfm, s.cache_variant) else null;
+        hc.markMatch(binding, s.vision_embeddings, s.full_prompt, s.has_tools, s.media, s.cache.config, s.ssm_entries != null);
+    };
 }
 
 /// Old prompts make room for other work: the oldest of any model leaves first, as many as `missing` bytes take. None
@@ -280,11 +280,13 @@ fn markInUse(sch: *Scheduler, caches: []const ModelCache, keep: ?*const Slot) vo
 /// something else still holds gives nothing, and the next one goes. Inference thread only.
 pub fn yieldCaches(sch: *Scheduler, missing: u64, keep: ?*const Slot, all_help: bool) u64 {
     if (missing == 0) return 0;
+    const own = if (keep) |s| s.prefix_cache else null;
     var buf: [64]ModelCache = undefined;
-    const caches = readyCaches(sch, if (keep) |s| s.prefix_cache else null, &buf);
+    const caches = readyCaches(sch, own, &buf);
     markInUse(sch, caches, keep);
     defer for (caches) |c| c.hc.clearInUse();
-    var leaving: u64 = 0;
+    // The asking model's own running SSD write goes too.
+    var leaving: u64 = if (own) |hc| hc.residentBytes() -| hc.current_kv_bytes else 0;
     for (caches) |c| leaving +|= c.hc.leavingBytes();
     if (leaving == 0 or (leaving < missing and !all_help)) return 0;
     const before = system.memoryNow().active;
@@ -296,8 +298,8 @@ pub fn yieldCaches(sch: *Scheduler, missing: u64, keep: ?*const Slot, all_help: 
             used = ms;
             oldest = c.hc;
         };
-        const hc = oldest orelse break;
-        if (!hc.evictForAdmission(null)) break;
+        const hc = oldest orelse own orelse break;
+        if (!(if (hc == own) hc.evictForAdmission(null) else hc.evictNext())) break;
         back = before -| system.memoryNow().active;
     }
     log.info("  [hot-cache] old prompts made room: {d} MB came back of {d} MB missing\n", .{ back >> 20, missing >> 20 });
@@ -613,6 +615,18 @@ test "hot-cache view: a model's cache leaving takes the view with it, to the def
     try testing.expect(sch.hot_prefix_cache == null);
 }
 
+/// What `markInUse` walks, empty: for a test's bare scheduler.
+pub fn emptyQueues(sch: *Scheduler) void {
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    sch.cleanup_queue = .empty;
+    sch.pending = .empty;
+    sch.prefilling_from = 0;
+    sch.n_prefilling = 0;
+    sch.boundary_slot = null;
+    sch.boundary_outer = null;
+}
+
 /// Two ready chat models with prompts saved as real arrays, and what the guard, a prefill, a load and a job read of them.
 pub const TwoModels = struct {
     pub const MIB: u64 = 1 << 20;
@@ -634,15 +648,10 @@ pub const TwoModels = struct {
         initPressureTestScheduler(&t.sch, reg);
         t.sch.prefix_cache_mem_resolver = null;
         t.sch.hot_prefix_cache = t.model[current].prefix_cache;
-        t.sch.pending = .empty;
-        t.sch.cleanup_queue = .empty;
+        emptyQueues(&t.sch);
         t.sch.warm_queue = .empty;
         t.sch.offloaded = .empty;
-        t.sch.prefilling_from = 0;
-        t.sch.n_prefilling = 0;
         t.sch.boundary_depth = 0;
-        t.sch.boundary_outer = null;
-        t.sch.boundary_slot = null;
         http_server.launch().global_scheduler = &t.sch;
     }
 
@@ -678,6 +687,11 @@ pub const TwoModels = struct {
         var ids: [n]u32 = undefined;
         for (&ids, 0..) |*id, i| id.* = first + @as(u32, @intCast(i));
         return ids;
+    }
+
+    /// A request of model `m`; the caller frees it.
+    pub fn request(t: *TwoModels, m: usize, ids: []const u32) !*Slot {
+        return Slot.init(testing.allocator, testing.io, &t.cfg[m], .{ .model = t.model[m], .prompt_ids = ids, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 16 }, .dense);
     }
 
     /// The first ids of the prompts model `m` still holds, oldest first.
@@ -785,11 +799,7 @@ test "a squeezed hot cache takes its room back from an idle media model, never a
     sch.resident_live_kv_bytes = .init(0);
     sch.queue_mu = .init;
     sch.decoding = .empty;
-    sch.cleanup_queue = .empty;
-    sch.prefilling_from = 0;
-    sch.n_prefilling = 0;
-    sch.boundary_outer = null;
-    sch.boundary_slot = null;
+    emptyQueues(&sch);
 
     try testing.expect(squeezedCacheVictim(&sch, hc) == null);
     // A cut under a quarter is the free-memory reading's noise.
@@ -1089,7 +1099,7 @@ test "prefix cache pressure: disabling the gauge skips every pressure level" {
     try testing.expectEqualStrings("", fx.readLog(&log_buf));
 }
 
-test "old prompts of all models make room by age: as few as it takes, none in vain, none a live request goes on from" {
+test "old prompts of all models make room by age: as few as it takes, none in vain, none a live request still shares" {
     const MIB = TwoModels.MIB;
     const Case = struct { missing: u64, all_help: bool = false, a: []const u32, b: []const u32 };
     for ([_]Case{
@@ -1105,25 +1115,53 @@ test "old prompts of all models make room by age: as few as it takes, none in va
         defer t.deinit();
         try t.save(0, 1000, 32, 40_000);
         try t.save(1, 2000, 32, 30_000);
-        try t.save(0, 3000, 32, 20_000); // a decoding request goes on from it
+        try t.save(0, 3000, 32, 20_000);
         try t.save(1, 4000, 32, 10_000);
         defer t.sch.decoding.deinit(testing.allocator);
         defer for (t.sch.decoding.items) |slot| slot.deinit();
-        // The other one took only a chat template's first tokens.
-        for ([_]u32{ 5, 512 }, t.model[0].prefix_cache.?.entries.items) |matched, *e| {
-            const slot = try Slot.init(testing.allocator, testing.io, &t.cfg[0], .{ .model = t.model[0], .prompt_ids = &.{1}, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 }, .dense);
+        // Both of model 0's prompts are being answered; the first answer has written, so its rows are its own.
+        for ([_]bool{ false, true }, t.model[0].prefix_cache.?.entries.items) |shares, *e| {
+            const slot = try t.request(0, &.{1});
             try t.sch.decoding.append(testing.allocator, slot);
-            slot.prefix_cache = t.model[0].prefix_cache;
             slot.restored_entry = e.id;
-            slot.cached_tokens = matched;
+            slot.cached_tokens = 512;
+            slot.cache.entries[0].initialized = true;
+            slot.cache.entries[0].shared_view = shares;
         }
         publishHotCacheResidency(&t.sch);
         try testing.expectEqual(32 * MIB, t.model[0].cache_leaves.load(.monotonic));
+        // A prompt that needs the shared one too is let in and waits for its reader.
+        try testing.expectEqual(4 * 32 * MIB, hotCacheRoomFor(&t.sch, &t.cfg[0], &.{1}).reclaimable);
 
         const back = yieldCaches(&t.sch, c.missing * MIB, null, c.all_help);
         try testing.expectEqual((4 - c.a.len - c.b.len) * 32 * MIB, back);
         try t.expectHeld(0, c.a);
         try t.expectHeld(1, c.b);
+    }
+}
+
+test "what a waiting request would restore stays, but for a prompt of its own model or one that came first" {
+    const MIB = TwoModels.MIB;
+    for ([_]struct { asks: ?usize, first: bool = false, left: u32 = 1000 }{
+        .{ .asks = null },
+        .{ .asks = 1 },
+        .{ .asks = 1, .first = true, .left = 2000 },
+        .{ .asks = 0, .left = 2000 },
+    }) |c| {
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        try t.save(0, 1000, 32, 20_000);
+        try t.save(0, 2000, 32, 10_000);
+        const waits = try t.request(0, &TwoModels.prompt(600, 1000));
+        defer waits.deinit();
+        try t.sch.pending.append(testing.allocator, waits);
+        defer t.sch.pending.deinit(testing.allocator);
+        const asks = if (c.asks) |m| try t.request(m, &.{1}) else null;
+        defer if (asks) |s| s.deinit();
+        if (c.first) std.mem.swap(std.Io.Timestamp, &asks.?.request_start_ts, &waits.request_start_ts);
+        try testing.expectEqual(32 * MIB, yieldCaches(&t.sch, 20 * MIB, asks, false));
+        try t.expectHeld(0, &.{c.left});
     }
 }
 

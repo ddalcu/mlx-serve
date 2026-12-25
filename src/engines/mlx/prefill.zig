@@ -687,6 +687,10 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                         }
                         return error.PrefillHeldForMemory;
                     }
+                    // Other work may have taken the prompts the guard counted on: idle models go, as it would have had them.
+                    while (!fits and scheduler_mod.loads.unloadIdle(sch, slot.model.id)) fits = probe.makeRoom(sch, slot, &evicted_live_bytes);
+                }
+                if (!fits) {
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
                     if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
                         slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
@@ -1232,13 +1236,15 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
     var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(testing.allocator, .byte_level_bpe);
     defer tok.deinit();
     const ids = TwoModels.prompt(4096, 100_000);
-    const Case = struct { short: u64, fits: bool = true, a: []const u32 = &.{3000}, b: []const u32 };
+    const Case = struct { short: u64, fits: bool = true, a: []const u32 = &.{3000}, b: ?[]const u32 };
     // The model that did not get the prompt loaded last, then first.
     for ([_]usize{ 1, 0 }) |current| for ([_]Case{
         .{ .short = 0, .b = &.{ ids[0], 2000, 4000 } },
         .{ .short = 40, .b = &.{4000} },
         .{ .short = 100, .a = &.{}, .b = &.{} },
         .{ .short = 110, .fits = false, .b = &.{ ids[0], 2000, 4000 } },
+        // Its old prompts are not to be had any more, but the model is idle.
+        .{ .short = 90, .b = null },
     }) |c| {
         var t: TwoModels = .{};
         try t.init(current);
@@ -1252,7 +1258,7 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
             chat.transformer = null;
             chat.tokenizer = null;
         }
-        t.model[1].refcount.store(1, .release); // busy: only its old prompts can go
+        t.model[1].refcount.store(@intFromBool(c.b != null), .release); // busy: only its old prompts can go
         try t.save(1, ids[0], 32, 40_000); // the other model's prompt with these ids serves this one nothing
         try t.save(1, 2000, 32, 30_000);
         try t.save(0, 3000, 8, 20_000);
@@ -1261,12 +1267,15 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
         t.leaveFree(need - c.short * MIB);
         var bill: admit.AdmissionBill = .{};
         try testing.expectEqual(c.fits, admit.admitPrompt(&t.cfg[0], "a", &ids, 16, .dense, false, 0, &bill));
-        const slot = try Slot.init(testing.allocator, testing.io, &t.cfg[0], .{ .model = chat, .prompt_ids = &ids, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 16 }, .dense);
+        const slot = try t.request(0, &ids);
         defer slot.deinit();
+        if (c.b == null) for (t.model[1].prefix_cache.?.entries.items) |*e| {
+            e.checked_out_by = 1;
+        };
         // Past the memory check a cancelled request ends before its first forward.
         slot.cancelled.store(true, .release);
         try testing.expectError(if (c.fits) error.Cancelled else error.PrefillDoesNotFit, runPrefill(&t.sch, slot));
-        try t.expectHeld(1, c.b);
+        if (c.b) |b| try t.expectHeld(1, b) else try testing.expect(t.model[1].state == .unloaded);
         try t.expectHeld(0, c.a);
     };
 }

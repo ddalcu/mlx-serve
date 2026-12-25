@@ -286,7 +286,7 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     }
     var active_before: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_before);
-    const peak_before = peakBytes();
+    const peak_before = mlx.peakMemory();
     if (req.stream_slot != null) {
         // The last stream still pins the model for cleanup. The original
         // request can already be gone, so only use the returned owner.
@@ -298,7 +298,8 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     }
     // MLX keeps one peak for the process: a job alone on the thread that raised it was measured.
     const alone = !gy.engaged and reqs.len == 1 and req.stream_slot == null;
-    if (alone and peakBytes() > peak_before) noteJobPeak(req.model, billed, req.model.bytes_live +| (peakBytes() -| active_before));
+    const peak = mlx.peakMemory();
+    if (alone and peak > peak_before) noteJobPeak(req.model, billed, req.model.bytes_live +| (peak -| active_before));
     pool_cap.restore();
     reqs[0].model.gen_busy = false;
     // Return the generation's transients to the OS. MLX parks freed buffers
@@ -334,12 +335,6 @@ fn noteJobPeak(model: *model_registry_mod.LoadedModel, billed: u64, peak: u64) v
     if (billed < model.job_billed) return;
     model.job_peak = if (billed == model.job_billed) @max(model.job_peak, peak) else peak;
     model.job_billed = billed;
-}
-
-fn peakBytes() u64 {
-    var peak: usize = 0;
-    _ = mlx.mlx_get_peak_memory(&peak);
-    return peak;
 }
 
 /// Consecutive sentences reuse the same Metal buffers. Flush at the end
@@ -719,6 +714,7 @@ test "a media job that raised MLX's peak alone is measured with the weights its 
             const m: *cache_budget.TwoModels = @ptrCast(@alignCast(ctx));
             m.save(0, 1000, 16, 0) catch {};
             m.model[0].prefix_cache.?.invalidateAll("test");
+            mlx.resetPeak(); // a pack that logs its stages
         }
     };
     try mlx.check(mlx.mlx_reset_peak_memory());

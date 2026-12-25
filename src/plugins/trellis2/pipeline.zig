@@ -204,7 +204,7 @@ pub const Engine = struct {
         const img = try prepareImage(alloc, rgba, w, h);
         defer alloc.free(img.rgb);
         var lap = Lap.init(self.io);
-        _ = mlx.mlx_reset_peak_memory();
+        mlx.resetPeak();
 
         var cond = try self.conditioning(alloc, img, opts.resolution > LR_RES, prog);
         defer cond.deinit();

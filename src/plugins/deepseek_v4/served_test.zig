@@ -386,9 +386,7 @@ const Requests = struct {
         h.sch.max_concurrent = 4;
         h.sch.boundary_depth = 0;
         h.sch.boundary_outer = null;
-        h.sch.boundary_slot = null;
-        h.sch.prefilling_from = 0;
-        h.sch.n_prefilling = 0;
+        @import("../../engines/mlx/cache/budget.zig").emptyQueues(&h.sch);
         h.sch.decode_tick = null;
         h.sch.hot_prefix_cache = h.entry.prefix_cache;
         h.sch.digest_mu = .init;
