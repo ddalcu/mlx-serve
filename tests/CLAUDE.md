@@ -133,7 +133,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_kv_cache_poison.sh` pad-only gens · `test_kv_cache_sliding_window.sh` sliding reuse
 - `test_kv_quant_equivalence.sh`, `test_kv_quant_per_request.sh`, `test_kv_quant_fused_equivalence.sh` quantized KV · `measure_fused_kv.sh`
 - `test_prefix_cache_{hot,mem,disk,disabled,workloads,budget_revisit,pressure}.sh` RAM + SSD tiers · `test_prefix_inherit_qsa.sh`
-- `test_tensor_prefix.sh` two distinct RAM prompt hits against a running tensor plugin group, then one beside a cold prompt
+- `test_tensor_prefix.sh` two distinct RAM prompt hits against a running tensor plugin group, then one beside a cold prompt, then three prompts with one long start
 - `test_cache_reuses_generated_tokens.sh`, `test_hybrid_reuse_equivalence.sh`, `test_mid_system_cache.sh` reuse across turns · `test_late_system_fold_warning.sh` one fold warning per template
 - `test_tokenize_cache.sh`, `test_tokenize_ms_present.sh` tokenize cache · `diff_restore_dump.py` diff restore dumps
 
@@ -208,7 +208,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
   laguna, latent_rgb_factors, lfm2_vision, lilicorr, ltx (audio, audio encoder, diffvae, upsampler, vae
   encoder), mageflow (dit, e2e, edit e2e, te, te edit, vae, vae encoder, vit), ming_image, minicpmv4_7_vision, minimax_h3
   (+ layout, vision, vision tower, vae encoder, audio encoder, flash), moss_image, muse_vision, music3, nemotron_diarization,
-  pixal3d, qwen3_aligner, qwen3_asr, qwen3_embedding, qwen3_tts (voice), qwen4_dense, qwen4_exp, qwen4_yarn, qwen_image21, radio (full, vision),
+  pixal3d, qwen3_aligner, qwen3_asr, qwen3_embedding, qwen3_tts (voice, icl), qwen4_dense, qwen4_exp, qwen4_yarn, qwen_image21, radio (full, vision),
   stable_audio, tokenizer_parity, trellis2, yue2, heartmula
 - `build_qwen_preprocess_fixture.py`, `build_qwen_vision_fixture.py` Qwen3-VL fixtures · `dsv4_mlx_ref.py` MLX reference
 - `jinja_conformance_ref.py` (+ `jinja_conformance_constructs.jsonl`) Python Jinja2 references for the `jinja conformance` test: every fixture template and the construct corpus

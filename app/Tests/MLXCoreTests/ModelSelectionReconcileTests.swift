@@ -41,3 +41,51 @@ final class ModelSelectionReconcileTests: XCTestCase {
             "")
     }
 }
+
+@MainActor
+private final class SelectionServer: ServerManager {
+    var starts: [String] = []
+    var loads: [String] = []
+    var duringLoad: (() -> Void)?
+
+    override func stop() {}
+    override func start(modelPath: String, options: ServerOptions) {
+        starts.append(modelPath)
+    }
+
+    override func loadModel(id: String, setDefault: Bool = false) async throws -> ModelInfo {
+        loads.append(id)
+        duringLoad?()
+        throw URLError(.cannotLoadFromNetwork)
+    }
+}
+
+extension ModelSelectionReconcileTests {
+    @MainActor
+    func testRepairOnlyUpdatesThePickWhileServerIsStartingOrRunning() async {
+        _ = NSApplication.shared
+        let defaults = UserDefaults.standard
+        let saved = defaults.string(forKey: "selectedModelPath")
+        defer { defaults.set(saved, forKey: "selectedModelPath") }
+        let app = AppState(startServerAtLaunch: false)
+        let server = SelectionServer()
+        app.server = server
+        app.selectedModelPath = "/m/gone"
+        for (status, path) in [(ServerStatus.starting, "/m/a"), (.running, "/m/b")] {
+            server.status = status
+            app.localModels = [LocalModel(id: path, name: path, path: path, sizeFormatted: "1 GB",
+                                          modelType: "llama", source: .mlxServe, kind: .base)]
+            app.repairModelSelection()
+            XCTAssertEqual(app.selectedModelPath, path)
+            XCTAssertEqual(defaults.string(forKey: "selectedModelPath"), path)
+            XCTAssertTrue(server.starts.isEmpty)
+            XCTAssertNil(app.loadingModelPath)
+        }
+        // 手动切换失败时，不能重启并加载期间自动选中的替代模型。
+        server.duringLoad = { [weak app] in app?.repairModelSelection() }
+        let ready = await app.useModelAndAwaitReady(atPath: "/m/manual")
+        XCTAssertFalse(ready)
+        XCTAssertEqual(server.loads, ["/m/manual"])
+        XCTAssertTrue(server.starts.isEmpty)
+    }
+}

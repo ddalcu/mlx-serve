@@ -42,14 +42,20 @@ class HFSearchService: ObservableObject {
     @Published var sortField: HFSortField = .downloads
     @Published var sortDescending = true
     @Published var hasMore = true
+    @Published var isDirectLookup = false
 
     private let pageSize = 50
     private var currentSkip = 0
     let systemRAM = ProcessInfo.processInfo.physicalMemory
     private let memory = SystemMemoryInfo.current()
+    private let environmentProvider: @Sendable () -> [String: String]
 
     /// All fetched models (unsorted). Sorting is applied client-side on `models`.
     private var fetchedModels: [HFModel] = []
+
+    init(environmentProvider: @escaping @Sendable () -> [String: String] = { LoginShellEnv.huggingFaceEnvironment() }) {
+        self.environmentProvider = environmentProvider
+    }
 
     var sortedModels: [HFModel] {
         fetchedModels.sorted { a, b in
@@ -76,7 +82,15 @@ class HFSearchService: ObservableObject {
         models = []
         hasMore = true
         error = nil
-        await fetchPage()
+        isDirectLookup = false
+        let env = environmentProvider()
+        let hubBase = DownloadManager.hubBase(environment: env)
+        switch Self.searchTarget(for: searchQuery, hubBase: hubBase) {
+        case .repo(let repoId, let isExplicitURL):
+            await fetchDirectRepo(repoId, isExplicitURL: isExplicitURL, environment: env)
+        case .query:
+            await fetchPage()
+        }
     }
 
     func loadMore() async {
@@ -148,18 +162,73 @@ class HFSearchService: ObservableObject {
         }
     }
 
+    /// A bare `org/repo` may be a search phrase, so one the Hub does not show falls back to keyword search.
+    /// The Hub answers 401, not 404, when an anonymous caller asks for a repo that does not exist.
+    private func fetchDirectRepo(_ repoId: String, isExplicitURL: Bool, environment: [String: String]) async {
+        guard let url = Self.directModelURL(repoId: repoId, environment: environment) else {
+            error = L10n.text("Invalid search URL")
+            hasMore = false
+            return
+        }
+        isLoading = true
+        var fallbackToTagSearch = false
+        do {
+            let (data, response) = try await DownloadSession.shared.data(for: DownloadManager.hfApiRequest(url, environment: environment))
+            guard let httpResponse = response as? HTTPURLResponse else {
+                error = L10n.format("Hugging Face API error (HTTP %lld)", Int64(0))
+                hasMore = false
+                isLoading = false
+                return
+            }
+            if [401, 404].contains(httpResponse.statusCode) && !isExplicitURL {
+                fallbackToTagSearch = true
+            } else if httpResponse.statusCode != 200 {
+                error = Self.directLookupError(statusCode: httpResponse.statusCode, repoId: repoId)
+                hasMore = false
+            } else {
+                let model = try JSONDecoder().decode(HFModel.self, from: data)
+                isDirectLookup = true
+                fetchedModels = [model]
+                models = [model]
+                hasMore = false
+                if Self.needsFallbackFetch(model) {
+                    await fetchFallbackSizes(for: [model])
+                }
+            }
+        } catch {
+            self.error = error.localizedDescription
+            hasMore = false
+        }
+        isLoading = false
+        if fallbackToTagSearch {
+            await fetchPage()
+        }
+    }
+
+    nonisolated static func directLookupError(statusCode: Int, repoId: String) -> String {
+        switch statusCode {
+        case 401, 403:
+            return L10n.format("Authentication required for %@ (HTTP %lld). Check your Hugging Face token.", repoId, Int64(statusCode))
+        case 404:
+            return L10n.format("Repository not found: %@ (HTTP 404)", repoId)
+        default:
+            return L10n.format("Hugging Face API error (HTTP %lld)", Int64(statusCode))
+        }
+    }
+
     /// Fetch one page for a single HF `filter` tag at the current skip. Returns
     /// the raw decoded list (pre-dedup/DSV4-filter) or nil on error.
     private func fetchFilterPage(tag: String) async -> [HFModel]? {
-        guard let url = Self.searchURL(query: searchQuery, filter: tag, skip: currentSkip, limit: pageSize) else {
-            error = "Invalid search URL"
+        let env = environmentProvider()
+        guard let url = Self.searchURL(query: searchQuery, filter: tag, skip: currentSkip, limit: pageSize, environment: env) else {
+            error = L10n.text("Invalid search URL")
             return nil
         }
         do {
-            let (data, response) = try await DownloadSession.shared.data(for: DownloadManager.hfApiRequest(url))
+            let (data, response) = try await DownloadSession.shared.data(for: DownloadManager.hfApiRequest(url, environment: env))
             guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-                error = "HuggingFace API error (HTTP \(code))"
+                error = L10n.format("Hugging Face API error (HTTP %lld)", Int64(code))
                 return nil
             }
             return try JSONDecoder().decode([HFModel].self, from: data)
@@ -175,9 +244,110 @@ class HFSearchService: ObservableObject {
         format == .other ? models.filter { $0.incompatibleReason == nil } : models
     }
 
+    enum SearchTarget: Equatable, Sendable {
+        case repo(id: String, isExplicitURL: Bool)
+        case query(String)
+    }
+
+    private nonisolated static let knownHFHosts: Set<String> = [
+        "huggingface.co", "www.huggingface.co", "hf.co", "www.hf.co",
+    ]
+
+    private nonisolated static let reservedHFRoutePrefixes: Set<String> = [
+        "datasets", "spaces", "docs", "settings", "organizations",
+        "api", "blog", "papers", "collections", "enterprise",
+        "pricing", "join", "login", "oauth", "tasks", "models",
+    ]
+
+    private nonisolated static func isValidRepoSegment(_ segment: String) -> Bool {
+        guard !segment.isEmpty, segment != ".", segment != ".." else { return false }
+        return segment.allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-" || ch == "_" || ch == ".")
+        }
+    }
+
+    nonisolated static func searchTarget(
+        for rawInput: String,
+        hubBase: String = DownloadManager.hubBase()
+    ) -> SearchTarget {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .query("") }
+
+        let hubURL = URL(string: hubBase)
+        let hubHost = hubURL?.host?.lowercased()
+        let hubPort = hubURL?.port
+        let hubBasePath = hubURL?.pathComponents.filter { $0 != "/" } ?? []
+
+        func parseHubURL(_ url: URL) -> String? {
+            guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+                  let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+            let isKnownHF = knownHFHosts.contains(host) && url.port == nil
+            let isConfiguredHub = hubHost != nil && host == hubHost && url.port == hubPort
+            guard isKnownHF || isConfiguredHub else { return nil }
+
+            var parts = url.pathComponents.filter { $0 != "/" }
+            if isConfiguredHub, !hubBasePath.isEmpty, parts.starts(with: hubBasePath) {
+                parts = Array(parts.dropFirst(hubBasePath.count))
+            }
+            guard parts.count >= 2 else { return nil }
+            let org = parts[0]
+            let repo = parts[1]
+            guard !reservedHFRoutePrefixes.contains(org.lowercased()),
+                  isValidRepoSegment(org), isValidRepoSegment(repo) else { return nil }
+            return "\(org)/\(repo)"
+        }
+
+        if trimmed.contains("://") {
+            if let url = URL(string: trimmed), let repoId = parseHubURL(url) {
+                return .repo(id: repoId, isExplicitURL: true)
+            }
+            return .query(trimmed)
+        }
+
+        let firstComponent = trimmed.split(maxSplits: 1) { $0 == "/" || $0 == "?" || $0 == "#" }
+            .first.map { String($0).lowercased() } ?? ""
+        let configuredHostPort = hubHost.map { host in
+            hubPort.map { "\(host):\($0)" } ?? host
+        }
+        if knownHFHosts.contains(firstComponent) || firstComponent == configuredHostPort {
+            let scheme = (firstComponent == configuredHostPort ? hubURL?.scheme : nil) ?? "https"
+            if let url = URL(string: "\(scheme)://\(trimmed)"), let repoId = parseHubURL(url) {
+                return .repo(id: repoId, isExplicitURL: true)
+            }
+            return .query(trimmed)
+        }
+
+        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil {
+            let candidate = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+            let parts = candidate.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            if parts.count == 2, isValidRepoSegment(parts[0]), isValidRepoSegment(parts[1]) {
+                return .repo(id: "\(parts[0])/\(parts[1])", isExplicitURL: false)
+            }
+        }
+
+        return .query(trimmed)
+    }
+
+    nonisolated static func directModelURL(
+        repoId: String,
+        environment: [String: String] = LoginShellEnv.huggingFaceEnvironment()
+    ) -> URL? {
+        let encoded = repoId
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
+            .joined(separator: "/")
+        return DownloadManager.hubURL("/api/models/\(encoded)", environment: environment)
+    }
+
     /// Build the HF API query URL for the given page parameters. Exposed for tests.
-    nonisolated static func searchURL(query: String, filter: String, skip: Int, limit: Int) -> URL? {
-        var components = URLComponents(string: DownloadManager.hubBase() + "/api/models")!
+    nonisolated static func searchURL(
+        query: String,
+        filter: String,
+        skip: Int,
+        limit: Int,
+        environment: [String: String] = LoginShellEnv.huggingFaceEnvironment()
+    ) -> URL? {
+        var components = URLComponents(string: DownloadManager.hubBase(environment: environment) + "/api/models")!
         var items: [URLQueryItem] = [
             URLQueryItem(name: "filter", value: filter),
             URLQueryItem(name: "sort", value: "downloads"),
@@ -202,14 +372,15 @@ class HFSearchService: ObservableObject {
     /// GGUF → min/max range so `HFModel.ramEstimate` can surface "1.7–8.5 GB"
     /// instead of an opaque "Unknown".
     private func fetchFallbackSizes(for models: [HFModel]) async {
-        await withTaskGroup(of: (String, FallbackSize?, Bool?)?.self) { group in
+        let env = environmentProvider()
+        await withTaskGroup(of: (String, FallbackSize?, Bool?, String?)?.self) { group in
             for model in models {
                 group.addTask {
                     // `?recursive=true` so a sharded GGUF's nested shards are
                     // listed — `parseFallbackSize` sums each quant's shards, so
                     // a subfoldered repo reports a real size instead of "—".
-                    guard let url = DownloadManager.hubURL("/api/models/\(model.id)/tree/main?recursive=true") else { return nil }
-                    guard let (data, response) = try? await DownloadSession.shared.data(for: DownloadManager.hfApiRequest(url)),
+                    guard let url = DownloadManager.hubURL("/api/models/\(model.id)/tree/main?recursive=true", environment: env) else { return nil }
+                    guard let (data, response) = try? await DownloadSession.shared.data(for: DownloadManager.hfApiRequest(url, environment: env)),
                           let http = response as? HTTPURLResponse, http.statusCode == 200,
                           let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
                     let entries = Self.treeEntries(from: raw)
@@ -222,20 +393,42 @@ class HFSearchService: ObservableObject {
                         verified = Self.mediaStructureSatisfied(
                             markers: bundle.components[0].readyMarkers, files: entries)
                     }
-                    return (model.id, Self.parseFallbackSize(files: entries), verified)
+                    // 原生 Mistral 仓库可能只有 params.json，且没有架构标签。
+                    var probedModelType: String? = nil
+                    if model.config?.modelType == nil,
+                       entries.contains(where: { $0.path == "params.json" }),
+                       let paramsURL = DownloadManager.hubURL("/\(model.id)/resolve/main/params.json", environment: env),
+                       let (paramsData, paramsResp) = try? await DownloadSession.shared.data(for: DownloadManager.hfApiRequest(paramsURL, environment: env)),
+                       let paramsHTTP = paramsResp as? HTTPURLResponse, paramsHTTP.statusCode == 200,
+                       DownloadManager.isMistralLarge5Params(data: paramsData) {
+                        probedModelType = "mistral_large5"
+                    }
+                    return (model.id, Self.parseFallbackSize(files: entries), verified, probedModelType)
                 }
             }
             for await result in group {
-                guard let (id, fb, verified) = result else { continue }
+                guard let (id, fb, verified, probedModelType) = result else { continue }
                 if let idx = fetchedModels.firstIndex(where: { $0.id == id }) {
                     if let verified { fetchedModels[idx].mediaStructureVerified = verified }
+                    if let probedModelType {
+                        let existing = fetchedModels[idx].config
+                        fetchedModels[idx].config = HFConfigMeta(
+                            modelType: probedModelType,
+                            diffusers: existing?.diffusers,
+                            architectures: existing?.architectures
+                        )
+                    }
                     guard let fb else { continue }
                     switch fb {
-                    case .safetensorsSum(let bytes), .ggufSingle(let bytes):
+                    case .safetensorsSum(let bytes):
                         fetchedModels[idx].fallbackSizeBytes = bytes
+                    case .ggufSingle(let bytes):
+                        fetchedModels[idx].fallbackSizeBytes = bytes
+                        fetchedModels[idx].hasGgufFiles = true
                     case .ggufRange(let lo, let hi):
                         fetchedModels[idx].ggufMinSizeBytes = lo
                         fetchedModels[idx].ggufMaxSizeBytes = hi
+                        fetchedModels[idx].hasGgufFiles = true
                         // Also seed fallbackSizeBytes with the max so sorting
                         // and any code reading `estimatedSizeBytes` still has
                         // a single number to work with (conservative-high).

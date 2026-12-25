@@ -507,7 +507,7 @@ private struct AgentEditor: View {
             previewer.attach(server: appState.server)
             showAdvancedTools = agent.capabilities.advancedTools != nil
             clips = VoiceClipLibrary.clips()
-            ttsDownloaded = VoiceCloneMenuModel.ttsModelDownloaded()
+            ttsDownloaded = VoiceCloneMenuModel.ttsModelDownloaded(models: appState.server.allModels)
             refreshInheritedSampling()
         }
         // The editor is REUSED as the selection changes (same class as the chat

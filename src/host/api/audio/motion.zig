@@ -126,11 +126,11 @@ fn writeNumber(w: *std.Io.Writer, value: []const u8) !void {
     try std.json.Stringify.encodeJsonString(value, .{}, w);
 }
 
-fn statusOf(code: abi.Verdict.Code) struct { line: []const u8, kind: []const u8, code: u32 } {
+fn statusOf(code: abi.Verdict.Code, why: []const u8) struct { line: []const u8, kind: []const u8, code: u32 } {
     return switch (code) {
         .unsupported => .{ .line = "400 Bad Request", .kind = "invalid_request_error", .code = 400 },
         .too_large => .{ .line = "413 Payload Too Large", .kind = "invalid_request_error", .code = 413 },
-        .busy => .{ .line = "503 Service Unavailable", .kind = "out_of_memory", .code = 503 },
+        .busy => .{ .line = "503 Service Unavailable", .kind = if (std.mem.eql(u8, why, "out of memory")) "out_of_memory" else "server_busy", .code = 503 },
         .ok, .failed => .{ .line = "500 Internal Server Error", .kind = "server_error", .code = 500 },
     };
 }
@@ -150,7 +150,7 @@ pub fn handle(a: std.mem.Allocator, stream: *Conn, raw_path: []const u8, body: [
         .ok => |r| r,
         .refused => |r| {
             if (stream.peerClosed()) return log.info("[gen] motion job ended: the client left\n", .{});
-            const st = statusOf(r.code);
+            const st = statusOf(r.code, r.why);
             log.warn("POST /v1/audio/motion -> {d} ({s})\n", .{ st.code, r.why });
             return errors.sendErrorResponse(a, stream, st.line, st.kind, r.why, st.code);
         },
@@ -259,6 +259,8 @@ pub const Listener = struct {
         defer near.deinit(a);
         defer far.deinit(a);
         var failing = false;
+        var started = false;
+        defer if (started) l.discard();
         var msg: [256]u8 = undefined;
         while (true) {
             l.lock.lockUncancelable(io);
@@ -271,6 +273,7 @@ pub const Listener = struct {
             l.lock.unlock(io);
             // An error (the model does not load, or is no motion model) would only repeat, each time unloading idle
             // models to make room: the conversation goes on without motion.
+            started = true;
             const why = l.run(near.items, far.items, fresh, &msg) catch |err| {
                 l.report(std.fmt.bufPrint(&msg, "{t}: motion is off for this conversation", .{err}) catch @errorName(err));
                 return l.close();
@@ -284,6 +287,19 @@ pub const Listener = struct {
             }
             failing = why != null;
         }
+    }
+
+    /// Drop the stopped socket's history without loading an evicted pack or drawing a tail.
+    fn discard(l: *Listener) void {
+        const reg = l.sch.registry;
+        const lm = reg.ensureLoaded(l.model) catch return;
+        defer reg.release(lm);
+        if (!std.mem.eql(u8, l.model, lm.id) or !serves(lm)) return;
+        var params: [96]u8 = undefined;
+        const json = std.fmt.bufPrint(&params, "{{\"session\":\"listen-{x}\",\"reset\":true,\"final\":true}}", .{l.id}) catch return;
+        var msg: [256]u8 = undefined;
+        const reply = submit(a, l.sch, lm, json, .{}, &msg, null) catch return;
+        if (reply == .ok) a.free(reply.ok);
     }
 
     /// One batch through the model. Non-null = why it produced nothing.

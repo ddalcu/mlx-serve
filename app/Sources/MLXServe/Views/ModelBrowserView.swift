@@ -628,9 +628,20 @@ private struct DiscoverPane: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                    TextField("Search models...", text: $searchService.searchQuery)
+                    TextField("Search models, org/repo, or HF URL...", text: $searchService.searchQuery)
                         .textFieldStyle(.plain)
                         .onSubmit { Task { await searchService.search() } }.font(.app(.body))
+                    if !searchService.searchQuery.isEmpty {
+                        Button {
+                            searchService.searchQuery = ""
+                            Task { await searchService.search() }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .font(.app(.body))
+                    }
                 }
                 .padding(8)
                 .background(.quaternary.opacity(0.5))
@@ -712,6 +723,11 @@ private struct DiscoverPane: View {
                 Text(L10n.format("Showing %lld models", Int64(searchService.models.count)))
                     .font(.app(.caption))
                     .foregroundStyle(.secondary)
+                if searchService.isDirectLookup {
+                    Text(L10n.text("· Direct repository lookup (tag filter bypassed)"))
+                        .font(.app(.caption))
+                        .foregroundStyle(.secondary)
+                }
                 if onDiskCount > 0 {
                     Text(L10n.format("· %lld on disk", Int64(onDiskCount)))
                         .font(.app(.caption))

@@ -122,30 +122,35 @@ enum VoiceCloneMenuModel {
     /// named 400 there), which is exactly why `AudioModelPreset.all` is the
     /// cloning-capable catalog. Pure, with the disk check injected.
     static func resolvedCloneModel(configured: AudioModelPreset,
+                                   customs: [AudioModelPreset] = [],
                                    isDownloaded: (AudioModelPreset) -> Bool) -> AudioModelPreset? {
         if configured.supportsCloning, isDownloaded(configured) { return configured }
-        return AudioModelPreset.all.first { $0.supportsCloning && isDownloaded($0) }
+        return (AudioModelPreset.all + customs).first { $0.supportsCloning && isDownloaded($0) }
     }
 
     /// Can a cloned voice actually speak right now? The picker's enabled state and
     /// the synthesizer read THIS, so the UI can't tick a voice that won't work.
     static func cloneAvailable(configured: AudioModelPreset,
+                               customs: [AudioModelPreset] = [],
                                isDownloaded: (AudioModelPreset) -> Bool) -> Bool {
-        resolvedCloneModel(configured: configured, isDownloaded: isDownloaded) != nil
+        resolvedCloneModel(configured: configured, customs: customs, isDownloaded: isDownloaded) != nil
     }
 
     /// The live-disk resolution (production seam).
     @MainActor
-    static func resolvedCloneModel() -> AudioModelPreset? {
-        resolvedCloneModel(configured: AudioGenSettings.load().resolvedModel,
-                           isDownloaded: bundleOnDisk)
+    static func resolvedCloneModel(models: [ModelInfo] = []) -> AudioModelPreset? {
+        let configured = AudioGenSettings.load().resolvedModel(models: models)
+        let customs = CustomMediaModels.audioPresets(from: models)
+        return resolvedCloneModel(configured: configured, customs: customs) { preset in
+            bundleOnDisk(preset) || ServerManager.hasLocalModel(preset.id, in: models)
+        }
     }
 
     /// Is a cloning backend ready? (Was "is the configured one on disk", which
     /// ignored every other downloaded variant.)
     @MainActor
-    static func ttsModelDownloaded() -> Bool {
-        resolvedCloneModel() != nil
+    static func ttsModelDownloaded(models: [ModelInfo] = []) -> Bool {
+        resolvedCloneModel(models: models) != nil
     }
 
     /// Is the Kokoro checkpoint ready?

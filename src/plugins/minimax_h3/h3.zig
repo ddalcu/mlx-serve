@@ -3925,6 +3925,8 @@ pub const Resident = struct {
     /// File bytes of what is held, for the "held" figure the policy and the log read:
     /// stamped once the DiT is in, never from the plan (a failed load holds nothing).
     bytes: u64 = 0,
+    /// The plugin handle this set belongs to: how the host names it.
+    owner: ?*const anyopaque = null,
 
     pub fn init(allocator: std.mem.Allocator) Resident {
         return .{ .allocator = allocator, .stack = .{ .allocator = allocator } };
@@ -4011,6 +4013,12 @@ pub fn releaseAllResidents() u64 {
         if (!r.in_use) freed += r.release();
     };
     return freed;
+}
+
+/// What the engine at `owner` keeps loaded now, null for one without a set.
+pub fn residentBytes(owner: *const anyopaque) ?u64 {
+    for (residents().live_residents) |slot| if (slot) |r| if (r.owner == owner) return r.bytes;
+    return null;
 }
 
 pub const GenPaths = struct {
@@ -8301,7 +8309,7 @@ test "h3_glue: fused swiglu is bit-equal to silu(gate) * up at the real row coun
 }
 
 test "add_norm: fused gate + rmsnorm + modulation is bit-equal to modGate -> rmsNormLast -> modScaleShift" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const cfg = Config{};

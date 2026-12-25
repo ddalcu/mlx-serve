@@ -207,10 +207,17 @@ fn joinMs(buf: []u8, ms: []const f32) []const u8 {
     return w.buffered();
 }
 
-/// Whether the committed tail repeats the context far enough that the next round likely copies: a served drafter's
-/// round then runs whatever the acceptance counts say, since a copy is looked up only where a round runs.
+/// Whether the reply copies a passage, or its committed tail repeats the context far enough that the next round likely
+/// copies: a served drafter's round then runs whatever the acceptance counts say, since a copy is looked up only where a
+/// round runs.
 fn copyAhead(self: *Generator, allocator: std.mem.Allocator) !bool {
-    return (try self.mtpLookupIndex(allocator)).tailAgreement() >= mtp_lookup.STRONG_SUFFIX;
+    const idx = try self.mtpLookupIndex(allocator);
+    return idx.copying() or idx.tailAgreement() >= mtp_lookup.STRONG_SUFFIX;
+}
+
+/// The context's likely continuation after the next token, at most `budget` tokens.
+fn contextCopy(self: *Generator, allocator: std.mem.Allocator, budget: u32) !?mtp_lookup.Match {
+    return (try self.mtpLookupIndex(allocator)).copyAfter(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget), mtp_lookup.STRONG_SUFFIX);
 }
 
 /// A copy round's bookkeeping (`[spec-stats] copy_rounds=`).
@@ -242,10 +249,10 @@ fn nativePlan(self: *Generator, allocator: std.mem.Allocator, budget: u32, garba
     }
     const ctl = if (pol.rounds) |*c| c else return .{ .kind = .plain };
     var plan: NativePlan = .{ .kind = .plain };
-    if ((try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget))) |m| if (m.suffix >= mtp_lookup.STRONG_SUFFIX) {
+    if (try contextCopy(self, allocator, budget)) |m| {
         plan.copy = m.draft;
         plan.suffix = m.suffix;
-    };
+    }
     const r = ctl.choose(block, plan.suffix, @intCast(plan.copy.len));
     plan.kind = r.kind;
     plan.drafts = r.drafts;
@@ -351,9 +358,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
                 step_asks[i].law = .{ .temperature = gen.sampling.temperature, .seed = gen.prng.random().int(u64) };
             }
             if (step_asks[i].copy.len == 0) {
-                if ((try gen.mtpLookupIndex(alloc)).matchBest(gen.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget))) |match| {
-                    if (match.suffix >= mtp_lookup.STRONG_SUFFIX) copy_slices[i] = match.draft;
-                }
+                if (try contextCopy(gen, alloc, budget)) |match| copy_slices[i] = match.draft;
                 step_asks[i].copy = copy_slices[i];
             }
         }
@@ -553,9 +558,7 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     if (!is_timing and !is_keyed and !is_typical and plugin_driver.nativeStepGroupAvail(self.xfm)) {
         var copy_slice = plan.copy;
         if (copy_slice.len == 0) {
-            if ((try self.mtpLookupIndex(allocator)).matchBest(self.next_token_id, @min(spec_rounds.MAX_DRAFTS, budget))) |match| {
-                if (match.suffix >= mtp_lookup.STRONG_SUFFIX) copy_slice = match.draft;
-            }
+            if (try contextCopy(self, allocator, budget)) |match| copy_slice = match.draft;
         }
         var fused_ask: plugin_driver.RoundAsk = .{
             .cap = budget,
@@ -612,7 +615,7 @@ pub fn moduleRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
 pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv41_mod.Dsv41Model) !?DrafterStepResult {
     const t1 = self.next_token_id;
     const idx = try self.mtpLookupIndex(allocator);
-    const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
+    const found = idx.copyAfter(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)), mtp_lookup.STRONG_SUFFIX);
     const longest = dsparkCopyLen(found, self.max_tokens -| self.completion_tokens -| 1, dsv41_mod.copyBlock(mdl));
     if (longest == 0) return null;
     const n = sizedCopyLen(self, dsv41_mod.singleCopyDrafts(mdl, longest), found.?.suffix, dsv41_mod.fusedVerify(mdl));

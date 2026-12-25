@@ -26,7 +26,12 @@ const MropeData = @import("../media/encode.zig").MropeData;
 const SpeechRequest = @import("../../sdk/request/speech.zig").Request;
 
 /// Atomic reasoning replay decodes the emitted IDs itself.
-const Output = union(enum) { text, token_ids, speech: SpeechRequest };
+const Output = union(enum) { text, token_ids, partial_ids: *const std.atomic.Value(bool), speech: Speech };
+const Speech = struct {
+    request: SpeechRequest = .{},
+    /// Sends the samples out as they become final; the result still holds them all.
+    live: ?*@import("speech_stream.zig").Live = null,
+};
 
 /// Run a non-streaming generation through the scheduler. Returns the same
 /// shape as `generate.generate` so the calling handler's response builder
@@ -112,7 +117,7 @@ pub fn nonStreamingViaScheduler(
         .logprobs_n = logprobs_n,
         .prompt_logprobs = prompt_logprobs,
         .kv_quant_config = kv_quant_override,
-        .speech = if (output == .speech) output.speech else null,
+        .speech = if (output == .speech) output.speech.request else null,
     });
     defer running.done();
     const slot = running.stream;
@@ -121,8 +126,15 @@ pub fn nonStreamingViaScheduler(
     defer output_ids.deinit(allocator);
 
     var client_gone = false;
+    // A committed utterance replaces its interim caption. While waiting
+    // for the first token, check once per 20 ms microphone frame.
+    const wait_ms: i64 = if (output == .partial_ids) 20 else Conn.STREAM_KEEPALIVE_MS;
     wait: while (true) {
-        const nr = slot.waitNextTimeout(Conn.STREAM_KEEPALIVE_MS) orelse {
+        if (output == .partial_ids and output.partial_ids.load(.acquire)) {
+            slot.cancel();
+            return error.Superseded;
+        }
+        const nr = slot.waitNextTimeout(wait_ms) orelse {
             // Idle (long prefill). If the client is gone, cancel and serve
             // whatever accumulated — the response write will fail upstream,
             // which is fine; the win is freeing the GPU.
@@ -135,6 +147,11 @@ pub fn nonStreamingViaScheduler(
                 }
             }
             continue :wait;
+        };
+        if (output == .speech) if (output.speech.live) |live| live.send(allocator, slot) catch {
+            slot.cancel();
+            client_gone = true;
+            break :wait;
         };
         switch (nr) {
             .token => |t| try output_ids.append(allocator, t),
@@ -173,7 +190,7 @@ pub fn nonStreamingViaScheduler(
         if (t != f.frame_token and t != f.audio_start and t != f.mixed_start and t != f.text_end) try spoken.append(allocator, t);
     };
     const text: []u8 = switch (output) {
-        .token_ids => &[_]u8{},
+        .token_ids, .partial_ids => &[_]u8{},
         .speech => try decodeTokens(allocator, lm, tok, spoken.items, strip_leading),
         .text => try decodeTokens(allocator, lm, tok, emit_ids, strip_leading),
     };

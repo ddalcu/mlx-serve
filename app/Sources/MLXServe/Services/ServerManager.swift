@@ -846,6 +846,14 @@ class ServerManager: ObservableObject {
         await refreshModels()
     }
 
+    nonisolated static func hasLocalModel(_ id: String, in models: [ModelInfo]) -> Bool {
+        models.contains { $0.lanPeer == nil && $0.name == id }
+    }
+
+    func hasLocalModel(_ id: String) -> Bool {
+        Self.hasLocalModel(id, in: allModels)
+    }
+
     /// Media-gen model prep shared by all five gen services. A LAN model id
     /// passes straight through — the hosting PEER loads on demand and manages
     /// its own memory, so there is nothing to resolve, load, or unload here.
@@ -857,12 +865,19 @@ class ServerManager: ObservableObject {
             let port = try await ensureRunning(forGenModelDir: "")
             return (port, lan, nil)
         }
-        guard let dir = resolveModelDir(repo) else {
-            throw GenServerError.modelMissing(repo)
+        if let dir = resolveModelDir(repo) {
+            let port = try await ensureRunning(forGenModelDir: dir)
+            let info = try await loadModel(id: dir)  // registry id = dir basename
+            return (port, info.name, info.name)
         }
-        let port = try await ensureRunning(forGenModelDir: dir)
-        let info = try await loadModel(id: dir)  // registry id = dir basename
-        return (port, info.name, info.name)
+        // A discovered local model (e.g. an external plugin's pack whose layout
+        // differs from standard safetensors) loads directly by its registry id.
+        if hasLocalModel(repo) {
+            let port = try await ensureRunning(forGenModelDir: "")
+            let info = try await loadModel(id: repo)
+            return (port, info.name, info.name)
+        }
+        throw GenServerError.modelMissing(repo)
     }
 
     /// Errors surfaced to the media-gen services.

@@ -67,6 +67,7 @@ fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
 
 pub const Loaded = struct {
     base: bases.Model(Model),
+    batches_decode: bool,
     layers: []Model.Layer = &.{},
     owned: reader.Owned = .{},
     /// LFM3-VL's tower and projector; null on a text pack (or one shipped without them).
@@ -103,7 +104,10 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     defer r.close();
     const m = try gpa.create(Loaded);
     errdefer gpa.destroy(m);
-    m.* = .{ .base = .{ .weights = undefined, .shared = bases.Shared.init(c.norm_eps, c.norm_eps), .a = gpa, .s = r.s, .placeholders = ctx.parsed.placeholder_ids } };
+    m.* = .{
+        .base = .{ .weights = undefined, .shared = bases.Shared.init(c.norm_eps, c.norm_eps), .a = gpa, .s = r.s, .placeholders = ctx.parsed.placeholder_ids },
+        .batches_decode = ctx.parsed.caps.batches_decode,
+    };
     errdefer m.release();
     // One zero-tail table serves every full layer.
     const full_freqs = try zeroTailWavelengths(c.full_rope, c.head_dim);
@@ -122,6 +126,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         .final_norm = final_norm,
         .head = try headOf(&r, m, embed, c.hidden_size, c.tie_word_embeddings),
     };
+    m.base.weights.head.independent_rows = true;
     if (c.vision) |v| m.tower = try vision.Tower.load(ctx, v, c.block_json, &m.owned);
     if (c.audio) |a| m.speech = try audio.Tower.load(ctx, a, c.block_json, &m.owned);
     if (c.speech != null) m.codec = try codec.Codec.load(ctx, &m.owned);
@@ -138,7 +143,9 @@ fn norm(m: *Loaded, r: *reader.Reader, comptime fmt: []const u8, i: u32) !Array 
 
 fn proj(r: *reader.Reader, comptime fmt: []const u8, i: u32, in_dim: u32) !Linear {
     var nb: [256]u8 = undefined;
-    return r.proj(try r.name(&nb, fmt, .{i}), in_dim);
+    var l = try r.proj(try r.name(&nb, fmt, .{i}), in_dim);
+    l.independent_rows = true;
+    return l;
 }
 
 fn loadLayer(m: *Loaded, r: *reader.Reader, c: *const config.Config, i: u32, full_freqs: Array) !Model.Layer {
@@ -198,7 +205,8 @@ fn mlpOf(m: *Loaded, r: *reader.Reader, c: *const config.Config, i: u32) !b.mlp.
     var gate = try proj(r, "layers.{d}.feed_forward.w1", i, c.hidden_size);
     var up = try proj(r, "layers.{d}.feed_forward.w3", i, c.hidden_size);
     const down = try proj(r, "layers.{d}.feed_forward.w2", i, c.intermediate_size);
-    const gu = if (gate.s.ctx != null) try reader.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
+    var gu = if (gate.s.ctx != null) try reader.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
+    gu.lin.independent_rows = true;
     for ([_]Linear{ gate, up, down }) |l| try m.owned.linear(l);
     return .{ .gate = gate, .up = up, .down = down, .gu = gu };
 }
@@ -243,6 +251,8 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
+    // The shared base supports batching, but only some packs advertise it.
+    if (f.mode == .batched_rows and !m.batches_decode) return .refuse(.unsupported, "forward mode not declared");
     return run_mod.tableForward(Model, &m.base, f, out);
 }
 

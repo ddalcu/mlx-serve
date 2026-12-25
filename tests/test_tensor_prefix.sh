@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # bash tests/test_tensor_prefix.sh http://127.0.0.1:11234 [model] [batched]
-# Running --dist tensor group with an AuxHooks plugin, RAM enabled and --prefix-cache-entries >= 2.
+# Running --dist tensor group with an AuxHooks plugin or a model whose caches the host keeps (llama, qwen3, nemochonk
+# without its MTP head), RAM enabled and --prefix-cache-entries >= 2. The host's own hooks keep a prompt up to 31 tokens
+# before its end.
 # `batched` for a plugin with batched slots (server with --metrics): the restored prompt must also share a step with
 # another request.
 set -euo pipefail
@@ -26,11 +28,12 @@ for pass in cold warm; do
         result=$(complete_prompt "${prompts[$i]}")
         echo "$pass $i $result"
         if [[ $pass == cold ]]; then
-            jq -e '.prompt > 1 and .cached == 0 and .count > 0 and (.tokens | length) == .count' <<<"$result" >/dev/null
+            # A server that ran this before restores the few tokens the prompts share.
+            jq -e '.prompt > 1 and .cached < .prompt / 2 and .count > 0 and (.tokens | length) == .count' <<<"$result" >/dev/null
             cold[$i]=$result
         else
             jq -e --argjson first "${cold[$i]}" '
-                .cached == .prompt - 1 and . == ($first | .cached = .prompt - 1)' <<<"$result" >/dev/null
+                .cached > 0 and .cached >= .prompt - 31 and (.cached as $c | . == ($first | .cached = $c))' <<<"$result" >/dev/null
         fi
     done
 done
@@ -45,10 +48,21 @@ warm=$(complete_prompt "${prompts[0]}" 96 null)
 beside=$(cat <&3)
 echo "beside $beside"
 echo "warm 0 $warm"
-jq -e '.cached == 0 and .count > 0' <<<"$beside" >/dev/null
-jq -e --argjson first "${cold[0]}" '.cached == .prompt - 1 and (.text | startswith($first.tokens[0]))' <<<"$warm" >/dev/null
+jq -e '.cached < .prompt / 2 and .count > 0' <<<"$beside" >/dev/null
+jq -e --argjson first "${cold[0]}" '.cached > 0 and .cached >= .prompt - 31 and (.text | startswith($first.tokens[0]))' <<<"$warm" >/dev/null
 if [[ ${3:-} == batched ]] && ! grep -qx '[2-9]' "$peak"; then
     [[ -s $peak ]] && echo "FAIL: no step held both requests" || echo "FAIL: no /metrics: start the server with --metrics"
     exit 1
 fi
+# Three questions about one long log: the third is answered from the log the first two read. A model with recurrent
+# states saves it with the second. They part more than 31 tokens before the end, past what the first prompt keeps.
+rules="Answer in one short sentence, use only the lines above, give the number of the line you took it from, and do not
+repeat the question or any other line of the log, even if you are not sure which line is meant."
+log="Log $run"
+for i in {1..600}; do log+=$'\n'"$i worker $((i * 7919 % 97)) took $((i * 104729 % 9973)) ms"; done
+for question in "Which worker is in the last line?" "How long did line 12 take?" "How many lines are there?"; do
+    shared=$(complete_prompt "$log"$'\n'"$question $rules" 4)
+    echo "shared $shared"
+done
+jq -e '.prompt > 5000 and .cached >= 4096' <<<"$shared" >/dev/null || { echo "FAIL: the third prompt read the shared log again"; exit 1; }
 echo "PASS tensor prefix"

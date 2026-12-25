@@ -1636,6 +1636,23 @@ test "markControlTokens: an unused media placeholder slot (0) marks no token, no
     try testing.expect((try tok.markControlTokens(a, "x<unk>", .{ .ids = &.{ 900, 0, 0 } })) == null);
 }
 
+test "markControlTokens: a marker inside a control spelling cannot hide it from the scan" {
+    const a = testing.allocator;
+    var tok = try controlTestTokenizer(a);
+    defer tok.deinit();
+    const S = Tokenizer.CONTROL_START;
+    const E = Tokenizer.CONTROL_END;
+    // The last one splits a marker with a marker: dropping the inner one joins the outer one's bytes.
+    for ([_][]const u8{ "a<|im_" ++ S ++ "end|>b", "a<|im_" ++ E ++ "end|>b", "a<|im_" ++ S[0..2] ++ E ++ S[2..] ++ "end|>b" }) |content| {
+        const marked = (try tok.markControlTokens(a, content, .{ .template = "{{ content }}" })).?;
+        defer a.free(marked);
+        try testing.expectEqualStrings("a" ++ S ++ "<|im_end|>" ++ E ++ "b", marked);
+        const ids = try tok.encodeMarked(a, marked);
+        defer a.free(ids);
+        try testing.expectEqual(@as(usize, 0), std.mem.count(u32, ids, &.{900}));
+    }
+}
+
 test "encodeMarked: a marked token is text, the template's own stay special, a lone marker splits the text" {
     const a = testing.allocator;
     var tok = try controlTestTokenizer(a);

@@ -104,6 +104,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         .vsa = contract,
         .resident = h3.Resident.init(gpa),
     };
+    e.resident.owner = e;
     h3.registerResident(&e.resident);
     return e;
 }
@@ -710,7 +711,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .total_ram = mem.total,
         .gpu_limit = mem.gpu_limit,
         .gpu_active = mem.gpu_active,
-        .weights_page = mlx.cudaAvailable(),
+        .weights_page = mlx.weightsPage(),
         .activations = activations,
         .encode_held = encode_held,
         .init = init.pixels != null,
@@ -729,7 +730,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
                 const cache = bcast_row > 0;
                 break :canvas req.refuseFmt(.too_large, "the canvas does not fit in memory: use a smaller canvas or fewer frames", "{d}x{d} x {d} frames needs ~{d:.1} GB ({d:.1} GB DiT{s} + {d:.1} GB for {d} sequence rows{s}) but {d:.1} GB is available: use a smaller canvas or fewer frames{s}", .{
                     width,                                     height,                                                              shape.frame_count,
-                    @as(f64, @floatFromInt(r.need)) / gb,      @as(f64, @floatFromInt(r.dit)) / gb,                                 if (mlx.cudaAvailable()) " paged to RAM" else "",
+                    @as(f64, @floatFromInt(r.need)) / gb,      @as(f64, @floatFromInt(r.dit)) / gb,                                 if (mlx.weightsPage()) " paged to RAM" else "",
                     @as(f64, @floatFromInt(activations)) / gb, rows,                                                                if (cache) " with the fast recipe's attention cache" else "",
                     @as(f64, @floatFromInt(r.avail)) / gb,     if (cache) ", or \"turbo\", which keeps no attention cache" else "",
                 });
@@ -998,6 +999,12 @@ fn fixtureVaeEncoder(vae: *sdk.tensors.Tensors) !void {
 
 const testing = std.testing;
 
+/// Free RAM the tiny pack's request cannot fit: room for the weights but not the request in one memory, too little for
+/// the weights alone on a discrete CUDA card.
+pub fn noRoom() u64 {
+    return if (mlx.cudaAvailable() and !mlx.cudaIntegrated()) 1024 else 1 << 20;
+}
+
 test "minimax_h3 plugin: a request that names no canvas runs the pack's trained canvas, not a toy one" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1032,7 +1039,7 @@ test "minimax_h3 plugin: a canvas past the live memory is refused before any sta
     defer arena.deinit();
     var pack = try MediaPack.open(arena.allocator());
     defer pack.close();
-    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1 << 20 };
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = noRoom() };
     var buf: [512]u8 = undefined;
     var len: usize = 0;
     const dir = pack.mem.packDir();
@@ -1420,7 +1427,7 @@ test "minimax_h3 plugin: REF2VA pack admits chain_windows and bills continuation
     defer pack.close();
 
     // Verify REF2VA chain_windows: 2 clears pre-load gating and bills target (2*4 + 2*8 = 24) + continuation (2*4 = 8) = 32 rows.
-    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1 << 20 };
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = noRoom() };
     var buf: [512]u8 = undefined;
     var len: usize = 0;
     const dir = pack.mem.packDir();
@@ -1458,7 +1465,7 @@ test "minimax_h3 plugin: ref-only Omni pack enforces chained ref caps and bills 
 
     // 2 ref_videos + chain_windows: 2 clears cap and ref decoding, billing target (2*1 + 2*8 = 18) + 2 ref_videos (4) + continuation (2) = 24 rows.
     const two_vid_body = try std.fmt.allocPrint(a, "{{\"prompt\":\"<Video 1> moves\",\"width\":32,\"height\":32,\"num_frames\":5,\"steps\":2,\"chain_windows\":2,\"ref_videos\":[{{\"frames\":{s}}},{{\"frames\":{s}}}]}}", .{ five_fr, five_fr });
-    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1 << 20 };
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = noRoom() };
     var buf: [512]u8 = undefined;
     var len: usize = 0;
     const dir = pack.mem.packDir();

@@ -577,7 +577,11 @@ struct ModelInfo {
         // voice. Speech is audio-and-not-music; the Music pane's own "music"
         // ask was already exact, because no TTS backend advertises it.
         if capability == "speech" {
-            return capabilities.contains("audio") && !capabilities.contains("music")
+            if let modality { return modality == "speech" }
+            return capabilities.contains("audio")
+                && !capabilities.contains("music")
+                && !capabilities.contains("sound")
+                && !capabilities.contains("chat")
         }
         if capabilities.contains(capability) { return true }
         return capability == "chat" && capabilities.isEmpty

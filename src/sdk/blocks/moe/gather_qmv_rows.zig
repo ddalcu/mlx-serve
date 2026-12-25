@@ -246,6 +246,7 @@ test "moe decode dispatch: single-slot verify widths take the rows arm when enab
 }
 
 test "gatherQmvGateUpRows accepts N=8 K=10" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     moe_rows_fused_override = true;
     defer moe_rows_fused_override = null;
@@ -291,6 +292,7 @@ test "gatherQmvGateUpRows accepts N=8 K=10" {
 }
 
 test "moe rows fused: N=1 is byte-identical to the single-row kernel" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x51F0);
     const rnd = prng.random();
@@ -354,6 +356,7 @@ test "moe rows fused: N=1 is byte-identical to the single-row kernel" {
 }
 
 test "moe rows fused: N=8 K=10 gate/up and down/reduce match N solo calls" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xC0DE);
     const rnd = prng.random();
@@ -376,6 +379,7 @@ test "moe rows fused: N=8 K=10 gate/up and down/reduce match N solo calls" {
 
 // Bar: the rows kernel at a second down width equals the single-row kernel at that width, never the first width's.
 test "moe rows fused: a second down width at the same rows, top-k and N runs its own width" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xC0DF);
     moe_rows_fused_override = true;
@@ -438,7 +442,7 @@ fn moeRowsFusedCase(s: mlx.mlx_stream, rnd: std.Random, E: c_int, hid: c_int, in
 }
 
 test "moe rows fused nvfp4: verify rows with per-expert gate scales match fp32 truth" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x4E5F);
     const rnd = prng.random();
@@ -580,6 +584,7 @@ test "moe rows fused nvfp4: verify rows with per-expert gate scales match fp32 t
 }
 
 test "moe rows fused: rows match solo calls at 8 and at 16 lanes per down row" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x1A4E);
     const rnd = prng.random();

@@ -27,7 +27,8 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 - **qwen4 decode glue runs as `cuda_kernel`s**: the hyper-connection read (`sdk/blocks/hc/hc_cuda.zig`, `hc_decode2`'s two launches: norm + down, up + mix, with the deferred write folded in) and the fp-bank MoE (`sdk/blocks/moe/moe_cuda.zig`: gate+up+SwiGLU, then down with the routing-weighted sum). The MoE kernels include `row_dot`'s arithmetic (`device/row_dot_ops.cuh`, a JIT header the `row_dot` patch installs) and use MLX's own functors, so a decode row is bit-identical to the composed chain; the hc read sums in its own order, no further from an f32 truth than the chain. A multi-row read (MTP verify) loops its rows inside each block, so the hyper-connection weights load once per read, not once per row.
 - **Prefill experts over fp banks run `sdk/blocks/moe/moe_prefill_cuda.zig`**: gate+up+SwiGLU in one launch (x rows read through the routing map), the down GEMM, and the weighted top-k sum. Outputs are bit-identical to the chain: the same `mma.m16n8k16` in `qmm_sm80`'s K order on exact bf16 weights, MLX's functors, MLX's sequential bf16 sum.
 - **Below 4 rows per expert a sorted fp gather runs `row_dot_sorted_kernel`** (`patches/mlx-cuda-sorted-gather-matvec.patch`): a block takes 8 sorted rows and loads a weight row once per run on the same expert, with `row_dot`'s per-row arithmetic at the same threads per row, so the bits are the per-row mat-vec's.
-- **On an integrated GPU prefill runs without CUDA graphs** (`mlx.setCudaGraphs`, `patches/mlx-cuda-graphs-switch.patch`); decode, and the decode ticks interleaved into a prefill, keep them. An MTP round runs without them on every GPU (`nextMtp`): its verify forward is a new graph each round.
+- **On an integrated GPU prefill runs without CUDA graphs** (`mlx.setCudaGraphs`, `patches/mlx-cuda-graphs-switch.patch`); decode, and the decode ticks interleaved into a prefill, keep them. An MTP round runs without them on every GPU (`nextMtp`): its verify forward is a new graph each round. FLUX.2's text encoder, steps and VAE decode drop them on an integrated GPU too (`ops.evalWide`).
+- **FLUX.2 runs its DiT blocks in bf16 with fused glue** (`plugins/flux2/flux.zig`): each f32 LayerNorm is rounded to bf16, because MLX's tensor-core `quantized_matmul` and fused SDPA take no f32. The q/k/v heads and the single block's attention + SwiGLU row (`sdk/blocks/dit/dit_kernels.zig`) are one kernel each, and the VAE's GroupNorm + SiLU, idol's encoder included, is two passes (`sdk/blocks/norms/group_norm.zig`).
 - **A dense router and a quantized weight take 2..8 rows of a verify forward through one weight read** (`patches/mlx-cuda-row-dot-rows.patch`): bf16 `gemv_rows`, and `qmv_rows` through 8 rows on sm_120, where `qmm_sm80`'s tile read the weights again per tile.
 - **On Linux the qwen4 n-gram PLE gather runs on the GPU from a pinned copy of the table** (`plugins/qwen4_exp/ple_gpu.zig` `loadCuda`, `kernels/ple_gather.cu`): the IQ4_NL table is read once into page-locked host memory (10.7 GB for Qwen4-35B-A3B, NOT reclaimable: `MemAvailable` falls by that much) and the kernel hashes and reads rows over PCIe, so a forward needs no host read of its token. Auto takes the Metal arm's room test (weights + table + 16 GB + a 256k-token context fit in RAM, `chooseCudaArm`): native Linux bills weights and prompts against host RAM too (`memoryPool`), so the pinned copy is room every gate loses. `--ple-gpu` forces it, `--no-ple-gpu` keeps the host gather.
 - **The GDN short conv runs `depthwiseConvCuda` at prefill widths**: MLX's grouped conv1d is cuDNN's direct kernel there, ~7 ms per 2048-row chunk. Its own summation order, no further from an f64 truth than cuDNN's.
@@ -50,6 +51,7 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
   - Other devices stay on MLX's `qmm_sm80`.
   - `qmv_cuda` declines unless the weight is 4- or 8-bit affine, group 32/64/128, bf16/f16, and `k % 128 == 0`.
 - **Music DiT linears (ACE-Step, the YuE2 NAR, HeartMuLa's codec) run MXFP8 on sm_100 and later** (LOSSY, on by default, `--no-w8a8` off): `sdk/blocks/linear/mxfp8_cuda.zig` requantizes them at load, replacing the packed weights, and runs MLX's cuBLASLt `qqmm`.
+- **The block linears of FLUX.2, Krea, Qwen-Image and MOSS-Image run MXFP8 there too** (same switch), on sm_120 and sm_121 through a GEMM of our own (`sdk/blocks/linear/gemm_mxfp8_cuda.zig`): the norm hands it FP8 rows, and it writes the heads, the gated activation's rows or the residual sum itself, so no bf16 copy of a stream is made. The FP8 copy is about twice a 4-bit pack's bytes, so `config.fp8` keeps the pack where the copy leaves less than a quarter of the GPU's memory.
 
 ## Memory
 
@@ -168,8 +170,7 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 
 ## Tests
 
-- **The Metal-kernel tests fail on CUDA by design** (~150 names). Judge a change by its failure LIST against main's on the same box, never by the count.
-- **Two rollback tests flake inside the full suite** (`verify rollback permits in-place KV append…`, `offset rollback preserves dense affine growth…`): they share a buffer-identity check that the CUDA pool breaks depending on test order. Each passes alone.
+- **A Metal-kernel test skips on CUDA** (`!mlx.metalKernelsAvailable()` in its guard). Judge a change by its failure LIST against main's on the same box, never by the count.
 
 ## Gotchas
 
@@ -223,6 +224,13 @@ Cause: MLX writes its own JIT kernels to the disk kernel cache but never a `cuda
 Fix: `mlx-cuda-custom-kernel-disk-cache.patch` writes them to the cache (the module name hashes the generated source; the directory is keyed by the MLX stamp), and the hc read takes its row count from the input's shape. A second start: warmup 1.3 s, verify warmup 1.6 s, healthy after 58 s.
 Guard: `a custom CUDA kernel is written to MLX's kernel cache, so the next process loads it instead of compiling it`.
 
+### Every new prompt length compiled another SwiGLU kernel
+
+Defect: on a GB10 the first request of each prompt length took 0.7 s (a 530-token decision) to 1.5 s (a 35B chat model) longer than the next one.
+Cause: `swiglu.cu` took its element count as a template argument, so NVRTC compiled one module per token count.
+Fix: the last block reads the count from the input's shape, as `swiglu_joined.cu` does.
+Guard: `tests/test_cuda_swiglu.sh` (many counts, one module per dtype).
+
 ### Every weight on a DGX Spark read at two thirds of the bandwidth
 
 Defect: Flash Next FP4 decoded at 14 tok/s on a GB10; its `lm_head` gemv took 7.8 ms in the model and 5.3 ms in a microbench of the same shape.
@@ -236,6 +244,13 @@ Defect: on a GB10 Flash Next's prefill GEMMs took 4.2 ms in the server against 1
 Cause: not found. MLX on the GB10 commits a graph per 20 ops or 25 MB of inputs, so prefill launched a small graph per op; clocks, power, carveout, page size, buffer kind and graph shape all checked out, and no isolated graph reproduced it.
 Fix: `mlx_cuda_set_graphs` (`patches/mlx-cuda-graphs-switch.patch`) turns graphs off at runtime, committing pending nodes first; `runPrefill` drops them on an integrated GPU (`mlx.prefillKeepsCudaGraphs`) and `interleaveDecodeTickCb` restores them for its ticks. Outputs are unchanged: the same kernels launch either way.
 Guard: `setCudaGraphs: work evaluated with the graphs off, on and off again is bit-identical`.
+
+### A media job ran slower with a second model loaded
+
+Defect: on a GB10 a Krea image took 8.7 s instead of 7.2 s once an 8B embedding model was loaded beside it.
+Cause: MLX counts the whole process against its memory limit, and a media job set that to its own model's estimate. With more than that already active, MLX keeps almost no freed buffers for reuse and waits for running work.
+Fix: the limit adds what the other loaded models and paused chats really hold. It stays within MLX's own limit, less what the process cannot get of the device and the headroom a load wants, since a failed CUDA allocation throws without freeing the buffer pool (`JobRoom`). A card without that room keeps the estimate.
+Guard: `a media job's memory limit is its estimate plus what the others really hold, within reach`.
 
 ### ModelOpt's FP8 linears read from managed memory
 

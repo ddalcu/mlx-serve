@@ -59,7 +59,7 @@ curl http://localhost:11234/v1/responses \
 - `POST /v1/completions` —— 文本补全；`prompt` 可以是字符串或 token id（`[1, 2, 3]`，lm-eval 就这样发送），每个请求一个 prompt。`echo: true` 会在补全前返回 prompt，带 `logprobs` 时还返回每个 prompt token 的 logprob（第一个为 `null`）；不能与 `stream` 同用
 - `POST /v1/embeddings` —— 文本嵌入（BERT、EmbeddingGemma，以及 Qwen3-Embedding 这类末位 Token 池化模型；池化方式跟随检查点的 sentence-transformers 元数据，`dimensions` 会截断并重新归一化；EmbeddingGemma 2 需要把任务前缀写在文本里，查询用 `task: search result | query: …`，文档用 `title: none | text: …`）。EmbeddingGemma 2 还能嵌入图片和视频：用 `messages`（一个提示得到一个向量，与 vLLM 的对话式嵌入相同）代替 `input`，其中可含 `{"type": "text"}`、`{"type": "image_url", "image_url": {"url": "data:image/png;base64,…"}}` 和 `{"type": "video_url", "video_url": {"frames": ["data:image/jpeg;base64,…", …]}}`。各部分按顺序拼接（system 消息在前，与模型自带模板一致），图片保持宽高比并缩放到 280 个软 token，视频帧为 140 个（取自 `processor_config.json`），更长的视频最多保留 32 帧，整个提示必须落在 8192 个 token 的窗口内。不会抓取远程 URL，音频会被明确拒绝。
 - `POST /v1/images/generations`、`POST /v1/images/edits` —— 图像生成与按指令编辑；edits 端点采用 OpenAI SDK 的 multipart 形态（`client.images.edit`），包括用重复的 `image[]` 传多张参考图。在 `/v1/images/generations` 上传 `"stream": true` 时选传 `"preview": true`，可为每个去噪 `progress` 事件附上一张 Latent2RGB JPEG（`preview_max_side` 默认 256，`0` 为潜空间原尺寸；支持 MiniMax-H3-Image、FLUX.2、MOSS-Image、Krea、Qwen-Image、Ming-Image，不支持 Mage-Flow）
-- `POST /v1/audio/speech` —— Qwen3-TTS（`ref_audio` 克隆音色）或 Kokoro（`voice` 从 54 种音色中挑选或混合），输出 WAV
+- `POST /v1/audio/speech` —— Qwen3-TTS（`ref_audio` 克隆音色，再加 `ref_text` 则连同语气一起克隆）或 Kokoro（`voice` 从 54 种音色中挑选或混合），输出 WAV
 - `POST /v1/audio/transcriptions` —— 用 Qwen3-ASR（mlx-community 的 `Qwen3-ASR-0.6B`/`1.7B`）把语音转成文字，采用 OpenAI SDK 的 multipart 表单：WAV 格式的 `file`（任意采样率和声道数，最长 20 分钟），可选 `language`（ISO 代码或语言名；省略时由模型识别）、`prompt`（人名等上下文）、`temperature`，`response_format` 为 `json`、`text`、`verbose_json`、`srt` 或 `vtt`，以及 `timestamp_granularities[]`（`word` 会加上 `words`）。时间由 Qwen3-ForcedAligner（`mlx-community/Qwen3-ForcedAligner-0.6B-8bit`，以 `alignment` 能力列出，请求需要时间时才加载）给出：`verbose_json` 的分段止于句末和停顿，每个词带 `start`/`end`，`srt`/`vtt` 就是这些分段；超过 180 秒的音频在最安静处切开，逐段识别并对齐，与官方工具一致。支持中文、粤语、英语、德语、西班牙语、法语、意大利语、葡萄牙语、俄语、韩语和日语；其他语言或磁盘上没有对齐模型时，整段音频为一个分段（没有对齐模型时 `srt`/`vtt` 返回指明原因的 400）。不支持 `stream`；其他音频格式会返回指明原因的 400
 - `POST /v1/audio/music-generations` —— 文生音乐，输出 WAV：ACE-Step（48 kHz 立体声，快）MiniMax Music 3（必须提供 `lyrics`，44.1 kHz，歌曲最长六分钟）或 YuE2（必须提供 `lyrics`，48 kHz，先写可编辑的 ABC 乐谱：`cot` 与 `abc`）
 - `POST /v1/video/generations` —— LTX-Video 2.3 / 2.5 或 MiniMax-H3；base64 的 `rgb8` 帧加 `pcm_s16le` 音频，封装由你自己完成。LTX 2.5 传 `"decoder": "diffusion"` 可使用更锐利的 diffusion 解码器；较长的 H3 片段通过 `chain_windows` 串联。在 `"stream": true` 时选传 `"preview": true`，会给每个去噪 `progress` 事件附上一张 Latent2RGB JPEG（`preview_frames`、`preview_max_side`）
@@ -72,11 +72,12 @@ curl http://localhost:11234/v1/responses \
 
 每个媒体端点都接受 `"stream": true`，以获得以 base64 `complete` 载荷收尾的 SSE 进度。图像和视频流还接受 `"preview": true`，在每个去噪步骤给出一张廉价的 JPEG（默认关闭；cached-velocity 的 H3 视频步骤不带预览，Mage-Flow 图像模型没有 Latent2RGB 映射表）。媒体 LoRA 在各处都只用一套文法：`lora_paths` + `lora_scales`，最多 8 个，依次叠加。这些路径是服务器磁盘上的文件，所以只有服务器本机上的客户端可以发送；来自其他客户端（局域网共享、`--api-key`）的请求一旦带上它们就返回 403。
 
-### Qwen3-TTS 音色克隆的限制
+### Qwen3-TTS 音色克隆
 
-在 `POST /v1/audio/speech` 上，Qwen3-TTS 使用 `ref_audio`（base64 编码的 WAV）提取说话人嵌入，并不使用参考音频的转录文本进行条件生成：
+在 `POST /v1/audio/speech` 上，Qwen3-TTS 的 Base 模型从 `ref_audio`（base64 编码的 24 kHz 单声道 16 位 WAV）克隆音色。只传音频时只决定音色；再传 `ref_text`（该音频的准确转录文本），模型会接着这段录音往下说，语速和情绪也会延续：
 
 - `language` 指定朗读语言：取值为检查点 `talker_config.codec_language_id` 中的名称（不区分大小写，如 `english`、`portuguese`、`spanish`）。省略或传 `auto` 时，与以前一样由模型根据文本推断语言。其他取值（包括方言键）返回 HTTP 400。当文本可能被误认为相近语言时（例如巴西葡萄牙语被读成西班牙语发音），请指定该字段。
-- 后端不读取 `ref_text`；参考音频的转录文本不参与音色克隆的条件生成。
+- `ref_text` 要求 `ref_audio` 不超过 30 秒，且模型带有语音分词器的编码器（mlx-community 的 Base 模型都带）；否则返回 HTTP 400。请逐字写出音频内容。省略或传空字符串时只克隆音色。
+- 若要在多段参考音频之间无延迟切换，先对每一段各发送一次 `"warm_only": true`（如使用 `ref_text` 也一并发送）。此时不会合成语音，返回 `{"warmed":true,"cache":"miss"}`，若该音频已就绪则为 `"hit"`。之后每句话都带上相同的 `ref_audio` 和 `ref_text`。服务器保留最近使用的 8 段音频，直到模型卸载。
 - 非空的 `ref_audio` 必须是可解码的 WAV，且模型必须具有说话人编码器。无效的 base64/WAV 或缺少编码器时，会在合成开始或发送 SSE 响应头之前返回 HTTP 400。省略 `ref_audio`（或传空字符串）可使用默认音色。
 - 若要检查参考音频而不生成语音，可向同一端点发送 `"warm_only": true` 和 `ref_audio`。参考音频缺失或无法解码、或模型没有说话人编码器时，会返回 HTTP 400，而不是静默回退。这只检查参考音频的处理，不验证发音或口音质量。

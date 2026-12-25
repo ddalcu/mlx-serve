@@ -35,11 +35,13 @@ const residual_norm = @import("../../sdk/blocks/norms/residual_norm.zig");
 const qk_norm_rope = @import("../../sdk/blocks/rope/qk_norm_rope.zig");
 const wav_mod = @import("../../sdk/media/wav.zig");
 const sse = @import("../../sdk/media/progress.zig");
+const max_lanes = @import("../../abi/media.zig").max_speakers;
 const ops = @import("../../mlx/ops.zig");
 const gelu_block = @import("../../sdk/blocks/mlp/gelu.zig");
 const snake_block = @import("../../sdk/blocks/vae/snake.zig");
 const oobleck = @import("../../sdk/blocks/vae/oobleck.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
+const encoder = @import("encoder.zig");
 
 const Weights = model_mod.Weights;
 
@@ -350,28 +352,27 @@ inline fn transpose(x: mlx.mlx_array, axes: []const c_int, s: S) !mlx.mlx_array 
 
 /// Concatenate a slice of arrays along `axis`.
 fn concat(arrs: []const mlx.mlx_array, axis: c_int, s: S) !mlx.mlx_array {
-    const vec = mlx.mlx_vector_array_new();
+    const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
     defer _ = mlx.mlx_vector_array_free(vec);
-    for (arrs) |a| _ = mlx.mlx_vector_array_append_value(vec, a);
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_concatenate_axis(&out, vec, axis, s));
     return out;
 }
 
-/// Slice `x` [1, L, H] along axis 1 → [1, stop-start, H].
+/// Slice `x` [B, L, H] along axis 1 → [B, stop-start, H].
 fn sliceSeq(x: mlx.mlx_array, start: c_int, stop: c_int, hidden: c_int, s: S) !mlx.mlx_array {
     const st = [_]c_int{ 0, start, 0 };
-    const sp = [_]c_int{ 1, stop, hidden };
+    const sp = [_]c_int{ mlx.getShape(x)[0], stop, hidden };
     const stride = [_]c_int{ 1, 1, 1 };
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_slice(&out, x, &st, 3, &sp, 3, &stride, 3, s));
     return out;
 }
 
-/// Slice `x` [1, 1, N] along its last axis → [1, 1, stop-start] (a view).
+/// Slice `x` [B, 1, N] along its last axis → [B, 1, stop-start] (a view).
 fn sliceLast(x: mlx.mlx_array, start: c_int, stop: c_int, s: S) !mlx.mlx_array {
     const st = [_]c_int{ 0, 0, start };
-    const sp = [_]c_int{ 1, 1, stop };
+    const sp = [_]c_int{ mlx.getShape(x)[0], 1, stop };
     const stride = [_]c_int{ 1, 1, 1 };
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_slice(&out, x, &st, 3, &sp, 3, &stride, 3, s));
@@ -399,7 +400,7 @@ fn embed(table: mlx.mlx_array, ids: []const i32, hidden: u32, s: S) !mlx.mlx_arr
     return reshape(taken, &out_shape, s);
 }
 
-/// `embed` for a GPU-resident `[1]` i32 id (a lazily sampled token): the same
+/// `embed` for a GPU-resident `[B]` i32 id (a lazily sampled token): the same
 /// `take_axis` + native-width reshape, so a cached row is bit-identical to the
 /// host-id path.
 fn embedIdArr(table: mlx.mlx_array, id_arr: mlx.mlx_array, s: S) !mlx.mlx_array {
@@ -408,7 +409,7 @@ fn embedIdArr(table: mlx.mlx_array, id_arr: mlx.mlx_array, s: S) !mlx.mlx_array 
     try mlx.check(mlx.mlx_take_axis(&taken, table, id_arr, 0, s));
     const tsh = mlx.getShape(table);
     const H: c_int = if (tsh.len > 0) tsh[tsh.len - 1] else 0;
-    const out_shape = [_]c_int{ 1, 1, H };
+    const out_shape = [_]c_int{ -1, 1, H };
     return reshape(taken, &out_shape, s);
 }
 
@@ -584,6 +585,19 @@ const TtsLinear = struct {
             _ = mlx.mlx_array_free(self.biases);
         }
         if (self.add_bias) |b| _ = mlx.mlx_array_free(b);
+    }
+
+    // A weight batch axis keeps Metal on the same reduction as each
+    // independent row. Flattening B into L switches to qmv_wide and changes
+    // seeded codec tokens. Build the views once for the predictor.
+    fn batchAxis(self: *TtsLinear, s: S) !void {
+        if (!self.quantized) return;
+        for ([_]*mlx.mlx_array{ &self.w, &self.scales, &self.biases }) |a| {
+            var view = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_expand_dims(&view, a.*, 0, s));
+            _ = mlx.mlx_array_free(a.*);
+            a.* = view;
+        }
     }
 
     fn forward(self: *const TtsLinear, x: mlx.mlx_array, s: S) !mlx.mlx_array {
@@ -787,12 +801,47 @@ fn qwenStackForward(x_in: mlx.mlx_array, layers: []const QwenLayer, final_norm: 
 
 // ── KV-cached forward (matches Python's incremental path bit-for-bit) ──
 
+// MLX promotes a bf16 weight for every use with f32 activations. Keep that
+// exact cast for this utterance and always use the original for bf16 rows.
+fn weightFor(slot: *mlx.mlx_array, weight: mlx.mlx_array, x: mlx.mlx_array, s: S) !mlx.mlx_array {
+    if (ops.dtype(x) != .float32 or ops.dtype(weight) != .bfloat16) return weight;
+    if (slot.ctx == null) slot.* = try castTo(weight, .float32, s);
+    return slot.*;
+}
+
+const AffineCache = struct {
+    scales: mlx.mlx_array = .{ .ctx = null },
+    biases: mlx.mlx_array = .{ .ctx = null },
+
+    fn deinit(self: *AffineCache) void {
+        if (self.scales.ctx != null) _ = mlx.mlx_array_free(self.scales);
+        if (self.biases.ctx != null) _ = mlx.mlx_array_free(self.biases);
+    }
+
+    fn forward(self: *AffineCache, lin: *const TtsLinear, x: mlx.mlx_array, s: S) !mlx.mlx_array {
+        if (!lin.quantized or ops.dtype(x) != .float32) return lin.forward(x, s);
+        var wide = lin.*;
+        wide.scales = try weightFor(&self.scales, lin.scales, x, s);
+        wide.biases = try weightFor(&self.biases, lin.biases, x, s);
+        return wide.forward(x, s);
+    }
+};
+
 /// Per-layer K/V cache. K/V are `[1, kv_heads, T, head_dim]` (post-RoPE for K).
 const LayerCache = struct {
     k: ?mlx.mlx_array = null,
     v: ?mlx.mlx_array = null,
 
-    fn deinit(self: *LayerCache) void {
+    qkv: AffineCache = .{},
+    o: AffineCache = .{},
+    gu: AffineCache = .{},
+    down: AffineCache = .{},
+    q_norm: mlx.mlx_array = .{},
+    k_norm: mlx.mlx_array = .{},
+    post_norm: mlx.mlx_array = .{},
+    next_norm: mlx.mlx_array = .{},
+
+    fn reset(self: *LayerCache) void {
         if (self.k) |k| _ = mlx.mlx_array_free(k);
         if (self.v) |v| _ = mlx.mlx_array_free(v);
         self.k = null;
@@ -804,6 +853,10 @@ const LayerCache = struct {
 const StackCache = struct {
     layers: []LayerCache,
     offset: u32 = 0,
+    // Each frame restarts the predictor at the same two-token prefix.
+    // The mask and the 14 one-position RoPE probes are input-independent.
+    pair_mask: mlx.mlx_array = .{},
+    angles: [16]mlx.mlx_array = @splat(.{}),
 
     fn init(allocator: std.mem.Allocator, n: usize) !StackCache {
         const ls = try allocator.alloc(LayerCache, n);
@@ -811,7 +864,20 @@ const StackCache = struct {
         return .{ .layers = ls, .offset = 0 };
     }
     fn deinit(self: *StackCache, allocator: std.mem.Allocator) void {
-        for (self.layers) |*l| l.deinit();
+        if (self.pair_mask.ctx != null) _ = mlx.mlx_array_free(self.pair_mask);
+        for (self.angles) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (self.layers) |*l| {
+            l.reset();
+            l.qkv.deinit();
+            l.o.deinit();
+            l.gu.deinit();
+            l.down.deinit();
+            inline for (.{ l.q_norm, l.k_norm, l.post_norm, l.next_norm }) |w| {
+                if (w.ctx != null) _ = mlx.mlx_array_free(w);
+            }
+        }
         allocator.free(self.layers);
     }
 };
@@ -824,47 +890,22 @@ const StackCache = struct {
 /// row at this frame's offset + the eps scalar, shared by every layer.
 const FusedQkCtx = struct { angles: mlx.mlx_array, eps_arr: mlx.mlx_array };
 
-/// The layer's output and the NEXT layer's input norm of it (`next_norm` = the following layer's input norm, or the
-/// stack's final one); one fused dispatch where the kernel takes it.
-const LayerOut = struct { x: mlx.mlx_array, normed: mlx.mlx_array };
+const CacheRow = struct {
+    cache: *StackCache,
+    fused: ?FusedQkCtx = null,
+    owns_angles: bool = false,
+};
 
-/// `xn` = `rms(x, input_norm)` when the previous layer already made it. Caller frees both outputs.
-fn qwenLayerCached(x: mlx.mlx_array, xn_in: ?mlx.mlx_array, next_norm: mlx.mlx_array, layer: *const QwenLayer, d: QwenDims, lc: *LayerCache, offset: u32, fused_qk: ?*const FusedQkCtx, s: S) !LayerOut {
-    const L: c_int = mlx.getShape(x)[1];
+fn cachedAttention(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, layer: *const QwenLayer, d: QwenDims, row: CacheRow, depth: usize, mask: ?mlx.mlx_array, s: S) !mlx.mlx_array {
+    const lc = &row.cache.layers[depth];
+    const offset = row.cache.offset;
+    const fused_qk = row.fused;
+    const B = mlx.getShape(q)[0];
+    const L = mlx.getShape(q)[1];
     const heads: c_int = @intCast(d.heads);
     const kv: c_int = @intCast(d.kv);
     const hd: c_int = @intCast(d.head_dim);
-
-    var xn_own: ?mlx.mlx_array = null;
-    defer if (xn_own) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    const xn = xn_in orelse blk: {
-        xn_own = try rms(x, layer.input_norm, d.eps, s);
-        break :blk xn_own.?;
-    };
-
-    var q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q);
-    var k = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k);
-    var v = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(v);
-    if (L == 1 and layer.qkv != null) {
-        const y = try layer.qkv.?.forward(xn, s);
-        defer _ = mlx.mlx_array_free(y);
-        const qd = heads * hd;
-        const kd = kv * hd;
-        q = try sliceLast(y, 0, qd, s);
-        k = try sliceLast(y, qd, qd + kd, s);
-        v = try sliceLast(y, qd + kd, qd + 2 * kd, s);
-    } else {
-        q = try layer.q.forward(xn, s);
-        k = try layer.k.forward(xn, s);
-        v = try layer.v.forward(xn, s);
-    }
-
-    const v4 = try reshape(v, &[_]c_int{ 1, L, kv, hd }, s);
+    const v4 = try reshape(v, &[_]c_int{ B, L, kv, hd }, s);
     defer _ = mlx.mlx_array_free(v4);
     const vt = try transpose(v4, &[_]c_int{ 0, 2, 1, 3 }, s);
     defer _ = mlx.mlx_array_free(vt);
@@ -887,16 +928,16 @@ fn qwenLayerCached(x: mlx.mlx_array, xn_in: ?mlx.mlx_array, next_norm: mlx.mlx_a
         }
     }
     if (!fused_done) {
-        const q4 = try reshape(q, &[_]c_int{ 1, L, heads, hd }, s);
+        const q4 = try reshape(q, &[_]c_int{ B, L, heads, hd }, s);
         defer _ = mlx.mlx_array_free(q4);
-        const qn = try rms(q4, layer.q_norm, d.eps, s);
+        const qn = try rms(q4, try weightFor(&lc.q_norm, layer.q_norm, q4, s), d.eps, s);
         defer _ = mlx.mlx_array_free(qn);
         const qt = try transpose(qn, &[_]c_int{ 0, 2, 1, 3 }, s);
         defer _ = mlx.mlx_array_free(qt);
 
-        const k4 = try reshape(k, &[_]c_int{ 1, L, kv, hd }, s);
+        const k4 = try reshape(k, &[_]c_int{ B, L, kv, hd }, s);
         defer _ = mlx.mlx_array_free(k4);
-        const kn = try rms(k4, layer.k_norm, d.eps, s);
+        const kn = try rms(k4, try weightFor(&lc.k_norm, layer.k_norm, k4, s), d.eps, s);
         defer _ = mlx.mlx_array_free(kn);
         const kt = try transpose(kn, &[_]c_int{ 0, 2, 1, 3 }, s);
         defer _ = mlx.mlx_array_free(kt);
@@ -925,27 +966,66 @@ fn qwenLayerCached(x: mlx.mlx_array, xn_in: ?mlx.mlx_array, next_norm: mlx.mlx_a
     var attn = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(attn);
     const null_arr = mlx.mlx_array{ .ctx = null };
-    if (offset == 0 and L > 1) {
-        // Prefill: explicit additive causal mask (matches the mlx_audio path,
-        // which passes create_additive_causal_mask(L) rather than the fused
-        // "causal" mode — the two differ in bf16 reduction order).
-        const mask = try buildAdditiveCausalMask(L, s);
-        defer _ = mlx.mlx_array_free(mask);
-        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn, qr, full_k, full_v, scale, "array", mask, null_arr, false, s));
-    } else {
-        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn, qr, full_k, full_v, scale, "", null_arr, null_arr, false, s));
-    }
+    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn, qr, full_k, full_v, scale, if (mask != null) "array" else "", mask orelse null_arr, null_arr, false, s));
 
     // One position: [1,H,1,D] is already [1,1,H*D].
     const at = if (L == 1) attn else try transpose(attn, &[_]c_int{ 0, 2, 1, 3 }, s);
     defer if (L != 1) {
         _ = mlx.mlx_array_free(at);
     };
-    const af = try reshape(at, &[_]c_int{ 1, L, heads * hd }, s);
-    defer _ = mlx.mlx_array_free(af);
-    const o = try layer.o.forward(af, s);
+    return reshape(at, &[_]c_int{ B, L, heads * hd }, s);
+}
+
+/// The layer's output and the NEXT layer's input norm of it (`next_norm` = the following layer's input norm, or the
+/// stack's final one); one fused dispatch where the kernel takes it.
+const LayerOut = struct { x: mlx.mlx_array, normed: mlx.mlx_array };
+
+/// `xn` = `rms(x, input_norm)` when the previous layer already made it. Caller frees both outputs.
+fn qwenLayerCached(x: mlx.mlx_array, xn_in: ?mlx.mlx_array, next_norm: mlx.mlx_array, layer: *const QwenLayer, d: QwenDims, rows: []const CacheRow, depth: usize, mask: ?mlx.mlx_array, s: S) !LayerOut {
+    const lc = &rows[0].cache.layers[depth];
+    const B = mlx.getShape(x)[0];
+    const L: c_int = mlx.getShape(x)[1];
+    const heads: c_int = @intCast(d.heads);
+    const kv: c_int = @intCast(d.kv);
+    const hd: c_int = @intCast(d.head_dim);
+
+    var xn_own: ?mlx.mlx_array = null;
+    defer if (xn_own) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const xn = xn_in orelse blk: {
+        xn_own = try rms(x, layer.input_norm, d.eps, s);
+        break :blk xn_own.?;
+    };
+
+    var graph = ops.Graph.init(std.heap.c_allocator, s);
+    defer graph.deinit();
+    const af = if (L == 1 and layer.qkv != null) blk: {
+        const y = try graph.adopt(try lc.qkv.forward(&layer.qkv.?, xn, s));
+        const qd = heads * hd;
+        const kd = kv * hd;
+        // The predictor shares one position across the whole batch.
+        // Talkers have different prefix lengths. Only attention needs
+        // individual rows; do not pad or reorder anyone's history.
+        var parts: [max_lanes]mlx.mlx_array = undefined;
+        for (rows, 0..) |row, i| {
+            const lo: c_int = @intCast(i);
+            const hi = if (rows.len == 1) B else lo + 1;
+            const q = try graph.slice(y, &.{ lo, 0, 0 }, &.{ hi, 1, qd });
+            const k = try graph.slice(y, &.{ lo, 0, qd }, &.{ hi, 1, qd + kd });
+            const v = try graph.slice(y, &.{ lo, 0, qd + kd }, &.{ hi, 1, qd + 2 * kd });
+            parts[i] = try graph.adopt(try cachedAttention(q, k, v, layer, d, row, depth, mask, s));
+        }
+        break :blk if (rows.len == 1) parts[0] else try graph.concat(parts[0..rows.len], 0);
+    } else blk: {
+        const q = try graph.adopt(try layer.q.forward(xn, s));
+        const k = try graph.adopt(try layer.k.forward(xn, s));
+        const v = try graph.adopt(try layer.v.forward(xn, s));
+        break :blk try graph.adopt(try cachedAttention(q, k, v, layer, d, rows[0], depth, mask, s));
+    };
+    const o = try lc.o.forward(&layer.o, af, s);
     defer _ = mlx.mlx_array_free(o);
-    const hr = try addRmsNorm(x, o, layer.post_norm, d, s);
+    const hr = try addRmsNorm(x, o, try weightFor(&lc.post_norm, layer.post_norm, o, s), d, s);
     const h1 = hr.sum;
     defer _ = mlx.mlx_array_free(h1);
 
@@ -954,7 +1034,7 @@ fn qwenLayerCached(x: mlx.mlx_array, xn_in: ?mlx.mlx_array, next_norm: mlx.mlx_a
     var act = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(act);
     if (L == 1 and layer.gu != null) {
-        const both = try layer.gu.?.forward(hnn, s);
+        const both = try lc.gu.forward(&layer.gu.?, hnn, s);
         defer _ = mlx.mlx_array_free(both);
         if (try fused_activations.swigluJoined(s, both)) |y| {
             _ = mlx.mlx_array_free(act);
@@ -976,9 +1056,9 @@ fn qwenLayerCached(x: mlx.mlx_array, xn_in: ?mlx.mlx_array, next_norm: mlx.mlx_a
         _ = mlx.mlx_array_free(act);
         act = try swiglu(g, u, s);
     }
-    const down = try layer.down.forward(act, s);
+    const down = try lc.down.forward(&layer.down, act, s);
     defer _ = mlx.mlx_array_free(down);
-    const r = try addRmsNorm(h1, down, next_norm, d, s);
+    const r = try addRmsNorm(h1, down, try weightFor(&lc.next_norm, next_norm, down, s), d, s);
     return .{ .x = r.sum, .normed = r.normed };
 }
 
@@ -986,32 +1066,55 @@ fn qwenLayerCached(x: mlx.mlx_array, xn_in: ?mlx.mlx_array, next_norm: mlx.mlx_a
 /// At decode (L==1, hd 128) the exact cos|sin row for this offset is probed
 /// ONCE and every layer takes the fused QK-norm+RoPE dispatch.
 fn qwenStackCached(x_in: mlx.mlx_array, layers: []const QwenLayer, final_norm: mlx.mlx_array, d: QwenDims, cache: *StackCache, s: S) !mlx.mlx_array {
+    return qwenStacks(x_in, layers, final_norm, d, &.{cache}, s);
+}
+
+fn qwenStacks(x_in: mlx.mlx_array, layers: []const QwenLayer, final_norm: mlx.mlx_array, d: QwenDims, caches: []const *StackCache, s: S) !mlx.mlx_array {
+    const cache = caches[0];
     const L: u32 = @intCast(mlx.getShape(x_in)[1]);
-    var fq_ctx: ?FusedQkCtx = null;
-    defer if (fq_ctx) |fq| {
-        _ = mlx.mlx_array_free(fq.angles);
-        _ = mlx.mlx_array_free(fq.eps_arr);
+    // The same additive bf16 mask serves every layer of this prefill.
+    const mask = if (cache.offset != 0 or L <= 1) null else if (L == 2) blk: {
+        if (cache.pair_mask.ctx == null) cache.pair_mask = try buildAdditiveCausalMask(2, s);
+        break :blk cache.pair_mask;
+    } else try buildAdditiveCausalMask(@intCast(L), s);
+    defer if (L != 2) {
+        if (mask) |m| _ = mlx.mlx_array_free(m);
     };
-    if (L == 1 and d.head_dim == 128 and qk_norm_rope.qkNormRopeFusedWanted()) {
-        const angles = try qk_norm_rope.ropeAngleRow(s, 128, mlx.mlx_optional_float.some(d.theta), .{ .ctx = null }, @intCast(cache.offset), std.heap.c_allocator);
-        // MUST be a 0-dim scalar: metal_kernel binds it `constant float&`
-        // (a [1] array binds `constant float*` and the kernel source fails to
-        // COMPILE at dispatch — one request kills the server).
-        fq_ctx = .{ .angles = angles, .eps_arr = mlx.mlx_array_new_float(d.eps) };
+    var buf: [max_lanes]CacheRow = undefined;
+    const rows = buf[0..caches.len];
+    for (rows, caches) |*row, c| row.* = .{ .cache = c };
+    defer for (rows) |row| {
+        if (row.fused) |fq| {
+            if (row.owns_angles) _ = mlx.mlx_array_free(fq.angles);
+        }
+    };
+    if (L == 1 and (rows.len > 1 or mlx.getShape(x_in)[0] == 1) and d.head_dim == 128 and qk_norm_rope.qkNormRopeFusedWanted()) {
+        for (rows) |*row| {
+            const c = row.cache;
+            const pos = c.offset;
+            const angles = if (pos < c.angles.len and c.angles[pos].ctx != null) c.angles[pos] else blk: {
+                const angle = try qk_norm_rope.ropeAngleRow(s, 128, mlx.mlx_optional_float.some(d.theta), .{ .ctx = null }, @intCast(pos), std.heap.c_allocator);
+                if (pos < c.angles.len) c.angles[pos] = angle;
+                break :blk angle;
+            };
+            // eps must stay a zero-dimensional Metal scalar.
+            row.owns_angles = pos >= c.angles.len;
+            row.fused = .{ .angles = angles, .eps_arr = d.eps_arr };
+        }
     }
     var x = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_array_set(&x, x_in));
     var xn: ?mlx.mlx_array = null;
     for (layers, 0..) |*layer, i| {
         const next_norm = if (i + 1 < layers.len) layers[i + 1].input_norm else final_norm;
-        const r = try qwenLayerCached(x, xn, next_norm, layer, d, &cache.layers[i], cache.offset, if (fq_ctx) |*fq| fq else null, s);
+        const r = try qwenLayerCached(x, xn, next_norm, layer, d, rows, i, mask, s);
         _ = mlx.mlx_array_free(x);
         if (xn) |n| _ = mlx.mlx_array_free(n);
         x = r.x;
         xn = r.normed;
     }
     _ = mlx.mlx_array_free(x);
-    cache.offset += L;
+    for (caches) |c| c.offset += L;
     return xn.?;
 }
 
@@ -1107,8 +1210,13 @@ pub const TtsModel = struct {
         language: ?i32 = null,
         /// The instruct turn's token ids (`Synthesizer.buildInstructIds`).
         instruct_ids: ?[]const i32 = null,
+        /// The clip itself, beside its embedding: the talker continues it (Base).
+        clip: ?Clip = null,
         seed: u64 = 0,
     };
+
+    /// A reference clip as the talker reads it: its codes `[T, 16]` and its transcript's token ids.
+    pub const Clip = struct { codes: mlx.mlx_array, text_ids: []const i32 };
 
     /// The talker's first input and the text it still has to read.
     const Prefill = struct {
@@ -1119,8 +1227,8 @@ pub const TtsModel = struct {
     };
 
     /// The reference's input layout: `[instruct] role, codec prefix (+ voice) under tts_pad/tts_bos, text`. A Base
-    /// checkpoint streams its text (first token in the prefix, the rest a position a frame); VoiceDesign and
-    /// CustomVoice read all of it in the prefix, as the reference runs them.
+    /// checkpoint streams its text (first token in the prefix, the rest a position a frame; behind a clip,
+    /// `clipPrompt`); VoiceDesign and CustomVoice read all of it in the prefix, as the reference runs them.
     fn prefill(self: *const TtsModel, input_ids: []const i32, cond: Cond) !Prefill {
         const s = self.s;
         const cfg = &self.cfg;
@@ -1196,6 +1304,15 @@ pub const TtsModel = struct {
         parts[n..][0..2].* = .{ role, combined };
         n += 2;
 
+        if (cond.clip) |clip| {
+            const text = try sliceSeq(text_embed, 3, n_ids - 5, hc, s);
+            defer _ = mlx.mlx_array_free(text);
+            const p = try self.clipPrompt(clip, text, tts_eos, tts_pad, codec_bos);
+            defer _ = mlx.mlx_array_free(p.seq);
+            errdefer _ = mlx.mlx_array_free(p.trailing);
+            parts[n] = p.seq;
+            return .{ .seq = try concat(parts[0 .. n + 1], 1, s), .trailing = p.trailing, .tts_pad = tts_pad };
+        }
         if (cfg.kind == .base) {
             // first_text = text_embed[:, 3:4, :] + codec_bos; trailing = concat([text_embed[:, 4:-5, :], tts_eos])
             const text3 = try sliceSeq(text_embed, 3, 4, hc, s);
@@ -1226,6 +1343,30 @@ pub const TtsModel = struct {
         return .{ .seq = seq, .trailing = try sliceSeq(text_embed, 0, 0, hc, s), .tts_pad = tts_pad };
     }
 
+    /// The reference's `generate_icl_prompt`, streaming: the clip's transcript, the text and tts_eos, a position each
+    /// over codec_bos and the clip's frames. Text past the last frame trails; frames past the last word read tts_pad.
+    fn clipPrompt(self: *const TtsModel, clip: Clip, text: mlx.mlx_array, tts_eos: mlx.mlx_array, tts_pad: mlx.mlx_array, codec_bos: mlx.mlx_array) !struct { seq: mlx.mlx_array, trailing: mlx.mlx_array } {
+        var g = ops.Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        const words = try g.concat(&.{ try g.adopt(try self.projectText(clip.text_ids)), text, tts_eos }, 1);
+        const frames = ops.shape(clip.codes)[0];
+        // The 16 codes of a frame are one position: the sum of their embeddings, in f32 as torch sums bf16.
+        var sum = try g.zeros(&.{ 1, 1 }, .float32);
+        for (0..self.cfg.num_code_groups) |q| {
+            const table = if (q == 0) self.codec_embedding else self.cp_codec_embedding[q - 1];
+            const ids = try g.reshape(try g.sliceAxis(clip.codes, 1, @intCast(q), @intCast(q + 1)), &.{frames});
+            sum = try g.add(sum, try g.take(table, ids, 0));
+        }
+        const heard = try g.expandDims(try g.astype(sum, ops.dtype(self.codec_embedding)), 0);
+        const codec = try g.concat(&.{ codec_bos, heard }, 1);
+        const n_words = ops.shape(words)[1];
+        const n_codec = frames + 1;
+        const read = @min(n_words, n_codec);
+        var over = try g.sliceAxis(words, 1, 0, read);
+        if (n_codec > read) over = try g.concat(&.{ over, try g.broadcast(tts_pad, &.{ 1, n_codec - read, ops.shape(words)[2] }) }, 1);
+        return .{ .seq = g.escape(try g.add(over, codec)), .trailing = g.escape(try g.sliceAxis(words, 1, read, n_words)) };
+    }
+
     /// Generate the `[T, 16]` codebook matrix from text token ids under `cond`. Caller owns the returned slice.
     pub fn generateCodes(self: *TtsModel, input_ids: []const i32, max_frames: u32, progress: ?sse.Progress, cond: Cond) ![][16]u32 {
         const s = self.s;
@@ -1254,10 +1395,12 @@ pub const TtsModel = struct {
         const t_dims = self.talkerDims();
         var talker_cache = try StackCache.init(self.allocator, self.talker_layers.len);
         defer talker_cache.deinit(self.allocator);
+        var predictor_cache = try StackCache.init(self.allocator, self.cp_layers.len);
+        defer predictor_cache.deinit(self.allocator);
 
         var trailing_idx: u32 = 0;
         var frame: u32 = 0;
-        // Pipelined: frame f+1 is built and started before frame f's codes are read, so the GPU never waits on the
+        // Pipelined: frame f+1's talker starts before frame f's codes are read, so the GPU never waits on the
         // host; the repetition penalty's history then lives on the GPU too.
         const pipelined = gpuPredictEnabled() and (pipeline_override orelse true);
         var seen: ?mlx.mlx_array = null;
@@ -1289,7 +1432,7 @@ pub const TtsModel = struct {
                     return error.Cancelled;
                 }
             };
-            const pt0 = std.Io.Timestamp.now(io_prof, .boot);
+            var pt0 = std.Io.Timestamp.now(io_prof, .boot);
             const hidden = try qwenStackCached(input, self.talker_layers, self.talker_norm, t_dims, &talker_cache, s);
             _ = mlx.mlx_array_free(input);
             input = .{ .ctx = null }; // mark freed; reassigned below on the non-break path
@@ -1313,7 +1456,7 @@ pub const TtsModel = struct {
                 defer for (&code_arrs) |*a| {
                     if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
                 };
-                code_arrs[0] = try self.sampleCode0Lazy(logits0, suppress_mask, code0_hist.items, seen, &rng);
+                code_arrs[0] = try self.sampleCode0Lazy(logits0, suppress_mask, code0_hist.items, seen, &rng, frame == 0);
                 if (seen) |old_seen| {
                     const id3 = try reshape(code_arrs[0], &[_]c_int{ 1, 1, 1 }, s);
                     defer _ = mlx.mlx_array_free(id3);
@@ -1327,18 +1470,29 @@ pub const TtsModel = struct {
                 // Start the talker executing while the predictor chain encodes.
                 asyncKick(code_arrs[0]);
 
+                // The new talker is already running. Read the previous frame
+                // here so EOS skips the entire next 15-step predictor.
+                if (pending) |pc| {
+                    pending = null;
+                    defer _ = mlx.mlx_array_free(pc);
+                    talker_ns += @intCast(pt0.untilNow(io_prof, .boot).nanoseconds);
+                    const pt1 = std.Io.Timestamp.now(io_prof, .boot);
+                    const frame_codes = try readIds(pc, 16);
+                    predict_ns += @intCast(pt1.untilNow(io_prof, .boot).nanoseconds);
+                    if (frame_codes[0] == @as(u32, @intCast(cfg.codec_eos))) break;
+                    try codes_list.append(self.allocator, frame_codes);
+                    pt0 = std.Io.Timestamp.now(io_prof, .boot);
+                }
+
                 // Predictor: KV-cached steps first (fewest nodes), then the
                 // compiled full-re-forward chain, then the lazy full
                 // re-forward (the bit-exact kill-switch path).
                 var codes16: mlx.mlx_array = .{ .ctx = null };
                 var codec_sum: mlx.mlx_array = .{ .ctx = null };
                 if (cpCacheEnabled()) {
-                    try self.predictCodesCachedLazy(last_hidden, &code_arrs, &rng);
+                    codec_sum = try self.predictCodesCachedLazy(last_hidden, &code_arrs, &.{&rng}, &predictor_cache);
+                    errdefer _ = mlx.mlx_array_free(codec_sum);
                     codes16 = try concat(&code_arrs, 0, s);
-                    codec_sum = self.sumCodecEmbedsLazy(&code_arrs) catch |e| {
-                        _ = mlx.mlx_array_free(codes16);
-                        return e;
-                    };
                     if (!cp_cache_engaged) {
                         cp_cache_engaged = true;
                         log.info("[tts] KV-cached predictor steps engaged\n", .{});
@@ -1402,37 +1556,21 @@ pub const TtsModel = struct {
                 };
                 defer _ = mlx.mlx_array_free(next_text);
                 const next_input = try addA(next_text, codec_sum, s); // [1,1,H]
-                talker_ns += @intCast(pt0.untilNow(io_prof, .boot).nanoseconds);
 
                 if (pipelined) {
-                    // Start this frame, then read the previous one while it runs.
                     const both = [_]mlx.mlx_array{ codes16, next_input };
                     const vec = mlx.mlx_vector_array_new_data(&both, 2);
                     defer _ = mlx.mlx_vector_array_free(vec);
                     _ = mlx.mlx_async_eval(vec);
                     talker_ns += @intCast(pt0.untilNow(io_prof, .boot).nanoseconds);
                     if (trailing_idx < trailing_len) trailing_idx += 1;
-                    const prev = pending;
                     pending = mlx.mlx_array_new();
                     try mlx.check(mlx.mlx_array_set(&pending.?, codes16));
                     input = next_input;
-                    if (prev) |pc| {
-                        defer _ = mlx.mlx_array_free(pc);
-                        const pt1 = std.Io.Timestamp.now(io_prof, .boot);
-                        const frame_codes = try readIds(pc, 16);
-                        predict_ns += @intCast(pt1.untilNow(io_prof, .boot).nanoseconds);
-                        if (frame_codes[0] == @as(u32, @intCast(cfg.codec_eos))) {
-                            // The frame started behind the EOS one is dropped unread.
-                            _ = mlx.mlx_array_free(pending.?);
-                            pending = null;
-                            break;
-                        }
-                        try codes_list.append(self.allocator, frame_codes);
-                    }
                     continue;
                 }
 
-                // The ONE sync per frame.
+                talker_ns += @intCast(pt0.untilNow(io_prof, .boot).nanoseconds);
                 const pt1 = std.Io.Timestamp.now(io_prof, .boot);
                 const frame_codes = readIds(codes16, 16) catch |e| {
                     _ = mlx.mlx_array_free(next_input);
@@ -1459,7 +1597,7 @@ pub const TtsModel = struct {
                 continue;
             }
 
-            const code0 = try self.sampleCode0(logits0, suppress_mask, code0_hist.items, &rng);
+            const code0 = try self.sampleCode0(logits0, suppress_mask, code0_hist.items, &rng, frame == 0);
             talker_ns += @intCast(pt0.untilNow(io_prof, .boot).nanoseconds);
 
             if (env.get(.TTS_TRACE) != null and frame < 60) std.debug.print("{d} ", .{code0});
@@ -1516,6 +1654,176 @@ pub const TtsModel = struct {
         return codes_list.toOwnedSlice(self.allocator);
     }
 
+    // Talkers project their one-position inputs together. Each owns its
+    // attention history, text position, sampling state and queued frame.
+    pub const VoiceLane = struct {
+        pf: Prefill,
+        clip: ?mlx.mlx_array,
+        cache: StackCache,
+        rng: u64,
+        seen: ?mlx.mlx_array,
+        frames: std.ArrayList([16]u32) = .empty,
+        pending: ?mlx.mlx_array = null,
+        done: bool = false,
+
+        fn init(m: *TtsModel, ids: []const i32, cond: Cond) !VoiceLane {
+            var g = ops.Graph.init(m.allocator, m.s);
+            defer g.deinit();
+            const seen = if (m.cfg.rep_penalty != 1) try g.zeros(&.{ 1, 1, @intCast(m.cfg.codec_vocab) }, .float32) else null;
+            var cache = try StackCache.init(m.allocator, m.talker_layers.len);
+            errdefer cache.deinit(m.allocator);
+            const clip = if (cond.clip) |c| try g.keep(c.codes) else null;
+            return .{
+                .cache = cache,
+                .pf = try m.prefill(ids, cond),
+                .rng = cond.seed,
+                .seen = if (seen) |a| g.escape(a) else null,
+                .clip = if (clip) |c| g.escape(c) else null,
+            };
+        }
+
+        pub fn deinit(l: *VoiceLane, a: std.mem.Allocator) void {
+            l.frames.deinit(a);
+            l.cache.deinit(a);
+            _ = mlx.mlx_array_free(l.pf.seq);
+            _ = mlx.mlx_array_free(l.pf.trailing);
+            _ = mlx.mlx_array_free(l.pf.tts_pad);
+            if (l.clip) |v| _ = mlx.mlx_array_free(v);
+            if (l.seen) |v| _ = mlx.mlx_array_free(v);
+            if (l.pending) |v| _ = mlx.mlx_array_free(v);
+        }
+
+        pub fn accept(l: *VoiceLane, m: *TtsModel) !void {
+            const pending = l.pending orelse return;
+            const codes = try readIds(pending, 16);
+            _ = mlx.mlx_array_free(pending);
+            l.pending = null;
+            if (codes[0] == m.cfg.codec_eos) {
+                l.done = true;
+                return;
+            }
+            try l.frames.append(m.allocator, codes);
+        }
+
+        fn firstCode(l: *VoiceLane, m: *TtsModel, g: *ops.Graph, mask: mlx.mlx_array, last: mlx.mlx_array) !mlx.mlx_array {
+            const s = m.s;
+            const logits = try g.adopt(try m.codec_head.forward(last, s));
+            const code = try g.adopt(try m.sampleCode0Lazy(logits, mask, &.{}, l.seen, &l.rng, l.pending == null and l.frames.items.len == 0));
+            asyncKick(code);
+            if (l.seen) |old| {
+                const id = try g.reshape(code, &.{ 1, 1, 1 });
+                const one = try g.scalar(1, .float32);
+                var seen = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_put_along_axis(&seen, old, id, one, 2, s));
+                _ = mlx.mlx_array_free(old);
+                l.seen = seen;
+            }
+            return code;
+        }
+    };
+
+    pub fn canGroup(self: *const TtsModel) bool {
+        // The exact comparison covers the 1.7B Base affine 8-bit pack.
+        const cfg = self.cfg;
+        if (cfg.kind != .base or cfg.t_hidden != 2048 or cfg.cp_hidden != 1024 or cfg.num_code_groups != 16 or
+            !mlx.streamIsGpu(self.s) or !gpuPredictEnabled() or !cpCacheEnabled() or !(pipeline_override orelse true)) return false;
+        for ([_][]QwenLayer{ self.talker_layers, self.cp_layers }) |layers| for (layers) |*layer| {
+            if (layer.qkv == null or layer.qkv.?.bits != 8 or layer.gu == null or layer.gu.?.bits != 8 or
+                layer.o.bits != 8 or layer.down.bits != 8) return false;
+        };
+        for (self.cp_lm_head) |*head| if (head.bits != 8) return false;
+        return self.cp_small_to_mtp != null and self.cp_small_to_mtp.?.bits == 8;
+    }
+
+    pub const VoiceBatch = struct {
+        cache: StackCache,
+        mask: mlx.mlx_array,
+
+        pub fn init(m: *TtsModel) !VoiceBatch {
+            const mask = try m.buildSuppressMask();
+            errdefer _ = mlx.mlx_array_free(mask);
+            return .{ .mask = mask, .cache = try StackCache.init(m.allocator, m.cp_layers.len) };
+        }
+
+        pub fn deinit(b: *VoiceBatch, a: std.mem.Allocator) void {
+            b.cache.deinit(a);
+            _ = mlx.mlx_array_free(b.mask);
+        }
+
+        pub fn step(b: *VoiceBatch, self: *TtsModel, lanes: []const *VoiceLane) !bool {
+            var g = ops.Graph.init(self.allocator, self.s);
+            defer g.deinit();
+            var hidden: [max_lanes]mlx.mlx_array = undefined;
+            var initial: [max_lanes]mlx.mlx_array = undefined;
+            var keys: [max_lanes]*u64 = undefined;
+            var active: [max_lanes]*VoiceLane = undefined;
+            // Prefill has a variable number of positions. Once a voice
+            // is decoding it contributes exactly one row per frame.
+            var inputs: [max_lanes]mlx.mlx_array = undefined;
+            var caches: [max_lanes]*StackCache = undefined;
+            var count: usize = 0;
+            for (lanes) |l| {
+                if (l.done or l.cache.offset == 0) continue;
+                inputs[count] = l.pf.seq;
+                caches[count] = &l.cache;
+                count += 1;
+            }
+            const decoded = if (count == 0) null else blk: {
+                const x = if (count == 1) inputs[0] else try g.concat(inputs[0..count], 0);
+                break :blk try g.adopt(try qwenStacks(x, self.talker_layers, self.talker_norm, self.talkerDims(), caches[0..count], self.s));
+            };
+            var index: c_int = 0;
+            var n: usize = 0;
+            for (lanes) |l| {
+                if (l.done) continue;
+                const last = if (l.cache.offset == 0) blk: {
+                    const h = try g.adopt(try qwenStackCached(l.pf.seq, self.talker_layers, self.talker_norm, self.talkerDims(), &l.cache, self.s));
+                    const len = mlx.getShape(h)[1];
+                    break :blk try g.sliceAxis(h, 1, len - 1, len);
+                } else blk: {
+                    defer index += 1;
+                    break :blk if (count == 1) decoded.? else try g.sliceAxis(decoded.?, 0, index, index + 1);
+                };
+                const first = try l.firstCode(self, &g, b.mask, last);
+                try l.accept(self);
+                if (l.done) continue;
+                hidden[n] = last;
+                initial[n] = first;
+                keys[n] = &l.rng;
+                active[n] = l;
+                n += 1;
+            }
+            if (n == 0) return false;
+            var codes: [16]mlx.mlx_array = @splat(.{});
+            defer for (codes[1..]) |code| {
+                if (code.ctx != null) _ = mlx.mlx_array_free(code);
+            };
+            codes[0] = if (n == 1) initial[0] else try g.concat(initial[0..n], 0);
+            const last = if (n == 1) hidden[0] else try g.concat(hidden[0..n], 0);
+            const sum = try g.adopt(try self.predictCodesCachedLazy(last, &codes, keys[0..n], &b.cache));
+            const flat = try g.concat(&codes, 0);
+            const by_voice = if (n == 1) flat else try g.contiguous(try g.transpose(try g.reshape(flat, &.{ 16, @intCast(n) }), &.{ 1, 0 }));
+            var pending: [2 * max_lanes]mlx.mlx_array = undefined;
+            for (active[0..n], 0..) |l, i| {
+                const t: c_int = @intCast(l.frames.items.len);
+                const text = if (t < mlx.getShape(l.pf.trailing)[1]) try g.sliceAxis(l.pf.trailing, 1, t, t + 1) else l.pf.tts_pad;
+                const row: c_int = @intCast(i);
+                const emb = if (n == 1) sum else try g.sliceAxis(sum, 0, row, row + 1);
+                const input = try g.add(text, emb);
+                const ids = if (n == 1) flat else try g.sliceAxis(by_voice, 0, row, row + 1);
+                _ = mlx.mlx_array_free(l.pf.seq);
+                l.pf.seq = g.escape(input);
+                l.pending = g.escape(ids);
+                pending[2 * i] = input;
+                pending[2 * i + 1] = ids;
+            }
+            const vec = mlx.mlx_vector_array_new_data(&pending, n * 2);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_async_eval(vec));
+            return true;
+        }
+    };
+
     fn buildSuppressMask(self: *const TtsModel) !mlx.mlx_array {
         const vocab = self.cfg.codec_vocab;
         const buf = try self.allocator.alloc(f32, vocab);
@@ -1533,7 +1841,7 @@ pub const TtsModel = struct {
     /// suppress → repetition-penalty → sample (greedy or temp+top_k), lazily —
     /// returns the `[1]` i32 code0 array unevaluated. Matches `_sample_token`'s
     /// order for codebook-0.
-    fn sampleCode0Lazy(self: *const TtsModel, logits: mlx.mlx_array, suppress_mask: mlx.mlx_array, hist: []const i32, seen: ?mlx.mlx_array, rng: *u64) !mlx.mlx_array {
+    fn sampleCode0Lazy(self: *const TtsModel, logits: mlx.mlx_array, suppress_mask: mlx.mlx_array, hist: []const i32, seen: ?mlx.mlx_array, rng: *u64, first: bool) !mlx.mlx_array {
         const s = self.s;
         var masked = try addA(logits, suppress_mask, s); // [1,1,V]
         defer _ = mlx.mlx_array_free(masked);
@@ -1594,12 +1902,23 @@ pub const TtsModel = struct {
             _ = mlx.mlx_array_free(masked);
             masked = updated;
         }
-        return sampleTokenLazy(masked, self.cfg.temperature, self.cfg.top_k, rng, s);
+        const token = try sampleTokenLazy(masked, self.cfg.temperature, self.cfg.top_k, rng, s);
+        if (!first) return token;
+        defer _ = mlx.mlx_array_free(token);
+        // Only an immediate stop would produce a header-only WAV. Substitute
+        // the most likely acoustic code in that case, without another RNG
+        // draw or host sync. All nonempty sequences keep their original draw.
+        var g = ops.Graph.init(self.allocator, s);
+        defer g.deinit();
+        const eos = try g.scalar(@floatFromInt(self.cfg.codec_eos), .int32);
+        const acoustic = try g.sliceAxis(masked, 2, 0, @intCast(self.cfg.codec_vocab - 1024));
+        const best = try g.adopt(try argmaxLastLazy(acoustic, s));
+        return g.escape(try g.where(try g.equal(token, eos), best, token));
     }
 
     /// Eager code0 sample (host predictor path): build lazily, read back.
-    fn sampleCode0(self: *const TtsModel, logits: mlx.mlx_array, suppress_mask: mlx.mlx_array, hist: []const i32, rng: *u64) !u32 {
-        const lazy = try self.sampleCode0Lazy(logits, suppress_mask, hist, null, rng);
+    fn sampleCode0(self: *const TtsModel, logits: mlx.mlx_array, suppress_mask: mlx.mlx_array, hist: []const i32, rng: *u64, first: bool) !u32 {
+        const lazy = try self.sampleCode0Lazy(logits, suppress_mask, hist, null, rng, first);
         defer _ = mlx.mlx_array_free(lazy);
         return readTokenId(lazy);
     }
@@ -1719,49 +2038,68 @@ pub const TtsModel = struct {
     /// engage and per-step node count drops ~30%. Positions, causal scope and
     /// rope offsets match the full re-forward exactly; kernel/reduction order
     /// differ (the banded class).
-    fn predictCodesCachedLazy(self: *const TtsModel, talker_hidden_last: mlx.mlx_array, code_arrs: *[16]mlx.mlx_array, rng: *u64) !void {
+    /// Accumulate the next talker input in code order using the predictor's
+    /// own embedding rows. Only the final code needs a separate lookup.
+    fn predictCodesCachedLazy(self: *const TtsModel, talker_hidden_last: mlx.mlx_array, code_arrs: *[16]mlx.mlx_array, rng: []const *u64, cache: *StackCache) !mlx.mlx_array {
         const s = self.s;
         const cfg = self.cfg;
         const d = self.cpDims();
         const cph: c_int = @intCast(cfg.cp_hidden);
         const n_steps = cfg.num_code_groups - 1; // 15
-        var cache = try StackCache.init(self.allocator, self.cp_layers.len);
-        defer cache.deinit(self.allocator);
+        // Every predictor frame starts a new sequence. Keep only data-independent tensors.
+        cache.offset = 0;
+        for (cache.layers) |*l| l.reset();
 
+        var sum = try embedIdArr(self.codec_embedding, code_arrs[0], s);
+        defer _ = mlx.mlx_array_free(sum);
         {
-            var h = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_array_set(&h, talker_hidden_last));
-            defer _ = mlx.mlx_array_free(h);
-            const e0 = try embedIdArr(self.codec_embedding, code_arrs[0], s);
-            defer _ = mlx.mlx_array_free(e0);
-            const seq = try concat(&[_]mlx.mlx_array{ h, e0 }, 1, s);
+            const seq = try concat(&.{ talker_hidden_last, sum }, 1, s);
             defer _ = mlx.mlx_array_free(seq);
             const cp_in = try self.projectMtp(seq);
             defer _ = mlx.mlx_array_free(cp_in);
-            const hid = try qwenStackCached(cp_in, self.cp_layers, self.cp_norm, d, &cache, s);
+            const hid = try qwenStackCached(cp_in, self.cp_layers, self.cp_norm, d, cache, s);
             defer _ = mlx.mlx_array_free(hid);
             const L: c_int = mlx.getShape(hid)[1];
             const last = try sliceSeq(hid, L - 1, L, cph, s);
             defer _ = mlx.mlx_array_free(last);
             const logits = try self.cp_lm_head[0].forward(last, s);
             defer _ = mlx.mlx_array_free(logits);
-            code_arrs[1] = try sampleTokenLazy(logits, cfg.temperature, cfg.top_k, rng, s);
+            code_arrs[1] = try self.samplePredictor(logits, rng);
             asyncKick(code_arrs[1]);
         }
         var step: u32 = 1;
         while (step < n_steps) : (step += 1) {
             const e = try embedIdArr(self.cp_codec_embedding[step - 1], code_arrs[step], s);
             defer _ = mlx.mlx_array_free(e);
+            const next = try addA(sum, e, s);
+            _ = mlx.mlx_array_free(sum);
+            sum = next;
             const cp_in = try self.projectMtp(e);
             defer _ = mlx.mlx_array_free(cp_in);
-            const hid = try qwenStackCached(cp_in, self.cp_layers, self.cp_norm, d, &cache, s);
+            const hid = try qwenStackCached(cp_in, self.cp_layers, self.cp_norm, d, cache, s);
             defer _ = mlx.mlx_array_free(hid);
             const logits = try self.cp_lm_head[step].forward(hid, s); // [1,1,V] — hid is the one new position
             defer _ = mlx.mlx_array_free(logits);
-            code_arrs[step + 1] = try sampleTokenLazy(logits, cfg.temperature, cfg.top_k, rng, s);
+            code_arrs[step + 1] = try self.samplePredictor(logits, rng);
             const stride = TTS_ASYNC_STRIDE;
             if (stride > 0 and (step + 1) % stride == 0) asyncKick(code_arrs[step + 1]);
         }
+        const last = try embedIdArr(self.cp_codec_embedding[n_steps - 1], code_arrs[n_steps], s);
+        defer _ = mlx.mlx_array_free(last);
+        return addA(sum, last, s);
+    }
+
+    fn samplePredictor(self: *const TtsModel, logits: mlx.mlx_array, rng: []const *u64) !mlx.mlx_array {
+        const cfg = self.cfg;
+        if (rng.len == 1) return sampleTokenLazy(logits, cfg.temperature, cfg.top_k, rng[0], self.s);
+        var g = ops.Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        var rows: [max_lanes]mlx.mlx_array = undefined;
+        for (rng, 0..) |seed, i| {
+            const row = try g.sliceAxis(logits, 0, @intCast(i), @intCast(i + 1));
+            rows[i] = try g.adopt(try sampleTokenLazy(row, cfg.temperature, cfg.top_k, seed, self.s));
+        }
+        return g.escape(try g.concat(rows[0..rng.len], 0));
     }
 
     const CpChainOut = struct { codes16: mlx.mlx_array, codec_sum: mlx.mlx_array };
@@ -2081,6 +2419,20 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []co
         m.cp_small_to_mtp = try TtsLinear.load(&w, allocator, "talker.code_predictor.small_to_mtp_projection", s);
     } else {
         m.cp_small_to_mtp = null;
+    }
+
+    if (m.canGroup()) {
+        for (m.talker_layers) |*layer| {
+            inline for (.{ &layer.qkv.?, &layer.o, &layer.gu.?, &layer.down }) |l| try l.batchAxis(s);
+        }
+        for (m.cp_layers) |*layer| {
+            // The two-token prefix uses the separate projections.
+            inline for (.{ &layer.q, &layer.k, &layer.v, &layer.o, &layer.gate, &layer.up, &layer.down, &layer.qkv.?, &layer.gu.? }) |l| {
+                try l.batchAxis(s);
+            }
+        }
+        for (m.cp_lm_head) |*head| try head.batchAxis(s);
+        try m.cp_small_to_mtp.?.batchAxis(s);
     }
 
     // Speaker encoder for zero-shot voice cloning — present on `-Base`
@@ -2652,9 +3004,11 @@ fn freeSpkMap(map: *SpkMap) void {
 // the caller frees like any freshly-embedded array, so `synthesize`'s existing
 // defer stays correct on hit, miss, and cache-off paths alike. Touched only on
 // the inference thread (synthesize runs via the gen queue) — no locking.
+// A transcript clone also reads the clip's codes (`encoder.encode`), a pure function of the samples too: they join
+// the clip's entry, whatever transcript comes with it.
 const SpkEmbCache = struct {
-    const CAP = 4;
-    const Entry = struct { hash: u64, emb: mlx.mlx_array, last_use: u64 };
+    const CAP = 8;
+    const Entry = struct { hash: u64, emb: mlx.mlx_array, codes: ?mlx.mlx_array = null, last_use: u64 };
     entries: [CAP]?Entry = @splat(null),
     tick: u64 = 0,
 
@@ -2703,17 +3057,33 @@ const SpkEmbCache = struct {
                 victim_lu = e.last_use;
             }
         }
-        if (self.entries[victim]) |e| _ = mlx.mlx_array_free(e.emb);
+        if (self.entries[victim]) |e| free(e);
         self.entries[victim] = .{ .hash = hash, .emb = emb, .last_use = self.tick };
+    }
+
+    /// The codes slot of a cached clip; borrowed, until the clip is evicted.
+    fn codesOf(self: *SpkEmbCache, hash: u64) ?*?mlx.mlx_array {
+        for (&self.entries) |*slot| if (slot.*) |*e| if (e.hash == hash) return &e.codes;
+        return null;
+    }
+
+    fn free(e: Entry) void {
+        _ = mlx.mlx_array_free(e.emb);
+        if (e.codes) |c| _ = mlx.mlx_array_free(c);
     }
 
     fn deinit(self: *SpkEmbCache) void {
         for (&self.entries) |*slot| {
-            if (slot.*) |e| _ = mlx.mlx_array_free(e.emb);
+            if (slot.*) |e| free(e);
             slot.* = null;
         }
     }
 };
+
+/// The clip-cache key of `ref`.
+fn clipHash(ref: []const f32) u64 {
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ref));
+}
 
 /// The cached clone path: hash the clip samples, serve a prior embedding on a
 /// hit, otherwise embed + materialize + eval + insert. Always returns an OWNED
@@ -2722,7 +3092,7 @@ const SpkEmbCache = struct {
 fn resolveSpeakerEmbedding(enc: *SpeakerEncoder, cache: *SpkEmbCache, ref: []const f32) !mlx.mlx_array {
     const io_t = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io_t, .boot);
-    const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ref));
+    const hash = clipHash(ref);
     if (cache.get(hash)) |hit| {
         const ns: u64 = @intCast(t0.untilNow(io_t, .boot).nanoseconds);
         log.info("[tts] speaker embedding: cache hit ({d:.2} ms)\n", .{@as(f64, @floatFromInt(ns)) / 1e6});
@@ -2755,18 +3125,23 @@ pub const Synthesizer = struct {
     /// Voice-clone speaker embeddings, keyed by clip content. Lives on the
     /// loaded model (not a global) so unload frees the arrays with it.
     spk_cache: SpkEmbCache = .{},
+    /// Where `clipCodes` finds the speech tokenizer's encoder; owned.
+    model_dir: []const u8,
 
     pub fn load(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []const u8) !Synthesizer {
         var model = try loadModel(io, allocator, s, model_dir);
         errdefer model.deinit();
         var codec = try loadCodecDecoder(io, allocator, s, model_dir);
         errdefer codec.deinit();
+        const dir = try allocator.dupe(u8, model_dir);
+        errdefer allocator.free(dir);
         const tok = try tokenizer_mod.loadTokenizerAny(io, allocator, model_dir);
-        return .{ .model = model, .codec = codec, .tokenizer = tok, .allocator = allocator };
+        return .{ .model = model, .codec = codec, .tokenizer = tok, .allocator = allocator, .model_dir = dir };
     }
 
     pub fn deinit(self: *Synthesizer) void {
         self.spk_cache.deinit();
+        self.allocator.free(self.model_dir);
         self.model.deinit();
         self.codec.deinit();
         self.tokenizer.deinit();
@@ -2814,24 +3189,40 @@ pub const Synthesizer = struct {
     /// (docs/qwentts-cache.md "pre-warm" — the only lever for the FIRST
     /// sentence: the app fires this when voice mode starts / a clone-voiced
     /// agent is selected, so sentence 1 skips the cold ECAPA forward).
-    /// Returns true when the clip was already cached. Errors when the checkpoint cannot
+    /// `transcribed`: warm the clip's codes too, for requests that send its transcript.
+    /// Returns true when all of it was already cached. Errors when the checkpoint cannot
     /// clone (the caller turns that into a named 400, never a silent no-op).
-    pub fn warmSpeaker(self: *Synthesizer, ref: []const f32) !bool {
+    pub fn warmSpeaker(self: *Synthesizer, ref: []const f32, transcribed: bool) !bool {
         const sp = if (self.model.speaker) |*s_| s_ else return error.NoSpeakerEncoder;
-        const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ref));
-        if (self.spk_cache.get(hash)) |hit| {
-            _ = mlx.mlx_array_free(hit); // get() hands back a +1 ref
-            return true;
-        }
+        const cached = if (self.spk_cache.codesOf(clipHash(ref))) |codes| !transcribed or codes.* != null else false;
         const emb = try resolveSpeakerEmbedding(sp, &self.spk_cache, ref);
         _ = mlx.mlx_array_free(emb);
-        return false;
+        if (transcribed) _ = try self.clipCodes(ref);
+        return cached;
+    }
+
+    /// The codes `[T, 16]` of a clip whose embedding is already in the cache; the cache keeps them.
+    fn clipCodes(self: *Synthesizer, ref: []const f32) !mlx.mlx_array {
+        const slot = self.spk_cache.codesOf(clipHash(ref)) orelse return error.SpkCacheMiss;
+        if (slot.*) |codes| {
+            log.info("[tts] reference codes: cache hit\n", .{});
+            return codes;
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const t0 = std.Io.Timestamp.now(io, .boot);
+        const codes = try encoder.encode(io, self.allocator, self.model.s, self.model_dir, ref);
+        slot.* = codes;
+        const ns: u64 = @intCast(t0.untilNow(io, .boot).nanoseconds);
+        log.info("[tts] reference codes: {d} frames encoded in {d:.1} ms (cached for reuse)\n", .{ mlx.getShape(codes)[0], @as(f64, @floatFromInt(ns)) / 1e6 });
+        return codes;
     }
 
     /// What a request asks of the voice; the plugin has checked each field against the checkpoint's kind.
     pub const Request = struct {
         /// 24 kHz mono samples to clone (a checkpoint with a speaker encoder).
         ref_audio: ?[]const f32 = null,
+        /// What `ref_audio` says: the talker then continues the clip, delivery and all, not just its voice.
+        ref_text: ?[]const u8 = null,
         /// A built-in voice (CustomVoice).
         speaker: ?*const TtsConfig.Speaker = null,
         /// A voice description (VoiceDesign) or a style (1.7B CustomVoice).
@@ -2841,37 +3232,81 @@ pub const Synthesizer = struct {
         seed: u64 = 0,
     };
 
-    /// text → waveform samples (f32, owned). `max_frames` caps generation.
-    pub fn synthesize(self: *Synthesizer, text: []const u8, max_frames: u32, progress: ?sse.Progress, req: Request) ![]f32 {
+    const Prepared = struct {
+        ids: []const i32,
+        cond: TtsModel.Cond,
+
+        fn deinit(p: Prepared, a: std.mem.Allocator) void {
+            a.free(p.ids);
+            if (p.cond.instruct_ids) |i| a.free(i);
+            if (p.cond.speaker_embed) |e| _ = mlx.mlx_array_free(e);
+            if (p.cond.clip) |c| a.free(c.text_ids);
+        }
+    };
+
+    /// Clip codes are borrowed from the speaker cache until the next
+    /// request. A concurrent lane takes its own handle before then.
+    fn prepare(self: *Synthesizer, text: []const u8, progress: ?sse.Progress, req: Request) !Prepared {
         const ids = try self.buildInputIds(text);
-        defer self.allocator.free(ids);
+        errdefer self.allocator.free(ids);
         const instruct_ids: ?[]i32 = if (req.instruct) |i| try self.buildInstructIds(i) else null;
-        defer if (instruct_ids) |i| self.allocator.free(i);
+        errdefer if (instruct_ids) |i| self.allocator.free(i);
         var spk_emb: ?mlx.mlx_array = null;
-        defer {
+        errdefer {
             if (spk_emb) |e| _ = mlx.mlx_array_free(e);
         }
-        const io_t = std.Io.Threaded.global_single_threaded.io();
         if (req.ref_audio) |ref| {
             if (self.model.speaker) |*sp| {
                 if (progress) |p| p.emit("Encoding reference voice", 0, 0);
                 spk_emb = try resolveSpeakerEmbedding(sp, &self.spk_cache, ref);
             }
         }
-        const t1 = std.Io.Timestamp.now(io_t, .boot);
-        const codes = try self.model.generateCodes(ids, max_frames, progress, .{
+        var clip: ?TtsModel.Clip = null;
+        if (req.ref_text) |said| {
+            const codes = try self.clipCodes(req.ref_audio orelse return error.NoReferenceClip);
+            clip = .{ .codes = codes, .text_ids = @ptrCast(try self.tokenizer.encode(self.allocator, said)) };
+        }
+        return .{ .ids = ids, .cond = .{
             .speaker_embed = spk_emb,
             .speaker_id = if (req.speaker) |sp| sp.id else null,
             .language = self.model.cfg.spokenLanguage(req.speaker, req.language),
             .instruct_ids = instruct_ids,
+            .clip = clip,
             .seed = req.seed,
-        });
+        } };
+    }
+
+    pub fn startVoice(self: *Synthesizer, text: []const u8, progress: sse.Progress, req: Request) !TtsModel.VoiceLane {
+        const p = try self.prepare(text, progress, req);
+        defer p.deinit(self.allocator);
+        return TtsModel.VoiceLane.init(&self.model, p.ids, p.cond);
+    }
+
+    fn decodeVoice(self: *Synthesizer, codes: []const [16]u32, clip: ?mlx.mlx_array) ![]f32 {
+        if (codes.len == 0) return self.allocator.alloc(f32, 0);
+        const heard: []const [16]u32 = if (clip) |c| @ptrCast(mlx.mlx_array_data_uint32(c).?[0..mlx.mlx_array_size(c)]) else &.{};
+        return self.codec.decodeAfter(heard, codes);
+    }
+
+    pub fn finishVoice(self: *Synthesizer, l: *const TtsModel.VoiceLane) ![]u8 {
+        const samples = try self.decodeVoice(l.frames.items, l.clip);
+        defer self.allocator.free(samples);
+        return wav_mod.encodePcm16Mono(self.allocator, samples, self.model.cfg.sample_rate);
+    }
+
+    /// text → waveform samples (f32, owned). `max_frames` caps generation.
+    pub fn synthesize(self: *Synthesizer, text: []const u8, max_frames: u32, progress: ?sse.Progress, req: Request) ![]f32 {
+        const p = try self.prepare(text, progress, req);
+        defer p.deinit(self.allocator);
+        const io_t = std.Io.Threaded.global_single_threaded.io();
+        const t1 = std.Io.Timestamp.now(io_t, .boot);
+        const codes = try self.model.generateCodes(p.ids, max_frames, progress, p.cond);
         const gen_ns: u64 = @intCast(t1.untilNow(io_t, .boot).nanoseconds);
         defer self.allocator.free(codes);
         if (codes.len == 0) return self.allocator.alloc(f32, 0);
-        if (progress) |p| p.emit("Decoding audio", 0, 0);
+        if (progress) |sink| sink.emit("Decoding audio", 0, 0);
         const t2 = std.Io.Timestamp.now(io_t, .boot);
-        const wav = try self.codec.decode(codes);
+        const wav = try self.decodeVoice(codes, if (p.cond.clip) |c| c.codes else null);
         const dec_ns: u64 = @intCast(t2.untilNow(io_t, .boot).nanoseconds);
         log.info("[tts] generate {d:.1} ms ({d} frames), codec decode {d:.1} ms\n", .{ @as(f64, @floatFromInt(gen_ns)) / 1e6, codes.len, @as(f64, @floatFromInt(dec_ns)) / 1e6 });
         return wav;
@@ -3240,6 +3675,8 @@ pub const CodecDecoder = struct {
     s: S,
     /// The upsampling blocks' convs and activations; the Snake math stays f32 inside its kernels.
     dt: mlx.mlx_dtype,
+    /// The pack also ships the encoder a transcript clone needs (`encoder.zig`).
+    has_encoder: bool,
 
     rvq_first_cb: mlx.mlx_array, // [2048, 256]
     rvq_first_oproj: mlx.mlx_array, // conv [512,1,256]
@@ -3296,6 +3733,20 @@ pub const CodecDecoder = struct {
         _ = mlx.mlx_array_free(self.out_snake_b);
         _ = mlx.mlx_array_free(self.out_conv_w);
         _ = mlx.mlx_array_free(self.out_conv_b);
+    }
+
+    /// The frames the decoder's transformer looks back over.
+    const context_frames = 72;
+
+    /// `decode(codes)` as it sounds right after `heard`: the end of it is decoded too and cut off.
+    pub fn decodeAfter(self: *CodecDecoder, heard: []const [16]u32, codes: []const [16]u32) ![]f32 {
+        const context = heard[heard.len - @min(heard.len, context_frames) ..];
+        if (context.len == 0) return self.decode(codes);
+        const all = try std.mem.concat(self.allocator, [16]u32, &.{ context, codes });
+        defer self.allocator.free(all);
+        const wav = try self.decode(all);
+        defer self.allocator.free(wav);
+        return self.allocator.dupe(f32, wav[wav.len / all.len * context.len ..]);
     }
 
     /// Decode codes [T][16] → waveform samples (f32, owned).
@@ -3602,6 +4053,7 @@ pub fn loadCodecDecoder(io: std.Io, allocator: std.mem.Allocator, s: S, model_di
     d.allocator = allocator;
     d.s = s;
     d.dt = codec_dt_override orelse if (mlx.streamIsGpu(s)) .float16 else .float32;
+    d.has_encoder = encoder.ships(&w);
 
     // Quantizer.
     d.rvq_first_cb = try computeCodebook(&w, allocator, s, "decoder.quantizer.rvq_first.vq.layers.0._codebook", .{});
@@ -3968,6 +4420,94 @@ test "a voice prefix matches the reference" {
     try std.testing.expect(cos > 0.9999);
     try std.testing.expect(@abs(rms_ratio - 1) < 1e-3);
     for (codes[0], ref_codes[0..16]) |c, r| try std.testing.expectEqual(@as(u32, @intCast(r)), c);
+}
+
+/// Cosine and rms ratio of `got` against `want`.
+fn agreement(got: []const f32, want: []const f32) !struct { cos: f64, rms: f64 } {
+    try std.testing.expectEqual(want.len, got.len);
+    var dot: f64 = 0;
+    var gg: f64 = 0;
+    var ww: f64 = 0;
+    for (got, want) |g, w| {
+        dot += @as(f64, g) * w;
+        gg += @as(f64, g) * g;
+        ww += @as(f64, w) * w;
+    }
+    return .{ .cos = dot / @sqrt(gg * ww), .rms = @sqrt(gg / ww) };
+}
+
+// A transcript clone against Qwen's own package (tests/dump_qwen3_tts_icl_fixture.py, f32 on the CPU): the clip's codes,
+// the talker's first input and the text left to feed, frame 0 of a greedy run, and the decode behind the clip.
+//   TTS_ICL_MODEL = a Base pack of the dump's size; TTS_ICL_FIXTURE = the dump's folder
+test "a transcript clone matches the reference" {
+    const model_dir = std.mem.span(std.c.getenv("TTS_ICL_MODEL") orelse return error.SkipZigTest);
+    const fx = std.mem.span(std.c.getenv("TTS_ICL_FIXTURE") orelse return error.SkipZigTest);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var f32s: [4][]f32 = undefined;
+    inline for (.{ "ref", "prefill", "trailing", "audio" }, &f32s) |n, *x| x.* = try readF32File(io, a, try std.fmt.allocPrint(a, "{s}/" ++ n ++ ".f32", .{fx}));
+    const ref, const want_prefill, const want_trailing, const want_audio = f32s;
+    var texts: [2][]u8 = undefined;
+    inline for (.{ "ref_text", "text" }, &texts) |n, *x| x.* = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/" ++ n ++ ".txt", .{fx}), a, .limited(4096));
+    var want_codes: [2][]const [16]u32 = undefined;
+    inline for (.{ "ref_codes", "codes" }, &want_codes) |n, *x| x.* = @ptrCast(try readI32File(io, a, try std.fmt.allocPrint(a, "{s}/" ++ n ++ ".i32", .{fx})));
+
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var synth = try Synthesizer.load(io, std.testing.allocator, s, model_dir);
+    defer synth.deinit();
+    const m = &synth.model;
+    m.cfg.rep_penalty = 1.0;
+    m.cfg.temperature = 0.0;
+
+    _ = try synth.warmSpeaker(ref, true);
+    const codes = try synth.clipCodes(ref);
+    const got_codes = mlx.mlx_array_data_uint32(codes).?[0..mlx.mlx_array_size(codes)];
+    const flat: []const u32 = @ptrCast(want_codes[0]);
+    try std.testing.expectEqual(flat.len, got_codes.len);
+    var same: usize = 0;
+    for (got_codes, flat) |g, w| same += @intFromBool(g == w);
+
+    const ids = try synth.buildInputIds(texts[1]);
+    defer std.testing.allocator.free(ids);
+    const emb = synth.spk_cache.get(clipHash(ref)).?;
+    defer _ = mlx.mlx_array_free(emb);
+    const cond: TtsModel.Cond = .{ .speaker_embed = emb, .clip = .{ .codes = codes, .text_ids = @ptrCast(try synth.tokenizer.encode(a, texts[0])) } };
+    const pf = try m.prefill(ids, cond);
+    defer for ([_]mlx.mlx_array{ pf.seq, pf.trailing, pf.tts_pad }) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    // With no text left the reference trails its padding row.
+    const left = if (mlx.getShape(pf.trailing)[1] == 0) pf.tts_pad else pf.trailing;
+    var got: [2][]const f32 = undefined;
+    for ([_]mlx.mlx_array{ pf.seq, left }, &got) |x, *out| {
+        const y = try g.astype(x, .float32);
+        try ops.eval(y);
+        out.* = mlx.mlx_array_data_float32(y).?[0..mlx.mlx_array_size(y)];
+    }
+    const prefix = try agreement(got[0], want_prefill);
+    const trailing = try agreement(got[1], want_trailing);
+
+    const frames = try m.generateCodes(ids, @intCast(want_codes[1].len), null, cond);
+    defer std.testing.allocator.free(frames);
+    var chain: usize = 0;
+    while (chain < frames.len and frames[chain][0] == want_codes[1][chain][0]) chain += 1;
+    const wav = try synth.codec.decodeAfter(want_codes[0], want_codes[1]);
+    defer std.testing.allocator.free(wav);
+    const audio = try agreement(wav, want_audio);
+    std.debug.print("[tts-icl] clip codes {d}/{d}; prefix {d:.6} rms {d:.5}; trailing {d:.6} rms {d:.5}; greedy code0 chain {d}/{d}; audio {d:.5} rms {d:.5}\n", .{ same, flat.len, prefix.cos, prefix.rms, trailing.cos, trailing.rms, chain, want_codes[1].len, audio.cos, audio.rms });
+    try std.testing.expect(same * 100 >= flat.len * 99);
+    for ([_]@TypeOf(prefix){ prefix, trailing }) |x| {
+        try std.testing.expect(x.cos > 0.999);
+        try std.testing.expect(@abs(x.rms - 1) < 5e-3);
+    }
+    try std.testing.expect(chain > 0);
+    try std.testing.expect(audio.cos > 0.99);
+    try std.testing.expect(@abs(audio.rms - 1) < 0.02);
 }
 
 // Codec decoder equivalence (oracle B): decode the EXACT reference codes and
@@ -4658,6 +5198,62 @@ test "gpu predict: pipelined frame loop equals the unpipelined one" {
     };
 }
 
+test "gpu predict: pipelined grouped speech equals independent voices" {
+    const model_dir = std.mem.span(std.c.getenv("TTS_TEST_MODEL") orelse return error.SkipZigTest);
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var m = try loadModel(io, a, s, model_dir);
+    defer m.deinit();
+    var ids = [_]i32{ 151644, 77091, 198, 9707, 1879, 11, 419, 374, 264, 1273, 315, 279, 2205, 1467, 311, 8806, 4712, 13, 151645, 198, 151644, 77091, 198 };
+    m.cfg.rep_penalty = 1.05;
+    m.cfg.temperature = 0.9;
+    const cap = 40;
+    var expected: [max_lanes][][16]u32 = undefined;
+    var prepared: usize = 0;
+    defer for (expected[0..prepared]) |v| a.free(v);
+    for (&expected, 0..) |*v, i| {
+        ids[3] = @intCast(9707 + i);
+        v.* = try m.generateCodes(&ids, cap, null, .{ .seed = 71 * i });
+        prepared += 1;
+    }
+    for ([_]usize{ 2, max_lanes }) |width| {
+        var base: usize = 0;
+        while (base < max_lanes) : (base += width) {
+            var lanes: [max_lanes]TtsModel.VoiceLane = undefined;
+            var count: usize = 0;
+            defer for (lanes[0..count]) |*l| l.deinit(a);
+            for (lanes[0..width], base..) |*l, i| {
+                ids[3] = @intCast(9707 + i);
+                l.* = try TtsModel.VoiceLane.init(&m, &ids, .{ .seed = 71 * i });
+                count += 1;
+            }
+            var batch = try TtsModel.VoiceBatch.init(&m);
+            defer batch.deinit(a);
+            var ptrs: [max_lanes]*TtsModel.VoiceLane = undefined;
+            // Stagger every position, cycling through the group widths
+            // and back down as earlier speakers leave.
+            const delay: usize = if (width == max_lanes) 3 else 0;
+            for (0..cap + (width - 1) * delay) |f| {
+                var active: usize = 0;
+                for (lanes[0..width], 0..) |*l, i| {
+                    const start = i * delay;
+                    if (l.done or f < start or f >= start + cap) continue;
+                    ptrs[active] = l;
+                    active += 1;
+                }
+                if (active != 0) _ = try batch.step(&m, ptrs[0..active]);
+            }
+            for (lanes[0..width], base..) |*l, i| {
+                try l.accept(&m);
+                try std.testing.expectEqual(expected[i].len, l.frames.items.len);
+                for (expected[i], l.frames.items) |ref, got| try std.testing.expectEqualSlices(u32, &ref, &got);
+            }
+        }
+    }
+}
+
 // ── Compiled predictor-chain tests ──
 
 test "compiled chain: explicit-key sampling matches counter-key sampling" {
@@ -4802,6 +5398,38 @@ fn testQuantLinear(rows: c_int, cols: c_int, seed: u64, s: S) !TtsLinear {
         try mlx.check(mlx.mlx_vector_array_get(dst, pv, i));
     }
     return lin;
+}
+
+// The input can change precision across steps. Only f32 rows should reuse the
+// converted coefficients, and the original bf16 rows must still be available.
+test "qwen3_tts: reuse widened predictor coefficients without changing either precision" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var lin = try testQuantLinear(64, 128, 7, s);
+    defer lin.deinit();
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    var cache: AffineCache = .{};
+    defer cache.deinit();
+    const x = try g.arange(0, 128, 1, .float32);
+    const row = try g.reshape(x, &.{ 1, 1, 128 });
+    const small = try g.astype(row, .bfloat16);
+    var first: ?*anyopaque = null;
+    for ([_]mlx.mlx_array{ row, small, row }) |input| {
+        const want = try g.adopt(try lin.forward(input, s));
+        const got = try g.adopt(try cache.forward(&lin, input, s));
+        try std.testing.expectEqual(ops.dtype(want), ops.dtype(got));
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_array_equal(&eq, got, want, false, s));
+        var same = false;
+        try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+        try std.testing.expect(same);
+        try std.testing.expect(cache.scales.ctx != null);
+        if (first == null) first = cache.scales.ctx;
+        try std.testing.expectEqual(first, cache.scales.ctx);
+    }
 }
 
 test "fused rows: one matmul over q|k|v equals the three separate linears, bit for bit" {

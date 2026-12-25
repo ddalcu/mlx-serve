@@ -257,7 +257,7 @@ pub fn chunk(a: Allocator, m: Model, s: *Session, in: Input) !Output {
     if (m.pack.one_euro) |filter| {
         const first_frame = s.smoothed.items.len == 0;
         if (first_frame) try s.smoothed.resize(a, 2 * dim);
-        oneEuro(filter, m.pack.has_translation, fps, s.smoothed.items, first_frame, motion);
+        oneEuro(filter, m.pack.extraDims(), fps, s.smoothed.items, first_frame, motion);
     }
 
     const start = s.next;
@@ -400,30 +400,32 @@ pub fn drawNoise(g: *Graph, pack: config.Pack, start: u64, before: []const f32, 
     try ops.eval(eps);
     @memcpy(out, (mlx.mlx_array_data_float32(eps) orelse return error.MlxFailure)[0..out.len]);
     if (pack.rho_head <= 0 and pack.rho_expr <= 0) return;
+    const extra = pack.extraDims();
     for (out, 0..) |*v, i| {
         const c = i % dim;
-        const is_head = c < config.head_dims or (pack.has_translation and c + config.trans_dims >= dim);
+        const is_head = c < config.head_dims or (extra > 0 and c + extra >= dim);
         const rho = if (is_head) pack.rho_head else pack.rho_expr;
         const prev = if (i >= dim) out[i - dim] else if (before.len >= dim) before[before.len - dim + i] else continue;
         v.* = rho * prev + @sqrt(1 - rho * rho) * v.*;
     }
 }
 
-/// The starting noise from unit noise: head, gaze and optional 3D translation channels scaled by `temp_head`,
+/// The starting noise from unit noise: head, gaze and optional 3D translation/body channels scaled by `temp_head`,
 /// expressions by `temp_expr`.
 pub fn temper(pack: config.Pack, unit: []const f32, out: []f32) void {
     const dim: usize = pack.motion_dim;
+    const extra = pack.extraDims();
     for (unit, out, 0..) |v, *o, i| {
         const c = i % dim;
-        const is_head = c < config.head_dims or (pack.has_translation and c + config.trans_dims >= dim);
+        const is_head = c < config.head_dims or (extra > 0 and c + extra >= dim);
         o.* = v * if (is_head) pack.temp_head else pack.temp_expr;
     }
 }
 
 /// The reference's causal One-Euro filter over denormalized frames, the gaze clamped to its range
-/// first. `translation` = the last three channels are the head's, filtered as its rotation is. `state` = the last output
+/// first. `extra_dims` = trailing translation/body channels filtered like head rotation. `state` = the last output
 /// then its rate of change, one each per dimension; `first` starts a timeline.
-pub fn oneEuro(p: config.OneEuro, translation: bool, fps: u32, state: []f32, first: bool, motion: []f32) void {
+pub fn oneEuro(p: config.OneEuro, extra_dims: usize, fps: u32, state: []f32, first: bool, motion: []f32) void {
     const dim = state.len / 2;
     const rate: f32 = @floatFromInt(fps);
     const d_alpha = alpha(p.d_cutoff, rate);
@@ -431,7 +433,7 @@ pub fn oneEuro(p: config.OneEuro, translation: bool, fps: u32, state: []f32, fir
     while (at < motion.len) : (at += dim) {
         const start = first and at == 0;
         for (motion[at..][0..dim], state[0..dim], state[dim..], 0..) |*x, *last, *change, i| {
-            const part = if (translation and i + config.trans_dims >= dim) 0 else i;
+            const part = if (extra_dims > 0 and i + extra_dims >= dim) 0 else i;
             const fc: f32, const beta: f32 = switch (part) {
                 0...2 => .{ p.head_fc, p.head_beta },
                 3, 4 => .{ p.gaze_fc, p.gaze_beta },
@@ -478,7 +480,7 @@ test "stella stream: the One-Euro filter matches the reference, in one piece or 
     for (&whole, 0..) |*v, k| v.* = @floatCast(0.6 * @sin(0.7 * @as(f64, @floatFromInt(k / dim)) + 0.3 * @as(f64, @floatFromInt(k % dim))));
     var pieces = whole;
     var state: [2 * dim]f32 = undefined;
-    oneEuro(p, false, 30, &state, true, &whole);
+    oneEuro(p, 0, 30, &state, true, &whole);
     for ([_]struct { f: usize, i: usize, v: f32 }{
         .{ .f = 0, .i = 3, .v = 0.25 },        .{ .f = 0, .i = 10, .v = 0.084672004 },
         .{ .f = 1, .i = 0, .v = 0.122106276 }, .{ .f = 1, .i = 3, .v = 0.25 },
@@ -488,26 +490,30 @@ test "stella stream: the One-Euro filter matches the reference, in one piece or 
         .{ .f = 5, .i = 5, .v = -0.435763657 }, .{ .f = 5, .i = 125, .v = 0.0763360932 },
     }) |g| try testing.expectApproxEqAbs(g.v, whole[g.f * dim + g.i], 1e-6);
 
-    oneEuro(p, false, 30, &state, true, pieces[0 .. 2 * dim]);
-    oneEuro(p, false, 30, &state, false, pieces[2 * dim ..]);
+    oneEuro(p, 0, 30, &state, true, pieces[0 .. 2 * dim]);
+    oneEuro(p, 0, 30, &state, false, pieces[2 * dim ..]);
     try testing.expectEqualSlices(f32, &whole, &pieces);
 }
 
-test "stella stream: head translation is tempered and filtered as the head, whatever the frame's width" {
-    // One expression channel between the gaze and the translation: nine channels in all.
-    const pack: config.Pack = .{ .lookahead = 0, .layers = 1, .heads = 1, .motion_dim = 9, .has_translation = true, .wavlm_dim = 2, .affect_dim = 0, .temp_head = 0.5, .temp_expr = 2, .y_mean = &.{}, .y_std = &.{}, .p_mean = undefined, .p_std = undefined };
-    const unit: [9]f32 = @splat(1);
-    var out: [9]f32 = undefined;
-    temper(pack, &unit, &out);
-    try testing.expectEqualSlices(f32, &.{ 0.5, 0.5, 0.5, 0.5, 0.5, 2, 0.5, 0.5, 0.5 }, &out);
-
+test "stella stream: head translation and body channels are tempered and filtered as the head, whatever the frame's width" {
     const p: config.OneEuro = .{ .head_fc = 1, .head_beta = 0.6, .gaze_fc = 0.8, .gaze_beta = 0.8, .eye_fc = 2.5, .eye_beta = 0.4, .lower_fc = 7.5, .lower_beta = 1.2, .d_cutoff = 1 };
-    var motion: [27]f32 = undefined;
-    for (&motion, 0..) |*v, k| v.* = @floatFromInt(k / 9);
-    var state: [18]f32 = undefined;
-    oneEuro(p, true, 30, &state, true, &motion);
-    for (6..9) |c| try testing.expectEqual(motion[18], motion[18 + c]);
-    try testing.expect(motion[18 + 5] != motion[18]);
+    // One expression channel between the gaze and the rest.
+    inline for (.{ .{ true, false, 9 }, .{ false, true, 26 }, .{ true, true, 29 } }) |case| {
+        const translation, const body, const dim = case;
+        const pack: config.Pack = .{ .lookahead = 0, .layers = 1, .heads = 1, .motion_dim = dim, .has_translation = translation, .has_body = body, .wavlm_dim = 2, .affect_dim = 0, .temp_head = 0.5, .temp_expr = 2, .y_mean = &.{}, .y_std = &.{}, .p_mean = undefined, .p_std = undefined };
+        const unit: [dim]f32 = @splat(1);
+        var out: [dim]f32 = undefined;
+        temper(pack, &unit, &out);
+        for (out, 0..) |v, c| try testing.expectEqual(@as(f32, if (c == 5) 2 else 0.5), v);
+
+        var motion: [3 * dim]f32 = undefined;
+        for (&motion, 0..) |*v, k| v.* = @floatFromInt(k / dim);
+        var state: [2 * dim]f32 = undefined;
+        oneEuro(p, pack.extraDims(), 30, &state, true, &motion);
+        const last = motion[2 * dim ..];
+        for (last[6..]) |v| try testing.expectEqual(last[0], v);
+        try testing.expect(last[5] != last[0]);
+    }
 }
 
 test "stella stream: temperatures scale the head and gaze noise apart from the expressions" {

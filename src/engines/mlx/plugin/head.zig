@@ -15,6 +15,7 @@ const Transformer = @import("../transformer.zig").Transformer;
 const KVCache = @import("../kv/cache.zig").KVCache;
 const PluginRef = @import("../spec/mtp_head_ref.zig").MtpCacheRef.PluginRef;
 const Bound = @import("driver.zig").Bound;
+const tensorPeer = @import("driver.zig").boundPeer;
 const distributed = @import("../cluster/distributed.zig");
 const tensor_head = @import("../cluster/tensor_head.zig");
 
@@ -122,7 +123,7 @@ pub const Head = struct {
 
     /// Sends every worker the head step `run` is about to take. A draft's id is read here, which waits for it.
     fn lockstep(self: *Head, p: *distributed.Peer, ref: *PluginRef, id_arr: Array, place: Place, logits: abi.Logits, want_hidden: bool, trunk: bool) !void {
-        if (self.heads > 1 or place.angles.ctx != null) return error.PluginForwardUnsupported;
+        if (place.angles.ctx != null) return error.PluginForwardUnsupported;
         var ids = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ids);
         try mlx.check(mlx.mlx_astype(&ids, id_arr, .int32, self.s));
@@ -235,7 +236,6 @@ pub const Head = struct {
     pub fn forwardLanes(self: *Head, lanes_in: []const Lane) !Array {
         const n = lanes_in.len;
         if (n == 0 or n > mtp_mod.MAX_LANES) return error.MtpLaneCount;
-        if (self.onRanks()) return error.PluginForwardUnsupported;
         const forward_lanes = self.hooks.forward_lanes orelse return error.PluginForwardUnsupported;
         var flat: [mtp_mod.MAX_LANES]Array = undefined;
         var flat_n: usize = 0;
@@ -299,12 +299,6 @@ pub const Head = struct {
         return MtpModel.draftShortlist(self, target, x, suppress_mask);
     }
 };
-
-/// Rank 0 of a tensor group: every head step runs on every rank.
-fn tensorPeer(b: *const Bound) ?*distributed.Peer {
-    const p = b.dist_peer orelse return null;
-    return if (p.mode == .tensor) p else null;
-}
 
 /// The table's own load of its head from the pack in `dir`.
 pub fn callLoad(io: std.Io, b: *const Bound, hooks: *const abi.HeadHooks, parsed: *const abi.Parsed, dir: []const u8, s: mlx.mlx_stream) !abi.Verdict {
