@@ -55,4 +55,22 @@ final class VoiceCloneModelResolutionTests: XCTestCase {
         XCTAssertFalse(none)
         XCTAssertTrue(some)
     }
+
+    func testAnyCustomCloningSpeechModelCanServeVoiceCloning() {
+        let custom = AudioModelPreset.customSpeech(id: "ext/chatterbox")
+        // Configured custom model on disk wins immediately.
+        let pickedConfigured = VoiceCloneMenuModel.resolvedCloneModel(
+            configured: custom,
+            customs: [custom],
+            isDownloaded: { $0.id == custom.id })
+        XCTAssertEqual(pickedConfigured?.id, custom.id)
+
+        // When no Qwen3-TTS preset is downloaded, a discovered custom cloning
+        // speech model still satisfies voice cloning instead of falling back to nil.
+        let pickedFallback = VoiceCloneMenuModel.resolvedCloneModel(
+            configured: configured,
+            customs: [custom],
+            isDownloaded: { $0.id == custom.id })
+        XCTAssertEqual(pickedFallback?.id, custom.id)
+    }
 }

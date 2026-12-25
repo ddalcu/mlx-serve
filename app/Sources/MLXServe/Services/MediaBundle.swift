@@ -200,6 +200,25 @@ extension MediaBundle {
         )
     }
 
+    /// Generic/custom speech model discovered on the server (e.g. an external
+    /// plugin's checkpoint or a non-catalog speech backend). Needs only
+    /// `config.json` rather than Qwen3-TTS's `speech_tokenizer/` or Ming's
+    /// `campplus.safetensors`.
+    static func customSpeech(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "speech:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true),
+                    readyMarkers: ["config.json"]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
     static func clef(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
         MediaBundle(
             id: "clef:\(repo)",
@@ -785,6 +804,7 @@ extension AudioModelPreset {
         case .ming: return .ming(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .kokoro: return .kokoro(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .qwen3: return .tts(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .customSpeech: return .customSpeech(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         }
     }
 }

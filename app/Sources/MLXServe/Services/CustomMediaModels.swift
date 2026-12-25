@@ -63,6 +63,9 @@ enum CustomMediaModels {
     }
 
     /// Include fixed-voice and cloning TTS. ACE-Step uses the music endpoint.
+    /// For live `/v1/models` discovery (`audioFamily(for:)`), any `speech`
+    /// modality model (including external plugins) is also accepted without an
+    /// architecture whitelist.
     private static func audioFamily(arch: String) -> AudioModelPreset? {
         switch arch {
         case "qwen3_tts": return .qwen3TTS06B8bit
@@ -71,6 +74,15 @@ enum CustomMediaModels {
         case "gradium_phonon_tts": return .phonon31M
         default: return nil
         }
+    }
+
+    private static func audioFamily(for info: ModelInfo) -> AudioModelPreset? {
+        if let modality = info.modality, modality != "speech" { return nil }
+        if let known = audioFamily(arch: info.architecture) { return known }
+        guard info.modality == "speech" else { return nil }
+        let gb = info.bytesOnDisk.map { max(0.1, Double($0) / 1_000_000_000.0) } ?? 2.0
+        let ram = info.bytesOnDisk.map { max(1, Int(ceil(Double($0) / 1_000_000_000.0)) + 1) } ?? 4
+        return .customSpeech(id: info.name, approxDownloadGB: gb, approxRAMGB: ram)
     }
 
     private static func musicFamily(arch: String) -> MusicModelPreset? {
@@ -126,7 +138,7 @@ enum CustomMediaModels {
     }
 
     static func audioPreset(for id: String, from models: [ModelInfo]) -> AudioModelPreset? {
-        entry(for: id, in: models).flatMap { audioFamily(arch: $0.architecture) }?.asCustom(id: id)
+        entry(for: id, in: models).flatMap { audioFamily(for: $0) }?.asCustom(id: id)
     }
 
     static func musicPreset(for id: String, from models: [ModelInfo]) -> MusicModelPreset? {

@@ -329,7 +329,11 @@ final class VoiceCloneTTS {
         let dir: String? = switch sel {
         case .phonon: ServerManager.resolveModelDir(repo: AudioModelPreset.phonon31M.repo)
         case .kokoro: ServerManager.resolveModelDir(repo: AudioModelPreset.kokoro82M.repo)
-        case .clone: VoiceCloneMenuModel.resolvedCloneModel().flatMap { ServerManager.resolveModelDir(repo: $0.repo) }
+        case .clone:
+            VoiceCloneMenuModel.resolvedCloneModel(models: server.allModels).flatMap { preset in
+                ServerManager.resolveModelDir(repo: preset.repo)
+                    ?? (server.allModels.contains { $0.lanPeer == nil && $0.name == preset.id } ? preset.repo : nil)
+            }
         case .lfm3: LFM3Voice.modelPath(app: VoiceASR.app)
         }
         guard let dir else { return nil }
@@ -393,8 +397,12 @@ final class VoiceCloneTTS {
     /// sentence's synthesis starts from a cache hit. Best-effort.
     func prewarm(voice sel: NeuralVoice) async {
         guard case .clone = sel else { return }
-        let preset: AudioModelPreset? = VoiceCloneMenuModel.resolvedCloneModel()
-        guard let preset, let dir = ServerManager.resolveModelDir(repo: preset.repo) else { return }
+        let preset: AudioModelPreset? = VoiceCloneMenuModel.resolvedCloneModel(models: server.allModels)
+        let dir = preset.flatMap { p in
+            ServerManager.resolveModelDir(repo: p.repo)
+                ?? (server.allModels.contains { $0.lanPeer == nil && $0.name == p.id } ? p.repo : nil)
+        }
+        guard let dir else { return }
         do {
             let port = try await server.ensureRunning(forGenModelDir: dir)
             if loadedModelId == nil || loadedDir != dir {

@@ -44,7 +44,8 @@ final class AudioGenService: ObservableObject {
             return
         }
         let modelDir = request.lanModelId == nil ? ServerManager.resolveModelDir(repo: request.model.repo) : nil
-        guard request.lanModelId != nil || modelDir != nil else {
+        let isKnownLocal = server.allModels.contains { $0.lanPeer == nil && $0.name == request.model.repo }
+        guard request.lanModelId != nil || modelDir != nil || isKnownLocal else {
             phase = .failed("Model \(request.model.repo) is not downloaded. Download it first.")
             return
         }
@@ -144,7 +145,8 @@ final class AudioGenService: ObservableObject {
         guard !request.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MediaGenError.emptyInput("Text")
         }
-        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
+        let isKnownLocal = server.allModels.contains { $0.lanPeer == nil && $0.name == request.model.repo }
+        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil || isKnownLocal else {
             throw MediaGenError.notDownloaded(request.model.name)
         }
 
