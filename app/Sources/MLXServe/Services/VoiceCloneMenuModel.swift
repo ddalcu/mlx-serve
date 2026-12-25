@@ -1,6 +1,27 @@
 import AppKit
 import Foundation
 
+struct VoicePack: Decodable {
+    private struct Talker: Decodable {
+        let spk_id: [String: Int]?
+    }
+    private let tts_model_type: String?
+    private let talker_config: Talker?
+
+    var canClone: Bool { tts_model_type != "custom_voice" && tts_model_type != "voice_design" }
+    var speakers: [String] {
+        guard tts_model_type == "custom_voice", let ids = talker_config?.spk_id else { return [] }
+        return ids.keys.sorted()
+    }
+
+    @MainActor
+    static func read(_ id: String) -> VoicePack? {
+        guard let dir = ServerManager.resolveModelDir(repo: id),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: dir).appendingPathComponent("config.json")) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
 /// Pure decisions behind the voice picker's clone integration (tray panel +
 /// voice overlay): when the cloned voice is what actually speaks, what the
 /// collapsed picker shows, and why the clone rows are disabled. The picker
@@ -8,6 +29,10 @@ import Foundation
 /// previously it showed only the Apple fallback ("Jamie") even while every
 /// sentence was synthesized in the cloned voice.
 enum VoiceCloneMenuModel {
+    static func speechModels(_ models: [ModelInfo]) -> [ModelInfo] {
+        models.filter { $0.lanPeer == nil && ($0.speaks || CustomMediaModels.isSpeechModel($0)) }
+            .sorted { $0.name < $1.name }
+    }
 
     /// The clone speaks only when a clip is set, the user hasn't switched
     /// back to a system voice, AND the Qwen3-TTS model is on disk (without it
@@ -142,7 +167,9 @@ enum VoiceCloneMenuModel {
         let configured = AudioGenSettings.load().resolvedModel(models: models)
         let customs = CustomMediaModels.audioPresets(from: models)
         return resolvedCloneModel(configured: configured, customs: customs) { preset in
-            bundleOnDisk(preset) || ServerManager.hasLocalModel(preset.id, in: models)
+            guard bundleOnDisk(preset) || ServerManager.hasLocalModel(preset.id, in: models) else { return false }
+            // 同属 Qwen3-TTS 的内置音色包和描述生成包都不能接收参考音频。
+            return preset.backend != .qwen3 || VoicePack.read(preset.repo)?.canClone != false
         }
     }
 

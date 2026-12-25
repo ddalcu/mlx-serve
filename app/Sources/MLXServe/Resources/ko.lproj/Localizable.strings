@@ -2578,6 +2578,17 @@
 "Let requests from other devices or with an API key use the record too; leave off on shared Macs so other clients can't tell by speed whether text was seen before." = "다른 기기나 API 키를 사용하는 요청도 기록을 함께 사용하도록 허용합니다. 공유 Mac에서는 다른 클라이언트가 응답 속도로 이전 텍스트 여부를 추측하지 못하도록 꺼 두세요.";
 "Batched decode" = "배치 디코딩";
 "Generate replies for simultaneous requests together; turn off to answer one at a time for deterministic greedy output and full single-request speculative speed." = "동시 요청의 응답을 함께 생성합니다. 끄면 한 번에 하나씩 응답하여 결정론적인 그리디 출력과 단일 요청의 최대 추측 디코딩 속도를 유지합니다.";
+"Custom TTS" = "사용자 지정 TTS";
+"Use an installed speech model. Only fill in options supported by that model." = "설치된 음성 모델을 사용합니다. 해당 모델에서 지원하는 옵션만 입력하세요.";
+"Speech model" = "음성 모델";
+"Choose a model" = "모델 선택";
+"Speech model unavailable. Check installed models and server status." = "음성 모델을 사용할 수 없습니다. 설치된 모델과 서버 상태를 확인하세요.";
+"Voice name (optional)" = "음성 이름(선택 사항)";
+"Speaker" = "화자";
+"Choose a speaker" = "화자 선택";
+"Instructions" = "지시 사항";
+"Speaking style (optional)" = "말하기 스타일(선택 사항)";
+"Language (optional)" = "언어(선택 사항)";
 "Phonon (English)" = "Phonon(영어)";
 "Preparing voice…" = "음성 준비 중…";
 "Additional voices download on first use (~250 KB each)." = "추가 음성은 처음 사용할 때 다운로드됩니다(각 약 250KB).";

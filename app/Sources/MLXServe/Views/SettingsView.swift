@@ -3491,6 +3491,8 @@ private struct VoiceCloneSectionContent: View {
     /// a model you had not chosen.
     private static func engineExplainer(_ e: VoiceEngine) -> String {
         switch e {
+        case .customTTS:
+            return "Use an installed speech model. Only fill in options supported by that model."
         case .system:
             return "The built-in macOS voice. No download and no GPU, but the least natural of the three."
         case .clone:
@@ -3505,12 +3507,23 @@ private struct VoiceCloneSectionContent: View {
     }
 
     var body: some View {
-        SearchableRow(searchText: ["Voice engine", "Kokoro", "LFM3", "Phonon", "cloned"]) {
+        SearchableRow(searchText: ["Voice engine", "Kokoro", "LFM3", "Phonon", "cloned", "Custom TTS"]) {
             engineBody
         }
         // The clip control only makes sense for the backend that can USE it —
         // Kokoro has no cloning and asking it to clone is a named 400, so the
         // control is hidden rather than left dead (the image-preset rule).
+        if appState.serverOptions.voiceEngine == .customTTS {
+            SearchableRow(searchText: ["Custom TTS", "Speaker", "Voice", "Instructions", "Language", "Seed"]) {
+                VStack(alignment: .leading, spacing: 10) {
+                    CustomVoiceFields(config: $appState.serverOptions.customVoice, models: appState.server.allModels)
+                    Button("Preview") { previewer.preview(.customTTS(appState.serverOptions.customVoice)) }
+                        .disabled(appState.serverOptions.customVoice.model.isEmpty || previewer.active != nil)
+                    if let error = previewer.error { Text(L10n.text(error)).foregroundStyle(.orange) }
+                }
+                .onChange(of: appState.serverOptions.customVoice) { _, _ in previewer.stop() }
+            }
+        }
         if appState.serverOptions.voiceEngine == .clone {
             SearchableRow(searchText: ["Voice clone clip", Self.explainer, "Record", "Choose file"]) {
                 clipBody
@@ -3546,7 +3559,7 @@ private struct VoiceCloneSectionContent: View {
                 }
             }
             .labelsHidden()
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
             Text(L10n.text(Self.engineExplainer(appState.serverOptions.voiceEngine)))
                 .font(.app(.caption2)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -4227,4 +4240,75 @@ private func closestPresetIndex(in presets: [Int], to value: Int) -> Int {
         best = i
     }
     return best
+}
+
+struct CustomVoiceFields: View {
+    @Binding var config: CustomVoice
+    let models: [ModelInfo]
+    @State private var speakers: [String] = []
+
+    var body: some View {
+        let choices = VoiceCloneMenuModel.speechModels(models)
+        let selected = choices.first { $0.name == config.model }
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Speech model", selection: Binding(
+                get: { config.model },
+                set: { id in
+                    guard id != config.model else { return }
+                    let voices = choices.first { $0.name == id }?.voices ?? []
+                    config = CustomVoice(model: id, voice: voices.first ?? VoicePack.read(id)?.speakers.first ?? "")
+                }
+            )) {
+                Text("Choose a model").tag("")
+                if selected == nil && !config.model.isEmpty { Text(verbatim: config.model).tag(config.model) }
+                ForEach(choices, id: \.name) { model in Text(verbatim: model.name).tag(model.name) }
+            }
+            if choices.isEmpty || (!config.model.isEmpty && selected == nil) {
+                Text("Speech model unavailable. Check installed models and server status.")
+                    .font(.app(.caption)).foregroundStyle(.secondary)
+            }
+            if !config.model.isEmpty {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    GridRow {
+                        Text("Voice")
+                        if speakers.isEmpty {
+                            TextField("Voice name (optional)", text: $config.voice)
+                        } else {
+                            Picker("Speaker", selection: $config.voice) {
+                                Text("Choose a speaker").tag("")
+                                if !config.voice.isEmpty && !speakers.contains(config.voice) {
+                                    Text(verbatim: config.voice).tag(config.voice)
+                                }
+                                ForEach(speakers, id: \.self) { Text(verbatim: $0).tag($0) }
+                            }.labelsHidden()
+                        }
+                    }
+                    GridRow {
+                        Text("Instructions")
+                        TextField("Speaking style (optional)", text: $config.instructions, axis: .vertical)
+                            .lineLimit(1...4)
+                    }
+                    GridRow {
+                        Text("Language")
+                        TextField("Language (optional)", text: $config.language)
+                    }
+                    GridRow {
+                        Text("Seed")
+                        TextField("Optional", text: Binding(
+                            get: { config.seed.map(String.init) ?? "" },
+                            set: { value in
+                                if value.isEmpty { config.seed = nil }
+                                else if let seed = UInt64(value) { config.seed = seed }
+                            }
+                        ))
+                    }
+                }
+                .font(.app(.body))
+                .textFieldStyle(.roundedBorder)
+            }
+        }
+        .task(id: selected?.name) {
+            speakers = selected.map { $0.voices.isEmpty ? VoicePack.read($0.name)?.speakers ?? [] : $0.voices } ?? []
+        }
+    }
 }

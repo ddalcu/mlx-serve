@@ -154,6 +154,7 @@ enum SettingsReset {
                 f("voiceClonePath") { $0.voiceClonePath = $1.voiceClonePath },
                 f("voiceCloneEnabled") { $0.voiceCloneEnabled = $1.voiceCloneEnabled },
                 f("voiceCloneLabel") { $0.voiceCloneLabel = $1.voiceCloneLabel },
+                f("customVoice") { $0.customVoice = $1.customVoice },
                 f("voiceEngine") { $0.voiceEngine = $1.voiceEngine },
                 f("kokoroVoice") { $0.kokoroVoice = $1.kokoroVoice },
                 f("lfm3Voice") { $0.lfm3Voice = $1.lfm3Voice },

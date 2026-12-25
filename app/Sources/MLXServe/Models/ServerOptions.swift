@@ -15,10 +15,11 @@ enum VoiceEngine: String, Codable, CaseIterable, Sendable {
     case phonon
     /// LFM3-Audio / Omni's own voices (19 languages, female and male).
     case lfm3
+    case customTTS = "custom"
 
     /// What Settings and an agent's voice menu offer. `.system` stays for saved agents and as the fallback that keeps
     /// a failed synthesis from going silent; a saved global `.system` reads as Kokoro.
-    static let selectable: [VoiceEngine] = [.clone, .kokoro, .lfm3, .phonon]
+    static let selectable: [VoiceEngine] = [.clone, .kokoro, .lfm3, .phonon, .customTTS]
 
     var label: String {
         switch self {
@@ -26,9 +27,18 @@ enum VoiceEngine: String, Codable, CaseIterable, Sendable {
         case .clone: return "My cloned voice"
         case .kokoro: return "Kokoro (fast, built-in voices)"
         case .phonon: return "Phonon (English)"
+        case .customTTS: return "Custom TTS"
         case .lfm3: return "LFM3 (19 languages)"
         }
     }
+}
+
+struct CustomVoice: Codable, Equatable, Hashable, Sendable {
+    var model: String
+    var voice = ""
+    var instructions = ""
+    var language = ""
+    var seed: UInt64?
 }
 
 struct ServerOptions: Codable, Equatable {
@@ -376,6 +386,7 @@ struct ServerOptions: Codable, Equatable {
     /// wrong one is a named 400 server-side, so the engine choice decides which
     /// field is sent rather than both being attempted.
     var voiceEngine: VoiceEngine = .kokoro
+    var customVoice = CustomVoice(model: "")
     /// Which Kokoro voice to speak with. A comma-separated list BLENDS voices
     /// (`"af_bella,af_sky"`) — the reference's own convention, passed through
     /// verbatim.
@@ -1123,6 +1134,7 @@ extension ServerOptions {
             // stranding them on `.system` with a clip they already recorded.
             voiceEngine = (legacy && !voiceClonePath.isEmpty) ? .clone : .kokoro
         }
+        if let v = try? c.decode(CustomVoice.self, forKey: .customVoice) { customVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .kokoroVoice) { kokoroVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .lfm3Voice) { lfm3Voice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .wakePhrase) { wakePhrase = v }
