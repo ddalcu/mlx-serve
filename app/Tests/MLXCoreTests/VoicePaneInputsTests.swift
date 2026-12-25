@@ -31,16 +31,21 @@ final class VoicePaneInputsTests: XCTestCase {
     /// The pane's own gate reads the same capability, so the control and the
     /// request cannot disagree about whether a clip is wanted.
     func testThePaneAsksForAClipOnExactlyThoseModels() {
-        let customSpeech = AudioModelPreset.customSpeech(id: "ext/my-tts")
+        let customCloning = AudioModelPreset.customSpeech(id: "ext/my-clone-tts", supportsCloning: true)
+        let customPlain = AudioModelPreset.customSpeech(id: "ext/my-plain-tts")
         XCTAssertTrue(VoiceGenInputs.showsReference(.qwen3TTS06B8bit))
         XCTAssertTrue(VoiceGenInputs.showsReference(.mingTTS8bit))
-        XCTAssertTrue(VoiceGenInputs.showsReference(customSpeech))
+        XCTAssertTrue(VoiceGenInputs.showsReference(customCloning))
+        XCTAssertFalse(VoiceGenInputs.showsReference(customPlain))
+        XCTAssertFalse(VoiceGenInputs.showsReference(.supertonic))
         XCTAssertFalse(VoiceGenInputs.showsReference(.kokoro82M))
 
         XCTAssertEqual(AudioGenRequest.clonableReference(request(.mingTTS8bit, path: "/tmp/voice.wav")),
                        "/tmp/voice.wav")
-        XCTAssertEqual(AudioGenRequest.clonableReference(request(customSpeech, path: "/tmp/voice.wav")),
+        XCTAssertEqual(AudioGenRequest.clonableReference(request(customCloning, path: "/tmp/voice.wav")),
                        "/tmp/voice.wav")
+        XCTAssertNil(AudioGenRequest.clonableReference(request(customPlain, path: "/tmp/voice.wav")))
+        XCTAssertNil(AudioGenRequest.clonableReference(request(.supertonic, path: "/tmp/voice.wav")))
     }
 
     func testVoicePaneReadinessAcceptsDiscoveredServerModels() {

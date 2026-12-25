@@ -128,9 +128,7 @@ enum VoiceGenInputs {
     /// (including external plugins with custom directory layouts).
     static func isReady(model: AudioModelPreset, lanModel: String?,
                         bundleReady: Bool, serverModels: [ModelInfo]) -> Bool {
-        lanModel != nil
-            || bundleReady
-            || serverModels.contains { $0.lanPeer == nil && $0.name == model.id }
+        lanModel != nil || bundleReady || ServerManager.hasLocalModel(model.id, in: serverModels)
     }
 }
 

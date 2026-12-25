@@ -804,7 +804,7 @@ extension AudioModelPreset {
         case .ming: return .ming(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .kokoro: return .kokoro(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .qwen3: return .tts(repo: repo, displayName: name, sizeGB: approxDownloadGB)
-        case .customSpeech: return .customSpeech(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .supertonic, .customSpeech: return .customSpeech(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         }
     }
 }

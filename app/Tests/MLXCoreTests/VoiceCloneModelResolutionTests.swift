@@ -57,20 +57,29 @@ final class VoiceCloneModelResolutionTests: XCTestCase {
     }
 
     func testAnyCustomCloningSpeechModelCanServeVoiceCloning() {
-        let custom = AudioModelPreset.customSpeech(id: "ext/chatterbox")
-        // Configured custom model on disk wins immediately.
+        let cloningCustom = AudioModelPreset.customSpeech(id: "ext/chatterbox", supportsCloning: true)
+        let plainCustom = AudioModelPreset.customSpeech(id: "ext/plain-tts")
+
+        // Configured custom cloning model on disk wins immediately.
         let pickedConfigured = VoiceCloneMenuModel.resolvedCloneModel(
-            configured: custom,
-            customs: [custom],
-            isDownloaded: { $0.id == custom.id })
-        XCTAssertEqual(pickedConfigured?.id, custom.id)
+            configured: cloningCustom,
+            customs: [cloningCustom],
+            isDownloaded: { $0.id == cloningCustom.id })
+        XCTAssertEqual(pickedConfigured?.id, cloningCustom.id)
 
         // When no Qwen3-TTS preset is downloaded, a discovered custom cloning
         // speech model still satisfies voice cloning instead of falling back to nil.
         let pickedFallback = VoiceCloneMenuModel.resolvedCloneModel(
             configured: configured,
-            customs: [custom],
-            isDownloaded: { $0.id == custom.id })
-        XCTAssertEqual(pickedFallback?.id, custom.id)
+            customs: [plainCustom, .supertonic, cloningCustom],
+            isDownloaded: { $0.id == cloningCustom.id })
+        XCTAssertEqual(pickedFallback?.id, cloningCustom.id)
+
+        // Unknown non-cloning speech models and Supertonic are never picked for cloning.
+        let pickedNonCloning = VoiceCloneMenuModel.resolvedCloneModel(
+            configured: configured,
+            customs: [plainCustom, .supertonic],
+            isDownloaded: { $0.id == plainCustom.id || $0.id == AudioModelPreset.supertonic.id })
+        XCTAssertNil(pickedNonCloning)
     }
 }

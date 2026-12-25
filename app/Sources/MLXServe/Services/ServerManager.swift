@@ -852,6 +852,16 @@ class ServerManager: ObservableObject {
     /// A local preset repo resolves to its downloaded dir and hot-loads.
     /// Returns the id for the request body plus the id to unload afterward
     /// (nil for LAN models).
+    /// True when `models` contains a local (non-LAN) registry entry with `id`.
+    nonisolated static func hasLocalModel(_ id: String, in models: [ModelInfo]) -> Bool {
+        models.contains { $0.lanPeer == nil && $0.name == id }
+    }
+
+    /// True when the running server's registry lists `id` as a local model.
+    func hasLocalModel(_ id: String) -> Bool {
+        Self.hasLocalModel(id, in: allModels)
+    }
+
     func prepareGenModel(lanModelId: String?, repo: String) async throws -> (port: UInt16, modelId: String, unloadId: String?) {
         if let lan = lanModelId {
             let port = try await ensureRunning(forGenModelDir: "")
@@ -864,7 +874,7 @@ class ServerManager: ObservableObject {
         }
         // A discovered local model (e.g. an external plugin's pack whose layout
         // differs from standard safetensors) loads directly by its registry id.
-        if allModels.contains(where: { $0.lanPeer == nil && $0.name == repo }) {
+        if hasLocalModel(repo) {
             let port = try await ensureRunning(forGenModelDir: "")
             let info = try await loadModel(id: repo)
             return (port, info.name, info.name)

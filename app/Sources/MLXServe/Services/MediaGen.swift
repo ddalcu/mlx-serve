@@ -1475,26 +1475,44 @@ struct AudioModelPreset: Identifiable, Hashable {
     /// Plain-English explanation shown under the model in the Media pane.
     let description: String
     /// A discovered pack keeps its backend when its ID and repo change.
-    enum Backend { case qwen3, ming, kokoro, phonon, customSpeech }
+    enum Backend { case qwen3, ming, kokoro, phonon, supertonic, customSpeech }
     var backend: Backend = .qwen3
-    var supportsCloning: Bool { backend == .qwen3 || backend == .ming || backend == .customSpeech }
+    /// Only set when a custom speech backend explicitly advertises cloning.
+    var customSupportsCloning: Bool = false
+    var supportsCloning: Bool { backend == .qwen3 || backend == .ming || (backend == .customSpeech && customSupportsCloning) }
     var isCustomSpeech: Bool { backend == .customSpeech }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 
+    /// Family template for locally converted Supertonic 3 packs (fixed voices,
+    /// no cloning — `ref_audio` is a named 400 server-side).
+    static let supertonic = AudioModelPreset(
+        id: "supertonic/supertonic-3",
+        name: "Supertonic 3",
+        repo: "local/Supertonic-3-8bit",
+        approxDownloadGB: 0.4,
+        approxRAMGB: 1,
+        recommendedRefSeconds: 0,
+        description: "Fast multilingual speech with built-in preset voices.",
+        backend: .supertonic
+    )
+
     /// Synthesize a preset for a discovered `speech` modality model that is
-    /// not one of the hardcoded built-in families.
-    static func customSpeech(id: String, approxDownloadGB: Double = 2.0, approxRAMGB: Int = 4) -> AudioModelPreset {
+    /// not one of the built-in families. Defaults to no cloning unless the
+    /// server explicitly declares it.
+    static func customSpeech(id: String, approxDownloadGB: Double = 2.0, approxRAMGB: Int = 4,
+                             supportsCloning: Bool = false) -> AudioModelPreset {
         AudioModelPreset(
             id: id,
             name: id,
             repo: id,
             approxDownloadGB: approxDownloadGB,
             approxRAMGB: approxRAMGB,
-            recommendedRefSeconds: 8,
+            recommendedRefSeconds: supportsCloning ? 8 : 0,
             description: "Speech synthesis model.",
-            backend: .customSpeech
+            backend: .customSpeech,
+            customSupportsCloning: supportsCloning
         )
     }
 

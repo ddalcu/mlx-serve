@@ -1725,8 +1725,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     /// (present locally, or a LAN id whose host has the weights).
     private func notDownloadedNotice(repo: String, name: String, approxGB: String,
                                      window: String, lanId: String?) -> String? {
-        let isKnownLocal = appState.server.allModels.contains { $0.lanPeer == nil && $0.name == repo }
-        guard lanId == nil, ServerManager.resolveModelDir(repo: repo) == nil, !isKnownLocal else { return nil }
+        guard lanId == nil, ServerManager.resolveModelDir(repo: repo) == nil, !appState.server.hasLocalModel(repo) else { return nil }
         return "The \(window.lowercased()) model “\(name)” isn't downloaded yet, so I can't make that. Open the \(window) generation window once (menu-bar tray ▸ \(window)) to download it (~\(approxGB) GB), then ask me again."
     }
 

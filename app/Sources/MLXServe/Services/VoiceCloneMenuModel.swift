@@ -142,7 +142,7 @@ enum VoiceCloneMenuModel {
         let configured = AudioGenSettings.load().resolvedModel(models: models)
         let customs = CustomMediaModels.audioPresets(from: models)
         return resolvedCloneModel(configured: configured, customs: customs) { preset in
-            bundleOnDisk(preset) || models.contains { $0.lanPeer == nil && $0.name == preset.id }
+            bundleOnDisk(preset) || ServerManager.hasLocalModel(preset.id, in: models)
         }
     }
 

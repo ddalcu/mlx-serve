@@ -63,26 +63,28 @@ enum CustomMediaModels {
     }
 
     /// Include fixed-voice and cloning TTS. ACE-Step uses the music endpoint.
-    /// For live `/v1/models` discovery (`audioFamily(for:)`), any `speech`
-    /// modality model (including external plugins) is also accepted without an
-    /// architecture whitelist.
     private static func audioFamily(arch: String) -> AudioModelPreset? {
         switch arch {
         case "qwen3_tts": return .qwen3TTS06B8bit
         case "dense": return .mingTTS8bit
         case "kokoro": return .kokoro82M
         case "gradium_phonon_tts": return .phonon31M
+        case "supertonic": return .supertonic
         default: return nil
         }
     }
 
+    /// For live `/v1/models` discovery, accept any `speech` modality model
+    /// (including external plugins) without an architecture whitelist. Unknown
+    /// backends default to no cloning unless the server advertises it.
     private static func audioFamily(for info: ModelInfo) -> AudioModelPreset? {
         if let modality = info.modality, modality != "speech" { return nil }
         if let known = audioFamily(arch: info.architecture) { return known }
         guard info.modality == "speech" else { return nil }
         let gb = info.bytesOnDisk.map { max(0.1, Double($0) / 1_000_000_000.0) } ?? 2.0
         let ram = info.bytesOnDisk.map { max(1, Int(ceil(Double($0) / 1_000_000_000.0)) + 1) } ?? 4
-        return .customSpeech(id: info.name, approxDownloadGB: gb, approxRAMGB: ram)
+        let canClone = info.capabilities.contains("voice_cloning") || info.capabilities.contains("cloning")
+        return .customSpeech(id: info.name, approxDownloadGB: gb, approxRAMGB: ram, supportsCloning: canClone)
     }
 
     private static func musicFamily(arch: String) -> MusicModelPreset? {

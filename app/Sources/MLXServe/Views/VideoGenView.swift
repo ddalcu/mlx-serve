@@ -1820,7 +1820,7 @@ struct VideoGenView: View {
     private static func resolveSpeechPreset(models: [ModelInfo] = []) -> AudioModelPreset? {
         (AudioModelPreset.all + CustomMediaModels.audioPresets(from: models)).first { preset in
             ServerManager.resolveModelDir(repo: preset.repo) != nil
-                || models.contains { $0.lanPeer == nil && $0.name == preset.id }
+                || ServerManager.hasLocalModel(preset.id, in: models)
         }
     }
 
