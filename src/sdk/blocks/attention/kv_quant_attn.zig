@@ -10,6 +10,7 @@ const env = @import("../../../env.zig");
 const verifyQmmNaxAvailable = @import("../linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const verifyQmmTile = @import("../linear/verify_qmm_nax.zig").verifyQmmTile;
 const DenseKVView = @import("kv_view.zig").DenseKVView;
+const sym8_attn = @import("kv_quant_sym8_attn.zig");
 
 // ── Decode quantized-KV attention kernel (docs/kv-quant-perf.md) ──
 //
@@ -159,7 +160,7 @@ pub fn qkvDecMmaTgBytes(gqa: c_int, dk: c_int, dv: c_int) c_int {
 pub var qkv_dec_mma_override: ?bool = null; // test seam
 pub var qkv_dec_mma_calls: usize = 0; // test seam: dispatches of the kernel
 var qkv_dec_mma_env: ?bool = null;
-fn qkvDecMmaEnabled() bool {
+pub fn qkvDecMmaEnabled() bool {
     if (qkv_dec_mma_env) |v| return v;
     const v = if (env.get(.MLX_SERVE_KV_ATTN_MMA)) |x| x[0] != '0' else true;
     qkv_dec_mma_env = v;
@@ -175,7 +176,7 @@ pub var qkv_merge_cfg_cache: KernelCfgCache(QkvMergeCfgKey, 1, 8) = .{};
 var qkv_dec_mma_zero: ?mlx.mlx_array = null;
 var qkv_dec_mma_engaged: bool = false;
 
-fn cachedZeroF32() mlx.mlx_array {
+pub fn cachedZeroF32() mlx.mlx_array {
     if (qkv_dec_mma_zero) |z| return z;
     const z = mlx.mlx_array_new_data(&[_]f32{0}, &[_]c_int{1}, 1, .float32);
     qkv_dec_mma_zero = z;
@@ -254,7 +255,7 @@ pub fn qkvMergeFused(s: mlx.mlx_stream, m_b: mlx.mlx_array, l_b: mlx.mlx_array, 
 }
 
 /// `qkvMergeFused` with a sink logit a row (`[ROWS]`): one more key of zero value.
-fn mergeFusedSinks(s: mlx.mlx_stream, m_b: mlx.mlx_array, l_b: mlx.mlx_array, o_b: mlx.mlx_array, qdt: mlx.mlx_dtype, sinks: ?mlx.mlx_array) !mlx.mlx_array {
+pub fn mergeFusedSinks(s: mlx.mlx_stream, m_b: mlx.mlx_array, l_b: mlx.mlx_array, o_b: mlx.mlx_array, qdt: mlx.mlx_dtype, sinks: ?mlx.mlx_array) !mlx.mlx_array {
     const os = mlx.getShape(o_b);
     const kernel = try kernelNamed(&qkv_merge_kernel, "qkv_merge_partials", &.{ "m_in", "l_in", "o_in", "sink" }, &.{"out"}, QKV_MERGE_KERNEL_SOURCE, "", true);
     const mkey = QkvMergeCfgKey{ .rows = os[0], .ns = os[1], .dv = os[2], .has_sink = sinks != null, .dtype = qdt };
@@ -314,6 +315,7 @@ fn decodeKernel(
     sinks_in: ?mlx.mlx_array,
 ) !?mlx.mlx_array {
     if (!qkvDecKernelEnabled()) return null;
+    if (view.isSym8()) return sym8_attn.decodeKernelSym8(s, q, view, scale, mask_mode, mask_in, sinks_in);
     if (!view.has_quant_triple) return null;
     if (!qkvVerifyForced() and mlx.mlx_array_ndim(q) == 4 and mlx.mlx_array_ndim(view.k_triple_q) == 4 and
         qkvMppWins(mlx.getShape(q)[2], mlx.getShape(view.k_triple_q)[2]) and !qkvDecMmaTakes(q, view, sinks_in != null))
@@ -479,7 +481,7 @@ fn decodeKernel(
 /// KB-scale tensors — a handful of elementwise/reduce ops per layer. Shared
 /// by the decode and verify packed-attention kernels; the op sequence is
 /// load-bearing (decode bit-identity across refactors is a bar).
-fn qkvMergePartials(s: mlx.mlx_stream, outputs_vec: mlx.mlx_vector_array, qdt: mlx.mlx_dtype, sinks: ?mlx.mlx_array) !mlx.mlx_array {
+pub fn qkvMergePartials(s: mlx.mlx_stream, outputs_vec: mlx.mlx_vector_array, qdt: mlx.mlx_dtype, sinks: ?mlx.mlx_array) !mlx.mlx_array {
     if (mlx.mlx_vector_array_size(outputs_vec) != 3) return error.MetalKernelBadOutputCount;
     var m_b = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(m_b);
@@ -619,11 +621,11 @@ fn qkvVerifyEnvAllows() bool {
 }
 
 /// The test seam keeps every width on the kernel.
-fn qkvVerifyForced() bool {
+pub fn qkvVerifyForced() bool {
     return qkv_ver_override orelse false;
 }
 
-fn qkvVerifyKernelEnabled() bool {
+pub fn qkvVerifyKernelEnabled() bool {
     if (qkv_ver_override) |v| return v;
     return qkvVerifyKernelEnabledFrom(verifyQmmNaxAvailable());
 }
@@ -631,7 +633,7 @@ fn qkvVerifyKernelEnabled() bool {
 /// Threadgroup budget for the verify kernel: scores only (q is device-read).
 /// 16 KB rather than decode's 10 KB — at TQ x the arithmetic intensity the
 /// occupancy loss buys more reuse per byte; the live A/B is the judge.
-fn qkvVerifyBlockFor(gqa: c_int, tq: c_int) ?c_int {
+pub fn qkvVerifyBlockFor(gqa: c_int, tq: c_int) ?c_int {
     const lq: i64 = @as(i64, gqa) * @as(i64, tq);
     const cands = [_]c_int{ 256, 128, 64 };
     for (cands) |b| {
@@ -669,6 +671,7 @@ pub fn qkvAttnVerifyKernel(
     scale: f32,
     mask_mode: []const u8,
 ) !?mlx.mlx_array {
+    if (view.isSym8()) return sym8_attn.verifyKernelSym8(s, q, view, scale, mask_mode);
     if (!qkvVerifyForced() and view.has_quant_triple and mlx.mlx_array_ndim(q) == 4 and mlx.mlx_array_ndim(view.k_triple_q) == 4) {
         if (qkvMppWins(mlx.getShape(q)[2], mlx.getShape(view.k_triple_q)[2])) {
             if (try qkvAttnMppKernel(s, q, view, scale, mask_mode)) |o| return o;
@@ -831,6 +834,7 @@ pub fn qkvMppSplits(t_k: c_int) c_int {
 
 /// Packed-KV attention through matmul2d, t_q 1..8, no mask or end-aligned causal. Null = declined.
 pub fn qkvAttnMppKernel(s: mlx.mlx_stream, q_in: mlx.mlx_array, view: *const DenseKVView, scale: f32, mask_mode: []const u8) !?mlx.mlx_array {
+    if (view.isSym8()) return sym8_attn.mppKernelSym8(s, q_in, view, scale, mask_mode);
     // Same machines as the verify-qmm matmul2d tile: M5 matrix units or M4-family shader code.
     if (verifyQmmTile() == .off) return null;
     if (!view.has_quant_triple or view.group_size == 0) return null;
@@ -994,7 +998,7 @@ pub const KV_ATTN_FUSED_MIN_TK: c_int = 2048;
 /// the dense view now, like prefill always has. A forced per-request
 /// `kv_attn_mode:"fused"` gets the dense read at those widths too.
 pub fn kvAttnFusedEligible(view: *const DenseKVView, t_q: c_int) bool {
-    if (!(view.has_quant_triple and t_q == 1)) return false;
+    if (!(view.isQuant() and t_q == 1)) return false;
     const ks = mlx.getShape(view.k_triple_q);
     if (ks.len < 4) return false;
     return ks[2] >= KV_ATTN_FUSED_MIN_TK;
@@ -1005,7 +1009,7 @@ pub fn kvAttnFusedEligible(view: *const DenseKVView, t_q: c_int) bool {
 /// Wider multi-token forwards (real prefill chunks) stay on dense SDPA;
 /// G17 keeps dense; the test seam forces the kernel or kills the width class.
 pub fn kvAttnVerifyEligible(view: *const DenseKVView, t_q: c_int) bool {
-    if (!(view.has_quant_triple and t_q >= 2 and t_q <= QKV_VERIFY_MAX_TQ and qkvVerifyEnvAllows())) return false;
+    if (!(view.isQuant() and t_q >= 2 and t_q <= QKV_VERIFY_MAX_TQ and qkvVerifyEnvAllows())) return false;
     const ks = mlx.getShape(view.k_triple_q);
     if (ks.len < 4) return false;
     return ks[2] >= KV_ATTN_FUSED_MIN_TK;

@@ -77,7 +77,7 @@ enum HotKeyDisplay {
     static func keySymbol(_ keyCode: UInt32) -> String {
         // The recorder refuses unmapped keys (`HotKeyCapture.verdict`), so the
         // fallback only renders for a combo stored by an older build.
-        keyNames[keyCode] ?? "Key \(keyCode)"
+        keyNames[keyCode] ?? L10n.formatUngrouped("Key %u", keyCode)
     }
 
     static func hasName(_ keyCode: UInt32) -> Bool { keyNames[keyCode] != nil }
@@ -103,7 +103,7 @@ enum HotKeyDisplay {
             UInt32(kVK_ANSI_Quote): "'", UInt32(kVK_ANSI_Comma): ",",
             UInt32(kVK_ANSI_Period): ".", UInt32(kVK_ANSI_Slash): "/",
             UInt32(kVK_ANSI_Grave): "`",
-            UInt32(kVK_Space): "Space", UInt32(kVK_Return): "↩", UInt32(kVK_Tab): "⇥",
+            UInt32(kVK_Space): L10n.text("Space"), UInt32(kVK_Return): "↩", UInt32(kVK_Tab): "⇥",
             UInt32(kVK_Escape): "⎋", UInt32(kVK_Delete): "⌫",
             UInt32(kVK_LeftArrow): "←", UInt32(kVK_RightArrow): "→",
             UInt32(kVK_UpArrow): "↑", UInt32(kVK_DownArrow): "↓",

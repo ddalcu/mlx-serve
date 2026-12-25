@@ -21,7 +21,7 @@ const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes
 /// Through `configuredKvQuant`, so a load-time bill gets the boot's `--kv-quant`, not the dense fallback.
 pub fn defaultKvBits(config: *const model_mod.ModelConfig) u64 {
     const cfg: transformer_mod.KVQuantConfig = configuredKvQuantFor(config);
-    return if (cfg.scheme == .off) 16 else cfg.bits;
+    return sdk_bill.billedKvBits(cfg);
 }
 
 /// The prefill working set that is NOT the KV cache: score scratch, the
@@ -170,6 +170,8 @@ fn slotFixedKvBytesUpTo(config: *const model_mod.ModelConfig, kv_bits: u64, chun
 const sdk_bill = @import("../../../sdk/bill/prefill.zig");
 const sliding_ring = @import("../../../sdk/config/sliding_ring.zig");
 pub const kvBytesPerTokenAtBits = sdk_bill.kvBytesPerTokenAtBits;
+pub const kvBytesPerTokenForConfig = sdk_bill.kvBytesPerTokenForConfig;
+pub const billedKvBits = sdk_bill.billedKvBits;
 pub const PREFILL_RUNTIME_FLOOR_BYTES = sdk_bill.PREFILL_RUNTIME_FLOOR_BYTES;
 pub const PrefillRequestTerms = sdk_bill.PrefillRequestTerms;
 pub const prefillMemoryNeeded = sdk_bill.prefillMemoryNeeded;
@@ -405,8 +407,7 @@ pub fn mtpHeadKvBytesPerToken(config: *const model_mod.ModelConfig) u64 {
     const n = config.attnCacheLayerCount();
     if (n == 0) return 0;
     const head_cfg = transformer_mod.Transformer.qwen4MtpHeadKvConfig(configuredKvQuantFor(config));
-    const bits: u64 = if (head_cfg.scheme == .off) 16 else head_cfg.bits;
-    return kvBytesPerTokenAtBits(config.kvBytesPerToken() / n, bits);
+    return kvBytesPerTokenForConfig(config.kvBytesPerToken() / n, head_cfg);
 }
 
 fn mtpHeadQsaRingBytes(config: *const model_mod.ModelConfig) u64 {

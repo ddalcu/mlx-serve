@@ -438,6 +438,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 }
 
 struct ModelInfo {
+    // This request alias shares the same weights and takes no extra resident model slot.
+    var glpID: String? = nil
     var name: String
     var quantBits: Int
     var layers: Int

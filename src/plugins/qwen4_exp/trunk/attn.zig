@@ -378,8 +378,6 @@ pub fn gatedFullAttnProjected(
         break :blk try cache.denseView(layer, self.s);
     } else try cache.update(layer, k_rope, v_t, self.s, 0);
     defer kv_view.deinit();
-    const full_k = kv_view.k;
-    const full_v = kv_view.v;
 
     // Attention
     var attn_out = mlx.mlx_array_new();
@@ -397,8 +395,8 @@ pub fn gatedFullAttnProjected(
         // verify widths (and a declined gather) run under the bool mask.
         const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
         if (Qwen4AttnProf.active) {
-            Qwen4AttnProf.sync(if (kv_view.has_split_prefix) kv_view.tail_k else full_k);
-            Qwen4AttnProf.sync(if (kv_view.has_split_prefix) kv_view.tail_v else full_v);
+            Qwen4AttnProf.sync(if (kv_view.has_split_prefix) kv_view.tail_k else if (kv_view.k.ctx != null) kv_view.k else kv_view.k_triple_q);
+            Qwen4AttnProf.sync(if (kv_view.has_split_prefix) kv_view.tail_v else if (kv_view.v.ctx != null) kv_view.v else kv_view.v_triple_q);
             Qwen4AttnProf.lap(q_rope, .proj);
         }
         const served = try qsaSlotAttnWithPlace(self.s, q_rope, &kv_view, ctx.qsa_blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale, ctx.head_place);
@@ -425,20 +423,23 @@ pub fn gatedFullAttnProjected(
     }
     if (kv_fused_done) {
         // packed kernel handled this layer
-    } else if (is_prefill) {
-        if (try fusedSdpa256Prefill(self.s, q_rope, full_k, full_v, attn_scale, 0)) |fused| {
-            _ = mlx.mlx_array_free(attn_out);
-            attn_out = fused;
-        } else if (try splitCausalSdpa(self.s, q_rope, full_k, full_v, attn_scale)) |split_out| {
-            // Verify widths past the vector wall (qL*gqa > 32): vector-path
-            // row groups beat MLX's unfused fallback.
-            _ = mlx.mlx_array_free(attn_out);
-            attn_out = split_out;
-        } else {
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_rope, full_k), self.s));
-        }
     } else {
-        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, full_k, full_v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+        const dv = try kv_view.dense(self.s);
+        if (is_prefill) {
+            if (try fusedSdpa256Prefill(self.s, q_rope, dv.k, dv.v, attn_scale, 0)) |fused| {
+                _ = mlx.mlx_array_free(attn_out);
+                attn_out = fused;
+            } else if (try splitCausalSdpa(self.s, q_rope, dv.k, dv.v, attn_scale)) |split_out| {
+                // Verify widths past the vector wall (qL*gqa > 32): vector-path
+                // row groups beat MLX's unfused fallback.
+                _ = mlx.mlx_array_free(attn_out);
+                attn_out = split_out;
+            } else {
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, dv.k, dv.v, attn_scale, "causal", none_mask, .{ .ctx = null }, sdpaForceFused(q_rope, dv.k), self.s));
+            }
+        } else {
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn_out, q_rope, dv.k, dv.v, attn_scale, "", none_mask, .{ .ctx = null }, false, self.s));
+        }
     }
 
     return self.gatedAttnTail(attn_out, gate, fa, flat_shape, batch, is_prefill, layer, skip_output);
@@ -861,7 +862,8 @@ pub fn stackedBatchedAttn(
     var kv_len_buf: [MAX_BATCH_ROWS]i32 = undefined;
     var kv_max: c_int = 0;
     for (views, 0..) |dv, i| {
-        kv_len_buf[i] = mlx.getShape(dv.k)[2];
+        const src = if (dv.k.ctx != null) dv.k else dv.k_triple_q;
+        kv_len_buf[i] = mlx.getShape(src)[2];
         kv_max = @max(kv_max, kv_len_buf[i]);
     }
     const stacked_k = try self.padAndStackBatchedKV(views, true, kv_max);
@@ -947,7 +949,11 @@ pub fn padAndStackBatchedKV(
     }
 
     for (views, 0..) |dv, i| {
-        const view = if (key_not_value) dv.k else dv.v;
+        var local = dv;
+        const was_deferred = dv.k.ctx == null or dv.v.ctx == null;
+        defer if (was_deferred and local.owned) local.deinit();
+        const dense_kv = try local.dense(self.s);
+        const view = if (key_not_value) dense_kv.k else dense_kv.v;
         const vshape = mlx.getShape(view);
         const klen: c_int = vshape[2];
         const high_pad: c_int = kv_max - klen;
@@ -975,10 +981,11 @@ pub fn padAndStackBatchedKV(
     return stacked;
 }
 
-/// On NAX Macs at `head_dim == 256` (Qwen4 full-attention layers), attending each slot's own
-/// view beats padding/stacking KV and building a per-layer `[N, 1, S, kv_max]` additive mask
-/// even below `BATCHED_PER_SLOT_ATTN_MIN_KV` (1024); non-NAX Macs keep the 1024 floor.
+/// On NAX Macs at `head_dim == 256` (Qwen4 full-attention layers), or when any slot holds
+/// deferred `sym_i8` KV, attending each slot's own view beats padding/stacking KV and building
+/// a per-layer `[N, 1, S, kv_max]` additive mask even below `BATCHED_PER_SLOT_ATTN_MIN_KV` (1024).
 pub fn batchedAttnUsesPerSlot(head_dim: usize, views: []const DenseKVView, nax: bool) bool {
+    for (views) |dv| if (dv.isSym8()) return true;
     return (nax and head_dim == 256) or batchedAttnPerSlot(views);
 }
 
@@ -1015,15 +1022,21 @@ pub fn perSlotBatchedAttn(
         } else if (fused[i] and kvAttnVerifyEligible(dv, seq_len)) {
             out = try qkvAttnVerifyKernel(self.s, q_i, dv, attn_scale, mode);
         }
-        if (out == null and seq_len > 1) {
-            out = try fusedSdpa256Prefill(self.s, q_i, dv.k, dv.v, attn_scale, 0);
-            if (out == null) out = try splitCausalSdpa(self.s, q_i, dv.k, dv.v, attn_scale);
-        }
         if (out == null) {
-            var o = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(o);
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, q_i, dv.k, dv.v, attn_scale, mode.ptr, none_mask, .{ .ctx = null }, seq_len > 1 and sdpaForceFused(q_i, dv.k), self.s));
-            out = o;
+            var local = dv.*;
+            const was_deferred = dv.k.ctx == null or dv.v.ctx == null;
+            defer if (was_deferred and local.owned) local.deinit();
+            const dense_kv = try local.dense(self.s);
+            if (seq_len > 1) {
+                out = try fusedSdpa256Prefill(self.s, q_i, dense_kv.k, dense_kv.v, attn_scale, 0);
+                if (out == null) out = try splitCausalSdpa(self.s, q_i, dense_kv.k, dense_kv.v, attn_scale);
+            }
+            if (out == null) {
+                var o = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(o);
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, q_i, dense_kv.k, dense_kv.v, attn_scale, mode.ptr, none_mask, .{ .ctx = null }, seq_len > 1 and sdpaForceFused(q_i, dense_kv.k), self.s));
+                out = o;
+            }
         }
         outs[n] = out.?;
         n += 1;
@@ -1046,8 +1059,22 @@ pub fn ropeAtPositions(self: *Trunk, x: mlx.mlx_array, rope_dims: c_int, theta: 
     return self.ropeApplyCosSin(x, rope_dims, cs.cos, cs.sin);
 }
 
-test "batchedAttnUsesPerSlot: NAX hd=256 engages per-slot below 1024 and non-NAX keeps 1024 floor" {
+test "batchedAttnUsesPerSlot: NAX hd=256 and sym_i8 views engage per-slot below 1024; non-NAX dense keeps 1024 floor" {
     try std.testing.expect(batchedAttnUsesPerSlot(256, &.{}, true));
     try std.testing.expect(!batchedAttnUsesPerSlot(256, &.{}, false));
     try std.testing.expect(!batchedAttnUsesPerSlot(128, &.{}, true));
+    const dummy = mlx.mlx_array{ .ctx = @ptrFromInt(8) };
+    const sym8_view = DenseKVView{
+        .k = .{ .ctx = null },
+        .v = .{ .ctx = null },
+        .owned = false,
+        .scheme = .sym_i8,
+        .k_triple_q = dummy,
+        .k_triple_scales = dummy,
+        .v_triple_q = dummy,
+        .v_triple_scales = dummy,
+        .bits = 8,
+        .group_size = 16,
+    };
+    try std.testing.expect(batchedAttnUsesPerSlot(256, &.{sym8_view}, false));
 }

@@ -3015,6 +3015,16 @@
 "Let requests from other devices or with an API key use the record too; leave off on shared Macs so other clients can't tell by speed whether text was seen before." = "允许来自其他设备或携带 API 密钥的请求也使用该记录；在多人共用的 Mac 上请保持关闭，以免其他客户端通过响应速度推测某段文本是否出现过。";
 "Batched decode" = "批量解码";
 "Generate replies for simultaneous requests together; turn off to answer one at a time for deterministic greedy output and full single-request speculative speed." = "同时处理并发请求的回复生成；关闭后将逐个响应请求，以获得确定性的贪心输出和完整的单请求投机解码速度。";
+"Custom TTS" = "自定义语音合成";
+"Use an installed speech model. Only fill in options supported by that model." = "使用已安装的语音模型。请只填写该模型支持的选项。";
+"Speech model" = "语音模型";
+"Speech model unavailable. Check installed models and server status." = "语音模型不可用。请检查已安装的模型和服务器状态。";
+"Voice name (optional)" = "音色名称（可选）";
+"Speaker" = "说话人";
+"Choose a speaker" = "选择说话人";
+"Instructions" = "风格指令";
+"Speaking style (optional)" = "说话风格（可选）";
+"Language (optional)" = "语言（可选）";
 "Phonon (English)" = "Phonon（英语）";
 "Preparing voice…" = "正在准备语音…";
 "Additional voices download on first use (~250 KB each)." = "其他语音会在首次使用时下载（每个约 250 KB）。";
@@ -3030,3 +3040,9 @@
 "Gradium's Phonon 31M reads English aloud using its built-in voice." = "Gradium 的 Phonon 31M 使用内置语音朗读英语。";
 "Show 3D in Sidebar" = "在侧边栏显示 3D";
 "Add 3D Model under Create in the sidebar." = "在侧边栏的“新建”下添加“3D 模型”。";
+"Terminal Clipboard" = "终端剪贴板";
+"Let programs in a terminal set your clipboard (OSC 52, e.g. a yank over ssh). Off keeps anything printed in a pane — a sandbox guest's output included — from replacing it." = "允许终端程序通过 OSC 52 写入剪贴板，例如在 SSH 会话中复制文本。关闭后，终端窗格中的任何输出（包括沙盒虚拟机的输出）都无法覆盖剪贴板内容。";
+"Space" = "空格";
+"Key %u" = "按键 %u";
+"Server is not running — start it from the menu bar tray." = "服务器未运行，请从菜单栏启动。";
+"Qwen3-ASR + aligner + diarizer" = "Qwen3-ASR + 时间对齐 + 说话人分离";

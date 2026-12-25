@@ -16,7 +16,7 @@ curl http://localhost:11234/v1/chat/completions \
   }'
 ```
 
-Supports `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `stream_options`, `tools`, `response_format`, `repetition_penalty`, `presence_penalty`, `logprobs` / `top_logprobs`, `reasoning_effort` / `enable_thinking` / `reasoning_budget_tokens`, plus per-request `kv_quant`, `kv_attn_mode` and `suppress_cjk` overrides. Messages can include `image_url` content blocks (base64 or URL) for vision-capable models. Usage always carries `prompt_tokens_details.cached_tokens`, and `completion_tokens_details.reasoning_tokens` when the reply reasoned (streamed on the `stream_options.include_usage` chunk). A reply cut short because the model went in circles reports `finish_details: {"type": "repetition_loop"}` beside `finish_reason`.
+Supports `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `stream_options`, `tools`, `response_format`, `repetition_penalty`, `presence_penalty`, `logprobs` / `top_logprobs`, `reasoning_effort` / `enable_thinking` / `reasoning_budget_tokens`, plus per-request `kv_quant` (`"off"`/`0`, `"4"`, `"8"` affine gs=64, or `"sym8gs16"` / `"sym8"` / `"sym_i8"` symmetric INT8 gs=16), `kv_attn_mode` and `suppress_cjk` overrides. Messages can include `image_url` content blocks (base64 or URL) for vision-capable models. Usage always carries `prompt_tokens_details.cached_tokens`, and `completion_tokens_details.reasoning_tokens` when the reply reasoned (streamed on the `stream_options.include_usage` chunk). A reply cut short because the model went in circles reports `finish_details: {"type": "repetition_loop"}` beside `finish_reason`.
 
 `"suppress_cjk": true` keeps every token that writes CJK (Han, kana, Hangul, CJK punctuation, fullwidth forms) out of sampling, drafts included, on `/v1/messages`, `/v1/responses` and `/v1/completions` too. A non-boolean is a 400, `null` leaves it off, and a model whose engine samples elsewhere (GGUF, Neural Engine) refuses it by name.
 
@@ -118,6 +118,20 @@ curl http://localhost:11234/v1/messages \
 ```
 
 Compatible with Claude Code (`ANTHROPIC_BASE_URL=http://localhost:11234 claude`) and Anthropic SDKs. Supports streaming, tool calling, and extended thinking. Usage always carries `output_tokens_details.thinking_tokens` (0 without thinking; streamed on `message_delta`).
+
+### Streaming long tool inputs
+
+With `"stream": true`, set `"eager_input_streaming": true` on a tool to receive
+`input_json_delta` events while the model writes a long string such as `Write.content`.
+For clients that cannot change tool definitions, start the server with
+`MLX_SERVE_EAGER_TOOL_INPUT=1`. An explicit `false` on a tool overrides that default.
+
+This applies to the first long string declared in the schema and detected within
+the first 4 KiB of a leading Qwen XML tool call. Other inputs and later calls
+retain the default single delta. Concatenate `partial_json` in block order.
+Wait for a successful message before executing a tool. If the final parser cannot
+confirm the name and the streamed prefix, the server sends an SSE `error` and
+ends the stream. Discard the partial input and retry with the option disabled.
 
 ## POST /v1/responses (OpenAI Responses API)
 

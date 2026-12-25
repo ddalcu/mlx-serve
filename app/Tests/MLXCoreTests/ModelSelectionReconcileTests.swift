@@ -72,16 +72,18 @@ extension ModelSelectionReconcileTests {
         app.server = server
         app.selectedModelPath = "/m/gone"
         for (status, path) in [(ServerStatus.starting, "/m/a"), (.running, "/m/b")] {
+            server.chatGLP = GLPVariant(path: app.selectedModelPath, id: app.selectedModelPath + "+glp")
             server.status = status
             app.localModels = [LocalModel(id: path, name: path, path: path, sizeFormatted: "1 GB",
                                           modelType: "llama", source: .mlxServe, kind: .base)]
             app.repairModelSelection()
+            XCTAssertNil(server.chatGLP)
             XCTAssertEqual(app.selectedModelPath, path)
             XCTAssertEqual(defaults.string(forKey: "selectedModelPath"), path)
             XCTAssertTrue(server.starts.isEmpty)
             XCTAssertNil(app.loadingModelPath)
         }
-        // 手动切换失败时，不能重启并加载期间自动选中的替代模型。
+        // A failed manual switch must not restart the server with a replacement auto-selected during loading.
         server.duringLoad = { [weak app] in app?.repairModelSelection() }
         let ready = await app.useModelAndAwaitReady(atPath: "/m/manual")
         XCTAssertFalse(ready)

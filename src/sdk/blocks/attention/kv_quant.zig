@@ -18,21 +18,36 @@
 const std = @import("std");
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
+const kernelSource = @import("../../../mlx/kernels.zig").source;
+const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
+
+/// Default group size for symmetric signed INT8 KV quantization (`sym_i8`).
+pub const sym_i8_group_size: u32 = 16;
+
+/// Packed `uint32` words along the last axis for `dim` elements at `bits` bits.
+pub fn packedWords(dim: c_int, bits: u8) c_int {
+    return @divExact(dim * @as(c_int, bits), 32);
+}
+
+/// Unpacked element count along the last axis for `words` `uint32` words at `bits` bits.
+pub fn unpackedDim(words: c_int, bits: u8) c_int {
+    return @divExact(words * 32, @as(c_int, bits));
+}
 
 /// KV-cache storage scheme.
-///   * `off`      — dense bf16.
-///   * `affine`   — group-wise affine quant via `mlx_quantize`/`mlx_dequantize`.
-pub const Scheme = enum { off, affine };
+///   * `off`    — dense bf16.
+///   * `affine` — group-wise affine quant via `mlx_quantize`/`mlx_dequantize` (6 buffers: q, scales, biases).
+///   * `sym_i8` — symmetric signed INT8 at gs=16 with FP16 scales and zero bias (4 buffers: q, scales).
+pub const Scheme = enum { off, affine, sym_i8 };
 
 /// Configuration for the cache's storage backend. Stored on `KVCache.config`
 /// and switched on at every read/write boundary.
 pub const KVQuantConfig = struct {
     scheme: Scheme,
-    /// Affine: 4 or 8. Ignored when `scheme == .off`.
+    /// Affine: 4 or 8; `sym_i8`: 8. Ignored when `scheme == .off`.
     bits: u8,
-    /// Affine group size — number of consecutive elements that share one
-    /// scale+bias pair along the last axis. mlx-c convention is 64 for
-    /// 4-bit and 8-bit weights; we match that.
+    /// Elements sharing one scale (and bias for affine) along the last axis:
+    /// 64 for affine 4/8-bit, 16 for `sym_i8`.
     group_size: u32,
 
     pub const dense: KVQuantConfig = .{ .scheme = .off, .bits = 0, .group_size = 0 };
@@ -42,20 +57,54 @@ pub const KVQuantConfig = struct {
         return .{ .scheme = .affine, .bits = bits, .group_size = 64 };
     }
 
+    pub fn symI8() KVQuantConfig {
+        return .{ .scheme = .sym_i8, .bits = 8, .group_size = sym_i8_group_size };
+    }
+
+    pub fn isSym8(self: KVQuantConfig) bool {
+        return self.scheme == .sym_i8;
+    }
+
     pub fn isQuant(self: KVQuantConfig) bool {
         return self.scheme != .off;
     }
 
+    pub fn hasBiases(self: KVQuantConfig) bool {
+        return self.scheme == .affine;
+    }
+
+    /// Number of cache buffers per layer: 2 (`off`), 4 (`sym_i8`), 6 (`affine`).
+    pub fn bufferCount(self: KVQuantConfig) usize {
+        return switch (self.scheme) {
+            .off => 2,
+            .sym_i8 => 4,
+            .affine => 6,
+        };
+    }
+
+    /// True iff `dim` is valid for this quantization layout along the last axis.
+    pub fn validWidth(self: KVQuantConfig, dim: u32) bool {
+        return switch (self.scheme) {
+            .off => dim > 0,
+            .affine => dim > 0 and self.group_size > 0 and dim % self.group_size == 0,
+            .sym_i8 => dim > 0 and self.bits == 8 and self.group_size == sym_i8_group_size and dim % self.group_size == 0,
+        };
+    }
+
+    /// Parse CLI / wire string: "off"/"0", "4", "8" (affine), "sym8gs16"/"sym8"/"sym_i8".
+    pub fn fromString(s: []const u8) ?KVQuantConfig {
+        if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return dense;
+        if (std.mem.eql(u8, s, "4")) return affine(4);
+        if (std.mem.eql(u8, s, "8")) return affine(8);
+        if (std.mem.eql(u8, s, "sym8gs16") or std.mem.eql(u8, s, "sym8") or std.mem.eql(u8, s, "sym_i8")) return symI8();
+        return null;
+    }
+
     /// The wire vocabulary shared by the per-request `kv_quant` body field and
-    /// `model-settings.json`: "off"/0, "4", "8". Null = unrecognized.
+    /// `model-settings.json`: "off"/0, "4", "8", "sym8gs16" (aliases "sym8", "sym_i8"). Null = unrecognized.
     pub fn fromJsonValue(v: std.json.Value) ?KVQuantConfig {
         switch (v) {
-            .string => |s| {
-                if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return dense;
-                if (std.mem.eql(u8, s, "4")) return affine(4);
-                if (std.mem.eql(u8, s, "8")) return affine(8);
-                return null;
-            },
+            .string => |s| return fromString(s),
             .integer => |i| {
                 if (i == 0) return dense;
                 if (i == 4) return affine(4);
@@ -66,11 +115,12 @@ pub const KVQuantConfig = struct {
         }
     }
 
-    /// The same vocabulary, for reporting (`/v1/models` `meta.kv_quant`).
+    /// Canonical wire vocabulary for reporting (`/v1/models`, `/props`, `meta.kv_quant`).
     pub fn wireName(self: KVQuantConfig) []const u8 {
         return switch (self.scheme) {
             .off => "off",
             .affine => if (self.bits == 4) "4" else "8",
+            .sym_i8 => "sym8gs16",
         };
     }
 };
@@ -164,6 +214,381 @@ pub fn dequantizeAffine(
         s,
     ));
     return out;
+}
+
+// ── Symmetric INT8 (`sym_i8`, default gs=16, fp16 scales, zero bias) ──
+
+/// One symmetric INT8 K or V pair. Layout for input shape `[..., D]`:
+///   q      : `[..., D / 4]` uint32 (4 signed `int8_t` bytes per word, little-endian)
+///   scales : `[..., D / group_size]` float16 (`half`)
+pub const QuantizedSymI8 = struct {
+    q: mlx.mlx_array,
+    scales: mlx.mlx_array,
+
+    pub fn deinit(self: *QuantizedSymI8) void {
+        _ = mlx.mlx_array_free(self.q);
+        _ = mlx.mlx_array_free(self.scales);
+        self.q = mlx.mlx_array_new();
+        self.scales = mlx.mlx_array_new();
+    }
+};
+
+/// Paired symmetric INT8 K and V quantized outputs from a single dispatch.
+pub const QuantizedSymI8Pair = struct {
+    k: QuantizedSymI8,
+    v: QuantizedSymI8,
+
+    pub fn deinit(self: *QuantizedSymI8Pair) void {
+        self.k.deinit();
+        self.v.deinit();
+    }
+};
+
+/// Non-owning borrow of a symmetric INT8 `(q, scales)` pair.
+pub const BorrowedSym8 = struct {
+    q: mlx.mlx_array,
+    scales: mlx.mlx_array,
+};
+
+pub const SYM8_KV_QUANT_SOURCE = kernelSource("kernels/attention/sym8_kv_quant.metal");
+pub const SYM8_KV_DEQUANT_SOURCE = kernelSource("kernels/attention/sym8_kv_dequant.metal");
+pub const SYM8_KV_APPEND_SOURCE = kernelSource("kernels/attention/sym8_kv_append.metal");
+
+var sym8_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sym8_dequant_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sym8_append_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+pub fn getSym8QuantKernel() !mlx.mlx_fast_metal_kernel {
+    if (sym8_quant_kernel) |k| return k;
+    const ins = [_][*:0]const u8{"x"};
+    const outs = [_][*:0]const u8{ "q_out", "sc_out" };
+    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new("msv_kv_sym_i8_quantize", iv, ov, SYM8_KV_QUANT_SOURCE, "", true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    sym8_quant_kernel = k;
+    return k;
+}
+
+pub fn getSym8DequantKernel() !mlx.mlx_fast_metal_kernel {
+    if (sym8_dequant_kernel) |k| return k;
+    const ins = [_][*:0]const u8{ "q", "sc" };
+    const outs = [_][*:0]const u8{"out"};
+    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new("msv_kv_sym_i8_dequantize", iv, ov, SYM8_KV_DEQUANT_SOURCE, "", true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    sym8_dequant_kernel = k;
+    return k;
+}
+
+pub fn getSym8AppendKernel() !mlx.mlx_fast_metal_kernel {
+    if (sym8_append_kernel) |k| return k;
+    const ins = [_][*:0]const u8{ "src_k", "src_v" };
+    const outs = [_][*:0]const u8{ "k_q", "k_sc", "v_q", "v_sc" };
+    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    // `ensure_row_contiguous = false`: reads transposed [B, H, S, D] directly via `_strides` with zero copy.
+    const k = mlx.mlx_fast_metal_kernel_new("msv_kv_sym_i8_append", iv, ov, SYM8_KV_APPEND_SOURCE, "", false, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    sym8_append_kernel = k;
+    return k;
+}
+
+const Sym8QuantCfgKey = struct {
+    dtype: mlx.mlx_dtype,
+    gs: u32,
+    dim: c_int,
+    rows: c_int,
+};
+const Sym8AppendCfgKey = struct {
+    dtype: mlx.mlx_dtype,
+    gs: u32,
+    b: c_int,
+    h: c_int,
+    seq: c_int,
+    k_dim: c_int,
+    v_dim: c_int,
+};
+
+var sym8_quant_cfg_cache: KernelCfgCache(Sym8QuantCfgKey, 1, 16) = .{};
+var sym8_dequant_cfg_cache: KernelCfgCache(Sym8QuantCfgKey, 1, 16) = .{};
+var sym8_append_cfg_cache: KernelCfgCache(Sym8AppendCfgKey, 1, 16) = .{};
+
+fn validSym8GroupSize(group_size: u32) bool {
+    return group_size == 16 or group_size == 32 or group_size == 64 or group_size == 128;
+}
+
+/// Symmetric signed INT8 quantize `dense_x` group-wise along the last axis (`q` uint32 + `scales` float16).
+pub fn quantizeSymI8(
+    s: mlx.mlx_stream,
+    dense_x: mlx.mlx_array,
+    group_size: u32,
+) !QuantizedSymI8 {
+    if (!validSym8GroupSize(group_size)) return error.InvalidGroupSize;
+    const ndim = mlx.mlx_array_ndim(dense_x);
+    if (ndim < 1 or ndim > 8) return error.UnexpectedShape;
+    const sh = mlx.getShape(dense_x);
+    const dim = sh[ndim - 1];
+    const gs: c_int = @intCast(group_size);
+    if (dim <= 0 or @rem(dim, gs) != 0) return error.UnexpectedShape;
+    const dt = mlx.mlx_array_dtype(dense_x);
+    if (dt != .bfloat16 and dt != .float16 and dt != .float32) return error.UnsupportedDtype;
+
+    var rows_i64: i64 = 1;
+    for (sh[0 .. ndim - 1]) |d| {
+        if (d <= 0) return error.UnexpectedShape;
+        rows_i64 *= d;
+    }
+    if (rows_i64 <= 0 or rows_i64 > std.math.maxInt(c_int)) return error.UnexpectedShape;
+    const rows: c_int = @intCast(rows_i64);
+    const words = packedWords(dim, 8);
+    const groups = @divExact(dim, gs);
+
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    const flat_sh = [_]c_int{ rows, dim };
+    try mlx.check(mlx.mlx_reshape(&flat, dense_x, &flat_sh, 2, s));
+
+    const key: Sym8QuantCfgKey = .{ .dtype = dt, .gs = group_size, .dim = dim, .rows = rows };
+    const cfg = if (sym8_quant_cfg_cache.get(key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const q_sh = [_]c_int{ rows, words };
+        const sc_sh = [_]c_int{ rows, groups };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_sh, 2, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sc_sh, 2, .float16));
+        const gx: c_int = groups * 32;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, gx, rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, @min(gx, 256), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "GS", gs));
+        sym8_quant_cfg_cache.put(key, .{c});
+        break :blk c;
+    };
+
+    const ins = [_]mlx.mlx_array{flat};
+    const iv = mlx.mlx_vector_array_new_data(&ins, 1);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getSym8QuantKernel(), iv, cfg, s));
+    if (mlx.mlx_vector_array_size(ov) != 2) return error.UnexpectedQuantizeOutput;
+
+    var q_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_2d);
+    var sc_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc_2d);
+    try mlx.check(mlx.mlx_vector_array_get(&q_2d, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&sc_2d, ov, 1));
+
+    var out_q_sh: [8]c_int = undefined;
+    var out_sc_sh: [8]c_int = undefined;
+    for (0..ndim - 1) |i| {
+        out_q_sh[i] = sh[i];
+        out_sc_sh[i] = sh[i];
+    }
+    out_q_sh[ndim - 1] = words;
+    out_sc_sh[ndim - 1] = groups;
+
+    var out: QuantizedSymI8 = .{
+        .q = mlx.mlx_array_new(),
+        .scales = mlx.mlx_array_new(),
+    };
+    errdefer out.deinit();
+    try mlx.check(mlx.mlx_reshape(&out.q, q_2d, &out_q_sh, ndim, s));
+    try mlx.check(mlx.mlx_reshape(&out.scales, sc_2d, &out_sc_sh, ndim, s));
+    return out;
+}
+
+/// Symmetric signed INT8 dequantize `(q, scales)` to `out_dtype`. Caller owns the returned array.
+pub fn dequantizeSymI8(
+    s: mlx.mlx_stream,
+    q: mlx.mlx_array,
+    scales: mlx.mlx_array,
+    group_size: u32,
+    out_dtype: mlx.mlx_dtype,
+) !mlx.mlx_array {
+    if (!validSym8GroupSize(group_size)) return error.InvalidGroupSize;
+    const ndim = mlx.mlx_array_ndim(q);
+    if (ndim < 1 or ndim > 8 or mlx.mlx_array_ndim(scales) != ndim) return error.UnexpectedShape;
+    if (out_dtype != .bfloat16 and out_dtype != .float16 and out_dtype != .float32) return error.UnsupportedDtype;
+    if (mlx.mlx_array_dtype(q) != .uint32 or mlx.mlx_array_dtype(scales) != .float16) return error.UnsupportedDtype;
+    const qs = mlx.getShape(q);
+    const scs = mlx.getShape(scales);
+    const gs: c_int = @intCast(group_size);
+    const words = qs[ndim - 1];
+    if (words <= 0) return error.UnexpectedShape;
+    const dim = unpackedDim(words, 8);
+    if (dim <= 0 or @rem(dim, gs) != 0 or scs[ndim - 1] != @divExact(dim, gs)) return error.UnexpectedShape;
+    var rows_i64: i64 = 1;
+    for (0..ndim - 1) |i| {
+        if (qs[i] != scs[i] or qs[i] <= 0) return error.UnexpectedShape;
+        rows_i64 *= qs[i];
+    }
+    if (rows_i64 <= 0 or rows_i64 > std.math.maxInt(c_int)) return error.UnexpectedShape;
+    const rows: c_int = @intCast(rows_i64);
+
+    var q_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_2d);
+    var sc_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc_2d);
+    const q2_sh = [_]c_int{ rows, words };
+    const sc2_sh = [_]c_int{ rows, scs[ndim - 1] };
+    try mlx.check(mlx.mlx_reshape(&q_2d, q, &q2_sh, 2, s));
+    try mlx.check(mlx.mlx_reshape(&sc_2d, scales, &sc2_sh, 2, s));
+
+    const key: Sym8QuantCfgKey = .{ .dtype = out_dtype, .gs = group_size, .dim = dim, .rows = rows };
+    const cfg = if (sym8_dequant_cfg_cache.get(key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const out_sh = [_]c_int{ rows, dim };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_sh, 2, out_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, words, rows, 1));
+        const tg_x = @min(words, 128);
+        const tg_y = @min(rows, @divTrunc(256, tg_x));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_x, tg_y, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "GS", gs));
+        sym8_dequant_cfg_cache.put(key, .{c});
+        break :blk c;
+    };
+
+    const ins = [_]mlx.mlx_array{ q_2d, sc_2d };
+    const iv = mlx.mlx_vector_array_new_data(&ins, 2);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getSym8DequantKernel(), iv, cfg, s));
+    if (mlx.mlx_vector_array_size(ov) != 1) return error.UnexpectedQuantizeOutput;
+
+    var out_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_2d);
+    try mlx.check(mlx.mlx_vector_array_get(&out_2d, ov, 0));
+
+    var out_sh: [8]c_int = undefined;
+    for (0..ndim - 1) |i| out_sh[i] = qs[i];
+    out_sh[ndim - 1] = dim;
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, out_2d, &out_sh, ndim, s));
+    return out;
+}
+
+/// Fused single-dispatch symmetric INT8 quantization of paired 4D `[B, H, S, D]` K and V
+/// (supports strided non-contiguous transposed K/V with zero copy). Falls back to paired
+/// `quantizeSymI8` when shapes or dtypes do not match the 4D fused contract.
+pub fn quantizeSymI8Pair(
+    s: mlx.mlx_stream,
+    new_k: mlx.mlx_array,
+    new_v: mlx.mlx_array,
+    group_size: u32,
+) !QuantizedSymI8Pair {
+    if (!validSym8GroupSize(group_size)) return error.InvalidGroupSize;
+    const dt = mlx.mlx_array_dtype(new_k);
+    if (mlx.mlx_array_ndim(new_k) == 4 and mlx.mlx_array_ndim(new_v) == 4 and
+        mlx.mlx_array_dtype(new_v) == dt and (dt == .bfloat16 or dt == .float16 or dt == .float32))
+    {
+        const ks = mlx.getShape(new_k);
+        const vs = mlx.getShape(new_v);
+        const gs: c_int = @intCast(group_size);
+        const rows_i64 = @as(i64, ks[0]) * @as(i64, ks[1]) * @as(i64, ks[2]);
+        if (ks[0] > 0 and ks[1] > 0 and ks[2] > 0 and ks[3] > 0 and vs[3] > 0 and
+            vs[0] == ks[0] and vs[1] == ks[1] and vs[2] == ks[2] and
+            @rem(ks[3], gs) == 0 and @rem(vs[3], gs) == 0 and
+            rows_i64 > 0 and rows_i64 <= std.math.maxInt(c_int))
+        {
+            const k_groups = @divExact(ks[3], gs);
+            const v_groups = @divExact(vs[3], gs);
+            const total_groups_i64 = @as(i64, k_groups) + @as(i64, v_groups);
+            if (total_groups_i64 * 32 <= std.math.maxInt(c_int)) {
+                const key: Sym8AppendCfgKey = .{
+                    .dtype = dt,
+                    .gs = group_size,
+                    .b = ks[0],
+                    .h = ks[1],
+                    .seq = ks[2],
+                    .k_dim = ks[3],
+                    .v_dim = vs[3],
+                };
+                const cfg = if (sym8_append_cfg_cache.get(key)) |hit| hit[0] else blk: {
+                    const c = mlx.mlx_fast_metal_kernel_config_new();
+                    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+                    const kq_sh = [_]c_int{ ks[0], ks[1], ks[2], packedWords(ks[3], 8) };
+                    const ksc_sh = [_]c_int{ ks[0], ks[1], ks[2], k_groups };
+                    const vq_sh = [_]c_int{ vs[0], vs[1], vs[2], packedWords(vs[3], 8) };
+                    const vsc_sh = [_]c_int{ vs[0], vs[1], vs[2], v_groups };
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &kq_sh, 4, .uint32));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ksc_sh, 4, .float16));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &vq_sh, 4, .uint32));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &vsc_sh, 4, .float16));
+                    const gx: c_int = @intCast(total_groups_i64 * 32);
+                    const gy: c_int = @intCast(rows_i64);
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, gx, gy, 1));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, @min(gx, 256), 1, 1));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "GS", gs));
+                    sym8_append_cfg_cache.put(key, .{c});
+                    break :blk c;
+                };
+                const ins = [_]mlx.mlx_array{ new_k, new_v };
+                const iv = mlx.mlx_vector_array_new_data(&ins, 2);
+                defer _ = mlx.mlx_vector_array_free(iv);
+                var ov = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(ov);
+                try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try getSym8AppendKernel(), iv, cfg, s));
+                if (mlx.mlx_vector_array_size(ov) != 4) return error.UnexpectedQuantizeOutput;
+                var out: QuantizedSymI8Pair = .{
+                    .k = .{ .q = mlx.mlx_array_new(), .scales = mlx.mlx_array_new() },
+                    .v = .{ .q = mlx.mlx_array_new(), .scales = mlx.mlx_array_new() },
+                };
+                errdefer out.deinit();
+                try mlx.check(mlx.mlx_vector_array_get(&out.k.q, ov, 0));
+                try mlx.check(mlx.mlx_vector_array_get(&out.k.scales, ov, 1));
+                try mlx.check(mlx.mlx_vector_array_get(&out.v.q, ov, 2));
+                try mlx.check(mlx.mlx_vector_array_get(&out.v.scales, ov, 3));
+                return out;
+            }
+        }
+    }
+    var kq = try quantizeSymI8(s, new_k, group_size);
+    errdefer kq.deinit();
+    const vq = try quantizeSymI8(s, new_v, group_size);
+    return .{ .k = kq, .v = vq };
+}
+
+/// Quantize `new_k` and `new_v` with symmetric INT8 (single paired dispatch) and write
+/// `{k_q, k_sc, v_q, v_sc}` into `dsts` at sequence offset `offset` via buffer-donating `mlx_slice_update`.
+pub fn appendSymI8InPlace(
+    s: mlx.mlx_stream,
+    new_k: mlx.mlx_array,
+    new_v: mlx.mlx_array,
+    dsts: *[4]mlx.mlx_array,
+    offset: usize,
+    group_size: u32,
+) !void {
+    var pair = try quantizeSymI8Pair(s, new_k, new_v, group_size);
+    defer pair.deinit();
+    const chunks = [4]mlx.mlx_array{ pair.k.q, pair.k.scales, pair.v.q, pair.v.scales };
+    const off: c_int = @intCast(offset);
+    for (chunks, 0..) |chunk, i| {
+        const ch_sh = mlx.getShape(chunk);
+        const dst_sh = mlx.getShape(dsts[i]);
+        const start = [_]c_int{ 0, 0, off, 0 };
+        const stop = [_]c_int{ dst_sh[0], dst_sh[1], off + ch_sh[2], dst_sh[3] };
+        const strides = [_]c_int{ 1, 1, 1, 1 };
+        var updated = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(updated);
+        try mlx.check(mlx.mlx_slice_update(&updated, dsts[i], chunk, &start, 4, &stop, 4, &strides, 4, s));
+        _ = mlx.mlx_array_free(dsts[i]);
+        dsts[i] = updated;
+    }
 }
 
 // ── Fused quant-attention path (opt-in via --kv-attn-mode fused) ──
@@ -1156,4 +1581,195 @@ test "quantAttention causal mask matches dense SDPA (prefill, T_q=T_k=4)" {
         if (e > max_err) max_err = e;
     }
     try testing.expect(max_err < 0.05);
+}
+
+
+test "KVQuantConfig.symI8 geometry, parsing and wireName preserve affine backward compatibility" {
+    const sym = KVQuantConfig.symI8();
+    try testing.expectEqual(Scheme.sym_i8, sym.scheme);
+    try testing.expectEqual(@as(u8, 8), sym.bits);
+    try testing.expectEqual(@as(u32, 16), sym.group_size);
+    try testing.expect(sym.isSym8());
+    try testing.expect(sym.isQuant());
+    try testing.expect(!sym.hasBiases());
+    try testing.expectEqual(@as(usize, 4), sym.bufferCount());
+    try testing.expect(sym.validWidth(128));
+    try testing.expect(sym.validWidth(192));
+    try testing.expect(sym.validWidth(256));
+    try testing.expect(!sym.validWidth(0));
+    try testing.expect(!sym.validWidth(24));
+    try testing.expectEqualStrings("sym8gs16", sym.wireName());
+
+    // Backward compat: "8" / 8 remain affine(8) with 6 buffers.
+    const a8_str = KVQuantConfig.fromString("8").?;
+    try testing.expectEqual(KVQuantConfig.affine(8), a8_str);
+    try testing.expect(a8_str.hasBiases());
+    try testing.expect(!a8_str.isSym8());
+    try testing.expectEqual(@as(usize, 6), a8_str.bufferCount());
+    try testing.expectEqualStrings("8", a8_str.wireName());
+    try testing.expectEqual(KVQuantConfig.affine(8), KVQuantConfig.fromJsonValue(.{ .integer = 8 }).?);
+    try testing.expectEqual(KVQuantConfig.dense, KVQuantConfig.fromString("off").?);
+    try testing.expectEqual(@as(usize, 2), KVQuantConfig.dense.bufferCount());
+
+    for ([_][]const u8{ "sym8gs16", "sym8", "sym_i8" }) |tok| {
+        try testing.expectEqual(sym, KVQuantConfig.fromString(tok).?);
+        try testing.expectEqual(sym, KVQuantConfig.fromJsonValue(.{ .string = tok }).?);
+    }
+    try testing.expectEqual(@as(?KVQuantConfig, null), KVQuantConfig.fromString("sym4"));
+    try testing.expectEqual(@as(?KVQuantConfig, null), KVQuantConfig.fromJsonValue(.{ .integer = 16 }));
+}
+
+test "quantizeSymI8 + dequantizeSymI8 round-trip at gs=16 (D=256 and D=192) with finite extremes and exact ties" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    for ([_]c_int{ 256, 192 }) |dim| {
+        const src = try buildSmoothBf16(s, dim);
+        defer _ = mlx.mlx_array_free(src);
+
+        var qkv = try quantizeSymI8(s, src, sym_i8_group_size);
+        defer qkv.deinit();
+
+        try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(qkv.q));
+        try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(qkv.scales));
+        const qs = mlx.getShape(qkv.q);
+        const scs = mlx.getShape(qkv.scales);
+        try testing.expectEqual(@divExact(dim, 4), qs[qs.len - 1]);
+        try testing.expectEqual(@divExact(dim, 16), scs[scs.len - 1]);
+
+        const deq = try dequantizeSymI8(s, qkv.q, qkv.scales, sym_i8_group_size, .bfloat16);
+        defer _ = mlx.mlx_array_free(deq);
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(deq));
+
+        const orig = try readF32Flat(s, src, testing.allocator);
+        defer testing.allocator.free(orig);
+        const got = try readF32Flat(s, deq, testing.allocator);
+        defer testing.allocator.free(got);
+        try testing.expectEqual(orig.len, got.len);
+        var max_err: f32 = 0;
+        for (orig, got) |o, g| {
+            try testing.expect(std.math.isFinite(g));
+            max_err = @max(max_err, @abs(o - g));
+        }
+        try testing.expect(max_err < 0.02);
+    }
+
+    // Extremes: 2^110 clamp, zero group, NaN/+Inf/-Inf excluded from peak & quantized to 0,
+    // subnormal floor 2^-24 preserved while 2^-30 rounds to 0, exact half-to-even tie via precise::divide.
+    var vals: [80]f32 = @splat(0);
+    for (0..16) |i| vals[i] = std.math.ldexp(@as(f32, 1.0), 110);
+    for (16..32) |i| vals[i] = 0.0;
+    for (32..48) |i| vals[i] = if (i == 35) std.math.nan(f32) else 1.5;
+    vals[36] = std.math.inf(f32);
+    vals[37] = -std.math.inf(f32);
+    vals[48] = 0x1p-24;
+    vals[49] = 0x1p-30;
+    const scale: f32 = 1.044921875;
+    vals[64] = 127.0 * scale;
+    vals[65] = 62.5 * scale;
+    vals[66] = -62.5 * scale;
+    const shape = [_]c_int{ 1, 1, 1, vals.len };
+    const ext = mlx.mlx_array_new_data(&vals, &shape, 4, .float32);
+    defer _ = mlx.mlx_array_free(ext);
+    var qe = try quantizeSymI8(s, ext, sym_i8_group_size);
+    defer qe.deinit();
+    const de = try dequantizeSymI8(s, qe.q, qe.scales, sym_i8_group_size, .float32);
+    defer _ = mlx.mlx_array_free(de);
+    const out = try readF32Flat(s, de, testing.allocator);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(@as(f32, 127.0 * 65504.0), out[0]);
+    for ([_]usize{ 16, 35, 36, 37, 49 }) |i| try testing.expectEqual(@as(f32, 0.0), out[i]);
+    try testing.expectEqual(@as(f32, 0x1p-24), out[48]);
+    try testing.expectEqual(62.0 * scale, out[65]);
+    try testing.expectEqual(-62.0 * scale, out[66]);
+    for (out) |v| try testing.expect(std.math.isFinite(v));
+}
+
+test "dequantizeSymI8 sanitizes non-finite fp16 scales to zero" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const q_rows = [_]u32{
+        0x01010101, 0x01010101, 0x01010101, 0x01010101,
+        0x01010101, 0x01010101, 0x01010101, 0x01010101,
+        0x01010101, 0x01010101, 0x01010101, 0x01010101,
+        0x01010101, 0x01010101, 0x01010101, 0x01010101,
+    };
+    const q_sh = [_]c_int{ 1, 1, 4, 4 };
+    const qr = mlx.mlx_array_new_data(&q_rows, &q_sh, 4, .uint32);
+    defer _ = mlx.mlx_array_free(qr);
+    // fp16 bit patterns: NaN = 0x7e00, +Inf = 0x7c00, -Inf = 0xfc00, finite 1.0 = 0x3c00
+    const sc_bits = [_]u16{ 0x7e00, 0x7c00, 0xfc00, 0x3c00 };
+    const sc_sh = [_]c_int{ 1, 1, 4, 1 };
+    const sc = mlx.mlx_array_new_data(&sc_bits, &sc_sh, 4, .float16);
+    defer _ = mlx.mlx_array_free(sc);
+    const de = try dequantizeSymI8(s, qr, sc, sym_i8_group_size, .float32);
+    defer _ = mlx.mlx_array_free(de);
+    const out = try readF32Flat(s, de, testing.allocator);
+    defer testing.allocator.free(out);
+    for (out[0..48]) |v| try testing.expectEqual(@as(f32, 0.0), v);
+    for (out[48..64]) |v| try testing.expectEqual(@as(f32, 1.0), v);
+}
+
+test "quantizeSymI8Pair and appendSymI8InPlace match quantizeSymI8 bit-for-bit on transposed strided K/V" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    // Build [B=1, S=5, H=2, D] then transpose axes [0,2,1,3] -> strided [1, 2, 5, D] with strides[3]==1.
+    const k_raw = try buildSmoothBHTD(s, 1, 5, 2, 192);
+    defer _ = mlx.mlx_array_free(k_raw);
+    const v_raw = try buildSmoothBHTD(s, 1, 5, 2, 128);
+    defer _ = mlx.mlx_array_free(v_raw);
+    const axes = [_]c_int{ 0, 2, 1, 3 };
+    var k_strided = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_strided);
+    var v_strided = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v_strided);
+    try mlx.check(mlx.mlx_transpose_axes(&k_strided, k_raw, &axes, 4, s));
+    try mlx.check(mlx.mlx_transpose_axes(&v_strided, v_raw, &axes, 4, s));
+
+    var pair = try quantizeSymI8Pair(s, k_strided, v_strided, sym_i8_group_size);
+    defer pair.deinit();
+    var ref_k = try quantizeSymI8(s, k_strided, sym_i8_group_size);
+    defer ref_k.deinit();
+    var ref_v = try quantizeSymI8(s, v_strided, sym_i8_group_size);
+    defer ref_v.deinit();
+
+    for ([_][2]mlx.mlx_array{
+        .{ pair.k.q, ref_k.q },
+        .{ pair.k.scales, ref_k.scales },
+        .{ pair.v.q, ref_v.q },
+        .{ pair.v.scales, ref_v.scales },
+    }) |ab| {
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_array_equal(&eq, ab[0], ab[1], false, s));
+        var same = false;
+        try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+        try testing.expect(same);
+    }
+
+    var dsts = [4]mlx.mlx_array{
+        mlx.mlx_array_new(),
+        mlx.mlx_array_new(),
+        mlx.mlx_array_new(),
+        mlx.mlx_array_new(),
+    };
+    defer for (dsts) |d| {
+        _ = mlx.mlx_array_free(d);
+    };
+    try mlx.check(mlx.mlx_zeros(&dsts[0], &[_]c_int{ 1, 2, 8, 48 }, 4, .uint32, s));
+    try mlx.check(mlx.mlx_zeros(&dsts[1], &[_]c_int{ 1, 2, 8, 12 }, 4, .float16, s));
+    try mlx.check(mlx.mlx_zeros(&dsts[2], &[_]c_int{ 1, 2, 8, 32 }, 4, .uint32, s));
+    try mlx.check(mlx.mlx_zeros(&dsts[3], &[_]c_int{ 1, 2, 8, 8 }, 4, .float16, s));
+    try appendSymI8InPlace(s, k_strided, v_strided, &dsts, 2, sym_i8_group_size);
+    for (dsts, [_]mlx.mlx_array{ ref_k.q, ref_k.scales, ref_v.q, ref_v.scales }) |dst, ref| {
+        const sh = mlx.getShape(dst);
+        var sl = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sl);
+        try mlx.check(mlx.mlx_slice(&sl, dst, &[_]c_int{ 0, 0, 2, 0 }, 4, &[_]c_int{ sh[0], sh[1], 7, sh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_array_equal(&eq, sl, ref, false, s));
+        var same = false;
+        try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+        try testing.expect(same);
+    }
 }

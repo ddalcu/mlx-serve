@@ -23,7 +23,7 @@ struct ModelPaletteSheet: View {
 
     private var rows: [ModelPaletteRow] {
         ModelPalette.rows(local: appState.localModels,
-                          lan: server.lanModels(capability: "chat"))
+                          lan: server.lanModels(capability: "chat"), served: server.allModels)
     }
 
     private var matches: [ModelPaletteRow] { ModelPalette.filtered(rows, query: query) }
@@ -31,8 +31,7 @@ struct ModelPaletteSheet: View {
     /// The row the chat is on right now, so it opens on the model already
     /// answering and ⌘L + Return is a no-op.
     private var currentTag: String {
-        ChatModelSelection.tag(localPath: appState.selectedModelPath,
-                               lanChatModelId: server.lanChatModelId)
+        appState.chatModelTag
     }
 
     var body: some View {

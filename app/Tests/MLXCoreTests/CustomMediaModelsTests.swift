@@ -317,3 +317,22 @@ final class CustomMediaModelsTests: XCTestCase {
         XCTAssertEqual(localSettings.resolvedModel(models: []).id, AudioModelPreset.qwen3TTS06B8bit.id)
     }
 }
+
+extension CustomMediaModelsTests {
+    func testVoiceChoicesUseLocalSpeechModelsAndTypedSpeakers() throws {
+        var omni = info("omni", arch: "lfm3_omni", caps: [], modality: "chat")
+        omni.speaks = true
+        let rows = [omni, info("mine", arch: "qwen3_tts", caps: [], modality: "speech"),
+                    info("plain", arch: "external", caps: [], modality: "speech"),
+                    info("peer", arch: "qwen3_tts", caps: [], lan: "Mac", modality: "speech"),
+                    info("music", arch: "acestep", caps: [], modality: "music")]
+        XCTAssertEqual(VoiceCloneMenuModel.speechModels(rows).map(\.name), ["mine", "omni", "plain"])
+        let data = Data(#"{"tts_model_type":"custom_voice","talker_config":{"spk_id":{"ryan":3061,"aiden":2861}}}"#.utf8)
+        let pack = try JSONDecoder().decode(VoicePack.self, from: data)
+        XCTAssertEqual(pack.speakers, ["aiden", "ryan"])
+        XCTAssertFalse(pack.canClone)
+        let base = try JSONDecoder().decode(VoicePack.self, from: Data(#"{"tts_model_type":"base"}"#.utf8))
+        XCTAssertTrue(base.canClone)
+        XCTAssertTrue(base.speakers.isEmpty)
+    }
+}
