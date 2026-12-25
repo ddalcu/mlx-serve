@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The prompt cache can be sized per model, while the server runs**: `"prefix_cache_mem": "24GB"` in `model-settings.json` outranks `--prefix-cache-mem`, and a loaded model follows an edit within seconds (the first one on an idle server: with the next request).
+
 - **A long chat keeps its cache when you attach an image or video on Qwen vision and MiniCPM-V models**: the server could re-read almost the whole conversation when an earlier answer was spelled in unusual tokens (#2065).
 
 - **Edits are written faster when the reply repeats a file with small changes**: a draft copied from the prompt goes on past a single changed token, and later copies carry the new one (Qwen3.6-27B with MTP: 28% more tok/s over five file edits on an M5 Ultra).

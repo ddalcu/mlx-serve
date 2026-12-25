@@ -253,6 +253,8 @@ pub const Scheduler = struct {
     /// is charged its part before `finishSlot` records and publishes its decode time.
     decode_tick: ?io_util.Stopwatch = null,
     memory_pressure: PressureGauge = .{},
+    /// When `followCacheSettings` last looked at model-settings.json.
+    cache_settings_ms: i64 = 0,
     promise_ledger: PromiseLedger = .{},
     /// Inference thread only. Greater than 0 while a prefill started at a chunk boundary runs: it may
     /// tick decoders at its own boundaries but never admits.

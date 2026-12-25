@@ -429,6 +429,8 @@ fn printUsage(io: std.Io) void {
         \\                      Evicts LRU entries until the budget fits.
         \\                      Pass 0/off to disable the byte budget. A number
         \\                        without a unit is GB.
+        \\                      A model's "prefix_cache_mem" in
+        \\                        model-settings.json wins, also while it runs.
         \\  --prefix-cache-disk <n>{{KB,MB,GB}}
         \\                      SSD tier for the prefix cache (default: off).
         \\                      Seen prefixes persist under ~/.mlx-serve/kv-cache

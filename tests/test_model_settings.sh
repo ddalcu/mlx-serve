@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Per-model settings (`~/.mlx-serve/model-settings.json`, issue #269): a model's
 # `ctx_size` / `kv_quant` / `mtp_greedy_tail` / `config_overrides` follow the MODEL, apply on its load
-# (boot AND cold load), and a second model in the same process keeps the globals.
+# (boot AND cold load), and a second model in the same process keeps the globals. `prefix_cache_mem` applies to a
+# loaded model.
 #
 # Runs under a private HOME so the real settings file is never touched.
 # NEEDS REAL MODELS: skips when the two small defaults are absent.
@@ -50,7 +51,7 @@ JSON
 }
 write_settings 4096 8
 
-HOME="$FAKE_HOME" "$BIN" --serve --model "$MODEL_A" --model-dir "$MODELS_ROOT" --ctx-size 16384 --mtp-greedy-tail --port "$PORT" --log-file off >"$LOG" 2>&1 &
+HOME="$FAKE_HOME" "$BIN" --serve --model "$MODEL_A" --model-dir "$MODELS_ROOT" --ctx-size 16384 --mtp-greedy-tail --prefix-cache-mem 900MB --port "$PORT" --log-file off >"$LOG" 2>&1 &
 SRV=$!
 UP=0
 srv_wait_health "http://127.0.0.1:$PORT" 240 0.5 "$SRV" && UP=1
@@ -169,6 +170,28 @@ post unload-model "{\"model\":\"$MODEL_A\"}" >/dev/null
 CODE="$(post load-model "{\"model\":\"$MODEL_A\"}")"
 check "[6] a non-object config_overrides is ignored (load $CODE, maxtok $(row "$MODEL_A" maxtok), pack native $NATIVE)" \
     "$([ "$CODE" = "200" ] && [ "$(row "$MODEL_A" maxtok)" = "$NATIVE" ] && echo 1 || echo 0)"
+
+# [7] prefix_cache_mem: the loaded model follows the file. The first edit that names the key applies with the next
+# request, a later one on the idle server too.
+cache_mem() { curl -s "http://127.0.0.1:$PORT/props" | python3 -c "import sys, json; print(json.load(sys.stdin)['settings']['prefix_cache']['mem_bytes'])"; }
+cache_becomes() { # cache_becomes <bytes> <label>
+    local got
+    for _ in $(seq 1 40); do got="$(cache_mem)"; [ "$got" = "$1" ] && break; sleep 0.25; done
+    check "[7] $2: budget $1 (got $got)" "$([ "$got" = "$1" ] && echo 1 || echo 0)"
+}
+CHAT="{\"model\":\"$MODEL_A\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":4}"
+printf '{ "%s": { "prefix_cache_mem": "300MB" } }' "$MODEL_A" >"$SETTINGS"
+sleep 1.1 # the file is looked at once a second
+post chat/completions "$CHAT" >/dev/null
+cache_becomes $((300 << 20)) "named for the first time"
+printf '{ "%s": { "prefix_cache_mem": "1200MB" } }' "$MODEL_A" >"$SETTINGS"
+cache_becomes $((1200 << 20)) "edited while idle"
+printf '{ "%s": { "prefix_cache_mem": "a lot" } }' "$MODEL_A" >"$SETTINGS"
+sleep 7
+cache_becomes $((1200 << 20)) "a value that is no size"
+check "[7] logged once" "$([ "$(grep -c "prefix_cache_mem not applied" "$LOG")" = "1" ] && echo 1 || echo 0)"
+rm "$SETTINGS"
+cache_becomes $((900 << 20)) "taken back"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = "0" ]
