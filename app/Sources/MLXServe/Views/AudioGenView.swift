@@ -395,10 +395,6 @@ struct VoiceGenView: View {
         dictating = false
     }
 
-    /// Best-per-capability up front, everything else behind "Other Models", and
-    /// the Download button ON the model — see `MediaModelChooser`. The transfer
-    /// bar and residency both belong to the model, not to the output, so they
-    /// sit with it rather than beside Generate.
     private var isModelReady: Bool {
         VoiceGenInputs.isReady(
             model: model,
@@ -407,6 +403,10 @@ struct VoiceGenView: View {
             serverModels: server.allModels)
     }
 
+    /// Best-per-capability up front, everything else behind "Other Models", and
+    /// the Download button ON the model — see `MediaModelChooser`. The transfer
+    /// bar and residency both belong to the model, not to the output, so they
+    /// sit with it rather than beside Generate.
     private var modelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             modelChooser

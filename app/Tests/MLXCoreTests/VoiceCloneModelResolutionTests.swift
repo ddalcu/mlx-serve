@@ -56,30 +56,14 @@ final class VoiceCloneModelResolutionTests: XCTestCase {
         XCTAssertTrue(some)
     }
 
-    func testAnyCustomCloningSpeechModelCanServeVoiceCloning() {
-        let cloningCustom = AudioModelPreset.customSpeech(id: "ext/chatterbox", supportsCloning: true)
-        let plainCustom = AudioModelPreset.customSpeech(id: "ext/plain-tts")
-
-        // Configured custom cloning model on disk wins immediately.
-        let pickedConfigured = VoiceCloneMenuModel.resolvedCloneModel(
-            configured: cloningCustom,
-            customs: [cloningCustom],
-            isDownloaded: { $0.id == cloningCustom.id })
-        XCTAssertEqual(pickedConfigured?.id, cloningCustom.id)
-
-        // When no Qwen3-TTS preset is downloaded, a discovered custom cloning
-        // speech model still satisfies voice cloning instead of falling back to nil.
-        let pickedFallback = VoiceCloneMenuModel.resolvedCloneModel(
-            configured: configured,
-            customs: [plainCustom, .supertonic, cloningCustom],
-            isDownloaded: { $0.id == cloningCustom.id })
-        XCTAssertEqual(pickedFallback?.id, cloningCustom.id)
-
-        // Unknown non-cloning speech models and Supertonic are never picked for cloning.
-        let pickedNonCloning = VoiceCloneMenuModel.resolvedCloneModel(
-            configured: configured,
-            customs: [plainCustom, .supertonic],
-            isDownloaded: { $0.id == plainCustom.id || $0.id == AudioModelPreset.supertonic.id })
-        XCTAssertNil(pickedNonCloning)
+    func testOnlyKnownCloningFamiliesCanServeDiscoveredPacks() {
+        let plain = AudioModelPreset.customSpeech(id: "ext/plain-tts")
+        for family in [AudioModelPreset.qwen3TTS06B8bit, .mingTTS8bit] {
+            let custom = family.asCustom(id: "local/converted")
+            let selected = VoiceCloneMenuModel.resolvedCloneModel(
+                configured: plain, customs: [plain, .supertonic, custom],
+                isDownloaded: { [plain.id, AudioModelPreset.supertonic.id, custom.id].contains($0.id) })
+            XCTAssertEqual(selected?.id, custom.id)
+        }
     }
 }

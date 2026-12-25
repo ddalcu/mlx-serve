@@ -74,17 +74,14 @@ enum CustomMediaModels {
         }
     }
 
-    /// For live `/v1/models` discovery, accept any `speech` modality model
-    /// (including external plugins) without an architecture whitelist. Unknown
-    /// backends default to no cloning unless the server advertises it.
+    // speech 只表示能合成语音，参考音频仅交给已知支持克隆的模型族。
     private static func audioFamily(for info: ModelInfo) -> AudioModelPreset? {
         if let modality = info.modality, modality != "speech" { return nil }
         if let known = audioFamily(arch: info.architecture) { return known }
         guard info.modality == "speech" else { return nil }
         let gb = info.bytesOnDisk.map { max(0.1, Double($0) / 1_000_000_000.0) } ?? 2.0
         let ram = info.bytesOnDisk.map { max(1, Int(ceil(Double($0) / 1_000_000_000.0)) + 1) } ?? 4
-        let canClone = info.capabilities.contains("voice_cloning") || info.capabilities.contains("cloning")
-        return .customSpeech(id: info.name, approxDownloadGB: gb, approxRAMGB: ram, supportsCloning: canClone)
+        return .customSpeech(id: info.name, approxDownloadGB: gb, approxRAMGB: ram)
     }
 
     private static func musicFamily(arch: String) -> MusicModelPreset? {

@@ -846,22 +846,20 @@ class ServerManager: ObservableObject {
         await refreshModels()
     }
 
+    nonisolated static func hasLocalModel(_ id: String, in models: [ModelInfo]) -> Bool {
+        models.contains { $0.lanPeer == nil && $0.name == id }
+    }
+
+    func hasLocalModel(_ id: String) -> Bool {
+        Self.hasLocalModel(id, in: allModels)
+    }
+
     /// Media-gen model prep shared by all five gen services. A LAN model id
     /// passes straight through — the hosting PEER loads on demand and manages
     /// its own memory, so there is nothing to resolve, load, or unload here.
     /// A local preset repo resolves to its downloaded dir and hot-loads.
     /// Returns the id for the request body plus the id to unload afterward
     /// (nil for LAN models).
-    /// True when `models` contains a local (non-LAN) registry entry with `id`.
-    nonisolated static func hasLocalModel(_ id: String, in models: [ModelInfo]) -> Bool {
-        models.contains { $0.lanPeer == nil && $0.name == id }
-    }
-
-    /// True when the running server's registry lists `id` as a local model.
-    func hasLocalModel(_ id: String) -> Bool {
-        Self.hasLocalModel(id, in: allModels)
-    }
-
     func prepareGenModel(lanModelId: String?, repo: String) async throws -> (port: UInt16, modelId: String, unloadId: String?) {
         if let lan = lanModelId {
             let port = try await ensureRunning(forGenModelDir: "")

@@ -259,17 +259,18 @@ final class CustomMediaModelsTests: XCTestCase {
         XCTAssertEqual(s.resolvedModel(models: []).id, VideoModelPreset.ltx23Q4.id)
     }
 
-    // MARK: - Flexible speech modality (Issue #1964)
+    func testUnknownSpeechBackendNeverReceivesReferenceAudio() throws {
+        let row = info("ext/custom", arch: "plugin_tts", caps: ["audio", "voice_cloning", "cloning"], modality: "speech")
+        let model = try XCTUnwrap(CustomMediaModels.audioPresets(from: [row]).first)
+        XCTAssertFalse(VoiceGenInputs.showsReference(model))
+        XCTAssertNil(AudioGenRequest.clonableReference(.init(model: model, text: "hi", refAudioPath: "/tmp/old.wav")))
+        XCTAssertNil(VoiceCloneMenuModel.resolvedCloneModel(configured: model, customs: [model],
+                                                           isDownloaded: { $0.id == model.id }))
+    }
 
-    /// Any served `speech` modality model (including external plugins) joins
-    /// the Voice tab picker without an architecture whitelist; fixed-voice
-    /// backends (`kokoro`, `supertonic`) and unknown backends default to no
-    /// cloning unless the server advertises it, while non-speech audio
-    /// modalities (`music`, `sound`) and chat models stay out.
     func testAnyServedSpeechModalityModelJoinsTheVoiceList() {
         let models = [
             info("ext/pocket-tts", arch: "pocket_tts", caps: ["audio"], modality: "speech", bytesOnDisk: 1_200_000_000),
-            info("ext/cloning-tts", arch: "my_clone_tts", caps: ["audio", "voice_cloning"], modality: "speech"),
             info("local/Supertonic-3-8bit", arch: "supertonic", caps: ["audio"], modality: "speech"),
             info("ext/kokoro-plugin", arch: "kokoro", caps: ["audio"], modality: "speech"),
             info("ext/music-plugin", arch: "my_music", caps: ["audio", "music"], modality: "music"),
@@ -278,7 +279,7 @@ final class CustomMediaModelsTests: XCTestCase {
         ]
         let audio = CustomMediaModels.audioPresets(from: models)
         XCTAssertEqual(audio.map(\.id),
-                       ["ext/cloning-tts", "ext/kokoro-plugin", "ext/pocket-tts", "local/Supertonic-3-8bit"])
+                       ["ext/kokoro-plugin", "ext/pocket-tts", "local/Supertonic-3-8bit"])
 
         let kokoro = audio.first { $0.id == "ext/kokoro-plugin" }!
         XCTAssertFalse(kokoro.supportsCloning)
@@ -291,28 +292,22 @@ final class CustomMediaModelsTests: XCTestCase {
         // Unknown speech backend defaults to no cloning.
         let ext = audio.first { $0.id == "ext/pocket-tts" }!
         XCTAssertFalse(ext.supportsCloning)
-        XCTAssertTrue(ext.isCustomSpeech)
         XCTAssertEqual(ext.backend, .customSpeech)
         XCTAssertEqual(ext.bundle.components[0].readyMarkers, ["config.json"])
         XCTAssertEqual(ext.approxDownloadGB, 1.2, accuracy: 0.01)
-
-        // Explicitly advertised cloning capability enables cloning.
-        let cloning = audio.first { $0.id == "ext/cloning-tts" }!
-        XCTAssertTrue(cloning.supportsCloning)
-        XCTAssertTrue(cloning.isCustomSpeech)
     }
 
     func testLanAndSavedCustomSpeechModelsResolveThroughAudioGenSettings() {
         let models = [
-            info("ext/chatterbox@studio", arch: "chatterbox", caps: ["audio", "voice_cloning"],
+            info("ext/chatterbox@studio", arch: "chatterbox", caps: ["audio"],
                  lan: "studio", modality: "speech"),
         ]
         var lanSettings = AudioGenSettings()
         lanSettings.modelId = "lan:ext/chatterbox@studio"
         let resolvedLan = lanSettings.resolvedModel(models: models)
         XCTAssertEqual(resolvedLan.id, "ext/chatterbox")
-        XCTAssertTrue(resolvedLan.supportsCloning)
-        XCTAssertTrue(resolvedLan.isCustomSpeech)
+        XCTAssertFalse(resolvedLan.supportsCloning)
+        XCTAssertEqual(resolvedLan.backend, .customSpeech)
 
         var localSettings = AudioGenSettings()
         localSettings.modelId = "ext/local-tts"

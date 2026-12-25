@@ -1477,10 +1477,7 @@ struct AudioModelPreset: Identifiable, Hashable {
     /// A discovered pack keeps its backend when its ID and repo change.
     enum Backend { case qwen3, ming, kokoro, phonon, supertonic, customSpeech }
     var backend: Backend = .qwen3
-    /// Only set when a custom speech backend explicitly advertises cloning.
-    var customSupportsCloning: Bool = false
-    var supportsCloning: Bool { backend == .qwen3 || backend == .ming || (backend == .customSpeech && customSupportsCloning) }
-    var isCustomSpeech: Bool { backend == .customSpeech }
+    var supportsCloning: Bool { backend == .qwen3 || backend == .ming }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -1498,21 +1495,16 @@ struct AudioModelPreset: Identifiable, Hashable {
         backend: .supertonic
     )
 
-    /// Synthesize a preset for a discovered `speech` modality model that is
-    /// not one of the built-in families. Defaults to no cloning unless the
-    /// server explicitly declares it.
-    static func customSpeech(id: String, approxDownloadGB: Double = 2.0, approxRAMGB: Int = 4,
-                             supportsCloning: Bool = false) -> AudioModelPreset {
+    static func customSpeech(id: String, approxDownloadGB: Double = 2.0, approxRAMGB: Int = 4) -> AudioModelPreset {
         AudioModelPreset(
             id: id,
             name: id,
             repo: id,
             approxDownloadGB: approxDownloadGB,
             approxRAMGB: approxRAMGB,
-            recommendedRefSeconds: supportsCloning ? 8 : 0,
+            recommendedRefSeconds: 0,
             description: "Speech synthesis model.",
-            backend: .customSpeech,
-            customSupportsCloning: supportsCloning
+            backend: .customSpeech
         )
     }
 
