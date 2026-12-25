@@ -11,7 +11,7 @@ const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
 // first image rows in every chunk (coherent output, wrong image content).
 
 test "spliceVisionRows: two chunks with row offsets equal the whole-prompt splice" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
 
     const hidden: c_int = 4;
@@ -87,7 +87,7 @@ test "spliceVisionRows: video placeholders are scattered like image rows (Qwen v
     // audio ids only, so no video row ever reached the prompt and the model
     // described a clip it never saw. Same hole on qwen3_5 (its e2e bar of
     // >= 2 of 4 generic subjects was passing on hallucination).
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const hidden: c_int = 4;
     const img_id: u32 = 99;
@@ -121,7 +121,7 @@ test "spliceVisionRows: video placeholders are scattered like image rows (Qwen v
 }
 
 test "spliceVisionRows: audio placeholders share the row stream in prompt order" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const hidden: c_int = 4;
     const img_id: u32 = 99;
@@ -155,7 +155,7 @@ test "spliceVisionRows: audio placeholders share the row stream in prompt order"
 
 test "spliceVisionRows: an unset placeholder id (0) never claims token 0" {
     // An audio-only model has no image token: token 0 (Qwen's "!") stays text.
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const hidden: c_int = 4;
     const ids = [_]i32{ 0, 88, 7 };
@@ -178,7 +178,7 @@ test "spliceVisionRows: an unset placeholder id (0) never claims token 0" {
 }
 
 test "spliceVisionRows: the residual keeps its own dtype (an f16 stream stays f16)" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
         var h_data: [8]f32 = @splat(1);

@@ -2784,7 +2784,7 @@ test "QwenImage convs strip only past the unfold budget" {
 }
 
 test "QwenImage strip conv equals the whole-image conv" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     var key = mlx.mlx_array_new();
     defer free(key);
     try mlx.check(mlx.mlx_random_key(&key, 1));
@@ -2808,7 +2808,7 @@ test "QwenImage strip conv equals the whole-image conv" {
 }
 
 test "QwenImage VAE convs load the same from OIHW and OHWI packs" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     const a = testing.allocator;
     var key = mlx.mlx_array_new();
     defer free(key);
@@ -3087,7 +3087,7 @@ const TinyPrefixModel = struct {
 };
 
 test "QwenImage prefix cache matches full forwards across timesteps and conditioning branches" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 }) |dtype| {
         var dit = try TinyPrefixModel.init(dtype, s);
         defer dit.deinit();
@@ -3198,7 +3198,7 @@ test "QwenImage: a cached step's CUDA FP8 blocks are no further from bf16 than t
 
 test "QwenImage edit prefix cache matches block-causal forwards across steps and reference layouts" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 }) |dtype| {
         var dit = try TinyPrefixModel.init(dtype, s);
         defer dit.deinit();
@@ -3648,7 +3648,7 @@ test "QwenImage edit VAE encode RGBA (env-gated)" {
 // built explicitly — small random data, no pack.
 test "QwenImage edit segment walk equals the dense block-causal mask" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     // [text 3 | ref1 (1 slot, 2x2) | text 2 | ref2 (2 slots, 2x4) | text 4 | target 4 slots, 4x4]
     const mask = [_]i32{ 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1 };
     const shapes = [_][3]u32{ .{ 1, 2, 2 }, .{ 1, 2, 4 }, .{ 1, 4, 4 } };
@@ -3702,7 +3702,7 @@ test "QwenImage edit segment walk equals the dense block-causal mask" {
 // the walk consumes blocks by img_shapes slot counts, never mask runs.
 test "QwenImage edit segment walk: adjacent image blocks stay separate" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     // [text 3 | ref1 (1 slot, 2x2) | ref2 (2 slots, 2x4) | text 4 | target 4 slots, 4x4]
     const mask = [_]i32{ 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1 };
     const shapes = [_][3]u32{ .{ 1, 2, 2 }, .{ 1, 2, 4 }, .{ 1, 4, 4 } };

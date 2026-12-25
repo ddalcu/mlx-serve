@@ -1757,7 +1757,7 @@ const testing = std.testing;
 // ── Hermetic: MixedLinear bits/group_size inference + forward ──
 
 test "MixedLinear bf16 forward (no scales)" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var tg = Graph.init(testing.allocator, s);
     defer tg.deinit();
@@ -1794,7 +1794,7 @@ test "MixedLinear bf16 forward (no scales)" {
 }
 
 test "MixedLinear infers bits/group_size from quantized geometry" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var tg = Graph.init(testing.allocator, s);
     defer tg.deinit();
@@ -1892,7 +1892,7 @@ fn cosine(data: []const f32, ref: []const f32) f64 {
 }
 
 test "MixedLinear applies an attached LoRA delta (bf16 path)" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var tg = Graph.init(testing.allocator, s);
     defer tg.deinit();
