@@ -803,6 +803,7 @@ const BoundaryFixture = struct {
         f.sch.boundary_slot = null;
         f.sch.max_concurrent = 8;
         f.sch.no_batched_decode = false;
+        f.sch.valkey_tier = null;
         f.sch.inflight_prefill_tokens = .init(0);
         f.sch.inflight_prefill_expected = .init(0);
         @memset(&f.prompt, 7);

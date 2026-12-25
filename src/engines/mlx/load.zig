@@ -1067,6 +1067,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Everything the load serves itself has run: what follows is served to whoever asks.
     if (entry.transformer) |xfm| plugin_driver.ready(xfm);
 
+    if (sch.valkey_tier != null and !mirrored) {
+        entry.remote_cache_meta = @import("cache/valkey_tier.zig").modelMetaForLoad(entry);
+    }
+
     sch.registry.mutex.lockUncancelable(sch.io);
     entry.bytes_live = bytes_live;
     sch.registry.markReadyLocked(entry, bytes_resident);
@@ -1074,7 +1078,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     warm_requests.owe(sch, entry, warm_marker, verify_rows, chat);
     publishHotCacheResidency(sch);
     // A full read of the pack: only a launch that transfers its cache pays it.
-    if (sch.cache_transfer and entry.prefix_cache != null and !mirrored) {
+    if ((sch.cache_transfer or sch.valkey_tier != null) and entry.prefix_cache != null and !mirrored) {
         pack_identity.start(sch.io, entry.allocator, &entry.pack_identity, entry.path) catch |err| {
             log.warn("[hot-cache] pack identity not started: {s}\n", .{@errorName(err)});
         };

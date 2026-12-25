@@ -435,6 +435,12 @@ fn printUsage(io: std.Io) void {
         \\                        evictions instead of recomputed. Can use many
         \\                        GB of disk, so it's opt-in; e.g. 10GB. 0/off
         \\                        disables. A number without a unit is GB.
+        \\  --prefix-cache-valkey <endpoint>
+        \\                      Remote Valkey/Redis prefix-cache tier (default: off;
+        \\                        host[:port] or valkey://[user:pass@]host[:port][?ttl=s],
+        \\                        or MLX_SERVE_VALKEY_PASSWORD; 0/off disables).
+        \\  --prefix-cache-valkey-namespace <prefix>
+        \\                      Key prefix for --prefix-cache-valkey (default: mlx-serve).
         \\  --recall             Draft from a persistent record of the token ids
         \\                        the server has read and written, so repeated
         \\                        text (a re-sent prompt, a regenerated reply,
@@ -1263,6 +1269,19 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             server_mod.launch().prefix_cache_disk_bytes = cli_mod.parseSizeArg(args[i]) catch {
                 log.err("--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--prefix-cache-valkey") and i + 1 < args.len) {
+            i += 1;
+            const parsed = @import("sdk/util/valkey_url.zig").parse(args[i]) catch |err| {
+                log.err("--prefix-cache-valkey: invalid endpoint ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            server_mod.launch().prefix_cache_valkey = if (parsed != null) args[i] else "";
+        } else if (std.mem.eql(u8, args[i], "--prefix-cache-valkey-namespace") and i + 1 < args.len) {
+            i += 1;
+            server_mod.launch().prefix_cache_valkey_namespace = @import("sdk/util/valkey_url.zig").validateNamespace(args[i]) catch {
+                log.err("--prefix-cache-valkey-namespace: invalid namespace '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--recall")) {
@@ -2211,6 +2230,8 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.prefix_cache_mem_bytes = l.prefix_cache_mem_bytes;
     p.prefix_cache_clamp = true;
     p.prefix_cache_disk_bytes = l.prefix_cache_disk_bytes;
+    p.prefix_cache_valkey = l.prefix_cache_valkey;
+    p.prefix_cache_valkey_namespace = l.prefix_cache_valkey_namespace;
     p.ssm_checkpoint_stride = launchSsmCheckpointStride();
     p.ssm_checkpoint_max = l.ssm_checkpoint_max;
     p.tokenize_cache_entries = server_mod.tokenize_cache_entries;

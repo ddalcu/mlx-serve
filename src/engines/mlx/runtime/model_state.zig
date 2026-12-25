@@ -10,6 +10,7 @@ const LoadedModel = registry.LoadedModel;
 /// dependency order. Null fields are skipped.
 pub fn freeMlx(self: *LoadedModel) void {
     pack_identity.drop(&self.pack_identity);
+    self.remote_cache_meta = null;
     // Cache snapshots call into their plugin binding, which the transformer owns.
     if (self.prefix_cache) |hc| {
         hc.deinit();

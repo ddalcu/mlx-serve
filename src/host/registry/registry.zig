@@ -155,6 +155,12 @@ pub const ReasoningMarker = struct {
 };
 
 pub const LoadedModel = struct {
+    pub const RemoteCacheMeta = struct {
+        layout_key: u64,
+        settings_key: u64,
+        module_owned: bool,
+    };
+
     allocator: std.mem.Allocator,
 
     /// Identifier exposed via `/v1/models` and the request `model` field.
@@ -174,6 +180,8 @@ pub const LoadedModel = struct {
     config_digest_state: std.atomic.Value(u8) = .init(0),
     /// This load's `cache/pack_identity.zig` job, started when the load completes (`doLoadOnInferenceThread`).
     pack_identity: ?*@import("../../engines/mlx/cache/pack_identity.zig").Job = null,
+    /// Namespace keys for `valkey_tier`, captured at load before the entry is marked ready.
+    remote_cache_meta: ?RemoteCacheMeta = null,
     /// Approximate weight bytes on disk (sum of *.safetensors). Used for
     /// pre-load eviction estimates so we don't oversubscribe wired memory.
     bytes_on_disk: ?u64,

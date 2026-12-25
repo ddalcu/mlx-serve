@@ -327,6 +327,20 @@ pub fn init(
         .load_error_name = null,
     };
 
+    if (params.prefix_cache_capacity > 0 and params.prefix_cache_ram_enabled) {
+        self.valkey_tier = try @import("cache/valkey_tier.zig").ValkeyTier.init(
+            allocator,
+            io,
+            params.prefix_cache_valkey,
+            params.prefix_cache_valkey_namespace,
+            params.prefix_cache_capacity,
+        );
+    }
+    errdefer if (self.valkey_tier) |vt| {
+        vt.deinit();
+        self.valkey_tier = null;
+    };
+
     const ctx = ThreadCtx{ .scheduler = self, .params = params };
     self.inference_thread = try std.Thread.spawn(.{}, inferenceLoop, .{ctx});
 
@@ -449,6 +463,10 @@ pub fn deinit(self: *Scheduler) void {
         req.done_mu.unlock(self.io);
     }
     self.cache_import_queue.deinit(self.allocator);
+    if (self.valkey_tier) |vt| {
+        vt.deinit();
+        self.valkey_tier = null;
+    }
     // Phase D: signal any pending cold-load requesters that the
     // server is shutting down. They roll back their entry state and
     // free pre-loaded CPU resources.
@@ -570,6 +588,9 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     const eff_kv_quant = params.kv_quant_config orelse slot_config.kv_quant_override orelse self.kv_quant_config;
     const slot = try Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
     errdefer slot.deinit();
+    if (wait and params.model.engine == null and params.prefix_cache == null) {
+        if (self.valkey_tier) |vt| vt.stageBeforeQueue(self, slot);
+    }
 
     self.queue_mu.lockUncancelable(self.io);
     defer self.queue_mu.unlock(self.io);

@@ -1203,6 +1203,7 @@ const PeerBundleTest = struct {
             self.sch.registry = self.reg;
             self.sch.kv_quant_config = kv_quant.KVQuantConfig.dense;
             self.sch.hot_prefix_cache = &self.hc;
+            self.sch.valkey_tier = null;
             self.sch.resident_hot_cache_bytes = .init(0);
             self.sch.reclaimable_hot_cache_bytes = .init(0);
             self.sch.hot_cache_parked_bytes = .init(0);
