@@ -319,14 +319,14 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     if (active_after > active_before) scheduler_mod.reviseHotCacheBudgets(sch, false);
 }
 
-/// Old prompts leave before the job when its peak misses room. An estimate is often too high, so when even all prompts
-/// are too few for it none leaves; a peak measured under the same bill takes what there is.
+/// Old prompts leave before the job when its peak misses room: the bill, or less when a job of that bill or a larger
+/// one was measured. When even all prompts are too few, a peak measured under this very bill takes them anyway.
 fn makeRoomForJob(sch: *Scheduler, req: *const GenRequest, billed: u64) void {
     const active = system.memoryNow().active;
     const room = (currentGpuMemoryCeiling(null, active) -| active) +| req.model.bytes_live;
-    var back = cache_budget.yieldCaches(sch, billed -| room, null, false);
-    if (back == 0 and req.model.job_billed == billed) back = cache_budget.yieldCaches(sch, req.model.job_peak -| room, null, true);
-    if (back > 0) _ = mlx.mlx_clear_cache();
+    const m = req.model;
+    const want = if (billed <= m.job_billed) @min(billed, m.job_peak) else billed;
+    if (cache_budget.yieldCaches(sch, want -| room, null, billed == m.job_billed) > 0) _ = mlx.mlx_clear_cache();
 }
 
 /// Keeps the largest bill and the most measured under it.
@@ -668,15 +668,19 @@ test "a CUDA media job runs under a limit with room for the other loaded models,
     try testing.expectEqual(before, Job.limitNow());
 }
 
-test "a media job takes the room of old prompts before it runs: a measured peak all of it, an estimate only what is enough" {
+test "a media job takes the room of old prompts before it runs: what its measured peak misses, an estimate only if all is enough" {
     const TwoModels = cache_budget.TwoModels;
     const MIB = TwoModels.MIB;
-    const Case = struct { short: u64, measured: bool = false, left: []const u32 };
+    const Case = struct { short: u64, measured: [2]u64 = .{ 0, 0 }, left: []const u32 };
     for ([_]Case{
         .{ .short = 0, .left = &.{ 1000, 2000, 3000 } },
         .{ .short = 40, .left = &.{3000} },
         .{ .short = 97, .left = &.{ 1000, 2000, 3000 } },
-        .{ .short = 97, .measured = true, .left = &.{} },
+        .{ .short = 97, .measured = .{ 200, 200 }, .left = &.{} },
+        .{ .short = 97, .measured = .{ 200, 123 }, .left = &.{ 2000, 3000 } },
+        .{ .short = 97, .measured = .{ 200, 100 }, .left = &.{ 1000, 2000, 3000 } },
+        .{ .short = 97, .measured = .{ 300, 250 }, .left = &.{ 1000, 2000, 3000 } },
+        .{ .short = 40, .measured = .{ 100, 50 }, .left = &.{3000} },
     }) |c| {
         var t: TwoModels = .{};
         try t.init(0);
@@ -694,7 +698,7 @@ test "a media job takes the room of old prompts before it runs: a measured peak 
             }
         };
         var job: Job = .{ .t = &t, .left = c.left };
-        if (c.measured) noteJobPeak(media, 200 * MIB, 200 * MIB);
+        noteJobPeak(media, c.measured[0] * MIB, c.measured[1] * MIB); // bill, peak
         t.leaveFree((200 - c.short) * MIB);
         var req: GenRequest = .{ .ctx = &job, .run = Job.run, .model = media, .peak_bytes = 200 * MIB };
         var reqs = [_]*GenRequest{&req};

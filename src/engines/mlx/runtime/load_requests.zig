@@ -80,15 +80,26 @@ fn makeRoomBeside(sch: *Scheduler, keep_id: []const u8, room: u64, need: u64) vo
 }
 
 /// Old prompts leave now for a load the cap admitted on them (`LoadedModel.load_yields`), measured again on this
-/// thread. False when they gave back too little: the load is refused and unloads an idle model for its next try.
+/// thread. When they give back less than their bills, idle models go too. False when even that is too little.
 fn makeRoomInCap(sch: *Scheduler, entry: *LoadedModel) bool {
-    if (!entry.load_yields) return true;
-    entry.load_yields = false;
-    sch.registry.mutex.lockUncancelable(sch.io);
-    const reserved = sch.registry.reserved_bytes;
-    sch.registry.mutex.unlock(sch.io);
-    const missing = (system.memoryNow().active +| reserved) -| sch.registry.max_resident_mem;
-    return cache_budget.yieldForLoad(sch, missing) >= missing;
+    const reg = sch.registry;
+    var victims: [16]*LoadedModel = undefined;
+    for (0..2) |_| {
+        if (!entry.load_yields) return true;
+        entry.load_yields = false;
+        reg.mutex.lockUncancelable(sch.io);
+        const reserved = reg.reserved_bytes;
+        reg.mutex.unlock(sch.io);
+        const missing = (system.memoryNow().active +| reserved) -| reg.max_resident_mem;
+        if (cache_budget.yieldForLoad(sch, missing) >= missing) return true;
+        reg.refreshKeepResident();
+        publishHotCacheResidency(sch);
+        reg.mutex.lockUncancelable(sch.io);
+        const plan = reg.planEvictionsLocked(entry.id, &victims, system.memoryNow().active);
+        reg.mutex.unlock(sch.io);
+        evictResident(sch, victims[0 .. plan orelse return false]);
+    }
+    return !entry.load_yields;
 }
 
 /// Plan 05 Phase D: service a cold-load work item on the inference thread.
@@ -350,6 +361,44 @@ test "a load takes the room of the oldest prompts before it unloads or refuses, 
         }
         makeRoomBeside(&t.sch, new.id, MIB, (1 + c.short) * MIB);
         try t.expectHeld(1, c.left);
+        reg.mutex.lockUncancelable(t.sch.io);
+        reg.markUnloadedLocked(new);
+        reg.mutex.unlock(t.sch.io);
+    }
+}
+
+test "a load admitted on prompts that give back less than their bills unloads an idle model, and is refused without one" {
+    const testing = std.testing;
+    const MIB = cache_budget.TwoModels.MIB;
+    for ([_]bool{ false, true }) |idle| {
+        var t: cache_budget.TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        t.model[0].refcount.store(@intFromBool(!idle), .release);
+        t.model[1].refcount.store(1, .release);
+        const reg = t.sch.registry;
+        t.model[0].bytes_resident = 16 * MIB;
+        reg.current_resident_bytes = 16 * MIB;
+        try t.save(1, 1000, 32, 20_000);
+        try t.save(1, 2000, 32, 10_000);
+        const kv = &t.model[1].prefix_cache.?.entries.items[0].snapshot.entries[0];
+        var held: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+        defer for (held) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        for (&held, [_]mlx.mlx_array{ kv.keys, kv.values }) |*to, from| try mlx.check(mlx.mlx_array_set(to, from));
+        const new = try reg.registerStub("new", "new", 0);
+        var victims: [4]*LoadedModel = undefined;
+        reg.mutex.lockUncancelable(t.sch.io);
+        reg.max_resident_mem = system.memoryNow().active + 8 * MIB - 40 * MIB;
+        try testing.expect(reg.tryBeginLoadLocked(new));
+        reg.reserveLoadLocked(new, 8 * MIB);
+        const plan = reg.planEvictionsLocked(new.id, &victims, system.memoryNow().active);
+        reg.mutex.unlock(t.sch.io);
+        try testing.expectEqual(@as(?usize, 0), plan);
+        try testing.expectEqual(idle, makeRoomInCap(&t.sch, new));
+        try testing.expectEqual(idle, t.model[0].state == .unloaded);
+        try t.expectHeld(1, &.{});
         reg.mutex.lockUncancelable(t.sch.io);
         reg.markUnloadedLocked(new);
         reg.mutex.unlock(t.sch.io);

@@ -636,6 +636,7 @@ pub const TwoModels = struct {
         t.sch.hot_prefix_cache = t.model[current].prefix_cache;
         t.sch.pending = .empty;
         t.sch.cleanup_queue = .empty;
+        t.sch.warm_queue = .empty;
         t.sch.offloaded = .empty;
         t.sch.prefilling_from = 0;
         t.sch.n_prefilling = 0;
