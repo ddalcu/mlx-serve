@@ -1369,7 +1369,7 @@ pub const ModelRegistry = struct {
         defer self.mutex.unlock(io);
         // The job may have released another model's set: never less than what this one keeps.
         lm.bytes_live = @max((lm.bytes_live +| after) -| before, keptSetBytes(lm) orelse 0);
-        self.dropReleasedSetsLocked();
+        self.dropReleasedSetsLocked(lm);
     }
 
     /// Frees every media model's idle kept set but the one at plugin handle `keep`; returns the bytes released.
@@ -1377,14 +1377,15 @@ pub const ModelRegistry = struct {
         const freed = gen_mod.releaseMediaResidency(keep);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.dropReleasedSetsLocked();
+        self.dropReleasedSetsLocked(null);
         return freed;
     }
 
-    /// A set can go outside its own model's job, where no measure sees it.
-    fn dropReleasedSetsLocked(self: *ModelRegistry) void {
+    /// A set can go outside its own model's job, where no measure sees it. `measured` keeps its measure: a load that
+    /// failed can leave bytes without a set.
+    fn dropReleasedSetsLocked(self: *ModelRegistry, measured: ?*const LoadedModel) void {
         var it = self.entries.valueIterator();
-        while (it.next()) |e| if (keptSetBytes(e.*) == 0) {
+        while (it.next()) |e| if (e.* != measured and keptSetBytes(e.*) == 0) {
             e.*.bytes_live = 0;
         };
     }

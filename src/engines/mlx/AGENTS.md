@@ -65,9 +65,9 @@ Memory bills + admission:
 - **A hot cache a revise cut by over a quarter unloads ONE idle media model before its model's next prefill**
   (`reclaimSqueezedCache`, `squeezed_from`); a media job that grew active memory re-checks the budgets, since a media
   model's weights land at its first job, after its load's re-check. Idle ACE-Step held DeepSeek-V4.1's budget at 0.
-- **A CUDA media job runs under an MLX memory limit of its bill beside the other models' bytes** (`JobRoom`): a kept set
-  lifts it (`liftLimit`). A set released between jobs goes through `releaseMediaSets`, which lowers `bytes_live`; one a job
-  releases itself is caught at its end (`noteMediaBytes`).
+- **A CUDA media job runs under an MLX memory limit of its bill beside the other models' bytes** (`JobRoom`): an H3
+  job lifts it to its own plan, within the job's reach (`liftLimit`). A set released between jobs goes through
+  `releaseMediaSets`, which lowers `bytes_live`; one a job releases itself is caught at its end (`noteMediaBytes`).
 - **A multi-chunk prompt RESERVES its KV up front** (`reservedPrefillTokens`: a grow copies the cache); qwen4_exp past 32k pre-buys generation headroom (`KVCache.reservedTokens`); `max_tokens` clamped FIRST. A decode-billed bill that sets `reserves_request` (streamed Ling) reserves its whole request to the context, and its decode bill prices that KV once.
 - **Long-context mechanisms of #363 gate on ONE predicate** (`ModelConfig.longCtxGated()`, qwen4_exp).
 - **A plugin's optional accelerators ride its `resident_bytes` and are declined, never the load** (`declineAccel`): a bill

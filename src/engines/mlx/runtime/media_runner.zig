@@ -684,6 +684,9 @@ test "a media job short of memory releases the other H3 set and keeps its own, a
     registry.noteMediaBytes(testing.io, models[0], 8 * gb, 4 * gb);
     try testing.expectEqual(@as(u64, 3 * gb), models[0].bytes_live);
     try testing.expectEqual(@as(u64, 0), models[1].bytes_live);
+    // What a failed load leaves behind counts, though it is no set.
+    registry.noteMediaBytes(testing.io, models[1], 4 * gb, 6 * gb);
+    try testing.expectEqual(@as(u64, 2 * gb), models[1].bytes_live);
     try testing.expectEqual(@as(u64, 3 * gb), registry.releaseMediaSets(testing.io, null));
     for (models) |m| try testing.expectEqual(@as(u64, 0), m.bytes_live);
 }

@@ -3993,8 +3993,8 @@ pub const Resident = struct {
         self.realita_prefix = null;
     }
 
-    /// `config.plan` with this set in `in.cache_now`; a staged plan frees the set. The other engines' idle sets go
-    /// only for a request that fits without them.
+    /// `config.plan` with this set in `in.cache_now`; a staged plan frees the set. A refused request
+    /// frees the other engines' idle sets, if it fits once they are gone.
     pub fn plan(self: *Resident, in: config.PlanIn) config.Plan {
         const p = config.plan(in);
         if (p.resident == null) _ = self.release();
