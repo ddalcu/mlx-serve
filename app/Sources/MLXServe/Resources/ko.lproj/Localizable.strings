@@ -2557,6 +2557,8 @@
 "Let requests from other devices or with an API key use the record too; leave off on shared Macs so other clients can't tell by speed whether text was seen before." = "다른 기기나 API 키를 사용하는 요청도 기록을 함께 사용하도록 허용합니다. 공유 Mac에서는 다른 클라이언트가 응답 속도로 이전 텍스트 여부를 추측하지 못하도록 꺼 두세요.";
 "Batched decode" = "배치 디코딩";
 "Generate replies for simultaneous requests together; turn off to answer one at a time for deterministic greedy output and full single-request speculative speed." = "동시 요청의 응답을 함께 생성합니다. 끄면 한 번에 하나씩 응답하여 결정론적인 그리디 출력과 단일 요청의 최대 추측 디코딩 속도를 유지합니다.";
+"Decode share during prefill" = "프리필 중 디코딩 비율";
+"Share of wall time (0–90%, default 25%) kept for active replies while another request reads a long prompt. Off (0%) disables narrower prefill chunks and mid-prefill admission of small requests." = "다른 요청이 긴 프롬프트를 읽는 동안 진행 중인 응답에 할당하는 시간 비율(0–90%, 기본값 25%)입니다. 끄기(0%)는 더 작은 프리필 청크와 프리필 도중 짧은 요청의 수락을 비활성화합니다.";
 "Phonon (English)" = "Phonon(영어)";
 "Preparing voice…" = "음성 준비 중…";
 "Additional voices download on first use (~250 KB each)." = "추가 음성은 처음 사용할 때 다운로드됩니다(각 약 250KB).";

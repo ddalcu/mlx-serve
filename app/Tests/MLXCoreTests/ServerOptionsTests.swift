@@ -71,12 +71,13 @@ final class ServerOptionsTests: XCTestCase {
         XCTAssertEqual(d.recallGiB, 0.0625)           // recall.zig cap_bytes (64 MiB)
         XCTAssertEqual(d.recallShared, false)         // mlx.zig Flags.recall_shared
         XCTAssertEqual(d.batchedDecode, true)         // main.zig no_batched_decode = false
+        XCTAssertEqual(d.prefillDecodeShare, 25)      // mlx.zig DEFAULT_DECODE_SHARE = 0.25
 
         // Corollary: with defaults matching the server, a fresh launch omits
         // every match-default flag (each guard fires only on a real change).
         let args = d.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
         for flag in ["--ctx-size", "--timeout", "--no-vision", "--max-concurrent",
-                     "--no-batched-decode", "--recall", "--recall-gib", "--recall-shared",
+                     "--no-batched-decode", "--prefill-decode-share", "--recall", "--recall-gib", "--recall-shared",
                      "--kv-quant", "--prefix-cache-mem", "--tokenize-cache-entries",
                      "--llama-kv-quant", "--llama-cache-entries", "--skip-mem-preflight",
                      "--mlx-gguf", "--top-k", "--drafter"] {
@@ -589,6 +590,7 @@ extension ServerOptionsTests {
         o.recallShared = true
         o.maxConcurrent = 4
         o.batchedDecode = false
+        o.prefillDecodeShare = 50
         o.aneSlots = 3
         o.kvQuant = .int8
         o.hotPrefixCacheEnabled = false
@@ -1224,6 +1226,40 @@ extension ServerOptionsTests {
         XCTAssertTrue(legacy.batchedDecode)
 
         let field = try XCTUnwrap(ServerOptions.serverFlagFields["batchedDecode"])
+        XCTAssertFalse(field.title.isEmpty)
+        XCTAssertFalse(field.explainer.isEmpty)
+        XCTAssertTrue(field.needsRestart)
+    }
+
+    /// Bar: prefillDecodeShare defaults to 25% (flag omitted), emits --prefill-decode-share when changed, clamps out-of-range values, and decodes legacy blobs to 25.
+    func testPrefillDecodeShareEmitsFlagClampsAndTriggersRestart() throws {
+        let base = ServerOptions()
+        XCTAssertEqual(base.prefillDecodeShare, 25)
+        XCTAssertFalse(base.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--prefill-decode-share"))
+
+        var off = base
+        off.prefillDecodeShare = 0
+        let offArgs = off.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        let offIdx = try XCTUnwrap(offArgs.firstIndex(of: "--prefill-decode-share"))
+        XCTAssertEqual(offArgs[offIdx + 1], "0.00")
+        XCTAssertFalse(base.serverLaunchEquals(off))
+
+        var half = base
+        half.prefillDecodeShare = 50
+        let halfArgs = half.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        let halfIdx = try XCTUnwrap(halfArgs.firstIndex(of: "--prefill-decode-share"))
+        XCTAssertEqual(halfArgs[halfIdx + 1], "0.50")
+
+        let clamped = try JSONDecoder().decode(ServerOptions.self, from: Data("{\"prefillDecodeShare\":150}".utf8))
+        XCTAssertEqual(clamped.prefillDecodeShare, 90)
+        let clampedArgs = clamped.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        let clampedIdx = try XCTUnwrap(clampedArgs.firstIndex(of: "--prefill-decode-share"))
+        XCTAssertEqual(clampedArgs[clampedIdx + 1], "0.90")
+
+        let legacy = try JSONDecoder().decode(ServerOptions.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacy.prefillDecodeShare, 25)
+
+        let field = try XCTUnwrap(ServerOptions.serverFlagFields["prefillDecodeShare"])
         XCTAssertFalse(field.title.isEmpty)
         XCTAssertFalse(field.explainer.isEmpty)
         XCTAssertTrue(field.needsRestart)
