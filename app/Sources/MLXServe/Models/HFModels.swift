@@ -285,7 +285,7 @@ struct HFModel: Identifiable, Codable {
     /// which a subfoldered repo doesn't have, so the fetch always happens).
     var mlxVariants: [MlxVariant] = []
 
-    /// 部分仓库没有 gguf 标签，需要从文件列表判断。
+    /// Check the file list because some repositories lack the gguf tag.
     var hasGgufFiles: Bool = false
 
     enum CodingKeys: String, CodingKey {
@@ -347,7 +347,7 @@ struct HFModel: Identifiable, Codable {
         }
     }
 
-    /// GGUF 只下载用户选择的量化文件，其他格式下载整套权重。
+    /// Download only the selected quantization for GGUF and all weights for other formats.
     var isGgufRepo: Bool {
         hasGgufFiles || (tags ?? []).contains { $0.lowercased() == "gguf" }
     }

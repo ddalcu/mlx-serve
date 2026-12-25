@@ -2,7 +2,7 @@ import XCTest
 import Foundation
 @testable import MLXCore
 
-// MARK: - 仓库地址解析
+// MARK: - Repository URL parsing
 
 final class HFSearchTargetParsingTests: XCTestCase {
 
@@ -110,7 +110,7 @@ final class HFSearchTargetParsingTests: XCTestCase {
     }
 }
 
-// MARK: - 使用 URLProtocol 模拟仓库查询和下载
+// MARK: - Mocking repository lookups and downloads with URLProtocol
 
 private final class HFDirectStubProtocol: URLProtocol {
     struct StubResponse {
