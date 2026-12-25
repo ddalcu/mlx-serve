@@ -3156,6 +3156,7 @@ private struct InterfaceSectionContent: View {
     @AppStorage(InterfacePrefKey.terminalBackground) private var terminalBackgroundHex = ""
     @AppStorage(InterfacePrefKey.terminalClipboard) private var terminalClipboard = false
     @AppStorage(InterfacePrefKey.audioPlayerStyle) private var audioPlayerStyle = AudioPlayerStyle.defaultStyle
+    @AppStorage(InterfacePrefKey.sidebarShow3D) private var sidebarShow3D = false
 
     var body: some View {
         SettingsRow(title: "Language",
@@ -3220,6 +3221,12 @@ private struct InterfaceSectionContent: View {
         }
         SettingsRow(title: "Compact Mode", explainer: "Less space between messages, also on ⌘⌥C.") {
             Toggle("", isOn: $compactMode)
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
+        }
+        SettingsRow(title: "Show 3D in Sidebar",
+                    explainer: "Add 3D Model under Create in the sidebar.") {
+            Toggle("", isOn: $sidebarShow3D)
                 .labelsHidden()
                 .toggleStyle(.switch).font(.app(.body))
         }
