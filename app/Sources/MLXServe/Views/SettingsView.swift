@@ -201,6 +201,13 @@ struct SettingsView: View {
             MessagingSectionContent(bridge: appState.telegramBridge)
         }
 
+        SettingsSection(
+            category: .backup,
+            subtitle: "Credentials, network and sandbox settings, model folders and chats stay on this Mac."
+        ) {
+            SettingsBackupContent()
+        }
+
         // The Mac App Store updates the app itself; a pane offering a
         // DMG self-update would be dead UI there (and an App Review flag).
         // `SettingsCategory.visible(selfUpdate:)` mirrors this so the
@@ -414,6 +421,72 @@ private struct NoSearchResults: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 48)
+    }
+}
+
+private struct SettingsBackupContent: View {
+    @EnvironmentObject var appState: AppState
+    @Environment(\.settingsSearchQuery) private var query
+    @State private var pending: (backup: SettingsBackup, name: String)?
+    @State private var confirming = false
+    @State private var message: String?
+
+    var body: some View {
+        SettingsRow(title: "Export Settings", explainer: "Save inference options, generation defaults and display preferences to a JSON file.") {
+            Button("Export…", action: exportSettings)
+                .font(.app(.body))
+        }
+        SettingsRow(title: "Import Settings", explainer: "Review the file name and confirm before replacing your preferences.") {
+            Button("Import…", action: importSettings)
+                .font(.app(.body))
+        }
+        .confirmationDialog("Import settings?", isPresented: $confirming, titleVisibility: .visible, presenting: pending) { input in
+            Button("Import", role: .destructive) {
+                do {
+                    appState.serverOptions = try input.backup.apply(to: appState.serverOptions)
+                    message = L10n.text("Settings imported.")
+                } catch { message = error.localizedDescription }
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) {}
+        } message: { input in
+            Text(verbatim: input.name + "\n\n" + L10n.text("This replaces inference options, generation defaults and display preferences. Credentials, network access and sandbox permissions stay unchanged."))
+        }
+        if let message {
+            Text(verbatim: message)
+                .font(.app(.explainer))
+                .textSelection(.enabled)
+                .onChange(of: query) { self.message = nil }
+        }
+    }
+
+    private func exportSettings() {
+        message = nil
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.showsHiddenFiles = true
+        panel.nameFieldStringValue = "mlx-serve-settings.json"
+        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
+        do {
+            let data = try SettingsBackup.export(appState.serverOptions, generation: GenerationDefaultsFile.load())
+            try data.write(to: url, options: .atomic)
+            message = L10n.text("Settings exported.")
+        } catch { message = error.localizedDescription }
+    }
+
+    private func importSettings() {
+        message = nil
+        let panel = OpenPanel.make()
+        panel.allowedContentTypes = [.json]
+        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
+        do {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            let data = try file.read(upToCount: 65537) ?? Data()
+            guard data.count <= 65536 else { throw SettingsBackup.Failure.invalid }
+            pending = (try SettingsBackup.read(data), url.lastPathComponent)
+            confirming = true
+        } catch { message = error.localizedDescription }
     }
 }
 
