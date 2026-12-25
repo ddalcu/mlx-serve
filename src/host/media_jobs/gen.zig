@@ -712,6 +712,11 @@ pub fn releaseMediaResidency() u64 {
     return minimax_h3.releaseAllResidents();
 }
 
+/// What the H3 engine at `handle` keeps loaded now; null for any other plugin.
+pub fn residentSetBytes(handle: *const anyopaque) ?u64 {
+    return minimax_h3.residentBytes(handle);
+}
+
 /// The generation peak a media load preflight bills: the media plugin's load bill, else the pack's safetensors —
 /// over-billing fails safe (a refused load names its numbers), under-billing kills the process mid-request.
 pub fn estimatePeakResidentBytesIn(io: std.Io, dir: std.Io.Dir, model_type: []const u8) u64 {
