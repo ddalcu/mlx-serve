@@ -65,6 +65,22 @@ pub fn forward(
     parts: []Array,
     f32_parts: bool,
 ) !Array {
+    return forwardTree(sc, cfg, w, input, ops, caches, layer, capture_verify, .{}, parts, f32_parts);
+}
+
+pub fn forwardTree(
+    sc: *Scope,
+    cfg: *const config.Config,
+    w: *const weights.GdpWeights,
+    input: Array,
+    ops: *const abi.CacheOps,
+    caches: []const abi.Handle,
+    layer: u32,
+    capture_verify: bool,
+    tree: abi.Tree,
+    parts: []Array,
+    f32_parts: bool,
+) !Array {
     const sh = mlx.getShape(input);
     const t = sh[1];
     const total = sh[0] * t;
@@ -113,7 +129,8 @@ pub fn forward(
         beta_raw = try w.w_beta.forward(sc, x);
     }
 
-    if (gpu.enabled(sc.s)) {
+    const use_tree = caches.len == 1 and tree.table.ctx != null;
+    if (!use_tree and gpu.enabled(sc.s)) {
         const bf16 = act_dt == .bfloat16 and for ([_]Array{ qkv_src, gate_src, decay_raw, beta_raw }) |x| {
             if (mlx.mlx_array_dtype(x) != .bfloat16) break false;
         } else true;
@@ -144,10 +161,19 @@ pub fn forward(
         else
             try sc.zeros(&.{ 1, h, dv, dk }, .float32);
 
-        // Fused zero-copy Conv1d+SiLU+L2Norm (reads `qkv_row` strided; skips 3x FP32 conv buffers).
-        const conv = try kernels.gdpConvSiluL2(sc, prev_conv, qkv_row, w.conv_w_f32, h, dk, dv, khh);
+        const conv = if (use_tree)
+            try kernels.gdpConvSiluL2Tree(sc, prev_conv, qkv_row, w.conv_w_f32, .{ .ctx = tree.table.ctx }, h, dk, dv, khh)
+        else
+            try kernels.gdpConvSiluL2(sc, prev_conv, qkv_row, w.conv_w_f32, h, dk, dv, khh);
 
-        const rec: kernels.GdpResult = if (!capture_verify)
+        const rec: kernels.GdpResult = if (use_tree) blk: {
+            const qkv_raw = if (w.in_proj.w.ctx != null) try sc.slice(qkv_row, 2, 0, conv_dim) else qkv_row;
+            const prev_dt = mlx.mlx_array_dtype(prev_conv);
+            const qkv = if (mlx.mlx_array_dtype(qkv_raw) != prev_dt) try sc.astype(qkv_raw, prev_dt) else qkv_raw;
+            const conv_in = try sc.concat(&.{ prev_conv, qkv }, 1);
+            if (!ops.set_state(cache, layer, .conv_input, .{ .ctx = conv_in.ctx }).isOk()) return error.CacheOpFailed;
+            break :blk try kernels.gdpHouseholderPrenormTree(sc, conv.q_hat, conv.k_hat, conv.v_act, g_row, beta_row, state_in, .{ .ctx = tree.table.ctx });
+        } else if (!capture_verify)
             try kernels.gdpHouseholderPrefill(sc, conv.q_hat, conv.k_hat, conv.v_act, g_row, beta_row, state_in)
         else blk: {
             // Verify path (`Mode.verify`): build BF16 `.conv_input` BEFORE replacing `.conv` (which frees `prev_conv`).
@@ -158,7 +184,7 @@ pub fn forward(
         };
         if (!ops.set_state(cache, layer, .conv, .{ .ctx = conv.new_conv.ctx }).isOk()) return error.CacheOpFailed;
         if (!ops.set_state(cache, layer, .ssm, .{ .ctx = rec.state.ctx }).isOk()) return error.CacheOpFailed;
-        if (capture_verify) {
+        if (capture_verify or use_tree) {
             if (!ops.set_state(cache, layer, .state_seq, .{ .ctx = rec.state_seq.ctx }).isOk()) return error.CacheOpFailed;
         }
 

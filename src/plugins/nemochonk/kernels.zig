@@ -40,9 +40,11 @@ const LmHeadCfgKey = struct { m: c_int, v: c_int, k: c_int, x_dt: mlx.mlx_dtype 
 const MxExpertKey = struct { runs: bool, mapped: bool, rows: c_int, picks: c_int, slots: c_int, n: c_int, k: c_int };
 
 var gdp_conv_cfgs = KernelCfgCache(GdpConvCfgKey, 1, 8){};
+var gdp_conv_tree_cfgs = KernelCfgCache(GdpConvCfgKey, 1, 8){};
 var gdp_blk_cfgs = KernelCfgCache(GdpBlkCfgKey, 1, 8){};
 var gdp_dec_cfgs = KernelCfgCache(GdpDecCfgKey, 1, 8){};
 var gdp_dec_seq_cfgs = KernelCfgCache(GdpDecCfgKey, 1, 8){};
+var gdp_dec_tree_cfgs = KernelCfgCache(GdpDecCfgKey, 1, 8){};
 var wide_read_cfgs = KernelCfgCache(WideReadCfgKey, 1, 8){};
 var wide_write_cfgs = KernelCfgCache(WideWriteCfgKey, 1, 8){};
 var clamped_relu2_cfgs = KernelCfgCache(Relu2CfgKey, 1, 8){};
@@ -382,116 +384,177 @@ pub fn gdpHouseholder(
 
 // ── 1b. Fused Strided GDP Conv1d + SiLU + L2-Norm & Fast Prefill/Decode Householder ──
 
-pub const GDP_CONV_SILU_L2_SOURCE: [:0]const u8 =
-    \\const uint lane = thread_position_in_threadgroup.x;
-    \\const int t_tile = int(threadgroup_position_in_grid.y);
-    \\const int slice_id = int(thread_position_in_grid.z);
-    \\constexpr int P = 1 + 2 * Khh;
-    \\if (slice_id >= H * P) return;
-    \\const int h = slice_id / P;
-    \\const int part = slice_id % P;
-    \\const int T_len = qkv_src_shape[1];
-    \\const int t0 = t_tile * BT;
-    \\if (t0 >= T_len) return;
-    \\const int t_end = metal::min(t0 + BT, T_len);
-    \\const bool is_q = (part == 0);
-    \\const bool is_k = (part >= 1 && part <= Khh);
-    \\const int j_idx = is_k ? (part - 1) : (part - 1 - Khh);
-    \\const int dim = (is_q || is_k) ? Dk : Dv;
-    \\constexpr int Q_DIM = H * Dk;
-    \\constexpr int K_DIM = H * Khh * Dk;
-    \\constexpr int CONV_DIM = Q_DIM + K_DIM + H * Khh * Dv;
-    \\const int c_base = is_q ? (h * Dk)
-    \\  : (is_k ? (Q_DIM + (h * Khh + j_idx) * Dk)
-    \\          : (Q_DIM + K_DIM + (h * Khh + j_idx) * Dv));
-    \\constexpr int MAX_N = ((Dk > Dv ? Dk : Dv) + 31) / 32;
-    \\const int n_iters = (dim + 31) / 32;
-    \\const bool contig_vec = ((dim & 31) == 0);
-    \\float cw[MAX_N][W];
-    \\float win[MAX_N][W > 1 ? W - 1 : 1];
-    \\const long prev_s1 = prev_conv_strides[1];
-    \\const long src_s1 = qkv_src_strides[1];
-    \\for (int i = 0; i < n_iters; ++i) {
-    \\  const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
-    \\  if (d < dim) {
-    \\    const int c = c_base + d;
-    \\    for (int k = 0; k < W; ++k) {
-    \\      cw[i][k] = conv_w[long(c) * long(W) + k];
-    \\    }
-    \\    for (int r = 0; r < W - 1; ++r) {
-    \\      const int src_t = t0 + r - (W - 1);
-    \\      if (src_t < 0) {
-    \\        win[i][r] = float(prev_conv[long(src_t + W - 1) * prev_s1 + long(c)]);
-    \\      } else {
-    \\        win[i][r] = float(qkv_src[long(src_t) * src_s1 + long(c)]);
-    \\      }
-    \\    }
-    \\  } else {
-    \\    for (int k = 0; k < W; ++k) cw[i][k] = 0.0f;
-    \\    for (int r = 0; r < W - 1; ++r) win[i][r] = 0.0f;
-    \\  }
-    \\}
-    \\const float q_scale = is_q ? metal::precise::rsqrt(float(Dk)) : 1.0f;
-    \\for (int t = t0; t < t_end; ++t) {
-    \\  float act[MAX_N];
-    \\  float ss = 0.0f;
-    \\  const long row_off = long(t) * src_s1 + long(c_base);
-    \\  for (int i = 0; i < n_iters; ++i) {
-    \\    const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
-    \\    if (d < dim) {
-    \\      const float x_cur = float(qkv_src[row_off + long(d)]);
-    \\      float acc = 0.0f;
-    \\      for (int r = 0; r < W - 1; ++r) {
-    \\        acc = fma(win[i][r], cw[i][r], acc);
-    \\      }
-    \\      acc = fma(x_cur, cw[i][W - 1], acc);
-    \\      for (int r = 0; r + 1 < W - 1; ++r) {
-    \\        win[i][r] = win[i][r + 1];
-    \\      }
-    \\      if (W > 1) win[i][W - 2] = x_cur;
-    \\      const float e = metal::exp(-metal::abs(acc));
-    \\      const float sig = (acc >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
-    \\      const float yv = acc * sig;
-    \\      act[i] = yv;
-    \\      ss = fma(yv, yv, ss);
-    \\    } else {
-    \\      act[i] = 0.0f;
-    \\    }
-    \\  }
-    \\  if (is_q) {
-    \\    const float inv = metal::precise::rsqrt(simd_sum(ss) + 1e-6f) * q_scale;
-    \\    const long obase = (long(t) * long(H) + long(h)) * long(Dk);
-    \\    for (int i = 0; i < n_iters; ++i) {
-    \\      const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
-    \\      if (d < Dk) q_hat[obase + d] = act[i] * inv;
-    \\    }
-    \\  } else if (is_k) {
-    \\    const float inv = metal::precise::rsqrt(simd_sum(ss) + 1e-6f);
-    \\    const long obase = ((long(t) * long(H) + long(h)) * long(Khh) + long(j_idx)) * long(Dk);
-    \\    for (int i = 0; i < n_iters; ++i) {
-    \\      const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
-    \\      if (d < Dk) k_hat[obase + d] = act[i] * inv;
-    \\    }
-    \\  } else {
-    \\    const long obase = ((long(t) * long(H) + long(h)) * long(Khh) + long(j_idx)) * long(Dv);
-    \\    for (int i = 0; i < n_iters; ++i) {
-    \\      const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
-    \\      if (d < Dv) v_act[obase + d] = act[i];
-    \\    }
-    \\  }
-    \\}
-    \\if (t_end == T_len && W > 1) {
-    \\  for (int i = 0; i < n_iters; ++i) {
-    \\    const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
-    \\    if (d < dim) {
-    \\      const int c = c_base + d;
-    \\      for (int r = 0; r < W - 1; ++r) {
-    \\        new_conv[long(r) * long(CONV_DIM) + long(c)] = ConvT(win[i][r]);
-    \\      }
-    \\    }
-    \\  }
-    \\}
-;
+pub fn gdpConvSiluL2Source(comptime tree: bool) [:0]const u8 {
+    const tile_hdr = if (tree) "" else
+        \\const int t_tile = int(threadgroup_position_in_grid.y);
+        \\
+    ;
+    const tile_bounds = if (tree) "" else
+        \\const int t0 = t_tile * BT;
+        \\if (t0 >= T_len) return;
+        \\const int t_end = metal::min(t0 + BT, T_len);
+        \\
+    ;
+    const win_decl = if (tree) "" else
+        \\float win[MAX_N][W > 1 ? W - 1 : 1];
+        \\
+    ;
+    const win_init = if (tree) "" else
+        \\    for (int r = 0; r < W - 1; ++r) {
+        \\      const int src_t = t0 + r - (W - 1);
+        \\      if (src_t < 0) {
+        \\        win[i][r] = float(prev_conv[long(src_t + W - 1) * prev_s1 + long(c)]);
+        \\      } else {
+        \\        win[i][r] = float(qkv_src[long(src_t) * src_s1 + long(c)]);
+        \\      }
+        \\    }
+        \\
+    ;
+    const win_zero = if (tree) "" else
+        \\    for (int r = 0; r < W - 1; ++r) win[i][r] = 0.0f;
+        \\
+    ;
+    const loop_hdr = if (tree)
+        \\for (int t = 0; t < T_len; ++t) {
+        \\  float act[MAX_N];
+        \\  float ss = 0.0f;
+        \\  const int tap_base = T_len + t * W;
+    else
+        \\for (int t = t0; t < t_end; ++t) {
+        \\  float act[MAX_N];
+        \\  float ss = 0.0f;
+        \\  const long row_off = long(t) * src_s1 + long(c_base);
+    ;
+    const tap_dot = if (tree)
+        \\      const int c = c_base + d;
+        \\      float acc = 0.0f;
+        \\      for (int r = 0; r < W; ++r) {
+        \\        const int src = tree_table[tap_base + r];
+        \\        const float xt = (src < W - 1)
+        \\          ? float(prev_conv[long(src) * prev_s1 + long(c)])
+        \\          : float(qkv_src[long(src - (W - 1)) * src_s1 + long(c)]);
+        \\        acc = fma(xt, cw[i][r], acc);
+        \\      }
+    else
+        \\      const float x_cur = float(qkv_src[row_off + long(d)]);
+        \\      float acc = 0.0f;
+        \\      for (int r = 0; r < W - 1; ++r) {
+        \\        acc = fma(win[i][r], cw[i][r], acc);
+        \\      }
+        \\      acc = fma(x_cur, cw[i][W - 1], acc);
+        \\      for (int r = 0; r + 1 < W - 1; ++r) {
+        \\        win[i][r] = win[i][r + 1];
+        \\      }
+        \\      if (W > 1) win[i][W - 2] = x_cur;
+    ;
+    const tail_write = if (tree)
+        \\if (W > 1) {
+        \\  const int last_tap_base = T_len + (T_len - 1) * W;
+        \\  for (int i = 0; i < n_iters; ++i) {
+        \\    const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
+        \\    if (d < dim) {
+        \\      const int c = c_base + d;
+        \\      for (int r = 0; r < W - 1; ++r) {
+        \\        const int src = tree_table[last_tap_base + r + 1];
+        \\        const float xt = (src < W - 1)
+        \\          ? float(prev_conv[long(src) * prev_s1 + long(c)])
+        \\          : float(qkv_src[long(src - (W - 1)) * src_s1 + long(c)]);
+        \\        new_conv[long(r) * long(CONV_DIM) + long(c)] = ConvT(xt);
+        \\      }
+        \\    }
+        \\  }
+        \\}
+    else
+        \\if (t_end == T_len && W > 1) {
+        \\  for (int i = 0; i < n_iters; ++i) {
+        \\    const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
+        \\    if (d < dim) {
+        \\      const int c = c_base + d;
+        \\      for (int r = 0; r < W - 1; ++r) {
+        \\        new_conv[long(r) * long(CONV_DIM) + long(c)] = ConvT(win[i][r]);
+        \\      }
+        \\    }
+        \\  }
+        \\}
+    ;
+    return std.fmt.comptimePrint(
+        \\const uint lane = thread_position_in_threadgroup.x;
+        \\{s}const int slice_id = int(thread_position_in_grid.z);
+        \\constexpr int P = 1 + 2 * Khh;
+        \\if (slice_id >= H * P) return;
+        \\const int h = slice_id / P;
+        \\const int part = slice_id % P;
+        \\const int T_len = qkv_src_shape[1];
+        \\{s}const bool is_q = (part == 0);
+        \\const bool is_k = (part >= 1 && part <= Khh);
+        \\const int j_idx = is_k ? (part - 1) : (part - 1 - Khh);
+        \\const int dim = (is_q || is_k) ? Dk : Dv;
+        \\constexpr int Q_DIM = H * Dk;
+        \\constexpr int K_DIM = H * Khh * Dk;
+        \\constexpr int CONV_DIM = Q_DIM + K_DIM + H * Khh * Dv;
+        \\const int c_base = is_q ? (h * Dk)
+        \\  : (is_k ? (Q_DIM + (h * Khh + j_idx) * Dk)
+        \\          : (Q_DIM + K_DIM + (h * Khh + j_idx) * Dv));
+        \\constexpr int MAX_N = ((Dk > Dv ? Dk : Dv) + 31) / 32;
+        \\const int n_iters = (dim + 31) / 32;
+        \\const bool contig_vec = ((dim & 31) == 0);
+        \\float cw[MAX_N][W];
+        \\{s}const long prev_s1 = prev_conv_strides[1];
+        \\const long src_s1 = qkv_src_strides[1];
+        \\for (int i = 0; i < n_iters; ++i) {{
+        \\  const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
+        \\  if (d < dim) {{
+        \\    const int c = c_base + d;
+        \\    for (int k = 0; k < W; ++k) {{
+        \\      cw[i][k] = conv_w[long(c) * long(W) + k];
+        \\    }}
+        \\{s}  }} else {{
+        \\    for (int k = 0; k < W; ++k) cw[i][k] = 0.0f;
+        \\{s}  }}
+        \\}}
+        \\const float q_scale = is_q ? metal::precise::rsqrt(float(Dk)) : 1.0f;
+        \\{s}
+        \\  for (int i = 0; i < n_iters; ++i) {{
+        \\    const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
+        \\    if (d < dim) {{
+        \\{s}
+        \\      const float e = metal::exp(-metal::abs(acc));
+        \\      const float sig = (acc >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+        \\      const float yv = acc * sig;
+        \\      act[i] = yv;
+        \\      ss = fma(yv, yv, ss);
+        \\    }} else {{
+        \\      act[i] = 0.0f;
+        \\    }}
+        \\  }}
+        \\  if (is_q) {{
+        \\    const float inv = metal::precise::rsqrt(simd_sum(ss) + 1e-6f) * q_scale;
+        \\    const long obase = (long(t) * long(H) + long(h)) * long(Dk);
+        \\    for (int i = 0; i < n_iters; ++i) {{
+        \\      const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
+        \\      if (d < Dk) q_hat[obase + d] = act[i] * inv;
+        \\    }}
+        \\  }} else if (is_k) {{
+        \\    const float inv = metal::precise::rsqrt(simd_sum(ss) + 1e-6f);
+        \\    const long obase = ((long(t) * long(H) + long(h)) * long(Khh) + long(j_idx)) * long(Dk);
+        \\    for (int i = 0; i < n_iters; ++i) {{
+        \\      const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
+        \\      if (d < Dk) k_hat[obase + d] = act[i] * inv;
+        \\    }}
+        \\  }} else {{
+        \\    const long obase = ((long(t) * long(H) + long(h)) * long(Khh) + long(j_idx)) * long(Dv);
+        \\    for (int i = 0; i < n_iters; ++i) {{
+        \\      const int d = contig_vec ? (int(lane) * n_iters + i) : (int(lane) + i * 32);
+        \\      if (d < Dv) v_act[obase + d] = act[i];
+        \\    }}
+        \\  }}
+        \\}}
+        \\{s}
+    , .{ tile_hdr, tile_bounds, win_decl, win_init, win_zero, loop_hdr, tap_dot, tail_write });
+}
+
+pub const GDP_CONV_SILU_L2_SOURCE: [:0]const u8 = gdpConvSiluL2Source(false);
+pub const GDP_CONV_SILU_L2_TREE_SOURCE: [:0]const u8 = gdpConvSiluL2Source(true);
 
 fn getGdpConvSiluL2Kernel() !mlx.mlx_fast_metal_kernel {
     const Cache = struct {
@@ -603,9 +666,26 @@ pub fn gdpConvSiluL2(
     return .{ .q_hat = q_hat, .k_hat = k_hat, .v_act = v_act, .new_conv = new_conv };
 }
 
-pub fn gdpHouseholderPrenormSource(comptime capture_seq: bool) [:0]const u8 {
-    const seq_write = if (capture_seq)
-        \\  const size_t seq_off = size_t(t) * (size_t(H) * size_t(Dv) * size_t(Dk)) + st_off;
+pub const GdpPrenormMode = enum { decode, seq, tree };
+
+pub fn gdpHouseholderPrenormSource(comptime mode: GdpPrenormMode) [:0]const u8 {
+    const plane_decl = if (mode == .decode) "" else
+        \\const size_t plane = size_t(H) * size_t(Dv) * size_t(Dk);
+        \\
+    ;
+    const parent_reload = if (mode == .tree)
+        \\  const int p = tree_table[t];
+        \\  if (p < 0) {
+        \\    for (int i = 0; i < N; ++i) state[i] = state_in[st_off + uint(i) * 32 + dk_idx];
+        \\  } else if (p < t && p != t - 1) {
+        \\    const size_t p_off = size_t(p) * plane + st_off;
+        \\    for (int i = 0; i < N; ++i) state[i] = state_seq[p_off + uint(i) * 32 + dk_idx];
+        \\  }
+        \\
+    else
+        "";
+    const seq_write = if (mode != .decode)
+        \\  const size_t seq_off = size_t(t) * plane + st_off;
         \\  for (int i = 0; i < N; ++i) {
         \\    state_seq[seq_off + uint(i) * 32 + dk_idx] = state[i];
         \\  }
@@ -618,13 +698,13 @@ pub fn gdpHouseholderPrenormSource(comptime capture_seq: bool) [:0]const u8 {
         \\const uint h_idx  = thread_position_in_grid.z;
         \\constexpr int N = Dk / 32;
         \\const int T_len = q_hat_shape[1];
-        \\const size_t st_off = (size_t(h_idx) * size_t(Dv) + size_t(dv_idx)) * size_t(Dk);
+        \\{s}const size_t st_off = (size_t(h_idx) * size_t(Dv) + size_t(dv_idx)) * size_t(Dk);
         \\float state[N];
         \\for (int i = 0; i < N; ++i) {{
         \\  state[i] = state_in[st_off + uint(i) * 32 + dk_idx];
         \\}}
         \\for (int t = 0; t < T_len; ++t) {{
-        \\  const size_t th = size_t(t) * size_t(H) + size_t(h_idx);
+        \\{s}  const size_t th = size_t(t) * size_t(H) + size_t(h_idx);
         \\  const float gd = g_decay[long(t) * g_decay_strides[1] + long(h_idx) * g_decay_strides[2]];
         \\  for (int i = 0; i < N; ++i) state[i] *= gd;
         \\  const size_t khh_base = th * size_t(Khh);
@@ -657,11 +737,12 @@ pub fn gdpHouseholderPrenormSource(comptime capture_seq: bool) [:0]const u8 {
         \\for (int i = 0; i < N; ++i) {{
         \\  state_out[st_off + uint(i) * 32 + dk_idx] = state[i];
         \\}}
-    , .{seq_write});
+    , .{ plane_decl, parent_reload, seq_write });
 }
 
-pub const GDP_HH_PRENORM_DECODE_SOURCE: [:0]const u8 = gdpHouseholderPrenormSource(false);
-pub const GDP_HH_PRENORM_SEQ_SOURCE: [:0]const u8 = gdpHouseholderPrenormSource(true);
+pub const GDP_HH_PRENORM_DECODE_SOURCE: [:0]const u8 = gdpHouseholderPrenormSource(.decode);
+pub const GDP_HH_PRENORM_SEQ_SOURCE: [:0]const u8 = gdpHouseholderPrenormSource(.seq);
+pub const GDP_HH_PRENORM_TREE_SOURCE: [:0]const u8 = gdpHouseholderPrenormSource(.tree);
 
 pub const GDP_HH_PREFILL_BLOCKED_SOURCE: [:0]const u8 =
     \\const int tid = int(thread_position_in_threadgroup.x);
@@ -1041,6 +1122,244 @@ pub fn gdpHouseholderPrenormSeq(
         return .{ .y = y, .state = st, .state_seq = sq };
     }
     return gdpHouseholderPrenormOps(sc, q_hat, k_hat, v_act, g_decay, beta, state_in, true);
+}
+
+fn getGdpConvSiluL2TreeKernel() !mlx.mlx_fast_metal_kernel {
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel) |k| return k;
+    const in_names = [_][*:0]const u8{ "prev_conv", "qkv_src", "conv_w", "tree_table" };
+    const out_names = [_][*:0]const u8{ "q_hat", "k_hat", "v_act", "new_conv" };
+    const k = try compileKernelEx("nemochonk_gdp_conv_silu_l2_tree", &in_names, &out_names, GDP_CONV_SILU_L2_TREE_SOURCE, "", false);
+    Cache.kernel = k;
+    return k;
+}
+
+/// Tree-structured depthwise causal Conv1d + SiLU + L2-norm reading each row's ancestor taps from `tree_table` (`[6*T]` i32).
+pub fn gdpConvSiluL2Tree(
+    sc: *Scope,
+    prev_conv: Array,
+    qkv_src: Array,
+    conv_w_f32: Array,
+    tree_table: Array,
+    h: c_int,
+    dk: c_int,
+    dv: c_int,
+    khh: c_int,
+) !GdpConvResult {
+    const psh = mlx.getShape(prev_conv);
+    const ssh = mlx.getShape(qkv_src);
+    const wsh = mlx.getShape(conv_w_f32);
+    const t_len = ssh[1];
+    const k_w = wsh[1];
+    const q_dim = h * dk;
+    const k_dim = h * khh * dk;
+    const v_dim = h * khh * dv;
+    const conv_dim = q_dim + k_dim + v_dim;
+    const conv_dt = mlx.mlx_array_dtype(prev_conv);
+    if (t_len <= 0 or k_w < 2) return error.InvalidTreeLength;
+    const need_tbl = std.math.mul(usize, @intCast(t_len), 1 + @as(usize, @intCast(k_w))) catch return error.InvalidTreeTable;
+    if (mlx.mlx_array_dtype(tree_table) != .int32 or mlx.mlx_array_size(tree_table) < need_tbl)
+        return error.InvalidTreeTable;
+
+    if (useMetal(sc.s) and t_len > 0 and k_w == 4 and psh[1] == 3 and
+        psh[2] == conv_dim and ssh[2] >= conv_dim and dk >= 1 and dk <= 256 and dv >= 1 and dv <= 256 and
+        mlx.mlx_array_dtype(conv_w_f32) == .float32 and mlx.mlx_array_dtype(tree_table) == .int32 and
+        mlx.mlx_array_size(tree_table) == @as(usize, @intCast(6 * t_len)))
+    {
+        const total_slices: c_int = h * (1 + 2 * khh);
+        const tg_z: c_int = if (total_slices >= 4) 4 else 1;
+        const gz: c_int = @divTrunc(total_slices + tg_z - 1, tg_z) * tg_z;
+        const kern = try getGdpConvSiluL2TreeKernel();
+        const cfg_key: GdpConvCfgKey = .{ .t_len = t_len, .k_w = k_w, .h = h, .dk = dk, .dv = dv, .khh = khh, .conv_dt = conv_dt };
+        const cfg = if (gdp_conv_tree_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            const q_shape = [_]c_int{ 1, t_len, h, dk };
+            const k_shape = [_]c_int{ 1, t_len, h, khh, dk };
+            const v_shape = [_]c_int{ 1, t_len, h, khh, dv };
+            const nc_shape = [_]c_int{ 1, k_w - 1, conv_dim };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_shape, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &k_shape, 5, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &v_shape, 5, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &nc_shape, 3, conv_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 1, gz));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, tg_z));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ConvT", conv_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "W", k_w));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dk", dk));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dv", dv));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Khh", khh));
+            gdp_conv_tree_cfgs.put(cfg_key, .{c});
+            break :blk c;
+        };
+        const ins = [_]Array{ prev_conv, qkv_src, conv_w_f32, tree_table };
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+        var q_raw = mlx.mlx_array_new();
+        const q_hat = try sc.res(mlx.mlx_vector_array_get(&q_raw, ov, 0), &q_raw);
+        var k_raw = mlx.mlx_array_new();
+        const k_hat = try sc.res(mlx.mlx_vector_array_get(&k_raw, ov, 1), &k_raw);
+        var v_raw = mlx.mlx_array_new();
+        const v_act = try sc.res(mlx.mlx_vector_array_get(&v_raw, ov, 2), &v_raw);
+        var nc_raw = mlx.mlx_array_new();
+        const new_conv = try sc.res(mlx.mlx_vector_array_get(&nc_raw, ov, 3), &nc_raw);
+        return .{ .q_hat = q_hat, .k_hat = k_hat, .v_act = v_act, .new_conv = new_conv };
+    }
+
+    // Exact MLX fallback (CPU / non-Metal): gather each node's W ancestor rows from concat(prev_conv, qkv).
+    try mlx.check(mlx.mlx_array_eval(tree_table));
+    const tbl = mlx.mlx_array_data_int32(tree_table) orelse return error.NullArrayData;
+    const qkv = if (ssh[2] == conv_dim) qkv_src else try sc.slice(qkv_src, 2, 0, conv_dim);
+    const qkv_c = if (mlx.mlx_array_dtype(qkv) == conv_dt) qkv else try sc.astype(qkv, conv_dt);
+    const conv_in = try sc.concat(&.{ prev_conv, qkv_c }, 1);
+    const conv_in_f32 = if (conv_dt == .float32) conv_in else try sc.astype(conv_in, .float32);
+    const parts = try sc.a.alloc(Array, @intCast(t_len));
+    defer sc.a.free(parts);
+    var t: usize = 0;
+    while (t < @as(usize, @intCast(t_len))) : (t += 1) {
+        const tap_slice = tbl[@as(usize, @intCast(t_len)) + t * @as(usize, @intCast(k_w)) ..][0..@intCast(k_w)];
+        const tap_idx = try sc.keep(mlx.mlx_array_new_data(tap_slice.ptr, &.{k_w}, 1, .int32));
+        var win_raw = mlx.mlx_array_new();
+        const win = try sc.res(mlx.mlx_take_axis(&win_raw, conv_in_f32, tap_idx, 1, sc.s), &win_raw);
+        var c_raw = mlx.mlx_array_new();
+        parts[t] = try sc.res(mlx.mlx_conv1d(&c_raw, win, conv_w_f32, 1, 0, 1, conv_dim, sc.s), &c_raw);
+    }
+    const last_taps = tbl[@as(usize, @intCast(t_len)) + (@as(usize, @intCast(t_len)) - 1) * @as(usize, @intCast(k_w)) + 1 ..][0..@intCast(k_w - 1)];
+    const nc_idx = try sc.keep(mlx.mlx_array_new_data(last_taps.ptr, &.{k_w - 1}, 1, .int32));
+    var nc_raw = mlx.mlx_array_new();
+    const new_conv = try sc.res(mlx.mlx_take_axis(&nc_raw, conv_in, nc_idx, 1, sc.s), &nc_raw);
+    const conv_y = if (t_len == 1) parts[0] else try sc.concat(parts, 1);
+    const conv_act = try sc.silu(conv_y);
+    const q_c = try sc.reshape(try sc.slice(conv_act, 2, 0, q_dim), &.{ 1, t_len, h, dk });
+    const k_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim, q_dim + k_dim), &.{ 1, t_len, h, khh, dk });
+    const v_act = try sc.reshape(try sc.slice(conv_act, 2, q_dim + k_dim, conv_dim), &.{ 1, t_len, h, khh, dv });
+    const q_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+    const q_hat = try sc.mulS(try l2NormOps(sc, q_c, 1e-6), q_scale);
+    const k_hat = try l2NormOps(sc, k_c, 1e-6);
+    return .{ .q_hat = q_hat, .k_hat = k_hat, .v_act = v_act, .new_conv = new_conv };
+}
+
+fn getGdpPrenormTreeKernel() !mlx.mlx_fast_metal_kernel {
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel) |k| return k;
+    const in_names = [_][*:0]const u8{ "q_hat", "k_hat", "v_act", "g_decay", "beta", "state_in", "tree_table" };
+    const out_names = [_][*:0]const u8{ "y", "state_seq", "state_out" };
+    const k = try compileKernelEx("nemochonk_gdp_hh_prenorm_tree", &in_names, &out_names, GDP_HH_PRENORM_TREE_SOURCE, "", false);
+    Cache.kernel = k;
+    return k;
+}
+
+/// Tree-structured GDP Householder recurrence reading each node's parent state (`tree_table[t] < 0` -> `state_in`,
+/// else `state_seq[parent]`). Single-thread coherent per `(dk_idx, dv_idx, h_idx)`. Always emits `state_seq`.
+pub fn gdpHouseholderPrenormTree(
+    sc: *Scope,
+    q_hat: Array,
+    k_hat: Array,
+    v_act: Array,
+    g_decay: Array,
+    beta: Array,
+    state_in: Array,
+    tree_table: Array,
+) !GdpResult {
+    const qsh = mlx.getShape(q_hat);
+    const ksh = mlx.getShape(k_hat);
+    const vsh = mlx.getShape(v_act);
+    const t_len = qsh[1];
+    const h = qsh[2];
+    const dk = qsh[3];
+    const khh = ksh[3];
+    const dv = vsh[4];
+    if (t_len <= 0) return error.InvalidTreeLength;
+    if (mlx.mlx_array_dtype(tree_table) != .int32 or mlx.mlx_array_size(tree_table) < @as(usize, @intCast(t_len)))
+        return error.InvalidTreeTable;
+
+    if (useMetal(sc.s) and dk >= 32 and @rem(dk, 32) == 0 and dk <= 128 and dv >= 1 and khh >= 1 and khh <= 4 and
+        mlx.mlx_array_dtype(q_hat) == .float32 and mlx.mlx_array_dtype(k_hat) == .float32 and
+        mlx.mlx_array_dtype(v_act) == .float32 and mlx.mlx_array_dtype(g_decay) == .float32 and
+        mlx.mlx_array_dtype(beta) == .float32 and mlx.mlx_array_dtype(state_in) == .float32 and
+        mlx.mlx_array_dtype(tree_table) == .int32 and mlx.mlx_array_size(tree_table) >= @as(usize, @intCast(t_len)))
+    {
+        const y_shape = [_]c_int{ 1, t_len, h, dv };
+        const seq_shape = [_]c_int{ t_len, 1, h, dv, dk };
+        const st_shape = [_]c_int{ 1, h, dv, dk };
+        const ins = [_]Array{ q_hat, k_hat, v_act, g_decay, beta, state_in, tree_table };
+        const kern = try getGdpPrenormTreeKernel();
+        const cfg_key: GdpDecCfgKey = .{ .t_len = t_len, .h = h, .dk = dk, .dv = dv, .khh = khh };
+        const cfg = if (gdp_dec_tree_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+            const tg_y: c_int = if (@rem(dv, 4) == 0) 4 else if (@rem(dv, 2) == 0) 2 else 1;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &y_shape, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &seq_shape, 5, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &st_shape, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, dv, h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, tg_y, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dk", dk));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dv", dv));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Khh", khh));
+            gdp_dec_tree_cfgs.put(cfg_key, .{c});
+            break :blk c;
+        };
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+        var y_raw = mlx.mlx_array_new();
+        const y = try sc.res(mlx.mlx_vector_array_get(&y_raw, ov, 0), &y_raw);
+        var sq_raw = mlx.mlx_array_new();
+        const sq = try sc.res(mlx.mlx_vector_array_get(&sq_raw, ov, 1), &sq_raw);
+        var st_raw = mlx.mlx_array_new();
+        const st = try sc.res(mlx.mlx_vector_array_get(&st_raw, ov, 2), &st_raw);
+        return .{ .y = y, .state = st, .state_seq = sq };
+    }
+
+    // Exact MLX fallback (CPU / non-Metal).
+    try mlx.check(mlx.mlx_array_eval(tree_table));
+    const tbl = mlx.mlx_array_data_int32(tree_table) orelse return error.NullArrayData;
+    const ys = try sc.a.alloc(Array, @intCast(t_len));
+    defer sc.a.free(ys);
+    const seqs = try sc.a.alloc(Array, @intCast(t_len));
+    defer sc.a.free(seqs);
+    var t: c_int = 0;
+    while (t < t_len) : (t += 1) {
+        const p = tbl[@intCast(t)];
+        if (p >= t) return error.InvalidTreeTable;
+        var state = if (p < 0) state_in else seqs[@intCast(p)];
+        const gt = try sc.reshape(try sc.slice(g_decay, 1, t, t + 1), &.{ 1, h, 1, 1 });
+        state = try sc.mul(state, gt);
+        var j: c_int = 0;
+        while (j < khh) : (j += 1) {
+            const kt_5 = try sc.slice(try sc.slice(k_hat, 1, t, t + 1), 3, j, j + 1);
+            const k_col = try sc.reshape(kt_5, &.{ 1, h, dk, 1 });
+            const k_row = try sc.reshape(kt_5, &.{ 1, h, 1, dk });
+            const vt_5 = try sc.slice(try sc.slice(v_act, 1, t, t + 1), 3, j, j + 1);
+            const v_col = try sc.reshape(vt_5, &.{ 1, h, dv, 1 });
+            const bt_4 = try sc.slice(try sc.slice(beta, 1, t, t + 1), 3, j, j + 1);
+            const b_b = try sc.reshape(bt_4, &.{ 1, h, 1, 1 });
+            const kv_mem = try sc.matmul(state, k_col);
+            const delta = try sc.mul(try sc.sub(v_col, kv_mem), b_b);
+            state = try sc.add(state, try sc.matmul(delta, k_row));
+        }
+        const qt = try sc.reshape(try sc.slice(q_hat, 1, t, t + 1), &.{ 1, h, dk, 1 });
+        ys[@intCast(t)] = try sc.reshape(try sc.matmul(state, qt), &.{ 1, 1, h, dv });
+        seqs[@intCast(t)] = state;
+    }
+    const y_all = if (t_len == 1) ys[0] else try sc.concat(ys, 1);
+    const vec = mlx.mlx_vector_array_new_data(seqs.ptr, seqs.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var st_seq = mlx.mlx_array_new();
+    const seq_all = try sc.res(mlx.mlx_stack_axis(&st_seq, vec, 0, sc.s), &st_seq);
+    return .{ .y = y_all, .state = seqs[@intCast(t_len - 1)], .state_seq = seq_all };
 }
 
 // ── 1c. Fused MMA DSA Lightning Indexer & Zero-Materialization Sparse MQA Prefill ──
@@ -1454,6 +1773,7 @@ pub fn dsaSparseMqaPrefill(
     sel_idx: Array,
     offset: c_int,
     sm_scale: f32,
+    tree_ok: ?Array,
 ) !Array {
     const qsh = mlx.getShape(q); // [1, T, H_q, D]
     const ksh = mlx.getShape(k_full); // [1, 1, T_all, D_k_total]
@@ -1468,7 +1788,7 @@ pub fn dsaSparseMqaPrefill(
     const v_dt = mlx.mlx_array_dtype(v_all);
     const idx_dt = mlx.mlx_array_dtype(sel_idx);
 
-    if (useMetal(sc.s) and t_len >= 16 and h_q > 0 and d >= 8 and @rem(d, 8) == 0 and d <= 256 and
+    if (tree_ok == null and useMetal(sc.s) and t_len >= 16 and h_q > 0 and d >= 8 and @rem(d, 8) == 0 and d <= 256 and
         ksh[1] == 1 and ksh[3] >= d and k_top > 0 and
         (q_dt == .bfloat16 or q_dt == .float32) and k_dt == q_dt and v_dt == q_dt and
         (idx_dt == .uint32 or idx_dt == .int32))
@@ -1511,14 +1831,20 @@ pub fn dsaSparseMqaPrefill(
     const k_2d = try sc.reshape(k_all, &.{ t_all, d });
     const v_2d = try sc.reshape(v_all, &.{ t_all, d });
 
-    var qp_raw = mlx.mlx_array_new();
-    const q_pos = try sc.reshape(
-        try sc.res(mlx.mlx_arange(&qp_raw, @floatFromInt(offset), @floatFromInt(offset + t_len), 1.0, .int32, sc.s), &qp_raw),
-        &.{ t_len, 1, 1, 1 },
-    );
-    const sel_i32 = try sc.reshape(try sc.astype(sel_idx, .int32), &.{ t_len, 1, 1, k_top });
-    var ok_raw = mlx.mlx_array_new();
-    const ok_mask = try sc.res(mlx.mlx_less_equal(&ok_raw, sel_i32, q_pos, sc.s), &ok_raw);
+    const ok_mask = if (tree_ok) |tm| blk: {
+        var tk_raw = mlx.mlx_array_new();
+        const picked = try sc.res(mlx.mlx_take_along_axis(&tk_raw, tm, sel_idx, -1, sc.s), &tk_raw);
+        break :blk try sc.reshape(picked, &.{ t_len, 1, 1, k_top });
+    } else blk: {
+        var qp_raw = mlx.mlx_array_new();
+        const q_pos = try sc.reshape(
+            try sc.res(mlx.mlx_arange(&qp_raw, @floatFromInt(offset), @floatFromInt(offset + t_len), 1.0, .int32, sc.s), &qp_raw),
+            &.{ t_len, 1, 1, 1 },
+        );
+        const sel_i32 = try sc.reshape(try sc.astype(sel_idx, .int32), &.{ t_len, 1, 1, k_top });
+        var ok_raw = mlx.mlx_array_new();
+        break :blk try sc.res(mlx.mlx_less_equal(&ok_raw, sel_i32, q_pos, sc.s), &ok_raw);
+    };
 
     if (useMetal(sc.s) and t_len > 0 and t_len < 16 and ksh[1] == 1 and
         (q_dt == .bfloat16 or q_dt == .float32) and k_dt == q_dt and v_dt == q_dt)
@@ -2823,7 +3149,7 @@ test "nemochonk kernels: dsaIndexerScores and dsaSparseMqaPrefill match exact FP
         const sel = if (tc.u32_idx) sel_u else try sc.astype(sel_u, .int32);
         const sm_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(tc.d)));
 
-        const got = try dsaSparseMqaPrefill(&sc, q_in, k_in, v_in, sel, tc.off, sm_scale);
+        const got = try dsaSparseMqaPrefill(&sc, q_in, k_in, v_in, sel, tc.off, sm_scale, null);
 
         // Exact FP32 reference
         const k_all = try sc.slice(k_in, 3, 0, tc.d);

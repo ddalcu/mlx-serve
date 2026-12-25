@@ -291,12 +291,64 @@ pub const Head = struct {
         return .{ .ctx = out.hidden.ctx };
     }
 
+    /// Tree-mode head forward (`abi.Tree`): runs every row of `id_arr` `[rows]` with `hidden` `[1, rows, H]`
+    /// under `tree`, returning `[1, rows, H]` post-norm hidden states.
+    pub fn forwardTree(self: *Head, ref: *PluginRef, id_arr: Array, hidden: Array, rope_offset: c_int, tree: abi.Tree) !Array {
+        if (self.onRanks()) return error.PluginForwardUnsupported;
+        const rows: c_int = mlx.getShape(id_arr)[0];
+        var ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids);
+        try mlx.check(mlx.mlx_reshape(&ids, id_arr, &[_]c_int{ 1, rows }, 2, self.s));
+        var slot: cache_ops.Slot = .{ .kv = &ref.kv, .ssm = ref.ssm };
+        const handles = [_]abi.Handle{slot.handle()};
+        const pos = [_]u32{@intCast(rope_offset)};
+        const f: abi.Forward = .{
+            .mode = .verify,
+            .logits = .none,
+            .want_hidden = true,
+            .rows = @intCast(rows),
+            .tokens = .{},
+            .ids = .{ .ctx = ids.ctx },
+            .positions = .of(&pos),
+            .caches = .of(&handles),
+            .cache_ops = &cache_ops.ops,
+            .hidden_in = .{ .ctx = hidden.ctx },
+            .head = 0,
+            .tree = tree,
+        };
+        var out: abi.ForwardOut = .{};
+        const v = self.hooks.forward(self.bound.model, &f, &out);
+        if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+        if (!v.isOk() or out.hidden.ctx == null) {
+            if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+            log.err("[plugin] {s}: MTP head tree forward failed: {s}\n", .{ self.bound.table.name.slice(), v.why.slice() });
+            return error.PluginForwardFailed;
+        }
+        const h_out: Array = .{ .ctx = out.hidden.ctx };
+        const hsh = mlx.getShape(h_out);
+        if (hsh.len != 3 or hsh[0] != 1 or hsh[1] != rows) {
+            _ = mlx.mlx_array_free(h_out);
+            log.err("[plugin] {s}: MTP head tree forward returned unexpected shape\n", .{self.bound.table.name.slice()});
+            return error.PluginForwardFailed;
+        }
+        return h_out;
+    }
+
     pub fn draftSelect(self: *Head, target: *Transformer, x: Array, suppress_mask: ?Array) !Array {
         return MtpModel.draftSelect(self, target, x, suppress_mask);
     }
 
     pub fn draftShortlist(self: *Head, target: *Transformer, x: Array, suppress_mask: ?Array) !?mtp_mod.Shortlist {
         return MtpModel.draftShortlist(self, target, x, suppress_mask);
+    }
+
+    /// Batched top-32 shortlists for rows `x` `[N, 1, H]`: reads the coarse head once when available,
+    /// else falls back to `exactShortlistsBatched`.
+    pub fn draftShortlistsBatched(self: *Head, target: *Transformer, x: Array, suppress_mask: ?Array, out: []mtp_mod.Shortlist) !bool {
+        if (self.rerank_coarse != null) {
+            return mtp_mod.rerankShortlistsBatched(self.s, target, &self.rerank_coarse, &self.rerank_logged, x, suppress_mask, out);
+        }
+        return mtp_mod.exactShortlistsBatched(self.s, target, x, suppress_mask, out);
     }
 };
 

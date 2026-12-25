@@ -129,6 +129,7 @@ fn moeWeights(c: *const config.Config, mw: anytype) !moe_block.Moe.Weights {
 /// `.none` with `want_hidden` runs every row, `.none` without it appends history only. `out.hidden` = the last row's
 /// normed output.
 pub fn forward(h: *const Head, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    if (f.tree.table.ctx != null) return error.TreeUnsupported;
     const s = h.m.s;
     var ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids);

@@ -18,7 +18,7 @@ const mtpChainDispatch = @import("chain_build.zig").mtpChainDispatch;
 const mtpChainDispatchBatched = @import("chain_build.zig").mtpChainDispatchBatched;
 const mtpPredraftEnabled = @import("trace.zig").mtpPredraftEnabled;
 const mtpTraceEnabled = @import("trace.zig").mtpTraceEnabled;
-
+const mtp_tree = @import("tree.zig");
 
 /// Cross-round pre-draft (round pipelining): at the round's tail — the
 /// accept decision made, trunk committed/rolled back, EV updated,
@@ -55,6 +55,7 @@ pub fn mtpPreDraftOpenAllows(completion_tokens: u32, max_tokens: u32, pending_is
 pub fn mtpPreDraftOpen(self: *Generator, allocator: std.mem.Allocator, allow_lookup: bool) !?MtpPreDraft {
     if (!mtpPreDraftOpenAllows(self.completion_tokens, self.max_tokens, isEosId(self.next_token_id, self.eos_token_ids))) return null;
     if (!mtpPredraftEnabled() or self.spec_disabled_runtime or self.mtp_planner_pending) return null;
+    if (mtp_tree.eligible(self)) return null;
     std.debug.assert(self.mtp_pre_draft == null);
     const plan = self.mtpRoundPlan();
     // The plan itself can end speculation or park the request on a serial probe.

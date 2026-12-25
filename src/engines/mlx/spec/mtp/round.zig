@@ -45,6 +45,7 @@ const deinit = @import("../../generate/generator.zig").Generator.deinit;
 const groupProbsBlock = @import("../../sampling/spec_sampling.zig").groupProbsBlock;
 const groupProbsRow = @import("../../sampling/spec_sampling.zig").groupProbsRow;
 const isEosId = @import("../../../../sdk/request/stops.zig").isEosId;
+const mtp_tree = @import("tree.zig");
 const mtpChainDispatch = @import("chain_build.zig").mtpChainDispatch;
 const mtpEmaMs = @import("regime.zig").mtpEmaMs;
 const mtpPinnedDepth = @import("regime.zig").mtpPinnedDepth;
@@ -312,6 +313,7 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
     } else blk: {
         const plan_now = self.mtpRoundPlan();
         if (try self.mtpLookupChain(allocator, plan_now, self.next_token_id)) |lc| break :blk lc;
+        if (mtp_tree.eligible(self)) return .{ .done = try mtp_tree.step(self, allocator, round_watch) };
         var c = try self.mtpChainInit(allocator, plan_now, self.next_token_id);
         errdefer c.deinit(allocator);
         if (self.mtp_batch_head) {
@@ -795,6 +797,10 @@ pub fn mtpStopPrefix(drafts: []const u32, accepted: u32, eos: []const u32) struc
 }
 
 // ── tests ──
+
+test {
+    _ = mtp_tree;
+}
 
 test "seeded MTP draft and correction draws replay despite unrelated MLX random draws" {
     const s = mlx.gpuStream();

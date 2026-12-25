@@ -202,6 +202,23 @@ pub fn forwardRows(
     last_row_only: bool,
     trace: ?*DebugTrace,
 ) !Array {
+    return forwardRowsTree(sc, m, h, ids, hidden_in, media, media_offset, ops, caches, .{}, last_row_only, trace);
+}
+
+pub fn forwardRowsTree(
+    sc: *Scope,
+    m: *const @import("plugin.zig").Model,
+    h: *const MtpHead,
+    ids: Array,
+    hidden_in: Array,
+    media: Array,
+    media_offset: u32,
+    ops: *const abi.CacheOps,
+    caches: []const abi.Handle,
+    tree: abi.Tree,
+    last_row_only: bool,
+    trace: ?*DebugTrace,
+) !Array {
     const plugin_mod = @import("plugin.zig");
     const cfg = &m.cfg;
     const ish = mlx.getShape(ids);
@@ -261,7 +278,7 @@ pub fn forwardRows(
     for (caches, 0..) |cache, i| offsets[i] = @intCast(ops.len(cache, 0));
     const spec: config.BlockSpec = .{ .mixer = .dsa, .dsa_sharing = .full };
     const f32_parts = tp.f32Parts(m.rank, x);
-    const attn_part = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets, topk, parts, f32_parts);
+    const attn_part = try dsa.forwardTree(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets, tree, topk, parts, f32_parts);
     const attn_out = try tp.sum(m.rank, sc, attn_part, if (f32_parts) normed_attn else null);
     if (trace) |tr| tr.attn_out = sc.out(attn_out);
 
@@ -329,7 +346,7 @@ fn forwardHook(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
             return Verdict.refuse(.failed, "nemochonk: invalid MTP lane hidden");
         hidden = sc.reshape(hidden, &.{ @intCast(n), 1, dim }) catch |e| return Verdict.named(.failed, @errorName(e));
     }
-    const normed = forwardRows(
+    const normed = forwardRowsTree(
         &sc,
         m,
         h,
@@ -339,7 +356,8 @@ fn forwardHook(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         f.media_offset,
         ops,
         f.caches.slice(),
-        true,
+        f.tree,
+        f.tree.table.ctx == null,
         null,
     ) catch |e| return Verdict.named(.failed, @errorName(e));
 

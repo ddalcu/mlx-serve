@@ -90,7 +90,19 @@ const Outs = struct {
 
 // ── GDP: the Householder recurrence (decay, Khh delta-rule steps, one read-out a token) ──
 
-const Route = enum { hh, hh_seq, dec, dec_seq, blk };
+const Route = enum { hh, hh_seq, dec, dec_seq, dec_tree, blk };
+
+fn fillBinaryTreeTable(a: std.mem.Allocator, t: usize, dst: []f64) !void {
+    const gdn_decode = @import("../../sdk/blocks/gdn/decode.zig");
+    const parents = try a.alloc(i32, t);
+    defer a.free(parents);
+    const tbl = try a.alloc(i32, 6 * t);
+    defer a.free(tbl);
+    parents[0] = -1;
+    for (1..t) |i| parents[i] = @intCast((i - 1) / 2);
+    gdn_decode.treeTable(parents, tbl);
+    for (dst, tbl) |*o, v| o.* = @floatFromInt(v);
+}
 
 /// Shape: rows the heads, n the tokens, k the key width.
 const Recur = struct {
@@ -107,7 +119,7 @@ const Recur = struct {
             metal.Geometry{ .grid = .{ 32, DV, ci(h) }, .tg = .{ 32, 4, 1 } };
         g.out(&.{ 1, ci(t), ci(h), DV }, .float32);
         // The rig holds four dims: the kernels index their outputs flat, so [T, 1, H, Dv, Dk] lands as [T, H, Dv, Dk].
-        if (p.route == .hh_seq or p.route == .dec_seq) g.out(&.{ ci(t), ci(h), DV, DK }, .float32);
+        if (p.route == .hh_seq or p.route == .dec_seq or p.route == .dec_tree) g.out(&.{ ci(t), ci(h), DV, DK }, .float32);
         g.out(&.{ 1, ci(h), DV, DK }, .float32);
         g.int("Dk", DK);
         g.int("Dv", DV);
@@ -148,6 +160,10 @@ const Recur = struct {
         } else {
             unitRows(q, 1 / @sqrt(@as(f64, DK)));
             unitRows(k, 1);
+            if (c.p.route == .dec_tree) {
+                const tbl = try c.add(.int32, &.{6 * t});
+                try fillBinaryTreeTable(c.scratch(), t, tbl);
+            }
         }
         switch (f) {
             .random => {},
@@ -174,7 +190,7 @@ const Recur = struct {
 
     pub fn count(p: Params, s: Shape) usize {
         const plane = s.rows * DV * DK;
-        return s.n * s.rows * DV + (if (p.route == .hh_seq or p.route == .dec_seq) s.n * plane else 0) + plane;
+        return s.n * s.rows * DV + (if (p.route == .hh_seq or p.route == .dec_seq or p.route == .dec_tree) s.n * plane else 0) + plane;
     }
 
     pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
@@ -189,8 +205,11 @@ const Recur = struct {
         defer a.free(qv);
         const terms = try a.alloc(f64, DK);
         defer a.free(terms);
+        const tree = c.p.route == .dec_tree;
+        const hist = try a.alloc(Val, if (tree) t * DK else 0);
+        defer a.free(hist);
         const nrm = normed(c.p);
-        const seq = c.p.route == .hh_seq or c.p.route == .dec_seq;
+        const seq = c.p.route == .hh_seq or c.p.route == .dec_seq or tree;
         const y_len = t * h * DV;
         const plane = h * DV * DK;
         const qs = Val{ .v = 1 / @sqrt(@as(f64, DK)), .e = 2 * U / @sqrt(@as(f64, DK)) };
@@ -198,6 +217,14 @@ const Recur = struct {
             const row = (hh * DV + dv) * DK;
             for (st, c.in(5)[row..][0..DK]) |*o, x| o.* = .exact(x);
             for (0..t) |tt| {
+                if (tree) {
+                    const p: i32 = @intFromFloat(c.in(6)[tt]);
+                    if (p < 0) {
+                        for (st, c.in(5)[row..][0..DK]) |*o, x| o.* = .exact(x);
+                    } else if (@as(usize, @intCast(p)) + 1 != tt) {
+                        @memcpy(st, hist[@as(usize, @intCast(p)) * DK ..][0..DK]);
+                    }
+                }
                 const th = tt * h + hh;
                 for (qv, c.in(0)[th * DK ..][0..DK]) |*o, x| o.* = .exact(x);
                 if (nrm) unit(qv, qs, sum, terms);
@@ -211,6 +238,7 @@ const Recur = struct {
                 }
                 put(out, mag, th * DV + dv, y);
                 if (seq) for (st, 0..) |x, i| put(out, mag, y_len + tt * plane + row + i, x);
+                if (tree) @memcpy(hist[tt * DK ..][0..DK], st);
             }
             const fin = y_len + (if (seq) t * plane else 0);
             for (st, 0..) |x, i| put(out, mag, fin + row + i, x);
@@ -227,9 +255,10 @@ const Recur = struct {
             .hh, .hh_seq => try kernels.gdpHouseholder(sc, x[0], k, v, x[3], x[4], x[5], c.p.route == .hh_seq),
             .dec, .blk => try kernels.gdpHouseholderPrefill(sc, x[0], k, v, x[3], x[4], x[5]),
             .dec_seq => try kernels.gdpHouseholderPrenormSeq(sc, x[0], k, v, x[3], x[4], x[5]),
+            .dec_tree => try kernels.gdpHouseholderPrenormTree(sc, x[0], k, v, x[3], x[4], x[5], x[6]),
         };
         o.add(r.y);
-        if (c.p.route == .hh_seq or c.p.route == .dec_seq) o.add(r.state_seq);
+        if (c.p.route == .hh_seq or c.p.route == .dec_seq or c.p.route == .dec_tree) o.add(r.state_seq);
         o.add(r.state);
     }
 };
@@ -238,7 +267,7 @@ const Recur = struct {
 
 /// Shape: rows the tokens, n the heads, k the key width.
 const Conv = struct {
-    pub const Params = struct {};
+    pub const Params = struct { tree: bool = false };
     /// Projection columns past the conv's (the gate's), which the strided read skips.
     const EXTRA = 64;
 
@@ -246,14 +275,17 @@ const Conv = struct {
         return h * (DK + KHH * DK + KHH * DV);
     }
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         const t = s.rows;
         const h = s.n;
         if (t == 0 or h == 0 or s.k != DK) return null;
         const bt: usize = if (t >= 8) 8 else t;
         const slices = h * (1 + 2 * KHH);
         const tz: usize = if (slices >= 4) 4 else 1;
-        var g = metal.Geometry{ .grid = .{ 32, ci((t + bt - 1) / bt), ci((slices + tz - 1) / tz * tz) }, .tg = .{ 32, 1, ci(tz) } };
+        var g = metal.Geometry{
+            .grid = .{ 32, if (p.tree) 1 else ci((t + bt - 1) / bt), ci((slices + tz - 1) / tz * tz) },
+            .tg = .{ 32, 1, ci(tz) },
+        };
         g.out(&.{ 1, ci(t), ci(h), DK }, .float32);
         // [1, T, H, Khh, D] flat, as the kernel indexes it (the rig holds four dims).
         g.out(&.{ ci(t), ci(h), KHH, DK }, .float32);
@@ -265,11 +297,12 @@ const Conv = struct {
         g.int("Dk", DK);
         g.int("Dv", DV);
         g.int("Khh", KHH);
-        g.int("BT", bt);
+        if (!p.tree) g.int("BT", bt);
         return g;
     }
 
-    /// The conv tail [1, W-1, conv], the projection [1, T, conv + EXTRA], the taps [conv, W, 1] in f32.
+    /// The conv tail [1, W-1, conv], the projection [1, T, conv + EXTRA], the taps [conv, W, 1] in f32
+    /// (plus `tree_table` `[6*T]` i32 when `tree == true`).
     pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
         const t = c.shape.rows;
         const cd = dim(c.shape.n);
@@ -279,6 +312,10 @@ const Conv = struct {
         kit.uniform(rng, prev, -2, 2);
         kit.uniform(rng, src, -2, 2);
         kit.uniform(rng, cw, -0.5, 0.5);
+        if (c.p.tree) {
+            const tbl = try c.add(.int32, &.{6 * t});
+            try fillBinaryTreeTable(c.scratch(), t, tbl);
+        }
         if (f == .nonfinite) kit.plantRows(src, t, cd + EXTRA);
     }
 
@@ -319,7 +356,8 @@ const Conv = struct {
             var v: f64 = 0;
             var m: f64 = 0;
             for (0..W) |r| {
-                const p = row(c, tt + r, ch) * c.in(2)[ch * W + r];
+                const src: usize = if (c.p.tree) @intFromFloat(c.in(3)[t + tt * W + r]) else tt + r;
+                const p = row(c, src, ch) * c.in(2)[ch * W + r];
                 v += p;
                 m += @abs(p);
             }
@@ -343,12 +381,16 @@ const Conv = struct {
             }
         };
         for (0..W - 1) |r| for (0..cd) |ch| {
-            out[n0 + r * cd + ch] = row(c, t + r, ch);
+            const src: usize = if (c.p.tree) @intFromFloat(c.in(3)[t + (t - 1) * W + r + 1]) else t + r;
+            out[n0 + r * cd + ch] = row(c, src, ch);
         };
     }
 
     pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
-        const r = try kernels.gdpConvSiluL2(sc, c.args[0], c.args[1], c.args[2], ci(c.shape.n), DK, DV, KHH);
+        const r = if (c.p.tree)
+            try kernels.gdpConvSiluL2Tree(sc, c.args[0], c.args[1], c.args[2], c.args[3], ci(c.shape.n), DK, DV, KHH)
+        else
+            try kernels.gdpConvSiluL2(sc, c.args[0], c.args[1], c.args[2], ci(c.shape.n), DK, DV, KHH);
         for ([_]mlx.mlx_array{ r.q_hat, r.k_hat, r.v_act, r.new_conv }) |x| o.add(x);
     }
 };
@@ -1021,7 +1063,7 @@ const Sparse = struct {
     }
 
     pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
-        o.add(try kernels.dsaSparseMqaPrefill(sc, c.args[0], c.args[1], c.args[2], c.args[3], @intFromFloat(c.in(4)[0]), @floatCast(c.in(5)[0])));
+        o.add(try kernels.dsaSparseMqaPrefill(sc, c.args[0], c.args[1], c.args[2], c.args[3], @intFromFloat(c.in(4)[0]), @floatCast(c.in(5)[0]), null));
     }
 };
 
@@ -1624,14 +1666,17 @@ fn launch(comptime name: [:0]const u8, comptime ins: []const [*:0]const u8, comp
 const recur_ins = [_][*:0]const u8{ "q", "k", "v", "g_decay", "beta", "state_in", "T" };
 const recur_seq_ins = [_][*:0]const u8{ "q", "k", "v", "g_decay", "beta", "state_in", "T", "seq_stride" };
 const prenorm_ins = [_][*:0]const u8{ "q_hat", "k_hat", "v_act", "g_decay", "beta", "state_in" };
+const prenorm_tree_ins = [_][*:0]const u8{ "q_hat", "k_hat", "v_act", "g_decay", "beta", "state_in", "tree_table" };
 
 const hh_l = launch("nemochonk_gdp_hh", &recur_ins, &.{ "y", "state_out" }, kernels.gdpHouseholderSource(false), "", true, 0, 1024);
 const hh_seq_l = launch("nemochonk_gdp_hh_seq", &recur_seq_ins, &.{ "y", "state_seq", "state_out" }, kernels.gdpHouseholderSource(true), "", true, 0, 1024);
 const dec_l = launch("nemochonk_gdp_hh_prenorm_dec", &prenorm_ins, &.{ "y", "state_out" }, kernels.GDP_HH_PRENORM_DECODE_SOURCE, "", false, 0, 1024);
 const dec_seq_l = launch("nemochonk_gdp_hh_prenorm_seq", &prenorm_ins, &.{ "y", "state_seq", "state_out" }, kernels.GDP_HH_PRENORM_SEQ_SOURCE, "", false, 0, 1024);
+const dec_tree_l = launch("nemochonk_gdp_hh_prenorm_tree", &prenorm_tree_ins, &.{ "y", "state_seq", "state_out" }, kernels.GDP_HH_PRENORM_TREE_SOURCE, "", false, 0, 1024);
 // k_s, q_s, v_s, g_s and b_s in f32 at TB 8, Khh 3, Dk 128, DB 32.
 const blk_l = launch("nemochonk_gdp_hh_prefill_blk", &prenorm_ins, &.{ "y", "state_out" }, kernels.GDP_HH_PREFILL_BLOCKED_SOURCE, "", false, 4 * 8 * (KHH * (DK + 4) + (DK + 4) + KHH * (32 + 4) + 1 + KHH), 448);
 const conv_l = launch("nemochonk_gdp_conv_silu_l2", &.{ "prev_conv", "qkv_src", "conv_w" }, &.{ "q_hat", "k_hat", "v_act", "new_conv" }, kernels.GDP_CONV_SILU_L2_SOURCE, "", false, 0, 1024);
+const conv_tree_l = launch("nemochonk_gdp_conv_silu_l2_tree", &.{ "prev_conv", "qkv_src", "conv_w", "tree_table" }, &.{ "q_hat", "k_hat", "v_act", "new_conv" }, kernels.GDP_CONV_SILU_L2_TREE_SOURCE, "", false, 0, 1024);
 const norm_l = launch("nemochonk_rms_norm_gated_post_strided", &.{ "o_f32", "gate_src", "weight", "gate_col_offset", "eps" }, &.{"out"}, kernels.RMS_NORM_GATED_POST_SOURCE, "", false, 0, 1024);
 const read_l = launch("nemochonk_wide_read_rms", &.{ "r_streams", "w_r", "norm_w", "eps" }, &.{"out"}, kernels.WIDE_READ_RMS_SOURCE, "", true, 4 * 32, 1024);
 const write_l = launch("nemochonk_wide_write", &.{ "r_streams", "u", "ret", "w_w" }, &.{"out"}, kernels.WIDE_WRITE_SOURCE, "", true, 0, 1024);
@@ -1710,6 +1755,7 @@ pub fn register(set: *kc.Set) !void {
     try kit.add(set, Recur, &hh_seq_l, .{ .route = .hh_seq }, recurSpec("nemochonk gdp_hh_seq (verify, per-token states)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK } }, .{ .{}, .{}, .{} }));
     try kit.add(set, Recur, &dec_l, .{ .route = .dec }, recurSpec("nemochonk gdp_hh_prenorm_dec (T < 16)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 15, .k = DK } }, .{ .{}, .{}, .{} }));
     try kit.add(set, Recur, &dec_seq_l, .{ .route = .dec_seq }, recurSpec("nemochonk gdp_hh_prenorm_seq (verify, per-token states)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK }, .{ .rows = H, .n = 16, .k = DK } }, .{ .{}, .{}, .{} }));
+    try kit.add(set, Recur, &dec_tree_l, .{ .route = .dec_tree }, recurSpec("nemochonk gdp_hh_prenorm_tree (tree verify, per-node states)", &.{ .{ .rows = H, .n = 4, .k = DK }, .{ .rows = H, .n = 10, .k = DK } }, .{ .{}, .{}, .{} }));
     try kit.add(set, Recur, &blk_l, .{ .route = .blk }, recurSpec("nemochonk gdp_hh_prefill_blk (T >= 16)", &.{ .{ .rows = H, .n = 16, .k = DK }, .{ .rows = 2, .n = 64, .k = DK } }, .{ .{}, .{ .size = 24, .min = 16 }, .{} }));
     try kit.add(set, Conv, &conv_l, .{}, .{
         .name = "nemochonk gdp_conv_silu_l2",
@@ -1719,6 +1765,15 @@ pub fn register(set: *kc.Set) !void {
         .outs = &Conv.outs,
         .tiles = .{ .{ .size = 8 }, .{}, .{} },
         .served = &.{ .{ .rows = 1, .n = H, .k = DK }, .{ .rows = 64, .n = H, .k = DK } },
+        .sums = .{ .exact = false },
+    });
+    try kit.add(set, Conv, &conv_tree_l, .{ .tree = true }, .{
+        .name = "nemochonk gdp_conv_silu_l2_tree",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .outs = &Conv.outs,
+        .served = &.{ .{ .rows = 4, .n = H, .k = DK }, .{ .rows = 10, .n = H, .k = DK } },
         .sums = .{ .exact = false },
     });
     // fp16 sums of the stress rows' squares overflow; a bf16 sum of positive squares stays within a few of its own
@@ -1843,8 +1898,10 @@ test "kernel contract nemochonk: each declared launch is the shipped wrapper's, 
     try expectWrapper(Recur, &hh_seq_l, .{ .route = .hh_seq }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &dec_l, .{ .route = .dec }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &dec_seq_l, .{ .route = .dec_seq }, .{ .rows = H, .n = 4, .k = DK });
+    try expectWrapper(Recur, &dec_tree_l, .{ .route = .dec_tree }, .{ .rows = H, .n = 6, .k = DK });
     try expectWrapper(Recur, &blk_l, .{ .route = .blk }, .{ .rows = 2, .n = 20, .k = DK });
     try expectWrapper(Conv, &conv_l, .{}, .{ .rows = 9, .n = H, .k = DK });
+    try expectWrapper(Conv, &conv_tree_l, .{ .tree = true }, .{ .rows = 6, .n = H, .k = DK });
     try expectWrapper(NormGate, &norm_l, .{}, .{ .rows = 3, .n = H, .k = DV });
     try expectWrapper(WideRead, &read_l, .{ .rt = .bfloat16 }, .{ .rows = 2, .n = HID, .k = S });
     try expectWrapper(WideWrite, &write_l, .{ .rt = .float32 }, .{ .rows = 2, .n = HID, .k = S });

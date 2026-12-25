@@ -38,6 +38,35 @@ fn topPicks(sc: *Scope, scores: Array, k: c_int) !Array {
     return sc.slice(try sc.argpartition(try sc.neg(scores), k - 1, -1), 1, 0, k);
 }
 
+/// Build `[t, offset + t]` boolean ancestor mask for a draft tree (`true` = visible).
+fn buildTreeMask(sc: *Scope, tree: abi.Tree, offset: c_int, t: c_int) !Array {
+    const d_cnt: c_int = tree.max_depth + 1;
+    const depth: Array = .{ .ctx = tree.depth.ctx };
+    const path: Array = .{ .ctx = tree.path.ctx };
+    var d_raw = mlx.mlx_array_new();
+    const d_idx = try sc.reshape(try sc.res(mlx.mlx_arange(&d_raw, 0.0, @floatFromInt(d_cnt), 1.0, .int32, sc.s), &d_raw), &.{ 1, d_cnt, 1 });
+    const depth_3d = try sc.reshape(depth, &.{ t, 1, 1 });
+    var v_raw = mlx.mlx_array_new();
+    const valid = try sc.res(mlx.mlx_less_equal(&v_raw, d_idx, depth_3d, sc.s), &v_raw);
+
+    var c_raw = mlx.mlx_array_new();
+    const col = try sc.reshape(try sc.res(mlx.mlx_arange(&c_raw, 0.0, @floatFromInt(t), 1.0, .int32, sc.s), &c_raw), &.{ 1, 1, t });
+    const path_3d = try sc.reshape(path, &.{ t, d_cnt, 1 });
+    var eq_raw = mlx.mlx_array_new();
+    const eq = try sc.res(mlx.mlx_equal(&eq_raw, col, path_3d, sc.s), &eq_raw);
+
+    var and_raw = mlx.mlx_array_new();
+    const both = try sc.res(mlx.mlx_logical_and(&and_raw, valid, eq, sc.s), &and_raw);
+    var sum_raw = mlx.mlx_array_new();
+    const cnt = try sc.res(mlx.mlx_sum_axis(&sum_raw, try sc.astype(both, .int32), 1, false, sc.s), &sum_raw);
+    var gt_raw = mlx.mlx_array_new();
+    const anc = try sc.res(mlx.mlx_greater(&gt_raw, cnt, try sc.keep(mlx.mlx_array_new_int(0)), sc.s), &gt_raw);
+    if (offset == 0) return anc;
+    var ones_raw = mlx.mlx_array_new();
+    const prefix = try sc.res(mlx.mlx_ones(&ones_raw, &.{ t, offset }, 2, .bool_, sc.s), &ones_raw);
+    return sc.concat(&.{ prefix, anc }, 1);
+}
+
 /// Compute Lightning Indexer top-`k_top` causal token indices `[T, k_top]` (uint32) in FP32.
 /// Tiles query rows in blocks of `INDEXER_Q_TILE` so score buffers stay bounded (`<= 32 MB` at 16K ctx).
 fn selectIndexerTopk(
@@ -50,6 +79,7 @@ fn selectIndexerTopk(
     k_col_offset: c_int,
     offset: c_int,
     t: c_int,
+    tree_ok: ?Array,
 ) !Array {
     const h_idx: c_int = @intCast(cfg.dsa_index_heads);
     const d_idx: c_int = @intCast(cfg.dsa_index_head_dim);
@@ -66,9 +96,15 @@ fn selectIndexerTopk(
     const w_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.dsa_index_head_dim * cfg.dsa_index_heads)));
 
     if (t <= INDEXER_Q_TILE) {
-        const scores = try kernels.dsaIndexerScores(sc, q_3d, view_k, k_col_offset, wp, w_scale, offset);
+        const t_all = mlx.getShape(view_k)[2];
+        var scores = try kernels.dsaIndexerScores(sc, q_3d, view_k, k_col_offset, wp, w_scale, if (tree_ok != null) t_all - 1 else offset);
+        if (tree_ok) |tm| {
+            var w_raw = mlx.mlx_array_new();
+            scores = try sc.res(mlx.mlx_where(&w_raw, tm, scores, try sc.scalar(-std.math.inf(f32)), sc.s), &w_raw);
+        }
         return topPicks(sc, scores, k_top);
     }
+    if (tree_ok != null) return error.TreeExceedsIndexerTile;
 
     const n_tiles: usize = @intCast(@divTrunc(t + INDEXER_Q_TILE - 1, INDEXER_Q_TILE));
     const parts = try sc.a.alloc(Array, n_tiles);
@@ -111,6 +147,24 @@ pub fn forward(
     caches: []const abi.Handle,
     layer: u32,
     positions: []const u32,
+    topk: []?Array,
+    parts: []Array,
+    f32_parts: bool,
+) !Array {
+    return forwardTree(sc, cfg, spec, w, input, ops, caches, layer, positions, .{}, topk, parts, f32_parts);
+}
+
+pub fn forwardTree(
+    sc: *Scope,
+    cfg: *const config.Config,
+    spec: config.BlockSpec,
+    w: *const weights.DsaWeights,
+    input: Array,
+    ops: *const abi.CacheOps,
+    caches: []const abi.Handle,
+    layer: u32,
+    positions: []const u32,
+    tree: abi.Tree,
     topk: []?Array,
     parts: []Array,
     f32_parts: bool,
@@ -172,8 +226,9 @@ pub fn forward(
     } else k;
 
     const proj: Projections = .{ .x = input, .q = q_raw, .k = k_to_cache, .v = v, .wp = wp_pre };
+    const slot_tree: abi.Tree = if (caches.len == 1) tree else .{};
     for (caches, positions, 0..) |cache, pos, i| {
-        parts[i] = try attend(sc, cfg, spec, w, proj, caches.len, i, ops, cache, layer, pos, &topk[i]);
+        parts[i] = try attend(sc, cfg, spec, w, proj, caches.len, i, ops, cache, layer, pos, slot_tree, &topk[i]);
     }
     return w.wo.partial(sc, if (caches.len == 1) parts[0] else try sc.concat(parts, 0), f32_parts);
 }
@@ -190,6 +245,7 @@ fn attend(
     cache: abi.Handle,
     layer: u32,
     offset: u32,
+    tree: abi.Tree,
     shared_topk: *?Array,
 ) !Array {
     const q_raw = try slotSlice(sc, proj.q, slots, slot_i);
@@ -212,6 +268,8 @@ fn attend(
     const view_v: Array = .{ .ctx = view.v.ctx };
     const t_all: c_int = mlx.getShape(view_k)[2];
 
+    const tree_ok: ?Array = if (tree.table.ctx != null) try buildTreeMask(sc, tree, @intCast(offset), t) else null;
+
     // 3. Attention: dense causal SDPA when `T_all <= topk` or `sharing == .off`; sparse top-k MQA otherwise.
     const use_sparse = spec.dsa_sharing != .off and t_all > @as(c_int, @intCast(cfg.dsa_topk));
     if (spec.dsa_sharing == .full) {
@@ -220,7 +278,7 @@ fn attend(
         if (use_sparse) {
             const x_slot = try slotSlice(sc, proj.x, slots, slot_i);
             const wp_slot = if (proj.wp) |all| try slotSlice(sc, all, slots, slot_i) else null;
-            const idx = try selectIndexerTopk(sc, cfg, &w.indexer.?, x_slot, wp_slot, view_k, hd, @intCast(offset), t);
+            const idx = try selectIndexerTopk(sc, cfg, &w.indexer.?, x_slot, wp_slot, view_k, hd, @intCast(offset), t, tree_ok);
             shared_topk.* = sc.out(idx);
         }
     }
@@ -229,13 +287,18 @@ fn attend(
         if (h_kv != 1) return error.SparseMultiKvHeadUnsupported;
         const sel = shared_topk.* orelse return error.MissingSharedIndexerTopk;
         const q_bthd = try sc.reshape(q_raw, &.{ 1, t, h_q, hd });
-        const out_bthd = try kernels.dsaSparseMqaPrefill(sc, q_bthd, view_k, view_v, sel, @intCast(offset), sm_scale);
+        const out_bthd = try kernels.dsaSparseMqaPrefill(sc, q_bthd, view_k, view_v, sel, @intCast(offset), sm_scale, tree_ok);
         return sc.reshape(out_bthd, &.{ 1, t, h_q * hd });
     }
 
     const q = try sc.transpose(try sc.reshape(q_raw, &.{ 1, t, h_q, hd }), &.{ 0, 2, 1, 3 });
     const k_all = if (spec.dsa_sharing == .full) try sc.slice(view_k, 3, 0, hd) else view_k;
     const attn = if (!use_sparse) blk: {
+        if (tree_ok) |tm| {
+            const mask_4d = try sc.reshape(tm, &.{ 1, 1, t, t_all });
+            var a_raw = mlx.mlx_array_new();
+            break :blk try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&a_raw, q, k_all, view_v, sm_scale, "array", mask_4d, none, false, sc.s), &a_raw);
+        }
         const k_stride_aligned = spec.dsa_sharing != .full or @rem(hd + d_idx, 8) == 0;
         if (t > 1 and t_all == @as(c_int, @intCast(offset)) + t and k_stride_aligned) {
             if (try fusedSdpa256Prefill(sc.s, q, k_all, view_v, sm_scale, 0)) |fa| {

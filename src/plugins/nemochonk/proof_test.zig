@@ -634,7 +634,7 @@ test "nemochonk prefill kernels: dsaSparseMqaPrefill and tiled dsaIndexerScores 
     const part = try sc.res(mlx.mlx_argpartition_axis(&pr, try sc.neg(idx_scores), K_top - 1, -1, s), &pr);
     const sel = try sc.slice(part, 1, 0, K_top); // [T, 2048]
 
-    const fast_attn = try kernels.dsaSparseMqaPrefill(&sc, q_bf, kf_bf, v_bf, sel, offset, sm_scale);
+    const fast_attn = try kernels.dsaSparseMqaPrefill(&sc, q_bf, kf_bf, v_bf, sel, offset, sm_scale, null);
 
     // Exact FP32 gathered reference.
     const sel_flat = try sc.reshape(sel, &.{T * K_top});
@@ -3421,5 +3421,150 @@ test "nemochonk capture_layers: returns post-block wide-residual readouts across
     for (cap_none) |c| {
         try testing.expect(c.ctx != null);
         _ = mlx.mlx_array_free(.{ .ctx = c.ctx });
+    }
+}
+
+fn buildAbiTree(parents: []const i32, depth: []const i32, max_depth: i32, table_buf: []i32, path_buf: []i32) abi.Tree {
+    const gdn_decode = @import("../../sdk/blocks/gdn/decode.zig");
+    const w = parents.len;
+    const maxd: usize = @intCast(max_depth + 1);
+    @memset(path_buf[0 .. w * maxd], 0);
+    for (0..w) |r| {
+        var cur: i32 = @intCast(r);
+        var d = depth[r];
+        while (cur >= 0) : (d -= 1) {
+            path_buf[r * maxd + @as(usize, @intCast(d))] = cur;
+            cur = parents[@intCast(cur)];
+        }
+    }
+    gdn_decode.treeTable(parents, table_buf[0 .. 6 * w]);
+    const wc: c_int = @intCast(w);
+    return .{
+        .table = .{ .ctx = mlx.mlx_array_new_data(table_buf.ptr, &[_]c_int{6 * wc}, 1, .int32).ctx },
+        .depth = .{ .ctx = mlx.mlx_array_new_data(depth.ptr, &[_]c_int{wc}, 1, .int32).ctx },
+        .path = .{ .ctx = mlx.mlx_array_new_data(path_buf.ptr, &[_]c_int{ wc, @intCast(maxd) }, 2, .int32).ctx },
+        .max_depth = max_depth,
+    };
+}
+
+fn freeAbiTree(t: abi.Tree) void {
+    if (t.table.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = t.table.ctx });
+    if (t.depth.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = t.depth.ctx });
+    if (t.path.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = t.path.ctx });
+}
+
+test "nemochonk tree verify: dense and sparse DSA + GDP match independent serial chains" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ops = &test_cache.ops;
+
+    inline for (.{ plugin_mod.FixtureFormat.dense, plugin_mod.FixtureFormat.bf16_mxfp4 }) |fmt| {
+        const fx = try plugin_mod.fixtureWith(a, 1, fmt);
+        var pack = try conformance.Loaded.open(testing.io, a, "nemochonk", &plugin_mod.table, fx);
+        defer pack.close();
+        const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+        try testing.expect(pack.parsed.caps.spec_tree);
+        const V: usize = @intCast(m.cfg.vocab_size);
+
+        // Case 1: dense DSA (offset=1, 3-node tree => T_all=4 <= topk=4)
+        // Case 2: sparse DSA (offset=6, 8-node tree => T_all=14 > topk=4)
+        const Case = struct { prefix: []const u32, toks: []const u32, parents: []const i32, depth: []const i32, max_d: i32 };
+        const cases = [_]Case{
+            .{
+                .prefix = &.{3},
+                .toks = &.{ 9, 14, 21 },
+                .parents = &.{ -1, 0, 0 },
+                .depth = &.{ 0, 1, 1 },
+                .max_d = 1,
+            },
+            .{
+                .prefix = &.{ 3, 17, 5, 42, 11, 8 },
+                .toks = &.{ 9, 14, 21, 33, 45, 7, 19, 28 },
+                .parents = &.{ -1, 0, 0, 0, 1, 1, 2, 3 },
+                .depth = &.{ 0, 1, 1, 1, 2, 2, 2, 2 },
+                .max_d = 2,
+            },
+        };
+        for (cases) |tc| {
+            var table_buf: [6 * 8]i32 = undefined;
+            var path_buf: [8 * 4]i32 = undefined;
+            const tree = buildAbiTree(tc.parents, tc.depth, tc.max_d, &table_buf, &path_buf);
+            defer freeAbiTree(tree);
+
+            var c_tree = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+            defer c_tree.deinit();
+            var op: abi.ForwardOut = .{};
+            try testing.expect(plugin_mod.table.forward(pack.model, &.{
+                .mode = .prefill,
+                .logits = .none,
+                .rows = @intCast(tc.prefix.len),
+                .tokens = .of(tc.prefix),
+                .slots = .of(&.{1}),
+                .positions = .of(&.{0}),
+                .caches = .of(&.{c_tree.handle()}),
+                .cache_ops = ops,
+            }, &op).isOk());
+
+            var ot: abi.ForwardOut = .{};
+            try testing.expect(plugin_mod.table.forward(pack.model, &.{
+                .mode = .verify,
+                .logits = .all_rows,
+                .rows = @intCast(tc.toks.len),
+                .tokens = .of(tc.toks),
+                .slots = .of(&.{1}),
+                .positions = .of(&.{@intCast(tc.prefix.len)}),
+                .caches = .of(&.{c_tree.handle()}),
+                .cache_ops = ops,
+                .tree = tree,
+            }, &ot).isOk());
+            const got_all = try conformance.consumeF32(a, ot.logits);
+
+            // Compare EVERY node row against an independent serial chain along its exact ancestor path.
+            const maxd: usize = @intCast(tc.max_d + 1);
+            for (0..tc.toks.len) |r| {
+                var c_ref = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+                defer c_ref.deinit();
+                var rp: abi.ForwardOut = .{};
+                try testing.expect(plugin_mod.table.forward(pack.model, &.{
+                    .mode = .prefill,
+                    .logits = .none,
+                    .rows = @intCast(tc.prefix.len),
+                    .tokens = .of(tc.prefix),
+                    .slots = .of(&.{2}),
+                    .positions = .of(&.{0}),
+                    .caches = .of(&.{c_ref.handle()}),
+                    .cache_ops = ops,
+                }, &rp).isOk());
+
+                const d_len: usize = @intCast(tc.depth[r] + 1);
+                var ref_logits: []f32 = &.{};
+                for (0..d_len) |di| {
+                    const node: usize = @intCast(path_buf[r * maxd + di]);
+                    var ro: abi.ForwardOut = .{};
+                    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+                        .mode = .decode,
+                        .logits = if (di + 1 == d_len) .last_row else .none,
+                        .rows = 1,
+                        .tokens = .of(&.{tc.toks[node]}),
+                        .slots = .of(&.{2}),
+                        .positions = .of(&.{@intCast(tc.prefix.len + di)}),
+                        .caches = .of(&.{c_ref.handle()}),
+                        .cache_ops = ops,
+                    }, &ro).isOk());
+                    if (di + 1 == d_len) ref_logits = try conformance.consumeF32(a, ro.logits);
+                }
+                const got_row = got_all[r * V .. (r + 1) * V];
+                const tol: f32 = if (fmt == .bf16_mxfp4) 5e-2 else 2e-4;
+                var got_am: usize = 0;
+                var ref_am: usize = 0;
+                for (got_row, ref_logits, 0..) |gv, rv, j| {
+                    try testing.expectApproxEqAbs(rv, gv, tol);
+                    if (gv > got_row[got_am]) got_am = j;
+                    if (rv > ref_logits[ref_am]) ref_am = j;
+                }
+                try testing.expectEqual(ref_am, got_am);
+            }
+        }
     }
 }

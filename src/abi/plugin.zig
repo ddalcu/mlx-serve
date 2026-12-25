@@ -195,7 +195,10 @@ pub const Caps = packed struct(u64) {
     /// Every drafter this load can use runs on every rank of a tensor group: a rank loads its own part of it and takes
     /// rank zero's draft steps in order. The host binds no sidecar drafter there.
     tensor_drafts: bool = false,
-    _: u19 = 0,
+    /// The plugin's MTP head (`SpecHooks.head`) implements `Forward.tree` (`abi.Tree`), returning `[1, rows, H]`
+    /// post-norm hidden states under tree ancestor attention rather than slicing the last causal row.
+    head_spec_tree: bool = false,
+    _: u18 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1704,9 +1707,15 @@ test "abi plugin: an older plugin's caps word ends at experts_stream_prefetch, a
 }
 
 test "abi plugin: an older plugin's caps word ends at tensor_follows_verify, and reads tensor_drafts unset" {
-    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "head_spec_tree"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_drafts")) - 1);
     try testing.expect(older.tensor_follows_verify and !older.tensor_drafts);
+}
+
+test "abi plugin: an older plugin's caps word ends at tensor_drafts, and reads head_spec_tree unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "head_spec_tree") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "head_spec_tree")) - 1);
+    try testing.expect(older.tensor_drafts and !older.head_spec_tree);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

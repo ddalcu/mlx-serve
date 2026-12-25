@@ -234,6 +234,24 @@ pub fn forwardRows(
     layer_capture: LayerCapture,
     trace: ?*DebugTrace,
 ) !Array {
+    return forwardRowsTree(sc, m, ids, ops, caches, positions, eval_every, media, media_offset, capture_verify, .{}, layer_capture, trace);
+}
+
+pub fn forwardRowsTree(
+    sc: *Scope,
+    m: *const Model,
+    ids: Array,
+    ops: *const abi.CacheOps,
+    caches: []const abi.Handle,
+    positions: []const u32,
+    eval_every: u32,
+    media: Array,
+    media_offset: u32,
+    capture_verify: bool,
+    tree: abi.Tree,
+    layer_capture: LayerCapture,
+    trace: ?*DebugTrace,
+) !Array {
     const cfg = &m.cfg;
     var emb = try embedIds(sc, m, ids); // [B, T, H]
     if (media.ctx != null) {
@@ -273,8 +291,8 @@ pub fn forwardRows(
 
         // 2. Mixer (GDP or DSA Sparse MQA).
         const partial = switch (blk.mixer) {
-            .gdp => |*gw| try gdp.forward(sc, cfg, gw, mixer_in, ops, caches, li, capture_verify, parts, f32_parts),
-            .dsa => |*dw| try dsa.forward(sc, cfg, spec, dw, mixer_in, ops, caches, li, positions, topk, parts, f32_parts),
+            .gdp => |*gw| try gdp.forwardTree(sc, cfg, gw, mixer_in, ops, caches, li, capture_verify, tree, parts, f32_parts),
+            .dsa => |*dw| try dsa.forwardTree(sc, cfg, spec, dw, mixer_in, ops, caches, li, positions, tree, topk, parts, f32_parts),
         };
         const mixer_out = try tp.sum(m.rank, sc, partial, if (f32_parts) mixer_in else null);
         if (trace) |tr| if (bi < tr.mixer_outs.len) {
@@ -396,12 +414,12 @@ fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, 
     defer _ = mlx.mlx_array_free(ids);
     const media: Array = if (slots == 1) .{ .ctx = f.media.ctx } else .{};
     // The engine sends grouped verification as a multi-row batched forward.
-    const capture = f.mode == .verify or (f.mode == .batched_rows and rows > 1);
+    const capture = f.mode == .verify or (f.mode == .batched_rows and rows > 1) or (f.tree.table.ctx != null);
     const lc: LayerCapture = if (f.capture_layers.len > 0)
         .{ .ids = f.capture_layers.slice(), .out = out.captured.?[0..f.capture_layers.len] }
     else
         .{};
-    const hidden = try forwardRows(&sc, m, ids, ops, f.caches.slice(), f.positions.slice(), f.eval_every, media, f.media_offset, capture, lc, null);
+    const hidden = try forwardRowsTree(&sc, m, ids, ops, f.caches.slice(), f.positions.slice(), f.eval_every, media, f.media_offset, capture, f.tree, lc, null);
     if (f.logits != .none) {
         const selected = if (f.logits == .last_row and rows > 1) try sc.slice(hidden, 1, rows - 1, rows) else hidden;
         const logits = try projectLmHead(&sc, m, try sc.reshape(selected, &.{ -1, hidden_dim }));
