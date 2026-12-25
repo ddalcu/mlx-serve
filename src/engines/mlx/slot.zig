@@ -83,6 +83,8 @@ pub const Slot = struct {
     skip_prefix_cache: bool = false,
     /// The module prompt boundary this request committed when its prompt was read (`commit.commitPromptBoundary`).
     module_boundary: ?prefix_cache_mod.ModuleBoundary = null,
+    /// The start of its prompt this request saved for others that share it (`prefill.readSharedStart`).
+    module_start: ?prefix_cache_mod.ModuleBoundary = null,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
     /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written. A `shared` ablation
     /// adds nothing to it (`ablation.cacheVariant`).

@@ -228,6 +228,10 @@ pub const QwenAudio = struct {
 
     /// The tower over log-mel `[mels, frames]`: soft tokens `[n, output_dim]` (f32).
     pub fn encode(self: *QwenAudio, feats: A) !A {
+        return self.encodeImpl(feats, false);
+    }
+
+    fn encodeImpl(self: *QwenAudio, feats: A, comptime eager: bool) !A {
         const cfg = self.cfg;
         const chunk: usize = 2 * cfg.n_window;
         const frames: usize = @intCast(mlx.getShape(feats)[1]);
@@ -239,7 +243,9 @@ pub const QwenAudio = struct {
         defer _ = mlx.mlx_array_free(x);
 
         // Windows of whole chunks attend only within themselves (the reference's block mask).
-        const win = convLen3(@min(frames, chunk)) * (cfg.n_window_infer / chunk);
+        const full = convLen3(@min(frames, chunk)) * (cfg.n_window_infer / chunk);
+        // No other window needs this one padded to a common width.
+        const win = if (eager) full else @min(n_tok, full);
         const n_win = (n_tok + win - 1) / win;
         const d: c_int = @intCast(cfg.d_model);
         var mask: A = .{ .ctx = null };
@@ -265,7 +271,9 @@ pub const QwenAudio = struct {
             const next = try self.layer(l, x, mask);
             _ = mlx.mlx_array_free(x);
             x = next;
-            try mlx.check(mlx.mlx_array_eval(x));
+            // A single window is bounded. Let the projection evaluate the whole
+            // stack once. Keep the layer memory bound for long recordings.
+            if (eager or n_win > 1) try mlx.check(mlx.mlx_array_eval(x));
         }
 
         var sc = Scope.init(self.allocator, self.s);
@@ -386,6 +394,42 @@ fn envPath(name: [*:0]const u8) ?[]const u8 {
     const raw = std.c.getenv(name) orelse return null;
     const p = std.mem.sliceTo(raw, 0);
     return if (p.len == 0) null else p;
+}
+
+test "qwen3-asr: single-window scheduling preserves every audio embedding bit" {
+    const model_dir = envPath("QWEN3_ASR_MODEL") orelse return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var config = try model_mod.parseConfig(testing.io, a, model_dir);
+    defer config.deinit(a);
+    var weights = try model_mod.loadModelWeights(testing.io, a, model_dir, &config, true);
+    defer weights.deinit();
+    const cfg = config.qwen_audio.?;
+    var qa = try QwenAudio.init(a, cfg, &weights);
+    defer qa.deinit();
+
+    var rng = std.Random.DefaultPrng.init(42);
+    // Cover every width from the minimum clip through a full window,
+    // then cross the boundary where the final window needs a mask.
+    const chunk: usize = 2 * cfg.n_window;
+    var previous: usize = 0;
+    for (MIN_SAMPLES / HOP..cfg.n_window_infer + 2) |frames| {
+        const tokens = tokenCount(frames, chunk);
+        if (tokens == previous and frames != cfg.n_window_infer) continue;
+        previous = tokens;
+        const data = try a.alloc(f32, cfg.mel_bins * frames);
+        defer a.free(data);
+        for (data) |*v| v.* = rng.random().float(f32) * 2 - 1;
+        const feats = mlx.mlx_array_new_data(data.ptr, &[_]c_int{ @intCast(cfg.mel_bins), @intCast(frames) }, 2, .float32);
+        defer _ = mlx.mlx_array_free(feats);
+        const baseline = try qa.encodeImpl(feats, true);
+        defer _ = mlx.mlx_array_free(baseline);
+        const actual = try qa.encode(feats);
+        defer _ = mlx.mlx_array_free(actual);
+        try testing.expectEqualSlices(c_int, mlx.getShape(baseline), mlx.getShape(actual));
+        const n = mlx.mlx_array_size(baseline);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(mlx.mlx_array_data_float32(baseline).?[0..n]), std.mem.sliceAsBytes(mlx.mlx_array_data_float32(actual).?[0..n]));
+    }
 }
 
 test "qwen3-asr: features and audio tower match the reference" {

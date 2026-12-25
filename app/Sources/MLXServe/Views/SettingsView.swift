@@ -201,6 +201,13 @@ struct SettingsView: View {
             MessagingSectionContent(bridge: appState.telegramBridge)
         }
 
+        SettingsSection(
+            category: .backup,
+            subtitle: "Credentials, network and sandbox settings, model folders and chats stay on this Mac."
+        ) {
+            SettingsBackupContent()
+        }
+
         // The Mac App Store updates the app itself; a pane offering a
         // DMG self-update would be dead UI there (and an App Review flag).
         // `SettingsCategory.visible(selfUpdate:)` mirrors this so the
@@ -414,6 +421,72 @@ private struct NoSearchResults: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 48)
+    }
+}
+
+private struct SettingsBackupContent: View {
+    @EnvironmentObject var appState: AppState
+    @Environment(\.settingsSearchQuery) private var query
+    @State private var pending: (backup: SettingsBackup, name: String)?
+    @State private var confirming = false
+    @State private var message: String?
+
+    var body: some View {
+        SettingsRow(title: "Export Settings", explainer: "Save inference options, generation defaults and display preferences to a JSON file.") {
+            Button("Export…", action: exportSettings)
+                .font(.app(.body))
+        }
+        SettingsRow(title: "Import Settings", explainer: "Review the file name and confirm before replacing your preferences.") {
+            Button("Import…", action: importSettings)
+                .font(.app(.body))
+        }
+        .confirmationDialog("Import settings?", isPresented: $confirming, titleVisibility: .visible, presenting: pending) { input in
+            Button("Import", role: .destructive) {
+                do {
+                    appState.serverOptions = try input.backup.apply(to: appState.serverOptions)
+                    message = L10n.text("Settings imported.")
+                } catch { message = error.localizedDescription }
+            }
+            .keyboardShortcut(.defaultAction)
+            Button("Cancel", role: .cancel) {}
+        } message: { input in
+            Text(verbatim: input.name + "\n\n" + L10n.text("This replaces inference options, generation defaults and display preferences. Credentials, network access and sandbox permissions stay unchanged."))
+        }
+        if let message {
+            Text(verbatim: message)
+                .font(.app(.explainer))
+                .textSelection(.enabled)
+                .onChange(of: query) { self.message = nil }
+        }
+    }
+
+    private func exportSettings() {
+        message = nil
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.showsHiddenFiles = true
+        panel.nameFieldStringValue = "mlx-serve-settings.json"
+        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
+        do {
+            let data = try SettingsBackup.export(appState.serverOptions, generation: GenerationDefaultsFile.load())
+            try data.write(to: url, options: .atomic)
+            message = L10n.text("Settings exported.")
+        } catch { message = error.localizedDescription }
+    }
+
+    private func importSettings() {
+        message = nil
+        let panel = OpenPanel.make()
+        panel.allowedContentTypes = [.json]
+        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
+        do {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            let data = try file.read(upToCount: 65537) ?? Data()
+            guard data.count <= 65536 else { throw SettingsBackup.Failure.invalid }
+            pending = (try SettingsBackup.read(data), url.lastPathComponent)
+            confirming = true
+        } catch { message = error.localizedDescription }
     }
 }
 
@@ -2517,7 +2590,7 @@ private struct SpecDecodeSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.pldDraftLen)
             ) {
-                Stepper(value: opts.pldDraftLen, in: 1...16) {
+                Stepper(value: opts.pldDraftLen, in: ServerOptions.pldDraftLenRange) {
                     Text("\(appState.serverOptions.pldDraftLen)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2530,7 +2603,7 @@ private struct SpecDecodeSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.pldKeyLen)
             ) {
-                Stepper(value: opts.pldKeyLen, in: 1...8) {
+                Stepper(value: opts.pldKeyLen, in: ServerOptions.pldKeyLenRange) {
                     Text("\(appState.serverOptions.pldKeyLen)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2575,7 +2648,7 @@ private struct SpecDecodeSectionContent: View {
                     } else {
                         Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
                     }
-                    ForEach(1...6, id: \.self) { n in
+                    ForEach(ServerOptions.mtpDepthRange, id: \.self) { n in
                         Text("\(n) token\(n == 1 ? "" : "s")").font(.app(.body)).tag(n)
                     }
                 }
@@ -2792,7 +2865,7 @@ private struct MemorySectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.maxResidentModels)
             ) {
-                Stepper(value: opts.maxResidentModels, in: 1...8) {
+                Stepper(value: opts.maxResidentModels, in: ServerOptions.maxResidentModelsRange) {
                     Text("\(appState.serverOptions.maxResidentModels)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2992,7 +3065,7 @@ private struct NeuralEngineSectionContent: View {
         }
         if let m = meta["aneSlots"] {
             SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.aneSlots)) {
-                Stepper(value: opts.aneSlots, in: 1...4) {
+                Stepper(value: opts.aneSlots, in: ServerOptions.aneSlotsRange) {
                     Text("\(appState.serverOptions.aneSlots)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -3018,7 +3091,7 @@ private struct CommonPerformanceSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.tokenizeCacheEntries)
             ) {
-                Stepper(value: opts.tokenizeCacheEntries, in: 0...32) {
+                Stepper(value: opts.tokenizeCacheEntries, in: ServerOptions.tokenizeCacheEntriesRange) {
                     Text("\(appState.serverOptions.tokenizeCacheEntries)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -3028,7 +3101,7 @@ private struct CommonPerformanceSectionContent: View {
             SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.prefillChunk)) {
                 Picker("", selection: opts.prefillChunk) {
                     Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
-                    ForEach([1024, 2048, 4096, 8192, 16384, 32768], id: \.self) { n in
+                    ForEach(ServerOptions.prefillChunkPresets, id: \.self) { n in
                         Text(verbatim: "\(n)").font(.app(.body)).tag(n)
                     }
                 }
@@ -3081,7 +3154,7 @@ private struct EnginesSectionContent: View {
             }
             if let m = meta["llamaCacheEntries"] {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaCacheEntries)) {
-                    Stepper(value: opts.llamaCacheEntries, in: 1...8) {
+                    Stepper(value: opts.llamaCacheEntries, in: ServerOptions.llamaCacheEntriesRange) {
                         Text("\(appState.serverOptions.llamaCacheEntries)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -3089,7 +3162,7 @@ private struct EnginesSectionContent: View {
             }
             if let m = meta["llamaMtpDrafts"] {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaMtpDrafts)) {
-                    Stepper(value: opts.llamaMtpDrafts, in: 0...8) {
+                    Stepper(value: opts.llamaMtpDrafts, in: ServerOptions.llamaMtpDraftsRange) {
                         Text(appState.serverOptions.llamaMtpDrafts == 0 ? L10n.text("Off") : "\(appState.serverOptions.llamaMtpDrafts)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -3099,7 +3172,7 @@ private struct EnginesSectionContent: View {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaUbatch)) {
                     Picker("", selection: opts.llamaUbatch) {
                         Text(L10n.text("Default (512)")).font(.app(.body)).tag(0)
-                        ForEach([1024, 2048, 4096], id: \.self) { n in
+                        ForEach(ServerOptions.llamaUbatchPresets, id: \.self) { n in
                             Text(verbatim: "\(n)").font(.app(.body)).tag(n)
                         }
                     }
@@ -3356,7 +3429,7 @@ private struct TranscribeSectionContent: View {
         SettingsRow(title: "Transcription model", explainer: "What turns speech into words for dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py).") {
             Picker("", selection: $appState.serverOptions.transcribeEngine) {
                 ForEach(ServerOptions.TranscribeEngine.allCases) { engine in
-                    Text(verbatim: engine.label).font(.app(.body)).tag(engine)
+                    Text(verbatim: L10n.text(engine.label)).font(.app(.body)).tag(engine)
                 }
             }
             .labelsHidden()
@@ -3418,6 +3491,8 @@ private struct VoiceCloneSectionContent: View {
     /// a model you had not chosen.
     private static func engineExplainer(_ e: VoiceEngine) -> String {
         switch e {
+        case .customTTS:
+            return "Use an installed speech model. Only fill in options supported by that model."
         case .system:
             return "The built-in macOS voice. No download and no GPU, but the least natural of the three."
         case .clone:
@@ -3432,12 +3507,23 @@ private struct VoiceCloneSectionContent: View {
     }
 
     var body: some View {
-        SearchableRow(searchText: ["Voice engine", "Kokoro", "LFM3", "Phonon", "cloned"]) {
+        SearchableRow(searchText: ["Voice engine", "Kokoro", "LFM3", "Phonon", "cloned", "Custom TTS"]) {
             engineBody
         }
         // The clip control only makes sense for the backend that can USE it —
         // Kokoro has no cloning and asking it to clone is a named 400, so the
         // control is hidden rather than left dead (the image-preset rule).
+        if appState.serverOptions.voiceEngine == .customTTS {
+            SearchableRow(searchText: ["Custom TTS", "Speaker", "Voice", "Instructions", "Language", "Seed"]) {
+                VStack(alignment: .leading, spacing: 10) {
+                    CustomVoiceFields(config: $appState.serverOptions.customVoice, models: appState.server.allModels)
+                    Button("Preview") { previewer.preview(.customTTS(appState.serverOptions.customVoice)) }
+                        .disabled(appState.serverOptions.customVoice.model.isEmpty || previewer.active != nil)
+                    if let error = previewer.error { Text(L10n.text(error)).foregroundStyle(.orange) }
+                }
+                .onChange(of: appState.serverOptions.customVoice) { _, _ in previewer.stop() }
+            }
+        }
         if appState.serverOptions.voiceEngine == .clone {
             SearchableRow(searchText: ["Voice clone clip", Self.explainer, "Record", "Choose file"]) {
                 clipBody
@@ -3473,7 +3559,7 @@ private struct VoiceCloneSectionContent: View {
                 }
             }
             .labelsHidden()
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
             Text(L10n.text(Self.engineExplainer(appState.serverOptions.voiceEngine)))
                 .font(.app(.caption2)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -4154,4 +4240,75 @@ private func closestPresetIndex(in presets: [Int], to value: Int) -> Int {
         best = i
     }
     return best
+}
+
+struct CustomVoiceFields: View {
+    @Binding var config: CustomVoice
+    let models: [ModelInfo]
+    @State private var speakers: [String] = []
+
+    var body: some View {
+        let choices = VoiceCloneMenuModel.speechModels(models)
+        let selected = choices.first { $0.name == config.model }
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Speech model", selection: Binding(
+                get: { config.model },
+                set: { id in
+                    guard id != config.model else { return }
+                    let voices = choices.first { $0.name == id }?.voices ?? []
+                    config = CustomVoice(model: id, voice: voices.first ?? VoicePack.read(id)?.speakers.first ?? "")
+                }
+            )) {
+                Text("Choose a model").tag("")
+                if selected == nil && !config.model.isEmpty { Text(verbatim: config.model).tag(config.model) }
+                ForEach(choices, id: \.name) { model in Text(verbatim: model.name).tag(model.name) }
+            }
+            if choices.isEmpty || (!config.model.isEmpty && selected == nil) {
+                Text("Speech model unavailable. Check installed models and server status.")
+                    .font(.app(.caption)).foregroundStyle(.secondary)
+            }
+            if !config.model.isEmpty {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    GridRow {
+                        Text("Voice")
+                        if speakers.isEmpty {
+                            TextField("Voice name (optional)", text: $config.voice)
+                        } else {
+                            Picker("Speaker", selection: $config.voice) {
+                                Text("Choose a speaker").tag("")
+                                if !config.voice.isEmpty && !speakers.contains(config.voice) {
+                                    Text(verbatim: config.voice).tag(config.voice)
+                                }
+                                ForEach(speakers, id: \.self) { Text(verbatim: $0).tag($0) }
+                            }.labelsHidden()
+                        }
+                    }
+                    GridRow {
+                        Text("Instructions")
+                        TextField("Speaking style (optional)", text: $config.instructions, axis: .vertical)
+                            .lineLimit(1...4)
+                    }
+                    GridRow {
+                        Text("Language")
+                        TextField("Language (optional)", text: $config.language)
+                    }
+                    GridRow {
+                        Text("Seed")
+                        TextField("Optional", text: Binding(
+                            get: { config.seed.map(String.init) ?? "" },
+                            set: { value in
+                                if value.isEmpty { config.seed = nil }
+                                else if let seed = UInt64(value) { config.seed = seed }
+                            }
+                        ))
+                    }
+                }
+                .font(.app(.body))
+                .textFieldStyle(.roundedBorder)
+            }
+        }
+        .task(id: selected?.name) {
+            speakers = selected.map { $0.voices.isEmpty ? VoicePack.read($0.name)?.speakers ?? [] : $0.voices } ?? []
+        }
+    }
 }

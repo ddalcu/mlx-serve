@@ -39,7 +39,7 @@ enum InterfacePrefKey {
 
 /// The look of the player and the history in the Voice, Music and Sound tabs.
 /// Both run the same player and AI Radio; only the drawing differs.
-enum AudioPlayerStyle: String, CaseIterable, Identifiable {
+enum AudioPlayerStyle: String, CaseIterable, Identifiable, Codable {
     case modern, mlxAmp
     var id: String { rawValue }
     /// What the setting's menu shows. MLX-Amp is a name and stays as written.
@@ -57,7 +57,7 @@ enum AudioPlayerStyle: String, CaseIterable, Identifiable {
 /// How wide a conversation reads: fixed points, so resizing the window spends
 /// the margins rather than reflowing the text; a window narrower than the
 /// setting wraps to the window.
-enum ChatColumnWidth: String, CaseIterable, Identifiable {
+enum ChatColumnWidth: String, CaseIterable, Identifiable, Codable {
     case narrow, medium, wide
     var id: String { rawValue }
     var label: String {
@@ -100,7 +100,7 @@ enum ChatColumnWidth: String, CaseIterable, Identifiable {
     }
 }
 
-enum AppAppearanceMode: String, CaseIterable, Identifiable {
+enum AppAppearanceMode: String, CaseIterable, Identifiable, Codable {
     case system, light, dark
     var id: String { rawValue }
     var label: String {
@@ -191,7 +191,7 @@ struct AppLanguageChoice: Identifiable, Hashable {
     }
 }
 
-enum ChatTextSize: String, CaseIterable, Identifiable {
+enum ChatTextSize: String, CaseIterable, Identifiable, Codable {
     case small, medium, large, xlarge
     var id: String { rawValue }
     var label: String {
@@ -228,7 +228,7 @@ enum ChatTextSize: String, CaseIterable, Identifiable {
 
 /// The rest of the app's text, as `ChatTextSize` is the transcript's: one factor over the
 /// `AppType` ladder, so every step moves together and keeps its rank.
-enum InterfaceTextSize: String, CaseIterable, Identifiable {
+enum InterfaceTextSize: String, CaseIterable, Identifiable, Codable {
     case small, medium, large, xlarge
     var id: String { rawValue }
     var label: String {
@@ -269,7 +269,7 @@ final class InterfaceTextScale {
     }
 }
 
-enum AppAccentColor: String, CaseIterable, Identifiable {
+enum AppAccentColor: String, CaseIterable, Identifiable, Codable {
     case system, blue, purple, pink, red, orange, yellow, green, graphite
     var id: String { rawValue }
     var label: String { self == .system ? "System" : rawValue.capitalized }

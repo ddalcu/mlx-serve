@@ -11,12 +11,13 @@ struct ModelSettingsRequest: Identifiable {
 /// Per-model context / KV quant / MTP (issue #269). Writes the server's
 /// `model-settings.json`, then applies it per `ModelSettingsApply.plan`.
 enum ModelSettingsApply {
-    enum Plan { case saveOnly, reload, restart }
+    enum Plan { case saveOnly, refresh, reload, restart }
 
     /// The startup model restarts the server: a hot unload + load re-bills
     /// it under `--max-resident-mem`, which the launch load never paid.
-    static func plan(serverRunning: Bool, loaded: Bool, isStartupModel: Bool) -> Plan {
-        guard serverRunning, loaded else { return .saveOnly }
+    static func plan(serverRunning: Bool, loaded: Bool, isStartupModel: Bool, glpChanged: Bool = false) -> Plan {
+        guard serverRunning else { return .saveOnly }
+        guard loaded else { return glpChanged ? .refresh : .saveOnly }
         return isStartupModel ? .restart : .reload
     }
 
@@ -117,7 +118,8 @@ struct ModelSettingsSheet: View {
         if !override.changesLoad(from: initialOverride) && socket == initialSocket { return .saveOnly }
         return ModelSettingsApply.plan(serverRunning: server.status == .running,
                                 loaded: live?.loaded ?? false,
-                                isStartupModel: server.currentModelPath == request.path)
+                                isStartupModel: server.currentModelPath == request.path,
+                                glpChanged: override.glpPath != initialOverride.glpPath || override.glpEnabled != initialOverride.glpEnabled)
     }
 
     /// Why the typed alias cannot be saved, if it cannot.
@@ -127,7 +129,7 @@ struct ModelSettingsSheet: View {
         if let other = settingsFile.pathUsingAlias(a, except: request.path) {
             return "\"\(a)\" is already the alias of \((other as NSString).lastPathComponent)."
         }
-        if server.allModels.contains(where: { $0.name == a && $0.name != live?.name }) {
+        if server.allModels.contains(where: { $0.glpID == a || ($0.name == a && $0.name != live?.name) }) {
             return "\"\(a)\" is already the id of another model."
         }
         return nil
@@ -283,7 +285,7 @@ struct ModelSettingsSheet: View {
 
     private var footnote: String {
         switch plan {
-        case .saveOnly: return "Generation defaults apply to the next request. Load settings apply when the model loads."
+        case .saveOnly, .refresh: return "Generation defaults apply to the next request. Load settings apply when the model loads."
         case .reload: return "Applied when the model loads; the resident model is reloaded now."
         case .restart: return "Applied when the model loads; the server is restarted now."
         }
@@ -604,6 +606,8 @@ struct ModelSettingsSheet: View {
         switch plan {
         case .saveOnly:
             break
+        case .refresh:
+            await server.refreshModels()
         case .restart:
             server.stop()
             server.start(modelPath: appState.selectedModelPath, options: appState.serverOptions)

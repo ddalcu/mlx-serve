@@ -35,7 +35,7 @@ enum SettingsReset {
         // each of its rows (appearance/accent/text size/compact/shortcut)
         // carries its own control default or Reset (the shortcut row's).
         // Providers live in providers.json, edited row by row in their own pane.
-        case .updates, .about, .interface, .providers:
+        case .updates, .about, .interface, .providers, .backup:
             return []
 
         // The model folder rows inside Server live in `ModelRoots` (UserDefaults), not in
@@ -154,6 +154,7 @@ enum SettingsReset {
                 f("voiceClonePath") { $0.voiceClonePath = $1.voiceClonePath },
                 f("voiceCloneEnabled") { $0.voiceCloneEnabled = $1.voiceCloneEnabled },
                 f("voiceCloneLabel") { $0.voiceCloneLabel = $1.voiceCloneLabel },
+                f("customVoice") { $0.customVoice = $1.customVoice },
                 f("voiceEngine") { $0.voiceEngine = $1.voiceEngine },
                 f("kokoroVoice") { $0.kokoroVoice = $1.kokoroVoice },
                 f("lfm3Voice") { $0.lfm3Voice = $1.lfm3Voice },

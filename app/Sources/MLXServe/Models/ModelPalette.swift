@@ -43,7 +43,7 @@ enum ModelPalette {
 
     // MARK: - Rows
 
-    static func rows(local: [LocalModel], lan: [ModelInfo]) -> [ModelPaletteRow] {
+    static func rows(local: [LocalModel], lan: [ModelInfo], served: [ModelInfo] = []) -> [ModelPaletteRow] {
         let pickable = local.filter(\.isChatPickable)
         // The pill's own duplicate rule: two rows reading identically make the
         // list a coin flip, so a shared label earns its engine in the detail.
@@ -52,8 +52,12 @@ enum ModelPalette {
 
         for source in LocalModelSource.allCases {
             for model in pickable where model.source == source {
-                out.append(row(for: model, section: source.sectionTitle,
-                               needsEngine: dupNames.contains(model.displayLabel)))
+                let needsEngine = dupNames.contains(model.displayLabel)
+                out.append(row(for: model, section: source.sectionTitle, needsEngine: needsEngine))
+                if let variant = model.glpVariant(in: served) {
+                    out.append(row(for: model, section: source.sectionTitle,
+                                   needsEngine: needsEngine, variant: variant))
+                }
             }
         }
         for peer in lan where peer.lanAdvertises("chat") {
@@ -63,7 +67,7 @@ enum ModelPalette {
     }
 
     private static func row(for model: LocalModel, section: String,
-                            needsEngine: Bool) -> ModelPaletteRow {
+                            needsEngine: Bool, variant: GLPVariant? = nil) -> ModelPaletteRow {
         var detail: [String] = []
         // A GGUF repo is a shelf: the quant IS which model this row loads, so
         // it comes first.
@@ -75,9 +79,9 @@ enum ModelPalette {
         detail.append(model.sizeFormatted)
         if needsEngine { detail.append(model.engine.shortLabel) }
 
-        let title = ModelDisplayName.pretty(model.name)
+        let title = ModelDisplayName.pretty(model.name) + (variant == nil ? "" : "+glp")
         return ModelPaletteRow(
-            tag: ChatModelSelection.tag(localPath: model.path, lanChatModelId: nil),
+            tag: variant?.tag ?? model.path,
             title: title,
             author: ModelDisplayName.author(model.name),
             detail: detail.joined(separator: " · "),

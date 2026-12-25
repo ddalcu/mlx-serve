@@ -21,7 +21,9 @@ Live: `tests/test_lfm3.sh`.
   `served_test.zig`: the pack through `model.parseConfig` and the driver, and the codec (env-gated).
 
 ## Facts the table declares
-- Serial decode (the gated conv serves no batched rows), prefix cache, `exact_resumed`, `dflash_capture`. One
+- Affine speech packs can batch frame forwards. The gated conv shares its projections, with a separate
+  window per slot. One-row projections broadcast weights and attention reads each slot's actual length
+  to preserve solo rounding. Prefix cache, `exact_resumed`, `dflash_capture`. One
   recurrent entry per layer (bf16). Tool dialect `qwen_xml`, `<think>` tags, thinking ON by default only without a
   speech encoder (the text and VL cards).
 - Weight prefix `language_model.model` (mlx-vlm's layout); the load also probes `model.language_model`, `model`.
