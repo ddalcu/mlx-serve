@@ -84,13 +84,13 @@ pub const KV_ATTN_AUTO_CROSSOVER_TOKENS: usize = 8192;
 
 /// Pure resolution core (unit-tested): explicit per-request choice >
 /// server mode; `auto` = fused iff the request's EFFECTIVE cache scheme is
-/// .affine and the prompt clears `crossover`.
+/// quantized and the prompt clears `crossover`.
 pub fn resolveKvAttnFusedPureAt(mode: KvAttnMode, explicit: ?bool, prompt_len: usize, scheme: kv_quant_mod.Scheme, crossover: usize) bool {
     if (explicit) |e| return e;
     return switch (mode) {
         .dense => false,
         .fused => true,
-        .auto => scheme == .affine and prompt_len >= crossover,
+        .auto => scheme != .off and prompt_len >= crossover,
     };
 }
 
@@ -556,4 +556,11 @@ test "requestSpecModes: arms standby MTP alongside DFlash iff solo and enable_mt
     // Gemma drafter (non-DFlash) does not arm standby MTP.
     const gemma = requestSpecModes(false, true, true, true, false, true, false, 0, false);
     try std.testing.expect(!gemma.use_mtp_standby);
+}
+
+test "resolveKvAttnFusedPure: auto engages for sym_i8 as well as affine past crossover" {
+    try testing.expect(!resolveKvAttnFusedPure(.auto, null, KV_ATTN_AUTO_CROSSOVER_TOKENS, .off));
+    try testing.expect(resolveKvAttnFusedPure(.auto, null, KV_ATTN_AUTO_CROSSOVER_TOKENS, .affine));
+    try testing.expect(resolveKvAttnFusedPure(.auto, null, KV_ATTN_AUTO_CROSSOVER_TOKENS, .sym_i8));
+    try testing.expect(!resolveKvAttnFusedPure(.auto, null, KV_ATTN_AUTO_CROSSOVER_TOKENS - 1, .sym_i8));
 }

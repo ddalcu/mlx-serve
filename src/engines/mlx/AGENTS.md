@@ -65,6 +65,9 @@ Memory bills + admission:
 - **A hot cache a revise cut by over a quarter unloads ONE idle media model before its model's next prefill**
   (`reclaimSqueezedCache`, `squeezed_from`); a media job that grew active memory re-checks the budgets, since a media
   model's weights land at its first job, after its load's re-check. Idle ACE-Step held DeepSeek-V4.1's budget at 0.
+- **A CUDA media job runs under an MLX memory limit of its bill beside the other models' bytes** (`JobRoom`): an H3
+  job lifts it to its own plan, within the job's reach (`liftLimit`). A set released between jobs goes through
+  `releaseMediaSets`, which lowers `bytes_live`; one a job releases itself is caught at its end (`noteMediaBytes`).
 - **A multi-chunk prompt RESERVES its KV up front** (`reservedPrefillTokens`: a grow copies the cache); qwen4_exp past 32k pre-buys generation headroom (`KVCache.reservedTokens`); `max_tokens` clamped FIRST. A decode-billed bill that sets `reserves_request` (streamed Ling) reserves its whole request to the context, and its decode bill prices that KV once.
 - **Long-context mechanisms of #363 gate on ONE predicate** (`ModelConfig.longCtxGated()`, qwen4_exp).
 - **A plugin's optional accelerators ride its `resident_bytes` and are declined, never the load** (`declineAccel`): a bill
@@ -73,7 +76,7 @@ Memory bills + admission:
 - **Gates, preflight and COMMIT read ONE estimator** (#126, `estimatePeakResidentBytes` → `gateEstimateBytes`); a refusal quotes the number it COMPARED (`loadRequirementBytes`); staged bills are per-STAGE and a residency bill is a PLAN (`stagedPeakBytes`, `ltxPeakBytes`).
 - **An H3 request is billed on its OWN sequence** (`h3ActivationBytes`: `h3RequestRows` x `H3_ROW_BYTES` + the fast recipe's per-block attention cache; it prices the resident plan too, and `handleVideoH3` refuses the staged one by NAME before any stage loads, #764): the per-model peak bills one canvas, and a 1536x672 x 124f run died in an uncatchable Metal OOM on its first step.
 - **A video response is ONE JSON body**: the transport cap bills DELIVERED frames incl. chain windows (#283, `videoRgbTransportReason`, 768 MB).
-- **A resident H3 DiT must skip the AdaLN precompute and keep its adapters in the cache** (`minimax_h3.Resident`): precompute frees the modulation weights and bakes tables for ONE schedule, and a LoRA stack's refs point into the stack that bound them. Residency is all-or-nothing against LIVE memory and every other load releases it before refusing (`availForLoad`).
+- **A resident H3 video DiT must skip the AdaLN precompute and keep its adapters in the cache** (`minimax_h3.Resident`): precompute frees the modulation weights and bakes tables for ONE schedule (all the image pack has, so its DiT does precompute), and a LoRA stack's refs point into the stack that bound them. Residency is all-or-nothing against LIVE memory and every other load releases it before refusing (`availForLoad`).
 - **Serial ≠ exclusive**: module-owned decode state needs admission single-flight (`admitPendingTick` on `modelExclusiveDecode`); held slots stay in `pending`.
   A streamed bank (`Caps.streamed_weights`) is single-flight too: its rooms bill one live request and its admission bills 0.
 
@@ -168,7 +171,7 @@ Attention + KV:
 - **INT4 long-greedy divergence is legit**; byte-stable greedy ⇒ no spec + `--kv-quant off/8`. A prefix-cache HIT is not bit-identical on a HYBRID (≤0.047 nats; GLM-5.3 low-margin tokens move >1 nat with chunk width, numerics not state) ⇒ `--prefix-cache-entries 0`.
 - **SSM/hybrid**: init checks `ssm_state.ctx == null`; param-free RMS norm uses `ones()`; Nemotron dt clip accepts numeric/positive-infinity `time_step_limit` only; restored LiLiCorr without an anchor takes one plain round; PLD snapshots guard each field. Guards: format corpus, LiLiCorr tests.
 - **A GDN trunk's `KVCache.step` is 0 forever**: batched rope offsets read the slot's `moe_seq_offset`, which the batched tick ADVANCES. Bar: `test_batched_equivalence.sh`.
-- **A speech slot is a state machine over `SpeechHooks`** (`generate/speech.zig`, mlx-vlm's `stream_slots`): text slots sample ids, audio slots feed a frame's rows back as `Forward.embeds`; serial (`BatchVerdict.speech`), spec off, the codec streams `.audio` events in 4-frame chunks.
+- **A speech slot is a state machine over `SpeechHooks`** (`generate/speech.zig`, mlx-vlm's `stream_slots`): text slots sample ids, audio slots feed a frame's rows back as `Forward.embeds`; `BatchVerdict.speech` groups matching frame or text steps, spec off, the codec streams `.audio` events in 4-frame chunks.
 - **A plugin's towers run through `VisionEncoder.plugin`** (`plugin/media.zig`, set when the table declares `MediaHooks`): the host keeps decoded RGB (`.plugin` mode), each item's run comes back beside its rows (`item_runs`), and a cached item's rows count only while its run is kept.
 - **A model whose per-request state lives OUTSIDE the KVCache needs enabled `CacheHooks.aux` for prefix-cache reuse AND a `Transformer.deinit` arm.** `openDirAbsolute` on an empty/relative path is ReleaseFast UB — guard every site.
 

@@ -23,6 +23,10 @@ pub const Queue = struct {
     };
 
     pub fn acquire(self: *Queue, stream: *Conn) Result {
+        return self.acquireWithWait(stream, true);
+    }
+
+    fn acquireWithWait(self: *Queue, stream: *Conn, wait: bool) Result {
         const io = stream.io;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -32,6 +36,9 @@ pub const Queue = struct {
             self.counts.in_flight += 1;
             return .admitted;
         }
+        // An optional preview never waits ahead of committed work or
+        // consumes a queue entry. Dropping it is not a request rejection.
+        if (!wait) return .cancelled;
         if (self.counts.queued >= limit.queue) {
             self.counts.rejected_total += 1;
             return .{ .full = limit.max_concurrent };
@@ -137,8 +144,12 @@ const Admission = union(enum) {
 };
 
 pub fn admit(allocator: std.mem.Allocator, stream: *Conn, id: []const u8, text_gen: bool) !Admission {
+    return admitWithWait(allocator, stream, id, text_gen, true);
+}
+
+pub fn admitWithWait(allocator: std.mem.Allocator, stream: *Conn, id: []const u8, text_gen: bool, wait: bool) !Admission {
     const queue = try queueFor(stream.io, id);
-    const result: Queue.Result = if (queue) |q| q.acquire(stream) else if (server.shutdown_requested.load(.acquire)) .stopping else .unlimited;
+    const result: Queue.Result = if (queue) |q| q.acquireWithWait(stream, wait) else if (server.shutdown_requested.load(.acquire)) .stopping else .unlimited;
     switch (result) {
         .admitted, .unlimited => {
             // Speculation counts company before submit, but a parked request cannot join a batch.
@@ -414,6 +425,10 @@ test "model queue: edits preserve slots and deadlines, removing the limit admits
     const first = (try admit(a, &clients[0].conn, "speech", false)).admitted;
     clients[0].permit = first;
     const q = first.queue orelse return error.MissingModelLimit;
+    // A revisable caption can take a free slot, but never parks while
+    // someone else holds it, even with room in the queue.
+    try testing.expect((try admitWithWait(a, &clients[1].conn, "speech", true, false)) == .cancelled);
+    try testing.expectEqual(Queue.Counts{ .in_flight = 1 }, q.snapshot(io));
     {
         const second = try std.Thread.spawn(.{}, Test.Client.waitForPermit, .{&clients[1]});
         defer second.join();
@@ -421,6 +436,8 @@ test "model queue: edits preserve slots and deadlines, removing the limit admits
         const third = try std.Thread.spawn(.{}, Test.Client.waitForPermit, .{&clients[2]});
         defer third.join();
         try Test.waitForDepth(q, 2);
+        try testing.expect((try admitWithWait(a, &clients[0].conn, "speech", true, false)) == .cancelled);
+        try testing.expectEqual(Queue.Counts{ .in_flight = 1, .queued = 2 }, q.snapshot(io));
 
         // Both waiters have waited longer than the new timeout, but less than the original one.
         Clock.advanced.store(true, .release);

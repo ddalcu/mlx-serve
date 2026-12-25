@@ -45,7 +45,7 @@ pub fn mlxMemoryGuardApplies(engine_backed: bool) bool {
 
 pub fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *Conn, prompt_ids: []const u32, max_tokens: u32, config: *const ModelConfig, is_anthropic: bool, kv_override: ?KVQuantConfig, lm: *const LoadedModel, enable_mtp: bool, media_bytes: u64) !bool {
     if (!mlxMemoryGuardApplies(lm.engineBacked())) return true;
-    const kv_bits: u8 = if (kv_override) |kv| (if (kv.isQuant()) kv.bits else 0) else abi.kv_configured;
+    const kv_bits: u8 = if (kv_override) |kv| (if (kv.isSym8()) @as(u8, 9) else if (kv.isQuant()) kv.bits else 0) else abi.kv_configured;
     var bill: abi.Bill = .{};
     // The request's ablation tables are memory beside the prompt, as its media rows are.
     const extra = media_bytes +| ablation_req.billBytes(stream.ablation);

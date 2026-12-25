@@ -507,7 +507,7 @@ private struct AgentEditor: View {
             previewer.attach(server: appState.server)
             showAdvancedTools = agent.capabilities.advancedTools != nil
             clips = VoiceClipLibrary.clips()
-            ttsDownloaded = VoiceCloneMenuModel.ttsModelDownloaded()
+            ttsDownloaded = VoiceCloneMenuModel.ttsModelDownloaded(models: appState.server.allModels)
             refreshInheritedSampling()
         }
         // The editor is REUSED as the selection changes (same class as the chat
@@ -1050,6 +1050,17 @@ private struct AgentEditor: View {
                            onRevealClips: { VoiceClipLibrary.revealInFinder() })
                 .disabled(readOnly)
         }
+        if case .customTTS(let config) = agent.voice {
+            CustomVoiceFields(config: Binding(
+                get: {
+                    if case .customTTS(let current) = agent.voice { return current }
+                    return config
+                },
+                set: { agent.voice = .customTTS($0) }
+            ), models: appState.server.allModels)
+            .disabled(readOnly)
+            .onChange(of: config) { _, _ in previewer.stop() }
+        }
         // An agent already pointing at a clip when the model is gone would
         // just quietly speak in the system voice — say so instead.
         if case .clone = agent.voice, !ttsDownloaded,
@@ -1070,7 +1081,7 @@ private struct AgentEditor: View {
         HStack(spacing: 8) {
             Button { previewVoice() } label: { Text("Preview")
                 .font(.app(.body)) }
-                .disabled(previewer.active != nil || agent.voice == nil)
+                .disabled(previewer.active != nil || agent.voice == nil || agent.voice == .customTTS(CustomVoice(model: "")))
             Button { addVoiceClip() } label: { Text("Add Voice…")
                 .font(.app(.body)) }
                 .disabled(readOnly)
@@ -1088,6 +1099,8 @@ private struct AgentEditor: View {
     /// sentence, and the system voice speaks one.
     private func previewVoice() {
         switch agent.voice {
+        case .customTTS(let config):
+            previewer.preview(.customTTS(config))
         case .phonon:
             previewer.preview("default", engine: .phonon)
         case .kokoro(let v) where !v.trimmingCharacters(in: .whitespaces).isEmpty:
@@ -1208,6 +1221,9 @@ private struct AgentVoiceMenu: View {
                         choice(LFM3Voice.displayName(v), isOn: voice == .lfm3(v)) { voice = .lfm3(v) }
                     }
                 }
+                choice("Custom TTS", isOn: voice?.engine == .customTTS) {
+                    if voice?.engine != .customTTS { voice = .customTTS(CustomVoice(model: "")) }
+                }
                 Menu("Your voices") {
                     if !globalClipPath.isEmpty {
                         choice(globalClipLabel.isEmpty ? "Settings clip" : L10n.format("%@ (Settings)", globalClipLabel),
@@ -1250,6 +1266,7 @@ private struct AgentVoiceMenu: View {
         switch voice {
         case .none:
             return "App voice"
+        case .customTTS: return "Custom TTS"
         case .phonon: return "Phonon (English)"
         case .kokoro(let v):
             return v.trimmingCharacters(in: .whitespaces).isEmpty

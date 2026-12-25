@@ -15,6 +15,9 @@ const Transformer = @import("../transformer.zig").Transformer;
 const KVCache = @import("../kv/cache.zig").KVCache;
 const PluginRef = @import("../spec/mtp_head_ref.zig").MtpCacheRef.PluginRef;
 const Bound = @import("driver.zig").Bound;
+const tensorPeer = @import("driver.zig").boundPeer;
+const distributed = @import("../cluster/distributed.zig");
+const tensor_head = @import("../cluster/tensor_head.zig");
 
 const MtpModel = mtp_mod.MtpModel;
 const Array = mlx.mlx_array;
@@ -62,7 +65,12 @@ pub const Head = struct {
 
     /// Draft steps for several requests as rows of one head forward (`HeadHooks.forward_lanes`, one head only).
     pub fn lanes(self: *const Head) bool {
-        return self.heads <= 1 and self.hooks.forward_lanes != null;
+        return self.heads <= 1 and self.hooks.forward_lanes != null and !self.onRanks();
+    }
+
+    /// Every rank of a tensor group runs this head's steps.
+    pub fn onRanks(self: *const Head) bool {
+        return tensorPeer(self.bound) != null;
     }
 
     pub fn canRerankDrafts(self: *const Head) bool {
@@ -71,8 +79,13 @@ pub const Head = struct {
 
     /// One head forward: `logits = .last_row` lets leading rows append K/V only (the engine projects the last
     /// row), `.none` with `want_hidden` runs every row, `.none` without it appends history only.
-    fn run(self: *Head, ref: *PluginRef, head: u32, id_arr: Array, hidden: Array, place: Place, logits: abi.Logits, want_hidden: bool) !Array {
+    /// `trunk`: the hidden rows are the trunk's for the history rows this step appends, else the head's last output.
+    fn run(self: *Head, ref: *PluginRef, head: u32, id_arr: Array, hidden: Array, place: Place, logits: abi.Logits, want_hidden: bool, trunk: bool) !Array {
         const rows: c_int = mlx.getShape(id_arr)[0];
+        const peer = tensorPeer(self.bound);
+        if (peer) |p| try self.lockstep(p, ref, id_arr, place, logits, want_hidden, trunk);
+        // From here on the workers are inside this step's sums.
+        errdefer if (peer) |p| p.breakTensorLink();
         var ids = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ids);
         try mlx.check(mlx.mlx_reshape(&ids, id_arr, &[_]c_int{ 1, rows }, 2, self.s));
@@ -101,7 +114,30 @@ pub const Head = struct {
             log.err("[plugin] {s}: MTP head forward failed: {s}\n", .{ self.bound.table.name.slice(), v.why.slice() });
             return error.PluginForwardFailed;
         }
+        if (peer != null) tensor_head.drain(ref, .{ .ctx = out.hidden.ctx }) catch |e| {
+            if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+            return e;
+        };
         return .{ .ctx = out.hidden.ctx };
+    }
+
+    /// Sends every worker the head step `run` is about to take. A draft's id is read here, which waits for it.
+    fn lockstep(self: *Head, p: *distributed.Peer, ref: *PluginRef, id_arr: Array, place: Place, logits: abi.Logits, want_hidden: bool, trunk: bool) !void {
+        if (place.angles.ctx != null) return error.PluginForwardUnsupported;
+        var ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids);
+        try mlx.check(mlx.mlx_astype(&ids, id_arr, .int32, self.s));
+        try mlx.check(mlx.mlx_array_eval(ids));
+        const n = mlx.mlx_array_size(ids);
+        const ptr = mlx.mlx_array_data_int32(ids) orelse return error.PluginForwardFailed;
+        const kv_len = std.math.cast(u32, ref.kv.seqLen(0)) orelse return error.DistBadMessage;
+        try tensor_head.broadcast(p, .{
+            .kv_len = kv_len,
+            .pos = place.pos,
+            .logits = logits,
+            .want_hidden = want_hidden,
+            .trunk_at = if (trunk) std.math.cast(u32, ref.trunk_ahead + kv_len) orelse return error.DistBadMessage else null,
+        }, @as([*]const u32, @ptrCast(ptr))[0..n]);
     }
 
     /// Where a step of `rows` at `rope_offset` ropes, decided per call as the legacy sidecar arm decides it: inside
@@ -147,7 +183,7 @@ pub const Head = struct {
         if (want_hidden) ref.next_head = head + 1;
         const place = try self.placeAt(target, rope_offset, rows, mrope_ctx);
         defer place.deinit();
-        const out = try self.run(ref, head, id_arr, hidden, place, if (want == .logits) .last_row else .none, want_hidden);
+        const out = try self.run(ref, head, id_arr, hidden, place, if (want == .logits) .last_row else .none, want_hidden, opens);
         if (out.ctx == null and want_hidden) return error.PluginForwardFailed;
         if (self.heads <= 1) {
             if (want != .logits) return .{ .logits = .{ .ctx = null }, .hidden_next = out };
@@ -190,7 +226,7 @@ pub const Head = struct {
         ref.next_head = 0;
         const place = try self.placeAt(target, rope_offset, mlx.getShape(id_arr)[0], mrope_ctx);
         defer place.deinit();
-        const out = try self.run(ref, 0, id_arr, hidden, place, .none, false);
+        const out = try self.run(ref, 0, id_arr, hidden, place, .none, false, true);
         if (out.ctx != null) _ = mlx.mlx_array_free(out);
     }
 
@@ -264,23 +300,37 @@ pub const Head = struct {
     }
 };
 
+/// The table's own load of its head from the pack in `dir`.
+pub fn callLoad(io: std.Io, b: *const Bound, hooks: *const abi.HeadHooks, parsed: *const abi.Parsed, dir: []const u8, s: mlx.mlx_stream) !abi.Verdict {
+    var fs = try FsPackDir.open(io, dir);
+    defer fs.close();
+    const pack = fs.packDir();
+    return hooks.load(b.model, &.{ .model_dir = .of(dir), .dir = &pack, .parsed = parsed, .stream = .{ .ctx = s.ctx }, .stream_kind = .of(mlx.streamIsGpu(s)) });
+}
+
 /// The served model's head, loaded (`HeadHooks.load`) and its readout built from the shell's trunk head; null when
 /// the table has none or the shell carries no trunk head (`Bound.trunk`). A failed load only turns MTP off.
 pub fn load(io: std.Io, a: std.mem.Allocator, xfm: *Transformer, model_dir: []const u8) ?*Head {
     const b = xfm.plugin orelse return null;
     const hooks = (b.table.spec orelse return null).head orelse return null;
+    if (tensorPeer(b)) |p| if (!p.head_steps) {
+        log.info("[plugin] {s}: the tensor group runs no MTP head steps — MTP off\n", .{b.table.name.slice()});
+        return null;
+    };
+    // Whatever keeps the head from loading here, the group then drafts nothing.
+    var loaded = false;
+    defer if (!loaded) if (tensorPeer(b)) |p| {
+        p.head_steps = false;
+    };
     if (!b.trunk) {
         log.warn("[plugin] {s}: the MTP head needs the trunk head (trunk_weight) — MTP off\n", .{b.table.name.slice()});
         return null;
     }
-    var fs = FsPackDir.open(io, model_dir) catch return null;
-    defer fs.close();
-    const dir = fs.packDir();
     const parsed = &xfm.config.plugin.?.parsed;
     // A refused head turns MTP off, never the next request: a failed read inside the load latched its error.
     const had_err = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had_err);
-    const v = hooks.load(b.model, &.{ .model_dir = abi.Str.of(model_dir), .dir = &dir, .parsed = parsed, .stream = .{ .ctx = xfm.s.ctx }, .stream_kind = .of(mlx.streamIsGpu(xfm.s)) });
+    const v = callLoad(io, b, hooks, parsed, model_dir, xfm.s) catch return null;
     if (!v.isOk()) {
         // A pack that ships no head is not a failed load.
         if (std.mem.eql(u8, v.why.slice(), "MissingMtpWeight")) {
@@ -306,6 +356,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, xfm: *Transformer, model_dir: []co
         };
         MtpModel.maybeBuildDraftRerank(h, xfm);
     }
+    loaded = true;
     return h;
 }
 

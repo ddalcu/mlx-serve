@@ -16,7 +16,7 @@ curl http://localhost:11234/v1/chat/completions \
   }'
 ```
 
-Supports `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `stream_options`, `tools`, `response_format`, `repetition_penalty`, `presence_penalty`, `logprobs` / `top_logprobs`, `reasoning_effort` / `enable_thinking` / `reasoning_budget_tokens`, plus per-request `kv_quant`, `kv_attn_mode` and `suppress_cjk` overrides. Messages can include `image_url` content blocks (base64 or URL) for vision-capable models. Usage always carries `prompt_tokens_details.cached_tokens`, and `completion_tokens_details.reasoning_tokens` when the reply reasoned (streamed on the `stream_options.include_usage` chunk). A reply cut short because the model went in circles reports `finish_details: {"type": "repetition_loop"}` beside `finish_reason`.
+Supports `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `stream_options`, `tools`, `response_format`, `repetition_penalty`, `presence_penalty`, `logprobs` / `top_logprobs`, `reasoning_effort` / `enable_thinking` / `reasoning_budget_tokens`, plus per-request `kv_quant` (`"off"`/`0`, `"4"`, `"8"` affine gs=64, or `"sym8gs16"` / `"sym8"` / `"sym_i8"` symmetric INT8 gs=16), `kv_attn_mode` and `suppress_cjk` overrides. Messages can include `image_url` content blocks (base64 or URL) for vision-capable models. Usage always carries `prompt_tokens_details.cached_tokens`, and `completion_tokens_details.reasoning_tokens` when the reply reasoned (streamed on the `stream_options.include_usage` chunk). A reply cut short because the model went in circles reports `finish_details: {"type": "repetition_loop"}` beside `finish_reason`.
 
 `"suppress_cjk": true` keeps every token that writes CJK (Han, kana, Hangul, CJK punctuation, fullwidth forms) out of sampling, drafts included, on `/v1/messages`, `/v1/responses` and `/v1/completions` too. A non-boolean is a 400, `null` leaves it off, and a model whose engine samples elsewhere (GGUF, Neural Engine) refuses it by name.
 
@@ -123,6 +123,20 @@ curl http://localhost:11234/v1/messages \
 
 Compatible with Claude Code (`ANTHROPIC_BASE_URL=http://localhost:11234 claude`) and Anthropic SDKs. Supports streaming, tool calling, and extended thinking. Usage always carries `output_tokens_details.thinking_tokens` (0 without thinking; streamed on `message_delta`).
 
+### Streaming long tool inputs
+
+With `"stream": true`, set `"eager_input_streaming": true` on a tool to receive
+`input_json_delta` events while the model writes a long string such as `Write.content`.
+For clients that cannot change tool definitions, start the server with
+`MLX_SERVE_EAGER_TOOL_INPUT=1`. An explicit `false` on a tool overrides that default.
+
+This applies to the first long string declared in the schema and detected within
+the first 4 KiB of a leading Qwen XML tool call. Other inputs and later calls
+retain the default single delta. Concatenate `partial_json` in block order.
+Wait for a successful message before executing a tool. If the final parser cannot
+confirm the name and the streamed prefix, the server sends an SSE `error` and
+ends the stream. Discard the partial input and retry with the option disabled.
+
 ## POST /v1/responses (OpenAI Responses API)
 
 ```bash
@@ -151,7 +165,7 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 - `POST /v1/decisions` — typed decisions (d1, Clef): `{"model", "state": <string|object>, "questions": {id: {"type": "choice"|"score"|"noul", "instructions", "criteria"}}}` returns `answers` (`choice`+`confidence`+`probabilities`, `score`+`confidence`+`legend`+`probabilities`, or `noul`). An object state is serialized like Python's `json.dumps`. Limits: 64 questions (`MLX_SERVE_LAYA_MAX_QUESTIONS`), 32768 input tokens (`MLX_SERVE_LAYA_MAX_INPUT_TOKENS`), 4 MB body. A d1-2B pack also takes up to 16 `images` (base64 or data URLs); `audio` and `video` are a 400, as are images on D1-3B; `choice` criteria is an object or a list of labels, up to 255 options. d1-2B and d1-Omni-2B also take `"multiple": true` on a choice (answers `choices` and each option's P(yes) in `probabilities`) and `{"type": "number", "range": [low, high], "step"?, "unit"?}` (answers `number`, the median, and `interval`, the central 80%); `text`, `date`, `box` and a `number` without a `range` are a 400. A Clef pack also takes up to 16 `images` (base64 or data URLs).
   - Clef’s `max_length` budgets the entire input, including the prompt, images and schema. The default and maximum are 16,384 tokens, reduced by any lower server or backbone limit. Values outside the integer range from 1 to that maximum return HTTP 400. By default Clef cuts the end of the state to fit and reports the number of dropped tokens in `usage.truncated_tokens` only when it cuts. Set `"truncate": false` to get HTTP 400 instead. If the fixed content alone exceeds the budget, Clef always returns HTTP 400.
 - `POST /v1/images/generations`, `POST /v1/images/edits` — image generation and instruction edits; the edits endpoint speaks the OpenAI SDK's multipart shape (`client.images.edit`), including repeated `image[]` for multi-reference. Opt-in `"preview": true` on `/v1/images/generations` with `"stream": true` attaches a Latent2RGB JPEG (`preview_max_side`, default 256, `0` = latent native) to each denoise `progress` event (MiniMax-H3-Image, FLUX.2, MOSS-Image, Krea, Qwen-Image, Ming-Image; not Mage-Flow)
-- `POST /v1/audio/speech` — Qwen3-TTS (Base: `ref_audio` clones a voice, with `ref_text` its delivery too; CustomVoice: `voice` names a built-in speaker, `instructions` style it; VoiceDesign: `instructions` describe the voice; `seed`), Kokoro (`voice` picks or blends one of 54), [Phonon](#phonon-speech) (streaming PCM), [Supertonic](#supertonic-speech) or Ming-3.0-tts (below), WAV by default; on Qwen3-TTS and Kokoro `response_format: "pcm"` answers the same samples with no header (`audio/pcm`, not with `stream`)
+- `POST /v1/audio/speech` — Qwen3-TTS (Base: `ref_audio` clones a voice, with `ref_text` its delivery too; CustomVoice: `voice` names a built-in speaker, `instructions` style it; VoiceDesign: `instructions` describe the voice; `seed`), Kokoro (`voice` picks or blends one of 54), [Phonon](#phonon-speech) (streaming PCM), [Supertonic](#supertonic-speech) or Ming-3.0-tts (below), WAV by default; on Qwen3-TTS and Kokoro `response_format: "pcm"` answers the same samples with no header (`audio/pcm`, not with `stream`), and an LFM3 speech model streams like [Phonon](#phonon-speech)
 - [Live microphone and interruption events](#live-conversation) via WebSocket at `/v1/audio/conversation`
 - `POST /v1/audio/transcriptions` — speech to text with Qwen3-ASR (mlx-community's `Qwen3-ASR-0.6B`/`1.7B` packs), the OpenAI SDK's multipart form (`client.audio.transcriptions.create`): a WAV `file` (any rate and channel count; one past 20 minutes is transcribed in pieces cut where it is quietest), optional `language` (ISO code or name; omitted, the model detects it), `prompt` (context such as names to spell), `temperature`, `response_format` `json`, `text`, `verbose_json`, `srt`, `vtt` or `diarized_json`, and `timestamp_granularities[]` (`word` adds `words`). Times come from Qwen3-ForcedAligner (`mlx-community/Qwen3-ForcedAligner-0.6B-8bit`, listed with the `alignment` capability and loaded when a request asks for times): `verbose_json` segments end at sentences and pauses, every word carries `start`/`end`, `srt`/`vtt` are those segments, and a clip past 180 s is cut where it is quietest and each piece transcribed and timed, as the official toolkit does. It times Chinese, Cantonese, English, German, Spanish, French, Italian, Portuguese, Russian, Korean and Japanese; another language, or no aligner on disk, gives one segment over the clip (`srt`/`vtt` without an aligner are a named 400). `diarized_json` is OpenAI's speaker-labelled shape (`segments` with `speaker` "A", "B", … in the order they first speak) from Nemotron 3 Diarization (`mlx-community/Nemotron-3-Diarization-8bit`, up to eight speakers, listed with the `diarization` capability), run once over the whole clip; a segment also closes where the speaker changes. Without the diarizer on disk it is a named 400; `known_speaker_names[]` is too. With Nemotron 3.5 Transcribe loaded none of this needs a companion: it times every word with its own CTC head (NVIDIA's banded aligner; a pack converted without the head, like mlx-audio's, answers `verbose_json` untimed and `srt`/`vtt` with a named 400), `diarized_json` asks it for the card's speaker-tagged transcript and names each word's speaker from its own speaker model, and it drafts with its MTP head. No `stream`; other audio formats are named 400s
   - With `timestamp_granularities[]=word`, `diarized_json` includes a top-level `words` array only for models that score words (currently Nemotron 3.5 Transcribe with a CTC head). Qwen3-ASR omits this array.
@@ -180,6 +194,17 @@ On `POST /v1/audio/speech`, a Qwen3-TTS Base pack clones from `ref_audio` (a bas
 - `voice` (or `speaker`) and `instructions` are honoured or refused, never dropped. A CustomVoice pack needs `voice`, one of its `talker_config.spk_id` names (the 400 lists them); its 1.7B size also takes `instructions` as a speaking style. A VoiceDesign pack needs `instructions`, a description of the voice. A Base pack takes neither (`voice` may be absent or `default`).
 - To check a reference without generating speech, send `"warm_only": true` with `ref_audio` to the same endpoint. Missing or undecodable reference audio and a missing speaker encoder return HTTP 400 instead of silently falling back. This checks reference handling, not pronunciation or accent quality.
 
+On Metal the Base 1.7B affine 8-bit pack can generate up to eight WAV
+requests together when memory permits. Each request keeps its own seed,
+reference clip, progress and cancellation. A new request can use a free
+slot during another answer. With `stream: true`, progress counts generated
+80 ms frames and the complete event carries the WAV. PCM requests and
+warm-ups follow their usual paths.
+
+A spoken chat reply from LFM3 reuses the prefix cache, seeded or not. A
+restored prefix rounds differently from one read whole, so start the server
+with `--prefix-cache-entries 0` when a `seed` must repeat a take byte for byte.
+
 ### Live conversation
 
 Connect a WebSocket to `/v1/audio/conversation?model=mlx-community/Qwen3-ASR-0.6B-8bit&language=en`. Use the registered speech recognition model's ID. Omit `language` for automatic language detection.
@@ -203,7 +228,7 @@ The Stella model itself is not published; this is the serving code only.
 | Query | Meaning |
 |---|---|
 | `sample_rate` | `16000` (default) or `24000` |
-| `session` | Up to 64 characters: chunks of one session continue one timeline. Without it the body is a whole clip. The server keeps the 16 most recently used |
+| `session` | Use a unique ID of up to 64 bytes per timeline. Each pack holds up to 16 unfinished timelines. At capacity a new timeline gets HTTP 503 (`server_busy`) unless the oldest has been idle for at least 30 seconds. Send `final=1` to release a slot immediately. Omit for a whole clip. |
 | `reset=1` | Start the session over |
 | `final=1` | Emit every frame the audio covers. Otherwise a session holds back the pack's `lookahead` (2 frames at 15 fps, 4 at 30) until it has heard past them |
 | `cfg`, `steps` | Guidance 0 to 10 (default 2) and sampler steps 1 to 32 (default 6) |
@@ -218,6 +243,7 @@ The Stella model itself is not published; this is the serving code only.
 ```
 
 - Streamed PCM uses HTTP chunked transfer with signed little-endian 16-bit mono samples at 24 kHz. Queue samples as they arrive. The decoder emits 1,920 samples (80 ms) per frame. Network reads can split or combine frames.
+- The MLX server can interleave up to twelve live Phonon streams for one model when memory allows. It advances each by one frame per round. This is a scheduling limit. End-to-end call capacity also depends on transcription, chat, motion and playback buffering.
 - With `stream: true` and the default WAV format, SSE `audio` events contain base64 PCM in `data`, `format: "pcm16"` and `sample_rate: 24000`. The final `complete` event carries the entire WAV for compatibility. Play either the frames or the final file once.
 - Without streaming, choose WAV (default) or PCM. Omit `voice` to use the checkpoint’s default speaker.
 - In **Audio & Music → Voice**, select a local Phonon model to see its built-in voices or compatible speakers from [Gradium’s voice catalog](https://huggingface.co/gradium/phonon-voices). The app downloads each selected embedding on first use and saves it under `voices/<voice_id>.safetensors` in the model directory.

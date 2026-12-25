@@ -683,6 +683,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             // Prompt lookup asks the first layer for its states. Without them it replays from before the verify, which
             // a worker cannot follow.
             .tensor_follows_verify = c.blocks[0].mixer == .gdp,
+            .tensor_drafts = c.blocks[0].mixer == .gdp,
         },
         .placeholder_ids = .{
             .image = if (c.vision) |v| v.image_token_id else 0,
@@ -786,6 +787,11 @@ pub fn checkTensor(c: *const Config, size: u32) !void {
         };
         if (width % size != 0) return error.DistShardUneven;
     }
+}
+
+/// A tensor rank loads its part of the MTP head. The host clears the layout where the group runs no head steps.
+pub fn rankHead(p: *const abi.Parsed) bool {
+    return p.caps.tensor_drafts and p.spec.mtp_layout != .none;
 }
 
 pub fn supportsTensor(p: *const abi.Parsed, size: u32) callconv(.c) bool {

@@ -285,6 +285,9 @@ struct HFModel: Identifiable, Codable {
     /// which a subfoldered repo doesn't have, so the fetch always happens).
     var mlxVariants: [MlxVariant] = []
 
+    /// Check the file list because some repositories lack the gguf tag.
+    var hasGgufFiles: Bool = false
+
     enum CodingKeys: String, CodingKey {
         case id, downloads, likes, lastModified, tags, safetensors, config
         case pipelineTag = "pipeline_tag"
@@ -334,6 +337,7 @@ struct HFModel: Identifiable, Codable {
     /// negative that hid legit downloads.
     var isSupportedArchitecture: Bool {
         if isGgufRepo || isServedMediaRepo { return true }
+        if let mt = config?.modelType, supportedModelTypes.contains(mt) { return true }
         guard let tags, !tags.isEmpty else { return true }
         // HF tags every repo with its config.json model_type, so a served
         // model_type counts verbatim, no family prefix needed.
@@ -343,13 +347,9 @@ struct HFModel: Identifiable, Codable {
         }
     }
 
-    /// True when this repo ships GGUF artifacts (HF tags it `gguf`). These download
-    /// via the single-file GGUF path — the user picks a quant from the repo's
-    /// `.gguf` list — and the server serves them through the embedded llama.cpp
-    /// engine. Distinct from MLX/safetensors repos,
-    /// which download the whole weight tree.
+    /// Download only the selected quantization for GGUF and all weights for other formats.
     var isGgufRepo: Bool {
-        (tags ?? []).contains { $0.lowercased() == "gguf" }
+        hasGgufFiles || (tags ?? []).contains { $0.lowercased() == "gguf" }
     }
 
     /// True when this repo ships one complete MLX model PER SUBFOLDER — a shelf

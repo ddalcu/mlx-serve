@@ -97,11 +97,14 @@ pub fn tryRestoreCache(self: *Transformer, new_ids: []const u32) !usize {
             }
             if (src.keys.ctx != null) try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys, src.keys));
             if (src.values.ctx != null) try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].values, src.values));
-            if (prev_config.scheme == .affine) {
+            self.cache.entries[i].dense_dtype = src.dense_dtype;
+            if (prev_config.isQuant()) {
                 try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys_scales, src.keys_scales));
-                try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys_biases, src.keys_biases));
                 try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].values_scales, src.values_scales));
-                try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].values_biases, src.values_biases));
+                if (prev_config.hasBiases()) {
+                    try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys_biases, src.keys_biases));
+                    try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].values_biases, src.values_biases));
+                }
             }
             self.cache.entries[i].initialized = true;
             self.cache.entries[i].offset = pc.offsets[i];
@@ -150,10 +153,11 @@ pub fn savePromptCache(self: *Transformer, prompt_ids: []const u32) void {
         self.allocator.free(kv);
         return;
     };
-    const scheme = self.cache.config.scheme;
+    const cfg = self.cache.config;
     for (self.cache.entries, kv, 0..) |src, *dst, i| {
         dst.* = newEmptyKVEntry();
         dst.offset = src.offset;
+        dst.dense_dtype = src.dense_dtype;
         if (src.initialized) {
             dst.prefix_len = src.prefix_len;
             if (src.prefix_len > 0) {
@@ -162,11 +166,13 @@ pub fn savePromptCache(self: *Transformer, prompt_ids: []const u32) void {
             }
             if (src.keys.ctx != null) _ = mlx.mlx_array_set(&dst.keys, src.keys);
             if (src.values.ctx != null) _ = mlx.mlx_array_set(&dst.values, src.values);
-            if (scheme == .affine) {
+            if (cfg.isQuant()) {
                 _ = mlx.mlx_array_set(&dst.keys_scales, src.keys_scales);
-                _ = mlx.mlx_array_set(&dst.keys_biases, src.keys_biases);
                 _ = mlx.mlx_array_set(&dst.values_scales, src.values_scales);
-                _ = mlx.mlx_array_set(&dst.values_biases, src.values_biases);
+                if (cfg.hasBiases()) {
+                    _ = mlx.mlx_array_set(&dst.keys_biases, src.keys_biases);
+                    _ = mlx.mlx_array_set(&dst.values_biases, src.values_biases);
+                }
             }
         }
         dst.initialized = src.initialized;

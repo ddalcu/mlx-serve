@@ -29,6 +29,7 @@ const cache_ops = @import("../kv/cache_ops.zig");
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const tensor_prefix = @import("tensor_prefix.zig");
+const tensor_head = @import("tensor_head.zig");
 
 pub const Mode = enum {
     /// Each rank owns a contiguous range of layers; the hidden stream hops at the seams.
@@ -594,6 +595,7 @@ pub const OP_PLUGIN_PREFIX = wire.op("plugin_prefix");
 pub const OP_PLUGIN_TP_BATCH = wire.op("plugin_tp_batch");
 pub const OP_PLUGIN_TP_SELECT = wire.op("plugin_tp_select");
 pub const OP_PLUGIN_TP_FREE = wire.op("plugin_tp_free");
+pub const OP_PLUGIN_TP_HEAD = wire.op("plugin_tp_head");
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 comptime {
@@ -721,7 +723,7 @@ const Plan = struct {
     sum: u8 = 0,
     /// DeepSeek-V4.1 tensor: rank 0 serves its dense LM head 8-bit, so each worker's rows of it are too.
     head8: bool = false,
-    /// DeepSeek-V4.1 tensor: every rank holds its slice of the DSpark stages and drafts (`Shard.stages`).
+    /// Tensor: every rank holds its part of what drafts, DeepSeek-V4.1's DSpark stages (`Shard.stages`) or a plugin's MTP head.
     stages: bool = false,
     /// DeepSeek-V4.1 tensor: the most rows a rank's fused mxfp4 MoE takes (`InitOpts.tp_moe_rows`), rank 0's cap.
     moe_rows: u8 = 0,
@@ -953,6 +955,8 @@ pub const Peer = struct {
     host_calib_us: u64 = 0,
     link_bytes_per_us: f64 = 0,
     tensor_slots: u32 = 0,
+    /// Every rank loads its part of the plugin's MTP head and follows rank 0's head steps.
+    head_steps: bool = false,
     selected: u32 = 0,
     /// Control and payload link for rows jobs and tensor plugins.
     split_link: wire.Link = undefined,
@@ -980,12 +984,16 @@ pub const Peer = struct {
         self.selected = gen;
     }
 
-    /// The group takes no further step. A worker that mirrors prompts may still be waiting for a payload or
-    /// collective: end it through its bell.
+    /// Whether a failed exchange can leave a worker waiting for a payload or collective.
+    pub fn endsByBell(self: *const Peer) bool {
+        return self.mirror_prefix or self.head_steps;
+    }
+
+    /// The group takes no further step. A worker that may still be waiting is ended through its bell.
     pub fn breakTensorLink(self: *Peer) void {
         self.failed = true;
         self.ready = false;
-        if (!self.mirror_prefix) return;
+        if (!self.endsByBell()) return;
         log.err("[dist] tensor protocol failed, restart the group\n", .{});
         if (comptime builtin.os.tag == .macos) {
             for (self.link.bells) |bell| if (bell.open()) {
@@ -1348,6 +1356,7 @@ pub fn release() void {
     p.spans = @splat(.{ .start = 0, .end = 0, .total = 0 });
     p.peer_pos = 0;
     p.mirror_prefix = false;
+    p.head_steps = false;
     const released = sendEach(p.link.size, LinkRelease{ .link = &p.link });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
@@ -1394,7 +1403,7 @@ fn samePlannedStages(planned: Shard, wants: bool) !void {
 pub const Part = union(enum) { span: LayerSpan, shard: Shard, remote: LayerSpan };
 
 pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Part {
-    return planForSlots(model_dir, config, 1);
+    return planForSlots(model_dir, config, 1, false);
 }
 
 pub fn tensorSlots(caps: abi.Caps, limit: u32) u32 {
@@ -1403,13 +1412,27 @@ pub fn tensorSlots(caps: abi.Caps, limit: u32) u32 {
     return @min(limit, std.math.maxInt(i32));
 }
 
-pub fn planForSlots(model_dir: []const u8, config: *const model_mod.ModelConfig, limit: u32) !?Part {
+/// Whether every rank runs its part of the plugin's MTP head: the load turns MTP on and the plugin splits the head.
+fn headSteps(config: *const model_mod.ModelConfig, slots: u32, mtp: bool) bool {
+    const b = config.plugin orelse return false;
+    return mtp and slots == 0 and b.parsed.caps.tensor_drafts and b.parsed.spec.mtp_layout != .none and b.parsed.spec.mtp_heads <= 1;
+}
+
+/// In a group without head steps no rank loads its part of the head.
+fn dropHead(config: *const model_mod.ModelConfig) void {
+    const b = config.plugin orelse return;
+    if (b.parsed.caps.tensor_drafts) b.parsed.spec.mtp_layout = .none;
+}
+
+/// `mtp`: this load turns MTP on.
+pub fn planForSlots(model_dir: []const u8, config: *const model_mod.ModelConfig, limit: u32, mtp: bool) !?Part {
     if (!serves(model_dir)) return null;
     const p = try join();
     if (p.planned) {
         try p.samePlannedCopy(model_dir);
         if (p.shard) |sh| if (nativeDsv41(config, p.mode)) try samePlannedStages(sh, dsv41DraftShard(cluster().group.?.io, config, model_dir));
-    } else try plan(p, config, model_dir, limit);
+    } else try plan(p, config, model_dir, limit, mtp);
+    if (p.mode == .tensor and !p.head_steps) dropHead(config);
     if (p.remote) |r| return .{ .remote = r };
     return if (p.shard) |sh| .{ .shard = sh } else .{ .span = p.span };
 }
@@ -1685,7 +1708,7 @@ fn tensorPlanShard(config: *const model_mod.ModelConfig, size: u32) !Shard {
     return .{ .rank = 0, .size = size };
 }
 
-fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8, limit: u32) !void {
+fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8, limit: u32, mtp: bool) !void {
     try groupFits(self.mode, config, cluster().group.?.size);
     if (nativeDsv41(config, self.mode)) return planDsv41(self, config, model_dir);
     const can_pipe = self.mode == .pipeline and supportsPipeline(config);
@@ -1706,6 +1729,8 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             self.tensor_slots = if (pluginSupportsTensor(config, self.link.size)) tensorSlots(config.caps(), limit) else 0;
             pl.tensor_slots = self.tensor_slots;
             pl.tensor_media = config.caps().tensor_media;
+            self.head_steps = headSteps(config, self.tensor_slots, mtp);
+            pl.stages = self.head_steps;
             log.info("[dist] tensor plugin: {d} live text slot(s)\n", .{@max(1, pl.tensor_slots)});
             if (pluginSupportsTensor(config, self.link.size))
                 log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
@@ -2869,7 +2894,7 @@ pub fn tensorOps(link: *const Link, prefill_overlap: bool) abi.DistOps {
 const max_tensor_batch = @import("../batched/layered.zig").MAX_BATCH_ROWS;
 
 /// Complete the header and payloads on each link before moving to the next rank.
-fn sendPluginStep(link: wire.Link, m: Msg, body: []const i32, media: mlx.mlx_array) !void {
+pub fn sendPluginStep(link: wire.Link, m: Msg, body: []const i32, media: mlx.mlx_array) !void {
     const a = if (body.len == 0) mlx.mlx_array{} else mlx.mlx_array_new_data(body.ptr, &.{@intCast(body.len)}, 1, .int32);
     defer if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
@@ -2965,6 +2990,8 @@ pub const TensorWorker = struct {
     verified: u32 = 0,
     /// Set on a rank that can mirror prompts. Without slots (`limit == 0`) it then holds one named generation.
     prefix: ?*tensor_prefix.Worker = null,
+    /// Set where rank 0 drafts with the MTP head. Such a group holds one live request.
+    head: ?*tensor_head.Worker = null,
     states: std.AutoHashMapUnmanaged(u32, State) = .empty,
     /// The media rows of the step in hand.
     media: mlx.mlx_array = .{},
@@ -3013,7 +3040,7 @@ pub const TensorWorker = struct {
     }
 
     pub fn payloadLen(self: *const TensorWorker, m: Msg) !c_int {
-        if (m[0] == OP_PLUGIN_TP) return if (m[1] > 1) m[1] else 0;
+        if (m[0] == OP_PLUGIN_TP or m[0] == OP_PLUGIN_TP_HEAD) return if (m[1] > 1) m[1] else 0;
         if (m[0] != OP_PLUGIN_TP_BATCH) return 0;
         if (m[1] <= 0 or m[1] > max_tensor_batch or m[1] > self.limit or m[2] != m[1] or
             m[4] != @backingInt(abi.Mode.batched_rows)) return error.DistBadMessage;
@@ -3056,7 +3083,11 @@ pub const TensorWorker = struct {
                 if (m[0] == OP_PLUGIN_TP_SELECT) {
                     self.selected = gen;
                 } else {
-                    if (self.selected == gen) self.selected = 0;
+                    // A late release of an older request leaves the running one's head history alone.
+                    if (self.selected == gen) {
+                        self.selected = 0;
+                        if (self.head) |h| try h.reset();
+                    }
                     if (self.states.fetchRemove(gen)) |e| {
                         var st = e.value;
                         self.drop(gen, &st);
@@ -3065,6 +3096,7 @@ pub const TensorWorker = struct {
             },
             OP_PLUGIN_TP_BATCH => try self.batch(m, body),
             OP_PLUGIN_TP => try self.single(m, body),
+            OP_PLUGIN_TP_HEAD => try (self.head orelse return error.DistBadMessage).step(m, body),
             else => return error.DistBadMessage,
         }
     }
@@ -3093,6 +3125,7 @@ pub const TensorWorker = struct {
                 Loaded.freeEntry(e);
                 e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
             }
+            if (self.head) |h| try h.reset();
         } else if (pos < off.*) {
             try self.rewind(slot, off.* - pos);
             try slot.kv.truncate(pos, self.s);
@@ -3104,7 +3137,7 @@ pub const TensorWorker = struct {
         try self.call(&.{
             .mode = mode,
             .logits = logits,
-            .want_hidden = logits == .none,
+            .want_hidden = logits == .none or self.head != null,
             .prefill = m[7] & 1 != 0,
             .row_exact = m[7] & 2 != 0,
             .rows = rows,
@@ -3169,7 +3202,11 @@ pub const TensorWorker = struct {
         if (self.prefix) |p| p.width = @max(p.width, f.rows * @as(u32, @intCast(f.slots.len)));
         var out: abi.ForwardOut = .{};
         try plugin_driver.callTensor(self.bound, null, f, &out, &.{});
-        plugin_driver.freeOut(&out, &.{});
+        defer plugin_driver.freeOut(&out, &.{});
+        const head = self.head orelse return;
+        if (out.hidden.ctx == null) return error.PluginForwardFailed;
+        head.keep(f.positions.slice()[0], .{ .ctx = out.hidden.ctx });
+        out.hidden = .{};
     }
 };
 
@@ -3205,6 +3242,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         fail.send(link, LOAD_FAILED);
         return error.NotPluginServed;
     };
+    if (!pl.stages) dropHead(config);
     const s = mlx.gpuStream();
     var dist_ops = tensorOps(link, pl.prefill_overlap);
     var xfm = plugin_driver.loadWithDist(io, allocator, config, dir, s, &dist_ops) catch |err| {
@@ -3231,6 +3269,11 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
             return err;
         };
     }
+    var head: ?tensor_head.Worker = if (!pl.stages) null else tensor_head.Worker.load(io, allocator, bound, &b_cfg.parsed, dir, s) catch |err| {
+        fail.send(link, LOAD_FAILED);
+        return err;
+    };
+    defer if (head) |*h| h.deinit();
 
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
@@ -3248,6 +3291,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         .base = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} },
         .limit = pl.tensor_slots,
         .prefix = if (capable) &prefix else null,
+        .head = if (head) |*h| h else null,
     };
     defer worker.deinit();
     var forwards: u64 = 0;
@@ -4271,6 +4315,29 @@ test "dist N-rank: the watcher names the worker whose bell closed, after reading
     try std.testing.expectEqual(@as(u32, 1234), last);
 }
 
+// Bar: a failed step ends the worker of a group that drafts, which may wait in a sum, and leaves a plain group's bell open.
+test "dist: a failed step ends the workers of a drafting group through their bells" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |drafts| {
+        var fds: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+        defer for (fds) |fd| {
+            _ = std.c.close(fd);
+        };
+        var p: Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "", .split = null, .ready = true, .head_steps = drafts };
+        p.link.bells[1] = .{ .fd = fds[0] };
+        p.breakTensorLink();
+        try std.testing.expect(p.failed and !p.ready);
+        const worker: Bell = .{ .fd = fds[1] };
+        if (drafts) {
+            try std.testing.expectError(error.DistPeerGone, worker.wait());
+        } else {
+            try p.link.bells[1].ring();
+            try std.testing.expectEqual(Bell.msg_byte, try worker.wait());
+        }
+    }
+}
+
 test "dist N-rank: a load before every worker joined fails at once, as forming until the join timeout and late after it" {
     try std.testing.expectEqual(JoinState.joined, joinState(true, 0, 600));
     try std.testing.expectEqual(JoinState.forming, joinState(false, 599_999, 600));
@@ -4480,6 +4547,19 @@ test "dist N-rank: past a pair DeepSeek-V4.1's and Qwen4's tensor splits form a 
     try std.testing.expect(lockstepTensor(&q, 4));
     try std.testing.expect(!lockstepTensor(&q, 3));
     try std.testing.expect(!lockstepTensor(&c, 2));
+}
+
+test "dist: head steps want MTP on, one live request and a plugin that splits one head, and without them no rank loads it" {
+    const table: abi.ModelTable = undefined;
+    const Case = struct { splits: bool = true, layout: abi.MtpLayout = .in_checkpoint, heads: u32 = 1, slots: u32 = 0, mtp: bool = true, steps: bool = false };
+    for ([_]Case{ .{ .steps = true }, .{ .splits = false }, .{ .layout = .none }, .{ .heads = 2 }, .{ .slots = 1 }, .{ .mtp = false } }) |c| {
+        var b: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .tensor_drafts = c.splits }, .spec = .{ .mtp_layout = c.layout, .mtp_heads = c.heads } } };
+        const cfg: model_mod.ModelConfig = .{ .plugin = &b };
+        errdefer std.debug.print("{any}\n", .{c});
+        try std.testing.expectEqual(c.steps, headSteps(&cfg, c.slots, c.mtp));
+        dropHead(&cfg);
+        try std.testing.expectEqual(if (c.splits) .none else c.layout, b.parsed.spec.mtp_layout);
+    }
 }
 
 test "dist N-rank: plugin with DistHooks.supports_tensor takes tensor mode and 1/N share; one without is refused" {

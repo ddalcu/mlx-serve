@@ -296,4 +296,36 @@ final class ModelPaletteTests: XCTestCase {
                            "\(file) must not re-implement what picking a model means")
         }
     }
+
+    func testGLPVariantSharesOneLocalModel() {
+        let body = #"{"data":[{"id":"org/q+glp"},{"id":"org/q"},{"id":"unpaired+glp"}]}"#
+        let models = APIClient.parseModelsBody(Data(body.utf8)).models
+        XCTAssertEqual(models.map(\.name), ["org/q", "unpaired+glp"])
+    }
+
+    @MainActor
+    func testGLPSelectionRoutesOnlyTheChosenPath() throws {
+        let server = ServerManager()
+        let previous = server.lanChatModelId
+        defer { server.lanChatModelId = previous }
+        server.lanChatModelId = nil
+        let body = #"{"data":[{"id":"org/q"},{"id":"org/q+glp"},{"id":"other+glp","lan_peer":"mac"},{"id":"other"}]}"#
+        server.allModels = APIClient.parseModelsBody(Data(body.utf8)).models
+        let model = local("org/q", path: "/disk/snapshot")
+        let rows = ModelPalette.rows(local: [model, local("other")], lan: [], served: server.allModels)
+        XCTAssertEqual(rows.map(\.tag), [model.path, "glp:/disk/snapshot", "/models/other"])
+        XCTAssertEqual(ModelPalette.filtered(rows, query: "+glp").map(\.tag), ["glp:/disk/snapshot"])
+        let variant = try XCTUnwrap(model.glpVariant(in: server.allModels))
+        XCTAssertEqual(variant.tag, "glp:/disk/snapshot")
+        XCTAssertEqual(server.chatRequestModelId(selectedPath: model.path), model.path)
+        server.chatGLP = variant
+        XCTAssertEqual(server.chatRequestModelId(selectedPath: model.path), "org/q+glp")
+        XCTAssertEqual(server.chatRequestModelId(selectedPath: "/other"), "/other")
+        server.lanChatModelId = "remote@mac"
+        XCTAssertEqual(server.chatRequestModelId(selectedPath: model.path), "remote@mac")
+        XCTAssertEqual(variant.benchmarkID(resident: server.allModels[0]), "org/q+glp")
+        XCTAssertNil(variant.benchmarkID(resident: server.allModels.last!))
+        server.allModels = []
+        XCTAssertNil(server.chatGLP)
+    }
 }

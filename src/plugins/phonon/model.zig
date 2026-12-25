@@ -138,13 +138,6 @@ const Cache = struct {
     }
 };
 
-fn heads(g: *G, qkv: A, start: c_int, h: c_int, d: c_int, base: f32, offset: c_int, rotate: bool) !A {
-    const x = try g.splitHeads(try g.sliceAxis(qkv, 2, start, start + h * d), h, d);
-    if (!rotate) return x;
-    // Phonon pairs adjacent channels (traditional RoPE).
-    return g.call(mlx.mlx_fast_rope, .{ x, d, true, mlx.mlx_optional_float.some(base), 1.0, offset, A{} });
-}
-
 fn transformer(e: *const Model, g: *G, input: A, cache: *Cache, comptime mimi: bool) !A {
     const f = e.cfg.flow_lm;
     const m = e.cfg.mimi;
@@ -175,9 +168,14 @@ fn transformer(e: *const Model, g: *G, input: A, cache: *Cache, comptime mimi: b
         const l = Layer{ .w = &e.w, .prefix = name(prefix ++ "{d}.", .{i}, &buf) };
         const qkv = try l.lin(g, try l.norm(g, x, "norm1", 1e-5), "self_attn.in_proj", false);
         if (shape(qkv).len != 3 or shape(qkv)[2] != width + 2 * kv * d) return error.BadWeight;
-        const q = try heads(g, qkv, 0, h, d, base, cache.offset, true);
-        const k = try cache.append(g, 2 * i, try heads(g, qkv, width, kv, d, base, cache.offset, true), limit);
-        const v = try cache.append(g, 2 * i + 1, try heads(g, qkv, width + kv * d, kv, d, base, cache.offset, false), limit);
+        // All heads use the same positions. Rotate Q and K together,
+        // leaving V untouched. Phonon pairs adjacent channels.
+        const heads = try g.splitHeads(qkv, h + 2 * kv, d);
+        const qk = try g.sliceAxis(heads, 1, 0, h + kv);
+        const rotated = try g.call(mlx.mlx_fast_rope, .{ qk, d, true, mlx.mlx_optional_float.some(base), 1.0, cache.offset, A{} });
+        const q = try g.sliceAxis(rotated, 1, 0, h);
+        const k = try cache.append(g, 2 * i, try g.sliceAxis(rotated, 1, h, h + kv), limit);
+        const v = try cache.append(g, 2 * i + 1, try g.sliceAxis(heads, 1, h + kv, h + 2 * kv), limit);
         const a = try g.sdpa(q, k, v, 1 / @sqrt(@as(f32, @floatFromInt(d))), mask);
         const out = try l.lin(g, try g.mergeHeads(a), "self_attn.out_proj", false);
         x = try g.add(x, if (mimi) try g.mul(out, try l.get("layer_scale_1.scale")) else out);
@@ -489,6 +487,16 @@ pub const Model = struct {
         tail: usize = 0,
         stop: usize = 0,
         index: usize = 0,
+        pending: ?Frame = null,
+
+        const Frame = struct {
+            pcm: A,
+            eos: A,
+            fn deinit(frame: Frame) void {
+                _ = mlx.mlx_array_free(frame.pcm);
+                _ = mlx.mlx_array_free(frame.eos);
+            }
+        };
 
         pub fn init(self: *Stream, e: *Model, text: Str, voice: Str, temperature: f32, seed: u64) !void {
             self.* = .{ .arena = .init(gpa), .graph = .init(gpa, e.stream), .temp = temperature, .prng = .init(seed) };
@@ -515,6 +523,7 @@ pub const Model = struct {
             self.sum = sum;
         }
         pub fn deinit(self: *Stream) void {
+            if (self.pending) |frame| frame.deinit();
             self.state.deinit();
             self.graph.deinit();
             self.arena.deinit();
@@ -542,6 +551,23 @@ pub const Model = struct {
                     };
                 }
             }
+            const frame = self.pending orelse try self.buildFrame(e, use_prefix);
+            self.pending = null;
+            defer frame.deinit();
+            try self.emit(e, frame, sink);
+            self.index += 1;
+            // Leave one frame on the GPU while the host serves the other speakers.
+            // Never cross a chunk boundary or emit before the next cancellation check.
+            if (sink.raw and self.index < self.stop and mlx.streamOnGpuDevice(e.stream)) {
+                const next = try self.buildFrame(e, use_prefix);
+                self.pending = next;
+                try ops.asyncMany(&.{ next.pcm, next.eos });
+            }
+            return self.index < self.stop or self.tokens.len != 0;
+        }
+        fn buildFrame(self: *Stream, e: *Model, use_prefix: bool) !Frame {
+            const state = &self.state;
+            const prompt = self.prompt;
             const ids = self.ids;
             const i = self.index;
             const f = e.cfg.flow_lm;
@@ -568,7 +594,15 @@ pub const Model = struct {
             var noise: [256]f32 = undefined;
             for (noise[0..f.ldim]) |*v| v.* = if (temp == 0) 0 else rng.floatNorm(f32) * @sqrt(temp);
             retain(&g, &state.latent, try e.sample(&g, z, try g.fromSlice(f32, noise[0..f.ldim], &.{ 1, 1, f.ldim })));
+            // Let the GPU run the flow while the host builds this frame's Mimi decoder.
+            if (mlx.streamOnGpuDevice(g.s)) try ops.asyncMany(&.{ state.latent, eos });
             const pcm = try g.contiguous(try state.decode(&g, e));
+            return .{ .pcm = g.escape(pcm), .eos = g.escape(eos) };
+        }
+        fn emit(self: *Stream, e: *Model, frame: Frame, sink: anytype) !void {
+            const pcm = frame.pcm;
+            const eos = frame.eos;
+            const i = self.index;
             try ops.evalMany(&.{ pcm, eos });
             if (mlx.mlx_array_size(pcm) != 1920) return error.BadFrame;
             if ((mlx.mlx_array_data_float32(eos) orelse return error.BadFrame)[0] > e.cfg.eos_threshold) self.stop = @min(self.stop, i + self.tail + 1);
@@ -580,9 +614,6 @@ pub const Model = struct {
                 for (first[0..480], 0..) |*v, j| v.* *= 0.5 - 0.5 * @cos(std.math.pi * (@as(f32, @floatFromInt(j)) / 480));
                 try sink.send(&first);
             } else try sink.send(samples);
-
-            self.index += 1;
-            return self.index < self.stop or self.tokens.len != 0;
         }
     };
 };

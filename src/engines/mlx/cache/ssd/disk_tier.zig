@@ -1652,10 +1652,10 @@ pub const DiskTier = struct {
         const load_s = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(load_s);
 
-        const kinds: []const []const u8 = if (quant.scheme == .off)
-            &.{ "k", "v" }
-        else
-            &.{ "k", "v", "ks", "kb", "vs", "vb" };
+        const kinds: []const []const u8 = kvKinds(quant.scheme);
+        if (quant.scheme == .sym_i8 and (quant.bits != 8 or quant.group_size != kv_quant.sym_i8_group_size)) {
+            return error.DiskCacheCorruptChunk;
+        }
 
         // Each chunk writes into one preallocated destination per layer (`slice_update` donates it in
         // place), so a restore never holds every chunk next to a concatenated copy.
@@ -1736,6 +1736,7 @@ pub const DiskTier = struct {
                         try mlx.check(rc);
                         arr = sliced;
                     }
+                    if (!validateKvTensorLayout(quant, ki, arr)) return error.DiskCacheCorruptChunk;
                     const slot = &dst_bufs[li * kinds.len + ki];
                     const arr_shape = mlx.getShape(arr);
                     const dst_start = [_]c_int{ 0, 0, @intCast(write_off), 0 };
@@ -1790,19 +1791,33 @@ pub const DiskTier = struct {
             _ = mlx.mlx_array_free(dst.values);
             dst.values = dst_bufs[base + 1];
             dst_bufs[base + 1] = .{ .ctx = null };
-            if (quant.scheme != .off) {
-                _ = mlx.mlx_array_free(dst.keys_scales);
-                dst.keys_scales = dst_bufs[base + 2];
-                dst_bufs[base + 2] = .{ .ctx = null };
-                _ = mlx.mlx_array_free(dst.keys_biases);
-                dst.keys_biases = dst_bufs[base + 3];
-                dst_bufs[base + 3] = .{ .ctx = null };
-                _ = mlx.mlx_array_free(dst.values_scales);
-                dst.values_scales = dst_bufs[base + 4];
-                dst_bufs[base + 4] = .{ .ctx = null };
-                _ = mlx.mlx_array_free(dst.values_biases);
-                dst.values_biases = dst_bufs[base + 5];
-                dst_bufs[base + 5] = .{ .ctx = null };
+            switch (quant.scheme) {
+                .off => {},
+                .sym_i8 => {
+                    _ = mlx.mlx_array_free(dst.keys_scales);
+                    dst.keys_scales = dst_bufs[base + 2];
+                    dst_bufs[base + 2] = .{ .ctx = null };
+                    _ = mlx.mlx_array_free(dst.values_scales);
+                    dst.values_scales = dst_bufs[base + 3];
+                    dst_bufs[base + 3] = .{ .ctx = null };
+                    if (!validateSym8LayerWidths(dst.keys, dst.keys_scales, dst.values, dst.values_scales, quant.group_size)) {
+                        return error.DiskCacheCorruptChunk;
+                    }
+                },
+                .affine => {
+                    _ = mlx.mlx_array_free(dst.keys_scales);
+                    dst.keys_scales = dst_bufs[base + 2];
+                    dst_bufs[base + 2] = .{ .ctx = null };
+                    _ = mlx.mlx_array_free(dst.keys_biases);
+                    dst.keys_biases = dst_bufs[base + 3];
+                    dst_bufs[base + 3] = .{ .ctx = null };
+                    _ = mlx.mlx_array_free(dst.values_scales);
+                    dst.values_scales = dst_bufs[base + 4];
+                    dst_bufs[base + 4] = .{ .ctx = null };
+                    _ = mlx.mlx_array_free(dst.values_biases);
+                    dst.values_biases = dst_bufs[base + 5];
+                    dst_bufs[base + 5] = .{ .ctx = null };
+                },
             }
             dst.offset = limit;
             dst.initialized = true;
@@ -2548,16 +2563,17 @@ pub const DiskTier = struct {
     fn insertSpecTensors(self: *DiskTier, map: mlx.mlx_map_string_to_array, prefix: []const u8, sc: SpecCommit, s: mlx.mlx_stream) !SpecMeta {
         if (sc.step == 0) return error.DiskCacheEmptyEntry;
         const limit: u32 = @intCast(sc.step);
-        const affine = sc.config.scheme != .off;
+        const is_quant = sc.config.isQuant();
+        const has_biases = sc.config.hasBiases();
         for (sc.entries, 0..) |*entry, li| {
             if (!entry.initialized) continue;
             try self.insertSpecSlice(map, prefix, li, "k", try splitRows(entry.prefix_keys, entry.keys, @intCast(entry.prefix_len), 0, limit, s));
             try self.insertSpecSlice(map, prefix, li, "v", try splitRows(entry.prefix_values, entry.values, @intCast(entry.prefix_len), 0, limit, s));
-            if (affine) {
+            if (is_quant) {
                 try self.insertSpecSlice(map, prefix, li, "ks", try sliceRows(entry.keys_scales, 0, limit, s));
-                try self.insertSpecSlice(map, prefix, li, "kb", try sliceRows(entry.keys_biases, 0, limit, s));
+                if (has_biases) try self.insertSpecSlice(map, prefix, li, "kb", try sliceRows(entry.keys_biases, 0, limit, s));
                 try self.insertSpecSlice(map, prefix, li, "vs", try sliceRows(entry.values_scales, 0, limit, s));
-                try self.insertSpecSlice(map, prefix, li, "vb", try sliceRows(entry.values_biases, 0, limit, s));
+                if (has_biases) try self.insertSpecSlice(map, prefix, li, "vb", try sliceRows(entry.values_biases, 0, limit, s));
             }
         }
         // v5 head half: the QSA raw-key history and pooled bank go in whole.
@@ -2673,10 +2689,10 @@ pub const DiskTier = struct {
             .dflash => "d",
             .mtp => "m",
         };
-        const kinds: []const []const u8 = if (meta.quant.scheme == .off)
-            &.{ "k", "v" }
-        else
-            &.{ "k", "v", "ks", "kb", "vs", "vb" };
+        const kinds: []const []const u8 = kvKinds(meta.quant.scheme);
+        if (meta.quant.scheme == .sym_i8 and (meta.quant.bits != 8 or meta.quant.group_size != kv_quant.sym_i8_group_size)) {
+            return null;
+        }
 
         const entries = self.allocator.alloc(transformer_mod.KVCacheEntry, expected_layers) catch return null;
         for (entries) |*en| en.* = transformer_mod.newEmptyKVEntry();
@@ -2701,34 +2717,65 @@ pub const DiskTier = struct {
                     ok = false; // partial layer = corrupt
                     break :outer;
                 }
-                // transfer the +1 handed by _get, replacing the empty handle
-                switch (ki) {
-                    0 => {
-                        _ = mlx.mlx_array_free(en.keys);
-                        en.keys = arr;
-                    },
-                    1 => {
-                        _ = mlx.mlx_array_free(en.values);
-                        en.values = arr;
-                    },
-                    2 => {
-                        _ = mlx.mlx_array_free(en.keys_scales);
-                        en.keys_scales = arr;
-                    },
-                    3 => {
-                        _ = mlx.mlx_array_free(en.keys_biases);
-                        en.keys_biases = arr;
-                    },
-                    4 => {
-                        _ = mlx.mlx_array_free(en.values_scales);
-                        en.values_scales = arr;
-                    },
-                    5 => {
-                        _ = mlx.mlx_array_free(en.values_biases);
-                        en.values_biases = arr;
-                    },
-                    else => unreachable,
+                if (!validateKvTensorLayout(meta.quant, ki, arr)) {
+                    _ = mlx.mlx_array_free(arr);
+                    ok = false;
+                    break :outer;
                 }
+                // transfer the +1 handed by _get, replacing the empty handle
+                if (meta.quant.scheme == .sym_i8) {
+                    switch (ki) {
+                        0 => {
+                            _ = mlx.mlx_array_free(en.keys);
+                            en.keys = arr;
+                        },
+                        1 => {
+                            _ = mlx.mlx_array_free(en.values);
+                            en.values = arr;
+                        },
+                        2 => {
+                            _ = mlx.mlx_array_free(en.keys_scales);
+                            en.keys_scales = arr;
+                        },
+                        3 => {
+                            _ = mlx.mlx_array_free(en.values_scales);
+                            en.values_scales = arr;
+                        },
+                        else => unreachable,
+                    }
+                } else {
+                    switch (ki) {
+                        0 => {
+                            _ = mlx.mlx_array_free(en.keys);
+                            en.keys = arr;
+                        },
+                        1 => {
+                            _ = mlx.mlx_array_free(en.values);
+                            en.values = arr;
+                        },
+                        2 => {
+                            _ = mlx.mlx_array_free(en.keys_scales);
+                            en.keys_scales = arr;
+                        },
+                        3 => {
+                            _ = mlx.mlx_array_free(en.keys_biases);
+                            en.keys_biases = arr;
+                        },
+                        4 => {
+                            _ = mlx.mlx_array_free(en.values_scales);
+                            en.values_scales = arr;
+                        },
+                        5 => {
+                            _ = mlx.mlx_array_free(en.values_biases);
+                            en.values_biases = arr;
+                        },
+                        else => unreachable,
+                    }
+                }
+            }
+            if (meta.quant.scheme == .sym_i8 and !validateSym8LayerWidths(en.keys, en.keys_scales, en.values, en.values_scales, meta.quant.group_size)) {
+                ok = false;
+                break :outer;
             }
             en.offset = meta.step;
             en.initialized = true;
@@ -2747,11 +2794,13 @@ pub const DiskTier = struct {
                 if (!en.initialized) continue;
                 _ = mlx.mlx_vector_array_append_value(vec, en.keys);
                 _ = mlx.mlx_vector_array_append_value(vec, en.values);
-                if (meta.quant.scheme != .off) {
+                if (meta.quant.isQuant()) {
                     _ = mlx.mlx_vector_array_append_value(vec, en.keys_scales);
-                    _ = mlx.mlx_vector_array_append_value(vec, en.keys_biases);
                     _ = mlx.mlx_vector_array_append_value(vec, en.values_scales);
-                    _ = mlx.mlx_vector_array_append_value(vec, en.values_biases);
+                    if (meta.quant.hasBiases()) {
+                        _ = mlx.mlx_vector_array_append_value(vec, en.keys_biases);
+                        _ = mlx.mlx_vector_array_append_value(vec, en.values_biases);
+                    }
                 }
                 count += 1;
             }
@@ -2874,7 +2923,8 @@ pub const DiskTier = struct {
         var list = std.ArrayList(NamedTensor).empty;
         defer self.freeNamed(&list);
 
-        const affine = config.scheme != .off;
+        const is_quant = config.isQuant();
+        const has_biases = config.hasBiases();
         for (kv_entries, 0..) |*entry, li| {
             if (!entry.initialized) continue;
             if (entry.keep > 0 and !with_rings) continue;
@@ -2883,11 +2933,11 @@ pub const DiskTier = struct {
             const r1: u32 = c1 - @as(u32, @intCast(entry.base));
             try self.appendSlice(&list, li, "k", try splitRows(entry.prefix_keys, entry.keys, @intCast(entry.prefix_len), r0, r1, s));
             try self.appendSlice(&list, li, "v", try splitRows(entry.prefix_values, entry.values, @intCast(entry.prefix_len), r0, r1, s));
-            if (affine) {
+            if (is_quant) {
                 try self.appendSlice(&list, li, "ks", try sliceRows(entry.keys_scales, r0, r1, s));
-                try self.appendSlice(&list, li, "kb", try sliceRows(entry.keys_biases, r0, r1, s));
+                if (has_biases) try self.appendSlice(&list, li, "kb", try sliceRows(entry.keys_biases, r0, r1, s));
                 try self.appendSlice(&list, li, "vs", try sliceRows(entry.values_scales, r0, r1, s));
-                try self.appendSlice(&list, li, "vb", try sliceRows(entry.values_biases, r0, r1, s));
+                if (has_biases) try self.appendSlice(&list, li, "vb", try sliceRows(entry.values_biases, r0, r1, s));
             }
         }
 
@@ -4004,15 +4054,23 @@ pub const DiskTier = struct {
 
     fn moduleQuant(m: module_record.Envelope) !kv_quant.KVQuantConfig {
         const scheme = std.meta.stringToEnum(kv_quant.Scheme, m.scheme) orelse return error.BadModuleHeader;
-        if (scheme == .off) {
-            const dense = kv_quant.KVQuantConfig.dense;
-            if (m.bits != dense.bits or m.group_size != dense.group_size) return error.BadModuleHeader;
-            return dense;
-        }
-        if (scheme != .affine or (m.bits != 4 and m.bits != 8) or m.group_size == 0) return error.BadModuleHeader;
-        var quant = kv_quant.KVQuantConfig.affine(m.bits);
-        quant.group_size = m.group_size;
-        return quant;
+        return switch (scheme) {
+            .off => blk: {
+                const dense = kv_quant.KVQuantConfig.dense;
+                if (m.bits != dense.bits or m.group_size != dense.group_size) return error.BadModuleHeader;
+                break :blk dense;
+            },
+            .affine => blk: {
+                if ((m.bits != 4 and m.bits != 8) or m.group_size == 0) return error.BadModuleHeader;
+                var quant = kv_quant.KVQuantConfig.affine(m.bits);
+                quant.group_size = m.group_size;
+                break :blk quant;
+            },
+            .sym_i8 => blk: {
+                if (m.bits != 8 or m.group_size != kv_quant.sym_i8_group_size) return error.BadModuleHeader;
+                break :blk kv_quant.KVQuantConfig.symI8();
+            },
+        };
     }
 
     fn loadEntry(self: *DiskTier, id: u64) ?LoadedEntry {
@@ -4633,20 +4691,60 @@ fn jsonInt(comptime T: type, obj: std.json.ObjectMap, key: []const u8) ?T {
     return std.math.cast(T, v.integer);
 }
 
+/// Tensor key suffixes persisted per layer for each KV quantization scheme.
+fn kvKinds(scheme: kv_quant.Scheme) []const []const u8 {
+    return switch (scheme) {
+        .off => &.{ "k", "v" },
+        .sym_i8 => &.{ "k", "v", "ks", "vs" },
+        .affine => &.{ "k", "v", "ks", "kb", "vs", "vb" },
+    };
+}
+
+/// Strict dtype and width validation for restored `.sym_i8` tensors.
+fn validateKvTensorLayout(quant: kv_quant.KVQuantConfig, ki: usize, arr: mlx.mlx_array) bool {
+    if (quant.scheme != .sym_i8) return true;
+    if (quant.bits != 8 or quant.group_size != kv_quant.sym_i8_group_size) return false;
+    const shape = mlx.getShape(arr);
+    if (shape.len != 4 or shape[3] <= 0) return false;
+    const dt = mlx.mlx_array_dtype(arr);
+    return switch (ki) {
+        0, 1 => dt == .uint32 and @rem(kv_quant.unpackedDim(shape[3], 8), @as(c_int, @intCast(quant.group_size))) == 0,
+        2, 3 => dt == .float16,
+        else => false,
+    };
+}
+
+fn validateSym8LayerWidths(k: mlx.mlx_array, ks: mlx.mlx_array, v: mlx.mlx_array, vs: mlx.mlx_array, group_size: u32) bool {
+    const gs: c_int = @intCast(group_size);
+    const k_dim = kv_quant.unpackedDim(mlx.getShape(k)[3], 8);
+    const v_dim = kv_quant.unpackedDim(mlx.getShape(v)[3], 8);
+    if (k_dim <= 0 or v_dim <= 0 or @rem(k_dim, gs) != 0 or @rem(v_dim, gs) != 0) return false;
+    return mlx.getShape(ks)[3] == @divExact(k_dim, gs) and mlx.getShape(vs)[3] == @divExact(v_dim, gs);
+}
+
 /// The KV quant config a manifest describes, or null when it is not one this build can hold.
 fn manifestQuant(obj: std.json.ObjectMap) ?kv_quant.KVQuantConfig {
     const scheme_v = obj.get("scheme") orelse return null;
     if (scheme_v != .string) return null;
     const scheme = std.meta.stringToEnum(kv_quant.Scheme, scheme_v.string) orelse return null;
-    if (scheme == .off) return kv_quant.KVQuantConfig.dense;
-    if (scheme != .affine) return null;
-    const bits = jsonInt(u8, obj, "bits") orelse return null;
-    if (bits != 4 and bits != 8) return null;
-    const gs = jsonInt(u32, obj, "group_size") orelse return null;
-    if (gs == 0) return null;
-    var q = kv_quant.KVQuantConfig.affine(bits);
-    q.group_size = gs;
-    return q;
+    return switch (scheme) {
+        .off => kv_quant.KVQuantConfig.dense,
+        .affine => blk: {
+            const bits = jsonInt(u8, obj, "bits") orelse return null;
+            if (bits != 4 and bits != 8) return null;
+            const gs = jsonInt(u32, obj, "group_size") orelse return null;
+            if (gs == 0) return null;
+            var q = kv_quant.KVQuantConfig.affine(bits);
+            q.group_size = gs;
+            break :blk q;
+        },
+        .sym_i8 => blk: {
+            const bits = jsonInt(u8, obj, "bits") orelse return null;
+            const gs = jsonInt(u32, obj, "group_size") orelse return null;
+            if (bits != 8 or gs != kv_quant.sym_i8_group_size) return null;
+            break :blk kv_quant.KVQuantConfig.symI8();
+        },
+    };
 }
 
 fn writeSpecMetaJson(a: std.mem.Allocator, w: *std.ArrayList(u8), name: []const u8, sm: SpecMeta) !void {
@@ -10616,4 +10714,82 @@ test "SSD spec sidecar: corrupt spec.safetensors returns null without leaking ML
     const loaded = tier.loadSpecSnap(0, .mtp, 1, kv_quant.KVQuantConfig.dense);
     try testing.expect(loaded == null);
     try testing.expect(!mlx.errorPending());
+}
+
+test "DiskTier manifestQuant: accepts sym_i8 gs=16 and rejects mismatched bits/group_size" {
+    const parseQ = struct {
+        fn run(json: []const u8) !?kv_quant.KVQuantConfig {
+            var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+            defer p.deinit();
+            return manifestQuant(p.value.object);
+        }
+    }.run;
+    try testing.expectEqual(@as(?kv_quant.KVQuantConfig, kv_quant.KVQuantConfig.symI8()), try parseQ(
+        \\{"scheme":"sym_i8","bits":8,"group_size":16}
+    ));
+    try testing.expectEqual(@as(?kv_quant.KVQuantConfig, null), try parseQ(
+        \\{"scheme":"sym_i8","bits":8,"group_size":64}
+    ));
+    try testing.expectEqual(@as(?kv_quant.KVQuantConfig, null), try parseQ(
+        \\{"scheme":"sym_i8","bits":4,"group_size":16}
+    ));
+    try testing.expectEqual(@as(?kv_quant.KVQuantConfig, kv_quant.KVQuantConfig.affine(8)), try parseQ(
+        \\{"scheme":"affine","bits":8,"group_size":64}
+    ));
+}
+
+test "DiskTier sym_i8: persists and restores 4-tensor chunks (k, v, ks, vs) without biases" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-sym8", 0, 256);
+    defer tier.deinit();
+    tier.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+
+    const cfg = kv_quant.KVQuantConfig.symI8();
+    var src_cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer src_cache.deinit();
+    const shape = [_]c_int{ 1, 2, 512, 64 };
+    var k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k);
+    var v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_ones(&k, &shape, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&v, &shape, 4, .bfloat16, s));
+    {
+        var dv = try src_cache.update(0, k, v, s, 0);
+        dv.deinit();
+    }
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 1);
+    const outcome = try tier.appendCommit(src_cache.entries, src_cache.step, cfg, &tokens, false, null, s);
+    try testing.expectEqual(PersistOutcome.persisted, outcome);
+
+    // Fresh scan from disk recovers sym_i8 entry and isolates it from affine(8) / dense.
+    var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-sym8", 0, 256);
+    defer tier2.deinit();
+    try testing.expect(tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.affine(8), &.{}) == null);
+    try testing.expect(tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, &.{}) == null);
+    const m = tier2.bestMatch(&tokens, false, cfg, &.{}).?;
+    try testing.expectEqual(@as(u32, 512), m.usable);
+
+    var dst_cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer dst_cache.deinit();
+    _ = try tier2.restoreInto(&dst_cache, m.idx, s);
+    try testing.expectEqual(@as(usize, 512), dst_cache.step);
+    try testing.expect(dst_cache.entries[0].initialized);
+    try testing.expect(dst_cache.entries[0].keys_biases.ctx == null);
+    try testing.expect(dst_cache.entries[0].values_biases.ctx == null);
+    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(dst_cache.entries[0].keys));
+    try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(dst_cache.entries[0].keys_scales));
+    var dv = try dst_cache.denseView(0, s);
+    defer dv.deinit();
+    try testing.expect(dv.isSym8());
+    try mlx.check(mlx.mlx_array_eval(dv.k));
+    try mlx.check(mlx.mlx_array_eval(dv.v));
 }

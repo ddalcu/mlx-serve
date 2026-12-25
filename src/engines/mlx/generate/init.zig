@@ -362,6 +362,8 @@ pub fn initWithOptions(
         } else {
             mtp_cache = try options.mtp.?.makeCache(allocator);
         }
+        // Also for a restored prompt with one token left, which appends no history here.
+        mtp_cache.?.bindTrunk(ssm_cp_offset);
     }
     errdefer if (mtp_cache) |*mc| mc.deinit();
 
@@ -592,6 +594,7 @@ pub fn initWithOptions(
                     std.debug.assert(mtp_cache.?.step() == 0);
                     mtp_position_base = ssm_cp_offset + pos;
                     mtp_history_started = true;
+                    mtp_cache.?.bindTrunk(mtp_position_base);
                 }
                 const mtp_mrope_ctx: ?mtp_mod.MropeContext = if (ctx.mrope_pos) |positions| .{
                     .pos = positions,
@@ -953,6 +956,7 @@ pub fn initWithOptions(
                 std.debug.assert(mtp_cache.?.step() == 0);
                 mtp_position_base = ssm_cp_offset + lo;
                 mtp_history_started = true;
+                mtp_cache.?.bindTrunk(mtp_position_base);
             }
             var span_hidden = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(span_hidden);

@@ -299,7 +299,8 @@ pub const LoadedModel = struct {
     /// summed at load time. Zero for non-`.ready` entries.
     bytes_resident: u64,
     /// MLX bytes the load added, measured at ready: above `bytes_resident` when the model fills its own cache
-    /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees.
+    /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees. A media model's are
+    /// measured on CUDA only, and again after each job (`noteMediaBytes`).
     bytes_live: u64 = 0,
     /// Estimated bytes reserved against `ModelRegistry.reserved_bytes` while
     /// this entry is mid-load (`.loading`). Lets concurrent loaders see this
@@ -1362,6 +1363,51 @@ pub const ModelRegistry = struct {
         return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
     }
 
+    /// `lm`'s media job, or its load, moved MLX's active memory from `before` to `after`.
+    pub fn noteMediaBytes(self: *ModelRegistry, io: std.Io, lm: *LoadedModel, before: u64, after: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        // The job may have released another model's set: never less than what this one keeps.
+        lm.bytes_live = @max((lm.bytes_live +| after) -| before, keptSetBytes(lm) orelse 0);
+        self.dropReleasedSetsLocked(lm);
+    }
+
+    /// Frees every media model's idle kept set but the one at plugin handle `keep`; returns the bytes released.
+    pub fn releaseMediaSets(self: *ModelRegistry, io: std.Io, keep: ?*const anyopaque) u64 {
+        const freed = gen_mod.releaseMediaResidency(keep);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.dropReleasedSetsLocked(null);
+        return freed;
+    }
+
+    /// A set can go outside its own model's job, where no measure sees it. `measured` keeps its measure: a load that
+    /// failed can leave bytes without a set.
+    fn dropReleasedSetsLocked(self: *ModelRegistry, measured: ?*const LoadedModel) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.* != measured and keptSetBytes(e.*) == 0) {
+            e.*.bytes_live = 0;
+        };
+    }
+
+    /// Null for a model whose engine keeps no set. Inference thread only, like every change to a set.
+    fn keptSetBytes(lm: *const LoadedModel) ?u64 {
+        return gen_mod.residentSetBytes((lm.media_plugin orelse return null).handle);
+    }
+
+    /// MLX bytes reserved for the loaded models beside `job`. A lazy load's own measure can miss most of its weights.
+    pub fn bytesBeside(self: *ModelRegistry, io: std.Io, job: *const LoadedModel) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var bytes: u64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
+            if (e.* == job or e.*.servesGguf()) continue;
+            if (e.*.state == .ready or e.*.state == .evicting) bytes +|= liveBytesFreed(e.*);
+        }
+        return bytes;
+    }
+
     /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
     /// as make it fit, none when it already fits or when even all of them cannot. Marks each
     /// `.evicting` into `out`. Engines serving mmapped files (llama.cpp) are skipped: their
@@ -2329,6 +2375,25 @@ test "planEvictions: an idle victim's prefix cache counts as freed live memory (
     // 95 live = a's 40 weights + its 50-byte cache + 5: evicting a leaves 5 + 50 <= 100.
     try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(b.id, &buf, 95));
     try testing.expectEqualStrings("a", buf[0].id);
+}
+
+test "bytesBeside counts every other loaded model at its bill or its measure, whichever is larger" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 4, 100, null);
+    defer reg.deinit();
+    const job = try makeReadyStub(reg, "job", 40);
+    try testing.expectEqual(@as(u64, 0), reg.bytesBeside(io, job));
+    const lazy = try makeReadyStub(reg, "lazy", 15);
+    lazy.bytes_live = 7;
+    const cache = try makeReadyStub(reg, "cache", 10);
+    reg.noteMediaBytes(io, cache, 20, 40);
+    reg.noteMediaBytes(io, cache, 60, 58);
+    try testing.expectEqual(@as(u64, 15 + 18), reg.bytesBeside(io, job));
+    // A model on its way out holds its memory until the inference thread unloads it.
+    reg.mutex.lockUncancelable(io);
+    reg.markEvictingLocked(lazy);
+    reg.mutex.unlock(io);
+    try testing.expectEqual(@as(u64, 15 + 18), reg.bytesBeside(io, job));
 }
 
 test "planEvictions: a victim frees the live bytes its load measured, not just its bill (#1064)" {

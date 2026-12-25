@@ -235,6 +235,7 @@ pub const blocks = struct {
         pub const gates = @import("sdk/blocks/attention/gates.zig");
         pub const kv_quant = @import("sdk/blocks/attention/kv_quant.zig");
         pub const kv_quant_attn = @import("sdk/blocks/attention/kv_quant_attn.zig");
+        pub const kv_quant_sym8_attn = @import("sdk/blocks/attention/kv_quant_sym8_attn.zig");
         pub const kv_view = @import("sdk/blocks/attention/kv_view.zig");
         pub const lane_attn = @import("sdk/blocks/attention/lane_attn.zig");
         pub const masks = @import("sdk/blocks/attention/masks.zig");

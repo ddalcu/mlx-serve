@@ -14,6 +14,8 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
   Rank zero alone loads the vision tower; every rank splices the image rows the host sends (`Caps.tensor_media`).
 - **A tensor group copies drafts from the prompt only where layer 0 is GDP** (`tensor_follows_verify`): prompt lookup rolls
   back from that layer's `.state_seq`; without it it replays from before the verify, which a worker cannot follow.
+- **The MTP head is cut like a trunk layer** (`tensor_drafts`, `config.rankHead`): it loads from the whole model's config, and
+  its sums run in the trunk's order. Rank 0 also keeps the whole output layer (`draft_head`), which picks the drafts.
 - **CUDA reads BF16 head weights directly for one row only**. Keep the F32 copy at load so cache planning budgets for multi-row verification.
 - **An affine head's scales load as f32** (`f32HeadScales`): MLX's quantized matmul rounds through the scales' dtype,
   so bf16 scales give bf16 logits whatever `unemb_logits_in_fp32` says.

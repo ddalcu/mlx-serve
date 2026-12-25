@@ -21,17 +21,23 @@ pub const DenseKVView = struct {
     v: mlx.mlx_array,
     owned: bool,
 
-    /// Borrowed quant triples. Set to `.ctx = null` when not applicable
-    /// (scheme == .off). Read-only; the cache owns these handles.
+    /// Borrowed quant arrays. Set to `.ctx = null` when not applicable
+    /// (scheme == .off). For `.sym_i8`, `k_triple_biases`/`v_triple_biases` stay null.
+    /// Read-only; the cache owns these handles.
     k_triple_q: mlx.mlx_array = .{ .ctx = null },
     k_triple_scales: mlx.mlx_array = .{ .ctx = null },
     k_triple_biases: mlx.mlx_array = .{ .ctx = null },
     v_triple_q: mlx.mlx_array = .{ .ctx = null },
     v_triple_scales: mlx.mlx_array = .{ .ctx = null },
     v_triple_biases: mlx.mlx_array = .{ .ctx = null },
-    /// True iff the triple fields above are populated. Lets call sites
-    /// avoid checking `.ctx == null` on every field.
+    /// True strictly iff the `.affine` 6-buffer triple fields above are populated.
+    /// Kept false for `.sym_i8` so affine-only call sites never dereference null biases.
     has_quant_triple: bool = false,
+    /// Storage scheme of the borrowed KV buffers (`.off`, `.affine`, `.sym_i8`).
+    scheme: kv_quant.Scheme = .off,
+    /// Dense activation dtype to reconstruct when lazily dequantizing `.sym_i8`
+    /// (FP16 scales do not imply the dense activation dtype).
+    dense_dtype: mlx.mlx_dtype = .bfloat16,
     /// Quant params copied off the cache config so call sites don't need
     /// a pointer to it.
     bits: u8 = 0,
@@ -51,13 +57,25 @@ pub const DenseKVView = struct {
 
     pub fn deinit(self: *DenseKVView) void {
         if (self.owned) {
-            _ = mlx.mlx_array_free(self.k);
-            _ = mlx.mlx_array_free(self.v);
+            if (self.k.ctx != null) _ = mlx.mlx_array_free(self.k);
+            if (self.v.ctx != null) _ = mlx.mlx_array_free(self.v);
             self.k = mlx.mlx_array_new();
             self.v = mlx.mlx_array_new();
             self.owned = false;
         }
-        // Triple fields are non-owning borrows — never free.
+        // Triple / sym8 fields are non-owning borrows — never free.
+    }
+
+    pub fn isSym8(self: DenseKVView) bool {
+        return self.scheme == .sym_i8 and
+            self.k_triple_q.ctx != null and
+            self.k_triple_scales.ctx != null and
+            self.v_triple_q.ctx != null and
+            self.v_triple_scales.ctx != null;
+    }
+
+    pub fn isQuant(self: DenseKVView) bool {
+        return self.has_quant_triple or self.isSym8();
     }
 
     pub fn kTriple(self: DenseKVView) kv_quant.BorrowedTriple {
@@ -65,6 +83,38 @@ pub const DenseKVView = struct {
     }
     pub fn vTriple(self: DenseKVView) kv_quant.BorrowedTriple {
         return .{ .q = self.v_triple_q, .scales = self.v_triple_scales, .biases = self.v_triple_biases };
+    }
+    pub fn kSym8(self: DenseKVView) kv_quant.BorrowedSym8 {
+        return .{ .q = self.k_triple_q, .scales = self.k_triple_scales };
+    }
+    pub fn vSym8(self: DenseKVView) kv_quant.BorrowedSym8 {
+        return .{ .q = self.v_triple_q, .scales = self.v_triple_scales };
+    }
+
+    /// Return dense `[B, H, T, D]` K/V, lazily dequantizing on demand when deferred (`k.ctx == null`).
+    pub fn dense(self: *DenseKVView, s: mlx.mlx_stream) !struct { k: mlx.mlx_array, v: mlx.mlx_array } {
+        if (self.k.ctx != null and self.v.ctx != null) {
+            return .{ .k = self.k, .v = self.v };
+        }
+        if (self.isSym8()) {
+            const dk = try kv_quant.dequantizeSymI8(s, self.k_triple_q, self.k_triple_scales, self.group_size, self.dense_dtype);
+            errdefer _ = mlx.mlx_array_free(dk);
+            const dv = try kv_quant.dequantizeSymI8(s, self.v_triple_q, self.v_triple_scales, self.group_size, self.dense_dtype);
+            self.k = dk;
+            self.v = dv;
+            self.owned = true;
+            return .{ .k = dk, .v = dv };
+        }
+        if (self.has_quant_triple) {
+            const dk = try kv_quant.dequantizeAffine(s, self.k_triple_q, self.k_triple_scales, self.k_triple_biases, self.group_size, self.bits);
+            errdefer _ = mlx.mlx_array_free(dk);
+            const dv = try kv_quant.dequantizeAffine(s, self.v_triple_q, self.v_triple_scales, self.v_triple_biases, self.group_size, self.bits);
+            self.k = dk;
+            self.v = dv;
+            self.owned = true;
+            return .{ .k = dk, .v = dv };
+        }
+        return .{ .k = self.k, .v = self.v };
     }
 };
 
