@@ -324,9 +324,7 @@ pub const Slot = struct {
             .allocator = allocator,
             .io = io,
             .model = params.model,
-            // A partial hybrid prefill changes rounding at the split. A seeded
-            // speech replay must not depend on which prior turns are resident.
-            .prefix_cache = if (params.speech != null and params.sampling.seed != null) null else params.prefix_cache orelse params.model.prefix_cache,
+            .prefix_cache = params.prefix_cache orelse params.model.prefix_cache,
             .cache = cache,
             .moe_seq_offset = 0,
             .ssm_entries = ssm_entries,
@@ -768,7 +766,7 @@ pub const Slot = struct {
 
 // ── tests ──
 
-test "speech with an explicit seed bypasses the model and request prefix caches" {
+test "a slot reads and writes its model's prefix cache, or the one its request brought" {
     const testing = std.testing;
     var of_model = prefix_cache_mod.HotPrefixCache.init(testing.allocator, 1);
     defer of_model.deinit();
@@ -789,18 +787,6 @@ test "speech with an explicit seed bypasses the model and request prefix caches"
     const own = try Slot.init(testing.allocator, testing.io, &cfg, with_own, .dense);
     defer own.deinit();
     try testing.expectEqual(&of_request, own.prefix_cache.?);
-    with_own.speech = .{};
-    const spoken = try Slot.init(testing.allocator, testing.io, &cfg, with_own, .dense);
-    defer spoken.deinit();
-    try testing.expectEqual(&of_request, spoken.prefix_cache.?);
-    with_own.sampling.seed = 42;
-    const replay = try Slot.init(testing.allocator, testing.io, &cfg, with_own, .dense);
-    defer replay.deinit();
-    try testing.expect(replay.prefix_cache == null);
-    with_own.speech = null;
-    const seeded_text = try Slot.init(testing.allocator, testing.io, &cfg, with_own, .dense);
-    defer seeded_text.deinit();
-    try testing.expectEqual(&of_request, seeded_text.prefix_cache.?);
     lm.prefix_cache = null;
     const none = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer none.deinit();

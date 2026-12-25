@@ -76,11 +76,11 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
     if (lm.media_plugin) |p| {
         req.peak_bytes = p.requestPeak(body);
         if (route == .speech) {
-            const grouped = req.peak_bytes != 0 and plugin_http.canBatchSpeech(allocator, body, p);
-            if (grouped or plugin_http.canTick(allocator, body, p)) {
+            req.join_bytes = plugin_http.speechJoinBytes(allocator, body, p);
+            if (req.join_bytes != 0 or plugin_http.canTick(allocator, body, p)) {
                 job.live = .{};
                 req.stream_slot = &job.live.?.state;
-                if (grouped) req.merge = .{ .run_many = genJobRunMany, .weight = 1 };
+                if (req.join_bytes != 0) req.merge = .{ .run_many = genJobRunMany, .weight = 1 };
             }
         }
     }

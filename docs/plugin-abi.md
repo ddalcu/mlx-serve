@@ -1362,7 +1362,7 @@ A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps
 | `extras` | `?*const fn (e: *anyopaque, out: *Str) callconv(.c) void` | `null` | The last job's extra response members (`,"key":value`, valid as `encode`'s result) that a streamed audio result's `complete` event carries beside the WAV; null or empty = none. |
 | `pcm_tick` | `?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict` | `null` | Raw PCM only. Advance one frame on the inference thread. Null state starts a stream. Release and clear it at EOS, cancellation or error. |
 | `speech_batch` | `?*const fn (*anyopaque, Span(SpeechJob)) callconv(.c) void` | `null` | Advance up to max_speakers WAV jobs on one model. Optional tail. |
-| `can_batch_speech` | `?*const fn (*const anyopaque) callconv(.c) bool` | `null` | Query the loaded pack before choosing the frame scheduler. Read-only, no MLX calls. |
+| `speech_join_bytes` | `?*const fn (*const anyopaque, body: Str) callconv(.c) u64` | `null` | What this request takes joining a running `speech_batch`, in bytes; 0 = it runs on its own. Asked before choosing the frame scheduler: read-only, no MLX calls. |
 
 ## `quant.zig`
 

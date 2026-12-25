@@ -386,6 +386,38 @@ test "stella plugin: a session's chunks continue one timeline, and reset starts 
     try testing.expectEqual(@as(u32, 0), d.start);
 }
 
+test "stella sessions: a full house refuses a new timeline, final frees its slot and an idle one is recycled" {
+    var e: Engine = .{ .flow = undefined, .wavlm_w = undefined, .pack = undefined, .s = undefined, .owns_stream = false };
+    defer {
+        for (e.sessions.items) |*slot| slot.session.deinit(gpa);
+        e.sessions.deinit(gpa);
+    }
+    var once: stream.Session = .{};
+    const ask = struct {
+        fn ask(engine: *Engine, spare: *stream.Session, id: usize, extra: []const u8) !*stream.Session {
+            var buf: [96]u8 = undefined;
+            const json = try std.fmt.bufPrint(&buf, "{{\"session\":\"s{d}\"{s}}}", .{ id, extra });
+            const params = config.parseParams(json, 6).ok;
+            return engine.session(&params, spare);
+        }
+    }.ask;
+    for (0..max_sessions) |i| _ = try ask(&e, &once, i, "");
+    try testing.expectError(error.SessionsBusy, ask(&e, &once, max_sessions, ""));
+
+    // A closing socket's `reset` and `final` give the slot back without taking another.
+    try testing.expectEqual(&once, try ask(&e, &once, 3, ",\"reset\":true,\"final\":true"));
+    try testing.expectEqual(max_sessions - 1, e.sessions.items.len);
+    try testing.expectEqual(&once, try ask(&e, &once, 99, ",\"final\":true"));
+    _ = try ask(&e, &once, max_sessions, "");
+
+    for (e.sessions.items) |*slot| slot.used += idle_ms;
+    e.sessions.items[5].used -= 2 * idle_ms;
+    const idle = &e.sessions.items[5];
+    try testing.expectEqual(&idle.session, try ask(&e, &once, 100, ""));
+    try testing.expectEqualStrings("s100", idle.id());
+    try testing.expectError(error.SessionsBusy, ask(&e, &once, 101, ""));
+}
+
 test "stella plugin: a whole clip yields between its stages, also to its own engine, and stops when the client leaves" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

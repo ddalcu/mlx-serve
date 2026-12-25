@@ -119,6 +119,11 @@ fn firstMedia(sch: *Scheduler) ?usize {
     return null;
 }
 
+/// What a stream adds beside the ones running: its pack's figure for a batch, else its own whole peak.
+fn joinCost(r: *const GenRequest) u64 {
+    return if (r.join_bytes != 0) r.join_bytes else r.peak_bytes;
+}
+
 fn fitsAnother(sch: *Scheduler, peak: u64, reserved: u64) bool {
     if (peak == 0) return false;
     const active = system.memoryNow().active;
@@ -336,7 +341,7 @@ fn runSpeechStreams(sch: *Scheduler, first: *GenRequest, gy: ?*GenYield) *GenReq
     var n: usize = 1;
     // Compaction preserves order. Survivors from the first group always
     // occupy the front of the array, without retaining any completed request.
-    const first_peak_known = first.peak_bytes != 0;
+    const first_cost_known = joinCost(first) != 0;
     const continuous = group != null and gy != null and !gy.?.decode_only;
     var original: usize = 1;
     var admitted: usize = 1;
@@ -344,17 +349,17 @@ fn runSpeechStreams(sch: *Scheduler, first: *GenRequest, gy: ?*GenYield) *GenReq
     while (n != 0) {
         // Give every speaker a frame before serving the next motion chunk.
         if (gy != null) runLiveBatch(sch, 1);
-        if (first_peak_known and n < limit and (original != 0 or continuous) and !sch.shutdown.load(.acquire)) {
+        if (first_cost_known and n < limit and (original != 0 or continuous) and !sch.shutdown.load(.acquire)) {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
             const at = firstMedia(sch) orelse sch.gen_queue.items.len;
             while (n < limit and at < sch.gen_queue.items.len) {
                 const next = sch.gen_queue.items[at];
-                if (next.model != streams[0].model or next.stream_slot == null or next.peak_bytes == 0) break;
+                if (next.model != streams[0].model or next.stream_slot == null or joinCost(next) == 0) break;
                 const next_group = if (next.merge) |m| m.run_many else null;
-                if (next_group != group or !fitsAnother(sch, next.peak_bytes, sch.gen_reserve_bytes)) break;
+                if (next_group != group or !fitsAnother(sch, joinCost(next), sch.gen_reserve_bytes)) break;
                 streams[n] = sch.gen_queue.orderedRemove(at);
-                sch.gen_reserve_bytes +|= next.peak_bytes;
+                sch.gen_reserve_bytes +|= joinCost(next);
                 n += 1;
                 admitted += 1;
                 if (admitted <= limit) original += 1;
@@ -383,7 +388,7 @@ fn runSpeechStreams(sch: *Scheduler, first: *GenRequest, gy: ?*GenYield) *GenReq
                 keep += 1;
             } else {
                 if (keep == 0 and i + 1 == n) return r;
-                sch.gen_reserve_bytes -= r.peak_bytes;
+                sch.gen_reserve_bytes -|= joinCost(r);
                 finishRequest(sch, r);
             }
         }
@@ -490,6 +495,21 @@ test "grouped speech: refill freed slots without passing another model or exceed
     try testing.expectEqualSlices(usize, &.{ 8, 8, 3, 1 }, widths.items);
     try testing.expectEqual(@as(usize, 0), sch.gen_queue.items.len);
     try testing.expectEqual(@as(u64, 1), sch.gen_reserve_bytes);
+
+    // A batch pack's plain requests bill no peak of their own, only what joining
+    // takes; the first one's reservation outlives them.
+    widths.clearRetainingCapacity();
+    sch.gen_reserve_bytes = 9;
+    for (reqs[0..3], jobs[0..3], 0..) |*r, *j, i| {
+        r.peak_bytes = 0;
+        r.join_bytes = 1;
+        r.done = false;
+        j.ticks = 2;
+        if (i > 0) try sch.gen_queue.append(testing.allocator, r);
+    }
+    try testing.expect(runSpeechStreams(&sch, &reqs[0], null) == &reqs[2]);
+    try testing.expectEqualSlices(usize, &.{ 3, 3 }, widths.items);
+    try testing.expectEqual(@as(u64, 9), sch.gen_reserve_bytes);
 }
 
 test "a media job on CUDA throttles MLX at its estimated peak; Metal keeps MLX's limit" {

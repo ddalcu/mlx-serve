@@ -222,8 +222,9 @@ pub const MediaTable = extern struct {
     pcm_tick: ?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict = null,
     /// Advance up to max_speakers WAV jobs on one model. Optional tail.
     speech_batch: ?*const fn (*anyopaque, Span(SpeechJob)) callconv(.c) void = null,
-    /// Query the loaded pack before choosing the frame scheduler. Read-only, no MLX calls.
-    can_batch_speech: ?*const fn (*const anyopaque) callconv(.c) bool = null,
+    /// What this request takes joining a running `speech_batch`, in bytes; 0 = it runs on its own. Asked before
+    /// choosing the frame scheduler: read-only, no MLX calls.
+    speech_join_bytes: ?*const fn (*const anyopaque, body: Str) callconv(.c) u64 = null,
     pub const min_size = @offsetOf(MediaTable, "pcm_tick");
 };
 

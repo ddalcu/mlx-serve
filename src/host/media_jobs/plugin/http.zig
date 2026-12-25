@@ -152,19 +152,18 @@ fn wantsPcm(a: std.mem.Allocator, body: []const u8) bool {
 
 /// Streamed WAVs keep their own progress channel. Requests needing the
 /// normal PCM, adapter or warm-up handling stay on the single-job path.
-pub fn canBatchSpeech(a: std.mem.Allocator, body: []const u8, e: *Engine) bool {
+pub fn speechJoinBytes(a: std.mem.Allocator, body: []const u8, e: *Engine) u64 {
     const t = e.table;
     if (t.size < @sizeOf(abi.MediaTable) or t.speech_batch == null or t.set_loras != null or t.extras != null or
-        e.caps.pcm_stream or !e.caps.routes.speech or !mlx.metalKernelsAvailable()) return false;
-    const supported = t.can_batch_speech orelse return false;
-    if (!supported(e.handle)) return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return false;
+        e.caps.pcm_stream or !e.caps.routes.speech or !mlx.metalKernelsAvailable()) return 0;
+    const join = t.speech_join_bytes orelse return 0;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return 0;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
+    if (parsed.value != .object) return 0;
     const obj = parsed.value.object;
-    for (obj.keys()) |k| if (std.mem.startsWith(u8, k, "lora_") or std.mem.eql(u8, k, "warm_only")) return false;
-    const format = obj.get("response_format") orelse return true;
-    return format == .string and std.mem.eql(u8, format.string, "wav");
+    for (obj.keys()) |k| if (std.mem.startsWith(u8, k, "lora_") or std.mem.eql(u8, k, "warm_only")) return 0;
+    if (obj.get("response_format")) |format| if (format != .string or !std.mem.eql(u8, format.string, "wav")) return 0;
+    return join(e.handle, .of(body));
 }
 
 fn speechDone(ctx: *anyopaque, verdict: abi.Verdict, wav: abi.Str) callconv(.c) void {
@@ -454,19 +453,7 @@ const Sink = struct {
     fn writePcm(self: *Sink, pcm: []const u8) !void {
         if (pcm.len == 0) return;
         try self.begin();
-        const conn = self.sctx.conn;
-        if (self.sctx.stream) {
-            const encoder = std.base64.standard.Encoder;
-            const data = try std.heap.c_allocator.alloc(u8, encoder.calcSize(pcm.len));
-            defer std.heap.c_allocator.free(data);
-            try conn.writeAllNoFlush("data: {\"type\":\"audio\",\"format\":\"pcm16\",\"sample_rate\":24000,\"data\":\"");
-            try conn.writeAllNoFlush(encoder.encode(data, pcm));
-            return conn.writeAll("\"}\n\n");
-        }
-        var size: [24]u8 = undefined;
-        try conn.writeAllNoFlush(try std.fmt.bufPrint(&size, "{x}\r\n", .{pcm.len}));
-        try conn.writeAllNoFlush(pcm);
-        try conn.writeAll("\r\n");
+        try gen.sendAudioFrame(std.heap.c_allocator, self.sctx.conn, self.sctx.stream, 24000, pcm);
     }
 
     fn begin(self: *Sink) !void {
@@ -476,7 +463,7 @@ const Sink = struct {
             try self.sctx.conn.writeAll(sse.headers);
             self.sctx.conn.sse_headers_sent = true;
         } else if (self.live) {
-            try self.sctx.conn.writeAll("HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+            try self.sctx.conn.writeAll(gen.PCM_STREAM_HEAD);
         }
     }
 
@@ -662,8 +649,8 @@ test "plugin arm: grouped speech keeps progress, WAVs and refusals with their ow
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const Run = struct {
-        fn supported(_: *const anyopaque) callconv(.c) bool {
-            return true;
+        fn joinBytes(_: *const anyopaque, _: abi.Str) callconv(.c) u64 {
+            return 7;
         }
         fn batch(_: *anyopaque, items: abi.Span(abi.SpeechJob)) callconv(.c) void {
             const callers = items.slice();
@@ -684,20 +671,20 @@ test "plugin arm: grouped speech keeps progress, WAVs and refusals with their ow
     };
     var t = Fake.table(.audio, false);
     t.speech_batch = Run.batch;
-    t.can_batch_speech = Run.supported;
+    t.speech_join_bytes = Run.joinBytes;
     const e = try fakeEngine(&tmp, &t);
     defer e.deinit();
     e.caps.routes.speech = true;
-    try testing.expectEqual(mlx.metalKernelsAvailable(), canBatchSpeech(a, "{}", e));
-    t.can_batch_speech = null;
-    try testing.expect(!canBatchSpeech(a, "{}", e));
-    t.can_batch_speech = Run.supported;
+    try testing.expectEqual(if (mlx.metalKernelsAvailable()) @as(u64, 7) else 0, speechJoinBytes(a, "{}", e));
+    t.speech_join_bytes = null;
+    try testing.expectEqual(0, speechJoinBytes(a, "{}", e));
+    t.speech_join_bytes = Run.joinBytes;
     var metrics = metrics_mod.Metrics.init();
     server_mod.g_metrics = &metrics;
     defer server_mod.g_metrics = null;
-    try testing.expect(!canBatchSpeech(a, "{\"response_format\":\"pcm\"}", e));
-    try testing.expect(!canBatchSpeech(a, "{\"lora_path\":\"test\"}", e));
-    try testing.expect(!canBatchSpeech(a, "{\"warm_only\":true}", e));
+    try testing.expectEqual(0, speechJoinBytes(a, "{\"response_format\":\"pcm\"}", e));
+    try testing.expectEqual(0, speechJoinBytes(a, "{\"lora_path\":\"test\"}", e));
+    try testing.expectEqual(0, speechJoinBytes(a, "{\"warm_only\":true}", e));
     const got = try captureMany(a, 2, Run.run, .{ e, a });
     defer for (got) |g| a.free(g);
     try testing.expect(std.mem.indexOf(u8, got[0], "Generating audio") != null);

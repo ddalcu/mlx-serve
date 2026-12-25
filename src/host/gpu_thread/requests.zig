@@ -142,6 +142,8 @@ pub const GenRequest = struct {
     /// This job's own MLX peak when the request moves it (a 1536 cascade peaks 12 GB above a 1024 one);
     /// 0 bills the model's resident estimate.
     peak_bytes: u64 = 0,
+    /// What this speech job adds to a running batch (`speech_join_bytes`); 0 adds its `peak_bytes`.
+    join_bytes: u64 = 0,
     /// A short job a live stream waits on (a motion chunk): queued ahead of other media jobs, and run between a
     /// media job's steps and at a prefill's chunk boundaries.
     live: bool = false,

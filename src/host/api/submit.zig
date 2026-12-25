@@ -26,7 +26,12 @@ const MropeData = @import("../media/encode.zig").MropeData;
 const SpeechRequest = @import("../../sdk/request/speech.zig").Request;
 
 /// Atomic reasoning replay decodes the emitted IDs itself.
-const Output = union(enum) { text, token_ids, partial_ids: *const std.atomic.Value(bool), speech: SpeechRequest };
+const Output = union(enum) { text, token_ids, partial_ids: *const std.atomic.Value(bool), speech: Speech };
+const Speech = struct {
+    request: SpeechRequest = .{},
+    /// Sends the samples out as they become final; the result still holds them all.
+    live: ?*@import("speech_stream.zig").Live = null,
+};
 
 /// Run a non-streaming generation through the scheduler. Returns the same
 /// shape as `generate.generate` so the calling handler's response builder
@@ -112,7 +117,7 @@ pub fn nonStreamingViaScheduler(
         .logprobs_n = logprobs_n,
         .prompt_logprobs = prompt_logprobs,
         .kv_quant_config = kv_quant_override,
-        .speech = if (output == .speech) output.speech else null,
+        .speech = if (output == .speech) output.speech.request else null,
     });
     defer running.done();
     const slot = running.stream;
@@ -142,6 +147,11 @@ pub fn nonStreamingViaScheduler(
                 }
             }
             continue :wait;
+        };
+        if (output == .speech) if (output.speech.live) |live| live.send(allocator, slot) catch {
+            slot.cancel();
+            client_gone = true;
+            break :wait;
         };
         switch (nr) {
             .token => |t| try output_ids.append(allocator, t),

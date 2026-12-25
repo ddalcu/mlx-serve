@@ -27,7 +27,7 @@ pub const table = abi.MediaTable{
     .step = &step,
     .encode = &encode,
     .speech_batch = speechBatch,
-    .can_batch_speech = canBatchSpeech,
+    .speech_join_bytes = joinBytes,
 };
 
 const gpa = std.heap.c_allocator;
@@ -66,9 +66,12 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     return e;
 }
 
-fn canBatchSpeech(ep: *const anyopaque) callconv(.c) bool {
+/// A speaker more in a batch: its talker KV (K and V, f32) at the frame cap, and its clip's encode.
+fn joinBytes(ep: *const anyopaque, body: abi.Str) callconv(.c) u64 {
     const e: *const Engine = @ptrCast(@alignCast(ep));
-    return e.grouped;
+    if (!e.grouped) return 0;
+    const c = &e.synth.model.cfg;
+    return @as(u64, 2 * @sizeOf(f32) * max_frames) * c.t_layers * c.t_kv * c.t_head_dim + config.clipPeak(body.slice());
 }
 
 fn unload(ep: *anyopaque) callconv(.c) void {
@@ -179,7 +182,7 @@ fn speechBatch(ep: *anyopaque, group: abi.Span(abi.SpeechJob)) callconv(.c) void
     const requests = group.slice();
     if (e.batch == null) {
         e.batch = tts.TtsModel.VoiceBatch.init(m) catch |err| {
-            for (requests) |*r| r.finish(r.ctx, job.failure(err, "predictor setup failed"), .{});
+            for (requests) |*r| finishVoice(r, job.failure(err, "predictor setup failed"), .{});
             return;
         };
     }
