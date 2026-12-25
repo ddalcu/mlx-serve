@@ -78,19 +78,34 @@ pub fn runDspine2Groups(sch: *Scheduler, slots: []*Slot) !void {
             return @intFromPtr(a.model) < @intFromPtr(b.model);
         }
     }.lt);
+    // More than `MAX_SLOTS` slots for one model (e.g. 16 concurrent): the tick runs ONE
+    // sub-group and rotates the window, so every slot drafts every other tick. Two group
+    // rounds in the same tick measured ~7x a single round (their verify/pool work overlaps
+    // on the shared trunk, and `ssm_group` holds one verify phase at a time).
+    const R = struct {
+        var off: usize = 0;
+    };
     var start: usize = 0;
     while (start < slots.len) {
         var end = start + 1;
         while (end < slots.len and slots[end].model == slots[start].model) end += 1;
-        var g0 = start;
-        while (g0 < end) {
-            const sub = slots[g0..@min(end, g0 + MAX_SLOTS)];
-            if (sub.len == 1) {
-                try runSingleDecodeTick(sch, sub[0]);
-            } else {
-                try runGroupTick(sch, sub);
+        const run = slots[start..end];
+        if (run.len > MAX_SLOTS) {
+            const off = R.off % run.len;
+            std.mem.rotate(*Slot, run, off);
+            R.off = (off + MAX_SLOTS) % run.len;
+            try runGroupTick(sch, run[0..MAX_SLOTS]);
+        } else {
+            var g0: usize = 0;
+            while (g0 < run.len) {
+                const sub = run[g0..@min(run.len, g0 + MAX_SLOTS)];
+                if (sub.len == 1) {
+                    try runSingleDecodeTick(sch, sub[0]);
+                } else {
+                    try runGroupTick(sch, sub);
+                }
+                g0 += sub.len;
             }
-            g0 += sub.len;
         }
         start = end;
     }
