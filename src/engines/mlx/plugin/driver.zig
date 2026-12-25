@@ -3209,12 +3209,7 @@ const PrefixRanks = struct {
     }
     fn keep(r: *PrefixRanks, slot: *Slot, how: fn (*@import("../scheduler.zig").Scheduler, *Slot) void) !bool {
         for (&r.models) |*m| m.captured = true;
-        var sch: @import("../scheduler.zig").Scheduler = undefined;
-        sch.hot_prefix_cache = null;
-        sch.metrics = null;
-        sch.io = std.testing.io;
-        sch.digest_mu = .init;
-        sch.hot_cache_digests = &.{};
+        var sch = @import("../commit.zig").cacheScheduler(std.testing.allocator);
         var gen: @import("../generate.zig").Generator = undefined;
         gen.ctx.plugin_slot = slot.ctx.plugin_slot;
         gen.generated_ids = .empty;

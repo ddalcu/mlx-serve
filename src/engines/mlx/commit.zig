@@ -199,6 +199,24 @@ pub fn commitModuleBoundary(slot: *Slot, prompt: []const u32, id: u32, binding: 
     return if (st == .ok) .{ .seq = st.ok.seq, .entry_id = st.ok.entry_id, .disk_id = st.ok.disk_id } else .{};
 }
 
+/// Marks the entries of `slot`'s cache that the other requests in line go on from, before `slot` makes room there. A
+/// mark stands until the next look. Images are not looked at: their entries are not matched by token alone.
+pub fn noteAwaited(sch: *Scheduler, slot: *const Slot) void {
+    const hc = slot.prefix_cache orelse return;
+    hc.clearAwaited();
+    var place: u32 = 0;
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    for ([_][]const *Slot{ sch.prefilling[sch.prefilling_from..sch.n_prefilling], sch.pending.items }) |line| for (line) |s| {
+        if (s == slot or s.prefix_cache != hc or s.skip_prefix_cache or s.cancelled.load(.acquire)) continue;
+        if (s.media.len > 0 or s.vision_embeddings != null) continue;
+        const binding = prefix_cache_mod.ModuleBinding.forVariant(s.model.transformer orelse continue, s.cache_variant);
+        if (binding == null and s.cache_variant != 0) continue;
+        place += 1;
+        hc.awaitEntry(binding, s.full_prompt, s.has_tools, s.cache.config, s.ssm_entries != null, place);
+    };
+}
+
 /// The prompt boundary goes to the cache as soon as the prompt is read: a request with the same prompt that waits
 /// behind this one restores it instead of reading it again. `commitSlotIfApplicable` adds the decode end.
 pub fn commitPromptBoundary(sch: *Scheduler, slot: *Slot) void {
@@ -212,6 +230,7 @@ pub fn commitPromptBoundary(sch: *Scheduler, slot: *Slot) void {
     if (binding.xfm.plugin.?.host_prefix != null) if (@import("scheduler.zig").prefill_admission_fits) |fits| if (slot.model.config) |cfg| {
         if (!fits(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, 0, 0, false, slot.enable_mtp)) return;
     };
+    noteAwaited(sch, slot);
     slot.module_boundary = commitModuleBoundary(slot, slot.full_prompt, gen.ctx.plugin_slot, binding, hc);
     if (slot.module_boundary) |b| {
         hc.holdModuleBoundary(b, true);
@@ -254,6 +273,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     // `finishSlot` can be reached on an EOS the failing forward itself produced, before the
     // tick wrapper reads the latch: an unread latch means the KV under this commit may be garbage.
     if (mlx.errorPending()) return;
+    noteAwaited(sch, slot);
     if (slot.model.transformer) |xfm| if (prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant)) |binding| {
         if (slot.cancelled.load(.acquire)) {
             if (binding.peer == null) commitCancelledModule(sch, slot, xfm, binding, hc);
@@ -536,6 +556,10 @@ pub fn cacheScheduler(a: std.mem.Allocator) Scheduler {
     sch.reclaimable_hot_cache_bytes = .init(0);
     sch.hot_cache_parked_bytes = .init(0);
     sch.hot_cache_checked_out_bytes = .init(0);
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    sch.prefilling_from = 0;
+    sch.n_prefilling = 0;
     return sch;
 }
 
@@ -802,6 +826,71 @@ test "commitPromptBoundary: a prompt is in the cache before its answer, and leav
         try testing.expectEqual(waiting.entry_id, prompt_hit.?.entry_id);
         try testing.expectEqual(@as(usize, 6), turn_hit.?.n);
         for (hc.entries.items) |e| try testing.expect(!e.module.?.answering);
+    }
+}
+
+test "commitPromptBoundary: a saved prompt that a request in line goes on from leaves last" {
+    const a = testing.allocator;
+    var prompts = [_][4]u32{ .{ 1, 2, 3, 4 }, .{ 5, 6, 7, 8 }, .{ 9, 10, 11, 12 } };
+    var turns = [_][6]u32{ .{ 1, 2, 3, 4, 20, 21 }, .{ 5, 6, 7, 8, 20, 21 } };
+    const Case = enum { none, first, both, skips, cancelled, prefilling };
+    for (std.enums.values(Case)) |case| {
+        var fake: DecodeEndFake = .{ .allocator = a };
+        var bound: plugin_driver.Bound = .{ .table = &DecodeEndFake.table, .model = &fake };
+        var xfm: transformer_mod.Transformer = undefined;
+        xfm.plugin = &bound;
+        const binding = prefix_cache_mod.ModuleBinding.init(&xfm).?;
+        var hc = prefix_cache_mod.HotPrefixCache.init(a, 2);
+        defer hc.deinit();
+        var sch = cacheScheduler(a);
+        defer sch.pending.deinit(a);
+        var lm: std.meta.Child(@FieldType(Slot, "model")) = undefined;
+        lm.transformer = &xfm;
+        var slots: [5]Slot = undefined;
+        for (&slots, 0..) |*slot, i| {
+            slot.model = &lm;
+            slot.prefix_cache = &hc;
+            slot.module_boundary = null;
+            slot.error_code = null;
+            slot.cancelled = .init(false);
+            slot.skip_prefix_cache = false;
+            slot.cache_variant = 0;
+            slot.full_prompt = if (i < 3) &prompts[i] else &turns[i - 3];
+            slot.vision_embeddings = null;
+            slot.media = &.{};
+            slot.ssm_entries = null;
+            slot.has_tools = false;
+            slot.cache.config = .dense;
+            slot.cache_key = 1;
+            slot.session = 0;
+            slot.legacy_gen = @as(Generator, undefined);
+            slot.legacy_gen.?.ctx.plugin_slot = 1;
+        }
+        for (slots[0..3], 0..) |*slot, i| {
+            // The third prompt is saved while the next turns of the others wait.
+            if (i == 2) switch (case) {
+                .none => {},
+                .prefilling => {
+                    sch.prefilling[0] = &slots[3];
+                    sch.n_prefilling = 1;
+                },
+                else => {
+                    slots[3].skip_prefix_cache = case == .skips;
+                    slots[3].cancelled = .init(case == .cancelled);
+                    try sch.pending.append(a, &slots[3]);
+                    if (case == .both) try sch.pending.append(a, &slots[4]);
+                },
+            };
+            fake.last_ids = slot.full_prompt[0..3];
+            commitPromptBoundary(&sch, slot);
+            // Its answer ended.
+            if (slot.module_boundary) |b| hc.holdModuleBoundary(b, false);
+        }
+        const kept = for (prompts[0..2], 0..) |*p, i| {
+            if (hc.findWholeModuleMatch(binding, p, false, &.{}, null, .dense) != null) break i;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, if (case == .first or case == .both or case == .prefilling) 0 else 1), kept);
+        try testing.expect(hc.findWholeModuleMatch(binding, &prompts[2], false, &.{}, null, .dense) != null);
     }
 }
 

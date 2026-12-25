@@ -4,7 +4,8 @@
 # (`requestCacheKey`: prompt_cache_key > metadata.user_id > system-prompt hash > anonymous), so the sweep evicts only
 # its own documents. [1] turn 2 is warm (cached_tokens > 1000); [2] six docs keyed "batch", turn 3 still warm; [3] every
 # sweep eviction names the batch key; [4] six unkeyed, system-less docs, turn 4 still warm; [5] that control sweep
-# evicts key-0 entries. Only the NEWEST conversation entry is the bar (a turn may evict its own stale entry; a tie
+# evicts key-0 entries; [6] on a 2-entry cache that serves one request at a time, conversation A's next turn waits while
+# C answers: C's save evicts B, not A. Only the NEWEST conversation entry is the bar (a turn may evict its own stale entry; a tie
 # between groups falls back to plain LRU).
 #
 #   ./tests/test_prefix_cache_workloads.sh [/path/to/model] [port]
@@ -118,5 +119,30 @@ if [ "$anon_evicted" = "1" ]; then
 else
     echo -e "${RED}FAIL${NC} [5] no key=0 eviction during the anonymous sweep"; grep 'evicted LRU' "$LOGFILE"; FAIL=1
 fi
+
+kill $SERVER_PID 2>/dev/null || true
+wait $SERVER_PID 2>/dev/null || true
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --host 127.0.0.1 --prefix-cache-entries 2 --no-batched-decode --prefix-cache-disk off --log-level info ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
+SERVER_PID=$!
+srv_wait_health "$BASE" 90 1 || { echo -e "${RED}FAIL${NC} [6] server did not become healthy"; tail -30 "$LOGFILE"; exit 1; }
+c6=$(python3 - "$BASE" <<'PY'
+import json, sys, threading, time, urllib.request
+def turn(messages, n):
+    body = json.dumps({'messages': messages, 'max_tokens': n, 'temperature': 0, 'ignore_eos': True}).encode()
+    request = urllib.request.Request(sys.argv[1] + '/v1/chat/completions', body, {'Content-Type': 'application/json'})
+    reply = json.load(urllib.request.urlopen(request, timeout=600))
+    messages += [{'role': 'assistant', 'content': reply['choices'][0]['message'].get('content') or ''}, {'role': 'user', 'content': 'And the next one?'}]
+    return reply['usage']['prompt_tokens_details']['cached_tokens']
+def chat(topic):
+    return [{'role': 'user', 'content': ' '.join(f'{topic} item {i} costs {i * 7 % 97} coins.' for i in range(40))}]
+a, b, c = chat('apple'), chat('birch'), chat('copper')
+turn(a, 4); turn(a, 4); turn(b, 4)
+answering = threading.Thread(target=turn, args=(c, 400)); answering.start()
+time.sleep(1)
+print(turn(a, 4))
+answering.join()
+PY
+)
+if [ "$c6" -gt 300 ]; then echo -e "${GREEN}PASS${NC} [6] a waiting turn keeps its entry (cached_tokens=$c6)"; else echo -e "${RED}FAIL${NC} [6] C's save evicted the entry A's waiting turn goes on from (cached_tokens=$c6)"; grep 'evicted LRU' "$LOGFILE"; FAIL=1; fi
 
 [ "$FAIL" = "0" ] && echo -e "${GREEN}ALL PASS${NC} test_prefix_cache_workloads" || { tail -40 "$LOGFILE"; exit 1; }

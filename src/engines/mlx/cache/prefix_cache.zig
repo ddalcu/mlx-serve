@@ -552,6 +552,8 @@ const Entry = struct {
     checkout_donated: bool = false,
     /// A module state larger than the byte budget, resident only until the SSD tier has it (`dropWrittenOverBudget`).
     over_budget: bool = false,
+    /// Place in line of the first waiting request that goes on from this entry (`awaitEntry`), 0 = none.
+    awaited: u32 = 0,
 };
 
 /// What a spec-snap adoption may do, decided before any mlx call.
@@ -2314,6 +2316,19 @@ pub const HotPrefixCache = struct {
         return m.shared;
     }
 
+    pub fn clearAwaited(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| e.awaited = 0;
+    }
+
+    /// Marks the entry the text prompt at `place` in line restores from, if it goes on from most of it (`arcReuse`): a
+    /// chat template's first tokens match every entry. An eviction takes marked entries last.
+    pub fn awaitEntry(self: *HotPrefixCache, binding: ?ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, hybrid: bool, place: u32) void {
+        const request: ?ModuleRequest = if (binding) |b| .{ .binding = b, .media_rows = null, .cuts = b.cuts() } else null;
+        const m = self.findBestRestorableMatchWithModule(ids, has_tools, &.{}, quant_config, hybrid, null, request) orelse return;
+        const e = &self.entries.items[m.idx];
+        if (e.awaited == 0 and arcReuse(m.shared, e.tokens.len)) e.awaited = place;
+    }
+
     pub const KvExportMatch = struct { entry: *const Entry, n: usize, checkpoints: []const SSMCheckpoint };
 
     /// The text entry restoring the most of `prompt_ids`, cut to that length: what a peer export of a model whose
@@ -3229,13 +3244,13 @@ pub const HotPrefixCache = struct {
         return self.evictModuleBytesToFit(self.max_kv_bytes - bytes, "byte budget", cache_key, arc_incoming);
     }
 
-    /// A decode-end entry makes room by age too, but never from `own`, the prompt boundary it goes on from, nor from a
-    /// state still owed to the SSD: it is not written there itself.
+    /// A decode-end entry makes room by age too, but never from `own`, the prompt boundary it goes on from, from an
+    /// awaited entry, nor from a state still owed to the SSD: it is not written there itself.
     fn makeTailRoom(self: *HotPrefixCache, bytes: u64, cache_key: u64, own: ?u64) bool {
         // What stays whatever is evicted. Without room beside it, nothing is evicted for a commit that is declined anyway.
         var stays: u64 = self.residentBytes() - self.current_kv_bytes;
         var count: usize = 0;
-        for (self.entries.items) |*e| if (e.last_used == own or e.checked_out_by != null or self.entryExportOwed(e)) {
+        for (self.entries.items) |*e| if (e.last_used == own or e.checked_out_by != null or e.awaited > 0 or self.entryExportOwed(e)) {
             stays +|= e.kv_bytes;
             count += 1;
         };
@@ -3273,7 +3288,7 @@ pub const HotPrefixCache = struct {
             self.cancelPendingModule(&self.pending_disk, .memory_pressure);
         }
         while (self.residentBytes() > limit) {
-            const idx = self.lruIndexWithFilter(null, incoming_key, false, true, arc_incoming) orelse return false;
+            const idx = self.lruIndexExcluding(null, incoming_key, arc_incoming) orelse return false;
             self.evictCapacityAt(idx, reason, .memory_pressure);
         }
         return true;
@@ -5411,7 +5426,7 @@ pub const HotPrefixCache = struct {
             return true;
         };
         const idx = self.lruIndexWithFilter(protect, null, true, false, null) orelse
-            self.lruIndexWithFilter(protect, null, false, false, null) orelse return false;
+            self.lruIndexWithFilter(protect, null, false, false, null) orelse self.lastAwaited(protect) orelse return false;
         self.evictAtWithCancellation(idx, "admitting a long prefill", .memory_pressure);
         return true;
     }
@@ -5419,13 +5434,23 @@ pub const HotPrefixCache = struct {
     /// Prefer capacity victims without an active SSD module export.
     fn lruIndexExcluding(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, arc_incoming: ?ArcList) ?usize {
         return self.lruIndexWithFilter(protect, incoming_key, true, true, arc_incoming) orelse
-            self.lruIndexWithFilter(protect, incoming_key, false, true, arc_incoming);
+            self.lruIndexWithFilter(protect, incoming_key, false, true, arc_incoming) orelse self.lastAwaited(protect);
+    }
+
+    /// The awaited entry to give up once nothing else can go: its request is the last in line.
+    fn lastAwaited(self: *const HotPrefixCache, protect: ?u64) ?usize {
+        var best: ?usize = null;
+        for (self.entries.items, 0..) |*e, i| {
+            if (e.awaited == 0 or e.checked_out_by != null or e.last_used == protect) continue;
+            if (best == null or e.awaited > self.entries.items[best.?].awaited) best = i;
+        }
+        return best;
     }
 
     /// Select an eviction victim, skipping the protected entry and optionally active SSD exports.
     /// Workload-fair: only entries of the `cache_key` holding the most eligible entries
     /// (`incoming_key` counts as one more) are candidates, so a sweep evicts its own
-    /// documents before another workload's conversation. Entries idle past `stale_after_ms` go first.
+    /// documents before another workload's conversation. Entries idle past `stale_after_ms` go first, an awaited one never.
     fn lruIndexWithFilter(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool, allow_arc: bool, arc_incoming: ?ArcList) ?usize {
         const i = self.lruVictim(protect, incoming_key, skip_exporting, allow_arc, arc_incoming) orelse return null;
         return self.ownTail(i, protect) orelse i;
@@ -5439,7 +5464,7 @@ pub const HotPrefixCache = struct {
         var best: ?usize = null;
         for (self.entries.items, 0..) |*e, j| {
             const m = e.module orelse continue;
-            if (m.tail_from == 0 or e.checked_out_by != null or e.last_used == protect) continue;
+            if (m.tail_from == 0 or e.checked_out_by != null or e.awaited > 0 or e.last_used == protect) continue;
             if (self.ownBoundary(m.binding, e.tokens, e.media, e.has_tools, e.quant_config, m.tail_from) != boundary.last_used) continue;
             if (best == null or e.last_used < self.entries.items[best.?].last_used) best = j;
         }
@@ -5453,7 +5478,7 @@ pub const HotPrefixCache = struct {
         if (self.stale_after_ms > 0) {
             const now = crt.monotonicMs();
             for (self.entries.items, 0..) |*e, i| {
-                if (e.checked_out_by != null) continue;
+                if (e.checked_out_by != null or e.awaited > 0) continue;
                 if (skip_exporting and self.entryExportOwed(e)) continue;
                 if (protect) |p| if (e.last_used == p) continue;
                 if (now - e.touched_ms > self.stale_after_ms and e.last_used < best_used) {
@@ -5466,7 +5491,7 @@ pub const HotPrefixCache = struct {
         // A rung goes before any conversation's tip, so every live conversation keeps its newest
         // checkpoint while rungs remain.
         for (self.entries.items, 0..) |*e, i| {
-            if (e.checked_out_by != null) continue;
+            if (e.checked_out_by != null or e.awaited > 0) continue;
             if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| if (e.last_used == p) continue;
             if (e.last_used >= best_used or !self.isModuleRung(i)) continue;
@@ -5482,7 +5507,7 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*e, i| {
             if (use_arc) listed[@backingInt(e.arc_list)] +|= self.arcCost(e.kv_bytes);
             // Held by a live slot that owns its buffers: evicting it frees nothing.
-            if (e.checked_out_by != null) continue;
+            if (e.checked_out_by != null or e.awaited > 0) continue;
             if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| {
                 if (e.last_used == p) continue;
@@ -13229,6 +13254,60 @@ test "HotPrefixCache: eviction picks the LRU of the key holding the most entries
     try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, 0, null));
 }
 
+test "HotPrefixCache: entries that waiting prompts go on from leave last, the last in line first" {
+    var cache = HotPrefixCache.init(testing.allocator, 8);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+    const header = 5;
+    var tokens: [4][400]u32 = undefined;
+    for (&tokens, 0..) |*ids, c| for (ids, 0..) |*id, i| {
+        id.* = if (i < header) @intCast(i) else @intCast(1000 * (c + 1) + i);
+    };
+    for (tokens[0..3], 1..) |*ids, used| {
+        try cache.entries.append(testing.allocator, .{
+            .tokens = try testing.allocator.dupe(u32, ids[0..300]),
+            .has_tools = false,
+            .cache_key = 0,
+            .snapshot = .{ .entries = try testing.allocator.alloc(transformer_mod.KVCacheEntry, 0), .step = 300, .allocator = testing.allocator, .config = dense },
+            .last_used = used,
+            .touched_ms = crt.monotonicMs(),
+            .quant_config = dense,
+            .kv_bytes = 100,
+            .ssm_checkpoints = null,
+            .ssm_bytes = 0,
+        });
+    }
+    cache.current_kv_bytes = 300;
+    // A new conversation shares the chat header alone and holds nothing back.
+    cache.awaitEntry(null, &tokens[3], false, dense, false, 1);
+    try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, 0, null));
+    cache.awaitEntry(null, &tokens[0], true, dense, false, 1);
+    try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, 0, null));
+    cache.awaitEntry(null, &tokens[0], false, dense, false, 1);
+    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, 0, null));
+    // Nor does its age send it away.
+    cache.entries.items[0].touched_ms -= cache.stale_after_ms + 1000;
+    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, 0, null));
+    // Two requests on one entry: the nearer place counts.
+    cache.awaitEntry(null, &tokens[2], false, dense, false, 2);
+    // A decode end takes neither, and nothing leaves for one that would not fit beside them.
+    cache.max_kv_bytes = 300;
+    try testing.expect(!cache.makeTailRoom(150, 0, null));
+    try testing.expectEqual(@as(usize, 3), cache.entries.items.len);
+    cache.awaitEntry(null, &tokens[1], false, dense, false, 3);
+    cache.awaitEntry(null, &tokens[0], false, dense, false, 4);
+    try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, 0, null));
+    try testing.expectEqual(@as(?usize, 2), cache.lruIndexExcluding(2, 0, null));
+    // An admission takes them all if it must.
+    for ([_]u32{ 2, 1 }) |left| {
+        try testing.expect(cache.evictForAdmission(null));
+        try testing.expectEqual(left, cache.entries.items.len);
+        try testing.expectEqual(@as(u64, 1), cache.entries.items[0].last_used);
+    }
+    try testing.expect(cache.evictForAdmission(null));
+    try testing.expect(!cache.evictForAdmission(null));
+}
+
 test "HotPrefixCache: an idle single-entry key is evicted before the live workload's own entries" {
     var cache = HotPrefixCache.init(testing.allocator, 8);
     defer cache.deinit();
@@ -16051,8 +16130,9 @@ test "failed and cancelled requests keep the restored module entry and its expor
         slot.legacy_gen = null;
         slot.ctx.plugin_slot = 1;
         slot.cached_tokens = 512;
-        var scheduler: @import("../../../host/gpu_thread/scheduler.zig").Scheduler = undefined;
-        @import("server_root").mlx_scheduler.commit.commitSlotIfApplicable(&scheduler, &slot);
+        const commit_mod = @import("server_root").mlx_scheduler.commit;
+        var scheduler = commit_mod.cacheScheduler(testing.allocator);
+        commit_mod.commitSlotIfApplicable(&scheduler, &slot);
         try testing.expectEqual(@as(usize, 0), snap.frees);
         const cpu = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(cpu);
