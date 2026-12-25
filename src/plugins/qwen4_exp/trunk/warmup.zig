@@ -75,6 +75,8 @@ fn verifyAt(t: *Trunk, slots: []const *Slot, seq: usize) !void {
     var logits: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
     var last: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
     var all: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
+    // 预热没有采样阶段接管合并结果，单行验证也不会覆盖它。
+    defer freeArrays(&.{t.takeJoinedVerifyLogits()});
     try t.forwardRowAxisVerify(rows[0..slots.len], ctxs[0..slots.len], logits[0..slots.len], last[0..slots.len], all[0..slots.len], null, null);
     defer freeArrays(logits[0..slots.len]);
     defer freeArrays(last[0..slots.len]);
@@ -204,4 +206,24 @@ test "specWarmEval surfaces mlx_eval errors instead of discarding them" {
     try testing.expectError(error.MlxError, specWarmEval(&.{}));
     try testing.expect(mlx.latchingFaultFiredForTest());
     try testing.expect(mlx.errorPending());
+}
+
+test "qwen4 MTP warmup leaves no joined logits for the first solo verify" {
+    const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const model_mod = @import("../../../sdk/config/model.zig");
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = try model_mod.parseConfig(io, a, std.mem.span(model_dir));
+    defer config.deinit(a);
+    var weights = try model_mod.loadWeights(io, a, std.mem.span(model_dir));
+    defer weights.deinit();
+    model_mod.resolveWeightPrefix(&config, &weights);
+    var t = try Trunk.init(io, a, config, &weights);
+    defer t.deinit();
+    if (t.qwen4_mtp == null) return error.SkipZigTest;
+    try t.warmupSpecVerify(1, .dense);
+    const joined = t.takeJoinedVerifyLogits();
+    defer freeArrays(&.{joined});
+    try testing.expect(joined.ctx == null);
 }
