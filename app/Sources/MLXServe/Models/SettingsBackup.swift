@@ -3,7 +3,7 @@ import Foundation
 struct SettingsBackup: Codable {
     private let format: String
     private let version: Int
-    private let options: Options
+    private let options: [String: JSONValue]
     private let generation: GenerationDefaults
     private let interface: Interface
 
@@ -20,8 +20,8 @@ struct SettingsBackup: Codable {
 
     static func export(_ options: ServerOptions, generation: GenerationDefaults,
                        defaults: UserDefaults = .standard) throws -> Data {
-        let backup = Self(format: "mlx-serve-settings", version: 1, options: Options(options),
-                          generation: generation, interface: Interface(defaults))
+        let backup = try Self(format: "mlx-serve-settings", version: 1, options: portableValues(options),
+                              generation: generation, interface: Interface(defaults))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(backup)
@@ -38,160 +38,63 @@ struct SettingsBackup: Codable {
         guard let header = try? decoder.decode(Header.self, from: data),
               header.format == "mlx-serve-settings" else { throw Failure.invalid }
         guard header.version == 1 else { throw Failure.version }
-        guard let backup = try? decoder.decode(Self.self, from: data),
-              backup.options.valid else { throw Failure.invalid }
+        guard let backup = try? decoder.decode(Self.self, from: data) else { throw Failure.invalid }
+        let incoming = backup.portableOptions
+        // 本机迁移会修正过期枚举和缓存数量，导入时要拒绝被静默修正的值。
+        guard let decoded = try? decodeOptions(incoming),
+              decoded.validBackupRanges,
+              let canonical = try? portableValues(decoded),
+              incoming.allSatisfy({ canonical[$0.key] == $0.value }) else { throw Failure.invalid }
         return backup
     }
 
     func apply(to current: ServerOptions, defaults: UserDefaults = .standard,
                path: String = GenerationDefaultsFile.defaultPath) throws -> ServerOptions {
+        let merged = try Self.values(current).merging(portableOptions) { _, incoming in incoming }
+        let result = try Self.decodeOptions(merged)
         // 先原子写入可能失败的文件，再更新偏好，避免只恢复一部分。
         try GenerationDefaultsFile.save(generation, path: path)
         interface.apply(to: defaults)
-        var result = current
-        options.apply(to: &result)
         return result
     }
 
-    // 双向白名单，新增的本机权限、凭据和路径不会自动进入备份。
-    private struct Options: Codable {
-        let noVision: Bool
-        let toolAutocorrect: Bool
-        let quitKeepsRunning: Bool
-        let restartOnCrash: Bool
-        let enablePLD: Bool
-        let enableMTP: Bool
-        let enableDSpark: Bool
-        let anePrefill: Bool
-        let aneImage: Bool
-        let aneVideo: Bool
-        let aneAudio: Bool
-        let w8a8: Bool
-        let batchedDecode: Bool
-        let hotPrefixCacheEnabled: Bool
-        let mlxGguf: Bool
-        let thinkingSound: Bool
-        let ctxSize: Int
-        let pldDraftLen: Int
-        let pldKeyLen: Int
-        let mtpDepth: Int
-        let aneSlots: Int
-        let maxConcurrent: Int
-        let prefixCacheEntries: Int
-        let maxResidentModels: Int
-        let idleEvictSecs: Int
-        let llamaCacheEntries: Int
-        let llamaMtpDrafts: Int
-        let llamaUbatch: Int
-        let tokenizeCacheEntries: Int
-        let prefillChunk: Int
-        let decodeAttnQuantChoice: Bool?
-        let kvQuant: ServerOptions.KVQuant
-        let llamaKvQuant: ServerOptions.LlamaKVQuant
-        let pleGather: PleGather
-        let voiceEngine: VoiceEngine
-        let transcribeEngine: ServerOptions.TranscribeEngine
+    private static let portableKeys: Set<String> = [
+        "noVision", "toolAutocorrect", "quitKeepsRunning", "restartOnCrash",
+        "enablePLD", "enableMTP", "enableDSpark", "anePrefill", "aneImage", "aneVideo", "aneAudio",
+        "w8a8", "batchedDecode", "hotPrefixCacheEnabled", "mlxGguf", "thinkingSound",
+        "ctxSize", "pldDraftLen", "pldKeyLen", "mtpDepth", "aneSlots", "maxConcurrent",
+        "prefixCacheEntries", "maxResidentModels", "idleEvictSecs", "llamaCacheEntries",
+        "llamaMtpDrafts", "llamaUbatch", "tokenizeCacheEntries", "prefillChunk",
+        "decodeAttnQuantChoice", "kvQuant", "llamaKvQuant", "pleGather", "voiceEngine", "transcribeEngine",
+    ]
 
-        init(_ source: ServerOptions) {
-            noVision = source.noVision
-            toolAutocorrect = source.toolAutocorrect
-            quitKeepsRunning = source.quitKeepsRunning
-            restartOnCrash = source.restartOnCrash
-            enablePLD = source.enablePLD
-            enableMTP = source.enableMTP
-            enableDSpark = source.enableDSpark
-            anePrefill = source.anePrefill
-            aneImage = source.aneImage
-            aneVideo = source.aneVideo
-            aneAudio = source.aneAudio
-            w8a8 = source.w8a8
-            batchedDecode = source.batchedDecode
-            hotPrefixCacheEnabled = source.hotPrefixCacheEnabled
-            mlxGguf = source.mlxGguf
-            thinkingSound = source.thinkingSound
-            ctxSize = source.ctxSize
-            pldDraftLen = source.pldDraftLen
-            pldKeyLen = source.pldKeyLen
-            mtpDepth = source.mtpDepth
-            aneSlots = source.aneSlots
-            maxConcurrent = source.maxConcurrent
-            prefixCacheEntries = source.prefixCacheEntries
-            maxResidentModels = source.maxResidentModels
-            idleEvictSecs = source.idleEvictSecs
-            llamaCacheEntries = source.llamaCacheEntries
-            llamaMtpDrafts = source.llamaMtpDrafts
-            llamaUbatch = source.llamaUbatch
-            tokenizeCacheEntries = source.tokenizeCacheEntries
-            prefillChunk = source.prefillChunk
-            decodeAttnQuantChoice = source.decodeAttnQuantChoice
-            kvQuant = source.kvQuant
-            llamaKvQuant = source.llamaKvQuant
-            pleGather = source.pleGather
-            voiceEngine = source.voiceEngine
-            transcribeEngine = source.transcribeEngine
-        }
+    private var portableOptions: [String: JSONValue] {
+        options.filter { Self.portableKeys.contains($0.key) }
+    }
 
-        func apply(to target: inout ServerOptions) {
-            target.noVision = noVision
-            target.toolAutocorrect = toolAutocorrect
-            target.quitKeepsRunning = quitKeepsRunning
-            target.restartOnCrash = restartOnCrash
-            target.enablePLD = enablePLD
-            target.enableMTP = enableMTP
-            target.enableDSpark = enableDSpark
-            target.anePrefill = anePrefill
-            target.aneImage = aneImage
-            target.aneVideo = aneVideo
-            target.aneAudio = aneAudio
-            target.w8a8 = w8a8
-            target.batchedDecode = batchedDecode
-            target.hotPrefixCacheEnabled = hotPrefixCacheEnabled
-            target.mlxGguf = mlxGguf
-            target.thinkingSound = thinkingSound
-            target.ctxSize = ctxSize
-            target.pldDraftLen = pldDraftLen
-            target.pldKeyLen = pldKeyLen
-            target.mtpDepth = mtpDepth
-            target.aneSlots = aneSlots
-            target.maxConcurrent = maxConcurrent
-            target.prefixCacheEntries = prefixCacheEntries
-            target.maxResidentModels = maxResidentModels
-            target.idleEvictSecs = idleEvictSecs
-            target.llamaCacheEntries = llamaCacheEntries
-            target.llamaMtpDrafts = llamaMtpDrafts
-            target.llamaUbatch = llamaUbatch
-            target.tokenizeCacheEntries = tokenizeCacheEntries
-            target.prefillChunk = prefillChunk
-            target.decodeAttnQuantChoice = decodeAttnQuantChoice
-            target.kvQuant = kvQuant
-            target.llamaKvQuant = llamaKvQuant
-            target.pleGather = pleGather
-            target.voiceEngine = voiceEngine
-            target.transcribeEngine = transcribeEngine
-        }
+    private static func values(_ options: ServerOptions) throws -> [String: JSONValue] {
+        try JSONDecoder().decode([String: JSONValue].self, from: JSONEncoder().encode(options))
+    }
 
-        var valid: Bool {
-            (0...Int(Int32.max)).contains(ctxSize) &&
-            (1...16).contains(pldDraftLen) && (1...8).contains(pldKeyLen) &&
-            (0...6).contains(mtpDepth) && (1...4).contains(aneSlots) &&
-            ServerOptions.concurrentRequestRange.contains(maxConcurrent) &&
-            ServerOptions.prefixEntryRange.contains(prefixCacheEntries) &&
-            (1...8).contains(maxResidentModels) && (0...Int(Int32.max)).contains(idleEvictSecs) &&
-            (1...8).contains(llamaCacheEntries) && (0...8).contains(llamaMtpDrafts) &&
-            [0, 1024, 2048, 4096].contains(llamaUbatch) && (0...32).contains(tokenizeCacheEntries) &&
-            [0, 1024, 2048, 4096, 8192, 16384, 32768].contains(prefillChunk)
-        }
+    private static func portableValues(_ options: ServerOptions) throws -> [String: JSONValue] {
+        let all = try values(options)
+        // 缺键沿用本机值，显式 null 才能把可选项恢复为自动。
+        return Dictionary(uniqueKeysWithValues: portableKeys.map { ($0, all[$0] ?? .null) })
+    }
+
+    private static func decodeOptions(_ values: [String: JSONValue]) throws -> ServerOptions {
+        try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(values))
     }
 
     private struct Interface: Codable {
-        let appearanceMode: AppAppearanceMode
-        let accentColor: AppAccentColor
-        let textSize: ChatTextSize
-        let interfaceTextSize: InterfaceTextSize
-        let chatColumn: ChatColumnWidth
-        let audioPlayerStyle: AudioPlayerStyle
-        let compactMode: Bool
-        let sidebarShow3D: Bool
+        let appearanceMode: AppAppearanceMode?
+        let accentColor: AppAccentColor?
+        let textSize: ChatTextSize?
+        let interfaceTextSize: InterfaceTextSize?
+        let chatColumn: ChatColumnWidth?
+        let audioPlayerStyle: AudioPlayerStyle?
+        let compactMode: Bool?
+        let sidebarShow3D: Bool?
 
         init(_ defaults: UserDefaults) {
             appearanceMode = AppAppearanceMode(rawValue: defaults.string(forKey: InterfacePrefKey.appearanceMode) ?? "") ?? .system
@@ -205,15 +108,32 @@ struct SettingsBackup: Codable {
         }
 
         func apply(to defaults: UserDefaults) {
-            if defaults === UserDefaults.standard { InterfaceTextScale.shared.size = interfaceTextSize }
-            defaults.set(appearanceMode.rawValue, forKey: InterfacePrefKey.appearanceMode)
-            defaults.set(accentColor.rawValue, forKey: InterfacePrefKey.accentColor)
-            defaults.set(textSize.rawValue, forKey: InterfacePrefKey.textSize)
-            defaults.set(interfaceTextSize.rawValue, forKey: InterfacePrefKey.interfaceTextSize)
-            defaults.set(chatColumn.rawValue, forKey: InterfacePrefKey.chatColumn)
-            defaults.set(audioPlayerStyle.rawValue, forKey: InterfacePrefKey.audioPlayerStyle)
-            defaults.set(compactMode, forKey: InterfacePrefKey.compactMode)
-            defaults.set(sidebarShow3D, forKey: InterfacePrefKey.sidebarShow3D)
+            if let appearanceMode { defaults.set(appearanceMode.rawValue, forKey: InterfacePrefKey.appearanceMode) }
+            if let accentColor { defaults.set(accentColor.rawValue, forKey: InterfacePrefKey.accentColor) }
+            if let textSize { defaults.set(textSize.rawValue, forKey: InterfacePrefKey.textSize) }
+            if let interfaceTextSize {
+                if defaults === UserDefaults.standard { InterfaceTextScale.shared.size = interfaceTextSize }
+                else { defaults.set(interfaceTextSize.rawValue, forKey: InterfacePrefKey.interfaceTextSize) }
+            }
+            if let chatColumn { defaults.set(chatColumn.rawValue, forKey: InterfacePrefKey.chatColumn) }
+            if let audioPlayerStyle { defaults.set(audioPlayerStyle.rawValue, forKey: InterfacePrefKey.audioPlayerStyle) }
+            if let compactMode { defaults.set(compactMode, forKey: InterfacePrefKey.compactMode) }
+            if let sidebarShow3D { defaults.set(sidebarShow3D, forKey: InterfacePrefKey.sidebarShow3D) }
         }
+    }
+}
+
+private extension ServerOptions {
+    var validBackupRanges: Bool {
+        // 旧配置可能保留滑块预设之外的上下文长度和空闲秒数。
+        let nonnegativeInt32 = 0...Int(Int32.max)
+        return nonnegativeInt32.contains(ctxSize) && nonnegativeInt32.contains(idleEvictSecs) &&
+            Self.pldDraftLenRange.contains(pldDraftLen) && Self.pldKeyLenRange.contains(pldKeyLen) &&
+            (mtpDepth == 0 || Self.mtpDepthRange.contains(mtpDepth)) && Self.aneSlotsRange.contains(aneSlots) &&
+            Self.concurrentRequestRange.contains(maxConcurrent) && Self.prefixEntryRange.contains(prefixCacheEntries) &&
+            Self.maxResidentModelsRange.contains(maxResidentModels) && Self.tokenizeCacheEntriesRange.contains(tokenizeCacheEntries) &&
+            Self.llamaCacheEntriesRange.contains(llamaCacheEntries) && Self.llamaMtpDraftsRange.contains(llamaMtpDrafts) &&
+            (llamaUbatch == 0 || Self.llamaUbatchPresets.contains(llamaUbatch)) &&
+            (prefillChunk == 0 || Self.prefillChunkPresets.contains(prefillChunk))
     }
 }

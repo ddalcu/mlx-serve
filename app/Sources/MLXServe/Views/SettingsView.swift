@@ -2590,7 +2590,7 @@ private struct SpecDecodeSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.pldDraftLen)
             ) {
-                Stepper(value: opts.pldDraftLen, in: 1...16) {
+                Stepper(value: opts.pldDraftLen, in: ServerOptions.pldDraftLenRange) {
                     Text("\(appState.serverOptions.pldDraftLen)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2603,7 +2603,7 @@ private struct SpecDecodeSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.pldKeyLen)
             ) {
-                Stepper(value: opts.pldKeyLen, in: 1...8) {
+                Stepper(value: opts.pldKeyLen, in: ServerOptions.pldKeyLenRange) {
                     Text("\(appState.serverOptions.pldKeyLen)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -2648,7 +2648,7 @@ private struct SpecDecodeSectionContent: View {
                     } else {
                         Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
                     }
-                    ForEach(1...6, id: \.self) { n in
+                    ForEach(ServerOptions.mtpDepthRange, id: \.self) { n in
                         Text("\(n) token\(n == 1 ? "" : "s")").font(.app(.body)).tag(n)
                     }
                 }
@@ -2865,7 +2865,7 @@ private struct MemorySectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.maxResidentModels)
             ) {
-                Stepper(value: opts.maxResidentModels, in: 1...8) {
+                Stepper(value: opts.maxResidentModels, in: ServerOptions.maxResidentModelsRange) {
                     Text("\(appState.serverOptions.maxResidentModels)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -3065,7 +3065,7 @@ private struct NeuralEngineSectionContent: View {
         }
         if let m = meta["aneSlots"] {
             SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.aneSlots)) {
-                Stepper(value: opts.aneSlots, in: 1...4) {
+                Stepper(value: opts.aneSlots, in: ServerOptions.aneSlotsRange) {
                     Text("\(appState.serverOptions.aneSlots)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -3091,7 +3091,7 @@ private struct CommonPerformanceSectionContent: View {
                 explainer: m.explainer,
                 isDirty: dirty.dirty(\.tokenizeCacheEntries)
             ) {
-                Stepper(value: opts.tokenizeCacheEntries, in: 0...32) {
+                Stepper(value: opts.tokenizeCacheEntries, in: ServerOptions.tokenizeCacheEntriesRange) {
                     Text("\(appState.serverOptions.tokenizeCacheEntries)")
                         .font(.app(.body).monospacedDigit())
                 }
@@ -3101,7 +3101,7 @@ private struct CommonPerformanceSectionContent: View {
             SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.prefillChunk)) {
                 Picker("", selection: opts.prefillChunk) {
                     Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
-                    ForEach([1024, 2048, 4096, 8192, 16384, 32768], id: \.self) { n in
+                    ForEach(ServerOptions.prefillChunkPresets, id: \.self) { n in
                         Text(verbatim: "\(n)").font(.app(.body)).tag(n)
                     }
                 }
@@ -3154,7 +3154,7 @@ private struct EnginesSectionContent: View {
             }
             if let m = meta["llamaCacheEntries"] {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaCacheEntries)) {
-                    Stepper(value: opts.llamaCacheEntries, in: 1...8) {
+                    Stepper(value: opts.llamaCacheEntries, in: ServerOptions.llamaCacheEntriesRange) {
                         Text("\(appState.serverOptions.llamaCacheEntries)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -3162,7 +3162,7 @@ private struct EnginesSectionContent: View {
             }
             if let m = meta["llamaMtpDrafts"] {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaMtpDrafts)) {
-                    Stepper(value: opts.llamaMtpDrafts, in: 0...8) {
+                    Stepper(value: opts.llamaMtpDrafts, in: ServerOptions.llamaMtpDraftsRange) {
                         Text(appState.serverOptions.llamaMtpDrafts == 0 ? L10n.text("Off") : "\(appState.serverOptions.llamaMtpDrafts)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -3172,7 +3172,7 @@ private struct EnginesSectionContent: View {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaUbatch)) {
                     Picker("", selection: opts.llamaUbatch) {
                         Text(L10n.text("Default (512)")).font(.app(.body)).tag(0)
-                        ForEach([1024, 2048, 4096], id: \.self) { n in
+                        ForEach(ServerOptions.llamaUbatchPresets, id: \.self) { n in
                             Text(verbatim: "\(n)").font(.app(.body)).tag(n)
                         }
                     }

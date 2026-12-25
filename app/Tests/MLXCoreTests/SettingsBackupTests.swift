@@ -39,6 +39,47 @@ final class SettingsBackupTests: XCTestCase {
         XCTAssertEqual(rules.rules["top_k"], .init(value: .number(32), ignoreClient: true))
     }
 
+    func testOlderBackupOnlyReplacesPresentOptions() throws {
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: backup()) as? [String: Any])
+        json["options"] = ["maxConcurrent": 3, "future": ["extra": true], "decodeAttnQuant": false] as [String: Any]
+        let input = try SettingsBackup.read(JSONSerialization.data(withJSONObject: json))
+        var local = ServerOptions()
+        local.pldDraftLen = 9
+        local.decodeAttnQuantChoice = true
+        local.telegram.allowedChatIds = [9_007_199_254_740_993]
+        let restored = try input.apply(to: local, defaults: prefs, path: file.path)
+        local.maxConcurrent = 3
+        XCTAssertEqual(restored, local)
+    }
+
+    func testOlderInterfaceKeepsMissingPreferences() throws {
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: backup()) as? [String: Any])
+        json["interface"] = ["compactMode": false]
+        prefs.set("dark", forKey: InterfacePrefKey.appearanceMode)
+        let input = try SettingsBackup.read(JSONSerialization.data(withJSONObject: json))
+        _ = try input.apply(to: .init(), defaults: prefs, path: file.path)
+        XCTAssertFalse(prefs.bool(forKey: InterfacePrefKey.compactMode))
+        XCTAssertEqual(prefs.string(forKey: InterfacePrefKey.appearanceMode), "dark")
+    }
+
+    func testRejectsInvalidOptionsBeforeMigrationCanNormalizeThem() throws {
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: backup()) as? [String: Any])
+        var options = try XCTUnwrap(json["options"] as? [String: Any])
+        let invalid: [String: Any] = [
+            "prefixCacheEntries": 0, "pleGather": "bogus", "enablePLD": NSNull(),
+            "pldDraftLen": 17, "pldKeyLen": 0, "mtpDepth": 7, "aneSlots": 5,
+            "maxResidentModels": 0, "llamaCacheEntries": 9, "llamaMtpDrafts": -1,
+            "llamaUbatch": 1025, "prefillChunk": 42, "tokenizeCacheEntries": 33,
+            "ctxSize": -1, "idleEvictSecs": -1,
+        ]
+        for (key, value) in invalid {
+            let original = options.updateValue(value, forKey: key)
+            json["options"] = options
+            XCTAssertThrowsError(try SettingsBackup.read(JSONSerialization.data(withJSONObject: json)), key)
+            options[key] = original
+        }
+    }
+
     func testLocalSettingsStayLocal() throws {
         let data = try backup()
         let text = String(decoding: data, as: UTF8.self)
