@@ -1770,10 +1770,12 @@ test "a loaded decoder embedding model advertises embeddings only, template or n
 test "an unloaded decoder embedding stub advertises embeddings only" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    // The name rule, a `1_Pooling` sidecar, an explicit `pooling_mode`: each beside a chat template.
+    // The name rule (a folder, or a hub-cache snapshot's repo), a `1_Pooling` sidecar, an explicit `pooling_mode`:
+    // each beside a chat template.
     const Case = struct { dir: []const u8, config: []const u8, sidecar: bool };
     const cases = [_]Case{
         .{ .dir = "Qwen3-Embedding-0.6B", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}", .sidecar = false },
+        .{ .dir = "models--mlx-community--Qwen3-Embedding-0.6B-4bit-DWQ/snapshots/0123456789abcdef0123456789abcdef01234567", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}", .sidecar = false },
         .{ .dir = "my-pack", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}", .sidecar = true },
         .{ .dir = "other-pack", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768,\"pooling_mode\":\"last_token\"}", .sidecar = false },
     };
@@ -1785,7 +1787,7 @@ test "an unloaded decoder embedding stub advertises embeddings only" {
     defer reg.deinit();
     for (cases) |c| {
         try tmp.dir.createDirPath(io, c.dir);
-        var sub: [64]u8 = undefined;
+        var sub: [192]u8 = undefined;
         try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/config.json", .{c.dir}), .data = c.config });
         try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/chat_template.jinja", .{c.dir}), .data = "{{ messages }}" });
         if (c.sidecar) {
