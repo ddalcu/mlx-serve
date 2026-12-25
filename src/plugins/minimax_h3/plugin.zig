@@ -693,7 +693,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const mem = memNow(req);
     const vae_file = dir.fileBytes("video_vae.safetensors");
     const encode_held = config.requestEncodeHeld(width, height, shape.frame_count, init.pixels != null, chain_windows, e.supports_refs, ref_rows);
-    const plan = config.plan(.{
+    const plan = e.resident.plan(.{
         .streaming = e.realita,
         .sizes = .{
             .te = dir.fileBytes("text_encoder.safetensors"),
@@ -717,8 +717,6 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .init = init.pixels != null,
         .billed_lift = config.billedEncodeLift(vae_file, encode_held, &e.machine),
     });
-    // The staged plan starts from a clean slate.
-    if (plan.resident == null) _ = e.resident.release();
     if (plan.refused) |r| {
         const gb = 1024.0 * 1024.0 * 1024.0;
         return switch (r.what) {
@@ -751,6 +749,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
 
     var paths_c: [lora.MAX_LORAS][]const u8 = undefined;
     for (e.lora_paths[0..e.lora_n], 0..) |p, i| paths_c[i] = p;
+    const limit = e.resident.liftLimit(plan);
+    defer limit.restore();
     const io = std.Io.Threaded.global_single_threaded.io();
     var res = h3.generate(gpa, io, paths, .{
         .condition_key = if (e.realita and plan.resident != null) @import("realita_cache.zig").conditionKey(

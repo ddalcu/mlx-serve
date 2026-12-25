@@ -615,7 +615,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 fits = Probe.call(&probe);
             };
             // A resident video pack is memory its next request can reload: give it back before refusing.
-            if (!fits) if (sch.registry.releaseMediaSets(sch.io) > 0) {
+            if (!fits) if (sch.registry.releaseMediaSets(sch.io, null) > 0) {
                 log.info("[scheduler] prefill does not fit: released the resident media cache\n", .{});
                 fits = Probe.call(&probe);
             };
