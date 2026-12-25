@@ -580,6 +580,12 @@ pub const Generator = struct {
     pub const dsparkEnabled = @import("../spec/dspark.zig").dsparkEnabled;
     pub const initWithOptions = @import("init.zig").initWithOptions;
 
+    /// Whether a block-drafter sidecar (DFlash or DSpine2) is bound: the slot
+    /// takes the block-drafter tick path (`block_drafter.nextRound`), not `next`.
+    pub fn hasBlockDrafter(self: *const Generator) bool {
+        return self.dflash != null or self.dspine2 != null;
+    }
+
     /// Return the prefill's parked transients once, at the handover to decode.
     /// Shares `advanceStep`'s clock: a clear here is a clear, so the decode
     /// cadence measures its next interval from this point.

@@ -410,10 +410,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         sch.allocator.destroy(d);
     };
     errdefer if (dflash_ptr) |d| {
-        switch (d.*) {
-            .dflash => |m| m.deinit(),
-            .dspine2 => |m| m.deinit(),
-        }
+        d.deinit();
         sch.allocator.destroy(d);
     };
     const drafter_found: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
@@ -954,10 +951,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Transfer ownership of the heap-allocated CPU state from `params` to
     // the entry. The caller (main.zig) MUST NOT free these — `LoadedModel.deinit`
     // walks them in the same `*X` pointer form they came in.
-    const dflash_cfg_for_state: ?*const dflash_mod.DflashConfig = if (dflash_ptr) |d| switch (d.*) {
-        .dflash => |m| &m.config,
-        .dspine2 => null,
-    } else null;
+    const dflash_cfg_for_state: ?*const dflash_mod.DflashConfig = if (dflash_ptr) |d| if (d.dflashModel()) |m| &m.config else null else null;
     installRetainedCpuState(entry, params, dflash_cfg_for_state);
     // Per-model hot prefix cache (Plan 03 → Plan 05 move). Hybrid recurrent
     // archs are accepted iff `ssm_checkpoint_stride > 0` (Phase 1 of the

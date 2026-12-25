@@ -403,10 +403,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // The slot's sidecar handle is the block-drafter union; the DFlash path
     // reads the model only on its `.dflash` arm (a `.dspine2` handle takes
     // the DFlash policy / standby path off until its own wiring lands).
-    const dflash_model: ?*dflash_mod.DflashModel = if (slot.dflash) |bd| switch (bd.*) {
-        .dflash => |m| m,
-        .dspine2 => null,
-    } else null;
+    const dflash_model: ?*dflash_mod.DflashModel = if (slot.dflash) |bd| bd.dflashModel() else null;
     // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
     // Gated on M5 NAX (measured silicon) so non-NAX default behaviour stays unchanged;
     // no MTP prefill runs up front (mtp_cache initializes lazily only if DFlash falls back).

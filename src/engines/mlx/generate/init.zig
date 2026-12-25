@@ -22,6 +22,7 @@ const ForwardCtx = transformer_mod.ForwardCtx;
 const SSMCheckpoint = transformer_mod.SSMCheckpoint;
 const captureSsmCheckpoint = transformer_mod.captureSsmCheckpoint;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
+const block_drafter = @import("../spec/block_drafter.zig");
 const Dspine2Model = @import("../spec/dspine2/model.zig").Dspine2Model;
 const dspine2_taps = @import("../spec/dspine2/taps.zig");
 const generate_mod = @import("../generate.zig");
@@ -191,14 +192,9 @@ pub fn initWithOptions(
     // The slot's sidecar handle is the block-drafter union; unpack it into the
     // Generator's typed fields. A `.dspine2` handle leaves the DFlash prefill
     // capture (`dflash_active`) off until DSpine2's own capture wiring lands.
-    const dflash_model: ?*dflash_mod.DflashModel = if (options.dflash) |bd| switch (bd.*) {
-        .dflash => |m| m,
-        .dspine2 => null,
-    } else null;
-    const dspine2_model: ?*Dspine2Model = if (options.dflash) |bd| switch (bd.*) {
-        .dspine2 => |m| m,
-        .dflash => null,
-    } else null;
+    const bd_models = block_drafter.unpack(options.dflash);
+    const dflash_model: ?*dflash_mod.DflashModel = bd_models.dflash;
+    const dspine2_model: ?*Dspine2Model = bd_models.dspine2;
     const s = xfm.s;
     // Per-slot ForwardCtx (Phase 2). Stored by value on the Generator;
     // callers either supply one (scheduler) or fall through to

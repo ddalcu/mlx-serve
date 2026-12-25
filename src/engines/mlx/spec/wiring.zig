@@ -146,7 +146,7 @@ pub fn slotSpecMode(slot: *const Slot, gen: *const Generator) SpecTickMode {
         gen.mtp != null,
         slot.enable_drafter,
         gen.drafter != null,
-        gen.dflash != null or gen.dspine2 != null,
+        gen.hasBlockDrafter(),
         slot.enable_pld,
         gen.pld_enabled,
         gen.dspark_enabled,

@@ -670,21 +670,22 @@ pub const VerifyIn = struct {
 
 /// Phases 2-4 of a DFlash round: verify `[t1, drafts]` with the layer taps, accept, roll back and commit.
 pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn) !DrafterStepResult {
-    return verifyRoundImpl(self, allocator, r, false);
+    return verifyRoundImpl(self, allocator, r, .{ .dflash = self.dflash.? });
 }
 
 /// Phases 2-4 of a DSpine2 round: same verify machinery, the taps come from the
 /// DSpine2 capture ids + round-tap structs, and the commit rolls the DSpine2 tap
 /// context (`dspine2_ctx`) forward over the committed rows.
 pub fn dspine2Verify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn) !DrafterStepResult {
-    return verifyRoundImpl(self, allocator, r, true);
+    return verifyRoundImpl(self, allocator, r, .{ .dspine2 = self.dspine2.? });
 }
 
-fn verifyRoundImpl(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn, is_dspine2: bool) !DrafterStepResult {
+fn verifyRoundImpl(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn, drafter: block_drafter.BlockDrafter) !DrafterStepResult {
     const xfm = self.xfm;
     const s = xfm.s;
-    const model = if (is_dspine2) null else self.dflash.?;
-    const dsp2_model: ?*Dspine2Model = if (is_dspine2) self.dspine2.? else null;
+    const is_dspine2 = drafter.kind() == .dspine2;
+    const model = drafter.dflashModel();
+    const dsp2_model = drafter.dspine2Model();
     const dctx: ?*dflash_mod.DflashCtx = if (is_dspine2) null else &self.dflash_ctx.?;
     const moe_path = xfm.moe_layers != null or plugin_driver.positionsOf(xfm) == .gdn;
     const hybrid_path = plugin_driver.positionsOf(xfm) == .hybrid;
