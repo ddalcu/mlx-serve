@@ -124,6 +124,7 @@ test "fused SwiGLU config cache keys on the SHAPE, not the element count (Laguna
 test "fused GELU-erf gate is bit-identical to the op chain over the whole 16-bit domain" {
     // Bar: every bf16/f16 gate pattern times a handful of up values, byte for
     // byte against geluErfChain + mlx_multiply.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     fused_activations.swiglu_fused_override = true;
@@ -255,6 +256,7 @@ test "joined swiglu is bit-identical to the slice + sigmoid + multiply chain on 
 test "fused GELU-tanh gate is bit-identical to the current GELU path times up" {
     // The table is built from `Transformer.gelu` itself, so the bar is the
     // multiply: table[x] * up over every bf16 x and a few up values.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     fused_activations.swiglu_fused_override = true;

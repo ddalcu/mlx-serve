@@ -9,7 +9,7 @@ const log = @import("../../sdk/util/log.zig");
 const testing = std.testing;
 
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
-const commitSlotIfApplicable = @import("commit.zig").commitSlotIfApplicable;
+const settleSlotCache = @import("commit.zig").settleSlotCache;
 const liveDecodingCount = @import("batching/verdict.zig").liveDecodingCount;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
@@ -217,7 +217,7 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
         log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
-    if (commit_cache) commitSlotIfApplicable(sch, slot);
+    settleSlotCache(sch, slot, commit_cache);
     if (slot.ssm_entries) |entries| {
         if (slot.model.transformer) |xfm| xfm.ssmGroupDrop(entries);
     }

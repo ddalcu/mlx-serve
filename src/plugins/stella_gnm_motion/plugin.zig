@@ -34,13 +34,14 @@ pub const table = abi.MediaTable{
 
 const gpa = std.heap.c_allocator;
 const Verdict = abi.Verdict;
-/// Sessions kept at once; the one used longest ago goes first.
+/// Recover abandoned streams under pressure, never evict a recent speaker.
 const max_sessions = 16;
+const idle_ms = 30_000;
 
 const Slot = struct {
     id_buf: [config.max_session_id]u8 = undefined,
     id_len: u8 = 0,
-    used: u64 = 0,
+    used: i64 = 0,
     session: stream.Session = .{},
 
     fn id(s: *const Slot) []const u8 {
@@ -50,6 +51,7 @@ const Slot = struct {
 
 const Engine = struct {
     flow: resident.Weights,
+    gates: @import("flow.zig").Gates = .{},
     wavlm_w: resident.Weights,
     pack: config.Pack,
     front: frontend.Frontend = undefined,
@@ -57,7 +59,6 @@ const Engine = struct {
     s: mlx.mlx_stream,
     owns_stream: bool,
     sessions: std.ArrayList(Slot) = .empty,
-    clock: u64 = 0,
     result: []u8 = &.{},
 
     fn model(e: *Engine) stream.Model {
@@ -67,6 +68,7 @@ const Engine = struct {
             .wavlm = &e.wavlm,
             .flow = .{
                 .w = &e.flow,
+                .gates = &e.gates,
                 .heads = @intCast(e.pack.heads),
                 .dilations = e.pack.dilations[0..e.pack.layers],
                 .window = e.pack.attn_window,
@@ -77,18 +79,25 @@ const Engine = struct {
         };
     }
 
-    /// The session named `id`, emptied when `reset`; a new name past the cap takes the oldest one's place.
-    fn session(e: *Engine, id: []const u8, reset: bool) !*stream.Session {
-        e.clock += 1;
+    /// A final chunk takes ownership of its history and never displaces another live call.
+    fn session(e: *Engine, params: *const config.Params, once: *stream.Session) !*stream.Session {
+        const id = params.session();
+        const now = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .boot).toMilliseconds();
         var slot: ?*Slot = null;
-        for (e.sessions.items) |*s| if (std.mem.eql(u8, s.id(), id)) {
-            slot = s;
-            if (reset) {
+        for (e.sessions.items, 0..) |*s, i| if (std.mem.eql(u8, s.id(), id)) {
+            if (params.reset) {
                 s.session.deinit(gpa);
                 s.session = .{};
             }
+            if (params.final) {
+                once.* = e.sessions.swapRemove(i).session;
+                return once;
+            }
+            slot = s;
+            break;
         };
         if (slot == null) {
+            if (params.final) return once;
             if (e.sessions.items.len < max_sessions) {
                 slot = try e.sessions.addOne(gpa);
                 slot.?.* = .{};
@@ -97,16 +106,35 @@ const Engine = struct {
                 for (e.sessions.items[1..]) |*s| if (s.used < slot.?.used) {
                     slot = s;
                 };
+                if (now - slot.?.used < idle_ms) return error.SessionsBusy;
                 slot.?.session.deinit(gpa);
                 slot.?.session = .{};
             }
             @memcpy(slot.?.id_buf[0..id.len], id);
             slot.?.id_len = @intCast(id.len);
         }
-        slot.?.used = e.clock;
+        slot.?.used = now;
         return &slot.?.session;
     }
 };
+
+fn residentFile(dir: []const u8, name: []const u8) !resident.Weights {
+    var w = try resident.loadWeightsFile(gpa, dir, name);
+    errdefer w.deinit();
+    var it = w.map.valueIterator();
+    while (it.next()) |v| try mlx.check(mlx.mlx_array_eval(v.*));
+    return w;
+}
+
+/// The config's widths against the tensors': a chunk indexes one by the other.
+fn checkFlow(w: *const resident.Weights, p: config.Pack) !void {
+    const get = @import("wavlm.zig").get;
+    const x_in = ops.shape(try get(w, "x_in.weight"));
+    const audio = ops.shape(try get(w, "audio_proj.layers.0.weight"));
+    const features = 2 * 128 + 8 + 2 * p.wavlm_dim + p.affect_dim;
+    if (x_in.len != 2 or x_in[1] != p.motion_dim or @mod(x_in[0], @as(c_int, @intCast(p.heads))) != 0) return error.BadPackConfig;
+    if (audio.len != 2 or audio[1] != features) return error.BadPackConfig;
+}
 
 fn open(dir: []const u8, s: mlx.mlx_stream, owns: bool) !*Engine {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -116,22 +144,19 @@ fn open(dir: []const u8, s: mlx.mlx_stream, owns: bool) !*Engine {
     defer gpa.free(json);
     const pack = try config.parsePack(gpa, json);
     errdefer pack.deinit(gpa);
-    var flow = try resident.loadWeightsFile(gpa, dir, "model.safetensors");
+    var flow = try residentFile(dir, "model.safetensors");
     errdefer flow.deinit();
-    var wavlm_w = try resident.loadWeightsFile(gpa, dir, "wavlm.safetensors");
+    var wavlm_w = try residentFile(dir, "wavlm.safetensors");
     errdefer wavlm_w.deinit();
-    for ([_]*resident.Weights{ &flow, &wavlm_w }) |w| {
-        var it = w.map.valueIterator();
-        while (it.next()) |v| try mlx.check(mlx.mlx_array_eval(v.*));
-    }
-    // The config's widths against the tensors': a chunk indexes one by the other.
-    const get = @import("wavlm.zig").get;
-    const pca = ops.shape(try get(&flow, "wavlm_pca.w_mean"));
-    const width = ops.shape(try get(&flow, "x_in.bias"));
-    if (pca.len != 1 or pca[0] != pack.wavlm_dim or width.len != 1 or @mod(width[0], @as(c_int, @intCast(pack.heads))) != 0) return error.BadPackConfig;
+    const pca = ops.shape(try @import("wavlm.zig").get(&flow, "wavlm_pca.w_mean"));
+    if (pca.len != 1 or pca[0] != pack.wavlm_dim) return error.BadPackConfig;
     const e = try gpa.create(Engine);
     errdefer gpa.destroy(e);
     e.* = .{ .flow = flow, .wavlm_w = wavlm_w, .pack = pack, .s = s, .owns_stream = owns };
+    e.gates = .init(s);
+    errdefer e.gates.deinit();
+    try checkFlow(&e.flow, pack);
+    try @import("flow.zig").prepareDepthwise(&e.flow, pack.dilations[0..pack.layers], s);
     e.front.init();
     e.wavlm = try .init(gpa, &e.wavlm_w, &e.flow, s);
     return e;
@@ -151,6 +176,7 @@ fn unload(ep: *anyopaque) callconv(.c) void {
     const e: *Engine = @ptrCast(@alignCast(ep));
     for (e.sessions.items) |*s| s.session.deinit(gpa);
     e.sessions.deinit(gpa);
+    e.gates.deinit();
     e.wavlm.deinit();
     e.wavlm_w.deinit();
     e.flow.deinit();
@@ -185,7 +211,10 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
 
     var once: stream.Session = .{};
     defer once.deinit(gpa);
-    const session = if (live) e.session(params.session(), params.reset) catch return Verdict.refuse(.busy, "out of memory") else &once;
+    const session = if (live) e.session(&params, &once) catch |err| switch (err) {
+        error.SessionsBusy => return Verdict.refuse(.busy, "All motion sessions are busy. Try again shortly."),
+        error.OutOfMemory => return Verdict.refuse(.busy, "out of memory"),
+    } else &once;
     const out = stream.chunk(gpa, e.model(), session, .{ .params = params, .self = pcm[0], .partner = pcm[1], .live = live, .turn = if (live) null else progress }) catch |err|
         return if (err == error.ClientLeft) job.client_left else job.failure(err, "motion generation failed");
     defer gpa.free(out.motion);
@@ -355,6 +384,38 @@ test "stella plugin: a session's chunks continue one timeline, and reset starts 
     try testing.expectEqual(@as(u32, 5), c.count);
     const d = frames((try pack.runInputs("{\"session\":\"s\",\"steps\":2,\"reset\":true}", &clip)).ok);
     try testing.expectEqual(@as(u32, 0), d.start);
+}
+
+test "stella sessions: a full house refuses a new timeline, final frees its slot and an idle one is recycled" {
+    var e: Engine = .{ .flow = undefined, .wavlm_w = undefined, .pack = undefined, .s = undefined, .owns_stream = false };
+    defer {
+        for (e.sessions.items) |*slot| slot.session.deinit(gpa);
+        e.sessions.deinit(gpa);
+    }
+    var once: stream.Session = .{};
+    const ask = struct {
+        fn ask(engine: *Engine, spare: *stream.Session, id: usize, extra: []const u8) !*stream.Session {
+            var buf: [96]u8 = undefined;
+            const json = try std.fmt.bufPrint(&buf, "{{\"session\":\"s{d}\"{s}}}", .{ id, extra });
+            const params = config.parseParams(json, 6).ok;
+            return engine.session(&params, spare);
+        }
+    }.ask;
+    for (0..max_sessions) |i| _ = try ask(&e, &once, i, "");
+    try testing.expectError(error.SessionsBusy, ask(&e, &once, max_sessions, ""));
+
+    // A closing socket's `reset` and `final` give the slot back without taking another.
+    try testing.expectEqual(&once, try ask(&e, &once, 3, ",\"reset\":true,\"final\":true"));
+    try testing.expectEqual(max_sessions - 1, e.sessions.items.len);
+    try testing.expectEqual(&once, try ask(&e, &once, 99, ",\"final\":true"));
+    _ = try ask(&e, &once, max_sessions, "");
+
+    for (e.sessions.items) |*slot| slot.used += idle_ms;
+    e.sessions.items[5].used -= 2 * idle_ms;
+    const idle = &e.sessions.items[5];
+    try testing.expectEqual(&idle.session, try ask(&e, &once, 100, ""));
+    try testing.expectEqualStrings("s100", idle.id());
+    try testing.expectError(error.SessionsBusy, ask(&e, &once, 101, ""));
 }
 
 test "stella plugin: a whole clip yields between its stages, also to its own engine, and stops when the client leaves" {
@@ -529,9 +590,11 @@ test "stella parity: the frontend, WavLM, the flow and the sampler match the ref
     var heard: stream.Track = .{};
     defer heard.deinit(gpa);
     try heard.push(gpa, pcm, 16000, true);
-    var wavlm: [60 * 128]f32 = undefined;
-    try stream.wavlmFeatures(&g, a, m, &heard, false, 0, wavlm[0 .. n * 128], null);
-    try expectClose("wavlm", try values(&g, try get(&fx, "wavlm_proj")), wavlm[0 .. n * 128], 2e-2);
+    const wdim: usize = e.pack.wavlm_dim;
+    const wavlm = try a.alloc(f32, n * wdim);
+    defer a.free(wavlm);
+    try stream.wavlmFeatures(&g, a, m, &heard, false, 0, wavlm, null);
+    try expectClose("wavlm", try values(&g, try get(&fx, "wavlm_proj")), wavlm, 2e-2);
 
     // The velocity at t = 0.5, conditional and unconditional.
     const mel = try get(&fx, "self_mel");
@@ -543,7 +606,7 @@ test "stella parity: the frontend, WavLM, the flow and the sampler match the ref
         partner_stem,
         try g.expandDims(try get(&fx, "prosody_norm"), 0),
         try g.expandDims(try get(&fx, "wavlm_proj"), 0),
-        try g.zeros(&.{ 1, frames_i, 128 + 6 }, .float32),
+        try g.zeros(&.{ 1, frames_i, @intCast(wdim + e.pack.affect_dim) }, .float32),
     }, 2);
     const cond = try m.flow.condition(&g, features);
     const uncond = try m.flow.condition(&g, try g.zeros(&.{ 1, frames_i, ops.shape(features)[2] }, .float32));
@@ -576,7 +639,7 @@ test "stella parity: the frontend, WavLM, the flow and the sampler match the ref
         @memcpy(want, try values(&g, try get(&fx, "y_out_raw")));
         const state = try a.alloc(f32, 2 * dim);
         defer a.free(state);
-        stream.oneEuro(e.pack.one_euro.?, e.pack.has_translation, e.pack.fps, state, true, want);
+        stream.oneEuro(e.pack.one_euro.?, e.pack.extraDims(), e.pack.fps, state, true, want);
         try expectClose("one-euro", try values(&g, try get(&fx, "y_out_filtered")), want, 1e-6);
     } else {
         for (want, y_norm, 0..) |*w, v, i| w.* = v * e.pack.y_std[i % dim] + e.pack.y_mean[i % dim];

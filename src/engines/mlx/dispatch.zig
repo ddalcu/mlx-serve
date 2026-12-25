@@ -77,12 +77,12 @@ pub fn sharesModuleReadonlyState(self: *const Transformer) bool {
 /// Covers both the owned and the shared-readonly lists so a shared arch
 /// does not fall onto the generic wiring and pick up PLD by default.
 pub fn moduleSpecWiring(self: *const Transformer) bool {
-    // A tensor-parallel KV-cache plugin (`dist_peer.mode == .tensor`, `Caps.verify_truncates`) stays single-flight
-    // through `ownsModuleDecodeState` while rewinding rejected drafts via lockstep `cache.truncate`, so sidecar
-    // DFlash/DSpark speculation engages normally.
+    // A tensor-parallel plugin whose workers drop rejected drafts (a KV cache alone: `Caps.verify_truncates`; recurrent
+    // state too: `Caps.tensor_follows_verify`) stays single-flight through `ownsModuleDecodeState`, and speculation
+    // engages normally.
     if (self.plugin) |b| if (b.dist_peer) |p| if (p.mode == .tensor) {
         if (p.tensor_slots != 0) return true;
-        if (servedCaps(self)) |c| if (c.verify_truncates and !c.owns_decode_state) return false;
+        if (servedCaps(self)) |c| if ((c.verify_truncates or c.tensor_follows_verify) and !c.owns_decode_state) return false;
     };
     return self.ownsModuleDecodeState() or self.sharesModuleReadonlyState();
 }
@@ -118,8 +118,8 @@ pub fn dsparkStages(self: *const Transformer) usize {
 }
 
 pub fn moduleStateSpecRollback(self: *const Transformer) bool {
-    // A pipeline worker never rewinds, and a tensor worker rewinds its KV cache alone (`servePluginTensor`): after a
-    // rejected draft its recurrent and QSA state would stay past rank 0's.
+    // A pipeline worker never rewinds, and a tensor worker goes back only over the rows of a verify it ran
+    // (`TensorWorker.rewind`), never over QSA state.
     if (servesWithWorker(self)) return false;
     if (servedCaps(self)) |c| if (c.spec_rollback) return true;
     // qwen4_exp: GDN per-position capture + PLE window/token capture +
@@ -187,7 +187,7 @@ test "ownsModuleDecodeState covers every module-owned arch" {
     try testing.expect(t.ownsModuleDecodeState());
 }
 
-test "moduleSpecWiring returns false for tensor plugin peer with verify_truncates" {
+test "moduleSpecWiring returns false for a tensor plugin peer whose workers drop rejected drafts" {
     const dist_mod = @import("cluster/distributed.zig");
     var t: Transformer = undefined;
     t.rht = null;
@@ -213,6 +213,9 @@ test "moduleSpecWiring returns false for tensor plugin peer with verify_truncate
     // Tensor peer with KV-cache rollback (`verify_truncates`, not `owns_decode_state`) engages sidecar spec wiring.
     try testing.expect(t.ownsModuleDecodeState());
     try testing.expect(!t.moduleSpecWiring());
+    binding.parsed.caps = .{ .tensor_follows_verify = true };
+    try testing.expect(!t.moduleSpecWiring());
+    binding.parsed.caps = .{ .verify_truncates = true };
 
     // Pipeline peer, non-truncating plugin, or module-state-owning plugin stays on moduleSpecWiring.
     peer.mode = .pipeline;

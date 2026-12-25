@@ -1296,6 +1296,7 @@ test "mtpCrowdThresholdFor: Qwen4 with MTP head lifts the crowd cap while preser
         .device_working_set = 22 << 30,
         .static_ceiling = 22 << 30,
         .machine_free = .{ .request = 0, .idle = 0 },
+        .mlx = .{ .active = 0, .pool = 0 },
     };
     try testing.expectEqual(@as(usize, 2), mtpCrowdThresholdFor(&slot));
 

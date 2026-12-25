@@ -162,7 +162,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `verify_truncates` | `bool` | `false` | A rejected draft rolls back by truncating the KV cache (an attention trunk): no snapshot, no re-forward. |
 | `merged_state` | `bool` | `false` | A batch's recurrent state is read and written only through `CacheOps.state_rows` / `set_state_rows`, so the engine may keep it merged across batched ticks instead of re-stacking every layer each tick. |
 | `slot_state` | `bool` | `false` | Module-owned state (`owns_decode_state`) kept per slot (`Forward.slots`, `release_slot`, `activate_slot`): requests interleave and batch instead of running single-flight. |
-| `ablation` | `bool` | `false` | The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes only under the same `Ablation.keys` entry. |
+| `ablation` | `bool` | `false` | The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes only under the same `Ablation.keys` entry, or plain state for a slot that is plain or `Ablation.shared`. |
 | `prompt_last_row` | `bool` | `false` | A prompt forward asked for `Logits.last_row` returns its last row's logits alone, bit-identical to that row of its `.all_rows` result, and still every hidden and captured row it is asked for. The host asks for it on the prefill's prompt forwards unless the request echoes prompt logprobs. |
 | `experts_stream` | `bool` | `false` | The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`): the preflight bills their slot rows, not the experts. Without it the setting is refused by name. |
 | `served_context` | `bool` | `false` | The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that streams its weights should: one that does not serves the context it was asked for, and the host warns. |
@@ -173,7 +173,10 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `dflash_whole_block` | `bool` | `false` | With `dflash_policy` and a DFlash2 assistant (a v1 block drafter keeps the fixed block): a round that drafts verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context copy only as a quoted span, so the policy only decides whether to draft. |
 | `tensor_batched` | `bool` | `false` | On a tensor group, opt in alongside `batches_decode` to interleaved text requests and `Mode.batched_rows`. See `DistHooks` for the per-rank contract. Older plugins keep one live request. |
 | `dflash_flat_verify` | `bool` | `false` | With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk + narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`). |
-| `_` | `u23` | `0` |  |
+| `tensor_media` | `bool` | `false` | Take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it the host refuses media for a `ModelTable.dist` plugin on a tensor group. |
+| `experts_stream_prefetch` | `bool` | `false` | Opts into double-buffered next-group SSD prefetch on `Streamed.openPack` / `packBytes` (used by `moe.zig` `sortedGroups`). Plugins with their own streamed loop leave this unset so they keep one transient window. |
+| `tensor_follows_verify` | `bool` | `false` | On a tensor group with one live request, rank zero may check drafts with `Mode.verify`. Its next position tells each worker how many of the first rows stay, at least one: the host cuts the worker's KV and restores its recurrent state from `StateSlot.state_seq` and `.conv_input`, so every recurrent layer files both. |
+| `_` | `u20` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -660,8 +663,9 @@ Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(Ablation)` |  |
 | `directions` | `Array` | `.{}` | Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry. |
-| `strengths` | `Span(f32)` | `.{}` | One per slot, in [0, 1]; 0 = that slot is not ablated. |
+| `strengths` | `Span(f32)` | `.{}` | One per slot, in [0, 30]; 0 = that slot is not ablated. |
 | `keys` | `Span(u64)` | `.{}` | One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none. |
+| `shared` | `Span(u8)` | `.{}` | One per slot: 1 when it shares the unablated requests' cache. It continues plain rows, never an isolated slot's, and its own rows count as plain. Empty or 0 = isolated. |
 
 ### `Offload` (extern struct)
 
@@ -893,7 +897,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `size` | `u32` | `@sizeOf(CacheHooks)` |  |
 | `layout` | `?*const fn (p: *const Parsed, span: ?*const LayerSpan, out: [*]LayerCache, cap: u32) callconv(.c) u32` | `null` | Writes one entry per served layer into `out` (`cap` entries) and returns the count; null = every layer full attention at the shell's geometry. |
 | `aux` | `?*const AuxHooks` | `null` |  |
-| `resume_prompt` | `?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64` | `null` | Module-owned conversation state (`Caps.owns_decode_state`): called before slot `slot`'s prefill with the whole prompt and its media rows (empty = none); returns the prompt tokens the slot's state already holds, from which the engine prefills and which it reports as cached. 0 = none held: the plugin has reset that state for a cold prefill. |
+| `resume_prompt` | `?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64` | `null` | Module-owned conversation state (`Caps.owns_decode_state`): called before slot `slot`'s prefill with the whole prompt and its media rows (empty = none); returns the prompt tokens the slot's state already holds, from which the engine prefills and which it reports as cached. 0 = none held: the plugin has reset that state for a cold prefill. Not called for a request under a cache variant (an ablation, `+glp`, an adapter, a cache group): its forward at position 0 starts the state. |
 | `state_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | Bytes that module-owned state holds now (the cache budget's resident figures). |
 | `kv_attn_auto_crossover` | `?*const fn (p: *const Parsed) callconv(.c) i32` | `null` | Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on open draft verifies on this machine (`-1` = the host's default crossover). Plain decode and non-verify reads keep the host's default crossover. Called once at load on the inference thread. Null = host default. Read through `kvAttnAutoCrossover`. |
 
@@ -1045,6 +1049,18 @@ How one frame samples (`SpeechFacts` holds the defaults). `order` empty = MaskGI
 | `key` | `u64` | `0` |  |
 | `order` | `Span(u32)` | `.{}` |  |
 
+### `SpeechFrame` (extern struct)
+
+Independent inputs and caller-owned code buffer for one speaker.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(SpeechFrame)` |  |
+| `hidden` | `Array` |  |  |
+| `how` | `SpeechSampling` |  |  |
+| `history` | `Span(u32)` |  |  |
+| `out` | `[*]u32` |  |  |
+
 ### `SpeechHooks` (extern struct)
 
 Speech output (`Parsed.speech`); every hook runs on the inference thread.
@@ -1057,6 +1073,7 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 | `codec_open` | `*const fn (m: *anyopaque, out: *Handle) callconv(.c) Verdict` |  | A streaming decode of frames into samples: `push` appends whole frames and writes the samples now final into `out` (`cap` at least `frame_samples` per frame pushed, plus one frame), `finish` true also the tail. |
 | `codec_push` | `*const fn (m: *anyopaque, h: Handle, codes: Span(u32), finish: bool, out: [*]f32, cap: usize, len: *usize) callconv(.c) Verdict` |  |  |
 | `codec_close` | `*const fn (m: *anyopaque, h: Handle) callconv(.c) void` |  |  |
+| `frames` | `?*const fn (m: *anyopaque, rows: Span(SpeechFrame)) callconv(.c) Verdict` | `null` | Like frame for up to max_frames speakers on this model, one row per speaker. |
 
 ### `EmbedHooks` (extern struct)
 
@@ -1081,7 +1098,7 @@ Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist t
 
 ### `DistHooks` (extern struct)
 
-For batched text decode under `--dist tensor`, supply `ModelTable.dist`, return true from `supports_tensor` for the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.  Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero. The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives. Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next step. This protocol covers plain text prefill and decode. Prompt resume and speculative verification stay off.  A group without batched slots can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`. Each rank keeps its snapshot at `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives. A refused restore or prompt setup restarts every rank at zero. Slot numbers are local to each rank.
+For batched text decode under `--dist tensor`, supply `ModelTable.dist`, return true from `supports_tensor` for the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.  Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero unless every rank restored its prompt. The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives. Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next step. This protocol covers plain text prefill and decode. `resume_prompt` and speculative verification stay off.  Tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`, with or without `Caps.tensor_batched`. Each rank keeps its snapshot at `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives and name one slot, by the same number on every rank: the other live slots keep their state. A refused restore, or a refused prompt setup after one, restarts that slot at zero on every rank.  With `Caps.tensor_media`, a prompt step whose tokens hold `Parsed.placeholder_ids` brings `Forward.media` on every rank: `[1, k, hidden]`, that step's k rows alone, with `media_offset` zero. Every other step's `media` is null. `MediaHooks` run on rank zero alone. A model with M-RoPE axes (`Parsed.mrope`) is still refused media.
 
 | Field | Type | Default | |
 |---|---|---|---|
@@ -1162,6 +1179,7 @@ The media plugin table (`MediaTable`): image, audio, video and mesh backends, an
 | `Claim` | `common.Claim` |  |
 | `PackDir` | `common.PackDir` |  |
 | `version` | `u32 = 1` |  |
+| `max_speakers` | `8` |  |
 
 ### `Modality` (enum(u8))
 
@@ -1221,6 +1239,7 @@ The machine and launch facts a bill reads (the host fills them; a bill never rea
 | `low_mem` | `bool` | `false` | iOS, `MLXSERVE_LOWMEM=1`, or RAM at most 17 GiB: stage the large encoders per request. |
 | `ram_total` | `u64` | `0` | Host RAM in bytes, total and what the OS will grant now (free + file-backed + purgeable); 0 = unknown. |
 | `ram_available` | `u64` | `0` |  |
+| `mxfp8` | `bool` | `false` | CUDA with FP8 tensor cores, and `--no-w8a8` not given: a media DiT may load as MXFP8 copies instead. Read it through `takesMxfp8`: an older host's `Machine` ends before it. |
 
 ### `LoadCtx` (extern struct)
 
@@ -1306,6 +1325,19 @@ The host's callbacks into a running job, on the GPU thread.
 | `preview` | `?*const fn (ctx: ?*anyopaque, stage: Str, step: u32, total: u32, frame: *const PreviewFrame) callconv(.c) void` | `null` | A step's progress with its preview; null (or `preview_opts.enabled` false) = previews are not wanted. |
 | `pcm` | `?*const fn (ctx: ?*anyopaque, bytes: Str) callconv(.c) bool` | `null` | Synchronous, little-endian PCM16. False stops the job. Check size on older hosts. |
 
+### `SpeechJob` (extern struct)
+
+Each speaker has its own cancellation and completion. The result is valid only during finish. The plugin sets state to resume the caller on the next tick. On completion it clears state and calls finish once.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(SpeechJob)` |  |
+| `request` | `*const Request` |  |  |
+| `state` | `*?*anyopaque` |  |  |
+| `progress` | `Progress` |  |  |
+| `ctx` | `*anyopaque` |  |  |
+| `finish` | `*const fn (*anyopaque, Verdict, Str) callconv(.c) void` |  |  |
+
 ### `MediaTable` (extern struct)
 
 A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps` and the bills never reach MLX.
@@ -1329,6 +1361,8 @@ A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps
 | `step_batch` | `?*const fn (e: *anyopaque, reqs: Span(Request), out: [*]Verdict, results: [*]Str, progress: *const Progress) callconv(.c) void` | `null` | Several queued jobs in one pass (cross-request merging): `out[i]` is job i's verdict, `results[i]` its result (as `encode`'s). Null: the host runs `step` and `encode` per job. |
 | `extras` | `?*const fn (e: *anyopaque, out: *Str) callconv(.c) void` | `null` | The last job's extra response members (`,"key":value`, valid as `encode`'s result) that a streamed audio result's `complete` event carries beside the WAV; null or empty = none. |
 | `pcm_tick` | `?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict` | `null` | Raw PCM only. Advance one frame on the inference thread. Null state starts a stream. Release and clear it at EOS, cancellation or error. |
+| `speech_batch` | `?*const fn (*anyopaque, Span(SpeechJob)) callconv(.c) void` | `null` | Advance up to max_speakers WAV jobs on one model. Optional tail. |
+| `speech_join_bytes` | `?*const fn (*const anyopaque, body: Str) callconv(.c) u64` | `null` | What this request takes joining a running `speech_batch`, in bytes; 0 = it runs on its own. Asked before choosing the frame scheduler: read-only, no MLX calls. |
 
 ## `quant.zig`
 

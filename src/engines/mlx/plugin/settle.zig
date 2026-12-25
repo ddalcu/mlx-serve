@@ -9,7 +9,6 @@ const ple = @import("../../../plugins/qwen4_exp/ple.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
 const Bound = @import("driver.zig").Bound;
-const tensor_prefix = @import("../cluster/tensor_prefix.zig");
 
 const MAX_GROUP = 64;
 
@@ -97,12 +96,12 @@ pub fn release(xfm: *Transformer, ctx: *ForwardCtx) void {
 }
 
 fn releaseId(b: *Bound, id: u32) void {
-    if (b.dist_peer) |p| if (p.tensor_slots != 0) {
-        @import("../cluster/distributed.zig").broadcastPluginTpFree(p, id);
-        if (id != ForwardCtx.shell_slot) b.tensor_live -= 1;
-    };
+    if (b.dist_peer) |p| {
+        if (p.namesSlots()) @import("../cluster/distributed.zig").broadcastPluginTpFree(p, id);
+        if (p.tensor_slots != 0 and id != ForwardCtx.shell_slot) b.tensor_live -= 1;
+    }
+    if (b.host_prefix) |h| h.release(id);
     if (!b.isRetainedSlot(id)) {
-        if (b.dist_peer) |p| if (p.mirror_prefix) tensor_prefix.release(p, id);
         if (b.table.release_slot) |f| f(b.model, id);
     }
 }

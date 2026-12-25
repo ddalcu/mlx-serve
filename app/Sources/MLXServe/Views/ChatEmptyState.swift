@@ -47,13 +47,16 @@ enum ChatEmptyState {
              tint: .brown, action: .create(.model3d)),
     ]
 
-    /// The sidebar's Create rows: the catalogue above minus 3D. A filter, never
-    /// a second list — the chips, the Tools menu and the sidebar must stay one
-    /// catalogue. 3D is deliberately absent from the column (it keeps its chip,
-    /// menu and tray routes): three everyday generators were asked for, and the
-    /// pinned destination block has a height budget.
+    /// The sidebar's Create rows: the catalogue above, with 3D off by default
+    /// and opt-in via Settings ▸ Interface (`InterfacePrefKey.sidebarShow3D`).
+    /// A filter, never a second list — the chips, the Tools menu and the
+    /// sidebar must stay one catalogue.
     static var sidebarCreateItems: [Item] {
-        mediaItems.filter { $0.action != .create(.model3d) }
+        sidebarCreateItems(include3D: false)
+    }
+
+    static func sidebarCreateItems(include3D: Bool) -> [Item] {
+        include3D ? mediaItems : mediaItems.filter { $0.action != .create(.model3d) }
     }
 
     /// The chip row. The Code Launcher is DMG-only — the MAS build can't

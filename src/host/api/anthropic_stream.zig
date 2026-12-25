@@ -226,6 +226,7 @@ pub fn handleAnthropicStreaming(
         .cache_group = stream.cache_group,
         .client = stream.client,
         .priority = stream.priority,
+        .ablation = stream.ablation,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,

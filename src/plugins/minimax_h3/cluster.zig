@@ -402,8 +402,10 @@ test "row split: H3's blocks over three simulated Macs, uneven shares, equal one
     try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ @intCast(rows), hidden }, 2, .float32, 0, 1, key, s));
     var rope: h3.RopeTables = .{ .cos = mlx.mlx_array_new(), .sin = mlx.mlx_array_new() };
     defer rope.deinit();
-    try mlx.check(mlx.mlx_random_normal(&rope.cos, &[_]c_int{ 1, @intCast(rows), 1, half }, 4, .float32, 0, 0.5, .{ .ctx = null }, s));
-    try mlx.check(mlx.mlx_random_normal(&rope.sin, &[_]c_int{ 1, @intCast(rows), 1, half }, 4, .float32, 0, 0.5, .{ .ctx = null }, s));
+    for ([_]*mlx.mlx_array{ &rope.cos, &rope.sin }, 6..) |table, seed| {
+        try mlx.check(mlx.mlx_random_key(&key, seed));
+        try mlx.check(mlx.mlx_random_normal(table, &[_]c_int{ 1, @intCast(rows), 1, half }, 4, .float32, 0, 0.5, key, s));
+    }
     const t_emb = try model.timeEmbedAs(&.{ .same(500.0), .same(250.0) }, s);
     defer _ = mlx.mlx_array_free(t_emb);
     const runs = [_]h3.ModRun{ .{ .start = 0, .end = 10, .mod_row = 0 }, .{ .start = 10, .end = rows, .mod_row = 3 } };

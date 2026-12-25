@@ -145,6 +145,7 @@ final class SettingsSectionResetTests: XCTestCase {
     /// would be a lie.
     func testSectionsWithNoFieldsAreNotResettable() {
         XCTAssertFalse(SettingsReset.isResettable(.updates))
+        XCTAssertFalse(SettingsReset.isResettable(.backup))
         XCTAssertTrue(SettingsReset.isResettable(.server))
         XCTAssertTrue(SettingsReset.isResettable(.voice))
     }

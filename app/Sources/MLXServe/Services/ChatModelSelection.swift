@@ -12,10 +12,12 @@ import Foundation
 /// two different kinds of row: a local checkpoint (its path) and a model shared
 /// by another Mac (its `id@peer`, prefixed so it can never collide with a path).
 enum ChatModelSelection {
+    static let glpPrefix = "glp:"
 
     enum Action: Equatable {
         case selectLan(String)
         case selectLocal(String)
+        case selectGLP(String)
     }
 
     private static let lanPrefix = "lan:"
@@ -31,6 +33,7 @@ enum ChatModelSelection {
     /// Decode a picked tag. Only the PREFIX marks a network row, so a local
     /// folder whose path happens to contain "lan:" still loads locally.
     static func action(for tag: String) -> Action {
+        if tag.hasPrefix(glpPrefix) { return .selectGLP(String(tag.dropFirst(glpPrefix.count))) }
         guard tag.hasPrefix(lanPrefix) else { return .selectLocal(tag) }
         return .selectLan(String(tag.dropFirst(lanPrefix.count)))
     }
@@ -174,4 +177,22 @@ enum ChatServerStartControl: Equatable {
     var isRed: Bool { self == .start }
 
     var isEnabled: Bool { self == .start }
+}
+
+struct GLPVariant: Equatable {
+    let path: String
+    let id: String
+    var tag: String { ChatModelSelection.glpPrefix + path }
+
+    // 加载期间向量可能失效，不能把普通模型的成绩记到变体上。
+    func benchmarkID(resident: ModelInfo) -> String? {
+        resident.glpID == id ? id : nil
+    }
+}
+
+extension LocalModel {
+    func glpVariant(in models: [ModelInfo]) -> GLPVariant? {
+        guard let id = ModelSettingsApply.row(for: path, name: name, in: models)?.glpID else { return nil }
+        return GLPVariant(path: path, id: id)
+    }
 }

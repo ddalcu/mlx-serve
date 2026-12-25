@@ -9,6 +9,7 @@ const iou = @import("../../sdk/util/io_util.zig");
 const decode = @import("decode/decode.zig");
 const fixture = @import("decode/fixture.zig");
 const dsv41 = @import("deepseek_v41.zig");
+const abl = @import("ablation.zig");
 const device = @import("../../mlx/device.zig");
 
 const A = mlx.mlx_array;
@@ -65,6 +66,7 @@ const Sent = struct {
     var t1s: [dsv41.region_rows]u32 = undefined;
     var n: usize = 0;
     var sends: usize = 0;
+    var workers: []const *fixture.Fixture = &.{};
 
     fn send(gens_: []const u64, p0s_: []const usize, t1s_: []const u32) anyerror!void {
         n = gens_.len;
@@ -72,6 +74,10 @@ const Sent = struct {
         @memcpy(p0s[0..n], p0s_);
         @memcpy(t1s[0..n], t1s_);
         sends += 1;
+    }
+
+    fn arm(gen: u64, wire: ?*const abl.Wire) anyerror!void {
+        for (workers) |fx| try dsv41.tpWorkerArm(fx.m, gen, wire);
     }
 };
 
@@ -264,6 +270,48 @@ test "dsv41 draft shard: four ranks draft the unsharded draft's ids, one state a
         seconds[0].n += 1;
         for (worker_second) |st| st.n += 1;
     }
+}
+
+test "dsv41 draft shard: ranks draft an ablated state's ids and confidences as one ablated model does" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var ms = try Models.init(gpa, .{});
+    defer ms.deinit();
+    const whole = ms.whole;
+    const lead = ms.rank[0];
+    for ([_]*fixture.Fixture{ whole, lead }) |fx| fx.m.ds_want_conf = true;
+    // Along the noise token's embedding and another's: it turns the input of every drafted position.
+    const dim = whole.m.cfg.hidden_size;
+    const embed = try dsv41.hostF32(whole.m.embed.w);
+    defer gpa.free(embed);
+    const noise = embed[whole.m.cfg.dsv4_dspark_noise_token_id * dim ..][0..dim];
+    for (noise, embed[17 * dim ..][0..dim]) |*x, y| x.* += y;
+    const dir = fixture.unitDir(noise);
+    defer _ = mlx.mlx_array_free(dir);
+    var parked: [ranks]dsv41.Parked = undefined;
+    for (&parked) |*p| p.* = .init(gpa);
+    defer for (&parked) |*p| p.deinit();
+    const t1s = [_]u32{7};
+    var plain: [1]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(whole.m, gpa, &.{whole.state()}, &.{0}, &t1s, false, &plain);
+    defer freeDrafts(gpa, &plain);
+    for ([_]*fixture.Fixture{ whole, lead }) |fx| try abl.stateArm(fx.state(), fixture.ablationSpec(dir), dim, fx.m.s);
+    var want: [1]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(whole.m, gpa, &.{whole.state()}, &.{0}, &t1s, false, &want);
+    defer freeDrafts(gpa, &want);
+    try testing.expect(!std.mem.eql(u32, plain[0].ids, want[0].ids));
+    Sent.workers = ms.rank[1..];
+    dsv41.clusterHooks().tp_arm = &Sent.arm;
+    defer {
+        dsv41.clusterHooks().tp_arm = null;
+        Sent.workers = &.{};
+    }
+    var states: [ranks][]const *dsv41.State = @splat(&.{});
+    states[0] = &.{lead.state()};
+    var got: [1]dsv41.DsparkDraft = undefined;
+    try groupDraft(gpa, &ms, states, &parked, &.{lead.m.state_gen}, &t1s, &got);
+    defer freeDrafts(gpa, &got);
+    try expectSameIds(&want, &got);
 }
 
 test "dsv41 draft shard: what a snapshot read from disk sends is the same on rank 0 and a worker, the DSpark windows included" {

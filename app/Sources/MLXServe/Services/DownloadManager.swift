@@ -410,11 +410,15 @@ class DownloadManager: ObservableObject {
 
     /// Mistral's own release of NemoChonk (`params.json` + `consolidated-*.safetensors`, no config.json): a
     /// `hybrid_layer_pattern` beside a `gdp` block. Twin of `modelTypeFromObject` in `src/sdk/plugin.zig`.
-    nonisolated static func isMistralLarge5Params(atPath path: String) -> Bool {
-        guard let data = FileManager.default.contents(atPath: path),
-              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+    nonisolated static func isMistralLarge5Params(data: Data) -> Bool {
+        guard let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let pattern = cfg["hybrid_layer_pattern"] as? String, !pattern.isEmpty else { return false }
         return cfg["gdp"] is [String: Any]
+    }
+
+    nonisolated static func isMistralLarge5Params(atPath path: String) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path) else { return false }
+        return isMistralLarge5Params(data: data)
     }
 
     /// A d1 decision checkpoint (D1-3B, d1-2B, d1-Omni-2B): its config's `auto_map` names one of the cards' own
@@ -785,12 +789,18 @@ class DownloadManager: ObservableObject {
             // through to the safetensors gate (which also fails) → false.
         }
 
-        // Must have config.json
-        guard fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("config.json")) else { return false }
+        // 原生 Mistral 模型使用 params.json 标识架构。
+        let hasConfig = fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("config.json"))
+            || Self.markerModelType(inDir: modelDir) != nil
+        guard hasConfig else { return false }
 
-        // Must have tokenizer (tokenizer.json or tokenizer.model)
-        let hasTokenizer = fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("tokenizer.json"))
-            || fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("tokenizer.model"))
+        // Qwen4 的 tiktoken 还依赖 tokenizer_config.json 中的分词规则和特殊词元。
+        let hasFile = { (name: String) in
+            fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent(name))
+        }
+        let hasTokenizer = hasFile("tokenizer.json") || hasFile("tokenizer.model")
+            || hasFile("tekken.json")
+            || (hasFile("tiktoken.model") && hasFile("tokenizer_config.json"))
         guard hasTokenizer else { return false }
 
         guard let entries = try? fm.contentsOfDirectory(atPath: modelDir) else { return false }
@@ -799,9 +809,10 @@ class DownloadManager: ObservableObject {
         // Must have at least one safetensors file
         guard !safetensors.isEmpty else { return false }
 
-        // If sharded (model.safetensors.index.json exists), check all shards are present
-        let indexPath = (modelDir as NSString).appendingPathComponent("model.safetensors.index.json")
-        if fm.fileExists(atPath: indexPath) {
+        let indexPath = ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+            .map { (modelDir as NSString).appendingPathComponent($0) }
+            .first { fm.fileExists(atPath: $0) }
+        if let indexPath {
             if let data = fm.contents(atPath: indexPath),
                let index = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let weightMap = index["weight_map"] as? [String: String] {
@@ -862,8 +873,10 @@ class DownloadManager: ObservableObject {
             // flags the folder "Missing shards" for any it names that is absent.
             // Unreadable = the old allowlist alone.
             var indexed: Set<String> = []
-            if files.contains(where: { ($0["path"] as? String) == "model.safetensors.index.json" }),
-               let indexURL = Self.hubURL("/\(repoId)/resolve/main/model.safetensors.index.json"),
+            let indexFile: String? = ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+                .first { name in files.contains { ($0["path"] as? String) == name } }
+            if let indexFile,
+               let indexURL = Self.hubURL("/\(repoId)/resolve/main/\(indexFile)"),
                let (indexData, _) = try? await DownloadSession.shared.data(for: Self.hfApiRequest(indexURL)) {
                 indexed = Self.indexedShardNames(fromIndexData: indexData) ?? []
             }
@@ -2645,9 +2658,14 @@ class DownloadManager: ObservableObject {
     /// A GET against the HF API on the shared session, carrying the token when
     /// we have one. Every listing call goes through here so a gated repo fails
     /// the same way everywhere.
-    nonisolated static func hfApiRequest(_ url: URL) -> URLRequest {
+    nonisolated static func hfApiRequest(
+        _ url: URL,
+        environment: [String: String] = LoginShellEnv.huggingFaceEnvironment()
+    ) -> URLRequest {
         var request = URLRequest(url: url)
-        for (key, value) in hfHeaders(for: url) { request.setValue(value, forHTTPHeaderField: key) }
+        for (key, value) in hfHeaders(for: url, environment: environment) {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
         return request
     }
 

@@ -452,11 +452,18 @@ const ring_steps = long_steps ++ [_]Step{
 /// A second slot that fills its first capacity to two rows short, so the batched rows grow it.
 const ring_second = [_]Step{ .{ .mode = .prefill, .ids = &ring_second_a }, .{ .mode = .prefill, .ids = &ring_second_b } };
 
+/// The stream the two ring arms run on. CUDA's matmul rounds by the buffer's length, so there both run on the CPU:
+/// which rows a ring keeps does not depend on the device.
+fn ringStream(s: mlx.mlx_stream) mlx.mlx_stream {
+    return if (mlx.cudaAvailable()) mlx.mlx_default_cpu_stream_new() else s;
+}
+
 /// `ring_steps` through `M.forward` on `full` (every sliding layer's `ring` 0) and on `ringed` (the same weights with
 /// rings short enough to drop rows), each through its own cache, then with `batched` a second slot per arm and six
 /// batched decode rows: every step's logits bit-equal, and only the ringed caches dropped rows.
-pub fn expectRingSame(comptime M: type, shared: anytype, s: mlx.mlx_stream, full: *const M.Weights, ringed: *const M.Weights, layers: u32, batched: bool) !void {
+pub fn expectRingSame(comptime M: type, shared: anytype, on: mlx.mlx_stream, full: *const M.Weights, ringed: *const M.Weights, layers: u32, batched: bool) !void {
     const a = testing.allocator;
+    const s = ringStream(on);
     const cache_ops = @import("../kv/cache_ops.zig");
     var kv: [4]KVCache = undefined;
     var made: usize = 0;
@@ -504,10 +511,11 @@ pub fn expectRingSame(comptime M: type, shared: anytype, s: mlx.mlx_stream, full
     }
 }
 
-/// A prompt prefilled in chunks wide enough for a whole-buffer view (16 rows or more at head 256) on `s`, through
+/// A prompt prefilled in chunks wide enough for a whole-buffer view (16 rows or more at head 256) on `ringStream`, through
 /// `full` and `ringed` as `expectRingSame` takes them: every chunk's logits bit-equal, only the ringed cache dropped rows.
-pub fn expectRingSameWide(comptime M: type, shared: anytype, s: mlx.mlx_stream, full: *const M.Weights, ringed: *const M.Weights, layers: u32) !void {
+pub fn expectRingSameWide(comptime M: type, shared: anytype, on: mlx.mlx_stream, full: *const M.Weights, ringed: *const M.Weights, layers: u32) !void {
     const a = testing.allocator;
+    const s = ringStream(on);
     const cache_ops = @import("../kv/cache_ops.zig");
     var kv: [2]KVCache = undefined;
     var made: usize = 0;

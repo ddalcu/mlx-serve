@@ -59,9 +59,10 @@ Defect: a pi session on Inkling 2 with 64 screenshots cold-prefilled ten prompts
 each diverging inside the previous answer. Cause: `respell` skipped any prompt with media, since a respelled answer
 moves every image after it; and the fallback, the previous prompt's end checkpoint, had been thinned away: the cap
 spread 16 checkpoints over the whole prompt, though a sliding ring restores nothing below its floor. Fix: `respell`
-moves each media span with the run that carries it (refused when one starts inside a respelled run; M-RoPE prompts
-stay out), and `mergeCheckpointLists` drops checkpoints below the entry's `ringFloor` before the cap thins. Guards:
-`respell: an image after a respelled answer…`, `HotPrefixCache: a sliding entry's checkpoint cap keeps…`.
+moves each media span with the run that carries it (refused when one starts inside a respelled run) and each M-RoPE
+position with its token, and `mergeCheckpointLists` drops checkpoints below the entry's `ringFloor` before the cap
+thins. Guards: `respell: an image after a respelled answer…`, `respell: an M-RoPE prompt's positions…`,
+`HotPrefixCache: a sliding entry's checkpoint cap keeps…`.
 
 ### Sliding layers keep the full buffer; the view is what is trimmed
 Defect: (design) Gemma 4 E4B's 512-token window. Fix: the buffer keeps every row, as mlx-lm's `RotatingKVCache` does;
@@ -1586,8 +1587,8 @@ prompt started cold, and a long conversation whose last message changed prefille
 Cause: a module snapshot restored only at its exact length, and the only one a request left was at its prompt's
 boundary. Fix: the plugin cuts a snapshot to a shorter prefix and rebuilds its windows by replaying the last one (the
 tech report's SWA bounded replay, `deepseek_v41.rewind`); the cache restores an entry at what the prompt shares with
-it (`restoreModuleCut`) and also commits where decode stopped (`commitModuleDecodeEnd`), an entry that only fills
-spare budget. A cut restore differs from a cold prompt as much as another prefill chunk width does. Guards:
+it (`restoreModuleCut`) and also commits where decode stopped (`commitModuleDecodeEnd`), an entry that leaves a
+full cache before its own prompt. A cut restore differs from a cold prompt as much as another prefill chunk width does. Guards:
 `deepseek_v41 aux: a snapshot sliced short of its end restores there by replaying its window`, `HotPrefixCache
 module: an entry that outruns the prompt or leaves it is restored at what the plugin cuts it to`, `tests/test_dsv41.sh`
 [7c].
@@ -1941,6 +1942,13 @@ kernels it actually dispatches to.
 **Fix/guard:** warm the EXACT kernel under test, not just the model — a warm-up whose width and type
 reach the same dispatch arm — and never report a single-trial arm. The ubenches call `rampClocks`
 and run best-of-N for the same reason.
+
+## A shared CUDA kernel ran in the dtypes of the model before it
+Defect: the MXFP8 block tests of Krea, Qwen-Image and MOSS-Image failed in a process that had run FLUX.2's, and passed
+alone; a server that loads both has the same mix-up. Cause: MLX caches a custom CUDA kernel's generated source by the
+kernel's name and template arguments, not by its pointer types, so a bf16 stream was read through the f32 build.
+Fix: `sdk/blocks/cuda_launch.zig` passes the input and output dtypes as a template argument. Guard: `cuda launch: one
+kernel over two output dtypes is two builds`.
 
 ## A GEMM that wins 4x in the ubench and nothing end-to-end
 
