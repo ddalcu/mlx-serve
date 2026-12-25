@@ -309,7 +309,10 @@ last announcement scoped to the chat; ⌃ shortcuts steal keys from embedded ter
 ### One checkbox started a server and loaded 26 GB (#214)
 Defect: "Auto-start on launch" loaded the selected checkpoint at every login and made it the registry default. Fix:
 `StartupModelChoice.launch` (`.doNothing`/`.headless`/`.load`): auto-start alone is headless; "Load a model at start"
-is a separate opt-in with its own mode key. Guard: `StartupModelChoiceTests`.
+is a separate opt-in with its own mode key. A later library refresh could still load a replacement when the
+saved pick disappeared, because selection repair ran the same observer as a manual switch. Persist the repair
+without switching the server, and never retry a failed switch against a different pick.
+Guards: `StartupModelChoiceTests`, `ModelSelectionReconcileTests`.
 
 ### The transcript rendered blank until the mouse moved
 Defect: after a chat switch or a large height change the transcript showed white space and filled in from the bottom

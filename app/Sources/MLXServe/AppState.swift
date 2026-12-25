@@ -24,10 +24,12 @@ class AppState: ObservableObject {
     private var scannedModels: [LocalModel] = []
 
     private let libraryRefresher = ModelLibraryRefresher()
+    private var repairingSelection = false
     @Published var selectedModelPath: String = "" {
         didSet {
             UserDefaults.standard.set(selectedModelPath, forKey: "selectedModelPath")
-            guard oldValue != selectedModelPath, !selectedModelPath.isEmpty else { return }
+            // 模型库刷新只修正并保存选中项，不能触发热加载或重启。
+            guard !repairingSelection, oldValue != selectedModelPath, !selectedModelPath.isEmpty else { return }
             // The drafter follows the model: the server reads its `drafter`
             // entry in model-settings.json at every load, hot switch included.
             switch Self.modelSwitchAction(forStatus: server.status, path: selectedModelPath) {
@@ -71,7 +73,8 @@ class AppState: ObservableObject {
             } catch {
                 // Register-by-path failed or the load 503'd: fall back to a
                 // full restart unless a later switch or remote pick took over.
-                guard self.modelSwitchGeneration == generation, mgr.lanChatModelId == nil else { return }
+                guard self.modelSwitchGeneration == generation, mgr.lanChatModelId == nil,
+                      self.selectedModelPath == path else { return }
                 print("[AppState] hot-switch failed (\(error)) — falling back to restart")
                 mgr.stop()
                 mgr.start(modelPath: self.selectedModelPath, options: self.serverOptions)
@@ -877,11 +880,14 @@ class AppState: ObservableObject {
     /// invalid. Drafters and media / non-chat models never get auto-picked —
     /// they aren't loadable as the primary chat model (must match the tray
     /// picker's filter, or the selection points at a hidden row).
-    private func repairModelSelection() {
+    func repairModelSelection() {
         let baseModels = localModels.filter { $0.isChatPickable }
         let repaired = reconciledModelSelection(current: selectedModelPath,
                                                 pickablePaths: baseModels.map(\.path))
-        if repaired != selectedModelPath { selectedModelPath = repaired }
+        guard repaired != selectedModelPath else { return }
+        repairingSelection = true
+        defer { repairingSelection = false }
+        selectedModelPath = repaired
     }
 
     // MARK: - Drafter migration
@@ -1016,7 +1022,7 @@ class AppState: ObservableObject {
         }
         do {
             try await server.waitUntilRunning(timeout: 240)
-            return true
+            return selectedModelPath == path && server.lanChatModelId == nil
         } catch {
             return false
         }
