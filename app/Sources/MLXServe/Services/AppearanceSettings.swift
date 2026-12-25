@@ -33,6 +33,8 @@ enum InterfacePrefKey {
     static let languageApplied = "interfaceLanguageApplied"
     /// How the Voice, Music and Sound tabs draw the player (`AudioPlayerStyle`).
     static let audioPlayerStyle = "audioPlayerStyle"
+    /// Show the 3D Model row under Create in the sidebar (off by default).
+    static let sidebarShow3D = "sidebarShow3D"
 }
 
 /// The look of the player and the history in the Voice, Music and Sound tabs.

@@ -3007,3 +3007,5 @@
 "Characters" = "角色";
 "Gradium's compact English speech model with a built-in voice." = "Gradium 的小型英语语音模型，自带内置语音。";
 "Gradium's Phonon 31M reads English aloud using its built-in voice." = "Gradium 的 Phonon 31M 使用内置语音朗读英语。";
+"Show 3D in Sidebar" = "在侧边栏显示 3D";
+"Add 3D Model under Create in the sidebar." = "在侧边栏的“新建”下添加“3D 模型”。";
