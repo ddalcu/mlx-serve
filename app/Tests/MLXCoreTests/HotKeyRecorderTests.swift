@@ -122,3 +122,34 @@ extension HotKeyRecorderTests {
         XCTAssertEqual(registrations, 1)
     }
 }
+
+extension HotKeyRecorderTests {
+    func testSystemExceptionOnlyAppliesToTheConfirmedShortcut() {
+        let key = ShortcutChord(code: 49, modifiers: 4096)
+        let other = ShortcutChord(code: 49, modifiers: 256)
+        let system: [[String: Any]] = [key, other].map {
+            [kHISymbolicHotKeyCode: $0.code, kHISymbolicHotKeyModifiers: $0.modifiers, kHISymbolicHotKeyEnabled: true]
+        }
+        XCTAssertEqual(key.checkChange(from: nil, other: nil, system: system, approved: other, available: { true }), .system)
+        XCTAssertNil(key.checkChange(from: other, other: nil, system: system, approved: key, available: { true }))
+        XCTAssertEqual(key.checkChange(from: nil, other: key, system: system, approved: key, available: { true }), .otherBinding)
+        XCTAssertEqual(key.activate(other: key, system: system, approved: key, available: { true }, register: { XCTFail(); return true }), .otherBinding)
+        XCTAssertNil(key.activate(other: nil, system: system, approved: key, available: { true }, register: { true }))
+        XCTAssertEqual(key.activate(other: nil, system: system, approved: key, available: { true }, register: { false }), .unavailable)
+        XCTAssertEqual(key.activate(other: nil, system: [], approved: key, available: { false }, register: { true }), .unavailable)
+    }
+}
+
+extension HotKeyRecorderTests {
+    func testSystemApprovalIsScopedToOneFeatureAndCanBeCleared() throws {
+        let name = UUID().uuidString
+        let store = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { store.removePersistentDomain(forName: name) }
+        let key = ShortcutChord(code: 49, modifiers: 4096)
+        ShortcutOwner.launcher.saveApproval(key, in: store)
+        XCTAssertEqual(ShortcutOwner.launcher.approval(in: store), key)
+        XCTAssertNil(ShortcutOwner.dictation.approval(in: store))
+        ShortcutOwner.launcher.saveApproval(nil, in: store)
+        XCTAssertNil(ShortcutOwner.launcher.approval(in: store))
+    }
+}

@@ -341,11 +341,13 @@ class AppState: ObservableObject {
     @Published private(set) var quickLauncherEnabled = false
     lazy var shortcutNotice = ShortcutHUD()
 
-    func setQuickLauncherEnabled(_ enabled: Bool) {
+    func setQuickLauncherEnabled(_ enabled: Bool, interactive: Bool = true) {
         guard enabled != quickLauncherEnabled else { return }
         if enabled {
             let key = ShortcutChord.launcher
-            let conflict = key.activate(other: activeDictationShortcut, system: ShortcutChord.systemShortcuts,
+            let system = ShortcutChord.systemShortcuts
+            let approved = ShortcutOwner.launcher.approval(for: key, other: activeDictationShortcut, system: system, interactive: interactive)
+            let conflict = key.activate(other: activeDictationShortcut, system: system, approved: approved,
                                         available: key.availableForRegistration) {
                 quickLauncher.setEnabled(true)
             }
@@ -355,6 +357,7 @@ class AppState: ObservableObject {
                 quickLauncherEnabled = false
                 return
             }
+            ShortcutOwner.launcher.saveApproval(approved)
         } else {
             quickLauncher.setEnabled(false)
         }
@@ -740,13 +743,13 @@ class AppState: ObservableObject {
                                       network: serverOptions.sandbox.network)
 
         // And the quick launcher's global ⌃Space hotkey.
-        setQuickLauncherEnabled(UserDefaults.standard.bool(forKey: "quickLauncherEnabled"))
+        setQuickLauncherEnabled(UserDefaults.standard.bool(forKey: "quickLauncherEnabled"), interactive: false)
 
         // The tray transcript starts with the camera, stops after a silence and
         // picks up a recording left behind, without the tray open.
         TrayTranscript.shared.attach(self)
         VoiceASR.app = self
-        if serverOptions.dictation.enabled { setDictationEnabled(true) }
+        if serverOptions.dictation.enabled { setDictationEnabled(true, interactive: false) }
 
         // The app-level agent's voice, applied once at launch (didSet doesn't
         // fire for the init assignment above). Everything else it owns is

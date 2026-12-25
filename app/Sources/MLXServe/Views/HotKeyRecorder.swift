@@ -180,7 +180,7 @@ struct HotKeyRecorderControl: View {
                 .foregroundStyle(.secondary)
                 .disabled(isDefault)
             }
-            if enabled, let issue = refusal ?? current.conflict(other: other, system: system) {
+            if let issue = refusal ?? (enabled ? current.conflict(other: other, system: system) : nil) {
                 Text(verbatim: message(issue)).font(.app(.caption)).foregroundStyle(.orange)
             } else if enabled && dictation != nil && !app.systemDictation.registered {
                 Text(L10n.text("Shortcut unavailable")).font(.app(.caption)).foregroundStyle(.orange)
@@ -197,7 +197,14 @@ struct HotKeyRecorderControl: View {
         recording = false
         system = ShortcutChord.systemShortcuts
         let candidate = ShortcutChord(code: keyCode, modifiers: carbonModifiers)
-        refusal = candidate.checkChange(from: current, other: other, enabled: enabled, system: system,
+        // 重新启用失败后的换键弹窗也不能选用另一项正在使用的组合。
+        guard candidate != other else {
+            refusal = .otherBinding
+            return
+        }
+        let owner: ShortcutOwner = dictation == nil ? .launcher : .dictation
+        let approved = owner.approval(for: candidate, other: other, system: system, interactive: enabled)
+        refusal = candidate.checkChange(from: current, other: other, enabled: enabled, system: system, approved: approved,
                                         available: candidate.availableForRegistration)
         guard refusal == nil else { return }
         if let dictation {
@@ -209,6 +216,8 @@ struct HotKeyRecorderControl: View {
             if !onChange() {
                 refusal = .unavailable
                 dictation.wrappedValue = previous
+            } else {
+                owner.saveApproval(approved)
             }
             return
         }
@@ -227,6 +236,8 @@ struct HotKeyRecorderControl: View {
                 QuickLauncherHotKeyStore.reset()
             }
             _ = onChange()
+        } else {
+            owner.saveApproval(approved)
         }
         launcherDisplay = QuickLauncherHotKey.display
     }

@@ -1,7 +1,7 @@
-import Foundation
+import AppKit
 import Carbon.HIToolbox
 
-struct ShortcutChord: Equatable {
+struct ShortcutChord: Equatable, Codable {
     let code: UInt32
     let modifiers: UInt32
 
@@ -34,15 +34,18 @@ struct ShortcutChord: Equatable {
     }
 
     func checkChange(from current: Self?, other: Self?, enabled: Bool = true,
-                     system: [[String: Any]], available: () -> Bool) -> Conflict? {
+                     system: [[String: Any]], approved: Self? = nil, available: () -> Bool) -> Conflict? {
         guard enabled else { return nil }
-        if let conflict = conflict(other: other, system: system) { return conflict }
+        if let issue = conflict(other: other, system: system) {
+            // 部分系统组合拒绝独占探测，但可正常共享注册。应用内重键始终优先拦截。
+            return issue == .system && self == approved ? nil : issue
+        }
         // 已注册的当前组合不能再注册一次，否则会把自己当成冲突。
         return self == current || available() ? nil : .unavailable
     }
 
-    func activate(other: Self?, system: [[String: Any]], available: () -> Bool, register: () -> Bool) -> Conflict? {
-        if let issue = checkChange(from: nil, other: other, system: system, available: available) {
+    func activate(other: Self?, system: [[String: Any]], approved: Self? = nil, available: () -> Bool, register: () -> Bool) -> Conflict? {
+        if let issue = checkChange(from: nil, other: other, system: system, approved: approved, available: available) {
             return issue
         }
         return register() ? nil : .unavailable
@@ -50,6 +53,36 @@ struct ShortcutChord: Equatable {
 
     static var launcher: Self {
         Self(code: QuickLauncherHotKey.keyCode, modifiers: QuickLauncherHotKey.carbonModifiers)
+    }
+}
+
+enum ShortcutOwner: String {
+    case launcher, dictation
+
+    private var preference: String { "approvedSystemShortcut." + rawValue }
+
+    func approval(in defaults: UserDefaults = .standard) -> ShortcutChord? {
+        guard let data = defaults.data(forKey: preference) else { return nil }
+        return try? JSONDecoder().decode(ShortcutChord.self, from: data)
+    }
+
+    func saveApproval(_ key: ShortcutChord?, in defaults: UserDefaults = .standard) {
+        defaults.set(key.flatMap { try? JSONEncoder().encode($0) }, forKey: preference)
+    }
+
+    @MainActor
+    func approval(for key: ShortcutChord, other: ShortcutChord?, system: [[String: Any]],
+                  interactive: Bool) -> ShortcutChord? {
+        guard key.conflict(other: other, system: system) == .system else { return nil }
+        if approval() == key { return key }
+        guard interactive else { return nil }
+        let label = HotKeyDisplay.string(keyCode: key.code, carbonModifiers: key.modifiers)
+        let alert = NSAlert()
+        alert.messageText = L10n.format("Use %@ anyway?", label)
+        alert.informativeText = L10n.text("macOS also uses this shortcut and may handle it first. Your system settings will stay unchanged.")
+        alert.addButton(withTitle: L10n.text("Cancel"))
+        alert.addButton(withTitle: L10n.text("Use Anyway"))
+        return alert.runModal() == .alertSecondButtonReturn ? key : nil
     }
 }
 
@@ -62,12 +95,14 @@ extension AppState {
     var activeLauncherShortcut: ShortcutChord? { quickLauncherEnabled ? .launcher : nil }
     var activeDictationShortcut: ShortcutChord? { systemDictation.registered ? serverOptions.dictation.chord : nil }
 
-    func setDictationEnabled(_ enabled: Bool) {
+    func setDictationEnabled(_ enabled: Bool, interactive: Bool = true) {
         var next = serverOptions.dictation
         next.enabled = enabled
         if enabled && !systemDictation.registered {
             let key = next.chord
-            let conflict = key.activate(other: activeLauncherShortcut, system: ShortcutChord.systemShortcuts,
+            let system = ShortcutChord.systemShortcuts
+            let approved = ShortcutOwner.dictation.approval(for: key, other: activeLauncherShortcut, system: system, interactive: interactive)
+            let conflict = key.activate(other: activeLauncherShortcut, system: system, approved: approved,
                                         available: key.availableForRegistration) {
                 systemDictation.configure(next)
                 return systemDictation.registered
@@ -76,6 +111,8 @@ extension AppState {
                 showShortcutConflict(conflict, dictation: true)
                 // Keeps the saved choice, like the launcher.
                 next = serverOptions.dictation
+            } else {
+                ShortcutOwner.dictation.saveApproval(approved)
             }
         }
         serverOptions.dictation = next

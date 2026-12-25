@@ -2636,3 +2636,6 @@
 "macOS uses this shortcut. Check System Settings → Keyboard → Keyboard Shortcuts." = "macOS가 사용하는 단축키입니다. 시스템 설정 → 키보드 → 키보드 단축키를 확인하세요.";
 "Shortcut unavailable. The previous shortcut was kept." = "단축키를 사용할 수 없어 이전 단축키를 유지했습니다.";
 "%@ was not enabled (%@). %@" = "%@을(를) 켜지 못했습니다(%@). %@";
+"Use %@ anyway?" = "그래도 %@ 단축키를 사용하시겠습니까?";
+"macOS also uses this shortcut and may handle it first. Your system settings will stay unchanged." = "macOS에서도 이 단축키를 사용하므로 시스템이 먼저 반응할 수 있습니다. 시스템 설정은 변경되지 않습니다.";
+"Use Anyway" = "그래도 사용";

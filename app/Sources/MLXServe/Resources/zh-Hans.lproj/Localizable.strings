@@ -3072,3 +3072,6 @@
 "macOS uses this shortcut. Check System Settings → Keyboard → Keyboard Shortcuts." = "macOS 已占用此组合键，请查看“系统设置 → 键盘 → 键盘快捷键”。";
 "Shortcut unavailable. The previous shortcut was kept." = "快捷键不可用，已保留原快捷键。";
 "%@ was not enabled (%@). %@" = "未开启%@（%@）。%@";
+"Use %@ anyway?" = "仍要使用 %@ 吗？";
+"macOS also uses this shortcut and may handle it first. Your system settings will stay unchanged." = "macOS 也在使用此快捷键，可能会优先响应。系统快捷键设置将保持不变。";
+"Use Anyway" = "仍然使用";
