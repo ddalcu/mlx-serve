@@ -1568,6 +1568,8 @@ pub const HotPrefixCache = struct {
         return .{ .idx = m.idx, .shared = m.shared };
     }
 
+    const Match = struct { idx: usize, shared: usize, cut: usize = 0 };
+
     fn findBestRestorableMatchWithModule(
         self: *const HotPrefixCache,
         prompt_ids: []const u32,
@@ -1577,7 +1579,7 @@ pub const HotPrefixCache = struct {
         require_ssm_checkpoint: bool,
         probe: ?*MatchProbe,
         module_request: ?ModuleRequest,
-    ) ?struct { idx: usize, shared: usize, cut: usize = 0 } {
+    ) ?Match {
         var best_idx: ?usize = null;
         var best_shared: usize = 0;
         var best_effective: usize = 0;
@@ -2320,18 +2322,38 @@ pub const HotPrefixCache = struct {
         for (self.entries.items) |*e| e.awaited = 0;
     }
 
-    /// Marks the entry the text prompt at `place` in line restores from, if it goes on from most of it (`arcReuse`): a
-    /// chat template's first tokens match every entry. An eviction takes marked entries last. A plugin state
-    /// already on SSD is not marked: it comes back from there, and another one's write would be cancelled to keep it.
-    pub fn awaitEntry(self: *HotPrefixCache, binding: ?ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, hybrid: bool, place: u32) void {
-        var request: ?ModuleRequest = if (binding) |b| .{ .binding = b, .media_rows = null, .cuts = b.cuts() } else null;
-        while (self.findBestRestorableMatchWithModule(ids, has_tools, &.{}, quant_config, hybrid, null, request)) |m| {
-            const e = &self.entries.items[m.idx];
-            if (e.awaited == 0 and arcReuse(m.shared, e.tokens.len) and !self.onDisk(e)) e.awaited = place;
-            // The plugin may refuse the cut: the entry that restores whole is needed then.
-            if (m.cut == 0) return;
+    /// What a request in line will ask for (`Slot.cacheLookup`).
+    pub const Lookup = struct {
+        ids: []const u32,
+        binding: ?ModuleBinding = null,
+        has_tools: bool = false,
+        media: []const MediaSpan = &.{},
+        media_rows: ?Array = null,
+        quant_config: kv_quant.KVQuantConfig = .dense,
+        hybrid: bool = false,
+    };
+
+    /// The entries `l` would restore from: its best match and, behind a cut, which the plugin may refuse, the one that
+    /// restores whole.
+    fn waitingMatches(self: *const HotPrefixCache, l: Lookup) [2]?Match {
+        var request: ?ModuleRequest = if (l.binding) |b| .{ .binding = b, .media_rows = l.media_rows, .cuts = b.cuts() } else null;
+        var found: [2]?Match = @splat(null);
+        for (&found) |*m| {
+            m.* = self.findBestRestorableMatchWithModule(l.ids, l.has_tools, l.media, l.quant_config, l.hybrid, null, request);
+            if ((m.* orelse break).cut == 0) break;
             request.?.cuts = false;
         }
+        return found;
+    }
+
+    /// Marks what the text prompt at `place` in line restores from, if it goes on from most of it (`arcReuse`): a chat
+    /// template's first tokens match every entry. An eviction takes marked entries last. A plugin state
+    /// already on SSD is not marked: it comes back from there, and another one's write would be cancelled to keep it.
+    pub fn awaitEntry(self: *HotPrefixCache, l: Lookup, place: u32) void {
+        for (self.waitingMatches(l)) |match| if (match) |m| {
+            const e = &self.entries.items[m.idx];
+            if (e.awaited == 0 and arcReuse(m.shared, e.tokens.len) and !self.onDisk(e)) e.awaited = place;
+        };
     }
 
     fn onDisk(self: *const HotPrefixCache, e: *const Entry) bool {
@@ -10654,7 +10676,7 @@ test "evictLruToAdmit: past an entry a finished request still shares, the awaite
     defer live.deinit();
     var off: usize = 0;
     _ = try hc.lookupAndRestore(&live, &off, null, s, toks[1][0..4096], false, &.{}, null, null);
-    hc.awaitEntry(null, &toks[0], false, kv_quant.KVQuantConfig.dense, false, 1);
+    hc.awaitEntry(.{ .ids = &toks[0] }, 1);
     const Need = struct {
         fn fits(ctx: ?*anyopaque) bool {
             return system.memoryNow().active <= @as(*const u64, @ptrCast(@alignCast(ctx.?))).*;
@@ -13340,23 +13362,23 @@ test "HotPrefixCache: entries that waiting prompts go on from leave last, the la
     }
     cache.current_kv_bytes = 300;
     // A new conversation shares the chat header alone and holds nothing back.
-    cache.awaitEntry(null, &tokens[3], false, dense, false, 1);
+    cache.awaitEntry(.{ .ids = &tokens[3] }, 1);
     try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, 0, null));
-    cache.awaitEntry(null, &tokens[0], true, dense, false, 1);
+    cache.awaitEntry(.{ .ids = &tokens[0], .has_tools = true }, 1);
     try testing.expectEqual(@as(?usize, 0), cache.lruIndexExcluding(null, 0, null));
-    cache.awaitEntry(null, &tokens[0], false, dense, false, 1);
+    cache.awaitEntry(.{ .ids = &tokens[0] }, 1);
     try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, 0, null));
     // Nor does its age send it away.
     cache.entries.items[0].touched_ms -= cache.stale_after_ms + 1000;
     try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, 0, null));
     // Two requests on one entry: the nearer place counts.
-    cache.awaitEntry(null, &tokens[2], false, dense, false, 2);
+    cache.awaitEntry(.{ .ids = &tokens[2] }, 2);
     // A decode end takes neither, and nothing leaves for one that would not fit beside them.
     cache.max_kv_bytes = 300;
     try testing.expect(!cache.makeTailRoom(150, 0, null));
     try testing.expectEqual(@as(usize, 3), cache.entries.items.len);
-    cache.awaitEntry(null, &tokens[1], false, dense, false, 3);
-    cache.awaitEntry(null, &tokens[0], false, dense, false, 4);
+    cache.awaitEntry(.{ .ids = &tokens[1] }, 3);
+    cache.awaitEntry(.{ .ids = &tokens[0] }, 4);
     try testing.expectEqual(@as(?usize, 1), cache.lruIndexExcluding(null, 0, null));
     try testing.expectEqual(@as(?usize, 2), cache.lruIndexExcluding(2, 0, null));
     // An admission takes them all if it must.
@@ -14391,8 +14413,8 @@ test "HotPrefixCache module: a waiting fork keeps its rung in the ladder, and a 
         for (&snaps, 1..) |*snap, n| {
             snap.* = .{ .owner = &fake, .ids = ids[0..n], .key = @intCast(n * (n + 1) / 2) };
             if (n == ids.len) {
-                cache.awaitEntry(binding, &.{ 1, 2, 9 }, false, .dense, false, 1);
-                if (all) cache.awaitEntry(binding, &.{ 1, 2, 3, 9 }, false, .dense, false, 2);
+                cache.awaitEntry(.{ .ids = &.{ 1, 2, 9 }, .binding = binding }, 1);
+                if (all) cache.awaitEntry(.{ .ids = &.{ 1, 2, 3, 9 }, .binding = binding }, 2);
             }
             _ = try snap.put(&cache, binding, &.{});
         }
@@ -14416,7 +14438,7 @@ test "HotPrefixCache module: a cut the plugin may refuse holds back the entry th
     _ = try longer.put(&cache, binding, &.{});
     var fork = ids;
     @memset(fork[1800..], 9999);
-    cache.awaitEntry(binding, &fork, false, .dense, false, 1);
+    cache.awaitEntry(.{ .ids = &fork, .binding = binding }, 1);
     for (cache.entries.items) |*e| try testing.expectEqual(@as(u32, 1), e.awaited);
 }
 
@@ -14434,13 +14456,13 @@ test "HotPrefixCache module: an awaited entry the SSD tier has leaves before a w
     var hc = try ModuleDiskTest.init(&tmp, 8);
     defer hc.deinit();
     _ = try snaps[0].put(&hc, binding, &.{});
-    hc.awaitEntry(binding, &ids[0], false, .dense, false, 1);
+    hc.awaitEntry(.{ .ids = &ids[0], .binding = binding }, 1);
     try testing.expectEqual(@as(u32, 1), hc.entries.items[0].awaited);
     try ModuleDiskTest.finish(&hc, cpu);
     hc.module_quiet_ms = 60_000;
     _ = try snaps[1].put(&hc, binding, &.{});
     hc.clearAwaited();
-    hc.awaitEntry(binding, &ids[0], false, .dense, false, 1);
+    hc.awaitEntry(.{ .ids = &ids[0], .binding = binding }, 1);
     hc.setBudget(snaps[1].bytes);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     try testing.expectEqual(ids[1][0], hc.entries.items[0].tokens[0]);

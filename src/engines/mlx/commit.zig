@@ -211,13 +211,11 @@ pub fn noteAwaited(sch: *Scheduler, slot: *const Slot) void {
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     for ([_][]const *Slot{ sch.prefilling[sch.prefilling_from..sch.n_prefilling], sch.pending.items }) |line| for (line) |s| {
-        if (s == slot or s.prefix_cache != hc or s.skip_prefix_cache or s.cancelled.load(.acquire)) continue;
-        if (s.media.len > 0 or s.vision_embeddings != null) continue;
-        const binding = prefix_cache_mod.ModuleBinding.forVariant(s.model.transformer orelse continue, s.cache_variant);
-        if (binding == null and s.cache_variant != 0) continue;
+        if (s == slot or s.prefix_cache != hc or s.media.len > 0 or s.vision_embeddings != null) continue;
+        const lookup = s.cacheLookup() orelse continue;
         if (place == AWAITED_MAX) return;
         place += 1;
-        hc.awaitEntry(binding, s.full_prompt, s.has_tools, s.cache.config, s.ssm_entries != null, place);
+        hc.awaitEntry(lookup, place);
     };
 }
 

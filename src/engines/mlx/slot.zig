@@ -481,6 +481,14 @@ pub const Slot = struct {
             self.media.len == 0 and self.vision_embeddings == null and self.mrope_pos == null;
     }
 
+    /// What this request will ask its prefix cache for once it runs; null when it will not look there.
+    pub fn cacheLookup(self: *const Slot) ?prefix_cache_mod.HotPrefixCache.Lookup {
+        if (self.prefix_cache == null or self.skip_prefix_cache or self.cancelled.load(.acquire)) return null;
+        const binding = if (self.model.transformer) |xfm| prefix_cache_mod.ModuleBinding.forVariant(xfm, self.cache_variant) else null;
+        if (binding == null and self.cache_variant != 0) return null;
+        return .{ .ids = self.full_prompt, .binding = binding, .has_tools = self.has_tools, .media = self.media, .media_rows = self.vision_embeddings, .quant_config = self.cache.config, .hybrid = self.ssm_entries != null };
+    }
+
     /// Inference thread: the echo sink, emptied first, since a retried prefill starts over.
     pub fn freshPromptLogprobs(self: *Slot) *std.ArrayList(generate_mod.LogprobResult) {
         for (self.prompt_logprobs_buf.items) |*lp| self.allocator.free(lp.top_logprobs);
