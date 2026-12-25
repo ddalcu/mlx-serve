@@ -229,8 +229,8 @@ pub fn hotCacheRoomFor(server: ?*Scheduler, config: *const model_mod.ModelConfig
     sch.digest_mu.lockUncancelable(sch.io);
     defer sch.digest_mu.unlock(sch.io);
     var resident = sch.digest_residency;
-    for (sch.hot_cache_digests) |d| if (d.owed_to != 0 and d.owed_to != @intFromPtr(config)) {
-        resident -|= d.kv_bytes;
+    for (sch.hot_cache_digests) |d| if (d.owed_to) |model| {
+        if (model != @intFromPtr(config)) resident -|= d.kv_bytes;
     };
     return .{ .resident = resident, .reclaimable = prefix_cache_mod.HotPrefixCache.reclaimableFromDigests(sch.hot_cache_digests, resident, fp) };
 }

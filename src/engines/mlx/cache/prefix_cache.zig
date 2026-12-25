@@ -16341,7 +16341,11 @@ test "another model's work leaves what the SSD still owes, and neither its plan 
     hc.evictAt(1, "test: park exporting entry");
     try testing.expect(hc.finishing_disk != null);
     try testing.expect(hc.entryExportOwed(&hc.entries.items[0]));
-    budget.publishHotCacheResidency(&t.sch);
+    for ([_]@TypeOf(t.model[0].state){ .evicting, .ready }) |state| { // picked by a load and not freed yet, or serving
+        t.model[0].state = state;
+        budget.publishHotCacheResidency(&t.sch);
+        try testing.expectEqual(0, budget.hotCacheRoomFor(&t.sch, &t.cfg[1], &.{1}).reclaimable);
+    }
     try testing.expectEqual(0, t.model[0].cache_leaves.load(.monotonic));
     for ([_]u64{ hc.residentBytes(), 0 }, &t.cfg) |bytes, *cfg| try testing.expectEqual(bytes, budget.hotCacheRoomFor(&t.sch, cfg, &.{1}).reclaimable);
     for ([_]usize{ 1, 0 }, [_]usize{ 1, 0 }) |m, left| {
