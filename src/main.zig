@@ -382,7 +382,8 @@ fn printUsage(io: std.Io) void {
         \\                        for the last <n> (default: 0 = full history, or
         \\                        8192 past 128K on QSA models; pass 0 to force full).
         \\  --kv-quant <mode>   KV-cache quantization scheme:
-        \\                        off (default), 4, 8     — affine group quant.
+        \\                        off (default), 4, 8     — affine group quant (gs=64).
+        \\                        sym8gs16 (sym8, sym_i8) — symmetric INT8 (gs=16, fp16 scales).
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
         \\  --ablation-profiles <dir> --ablation-key-file <path>
@@ -400,7 +401,7 @@ fn printUsage(io: std.Io) void {
         \\                        the packed cache in place at decode width
         \\                        (spec verify + prefill always read dense);
         \\                        `auto` (default) picks fused from 8K prompt
-        \\                        tokens. Only effective at --kv-quant 4 or 8;
+        \\                        tokens. Only effective when --kv-quant is on;
         \\                        per-request `kv_attn_mode` field overrides.
         \\  --prefill-chunk <n> Max tokens forwarded per prefill chunk
         \\                        (default: 8192). Auto-capped further per model
@@ -1408,14 +1409,10 @@ pub fn main(init: std.process.Init) !void {
             idle_evict_secs = if (n > 0) n else null;
         } else if (std.mem.eql(u8, args[i], "--kv-quant") and i + 1 < args.len) {
             i += 1;
-            if (std.mem.eql(u8, args[i], "off") or std.mem.eql(u8, args[i], "0")) {
-                kv_quant_config = KVQuantConfig.dense;
-            } else if (std.mem.eql(u8, args[i], "4")) {
-                kv_quant_config = KVQuantConfig.affine(4);
-            } else if (std.mem.eql(u8, args[i], "8")) {
-                kv_quant_config = KVQuantConfig.affine(8);
+            if (KVQuantConfig.fromString(args[i])) |cfg| {
+                kv_quant_config = cfg;
             } else {
-                log.err("--kv-quant: expected one of {{off, 4, 8}}; got '{s}'\n", .{args[i]});
+                log.err("--kv-quant: expected one of {{off, 4, 8, sym8gs16}}; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             }
         } else if (std.mem.eql(u8, args[i], "--engine") and i + 1 < args.len) {
@@ -1813,6 +1810,7 @@ pub fn main(init: std.process.Init) !void {
     switch (kv_quant_config.scheme) {
         .off => log.info("[args] kv-quant: off\n", .{}),
         .affine => log.info("[args] kv-quant: affine {d}-bit (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.group_size }),
+        .sym_i8 => log.info("[args] kv-quant: sym_i8 {d}-bit (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.group_size }),
     }
     log.info("[args] kv-attn-mode: {s}\n", .{@tagName(kv_attn_mode)});
     server_mod.g_ablation = ablation_api.launch(allocator, io, ablation_profiles, ablation_key_file) catch std.process.exit(1);

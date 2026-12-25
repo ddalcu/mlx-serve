@@ -1254,9 +1254,11 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             if (distributed.peer()) |p| (if (p.mode == .pipeline) p else null) else null
         else
             null;
+    // A sidecar drafts on rank zero alone, so it is none of the drafters `tensor_drafts` speaks for.
+    const on_ranks = tp_peer != null and caps.tensor_drafts;
     const bound = try a.create(Bound);
     errdefer a.destroy(bound);
-    bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk, .dist_peer = dist_peer };
+    bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk and !on_ranks, .trunk = trunk, .dist_peer = dist_peer };
     bind(bound, &b.parsed);
     xfm.plugin = bound;
     errdefer xfm.plugin = null;
@@ -1624,7 +1626,7 @@ pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forwa
     if (peer) |p| try distributed.broadcastPluginTpStep(p, f);
     if (b.host_prefix) |h| if (f.slots.len == 1) h.reach(f.slots.slice()[0], @ptrCast(@alignCast(f.caches.slice()[0].?)), f.positions.slice()[0]);
     // The workers are in this step now: a failure here can strand them in a collective.
-    errdefer if (peer) |p| if (p.mirror_prefix) p.breakTensorLink();
+    errdefer if (peer) |p| if (p.endsByBell()) p.breakTensorLink();
     const v = b.table.forward(b.model, f, out);
     if (!v.isOk()) {
         freeOut(out, captured);
@@ -2434,7 +2436,10 @@ pub fn auxBinding(xfm: *const Transformer) ?AuxBinding {
 }
 
 pub fn tensorPeer(xfm: *const Transformer) ?*distributed.Peer {
-    const b = xfm.plugin orelse return null;
+    return boundPeer(xfm.plugin orelse return null);
+}
+
+pub fn boundPeer(b: *const Bound) ?*distributed.Peer {
     const peer = b.dist_peer orelse return null;
     return if (peer.mode == .tensor) peer else null;
 }

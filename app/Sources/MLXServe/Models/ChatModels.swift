@@ -438,7 +438,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 }
 
 struct ModelInfo {
-    // 同一份权重的请求别名，不占用第二个常驻模型槽位。
+    // This request alias shares the same weights and takes no extra resident model slot.
     var glpID: String? = nil
     var name: String
     var quantBits: Int

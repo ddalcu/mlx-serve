@@ -30,7 +30,7 @@ class AppState: ObservableObject {
             UserDefaults.standard.set(selectedModelPath, forKey: "selectedModelPath")
             guard oldValue != selectedModelPath else { return }
             server.chatGLP = nil
-            // 模型库刷新只修正并保存选中项，不能触发热加载或重启。
+            // Library refreshes must save the corrected selection without triggering a hot load or restart.
             guard !repairingSelection, !selectedModelPath.isEmpty else { return }
             // The drafter follows the model: the server reads its `drafter`
             // entry in model-settings.json at every load, hot switch included.
@@ -295,6 +295,9 @@ class AppState: ObservableObject {
     @Published var serverOptions: ServerOptions {
         didSet {
             serverOptions.save()
+            if oldValue.dictation != serverOptions.dictation {
+                systemDictation.configure(serverOptions.dictation)
+            }
             clusterWorker.reconcile(serverOptions)
             // Reconcile the Telegram bridge whenever options change (cheap no-op
             // unless the bot token / enabled flag actually moved).
@@ -335,15 +338,33 @@ class AppState: ObservableObject {
     /// `telegramBridge`.
     let updates = UpdateChecker()
 
-    /// ⌃Space Spotlight-style prompt panel (tray toggle under Voice).
-    /// Registration follows the toggle live; also applied once at launch
-    /// (didSet doesn't fire for the init assignment).
-    @Published var quickLauncherEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(quickLauncherEnabled, forKey: "quickLauncherEnabled")
-            quickLauncher.setEnabled(quickLauncherEnabled)
+    @Published private(set) var quickLauncherEnabled = false
+    lazy var shortcutNotice = ShortcutHUD()
+
+    func setQuickLauncherEnabled(_ enabled: Bool, interactive: Bool = true) {
+        guard enabled != quickLauncherEnabled else { return }
+        if enabled {
+            let key = ShortcutChord.launcher
+            let system = ShortcutChord.systemShortcuts
+            let approved = ShortcutOwner.launcher.approval(for: key, other: activeDictationShortcut, system: system, interactive: interactive)
+            let conflict = key.activate(other: activeDictationShortcut, system: system, approved: approved,
+                                        available: key.availableForRegistration) {
+                quickLauncher.setEnabled(true)
+            }
+            // A refusal leaves the saved choice alone, so a launch that loses the chord retries next time.
+            if let conflict {
+                showShortcutConflict(conflict, dictation: false)
+                quickLauncherEnabled = false
+                return
+            }
+            ShortcutOwner.launcher.saveApproval(approved)
+        } else {
+            quickLauncher.setEnabled(false)
         }
+        quickLauncherEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "quickLauncherEnabled")
     }
+
     /// "Open the chat window" for callers that can't reach SwiftUI's
     /// `openWindow`: the quick launcher's "Open in chat" (a non-activating
     /// NSPanel) and the launch path. The menu-bar label observes it — the label
@@ -588,6 +609,7 @@ class AppState: ObservableObject {
 
     /// Owns the global hotkey + floating panel. App-level like the voice
     /// controller so it works with every window closed.
+    lazy var systemDictation = SystemDictation(app: self)
     lazy var quickLauncher = QuickLauncherController(appState: self)
 
     /// The single generation engine shared by the text chat window and the voice
@@ -664,7 +686,6 @@ class AppState: ObservableObject {
         self.mcpMode = UserDefaults.standard.bool(forKey: "mcpMode")
         self.defaultAgentId = UserDefaults.standard.string(forKey: "defaultAgentId")
             .flatMap(UUID.init(uuidString:))
-        self.quickLauncherEnabled = UserDefaults.standard.bool(forKey: "quickLauncherEnabled")
         clusterWorker.reconcile(opts)
         server.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -722,12 +743,13 @@ class AppState: ObservableObject {
                                       network: serverOptions.sandbox.network)
 
         // And the quick launcher's global ⌃Space hotkey.
-        if quickLauncherEnabled { quickLauncher.setEnabled(true) }
+        setQuickLauncherEnabled(UserDefaults.standard.bool(forKey: "quickLauncherEnabled"), interactive: false)
 
         // The tray transcript starts with the camera, stops after a silence and
         // picks up a recording left behind, without the tray open.
         TrayTranscript.shared.attach(self)
         VoiceASR.app = self
+        if serverOptions.dictation.enabled { setDictationEnabled(true, interactive: false) }
 
         // The app-level agent's voice, applied once at launch (didSet doesn't
         // fire for the init assignment above). Everything else it owns is

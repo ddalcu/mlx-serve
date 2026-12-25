@@ -291,7 +291,7 @@ pub fn availForLoad(sch: *Scheduler, need: u64) u64 {
 fn availNow(registry: *model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
     var avail = loadAvail(io);
     if (memInsufficientForLoad(need, avail)) {
-        const released = registry.releaseMediaSets(io);
+        const released = registry.releaseMediaSets(io, null);
         if (released > 0) {
             model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
             avail = loadAvail(io);
@@ -310,7 +310,7 @@ fn waitForUnload(need: u64, avail: u64, mark: model_registry_mod.UnloadMark, now
     return !memInsufficientForLoad(need, avail +| mark.bytes);
 }
 
-fn loadAvail(_: std.Io) u64 {
+pub fn loadAvail(_: std.Io) u64 {
     return effectiveAvailableBytes(status.getLoadAvailableMemBytes(), status.getProcAvailableMemBytes(), loadGpuLimit());
 }
 

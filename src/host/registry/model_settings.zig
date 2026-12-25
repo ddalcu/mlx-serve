@@ -662,6 +662,20 @@ test "glpPath: a saved vector's path unless switched off; none for a malformed o
     for ([_][]const u8{ "/m/b", "/m/c", "/m/d", "/m/e", "/m/none" }) |m| try std.testing.expect(s.glpPath(m) == null);
 }
 
+test "model_settings: sym8gs16 aliases parse to sym_i8 while numeric/string 8 stays affine" {
+    var s = try parse(std.testing.allocator,
+        \\{"/m/s1": {"kv_quant": "sym8gs16"}, "/m/s2": {"kv_quant": "sym8"}, "/m/s3": {"kv_quant": "sym_i8"}, "/m/a8": {"kv_quant": "8"}}
+    );
+    defer s.deinit();
+    const t = std.testing.allocator;
+    for ([_][]const u8{ "/m/s1", "/m/s2", "/m/s3" }) |p| {
+        const got = s.lookup(t, p).kv_quant.?;
+        try std.testing.expectEqual(kv_quant.KVQuantConfig.symI8(), got);
+        try std.testing.expectEqualStrings("sym8gs16", got.wireName());
+    }
+    try std.testing.expectEqual(kv_quant.KVQuantConfig.affine(8), s.lookup(t, "/m/a8").kv_quant.?);
+}
+
 test "ctxSize: the pin; 0 for absent, zero, non-integer, over-u32, or a non-object entry" {
     var s = try parse(std.testing.allocator,
         \\{"/m/a": {"ctx_size": 65536}, "/m/b": {"ctx_size": 0}, "/m/c": {"ctx_size": "big"}, "/m/d": 3, "/m/e": {"ctx_size": -1}, "/m/f": {"ctx_size": 99999999999}}

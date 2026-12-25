@@ -83,7 +83,7 @@ extension ModelSelectionReconcileTests {
             XCTAssertTrue(server.starts.isEmpty)
             XCTAssertNil(app.loadingModelPath)
         }
-        // 手动切换失败时，不能重启并加载期间自动选中的替代模型。
+        // A failed manual switch must not restart the server with a replacement auto-selected during loading.
         server.duringLoad = { [weak app] in app?.repairModelSelection() }
         let ready = await app.useModelAndAwaitReady(atPath: "/m/manual")
         XCTAssertFalse(ready)

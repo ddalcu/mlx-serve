@@ -13,6 +13,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const host = @import("../../sdk/testing/kernel_contract/host.zig");
 const gather = @import("qsa/gather.zig");
+const DenseKVView = @import("../../sdk/blocks/attention/kv_view.zig").DenseKVView;
 const device = @import("../../mlx/device.zig");
 
 const spec = kc.spec;
@@ -680,6 +681,429 @@ const range_combine_bad_launch: metal.Launch = .{
 
 const range_served: []const Shape = &.{ .{ .rows = 16, .n = 2100, .k = 512 }, .{ .rows = 17, .n = 8192, .k = 512 } };
 
+const sym8_launches = [_]metal.Launch{
+    .{
+        .name = "msv_attn_qsa256_sym8",
+        .inputs = &.{ "q", "k", "v", "scl", "blocks", "ksc", "vsc" },
+        .outputs = &.{"out"},
+        .source = gather.ATTN_QSA256_SYM8_SOURCE,
+        .header = gather.ATTN_QSA256_SYM8_HEADER,
+        .contiguous = false,
+        .tg_bytes = gather.qsaGatherTileBytes(@as(c_int, BK)),
+        .m1 = 1024,
+        .m2 = 1024,
+    },
+    .{
+        .name = "msv_qsa_nax_sym8",
+        .inputs = &.{ "q", "k", "v", "scl", "blocks", "ksc", "vsc" },
+        .outputs = &.{"out"},
+        .source = gather.QSA_NAX_SYM8_SOURCE,
+        .header = gather.QSA_NAX_SYM8_HEADER,
+        .contiguous = false,
+        .tg_bytes = 8192,
+        .offline = false,
+        .min_gen = 17,
+    },
+};
+
+const SYM8_GS: usize = 16;
+
+/// Block-gathered QSA prefill directly over `sym_i8` gs=16 KV (`msv_attn_qsa256_sym8` and `msv_qsa_nax_sym8`).
+const Sym8Gather = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    is_nax: bool,
+    hq: usize,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    q: []f64 = &.{},
+    k: []f64 = &.{},
+    v: []f64 = &.{},
+    blocks: []f64 = &.{},
+    off: []usize = &.{},
+    rows: []usize = &.{},
+    t: []f64 = &.{},
+    dt: []f64 = &.{},
+    args: [7]mlx.mlx_array = undefined,
+    views: [4]mlx.mlx_array = @splat(.{ .ctx = null }),
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, is_nax: bool, hq: usize) Sym8Gather {
+        return .{
+            .rig = metal.Rig.init(a),
+            .launch = &sym8_launches[@intFromBool(is_nax)],
+            .is_nax = is_nax,
+            .hq = hq,
+            .arena = .init(a),
+        };
+    }
+
+    fn gqa(self: *const Sym8Gather) usize {
+        return self.hq / HK;
+    }
+
+    fn cap(self: *const Sym8Gather) usize {
+        return self.shape.n + SPARE;
+    }
+
+    pub fn deinit(self: *Sym8Gather) void {
+        self.dropViews();
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    fn dropViews(self: *Sym8Gather) void {
+        for (&self.views) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = .{ .ctx = null };
+        };
+    }
+
+    pub fn geometry(self: *const Sym8Gather, shape: Shape) ?metal.Geometry {
+        if (shape.rows < 1 or shape.n < shape.rows or shape.k < 1) return null;
+        const s: c_int = @intCast(shape.rows);
+        if (self.is_nax) {
+            var g = metal.Geometry{ .grid = .{ s * 256, HK, 1 }, .tg = .{ 256, 1, 1 } };
+            g.out(&.{ 1, @intCast(self.hq), s, BD }, .bfloat16);
+            g.dtype("T", .bfloat16);
+            g.int("RATIO", RATIO);
+            g.int("GS", SYM8_GS);
+            return g;
+        }
+        const gqa_c: c_int = @intCast(self.gqa());
+        const nsg: c_int = if (gqa_c > 32) 8 else if (gqa_c > 16) 4 else if (gqa_c > 8) 2 else 1;
+        var g = metal.Geometry{ .grid = .{ s * 32, HK * nsg, 1 }, .tg = .{ 32, nsg, 1 } };
+        g.out(&.{ 1, @intCast(self.hq), s, BD }, .bfloat16);
+        g.dtype("T", .bfloat16);
+        g.int("NSG", nsg);
+        g.int("BK", @as(c_int, BK));
+        g.int("RATIO", RATIO);
+        g.int("GS", SYM8_GS);
+        return g;
+    }
+
+    fn listRows(self: *Sym8Gather, a: std.mem.Allocator) !void {
+        const S = self.shape.rows;
+        self.off = try a.alloc(usize, S + 1);
+        var total: usize = 0;
+        for (0..S) |s| {
+            const p = self.shape.n - S + s;
+            const complete = (p + 1) / RATIO;
+            self.off[s] = total;
+            total += @min(complete, self.shape.k) * RATIO + p + 1 - complete * RATIO;
+        }
+        self.off[S] = total;
+        self.rows = try a.alloc(usize, total);
+        for (0..S) |s| {
+            const p = self.shape.n - S + s;
+            const complete = (p + 1) / RATIO;
+            const sel = @min(complete, self.shape.k) * RATIO;
+            for (self.rows[self.off[s]..self.off[s + 1]], 0..) |*r, vi| {
+                r.* = if (vi < sel) @as(usize, @intFromFloat(self.blocks[s * self.shape.k + vi / RATIO])) * RATIO + vi % RATIO else complete * RATIO + vi - sel;
+            }
+        }
+    }
+
+    fn visibleRows(self: *const Sym8Gather, s: usize) []const usize {
+        return self.rows[self.off[s]..self.off[s + 1]];
+    }
+
+    fn dequantInto(is_nax: bool, vals: []f64, codes: []const u8, scales: []const f64) void {
+        for (vals, codes, 0..) |*x, q, i| {
+            const raw_sc = scales[i / SYM8_GS];
+            const sc: f64 = if (std.math.isFinite(raw_sc)) raw_sc else 0.0;
+            const q_i8: i8 = @bitCast(q);
+            const prod = @as(f64, @floatFromInt(q_i8)) * sc;
+            if (is_nax) {
+                const clamped = std.math.clamp(prod, -65504.0, 65504.0);
+                x.* = host.rt(.float16, clamped);
+            } else {
+                const f: f32 = @floatCast(prod);
+                x.* = host.rt(.bfloat16, f);
+            }
+        }
+    }
+
+    pub fn prepare(self: *Sym8Gather, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+
+        const n_kv = HK * self.cap() * BD;
+        self.q = try a.alloc(f64, self.hq * shape.rows * BD);
+        for (self.q) |*e| e.* = host.rt(.bfloat16, rng.floatNorm(f64));
+
+        const k_codes = try a.alloc(u8, n_kv);
+        const v_codes = try a.alloc(u8, n_kv);
+        const k_scales = try a.alloc(f64, n_kv / SYM8_GS);
+        const v_scales = try a.alloc(f64, n_kv / SYM8_GS);
+        for ([_][]u8{ k_codes, v_codes }) |cs| for (cs) |*c| {
+            const v: i8 = @intCast(rng.intRangeAtMost(i32, -127, 127));
+            c.* = @bitCast(v);
+        };
+        for ([_][]f64{ k_scales, v_scales }) |scs| for (scs) |*sc| {
+            sc.* = host.rt(.float16, 0.004 + 0.016 * rng.float(f64));
+        };
+
+        self.blocks = try a.alloc(f64, shape.rows * shape.k);
+        @memset(self.blocks, SENTINEL);
+        const pool = try a.alloc(usize, shape.n / RATIO + 1);
+        for (0..shape.rows) |s| {
+            const complete = (shape.n - shape.rows + s + 1) / RATIO;
+            for (pool[0..complete], 0..) |*b, i| b.* = i;
+            if (fill != .stress) rng.shuffle(usize, pool[0..complete]);
+            const picks = @min(complete, shape.k);
+            const row = self.blocks[s * shape.k ..][0..picks];
+            for (row, pool[0..picks]) |*x, b| x.* = @floatFromInt(b);
+            std.mem.sort(f64, row, {}, std.sort.asc(f64));
+        }
+        try self.listRows(a);
+
+        if (fill == .stress) {
+            @memset(self.q, 0);
+            const half = @min(2048, self.cap()) / 2;
+            for (0..HK) |g| {
+                for (0..self.cap()) |r| {
+                    const sc: f64 = if (r < 2 * half) 64.0 else 1.0;
+                    for (0..BD / SYM8_GS) |grp| {
+                        v_scales[(g * self.cap() + r) * (BD / SYM8_GS) + grp] = sc;
+                    }
+                    for (0..BD) |d| {
+                        const idx = (g * self.cap() + r) * BD + d;
+                        if (r < half) {
+                            const c: i8 = @intCast(100 + rng.uintLessThan(u32, 27));
+                            v_codes[idx] = @bitCast(c);
+                        } else if (r < 2 * half) {
+                            const prev: i8 = @bitCast(v_codes[(g * self.cap() + r - half) * BD + d]);
+                            const c: i8 = -prev + @as(i8, if ((r - half) % 5 == 0) 1 else 0);
+                            v_codes[idx] = @bitCast(c);
+                        } else {
+                            v_codes[idx] = @bitCast(@as(i8, 3));
+                        }
+                    }
+                }
+            }
+        }
+        if (fill == .nonfinite) {
+            const own = self.visibleRows(0);
+            self.q[3] = std.math.nan(f64);
+            // Non-finite FP16 scales are sanitized to 0.0 by both host reference and sym8 kernels.
+            k_scales[((1 * self.cap() + own[0]) * BD + 7) / SYM8_GS] = std.math.nan(f64);
+            v_scales[((0 * self.cap() + own[own.len - 1]) * BD + 11) / SYM8_GS] = std.math.inf(f64);
+        }
+
+        self.k = try a.alloc(f64, n_kv);
+        self.v = try a.alloc(f64, n_kv);
+        dequantInto(self.is_nax, self.k, k_codes, k_scales);
+        dequantInto(self.is_nax, self.v, v_codes, v_scales);
+
+        const total = self.off[shape.rows];
+        self.t = try a.alloc(f64, self.hq * total);
+        self.dt = try a.alloc(f64, self.hq * total);
+        const c = @as(f64, SCALE) * LOG2E;
+        for (0..self.hq) |h| for (0..shape.rows) |s| {
+            const qr = self.q[(h * shape.rows + s) * BD ..][0..BD];
+            for (self.visibleRows(s), h * total + self.off[s]..) |r, i| {
+                const d = dot(qr, self.k[((h / self.gqa()) * self.cap() + r) * BD ..][0..BD]);
+                self.t[i] = d[0] * c;
+                self.dt[i] = spec.gamma(SCORE_DEPTH, U) * d[1] * c;
+            }
+        };
+
+        self.rig.reset();
+        self.dropViews();
+        const st = self.rig.stream();
+        const capc: c_int = @intCast(self.cap());
+        const kvn: c_int = @intCast(shape.n);
+        const q_in = try self.rig.input(.bfloat16, &.{ 1, @intCast(self.hq), @intCast(shape.rows), BD }, self.q);
+        const scl_in = try self.rig.input(.float32, &.{1}, &.{SCALE});
+        const blk_in = try self.rig.input(.int32, &.{ 1, @intCast(shape.rows), @intCast(shape.k) }, self.blocks);
+        const k_words = try host.packAffine(a, k_codes, HK * self.cap(), BD, 8);
+        const v_words = try host.packAffine(a, v_codes, HK * self.cap(), BD, 8);
+        const full = [4]mlx.mlx_array{
+            try self.rig.input(.uint32, &.{ 1, HK, capc, BD / 4 }, k_words),
+            try self.rig.input(.uint32, &.{ 1, HK, capc, BD / 4 }, v_words),
+            try self.rig.input(.float16, &.{ 1, HK, capc, BD / SYM8_GS }, k_scales),
+            try self.rig.input(.float16, &.{ 1, HK, capc, BD / SYM8_GS }, v_scales),
+        };
+        const widths = [4]c_int{ BD / 4, BD / 4, BD / SYM8_GS, BD / SYM8_GS };
+        for (full, widths, &self.views) |f, w, *view| {
+            view.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(view, f, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, kvn, w }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+        }
+        self.args = .{ q_in, self.views[0], self.views[1], scl_in, blk_in, self.views[2], self.views[3] };
+        return true;
+    }
+
+    pub fn run(self: *Sym8Gather) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Sym8Gather) usize {
+        return self.hq * self.shape.rows * BD;
+    }
+
+    fn vrow(self: *const Sym8Gather, h: usize, r: usize) []const f64 {
+        return self.v[((h / self.gqa()) * self.cap() + r) * BD ..][0..BD];
+    }
+
+    fn scores(self: *const Sym8Gather, h: usize, s: usize) [2][]const f64 {
+        const i = h * self.off[self.shape.rows] + self.off[s];
+        const L = self.off[s + 1] - self.off[s];
+        return .{ self.t[i..][0..L], self.dt[i..][0..L] };
+    }
+
+    fn exact(self: *const Sym8Gather, h: usize, s: usize, acc: ?spec.Accum, order: spec.Order, p: []f64, terms: []f64, out: []f64) void {
+        const t = self.scores(h, s)[0];
+        const rows = self.visibleRows(s);
+        var m: f64 = -std.math.inf(f64);
+        for (t) |x| m = if (std.math.isNan(x) or std.math.isNan(m)) std.math.nan(f64) else @max(m, x);
+        for (p, t) |*w, x| w.* = std.math.exp2(x - m);
+        const ac = acc orelse {
+            var o: [BD / 8]V8 = @splat(@splat(0));
+            for (p, rows) |w, r| {
+                const v = self.vrow(h, r);
+                for (&o, 0..) |*x, i| x.* += @as(V8, @splat(w)) * lanes(v, i);
+            }
+            const l: V8 = @splat(host.sum(p));
+            for (o, 0..) |x, i| out[8 * i ..][0..8].* = x / l;
+            return;
+        };
+        const l = spec.sumIn(ac, order, p);
+        for (out, 0..) |*o, d| {
+            for (terms, p, rows) |*x, w, r| x.* = w * self.vrow(h, r)[d];
+            o.* = spec.sumIn(ac, order, terms) / l;
+        }
+    }
+
+    fn outputs(self: *Sym8Gather, acc: ?spec.Accum, order: spec.Order, out: []f64) !void {
+        const n = self.shape.k * RATIO + RATIO;
+        const buf = try self.rig.a.alloc(f64, 2 * n);
+        defer self.rig.a.free(buf);
+        for (0..self.hq) |h| for (0..self.shape.rows) |s| {
+            const L = self.off[s + 1] - self.off[s];
+            self.exact(h, s, acc, order, buf[0..L], buf[n..][0..L], out[(h * self.shape.rows + s) * BD ..][0..BD]);
+        };
+    }
+
+    pub fn reference(self: *Sym8Gather, want: []f64, mag: []f64) !void {
+        @memset(mag, 0);
+        try self.outputs(null, .sequential, want);
+    }
+
+    pub fn simulate(self: *Sym8Gather, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.outputs(acc, order, out);
+    }
+
+    pub fn check(self: *Sym8Gather, at: spec.Gate) !?[]const u8 {
+        const a = self.rig.a;
+        const out = self.rig.outputBytes();
+        const n = self.shape.k * RATIO + RATIO;
+        const buf = try a.alloc(f64, 3 * n);
+        defer a.free(buf);
+        var got: [BD]f64 = undefined;
+        var want: [BD]f64 = undefined;
+        var allow: [BD]f64 = undefined;
+        var num: [BD]f64 = undefined;
+        var mag: [BD]f64 = undefined;
+        var planted: usize = 0;
+        for (0..self.hq) |h| for (0..self.shape.rows) |s| {
+            const base = (h * self.shape.rows + s) * BD;
+            for (&got, 0..) |*g, d| g.* = spec.read(.bf16, out, base + d);
+            const rows = self.visibleRows(s);
+            const L = rows.len;
+            const sc = self.scores(h, s);
+            const p = buf[0..L];
+            const delta = buf[n..][0..L];
+            self.exact(h, s, null, .sequential, p, buf[2 * n ..][0..L], &want);
+            var hi: f64 = -std.math.inf(f64);
+            var lo: f64 = std.math.inf(f64);
+            var dmax: f64 = 0;
+            for (sc[0], sc[1]) |x, e| {
+                hi = @max(hi, x);
+                lo = @min(lo, x);
+                dmax = @max(dmax, e);
+            }
+            const tiles: f64 = @floatFromInt((L + BK - 1) / BK);
+            const eta = std.math.exp2(2 * U * (hi - lo + 2 * dmax)) * std.math.pow(f64, 1 + EXP2_ERR, tiles + 1) * std.math.pow(f64, 1 + U, tiles) - 1;
+            const g = spec.gamma(@as(f64, @floatFromInt(L)) + 2 * tiles + 2, U);
+            var l_lo: f64 = 0;
+            var l_hi: f64 = 0;
+            for (delta, p, sc[1]) |*dl, w, e| {
+                dl.* = std.math.exp2(e) * (1 + eta) - 1;
+                l_lo += w * (1 - dl.*);
+                l_hi += w * (1 + dl.*);
+            }
+            var nv: [BD / 8]V8 = @splat(@splat(0));
+            var mv: [BD / 8]V8 = @splat(@splat(0));
+            for (p, delta, rows) |w, dl, r| {
+                // NAX 1-pass half PV with v_shift=128 rounds P to fp16 (rel 2^-11, subnormal floor 2^-30).
+                const piece: V8 = @splat(0x1p-126 + (if (self.is_nax) 0x1p-11 * w + 0x1p-30 else 0));
+                const wd: V8 = @splat(w * dl);
+                const wm: V8 = @splat(w * (1 + dl));
+                const v = self.vrow(h, r);
+                for (&nv, &mv, 0..) |*nu, *mg, i| {
+                    const x = lanes(v, i);
+                    nu.* += wd * @abs(x - lanes(&want, i)) + piece * @abs(x);
+                    mg.* += wm * @abs(x);
+                }
+            }
+            for (nv, mv, 0..) |x, y, i| {
+                num[8 * i ..][0..8].* = x;
+                mag[8 * i ..][0..8].* = y;
+            }
+            const flushed = 0x1p-126 * @as(f64, @floatFromInt(L));
+            for (&allow, want, num, mag) |*al, o, nu, mg| {
+                const e1 = (nu + flushed * @abs(o) + g * (mg + @abs(o) * l_hi)) / (l_lo * (1 - g));
+                const e2 = e1 + 2 * U * (@abs(o) + e1);
+                al.* = e2 + 0x1p-8 * (@abs(o) + e2) + 0x1p-134;
+            }
+            for (want) |x| {
+                if (spec.classOf(x) != .finite) planted += 1;
+            }
+            var why: [200]u8 = undefined;
+            if (host.within(&why, if (at == .nonfinite) .repeat else at, &got, &want, &allow)) |w| {
+                return std.fmt.bufPrint(&self.msg, "token {d} head {d}: {s}", .{ s, h, w }) catch &self.msg;
+            }
+        };
+        if (at == .nonfinite and planted == 0) return "the planted values leave every output finite: no proof";
+        return null;
+    }
+
+    fn wrapper(self: *Sym8Gather) ![]const u8 {
+        const prev_nax = gather.qsa_nax_override;
+        defer gather.qsa_nax_override = prev_nax;
+        gather.qsa_nax_override = self.is_nax;
+        const view = DenseKVView{
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .owned = false,
+            .scheme = .sym_i8,
+            .k_triple_q = self.args[1],
+            .k_triple_scales = self.args[5],
+            .v_triple_q = self.args[2],
+            .v_triple_scales = self.args[6],
+            .bits = 8,
+            .group_size = SYM8_GS,
+            .kv_cap = @intCast(self.cap()),
+        };
+        const out = (try gather.gatherQsa256SymI8(self.rig.stream(), self.args[0], &view, SCALE, self.args[4], RATIO)) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(out);
+        try std.testing.expectEqual(self.is_nax, gather.qsa_gather_used_nax);
+        return self.rig.bytesOf(&.{out});
+    }
+};
+
+const sym8_cases = [_]struct { hq: usize, is_nax: bool }{
+    .{ .hq = 24, .is_nax = false },
+    .{ .hq = 24, .is_nax = true },
+    .{ .hq = 16, .is_nax = false },
+    .{ .hq = 16, .is_nax = true },
+};
+
 fn registerRange(set: *kc.Set) !void {
     for ([_]bool{ false, true }) |two_seg| {
         var k = Gather.init(set.a, .range, 16);
@@ -750,6 +1174,21 @@ pub fn register(set: *kc.Set) !void {
             .nax = is_nax,
         }, null);
     }
+    inline for (sym8_cases) |c| {
+        try set.add(Sym8Gather, .init(set.a, c.is_nax, c.hq), .{
+            .name = std.fmt.comptimePrint("{s} sym8gs16, {d} heads (gathered QSA prefill{s})", .{
+                if (c.is_nax) "qsa_nax_sym8" else "attn_qsa256_sym8",
+                c.hq,
+                if (c.is_nax) ", NAX" else "",
+            }),
+            .accum = .f32,
+            .depth = depth,
+            .ops = 2,
+            .out = .bf16,
+            .served = served,
+            .nax = c.is_nax,
+        }, null);
+    }
 }
 
 // ── tests ──
@@ -809,6 +1248,17 @@ test "kernel contract qwen4_exp: the declared gathered-attention launches are th
         defer k.deinit();
         for (if (c.arm == .stock) served else pair_served) |shape| {
             try std.testing.expect(try k.prepare(shape, .random, 14));
+            try k.run();
+            const ours = try a.dupe(u8, k.rig.outputBytes());
+            defer a.free(ours);
+            try std.testing.expectEqualSlices(u8, try k.wrapper(), ours);
+        }
+    };
+    inline for (sym8_cases) |c| if (!c.is_nax or (gather.qsaNaxSymI8Enabled() and device.naxAvailable())) {
+        var k = Sym8Gather.init(a, c.is_nax, c.hq);
+        defer k.deinit();
+        for (served) |shape| {
+            try std.testing.expect(try k.prepare(shape, .random, 24));
             try k.run();
             const ours = try a.dupe(u8, k.rig.outputBytes());
             defer a.free(ours);

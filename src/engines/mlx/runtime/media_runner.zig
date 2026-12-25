@@ -11,7 +11,8 @@ const io_util = @import("../../../sdk/util/io_util.zig");
 const system = @import("../../../sdk/util/system.zig");
 const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 const admissionFits = @import("../batching/verdict.zig").admissionFits;
-const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
+const preflight = @import("preflight.zig");
+const loadRequirementBytes = preflight.loadRequirementBytes;
 const status = @import("../../../host/status.zig");
 const testing = std.testing;
 
@@ -277,12 +278,12 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     const billed = sch.gen_reserve_bytes;
     makeRoomForJob(sch, req, billed);
     const pool_cap = pool.forMediaJob(status.getTotalMemBytes());
-    var prev_mem_limit: usize = 0;
     const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
+    var mem_limit: pool.Limit = .{};
     if (gen_mem_limit) |est| {
-        _ = mlx.mlx_set_memory_limit(&prev_mem_limit, est);
-        var tmp: usize = 0;
-        _ = mlx.mlx_set_memory_limit(&tmp, @intCast(jobRoom(sch, req.model, est, prev_mem_limit).limit()));
+        releaseSetsFor(sch, req.model, est, preflight.loadAvail(sch.io));
+        const room = jobRoom(sch, req.model, est, pool.Limit.now());
+        mem_limit = .setWithin(@intCast(room.limit()), @intCast(room.cap()));
     }
     var active_before: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_before);
@@ -292,10 +293,7 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
         // request can already be gone, so only use the returned owner.
         reqs[0] = runSpeechStreams(sch, req, if (scheduler_mod.gen_yield_enabled) &gy else null);
     } else runGenJobs(reqs);
-    if (gen_mem_limit != null) {
-        var tmp: usize = 0;
-        _ = mlx.mlx_set_memory_limit(&tmp, prev_mem_limit);
-    }
+    mem_limit.restore();
     // MLX keeps one peak for the process: a job alone on the thread that raised it was measured.
     const alone = !gy.engaged and reqs.len == 1 and req.stream_slot == null;
     const peak = mlx.peakMemory();
@@ -467,9 +465,12 @@ const JobRoom = struct {
 
     fn limit(r: JobRoom) u64 {
         const held = @min(r.beside, r.active -| r.own);
-        // MLX sets its own limit from the device's size, and a failed CUDA allocation throws with the buffer pool full.
-        const cap = r.mlx_limit -| (r.device -| r.reachable) -| r.headroom;
-        return @max(r.est, @min(cap, r.est +| held));
+        return @max(r.est, @min(r.cap(), r.est +| held));
+    }
+
+    /// MLX sets its own limit from the device's size, and a failed CUDA allocation throws with the buffer pool full.
+    fn cap(r: JobRoom) u64 {
+        return r.mlx_limit -| (r.device -| r.reachable) -| r.headroom;
     }
 };
 
@@ -488,6 +489,12 @@ fn jobRoom(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, est: u
         .reachable = reachable,
         .headroom = loadRequirementBytes(est) - est,
     };
+}
+
+/// Another model's idle kept set goes when `avail` is short of what the job still needs.
+fn releaseSetsFor(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, est: u64, avail: u64) void {
+    if (!preflight.memInsufficientForLoad(est -| model.bytes_live, avail)) return;
+    _ = sch.registry.releaseMediaSets(sch.io, if (model.media_plugin) |p| p.handle else null);
 }
 
 /// MLX memory limit for a media job, null = keep MLX's own. MLX only waits on
@@ -724,6 +731,54 @@ test "a media job that raised MLX's peak alone is measured with the weights its 
     try testing.expectEqual(100 * MIB, media.job_billed);
     try testing.expectEqual(21, media.job_peak / MIB);
     try testing.expectEqual(5 * MIB, media.bytes_live);
+}
+
+test "a media job short of memory releases the other H3 set and keeps its own, and a released set no longer counts" {
+    const gb = 1 << 30;
+    const h3 = @import("../../../plugins/minimax_h3/h3.zig");
+    const Engine = @import("../../../host/media_jobs/plugin/engine.zig").Engine;
+    var sets = [_]h3.Resident{ .init(testing.allocator), .init(testing.allocator) };
+    var engines: [2]Engine = undefined;
+    const registry = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 4, 100 * gb, null);
+    defer registry.deinit();
+    var models: [2]*model_registry_mod.LoadedModel = undefined;
+    defer for (&sets, models) |*set, m| {
+        m.media_plugin = null;
+        h3.unregisterResident(set);
+    };
+    for (&sets, &engines, &models, [_][]const u8{ "image", "video" }) |*set, *engine, *m, name| {
+        set.owner = set;
+        engine.handle = set;
+        h3.registerResident(set);
+        m.* = try registry.registerStub(name, name, 0);
+        m.*.media_plugin = engine;
+        set.bytes = 3 * gb;
+        registry.noteMediaBytes(testing.io, m.*, 0, 4 * gb); // the set and its decoder
+        try testing.expectEqual(@as(u64, 4 * gb), m.*.bytes_live);
+    }
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.registry = registry;
+    for ([_]u64{ 20 * gb, 2 * gb }, [_]u64{ 3 * gb, 0 }, [_]u64{ 4 * gb, 0 }) |avail, set, live| {
+        releaseSetsFor(&sch, models[0], 9 * gb, avail);
+        try testing.expectEqual(set, sets[1].bytes);
+        try testing.expectEqual(live, models[1].bytes_live);
+        try testing.expectEqual(@as(u64, 4 * gb), models[0].bytes_live);
+    }
+    // The next job loads its set again and counts it once.
+    sets[1].bytes = 3 * gb;
+    registry.noteMediaBytes(testing.io, models[1], 0, 4 * gb);
+    try testing.expectEqual(@as(u64, 4 * gb), models[1].bytes_live);
+    // A job that releases the other's set gains less than it keeps.
+    _ = sets[1].release();
+    registry.noteMediaBytes(testing.io, models[0], 8 * gb, 4 * gb);
+    try testing.expectEqual(@as(u64, 3 * gb), models[0].bytes_live);
+    try testing.expectEqual(@as(u64, 0), models[1].bytes_live);
+    // What a failed load leaves behind counts, though it is no set.
+    registry.noteMediaBytes(testing.io, models[1], 4 * gb, 6 * gb);
+    try testing.expectEqual(@as(u64, 2 * gb), models[1].bytes_live);
+    try testing.expectEqual(@as(u64, 3 * gb), registry.releaseMediaSets(testing.io, null));
+    for (models) |m| try testing.expectEqual(@as(u64, 0), m.bytes_live);
 }
 
 test "a media job without reuse clears the allocator cache, a decision job only from 256 MiB" {

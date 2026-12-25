@@ -6756,6 +6756,8 @@ test "HotPrefixCache: findBestMatch isolates affine 4-bit from affine 8-bit" {
     // Same Scheme (.affine) but different bits MUST NOT hit — that's the
     // cross-scheme buffer-layout crash this filter guards against.
     try testing.expectEqual(@as(?@TypeOf(hit), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.affine(8)));
+    // sym_i8 query against an affine entry: also null.
+    try testing.expectEqual(@as(?@TypeOf(hit), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.symI8()));
     // Dense query against an affine entry: also null (existing guarantee).
     try testing.expectEqual(@as(?@TypeOf(hit), null), cache.findBestMatch(&lookup_ids, false, &.{}, kv_quant.KVQuantConfig.dense));
 }
@@ -12080,6 +12082,7 @@ test "prefix cache: the trim's row price is the entry's own bytes divided by its
         kv_quant.KVQuantConfig.dense,
         kv_quant.KVQuantConfig.affine(8),
         kv_quant.KVQuantConfig.affine(4),
+        kv_quant.KVQuantConfig.symI8(),
     }) |cfg| {
         var cache = try KVCache.initWithConfig(testing.allocator, 2, cfg);
         defer cache.deinit();
@@ -12116,13 +12119,19 @@ test "prefix cache: the trim's row price is the entry's own bytes divided by its
         try testing.expect(cap >= 104);
         try testing.expectEqual(total, row_bytes * cap);
 
-        // Per token: 2 layers of (K+V) at 2 heads x 256 dims; affine packs to `bits` plus scale and bias per group of 64.
+        // Per token: 2 layers of (K+V) at 2 heads x 256 dims; affine packs to `bits` plus scale and bias per group of 64,
+        // sym_i8 packs 8-bit codes plus fp16 scale (no bias) per group of 16.
         const per_layer: u64 = switch (cfg.scheme) {
             .off => 2 * (2 * 256 * 2),
-            else => blk: {
+            .affine => blk: {
                 const packed_b: u64 = 2 * 256 * @as(u64, cfg.bits) / 8;
                 const groups: u64 = 2 * 256 / cfg.group_size;
                 break :blk 2 * (packed_b + groups * 2 * 2);
+            },
+            .sym_i8 => blk: {
+                const packed_b: u64 = 2 * 256;
+                const groups: u64 = 2 * 256 / cfg.group_size;
+                break :blk 2 * (packed_b + groups * 2);
             },
         };
         try testing.expectEqual(2 * per_layer, row_bytes);

@@ -1395,19 +1395,32 @@ pub const ModelRegistry = struct {
     pub fn noteMediaBytes(self: *ModelRegistry, io: std.Io, lm: *LoadedModel, before: u64, after: u64) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        lm.bytes_live = (lm.bytes_live +| after) -| before;
+        // The job may have released another model's set: never less than what this one keeps.
+        lm.bytes_live = @max((lm.bytes_live +| after) -| before, keptSetBytes(lm) orelse 0);
+        self.dropReleasedSetsLocked(lm);
     }
 
-    /// Frees every media model's idle kept set; returns the bytes released. No job measures this, so it lowers `bytes_live`.
-    pub fn releaseMediaSets(self: *ModelRegistry, io: std.Io) u64 {
-        const freed = gen_mod.releaseMediaResidency();
+    /// Frees every media model's idle kept set but the one at plugin handle `keep`; returns the bytes released.
+    pub fn releaseMediaSets(self: *ModelRegistry, io: std.Io, keep: ?*const anyopaque) u64 {
+        const freed = gen_mod.releaseMediaResidency(keep);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        var it = self.entries.valueIterator();
-        while (it.next()) |e| if (e.*.media_plugin) |p| {
-            if (gen_mod.residentSetBytes(p.handle) == 0) e.*.bytes_live = 0;
-        };
+        self.dropReleasedSetsLocked(null);
         return freed;
+    }
+
+    /// A set can go outside its own model's job, where no measure sees it. `measured` keeps its measure: a load that
+    /// failed can leave bytes without a set.
+    fn dropReleasedSetsLocked(self: *ModelRegistry, measured: ?*const LoadedModel) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.* != measured and keptSetBytes(e.*) == 0) {
+            e.*.bytes_live = 0;
+        };
+    }
+
+    /// Null for a model whose engine keeps no set. Inference thread only, like every change to a set.
+    fn keptSetBytes(lm: *const LoadedModel) ?u64 {
+        return gen_mod.residentSetBytes((lm.media_plugin orelse return null).handle);
     }
 
     /// MLX bytes reserved for the loaded models beside `job`. A lazy load's own measure can miss most of its weights.

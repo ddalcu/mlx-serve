@@ -409,6 +409,7 @@ struct ServerOptions: Codable, Equatable {
     /// What turns speech into words: the Qwen3-ASR pack with its aligner and diarizer, or Nemotron 3.5 Transcribe
     /// alone (it times and tells speakers apart itself, and writes the notes).
     var transcribeEngine: TranscribeEngine = .combo
+    var dictation = DictationOptions()
     enum TranscribeEngine: String, Codable, CaseIterable, Identifiable {
         case combo, nemotron
         var id: String { rawValue }
@@ -1140,6 +1141,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(String.self, forKey: .wakePhrase) { wakePhrase = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .thinkingSound) { thinkingSound = v }
         if let v = try c.decodeIfPresent(TranscribeEngine.self, forKey: .transcribeEngine) { transcribeEngine = v }
+        if let v = try c.decodeIfPresent(DictationOptions.self, forKey: .dictation) { dictation = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .transcriptNotesModel) { transcriptNotesModel = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .transcriptAutoStopMinutes) { transcriptAutoStopMinutes = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .transcriptAutoStartCamera) { transcriptAutoStartCamera = v }

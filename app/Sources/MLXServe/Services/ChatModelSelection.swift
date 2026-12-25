@@ -184,7 +184,7 @@ struct GLPVariant: Equatable {
     let id: String
     var tag: String { ChatModelSelection.glpPrefix + path }
 
-    // 加载期间向量可能失效，不能把普通模型的成绩记到变体上。
+    // The GLP vector can become invalid during loading. Never credit the base model's score to the variant.
     func benchmarkID(resident: ModelInfo) -> String? {
         resident.glpID == id ? id : nil
     }
