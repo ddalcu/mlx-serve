@@ -2570,3 +2570,9 @@
 "Characters" = "캐릭터";
 "Gradium's compact English speech model with a built-in voice." = "Gradium의 소형 영어 음성 모델로, 내장 음성을 제공합니다.";
 "Gradium's Phonon 31M reads English aloud using its built-in voice." = "Gradium의 Phonon 31M이 내장 음성으로 영어를 읽어 줍니다.";
+"Search models, org/repo, or HF URL..." = "모델, org/repo 또는 HF URL 검색…";
+"· Direct repository lookup (tag filter bypassed)" = "· 직접 저장소 조회(태그 필터 건너뜀)";
+"Invalid search URL" = "검색 URL이 올바르지 않습니다.";
+"Authentication required for %@ (HTTP %lld). Check your Hugging Face token." = "%@에 액세스하려면 인증이 필요합니다(HTTP %lld). Hugging Face 토큰을 확인하세요.";
+"Repository not found: %@ (HTTP 404)" = "저장소를 찾을 수 없습니다: %@ (HTTP 404)";
+"Hugging Face API error (HTTP %lld)" = "Hugging Face API 오류(HTTP %lld)";

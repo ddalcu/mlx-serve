@@ -3007,3 +3007,9 @@
 "Characters" = "角色";
 "Gradium's compact English speech model with a built-in voice." = "Gradium 的小型英语语音模型，自带内置语音。";
 "Gradium's Phonon 31M reads English aloud using its built-in voice." = "Gradium 的 Phonon 31M 使用内置语音朗读英语。";
+"Search models, org/repo, or HF URL..." = "搜索模型、org/repo 或 HF 链接…";
+"· Direct repository lookup (tag filter bypassed)" = "· 直接仓库查询（已绕过标签过滤）";
+"Invalid search URL" = "搜索地址无效";
+"Authentication required for %@ (HTTP %lld). Check your Hugging Face token." = "访问 %@ 需要身份验证（HTTP %lld）。请检查你的 Hugging Face 令牌。";
+"Repository not found: %@ (HTTP 404)" = "未找到仓库：%@（HTTP 404）";
+"Hugging Face API error (HTTP %lld)" = "Hugging Face API 错误（HTTP %lld）";
