@@ -26,10 +26,12 @@ enum NeuralVoice: Equatable, Sendable {
     case kokoro(voice: String)
     case phonon
     case lfm3(voice: String)
+    case customTTS(CustomVoice)
 
     /// The voice id, blend or clip path, as a picker names it.
     var id: String {
         switch self {
+        case .customTTS(let config): return config.model
         case .phonon: return "default"
         case .clone(let path): return path
         case .kokoro(let v), .lfm3(let v): return v
@@ -60,7 +62,7 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
     private let prewarmClone: ((NeuralVoice) async -> Void)?
 
     /// Sentences awaiting clone synthesis (pipeline stage 1).
-    private var texts: [String] = []
+    private var texts: [(String, NeuralVoice)] = []
     /// Synthesized audio — or the fallback text of a failed synthesis —
     /// awaiting playback in submit order (pipeline stage 2).
     private enum Utterance { case clone(Data), stream(String), fallback(String) }
@@ -166,8 +168,8 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
             system.enqueue(trimmed)
             return
         }
-        texts.append(trimmed)
-        pumpSynth(voice: sel)
+        texts.append((trimmed, sel))
+        pumpSynth()
     }
 
     func stop() {
@@ -196,13 +198,13 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
 
     /// Stage 1: synthesize queued sentences in order, handing each result to
     /// the play queue as soon as it's ready (playback overlaps synthesis).
-    private func pumpSynth(voice sel: NeuralVoice) {
+    private func pumpSynth() {
         guard !synthPumping else { return }
         synthPumping = true
         let gen = generation
         Task { [weak self] in
             while let self, self.generation == gen, !self.texts.isEmpty {
-                let text = self.texts.removeFirst()
+                let (text, sel) = self.texts.removeFirst()
                 if sel == .phonon, self.streamPhonon != nil {
                     self.playQueue.append(.stream(text))
                     self.pumpPlay()
@@ -337,6 +339,8 @@ final class VoiceCloneTTS {
         case .phonon: ServerManager.resolveModelDir(repo: AudioModelPreset.phonon31M.repo)
         case .kokoro: ServerManager.resolveModelDir(repo: AudioModelPreset.kokoro82M.repo)
         case .clone: resolvedCloneDir()
+        case .customTTS(let config):
+            server.resolveModelDir(config.model) ?? (server.hasLocalModel(config.model) ? config.model : nil)
         case .lfm3: LFM3Voice.modelPath(app: VoiceASR.app)
         }
         guard let dir else { return nil }
@@ -375,6 +379,12 @@ final class VoiceCloneTTS {
     static func requestBody(model: String, text: String, voice sel: NeuralVoice) -> [String: Any] {
         var json: [String: Any] = ["model": model, "input": text]
         switch sel {
+        case .customTTS(let config):
+            for (key, raw) in [("voice", config.voice), ("instructions", config.instructions), ("language", config.language)] {
+                let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { json[key] = value }
+            }
+            if let seed = config.seed { json["seed"] = seed }
         case .kokoro, .lfm3, .phonon:
             json["voice"] = sel.id
         case .clone(let clip):

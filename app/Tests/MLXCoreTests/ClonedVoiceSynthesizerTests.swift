@@ -347,3 +347,21 @@ final class ClonedVoiceSynthesizerTests: XCTestCase {
         XCTAssertTrue(VoiceCloneClipStore.destinationPath.hasSuffix(".wav"))
     }
 }
+
+extension ClonedVoiceSynthesizerTests {
+    func testQueuedSentencesKeepTheirOwnVoiceAndStyle() async {
+        let first = NeuralVoice.customTTS(CustomVoice(model: "local/mine", voice: "ryan", instructions: "calm"))
+        let second = NeuralVoice.customTTS(CustomVoice(model: "local/mine", voice: "aiden", seed: 3))
+        var selection = first
+        var seen: [NeuralVoice] = []
+        let router = ClonedVoiceSynthesizer(system: FakeSystemSynth(), voice: { selection },
+            synthesizeClone: { _, voice in seen.append(voice); return Data() }, playClone: { _ in })
+        let drained = expectation(description: "drained")
+        router.onQueueDrained = { drained.fulfill() }
+        router.enqueue("One.")
+        selection = second
+        router.enqueue("Two.")
+        await fulfillment(of: [drained], timeout: 2)
+        XCTAssertEqual(seen, [first, second])
+    }
+}
