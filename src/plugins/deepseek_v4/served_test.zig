@@ -1727,7 +1727,7 @@ test "deepseek_v41 served: an ablated slot's admission promise carries its write
     h.sch.promise_ledger = .{};
     h.sch.gen_reserve_bytes = 0;
     const Bill = struct {
-        fn numbers(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
+        fn numbers(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: u64, _: u64, _: bool, _: bool) [2]u64 {
             return .{ 1 << 30, 1 << 40 };
         }
     };
