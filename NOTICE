@@ -406,6 +406,20 @@ Python work, its parity oracle, MIT. It incorporates:
   reference for the `deepseek_v41` arch. No model weights are included.
 
 --------------------------------------------------------------------------------
+plasm
+https://github.com/ROCm/plasm
+Copyright (c) 2026 Advanced Micro Devices, Inc. and contributors
+Licensed under the MIT License (the permission and warranty terms in LICENSE).
+
+Adapted, not vendored (the source is ROCm assembly): the coupled 1-uniform
+rejection-sampling acceptance mode in `src/engines/mlx/spec/mtp/batched_graph.zig`
+(`mtpBatchedCoupledGraph`, the `--mtp-coupled` rule) follows the sampler design of
+plasm pull request #103 (davidtai, `main.asm` at 5a1076ee): each verify row draws
+one keyed categorical from its own filtered target distribution, a draft is kept
+where the draw is the draft, and the disagreeing draw is emitted — one draw per
+emitted token, batch-composition invariant.
+
+--------------------------------------------------------------------------------
 h3.c-ane (Apple Neural Engine port of h3.c)
 https://github.com/maderix/h3.c-ane
 https://github.com/maderix/ANE

@@ -187,6 +187,9 @@ pub const Generator = struct {
     /// drafter's `default_typical`), null for the exact rule. Copied drafts keep the exact rule whatever it is
     /// (`dspark.draftRule`).
     dspark_typical: ?mtp_acceptance.Typical = null,
+    /// The stochastic arm's coupled flag (`dspark.Rule.coupled`, exact + batch-invariant: plasm's 1-uniform
+    /// rule, ROCm/plasm #103). Set where the request's `mtp_acceptance` is `.coupled`.
+    dspark_coupled: bool = false,
     /// Sampled rounds the typical rule decided (`dspark.stochasticVerdict`), for `[spec-stats] dspark typical`.
     dspark_typical_rounds: u64 = 0,
     dspark_attempted: u64 = 0,
@@ -1186,4 +1189,3 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
     try testing.expectApproxEqAbs(@as(f32, 0.6), gen.sampling.temperature, 1e-6);
     try testing.expectEqual(@as(?usize, null), gen.thinkingTempBoundary(CLOSE, &.{ 7, 8 }));
 }
-

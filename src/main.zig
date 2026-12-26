@@ -358,6 +358,15 @@ fn printUsage(io: std.Io) void {
         \\                        Alias: --mtp-cascade. Use 0.95 for the
         \\                        Qwen3.8 matched comparison. Exclusive with
         \\                        --mtp-typical; exact is the default.
+        \\  --mtp-coupled      Opt-in coupled 1-uniform acceptance: every
+        \\                        verify row draws once from its own filtered
+        \\                        target distribution and the draft is kept
+        \\                        where the draw IS the draft. Exact like
+        \\                        --exact, and a seeded request's output cannot
+        \\                        move with batch composition or speculation
+        \\                        on/off; a matched draft's acceptance is the
+        \\                        target mass on it instead of min(1, p/q).
+        \\                        Exclusive with --mtp-typical/--mtp-tokenv3.
         \\  --mtp-greedy-tail   Sampled requests draft only the first MTP token
         \\                        from the draft sampler, every later one by
         \\                        argmax. Pays with --mtp-typical; under exact
@@ -860,6 +869,7 @@ pub fn main(init: std.process.Init) !void {
     var mtp_head_kv_quant = false;
     var mtp_typical_raw: ?[]const u8 = null;
     var mtp_tokenv3_raw: ?[]const u8 = null;
+    var mtp_coupled = false;
     var kv_quant_config: KVQuantConfig = KVQuantConfig.dense;
     // Phase 2 (Plan ricky): fused attention reads K/V triples directly via
     // mlx_quantized_matmul instead of dequantizing through DenseKVView.
@@ -1203,6 +1213,8 @@ pub fn main(init: std.process.Init) !void {
         } else if ((std.mem.eql(u8, args[i], "--mtp-tokenv3") or std.mem.eql(u8, args[i], "--mtp-cascade")) and i + 1 < args.len) {
             i += 1;
             mtp_tokenv3_raw = args[i];
+        } else if (std.mem.eql(u8, args[i], "--mtp-coupled")) {
+            mtp_coupled = true;
         } else if (std.mem.eql(u8, args[i], "--mtp-greedy-tail")) {
             engine_flags.mtp_greedy_tail = true;
         } else if (std.mem.eql(u8, args[i], "--max-mtp-ctx") and i + 1 < args.len) {
@@ -1312,7 +1324,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--llama-ubatch") and i + 1 < args.len) {
             i += 1;
             server_mod.llama_settings.ubatch = parseLlamaInt(args[i], "--llama-ubatch", 0, 8192);
-
         } else if (std.mem.eql(u8, args[i], "--ssm-checkpoint-stride") and i + 1 < args.len) {
             // Phase 1 (perf-plan): per-position SSM/conv state snapshots during
             // chunked prefill enable multi-turn warm reuse on hybrid SSM
@@ -1512,8 +1523,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     engine_flags.mtp_head_kv_quant = mtp_head_kv_quant;
-    engine_flags.mtp_acceptance = mtp_acceptance.parse(mtp_typical_raw, mtp_tokenv3_raw) catch |err| {
-        log.err("MTP acceptance settings: {s} (--mtp-typical needs d > 0; --mtp-tokenv3 needs 0 <= a <= 1; choose one)\n", .{@errorName(err)});
+    engine_flags.mtp_acceptance = mtp_acceptance.parse(mtp_typical_raw, mtp_tokenv3_raw, mtp_coupled) catch |err| {
+        log.err("MTP acceptance settings: {s} (--mtp-typical needs d > 0; --mtp-tokenv3 needs 0 <= a <= 1; --mtp-coupled takes none; choose one)\n", .{@errorName(err)});
         std.process.exit(1);
     };
 

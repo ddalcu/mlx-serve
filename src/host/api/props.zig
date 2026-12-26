@@ -291,7 +291,7 @@ fn fmtOptU32(buf: []u8, v: ?u32) ![]const u8 {
 pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 {
     var param_buf: [32]u8 = undefined;
     const param: []const u8 = switch (st.mtp_acceptance) {
-        .exact => "null",
+        .exact, .coupled => "null",
         .typical => |t| try std.fmt.bufPrint(&param_buf, "{d}", .{t.delta}),
         .tokenv3 => |a| try std.fmt.bufPrint(&param_buf, "{d}", .{a}),
     };
@@ -313,14 +313,14 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
         st.sampling_defaults.max_tokens,
     });
     return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\",\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"decode_attn_quant\":{},\"prefill_chunk\":{d},\"mtp\":{s},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"ctx_size\":{d},\"request_timeout_sec\":{d},\"sampling_defaults\":{s},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d}}}}}", .{
-        build_options.version,     st.engine,
-        st.kv_quant,               @tagName(st.kv_attn_mode),
-        st.decode_attn_quant,      st.prefill_chunk,
-        mtp_json,                  st.drafter,
-        st.pld.enable,             st.pld.draft_len,
-        st.pld.key_len,            st.max_concurrent,
-        st.prefill_decode_share,   st.ctx_size,
-        st.request_timeout_sec,    samp_json,
+        build_options.version,       st.engine,
+        st.kv_quant,                 @tagName(st.kv_attn_mode),
+        st.decode_attn_quant,        st.prefill_chunk,
+        mtp_json,                    st.drafter,
+        st.pld.enable,               st.pld.draft_len,
+        st.pld.key_len,              st.max_concurrent,
+        st.prefill_decode_share,     st.ctx_size,
+        st.request_timeout_sec,      samp_json,
         st.prefix_cache_ram_enabled, st.prefix_cache_mem_bytes,
         st.prefix_cache_disk_bytes,
     });

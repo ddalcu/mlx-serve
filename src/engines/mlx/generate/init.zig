@@ -46,6 +46,7 @@ const lazyForward = @import("step.zig").lazyForward;
 const mtpBatchedExactGraph = @import("../spec/mtp/batched_graph.zig").mtpBatchedExactGraph;
 const mtpBatchedTokenV3Graph = @import("../spec/mtp/batched_graph.zig").mtpBatchedTokenV3Graph;
 const mtpBatchedTypicalGraph = @import("../spec/mtp/batched_graph.zig").mtpBatchedTypicalGraph;
+const mtpBatchedCoupledGraph = @import("../spec/mtp/batched_graph.zig").mtpBatchedCoupledGraph;
 const mtpDepthCapFree = @import("../spec/mtp/ev_plan.zig").mtpDepthCapFree;
 const mtpDraftGreedyFor = @import("../spec/mtp/depth.zig").mtpDraftGreedyFor;
 const mtpEvCosts = @import("../spec/mtp/ev_costs.zig").mtpEvCosts;
@@ -130,6 +131,7 @@ pub fn initWithOptions(
     var dspark_active = false;
     var dspark_stochastic = false;
     var dspark_typical: ?mtp_acceptance.Typical = null;
+    var dspark_coupled = false;
     if ((intree.dsv4(xfm) != null or intree.dsv41(xfm) != null or plugin_driver.nativeDrafter(xfm) != null) and (options.pld_enabled or options.drafter_enabled or options.mtp_enabled or options.dflash_enabled)) {
         // DSpark lift: dsv4's OWN draft mode (block-parallel stages +
         // snapshot rollback inside deepseek_v4.zig) may engage when the
@@ -167,6 +169,10 @@ pub fn initWithOptions(
                 .typical => |cfg| {
                     dspark_typical = cfg;
                     log.info("  [dspark-accept] typical delta={d:.3} eps={d:.3} NOT distribution-exact (copied drafts exact)\n", .{ cfg.delta, cfg.eps });
+                },
+                .coupled => {
+                    dspark_coupled = true;
+                    log.info("  [dspark-accept] coupled: exact, one keyed draw per emitted token\n", .{});
                 },
                 .exact, .tokenv3 => {},
             };
@@ -337,11 +343,13 @@ pub fn initWithOptions(
         .exact => .{ .graph = mtpBatchedExactGraph, .prefix = mtp_acceptance.exactPrefix, .param = mtp_acceptance.param(options.mtp_acceptance) },
         .typical => .{ .graph = mtpBatchedTypicalGraph, .prefix = mtp_acceptance.typicalPrefix, .param = mtp_acceptance.param(options.mtp_acceptance) },
         .tokenv3 => .{ .graph = mtpBatchedTokenV3Graph, .prefix = mtp_acceptance.tokenV3Prefix, .param = mtp_acceptance.param(options.mtp_acceptance) },
+        .coupled => .{ .graph = mtpBatchedCoupledGraph, .prefix = mtp_acceptance.exactPrefix, .param = mtp_acceptance.param(options.mtp_acceptance) },
     };
     if (mtp_active and std.meta.activeTag(options.mtp_acceptance) != .exact) {
         switch (options.mtp_acceptance) {
             .typical => |cfg| log.info("  [mtp-accept] typical delta={d:.3} eps={d:.3} NOT distribution-exact\n", .{ cfg.delta, cfg.eps }),
             .tokenv3 => |alpha| log.info("  [mtp-accept] TokenV3 alpha={d:.3} NOT distribution-exact\n", .{alpha}),
+            .coupled => log.info("  [mtp-accept] coupled: exact, one keyed draw per emitted token (batch-invariant)\n", .{}),
             .exact => unreachable,
         }
     }
@@ -1168,6 +1176,7 @@ pub fn initWithOptions(
             .dspark_enabled = dspark_active,
             .dspark_stochastic = dspark_stochastic,
             .dspark_typical = dspark_typical,
+            .dspark_coupled = dspark_coupled,
             // A streamed EXL3 bank verifies the whole block on a greedy request: its verify costs about a plain tick.
             // A plugin's drafter runs the rounds its load's ladder prices; a load not timed yet decodes plainly. One that
             // drafts every round (`NativeDrafter.every_round`) gets no policy: it runs the drafter's block each round.

@@ -35,6 +35,7 @@ const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
 const generate_mod = @import("../generate.zig");
 const mtpBatchedAcceptGraph = @import("mtp/batched_graph.zig").mtpBatchedAcceptGraph;
+const mtpBatchedCoupledGraph = @import("mtp/batched_graph.zig").mtpBatchedCoupledGraph;
 const MtpBatchedGraph = @import("mtp/batched_graph.zig").MtpBatchedGraph;
 const mtpDepthPolicy = @import("mtp/ev_plan.zig").mtpDepthPolicy;
 const probsAllPositions = @import("../sampling/spec_sampling.zig").probsAllPositions;
@@ -44,7 +45,6 @@ const selectorQRow = @import("../sampling/spec_sampling.zig").selectorQRow;
 const sliceProbRow = @import("../sampling/spec_sampling.zig").sliceProbRow;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const verifyArgmax = @import("verify.zig").verifyArgmax;
-
 
 fn embedTrunk(ctx: *const anyopaque, ids: mlx.mlx_array) anyerror!mlx.mlx_array {
     const xfm: *const transformer_mod.Transformer = @ptrCast(@alignCast(ctx));
@@ -774,7 +774,11 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             for (rows[0..q_rows_n]) |arr| _ = mlx.mlx_array_free(arr);
             allocator.free(rows);
         };
-        if (draft_q.ctx != null or sel_path != null) {
+        // The coupled arm reads no proposal density: one categorical per verify row
+        // and the draw-vs-draft comparison carry the verdict (plasm's 1-uniform
+        // rule) — building the q rows would be dead GPU work.
+        const coupled = self.mtp_accept_graph == mtpBatchedCoupledGraph;
+        if (!coupled and (draft_q.ctx != null or sel_path != null)) {
             const rows = try allocator.alloc(mlx.mlx_array, m);
             q_rows = rows;
             for (rows, 0..) |*slot, idx| {
@@ -786,14 +790,17 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             }
         }
 
-        batched_accept = try mtpBatchedAcceptGraph(
-            probs_all,
-            draft_arrs,
-            if (q_rows) |rows| rows else null,
-            m,
-            self.nextDraw(),
-            s,
-        );
+        batched_accept = if (coupled)
+            try self.mtp_accept_graph(probs_all, draft_arrs, null, m, self.mtp_accept_param, self.nextDraw(), s)
+        else
+            try mtpBatchedAcceptGraph(
+                probs_all,
+                draft_arrs,
+                if (q_rows) |rows| rows else null,
+                m,
+                self.nextDraw(),
+                s,
+            );
     }
     // Committed entries: masked like every other block decoder's.
     var verify_argmax: CommittedArgmax = .{};
@@ -1564,7 +1571,6 @@ test "dflash sliding-window prefill skip matches full capture on first draft blo
     try testing.expectEqual(step_full.accepted_tokens, skip_acc);
 }
 
-
 test "lilicorr missing restored anchor takes a plain round and recovers it" {
     if (mlx.noGpuBackend()) return;
     const a = testing.allocator;
@@ -1983,7 +1989,6 @@ test "dflash: the round policy runs plain rounds between drafted ones, the strea
     _ = try policyArm(.{ .v2 = true, .trust = true, .sampled = true }, &serial);
 }
 
-
 test "dflash: lazy width planner probes wider on full-accept streak and jumps to m_draft on high acceptance" {
     var pol: DflashPol = .{};
     const m_draft: u32 = 7;
@@ -2064,7 +2069,8 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     // Path A: pre-append all bs rows, eval, then O(1) truncate to n_commit.
     try dflash_mod.appendContext(&dm, &ctx_pre, caps, 0);
     {
-        const ev = mlx.mlx_vector_array_new(); defer _ = mlx.mlx_vector_array_free(ev);
+        const ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev);
         ctx_pre.appendEvalArrays(ev);
         try mlx.check(mlx.mlx_eval(ev));
     }
@@ -2073,7 +2079,8 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     // Path B: reference sliced append of only n_commit rows.
     try dflash_mod.appendContext(&dm, &ctx_ref, sliced, 0);
     {
-        const ev = mlx.mlx_vector_array_new(); defer _ = mlx.mlx_vector_array_free(ev);
+        const ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev);
         ctx_ref.appendEvalArrays(ev);
         try mlx.check(mlx.mlx_eval(ev));
     }
@@ -2086,15 +2093,18 @@ test "dflash: pre-append plus truncate rollback leaves assistant cache bit-ident
     for (noise_f, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.1;
     const n_raw = mlx.mlx_array_new_data(noise_f.ptr, &[_]c_int{ 1, noise_ids.len, h }, 3, .float32);
     defer _ = mlx.mlx_array_free(n_raw);
-    var noise = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(noise);
+    var noise = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(noise);
     try mlx.check(mlx.mlx_astype(&noise, n_raw, .bfloat16, s));
 
     const y_pre = try dflash_mod.forwardBlock(&dm, &ctx_pre, noise, @intCast(n_commit));
     defer _ = mlx.mlx_array_free(y_pre);
     const y_ref = try dflash_mod.forwardBlock(&dm, &ctx_ref, noise, @intCast(n_commit));
     defer _ = mlx.mlx_array_free(y_ref);
-    var a32 = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(a32);
-    var b32 = mlx.mlx_array_new(); defer _ = mlx.mlx_array_free(b32);
+    var a32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a32);
+    var b32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b32);
     try mlx.check(mlx.mlx_astype(&a32, y_pre, .float32, s));
     try mlx.check(mlx.mlx_astype(&b32, y_ref, .float32, s));
     try mlx.check(mlx.mlx_array_eval(a32));

@@ -27,11 +27,11 @@ const MtpRoundState = @import("round.zig").MtpRoundState;
 const SamplingParams = @import("../../sampling/params.zig").SamplingParams;
 const deinit = @import("../../generate/generator.zig").Generator.deinit;
 const isEosId = @import("../../../../sdk/request/stops.zig").isEosId;
+const mtpBatchedCoupledGraph = @import("batched_graph.zig").mtpBatchedCoupledGraph;
 const mtpBatchedExactGraph = @import("batched_graph.zig").mtpBatchedExactGraph;
 const mtpChainDispatch = @import("chain_build.zig").mtpChainDispatch;
 const mtpPredraftEnabled = @import("trace.zig").mtpPredraftEnabled;
 const sampleTokenLazy = @import("../../sampling/lazy.zig").sampleTokenLazy;
-
 
 /// Qwen native-MTP speculative round. Structure mirrors `nextDrafter`
 /// (same verify invariant: cache.step = prompt_len + emitted, t1 NOT in
@@ -257,8 +257,11 @@ pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRou
 /// A lookup draft is a point mass copied from the context, so it takes exact acceptance
 /// (keep it with probability p) whatever the MTP mode: a lossy rule that accepts any
 /// plausible token outright makes copying the context certain, and the output loops.
+/// Coupled keeps its own rule — its lookup acceptance is the same target mass on the
+/// draft and only it holds the one-keyed-draw-per-emitted-token stream.
 pub fn acceptGraphFor(self: *const Generator, lookup: bool) MtpGraphFn {
-    return if (lookup) mtpBatchedExactGraph else self.mtp_accept_graph;
+    if (!lookup) return self.mtp_accept_graph;
+    return if (self.mtp_accept_graph == mtpBatchedCoupledGraph) mtpBatchedCoupledGraph else mtpBatchedExactGraph;
 }
 
 pub fn acceptPrefixFor(self: *const Generator, lookup: bool) mtp_acceptance.PrefixFn {
@@ -799,7 +802,6 @@ pub fn mtpPaddedAppend(self: *Generator, chain: *MtpPreDraft, off0: usize, ids: 
 }
 
 // ── tests ──
-
 
 test "lazy predraft: the lazy verdict matches the host greedy verdict at zero, partial and full accepts" {
     // Bar: a, t1 and h_prev read back equal to mtpGreedyVerdict and the verify hidden at row a.
