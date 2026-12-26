@@ -29,11 +29,11 @@ trap 'srv_stop "$SRV"' EXIT
 srv_wait_health "http://127.0.0.1:$PORT" 180 1 "$SRV" || { echo "FAIL: server did not start"; tail -8 "$LOG"; exit 1; }
 rc=0
 
-# [1] capability + staged preflight: max(TE 15.8, DiT 18.7 shedding AdaLN, VAE 2.3), not their sum.
+# [1] capability + staged preflight: max(TE 15.8, DiT 18.7 shedding AdaLN or its FP8 copies, VAE 2.3), not their sum.
 curl -s "http://127.0.0.1:$PORT/v1/models" | grep -q '"image"' \
   && echo "PASS: /v1/models advertises image" || { echo "FAIL: /v1/models missing image capability"; rc=1; }
 PEAK=$(grep -m1 "media peak" "$LOG" | sed -E 's/.*media peak ~([0-9.]+) GB.*/\1/')
-if [ -n "$PEAK" ] && python3 -c "import sys; sys.exit(0 if 12.0 < float('$PEAK') < 20.0 else 1)"; then
+if [ -n "$PEAK" ] && python3 -c "import sys; sys.exit(0 if 12.0 < float('$PEAK') < 24.0 else 1)"; then
   echo "PASS: media preflight billed the biggest stage (~$PEAK GB)"
 else
   echo "FAIL: media preflight peak '$PEAK' GB is not the staged bill"; rc=1

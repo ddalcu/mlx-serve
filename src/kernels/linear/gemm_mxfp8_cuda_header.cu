@@ -7,6 +7,9 @@ __device__ __forceinline__ unsigned smem_u32(const void *p) { return static_cast
 __device__ __forceinline__ void cp16(unsigned dst, const void *src, bool pred) {
   asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(pred ? 16 : 0));
 }
+__device__ __forceinline__ void cp8(unsigned dst, const void *src, bool pred) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(dst), "l"(src), "r"(pred ? 8 : 0));
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ void ldsm_x4(unsigned addr, unsigned &r0, unsigned &r1, unsigned &r2, unsigned &r3) {
@@ -35,7 +38,7 @@ template <int BM, int BN, int STAGES> struct Smem {
   static constexpr int A = BM * BK, STAGE = (BM + BN) * BK, SCALE = (BM + BN) * 16, BYTES = STAGES * STAGE + 2 * SCALE;
 };
 
-// e4m3 rows and their ue8m0 scales, one per 32. Both pieces are K a multiple of 512 wide; the second follows the first.
+// e4m3 rows and their ue8m0 scales, one per 32. K is a multiple of 256, the first piece of two one of 512.
 struct Rows {
   const unsigned char *q, *s, *q2, *s2;
 };
@@ -80,7 +83,13 @@ __device__ __forceinline__ void tile(float (&acc)[FM][FN][4], const Rows &x, con
     for (int r = tid; r < BM + BN; r += NT) {
       const bool ok = r >= BM || m0 + r < M;
       const size_t g = r >= BM ? wrow(r - BM) : ok ? m0 + r : 0;
-      cp16(s + r * 16, r >= BM ? w.s + g * KS + sc * 16 : sc * 512 < K0 ? x.s + g * (K0 / 32) + sc * 16 : x.s2 + g * ((K - K0) / 32) + sc * 16 - K0 / 32, ok);
+      const unsigned char *from = r >= BM ? w.s + g * KS + sc * 16 : sc * 512 < K0 ? x.s + g * (K0 / 32) + sc * 16 : x.s2 + g * ((K - K0) / 32) + sc * 16 - K0 / 32;
+      if (K % 512 == 0) {
+        cp16(s + r * 16, from, ok);
+      } else {  // rows of scales lie 8 bytes off a 16 B boundary, and the last load is half a chunk
+        cp8(s + r * 16, from, ok);
+        cp8(s + r * 16 + 8, from + 8, ok && sc * 512 + 256 < K);
+      }
     }
   };
 

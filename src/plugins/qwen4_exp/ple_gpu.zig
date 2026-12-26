@@ -416,8 +416,10 @@ pub fn embedBatched(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t:
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 2, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n * width), 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        const dim: c_int = @intCast(t.dim);
+        const n_heads: c_int = @intCast(h.n_heads);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, dim, n_heads, @intCast(n)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(dim, 256), 1, 1));
         const ins = mlx.mlx_vector_array_new_data(&.{ tbl.arr, ids_c, prev_arr, params_arr }, 4);
         defer _ = mlx.mlx_vector_array_free(ins);
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try getKernel(), ins, cfg, s));
@@ -936,6 +938,20 @@ test "ple gpu: F16 affine scales and biases match CPU gather bit-identically at 
         var ids: [256]u32 = undefined;
         randIds(prng.random(), &ids);
         const prev = [_]u32{ 17, 404 };
+        try expectArmsEqual(tbl, &h, &fx.table, &prev, &ids);
+    }
+}
+
+test "ple gpu: non-multiple-of-32 head dims broadcast row across partial simdgroups bit-identically" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const h = try testHash(3, 4);
+    const ids = [_]u32{ 5, 17, TEST_EOS, 42, 91, 3, 12, 88 };
+    const prev = [_]u32{ 7, 19 };
+    for ([_]u32{ 8, 40 }) |dim| {
+        var fx = try writeFixture(4, h.total_rows, dim, 8, 1234 + @as(u64, dim));
+        defer fx.deinit();
+        const tbl = try wrap(&fx.table);
+        defer tbl.release();
         try expectArmsEqual(tbl, &h, &fx.table, &prev, &ids);
     }
 }

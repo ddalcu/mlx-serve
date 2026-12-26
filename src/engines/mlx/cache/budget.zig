@@ -11,6 +11,7 @@ const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const http_server = @import("../../../host/http/server.zig");
 const plugin_driver = @import("../plugin/driver.zig");
+const hot_cache_plan = @import("../admission/hot_cache_plan.zig");
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
 const PressureGauge = @import("../../../host/gpu_thread/scheduler.zig").PressureGauge;
@@ -36,7 +37,7 @@ pub const BudgetRevise = @import("../../../host/gpu_thread/scheduler.zig").Budge
 /// `grow_only`: the free figure lags an unload's freed pages, so a revise that follows one may
 /// raise a budget but never lower it; lowering evicts entries the settled figure would keep.
 pub fn reviseHotCacheBudgets(sch: *Scheduler, grow_only: bool) void {
-    const resolve = sch.prefix_cache_mem_resolver orelse return;
+    if (sch.prefix_cache_mem_resolver == null) return;
     sch.registry.mutex.lockUncancelable(sch.io);
     // The resolver publishes the process-global budget the admission guard reads, so the
     // current model goes last.
@@ -45,19 +46,22 @@ pub fn reviseHotCacheBudgets(sch: *Scheduler, grow_only: bool) void {
         while (it.next()) |entry_ptr| {
             const entry = entry_ptr.*;
             if ((entry == sch.current_model) != current_pass) continue;
-            if (entry.state != .ready) continue;
-            const hc = if (entry.prefix_cache) |h| h else continue;
-            if (!hc.ram_enabled) continue;
-            const config = entry.config orelse continue;
-            var idle: u64 = 0;
-            const budget = resolve(config, sch.prefix_cache_mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle);
-            if (grow_only and prefix_cache_mod.HotPrefixCache.budgetShrinks(hc.max_kv_bytes, budget)) continue;
-            hc.setBudget(budget);
-            hc.ssd_idle_mem = idle;
+            if (entry.state == .ready) reviseBudget(sch, entry, grow_only);
         }
     }
     sch.registry.mutex.unlock(sch.io);
     publishHotCacheResidency(sch);
+}
+
+fn reviseBudget(sch: *Scheduler, entry: *LoadedModel, grow_only: bool) void {
+    const hc = entry.prefix_cache orelse return;
+    if (!hc.ram_enabled) return;
+    const config = entry.config orelse return;
+    var idle: u64 = 0;
+    const budget = sch.prefix_cache_mem_resolver.?(config, sch.prefix_cache_mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle);
+    if (grow_only and prefix_cache_mod.HotPrefixCache.budgetShrinks(hc.max_kv_bytes, budget)) return;
+    hc.setBudget(budget);
+    hc.ssd_idle_mem = idle;
 }
 
 /// A squeezed hot cache takes its room back from an idle media model: the media model reloads in seconds when next
@@ -81,6 +85,41 @@ fn squeezedCacheVictim(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*
     sch.registry.markEvictingLocked(victim);
     hc.squeezed_from = 0;
     return victim;
+}
+
+const SETTINGS_READ_MS: i64 = 1000;
+const SETTINGS_WAKE_MS: u32 = 5000;
+
+/// Applies an edited `prefix_cache_mem` (model-settings.json) to the loaded models. Reads nothing, and lets the idle
+/// loop park until work arrives (null), until a request has read a file that names the key; from then on it looks at the
+/// file itself and the idle loop wakes for it. Inference thread, between passes.
+pub fn followCacheSettings(sch: *Scheduler) ?u32 {
+    return followCacheSettingsAt(sch, crt.monotonicMs());
+}
+
+fn followCacheSettingsAt(sch: *Scheduler, now_ms: i64) ?u32 {
+    const file = sch.registry.pin_settings orelse return null;
+    if (sch.prefix_cache_mem_resolver == null or !file.names_cache_mem.load(.acquire)) return null;
+    if (now_ms - sch.cache_settings_ms < SETTINGS_READ_MS) return SETTINGS_WAKE_MS;
+    sch.cache_settings_ms = now_ms;
+    // Only this thread frees a model, so the file is read outside the registry mutex.
+    var buf: [64]*LoadedModel = undefined;
+    for (sch.registry.readyModels(&buf)) |entry| {
+        const hc = entry.prefix_cache orelse continue;
+        const config = entry.config orelse continue;
+        const edit = file.cacheMemEdit(sch.io, .{ .path = entry.path, .real = entry.real_path }, entry.gguf_file, &entry.cache_mem_seen) orelse continue;
+        if (std.meta.eql(config.prefix_cache_mem_override, edit.bytes)) continue;
+        config.prefix_cache_mem_override = edit.bytes;
+        const published = hot_cache_plan.resolvedPrefixCacheMem();
+        const squeezed = hc.squeezed_from != 0;
+        reviseBudget(sch, entry, false);
+        // The admission guard reads the current model's budget.
+        if (entry != sch.current_model) hot_cache_plan.publishResolvedPrefixCacheMem(published);
+        // A size lowered by hand is no shortage: `reclaimSqueezedCache` unloads no media model for it.
+        if (!squeezed) hc.squeezed_from = 0;
+        publishHotCacheResidency(sch);
+    }
+    return SETTINGS_WAKE_MS;
 }
 
 pub fn memoryPressureGauge() PressureGauge {
@@ -756,6 +795,7 @@ fn initPressureTestScheduler(sch: *Scheduler, reg: *ModelRegistry) void {
     sch.prefix_cache_mem_resolver = budget200Mb;
     sch.prefix_cache_mem_bytes = 0;
     sch.memory_pressure = memoryPressureGauge();
+    sch.cache_settings_ms = 0;
     sch.metrics = null;
     sch.digest_mu = .init;
     sch.hot_cache_digests = &.{};
@@ -942,4 +982,71 @@ test "prefix cache pressure: disabling the gauge skips every pressure level" {
 
     var log_buf: [4096]u8 = undefined;
     try testing.expectEqualStrings("", fx.readLog(&log_buf));
+}
+
+test "prefix_cache_mem: a loaded model follows the settings file, and a file that never names it is left alone" {
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const GB: u64 = 1 << 30;
+    var fx: PressureTestFixture = undefined;
+    try fx.init("0");
+    defer fx.deinit();
+    fx.cfg = @import("../admission/bills_test.zig").longCtxTestConfig();
+    fx.sch.current_model = fx.model;
+    fx.sch.prefix_cache_mem_resolver = hot_cache_plan.prefixCacheMemForLoad;
+    fx.sch.prefix_cache_mem_bytes = 2 * GB;
+    const saved = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved;
+    memory_ceiling.overrides().* = .{ .static_ceiling = 400 * GB, .device_working_set = 400 * GB, .wired_limit_mb = 0, .mlx = .{ .active = 0, .pool = 0 }, .machine_free = .{ .idle = 80 * GB, .request = 80 * GB } };
+    const orig_ctx = http_server.serverState().server_config.max_context_size;
+    defer http_server.serverState().server_config.max_context_size = orig_ctx;
+    http_server.serverState().server_config.max_context_size = 8192;
+    defer hot_cache_plan.clearResolvedPrefixCacheMem();
+
+    var dir_buf: [512]u8 = undefined;
+    const path = try std.fs.path.join(testing.allocator, &.{ dir_buf[0..try fx.tmp.dir.realPath(testing.io, &dir_buf)], "model-settings.json" });
+    defer testing.allocator.free(path);
+    var settings: @import("../../../host/registry/model_settings.zig").Cache = .{ .path = path, .alloc = testing.allocator, .recheck_ms = 0 };
+    defer settings.deinit();
+    fx.reg.pin_settings = &settings;
+    const Follow = struct {
+        fx: *PressureTestFixture,
+        now_ms: i64 = 0,
+        fn edit(self: *@This(), body: ?[]const u8, wake_ms: ?u32) !u64 {
+            if (body) |b| try self.fx.tmp.dir.writeFile(testing.io, .{ .sub_path = "model-settings.json", .data = b });
+            self.now_ms += 1_000;
+            try testing.expectEqual(wake_ms, followCacheSettingsAt(&self.fx.sch, self.now_ms));
+            return self.fx.hc.max_kv_bytes;
+        }
+    };
+    var follow: Follow = .{ .fx = &fx };
+
+    // No request has seen the key: this thread opens no file, and the idle loop parks as before.
+    fx.hc.max_kv_bytes = GB;
+    try testing.expectEqual(GB, try follow.edit("{\"/m/m\": {\"ctx_size\": 8192}}", null));
+    settings.refreshNow(testing.io);
+    try testing.expectEqual(GB, try follow.edit("{\"/m/m\": {\"prefix_cache_mem\": \"24GB\"}}", null));
+    try testing.expectEqual(1, settings.parses);
+
+    settings.refreshNow(testing.io);
+    try testing.expectEqual(24 * GB, try follow.edit(null, 5_000));
+    try testing.expectEqual(8 * GB, try follow.edit("{\"/m/m\": {\"prefix_cache_mem\": \"8GB\"}}", 5_000));
+    try testing.expectEqual(8 * GB, hot_cache_plan.resolvedPrefixCacheMem());
+    // Lowered by hand, not by a shortage: no idle media model is unloaded for it.
+    try testing.expectEqual(0, fx.hc.squeezed_from);
+
+    var log_buf: [4096]u8 = undefined;
+    try testing.expectEqual(8 * GB, try follow.edit("{\"/m/m\": {\"prefix_cache_mem\": \"8 gigs\"}}", 5_000));
+    try testing.expect(std.mem.indexOf(u8, fx.readLog(&log_buf), "/m/m: prefix_cache_mem not applied (InvalidSize)") != null);
+    for (0..2) |_| try testing.expectEqual(8 * GB, try follow.edit(null, 5_000));
+    try testing.expectEqual(1, std.mem.count(u8, fx.readLog(&log_buf), "not applied"));
+
+    // Another model's edit leaves the budget the admission guard reads at the current model's.
+    fx.sch.current_model = null;
+    try testing.expectEqual(16 * GB, try follow.edit("{\"/m/m\": {\"prefix_cache_mem\": \"16GB\"}}", 5_000));
+    try testing.expectEqual(8 * GB, hot_cache_plan.resolvedPrefixCacheMem());
+
+    // The key taken back: the launch flag's ask again. A squeeze from before the edit still waits for its media model.
+    fx.hc.squeezed_from = 300 * GB;
+    try testing.expectEqual(2 * GB, try follow.edit("{\"/m/m\": {}}", 5_000));
+    try testing.expectEqual(300 * GB, fx.hc.squeezed_from);
 }

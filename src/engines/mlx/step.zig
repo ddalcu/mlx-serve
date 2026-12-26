@@ -22,6 +22,7 @@ const reclaimSqueezedCache = @import("cache/budget.zig").reclaimSqueezedCache;
 const flushOwedDiskSlices = @import("cache/budget.zig").flushOwedDiskSlices;
 const noteIdle = @import("cache/budget.zig").noteIdle;
 const followMemoryPressure = @import("cache/budget.zig").followMemoryPressure;
+const followCacheSettings = @import("cache/budget.zig").followCacheSettings;
 const holdsSleepWhileParked = @import("cache/budget.zig").holdsSleepWhileParked;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
 const finishSlot = @import("finish.zig").finishSlot;
@@ -51,13 +52,14 @@ fn waitForDiskRetryLocked(sch: *Scheduler, ms: u32) void {
     sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .boot } }) catch {};
 }
 
-/// Caller holds queue_mu. Idle: follow memory pressure and land owed SSD slices before parking, so a later commit
-/// rarely finds one. While a cache can follow the pressure level, park only until its next reading.
+/// Caller holds queue_mu. Idle: follow the cache settings and memory pressure and land owed SSD slices before parking,
+/// so a later commit rarely finds one. While a cache can follow either, park only until its next reading.
 fn waitForWorkLocked(sch: *Scheduler) void {
     var disk_owed = true;
     while (!hasWorkPendingLocked(sch) and !sch.shutdown.load(.acquire)) {
         sch.queue_mu.unlock(sch.io);
-        const wake_ms = followMemoryPressure(sch);
+        const settings_ms = followCacheSettings(sch);
+        const wake_ms = followMemoryPressure(sch) orelse settings_ms;
         const flushed: prefix_cache_mod.FlushResult = if (disk_owed) flushOwedDiskSlices(sch) else .done;
         if (flushed == .done) noteIdle(sch);
         sch.queue_mu.lockUncancelable(sch.io);
@@ -366,7 +368,10 @@ fn tickAdmitCap(facts: []const prefill_rows.Fact, order: []usize) TickAdmit {
 pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 1. Wait for work. Drain pending slots into a local list under lock,
     //    run prefills outside the lock.
-    if (mode == .main) _ = followMemoryPressure(sch);
+    if (mode == .main) {
+        _ = followCacheSettings(sch);
+        _ = followMemoryPressure(sch);
+    }
     var ran = mode == .yield and drainSideQueues(sch);
     var to_prefill: [MAX_BATCH_ROWS]*Slot = undefined;
     var n_prefill: usize = 0;

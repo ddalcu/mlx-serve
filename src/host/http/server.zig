@@ -448,6 +448,11 @@ pub fn serve(
         return err;
     };
     defer server.deinit(io);
+    // Before any other thread runs: the inference thread wakes for edits only if the file read here names a cache size.
+    request_model.g_model_aliases.alloc = load_params.registry.allocator;
+    request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
+    request_model.g_model_aliases.refreshNow(io);
+    load_params.registry.pin_settings = &request_model.g_model_aliases;
     var startup: StartupResponder = .{ .server = &server, .registry = load_params.registry, .allocator = allocator, .io = io };
     if (!load_params.no_initial_load) startup.start();
     defer startup.stop();
@@ -502,9 +507,6 @@ pub fn serve(
     global_registry = scheduler.registry;
     defer global_registry = null;
     defer @import("model_queue.zig").deinit(scheduler.registry.allocator);
-    request_model.g_model_aliases.alloc = scheduler.registry.allocator;
-    request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
-    scheduler.registry.pin_settings = &request_model.g_model_aliases;
     sampling.g_generation_settings.alloc = scheduler.registry.allocator;
     sampling.g_generation_settings.path = model_settings_mod.homeFile(&sampling.g_generation_settings_path, "generation-settings.json");
 

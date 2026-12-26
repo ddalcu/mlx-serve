@@ -13,6 +13,7 @@ const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
 const streamed = @import("../../sdk/weights/streamed.zig");
 const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const ablation_field = @import("../../sdk/request/ablation.zig");
+const parseSizeArg = @import("../cli/cli.zig").parseSizeArg;
 
 /// What can serve a model; the per-model `engine` setting (Model Settings' engine picker) and each
 /// `/v1/models` row's `engines` use these names. No setting leaves the choice to the server.
@@ -52,9 +53,11 @@ pub const Override = struct {
     glp: ?[]const u8 = null,
     /// Never picked by automatic eviction once loaded (resident caps, idle sweep, RAM preflight).
     keep_resident: ?bool = null,
+    /// The hot prefix cache's byte budget; null = `--prefix-cache-mem`.
+    prefix_cache_mem: ?u64 = null,
 
     pub fn isEmpty(o: Override) bool {
-        return o.keep_resident == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
+        return o.keep_resident == null and o.prefix_cache_mem == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
             o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
     }
 
@@ -91,7 +94,15 @@ pub const Override = struct {
 
 /// A registered model as the request path names it: the path it was registered at and the
 /// real path the registry resolved then ("" when it could not), so a lookup does no I/O.
-pub const ModelPath = struct { path: []const u8, real: []const u8 = "" };
+pub const ModelPath = struct {
+    path: []const u8,
+    real: []const u8 = "",
+
+    pub fn deinit(self: ModelPath, alloc: std.mem.Allocator) void {
+        alloc.free(self.path);
+        alloc.free(self.real);
+    }
+};
 
 pub const RequestLimit = struct {
     max_concurrent: u32,
@@ -180,6 +191,19 @@ pub const Settings = struct {
         return false;
     }
 
+    fn namesCacheMem(self: *const Settings) bool {
+        const root = self.rootObject() orelse return false;
+        for (root.values()) |v| if (v == .object and v.object.contains("prefix_cache_mem")) return true;
+        return false;
+    }
+
+    /// The `prefix_cache_mem` of the entry `lookupPack` finds, null when nothing names one.
+    fn cacheMem(self: *const Settings, model: ModelPath, gguf: ?ModelPath) error{ InvalidEntry, InvalidSize }!?u64 {
+        const e = self.entry(self.keyOf(model)) orelse self.entry(self.keyOf(gguf orelse return null)) orelse return null;
+        if (e != .object) return error.InvalidEntry;
+        return cacheMemValue(e.object.get("prefix_cache_mem") orelse return null);
+    }
+
     /// The valid alias set for `model_path`, borrowed from the parsed file.
     pub fn aliasForPath(self: *const Settings, model_path: []const u8) ?[]const u8 {
         return aliasOf(self.entry(model_path) orelse return null);
@@ -251,6 +275,14 @@ fn ctxSizeValue(c: std.json.Value) u32 {
     };
 }
 
+fn cacheMemValue(v: std.json.Value) error{InvalidSize}!?u64 {
+    return switch (v) {
+        .null => null,
+        .string => |s| try parseSizeArg(s),
+        else => error.InvalidSize,
+    };
+}
+
 fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
     const obj = switch (v) {
         .object => |o| o,
@@ -290,6 +322,7 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
         .bool => |b| o.keep_resident = b,
         else => {},
     };
+    if (obj.get("prefix_cache_mem")) |m| o.prefix_cache_mem = cacheMemValue(m) catch null;
     if (obj.get("stream_experts")) |se| o.stream_experts = streamed.Setting.of(se);
     if (obj.get("engine")) |e| if (e == .string) {
         o.engine = std.meta.stringToEnum(Engine, e.string);
@@ -339,15 +372,26 @@ pub fn parse(alloc: std.mem.Allocator, body: []const u8) !Settings {
 
 /// Missing file = empty. Unreadable or malformed = empty, logged.
 pub fn load(alloc: std.mem.Allocator, io: std.Io, path: []const u8) Settings {
-    const body = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err| {
-        if (err != error.FileNotFound) log.warn("[model-settings] {s}: unreadable ({s}), ignored\n", .{ path, @errorName(err) });
+    return read(alloc, io, path) catch |err| {
+        log.warn("[model-settings] {s}: unreadable ({s}), ignored\n", .{ path, @errorName(err) });
         return .{};
     };
+}
+
+/// `load`, with an unreadable file as the error.
+fn read(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Settings {
+    const body = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err|
+        return if (err == error.FileNotFound) .{} else err;
     defer alloc.free(body);
-    return parse(alloc, body) catch |err| {
+    var s = parse(alloc, body) catch |err| {
         log.warn("[model-settings] {s}: malformed ({s}), ignored\n", .{ path, @errorName(err) });
         return .{};
     };
+    if (s.rootObject() == null) {
+        log.warn("[model-settings] {s}: malformed (not an object), ignored\n", .{path});
+        s.deinit();
+    }
+    return s;
 }
 
 pub fn defaultPath(buf: []u8) []const u8 {
@@ -421,8 +465,14 @@ pub const Cache = struct {
     mutex: std.Io.Mutex = .init,
     settings: Settings = .{},
     stamp: ?Stamp = null,
+    /// The file is there and cannot be read (logged): what it said last stands, and the next look tries again.
+    unreadable: bool = false,
+    /// Counts the versions of the file taken over.
+    parses: u32 = 0,
     checked_ms: std.atomic.Value(i64) = .init(-1),
     has_request_limits: std.atomic.Value(bool) = .init(false),
+    /// The file has named a `prefix_cache_mem`. Never cleared: taking the key back is an edit to follow too.
+    names_cache_mem: std.atomic.Value(bool) = .init(false),
 
     const Stamp = struct { size: u64, mtime: i96, inode: u64 };
 
@@ -480,6 +530,24 @@ pub const Cache = struct {
         return lookupPack(&self.settings, alloc, io, model_path);
     }
 
+    pub const CacheMemEdit = struct { bytes: ?u64 };
+
+    /// A loaded model's `prefix_cache_mem` when the file changed since `seen` (`parses`), under the names its load
+    /// remembered, so no path is resolved here. Null keeps what the caller has: nothing new, a malformed file or a value
+    /// that is no size (both logged).
+    pub fn cacheMemEdit(self: *Cache, io: std.Io, model: ModelPath, gguf: ?ModelPath, seen: *u32) ?CacheMemEdit {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        if (seen.* == self.parses) return null;
+        seen.* = self.parses;
+        if (self.settings.parsed == null and self.stamp != null) return null;
+        return .{ .bytes = self.settings.cacheMem(model, gguf) catch |err| {
+            log.warn("[model-settings] {s}: prefix_cache_mem not applied ({s}), the loaded model keeps its budget; a size reads \"24GB\"\n", .{ model.path, @errorName(err) });
+            return null;
+        } };
+    }
+
     /// The generation rules of `model`'s entry; null reads the whole file as one
     /// profile (`generation-settings.json`). Read per request, so an edit applies to the next one.
     pub fn generationDefaults(self: *Cache, io: std.Io, model: ?ModelPath) generation.Profile {
@@ -530,15 +598,24 @@ pub const Cache = struct {
         defer self.checked_ms.store(now, .release);
         const stamp: ?Stamp = if (std.Io.Dir.cwd().statFile(io, self.path, .{})) |st|
             .{ .size = st.size, .mtime = st.mtime.nanoseconds, .inode = @intCast(st.inode) }
-        else |_|
-            null;
-        if (std.meta.eql(stamp, self.stamp)) return;
+        else |err| if (err == error.FileNotFound) null else return self.keepLast(err);
+        const changed = !std.meta.eql(stamp, self.stamp);
+        const next: Settings = if (changed) read(alloc, io, self.path) catch |err| return self.keepLast(err) else .{};
+        self.unreadable = false;
+        if (!changed) return;
         self.stamp = stamp;
+        self.parses +%= 1;
         self.settings.deinit();
-        self.settings = load(alloc, io, self.path);
+        self.settings = next;
         self.has_request_limits.store(self.settings.hasRequestLimits(), .release);
+        if (self.settings.namesCacheMem()) self.names_cache_mem.store(true, .release);
         if (self.settings.duplicateAlias()) |d|
             log.warn("[model-settings] alias \"{s}\" claimed by {s} and {s}; the lower path wins\n", .{ d.alias, d.a, d.b });
+    }
+
+    fn keepLast(self: *Cache, err: anyerror) void {
+        if (!self.unreadable) log.warn("[model-settings] {s}: unreadable ({s}), its last version stands\n", .{ self.path, @errorName(err) });
+        self.unreadable = true;
     }
 
     fn copyInto(buf: []u8, s: ?[]const u8) ?[]const u8 {
@@ -568,11 +645,18 @@ pub fn lookupPack(s: *const Settings, alloc: std.mem.Allocator, io: std.Io, mode
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const real = buf[0 .. std.Io.Dir.realPathFileAbsolute(io, model_path, &buf) catch return .{}];
     if (s.entry(real) != null) return s.lookup(alloc, real);
-    if (std.mem.endsWith(u8, model_path, ".gguf")) return .{};
-    const file = gguf_files.resolveGgufFile(io, alloc, model_path) catch return .{};
-    defer alloc.free(file);
-    if (s.entry(file) != null) return s.lookup(alloc, file);
-    return s.lookup(alloc, buf[0 .. std.Io.Dir.realPathFileAbsolute(io, file, &buf) catch return .{}]);
+    const file = ggufOf(alloc, io, model_path) orelse return .{};
+    defer file.deinit(alloc);
+    return s.lookup(alloc, s.keyOf(file));
+}
+
+/// The `.gguf` a pack registered by its folder serves; null for any other model. The caller owns it.
+pub fn ggufOf(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) ?ModelPath {
+    if (std.mem.endsWith(u8, model_path, ".gguf")) return null;
+    const file = gguf_files.resolveGgufFile(io, alloc, model_path) catch return null;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real = buf[0 .. std.Io.Dir.realPathFileAbsolute(io, file, &buf) catch 0];
+    return .{ .path = file, .real = alloc.dupe(u8, real) catch "" };
 }
 
 /// The one call load sites make: read the default file, look the model up, log
@@ -592,7 +676,8 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         };
     };
     var rows_buf: [16]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s} keep_resident={s}\n", .{
+    var mem_buf: [24]u8 = undefined;
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s} keep_resident={s} prefix_cache_mem={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -612,6 +697,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.config_overrides orelse "none",
         o.loopcd orelse "off",
         if (o.keep_resident orelse false) "on" else "off",
+        if (o.prefix_cache_mem) |b| std.fmt.bufPrint(&mem_buf, "{d}MB", .{b >> 20}) catch "set" else "default",
     });
     return o;
 }
@@ -1069,6 +1155,55 @@ test "model_settings: the alias cache rereads the file only after it changes, at
     try std.testing.expectEqualStrings("/m/bb", c.pathForAlias(io, "q", &buf).?);
     try std.testing.expectEqualStrings("q", c.aliasForPath(io, .{ .path = "/m/bb/" }, &buf).?);
     try std.testing.expect(c.aliasForPath(io, .{ .path = "/m/a" }, &buf) == null);
+}
+
+test "model_settings: prefix_cache_mem is read once per edit; only a missing file or key takes it back" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fs.path.join(t.allocator, &.{ dir_buf[0..try tmp.dir.realPath(io, &dir_buf)], "model-settings.json" });
+    defer t.allocator.free(path);
+    var c: Cache = .{ .path = path, .alloc = t.allocator, .recheck_ms = 0 };
+    defer c.deinit();
+    var seen: u32 = 0;
+    // As a load remembers a GGUF folder reached through a symlink.
+    const model: ModelPath = .{ .path = "/m/a", .real = "/real/a" };
+    const gguf: ModelPath = .{ .path = "/m/a/q.gguf", .real = "/real/a/q.gguf" };
+    try t.expectEqual(null, c.cacheMemEdit(io, model, gguf, &seen));
+    // `mem` null: the budget stays. Every file differs from the one before in length, whatever the clock's step.
+    const Case = struct { file: []const u8, mem: ?Cache.CacheMemEdit = null };
+    for ([_]Case{
+        .{ .file = "{\"/m/a\": {\"prefix_cache_mem\": \"24GB\"}}", .mem = .{ .bytes = 24 << 30 } },
+        .{ .file = "{\"/m/a\": {\"prefix_cache_mem\": \"off\"}}", .mem = .{ .bytes = 0 } },
+        .{ .file = "{\"/m/a\": {\"prefix_cache_mem\": \"a lot\"}}" },
+        .{ .file = "{\"/m/a\": {\"prefix_cache_mem\": 24}}" },
+        .{ .file = "{\"/m/a\": \"mistake\"}" },
+        .{ .file = "{\"/m/a\": {\"prefix_cache_mem\"" },
+        .{ .file = "[]" },
+        .{ .file = "{\"/m/a\": {\"ctx_size\": 8192}}", .mem = .{ .bytes = null } },
+        .{ .file = "{\"/real/a\": {\"prefix_cache_mem\": \"1GB\"}}", .mem = .{ .bytes = 1 << 30 } },
+        .{ .file = "{\"/real/a/q.gguf\": {\"prefix_cache_mem\": \"2GB\"}}", .mem = .{ .bytes = 2 << 30 } },
+        .{ .file = "{\"/m/b\": {\"prefix_cache_mem\": \"4GB\"}}", .mem = .{ .bytes = null } },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = case.file });
+        try t.expectEqual(case.mem, c.cacheMemEdit(io, model, gguf, &seen));
+        try t.expectEqual(null, c.cacheMemEdit(io, model, gguf, &seen));
+    }
+    // A stat or a read that fails says nothing, and the same version is read once it can be.
+    try tmp.dir.deleteFile(io, "model-settings.json");
+    try tmp.dir.symLink(io, "model-settings.json", "model-settings.json", .{});
+    try t.expectEqual(null, c.cacheMemEdit(io, model, gguf, &seen));
+    try tmp.dir.deleteFile(io, "model-settings.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"/m/a\": {\"prefix_cache_mem\": \"16GB\"}}" });
+    c.alloc = t.failing_allocator;
+    try t.expectEqual(null, c.cacheMemEdit(io, model, gguf, &seen));
+    c.alloc = t.allocator;
+    try t.expectEqual(Cache.CacheMemEdit{ .bytes = 16 << 30 }, c.cacheMemEdit(io, model, gguf, &seen).?);
+    // A missing file is a setting taken back.
+    try tmp.dir.deleteFile(io, "model-settings.json");
+    try t.expectEqual(Cache.CacheMemEdit{ .bytes = null }, c.cacheMemEdit(io, model, gguf, &seen).?);
 }
 
 test "model_settings: a GLP vector survives lookup and deinit" {
