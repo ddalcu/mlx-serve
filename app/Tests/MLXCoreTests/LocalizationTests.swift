@@ -127,12 +127,6 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
-    /// The file is a working table: resolving it through a bundle returns the
-    /// same strings the catalog declares, escapes and all.
-    ///
-    /// A catalog that fails to parse resolves every key to itself, so the
-    /// lookup is asserted for every entry and never excused: `value: nil`
-    /// makes a miss return the key, which this compares against the entry.
     func testChineseModelBrowserFooter() throws {
         let bundle = try XCTUnwrap(Bundle(path: Self.catalogURL.deletingLastPathComponent().path))
         let space = bundle.localizedString(forKey: "%@ available", value: nil, table: nil)
@@ -143,6 +137,12 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    /// The file is a working table: resolving it through a bundle returns the
+    /// same strings the catalog declares, escapes and all.
+    ///
+    /// A catalog that fails to parse resolves every key to itself, so the
+    /// lookup is asserted for every entry and never excused: `value: nil`
+    /// makes a miss return the key, which this compares against the entry.
     func testCatalogResolvesThroughBundle() throws {
         let bundle = try XCTUnwrap(Bundle(path: Self.catalogURL.deletingLastPathComponent().path),
                                    "zh-Hans.lproj does not load as a bundle")
