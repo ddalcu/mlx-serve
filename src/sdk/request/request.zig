@@ -7,6 +7,7 @@ pub const SchemaConstraint = @import("../grammar/constraint.zig").SchemaConstrai
 pub const forcedBoundaryCanContinue = @import("../grammar/constraint.zig").forcedBoundaryCanContinue;
 pub const ThinkBound = @import("forced.zig").ThinkBound;
 pub const ToolForce = @import("forced.zig").ToolForce;
+pub const NameWindow = @import("name_window.zig").NameWindow;
 pub const LogprobResult = @import("logprob.zig").LogprobResult;
 pub const TokenLogprob = @import("logprob.zig").TokenLogprob;
 pub const MAX_TOP_LOGPROBS = @import("logprob.zig").MAX_TOP_LOGPROBS;

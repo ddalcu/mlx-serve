@@ -437,6 +437,10 @@ pub fn nextPld(
                 accepted += 1;
             }
             accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
+            if (self.toolOpenerCut(draft[0..accepted])) |cut| {
+                accepted = @intCast(cut);
+                break :blk draft[cut];
+            }
             full_accept = accepted == m;
 
             const probs = try probsAtLastPos(per_pos_logits[accepted], self.sampling, s);
@@ -458,9 +462,10 @@ pub fn nextPld(
             }
             try mlx.check(mlx.mlx_array_eval(picked.lazy()));
             const greedy_ids = try picked.ids(1 + m);
-            const matched = matchGreedyVerifyIds(greedy_ids, draft, self.completion_tokens, self.max_tokens);
+            // Matching stops before a tool-call opener: the target's own token there is the next pending one.
+            const matched = matchGreedyVerifyIds(greedy_ids, draft[0 .. self.toolOpenerCut(draft) orelse m], self.completion_tokens, self.max_tokens);
             accepted = matched.accepted;
-            full_accept = matched.full_accept;
+            full_accept = accepted == m;
             if (!need_row_sample) {
                 self.noteSampleDraw();
                 break :blk matched.next_token;
@@ -652,6 +657,20 @@ test "pldRollbackStrategy: picks pure_attn_truncate, gdn_truncate, or snapshot a
     cfg.full_attention_interval = 4;
     try t.expectEqual(PldRollback.snapshot, pldRollbackStrategyFor(false, false, &cfg, false, &ctx));
     try t.expectEqual(PldRollback.gdn_truncate, pldRollbackStrategyFor(false, false, &cfg, true, &ctx));
+}
+
+test "pld greedy verify stops at a tool-call opener and leaves it pending" {
+    const t = std.testing;
+    var w: @import("../../../sdk/request/name_window.zig").NameWindow = .{ .opener_id = 7, .nodes = &.{}, .token_bytes = undefined, .mask = &.{} };
+    var gen: Generator = undefined;
+    gen.sampling = .{};
+    const draft = [_]u32{ 3, 7, 11, 2 };
+    const ids = [_]i32{ 3, 7, 11, 2, 9 };
+    try t.expectEqual(@as(?usize, null), gen.toolOpenerCut(&draft));
+    gen.sampling.tool_window = &w;
+    const got = matchGreedyVerifyIds(&ids, draft[0 .. gen.toolOpenerCut(&draft) orelse draft.len], 0, 100);
+    try t.expectEqual(@as(u32, 1), got.accepted);
+    try t.expectEqual(@as(u32, 7), got.next_token);
 }
 
 test "pld collective greedy verify matches per-row argmax acceptance and correction token" {
