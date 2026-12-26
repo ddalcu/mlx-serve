@@ -3088,3 +3088,8 @@
 "Use %@ anyway?" = "仍要使用 %@ 吗？";
 "macOS also uses this shortcut and may handle it first. Your system settings will stay unchanged." = "macOS 也在使用此快捷键，可能会优先响应。系统快捷键设置将保持不变。";
 "Use Anyway" = "仍然使用";
+"Install %@" = "安装 %@";
+"%@ — Install…" = "%@ — 安装…";
+"Run this command in Terminal with npm installed, then return here to refresh the list." = "请先安装 npm，在终端中运行以下命令，然后回到这里刷新列表。";
+"You can also install the ChatGPT desktop app, which includes Codex." = "也可以安装内置 Codex 的 ChatGPT 桌面应用。";
+"Copy Command" = "复制命令";

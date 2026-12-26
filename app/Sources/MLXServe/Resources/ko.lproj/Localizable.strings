@@ -2654,3 +2654,8 @@
 "Use %@ anyway?" = "그래도 %@ 단축키를 사용하시겠습니까?";
 "macOS also uses this shortcut and may handle it first. Your system settings will stay unchanged." = "macOS에서도 이 단축키를 사용하므로 시스템이 먼저 반응할 수 있습니다. 시스템 설정은 변경되지 않습니다.";
 "Use Anyway" = "그래도 사용";
+"Install %@" = "%@ 설치";
+"%@ — Install…" = "%@ — 설치…";
+"Run this command in Terminal with npm installed, then return here to refresh the list." = "npm을 설치한 후 터미널에서 다음 명령을 실행하고 여기로 돌아오면 목록이 새로 고쳐집니다.";
+"You can also install the ChatGPT desktop app, which includes Codex." = "Codex가 포함된 ChatGPT 데스크톱 앱을 설치해도 됩니다.";
+"Copy Command" = "명령어 복사";

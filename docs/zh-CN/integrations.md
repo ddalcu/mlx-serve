@@ -23,7 +23,7 @@ mlx-serve 支持这些标准 API（OpenAI、Anthropic、Ollama、OpenAI Response
 
 有两种方式可以跳过下面所有内容：
 
-- **MLX-Serve 应用**：菜单栏面板里的 **Code** 按钮会检测你 Mac 上安装的 CLI，并以对接运行中服务器的预设配置启动它们（App Store 版本改为显示可复制的命令，因为它不允许启动其它应用）。
+- **MLX-Serve 应用**：菜单栏面板里的 **Code** 按钮会检测你 Mac 上安装的 CLI，并以对接运行中服务器的预设配置启动它们（App Store 版本改为显示可复制的命令，因为它不允许启动其它应用）。“工具”菜单始终显示 Claude Code 和 Codex。未安装的工具名称后会显示“安装…”，点击即可查看安装步骤。
 - **`mlx-serve launch <agent>`**：在终端里做同一件事，Ollama 风格：
 
 ```bash
@@ -132,7 +132,9 @@ opencode --standalone
 
 当前的 Codex 只支持 OpenAI Responses 协议，mlx-serve 在 `/v1/responses` 提供它。mlx-serve 不往你的 Codex home（`${CODEX_HOME:-$HOME/.codex}`）写任何东西：它的设置以 `-c key=value` 覆盖参数传入，由 codex 合并到你自己的 `config.toml` 之上，所以你的 MCP 服务器、插件、登录和项目信任照常工作。无需配置 key：没有设置 `env_key` 时，codex 会跳过登录界面。codex 启动不携带 mlx-serve skill，因为 codex 没有额外 skill 目录的设置项。启动器还会写入 `~/.mlx-serve/codex/model-instructions.md` —— 本仓库自撰的简短 base instructions，向本地模型教授当前 codex 的工具契约（codex 内置的回退提示词提到当前二进制已不再声明的工具，并且模型只叙述下一步时回合就会结束）—— 并以 `-c model_instructions_file=…` 传入；`MLX_SERVE_CODEX_MODEL_INSTRUCTIONS=off`（或 `0`）、或该文件不存在时，codex 保持自己的回退提示词。
 
-PATH 里没有 `codex`，但你有 ChatGPT 桌面应用？它把 CLI 打包在 `/Applications/ChatGPT.app/Contents/Resources/codex`（启动器会自动在那里找到它；`mlx-serve launch chatgpt` 同样可用）。
+当 Codex 将 `apply_patch` 声明为自定义工具时，Responses API 会把补丁原文返回给 Codex 执行。如果只有 `exec_command`，启动器会提示模型通过标准输入把补丁传给命令行工具。
+
+PATH 里没有 `codex`，但你有 ChatGPT 桌面应用？它把 CLI 打包在 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`（旧版在 `Contents/Resources/codex`；启动器会自动找到它们，`mlx-serve launch chatgpt` 与 `mlx-serve launch codex-cli` 同样可用）。
 
 Codex 每一轮都会打印 `Model metadata for <id> not found. Defaulting to fallback metadata`。那是它内部维护的 OpenAI 模型 id 目录，任何自定义提供商的模型都会触发；这只是表面现象。真正要紧的部分 —— 上下文窗口 —— 来自下面那条 `-c model_context_window=…` 覆盖参数，它会覆盖那个回退值。
 
