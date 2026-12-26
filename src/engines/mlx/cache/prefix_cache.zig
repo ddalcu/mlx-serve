@@ -564,12 +564,29 @@ const Entry = struct {
         return e.checked_out_by != null or e.hold == .stays;
     }
 
-    /// Whether a prompt of `ids` can hold buffers of this entry: they go on from one start, as long as the shortest a
-    /// restore takes. That they do is not known: MLX names no buffer through mlx-c, and a plugin's state is opaque.
-    fn mayShare(e: *const Entry, ids: []const u32) bool {
-        var n = @min(MIN_CANCELLED_COMMIT_TOKENS, e.tokens.len, ids.len);
-        for (e.ssm_checkpoints orelse &.{}) |*cp| n = @min(n, cp.pos);
-        return std.mem.eql(u32, e.tokens[0..n], ids[0..n]);
+    fn start(e: *const Entry) Start {
+        var s: Start = .{ .ids = e.tokens, .frozen = e.module != null, .checkpoints = e.ssm_checkpoints != null };
+        for (e.ssm_checkpoints orelse &.{}) |*cp| s.ids.len = @min(s.ids.len, cp.pos);
+        for (e.snapshot.entries) |*l| s.frozen = s.frozen or l.prefix_len > 0;
+        for ([_]*const ?DflashSnap{ &e.mtp, &e.dflash }) |draft| if (draft.*) |*x| for (x.snapshot.entries) |*l| {
+            s.frozen = s.frozen or l.prefix_len > 0;
+        };
+        return s;
+    }
+};
+
+/// What decides whether two prompts may hold the same buffers: MLX names none through mlx-c.
+pub const Start = struct {
+    ids: []const u32,
+    /// Reads on frozen rows (`KVCache.updateDense`; others are copied at the first write), or is an opaque plugin state.
+    frozen: bool = true,
+    checkpoints: bool = true,
+
+    /// They go on from one start, as long as the shortest a restore takes.
+    fn mayShare(a: Start, b: Start) bool {
+        if (!a.frozen and !b.frozen and !(a.checkpoints and b.checkpoints)) return false;
+        const n = @min(MIN_CANCELLED_COMMIT_TOKENS, a.ids.len, b.ids.len);
+        return std.mem.eql(u32, a.ids[0..n], b.ids[0..n]);
     }
 };
 
@@ -5341,9 +5358,10 @@ pub const HotPrefixCache = struct {
         var bytes: u64 = 0;
         next: for (self.entries.items, 0..) |*e, i| {
             if (e.hold != .none or (!all and e.stays())) continue;
+            const own = e.start();
             for (self.entries.items, 0..) |*o, j| {
                 const larger = o.kv_bytes > e.kv_bytes or (o.kv_bytes == e.kv_bytes and j < i);
-                if (larger and (o.mayShare(e.tokens) or e.mayShare(o.tokens))) continue :next;
+                if (larger and own.mayShare(o.start())) continue :next;
             }
             bytes +|= e.kv_bytes;
         }
@@ -5369,19 +5387,19 @@ pub const HotPrefixCache = struct {
     /// Only `evictForAdmission`, for this model's own prompt, gives up an SSD write that is owed: the state would be lost.
     pub fn markOwed(self: *HotPrefixCache) void {
         for (self.entries.items) |*e| if (self.entryExportOwed(e)) self.markStays(e.id);
-        for ([_]?PendingDiskFlush{ self.finishing_disk, self.pending_disk }) |parked| if (parked) |p| self.markShared(p.tokens);
+        for ([_]?PendingDiskFlush{ self.finishing_disk, self.pending_disk }) |parked| if (parked) |p| self.markShared(.{ .ids = p.tokens });
     }
 
-    /// Marks what something that goes on from `ids` may hold too.
-    pub fn markShared(self: *HotPrefixCache, ids: []const u32) void {
-        for (self.entries.items) |*e| if (e.hold == .none and e.mayShare(ids)) {
+    /// Marks what something else that goes on from `o` may hold too.
+    pub fn markShared(self: *HotPrefixCache, o: Start) void {
+        for (self.entries.items) |*e| if (e.hold == .none and o.mayShare(e.start())) {
             e.hold = .shared;
         };
     }
 
     pub fn markStays(self: *HotPrefixCache, entry_id: u64) void {
         for (self.entries.items) |*e| if (e.id == entry_id) {
-            self.markShared(e.tokens);
+            self.markShared(e.start());
             e.hold = .stays;
         };
     }
@@ -16692,6 +16710,7 @@ test "another model's work leaves what the SSD still owes, and neither its plan 
     hc.deinit();
     hc.* = try ModuleDiskTest.init(&tmp, 4);
     for (&snaps) |*snap| _ = try snap.put(hc, binding, &.{});
+    try testing.expectEqual(hc.residentBytes() / 2, hc.leavingBytes(false)); // of two opaque states with one start one counts
     hc.evictAt(1, "test: park exporting entry");
     for ([_]bool{ false, true }) |owed| { // one that is written may share its start with the parked one
         hc.entries.items[0].disk_dirty = owed;

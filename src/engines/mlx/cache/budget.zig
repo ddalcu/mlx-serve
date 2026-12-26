@@ -312,18 +312,20 @@ fn markInUse(sch: *Scheduler, caches: []const ModelCache, keep: ?*const Slot) vo
         c.hc.markOwed();
         @import("../commit.zig").lookAhead(sch, c.hc, keep);
     }
-    if (keep) |s| if (s.restored_entry != 0) markHeld(s);
+    if (keep) |s| if (s.restored_entry != 0) markHeld(s, false);
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
-    for ([_][]const *Slot{ sch.decoding.items, sch.cleanup_queue.items }) |live| for (live) |s| markHeld(s);
-    for (sch.prefilling[sch.prefilling_from..sch.n_prefilling]) |s| if (s.restored_entry != 0) markHeld(s); // one group reads together
-    for ([_]?*const Slot{ sch.boundary_slot, sch.boundary_outer }) |slot| if (slot) |s| markHeld(s);
+    for (sch.decoding.items) |s| markHeld(s, false);
+    for (sch.cleanup_queue.items) |s| markHeld(s, true);
+    for (sch.prefilling[sch.prefilling_from..sch.n_prefilling]) |s| if (s.restored_entry != 0) markHeld(s, false); // one group reads together
+    for ([_]?*const Slot{ sch.boundary_slot, sch.boundary_outer }) |slot| if (slot) |s| markHeld(s, false);
 }
 
-fn markHeld(s: *const Slot) void {
+/// `over`: its own prompt is saved, and until the slot is freed both hold all its rows.
+fn markHeld(s: *const Slot, over: bool) void {
     const hc = s.prefix_cache orelse return;
     hc.markStays(s.restored_entry);
-    hc.markShared(s.full_prompt);
+    hc.markShared(.{ .ids = s.full_prompt, .frozen = over or s.cache.split_prefix_enabled });
 }
 
 /// Old prompts make room for other work: the oldest of any model leaves first, as many as `missing` bytes take. None
@@ -1189,11 +1191,12 @@ test "prefix cache pressure: disabling the gauge skips every pressure level" {
 
 test "old prompts of all models make room by age: as few as it takes, none in vain, none a live request still shares" {
     const MIB = TwoModels.MIB;
-    for ([_]struct { missing: u64, shared: bool = false, a: []const u32, b: []const u32 }{
+    for ([_]struct { missing: u64, shared: bool = false, one_start: bool = false, a: []const u32, b: []const u32 }{
         .{ .missing = 1, .a = &.{3000}, .b = &.{ 2000, 4000 } },
         .{ .missing = 40, .a = &.{3000}, .b = &.{4000} },
         .{ .missing = 40, .shared = true, .a = &.{3000}, .b = &.{} },
         .{ .missing = 96, .a = &.{3000}, .b = &.{} },
+        .{ .missing = 96, .one_start = true, .a = &.{3000}, .b = &.{} }, // chats with one system prompt: each has its own rows
         .{ .missing = 97, .a = &.{ 1000, 3000 }, .b = &.{ 2000, 4000 } },
     }) |c| {
         var t: TwoModels = .{};
@@ -1204,6 +1207,10 @@ test "old prompts of all models make room by age: as few as it takes, none in va
         try t.save(0, 3000, 32, 20_000);
         try t.save(1, 4000, 32, 10_000);
         if (c.shared) try t.share(1);
+        if (c.one_start) for (t.model) |m| {
+            const own = m.prefix_cache.?.entries.items;
+            @memcpy(own[0].tokens[0..300], own[1].tokens[0..300]);
+        };
         try t.sch.pending.append(testing.allocator, try t.request(1, &.{ 2000, 2001, 1 })); // a template's first tokens hold nothing
         defer t.sch.pending.deinit(testing.allocator);
         defer t.sch.pending.items[0].deinit();
@@ -1259,13 +1266,13 @@ test "a plan over prompts that share buffers with each other and with requests n
     var prng = std.Random.DefaultPrng.init(0);
     const rng = prng.random();
     var counted: u64 = 0;
-    for (0..60) |_| {
+    for (0..500) |_| {
         var t: TwoModels = .{};
         try t.init(0);
         defer t.deinit();
         const hc = t.model[0].prefix_cache.?;
         const n = rng.intRangeAtMost(u32, 2, 4);
-        for ([_]u32{ 40, 300 }, 0..) |start, family| { // the first start is too short to restore rows from
+        for ([_]u32{ 300, 40 }, 0..) |start, family| { // the second start is too short to restore rows from
             var shared: [3]mlx.mlx_array = @splat(.{}); // keys, values, a checkpoint's state
             defer for (shared) |x| {
                 _ = mlx.mlx_array_free(x);
@@ -1281,10 +1288,13 @@ test "a plan over prompts that share buffers with each other and with requests n
                 hc.current_kv_bytes -= e.kv_bytes;
                 defer hc.current_kv_bytes += e.kv_bytes;
                 const kv = &e.snapshot.entries[0];
-                if (family == 1 and rng.boolean()) for ([_]*mlx.mlx_array{ &kv.prefix_keys, &kv.prefix_values }, shared[0..2]) |to, from| {
+                if (family == 0 and (i > 0 or rng.boolean())) for ([_]*mlx.mlx_array{ &kv.prefix_keys, &kv.prefix_values }, shared[0..2]) |to, from| {
                     kv.prefix_len = start;
                     try mlx.check(mlx.mlx_array_set(to, from));
-                    e.kv_bytes += mlx.mlx_array_size(from);
+                    e.kv_bytes += mlx.mlx_array_size(from) * mlx.mlx_array_itemsize(from);
+                };
+                if (i == 0 and rng.boolean()) for (shared[0..2], [_]mlx.mlx_array{ kv.keys, kv.values }) |*to, from| { // the next reads on its rows
+                    try mlx.check(mlx.mlx_array_set(to, from));
                 };
                 if (rng.boolean()) {
                     var layers = [_]transformer.SSMCacheEntrySnapshot{.{ .conv_state = .{}, .ssm_state = shared[2], .initialized = true }};
@@ -1294,14 +1304,16 @@ test "a plan over prompts that share buffers with each other and with requests n
                 }
             };
         }
-        defer t.sch.decoding.deinit(testing.allocator);
-        defer for (t.sch.decoding.items) |s| s.deinit();
-        if (rng.boolean()) { // a request goes on from one, which it shares, takes over or has outlived
+        const live = if (rng.boolean()) &t.sch.decoding else &t.sch.cleanup_queue;
+        defer live.deinit(testing.allocator);
+        defer for (live.items) |s| s.deinit();
+        if (rng.boolean()) { // a request goes on from one, which it shares, takes over or has outlived, or has saved it
             const e = &hc.entries.items[rng.uintLessThan(usize, n)];
             const s = try t.request(0, e.tokens);
-            try t.sch.decoding.append(testing.allocator, s);
+            try live.append(testing.allocator, s);
             try s.cache.restore(&e.snapshot);
-            s.restored_entry = e.id;
+            s.cache.split_prefix_enabled = e.snapshot.entries[0].prefix_len > 0;
+            if (live == &t.sch.decoding) s.restored_entry = e.id;
             const how = rng.uintLessThan(u8, 3);
             if (how == 1) e.checked_out_by = @intFromPtr(s);
             hc.donateCheckout(@intFromPtr(s));

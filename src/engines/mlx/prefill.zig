@@ -708,7 +708,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     const live_peers = scheduler_mod.liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null) + @as(usize, if (pr_group) |g| g.n else 0);
                     // A finished request shares its entry until the loop drains it.
                     if (live_peers > 0 or cache_budget.slotQueued(sch, null)) {
-                        slot.held_model_sw = null;
                         if (!slot.memory_hold_logged) {
                             slot.memory_hold_logged = true;
                             log.info("[admission] held: {d} tokens do not fit beside {d} live request(s); waiting for next wave\n", .{ slot.full_prompt.len, live_peers });
@@ -717,14 +716,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     }
                     // Other work may have taken the prompts the guard counted on: idle models go, as it would have had them.
                     while (!fits and try scheduler_mod.loads.unloadIdle(sch, slot.model.id)) fits = Probe.makeRoom(&probe);
-                    // A model just loaded into that room is held before its request runs: wait for that request.
-                    if (!fits and sch.registry.heldBeside(sch.io, slot.model)) {
-                        if (slot.held_model_sw == null) slot.held_model_sw = .init(sch.io);
-                        if (slot.held_model_sw.?.read() < 10 * std.time.ns_per_s) { // a holder need not have a request
-                            sch.io.sleep(.fromMilliseconds(50), .awake) catch {}; // the loop asks again at once
-                            return error.PrefillHeldForMemory;
-                        }
-                    }
                 }
                 if (!fits) {
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
@@ -1268,7 +1259,7 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
     var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(testing.allocator, .byte_level_bpe);
     defer tok.deinit();
     const ids = TwoModels.prompt(4096, 100_000);
-    const Case = struct { short: u64, fits: bool = true, answered: bool = false, fork: bool = false, loaded: bool = false, a: []const u32 = &.{3000}, b: ?[]const u32 };
+    const Case = struct { short: u64, fits: bool = true, answered: bool = false, fork: bool = false, a: []const u32 = &.{3000}, b: ?[]const u32 };
     for ([_]usize{ 1, 0 }) |current| for ([_]Case{
         .{ .short = 0, .b = &.{ ids[0], 2000, 4000 } },
         .{ .short = 40, .b = &.{4000} },
@@ -1276,10 +1267,8 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
         .{ .short = 100, .answered = true, .a = &.{}, .b = &.{} }, // one that is over still shares 4000
         .{ .short = 100, .a = &.{}, .b = &.{} },
         .{ .short = 110, .fits = false, .a = &.{}, .b = &.{ ids[0], 2000, 4000 } },
-        // Of two prompts with one start only one is sure to come back: its own leave one by one until the rest suffices.
+        // Of two prompts that share a frozen start only one is sure to come back: its own leave one by one until the rest suffices.
         .{ .short = 108, .fork = true, .a = &.{}, .b = &.{} },
-        // A load took what it was let in on, and the new model's request is not in line yet.
-        .{ .short = 20, .loaded = true, .a = &.{}, .b = &.{} },
         .{ .short = 90, .a = &.{}, .b = null }, // its old prompts are not to be had any more, but the model is idle
     }) |c| {
         var t: TwoModels = .{};
@@ -1297,7 +1286,7 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
         t.model[1].refcount.store(@intFromBool(c.b != null), .release); // busy: only its old prompts can go
         try t.sch.pending.append(testing.allocator, try t.request(0, &TwoModels.prompt(600, 3000)));
         defer t.sch.pending.deinit(testing.allocator);
-        if (c.b != null and !c.loaded) try t.sch.pending.append(testing.allocator, try t.request(1, &TwoModels.prompt(600, 4000)));
+        if (c.b != null) try t.sch.pending.append(testing.allocator, try t.request(1, &TwoModels.prompt(600, 4000)));
         defer for (t.sch.pending.items) |s| s.deinit();
         try t.save(1, ids[0], 32, 40_000); // the other model's prompt with these ids serves this one nothing
         try t.save(1, 2000, 32, 30_000);
@@ -1307,6 +1296,7 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
             try t.save(0, 5000, 8, 5_000);
             const own = t.model[0].prefix_cache.?.entries.items;
             @memcpy(own[1].tokens[0..300], own[0].tokens[0..300]);
+            own[1].snapshot.entries[0].prefix_len = 300;
         }
         const need = admit.prefillAdmissionBill(&t.cfg[0], ids.len, 16, .dense, null, .{}).needed;
         t.leaveFree(need - c.short * MIB);
@@ -1328,16 +1318,6 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
             try testing.expect(t.model[1].state == .ready);
             _ = scheduler_mod.loop.drainSideQueues(&t.sch);
         }
-        if (c.loaded) {
-            const new = try t.sch.registry.registerStub("new", "new", 0);
-            new.state = .ready;
-            new.refcount.store(1, .release);
-            _ = cache_budget.yieldForLoad(&t.sch, 96 * MIB);
-            t.leaveFree(need - c.short * MIB);
-        }
-        if (c.loaded or !c.fits) try testing.expectError(error.PrefillHeldForMemory, runPrefill(&t.sch, slot));
-        if (c.loaded) t.leaveFree(need) // its request ran and the model went
-        else if (!c.fits) slot.held_model_sw.?.started_at = .zero; // nobody's request came
         try testing.expectError(if (c.fits) error.Cancelled else error.PrefillDoesNotFit, runPrefill(&t.sch, slot));
         if (c.b) |b| try t.expectHeld(1, b) else try testing.expect(t.model[1].state == .unloaded);
         try t.expectHeld(0, c.a);
