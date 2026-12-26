@@ -128,6 +128,11 @@ pub fn positionsOf(xfm: *const Transformer) Positions {
     return b.positions;
 }
 
+/// The rows a request's caches hold, where its next forward or draft round starts.
+fn positionOf(b: *const Bound, ctx: *const ForwardCtx) usize {
+    return if (b.positions == .kv_step) ctx.cache.step else ctx.moe_seq_offset.*;
+}
+
 /// A tensor the engine's vision encoder reads: the shared tower names, and DeepSeek-V4.1's own (`vision.`,
 /// `aligner.`, `image_*`), which the shared filter does not name.
 fn towerKey(config: *const ModelConfig, key: []const u8) bool {
@@ -1718,7 +1723,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     row.slot = slotFor(xfm, ctx);
     row.handles = .{row.slot.handle()};
     row.slot_ids = .{settle.slotId(b, ctx)};
-    const base: usize = if (b.positions == .kv_step) ctx.cache.step else ctx.moe_seq_offset.*;
+    const base = positionOf(b, ctx);
     row.angles = try mropeAngles(xfm, ctx, base, rows);
     errdefer if (row.angles.ctx != null) {
         _ = mlx.mlx_array_free(row.angles);
@@ -2008,7 +2013,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
-    const pos = [_]u32{@intCast(ctx.cache.step)};
+    const pos = [_]u32{@intCast(positionOf(b, ctx))};
     var ablated: Ablated = .{};
     defer ablated.deinit();
     // A drafter on the engine's caches (not module-owned state) verifies and commits through them.
@@ -2158,7 +2163,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
     const slot_ids = [_]u32{settle.slotId(b, ctx)};
-    const pos = [_]u32{@intCast(ctx.cache.step)};
+    const pos = [_]u32{@intCast(positionOf(b, ctx))};
     var ablated: Ablated = .{};
     defer ablated.deinit();
     // A drafter on the engine's caches commits through them at the finish: the slot outlives this call.
@@ -2258,7 +2263,7 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
         if (n > 1 or ctx.ablation != null) try roundServes(xfm, b, ctx);
         tokens[k] = .{t1};
         slot_ids[k] = .{settle.slotId(b, ctx)};
-        pos[k] = .{@intCast(ctx.cache.step)};
+        pos[k] = .{@intCast(positionOf(b, ctx))};
         ctx.native_slot = slotFor(xfm, ctx);
         handles[k] = .{ctx.native_slot.handle()};
         fs[k] = .{
@@ -2334,7 +2339,7 @@ pub fn nativeVerifyGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []co
         try roundServes(xfm, b, ctx);
         tokens[k] = .{t1};
         slot_ids[k] = .{settle.slotId(b, ctx)};
-        pos[k] = .{@intCast(ctx.cache.step)};
+        pos[k] = .{@intCast(positionOf(b, ctx))};
         ctx.native_slot = slotFor(xfm, ctx);
         ctx.native_p0 = pos[k][0];
         handles[k] = .{ctx.native_slot.handle()};
