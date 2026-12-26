@@ -7,11 +7,13 @@ const std = @import("std");
 const sdk = @import("../../sdk/root.zig");
 const Tensors = @import("../../sdk/testing/tensors.zig").Tensors;
 const NgramHash = @import("qwen4_exp.zig").NgramHash;
+const oqh = @import("../../sdk/testing/oqh.zig");
+const oqh_codes = @import("../../sdk/quant/oqh/codes.zig").codes;
 
 pub const Precision = enum { bf16, q4 };
 
 pub const vocab = 128;
-const hidden = 64;
+const base_hidden = 64;
 const layers = 4;
 const heads = 4;
 const kv_heads = 2;
@@ -44,7 +46,7 @@ pub const config_json = std.fmt.comptimePrint(
     \\ "rms_norm_eps":1e-6,"hidden_act":"silu","output_gate_type":"sigmoid","partial_rotary_factor":0.25,
     \\ "rope_parameters":{{"rope_theta":10000.0,"rope_type":"default","partial_rotary_factor":0.25}},
     \\ "max_position_embeddings":4096,"bos_token_id":1,"eos_token_id":1}}}}
-, .{ vocab, hidden, layers, heads, kv_heads, head_dim, hc, lowrank, hk, hv, dk, dv, experts, inter, shared, ple_dim, idx_heads, idx_dim });
+, .{ vocab, base_hidden, layers, heads, kv_heads, head_dim, hc, lowrank, hk, hv, dk, dv, experts, inter, shared, ple_dim, idx_heads, idx_dim });
 
 /// Dense Qwen4: the same trunk with a dense MLP, no PLE keys, `indexed_attention` layer types.
 pub const dense_config_json = std.fmt.comptimePrint(
@@ -58,13 +60,14 @@ pub const dense_config_json = std.fmt.comptimePrint(
     \\ "rms_norm_eps":1e-6,"hidden_act":"silu","output_gate_type":"sigmoid","partial_rotary_factor":0.25,
     \\ "rope_parameters":{{"rope_theta":10000.0,"rope_type":"default","partial_rotary_factor":0.25}},
     \\ "max_position_embeddings":4096,"bos_token_id":1,"eos_token_id":1}}}}
-, .{ vocab, hidden, layers, heads, kv_heads, head_dim, dense_inter, hc, lowrank, hk, hv, dk, dv, idx_heads, idx_dim });
+, .{ vocab, base_hidden, layers, heads, kv_heads, head_dim, dense_inter, hc, lowrank, hk, hv, dk, dv, idx_heads, idx_dim });
 
 const quant_block = std.fmt.comptimePrint("\"quantization\":{{\"group_size\":{d},\"bits\":4,\"mode\":\"affine\"}}", .{group});
 
 const Pack = struct {
     t: Tensors,
     q: bool,
+    hidden: u64,
 
     /// A projection `[.., out, in]`: random bf16, or 4-bit words with their scales and biases.
     fn proj(p: *Pack, comptime base: []const u8, args: anytype, lead: []const u64, out: u64, in: u64, scale: f32) !void {
@@ -84,6 +87,7 @@ const Pack = struct {
     }
 
     fn hcBlock(p: *Pack, comptime base: []const u8, args: anytype, inject: bool) !void {
+        const hidden = p.hidden;
         try p.t.fill(base ++ ".hc_norm.weight", args, &.{hc * hidden}, .BF16, 1.0);
         try p.t.rand(base ++ ".input_mix_weight_down.weight", args, &.{ lowrank, hc * hidden }, .BF16, 0.05);
         try p.t.rand(base ++ ".input_mix_weight_up.weight", args, &.{ hc * hidden, lowrank }, .BF16, 0.05);
@@ -94,6 +98,7 @@ const Pack = struct {
 /// One layer under `L` (`{d}` = `li`): GDN or QSA attention, its two hyper-connection blocks, the routed + shared
 /// MoE, and the PLE on the layer that carries it.
 fn writeLayer(p: *Pack, comptime L: []const u8, li: usize, full: bool, with_ple: bool, opts: Opts) !void {
+    const hidden = p.hidden;
     try p.hcBlock(L ++ ".attn_hyper_connection", .{li}, true);
     try p.hcBlock(L ++ ".mlp_hyper_connection", .{li}, true);
     if (!full) {
@@ -173,11 +178,15 @@ pub const Opts = struct {
     /// Every routed and shared expert's intermediate width: 128 splits across a pair of tensor ranks in whole
     /// quantization groups (`shardUneven`).
     expert_width: usize = inter,
+    /// Every trunk projection of whole 128-row blocks redrawn as an oQh pack's, or as the same matrices in bf16; the
+    /// trunk is 128 wide and the MTP head 4-bit.
+    oqh: ?enum { trellis, dense } = null,
 };
 
 fn writeMtpHead(p: *Pack, comptime M: []const u8, opts: Opts) !void {
+    const hidden = p.hidden;
     const prev_q = p.q;
-    if (opts.dense_mtp) p.q = false;
+    p.q = (p.q or opts.oqh != null) and !opts.dense_mtp;
     defer p.q = prev_q;
     try p.proj(M ++ ".fc_embedding", .{}, &.{}, hidden, hidden, 0.1);
     try p.proj(M ++ ".fc_hidden", .{}, &.{}, hidden, hidden, 0.1);
@@ -187,14 +196,45 @@ fn writeMtpHead(p: *Pack, comptime M: []const u8, opts: Opts) !void {
     try writeLayer(p, M ++ ".layers.{d}", 0, true, false, opts);
 }
 
+fn redrawOqh(t: *Tensors, trellis: bool) !void {
+    const old = t.list;
+    t.list = .empty;
+    for (old.items) |e| {
+        const rows: usize = if (e.shape.len > 1) @intCast(e.shape[e.shape.len - 2]) else 1;
+        if (std.mem.find(u8, e.name, ".model.layers.") == null or !std.mem.endsWith(u8, e.name, "_proj.weight") or rows % 128 != 0) {
+            try t.list.append(t.a, e);
+            continue;
+        }
+        const at = std.mem.findScalarLast(u8, e.name[0 .. e.name.len - ".weight".len], '.').? + 1;
+        const own = [_][]const u8{e.name[at..]};
+        if (std.mem.eql(u8, own[0], "up_proj.weight")) continue;
+        const joined = std.mem.eql(u8, own[0], "gate_proj.weight");
+        const halves: []const []const u8 = if (joined) &.{ "gate_proj.weight", "up_proj.weight" } else &own;
+        const base = if (joined) try std.mem.concat(t.a, u8, &.{ e.name[0..at], "gate_up_proj" }) else e.name[0 .. e.name.len - ".weight".len];
+        const banks: usize = if (e.shape.len == 3) experts else 0;
+        const seed: u32 = @truncate(std.hash.Wyhash.hash(0, e.name) | 1);
+        const k: usize = @intCast(e.shape[e.shape.len - 1]);
+        const kept = t.list.items.len;
+        const m = try oqh.Matrix.init(t, base, oqh_codes[seed % oqh_codes.len], banks, halves.len * rows, k, seed);
+        if (trellis) continue;
+        t.list.shrinkRetainingCapacity(kept);
+        for (halves, 0..) |half, h| {
+            var w: std.ArrayList(f32) = .empty;
+            for (0..@max(banks, 1)) |x| try w.appendSlice(t.a, (try m.dense(x))[h * rows * k ..][0 .. rows * k]);
+            try t.values("{s}{s}", .{ e.name[0..at], half }, e.shape, .BF16, w.items);
+        }
+    }
+}
+
 /// The image placeholder of a `vision` pack.
 pub const image_id = 120;
 
 pub fn filesWith(a: std.mem.Allocator, seed: u64, precision: Precision, opts: Opts) ![]const sdk.fixture.File {
-    var p: Pack = .{ .t = Tensors.init(a, seed), .q = precision == .q4 };
+    var p: Pack = .{ .t = Tensors.init(a, seed), .q = precision == .q4, .hidden = if (opts.oqh != null) 128 else base_hidden };
+    const hidden = p.hidden;
     try p.proj("language_model.model.embed_tokens", .{}, &.{}, vocab, hidden, 0.5);
     if (opts.sign_head) {
-        var head: [vocab * hidden]f32 = @splat(0);
+        var head: [vocab * base_hidden]f32 = @splat(0);
         @memset(head[5 * hidden ..][0..hidden], 0.05);
         @memset(head[6 * hidden ..][0..hidden], -0.05);
         try p.t.values("language_model.lm_head.weight", .{}, &.{ vocab, hidden }, .BF16, &head);
@@ -215,7 +255,10 @@ pub fn filesWith(a: std.mem.Allocator, seed: u64, precision: Precision, opts: Op
         const widths = std.fmt.comptimePrint("\"moe_intermediate_size\":{d},\"shared_expert_intermediate_size\":{d}", .{ inter, shared });
         cfg = try std.mem.replaceOwned(u8, a, cfg, widths, try std.fmt.allocPrint(a, "\"moe_intermediate_size\":{d},\"shared_expert_intermediate_size\":{d}", .{ opts.expert_width, opts.expert_width }));
     }
-    if (p.q) cfg = try std.mem.concat(a, u8, &.{ cfg[0 .. cfg.len - 1], ",", quant_block, "}" });
+    if (hidden != base_hidden) cfg = try std.mem.replaceOwned(u8, a, cfg, std.fmt.comptimePrint("\"hidden_size\":{d}", .{base_hidden}), try std.fmt.allocPrint(a, "\"hidden_size\":{d}", .{hidden}));
+    if (p.q or opts.oqh != null) cfg = try std.mem.concat(a, u8, &.{ cfg[0 .. cfg.len - 1], ",", quant_block, "}" });
+    if (opts.oqh) |as| try redrawOqh(&p.t, as == .trellis);
+    if (opts.oqh == .trellis) cfg = try std.mem.concat(a, u8, &.{ cfg[0 .. cfg.len - 1], ",\"omlx_oqh\":{\"version\":2,\"tensors\":{}}}" });
     const out = try a.alloc(sdk.fixture.File, if (opts.dense) 2 else 3);
     out[0] = .{ .name = "config.json", .bytes = cfg };
     out[1] = .{ .name = "model.safetensors", .bytes = try p.t.bytes() };

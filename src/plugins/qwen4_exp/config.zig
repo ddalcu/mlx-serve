@@ -74,6 +74,8 @@ pub const Config = struct {
     /// The pack names `expert_quant`: its routed experts are in a format only the outside quant plugin claiming the
     /// pack reads (`outside.zig`).
     expert_quant: bool = false,
+    /// Those are oQh experts (`sdk/quant/oqh`), which a wide prompt pass writes out.
+    oqh: bool = false,
     /// The pack names `trunk_quant`: its trunk linears are in a format only the outside quant plugin claiming the
     /// pack reads (`outside.zig`).
     trunk_quant: bool = false,
@@ -386,7 +388,8 @@ pub fn parseJson(c: *Config, outer: std.json.ObjectMap) ParseError!void {
     try readU32(cfg, "query_pre_attn_scalar", &c.query_pre_attn_scalar);
     try readU32If(cfg, "num_experts", &c.num_experts);
     try readU32If(cfg, "num_experts_per_tok", &c.num_experts_per_tok);
-    c.expert_quant = field(root, "expert_quant") != null;
+    c.oqh = field(root, "omlx_oqh") != null;
+    c.expert_quant = field(root, "expert_quant") != null or c.oqh;
     if (field(root, "trunk_quant")) |tq| {
         if (tq != .object) return error.InvalidTrunkQuant;
         c.trunk_quant = true;

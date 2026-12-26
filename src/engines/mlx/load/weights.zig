@@ -399,7 +399,8 @@ pub fn getLayerBias(weights: *const Weights, buf: *[256]u8, prefix: []const u8, 
     return getLayerWeightOpt(weights, buf, prefix, layer, suffix) orelse mlx.mlx_array_new();
 }
 
-/// Whether the weight beside `<…>.biases` has none: a dense one (no scales) or a raw ggml table (its scales the GGUF type sentinel).
+/// Whether the weight beside `<…>.biases` has none: a dense one (no scales), a raw ggml table (its scales the GGUF type
+/// sentinel) or one with a scale a row (oQh).
 fn biaslessAt(weights: *const Weights, prefix: []const u8, layer: u32, bias_suffix: []const u8) bool {
     if (!std.mem.endsWith(u8, bias_suffix, ".biases")) return false;
     const stem = bias_suffix[0 .. bias_suffix.len - "biases".len];
@@ -407,7 +408,7 @@ fn biaslessAt(weights: *const Weights, prefix: []const u8, layer: u32, bias_suff
     var sb: [128]u8 = undefined;
     const w = getLayerWeightOpt(weights, &nb, prefix, layer, std.fmt.bufPrint(&sb, "{s}weight", .{stem}) catch return false) orelse return false;
     const sc = getLayerWeightOpt(weights, &nb, prefix, layer, std.fmt.bufPrint(&sb, "{s}scales", .{stem}) catch return false) orelse return true;
-    return gguf_kernels.infoOf(w, sc) != null;
+    return mlx.mlx_array_ndim(sc) == 1 or gguf_kernels.infoOf(w, sc) != null;
 }
 
 /// Optional-typed variant for fields stored as `?mlx_array` (e.g. PLE projections).
