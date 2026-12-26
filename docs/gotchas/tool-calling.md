@@ -436,6 +436,9 @@ Defect: Qwen4-35B-A3B, given one `execute` tool whose description documents `app
 Cause: nothing held the name to the request's tools; the opener is an atomic token, so sampling was free from there on.
 Fix: `NameWindow` (a byte trie of `\n<function=NAME>` over the declared tools) opens on the atomic `<tool_call>` and
 masks one token per tick (`toolNameTick`) until `>`; every spec accept site cuts its round at the opener
-(`toolOpenerCut`, `walkTree`); at the release an MTP head re-seeds, and a drafter that cannot (a draft model, an
-image request's head) decodes plain for the rest of the turn. The MTP planner's drain skips the per-row guards, so it
-yields while a window holds (`NameWindow.holds`). A turn that never opens a call reads only host-held ids. Guard: `NameWindow` tests, `toolNameTick`, `mtpRoundBoundary`, `walkTree`, PLD cut.
+(`toolOpenerCut`, `walkTree`, DSpark's `dsparkStops`). The window's forwards keep the drafter in step: DFlash parks
+their taps, a draft model takes the last row's hidden, an image request's M-RoPE MTP head (which cannot re-seed)
+appends the rows to its history (`mtpJoinHistory`); the release drains back to spec. A text request's MTP head
+re-seeds (`mtpResumeAfterForced`). The MTP planner's drain skips the per-row guards, so it yields while a window
+holds (`NameWindow.holds`). A turn that never opens a call reads only host-held ids. Guard: `NameWindow` tests,
+`toolNameTick`, `mtpRoundBoundary`, `walkTree`, PLD cut, the `forced span` and DSpark stop/drain tests.

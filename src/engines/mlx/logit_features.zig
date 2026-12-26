@@ -67,12 +67,15 @@ pub fn toolNameTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     if (gen.logprobs_n > 0) return false;
     w.observe(gen.generated_ids.items);
     // A pipelined token is read only inside the window: there it costs the sync the masked step pays anyway.
-    if (gen.has_pending_token and w.at == null) return releaseNameWindow(slot, gen, w);
-    const node = w.after(w.at, try gen.upcomingToken()) orelse return releaseNameWindow(slot, gen, w);
-    if (!generate_mod.forcedBoundaryCanContinue(gen.completion_tokens, gen.max_tokens, 2)) return releaseNameWindow(slot, gen, w);
+    if (gen.has_pending_token and w.at == null) return releaseNameWindow(sch, slot, gen, w);
+    const node = w.after(w.at, try gen.upcomingToken()) orelse return releaseNameWindow(sch, slot, gen, w);
+    if (!generate_mod.forcedBoundaryCanContinue(gen.completion_tokens, gen.max_tokens, 2)) return releaseNameWindow(sch, slot, gen, w);
     const allowed = w.buildMask(node);
-    if (allowed == 0) return releaseNameWindow(slot, gen, w);
-    if (!gen.has_pending_logits and !try gen.seedPendingLogits(slot.allocator)) w.dirty = true;
+    if (allowed == 0) return releaseNameWindow(sch, slot, gen, w);
+    if (!gen.has_pending_logits) {
+        w.owed = true;
+        if (!try gen.seedPendingLogits(slot.allocator)) w.unseen = true;
+    }
     var masked = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(masked);
     try applyGrammarMask(slot.allocator, &masked, gen.pending_logits, w.mask, gen.xfm.s);
@@ -83,24 +86,48 @@ pub fn toolNameTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     try mlx.check(mlx.mlx_array_item_int32(&v, lazy));
     const r = try gen.commitForcedTokens(slot.allocator, &.{@intCast(v)});
     defer slot.allocator.free(r.emitted);
-    if (!r.dflash_synced) w.dirty = true;
+    w.owed = true;
+    if (!r.synced) w.unseen = true;
     log.debug("[tool-name] window token {d} of {d} allowed\n", .{ v, allowed });
     publishForced(slot, gen, r.emitted);
     if (r.stopped) finishSlot(sch, slot, gen.finish_reason);
     return true;
 }
 
-/// Leave the window after forwards a drafter did not see: an MTP head re-seeds (`commitForcedTick`'s rule); one that
-/// cannot, or a draft model, decodes regular; a model-free mode (PLD) keeps running.
-fn releaseNameWindow(slot: *Slot, gen: *Generator, w: *generate_mod.NameWindow) !bool {
-    if (!w.dirty) return false;
-    w.dirty = false;
-    if (try gen.mtpResumeAfterForced(slot.allocator)) return false;
-    if (gen.mtp != null or gen.drafter != null) {
+/// Leave the window. After forwards the drafter saw, it drafts on (`resumeSynced`); after others an MTP head
+/// re-seeds (`commitForcedTick`'s rule), one that cannot and a draft model decode regular, and a model-free mode (PLD)
+/// keeps running. True = the slot's tick is spent.
+fn releaseNameWindow(sch: *Scheduler, slot: *Slot, gen: *Generator, w: *generate_mod.NameWindow) !bool {
+    if (!w.owed) return false;
+    w.owed = false;
+    if (!w.unseen) {
+        log.debug("[tool-name] released: the drafter saw the window\n", .{});
+        return resumeSynced(sch, slot, gen);
+    }
+    w.unseen = false;
+    if (try gen.mtpResumeAfterForced(slot.allocator)) {
+        log.debug("[tool-name] released: the MTP head re-seeds\n", .{});
+        return false;
+    }
+    // A sticky-serial head was serial before the window: its reason stays.
+    if ((gen.mtp != null or gen.drafter != null) and !gen.spec_disabled_runtime) {
+        log.debug("[tool-name] released: spec decode off for the turn\n", .{});
         gen.spec_disabled_runtime = true;
         gen.spec_disable_reason = .tool_choice;
     }
     return false;
+}
+
+/// After forced forwards the drafter saw (`ForcedCommit.synced`): back to its entry state, `t1` decided and not in
+/// the cache. DFlash drains on its own. True = the drain spent the slot's tick.
+fn resumeSynced(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
+    if (gen.dflash != null or (gen.drafter == null and gen.mtp == null)) return false;
+    switch (try gen.drainPipelineForSpec(slot.allocator)) {
+        .drained => |t| publishForced(slot, gen, &.{t}),
+        .stopped => finishSlot(sch, slot, gen.finish_reason),
+        .already_clean, .stay_disabled => return false,
+    }
+    return true;
 }
 
 fn publishForced(slot: *Slot, gen: *const Generator, emitted: []const u32) void {
@@ -122,7 +149,9 @@ pub fn commitForcedTick(sch: *Scheduler, slot: *Slot, gen: *Generator, forced: [
         finishSlot(sch, slot, gen.finish_reason);
         return false;
     }
-    if (!r.dflash_synced and !try gen.mtpResumeAfterForced(slot.allocator)) {
+    if (r.synced) {
+        _ = try resumeSynced(sch, slot, gen);
+    } else if (!try gen.mtpResumeAfterForced(slot.allocator)) {
         gen.spec_disabled_runtime = true;
         gen.spec_disable_reason = reason;
     }

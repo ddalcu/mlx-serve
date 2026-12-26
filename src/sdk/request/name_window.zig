@@ -17,8 +17,10 @@ pub const NameWindow = struct {
     at: ?u32 = null,
     /// How far into the published ids the window has looked.
     cursor: usize = 0,
-    /// A window forward ran that no drafter saw: spec decode re-syncs when the window releases.
-    dirty: bool = false,
+    /// The window forwarded tokens: its release is owed.
+    owed: bool = false,
+    /// One of those forwards no drafter saw: spec decode re-syncs at the release.
+    unseen: bool = false,
 
     /// `spellings` are the bytes after the opener up to and including each name's terminator.
     pub fn init(arena: std.mem.Allocator, opener_id: u32, spellings: []const []const u8, token_bytes: *const TokenBytes) !NameWindow {
@@ -69,7 +71,7 @@ pub const NameWindow = struct {
     /// without the per-row guards (the MTP planner's drain) yields to the guarded one.
     pub fn holds(self: *NameWindow, ids: []const u32) bool {
         self.observe(ids);
-        return self.at != null or self.dirty;
+        return self.at != null or self.owed;
     }
 
     /// Mark in `mask` the tokens that keep to the trie from `n`; returns how many. Only the buckets of the
@@ -162,17 +164,17 @@ test "NameWindow.holds: every tick from the opener to the release, and none outs
     try ids.append(testing.allocator, idOf(&WORDS, "hello"));
     try testing.expect(!w.holds(ids.items));
     try ids.append(testing.allocator, OPEN);
-    // One window token per tick, as `toolNameTick` commits them; each marks a forward no drafter saw.
+    // One window token per tick, as `toolNameTick` commits them; each owes the release.
     for ([_][]const u8{ "\n<", "function", "=read" }) |t| {
         try testing.expect(w.holds(ids.items));
         try ids.append(testing.allocator, idOf(&WORDS, t));
-        w.dirty = true;
+        w.owed = true;
     }
     try ids.append(testing.allocator, idOf(&WORDS, ">"));
     // The name is closed but its release is still owed: the next tick stays guarded.
     try testing.expect(w.holds(ids.items));
     try testing.expectEqual(@as(?u32, null), w.at);
-    w.dirty = false;
+    w.owed = false;
     try ids.append(testing.allocator, idOf(&WORDS, "hello"));
     try testing.expect(!w.holds(ids.items));
 }
