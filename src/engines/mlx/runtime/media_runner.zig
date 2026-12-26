@@ -27,6 +27,7 @@ const MAX_MERGED_WEIGHT = @import("../../../host/gpu_thread/requests.zig").MAX_M
 const takeMergeable = @import("../../../host/gpu_thread/requests.zig").takeMergeable;
 const takeLive = @import("../../../host/gpu_thread/requests.zig").takeLive;
 const scheduler_mod = @import("../scheduler.zig");
+const cache_budget = @import("../cache/budget.zig");
 const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
 const takeOldestLocked = @import("../media_encode.zig").takeOldestLocked;
@@ -274,6 +275,7 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     // Small-RAM Macs bound the pool DURING the generation: the post-request clear below can't help mid-loop.
     // On larger Macs, return any parked warm SSM pool buffers before the media job allocates.
     if (pool.warmPoolReserveBytes() > 0) _ = mlx.mlx_clear_cache();
+    makeRoomForJob(sch, req.model, sch.gen_reserve_bytes);
     const pool_cap = pool.forMediaJob(status.getTotalMemBytes());
     const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
     var mem_limit: pool.Limit = .{};
@@ -307,6 +309,17 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     var active_after: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_after);
     if (active_after > active_before) scheduler_mod.reviseHotCacheBudgets(sch, false);
+}
+
+/// Old prompts leave before the job when its bill misses room. The bill counts the weights its model holds already:
+/// all that is active and nobody else's.
+fn makeRoomForJob(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, billed: u64) void {
+    const active = system.memoryNow().active;
+    const free = currentGpuMemoryCeiling(null, active) -| active;
+    if (billed <= free) return;
+    const beside = sch.registry.bytesBeside(sch.io, model) +| sch.resident_live_kv_bytes.load(.monotonic);
+    const own = @max(model.bytes_live, active -| beside);
+    if (cache_budget.yieldCaches(sch, billed -| free -| own, null) > 0) _ = mlx.mlx_clear_cache();
 }
 
 /// Consecutive sentences reuse the same Metal buffers. Flush at the end
@@ -622,6 +635,7 @@ test "a CUDA media job runs under a limit with room for the other loaded models,
     sch.queue_mu = .init;
     sch.decoding = .empty;
     sch.resident_live_kv_bytes = .init(0);
+    sch.hot_prefix_cache = null;
     const Job = struct {
         fn limitNow() usize {
             var now: usize = 0;
@@ -641,6 +655,37 @@ test "a CUDA media job runs under a limit with room for the other loaded models,
     runGenRequests(&sch, &reqs);
     try testing.expectEqual(@as(usize, 3 * gib), seen);
     try testing.expectEqual(before, Job.limitNow());
+}
+
+test "a media job takes the room of old prompts before it runs, less what its model holds already, and none in vain" {
+    const TwoModels = cache_budget.TwoModels;
+    const MIB = TwoModels.MIB;
+    for ([_]struct { short: u64, own: u64 = 0, left: []const u32 }{
+        .{ .short = 0, .left = &.{ 1000, 2000, 3000 } },
+        .{ .short = 40, .left = &.{3000} },
+        .{ .short = 97, .left = &.{ 1000, 2000, 3000 } },
+        .{ .short = 97, .own = 80, .left = &.{ 2000, 3000 } },
+        .{ .short = 40, .own = 48, .left = &.{ 1000, 2000, 3000 } },
+    }) |c| {
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        const media = try t.sch.registry.registerStub("media", "media", 0);
+        for ([_]u32{ 1000, 2000, 3000 }, [_]i64{ 30_000, 20_000, 10_000 }) |first, age| try t.save(1, first, 32, age);
+        const run = struct {
+            fn f(_: *anyopaque) void {}
+        }.f;
+        const cpu = mlx.weightLoadStream();
+        defer _ = mlx.mlx_stream_free(cpu);
+        t.sch.resident_live_kv_bytes.store(system.memoryNow().active - t.model[1].prefix_cache.?.residentBytes(), .monotonic); // what earlier tests left
+        try mlx.check(mlx.mlx_ones(&t.shared[0], &[_]c_int{@intCast(c.own * MIB)}, 1, .uint8, cpu));
+        try mlx.check(mlx.mlx_array_eval(t.shared[0]));
+        t.leaveFree((200 - c.short) * MIB);
+        var req: GenRequest = .{ .ctx = &t, .run = run, .model = media, .peak_bytes = 200 * MIB };
+        var reqs = [_]*GenRequest{&req};
+        runGenRequests(&t.sch, &reqs);
+        try t.expectHeld(1, c.left);
+    }
 }
 
 test "a media job short of memory releases the other H3 set and keeps its own, and a released set no longer counts" {

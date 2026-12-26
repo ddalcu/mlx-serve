@@ -136,6 +136,8 @@ pub const HotCacheDigest = struct {
     fingerprint: u64,
     len: u32,
     kv_bytes: u64,
+    /// When set, no entry: what this model's cache holds beyond what other models' work can count on.
+    rest_of: ?u64 = null,
 };
 
 /// One per server. Created by the engine (`mlx.start`), which spawns the GPU thread that drains these queues.

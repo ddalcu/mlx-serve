@@ -18,6 +18,8 @@ const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
 const weights_load = @import("../../../sdk/weights/load.zig");
 const cold_load = @import("cold_load.zig");
+const cache_budget = @import("../cache/budget.zig");
+const Scheduler = @import("../scheduler.zig").Scheduler;
 const defaultKvBits = @import("../admission/bills.zig").defaultKvBits;
 const wholeFileBytes = @import("../../../sdk/weights/dist_cut.zig").wholeFileBytes;
 const testing = std.testing;
@@ -299,6 +301,14 @@ pub fn availForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, ne
     }
     if (!waitForUnload(need, avail, model_registry_mod.generations().last_unload, model_registry_mod.monotonicMs())) return avail;
     return settledAvail(need, avail, io, loadAvail, pauseLoadAvail);
+}
+
+/// `availForLoad`, read again once old prompts have left where the load would be refused without.
+pub fn availAfterYield(sch: *Scheduler, need: u64) u64 {
+    const avail = availForLoad(sch.registry, sch.io, need);
+    const want = loadRequirementBytes(need);
+    if (!memInsufficientForLoad(need, avail) or (loadGpuLimit() > 0 and want > loadGpuLimit())) return avail;
+    return if (cache_budget.yieldForLoad(sch, want - avail) > 0) availForLoad(sch.registry, sch.io, need) else avail;
 }
 
 const UNLOAD_SETTLE_MS = model_registry_mod.UNLOAD_SETTLE_MS;

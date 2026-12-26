@@ -557,6 +557,38 @@ const Entry = struct {
     over_budget: bool = false,
     /// Place in line of the first waiting request that goes on from this entry (`awaitEntry`), 0 = none.
     awaited: u32 = 0,
+    /// Set while somebody looks for room (`budget.markInUse`): a `shared` one can leave but may give nothing back.
+    hold: enum { none, shared, stays } = .none,
+    /// The request that saved it, or one it shares with that has left (the slot's address), until that slot is freed: both hold the same buffers.
+    saved_by: ?usize = null,
+
+    fn stays(e: *const Entry) bool {
+        return e.checked_out_by != null or e.hold == .stays;
+    }
+
+    fn start(e: *const Entry) Start {
+        var s: Start = .{ .ids = e.tokens, .frozen = e.module != null, .checkpoints = e.ssm_checkpoints != null };
+        for (e.ssm_checkpoints orelse &.{}) |*cp| s.ids.len = @min(s.ids.len, cp.pos);
+        for ([_]?KVCacheSnapshot{ e.snapshot, if (e.mtp) |x| x.snapshot else null, if (e.dflash) |x| x.snapshot else null }) |kv| if (kv) |k| for (k.entries) |*l| {
+            s.frozen = s.frozen or l.prefix_len > 0;
+        };
+        return s;
+    }
+};
+
+/// What decides whether two prompts may hold the same buffers: MLX names none through mlx-c.
+pub const Start = struct {
+    ids: []const u32,
+    /// Reads on frozen rows (`KVCache.updateDense`; others are copied at the first write), or is an opaque plugin state.
+    frozen: bool = true,
+    checkpoints: bool = true,
+
+    /// They go on from one start, as long as the shortest a restore takes.
+    fn mayShare(a: Start, b: Start) bool {
+        if (!a.frozen and !b.frozen and !(a.checkpoints and b.checkpoints)) return false;
+        const n = @min(MIN_CANCELLED_COMMIT_TOKENS, a.ids.len, b.ids.len);
+        return std.mem.eql(u32, a.ids[0..n], b.ids[0..n]);
+    }
 };
 
 /// What a spec-snap adoption may do, decided before any mlx call.
@@ -879,6 +911,8 @@ pub const HotPrefixCache = struct {
     /// evicts itself.
     arc_cold_floor: ?u64 = 0,
     max_entries: u32,
+    /// Who saves now, for `Entry.saved_by`.
+    saver: ?usize = null,
     /// The plugin refused to go on from a cut in a prompt (`prefill.readSharedStart`).
     whole_prompts: bool = false,
     /// An entry untouched this long is evicted before the workload-fair rule applies.
@@ -3077,6 +3111,7 @@ pub const HotPrefixCache = struct {
             .cache_key = cache_key,
             .boundary = boundary_key,
             .arc_list = if (reused or arc_incoming != null) .frequent else .recent,
+            .saved_by = self.saver,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
@@ -4035,6 +4070,7 @@ pub const HotPrefixCache = struct {
             .media = media_owned,
             .cache_key = cache_key,
             .snapshot = new_snap,
+            .saved_by = self.saver,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
@@ -5207,7 +5243,7 @@ pub const HotPrefixCache = struct {
         }
     }
 
-    fn evictAt(self: *HotPrefixCache, lru_idx: usize, reason: []const u8) void {
+    pub fn evictAt(self: *HotPrefixCache, lru_idx: usize, reason: []const u8) void {
         self.evictAtWithCancellation(lru_idx, reason, null);
     }
 
@@ -5216,6 +5252,7 @@ pub const HotPrefixCache = struct {
         const e = &self.entries.items[lru_idx];
         if (self.native_quiet_ms > 0 and e.disk_dirty and e.module == null and e.checked_out_by == null and !self.supersededNative(e))
             self.spillDeclinedToDisk(&e.snapshot, e.tokens, e.has_tools, e.media, e.ssm_checkpoints, if (e.media.len == 0) specCommits(&e.dflash, &e.mtp) else .{});
+        for (self.entries.items) |*o| o.saved_by = o.saved_by orelse if (o.start().mayShare(e.start())) e.saved_by else null; // that request still holds what they share
         var evicted = self.entries.swapRemove(lru_idx);
         const tokens_len = evicted.tokens.len;
         const kv_mb = @as(f64, @floatFromInt(evicted.kv_bytes)) / (1024.0 * 1024.0);
@@ -5319,6 +5356,60 @@ pub const HotPrefixCache = struct {
             return d.modulePartStagingBytes(m.disk_id orelse return 0);
         };
         return 0;
+    }
+
+    /// What surely comes back when all entries that can leave do: of those that may share buffers only the largest counts,
+    /// and none marked. `all`: as if no request had taken one over.
+    pub fn leavingBytes(self: *const HotPrefixCache, all: bool) u64 {
+        var bytes: u64 = 0;
+        next: for (self.entries.items, 0..) |*e, i| {
+            if (e.hold != .none or (!all and e.stays())) continue;
+            const own = e.start();
+            for (self.entries.items, 0..) |*o, j| {
+                const larger = o.kv_bytes > e.kv_bytes or (o.kv_bytes == e.kv_bytes and j < i);
+                if (larger and own.mayShare(o.start())) continue :next;
+            }
+            bytes +|= e.kv_bytes;
+        }
+        return bytes;
+    }
+
+    /// The entry that leaves next for any model's work and when it was last used; an awaited one after all others.
+    pub fn leavesNext(self: *const HotPrefixCache) ?struct { idx: usize, used: i64 } {
+        const idx = self.lruIndexWithFilter(null, null, false, false, null) orelse self.lastAwaited(null) orelse return null;
+        const e = &self.entries.items[idx];
+        return .{ .idx = idx, .used = if (e.awaited > 0) std.math.maxInt(i64) - @as(i64, e.awaited) else e.touched_ms };
+    }
+
+    /// Only `evictForAdmission`, for this model's own prompt, gives up an SSD write that is owed: the state would be lost.
+    pub fn markOwed(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| if (self.entryExportOwed(e)) self.markStays(e.id);
+        for ([_]?PendingDiskFlush{ self.finishing_disk, self.pending_disk }) |parked| if (parked) |p| self.markShared(.{ .ids = p.tokens });
+    }
+
+    /// Marks what something else that goes on from `o` may hold too.
+    pub fn markShared(self: *HotPrefixCache, o: Start) void {
+        for (self.entries.items) |*e| if (e.hold == .none and o.mayShare(e.start())) {
+            e.hold = .shared;
+        };
+    }
+
+    pub fn markStays(self: *HotPrefixCache, entry_id: u64) void {
+        for (self.entries.items) |*e| if (e.id == entry_id) {
+            self.markShared(e.start());
+            e.hold = .stays;
+        };
+    }
+
+    /// Marks what a waiting request would restore, when it shares what the guard goes by (`prefixFingerprint`).
+    pub fn markWaiting(self: *HotPrefixCache, l: Lookup) void {
+        for (self.waitingMatches(l)) |match| if (match) |m| if (m.shared >= DIGEST_PREFIX_TOKENS) {
+            self.markStays(self.entries.items[m.idx].id);
+        };
+    }
+
+    pub fn clearHolds(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| e.hold = .none;
     }
 
     /// Bytes an eviction pass can prove it will get back: the residency minus the largest
@@ -5502,7 +5593,7 @@ pub const HotPrefixCache = struct {
     fn lastAwaited(self: *const HotPrefixCache, protect: ?u64) ?usize {
         var best: ?usize = null;
         for (self.entries.items, 0..) |*e, i| {
-            if (e.awaited == 0 or e.checked_out_by != null or e.last_used == protect) continue;
+            if (e.awaited == 0 or e.stays() or e.last_used == protect) continue;
             if (best == null or e.awaited > self.entries.items[best.?].awaited) best = i;
         }
         return best;
@@ -5525,7 +5616,7 @@ pub const HotPrefixCache = struct {
         var best: ?usize = null;
         for (self.entries.items, 0..) |*e, j| {
             const m = e.module orelse continue;
-            if (m.tail_from == 0 or e.checked_out_by != null or e.awaited > 0 or e.last_used == protect) continue;
+            if (m.tail_from == 0 or e.stays() or e.awaited > 0 or e.last_used == protect) continue;
             if (self.ownBoundary(m.binding, e.tokens, e.media, e.has_tools, e.quant_config, m.tail_from) != boundary.last_used) continue;
             if (best == null or e.last_used < self.entries.items[best.?].last_used) best = j;
         }
@@ -5539,7 +5630,7 @@ pub const HotPrefixCache = struct {
         if (self.stale_after_ms > 0) {
             const now = crt.monotonicMs();
             for (self.entries.items, 0..) |*e, i| {
-                if (e.checked_out_by != null or e.awaited > 0) continue;
+                if (e.stays() or e.awaited > 0) continue;
                 if (skip_exporting and self.entryExportOwed(e)) continue;
                 if (protect) |p| if (e.last_used == p) continue;
                 if (now - e.touched_ms > self.stale_after_ms and e.last_used < best_used) {
@@ -5552,7 +5643,7 @@ pub const HotPrefixCache = struct {
         // A rung goes before any conversation's tip, so every live conversation keeps its newest
         // checkpoint while rungs remain.
         for (self.entries.items, 0..) |*e, i| {
-            if (e.checked_out_by != null or e.awaited > 0) continue;
+            if (e.stays() or e.awaited > 0) continue;
             if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| if (e.last_used == p) continue;
             if (e.last_used >= best_used or !self.isModuleRung(i)) continue;
@@ -5568,14 +5659,14 @@ pub const HotPrefixCache = struct {
         for (self.entries.items, 0..) |*e, i| {
             if (use_arc) listed[@backingInt(e.arc_list)] +|= self.arcCost(e.kv_bytes);
             // Held by a live slot that owns its buffers: evicting it frees nothing.
-            if (e.checked_out_by != null or e.awaited > 0) continue;
+            if (e.stays() or e.awaited > 0) continue;
             if (skip_exporting and self.entryExportOwed(e)) continue;
             if (protect) |p| {
                 if (e.last_used == p) continue;
             }
             var count: usize = if (incoming_key != null and incoming_key.? == e.cache_key) 1 else 0;
             for (self.entries.items) |*o| {
-                if (o.checked_out_by != null or o.awaited > 0 or o.cache_key != e.cache_key) continue;
+                if (o.stays() or o.awaited > 0 or o.cache_key != e.cache_key) continue;
                 if (skip_exporting and self.entryExportOwed(o)) continue;
                 if (protect) |p| {
                     if (o.last_used == p) continue;
@@ -14032,6 +14123,9 @@ test "HotPrefixCache module: an entry that outruns the prompt or leaves it is re
     try testing.expectEqual(@as(usize, 0), cache.restoreModuleCut(binding, cut.entry_id, 7, cut.cut));
     try testing.expectEqual(@as(usize, 2), cache.entries.items.len);
     try testing.expectEqual(@as(usize, 1200), cache.findWholeModuleMatch(binding, &far, false, &.{}, null, dense).?.n);
+    // So a waiting request holds both.
+    cache.markWaiting(.{ .ids = &far, .binding = binding });
+    for (cache.entries.items) |*e| try testing.expect(e.hold == .stays);
 }
 
 test "HotPrefixCache module: a keyed request is never restored through a cut, a plain one with the same shape still is" {
@@ -16593,6 +16687,42 @@ test "module eviction under byte budget and count cap prefers non-exporting entr
     try ModuleDiskTest.finish(&hc, cpu);
     try testing.expect(hc.disk.?.entryWholeOnDisk(id_b));
     try testing.expect(hc.disk.?.entryWholeOnDisk(id_c));
+}
+
+test "another model's work leaves what the SSD still owes, and neither its plan nor the guard counts it; the model's own prompt takes it" {
+    const budget = @import("budget.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var ids = [_][513]u32{ ModuleDiskTest.ids(700), ModuleDiskTest.ids(1700) };
+    @memcpy(ids[1][0..300], ids[0][0..300]);
+    var snaps = [_]ModuleFake.Snap{ ModuleDiskTest.snap(&fake, ids[0][0..512]), ModuleDiskTest.snap(&fake, ids[1][0..512]) };
+    var t: budget.TwoModels = .{};
+    try t.init(0);
+    defer t.deinit();
+    const hc = t.model[0].prefix_cache.?;
+    hc.deinit();
+    hc.* = try ModuleDiskTest.init(&tmp, 4);
+    for (&snaps) |*snap| _ = try snap.put(hc, binding, &.{});
+    try testing.expectEqual(hc.residentBytes() / 2, hc.leavingBytes(false)); // of two opaque states with one start one counts
+    hc.evictAt(1, "test: park exporting entry");
+    for ([_]bool{ false, true }) |owed| { // one that is written may share its start with the parked one
+        hc.entries.items[0].disk_dirty = owed;
+        budget.publishHotCacheResidency(&t.sch);
+        try testing.expectEqual(0, t.model[0].cache_leaves.load(.monotonic));
+    }
+    for ([_]u64{ hc.residentBytes(), 0 }, &t.cfg) |bytes, *cfg| try testing.expectEqual(bytes, budget.hotCacheRoomFor(&t.sch, cfg, &.{1}).reclaimable);
+    for ([_]usize{ 1, 0 }, [_]usize{ 1, 0 }) |m, left| {
+        const asks = try t.request(m, &.{1});
+        defer asks.deinit();
+        try testing.expectEqual(0, budget.yieldCaches(&t.sch, 1, asks));
+        while (m == 0 and hc.evictForAdmission(null)) {}
+        try testing.expectEqual(left, hc.entries.items.len);
+        try testing.expectEqual(left, @intFromBool(hc.finishing_disk != null));
+    }
 }
 
 test "budget shrink and byte-budget commit keep parked exports when persisted entries cover the room" {
