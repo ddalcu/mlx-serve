@@ -1,8 +1,7 @@
 //! The quant area's kernel contract: Prism's block Hadamard rotation (both sides, every shipped block), its fused
-//! add + RMS norm + rotation, the row-scaled e4m3 GEMV and oQh's trellis codes (GEMV and written out) and way out of
-//! its rotated basis. Listed in
-//! `kernel_contract/registry.zig`. e4m3's NaN codes (0x7f, 0xff) decode as +-480 in the GEMV; packs never store them,
-//! so they are not drawn. Served widths are the engine's (rows, K); the GEMV's N (MiMo's QKV rows, a runtime argument)
+//! add + RMS norm + rotation, the row-scaled e4m3 GEMV, oQh's trellis codes (GEMV and written out) and the way out of
+//! their rotated basis. Listed in `kernel_contract/registry.zig`. e4m3's NaN codes (0x7f, 0xff) decode as +-480 in the
+//! GEMV; packs never store them, so they are not drawn. Served widths are the engine's (rows, K); the GEMV's N (MiMo's QKV rows, a runtime argument)
 //! runs at 512, its tail covered by the N edges, so the float64 reference fits a Debug build. Known issues: rot_bf16_m1 (gate 5: the bf16 rotation-only norm
 //! rotation at hidden 4096 compiles for 96 threads on M1/M2, launched at 128).
 

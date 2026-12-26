@@ -45,8 +45,10 @@ test "quant oqh: the seven codes decode FITQ's vectors, and a pack's words lie i
 
 /// Largest error of `got` against `want`, over `want`'s RMS.
 fn miss(got: abi.Array, want: []const f64) !f64 {
-    const y: mlx.mlx_array = .{ .ctx = got.ctx };
+    defer _ = mlx.mlx_array_free(.{ .ctx = got.ctx });
+    var y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_astype(&y, .{ .ctx = got.ctx }, .float32, mlx.gpuStream()));
     try mlx.check(mlx.mlx_array_eval(y));
     try testing.expectEqual(want.len, mlx.mlx_array_size(y));
     var worst: f64 = 0;
@@ -61,6 +63,8 @@ fn miss(got: abi.Array, want: []const f64) !f64 {
 /// f32 sums straight from the codes; f16 matrices and rows past `direct_rows`.
 const direct_miss = 5e-6;
 const wide_miss = 5e-3;
+/// A bf16 output's last rounding, of values up to four times their RMS.
+const bf16_miss = 2e-2;
 
 fn randomRows(a: std.mem.Allocator, len: usize, seed: u64) !struct { []f64, []f32 } {
     var prng = std.Random.DefaultPrng.init(seed);
@@ -139,7 +143,6 @@ test "quant oqh: routed experts sum as their float64 matrices, straight from the
     const e = 3;
     const d = 512;
     const inter = 128;
-    const top = 2;
     var t = Tensors.init(a, 0);
     const gu = try ref.Matrix.init(&t, "b.gate_up_proj", all_codes[1], e, 2 * inter, d, 11);
     const down = try ref.Matrix.init(&t, "b.down_proj", all_codes[4], e, d, inter, 12);
@@ -151,11 +154,12 @@ test "quant oqh: routed experts sum as their float64 matrices, straight from the
     var bank: [3]abi.Weight = @splat(.{});
     defer for (&bank) |*w| table.release(w);
     for (&bank, [_][]const u8{ "b.gate_proj", "b.up_proj", "b.down_proj" }) |*w, name| try testing.expect(table.load_bank(&ctx, .of(name), 0, w).isOk());
-    for ([_]usize{ 1, 5, 40 }) |rows| {
+    // Flash-Next serves 10 experts a token in bf16.
+    for ([_]usize{ 1, 5, 40, 4, 5 }, [_]usize{ 2, 2, 2, 10, 10 }, [_]mlx.mlx_dtype{ .float32, .float32, .float32, .bfloat16, .bfloat16 }) |rows, top, dt| {
         const x, const xf = try randomRows(a, rows * d, rows);
         for (x, xf) |*v, *f| {
-            f.* *= 8;
-            v.* *= 8;
+            f.* = @bitCast(@as(u32, @bitCast(f.* * 8)) & 0xffff0000); // exact in bf16
+            v.* = f.*;
         }
         const inds = try a.alloc(u32, rows * top);
         const scores = try a.alloc(f32, rows * top);
@@ -172,17 +176,22 @@ test "quant oqh: routed experts sum as their float64 matrices, straight from the
             for (want[p / top * d ..][0..d], y) |*o, v| o.* += s.* * v;
         }
         const row_n: c_int = @intCast(rows);
-        const xa = mlx.mlx_array_new_data(xf.ptr, &[_]c_int{ 1, row_n, d }, 3, .float32);
+        const top_n: c_int = @intCast(top);
+        const x32 = mlx.mlx_array_new_data(xf.ptr, &[_]c_int{ 1, row_n, d }, 3, .float32);
+        defer _ = mlx.mlx_array_free(x32);
+        var xa = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(xa);
-        const ia = mlx.mlx_array_new_data(inds.ptr, &[_]c_int{ 1, row_n, top }, 3, .uint32);
+        try mlx.check(mlx.mlx_astype(&xa, x32, dt, mlx.gpuStream()));
+        const ia = mlx.mlx_array_new_data(inds.ptr, &[_]c_int{ 1, row_n, top_n }, 3, .uint32);
         defer _ = mlx.mlx_array_free(ia);
-        const sa = mlx.mlx_array_new_data(scores.ptr, &[_]c_int{ 1, row_n, top }, 3, .float32);
+        const sa = mlx.mlx_array_new_data(scores.ptr, &[_]c_int{ 1, row_n, top_n }, 3, .float32);
         defer _ = mlx.mlx_array_free(sa);
         var got: abi.Array = .{};
         try testing.expect(table.swiglu.?(&bank[0], &bank[1], &bank[2], .{ .ctx = xa.ctx }, .{ .ctx = ia.ctx }, .{ .ctx = sa.ctx }, &.{}, ctx.stream, &got).isOk());
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(.{ .ctx = got.ctx }));
         const off = try miss(got, want);
-        errdefer std.debug.print("{d} rows: {e}\n", .{ rows, off });
-        try testing.expect(off < if (rows * top <= format.direct_rows * e) @as(f64, direct_miss) else wide_miss);
+        errdefer std.debug.print("{d} rows of {d}: {e}\n", .{ rows, top, off });
+        try testing.expect(off < if (dt == .bfloat16) @as(f64, bf16_miss) else if (rows * top <= format.direct_rows * e) @as(f64, direct_miss) else wide_miss);
     }
 }
 
@@ -195,6 +204,7 @@ test "quant oqh pack: a tensor that is not its matrix's or the config's shape is
         .{ .name = "m.gate_proj", .shapes = .{ &.{ 3, 256, 32 }, &.{ 3, 256 }, &.{ 3, 1, 16 }, &.{ 3, 2, 4 } }, .want = "tq_isign" },
         .{ .name = "m.down_proj", .shapes = .{ &.{ 3, 512, 16 }, &.{ 3, 512 }, &.{ 3, 1, 8 }, &.{ 3, 4, 4 } }, .want = "tq_isign" },
         .{ .name = "m.down_proj", .shapes = .{ &.{ 3, 512, 16 }, &.{ 3, 512 }, &.{ 3, 2, 2 }, &.{ 3, 4, 4 } }, .want = "tq_isign" },
+        .{ .name = "w.down_proj", .shapes = .{ &.{ 3, 512, 128 }, &.{ 3, 512 }, &.{ 3, 1, 32 }, &.{ 3, 4, 4 } }, .want = "tq_isign" },
         .{ .name = "l.o_proj", .shapes = .{ &.{ 256, 33 }, &.{256}, &.{ 1, 16 }, &.{ 2, 4 } }, .want = "tq_words" },
         .{ .name = "l.o_proj", .shapes = .{ &.{ 256, 24 }, &.{256}, &.{ 1, 12 }, &.{ 2, 4 } }, .want = "tq_isign" },
         .{ .name = "l.o_proj", .shapes = .{ &.{ 256, 512 }, &.{256}, &.{ 1, 256 }, &.{ 2, 4 } }, .want = "tq_isign" },
@@ -215,10 +225,10 @@ test "quant oqh pack: a tensor that is not its matrix's or the config's shape is
         var r = resident.Resident.adopt(weights);
         defer r.deinit();
         const src = r.source();
-        const ctx: abi.LoadCtx = .{ .block_json = .{}, .config_json = .of(bank_config), .source = &src, .stream = .{ .ctx = s.ctx } };
+        const ctx: abi.LoadCtx = .{ .block_json = .{}, .config_json = .of(if (c.name[0] == 'w') "{\"num_experts\":3,\"hidden_size\":512,\"moe_intermediate_size\":1024}" else bank_config), .source = &src, .stream = .{ .ctx = s.ctx } };
         var w: abi.Weight = .{};
         defer table.release(&w);
-        const v = (if (c.name[0] == 'm') table.load_bank else table.load_tensor)(&ctx, .of(c.name), 0, &w);
+        const v = (if (c.name[0] != 'l') table.load_bank else table.load_tensor)(&ctx, .of(c.name), 0, &w);
         if (std.mem.indexOf(u8, v.why.slice(), c.want) != null) continue;
         wrong += 1;
         std.debug.print("case {d} {s}: {s} (want {s})\n", .{ i, c.name, if (v.isOk()) "loaded" else v.why.slice(), c.want });

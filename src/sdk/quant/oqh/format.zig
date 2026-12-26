@@ -60,7 +60,8 @@ fn load(ctx: *const abi.LoadCtx, name: []const u8, bank: bool, out: *abi.Weight)
     const n = if (!bank) wsh[0] else if (joined) 2 *| c.moe_intermediate_size else c.hidden_size;
     const r = ish[ish.len - 1] *| 32;
     const k = if (!bank) ish[0] *| r else if (joined) c.hidden_size else c.moe_intermediate_size;
-    if (r <= 0 or r > 4096 or !std.math.isPowerOfTwo(r) or k <= 0 or k > 1 << 20 or @rem(k, r) != 0 or (bank and r < 128)) return misfit(base, leaves[2]);
+    // A bank's down turns in `oqh_swiglu.metal`, whose contract ends at 512.
+    if (r <= 0 or r > @as(c_int, if (bank and !joined) 512 else 4096) or !std.math.isPowerOfTwo(r) or k <= 0 or k > 1 << 20 or @rem(k, r) != 0 or (bank and r < 128)) return misfit(base, leaves[2]);
     const code = for (codes, 0..) |x, i| {
         if (wsh[wsh.len - 1] *| 256 == k * @as(c_int, @intCast(x.words))) break i;
     } else return misfit(base, leaves[0]);
