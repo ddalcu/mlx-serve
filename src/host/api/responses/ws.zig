@@ -111,10 +111,7 @@ const WsLocalCache = struct {
     }
 };
 
-/// Returns the call_id of the first `function_call_output` input item that
-/// has no matching `function_call` in the prev response's history (or in
-/// the same input list, for parallel tool-call replies). Returns null if
-/// every output has a matching call.
+/// Validate results in replay order, consuming each pending call at most once.
 fn orphanFunctionCallOutputId(
     input_val: std.json.Value,
     prev_id: ?[]const u8,
@@ -122,35 +119,43 @@ fn orphanFunctionCallOutputId(
     global: *responses_mod.ResponseStore,
 ) ?[]const u8 {
     if (input_val != .array) return null;
-    // Collect all known call_ids from (a) prev history and (b) current input's
-    // function_call items.
-    var known: std.StringHashMapUnmanaged(void) = .{};
+    // Stored calls use the model-facing name for both patch formats.
+    const Kind = enum { function, custom, stored_patch };
+    var known: std.StringHashMapUnmanaged(Kind) = .{};
     defer known.deinit(std.heap.page_allocator);
-    if (prev_id) |pid| blk: {
-        const sr = local.get(pid) orelse global.get(pid) orelse break :blk;
+    // Keys in known borrow call IDs until validation finishes.
+    const cached = if (prev_id) |pid| local.get(pid) else null;
+    const retained = if (cached == null and prev_id != null) global.get(prev_id.?) else null;
+    defer if (retained) |sr| sr.release();
+    if (cached orelse retained) |sr| {
         for (sr.history) |m| {
             if (m.tool_calls) |tcs| for (tcs) |tc| {
-                _ = known.put(std.heap.page_allocator, tc.id, {}) catch {};
+                const kind: Kind = if (std.mem.eql(u8, tc.name, "apply_patch")) .stored_patch else .function;
+                known.put(std.heap.page_allocator, tc.id, kind) catch {};
             };
+            if (m.tool_call_id) |id| _ = known.remove(id);
         }
     }
     for (input_val.array.items) |item| {
         if (item != .object) continue;
-        const t_v = item.object.get("type") orelse continue;
-        if (t_v != .string or !std.mem.eql(u8, t_v.string, "function_call")) continue;
-        const cid_v = item.object.get("call_id") orelse continue;
-        if (cid_v == .string) {
-            _ = known.put(std.heap.page_allocator, cid_v.string, {}) catch {};
+        const obj = item.object;
+        const t = obj.get("type") orelse continue;
+        if (t != .string) continue;
+        const id = if (obj.get("call_id")) |v| (if (v == .string) v.string else "") else "";
+        if (responses_mod.isToolOutput(t.string)) {
+            const pending = known.fetchRemove(id) orelse return id;
+            const expected: Kind = if (std.mem.eql(u8, t.string, "custom_tool_call_output")) .custom else .function;
+            if (pending.value != .stored_patch and pending.value != expected) return id;
+        } else if (id.len != 0) {
+            if (std.mem.eql(u8, t.string, "function_call")) {
+                known.put(std.heap.page_allocator, id, .function) catch {};
+            } else if (std.mem.eql(u8, t.string, "custom_tool_call")) {
+                const name = obj.get("name") orelse continue;
+                const input = obj.get("input") orelse continue;
+                if (name == .string and std.mem.eql(u8, name.string, "apply_patch") and input == .string)
+                    known.put(std.heap.page_allocator, id, .custom) catch {};
+            }
         }
-    }
-    // Now check each function_call_output.
-    for (input_val.array.items) |item| {
-        if (item != .object) continue;
-        const t_v = item.object.get("type") orelse continue;
-        if (t_v != .string or !std.mem.eql(u8, t_v.string, "function_call_output")) continue;
-        const cid_v = item.object.get("call_id") orelse return "";
-        if (cid_v != .string) return "";
-        if (!known.contains(cid_v.string)) return cid_v.string;
     }
     return null;
 }
@@ -481,3 +486,42 @@ fn buildResponsesBodyFromWsRequest(allocator: std.mem.Allocator, root: std.json.
 // metadata, etc.). These helpers re-render those values from the parsed
 
 // request JSON in the exact shape the schema demands. Caller owns the result.
+
+test "custom apply_patch validation releases stored history and borrows local history" {
+    const a = std.testing.allocator;
+    var store = responses_mod.ResponseStore.init(std.testing.io, a, 2);
+    defer store.deinit();
+    var local = WsLocalCache{ .gpa = a };
+    defer local.deinit();
+    const input = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":"custom_tool_call","name":"apply_patch","call_id":"c","input":"patch"},
+        \\ {"type":"custom_tool_call_output","call_id":"c","output":"ok"}]
+    , .{});
+    defer input.deinit();
+    const sr = try responses_mod.makeTestStored(a, "prev");
+    try store.put(sr);
+    try std.testing.expect(orphanFunctionCallOutputId(input.value, "prev", &local, &store) == null);
+    try std.testing.expectEqual(1, sr.refs.load(.monotonic));
+    try local.put(store.take("prev").?);
+    try std.testing.expect(orphanFunctionCallOutputId(input.value, "prev", &local, &store) == null);
+    try std.testing.expectEqual(1, sr.refs.load(.monotonic));
+}
+
+test "custom apply_patch rejects early, mismatched and repeated WebSocket results" {
+    const a = std.testing.allocator;
+    var store = responses_mod.ResponseStore.init(std.testing.io, a, 2);
+    defer store.deinit();
+    var local = WsLocalCache{ .gpa = a };
+    defer local.deinit();
+    const call = "{\"type\":\"custom_tool_call\",\"name\":\"apply_patch\",\"call_id\":\"c\",\"input\":\"patch\"}";
+    const result = "{\"type\":\"custom_tool_call_output\",\"call_id\":\"c\",\"output\":\"ok\"}";
+    for ([_][]const u8{
+        "[" ++ result ++ "," ++ call ++ "]",
+        "[" ++ call ++ "," ++ result ++ "," ++ result ++ "]",
+        "[{\"type\":\"function_call\",\"name\":\"read\",\"call_id\":\"c\"}," ++ result ++ "]",
+    }) |body| {
+        const input = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer input.deinit();
+        try std.testing.expect(orphanFunctionCallOutputId(input.value, "prev", &local, &store) != null);
+    }
+}

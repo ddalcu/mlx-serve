@@ -103,7 +103,7 @@ const emitResponsesReasoningStart = @import("envelope.zig").emitResponsesReasoni
 const emitResponsesReasoningDelta = @import("envelope.zig").emitResponsesReasoningDelta;
 const emitResponsesReasoningEnd = @import("envelope.zig").emitResponsesReasoningEnd;
 const emitResponsesReasoningEvents = @import("envelope.zig").emitResponsesReasoningEvents;
-const emitResponsesFunctionCallEvents = @import("envelope.zig").emitResponsesFunctionCallEvents;
+const emitResponsesCallEvents = @import("envelope.zig").emitResponsesCallEvents;
 const emitResponsesMessageStart = @import("envelope.zig").emitResponsesMessageStart;
 const emitResponsesMessageDelta = @import("envelope.zig").emitResponsesMessageDelta;
 const emitResponsesMessageEnd = @import("envelope.zig").emitResponsesMessageEnd;
@@ -191,6 +191,25 @@ fn shouldInjectResponsesJsonInstruction(wants_json: bool, tools_active: bool, to
     // Required/forced tool calls must keep the prompt focused on tool syntax.
     // Structured-output instructions apply after the tool result is supplied.
     return tool_choice_instruction == null;
+}
+
+// Keep the model's JSON arguments in history, but send raw patch text to Codex.
+fn customPatchInput(allocator: std.mem.Allocator, arguments: []const u8) !?[]u8 {
+    const input = try parsePatchInput(allocator, arguments);
+    if (input == null) log.warn("[responses] dropping custom apply_patch: expected a non-empty string in 'input'\n", .{});
+    return input;
+}
+
+fn parsePatchInput(allocator: std.mem.Allocator, arguments: []const u8) !?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const input = parsed.value.object.get("input") orelse return null;
+    if (input != .string or input.string.len == 0) return null;
+    return try allocator.dupe(u8, input.string);
 }
 
 fn isJsonObjectString(allocator: std.mem.Allocator, text: []const u8) bool {
@@ -418,7 +437,6 @@ fn handleResponsesInner(
         p.value
     else
         text_format.schema_value;
-    const has_current_tool_output = responses_mod.inputContainsFunctionCallOutput(input_val);
 
     // ── sampling params ──
     // Track whether the user explicitly supplied max_output_tokens so we can
@@ -531,16 +549,6 @@ fn handleResponsesInner(
     const tools_json = request_tools.json;
     const has_tools = request_tools.has_tools;
 
-    // Once tool outputs are supplied for a structured-output request, this turn
-    // must produce the final JSON answer. Keeping tools available lets local
-    // models reinterpret schema fields as fake tool calls and loop forever.
-    const final_answer_mode = wants_json and has_current_tool_output;
-    const active_has_tools = has_tools and !final_answer_mode;
-    const active_tools_json: ?[]const u8 = if (active_has_tools) tools_json else null;
-    const active_tool_choice_instruction: ?[]const u8 = if (active_has_tools) tool_choice.instruction else null;
-    if (final_answer_mode and has_tools) {
-        log.info("[responses] final-answer mode - tools disabled after function_call_output\n", .{});
-    }
     // ── model name ──
     const model_name = echoModelName(root, config.model_type);
 
@@ -575,6 +583,17 @@ fn handleResponsesInner(
     if (pi.messages.items.len == 0) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "No valid messages found in 'input'", 400);
         return;
+    }
+
+    // Once tool outputs are supplied for a structured-output request, this turn
+    // must produce the final JSON answer. Keeping tools available lets local
+    // models reinterpret schema fields as fake tool calls and loop forever.
+    const final_answer_mode = wants_json and pi.has_current_tool_output;
+    const active_has_tools = has_tools and !final_answer_mode;
+    const active_tools_json: ?[]const u8 = if (active_has_tools) tools_json else null;
+    const active_tool_choice_instruction: ?[]const u8 = if (active_has_tools) tool_choice.instruction else null;
+    if (final_answer_mode and has_tools) {
+        log.info("[responses] final-answer mode - tools disabled after tool output\n", .{});
     }
 
     // ── inject json_schema instruction into system msg (prompt-side belt) ──
@@ -1172,14 +1191,8 @@ fn handleResponsesInner(
         emitted_tool_calls.deinit(allocator);
     }
 
-    const has_any_tool_call = blk_tc: {
-        if (tool_calls) |tcs| for (tcs) |tc| {
-            if (!isJsonObjectString(allocator, tc.arguments)) continue;
-            break :blk_tc true;
-        };
-        break :blk_tc false;
-    };
-    const emit_msg_first = is_stream and !has_any_tool_call and streamed_message_started and streamed_reasoning_started and streamed_message_index < streamed_reasoning_index;
+    // With tools active the gate holds content until calls have been parsed.
+    const emit_msg_first = is_stream and !active_has_tools and streamed_message_started and streamed_reasoning_started and streamed_message_index < streamed_reasoning_index;
     if (emit_msg_first) {
         if (emitted > 0) try out_buf.append(allocator, ',');
         try responses_mod.appendOutputTextMessage(allocator, &out_buf, streamed_message_id.?, visible_text);
@@ -1212,7 +1225,8 @@ fn handleResponsesInner(
 
     if (tool_calls) |tcs| if (tcs.len > 0) {
         for (tcs) |tc| {
-            if (!isJsonObjectString(allocator, tc.arguments)) {
+            const custom = namespace_aliases.custom_patch and std.mem.eql(u8, tc.name, "apply_patch");
+            if (!custom and !isJsonObjectString(allocator, tc.arguments)) {
                 log.warn("[responses] dropping tool call with non-object arguments: {s}\n", .{tc.name});
                 continue;
             }
@@ -1221,7 +1235,10 @@ fn handleResponsesInner(
             const split = responses_mod.splitNamespaceToolName(&namespace_aliases, tc.name);
             const emit_name = if (split) |s| s.name else tc.name;
             const emit_ns: ?[]const u8 = if (split) |s| s.namespace else null;
-            const fc_id = try responses_mod.makeId(stream.io, allocator, "fc");
+            const kind: responses_mod.CallKind = if (custom) .custom_tool_call else .function_call;
+            const payload = if (custom) (try customPatchInput(allocator, tc.arguments)) orelse continue else tc.arguments;
+            defer if (custom) allocator.free(payload);
+            const fc_id = try responses_mod.makeId(stream.io, allocator, if (custom) "ctc" else "fc");
             defer allocator.free(fc_id);
             const call_id = try responses_mod.makeId(stream.io, allocator, "call");
             defer allocator.free(call_id);
@@ -1231,10 +1248,10 @@ fn handleResponsesInner(
                 return err;
             };
             if (emitted > 0) try out_buf.append(allocator, ',');
-            try responses_mod.appendFunctionCallItem(allocator, &out_buf, fc_id, call_id, emit_name, tc.arguments, emit_ns);
+            try responses_mod.appendCallItem(kind, allocator, &out_buf, fc_id, call_id, emit_name, payload, emit_ns);
             emitted += 1;
             if (is_stream) {
-                try emitResponsesFunctionCallEvents(allocator, stream, seq_num, output_index, fc_id, call_id, emit_name, tc.arguments, emit_ns);
+                try emitResponsesCallEvents(kind, allocator, stream, seq_num, output_index, fc_id, call_id, emit_name, payload, emit_ns);
             }
             output_index += 1;
         }
@@ -1331,7 +1348,6 @@ fn handleResponsesInner(
 /// The `response.completed` SSE payload. A non-empty `timings` object (the
 /// one the envelope nests under `response`) is repeated at the top level,
 /// where rate-metering proxies read it; with none, the key is left out.
-
 fn completedEventPayload(allocator: std.mem.Allocator, envelope: []const u8, timings: []const u8) ![]u8 {
     if (timings.len == 0) return std.fmt.allocPrint(allocator, "{{\"type\":\"response.completed\",\"response\":{s}}}", .{envelope});
     return std.fmt.allocPrint(allocator, "{{\"type\":\"response.completed\",\"response\":{s},\"timings\":{s}}}", .{ envelope, timings });
@@ -1442,4 +1458,34 @@ test "Responses EOS tail strip drops bare opener and preserves re-opened thought
     try testing.expectEqualStrings("Second.", chat_mod.stripLeadingThinkOpenerForEos("<|channel>thought\nSecond.", null));
     try testing.expect(chat_mod.streamTailIsReasoning(true, false, true));
     try testing.expect(!chat_mod.streamTailIsReasoning(false, true, true));
+}
+
+test "custom apply_patch returns raw input and rejects malformed calls" {
+    const a = testing.allocator;
+    const patch = (try customPatchInput(a, "{\"input\":\"first\\n+second\"}")).?;
+    defer a.free(patch);
+    try testing.expectEqualStrings("first\n+second", patch);
+    for ([_][]const u8{ "{}", "{\"input\":13}", "{\"input\":\"\"}" }) |bad| {
+        try testing.expect(try customPatchInput(a, bad) == null);
+    }
+}
+
+test "custom apply_patch warns once per malformed call without logging patch text" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, "patch.log" });
+    defer testing.allocator.free(path);
+    try log.openFile(path, 0);
+    defer log.closeFile();
+    const good = (try customPatchInput(testing.allocator, "{\"input\":\"private text\"}")).?;
+    defer testing.allocator.free(good);
+    for ([_][]const u8{ "invalid", "[]", "{\"text\":\"private text\"}", "{\"input\":42}", "{\"input\":\"\"}" }) |bad| {
+        try testing.expect(try customPatchInput(testing.allocator, bad) == null);
+    }
+    const lines = try tmp.dir.readFileAlloc(testing.io, "patch.log", testing.allocator, .limited(4096));
+    defer testing.allocator.free(lines);
+    try testing.expectEqual(5, std.mem.count(u8, lines, "dropping custom apply_patch"));
+    try testing.expect(std.mem.indexOf(u8, lines, "private text") == null);
 }
