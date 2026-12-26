@@ -38,8 +38,39 @@ fn topPicks(sc: *Scope, scores: Array, k: c_int) !Array {
     return sc.slice(try sc.argpartition(try sc.neg(scores), k - 1, -1), 1, 0, k);
 }
 
+/// Aggregate F32 score/fallback storage allowed between eval cuts. The last group otherwise uses the block's eval.
+const indexer_eval_bound_bytes: u64 = 128 << 20;
+
+fn selectIndexerTile(
+    sc: *Scope,
+    q_3d: Array,
+    wp: Array,
+    view_k: Array,
+    k_col_offset: c_int,
+    w_scale: f32,
+    offset: c_int,
+    q0: c_int,
+    q1: c_int,
+    k_top: c_int,
+) !Array {
+    var tile_sc = Scope.init(sc.a, sc.s);
+    defer tile_sc.deinit();
+    const q_tile = if (q0 == 0 and q1 == mlx.getShape(q_3d)[0]) q_3d else try tile_sc.slice(q_3d, 0, q0, q1);
+    const w_tile = if (q0 == 0 and q1 == mlx.getShape(wp)[1]) wp else try tile_sc.slice(wp, 1, q0, q1);
+    const scores = try kernels.dsaIndexerScores(&tile_sc, q_tile, view_k, k_col_offset, w_tile, w_scale, offset);
+    const picked = try topPicks(&tile_sc, scores, k_top);
+    return sc.keep(tile_sc.out(picked));
+}
+
+fn evalIndexerGroup(arrays: []const Array) !void {
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (arrays) |a| _ = mlx.mlx_vector_array_append_value(vec, a);
+    try mlx.check(mlx.mlx_eval(vec));
+}
+
 /// Compute Lightning Indexer top-`k_top` causal token indices `[T, k_top]` (uint32) in FP32.
-/// Tiles query rows in blocks of `INDEXER_Q_TILE` so score buffers stay bounded (`<= 32 MB` at 16K ctx).
+/// Tiles query rows in blocks of `INDEXER_Q_TILE`; large groups and oversized single tiles get an eval cut after child scopes are released.
 fn selectIndexerTopk(
     sc: *Scope,
     cfg: *const config.Config,
@@ -65,22 +96,40 @@ fn selectIndexerTopk(
     const wp = wp_pre orelse try ix.weights_proj.forward(sc, x);
     const w_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.dsa_index_head_dim * cfg.dsa_index_heads)));
 
+    const view_shape = mlx.getShape(view_k);
+    const t_all = if (view_shape.len == 4) view_shape[2] else view_shape[0];
+    const fused = kernels.dsaIndexerScoresUsesMetal(sc, q_3d, view_k, k_col_offset, wp);
+    // Fallback scoring materializes dots and weighted per head; fused scoring does not.
+    const memory_heads: u64 = if (fused) 1 else 2 * @as(u64, @intCast(h_idx)) + 1;
+    const tile_rows = @min(t, INDEXER_Q_TILE);
+    const tile_bytes = @as(u64, @intCast(tile_rows)) * @as(u64, @intCast(t_all)) * @as(u64, @sizeOf(f32)) * memory_heads;
+    const total_bytes = @as(u64, @intCast(t)) * @as(u64, @intCast(t_all)) * @as(u64, @sizeOf(f32)) * memory_heads;
     if (t <= INDEXER_Q_TILE) {
-        const scores = try kernels.dsaIndexerScores(sc, q_3d, view_k, k_col_offset, wp, w_scale, offset);
-        return topPicks(sc, scores, k_top);
+        const picked = try selectIndexerTile(sc, q_3d, wp, view_k, k_col_offset, w_scale, offset, 0, t, k_top);
+        // A single oversized tile has no later group cut; evaluate it after the child scope is released.
+        if (total_bytes > indexer_eval_bound_bytes) try evalIndexerGroup(&.{picked});
+        return picked;
     }
 
     const n_tiles: usize = @intCast(@divTrunc(t + INDEXER_Q_TILE - 1, INDEXER_Q_TILE));
+    var group = n_tiles;
+    if (tile_bytes > 0 and total_bytes > indexer_eval_bound_bytes) {
+        group = @intCast(@max(1, indexer_eval_bound_bytes / tile_bytes));
+    }
+
     const parts = try sc.a.alloc(Array, n_tiles);
     defer sc.a.free(parts);
     var q0: c_int = 0;
     var ci: usize = 0;
+    var group_start: usize = 0;
     while (q0 < t) : (ci += 1) {
         const q1 = @min(q0 + INDEXER_Q_TILE, t);
-        const q_tile = try sc.slice(q_3d, 0, q0, q1);
-        const w_tile = try sc.slice(wp, 1, q0, q1);
-        const scores = try kernels.dsaIndexerScores(sc, q_tile, view_k, k_col_offset, w_tile, w_scale, offset + q0);
-        parts[ci] = try topPicks(sc, scores, k_top);
+        parts[ci] = try selectIndexerTile(sc, q_3d, wp, view_k, k_col_offset, w_scale, offset + q0, q0, q1, k_top);
+        const group_end = (ci + 1) % group == 0;
+        if ((group_end and ci + 1 < n_tiles) or tile_bytes > indexer_eval_bound_bytes) {
+            try evalIndexerGroup(parts[group_start .. ci + 1]);
+            group_start = ci + 1;
+        }
         q0 = q1;
     }
     return sc.concat(parts, 0);
@@ -261,6 +310,152 @@ fn attend(
 }
 
 const testing = std.testing;
+
+fn randIndexerArray(sc: *Scope, rng: std.Random, shape: []const c_int) !Array {
+    var n: usize = 1;
+    for (shape) |d| n *= @intCast(d);
+    const buf = try testing.allocator.alloc(f32, n);
+    defer testing.allocator.free(buf);
+    for (buf) |*v| v.* = rng.float(f32) - 0.5;
+    return sc.keep(mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32));
+}
+
+fn checkTiledIndexerParity(s: mlx.mlx_stream, d_idx: c_int, h_idx: c_int) !void {
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(1234);
+    const rng = prng.random();
+
+    const hidden: c_int = 8;
+    const t: c_int = 2048;
+    const t_all: c_int = 32768;
+    const cfg: config.Config = .{
+        .dsa_topk = 4,
+        .dsa_index_heads = @intCast(h_idx),
+        .dsa_index_head_dim = @intCast(d_idx),
+    };
+    const ix: weights.IndexerWeights = .{
+        .q_input_norm_w = try randIndexerArray(&sc, rng, &.{hidden}),
+        .q_input_norm_b = try randIndexerArray(&sc, rng, &.{hidden}),
+        .wq_b = .{ .w = try randIndexerArray(&sc, rng, &.{ hidden, h_idx * d_idx }) },
+        .weights_proj = .{ .w = try randIndexerArray(&sc, rng, &.{ hidden, h_idx }) },
+    };
+    const x = try randIndexerArray(&sc, rng, &.{ 1, t, hidden });
+    const view_k = try randIndexerArray(&sc, rng, &.{ 1, 1, t_all, hidden + d_idx });
+    const wp = try ix.weights_proj.forward(&sc, x);
+
+    const got = try selectIndexerTopk(&sc, &cfg, &ix, x, wp, view_k, hidden, 0, t);
+
+    const n_tiles: usize = @intCast(@divTrunc(t + INDEXER_Q_TILE - 1, INDEXER_Q_TILE));
+    const refs = try sc.a.alloc(Array, n_tiles);
+    defer sc.a.free(refs);
+    var q0: c_int = 0;
+    var ci: usize = 0;
+    while (q0 < t) : (ci += 1) {
+        const q1 = @min(q0 + INDEXER_Q_TILE, t);
+        const x_tile = try sc.slice(x, 1, q0, q1);
+        const wp_tile = try sc.slice(wp, 1, q0, q1);
+        refs[ci] = try selectIndexerTopk(&sc, &cfg, &ix, x_tile, wp_tile, view_k, hidden, q0, q1 - q0);
+        q0 = q1;
+    }
+    const reference = try sc.concat(refs, 0);
+    try @import("../../mlx/ops.zig").expectBitEqual(got, reference);
+}
+
+test "nemochonk dsa: tiled indexer parity matches independent 512-row passes on CPU" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    try checkTiledIndexerParity(s, 4, 4);
+}
+
+test "nemochonk dsa: fused tiled indexer parity matches independent 512-row passes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    try checkTiledIndexerParity(s, 8, 4);
+}
+
+fn runIndexerProbe(s: mlx.mlx_stream, t: c_int, t_all: c_int, d_idx: c_int, h_idx: c_int, passes: usize) !void {
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(99);
+    const rng = prng.random();
+    const hidden: c_int = 8;
+    const cfg: config.Config = .{
+        .dsa_topk = 4,
+        .dsa_index_heads = @intCast(h_idx),
+        .dsa_index_head_dim = @intCast(d_idx),
+    };
+    const ix: weights.IndexerWeights = .{
+        .q_input_norm_w = try randIndexerArray(&sc, rng, &.{hidden}),
+        .q_input_norm_b = try randIndexerArray(&sc, rng, &.{hidden}),
+        .wq_b = .{ .w = try randIndexerArray(&sc, rng, &.{ hidden, h_idx * d_idx }) },
+        .weights_proj = .{ .w = try randIndexerArray(&sc, rng, &.{ hidden, h_idx }) },
+    };
+    const x = try randIndexerArray(&sc, rng, &.{ 1, t, hidden });
+    const view_k = try randIndexerArray(&sc, rng, &.{ 1, 1, t_all, hidden + d_idx });
+    const wp = try ix.weights_proj.forward(&sc, x);
+    const parts = try sc.a.alloc(Array, passes);
+    defer sc.a.free(parts);
+    for (parts) |*part| {
+        part.* = try selectIndexerTopk(&sc, &cfg, &ix, x, wp, view_k, hidden, 0, t);
+    }
+    try evalIndexerGroup(parts);
+    _ = mlx.mlx_synchronize(s);
+}
+
+fn measureIndexerPeak(s: mlx.mlx_stream, t: c_int, t_all: c_int, d_idx: c_int, h_idx: c_int, passes: usize) !usize {
+    try runIndexerProbe(s, t, t_all, d_idx, h_idx, passes);
+    var worst: usize = 0;
+    for (0..3) |_| {
+        _ = mlx.mlx_clear_cache();
+        var base: usize = 0;
+        try mlx.check(mlx.mlx_get_active_memory(&base));
+        try mlx.check(mlx.mlx_reset_peak_memory());
+        try runIndexerProbe(s, t, t_all, d_idx, h_idx, passes);
+        var peak: usize = 0;
+        try mlx.check(mlx.mlx_get_peak_memory(&peak));
+        worst = @max(worst, peak -| base);
+    }
+    return worst;
+}
+
+test "nemochonk dsa: tiled indexer peak memory stays bounded" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var prev_cache: usize = 0;
+    try mlx.check(mlx.mlx_set_cache_limit(&prev_cache, 0));
+    defer _ = mlx.mlx_set_cache_limit(&prev_cache, prev_cache);
+    var prev_limit: usize = 0;
+    try mlx.check(mlx.mlx_set_memory_limit(&prev_limit, 0));
+    defer _ = mlx.mlx_set_memory_limit(&prev_limit, prev_limit);
+
+    // Bounds use the production tile multiplier; extra tiles cover allocator overhead.
+    const Case = struct {
+        t: c_int,
+        t_all: c_int,
+        d_idx: c_int,
+        h_idx: c_int,
+        memory_heads: usize,
+        passes: usize,
+        bound_tiles: usize,
+    };
+    const cases = [_]Case{
+        .{ .t = 2048, .t_all = 32768, .d_idx = 8, .h_idx = 1, .memory_heads = 1, .passes = 1, .bound_tiles = 3 },
+        .{ .t = 2048, .t_all = 32768, .d_idx = 4, .h_idx = 1, .memory_heads = 3, .passes = 1, .bound_tiles = 2 },
+        .{ .t = 1024, .t_all = 32768, .d_idx = 4, .h_idx = 4, .memory_heads = 9, .passes = 3, .bound_tiles = 2 },
+        .{ .t = 512, .t_all = 65537, .d_idx = 8, .h_idx = 1, .memory_heads = 1, .passes = 2, .bound_tiles = 2 },
+    };
+    for (cases) |tc| {
+        const tile_rows = @min(tc.t, INDEXER_Q_TILE);
+        const tile_bytes = @as(usize, @intCast(tile_rows)) * @as(usize, @intCast(tc.t_all)) * @sizeOf(f32);
+        const bound = tc.bound_tiles * tc.memory_heads * tile_bytes;
+        const peak = try measureIndexerPeak(s, tc.t, tc.t_all, tc.d_idx, tc.h_idx, tc.passes);
+        std.debug.print("[nemochonk] d_idx {d} h_idx {d} passes {d} tiled indexer peak {d} MiB, bound {d} MiB\n", .{ tc.d_idx, tc.h_idx, tc.passes, peak >> 20, bound >> 20 });
+        try testing.expect(peak < bound);
+    }
+}
 
 test "nemochonk dsa: the radix select gives argpartition's picks in argpartition's order" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;

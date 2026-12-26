@@ -1156,6 +1156,31 @@ fn getDsaIndexerScoresKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
+/// Whether `dsaIndexerScores` will dispatch to its fused Metal kernel.
+pub fn dsaIndexerScoresUsesMetal(
+    sc: *Scope,
+    q_idx: Array,
+    k_full: Array,
+    k_col_offset: c_int,
+    w_idx: Array,
+) bool {
+    const qsh = mlx.getShape(q_idx);
+    const k_ndim = mlx.mlx_array_ndim(k_full);
+    const ksh = mlx.getShape(k_full);
+    const w_ndim = mlx.mlx_array_ndim(w_idx);
+    const t_len = qsh[0];
+    const h_idx = qsh[1];
+    const d_idx = qsh[2];
+    const t_all = if (k_ndim == 4) ksh[2] else ksh[0];
+    const k_cols = if (k_ndim == 4) ksh[3] else ksh[1];
+    const k_dt = mlx.mlx_array_dtype(k_full);
+    return useMetal(sc.s) and t_len > 0 and t_all > 0 and h_idx >= 1 and h_idx <= 16 and
+        d_idx >= 8 and @rem(d_idx, 8) == 0 and d_idx <= 128 and
+        (k_ndim == 2 or k_ndim == 4) and (w_ndim == 2 or w_ndim == 3) and
+        k_col_offset >= 0 and k_col_offset + d_idx <= k_cols and
+        (k_dt == .bfloat16 or k_dt == .float32);
+}
+
 /// Fused Lightning Indexer score matrix `I[t, s] = sum_h (w[t,h] * scale) * ReLU(q[t,h] . k[s])`
 /// with in-kernel causal masking (`s > offset + t -> -inf`) and zero `[T, H_idx, T_all]` intermediates.
 /// - `q_idx`: `[T, H_idx, D_idx]` bf16/f32
@@ -1182,12 +1207,7 @@ pub fn dsaIndexerScores(
     const k_cols = if (k_ndim == 4) ksh[3] else ksh[1];
     const k_dt = mlx.mlx_array_dtype(k_full);
 
-    if (useMetal(sc.s) and t_len > 0 and t_all > 0 and h_idx >= 1 and h_idx <= 16 and
-        d_idx >= 8 and @rem(d_idx, 8) == 0 and d_idx <= 128 and
-        (k_ndim == 2 or k_ndim == 4) and (w_ndim == 2 or w_ndim == 3) and
-        k_col_offset >= 0 and k_col_offset + d_idx <= k_cols and
-        (k_dt == .bfloat16 or k_dt == .float32))
-    {
+    if (dsaIndexerScoresUsesMetal(sc, q_idx, k_full, k_col_offset, w_idx)) {
         const n_ty: c_int = @divTrunc(t_len + 15, 16);
         const n_tz: c_int = @divTrunc(t_all + 31, 32);
 
