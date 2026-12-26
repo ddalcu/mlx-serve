@@ -11,6 +11,7 @@ const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
 const env = @import("../../../env.zig");
 const driver = @import("driver.zig");
+const distributed = @import("../cluster/distributed.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const fixture = @import("../../../sdk/bases/proof/fixture.zig");
@@ -26,6 +27,9 @@ const Slot = @import("../slot.zig").Slot;
 const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
 const runDecodeTick = @import("../decode.zig").runDecodeTick;
 const specYieldTick = @import("../prefill_interleave.zig").specYieldTick;
+const dspark = @import("../spec/dspark.zig");
+const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
+const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 
 const testing = std.testing;
 
@@ -156,7 +160,9 @@ fn dStep(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c
 fn draftingRound(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const pos = f.positions.slice()[0];
     var ids: [4]u32 = undefined;
-    const k = oracleDrafts(f.tokens.slice()[0], pos, &ids);
+    var k = oracleDrafts(f.tokens.slice()[0], pos, &ids);
+    // A whole round verifies no stop id (`Forward.stop_ids`).
+    k = @intCast(std.mem.indexOfAny(u32, ids[1 .. 1 + k], f.stop_ids.slice()) orelse k);
     var g = ops.Graph.init(testing.allocator, trunk.x.s);
     defer g.deinit();
     const logits = try g.adopt(.{ .ctx = (try verifyRows(m, f, ids[0 .. k + 1])).ctx });
@@ -213,7 +219,7 @@ const sampled_table: abi.ModelTable = blk: {
 };
 
 /// What a group drafter saw and left open: whether the host settles its rounds, and where each slot's verify started.
-var group_seen: struct { settles: bool = false, p0: [2]u64 = .{ 0, 0 } } = .{};
+var group_seen: struct { settles: bool = false, p0: [4]u64 = @splat(0) } = .{};
 
 /// `step_group`: each lane's greedy round as `dStep` runs it, every verified row left in that slot's cache.
 fn gStepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
@@ -280,6 +286,267 @@ const short_table: abi.ModelTable = blk: {
     var t = llama.table;
     t.spec = &short_hooks;
     break :blk t;
+};
+
+const Kind = enum { forward, batched, step, verify, finish, step_group, verify_group, finish_group, release };
+
+/// A tensor group on one thread: `b[0]` is rank zero, the others its workers. A worker runs a step when rank zero sends
+/// it, so a call rank zero makes first, or with other inputs, is one whose collectives would not have met.
+const Ranks = struct {
+    size: usize,
+    b: [4]proof.Served = undefined,
+    opened: usize = 0,
+    hooks: [4]abi.SpecHooks = undefined,
+    tables: [4]abi.ModelTable = undefined,
+    loop: distributed.TensorLoopback = undefined,
+    peer: distributed.Peer = undefined,
+    calls: [4]std.ArrayList(struct { kind: Kind, asked: u64 }) = @splat(.empty),
+    /// What a verify returned for each request, until its finish: every rank must have evaluated it by then.
+    logits: [4][4]mlx.mlx_array = @splat(@splat(.{ .ctx = null })),
+    /// Rank zero's call that fails, and the worker whose next group round keeps less for its last request.
+    fails: ?Kind = null,
+    strays: ?usize = null,
+    /// `step_group` refuses every round.
+    declines: bool = false,
+    model: LoadedModel = undefined,
+    sch: Scheduler = undefined,
+
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    /// An id no stream here holds.
+    const masked = 200;
+
+    /// What a rank's load drafts with; `stages` 0 = its plugin has no drafter.
+    const Load = struct { drafter: *const abi.NativeDrafter = &group_drafter, stages: u32 = 1, block: u32 = 4 };
+
+    fn open(p: *Ranks, loads: []const Load) !void {
+        p.* = .{ .size = loads.len };
+        errdefer p.close();
+        var xfms: [4]*Transformer = undefined;
+        for (loads, 0..) |load, k| {
+            const b = &p.b[k];
+            try b.open(.{ .quantized = true }, 0x9a7e);
+            p.opened += 1;
+            xfms[k] = &b.xfm;
+            const parsed = &b.xfm.config.plugin.?.parsed;
+            parsed.caps.tensor_batched = true;
+            parsed.caps.batches_decode = true;
+            parsed.caps.tensor_drafts = load.stages != 0;
+            parsed.spec.native_stages = load.stages;
+            parsed.spec.native_block = load.block;
+            p.hooks[k] = .{ .native_drafter = load.drafter, .trunk_weight = llama.table.spec.?.trunk_weight };
+            p.tables[k] = llama.table;
+            p.tables[k].spec = &p.hooks[k];
+            p.tables[k].forward = &rForward;
+            p.tables[k].release_slot = &rRelease;
+            b.xfm.plugin.?.table = &p.tables[k];
+            // Every tick is a round, never the plain pipeline.
+            b.xfm.plugin.?.ladder = .{ .plain = 1000, .copies = @splat(std.math.inf(f32)), .drafts = @splat(1), .block = 7 };
+        }
+        const x = xfms[0];
+        var mask: [256]bool = @splat(false);
+        mask[masked] = true;
+        x.suppress_mask = mlx.mlx_array_new_data(&mask, &.{mask.len}, 1, .bool_);
+        const slots = distributed.tensorSlots(x.config.caps(), 4);
+        x.config.dist_tensor_slots = slots;
+        p.peer = p.loop.open(xfms[0..p.size], slots);
+        driver.joinGroup(x, &p.peer);
+        p.model.engine = null;
+        p.model.prefix_cache = null;
+        p.model.mtp = null;
+        p.model.transformer = x;
+        p.model.config = &x.config;
+        p.sch.io = std.Io.Threaded.global_single_threaded.io();
+        p.sch.allocator = testing.allocator;
+        p.sch.metrics = null;
+        p.sch.force_batched = false;
+        p.sch.decoding = .empty;
+        p.sch.inflight_generated_tokens = .init(0);
+        ranks = p;
+        trunk = .{ .x = x };
+        open_verify = .{ .drafts = 3 };
+    }
+
+    /// Requests a failed group left behind end here.
+    fn close(p: *Ranks) void {
+        if (p.opened == p.size) {
+            while (p.sch.decoding.pop()) |s| {
+                releasePluginSlot(s);
+                s.deinit();
+            }
+            p.loop.close();
+            p.sch.decoding.deinit(testing.allocator);
+        }
+        for (&p.calls, p.logits) |*c, rows| {
+            c.deinit(testing.allocator);
+            for (rows) |l| if (l.ctx != null) {
+                _ = mlx.mlx_array_free(l);
+            };
+        }
+        for (p.b[0..p.opened]) |*b| b.close();
+        oracle = .{};
+    }
+
+    /// Notes one call; rank zero's must be the one every worker has already made.
+    fn note(p: *Ranks, m: *anyopaque, kind: Kind, fs: []const abi.Forward, arg: u32) !usize {
+        const rank = for (p.b[0..p.size], 0..) |*b, k| {
+            if (m == b.xfm.plugin.?.model) break k;
+        } else unreachable;
+        if (rank == 0 and p.fails == kind) return error.TestFails;
+        var h = std.hash.Wyhash.init(arg);
+        for (fs) |*f| {
+            inline for (.{ f.tokens, f.slots, f.positions, f.stop_ids, f.draft_ids, f.round_ms }) |x| h.update(std.mem.sliceAsBytes(x.slice()));
+            inline for (.{ f.accept_cap, f.draft_temperature, f.draft_seed, f.top_k, f.top_p, f.min_p }) |v| h.update(std.mem.asBytes(&v));
+            if (f.suppress_mask.ctx != null) h.update(std.mem.sliceAsBytes(mlx.mlx_array_data_bool(.{ .ctx = f.suppress_mask.ctx }).?[0..256]));
+        }
+        const at = p.calls[rank].items.len;
+        try p.calls[rank].append(testing.allocator, .{ .kind = kind, .asked = h.final() });
+        if (rank == 0) for (p.calls[1..p.size]) |c| {
+            if (c.items.len <= at or !std.meta.eql(p.calls[0].items[at], c.items[at])) return error.RanksDiffer;
+        };
+        return rank;
+    }
+
+    fn keep(p: *Ranks, rank: usize, outs: []const abi.ForwardOut) void {
+        for (outs, p.logits[rank][0..outs.len]) |o, *l| {
+            if (l.ctx == null) l.* = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(l, .{ .ctx = o.logits.ctx });
+        }
+    }
+
+    fn count(p: *const Ranks, kind: Kind) usize {
+        var n: usize = 0;
+        for (p.calls[0].items) |c| n += @intFromBool(c.kind == kind);
+        return n;
+    }
+
+    fn start(p: *Ranks, native: bool, sampling: SamplingParams) !*Slot {
+        const a = testing.allocator;
+        const s = try Slot.init(a, p.sch.io, &p.b[0].cfg, .{ .model = &p.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = &.{masked}, .max_tokens = 64, .enable_mtp = native }, .dense);
+        errdefer s.deinit();
+        var tok: Tokenizer = undefined; // never read by the Generator
+        s.legacy_gen = try Generator.initWithOptions(p.sch.io, a, &p.b[0].xfm, &tok, &prompt, 64, sampling, &.{masked}, .{ .mtp_enabled = native, .ctx = s.ctx });
+        s.state = .decoding;
+        try p.sch.decoding.append(a, s);
+        return s;
+    }
+
+    /// The request leaves on every rank, as `finishSlot` ends it.
+    fn end(p: *Ranks, s: *Slot) !void {
+        const id = s.legacy_gen.?.ctx.plugin_slot;
+        _ = p.sch.decoding.orderedRemove(std.mem.indexOfScalar(*Slot, p.sch.decoding.items, s).?);
+        driver.noteSequenceWith(&p.b[0].xfm, id, &prompt, s.legacy_gen.?.generated_ids.items, true);
+        releasePluginSlot(s);
+        s.deinit();
+        for (p.loop.workers[1..p.size], p.calls[1..p.size]) |*w, c| {
+            try testing.expect(!w.states.contains(id));
+            try testing.expectEqualSlices(@TypeOf(c.items[0]), p.calls[0].items, c.items);
+        }
+    }
+
+    /// One decode tick; every rank then holds each request's committed positions and no more.
+    fn tick(p: *Ranks) !void {
+        const live = p.sch.decoding.items;
+        // A model whose layer 0 is recurrent never moves this counter, and no model that owns its state does on a worker.
+        if (p.b[0].xfm.plugin.?.positions != .kv_step) for (live) |s| {
+            s.legacy_gen.?.ctx.cache.step = 0;
+        };
+        for (p.loop.workers[1..p.size]) |*w| for (live) |s| {
+            if (w.states.getPtr(s.legacy_gen.?.ctx.plugin_slot)) |st| st.kv.step = 0;
+        };
+        specYieldTick(live);
+        try runDecodeTick(&p.sch, live);
+        for (live) |s| {
+            try testing.expect(s.error_code == null);
+            try p.expectInStep(&s.legacy_gen.?.ctx);
+        }
+    }
+
+    fn expectInStep(p: *Ranks, ctx: *const ForwardCtx) !void {
+        try expectSettled(ctx);
+        for (p.loop.workers[1..p.size]) |*w| {
+            const st = w.states.getPtr(ctx.plugin_slot).?;
+            try testing.expectEqual(ctx.moe_seq_offset.*, st.pos);
+            for (st.kv.entries) |e| try testing.expectEqual(st.pos, e.offset);
+        }
+    }
+
+    /// The tokens a request alone decodes in `ids.len` or a few more.
+    fn alone(p: *Ranks, native: bool, sampling: SamplingParams, ids: []u32) !void {
+        const s = try p.start(native, sampling);
+        const got = &s.legacy_gen.?.generated_ids;
+        while (got.items.len < ids.len) try p.tick();
+        @memcpy(ids, got.items[0..ids.len]);
+        try p.end(s);
+    }
+};
+
+var ranks: *Ranks = undefined;
+const calls_differ: abi.Verdict = .refuse(.failed, "the ranks' calls differ");
+
+fn rForward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    _ = ranks.note(m, if (f.mode == .batched_rows) .batched else .forward, f[0..1], @backingInt(f.logits)) catch return calls_differ;
+    return llama.table.forward(m, f, out);
+}
+
+fn rRelease(m: *anyopaque, slot: u32) callconv(.c) void {
+    _ = ranks.note(m, .release, &.{}, slot) catch {};
+}
+
+fn rStep(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    _ = ranks.note(m, .step, f[0..1], 0) catch return calls_differ;
+    return dStep(m, f, out);
+}
+
+fn rVerify(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const rank = ranks.note(m, .verify, f[0..1], 0) catch return calls_differ;
+    const v = sVerify(m, f, out);
+    ranks.keep(rank, out[0..1]);
+    return v;
+}
+
+fn rFinish(m: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const rank = ranks.note(m, .finish, &.{}, accepted) catch return calls_differ;
+    if (!mlx.arrayIsAvailable(ranks.logits[rank][0])) return .refuse(.failed, "a verify's collectives are still open");
+    return sFinish(m, accepted, out);
+}
+
+fn rStepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    const rank = ranks.note(m, .step_group, fs[0..n], n) catch return calls_differ;
+    if (ranks.declines) return .refuse(.unsupported, "test filter");
+    var asked: [4]abi.Forward = undefined;
+    @memcpy(asked[0..n], fs[0..n]);
+    if (ranks.strays == rank) asked[n - 1].accept_cap = 0;
+    return gStepGroup(m, &asked, outs, n);
+}
+
+fn rVerifyGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    const rank = ranks.note(m, .verify_group, fs[0..n], n) catch return calls_differ;
+    const v = gVerifyGroup(m, fs, outs, n);
+    ranks.keep(rank, outs[0..n]);
+    return v;
+}
+
+fn rFinishGroup(m: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+    const rank = ranks.note(m, .finish_group, &.{.{ .mode = .verify, .rows = 0, .tokens = .of(accepted[0..n]), .slots = .of(slots[0..n]) }}, n) catch return calls_differ;
+    for (ranks.logits[rank][0..n]) |l| if (!mlx.arrayIsAvailable(l)) return .refuse(.failed, "a verify's collectives are still open");
+    return gFinishGroup(m, slots, accepted, outs, n);
+}
+
+fn twoWide(_: *anyopaque) callconv(.c) u32 {
+    return 2;
+}
+
+const single_drafter: abi.NativeDrafter = .{ .step = &rStep, .verify = &rVerify, .finish = &rFinish };
+const split_drafter: abi.NativeDrafter = .{ .step = &rStep, .verify = &rVerify, .finish = &rFinish, .verify_group = &rVerifyGroup, .finish_group = &rFinishGroup };
+const group_drafter: abi.NativeDrafter = blk: {
+    var nd = split_drafter;
+    nd.step_group = &rStepGroup;
+    break :blk nd;
+};
+const narrow_drafter: abi.NativeDrafter = blk: {
+    var nd = group_drafter;
+    nd.group_width = &twoWide;
+    break :blk nd;
 };
 
 // ── tests ──
@@ -791,6 +1058,165 @@ test "plugin native drafter: an every-round drafter runs no plain tick and decod
         try testing.expectEqualSlices(u32, &want, &got);
         if (every) try testing.expectEqual(@as(u64, 0), plain) else try testing.expect(plain > 0);
     }
+}
+
+// Bar: on two ranks and on four, one request and several draft on every rank through each pair of hooks, and every
+// request decodes what it decodes alone, a greedy one the plain stream, while others join and end beside it. Without
+// group hooks the requests share plain batched steps instead. A split round draws for all its sampled requests in one
+// evaluation. A recurrent model's rounds start where its caches end.
+test "plugin native drafter: every rank of a tensor group drafts for one request and for several" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    // Sampled from the likeliest token alone: the plain stream, whatever draws it.
+    const likeliest: SamplingParams = .{ .temperature = 1, .top_p = 1e-6, .seed = 5 };
+    const Draws = enum { likeliest, unlike, alike };
+    for ([_]struct { size: usize = 4, drafter: *const abi.NativeDrafter = &group_drafter, declines: bool = false, recurrent: bool = false, draws: Draws = .likeliest }{
+        .{ .recurrent = true },
+        .{ .declines = true },
+        .{ .drafter = &single_drafter },
+        .{ .size = 2, .drafter = &split_drafter, .recurrent = true, .draws = .unlike },
+        .{ .drafter = &split_drafter, .draws = .alike },
+    }) |c| {
+        var p: Ranks = undefined;
+        try p.open(@as([4]Ranks.Load, @splat(.{ .drafter = c.drafter }))[0..c.size]);
+        defer p.close();
+        p.declines = c.declines;
+        var want: [24]u32 = undefined;
+        try p.alone(false, .{ .temperature = 0 }, &want);
+        // Past these the drafter has nothing to offer, and a round is one row.
+        oracle = .{ .want = want[0..5], .prompt_len = Ranks.prompt.len };
+        if (c.recurrent) for (p.b[0..p.size]) |*b| {
+            b.xfm.plugin.?.positions = .gdn;
+        };
+        var asks: [4]SamplingParams = .{ .{ .temperature = 0.7, .top_p = 0.9, .seed = 11 }, .{ .temperature = 1.3, .top_p = 0.6, .seed = 12 }, .{ .temperature = 1, .top_k = 9, .seed = 13 }, .{ .temperature = 0 } };
+        if (c.draws != .unlike) for (asks[0..3], 11..) |*x, seed| {
+            x.* = if (c.draws == .alike) asks[0] else likeliest;
+            x.seed = seed;
+        };
+        var alone: [asks.len][24]u32 = undefined;
+        for (asks, &alone, 0..) |ask, *ids, k| {
+            try p.alone(true, ask, ids);
+            if (k == 3 or c.draws == .likeliest) try testing.expectEqualSlices(u32, &want, ids);
+        }
+        // The third joins after two rounds, the first ends after four.
+        var s: [asks.len]?*Slot = @splat(null);
+        for (0..8) |t| {
+            for (asks, &s, 0..) |ask, *x, k| if (t == @as(usize, if (k == 2) 2 else 0)) {
+                x.* = try p.start(true, ask);
+            };
+            const evals = dspark.verdict_evals;
+            try p.tick();
+            if (c.drafter == &split_drafter) try testing.expectEqual(1, dspark.verdict_evals - evals);
+            for (&s, &alone, 0..) |*slot, *ids, k| if (slot.*) |x| if (t == @as(usize, if (k == 0) 3 else 7)) {
+                const got = x.legacy_gen.?.generated_ids.items;
+                try testing.expectEqualSlices(u32, ids[0..got.len], got);
+                if (c.drafter != &single_drafter) try testing.expect(x.legacy_gen.?.dspark_group_rounds > 3);
+                try p.end(x);
+                slot.* = null;
+            };
+        }
+        try testing.expectEqual(c.drafter == &single_drafter, p.count(.batched) > 0);
+        if (c.declines) {
+            // An accept that gives up reads none of a verify's rows: the finish still meets no open collective.
+            const x = &p.b[0].xfm;
+            var ctxs: [2]*ForwardCtx = undefined;
+            for (&ctxs) |*ctx| ctx.* = &(try p.start(true, likeliest)).legacy_gen.?.ctx;
+            var vs: [2]driver.Verified = undefined;
+            try driver.nativeVerifyGroup(x, &ctxs, &.{ want[0], want[0] }, &.{ .{ .cap = 3 }, .{ .cap = 3 } }, &vs);
+            for (vs) |v| v.free();
+            try driver.nativeFinishGroup(x, &ctxs, &.{ 0, 0 });
+            (try driver.nativeVerify(x, ctxs[0], want[0], .{ .cap = 1 })).free();
+            _ = try driver.nativeFinish(x, ctxs[0], 0);
+            for (ctxs) |ctx| try p.expectInStep(ctx);
+        }
+    }
+}
+
+// Bar: one worker of three whose load does not draft, or drafts otherwise, leaves the whole group on plain decode.
+test "plugin native drafter: a tensor group whose ranks do not draft alike decodes plain" {
+    for ([_]Ranks.Load{ .{ .stages = 0 }, .{ .stages = 2 }, .{ .block = 5 }, .{ .drafter = &single_drafter }, .{ .drafter = &split_drafter }, .{ .drafter = &narrow_drafter }, .{} }, 0..) |other, k| {
+        var p: Ranks = undefined;
+        try p.open(&.{ .{}, .{}, other, .{} });
+        defer p.close();
+        try testing.expectEqual(k == 6, driver.nativeDrafter(&p.b[0].xfm) != null);
+    }
+}
+
+// Bar: a round that fails on rank zero, ends otherwise on a worker, or cannot reach one ends the group: rank zero sends
+// no worker a further step, which it would pair with the wrong collectives.
+test "plugin native drafter: a tensor group whose ranks part in a round takes no further step" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    const Case = struct { requests: usize = 2, declines: bool = false, sampled: bool = false, fails: ?Kind = null, lost: ?i32 = null, strays: bool = false, ahead: bool = false };
+    for ([_]Case{
+        .{ .fails = .step_group },
+        .{ .declines = true, .fails = .verify_group },
+        .{ .declines = true, .fails = .finish_group },
+        .{ .declines = true, .requests = 1, .fails = .step },
+        .{ .declines = true, .requests = 1, .sampled = true, .fails = .verify },
+        .{ .declines = true, .requests = 1, .sampled = true, .fails = .finish },
+        .{ .lost = distributed.OP_PLUGIN_TP_DRAFT },
+        .{ .lost = distributed.OP_PLUGIN_TP_COMMIT },
+        .{ .declines = true, .lost = distributed.OP_PLUGIN_TP_COMMIT },
+        .{ .strays = true },
+        .{ .ahead = true },
+    }) |c| {
+        var p: Ranks = undefined;
+        try p.open(&@as([4]Ranks.Load, @splat(.{})));
+        defer p.close();
+        p.declines = c.declines;
+        var want: [24]u32 = undefined;
+        try p.alone(false, .{ .temperature = 0 }, &want);
+        oracle = .{ .want = &want, .prompt_len = Ranks.prompt.len };
+        for (0..c.requests) |_| _ = try p.start(true, .{ .temperature = if (c.sampled) 1 else 0, .top_p = 1e-6, .seed = 5 });
+        const live = p.sch.decoding.items;
+        p.fails = c.fails;
+        if (c.lost) |op| p.loop.lost = .{ .rank = 2, .op = op };
+        if (c.strays) p.strays = 2;
+        if (c.ahead) p.loop.workers[2].states.getPtr(live[1].legacy_gen.?.ctx.plugin_slot).?.pos += 1;
+        // A worker that stops by itself tells rank zero nothing: the next round fails there.
+        const alone = c.strays or c.ahead;
+        if (runDecodeTick(&p.sch, live)) |_| try testing.expect(alone) else |_| try testing.expect(!alone or c.ahead);
+        if (alone) {
+            try testing.expectEqual(@as(?anyerror, error.DistPeerDiverged), p.loop.ended[2]);
+            continue;
+        }
+        try testing.expect(p.peer.failed and !p.peer.ready);
+        const sent = p.calls[1].items.len;
+        try testing.expectError(error.DistWorkerLoadFailed, runDecodeTick(&p.sch, live));
+        try testing.expectEqual(sent, p.calls[1].items.len);
+    }
+}
+
+// Bar: a worker stops on a round for no request, for too many or with a cut body, on another step while a
+// verify is open, and on a count its verify did not reach though the digest agrees. A round that carries what no worker
+// is told about is not sent at all.
+test "plugin native drafter: a tensor group's worker refuses a malformed round and a message out of turn" {
+    const op = distributed.OP_PLUGIN_TP_DRAFT;
+    const whole = @backingInt(distributed.DraftKind.group);
+    var p: Ranks = undefined;
+    try p.open(&@as([2]Ranks.Load, @splat(.{})));
+    defer p.close();
+    const ctx = &(try p.start(true, .{ .temperature = 0 })).legacy_gen.?.ctx;
+    const x = &p.b[0].xfm;
+    const f: abi.Forward = .{ .mode = .verify, .rows = 1, .tokens = .of(&.{9}), .slots = .of((&ctx.plugin_slot)[0..1]), .positions = .of(&.{Ranks.prompt.len}), .glp = true };
+    try testing.expectError(error.PluginForwardUnsupported, distributed.broadcastPluginTpDraft(&p.peer, .group, &.{f}));
+    try testing.expect(p.peer.ready);
+    const calls = p.calls[1].items.len;
+    for ([_][8]i32{ .{ op, 0, 1, whole, 0, 0, 0, 0 }, .{ op, driver.max_native_group + 1, 1, whole, 0, 0, 0, 0 }, .{ op, 1, 1, whole, 0, 0, 0, 0 } }) |m| {
+        try distributed.sendPluginStep(p.peer.split_link, m, &.{7}, .{});
+        try testing.expectEqual(@as(?anyerror, error.DistBadMessage), p.loop.ended[1]);
+        p.loop.ended[1] = null;
+    }
+    try testing.expectEqual(calls, p.calls[1].items.len);
+    oracle = .{ .want = &@as([8]u32, @splat(9)), .prompt_len = Ranks.prompt.len };
+    (try driver.nativeVerify(x, ctx, 9, .{ .cap = 3 })).free();
+    try distributed.broadcastPluginTpFinish(&p.peer, &.{p.peer.open_rounds[0].n});
+    try testing.expectEqual(@as(?anyerror, error.DistPeerDiverged), p.loop.ended[1]);
+    p.loop.ended[1] = null;
+    distributed.broadcastPluginTpFree(&p.peer, ctx.plugin_slot);
+    try testing.expectEqual(@as(?anyerror, error.DistPeerDiverged), p.loop.ended[1]);
+    try testing.expectEqual(calls + 1, p.calls[1].items.len);
 }
 
 // Bar: requests that gave up drafting for the batched group, being more than a group round carries (17 for 16) or beside

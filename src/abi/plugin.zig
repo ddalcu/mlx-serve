@@ -1515,7 +1515,7 @@ pub const DistOps = extern struct {
 /// The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch
 /// between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives.
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
-/// step. This protocol covers plain text prefill and decode. `resume_prompt` and speculative verification stay off.
+/// step. This protocol covers plain text prefill and decode, and the draft rounds below. `resume_prompt` stays off.
 ///
 /// Tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and
 /// `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`, with or without `Caps.tensor_batched`.
@@ -1526,6 +1526,15 @@ pub const DistOps = extern struct {
 /// With `Caps.tensor_media`, a prompt step whose tokens hold `Parsed.placeholder_ids` brings `Forward.media` on every
 /// rank: `[1, k, hidden]`, that step's k rows alone, with `media_offset` zero. Every other step's `media` is null.
 /// `MediaHooks` run on rank zero alone. A model with M-RoPE axes (`Parsed.mrope`) is still refused media.
+///
+/// With `Caps.tensor_drafts` and `Caps.tensor_batched` the load's `NativeDrafter` (`SpecFacts.native_stages`) runs on every
+/// rank: each gets the same `step_group`, or the same `verify_group` and then `finish_group` with the counts rank zero
+/// accepted, for one request or several, and rewinds its own state. Every rank must return the same rounds, whose
+/// collectives end inside `step_group` and `finish_group`; the host evaluates what a verify returns. `step_group` refuses
+/// a round it does not serve with `.unsupported`, on every rank alike and before any collective. Any other failure ends the
+/// group. A plugin without group hooks gets `step`, or `verify` and `finish`, while a request decodes alone, and
+/// `Mode.batched_rows` beside others. The group decodes plain if a rank has no drafter, other stages, another block, other
+/// hooks or another `group_width`.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
