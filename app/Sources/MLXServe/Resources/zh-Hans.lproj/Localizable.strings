@@ -3005,6 +3005,9 @@
 "Agent Sandbox: the RAM its virtual machine is using." = "Agent 沙盒：其虚拟机正在使用的内存。";
 "Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "停止 Agent 沙盒。其中的终端会话会结束；下一条沙盒命令会重新启动它。";
 "Start the Agent Sandbox." = "启动 Agent 沙盒。";
+"Voice chat silence" = "语音对话静音等待时间";
+"How long hands-free voice chat waits after you stop speaking before sending your turn." = "免提语音对话中，停止说话后等待多久再发送本轮内容。";
+"%.1f s" = "%.1f 秒";
 "Thinking sound" = "思考提示音";
 "Plays a soft tone while voice mode waits on the model or a tool call." = "语音模式等待模型或工具调用时播放轻柔提示音。";
 "Recall — Persistent Drafting" = "Recall —— 跨会话持久草稿";

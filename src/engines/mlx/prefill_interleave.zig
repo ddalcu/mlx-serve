@@ -83,8 +83,8 @@ fn groupRoundSlot(slot: *const Slot) bool {
 }
 
 /// The first request of a burst was admitted alone, so it armed speculation and ticks
-/// serial beside the group; once company is steady it yields. A tensor group's drafter runs one request a round and
-/// resumes by itself once alone: it yields on its first tick in company, also between another prompt's chunks.
+/// serial beside the group; once company is steady it yields. A tensor group's drafter runs one request a round: it
+/// yields on its first tick in company, also between another prompt's chunks.
 pub fn specYieldTick(active: []const *Slot, tick: enum { main, interleaved }) void {
     for (active) |s| {
         const gen = if (s.legacy_gen) |*g| g else continue;
@@ -104,12 +104,16 @@ pub fn specYieldTick(active: []const *Slot, tick: enum { main, interleaved }) vo
         const yields = yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark);
         if (gen.spec_disabled_runtime) {
             // A `.company` yield answered an overlap, not the request: once the slot stops
-            // yielding (solo, or below the crowd) a company-disabled DFlash slot re-arms on
-            // a fresh assistant window — plain rounds never extended `dflash_ctx`, so its
-            // pre-yield rows were stale by the overlap's length. Other disable reasons
-            // (acceptance, think/tool bounds, adaptive) stay sticky.
-            if (gen.spec_disable_reason == .company and mode == .dflash and !(yields and company.others > 0)) {
-                gen.rearmDflashAfterCompany(s.allocator) catch {};
+            // yielding (solo, below the crowd, or few enough for a group round) it re-arms, a
+            // company-disabled DFlash slot on a fresh assistant window — plain rounds never
+            // extended `dflash_ctx`, so its pre-yield rows were stale by the overlap's length.
+            // Other disable reasons (acceptance, think/tool bounds, adaptive) stay sticky.
+            if (gen.spec_disable_reason == .company and !(yields and company.others > 0)) {
+                switch (mode) {
+                    .dflash => gen.rearmDflashAfterCompany(s.allocator) catch {},
+                    .dspark => gen.rearmDsparkAfterCompany(),
+                    else => {},
+                }
                 if (!gen.spec_disabled_runtime) s.company_ticks = 0;
             }
             continue;
