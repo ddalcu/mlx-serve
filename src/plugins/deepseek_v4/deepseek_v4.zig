@@ -2598,9 +2598,16 @@ test "dsv4: wo_a batched qmm slabs match the dequantized operands (no worse than
     const x32 = uploadF32(xf, &xshape);
     defer _ = mlx.mlx_array_free(x32);
     const ref = blk: {
+        // Dequantized in f32: `dq` is rounded to bf16, which is arm A's own error.
+        var s32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(s32);
+        try mlx.check(mlx.mlx_astype(&s32, q_s, .float32, s));
+        var b32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b32);
+        try mlx.check(mlx.mlx_astype(&b32, q_b, .float32, s));
         var dq32 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(dq32);
-        try mlx.check(mlx.mlx_astype(&dq32, dq, .float32, s));
+        try mlx.check(mlx.mlx_dequantize(&dq32, q_w, s32, b32, gs64, b8, "affine", emp, .{}, s));
         var r3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(r3);
         const shp3 = [_]c_int{ @intCast(og), @intCast(ol), @intCast(gin) };

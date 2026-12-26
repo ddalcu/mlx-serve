@@ -4860,7 +4860,7 @@ test "ltx loader: connector + vae_decoder key map" {
 }
 
 test "ltx conv3dDepthChunked is exact against the whole-depth conv3d" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
@@ -6340,7 +6340,7 @@ fn readAll(alloc: std.mem.Allocator, x: mlx.mlx_array, s: S) ![]f32 {
 
 test "guiderCalculate matches the reference formula (cfg + stg + modality + rescale off)" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const shape = [_]c_int{ 1, 2, 2 };
     const cond = testArr(&.{ 1.0, 2.0, 3.0, 4.0 }, &shape);
@@ -6368,7 +6368,7 @@ test "guiderCalculate matches the reference formula (cfg + stg + modality + resc
 
 test "guiderCalculate no-op params returns cond unchanged" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const shape = [_]c_int{ 1, 2, 2 };
     const cond = testArr(&.{ 1.0, -2.0, 3.5, 0.25 }, &shape);
@@ -6382,7 +6382,7 @@ test "guiderCalculate no-op params returns cond unchanged" {
 
 test "bongAnchor closed form equals the reference 100-round iteration" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const shape = [_]c_int{ 1, 2, 2 };
     const x_mid = testArr(&.{ 0.3, -1.2, 2.4, 0.9 }, &shape);
@@ -6409,7 +6409,7 @@ test "bongAnchor closed form equals the reference 100-round iteration" {
 
 test "channelwiseNormalize: zero mean / unit std per channel over tokens" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // [1, 4 tokens, 2 channels] with distinct scales per channel
     const vals = [_]f32{ 10.0, -3.0, 12.0, 0.5, 14.0, 2.0, 8.0, -1.5 };
@@ -6436,7 +6436,7 @@ test "channelwiseNormalize: zero mean / unit std per channel over tokens" {
 
 test "pixelShuffle2d rearranges (c,p1,p2) like the reference" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // [1,1,1,4] with C=1, factor 2: channels (c p1 p2) → output 2x2 spatial
     const vals = [_]f32{ 0.0, 1.0, 2.0, 3.0 };
@@ -6456,7 +6456,7 @@ test "pixelShuffle2d rearranges (c,p1,p2) like the reference" {
 
 test "groupNorm32 matches hand-computed PyTorch GroupNorm" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // [1,1,1,2,32]: G=32 ⇒ each channel is its own group over D*H*W=2 elems.
     var vals: [64]f32 = undefined;
@@ -6490,7 +6490,7 @@ test "groupNorm32 matches hand-computed PyTorch GroupNorm" {
 
 test "lerpToSigma renoises to the requested sigma" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const shape = [_]c_int{ 1, 1, 2 };
     const clean = testArr(&.{ 1.0, -1.0 }, &shape);
@@ -6507,7 +6507,7 @@ test "lerpToSigma renoises to the requested sigma" {
 
 test "sdeStep terminal sigma returns the denoised prediction" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const shape = [_]c_int{ 1, 1, 2 };
     const sample = testArr(&.{ 3.0, -3.0 }, &shape);
@@ -6526,7 +6526,7 @@ test "sdeStep terminal sigma returns the denoised prediction" {
 
 test "patchifyVideo is the inverse of unpatchifyVideo" {
     const allocator = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var vals: [24]f32 = undefined;
     for (0..24) |i| vals[i] = @floatFromInt(i);

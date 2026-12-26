@@ -79,7 +79,7 @@ fn scaled(unit: mlx.mlx_array, h: u32, w: u32, dt: mlx.mlx_dtype, s: mlx.mlx_str
 
 test "pm1 crops a first frame of another shape instead of stretching it" {
     const a = std.testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // 100x50 source, white only in its centered square: a 50x50 frame covers it in white.
     const W = 100;

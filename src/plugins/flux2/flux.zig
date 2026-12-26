@@ -2152,7 +2152,7 @@ test "flux QLinear with inferred sub-4-bit geometry matches the dequantized refe
     // through the same inference the loader uses, and require its forward to
     // match dense matmul against the dequantized weight. Catches both a wrong
     // (bits, gs) inference and any mlx kernel gap at that width.
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
 
     const out_f = 64;
