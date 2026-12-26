@@ -1148,12 +1148,13 @@ pub const Generator = struct {
         return tb.phaseChangeIndex(pending, drafts);
     }
 
-    /// The first of a round's accepted drafts that opens a tool call under a name window: the round stops there
-    /// with the opener pending, so the window samples what follows it (`toolNameTick`).
+    /// A DSpark round's stop ids: the eos ids, plus the call opener when a name window is armed.
     pub fn dsparkStops(self: *const Generator) []const u32 {
         return self.dspark_stops orelse self.eos_token_ids;
     }
 
+    /// The first of a round's accepted drafts that opens a tool call under a name window: the round stops there
+    /// with the opener pending, so the window samples what follows it (`toolNameTick`).
     pub fn toolOpenerCut(self: *const Generator, drafts: []const u32) ?usize {
         const w = self.sampling.tool_window orelse return null;
         return std.mem.indexOfScalar(u32, drafts, w.opener_id);
