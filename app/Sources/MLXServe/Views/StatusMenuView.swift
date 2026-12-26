@@ -299,7 +299,11 @@ struct StatusMenuView: View {
         if !models.isEmpty {
             Section(L10n.text(title)) {
                 ForEach(models) { model in
-                    Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
+                    let label = modelPickerLabel(model, dupNames: dupNames)
+                    Text(L10n.text(label)).font(.app(.body)).tag(model.path)
+                    if let variant = model.glpVariant(in: server.allModels) {
+                        Text(verbatim: label + "+glp").font(.app(.body)).tag(variant.tag)
+                    }
                 }
             }
         }
@@ -638,8 +642,7 @@ struct StatusMenuView: View {
     /// LAN selection.
     private var trayModelSelection: Binding<String> {
         Binding(
-            get: { ChatModelSelection.tag(localPath: appState.selectedModelPath,
-                                          lanChatModelId: server.lanChatModelId) },
+            get: { appState.chatModelTag },
             // Applying a pick is `AppState.applyChatModelPick` — one method,
             // shared with the chat window's pill and the ⌘L palette.
             set: { picked in appState.applyChatModelPick(picked) }
@@ -741,7 +744,7 @@ struct StatusMenuView: View {
                         .padding(.vertical, 1)
                         .background(.quaternary)
                         .clipShape(Capsule())
-                        .help("KV cache stored at \(info.kvQuant)-bit")
+                        .help("KV cache stored at \(kv.dropFirst(2))-bit")
                 }
                 // Speculative-decoding speedup badge (DFlash family / MTP / drafter).
                 if let badge = info.specDecodeBadge {

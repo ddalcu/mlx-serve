@@ -32,7 +32,7 @@ pub const Live = struct {
 pub fn canTick(a: std.mem.Allocator, body: []const u8, e: *Engine) bool {
     const t = e.table;
     // CUDA fixes the memory limit for one request before the first tick.
-    return e.caps.pcm_stream and !mlx.cudaAvailable() and t.size >= @sizeOf(abi.MediaTable) and t.pcm_tick != null and
+    return e.caps.pcm_stream and !mlx.cudaAvailable() and t.size >= @offsetOf(abi.MediaTable, "speech_batch") and t.pcm_tick != null and
         t.set_loras == null and sse.bodyWantsTrue(body, "stream") and wantsPcm(a, body);
 }
 
@@ -150,8 +150,51 @@ fn wantsPcm(a: std.mem.Allocator, body: []const u8) bool {
     return f == .string and std.mem.eql(u8, f.string, "pcm");
 }
 
-/// One queued request of a merged decision pass.
-pub const Queued = struct { allocator: std.mem.Allocator, conn: *Conn, body: []const u8 };
+/// Streamed WAVs keep their own progress channel. Requests needing the
+/// normal PCM, adapter or warm-up handling stay on the single-job path.
+pub fn speechJoinBytes(a: std.mem.Allocator, body: []const u8, e: *Engine) u64 {
+    const t = e.table;
+    if (t.size < @sizeOf(abi.MediaTable) or t.speech_batch == null or t.set_loras != null or t.extras != null or
+        e.caps.pcm_stream or !e.caps.routes.speech or !mlx.metalKernelsAvailable()) return 0;
+    const join = t.speech_join_bytes orelse return 0;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return 0;
+    defer parsed.deinit();
+    if (parsed.value != .object) return 0;
+    const obj = parsed.value.object;
+    for (obj.keys()) |k| if (std.mem.startsWith(u8, k, "lora_") or std.mem.eql(u8, k, "warm_only")) return 0;
+    if (obj.get("response_format")) |format| if (format != .string or !std.mem.eql(u8, format.string, "wav")) return 0;
+    return join(e.handle, .of(body));
+}
+
+fn speechDone(ctx: *anyopaque, verdict: abi.Verdict, wav: abi.Str) callconv(.c) void {
+    const j: *Job = @ptrCast(@alignCast(ctx));
+    if (j.sink.left or j.sink.prog.cancelled()) return;
+    const v = if (verdict.isOk() and mlx.errorPending()) abi.Verdict.refuse(.failed, "generation failed") else verdict;
+    (if (v.isOk()) j.send(.audio, wav.slice(), "") else j.fail(v)) catch |err|
+        log.warn("[gen] speech response not sent: {s}\n", .{@errorName(err)});
+}
+
+pub fn handleSpeakers(e: *Engine, model_id: []const u8, queued: []const Queued) void {
+    var speakers: [abi.max_speakers]abi.SpeechJob = undefined;
+    var n: usize = 0;
+    for (queued) |q| {
+        const live = q.live.?;
+        const j = &live.job;
+        // Even a disconnected owner must resume for its lane to be released.
+        if (live.state == null) {
+            if (q.conn.peerClosed()) continue;
+            j.* = Job.init(q.allocator, q.conn, q.body, model_id, true);
+            j.wire();
+            j.req.dir = &e.pack;
+        }
+        speakers[n] = .{ .request = &j.req, .state = &live.state, .progress = j.sink.progress(), .ctx = j, .finish = speechDone };
+        n += 1;
+    }
+    if (n != 0) e.table.speech_batch.?(e.handle, .of(speakers[0..n]));
+}
+
+/// One queued request of a merged pass.
+pub const Queued = struct { allocator: std.mem.Allocator, conn: *Conn, body: []const u8, live: ?*Live = null };
 
 /// Decision requests queued together, answered in one `step_batch` pass (one verdict and result each); a table
 /// without `step_batch` answers them one by one.
@@ -410,19 +453,7 @@ const Sink = struct {
     fn writePcm(self: *Sink, pcm: []const u8) !void {
         if (pcm.len == 0) return;
         try self.begin();
-        const conn = self.sctx.conn;
-        if (self.sctx.stream) {
-            const encoder = std.base64.standard.Encoder;
-            const data = try std.heap.c_allocator.alloc(u8, encoder.calcSize(pcm.len));
-            defer std.heap.c_allocator.free(data);
-            try conn.writeAllNoFlush("data: {\"type\":\"audio\",\"format\":\"pcm16\",\"sample_rate\":24000,\"data\":\"");
-            try conn.writeAllNoFlush(encoder.encode(data, pcm));
-            return conn.writeAll("\"}\n\n");
-        }
-        var size: [24]u8 = undefined;
-        try conn.writeAllNoFlush(try std.fmt.bufPrint(&size, "{x}\r\n", .{pcm.len}));
-        try conn.writeAllNoFlush(pcm);
-        try conn.writeAll("\r\n");
+        try gen.sendAudioFrame(std.heap.c_allocator, self.sctx.conn, self.sctx.stream, 24000, pcm);
     }
 
     fn begin(self: *Sink) !void {
@@ -432,7 +463,7 @@ const Sink = struct {
             try self.sctx.conn.writeAll(sse.headers);
             self.sctx.conn.sse_headers_sent = true;
         } else if (self.live) {
-            try self.sctx.conn.writeAll("HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+            try self.sctx.conn.writeAll(gen.PCM_STREAM_HEAD);
         }
     }
 
@@ -611,6 +642,57 @@ test "plugin arm: the reserve is the table's request bill as is, below the load 
         Fake.request_peak = peak;
         try testing.expectEqual(peak, e.requestPeak("{}"));
     }
+}
+
+test "plugin arm: grouped speech keeps progress, WAVs and refusals with their owners" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Run = struct {
+        fn joinBytes(_: *const anyopaque, _: abi.Str) callconv(.c) u64 {
+            return 7;
+        }
+        fn batch(_: *anyopaque, items: abi.Span(abi.SpeechJob)) callconv(.c) void {
+            const callers = items.slice();
+            const p = callers[0].progress;
+            p.report(p.ctx, .of("Generating audio"), 8, 0);
+            const rejected = callers[1];
+            rejected.finish(rejected.ctx, .refuse(.unsupported, "invalid reference"), .{});
+            callers[0].finish(callers[0].ctx, .ok, .of("WAVE"));
+        }
+
+        fn run(conns: *[2]Conn, eng: *Engine, al: std.mem.Allocator) void {
+            var live: [2]Live = @splat(.{});
+            handleSpeakers(eng, "voices", &.{
+                .{ .allocator = al, .conn = &conns[0], .live = &live[0], .body = "{\"stream\":true}" },
+                .{ .allocator = al, .conn = &conns[1], .live = &live[1], .body = "{}" },
+            });
+        }
+    };
+    var t = Fake.table(.audio, false);
+    t.speech_batch = Run.batch;
+    t.speech_join_bytes = Run.joinBytes;
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    try testing.expectEqual(if (mlx.metalKernelsAvailable()) @as(u64, 7) else 0, speechJoinBytes(a, "{}", e));
+    t.speech_join_bytes = null;
+    try testing.expectEqual(0, speechJoinBytes(a, "{}", e));
+    t.speech_join_bytes = Run.joinBytes;
+    var metrics = metrics_mod.Metrics.init();
+    server_mod.g_metrics = &metrics;
+    defer server_mod.g_metrics = null;
+    try testing.expectEqual(0, speechJoinBytes(a, "{\"response_format\":\"pcm\"}", e));
+    try testing.expectEqual(0, speechJoinBytes(a, "{\"lora_path\":\"test\"}", e));
+    try testing.expectEqual(0, speechJoinBytes(a, "{\"warm_only\":true}", e));
+    const got = try captureMany(a, 2, Run.run, .{ e, a });
+    defer for (got) |g| a.free(g);
+    try testing.expect(std.mem.indexOf(u8, got[0], "Generating audio") != null);
+    try testing.expect(std.mem.indexOf(u8, got[0], "V0FWRQ==") != null);
+    try testing.expect(std.mem.indexOf(u8, got[0], "invalid reference") == null);
+    const bad = try capture(a, sendErr, .{ 400, "invalid reference" });
+    defer a.free(bad);
+    try testing.expectEqualStrings(bad, got[1]);
 }
 
 test "plugin arm: merged decision requests run as one batch, each answered with its own body or composed refusal" {

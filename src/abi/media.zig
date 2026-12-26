@@ -63,6 +63,13 @@ pub const Machine = extern struct {
     /// Host RAM in bytes, total and what the OS will grant now (free + file-backed + purgeable); 0 = unknown.
     ram_total: u64 = 0,
     ram_available: u64 = 0,
+    /// CUDA with FP8 tensor cores, and `--no-w8a8` not given: a media DiT may load as MXFP8 copies instead. Read it
+    /// through `takesMxfp8`: an older host's `Machine` ends before it.
+    mxfp8: bool = false,
+
+    pub fn takesMxfp8(m: *const Machine) bool {
+        return m.size >= @offsetOf(Machine, "mxfp8") + @sizeOf(bool) and m.mxfp8;
+    }
 };
 
 /// Valid during `load` only.
@@ -162,6 +169,20 @@ pub const Progress = extern struct {
     pcm: ?*const fn (ctx: ?*anyopaque, bytes: Str) callconv(.c) bool = null,
 };
 
+/// Each speaker has its own cancellation and completion. The result is
+/// valid only during finish. The plugin sets state to resume the caller
+/// on the next tick. On completion it clears state and calls finish once.
+pub const SpeechJob = extern struct {
+    size: u32 = @sizeOf(SpeechJob),
+    request: *const Request,
+    state: *?*anyopaque,
+    progress: Progress,
+    ctx: *anyopaque,
+    finish: *const fn (*anyopaque, Verdict, Str) callconv(.c) void,
+};
+
+pub const max_speakers = 8;
+
 /// A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps` and the bills never reach MLX.
 pub const MediaTable = extern struct {
     size: u32 = @sizeOf(MediaTable),
@@ -199,6 +220,11 @@ pub const MediaTable = extern struct {
     /// Raw PCM only. Advance one frame on the inference thread. Null state
     /// starts a stream. Release and clear it at EOS, cancellation or error.
     pcm_tick: ?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict = null,
+    /// Advance up to max_speakers WAV jobs on one model. Optional tail.
+    speech_batch: ?*const fn (*anyopaque, Span(SpeechJob)) callconv(.c) void = null,
+    /// What this request takes joining a running `speech_batch`, in bytes; 0 = it runs on its own. Asked before
+    /// choosing the frame scheduler: read-only, no MLX calls.
+    speech_join_bytes: ?*const fn (*const anyopaque, body: Str) callconv(.c) u64 = null,
     pub const min_size = @offsetOf(MediaTable, "pcm_tick");
 };
 
@@ -211,7 +237,7 @@ test "abi media: every struct opens with its size" {
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);
     }
-    inline for (.{ Routes, MediaCaps, Machine, LoadCtx, Lora, Message, Request, PreviewOpts, PreviewFrame, Progress, MediaTable }) |T|
+    inline for (.{ Routes, MediaCaps, Machine, LoadCtx, Lora, Message, Request, PreviewOpts, PreviewFrame, Progress, SpeechJob, MediaTable }) |T|
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
 }
 

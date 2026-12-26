@@ -185,7 +185,20 @@ pub const Caps = packed struct(u64) {
     /// Take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it the host refuses media
     /// for a `ModelTable.dist` plugin on a tensor group.
     tensor_media: bool = false,
-    _: u22 = 0,
+    /// Opts into double-buffered next-group SSD prefetch on `Streamed.openPack` / `packBytes` (used by `moe.zig`
+    /// `sortedGroups`). Plugins with their own streamed loop leave this unset so they keep one transient window.
+    experts_stream_prefetch: bool = false,
+    /// On a tensor group with one live request, rank zero may check drafts with `Mode.verify`. Its next position tells
+    /// each worker how many of the first rows stay, at least one: the host cuts the worker's KV and restores its
+    /// recurrent state from `StateSlot.state_seq` and `.conv_input`, so every recurrent layer files both.
+    tensor_follows_verify: bool = false,
+    /// Every drafter this load can use runs on every rank of a tensor group: a rank loads its own part of it and takes
+    /// rank zero's draft steps in order. The host binds no sidecar drafter there.
+    tensor_drafts: bool = false,
+    /// With `ablation`: the plugin reads `Ablation.rows`, `reads` and `sites`. Without it the host refuses a profile that
+    /// has layers or names its writes.
+    ablation_layers: bool = false,
+    _: u18 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -913,10 +926,12 @@ pub const Forward = extern struct {
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
 /// unit direction from everything it writes to the residual stream (the embedding and each sublayer's output), so
-/// `y <- y - s (y . r) r`. The arrays are the host's, valid for the call.
+/// `y <- y - s (y . r) r`; a layered table gives each layer its own write `r` and read `q`. The arrays are the host's,
+/// valid for the call.
 pub const Ablation = extern struct {
     size: u32 = @sizeOf(Ablation),
-    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry.
+    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry, or `[slots, R, hidden]` as given with
+    /// `rows`.
     directions: Array = .{},
     /// One per slot, in [0, 30]; 0 = that slot is not ablated.
     strengths: Span(f32) = .{},
@@ -925,7 +940,20 @@ pub const Ablation = extern struct {
     /// One per slot: 1 when it shares the unablated requests' cache. It continues plain rows, never an isolated slot's,
     /// and its own rows count as plain. Empty or 0 = isolated.
     shared: Span(u8) = .{},
+    /// Layered tables: one per slot, the rows of `directions` (`[slots, R, hidden]`) it uses, row 0 the embedding and
+    /// row `l + 1` layer `l`'s writes (a layer past them is not ablated); 0 = its row 0 for every write. A layered
+    /// row is used as given (its norm scales that layer); empty = the `[slots, hidden]` table of unit rows.
+    rows: Span(u32) = .{},
+    /// With `rows`: the unit read directions, the shape of `directions`, so a write loses `s (y . q) r`.
+    reads: Array = .{},
+    /// One per slot: the writes it ablates (`ablation_site_*` bits); empty or 0 = every write.
+    sites: Span(u8) = .{},
 };
+
+pub const ablation_site_embed: u8 = 1;
+pub const ablation_site_attn: u8 = 2;
+pub const ablation_site_ffn: u8 = 4;
+pub const ablation_site_engram: u8 = 8;
 
 /// The engine's calls a forward makes at a layer's projections: each returns true with new references in its outputs
 /// when it computed them from input `x` (`[1, rows, hidden]`), false to leave them to the model.
@@ -1258,6 +1286,8 @@ pub const HeadHooks = extern struct {
 /// it; the host then drops the rows past it (a verify's rejected drafts) and moves its position to it. A model may
 /// append every verified row or only the kept ones, never fewer. It rewinds only its own state (recurrent state,
 /// histories, the drafter's source row). A round that breaks the rule fails the request.
+/// A slot's rounds can resume after plain steps, batched ones too: the drafter's own state may then end before
+/// `f.positions[0]`. That is no error: the model never drafts from such rows, it starts that state anew.
 pub const NativeDrafter = extern struct {
     size: u32 = @sizeOf(NativeDrafter),
     /// One greedy round on the model's own state: `f.tokens` is the committed token `t1` (not yet in the state, which
@@ -1413,6 +1443,15 @@ pub const SpeechSampling = extern struct {
     order: Span(u32) = .{},
 };
 
+/// Independent inputs and caller-owned code buffer for one speaker.
+pub const SpeechFrame = extern struct {
+    size: u32 = @sizeOf(SpeechFrame),
+    hidden: Array,
+    how: SpeechSampling,
+    history: Span(u32),
+    out: [*]u32,
+};
+
 /// Speech output (`Parsed.speech`); every hook runs on the inference thread.
 pub const SpeechHooks = extern struct {
     size: u32 = @sizeOf(SpeechHooks),
@@ -1426,6 +1465,15 @@ pub const SpeechHooks = extern struct {
     codec_open: *const fn (m: *anyopaque, out: *Handle) callconv(.c) Verdict,
     codec_push: *const fn (m: *anyopaque, h: Handle, codes: Span(u32), finish: bool, out: [*]f32, cap: usize, len: *usize) callconv(.c) Verdict,
     codec_close: *const fn (m: *anyopaque, h: Handle) callconv(.c) void,
+    /// Like frame for up to max_frames speakers on this model, one row per speaker.
+    frames: ?*const fn (m: *anyopaque, rows: Span(SpeechFrame)) callconv(.c) Verdict = null,
+
+    pub const min_size = @offsetOf(SpeechHooks, "frames");
+    pub const max_frames = 8;
+
+    pub fn framesOf(h: *const SpeechHooks) @FieldType(SpeechHooks, "frames") {
+        return if (h.size >= @sizeOf(SpeechHooks)) h.frames else null;
+    }
 };
 
 pub const EmbedHooks = extern struct {
@@ -1661,9 +1709,30 @@ test "abi plugin: an older plugin's caps word ends at tensor_batched, and reads 
 }
 
 test "abi plugin: an older plugin's caps word ends at dflash_flat_verify, and reads tensor_media unset" {
-    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "experts_stream_prefetch"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "experts_stream_prefetch") + 1, @bitOffsetOf(Caps, "tensor_follows_verify"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_media")) - 1);
-    try testing.expect(older.dflash_flat_verify and !older.tensor_media);
+    try testing.expect(older.dflash_flat_verify and !older.tensor_media and !older.experts_stream_prefetch);
+    const pre_prefetch: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "experts_stream_prefetch")) - 1);
+    try testing.expect(pre_prefetch.tensor_media and !pre_prefetch.experts_stream_prefetch);
+}
+
+test "abi plugin: an older plugin's caps word ends at experts_stream_prefetch, and reads tensor_follows_verify unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_follows_verify") + 1, @bitOffsetOf(Caps, "tensor_drafts"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_follows_verify")) - 1);
+    try testing.expect(older.experts_stream_prefetch and !older.tensor_follows_verify);
+}
+
+test "abi plugin: an older plugin's caps word ends at tensor_follows_verify, and reads tensor_drafts unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "ablation_layers"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_drafts")) - 1);
+    try testing.expect(older.tensor_follows_verify and !older.tensor_drafts);
+}
+
+test "abi plugin: an older plugin's caps word ends at tensor_drafts, and reads ablation_layers unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "ablation_layers") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "ablation_layers")) - 1);
+    try testing.expect(older.tensor_drafts and !older.ablation_layers);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

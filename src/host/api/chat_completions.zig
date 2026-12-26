@@ -640,6 +640,7 @@ pub fn handleChatCompletions(
         switch (kq.scheme) {
             .off => log.info("  kv-quant override: off (per-request)\n", .{}),
             .affine => log.info("  kv-quant override: affine {d}-bit (per-request)\n", .{kq.bits}),
+            .sym_i8 => log.info("  kv-quant override: sym_i8 {d}-bit (gs={d}, per-request)\n", .{ kq.bits, kq.group_size }),
         }
     }
     const kv_attn_explicit = parseKvAttnExplicit(root);

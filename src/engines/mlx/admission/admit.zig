@@ -16,6 +16,7 @@ const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.z
 const explicitPrefillChunk = @import("prefill_chunk.zig").explicitPrefillChunk;
 const qsaScoreFusedOffGuard = @import("bills_test.zig").qsaScoreFusedOffGuard;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
+const billedKvBits = @import("bills.zig").billedKvBits;
 const prefillNeededAtChunk = @import("prefill_chunk.zig").prefillNeededAtChunk;
 const perRequestPrefillChunkEnabled = @import("prefill_chunk.zig").perRequestPrefillChunkEnabled;
 const chooseRequestPrefillChunk = @import("prefill_chunk.zig").chooseRequestPrefillChunk;
@@ -43,7 +44,7 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const seq: u64 = @intCast(prompt_len);
 
     const kv_cfg: transformer_mod.KVQuantConfig = kv_override orelse configuredKvQuantFor(config);
-    const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
+    const kv_bits: u64 = billedKvBits(kv_cfg);
     // Available = the lesser of Metal's static working-set max and what is physically reachable
     // now (#64). Read before the width is chosen: on a per-request arch the width is a function of it.
     const active_mem = system.memoryNow().active;
@@ -397,7 +398,7 @@ test "the ceiling, the headroom, the bill and the load figure read the one plant
     try t.expectEqual(53 * GB, @import("prefill_chunk.zig").prefillHeadroomNow(&cfg, 0));
     try t.expectEqual(53 * GB, prefillAdmissionBill(&cfg, 1024, 64, null, null, .{}).available);
     try t.expectEqual(7 * GB, @import("../runtime/preflight.zig").mlxActiveBytes());
-    try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()) -| 7 * GB, @import("../../../sdk/media/job.zig").gpuHeadroom());
+    if (!mlx.noGpuBackend()) try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()) -| 7 * GB, @import("../../../sdk/media/job.zig").gpuHeadroom());
     try t.expectEqual(40 * GB, system.getLoadAvailableMemBytes());
 
     // A warm persistent SSM pool is reclaimable MLX cache already counted in `active + pool`;

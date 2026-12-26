@@ -62,6 +62,30 @@ try {
   assert.equal((await wait('speech.started',2)).interrupt,true)
   assert.match((await wait('transcript.final',2)).text,/blue jacket/i)
   assert.equal(events.filter(e=>e.type==='speech.started').length,2,'echo triggered interruption')
+  // A burst can queue both endpoints before a partial finishes. Neither
+  // complete utterance can be superseded by the following one.
+  for (let turn=3; turn<=4; turn++) for (const frame of frames) ws.send(frame)
+  await wait('transcript.final',4)
+  const finals = events.filter(e=>e.type==='transcript.final')
+  assert.deepEqual(finals.map(e=>e.turn), [1,2,3,4])
+  for (const e of finals.slice(2)) assert.match(e.text,/blue jacket/i)
+  for (const turn of [2,3,4]) {
+    const stop = events.findIndex(e=>e.turn===turn && e.type==='speech.stopped')
+    assert.ok(stop>=0 && stop<events.indexOf(finals[turn-1]))
+    assert.ok(!events.slice(stop).some(e=>e.turn===turn && e.type==='transcript.partial'),
+      'stale caption after endpoint of turn '+turn)
+  }
+  // Five voiced frames trigger a partial at 640 ms, but the endpoint
+  // discards the turn because fewer than seven voiced frames survived.
+  const loud = frames.find(f=>f.reduce((sum,x)=>sum+x*x,0) > 320 * 1000**2)
+  assert.ok(loud)
+  const quiet = new Int16Array(320)
+  for(let i=0;i<60;i++) ws.send(i<3 || i===18 || i===34 ? loud : quiet)
+  assert.equal((await wait('speech.stopped',5)).discarded,true)
+  for(const frame of frames) ws.send(frame)
+  assert.match((await wait('transcript.final',6)).text,/morning train/i)
+  const discarded = events.findIndex(e=>e.type==='speech.stopped' && e.turn===5)
+  assert.ok(!events.slice(discarded).some(e=>e.turn===5 && e.type.startsWith('transcript.')))
   const closed = new Promise(resolve => { ws.onclose = resolve })
   ws.send(new Uint8Array(10))
   assert.equal((await closed).code, 1002)

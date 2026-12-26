@@ -299,7 +299,8 @@ pub const LoadedModel = struct {
     /// summed at load time. Zero for non-`.ready` entries.
     bytes_resident: u64,
     /// MLX bytes the load added, measured at ready: above `bytes_resident` when the model fills its own cache
-    /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees.
+    /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees. A media model's are
+    /// measured on CUDA only, and again after each job (`noteMediaBytes`).
     bytes_live: u64 = 0,
     /// Estimated bytes reserved against `ModelRegistry.reserved_bytes` while
     /// this entry is mid-load (`.loading`). Lets concurrent loaders see this
@@ -742,7 +743,7 @@ pub const ModelRegistry = struct {
         if (base.len == 0) return error.InvalidModelPath;
         const stem = if (std.mem.endsWith(u8, base, ".gguf") and base.len > ".gguf".len) base[0 .. base.len - ".gguf".len] else base;
         var hub_buf: [256]u8 = undefined;
-        const reg_id = id orelse hubCacheRepoId(&hub_buf, trimmed) orelse stem;
+        const reg_id = id orelse model_mod.hubCacheRepoId(&hub_buf, trimmed) orelse stem;
 
         // Fast path: already registered (discovered, --model, or a previous
         // register-by-path). No filesystem touch.
@@ -1362,6 +1363,51 @@ pub const ModelRegistry = struct {
         return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
     }
 
+    /// `lm`'s media job, or its load, moved MLX's active memory from `before` to `after`.
+    pub fn noteMediaBytes(self: *ModelRegistry, io: std.Io, lm: *LoadedModel, before: u64, after: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        // The job may have released another model's set: never less than what this one keeps.
+        lm.bytes_live = @max((lm.bytes_live +| after) -| before, keptSetBytes(lm) orelse 0);
+        self.dropReleasedSetsLocked(lm);
+    }
+
+    /// Frees every media model's idle kept set but the one at plugin handle `keep`; returns the bytes released.
+    pub fn releaseMediaSets(self: *ModelRegistry, io: std.Io, keep: ?*const anyopaque) u64 {
+        const freed = gen_mod.releaseMediaResidency(keep);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.dropReleasedSetsLocked(null);
+        return freed;
+    }
+
+    /// A set can go outside its own model's job, where no measure sees it. `measured` keeps its measure: a load that
+    /// failed can leave bytes without a set.
+    fn dropReleasedSetsLocked(self: *ModelRegistry, measured: ?*const LoadedModel) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.* != measured and keptSetBytes(e.*) == 0) {
+            e.*.bytes_live = 0;
+        };
+    }
+
+    /// Null for a model whose engine keeps no set. Inference thread only, like every change to a set.
+    fn keptSetBytes(lm: *const LoadedModel) ?u64 {
+        return gen_mod.residentSetBytes((lm.media_plugin orelse return null).handle);
+    }
+
+    /// MLX bytes reserved for the loaded models beside `job`. A lazy load's own measure can miss most of its weights.
+    pub fn bytesBeside(self: *ModelRegistry, io: std.Io, job: *const LoadedModel) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var bytes: u64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
+            if (e.* == job or e.*.servesGguf()) continue;
+            if (e.*.state == .ready or e.*.state == .evicting) bytes +|= liveBytesFreed(e.*);
+        }
+        return bytes;
+    }
+
     /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
     /// as make it fit, none when it already fits or when even all of them cannot. Marks each
     /// `.evicting` into `out`. Engines serving mmapped files (llama.cpp) are skipped: their
@@ -1556,26 +1602,6 @@ fn makeReadyStub(reg: *ModelRegistry, id: []const u8, bytes: u64) !*LoadedModel 
     defer reg.mutex.unlock(reg.io);
     reg.markReadyLocked(stub, bytes);
     return stub;
-}
-
-/// `<org>/<repo>` for a Hugging Face hub-cache snapshot (`…/models--<org>--<repo>/snapshots/<40-hex commit>`), else
-/// null: the folder's own name there is the commit, which `/v1/models` would list as the model's id.
-fn hubCacheRepoId(buf: []u8, path: []const u8) ?[]const u8 {
-    const commit = std.fs.path.basename(path);
-    if (commit.len != 40) return null;
-    for (commit) |c| if (!std.ascii.isHex(c)) return null;
-    const snapshots = std.fs.path.dirname(path) orelse return null;
-    if (!std.mem.eql(u8, std.fs.path.basename(snapshots), "snapshots")) return null;
-    const repo_dir = std.fs.path.basename(std.fs.path.dirname(snapshots) orelse return null);
-    const prefix = "models--";
-    if (!std.mem.startsWith(u8, repo_dir, prefix) or repo_dir.len == prefix.len) return null;
-    const name = repo_dir[prefix.len..];
-    if (name.len > buf.len) return null;
-    @memcpy(buf[0..name.len], name);
-    const sep = std.mem.indexOf(u8, name, "--") orelse return buf[0..name.len];
-    buf[sep] = '/';
-    @memmove(buf[sep + 1 .. name.len - 1], name[sep + 2 ..]);
-    return buf[0 .. name.len - 1];
 }
 
 test "ModelRegistry: init/deinit empty" {
@@ -1797,10 +1823,10 @@ test "ModelRegistry: a Hugging Face hub-cache snapshot registers under its repo 
 
     var id_buf: [256]u8 = undefined;
     // No org; a folder that is not a commit, or not under `snapshots`, keeps its own name.
-    try testing.expectEqualStrings("gpt2", hubCacheRepoId(&id_buf, "/c/hub/models--gpt2/snapshots/ed79daeb7c1adab095e5079c4552ae678398eb8f").?);
-    try testing.expect(hubCacheRepoId(&id_buf, "/c/hub/models--a--b/snapshots/main") == null);
-    try testing.expect(hubCacheRepoId(&id_buf, "/m/models--a--b/ed79daeb7c1adab095e5079c4552ae678398eb8f") == null);
-    try testing.expect(hubCacheRepoId(&id_buf, "/m/a/snapshots/ed79daeb7c1adab095e5079c4552ae678398eb8f") == null);
+    try testing.expectEqualStrings("gpt2", model_mod.hubCacheRepoId(&id_buf, "/c/hub/models--gpt2/snapshots/ed79daeb7c1adab095e5079c4552ae678398eb8f").?);
+    try testing.expect(model_mod.hubCacheRepoId(&id_buf, "/c/hub/models--a--b/snapshots/main") == null);
+    try testing.expect(model_mod.hubCacheRepoId(&id_buf, "/m/models--a--b/ed79daeb7c1adab095e5079c4552ae678398eb8f") == null);
+    try testing.expect(model_mod.hubCacheRepoId(&id_buf, "/m/a/snapshots/ed79daeb7c1adab095e5079c4552ae678398eb8f") == null);
 }
 
 test "LoadedModel: a reload frees the CPU state the previous load left behind" {
@@ -2329,6 +2355,25 @@ test "planEvictions: an idle victim's prefix cache counts as freed live memory (
     // 95 live = a's 40 weights + its 50-byte cache + 5: evicting a leaves 5 + 50 <= 100.
     try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(b.id, &buf, 95));
     try testing.expectEqualStrings("a", buf[0].id);
+}
+
+test "bytesBeside counts every other loaded model at its bill or its measure, whichever is larger" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 4, 100, null);
+    defer reg.deinit();
+    const job = try makeReadyStub(reg, "job", 40);
+    try testing.expectEqual(@as(u64, 0), reg.bytesBeside(io, job));
+    const lazy = try makeReadyStub(reg, "lazy", 15);
+    lazy.bytes_live = 7;
+    const cache = try makeReadyStub(reg, "cache", 10);
+    reg.noteMediaBytes(io, cache, 20, 40);
+    reg.noteMediaBytes(io, cache, 60, 58);
+    try testing.expectEqual(@as(u64, 15 + 18), reg.bytesBeside(io, job));
+    // A model on its way out holds its memory until the inference thread unloads it.
+    reg.mutex.lockUncancelable(io);
+    reg.markEvictingLocked(lazy);
+    reg.mutex.unlock(io);
+    try testing.expectEqual(@as(u64, 15 + 18), reg.bytesBeside(io, job));
 }
 
 test "planEvictions: a victim frees the live bytes its load measured, not just its bill (#1064)" {

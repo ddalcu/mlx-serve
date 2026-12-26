@@ -15,10 +15,11 @@ enum VoiceEngine: String, Codable, CaseIterable, Sendable {
     case phonon
     /// LFM3-Audio / Omni's own voices (19 languages, female and male).
     case lfm3
+    case customTTS = "custom"
 
     /// What Settings and an agent's voice menu offer. `.system` stays for saved agents and as the fallback that keeps
     /// a failed synthesis from going silent; a saved global `.system` reads as Kokoro.
-    static let selectable: [VoiceEngine] = [.clone, .kokoro, .lfm3, .phonon]
+    static let selectable: [VoiceEngine] = [.clone, .kokoro, .lfm3, .phonon, .customTTS]
 
     var label: String {
         switch self {
@@ -26,9 +27,18 @@ enum VoiceEngine: String, Codable, CaseIterable, Sendable {
         case .clone: return "My cloned voice"
         case .kokoro: return "Kokoro (fast, built-in voices)"
         case .phonon: return "Phonon (English)"
+        case .customTTS: return "Custom TTS"
         case .lfm3: return "LFM3 (19 languages)"
         }
     }
+}
+
+struct CustomVoice: Codable, Equatable, Hashable, Sendable {
+    var model: String
+    var voice = ""
+    var instructions = ""
+    var language = ""
+    var seed: UInt64?
 }
 
 struct ServerOptions: Codable, Equatable {
@@ -108,7 +118,9 @@ struct ServerOptions: Codable, Equatable {
     // Speculative decoding (server-launch flags)
     var enablePLD: Bool = true          // --pld is default-on now (CLI flips with --no-pld)
     var pldDraftLen: Int = 5
+    static let pldDraftLenRange = 1...16
     var pldKeyLen: Int = 3
+    static let pldKeyLenRange = 1...8
 
     /// Native multi-token prediction (Qwen 3.5/3.6 checkpoints that ship a
     /// trained `mtp/` sidecar head). Default ON, mirroring the server — the head
@@ -119,6 +131,7 @@ struct ServerOptions: Codable, Equatable {
     /// flag so the server tunes depth from measured acceptance. An explicit
     /// value emits `--mtp-max-depth`; the planner may choose a lower depth.
     var mtpDepth: Int = 0
+    static let mtpDepthRange = 1...6
     /// Decode attention requant, TRI-STATE: nil = the server's own default
     /// (laguna-class dense attention requants ON, DeepSeek-V4's comp_in
     /// requant stays dense — its characterization found answer movement, so
@@ -181,6 +194,7 @@ struct ServerOptions: Codable, Equatable {
     /// `--ane-slots`: requests each Neural Engine model runs at once. Slots share the weights and
     /// the engines, so they split one stream's speed; each adds its own KV and state.
     var aneSlots: Int = 1
+    static let aneSlotsRange = 1...4
 
     // Performance (server-launch flags)
     /// Sizes the queue and limits admission during prefill. Decode batches independently.
@@ -232,6 +246,7 @@ struct ServerOptions: Codable, Equatable {
     /// oldest gets evicted. Set to 1 to keep exactly one model loaded at a
     /// time — every switch unloads the previous model first.
     var maxResidentModels: Int = 3
+    static let maxResidentModelsRange = 1...8
     /// Idle-eviction window (`--idle-evict-secs`), in seconds. 0 = off, the
     /// server's own default. The registry unloads a model that has served
     /// nothing for this long; the next request pays a cold load. Seconds off a
@@ -267,20 +282,25 @@ struct ServerOptions: Codable, Equatable {
     /// `toCLIArgs` omits the flag at this value, so a mismatch would silently
     /// run the server's default instead.
     var llamaCacheEntries: Int = 4
+    static let llamaCacheEntriesRange = 1...8
     /// Draft tokens per MTP round for a GGUF with an MTP head (its own, or an
     /// `mtp-*.gguf` beside it); 0 = off. Default 2 mirrors `LlamaSettings.mtp_drafts`.
     var llamaMtpDrafts: Int = 2
+    static let llamaMtpDraftsRange = 0...8
     /// llama.cpp prefill batch in tokens; 0 = libllama's default (512).
     var llamaUbatch: Int = 0
+    static let llamaUbatchPresets = [1024, 2048, 4096]
 
     // MARK: All engines
     /// Per-LoadedModel LRU cache of chat-template render + tokenize
     /// results. Applies to MLX and llama.cpp — same handler
     /// boundary on every path. 0 disables.
     var tokenizeCacheEntries: Int = 4
+    static let tokenizeCacheEntriesRange = 0...32
     /// `--prefill-chunk` (MLX): the widest prefill chunk in tokens, a ceiling the
     /// model's own cap still applies below. 0 = the server sizes it for this Mac (flag absent).
     var prefillChunk: Int = 0
+    static let prefillChunkPresets = [1024, 2048, 4096, 8192, 16384, 32768]
 
     // MARK: Per-request defaults (apply immediately, no restart)
     // 16384, not 4096: a thinking trace + agentic/code answer routinely blew
@@ -366,6 +386,7 @@ struct ServerOptions: Codable, Equatable {
     /// wrong one is a named 400 server-side, so the engine choice decides which
     /// field is sent rather than both being attempted.
     var voiceEngine: VoiceEngine = .kokoro
+    var customVoice = CustomVoice(model: "")
     /// Which Kokoro voice to speak with. A comma-separated list BLENDS voices
     /// (`"af_bella,af_sky"`) — the reference's own convention, passed through
     /// verbatim.
@@ -379,6 +400,9 @@ struct ServerOptions: Codable, Equatable {
     var wakePhrase: String = WakeWord.defaultPhrase
     /// Plays the soft loading cue while voice mode waits on the model or a tool call (app-side, live).
     var thinkingSound: Bool = true
+    static let voiceSilenceRange = 0.5...5.0
+    static let defaultVoiceSilenceTimeout: TimeInterval = 1.1
+    var voiceSilenceTimeout = Self.defaultVoiceSilenceTimeout
 
     // MARK: Transcribe (app-level, like the voice fields: never a launch flag)
     /// The chat model that writes a tray transcript's notes: a model path, ""
@@ -388,6 +412,7 @@ struct ServerOptions: Codable, Equatable {
     /// What turns speech into words: the Qwen3-ASR pack with its aligner and diarizer, or Nemotron 3.5 Transcribe
     /// alone (it times and tells speakers apart itself, and writes the notes).
     var transcribeEngine: TranscribeEngine = .combo
+    var dictation = DictationOptions()
     enum TranscribeEngine: String, Codable, CaseIterable, Identifiable {
         case combo, nemotron
         var id: String { rawValue }
@@ -429,6 +454,7 @@ struct ServerOptions: Codable, Equatable {
         case off
         case int4 = "4"
         case int8 = "8"
+        case sym8 = "sym8gs16"
         var id: String { rawValue }
         /// CLI flag value (`--kv-quant <x>`); same string the server parses.
         var cliValue: String { rawValue }
@@ -437,6 +463,7 @@ struct ServerOptions: Codable, Equatable {
             case .off:    return "Off (dense bf16)"
             case .int4:   return "4-bit (≈4× smaller KV)"
             case .int8:   return "8-bit (≈2× smaller KV)"
+            case .sym8:   return "8-bit symmetric (≈2× smaller KV)"
             }
         }
     }
@@ -1113,11 +1140,16 @@ extension ServerOptions {
             // stranding them on `.system` with a clip they already recorded.
             voiceEngine = (legacy && !voiceClonePath.isEmpty) ? .clone : .kokoro
         }
+        if let v = try? c.decode(CustomVoice.self, forKey: .customVoice) { customVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .kokoroVoice) { kokoroVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .lfm3Voice) { lfm3Voice = v }
+        if let v = try c.decodeIfPresent(Double.self, forKey: .voiceSilenceTimeout) {
+            voiceSilenceTimeout = min(Self.voiceSilenceRange.upperBound, max(Self.voiceSilenceRange.lowerBound, v))
+        }
         if let v = try c.decodeIfPresent(String.self, forKey: .wakePhrase) { wakePhrase = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .thinkingSound) { thinkingSound = v }
         if let v = try c.decodeIfPresent(TranscribeEngine.self, forKey: .transcribeEngine) { transcribeEngine = v }
+        if let v = try c.decodeIfPresent(DictationOptions.self, forKey: .dictation) { dictation = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .transcriptNotesModel) { transcriptNotesModel = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .transcriptAutoStopMinutes) { transcriptAutoStopMinutes = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .transcriptAutoStartCamera) { transcriptAutoStartCamera = v }

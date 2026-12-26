@@ -207,7 +207,7 @@ pub fn Parser(comptime kind: Kind) type {
                 c.tie_word_embeddings = v.bool;
             };
 
-            var p: abi.Parsed = .{ .caps = .{ .batches_decode = kind == .flint, .dflash_capture = true, .experts_stream = c.num_experts > 0 } };
+            var p: abi.Parsed = .{ .caps = .{ .batches_decode = kind == .flint, .dflash_capture = true, .experts_stream = c.num_experts > 0, .experts_stream_prefetch = c.num_experts > 0 } };
             p.cache.sliding_ring = sliding_ring.rows(c.sliding_window);
             const s = &p.shell;
             s.* = .{

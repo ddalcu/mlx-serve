@@ -124,6 +124,7 @@ final class APIClientLoadModelTests: XCTestCase {
     func testTrayShowsAQuantizedKvCache() {
         XCTAssertEqual(APIClient.parseModelInfo(["id": "a", "meta": ["kv_quant": "8"]]).kvBadge, "KV8")
         XCTAssertEqual(APIClient.parseModelInfo(["id": "a", "meta": ["kv_quant": "4"]]).kvBadge, "KV4")
+        XCTAssertEqual(APIClient.parseModelInfo(["id": "a", "meta": ["kv_quant": "sym8gs16"]]).kvBadge, "KV8")
         XCTAssertNil(APIClient.parseModelInfo(["id": "a", "meta": ["kv_quant": "off"]]).kvBadge)
         XCTAssertNil(APIClient.parseModelInfo(["id": "a", "meta": [:]]).kvBadge)
     }

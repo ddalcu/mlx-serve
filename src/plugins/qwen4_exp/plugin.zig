@@ -234,7 +234,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     };
 }
 
-const LoadFlags = struct { lm_head_mxfp8: ?bool = null, mtp: ?bool = null };
+const LoadFlags = struct { lm_head_mxfp8: ?bool = null, mtp: ?bool = null, vision: ?bool = null };
 
 fn parseLoadFlags(settings_json: []const u8) LoadFlags {
     if (settings_json.len == 0) return .{};
@@ -298,7 +298,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         if (config.of(ctx.parsed).expert_quant) return error.Qwen4OutsideStreamedExperts;
         const stream_s: mlx.mlx_stream = if (ctx.stream.ctx != null) .{ .ctx = ctx.stream.ctx } else mlx.gpuStream();
         m.cfg.stream_experts_override = st;
-        m.experts = try streamed.Streamed.openPack(gpa, ctx.model_dir.slice(), stream_s, st.slotRows(m.cfg.num_experts), true);
+        m.experts = try streamed.Streamed.openPack(gpa, ctx.model_dir.slice(), stream_s, st.slotRows(m.cfg.num_experts), true, ctx.parsed.caps.experts_stream_prefetch);
     };
     errdefer if (m.experts) |*x| x.close();
     const w8a8_wanted = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
@@ -770,8 +770,14 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     const c = config.of(p);
     const streaming = streamed.Setting.parse(settings.slice()) != null;
-    const mtp_bytes: u64 = if (!c.modelopt and parseLoadFlags(settings.slice()).mtp == false)
-        weights_load.mtpWeightBytes(std.Io.Threaded.global_single_threaded.io(), gpa, model_dir.slice())
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const flags = parseLoadFlags(settings.slice());
+    const mtp_bytes: u64 = if (!c.modelopt and flags.mtp == false)
+        weights_load.mtpWeightBytes(io, gpa, model_dir.slice())
+    else
+        0;
+    const vision_bytes: u64 = if (flags.vision == false)
+        weights_load.visionWeightBytes(io, gpa, model_dir.slice())
     else
         0;
     var ngram_bytes: u64 = 0;
@@ -783,8 +789,8 @@ fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings: abi.Str, sh
             ngram_bytes = bytes;
         } else |e| return Verdict.named(.failed, @errorName(e));
     }
-    const skip_bytes = ngram_bytes +| mtp_bytes;
-    if (skip_bytes > shards) return Verdict.named(.failed, if (ngram_bytes > 0) "InvalidEmbeddedNgramTable" else "InvalidMtpPayload");
+    const skip_bytes = ngram_bytes +| mtp_bytes +| vision_bytes;
+    if (skip_bytes > shards) return Verdict.named(.failed, if (ngram_bytes > 0) "InvalidEmbeddedNgramTable" else if (mtp_bytes > 0) "InvalidMtpPayload" else "InvalidVisionPayload");
     out.* = (shards - skip_bytes) +| if (streaming) @as(u64, 0) else prompt_int8.resident(prompt_int8.requested(c, settings.slice()));
     if (glp_stack.launchFor(model_dir.slice())) |armed| {
         defer glp_stack.releaseVector(armed.vector);
@@ -800,7 +806,8 @@ fn tryInspectEmbedded(model_dir: []const u8, spec: anytype) !u64 {
 
 /// The tiny pack the conformance suite runs: four layers (GDN and QSA attention), the PLE, bf16 weights.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
-    return .{ .files = try fixture.files(a, 7, .bf16) };
+    // MLX's CPU backend gathers a dense expert in f32 only.
+    return .{ .files = try fixture.files(a, 7, if (mlx.noGpuBackend()) .q4 else .bf16) };
 }
 
 // ── tests ──
@@ -829,11 +836,11 @@ test "qwen4_exp resident bill subtracts embedded MTP payload only for non-ModelO
     try @import("ple_table.zig").writeFixture(&td, .valid);
     const prev_idx = try td.dir.readFileAlloc(io, "model.safetensors.index.json", std.testing.allocator, .limited(64 << 10));
     defer std.testing.allocator.free(prev_idx);
-    const merged_idx = try std.fmt.allocPrint(std.testing.allocator, "{s},\"language_model.model.mtp.fc_hidden.weight\":\"model.safetensors\"}}}}", .{prev_idx[0 .. prev_idx.len - 2]});
+    const merged_idx = try std.fmt.allocPrint(std.testing.allocator, "{s},\"language_model.model.mtp.fc_hidden.weight\":\"model.safetensors\",\"vision_tower.ln_pre.weight\":\"model.safetensors\"}}}}", .{prev_idx[0 .. prev_idx.len - 2]});
     defer std.testing.allocator.free(merged_idx);
     try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = merged_idx });
-    const header = "{\"model.embed_tokens.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"language_model.model.mtp.fc_hidden.weight\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[4,12]}}";
-    var shard_buf: [8 + header.len + 12]u8 = @splat(0);
+    const header = "{\"model.embed_tokens.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"language_model.model.mtp.fc_hidden.weight\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[4,12]},\"vision_tower.ln_pre.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[12,16]}}";
+    var shard_buf: [8 + header.len + 16]u8 = @splat(0);
     std.mem.writeInt(u64, shard_buf[0..8], header.len, .little);
     @memcpy(shard_buf[8..][0..header.len], header);
     try td.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &shard_buf });
@@ -841,21 +848,25 @@ test "qwen4_exp resident bill subtracts embedded MTP payload only for non-ModelO
     const dir = path[0..try td.dir.realPath(io, &path)];
     var c: config.Config = .{};
     var out: u64 = 0;
-    for ([_]abi.Str{ .{}, .of("{\"mtp\":true}") }) |s| {
+    for ([_]abi.Str{ .{}, .of("{\"mtp\":true}"), .of("{\"vision\":true}") }) |s| {
         try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), s, 1000, &out).isOk());
         try std.testing.expectEqual(@as(u64, 1000), out);
     }
+    try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .of("{\"vision\":false}"), 1000, &out).isOk());
+    try std.testing.expectEqual(@as(u64, 1000 - 4), out);
     try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false}"), 1000, &out).isOk());
-    try std.testing.expectEqual(@as(u64, 992), out);
-    // ModelOpt packs can reload MTP expert banks independently, so do not subtract.
+    try std.testing.expectEqual(@as(u64, 1000 - 8), out);
+    try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false,\"vision\":false}"), 1000, &out).isOk());
+    try std.testing.expectEqual(@as(u64, 1000 - 8 - 4), out);
+    // ModelOpt packs can reload MTP expert banks independently, so do not subtract MTP (vision stays excluded when off).
     c.modelopt = true;
-    try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false}"), 1000, &out).isOk());
-    try std.testing.expectEqual(@as(u64, 1000), out);
-    // Combined embedded n-gram (120) + MTP (8) validates against shards before subtracting.
+    try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false,\"vision\":false}"), 1000, &out).isOk());
+    try std.testing.expectEqual(@as(u64, 1000 - 4), out);
+    // Combined embedded n-gram (120) + MTP (8) + vision (4) validates against shards before subtracting.
     c = .{ .vocab_size = 1, .ngram_size = 3, .heads_per_ngram = 1, .ngram_vocab_base = 2, .ngram_vocab_divisor = 6, .ple_embed_dim = 64, .split_ngram_parts = 3, .ple_layer_idx = 1, .embedded_ngram = true };
-    try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false}"), 1000, &out).isOk());
-    try std.testing.expectEqual(@as(u64, 1000 - 120 - 8), out);
-    try std.testing.expect(!residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false}"), 125, &out).isOk());
+    try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false,\"vision\":false}"), 1000, &out).isOk());
+    try std.testing.expectEqual(@as(u64, 1000 - 120 - 8 - 4), out);
+    try std.testing.expect(!residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false,\"vision\":false}"), 130, &out).isOk());
 }
 
 test "qwen4_exp tokenArray: a tensor rank's host ids for a prompt chunk wider than 4096 rows are one [1, n] array" {

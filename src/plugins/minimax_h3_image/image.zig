@@ -1,5 +1,6 @@
 //! MiniMax-H3-Image's generation, staged like H3's: the H3 text encoder (with its vision tower when references
-//! ride along) is loaded, run and freed, then the DiT samples its six PDD steps, then the 2D image VAE decodes.
+//! ride along), then the DiT's six PDD steps, then the 2D image VAE. Each stage is freed before the next one loads,
+//! or kept for the next request (`Request.resident`).
 //! The sequence is H3's REF2VA layout at one latent frame with no audio: `[text | each reference | target]`
 //! (diffusers `MiniMaxH3ImageModularPipeline`).
 
@@ -44,6 +45,12 @@ pub const Request = struct {
     refs: []const Ref = &.{},
     lora_paths: []const []const u8 = &.{},
     lora_scales: []const f32 = &.{},
+    /// The DiT's block linears as MXFP8 copies (`config.fp8`).
+    fp8: bool = false,
+    /// Where every stage stays loaded for the next request; null frees each one after its use.
+    resident: ?*h3.Resident = null,
+    /// What `resident` reports as held once the DiT is in.
+    resident_bytes: u64 = 0,
 };
 
 pub const Paths = struct {
@@ -67,6 +74,16 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
     const steps = pdd.steps();
     log.info("[minimax-h3-image] {d}x{d}, {d} reference(s), {d} steps\n", .{ req.width, req.height, req.refs.len, steps });
     var clock: Lap = .{ .t = crt.monotonicMs() };
+    var local = h3.Resident.init(a);
+    defer _ = local.release();
+    const keep = req.resident != null;
+    const held = req.resident orelse &local;
+    held.in_use = true;
+    defer held.in_use = false;
+    // Half a set would stay loaded and count as nothing held.
+    errdefer if (held.dit == null) {
+        _ = held.release();
+    };
 
     // The DiT runs every forward at prefill width, where the dequant+GEMM route wins (as H3's video run).
     const dq_prev = mage_flow.mf_dq_gemm_override;
@@ -88,10 +105,8 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
 
     // ── 2. the presentation: `Picture i: ` + a vision block per reference, then the prompt, raw ids ──
     if (progress) |p| p.emit("Encoding prompt", 0, steps);
-    const tok_dir = try a.dupe(u8, paths.dir);
-    defer a.free(tok_dir);
-    var tok = try tok_mod.loadTokenizerAny(io, a, tok_dir);
-    defer tok.deinit();
+    if (held.tokenizer == null) held.tokenizer = try tok_mod.loadTokenizerAny(io, held.allocator, paths.dir);
+    const tok = &held.tokenizer.?;
     var owned: std.ArrayList([]i32) = .empty;
     var pairs: std.ArrayList(A) = .empty;
     var present: std.ArrayList(h3.PresentItem) = .empty;
@@ -105,7 +120,7 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
     var label: [32]u8 = undefined;
     for (req.refs, 0..) |r, i| {
         // The label carries no angle brackets, unlike the `<Picture i>` the prompt refers to it by.
-        try owned.append(a, try encodeIds(a, &tok, try std.fmt.bufPrint(&label, "Picture {d}: ", .{i + 1})));
+        try owned.append(a, try encodeIds(a, tok, try std.fmt.bufPrint(&label, "Picture {d}: ", .{i + 1})));
         try present.append(a, .{ .text = owned.items[owned.items.len - 1] });
         const shp = mlx.getShape(r.vision);
         const vh: u32 = @intCast(shp[shp.len - 2]);
@@ -113,18 +128,15 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
         try pairs.append(a, try h3.stillAsFramePair(r.vision, s));
         try present.append(a, .{ .vision = .{ .frames = pairs.items[pairs.items.len - 1], .grid = h3.h3v.gridFor(vh, vw) } });
     }
-    try owned.append(a, try encodeIds(a, &tok, req.prompt));
+    try owned.append(a, try encodeIds(a, tok, req.prompt));
     try present.append(a, .{ .text = owned.items[owned.items.len - 1] });
 
-    // ── 3. the text encoder, freed before the DiT loads ──
+    // ── 3. the text encoder ──
     var enc = blk: {
+        defer if (!keep) held.dropTextEncoder();
         const te_path = try paths.file(a, "text_encoder.safetensors");
         defer a.free(te_path);
-        var tw = try model_mod.loadWeightsSingleFile(a, te_path);
-        defer tw.deinit();
-        var te = try h3.TextEncoder.load(a, &tw, g.h3.te, dt, s);
-        defer te.deinit();
-        if (req.refs.len > 0) try te.loadVision(&tw, s);
+        const te = try held.textEncoder(te_path, g.h3.te, req.refs.len > 0, dt, s);
         var e = try te.encodeItems(a, present.items, s);
         errdefer e.deinit();
         try mlx.check(mlx.mlx_array_eval(e.hidden));
@@ -133,7 +145,7 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
     defer enc.deinit();
     _ = mlx.mlx_clear_cache();
     const text_len: u32 = @intCast(mlx.getShape(enc.hidden)[0]);
-    log.info("[minimax-h3-image] prompt encoded: {d} rows, encoder released ({d} ms)\n", .{ text_len, clock.lap() });
+    log.info("[minimax-h3-image] prompt encoded: {d} rows, encoder {s} ({d} ms)\n", .{ text_len, if (keep) "kept" else "released", clock.lap() });
 
     // ── 4. the DiT: six PDD steps, one head each ──
     var layout = try h3.PackedLayout.initFull(a, text_len, 1, lat_h, lat_w, 0, &.{}, 1, blocks);
@@ -147,26 +159,15 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
     var x = try h3.randomNormal(&[_]c_int{ n_rows, @intCast(g.h3.dit.videoPatchDim()) }, req.seed, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(x);
     {
-        const dit_path = try paths.file(a, "transformer.safetensors");
-        defer a.free(dit_path);
-        var lora_stack: lora_mod.Stack = .{ .allocator = a };
-        defer lora_stack.deinit();
-        var model = try h3.loadDit(a, dit_path, g.h3.dit, dt, s);
-        defer model.deinit();
-        if (model.hasAudio()) return error.NotAnImageDit;
-        try h3.checkPddHeads(@intCast(mlx.getShape(model.video_out_w)[0]), 0, model.cfg, &pdd);
-        // Bind before precomputeAdaln so AdaLN deltas fold into the modulation tables before weights are freed.
-        try h3.bindLoras(a, &lora_stack, &model, req.lora_paths, lora_scales[0..req.lora_paths.len], false);
-        const ts = try h3.collectScheduleTs(a, &layout, sigmas[0 .. steps + 1], 1.0, 1.0, clock_cfg, false);
-        defer a.free(ts);
-        try model.precomputeAdaln(ts, s);
-        try model.evalWeights();
+        defer if (!keep) held.dropDit();
+        const model = try imageDit(held, paths, g, &pdd, sigmas[0 .. steps + 1], req.lora_paths, lora_scales[0..req.lora_paths.len], req.fp8, dt, s);
+        held.bytes = req.resident_bytes;
         const refined = try model.refineText(enc.hidden, s);
         defer _ = mlx.mlx_array_free(refined);
         var rope = try h3.buildRope(a, &layout, model.inv_freq, dt, s);
         defer rope.deinit();
         try mlx.check(mlx.mlx_array_eval(refined));
-        log.info("[minimax-h3-image] dit loaded, {d} rows ({d} ms)\n", .{ layout.seq_len, clock.lap() });
+        log.info("[minimax-h3-image] dit ready, {d} rows ({d} ms)\n", .{ layout.seq_len, clock.lap() });
 
         for (0..steps) |i| {
             var plan = try h3.buildTimestepPlanGlobal(a, &layout, sigmas[i], 1.0, 1.0, clock_cfg, model.adaln_tables.?.ts);
@@ -212,17 +213,52 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
     defer _ = mlx.mlx_array_free(z);
     const vae_path = try paths.file(a, "image_vae.safetensors");
     defer a.free(vae_path);
-    var vw = try model_mod.loadWeightsSingleFile(a, vae_path);
-    defer vw.deinit();
-    // The released VAE is f32 and its decoder normalizes in f32: it is small, so it runs as shipped.
-    var dec = try vae.Decoder.load(a, &vw, g.h3.vae, mlx.mlx_dtype.float32, s);
-    defer dec.deinit();
-    const rgb = try vae.decodeImage(&dec, z, a, s);
+    // The released VAE is f32 and its decoder normalizes in f32: it is small, so it runs as shipped. On CUDA its blocks
+    // multiply in bf16, an error below the picture's 8-bit rounding.
+    var vae_cfg = g.h3.vae;
+    vae_cfg.bf16_blocks = mlx.cudaAvailable();
+    const decoder = try held.videoDecoder(vae_path, vae_cfg, .float32, s);
+    const rgb = try vae.decodeImage(decoder, z, a, s);
     errdefer _ = mlx.mlx_array_free(rgb);
     try mlx.check(mlx.mlx_array_eval(rgb));
     _ = mlx.mlx_clear_cache();
     log.info("[minimax-h3-image] decoded ({d} ms)\n", .{clock.lap()});
     return rgb;
+}
+
+/// `held`'s DiT, loaded when it has none or its adapters differ. An adapter folds into the modulation tables and the
+/// weights behind them are gone, so other adapters need the file again.
+fn imageDit(held: *h3.Resident, paths: Paths, g: *const config.Geometry, pdd: *const h3.Pdd, sigmas: []const f64, lora_paths: []const []const u8, lora_scales: []const f32, fp8: bool, dt: mlx.mlx_dtype, s: S) !*h3.Model {
+    if (held.lora_bound and held.stack.matches(lora_paths, lora_scales)) {
+        log.info("[minimax-h3-image] dit: resident hit\n", .{});
+        return &held.dit.?;
+    }
+    held.dropDit();
+    errdefer held.dropDit();
+    const a = held.allocator;
+    const path = try paths.file(a, "transformer.safetensors");
+    defer a.free(path);
+    held.dit = try h3.loadDit(a, path, g.h3.dit, dt, s);
+    const model = &held.dit.?;
+    if (model.hasAudio()) return error.NotAnImageDit;
+    if (fp8) try model.toMxfp8(s);
+    try h3.checkPddHeads(@intCast(mlx.getShape(model.video_out_w)[0]), 0, model.cfg, pdd);
+    // Bound before the tables are built, so an AdaLN delta folds into them.
+    try h3.bindLoras(a, &held.stack, model, lora_paths, lora_scales, false);
+    const ts = try scheduleTs(a, sigmas);
+    defer a.free(ts);
+    try model.precomputeTables(ts, ts.len - 1, s);
+    try model.evalWeights();
+    held.lora_bound = true;
+    return model;
+}
+
+/// Every timestep a request on this pack can modulate from: its steps, then the references' clock.
+fn scheduleTs(a: std.mem.Allocator, sigmas: []const f64) ![]h3.TimePair {
+    const ts = try a.alloc(h3.TimePair, sigmas.len);
+    for (sigmas[0 .. sigmas.len - 1], ts[0 .. sigmas.len - 1]) |sigma, *t| t.* = .same(1.0 - sigma);
+    ts[sigmas.len - 1] = .same(REFERENCE_T);
+    return ts;
 }
 
 /// Milliseconds since the previous lap, for the stage log.
@@ -288,6 +324,21 @@ fn encodeReferences(a: std.mem.Allocator, paths: Paths, req: Request, blocks: []
     const out = try g.add(try g.mul(cat, try g.scalar(@floatCast(REFERENCE_T), .float32)), try g.mul(noise, try g.scalar(@floatCast(1.0 - REFERENCE_T), .float32)));
     try ops.eval(out);
     return g.escape(out);
+}
+
+test "minimax_h3_image: one schedule serves every step with and without references" {
+    const a = std.testing.allocator;
+    const sigmas = [_]f64{ 1.0, 0.5, 0.0 };
+    const ts = try scheduleTs(a, &sigmas);
+    defer a.free(ts);
+    for ([_][]const h3.RefBlock{ &.{}, &.{.{ .kind = .image, .latent_h = 4, .latent_w = 4 }} }) |refs| {
+        var layout = try h3.PackedLayout.initFull(a, 3, 1, 4, 4, 0, &.{}, 1, refs);
+        defer layout.deinit();
+        for (sigmas[0..2]) |sigma| {
+            var plan = try h3.buildTimestepPlanGlobal(a, &layout, sigma, 1.0, 1.0, .{ .visual = REFERENCE_T }, ts);
+            plan.deinit();
+        }
+    }
 }
 
 test "minimax_h3_image: the image VAE reconstructs a smooth picture through its posterior mean (MINIMAX_H3_IMAGE_MODEL)" {

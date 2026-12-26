@@ -12,6 +12,7 @@ const attn256MaxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256
 const gdnParityRand = @import("../../sdk/blocks/gdn/decode_fused.zig").gdnParityRand;
 
 test "fused gelu-ple projection is bit-identical to gelu table -> multiply -> quantized_matmul" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = std.testing.allocator;
     fused_activations.swiglu_fused_override = true;

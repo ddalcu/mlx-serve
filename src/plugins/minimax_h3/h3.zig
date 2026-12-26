@@ -28,6 +28,7 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const pool = @import("../../mlx/pool.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const log = @import("../../sdk/util/log.zig");
 const mage_flow = @import("../mage_flow/mage_flow.zig");
@@ -36,6 +37,10 @@ const mage_flow = @import("../mage_flow/mage_flow.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
+const gemm_fp8 = @import("../../sdk/blocks/linear/gemm_mxfp8_cuda.zig");
+const config = @import("config.zig");
+const system = @import("../../sdk/util/system.zig");
 const h3_glue = @import("glue.zig");
 const h3_split = @import("cluster.zig");
 const row_split = @import("../../sdk/blocks/dit/row_split.zig");
@@ -1074,12 +1079,13 @@ const Proj = union(enum) {
             },
         }
     }
-    fn toW8a8(self: *Proj, s: S) !void {
+    /// `take` (`MfLinear.toW8a8` or `.toMxfp8`) on every weight.
+    fn convert(self: *Proj, comptime take: anytype, s: S) !void {
         switch (self.*) {
-            .full => |*l| try l.toW8a8(s),
+            .full => |*l| try take(l, s),
             .low => |*l| {
-                try l.down.toW8a8(s);
-                try l.up.toW8a8(s);
+                try take(&l.down, s);
+                try take(&l.up, s);
             },
         }
     }
@@ -1136,10 +1142,10 @@ const Qkv = union(enum) {
             },
         }
     }
-    fn toW8a8(self: *Qkv, s: S) !void {
+    fn convert(self: *Qkv, comptime take: anytype, s: S) !void {
         switch (self.*) {
-            .fused => |*l| try l.toW8a8(s),
-            .split => |*parts| for (parts) |*p| try p.toW8a8(s),
+            .fused => |*l| try take(l, s),
+            .split => |*parts| for (parts) |*p| try p.convert(take, s),
         }
     }
     fn deinit(self: *Qkv) void {
@@ -1176,8 +1182,8 @@ const AttnW = struct {
         defer a.free(gate_w);
         if (w.get(gate_w) != null) r.gate = try MfLinear.load(w, a, gate_p, cfg.hidden_size, dt, s);
         if (!ane.aneState().media_offload.video) { // the ANE seam reads the packed weights
-            try r.qkv.toW8a8(s);
-            try r.out.toW8a8(s);
+            try r.qkv.convert(MfLinear.toW8a8, s);
+            try r.out.convert(MfLinear.toW8a8, s);
             if (r.gate) |*g| try g.toW8a8(s);
         }
         return r;
@@ -1208,8 +1214,8 @@ const MlpW = struct {
         };
         errdefer r.deinit();
         if (!ane.aneState().media_offload.video) {
-            try r.fc1.toW8a8(s);
-            try r.fc2.toW8a8(s);
+            try r.fc1.convert(MfLinear.toW8a8, s);
+            try r.fc2.convert(MfLinear.toW8a8, s);
         }
         return r;
     }
@@ -1919,6 +1925,33 @@ fn gateNormMod(h: *mlx.mlx_array, pend: *?PendingGate, w: mlx.mlx_array, shift: 
     const n = try rmsNormLast(h.*, w, norm_eps, s);
     defer _ = mlx.mlx_array_free(n);
     return modScaleShift(n, shift, scale, runs, a, s);
+}
+
+/// A block's MXFP8 weights: qkv, attention out, fc1, fc2. Null for one `Model.toMxfp8` left as it was, a factored
+/// projection and an adapter.
+fn fp8Weights(b: *const BlockW) ?[4]*const mxfp8.Weight {
+    const at, const mlp = .{ &b.attn, &b.mlp };
+    for ([_]*const lora_mod.Slot{ &at.qkv_lora, &at.out_lora, &mlp.fc1_lora, &mlp.fc2_lora }) |l| if (l.isActive()) return null;
+    if (at.qkv != .fused or at.out != .full or mlp.fc1 != .full or mlp.fc2 != .full) return null;
+    var w: [4]*const mxfp8.Weight = undefined;
+    for (&w, [_]*const MfLinear{ &at.qkv.fused, &at.out.full, &mlp.fc1.full, &mlp.fc2.full }) |*o, l| o.* = if (l.mx8) |*q| q else return null;
+    return w;
+}
+
+/// One block over h [S, hidden] in FP8 end to end on CUDA; the angles in f32. Null when a shape or dtype is not the kernels'.
+fn blockFp8(g: *ops.Graph, b: *const BlockW, w: [4]*const mxfp8.Weight, h: mlx.mlx_array, mods: [6]mlx.mlx_array, row_mod: mlx.mlx_array, cos: mlx.mlx_array, sin: mlx.mlx_array, cfg: Config) !?mlx.mlx_array {
+    const heads: c_int = @intCast(cfg.num_attention_heads);
+    if (cfg.attention_head_dim != 128) return null;
+    const y = (try (gemm_fp8.Block{
+        .norms = .{ .{ .rms = .{ .w = b.norm1, .eps = cfg.norm_eps } }, .{ .rms = .{ .w = b.norm2, .eps = cfg.norm_eps } } },
+        .mods = .{ mods[1], mods[0], mods[2], mods[4], mods[3], mods[5] },
+        .mod = row_mod,
+        .w = .{ w[0], w[0], w[0], w[1], w[2], w[3] },
+        .joined = true,
+        .heads = .{ heads, heads },
+        .pos = .{ .qn = b.attn.q_norm, .kn = b.attn.k_norm, .cos = cos, .sin = sin, .eps = cfg.qk_norm_eps, .half = @intCast(cfg.rotDim() / 2) },
+    }).forward(g, try g.expandDims(h, 0))) orelse return null;
+    return try g.reshape(y, mlx.getShape(h));
 }
 
 // ── Timestep rows ───────────────────────────────────────────────────────────
@@ -2654,6 +2687,16 @@ pub const Model = struct {
         if (self.final_adaln) |*fa| fa.lora.count = 0;
     }
 
+    /// Replace every block's linears with their MXFP8 copies on CUDA, one at a time while the trunk is still lazy.
+    pub fn toMxfp8(self: *Model, s: S) !void {
+        for (self.refiner) |*b| try blockToMxfp8(b, s);
+        for (self.blocks) |*b| try blockToMxfp8(b, s);
+    }
+    fn blockToMxfp8(b: anytype, s: S) !void {
+        try b.attn.qkv.convert(MfLinear.toMxfp8, s);
+        inline for (.{ &b.attn.out, &b.mlp.fc1, &b.mlp.fc2 }) |p| try p.convert(MfLinear.toMxfp8, s);
+    }
+
     /// Materialize AdaLN for the whole schedule and RELEASE the 13B AdaLN
     /// weights. Must run while the trunk is still LAZY (before `evalWeights`):
     /// each block's AdaLN weight materializes only inside its own forward here
@@ -2667,7 +2710,8 @@ pub const Model = struct {
         return self.precomputeTables(ts, ts.len, s);
     }
 
-    fn precomputeTables(self: *Model, ts: []const TimePair, first: usize, s: S) !void {
+    /// `precomputeAdaln` with the first `first` timesteps projected as their own group: the rest never changes their bits.
+    pub fn precomputeTables(self: *Model, ts: []const TimePair, first: usize, s: S) !void {
         std.debug.assert(self.adaln_tables == null);
         const a = self.allocator;
         const ts_copy = try a.dupe(TimePair, ts);
@@ -2978,13 +3022,16 @@ pub const Model = struct {
         // output rides in `pend` until then.
         var pend: ?PendingGate = null;
         defer if (pend) |*p| p.deinit();
-        const row_mod = if (h3_glue.enabled()) try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), runs) else mlx.mlx_array{ .ctx = null };
-        defer if (row_mod.ctx != null) {
-            _ = mlx.mlx_array_free(row_mod);
-        };
+        const row_mod = try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), runs);
+        defer _ = mlx.mlx_array_free(row_mod);
         const eps_a = mlx.mlx_array_new_float(cfg.norm_eps);
         defer _ = mlx.mlx_array_free(eps_a);
-        const fused: ?FusedMod = if (row_mod.ctx != null) .{ .row_mod = row_mod, .eps = eps_a } else null;
+        const fused: ?FusedMod = if (h3_glue.enabled()) .{ .row_mod = row_mod, .eps = eps_a } else null;
+        // A whole dense block, its attention neither shared, cached nor cut short.
+        const whole = self.ablate == .none and self.split == null and self.vsa == null and attn_bcast == null and rope.streaming == null;
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const cos, const sin = .{ try g.astype(rope.cos, .float32), try g.astype(rope.sin, .float32) };
 
         for (self.blocks, 0..) |*b, bi| {
             var mods: [6]mlx.mlx_array = undefined;
@@ -3001,7 +3048,16 @@ pub const Model = struct {
                 _ = mlx.mlx_array_free(p.*);
             };
             // 0..5 = shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp
-            //
+            if (whole) if (fp8Weights(b)) |w| {
+                try applyPending(h, &pend, runs, a, s);
+                var bg = g.scope();
+                defer bg.deinit();
+                if (try blockFp8(&bg, b, w, h.*, mods, row_mod, cos, sin, cfg)) |y| {
+                    _ = mlx.mlx_array_free(h.*);
+                    h.* = bg.escape(y);
+                    continue;
+                }
+            };
             // Attention branch: on a broadcast (non-refresh) step the whole
             // branch — norm1, modulation, qkv, SDPA, out-proj — is replaced by
             // the block's cached output from the last refresh; only the GATE
@@ -3907,8 +3963,9 @@ pub fn cachedAudioAdvance(distilled: bool, stored_slope: f64, sigma: f64, sigma_
 }
 
 /// The text encoder and the whole DiT, kept loaded between requests while the engine stays loaded
-/// and `config.keepResident` says memory allows. The DiT keeps its AdaLN weights (no per-schedule
-/// precompute) so it serves any request. Inference thread only: every free is an MLX free.
+/// and `config.keepResident` says memory allows. A video DiT keeps its AdaLN weights (no per-schedule
+/// precompute) so it serves any request; the image pack's has one schedule and frees them.
+/// Inference thread only: every free is an MLX free.
 pub const Resident = struct {
     allocator: std.mem.Allocator,
     in_use: bool = false,
@@ -3925,6 +3982,8 @@ pub const Resident = struct {
     /// File bytes of what is held, for the "held" figure the policy and the log read:
     /// stamped once the DiT is in, never from the plan (a failed load holds nothing).
     bytes: u64 = 0,
+    /// The plugin handle this set belongs to: how the host names it.
+    owner: ?*const anyopaque = null,
 
     pub fn init(allocator: std.mem.Allocator) Resident {
         return .{ .allocator = allocator, .stack = .{ .allocator = allocator } };
@@ -3934,13 +3993,13 @@ pub const Resident = struct {
         return self.tokenizer != null or self.te != null or self.dit != null or self.audio_vae != null or self.video_decoder != null or self.realita_prefix != null;
     }
 
-    fn videoDecoder(self: *Resident, path: []const u8, cfg: geometry.DecCfg, s: S) !*const @import("vae.zig").Decoder {
+    pub fn videoDecoder(self: *Resident, path: []const u8, cfg: geometry.DecCfg, dt: mlx.mlx_dtype, s: S) !*const @import("vae.zig").Decoder {
         if (self.video_decoder) |*d| return d;
         var vw = try model_mod.loadWeightsSingleFile(self.allocator, path);
         defer vw.deinit();
-        var dec = try @import("vae.zig").Decoder.load(self.allocator, &vw, cfg, .bfloat16, s);
+        var dec = try @import("vae.zig").Decoder.load(self.allocator, &vw, cfg, dt, s);
         errdefer dec.deinit();
-        if (w8a8.w8a8State().enabled and mlx.streamIsGpu(s) and w8a8.nax() and !ane.aneState().media_offload.video) {
+        if (dt == .bfloat16 and w8a8.w8a8State().enabled and mlx.streamIsGpu(s) and w8a8.nax() and !ane.aneState().media_offload.video) {
             try dec.toW8a8(&vw, s);
             if (dec.blocks.len > 0 and dec.blocks[0].qkv_w.w8 != null)
                 log.info("[minimax-h3] W8A8 video decoder ready\n", .{});
@@ -3954,9 +4013,59 @@ pub const Resident = struct {
         return &self.audio_vae.?;
     }
 
+    /// The text encoder, read from `path` when it is not held; `vision` adds the 1.2 GB tower that reads pictures.
+    pub fn textEncoder(self: *Resident, path: []const u8, cfg: TeConfig, vision: bool, dt: mlx.mlx_dtype, s: S) !*TextEncoder {
+        if (self.te) |*te| if (!vision or te.vision != null) {
+            log.info("[minimax-h3] text encoder: resident hit\n", .{});
+            return te;
+        };
+        var w = try model_mod.loadWeightsSingleFile(self.allocator, path);
+        defer w.deinit();
+        if (self.te == null) self.te = try TextEncoder.load(self.allocator, &w, cfg, dt, s);
+        if (vision) try self.te.?.loadVision(&w, s);
+        return &self.te.?;
+    }
+
+    pub fn dropTextEncoder(self: *Resident) void {
+        if (self.te) |*t| t.deinit();
+        self.te = null;
+    }
+
+    /// The DiT goes before the adapters its slots point into.
+    pub fn dropDit(self: *Resident) void {
+        if (self.dit) |*m| m.deinit();
+        self.dit = null;
+        self.lora_bound = false;
+        self.stack.deinit();
+        self.bytes = 0;
+    }
+
     fn dropPrefix(self: *Resident) void {
         if (self.realita_prefix) |*prefix| prefix.cache.deinit();
         self.realita_prefix = null;
+    }
+
+    /// `config.plan` with this set in `in.cache_now`; a staged plan frees the set. A refused request
+    /// frees the other engines' idle sets, if it fits once they are gone.
+    pub fn plan(self: *Resident, in: config.PlanIn) config.Plan {
+        const p = config.plan(in);
+        if (p.resident == null) _ = self.release();
+        if (p.refused == null) return p;
+        const idle = idleResidentBytes();
+        var again = in;
+        if (in.host_avail > 0) again.host_avail +|= idle; // 0 is unknown
+        again.gpu_active -|= idle;
+        const retry = config.plan(again);
+        if (idle == 0 or retry.refused != null) return p;
+        _ = releaseAllResidents(null);
+        return retry;
+    }
+
+    /// Lifts the limit a CUDA media job runs under to this plan's own beside what the other models hold, never past the
+    /// job's reach: the plan does not see what other processes hold of the card.
+    pub fn liftLimit(self: *const Resident, p: config.Plan) pool.Limit {
+        const others = system.memoryNow().active -| self.bytes;
+        return .raise(@intCast(@min(p.ceiling +| others, pool.Limit.reach())));
     }
 
     /// Frees everything held; returns the bytes it was holding.
@@ -3969,13 +4078,8 @@ pub const Resident = struct {
         self.audio_vae = null;
         if (self.video_decoder) |*d| d.deinit();
         self.video_decoder = null;
-        if (self.te) |*t| t.deinit();
-        self.te = null;
-        if (self.dit) |*m| m.deinit();
-        self.dit = null;
-        self.lora_bound = false;
-        self.stack.deinit();
-        self.bytes = 0;
+        self.dropTextEncoder();
+        self.dropDit();
         if (freed > 0) _ = mlx.mlx_clear_cache();
         return freed;
     }
@@ -4004,13 +4108,29 @@ pub fn unregisterResident(r: *Resident) void {
     };
 }
 
-/// A chat prefill can request memory while a video job has yielded between denoising steps.
-pub fn releaseAllResidents() u64 {
+/// Every set but `keep`'s and one in use: a chat prefill can request memory while a video job has yielded between
+/// denoising steps.
+pub fn releaseAllResidents(keep: ?*const anyopaque) u64 {
     var freed: u64 = 0;
     for (residents().live_residents) |slot| if (slot) |r| {
-        if (!r.in_use) freed += r.release();
+        if (!r.in_use and (keep == null or r.owner != keep)) freed += r.release();
     };
     return freed;
+}
+
+/// What `releaseAllResidents(null)` would free.
+fn idleResidentBytes() u64 {
+    var held: u64 = 0;
+    for (residents().live_residents) |slot| if (slot) |r| if (!r.in_use) {
+        held += r.bytes;
+    };
+    return held;
+}
+
+/// What the engine at `owner` keeps loaded now, null for one without a set.
+pub fn residentBytes(owner: *const anyopaque) ?u64 {
+    for (residents().live_residents) |slot| if (slot) |r| if (r.owner == owner) return r.bytes;
+    return null;
 }
 
 pub const GenPaths = struct {
@@ -4688,24 +4808,11 @@ fn generateOne(
         const needs_vision = for (present.items) |it| {
             if (it == .vision) break true;
         } else false;
-        // The weights map is opened only when something has to be read from it.
-        var tw: ?Weights = null;
-        defer if (tw) |*w| w.deinit();
-        if (req.resident == null or req.resident.?.te == null or (needs_vision and req.resident.?.te.?.vision == null))
-            tw = try model_mod.loadWeightsSingleFile(allocator, paths.text_encoder);
-        var te_local: ?TextEncoder = null;
-        defer if (te_local) |*t| t.deinit();
-        const te: *TextEncoder = if (req.resident) |r| rb: {
-            if (r.te == null) r.te = try TextEncoder.load(allocator, &tw.?, req.geometry.te, dt, s) else log.info("[minimax-h3] text encoder: resident hit\n", .{});
-            break :rb &r.te.?;
-        } else lb: {
-            te_local = try TextEncoder.load(allocator, &tw.?, req.geometry.te, dt, s);
-            break :lb &te_local.?;
-        };
-        // The tower is 1.2 GB and only the presentation knows whether anything
-        // needs it — a keyframe with vision blocks off, or an audio-only ref
-        // set, does not.
-        if (needs_vision and te.vision == null) try te.loadVision(&tw.?, s);
+        var staged = Resident.init(allocator);
+        defer staged.dropTextEncoder();
+        // Only the presentation knows whether anything needs the tower — a keyframe with vision blocks off, or an
+        // audio-only ref set, does not.
+        const te = try (req.resident orelse &staged).textEncoder(paths.text_encoder, req.geometry.te, needs_vision, dt, s);
         motions = try encodeMotions(allocator, tok, te, req.motions, s);
         var e = try te.encodeItems(allocator, present.items, s);
         errdefer e.deinit();
@@ -5103,7 +5210,7 @@ fn generateOne(
         _ = local.release();
     };
     const codecs = req.resident orelse &local;
-    const dec = try codecs.videoDecoder(paths.vae, req.geometry.vae, s);
+    const dec = try codecs.videoDecoder(paths.vae, req.geometry.vae, .bfloat16, s);
     const pixels = try vae_mod.decode(dec, zlat, req.fast_decode, allocator, progress, s);
     errdefer _ = mlx.mlx_array_free(pixels);
     try mlx.check(mlx.mlx_array_eval(pixels));
@@ -7258,6 +7365,93 @@ test "minimax h3: DiT block linears under w8a8 stay within their bar of the pack
     }
 }
 
+test "minimax h3: a CUDA FP8 block is no further from its bf16 self than the FP8 op chain" {
+    const state = w8a8.w8a8State();
+    const prev = state.cuda_fp8;
+    defer state.cuda_fp8 = prev;
+    state.cuda_fp8 = true;
+    if (!mxfp8.enabled() or mlx.cudaComputeCapability(.major) != 12) return error.SkipZigTest;
+    const randn = @import("../../sdk/blocks/dit/testkit.zig").randn;
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    // The heads are wider than the stream, as in the release, and the stream ends inside a load of scales.
+    const dim, const inner, const ffn, const len = .{ 768, 1024, 1024, 137 };
+    const mk = struct {
+        fn lin(gr: *ops.Graph, in: c_int, out: c_int, seed: u64) !MfLinear {
+            return .{ .quantized = false, .dtype = .bfloat16, .w = gr.escape(try randn(gr, &.{ in, out }, seed, .bfloat16, 1.0 / @sqrt(@as(f32, @floatFromInt(in))))) };
+        }
+        fn norm(gr: *ops.Graph, n: c_int, seed: u64) !mlx.mlx_array {
+            return gr.escape(try randn(gr, &.{n}, seed, .bfloat16, 1));
+        }
+    };
+    var b: BlockW = .{
+        .norm1 = try mk.norm(&g, dim, 1),
+        .norm2 = try mk.norm(&g, dim, 2),
+        .attn = .{ .qkv = .{ .fused = try mk.lin(&g, dim, 3 * inner, 3) }, .q_norm = try mk.norm(&g, 128, 4), .k_norm = try mk.norm(&g, 128, 5), .out = .{ .full = try mk.lin(&g, inner, dim, 6) } },
+        .mlp = .{ .fc1 = .{ .full = try mk.lin(&g, dim, 2 * ffn, 7) }, .fc2 = .{ .full = try mk.lin(&g, ffn, dim, 8) } },
+        .adaln = null,
+    };
+    defer b.deinit();
+    // Two modulation rows of three: a reference's clock and the target's.
+    var six: [1][6]mlx.mlx_array = undefined;
+    for (&six[0], 9..) |*m, seed| m.* = try randn(&g, &.{ 3, dim }, seed, .bfloat16, 0.5);
+    const runs = [_]ModRun{ .{ .start = 0, .end = 40, .mod_row = 2 }, .{ .start = 40, .end = len, .mod_row = 0 } };
+    var model: Model = undefined;
+    model.allocator = testing.allocator;
+    model.cfg = .{ .hidden_size = dim, .num_attention_heads = 8, .ffn_hidden_size = ffn };
+    model.ablate = .none;
+    model.split, model.vsa, model.ane_eng = .{ null, null, null };
+    model.refiner = &.{};
+    model.blocks = (&b)[0..1];
+    model.adaln_tables = .{ .allocator = testing.allocator, .ts = &.{}, .blocks = &six, .final = undefined };
+    const angle = try randn(&g, &.{ 1, len, 1, 48 }, 20, .float32, 1);
+    const rope: RopeTables = .{ .cos = try g.cos(angle), .sin = try g.sin(angle) };
+    const x = try randn(&g, &.{ len, dim }, 21, .bfloat16, 1);
+    const run = struct {
+        fn of(gr: *ops.Graph, m: *const Model, in: mlx.mlx_array, rows: []const ModRun, r: RopeTables, chain: bool) !mlx.mlx_array {
+            // An attention cache keeps a block on the op chain, which computes the same.
+            var cache = try AttnBroadcast.init(testing.allocator, 1);
+            defer cache.deinit();
+            var h = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(h);
+            try mlx.check(mlx.mlx_array_set(&h, in));
+            try m.runBlocks(&h, .{ .ctx = null }, .{ .ctx = null }, rows, r, null, if (chain) &cache else null, true, gr.s);
+            return gr.adopt(h);
+        }
+    }.of;
+
+    const want = try run(&g, &model, x, &runs, rope, false);
+    try ops.eval(want);
+    try model.toMxfp8(g.s);
+    const chain = try run(&g, &model, x, &runs, rope, true);
+    const fused = try run(&g, &model, x, &runs, rope, false);
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, ops.dtype(fused));
+    const ours = try w8a8.agreement(fused, want, g.s);
+    const theirs = try w8a8.agreement(chain, want, g.s);
+    try testing.expect(ours.cos != theirs.cos and ours.cos < 0.999999 and 1 - ours.cos <= (1 - theirs.cos) * 1.05);
+    try testing.expectApproxEqAbs(theirs.rms_ratio, ours.rms_ratio, 0.002);
+    // The switch of the Metal glue kernels is not this block's.
+    h3_glue.disabled_for_test = true;
+    defer h3_glue.disabled_for_test = false;
+    try ops.expectBitEqual(try run(&g, &model, x, &runs, rope, false), fused);
+    // An adapter at strength 0 keeps the fused bytes, any other takes the chain.
+    b.mlp.fc2_lora.set(&.{.{ .at = x, .bt = x, .scale = 0 }});
+    try ops.expectBitEqual(try run(&g, &model, x, &runs, rope, false), fused);
+    // An adapted block leaves its last gated add to the block after it, FP8 or not: both at once are one after the other.
+    var two = [_]BlockW{ b, b };
+    two[0].mlp.fc2_lora.set(&.{.{ .at = try randn(&g, &.{ ffn, 4 }, 22, .bfloat16, 0.1), .bt = try randn(&g, &.{ 4, dim }, 23, .bfloat16, 0.1), .scale = 1 }});
+    two[1].mlp.fc2_lora = .{};
+    try testing.expect(fp8Weights(&two[0]) == null and fp8Weights(&two[1]) != null);
+    var tables = [_][6]mlx.mlx_array{ six[0], six[0] };
+    model.adaln_tables.?.blocks = &tables;
+    model.blocks = &two;
+    const both = try run(&g, &model, x, &runs, rope, false);
+    model.blocks = two[0..1];
+    const first = try run(&g, &model, x, &runs, rope, false);
+    model.blocks = two[1..2];
+    try ops.expectBitEqual(both, try run(&g, &model, first, &runs, rope, false));
+}
+
 test "minimax h3: DiT block matches the reference transcription" {
     // Hermetic: a 1.8 MB toy-geometry fixture with synthetic weights, from
     // tests/dump_minimax_h3_fixtures.py. See that file's header for exactly
@@ -8143,10 +8337,28 @@ test "minimax h3 residents: releaseAll frees every registered cache and reports 
     registerResident(&b);
     defer unregisterResident(&a);
     defer unregisterResident(&b);
-    try std.testing.expectEqual(@as(u64, 30), releaseAllResidents());
+    try std.testing.expectEqual(@as(u64, 30), releaseAllResidents(null));
     try std.testing.expectEqual(@as(u64, 0), a.bytes);
     try std.testing.expectEqual(@as(u64, 0), b.bytes);
-    try std.testing.expectEqual(@as(u64, 0), releaseAllResidents()); // nothing left to give back
+    try std.testing.expectEqual(@as(u64, 0), releaseAllResidents(null)); // nothing left to give back
+}
+
+test "minimax h3 residents: a job keeps its own engine's set and asks it for its size" {
+    var own = Resident.init(std.testing.allocator);
+    var other = Resident.init(std.testing.allocator);
+    own.owner = &own;
+    other.owner = &other;
+    registerResident(&own);
+    defer unregisterResident(&own);
+    registerResident(&other);
+    defer unregisterResident(&other);
+    own.bytes = 5;
+    other.bytes = 6;
+    try std.testing.expectEqual(@as(u64, 6), releaseAllResidents(&own));
+    try std.testing.expectEqual(@as(?u64, 5), residentBytes(&own));
+    try std.testing.expectEqual(@as(?u64, 0), residentBytes(&other));
+    var stranger: u8 = 0;
+    try std.testing.expectEqual(@as(?u64, null), residentBytes(&stranger));
 }
 
 test "minimax h3 residents: an unregistered cache is left alone" {
@@ -8154,7 +8366,7 @@ test "minimax h3 residents: an unregistered cache is left alone" {
     a.bytes = 7;
     registerResident(&a);
     unregisterResident(&a);
-    try std.testing.expectEqual(@as(u64, 0), releaseAllResidents());
+    try std.testing.expectEqual(@as(u64, 0), releaseAllResidents(null));
     try std.testing.expectEqual(@as(u64, 7), a.bytes);
 }
 
@@ -8168,10 +8380,52 @@ test "minimax h3 residents: a chat prefill at a media boundary can only evict id
     active.bytes = 7;
     active.in_use = true;
     idle.bytes = 9;
-    try std.testing.expectEqual(9, releaseAllResidents());
+    try std.testing.expectEqual(9, releaseAllResidents(null));
     try std.testing.expectEqual(7, active.bytes);
     active.in_use = false;
-    try std.testing.expectEqual(7, releaseAllResidents());
+    try std.testing.expectEqual(7, releaseAllResidents(null));
+}
+
+test "minimax h3 residents: a refused plan makes another engine's idle set let go only when that helps, a busy one stays" {
+    const gb = 1 << 30;
+    var own = Resident.init(std.testing.allocator);
+    var other = Resident.init(std.testing.allocator);
+    registerResident(&own);
+    defer unregisterResident(&own);
+    registerResident(&other);
+    defer unregisterResident(&other);
+    own.bytes = 2 * gb;
+    other.bytes = 30 * gb;
+    const in: config.PlanIn = .{
+        .sizes = .{ .te = 15 * gb, .dit_file = 20 * gb, .video_vae = 2 * gb, .audio_vae = 0, .turbo_lora = 0 },
+        .precompute = false,
+        .turbo = false,
+        .may_keep = true,
+        .cache_now = own.bytes,
+        .host_avail = 10 * gb,
+        .total_ram = 64 * gb,
+        .gpu_limit = 0,
+        .gpu_active = 32 * gb,
+        .weights_page = false,
+        .activations = gb,
+        .encode_held = 0,
+        .init = false,
+        .billed_lift = 0,
+    };
+    other.in_use = true;
+    try std.testing.expect(own.plan(in).refused != null);
+    try std.testing.expectEqual(@as(u64, 0), own.bytes);
+    try std.testing.expectEqual(@as(u64, 30 * gb), other.bytes);
+
+    other.in_use = false;
+    var never_fits = in;
+    never_fits.activations = 60 * gb;
+    try std.testing.expect(own.plan(never_fits).refused != null);
+    try std.testing.expectEqual(@as(u64, 30 * gb), other.bytes);
+
+    own.bytes = 2 * gb;
+    try std.testing.expect(own.plan(in).refused == null);
+    try std.testing.expectEqual(@as(u64, 0), other.bytes);
 }
 
 fn testPaths(turbo: ?[]const u8) GenPaths {
@@ -8301,7 +8555,7 @@ test "h3_glue: fused swiglu is bit-equal to silu(gate) * up at the real row coun
 }
 
 test "add_norm: fused gate + rmsnorm + modulation is bit-equal to modGate -> rmsNormLast -> modScaleShift" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const cfg = Config{};
@@ -8577,7 +8831,7 @@ test "minimax h3 flash parity: one DiT forward matches the stable-diffusion.cpp 
     const io = std.Io.Threaded.global_single_threaded.io();
     const s = mlx.gpuStream();
     var cbuf: [1 << 16]u8 = undefined;
-    const g = try @import("config.zig").geometry(a, try @import("../../sdk/media/config_fields.zig").read(io, &cbuf, dir, "config.json"));
+    const g = try config.geometry(a, try @import("../../sdk/media/config_fields.zig").read(io, &cbuf, dir, "config.json"));
     var fw = try model_mod.loadWeightsSingleFile(a, fix);
     defer fw.deinit();
     const meta_a = try ownWeight(&fw, "meta");
@@ -9025,7 +9279,7 @@ fn generateRealita(model: *Model, io: std.Io, paths: GenPaths, req: GenRequest, 
     log.info("[realita] DiT setup {d} ms, condition prefill {d} ms, {d} chunks, W8A8={}, BF16 attention\n", .{ load_ms, setup.lapMs(), plan.count(), w8a8.w8a8State().enabled });
     const vae = @import("vae.zig");
     const audio_weights = try codecs.audioWeights(paths.audio_vae orelse return error.RefAudioNeedsAudioVae);
-    const decoder = try codecs.videoDecoder(paths.vae, req.geometry.vae, s);
+    const decoder = try codecs.videoDecoder(paths.vae, req.geometry.vae, .bfloat16, s);
     var stream = vae.RealitaDecoder{ .fast = req.fast_decode };
     defer stream.deinit();
     var soundtrack = audio_mod.RealitaDecoder{};
@@ -9341,6 +9595,28 @@ test "realita tiny DiT reuses clean history and responds to driving audio" {
         for (values) |v| try testing.expect(std.math.isFinite(v));
         if (run == 0) @memcpy(&baseline, values) else try testing.expectEqual(run == 1, std.mem.eql(f32, &baseline, values));
     }
+}
+
+test "minimax_h3: a plan lifts the job's limit to its own beside other models, no further than the job reaches" {
+    const gb = 1 << 30;
+    const saved = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved;
+    system.memoryOverrides().device_working_set = 64 * gb;
+    system.memoryOverrides().mlx = .{ .active = 13 * gb, .pool = 0 };
+    var orig: usize = 0;
+    try mlx.check(mlx.mlx_set_memory_limit(&orig, 60 * gb));
+    var t: usize = 0;
+    defer _ = mlx.mlx_set_memory_limit(&t, orig);
+    var r = Resident.init(testing.allocator);
+    r.bytes = gb;
+    const job = pool.Limit.setWithin(20 * gb, 40 * gb);
+    for ([_]u64{ 5, 25, 30, 50 }, [_]usize{ 20, 37, 40, 40 }) |ceiling, want| {
+        const lift = r.liftLimit(.{ .ceiling = ceiling * gb });
+        try testing.expectEqual(if (mlx.cudaAvailable()) want * gb else 20 * gb, pool.Limit.now());
+        lift.restore();
+    }
+    job.restore();
+    try testing.expectEqual(@as(usize, 60 * gb), pool.Limit.reach());
 }
 
 test "minimax_h3 releases resident codecs even after partial load" {

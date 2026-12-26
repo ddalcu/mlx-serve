@@ -10,10 +10,12 @@ const job = @import("../../sdk/media/job.zig");
 const log = @import("../../sdk/util/log.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const lora = @import("../../sdk/weights/lora.zig");
+const pool = @import("../../mlx/pool.zig");
 const image_request = @import("../../sdk/media/image_request.zig");
 const image_pixels = @import("../../sdk/media/image_pixels.zig");
 const qvis = @import("../../sdk/vision/qwen_vision.zig");
 const frame_in = @import("../../sdk/media/frame_in.zig");
+const h3 = @import("../minimax_h3/h3.zig");
 const h3_plugin = @import("../minimax_h3/plugin.zig");
 const h3_bill = @import("../minimax_h3/config.zig");
 const h3v = @import("../minimax_h3/vision.zig");
@@ -51,6 +53,8 @@ const Engine = struct {
     owns_stream: bool,
     machine: abi.Machine,
     geometry: config.Geometry,
+    /// The text encoder, DiT and VAE decoder kept loaded between requests while memory allows.
+    resident: h3.Resident,
     png: []u8 = &.{},
     lora_paths: [lora.MAX_LORAS][]u8 = undefined,
     lora_scales: [lora.MAX_LORAS]f32 = undefined,
@@ -85,12 +89,17 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         .owns_stream = owns,
         .machine = if (ctx.machine) |m| m.* else .{},
         .geometry = geometry,
+        .resident = h3.Resident.init(gpa),
     };
+    e.resident.owner = e;
+    h3.registerResident(&e.resident);
     return e;
 }
 
 fn unload(ep: *anyopaque) callconv(.c) void {
     const e: *Engine = @ptrCast(@alignCast(ep));
+    h3.unregisterResident(&e.resident);
+    _ = e.resident.release();
     e.freeLoras();
     gpa.free(e.png);
     gpa.free(e.model_dir);
@@ -196,7 +205,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const canvas = config.canvasFor(out_w, out_h, min_area);
     if (canvas.w > config.max_dim or canvas.h > config.max_dim) return bad("the generation canvas passes 6272 on a side: lower 'min_generation_area' or pick a less extreme aspect");
 
-    // The DiT stage is priced on its own sequence before any stage loads: a Metal OOM mid-step is uncatchable.
+    // Priced on the request's own sequence before any stage loads: a Metal OOM mid-step is uncatchable.
     var ref_dims: [config.edit_ref_cap][2]u32 = undefined;
     for (srcs[0..n_refs], 0..) |r, i| {
         const nat = image_pixels.nativeSize(r).?;
@@ -206,14 +215,42 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const rows = config.requestRows(canvas.w, canvas.h, ref_dims[0..n_refs]);
     const activations = h3_bill.activationBytes(rows, 0);
     const mem = h3_plugin.memNow(req);
-    const dit = h3_bill.ditResidentBytes(h3_bill.ditFileBytes(dir, &e.machine), true);
-    const bill = h3_bill.canvasBill(dit, activations, mem.host_avail, mem.gpu_limit, mem.gpu_active, mlx.cudaAvailable());
-    if (dit > 0 and bill.avail > 0 and bill.need > bill.avail) {
+    const loras = loraBytes(e);
+    var fp8 = config.fp8(dir, &e.machine);
+    var ask: h3_bill.PlanIn = .{
+        // Kept or not, the DiT frees its modulation weights: the pack has one schedule. The adapters load beside it.
+        .sizes = .{ .te = dir.fileBytes("text_encoder.safetensors"), .dit_file = config.ditResident(dir, &e.machine, fp8), .video_vae = dir.fileBytes("image_vae.safetensors"), .audio_vae = 0, .turbo_lora = loras },
+        .precompute = false,
+        .turbo = true,
+        // On Metal the steps dwarf the loads: a kept set would cost its memory and save next to nothing.
+        .may_keep = mlx.cudaAvailable() and h3_bill.residentEnabled(),
+        .cache_now = e.resident.bytes,
+        .host_avail = mem.host_avail,
+        .total_ram = mem.total,
+        .gpu_limit = mem.gpu_limit,
+        .gpu_active = mem.gpu_active,
+        // The FP8 copies are made on the GPU and stay there; only the packed file's weights can page.
+        .weights_page = mlx.weightsPage() and !fp8,
+        .activations = activations,
+        .encode_held = 0,
+        .init = false,
+        .billed_lift = 0,
+    };
+    // A request too large beside the copies runs on the packed DiT before another model's idle set goes for it. That
+    // DiT is not kept: the next request may fit the copies.
+    if (fp8 and h3_bill.plan(ask).refused != null) {
+        fp8 = false;
+        ask.may_keep = false;
+        ask.sizes.dit_file = config.ditResident(dir, &e.machine, false);
+        ask.weights_page = mlx.weightsPage();
+    }
+    const plan = e.resident.plan(ask);
+    if (plan.refused) |bill| {
         const gb = 1024.0 * 1024.0 * 1024.0;
-        return req.refuseFmt(.too_large, "the canvas does not fit in memory: use a smaller size or fewer references", "a {d}x{d} canvas with {d} reference(s) needs ~{d:.1} GB ({d:.1} GB DiT + {d:.1} GB for {d} sequence rows) but {d:.1} GB is available: use a smaller size, a lower 'min_generation_area' or fewer references", .{
-            canvas.w,                                   canvas.h,                                n_refs,
-            @as(f64, @floatFromInt(bill.need)) / gb,    @as(f64, @floatFromInt(dit)) / gb,       @as(f64, @floatFromInt(activations)) / gb,
-            rows,                                       @as(f64, @floatFromInt(bill.avail)) / gb,
+        return req.refuseFmt(.too_large, "the canvas does not fit in memory: use a smaller size or fewer references", "a {d}x{d} canvas with {d} reference(s) needs ~{d:.1} GB ({d:.1} GB DiT{s} + {d:.1} GB for {d} sequence rows) but {d:.1} GB is available: use a smaller size, a lower 'min_generation_area' or fewer references", .{
+            canvas.w,                                 canvas.h,                                   n_refs,
+            @as(f64, @floatFromInt(bill.need)) / gb,  @as(f64, @floatFromInt(bill.dit)) / gb,     if (e.lora_n > 0) " and LoRAs" else "",
+            @as(f64, @floatFromInt(activations)) / gb, rows,                                      @as(f64, @floatFromInt(bill.avail)) / gb,
         });
     }
 
@@ -231,6 +268,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     if (canvas.w != out_w or canvas.h != out_h)
         log.info("[minimax-h3-image] {d}x{d} generated on a {d}x{d} canvas (min_generation_area {d})\n", .{ out_w, out_h, canvas.w, canvas.h, min_area });
 
+    const limit = e.resident.liftLimit(plan);
+    defer limit.restore();
     const io = std.Io.Threaded.global_single_threaded.io();
     var paths_c: [lora.MAX_LORAS][]const u8 = undefined;
     for (e.lora_paths[0..e.lora_n], 0..) |p, i| paths_c[i] = p;
@@ -242,6 +281,9 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .refs = refs[0..n_refs],
         .lora_paths = paths_c[0..e.lora_n],
         .lora_scales = e.lora_scales[0..e.lora_n],
+        .fp8 = fp8,
+        .resident = if (plan.resident != null) &e.resident else null,
+        .resident_bytes = if (plan.resident) |set| set + loras else 0,
     }, job.progressOf(progress), s) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
         error.LoraNoMatch => bad("a LoRA has no modules matching MiniMax-H3-Image's DiT — wrong architecture for this adapter?"),
@@ -257,6 +299,14 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     gpa.free(e.png);
     e.png = png;
     return .ok;
+}
+
+/// The adapters' file bytes; a path that cannot be read fails by name when it loads.
+fn loraBytes(e: *const Engine) u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var n: u64 = 0;
+    for (e.lora_paths[0..e.lora_n]) |p| n +|= (std.Io.Dir.cwd().statFile(io, p, .{}) catch continue).size;
+    return n;
 }
 
 /// The canvas as PNG at the requested size: truncated to u8 first and Lanczos-resized as the release's processor does.
@@ -374,7 +424,7 @@ test "minimax_h3_image plugin: a canvas past live memory is refused as too_large
     defer arena.deinit();
     var pack = try MediaPack.open(arena.allocator());
     defer pack.close();
-    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1024 };
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = h3_plugin.noRoom() };
     var buf: [512]u8 = undefined;
     var len: usize = 0;
     const dir = pack.mem.packDir();
@@ -390,12 +440,132 @@ test "minimax_h3_image plugin: a canvas past live memory is refused as too_large
     try testing.expect(std.mem.indexOf(u8, buf[0..len], "needs ~") != null);
 }
 
+test "minimax_h3_image plugin: a request too large beside the MXFP8 copies runs on the packed DiT" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    const want = try a.dupe(u8, try okPng(&pack, pack.fx.body));
+    // The bill reads a 4-bit DiT, whose copies are twice its bytes; the tiny pack is what loads.
+    var dit = sdk.tensors.Tensors.init(a, 1);
+    try dit.words("blocks.0.attn.qkv_proj.weight", .{}, &.{ 4096, 512 });
+    inline for (.{ "scales", "biases" }) |n| try dit.fill("blocks.0.attn.qkv_proj." ++ n, .{}, &.{ 4096, 64 }, .BF16, 1);
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{
+        .{ .name = "transformer.safetensors", .bytes = try dit.bytes() },
+        .{ .name = "text_encoder.safetensors", .bytes = "te" },
+        .{ .name = "image_vae.safetensors", .bytes = "vae" },
+    } };
+    const dir = mem.packDir();
+    e.machine = .{ .mxfp8 = true, .gpu_working_set = 1 << 30 };
+    const packed_dit = config.ditResident(&dir, &e.machine, false);
+    try testing.expect(config.fp8(&dir, &e.machine) and config.ditResident(&dir, &e.machine, true) > packed_dit);
+    var m: abi.Machine = .{ .ram_total = 64 << 30, .ram_available = packed_dit + h3_bill.activationBytes(config.requestRows(64, 64, &.{}), 0) };
+    const req: abi.Request = .{ .body = .of(pack.fx.body), .machine = &m, .dir = &dir };
+    const Quiet = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    var video = h3.Resident.init(testing.allocator);
+    h3.registerResident(&video);
+    defer h3.unregisterResident(&video);
+    video.bytes = 30 << 30;
+    try testing.expect(table.step(e, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary }).isOk());
+    try testing.expectEqualStrings(want, e.png);
+    try testing.expectEqual(30 << 30, video.bytes);
+    // With too little memory for the packed DiT the idle set goes, and the room it leaves keeps no packed DiT.
+    m.ram_available = packed_dit - 1;
+    try testing.expect(table.step(e, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary }).isOk());
+    try testing.expectEqual(0, video.bytes);
+    try testing.expect(!e.resident.held());
+}
+
 test "minimax_h3_image: live preview emits one JPEG per denoise step when opted in" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var pack = try MediaPack.open(arena.allocator());
     defer pack.close();
     try pack.expectLivePreview(pack.fx.body);
+}
+
+test "minimax_h3_image plugin: CUDA keeps the set: it draws the staged image, reloads for other adapters, and leaves when memory is short" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !h3_bill.residentEnabled()) return error.SkipZigTest;
+    if (mlx.maxRecommendedWorkingSet() < 12 << 30) return error.SkipZigTest; // the plan's margin alone is 10 GiB
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    const staged = try a.dupe(u8, try okPng(&pack, pack.fx.body));
+    try testing.expect(!e.resident.held());
+
+    // The scheduler runs a CUDA job under its load bill, which a kept set passes: the job lifts the limit for itself.
+    const bill = 1 << 30;
+    const orig = pool.Limit.set(bill);
+    defer orig.restore();
+    const Seen = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(ctx: ?*anyopaque) callconv(.c) bool {
+            @as(*usize, @ptrCast(@alignCast(ctx.?))).* = pool.Limit.now();
+            return false;
+        }
+    };
+    var during: usize = 0;
+    const progress: abi.Progress = .{ .ctx = &during, .report = Seen.report, .boundary = Seen.boundary };
+    const dir = pack.mem.packDir();
+    var m: abi.Machine = .{ .ram_total = 64 << 30, .ram_available = 60 << 30 };
+    const req: abi.Request = .{ .body = .of(pack.fx.body), .machine = &m, .dir = &dir };
+    try testing.expect(table.step(e, &req, &progress).isOk());
+    try testing.expectEqualStrings(staged, e.png);
+    try testing.expectEqual(mlx.cudaAvailable(), e.resident.held());
+    if (!e.resident.held()) return;
+    const encoder = e.resident.te.?.layers.ptr;
+    const dit = e.resident.dit.?.blocks.ptr;
+    const decoder = e.resident.video_decoder.?.blocks.ptr;
+    try testing.expect(e.resident.bytes > 0);
+    try testing.expect(during > bill);
+    try testing.expectEqual(@as(usize, bill), pool.Limit.now());
+    try testing.expect(table.step(e, &req, &progress).isOk());
+    try testing.expectEqualStrings(staged, e.png);
+    try testing.expect(encoder == e.resident.te.?.layers.ptr and dit == e.resident.dit.?.blocks.ptr and decoder == e.resident.video_decoder.?.blocks.ptr);
+
+    // An AdaLN adapter lives in the tables alone: only a reloaded DiT can take it on, and only another one drops it.
+    const path = try writeFixtureLora(a, pack.tmp.dir, "kept_adaln.safetensors", 204, &.{
+        .{ "diffusion_model.blocks.0.adaln_proj.linear.lora_A.weight", "diffusion_model.blocks.0.adaln_proj.linear.lora_B.weight", 32, 18 * 64 },
+    });
+    try testing.expect(setLoras(e, .of(&[_]abi.Lora{.{ .path = .of(path), .scale = 1.0 }})).isOk());
+    try testing.expect(table.step(e, &req, &progress).isOk());
+    try testing.expect(!std.mem.eql(u8, staged, e.png));
+    try testing.expect(encoder == e.resident.te.?.layers.ptr);
+    try testing.expect(setLoras(e, .{}).isOk());
+    try testing.expect(table.step(e, &req, &progress).isOk());
+    try testing.expectEqualStrings(staged, e.png);
+
+    // A foreign adapter fails the DiT's load: the rest goes too, or it would stay loaded and count as nothing.
+    const foreign = try writeFixtureLora(a, pack.tmp.dir, "foreign.safetensors", 205, &.{
+        .{ "other.0.lora_A.weight", "other.0.lora_B.weight", 32, 64 },
+    });
+    try testing.expect(setLoras(e, .of(&[_]abi.Lora{.{ .path = .of(foreign), .scale = 1.0 }})).isOk());
+    try testing.expect(!table.step(e, &req, &progress).isOk());
+    try testing.expect(!e.resident.held());
+    try testing.expect(setLoras(e, .{}).isOk());
+
+    // Room for the pack alone keeps it; beside an adapter larger than what is left the stages take turns.
+    m.ram_available = 14 << 30;
+    try testing.expect(table.step(e, &req, &progress).isOk());
+    try testing.expect(e.resident.held());
+    const f = try pack.tmp.dir.openFile(testing.io, "kept_adaln.safetensors", .{ .mode = .read_write });
+    defer f.close(testing.io);
+    try f.setLength(testing.io, 8 << 30);
+    try testing.expect(setLoras(e, .of(&[_]abi.Lora{.{ .path = .of(path), .scale = 1.0 }})).isOk());
+    during = 0;
+    try testing.expect(table.step(e, &req, &progress).isOk());
+    try testing.expect(!e.resident.held());
+    try testing.expect(during >= 8 << 30);
 }
 
 fn writeFixtureLora(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, seed: u64, specs: []const struct { []const u8, []const u8, u64, u64 }) ![]u8 {

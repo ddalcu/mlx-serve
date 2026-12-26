@@ -200,7 +200,7 @@ pub fn launchNow() Launch {
         .wired_margin = http.serverState().wired_limit_margin_bytes,
         .prefix_cache_mem = http.launch().prefix_cache_mem_bytes,
         .prefix_cache_entries = http.launch().prefix_cache_capacity,
-        .kv_bits = if (kv) |k| (if (k.isQuant()) k.bits else 0) else 0,
+        .kv_bits = if (kv) |k| (if (k.isSym8()) @as(u8, 9) else if (k.isQuant()) k.bits else 0) else 0,
     };
 }
 

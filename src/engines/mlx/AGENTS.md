@@ -17,7 +17,7 @@ Loading + residency:
 - **A test that a peak stays bounded sets `mlx_set_memory_limit(0)` while it measures**: under the limit up to ten command
   buffers run behind the encoder and hold their arrays, so the peak follows the pace of the GPU, not what the code holds.
 - **No GPU command buffer waits on a file read** (`patches/mlx-gpu-waits-for-reads.patch`): a read past Metal's ~5 s watchdog lost the GPU on slow disks (#1398); `eval` waits for reads on the host first. Never eager-load every tensor to dodge it: lazy loads are how unused heads cost nothing.
-- **`modelDiskBytes` bills the shards the INDEX names** (#274); an index naming NO shard on disk is STALE, not a filter (`indexShardSet` → null).
+- **`modelDiskBytes` bills the shards the INDEX names** (#274); an index naming NO shard on disk is STALE, not a filter (`indexShardSet` → null, `keepsAny` → true).
 - **Tokenizer-derived config is set in ONE place for both load paths** (`ModelConfig.applyTokenizer`: EOS merges, LFM2 image tokens).
 - **A launch flag that shapes a LOAD is retained on the Scheduler** (`ensureLoaded`'s cold-load `LoadRequest` is a second site; `--drafter` via `coldLoadDrafterDir`). Guard: `tests/test_cold_load_launch_flags.sh`. An arg loop needs an else branch (`classifyUnparsedArg`); guard `tests/test_headless_spec_flags.sh`.
 - **Per-model settings** (`model-settings.json`, #269) are stamped at BOTH load sites (`applyModelSettings`); read `context.manualServed(config)` / `configuredKvQuantFor(config)`, never the raw flags. Guard: `tests/test_model_settings.sh`.
@@ -65,6 +65,9 @@ Memory bills + admission:
 - **A hot cache a revise cut by over a quarter unloads ONE idle media model before its model's next prefill**
   (`reclaimSqueezedCache`, `squeezed_from`); a media job that grew active memory re-checks the budgets, since a media
   model's weights land at its first job, after its load's re-check. Idle ACE-Step held DeepSeek-V4.1's budget at 0.
+- **A CUDA media job runs under an MLX memory limit of its bill beside the other models' bytes** (`JobRoom`): an H3
+  job lifts it to its own plan, within the job's reach (`liftLimit`). A set released between jobs goes through
+  `releaseMediaSets`, which lowers `bytes_live`; one a job releases itself is caught at its end (`noteMediaBytes`).
 - **A multi-chunk prompt RESERVES its KV up front** (`reservedPrefillTokens`: a grow copies the cache); qwen4_exp past 32k pre-buys generation headroom (`KVCache.reservedTokens`); `max_tokens` clamped FIRST. A decode-billed bill that sets `reserves_request` (streamed Ling) reserves its whole request to the context, and its decode bill prices that KV once.
 - **Long-context mechanisms of #363 gate on ONE predicate** (`ModelConfig.longCtxGated()`, qwen4_exp).
 - **A plugin's optional accelerators ride its `resident_bytes` and are declined, never the load** (`declineAccel`): a bill
@@ -73,7 +76,7 @@ Memory bills + admission:
 - **Gates, preflight and COMMIT read ONE estimator** (#126, `estimatePeakResidentBytes` → `gateEstimateBytes`); a refusal quotes the number it COMPARED (`loadRequirementBytes`); staged bills are per-STAGE and a residency bill is a PLAN (`stagedPeakBytes`, `ltxPeakBytes`).
 - **An H3 request is billed on its OWN sequence** (`h3ActivationBytes`: `h3RequestRows` x `H3_ROW_BYTES` + the fast recipe's per-block attention cache; it prices the resident plan too, and `handleVideoH3` refuses the staged one by NAME before any stage loads, #764): the per-model peak bills one canvas, and a 1536x672 x 124f run died in an uncatchable Metal OOM on its first step.
 - **A video response is ONE JSON body**: the transport cap bills DELIVERED frames incl. chain windows (#283, `videoRgbTransportReason`, 768 MB).
-- **A resident H3 DiT must skip the AdaLN precompute and keep its adapters in the cache** (`minimax_h3.Resident`): precompute frees the modulation weights and bakes tables for ONE schedule, and a LoRA stack's refs point into the stack that bound them. Residency is all-or-nothing against LIVE memory and every other load releases it before refusing (`availForLoad`).
+- **A resident H3 video DiT must skip the AdaLN precompute and keep its adapters in the cache** (`minimax_h3.Resident`): precompute frees the modulation weights and bakes tables for ONE schedule (all the image pack has, so its DiT does precompute), and a LoRA stack's refs point into the stack that bound them. Residency is all-or-nothing against LIVE memory and every other load releases it before refusing (`availForLoad`).
 - **Serial ≠ exclusive**: module-owned decode state needs admission single-flight (`admitPendingTick` on `modelExclusiveDecode`); held slots stay in `pending`.
   A streamed bank (`Caps.streamed_weights`) is single-flight too: its rooms bill one live request and its admission bills 0.
 
@@ -158,7 +161,7 @@ Attention + KV:
 - **Hybrid prefix candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`). The always-on SSM snapshot sits `SSM_SNAPSHOT_BACKOFF` (30) tokens BEFORE prompt end.
 - **A re-rendered answer re-tokenizes, and a sampled answer need not be canonical** (`" ----" "--------"` against
   `" " "--------" "----"`): the prompt takes the cache's spelling where the bytes agree (`respell`), never across an
-  added token, never for a greedy or seeded request; its media items move with it. Without it a miss re-read it all.
+  added token, never for a greedy or seeded request; media items and M-RoPE positions move with it.
 - **A sliding-ring entry keeps only checkpoints its ring can restore** (`mergeCheckpointLists` drops those below
   `ringFloor` before the cap thins): spread over 440K, the cap thinned away the one turn-end checkpoint inside the ring.
 - **An entry keeps its rings' window at the prompt's end** (`Entry.ring_tail` from `KVCache.ringTail`; a hybrid's ends
@@ -168,7 +171,7 @@ Attention + KV:
 - **INT4 long-greedy divergence is legit**; byte-stable greedy ⇒ no spec + `--kv-quant off/8`. A prefix-cache HIT is not bit-identical on a HYBRID (≤0.047 nats; GLM-5.3 low-margin tokens move >1 nat with chunk width, numerics not state) ⇒ `--prefix-cache-entries 0`.
 - **SSM/hybrid**: init checks `ssm_state.ctx == null`; param-free RMS norm uses `ones()`; Nemotron dt clip accepts numeric/positive-infinity `time_step_limit` only; restored LiLiCorr without an anchor takes one plain round; PLD snapshots guard each field. Guards: format corpus, LiLiCorr tests.
 - **A GDN trunk's `KVCache.step` is 0 forever**: batched rope offsets read the slot's `moe_seq_offset`, which the batched tick ADVANCES. Bar: `test_batched_equivalence.sh`.
-- **A speech slot is a state machine over `SpeechHooks`** (`generate/speech.zig`, mlx-vlm's `stream_slots`): text slots sample ids, audio slots feed a frame's rows back as `Forward.embeds`; serial (`BatchVerdict.speech`), spec off, the codec streams `.audio` events in 4-frame chunks.
+- **A speech slot is a state machine over `SpeechHooks`** (`generate/speech.zig`, mlx-vlm's `stream_slots`): text slots sample ids, audio slots feed a frame's rows back as `Forward.embeds`; `BatchVerdict.speech` groups matching frame or text steps, spec off, the codec streams `.audio` events in 4-frame chunks.
 - **A plugin's towers run through `VisionEncoder.plugin`** (`plugin/media.zig`, set when the table declares `MediaHooks`): the host keeps decoded RGB (`.plugin` mode), each item's run comes back beside its rows (`item_runs`), and a cached item's rows count only while its run is kept.
 - **A model whose per-request state lives OUTSIDE the KVCache needs enabled `CacheHooks.aux` for prefix-cache reuse AND a `Transformer.deinit` arm.** `openDirAbsolute` on an empty/relative path is ReleaseFast UB — guard every site.
 
@@ -209,7 +212,7 @@ Spec decode:
 - **Group lanes draft as rows of ONE head forward** (`mtp.forwardLanes`), greedy off the exact trunk head, sampled off its top-32; next chain pre-dispatched (`mtpGroupPreDraft`). M-RoPE/confidence-gated lanes keep `mtpChainBuild`.
 - **The group planner prices each width per row** (`mtp_group_planner.zig`, per-request `enable_batch_mtp:false`) and falls to plain batched decode at width 0; `[mtp-planner]` names the choice.
 - **A group's sampled accept is ONE filtered block on the group's own eval** (`mtpGroupSampledAccept`; one shared sampler, no seeded row). A padded verify row reads `1+m` rows (`verifyRows2d`, #446).
-- **A DFlash sidecar yields to the MTP head when the request has company** (`requestSpecModes(..., has_company)`); a burst's first request yields after 2 ticks with company (`specYieldTick`, one-way): DSpark unless a slot it can group with is decoding (`modelCompany`), sparse targets always, a dense DFlash or PLD slot only once the others reach `mtpCrowdThresholdFor`.
+- **A DFlash sidecar yields to the MTP head when the request has company** (`requestSpecModes(..., has_company)`); a burst's first request yields after 2 ticks with company (`specYieldTick`; DSpark and DFlash re-arm once it has left): DSpark unless a slot it can group with is decoding (`modelCompany`), sparse targets always, a dense DFlash or PLD slot only once the others reach `mtpCrowdThresholdFor`.
 - **DeepSeek-V4.1 DSpark slots draft and verify AS A GROUP** (`spec/dspark_group.zig`): one stage pass, rows priced over the group (`chooseGroupRows`, `GroupCost`), one batched verify. A slot's backoff charges its own draft share and rows: the round's wall starved the second slot.
 - **DFlash is a METHOD keyed on the CONFIG CONTRACT** (`block_size` + `mask_token_id` + `target_layer_ids`; `--drafter` the one flag): drafts from ONE assistant forward, anchor row DROPPED, context via `capture_layers`, block K/V never cached.
 - **DFlash2** = v1 + selector + convs on NESTED `dflash_config`; selector codebooks bf16 gather tables NEVER quantized; discovery classifies by contract.
@@ -296,7 +299,8 @@ Kernels + numerics:
 - **A fused kernel gated on ONE model's shape leaves the others on the composed chain**: gate on the kernel's arithmetic, test each served shape; re-sweep planners after an mlx bump.
 - **verifyQmm lanes** (`vqmmLaneForTile`): split-K M 2–7 / wide tile / NAX m16 M 8–16 / shader matmul2d on G16 (4-bit, M 8–24); plain-SIMD tiles BITS-templated and SHAPE-gated (`mixedPlainShapeEnabled`; NAX by width, shape AND rows, `mixedNaxShapeEnabled`). M=8 is the plain-SIMD cliff; with neither tile, 8–16 rows go to `simd_qmm` (`simdQmmDecodeMinRows`).
 - **A verify lane is never byte-identical to stock**; parity = fp32-dequant truth per width, RMS ratio vs stock ≤ 3.0x, never cosine (`VerifyQmmParity`). 2-bit GEMV accumulates in f32 from exact products (`qmv2.zig`, M 1..8; unmeasured GPU generations keep the old M 1..3 dispatch).
-- **MLX keys a compiled `cuda_kernel` by NAME + TEMPLATE ARGS, not by its arrays' dtypes**: a launch with other dtypes runs the first's code. A kernel with no dtype template per input passes them as template ints (`inkling2` `launchCuda`).
+- **MLX keys a compiled `cuda_kernel` by NAME + TEMPLATE ARGS, not by its arrays' dtypes**: a launch with other dtypes runs the first's code.
+  `sdk/blocks/cuda_launch.zig` passes them as one argument; a kernel launched without it passes its own.
 - **A `metal_kernel` config cache is keyed by FULL SHAPE** (`ShapeKey`); a borrowed-handle cache evicts LRU (`vqmmScalarEvictIndex`). A bandwidth bench smaller than a real step measures CACHE.
 - **Metal caps threads per threadgroup PER COMPILED KERNEL, by register use** (M1/M2 can be below 1024): a kernel above 256 threads probes on its first eval and shrinks simdgroups in the same summation order (`mma_sg`); under test a latched MLX error is invisible and poisons the next tests, so a kernel test drops its own latch.
 - **A diagnostic is a token of `MLX_SERVE_DIAG`, never a variable of its own** (`env.zig` kind `diag`; absent or `0` = off). A default belongs to the engine that MEASURED it.

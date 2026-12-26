@@ -9,7 +9,7 @@ Pack: `ddalcu/MiniMax-H3-Image-MLX-Serve-4bit`, converter `tests/convert_minimax
 ## Files
 - `plugin.zig`: the media table (request parse, reference decode, the canvas and its bill), the tiny conformance pack.
 - `config.zig`: claims, `geometry()` (H3's plus `image_vae` and `pdd_sigmas`), canvas and reference sizes, the bill.
-- `image.zig`: `generate` (references -> text encoder -> DiT -> VAE, each stage freed before the next).
+- `image.zig`: `generate` (references -> text encoder -> DiT -> VAE, each stage kept in H3's `Resident` or freed before the next).
   Everything else is `minimax_h3`'s: `h3.zig` (encoder, DiT, layout, PDD), `vae.zig` (`imageMoments`, `decodeImage`).
 
 ## Request contract
@@ -27,7 +27,16 @@ Pack: `ddalcu/MiniMax-H3-Image-MLX-Serve-4bit`, converter `tests/convert_minimax
   top-left to whole VAE cells, its latent to whole patches; its posterior is SAMPLED and rounded through f16.
 - A request smaller than `min_generation_area` is generated on a larger canvas at its aspect and resized back as the
   release does: truncated to u8, then Pillow Lanczos (`qwen_vision.resizeInterleavedPil`).
-- The DiT stage is priced on its own rows (`requestRows`) before any stage loads, as H3's staged plan is.
+- A request is priced on its own rows (`requestRows`) before any stage loads, by H3's `Resident.plan`: on CUDA the set
+  stays loaded while it, the request and a margin fit (`MLX_SERVE_H3_RESIDENT=0`: never), else each stage is freed after use.
+  The kept set is larger than the load bill a CUDA job runs under, so the job lifts MLX's memory limit (`liftLimit`).
+- With FP8 tensor cores (`config.fp8`, LOSSY, `--no-w8a8` off) the block linears load as MXFP8 and a block runs FP8 end
+  to end (`h3.blockFp8`); a linear with an adapter sends its block to the op chain. The copies stay in GPU memory, where
+  packed weights page: a request too large beside them runs on the packed DiT.
+- The VAE decoder runs in f32 as released. On CUDA its blocks multiply in bf16 around an f32 stream (`bf16_blocks`),
+  a few tiles at a time; a bf16 stream would err by more than the picture's 8-bit rounding.
+- The pack has one schedule, so a kept DiT still frees its modulation weights: `scheduleTs` holds the steps and the
+  references' clock, and other adapters reload the DiT. A load that fails before the DiT is in releases the whole set.
 
 ## Fixtures
 - `conformanceFixture`: H3's tiny DiT without audio and two PDD heads, H3's tiny text encoder, a one-block image VAE

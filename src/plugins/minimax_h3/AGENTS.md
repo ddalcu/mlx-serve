@@ -37,7 +37,7 @@ client that wants it bit-for-bit muxes it back over the output.
 - A request is billed on its OWN sequence (`requestRows` x `ROW_BYTES` + the fast recipe's attention cache): it prices
   the resident plan, and the staged plan's DiT stage is refused by name before any stage loads (Metal OOM is
   uncatchable). Live RAM comes from `Request.machine`.
-- A resident DiT keeps its modulation weights. Realita projects its four-step reference schedule at its original width, then the additional clocks, before releasing those weights.
+- A resident DiT keeps its modulation weights (MiniMax-H3-Image's one schedule does not need them). Realita projects its four-step reference schedule at its original width, then the additional clocks, before releasing those weights.
 - A Realita clean history pass excludes the motion prompt. Cache rotated keys only while their temporal positions remain fixed.
 - Check the vision tower in both portrait-size orders. MLX caches configuration defaults, including ones derived from a grid.
 - The video decode evaluates each clip before it polls: MLX is lazy, so a poll beside an unevaluated graph stops nothing.

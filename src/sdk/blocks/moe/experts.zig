@@ -224,7 +224,7 @@ fn testSortedRows(sc: *Scope, rnd: std.Random, w32: mlx.mlx_array, R: c_int, sca
 
 test "gatherExpertMm: the fp16 lever on a sorted affine bf16 gather is no worse than the bf16 arm against f32 truth" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
-    // The plain gather_qmm, as on M1-M4: on NAX the sorted kernel claims the gather first.
+    // The plain gather_qmm, as on M1-M4: on NAX the sorted kernel claims the gather first, on CUDA ours does.
     const saved_nax = vqmm.vqmm_nax_probe_override;
     defer vqmm.vqmm_nax_probe_override = saved_nax;
     vqmm.vqmm_nax_probe_override = false;
@@ -245,7 +245,7 @@ test "gatherExpertMm: the fp16 lever on a sorted affine bf16 gather is no worse 
         var out = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(out);
         try gatherExpertMm(&out, in.x, pack.q, pack.scales, pack.biases, .{ .ctx = null }, in.rhs, 4, 64, .affine, true, s);
-        try testing.expectEqual(before + @intFromBool(lever), pdg.f16_prefill_engaged);
+        try testing.expectEqual(before + @intFromBool(lever and mlx.metalKernelsAvailable()), pdg.f16_prefill_engaged);
         try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(out));
         try testing.expectEqualSlices(c_int, mlx.getShape(in.truth), mlx.getShape(out));
         errs[i] = try testErrVsTruth(out, in.truth, s);
@@ -510,6 +510,7 @@ test "splitPackedGateUp halves feed gather_qmm correctly (lazy-slice zeros regre
 }
 
 test "gatherExpertMm dense bf16 matches per-expert ground truth (decode + prefill shapes)" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest; // MLX's CPU backend has no bf16 gather_mm
     // Centerpiece TDD gate for fully-dense bf16 MoE. Proves the dense gather_mm
     // path (gatherExpertMm with null scales + generalized transposeBf16Weight)
     // computes the same per-expert matmul as (a) an independent fp32 ground truth

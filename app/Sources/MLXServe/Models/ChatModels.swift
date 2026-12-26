@@ -438,6 +438,8 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 }
 
 struct ModelInfo {
+    // This request alias shares the same weights and takes no extra resident model slot.
+    var glpID: String? = nil
     var name: String
     var quantBits: Int
     var layers: Int
@@ -577,7 +579,11 @@ struct ModelInfo {
         // voice. Speech is audio-and-not-music; the Music pane's own "music"
         // ask was already exact, because no TTS backend advertises it.
         if capability == "speech" {
-            return capabilities.contains("audio") && !capabilities.contains("music")
+            if let modality { return modality == "speech" }
+            return capabilities.contains("audio")
+                && !capabilities.contains("music")
+                && !capabilities.contains("sound")
+                && !capabilities.contains("chat")
         }
         if capabilities.contains(capability) { return true }
         return capability == "chat" && capabilities.isEmpty
@@ -637,7 +643,11 @@ struct ModelInfo {
 
     /// "KV4" / "KV8" while this model stores a quantized KV cache.
     var kvBadge: String? {
-        kvQuant == "4" || kvQuant == "8" ? "KV\(kvQuant)" : nil
+        switch kvQuant {
+        case "4": "KV4"
+        case "8", "sym8gs16": "KV8"
+        default: nil
+        }
     }
 
     /// Whether this entry can answer a chat request at all. A generator

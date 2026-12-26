@@ -86,20 +86,21 @@ pub fn For(comptime E: type) type {
         }
 
         fn writeAbi(out: *abi.KvView, v: DenseKVView, packed_reads: bool, packed_verify: bool) void {
+            const affine = v.has_quant_triple;
             const full: abi.KvView = .{
                 .k = ab(v.k),
                 .v = ab(v.v),
                 .owned = v.owned,
                 .packed_reads = packed_reads,
-                .bits = if (v.has_quant_triple) v.bits else 0,
-                .group_size = v.group_size,
+                .bits = if (affine) v.bits else 0,
+                .group_size = if (affine) v.group_size else 0,
                 .capacity = @intCast(v.kv_cap),
-                .k_q = ab(v.k_triple_q),
-                .k_scales = ab(v.k_triple_scales),
-                .k_biases = ab(v.k_triple_biases),
-                .v_q = ab(v.v_triple_q),
-                .v_scales = ab(v.v_triple_scales),
-                .v_biases = ab(v.v_triple_biases),
+                .k_q = if (affine) ab(v.k_triple_q) else .{},
+                .k_scales = if (affine) ab(v.k_triple_scales) else .{},
+                .k_biases = if (affine) ab(v.k_triple_biases) else .{},
+                .v_q = if (affine) ab(v.v_triple_q) else .{},
+                .v_scales = if (affine) ab(v.v_triple_scales) else .{},
+                .v_biases = if (affine) ab(v.v_triple_biases) else .{},
                 .packed_verify = packed_verify,
             };
             const cap = out.size;

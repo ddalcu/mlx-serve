@@ -170,7 +170,7 @@ pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
             if (!sized(model_abi.CacheHooks, t.cache) or !sized(model_abi.WeightHooks, t.weights) or
                 !sized(model_abi.SpecHooks, t.spec) or !sized(model_abi.MediaHooks, t.media) or
                 !sized(model_abi.EmbedHooks, t.embed) or !sized(model_abi.DistHooks, t.dist) or
-                !sized(model_abi.SpeechHooks, t.speech))
+                (t.speech != null and t.speech.?.size < model_abi.SpeechHooks.min_size))
                 return Verdict.refuse(.unsupported, "a model hook table is older than this host's");
             if (t.spec) |s| if (!sized(model_abi.HeadHooks, s.head) or !sized(model_abi.NativeDrafter, s.native_drafter))
                 return Verdict.refuse(.unsupported, "a model hook table is older than this host's");
@@ -315,6 +315,13 @@ test "abi dylib: a model table with a hook table older than the host's is refuse
     var t: model_abi.ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = &weights };
     const m: Manifest = .{ .name = .of("toy"), .kind = .model, .mlx = .of(pin), .table = &t, .fixture = noFixture, .fixture_free = noFree };
     try testing.expect(negotiate(&m, pin).isOk());
+    var speech: model_abi.SpeechHooks = .{ .size = model_abi.SpeechHooks.min_size, .frame = undefined, .frame_rows = undefined, .codec_open = undefined, .codec_push = undefined, .codec_close = undefined, .frames = undefined };
+    t.speech = &speech;
+    try testing.expect(negotiate(&m, pin).isOk());
+    try testing.expect(speech.framesOf() == null);
+    speech.size -= 1;
+    try testing.expect(!negotiate(&m, pin).isOk());
+    t.speech = null;
     cache.size -= 1;
     try testing.expectEqualStrings("a model hook table is older than this host's", negotiate(&m, pin).why.slice());
     cache.size += 1;

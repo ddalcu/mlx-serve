@@ -153,6 +153,11 @@ pub fn slotSpecMode(slot: *const Slot, gen: *const Generator) SpecTickMode {
     );
 }
 
+/// Whether `slot` drafts in DSpark rounds, or gave them up to company only (`specYieldTick` gives them back).
+pub fn slotDraftsDspark(slot: *const Slot, gen: *const Generator) bool {
+    return (!gen.spec_disabled_runtime or gen.spec_disable_reason == .company) and slotSpecMode(slot, gen) == .dspark;
+}
+
 /// Drive one Generator step (regular / PLD / drafter) and push emitted
 /// tokens into the slot's output ring. Mirrors the existing
 /// `StreamingTokenStream` adapter contract: 0..N tokens per call, with EOS

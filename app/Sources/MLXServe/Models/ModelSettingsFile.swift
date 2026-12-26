@@ -55,12 +55,14 @@ enum KvQuantChoice: String, CaseIterable {
     case off
     case bits4 = "4"
     case bits8 = "8"
+    case sym8 = "sym8gs16"
 
     var label: String {
         switch self {
         case .off: "Off (bf16)"
         case .bits4: "4-bit"
         case .bits8: "8-bit"
+        case .sym8: "8-bit symmetric"
         }
     }
 }
@@ -201,7 +203,8 @@ struct ModelOverride: Equatable {
             if let n = c as? Int, n > 0 { ctxSize = n }
         }
         if let k = rest.removeValue(forKey: "kv_quant") {
-            if let s = k as? String { kvQuant = KvQuantChoice(rawValue: s) }
+            // The server also reads "sym8" and "sym_i8": keep them across a save.
+            if let s = k as? String { kvQuant = ["sym8", "sym_i8"].contains(s) ? .sym8 : KvQuantChoice(rawValue: s) }
             else if let n = k as? Int { kvQuant = KvQuantChoice(rawValue: n == 0 ? "off" : String(n)) }
         }
         if let m = rest.removeValue(forKey: "mtp") {

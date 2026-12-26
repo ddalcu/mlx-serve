@@ -144,7 +144,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const drafter_bytes: u64 = if (sidecar.len == 0 or dflash_mod.probeIsDspine2(sch.io, sch.allocator, sidecar)) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
         const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
         const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
-        const avail_bytes = availForLoad(sch.io, weights_bytes);
+        const avail_bytes = availForLoad(sch.registry, sch.io, weights_bytes);
         log.info("[preflight] weights ~{d:.2} GB, available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(model_bytes)) / gb,
             @as(f64, @floatFromInt(avail_bytes)) / gb,
@@ -206,7 +206,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const weights_ptr = try sch.allocator.create(Weights);
     errdefer sch.allocator.destroy(weights_ptr);
     // A Thunderbolt pair plans the model before it loads (a type with no multi-Mac path is refused by name there).
-    if (params.config.plugin != null) _ = try distributed.planForSlots(params.model_dir, params.config, if (sch.no_batched_decode) 1 else sch.max_concurrent);
+    if (params.config.plugin != null) _ = try distributed.planForSlots(params.model_dir, params.config, if (sch.no_batched_decode) 1 else sch.max_concurrent, params.config.mtp_override orelse params.mtp_enabled);
     // A served plugin reads the pack's tensors itself (`plugin/driver.zig`): the entry's map holds only the vision
     // tower, for the encoder below.
     const served = params.config.plugin != null;
@@ -817,7 +817,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             .model_path = params.entry.path,
             .model_type = params.config.model_type,
             .verify_rows = verify_rows,
-            .kv_bits = kv_quant_config.bits,
+            .kv_bits = if (kv_quant_config.isSym8()) 9 else kv_quant_config.bits,
         });
         // The sweep runs here only ahead of the full plan; the minimal one runs it once the model is ready.
         const warmup_had_error = mlx.errorPending();
@@ -1092,7 +1092,7 @@ fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
     if (scheduler_mod.skip_mem_preflight) return billed;
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
     const with = billed + mtp_bytes + coarse_bytes;
-    if (!memInsufficientForLoad(with, availForLoad(sch.io, with))) return billed;
+    if (!memInsufficientForLoad(with, availForLoad(sch.registry, sch.io, with))) return billed;
     return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
 }
 

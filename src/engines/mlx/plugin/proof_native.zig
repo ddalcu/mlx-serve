@@ -21,6 +21,11 @@ const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Generator = @import("../generate/generator.zig").Generator;
 const Tokenizer = @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../transformer.zig").Transformer;
+const Scheduler = @import("../scheduler.zig").Scheduler;
+const Slot = @import("../slot.zig").Slot;
+const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
+const runDecodeTick = @import("../decode.zig").runDecodeTick;
+const specYieldTick = @import("../prefill_interleave.zig").specYieldTick;
 
 const testing = std.testing;
 
@@ -242,6 +247,23 @@ const grouped_hooks: abi.SpecHooks = .{ .native_drafter = &grouped, .trunk_weigh
 const grouped_table: abi.ModelTable = blk: {
     var t = llama.table;
     t.spec = &grouped_hooks;
+    break :blk t;
+};
+
+fn sixteen(_: *anyopaque) callconv(.c) u32 {
+    return 16;
+}
+
+/// `grouped`, whose group carries at most 16 slots.
+const by16: abi.NativeDrafter = blk: {
+    var d = grouped;
+    d.group_width = &sixteen;
+    break :blk d;
+};
+const by16_hooks: abi.SpecHooks = .{ .native_drafter = &by16, .trunk_weight = llama.table.spec.?.trunk_weight };
+const by16_table: abi.ModelTable = blk: {
+    var t = llama.table;
+    t.spec = &by16_hooks;
     break :blk t;
 };
 
@@ -768,5 +790,75 @@ test "plugin native drafter: an every-round drafter runs no plain tick and decod
         const plain = try decodeRounds(&b.xfm, &got);
         try testing.expectEqualSlices(u32, &want, &got);
         if (every) try testing.expectEqual(@as(u64, 0), plain) else try testing.expect(plain > 0);
+    }
+}
+
+// Bar: requests that gave up drafting for the batched group, being more than a group round carries (17 for 16) or beside
+// one that never drafts, stay plain while that company lasts and draft again once it has left. Every answer is the plain
+// stream.
+test "plugin native drafter: requests draft again once the company they decoded plain with has left" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var b: proof.Served = undefined;
+    try b.open(.{ .quantized = true }, 0x9a7e);
+    defer b.close();
+    var want: [40]u32 = undefined;
+    try groupModel(&b, &want);
+    defer oracle = .{};
+    b.xfm.plugin.?.table = &by16_table;
+    b.xfm.plugin.?.ladder = cheapLadder();
+    b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
+    b.xfm.config.plugin.?.parsed.spec.native_block = 4;
+    trunk = .{ .x = &b.xfm };
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    const greedy: @FieldType(Generator, "sampling") = .{ .temperature = 0.0 };
+    var tok: Tokenizer = undefined; // never read by the Generator
+    var model: LoadedModel = undefined;
+    model.engine = null;
+    model.prefix_cache = null;
+    model.mtp = null;
+    model.transformer = &b.xfm;
+    model.config = &b.xfm.config;
+    var sch: Scheduler = undefined;
+    sch.io = io;
+    sch.allocator = a;
+    sch.metrics = null;
+    sch.force_batched = false;
+    sch.no_batched_decode = false;
+    sch.decode_tick = null;
+    sch.inflight_generated_tokens = .init(0);
+    // `stay` of the `drafting` requests outlast the others.
+    for ([_]struct { drafting: usize, plain: usize, stay: usize }{ .{ .drafting = 17, .plain = 0, .stay = 8 }, .{ .drafting = 1, .plain = 1, .stay = 1 } }) |c| {
+        var buf: [17]*Slot = undefined;
+        var n: usize = 0;
+        defer for (buf[0..n]) |s| s.deinit();
+        while (n < c.drafting + c.plain) {
+            const native = n < c.drafting;
+            const s = try Slot.init(a, io, &b.cfg, .{ .model = &model, .prompt_ids = &prompt, .sampling = greedy, .eos_token_ids = &.{}, .max_tokens = want.len, .enable_mtp = native }, .dense);
+            buf[n] = s;
+            n += 1;
+            s.legacy_gen = try Generator.initWithOptions(io, a, &b.xfm, &tok, &prompt, want.len, greedy, &.{}, .{ .mtp_enabled = native, .ctx = s.ctx });
+            s.state = .decoding;
+        }
+        const stayed = buf[0..c.stay];
+        var rounds_at: [17]u64 = undefined;
+        for (0..12) |tick| {
+            const active = if (tick < 6) buf[0..n] else stayed;
+            specYieldTick(active);
+            try runDecodeTick(&sch, active);
+            for (active) |s| {
+                const gen = &s.legacy_gen.?;
+                try testing.expect(s.error_code == null);
+                try testing.expectEqualSlices(u32, want[0..gen.generated_ids.items.len], gen.generated_ids.items);
+            }
+            if (tick >= 1) for (stayed, rounds_at[0..c.stay]) |s, *at| {
+                const now = s.legacy_gen.?.dspark_attempted;
+                if (tick > 1 and tick < 6) try testing.expectEqual(at.*, now);
+                if (tick < 6) at.* = now;
+            };
+        }
+        for (stayed, rounds_at[0..c.stay]) |s, at| try testing.expect(s.legacy_gen.?.dspark_attempted > at);
     }
 }
