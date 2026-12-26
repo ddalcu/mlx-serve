@@ -104,10 +104,10 @@ final class CLISetupInstructionsTests: XCTestCase {
     }
 
     func testMissingLaunchersOfferInstallationEvenWhenStopped() {
-        let rows = CLILauncher.menuRows(available: [.shell])
+        let rows = CLILauncher.menuRows(available: [.shell], state: .complete)
         XCTAssertEqual(rows.map(\.id), ["claude", "codex", "shell"])
-        XCTAssertEqual(rows.map(\.installCommand), ["npm install -g @anthropic-ai/claude-code",
-                                                  "npm install -g @openai/codex", nil])
+        XCTAssertEqual(rows.map(\.action), [.install("npm install -g @anthropic-ai/claude-code"),
+                                           .install("npm install -g @openai/codex"), .launch])
         XCTAssertTrue(rows.allSatisfy { $0.isEnabled(serverRunning: false) })
         XCTAssertEqual(rows[0].title, L10n.format("%@ — Install…", "Claude Code"))
         XCTAssertEqual(rows[1].title, L10n.format("%@ — Install…", "Codex"))
@@ -116,15 +116,15 @@ final class CLISetupInstructionsTests: XCTestCase {
     func testInstalledLaunchersReplaceGuidesAndKeepTheirPaths() throws {
         var installed = LauncherCLI.codex
         installed.resolvedPath = "/Applications/Codex.app/Contents/Resources/codex"
-        let rows = CLILauncher.menuRows(available: [.pi, installed, .shell])
+        let rows = CLILauncher.menuRows(available: [.pi, installed, .shell], state: .complete)
         XCTAssertEqual(rows.map(\.id), ["claude", "pi", "codex", "shell"])
         let codex = try XCTUnwrap(rows.first { $0.id == "codex" })
         XCTAssertEqual(codex.cli.resolvedPath, installed.resolvedPath)
-        XCTAssertNil(codex.installCommand)
+        XCTAssertEqual(codex.action, .launch)
         XCTAssertFalse(codex.isEnabled(serverRunning: false))
         XCTAssertTrue(codex.isEnabled(serverRunning: true))
-        XCTAssertTrue(CLILauncher.menuRows(available: [.claudeCode, .codex, .shell])
-            .allSatisfy { $0.installCommand == nil })
+        XCTAssertTrue(CLILauncher.menuRows(available: [.claudeCode, .codex, .shell], state: .complete)
+            .allSatisfy { $0.action == .launch })
     }
 
     func testEveryOtherLauncherStillRequiresTheServer() {

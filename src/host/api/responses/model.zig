@@ -141,14 +141,14 @@ pub fn parseResponseFormatAlias(rf_val: ?std.json.Value) TextFormat {
     return .{ .kind = t, .schema_value = schema };
 }
 
-pub fn isToolOutput(t: []const u8) bool {
-    return std.mem.eql(u8, t, "function_call_output") or std.mem.eql(u8, t, "custom_tool_call_output");
-}
-
-pub fn isCustomPatch(obj: std.json.ObjectMap) bool {
-    const kind = obj.get("type") orelse return false;
-    const name = obj.get("name") orelse return false;
-    return kind == .string and std.mem.eql(u8, kind.string, "custom") and name == .string and std.mem.eql(u8, name.string, "apply_patch");
+pub fn inputContainsFunctionCallOutput(input_val: std.json.Value) bool {
+    if (input_val != .array) return false;
+    for (input_val.array.items) |item| {
+        if (item != .object) continue;
+        const t_val = item.object.get("type") orelse continue;
+        if (t_val == .string and std.mem.eql(u8, t_val.string, "function_call_output")) return true;
+    }
+    return false;
 }
 
 // ─── tools: Responses (flat) → OpenAI (nested) ───────────────────────────
@@ -173,7 +173,6 @@ const CollisionList = std.ArrayList(CollisionEntry);
 pub const NamespaceAliases = struct {
     aliases: std.StringHashMap(NamespaceEntry),
     collisions: CollisionList,
-    custom_patch: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) NamespaceAliases {
         return .{
@@ -244,11 +243,7 @@ fn appendNestedFunctionTool(
     try buf.appendSlice(allocator, ",\"description\":");
     try appendJsonString(allocator, buf, desc);
     try buf.appendSlice(allocator, ",\"parameters\":");
-    if (isCustomPatch(tool)) {
-        try buf.appendSlice(allocator,
-            \\{"type":"object","properties":{"input":{"type":"string","description":"Raw apply_patch text from *** Begin Patch through *** End Patch, with real line breaks. No shell wrapper."}},"required":["input"],"additionalProperties":false}
-        );
-    } else if (tool.get("parameters")) |params_val| {
+    if (tool.get("parameters")) |params_val| {
         try serializeJsonValue(allocator, buf, params_val);
     } else {
         try buf.appendSlice(allocator, "{}");
@@ -288,7 +283,6 @@ pub fn buildToolsJson(
     defer taken.deinit();
     var child_counts = std.StringHashMap(u32).init(allocator);
     defer child_counts.deinit();
-    var custom_patch = false;
     for (tools_array.items) |tool_val| {
         if (tool_val != .object) continue;
         const tool = tool_val.object;
@@ -307,16 +301,11 @@ pub fn buildToolsJson(
             }
             continue;
         }
-        if (isCustomPatch(tool)) custom_patch = true;
         if (!std.mem.eql(u8, t, "function")) continue;
         if (tool.get("name")) |v| if (v == .string and v.string.len > 0) {
             _ = try taken.put(v.string, {});
         };
     }
-
-    // A flat function of the same name keeps its original argument schema.
-    aliases_ref.custom_patch = custom_patch and !taken.contains("apply_patch");
-    if (aliases_ref.custom_patch) try taken.put("apply_patch", {});
 
     try buf.append(allocator, '[');
     var emitted: usize = 0;
@@ -388,10 +377,8 @@ pub fn buildToolsJson(
             continue;
         }
 
-        if (isCustomPatch(tool)) {
-            if (!aliases_ref.custom_patch or !custom_patch) continue;
-            custom_patch = false;
-        } else if (!std.mem.eql(u8, t, "function")) continue;
+        // Only function tools are supported locally (web_search/file_search/computer_use are not)
+        if (!std.mem.eql(u8, t, "function")) continue;
         const name = if (tool.get("name")) |v| (if (v == .string) v.string else "") else "";
 
         if (emitted > 0) try buf.append(allocator, ',');
@@ -469,17 +456,7 @@ pub fn appendReasoningItem(
     try buf.appendSlice(allocator, "}]}");
 }
 
-pub const CallKind = enum {
-    function_call,
-    custom_tool_call,
-
-    pub fn field(kind: CallKind) []const u8 {
-        return if (kind == .custom_tool_call) "input" else "arguments";
-    }
-};
-
-pub fn appendCallItem(
-    kind: CallKind,
+pub fn appendFunctionCallItem(
     allocator: std.mem.Allocator,
     buf: *std.ArrayList(u8),
     item_id: []const u8,
@@ -496,7 +473,7 @@ pub fn appendCallItem(
     defer allocator.free(esc_name);
     const esc_args = try jsonEscape(allocator, arguments_json);
     defer allocator.free(esc_args);
-    try buf.print(allocator, "{{\"type\":\"{s}\",\"id\":", .{@tagName(kind)});
+    try buf.appendSlice(allocator, "{\"type\":\"function_call\",\"id\":");
     try buf.appendSlice(allocator, esc_id);
     try buf.appendSlice(allocator, ",\"call_id\":");
     try buf.appendSlice(allocator, esc_call);
@@ -508,7 +485,7 @@ pub fn appendCallItem(
         try buf.appendSlice(allocator, ",\"namespace\":");
         try buf.appendSlice(allocator, esc_ns);
     }
-    try buf.print(allocator, ",\"{s}\":", .{kind.field()});
+    try buf.appendSlice(allocator, ",\"arguments\":");
     try buf.appendSlice(allocator, esc_args);
     try buf.appendSlice(allocator, ",\"status\":\"completed\"}");
 }
@@ -526,7 +503,6 @@ pub const ParsedInput = struct {
     owned_images: std.ArrayList([]chat_mod.ImageData),
     allocator: std.mem.Allocator,
     image_decode_failed: bool = false,
-    has_current_tool_output: bool = false,
     /// The join of one item's text parts (`ChatConfig.partSeparator`).
     part_sep: []const u8,
 
@@ -595,19 +571,12 @@ pub fn parseInput(
         });
     }
 
-    // Stored histories use the model-facing function name even for custom patches.
-    var pending_patches = std.StringHashMap(void).init(allocator);
-    defer pending_patches.deinit();
     if (previous_messages) |prev| {
         var leading = true;
         for (prev) |m| {
             const is_system = std.mem.eql(u8, m.role, "system");
             if (!is_system) leading = false;
             if (fresh_instructions != null and leading and is_system) continue;
-            if (m.tool_calls) |calls| for (calls) |call| {
-                if (std.mem.eql(u8, call.name, "apply_patch")) try pending_patches.put(call.id, {});
-            };
-            if (m.tool_call_id) |id| _ = pending_patches.remove(id);
             try pi.messages.append(allocator, m);
         }
     }
@@ -636,24 +605,15 @@ pub fn parseInput(
                     continue;
                 }
                 const t = t_val.string;
-                const is_call = std.mem.eql(u8, t, "function_call") or std.mem.eql(u8, t, "custom_tool_call");
-                if (!std.mem.eql(u8, t, "message") and !is_call) reasoning_turn = null;
+                if (!std.mem.eql(u8, t, "message") and !std.mem.eql(u8, t, "function_call")) reasoning_turn = null;
                 if (std.mem.eql(u8, t, "message")) {
                     try appendMessageItem(allocator, &pi, obj, image_decoder, vp);
                     try joinReasoningTurn(allocator, &pi, &reasoning_turn, before);
-                } else if (is_call) {
+                } else if (std.mem.eql(u8, t, "function_call")) {
                     try appendFunctionCallInputItem(allocator, &pi, obj, namespace_aliases);
-                    if (pi.messages.items.len > before and std.mem.eql(u8, t, "custom_tool_call")) {
-                        try pending_patches.put(pi.messages.items[before].tool_calls.?[0].id, {});
-                    }
                     try joinReasoningTurn(allocator, &pi, &reasoning_turn, before);
-                } else if (isToolOutput(t)) {
-                    if (std.mem.eql(u8, t, "custom_tool_call_output")) {
-                        const id = obj.get("call_id") orelse continue;
-                        if (id != .string or !pending_patches.remove(id.string)) continue;
-                    }
+                } else if (std.mem.eql(u8, t, "function_call_output")) {
                     try appendFunctionCallOutputItem(allocator, &pi, obj, image_decoder, vp);
-                    pi.has_current_tool_output = true;
                 } else if (std.mem.eql(u8, t, "reasoning")) {
                     if (try appendReasoningInputItem(allocator, &pi, obj)) reasoning_turn = pi.messages.items.len - 1;
                 } else if (std.mem.eql(u8, t, "compaction")) {
@@ -879,14 +839,7 @@ fn appendFunctionCallInputItem(
 ) !void {
     const call_id = if (obj.get("call_id")) |v| (if (v == .string) v.string else "") else "";
     var name: []const u8 = if (obj.get("name")) |v| (if (v == .string) v.string else "") else "";
-    const args = if (std.mem.eql(u8, obj.get("type").?.string, "custom_tool_call")) blk: {
-        const input = obj.get("input") orelse return;
-        if (call_id.len == 0 or input != .string or !std.mem.eql(u8, name, "apply_patch")) return;
-        const owned = try std.json.Stringify.valueAlloc(allocator, .{ .input = input.string }, .{});
-        errdefer allocator.free(owned);
-        try pi.owned_strings.append(allocator, owned);
-        break :blk owned;
-    } else if (obj.get("arguments")) |v| (if (v == .string) v.string else "{}") else "{}";
+    const args = if (obj.get("arguments")) |v| (if (v == .string) v.string else "{}") else "{}";
 
     // A namespaced echo (`name`=child + `namespace`=declared namespace) is
     // rendered as the name the current turn declares. The declared name is
@@ -1050,21 +1003,14 @@ pub fn parseToolChoice(allocator: std.mem.Allocator, choice_val: ?std.json.Value
         .string => |s| {
             if (std.mem.eql(u8, s, "none")) return .{ .include_tools = false, .instruction = null };
             if (std.mem.eql(u8, s, "required")) {
-                // A namespace is a container. The model must choose one of its expanded members.
-                var forced = chat_mod.narrowForced(.any, tools);
-                if (forced == .name) {
-                    const tool = tools.?.array.items[0].object;
-                    if (tool.get("type")) |kind| {
-                        if (kind == .string and std.mem.eql(u8, kind.string, "namespace")) forced = .any;
-                    }
-                }
+                const forced = chat_mod.narrowForced(.any, tools);
                 return .{ .include_tools = true, .instruction = try chat_mod.toolChoiceInstruction(allocator, forced), .forced = forced };
             }
             return .{ .include_tools = true, .instruction = null }; // "auto" default
         },
         .object => |obj| {
             const t = if (obj.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
-            if (!std.mem.eql(u8, t, "function") and !isCustomPatch(obj)) return .{ .include_tools = true, .instruction = null };
+            if (!std.mem.eql(u8, t, "function")) return .{ .include_tools = true, .instruction = null };
             const name = if (obj.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
             if (name.len == 0) return .{ .include_tools = true, .instruction = null };
             const forced: chat_mod.ForcedTool = .{ .name = name };
@@ -1277,7 +1223,7 @@ test "parseResponseFormatAlias default is text" {
     try testing.expect(tf.schema_value == null);
 }
 
-test "parseInput detects current tool result items" {
+test "inputContainsFunctionCallOutput detects tool result items" {
     const json =
         \\[
         \\  {"type":"message","role":"user","content":"hi"},
@@ -1286,12 +1232,8 @@ test "parseInput detects current tool result items" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
-    var first = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
-    defer first.deinit();
-    try testing.expect(first.has_current_tool_output);
-    var next = try parseInput(testing.allocator, .{ .string = "hi" }, null, first.messages.items, null, null, .{}, "\n");
-    defer next.deinit();
-    try testing.expect(!next.has_current_tool_output);
+    try testing.expect(inputContainsFunctionCallOutput(parsed.value));
+    try testing.expect(!inputContainsFunctionCallOutput(.{ .string = "hi" }));
 }
 
 test "serializeJsonValue writes nested keys and strings without scratch allocations" {
@@ -1639,12 +1581,12 @@ test "buildToolsJson with null aliases still emits wire names and leaks nothing"
 test "appendFunctionCallItem serializes namespace only when set" {
     var set_buf = std.ArrayList(u8).empty;
     defer set_buf.deinit(testing.allocator);
-    try appendCallItem(.function_call, testing.allocator, &set_buf, "fc_1", "call_1", "get_weather", "{}", "mcp__demo__");
+    try appendFunctionCallItem(testing.allocator, &set_buf, "fc_1", "call_1", "get_weather", "{}", "mcp__demo__");
     try testing.expect(std.mem.indexOf(u8, set_buf.items, "\"name\":\"get_weather\",\"namespace\":\"mcp__demo__\"") != null);
 
     var flat_buf = std.ArrayList(u8).empty;
     defer flat_buf.deinit(testing.allocator);
-    try appendCallItem(.function_call, testing.allocator, &flat_buf, "fc_2", "call_2", "get_weather", "{}", null);
+    try appendFunctionCallItem(testing.allocator, &flat_buf, "fc_2", "call_2", "get_weather", "{}", null);
     try testing.expect(std.mem.indexOf(u8, flat_buf.items, "namespace") == null);
 }
 
@@ -1957,7 +1899,7 @@ test "parseToolChoice none drops tools, required emits instruction" {
     }
 }
 
-pub fn makeTestStored(gpa: std.mem.Allocator, id: []const u8) !*StoredResponse {
+fn makeTestStored(gpa: std.mem.Allocator, id: []const u8) !*StoredResponse {
     const sr = try gpa.create(StoredResponse);
     var arena = std.heap.ArenaAllocator.init(gpa);
     sr.* = .{
@@ -2227,89 +2169,4 @@ test "makeId: 144-bit CSPRNG body as base64url, no clock or counter" {
         run = if (c >= '0' and c <= '9') run + 1 else 0;
         try testing.expect(run < 13);
     }
-}
-
-test "custom apply_patch is offered and replayed as a string input" {
-    const a = testing.allocator;
-    const parsed = try std.json.parseFromSlice(std.json.Value, a,
-        \\{"tools":[{"type":"custom","name":"apply_patch","description":"Edit files"}],
-        \\ "input":[{"type":"custom_tool_call","name":"apply_patch","call_id":"c","input":"a\nb"},
-        \\          {"type":"custom_tool_call_output","call_id":"c","output":"ok"}]}
-    , .{});
-    defer parsed.deinit();
-    const tools = try buildToolsJson(a, parsed.value.object.get("tools").?.array, null);
-    defer a.free(tools);
-    const defs = try std.json.parseFromSlice(std.json.Value, a, tools, .{});
-    defer defs.deinit();
-    try testing.expectEqual(1, defs.value.array.items.len);
-    const def = defs.value.array.items[0].object.get("function").?.object;
-    try testing.expectEqualStrings("apply_patch", def.get("name").?.string);
-    try testing.expect(def.get("parameters").?.object.get("properties").?.object.contains("input"));
-    const input = parsed.value.object.get("input").?;
-    var pi = try parseInput(a, input, null, null, null, null, .{}, "\n");
-    defer pi.deinit();
-    try testing.expectEqual(2, pi.messages.items.len);
-    try testing.expectEqualStrings("{\"input\":\"a\\nb\"}", pi.messages.items[0].tool_calls.?[0].arguments);
-    try testing.expectEqualStrings("c", pi.messages.items[1].tool_call_id.?);
-    try testing.expectEqualStrings("ok", pi.messages.items[1].content);
-}
-
-test "custom apply_patch does not shadow a function or a namespace member" {
-    const a = testing.allocator;
-    const parsed = try std.json.parseFromSlice(std.json.Value, a,
-        \\[{"type":"custom","name":"apply_patch"},{"type":"function","name":"apply_patch","parameters":{"type":"object","properties":{"diff":{"type":"string"}}}},{"type":"custom","name":"unrelated"}]
-    , .{});
-    defer parsed.deinit();
-    var aliases = NamespaceAliases.init(a);
-    defer freeNamespaceAliases(a, &aliases);
-    const tools = try buildToolsJson(a, parsed.value.array, &aliases);
-    defer a.free(tools);
-    try testing.expect(!aliases.custom_patch);
-    const defs = try std.json.parseFromSlice(std.json.Value, a, tools, .{});
-    defer defs.deinit();
-    try testing.expectEqual(1, defs.value.array.items.len);
-    try testing.expect(defs.value.array.items[0].object.get("function").?.object.get("parameters").?.object.get("properties").?.object.contains("diff"));
-    const ns = try std.json.parseFromSlice(std.json.Value, a,
-        \\[{"type":"namespace","name":"demo","tools":[{"type":"function","name":"apply_patch"}]},{"type":"custom","name":"apply_patch"}]
-    , .{});
-    defer ns.deinit();
-    const names = try buildToolsJson(a, ns.value.array, &aliases);
-    defer a.free(names);
-    try testing.expect(aliases.custom_patch);
-    try testing.expect(splitNamespaceToolName(&aliases, "apply_patch") == null);
-    try testing.expectEqualStrings("demo", splitNamespaceToolName(&aliases, "demo__apply_patch").?.namespace);
-}
-
-test "required tool choice never forces a namespace container as a function" {
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
-        \\[{"type":"namespace","name":"mcp__demo__","tools":[{"type":"function","name":"get_weather"}]}]
-    , .{});
-    defer parsed.deinit();
-    const tc = try parseToolChoice(testing.allocator, .{ .string = "required" }, parsed.value);
-    defer if (tc.instruction) |ins| testing.allocator.free(ins);
-    try testing.expect(tc.forced.? == .any);
-}
-
-test "custom apply_patch keeps only paired results across turns" {
-    const a = testing.allocator;
-    const history = try std.json.parseFromSlice(std.json.Value, a,
-        \\[{"type":"custom_tool_call","name":"other","call_id":"x","input":"other"},
-        \\ {"type":"custom_tool_call","name":"apply_patch","call_id":"p","input":"patch"},
-        \\ {"type":"custom_tool_call_output","call_id":"x","output":"unrelated"}]
-    , .{});
-    defer history.deinit();
-    var first = try parseInput(a, history.value, null, null, null, null, .{}, "\n");
-    defer first.deinit();
-    try testing.expectEqual(1, first.messages.items.len);
-    try testing.expect(!first.has_current_tool_output);
-    const next = try std.json.parseFromSlice(std.json.Value, a,
-        \\[{"type":"custom_tool_call_output","call_id":"missing","output":"orphan"},
-        \\ {"type":"custom_tool_call_output","call_id":"p","output":"applied"}]
-    , .{});
-    defer next.deinit();
-    var second = try parseInput(a, next.value, null, first.messages.items, null, null, .{}, "\n");
-    defer second.deinit();
-    try testing.expectEqual(2, second.messages.items.len);
-    try testing.expect(second.has_current_tool_output);
-    try testing.expectEqualStrings("applied", second.messages.items[1].content);
 }

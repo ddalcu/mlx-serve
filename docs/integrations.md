@@ -136,9 +136,7 @@ opencode --standalone
 
 Current Codex speaks only the OpenAI Responses wire API, which mlx-serve serves at `/v1/responses`. mlx-serve writes nothing into your Codex home (`${CODEX_HOME:-$HOME/.codex}`): its settings ride `-c key=value` overrides that codex merges over your own `config.toml`, so your MCP servers, plugins, login and project trusts keep working. No key setup: with no `env_key` configured, codex skips the login screen. Codex launches carry no mlx-serve skill, since codex has no setting for an extra skills folder. The launchers additionally write `~/.mlx-serve/codex/model-instructions.md` — a short base-instructions file written in this repo, teaching local models the tool contract of the current codex (its built-in fallback prompt names tools the binary no longer declares and ends the turn when the model only narrates its next step) — and pass it as `-c model_instructions_file=…`; `MLX_SERVE_CODEX_MODEL_INSTRUCTIONS=off` (or `0`), or the file being missing, keeps codex's own fallback prompt.
 
-When Codex declares `apply_patch` as a custom tool, the Responses API returns the raw patch to Codex for execution. If only `exec_command` is available, the launcher instructions show how to pass a patch to the CLI helper on stdin.
-
-No `codex` on PATH but you have the ChatGPT desktop app? It bundles the CLI at `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex` (or `Contents/Resources/codex` in older builds; the launchers find both automatically, and `mlx-serve launch chatgpt` / `mlx-serve launch codex-cli` work too).
+No `codex` on PATH but you have the ChatGPT desktop app? It bundles the CLI at `/Applications/ChatGPT.app/Contents/Resources/codex` (the launchers find it there automatically; `mlx-serve launch chatgpt` works too).
 
 Codex will print `Model metadata for <id> not found. Defaulting to fallback metadata` on every turn. That's its internal catalog of OpenAI model ids and it fires for any custom provider's model; it's cosmetic. The part that matters, the context window, comes from the `-c model_context_window=…` override below, which overrides the fallback.
 

@@ -58,10 +58,55 @@ final class ChatEmptyStateTests: XCTestCase {
         XCTAssertEqual(dmg.filter { $0.action != .codeLauncher }, mas)
     }
 
-    func testInstallGuidesBeforeFirstScan() {
-        let rows = CLILauncher.menuRows(available: [])
+    func testNoInstallGuidesBeforeFirstScan() {
+        let rows = CLILauncher.menuRows(available: [], state: .checking)
         XCTAssertEqual(rows.map(\.id), ["claude", "codex"])
-        XCTAssertTrue(rows.allSatisfy { $0.installCommand != nil && $0.isEnabled(serverRunning: false) })
+        XCTAssertTrue(rows.allSatisfy { $0.action == .checking && !$0.isEnabled(serverRunning: true) })
+    }
+
+    @MainActor
+    func testFailedLoginScanStillFindsBundledCLI() async throws {
+        try XCTSkipUnless(BuildFeatures.current.cliLauncher)
+        let scan = expectation(description: "failed scan")
+        var bundle = LauncherCLI.codex
+        bundle.resolvedPath = "/Applications/ChatGPT.app/Contents/Resources/codex"
+        let detector = CLILauncher(center: NotificationCenter(), bundled: { [bundle] }) {
+            scan.fulfill()
+            return nil
+        }
+        XCTAssertEqual(detector.rows.map(\.action), [.checking, .launch, .launch])
+        await fulfillment(of: [scan], timeout: 2)
+        XCTAssertEqual(detector.available, [bundle, .shell])
+        XCTAssertEqual(detector.rows.map(\.action), [.retry, .launch, .launch])
+        XCTAssertTrue(detector.rows[0].isEnabled(serverRunning: false))
+    }
+
+    @MainActor
+    func testRescanRechecksMissingToolsAndOffersRetryAfterFailure() async throws {
+        try XCTSkipUnless(BuildFeatures.current.cliLauncher)
+        let initial = expectation(description: "initial scan")
+        let started = expectation(description: "rescan")
+        var resume: CheckedContinuation<[LauncherCLI]?, Never>?
+        var first = true
+        let detector = CLILauncher(center: NotificationCenter(), bundled: { [] }) {
+            if first {
+                first = false
+                initial.fulfill()
+                return [.codex]
+            }
+            return await withCheckedContinuation {
+                resume = $0
+                started.fulfill()
+            }
+        }
+        await fulfillment(of: [initial], timeout: 2)
+        XCTAssertEqual(detector.rows.first?.action, .install("npm install -g @anthropic-ai/claude-code"))
+        let scan = Task { await detector.refresh() }
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(detector.rows.map(\.action), [.checking, .launch, .launch])
+        resume?.resume(returning: nil)
+        await scan.value
+        XCTAssertEqual(detector.rows.map(\.action), [.retry, .launch, .launch])
     }
 
     @MainActor
@@ -70,7 +115,7 @@ final class ChatEmptyStateTests: XCTestCase {
         let initial = expectation(description: "initial scan")
         let started = expectation(description: "second scan")
         var count = 0
-        let detector = CLILauncher(center: NotificationCenter()) {
+        let detector = CLILauncher(center: NotificationCenter(), bundled: { [] }) {
             count += 1
             if count == 1 {
                 initial.fulfill()
@@ -101,7 +146,7 @@ final class ChatEmptyStateTests: XCTestCase {
         let initial = expectation(description: "initial scan")
         let updated = expectation(description: "Codex discovered")
         var installed: [LauncherCLI] = []
-        let detector = CLILauncher(center: center) { installed }
+        let detector = CLILauncher(center: center, bundled: { [] }) { installed }
         let subscription = detector.$available.dropFirst().sink { rows in
             if rows.contains(.codex) { updated.fulfill() } else { initial.fulfill() }
         }

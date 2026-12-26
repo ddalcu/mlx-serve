@@ -10,7 +10,8 @@ import SwiftUI
 /// the main actor and refreshed on demand.
 @MainActor
 final class CLILauncher: ObservableObject {
-    /// What the user has right now.
+    enum ScanState { case checking, failed, complete }
+    @Published private(set) var scanState: ScanState = .checking
     @Published private(set) var available: [LauncherCLI] = []
     private nonisolated static let candidates: [LauncherCLI] = [
         .claudeCode,
@@ -31,22 +32,34 @@ final class CLILauncher: ObservableObject {
 
     struct MenuRow: Identifiable {
         let cli: LauncherCLI
-        let installCommand: String?
+        enum Action: Equatable { case launch, install(String), checking, retry }
+        let action: Action
         var id: String { cli.id }
 
         var title: String {
-            installCommand == nil ? L10n.text(cli.displayName) : L10n.format("%@ — Install…", cli.displayName)
+            switch action {
+            case .launch: L10n.text(cli.displayName)
+            case .install: L10n.format("%@ — Install…", cli.displayName)
+            case .checking: cli.displayName + " — " + L10n.text("Checking…")
+            case .retry: cli.displayName + " — " + L10n.text("Retry")
+            }
         }
 
         func isEnabled(serverRunning: Bool) -> Bool {
-            installCommand != nil || !cli.requiresServer || serverRunning
+            switch action {
+            case .checking: false
+            case .install, .retry: true
+            case .launch: !cli.requiresServer || serverRunning
+            }
         }
     }
 
-    nonisolated static func menuRows(available: [LauncherCLI]) -> [MenuRow] {
+    var rows: [MenuRow] { Self.menuRows(available: available, state: scanState) }
+
+    nonisolated static func menuRows(available: [LauncherCLI], state: ScanState) -> [MenuRow] {
         (candidates + [.shell]).compactMap { cli in
             if let installed = available.first(where: { $0.id == cli.id }) {
-                return MenuRow(cli: installed, installCommand: nil)
+                return MenuRow(cli: installed, action: .launch)
             }
             let package: String
             switch cli.id {
@@ -54,7 +67,12 @@ final class CLILauncher: ObservableObject {
             case "codex": package = "@openai/codex"
             default: return nil
             }
-            return MenuRow(cli: cli, installCommand: "npm install -g " + package)
+            let action: MenuRow.Action = switch state {
+            case .checking: .checking
+            case .failed: .retry
+            case .complete: .install("npm install -g " + package)
+            }
+            return MenuRow(cli: cli, action: action)
         }
     }
 
@@ -69,15 +87,19 @@ final class CLILauncher: ObservableObject {
     }
 
     static let shared = CLILauncher()
+    private let bundled: @MainActor () -> [LauncherCLI]
     private let scan: @MainActor () async -> [LauncherCLI]?
     private var activation: AnyCancellable?
     private var scanning = false
     private var needsRescan = false
 
     init(center: NotificationCenter = .default,
+         bundled: @escaping @MainActor () -> [LauncherCLI] = { CLILauncher.bundledCLIs() },
          scan: @escaping @MainActor () async -> [LauncherCLI]? = { await CLILauncher.detectInstalled() }) {
+        self.bundled = bundled
         self.scan = scan
         guard BuildFeatures.current.cliLauncher else { return }
+        available = Self.offered(detected: bundled())
         activation = center.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 Task { @MainActor in await self?.refresh() }
@@ -96,12 +118,18 @@ final class CLILauncher: ObservableObject {
         scanning = true
         repeat {
             needsRescan = false
+            scanState = .checking
             let detected = await scan()
             if Task.isCancelled {
+                scanState = .failed
                 if needsRescan { Task { await refresh() } }
                 break
             }
-            if let detected { available = Self.offered(detected: detected) }
+            // A successful PATH lookup wins. A failed lookup cannot rule out a bundled CLI.
+            let found = detected ?? available.filter { $0 != .shell }
+            let fallback = bundled().filter { !found.contains($0) }
+            available = Self.offered(detected: found + fallback)
+            scanState = detected == nil ? .failed : .complete
         } while needsRescan
         scanning = false
     }
@@ -158,37 +186,40 @@ final class CLILauncher: ObservableObject {
         let names = candidates.map { $0.binaryName }
         let script = names.map { "printf '%s=%s\\n' \($0) \"$(command -v \($0) 2>/dev/null)\"" }.joined(separator: "; ")
 
-        guard let output = await probe(script, timeout: 5, login: true), !output.isEmpty else { return nil }
+        // Version managers can take several seconds to initialize. Bound only a stuck shell.
+        guard let output = await probe(script, timeout: 60, login: true) else { return nil }
 
         var resolvedByName: [String: String] = [:]
         for line in output.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let eq = line.firstIndex(of: "=") else { continue }
             let key = String(line[..<eq])
             let value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty else { continue }
+
             // Only keep keys we actually asked about — guards against any
             // stray `foo=bar` lines printed from user rc files.
             if names.contains(key) { resolvedByName[key] = value }
         }
 
-        var result: [LauncherCLI] = []
-        let home = NSHomeDirectory()
-        for cli in candidates {
-            var path = resolvedByName[cli.binaryName]
-            if path == nil || !FileManager.default.isExecutableFile(atPath: path!) {
-                // Not on PATH — a desktop app may bundle it (codex inside
-                // ChatGPT.app/Codex.app).
-                path = cli.fallbackPaths
-                    .map { $0.replacingOccurrences(of: "$HOME", with: home) }
-                    .first { FileManager.default.isExecutableFile(atPath: $0) }
-            }
-            guard let resolved = path,
-                  FileManager.default.isExecutableFile(atPath: resolved) else { continue }
-            var updated = cli
-            updated.resolvedPath = resolved
-            result.append(updated)
+        guard names.allSatisfy({ resolvedByName[$0] != nil }) else { return nil }
+        return candidates.compactMap { cli in
+            guard let path = resolvedByName[cli.binaryName], !path.isEmpty,
+                  FileManager.default.isExecutableFile(atPath: path) else { return nil }
+            var installed = cli
+            installed.resolvedPath = path
+            return installed
         }
-        return result
+    }
+
+    private static func bundledCLIs() -> [LauncherCLI] {
+        let home = NSHomeDirectory()
+        return candidates.compactMap { cli in
+            guard let path = cli.fallbackPaths.lazy
+                .map({ $0.replacingOccurrences(of: "$HOME", with: home) })
+                .first(where: FileManager.default.isExecutableFile(atPath:)) else { return nil }
+            var installed = cli
+            installed.resolvedPath = path
+            return installed
+        }
     }
 
     /// OpenCode has no root `--model` flag and resolves models in a shared background service that never sees our
@@ -673,15 +704,16 @@ struct CLILauncherMenuItems: View {
 
     var body: some View {
         Section("On this Mac") {
-            ForEach(CLILauncher.menuRows(available: detector.available)) { row in
+            ForEach(detector.rows) { row in
                 Button {
-                    if let command = row.installCommand {
-                        showInstallGuide(row.cli, command: command)
-                    } else {
-                        openHostCLI(row.cli)
+                    switch row.action {
+                    case .install(let command): showInstallGuide(row.cli, command: command)
+                    case .launch: openHostCLI(row.cli)
+                    case .retry: Task { await detector.refresh() }
+                    case .checking: break
                     }
                 } label: {
-                    Label(row.title, systemImage: row.installCommand == nil ? (row.cli.iconSystemName ?? "terminal") : "arrow.down.circle")
+                    Label(row.title, systemImage: row.action == .launch ? (row.cli.iconSystemName ?? "terminal") : "arrow.down.circle")
                         .font(.app(.body))
                 }
                 .disabled(!row.isEnabled(serverRunning: serverRunning))

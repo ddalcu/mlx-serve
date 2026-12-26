@@ -126,11 +126,8 @@ fn orphanFunctionCallOutputId(
     // function_call items.
     var known: std.StringHashMapUnmanaged(void) = .{};
     defer known.deinit(std.heap.page_allocator);
-    // Keys in known borrow call IDs until validation finishes.
-    const cached = if (prev_id) |pid| local.get(pid) else null;
-    const retained = if (cached == null and prev_id != null) global.get(prev_id.?) else null;
-    defer if (retained) |sr| sr.release();
-    if (cached orelse retained) |sr| {
+    if (prev_id) |pid| blk: {
+        const sr = local.get(pid) orelse global.get(pid) orelse break :blk;
         for (sr.history) |m| {
             if (m.tool_calls) |tcs| for (tcs) |tc| {
                 _ = known.put(std.heap.page_allocator, tc.id, {}) catch {};
@@ -140,7 +137,7 @@ fn orphanFunctionCallOutputId(
     for (input_val.array.items) |item| {
         if (item != .object) continue;
         const t_v = item.object.get("type") orelse continue;
-        if (t_v != .string or (!std.mem.eql(u8, t_v.string, "function_call") and !std.mem.eql(u8, t_v.string, "custom_tool_call"))) continue;
+        if (t_v != .string or !std.mem.eql(u8, t_v.string, "function_call")) continue;
         const cid_v = item.object.get("call_id") orelse continue;
         if (cid_v == .string) {
             _ = known.put(std.heap.page_allocator, cid_v.string, {}) catch {};
@@ -150,7 +147,7 @@ fn orphanFunctionCallOutputId(
     for (input_val.array.items) |item| {
         if (item != .object) continue;
         const t_v = item.object.get("type") orelse continue;
-        if (t_v != .string or !responses_mod.isToolOutput(t_v.string)) continue;
+        if (t_v != .string or !std.mem.eql(u8, t_v.string, "function_call_output")) continue;
         const cid_v = item.object.get("call_id") orelse return "";
         if (cid_v != .string) return "";
         if (!known.contains(cid_v.string)) return cid_v.string;
@@ -484,23 +481,3 @@ fn buildResponsesBodyFromWsRequest(allocator: std.mem.Allocator, root: std.json.
 // metadata, etc.). These helpers re-render those values from the parsed
 
 // request JSON in the exact shape the schema demands. Caller owns the result.
-
-test "custom apply_patch validation releases stored history and borrows local history" {
-    const a = std.testing.allocator;
-    var store = responses_mod.ResponseStore.init(std.testing.io, a, 2);
-    defer store.deinit();
-    var local = WsLocalCache{ .gpa = a };
-    defer local.deinit();
-    const input = try std.json.parseFromSlice(std.json.Value, a,
-        \\[{"type":"custom_tool_call","name":"apply_patch","call_id":"c","input":"patch"},
-        \\ {"type":"custom_tool_call_output","call_id":"c","output":"ok"}]
-    , .{});
-    defer input.deinit();
-    const sr = try responses_mod.makeTestStored(a, "prev");
-    try store.put(sr);
-    try std.testing.expect(orphanFunctionCallOutputId(input.value, "prev", &local, &store) == null);
-    try std.testing.expectEqual(1, sr.refs.load(.monotonic));
-    try local.put(store.take("prev").?);
-    try std.testing.expect(orphanFunctionCallOutputId(input.value, "prev", &local, &store) == null);
-    try std.testing.expectEqual(1, sr.refs.load(.monotonic));
-}
