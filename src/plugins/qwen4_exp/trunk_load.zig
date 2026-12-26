@@ -14,6 +14,7 @@ const Trunk = @import("trunk.zig").Trunk;
 const loadHcWeights = @import("load.zig").loadHcWeights;
 const splitMergedInject = @import("load.zig").splitMergedInject;
 const splitPackedExperts = @import("load.zig").splitPackedExperts;
+const nameOqh = @import("load.zig").nameOqh;
 const transposeTorchConvs = @import("load.zig").transposeTorchConvs;
 const loadQwen4Mtp = @import("mtp.zig").loadQwen4Mtp;
 const qsaNaxArm = @import("qsa/gather.zig").qsaNaxArm;
@@ -107,6 +108,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
     }
     if (config.hc_count != 0) try splitMergedInject(weights, config.hc_lowrank, config.hc_count, s);
     try splitPackedExperts(weights, s);
+    try nameOqh(weights);
     try transposeTorchConvs(weights, s);
     const prefix = config.weight_prefix;
     var name_buf: [256]u8 = undefined;

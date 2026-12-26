@@ -971,3 +971,56 @@ test "qwen4_exp outside trunk: host PLE suppresses only this load's Metal table"
         try testing.expectEqual(host, m.trunk.qwen4.?.gpu == null);
     }
 }
+
+test "qwen4_exp oqh: a trellis pack's logits are those of its weights written out, at every step" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const outside = @import("../../sdk/quant/outside.zig");
+    const saved = outside.tables.get().*;
+    defer outside.tables.get().* = saved;
+    outside.tables.get().* = .{};
+    outside.register(&@import("../../sdk/quant/oqh/format.zig").table);
+    var t: [2]Twin = undefined;
+    inline for (&t, .{ .trellis, .dense }) |*x, as| {
+        const files = try fixture.filesWith(a, 5, .bf16, .{ .expert_width = 128, .oqh = as });
+        x.tmp = testing.tmpDir(.{});
+        for (files) |f| try x.tmp.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = buf[0..try x.tmp.dir.realPath(testing.io, &buf)];
+        const mem: sdk.fixture.MemDir = .{ .files = files };
+        const pd = mem.packDir();
+        x.parsed = .{};
+        try testing.expect(q4.table.parse(&pd, .of(files[0].bytes), .{}, null, false, &x.parsed).isOk());
+        var why: abi.Verdict = .{};
+        x.m = q4.table.load(&.{ .model_dir = .of(dir), .dir = &pd, .parsed = &x.parsed, .stream = .{ .ctx = mlx.gpuStream().ctx } }, &why) orelse {
+            std.debug.print("load: {s}\n", .{why.why.slice()});
+            return error.PluginLoad;
+        };
+    }
+    defer for (&t) |*x| {
+        q4.table.unload(x.m);
+        q4.table.free_parsed(&x.parsed);
+        x.tmp.cleanup();
+    };
+    try testing.expect(t[0].inner().outside != null and t[0].inner().qwen4_mtp != null);
+    var pos: u32 = 0;
+    for (steps) |st| {
+        var rows: [2][]f32 = undefined;
+        for (&t, &rows) |*x, *r| {
+            var out: abi.ForwardOut = .{};
+            const y = try x.plugin(null, pos, st.mode, st.ids, &out, false);
+            defer _ = mlx.mlx_array_free(y);
+            r.* = try @import("../../sdk/testing/parity.zig").qwen4ReadF32(a, y, mlx.gpuStream());
+        }
+        pos += @intCast(st.ids.len);
+        var off: f64 = 0;
+        var size: f64 = 0;
+        for (rows[0], rows[1]) |x, y| {
+            off += (x - y) * (x - y);
+            size += y * y;
+        }
+        try testing.expect(@sqrt(off / size) < 0.02);
+    }
+}

@@ -365,6 +365,8 @@ pub const ModelConfig = struct {
     /// The pack names `expert_quant`: its routed experts are EXL3 `trellis`/`suh`/`svh` leaves, which only the outside
     /// quant plugin claiming the pack reads (its banks are keyed by the bound arrays).
     expert_quant: bool = false,
+    /// Those are oQh experts (`sdk/quant/oqh`), which a wide prompt pass writes out.
+    oqh: bool = false,
     /// The TEXT config's own eos (its first entry): the n-gram hash's segment
     /// reset token, independent of the generation-time stop set.
     ngram_eos: u32 = 0,
@@ -3230,7 +3232,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             if (config.num_eos_tokens == 0) config.addEosToken(config.ngram_eos);
         }
         try validateQwen4Config(&config);
-        config.expert_quant = jsonField(root, "expert_quant") != null;
+        config.oqh = jsonField(root, "omlx_oqh") != null;
+        config.expert_quant = jsonField(root, "expert_quant") != null or config.oqh;
     } else if (std.mem.eql(u8, model_type, "qwen3_moe") or
         std.mem.eql(u8, model_type, "qwen3_moe_text"))
     {

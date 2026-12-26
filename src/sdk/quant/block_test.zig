@@ -155,6 +155,7 @@ test "quant block: the declared defaults follow the block; ModelOpt is NVFP4 g16
 test "quant block: refusal names unclaimed or invalid quant blocks and honors outside plugins and affine-only callers" {
     const a = testing.allocator;
     const Kind = block_mod.Refusal.Kind;
+    const oqh = "{\"quantization\":{\"bits\":2,\"group_size\":64},\"model_type\":";
     const cases = [_]struct { json: []const u8, want: ?[]const u8, kind: Kind = .mode, affine_only: bool = false }{
         .{ .json = @embedFile("../../fixtures/model-configs/mistral.json"), .want = "bitsandbytes" },
         .{ .json = @embedFile("../../fixtures/model-configs/nemotron-h.json"), .want = "compressed-tensors" },
@@ -178,6 +179,11 @@ test "quant block: refusal names unclaimed or invalid quant blocks and honors ou
         .{ .json = "{\"quantization\":{\"bits\":4,\"mode\":\"affine\",\"layers.0\":{\"bits\":7}}}", .want = "7-bit affine", .kind = .bits, .affine_only = true },
         .{ .json = "{\"quantization\":{\"bits\":4,\"mode\":\"affine\",\"layers.0\":{\"mode\":\"mxfp4\"}}}", .want = "mxfp4", .affine_only = true },
         .{ .json = "{\"quantization\":{\"bits\":4,\"group_size\":64,\"mode\":\"affine\"}}", .want = null, .affine_only = true },
+        .{ .json = oqh ++ "\"qwen4_moe\",\"omlx_oqh\":{\"version\":2,\"tensors\":{\"m.q_proj\":{\"code\":\"t2\"}}}}", .want = null },
+        .{ .json = "{\"model_type\":\"qwen4_moe\",\"omlx_oqh\":{\"tensors\":{}}}", .want = "oQh version 1 (only version 2, trellis, loads)" },
+        .{ .json = oqh ++ "\"llama\",\"omlx_oqh\":{\"version\":2,\"tensors\":{}}}", .want = "oQh on model type llama" },
+        .{ .json = oqh ++ "\"qwen4_moe\",\"omlx_oqh\":{\"version\":2,\"tensors\":{\"m.q_proj\":{\"code\":\"t9\"}}}}", .want = "oQh code t9 at m.q_proj" },
+        .{ .json = oqh ++ "\"llama\",\"text_config\":{\"omlx_oqh\":{}}}", .want = null },
     };
     for (cases) |c| {
         const allowed = if (c.affine_only) block_mod.affine_builtins else &builtins;

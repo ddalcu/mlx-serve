@@ -273,6 +273,8 @@ Used in mlx-serve (`src/engines/mlx/transformer.zig`):
     `omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/hc_prefill_nax.py` at 94363f89.
     Its tile loop and dequantization are MLX's `steel/gemm/nax.h` and `quantized_nax.h` (Copyright (c)
     2023-2025 Apple Inc., MIT).
+  * The tensor names and the word order of oQh v2 packs (`src/sdk/quant/oqh/`, `src/kernels/quant/oqh.metal`), after
+    `omlx/oqh` and `omlx/custom_kernels/oqh`. Written anew here, not shipped as their source.
 
 Used in mlx-serve for GLM-5-Next (`src/plugins/glm5_next/glm5_next.zig`, `src/plugins/glm5_next/dsa_nax.zig`,
 `src/sdk/blocks/kda/recurrence.zig`, `src/kernels/kda_*.metal`, `src/kernels/glm5_*.metal`),
@@ -852,6 +854,10 @@ and they are listed because they made that work possible.
     `GaussianDecoderXv`, `MeshDecoder_v2`, and FlexiCubes dual contouring (using
     Meta DINOv2 Apache-2.0 and TRELLIS v1 `ss_dec` MIT weights). Written in Zig
     here; weights are downloaded separately and not redistributed.
+  * FITQ, FORMAT.md v1.0.5 (Copyright 2026 Morrowmake, CC BY 4.0,
+    https://creativecommons.org/licenses/by/4.0/), the specification of the trellis codes in
+    `src/sdk/quant/oqh/codes.zig` and `src/kernels/quant/oqh_header.metal` and the source of the test vectors in
+    `src/sdk/quant/oqh/format_test.zig`. Decoders written here from the text; the vectors are kept as checksums.
   * NVIDIA FlexiCubes (Apache-2.0), via microsoft/TRELLIS, the source of the
     lookup tables in `src/plugins/flito/flexicubes_tables.zig` and the reference
     for the dual contouring in `flexicubes.zig`. Ported to Zig here.

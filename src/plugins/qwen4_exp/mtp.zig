@@ -327,6 +327,8 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
             }
         }
     }
+    // An oQh pack's head keeps MLX's own experts.
+    if (weights.get(try std.fmt.bufPrint(&kw_buf, "{s}.layers.0.mlp.switch_mlp.gate_proj.weight", .{mtp_prefix})) != null) mcfg.expert_quant = false;
     const ml = try initMoeLayers(allocator, mcfg, weights, name_buf, s);
     var owned: std.ArrayList(mlx.mlx_array) = .empty;
     errdefer owned.deinit(allocator);

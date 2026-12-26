@@ -6,6 +6,7 @@ const abi = @import("../../abi/quant.zig");
 const common = @import("../../abi/common.zig");
 const fp8_grid = @import("fp8_block128_gemv.zig");
 const json_text = @import("../util/json_text.zig");
+const oqh = @import("oqh/codes.zig");
 const pack_dir_mod = @import("../util/pack_dir.zig");
 
 const Str = abi.Str;
@@ -102,6 +103,7 @@ pub const builtins = [_]Builtin{
     .{ .name = "nvfp4", .claims = &claimsNvfp4, .validate = &validateMlx },
     .{ .name = "hadamard", .claims = &claimsHadamard, .validate = &validateHadamard },
     .{ .name = "gguf", .claims = &claimsGguf, .validate = &validateGguf },
+    .{ .name = "oqh", .claims = &oqh.claims, .validate = &oqh.validate },
 };
 
 /// The built-in format serving `block_json`: the highest claim wins, two at that rank are ambiguous.
@@ -130,7 +132,7 @@ pub const Refusal = struct {
     pub const Kind = enum { mode, bits };
 };
 
-/// Refuses any `quantization` or `quantization_config` block in `config_json` that neither `outside_tables` nor
+/// Refuses any `quantization`, `quantization_config` or `omlx_oqh` block in `config_json` that neither `outside_tables` nor
 /// `allowed_builtins` claims and validates, returning the offending format name and kind, or null when served/absent.
 pub fn refusal(
     a: std.mem.Allocator,
@@ -146,7 +148,7 @@ pub fn refusal(
     const root = parseObject(aa, clean) orelse return null;
     const pd = dir orelse &pack_dir_mod.none;
     const affine_only = allowed_builtins.len == 1 and std.mem.eql(u8, allowed_builtins[0].name, "affine");
-    for ([_][]const u8{ "quantization", "quantization_config" }) |key| {
+    for ([_][]const u8{ "quantization", "quantization_config", "omlx_oqh" }) |key| {
         const v = root.get(key) orelse continue;
         if (v != .object) continue;
         const o = v.object;
@@ -171,7 +173,7 @@ pub fn refusal(
                 if (affine_only) if (try describeBlock(a, o, null, true)) |r| return r;
                 continue;
             }
-            return try describeBlock(a, o, allowed_builtins[idx].name, affine_only);
+            return try describeBlock(a, o, verdict.why.slice(), affine_only);
         }
         if (try describeBlock(a, o, null, affine_only)) |r| return r;
     }

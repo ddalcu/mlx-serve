@@ -7,6 +7,7 @@ const gather_mod = @import("qsa/gather.zig");
 const score_mod = @import("../../sdk/blocks/attention/sparse_block/score.zig");
 const attn256 = @import("../../sdk/blocks/attention/attn256.zig");
 const model_mod = @import("../../sdk/config/model.zig");
+const direct_rows = @import("../../sdk/quant/oqh/codes.zig").direct_rows;
 const qconfig = @import("config.zig");
 const toModelConfig = @import("model_config.zig").toModelConfig;
 
@@ -37,6 +38,19 @@ pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64
     return QSA_MASK_BYTES_PER_KEY * fwd * kv * 5 / 4;
 }
 
+/// One layer's oQh experts (gate, up, down) written out in f16, as a pass of `fwd` rows past their codes' own reach has
+/// them; the layers before it are released by then.
+fn oqhMatrixBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
+    const experts: u64 = config.num_experts;
+    if (!config.oqh or fwd * config.num_experts_per_tok <= direct_rows * experts) return 0;
+    return 3 * experts * config.moe_intermediate_size * config.hidden_size * 2;
+}
+
+/// The QSA and oQh transients a prefill chunk of `fwd` rows adds beside the dense terms, at `kv` keys.
+pub fn chunkBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64 {
+    return qsaMaskBytes(config, fwd, kv) + oqhMatrixBytes(config, fwd);
+}
+
 /// The engine's config of a parsed pack (no folder: nothing allocated).
 fn engineConfig(p: *const abi.Parsed) model_mod.ModelConfig {
     return toModelConfig(std.heap.c_allocator, qconfig.of(p), null) catch unreachable;
@@ -53,10 +67,10 @@ pub fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(
     };
 }
 
-/// The QSA transient a prefill chunk adds beside the dense terms, at the real prompt length.
+/// `chunkBytes` at the real prompt length.
 fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
     const cfg = engineConfig(p);
-    return qsaMaskBytes(&cfg, @min(chunk, @max(seq, 1)), seq);
+    return chunkBytes(&cfg, @min(chunk, @max(seq, 1)), seq);
 }
 
 fn batchedKvLen(p: *const abi.Parsed, kv: u32, gather_on: bool, min: u32) callconv(.c) u32 {
@@ -86,6 +100,28 @@ test "qwen4_exp bill: every term is the engine's arithmetic on the shipped pack"
     try t.expectEqual(qsaMaskBytes(&want, 4096, 100_000), b.prefill_bytes.?(&p, 100_000, 4096, 0, 0));
     try t.expectEqual(want.batchedEffectiveKvLen(50_000, true, 4096), b.batched_kv_len.?(&p, 50_000, true, 4096));
     try t.expectEqual(@as(u32, 2048 + 4), b.batched_kv_len.?(&p, 50_000, true, 4096));
+}
+
+test "qwen4_exp bill: a wide pass bills one layer of oQh experts written out, at the sizer, the admission and the plugin" {
+    const t = std.testing;
+    const needed = @import("../../engines/mlx/admission/prefill_chunk.zig").prefillNeededAtChunk;
+    const json = @embedFile("../../fixtures/model-configs/qwen4_exp-iq-mlx-4.7bpw.json");
+    const marked = try std.mem.concat(t.allocator, u8, &.{ "{\"omlx_oqh\":{\"version\":2},", json[std.mem.indexOfScalar(u8, json, '{').? + 1 ..] });
+    defer t.allocator.free(marked);
+    var c = try model_mod.parseConfigFromJson(t.allocator, marked);
+    defer c.deinit(t.allocator);
+    var plain = c;
+    plain.oqh = false;
+    var p: abi.Parsed = .{};
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = marked }} };
+    try t.expect(qconfig.parse(&mem.packDir(), .of(marked), .{}, null, true, &p).isOk());
+    defer qconfig.freeParsed(&p);
+    // Flash-Next: 512 experts of 2560 x 640, 10 a token.
+    for ([_]u32{ 409, 410 }, [_]u64{ 0, 5_033_164_800 }) |chunk, written| {
+        try t.expectEqual(written, prefillTransientReserve(&c, 16, chunk) - prefillTransientReserve(&plain, 16, chunk));
+        try t.expectEqual(written, needed(&c, 8192, 1, 16, chunk, .{}) - needed(&plain, 8192, 1, 16, chunk, .{}));
+        try t.expectEqual(written, prefillBytes(&p, 8192, chunk, 16, 0) - qsaMaskBytes(&c, chunk, 8192));
+    }
 }
 
 test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the qwen3_5 twin keeps" {

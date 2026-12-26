@@ -1,5 +1,5 @@
 //! The quant area's kernel contract: Prism's block Hadamard rotation (both sides, every shipped block), its fused
-//! add + RMS norm + rotation, and the row-scaled e4m3 GEMV. Listed in
+//! add + RMS norm + rotation, the row-scaled e4m3 GEMV and oQh's trellis codes (GEMV and written out). Listed in
 //! `kernel_contract/registry.zig`. e4m3's NaN codes (0x7f, 0xff) decode as +-480 in the GEMV; packs never store them,
 //! so they are not drawn. Served widths are the engine's (rows, K); the GEMV's N (MiMo's QKV rows, a runtime argument)
 //! runs at 512, its tail covered by the N edges, so the float64 reference fits a Debug build. Known issues: rot_bf16_m1 (gate 5: the bf16 rotation-only norm
@@ -10,6 +10,11 @@ const mlx = @import("../../mlx/ffi.zig");
 const kc = @import("../testing/kernel_contract/root.zig");
 const rht = @import("hadamard/rht.zig");
 const fp8_rows = @import("fp8_rows.zig");
+const oqh = @import("oqh/format.zig");
+const oqh_codes = @import("oqh/codes.zig").codes;
+const oqh_ref = @import("../testing/oqh.zig");
+const Graph = @import("../../mlx/ops.zig").Graph;
+const quant_abi = @import("../../abi/quant.zig");
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -29,6 +34,8 @@ const norm_rotate_rot_bf16_launch = blk: {
 };
 const rot_bf16_m1: spec.Known = .{ .gate = .limits, .finding = "M1/M2 compile the bf16 rotation-only instantiation at hidden 4096 (NB 4) for 96 threads a group and normRotate launches 128 without probing: on M1/M2 that dispatch exceeds the pipeline's limit" };
 const fp8_launch = metal.Launch{ .name = "msv_fp8_gemv", .inputs = &.{ "x", "w", "scales" }, .outputs = &.{"y"}, .source = fp8_rows.GEMV_SOURCE, .header = fp8_rows.GEMV_HEADER, .tg_bytes = 0, .m1 = 512, .m2 = 512 };
+/// The least over the shapes `offline.zig` can tell; the GEMV of t5 and t6 is INCONCLUSIVE at its served ones.
+const oqh_launch = metal.Launch{ .name = "msv_oqh", .inputs = &.{ "words", "rscale", "x", "experts" }, .outputs = &.{"y"}, .source = oqh.SOURCE, .header = oqh.HEADER, .tg_bytes = 0, .m1 = 768, .m2 = 768 };
 
 fn gamma(d: f64) f64 {
     return spec.gamma(d, 0x1p-24);
@@ -639,6 +646,170 @@ fn fp8Spec(comptime name: []const u8, dt: mlx.mlx_dtype) spec.Spec {
     };
 }
 
+// ── oQh ──
+
+/// Rows through one trellis-coded matrix (EXPAND: the matrix itself), in the rotated basis.
+const Oqh = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &oqh_launch,
+    code: usize,
+    expand: bool,
+    shape: Shape = undefined,
+    x: []f64 = &.{},
+    scales: []f64 = &.{},
+    /// The matrix [n, k] before its row scales.
+    w: []f64 = &.{},
+    args: [4]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator, code: usize, expand: bool) Oqh {
+        return .{ .rig = metal.Rig.init(a), .code = code, .expand = expand };
+    }
+
+    pub fn deinit(self: *Oqh) void {
+        const a = self.rig.a;
+        self.rig.deinit();
+        for ([_][]f64{ self.x, self.scales, self.w }) |v| a.free(v);
+    }
+
+    pub fn geometry(self: *const Oqh, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.k == 0 or shape.k % 128 != 0 or shape.n == 0 or shape.n % 128 != 0) return null;
+        const c = oqh_codes[self.code];
+        const z: c_int = if (self.expand) 1 else @intCast(shape.rows);
+        const n: c_int = @intCast(shape.n);
+        const dt: mlx.mlx_dtype = if (self.expand) .float16 else .float32;
+        var g = metal.Geometry{ .grid = .{ 32, @divExact(n, 4), z }, .tg = .{ 32, 4, 1 } };
+        g.out((&[_]c_int{ z, n, @intCast(shape.k) })[0..if (self.expand) 3 else 2], dt);
+        g.dtype("T", dt);
+        g.flag("EXPAND", self.expand);
+        g.int("N", shape.n);
+        g.int("K", shape.k);
+        g.int("TOP", 1);
+        g.int("KS", c.step);
+        g.int("F", c.fine);
+        g.int("MULS", c.muls);
+        g.int("SCALE", c.scale);
+        g.int("DELTA", c.delta);
+        g.int("CENTER256", c.center256);
+        return g;
+    }
+
+    pub fn prepare(self: *Oqh, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        const a = self.rig.a;
+        const c = oqh_codes[self.code];
+        self.shape = shape;
+        for ([_]*[]f64{ &self.x, &self.scales, &self.w }, [_]usize{ shape.rows * shape.k, shape.n, shape.n * shape.k }) |p, len| {
+            a.free(p.*);
+            p.* = &.{};
+            p.* = try a.alloc(f64, len);
+        }
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const across = shape.k / 16;
+        const tiles = try a.alloc(u32, shape.n * shape.k / 256 * c.words);
+        defer a.free(tiles);
+        rng.bytes(std.mem.sliceAsBytes(tiles));
+        // The stress matrix repeats its left half, so mirrored rows of `x` cancel down to eight of its columns.
+        if (fill == .stress) for (0..tiles.len / c.words) |t| {
+            const from = t - if (t % across >= across / 2) across / 2 else 0;
+            if (from != t) @memcpy(tiles[t * c.words ..][0..c.words], tiles[from * c.words ..][0..c.words]);
+        };
+        for (0..tiles.len / c.words) |t| for (oqh_ref.decodeTile(c, tiles[t * c.words ..][0..c.words]), 0..) |q, p| {
+            self.w[(t / across * 16 + p / 16) * shape.k + t % across * 16 + p % 16] = @as(f64, @floatFromInt(q)) - @as(f64, @floatFromInt(c.center256)) / 256;
+        };
+        if (fill == .stress) {
+            host.mirrored(rng, self.x, shape.k);
+            @memset(self.scales, 1);
+        } else {
+            host.uniformInto(rng, self.x, -2, 2, .float32);
+            host.uniformInto(rng, self.scales, 3e-4, 6e-3, .float32);
+            if (fill == .nonfinite) plant(self.x, shape.rows, shape.k);
+        }
+        const words = try oqh_ref.arrange(a, c, tiles, shape.k);
+        defer a.free(words);
+        const zeros = try a.alloc(f64, shape.rows);
+        defer a.free(zeros);
+        @memset(zeros, 0);
+        self.rig.reset();
+        self.args[0] = try self.rig.inputRaw(.uint32, &.{ @intCast(shape.n), @intCast(shape.k * c.words / 256) }, std.mem.sliceAsBytes(words));
+        self.args[1] = try self.rig.input(.float32, &.{@intCast(shape.n)}, self.scales);
+        self.args[2] = try self.rig.input(.float32, &.{ @intCast(shape.rows), @intCast(shape.k) }, self.x);
+        self.args[3] = try self.rig.input(.int32, &.{@intCast(shape.rows)}, zeros);
+        return true;
+    }
+
+    pub fn run(self: *Oqh) !void {
+        const args = if (self.expand) [4]mlx.mlx_array{ self.args[0], self.args[1], self.args[1], self.args[0] } else self.args;
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &args);
+    }
+
+    pub fn count(self: *const Oqh) usize {
+        return self.shape.n * if (self.expand) self.shape.k else self.shape.rows;
+    }
+
+    pub fn reference(self: *const Oqh, want: []f64, mag: []f64) !void {
+        const k = self.shape.k;
+        for (0..self.shape.rows) |m| for (0..self.shape.n) |o| {
+            const d = host.dot(self.x[m * k ..][0..k], self.w[o * k ..][0..k]);
+            want[m * self.shape.n + o] = d[0] * self.scales[o];
+            mag[m * self.shape.n + o] = d[1] * self.scales[o];
+        };
+    }
+
+    pub fn simulate(self: *const Oqh, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        const a = self.rig.a;
+        const k = self.shape.k;
+        const buf = try a.alloc(f64, out.len + k);
+        defer a.free(buf);
+        try self.reference(out, buf[0..out.len]);
+        const t = buf[out.len..];
+        for (0..self.shape.rows) |m| for (0..@min(8, self.shape.n)) |o| {
+            for (t, 0..) |*v, i| v.* = self.x[m * k + i] * self.w[o * k + i];
+            out[m * self.shape.n + o] = spec.sumIn(acc, order, t);
+        };
+    }
+
+    /// EXPAND has no float input: its values at every gate are the codes', 1/256 and rounded once.
+    fn written(ctx: *anyopaque, _: spec.Gate) anyerror!?[]const u8 {
+        const self: *Oqh = @ptrCast(@alignCast(ctx));
+        const out = self.rig.outputBytes();
+        for (self.w, 0..) |w, i| if (spec.read(.f16, out, i) != spec.roundTo(.f16, w / 256)) return "a value is not its code's";
+        return null;
+    }
+
+    fn wrapper(self: *Oqh) ![]const u8 {
+        var g = Graph.init(self.rig.a, self.rig.stream());
+        defer g.deinit();
+        const w: quant_abi.Weight = .{ .w = .{ .ctx = self.args[0].ctx }, .scales = .{ .ctx = self.args[1].ctx }, .bits = @intCast(self.code) };
+        return self.rig.bytesOf(&.{try oqh.decode(&g, &w, if (self.expand) null else self.args[2], if (self.expand) null else self.args[3], 1)});
+    }
+};
+
+const oqh_written = blk: {
+    var vt = kc.gates.hooks(Oqh);
+    vt.check = &Oqh.written;
+    break :blk vt;
+};
+
+fn oqhSpec(comptime name: []const u8, comptime expand: bool, comptime sums: spec.Sums) spec.Spec {
+    return .{
+        .name = name,
+        .accum = if (expand) .none else .f32,
+        .depth = oqhDepth,
+        .ops = 1,
+        .out = if (expand) .f16 else .f32,
+        .nan = if (expand) .{ .stated = "no float input" } else .propagate,
+        // A dispatch a row, four rows a simdgroup in a band of 16, K against 32 tiles of 16.
+        .tiles = .{ .{}, .{ .size = 128, .step = 128, .min = 128 }, .{ .size = 512, .step = 128, .min = 128 } },
+        .served = if (expand) &.{.{ .rows = 1, .n = 512, .k = 2048 }} else &.{ .{ .rows = 1, .n = 512, .k = 2048 }, .{ .rows = 8, .n = 512, .k = 2560 } },
+        .sums = sums,
+    };
+}
+
+fn oqhDepth(shape: Shape) usize {
+    return shape.k + 2; // the centering, the product, the row's sum
+}
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     inline for (.{ .float16, .bfloat16 }) |dt| inline for (.{ 512, 1024, 2048, 4096 }) |block| inline for (.{ false, true }) |inv| {
@@ -663,6 +834,13 @@ pub fn register(set: *kc.Set) !void {
         }});
         try set.add(Fp8, .init(a, dt), fp8Spec(name, dt), null);
     }
+    inline for (oqh_codes, 0..) |c, i| {
+        // Past f32's 24 bits a center in 256ths leaves no exact sum: there the bound is the sums' own, `t3p5` the proof.
+        const exact = c.center256 % 128 == 0 and c.scale == 1;
+        try set.add(Oqh, .init(a, i, false), oqhSpec("oqh gemv " ++ c.name, false, if (exact) .{} else .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "its codes leave no exact sum" }), null);
+        try set.add(Oqh, .init(a, i, true), oqhSpec("oqh expand " ++ c.name, true, .{}), null);
+        set.kernels.items[set.kernels.items.len - 1].vt = &oqh_written;
+    }
 }
 
 // ── tests ──
@@ -675,7 +853,7 @@ test "kernel contract quant: each declared launch is the shipped wrapper's, byte
     try register(&set);
     for (set.kernels.items) |k| {
         const shape = k.spec.served[0];
-        const ours, const theirs = if (std.mem.startsWith(u8, k.spec.name, "hadamard")) try drift(Rotate, a, k.ctx, shape) else if (std.mem.startsWith(u8, k.spec.name, "norm")) try drift(NormRotate, a, k.ctx, shape) else try drift(Fp8, a, k.ctx, shape);
+        const ours, const theirs = if (std.mem.startsWith(u8, k.spec.name, "hadamard")) try drift(Rotate, a, k.ctx, shape) else if (std.mem.startsWith(u8, k.spec.name, "norm")) try drift(NormRotate, a, k.ctx, shape) else if (std.mem.startsWith(u8, k.spec.name, "oqh")) try drift(Oqh, a, k.ctx, shape) else try drift(Fp8, a, k.ctx, shape);
         defer a.free(ours);
         if (!std.mem.eql(u8, ours, theirs)) std.debug.print("{s}: the declared launch differs from the wrapper's\n", .{k.spec.name});
         try std.testing.expectEqualSlices(u8, theirs, ours);
