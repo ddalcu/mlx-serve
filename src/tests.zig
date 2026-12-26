@@ -91,6 +91,7 @@ test {
     _ = @import("plugins/qwen3_5/served_test.zig");
     _ = @import("plugins/qwen3_5/bidirectional_test.zig");
     _ = @import("plugins/qwen3_5/mtp_test.zig");
+    _ = @import("plugins/nemochonk/tree_mtp_test.zig");
     _ = @import("plugins/qwen3_5/ane_test.zig");
     _ = @import("plugins/qwen3_5/streamed_test.zig");
     _ = @import("plugins/flint/proof_test.zig");

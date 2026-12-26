@@ -343,11 +343,12 @@ pub const Head = struct {
     }
 
     /// Batched top-32 shortlists for rows `x` `[N, 1, H]`: reads the coarse head once when available,
-    /// else falls back to `exactShortlistsBatched`.
+    /// declines when a low-bit `draft_head` is active without a coarse head, else uses `exactShortlistsBatched`.
     pub fn draftShortlistsBatched(self: *Head, target: *Transformer, x: Array, suppress_mask: ?Array, out: []mtp_mod.Shortlist) !bool {
         if (self.rerank_coarse != null) {
             return mtp_mod.rerankShortlistsBatched(self.s, target, &self.rerank_coarse, &self.rerank_logged, x, suppress_mask, out);
         }
+        if (self.draft_head != null) return false;
         return mtp_mod.exactShortlistsBatched(self.s, target, x, suppress_mask, out);
     }
 };

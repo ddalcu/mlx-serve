@@ -687,17 +687,20 @@ pub fn step(self: *Generator, allocator: std.mem.Allocator, round_watch: io_util
     if (topo.has_g000) {
         const h_3 = try headStepMixedArr(head, xfm, plugin_ref, node_arrs[g00_slot], h_c0, l1_len + 1, false);
         defer _ = mlx.mlx_array_free(h_3);
-        const top3 = try lazyTopK(head, xfm, h_3, self.sampling.suppress_mask, 2);
-        node_arrs[slot_w] = top3[0];
-        slot_w += 1;
+        const g000_slot = slot_w;
         if (topo.has_g001) {
+            const top3 = try lazyTopK(head, xfm, h_3, self.sampling.suppress_mask, 2);
+            node_arrs[slot_w] = top3[0];
+            slot_w += 1;
             node_arrs[slot_w] = top3[1];
             slot_w += 1;
         } else {
-            _ = mlx.mlx_array_free(top3[1]);
+            const top3 = try lazyTopK(head, xfm, h_3, self.sampling.suppress_mask, 1);
+            node_arrs[slot_w] = top3[0];
+            slot_w += 1;
         }
         if (topo.has_g0000) {
-            const h_4 = try headStepMixedArr(head, xfm, plugin_ref, top3[0], h_3, l1_len + 2, false);
+            const h_4 = try headStepMixedArr(head, xfm, plugin_ref, node_arrs[g000_slot], h_3, l1_len + 2, false);
             defer _ = mlx.mlx_array_free(h_4);
             const top4 = try lazyTopK(head, xfm, h_4, self.sampling.suppress_mask, 1);
             node_arrs[slot_w] = top4[0];
@@ -938,6 +941,7 @@ pub fn step(self: *Generator, allocator: std.mem.Allocator, round_watch: io_util
         }
         break :blk false;
     } else false;
+    if (self.ctx.ssm_entries != null and !gdn_captured) return error.MtpRollbackUnavailable;
 
     if (accepted < @as(u32, @intCast(topo.max_depth))) self.partial_rounds += 1;
     var moved = false;
@@ -1009,6 +1013,7 @@ pub fn step(self: *Generator, allocator: std.mem.Allocator, round_watch: io_util
     if (self.recall) |*rd| rd.noteHead(n_commit);
     self.mtp_after_lookup = false;
     self.mtp_ev_round_ms = mtpEmaMs(self.mtp_ev_round_ms, round_watch.read());
+    self.mtpRoundUntimed();
     self.next_token_id = next_pending;
     self.advanceStep(@intCast(n_commit));
     return DrafterStepResult{
