@@ -133,6 +133,16 @@ final class LocalizationTests: XCTestCase {
     /// A catalog that fails to parse resolves every key to itself, so the
     /// lookup is asserted for every entry and never excused: `value: nil`
     /// makes a miss return the key, which this compares against the entry.
+    func testChineseModelBrowserFooter() throws {
+        let bundle = try XCTUnwrap(Bundle(path: Self.catalogURL.deletingLastPathComponent().path))
+        let space = bundle.localizedString(forKey: "%@ available", value: nil, table: nil)
+        XCTAssertEqual(String(format: space, "5.54 TB"), "可用空间 5.54 TB")
+        for (count, key) in [(1, "%lld model on disk"), (22, "%lld models on disk")] {
+            let format = bundle.localizedString(forKey: key, value: nil, table: nil)
+            XCTAssertEqual(String(format: format, Int64(count)), "\(count) 个本地模型")
+        }
+    }
+
     func testCatalogResolvesThroughBundle() throws {
         let bundle = try XCTUnwrap(Bundle(path: Self.catalogURL.deletingLastPathComponent().path),
                                    "zh-Hans.lproj does not load as a bundle")
