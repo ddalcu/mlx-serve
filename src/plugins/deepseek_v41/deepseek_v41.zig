@@ -10715,7 +10715,8 @@ test "dsv41 index_nax: NAX multi-row scorer matches idx_tile scores and top-K pi
 
     const fbs = try randIdxInputs(&sc, key, region_rows, 100, 32, 128, .bfloat16, false);
     try testing.expect(!useIndexNax(&m, sc.s, fbs.q, fbs.keys));
-    try expectF32Eq(gpa, try indexScoresScalar(&sc, &m, fbs.q, fbs.keys, fbs.w, 0.01, 50, 2), try indexScores(&sc, &m, fbs.q, fbs.keys, fbs.w, 0.01, 50, 2));
+    const q32 = try sc.astype(fbs.q, .float32); // `idx_score` takes its query in f32, as the indexer serves it
+    try expectF32Eq(gpa, try indexScoresScalar(&sc, &m, q32, fbs.keys, fbs.w, 0.01, 50, 2), try indexScores(&sc, &m, q32, fbs.keys, fbs.w, 0.01, 50, 2));
 }
 
 test "dsv41 index_nax_wide: wide NAX scorer and candidate-block gather match idx_tile scores" {

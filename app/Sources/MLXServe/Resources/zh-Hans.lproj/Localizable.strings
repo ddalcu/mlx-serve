@@ -54,7 +54,7 @@
 "%.1f → %.1f tok/s (%@%.1f%%, %@)" = "%.1f → %.1f tok/s（%@%.1f%%，%@）";
 "%@ (Settings)" = "%@（设置）";
 "%@ (network)" = "%@（网络）";
-"%@ available" = "%@ 个可用";
+"%@ available" = "可用空间 %@";
 "%@ chat column" = "%@ 聊天栏";
 "%@ context — run %lld of %lld" = "%@ 上下文 —— 第 %lld 次运行（共 %lld 次）";
 "%@ context, KV %@" = "%@ 上下文，KV %@";
@@ -96,10 +96,10 @@
 "%lld discarded" = "%lld 个被丢弃";
 "%lld frames · ~%.1fs" = "%lld 帧 · ~%.1fs";
 "%lld lines total" = "共 %lld 行";
-"%lld model on disk" = "%lld 个模型在磁盘上";
+"%lld model on disk" = "%lld 个本地模型";
 "%lld model%@" = "%lld 个模型";
 "%lld models" = "%lld 个模型";
-"%lld models on disk" = "%lld 个模型在磁盘上";
+"%lld models on disk" = "%lld 个本地模型";
 "%lld of %lld selected" = "已选择 %lld / %lld";
 "%lld s" = "%lld 秒";
 "%lld session%@" = "%lld 个会话";
