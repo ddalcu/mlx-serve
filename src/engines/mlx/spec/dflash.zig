@@ -881,9 +881,12 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         self.completion_tokens,
         self.max_tokens,
     );
+    const opener_cut = self.toolOpenerCut(drafts[0..accepted]);
+    if (opener_cut) |i| accepted = @intCast(i);
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
 
     const next_pending: u32 = blk: {
+        if (opener_cut != null) break :blk drafts[accepted];
         if (batched_accept) |*bg| {
             try mlx.check(mlx.mlx_array_eval(bg.corr_samples));
             const corr_data = mlx.mlx_array_data_int32(bg.corr_samples) orelse return error.MlxArrayDataNull;

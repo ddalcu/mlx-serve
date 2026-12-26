@@ -109,6 +109,8 @@ pub const toolsDeclare = @import("tools/tool_choice.zig").toolsDeclare;
 pub const declaresTools = @import("tools/tool_choice.zig").declaresTools;
 pub const narrowForced = @import("tools/tool_choice.zig").narrowForced;
 pub const forcedToolOpener = @import("tools/tool_choice.zig").forcedToolOpener;
+pub const nameWindowSpellings = @import("tools/tool_choice.zig").nameWindowSpellings;
+pub const NAME_WINDOW_OPENER = @import("tools/tool_choice.zig").NAME_WINDOW_OPENER;
 
 test {
     _ = @import("continuation.zig");

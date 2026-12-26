@@ -779,6 +779,7 @@ pub const Generator = struct {
     pub const drainPipelineForSpec = @import("pipeline.zig").drainPipelineForSpec;
     pub const ForcedCommit = @import("pipeline.zig").ForcedCommit;
     pub const commitForcedTokens = @import("pipeline.zig").commitForcedTokens;
+    pub const seedPendingLogits = @import("pipeline.zig").seedPendingLogits;
     pub const PldStepResult = @import("../spec/pld.zig").PldStepResult;
     pub const nextDspark = @import("../spec/dspark.zig").nextDspark;
     pub const dsparkCopyStep = @import("../spec/dspark.zig").dsparkCopyStep;
@@ -1139,6 +1140,13 @@ pub const Generator = struct {
         if (tt == self.answer_temperature) return null;
         const tb = self.sampling.think_bound orelse return null;
         return tb.phaseChangeIndex(pending, drafts);
+    }
+
+    /// The first of a round's accepted drafts that opens a tool call under a name window: the round stops there
+    /// with the opener pending, so the window samples what follows it (`toolNameTick`).
+    pub fn toolOpenerCut(self: *const Generator, drafts: []const u32) ?usize {
+        const w = self.sampling.tool_window orelse return null;
+        return std.mem.indexOfScalar(u32, drafts, w.opener_id);
     }
 
     /// Whether `pending` flips `in_think` under an active split thinking temperature.

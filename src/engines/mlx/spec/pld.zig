@@ -437,6 +437,10 @@ pub fn nextPld(
                 accepted += 1;
             }
             accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
+            if (self.toolOpenerCut(draft[0..accepted])) |cut| {
+                accepted = @intCast(cut);
+                break :blk draft[cut];
+            }
             full_accept = accepted == m;
 
             const probs = try probsAtLastPos(per_pos_logits[accepted], self.sampling, s);
@@ -458,9 +462,10 @@ pub fn nextPld(
             }
             try mlx.check(mlx.mlx_array_eval(picked.lazy()));
             const greedy_ids = try picked.ids(1 + m);
-            const matched = matchGreedyVerifyIds(greedy_ids, draft, self.completion_tokens, self.max_tokens);
+            // Matching stops before a tool-call opener: the target's own token there is the next pending one.
+            const matched = matchGreedyVerifyIds(greedy_ids, draft[0 .. self.toolOpenerCut(draft) orelse m], self.completion_tokens, self.max_tokens);
             accepted = matched.accepted;
-            full_accept = matched.full_accept;
+            full_accept = accepted == m;
             if (!need_row_sample) {
                 self.noteSampleDraw();
                 break :blk matched.next_token;

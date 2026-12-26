@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A tool call names only a declared tool on Qwen 3.5+, Qwen4 and other `<tool_call>\n<function=` models**: once the model opens a call, its name is held to the request's tools until the name closes, with speculative decoding still on everywhere else. Qwen4-35B-A3B had answered an agent's single `execute` tool with the API names from its description (#1708).
+
 - **The app offers the symmetric 8-bit KV cache**, in Settings ▸ KV cache quantization and in a model's own settings (`--kv-quant sym8gs16`): it stays closer to the uncompressed cache than 8-bit does, for about 6% more cache memory (#2082).
 
 - **Hands-free voice chat waits as long as you ask before sending your turn**: Settings ▸ Voice & Transcribe ▸ Voice chat silence, 0.5 to 5 s (default 1.1) (#2086).

@@ -57,8 +57,10 @@ pub const DsparkArm = enum { off, greedy, stochastic };
 /// request gets the stochastic arm (MTP one-hot Leviathan acceptance over
 /// filtered target probs).
 pub fn dsparkArmFor(sampling: SamplingParams, logprobs_n: u32) DsparkArm {
+    // A round commits inside the module before its verdict, so it cannot stop at a tool-call name window.
     const clean = !sampling.penalized() and
         sampling.constraint == null and
+        sampling.tool_window == null and
         logprobs_n == 0;
     if (!clean) return .off;
     const greedy = sampling.temperature < 0.01 or sampling.top_k == 1;

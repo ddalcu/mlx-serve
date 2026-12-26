@@ -79,6 +79,37 @@ pub fn forcedToolOpener(allocator: std.mem.Allocator, template: []const u8, forc
     return null;
 }
 
+/// The call opener the name window opens after: an atomic token in the XML dialect.
+pub const NAME_WINDOW_OPENER = "<tool_call>";
+
+/// What follows `NAME_WINDOW_OPENER` up to each declared name's `>`, in the XML dialect (`forcedToolOpener`'s
+/// first arm); null for another dialect, or when a tool has no name or one the dialect cannot close.
+pub fn nameWindowSpellings(allocator: std.mem.Allocator, template: []const u8, tools_json: []const u8) !?[]const []const u8 {
+    const any = (try forcedToolOpener(allocator, template, .any)) orelse return null;
+    defer allocator.free(any);
+    if (!std.mem.eql(u8, any, NAME_WINDOW_OPENER ++ "\n<function")) return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .array or parsed.value.array.items.len == 0) return null;
+    const out = try allocator.alloc([]const u8, parsed.value.array.items.len);
+    var n: usize = 0;
+    errdefer {
+        for (out[0..n]) |sp| allocator.free(sp);
+        allocator.free(out);
+    }
+    for (parsed.value.array.items) |t| {
+        const name = toolName(t) orelse "";
+        if (name.len == 0 or std.mem.indexOfAny(u8, name, ">\n") != null) {
+            for (out[0..n]) |sp| allocator.free(sp);
+            allocator.free(out);
+            return null;
+        }
+        out[n] = try std.fmt.allocPrint(allocator, "\n<function={s}>", .{name});
+        n += 1;
+    }
+    return out;
+}
+
 /// Append tool definitions as a system prompt section.
 pub fn appendToolSystemPrompt(allocator: std.mem.Allocator, result_buf: *std.ArrayList(u8), tools_json: []const u8, tool_choice_instruction: ?[]const u8) !void {
     try result_buf.appendSlice(allocator,
@@ -122,6 +153,22 @@ test "toolsDeclare: a name in the OpenAI, Anthropic or Responses tool shape" {
     try testing.expect(!toolsDeclare(chat, "bogus"));
     try testing.expect(toolsDeclare(flat, "probe_ping"));
     try testing.expect(!toolsDeclare(null, "calculator"));
+}
+
+test "nameWindowSpellings: one spelling per declared name in the XML dialect, none elsewhere or for a nameless tool" {
+    const a = testing.allocator;
+    const xml = "{{ '<tool_call>\\n<function=' + name + '>' }}";
+    const sp = (try nameWindowSpellings(a, xml, "[{\"type\":\"function\",\"function\":{\"name\":\"read\"}},{\"name\":\"read_file\"}]")).?;
+    defer {
+        for (sp) |x| a.free(x);
+        a.free(sp);
+    }
+    try testing.expectEqual(@as(usize, 2), sp.len);
+    try testing.expectEqualStrings("\n<function=read>", sp[0]);
+    try testing.expectEqualStrings("\n<function=read_file>", sp[1]);
+    try testing.expect(try nameWindowSpellings(a, xml, "[{\"type\":\"web_search\"}]") == null);
+    try testing.expect(try nameWindowSpellings(a, xml, "[]") == null);
+    try testing.expect(try nameWindowSpellings(a, "[TOOL_CALLS] [ARGS]", "[{\"name\":\"read\"}]") == null);
 }
 
 test "narrowForced: a forced choice over one declared tool names it; several tools or a named choice stay" {

@@ -167,6 +167,13 @@ pub fn dflashTreeRound(
     var path_rows: [MAX_W]u32 = undefined;
     var accepted: u32 = walkTree(parents[0..w], toks[0..w], ids[0..w], self.eos_token_ids, &path_rows);
     accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
+    // A kept node is the target's own token at its parent, so cutting before the opener leaves it pending.
+    if (self.sampling.tool_window) |tw| for (path_rows[1 .. accepted + 1], 0..) |r, i| {
+        if (@as(u32, @intCast(toks[r])) == tw.opener_id) {
+            accepted = @intCast(i);
+            break;
+        }
+    };
     const next_pending: u32 = @intCast(ids[path_rows[accepted]]);
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
     // A copy that keeps nothing four rounds running pauses the copies.

@@ -43,6 +43,7 @@ const splitNonStreamResponse = @import("../chat/reasoning/request.zig").splitNon
 pub const splitConstrainedResponse = @import("../chat/reasoning/request.zig").splitConstrainedResponse;
 const armThinkBound = @import("../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../chat/reasoning/request.zig").armToolForce;
+const armToolNameWindow = @import("../chat/reasoning/request.zig").armToolNameWindow;
 const resolveReasoningProtocol = @import("../chat/reasoning/request.zig").resolveReasoningProtocol;
 const omittedMaxTokensDefault = @import("sampling.zig").omittedMaxTokensDefault;
 const launchMaxTokensDefault = @import("sampling.zig").launchMaxTokensDefault;
@@ -960,6 +961,10 @@ pub fn handleChatCompletions(
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);
     if (tool_force) |*tf| sampling.tool_force = tf;
+    var name_arena = std.heap.ArenaAllocator.init(allocator);
+    defer name_arena.deinit();
+    var tool_window = armToolNameWindow(allocator, name_arena.allocator(), stream.io, lm, tok, if (has_tools) tools_json else null);
+    if (tool_window) |*w| sampling.tool_window = w;
     // One token per tick: no draft round can carry the turn past the forced opener.
     if (tool_force != null) {
         enable_pld = false;

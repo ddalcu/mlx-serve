@@ -223,10 +223,24 @@ pub fn commitForcedTokens(self: *Generator, allocator: std.mem.Allocator, forced
     self.consecutive_pad = 0;
     self.loop_guard_start = self.generated_ids.items.len;
 
-    const ids_i32 = try allocator.alloc(i32, input.items.len);
+    const synced = try forwardSpan(self, allocator, input.items);
+    self.next_token_id = forced[forced.len - 1];
+    return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = false, .dflash_synced = synced };
+}
+
+/// From the spec-exit state (`next_token_id` decided, not in the cache), forward it and leave its successor's
+/// logits pending, unpublished, as the pipeline would. True = a live DFlash drafter's taps were parked.
+pub fn seedPendingLogits(self: *Generator, allocator: std.mem.Allocator) !bool {
+    std.debug.assert(!self.has_pending_token and !self.has_pending_logits);
+    return forwardSpan(self, allocator, &.{self.next_token_id});
+}
+
+/// Forward `input` into the cache as ONE span, leaving the last row's logits pending.
+fn forwardSpan(self: *Generator, allocator: std.mem.Allocator, input: []const u32) !bool {
+    const ids_i32 = try allocator.alloc(i32, input.len);
     defer allocator.free(ids_i32);
-    for (input.items, 0..) |t, i| ids_i32[i] = @intCast(t);
-    const shape = [_]c_int{ 1, @intCast(input.items.len) };
+    for (input, 0..) |t, i| ids_i32[i] = @intCast(t);
+    const shape = [_]c_int{ 1, @intCast(input.len) };
     const tok_input = mlx.mlx_array_new_data(ids_i32.ptr, &shape, 2, .int32);
     defer _ = mlx.mlx_array_free(tok_input);
     const dflash_live = self.dflash != null and self.dflash_ctx != null and !self.spec_disabled_runtime;
@@ -258,10 +272,9 @@ pub fn commitForcedTokens(self: *Generator, allocator: std.mem.Allocator, forced
     _ = mlx.mlx_vector_array_free(vec);
     self.pending_logits = logits;
     self.has_pending_logits = true;
-    self.next_token_id = forced[forced.len - 1];
     self.mtp_hidden_stale = true;
-    if (dflash_live) try self.dflashPark(allocator, caps, @intCast(input.items.len));
-    return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = false, .dflash_synced = dflash_live };
+    if (dflash_live) try self.dflashPark(allocator, caps, @intCast(input.len));
+    return dflash_live;
 }
 
 /// The ONE place a partial accept rolls recurrent state back from the verify capture:
