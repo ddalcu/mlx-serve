@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The app offers the symmetric 8-bit KV cache**, in Settings ▸ KV cache quantization and in a model's own settings (`--kv-quant sym8gs16`): it stays closer to the uncompressed cache than 8-bit does, for about 6% more cache memory (#2082).
+
 - **Hands-free voice chat waits as long as you ask before sending your turn**: Settings ▸ Voice & Transcribe ▸ Voice chat silence, 0.5 to 5 s (default 1.1) (#2086).
 
 - **Qwen3-Embedding and bge packs loaded from the Hugging Face cache are recognised as embedding models**: from a `snapshots/<commit>` folder they were listed as chat models and embedded with mean pooling instead of their own (#2090).

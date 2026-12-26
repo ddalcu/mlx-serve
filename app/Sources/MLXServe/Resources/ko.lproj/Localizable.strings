@@ -1949,6 +1949,8 @@
 "Guidance" = "가이던스";
 "Gemma 4 31B (4-bit)" = "Gemma 4 31B(4비트)";
 "8-bit (≈2× smaller KV)" = "8비트 (KV ≈2× 축소)";
+"8-bit symmetric (≈2× smaller KV)" = "8비트 대칭 (KV ≈2× 축소)";
+"8-bit symmetric" = "8비트 대칭";
 "Response" = "응답";
 "Context window" = "컨텍스트 윈도우";
 "Force off" = "강제 끔";

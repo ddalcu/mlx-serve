@@ -181,6 +181,8 @@
 "768 × 768 (square) — 1.2x slower" = "768 × 768（方形）—— 慢 1.2 倍";
 "768 × 768 (square, fast)" = "768 × 768（方形，快速）";
 "8-bit (≈2× smaller KV)" = "8-bit（KV 缩小 ≈2×）";
+"8-bit symmetric (≈2× smaller KV)" = "8-bit 对称（KV 缩小 ≈2×）";
+"8-bit symmetric" = "8-bit 对称";
 "832 × 1216 (portrait 2:3)" = "832 × 1216（竖版 2:3）";
 "832 × 1248 (portrait 2:3)" = "832 × 1248（竖版 2:3）";
 "2048 × 2048 (square, finest text)" = "2048 × 2048（方形，文字最清晰）";

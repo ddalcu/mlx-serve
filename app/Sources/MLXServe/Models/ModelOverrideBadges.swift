@@ -61,7 +61,7 @@ enum ModelOverrideBadges {
         }
 
         if o.kvQuant != nil || o.ctxSize != nil {
-            let kv = o.kvQuant.map { $0 == .off ? "KV off" : "KV \($0.rawValue)-bit" }
+            let kv = o.kvQuant.map { "KV \($0 == .off ? "off" : $0.label)" }
             let ctx = o.ctxSize.map(contextLabel)
             let text = [kv, kv == nil ? ctx.map { "\($0) ctx" } : ctx].compactMap { $0 }.joined(separator: " · ")
             var help = [String]()

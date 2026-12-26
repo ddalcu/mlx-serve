@@ -744,7 +744,7 @@ struct StatusMenuView: View {
                         .padding(.vertical, 1)
                         .background(.quaternary)
                         .clipShape(Capsule())
-                        .help("KV cache stored at \(info.kvQuant)-bit")
+                        .help("KV cache stored at \(kv.dropFirst(2))-bit")
                 }
                 // Speculative-decoding speedup badge (DFlash family / MTP / drafter).
                 if let badge = info.specDecodeBadge {
