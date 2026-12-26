@@ -1287,6 +1287,8 @@ pub const HeadHooks = extern struct {
 /// it; the host then drops the rows past it (a verify's rejected drafts) and moves its position to it. A model may
 /// append every verified row or only the kept ones, never fewer. It rewinds only its own state (recurrent state,
 /// histories, the drafter's source row). A round that breaks the rule fails the request.
+/// A slot's rounds can resume after plain steps, batched ones too: the drafter's own state may then end before
+/// `f.positions[0]`. That is no error: the model never drafts from such rows, it starts that state anew.
 pub const NativeDrafter = extern struct {
     size: u32 = @sizeOf(NativeDrafter),
     /// One greedy round on the model's own state: `f.tokens` is the committed token `t1` (not yet in the state, which

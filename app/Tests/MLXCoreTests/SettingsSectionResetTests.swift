@@ -50,6 +50,7 @@ final class SettingsSectionResetTests: XCTestCase {
         o.telegram.allowedChatIds = [42]; o.telegram.agentMode = true
         o.sandbox.enabled = true; o.toolsOnlyWhenAsked = true
         o.voiceClonePath = "/tmp/clip.wav"; o.voiceCloneEnabled = false
+        o.voiceSilenceTimeout = 2.5
         o.voiceCloneLabel = "My clip"; o.wakePhrase = "hey robot"; o.thinkingSound = false
         o.transcribeEngine = .nemotron; o.transcriptNotesModel = ServerOptions.notesOff; o.transcriptAutoStopMinutes = 60; o.transcriptAutoStartCamera = true
         o.dictation.enabled = true
@@ -108,6 +109,7 @@ final class SettingsSectionResetTests: XCTestCase {
 
         // Voice fields went back to default…
         XCTAssertEqual(after.wakePhrase, ServerOptions().wakePhrase)
+        XCTAssertEqual(after.voiceSilenceTimeout, 1.1)
         XCTAssertTrue(after.thinkingSound)
         XCTAssertEqual(after.voiceClonePath, "")
         XCTAssertEqual(after.transcribeEngine, .combo)

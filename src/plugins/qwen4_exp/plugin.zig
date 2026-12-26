@@ -806,7 +806,8 @@ fn tryInspectEmbedded(model_dir: []const u8, spec: anytype) !u64 {
 
 /// The tiny pack the conformance suite runs: four layers (GDN and QSA attention), the PLE, bf16 weights.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
-    return .{ .files = try fixture.files(a, 7, .bf16) };
+    // MLX's CPU backend gathers a dense expert in f32 only.
+    return .{ .files = try fixture.files(a, 7, if (mlx.noGpuBackend()) .q4 else .bf16) };
 }
 
 // ── tests ──
