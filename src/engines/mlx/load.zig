@@ -936,6 +936,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             clamped_prefix_mem,
         );
         entry.prefix_cache = new_hc;
+        entry.setGgufFile(@import("../../host/registry/model_settings.zig").ggufOf(entry.allocator, sch.io, entry.path));
         entry.prefix_cache.?.qsa_history_required = params.config.indexer_budget != 0;
         entry.prefix_cache.?.native_quiet_ms = prefix_cache_mod.HotPrefixCache.MODULE_QUIET_MS;
         // Checkpoint-retention arch gate, mirrored once: `HotPrefixCache`/`DiskTier` never

@@ -560,6 +560,9 @@ pub const ModelConfig = struct {
     ane_override: ?bool = null,
     /// The model's `stream_experts` setting: its routed experts read from the pack into slot rows; null = resident.
     stream_experts_override: ?@import("../weights/streamed.zig").Setting = null,
+    /// The model's `prefix_cache_mem` setting in bytes; null = `--prefix-cache-mem`. `followCacheSettings` moves it on a
+    /// loaded model, on the inference thread.
+    prefix_cache_mem_override: ?u64 = null,
     /// Dense context K/V a loaded DFlash drafter keeps per trunk token, per request. Stamped at load.
     drafter_ctx_bytes_per_token: u64 = 0,
     /// `drafter` setting: null or "auto" = the in-dir probe, "off", or a path. Owned.

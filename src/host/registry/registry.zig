@@ -279,6 +279,11 @@ pub const LoadedModel = struct {
     /// `refreshKeepResident`: no automatic eviction (caps, idle sweep, RAM preflight) picks this model once `.ready`; an
     /// explicit unload still does.
     keep_resident: bool = false,
+    /// `followCacheSettings`' place in the edits of `prefix_cache_mem`. Inference thread only.
+    cache_mem_seen: u32 = 0,
+    /// The `.gguf` its folder serves, the other name the settings file may have for it. Each load looks it up, so that
+    /// following an edit resolves no path. Owned.
+    gguf_file: ?model_settings.ModelPath = null,
     /// Number of in-flight callers holding a borrowed pointer. Incremented
     /// by `ensureLoaded`, decremented by `release`. Eviction is blocked
     /// while refcount > 0. Atomic so the inference thread can observe it
@@ -433,6 +438,12 @@ pub const LoadedModel = struct {
         self.allocator.free(self.id);
         self.allocator.free(self.path);
         if (self.real_path.len > 0) self.allocator.free(self.real_path);
+        self.setGgufFile(null);
+    }
+
+    pub fn setGgufFile(self: *LoadedModel, file: ?model_settings.ModelPath) void {
+        if (self.gguf_file) |f| f.deinit(self.allocator);
+        self.gguf_file = file;
     }
 
     /// Free tokenizer-dependent CPU state (`token_bytes`, `reasoning_markers`,
@@ -1331,26 +1342,32 @@ pub const ModelRegistry = struct {
     pub fn refreshKeepResident(self: *ModelRegistry) void {
         const cache = self.pin_settings orelse return;
         if (cache.alloc == null) return; // not read yet: an empty file would unpin every model
-        var ready: [64]*LoadedModel = undefined;
+        var ready_buf: [64]*LoadedModel = undefined;
         var pins: [64]bool = undefined;
-        var n: usize = 0;
-        self.mutex.lockUncancelable(self.io);
-        var it = self.entries.valueIterator();
-        while (it.next()) |e| if (e.*.state == .ready and n < ready.len) {
-            ready[n] = e.*;
-            n += 1;
-        };
-        self.mutex.unlock(self.io);
-        for (ready[0..n], pins[0..n]) |e, *pin| {
+        const ready = self.readyModels(&ready_buf);
+        for (ready, pins[0..ready.len]) |e, *pin| {
             var o = cache.overrideFor(self.io, self.allocator, e.path);
             defer o.deinit(self.allocator);
             pin.* = o.keep_resident orelse false;
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        for (ready[0..n], pins[0..n]) |e, pin| if (e.state == .ready) {
+        for (ready, pins[0..ready.len]) |e, pin| if (e.state == .ready) {
             e.keep_resident = pin;
         };
+    }
+
+    /// The models that are `.ready` now, as many as `buf` holds. Takes `mutex`.
+    pub fn readyModels(self: *ModelRegistry, buf: []*LoadedModel) []*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var n: usize = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.*.state == .ready and n < buf.len) {
+            buf[n] = e.*;
+            n += 1;
+        };
+        return buf[0..n];
     }
 
     /// An idle model the caps' planner would have picked but `keep_resident` holds, for a refusal to name.
