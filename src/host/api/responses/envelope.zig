@@ -24,6 +24,12 @@ pub fn renderResponsesToolsEcho(allocator: std.mem.Allocator, tools_val: ?std.js
             if (tool_val != .object) continue;
             const tool = tool_val.object;
             const t = if (tool.get("type")) |x| (if (x == .string) x.string else "") else "";
+            if (responses_mod.isCustomPatch(tool)) {
+                if (emitted > 0) try buf.append(allocator, ',');
+                emitted += 1;
+                try responses_mod.serializeJsonValue(allocator, &buf, tool_val);
+                continue;
+            }
             if (!std.mem.eql(u8, t, "function")) continue;
 
             // Accept both flat (Responses API) and nested-under-"function" (chat-completions) shapes.
@@ -91,6 +97,7 @@ pub fn renderResponsesToolChoiceEcho(allocator: std.mem.Allocator, tc_val: ?std.
         },
         .object => |obj| {
             const t = if (obj.get("type")) |x| (if (x == .string) x.string else "") else "";
+            if (responses_mod.isCustomPatch(obj)) return std.json.Stringify.valueAlloc(allocator, tc_val.?, .{});
             if (std.mem.eql(u8, t, "function")) {
                 var name: []const u8 = "";
                 if (obj.get("name")) |x| {
@@ -518,9 +525,9 @@ pub fn emitResponsesReasoningEvents(
     try emitResponsesReasoningEnd(allocator, stream, seq, output_index, item_id, reasoning_text);
 }
 
-/// Emit the SSE event sequence for a function_call output item: output_item.added,
-/// function_call_arguments.delta (single full-args delta), .done, output_item.done.
-pub fn emitResponsesFunctionCallEvents(
+/// Emit the same call payload as the completed response, with one full input delta.
+pub fn emitResponsesCallEvents(
+    kind: responses_mod.CallKind,
     allocator: std.mem.Allocator,
     stream: *Conn,
     seq: *u64,
@@ -531,6 +538,9 @@ pub fn emitResponsesFunctionCallEvents(
     arguments_json: []const u8,
     namespace: ?[]const u8,
 ) !void {
+    const custom = kind == .custom_tool_call;
+    const delta_event = if (custom) "response.custom_tool_call_input.delta" else "response.function_call_arguments.delta";
+    const done_event = if (custom) "response.custom_tool_call_input.done" else "response.function_call_arguments.done";
     const esc_id = try jsonEscape(allocator, fc_id);
     defer allocator.free(esc_id);
     const esc_call = try jsonEscape(allocator, call_id);
@@ -553,29 +563,29 @@ pub fn emitResponsesFunctionCallEvents(
 
     {
         const item_added = try std.fmt.allocPrint(allocator,
-            \\{{"type":"response.output_item.added","output_index":{d},"item":{{"type":"function_call","id":{s},"call_id":{s},"name":{s}{s},"arguments":"","status":"in_progress"}}}}
-        , .{ output_index, esc_id, esc_call, esc_name, ns_field });
+            \\{{"type":"response.output_item.added","output_index":{d},"item":{{"type":"{s}","id":{s},"call_id":{s},"name":{s}{s},"{s}":"","status":"in_progress"}}}}
+        , .{ output_index, @tagName(kind), esc_id, esc_call, esc_name, ns_field, kind.field() });
         defer allocator.free(item_added);
         try sendResponsesEvent(allocator, stream, seq, "response.output_item.added", item_added);
     }
     {
         const delta = try std.fmt.allocPrint(allocator,
-            \\{{"type":"response.function_call_arguments.delta","item_id":{s},"output_index":{d},"delta":{s}}}
-        , .{ esc_id, output_index, esc_args });
+            \\{{"type":"{s}","item_id":{s},"output_index":{d},"delta":{s}}}
+        , .{ delta_event, esc_id, output_index, esc_args });
         defer allocator.free(delta);
-        try sendResponsesEvent(allocator, stream, seq, "response.function_call_arguments.delta", delta);
+        try sendResponsesEvent(allocator, stream, seq, delta_event, delta);
     }
     {
         const done = try std.fmt.allocPrint(allocator,
-            \\{{"type":"response.function_call_arguments.done","item_id":{s},"output_index":{d},"arguments":{s}}}
-        , .{ esc_id, output_index, esc_args });
+            \\{{"type":"{s}","item_id":{s},"output_index":{d},"{s}":{s}}}
+        , .{ done_event, esc_id, output_index, kind.field(), esc_args });
         defer allocator.free(done);
-        try sendResponsesEvent(allocator, stream, seq, "response.function_call_arguments.done", done);
+        try sendResponsesEvent(allocator, stream, seq, done_event, done);
     }
     {
         const item_done = try std.fmt.allocPrint(allocator,
-            \\{{"type":"response.output_item.done","output_index":{d},"item":{{"type":"function_call","id":{s},"call_id":{s},"name":{s}{s},"arguments":{s},"status":"completed"}}}}
-        , .{ output_index, esc_id, esc_call, esc_name, ns_field, esc_args });
+            \\{{"type":"response.output_item.done","output_index":{d},"item":{{"type":"{s}","id":{s},"call_id":{s},"name":{s}{s},"{s}":{s},"status":"completed"}}}}
+        , .{ output_index, @tagName(kind), esc_id, esc_call, esc_name, ns_field, kind.field(), esc_args });
         defer allocator.free(item_done);
         try sendResponsesEvent(allocator, stream, seq, "response.output_item.done", item_done);
     }

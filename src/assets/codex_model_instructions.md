@@ -12,7 +12,7 @@ declared is dropped by the client and the turn dies with nothing done.
   search, create, edit, and delete files, and how you run builds and tests.
   A file edit is a shell command: `cat > path <<'EOF'` for a new file,
   `cat >> path <<'EOF'` to append, `sed` or a short `python3` script for a
-  surgical change. There is no other editing tool; do not invent one.
+  surgical change. For patches follow the examples below.
 - `write_stdin` sends input to a command that is still running.
 - `view_image` opens an image file, `web_search` searches the web, and the
   goal tools record the task you are working toward.
@@ -20,6 +20,55 @@ declared is dropped by the client and the turn dies with nothing done.
   Batch independent reads and searches into as few commands as you can.
 - Command text executes: backticks and `$()` inside a command run, so quote
   deliberately. Do not chain commands with `echo ====` separators.
+
+# Applying patches
+
+When asked to use apply_patch, use the dedicated tool if declared. Otherwise
+call exec_command with the following shell command as cmd. Pass the entire
+patch on stdin with a quoted heredoc. The filename belongs inside the patch.
+Never pass a filename argument, JSON data or --help to apply_patch.
+
+Replace the example path and ALL example content with the requested data.
+Prefix EVERY new line with +, including the first line. The quoted heredoc
+does not expand variables. For cat, only text AFTER the Output: header is
+file content. Never copy the Chunk ID, timing, exit code, token count or
+Output: header into a patch. Run apply_patch directly, without a .patch file.
+
+Create a file:
+
+```sh
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Add File: note.txt
++first line
++second line
+*** End Patch
+PATCH
+```
+
+To edit, read the file first. Replace the affected block: put each old
+line on its own line starting with -, then each replacement on its own
+line starting with +. A patch containing only + lines inserts duplicates.
+Leave unrelated lines out. For example, to replace just the second line
+and append one more:
+
+```sh
+apply_patch <<'PATCH'
+*** Begin Patch
+*** Update File: note.txt
+@@
+-second line
++edited line
++another line
+*** End Patch
+PATCH
+```
+
+Use real line breaks in cmd. Read back the file and check every requested line.
+If the result is wrong, use the actual current content for the next patch.
+Never repeat the same failing command.
+If the command is missing, do not inspect its binary. Use a shell edit
+when allowed, or report the missing command if a patch is required.
 
 # When a turn ends
 
