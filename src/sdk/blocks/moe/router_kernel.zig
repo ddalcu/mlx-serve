@@ -244,8 +244,8 @@ pub fn moeRouterFusedEnabled() bool {
 pub const RouterGate = struct { x: mlx.mlx_array, w: mlx.mlx_array };
 
 /// One-kernel replacement for `moeRoutingChain` / `hy3RoutingChain`.
-/// Returns null when the geometry or dtype is outside the supported set, so
-/// every caller keeps its chain fallback.
+/// Returns null on unsupported backends, geometries or dtypes, so every
+/// caller keeps its chain fallback.
 pub fn moeRouterTopK(
     s: mlx.mlx_stream,
     logits: mlx.mlx_array,
@@ -260,7 +260,11 @@ pub fn moeRouterTopK(
     gate: ?RouterGate,
 ) !?MoeRouting {
     if (!moeRouterFusedEnabled() or !mlx.streamOnGpuDevice(s)) return null;
-    if (mlx.cudaAvailable() and !(mode_in == .softmax and route_norm and route_scale == 1.0)) return null;
+    const cuda = mlx.cudaAvailable();
+    // Vulkan uses the caller's MLX op chain. An MSL kernel can appear to build
+    // there and fail only on eval, too late to fall back.
+    if (!cuda and !mlx.metalKernelsAvailable()) return null;
+    if (cuda and !(mode_in == .softmax and route_norm and route_scale == 1.0)) return null;
     const mode: RouterMode = if (gate != null and mode_in == .softmax) .softmax_gate else mode_in;
     const sigmoid_mode = mode == .sigmoid_bias or mode == .sigmoid_bias_grouped or mode == .logit_bias;
     const lsh = mlx.getShape(logits);
@@ -305,7 +309,7 @@ pub fn moeRouterTopK(
     // to the CPU side (measured +0.16 ms of graph-build per token on Laguna).
     // A model's routing geometry is fixed, so one cached config per mode covers
     // decode, and prefill re-arms it once per width.
-    if (mlx.cudaAvailable()) return routerCuda(s, logits, k, mode == .softmax_gate, gate, gate_k, rows, lsh, num_experts, tg, out_dtype);
+    if (cuda) return routerCuda(s, logits, k, mode == .softmax_gate, gate, gate_k, rows, lsh, num_experts, tg, out_dtype);
     const key = RouterCfgKey{
         .shape = ShapeKey.from(lsh),
         .k = k,
@@ -383,7 +387,6 @@ pub fn moeRouterTopK(
     }
     return .{ .inds = inds, .norm_scores = scores, .gate_logit = gate_logit };
 }
-
 
 const ROUTER_CUDA_SOURCE = kernelSource("kernels/moe/router_softmax.cu");
 var router_cuda_kernel: ?mlx.mlx_fast_cuda_kernel = null;
@@ -473,7 +476,7 @@ fn routerRefRow(keys: []const f64, k: usize, out_ids: []usize) void {
 }
 
 test "fused MoE router reproduces the softmax routing chain's top-K and beats its weights" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or (!mlx.metalKernelsAvailable() and !mlx.cudaAvailable())) return error.SkipZigTest;
     // Selection is discrete: a different expert set is a different model, so
     // the ids are asserted EXACTLY against an fp64 host reference. The weights
     // follow the kernel rule — no worse than the fp64 reference, never
@@ -581,7 +584,7 @@ test "fused MoE router reproduces the softmax routing chain's top-K and beats it
 }
 
 test "fused softmax router folds the shared-expert gate's logit: routing unchanged, the logit within a bf16 ulp of the f64 dot" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or (!mlx.metalKernelsAvailable() and !mlx.cudaAvailable())) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x6A7E10);
@@ -652,7 +655,7 @@ test "fused softmax router folds the shared-expert gate's logit: routing unchang
 }
 
 test "fused softmax router: a router with no spare simdgroup routes without the gate logit" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or (!mlx.metalKernelsAvailable() and !mlx.cudaAvailable())) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x6A7E11);
     const rnd = prng.random();
@@ -684,7 +687,7 @@ test "fused softmax router: a router with no spare simdgroup routes without the 
 }
 
 test "fused GROUPED MoE router reproduces groupLimitedRouting at the SHIPPED 512/8/4/8 geometry" {
-    if (mlx.cudaAvailable() or mlx.noGpuBackend()) return error.SkipZigTest; // the sigmoid arms are Metal-only
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     // Bit equality with the composed chain is the bar, not "close enough": the
     // first live A/B of the plain fused router computed a cleaner softmax and
     // diverged on gemma4-26B-A4B at token ~80 (the INT4 near-tie class,
@@ -817,7 +820,7 @@ test "fused GROUPED MoE router reproduces groupLimitedRouting at the SHIPPED 512
 }
 
 test "fused MoE router reproduces the hy3 sigmoid+bias routing chain" {
-    if (mlx.cudaAvailable() or mlx.noGpuBackend()) return error.SkipZigTest; // the sigmoid arms are Metal-only
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5EED2026);
@@ -918,7 +921,7 @@ test "fused MoE router reproduces the hy3 sigmoid+bias routing chain" {
 }
 
 test "fused MoE router reproduces the kolibri1 logit+bias routing chain" {
-    if (mlx.cudaAvailable() or mlx.noGpuBackend()) return error.SkipZigTest; // the sigmoid arms are Metal-only
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x4B011B21);

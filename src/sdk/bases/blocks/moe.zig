@@ -1878,6 +1878,47 @@ const FixedRouter = struct {
     }
 };
 
+test "moe: Vulkan softmax router matches the MLX chain bit for bit at E=256 K=8" {
+    if (mlx.metalKernelsAvailable() or mlx.cudaAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    try testing.expect(mlx.streamOnGpuDevice(s));
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+
+    const E = 256;
+    const K = 8;
+    const w: Moe.Weights = .{
+        .router = undefined,
+        .gate = undefined,
+        .up = undefined,
+        .down = undefined,
+        .route = .softmax,
+        .top_k = K,
+        .experts = E,
+    };
+
+    const old = router_kernel.moe_router_fused_override;
+    router_kernel.moe_router_fused_override = true;
+    defer router_kernel.moe_router_fused_override = old;
+
+    for ([_]c_int{ 1, 4 }) |rows| {
+        var values: [4 * E]f32 = undefined;
+        const active = values[0 .. @as(usize, @intCast(rows)) * E];
+        for (active, 0..) |*v, i| {
+            // Distinct logits at decode; also exercise ties at the top-K boundary in prefill.
+            const row = i / E;
+            const key = (i * 73 + row * 19) % E;
+            v.* = @as(f32, @floatFromInt(if (row == 0) key else key / 5)) / 32.0;
+        }
+        const logits = try g.astype(try g.fromSlice(f32, active, &.{ 1, rows, E }), .bfloat16);
+        const got = try route(&w, &g, logits, null);
+        const want = try adoptRouting(&g, try routing.moeRoutingChain(logits, K, s));
+        try ops.expectBitEqual(got.inds, want.inds);
+        try ops.expectBitEqual(got.scores, want.scores);
+    }
+}
+
 test "moe: a layer's router hook decides its routes in mlp and mlpRoute, and a declining hook leaves the stock route" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const testing = std.testing;
