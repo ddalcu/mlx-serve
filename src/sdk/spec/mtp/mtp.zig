@@ -3862,6 +3862,7 @@ test "mtp: requantizeRows round-trips through a finer re-encode (chunked)" {
 }
 
 test "mtp: requantizeRows reads a GGUF head's raw Q8_0 rows" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const rows: usize = 48;
     const cols: usize = 64;
@@ -5160,6 +5161,7 @@ fn expectSameTop32(row: []const f32, want: *const [TOP32_K]u32, got: []const u32
 }
 
 test "mtp: draftTop32 matches a host top-32 reference (bf16, ties, -inf)" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     const allocator = testing.allocator;
     const s = mlx.mlx_default_gpu_stream_new();
 
