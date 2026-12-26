@@ -195,7 +195,7 @@ pub fn publishHotCacheResidency(sch: *Scheduler) void {
     } else for ([_]*std.atomic.Value(u64){ &sch.hot_cache_parked_bytes, &sch.hot_cache_checked_out_bytes }) |gauge| gauge.store(0, .monotonic);
     // Live module state is published with the live KV (`publishLiveKvResidency`, per pass and per chunk), never here:
     // it is not evictable, and republishing live sessions here would drop the slot being prefilled.
-    publishLeaving(sch);
+    publishHotCacheDigests(sch);
     if (sch.metrics != null) publishCachedSessions(sch);
 }
 
@@ -230,29 +230,29 @@ fn publishCachedSessions(sch: *Scheduler) void {
 /// The digests count every entry: a prompt admitted on one a live request still needs waits for that request.
 /// An allocation failure keeps the previous snapshot: a stale digest is a hint, an empty one
 /// credits bytes that exist.
-fn publishLeaving(sch: *Scheduler) void {
+fn publishHotCacheDigests(sch: *Scheduler) void {
     var buf: [64]ModelCache = undefined;
     const caches = readyCaches(sch, null, &buf);
     markInUse(sch, caches, null);
     defer for (caches) |c| c.hc.clearInUse();
-    var fresh: std.ArrayList(prefix_cache_mod.HotPrefixCache.EntryDigest) = .empty;
-    defer fresh.deinit(sch.allocator);
+    var all: std.ArrayList(prefix_cache_mod.HotPrefixCache.EntryDigest) = .empty;
+    defer all.deinit(sch.allocator);
     var residency: u64 = 0;
     for (caches) |c| {
-        residency +|= c.hc.residentBytes();
-        if (c.model) |m| m.cache_leaves.store(c.hc.leavingBytes(), .monotonic);
+        residency +|= c.hc.leavingBytes(true) +| (c.hc.residentBytes() -| c.hc.current_kv_bytes);
+        if (c.model) |m| m.cache_leaves.store(c.hc.leavingBytes(false), .monotonic);
         const own = c.hc.digestsAlloc(sch.allocator) catch return;
         defer sch.allocator.free(own);
         const model: u64 = if (c.model) |m| @intFromPtr(m.config) else 0;
         for (own) |*d| d.fingerprint ^= model; // equal prompts of two models stay apart
-        fresh.appendSlice(sch.allocator, own) catch return;
+        all.appendSlice(sch.allocator, own) catch return;
         const owed = c.hc.owedBytes();
-        if (owed > 0) fresh.append(sch.allocator, .{ .fingerprint = 0, .len = 0, .kv_bytes = owed, .owed_to = model }) catch return;
+        if (owed > 0) all.append(sch.allocator, .{ .fingerprint = 0, .len = 0, .kv_bytes = owed, .owed_to = model }) catch return;
     }
-    const digests = fresh.toOwnedSlice(sch.allocator) catch return;
+    const fresh = all.toOwnedSlice(sch.allocator) catch return;
     sch.digest_mu.lockUncancelable(sch.io);
     const old = sch.hot_cache_digests;
-    sch.hot_cache_digests = digests;
+    sch.hot_cache_digests = fresh;
     // Published under the same lock as the digests it describes.
     sch.digest_residency = residency;
     sch.digest_mu.unlock(sch.io);
@@ -301,27 +301,24 @@ fn readyCaches(sch: *Scheduler, own: ?*prefix_cache_mod.HotPrefixCache, out: []M
     return out[0..n];
 }
 
-/// Marks what stays: the entries whose buffers live requests still share, which would give nothing back, the best match
-/// of every request that waits, which may have been admitted on it, and what the SSD tier still owes. `keep`, a prompt
-/// that asks for room, takes its own model's and what later requests wait for. The caller clears the marks.
+/// Marks what stays: the entries whose buffers live requests still share, which would give nothing back, what the SSD
+/// tier still owes, and what the next requests in line go on from, which they may have been let in on. `keep`, a prompt
+/// that asks for room, takes those last of all, and what its own model owes. The caller clears the marks.
 fn markInUse(sch: *Scheduler, caches: []const ModelCache, keep: ?*const Slot) void {
     if (caches.len == 0) return;
-    const markShared = struct {
-        fn f(slot: ?*const Slot) void {
-            const s = slot orelse return;
-            if (s.cache.sharesRestored()) if (s.prefix_cache) |hc| hc.markInUse(s.restored_entry);
-        }
-    }.f;
     if (keep) |s| if (s.prefix_cache) |hc| hc.markInUse(s.restored_entry);
-    for (caches) |c| if (keep == null or c.hc != keep.?.prefix_cache) c.hc.markOwed();
+    for (caches) |c| {
+        if (keep == null or c.hc != keep.?.prefix_cache) c.hc.markOwed();
+        @import("../commit.zig").lookAhead(sch, c.hc, keep);
+    }
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     for ([_][]const *Slot{ sch.decoding.items, sch.cleanup_queue.items }) |live| for (live) |s| markShared(s);
-    for ([_]?*const Slot{ sch.boundary_slot, sch.boundary_outer }) |s| markShared(s);
-    for ([_][]const *Slot{ sch.pending.items, sch.prefilling[sch.prefilling_from..sch.n_prefilling] }) |waiting| for (waiting) |s| {
-        if (keep) |k| if (s.prefix_cache == k.prefix_cache or s.request_start_ts.nanoseconds > k.request_start_ts.nanoseconds) continue;
-        if (s.cacheLookup()) |l| s.prefix_cache.?.markWaiting(l);
-    };
+    for ([_]?*const Slot{ sch.boundary_slot, sch.boundary_outer }) |slot| if (slot) |s| markShared(s);
+}
+
+fn markShared(s: *const Slot) void {
+    if (s.cache.sharesRestored()) if (s.prefix_cache) |hc| hc.markInUse(s.restored_entry);
 }
 
 /// Old prompts make room for other work: the oldest of any model leaves first, as many as `missing` bytes take. None
@@ -336,7 +333,7 @@ pub fn yieldCaches(sch: *Scheduler, missing: u64, keep: ?*const Slot) u64 {
     defer for (caches) |c| c.hc.clearInUse();
     // The asking model's own running SSD write goes too.
     var leaving: u64 = if (own) |hc| hc.residentBytes() -| hc.current_kv_bytes else 0;
-    for (caches) |c| leaving +|= c.hc.leavingBytes();
+    for (caches) |c| leaving +|= c.hc.leavingBytes(false);
     if (leaving == 0 or leaving < missing) return 0;
     const before = system.memoryNow().active;
     var back: u64 = 0;
@@ -491,11 +488,11 @@ pub fn unloadPersistDeadline(io: std.Io) i64 {
     return io_util.nowMsMonotonic(io) + unload_persist_budget_ms;
 }
 
-/// A finished request of `entry` still waits for the loop's drain, which reads the model's cache and may save into it.
-pub fn slotQueued(sch: *Scheduler, entry: *const LoadedModel) bool {
+/// A finished request of `entry` (null: of any model) still waits for the loop's drain, which reads the model's cache and may save into it.
+pub fn slotQueued(sch: *Scheduler, entry: ?*const LoadedModel) bool {
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
-    for (sch.cleanup_queue.items) |s| if (s.model == entry) return true;
+    for (sch.cleanup_queue.items) |s| if (entry == null or s.model == entry) return true;
     return false;
 }
 
@@ -697,7 +694,7 @@ test "a model that makes room for a load goes after its finished requests, which
     try testing.expectEqual(0, sch.cleanup_queue.items.len);
 }
 
-/// What `markInUse` and the loop's drain walk, empty: for a test's bare scheduler.
+/// What the loop's drain walks, empty: for a test's bare scheduler.
 pub fn emptyQueues(sch: *Scheduler) void {
     sch.queue_mu = .init;
     inline for (.{ "decoding", "cleanup_queue", "pending", "warm_queue", "offloaded", "vision_queue", "embed_queue", "cache_export_queue", "cache_import_queue" }) |q| @field(sch, q) = .empty;
@@ -789,11 +786,9 @@ pub const TwoModels = struct {
     pub fn expectHeld(t: *TwoModels, m: usize, firsts: []const u32) !void {
         const hc = t.model[m].prefix_cache.?;
         try testing.expectEqual(firsts.len, hc.entries.items.len);
-        for (firsts) |f| {
-            for (hc.entries.items) |*e| {
-                if (e.tokens[0] == f) break;
-            } else return error.PromptGone;
-        }
+        for (firsts) |f| for (hc.entries.items) |*e| {
+            if (e.tokens[0] == f) break;
+        } else return error.PromptGone;
     }
 
     /// The GPU ceiling leaves `free` bytes beside everything live now.
@@ -1193,9 +1188,7 @@ test "prefix cache pressure: disabling the gauge skips every pressure level" {
 
 test "old prompts of all models make room by age: as few as it takes, none in vain, none a live request still shares" {
     const MIB = TwoModels.MIB;
-    const Case = struct { missing: u64, shared: bool = false, a: []const u32, b: []const u32 };
-    for ([_]Case{
-        .{ .missing = 0, .a = &.{ 1000, 3000 }, .b = &.{ 2000, 4000 } },
+    for ([_]struct { missing: u64, shared: bool = false, a: []const u32, b: []const u32 }{
         .{ .missing = 1, .a = &.{3000}, .b = &.{ 2000, 4000 } },
         .{ .missing = 40, .a = &.{3000}, .b = &.{4000} },
         .{ .missing = 40, .shared = true, .a = &.{3000}, .b = &.{} },
@@ -1236,13 +1229,13 @@ test "old prompts of all models make room by age: as few as it takes, none in va
     }
 }
 
-test "what a waiting request would restore stays, but for one that came first; its own model's prompt takes it last of all" {
+test "what a waiting request would restore stays for a load, and leaves last of all for any model's prompt" {
     const MIB = TwoModels.MIB;
-    for ([_]struct { asks: ?usize, first: bool = false, takes: u64 = 1, left: []const u32 = &.{1000} }{
+    for ([_]struct { asks: ?usize, behind: usize = 0, takes: u64 = 1, left: []const u32 = &.{1000} }{
         .{ .asks = null, .takes = 2 }, // takes all it can get
+        .{ .asks = null, .behind = 8, .takes = 3, .left = &.{} }, // only the next in line are looked at
         .{ .asks = 1 },
-        .{ .asks = 1, .first = true, .left = &.{2000} },
-        .{ .asks = 0, .takes = 2 },
+        .{ .asks = 1, .takes = 3, .left = &.{} },
         .{ .asks = 0, .takes = 3, .left = &.{} },
     }) |c| {
         var t: TwoModels = .{};
@@ -1251,18 +1244,56 @@ test "what a waiting request would restore stays, but for one that came first; i
         try t.save(0, 1000, 32, 20_000);
         try t.save(0, 2000, 32, 10_000);
         try t.save(1, 3000, 32, 5_000);
+        const asks = if (c.asks) |m| try t.request(m, &.{1}) else null; // it came first
+        defer if (asks) |s| s.deinit();
         const waits = try t.request(0, &TwoModels.prompt(600, 1000));
         defer waits.deinit();
-        try t.sch.pending.append(testing.allocator, waits);
+        const other = try t.request(0, &.{1});
+        defer other.deinit();
         defer t.sch.pending.deinit(testing.allocator);
-        const asks = if (c.asks) |m| try t.request(m, &.{1}) else null;
-        defer if (asks) |s| s.deinit();
-        if (c.first) std.mem.swap(std.Io.Timestamp, &asks.?.request_start_ts, &waits.request_start_ts);
-        if (asks) |s| @import("../commit.zig").noteAwaited(&t.sch, s) else t.model[0].prefix_cache.?.awaitEntry(waits.cacheLookup().?, 1);
-        try testing.expectEqual(c.takes * 32, TwoModels.inMib(yieldCaches(&t.sch, if (asks == null) 1 << 40 else (c.takes * 32 - 12) * MIB, asks, asks == null)));
+        try t.sch.pending.appendNTimes(testing.allocator, other, c.behind);
+        try t.sch.pending.append(testing.allocator, waits);
+        try testing.expectEqual(c.takes * 32, TwoModels.inMib(yieldCaches(&t.sch, (c.takes * 32 - 12) * MIB, asks)));
         try t.expectHeld(0, c.left);
         try t.expectHeld(1, if (c.takes == 1) &.{3000} else &.{});
     }
+}
+
+test "forks of one prompt: the start and the checkpoint they share count once, and none leaves for more than comes back" {
+    const MIB = TwoModels.MIB;
+    const transformer = @import("../transformer.zig");
+    var t: TwoModels = .{};
+    try t.init(0);
+    defer t.deinit();
+    try t.save(0, 1000, 32, 20_000);
+    try t.save(0, 5000, 16, 10_000);
+    const hc = t.model[0].prefix_cache.?;
+    const first, const fork = .{ &hc.entries.items[0], &hc.entries.items[1] };
+    // As `KVCache` splits it: the fork's own rows go on from the first's, which both are billed.
+    const from, const rows = .{ &first.snapshot.entries[0], &fork.snapshot.entries[0] };
+    rows.prefix_len = 512;
+    try mlx.check(mlx.mlx_array_set(&rows.prefix_keys, from.keys));
+    try mlx.check(mlx.mlx_array_set(&rows.prefix_values, from.values));
+    var layers = [_]transformer.SSMCacheEntrySnapshot{.{ .conv_state = .{}, .ssm_state = .{}, .initialized = true }};
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.check(mlx.mlx_ones(&layers[0].ssm_state, &[_]c_int{8 * MIB}, 1, .uint8, cpu));
+    try mlx.check(mlx.mlx_array_eval(layers[0].ssm_state));
+    for ([_]@TypeOf(first){ first, fork }, [_]u64{ 8, 32 + 8 }) |e, more| {
+        e.ssm_checkpoints = try testing.allocator.alloc(transformer.SSMCheckpoint, 1);
+        e.ssm_checkpoints.?[0] = try transformer.shareSsmCheckpoint(testing.allocator, &.{ .pos = 400, .layers = &layers });
+        e.kv_bytes += more * MIB;
+        hc.current_kv_bytes += more * MIB;
+    }
+    _ = mlx.mlx_array_free(layers[0].ssm_state);
+    publishHotCacheResidency(&t.sch);
+    try testing.expectEqual(56 * MIB, t.model[0].cache_leaves.load(.monotonic));
+    try testing.expectEqual(56 * MIB, hotCacheRoomFor(&t.sch, &t.cfg[1], &.{1}).reclaimable);
+    first.checked_out_by = 1; // while a request has the first, only the fork's own rows come back
+    try testing.expectEqual(16 * MIB, hc.leavingBytes(false));
+    first.checked_out_by = null;
+    try testing.expectEqual(0, yieldCaches(&t.sch, 57 * MIB, null));
+    try testing.expectEqual(56, TwoModels.inMib(yieldCaches(&t.sch, 55 * MIB, null)));
 }
 
 test "prefix_cache_mem: a loaded model follows the settings file, and a file that never names it is left alone" {

@@ -572,9 +572,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const cp_stride: u32 = if (slot.prefix_cache != null) slot.model.ssm_checkpoint_stride else 0;
     const cp_max: u32 = slot.model.ssm_checkpoint_max;
 
-    // Evict old prompts of all models to admit (#353). Here, not on the connection thread: the inference
+    // Evict the hot cache to admit (#353). Here, not on the connection thread: the inference
     // thread is the sole mlx caller and the restore has already happened, so the entry this
-    // request uses is known and stays.
+    // request uses is the MRU one. The estimator is re-asked after every eviction.
     // `admitted_prefill_chunk` is the pre-eviction width (0 = no pass ran); the width is
     // re-asked after the pass against the live delta.
     var admitted_prefill_chunk: u32 = 0;
@@ -654,7 +654,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 if (scheduler_mod.prefill_request_chunk) |pick_pre| {
                     admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
                 }
-                noteAwaited(sch, slot);
                 fits = probe.makeRoom(sch, slot, &evicted_live_bytes);
                 // A shared module restore is billed a whole second copy; taking its entry over moves it instead.
                 // Billed before the entry goes: while the slot shares it, dropping it frees nothing.
@@ -685,7 +684,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 };
                 if (!fits) {
                     const live_peers = scheduler_mod.liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null) + @as(usize, if (pr_group) |g| g.n else 0);
-                    if (live_peers > 0) {
+                    // A finished request shares its entry until the loop drains it.
+                    if (live_peers > 0 or cache_budget.slotQueued(sch, null)) {
                         if (!slot.memory_hold_logged) {
                             slot.memory_hold_logged = true;
                             log.info("[admission] held: {d} tokens do not fit beside {d} live request(s); waiting for next wave\n", .{ slot.full_prompt.len, live_peers });
@@ -1237,12 +1237,13 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
     var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(testing.allocator, .byte_level_bpe);
     defer tok.deinit();
     const ids = TwoModels.prompt(4096, 100_000);
-    const Case = struct { short: u64, fits: bool = true, a: []const u32 = &.{3000}, b: ?[]const u32 };
+    const Case = struct { short: u64, fits: bool = true, answered: bool = false, a: []const u32 = &.{3000}, b: ?[]const u32 };
     // The model that did not get the prompt loaded last, then first.
     for ([_]usize{ 1, 0 }) |current| for ([_]Case{
         .{ .short = 0, .b = &.{ ids[0], 2000, 4000 } },
         .{ .short = 40, .b = &.{4000} },
-        .{ .short = 70, .b = &.{} }, // a request in line goes on from 3000
+        .{ .short = 70, .b = &.{} }, // requests in line go on from 3000 and, behind it, 4000
+        .{ .short = 100, .answered = true, .a = &.{}, .b = &.{} }, // one that is over still shares 4000
         .{ .short = 100, .a = &.{}, .b = &.{} },
         .{ .short = 110, .fits = false, .b = &.{ ids[0], 2000, 4000 } },
         // Its old prompts are not to be had any more, but the model is idle.
@@ -1263,7 +1264,8 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
         t.model[1].refcount.store(@intFromBool(c.b != null), .release); // busy: only its old prompts can go
         try t.sch.pending.append(testing.allocator, try t.request(0, &TwoModels.prompt(600, 3000)));
         defer t.sch.pending.deinit(testing.allocator);
-        defer t.sch.pending.items[0].deinit();
+        if (c.b != null) try t.sch.pending.append(testing.allocator, try t.request(1, &TwoModels.prompt(600, 4000)));
+        defer for (t.sch.pending.items) |s| s.deinit();
         try t.save(1, ids[0], 32, 40_000); // the other model's prompt with these ids serves this one nothing
         try t.save(1, 2000, 32, 30_000);
         try t.save(0, 3000, 8, 20_000);
@@ -1277,10 +1279,15 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
         // Past the memory check a cancelled request ends before its first forward.
         slot.cancelled.store(true, .release);
         defer t.sch.cleanup_queue.deinit(testing.allocator);
-        if (c.b == null) {
-            for (t.model[1].prefix_cache.?.entries.items) |*e| e.checked_out_by = 1;
+        if (c.b == null or c.answered) {
+            const entries = t.model[1].prefix_cache.?.entries.items;
+            for (entries) |*e| e.checked_out_by = if (c.answered) null else 1;
             // Its last request is over, but the loop has not freed the slot, which points into its cache.
-            try t.sch.cleanup_queue.append(testing.allocator, try t.request(1, &.{1}));
+            const over = try t.request(1, &.{1});
+            try t.sch.cleanup_queue.append(testing.allocator, over);
+            over.restored_entry = entries[2].id;
+            over.cache.entries[0].initialized = true;
+            over.cache.entries[0].shared_view = true;
             try testing.expectError(error.PrefillHeldForMemory, runPrefill(&t.sch, slot));
             try testing.expect(t.model[1].state == .ready);
             _ = scheduler_mod.loop.drainSideQueues(&t.sch);

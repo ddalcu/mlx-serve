@@ -75,7 +75,7 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     // Published number, never the pointer: `hot_prefix_cache` is inference-thread state, freed
     // on every model switch. Stale by at most one entry, which is all a hint has to be.
     // Prompt-aware when the caller has the ids: an entry this prompt could not restore from is
-    // genuinely evictable, another model's too. Still a published snapshot, never the cache pointer.
+    // genuinely evictable. Still a published snapshot, never the cache pointer.
     const room = scheduler_mod.hotCacheRoomFor(http_server.launch().global_scheduler, config, prompt_tokens);
     return .{ .needed = needed, .available = available, .evictable = room.resident, .reclaimable = room.reclaimable, .chunk = chunk };
 }
@@ -161,12 +161,7 @@ pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, m
 
 /// {needed, available} of the bill `prefillFitsNow` decides on, live memory re-read.
 pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool) [2]u64 {
-    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{
-        .matched_tokens = warm_matched,
-        .capacity_tokens = warm_capacity,
-        .will_donate = warm_will_donate,
-        .mtp_on = enable_mtp,
-    });
+    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp });
     return .{ bill.needed, bill.available };
 }
 

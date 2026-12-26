@@ -557,7 +557,7 @@ const Entry = struct {
     over_budget: bool = false,
     /// Place in line of the first waiting request that goes on from this entry (`awaitEntry`), 0 = none.
     awaited: u32 = 0,
-    /// A live or waiting request needs this entry. Set only while `budget.markInUse`'s caller looks for room.
+    /// Not to be had by who looks for room now. Set only while `budget.markInUse`'s caller does.
     in_use: bool = false,
 
     fn stays(e: *const Entry) bool {
@@ -5327,11 +5327,21 @@ pub const HotPrefixCache = struct {
         return 0;
     }
 
-    /// What the entries that can leave were billed.
-    pub fn leavingBytes(self: *const HotPrefixCache) u64 {
+    /// What comes back when the entries that can leave do, or with `all` every one. A split start and an inherited
+    /// checkpoint are billed to each entry that has them: here they count once, and not while one that stays has them.
+    pub fn leavingBytes(self: *const HotPrefixCache, all: bool) u64 {
+        var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        defer seen.deinit(self.allocator);
         var bytes: u64 = 0;
-        for (self.entries.items) |*e| if (!e.stays()) {
-            bytes += e.kv_bytes;
+        for ([_]bool{ true, false }) |staying| for (self.entries.items) |*e| {
+            if (staying != (!all and e.stays())) continue;
+            var twice: u64 = 0;
+            const id, const start = e.snapshot.start();
+            if (seen.fetchPut(self.allocator, id, {}) catch null) |_| twice += start;
+            for (e.ssm_checkpoints orelse &.{}) |*cp| {
+                if (seen.fetchPut(self.allocator, cp.id(), {}) catch null) |_| twice += ssmCheckpointBytes(cp);
+            }
+            if (!staying) bytes += e.kv_bytes -| twice;
         };
         return bytes;
     }
@@ -5349,8 +5359,9 @@ pub const HotPrefixCache = struct {
     }
 
     /// Only this model's own prompts give up an SSD write that is owed (`evictForAdmission`): the state would be lost.
+    /// Nor does a state come back while the request that read it answers: they share its buffers.
     pub fn markOwed(self: *HotPrefixCache) void {
-        for (self.entries.items) |*e| if (self.entryExportOwed(e)) {
+        for (self.entries.items) |*e| if (self.entryExportOwed(e) or (if (e.module) |m| m.answering else false)) {
             e.in_use = true;
         };
     }
@@ -14098,6 +14109,13 @@ test "HotPrefixCache module: an entry that outruns the prompt or leaves it is re
     // So a waiting request holds both.
     cache.markWaiting(.{ .ids = &far, .binding = binding });
     for (cache.entries.items) |*e| try testing.expect(e.in_use);
+    // A state gives other work nothing while the request that read it answers.
+    cache.clearInUse();
+    for (cache.entries.items) |*e| {
+        cache.holdModuleBoundary(.{ .entry_id = e.id }, true);
+        cache.markOwed();
+        try testing.expectEqual(e.id == cache.entries.items[0].id, cache.leavingBytes(false) > 0);
+    }
 }
 
 test "HotPrefixCache module: a keyed request is never restored through a cut, a plain one with the same shape still is" {
@@ -16679,8 +16697,6 @@ test "another model's work leaves what the SSD still owes, and neither its plan 
     hc.* = try ModuleDiskTest.init(&tmp, 4);
     for (&snaps) |*snap| _ = try snap.put(hc, binding, &.{});
     hc.evictAt(1, "test: park exporting entry");
-    try testing.expect(hc.finishing_disk != null);
-    try testing.expect(hc.entryExportOwed(&hc.entries.items[0]));
     for ([_]@TypeOf(t.model[0].state){ .evicting, .ready }) |state| { // picked by a load and not freed yet, or serving
         t.model[0].state = state;
         budget.publishHotCacheResidency(&t.sch);

@@ -205,17 +205,23 @@ const AWAITED_MAX = 8;
 /// Marks the entries of `slot`'s cache that the next requests in line go on from, before `slot` makes room there. A
 /// mark stands until the next look. Images are not looked at: their entries are not matched by token alone.
 pub fn noteAwaited(sch: *Scheduler, slot: *const Slot) void {
-    const hc = slot.prefix_cache orelse return;
-    hc.clearAwaited();
+    lookAhead(sch, slot.prefix_cache orelse return, slot);
+}
+
+/// `noteAwaited` in any model's cache `hc`. With no prompt asking for room, what they go on from stays instead.
+pub fn lookAhead(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache, asks: ?*const Slot) void {
+    if (asks != null) hc.clearAwaited();
     var place: u32 = 0;
+    var looked: u32 = 0;
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     for ([_][]const *Slot{ sch.prefilling[sch.prefilling_from..sch.n_prefilling], sch.pending.items }) |line| for (line) |s| {
-        if (s == slot or s.prefix_cache != hc or s.media.len > 0 or s.vision_embeddings != null) continue;
-        const lookup = s.cacheLookup() orelse continue;
-        if (place == AWAITED_MAX) return;
         place += 1;
-        hc.awaitEntry(lookup, place);
+        if (s == asks or s.prefix_cache != hc or (asks != null and (s.media.len > 0 or s.vision_embeddings != null))) continue;
+        const lookup = s.cacheLookup() orelse continue;
+        if (looked == AWAITED_MAX) return;
+        looked += 1;
+        if (asks != null) hc.awaitEntry(lookup, place) else hc.markWaiting(lookup);
     };
 }
 

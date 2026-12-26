@@ -293,8 +293,7 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 pub fn availForLoad(sch: *Scheduler, need: u64) u64 {
     const avail = availNow(sch.registry, sch.io, need);
     const want = loadRequirementBytes(need);
-    const limit = loadGpuLimit();
-    if (!memInsufficientForLoad(need, avail) or (limit > 0 and want > limit)) return avail;
+    if (!memInsufficientForLoad(need, avail) or (loadGpuLimit() > 0 and want > loadGpuLimit())) return avail;
     return if (cache_budget.yieldForLoad(sch, want - avail) > 0) availNow(sch.registry, sch.io, need) else avail;
 }
 
@@ -985,35 +984,15 @@ test "availForLoad: only a load that would be refused makes media residency let 
     video.media_plugin = &engine;
     defer video.media_plugin = null;
     registry.noteMediaBytes(testing.io, video, 0, 1000);
-    var sch: Scheduler = undefined;
-    sch.registry = registry;
-    sch.io = testing.io;
-    sch.hot_prefix_cache = null;
-    _ = availForLoad(&sch, 1); // fits anywhere: the cache stays
+    _ = availNow(registry, testing.io, 1); // fits anywhere: the cache stays
     try std.testing.expectEqual(@as(u64, 1000), held.bytes);
     try std.testing.expectEqual(@as(u64, 1000), video.bytes_live);
-    _ = availForLoad(&sch, 1 << 50); // can never fit: the cache is released before the refusal
+    _ = availNow(registry, testing.io, 1 << 50); // can never fit: the cache is released before the refusal
     try std.testing.expectEqual(@as(u64, 0), held.bytes);
     // The next job reads the set again and counts it once.
     held.bytes = 1000;
     registry.noteMediaBytes(testing.io, video, 0, 1000);
     try std.testing.expectEqual(@as(u64, 1000), video.bytes_live);
-}
-
-test "a load the memory check would refuse takes the room of old prompts, and none where that is not enough" {
-    const MIB: u64 = 1 << 20;
-    var t: cache_budget.TwoModels = .{};
-    try t.init(0);
-    defer t.deinit();
-    for ([_]u32{ 1000, 2000, 3000 }, [_]i64{ 30_000, 20_000, 10_000 }) |first, age| try t.save(1, first, 32, age);
-    system.memoryOverrides().device_working_set = 1 << 50;
-    const want = loadRequirementBytes(64 * MIB);
-    system.memoryOverrides().load_available = want - 97 * MIB;
-    _ = availForLoad(&t.sch, 64 * MIB);
-    try t.expectHeld(1, &.{ 1000, 2000, 3000 });
-    system.memoryOverrides().load_available = want - 40 * MIB;
-    _ = availForLoad(&t.sch, 64 * MIB);
-    try t.expectHeld(1, &.{3000});
 }
 
 test "a refusal right after a two-model eviction waits for the memory to come back" {

@@ -342,50 +342,57 @@ test "a load the GPU timed out or ran out of memory on fails for that reason, no
     try std.testing.expectEqual(error.PluginLoadFailed, loadFailureCause(error.PluginLoadFailed, false));
 }
 
+const testing = std.testing;
+const TwoModels = cache_budget.TwoModels;
+const MIB = TwoModels.MIB;
+
 /// Admits a load of 8 MiB that is `short` MiB over the cap; `plan` is what the cap's plan answers.
-fn beginTestLoad(t: *cache_budget.TwoModels, short: u64, plan: ?usize) !*LoadedModel {
-    const est = 8 * cache_budget.TwoModels.MIB;
+fn beginTestLoad(t: *TwoModels, short: u64, plan: ?usize) !*LoadedModel {
+    const est = 8 * MIB;
     const reg = t.sch.registry;
     const new = try reg.registerStub("new", "new", 0);
     var victims: [4]*LoadedModel = undefined;
     reg.mutex.lockUncancelable(t.sch.io);
     defer reg.mutex.unlock(t.sch.io);
-    reg.max_resident_mem = system.memoryNow().active + est - short * cache_budget.TwoModels.MIB;
-    try std.testing.expect(reg.tryBeginLoadLocked(new));
+    reg.max_resident_mem = system.memoryNow().active + est - short * MIB;
+    try testing.expect(reg.tryBeginLoadLocked(new));
     reg.reserveLoadLocked(new, est);
-    try std.testing.expectEqual(plan, reg.planEvictionsLocked(new.id, &victims, system.memoryNow().active));
+    try testing.expectEqual(plan, reg.planEvictionsLocked(new.id, &victims, system.memoryNow().active));
     return new;
 }
 
-test "a load takes the room of the oldest prompts before it unloads or refuses, under the cap and in RAM" {
-    const testing = std.testing;
-    const MIB = cache_budget.TwoModels.MIB;
-    const Case = struct { short: u64, fits: bool = true, left: []const u32 };
-    for ([_]Case{
+test "a load takes the room of the oldest prompts before it unloads or refuses: under the cap, in RAM and at its memory check" {
+    for ([_]struct { short: u64, fits: bool = true, left: []const u32 }{
         .{ .short = 0, .left = &.{ 1000, 2000, 3000 } },
         .{ .short = 40, .left = &.{3000} },
         .{ .short = 97, .fits = false, .left = &.{ 1000, 2000, 3000 } },
-    }) |c| for ([_]bool{ true, false }) |cap| {
-        var t: cache_budget.TwoModels = .{};
+    }) |c| for ([_]enum { cap, ram, check }{ .cap, .ram, .check }) |by| {
+        var t: TwoModels = .{};
         try t.init(0);
         defer t.deinit();
         for (t.model) |m| m.refcount.store(@intFromBool(!c.fits), .release); // idle ones stay while prompts are enough
         for ([_]u32{ 1000, 2000, 3000 }, [_]i64{ 30_000, 20_000, 10_000 }) |first, age| try t.save(1, first, 32, age);
-        if (cap) {
-            const new = try beginTestLoad(&t, c.short, if (c.fits) 0 else null);
-            if (c.fits) try testing.expect(makeRoomInCap(&t.sch, new));
-        } else makeRoomBeside(&t.sch, "", MIB, (1 + c.short) * MIB);
+        switch (by) {
+            .cap => {
+                const new = try beginTestLoad(&t, c.short, if (c.fits) 0 else null);
+                if (c.fits) try testing.expect(makeRoomInCap(&t.sch, new));
+            },
+            .ram => makeRoomBeside(&t.sch, "", MIB, (1 + c.short) * MIB),
+            .check => {
+                system.memoryOverrides().device_working_set = 1 << 50;
+                system.memoryOverrides().load_available = loadRequirementBytes(64 * MIB) - c.short * MIB;
+                _ = @import("preflight.zig").availForLoad(&t.sch, 64 * MIB);
+            },
+        }
         try t.expectHeld(1, c.left);
         for (t.model) |m| try testing.expect(m.state == .ready);
     };
 }
 
 test "a load admitted on prompts that give back less than their bills unloads idle models, and is refused without one" {
-    const testing = std.testing;
-    const MIB = cache_budget.TwoModels.MIB;
     // The last case needs what two unloads and the prompts give together: the first model's memory is not MLX's.
     for ([_]struct { short: u64 = 40, idle: bool, outside: bool = false }{ .{ .idle = false }, .{ .idle = true }, .{ .short = 60, .idle = true, .outside = true } }) |c| {
-        var t: cache_budget.TwoModels = .{};
+        var t: TwoModels = .{};
         try t.init(0);
         defer t.deinit();
         const reg = t.sch.registry;

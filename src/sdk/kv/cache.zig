@@ -1798,6 +1798,19 @@ pub const KVCacheSnapshot = struct {
         return total;
     }
 
+    /// What its buffers have in common with a snapshot that froze them as its start (`prefix_len`), or froze the same:
+    /// the first layer's id, which names them for all layers, and their bytes.
+    pub fn start(self: *const KVCacheSnapshot) struct { usize, u64 } {
+        var id: usize = 0;
+        var total: u64 = 0;
+        for (self.entries) |e| if (e.initialized) {
+            const keys, const values = if (e.prefix_len > 0) .{ e.prefix_keys, e.prefix_values } else .{ e.keys, e.values };
+            if (id == 0) id = mlx.arrayId(keys);
+            total += arrayBytes(keys) + arrayBytes(values);
+        };
+        return .{ id, total };
+    }
+
     /// Shortest length this snapshot restores to: a sliding ring must still hold the window
     /// behind it. 0 when no ring has dropped a row.
     pub fn ringFloor(self: *const KVCacheSnapshot) usize {

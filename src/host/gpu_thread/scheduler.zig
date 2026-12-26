@@ -136,8 +136,7 @@ pub const HotCacheDigest = struct {
     fingerprint: u64,
     len: u32,
     kv_bytes: u64,
-    /// Not an entry when set: all bytes this model (0: one no longer ready) still has to write to the SSD, which no other
-    /// model's work can take.
+    /// When set, no entry: all this model (0: one no longer ready) still owes the SSD. No other model's work can take it.
     owed_to: ?u64 = null,
 };
 
@@ -273,7 +272,7 @@ pub const Scheduler = struct {
     /// Per-entry digest snapshot the connection-thread guard reads instead of the cache.
     /// Replaced under `digest_mu` by the inference thread; readers copy under the lock.
     hot_cache_digests: []HotCacheDigest = &.{},
-    /// The residency of all models' caches, published in the same critical section as the digests.
+    /// The residency the digests describe, published in the same critical section.
     digest_residency: u64 = 0,
     digest_mu: std.Io.Mutex = .init,
 

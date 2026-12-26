@@ -347,6 +347,12 @@ pub extern "c" fn mlx_array_ndim(arr: mlx_array) usize;
 pub extern "c" fn mlx_array_shape(arr: mlx_array) [*]const c_int;
 pub extern "c" fn mlx_array_strides(arr: mlx_array) [*]const usize;
 
+/// Names the tensor behind a handle: every handle `mlx_array_set` made of it has the same. No data pointer, which moves
+/// a CUDA buffer to the host. MLX's `array` is one shared pointer, and mlx-c has no call for its `id()`.
+pub fn arrayId(arr: mlx_array) usize {
+    return @as(*const usize, @ptrCast(@alignCast(arr.ctx orelse return 0))).*;
+}
+
 pub fn arrayIsAvailable(arr: mlx_array) bool {
     var avail = false;
     return _mlx_array_is_available(&avail, arr) == 0 and avail;

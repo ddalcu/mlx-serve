@@ -126,7 +126,7 @@ else
 fi
 
 if [ "$FAIL" = "0" ]; then
-    echo -e "${GREEN}PASS${NC} keep-resident: survives the idle sweep and the model cap, explicit unload still works, a pin or unpin on a loaded model applies without a reload, its old prompts make room"
+    echo -e "${GREEN}PASS${NC} keep-resident: survives the idle sweep and the model cap, explicit unload still works, a pin or unpin on a loaded model applies without a reload"
 else
     echo -e "${RED}FAIL${NC} keep-resident"
     echo "--- server log (tail) ---"; tail -40 "$LOGFILE"

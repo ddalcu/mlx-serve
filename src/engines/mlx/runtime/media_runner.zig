@@ -660,8 +660,7 @@ test "a CUDA media job runs under a limit with room for the other loaded models,
 test "a media job takes the room of old prompts before it runs, less what its model holds already, and none in vain" {
     const TwoModels = cache_budget.TwoModels;
     const MIB = TwoModels.MIB;
-    const Case = struct { short: u64, own: u64 = 0, left: []const u32 };
-    for ([_]Case{
+    for ([_]struct { short: u64, own: u64 = 0, left: []const u32 }{
         .{ .short = 0, .left = &.{ 1000, 2000, 3000 } },
         .{ .short = 40, .left = &.{3000} },
         .{ .short = 97, .left = &.{ 1000, 2000, 3000 } },
@@ -675,15 +674,13 @@ test "a media job takes the room of old prompts before it runs, less what its mo
         for ([_]u32{ 1000, 2000, 3000 }, [_]i64{ 30_000, 20_000, 10_000 }) |first, age| try t.save(1, first, 32, age);
         const Job = struct {
             t: *TwoModels,
-            left: []const u32,
-            ok: bool = false,
+            held: usize = 0,
             fn run(ctx: *anyopaque) void {
                 const j: *@This() = @ptrCast(@alignCast(ctx));
-                j.t.expectHeld(1, j.left) catch return;
-                j.ok = true;
+                j.held = j.t.model[1].prefix_cache.?.entries.items.len;
             }
         };
-        var job: Job = .{ .t = &t, .left = c.left };
+        var job: Job = .{ .t = &t };
         const cpu = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(cpu);
         t.sch.resident_live_kv_bytes.store(system.memoryNow().active - t.model[1].prefix_cache.?.residentBytes(), .monotonic); // what earlier tests left
@@ -693,7 +690,8 @@ test "a media job takes the room of old prompts before it runs, less what its mo
         var req: GenRequest = .{ .ctx = &job, .run = Job.run, .model = media, .peak_bytes = 200 * MIB };
         var reqs = [_]*GenRequest{&req};
         runGenRequests(&t.sch, &reqs);
-        try testing.expect(job.ok);
+        try testing.expectEqual(c.left.len, job.held);
+        try t.expectHeld(1, c.left);
     }
 }
 
