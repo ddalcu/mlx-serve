@@ -2208,8 +2208,8 @@ const gqn = @import("gather_qmm_nax.zig");
 const hc_prefill = @import("../hc/hc_prefill.zig");
 const nax_header = gqn.NAX_HEADER;
 const nax_mapped_header = nax_header ++ ksrc("kernels/moe/gather_qmm_nax_mapped_header.metal");
-const nax_mm_in = [_][*:0]const u8{ "x", "w", "scales", "biases", "tiles", "tile_count", "params" };
-const nax_map_in = [_][*:0]const u8{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "row_wt" };
+const nax_mm_in = [_][*:0]const u8{ "x", "w", "scales", "biases", "tiles", "tile_count", "params", "raw_scales", "scale_meta" };
+const nax_map_in = [_][*:0]const u8{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "row_wt", "raw_scales", "scale_meta" };
 
 /// `Ws` at the largest plan: seg 128 x 128, one 64 x (128 + 8) bf16 tile and its 8 KiB pad.
 const nax_tg: u32 = 64 * 136 * 2 + 8192;
@@ -2378,7 +2378,7 @@ const GqmmNax = struct {
     table: []f64 = &.{},
     dv: []f64 = &.{},
     dm: []f64 = &.{},
-    args: [15]mlx.mlx_array = undefined,
+    args: [17]mlx.mlx_array = undefined,
     n_args: usize = 0,
 
     fn init(a: std.mem.Allocator, kind: NaxKind, f: Fmt, b: u32, g: usize, ne: usize) GqmmNax {
@@ -2504,9 +2504,11 @@ const GqmmNax = struct {
         };
         const width: f64 = @floatFromInt(if (self.kind == .paired) 2 * shape.n else shape.n);
         const params = try rig.input(.int32, &.{3}, &.{ width, @floatFromInt(shape.k), 0 });
+        const raw_u8 = try rig.input(.uint8, &.{16}, &zeros);
+        const meta_u32 = try rig.input(.uint32, &.{16}, &zeros);
         if (self.kind == .mm) {
-            self.args[0..7].* = .{ x, b[0][0], b[0][1], b[0][2], t, count_, params };
-            self.n_args = 7;
+            self.args[0..9].* = .{ x, b[0][0], b[0][1], b[0][2], t, count_, params, raw_u8, meta_u32 };
+            self.n_args = 9;
             return;
         }
         const sig = if (self.kind == .paired) try rig.input(.bfloat16, &.{65536}, self.table) else b[0][2];
@@ -2517,8 +2519,8 @@ const GqmmNax = struct {
         };
         // The per-row weights: unweighted, 16 f32 zeros, as the wrapper's.
         const wt = if (self.weighted) try rig.input(.float32, &.{rows}, self.row_wt) else try rig.input(.float32, &.{16}, &zeros);
-        self.args = .{ x, b[0][0], b[0][1], b[0][2], b[1][0], b[1][1], b[1][2], t, count_, params, sig, try rig.input(.uint32, &.{rows}, self.rmap), sc[0], sc[1], wt };
-        self.n_args = 15;
+        self.args = .{ x, b[0][0], b[0][1], b[0][2], b[1][0], b[1][1], b[1][2], t, count_, params, sig, try rig.input(.uint32, &.{rows}, self.rmap), sc[0], sc[1], wt, raw_u8, meta_u32 };
+        self.n_args = 17;
     }
 
     pub fn run(self: *GqmmNax) !void {

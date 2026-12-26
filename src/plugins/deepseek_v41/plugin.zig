@@ -47,6 +47,7 @@ pub const table = abi.ModelTable{
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare, .placeholder_rows = &media.placeholderRows },
     .spec = &.{ .trunk_weight = &trunkWeight },
     .weights = &.{ .resident_bytes = &residentBytes },
+    .shed_bytes = &shedBytes,
 };
 
 const Verdict = abi.Verdict;
@@ -1092,6 +1093,12 @@ fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.St
     return .ok;
 }
 
+/// Bytes freed at load by lossless E8M0 scale packing (`ModelTable.shed_bytes`).
+fn shedBytes(mp: *anyopaque) callconv(.c) u64 {
+    const m: *const Model = @ptrCast(@alignCast(mp));
+    return m.mdl.packedScaleSavedBytes();
+}
+
 /// The tiny pack the conformance suite runs: the oracle's pipe layout without Engram or DSpark.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     return .{ .files = try fixture.v41Files(a, 7) };
@@ -1220,6 +1227,15 @@ test "deepseek_v41 probe: paired final site n_layers is remote when pair ends at
     const all_remote: dsv41.Pair = .{ .lo = 0, .hi = 8, .worker = false };
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 0));
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 8));
+}
+
+test "deepseek_v41 shedBytes: reports packed scale savings through ModelTable.shed_bytes" {
+    var mdl: dsv41.Dsv41Model = undefined;
+    mdl.packed_scale_saved_bytes = 12 << 30;
+    var m: Model = undefined;
+    m.mdl = &mdl;
+    // Bar: ModelTable.shed_bytes reports the loaded module's packed scale savings directly.
+    try std.testing.expectEqual(@as(u64, 12 << 30), table.shedOf().?(&m));
 }
 
 test {
