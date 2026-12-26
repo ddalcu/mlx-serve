@@ -21,6 +21,8 @@
 
 - **Requests that arrive together with the same prompt read it once** for models that own their cache (DeepSeek-V4.1, outside plugins): the prompt is saved when it has been read, not when its answer ends.
 
+- **Outside plugins draft on several Macs** (`--dist tensor`): a plugin that brings its own drafter runs it on every Mac, for one request or several at once, instead of decoding one token a step. A Mac with another version of the plugin is refused at the load.
+
 - **A multi-Mac server whose model failed to load now exits on SIGTERM** instead of hanging until killed.
 
 - **`--ctx-size` above 262144 now applies to a DeepSeek-V4.1 pack running with `stream_experts`**, and a streamed model advertises the context it actually serves instead of the one it was asked for (#2037).
