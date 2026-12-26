@@ -23,7 +23,8 @@ const wire = @import("../../../sdk/util/wire.zig");
 const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const abi = @import("../../../abi/plugin.zig");
-const max_strength = @import("../../../sdk/request/ablation.zig").max_strength;
+const ablation_req = @import("../../../sdk/request/ablation.zig");
+const max_strength = ablation_req.max_strength;
 const cache_ops = @import("../kv/cache_ops.zig");
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
@@ -584,8 +585,8 @@ pub const OP_DSV41_TP_LOAD = wire.op("dsv41_tp_load");
 pub const OP_DSV41_TP_DRAFT = wire.op("dsv41_tp_draft");
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
 pub const OP_DSV41_TP_PIPE = wire.op("dsv41_tp_pipe");
-/// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`): has (0 = none), its strength's bits and key,
-/// then its direction `[1, hidden]`.
+/// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`): rows (-1 = none), sites, its strength's bits
+/// and key, then its write and read tables `[max(rows, 1), hidden]`.
 pub const OP_DSV41_TP_ARM = wire.op("dsv41_tp_arm");
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids), then
 /// a prompt step's media rows (`mediaFlags`).
@@ -1956,7 +1957,7 @@ fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
     if (!self.ready) try self.awaitReady();
     for (1..self.link.size) |k| {
         try sendMsg(&self.link, tpArmHeader(gen, w), @intCast(k));
-        if (w) |x| try sendNow(&self.link, x.r, @intCast(k));
+        if (w) |x| for ([_]mlx.mlx_array{ x.r, x.q }) |t| try sendNow(&self.link, t, @intCast(k));
     }
 }
 
@@ -1964,21 +1965,22 @@ fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
 fn tpArmHeader(gen: u64, w: ?*const dsv41_mod.AblationWire) Msg {
     const lo: i32 = @intCast(gen & 0x7fffffff);
     const hi: i32 = @intCast(gen >> 31);
-    const x = w orelse return .{ OP_DSV41_TP_ARM, lo, hi, 0, 0, 0, 0, 0 };
+    const x = w orelse return .{ OP_DSV41_TP_ARM, lo, hi, -1, 0, 0, 0, 0 };
     const key_lo: u32 = @truncate(x.key);
     const key_hi: u32 = @truncate(x.key >> 32);
-    return .{ OP_DSV41_TP_ARM, lo, hi, 1, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi), 0 };
+    return .{ OP_DSV41_TP_ARM, lo, hi, @intCast(x.rows), x.sites, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi) };
 }
 
-/// A received `tpArmHeader`'s strength and key (its direction follows; null: none). Rank 0 sends no other flag and no
-/// strength outside [0, `max_strength`], so either is refused before the direction is received.
+/// A received `tpArmHeader`'s scalars (its tables follow; null: none). What rank 0 cannot send is refused before a table
+/// is received.
 fn tpArmScalars(m: Msg) !?dsv41_mod.AblationWire {
-    if (m[3] == 0) return null;
-    const strength: f32 = @bitCast(m[4]);
-    if (m[3] != 1 or !(strength >= 0 and strength <= max_strength)) return error.DistBadMessage;
-    const key_lo: u32 = @bitCast(m[5]);
-    const key_hi: u32 = @bitCast(m[6]);
-    return .{ .r = .{ .ctx = null }, .strength = strength, .key = @as(u64, key_hi) << 32 | key_lo };
+    if (m[3] == -1) return null;
+    const sites = abi.ablation_site_embed | abi.ablation_site_attn | abi.ablation_site_ffn | abi.ablation_site_engram;
+    const strength: f32 = @bitCast(m[5]);
+    if (m[3] < 0 or m[3] > ablation_req.max_rows or m[4] < 0 or m[4] > sites or !(strength >= 0 and strength <= max_strength)) return error.DistBadMessage;
+    const key_lo: u32 = @bitCast(m[6]);
+    const key_hi: u32 = @bitCast(m[7]);
+    return .{ .rows = @intCast(m[3]), .sites = @intCast(m[4]), .strength = strength, .key = @as(u64, key_hi) << 32 | key_lo, .r = .{ .ctx = null }, .q = .{ .ctx = null } };
 }
 
 /// A control message with no payload to every worker. Best effort, like the pair's: a worker it misses has left,
@@ -2052,17 +2054,16 @@ test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its nex
     try std.testing.expect(!exitWaitsForRecv(3, .pipeline));
 }
 
-test "tensor arm header: what rank 0 sends reads back; a flag or a strength it cannot send is refused" {
-    const w: dsv41_mod.AblationWire = .{ .r = .{ .ctx = null }, .strength = max_strength, .key = (1 << 40) + 3 };
+test "tensor arm header: what rank 0 sends reads back; rows, sites or a strength it cannot send are refused" {
+    const w: dsv41_mod.AblationWire = .{ .rows = 79, .sites = abi.ablation_site_ffn, .r = .{ .ctx = null }, .q = .{ .ctx = null }, .strength = max_strength, .key = (1 << 40) + 3 };
     const m = tpArmHeader((1 << 33) + 5, &w);
     try std.testing.expectEqual(@as(u64, (1 << 33) + 5), joined(m[1], m[2]));
     const got = (try tpArmScalars(m)) orelse return error.TestExpectedArm;
-    try std.testing.expectEqual(w.key, got.key);
-    try std.testing.expectEqual(w.strength, got.strength);
+    try std.testing.expectEqual(w, got);
     try std.testing.expect(try tpArmScalars(tpArmHeader(7, null)) == null);
     const nan: i32 = @bitCast(std.math.nan(f32));
     const over: i32 = @bitCast(max_strength + 0.5);
-    for ([_][2]i32{ .{ 3, 2 }, .{ 3, -1 }, .{ 4, nan }, .{ 4, over } }) |bad| {
+    for ([_][2]i32{ .{ 3, -2 }, .{ 3, ablation_req.max_rows + 1 }, .{ 4, -1 }, .{ 4, 16 }, .{ 5, nan }, .{ 5, over } }) |bad| {
         var b = m;
         b[@intCast(bad[0])] = bad[1];
         try std.testing.expectError(error.DistBadMessage, tpArmScalars(b));
@@ -2281,8 +2282,11 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                     try dsv41_mod.tpWorkerArm(m, gen, null);
                     continue;
                 };
-                arm.r = try queuedRecv(link, &[_]c_int{ 1, @intCast(m.cfg.hidden_size) }, .float32, 0);
+                const shape = [_]c_int{ @intCast(@max(arm.rows, 1)), @intCast(m.cfg.hidden_size) };
+                arm.r = try queuedRecv(link, &shape, .float32, 0);
                 defer _ = mlx.mlx_array_free(arm.r);
+                arm.q = try queuedRecv(link, &shape, .float32, 0);
+                defer _ = mlx.mlx_array_free(arm.q);
                 try dsv41_mod.tpWorkerArm(m, gen, &arm);
             },
             OP_DSV41_TP_SNAP => {

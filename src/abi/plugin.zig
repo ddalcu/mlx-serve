@@ -195,7 +195,10 @@ pub const Caps = packed struct(u64) {
     /// Every drafter this load can use runs on every rank of a tensor group: a rank loads its own part of it and takes
     /// rank zero's draft steps in order. The host binds no sidecar drafter there.
     tensor_drafts: bool = false,
-    _: u19 = 0,
+    /// With `ablation`: the plugin reads `Ablation.rows`, `reads` and `sites`. Without it the host refuses a profile that
+    /// has layers or names its writes.
+    ablation_layers: bool = false,
+    _: u18 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -923,10 +926,12 @@ pub const Forward = extern struct {
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
 /// unit direction from everything it writes to the residual stream (the embedding and each sublayer's output), so
-/// `y <- y - s (y . r) r`. The arrays are the host's, valid for the call.
+/// `y <- y - s (y . r) r`; a layered table gives each layer its own write `r` and read `q`. The arrays are the host's,
+/// valid for the call.
 pub const Ablation = extern struct {
     size: u32 = @sizeOf(Ablation),
-    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry.
+    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry, or `[slots, R, hidden]` as given with
+    /// `rows`.
     directions: Array = .{},
     /// One per slot, in [0, 30]; 0 = that slot is not ablated.
     strengths: Span(f32) = .{},
@@ -935,7 +940,20 @@ pub const Ablation = extern struct {
     /// One per slot: 1 when it shares the unablated requests' cache. It continues plain rows, never an isolated slot's,
     /// and its own rows count as plain. Empty or 0 = isolated.
     shared: Span(u8) = .{},
+    /// Layered tables: one per slot, the rows of `directions` (`[slots, R, hidden]`) it uses, row 0 the embedding and
+    /// row `l + 1` layer `l`'s writes (a layer past them is not ablated); 0 = its row 0 for every write. A layered
+    /// row is used as given (its norm scales that layer); empty = the `[slots, hidden]` table of unit rows.
+    rows: Span(u32) = .{},
+    /// With `rows`: the unit read directions, the shape of `directions`, so a write loses `s (y . q) r`.
+    reads: Array = .{},
+    /// One per slot: the writes it ablates (`ablation_site_*` bits); empty or 0 = every write.
+    sites: Span(u8) = .{},
 };
+
+pub const ablation_site_embed: u8 = 1;
+pub const ablation_site_attn: u8 = 2;
+pub const ablation_site_ffn: u8 = 4;
+pub const ablation_site_engram: u8 = 8;
 
 /// The engine's calls a forward makes at a layer's projections: each returns true with new references in its outputs
 /// when it computed them from input `x` (`[1, rows, hidden]`), false to leave them to the model.
@@ -1706,9 +1724,15 @@ test "abi plugin: an older plugin's caps word ends at experts_stream_prefetch, a
 }
 
 test "abi plugin: an older plugin's caps word ends at tensor_follows_verify, and reads tensor_drafts unset" {
-    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "ablation_layers"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_drafts")) - 1);
     try testing.expect(older.tensor_follows_verify and !older.tensor_drafts);
+}
+
+test "abi plugin: an older plugin's caps word ends at tensor_drafts, and reads ablation_layers unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "ablation_layers") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "ablation_layers")) - 1);
+    try testing.expect(older.tensor_drafts and !older.ablation_layers);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
