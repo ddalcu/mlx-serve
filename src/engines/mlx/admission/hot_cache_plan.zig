@@ -741,8 +741,9 @@ test "explicit --prefix-cache-mem on ungated arch clamps against static ceiling,
     try t.expect(prefixCacheMemForLoad(&cfg, 2 * GB, .{ .quiet = true }, &idle) < GB);
 
     // A model's `prefix_cache_mem` is explicit without the flag, and outranks its number.
-    cfg.prefix_cache_mem_override = 3 * GB;
-    try t.expectEqual(3 * GB, prefixCacheMemForLoad(&cfg, 2 * GB, .{ .quiet = true }, &idle));
+    // Above what an implicit ask gets here, and below the headroom on every machine.
+    cfg.prefix_cache_mem_override = 3 * GB / 2;
+    try t.expectEqual(3 * GB / 2, prefixCacheMemForLoad(&cfg, 2 * GB, .{ .quiet = true }, &idle));
     cfg.prefix_cache_mem_override = null;
 
     // Explicit --prefix-cache-mem 2GB survives low live idle RAM under a 25 GB static ceiling.
