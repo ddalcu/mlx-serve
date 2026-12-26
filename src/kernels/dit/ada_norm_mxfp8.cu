@@ -1,7 +1,9 @@
 // w * norm(x) + b of f32 or bf16 rows [L, K], straight to MXFP8: RMSNorm (eps RMS_ millionths) with RMS_, else LayerNorm (1e-6). One row per block; a thread owns whole 32-column scales.
+// With MODS_ row r takes row mod[r] of w and b [MODS, K].
 constexpr int B = K_ / 32, G = (B + 127) / 128;
 const int t = threadIdx.x;
 const auto* row = x + (size_t)blockIdx.x * K_;
+const size_t m = MODS_ ? (size_t)mod[blockIdx.x] * K_ : 0;
 __shared__ float part[4];
 auto total = [&](float a) {
 #pragma unroll
@@ -36,7 +38,7 @@ for (int g = 0; g < G; ++g) {
   const int s = g * 128 + t;
   if (s >= B) break;
 #pragma unroll
-  for (int i = 0; i < 32; ++i) v[g][i] = w[s * 32 + i] * (v[g][i] * inv) + b[s * 32 + i];
+  for (int i = 0; i < 32; ++i) v[g][i] = w[m + s * 32 + i] * (v[g][i] * inv) + b[m + s * 32 + i];
   unsigned u[8];
   qs[(size_t)blockIdx.x * B + s] = fp8g::quantize32(v[g], u);
   auto* o = reinterpret_cast<uint4*>(q + (size_t)blockIdx.x * K_ + s * 32);

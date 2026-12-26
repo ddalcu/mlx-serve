@@ -829,6 +829,7 @@ pub const Generator = struct {
     const dflashTreeNodes = @import("../spec/dflash_tree.zig").dflashTreeNodes;
     pub const dflashTreeRound = @import("../spec/dflash_tree.zig").dflashTreeRound;
     pub const yieldSpecToCompany = @import("../spec/gates.zig").yieldSpecToCompany;
+    pub const rearmDsparkAfterCompany = @import("../spec/gates.zig").rearmDsparkAfterCompany;
     pub const checkDflashRuntimeGate = @import("../spec/gates.zig").checkDflashRuntimeGate;
     pub const checkDrafterRuntimeGate = @import("../spec/gates.zig").checkDrafterRuntimeGate;
     pub const MtpHistStash = @import("../spec/mtp/chain.zig").MtpHistStash;

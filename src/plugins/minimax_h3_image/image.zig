@@ -45,6 +45,8 @@ pub const Request = struct {
     refs: []const Ref = &.{},
     lora_paths: []const []const u8 = &.{},
     lora_scales: []const f32 = &.{},
+    /// The DiT's block linears as MXFP8 copies (`config.fp8`).
+    fp8: bool = false,
     /// Where every stage stays loaded for the next request; null frees each one after its use.
     resident: ?*h3.Resident = null,
     /// What `resident` reports as held once the DiT is in.
@@ -158,7 +160,7 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
     defer _ = mlx.mlx_array_free(x);
     {
         defer if (!keep) held.dropDit();
-        const model = try imageDit(held, paths, g, &pdd, sigmas[0 .. steps + 1], req.lora_paths, lora_scales[0..req.lora_paths.len], dt, s);
+        const model = try imageDit(held, paths, g, &pdd, sigmas[0 .. steps + 1], req.lora_paths, lora_scales[0..req.lora_paths.len], req.fp8, dt, s);
         held.bytes = req.resident_bytes;
         const refined = try model.refineText(enc.hidden, s);
         defer _ = mlx.mlx_array_free(refined);
@@ -211,8 +213,11 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
     defer _ = mlx.mlx_array_free(z);
     const vae_path = try paths.file(a, "image_vae.safetensors");
     defer a.free(vae_path);
-    // The released VAE is f32 and its decoder normalizes in f32: it is small, so it runs as shipped.
-    const decoder = try held.videoDecoder(vae_path, g.h3.vae, .float32, s);
+    // The released VAE is f32 and its decoder normalizes in f32: it is small, so it runs as shipped. On CUDA its blocks
+    // multiply in bf16, an error below the picture's 8-bit rounding.
+    var vae_cfg = g.h3.vae;
+    vae_cfg.bf16_blocks = mlx.cudaAvailable();
+    const decoder = try held.videoDecoder(vae_path, vae_cfg, .float32, s);
     const rgb = try vae.decodeImage(decoder, z, a, s);
     errdefer _ = mlx.mlx_array_free(rgb);
     try mlx.check(mlx.mlx_array_eval(rgb));
@@ -223,7 +228,7 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
 
 /// `held`'s DiT, loaded when it has none or its adapters differ. An adapter folds into the modulation tables and the
 /// weights behind them are gone, so other adapters need the file again.
-fn imageDit(held: *h3.Resident, paths: Paths, g: *const config.Geometry, pdd: *const h3.Pdd, sigmas: []const f64, lora_paths: []const []const u8, lora_scales: []const f32, dt: mlx.mlx_dtype, s: S) !*h3.Model {
+fn imageDit(held: *h3.Resident, paths: Paths, g: *const config.Geometry, pdd: *const h3.Pdd, sigmas: []const f64, lora_paths: []const []const u8, lora_scales: []const f32, fp8: bool, dt: mlx.mlx_dtype, s: S) !*h3.Model {
     if (held.lora_bound and held.stack.matches(lora_paths, lora_scales)) {
         log.info("[minimax-h3-image] dit: resident hit\n", .{});
         return &held.dit.?;
@@ -236,6 +241,7 @@ fn imageDit(held: *h3.Resident, paths: Paths, g: *const config.Geometry, pdd: *c
     held.dit = try h3.loadDit(a, path, g.h3.dit, dt, s);
     const model = &held.dit.?;
     if (model.hasAudio()) return error.NotAnImageDit;
+    if (fp8) try model.toMxfp8(s);
     try h3.checkPddHeads(@intCast(mlx.getShape(model.video_out_w)[0]), 0, model.cfg, pdd);
     // Bound before the tables are built, so an AdaLN delta folds into them.
     try h3.bindLoras(a, &held.stack, model, lora_paths, lora_scales, false);

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Old prompts of every loaded model make room before anything else has to**: when a second model, an image or video job or a long prompt goes short of memory, the prompts used longest ago leave the prefix caches first, only as many as needed. Before, an idle model was unloaded, or the request refused, while another model's cache held the memory.
+- **The app offers the symmetric 8-bit KV cache**, in Settings ▸ KV cache quantization and in a model's own settings (`--kv-quant sym8gs16`): it stays closer to the uncompressed cache than 8-bit does, for about 6% more cache memory (#2082).
 
 - **Hands-free voice chat waits as long as you ask before sending your turn**: Settings ▸ Voice & Transcribe ▸ Voice chat silence, 0.5 to 5 s (default 1.1) (#2086).
 
@@ -26,6 +27,8 @@
 
 - **A full prefix cache keeps answers again** for models that own their cache (DeepSeek-V4.1, outside plugins): a finished answer and a prompt now make room by age.
 
+- **Ablation profiles can hold a row per layer**: a version 2 profile gives each layer its own write and read direction, and `sites` picks which writes to ablate (DeepSeek-V4.1, on one Mac and a tensor split).
+
 - **A model can run an ablation from its settings**: `model-settings.json` takes `"ablation": {"profile", "strength", "prefix_cache"}` for requests that name none, and a strength now goes up to 30.
 
 - **NemoChonk reads long prompts faster**: on Metal, sparse attention picks its positions with a radix select instead of sorting them all (about 6% more prompt tok/s at 53k tokens on an M4 Max).
@@ -39,6 +42,8 @@
 - **A request under a cache variant starts cold on a model that keeps its own conversation state** (DeepSeek-V4.1 streamed or split): `+glp`, adapter and `X-Cache-Group` requests no longer resume another request's rows.
 
 - **DeepSeek-V4.1 prompts match DeepSeek's encoder for multi-part messages**: text parts are joined by a blank line, and chat completions gives each system message its own turn instead of merging them (#2020).
+
+- **Several chats that stopped drafting because more ran at once than draft together draft again once the others are done** (Inkling 2 with a drafter, outside plugins with a drafter of their own) instead of decoding without drafts until only one is left.
 
 - **A downloaded Qwen4 tiktoken pack shows as downloaded** in Recommended and Discover instead of keeping its Download button (#2018).
 

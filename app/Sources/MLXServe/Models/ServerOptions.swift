@@ -454,6 +454,7 @@ struct ServerOptions: Codable, Equatable {
         case off
         case int4 = "4"
         case int8 = "8"
+        case sym8 = "sym8gs16"
         var id: String { rawValue }
         /// CLI flag value (`--kv-quant <x>`); same string the server parses.
         var cliValue: String { rawValue }
@@ -462,6 +463,7 @@ struct ServerOptions: Codable, Equatable {
             case .off:    return "Off (dense bf16)"
             case .int4:   return "4-bit (≈4× smaller KV)"
             case .int8:   return "8-bit (≈2× smaller KV)"
+            case .sym8:   return "8-bit symmetric (≈2× smaller KV)"
             }
         }
     }

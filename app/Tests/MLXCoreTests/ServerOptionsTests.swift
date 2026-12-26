@@ -6,6 +6,13 @@ import XCTest
 /// A wrong arg here would silently launch the server with the wrong config,
 /// so we lock down the contract.
 final class ServerOptionsTests: XCTestCase {
+    func testSymmetricKvQuantReachesTheServerFlag() {
+        var o = ServerOptions()
+        o.kvQuant = .sym8
+        let args = o.toCLIArgs()
+        XCTAssertEqual(args.firstIndex(of: "--kv-quant").map { args[$0 + 1] }, "sym8gs16")
+    }
+
     func testDefaultsProduceCanonicalArgs() {
         let opts = ServerOptions()
         let args = opts.toCLIArgs()

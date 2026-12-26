@@ -215,11 +215,11 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const rows = config.requestRows(canvas.w, canvas.h, ref_dims[0..n_refs]);
     const activations = h3_bill.activationBytes(rows, 0);
     const mem = h3_plugin.memNow(req);
-    const dit = h3_bill.ditResidentBytes(h3_bill.ditFileBytes(dir, &e.machine), true);
     const loras = loraBytes(e);
-    const plan = e.resident.plan(.{
+    var fp8 = config.fp8(dir, &e.machine);
+    var ask: h3_bill.PlanIn = .{
         // Kept or not, the DiT frees its modulation weights: the pack has one schedule. The adapters load beside it.
-        .sizes = .{ .te = dir.fileBytes("text_encoder.safetensors"), .dit_file = dit, .video_vae = dir.fileBytes("image_vae.safetensors"), .audio_vae = 0, .turbo_lora = loras },
+        .sizes = .{ .te = dir.fileBytes("text_encoder.safetensors"), .dit_file = config.ditResident(dir, &e.machine, fp8), .video_vae = dir.fileBytes("image_vae.safetensors"), .audio_vae = 0, .turbo_lora = loras },
         .precompute = false,
         .turbo = true,
         // On Metal the steps dwarf the loads: a kept set would cost its memory and save next to nothing.
@@ -229,12 +229,22 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .total_ram = mem.total,
         .gpu_limit = mem.gpu_limit,
         .gpu_active = mem.gpu_active,
-        .weights_page = mlx.weightsPage(),
+        // The FP8 copies are made on the GPU and stay there; only the packed file's weights can page.
+        .weights_page = mlx.weightsPage() and !fp8,
         .activations = activations,
         .encode_held = 0,
         .init = false,
         .billed_lift = 0,
-    });
+    };
+    // A request too large beside the copies runs on the packed DiT before another model's idle set goes for it. That
+    // DiT is not kept: the next request may fit the copies.
+    if (fp8 and h3_bill.plan(ask).refused != null) {
+        fp8 = false;
+        ask.may_keep = false;
+        ask.sizes.dit_file = config.ditResident(dir, &e.machine, false);
+        ask.weights_page = mlx.weightsPage();
+    }
+    const plan = e.resident.plan(ask);
     if (plan.refused) |bill| {
         const gb = 1024.0 * 1024.0 * 1024.0;
         return req.refuseFmt(.too_large, "the canvas does not fit in memory: use a smaller size or fewer references", "a {d}x{d} canvas with {d} reference(s) needs ~{d:.1} GB ({d:.1} GB DiT{s} + {d:.1} GB for {d} sequence rows) but {d:.1} GB is available: use a smaller size, a lower 'min_generation_area' or fewer references", .{
@@ -271,6 +281,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .refs = refs[0..n_refs],
         .lora_paths = paths_c[0..e.lora_n],
         .lora_scales = e.lora_scales[0..e.lora_n],
+        .fp8 = fp8,
         .resident = if (plan.resident != null) &e.resident else null,
         .resident_bytes = if (plan.resident) |set| set + loras else 0,
     }, job.progressOf(progress), s) catch |err| return switch (err) {
@@ -427,6 +438,49 @@ test "minimax_h3_image plugin: a canvas past live memory is refused as too_large
     const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
     try testing.expect(v.code == .too_large);
     try testing.expect(std.mem.indexOf(u8, buf[0..len], "needs ~") != null);
+}
+
+test "minimax_h3_image plugin: a request too large beside the MXFP8 copies runs on the packed DiT" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    const want = try a.dupe(u8, try okPng(&pack, pack.fx.body));
+    // The bill reads a 4-bit DiT, whose copies are twice its bytes; the tiny pack is what loads.
+    var dit = sdk.tensors.Tensors.init(a, 1);
+    try dit.words("blocks.0.attn.qkv_proj.weight", .{}, &.{ 4096, 512 });
+    inline for (.{ "scales", "biases" }) |n| try dit.fill("blocks.0.attn.qkv_proj." ++ n, .{}, &.{ 4096, 64 }, .BF16, 1);
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{
+        .{ .name = "transformer.safetensors", .bytes = try dit.bytes() },
+        .{ .name = "text_encoder.safetensors", .bytes = "te" },
+        .{ .name = "image_vae.safetensors", .bytes = "vae" },
+    } };
+    const dir = mem.packDir();
+    e.machine = .{ .mxfp8 = true, .gpu_working_set = 1 << 30 };
+    const packed_dit = config.ditResident(&dir, &e.machine, false);
+    try testing.expect(config.fp8(&dir, &e.machine) and config.ditResident(&dir, &e.machine, true) > packed_dit);
+    var m: abi.Machine = .{ .ram_total = 64 << 30, .ram_available = packed_dit + h3_bill.activationBytes(config.requestRows(64, 64, &.{}), 0) };
+    const req: abi.Request = .{ .body = .of(pack.fx.body), .machine = &m, .dir = &dir };
+    const Quiet = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    var video = h3.Resident.init(testing.allocator);
+    h3.registerResident(&video);
+    defer h3.unregisterResident(&video);
+    video.bytes = 30 << 30;
+    try testing.expect(table.step(e, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary }).isOk());
+    try testing.expectEqualStrings(want, e.png);
+    try testing.expectEqual(30 << 30, video.bytes);
+    // With too little memory for the packed DiT the idle set goes, and the room it leaves keeps no packed DiT.
+    m.ram_available = packed_dit - 1;
+    try testing.expect(table.step(e, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary }).isOk());
+    try testing.expectEqual(0, video.bytes);
+    try testing.expect(!e.resident.held());
 }
 
 test "minimax_h3_image: live preview emits one JPEG per denoise step when opted in" {
