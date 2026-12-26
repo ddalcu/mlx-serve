@@ -12,7 +12,6 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const testing = std.testing;
 const Generator = @import("../generate/generator.zig").Generator;
 const SamplingParams = @import("params.zig").SamplingParams;
-const penalty_delta = @import("penalty_delta.zig");
 const SchemaConstraint = @import("../grammar/constraint.zig").SchemaConstraint;
 const evalLazyToken = @import("params.zig").evalLazyToken;
 const filteredProbsBlock = @import("spec_sampling.zig").filteredProbsBlock;
@@ -375,17 +374,34 @@ pub const PenaltyCounts = struct {
         self.counted = ids.len;
         if (ids.len > 0) self.last_id = ids[ids.len - 1];
         if (fresh.len == 0) return;
-        var backing: [penalty_delta.inline_bytes]u8 align(penalty_delta.alignment) = undefined;
+        // A decode step counts an id or a few: the three columns fit on the stack and map no page.
+        var backing: [32 * 3 * @sizeOf(f32)]u8 align(@alignOf(f32)) = undefined;
         var scratch: std.heap.BufferFirstAllocator = .init(&backing, a);
         const tmp = scratch.allocator();
-        var updates = try penalty_delta.collect(tmp, fresh, self.counts, self.subtract, sampling.presence_penalty, sampling.frequency_penalty);
-        defer updates.deinit(tmp);
-        if (updates.len == 0) return;
-        const kshape = [_]c_int{ 1, @intCast(updates.len) };
-        const idx_arr = mlx.mlx_array_new_data(updates.items(.id).ptr, &kshape, 2, .int32);
+        const idx = try tmp.alloc(i32, fresh.len);
+        defer tmp.free(idx);
+        const cv = try tmp.alloc(f32, fresh.len);
+        defer tmp.free(cv);
+        const sv = try tmp.alloc(f32, fresh.len);
+        defer tmp.free(sv);
+        var k: usize = 0;
+        for (fresh) |id| if (id < vocab_size) {
+            self.counts[id] += 1;
+            self.subtract[id] = sampling.presence_penalty + sampling.frequency_penalty * self.counts[id];
+            idx[k] = @intCast(id);
+            k += 1;
+        };
+        if (k == 0) return;
+        // Values are read after the loop, so an id repeated in `fresh` scatters its final count every time.
+        for (idx[0..k], cv[0..k], sv[0..k]) |i, *c, *v| {
+            c.* = self.counts[@intCast(i)];
+            v.* = self.subtract[@intCast(i)];
+        }
+        const kshape = [_]c_int{ 1, @intCast(k) };
+        const idx_arr = mlx.mlx_array_new_data(idx.ptr, &kshape, 2, .int32);
         defer _ = mlx.mlx_array_free(idx_arr);
-        inline for (.{ .{ &self.dev_counts, .count }, .{ &self.dev_subtract, .subtract } }) |pair| {
-            const vals = mlx.mlx_array_new_data(updates.items(pair[1]).ptr, &kshape, 2, .float32);
+        inline for (.{ .{ &self.dev_counts, cv }, .{ &self.dev_subtract, sv } }) |pair| {
+            const vals = mlx.mlx_array_new_data(pair[1].ptr, &kshape, 2, .float32);
             defer _ = mlx.mlx_array_free(vals);
             var next = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(next);
