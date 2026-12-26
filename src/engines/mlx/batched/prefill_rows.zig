@@ -13,6 +13,8 @@ const plugin_driver = @import("../plugin/driver.zig");
 const plugin_config = @import("../plugin/config.zig");
 const abi = @import("../../../abi/plugin.zig");
 const checkpoint = @import("../ssm/checkpoint.zig");
+const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
+const oqhMatrixBytes = @import("../../../plugins/qwen4_exp/bill.zig").oqhMatrixBytes;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
 const MAX_BATCH_ROWS = @import("layered.zig").MAX_BATCH_ROWS;
@@ -183,7 +185,7 @@ pub const Group = struct {
     }
 
     /// A prefill whose chunk loop is one chunk (`chunk`, may be empty) and its tail: the remaining slots prefill now,
-    /// then `ctx.prefilled` holds this row's forwards (unless it ended up alone).
+    /// then `ctx.prefilled` holds this row's forwards (unless the rows forward one by one, `flush`).
     pub fn arrive(g: *Group, xfm: *Transformer, allocator: std.mem.Allocator, ctx: *ForwardCtx, chunk: []const i32, tail: []const i32, cp_pos: ?usize) !void {
         if (g.done or g.n == MAX_BATCH_ROWS) return;
         g.xfm = xfm;
@@ -196,9 +198,22 @@ pub const Group = struct {
         if (row.n_spans > 0) ctx.prefilled = row;
     }
 
+    /// Whether the joint pass would write out oQh experts that no row's own bill holds.
+    fn unbilled(config: *const ModelConfig, rows: []const Row) bool {
+        var chunk: usize = 0;
+        var tail: usize = 0;
+        var widest: usize = 0;
+        for (rows) |r| {
+            chunk += r.chunk.len;
+            tail += r.tail.len;
+            widest = @max(widest, r.chunk.len, r.tail.len);
+        }
+        return oqhMatrixBytes(config, @max(chunk, tail)) != oqhMatrixBytes(config, widest);
+    }
+
     fn flush(g: *Group) void {
         g.done = true;
-        if (g.n < 2) return;
+        if (g.n < 2 or unbilled(&g.xfm.config, g.rows[0..g.n])) return;
         g.joint() catch |e| {
             g.failed = e;
         };
@@ -378,6 +393,28 @@ test "groupKind: an adapted binding without the hook is never dispatched to the 
     xfm.plugin = &bound;
     try testing.expectEqual(GroupKind.unsupported, groupKind(&xfm));
     try testing.expect(!pluginBatchesPrefill(&xfm));
+}
+
+test "batched prefill oqh: a joint pass writes experts out only where a row's own bill holds them" {
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+    // Flash-Next: 819 rows run on the codes, 820 write 512 experts out.
+    xfm.config = .{ .oqh = true, .num_experts = 512, .num_experts_per_tok = 10, .hidden_size = 2560, .moe_intermediate_size = 640 };
+    const ids: [900]i32 = @splat(0);
+    const Case = struct { rows: usize, chunk: usize, tail: usize = 0, joint: bool };
+    for ([_]Case{
+        .{ .rows = 3, .chunk = 500, .joint = false },
+        .{ .rows = 3, .chunk = 0, .tail = 500, .joint = false },
+        .{ .rows = 3, .chunk = 200, .tail = 200, .joint = true },
+        .{ .rows = 3, .chunk = 900, .joint = true },
+    }) |c| for ([_]bool{ true, false }) |oqh| {
+        xfm.config.oqh = oqh;
+        var g: Group = .{ .members = &.{}, .rest = undefined, .rest_ctx = undefined, .xfm = &xfm, .n = c.rows };
+        for (g.rows[0..c.rows]) |*r| r.* = .{ .ctx = undefined, .allocator = testing.allocator, .chunk = ids[0..c.chunk], .tail = ids[0..c.tail], .cp_pos = null };
+        g.flush();
+        // This fixture has no trunk: a joint pass fails on it, rows left to themselves do not.
+        try testing.expectEqual(@as(?anyerror, if (c.joint or !oqh) error.PrefillRowsUnsupported else null), g.failed);
+    };
 }
 
 test "groupOrder: the first eligible slot's model leads, others keep their order, a lone eligible slot leads alone" {

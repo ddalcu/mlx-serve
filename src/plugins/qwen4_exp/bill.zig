@@ -40,7 +40,7 @@ pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64
 
 /// One layer's oQh experts (gate, up, down) written out in f16, as a pass of `fwd` rows past their codes' own reach has
 /// them; the layers before it are released by then.
-fn oqhMatrixBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
+pub fn oqhMatrixBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
     const experts: u64 = config.num_experts;
     if (!config.oqh or fwd * config.num_experts_per_tok <= direct_rows * experts) return 0;
     return 3 * experts * config.moe_intermediate_size * config.hidden_size * 2;
