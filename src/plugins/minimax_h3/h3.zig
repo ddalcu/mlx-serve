@@ -37,6 +37,8 @@ const mage_flow = @import("../mage_flow/mage_flow.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
+const gemm_fp8 = @import("../../sdk/blocks/linear/gemm_mxfp8_cuda.zig");
 const config = @import("config.zig");
 const system = @import("../../sdk/util/system.zig");
 const h3_glue = @import("glue.zig");
@@ -1077,12 +1079,13 @@ const Proj = union(enum) {
             },
         }
     }
-    fn toW8a8(self: *Proj, s: S) !void {
+    /// `take` (`MfLinear.toW8a8` or `.toMxfp8`) on every weight.
+    fn convert(self: *Proj, comptime take: anytype, s: S) !void {
         switch (self.*) {
-            .full => |*l| try l.toW8a8(s),
+            .full => |*l| try take(l, s),
             .low => |*l| {
-                try l.down.toW8a8(s);
-                try l.up.toW8a8(s);
+                try take(&l.down, s);
+                try take(&l.up, s);
             },
         }
     }
@@ -1139,10 +1142,10 @@ const Qkv = union(enum) {
             },
         }
     }
-    fn toW8a8(self: *Qkv, s: S) !void {
+    fn convert(self: *Qkv, comptime take: anytype, s: S) !void {
         switch (self.*) {
-            .fused => |*l| try l.toW8a8(s),
-            .split => |*parts| for (parts) |*p| try p.toW8a8(s),
+            .fused => |*l| try take(l, s),
+            .split => |*parts| for (parts) |*p| try p.convert(take, s),
         }
     }
     fn deinit(self: *Qkv) void {
@@ -1179,8 +1182,8 @@ const AttnW = struct {
         defer a.free(gate_w);
         if (w.get(gate_w) != null) r.gate = try MfLinear.load(w, a, gate_p, cfg.hidden_size, dt, s);
         if (!ane.aneState().media_offload.video) { // the ANE seam reads the packed weights
-            try r.qkv.toW8a8(s);
-            try r.out.toW8a8(s);
+            try r.qkv.convert(MfLinear.toW8a8, s);
+            try r.out.convert(MfLinear.toW8a8, s);
             if (r.gate) |*g| try g.toW8a8(s);
         }
         return r;
@@ -1211,8 +1214,8 @@ const MlpW = struct {
         };
         errdefer r.deinit();
         if (!ane.aneState().media_offload.video) {
-            try r.fc1.toW8a8(s);
-            try r.fc2.toW8a8(s);
+            try r.fc1.convert(MfLinear.toW8a8, s);
+            try r.fc2.convert(MfLinear.toW8a8, s);
         }
         return r;
     }
@@ -1922,6 +1925,33 @@ fn gateNormMod(h: *mlx.mlx_array, pend: *?PendingGate, w: mlx.mlx_array, shift: 
     const n = try rmsNormLast(h.*, w, norm_eps, s);
     defer _ = mlx.mlx_array_free(n);
     return modScaleShift(n, shift, scale, runs, a, s);
+}
+
+/// A block's MXFP8 weights: qkv, attention out, fc1, fc2. Null for one `Model.toMxfp8` left as it was, a factored
+/// projection and an adapter.
+fn fp8Weights(b: *const BlockW) ?[4]*const mxfp8.Weight {
+    const at, const mlp = .{ &b.attn, &b.mlp };
+    for ([_]*const lora_mod.Slot{ &at.qkv_lora, &at.out_lora, &mlp.fc1_lora, &mlp.fc2_lora }) |l| if (l.isActive()) return null;
+    if (at.qkv != .fused or at.out != .full or mlp.fc1 != .full or mlp.fc2 != .full) return null;
+    var w: [4]*const mxfp8.Weight = undefined;
+    for (&w, [_]*const MfLinear{ &at.qkv.fused, &at.out.full, &mlp.fc1.full, &mlp.fc2.full }) |*o, l| o.* = if (l.mx8) |*q| q else return null;
+    return w;
+}
+
+/// One block over h [S, hidden] in FP8 end to end on CUDA; the angles in f32. Null when a shape or dtype is not the kernels'.
+fn blockFp8(g: *ops.Graph, b: *const BlockW, w: [4]*const mxfp8.Weight, h: mlx.mlx_array, mods: [6]mlx.mlx_array, row_mod: mlx.mlx_array, cos: mlx.mlx_array, sin: mlx.mlx_array, cfg: Config) !?mlx.mlx_array {
+    const heads: c_int = @intCast(cfg.num_attention_heads);
+    if (cfg.attention_head_dim != 128) return null;
+    const y = (try (gemm_fp8.Block{
+        .norms = .{ .{ .rms = .{ .w = b.norm1, .eps = cfg.norm_eps } }, .{ .rms = .{ .w = b.norm2, .eps = cfg.norm_eps } } },
+        .mods = .{ mods[1], mods[0], mods[2], mods[4], mods[3], mods[5] },
+        .mod = row_mod,
+        .w = .{ w[0], w[0], w[0], w[1], w[2], w[3] },
+        .joined = true,
+        .heads = .{ heads, heads },
+        .pos = .{ .qn = b.attn.q_norm, .kn = b.attn.k_norm, .cos = cos, .sin = sin, .eps = cfg.qk_norm_eps, .half = @intCast(cfg.rotDim() / 2) },
+    }).forward(g, try g.expandDims(h, 0))) orelse return null;
+    return try g.reshape(y, mlx.getShape(h));
 }
 
 // ── Timestep rows ───────────────────────────────────────────────────────────
@@ -2657,6 +2687,16 @@ pub const Model = struct {
         if (self.final_adaln) |*fa| fa.lora.count = 0;
     }
 
+    /// Replace every block's linears with their MXFP8 copies on CUDA, one at a time while the trunk is still lazy.
+    pub fn toMxfp8(self: *Model, s: S) !void {
+        for (self.refiner) |*b| try blockToMxfp8(b, s);
+        for (self.blocks) |*b| try blockToMxfp8(b, s);
+    }
+    fn blockToMxfp8(b: anytype, s: S) !void {
+        try b.attn.qkv.convert(MfLinear.toMxfp8, s);
+        inline for (.{ &b.attn.out, &b.mlp.fc1, &b.mlp.fc2 }) |p| try p.convert(MfLinear.toMxfp8, s);
+    }
+
     /// Materialize AdaLN for the whole schedule and RELEASE the 13B AdaLN
     /// weights. Must run while the trunk is still LAZY (before `evalWeights`):
     /// each block's AdaLN weight materializes only inside its own forward here
@@ -2982,13 +3022,16 @@ pub const Model = struct {
         // output rides in `pend` until then.
         var pend: ?PendingGate = null;
         defer if (pend) |*p| p.deinit();
-        const row_mod = if (h3_glue.enabled()) try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), runs) else mlx.mlx_array{ .ctx = null };
-        defer if (row_mod.ctx != null) {
-            _ = mlx.mlx_array_free(row_mod);
-        };
+        const row_mod = try buildRowMod(a, @intCast(mlx.getShape(h.*)[0]), runs);
+        defer _ = mlx.mlx_array_free(row_mod);
         const eps_a = mlx.mlx_array_new_float(cfg.norm_eps);
         defer _ = mlx.mlx_array_free(eps_a);
-        const fused: ?FusedMod = if (row_mod.ctx != null) .{ .row_mod = row_mod, .eps = eps_a } else null;
+        const fused: ?FusedMod = if (h3_glue.enabled()) .{ .row_mod = row_mod, .eps = eps_a } else null;
+        // A whole dense block, its attention neither shared, cached nor cut short.
+        const whole = self.ablate == .none and self.split == null and self.vsa == null and attn_bcast == null and rope.streaming == null;
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        const cos, const sin = .{ try g.astype(rope.cos, .float32), try g.astype(rope.sin, .float32) };
 
         for (self.blocks, 0..) |*b, bi| {
             var mods: [6]mlx.mlx_array = undefined;
@@ -3005,7 +3048,16 @@ pub const Model = struct {
                 _ = mlx.mlx_array_free(p.*);
             };
             // 0..5 = shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp
-            //
+            if (whole) if (fp8Weights(b)) |w| {
+                try applyPending(h, &pend, runs, a, s);
+                var bg = g.scope();
+                defer bg.deinit();
+                if (try blockFp8(&bg, b, w, h.*, mods, row_mod, cos, sin, cfg)) |y| {
+                    _ = mlx.mlx_array_free(h.*);
+                    h.* = bg.escape(y);
+                    continue;
+                }
+            };
             // Attention branch: on a broadcast (non-refresh) step the whole
             // branch — norm1, modulation, qkv, SDPA, out-proj — is replaced by
             // the block's cached output from the last refresh; only the GATE
@@ -7311,6 +7363,93 @@ test "minimax h3: DiT block linears under w8a8 stay within their bar of the pack
         try testing.expect(g.cos > 0.998);
         try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 0.02);
     }
+}
+
+test "minimax h3: a CUDA FP8 block is no further from its bf16 self than the FP8 op chain" {
+    const state = w8a8.w8a8State();
+    const prev = state.cuda_fp8;
+    defer state.cuda_fp8 = prev;
+    state.cuda_fp8 = true;
+    if (!mxfp8.enabled() or mlx.cudaComputeCapability(.major) != 12) return error.SkipZigTest;
+    const randn = @import("../../sdk/blocks/dit/testkit.zig").randn;
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    // The heads are wider than the stream, as in the release, and the stream ends inside a load of scales.
+    const dim, const inner, const ffn, const len = .{ 768, 1024, 1024, 137 };
+    const mk = struct {
+        fn lin(gr: *ops.Graph, in: c_int, out: c_int, seed: u64) !MfLinear {
+            return .{ .quantized = false, .dtype = .bfloat16, .w = gr.escape(try randn(gr, &.{ in, out }, seed, .bfloat16, 1.0 / @sqrt(@as(f32, @floatFromInt(in))))) };
+        }
+        fn norm(gr: *ops.Graph, n: c_int, seed: u64) !mlx.mlx_array {
+            return gr.escape(try randn(gr, &.{n}, seed, .bfloat16, 1));
+        }
+    };
+    var b: BlockW = .{
+        .norm1 = try mk.norm(&g, dim, 1),
+        .norm2 = try mk.norm(&g, dim, 2),
+        .attn = .{ .qkv = .{ .fused = try mk.lin(&g, dim, 3 * inner, 3) }, .q_norm = try mk.norm(&g, 128, 4), .k_norm = try mk.norm(&g, 128, 5), .out = .{ .full = try mk.lin(&g, inner, dim, 6) } },
+        .mlp = .{ .fc1 = .{ .full = try mk.lin(&g, dim, 2 * ffn, 7) }, .fc2 = .{ .full = try mk.lin(&g, ffn, dim, 8) } },
+        .adaln = null,
+    };
+    defer b.deinit();
+    // Two modulation rows of three: a reference's clock and the target's.
+    var six: [1][6]mlx.mlx_array = undefined;
+    for (&six[0], 9..) |*m, seed| m.* = try randn(&g, &.{ 3, dim }, seed, .bfloat16, 0.5);
+    const runs = [_]ModRun{ .{ .start = 0, .end = 40, .mod_row = 2 }, .{ .start = 40, .end = len, .mod_row = 0 } };
+    var model: Model = undefined;
+    model.allocator = testing.allocator;
+    model.cfg = .{ .hidden_size = dim, .num_attention_heads = 8, .ffn_hidden_size = ffn };
+    model.ablate = .none;
+    model.split, model.vsa, model.ane_eng = .{ null, null, null };
+    model.refiner = &.{};
+    model.blocks = (&b)[0..1];
+    model.adaln_tables = .{ .allocator = testing.allocator, .ts = &.{}, .blocks = &six, .final = undefined };
+    const angle = try randn(&g, &.{ 1, len, 1, 48 }, 20, .float32, 1);
+    const rope: RopeTables = .{ .cos = try g.cos(angle), .sin = try g.sin(angle) };
+    const x = try randn(&g, &.{ len, dim }, 21, .bfloat16, 1);
+    const run = struct {
+        fn of(gr: *ops.Graph, m: *const Model, in: mlx.mlx_array, rows: []const ModRun, r: RopeTables, chain: bool) !mlx.mlx_array {
+            // An attention cache keeps a block on the op chain, which computes the same.
+            var cache = try AttnBroadcast.init(testing.allocator, 1);
+            defer cache.deinit();
+            var h = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(h);
+            try mlx.check(mlx.mlx_array_set(&h, in));
+            try m.runBlocks(&h, .{ .ctx = null }, .{ .ctx = null }, rows, r, null, if (chain) &cache else null, true, gr.s);
+            return gr.adopt(h);
+        }
+    }.of;
+
+    const want = try run(&g, &model, x, &runs, rope, false);
+    try ops.eval(want);
+    try model.toMxfp8(g.s);
+    const chain = try run(&g, &model, x, &runs, rope, true);
+    const fused = try run(&g, &model, x, &runs, rope, false);
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, ops.dtype(fused));
+    const ours = try w8a8.agreement(fused, want, g.s);
+    const theirs = try w8a8.agreement(chain, want, g.s);
+    try testing.expect(ours.cos != theirs.cos and ours.cos < 0.999999 and 1 - ours.cos <= (1 - theirs.cos) * 1.05);
+    try testing.expectApproxEqAbs(theirs.rms_ratio, ours.rms_ratio, 0.002);
+    // The switch of the Metal glue kernels is not this block's.
+    h3_glue.disabled_for_test = true;
+    defer h3_glue.disabled_for_test = false;
+    try ops.expectBitEqual(try run(&g, &model, x, &runs, rope, false), fused);
+    // An adapter at strength 0 keeps the fused bytes, any other takes the chain.
+    b.mlp.fc2_lora.set(&.{.{ .at = x, .bt = x, .scale = 0 }});
+    try ops.expectBitEqual(try run(&g, &model, x, &runs, rope, false), fused);
+    // An adapted block leaves its last gated add to the block after it, FP8 or not: both at once are one after the other.
+    var two = [_]BlockW{ b, b };
+    two[0].mlp.fc2_lora.set(&.{.{ .at = try randn(&g, &.{ ffn, 4 }, 22, .bfloat16, 0.1), .bt = try randn(&g, &.{ 4, dim }, 23, .bfloat16, 0.1), .scale = 1 }});
+    two[1].mlp.fc2_lora = .{};
+    try testing.expect(fp8Weights(&two[0]) == null and fp8Weights(&two[1]) != null);
+    var tables = [_][6]mlx.mlx_array{ six[0], six[0] };
+    model.adaln_tables.?.blocks = &tables;
+    model.blocks = &two;
+    const both = try run(&g, &model, x, &runs, rope, false);
+    model.blocks = two[0..1];
+    const first = try run(&g, &model, x, &runs, rope, false);
+    model.blocks = two[1..2];
+    try ops.expectBitEqual(both, try run(&g, &model, first, &runs, rope, false));
 }
 
 test "minimax h3: DiT block matches the reference transcription" {
