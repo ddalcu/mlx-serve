@@ -5,7 +5,7 @@
 # its own documents. [1] turn 2 is warm (cached_tokens > 1000); [2] six docs keyed "batch", turn 3 still warm; [3] every
 # sweep eviction names the batch key; [4] six unkeyed, system-less docs, turn 4 still warm; [5] that control sweep
 # evicts key-0 entries; [6] on a 2-entry cache that serves one request at a time, conversation A's next turn waits while
-# C answers: C's save evicts B, not A. Only the NEWEST conversation entry is the bar (a turn may evict its own stale entry; a tie
+# C answers: C's save evicts B, not A. C talks until the server counts A as waiting, then its client hangs up. Only the NEWEST conversation entry is the bar (a turn may evict its own stale entry; a tie
 # between groups falls back to plain LRU).
 #
 #   ./tests/test_prefix_cache_workloads.sh [/path/to/model] [port]
@@ -126,30 +126,28 @@ wait $SERVER_PID 2>/dev/null || true
 SERVER_PID=$!
 srv_wait_health "$BASE" 90 1 || { echo -e "${RED}FAIL${NC} [6] server did not become healthy"; tail -30 "$LOGFILE"; exit 1; }
 c6=$(python3 - "$BASE" <<'PY'
-import json, re, sys, threading, time, urllib.request
-def turn(messages, n):
-    body = json.dumps({'messages': messages, 'max_tokens': n, 'temperature': 0, 'ignore_eos': True}).encode()
+import json, re, sys, threading, urllib.request
+def post(messages, n, **more):
+    body = json.dumps({'messages': messages, 'max_tokens': n, 'temperature': 0, 'ignore_eos': True, **more}).encode()
     request = urllib.request.Request(sys.argv[1] + '/v1/chat/completions', body, {'Content-Type': 'application/json'})
-    reply = json.load(urllib.request.urlopen(request, timeout=600))
+    return urllib.request.urlopen(request, timeout=600)
+def turn(messages):
+    reply = json.load(post(messages, 4))
     messages += [{'role': 'assistant', 'content': reply['choices'][0]['message'].get('content') or ''}, {'role': 'user', 'content': 'And the next one?'}]
     return reply['usage']
 def chat(topic):
     return [{'role': 'user', 'content': ' '.join(f'{topic} item {i} costs {i * 7 % 97} coins.' for i in range(40))}]
-def seen(gauge):  # False when C has ended first
-    while answering.is_alive():
-        text = urllib.request.urlopen(sys.argv[1] + '/metrics', timeout=60).read().decode()
-        if float(re.search(rf'^vllm:num_requests_{gauge} (\S+)', text, re.M)[1]) >= 1: return True
-        time.sleep(0.02)
-    return False
-a, b, c, answers = chat('apple'), chat('birch'), chat('copper'), {}
-turn(a, 4); turn(a, 4); turn(b, 4)
-answering = threading.Thread(target=lambda: answers.update(c=turn(c, 400)))
-waiting = threading.Thread(target=lambda: answers.update(a=turn(a, 4)))
-answering.start(); running = seen('running')
-waiting.start(); waited = running and seen('waiting')
-answering.join(); waiting.join()
-whole = answers.get('c', {}).get('completion_tokens') == 400
-print(answers['a']['prompt_tokens_details']['cached_tokens'] if waited and whole and 'a' in answers else -1)
+def waits():  # the server samples this gauge every 2 s
+    text = urllib.request.urlopen(sys.argv[1] + '/metrics', timeout=60).read().decode()
+    return float(re.search(r'^vllm:num_requests_waiting (\S+)', text, re.M)[1]) >= 1
+a, b, answers = chat('apple'), chat('birch'), {}
+turn(a); turn(a); turn(b)
+waiting = threading.Thread(target=lambda: answers.update(a=turn(a)))
+with post(chat('copper'), 100000, stream=True) as c:
+    next(c); waiting.start()
+    waited = any(waits() for _ in c)
+waiting.join()
+print(answers['a']['prompt_tokens_details']['cached_tokens'] if waited and 'a' in answers else -1)
 PY
 )
 if [ "$c6" = "-1" ]; then echo -e "${RED}FAIL${NC} [6] nothing tested: A's turn did not wait, or an answer failed"; tail -20 "$LOGFILE"; FAIL=1
