@@ -510,7 +510,8 @@ fn printUsage(io: std.Io) void {
         \\  --tokenize-cache-entries <n>
         \\                      Per-model LRU cache of chat-template render +
         \\                        tokenize results (default: 4). Skips re-
-        \\                        rendering identical messages on warm reuse.
+        \\                        rendering identical messages on warm reuse; a
+        \\                        chat that grew tokenizes only its new part.
         \\                        0 disables.
         \\  --llama-cache-entries <n>
         \\                      For GGUF models served via llama.cpp, the

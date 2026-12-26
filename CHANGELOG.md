@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The next turn of a long chat starts sooner**: only the text behind the last known special token is tokenized again, not the whole chat.
+
 - **A Qwen4 or Qwen3.8-Flash-Next pack whose router scores more experts than the pack holds is refused at load**, with the tensor's name, instead of loading and answering with garbage.
 
 - **Old prompts of every loaded model make room before anything else has to**: when a second model, an image or video job or a long prompt goes short of memory, the prompts used longest ago leave the prefix caches first, only as many as needed. Before, an idle model was unloaded, or the request refused, while another model's cache held the memory.
