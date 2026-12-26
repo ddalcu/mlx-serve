@@ -36,7 +36,7 @@
 
 - **DeepSeek-V4.1 prompts match DeepSeek's encoder for multi-part messages**: text parts are joined by a blank line, and chat completions gives each system message its own turn instead of merging them (#2020).
 
-- **A request that stopped drafting because others ran beside it drafts again once they are done** (Inkling 2, DeepSeek-V4.1 with DSpark, outside plugins with a drafter of their own) instead of decoding without drafts to its end.
+- **Several chats that stopped drafting because more ran at once than draft together draft again once the others are done** (Inkling 2 with a drafter, outside plugins with a drafter of their own) instead of decoding without drafts until only one is left.
 
 - **A downloaded Qwen4 tiktoken pack shows as downloaded** in Recommended and Discover instead of keeping its Download button (#2018).
 
