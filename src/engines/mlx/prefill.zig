@@ -24,6 +24,7 @@ const testing = std.testing;
 
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
 const commitModuleBoundary = @import("commit.zig").commitModuleBoundary;
+const noteAwaited = @import("commit.zig").noteAwaited;
 const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
 const InterleaveCtx = @import("prefill_interleave.zig").InterleaveCtx;
 const companyPrefillChunk = @import("prefill_interleave.zig").companyPrefillChunk;
@@ -177,6 +178,7 @@ pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
     const hc = slot.prefix_cache.?;
     // A prompt's last token runs too.
     var at = ids.len;
+    noteAwaited(sch, slot);
     slot.module_start = commitModuleBoundary(slot, ids, slot.ctx.plugin_slot, binding, hc);
     if (slot.module_start) |saved| if (saved.entry_id != 0) {
         hc.holdSharedStart(saved.entry_id);
@@ -254,6 +256,7 @@ fn restoreDiskModule(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Mod
     const inventory = d.moduleInventory(match.disk_id) orelse return false;
     peak = try moduleImportPeak(peak, inventory);
     var probe: ModuleImportProbe = .{ .sch = sch, .cfg = slot.model.config orelse return false, .peak = peak };
+    noteAwaited(sch, slot);
     const admitted = hc.evictLruToAdmit(slot.full_prompt.len, &probe, ModuleImportProbe.fits, false).admitted;
     publishHotCacheResidency(sch);
     if (!admitted) {
@@ -632,6 +635,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 if (scheduler_mod.prefill_request_chunk) |pick_pre| {
                     admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
                 }
+                noteAwaited(sch, slot);
                 // Per-model, off the slot: `sch.hot_prefix_cache` is whichever model loaded last.
                 // Captured by pointer: a `|hc|` capture would evict from a stack copy.
                 const report = if (slot.prefix_cache) |hc|
@@ -1138,11 +1142,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         var hc = prefix_cache_mod.HotPrefixCache.init(a, if (case == .full) 2 else 8);
         defer hc.deinit();
         var sch = @import("commit.zig").cacheScheduler(a);
-        sch.queue_mu = .init;
-        sch.pending = .empty;
         defer sch.pending.deinit(a);
-        sch.prefilling_from = 0;
-        sch.n_prefilling = 0;
         var lm: std.meta.Child(@FieldType(Slot, "model")) = undefined;
         lm.transformer = &xfm;
         lm.config = &xfm.config;
