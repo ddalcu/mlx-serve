@@ -16691,7 +16691,7 @@ test "another model's work leaves what the SSD still owes, and neither its plan 
     for ([_]usize{ 1, 0 }, [_]usize{ 1, 0 }) |m, left| {
         const asks = try t.request(m, &.{1});
         defer asks.deinit();
-        _ = budget.yieldCaches(&t.sch, 1, asks, true);
+        _ = budget.yieldCaches(&t.sch, 1, asks);
         try testing.expectEqual(left, hc.entries.items.len);
         try testing.expectEqual(left, @intFromBool(hc.finishing_disk != null));
         for (hc.entries.items) |*e| try testing.expect(hc.entryExportOwed(e));

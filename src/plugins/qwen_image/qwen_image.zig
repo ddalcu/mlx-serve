@@ -2026,7 +2026,7 @@ fn logMemory(stage: []const u8) void {
     _ = mlx.mlx_get_peak_memory(&peak);
     const gb = 1024.0 * 1024.0 * 1024.0;
     log.debug("[qwen-image] memory after {s}: active {d:.2} GB, peak {d:.2} GB\n", .{ stage, @as(f64, @floatFromInt(active)) / gb, @as(f64, @floatFromInt(peak)) / gb });
-    mlx.resetPeak();
+    _ = mlx.mlx_reset_peak_memory();
 }
 
 pub const GenOpts = struct {

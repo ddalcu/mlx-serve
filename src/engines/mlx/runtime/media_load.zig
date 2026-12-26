@@ -124,7 +124,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
     sch.registry.mutex.lockUncancelable(sch.io);
     sch.registry.markReadyLocked(entry, bytes_resident);
     sch.registry.mutex.unlock(sch.io);
-    sch.registry.noteMediaBytes(sch.io, entry, active_before, system.memoryNow().active);
+    if (mlx.cudaAvailable()) sch.registry.noteMediaBytes(sch.io, entry, active_before, system.memoryNow().active);
 
     sch.current_model = entry;
     sch.xfm = null;

@@ -611,7 +611,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     while (true) {
                         const short = self.missing();
                         if (short == 0) return true;
-                        const got = cache_budget.yieldCaches(on, short, asking, false);
+                        const got = cache_budget.yieldCaches(on, short, asking);
                         if (got == 0) return false;
                         back.* += got;
                     }

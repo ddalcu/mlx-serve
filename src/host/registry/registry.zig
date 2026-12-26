@@ -305,16 +305,13 @@ pub const LoadedModel = struct {
     bytes_resident: u64,
     /// MLX bytes the load added, measured at ready: above `bytes_resident` when the model fills its own cache
     /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees. A media model's are
-    /// measured again after each job (`noteMediaBytes`).
+    /// measured on CUDA only, and again after each job (`noteMediaBytes`).
     bytes_live: u64 = 0,
     /// Bytes of old prompts in this model's prefix cache that can leave for other work, as the inference thread last
     /// published them.
     cache_leaves: std.atomic.Value(u64) = .init(0),
     /// This load fits under the cap only once old prompts leave (`planEvictionsLocked`), which its own thread does.
     load_yields: bool = false,
-    /// The largest bill a media job ran under alone, and the most it then held with the model's weights.
-    job_billed: u64 = 0,
-    job_peak: u64 = 0,
     /// Estimated bytes reserved against `ModelRegistry.reserved_bytes` while
     /// this entry is mid-load (`.loading`). Lets concurrent loaders see this
     /// pending allocation in the budget gate so two loads can't both pass and

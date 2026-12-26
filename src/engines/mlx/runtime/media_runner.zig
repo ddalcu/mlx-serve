@@ -275,8 +275,7 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     // Small-RAM Macs bound the pool DURING the generation: the post-request clear below can't help mid-loop.
     // On larger Macs, return any parked warm SSM pool buffers before the media job allocates.
     if (pool.warmPoolReserveBytes() > 0) _ = mlx.mlx_clear_cache();
-    const billed = sch.gen_reserve_bytes;
-    makeRoomForJob(sch, req, billed);
+    makeRoomForJob(sch, req.model, sch.gen_reserve_bytes);
     const pool_cap = pool.forMediaJob(status.getTotalMemBytes());
     const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
     var mem_limit: pool.Limit = .{};
@@ -287,17 +286,12 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     }
     var active_before: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_before);
-    const peak_before = mlx.peakMemory();
     if (req.stream_slot != null) {
         // The last stream still pins the model for cleanup. The original
         // request can already be gone, so only use the returned owner.
         reqs[0] = runSpeechStreams(sch, req, if (scheduler_mod.gen_yield_enabled) &gy else null);
     } else runGenJobs(reqs);
     mem_limit.restore();
-    // MLX keeps one peak for the process: a job alone on the thread that raised it was measured.
-    const alone = !gy.engaged and reqs.len == 1 and req.stream_slot == null;
-    const peak = mlx.peakMemory();
-    if (alone and peak > peak_before) noteJobPeak(req.model, billed, req.model.bytes_live +| (peak -| active_before));
     pool_cap.restore();
     reqs[0].model.gen_busy = false;
     // Return the generation's transients to the OS. MLX parks freed buffers
@@ -309,8 +303,7 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     const job = reqs[0];
     if (job.decision) _ = mlx.mlx_get_cache_memory(&cached);
     if (shouldClearCache(job.decision, cached) and !keepAudioPool(sch, job, pool_cap)) _ = mlx.mlx_clear_cache();
-    // Chat beside the job moved the figure too.
-    if (!gy.engaged) sch.registry.noteMediaBytes(sch.io, job.model, active_before, system.memoryNow().active);
+    if (gen_mem_limit != null) sch.registry.noteMediaBytes(sch.io, job.model, active_before, system.memoryNow().active);
     for (reqs) |r| finishRequest(sch, r);
     // A media model's weights become resident at its first job, after its load's re-check.
     var active_after: usize = 0;
@@ -318,21 +311,15 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     if (active_after > active_before) scheduler_mod.reviseHotCacheBudgets(sch, false);
 }
 
-/// Old prompts leave before the job when its peak misses room: the bill, or less when a job of that bill or a larger
-/// one was measured. When even all prompts are too few, a peak measured under this very bill takes them anyway.
-fn makeRoomForJob(sch: *Scheduler, req: *const GenRequest, billed: u64) void {
+/// Old prompts leave before the job when its bill misses room. The bill counts the weights its model holds already:
+/// all that is active and nobody else's.
+fn makeRoomForJob(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, billed: u64) void {
     const active = system.memoryNow().active;
-    const room = (currentGpuMemoryCeiling(null, active) -| active) +| req.model.bytes_live;
-    const m = req.model;
-    const want = if (billed <= m.job_billed) @min(billed, m.job_peak) else billed;
-    if (cache_budget.yieldCaches(sch, want -| room, null, billed == m.job_billed) > 0) _ = mlx.mlx_clear_cache();
-}
-
-/// Keeps the largest bill and the most measured under it.
-fn noteJobPeak(model: *model_registry_mod.LoadedModel, billed: u64, peak: u64) void {
-    if (billed < model.job_billed) return;
-    model.job_peak = if (billed == model.job_billed) @max(model.job_peak, peak) else peak;
-    model.job_billed = billed;
+    const free = currentGpuMemoryCeiling(null, active) -| active;
+    if (billed <= free) return;
+    const beside = sch.registry.bytesBeside(sch.io, model) +| sch.resident_live_kv_bytes.load(.monotonic);
+    const own = @max(model.bytes_live, active -| beside);
+    if (cache_budget.yieldCaches(sch, billed -| free -| own, null) > 0) _ = mlx.mlx_clear_cache();
 }
 
 /// Consecutive sentences reuse the same Metal buffers. Flush at the end
@@ -670,19 +657,16 @@ test "a CUDA media job runs under a limit with room for the other loaded models,
     try testing.expectEqual(before, Job.limitNow());
 }
 
-test "a media job takes the room of old prompts before it runs: what its measured peak misses, an estimate only if all is enough" {
+test "a media job takes the room of old prompts before it runs, less what its model holds already, and none in vain" {
     const TwoModels = cache_budget.TwoModels;
     const MIB = TwoModels.MIB;
-    const Case = struct { short: u64, measured: [2]u64 = .{ 0, 0 }, left: []const u32 };
+    const Case = struct { short: u64, own: u64 = 0, left: []const u32 };
     for ([_]Case{
         .{ .short = 0, .left = &.{ 1000, 2000, 3000 } },
         .{ .short = 40, .left = &.{3000} },
         .{ .short = 97, .left = &.{ 1000, 2000, 3000 } },
-        .{ .short = 97, .measured = .{ 200, 200 }, .left = &.{} },
-        .{ .short = 97, .measured = .{ 200, 123 }, .left = &.{ 2000, 3000 } },
-        .{ .short = 97, .measured = .{ 200, 100 }, .left = &.{ 1000, 2000, 3000 } },
-        .{ .short = 97, .measured = .{ 300, 250 }, .left = &.{ 1000, 2000, 3000 } },
-        .{ .short = 40, .measured = .{ 100, 50 }, .left = &.{3000} },
+        .{ .short = 97, .own = 80, .left = &.{ 2000, 3000 } },
+        .{ .short = 40, .own = 48, .left = &.{ 1000, 2000, 3000 } },
     }) |c| {
         var t: TwoModels = .{};
         try t.init(0);
@@ -700,37 +684,17 @@ test "a media job takes the room of old prompts before it runs: what its measure
             }
         };
         var job: Job = .{ .t = &t, .left = c.left };
-        noteJobPeak(media, c.measured[0] * MIB, c.measured[1] * MIB); // bill, peak
+        const cpu = mlx.weightLoadStream();
+        defer _ = mlx.mlx_stream_free(cpu);
+        t.sch.resident_live_kv_bytes.store(system.memoryNow().active - t.model[1].prefix_cache.?.residentBytes(), .monotonic); // what earlier tests left
+        try mlx.check(mlx.mlx_ones(&t.shared[0], &[_]c_int{@intCast(c.own * MIB)}, 1, .uint8, cpu));
+        try mlx.check(mlx.mlx_array_eval(t.shared[0]));
         t.leaveFree((200 - c.short) * MIB);
         var req: GenRequest = .{ .ctx = &job, .run = Job.run, .model = media, .peak_bytes = 200 * MIB };
         var reqs = [_]*GenRequest{&req};
         runGenRequests(&t.sch, &reqs);
         try testing.expect(job.ok);
     }
-}
-
-test "a media job that raised MLX's peak alone is measured with the weights its model keeps" {
-    var t: cache_budget.TwoModels = .{};
-    try t.init(0);
-    defer t.deinit();
-    const MIB = cache_budget.TwoModels.MIB;
-    const media = try t.sch.registry.registerStub("media", "media", 0);
-    media.bytes_live = 5 * MIB;
-    const Job = struct {
-        fn run(ctx: *anyopaque) void {
-            const m: *cache_budget.TwoModels = @ptrCast(@alignCast(ctx));
-            m.save(0, 1000, 16, 0) catch {};
-            m.model[0].prefix_cache.?.invalidateAll("test");
-            mlx.resetPeak(); // a pack that logs its stages
-        }
-    };
-    try mlx.check(mlx.mlx_reset_peak_memory());
-    var req: GenRequest = .{ .ctx = &t, .run = Job.run, .model = media, .peak_bytes = 100 * MIB };
-    var reqs = [_]*GenRequest{&req};
-    runGenRequests(&t.sch, &reqs);
-    try testing.expectEqual(100 * MIB, media.job_billed);
-    try testing.expectEqual(21, cache_budget.TwoModels.inMib(media.job_peak));
-    try testing.expectEqual(5 * MIB, media.bytes_live);
 }
 
 test "a media job short of memory releases the other H3 set and keeps its own, and a released set no longer counts" {

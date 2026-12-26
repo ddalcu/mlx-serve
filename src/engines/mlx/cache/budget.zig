@@ -325,9 +325,9 @@ fn markInUse(sch: *Scheduler, caches: []const ModelCache, keep: ?*const Slot) vo
 }
 
 /// Old prompts make room for other work: the oldest of any model leaves first, as many as `missing` bytes take. None
-/// leaves when even all of them are too few, unless `all_help`. Returns what MLX got back: an entry whose buffers
+/// leaves when even all of them are too few. Returns what MLX got back: an entry whose buffers
 /// something else still holds gives nothing, and the next one goes. Inference thread only.
-pub fn yieldCaches(sch: *Scheduler, missing: u64, keep: ?*const Slot, all_help: bool) u64 {
+pub fn yieldCaches(sch: *Scheduler, missing: u64, keep: ?*const Slot) u64 {
     if (missing == 0) return 0;
     const own = if (keep) |s| s.prefix_cache else null;
     var buf: [64]ModelCache = undefined;
@@ -337,7 +337,7 @@ pub fn yieldCaches(sch: *Scheduler, missing: u64, keep: ?*const Slot, all_help: 
     // The asking model's own running SSD write goes too.
     var leaving: u64 = if (own) |hc| hc.residentBytes() -| hc.current_kv_bytes else 0;
     for (caches) |c| leaving +|= c.hc.leavingBytes();
-    if (leaving == 0 or (leaving < missing and !all_help)) return 0;
+    if (leaving == 0 or leaving < missing) return 0;
     const before = system.memoryNow().active;
     var back: u64 = 0;
     while (back < missing) {
@@ -358,7 +358,7 @@ pub fn yieldCaches(sch: *Scheduler, missing: u64, keep: ?*const Slot, all_help: 
 
 /// `yieldCaches` for a load: the pages go back to the OS, and the load's memory check waits for them.
 pub fn yieldForLoad(sch: *Scheduler, missing: u64) u64 {
-    const back = yieldCaches(sch, missing, null, false);
+    const back = yieldCaches(sch, missing, null);
     if (back == 0) return 0;
     _ = mlx.mlx_clear_cache();
     model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), back);
@@ -1193,7 +1193,7 @@ test "prefix cache pressure: disabling the gauge skips every pressure level" {
 
 test "old prompts of all models make room by age: as few as it takes, none in vain, none a live request still shares" {
     const MIB = TwoModels.MIB;
-    const Case = struct { missing: u64, all_help: bool = false, shared: bool = false, a: []const u32, b: []const u32 };
+    const Case = struct { missing: u64, shared: bool = false, a: []const u32, b: []const u32 };
     for ([_]Case{
         .{ .missing = 0, .a = &.{ 1000, 3000 }, .b = &.{ 2000, 4000 } },
         .{ .missing = 1, .a = &.{3000}, .b = &.{ 2000, 4000 } },
@@ -1201,7 +1201,6 @@ test "old prompts of all models make room by age: as few as it takes, none in va
         .{ .missing = 40, .shared = true, .a = &.{3000}, .b = &.{} },
         .{ .missing = 96, .a = &.{3000}, .b = &.{} },
         .{ .missing = 97, .a = &.{ 1000, 3000 }, .b = &.{ 2000, 4000 } },
-        .{ .missing = 97, .all_help = true, .a = &.{3000}, .b = &.{} },
     }) |c| {
         var t: TwoModels = .{};
         try t.init(0);
@@ -1230,7 +1229,7 @@ test "old prompts of all models make room by age: as few as it takes, none in va
         // A prompt that needs the shared one too is let in and waits for its reader.
         try testing.expectEqual(4 * 32 * MIB, hotCacheRoomFor(&t.sch, &t.cfg[0], &.{1}).reclaimable);
 
-        const back = yieldCaches(&t.sch, c.missing * MIB, null, c.all_help);
+        const back = yieldCaches(&t.sch, c.missing * MIB, null);
         try testing.expectEqual((4 - c.a.len - c.b.len - @intFromBool(c.shared)) * 32, TwoModels.inMib(back));
         try t.expectHeld(0, c.a);
         try t.expectHeld(1, c.b);
