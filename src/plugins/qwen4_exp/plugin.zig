@@ -35,6 +35,7 @@ const fixture = @import("fixture.zig");
 const toModelConfig = @import("model_config.zig").toModelConfig;
 const trunk_load = @import("trunk_load.zig");
 const lora = @import("../../sdk/weights/lora.zig");
+const AttnLora = @import("trunk/linear.zig").AttnLora;
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const lmHeadMxfp8On = @import("../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
 pub const config = @import("config.zig");
@@ -272,7 +273,9 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     const armed = glp_stack.launchFor(ctx.model_dir.slice());
     defer if (armed) |a| glp_stack.releaseVector(a.vector);
     const stream_setting = streamed.Setting.parse(ctx.settings_json.slice());
+    var split = ctx.span != null or ctx.tp_size > 1 or ctx.distOps() != null;
     if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| {
+        split = true;
         // Each Mac of a pair loads under its own launch: a vector armed here would steer this Mac's part alone.
         if (armed != null) {
             log.err("[glp] qwen4_exp: a GLP vector is not served on a Thunderbolt pair\n", .{});
@@ -338,16 +341,16 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         log.info("[qwen4-w8a8] declined by model layout, device, settings or memory budget\n", .{});
     }
     m.trunk.prepare();
-    if (lora.launchFor(ctx.model_dir.slice()).any()) try attachLmHeadLora(m, ctx.model_dir.slice());
+    if (lora.launchFor(ctx.model_dir.slice()).any()) try attachLora(m, ctx.model_dir.slice(), split);
     m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     if (armed) |a| try m.trunk.armGlp(a);
     return m;
 }
 
-/// The launch's `--lora` adapter on `lm_head`, served unfused: the only projection `qwen4_exp`
-/// takes (`--lora-module` is refused, as on `qwen3_5`). The ref lives on the trunk, so every head
-/// site — decode, the joined vocabulary verify and the MTP draft — adds the same delta.
-fn attachLmHeadLora(m: *Model, model_dir: []const u8) !void {
+/// The launch's `--lora` adapter, served unfused on `lm_head` and the full-attention layers' q/k/v/o
+/// (`--lora-module` is refused, as on `qwen3_5`). The refs live on the trunk, so every site that projects
+/// through those weights adds the same delta.
+fn attachLora(m: *Model, model_dir: []const u8, split: bool) !void {
     var at = (try lora.LaunchAttach.open(model_dir, .qwen4_exp, .bfloat16, m.trunk.s)) orelse return;
     defer at.deinit();
     if (at.ad.file.find("lm_head")) |e| {
@@ -361,7 +364,43 @@ fn attachLmHeadLora(m: *Model, model_dir: []const u8) !void {
         m.trunk.lm_head_lora = try lora.textRef(e.at, e.bt, null, 0, e.scale, .bfloat16, m.trunk.s);
         at.n += 1;
     }
+    try attachAttnLora(m, &at);
+    // The other Mac of a pair runs its layers without the adapter; only the head is this Mac's alone.
+    if (split and at.taken > @intFromBool(m.trunk.lm_head_lora.at.ctx != null)) {
+        log.err("[lora] {s}: an attention adapter is not served on a split model\n", .{model_dir});
+        return error.LoraOnPair;
+    }
     try at.finish(model_dir);
+}
+
+fn attachAttnLora(m: *Model, at: *lora.LaunchAttach) !void {
+    const t = &m.trunk;
+    const hidden: c_int = @intCast(m.cfg.hidden_size);
+    const heads: c_int = @intCast(m.cfg.num_attention_heads * m.cfg.head_dim);
+    const kv: c_int = @intCast(m.cfg.num_key_value_heads * m.cfg.head_dim);
+    // A gated q_proj carries the output gate beside the queries.
+    const q_out = if (m.cfg.attn_output_gate) heads * 2 else heads;
+    t.attn_lora = try t.allocator.alloc(AttnLora, t.moe_layers.len);
+    @memset(t.attn_lora, .{});
+    for (t.moe_layers, t.attn_lora, 0..) |*layer, *l, i| {
+        const fa = switch (layer.attn) {
+            .full => |*fa| fa,
+            .linear => continue,
+        };
+        inline for (.{ "q", "k", "v", "o" }, .{ hidden, hidden, hidden, heads }, .{ q_out, kv, kv, hidden }) |name, in, out| {
+            if (try at.ref(i, "self_attn." ++ name ++ "_proj", in, out, null, 0)) |r| {
+                @field(l, name) = r;
+                at.n += 1;
+            }
+        }
+        if (fa.qkv.w.ctx == null) continue;
+        const parts = [_]?*const lora.Ref{ refOrNull(&l.q), refOrNull(&l.k), refOrNull(&l.v) };
+        if (try lora.joinRefs(&parts, fa.qkv.widths[0..3], t.s)) |r| l.qkv = r;
+    }
+}
+
+fn refOrNull(r: *const lora.Ref) ?*const lora.Ref {
+    return if (r.at.ctx != null) r else null;
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {

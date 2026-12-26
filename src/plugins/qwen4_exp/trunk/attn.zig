@@ -87,7 +87,7 @@ pub fn gatedFullAttnProjected(
         _ = mlx.mlx_array_free(a);
     };
     if (projected == null and fa.qkv.w.ctx != null and (self.rowGroupServes(batch * seq_len) or batch * seq_len > 16)) {
-        const all = try self.qmatmul(x, fa.qkv.w, fa.qkv.s, fa.qkv.b);
+        const all = try self.addAttnLora(try self.qmatmul(x, fa.qkv.w, fa.qkv.s, fa.qkv.b), x, layer, .qkv);
         defer _ = mlx.mlx_array_free(all);
         for (&joined, 0..) |*p, i| {
             p.* = mlx.mlx_array_new();
@@ -99,7 +99,7 @@ pub fn gatedFullAttnProjected(
         }
     }
     const own = projected == null and joined[0].ctx == null;
-    const q_proj = if (projected) |values| values.q else if (!own) joined[0] else try self.attnProj(x, fa.q_w, fa.q_s, fa.q_b, batch == 1 and !is_prefill, layer);
+    const q_proj = if (projected) |values| values.q else if (!own) joined[0] else try self.attnProj(x, fa.q_w, fa.q_s, fa.q_b, batch == 1 and !is_prefill, layer, .q);
     defer if (own) {
         _ = mlx.mlx_array_free(q_proj);
     };
@@ -140,11 +140,11 @@ pub fn gatedFullAttnProjected(
         try mlx.check(mlx.mlx_reshape(&queries, q_proj, &q_shape, 4, self.s));
     }
 
-    const k_proj = if (projected) |values| values.k else if (!own) joined[1] else try self.attnProj(x, fa.k_w, fa.k_s, fa.k_b, batch == 1 and !is_prefill, layer);
+    const k_proj = if (projected) |values| values.k else if (!own) joined[1] else try self.attnProj(x, fa.k_w, fa.k_s, fa.k_b, batch == 1 and !is_prefill, layer, .k);
     defer if (own) {
         _ = mlx.mlx_array_free(k_proj);
     };
-    const v_proj = if (projected) |values| values.v else if (!own) joined[2] else try self.attnProj(x, fa.v_w, fa.v_s, fa.v_b, batch == 1 and !is_prefill, layer);
+    const v_proj = if (projected) |values| values.v else if (!own) joined[2] else try self.attnProj(x, fa.v_w, fa.v_s, fa.v_b, batch == 1 and !is_prefill, layer, .v);
     defer if (own) {
         _ = mlx.mlx_array_free(v_proj);
     };
@@ -476,7 +476,7 @@ pub fn gatedAttnTail(
             defer _ = mlx.mlx_array_free(gated);
             try mlx.check(mlx.mlx_reshape(&gated, gated_4d, &flat_shape, 3, self.s));
             if (skip_output) return standinRef(gated);
-            return self.attnProj(gated, fa.o_w, fa.o_s, fa.o_b, batch == 1 and !is_prefill, layer);
+            return self.attnProj(gated, fa.o_w, fa.o_s, fa.o_b, batch == 1 and !is_prefill, layer, .o);
         }
     }
     if (self.config.attn_output_gate) {
@@ -490,14 +490,14 @@ pub fn gatedAttnTail(
         defer _ = mlx.mlx_array_free(gated);
         try mlx.check(mlx.mlx_reshape(&gated, gated_4d, &flat_shape, 3, self.s));
         if (skip_output) return standinRef(gated);
-        return self.attnProj(gated, fa.o_w, fa.o_s, fa.o_b, batch == 1 and !is_prefill, layer);
+        return self.attnProj(gated, fa.o_w, fa.o_s, fa.o_b, batch == 1 and !is_prefill, layer, .o);
     }
 
     var attn_flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(attn_flat);
     try mlx.check(mlx.mlx_reshape(&attn_flat, attn_t, &flat_shape, 3, self.s));
     if (skip_output) return standinRef(attn_flat);
-    return self.attnProj(attn_flat, fa.o_w, fa.o_s, fa.o_b, batch == 1 and !is_prefill, layer);
+    return self.attnProj(attn_flat, fa.o_w, fa.o_s, fa.o_b, batch == 1 and !is_prefill, layer, .o);
 }
 
 /// Multi-row variant for the hd-256 fused path at verify widths: one

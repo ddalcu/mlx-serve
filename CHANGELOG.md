@@ -12,6 +12,8 @@
 
 - **Edits are written faster when the reply repeats a file with small changes**: a draft copied from the prompt goes on past a single changed token, and later copies carry the new one (Qwen3.6-27B with MTP: 28% more tok/s over five file edits on an M5 Ultra).
 
+- **`--lora` adapts Qwen4's attention**: an adapter on the full-attention layers' q/k/v/o projections now loads on Qwen4 and Qwen3.8-Flash-Next packs, beside `lm_head`.
+
 - **Control-token spellings in chat content stay text in two more cases**: a sanitize marker (U+F0000/U+F0001) inside a spelling no longer unmarks it, and DeepSeek's fullwidth-bar tags count as control tokens on every model even when not flagged special (DeepSeek-V4.1's task and reminder tokens, the FIM tags of DeepSeek V3/R1).
 
 - **Qwen3-TTS Base clones a clip's delivery, not just its voice**: send `ref_text`, the transcript of `ref_audio`, and speech continues the recording; `warm_only` readies up to 8 clips to switch between.

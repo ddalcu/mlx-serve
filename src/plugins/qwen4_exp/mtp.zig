@@ -1097,9 +1097,9 @@ pub fn qwen4MtpForwardBatched(
             try fa.qkv.part(&attn_in.k, all, 1, self.s);
             try fa.qkv.part(&attn_in.v, all, 2, self.s);
         } else {
-            attn_in.q = try self.attnProj(pre.mixed, fa.q_w, fa.q_s, fa.q_b, false, li);
-            attn_in.k = try self.attnProj(pre.mixed, fa.k_w, fa.k_s, fa.k_b, false, li);
-            attn_in.v = try self.attnProj(pre.mixed, fa.v_w, fa.v_s, fa.v_b, false, li);
+            attn_in.q = try self.attnProj(pre.mixed, fa.q_w, fa.q_s, fa.q_b, false, li, .q);
+            attn_in.k = try self.attnProj(pre.mixed, fa.k_w, fa.k_s, fa.k_b, false, li, .k);
+            attn_in.v = try self.attnProj(pre.mixed, fa.v_w, fa.v_s, fa.v_b, false, li, .v);
         }
         if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
             attn_in.idx_qk = try self.qmatmul(pre.mixed, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b);
@@ -1147,7 +1147,7 @@ pub fn qwen4MtpForwardBatched(
             var joined_flat = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(joined_flat);
             try mlx.check(mlx.mlx_reshape(&joined_flat, out_b, &[_]c_int{ 1, total_rows, mlx.getShape(out_b)[2] }, 3, self.s));
-            break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, false, li);
+            break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, false, li, .o);
         }
         // Bucket ragged head rows by `seq_len` (at depth=1, at most two buckets: S=2 accepted
         // and S=1 rejected) using one `take_axis` gather per bucket instead of O(N) slices.
@@ -1267,7 +1267,7 @@ pub fn qwen4MtpForwardBatched(
         var joined_flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(joined_flat);
         try mlx.check(mlx.mlx_take_axis(&joined_flat, packed_out, perm_arr, 1, self.s));
-        break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, false, li);
+        break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, false, li, .o);
     };
     defer _ = mlx.mlx_array_free(attn_out);
     try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total_rows, lw.hc_mlp.?.inject_flat, &pending);
