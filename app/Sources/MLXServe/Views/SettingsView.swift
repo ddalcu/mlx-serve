@@ -172,6 +172,17 @@ struct SettingsView: View {
             subtitle: "Your wake phrase and voice for hands-free mode, and how meeting transcripts start, stop and get their notes."
         ) {
             WakePhraseSectionContent()
+            SettingsRow(
+                title: "Voice chat silence",
+                explainer: "How long hands-free voice chat waits after you stop speaking before sending your turn."
+            ) {
+                HStack {
+                    Slider(value: $appState.serverOptions.voiceSilenceTimeout, in: ServerOptions.voiceSilenceRange, step: 0.1)
+                        .accessibilityLabel(Text(L10n.text("Voice chat silence")))
+                    Text(L10n.format("%.1f s", appState.serverOptions.voiceSilenceTimeout))
+                        .font(.app(.body)).monospacedDigit()
+                }
+            }
             VoiceCloneSectionContent()
             SettingsRow(
                 title: "Thinking sound",

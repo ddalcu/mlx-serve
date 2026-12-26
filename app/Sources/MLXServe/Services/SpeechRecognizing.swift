@@ -8,6 +8,7 @@ import AVFoundation
 @MainActor
 protocol SpeechRecognizing: AnyObject {
     var level: Float { get }
+    var silenceTimeout: TimeInterval { get set }
 
     var onSpeechStarted: (() -> Void)? { get set }
     var onFinalTranscript: ((String) -> Void)? { get set }
@@ -61,7 +62,7 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
     /// value scaled above the tracked ambient level, so fan/AC noise reads as silence.
     var voiceThreshold: Float = VoiceActivity.minSpeechThreshold
     /// Silence this long after speech ends an utterance.
-    var silenceTimeout: TimeInterval = 1.1
+    var silenceTimeout = ServerOptions.defaultVoiceSilenceTimeout
     /// The longest utterance: past it the turn ends even mid-speech.
     var maxUtterance: TimeInterval = 30
     /// With no words asked for, an utterance needs this much speech-level audio to be a turn: a cough or a door is
