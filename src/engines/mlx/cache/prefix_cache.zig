@@ -489,6 +489,9 @@ const Entry = struct {
     arc_list: ArcList = .recent,
     /// `crt.monotonicMs()` of the last touch; the default never reads as idle.
     touched_ms: i64 = std.math.maxInt(i64),
+    /// Order and time of the last restore that took too little of the entry to renew its age; the SSD's rules count it.
+    part_used: u64 = 0,
+    part_ms: i64 = std.math.minInt(i64),
     /// Wave 1.A: full KV-quant config active when this entry was committed.
     /// A new request whose `KVQuantConfig` differs in any field cannot
     /// restore from this entry — the underlying buffer layout (dense bf16 vs
@@ -2271,9 +2274,8 @@ pub const HotPrefixCache = struct {
                 self.evictAt(i, "module restore failed");
                 return 0;
             };
+            self.noteRestore(e, n);
             if (arcReuse(n, e.tokens.len)) {
-                e.last_used = self.bumpCounter();
-                e.touched_ms = crt.monotonicMs();
                 e.arc_list = .frequent;
                 self.arcNoteServed(e, n);
             }
@@ -2659,11 +2661,8 @@ pub const HotPrefixCache = struct {
             }
         }
         const used_before_restore = e.last_used;
-        // A chat template's first tokens match every entry: only a request that goes on from most of one renews its age.
-        if (arcReuse(deliverable, e.tokens.len)) {
-            e.last_used = self.bumpCounter();
-            e.touched_ms = crt.monotonicMs();
-        }
+        const part_before_restore = e.part_used;
+        self.noteRestore(e, deliverable);
         // Identity of the entry this request runs on: evicting it frees nothing (shared buffers).
         self.last_restored_used = e.last_used;
         self.last_restored_shared = m.shared;
@@ -2755,7 +2754,10 @@ pub const HotPrefixCache = struct {
             // clamp needs the entry live) and would otherwise shield a fully reclaimable entry from
             // the admission pass. The LRU hand-back takes the same `ssd_first` gate as the lien decline.
             self.last_restored_used = null;
-            if (self.ssd_first) e.last_used = used_before_restore;
+            if (self.ssd_first) {
+                e.last_used = used_before_restore;
+                e.part_used = part_before_restore;
+            }
             log.info("  [hot-cache] hybrid miss (no checkpoint ≤ {d} of {d}); cold prefill\n", .{ m.shared, prompt_ids.len });
             return .{ .matched = 0, .full_match = false };
         }
@@ -3222,6 +3224,13 @@ pub const HotPrefixCache = struct {
     fn touch(self: *HotPrefixCache, e: *Entry) void {
         e.last_used = self.bumpCounter();
         e.touched_ms = crt.monotonicMs();
+    }
+
+    /// A chat template's first tokens match every entry: only a restore of most of one renews its age.
+    fn noteRestore(self: *HotPrefixCache, e: *Entry, n: usize) void {
+        if (arcReuse(n, e.tokens.len)) return self.touch(e);
+        e.part_used = self.bumpCounter();
+        e.part_ms = crt.monotonicMs();
     }
 
     fn makeModuleRoom(self: *HotPrefixCache, bytes: u64, cache_key: u64, arc_incoming: ?ArcList) bool {
@@ -4403,12 +4412,12 @@ pub const HotPrefixCache = struct {
         const now = if (past_quiet) crt.monotonicMs() else 0;
         for (self.entries.items, 0..) |*e, i| {
             if (!e.disk_dirty or e.checked_out_by != null) continue;
-            if (past_quiet and now - e.touched_ms < if (e.module != null) self.module_quiet_ms else self.native_quiet_ms) continue;
+            if (past_quiet and now - @max(e.touched_ms, e.part_ms) < if (e.module != null) self.module_quiet_ms else self.native_quiet_ms) continue;
             const b = best orelse {
                 best = i;
                 continue;
             };
-            if ((e.last_used > self.entries.items[b].last_used) == newest) best = i;
+            if ((lastRead(e) > lastRead(&self.entries.items[b])) == newest) best = i;
         }
         return best;
     }
@@ -4487,9 +4496,13 @@ pub const HotPrefixCache = struct {
         return false;
     }
 
+    fn lastRead(e: *const Entry) u64 {
+        return @max(e.last_used, e.part_used);
+    }
+
     fn nativeSupersedes(newer: *const Entry, older: *const Entry, chunk: usize) bool {
         if (newer == older or newer.module != null or newer.has_tools != older.has_tools) return false;
-        if (newer.last_used < older.last_used or newer.tokens.len < older.tokens.len) return false;
+        if (lastRead(newer) < lastRead(older) or newer.tokens.len < older.tokens.len) return false;
         const shared = std.mem.indexOfDiff(u32, newer.tokens, older.tokens) orelse older.tokens.len;
         return shared + chunk > older.tokens.len;
     }
@@ -13735,6 +13748,47 @@ test "HotPrefixCache: an entry ages while new chats share only the template's fi
     var off: usize = 0;
     _ = try hc.lookupAndRestore(&kv, &off, null, s, &next, false, &.{}, null, null);
     try testing.expect(hc.entries.items[0].last_used > used);
+}
+
+test "HotPrefixCache: a restore of part of an entry leaves its age, and what the SSD is owed still counts it" {
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path: [512]u8 = undefined;
+    const base = path[0..try tmp.dir.realPath(testing.io, &path)];
+    var hc = HotPrefixCache.init(testing.allocator, 3);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "part-read", 0, 128);
+    defer hc.deinit();
+    var source = try KVCache.init(testing.allocator, 1);
+    defer source.deinit();
+    try testFillCache(&source, s, 1, 800);
+    var long: [800]u32 = undefined;
+    for (&long, 0..) |*t, i| t.* = @intCast(i + 7);
+    // Shares all but its last chunk with the long one, so it is owed only while it is the newer of the two.
+    var owed: [512]u32 = @splat(3);
+    @memcpy(owed[0..400], long[0..400]);
+    _ = try hc.commit(&source, &long, false);
+    while (hc.disk_dirty) hc.flushPendingDisk(s);
+    hc.native_quiet_ms = 60_000;
+    _ = try hc.commit(&source, &owed, false);
+    for (hc.entries.items) |*e| e.touched_ms -= 60_001;
+    try testing.expect(hc.owedEntryIndex(false, true) != null);
+
+    var restored = try KVCache.init(testing.allocator, 1);
+    defer restored.deinit();
+    var off: usize = 0;
+    // 299 of 512 tokens: the quiet period starts again.
+    for (hc.entries.items) |*e| if (e.tokens.len == 512) {
+        const used = e.last_used;
+        hc.noteRestore(e, 299);
+        try testing.expectEqual(used, e.last_used);
+    };
+    try testing.expect(hc.owedEntryIndex(false, true) == null);
+    // 499 of 800: the long one is the newer record again.
+    try testing.expectEqual(@as(usize, 499), (try hc.lookupAndRestore(&restored, &off, null, s, long[0..500], false, &.{}, null, null)).matched);
+    try testing.expect((try testEntryFor(&hc, &long)).last_used < (try testEntryFor(&hc, &owed)).last_used);
+    var now: i64 = 0;
+    try testing.expectEqual(@as(u32, 0), shutdownPersist(&.{.{ .hc = &hc, .s = s }}, TestStepClock{ .now = &now, .step = 0 }, 1_000_000).written);
 }
 
 test "HotPrefixCache module: a cut renews its entry's age only when it takes most of it" {
