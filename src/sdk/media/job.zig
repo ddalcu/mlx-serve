@@ -96,8 +96,9 @@ pub const Body = struct {
     }
 };
 
-/// What the GPU can still take: Metal's working set less live MLX memory.
+/// What the GPU can still take: Metal's working set less live MLX memory; without a GPU no limit is known.
 pub fn gpuHeadroom() u64 {
+    if (mlx.noGpuBackend()) return std.math.maxInt(u64);
     return mlx.maxRecommendedWorkingSet() -| system.memoryNow().active;
 }
 

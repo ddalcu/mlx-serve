@@ -628,7 +628,7 @@ pub const Engine = struct {
         errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
-            .s = mlx.mlx_default_gpu_stream_new(),
+            .s = mlx.gpuStream(),
             .cfg = undefined,
             .gen = .{},
             .vae_parsed = undefined,
