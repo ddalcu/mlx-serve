@@ -381,7 +381,7 @@ test "a load takes the room of the oldest prompts before it unloads or refuses: 
             .check => {
                 system.memoryOverrides().device_working_set = 1 << 50;
                 system.memoryOverrides().load_available = loadRequirementBytes(64 * MIB) - c.short * MIB;
-                _ = @import("preflight.zig").availForLoad(&t.sch, 64 * MIB);
+                _ = @import("preflight.zig").availAfterYield(&t.sch, 64 * MIB);
             },
         }
         try t.expectHeld(1, c.left);

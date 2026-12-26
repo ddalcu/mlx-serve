@@ -57,7 +57,7 @@ const modelDiskBytes = @import("runtime/preflight.zig").modelDiskBytes;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
 const committedTextBytes = @import("runtime/preflight.zig").committedTextBytes;
-const availForLoad = @import("runtime/preflight.zig").availForLoad;
+const availAfterYield = @import("runtime/preflight.zig").availAfterYield;
 const memInsufficientForLoad = @import("runtime/preflight.zig").memInsufficientForLoad;
 const declineAccel = @import("runtime/preflight.zig").declineAccel;
 const mtpSidecarDiskBytes = @import("runtime/preflight.zig").mtpSidecarDiskBytes;
@@ -144,7 +144,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const drafter_bytes: u64 = if (sidecar.len == 0 or dflash_mod.probeIsDspine2(sch.io, sch.allocator, sidecar)) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
         const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
         const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
-        const avail_bytes = availForLoad(sch, weights_bytes);
+        const avail_bytes = availAfterYield(sch, weights_bytes);
         log.info("[preflight] weights ~{d:.2} GB, available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(model_bytes)) / gb,
             @as(f64, @floatFromInt(avail_bytes)) / gb,
@@ -1093,7 +1093,7 @@ fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
     if (scheduler_mod.skip_mem_preflight) return billed;
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
     const with = billed + mtp_bytes + coarse_bytes;
-    if (!memInsufficientForLoad(with, availForLoad(sch, with))) return billed;
+    if (!memInsufficientForLoad(with, availAfterYield(sch, with))) return billed;
     return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
 }
 

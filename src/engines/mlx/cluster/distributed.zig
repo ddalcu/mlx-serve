@@ -3279,7 +3279,7 @@ fn workerTensorPreflight(io: std.Io, dir: []const u8, config: *model_mod.ModelCo
     const bytes = try pluginRankBytes(dir, config, sh) orelse return;
     config.resident_bill = bytes;
     if (pl.skip_mem_preflight) return;
-    const avail = preflight.availNow(null, io, bytes);
+    const avail = preflight.availForLoad(null, io, bytes);
     if (preflight.memInsufficientForLoad(bytes, avail)) {
         log.err("[preflight] worker rank {d}/{d} needs {d} bytes including headroom, available {d}\n", .{ sh.rank, sh.size, preflight.loadRequirementBytes(bytes), avail });
         return error.InsufficientMemory;

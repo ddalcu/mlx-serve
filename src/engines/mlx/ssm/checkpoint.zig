@@ -51,12 +51,6 @@ pub const SSMCheckpoint = struct {
     /// in `ssmRestore`.
     layers: []SSMCacheEntrySnapshot,
 
-    /// The same for every `shareSsmCheckpoint` of it.
-    pub fn id(self: *const SSMCheckpoint) usize {
-        for (self.layers) |l| for ([_]mlx.mlx_array{ l.ssm_state, l.conv_state }) |a| if (a.ctx != null) return mlx.arrayId(a);
-        return 0;
-    }
-
     pub fn deinit(self: *SSMCheckpoint, allocator: std.mem.Allocator) void {
         for (self.layers) |*l| ssmSnapshotDeinit(l);
         allocator.free(self.layers);

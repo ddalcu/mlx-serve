@@ -288,17 +288,9 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 /// model that fit comfortably inside the ~6.4 GB process limit.
 /// `gpu_limit` = Metal's working-set limit (0 = unknown): a lowered `iogpu.wired_limit_mb` makes
 /// it bind below free RAM, and weights past it OOM in warmup instead of refusing by name.
-/// Memory a load of `need` bytes can use. A load that would be refused makes the resident media cache let go first,
-/// then old prompts, and the figure is read again.
-pub fn availForLoad(sch: *Scheduler, need: u64) u64 {
-    const avail = availNow(sch.registry, sch.io, need);
-    const want = loadRequirementBytes(need);
-    if (!memInsufficientForLoad(need, avail) or (loadGpuLimit() > 0 and want > loadGpuLimit())) return avail;
-    return if (cache_budget.yieldForLoad(sch, want - avail) > 0) availNow(sch.registry, sch.io, need) else avail;
-}
-
-/// The same without prompts to give: a tensor worker, which has no registry either, asks this alone.
-pub fn availNow(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
+/// Memory a load of `need` bytes can use. A resident media cache is opportunistic, so a load that
+/// would be refused makes it let go first and the figure is read again. A tensor worker has no registry.
+pub fn availForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
     var avail = loadAvail(io);
     if (memInsufficientForLoad(need, avail)) {
         const released = if (registry) |r| r.releaseMediaSets(io, null) else 0;
@@ -309,6 +301,14 @@ pub fn availNow(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: 
     }
     if (!waitForUnload(need, avail, model_registry_mod.generations().last_unload, model_registry_mod.monotonicMs())) return avail;
     return settledAvail(need, avail, io, loadAvail, pauseLoadAvail);
+}
+
+/// `availForLoad`, read again once old prompts have left where the load would be refused without.
+pub fn availAfterYield(sch: *Scheduler, need: u64) u64 {
+    const avail = availForLoad(sch.registry, sch.io, need);
+    const want = loadRequirementBytes(need);
+    if (!memInsufficientForLoad(need, avail) or (loadGpuLimit() > 0 and want > loadGpuLimit())) return avail;
+    return if (cache_budget.yieldForLoad(sch, want - avail) > 0) availForLoad(sch.registry, sch.io, need) else avail;
 }
 
 const UNLOAD_SETTLE_MS = model_registry_mod.UNLOAD_SETTLE_MS;
@@ -984,10 +984,10 @@ test "availForLoad: only a load that would be refused makes media residency let 
     video.media_plugin = &engine;
     defer video.media_plugin = null;
     registry.noteMediaBytes(testing.io, video, 0, 1000);
-    _ = availNow(registry, testing.io, 1); // fits anywhere: the cache stays
+    _ = availForLoad(registry, testing.io, 1); // fits anywhere: the cache stays
     try std.testing.expectEqual(@as(u64, 1000), held.bytes);
     try std.testing.expectEqual(@as(u64, 1000), video.bytes_live);
-    _ = availNow(registry, testing.io, 1 << 50); // can never fit: the cache is released before the refusal
+    _ = availForLoad(registry, testing.io, 1 << 50); // can never fit: the cache is released before the refusal
     try std.testing.expectEqual(@as(u64, 0), held.bytes);
     // The next job reads the set again and counts it once.
     held.bytes = 1000;

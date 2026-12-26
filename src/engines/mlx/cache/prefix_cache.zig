@@ -557,11 +557,19 @@ const Entry = struct {
     over_budget: bool = false,
     /// Place in line of the first waiting request that goes on from this entry (`awaitEntry`), 0 = none.
     awaited: u32 = 0,
-    /// Not to be had by who looks for room now. Set only while `budget.markInUse`'s caller does.
-    in_use: bool = false,
+    /// Set while somebody looks for room (`budget.markInUse`): a `shared` one can leave but may give nothing back.
+    hold: enum { none, shared, stays } = .none,
 
     fn stays(e: *const Entry) bool {
-        return e.checked_out_by != null or e.in_use;
+        return e.checked_out_by != null or e.hold == .stays;
+    }
+
+    /// Whether a prompt of `ids` can hold buffers of this entry: they go on from one start, as long as the shortest a
+    /// restore takes. That they do is not known: MLX names no buffer through mlx-c, and a plugin's state is opaque.
+    fn mayShare(e: *const Entry, ids: []const u32) bool {
+        var n = @min(MIN_CANCELLED_COMMIT_TOKENS, e.tokens.len, ids.len);
+        for (e.ssm_checkpoints orelse &.{}) |*cp| n = @min(n, cp.pos);
+        return std.mem.eql(u32, e.tokens[0..n], ids[0..n]);
     }
 };
 
@@ -5327,69 +5335,66 @@ pub const HotPrefixCache = struct {
         return 0;
     }
 
-    /// What comes back when the entries that can leave do, or with `all` every one. A split start and an inherited
-    /// checkpoint are billed to each entry that has them: here they count once, and not while one that stays has them.
+    /// What surely comes back when all entries that can leave do: of those that may share buffers only the largest counts,
+    /// and none marked. `all`: as if no request had taken one over.
     pub fn leavingBytes(self: *const HotPrefixCache, all: bool) u64 {
-        var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
-        defer seen.deinit(self.allocator);
         var bytes: u64 = 0;
-        for ([_]bool{ true, false }) |staying| for (self.entries.items) |*e| {
-            if (staying != (!all and e.stays())) continue;
-            var twice: u64 = 0;
-            const id, const start = e.snapshot.start();
-            if (seen.fetchPut(self.allocator, id, {}) catch null) |_| twice += start;
-            for (e.ssm_checkpoints orelse &.{}) |*cp| {
-                if (seen.fetchPut(self.allocator, cp.id(), {}) catch null) |_| twice += ssmCheckpointBytes(cp);
+        next: for (self.entries.items, 0..) |*e, i| {
+            if (e.hold != .none or (!all and e.stays())) continue;
+            for (self.entries.items, 0..) |*o, j| {
+                const larger = o.kv_bytes > e.kv_bytes or (o.kv_bytes == e.kv_bytes and j < i);
+                if (larger and (o.mayShare(e.tokens) or e.mayShare(o.tokens))) continue :next;
             }
-            if (!staying) bytes += e.kv_bytes -| twice;
-        };
+            bytes +|= e.kv_bytes;
+        }
         return bytes;
     }
 
-    /// When the entry that leaves next was last used, an awaited one after all others; null when none can leave.
+    /// The entry that leaves next for any model's work, an awaited one after all others.
+    fn leavesNext(self: *const HotPrefixCache) ?usize {
+        return self.lruIndexWithFilter(null, null, false, false, null) orelse self.lastAwaited(null);
+    }
+
+    /// When the entry that leaves next was last used, later than any for an awaited one; null when none can leave.
     pub fn nextLeaves(self: *const HotPrefixCache) ?i64 {
-        const e = &self.entries.items[self.admissionVictim(null) orelse return null];
+        const e = &self.entries.items[self.leavesNext() orelse return null];
         return if (e.awaited > 0) std.math.maxInt(i64) - @as(i64, e.awaited) else e.touched_ms;
     }
 
-    /// Drops the entry `nextLeaves` named for another model's work.
     pub fn evictNext(self: *HotPrefixCache) bool {
-        self.evictAt(self.admissionVictim(null) orelse return false, "making room");
+        self.evictAt(self.leavesNext() orelse return false, "making room");
         return true;
     }
 
-    /// Only this model's own prompts give up an SSD write that is owed (`evictForAdmission`): the state would be lost.
-    /// Nor does a state come back while the request that read it answers: they share its buffers.
+    /// Only `evictForAdmission`, for this model's own prompt, gives up an SSD write that is owed: the state would be lost.
     pub fn markOwed(self: *HotPrefixCache) void {
-        for (self.entries.items) |*e| if (self.entryExportOwed(e) or (if (e.module) |m| m.answering else false)) {
-            e.in_use = true;
+        for (self.entries.items) |*e| if (self.entryExportOwed(e)) self.markStays(e.id);
+        for ([_]?PendingDiskFlush{ self.finishing_disk, self.pending_disk }) |parked| if (parked) |p| self.markShared(p.tokens);
+    }
+
+    /// Marks what something that goes on from `ids` may hold too.
+    pub fn markShared(self: *HotPrefixCache, ids: []const u32) void {
+        for (self.entries.items) |*e| if (e.hold == .none and e.mayShare(ids)) {
+            e.hold = .shared;
         };
     }
 
-    /// What `markOwed` keeps, and what left RAM's entries but is held until it is written.
-    pub fn owedBytes(self: *const HotPrefixCache) u64 {
-        var bytes = self.residentBytes() -| self.current_kv_bytes;
-        for (self.entries.items) |*e| if (self.entryExportOwed(e)) {
-            bytes +|= e.kv_bytes;
-        };
-        return bytes;
-    }
-
-    pub fn markInUse(self: *HotPrefixCache, entry_id: u64) void {
+    pub fn markStays(self: *HotPrefixCache, entry_id: u64) void {
         for (self.entries.items) |*e| if (e.id == entry_id) {
-            e.in_use = true;
+            self.markShared(e.tokens);
+            e.hold = .stays;
         };
     }
 
     /// Marks what a waiting request would restore, when it shares what the guard goes by (`prefixFingerprint`).
     pub fn markWaiting(self: *HotPrefixCache, l: Lookup) void {
         for (self.waitingMatches(l)) |match| if (match) |m| if (m.shared >= DIGEST_PREFIX_TOKENS) {
-            self.entries.items[m.idx].in_use = true;
+            self.markStays(self.entries.items[m.idx].id);
         };
     }
 
-    pub fn clearInUse(self: *HotPrefixCache) void {
-        for (self.entries.items) |*e| e.in_use = false;
+    pub fn clearHolds(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| e.hold = .none;
     }
 
     /// Bytes an eviction pass can prove it will get back: the residency minus the largest
@@ -5542,7 +5547,7 @@ pub const HotPrefixCache = struct {
         return report;
     }
 
-    pub fn evictForAdmission(self: *HotPrefixCache, protect: ?u64) bool {
+    fn evictForAdmission(self: *HotPrefixCache, protect: ?u64) bool {
         if (self.finishing_disk) |p| if (p.module != null) {
             self.cancelPendingModule(&self.finishing_disk, .memory_pressure);
             return true;
@@ -5551,13 +5556,10 @@ pub const HotPrefixCache = struct {
             self.cancelPendingModule(&self.pending_disk, .memory_pressure);
             return true;
         };
-        self.evictAtWithCancellation(self.admissionVictim(protect) orelse return false, "making room", .memory_pressure);
+        const idx = self.lruIndexWithFilter(protect, null, true, false, null) orelse
+            self.lruIndexWithFilter(protect, null, false, false, null) orelse return self.evictAwaited(protect);
+        self.evictAtWithCancellation(idx, "admitting a long prefill", .memory_pressure);
         return true;
-    }
-
-    fn admissionVictim(self: *const HotPrefixCache, protect: ?u64) ?usize {
-        return self.lruIndexWithFilter(protect, null, true, false, null) orelse
-            self.lruIndexWithFilter(protect, null, false, false, null) orelse self.lastAwaited(protect);
     }
 
     fn evictAwaited(self: *HotPrefixCache, protect: ?u64) bool {
@@ -14108,14 +14110,7 @@ test "HotPrefixCache module: an entry that outruns the prompt or leaves it is re
     try testing.expectEqual(@as(usize, 1200), cache.findWholeModuleMatch(binding, &far, false, &.{}, null, dense).?.n);
     // So a waiting request holds both.
     cache.markWaiting(.{ .ids = &far, .binding = binding });
-    for (cache.entries.items) |*e| try testing.expect(e.in_use);
-    // A state gives other work nothing while the request that read it answers.
-    cache.clearInUse();
-    for (cache.entries.items) |*e| {
-        cache.holdModuleBoundary(.{ .entry_id = e.id }, true);
-        cache.markOwed();
-        try testing.expectEqual(e.id == cache.entries.items[0].id, cache.leavingBytes(false) > 0);
-    }
+    for (cache.entries.items) |*e| try testing.expect(e.hold == .stays);
 }
 
 test "HotPrefixCache module: a keyed request is never restored through a cut, a plain one with the same shape still is" {
@@ -16687,7 +16682,8 @@ test "another model's work leaves what the SSD still owes, and neither its plan 
     var bound: plugin_driver.Bound = undefined;
     var xfm: transformer_mod.Transformer = undefined;
     const binding = fake.bind(&bound, &xfm);
-    const ids = [_][513]u32{ ModuleDiskTest.ids(700), ModuleDiskTest.ids(1700) };
+    var ids = [_][513]u32{ ModuleDiskTest.ids(700), ModuleDiskTest.ids(1700) };
+    @memcpy(ids[1][0..300], ids[0][0..300]);
     var snaps = [_]ModuleFake.Snap{ ModuleDiskTest.snap(&fake, ids[0][0..512]), ModuleDiskTest.snap(&fake, ids[1][0..512]) };
     var t: budget.TwoModels = .{};
     try t.init(0);
@@ -16697,20 +16693,19 @@ test "another model's work leaves what the SSD still owes, and neither its plan 
     hc.* = try ModuleDiskTest.init(&tmp, 4);
     for (&snaps) |*snap| _ = try snap.put(hc, binding, &.{});
     hc.evictAt(1, "test: park exporting entry");
-    for ([_]@TypeOf(t.model[0].state){ .evicting, .ready }) |state| { // picked by a load and not freed yet, or serving
-        t.model[0].state = state;
+    for ([_]bool{ false, true }) |owed| { // one that is written may share its start with the parked one
+        hc.entries.items[0].disk_dirty = owed;
         budget.publishHotCacheResidency(&t.sch);
-        try testing.expectEqual(0, budget.hotCacheRoomFor(&t.sch, &t.cfg[1], &.{1}).reclaimable);
+        try testing.expectEqual(0, t.model[0].cache_leaves.load(.monotonic));
     }
-    try testing.expectEqual(0, t.model[0].cache_leaves.load(.monotonic));
     for ([_]u64{ hc.residentBytes(), 0 }, &t.cfg) |bytes, *cfg| try testing.expectEqual(bytes, budget.hotCacheRoomFor(&t.sch, cfg, &.{1}).reclaimable);
     for ([_]usize{ 1, 0 }, [_]usize{ 1, 0 }) |m, left| {
         const asks = try t.request(m, &.{1});
         defer asks.deinit();
-        _ = budget.yieldCaches(&t.sch, 1, asks);
+        try testing.expectEqual(0, budget.yieldCaches(&t.sch, 1, asks));
+        while (m == 0 and hc.evictForAdmission(null)) {}
         try testing.expectEqual(left, hc.entries.items.len);
         try testing.expectEqual(left, @intFromBool(hc.finishing_disk != null));
-        for (hc.entries.items) |*e| try testing.expect(hc.entryExportOwed(e));
     }
 }
 

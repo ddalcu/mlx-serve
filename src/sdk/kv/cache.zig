@@ -188,13 +188,6 @@ pub const KVCache = struct {
         return self.min_split_prefix orelse splitPrefixMin(naxAvailable());
     }
 
-    /// Whether rows of the entry this cache was restored from are still read here: until the first write, or for good
-    /// behind a split prefix.
-    pub fn sharesRestored(self: *const KVCache) bool {
-        for (self.entries) |*e| if (e.initialized and (e.shared_view or e.prefix_len > 0)) return true;
-        return false;
-    }
-
     /// Whether a warm restore of `matched` tokens will freeze its prefix read-only on first write
     /// instead of copying the full prefix buffer (used by admission billing).
     pub fn willSplitSharedPrefix(self: *const KVCache, matched: usize) bool {
@@ -1796,19 +1789,6 @@ pub const KVCacheSnapshot = struct {
             }
         }
         return total;
-    }
-
-    /// What its buffers have in common with a snapshot that froze them as its start (`prefix_len`), or froze the same:
-    /// the first layer's id, which names them for all layers, and their bytes.
-    pub fn start(self: *const KVCacheSnapshot) struct { usize, u64 } {
-        var id: usize = 0;
-        var total: u64 = 0;
-        for (self.entries) |e| if (e.initialized) {
-            const keys, const values = if (e.prefix_len > 0) .{ e.prefix_keys, e.prefix_values } else .{ e.keys, e.values };
-            if (id == 0) id = mlx.arrayId(keys);
-            total += arrayBytes(keys) + arrayBytes(values);
-        };
-        return .{ id, total };
     }
 
     /// Shortest length this snapshot restores to: a sliding ring must still hold the window

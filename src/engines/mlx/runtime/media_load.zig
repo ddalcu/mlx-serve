@@ -11,7 +11,7 @@ const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const mediaBill = @import("preflight.zig").mediaBill;
 const genLoadResidentBytes = @import("preflight.zig").genLoadResidentBytes;
-const availForLoad = @import("preflight.zig").availForLoad;
+const availAfterYield = @import("preflight.zig").availAfterYield;
 const yieldForLoad = @import("../cache/budget.zig").yieldForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
@@ -43,7 +43,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         const peak = gen_mod.estimatePeakResidentBytes(sch.io, params.model_dir, backend_type);
         const page = mlx.weightsPage();
         const bill = mediaBill(peak, if (page) gen_mod.sumSafetensorsAt(sch.io, params.model_dir) else 0, page);
-        const avail = availForLoad(sch, bill.ram);
+        const avail = availAfterYield(sch, bill.ram);
         const gb = 1024.0 * 1024.0 * 1024.0;
         log.info("[preflight] media peak ~{d:.2} GB (staged residency), available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(peak)) / gb,
@@ -84,7 +84,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         log.err("[gen] no media plugin claims the {s} pack at {s}\n", .{ @tagName(modality), params.model_dir });
         return error.UnsupportedMediaPack;
     };
-    const active_before = system.memoryNow().active;
+    const active_before = if (mlx.cudaAvailable()) system.memoryNow().active else 0;
     entry.media_plugin = try plugin_engine.Engine.load(sch.io, sch.allocator, params.model_dir, t, mlx.mlx_default_gpu_stream_new());
 
     // Install stub CPU state (infallible from here).

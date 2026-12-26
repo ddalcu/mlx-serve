@@ -1449,6 +1449,15 @@ pub const ModelRegistry = struct {
         return bytes;
     }
 
+    /// Whether somebody holds another loaded model than `job`.
+    pub fn heldBeside(self: *ModelRegistry, io: std.Io, job: *const LoadedModel) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.* != job and e.*.state == .ready and e.*.refcount.load(.acquire) > 0) return true;
+        return false;
+    }
+
     /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
     /// as make it fit, none when it already fits or when even all of them cannot. Marks each
     /// `.evicting` into `out`. Engines serving mmapped files (llama.cpp) are skipped: their
