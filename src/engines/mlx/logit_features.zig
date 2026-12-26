@@ -69,9 +69,9 @@ pub fn toolNameTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     if (gen.has_pending_token and w.at == null) return releaseNameWindow(slot, gen, w);
     const node = w.after(w.at, try gen.upcomingToken()) orelse return releaseNameWindow(slot, gen, w);
     if (!generate_mod.forcedBoundaryCanContinue(gen.completion_tokens, gen.max_tokens, 2)) return releaseNameWindow(slot, gen, w);
-    if (w.buildMask(node) == 0) return releaseNameWindow(slot, gen, w);
-    w.dirty = true;
-    if (!gen.has_pending_logits) _ = try gen.seedPendingLogits(slot.allocator);
+    const allowed = w.buildMask(node);
+    if (allowed == 0) return releaseNameWindow(slot, gen, w);
+    if (!gen.has_pending_logits and !try gen.seedPendingLogits(slot.allocator)) w.dirty = true;
     var masked = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(masked);
     try applyGrammarMask(slot.allocator, &masked, gen.pending_logits, w.mask, gen.xfm.s);
@@ -82,19 +82,20 @@ pub fn toolNameTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     try mlx.check(mlx.mlx_array_item_int32(&v, lazy));
     const r = try gen.commitForcedTokens(slot.allocator, &.{@intCast(v)});
     defer slot.allocator.free(r.emitted);
+    if (!r.dflash_synced) w.dirty = true;
+    log.debug("[tool-name] window token {d} of {d} allowed\n", .{ v, allowed });
     publishForced(slot, gen, r.emitted);
     if (r.stopped) finishSlot(sch, slot, gen.finish_reason);
     return true;
 }
 
-/// Leave the window: spec decode resumes where its state survived the plain forwards (`commitForcedTick`'s rule),
-/// except that a model-free mode (PLD) keeps running.
+/// Leave the window after forwards a drafter did not see: an MTP head re-seeds (`commitForcedTick`'s rule); one that
+/// cannot, or a draft model, decodes regular; a model-free mode (PLD) keeps running.
 fn releaseNameWindow(slot: *Slot, gen: *Generator, w: *generate_mod.NameWindow) !bool {
     if (!w.dirty) return false;
     w.dirty = false;
-    log.debug("[tool-name] call name held to the declared tools at {d} generated tokens\n", .{gen.generated_ids.items.len});
-    if (gen.dflash != null or try gen.mtpResumeAfterForced(slot.allocator)) return false;
-    if (gen.drafter != null) {
+    if (try gen.mtpResumeAfterForced(slot.allocator)) return false;
+    if (gen.mtp != null or gen.drafter != null) {
         gen.spec_disabled_runtime = true;
         gen.spec_disable_reason = .tool_choice;
     }

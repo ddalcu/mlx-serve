@@ -17,7 +17,7 @@ pub const NameWindow = struct {
     at: ?u32 = null,
     /// How far into the published ids the window has looked.
     cursor: usize = 0,
-    /// A window tick committed a token since the last release (spec resumes at the release).
+    /// A window forward ran that no drafter saw: spec decode re-syncs when the window releases.
     dirty: bool = false,
 
     /// `spellings` are the bytes after the opener up to and including each name's terminator.

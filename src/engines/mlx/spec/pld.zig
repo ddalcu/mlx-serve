@@ -659,6 +659,20 @@ test "pldRollbackStrategy: picks pure_attn_truncate, gdn_truncate, or snapshot a
     try t.expectEqual(PldRollback.gdn_truncate, pldRollbackStrategyFor(false, false, &cfg, true, &ctx));
 }
 
+test "pld greedy verify stops at a tool-call opener and leaves it pending" {
+    const t = std.testing;
+    var w: @import("../../../sdk/request/name_window.zig").NameWindow = .{ .opener_id = 7, .nodes = &.{}, .token_bytes = undefined, .mask = &.{} };
+    var gen: Generator = undefined;
+    gen.sampling = .{};
+    const draft = [_]u32{ 3, 7, 11, 2 };
+    const ids = [_]i32{ 3, 7, 11, 2, 9 };
+    try t.expectEqual(@as(?usize, null), gen.toolOpenerCut(&draft));
+    gen.sampling.tool_window = &w;
+    const got = matchGreedyVerifyIds(&ids, draft[0 .. gen.toolOpenerCut(&draft) orelse draft.len], 0, 100);
+    try t.expectEqual(@as(u32, 1), got.accepted);
+    try t.expectEqual(@as(u32, 7), got.next_token);
+}
+
 test "pld collective greedy verify matches per-row argmax acceptance and correction token" {
     // Bar: collective verifyArgmax over [1, 1+m, V] matches per-row argmax across full, partial, and zero accepts.
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
