@@ -5,7 +5,7 @@
 # its own documents. [1] turn 2 is warm (cached_tokens > 1000); [2] six docs keyed "batch", turn 3 still warm; [3] every
 # sweep eviction names the batch key; [4] six unkeyed, system-less docs, turn 4 still warm; [5] that control sweep
 # evicts key-0 entries; [6] on a 2-entry cache that serves one request at a time, conversation A's next turn waits while
-# C answers: C's save evicts B, not A (the log tells whether A came long before that save; if not, again with a longer C).
+# C answers: C's save evicts B, not A (the log's times tell whether A was in line by then).
 # Only the NEWEST conversation entry is the bar (a turn may evict its own stale entry; a tie between groups falls back to
 # plain LRU).
 #
@@ -121,12 +121,13 @@ else
     echo -e "${RED}FAIL${NC} [5] no key=0 eviction during the anonymous sweep"; grep 'evicted LRU' "$LOGFILE"; FAIL=1
 fi
 
-kill $SERVER_PID 2>/dev/null || true
-wait $SERVER_PID 2>/dev/null || true
-"$BINARY" --model "$MODEL" --serve --port "$PORT" --host 127.0.0.1 --prefix-cache-entries 2 --no-batched-decode --prefix-cache-disk off --log-level info ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
-SERVER_PID=$!
-srv_wait_health "$BASE" 90 1 || { echo -e "${RED}FAIL${NC} [6] server did not become healthy"; tail -30 "$LOGFILE"; exit 1; }
-c6=$(python3 - "$BASE" "$LOGFILE" <<'PY'
+for n in 400 3200 25600; do # C's answer: longer, on a fresh server, when it was too short for A to come in its first half
+    kill $SERVER_PID 2>/dev/null || true
+    wait $SERVER_PID 2>/dev/null || true
+    "$BINARY" --model "$MODEL" --serve --port "$PORT" --host 127.0.0.1 --prefix-cache-entries 2 --no-batched-decode --prefix-cache-disk off --log-level info ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
+    SERVER_PID=$!
+    srv_wait_health "$BASE" 90 1 || { echo -e "${RED}FAIL${NC} [6] server did not become healthy"; tail -30 "$LOGFILE"; exit 1; }
+    c6=$(python3 - "$BASE" "$LOGFILE" "$n" <<'PY'
 import json, re, sys, threading, urllib.request
 def post(messages, n, **more):
     body = json.dumps({'messages': messages, 'max_tokens': n, 'temperature': 0, 'ignore_eos': True, **more}).encode()
@@ -138,25 +139,22 @@ def turn(messages):
     return reply['usage']
 def chat(topic):
     return [{'role': 'user', 'content': ' '.join(f'{topic} item {i} costs {i * 7 % 97} coins.' for i in range(40))}]
-def log(): return open(sys.argv[2], errors='replace').read()
-cached = -1
-for n in 400, 3200, 25600:
-    a, b, answers, mark = chat(f'apple{n}'), chat(f'birch{n}'), {}, len(log())
-    turn(a); turn(a); turn(b)
-    waiting = threading.Thread(target=lambda: answers.update(a=turn(a)))
-    with post(chat(f'copper{n}'), n, stream=True) as answer:
-        for _ in range(8): answer.readline()  # C is answering
-        waiting.start(); answer.read()
-    waiting.join()
-    at = {}  # what the log says of each request, in seconds of the day
-    for h, m, sec, who, what in re.findall(r'(\d\d):(\d\d):([\d.]+) INFO +#(\d+) +(prompt|\[hot-cache\] resident)=', log()[mark:]):
-        at.setdefault(what, {})[int(who)] = int(h) * 3600 + int(m) * 60 + float(sec)
-    last = max(at['prompt']); began, came, saved = at['prompt'][last - 1], at['prompt'][last], at['[hot-cache] resident'].get(last - 1, 0)
-    if answers and came - began < saved - came:  # logged is not yet in line, so not just before the save
-        cached = answers['a']['prompt_tokens_details']['cached_tokens']; break
-print(cached)
+def when(line):  # the log's time of a line, in seconds of the day
+    h, m, s = re.search(r'(\d\d):(\d\d):([\d.]+) INFO +' + line, open(sys.argv[2], errors='replace').read()).groups()
+    return int(h) * 3600 + int(m) * 60 + float(s)
+a, b, answers = chat('apple'), chat('birch'), {}
+turn(a); turn(a); turn(b)
+waiting = threading.Thread(target=lambda: answers.update(a=turn(a)))
+with post(chat('copper'), int(sys.argv[3]), stream=True) as c:
+    for _ in range(8): c.readline()  # C is answering
+    waiting.start(); c.read()
+waiting.join()
+began, came, saved = when('#4 +prompt='), when('#5 +prompt='), when(r'#4 +\[hot-cache\] resident=')
+print(answers['a']['prompt_tokens_details']['cached_tokens'] if came - began < saved - came else -1)
 PY
-)
+) || c6=-1
+    [ "$c6" = "-1" ] || break
+done
 if [ "$c6" = "-1" ]; then echo -e "${RED}FAIL${NC} [6] nothing tested: A's turn did not wait, or an answer failed"; tail -20 "$LOGFILE"; FAIL=1
 elif [ "$c6" -gt 300 ]; then echo -e "${GREEN}PASS${NC} [6] a waiting turn keeps its entry (cached_tokens=$c6)"
 else echo -e "${RED}FAIL${NC} [6] C's save evicted the entry A's waiting turn goes on from (cached_tokens=$c6)"; grep 'evicted LRU' "$LOGFILE"; FAIL=1; fi
