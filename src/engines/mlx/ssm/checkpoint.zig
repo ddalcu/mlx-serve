@@ -71,6 +71,67 @@ pub const SSMCheckpoint = struct {
 /// on hybrid archs. `materializedOwnedCopy` forces a fresh buffer; the copies
 /// are evaluated here, in one batch, so the parents' lifetimes end with the
 /// chunk's activation graph instead of with the cache entry.
+/// Snapshot one layer's live recurrent/PLE/QSA state at `pos` into freshly materialized buffers (owned by caller;
+/// free with `ssmSnapshotDeinit`).
+pub fn snapshotSsmLayer(s: mlx.mlx_stream, src: *const SSMCacheEntry, pos: usize) !SSMCacheEntrySnapshot {
+    var out: SSMCacheEntrySnapshot = .{
+        .conv_state = mlx.mlx_array_new(),
+        .ssm_state = mlx.mlx_array_new(),
+        .initialized = src.initialized,
+    };
+    errdefer ssmSnapshotDeinit(&out);
+    // Per-field null guards mirror `ssmSnapshot` — either state may
+    // legitimately be null (LFM2 gated_conv never sets ssm_state).
+    const live_conv = if (src.group) |g| (if (g.live and src.group_layer < g.layers.len) g.layers[src.group_layer].conv_state else src.conv_state) else src.conv_state;
+    const live_ssm = if (src.group) |g| (if (g.live and src.group_layer < g.layers.len) g.layers[src.group_layer].ssm_state else src.ssm_state) else src.ssm_state;
+    const live_ple = ssmLiveAux(src);
+    if (live_conv.ctx != null) {
+        const c = try ssmMaterializeLive(s, src, live_conv);
+        _ = mlx.mlx_array_free(out.conv_state);
+        out.conv_state = c;
+    }
+    if (live_ssm.ctx != null) {
+        const c = try ssmMaterializeLive(s, src, live_ssm);
+        _ = mlx.mlx_array_free(out.ssm_state);
+        out.ssm_state = c;
+    }
+    // PLE conv window (O(1), rides a GDN layer) is per-position state and
+    // belongs in every checkpoint. QSA indexer history (aux && !conv) is
+    // a prefix of one buffer — copying it at every stride is what OOM'd
+    // a 400k prefill while auto-context advertised 700k–1M. One copy is
+    // attached to the latest checkpoint after prefill.
+    const grouped_ple = src.group != null and src.group.?.live and src.group_layer < src.group.?.layers.len and src.group.?.layers[src.group_layer].aux_state.ctx != null;
+    if (grouped_ple or (src.aux_state.ctx != null and !ssmAuxIsQsaHistory(src))) {
+        out.aux_state = try ssmMaterializeLive(s, src, live_ple);
+    }
+    out.qsa_ratio = src.qsa_ratio;
+    if (!grouped_ple and ssmAuxIsQsaHistory(src)) {
+        out.qsa_rows = @intCast(pos);
+        if (src.aux_state.ctx != null) {
+            out.aux_state = try qsaLeftoverAt(src.aux_state, qsaHistoryRows(src), @intCast(pos), src.qsa_ratio, s);
+        }
+    }
+    out.ple_prev = src.ple_prev;
+    out.ple_prev_valid = src.ple_prev_valid;
+    return out;
+}
+
+/// Evaluate all materialized arrays in `layers` in one batch so parent graphs can be released.
+pub fn evalSnapshotLayers(layers: []const SSMCacheEntrySnapshot) !void {
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var count: usize = 0;
+    for (layers) |*l| {
+        inline for (.{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }) |arr| {
+            if (arr.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, arr);
+                count += 1;
+            }
+        }
+    }
+    if (count > 0) try mlx.check(mlx.mlx_eval(vec));
+}
+
 pub fn captureSsmCheckpoint(
     allocator: std.mem.Allocator,
     ssm_entries: []const SSMCacheEntry,
@@ -89,65 +150,10 @@ pub fn captureSsmCheckpoint(
         allocator.free(layers);
     }
     for (ssm_entries, 0..) |*src, i| {
-        var out: SSMCacheEntrySnapshot = .{
-            .conv_state = mlx.mlx_array_new(),
-            .ssm_state = mlx.mlx_array_new(),
-            .initialized = src.initialized,
-        };
-        errdefer ssmSnapshotDeinit(&out);
-        // Per-field null guards mirror `ssmSnapshot` — either state may
-        // legitimately be null (LFM2 gated_conv never sets ssm_state).
-        const live_conv = if (src.group) |g| (if (g.live and src.group_layer < g.layers.len) g.layers[src.group_layer].conv_state else src.conv_state) else src.conv_state;
-        const live_ssm = if (src.group) |g| (if (g.live and src.group_layer < g.layers.len) g.layers[src.group_layer].ssm_state else src.ssm_state) else src.ssm_state;
-        const live_ple = ssmLiveAux(src);
-        if (live_conv.ctx != null) {
-            const c = try ssmMaterializeLive(s, src, live_conv);
-            _ = mlx.mlx_array_free(out.conv_state);
-            out.conv_state = c;
-        }
-        if (live_ssm.ctx != null) {
-            const c = try ssmMaterializeLive(s, src, live_ssm);
-            _ = mlx.mlx_array_free(out.ssm_state);
-            out.ssm_state = c;
-        }
-        // PLE conv window (O(1), rides a GDN layer) is per-position state and
-        // belongs in every checkpoint. QSA indexer history (aux && !conv) is
-        // a prefix of one buffer — copying it at every stride is what OOM'd
-        // a 400k prefill while auto-context advertised 700k–1M. One copy is
-        // attached to the latest checkpoint after prefill.
-        const grouped_ple = src.group != null and src.group.?.live and src.group_layer < src.group.?.layers.len and src.group.?.layers[src.group_layer].aux_state.ctx != null;
-        if (grouped_ple or (src.aux_state.ctx != null and !ssmAuxIsQsaHistory(src))) {
-            out.aux_state = try ssmMaterializeLive(s, src, live_ple);
-        }
-        out.qsa_ratio = src.qsa_ratio;
-        if (!grouped_ple and ssmAuxIsQsaHistory(src)) {
-            out.qsa_rows = @intCast(pos);
-            if (src.aux_state.ctx != null) {
-                out.aux_state = try qsaLeftoverAt(src.aux_state, qsaHistoryRows(src), @intCast(pos), src.qsa_ratio, s);
-            }
-        }
-        out.ple_prev = src.ple_prev;
-        out.ple_prev_valid = src.ple_prev_valid;
-        layers[i] = out;
+        layers[i] = try snapshotSsmLayer(s, src, pos);
         built = i + 1;
     }
-    // Materialize all copies in one batch so the parent buffers can be
-    // released with the prefill chunk's graph. Without this eval the lazy
-    // copy node itself keeps the parent alive.
-    {
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var count: usize = 0;
-        for (layers) |*l| {
-            inline for (.{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }) |arr| {
-                if (arr.ctx != null) {
-                    _ = mlx.mlx_vector_array_append_value(vec, arr);
-                    count += 1;
-                }
-            }
-        }
-        if (count > 0) _ = mlx.mlx_eval(vec);
-    }
+    try evalSnapshotLayers(layers);
     return .{ .pos = pos, .layers = layers };
 }
 
@@ -167,12 +173,27 @@ pub const PromptCheckpoints = struct {
     low_anchors: usize = 0,
 
     pub fn sink(self: *PromptCheckpoints) CheckpointSink {
-        return .{ .ctx = self, .file = &fileOpaque };
+        return .{ .ctx = self, .file = &fileOpaque, .file_full = &fileFullOpaque };
     }
 
     fn fileOpaque(ctx: *anyopaque, pos: u64, states: []const abi.LayerState) anyerror!void {
         const self: *PromptCheckpoints = @ptrCast(@alignCast(ctx));
         return self.file(pos, states);
+    }
+
+    fn fileFullOpaque(ctx: *anyopaque, pos: u64, layers_ptr: *anyopaque, n_layers: usize) anyerror!void {
+        const self: *PromptCheckpoints = @ptrCast(@alignCast(ctx));
+        if (self.next >= self.positions.len or pos != self.positions[self.next]) return error.CheckpointNotPlanned;
+        if (n_layers != self.layers) return error.CheckpointLayer;
+        const src: [*]SSMCacheEntrySnapshot = @ptrCast(@alignCast(layers_ptr));
+        const cp_layers = try self.allocator.alloc(SSMCacheEntrySnapshot, n_layers);
+        @memcpy(cp_layers, src[0..n_layers]);
+        // Only free the copied slice on error: the caller retains ownership of the inner handles until filing succeeds.
+        errdefer self.allocator.free(cp_layers);
+        try evalSnapshotLayers(cp_layers);
+        const cp: SSMCheckpoint = .{ .pos = @intCast(pos), .layers = cp_layers };
+        try fileCheckpoint(self.allocator, self.list, cp, self.max, self.thin, self.low_anchors);
+        self.next += 1;
     }
 
     pub fn file(self: *PromptCheckpoints, pos: u64, states: []const abi.LayerState) !void {

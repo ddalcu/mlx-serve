@@ -1704,6 +1704,13 @@ const RowBuild = struct {
     ablated: Ablated = .{},
 };
 
+/// The flag a forward may poll to stop early. None on a paired rank: leaving a forward mid-way strands the peer
+/// in the next exchange.
+fn cancelPtr(b: *const Bound, ctx: *const ForwardCtx) ?*const u8 {
+    if (b.dist_peer != null) return null;
+    return if (ctx.cancel_flag) |cf| @ptrCast(&cf.raw) else null;
+}
+
 /// Builds `row`'s `Forward` for `ctx` over `token_ids` (shape `[1, rows]`, checked by the caller),
 /// exactly as `forward` builds its one row. `progress_allowed` is false on the group path: the
 /// prompt-progress pointer is per-solo-forward accounting, and a group call has no single reader.
@@ -1786,6 +1793,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
         .glp = ctx.glp,
+        .cancel = if (!progress_allowed or mode != .prefill) null else cancelPtr(b, ctx),
     };
 }
 
@@ -1872,6 +1880,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         intree.leave();
         if (!v.isOk()) {
             freeOut(&out, row.captured[0..row.n_captured]);
+            if (std.mem.eql(u8, v.why.slice(), "Cancelled")) return error.Cancelled;
             log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
             // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
             return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
@@ -4780,4 +4789,16 @@ test "plugin driver: a stale shard index cannot suppress resident weights" {
     // One named shard on disk makes the index valid, whatever else it names.
     try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{\"weight_map\":{\"w\":\"old.safetensors\",\"unused\":\"model.safetensors\"}}" });
     try t.expect(!keepsAny(t.io, t.allocator, &binding, dir));
+}
+
+test "plugin forward: a paired rank is handed no cancel flag" {
+    var flag: std.atomic.Value(bool) = .init(false);
+    var ctx: ForwardCtx = undefined;
+    ctx.cancel_flag = &flag;
+    var b: Bound = undefined;
+    b.dist_peer = null;
+    try std.testing.expect(cancelPtr(&b, &ctx) != null);
+    var peer: distributed.Peer = undefined;
+    b.dist_peer = &peer;
+    try std.testing.expect(cancelPtr(&b, &ctx) == null);
 }

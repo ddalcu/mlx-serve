@@ -25,6 +25,9 @@ pub const Entry = struct {
 pub const CheckpointSink = struct {
     ctx: *anyopaque,
     file: *const fn (ctx: *anyopaque, pos: u64, states: []const abi.LayerState) anyerror!void,
+    /// Optional in-tree hook for models whose checkpoints carry extra per-layer state (`aux_state`, `qsa_rows`,
+    /// `ple_prev`). Consumes the inner MLX handles on success; the caller always frees the outer slice buffer.
+    file_full: ?*const fn (ctx: *anyopaque, pos: u64, layers_ptr: *anyopaque, n_layers: usize) anyerror!void = null,
 };
 
 pub fn For(comptime E: type) type {

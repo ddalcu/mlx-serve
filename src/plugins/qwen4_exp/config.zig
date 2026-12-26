@@ -143,6 +143,7 @@ pub const Config = struct {
 
     // The Qwen3-VL tower and its M-RoPE.
     qwen_vision: bool = false,
+    stream_experts: bool = false,
     /// Qwen4 and Qwen4-MoE: the template's default effort is high, so thinking is on unless a request says otherwise.
     thinks_by_default: bool = false,
     qv_depth: u32 = 0,
@@ -782,8 +783,21 @@ pub fn parseInto(c: *Config, dir: *const abi.PackDir, config_json: []const u8, s
     c.embedded_ngram = indexNamesNgramShards(dir);
 }
 
+// MLX-free mirror of `sdk/weights/streamed.Setting.parse` so `config.zig` stays decoupled from libmlx.
+fn streamExpertsOn(settings_json: []const u8) bool {
+    if (settings_json.len == 0) return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, settings_json, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const v = parsed.value.object.get("stream_experts") orelse return false;
+    return switch (v) {
+        .bool => |b| b,
+        .integer => |n| n > 0 and n <= std.math.maxInt(u32),
+        else => false,
+    };
+}
+
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-    _ = settings_json;
     if (span != null) return abi.Verdict.refuse(.unsupported, "qwen4_exp: a layer span (the cluster split) is served by the legacy path");
     const c = gpa.create(Config) catch return abi.Verdict.refuse(.failed, "qwen4_exp: out of memory");
     c.* = .{};
@@ -795,6 +809,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             inline else => |x| abi.Verdict.refuse(.failed, "qwen4_exp: " ++ @errorName(x)),
         };
     };
+    c.stream_experts = !stub and c.num_experts > 0 and !c.expert_quant and streamExpertsOn(settings_json.slice());
     out.* = facts(c);
     return .ok;
 }
@@ -823,6 +838,8 @@ pub fn facts(c: *Config) abi.Parsed {
         .moe = c.num_experts > 0,
         .experts_stream = c.num_experts > 0 and !c.expert_quant,
         .experts_stream_prefetch = c.num_experts > 0 and !c.expert_quant,
+        .whole_prompt_prefill = c.stream_experts,
+        .prompt_last_row = c.stream_experts,
         .spec_rollback = true,
         .images = c.qwen_vision,
         .video = c.qwen_vision,
@@ -969,8 +986,8 @@ pub const tiny_dense =
 
 test "qwen4_exp config: dense Qwen4 parses with no PLE, its period from layer_types and transformers' QSA defaults" {
     const c = try parseOk(tiny_dense);
-    defer if (c.scaling_overrides) |doc| gpa.free(doc);
     defer gpa.destroy(c);
+    defer if (c.scaling_overrides) |doc| gpa.free(doc);
     try testing.expectEqual(@as(i32, -1), c.ple_layer_idx);
     try testing.expectEqual(@as(u32, 2), c.full_attention_interval);
     try testing.expect(!c.isFullLayer(0) and c.isFullLayer(1) and c.attnLayers() == 2);
@@ -981,8 +998,8 @@ test "qwen4_exp config: dense Qwen4 parses with no PLE, its period from layer_ty
     // Qwen4-MoE defaults four indexer heads; a key the config spells wins over the default.
     const text_cfg = tiny_dense["{\"model_type\":\"qwen4\",\"text_config\":{".len..];
     const moe = try parseOk("{\"model_type\":\"qwen4_moe\",\"text_config\":{\"indexer_budget\":64," ++ text_cfg);
-    defer if (moe.scaling_overrides) |doc| gpa.free(doc);
     defer gpa.destroy(moe);
+    defer if (moe.scaling_overrides) |doc| gpa.free(doc);
     try testing.expectEqual(@as(u32, 4), moe.indexer_n_heads);
     try testing.expectEqual(@as(u32, 64), moe.indexer_budget);
 }
@@ -1010,8 +1027,8 @@ test "qwen4_exp config: layer types, output gate and top-k norm the trunk cannot
     // A matching list, a sigmoid gate beside a SiLU hidden_act, and renormalized top-k all parse.
     const ok = try parseOk("{\"model_type\":\"qwen4_exp_text\",\"layer_types\":[\"linear_attention\",\"indexed_attention\",\"linear_attention\",\"full_attention\"]," ++
         "\"hidden_act\":\"silu\",\"output_gate_type\":\"sigmoid\",\"norm_topk_prob\":true," ++ tail);
-    defer if (ok.scaling_overrides) |doc| gpa.free(doc);
     defer gpa.destroy(ok);
+    defer if (ok.scaling_overrides) |doc| gpa.free(doc);
     try testing.expectEqual(@as(u32, 2), ok.full_attention_interval);
 }
 
@@ -1032,8 +1049,8 @@ test "qwen4_exp config: the flat text pack parses with the family defaults and i
 
 test "qwen4_exp config: the recipe scales an unscaled rope, and a scaled one is offered nothing" {
     const c = try parseOk(tiny_text);
-    defer if (c.scaling_overrides) |d| gpa.free(d);
     defer gpa.destroy(c);
+    defer if (c.scaling_overrides) |d| gpa.free(d);
     const orig = c.max_position_embeddings;
     try testing.expect(!c.rope_yarn);
     try testing.expect(orig > 0 and c.scaling_window > orig and c.scaling_window <= yarn_ceiling);
@@ -1101,5 +1118,27 @@ test "qwen4_exp config: a K pack's trunk_quant and trellis n-gram table parse; a
         var p: abi.Parsed = .{};
         const v = parse(&dir, .of(json), .{}, null, true, &p);
         try testing.expect(v.code == .failed and std.mem.indexOf(u8, v.why.slice(), bad[1]) != null and p.private == null);
+    }
+}
+
+test "qwen4_exp config: stream_experts gates whole_prompt_prefill and prompt_last_row" {
+    const mem: fixture.MemDir = .{ .files = &.{} };
+    const dir = mem.packDir();
+    const ex_json = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":5,\"codebook\":\"mul1\"}," ++ tiny_text[1..];
+    const cases = .{
+        .{ tiny_text, "{\"stream_experts\":true}", false, true },
+        .{ tiny_text, "{\"stream_experts\":4}", false, true },
+        .{ tiny_text, "{\"stream_experts\":false}", false, false },
+        .{ tiny_text, "{\"stream_experts\":0}", false, false },
+        .{ tiny_text, "{\"stream_experts\":true}", true, false },
+        .{ tiny_dense, "{\"stream_experts\":true}", false, false },
+        .{ ex_json, "{\"stream_experts\":true}", false, false },
+    };
+    inline for (cases) |tc| {
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&dir, .of(tc[0]), .of(tc[1]), null, tc[2], &p).isOk());
+        defer freeParsed(&p);
+        try testing.expectEqual(tc[3], p.caps.whole_prompt_prefill);
+        try testing.expectEqual(tc[3], p.caps.prompt_last_row);
     }
 }
