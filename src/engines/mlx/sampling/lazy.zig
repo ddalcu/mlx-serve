@@ -217,9 +217,21 @@ pub fn sampleRows(out: []i32, row_logits: []const mlx.mlx_array, params: []Sampl
     std.debug.assert(out.len == row_logits.len and out.len == params.len);
     const n = row_logits.len;
     if (n == 0) return;
-    const lazy = try sampleRowsLazy(row_logits, params, s);
+    const lazy = try drawRows(row_logits, params, s);
     defer _ = mlx.mlx_array_free(lazy);
+    try readRows(out, lazy);
+}
+
+/// `sampleRows` up to its host read: the drawn ids, still lazy. The caller frees them.
+pub fn drawRows(row_logits: []const mlx.mlx_array, params: []SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
+    const lazy = try sampleRowsLazy(row_logits, params, s);
     for (params) |*p| p.draw +%= 1;
+    return lazy;
+}
+
+/// The ids `drawRows` drew, on the host.
+pub fn readRows(out: []i32, lazy: mlx.mlx_array) !void {
+    const n = out.len;
     sample_rows_evals += 1;
     try mlx.check(mlx.mlx_array_eval(lazy));
     if (n == 1) {

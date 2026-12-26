@@ -107,7 +107,7 @@ pub fn initWithOptions(
     else
         xfm.suppress_mask;
     // MLX_SERVE_KEYED_SAMPLING: every clean sampled request keyed, not only a row-exact trunk's; DSpark's stochastic
-    // arm then takes the serial verdict (spec/dspark.zig `serialVerdict`).
+    // arm then takes the serial verdict (spec/dspark.zig `serialDraws`).
     sampling.keyed = (xfm.config.rowExactDecode() or (env.on(.MLX_SERVE_KEYED_SAMPLING) and !sampling.shapesLogits())) and mlx.metalKernelsAvailable(); // the keyed sampler is a Metal kernel
     sampling.position_base = pickLookupPromptSource(prompt_ids, options_in.lookup_prompt).len;
     // Spec drafts and verify rows share the serial sampler's keys, so an
