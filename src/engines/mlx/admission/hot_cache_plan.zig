@@ -321,8 +321,11 @@ fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ac
 }
 
 /// `revise` marks a post-load re-clamp (#364): the cache's own resident bytes come off the
-/// machine read so it never bills itself, and the budget lines stay quiet.
-pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, revise: scheduler_mod.BudgetRevise, idle_out: *u64) u64 {
+/// machine read so it never bills itself, and the budget lines stay quiet. The model's `prefix_cache_mem` setting
+/// outranks `launched`, the launch flag's ask.
+pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, launched: u64, revise: scheduler_mod.BudgetRevise, idle_out: *u64) u64 {
+    const requested = config.prefix_cache_mem_override orelse launched;
+    const explicit = config.prefix_cache_mem_override != null or http_server.launch().prefix_cache_mem_explicit;
     // RAM-first default: no idle allowance. Written first so every early return carries it.
     idle_out.* = 0;
     var active_mem: usize = @intCast(system.memoryNow().active);
@@ -336,7 +339,6 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
         // `statePerTokenBilled` is 0 off qwen4_exp and a plugin that bills its own state.
         const ctx_kv: u64 = (kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config)) *|
             getEffectiveContextLength(config) +| slotFixedKvBytes(config, kv_bits, chunk);
-        const explicit = http_server.launch().prefix_cache_mem_explicit;
         const ask = ungatedHotCacheAsk(config, requested, explicit, kv_bits, getEffectiveContextLength(config), chunk);
         // The free figure misses the cache's own bytes on a re-clamp, so the footprint beside it must count them.
         const idle_ceiling = if (explicit) staticGpuMemoryCeiling() else idleCacheGpuMemoryCeiling(config, active_mem +| revise.exclude_bytes);
@@ -375,7 +377,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     const pinned: u32 = pinPrefillChunk(config);
     // Not `getEffectiveContextLength`: still a placeholder on an auto boot.
     const ctx_tokens = ramFirstContextForLoad(config, kv_bits, active_mem, pinned);
-    const ask = defaultPrefixCacheAsk(requested, http_server.launch().prefix_cache_mem_explicit, oneSessionEntryBytes(config, kv_bits, ctx_tokens, pinned));
+    const ask = defaultPrefixCacheAsk(requested, explicit, oneSessionEntryBytes(config, kv_bits, ctx_tokens, pinned));
     // Static ceiling, not the live one: the budget must be reproducible boot to boot.
     const plan = planHotCache(
         config,
@@ -771,6 +773,12 @@ test "explicit --prefix-cache-mem on ungated arch clamps against static ceiling,
     // Implicit ask still follows idleCacheGpuMemoryCeiling (clamped when idle RAM is low).
     http_server.launch().prefix_cache_mem_explicit = false;
     try t.expect(prefixCacheMemForLoad(&cfg, 2 * GB, .{ .quiet = true }, &idle) < GB);
+
+    // A model's `prefix_cache_mem` is explicit without the flag, and outranks its number.
+    // Above what an implicit ask gets here, and below the headroom on every machine.
+    cfg.prefix_cache_mem_override = 3 * GB / 2;
+    try t.expectEqual(3 * GB / 2, prefixCacheMemForLoad(&cfg, 2 * GB, .{ .quiet = true }, &idle));
+    cfg.prefix_cache_mem_override = null;
 
     // Explicit --prefix-cache-mem 2GB survives low live idle RAM under a 25 GB static ceiling.
     http_server.launch().prefix_cache_mem_explicit = true;
