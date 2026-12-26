@@ -6,6 +6,8 @@ const mlx = @import("../../../mlx/ffi.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
 const KVCacheSnapshot = @import("../kv/cache.zig").KVCacheSnapshot;
 const ssm = @import("../ssm/entry.zig");
+const checkpoint = @import("../ssm/checkpoint.zig");
+const log = @import("../../../sdk/util/log.zig");
 const ssmSnapshotBackoff = @import("../generate/prefill_chunk.zig").ssmSnapshotBackoff;
 
 const HostPrefix = @This();
@@ -13,6 +15,8 @@ const HostPrefix = @This();
 allocator: std.mem.Allocator,
 s: mlx.mlx_stream,
 live: std.AutoHashMapUnmanaged(u32, Live) = .empty,
+/// Every rank's model reads a prompt's end in one step and files the state it passes on the way (`Caps.folds_prompt_tail`).
+folds: bool = false,
 
 const Live = struct {
     at: cache_ops.Slot,
@@ -100,6 +104,57 @@ pub fn reach(h: *HostPrefix, slot: u32, at: *const cache_ops.Slot, pos: usize) v
     if (pos < want) return;
     if (pos >= l.prompt.len) return h.disarm(l);
     h.fix(l, at, want, pos) catch h.disarm(l);
+}
+
+/// One step of a model that `folds` past its prompt's target, and the state the model files there.
+pub const Fold = struct {
+    l: *Live,
+    spans: [2]u64,
+    at: cache_ops.Slot,
+    handles: [1]abi.Handle = undefined,
+    filed: std.ArrayList(checkpoint.SSMCheckpoint) = .empty,
+    files: checkpoint.PromptCheckpoints = undefined,
+    sink: cache_ops.CheckpointSink = undefined,
+};
+
+/// Where the step `f` runs past its prompt's target, asks the model for the state there; `keep` takes it after the step.
+/// Each rank holds the prompt and sees the same steps, so all of them ask for the same place.
+pub fn fold(h: *HostPrefix, f: *abi.Forward, into: *Fold) bool {
+    f.prompt_spans = .{};
+    f.ssm_checkpoints = .{};
+    const l = h.live.getPtr(f.slots.slice()[0]) orelse return false;
+    const pos: usize = f.positions.slice()[0];
+    if (l.prompt.len <= pos + 1 or l.n != 0) return false;
+    // The end of the generator's chunk loop, which reads a restored rest within the backoff as one span.
+    const rest = l.prompt.len - 1 - pos;
+    const want = pos + rest - ssmSnapshotBackoff(true, rest, pos != 0);
+    const end = pos + f.rows;
+    if (want == pos or want >= end) return false;
+    const at: *const cache_ops.Slot = @ptrCast(@alignCast(f.caches.slice()[0].?));
+    into.* = .{ .l = l, .spans = .{ want, end }, .at = at.* };
+    f.prompt_spans = .of(&into.spans);
+    // KV rows alone are cut back to the target.
+    if (at.ssm.len == 0) return true;
+    into.files = .{ .allocator = h.allocator, .list = &into.filed, .positions = into.spans[0..1], .layers = at.ssm.len, .s = h.s };
+    into.sink = into.files.sink();
+    into.at.checkpoints = &into.sink;
+    into.handles = .{into.at.handle()};
+    f.caches = .of(&into.handles);
+    f.ssm_checkpoints = .of(into.spans[0..1]);
+    return true;
+}
+
+/// Ends a `fold`'s step. A prompt whose state the model did not file is not kept.
+pub fn keep(h: *HostPrefix, from: *Fold) void {
+    defer from.filed.deinit(h.allocator);
+    if (from.at.ssm.len != 0) {
+        const cp = from.filed.pop() orelse {
+            log.warn("[prefill] no state was filed at {d}: the prompt is not saved\n", .{from.spans[0]});
+            return h.disarm(from.l);
+        };
+        from.l.states = cp.layers;
+    }
+    from.l.n = @intCast(from.spans[0]);
 }
 
 fn fix(h: *HostPrefix, l: *Live, at: *const cache_ops.Slot, want: usize, pos: usize) !void {

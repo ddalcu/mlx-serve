@@ -870,10 +870,12 @@ pub fn initWithOptions(
     var prompt_cp_sink: CheckpointSink = undefined;
     // A folded tail's forward ends a span at the loop's end and files the backoff checkpoint there.
     var fold_spans: [2]u64 = undefined;
+    // The ranks of a tensor group each take their own part of the state (`HostPrefix.fold`).
+    const files_cp = want_ssm_cp and plugin_driver.tensorPeer(xfm) == null;
     if (folded_at > 0) {
         fold_spans = .{ folded_at + ssm_cp_offset, prompt_ids.len + ssm_cp_offset };
         ctx.prompt_spans = &fold_spans;
-        if (want_ssm_cp) {
+        if (files_cp) {
             prompt_cps = .{
                 .allocator = allocator,
                 .list = &ssm_checkpoints,
@@ -920,7 +922,7 @@ pub fn initWithOptions(
         has_captured_hidden = true;
         break :blk try xfm.forwardWithCapture(&ctx, last_input, &captured_hidden);
     } else try xfm.forwardWith(&ctx, last_input);
-    if (folded_at > 0 and want_ssm_cp and prompt_cps.next == 0)
+    if (folded_at > 0 and files_cp and prompt_cps.next == 0)
         log.warn("[prefill] {s} filed no checkpoint at {d}: the next turn re-forwards past it\n", .{ xfm.config.model_type, fold_spans[0] });
     // The progress the chunk loop publishes at its end.
     if (folded_at > 0) if (options.prefill_progress) |p| p.store(@intCast(folded_at), .monotonic);

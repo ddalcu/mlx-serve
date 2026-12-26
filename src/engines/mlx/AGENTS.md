@@ -54,8 +54,9 @@ Memory bills + admission:
   bill (`context.memoryBound`, `served_context.memoryBound`), not the remembered record, which a smaller layout sized.
   Guard: `memoryBound: only a memory limit under the context the model is configured for binds`.
 - **A model may fold its prompt tail into the last chunk, on NAX only** (`Caps.folds_prompt_tail`, `foldsPromptTail`):
-  one forward files the backoff checkpoint from inside (`Forward.ssm_checkpoints`); a parse cannot ask the device, so
-  the engine adds the NAX check. Guards: `plugin forward: a model that folds`, `qwen3_5 served: a folded prompt tail`.
+  one forward files the backoff checkpoint from inside (`Forward.ssm_checkpoints`); the engine adds the NAX check. On a
+  tensor group each rank finds that position itself (`HostPrefix.fold`): the prompt and the steps are all it needs.
+  Guards: `plugin forward: a model that folds`, `qwen3_5 served: a folded prompt tail`, `files inside a step`.
 - **Every request is re-billed against LIVE memory before prefill** (`slotHoldsForMemory`): no fit + company = back to `pending`; alone it proceeds. Guard: `tests/test_memory_pressure_4way.sh`.
 - **A held slot never holds back its batch, until it has waited `HELD_DRAIN_AFTER_NS`** (`prefillBatch`): only it returns to `pending` and the rest prefill; past the bound the rest go back with it so the live set drains (#1399). Guard: `tests/test_admission_held_batch.sh`.
 - **A generation's growth is billed to the KV reserve's HEADROOM, never the auto budget** (`glm5PrefillMemoryNeeded`): an omitted `max_tokens` is the rest of a 1M window, and pricing that answer refused a 431-token prompt at 43 GB beside 36 GB free.

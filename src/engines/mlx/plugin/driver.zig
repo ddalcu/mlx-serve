@@ -1264,7 +1264,8 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     errdefer xfm.plugin = null;
     if ((tp_peer != null or worker_dist != null) and hostPrefixServes(&xfm)) {
         bound.host_prefix = try a.create(HostPrefix);
-        bound.host_prefix.?.* = .{ .allocator = a, .s = s };
+        // A sliding layer's ring drops the rows a cut back to the state would need.
+        bound.host_prefix.?.* = .{ .allocator = a, .s = s, .folds = caps.folds_prompt_tail and !config.has_sliding_window };
     }
     errdefer dropHostPrefix(bound, a);
     if (tp_peer) |p| {
@@ -1274,7 +1275,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             p.mirror_prefix = p.workersSupportPrefix();
         }
         // Unlike a module's own hooks, these have nothing to do for a group that keeps no prompts.
-        if (!p.mirror_prefix) dropHostPrefix(bound, a);
+        if (!p.mirror_prefix) dropHostPrefix(bound, a) else if (bound.host_prefix) |h| h.folds = h.folds and p.workersFold();
     }
     log.info("[plugin] {s} serves {s} ({d} layers)\n", .{ b.table.name.slice(), config.model_type, config.num_hidden_layers });
     return xfm;
@@ -1657,7 +1658,11 @@ pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forwa
     if (b.host_prefix) |h| if (f.slots.len == 1) h.reach(f.slots.slice()[0], @ptrCast(@alignCast(f.caches.slice()[0].?)), f.positions.slice()[0]);
     // The workers are in this step now: a failure here can strand them in a collective.
     errdefer if (peer) |p| if (p.endsByBell()) p.breakTensorLink();
-    const v = b.table.forward(b.model, f, out);
+    var step = f.*;
+    var past: HostPrefix.Fold = undefined;
+    const folded = if (b.host_prefix) |h| h.folds and f.slots.len == 1 and h.fold(&step, &past) else false;
+    const v = b.table.forward(b.model, &step, out);
+    if (folded) b.host_prefix.?.keep(&past);
     if (!v.isOk()) {
         freeOut(out, captured);
         log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
@@ -3278,6 +3283,9 @@ const HostRanks = struct {
     const Model = struct {
         scale: f32,
         answer: f32 = 0,
+        /// What the last step was asked for: its spans' ends and where it filed its state.
+        spans: [2]u64 = @splat(0),
+        filed: u64 = 0,
 
         fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             const self: *Model = @ptrCast(@alignCast(m));
@@ -3293,6 +3301,8 @@ const HostRanks = struct {
         fn run(self: *Model, f: *const abi.Forward) !void {
             const s = mlx.gpuStream();
             const at = f.caches.slice()[0];
+            self.spans = if (f.prompt_spans.len == 2) f.prompt_spans.slice()[0..2].* else @splat(0);
+            self.filed = 0;
             var rows: [2048]f32 = undefined;
             for (f.tokens.slice(), rows[0..f.rows]) |token, *row| row.* = self.scale * @as(f32, @floatFromInt(token));
             const k = mlx.mlx_array_new_data(&rows, &.{ 1, 1, @intCast(f.rows), 1 }, 4, .float32);
@@ -3313,7 +3323,13 @@ const HostRanks = struct {
             const old: mlx.mlx_array = .{ .ctx = cache_ops.ops.state(at, 0, .ssm).ctx };
             if (old.ctx != null) try mlx.check(mlx.mlx_array_eval(old));
             var state: f32 = if (old.ctx == null) 0 else mlx.mlx_array_data_float32(old).?[0];
-            for (rows[0..f.rows]) |*v| {
+            for (rows[0..f.rows], f.positions.slice()[0]..) |*v, pos| {
+                for (f.ssm_checkpoints.slice()) |want| if (want == pos) {
+                    const now = mlx.mlx_array_new_data(&state, &.{1}, 1, .float32);
+                    defer _ = mlx.mlx_array_free(now);
+                    if (!cache_ops.ops.checkpointOp().?(at, pos, .of(&.{.{ .layer = 0, .ssm = .{ .ctx = now.ctx } }})).isOk()) return error.Checkpoint;
+                    self.filed = pos;
+                };
                 state += v.*;
                 v.* = state;
             }
@@ -3463,6 +3479,53 @@ test "tensor prefix keeps a host model's prompt on every rank, and its next turn
     };
 }
 
+// Bar: a step past the prompt's target leaves every rank the state at one position, which the next turn goes on from;
+// a restored rest within the backoff is read as one span on every rank.
+test "tensor prefix keeps the state a host model files inside a step, on every rank" {
+    const t = std.testing;
+    var ids: [90]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    // One conversation: a cold short prompt, one whose rest is within the backoff, a longer one, the same again.
+    const turns = [_]struct { len: usize, restored: usize, at: usize, folded: bool = true }{
+        .{ .len = 13, .restored = 0, .at = 12 },
+        .{ .len = 25, .restored = 12, .at = 0, .folded = false },
+        .{ .len = 80, .restored = 12, .at = 49 },
+        .{ .len = 80, .restored = 49, .at = 49, .folded = false },
+    };
+    for ([_]bool{ false, true }) |recurrent| for ([_]u32{ 0, 2 }) |slots| {
+        var h: HostRanks = .{ .recurrent = recurrent };
+        try h.init(slots);
+        defer h.deinit();
+        for (&h.hosts) |*p| p.folds = true;
+        var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+        defer hc.deinit();
+        for (turns) |turn| {
+            const prompt = ids[0..turn.len];
+            try t.expectEqual(turn.restored, try h.open(prompt, &hc));
+            try h.step(turn.restored, prompt[turn.restored..]);
+            h.kv = h.slot.cache;
+            const warm = h.answers();
+            const spans: [2]u64 = if (turn.folded) .{ turn.at, turn.len } else @splat(0);
+            for (&h.models, &h.hosts) |*m, *p| {
+                try t.expectEqual(spans, m.spans);
+                try t.expectEqual(if (turn.folded and recurrent) turn.at else 0, m.filed);
+                try t.expectEqual(turn.at, p.live.get(h.slot.ctx.plugin_slot).?.n);
+            }
+            try t.expectEqual(turn.folded, try h.r.commit(&h.slot));
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+
+            var cold: HostRanks = .{ .recurrent = recurrent };
+            try cold.init(slots);
+            defer cold.deinit();
+            var none = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 1);
+            defer none.deinit();
+            try t.expectEqual(0, try cold.read(prompt, &none));
+            try t.expectEqual(cold.answers(), warm);
+            settle.release(&cold.r.xs[0], &cold.slot.ctx);
+        }
+    };
+}
+
 test "tensor prefix cuts a host model's saved prompt to what another one shares, on every rank" {
     const t = std.testing;
     var first: [50]u32 = undefined;
@@ -3509,6 +3572,19 @@ test "tensor prefix cuts a host model's saved prompt to what another one shares,
 }
 
 test "tensor prefix saves the start two prompts share for a recurrent host model, on every rank" {
+    try expectSharedStart(false);
+}
+
+// Bar: the engine folds a group's prompt tail (`dispatch.foldsPromptTail`), and the saved start stands where it did.
+test "tensor prefix saves the start two prompts share from a folded prompt tail" {
+    const nax = @import("../../../sdk/blocks/linear/verify_qmm_nax.zig");
+    const probed = nax.vqmm_nax_probe_override;
+    nax.vqmm_nax_probe_override = true;
+    defer nax.vqmm_nax_probe_override = probed;
+    try expectSharedStart(true);
+}
+
+fn expectSharedStart(folds: bool) !void {
     const t = std.testing;
     const shell = @import("../modules/shell.zig");
     const Generator = @import("../generate.zig").Generator;
@@ -3536,7 +3612,7 @@ test "tensor prefix saves the start two prompts share for a recurrent host model
     var h: HostRanks = .{ .recurrent = true };
     try h.init(4);
     defer h.deinit();
-    var parsed: plugin_config.Binding = .{ .table = &h.r.table, .parsed = .{} };
+    var parsed: plugin_config.Binding = .{ .table = &h.r.table, .parsed = .{ .caps = .{ .folds_prompt_tail = folds } } };
     h.r.table.bill = &Turns.bill;
     h.r.xs[0] = try shell.moduleShell(t.allocator, .{ .plugin = &parsed, .num_hidden_layers = 1, .vocab_size = 1 }, mlx.mlx_default_cpu_stream_new());
     h.r.xs[0].plugin = &h.r.bounds[0];
@@ -3544,6 +3620,10 @@ test "tensor prefix saves the start two prompts share for a recurrent host model
         h.r.xs[0].plugin = null;
         h.r.xs[0].deinit();
     }
+    // One rank that takes no state from inside a step keeps the engine from folding.
+    try t.expect(!h.r.xs[0].foldsPromptTail());
+    for (&h.hosts) |*p| p.folds = folds;
+    try t.expectEqual(folds, h.r.xs[0].foldsPromptTail());
     var tok: @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined;
     h.r.loaded.tokenizer = &tok;
     h.r.loaded.config = null;
@@ -3584,6 +3664,7 @@ test "tensor prefix saves the start two prompts share for a recurrent host model
             at = try PrefixRanks.prefill.readSharedStart(&sch, &h.slot, binding, at, c, chunks);
             try t.expectEqual(c - 30, at);
             try t.expectEqual(3, turns);
+            for (&h.models) |*m| try t.expectEqual(if (folds) at else 0, m.filed);
         }
         try h.rest(at);
         try t.expectEqual(answer, h.answers());

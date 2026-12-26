@@ -103,10 +103,13 @@ pub fn prefillsWholePrompt(self: *const Transformer) bool {
 }
 
 /// The plugin runs the prefill's last chunk and final span as one forward (`Caps.folds_prompt_tail`), and this device
-/// has the NAX verify kernels; anywhere else the engine runs its chunks and the tail span.
+/// has the NAX verify kernels; anywhere else the engine runs its chunks and the tail span. On a tensor group every
+/// rank's host must take the state (`HostPrefix.fold`).
 pub fn foldsPromptTail(self: *const Transformer) bool {
-    if (servedCaps(self)) |c| return c.folds_prompt_tail and @import("transformer.zig").verifyQmmNaxAvailable();
-    return false;
+    const caps = servedCaps(self) orelse return false;
+    if (!caps.folds_prompt_tail or !@import("transformer.zig").verifyQmmNaxAvailable()) return false;
+    if (plugin_driver.tensorPeer(self) == null) return true;
+    return if (self.plugin.?.host_prefix) |h| h.folds else false;
 }
 
 /// DeepSeek's own DSpark draft stages (V4 or V4.1) loaded on this model.

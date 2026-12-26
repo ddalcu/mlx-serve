@@ -162,6 +162,8 @@ pub const Caps = packed struct(u64) {
     /// which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt
     /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
     /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
+    /// On a tensor group every rank files its own part at the same position, and a model with a sliding layer is not
+    /// asked to.
     folds_prompt_tail: bool = false,
     /// Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched
     /// prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin
