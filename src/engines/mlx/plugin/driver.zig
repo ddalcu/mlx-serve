@@ -2497,6 +2497,12 @@ pub fn bindHostPrefix(xfm: *const Transformer, ctx: *const ForwardCtx) !void {
     try h.bind(ctx.plugin_slot, slotFor(xfm, ctx));
 }
 
+/// Whether a prompt leaves one state, which `HostPrefix.reach` takes before its end: the prefix cache then never sees the
+/// checkpoints a generation files on its way there.
+pub fn keepsOnePromptState(xfm: *const Transformer) bool {
+    return (xfm.plugin orelse return false).host_prefix != null;
+}
+
 pub fn tensorPrefixCapable(xfm: *const Transformer) bool {
     if (xfm.plugin) |b| if (b.host_prefix != null) return true;
     const b = auxBinding(xfm) orelse return false;
@@ -3608,6 +3614,81 @@ test "tensor prefix saves the start two prompts share for a recurrent host model
     for ([_][]u32{ &prompts[1], &late }, [_]?usize{ 4352, null }) |prompt, want| {
         waits.full_prompt = prompt;
         try t.expectEqual(want, PrefixRanks.prefill.sharedCut(&sch, &h.slot, binding, 0));
+    }
+}
+
+test "tensor prefix: a turn is not cut at the checkpoint grid, and the next turn finds the same state" {
+    const t = std.testing;
+    const generate = @import("../generate.zig");
+    const Generator = generate.Generator;
+    const width = generate.prefillCli().override;
+    generate.prefillCli().override = 1024;
+    defer generate.prefillCli().override = width;
+    var ids: [3600]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(1 + (i * 5 + i / 97) % 5);
+    // The grid of 1,024 lies inside the second and the third turn; the fourth parts from the third within its last tokens.
+    var parts = ids;
+    parts[2390] = parts[2390] % 5 + 1;
+    const turns = [_][]const u32{ ids[0..900], ids[0..1500], ids[0..2400], parts[0..2400] };
+    const Steps = struct {
+        var rows: [16]u32 = undefined;
+        var n: usize = 0;
+        var first: *HostRanks.Model = undefined;
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            if (m == @as(*anyopaque, @ptrCast(first))) {
+                rows[n] = f.rows;
+                n += 1;
+            }
+            return HostRanks.Model.forward(m, f, out);
+        }
+        fn bill(_: *const abi.Parsed, _: *const abi.Shape, _: *abi.Bill) callconv(.c) void {}
+    };
+    var cold: [turns.len][3]f32 = undefined;
+    for (&cold, turns) |*answer, prompt| {
+        var h: HostRanks = .{ .recurrent = true };
+        try h.init(0);
+        defer h.deinit();
+        var none = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
+        defer none.deinit();
+        _ = try h.read(prompt, &none);
+        answer.* = h.answers();
+        settle.release(&h.r.xs[0], &h.slot.ctx);
+    }
+    var tok: @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined;
+    var h: HostRanks = .{ .recurrent = true };
+    try h.init(4);
+    defer h.deinit();
+    var parsed: plugin_config.Binding = .{ .table = &h.r.table, .parsed = .{} };
+    h.r.table.bill = &Steps.bill;
+    h.r.table.forward = &Steps.forward;
+    h.r.xs[0] = try @import("../modules/shell.zig").moduleShell(t.allocator, .{ .plugin = &parsed, .num_hidden_layers = 1, .vocab_size = 1 }, mlx.mlx_default_cpu_stream_new());
+    h.r.xs[0].plugin = &h.r.bounds[0];
+    defer {
+        h.r.xs[0].plugin = null;
+        h.r.xs[0].deinit();
+    }
+    h.r.loaded.tokenizer = &tok;
+    h.r.loaded.config = null;
+    h.slot.allocator = t.allocator;
+    Steps.first = &h.models[0];
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 8);
+    defer hc.deinit();
+    const saved = [_]usize{ 0, 869, 1469, 2369 };
+    // One pass up to the 31 tokens before the end, whatever lies between.
+    const passes = [_][]const u32{ &.{ 869, 31 }, &.{ 600, 31 }, &.{ 900, 31 }, &.{31} };
+    for (turns, cold, saved, passes) |prompt, answer, at, want| {
+        defer h.kv = h.slot.cache;
+        try t.expectEqual(at, try h.open(prompt, &hc));
+        Steps.n = 0;
+        const options: Generator.InitOptions = .{ .ctx = h.slot.ctx, .skip_lazy_preforward = true, .ssm_checkpoint_stride = 256, .ssm_checkpoint_max = 8, .ssm_checkpoint_pos_offset = at, .pinned_prefill_chunk = 1024 };
+        var read = try Generator.initWithOptions(std.testing.io, t.allocator, &h.r.xs[0], &tok, prompt[at..], 1, .{ .temperature = 0 }, &.{}, options);
+        read.ctx.plugin_slot = 0;
+        read.deinit(t.allocator);
+        try t.expectEqualSlices(u32, want, Steps.rows[0..Steps.n]);
+        try t.expectEqual(answer, h.answers());
+        // The last turn's state is the one it went on from.
+        try t.expectEqual(at != 2369, try h.r.commit(&h.slot));
+        settle.release(&h.r.xs[0], &h.slot.ctx);
     }
 }
 
