@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A Qwen4 or Qwen3.8-Flash-Next pack whose router scores more experts than the pack holds is refused at load**, with the tensor's name, instead of loading and answering with garbage.
+
 - **Old prompts of every loaded model make room before anything else has to**: when a second model, an image or video job or a long prompt goes short of memory, the prompts used longest ago leave the prefix caches first, only as many as needed. Before, an idle model was unloaded, or the request refused, while another model's cache held the memory.
 - **The app offers the symmetric 8-bit KV cache**, in Settings ▸ KV cache quantization and in a model's own settings (`--kv-quant sym8gs16`): it stays closer to the uncompressed cache than 8-bit does, for about 6% more cache memory (#2082).
 
