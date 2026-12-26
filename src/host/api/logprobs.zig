@@ -28,10 +28,8 @@ pub const StreamLogprobs = struct {
     /// How many entries have already ridden a chunk.
     emitted: usize = 0,
     ids: std.ArrayList(u32) = .empty,
-    /// Decoded byte length of each noted token, so a byte offset in the
-    /// generated text converts to a token index WITHOUT re-decoding and without
-    /// depending on how far entry publication has lagged behind `ids`.
-    lens: std.ArrayList(usize) = .empty,
+    /// Cumulative decoded bytes after each noted token, including duplicate ends for empty tokens.
+    ends: std.ArrayList(usize) = .empty,
     /// Total decoded bytes noted so far — the generation's length.
     bytes_noted: usize = 0,
     /// Decoded bytes the stream has SENT: a stop-string hold keeps a token's
@@ -55,7 +53,7 @@ pub const StreamLogprobs = struct {
     pub fn deinit(self: *StreamLogprobs) void {
         if (self.rendered) |r| self.allocator.free(r);
         self.ids.deinit(self.allocator);
-        self.lens.deinit(self.allocator);
+        self.ends.deinit(self.allocator);
         self.entries.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
     }
@@ -67,8 +65,9 @@ pub const StreamLogprobs = struct {
         try self.ids.append(self.allocator, id);
         self.scratch.clearRetainingCapacity();
         self.tok.decodeAppend(self.allocator, id, &self.scratch) catch self.scratch.clearRetainingCapacity();
-        try self.lens.append(self.allocator, self.scratch.items.len);
-        self.bytes_noted += self.scratch.items.len;
+        const end = self.bytes_noted + self.scratch.items.len;
+        try self.ends.append(self.allocator, end);
+        self.bytes_noted = end;
     }
 
     pub fn sent(self: *StreamLogprobs, n: usize, carry: usize) void {
@@ -84,7 +83,7 @@ pub const StreamLogprobs = struct {
     /// gate's buffer (always a suffix of the generation, since it is only ever
     /// cleared wholesale) and `content` the part of it that survives.
     ///
-    /// Indexes `ids`/`lens`, which are complete, rather than the pending
+    /// Indexes `ids`/`ends`, which are complete, rather than the pending
     /// window — a token whose logprob has not been published yet still has a
     /// length, so a lagging publisher cannot skew the boundary.
     pub fn skipToContent(self: *StreamLogprobs, tail: []const u8, content: []const u8) void {
@@ -103,17 +102,8 @@ pub const StreamLogprobs = struct {
         if (self.bytes_noted < tail_len) return;
         const abs = self.bytes_noted - tail_len + off_in_tail;
 
-        var off: usize = 0;
-        for (self.lens.items, 0..) |len, i| {
-            // A token straddling the boundary put bytes into content, so it is
-            // the first content token rather than the last reasoning one.
-            if (off + len > abs) {
-                if (i > self.emitted) self.emitted = i;
-                return;
-            }
-            off += len;
-        }
-        self.emitted = self.ids.items.len;
+        // A token straddling the boundary put bytes into content and stays.
+        self.emitted = @max(self.emitted, sentTokens(self.ends.items, abs));
     }
 
     /// Retire every pending entry unshipped — the turn produced no content, so
@@ -136,7 +126,7 @@ pub const StreamLogprobs = struct {
         // An id with no entry yet (or the reverse) is a partially published
         // token — hold it for the next chunk rather than shipping a half pair;
         // so is one whose bytes a stop-string hold has not released.
-        const avail = @min(@min(self.ids.items.len, self.entries.items.len), sentTokens(self.lens.items, self.bytes_sent + self.carry));
+        const avail = @min(@min(self.ids.items.len, self.entries.items.len), sentTokens(self.ends.items, self.bytes_sent + self.carry));
         if (avail <= self.emitted) return null;
         const ids = self.ids.items[self.emitted..avail];
         const lps = self.entries.items[self.emitted..avail];
@@ -150,14 +140,14 @@ pub const StreamLogprobs = struct {
     }
 };
 
-/// How many leading tokens of `lens` are wholly inside the first `bytes_sent` bytes.
-fn sentTokens(lens: []const usize, bytes_sent: usize) usize {
-    var acc: usize = 0;
-    for (lens, 0..) |len, i| {
-        if (acc + len > bytes_sent) return i;
-        acc += len;
-    }
-    return lens.len;
+/// Upper bound counts equal ends too, so empty tokens at the boundary still ship.
+fn sentTokens(ends: []const usize, bytes_sent: usize) usize {
+    if (ends.len == 0 or ends[ends.len - 1] <= bytes_sent) return ends.len;
+    return std.sort.upperBound(usize, ends, bytes_sent, struct {
+        fn order(limit: usize, end: usize) std.math.Order {
+            return std.math.order(limit, end);
+        }
+    }.order);
 }
 
 /// A logprob as a JSON number: JSON has no NaN or infinity, so NaN is `null` and -inf OpenAI's -9999.
@@ -396,13 +386,35 @@ fn tokenLogprobJson(allocator: std.mem.Allocator, tok: *const Tokenizer, id: u32
 }
 
 test "stream logprobs: a token whose bytes a stop hold keeps back waits for its chunk" {
-    const lens = [_]usize{ 2, 3, 0, 4 };
-    try std.testing.expectEqual(@as(usize, 0), sentTokens(&lens, 1));
-    try std.testing.expectEqual(@as(usize, 1), sentTokens(&lens, 2));
-    try std.testing.expectEqual(@as(usize, 1), sentTokens(&lens, 4));
-    try std.testing.expectEqual(@as(usize, 3), sentTokens(&lens, 5));
-    try std.testing.expectEqual(@as(usize, 4), sentTokens(&lens, 9));
-    try std.testing.expectEqual(@as(usize, 4), sentTokens(&lens, 50));
+    const ends = [_]usize{ 2, 5, 5, 9 };
+    try std.testing.expectEqual(@as(usize, 0), sentTokens(&ends, 1));
+    try std.testing.expectEqual(@as(usize, 1), sentTokens(&ends, 2));
+    try std.testing.expectEqual(@as(usize, 1), sentTokens(&ends, 4));
+    try std.testing.expectEqual(@as(usize, 3), sentTokens(&ends, 5));
+    try std.testing.expectEqual(@as(usize, 4), sentTokens(&ends, 9));
+    try std.testing.expectEqual(@as(usize, 4), sentTokens(&ends, 50));
+}
+
+test "stream logprobs: cumulative ends match a length scan with a moving byte boundary" {
+    const lens = [_]usize{ 0, 0, 2, 5, 0, 4, 1, 0, 0, 3 };
+    var ends: [lens.len]usize = undefined;
+    var total: usize = 0;
+    for (lens, &ends) |len, *end| {
+        total += len;
+        end.* = total;
+    }
+    for ([_]usize{ 0, 6, 12, 7, 14, 2, 100 }) |limit| {
+        for (0..ends.len + 1) |n| {
+            var count: usize = 0;
+            var offset: usize = 0;
+            for (lens[0..n]) |len| {
+                if (offset + len > limit) break;
+                offset += len;
+                count += 1;
+            }
+            try std.testing.expectEqual(count, sentTokens(ends[0..n], limit));
+        }
+    }
 }
 
 test "formatCompletionsLogprobs: an echoed prompt's first token carries null, the rest shift by one" {
@@ -744,5 +756,9 @@ test "logprobs formatters do no per-token or per-byte heap work" {
     for (ids) |id| try sl.note(id);
     try std.testing.expect(counting.allocations <= 16);
     try std.testing.expectEqual(@as(usize, 64), sl.ids.items.len);
-    for (sl.lens.items, ids) |len, id| try std.testing.expectEqual(words[id].len, len);
+    var end: usize = 0;
+    for (sl.ends.items, ids) |actual, id| {
+        end += words[id].len;
+        try std.testing.expectEqual(end, actual);
+    }
 }

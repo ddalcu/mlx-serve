@@ -41,9 +41,13 @@
 
 - **`X-Ablation` works on DeepSeek-V4.1 under `--dist tensor`**: every Mac runs the request's ablation.
 
+- **A conversation whose next message is already waiting keeps its saved prompt** (text requests): when the prompt cache is full it evicts entries that none of the next 8 waiting requests goes on from first, so that message does not read its whole prompt again.
+
 - **NemoChonk takes images on `--dist tensor`**, with or without batched decode, and a plugin that cannot is refused by name instead of giving its ranks different rows.
 
 - **A request under a cache variant starts cold on a model that keeps its own conversation state** (DeepSeek-V4.1 streamed or split): `+glp`, adapter and `X-Cache-Group` requests no longer resume another request's rows.
+
+- **A Mac in a `--dist tensor` group refuses an outside plugin's model that does not fit its memory** before the load, when the plugin states what each Mac holds.
 
 - **DeepSeek-V4.1 prompts match DeepSeek's encoder for multi-part messages**: text parts are joined by a blank line, and chat completions gives each system message its own turn instead of merging them (#2020).
 

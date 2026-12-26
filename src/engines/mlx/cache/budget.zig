@@ -321,9 +321,7 @@ fn markInUse(sch: *Scheduler, caches: []const ModelCache, keep: ?*const Slot) vo
     for ([_]?*const Slot{ sch.boundary_slot, sch.boundary_outer }) |s| markShared(s);
     for ([_][]const *Slot{ sch.pending.items, sch.prefilling[sch.prefilling_from..sch.n_prefilling] }) |waiting| for (waiting) |s| {
         if (keep) |k| if (s.prefix_cache == k.prefix_cache or s.request_start_ts.nanoseconds > k.request_start_ts.nanoseconds) continue;
-        const hc = if (s.skip_prefix_cache) continue else s.prefix_cache orelse continue;
-        const binding = if (s.model.transformer) |xfm| prefix_cache_mod.ModuleBinding.forVariant(xfm, s.cache_variant) else null;
-        hc.markMatch(binding, s.vision_embeddings, s.full_prompt, s.has_tools, s.media, s.cache.config, s.ssm_entries != null);
+        if (s.cacheLookup()) |l| s.prefix_cache.?.markWaiting(l);
     };
 }
 
@@ -1237,19 +1235,21 @@ test "old prompts of all models make room by age: as few as it takes, none in va
     }
 }
 
-test "what a waiting request would restore stays, but for a prompt of its own model or one that came first" {
+test "what a waiting request would restore stays, but for one that came first; its own model's prompt takes it last of all" {
     const MIB = TwoModels.MIB;
-    for ([_]struct { asks: ?usize, first: bool = false, left: u32 = 1000 }{
-        .{ .asks = null },
+    for ([_]struct { asks: ?usize, first: bool = false, takes: u64 = 1, left: []const u32 = &.{1000} }{
+        .{ .asks = null, .takes = 2 }, // takes all it can get
         .{ .asks = 1 },
-        .{ .asks = 1, .first = true, .left = 2000 },
-        .{ .asks = 0, .left = 2000 },
+        .{ .asks = 1, .first = true, .left = &.{2000} },
+        .{ .asks = 0, .takes = 2 },
+        .{ .asks = 0, .takes = 3, .left = &.{} },
     }) |c| {
         var t: TwoModels = .{};
         try t.init(0);
         defer t.deinit();
         try t.save(0, 1000, 32, 20_000);
         try t.save(0, 2000, 32, 10_000);
+        try t.save(1, 3000, 32, 5_000);
         const waits = try t.request(0, &TwoModels.prompt(600, 1000));
         defer waits.deinit();
         try t.sch.pending.append(testing.allocator, waits);
@@ -1257,8 +1257,10 @@ test "what a waiting request would restore stays, but for a prompt of its own mo
         const asks = if (c.asks) |m| try t.request(m, &.{1}) else null;
         defer if (asks) |s| s.deinit();
         if (c.first) std.mem.swap(std.Io.Timestamp, &asks.?.request_start_ts, &waits.request_start_ts);
-        try testing.expectEqual(32, TwoModels.inMib(yieldCaches(&t.sch, 20 * MIB, asks, false)));
-        try t.expectHeld(0, &.{c.left});
+        if (asks) |s| @import("../commit.zig").noteAwaited(&t.sch, s) else t.model[0].prefix_cache.?.awaitEntry(waits.cacheLookup().?, 1);
+        try testing.expectEqual(c.takes * 32, TwoModels.inMib(yieldCaches(&t.sch, if (asks == null) 1 << 40 else (c.takes * 32 - 12) * MIB, asks, asks == null)));
+        try t.expectHeld(0, c.left);
+        try t.expectHeld(1, if (c.takes == 1) &.{3000} else &.{});
     }
 }
 
