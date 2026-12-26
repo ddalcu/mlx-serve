@@ -1495,7 +1495,7 @@ fn pluginRankBytes(dir: []const u8, config: *const model_mod.ModelConfig, sh: Sh
     const bill = d.rankBytes() orelse return null;
     var bytes: u64 = 0;
     var settings: [256]u8 = undefined;
-    const v = bill(&b.parsed, .of(dir), sh.rank, sh.size, &bytes, .of(plugin_driver.loadSettings(&settings, config)));
+    const v = bill(&b.parsed, .of(dir), .of(plugin_driver.loadSettings(&settings, config)), sh.rank, sh.size, &bytes);
     if (!v.isOk()) {
         log.err("[preflight] {s} rank {d}/{d}: {s}\n", .{ b.table.name.slice(), sh.rank, sh.size, v.why.slice() });
         return error.ResidentBytesRefused;
@@ -4691,7 +4691,7 @@ test "dist preflight: plugin rank bytes on the host before and after planning an
         fn supports(_: *const abi.Parsed, n: u32) callconv(.c) bool {
             return n == 2;
         }
-        fn bill(_: *const abi.Parsed, dir: abi.Str, rank: u32, size: u32, out: *u64, settings: abi.Str) callconv(.c) abi.Verdict {
+        fn bill(_: *const abi.Parsed, dir: abi.Str, settings: abi.Str, rank: u32, size: u32, out: *u64) callconv(.c) abi.Verdict {
             if (!std.mem.eql(u8, dir.slice(), "/m/Toy") or size != 2) return abi.Verdict.refuse(.failed, "wrong pack or group");
             out.* = (if (std.mem.indexOf(u8, settings.slice(), "\"accel\":false") != null) @as(u64, 211) else 311) + rank;
             return .ok;
@@ -4699,7 +4699,7 @@ test "dist preflight: plugin rank bytes on the host before and after planning an
         fn whole(_: *const abi.Parsed, _: abi.Str, _: abi.Str, _: u64, _: *u64) callconv(.c) abi.Verdict {
             return abi.Verdict.refuse(.failed, "unexpected whole pack scan");
         }
-        fn refuse(_: *const abi.Parsed, _: abi.Str, _: u32, _: u32, _: *u64, _: abi.Str) callconv(.c) abi.Verdict {
+        fn refuse(_: *const abi.Parsed, _: abi.Str, _: abi.Str, _: u32, _: u32, _: *u64) callconv(.c) abi.Verdict {
             return abi.Verdict.refuse(.failed, "bad rank header");
         }
     };
