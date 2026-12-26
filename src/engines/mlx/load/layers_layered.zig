@@ -447,6 +447,12 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             } };
             {
                 const mw = &lw.mlp.moe;
+                const rows = mlx.getShape(mw.router_w)[0];
+                const usable = @min(mlx.getShape(mw.switch_gate_w)[0], config.num_experts);
+                if (rows > usable) {
+                    log.err("[load] {s}.layers.{d}.mlp.gate.weight scores {d} experts, the layer can use {d}\n", .{ prefix, li, rows, usable });
+                    return error.RouterRowsPastExperts;
+                }
                 try maybeTransposeForBf16(&mw.router_w, mw.router_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.switch_gate_w, mw.switch_gate_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.switch_up_w, mw.switch_up_s, &owned_bf16, allocator, s);
