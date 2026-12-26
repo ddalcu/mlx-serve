@@ -936,7 +936,7 @@ const Remote = struct {
     plugin: i32 = 0,
 
     /// A worker's READY (`readyMsg`).
-    fn takeReady(r: *Remote, m: Msg) void {
+    pub fn takeReady(r: *Remote, m: Msg) void {
         r.resident_mib = @intCast(@max(m[2], 0));
         r.prefix_capable = m[4] == 1 or m[4] == 2;
         r.folds = m[4] == 2;
@@ -3095,8 +3095,15 @@ pub fn draftWord(xfm: *const Transformer) i32 {
     });
 }
 
-/// `prefix`: 0 = this rank keeps no prompt states, 1 = it does, 2 = also those a folded step files.
-fn readyMsg(active: usize, prefix: i32, plugin: i32, drafts: i32) Msg {
+/// What a rank does with prompt states: 0 = it keeps none, 1 = it does, 2 = also those a folded step files.
+pub fn prefixWord(xfm: *const Transformer) i32 {
+    if (!plugin_driver.tensorPrefixCapable(xfm)) return 0;
+    const h = xfm.plugin.?.host_prefix orelse return 1;
+    return if (h.folds) 2 else 1;
+}
+
+/// `prefix`: `prefixWord`.
+pub fn readyMsg(active: usize, prefix: i32, plugin: i32, drafts: i32) Msg {
     return .{ MAGIC, 0, mib(active), plugin, prefix, 0, drafts, 0 };
 }
 
@@ -3603,10 +3610,8 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
 
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
-    const capable = plugin_driver.tensorPrefixCapable(&xfm);
-    const folds = if (bound.host_prefix) |h| h.folds else false;
-    const prefix_word: i32 = if (!capable) 0 else if (folds) 2 else 1;
-    try sendMsg(link, readyMsg(active, prefix_word, fit_key.pluginWord(b_cfg.table), draftWord(&xfm)), 0);
+    const keeps = prefixWord(&xfm);
+    try sendMsg(link, readyMsg(active, keeps, fit_key.pluginWord(b_cfg.table), draftWord(&xfm)), 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
     var prefix: tensor_prefix.Worker = .{ .xfm = &xfm, .allocator = allocator };
@@ -3618,7 +3623,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         .s = s,
         .base = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} },
         .limit = pl.tensor_slots,
-        .prefix = if (capable) &prefix else null,
+        .prefix = if (keeps != 0) &prefix else null,
         .xfm = &xfm,
         .head = if (head) |*h| h else null,
     };

@@ -117,8 +117,9 @@ pub const Fold = struct {
     sink: cache_ops.CheckpointSink = undefined,
 };
 
-/// Where the step `f` runs past its prompt's target, asks the model for the state there; `keep` takes it after the step.
-/// Each rank holds the prompt and sees the same steps, so all of them ask for the same place.
+/// Where the step `f` runs past its prompt's target and to the prompt's end, asks the model for the state at the target;
+/// `keep` takes it after the step. Each rank holds the prompt and sees the same steps, so all of them ask for the same
+/// place, and none does when rank zero reads the last token alone.
 pub fn fold(h: *HostPrefix, f: *abi.Forward, into: *Fold) bool {
     f.prompt_spans = .{};
     f.ssm_checkpoints = .{};
@@ -129,7 +130,7 @@ pub fn fold(h: *HostPrefix, f: *abi.Forward, into: *Fold) bool {
     const rest = l.prompt.len - 1 - pos;
     const want = pos + rest - ssmSnapshotBackoff(true, rest, pos != 0);
     const end = pos + f.rows;
-    if (want == pos or want >= end) return false;
+    if (want == pos or want >= end or end != l.prompt.len) return false;
     const at: *const cache_ops.Slot = @ptrCast(@alignCast(f.caches.slice()[0].?));
     into.* = .{ .l = l, .spans = .{ want, end }, .at = at.* };
     f.prompt_spans = .of(&into.spans);
@@ -144,9 +145,13 @@ pub fn fold(h: *HostPrefix, f: *abi.Forward, into: *Fold) bool {
     return true;
 }
 
-/// Ends a `fold`'s step. A prompt whose state the model did not file is not kept.
-pub fn keep(h: *HostPrefix, from: *Fold) void {
-    defer from.filed.deinit(h.allocator);
+/// Ends a `fold`'s step. A prompt whose state the model did not file is not kept, nor one whose step failed.
+pub fn keep(h: *HostPrefix, from: *Fold, ok: bool) void {
+    defer {
+        for (from.filed.items) |*cp| cp.deinit(h.allocator);
+        from.filed.deinit(h.allocator);
+    }
+    if (!ok) return h.disarm(from.l);
     if (from.at.ssm.len != 0) {
         const cp = from.filed.pop() orelse {
             log.warn("[prefill] no state was filed at {d}: the prompt is not saved\n", .{from.spans[0]});

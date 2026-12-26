@@ -1277,8 +1277,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     if (dist_peer) |p| joinGroup(&xfm, p);
     if ((tp_peer != null or worker_dist != null) and hostPrefixServes(&xfm)) {
         bound.host_prefix = try a.create(HostPrefix);
-        // A sliding layer's ring drops the rows a cut back to the state would need.
-        bound.host_prefix.?.* = .{ .allocator = a, .s = s, .folds = caps.folds_prompt_tail and !config.has_sliding_window };
+        bound.host_prefix.?.* = .{ .allocator = a, .s = s, .folds = rankFolds(caps, config) };
     }
     errdefer dropHostPrefix(bound, a);
     if (tp_peer) |p| {
@@ -1288,10 +1287,16 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             p.mirror_prefix = p.workersSupportPrefix();
         }
         // Unlike a module's own hooks, these have nothing to do for a group that keeps no prompts.
-        if (!p.mirror_prefix) dropHostPrefix(bound, a) else if (bound.host_prefix) |h| h.folds = h.folds and p.workersFold();
+        if (!p.mirror_prefix) dropHostPrefix(bound, a);
     }
     log.info("[plugin] {s} serves {s} ({d} layers)\n", .{ b.table.name.slice(), config.model_type, config.num_hidden_layers });
     return xfm;
+}
+
+/// Whether this rank can take a prompt's state from inside a step. A sliding layer's ring drops the rows a cut back to
+/// that state would need.
+fn rankFolds(caps: abi.Caps, config: *const ModelConfig) bool {
+    return caps.folds_prompt_tail and !config.has_sliding_window and transformer_mod.verifyQmmNaxAvailable();
 }
 
 /// Rank zero's load joins `p`'s workers, whose READY says what each drafts with.
@@ -1682,7 +1687,7 @@ pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forwa
     var past: HostPrefix.Fold = undefined;
     const folded = if (b.host_prefix) |h| h.folds and f.slots.len == 1 and h.fold(&step, &past) else false;
     const v = b.table.forward(b.model, &step, out);
-    if (folded) b.host_prefix.?.keep(&past);
+    if (folded) b.host_prefix.?.keep(&past, v.isOk());
     if (!v.isOk()) {
         freeOut(out, captured);
         log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
@@ -3602,6 +3607,40 @@ test "tensor prefix keeps the state a host model files inside a step, on every r
     };
 }
 
+// Bar: a group whose engine does not fold ends its loop one token before the prompt's end, and then no rank's model is
+// handed spans. A step that failed keeps no prompt.
+test "tensor prefix asks for a state inside a step only where rank zero folds, and drops it when the step fails" {
+    const t = std.testing;
+    const Refuse = struct {
+        fn forward(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .refuse(.failed, "fake step failed");
+        }
+    };
+    var ids: [80]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    var h: HostRanks = .{ .recurrent = false };
+    try h.init(2);
+    defer h.deinit();
+    for (&h.hosts) |*p| p.folds = true;
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+    defer hc.deinit();
+    _ = try h.open(&ids, &hc);
+    try h.step(0, ids[0..79]);
+    for (&h.models) |*m| try t.expectEqual(@as([2]u64, @splat(0)), m.spans);
+    try h.step(79, ids[79..]);
+    h.kv = h.slot.cache;
+    settle.release(&h.r.xs[0], &h.slot.ctx);
+
+    _ = try h.open(&ids, &hc);
+    defer h.kv = h.slot.cache;
+    defer settle.release(&h.r.xs[0], &h.slot.ctx);
+    h.r.table.forward = &Refuse.forward;
+    var at = slotFor(&h.r.xs[0], &h.slot.ctx);
+    var out: abi.ForwardOut = .{};
+    try t.expectError(error.PluginForwardFailed, callTensor(&h.r.bounds[0], null, &.{ .mode = .prefill, .prefill = true, .rows = 80, .tokens = .of(&ids), .slots = .of(&.{h.slot.ctx.plugin_slot}), .positions = .of(&.{0}), .caches = .of(&.{at.handle()}), .cache_ops = &cache_ops.ops }, &out, &.{}));
+    try t.expectEqual(0, h.hosts[0].live.get(h.slot.ctx.plugin_slot).?.n);
+}
+
 test "tensor prefix cuts a host model's saved prompt to what another one shares, on every rank" {
     const t = std.testing;
     var first: [50]u32 = undefined;
@@ -3690,16 +3729,25 @@ fn expectSharedStart(folds: bool) !void {
     defer h.deinit();
     var parsed: plugin_config.Binding = .{ .table = &h.r.table, .parsed = .{ .caps = .{ .folds_prompt_tail = folds } } };
     h.r.table.bill = &Turns.bill;
-    h.r.xs[0] = try shell.moduleShell(t.allocator, .{ .plugin = &parsed, .num_hidden_layers = 1, .vocab_size = 1 }, mlx.mlx_default_cpu_stream_new());
+    h.r.xs[0] = try shell.moduleShell(t.allocator, .{ .plugin = &parsed, .num_hidden_layers = 1, .vocab_size = 1, .has_sliding_window = false }, mlx.mlx_default_cpu_stream_new());
     h.r.xs[0].plugin = &h.r.bounds[0];
     defer {
         h.r.xs[0].plugin = null;
         h.r.xs[0].deinit();
     }
-    // One rank that takes no state from inside a step keeps the engine from folding.
-    try t.expect(!h.r.xs[0].foldsPromptTail());
-    for (&h.hosts) |*p| p.folds = folds;
-    try t.expectEqual(folds, h.r.xs[0].foldsPromptTail());
+    // One rank without the NAX kernels keeps the engine from folding. `null`: every rank has them.
+    const nax = @import("../../../sdk/blocks/linear/verify_qmm_nax.zig");
+    const probed = nax.vqmm_nax_probe_override;
+    for ([_]?usize{ 0, 1, 2, null }) |without| {
+        defer nax.vqmm_nax_probe_override = probed;
+        for (&h.hosts, h.r.xs[0..], 0..) |*p, *x, rank| {
+            nax.vqmm_nax_probe_override = rank != without;
+            p.folds = rankFolds(parsed.parsed.caps, &h.r.xs[0].config);
+            if (rank > 0) h.r.peer.remotes[rank].takeReady(distributed.readyMsg(0, distributed.prefixWord(x), 0, 0));
+        }
+        nax.vqmm_nax_probe_override = without != 0;
+        try t.expectEqual(folds and without == null, h.r.xs[0].foldsPromptTail());
+    }
     var tok: @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined;
     h.r.loaded.tokenizer = &tok;
     h.r.loaded.config = null;
@@ -3736,11 +3784,23 @@ fn expectSharedStart(folds: bool) !void {
         try t.expectEqual(want, cut);
         if (cut) |c| {
             var turns: u32 = 0;
+            // Rank zero's own list stays empty, and it must not warn of that.
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            var dir: [512]u8 = undefined;
+            var path: [600]u8 = undefined;
+            try log.openFile(try std.fmt.bufPrint(&path, "{s}/log", .{dir[0..try tmp.dir.realPath(t.io, &dir)]}), 0);
+            defer log.closeFile();
+            const sinks = log.sinks_shared.get();
+            const level = sinks.current_level;
+            sinks.current_level = .warn;
+            defer sinks.current_level = level;
             const chunks: Generator.InitOptions = .{ .ctx = h.slot.ctx, .skip_lazy_preforward = true, .ssm_checkpoint_stride = 8192, .ssm_checkpoint_max = 2, .pinned_prefill_chunk = 1024, .interleave_hook = .{ .ctx = &turns, .call = &Turns.count } };
             at = try PrefixRanks.prefill.readSharedStart(&sch, &h.slot, binding, at, c, chunks);
             try t.expectEqual(c - 30, at);
             try t.expectEqual(3, turns);
             for (&h.models) |*m| try t.expectEqual(if (folds) at else 0, m.filed);
+            try t.expectEqual(0, sinks.sink_bytes);
         }
         try h.rest(at);
         try t.expectEqual(answer, h.answers());

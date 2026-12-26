@@ -108,8 +108,8 @@ pub fn prefillsWholePrompt(self: *const Transformer) bool {
 pub fn foldsPromptTail(self: *const Transformer) bool {
     const caps = servedCaps(self) orelse return false;
     if (!caps.folds_prompt_tail or !@import("transformer.zig").verifyQmmNaxAvailable()) return false;
-    if (plugin_driver.tensorPeer(self) == null) return true;
-    return if (self.plugin.?.host_prefix) |h| h.folds else false;
+    const peer = plugin_driver.tensorPeer(self) orelse return true;
+    return if (self.plugin.?.host_prefix) |h| h.folds and peer.workersFold() else false;
 }
 
 /// DeepSeek's own DSpark draft stages (V4 or V4.1) loaded on this model.
