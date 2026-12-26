@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MLXCore
 
@@ -13,6 +14,7 @@ final class VoiceModeControllerTests: XCTestCase {
 
     final class FakeRecognizer: SpeechRecognizing {
         var level: Float = 0
+        var silenceTimeout: TimeInterval = 1.1
         var onSpeechStarted: (() -> Void)?
         var onFinalTranscript: ((String) -> Void)?
         var onUnrecognizedSpeech: (() -> Void)?
@@ -860,6 +862,26 @@ final class VoiceModeControllerTests: XCTestCase {
         syn.simulateDrain()
         XCTAssertEqual(rec.startCount, startsBefore + 1)      // mic resumed
         XCTAssertEqual(c.state, .listening)
+    }
+
+    func testVoiceSilenceTimeoutTracksSettingsDuringConversation() {
+        final class Settings {
+            @Published var options = ServerOptions()
+        }
+        let settings = Settings()
+        let rec = ServerSpeechRecognizer()
+        let controller = VoiceModeController(recognizer: rec, synthesizer: FakeSynth(),
+                                             voices: Self.testVoices, loadingCue: FakeCue(), chime: FakeWakeChime())
+        settings.options.voiceSilenceTimeout = 2.5
+        controller.bindVoiceSettings(settings.$options)
+        func endsTurn(after silence: TimeInterval) -> Bool {
+            VoiceActivity.shouldFinalize(silenceElapsed: silence, silenceTimeout: rec.silenceTimeout,
+                                         speechElapsed: 4, maxUtterance: rec.maxUtterance)
+        }
+        XCTAssertFalse(endsTurn(after: 2))
+        XCTAssertTrue(endsTurn(after: 2.5))
+        settings.options.voiceSilenceTimeout = 1.1
+        XCTAssertTrue(endsTurn(after: 1.1))
     }
 
     // MARK: Loading cue
