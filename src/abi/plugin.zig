@@ -93,6 +93,10 @@ pub const Shell = extern struct {
     model_type: Str = .{},
 };
 
+/// This server keeps a tensor group's prompt whose tail is folded (`Caps.folds_prompt_tail`). Without this declaration a
+/// plugin should leave the cap off there: the group then keeps no prompt.
+pub const tensor_folds_prompt_tail = true;
+
 /// Model facts the host keeps once at load. Defaults are the generic model's.
 pub const Caps = packed struct(u64) {
     batches_decode: bool = false,

@@ -25,6 +25,7 @@ The model plugin table (`ModelTable`) and every struct that crosses it. Extern l
 | `version` | `u32 = 2` | Moves when a struct the plugin writes whole (`Parsed`, `Bill`) grows: an older host refuses the newer table, so a plugin never writes past the host's shorter struct; this host takes every older table, whose structs it reads by size. |
 | `Handle` | `?*anyopaque` | An object the engine owns and the plugin only passes back (a slot's KV cache): opaque until P3 types it. |
 | `max_eos` | `16` |  |
+| `tensor_folds_prompt_tail` | `true` | This server keeps a tensor group's prompt whose tail is folded (`Caps.folds_prompt_tail`). Without this declaration a plugin should leave the cap off there: the group then keeps no prompt. |
 | `stream_room_cell` | `u64 = 16_384 + 1_024` | The request the stream rooms are billed at (16K prompt + 1K reply): a bank calibration's evidence cell. |
 | `ablation_site_embed` | `u8 = 1` |  |
 | `ablation_site_attn` | `u8 = 2` |  |
