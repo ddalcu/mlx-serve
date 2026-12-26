@@ -3245,12 +3245,7 @@ const PrefixRanks = struct {
     }
     fn keep(r: *PrefixRanks, slot: *Slot, how: fn (*@import("../scheduler.zig").Scheduler, *Slot) void) !bool {
         for (&r.models) |*m| m.captured = true;
-        var sch: @import("../scheduler.zig").Scheduler = undefined;
-        sch.hot_prefix_cache = null;
-        sch.metrics = null;
-        sch.io = std.testing.io;
-        sch.digest_mu = .init;
-        sch.hot_cache_digests = &.{};
+        var sch = @import("../commit.zig").cacheScheduler(std.testing.allocator);
         var gen: @import("../generate.zig").Generator = undefined;
         gen.ctx.plugin_slot = slot.ctx.plugin_slot;
         gen.generated_ids = .empty;
@@ -3856,6 +3851,34 @@ test "tensor prefix restores one generation on every rank between another's step
     settle.release(&r.xs[0], &a.ctx);
     for (&r.live, &r.held) |*w, *h| try t.expect(w.states.count() == 0 and h.held.count() == 1);
     try t.expect(r.bounds[0].tensor_live == 0 and r.peer.ready);
+}
+
+test "tensor prefix a worker has no room for is named in both logs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [512]u8 = undefined;
+    var path_buf: [600]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/room.log", .{root[0..try tmp.dir.realPath(t.io, &root)]});
+    var r: PrefixRanks = undefined;
+    try r.init(2);
+    defer r.deinit();
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
+    defer hc.deinit();
+    var a: PrefixRanks.Slot = undefined;
+    _ = try r.request(&a, &hc);
+    try r.step(&.{1}, &.{0}, &PrefixRanks.ids);
+    r.models[2].resident = 3 << 20;
+    r.room[1] = 2 << 20;
+    try log.openFile(path, 0);
+    const kept = r.commit(&a);
+    log.closeFile();
+    try t.expect(!try kept);
+    const text = try tmp.dir.readFileAlloc(t.io, "room.log", t.allocator, .limited(4096));
+    defer t.allocator.free(text);
+    try t.expect(std.mem.indexOf(u8, text, "kept no copy of a 3-token prompt: it needs 3.00 MB and has room for 2.00 MB") != null);
+    try t.expect(std.mem.indexOf(u8, text, "skipped module snapshot (3 tokens") != null);
+    try t.expect(std.mem.indexOf(u8, text, "a worker kept no copy") != null);
 }
 
 test "tensor prefix refused by the last of three ranks starts that generation at zero on all" {
