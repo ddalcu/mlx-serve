@@ -341,10 +341,19 @@ pub fn unloadPersistDeadline(io: std.Io) i64 {
     return io_util.nowMsMonotonic(io) + unload_persist_budget_ms;
 }
 
-/// Flush `entry`'s owed prefix-cache entries to its SSD tier before `unloadResident()` frees RAM,
-/// so idle eviction / model switches shorter than the 60 s quiet window still preserve warm reuse.
-/// Inference thread only.
+/// A finished request of `entry` still waits for the loop's drain, which reads the model's cache and may save into it.
+pub fn slotQueued(sch: *Scheduler, entry: *const LoadedModel) bool {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    for (sch.cleanup_queue.items) |s| if (s.model == entry) return true;
+    return false;
+}
+
+/// Drain `entry`'s finished requests, then flush its owed prefix-cache entries to its SSD tier, before
+/// `unloadResident()` frees RAM, so idle eviction / model switches shorter than the 60 s quiet window still
+/// preserve warm reuse. Inference thread only; nobody holds `entry`, so no request joins the queue.
 pub fn persistForUnload(sch: *Scheduler, entry: *LoadedModel, deadline_ms: i64) void {
+    while (slotQueued(sch, entry)) _ = drainSideQueues(sch);
     const hc = entry.prefix_cache orelse return;
     if (hc.disk == null or !hc.diskOwed()) return;
     const xf = entry.transformer orelse return;
@@ -513,6 +522,40 @@ test "hot-cache view: a model's cache leaving takes the view with it, to the def
     a.state = .unloaded;
     moveHotCacheViewOff(&sch, c);
     try testing.expect(sch.hot_prefix_cache == null);
+}
+
+test "a model that makes room for a load goes after its finished requests, which still point into its cache" {
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer reg.deinit();
+    var cfg: model_mod.ModelConfig = .{ .model_type = "qwen3_5", .num_hidden_layers = 1 };
+    const m = try reg.registerStub("m", "/m", 0);
+    defer m.config = null;
+    m.config = &cfg;
+    m.state = .ready;
+    m.bytes_resident = 1 << 61;
+    m.prefix_cache = try testHotCache();
+    var sch: Scheduler = undefined;
+    initPressureTestScheduler(&sch, reg);
+    emptyQueues(&sch);
+    defer sch.cleanup_queue.deinit(testing.allocator);
+    // One more than a drain takes.
+    for (0..scheduler_mod.MAX_BATCH_GROUP + 1) |_| {
+        const slot = try Slot.init(testing.allocator, testing.io, &cfg, .{ .model = m, .prompt_ids = &.{1}, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 }, .dense);
+        try sch.cleanup_queue.append(testing.allocator, slot);
+    }
+    scheduler_mod.loads.makeRoomInRam(&sch, "", 1 << 60); // more than any machine has free, less than `m` holds
+    try testing.expect(m.state == .unloaded);
+    try testing.expectEqual(0, sch.cleanup_queue.items.len);
+}
+
+/// What the loop's drain walks, empty: for a test's bare scheduler.
+fn emptyQueues(sch: *Scheduler) void {
+    sch.queue_mu = .init;
+    inline for (.{ "decoding", "cleanup_queue", "pending", "warm_queue", "offloaded", "vision_queue", "embed_queue", "cache_export_queue", "cache_import_queue" }) |q| @field(sch, q) = .empty;
+    sch.prefilling_from = 0;
+    sch.n_prefilling = 0;
+    sch.boundary_slot = null;
+    sch.boundary_outer = null;
 }
 
 /// A heap cache the registry's teardown frees, as a load allocates one.

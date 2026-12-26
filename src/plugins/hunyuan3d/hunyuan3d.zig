@@ -2167,7 +2167,7 @@ test "hy3d norms keep an f16 activation f16 under their f32 params" {
 
 test "hy3d MixedLinear infers 8-bit group-64 geometry on the f16 engine" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     const in: c_int = 128;
     const out: c_int = 64;
     const wv = try a.alloc(f32, @intCast(in * out));

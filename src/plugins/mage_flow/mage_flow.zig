@@ -4485,7 +4485,7 @@ test "Engine.loadOn errors cleanly on a config-only checkpoint (no weights)" {
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try tmp.dir.realPath(io, &root_buf);
     // Config parses; the component weight files are absent → a clean error, no crash.
-    if (Engine.loadOn(io, a, root_buf[0..root_len], mlx.mlx_default_gpu_stream_new())) |eng| {
+    if (Engine.loadOn(io, a, root_buf[0..root_len], mlx.gpuStream())) |eng| {
         eng.deinit();
         try testing.expect(false); // should not have loaded
     } else |_| {}
@@ -4583,7 +4583,7 @@ fn retainedBytes(
     // `once` and watching it go red. Drain before every reading.
     const drain = struct {
         fn run() !void {
-            const st = mlx.mlx_default_gpu_stream_new();
+            const st = mlx.gpuStream();
             defer _ = mlx.mlx_stream_free(st);
             try mlx.check(mlx.mlx_synchronize(st));
         }
@@ -4603,7 +4603,7 @@ fn retainedBytes(
 }
 
 test "MfLinear wide-M dq-gemm: engages and is no worse than qmm vs fp32 ground truth" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     const rows: c_int = 2048;
     const in_f: c_int = 1024;
     const out_f: c_int = 384;
@@ -4685,7 +4685,7 @@ test "MfLinear wide-M dq-gemm: engages and is no worse than qmm vs fp32 ground t
 
 test "materializing helpers hand back every array they take" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
 
     // 16 KB of source, big enough that a retained slice is unmistakable
     // against allocator noise, reshaped 3-D or 4-D per helper.
@@ -4711,7 +4711,7 @@ test "materializing helpers hand back every array they take" {
 }
 
 test "packLatents/unpackLatents round-trip is identity" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     // A tiny NCHW latent [1,3,2,2] with distinct values.
     var buf: [12]f32 = undefined;
     for (0..12) |i| buf[i] = @floatFromInt(i);
@@ -4768,7 +4768,7 @@ fn maxAbsDiff(a: mlx.mlx_array, b: mlx.mlx_array, s: S) !f32 {
 }
 
 test "MfLinear: quantized load infers bits/group_size and matches dequant+matmul" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 
@@ -4840,7 +4840,7 @@ test "MfLinear: quantized load infers bits/group_size and matches dequant+matmul
 }
 
 test "MfLinear: dense load is byte-for-byte the old pre-transposed path" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 
@@ -4892,7 +4892,7 @@ test "MfLinear: dense load is byte-for-byte the old pre-transposed path" {
 }
 
 test "MfLinear: bias is applied in the compute dtype on both paths" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 
@@ -4957,7 +4957,7 @@ test "MfLinear: bias is applied in the compute dtype on both paths" {
 }
 
 test "dequantizeAffine is the exact affine roundtrip" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 
@@ -5004,7 +5004,7 @@ test "dequantizeAffine is the exact affine roundtrip" {
 }
 
 test "VisionTower pos_embed dequantizes a packed table to the dense shape" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 
@@ -5119,7 +5119,7 @@ test "VisionTower pos_embed dequantizes a packed table to the dense shape" {
 }
 
 test "TextEncoder dequantizes a packed embed table at the LM's hidden width" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 

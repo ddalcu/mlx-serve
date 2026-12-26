@@ -60,7 +60,8 @@ final class LocalizationTests: XCTestCase {
     func testVoiceAndInterfaceCopyInBothCatalogs() throws {
         let decision = QuickLauncherLogic.submitDecision(text: "Hi", serverRunning: false, composer: .idle)
         guard case let .blocked(reason) = decision else { return XCTFail("Expected offline notice") }
-        let keys = ["Terminal Clipboard", "Transcription model",
+        let keys = ["Terminal Clipboard", "Transcription model", "Voice chat silence", "%.1f s",
+                    "How long hands-free voice chat waits after you stop speaking before sending your turn.",
                     "Let programs in a terminal set your clipboard (OSC 52, e.g. a yank over ssh). Off keeps anything printed in a pane — a sandbox guest's output included — from replacing it.",
                     reason, ServerOptions.TranscribeEngine.combo.label, HotKeyDisplay.keySymbol(49),
                     "Key %u"]
