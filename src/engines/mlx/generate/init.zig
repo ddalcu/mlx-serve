@@ -22,6 +22,9 @@ const ForwardCtx = transformer_mod.ForwardCtx;
 const SSMCheckpoint = transformer_mod.SSMCheckpoint;
 const captureSsmCheckpoint = transformer_mod.captureSsmCheckpoint;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
+const block_drafter = @import("../spec/block_drafter.zig");
+const Dspine2Model = @import("../spec/dspine2/model.zig").Dspine2Model;
+const dspine2_taps = @import("../spec/dspine2/taps.zig");
 const generate_mod = @import("../generate.zig");
 const finish_mod = @import("../finish.zig");
 const AdaptiveWidthState = @import("prefill_chunk.zig").AdaptiveWidthState;
@@ -186,6 +189,12 @@ pub fn initWithOptions(
         options.dflash_enabled = false;
         options.dflash = null;
     }
+    // The slot's sidecar handle is the block-drafter union; unpack it into the
+    // Generator's typed fields. A `.dspine2` handle leaves the DFlash prefill
+    // capture (`dflash_active`) off until DSpine2's own capture wiring lands.
+    const bd_models = block_drafter.unpack(options.dflash);
+    const dflash_model: ?*dflash_mod.DflashModel = bd_models.dflash;
+    const dspine2_model: ?*Dspine2Model = bd_models.dspine2;
     const s = xfm.s;
     // Per-slot ForwardCtx (Phase 2). Stored by value on the Generator;
     // callers either supply one (scheduler) or fall through to
@@ -375,20 +384,44 @@ pub fn initWithOptions(
     // the chunk eval). On KV-prefix reuse the context covers only the
     // freshly forwarded tail (`base_pos = ssm_cp_offset`) — sliding-
     // window semantics, same rule as the MTP history.
-    const dflash_active = options.dflash_enabled and options.dflash != null;
+    const dflash_active = options.dflash_enabled and dflash_model != null;
     var dflash_ctx: ?dflash_mod.DflashCtx = if (!dflash_active)
         null
     else if (options.dflash_ctx_restored) |restored| blk: {
         std.debug.assert(restored.absLen() == ssm_cp_offset);
         break :blk restored;
-    } else try dflash_mod.DflashCtx.init(allocator, options.dflash.?, ssm_cp_offset);
+    } else try dflash_mod.DflashCtx.init(allocator, dflash_model.?, ssm_cp_offset);
     errdefer if (dflash_ctx) |*dc| dc.deinit();
     var dfl_out_buf: []mlx.mlx_array = &.{};
     defer if (dfl_out_buf.len > 0) allocator.free(dfl_out_buf);
     var dfl_cl: transformer_mod.CaptureLayers = undefined;
     if (dflash_active) {
-        dfl_out_buf = try allocator.alloc(mlx.mlx_array, options.dflash.?.config.target_layer_ids.len);
-        dfl_cl = .{ .ids = options.dflash.?.config.captureIds(), .out = dfl_out_buf };
+        dfl_out_buf = try allocator.alloc(mlx.mlx_array, dflash_model.?.config.target_layer_ids.len);
+        dfl_cl = .{ .ids = dflash_model.?.config.captureIds(), .out = dfl_out_buf };
+    }
+
+    // DSpine2: the rolling tap state for the draft graph. Captured on the last
+    // prompt token: the five aux mixer inputs + final hidden (`dsp2_cl`), the
+    // QSA block picks at layers [23,27,31,35,39] and the GDN mixer inputs at
+    // layers [34,38] (round-tap structs installed on `ctx` per forward).
+    const dspine2_active = options.dflash_enabled and dspine2_model != null;
+    var dspine2_ctx: ?dspine2_taps.Dspine2TapCtx = if (!dspine2_active)
+        null
+    else
+        dspine2_taps.Dspine2TapCtx.init(allocator, dspine2_model.?.cfg, dspine2_model.?.n_cap);
+    errdefer if (dspine2_ctx) |*dc| dc.deinit();
+    var dsp2_out_buf: []mlx.mlx_array = &.{};
+    defer if (dsp2_out_buf.len > 0) allocator.free(dsp2_out_buf);
+    var dsp2_cl: transformer_mod.CaptureLayers = undefined;
+    var dsp2_qsa_tap: dspine2_taps.QsaRoundTap = .{};
+    var dsp2_gdn_tap: dspine2_taps.GdnRoundTap = .{};
+    defer {
+        dsp2_qsa_tap.deinit();
+        dsp2_gdn_tap.deinit();
+    }
+    if (dspine2_active) {
+        dsp2_out_buf = try allocator.alloc(mlx.mlx_array, dspine2_model.?.capture_len);
+        dsp2_cl = .{ .ids = dspine2_model.?.captureIds(), .out = dsp2_out_buf };
     }
 
     // Start of the final (logits) forward's token span. Without SSM
@@ -533,8 +566,8 @@ pub fn initWithOptions(
             // Sliding-only DFlash drafters (every layer is sliding_attention with window W) never attend
             // context earlier than `prefix_len - W`: skip layer capture and appendContext before the window.
             const dflash_win_start: usize = if (dflash_active) blk_dw: {
-                const dcfg = &options.dflash.?.config;
-                if (dcfg.sliding_window == 0 or options.dflash.?.lilicorr != null) break :blk_dw 0;
+                const dcfg = &dflash_model.?.config;
+                if (dcfg.sliding_window == 0 or dflash_model.?.lilicorr != null) break :blk_dw 0;
                 for (dcfg.layer_types) |lt| if (lt != .sliding_attention) break :blk_dw 0;
                 const keep: usize = @as(usize, dcfg.sliding_window);
                 break :blk_dw if (prefix_len > keep) prefix_len - keep else 0;
@@ -546,6 +579,19 @@ pub fn initWithOptions(
             }
             errdefer if (dflash_capture) {
                 for (dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
+            };
+            const dspine2_capture = dspine2_active and ctx.prefilled == null;
+            if (dspine2_capture) {
+                for (dsp2_out_buf) |*a| a.* = mlx.mlx_array_new();
+                ctx.capture_layers = &dsp2_cl;
+                ctx.dspine2_qsa = &dsp2_qsa_tap;
+                ctx.dspine2_gdn = &dsp2_gdn_tap;
+            }
+            errdefer if (dspine2_capture) {
+                ctx.capture_layers = null;
+                ctx.dspine2_qsa = null;
+                ctx.dspine2_gdn = null;
+                for (dsp2_out_buf) |a| _ = mlx.mlx_array_free(a);
             };
             errdefer ctx.no_logits = false;
             const from_prefill_rows = ctx.prefilled != null;
@@ -574,9 +620,9 @@ pub fn initWithOptions(
                         a.* = sl;
                     }
                     dflash_ctx.?.base_pos = ssm_cp_offset + dflash_win_start;
-                    try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + dflash_win_start);
+                    try dflash_mod.appendContext(dflash_model.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + dflash_win_start);
                 } else {
-                    try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + pos);
+                    try dflash_mod.appendContext(dflash_model.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + pos);
                 }
                 for (dfl_out_buf) |*a| {
                     _ = mlx.mlx_array_free(a.*);
@@ -584,6 +630,26 @@ pub fn initWithOptions(
                 }
             } else if (dflash_active) {
                 dflash_ctx.?.base_pos = ssm_cp_offset + end;
+            }
+            if (dspine2_capture) {
+                ctx.capture_layers = null;
+                ctx.dspine2_qsa = null;
+                ctx.dspine2_gdn = null;
+                try dspine2_ctx.?.commit(
+                    dsp2_out_buf,
+                    dsp2_gdn_tap.rows,
+                    dsp2_qsa_tap.blocks,
+                    dsp2_qsa_tap.kv_len,
+                    ssm_cp_offset + pos,
+                    end - pos,
+                    xfm.s,
+                );
+                for (dsp2_out_buf) |*a| {
+                    _ = mlx.mlx_array_free(a.*);
+                    a.* = .{ .ctx = null };
+                }
+                dsp2_qsa_tap.clear();
+                dsp2_gdn_tap.clear();
             }
             if (trace_enabled) chunked_ns += prefill_sw.read() - chunk_start_ns;
 
@@ -618,7 +684,7 @@ pub fn initWithOptions(
             // Eval KV cache — materializes this chunk's K/V, frees activation graph.
             // A batched-prefill row already materialized its KV and SSM states in `Group.joint()`.
             const eval_start_ns = if (trace_enabled) prefill_sw.read() else 0;
-            if (!from_prefill_rows or mtp_capture or dflash_capture) {
+            if (!from_prefill_rows or mtp_capture or dflash_capture or dspine2_capture) {
                 const eval_vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(eval_vec);
                 if (!from_prefill_rows) {
@@ -858,6 +924,18 @@ pub fn initWithOptions(
     errdefer if (dflash_active) {
         for (dfl_out_buf) |a| _ = mlx.mlx_array_free(a);
     };
+    if (dspine2_active and ctx.prefilled == null) {
+        for (dsp2_out_buf) |*a| a.* = mlx.mlx_array_new();
+        ctx.capture_layers = &dsp2_cl;
+        ctx.dspine2_qsa = &dsp2_qsa_tap;
+        ctx.dspine2_gdn = &dsp2_gdn_tap;
+    }
+    errdefer if (dspine2_active and ctx.prefilled == null) {
+        ctx.capture_layers = null;
+        ctx.dspine2_qsa = null;
+        ctx.dspine2_gdn = null;
+        for (dsp2_out_buf) |a| _ = mlx.mlx_array_free(a);
+    };
     // A whole-prompt prefill chunks inside this one forward, so the model reports its own progress.
     if (final_start == 0 and tail_len > 1 and folded_at == 0) {
         if (options.prefill_expected) |e| e.store(@intCast(tail_len), .monotonic);
@@ -992,11 +1070,31 @@ pub fn initWithOptions(
     }
     if (dflash_active) {
         ctx.capture_layers = null;
-        try dflash_mod.appendContext(options.dflash.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + final_start);
+        try dflash_mod.appendContext(dflash_model.?, &dflash_ctx.?, dfl_out_buf, ssm_cp_offset + final_start);
         for (dfl_out_buf) |*a| {
             _ = mlx.mlx_array_free(a.*);
             a.* = .{ .ctx = null };
         }
+    }
+    if (dspine2_active and ctx.prefilled == null) {
+        ctx.capture_layers = null;
+        ctx.dspine2_qsa = null;
+        ctx.dspine2_gdn = null;
+        try dspine2_ctx.?.commit(
+            dsp2_out_buf,
+            dsp2_gdn_tap.rows,
+            dsp2_qsa_tap.blocks,
+            dsp2_qsa_tap.kv_len,
+            ssm_cp_offset + final_start,
+            tail_len,
+            xfm.s,
+        );
+        for (dsp2_out_buf) |*a| {
+            _ = mlx.mlx_array_free(a.*);
+            a.* = .{ .ctx = null };
+        }
+        dsp2_qsa_tap.clear();
+        dsp2_gdn_tap.clear();
     }
     if (options.prompt_logprobs) |out| {
         errdefer _ = mlx.mlx_array_free(raw_logits);
@@ -1117,7 +1215,7 @@ pub fn initWithOptions(
     // token forwarded; first sampled token deferred). The lazy
     // pre-forward path below would over-advance the cache and corrupt
     // every verify forward.
-    if (drafter_active or pld_active or mtp_active or dspark_active or dflash_active) {
+    if (drafter_active or pld_active or mtp_active or dspark_active or dflash_active or dspine2_active) {
         const sample_lazy = sampleTokenLazy(logits, sampling, s);
         _ = mlx.mlx_array_free(logits);
         try mlx.check(mlx.mlx_array_eval(sample_lazy));
@@ -1125,14 +1223,14 @@ pub fn initWithOptions(
         try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
         _ = mlx.mlx_array_free(sample_lazy);
 
-        const mtp_fallback_on = !mtp_active and dflash_active and options.dflash_policy and options.mtp != null and options.dflash.?.lilicorr == null and options.dflash.?.markov == null;
+        const mtp_fallback_on = !mtp_active and dflash_active and options.dflash_policy and options.mtp != null and dflash_model.?.lilicorr == null and dflash_model.?.markov == null;
         const mtp_cost_profile: mtp_mod.MtpCostProfile = if (mtp_active or mtp_fallback_on)
             options.mtp.?.costProfile(xfm, ctx.cache.config)
         else
             .generic;
         const mtp_cap = @min(resolveMtpDepthCapForProfile(xfm.config.mtpDepth(options.mtp_depth), mtp_cost_profile), if (options.mtp) |h| h.maxDepth() else mtp_mod.MAX_DEPTH);
         const dflash_bs: u32 = if (dflash_active)
-            (if (options.dflash_block_size > 0) options.dflash_block_size else options.dflash.?.config.block_size)
+            (if (options.dflash_block_size > 0) options.dflash_block_size else dflash_model.?.config.block_size)
         else if (options.dflash_block_size > 0)
             options.dflash_block_size
         else
@@ -1178,7 +1276,10 @@ pub fn initWithOptions(
             } else null,
             .drafter = if (drafter_active) options.drafter else null,
             .drafter_block_size = options.drafter_block_size,
-            .dflash = if (dflash_active) options.dflash else null,
+            .dflash = if (dflash_active) dflash_model else null,
+            .dspine2 = if (dspine2_active) dspine2_model else null,
+            .dspine2_block_size = if (dspine2_active) dspine2_model.?.block_size else 0,
+            .dspine2_ctx = dspine2_ctx,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
             .dflash_pol = if (dflash_active and options.dflash_policy) .{ .ladder = dflash_ladder, .plain = dflash_policy.PlainCost.seededFor(dflash_ladder.priorPlainMs()), .pin_rows = if (dflash_whole_block) dflash_bs else 0, .drafting = .{ .whole_block = dflash_whole_block } } else null,

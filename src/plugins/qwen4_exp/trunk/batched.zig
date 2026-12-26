@@ -128,6 +128,9 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         .vision_embeddings = null,
         .batch_slots = ctxs,
         .batch_rope_offsets = rope_offset_arr,
+        // DSpine2/DFlash layer taps: one `[N,S,H]` per id into row 0's targets; the verify caller
+        // slices each slot's row into its own `CaptureLayers` after the forward returns.
+        .capture_layers = if (ctxs.len > 0) ctxs[0].capture_layers else null,
         .ple_defer = !self.hasStreamedExperts(),
     };
     // Persistent verify keeps captures on `ssm_group.layers` until `ssmGroupFlushVerifyRollback`;

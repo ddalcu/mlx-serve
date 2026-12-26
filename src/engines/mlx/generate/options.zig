@@ -9,7 +9,7 @@ const SSMCheckpoint = transformer_mod.SSMCheckpoint;
 const DrafterModel = drafter_mod.DrafterModel;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const params_mod = @import("../../../host/gpu_thread/params.zig");
-const DflashModel = dflash_mod.DflashModel;
+const BlockDrafter = @import("../spec/block_drafter.zig").BlockDrafter;
 const testing = std.testing;
 const AdaptiveWidthState = @import("prefill_chunk.zig").AdaptiveWidthState;
 const DFLASH_GATE_MIN_ACCEPTED_PER_ROUND = @import("../spec/gates.zig").DFLASH_GATE_MIN_ACCEPTED_PER_ROUND;
@@ -98,7 +98,7 @@ pub const InitOptions = struct {
     /// lazy-pre-forward skip semantics as PLD/drafter/MTP.
     dflash_enabled: bool = false,
     /// Non-owning pointer to the loaded DFlash assistant.
-    dflash: ?*DflashModel = null,
+    dflash: ?*BlockDrafter = null,
     /// Effective DFlash block size (loader-resolved: assistant config
     /// clamped by --draft-block-size). 0 → the assistant config's value.
     dflash_block_size: u32 = 0,

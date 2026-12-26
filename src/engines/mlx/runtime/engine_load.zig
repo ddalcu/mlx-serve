@@ -201,9 +201,11 @@ pub fn aneOpen(sch: *Scheduler, params: anytype) !bool {
     const gpa = sch.allocator;
     // The drafter resolves as on the GPU: launch flags, the per-model setting, else the pack's own.
     const chosen = drafterFor(params.no_drafter, params.drafter_dir, params.config.drafter_override);
-    const in_dir: ?[]u8 = if (chosen == null) dflash_mod.resolveInDirDrafter(sch.io, gpa, params.model_dir) else null;
+    // `.dspine2_in_dir` probes the checkpoint's own `drafter/` subdir like `.auto`.
+    const chosen_path: ?[]const u8 = chosen.explicitPath();
+    const in_dir: ?[]u8 = if (chosen_path == null) dflash_mod.resolveInDirDrafter(sch.io, gpa, params.model_dir) else null;
     defer if (in_dir) |d| gpa.free(d);
-    const drafter: ?[]const u8 = if (chosen) |d| (if (d.len > 0) d else null) else in_dir;
+    const drafter: ?[]const u8 = if (chosen_path) |d| (if (d.len > 0) d else null) else in_dir;
     // The GPU's sampling rule (`installSuppressMask`): reserved specials and padding rows are never drawn.
     const suppress_ids: []u32 = tokenizer_mod.reservedOutputIds(gpa, params.tok.flagged_specials, params.chat_config.chat_template, params.config.eosTokenSlice(), &params.config.mediaPlaceholderIds()) catch &.{};
     defer gpa.free(suppress_ids);

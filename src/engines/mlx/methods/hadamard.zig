@@ -14,6 +14,15 @@ pub fn unrotateEmbedding(self: *const Transformer, rows: mlx.mlx_array) !mlx.mlx
     return rht.transform(rows, signs, reg.block, true, self.s);
 }
 
+/// Hadamard packs: a dense LM-head table back to the residual basis.
+/// Takes ownership of `rows`.
+pub fn unrotateHeadTable(self: *const Transformer, rows: mlx.mlx_array) !mlx.mlx_array {
+    const reg = self.rht orelse return rows;
+    const signs = reg.get(self.lm_head_w) orelse return rows;
+    defer _ = mlx.mlx_array_free(rows);
+    return rht.transform(rows, signs, reg.block, true, self.s);
+}
+
 /// Hadamard packs: a row-joined group reads ONE rotation of its input, so it
 /// is served only when its parts share a sign vector; else the parts' views are.
 pub fn aliasFusedRotations(reg: *rht.Registry, layers: []MoeLayerWeights) !void {

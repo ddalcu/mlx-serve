@@ -21,6 +21,7 @@ const CaptureLayers = @import("../forward_ctx.zig").CaptureLayers;
 const Transformer = @import("../transformer.zig").Transformer;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const tape_mod = @import("tape.zig");
+const block_drafter = @import("../spec/block_drafter.zig");
 const pooling = @import("../embed/pooling.zig");
 const Tape = tape_mod.Tape;
 
@@ -579,9 +580,10 @@ pub fn dflashRun(xfm: *Transformer, tokens: []u32, accepted: *std.ArrayList(u32)
     try dm.bind(xfm);
     var tok_dummy: Tokenizer = undefined; // never read by the Generator
     const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+    var bd: block_drafter.BlockDrafter = .{ .dflash = &dm };
     var gen = try Generator.initWithOptions(io, a, xfm, &tok_dummy, &prompt, @intCast(tokens.len), .{ .temperature = 0.0 }, &.{}, .{
         .dflash_enabled = true,
-        .dflash = &dm,
+        .dflash = &bd,
         .dflash_min_accepted_per_round = 0,
     });
     defer gen.deinit(a);

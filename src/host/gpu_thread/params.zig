@@ -210,7 +210,7 @@ pub const SubmitParams = struct {
     /// DFlash assistant for this model. Rides the SAME `enable_drafter`
     /// request switch (a model loads at most ONE of drafter/dflash);
     /// `drafter_block_size` carries the dflash-resolved block size too.
-    dflash: ?*handles.DflashModel = null,
+    dflash: ?*handles.BlockDrafter = null,
     drafter_block_size: u32 = 4,
     enable_mtp: bool = false,
     allow_batch_mtp: bool = true,

@@ -543,6 +543,11 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const
         ctx.mrope_total = f.rows;
         ctx.mrope_delta = std.mem.max(i32, pos) + 1 - @as(i32, @intCast(f.rows));
     }
+    // DSpine2 drafter: the engine's per-round trunk capture taps ride the engine context into the trunk.
+    if (engineCtx().*) |e| {
+        ctx.dspine2_qsa = e.dspine2_qsa;
+        ctx.dspine2_gdn = e.dspine2_gdn;
+    }
     r.pending = null;
     defer {
         r.pending = ctx.ple_pending;

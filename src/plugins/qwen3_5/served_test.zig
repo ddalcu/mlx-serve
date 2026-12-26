@@ -28,6 +28,7 @@ const tree_mod = @import("../../engines/mlx/spec/tree.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const naxAvailable = @import("../../mlx/device.zig").naxAvailable;
 const dflash_mod = @import("../../engines/mlx/spec/dflash/dflash.zig");
+const block_drafter = @import("../../engines/mlx/spec/block_drafter.zig");
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -272,9 +273,10 @@ pub fn dflashRun(xfm: *Transformer, asst: []const u8, tokens: []u32, accepted: *
     try dm.bind(xfm);
     var tok_dummy: Tokenizer = undefined; // never read by the Generator
     const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+    var bd: block_drafter.BlockDrafter = .{ .dflash = &dm };
     var gen = try Generator.initWithOptions(io, a, xfm, &tok_dummy, &prompt, @intCast(tokens.len), .{ .temperature = 0.0 }, &.{}, .{
         .dflash_enabled = true,
-        .dflash = &dm,
+        .dflash = &bd,
         .dflash_min_accepted_per_round = 0,
     });
     defer gen.deinit(a);

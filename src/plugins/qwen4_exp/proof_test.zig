@@ -21,6 +21,7 @@ const q4 = @import("plugin.zig");
 const fixture = @import("fixture.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
 const weights_util = @import("../../engines/mlx/load/weights.zig");
+const taps = @import("../../engines/mlx/spec/dspine2/taps.zig");
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -773,6 +774,102 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
         try testing.expect(a_keep.ctx != null);
         try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
     }
+}
+
+test "qwen4_exp plugin: DSpine2 taps capture QSA block picks and GDN mixer rows" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.files(arena.allocator(), 11, .bf16));
+    defer t.close();
+    const n_layers = t.cfg.num_hidden_layers;
+    const hidden: c_int = @intCast(t.cfg.hidden_size);
+    var c = try Caches.init(n_layers);
+    defer c.deinit(&t.xfm);
+
+    // The 4-layer fixture: GDN at 0, 2 and QSA full attention at 1, 3.
+    var qsa: taps.QsaRoundTap = .{ .layers = .{ 1, 3, 0, 2, 7 } };
+    defer qsa.deinit();
+    var gdn: taps.GdnRoundTap = .{ .layers = .{ 0, 2 } };
+    defer gdn.deinit();
+
+    var off: usize = 0;
+    var engine_ctx: ForwardCtx = .{
+        .cache = &c.kv,
+        .moe_seq_offset = &off,
+        .ssm_entries = c.ssm,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+        .dspine2_qsa = &qsa,
+        .dspine2_gdn = &gdn,
+    };
+    q4.engineCtx().* = &engine_ctx;
+    defer q4.engineCtx().* = null;
+
+    // Prefill past the indexer budget (8 + ratio - 1 = 11): the prefill width keeps the dense
+    // mask arm, so the QSA tap records the length but no picks. The decode at kv = 13 takes the
+    // QSA block-selection arm and retains `[1, 1, kb]` block picks.
+    const pre = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 61, 20, 12, 4, 55 };
+    for (0..2) |step| {
+        const toks: []const u32 = if (step == 0) &pre else &.{8};
+        const mode: abi.Mode = if (step == 0) .prefill else .decode;
+        const pos: u32 = @intCast(if (step == 0) 0 else pre.len);
+        const h = [_]abi.Handle{c.handle()};
+        var out: abi.ForwardOut = .{};
+        const v = q4.table.forward(t.m, &.{
+            .mode = mode,
+            .logits = .all_rows,
+            .rows = @intCast(toks.len),
+            .tokens = .of(toks),
+            .positions = .of(&.{pos}),
+            .caches = .of(&h),
+            .cache_ops = &engine_cache_ops.ops,
+        }, &out);
+        try testing.expect(v.isOk());
+        defer if (out.logits.ctx != null) {
+            _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+        };
+        try mlx.check(mlx.mlx_array_eval(.{ .ctx = out.logits.ctx }));
+        c.pos += @intCast(toks.len);
+
+        // GDN tap: both GDN layers (`lw.attn == .linear`) captured `pre.mixed` `[1, S, H]`.
+        for (0..2) |slot| {
+            try testing.expect(gdn.rows[slot].ctx != null);
+            try testing.expectEqualSlices(c_int, &.{ 1, @intCast(toks.len), hidden }, mlx.getShape(gdn.rows[slot]));
+            try testing.expectEqual(mlx.mlx_array_dtype(gdn.rows[slot]), .bfloat16);
+            try testing.expectEqual(@as(c_int, @intCast(toks.len)), gdn.seq_len[slot]);
+            try mlx.check(mlx.mlx_array_eval(gdn.rows[slot]));
+        }
+        // QSA tap: length metadata on every captured QSA layer.
+        for (0..2) |slot| {
+            try testing.expectEqual(@as(c_int, @intCast(if (step == 0) pre.len else pre.len + 1)), qsa.kv_len[slot]);
+            try testing.expectEqual(@divTrunc(qsa.kv_len[slot], 4), qsa.complete_blocks[slot]);
+        }
+        if (step == 0) {
+            // Prefill at S = 12: the fused verify-width kernel may select blocks here too (a
+            // verify-width mask), else the dense all-visible arm leaves the picks null.
+            for (0..2) |slot| {
+                if (qsa.blocks[slot].ctx == null) continue;
+                try testing.expectEqualSlices(c_int, &.{ 1, @intCast(toks.len), 2 }, mlx.getShape(qsa.blocks[slot]));
+                try testing.expectEqual(mlx.mlx_array_dtype(qsa.blocks[slot]), .int32);
+                try mlx.check(mlx.mlx_array_eval(qsa.blocks[slot]));
+            }
+        } else {
+            for (0..2) |slot| {
+                try testing.expect(qsa.blocks[slot].ctx != null);
+                try testing.expectEqualSlices(c_int, &.{ 1, 1, 2 }, mlx.getShape(qsa.blocks[slot]));
+                try testing.expectEqual(mlx.mlx_array_dtype(qsa.blocks[slot]), .int32);
+                try mlx.check(mlx.mlx_array_eval(qsa.blocks[slot]));
+                const ids = (mlx.mlx_array_data_int32(qsa.blocks[slot]) orelse return error.TestUnexpectedResult)[0..2];
+                for (ids) |id| try testing.expect(id >= 0 and id <= 3);
+            }
+        }
+    }
+    // Non-QSA / absent layers never got a slot.
+    try testing.expect(qsa.blocks[2].ctx == null);
+    try testing.expect(qsa.blocks[3].ctx == null);
+    try testing.expect(qsa.blocks[4].ctx == null);
+    try testing.expectEqual(@as(c_int, 0), qsa.kv_len[2]);
 }
 
 /// One tensor rank's bare trunk over a pack on disk: its slice of every routed and shared expert.

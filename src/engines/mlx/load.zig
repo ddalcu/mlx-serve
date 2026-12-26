@@ -36,8 +36,11 @@ const plugin_head = @import("plugin/head.zig");
 const plugin_media = @import("plugin/media.zig");
 const DrafterModel = drafter_mod.DrafterModel;
 const dflash_mod = @import("spec/dflash/dflash.zig");
+const dspine2_config_mod = @import("spec/dspine2/config.zig");
+const Dspine2Model = @import("spec/dspine2/model.zig").Dspine2Model;
 const round_cost_mod = @import("spec/round_cost.zig");
 const DflashModel = dflash_mod.DflashModel;
+const BlockDrafter = @import("spec/block_drafter.zig").BlockDrafter;
 const VisionEncoder = vision_mod.VisionEncoder;
 const Weights = model_mod.Weights;
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -130,18 +133,41 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // drafter a LOAD-time dependency rather than a launch flag: a hot model
     // switch brings its own, and no pairing table has to decide which sidecar
     // goes with which checkpoint.
-    const chosen_drafter = drafterFor(params.no_drafter, params.drafter_dir, params.config.drafter_override);
+    const drafter_choice = drafterFor(params.no_drafter, params.drafter_dir, params.config.drafter_override);
+    // `.dspine2_in_dir` forces the checkpoint's own `drafter/` subdir probe
+    // (like `.auto`) and then requires what it finds to be a DSpine2 sidecar.
+    const chosen_drafter: ?[]const u8 = drafter_choice.explicitPath();
     var in_dir_drafter: ?[]u8 = if (chosen_drafter == null)
         dflash_mod.resolveInDirDrafter(sch.io, sch.allocator, params.model_dir)
     else
         null;
     defer if (in_dir_drafter) |p| sch.allocator.free(p);
+    if (drafter_choice.isDspine2InDir()) {
+        if (in_dir_drafter) |p| {
+            if (!dflash_mod.probeIsDspine2(sch.io, sch.allocator, p)) {
+                log.err("[drafter] dspine2 requested but {s} is not a DSpine2 checkpoint\n", .{p});
+                return error.Dspine2DrafterNotFound;
+            }
+        } else {
+            log.err("[drafter] dspine2 requested but {s}/drafter was not found\n", .{params.model_dir});
+            return error.Dspine2DrafterNotFound;
+        }
+    }
     makeRoomInRam(sch, params.entry.id, model_bytes);
     const live_before = mlxActiveBytes();
     if (!scheduler_mod.skip_mem_preflight) {
         const gb = 1024.0 * 1024.0 * 1024.0;
         const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
-        const drafter_bytes: u64 = if (sidecar.len == 0 or dflash_mod.probeIsDspine2(sch.io, sch.allocator, sidecar)) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
+        const drafter_bytes: u64 = if (sidecar.len == 0)
+            0
+        else if (dflash_mod.probeIsDspine2(sch.io, sch.allocator, sidecar)) blk: {
+            // DSpine2: the checkpoint's packed weights plus the two dense bf16
+            // target vocab tables materialized at bind ([V,H] emb + lm_head).
+            const disk = drafterResidentBytes(modelDiskBytes(sch.io, sidecar), 0);
+            const cfg = dspine2_config_mod.parse(sch.io, sch.allocator, sidecar) catch break :blk disk;
+            const tables: u64 = @as(u64, cfg.vocab_size) * @as(u64, cfg.hidden_size) * 2 * 2;
+            break :blk disk + tables;
+        } else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
         const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
         const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
         const avail_bytes = availForLoad(sch.registry, sch.io, weights_bytes);
@@ -378,7 +404,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // DFlash block-drafter (any `*_assistant` family); anything else goes
     // to the Gemma cross-attention drafter loader.
     var drafter_ptr: ?*DrafterModel = null;
-    var dflash_ptr: ?*DflashModel = null;
+    var dflash_ptr: ?*BlockDrafter = null;
     errdefer if (drafter_ptr) |d| {
         d.deinit();
         sch.allocator.destroy(d);
@@ -400,7 +426,28 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         },
     };
     if (drafter_dir.len > 0 and dflash_mod.probeIsDspine2(sch.io, sch.allocator, drafter_dir)) {
-        log.warn("[drafter] {s} is a DSpine2 assistant, which is not supported yet; serving without a drafter\n", .{drafter_dir});
+        const d = try sch.allocator.create(Dspine2Model);
+        errdefer sch.allocator.destroy(d);
+        d.* = Dspine2Model.loadDspine2(sch.io, sch.allocator, mlx.gpuStream(), drafter_dir) catch |err| {
+            log.err("[dspine2] failed to load {s}: {s}\n", .{ drafter_dir, @errorName(err) });
+            return err;
+        };
+        errdefer d.deinit();
+        const trunk = xfm_ptr.qwen4Trunk() orelse return error.Dspine2NeedsQwen4Trunk;
+        d.bind(xfm_ptr, trunk) catch |err| {
+            log.err("[dspine2] drafter at {s} is incompatible with target: {s}\n", .{ drafter_dir, @errorName(err) });
+            return err;
+        };
+        if (params.draft_block_size_explicit and params.draft_block_size != d.block_size) {
+            log.err("[dspine2] --draft-block-size {d} does not match the checkpoint block_size {d}\n", .{ params.draft_block_size, d.block_size });
+            return error.Dspine2BlockSizeMismatch;
+        }
+        sch.drafter_block_size = d.block_size;
+        const bd = try sch.allocator.create(BlockDrafter);
+        errdefer sch.allocator.destroy(bd);
+        bd.* = .{ .dspine2 = d };
+        dflash_ptr = bd;
+        log.info("[dspine2] loaded drafter from {s} (block {d})\n", .{ drafter_dir, d.block_size });
     } else if (drafter_dir.len > 0 and dflash_mod.probeIsDflash(sch.io, sch.allocator, drafter_dir)) {
         {
             const d = try sch.allocator.create(DflashModel);
@@ -421,7 +468,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 );
                 return err;
             };
-            dflash_ptr = d;
+            // The opaque host-side handle carries either block drafter; wrap
+            // the bound DFlash model into the union the loader channel owns.
+            const bd = sch.allocator.create(BlockDrafter) catch |err| {
+                d.deinit();
+                sch.allocator.destroy(d);
+                return err;
+            };
+            bd.* = .{ .dflash = d };
+            dflash_ptr = bd;
             const wide_lane = dflash_mod.wideVerifyLaneAvailable() or xfm_ptr.ternaryWideVerify();
             const block_cap = dflash_mod.blockCapForMachine(ane_mod.chipBrand(), d.selector != null and xfm_ptr.specTreeSupported());
             sch.drafter_block_size = dflash_mod.resolveBlockSize(
@@ -896,7 +951,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Transfer ownership of the heap-allocated CPU state from `params` to
     // the entry. The caller (main.zig) MUST NOT free these — `LoadedModel.deinit`
     // walks them in the same `*X` pointer form they came in.
-    installRetainedCpuState(entry, params, if (dflash_ptr) |d| &d.config else null);
+    const dflash_cfg_for_state: ?*const dflash_mod.DflashConfig = if (dflash_ptr) |d| if (d.dflashModel()) |m| &m.config else null else null;
+    installRetainedCpuState(entry, params, dflash_cfg_for_state);
     // Per-model hot prefix cache (Plan 03 → Plan 05 move). Hybrid recurrent
     // archs are accepted iff `ssm_checkpoint_stride > 0` (Phase 1 of the
     // performance plan): with per-stride SSM checkpoints we can rewind both

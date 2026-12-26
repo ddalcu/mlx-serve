@@ -21,6 +21,7 @@ const Slot = @import("slot.zig").Slot;
 const mtpCrowdThresholdFor = @import("spec/mtp_groups.zig").mtpCrowdThresholdFor;
 const SpecTickMode = @import("spec/wiring.zig").SpecTickMode;
 const dspark_group = @import("spec/dspark_group.zig");
+const dspine2_group = @import("spec/dspine2/group.zig");
 const native_group = @import("spec/native_group.zig");
 const plugin_driver = @import("plugin/driver.zig");
 const slotSpecMode = @import("spec/wiring.zig").slotSpecMode;
@@ -82,6 +83,18 @@ fn groupRoundSlot(slot: *const Slot) bool {
     return dspark_group.slotGroupable(slot) or native_group.slotGroupable(slot);
 }
 
+/// Another live slot that would join `s`'s own DSpine2 group round this tick (the
+/// batched draft + merged verify path); a partner lets `s` keep drafting instead of
+/// yielding to plain company.
+fn dspine2Partner(active: anytype, s: *const Slot) bool {
+    if (!dspine2_group.slotGroupable(s)) return false;
+    for (active) |o| {
+        if (o == s or o.model != s.model) continue;
+        if (dspine2_group.slotGroupable(o)) return true;
+    }
+    return false;
+}
+
 /// The first request of a burst was admitted alone, so it armed speculation and ticks
 /// serial beside the group; once company is steady it yields.
 pub fn specYieldTick(active: []const *Slot) void {
@@ -98,7 +111,10 @@ pub fn specYieldTick(active: []const *Slot) void {
         if (s.model.transformer) |t| if (native_group.slotGroupable(s) and company.others + 1 > plugin_driver.nativeGroupWidth(t)) {
             company.dspark = false;
         };
-        const yields = yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark);
+        // DSpine2 slots beside a fellow DSpine2 group partner keep drafting: the pair runs
+        // one batched draft + one merged verify instead of yielding to plain batching.
+        const ds2_grouped = mode == .dflash and company.others > 0 and dspine2Partner(active, s);
+        const yields = yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark) and !ds2_grouped;
         if (gen.spec_disabled_runtime) {
             // A `.company` yield answered an overlap, not the request: once the slot stops
             // yielding (solo, below the crowd, or few enough for a group round) it re-arms, a
