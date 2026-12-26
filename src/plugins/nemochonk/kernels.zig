@@ -38,7 +38,6 @@ const Relu2CfgKey = struct { shape: ShapeKey, out_dt: mlx.mlx_dtype };
 const RmsNormGatedCfgKey = struct { t: c_int, h: c_int, dv: c_int, out_dt: mlx.mlx_dtype, per_head_w: bool };
 const LmHeadCfgKey = struct { m: c_int, v: c_int, k: c_int, x_dt: mlx.mlx_dtype };
 const MxExpertKey = struct { runs: bool, mapped: bool, rows: c_int, picks: c_int, slots: c_int, n: c_int, k: c_int };
-const MxExpertFusedKey = struct { down: bool, rows: c_int, picks: c_int, n: c_int, k: c_int };
 
 var gdp_conv_cfgs = KernelCfgCache(GdpConvCfgKey, 1, 8){};
 var gdp_blk_cfgs = KernelCfgCache(GdpBlkCfgKey, 1, 8){};
@@ -51,7 +50,6 @@ var rms_norm_gated_cfgs = KernelCfgCache(RmsNormGatedCfgKey, 1, 8){};
 var lm_head_small_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
 var lm_head_wide_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
 var mx_expert_cfgs = KernelCfgCache(MxExpertKey, 1, 8){};
-var mx_expert_fused_cfgs = KernelCfgCache(MxExpertFusedKey, 1, 8){};
 
 pub const GdpResult = struct {
     /// Output `[1, T, H, Dv]` float32.
@@ -2287,6 +2285,9 @@ pub fn mxExpertRuns(sc: *Scope, x: Array, bank: *const ExpertBank, lhs: Array, m
     return try mxExpertLaunch(sc, key, &.{ x, bank.w, bank.s, lhs, runs.tiles, runs.count });
 }
 
+const MxExpertFusedKey = struct { down: bool, rows: c_int, picks: c_int, n: c_int, k: c_int };
+var mx_expert_fused_cfgs = KernelCfgCache(MxExpertFusedKey, 1, 8){};
+
 /// Fused MXFP4 w1 + post-w1 BF16 rounding + BF16 clamped_relu2. Bit-equal to `mxExpertPicks` + `clampedRelu2`.
 pub fn mxExpertPicksAct(sc: *Scope, x: Array, bank: *const ExpertBank, ids: Array, clamp_scale: f32) !?Array {
     if (!useMetal(sc.s) or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(ids) != .uint32 or
@@ -2296,14 +2297,15 @@ pub fn mxExpertPicksAct(sc: *Scope, x: Array, bank: *const ExpertBank, ids: Arra
     if (xs.len != 4 or is.len != 2 or is[0] <= 0 or is[1] < 1 or is[1] > 16 or
         @as(i64, is[0]) * @as(i64, is[1]) > 65535 or
         xs[0] != is[0] or xs[1] != 1 or xs[2] != 1 or !mxExpertFits(bank, xs[3])) return null;
+    const n = mlx.getShape(bank.w)[1];
+    const k = xs[3];
     const Cache = struct {
         var kernel: ?mlx.mlx_fast_metal_kernel = null;
     };
     if (Cache.kernel == null) {
         Cache.kernel = try compileKernelEx("nemochonk_mx_expert_picks_act", &MX_PICKS_ACT_INS, &.{"out"}, MX_PICKS_ACT_SOURCE, MX_EXPERT_HEADER, true);
+        @import("../../sdk/util/log.zig").info("[nemochonk] MXFP4 expert fused picks engaged K={d} N={d}\n", .{ k, n });
     }
-    const n = mlx.getShape(bank.w)[1];
-    const k = xs[3];
     const key: MxExpertFusedKey = .{ .down = false, .rows = is[0], .picks = is[1], .n = n, .k = k };
     const cfg = if (mx_expert_fused_cfgs.get(key)) |hit| hit[0] else blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
