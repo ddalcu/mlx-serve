@@ -60,6 +60,13 @@ pub const streamed = @import("sdk/weights/streamed.zig");
 /// Register a quant layout of your own (`foreign.register`) so the blocks' `qmatmul` and expert matmul read it.
 pub const foreign = @import("sdk/quant/foreign.zig");
 
+/// The rotated-basis (Hadamard) runtime for packs whose codes live in a rotated basis (Prism-style): the
+/// `hadamard_block` Metal butterfly (`transform`), the per-weight signs `Registry`, and `kernelBlock`.
+/// A pack ships `<linear>.signs` beside the weight; the plugin rotates linear inputs with `transform`
+/// (one launch per shared input) and quantizes rotated rows offline. Exported here, not via `sdk`,
+/// because the transform is MLX-backed and `sdk/root.zig` must stay MLX-free for `config.zig` imports.
+pub const hadamard = @import("sdk/quant/hadamard/rht.zig");
+
 /// The language-model bases' blocks a model plugin's own forward composes (`sdk/bases/blocks/`: the routed MLP, the
 /// gated-delta layer and its conv and state, the compiled-graph helpers), the bases' eval cadence (`run`), and the
 /// KDA-hybrid base (`kda_hybrid`: GLM-5.3-Flash's and Ling 3.0's trunk, KDA layer, slots and table glue).
