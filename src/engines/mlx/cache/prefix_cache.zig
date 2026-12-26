@@ -2951,7 +2951,10 @@ pub const HotPrefixCache = struct {
             if (tail_from != 0 or media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
             var key: u64 = 0;
             if (!plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk() or key != prefix_key or mlx.errorPending()) return .declined;
-            mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes) orelse return .declined;
+            mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes) orelse {
+                self.logModuleDecline(ids.len, aux_bytes, "a worker kept no copy; if it had no room, its log says so");
+                return .declined;
+            };
         }
         defer if (!retained and mirror_id != 0) tensor_prefix.drop(binding.peer.?, mirror_id);
         if (aux_bytes > std.math.maxInt(u64) - self.current_kv_bytes) return .declined;
