@@ -5,8 +5,9 @@
 # its own documents. [1] turn 2 is warm (cached_tokens > 1000); [2] six docs keyed "batch", turn 3 still warm; [3] every
 # sweep eviction names the batch key; [4] six unkeyed, system-less docs, turn 4 still warm; [5] that control sweep
 # evicts key-0 entries; [6] on a 2-entry cache that serves one request at a time, conversation A's next turn waits while
-# C answers: C's save evicts B, not A. C talks until the server counts A as waiting, then its client hangs up. Only the NEWEST conversation entry is the bar (a turn may evict its own stale entry; a tie
-# between groups falls back to plain LRU).
+# C answers: C's save evicts B, not A (the log tells whether A came before that save; if not, again with a longer C).
+# Only the NEWEST conversation entry is the bar (a turn may evict its own stale entry; a tie between groups falls back to
+# plain LRU).
 #
 #   ./tests/test_prefix_cache_workloads.sh [/path/to/model] [port]
 source "$(dirname "$0")/_lib_models.sh"
@@ -122,10 +123,10 @@ fi
 
 kill $SERVER_PID 2>/dev/null || true
 wait $SERVER_PID 2>/dev/null || true
-"$BINARY" --model "$MODEL" --serve --port "$PORT" --host 127.0.0.1 --prefix-cache-entries 2 --no-batched-decode --metrics --prefix-cache-disk off --log-level info ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --host 127.0.0.1 --prefix-cache-entries 2 --no-batched-decode --prefix-cache-disk off --log-level info ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
 SERVER_PID=$!
 srv_wait_health "$BASE" 90 1 || { echo -e "${RED}FAIL${NC} [6] server did not become healthy"; tail -30 "$LOGFILE"; exit 1; }
-c6=$(python3 - "$BASE" <<'PY'
+c6=$(python3 - "$BASE" "$LOGFILE" <<'PY'
 import json, re, sys, threading, urllib.request
 def post(messages, n, **more):
     body = json.dumps({'messages': messages, 'max_tokens': n, 'temperature': 0, 'ignore_eos': True, **more}).encode()
@@ -137,17 +138,20 @@ def turn(messages):
     return reply['usage']
 def chat(topic):
     return [{'role': 'user', 'content': ' '.join(f'{topic} item {i} costs {i * 7 % 97} coins.' for i in range(40))}]
-def waits():  # the server samples this gauge every 2 s
-    text = urllib.request.urlopen(sys.argv[1] + '/metrics', timeout=60).read().decode()
-    return float(re.search(r'^vllm:num_requests_waiting (\S+)', text, re.M)[1]) >= 1
-a, b, answers = chat('apple'), chat('birch'), {}
-turn(a); turn(a); turn(b)
-waiting = threading.Thread(target=lambda: answers.update(a=turn(a)))
-with post(chat('copper'), 100000, stream=True) as c:
-    next(c); waiting.start()
-    waited = any(waits() for _ in c)
-waiting.join()
-print(answers['a']['prompt_tokens_details']['cached_tokens'] if waited and 'a' in answers else -1)
+def log(): return open(sys.argv[2], errors='replace').read()
+cached = -1
+for n in 400, 3200, 25600:
+    a, b, answers, mark = chat(f'apple{n}'), chat(f'birch{n}'), {}, len(log())
+    turn(a); turn(a); turn(b)
+    waiting = threading.Thread(target=lambda: answers.update(a=turn(a)))
+    with post(chat(f'copper{n}'), n, stream=True) as answer:
+        for _ in range(8): answer.readline()  # C is answering
+        waiting.start(); answer.read()
+    waiting.join()
+    text = log()[mark:]; ids = re.findall(r' #(\d+)   prompt=', text)
+    if len(ids) == 5 and answers and -1 < text.find(f' #{ids[4]}   prompt=') < text.find(f' #{ids[3]}   [hot-cache] resident='):
+        cached = answers['a']['prompt_tokens_details']['cached_tokens']; break
+print(cached)
 PY
 )
 if [ "$c6" = "-1" ]; then echo -e "${RED}FAIL${NC} [6] nothing tested: A's turn did not wait, or an answer failed"; tail -20 "$LOGFILE"; FAIL=1
