@@ -868,7 +868,9 @@ pub fn mtpSubGroupPlan(remaining: usize, tile: transformer_mod.VqmmTile) SubGrou
     switch (tile) {
         .nax => return .{ .size = mtpSubGroupSize(remaining, 16), .row_cap = 16 },
         .shader => if (remaining >= 4) return .{ .size = @min(remaining, 8), .row_cap = 16, .fill = true },
-        .off => {},
+        // The plain lane caps at 7 rows, so a crowd of eight cost three trunk verifies a
+        // tick; one 16-row verify reads the weights once for all of them at depth 1.
+        .off => return .{ .size = @min(remaining, 8), .row_cap = 24 },
     }
     return .{ .size = mtpSubGroupSize(remaining, 7), .row_cap = 7 };
 }
@@ -1192,9 +1194,10 @@ test "mtpSubGroupSize fills the verify lane's row budget" {
 }
 
 test "mtpSubGroupPlan: four or more lanes share one 16-row verify on the M4 shader tile" {
-    // No tile: the split-K budget, 2+2 at four lanes, plain tick from four.
-    try testing.expectEqual(SubGroup{ .size = 2, .row_cap = 7 }, mtpSubGroupPlan(4, .off));
-    try testing.expectEqual(@as(usize, 4), mtpCrowdThresholdForTile(.off));
+    // No tile: one verify for up to eight lanes, two drafts each.
+    try testing.expectEqual(SubGroup{ .size = 4, .row_cap = 24 }, mtpSubGroupPlan(4, .off));
+    try testing.expectEqual(SubGroup{ .size = 8, .row_cap = 24 }, mtpSubGroupPlan(11, .off));
+    try testing.expectEqual(@as(usize, 9), mtpCrowdThresholdForTile(.off));
     // M5 tile: unchanged.
     try testing.expectEqual(SubGroup{ .size = 4, .row_cap = 16 }, mtpSubGroupPlan(9, .nax));
     try testing.expectEqual(SubGroup{ .size = 2, .row_cap = 16 }, mtpSubGroupPlan(2, .nax));
