@@ -783,6 +783,25 @@ test "abi plugin: LoadCtx.distOps and DistHooks.supportsTensor return null/false
     try std.testing.expect(dh.supportsPipeline(&parsed, 2));
 }
 
+test "abi plugin: dist rank_bytes follows supports_pipeline and requires the complete pointer" {
+    const T = struct {
+        fn bill(_: *const Parsed, _: Str, _: Str, _: u32, _: u32, _: *u64) callconv(.c) Verdict {
+            return .ok;
+        }
+    };
+    const old_size = @offsetOf(DistHooks, "supports_pipeline") + @sizeOf(@FieldType(DistHooks, "supports_pipeline"));
+    try std.testing.expectEqual(old_size, @offsetOf(DistHooks, "rank_bytes"));
+    var d: DistHooks = .{ .plan = undefined, .serve = undefined };
+    try std.testing.expect(d.rankBytes() == null);
+    d.rank_bytes = &T.bill;
+    d.size = old_size;
+    try std.testing.expect(d.rankBytes() == null);
+    d.size += @sizeOf(@FieldType(DistHooks, "rank_bytes")) - 1;
+    try std.testing.expect(d.rankBytes() == null);
+    d.size += 1;
+    try std.testing.expect(d.rankBytes() == &T.bill);
+}
+
 pub const Mode = enum(u8) { prefill, decode, verify, batched_rows };
 pub const Logits = enum(u8) { last_row, all_rows, none };
 
@@ -1542,6 +1561,15 @@ pub const DistHooks = extern struct {
     /// Whether this parsed model supports pipeline parallelism across `hosts` ranks.
     /// Null or absent on older structs = true (legacy pipeline plugins). Read through `supportsPipeline`.
     supports_pipeline: ?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool = null,
+    /// Weight bytes tensor rank `rank` of `size` holds after its load, without KV and transients, read from the pack at
+    /// `model_dir`; `settings_json` is what this rank's load gets as `LoadCtx.settings_json`. Null = the host bills its
+    /// share of the whole pack. Read through `rankBytes`.
+    rank_bytes: ?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, rank: u32, size: u32, out: *u64) callconv(.c) Verdict = null,
+
+    pub fn rankBytes(d: *const DistHooks) @FieldType(DistHooks, "rank_bytes") {
+        if (d.size < @offsetOf(DistHooks, "rank_bytes") + @sizeOf(@FieldType(DistHooks, "rank_bytes"))) return null;
+        return d.rank_bytes;
+    }
 
     pub fn supportsTensor(d: *const DistHooks, p: *const Parsed, hosts: u32) bool {
         if (d.size < @offsetOf(DistHooks, "supports_tensor") + @sizeOf(?*const fn (*const Parsed, u32) callconv(.c) bool)) return false;
