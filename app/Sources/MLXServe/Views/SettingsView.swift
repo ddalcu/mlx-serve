@@ -172,17 +172,7 @@ struct SettingsView: View {
             subtitle: "Your wake phrase and voice for hands-free mode, and how meeting transcripts start, stop and get their notes."
         ) {
             WakePhraseSectionContent()
-            SettingsRow(
-                title: "Voice chat silence",
-                explainer: "How long hands-free voice chat waits after you stop speaking before sending your turn."
-            ) {
-                HStack {
-                    Slider(value: $appState.serverOptions.voiceSilenceTimeout, in: ServerOptions.voiceSilenceRange, step: 0.1)
-                        .accessibilityLabel(Text(L10n.text("Voice chat silence")))
-                    Text(L10n.format("%.1f s", appState.serverOptions.voiceSilenceTimeout))
-                        .font(.app(.body)).monospacedDigit()
-                }
-            }
+            VoiceSilenceRow(timeout: $appState.serverOptions.voiceSilenceTimeout)
             VoiceCloneSectionContent()
             SettingsRow(
                 title: "Thinking sound",
@@ -3414,6 +3404,31 @@ private struct WakePhraseSectionContent: View {
                     .frame(maxWidth: 220)
                 Text(L10n.text(Self.explainer))
                     .font(.app(.caption2)).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct VoiceSilenceRow: View {
+    @Binding var timeout: TimeInterval
+
+    private static let title = "Voice chat silence"
+    private static let explainer = "How long hands-free voice chat waits after you stop speaking before sending your turn."
+
+    var body: some View {
+        SearchableRow(searchText: [Self.title, Self.explainer]) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.text(Self.title)).font(.app(.rowTitle).weight(.semibold))
+                HStack {
+                    Slider(value: $timeout, in: ServerOptions.voiceSilenceRange, step: 0.1)
+                        .frame(maxWidth: 220)
+                        .accessibilityLabel(Text(L10n.text(Self.title)))
+                    Text(L10n.format("%.1f s", timeout))
+                        .font(.app(.body)).monospacedDigit()
+                }
+                Text(L10n.text(Self.explainer))
+                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
