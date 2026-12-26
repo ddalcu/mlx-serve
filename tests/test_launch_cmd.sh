@@ -33,8 +33,7 @@ if [ ! -x "$BIN" ]; then
 fi
 
 MODEL_DIR=$(cd "$MODEL_DIR" && pwd -P) || exit 1
-mkdir -p "$HOME/claude-tmp" || exit 1
-SCRATCH=$(mktemp -d "$HOME/claude-tmp/launch.XXXXXXXX") || exit 1
+SCRATCH=$(mktemp -d) || exit 1
 SERVER_PID=""
 cleanup() { srv_stop "$SERVER_PID"; rm -rf "$SCRATCH"; }
 trap cleanup EXIT
