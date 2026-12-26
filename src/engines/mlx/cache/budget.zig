@@ -328,8 +328,7 @@ fn markHeld(s: *const Slot) void {
     hc.markShared(.{ .ids = s.full_prompt, .frozen = s.cache.split_prefix_enabled });
 }
 
-/// The largest bill of the prompts in line. They were let in on old prompts too, so a load leaves them that much;
-/// beside a live request they wait for each other.
+/// The largest bill of the prompts in line: a load leaves them the room they were let in on, and they wait for each other.
 fn waitingBill(sch: *Scheduler) u64 {
     const bill = @import("../scheduler.zig").prefill_admission_numbers orelse return 0;
     var most: u64 = 0;
@@ -1316,7 +1315,7 @@ test "a plan over prompts that share buffers with each other and with requests n
             const how = rng.uintLessThan(u8, 3);
             if (how == 1) e.checked_out_by = @intFromPtr(s);
             hc.donateCheckout(@intFromPtr(s));
-            if (how == 2 and on != .no_list) hc.evictAt(i, "test: outlived"); // just saved, it is the newest and leaves last
+            if (how == 2) hc.evictAt(i, "test: outlived");
         }
         if (rng.boolean()) // another waits for one, which then stays for a load
             try t.sch.pending.append(testing.allocator, try t.request(0, hc.entries.items[rng.uintLessThan(usize, n - 1)].tokens));

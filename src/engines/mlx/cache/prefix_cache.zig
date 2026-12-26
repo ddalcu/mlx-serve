@@ -559,7 +559,7 @@ const Entry = struct {
     awaited: u32 = 0,
     /// Set while somebody looks for room (`budget.markInUse`): a `shared` one can leave but may give nothing back.
     hold: enum { none, shared, stays } = .none,
-    /// The request that saved it (its slot's address), until that slot is freed: both hold the same buffers.
+    /// The request that saved it, or one it shares with that has left (the slot's address), until that slot is freed: both hold the same buffers.
     saved_by: ?usize = null,
 
     fn stays(e: *const Entry) bool {
@@ -5252,6 +5252,7 @@ pub const HotPrefixCache = struct {
         const e = &self.entries.items[lru_idx];
         if (self.native_quiet_ms > 0 and e.disk_dirty and e.module == null and e.checked_out_by == null and !self.supersededNative(e))
             self.spillDeclinedToDisk(&e.snapshot, e.tokens, e.has_tools, e.media, e.ssm_checkpoints, if (e.media.len == 0) specCommits(&e.dflash, &e.mtp) else .{});
+        for (self.entries.items) |*o| o.saved_by = o.saved_by orelse if (o.start().mayShare(e.start())) e.saved_by else null; // that request still holds what they share
         var evicted = self.entries.swapRemove(lru_idx);
         const tokens_len = evicted.tokens.len;
         const kv_mb = @as(f64, @floatFromInt(evicted.kv_bytes)) / (1024.0 * 1024.0);
