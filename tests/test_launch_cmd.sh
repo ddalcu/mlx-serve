@@ -15,9 +15,6 @@
 set -u
 source "$(dirname "$0")/lib/server.sh"
 
-CODEX_HOME=$(mktemp -d)
-export CODEX_HOME
-
 MODEL_DIR=${1:-~/.mlx-serve/models/mlx-community/Qwen3.5-0.8B-MLX-4bit}
 PORT=${2:-8097}
 BASE="http://127.0.0.1:$PORT"
@@ -35,6 +32,11 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
+MODEL_DIR=$(cd "$MODEL_DIR" && pwd -P) || exit 1
+SCRATCH=$(mktemp -d) || exit 1
+export HOME="$SCRATCH/home" CODEX_HOME="$SCRATCH/codex"
+mkdir -p "$HOME" "$CODEX_HOME" || exit 1
+
 run_test() {
     TOTAL=$((TOTAL+1))
     if [ "$2" = PASS ]; then PASS=$((PASS+1)); echo "  PASS: $1"
@@ -49,6 +51,12 @@ else
     run_test "unknown agent errors naming the choices" FAIL "$OUT"
 fi
 
+if OUT=$("$BIN" launch --help) && [[ "$OUT" == *chatgpt* && "$OUT" == *codex-cli* ]]; then
+    run_test "launch --help lists Codex aliases" PASS
+else
+    run_test "launch --help lists Codex aliases" FAIL "$OUT"
+fi
+
 # ── [2] no server, --no-start ──
 OUT=$("$BIN" launch omp --no-start --url http://127.0.0.1:59999 2>&1)
 if [ $? -ne 0 ] && echo "$OUT" | grep -qi "mlx-serve serve"; then
@@ -61,9 +69,9 @@ echo "Starting server..."
 mkdir -p "${TMPDIR:?set TMPDIR to a workspace scratch directory}"
 "$BIN" --model "$MODEL_DIR" --serve --port "$PORT" >"$TMPDIR/mlx-serve-launch-test.log" 2>&1 &
 SERVER_PID=$!
-cleanup() { kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -rf "$CODEX_HOME"; }
+cleanup() { kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -rf "$SCRATCH"; }
 trap cleanup EXIT
-srv_wait_health "$BASE" 40 1 || { echo "FAIL: server did not start"; exit 1; }
+srv_wait_health "$BASE" 40 1 "$SERVER_PID" || { echo "FAIL: server did not start"; exit 1; }
 
 MODEL_ID=$(basename "$MODEL_DIR")
 ADV_CTX=$(curl -s "$BASE/v1/models" | python3 -c '
@@ -92,9 +100,6 @@ echo "$OUT" | grep -q 'CODEX_HOME' && OK=0
 echo "$OUT" | grep -q -- "-c 'model_providers.mlx.wire_api=\"responses\"'" || OK=0
 echo "$OUT" | grep -q -- "-c model_context_window=$ADV_CTX" || OK=0
 echo "$OUT" | grep -q -- "-c 'model_providers.mlx.base_url=\"$BASE/v1\"'" || OK=0
-# desktop-app fallback: the ChatGPT/Codex app bundles the CLI off PATH
-echo "$OUT" | grep -q '/Applications/ChatGPT.app' || OK=0
-echo "$OUT" | grep -q 'Contents/Resources/codex' || OK=0
 # the instructions override is gated at exec time and only used when the file exists
 echo "$OUT" | grep -q 'MLX_SERVE_CODEX_MODEL_INSTRUCTIONS' || OK=0
 echo "$OUT" | grep -q 'model_instructions_file' || OK=0
@@ -105,6 +110,22 @@ if [ "$OK" = 1 ]; then
 else
     run_test "codex -c overrides target /v1/responses with the advertised context" FAIL "$OUT"
 fi
+
+# Run each layout in isolation so the other cannot mask a missing fallback.
+SCRIPT=$("$BIN" launch codex-cli --print --url "$BASE" | sed 's|"/Applications/|"$HOME/no-system-apps/|g')
+for REL in ChatGPT.app/Contents/Resources/codex-cli/bin/codex Codex.app/Contents/Resources/codex; do
+    PROBE="$SCRATCH/isolated home/Applications/$REL"
+    mkdir -p "$(dirname "$PROBE")"
+    printf '%s\n' '#!/bin/sh' 'echo "$0"' > "$PROBE"
+    chmod +x "$PROBE"
+    FOUND=$(HOME="$SCRATCH/isolated home" PATH=/usr/bin:/bin /bin/sh -c "$SCRIPT")
+    if [ "$FOUND" = "$PROBE" ]; then
+        run_test "codex-cli resolves $REL" PASS
+    else
+        run_test "codex-cli resolves $REL" FAIL "$FOUND"
+    fi
+    rm -f "$PROBE"
+done
 
 # ── [5] claude --print ──
 OUT=$("$BIN" launch claude --print --url "$BASE" 2>&1)
