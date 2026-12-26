@@ -23,7 +23,7 @@ One thing to get right in any manual config: the context window. The server pins
 
 Two ways to skip everything below:
 
-- **MLX-Serve app**: the tray's **Code** button detects the CLIs installed on your Mac and launches them preconfigured against the running server (the App Store build shows copy-paste commands instead, since it isn't allowed to launch other apps).
+- **MLX-Serve app**: the tray's **Code** button detects the CLIs installed on your Mac and launches them preconfigured against the running server (the App Store build shows copy-paste commands instead, since it isn't allowed to launch other apps). Claude Code and Codex stay visible in the Tools menu. Click an “Install…” entry for setup instructions.
 - **`mlx-serve launch <agent>`**: same thing from the terminal, ollama-style:
 
 ```bash

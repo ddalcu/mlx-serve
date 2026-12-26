@@ -949,9 +949,7 @@ struct ChatSidebar: View {
     /// alone by shift itself so dragging a range up and down keeps re-ranging
     /// from the same origin instead of walking away from it.
     @State private var selectionAnchor: UUID?
-    /// Scans for installed agent CLIs — the Code Launcher row renders the tray's
-    /// shared menu body, which needs it.
-    @StateObject private var cliDetector = CLILauncher()
+    private let cliDetector = CLILauncher.shared
     /// Holding ⌘ numbers the conversation rows. A modifier held down is STATE,
     /// which SwiftUI does not report outside a hovered view — see the monitor.
     @StateObject private var modifiers = ModifierKeyMonitor()
@@ -1577,10 +1575,7 @@ struct ChatSidebar: View {
                 Divider()
                 CLILauncherMenuItems(
                     detector: cliDetector,
-                    baseURL: appState.server.baseURL,
-                    servedModelId: appState.server.chatModelId ?? "mlx-serve",
-                    serverContextLength: appState.server.chatModelInfo?.contextLength,
-                    models: appState.server.allModels,
+                    serverRunning: appState.server.status == .running,
                     openSandboxAgent: { appState.startTerminal(agentId: $0, group: group) },
                     openHostCLI: { appState.startTerminal(hostCLI: $0, group: group) })
             }

@@ -23,7 +23,7 @@ mlx-serve 支持这些标准 API（OpenAI、Anthropic、Ollama、OpenAI Response
 
 有两种方式可以跳过下面所有内容：
 
-- **MLX-Serve 应用**：菜单栏面板里的 **Code** 按钮会检测你 Mac 上安装的 CLI，并以对接运行中服务器的预设配置启动它们（App Store 版本改为显示可复制的命令，因为它不允许启动其它应用）。
+- **MLX-Serve 应用**：菜单栏面板里的 **Code** 按钮会检测你 Mac 上安装的 CLI，并以对接运行中服务器的预设配置启动它们（App Store 版本改为显示可复制的命令，因为它不允许启动其它应用）。“工具”菜单始终显示 Claude Code 和 Codex。未安装的工具名称后会显示“安装…”，点击即可查看安装步骤。
 - **`mlx-serve launch <agent>`**：在终端里做同一件事，Ollama 风格：
 
 ```bash
