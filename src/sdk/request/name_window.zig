@@ -65,6 +65,13 @@ pub const NameWindow = struct {
         while (self.cursor < ids.len) : (self.cursor += 1) self.at = self.after(self.at, ids[self.cursor]);
     }
 
+    /// Inside a name, or owed its release: each tick must run `toolNameTick`, so a decode path that samples
+    /// without the per-row guards (the MTP planner's drain) yields to the guarded one.
+    pub fn holds(self: *NameWindow, ids: []const u32) bool {
+        self.observe(ids);
+        return self.at != null or self.dirty;
+    }
+
     /// Mark in `mask` the tokens that keep to the trie from `n`; returns how many. Only the buckets of the
     /// node's own first and second bytes are walked, never the vocabulary.
     pub fn buildMask(self: *NameWindow, n: u32) u32 {
@@ -142,6 +149,32 @@ test "NameWindow: the trie admits only declared names, a prefix pair included, a
     try testing.expect(w.at != null);
     w.observe(&.{ idOf(&WORDS, "hello"), OPEN, idOf(&WORDS, "\n<"), idOf(&WORDS, "function"), idOf(&WORDS, "=read"), idOf(&WORDS, ">") });
     try testing.expectEqual(@as(?u32, null), w.at);
+}
+
+test "NameWindow.holds: every tick from the opener to the release, and none outside a call" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var tb = try toyVocab(&arena, &WORDS);
+    defer tb.deinit();
+    var w = try NameWindow.init(tb.arena.allocator(), OPEN, &.{"\n<function=read>"}, &tb);
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(testing.allocator);
+
+    try ids.append(testing.allocator, idOf(&WORDS, "hello"));
+    try testing.expect(!w.holds(ids.items));
+    try ids.append(testing.allocator, OPEN);
+    // One window token per tick, as `toolNameTick` commits them; each marks a forward no drafter saw.
+    for ([_][]const u8{ "\n<", "function", "=read" }) |t| {
+        try testing.expect(w.holds(ids.items));
+        try ids.append(testing.allocator, idOf(&WORDS, t));
+        w.dirty = true;
+    }
+    try ids.append(testing.allocator, idOf(&WORDS, ">"));
+    // The name is closed but its release is still owed: the next tick stays guarded.
+    try testing.expect(w.holds(ids.items));
+    try testing.expectEqual(@as(?u32, null), w.at);
+    w.dirty = false;
+    try ids.append(testing.allocator, idOf(&WORDS, "hello"));
+    try testing.expect(!w.holds(ids.items));
 }
 
 test "NameWindow.buildMask: at the name, declared spellings and their split pieces only" {

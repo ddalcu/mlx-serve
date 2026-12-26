@@ -59,7 +59,8 @@ pub fn toolForceTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
 
 /// A tool call's name window (`NameWindow`): from the token after the atomic opener to the name's `>`, each tick
 /// samples one token under the declared-name trie and commits it. Outside the window it reads ids the host already
-/// holds and changes nothing. True = the slot's tick is spent.
+/// holds and changes nothing. A pipelined step has drawn the opener's successor before the window sees the opener:
+/// that token is checked against the trie, not masked. A logprobs request is not held. True = the slot's tick is spent.
 pub fn toolNameTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     const w = gen.sampling.tool_window orelse return false;
     // A logprobs request samples on its own synchronous path, which carries each token's entry.
