@@ -643,7 +643,11 @@ struct ModelInfo {
 
     /// "KV4" / "KV8" while this model stores a quantized KV cache.
     var kvBadge: String? {
-        kvQuant == "4" || kvQuant == "8" ? "KV\(kvQuant)" : nil
+        switch kvQuant {
+        case "4": "KV4"
+        case "8", "sym8gs16": "KV8"
+        default: nil
+        }
     }
 
     /// Whether this entry can answer a chat request at all. A generator

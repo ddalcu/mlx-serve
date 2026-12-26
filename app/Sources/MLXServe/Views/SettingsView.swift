@@ -172,6 +172,7 @@ struct SettingsView: View {
             subtitle: "Your wake phrase and voice for hands-free mode, and how meeting transcripts start, stop and get their notes."
         ) {
             WakePhraseSectionContent()
+            VoiceSilenceRow(timeout: $appState.serverOptions.voiceSilenceTimeout)
             VoiceCloneSectionContent()
             SettingsRow(
                 title: "Thinking sound",
@@ -3403,6 +3404,28 @@ private struct WakePhraseSectionContent: View {
                     .frame(maxWidth: 220)
                 Text(L10n.text(Self.explainer))
                     .font(.app(.caption2)).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct VoiceSilenceRow: View {
+    @Binding var timeout: TimeInterval
+
+    private static let title = "Voice chat silence"
+
+    var body: some View {
+        SettingsRow(
+            title: Self.title,
+            explainer: "How long hands-free voice chat waits after you stop speaking before sending your turn."
+        ) {
+            HStack(spacing: 8) {
+                Slider(value: $timeout, in: ServerOptions.voiceSilenceRange, step: 0.1)
+                    .frame(width: 200)
+                    .accessibilityLabel(Text(L10n.text(Self.title)))
+                Text(L10n.format("%.1f s", timeout))
+                    .font(.app(.body).monospacedDigit())
+                    .frame(minWidth: 70, alignment: .trailing)
             }
         }
     }

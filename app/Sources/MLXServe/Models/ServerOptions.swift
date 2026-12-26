@@ -400,6 +400,9 @@ struct ServerOptions: Codable, Equatable {
     var wakePhrase: String = WakeWord.defaultPhrase
     /// Plays the soft loading cue while voice mode waits on the model or a tool call (app-side, live).
     var thinkingSound: Bool = true
+    static let voiceSilenceRange = 0.5...5.0
+    static let defaultVoiceSilenceTimeout: TimeInterval = 1.1
+    var voiceSilenceTimeout = Self.defaultVoiceSilenceTimeout
 
     // MARK: Transcribe (app-level, like the voice fields: never a launch flag)
     /// The chat model that writes a tray transcript's notes: a model path, ""
@@ -451,6 +454,7 @@ struct ServerOptions: Codable, Equatable {
         case off
         case int4 = "4"
         case int8 = "8"
+        case sym8 = "sym8gs16"
         var id: String { rawValue }
         /// CLI flag value (`--kv-quant <x>`); same string the server parses.
         var cliValue: String { rawValue }
@@ -459,6 +463,7 @@ struct ServerOptions: Codable, Equatable {
             case .off:    return "Off (dense bf16)"
             case .int4:   return "4-bit (≈4× smaller KV)"
             case .int8:   return "8-bit (≈2× smaller KV)"
+            case .sym8:   return "8-bit symmetric (≈2× smaller KV)"
             }
         }
     }
@@ -1138,6 +1143,9 @@ extension ServerOptions {
         if let v = try? c.decode(CustomVoice.self, forKey: .customVoice) { customVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .kokoroVoice) { kokoroVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .lfm3Voice) { lfm3Voice = v }
+        if let v = try c.decodeIfPresent(Double.self, forKey: .voiceSilenceTimeout) {
+            voiceSilenceTimeout = min(Self.voiceSilenceRange.upperBound, max(Self.voiceSilenceRange.lowerBound, v))
+        }
         if let v = try c.decodeIfPresent(String.self, forKey: .wakePhrase) { wakePhrase = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .thinkingSound) { thinkingSound = v }
         if let v = try c.decodeIfPresent(TranscribeEngine.self, forKey: .transcribeEngine) { transcribeEngine = v }

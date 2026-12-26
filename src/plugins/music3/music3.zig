@@ -2223,7 +2223,7 @@ pub const Engine = struct {
         errdefer allocator.destroy(self);
         self.allocator = allocator;
         self.io = io;
-        self.s = mlx.mlx_default_gpu_stream_new();
+        self.s = mlx.gpuStream();
         var cfg_buf: [64 * 1024]u8 = undefined;
         self.cfg = try parseCfg(allocator, try config_fields.read(io, &cfg_buf, model_dir, "config.json"));
 

@@ -1949,6 +1949,8 @@
 "Guidance" = "가이던스";
 "Gemma 4 31B (4-bit)" = "Gemma 4 31B(4비트)";
 "8-bit (≈2× smaller KV)" = "8비트 (KV ≈2× 축소)";
+"8-bit symmetric (≈2× smaller KV)" = "8비트 대칭 (KV ≈2× 축소)";
+"8-bit symmetric" = "8비트 대칭";
 "Response" = "응답";
 "Context window" = "컨텍스트 윈도우";
 "Force off" = "강제 끔";
@@ -2568,6 +2570,9 @@
 "Agent Sandbox: the RAM its virtual machine is using." = "에이전트 샌드박스: 가상 머신이 사용 중인 RAM입니다.";
 "Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "에이전트 샌드박스를 중지합니다. 터미널 세션이 종료되며, 다음 샌드박스 명령이 다시 시작합니다.";
 "Start the Agent Sandbox." = "에이전트 샌드박스를 시작합니다.";
+"Voice chat silence" = "음성 대화 무음 대기 시간";
+"How long hands-free voice chat waits after you stop speaking before sending your turn." = "핸즈프리 음성 대화에서 말이 끝난 후 메시지를 보내기까지 기다리는 시간입니다.";
+"%.1f s" = "%.1f초";
 "Thinking sound" = "생각 중 알림음";
 "Plays a soft tone while voice mode waits on the model or a tool call." = "음성 모드가 모델이나 도구 호출을 기다리는 동안 부드러운 알림음을 재생합니다.";
 "Recall — Persistent Drafting" = "Recall — 영구 초안 예측";
