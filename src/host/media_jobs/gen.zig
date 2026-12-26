@@ -1622,7 +1622,7 @@ test "fitRefDims preserves aspect, caps at ~1MP, rounds to multiples of 32, neve
 
 test "decodeImageToBCHW covers with a center crop instead of stretching" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // 100x50 source: black | white(center 50 cols) | black. Covering a 50x50
     // target must sample ONLY the centered square window → all white.

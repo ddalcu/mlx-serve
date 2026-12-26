@@ -2051,7 +2051,7 @@ fn clearMlxError() !void {
 
 test "delta computes scale·(x@Aᵀ)@Bᵀ" {
     try clearMlxError();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // x [1,2] = [1,2]; A [1,2] (r=1,in=2) → at [2,1] = [[3],[4]];
     // B [2,1] (out=2,r=1) → bt [1,2] = [[5,6]]. x@at = 11; delta = 2·[55,66].
@@ -2169,7 +2169,7 @@ test "anyActive: a stack is active only through a nonzero scale" {
 
 test "deltaSum adds every attached adapter's delta — the whole point of stacking" {
     try clearMlxError();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // Same x/A/B as the single-delta test above, so the arithmetic is already
     // known: one ref at scale 2 gives [110, 132]. Stacking the SAME ref at
@@ -2218,7 +2218,7 @@ test "deltaSum adds every attached adapter's delta — the whole point of stacki
 
 test "addTo equals y + deltaSum in y's dtype, for one adapter and a stack" {
     try clearMlxError();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const M = 70;
     const K = 96;
@@ -2284,7 +2284,7 @@ test "addTo equals y + deltaSum in y's dtype, for one adapter and a stack" {
 
 test "addTo rounds y once for a stack: two adapters at 1.0 equal one at 2.0" {
     try clearMlxError();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const full = struct {
         fn f(rows: c_int, cols: c_int, v: f32, sm: mlx.mlx_stream) !mlx.mlx_array {
@@ -2336,7 +2336,7 @@ fn testBf16Matrix(al: std.mem.Allocator, rows: usize, cols: usize, seed: f32, sm
 test "addTo with a zero or tiny scale returns y, at DiT-sized shapes" {
     try clearMlxError();
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const M = 1024;
     const K = 512;
@@ -2376,7 +2376,7 @@ test "addTo with a zero or tiny scale returns y, at DiT-sized shapes" {
 test "addTo applies a negative or large scale with its sign, at DiT-sized shapes" {
     try clearMlxError();
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const M = 1024;
     const K = 512;
@@ -2505,7 +2505,7 @@ test "Stack.matches is the no-op-reuse gate: order and scales are part of identi
 
 test "prepTransposedPiece slices a fused up-projection into the right q/k/v third" {
     try clearMlxError();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // Fused B [out_fused=6, r=1]: rows 0-1 = "q" third, 2-3 = "k" third,
     // 4-5 = "v" third. Transposed+bf16, third `idx` should end up as
