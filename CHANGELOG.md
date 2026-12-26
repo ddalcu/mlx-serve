@@ -39,6 +39,8 @@
 
 - **Song, image and 3D models run on a build without a GPU** (`MLX_BACKEND=cpu`): Qwen-Image, MOSS-Image, Ming-Image, TRELLIS.2 and Pixal3D jobs were refused as too large, and ACE-Step, Music3 and YuE2 did not load.
 
+- **NemoChonk long prefills use less memory**: DSA indexer tiles now release their score graphs in bounded groups instead of retaining every tile until the block eval.
+
 - **`X-Ablation` works on DeepSeek-V4.1 under `--dist tensor`**: every Mac runs the request's ablation.
 
 - **A conversation whose next message is already waiting keeps its saved prompt** (text requests): when the prompt cache is full it evicts entries that none of the next 8 waiting requests goes on from first, so that message does not read its whole prompt again.
