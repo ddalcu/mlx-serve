@@ -3413,22 +3413,19 @@ private struct VoiceSilenceRow: View {
     @Binding var timeout: TimeInterval
 
     private static let title = "Voice chat silence"
-    private static let explainer = "How long hands-free voice chat waits after you stop speaking before sending your turn."
 
     var body: some View {
-        SearchableRow(searchText: [Self.title, Self.explainer]) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L10n.text(Self.title)).font(.app(.rowTitle).weight(.semibold))
-                HStack {
-                    Slider(value: $timeout, in: ServerOptions.voiceSilenceRange, step: 0.1)
-                        .frame(maxWidth: 220)
-                        .accessibilityLabel(Text(L10n.text(Self.title)))
-                    Text(L10n.format("%.1f s", timeout))
-                        .font(.app(.body)).monospacedDigit()
-                }
-                Text(L10n.text(Self.explainer))
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        SettingsRow(
+            title: Self.title,
+            explainer: "How long hands-free voice chat waits after you stop speaking before sending your turn."
+        ) {
+            HStack(spacing: 8) {
+                Slider(value: $timeout, in: ServerOptions.voiceSilenceRange, step: 0.1)
+                    .frame(width: 200)
+                    .accessibilityLabel(Text(L10n.text(Self.title)))
+                Text(L10n.format("%.1f s", timeout))
+                    .font(.app(.body).monospacedDigit())
+                    .frame(minWidth: 70, alignment: .trailing)
             }
         }
     }

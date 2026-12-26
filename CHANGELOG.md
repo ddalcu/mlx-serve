@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Hands-free voice chat waits as long as you ask before sending your turn**: Settings ▸ Voice & Transcribe ▸ Voice chat silence, 0.5 to 5 s (default 1.1) (#2086).
+
 - **Qwen3-Embedding and bge packs loaded from the Hugging Face cache are recognised as embedding models**: from a `snapshots/<commit>` folder they were listed as chat models and embedded with mean pooling instead of their own (#2090).
 
 - **A long chat keeps its cache when you attach an image or video on Qwen vision and MiniCPM-V models**: the server could re-read almost the whole conversation when an earlier answer was spelled in unusual tokens (#2065).
