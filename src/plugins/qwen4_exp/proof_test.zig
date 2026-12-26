@@ -249,6 +249,25 @@ test "qwen4_exp plugin: PLE weights in a pack whose config names no PLE layer ar
     try @import("../../sdk/testing/expect.zig").expectError(error.Qwen4PleNotInstalled, Twin.open(&stripped));
 }
 
+// Bar: a router wider than its bank is refused, trunk or MTP head; a narrower one and a head wider than its trunk load.
+test "qwen4_exp plugin: a router with more rows than experts is refused at load" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]fixture.Opts{
+        .{ .experts = .{ .router = 8, .bank = 8 } },
+        .{ .experts = .{ .bank = 3 } },
+        .{ .mtp_experts = .{ .router = 8 } },
+    }) |opts| {
+        const files = try fixture.filesWith(arena.allocator(), 9, .bf16, opts);
+        try @import("../../sdk/testing/expect.zig").expectError(error.RouterRowsPastExperts, Twin.open(files));
+    }
+    for ([_]fixture.Opts{
+        .{ .experts = .{ .router = 3 } },
+        .{ .mtp_experts = .{ .router = 8, .bank = 8 } },
+    }) |opts| (try Twin.open(try fixture.filesWith(arena.allocator(), 9, .bf16, opts))).close();
+}
+
 /// Least cosine between `got` and `want` rows of `v` logits.
 fn minRowCos(got: Array, want: []const f32, v: usize) !f32 {
     const g = try @import("../../sdk/testing/parity.zig").qwen4ReadF32(testing.allocator, got, mlx.gpuStream());

@@ -327,6 +327,9 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
             }
         }
     }
+    // A pruned trunk's `num_experts` can be smaller than the head it ships: the head's router rows replace it, so only
+    // the head's bank bounds them.
+    if (weights.get(try std.fmt.bufPrint(&kw_buf, "{s}.layers.0.mlp.gate.weight", .{mtp_prefix}))) |router| mcfg.num_experts = @intCast(mlx.getShape(router)[0]);
     const ml = try initMoeLayers(allocator, mcfg, weights, name_buf, s);
     var owned: std.ArrayList(mlx.mlx_array) = .empty;
     errdefer owned.deinit(allocator);
