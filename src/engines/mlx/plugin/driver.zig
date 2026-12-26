@@ -1260,8 +1260,12 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             if (distributed.peer()) |p| (if (p.mode == .pipeline) p else null) else null
         else
             null;
-    // Whether the group drafts is settled here: the drafter's setup and the first request read it before any forward.
-    if (tp_peer) |p| if (distributed.draftsNatively(config) and !p.ready) try p.awaitReady();
+    // Settled inside the load: a worker with another version of the plugin is refused, and whether the group drafts is
+    // known before the drafter's setup and the first request read it.
+    if (tp_peer) |p| {
+        p.plugin = @import("fit_key.zig").pluginWord(b.table);
+        if ((p.plugin != 0 or distributed.draftsNatively(config)) and !p.ready) try p.awaitReady();
+    }
     // A sidecar drafts on rank zero alone, so it is none of the drafters `tensor_drafts` speaks for.
     const on_ranks = tp_peer != null and caps.tensor_drafts;
     const bound = try a.create(Bound);

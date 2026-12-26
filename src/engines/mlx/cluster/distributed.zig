@@ -30,6 +30,7 @@ const cache_ops = @import("../kv/cache_ops.zig");
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const plugin_settle = @import("../plugin/settle.zig");
+const fit_key = @import("../plugin/fit_key.zig");
 const tensor_prefix = @import("tensor_prefix.zig");
 const tensor_head = @import("tensor_head.zig");
 
@@ -926,12 +927,15 @@ const Remote = struct {
     calib_us: u64 = 0,
     /// Tensor plugins: what the worker drafts with (`draftWord`).
     drafts: i32 = 0,
+    /// The outside plugin the worker loaded (`fit_key.pluginWord`).
+    plugin: i32 = 0,
 
     /// A worker's READY (`readyMsg`).
     fn takeReady(r: *Remote, m: Msg) void {
         r.resident_mib = @intCast(@max(m[2], 0));
         r.prefix_capable = m[4] == 1;
         r.drafts = m[6];
+        r.plugin = m[3];
     }
 
     fn name(r: *const Remote) []const u8 {
@@ -973,6 +977,8 @@ pub const Peer = struct {
     tensor_slots: u32 = 0,
     /// Every rank loads its part of the plugin's MTP head and follows rank 0's head steps.
     head_steps: bool = false,
+    /// Rank 0's own `Remote.plugin`, set before the workers' READY is read.
+    plugin: i32 = 0,
     /// Every rank loaded the same native drafter and follows rank 0's rounds.
     native_drafts: bool = false,
     draft_mask_sent: bool = false,
@@ -1098,6 +1104,15 @@ pub const Peer = struct {
         return error.DistModelMismatch;
     }
 
+    /// Refuses worker `k` where it runs another version of the model's plugin: two versions can order their collectives
+    /// differently. 0 is a model of the server's own.
+    fn samePlugin(self: *const Peer, k: usize) !void {
+        const theirs = self.remotes[k].plugin;
+        if (theirs == 0 or self.plugin == 0 or theirs == self.plugin) return;
+        log.err("[dist] worker rank {d} serves {s} with another version of its plugin; install the same version on every Mac and restart the servers\n", .{ k, self.model });
+        return error.DistPluginMismatch;
+    }
+
     /// Whether every worker drafts with what `word` says rank 0 has (`draftWord`).
     pub fn draftsAlike(self: *const Peer, word: i32) bool {
         for (self.remotes[1..self.link.size]) |*r| if (r.drafts != word) return false;
@@ -1119,6 +1134,10 @@ pub const Peer = struct {
                 return error.DistWorkerLoadFailed;
             }
             self.remotes[k].takeReady(m);
+            if (self.mode == .tensor) self.samePlugin(k) catch |err| {
+                self.failed = true;
+                return err;
+            };
             switch (self.mode) {
                 .pipeline => if (self.remote) |r|
                     log.info("[dist] worker rank {d} ready: layers {d}..{d} resident, {d} MiB\n", .{ k, r.start, r.end, m[2] })
@@ -3025,8 +3044,8 @@ pub fn draftWord(xfm: *const Transformer) i32 {
     });
 }
 
-fn readyMsg(active: usize, prefix: bool, drafts: i32) Msg {
-    return .{ MAGIC, 0, mib(active), 0, @intFromBool(prefix), 0, drafts, 0 };
+fn readyMsg(active: usize, prefix: bool, plugin: i32, drafts: i32) Msg {
+    return .{ MAGIC, 0, mib(active), plugin, @intFromBool(prefix), 0, drafts, 0 };
 }
 
 /// How a round runs on every rank: `NativeDrafter.step` for one request, `step_group`, or a `verify` (of several,
@@ -3516,7 +3535,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
     const capable = plugin_driver.tensorPrefixCapable(&xfm);
-    try sendMsg(link, readyMsg(active, capable, draftWord(&xfm)), 0);
+    try sendMsg(link, readyMsg(active, capable, fit_key.pluginWord(b_cfg.table), draftWord(&xfm)), 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
     var prefix: tensor_prefix.Worker = .{ .xfm = &xfm, .allocator = allocator };
@@ -5346,7 +5365,7 @@ pub const TensorLoopback = struct {
         var p: Peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = self.size }, .model = "", .split = null, .ready = true, .tensor_slots = slots, .split_link = .{ .vt = &vt, .ctx = self, .rank = 0, .size = self.size } };
         for (loads[1..], self.workers[1..loads.len], p.remotes[1..loads.len]) |xfm, *w, *r| {
             w.* = .{ .allocator = std.testing.allocator, .config = &xfm.config, .bound = xfm.plugin.?, .s = xfm.s, .base = .{ .kv = &xfm.cache }, .limit = slots, .xfm = xfm };
-            r.takeReady(readyMsg(0, false, draftWord(xfm)));
+            r.takeReady(readyMsg(0, false, 0, draftWord(xfm)));
         }
         return p;
     }
@@ -5380,6 +5399,23 @@ pub const TensorLoopback = struct {
         };
     }
 };
+
+test "dist: a worker with another version of the model's plugin is refused" {
+    const t = std.testing;
+    const own = fit_key.word(&.{ "glm", "0.2.0" });
+    const other = fit_key.word(&.{ "glm", "0.3.0" });
+    // 0: a model of the server's own.
+    for ([_]struct { host: i32, worker: i32, same: bool }{
+        .{ .host = own, .worker = own, .same = true },
+        .{ .host = own, .worker = other, .same = false },
+        .{ .host = 0, .worker = own, .same = true },
+        .{ .host = own, .worker = 0, .same = true },
+    }) |c| {
+        var p: Peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 4 }, .model = "", .split = null, .plugin = c.host };
+        p.remotes[3].takeReady(readyMsg(0, false, c.worker, 0));
+        if (c.same) try p.samePlugin(3) else try t.expectError(error.DistPluginMismatch, p.samePlugin(3));
+    }
+}
 
 test "dist: plugin tensor batch preserves slot order and frees each generation before reuse" {
     const settle = @import("../plugin/settle.zig");
