@@ -43,6 +43,8 @@ pub const log = @import("sdk/util/log.zig");
 pub const startup_work = @import("sdk/util/startup_work.zig");
 /// The op scope over mlx-c (`mlx/scope.zig`): a forward's intermediates kept in the scope and freed together.
 pub const mlx_scope = @import("mlx/scope.zig");
+/// Compiled kernels kept by config (`mlx/kernel_cache.zig`): one build per shape a plugin's own kernel serves.
+pub const mlx_kernel_cache = @import("mlx/kernel_cache.zig");
 /// What the machine has and how loaded it is (`sdk/util/system.zig`): memory, memory pressure, CPU and GPU load, GPU
 /// cores.
 pub const system = @import("sdk/util/system.zig");
@@ -68,6 +70,8 @@ pub const bases = struct {
     /// Another model plugin's trunk run by this plugin (`Trunk.parseVia`: the host's table for the pack).
     pub const trunk = @import("sdk/bases/trunk.zig");
     pub const kda_hybrid = @import("sdk/bases/kda_hybrid/kda_hybrid.zig");
+    /// A tensor rank's cuts and the sums that join them (`Tp.fromLoadCtx`).
+    pub const tp = @import("sdk/bases/tp.zig");
     pub const blocks = struct {
         pub const compiled = @import("sdk/bases/blocks/compiled.zig");
         pub const conv1d = @import("sdk/bases/blocks/conv1d.zig");
@@ -107,6 +111,7 @@ pub const quant = struct {
     pub const params = @import("sdk/quant/params.zig");
     /// The weight layouts (`Weight.layout`).
     pub const layout = @import("sdk/quant/layout.zig");
+    pub const fp4 = @import("sdk/quant/fp4.zig");
     pub const outside = @import("sdk/quant/outside.zig");
     pub const gguf = struct {
         pub const root = @import("sdk/quant/gguf/root.zig");
@@ -144,6 +149,7 @@ pub const spec = struct {
 pub const vision = struct {
     pub const mrope = @import("sdk/vision/mrope.zig");
     pub const qwen_vision = @import("sdk/vision/qwen_vision.zig");
+    pub const splice = @import("sdk/vision/splice.zig");
 };
 /// The kernel contract (`sdk/testing/kernel_contract/REGISTERING.md`): a plugin registers its own kernels' specs and runs
 /// the gates in its own test step.
@@ -151,6 +157,12 @@ pub const testing = struct {
     pub const kernel_contract = @import("sdk/testing/kernel_contract/root.zig");
     /// The reference comparisons the blocks' and plugins' parity tests share.
     pub const parity = @import("sdk/testing/parity.zig");
+    /// Every rank of a tensor group in one process (`MockGroup`), for a plugin that cuts its model across one.
+    pub const tensor_group = @import("sdk/bases/tp_test.zig");
+    /// A pack staged and loaded through a plugin's own table (`Loaded`, `Pack`), and the caches a test hands it.
+    pub const conformance = @import("sdk/testing/conformance.zig");
+    pub const cache_ops = @import("sdk/kv/cache_ops.zig");
+    pub const kv_cache = @import("sdk/kv/cache.zig");
     /// A pack's `config.json` through a plugin's own parse, for a test that runs a module on a pack from disk.
     pub const pack_config = @import("sdk/testing/pack_config.zig");
 };

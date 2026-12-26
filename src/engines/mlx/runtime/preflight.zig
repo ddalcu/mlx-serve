@@ -146,6 +146,12 @@ pub fn residentModelDiskBytes(allocator: std.mem.Allocator, io: std.Io, model_di
 const GroupShare = struct {
     group: @import("../cluster/distributed.zig").Group,
     avail: []const u64,
+
+    fn bytes(gs: ?GroupShare, dir: []const u8, config: *const model_mod.ModelConfig, whole: ?u64) !?u64 {
+        const dist = @import("../cluster/distributed.zig");
+        if (gs) |g| return dist.shareForRanks(g.group, config, whole, g.avail);
+        return dist.hostShare(dir, config, whole);
+    }
 };
 
 fn residentModelDiskBytesCore(
@@ -180,9 +186,13 @@ fn residentModelDiskBytesCore(
             }
         };
     }
+    // Let an exact rank bill read the headers once, before wholeFileBytes would read them for the fallback.
+    if (config.stream_experts_override == null and dist.pluginHasDist(config)) {
+        if (try GroupShare.bytes(group_share, model_dir, config, null)) |bytes| return bytes;
+    }
     const shards = try shardResidentBytes(allocator, io, model_dir, config);
     const whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
-    return if (group_share) |gs| dist.shareForRanks(gs.group, config, whole, gs.avail) else dist.hostShare(model_dir, config, whole);
+    return (try GroupShare.bytes(group_share, model_dir, config, whole)).?;
 }
 
 fn baseShardBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
@@ -277,11 +287,11 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 /// `gpu_limit` = Metal's working-set limit (0 = unknown): a lowered `iogpu.wired_limit_mb` makes
 /// it bind below free RAM, and weights past it OOM in warmup instead of refusing by name.
 /// Memory a load of `need` bytes can use. A resident media cache is opportunistic, so a load that
-/// would be refused makes it let go first and the figure is read again.
-pub fn availForLoad(registry: *model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
+/// would be refused makes it let go first and the figure is read again. A tensor worker has no registry.
+pub fn availForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
     var avail = loadAvail(io);
     if (memInsufficientForLoad(need, avail)) {
-        const released = registry.releaseMediaSets(io, null);
+        const released = if (registry) |r| r.releaseMediaSets(io, null) else 0;
         if (released > 0) {
             model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
             avail = loadAvail(io);
@@ -408,7 +418,7 @@ pub fn preflightVerdict(weights_bytes: u64, drafter_bytes: u64, avail_bytes: u64
 pub fn loadRequirementBytes(weights_bytes: u64) u64 {
     const HEADROOM_CAP: u64 = 6 * 1024 * 1024 * 1024;
     const headroom: u64 = @min(weights_bytes / 8, HEADROOM_CAP) + 1024 * 1024 * 1024;
-    return weights_bytes + headroom;
+    return weights_bytes +| headroom;
 }
 
 /// The `iogpu.wired_limit_mb` that admits a load needing `need` bytes when Metal's working-set limit (`gpu_limit`)
@@ -712,6 +722,11 @@ test "settledAvail: a refused reading waits while freed memory still reaches the
     var fits = Seq{ .vals = &.{0} };
     try std.testing.expectEqual(200 * GB, settledAvail(10 * GB, 200 * GB, &fits, Seq.measure, Seq.pause));
     try std.testing.expectEqual(@as(usize, 0), fits.i);
+}
+
+test "loadRequirementBytes: a bill past every Mac's memory is refused, not wrapped" {
+    try std.testing.expectEqual(std.math.maxInt(u64), loadRequirementBytes(std.math.maxInt(u64)));
+    try std.testing.expect(memInsufficientForLoad(std.math.maxInt(u64) - 1, 512 << 30));
 }
 
 test "waitForUnload: only a load an unload just freed room for waits" {

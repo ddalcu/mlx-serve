@@ -568,9 +568,7 @@ struct StatusMenuView: View {
 
     // MARK: - Footer
 
-    /// Chat, Benchmark, Claude Code & Quit — the panel's exits, on their own bar so
-    /// they read as chrome rather than as one more section. Same tiles as the
-    /// Media Generation row: one shape for everything you can open from here.
+    /// The footer shares the Media Generation tiles for Chat, Benchmark, Code and Quit.
     private var footer: some View {
         VStack(spacing: 0) {
             Divider()
@@ -590,11 +588,7 @@ struct StatusMenuView: View {
                 // the one-click launcher.
                 if BuildFeatures.current.cliLauncher {
                     CLILauncherButton(
-                        baseURL: server.baseURL,
-                        servedModelId: server.chatModelId ?? "mlx-serve",
-                        serverContextLength: server.chatModelInfo?.contextLength,
-                        models: server.allModels,
-                        isEnabled: server.status == .running,
+                        serverRunning: server.status == .running,
                         openSandboxAgent: { appState.startTerminal(agentId: $0) },
                         openHostCLI: { appState.startTerminal(hostCLI: $0) }
                     )
@@ -1063,54 +1057,6 @@ struct EndpointsSection: View {
         }
         .padding(.vertical, 1)
     }
-}
-
-/// Show folder picker and launch Claude Code in the selected directory.
-/// `@MainActor` because a modal panel can only run on the main thread — it was
-/// already relying on that implicitly; presenting it through `AppActivation`
-/// (which touches `NSApp`) just makes the requirement explicit.
-@MainActor
-func launchClaudeCodeWithPicker(baseURL: String, serverBudget: AgentBudget.Budget? = nil) {
-    let panel = OpenPanel.make()
-    panel.canChooseDirectories = true
-    panel.canChooseFiles = false
-    panel.allowsMultipleSelection = false
-    panel.canCreateDirectories = true
-    panel.prompt = "Open"
-    panel.message = "Select or create a working directory"
-    let defaultWS = NSString(string: "~/.mlx-serve/workspace").expandingTildeInPath
-    try? FileManager.default.createDirectory(atPath: defaultWS, withIntermediateDirectories: true)
-    panel.directoryURL = URL(fileURLWithPath: defaultWS)
-    guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
-    launchClaudeCode(baseURL: baseURL, workingDirectory: url.path,
-                     serverBudget: serverBudget)
-}
-
-/// Launch Claude Code CLI configured to use the local mlx-serve server.
-/// Shares `AgentConfigs.claudeCodeExports` with the CLI-launcher dropdown — the
-/// env block must not drift between the two entry points.
-func launchClaudeCode(baseURL: String, workingDirectory: String? = nil,
-                      serverBudget: AgentBudget.Budget? = nil) {
-    let budget = serverBudget ?? AgentBudget.fallback
-    warnIfSmallContext(agentId: "claude", budget: budget)
-    let scriptContent = claudeCodeScript(baseURL: baseURL, workingDirectory: workingDirectory,
-                                         budget: budget, apiKey: APIClient.agentKey)
-    let path = NSTemporaryDirectory() + "mlx-claude-code.command"
-    try? scriptContent.write(toFile: path, atomically: true, encoding: .utf8)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
-    NSWorkspace.shared.open(URL(fileURLWithPath: path))
-}
-
-func claudeCodeScript(baseURL: String, workingDirectory: String?, budget: AgentBudget.Budget,
-                      apiKey: String) -> String {
-    let model = "mlx-serve"
-    let cdLine = workingDirectory.map { "cd '\($0)'" } ?? ""
-    return """
-    #!/bin/zsh -l
-    \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget, apiKey: apiKey))
-    \(cdLine)
-    claude --dangerously-skip-permissions --model \(model)
-    """
 }
 
 /// Full-window terminal-style view of the live server stderr buffer.

@@ -6,7 +6,7 @@ const chat_mod = @import("../chat.zig");
 const log = @import("../../../sdk/util/log.zig");
 const http_server = @import("../../http/server.zig");
 
-const jsonEscape = @import("../../api/format.zig").jsonEscape;
+const json_text = @import("../../../sdk/util/json_text.zig");
 
 /// The auto budget's own tightness question: under a quarter of the window left.
 pub fn autoBudgetWindowTight(remaining: u32, effective_ctx: u32) bool {
@@ -25,16 +25,22 @@ pub fn toolCallFinishReason(pre_parse: []const u8) []const u8 {
     return if (std.mem.eql(u8, pre_parse, "length")) "length" else "tool_calls";
 }
 
-/// The `tool_calls` array of one streamed chat-completions delta: name, id and
-/// the full arguments in ONE delta, every string escaped.
+/// The `tool_calls` array of one streamed chat-completions delta. The caller
+/// supplies a generated id; the name and arguments are encoded as JSON strings.
 pub fn streamToolCallDelta(allocator: std.mem.Allocator, index: usize, id: []const u8, name: []const u8, arguments: []const u8) ![]u8 {
-    const esc_name = try jsonEscape(allocator, name);
-    defer allocator.free(esc_name);
-    const esc_args = try jsonEscape(allocator, arguments);
-    defer allocator.free(esc_args);
-    return std.fmt.allocPrint(allocator,
-        \\[{{"index":{d},"id":"{s}","type":"function","function":{{"name":{s},"arguments":{s}}}}}]
-    , .{ index, id, esc_name, esc_args });
+    const prefix = "[{{\"index\":{d},\"id\":\"{s}\",\"type\":\"function\",\"function\":{{\"name\":";
+    const between = ",\"arguments\":";
+    const suffix = "}}]";
+    const overhead = comptime std.fmt.count(prefix, .{ std.math.maxInt(usize), "" }) + between.len + suffix.len + 4;
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, overhead + id.len + name.len + arguments.len);
+    defer out.deinit();
+    const writer = &out.writer;
+    writer.print(prefix, .{ index, id }) catch return error.OutOfMemory;
+    json_text.write(writer, name) catch return error.OutOfMemory;
+    writer.writeAll(between) catch return error.OutOfMemory;
+    json_text.write(writer, arguments) catch return error.OutOfMemory;
+    writer.writeAll(suffix) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 /// A repetition-loop cut may land inside an otherwise recognizable tool call.
@@ -268,6 +274,28 @@ test "streamed tool-call delta escapes the name and arguments (#748)" {
     const function = parsed.value.array.items[0].object.get("function").?.object;
     try std.testing.expectEqualStrings(name, function.get("name").?.string);
     try std.testing.expectEqualStrings(args, function.get("arguments").?.string);
+}
+
+test "streamed tool-call delta preserves the wire bytes" {
+    const allocator = std.testing.allocator;
+    const delta = try streamToolCallDelta(allocator, 42, "call_1_42", "né\xff\"\x00", "a\\b\n\t🙂");
+    defer allocator.free(delta);
+    try std.testing.expectEqualStrings(
+        \\[{"index":42,"id":"call_1_42","type":"function","function":{"name":"né�\"\u0000","arguments":"a\\b\n\t🙂"}}]
+    , delta);
+}
+
+test "streamed tool-call delta grows for escape-heavy arguments" {
+    const allocator = std.testing.allocator;
+    var args: [4096]u8 = undefined;
+    for (0..1024) |i| @memcpy(args[i * 4 ..][0..4], "\"\\\n\x1b");
+    const delta = try streamToolCallDelta(allocator, 0, "call_1_0", "", &args);
+    defer allocator.free(delta);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, delta, .{});
+    defer parsed.deinit();
+    const function = parsed.value.array.items[0].object.get("function").?.object;
+    try std.testing.expectEqualStrings("", function.get("name").?.string);
+    try std.testing.expectEqualStrings(&args, function.get("arguments").?.string);
 }
 
 test "parseToolCallsForRequest coerces args to the schema (server-side chokepoint wiring)" {

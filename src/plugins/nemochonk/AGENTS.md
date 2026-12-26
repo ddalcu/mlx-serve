@@ -75,6 +75,9 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
 - **Eval boundaries release scope pins**: a kept `mlx_array` handle pins its buffer past eval; `forwardSlot`
   calls `Scope.releaseExcept` (only the live wide stream survives a boundary) at every `eval_every` point, and
   results crossing the slot loop own out-of-scope handles. Guard: `nemochonk forward: an eval boundary releases earlier blocks' activations`.
+- **DSA indexer tiles use child scopes**: escape only each tile's top-k result. Evaluate groups after child release past 128 MiB of score/fallback storage (including `H_idx` intermediates), and evaluate an oversized single tile immediately; otherwise the last group uses the block eval.
+  Guards: `nemochonk dsa: tiled indexer parity matches independent 512-row passes on CPU`,
+  `nemochonk dsa: fused tiled indexer parity matches independent 512-row passes`, and `nemochonk dsa: tiled indexer peak memory stays bounded`.
 - **Proof (`proof_test.zig`)**: hermetic prefill==decode, batched==serial, Pixtral grid/placeholder, and GDP verify
   capture-rollback checks, plus parity against PyTorch vLLM goldens from `tests/dump_nemochonk_fixtures.py` (Nano, Flash,
   multi-image Vision, and MTP depth=3 + end-to-end speculative vs greedy decode).
