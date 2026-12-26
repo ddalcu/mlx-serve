@@ -79,12 +79,7 @@ pub fn request(a: Allocator, auto_cache: bool, body: []const u8) !Request {
         }
         if (sequences.items.len > 0) try out.object.put(a, "stop_sequences", .{ .array = sequences });
     }
-    const temperature = get(src, "temperature");
-    if (temperature != .null) {
-        try out.object.put(a, "temperature", temperature);
-    } else if (get(src, "top_p") != .null) {
-        try out.object.put(a, "top_p", get(src, "top_p"));
-    }
+    // `temperature` and `top_p` stay behind: current Claude models answer 400 to them.
 
     const format = get(src, "response_format");
     if (format != .null) {
@@ -464,7 +459,7 @@ test "providers: fragmented SSE completes empty arguments and never marks an err
     try std.testing.expect(std.mem.indexOf(u8, output, "[DONE]") == null);
 }
 
-test "providers: parallel tool results preserve image sources, cache controls and sampling" {
+test "providers: parallel tool results keep image sources and cache controls, not sampling" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -477,7 +472,7 @@ test "providers: parallel tool results preserve image sources, cache controls an
         \\{"role":"assistant","content":"done"},{"role":"user","content":"again"}]}
     );
     const root = try parse(a, req.body);
-    try std.testing.expect(get(root, "top_p") == .null and get(root, "temperature").float == 0.4);
+    try std.testing.expect(get(root, "top_p") == .null and get(root, "temperature") == .null);
     const messages = try list(get(root, "messages"));
     const pic = (try list(get(messages[0], "content")))[0];
     try std.testing.expectEqualStrings("https://example.org/a.png", try str(get(get(pic, "source"), "url")));
