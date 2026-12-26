@@ -192,6 +192,9 @@ pub fn commitModuleBoundary(slot: *Slot, prompt: []const u32, id: u32, binding: 
     }
     var from = binding;
     from.slot = id;
+    const outer = hc.saver;
+    hc.saver = @intFromPtr(slot);
+    defer hc.saver = outer;
     const st = hc.commitModule(from, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
         log.warn("[hot-cache] module commit failed: {s}\n", .{@errorName(err)});
         return null;
@@ -281,6 +284,8 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     // `finishSlot` can be reached on an EOS the failing forward itself produced, before the
     // tick wrapper reads the latch: an unread latch means the KV under this commit may be garbage.
     if (mlx.errorPending()) return;
+    hc.saver = @intFromPtr(slot);
+    defer hc.saver = null;
     noteAwaited(sch, slot);
     if (slot.model.transformer) |xfm| if (prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant)) |binding| {
         if (slot.cancelled.load(.acquire)) {
@@ -819,6 +824,7 @@ test "commitPromptBoundary: a prompt is in the cache before its answer, and leav
         const waiting = hc.findWholeModuleMatch(binding, &prompt, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(usize, 3), waiting.n);
         try testing.expect(hc.entries.items[0].module.?.answering);
+        try testing.expectEqual(@intFromPtr(&slot), hc.entries.items[0].saved_by);
 
         try gen.generated_ids.appendSlice(a, &.{ 10, 11 });
         slot.was_pad_only = pad_only;
@@ -1128,6 +1134,7 @@ test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and
             try testing.expect(!mlx.errorPending());
             commitSlotIfApplicable(&sch, &slot);
             try testing.expect(!mlx.errorPending());
+            try testing.expectEqual(@intFromPtr(&slot), hc.entries.items[0].saved_by);
             try testing.expectEqual(@as(usize, 1), fake.calls);
             try testing.expectEqual(@as(u32, 2), fake.last_rows);
             try testing.expectEqual(@as(u32, 4), fake.last_pos);

@@ -1274,20 +1274,15 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
         var t: TwoModels = .{};
         try t.init(current);
         defer t.deinit();
-        const chat = t.model[0];
         var xfm = try @import("modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], mlx.mlx_default_cpu_stream_new());
         defer xfm.deinit();
-        chat.transformer = &xfm;
-        chat.tokenizer = &tok;
-        defer {
-            chat.transformer = null;
-            chat.tokenizer = null;
-        }
+        t.model[0].transformer = &xfm;
+        defer t.model[0].transformer = null;
+        t.model[0].tokenizer = &tok;
+        defer t.model[0].tokenizer = null;
         t.model[1].refcount.store(@intFromBool(c.b != null), .release); // busy: only its old prompts can go
         try t.sch.pending.append(testing.allocator, try t.request(0, &TwoModels.prompt(600, 3000)));
-        defer t.sch.pending.deinit(testing.allocator);
         if (c.b != null) try t.sch.pending.append(testing.allocator, try t.request(1, &TwoModels.prompt(600, 4000)));
-        defer for (t.sch.pending.items) |s| s.deinit();
         try t.save(1, ids[0], 32, 40_000); // the other model's prompt with these ids serves this one nothing
         try t.save(1, 2000, 32, 30_000);
         try t.save(0, 3000, 8, 20_000);
@@ -1306,14 +1301,13 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
         defer slot.deinit();
         // Past the memory check a cancelled request ends before its first forward.
         slot.cancelled.store(true, .release);
-        defer t.sch.cleanup_queue.deinit(testing.allocator);
         if (c.b == null or c.answered) {
             const entries = t.model[1].prefix_cache.?.entries.items;
             for (entries) |*e| e.checked_out_by = if (c.answered) null else 1;
             // Its last request is over, but the loop has not freed the slot, which points into its cache.
             const over = try t.request(1, &.{1});
             try t.sch.cleanup_queue.append(testing.allocator, over);
-            over.restored_entry = entries[2].id;
+            entries[2].saved_by = @intFromPtr(over);
             try testing.expectError(error.PrefillHeldForMemory, runPrefill(&t.sch, slot));
             try testing.expect(t.model[1].state == .ready);
             _ = scheduler_mod.loop.drainSideQueues(&t.sch);

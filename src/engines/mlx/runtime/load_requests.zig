@@ -362,9 +362,18 @@ fn beginTestLoad(t: *TwoModels, short: u64, plan: ?usize) !*LoadedModel {
 }
 
 test "a load takes the room of the oldest prompts before it unloads or refuses: under the cap, in RAM and at its memory check" {
-    for ([_]struct { short: u64, fits: bool = true, left: []const u32 }{
+    const bill = &scheduler_mod.prefill_admission_numbers;
+    bill.* = struct {
+        fn f(_: *const @import("../../../sdk/config/model.zig").ModelConfig, ids: usize, _: u32, _: @import("../transformer.zig").KVQuantConfig, _: u64, _: u64, _: bool, _: bool) [2]u64 {
+            return .{ ids * MIB, 0 };
+        }
+    }.f;
+    defer bill.* = null;
+    for ([_]struct { short: u64, fits: bool = true, waits: usize = 0, left: []const u32 }{
         .{ .short = 0, .left = &.{ 1000, 2000, 3000 } },
         .{ .short = 40, .left = &.{3000} },
+        .{ .short = 40, .waits = 50, .left = &.{3000} }, // a prompt in line keeps what it was let in on
+        .{ .short = 40, .waits = 60, .fits = false, .left = &.{ 1000, 2000, 3000 } },
         .{ .short = 97, .fits = false, .left = &.{ 1000, 2000, 3000 } },
     }) |c| for ([_]enum { cap, ram, check }{ .cap, .ram, .check }) |by| {
         var t: TwoModels = .{};
@@ -372,6 +381,8 @@ test "a load takes the room of the oldest prompts before it unloads or refuses: 
         defer t.deinit();
         for (t.model) |m| m.refcount.store(@intFromBool(!c.fits), .release); // idle ones stay while prompts are enough
         for ([_]u32{ 1000, 2000, 3000 }, [_]i64{ 30_000, 20_000, 10_000 }) |first, age| try t.save(1, first, 32, age);
+        if (c.waits > 0) try t.sch.pending.append(testing.allocator, try t.request(0, TwoModels.prompt(60, 9000)[0..c.waits]));
+        publishHotCacheResidency(&t.sch);
         switch (by) {
             .cap => {
                 const new = try beginTestLoad(&t, c.short, if (c.fits) 0 else null);

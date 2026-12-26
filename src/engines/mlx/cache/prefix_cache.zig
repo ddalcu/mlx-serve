@@ -559,6 +559,8 @@ const Entry = struct {
     awaited: u32 = 0,
     /// Set while somebody looks for room (`budget.markInUse`): a `shared` one can leave but may give nothing back.
     hold: enum { none, shared, stays } = .none,
+    /// The request that saved it (its slot's address), until that slot is freed: both hold the same buffers.
+    saved_by: ?usize = null,
 
     fn stays(e: *const Entry) bool {
         return e.checked_out_by != null or e.hold == .stays;
@@ -567,8 +569,7 @@ const Entry = struct {
     fn start(e: *const Entry) Start {
         var s: Start = .{ .ids = e.tokens, .frozen = e.module != null, .checkpoints = e.ssm_checkpoints != null };
         for (e.ssm_checkpoints orelse &.{}) |*cp| s.ids.len = @min(s.ids.len, cp.pos);
-        for (e.snapshot.entries) |*l| s.frozen = s.frozen or l.prefix_len > 0;
-        for ([_]*const ?DflashSnap{ &e.mtp, &e.dflash }) |draft| if (draft.*) |*x| for (x.snapshot.entries) |*l| {
+        for ([_]?KVCacheSnapshot{ e.snapshot, if (e.mtp) |x| x.snapshot else null, if (e.dflash) |x| x.snapshot else null }) |kv| if (kv) |k| for (k.entries) |*l| {
             s.frozen = s.frozen or l.prefix_len > 0;
         };
         return s;
@@ -910,6 +911,8 @@ pub const HotPrefixCache = struct {
     /// evicts itself.
     arc_cold_floor: ?u64 = 0,
     max_entries: u32,
+    /// Who saves now, for `Entry.saved_by`.
+    saver: ?usize = null,
     /// The plugin refused to go on from a cut in a prompt (`prefill.readSharedStart`).
     whole_prompts: bool = false,
     /// An entry untouched this long is evicted before the workload-fair rule applies.
@@ -3108,6 +3111,7 @@ pub const HotPrefixCache = struct {
             .cache_key = cache_key,
             .boundary = boundary_key,
             .arc_list = if (reused or arc_incoming != null) .frequent else .recent,
+            .saved_by = self.saver,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
@@ -4066,6 +4070,7 @@ pub const HotPrefixCache = struct {
             .media = media_owned,
             .cache_key = cache_key,
             .snapshot = new_snap,
+            .saved_by = self.saver,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
@@ -5238,7 +5243,7 @@ pub const HotPrefixCache = struct {
         }
     }
 
-    fn evictAt(self: *HotPrefixCache, lru_idx: usize, reason: []const u8) void {
+    pub fn evictAt(self: *HotPrefixCache, lru_idx: usize, reason: []const u8) void {
         self.evictAtWithCancellation(lru_idx, reason, null);
     }
 
@@ -5368,20 +5373,11 @@ pub const HotPrefixCache = struct {
         return bytes;
     }
 
-    /// The entry that leaves next for any model's work, an awaited one after all others.
-    fn leavesNext(self: *const HotPrefixCache) ?usize {
-        return self.lruIndexWithFilter(null, null, false, false, null) orelse self.lastAwaited(null);
-    }
-
-    /// When the entry that leaves next was last used, later than any for an awaited one; null when none can leave.
-    pub fn nextLeaves(self: *const HotPrefixCache) ?i64 {
-        const e = &self.entries.items[self.leavesNext() orelse return null];
-        return if (e.awaited > 0) std.math.maxInt(i64) - @as(i64, e.awaited) else e.touched_ms;
-    }
-
-    pub fn evictNext(self: *HotPrefixCache) bool {
-        self.evictAt(self.leavesNext() orelse return false, "making room");
-        return true;
+    /// The entry that leaves next for any model's work and when it was last used; an awaited one after all others.
+    pub fn leavesNext(self: *const HotPrefixCache) ?struct { idx: usize, used: i64 } {
+        const idx = self.lruIndexWithFilter(null, null, false, false, null) orelse self.lastAwaited(null) orelse return null;
+        const e = &self.entries.items[idx];
+        return .{ .idx = idx, .used = if (e.awaited > 0) std.math.maxInt(i64) - @as(i64, e.awaited) else e.touched_ms };
     }
 
     /// Only `evictForAdmission`, for this model's own prompt, gives up an SSD write that is owed: the state would be lost.

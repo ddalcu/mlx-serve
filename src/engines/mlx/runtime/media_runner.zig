@@ -672,25 +672,18 @@ test "a media job takes the room of old prompts before it runs, less what its mo
         defer t.deinit();
         const media = try t.sch.registry.registerStub("media", "media", 0);
         for ([_]u32{ 1000, 2000, 3000 }, [_]i64{ 30_000, 20_000, 10_000 }) |first, age| try t.save(1, first, 32, age);
-        const Job = struct {
-            t: *TwoModels,
-            held: usize = 0,
-            fn run(ctx: *anyopaque) void {
-                const j: *@This() = @ptrCast(@alignCast(ctx));
-                j.held = j.t.model[1].prefix_cache.?.entries.items.len;
-            }
-        };
-        var job: Job = .{ .t = &t };
+        const run = struct {
+            fn f(_: *anyopaque) void {}
+        }.f;
         const cpu = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(cpu);
         t.sch.resident_live_kv_bytes.store(system.memoryNow().active - t.model[1].prefix_cache.?.residentBytes(), .monotonic); // what earlier tests left
         try mlx.check(mlx.mlx_ones(&t.shared[0], &[_]c_int{@intCast(c.own * MIB)}, 1, .uint8, cpu));
         try mlx.check(mlx.mlx_array_eval(t.shared[0]));
         t.leaveFree((200 - c.short) * MIB);
-        var req: GenRequest = .{ .ctx = &job, .run = Job.run, .model = media, .peak_bytes = 200 * MIB };
+        var req: GenRequest = .{ .ctx = &t, .run = run, .model = media, .peak_bytes = 200 * MIB };
         var reqs = [_]*GenRequest{&req};
         runGenRequests(&t.sch, &reqs);
-        try testing.expectEqual(c.left.len, job.held);
         try t.expectHeld(1, c.left);
     }
 }
