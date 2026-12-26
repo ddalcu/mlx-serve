@@ -6,6 +6,7 @@ const std = @import("std");
 const abi = @import("../abi/host.zig");
 const table = @import("../sdk/host_process.zig");
 const metrics = @import("metrics/metrics.zig");
+const outside = @import("../sdk/quant/outside.zig");
 
 /// The table's options in the server: `m` = `--metrics` (null = off).
 pub fn options(allocator: std.mem.Allocator, m: ?*metrics.Metrics) table.Options {
@@ -18,8 +19,10 @@ pub fn options(allocator: std.mem.Allocator, m: ?*metrics.Metrics) table.Options
     };
 }
 
-/// The process's `Host` table with the server's parts, published at the server's start, before any plugin code runs.
+/// The process's `Host` table with the server's parts, published at the server's start, before any plugin code runs. The
+/// first call also registers the oQh table, which every load (served or `--prompt`) reaches as an outside plugin's.
 pub fn processHost() *const abi.Host {
+    if (outside.tables.get().n == 0) outside.register(&@import("../sdk/quant/oqh/format.zig").table);
     return table.install(options(std.heap.c_allocator, null));
 }
 
@@ -39,6 +42,19 @@ fn counter(ctx: ?*anyopaque, name: []const u8) ?*u64 {
 
 const testing = std.testing;
 const sdk = @import("../sdk/host.zig");
+
+test "process host: the process's start registers the oQh table once, with or without a server" {
+    const u = table.Unbuilt.init();
+    defer u.restore();
+    const saved = outside.tables.get().*;
+    defer outside.tables.get().* = saved;
+    outside.tables.get().* = .{};
+    for (0..2) |_| {
+        _ = processHost();
+        const t = outside.claimingTable(testing.allocator, "{\"quantization\":{\"bits\":2},\"omlx_oqh\":{}}") orelse return error.Unclaimed;
+        try testing.expectEqualStrings("oqh", t.name.slice());
+    }
+}
 
 test {
     _ = table;

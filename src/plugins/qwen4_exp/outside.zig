@@ -58,14 +58,17 @@ pub const Outside = struct {
         var it = weights.map.iterator();
         while (it.next()) |e| {
             const name = e.key_ptr.*;
-            if (!std.mem.endsWith(u8, name, ".weight") or mlxEncoded(mlx.mlx_array_dtype(e.value_ptr.*))) continue;
+            if (!std.mem.endsWith(u8, name, ".weight")) continue;
             const base = name[0 .. name.len - ".weight".len];
+            var nb: [256]u8 = undefined;
+            const sc = weights.get(try std.fmt.bufPrint(&nb, "{s}.scales", .{base}));
+            // MLX's uint32 words carry a scale a group, never one a row.
+            const row_scaled = mlx.mlx_array_dtype(e.value_ptr.*) == .uint32 and sc != null and mlx.mlx_array_ndim(sc.?) == 1;
+            if (mlxEncoded(mlx.mlx_array_dtype(e.value_ptr.*)) and !row_scaled) continue;
             if (!projected(base)) {
                 refused(name, "the trunk reads it past its projections");
                 return error.Qwen4OutsideWeightUnserved;
             }
-            var nb: [256]u8 = undefined;
-            const sc = weights.get(try std.fmt.bufPrint(&nb, "{s}.scales", .{base}));
             if (sc == null or mlx.mlx_array_ndim(sc.?) != 1) {
                 refused(name, "it has no 1-D scales");
                 return error.Qwen4OutsideWeightLayout;
@@ -132,6 +135,7 @@ const projections = [_][]const u8{
     "linear_attn.in_proj_qkvz",    "linear_attn.in_proj_ba",      "linear_attn.out_proj",
     "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",   "mlp.shared_expert.down_proj",
     "lm_head",                     "fc_embedding",                "fc_hidden",
+    "ple.key_proj",                "ple.value_proj",
 };
 
 fn projected(base: []const u8) bool {

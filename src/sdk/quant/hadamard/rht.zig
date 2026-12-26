@@ -63,9 +63,9 @@ fn transformKernel(x: mlx.mlx_array, signs: mlx.mlx_array, block: c_int, inverse
 }
 
 /// Input side: `H(signs * x)`; inverse: `signs * H(x)`. Computed in f32 like
-/// the reference, returned in x's dtype. Caller owns the result.
+/// the reference, returned in x's dtype. `signs` is one row, or one per row of x. Caller owns the result.
 pub fn transform(x: mlx.mlx_array, signs: mlx.mlx_array, block: c_int, inverse: bool, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (kernelBlock(block) and mlx.streamIsGpu(s)) {
+    if (kernelBlock(block) and mlx.streamIsGpu(s) and mlx.mlx_array_ndim(signs) == 1) {
         const sh = mlx.getShape(x);
         var total: c_int = 1;
         for (sh) |d| total *= d;
