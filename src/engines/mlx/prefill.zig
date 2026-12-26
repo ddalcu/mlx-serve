@@ -606,9 +606,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 /// Bytes the request still lacks; 1 where only the answer is known.
                 fn missing(self: *@This()) u64 {
                     if (call(self)) return 0;
-                    const ask = scheduler_mod.prefill_admission_numbers orelse return 1;
-                    const bill = ask(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp);
-                    return @max(1, bill[0] -| bill[1]);
+                    const short = scheduler_mod.prefill_admission_short orelse return 1;
+                    return @max(1, short(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp));
                 }
                 /// Whether the request fits, once old prompts of all models have left for it where they surely suffice.
                 fn makeRoom(ctx: ?*anyopaque) bool {

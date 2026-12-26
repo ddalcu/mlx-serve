@@ -159,10 +159,16 @@ pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, m
     }).fits();
 }
 
-/// {needed, available} of the bill `prefillFitsNow` decides on, live memory re-read.
-pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool) [2]u64 {
-    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp });
+/// {needed, available} of the cold bill, live memory re-read, for the scheduler's sibling ledger.
+pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, enable_mtp: bool) [2]u64 {
+    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .mtp_on = enable_mtp });
     return .{ bill.needed, bill.available };
+}
+
+/// Bytes the bill of `prefillFitsNow` lacks.
+pub fn prefillShortNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool) u64 {
+    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp });
+    return bill.needed -| bill.available;
 }
 
 /// The inference thread's refusal, quoting the numbers it compared; returns {needed, available} for the client.
@@ -195,6 +201,7 @@ pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize
 /// The scheduler's admission and prefill-width hooks, live while the server runs (`on`); unit tests leave them null.
 pub fn installSchedulerHooks(on: bool) void {
     scheduler_mod.prefill_admission_fits = if (on) &prefillFitsNow else null;
+    scheduler_mod.prefill_admission_short = if (on) &prefillShortNow else null;
     scheduler_mod.prefill_admission_numbers = if (on) &prefillBillNumbersNow else null;
     scheduler_mod.prefill_request_chunk = if (on) &requestPrefillChunkNow else null;
     // The published budget is per model; retire it whenever the scheduler drops the cache.

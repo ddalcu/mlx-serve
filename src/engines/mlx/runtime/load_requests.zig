@@ -364,7 +364,7 @@ fn beginTestLoad(t: *TwoModels, short: u64, plan: ?usize) !*LoadedModel {
 test "a load takes the room of the oldest prompts before it unloads or refuses: under the cap, in RAM and at its memory check" {
     const bill = &scheduler_mod.prefill_admission_numbers;
     bill.* = struct {
-        fn f(_: *const @import("../../../sdk/config/model.zig").ModelConfig, ids: usize, _: u32, _: @import("../transformer.zig").KVQuantConfig, _: u64, _: u64, _: bool, _: bool) [2]u64 {
+        fn f(_: *const @import("../../../sdk/config/model.zig").ModelConfig, ids: usize, _: u32, _: @import("../transformer.zig").KVQuantConfig, _: bool) [2]u64 {
             return .{ ids * MIB, 0 };
         }
     }.f;
@@ -392,7 +392,7 @@ test "a load takes the room of the oldest prompts before it unloads or refuses: 
             .check => {
                 system.memoryOverrides().device_working_set = 1 << 50;
                 system.memoryOverrides().load_available = loadRequirementBytes(64 * MIB) - c.short * MIB;
-                _ = @import("preflight.zig").availAfterYield(&t.sch, 64 * MIB);
+                _ = @import("preflight.zig").availForLoad(t.sch.registry, t.sch.io, 64 * MIB);
             },
         }
         try t.expectHeld(1, c.left);

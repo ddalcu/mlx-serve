@@ -576,7 +576,8 @@ const Entry = struct {
     }
 };
 
-/// What decides whether two prompts may hold the same buffers: MLX names none through mlx-c.
+/// What decides whether two prompts may hold the same buffers. An array's data pointer cannot: a slice at another
+/// offset has its own, an array not evaluated yet has none, and on CUDA reading it copies the buffer out of the GPU pool.
 pub const Start = struct {
     ids: []const u32,
     /// Reads on frozen rows (`KVCache.updateDense`; others are copied at the first write), or is an opaque plugin state.
@@ -5252,7 +5253,10 @@ pub const HotPrefixCache = struct {
         const e = &self.entries.items[lru_idx];
         if (self.native_quiet_ms > 0 and e.disk_dirty and e.module == null and e.checked_out_by == null and !self.supersededNative(e))
             self.spillDeclinedToDisk(&e.snapshot, e.tokens, e.has_tools, e.media, e.ssm_checkpoints, if (e.media.len == 0) specCommits(&e.dflash, &e.mtp) else .{});
-        for (self.entries.items) |*o| o.saved_by = o.saved_by orelse if (o.start().mayShare(e.start())) e.saved_by else null; // that request still holds what they share
+        // Its request still holds what they share.
+        if (e.saved_by) |slot| for (self.entries.items) |*o| if (o.saved_by == null and o.start().mayShare(e.start())) {
+            o.saved_by = slot;
+        };
         var evicted = self.entries.swapRemove(lru_idx);
         const tokens_len = evicted.tokens.len;
         const kv_mb = @as(f64, @floatFromInt(evicted.kv_bytes)) / (1024.0 * 1024.0);

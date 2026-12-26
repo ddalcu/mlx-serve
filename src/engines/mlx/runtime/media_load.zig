@@ -11,7 +11,7 @@ const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const mediaBill = @import("preflight.zig").mediaBill;
 const genLoadResidentBytes = @import("preflight.zig").genLoadResidentBytes;
-const availAfterYield = @import("preflight.zig").availAfterYield;
+const availForLoad = @import("preflight.zig").availForLoad;
 const yieldForLoad = @import("../cache/budget.zig").yieldForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
@@ -43,7 +43,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         const peak = gen_mod.estimatePeakResidentBytes(sch.io, params.model_dir, backend_type);
         const page = mlx.weightsPage();
         const bill = mediaBill(peak, if (page) gen_mod.sumSafetensorsAt(sch.io, params.model_dir) else 0, page);
-        const avail = availAfterYield(sch, bill.ram);
+        const avail = availForLoad(sch.registry, sch.io, bill.ram);
         const gb = 1024.0 * 1024.0 * 1024.0;
         log.info("[preflight] media peak ~{d:.2} GB (staged residency), available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(peak)) / gb,
@@ -58,9 +58,10 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
             return error.InsufficientMemory;
         }
         if (bill.gpu > 0) {
-            var gpu_free = mlx.maxRecommendedWorkingSet() -| system.memoryNow().active;
-            if (gpu_free > 0 and yieldForLoad(sch, bill.gpu -| gpu_free) > 0)
-                gpu_free = mlx.maxRecommendedWorkingSet() -| system.memoryNow().active;
+            var active: usize = 0;
+            _ = mlx.mlx_get_active_memory(&active);
+            if (yieldForLoad(sch, active +| bill.gpu -| mlx.maxRecommendedWorkingSet()) > 0) _ = mlx.mlx_get_active_memory(&active);
+            const gpu_free = mlx.maxRecommendedWorkingSet() -| active;
             log.info("[preflight] media working set ~{d:.2} GB on the GPU, {d:.2} GB free\n", .{
                 @as(f64, @floatFromInt(bill.gpu)) / gb,
                 @as(f64, @floatFromInt(gpu_free)) / gb,

@@ -335,7 +335,7 @@ fn waitingBill(sch: *Scheduler) u64 {
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     for (sch.pending.items) |s| if (s.model.config) |cfg| {
-        most = @max(most, bill(cfg, s.full_prompt.len, s.max_tokens, s.cache.config, 0, 0, false, s.enable_mtp)[0]);
+        most = @max(most, bill(cfg, s.full_prompt.len, s.max_tokens, s.cache.config, s.enable_mtp)[0]);
     };
     return most;
 }
@@ -748,7 +748,7 @@ pub const TwoModels = struct {
 
     pub fn deinit(t: *TwoModels) void {
         http_server.launch().global_scheduler = null;
-        for ([_]*std.ArrayList(*Slot){ &t.sch.pending, &t.sch.decoding, &t.sch.cleanup_queue }) |line| {
+        for ([_]*std.ArrayList(*Slot){ &t.sch.pending, &t.sch.decoding, &t.sch.cleanup_queue, &t.sch.offloaded }) |line| {
             for (line.items) |s| s.deinit();
             line.deinit(testing.allocator);
         }
@@ -765,18 +765,20 @@ pub const TwoModels = struct {
         var kv = try @import("../transformer.zig").KVCache.init(testing.allocator, 1);
         defer kv.deinit();
         const shape = [_]c_int{ 1, 1, ids.len, @intCast(mib * MIB / (4 * ids.len)) };
-        const cpu = mlx.weightLoadStream();
-        defer _ = mlx.mlx_stream_free(cpu);
-        for ([_]*mlx.mlx_array{ &kv.entries[0].keys, &kv.entries[0].values }) |x| {
-            try mlx.check(mlx.mlx_ones(x, &shape, shape.len, .bfloat16, cpu));
-            try mlx.check(mlx.mlx_array_eval(x.*));
-        }
+        for ([_]*mlx.mlx_array{ &kv.entries[0].keys, &kv.entries[0].values }) |x| try ones(x, &shape, .bfloat16);
         kv.entries[0].initialized = true;
         kv.step = ids.len;
         const hc = t.model[m].prefix_cache.?;
         _ = try hc.commit(&kv, &ids, false);
         hc.entries.items[hc.entries.items.len - 1].touched_ms = crt.monotonicMs() - age_ms;
         publishHotCacheResidency(&t.sch);
+    }
+
+    pub fn ones(x: *mlx.mlx_array, shape: []const c_int, dtype: mlx.mlx_dtype) !void {
+        const cpu = mlx.weightLoadStream();
+        defer _ = mlx.mlx_stream_free(cpu);
+        try mlx.check(mlx.mlx_ones(x, shape.ptr, shape.len, dtype, cpu));
+        try mlx.check(mlx.mlx_array_eval(x.*));
     }
 
     /// Something else holds the rows of model `m`'s first prompt too: its leaving gives nothing back.
@@ -1259,8 +1261,6 @@ test "what a waiting request would restore stays for a load, and leaves last of 
 
 test "a plan over prompts that share buffers with each other and with requests never counts more than comes back" {
     const transformer = @import("../transformer.zig");
-    const cpu = mlx.weightLoadStream();
-    defer _ = mlx.mlx_stream_free(cpu);
     var prng = std.Random.DefaultPrng.init(0);
     const rng = prng.random();
     for (0..500) |_| {
@@ -1274,10 +1274,7 @@ test "a plan over prompts that share buffers with each other and with requests n
             defer for (shared) |x| {
                 _ = mlx.mlx_array_free(x);
             };
-            for (&shared) |*x| {
-                try mlx.check(mlx.mlx_ones(x, &[_]c_int{ 1, 1, 512, 2048 * rng.intRangeAtMost(c_int, 1, 6) }, 4, .uint8, cpu));
-                try mlx.check(mlx.mlx_array_eval(x.*));
-            }
+            for (&shared) |*x| try TwoModels.ones(x, &.{ 1, 1, 512, 2048 * rng.intRangeAtMost(c_int, 1, 6) }, .uint8);
             for (0..n) |i| if (i % 2 == family) {
                 try t.save(0, @intCast(1000 * (i + 1)), rng.intRangeAtMost(u64, 1, 4) * 2, rng.intRangeAtMost(i64, 1, 50) * 1000);
                 const e = &hc.entries.items[hc.entries.items.len - 1];
@@ -1301,17 +1298,15 @@ test "a plan over prompts that share buffers with each other and with requests n
                 }
             };
         }
-        var ended: ?*Slot = null; // on no list until its connection thread lets go
-        defer if (ended) |s| s.deinit();
         if (rng.boolean()) { // a request goes on from one, which it shares, takes over or has outlived, or has saved it
             const i = rng.uintLessThan(usize, n);
             const e = &hc.entries.items[i];
             const s = try t.request(0, e.tokens);
-            const on = rng.enumValue(enum { decoding, cleanup, no_list });
-            if (on == .no_list) ended = s else try (if (on == .cleanup) &t.sch.cleanup_queue else &t.sch.decoding).append(testing.allocator, s);
+            const on = rng.uintLessThan(usize, 3); // the last list nobody reads: over, until its connection thread lets go
+            try ([_]*std.ArrayList(*Slot){ &t.sch.decoding, &t.sch.cleanup_queue, &t.sch.offloaded })[on].append(testing.allocator, s);
             try s.cache.restore(&e.snapshot);
             s.cache.split_prefix_enabled = e.snapshot.entries[0].prefix_len > 0;
-            if (on == .decoding) s.restored_entry = e.id else e.saved_by = @intFromPtr(s);
+            if (on == 0) s.restored_entry = e.id else e.saved_by = @intFromPtr(s);
             const how = rng.uintLessThan(u8, 3);
             if (how == 1) e.checked_out_by = @intFromPtr(s);
             hc.donateCheckout(@intFromPtr(s));

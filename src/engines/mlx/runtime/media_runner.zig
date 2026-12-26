@@ -675,11 +675,8 @@ test "a media job takes the room of old prompts before it runs, less what its mo
         const run = struct {
             fn f(_: *anyopaque) void {}
         }.f;
-        const cpu = mlx.weightLoadStream();
-        defer _ = mlx.mlx_stream_free(cpu);
         t.sch.resident_live_kv_bytes.store(system.memoryNow().active - t.model[1].prefix_cache.?.residentBytes(), .monotonic); // what earlier tests left
-        try mlx.check(mlx.mlx_ones(&t.shared[0], &[_]c_int{@intCast(c.own * MIB)}, 1, .uint8, cpu));
-        try mlx.check(mlx.mlx_array_eval(t.shared[0]));
+        try TwoModels.ones(&t.shared[0], &.{@intCast(c.own * MIB)}, .uint8);
         t.leaveFree((200 - c.short) * MIB);
         var req: GenRequest = .{ .ctx = &t, .run = run, .model = media, .peak_bytes = 200 * MIB };
         var reqs = [_]*GenRequest{&req};
