@@ -3516,15 +3516,24 @@ pub fn draftTop32Batched(s: mlx.mlx_stream, logits: mlx.mlx_array, batch: c_int,
     return runTopIds(s, logits, batch, rows, TOP32_K);
 }
 
+/// Whether the fused two-pass argmax can take a logits tensor ([1, rows,
+/// vocab]). The kernels are die-count agnostic, so every NAX part qualifies;
+/// the vocab bounds are the kernels' own declared row limits and the dtype
+/// arms are the witnessed ones (bf16 at every row count, f32 on the
+/// single-row arm).
+pub fn greedyTop1Eligible(shape: []const c_int, dtype: mlx.mlx_dtype, nax: bool) bool {
+    if (!nax) return false;
+    if (shape.len != 3 or shape[0] != 1 or shape[1] < 1 or shape[1] > 8) return false;
+    if (shape[2] < TOP32_MIN_ROWS or shape[2] > TOP32_MAX_ROWS) return false;
+    return dtype == .bfloat16 or (shape[1] == 1 and dtype == .float32);
+}
+
 /// Greedy decoding uses the same two-pass selection with the lowest id winning ties.
 pub fn greedyTop1(s: mlx.mlx_stream, logits: mlx.mlx_array) !?mlx.mlx_array {
     const sh = mlx.getShape(logits);
-    if (sh.len != 3 or sh[0] != 1 or sh[1] < 1 or sh[1] > 8 or sh[2] != 248320 or
-        !mlx.streamIsGpu(s)) return null;
-    const dtype = mlx.mlx_array_dtype(logits);
-    if (dtype != .bfloat16 and !(sh[1] == 1 and dtype == .float32)) return null;
     const gpu = @import("../../../mlx/device.zig").device();
-    if (!gpu.nax or gpu.dies != 2) return null;
+    if (!mlx.streamIsGpu(s) or
+        !greedyTop1Eligible(sh, mlx.mlx_array_dtype(logits), gpu.nax)) return null;
     const ids = try runTopIds(s, logits, sh[1], sh[2], 1);
     defer _ = mlx.mlx_array_free(ids);
     var out = mlx.mlx_array_new();
@@ -5674,4 +5683,29 @@ test "mtp: rerankSelectBatched and rerankShortlistsBatched match solo at N=2, 16
             }
         }
     }
+}
+
+test "mtp: greedyTop1Eligible admits the kernels' own bounds on any NAX part" {
+    // No NAX, no fused path — unchanged.
+    try testing.expect(!greedyTop1Eligible(&[_]c_int{ 1, 1, 248320 }, .bfloat16, false));
+
+    // The pinned arm (GLM-5.3's 248320 vocab on the dual-die Ultra) and every
+    // [1, 1..8, 16K..512K] bf16 logits row between the kernels' own limits:
+    // other models' greedy verify and decode take the same two passes.
+    try testing.expect(greedyTop1Eligible(&[_]c_int{ 1, 1, 248320 }, .bfloat16, true));
+    try testing.expect(greedyTop1Eligible(&[_]c_int{ 1, 8, TOP32_MIN_ROWS }, .bfloat16, true));
+    try testing.expect(greedyTop1Eligible(&[_]c_int{ 1, 1, TOP32_MAX_ROWS }, .bfloat16, true));
+    try testing.expect(greedyTop1Eligible(&[_]c_int{ 1, 4, 151936 }, .bfloat16, true));
+
+    // f32 reaches the one-row arm only, as before.
+    try testing.expect(greedyTop1Eligible(&[_]c_int{ 1, 1, 128256 }, .float32, true));
+    try testing.expect(!greedyTop1Eligible(&[_]c_int{ 1, 2, 128256 }, .float32, true));
+
+    // Outside the kernels' envelope and off-canonical layouts stay declined.
+    try testing.expect(!greedyTop1Eligible(&[_]c_int{ 1, 1, TOP32_MIN_ROWS - 1 }, .bfloat16, true));
+    try testing.expect(!greedyTop1Eligible(&[_]c_int{ 1, 1, TOP32_MAX_ROWS + 1 }, .bfloat16, true));
+    try testing.expect(!greedyTop1Eligible(&[_]c_int{ 1, 9, 248320 }, .bfloat16, true));
+    try testing.expect(!greedyTop1Eligible(&[_]c_int{ 2, 1, 248320 }, .bfloat16, true));
+    try testing.expect(!greedyTop1Eligible(&[_]c_int{ 1, 248320 }, .bfloat16, true));
+    try testing.expect(!greedyTop1Eligible(&[_]c_int{ 1, 1, 248320 }, .float16, true));
 }

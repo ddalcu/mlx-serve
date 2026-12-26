@@ -88,6 +88,15 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
         defer _ = mlx.mlx_array_free(sliced);
         _ = mlx.mlx_slice(&sliced, logits, &start, 3, &stop, 3, &strides, 3, s);
 
+        // Greedy reads the fused argmax on the sliced row too; the [1,1] id
+        // shape is what the one-token arm above already returns.
+        if (sampling.temperature < 0.01) {
+            if (@import("../../../sdk/spec/mtp/mtp.zig").greedyTop1(s, sliced) catch null) |ids| {
+                _ = mlx.mlx_array_free(current);
+                return ids;
+            }
+        }
+
         const sq_shape = [_]c_int{ 1, shape[2] };
         _ = mlx.mlx_reshape(&current, sliced, &sq_shape, 2, s);
     }
