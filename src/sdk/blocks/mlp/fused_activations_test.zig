@@ -23,6 +23,7 @@ const qmatmulBits = @import("../linear/qmatmul.zig").qmatmulBits;
 const Transformer = @import("../../../engines/mlx/transformer.zig").Transformer;
 
 test "fused SwiGLU is bit-identical to the sigmoid+multiply+multiply chain" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     // The reason this kernel exists instead of extending mlx_compile to the
     // silu arm: the compiled fusion is NOT bit-identical (greedy diverged at
     // token ~55 on Laguna XS). Assert what the compiled path could not.
@@ -88,6 +89,7 @@ test "fused SwiGLU is bit-identical to the sigmoid+multiply+multiply chain" {
 }
 
 test "fused SwiGLU config cache keys on the SHAPE, not the element count (Laguna restore crash)" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     // A 16-token hot-cache-restore suffix prefill on Laguna
     // XS killed the server with "[matmul] (1,16,512) vs (8192,2048)". A MoE
     // layer's SwiGLU at 16 tokens is (1,16,512) = 8192 elements — the SAME
@@ -189,6 +191,7 @@ test "fused clamped swiglu is bit-identical to the clampedSwiGLU chain" {
 }
 
 test "joined swiglu is bit-identical to fusedSwiGLU over the two halves" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5316);
     const rnd = prng.random();
@@ -210,6 +213,7 @@ test "joined swiglu is bit-identical to fusedSwiGLU over the two halves" {
 }
 
 test "joined swiglu is bit-identical to the slice + sigmoid + multiply chain on this backend" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     // The bar for the CUDA arm: `fusedSwiGLU` (the other test's reference) is Metal-only, so compare
     // against the ops the unfused path issues, which is what the kernel has to reproduce bit for bit.
     const s = mlx.gpuStream();
@@ -303,6 +307,7 @@ test "fused GELU-tanh gate is bit-identical to the current GELU path times up" {
 }
 
 test "fused SwiGLU matches the chain on EVERY finite bf16 gate value" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     // Random sampling said bit-identical while the live model diverged at
     // token ~55, so the sigmoid is swept exhaustively instead: all 65536 bf16
     // bit patterns, which is the whole domain of the activation.

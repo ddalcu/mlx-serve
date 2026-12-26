@@ -398,7 +398,7 @@ test "the ceiling, the headroom, the bill and the load figure read the one plant
     try t.expectEqual(53 * GB, @import("prefill_chunk.zig").prefillHeadroomNow(&cfg, 0));
     try t.expectEqual(53 * GB, prefillAdmissionBill(&cfg, 1024, 64, null, null, .{}).available);
     try t.expectEqual(7 * GB, @import("../runtime/preflight.zig").mlxActiveBytes());
-    try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()) -| 7 * GB, @import("../../../sdk/media/job.zig").gpuHeadroom());
+    if (!mlx.noGpuBackend()) try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()) -| 7 * GB, @import("../../../sdk/media/job.zig").gpuHeadroom());
     try t.expectEqual(40 * GB, system.getLoadAvailableMemBytes());
 
     // A warm persistent SSM pool is reclaimable MLX cache already counted in `active + pool`;

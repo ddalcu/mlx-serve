@@ -510,6 +510,7 @@ test "splitPackedGateUp halves feed gather_qmm correctly (lazy-slice zeros regre
 }
 
 test "gatherExpertMm dense bf16 matches per-expert ground truth (decode + prefill shapes)" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest; // MLX's CPU backend has no bf16 gather_mm
     // Centerpiece TDD gate for fully-dense bf16 MoE. Proves the dense gather_mm
     // path (gatherExpertMm with null scales + generalized transposeBf16Weight)
     // computes the same per-expert matmul as (a) an independent fp32 ground truth
