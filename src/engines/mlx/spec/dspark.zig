@@ -407,7 +407,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             ng += 1;
         }
     }
-    var pend: [max]?PendingVerdict = @splat(null);
+    var pend: [max]?PendingAccept = @splat(null);
     defer for (pend[0..m]) |*p| if (p.*) |*x| x.deinit();
     // Sampled slots that filter alike send their rows through the filter as one block: it costs a sort a row and a fixed
     // price a call.
@@ -430,14 +430,13 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         const v = verified[k];
         const ids = v.round.tokens[0..v.round.n];
         defer at += @intCast(ids.len);
+        if (ids.len < 2) continue;
         const law: ?mlx.mlx_array = if (v.law.ctx != null) v.law else null;
-        const rule = draftRule(gens[k].dspark_typical, plans[k].kind == .copy);
         if (alike) {
             const mine = try groupProbsRow(filtered, at, @intCast(ids.len), xfm.s);
             defer _ = mlx.mlx_array_free(mine);
-            const sp = gens[k].nextDraw();
-            pend[k] = if (ids.len < 2) .{ .draw = try drawRow(mine, sp, xfm.s) } else .{ .accept = try acceptStartProbs(gens[k], mine, sp, ids, vocab, law, rule) };
-        } else pend[k] = if (ids.len < 2) .{ .draw = try drawStart(gens[k], v.logits, vocab) } else .{ .accept = try acceptStart(gens[k], v.logits, ids, vocab, law, rule) };
+            pend[k] = try acceptStartProbs(gens[k], mine, gens[k].nextDraw(), ids, vocab, law, draftRule(gens[k].dspark_typical, plans[k].kind == .copy));
+        } else pend[k] = try acceptStart(gens[k], v.logits, ids, vocab, law, draftRule(gens[k].dspark_typical, plans[k].kind == .copy));
     }
     // The greedy slots' rows pick as one block, the trunk's own argmax under the serial sampler's suppress mask.
     var picked: ?CommittedArgmax = null;
@@ -453,7 +452,18 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         defer _ = mlx.mlx_array_free(stacked);
         picked = try verifyArgmax(stacked, xfm.suppress_mask, xfm.s);
     }
-    try verdictKick(pend[0..m], if (picked) |p| p.lazy() else null);
+    // Every slot's verify and accept in one evaluation.
+    {
+        const ev = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ev);
+        for (pend[0..m]) |*p| if (p.*) |*x| {
+            _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_p);
+            if (x.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, x.bg.accept_q);
+            _ = mlx.mlx_vector_array_append_value(ev, x.bg.corr_samples);
+        };
+        if (picked) |p| _ = mlx.mlx_vector_array_append_value(ev, p.lazy());
+        try mlx.check(mlx.mlx_async_eval(ev));
+    }
     const picks: []const i32 = if (picked) |p| blk: {
         try mlx.check(mlx.mlx_array_eval(p.lazy()));
         break :blk try p.ids(greedy_rows);
@@ -465,7 +475,7 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     for (gens, verified[0..m], pend[0..m], 0..) |gen, v, *p, k| {
         const ids = v.round.tokens[0..v.round.n];
         if (gen.dspark_stochastic) {
-            drawn[k] = try verdictRead(gen, &p.*.?, ids, asks[k].cap);
+            drawn[k] = if (p.*) |*x| try acceptRead(gen, x, asks[k].cap) else try stochasticVerdict(gen, v.logits, ids, vocab, asks[k].cap, null, .exact);
             verdicts[k] = stopPending(drawn[k], ids, asks[k].stops);
         } else {
             drawn[k] = greedyVerdict(ids, picks[row .. row + ids.len]);
@@ -827,53 +837,7 @@ pub fn stopPending(v: Verdict, ids: []const u32, stops: []const u32) Verdict {
 /// max(p - q, 0)); null = point masses (accepted with p). Under `rule` `.typical` a draft is kept iff its p clears its
 /// row's floor, no uniform drawn, and the first reject is a draw from p itself.
 pub fn stochasticVerdict(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, accepted_cap: u32, law: ?mlx.mlx_array, rule: Rule) !Verdict {
-    var p: [1]?PendingVerdict = .{try verdictStart(self, vl_g, verify, vocab, law, rule)};
-    defer p[0].?.deinit();
-    try verdictKick(&p, null);
-    return verdictRead(self, &p[0].?, verify, accepted_cap);
-}
-
-/// A sampled round's outcome built but not read, so several slots' outcomes go to the GPU as one evaluation.
-pub const PendingVerdict = union(enum) {
-    accept: PendingAccept,
-    /// A row of `gumbel_reject.reject` for each verify row: whether its draft stays, and the token drawn there.
-    gumbel: mlx.mlx_array,
-    /// No draft: the next token, i32.
-    draw: mlx.mlx_array,
-    keyed: CommittedArgmax,
-
-    pub fn deinit(p: *PendingVerdict) void {
-        switch (p.*) {
-            .gumbel, .draw => |a| _ = mlx.mlx_array_free(a),
-            inline .accept, .keyed => |*x| x.deinit(),
-        }
-    }
-};
-
-/// Evaluations `verdictKick` started.
-pub var verdict_evals: u64 = 0;
-
-/// Starts `pend` on the GPU, and `more` with them, as one evaluation with the verify graphs beneath.
-pub fn verdictKick(pend: []const ?PendingVerdict, more: ?mlx.mlx_array) !void {
-    const ev = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(ev);
-    for (pend) |*p| if (p.*) |*x| switch (x.*) {
-        .accept => |*a| {
-            _ = mlx.mlx_vector_array_append_value(ev, a.bg.accept_p);
-            if (a.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, a.bg.accept_q);
-            _ = mlx.mlx_vector_array_append_value(ev, a.bg.corr_samples);
-        },
-        .gumbel, .draw => |a| _ = mlx.mlx_vector_array_append_value(ev, a),
-        .keyed => |*k| _ = mlx.mlx_vector_array_append_value(ev, k.lazy()),
-    };
-    if (more) |a| _ = mlx.mlx_vector_array_append_value(ev, a);
-    verdict_evals += 1;
-    try mlx.check(mlx.mlx_async_eval(ev));
-}
-
-/// `stochasticVerdict` up to its evaluation: takes the request's draw, reads nothing.
-pub fn verdictStart(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, law: ?mlx.mlx_array, rule: Rule) !PendingVerdict {
-    if (env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling)) return .{ .keyed = try serialDraws(self, vl_g, verify.len, vocab) };
+    if (env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling)) return serialVerdict(self, vl_g, verify, vocab, accepted_cap);
     // Gumbel rejection uses six PRNG words per row. Seeded DeepSeek rounds
     // must keep the categorical draw sequence, including on partial rejects.
     const seeded_dspark = self.sampling.seed != null and (intree.dsv41(self.xfm) != null or intree.dsv4(self.xfm) != null);
@@ -896,14 +860,24 @@ pub fn verdictStart(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, 
             draft_ids[r] = if (r + 1 < verify.len) verify[r + 1] else 0;
             for (0..6) |k| keys[r][k] = rng.int(u32);
         }
-        return .{ .gumbel = try gumbel_reject.reject(logits_in, null, draft_ids[0..verify.len], 0, sp, keys[0..verify.len], s) };
+        const out = try gumbel_reject.reject(logits_in, null, draft_ids[0..verify.len], 0, sp, keys[0..verify.len], s);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        const data = mlx.mlx_array_data_uint32(out) orelse return error.MlxArrayDataNull;
+        var accepted: u32 = 0;
+        const b: u32 = @intCast(verify.len - 1);
+        while (accepted < b and data[accepted * 2] != 0) : (accepted += 1) {}
+        accepted = @min(accepted, accepted_cap);
+        return .{ .accepted = accepted, .next_token = data[accepted * 2 + 1] };
     }
-    if (verify.len > 1) return .{ .accept = try acceptStart(self, vl_g, verify, vocab, law, rule) };
-    return .{ .draw = try drawStart(self, vl_g, vocab) };
-}
-
-/// A round that verified `t1` alone: its row IS the bonus row, so the next trunk token is drawn from it directly.
-fn drawStart(self: *Generator, vl_g: mlx.mlx_array, vocab: usize) !mlx.mlx_array {
+    if (verify.len > 1) {
+        var p = try acceptStart(self, vl_g, verify, vocab, law, rule);
+        defer p.deinit();
+        acceptKick(&p);
+        return acceptRead(self, &p, accepted_cap);
+    }
+    // The confidence gate submitted nothing: this round verifies t1 alone and row 0 IS the bonus row: sample the next
+    // trunk token from it directly.
     const s = self.xfm.s;
     const vshape = [_]c_int{ 1, 1, @intCast(vocab) };
     var vl3 = mlx.mlx_array_new();
@@ -912,50 +886,21 @@ fn drawStart(self: *Generator, vl_g: mlx.mlx_array, vocab: usize) !mlx.mlx_array
     const sp = self.nextDraw();
     const probs_all = try probsAllPositions(vl3, sp, s);
     defer _ = mlx.mlx_array_free(probs_all);
-    return drawRow(probs_all, sp, s);
-}
-
-/// The token drawn from one row's filtered probs `[1, 1, V]` under `sp`'s key, i32, not read.
-fn drawRow(probs: mlx.mlx_array, sp: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     var log_p = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(log_p);
-    try mlx.check(mlx.mlx_log(&log_p, probs, s));
+    try mlx.check(mlx.mlx_log(&log_p, probs_all, s));
     const key = seedKey(sp);
     defer _ = mlx.mlx_array_free(key);
     var sampled = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sampled);
     try mlx.check(mlx.mlx_random_categorical(&sampled, log_p, -1, key, s));
     var samp_i = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(samp_i);
+    defer _ = mlx.mlx_array_free(samp_i);
     try mlx.check(mlx.mlx_astype(&samp_i, sampled, .int32, s));
-    return samp_i;
-}
-
-/// Reads what `verdictStart` built for `verify`, cut at the request's token budget.
-pub fn verdictRead(self: *Generator, p: *PendingVerdict, verify: []const u32, accepted_cap: u32) !Verdict {
-    switch (p.*) {
-        .accept => |*a| return acceptRead(self, a, accepted_cap),
-        .gumbel => |out| {
-            try mlx.check(mlx.mlx_array_eval(out));
-            const data = mlx.mlx_array_data_uint32(out) orelse return error.MlxArrayDataNull;
-            var accepted: u32 = 0;
-            while (accepted < verify.len - 1 and data[accepted * 2] != 0) : (accepted += 1) {}
-            accepted = @min(accepted, accepted_cap);
-            return .{ .accepted = accepted, .next_token = data[accepted * 2 + 1] };
-        },
-        .draw => |a| {
-            var v: i32 = 0;
-            try mlx.check(mlx.mlx_array_item_int32(&v, a));
-            return .{ .accepted = 0, .next_token = @intCast(v) };
-        },
-        .keyed => |*draws| {
-            try mlx.check(mlx.mlx_array_eval(draws.lazy()));
-            const v = serialAccept(verify[1..], try draws.ids(verify.len), accepted_cap);
-            // The draw counter stands where serial decoding's would.
-            self.sampling.draw = self.generated_ids.items.len + v.accepted + 2;
-            return v;
-        },
-    }
+    try mlx.check(mlx.mlx_array_eval(samp_i));
+    var v: i32 = 0;
+    try mlx.check(mlx.mlx_array_item_int32(&v, samp_i));
+    return .{ .accepted = 0, .next_token = @intCast(v) };
 }
 
 /// A sampled accept of a block (one draft or more) built but not read: the accept probabilities and the pre-sampled
@@ -1027,6 +972,16 @@ pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: Sampling
     return p;
 }
 
+/// Starts `p`'s accept on the GPU: the accept vector and pre-sampled corrections, and the whole verify graph beneath them.
+pub fn acceptKick(p: *const PendingAccept) void {
+    const ev = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ev);
+    _ = mlx.mlx_vector_array_append_value(ev, p.bg.accept_p);
+    if (p.bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(ev, p.bg.accept_q);
+    _ = mlx.mlx_vector_array_append_value(ev, p.bg.corr_samples);
+    _ = mlx.mlx_async_eval(ev);
+}
+
 /// Reads `p`: each draft kept with its probability under the request's draws, the token pending after the kept prefix
 /// the correction at the first reject (or the bonus draw on a full accept), cut at the request's token budget.
 pub fn acceptRead(self: *Generator, p: *PendingAccept, accepted_cap: u32) !Verdict {
@@ -1070,15 +1025,22 @@ pub fn keyedSerial(sampling: SamplingParams) bool {
     return sampling.keyed and sampling.temperature > 0.01 and sampling.seed != null;
 }
 
-/// MLX_SERVE_KEYED_SAMPLING's draws: verify row i draws the keyed token at generated index G + 1 + i (t1 sits at G), as
-/// serial decoding draws from the same row's logits. A draft stays while it equals the draw before it.
-fn serialDraws(self: *Generator, vl_g: mlx.mlx_array, rows: usize, vocab: usize) !CommittedArgmax {
+/// MLX_SERVE_KEYED_SAMPLING's verdict: verify row i draws the keyed token at generated index G + 1 + i (t1 sits at G),
+/// a draft stays while it equals the draw before it, and the draw after the kept prefix is the next token: what serial
+/// decoding draws from the same rows' logits. The draw counter then stands where serial decoding's would.
+fn serialVerdict(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, accepted_cap: u32) !Verdict {
     const s = self.xfm.s;
+    const rows = verify.len;
     const vshape = [_]c_int{ 1, @intCast(rows), @intCast(vocab) };
     var vl3 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vl3);
     try mlx.check(mlx.mlx_reshape(&vl3, vl_g, &vshape, 3, s));
-    return keyedDraws(self.sampling, self.generated_ids.items.len + 1, vl3, rows, s);
+    var draws = try keyedDraws(self.sampling, self.generated_ids.items.len + 1, vl3, rows, s);
+    defer draws.deinit();
+    try mlx.check(mlx.mlx_array_eval(draws.lazy()));
+    const v = serialAccept(verify[1..], try draws.ids(rows), accepted_cap);
+    self.sampling.draw = self.generated_ids.items.len + v.accepted + 2;
+    return v;
 }
 
 /// Row i of `logits` `[1, rows, V]` drawn as serial decoding draws generated index `base + i` (`sampleTokenLazy` on the
@@ -1181,7 +1143,7 @@ test "keyed DSpark (GPU): k-row verify draws equal k sequential 1-row draws over
         try mlx.check(mlx.mlx_array_eval(chunk));
         const G: usize = @intCast(case_i % 97);
         const sp: SamplingParams = .{ .temperature = cf.t, .top_p = cf.p, .top_k = cf.k, .min_p = cf.min_p, .seed = seed, .keyed = true, .position_base = pb };
-        // the verify's draws, as `serialDraws` takes them
+        // the verify's draws, as `serialVerdict` takes them
         var draws = try keyedDraws(sp, G + 1, chunk, R, s);
         defer draws.deinit();
         try mlx.check(mlx.mlx_array_eval(draws.lazy()));
@@ -1628,6 +1590,7 @@ test "dspark typical accept (GPU): the floor decides with no uniform, and every 
     for ([_]u32{ 0, 2 }, 0..) |x, ci| for (0..50) |trial| {
         var pa = try acceptStartProbs(&gen, probs, .{ .temperature = 1, .seed = @intCast(100 + trial) }, &.{ 0, x }, V, null, rule);
         defer pa.deinit();
+        acceptKick(&pa);
         kept[ci] += (try acceptRead(&gen, &pa, 1)).accepted;
     };
     try testing.expectEqual(@as(u32, 50), kept[0]);
@@ -1638,6 +1601,7 @@ test "dspark typical accept (GPU): the floor decides with no uniform, and every 
     defer typical_plant = false;
     var planted = try acceptStartProbs(&gen, probs, .{ .temperature = 1, .seed = 1 }, &.{ 0, 0 }, V, null, rule);
     defer planted.deinit();
+    acceptKick(&planted);
     try testing.expectEqual(@as(u32, 0), (try acceptRead(&gen, &planted, 1)).accepted);
 }
 

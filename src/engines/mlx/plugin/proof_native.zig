@@ -27,7 +27,6 @@ const Slot = @import("../slot.zig").Slot;
 const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
 const runDecodeTick = @import("../decode.zig").runDecodeTick;
 const specYieldTick = @import("../prefill_interleave.zig").specYieldTick;
-const dspark = @import("../spec/dspark.zig");
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 
@@ -1076,8 +1075,7 @@ test "plugin native drafter: an every-round drafter runs no plain tick and decod
 
 // Bar: on two ranks and on four, one request and several draft on every rank through each pair of hooks, and every
 // request decodes what it decodes alone, a greedy one the plain stream, while others join and end beside it. Without
-// group hooks the requests share plain batched steps instead. A split round draws for all its sampled requests in one
-// evaluation. A recurrent model's rounds start where its caches end.
+// group hooks the requests share plain batched steps instead. A recurrent model's rounds start where its caches end.
 test "plugin native drafter: every rank of a tensor group drafts for one request and for several" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
     defer saved.restore();
@@ -1118,9 +1116,7 @@ test "plugin native drafter: every rank of a tensor group drafts for one request
             for (asks, &s, 0..) |ask, *x, k| if (t == @as(usize, if (k == 2) 2 else 0)) {
                 x.* = try p.start(true, ask);
             };
-            const evals = dspark.verdict_evals;
             try p.tick();
-            if (c.drafter == &split_drafter) try testing.expectEqual(1, dspark.verdict_evals - evals);
             for (&s, &alone, 0..) |*slot, *ids, k| if (slot.*) |x| if (t == @as(usize, if (k == 0) 3 else 7)) {
                 const got = x.legacy_gen.?.generated_ids.items;
                 try testing.expectEqualSlices(u32, ids[0..got.len], got);

@@ -29,8 +29,7 @@ const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudge
 const dsparkCopyLen = @import("verify.zig").dsparkCopyLen;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
-const drawRows = @import("../sampling/lazy.zig").drawRows;
-const readRows = @import("../sampling/lazy.zig").readRows;
+const sampleRows = @import("../sampling/lazy.zig").sampleRows;
 
 /// Slots one group round carries.
 pub const MAX_SLOTS: usize = dflash_policy.MAX_GROUP_ROWS;
@@ -339,8 +338,6 @@ fn groupAcceptAndCap(
         _ = mlx.mlx_array_free(r);
     };
     var off: usize = 0;
-    var pend: [MAX_SLOTS]?dspark.PendingVerdict = @splat(null);
-    defer for (pend[0..gens.len]) |*p| if (p.*) |*x| x.deinit();
     for (gens, chunks, 0..) |gen, ch, k| {
         defer off += ch.len;
         if (ch.len == 1) {
@@ -356,27 +353,18 @@ fn groupAcceptAndCap(
         } else if (gen.dspark_stochastic) {
             const rows_l = try rowsOf(logits, off, ch.len, vocab, s);
             defer _ = mlx.mlx_array_free(rows_l);
-            pend[k] = try dspark.verdictStart(gen, rows_l, ch, vocab, null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy));
+            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.eos_token_ids);
+            accepted[k] = v.accepted;
+            next[k] = v.next_token;
         } else {
             const v = greedySlotVerdict(ch, best[off..], caps[k], gen.eos_token_ids);
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         }
     }
-    // The slots' verdicts and the lone rows' draws in one evaluation.
-    const draws: ?mlx.mlx_array = if (n_draw > 0) try drawRows(draw_rows[0..n_draw], draw_params[0..n_draw], s) else null;
-    defer if (draws) |d| {
-        _ = mlx.mlx_array_free(d);
-    };
-    try dspark.verdictKick(pend[0..gens.len], draws);
-    for (gens, chunks, pend[0..gens.len], 0..) |gen, ch, *p, k| if (p.*) |*x| {
-        const v = dspark.stopPending(try dspark.verdictRead(gen, x, ch, caps[k]), ch, gen.eos_token_ids);
-        accepted[k] = v.accepted;
-        next[k] = v.next_token;
-    };
-    if (draws) |d| {
+    if (n_draw > 0) {
         var drawn: [MAX_SLOTS]i32 = undefined;
-        try readRows(drawn[0..n_draw], d);
+        try sampleRows(drawn[0..n_draw], draw_rows[0..n_draw], draw_params[0..n_draw], s);
         for (draw_slot[0..n_draw], drawn[0..n_draw], draw_params[0..n_draw]) |k, t, sp| {
             next[k] = @intCast(t);
             gens[k].sampling.draw = sp.draw;
@@ -443,59 +431,6 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
     try testing.expectEqual(@as(u32, 2), next[0]);
     try testing.expectEqual(@as(u32, 0), accepted[1]);
     try testing.expectEqual(@as(u32, 2), next[1]);
-}
-
-test "dspark_group: a group's sampled slots take one evaluation, and each keeps what it would alone" {
-    const testing = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var xfm: Transformer = undefined;
-    xfm.s = s;
-    xfm.plugin = null;
-    const V = 8;
-    const asks = [_]SamplingParams{ .{ .temperature = 0.7, .top_p = 0.9 }, .{ .temperature = 1.3 }, .{ .temperature = 0.9, .top_k = 4 }, .{ .temperature = 0 }, .{ .temperature = 0 } };
-    const chunks = [_][]const u32{ &.{ 1, 5, 6 }, &.{ 3, 6, 4, 2 }, &.{7}, &.{ 2, 3 }, &.{4} };
-    const n = asks.len;
-    const caps: [n]u32 = @splat(4);
-    const kinds: [n]Kind = @splat(.stage);
-    var rng = std.Random.DefaultPrng.init(3);
-    for (0..8) |trial| {
-        var rows: [11][V]f32 = undefined;
-        var best: [11]i32 = undefined;
-        for (&rows, &best) |*r, *b| {
-            for (r) |*x| x.* = rng.random().floatNorm(f32);
-            b.* = @intCast(std.mem.findMax(f32, r));
-        }
-        var gens: [2][n]Generator = undefined;
-        for (&gens) |*set| for (set, asks, 0..) |*g, ask, k| {
-            g.penalty_counts = .{};
-            g.xfm = &xfm;
-            g.eos_token_ids = &.{};
-            g.dspark_stochastic = ask.temperature > 0;
-            g.dspark_typical = null;
-            g.sampling = ask;
-            g.sampling.seed = trial * n + k;
-            g.prng = std.Random.DefaultPrng.init(trial * n + k);
-        };
-        var want: [2][n]u32 = @splat(@splat(0));
-        var at: usize = 0;
-        for (&gens[0], chunks, 0..) |*g, ch, k| {
-            const own = mlx.mlx_array_new_data(&rows[at], &.{ @intCast(ch.len), V }, 2, .float32);
-            defer _ = mlx.mlx_array_free(own);
-            try groupAcceptAndCap(&.{g}, own, &.{ch}, best[at..], &.{.stage}, &.{4}, V, s, want[0][k..][0..1], want[1][k..][0..1]);
-            at += ch.len;
-        }
-        const all = mlx.mlx_array_new_data(&rows, &.{ rows.len, V }, 2, .float32);
-        defer _ = mlx.mlx_array_free(all);
-        var got: [2][n]u32 = @splat(@splat(0));
-        var ptrs: [n]*Generator = undefined;
-        for (&ptrs, &gens[1]) |*x, *g| x.* = g;
-        const before = dspark.verdict_evals;
-        try groupAcceptAndCap(&ptrs, all, &chunks, &best, &kinds, &caps, V, s, &got[0], &got[1]);
-        try testing.expectEqual(1, dspark.verdict_evals - before);
-        try testing.expectEqualDeep(want, got);
-        for (&gens[0], &gens[1]) |*a, *b| try testing.expectEqual(a.sampling.draw, b.sampling.draw);
-    }
 }
 
 test "dspark_group: two-slot greedySlotVerdict caps slot with [EOS, next] before EOS while keeping other slot" {
