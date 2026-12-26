@@ -497,9 +497,22 @@ fn rStep(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c
     return dStep(m, f, out);
 }
 
+/// The law of the drafts, all of it on the ones made. A round with a law takes one sampler on every backend, alone and in
+/// a group; without it a lone round on Metal draws through `gumbel_reject`, whose draws are others for the same seed.
+fn pointLaw(f: *const abi.Forward, out: *abi.ForwardOut) void {
+    const k = out.round.n -| 1;
+    if (k == 0 or f.draft_temperature == 0) return;
+    const shape = mlx.getShape(.{ .ctx = out.logits.ctx });
+    const vocab: usize = @intCast(shape[shape.len - 1]);
+    var law: [3 * 256]f32 = @splat(0);
+    for (out.round.tokens[1..][0..k], 0..) |id, i| law[i * vocab + id] = 1;
+    out.draft_probs = .{ .ctx = mlx.mlx_array_new_data(&law, &.{ @intCast(k), @intCast(vocab) }, 2, .float32).ctx };
+}
+
 fn rVerify(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const rank = ranks.note(m, .verify, f[0..1], 0) catch return calls_differ;
     const v = sVerify(m, f, out);
+    if (v.isOk()) pointLaw(f, out);
     ranks.keep(rank, out[0..1]);
     return v;
 }
@@ -522,6 +535,7 @@ fn rStepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, 
 fn rVerifyGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
     const rank = ranks.note(m, .verify_group, fs[0..n], n) catch return calls_differ;
     const v = gVerifyGroup(m, fs, outs, n);
+    if (v.isOk()) for (fs[0..n], outs[0..n]) |*f, *o| pointLaw(f, o);
     ranks.keep(rank, outs[0..n]);
     return v;
 }
