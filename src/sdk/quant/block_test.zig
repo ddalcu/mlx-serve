@@ -28,6 +28,7 @@ test "quant block: each fixture config's quantization block is claimed by one bu
     const a = arena.allocator();
     // Unclaimed foreign quant blocks (bitsandbytes, compressed-tensors, `modelopt_fp4`, `exl3`) have no built-in claimant.
     const served = [_]struct { file: []const u8, key: []const u8, format: []const u8 }{
+        .{ .file = "dory2.json", .key = "quantization", .format = "affine" },
         .{ .file = "nemotron_h_super_omni.json", .key = "quantization", .format = "affine" },
         .{ .file = "nemotron_h_super_omni.json", .key = "quantization_config", .format = "affine" },
         .{ .file = "glm5_next-mlx-community-4bit.json", .key = "quantization", .format = "affine" },

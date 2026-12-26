@@ -650,6 +650,15 @@ final class HFModelQuantGateTests: XCTestCase {
         XCTAssertTrue(supportedModelTypes.contains("laguna"))
     }
 
+    func testDory2SearchAndDownloadedModel() {
+        let model = mlx(id: "netprojects/Nemotron-Labs-Dory2.0-4B-MLX-8bit",
+                        tags: ["mlx", "safetensors", "dory2", "text-generation"])
+        XCTAssertTrue(model.isSupportedArchitecture)
+        XCTAssertNil(model.incompatibleReason)
+        XCTAssertTrue(supportedModelTypes.contains("dory2"))
+        XCTAssertFalse(mlx(id: "org/other", tags: ["mlx", "dory2_other"]).isSupportedArchitecture)
+    }
+
     func testMiniCPMV47IsSupportedArchitecture() {
         // MiniCPM-V 4.7 (model_type minicpmv4_7): a Qwen3.5 trunk behind a SigLIP2 tower.
         let m = mlx(id: "mlx-community/MiniCPM-V-4.7-35B-A3B-4bit",

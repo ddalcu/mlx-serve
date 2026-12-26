@@ -46,6 +46,7 @@ let supportedModelTypes: Set<String> = [
     "llama", "mistral", "mistral_large5", "nemochonk", // Mistral 5 / NemoChonk (Mistral release / mlx-lm layout)
     "lfm2", "lfm2_vl", "lfm2-vl", "lfm2_moe", // Liquid LFM2.5; the VL tag adds a SigLIP2-NaFlex tower
     "lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni", // Liquid LFM3: text, VL, speech in + out, all of it
+    "dory2",
     "nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni",
     "nemo_speechlm", "nemotron_transcribe", // NVIDIA Nemotron 3.5 Transcribe (speech in, Nemotron-H trunk); mlx-audio names it the second
     "laguna", // poolside Laguna S 2.1 (117.6B-A8.5B MoE coder)
