@@ -5,7 +5,7 @@
 # its own documents. [1] turn 2 is warm (cached_tokens > 1000); [2] six docs keyed "batch", turn 3 still warm; [3] every
 # sweep eviction names the batch key; [4] six unkeyed, system-less docs, turn 4 still warm; [5] that control sweep
 # evicts key-0 entries; [6] on a 2-entry cache that serves one request at a time, conversation A's next turn waits while
-# C answers: C's save evicts B, not A (the log tells whether A came before that save; if not, again with a longer C).
+# C answers: C's save evicts B, not A (the log tells whether A came long before that save; if not, again with a longer C).
 # Only the NEWEST conversation entry is the bar (a turn may evict its own stale entry; a tie between groups falls back to
 # plain LRU).
 #
@@ -148,8 +148,11 @@ for n in 400, 3200, 25600:
         for _ in range(8): answer.readline()  # C is answering
         waiting.start(); answer.read()
     waiting.join()
-    text = log()[mark:]; ids = re.findall(r' #(\d+)   prompt=', text)
-    if len(ids) == 5 and answers and -1 < text.find(f' #{ids[4]}   prompt=') < text.find(f' #{ids[3]}   [hot-cache] resident='):
+    at = {}  # what the log says of each request, in seconds of the day
+    for h, m, sec, who, what in re.findall(r'(\d\d):(\d\d):([\d.]+) INFO +#(\d+) +(prompt|\[hot-cache\] resident)=', log()[mark:]):
+        at.setdefault(what, {})[int(who)] = int(h) * 3600 + int(m) * 60 + float(sec)
+    last = max(at['prompt']); began, came, saved = at['prompt'][last - 1], at['prompt'][last], at['[hot-cache] resident'].get(last - 1, 0)
+    if answers and came - began < saved - came:  # logged is not yet in line, so not just before the save
         cached = answers['a']['prompt_tokens_details']['cached_tokens']; break
 print(cached)
 PY
