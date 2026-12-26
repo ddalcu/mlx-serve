@@ -18,6 +18,8 @@
 
 - **`--ctx-size` above 262144 now applies to a DeepSeek-V4.1 pack running with `stream_experts`**, and a streamed model advertises the context it actually serves instead of the one it was asked for (#2037).
 
+- **Loading a model while a request to another one ends is safe again**: the other model could be unloaded to make room before its ended request was cleaned up, and the cleanup then read freed memory.
+
 - **A full prefix cache keeps answers again** for models that own their cache (DeepSeek-V4.1, outside plugins): a finished answer and a prompt now make room by age.
 
 - **A model can run an ablation from its settings**: `model-settings.json` takes `"ablation": {"profile", "strength", "prefix_cache"}` for requests that name none, and a strength now goes up to 30.
