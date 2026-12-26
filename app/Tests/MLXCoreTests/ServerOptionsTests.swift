@@ -942,6 +942,24 @@ extension ServerOptionsTests {
         XCTAssertEqual(back.wakePhrase, "hey jarvis")
     }
 
+    func testVoiceSilenceTimeoutSurvivesSettingsRoundTrip() throws {
+        let legacy = try JSONDecoder().decode(ServerOptions.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacy.voiceSilenceTimeout, 1.1)
+        var options = legacy
+        options.voiceSilenceTimeout = 2.5
+        let saved = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(options))
+        XCTAssertEqual(saved.voiceSilenceTimeout, 2.5)
+        XCTAssertEqual(saved.transcriptAutoStopMinutes, 10)
+        XCTAssertTrue(legacy.serverLaunchEquals(saved))
+    }
+
+    func testVoiceSilenceTimeoutStaysWithinSliderRange() throws {
+        for (input, expected) in [(0, 0.5), (60, 5.0)] {
+            let data = Data(#"{"voiceSilenceTimeout":\#(input)}"#.utf8)
+            XCTAssertEqual(try JSONDecoder().decode(ServerOptions.self, from: data).voiceSilenceTimeout, expected)
+        }
+    }
+
     func testThinkingSoundDefaultsDecodesTolerantlyAndNeedsNoRestart() throws {
         let defaults = ServerOptions()
         XCTAssertTrue(defaults.thinkingSound)
