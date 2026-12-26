@@ -1984,6 +1984,7 @@
 "optional, the model follows them" = "可选；提供后模型会遵循";
 "or drag one here" = "或把文件拖到这里";
 "or env var, e.g. OPENAI_API_KEY" = "或环境变量，例如 OPENAI_API_KEY";
+"or env var, e.g. ANTHROPIC_API_KEY" = "或环境变量，例如 ANTHROPIC_API_KEY";
 "pastoral" = "田园";
 "percolating" = "咕嘟咕嘟";
 "pixel-wrangling" = "摆弄像素";
@@ -2170,7 +2171,9 @@
 "How the Voice, Music and Sound tabs show the player and your history." = "语音、音乐和声音标签页中播放器与历史记录的显示方式。";
 "How much memory models and caches may use; restart the server to apply changes." = "设置模型和缓存可用的内存，重启服务器后生效。";
 "Share models with other Macs on your network and use theirs; restart the server to apply changes." = "与网络上的其他 Mac 共享模型并使用它们的模型，重启服务器后生效。";
-"Add other OpenAI-compatible services, and their models appear in the model picker." = "添加其他兼容 OpenAI 的服务，其模型会出现在模型选择器中。";
+"Enable automatic prompt caching" = "启用自动提示词缓存";
+"Unknown provider protocol" = "未知的服务商协议";
+"Add OpenAI-compatible or Anthropic services to the model picker." = "添加兼容 OpenAI 或 Anthropic 的服务，其模型会出现在模型选择器中。";
 "Defaults for every request, such as temperature, used from the next message on." = "所有请求的默认设置（如 temperature），从下一条消息起生效。";
 "How the app looks and how you open the Quick Launcher." = "应用的外观以及打开快速启动器的方式。";
 "Chat with your local model from your phone through a Telegram bot." = "通过 Telegram 机器人在手机上与本地模型聊天。";

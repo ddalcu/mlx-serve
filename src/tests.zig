@@ -419,6 +419,7 @@ test {
     _ = @import("host/launch/launch.zig");
     _ = @import("host/lan/lan.zig");
     _ = @import("host/api/providers.zig");
+    _ = @import("host/api/provider_anthropic.zig");
     _ = @import("host/launch/budget.zig");
     _ = @import("host/registry/modality.zig");
     _ = @import("host/api/model_row_facts.zig");

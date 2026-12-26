@@ -144,7 +144,7 @@ struct SettingsView: View {
         }
         SettingsSection(
             category: .providers,
-            subtitle: "Add other OpenAI-compatible services, and their models appear in the model picker."
+            subtitle: "Add OpenAI-compatible or Anthropic services to the model picker."
         ) {
             ProvidersSectionContent()
         }
@@ -1867,7 +1867,7 @@ private struct ProvidersSectionContent: View {
     var body: some View {
         // One searchable row: a section whose content publishes no row count
         // never collapses under the filter.
-        SearchableRow(searchText: ["Providers", "OpenAI-compatible chat endpoints", "cloud API", "providers.json", "API key"]
+        SearchableRow(searchText: ["Providers", "OpenAI-compatible chat endpoints", "Anthropic", "Claude", "cloud API", "providers.json", "API key"]
                       + formState.providerEntries.map(\.name)) {
             providersBody
         }
@@ -1969,7 +1969,7 @@ private struct ProviderRow: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 120)
                     .onSubmit(onCommit)
-                TextField("url", text: $entry.url, prompt: Text("https://api.openai.com/v1"))
+                TextField("url", text: $entry.url, prompt: Text(verbatim: entry.apiProtocol == "anthropic" ? "https://api.anthropic.com/v1" : "https://api.openai.com/v1"))
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(onCommit)
                 Toggle("", isOn: $entry.enabled)
@@ -1981,12 +1981,26 @@ private struct ProviderRow: View {
                     .help("Remove this provider")
             }
             HStack(spacing: 8) {
+                Picker("API", selection: $entry.apiProtocol) {
+                    if !entry.hasKnownProtocol {
+                        Text(L10n.text("Unknown provider protocol")).tag(entry.apiProtocol)
+                    }
+                    Text(verbatim: "OpenAI").tag("openai")
+                    Text(verbatim: "Anthropic").tag("anthropic")
+                }
+                .labelsHidden()
+                .frame(width: 120)
+                .onChange(of: entry.apiProtocol) { _, _ in onCommit() }
                 SecureField("api key", text: $entry.apiKey, prompt: Text(L10n.text("API key")))
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(onCommit)
-                TextField("env", text: $entry.apiKeyEnv, prompt: Text(L10n.text("or env var, e.g. OPENAI_API_KEY")))
+                TextField("env", text: $entry.apiKeyEnv, prompt: Text(L10n.text(entry.apiProtocol == "anthropic" ? "or env var, e.g. ANTHROPIC_API_KEY" : "or env var, e.g. OPENAI_API_KEY")))
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(onCommit)
+            }
+            if entry.apiProtocol == "anthropic" {
+                Toggle(L10n.text("Enable automatic prompt caching"), isOn: $entry.promptCaching)
+                    .onChange(of: entry.promptCaching) { _, _ in onCommit() }
             }
             HStack(spacing: 8) {
                 TextField("models", text: modelsText, prompt: Text(L10n.text("Models, comma-separated — only these are exposed; empty = all the provider lists")))
@@ -2024,6 +2038,13 @@ private struct ProviderRow: View {
             .frame(width: 8, height: 8)
             .help(status.map(\.line) ?? "Not reported by the server yet")
     }
+}
+
+// A redirect could forward the custom x-api-key header to another host.
+final class ProviderNoRedirect: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? { nil }
 }
 
 /// Fetches `<url>/models` with the row's key and lets the user tick the ids
@@ -2093,10 +2114,14 @@ private struct ProviderModelPickerSheet: View {
         }
         var lastError = "No model list at \(entry.url)"
         for url in ProviderEntry.modelsURLs(for: entry.url) {
-            var req = URLRequest(url: url, timeoutInterval: 15)
-            if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+            guard let req = entry.modelsRequest(url: url, key: key) else {
+                error = L10n.text("Unknown provider protocol")
+                loading = false
+                return
+            }
             do {
-                let (data, resp) = try await URLSession.shared.data(for: req)
+                let delegate = entry.apiProtocol == "anthropic" ? ProviderNoRedirect() : nil
+                let (data, resp) = try await URLSession.shared.data(for: req, delegate: delegate)
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if code == 200, let list = ProviderEntry.modelIds(fromModelsBody: data) {
                     ids = list.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }

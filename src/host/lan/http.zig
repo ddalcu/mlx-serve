@@ -160,9 +160,18 @@ pub fn handleProviderProxy(allocator: std.mem.Allocator, stream: *Conn, prov: *p
     defer up.deinit(allocator);
     const rewritten = try proxiedBody(allocator, body, raw_model, up.bare);
     defer allocator.free(rewritten);
-    log.info("[providers] proxy \"{s}\" -> {s}/chat/completions\n", .{ up.bare, up.url });
-    providers_mod.proxyChat(allocator, stream.io, up, rewritten, stream) catch {
-        try sendErrorResponse(allocator, stream, "502 Bad Gateway", "provider_unreachable", "Provider did not answer", 502);
+    log.info("[providers] proxy \"{s}\" -> {s}{s}\n", .{ up.bare, up.url, up.protocol.path() });
+    providers_mod.proxyChat(allocator, stream.io, up, rewritten, stream) catch |err| switch (err) {
+        error.UnsupportedChoices => try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Anthropic providers only support n=1", 400),
+        error.UnsupportedFormat => try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Anthropic response_format requires text or json_schema with a schema", 400),
+        error.ProviderConnectionRefused => {
+            const message = try std.fmt.allocPrint(allocator, "Could not connect to {s}. Check that the provider is listening.", .{providers_mod.endpoint(up.url)});
+            defer allocator.free(message);
+            try sendErrorResponse(allocator, stream, "502 Bad Gateway", "provider_connection_refused", message, 502);
+        },
+        error.InvalidProviderRequest => try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Cannot convert messages or tools to Anthropic format", 400),
+        error.InvalidProviderResponse => try sendErrorResponse(allocator, stream, "502 Bad Gateway", "invalid_provider_response", "Invalid Anthropic Messages response", 502),
+        error.ProviderUnreachable => try sendErrorResponse(allocator, stream, "502 Bad Gateway", "provider_unreachable", "Provider did not answer", 502),
     };
 }
 
