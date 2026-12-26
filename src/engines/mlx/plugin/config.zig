@@ -231,7 +231,7 @@ fn resolveCore(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json
         }
         // The engine reads an embedding pack's pooling from its folder name, which `parse` never sees: an encoder serves
         // under that config's pooling, a decoder only where its plugin serves the embedding batch.
-        if (!b.parsed.caps.embed and !served.servesDecoderEmbedding(model_type) and model.poolingFromDirName(std.fs.path.basename(model_dir), model_type) != null) {
+        if (!b.parsed.caps.embed and !served.servesDecoderEmbedding(model_type) and model.poolingFromDirName(model_dir, model_type) != null) {
             b.destroy(a);
             break :blk "an embedding pack by its folder name";
         }

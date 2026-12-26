@@ -1781,7 +1781,7 @@ test "qwen forwardVideo == per-group forward()+concat (self-consistency)" {
     // each group and concatenating — the exact operation forwardVideo performs
     // internally, so any slicing/indexing bug in the wrapper shows up here.
     const a = std.testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
 
     const mkArr = struct {
         fn f(shape: []const c_int, val_base: f32) mlx.mlx_array {

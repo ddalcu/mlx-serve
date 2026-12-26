@@ -1067,7 +1067,7 @@ fn loadAudioComp(alloc: std.mem.Allocator) !?ltx.Component {
 
 test "audio VAE + vocoder end-to-end: shape, finiteness, bounded, exact length" {
     const alloc = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     var comp = (try loadAudioComp(alloc)) orelse return error.SkipZigTest;
     defer comp.deinit();
 
@@ -1155,7 +1155,7 @@ fn bf16From(data: []const f32, shape: []const c_int, s: S) !mlx.mlx_array {
 
 test "audio VAE decode matches the reference mel (cos)" {
     const alloc = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     const lat_p = std.mem.span(std.c.getenv("LTX_AUDIO_LATENT") orelse return error.SkipZigTest);
     const mel_p = std.mem.span(std.c.getenv("LTX_AUDIO_MEL") orelse return error.SkipZigTest);
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1181,7 +1181,7 @@ test "audio VAE decode matches the reference mel (cos)" {
 
 test "vocoder matches the reference waveform (cos)" {
     const alloc = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     const mel_p = std.mem.span(std.c.getenv("LTX_AUDIO_MEL") orelse return error.SkipZigTest);
     const wave_p = std.mem.span(std.c.getenv("LTX_AUDIO_WAVE") orelse return error.SkipZigTest);
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1267,7 +1267,7 @@ test "melSpectrogramStereo rejects too-short audio (reflect pad bound)" {
 
 test "audio VAE encoder: 0.5s → [1, 13, 128] normalized tokens (weights-gated)" {
     const alloc = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     var comp = (try loadAudioComp(alloc)) orelse return error.SkipZigTest;
     defer comp.deinit();
 
@@ -1305,7 +1305,7 @@ test "audio VAE encoder: 0.5s → [1, 13, 128] normalized tokens (weights-gated)
 
 test "audio VAE encoder matches the reference latent (cos)" {
     const alloc = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     const wave_p = std.mem.span(std.c.getenv("LTX_AUDIO_ENC_WAVE") orelse return error.SkipZigTest);
     const lat_p = std.mem.span(std.c.getenv("LTX_AUDIO_ENC_LATENT") orelse return error.SkipZigTest);
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1331,7 +1331,7 @@ test "audioVaeEncode surfaces MissingAudioWeight on a wrong-keyed checkpoint" {
     const allocator = std.testing.allocator;
     var comp = ltx.Component{ .map = std.StringHashMap(mlx.mlx_array).init(allocator), .allocator = allocator };
     defer comp.deinit();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const vals: [2 * 64]f32 = @splat(0.0);
     const mel = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 2, 1, 64 }, 4, .float32);
@@ -1345,7 +1345,7 @@ test "audioVaeDecode surfaces MissingAudioWeight instead of panicking on a wrong
     const allocator = std.testing.allocator;
     var comp = ltx.Component{ .map = std.StringHashMap(mlx.mlx_array).init(allocator), .allocator = allocator };
     defer comp.deinit();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const vals: [128]f32 = @splat(0.0);
     const latent = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 128 }, 3, .float32);

@@ -5105,7 +5105,7 @@ test "spk cache: warm path embeds once, reports hit on the second warm" {
 // already pure mlx ops keyed by a host counter — and pinned here.
 
 test "gpu predict: lazy sampling matches eager readback (greedy + stochastic)" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const vals = [_]f32{ 0.1, 2.5, -1.0, 0.7, 2.4, -3.0, 0.2, 1.9 };
     const shape = [_]c_int{ 1, 1, 8 };
@@ -5257,7 +5257,7 @@ test "gpu predict: pipelined grouped speech equals independent voices" {
 // ── Compiled predictor-chain tests ──
 
 test "compiled chain: explicit-key sampling matches counter-key sampling" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const vals = [_]f32{ 0.1, 2.5, -1.0, 0.7, 2.4, -3.0, 0.2, 1.9 };
     const shape = [_]c_int{ 1, 1, 8 };

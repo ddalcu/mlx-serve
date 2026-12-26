@@ -35,6 +35,7 @@ const ssmCommitTreePath = @import("../../../engines/mlx/ssm/entry.zig").ssmCommi
 const Transformer = @import("../../../engines/mlx/transformer.zig").Transformer;
 
 test "gdn packed prework: bit-identical to the composed chain at decode and prefill widths incl. gate/beta + folded layout" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     decode_fused.gdn_prefill_fused_override = true;
     defer decode_fused.gdn_prefill_fused_override = null;
@@ -386,6 +387,7 @@ test "gdn packed prework: bit-identical to the composed chain at decode and pref
 }
 
 test "gdn packed prework: fused at production Hk/Hv serves B=6,8,16 S=1 per row" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     decode_fused.gdn_prework_override = true;
     defer decode_fused.gdn_prework_override = null;
@@ -1883,6 +1885,7 @@ test "gdn_decode.recurSeqFold: batched B=4 T=3 matches B=1 per-slot bit-identica
 }
 
 test "gdn norm-gate fused: bit-identical to rms_norm + silu(z) * y at decode, prefill and prompt widths, z at a folded offset" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     decode_fused.gdn_prefill_fused_override = true;
     defer decode_fused.gdn_prefill_fused_override = null;

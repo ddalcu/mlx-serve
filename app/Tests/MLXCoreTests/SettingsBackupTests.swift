@@ -17,6 +17,7 @@ final class SettingsBackupTests: XCTestCase {
         source.maxConcurrent = 7
         source.apiKey = "private-key"
         source.telegram.botToken = "private-token"
+        source.voiceSilenceTimeout = 2.5
         source.voiceClonePath = "/Users/private-user/clip"
         source.decodeAttnQuantChoice = nil
         prefs.set(true, forKey: InterfacePrefKey.compactMode)
@@ -32,6 +33,7 @@ final class SettingsBackupTests: XCTestCase {
         var current = ServerOptions()
         current.decodeAttnQuantChoice = true
         let restored = try SettingsBackup.read(data).apply(to: current, defaults: prefs, path: file.path)
+        XCTAssertEqual(restored.voiceSilenceTimeout, 2.5)
         XCTAssertEqual(restored.maxConcurrent, 7)
         XCTAssertNil(restored.decodeAttnQuantChoice)
         XCTAssertTrue(prefs.bool(forKey: InterfacePrefKey.compactMode))
@@ -98,6 +100,7 @@ final class SettingsBackupTests: XCTestCase {
         local.sandbox.enabled = true
         local.host = "127.0.0.1"
         local.maxConcurrent = 7
+        local.voiceSilenceTimeout = 2.5
         prefs.set(false, forKey: InterfacePrefKey.terminalClipboard)
         let input = try SettingsBackup.read(JSONSerialization.data(withJSONObject: json))
         XCTAssertEqual(try input.apply(to: local, defaults: prefs, path: file.path), local)
