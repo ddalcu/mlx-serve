@@ -2067,6 +2067,79 @@ test "glm5 one-query indexer scores match the NAX scorer over the pooled keys" {
     }
 }
 
+test "glm5 one-query indexer scores match CPU reference across bf16 and f16" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(29);
+    const rand = prng.random();
+    const ix: Indexer = .{ .topk = 512, .kpool = 4, .heads = 32, .head_dim = 128 };
+    const mk = struct {
+        fn of(st: mlx.mlx_stream, al: std.mem.Allocator, r: std.Random, shape: []const c_int, dt: mlx.mlx_dtype) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const v = try al.alloc(f32, n);
+            defer al.free(v);
+            for (v) |*x| x.* = 0.5 * r.floatNorm(f32);
+            const f = mlx.mlx_array_new_data(v.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(f);
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&o, f, dt, st));
+            return o;
+        }
+    };
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        for ([_]c_int{ 7, 32, 100 }) |p| {
+            const t: c_int = p * ix.kpool + 2;
+            const q_pos: c_int = p * ix.kpool - 6;
+            const raw = try mk.of(s, alloc, rand, &.{ 1, t, 2 * ix.head_dim }, dt);
+            defer _ = mlx.mlx_array_free(raw);
+            const q = try mk.of(s, alloc, rand, &.{ 1, 1, 32, ix.head_dim }, dt);
+            defer _ = mlx.mlx_array_free(q);
+            var av: [4 * 128]f32 = undefined;
+            for (&av) |*x| x.* = rand.floatNorm(f32);
+            const ape = mlx.mlx_array_new_data(&av, &[_]c_int{ 4, 128 }, 2, .float32);
+            defer _ = mlx.mlx_array_free(ape);
+            var wv: [32]f32 = undefined;
+            for (&wv) |*x| x.* = 0.05 * rand.floatNorm(f32);
+            const ws = mlx.mlx_array_new_data(&wv, &[_]c_int{ 1, 1, 32 }, 3, .float32);
+            defer _ = mlx.mlx_array_free(ws);
+            const cache = try withPooledKeys(s, raw, raw, ape, 0, ix);
+            defer _ = mlx.mlx_array_free(cache);
+            const got = try decodeScores(s, q, ws, cache, ix, q_pos, p);
+            defer _ = mlx.mlx_array_free(got);
+            const pk = try storedPoolKeys(s, cache, p, ix);
+            defer _ = mlx.mlx_array_free(pk);
+            const a = try readF32(got, s, alloc);
+            defer alloc.free(a);
+            const qf = try readF32(q, s, alloc);
+            defer alloc.free(qf);
+            const pkf = try readF32(pk, s, alloc);
+            defer alloc.free(pkf);
+            const pu: usize = @intCast(p);
+            const dh: usize = @intCast(ix.head_dim);
+            try testing.expectEqual(pu, a.len);
+            for (0..pu) |pi| {
+                const visible = @as(c_int, @intCast(pi)) * ix.kpool + ix.kpool - 1 <= q_pos;
+                if (!visible) {
+                    try testing.expect(a[pi] <= -1e30);
+                } else {
+                    var sum: f64 = 0.0;
+                    for (0..32) |h| {
+                        var dot: f64 = 0.0;
+                        for (0..dh) |d| dot += @as(f64, qf[h * dh + d]) * @as(f64, pkf[pi * dh + d]);
+                        if (dot > 0.0) sum += @as(f64, wv[h]) * dot;
+                    }
+                    try testing.expectApproxEqAbs(@as(f32, @floatCast(sum)), a[pi], 1e-4 + 1e-4 * @abs(@as(f32, @floatCast(sum))));
+                }
+            }
+        }
+    }
+}
+
 test "glm5 one-query top-k expands the chronological top pools, ties to the lower index" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const had_error = mlx.errorPending();
