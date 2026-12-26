@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A Qwen4 or Qwen3.8-Flash-Next pack whose router scores more experts than the pack holds is refused at load**, with the tensor's name, instead of loading and answering with garbage.
+
 - **A tool call names only a declared tool on Qwen 3.5+, Qwen4 and other `<tool_call>\n<function=` models**: once the model opens a call, its name is held to the request's tools until the name closes, with speculative decoding still on everywhere else (#1708).
 
 - **The app offers the symmetric 8-bit KV cache**, in Settings ▸ KV cache quantization and in a model's own settings (`--kv-quant sym8gs16`): it stays closer to the uncompressed cache than 8-bit does, for about 6% more cache memory (#2082).
@@ -22,6 +24,8 @@
 
 - **Requests that arrive together with the same prompt read it once** for models that own their cache (DeepSeek-V4.1, outside plugins): the prompt is saved when it has been read, not when its answer ends.
 
+- **Outside plugins draft on several Macs** (`--dist tensor`): a plugin that brings its own drafter runs it on every Mac, for one request or several at once, instead of decoding one token a step. A Mac with another version of the plugin is refused at the load.
+
 - **A multi-Mac server whose model failed to load now exits on SIGTERM** instead of hanging until killed.
 
 - **`--ctx-size` above 262144 now applies to a DeepSeek-V4.1 pack running with `stream_experts`**, and a streamed model advertises the context it actually serves instead of the one it was asked for (#2037).
@@ -39,6 +43,8 @@
 - **NemoChonk reads long prompts faster**: on Metal, sparse attention picks its positions with a radix select instead of sorting them all (about 6% more prompt tok/s at 53k tokens on an M4 Max).
 
 - **Song, image and 3D models run on a build without a GPU** (`MLX_BACKEND=cpu`): Qwen-Image, MOSS-Image, Ming-Image, TRELLIS.2 and Pixal3D jobs were refused as too large, and ACE-Step, Music3 and YuE2 did not load.
+
+- **NemoChonk long prefills use less memory**: DSA indexer tiles now release their score graphs in bounded groups instead of retaining every tile until the block eval.
 
 - **`X-Ablation` works on DeepSeek-V4.1 under `--dist tensor`**: every Mac runs the request's ablation.
 

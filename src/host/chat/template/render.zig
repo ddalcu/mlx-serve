@@ -1007,11 +1007,30 @@ fn rangeSlice(b: [3]i128, i: i64, j: i64, k: i64) ?[3]i128 {
 pub fn cpCount(s: []const u8) usize {
     @setRuntimeSafety(true);
     value.spend(s.len / 64 + 1);
-    var n: usize = 0;
-    for (s) |c| {
-        if (c & 0xC0 != 0x80) n += 1;
+    var n = s.len;
+    const word_end = s.len - s.len % 8;
+    var i: usize = 0;
+    while (i < word_end) : (i += 8) {
+        const word = std.mem.readInt(u64, s[i..][0..8], .little);
+        // Each byte with high bits 10 contributes one continuation bit.
+        const continuation = ((word >> 7) & ~(word >> 6)) & 0x0101010101010101;
+        n -= @popCount(continuation);
     }
+    for (s[word_end..]) |c| n -= @intFromBool(c & 0xC0 == 0x80);
     return n;
+}
+
+test "codepoint count handles every byte value, alignment and word tail" {
+    var bytes: [256]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @intCast((i * 149) % 256);
+    for (0..8) |offset| {
+        var expected: usize = 0;
+        for (bytes[offset..], 0..) |c, len| {
+            try std.testing.expectEqual(expected, cpCount(bytes[offset..][0..len]));
+            if (c < 128 or c >= 192) expected += 1;
+        }
+        try std.testing.expectEqual(expected, cpCount(bytes[offset..]));
+    }
 }
 
 /// Code points `from..to` of `s`.

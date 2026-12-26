@@ -374,12 +374,16 @@ pub const PenaltyCounts = struct {
         self.counted = ids.len;
         if (ids.len > 0) self.last_id = ids[ids.len - 1];
         if (fresh.len == 0) return;
-        const idx = try a.alloc(i32, fresh.len);
-        defer a.free(idx);
-        const cv = try a.alloc(f32, fresh.len);
-        defer a.free(cv);
-        const sv = try a.alloc(f32, fresh.len);
-        defer a.free(sv);
+        // A decode step counts an id or a few: the three columns fit on the stack and map no page.
+        var backing: [32 * 3 * @sizeOf(f32)]u8 align(@alignOf(f32)) = undefined;
+        var scratch: std.heap.BufferFirstAllocator = .init(&backing, a);
+        const tmp = scratch.allocator();
+        const idx = try tmp.alloc(i32, fresh.len);
+        defer tmp.free(idx);
+        const cv = try tmp.alloc(f32, fresh.len);
+        defer tmp.free(cv);
+        const sv = try tmp.alloc(f32, fresh.len);
+        defer tmp.free(sv);
         var k: usize = 0;
         for (fresh) |id| if (id < vocab_size) {
             self.counts[id] += 1;

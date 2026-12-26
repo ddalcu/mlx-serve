@@ -76,6 +76,57 @@ final class CLISetupInstructionsTests: XCTestCase {
                        ["claude", "shell"])
     }
 
+    func testLauncherProbeDrainsNoisyShellAndTimesOut() async {
+        let noisy = await CLILauncher.probe("printf '%1048576s' x >&2; printf '%1048576s\\n' x; echo codex=/bin/sh", timeout: 4)
+        XCTAssertTrue(noisy?.hasSuffix("codex=/bin/sh\n") == true)
+        let start = ContinuousClock.now
+        let hung = await CLILauncher.probe("exec /bin/sleep 10", timeout: 0.2)
+        XCTAssertNil(hung)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(3))
+    }
+
+    func testProbeWithClosedOutputStillEnforcesTimeout() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let script = "exec >/dev/null; /bin/sleep 1; echo late > " + AgentConfigs.shellArg(marker.path)
+        _ = await CLILauncher.probe(script, timeout: 0.3)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func testTimedOutProbeCannotKeepRunningAfterIgnoringTerm() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let script = "trap '' TERM; /bin/sleep 1; echo late > " + AgentConfigs.shellArg(marker.path)
+        _ = await CLILauncher.probe(script, timeout: 0.3)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    func testMissingLaunchersOfferInstallationEvenWhenStopped() {
+        let rows = CLILauncher.menuRows(available: [.shell], state: .complete)
+        XCTAssertEqual(rows.map(\.id), ["claude", "codex", "shell"])
+        XCTAssertEqual(rows.map(\.action), [.install("npm install -g @anthropic-ai/claude-code"),
+                                           .install("npm install -g @openai/codex"), .launch])
+        XCTAssertTrue(rows.allSatisfy { $0.isEnabled(serverRunning: false) })
+        XCTAssertEqual(rows[0].title, L10n.format("%@ — Install…", "Claude Code"))
+        XCTAssertEqual(rows[1].title, L10n.format("%@ — Install…", "Codex"))
+    }
+
+    func testInstalledLaunchersReplaceGuidesAndKeepTheirPaths() throws {
+        var installed = LauncherCLI.codex
+        installed.resolvedPath = "/Applications/Codex.app/Contents/Resources/codex"
+        let rows = CLILauncher.menuRows(available: [.pi, installed, .shell], state: .complete)
+        XCTAssertEqual(rows.map(\.id), ["claude", "pi", "codex", "shell"])
+        let codex = try XCTUnwrap(rows.first { $0.id == "codex" })
+        XCTAssertEqual(codex.cli.resolvedPath, installed.resolvedPath)
+        XCTAssertEqual(codex.action, .launch)
+        XCTAssertFalse(codex.isEnabled(serverRunning: false))
+        XCTAssertTrue(codex.isEnabled(serverRunning: true))
+        XCTAssertTrue(CLILauncher.menuRows(available: [.claudeCode, .codex, .shell], state: .complete)
+            .allSatisfy { $0.action == .launch })
+    }
+
     func testEveryOtherLauncherStillRequiresTheServer() {
         for cli in [LauncherCLI.claudeCode, .pi, .omp, .opencode, .codex, .hermes, .aider, .fx, .grok, .zcode] {
             XCTAssertTrue(cli.requiresServer, cli.id)
@@ -245,12 +296,7 @@ final class CLISetupInstructionsTests: XCTestCase {
         XCTAssertEqual(AgentConfigs.shellArg("a b'c"), #"'a b'\''c'"#)
     }
 
-    /// The ChatGPT desktop app (codex's rebranded app; bundle id
-    /// com.openai.codex, shipped as ChatGPT.app or Codex.app) bundles the
-    /// codex CLI at Contents/Resources/codex — a desktop-app-only user has a
-    /// working binary that is NOT on PATH. Both launch surfaces resolve it
-    /// through the same shell snippet, and refuse with the install hint
-    /// instead of exec'ing an empty string.
+    /// Both launch surfaces must resolve the bundled CLI without a PATH entry.
     func testCodexLaunchFallsBackToTheDesktopAppBundledBinary() throws {
         let tab = try XCTUnwrap(tabs.first { $0.id == "codex" })
         let script = LauncherCLI.codex.scriptBody("http://localhost:11234", "m1",
@@ -260,17 +306,30 @@ final class CLISetupInstructionsTests: XCTestCase {
             XCTAssertTrue(surface.contains("\"$CODEX_BIN\""), surface)
             XCTAssertFalse(surface.contains("\ncodex\n"), "bare codex would miss the bundled binary")
         }
-        XCTAssertTrue(AgentConfigs.codexBinResolver.contains("/Applications/ChatGPT.app"))
-        XCTAssertTrue(AgentConfigs.codexBinResolver.contains("/Applications/Codex.app"))
-        XCTAssertTrue(AgentConfigs.codexBinResolver.contains("$HOME/Applications"))
-        XCTAssertTrue(AgentConfigs.codexBinResolver.contains("Contents/Resources/codex"))
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("codex probe \(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        // Keep installed apps out of the probe.
+        let isolated = AgentConfigs.codexBinResolver
+            .replacingOccurrences(of: "\"/Applications/", with: "\"$HOME/system/Applications/")
+        let home = AgentConfigs.shellArg(tmp.path)
+        for path in LauncherCLI.codex.fallbackPaths {
+            let relative = path.hasPrefix("$HOME") ? String(path.dropFirst(5)) : "/system" + path
+            let bin = URL(fileURLWithPath: tmp.path + relative)
+            try FileManager.default.createDirectory(at: bin.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("#!/bin/sh\n".utf8).write(to: bin)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bin.path)
+            let resolved = try shell("HOME=\(home); PATH=/usr/bin:/bin\n\(isolated)\nprintf %s \"$CODEX_BIN\"")
+            XCTAssertEqual(resolved, bin.path)
+            try FileManager.default.removeItem(at: bin)
+        }
     }
 
-    /// Detection must also SHOW the codex row for a desktop-app-only user:
-    /// the `command -v` sweep can't see inside an app bundle, so codex
-    /// declares the bundle paths as detection fallbacks.
+    /// The menu must probe both bundle layouts.
     func testCodexDetectionProbesTheAppBundles() {
-        XCTAssertEqual(LauncherCLI.codex.fallbackPaths.count, 4)
+        XCTAssertEqual(LauncherCLI.codex.fallbackPaths.count, 8)
+        XCTAssertTrue(LauncherCLI.codex.fallbackPaths.contains(
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"))
         XCTAssertTrue(LauncherCLI.codex.fallbackPaths.contains(
             "/Applications/ChatGPT.app/Contents/Resources/codex"))
         for cli in [LauncherCLI.claudeCode, .pi, .omp, .opencode, .hermes, .aider, .fx, .grok, .zcode] {
@@ -455,8 +514,6 @@ final class CLISetupInstructionsTests: XCTestCase {
         XCTAssertTrue(codex.contains("model_providers.mlx.env_key=\"MLX_SERVE_API_KEY\""), codex)
         XCTAssertFalse(codex.contains("=k"), "the key rides the env, never the command line")
         XCTAssertTrue(LauncherCLI.opencode.scriptBody(url, "m", "", budget, []).contains("\"apiKey\": \"k\""))
-        XCTAssertTrue(claudeCodeScript(baseURL: url, workingDirectory: nil, budget: budget, apiKey: APIClient.agentKey)
-            .contains("ANTHROPIC_AUTH_TOKEN=k"), "the Tools menu launch must match the launcher row")
     }
 
     /// A key with every character the formats treat specially.

@@ -305,7 +305,9 @@ pub fn initWithOptions(
     // above must not densify checkpoint spacing (16× more captures at
     // 255K ctx otherwise). nextChunkEnd already shortens a chunk to land
     // on stride boundaries, so a capped chunk stays compatible.
-    const ssm_cp_stride: usize = if (want_ssm_cp)
+    // 0 = no grid: a tensor group keeps the one state before the prompt's end, so a
+    // cut anywhere else costs a pass and files a state no later prompt can restore.
+    const ssm_cp_stride: usize = if (want_ssm_cp and !plugin_driver.keepsOnePromptState(xfm))
         effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), @max(PREFILL_CHUNK, generate_mod.prefillCli().override))
     else
         0;
