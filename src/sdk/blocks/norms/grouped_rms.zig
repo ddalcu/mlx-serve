@@ -39,7 +39,7 @@ pub fn groupedRmsNorm(x: mlx.mlx_array, w: mlx.mlx_array, groups: u32, eps: f32,
 // ── tests ──
 
 test "groupedRmsNorm normalizes each channel group on its own rms" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const xs = [_]f32{ 1, 1, 1, 1, 3, 3, 3, 3 };
     const ws = [_]f32{ 2, 2, 2, 2, 1, 1, 1, 1 };

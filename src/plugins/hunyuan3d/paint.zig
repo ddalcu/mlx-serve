@@ -1494,7 +1494,7 @@ test "hy3d-paint PaintConfig parse reads nested vae/dino/image_proj" {
 }
 
 test "hy3d-paint SwiGLU applies SiLU to the FIRST half (opposite of GeGLU)" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     // h = [x1_0, x1_1, x2_0, x2_1]; out = silu(x1) * x2 (x1 = first half).
     const hv = [_]f32{ 1.0, -2.0, 3.0, 5.0 };
     const hsh = [_]c_int{ 1, 1, 4 };
@@ -1522,7 +1522,7 @@ test "hy3d-paint SwiGLU applies SiLU to the FIRST half (opposite of GeGLU)" {
 }
 
 test "hy3d-paint groupNorm matches hand-computed per-group normalization" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     const a = testing.allocator;
     // NHWC [1,2,2,4], groups=2 (cg=2). Group g normalizes over 4 spatial × 2 ch.
     const N = 2 * 2 * 4;
@@ -1569,7 +1569,7 @@ test "hy3d-paint groupNorm matches hand-computed per-group normalization" {
 }
 
 test "hy3d-paint encoder downsample uses asymmetric (0,1,0,1) pad on odd dims" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     const a = testing.allocator;
     // Odd input side 15: asymmetric down-right pad → 7 (a symmetric pad-1 → 8).
     const Cc = 4;
