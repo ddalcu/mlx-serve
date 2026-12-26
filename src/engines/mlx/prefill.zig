@@ -1242,6 +1242,7 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
     for ([_]usize{ 1, 0 }) |current| for ([_]Case{
         .{ .short = 0, .b = &.{ ids[0], 2000, 4000 } },
         .{ .short = 40, .b = &.{4000} },
+        .{ .short = 70, .b = &.{} }, // a request in line goes on from 3000
         .{ .short = 100, .a = &.{}, .b = &.{} },
         .{ .short = 110, .fits = false, .b = &.{ ids[0], 2000, 4000 } },
         // Its old prompts are not to be had any more, but the model is idle.
@@ -1260,6 +1261,9 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
             chat.tokenizer = null;
         }
         t.model[1].refcount.store(@intFromBool(c.b != null), .release); // busy: only its old prompts can go
+        try t.sch.pending.append(testing.allocator, try t.request(0, &TwoModels.prompt(600, 3000)));
+        defer t.sch.pending.deinit(testing.allocator);
+        defer t.sch.pending.items[0].deinit();
         try t.save(1, ids[0], 32, 40_000); // the other model's prompt with these ids serves this one nothing
         try t.save(1, 2000, 32, 30_000);
         try t.save(0, 3000, 8, 20_000);

@@ -5370,8 +5370,7 @@ pub const HotPrefixCache = struct {
         };
     }
 
-    /// Marks what a waiting request would restore, when it shares what the connection threads' guard goes by
-    /// (`prefixFingerprint`).
+    /// Marks what a waiting request would restore, when it shares what the guard goes by (`prefixFingerprint`).
     pub fn markWaiting(self: *HotPrefixCache, l: Lookup) void {
         for (self.waitingMatches(l)) |match| if (match) |m| if (m.shared >= DIGEST_PREFIX_TOKENS) {
             self.entries.items[m.idx].in_use = true;

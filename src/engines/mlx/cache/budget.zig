@@ -303,8 +303,7 @@ fn readyCaches(sch: *Scheduler, own: ?*prefix_cache_mod.HotPrefixCache, out: []M
 
 /// Marks what stays: the entries whose buffers live requests still share, which would give nothing back, the best match
 /// of every request that waits, which may have been admitted on it, and what the SSD tier still owes. `keep`, a prompt
-/// that asks for room, takes what its own model's prompts or later requests wait for, and its own model's owed writes.
-/// The caller clears the marks.
+/// that asks for room, takes its own model's and what later requests wait for. The caller clears the marks.
 fn markInUse(sch: *Scheduler, caches: []const ModelCache, keep: ?*const Slot) void {
     if (caches.len == 0) return;
     const markShared = struct {
@@ -1212,6 +1211,9 @@ test "old prompts of all models make room by age: as few as it takes, none in va
         try t.save(0, 3000, 32, 20_000);
         try t.save(1, 4000, 32, 10_000);
         if (c.shared) try t.share(1);
+        try t.sch.pending.append(testing.allocator, try t.request(1, &.{ 2000, 2001, 1 })); // a template's first tokens hold nothing
+        defer t.sch.pending.deinit(testing.allocator);
+        defer t.sch.pending.items[0].deinit();
         defer t.sch.decoding.deinit(testing.allocator);
         defer for (t.sch.decoding.items) |slot| slot.deinit();
         // Both of model 0's prompts are being answered; the first answer has written, so its rows are its own.
