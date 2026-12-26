@@ -1,13 +1,8 @@
-//! Upstream OpenAI-compatible chat providers (`~/.mlx-serve/providers.json`).
+//! Upstream chat providers (~/.mlx-serve/providers.json).
 //!
-//! A provider is any server speaking `POST /v1/chat/completions` — a cloud
-//! API, another box on the LAN, a local runtime — named by a `@<name>` suffix
-//! exactly like a LAN peer. Its `/v1/models` is probed in the background and
-//! the rows ride our own `/v1/models` while the provider answers. A config
-//! `models` list filters that list to the ids named (and is the whole list
-//! for a provider that exposes none).
-//! Transport is the system `curl` (TLS, HTTP/2, proxies for free — the same
-//! choice `cli.zig` made for Hugging Face).
+//! The @<name> suffix selects an OpenAI or Anthropic upstream.
+//! Configured models filter the list returned by the background probe
+//! or supply the list when a reachable provider does not advertise one.
 const std = @import("std");
 const env = @import("../../env.zig");
 const crt = @import("../../sdk/util/crt.zig");
@@ -19,11 +14,23 @@ const agent_budget = @import("../launch/budget.zig");
 pub const Model = lan.PeerModel;
 pub const freeModels = lan.freePeerModels;
 
+const anthropic = @import("provider_anthropic.zig");
+const Protocol = enum {
+    openai,
+    anthropic,
+
+    pub fn path(self: Protocol) []const u8 {
+        return if (self == .anthropic) "/messages" else "/chat/completions";
+    }
+};
+
 pub const Config = struct {
     name: []u8,
-    /// Base URL with the trailing `/` trimmed; `/models` and `/chat/completions` append.
+    /// API base URL without a trailing slash.
     url: []u8,
     api_key: ?[]u8,
+    protocol: Protocol = .openai,
+    prompt_caching: bool = false,
     /// Declared model ids, used when the probe answers but lists nothing.
     models: [][]u8,
 
@@ -103,6 +110,12 @@ pub fn parseConfigs(alloc: std.mem.Allocator, body: []const u8, lookup: EnvLooku
             log.warn("[providers] skipping duplicate \"{s}\"\n", .{name_v.string});
             continue;
         }
+        const protocol: Protocol = if (o.get("protocol")) |v| blk: {
+            if (v == .string) if (std.meta.stringToEnum(Protocol, v.string)) |known| break :blk known;
+            log.warn("[providers] skipping {s}: unknown protocol\n", .{name_v.string});
+            continue;
+        } else .openai;
+        const caching = o.get("prompt_caching") orelse std.json.Value.null;
         var key: ?[]u8 = null;
         if (o.get("api_key_env")) |ev| if (ev == .string and ev.string.len > 0) {
             if (lookup(ev.string)) |v| key = try alloc.dupe(u8, v);
@@ -123,7 +136,7 @@ pub fn parseConfigs(alloc: std.mem.Allocator, body: []const u8, lookup: EnvLooku
         errdefer alloc.free(name);
         const url_owned = try alloc.dupe(u8, url);
         errdefer alloc.free(url_owned);
-        try out.append(alloc, .{ .name = name, .url = url_owned, .api_key = key, .models = try models.toOwnedSlice(alloc) });
+        try out.append(alloc, .{ .name = name, .url = url_owned, .protocol = protocol, .prompt_caching = caching == .bool and caching.bool, .api_key = key, .models = try models.toOwnedSlice(alloc) });
     }
     return out.toOwnedSlice(alloc);
 }
@@ -322,6 +335,8 @@ fn reasonFor(status: u16) []const u8 {
 pub const Upstream = struct {
     url: []u8,
     api_key: ?[]u8,
+    protocol: Protocol = .openai,
+    prompt_caching: bool = false,
     bare: []u8,
 
     pub fn deinit(u: *Upstream, alloc: std.mem.Allocator) void {
@@ -353,7 +368,19 @@ pub const Down = enum {
     }
 };
 
-const Slot = struct { cfg: Config, rows: []Model = &.{}, up: bool = false, probed: bool = false, down: Down = .none };
+const Slot = struct {
+    cfg: Config,
+    rows: []Model = &.{},
+    up: bool = false,
+    probed: bool = false,
+    down: Down = .none,
+    // An adopted /v1 URL retains the configured base as a prefix.
+    configured_len: ?usize = null,
+
+    fn configuredUrl(s: *const Slot) []const u8 {
+        return s.cfg.url[0 .. s.configured_len orelse s.cfg.url.len];
+    }
+};
 
 pub const Providers = struct {
     alloc: std.mem.Allocator,
@@ -362,6 +389,7 @@ pub const Providers = struct {
     own_port: u16 = 0,
     mu: os_mutex.Mutex = .{},
     slots: []Slot = &.{},
+    revision: u64 = 0,
     thread: ?std.Thread = null,
     stop_flag: std.atomic.Value(bool) = .init(false),
     probe_asap: std.atomic.Value(bool) = .init(false),
@@ -394,9 +422,7 @@ pub const Providers = struct {
         p.alloc.free(slots);
     }
 
-    /// Re-read the config file and schedule an immediate probe. Returns the
-    /// number of enabled providers, or the parse error. Rows of a provider
-    /// that survives the reload under the same name are kept until re-probed.
+    /// Keep discovery results for unchanged endpoints, but always use the new credentials.
     pub fn reload(p: *Providers) !usize {
         const body = std.Io.Dir.cwd().readFileAlloc(p.io, p.path, p.alloc, .limited(1 << 20)) catch |err| switch (err) {
             error.FileNotFound => try p.alloc.alloc(u8, 0),
@@ -421,12 +447,18 @@ pub const Providers = struct {
         const slots = p.alloc.realloc(slots_all, kept) catch slots_all[0..kept];
         p.mu.lock();
         for (slots) |*s| for (p.slots) |*old| if (std.mem.eql(u8, old.cfg.name, s.cfg.name)) {
+            if (s.cfg.protocol != old.cfg.protocol or !std.mem.eql(u8, s.cfg.url, old.configuredUrl())) continue;
+            if (old.configured_len) |len| {
+                std.mem.swap([]u8, &s.cfg.url, &old.cfg.url);
+                s.configured_len = len;
+            }
             s.rows = old.rows;
             s.up = old.up;
             old.rows = &.{};
         };
         const stale = p.slots;
         p.slots = slots;
+        p.revision +%= 1;
         p.mu.unlock();
         p.freeSlots(stale);
         p.probe_asap.store(true, .release);
@@ -464,7 +496,7 @@ pub const Providers = struct {
                 if (key) |k| alloc.free(k);
                 return null;
             };
-            return .{ .url = url, .api_key = key, .bare = bare };
+            return .{ .url = url, .protocol = s.cfg.protocol, .prompt_caching = s.cfg.prompt_caching, .api_key = key, .bare = bare };
         };
         return null;
     }
@@ -549,11 +581,16 @@ pub const Providers = struct {
 
     fn probeOne(p: *Providers, name: []const u8) void {
         var cfg_copy: ?Config = null;
+        var revision: u64 = undefined;
         {
             p.mu.lock();
             defer p.mu.unlock();
             for (p.slots) |s| if (std.mem.eql(u8, s.cfg.name, name)) {
-                cfg_copy = dupeConfig(p.alloc, s.cfg) catch null;
+                revision = p.revision;
+                // Probe the configured root on reload while chat keeps using the adopted /v1 route.
+                var source = s.cfg;
+                if (!s.probed) source.url = source.url[0..s.configuredUrl().len];
+                cfg_copy = dupeConfig(p.alloc, source) catch null;
             };
         }
         var cfg = cfg_copy orelse return;
@@ -564,7 +601,8 @@ pub const Providers = struct {
         defer if (answer) |a| p.alloc.free(a.body);
         var adopted_v1: ?[]u8 = null;
         defer if (adopted_v1) |u| p.alloc.free(u);
-        if (!listsModels(p.alloc, answer, cfg.name)) if (v1Candidate(p.alloc, cfg.url) catch null) |v1| {
+        const configured_lists_models = listsModels(p.alloc, answer, cfg.name);
+        if (!configured_lists_models) if (v1Candidate(p.alloc, cfg.url) catch null) |v1| {
             var alt = cfg;
             alt.url = v1;
             const alt_answer = curlProbe(p.alloc, p.io, alt, null);
@@ -582,6 +620,8 @@ pub const Providers = struct {
 
         p.mu.lock();
         defer p.mu.unlock();
+        // A reload may have changed the protocol or endpoint under the same name.
+        if (p.revision != revision) return freeModels(p.alloc, rows);
         for (p.slots) |*s| if (std.mem.eql(u8, s.cfg.name, name)) {
             const was_up = s.up;
             const had = s.rows.len;
@@ -589,10 +629,15 @@ pub const Providers = struct {
             s.rows = rows;
             s.up = answer != null;
             s.down = if (s.up) .none else down;
-            if (adopted_v1) |u| if (p.alloc.dupe(u8, u)) |owned| {
+            if (adopted_v1) |url| {
+                s.configured_len = cfg.url.len;
                 p.alloc.free(s.cfg.url);
-                s.cfg.url = owned;
-            } else |_| {};
+                s.cfg.url = url;
+                adopted_v1 = null;
+            } else if (s.configured_len == cfg.url.len and configured_lists_models) {
+                std.mem.swap([]u8, &s.cfg.url, &cfg.url);
+                s.configured_len = null;
+            }
             if (!s.probed or was_up != s.up or had != rows.len) {
                 if (s.up)
                     log.info("[providers] {s}: up, {d} models ({s})\n", .{ name, rows.len, if (answer.?.status == 200 and !declaredOnly(cfg, rows)) "listed" else "declared" })
@@ -629,7 +674,7 @@ fn dupeConfig(alloc: std.mem.Allocator, c: Config) !Config {
         models[i] = try alloc.dupe(u8, m);
         filled += 1;
     }
-    return .{ .name = name, .url = url, .api_key = key, .models = models };
+    return .{ .name = name, .url = url, .protocol = c.protocol, .prompt_caching = c.prompt_caching, .api_key = key, .models = models };
 }
 
 fn threadMain(p: *Providers) void {
@@ -653,32 +698,32 @@ fn curlProbe(alloc: std.mem.Allocator, io: std.Io, cfg: Config, down: ?*Down) Pr
     defer alloc.free(url);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(alloc);
-    argv.appendSlice(alloc, &.{ "curl", "-s", "-S", "--max-time", std.fmt.comptimePrint("{d}", .{CURL_MAX_TIME_PROBE_S}), "-w", "\n%{http_code}" }) catch return null;
-    const auth = authHeader(alloc, cfg.api_key) catch return null;
-    defer if (auth) |a| alloc.free(a);
-    if (auth) |a| argv.appendSlice(alloc, &.{ "-H", a }) catch return null;
+    beginCurl(alloc, &argv, cfg.protocol) catch return null;
+    argv.appendSlice(alloc, &.{ "--max-time", std.fmt.comptimePrint("{d}", .{CURL_MAX_TIME_PROBE_S}), "-w", "\n%{http_code}" }) catch return null;
     argv.append(alloc, url) catch return null;
-    const result = std.process.run(alloc, io, .{ .argv = argv.items, .stdout_limit = .limited(8 << 20), .stderr_limit = .limited(64 << 10) }) catch return null;
-    defer alloc.free(result.stderr);
-    errdefer alloc.free(result.stdout);
-    switch (result.term) {
-        .exited => |code| if (code != 0) {
-            if (down) |d| d.* = Down.ofCurlExit(code);
-            log.debug("[providers] probe {s}: curl exit {d}: {s}\n", .{ cfg.name, code, std.mem.trim(u8, result.stderr, " \n") });
-            alloc.free(result.stdout);
-            return null;
-        },
-        else => {
-            alloc.free(result.stdout);
-            return null;
-        },
+    var child = spawnCurl(alloc, io, &argv, cfg.protocol, cfg.api_key, null) catch return null;
+    defer child.kill(io);
+    var buf: [16 * 1024]u8 = undefined;
+    var reader = child.stdout.?.reader(io, &buf);
+    const stdout = reader.interface.allocRemaining(alloc, .limited(8 << 20)) catch return null;
+    const term = child.wait(io) catch {
+        alloc.free(stdout);
+        return null;
+    };
+    if (term != .exited or term.exited != 0) {
+        if (term == .exited) {
+            if (down) |d| d.* = Down.ofCurlExit(term.exited);
+            log.debug("[providers] probe {s}: curl exit {d}\n", .{ cfg.name, term.exited });
+        }
+        alloc.free(stdout);
+        return null;
     }
-    const split = splitStatusTrailer(result.stdout) orelse {
-        alloc.free(result.stdout);
+    const split = splitStatusTrailer(stdout) orelse {
+        alloc.free(stdout);
         return null;
     };
     // Shrink in place: the body is a prefix of stdout.
-    const body = alloc.realloc(result.stdout, split.body_len) catch result.stdout[0..split.body_len];
+    const body = alloc.realloc(stdout, split.body_len) catch stdout[0..split.body_len];
     return .{ .status = split.status, .body = body };
 }
 
@@ -690,47 +735,74 @@ pub fn splitStatusTrailer(stdout: []const u8) ?struct { status: u16, body_len: u
     return .{ .status = status, .body_len = nl };
 }
 
-fn authHeader(alloc: std.mem.Allocator, key: ?[]const u8) !?[]u8 {
-    const k = key orelse return null;
-    return try std.fmt.allocPrint(alloc, "Authorization: Bearer {s}", .{k});
+fn beginCurl(alloc: std.mem.Allocator, argv: *std.ArrayList([]const u8), protocol: Protocol) !void {
+    try argv.append(alloc, "curl");
+    // Ignore curl defaults that could forward x-api-key on redirects.
+    if (protocol == .anthropic) try argv.appendSlice(alloc, &.{ "-q", "-H", "anthropic-version: 2023-06-01" });
+    try argv.appendSlice(alloc, &.{ "-s", "-S" });
+}
+
+// curl reads config lines until @- consumes the rest of stdin as the raw body.
+// Only the key needs escaping. It stays out of argv without copying the body.
+fn spawnCurl(alloc: std.mem.Allocator, io: std.Io, argv: *std.ArrayList([]const u8), protocol: Protocol, key: ?[]const u8, body: ?[]const u8) !std.process.Child {
+    var config = std.Io.Writer.Allocating.init(alloc);
+    defer config.deinit();
+    if (key) |k| {
+        if (std.mem.indexOfAny(u8, k, "\r\n\x00") != null) return error.InvalidKey;
+        try argv.appendSlice(alloc, &.{ "--config", "-" });
+        const w = &config.writer;
+        try w.writeAll(if (protocol == .anthropic) "header = \"x-api-key: " else "header = \"Authorization: Bearer ");
+        try std.json.Stringify.encodeJsonStringChars(k, .{}, w);
+        try w.writeAll("\"\n");
+        if (body != null) try w.writeAll("data-binary = \"@-\"\n");
+    } else if (body != null) {
+        try argv.appendSlice(alloc, &.{ "--data-binary", "@-" });
+    }
+    var child = try std.process.spawn(io, .{ .argv = argv.items, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore });
+    errdefer child.kill(io);
+    const stdin = child.stdin.?;
+    if (key != null) try stdin.writeStreamingAll(io, config.written());
+    if (body) |data| try stdin.writeStreamingAll(io, data);
+    stdin.close(io);
+    child.stdin = null;
+    return child;
+}
+
+pub fn endpoint(url: []const u8) []const u8 {
+    const scheme = std.mem.indexOf(u8, url, "://") orelse return "provider";
+    const rest = url[scheme + 3 ..];
+    const authority = rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
+    return if (std.mem.lastIndexOfScalar(u8, authority, '@')) |i| authority[i + 1 ..] else authority;
 }
 
 const CURL_MAX_TIME_CHAT_S = 900;
 
-/// POST the (model-rewritten) body to `<url>/chat/completions` and pump the
-/// answer back. Status + content-type are relayed, the body streams as it
-/// arrives, the connection closes at upstream EOF. `error.ProviderUnreachable`
-/// is returned BEFORE anything reaches `conn`; a later failure ends the stream.
-pub fn proxyChat(alloc: std.mem.Allocator, io: std.Io, up: Upstream, body: []const u8, conn: anytype) error{ProviderUnreachable}!void {
-    const url = std.fmt.allocPrint(alloc, "{s}/chat/completions", .{up.url}) catch return error.ProviderUnreachable;
+/// Forward a request after removing the provider suffix from the model ID.
+/// Only return errors before sending headers. Later failures close the stream.
+pub fn proxyChat(alloc: std.mem.Allocator, io: std.Io, up: Upstream, body: []const u8, conn: anytype) error{ ProviderUnreachable, ProviderConnectionRefused, UnsupportedChoices, UnsupportedFormat, InvalidProviderRequest, InvalidProviderResponse }!void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const req = if (up.protocol == .anthropic) anthropic.request(a, up.prompt_caching, body) catch |err| switch (err) {
+        error.UnsupportedChoices => return error.UnsupportedChoices,
+        error.UnsupportedFormat => return error.UnsupportedFormat,
+        else => return error.InvalidProviderRequest,
+    } else anthropic.Request{ .body = body, .include_usage = false };
+    const url = std.fmt.allocPrint(alloc, "{s}{s}", .{ up.url, up.protocol.path() }) catch return error.ProviderUnreachable;
     defer alloc.free(url);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(alloc);
+    beginCurl(alloc, &argv, up.protocol) catch return error.ProviderUnreachable;
     argv.appendSlice(alloc, &.{
-        "curl",       "-s",                                                    "-S", "-N", "-i", "-X", "POST",
-        "--max-time", std.fmt.comptimePrint("{d}", .{CURL_MAX_TIME_CHAT_S}),
-        "-H",         "Content-Type: application/json",
-        "-H",         "Accept: */*",
-        "-H",         "Expect:",
-        "--data-binary", "@-",
+        "-N",          "-i",                                                  "--suppress-connect-headers", "-X",                             "POST",
+        "--max-time",  std.fmt.comptimePrint("{d}", .{CURL_MAX_TIME_CHAT_S}), "-H",                         "Content-Type: application/json", "-H",
+        "Accept: */*", "-H",                                                  "Expect:",
     }) catch return error.ProviderUnreachable;
-    const auth = authHeader(alloc, up.api_key) catch return error.ProviderUnreachable;
-    defer if (auth) |a| alloc.free(a);
-    if (auth) |a| argv.appendSlice(alloc, &.{ "-H", a }) catch return error.ProviderUnreachable;
     argv.append(alloc, url) catch return error.ProviderUnreachable;
 
-    var child = std.process.spawn(io, .{ .argv = argv.items, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore }) catch return error.ProviderUnreachable;
-    defer {
-        child.kill(io);
-    }
-    {
-        var in_buf: [4096]u8 = undefined;
-        var stdin_w = child.stdin.?.writer(io, &in_buf);
-        stdin_w.interface.writeAll(body) catch return error.ProviderUnreachable;
-        stdin_w.interface.flush() catch return error.ProviderUnreachable;
-        child.stdin.?.close(io);
-        child.stdin = null;
-    }
+    var child = spawnCurl(alloc, io, &argv, up.protocol, up.api_key, req.body) catch return error.ProviderUnreachable;
+    defer child.kill(io);
+    if (up.protocol == .anthropic) _ = arena.reset(.free_all);
     const out = child.stdout.?;
 
     // Head first: everything up to the blank line, then relay our own head
@@ -743,12 +815,52 @@ pub fn proxyChat(alloc: std.mem.Allocator, io: std.Io, up: Upstream, body: []con
         if (std.mem.indexOf(u8, acc.items, "\r\n\r\n")) |at| break at;
         if (acc.items.len > 64 * 1024) return error.ProviderUnreachable;
         const n = pollRead(out, &buf, conn) catch return error.ProviderUnreachable;
-        if (n == 0) return error.ProviderUnreachable;
+        if (n == 0) {
+            const term = child.wait(io) catch return error.ProviderUnreachable;
+            if (term == .exited and Down.ofCurlExit(term.exited) == .refused) return error.ProviderConnectionRefused;
+            return error.ProviderUnreachable;
+        }
         acc.appendSlice(alloc, buf[0..n]) catch return error.ProviderUnreachable;
     };
     const head = parseUpstreamHead(acc.items[0..head_end]) orelse return error.ProviderUnreachable;
     var head_buf: [512]u8 = undefined;
     const our_head = std.fmt.bufPrint(&head_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n", .{ head.status, head.reason, head.content_type }) catch return error.ProviderUnreachable;
+    if (up.protocol == .anthropic and head.status == 200) {
+        const created = std.Io.Timestamp.now(io, .real).toSeconds();
+        const initial = acc.items[head_end + 4 ..];
+        if (std.mem.startsWith(u8, head.content_type, "text/event-stream")) {
+            conn.writeAll(our_head) catch return;
+            var stream = anthropic.Stream{ .arena = a, .created = created, .include_usage = req.include_usage };
+            defer stream.deinit();
+            var bytes: []const u8 = initial;
+            while (true) {
+                stream.feed(bytes, conn) catch break;
+                if (stream.done) return;
+                const n = pollRead(out, &buf, conn) catch |err| {
+                    if (err == error.ClientGone) return;
+                    break;
+                };
+                if (n == 0) break;
+                bytes = buf[0..n];
+            }
+            // Stop clients from trying to recover a partial tool call.
+            conn.writeAll("data: {\"error\":{\"type\":\"invalid_provider_response\",\"message\":\"Incomplete or malformed Anthropic stream\"}}\n\n") catch return;
+            return;
+        }
+        var data: std.ArrayList(u8) = .empty;
+        defer data.deinit(alloc);
+        data.appendSlice(alloc, initial) catch return error.InvalidProviderResponse;
+        while (true) {
+            const n = pollRead(out, &buf, conn) catch return error.InvalidProviderResponse;
+            if (n == 0) break;
+            if (data.items.len + n > 32 << 20) return error.InvalidProviderResponse;
+            data.appendSlice(alloc, buf[0..n]) catch return error.InvalidProviderResponse;
+        }
+        const result = anthropic.response(a, data.items, created) catch return error.InvalidProviderResponse;
+        conn.writeAll(our_head) catch return;
+        conn.writeAll(result) catch return;
+        return;
+    }
     conn.writeAll(our_head) catch return;
     if (acc.items.len > head_end + 4) conn.writeAll(acc.items[head_end + 4 ..]) catch return;
     while (true) {
@@ -782,8 +894,6 @@ fn pollRead(out: std.Io.File, buf: []u8, conn: anytype) !usize {
         return @intCast(n);
     }
 }
-
-
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
@@ -1084,7 +1194,7 @@ test "providers: proxyChat relays status + content-type, streams the decoded bod
     const th = try std.Thread.spawn(.{}, Upstream1.run, .{ listener, &seen, a });
 
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port});
-    var up = Upstream{ .url = url, .api_key = try a.dupe(u8, "secret-key"), .bare = try a.dupe(u8, "gpt") };
+    var up = Upstream{ .url = url, .api_key = try a.dupe(u8, "secret-\"key\\value"), .bare = try a.dupe(u8, "gpt") };
     defer up.deinit(a);
     var sink = TestSink{ .alloc = a };
     defer sink.buf.deinit(a);
@@ -1092,7 +1202,7 @@ test "providers: proxyChat relays status + content-type, streams the decoded bod
     th.join();
 
     try t.expect(std.mem.indexOf(u8, seen.items, "POST /v1/chat/completions HTTP/1.1") != null);
-    try t.expect(std.mem.indexOf(u8, seen.items, "Authorization: Bearer secret-key") != null);
+    try t.expect(std.mem.indexOf(u8, seen.items, "Authorization: Bearer secret-\"key\\value") != null);
     try t.expect(std.mem.indexOf(u8, seen.items, "{\"model\":\"gpt\",\"stream\":true}") != null);
     try t.expectEqualStrings(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" ++
@@ -1101,7 +1211,7 @@ test "providers: proxyChat relays status + content-type, streams the decoded bod
     );
 }
 
-test "providers: proxyChat on a dead port is ProviderUnreachable with nothing written" {
+test "providers: proxyChat on a dead port is ProviderConnectionRefused with nothing written" {
     const a = t.allocator;
     var threaded: std.Io.Threaded = .init(a, .{});
     defer threaded.deinit();
@@ -1118,6 +1228,18 @@ test "providers: proxyChat on a dead port is ProviderUnreachable with nothing wr
     defer up.deinit(a);
     var sink = TestSink{ .alloc = a };
     defer sink.buf.deinit(a);
-    try t.expectError(error.ProviderUnreachable, proxyChat(a, io, up, "{}", &sink));
+    try t.expectError(error.ProviderConnectionRefused, proxyChat(a, io, up, "{}", &sink));
     try t.expectEqual(@as(usize, 0), sink.buf.items.len);
+}
+
+test "providers: unknown protocols are never routed as OpenAI" {
+    const a = t.allocator;
+    const configs = try parseConfigs(a,
+        \\[{"name":"legacy","url":"https://example.org"},
+        \\ {"name":"unsupported","url":"https://example.org","protocol":"other"},
+        \\ {"name":"invalid","url":"https://example.org","protocol":null}]
+    , fakeEnv);
+    defer freeConfigs(a, configs);
+    try t.expectEqual(@as(usize, 1), configs.len);
+    try t.expectEqual(Protocol.openai, configs[0].protocol);
 }

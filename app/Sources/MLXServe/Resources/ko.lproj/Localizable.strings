@@ -1702,6 +1702,7 @@
 "(missing command or url)" = "(명령 또는 URL 없음)";
 "Kokoro voice" = "Kokoro 음성";
 "or env var, e.g. OPENAI_API_KEY" = "또는 환경 변수, 예: OPENAI_API_KEY";
+"or env var, e.g. ANTHROPIC_API_KEY" = "또는 환경 변수, 예: ANTHROPIC_API_KEY";
 "140 — trap / techno" = "140 — 트랩 / 테크노";
 "Chef" = "셰프";
 "Kokoro 82M (fastest, ~330 MB)" = "Kokoro 82M(가장 빠름, 약 330MB)";
@@ -2148,7 +2149,9 @@
 "How the server starts and where your models live; restart the server to apply changes." = "서버 시작 방식과 모델 위치를 정하며, 서버를 다시 시작하면 적용됩니다.";
 "How much memory models and caches may use; restart the server to apply changes." = "모델과 캐시가 쓸 수 있는 메모리를 정하며, 서버를 다시 시작하면 적용됩니다.";
 "Share models with other Macs on your network and use theirs; restart the server to apply changes." = "네트워크의 다른 Mac과 모델을 공유하고 그쪽 모델을 쓰며, 서버를 다시 시작하면 적용됩니다.";
-"Add other OpenAI-compatible services, and their models appear in the model picker." = "다른 OpenAI 호환 서비스를 추가하면 그 모델이 모델 선택기에 나타납니다.";
+"Enable automatic prompt caching" = "자동 프롬프트 캐싱 사용";
+"Unknown provider protocol" = "알 수 없는 제공업체 프로토콜";
+"Add OpenAI-compatible or Anthropic services to the model picker." = "OpenAI 호환 서비스 또는 Anthropic 서비스를 모델 선택기에 추가합니다.";
 "Defaults for every request, such as temperature, used from the next message on." = "temperature 같은 모든 요청의 기본값으로, 다음 메시지부터 적용됩니다.";
 "How the app looks and how you open the Quick Launcher." = "앱의 모양과 빠른 실행기를 여는 방법을 정합니다.";
 "Chat with your local model from your phone through a Telegram bot." = "Telegram 봇으로 휴대폰에서 로컬 모델과 대화합니다.";

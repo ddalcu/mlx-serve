@@ -1,13 +1,24 @@
 import Foundation
 
-/// One upstream OpenAI-compatible chat provider, as stored in
-/// `~/.mlx-serve/providers.json` — the file the SERVER reads (`src/host/api/providers.zig`),
-/// so the keys are its keys. The app edits the file and asks the server to
-/// reload; the server owns probing and routing.
+/// The server handles discovery and routing for entries in providers.json.
 struct ProviderEntry: Codable, Identifiable, Equatable {
     var id = UUID()
     var name: String = ""
     var url: String = ""
+    // Preserve unknown values until the user explicitly picks a protocol.
+    private var storedProtocol: JSONValue = .string("openai")
+    var apiProtocol: String {
+        get {
+            if case .string(let value) = storedProtocol { return value }
+            return ""
+        }
+        set { storedProtocol = .string(newValue) }
+    }
+    var hasKnownProtocol: Bool { apiProtocol == "openai" || apiProtocol == "anthropic" }
+    var promptCaching: Bool {
+        get { apiProtocol == "anthropic" && extra["prompt_caching"] == .bool(true) }
+        set { extra["prompt_caching"] = newValue ? .bool(true) : nil }
+    }
     var apiKey: String = ""
     /// Env var read by the server; wins over `apiKey` when set and non-empty.
     var apiKeyEnv: String = ""
@@ -20,6 +31,7 @@ struct ProviderEntry: Codable, Identifiable, Equatable {
 
     enum CodingKeys: String, CodingKey, CaseIterable {
         case name, url, enabled, models
+        case apiProtocol = "protocol"
         case apiKey = "api_key"
         case apiKeyEnv = "api_key_env"
     }
@@ -39,6 +51,7 @@ struct ProviderEntry: Codable, Identifiable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        if c.contains(.apiProtocol) { storedProtocol = try c.decode(JSONValue.self, forKey: .apiProtocol) }
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
         apiKeyEnv = try c.decodeIfPresent(String.self, forKey: .apiKeyEnv) ?? ""
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
@@ -51,6 +64,7 @@ struct ProviderEntry: Codable, Identifiable, Equatable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(name, forKey: .name)
         try c.encode(url, forKey: .url)
+        if apiProtocol != "openai" { try c.encode(storedProtocol, forKey: .apiProtocol) }
         if !apiKey.isEmpty { try c.encode(apiKey, forKey: .apiKey) }
         if !apiKeyEnv.isEmpty { try c.encode(apiKeyEnv, forKey: .apiKeyEnv) }
         if !enabled { try c.encode(enabled, forKey: .enabled) }
@@ -64,6 +78,7 @@ struct ProviderEntry: Codable, Identifiable, Equatable {
     /// `serverPort` is the port MLX Core's own server listens on: adding that
     /// server as its own provider makes every proxied request land back on it.
     func problem(serverPort: UInt16? = nil) -> String? {
+        if !hasKnownProtocol { return "Unknown provider protocol" }
         if name.isEmpty { return "Name is required" }
         if name.count > 64 { return "Name is too long" }
         if !name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") }) {
@@ -83,8 +98,19 @@ struct ProviderEntry: Codable, Identifiable, Equatable {
         return host == "localhost" || host == "::1" || host == "0.0.0.0" || host.hasPrefix("127.")
     }
 
-    /// Ids out of an OpenAI `/v1/models` body, in listed order; nil when the
-    /// body is not that shape.
+    func modelsRequest(url: URL, key: String) -> URLRequest? {
+        guard hasKnownProtocol else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        if apiProtocol == "anthropic" {
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            if !key.isEmpty { request.setValue(key, forHTTPHeaderField: "x-api-key") }
+        } else if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    /// Both protocols list model IDs under data[].id.
     static func modelIds(fromModelsBody data: Data) -> [String]? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let list = obj["data"] as? [[String: Any]] else { return nil }
@@ -120,10 +146,23 @@ enum ProvidersFile {
     }
 
     static func decode(_ data: Data) -> [ProviderEntry] {
+        // Isolate malformed entries on read, but validate the whole file before writing.
+        struct Row: Decodable {
+            let entry: ProviderEntry?
+            init(from decoder: Decoder) throws { entry = try? ProviderEntry(from: decoder) }
+        }
+        struct Wrapper: Decodable { let providers: [Row] }
+        let dec = JSONDecoder()
+        let rows = (try? dec.decode([Row].self, from: data))
+            ?? (try? dec.decode(Wrapper.self, from: data))?.providers
+        return rows?.compactMap(\.entry) ?? []
+    }
+
+    private static func checkedDecode(_ data: Data) throws -> [ProviderEntry] {
         let dec = JSONDecoder()
         if let list = try? dec.decode([ProviderEntry].self, from: data) { return list }
         struct Wrapper: Decodable { let providers: [ProviderEntry] }
-        return (try? dec.decode(Wrapper.self, from: data))?.providers ?? []
+        return try dec.decode(Wrapper.self, from: data).providers
     }
 
     static func encode(_ entries: [ProviderEntry]) throws -> Data {
@@ -133,6 +172,11 @@ enum ProvidersFile {
     }
 
     static func save(_ entries: [ProviderEntry], path: String = defaultPath) throws {
+        // A failed load presents an empty list. Autosave must leave the original file intact.
+        if FileManager.default.fileExists(atPath: path) {
+            let data = try Data(contentsOf: URL(fileURLWithPath: path))
+            if !data.isEmpty { _ = try checkedDecode(data) }
+        }
         let dir = (path as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try encode(entries).write(to: URL(fileURLWithPath: path), options: .atomic)
