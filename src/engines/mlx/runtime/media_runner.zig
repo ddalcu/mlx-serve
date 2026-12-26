@@ -729,7 +729,7 @@ test "a media job that raised MLX's peak alone is measured with the weights its 
     var reqs = [_]*GenRequest{&req};
     runGenRequests(&t.sch, &reqs);
     try testing.expectEqual(100 * MIB, media.job_billed);
-    try testing.expectEqual(21, media.job_peak / MIB);
+    try testing.expectEqual(21, cache_budget.TwoModels.inMib(media.job_peak));
     try testing.expectEqual(5 * MIB, media.bytes_live);
 }
 

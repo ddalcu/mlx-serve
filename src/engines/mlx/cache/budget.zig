@@ -772,6 +772,11 @@ pub const TwoModels = struct {
         for (&t.shared, [_]mlx.mlx_array{ kv.keys, kv.values }) |*to, from| try mlx.check(mlx.mlx_array_set(to, from));
     }
 
+    /// Live bytes in whole MiB: MLX may serve an array from a pooled buffer a page larger than it asked for.
+    pub fn inMib(bytes: u64) u64 {
+        return (bytes + MIB / 2) / MIB;
+    }
+
     pub fn prompt(comptime n: usize, first: u32) [n]u32 {
         var ids: [n]u32 = undefined;
         for (&ids, 0..) |*id, i| id.* = first + @as(u32, @intCast(i));
@@ -1226,7 +1231,7 @@ test "old prompts of all models make room by age: as few as it takes, none in va
         try testing.expectEqual(4 * 32 * MIB, hotCacheRoomFor(&t.sch, &t.cfg[0], &.{1}).reclaimable);
 
         const back = yieldCaches(&t.sch, c.missing * MIB, null, c.all_help);
-        try testing.expectEqual((4 - c.a.len - c.b.len - @intFromBool(c.shared)) * 32 * MIB, back);
+        try testing.expectEqual((4 - c.a.len - c.b.len - @intFromBool(c.shared)) * 32, TwoModels.inMib(back));
         try t.expectHeld(0, c.a);
         try t.expectHeld(1, c.b);
     }
@@ -1252,7 +1257,7 @@ test "what a waiting request would restore stays, but for a prompt of its own mo
         const asks = if (c.asks) |m| try t.request(m, &.{1}) else null;
         defer if (asks) |s| s.deinit();
         if (c.first) std.mem.swap(std.Io.Timestamp, &asks.?.request_start_ts, &waits.request_start_ts);
-        try testing.expectEqual(32 * MIB, yieldCaches(&t.sch, 20 * MIB, asks, false));
+        try testing.expectEqual(32, TwoModels.inMib(yieldCaches(&t.sch, 20 * MIB, asks, false)));
         try t.expectHeld(0, &.{c.left});
     }
 }
