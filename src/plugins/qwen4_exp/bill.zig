@@ -46,6 +46,12 @@ fn oqhMatrixBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
     return 3 * experts * config.moe_intermediate_size * config.hidden_size * 2;
 }
 
+/// Layers between a prefill's evals: every one where oQh experts are written out, or the next layers' matrices are
+/// allocated before the first ones are free.
+pub fn evalCadence(config: *const model_mod.ModelConfig, fwd: u64, other: u32) u32 {
+    return if (oqhMatrixBytes(config, fwd) > 0) 1 else other;
+}
+
 /// The QSA and oQh transients a prefill chunk of `fwd` rows adds beside the dense terms, at `kv` keys.
 pub fn chunkBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64 {
     return qsaMaskBytes(config, fwd, kv) + oqhMatrixBytes(config, fwd);
@@ -117,7 +123,8 @@ test "qwen4_exp bill: a wide pass bills one layer of oQh experts written out, at
     try t.expect(qconfig.parse(&mem.packDir(), .of(marked), .{}, null, true, &p).isOk());
     defer qconfig.freeParsed(&p);
     // Flash-Next: 512 experts of 2560 x 640, 10 a token.
-    for ([_]u32{ 409, 410 }, [_]u64{ 0, 5_033_164_800 }) |chunk, written| {
+    for ([_]u32{ 819, 820 }, [_]u64{ 0, 5_033_164_800 }, [_]u32{ 4, 1 }) |chunk, written, cadence| {
+        try t.expectEqual(cadence, evalCadence(&c, chunk, 4));
         try t.expectEqual(written, prefillTransientReserve(&c, 16, chunk) - prefillTransientReserve(&plain, 16, chunk));
         try t.expectEqual(written, needed(&c, 8192, 1, 16, chunk, .{}) - needed(&plain, 8192, 1, 16, chunk, .{}));
         try t.expectEqual(written, prefillBytes(&p, 8192, chunk, 16, 0) - qsaMaskBytes(&c, chunk, 8192));

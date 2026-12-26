@@ -23,6 +23,7 @@ const evalCadencePoint = @import("../../engines/mlx/eval_cadence.zig").evalCaden
 const submitLadder = @import("../../engines/mlx/eval_cadence.zig").submitLadder;
 const prefillEvalCadenceApplies = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceApplies;
 const prefillEvalCadenceFor = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceFor;
+const evalCadence = @import("bill.zig").evalCadence;
 const MoeLayerWeights = @import("../../engines/mlx/layer_weights.zig").MoeLayerWeights;
 const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
@@ -403,7 +404,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         h = h32;
     }
     // Size the score transient against the widest single row (each row attends its own KV).
-    const eval_cadence = prefillEvalCadenceFor(PREFILL_EVAL_CADENCE_DEFAULT, cfg, @intCast(max_seq), kv_end, ctxs[0].cache.config.scheme != .off);
+    const eval_cadence = evalCadence(cfg, @intCast(total), prefillEvalCadenceFor(PREFILL_EVAL_CADENCE_DEFAULT, cfg, @intCast(max_seq), kv_end, ctxs[0].cache.config.scheme != .off));
     const batch_proj = self.outside == null and n >= 2;
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
@@ -678,13 +679,13 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         .linear => |la| la.qkv_w,
     });
 
-    const eval_cadence = prefillEvalCadenceFor(
+    const eval_cadence = evalCadence(cfg, @intCast(seq_len), prefillEvalCadenceFor(
         PREFILL_EVAL_CADENCE_DEFAULT,
         cfg,
         @intCast(seq_len),
         @as(u64, @intCast(offset)) + @as(u64, @intCast(seq_len)),
         ctx.cache.config.scheme != .off,
-    );
+    ));
 
     var prof = try Qwen4FwdProf.init(seq_len, h);
     var pending: ?HcPending = null;

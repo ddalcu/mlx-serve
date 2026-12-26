@@ -194,6 +194,7 @@ test "quant oqh pack: a tensor that is not its matrix's or the config's shape is
         .{ .name = "m.gate_proj", .shapes = .{ &.{ 3, 256, 32 }, &.{ 1, 256 }, &.{ 1, 16 }, &.{ 1, 2, 4 } }, .want = "tq_rscale" },
         .{ .name = "m.gate_proj", .shapes = .{ &.{ 3, 256, 32 }, &.{ 3, 256 }, &.{ 3, 1, 16 }, &.{ 3, 2, 4 } }, .want = "tq_isign" },
         .{ .name = "m.down_proj", .shapes = .{ &.{ 3, 512, 16 }, &.{ 3, 512 }, &.{ 3, 1, 8 }, &.{ 3, 4, 4 } }, .want = "tq_isign" },
+        .{ .name = "m.down_proj", .shapes = .{ &.{ 3, 512, 16 }, &.{ 3, 512 }, &.{ 3, 2, 2 }, &.{ 3, 4, 4 } }, .want = "tq_isign" },
         .{ .name = "l.o_proj", .shapes = .{ &.{ 256, 33 }, &.{256}, &.{ 1, 16 }, &.{ 2, 4 } }, .want = "tq_words" },
         .{ .name = "l.o_proj", .shapes = .{ &.{ 256, 24 }, &.{256}, &.{ 1, 12 }, &.{ 2, 4 } }, .want = "tq_isign" },
         .{ .name = "l.o_proj", .shapes = .{ &.{ 256, 512 }, &.{256}, &.{ 1, 256 }, &.{ 2, 4 } }, .want = "tq_isign" },

@@ -23,7 +23,7 @@ pub const codes = [_]Code{
 };
 
 /// Rows a matrix multiplies straight from its codes; past them the matrix is written out for MLX's matmul.
-pub const direct_rows = 8;
+pub const direct_rows = 16;
 
 /// The routed experts a config declares.
 const Experts = struct { num_experts: c_int = 0, hidden_size: c_int = 0, moe_intermediate_size: c_int = 0 };

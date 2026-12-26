@@ -141,7 +141,7 @@ pub const Matrix = struct {
         for (y, m.out[e * m.n ..][0..m.n]) |*o, s| o.* *= s;
     }
 
-    fn rotate(v: []f64, block: usize) void {
+    pub fn rotate(v: []f64, block: usize) void {
         var at: usize = 0;
         while (at < v.len) : (at += block) {
             fwht(v[at..][0..block]);
