@@ -207,7 +207,7 @@ struct ChatImage: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         path = try c.decodeIfPresent(String.self, forKey: .path)
-        data = path.flatMap { FileManager.default.contents(atPath: $0) } ?? Data()
+        data = path.flatMap(AttachmentStore.read) ?? Data()
     }
 
     /// Sniffed, not assumed: an attachment we encoded ourselves is PNG, and
