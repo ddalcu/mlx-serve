@@ -237,17 +237,13 @@ final class SandboxAgentRegistryTests: XCTestCase {
 
     // MARK: preflight
 
-    func testServerBindReachableFromGuestAcceptsWildcardsOnly() {
-        // The guest reaches the host via the NAT gateway address — a server
-        // bound to loopback is unreachable from inside the VM.
-        XCTAssertTrue(SandboxCliPreflight.serverBindReachableFromGuest(host: "0.0.0.0"))
-        XCTAssertTrue(SandboxCliPreflight.serverBindReachableFromGuest(host: "::"))
-        XCTAssertTrue(SandboxCliPreflight.serverBindReachableFromGuest(host: ""),
-                      "empty Settings field launches with the 0.0.0.0 default")
-        XCTAssertTrue(SandboxCliPreflight.serverBindReachableFromGuest(host: " 0.0.0.0 "))
-        XCTAssertFalse(SandboxCliPreflight.serverBindReachableFromGuest(host: "127.0.0.1"))
-        XCTAssertFalse(SandboxCliPreflight.serverBindReachableFromGuest(host: "::1"))
-        XCTAssertFalse(SandboxCliPreflight.serverBindReachableFromGuest(host: "localhost"))
+    func testServerBindReachableFromGuestAcceptsWildcardsAndThisMacOnly() {
+        for host in ["0.0.0.0", "::", " 0.0.0.0 ", "127.0.0.1", "localhost", ""] {
+            XCTAssertTrue(SandboxCliPreflight.serverBindReachableFromGuest(host: host), host)
+        }
+        for host in ["192.168.1.20", "::1"] {
+            XCTAssertFalse(SandboxCliPreflight.serverBindReachableFromGuest(host: host), host)
+        }
     }
 
     func testPreflightIssuesNameEveryBlockingGateDistinctly() {
@@ -255,14 +251,14 @@ final class SandboxAgentRegistryTests: XCTestCase {
         // (bind-address advice is suppressed while the server is down — it
         // would be noise next to "not running").
         let issues = SandboxCliPreflight.issues(sandboxEnabled: false, networkOn: false,
-                                                serverRunning: false, serverHost: "127.0.0.1")
+                                                serverRunning: false, serverHost: "192.168.1.20")
         XCTAssertEqual(issues.count, 3, "\(issues)")
         XCTAssertTrue(issues.contains { $0.contains("Agent Sandbox") })
         XCTAssertTrue(issues.contains { $0.lowercased().contains("network") })
         XCTAssertTrue(issues.contains { $0.lowercased().contains("server") && $0.lowercased().contains("running") })
-        // Running but loopback-bound → ONLY the bind issue, naming the fix.
+        // Running but bound to one LAN address → ONLY the bind issue, naming the fix.
         let bind = SandboxCliPreflight.issues(sandboxEnabled: true, networkOn: true,
-                                              serverRunning: true, serverHost: "127.0.0.1")
+                                              serverRunning: true, serverHost: "192.168.1.20")
         XCTAssertEqual(bind.count, 1, "\(bind)")
         XCTAssertTrue(bind[0].contains("0.0.0.0"), bind[0])
         // All good → no issues.
@@ -270,7 +266,7 @@ final class SandboxAgentRegistryTests: XCTestCase {
                                                  serverRunning: true, serverHost: "0.0.0.0").isEmpty)
         // A stopped server must not ALSO complain about its bind address.
         let stopped = SandboxCliPreflight.issues(sandboxEnabled: true, networkOn: true,
-                                                 serverRunning: false, serverHost: "127.0.0.1")
+                                                 serverRunning: false, serverHost: "192.168.1.20")
         XCTAssertEqual(stopped.count, 1, "bind-address advice is noise while the server is down: \(stopped)")
     }
 }

@@ -2000,6 +2000,8 @@ const ClusterHooksState = struct {
     tp_load: ?*const fn (id: u64, ids: []const u32, tensors: []const A) anyerror!void = null,
     /// Tensor parallel, rank 0: a snapshot moved, appeared or went (`SnapOp`).
     tp_snap: ?*const fn (op: SnapOp, a: u64, b: u64) void = null,
+    /// Tensor parallel, rank 0: its step failed with the other ranks possibly in it.
+    tp_failed: ?*const fn () void = null,
 };
 
 /// What rank 0 did with a snapshot, for the other ranks to do with their copy: `take` (state `a`'s snapshot kept as
@@ -6057,6 +6059,9 @@ pub fn tpWorkerPipe(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
 }
 
 fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, want: Want, vision: ?VisionRows) !A {
+    // A token still on the GPU was handed over already (`tpPipeStep`).
+    var sent = given == .gpu;
+    errdefer if (sent) tpStranded(m);
     const c = &m.cfg;
     const L = switch (given) {
         .host => |h| h.len,
@@ -6125,6 +6130,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         if (m.dec_state == null or st != &m.dec_state.?) return error.Dsv41TpStateNotLive;
         // An image's rows exist on this rank only: they ride with the step.
         if (img_rows.ctx != null) try evalAll(&.{img_rows});
+        sent = true;
         try tpArm(m, st, m.state_gen);
         try step(ids.host, p0, if (st.snap_at) |at| at == p0 + L else false, want == .all, if (st.verify) |v| v.n0 == p0 else false, m.state_gen, if (img_rows.ctx != null) img_rows else null);
     };
@@ -6457,6 +6463,11 @@ fn followVerifyOf(m: *Dsv41Model, st: *State, p0: usize) !void {
     const v = st.verify orelse return;
     if (p0 < v.n0 or p0 > st.n) return st.dropVerify();
     try finishVerify(m, st.gpa, st, p0 - v.n0);
+}
+
+/// Rank 0 failed a step the other ranks may hold: they are in its sums, so the group takes no more.
+fn tpStranded(m: *const Dsv41Model) void {
+    if (m.tp) |t| if (t.rank == 0) if (clusterHooks().tp_failed) |f| f();
 }
 
 /// Rank 0 tells the other ranks a state is gone (`ClusterHooksState.tp_free`).
@@ -8130,6 +8141,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
         return e;
     };
     errdefer if (verify) for (states) |st| st.dropVerify();
+    errdefer tpStranded(m);
     if (m.tp) |t| if (t.rank == 0) {
         var p0s: [region_rows]usize = undefined;
         for (states, p0s[0..N]) |st, *p| p.* = st.n;
@@ -8669,6 +8681,7 @@ fn draftBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *St
     const ablation_was = m.ablation;
     m.ablation = ablation;
     defer m.ablation = ablation_was;
+    errdefer if (m.draft_shard) tpStranded(m);
     if (m.draft_shard) try tpDraft(m, states, gens, t1s);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();

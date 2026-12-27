@@ -12,6 +12,7 @@ const log = @import("../../sdk/util/log.zig");
 const lora = @import("../../sdk/weights/lora.zig");
 const frame_in = @import("../../sdk/media/frame_in.zig");
 const video_out = @import("../../sdk/media/video_out.zig");
+const system = @import("../../sdk/util/system.zig");
 const wav = @import("../../sdk/media/wav.zig");
 const ltx = @import("video.zig");
 const ltx_audio = @import("audio.zig");
@@ -179,8 +180,16 @@ fn run(p: *Plugin, req: *const abi.Request, progress: *const abi.Progress) !Verd
     const num_frames = u32Field(&b, "num_frames", 9);
     const height = u32Field(&b, "height", 256);
     const width = u32Field(&b, "width", 384);
+    // Under one latent cell there is nothing to denoise or decode.
+    if (width < 32 or height < 32 or num_frames < 1) return bad("'width' and 'height' must be at least 32 and 'num_frames' at least 1");
     const rgb = video_out.rgbBytes(num_frames, width, height);
     if (rgb > video_out.MAX_RGB_BYTES) return req.refuseFmt(.unsupported, video_out.TOO_LARGE, video_out.TOO_LARGE_FMT, .{ num_frames, width, height, rgb / (1024 * 1024), video_out.MAX_RGB_BYTES / (1024 * 1024) });
+    // Refused before anything allocates: a Metal OOM mid-run takes the server down. The DiT and connector are
+    // read on first use, so until then they come off the headroom here.
+    const machine = req.machine orelse &abi.Machine{};
+    const unread = config.runWeightBytes(dir, machine) -| system.memoryNow().active;
+    const conv_vae = !std.mem.eql(u8, b.str("decoder") orelse "", "diffusion");
+    if (memoryRefusal(req, num_frames, height, width, conv_vae, job.gpuHeadroom() -| unread)) |v| return v;
     const seed = b.uint("seed") orelse 42;
 
     const pipeline = engine_mod.Pipeline.fromName(b.str("pipeline"));
@@ -236,7 +245,6 @@ fn run(p: *Plugin, req: *const abi.Request, progress: *const abi.Progress) !Verd
     };
 
     // The DiffVAE is LTX's own decoder; its tile budget follows the memory free when this request began.
-    const machine = req.machine orelse &abi.Machine{};
     var vae_choice = ltx.VaeChoice{ .conv = &e.vae, .seed = seed +% 0x5DEC0DE, .tile_tokens = diffvae_fwd.tileTokensForMemory(machine.ram_available) };
     if (b.str("decoder")) |dec| {
         if (std.mem.eql(u8, dec, "diffusion")) {
@@ -278,6 +286,27 @@ fn run(p: *Plugin, req: *const abi.Request, progress: *const abi.Progress) !Verd
     gpa.free(p.result);
     p.result = members;
     return .ok;
+}
+
+/// GPU bytes past the loaded pack: per latent token of the denoise, and per output pixel of the conv VAE decode
+/// (all frames together, or one frame alone, which its convolutions cannot split). Set under the measured peaks,
+/// so only a video that cannot fit is refused.
+const DENOISE_TOKEN_BYTES: u64 = 150_000;
+const DECODE_PIXEL_BYTES: u64 = 140;
+const DECODE_FRAME_PIXEL_BYTES: u64 = 700;
+
+/// A video whose denoise or decode cannot fit `room`, refused by name. The DiffVAE tiles itself to the machine.
+fn memoryRefusal(req: *const abi.Request, frames: u32, height: u32, width: u32, conv_vae: bool, room: u64) ?Verdict {
+    const l = ltx.computeVideoLatentShape(frames, height, width);
+    const tokens = @as(u64, l.F) * l.H * l.W;
+    const frame_px = @as(u64, l.H) * l.W * 32 * 32;
+    const decode = frame_px * @max((@as(u64, l.F) * 8 - 7) * DECODE_PIXEL_BYTES, DECODE_FRAME_PIXEL_BYTES);
+    const need = @max(tokens * DENOISE_TOKEN_BYTES, if (conv_vae) decode else 0);
+    if (need <= room) return null;
+    const gb = 1024.0 * 1024.0 * 1024.0;
+    return req.refuseFmt(.too_large, "this video needs more GPU memory than is free: shrink 'width', 'height' or 'num_frames'", "{d}x{d} x {d} frames needs ~{d:.1} GB of GPU memory but {d:.1} GB is free: shrink 'width', 'height' or 'num_frames', or unload another model", .{
+        width, height, frames, @as(f64, @floatFromInt(need)) / gb, @as(f64, @floatFromInt(room)) / gb,
+    });
 }
 
 fn generate(
@@ -404,15 +433,14 @@ fn tinyDit(a: std.mem.Allocator) ![]u8 {
     return t.bytes();
 }
 
-fn tinyConnector(a: std.mem.Allocator) ![]u8 {
+fn tinyConnector(a: std.mem.Allocator, video_dim: u64) ![]u8 {
     var t = Tensors.init(a, 202);
     const agg = TE * (TE_LAYERS + 1);
-    try dense(&t, "connector.text_embedding_projection.video_aggregate_embed", V, agg);
+    try dense(&t, "connector.text_embedding_projection.video_aggregate_embed", video_dim, agg);
     try dense(&t, "connector.text_embedding_projection.audio_aggregate_embed", AU, agg);
-    inline for (.{ .{ "connector.video_embeddings_connector", V }, .{ "connector.audio_embeddings_connector", AU } }) |c| {
-        const dim = c[1];
-        const p = c[0] ++ ".transformer_1d_blocks.0";
-        try t.rand(c[0] ++ ".learnable_registers", .{}, &.{ 128, dim }, .BF16, 0.5);
+    inline for (.{ "connector.video_embeddings_connector", "connector.audio_embeddings_connector" }, [2]u64{ video_dim, AU }) |name, dim| {
+        const p = name ++ ".transformer_1d_blocks.0";
+        try t.rand(name ++ ".learnable_registers", .{}, &.{ 128, dim }, .BF16, 0.5);
         inline for (.{ "to_q", "to_k", "to_v", "to_out.0" }) |n| try dense(&t, p ++ ".attn1." ++ n, dim, dim);
         try dense(&t, p ++ ".attn1.to_gate_logits", 2, dim);
         try t.fill(p ++ ".attn1.q_norm.weight", .{}, &.{dim}, .BF16, 1);
@@ -445,9 +473,9 @@ fn tinyVae(a: std.mem.Allocator) ![]u8 {
 }
 
 /// A two-layer Gemma-3 text model (the 2.5 pack's in-pack encoder slot; the capture reads every layer's state).
-fn tinyGemma(a: std.mem.Allocator) ![]u8 {
+fn tinyGemma(a: std.mem.Allocator, vocab: u64) ![]u8 {
     var t = Tensors.init(a, 204);
-    try t.rand("model.embed_tokens.weight", .{}, &.{ 260, TE }, .BF16, 0.5);
+    try t.rand("model.embed_tokens.weight", .{}, &.{ vocab, TE }, .BF16, 0.5);
     for (0..TE_LAYERS) |l| {
         inline for (.{ "input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm" }) |n|
             try t.fill("model.layers.{d}." ++ n ++ ".weight", .{l}, &.{TE}, .BF16, 0);
@@ -471,7 +499,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
             \\ "connector":{"num_blocks":1}}
             },
             .{ .name = "transformer-dev.safetensors", .bytes = try tinyDit(a) },
-            .{ .name = "connector.safetensors", .bytes = try tinyConnector(a) },
+            .{ .name = "connector.safetensors", .bytes = try tinyConnector(a, V) },
             .{ .name = "vae_decoder.safetensors", .bytes = try tinyVae(a) },
             .{ .name = "gemma4-12b-ltx-v1/config.json", .bytes = 
             \\{"model_type":"gemma3_text","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":2,
@@ -479,7 +507,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
             \\ "query_pre_attn_scalar":32,"rope_theta":1000000.0,"rope_local_base_freq":10000.0,
             \\ "sliding_window":512,"sliding_window_pattern":6,"max_position_embeddings":2048}
             },
-            .{ .name = "gemma4-12b-ltx-v1/model.safetensors", .bytes = try tinyGemma(a) },
+            .{ .name = "gemma4-12b-ltx-v1/model.safetensors", .bytes = try tinyGemma(a, 260) },
             .{ .name = "gemma4-12b-ltx-v1/tokenizer.json", .bytes = tok },
         }),
         .body = "{\"prompt\":\"a red ball rolls\",\"num_frames\":9,\"width\":64,\"height\":64,\"steps\":2,\"seed\":3}",
@@ -522,6 +550,9 @@ test "ltx plugin: a seeded clip on the tiny 2.5 pack is deterministic JSON membe
     inline for (.{
         .{ "{}", "missing 'prompt'" },
         .{ "{\"prompt\":\"x\",\"steps\":0}", "'steps' must be in [1,100]" },
+        .{ "{\"prompt\":\"x\",\"width\":16}", "'width' and 'height' must be at least 32 and 'num_frames' at least 1" },
+        .{ "{\"prompt\":\"x\",\"height\":0}", "'width' and 'height' must be at least 32 and 'num_frames' at least 1" },
+        .{ "{\"prompt\":\"x\",\"num_frames\":0}", "'width' and 'height' must be at least 32 and 'num_frames' at least 1" },
         .{ "{\"prompt\":\"x\",\"pipeline\":\"two_stage\",\"width\":96}", "two-stage pipelines need width/height divisible by 64 (half-resolution stage)" },
         .{ "{\"prompt\":\"x\",\"pipeline\":\"two_stage\"}", "two-stage pipelines require vae_encoder.safetensors (latent statistics) — download it into the model dir" },
         .{ "{\"prompt\":\"x\",\"audio\":\"AAAA\"}", "audio-to-video requires a two-stage pipeline — set \"pipeline\":\"two_stage\" or \"two_stage_hq\"" },
@@ -529,4 +560,95 @@ test "ltx plugin: a seeded clip on the tiny 2.5 pack is deterministic JSON membe
         .{ "{\"prompt\":\"x\",\"decoder\":\"diffusion\"}", "'decoder':\"diffusion\" requires vae_diffusion_decoder.safetensors — the 8-bit LTX-2.5 pack ships it, the 4-bit pack does not" },
         .{ "{\"prompt\":\"x\",\"decoder\":\"other\"}", "'decoder' must be \"conv\" or \"diffusion\"" },
     }) |c| try testing.expectEqualStrings(c[1], (try pack.run(c[0])).refused.why.slice());
+}
+
+test "ltx plugin: a video past the free GPU memory is refused by name, one inside it is not" {
+    var buf: [256]u8 = undefined;
+    var len: usize = 0;
+    const req: abi.Request = .{ .body = .of(""), .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
+    try testing.expect(memoryRefusal(&req, 25, 512, 768, true, 8 << 30) == null);
+    const v = memoryRefusal(&req, 1, 16384, 16384, true, 8 << 30) orelse return error.TestUnexpectedResult;
+    try testing.expect(v.code == .too_large);
+    try testing.expect(std.mem.startsWith(u8, buf[0..len], "16384x16384 x 1 frames needs ~"));
+}
+
+// Bar: one encoder load gives each prompt of a pair the embeds it gets on its own, bit for bit.
+test "ltx plugin: a prompt pair's negative is what that prompt encodes to alone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+    const e = @as(*Plugin, @ptrCast(@alignCast(pack.engine))).e;
+    const pos = try engine_mod.tokenizePadded(a, &e.tok, "a red ball rolls");
+    const neg = try engine_mod.tokenizePadded(a, &e.tok, engine_mod.NEGATIVE_PROMPT);
+    var pair = try ltx.encodeTextLtx(&e.connector, io(), testing.allocator, e.ltx_cfg, e.gemma_dir, pos, neg, engine_mod.PAD_ID, e.s);
+    defer pair.deinit();
+    var alone = try ltx.encodeTextLtx(&e.connector, io(), testing.allocator, e.ltx_cfg, e.gemma_dir, neg, null, engine_mod.PAD_ID, e.s);
+    defer alone.deinit();
+    const parity = @import("../../sdk/testing/parity.zig");
+    try testing.expect(try parity.bf16BitEqual(pair.neg.?.video, alone.pos.video, e.s));
+    try testing.expect(try parity.bf16BitEqual(pair.neg.?.audio, alone.pos.audio, e.s));
+    try testing.expect(!try parity.bf16BitEqual(pair.pos.video, alone.pos.video, e.s));
+}
+
+// Bar: the states can be freed once the projection returns, so a pair's waiting prompt adds no memory.
+test "ltx plugin: the connector projection keeps nothing of the encoder's states" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+    const e = @as(*Plugin, @ptrCast(@alignCast(pack.engine))).e;
+    const data = try a.alloc(f32, 1024 * TE);
+    @memset(data, 1);
+    var states: [TE_LAYERS + 1]mlx.mlx_array = undefined;
+    for (&states) |*st| st.* = mlx.mlx_array_new_data(data.ptr, &[_]c_int{ 1, 1024, TE }, 3, .float32);
+    var proj = try ltx.connectorProject(&e.connector, testing.allocator, &states, e.s);
+    defer proj.deinit();
+    var before: usize = 0;
+    var after: usize = 0;
+    _ = mlx.mlx_get_active_memory(&before);
+    for (states) |st| _ = mlx.mlx_array_free(st);
+    _ = mlx.mlx_get_active_memory(&after);
+    try testing.expect(before -| after >= states.len * data.len * @sizeOf(f32));
+}
+
+// Bar: an encoder 16 MB heavier does not raise the encode's peak, so it is freed before the connector runs.
+test "ltx plugin: the text encoder and the connector's working set are never held at once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A connector wide enough that its working set outweighs the tiny encoder's forward.
+    const wide = 512;
+    var peaks: [2]usize = undefined;
+    for ([_]u32{ 260, 260 + (16 << 20) / (TE * 2) }, &peaks) |vocab, *peak| {
+        var fx = try conformanceFixture(a);
+        const files = try a.dupe(sdk.fixture.File, fx.files);
+        for (files) |*f| {
+            if (std.mem.eql(u8, f.name, "connector.safetensors")) f.bytes = try tinyConnector(a, wide);
+            if (std.mem.eql(u8, f.name, "gemma4-12b-ltx-v1/model.safetensors")) f.bytes = try tinyGemma(a, vocab);
+            if (std.mem.eql(u8, f.name, "gemma4-12b-ltx-v1/config.json"))
+                f.bytes = try std.mem.replaceOwned(u8, a, f.bytes, "\"vocab_size\":260", try std.fmt.allocPrint(a, "\"vocab_size\":{d}", .{vocab}));
+        }
+        fx.files = files;
+        var pack = try MediaPack.openFixture(a, fx);
+        defer pack.close();
+        const e = @as(*Plugin, @ptrCast(@alignCast(pack.engine))).e;
+        var cfg = e.ltx_cfg;
+        cfg.head_dim = wide / cfg.num_heads;
+        const ids = try engine_mod.tokenizePadded(a, &e.tok, "a red ball rolls");
+        var idle: usize = 0;
+        // The first encode reads the connector's weights, which stay; the second is measured.
+        for (0..2) |_| {
+            _ = mlx.mlx_clear_cache();
+            _ = mlx.mlx_get_active_memory(&idle);
+            _ = mlx.mlx_reset_peak_memory();
+            var text = try ltx.encodeTextLtx(&e.connector, io(), testing.allocator, cfg, e.gemma_dir, ids, null, engine_mod.PAD_ID, e.s);
+            text.deinit();
+        }
+        _ = mlx.mlx_get_peak_memory(peak);
+        peak.* -= idle;
+    }
+    try testing.expect(peaks[1] < peaks[0] + (8 << 20));
 }

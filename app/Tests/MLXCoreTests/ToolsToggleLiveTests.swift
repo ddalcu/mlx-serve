@@ -56,6 +56,7 @@ final class ToolsToggleLiveTests: XCTestCase {
         let out = Pipe()
         p.standardOutput = out
         try p.run()
+        server?.terminate()   // a test that starts twice owns only the last
         server = p
         let line = String(data: out.fileHandleForReading.availableData, encoding: .utf8) ?? ""
         return try XCTUnwrap(UInt16(line.trimmingCharacters(in: .whitespacesAndNewlines)), "fake server port: \(line)")

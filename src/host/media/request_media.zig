@@ -3,6 +3,7 @@
 const std = @import("std");
 const chat_mod = @import("../chat/chat.zig");
 const log = @import("../../sdk/util/log.zig");
+const system = @import("../../sdk/util/system.zig");
 const testing = std.testing;
 
 const placeholdersMatch = @import("placeholders.zig").placeholdersMatch;
@@ -68,6 +69,30 @@ inline fn mediaBuffer(item: anytype) []const u8 {
     return if (@hasField(@TypeOf(item), "pixels")) item.pixels else item.samples;
 }
 
+/// What one request's decoded images and video frames may hold: a quarter of the host's memory, so no body can
+/// exhaust it. `refusal` names what did not fit.
+pub const MediaBudget = struct {
+    left: usize,
+    refusal: ?[]const u8 = null,
+
+    pub const OVER = "the images and video frames of this request decode to more than a quarter of this machine's memory: send fewer or smaller ones";
+
+    pub fn init() MediaBudget {
+        const ram = system.hostTotalMemBytes();
+        return .{ .left = if (ram == 0) std.math.maxInt(usize) else @intCast(ram / 4) };
+    }
+
+    /// Reserves `bytes`; false, with `refusal` set, when they do not fit.
+    pub fn take(b: *MediaBudget, bytes: usize) bool {
+        if (b.refusal == null and bytes <= b.left) {
+            b.left -= bytes;
+            return true;
+        }
+        if (b.refusal == null) b.refusal = OVER;
+        return false;
+    }
+};
+
 /// One modality's decoded entries, grouped per message. Slots are INDICES, not
 /// pointers: opening another slot may grow the backing list and move every
 /// `ArrayList` header, while the buffers those headers point at stay put.
@@ -124,9 +149,10 @@ pub const RequestMedia = struct {
     image_bag: MediaBag(chat_mod.ImageData) = .{},
     video_bag: MediaBag(chat_mod.VideoData) = .{},
     audio_bag: MediaBag(chat_mod.AudioData) = .{},
+    budget: MediaBudget,
 
     pub fn init(allocator: std.mem.Allocator) RequestMedia {
-        return .{ .allocator = allocator };
+        return .{ .allocator = allocator, .budget = .init() };
     }
 
     pub fn deinit(self: *RequestMedia) void {
@@ -171,36 +197,37 @@ pub const RequestMedia = struct {
 /// single-tile token budget it splits the source into a tile grid plus a
 /// thumbnail, and each piece is encoded separately. Every other arch appends
 /// exactly one entry. Returns false when nothing could be decoded (a remote
-/// URL, bad base64, an unreadable payload) so the caller can refuse by name
-/// instead of answering a prompt the image silently fell out of.
+/// URL, bad base64, an unreadable payload) or `budget` refuses it, so the caller
+/// can refuse by name instead of answering a prompt the image silently fell out of.
 pub fn appendImageUrlContent(
     allocator: std.mem.Allocator,
     list: *std.ArrayList(chat_mod.ImageData),
     url: []const u8,
     vp: chat_mod.VisionPreproc,
+    budget: *MediaBudget,
 ) bool {
+    if (budget.refusal != null) return false;
     const before = list.items.len;
-    if (vp.mode == .lfm2 and vp.tile_size > 0 and std.mem.startsWith(u8, url, "data:image/") and
-        !std.mem.startsWith(u8, url, "data:image/x-mlx-pixels"))
-    {
+    const data_url = std.mem.startsWith(u8, url, "data:image/") and !std.mem.startsWith(u8, url, "data:image/x-mlx-pixels");
+    if (vp.mode == .lfm2 and vp.tile_size > 0 and data_url) {
         appendLfm2Tiles(allocator, list, url, vp);
-        return list.items.len > before;
-    }
-    if (vp.mode == .minicpm and std.mem.startsWith(u8, url, "data:image/") and
-        !std.mem.startsWith(u8, url, "data:image/x-mlx-pixels"))
-    {
+    } else if (vp.mode == .minicpm and data_url) {
         appendMiniCpmPieces(allocator, list, url, vp);
-        return list.items.len > before;
-    }
-    if (parseImageUrlContent(allocator, url, vp)) |img| {
+    } else if (parseImageUrlContent(allocator, url, vp)) |img| {
         list.append(allocator, img) catch allocator.free(img.pixels);
+    }
+    var held: usize = 0;
+    for (list.items[before..]) |img| held += img.pixels.len;
+    if (!budget.take(held)) {
+        for (list.items[before..]) |img| allocator.free(img.pixels);
+        list.shrinkRetainingCapacity(before);
     }
     return list.items.len > before;
 }
 
 /// Decode an Anthropic `image` block (`source` base64 or url) into `list`.
 /// True when `block` is not an image or decoded; false = undecodable.
-pub fn appendAnthropicImageBlock(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), block: std.json.Value, vp: chat_mod.VisionPreproc) !bool {
+pub fn appendAnthropicImageBlock(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), block: std.json.Value, vp: chat_mod.VisionPreproc, budget: *MediaBudget) !bool {
     if (block != .object) return true;
     const btype = block.object.get("type") orelse return true;
     if (btype != .string or !std.mem.eql(u8, btype.string, "image")) return true;
@@ -213,18 +240,18 @@ pub fn appendAnthropicImageBlock(allocator: std.mem.Allocator, list: *std.ArrayL
         }
     }.get;
     const stype = str(src_val.object, "type");
-    if (std.mem.eql(u8, stype, "url")) return appendImageUrlContent(allocator, list, str(src_val.object, "url"), vp);
+    if (std.mem.eql(u8, stype, "url")) return appendImageUrlContent(allocator, list, str(src_val.object, "url"), vp, budget);
     if (!std.mem.eql(u8, stype, "base64")) return false;
     const data = str(src_val.object, "data");
     if (data.len == 0) return false;
     const media_type = str(src_val.object, "media_type");
     const url = try std.fmt.allocPrint(allocator, "data:{s};base64,{s}", .{ if (media_type.len > 0) media_type else "image/png", data });
     defer allocator.free(url);
-    return appendImageUrlContent(allocator, list, url, vp);
+    return appendImageUrlContent(allocator, list, url, vp, budget);
 }
 
 pub const AUDIO_DECODE_REJECT = "input_audio could not be decoded: send base64 `wav`, `pcm16` (24 kHz s16le mono) or `mlx_pcm_f32` (16 kHz f32le mono) in `data` with its `format`";
-pub const IMAGE_DECODE_REJECT = "image could not be decoded: send a base64 data URL (data:image/jpeg|png|webp|gif|bmp;base64,...) with a readable payload; remote URLs are not fetched";
+pub const IMAGE_DECODE_REJECT = "image could not be decoded: send a base64 data URL (data:image/jpeg|png|webp|gif|bmp;base64,...) with a readable payload, and sides within 200:1 of each other for a Qwen-family model; remote URLs are not fetched";
 
 // ── tests ──
 

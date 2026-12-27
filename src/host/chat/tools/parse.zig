@@ -37,6 +37,7 @@ const parseCtrlToolCalls = @import("ctrl_tags.zig").parseCtrlToolCalls;
 const parseMistralToolCalls = @import("mistral_args.zig").parseMistralToolCalls;
 const findNextTopLevelMistralOpen = @import("mistral_args.zig").findNextTopLevelMistralOpen;
 const CTRL_TOOL_OPEN = @import("../reasoning/think_tags.zig").CTRL_TOOL_OPEN;
+const namedInSentence = @import("markup_trim.zig").namedInSentence;
 const FUNCTION_CALLS_TAG = @import("invoke.zig").FUNCTION_CALLS_TAG;
 
 fn hasOpenerBefore(haystack: []const u8, limit: ?usize, needles: []const []const u8) bool {
@@ -135,6 +136,11 @@ fn parseNonMistralTagDialects(
         // `<toolkit>` or `<toolbar>`; advance past `<tool` and keep scanning.
         const next = effective_text[after_tool];
         if (next != '>' and next != ' ' and next != '\t' and next != '\n' and next != '_' and next != '|') {
+            search_pos = after_tool;
+            continue;
+        }
+        // A tag a sentence only names heads no call.
+        if (namedInSentence(effective_text[search_pos + rel ..])) {
             search_pos = after_tool;
             continue;
         }

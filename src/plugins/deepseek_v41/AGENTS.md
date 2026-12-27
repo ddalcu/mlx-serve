@@ -74,6 +74,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   (distributed.zig `TpLive`, cleared by any other message), never a step a header carries (snapshot, verify, all rows).
 - Under `tp` the worker knows a state by the gen rank 0 gave it: every state rank 0 drops must reach `tpFree`, or the
   worker keeps it; a step on another state (`st != &dec_state`) is refused.
+- Under `tp` a path that hands a step over takes `errdefer tpStranded`: a failure past it leaves the other ranks in a
+  sum, and the next header's send would never return.
 - Under `tp` every aux snapshot rank 0 takes, restores, clones or frees reaches the worker by id (`tpSnap`); one taken
   outside a step (`armPrompt`) goes as `.capture` with rank 0's position, closing the worker's open verify first. The
   ranks' caches are equal (`tpStream`), so the SSD tier writes rank 0's and a disk import sends its tensors (`tpLoad`).

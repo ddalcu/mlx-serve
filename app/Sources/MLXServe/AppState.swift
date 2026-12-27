@@ -681,6 +681,7 @@ class AppState: ObservableObject {
             opts.save()
         }
         opts.migrateLegacyPrefixCacheMem()
+        opts.migrateLegacyHostDefault()
         opts.save()
         self.serverOptions = opts
         self.mcpMode = UserDefaults.standard.bool(forKey: "mcpMode")

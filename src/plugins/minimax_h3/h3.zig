@@ -271,6 +271,19 @@ pub fn resolveRefs(
     return resolveRefsChained(allocator, images, videos, audios, gen_w, gen_h, mode, false);
 }
 
+/// The count caps, checkable before any reference is decoded; null when the lists fit.
+pub fn refCountReject(n_images: usize, n_videos: usize, n_audios: usize, chained: bool) ?RefReject {
+    // Per-type first: "too many images" is more actionable than "too many
+    // files" when it is one list that is over.
+    const max_videos = if (chained) MAX_REF_VIDEOS - 1 else MAX_REF_VIDEOS;
+    const max_total = if (chained) MAX_REF_TOTAL - 1 else MAX_REF_TOTAL;
+    if (n_images > MAX_REF_IMAGES) return .too_many_images;
+    if (n_videos > max_videos) return if (chained) .too_many_videos_chained else .too_many_videos;
+    if (n_audios > MAX_REF_AUDIOS) return .too_many_audios;
+    if (n_images + n_videos + n_audios > max_total) return if (chained) .too_many_refs_chained else .too_many_refs;
+    return null;
+}
+
 /// Resolve user references, reserving one video/total slot when `chained` is true
 /// so subsequent chain windows can append a continuation `ref_video` after `audios`.
 pub fn resolveRefsChained(
@@ -283,14 +296,7 @@ pub fn resolveRefsChained(
     mode: RefImageSizing,
     chained: bool,
 ) !ResolveOutcome {
-    // Per-type first: "too many images" is more actionable than "too many
-    // files" when it is one list that is over.
-    const max_videos = if (chained) MAX_REF_VIDEOS - 1 else MAX_REF_VIDEOS;
-    const max_total = if (chained) MAX_REF_TOTAL - 1 else MAX_REF_TOTAL;
-    if (images.len > MAX_REF_IMAGES) return .{ .reject = .too_many_images };
-    if (videos.len > max_videos) return .{ .reject = if (chained) .too_many_videos_chained else .too_many_videos };
-    if (audios.len > MAX_REF_AUDIOS) return .{ .reject = .too_many_audios };
-    if (images.len + videos.len + audios.len > max_total) return .{ .reject = if (chained) .too_many_refs_chained else .too_many_refs };
+    if (refCountReject(images.len, videos.len, audios.len, chained)) |why| return .{ .reject = why };
     for (videos) |v| {
         if (v.frames == 0) return .{ .reject = .empty_video };
         if (v.frames < MIN_REF_VIDEO_FRAMES) return .{ .reject = .video_too_short };

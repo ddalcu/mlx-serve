@@ -124,13 +124,36 @@ fn bareHermesMarkupCut(text: []const u8) ?usize {
     return null;
 }
 
+/// Whether `at` starts with a tag that a sentence only names: its own line goes on with prose. A call block goes on
+/// with a new line, a tag, JSON or a tool name glued to the tag (`read<arg_key>`, `call:read{`, `read[ARGS]`). The
+/// first byte past the blanks decides, so a growing buffer changes the verdict at most once (`ReasoningScan`).
+pub fn namedInSentence(at: []const u8) bool {
+    for ([_][]const u8{ "<tool_call>", "<tool_calls>", "<|tool_call>", MISTRAL_TOOL_OPEN }) |tag| {
+        if (!std.mem.startsWith(u8, at, tag)) continue;
+        const after = at[tag.len..];
+        const rest = std.mem.trimStart(u8, after, " \t");
+        if (rest.len == 0 or std.mem.indexOfScalar(u8, "\r\n{[<\"", rest[0]) != null) return false;
+        return rest.len < after.len or !(std.ascii.isAlphabetic(rest[0]) or rest[0] == '_');
+    }
+    return false;
+}
+
+/// The first `marker` that is not a tag a sentence names.
+fn openerIndex(text: []const u8, marker: []const u8) ?usize {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, text, from, marker)) |p| : (from = p + marker.len) {
+        if (!namedInSentence(text[p..])) return p;
+    }
+    return null;
+}
+
 /// Cut visible text at the first unparsed tool-call marker. Returns a prefix
 /// slice (no alloc); text with no marker is returned untouched.
 pub fn trimLeakedToolMarkup(text: []const u8) []const u8 {
     var cut: usize = text.len;
     var is_inkling = false;
     for (tool_markup_openers) |m| {
-        if (std.mem.indexOf(u8, text, m)) |p| {
+        if (openerIndex(text, m)) |p| {
             if (p < cut) {
                 cut = p;
                 is_inkling = std.mem.eql(u8, m, INKLING_INVOKE_TAG);
@@ -197,6 +220,42 @@ test "trimLeakedToolMarkup cuts at the first unparsed tool-call opener" {
 
     // Earliest marker wins when several families appear.
     try testing.expectEqualStrings("a", trimLeakedToolMarkup("a<tool_call>b<｜DSML｜c"));
+}
+
+test "trimLeakedToolMarkup keeps a tool tag a sentence names, and cuts one a call follows" {
+    const mentions = [_][]const u8{
+        "The raw <tool_call> tag used to leak into the text, but now it does not.",
+        "Each call is wrapped in `<tool_call>` tags.",
+        "A call opens with <tool_call>.",
+        "<tool_call>标签包装每个调用。",
+        "<tool_call> and </tool_call> wrap each call.",
+        "Between <tool_call> tags goes JSON such as {\"name\": \"x\", \"arguments\": {}}.",
+        "Hermes also has <tool_calls> blocks.",
+        "Gemma opens a call with <|tool_call> and closes it.",
+        "Mistral's [TOOL_CALLS] token starts a call.",
+    };
+    for (mentions) |m| {
+        try testing.expect((try parseToolCalls(testing.allocator, m)) == null);
+        try testing.expectEqualStrings(m, trimLeakedToolMarkup(m));
+    }
+
+    const calls = [_][]const u8{
+        "Done.\n<tool_call>",
+        "Done.\n<tool_call>\n",
+        "Done. <tool_call",
+        "Done.\n<tool_call name=\"read\">",
+        "Done.\n<tool_call>\n{\"path\":",
+        "Done.\n<tool_call>\n<function=read>",
+        "Done.\n<tool_call>\n```json",
+        "Done.<tool_call>read<arg_key>path",
+        "Done.\n<tool_call>\nread\n<arg_key>path",
+        "Done. <tool_call>rea",
+        "Done.\n<|tool_call>call:read{path:",
+        "Done.\n[TOOL_CALLS]read[ARGS]{",
+    };
+    for (calls) |c| try testing.expectEqualStrings("Done.", trimLeakedToolMarkup(c));
+    // A mention does not shelter the call block after it.
+    try testing.expectEqualStrings("Use <tool_call> tags.", trimLeakedToolMarkup("Use <tool_call> tags.\n<tool_call>\n{\"path\":"));
 }
 
 test "trimLeakedToolMarkup cuts a DSML closer whose opener is gone (#980)" {

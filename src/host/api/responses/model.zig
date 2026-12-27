@@ -9,6 +9,7 @@ const chat_mod = @import("../../chat/chat.zig");
 const appendJsonString = @import("../../../sdk/util/json_text.zig").appendJsonString;
 const jsonEscape = @import("../format.zig").jsonEscape;
 const request_text = @import("../request_text.zig");
+const MediaBudget = @import("../../media/request_media.zig").MediaBudget;
 
 // ─── small json helpers ──────────────────────────────────────────────────
 
@@ -526,6 +527,7 @@ pub const ParsedInput = struct {
     owned_images: std.ArrayList([]chat_mod.ImageData),
     allocator: std.mem.Allocator,
     image_decode_failed: bool = false,
+    media_budget: MediaBudget,
     has_current_tool_output: bool = false,
     /// The join of one item's text parts (`ChatConfig.partSeparator`).
     part_sep: []const u8,
@@ -556,6 +558,7 @@ pub const ImageUrlDecoder = *const fn (
     list: *std.ArrayList(chat_mod.ImageData),
     url: []const u8,
     vp: chat_mod.VisionPreproc,
+    budget: *MediaBudget,
 ) bool;
 
 /// Translate a Responses `input` value (string or array of input items) into
@@ -583,6 +586,7 @@ pub fn parseInput(
         .owned_strings = std.ArrayList([]const u8).empty,
         .owned_tool_calls = std.ArrayList([]chat_mod.ToolCall).empty,
         .owned_images = std.ArrayList([]chat_mod.ImageData).empty,
+        .media_budget = .init(),
         .allocator = allocator,
     };
     errdefer pi.deinit();
@@ -814,7 +818,7 @@ fn appendImageParts(
             else => continue,
         };
         const n = image_list.items.len;
-        if (image_decoder) |dec| if (!dec(allocator, &image_list, url, vp)) {
+        if (image_decoder) |dec| if (!dec(allocator, &image_list, url, vp, &pi.media_budget)) {
             pi.image_decode_failed = true;
         };
         for (image_list.items[n..]) |*img| img.text_lines = lines;
@@ -1669,11 +1673,11 @@ test "parseInput reads a developer item as the system turn" {
     try testing.expectEqualStrings("You are S.", pi.messages.items[0].content);
 }
 
-fn testRejectingDecoder(_: std.mem.Allocator, _: *std.ArrayList(chat_mod.ImageData), _: []const u8, _: chat_mod.VisionPreproc) bool {
+fn testRejectingDecoder(_: std.mem.Allocator, _: *std.ArrayList(chat_mod.ImageData), _: []const u8, _: chat_mod.VisionPreproc, _: *MediaBudget) bool {
     return false;
 }
 
-fn testAcceptingDecoder(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), _: []const u8, _: chat_mod.VisionPreproc) bool {
+fn testAcceptingDecoder(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), _: []const u8, _: chat_mod.VisionPreproc, _: *MediaBudget) bool {
     const px = allocator.alloc(u8, 4) catch return false;
     list.append(allocator, .{ .pixels = px, .width = 1, .height = 1 }) catch {
         allocator.free(px);

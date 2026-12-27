@@ -347,6 +347,64 @@ test "dsv41 draft shard: a sharded draft refuses to copy logits and a state othe
     try testing.expectError(error.Dsv41TpStateNotLive, dsv41.dsparkDraft(fx.m, gpa, &other, 1));
 }
 
+test "dsv41 tensor: a step rank 0 fails once it is sent fails the group, a refusal before that does not" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const Link = struct {
+        var sent: u32 = 0;
+        var failed: u32 = 0;
+        fn lost(_: A) anyerror!A {
+            return error.DistLinkLost;
+        }
+        fn draft(_: []const u64, _: []const usize, _: []const u32) anyerror!void {
+            sent += 1;
+        }
+        fn step(_: []const u32, _: usize, _: bool, _: bool, _: bool, _: u64, _: ?A) anyerror!void {
+            sent += 1;
+        }
+        fn batch(_: []const u64, _: []const usize, _: []const []const u32, _: bool) anyerror!void {
+            return error.DistLinkLost;
+        }
+        fn stranded() void {
+            failed += 1;
+        }
+    };
+    const hooks = dsv41.clusterHooks();
+    const saved = hooks.*;
+    defer hooks.* = saved;
+    hooks.tp_sum = &Link.lost;
+    hooks.tp_gather = &Link.lost;
+    hooks.tp_draft = &Link.draft;
+    hooks.tp_step = &Link.step;
+    hooks.tp_batch = &Link.batch;
+    hooks.tp_failed = &Link.stranded;
+
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 4, .vocab = 4096, .ctx = 8, .act = .float32, .tp = .{ .rank = 0, .size = ranks } });
+    defer fx.deinit();
+    var other = try dsv41.initState(fx.m, gpa);
+    defer other.deinit();
+    try testing.expectError(error.Dsv41TpStateNotLive, dsv41.dsparkDraft(fx.m, gpa, &other, 1));
+    try testing.expectError(error.Dsv41TpStateNotLive, dsv41.extend(fx.m, gpa, &other, &.{5}, .last));
+    try testing.expectEqual(0, Link.failed);
+
+    try testing.expectError(error.DistLinkLost, dsv41.dsparkDraft(fx.m, gpa, fx.state(), 1));
+    try testing.expectEqual(1, Link.failed);
+
+    if (dsv41.extend(fx.m, gpa, fx.state(), &.{5}, .last)) |logits| {
+        _ = mlx.mlx_array_free(logits);
+        return error.TestExpectedError;
+    } else |_| {}
+    try testing.expectEqual(2, Link.sent);
+    try testing.expectEqual(2, Link.failed);
+
+    // A batch refuses a pair's host, so it is cleared here; the send itself fails partway.
+    const pair = fx.m.pair;
+    fx.m.pair = null;
+    defer fx.m.pair = pair;
+    try testing.expectError(error.DistLinkLost, dsv41.extendBatched(fx.m, gpa, &.{fx.state()}, &.{fx.m.state_gen}, &.{&.{5}}, false));
+    try testing.expectEqual(3, Link.failed);
+}
+
 fn nowUs() i64 {
     return iou.nowUsMonotonic(std.Io.Threaded.global_single_threaded.io());
 }

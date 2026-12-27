@@ -322,7 +322,7 @@ claude   <span class="c"># Claude Code now talks to your Mac</span></pre></div>
       <tr><td><span class="method m-get">GET</span><code>/metrics.json</code></td><td>The same figures as JSON — what the server's own live index-page panel polls.</td></tr>
     </table>
     <p>Recording happens once per request, never per token, so the metrics have no measurable effect on tokens/sec.</p>
-    <p>With <code>--api-key &lt;token&gt;</code> set, every request arriving from <b>another machine</b> must present the key — the OpenAI, Anthropic, and Ollama APIs, the index page, and the endpoints above. Any of these work:</p>
+    <p>With <code>--api-key &lt;token&gt;</code> set, every request arriving from <b>another machine</b> must present the key — the OpenAI, Anthropic, and Ollama APIs, the index page, and the endpoints above. (Another machine can connect only when the server runs with <code>--host 0.0.0.0</code> or LAN Sharing.) Any of these work:</p>
     <div class="code-doc"><pre>curl http://mac.local:11234/v1/models -H "Authorization: Bearer &lt;key&gt;"
 curl http://mac.local:11234/v1/models -H "x-api-key: &lt;key&gt;"
 curl "http://mac.local:11234/v1/models?api_key=&lt;key&gt;"</pre></div>

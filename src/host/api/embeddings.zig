@@ -493,7 +493,7 @@ fn embeddingPrompt(
                 if (!can_see) return .{ .reject = EMBED_NO_VISION_REJECT };
                 const url = imageUrlOfPart(part.object) orelse return .{ .reject = IMAGE_DECODE_REJECT };
                 const slot = try media.openImages();
-                if (!appendImageUrlContent(allocator, media.images(slot), url, image_vp)) return .{ .reject = IMAGE_DECODE_REJECT };
+                if (!appendImageUrlContent(allocator, media.images(slot), url, image_vp, &media.budget)) return .{ .reject = media.budget.refusal orelse IMAGE_DECODE_REJECT };
                 try items.append(allocator, .{ .image = media.imagesSlice(slot).? });
                 try ids.append(allocator, config.image_token_id);
             } else if (std.mem.eql(u8, kind, "video_url")) {
@@ -508,8 +508,8 @@ fn embeddingPrompt(
                     try urls.append(allocator, frame.string);
                 }
                 const slot = try media.openVideos();
-                appendVideoUrlContent(allocator, media.videos(slot), urls.items, video_vp);
-                const clips = media.videosSlice(slot) orelse return .{ .reject = VIDEO_DECODE_REJECT };
+                appendVideoUrlContent(allocator, media.videos(slot), urls.items, video_vp, &media.budget);
+                const clips = media.videosSlice(slot) orelse return .{ .reject = media.budget.refusal orelse VIDEO_DECODE_REJECT };
                 try items.append(allocator, .{ .video = &clips[0] });
                 try ids.append(allocator, config.video_token_id);
             } else if (std.mem.eql(u8, kind, "input_audio") or std.mem.eql(u8, kind, "audio_url")) {
