@@ -166,6 +166,29 @@ final class ToolsToggleLiveTests: XCTestCase {
         XCTAssertTrue(offered[3].isEmpty, "the resumed turn runs with Tools off: \(offered[3])")
     }
 
+    /// A quit or a crash between rounds keeps the calls already made: what they changed stays changed.
+    func testAToolRoundIsOnDiskBeforeTheNextReply() async throws {
+        let (dir, _) = try workspace()
+        let port = try startServer(script: [
+            ["tool": "shell", "args": ["command": "echo round-one"]],
+            ["content": "done", "delay": 3],
+        ])
+        let appState = AppState(startServerAtLaunch: false)
+        appState.server.port = port
+        appState.server.status = .running   // the fake answers in its place
+        let id = makeSession(appState: appState, dir: dir)
+
+        appState.chatEngine.runTurn(sessionId: id, userText: "say round-one", images: nil, videos: nil, audio: nil,
+                                    config: config(tools: true, mcp: false, dir: dir), approval: { _ in true })
+        try await waitUntil(20, "the second request") { requestCount() == 2 }
+
+        let disk = try ChatStore(path: ChatStore.defaultPath, legacyHistoryPath: nil, legacySidebar: nil).load()
+        let saved = disk.first { $0.id == id }?.messages ?? []
+        XCTAssertTrue(saved.contains { $0.toolCallId != nil && $0.content.contains("round-one") },
+                      "\(saved.map(\.content))")
+        appState.chatEngine.stop(sessionId: id)
+    }
+
     // MARK: - Stop
 
     private func messages(_ appState: AppState, _ id: UUID) -> [ChatMessage] {

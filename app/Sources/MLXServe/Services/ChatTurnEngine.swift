@@ -767,6 +767,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             userMsg.videos = videos
             userMsg.audio = audio
             appState.appendMessage(to: sessionId, message: userMsg)
+            appState.saveChatHistory()
         }
 
         let api = APIClient()
@@ -955,6 +956,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             userMsg.videos = videos
             userMsg.audio = audio
             appState.appendMessage(to: sessionId, message: userMsg)
+            appState.saveChatHistory()
         }
 
         let api = APIClient()
@@ -1609,6 +1611,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 handles.append(contentsOf: roundHandles)
                 appState.chatSessions[sIdx].messages[mIdx].processHandles = handles
             }
+            // The round's tools have already changed things; keep the record of it.
+            appState.saveChatHistory()
 
             // Stop if the model made no progress for several consecutive rounds
             // (every tool call failed/blocked) rather than grinding to the cap.

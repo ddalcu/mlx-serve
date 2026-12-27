@@ -724,6 +724,14 @@ class AppState: ObservableObject {
             }
         }
         loadChatHistory()
+        // A quit mid-turn ends it as Stop does, and keeps the transcript.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                               object: nil, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.chatEngine.stop()
+                self?.saveChatHistory()
+            }
+        }
         // Start background task scheduling (catch-up + timer arming). Notifications
         // route back here to resume paused runs / deep-link into the Tasks window.
         TaskNotifier.shared.appState = self
