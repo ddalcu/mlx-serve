@@ -148,7 +148,6 @@ pub fn archOf(cfg: anytype) Error!Arch {
             .full_interval = 1,
             .tie = cfg.tie_word_embeddings,
             .gate = false,
-            .decode_rows = MAX_P,
             .post_eps = if (post_eps > 0) post_eps else cfg.rms_norm_eps,
             .sandwich_norms = fieldOr(cfg, "norm_has_offset", true),
             .qk_norm_weightless = fieldOr(cfg, "qk_norm_weightless", true),
@@ -211,9 +210,10 @@ fn cacheVariant(buf: []u8, lanes: u32, decode_rows: u32, ctxs: []const u32, taps
 
 /// Lanes for a model on a Mac with `engines` Neural Engines: two split every layer when the shapes
 /// split and the model is not small (`q35.smallModel`): halving each engine's read then outweighs the
-/// wait between a layer's rounds.
+/// wait between a layer's rounds. Sandwich-norm packs (Muse) stay on one lane by default until two-lane
+/// execution is verified on a dual-ANE Ultra (`ANE_TEST_LANES=2` / explicit `Options.lanes = 2` still runs it).
 pub fn lanesFor(arch: Arch, engines: u32) u32 {
-    return if (engines >= 2 and arch.splits() and !q35.smallModel(arch)) 2 else 1;
+    return if (engines >= 2 and arch.splits() and !q35.smallModel(arch) and !arch.sandwich_norms) 2 else 1;
 }
 
 /// Run requests in order on this thread.
@@ -560,7 +560,9 @@ pub const Model = struct {
             self.weight_bytes += q35.unitBytes(arch, info.first, info.count, 1);
         }
         self.weight_bytes += @as(u64, arch.vocab) * (arch.hidden + 2);
-        if (self.dcfg) |dc| self.weight_bytes += dflash.programBytes(dc);
+        if (self.dcfg) |dc| for (self.dparts[0..self.dpart_count]) |pt| {
+            self.weight_bytes += dflash.partBytes(dc, pt);
+        };
         for (0..self.lanes) |l| {
             self.head_proc[l] = self.heads[l].function("head") catch return error.LoadFailed;
             self.head_raw_proc[l] = self.heads[l].function("head_raw") catch return error.LoadFailed;
@@ -766,7 +768,7 @@ pub const Model = struct {
         const a = self.arena.allocator();
         const json = std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ ddir, "config.json" }), a, .limited(1 << 20)) catch return error.NoDrafter;
         const dc = try dflash.parseConfig(a, json);
-        const want_rows = if (self.arch.sandwich_norms and dc.block > 0 and dc.block <= MAX_P) dc.block else self.arch.decode_rows;
+        const want_rows = if (dc.block > 0 and dc.block <= MAX_P and (!self.arch.hasLinear() or self.arch.dv >= dc.block)) dc.block else self.arch.decode_rows;
         if (dc.block != want_rows or dc.hidden != self.arch.hidden or dc.mask_token >= self.arch.vocab) return error.DrafterMismatch;
         for (dc.taps) |t| if (t + 1 >= self.arch.layers) return error.DrafterMismatch;
         var parts: [dflash.MAX_PARTS]dflash.Part = undefined;
@@ -2518,8 +2520,9 @@ test "arch: muse_glimmer sets sliding window, NoPE global layers, sandwich norms
     try testing.expect(!a.hasLinear() and a.hasSliding() and a.hasFullAttn());
     try testing.expect(a.isSliding(0) and !a.isSliding(3) and !a.isNoRope(0) and a.isNoRope(3));
     try testing.expect(a.sandwich_norms and a.separate_attn_gate and a.qk_norm_weightless and a.normed_embeddings);
-    try testing.expectEqual(@as(u32, 16), a.decode_rows);
+    try testing.expectEqual(P, a.decode_rows);
     try testing.expect(a.splits());
+    try testing.expectEqual(@as(u32, 1), lanesFor(a, 2));
     // 13 full layers @ 64K (832 MiB) + 39 sliding layers @ 2048 (78 MiB) = 910 MiB per slot.
     try testing.expectEqual(@as(u64, 910) << 20, loadBytes(a, 2) - loadBytes(a, 1));
     // Unsupported muse variants are refused.
@@ -2826,24 +2829,29 @@ test "pack on the ANE: speculative greedy equals plain greedy (ANE_TEST_PACK)" {
     defer m.deinit();
     const e = try Engine.open(m, io, 0);
     defer e.deinit();
-    const prompt = try testPrompt(testing.allocator, 200);
-    defer testing.allocator.free(prompt);
-    var want: [48]u32 = undefined;
-    try greedy(e, (try e.sync(prompt, null)).logits, want.len, &want);
-    if (e.drafter == null) return;
-    e.reset(true);
-    const s = try e.sync(prompt, null);
-    var got: std.ArrayList(u32) = .empty;
-    defer got.deinit(testing.allocator);
-    try got.append(testing.allocator, argmax(s.logits));
-    var prng = std.Random.DefaultPrng.init(1);
-    var cycles: usize = 0;
-    while (got.items.len < want.len) : (cycles += 1) {
-        const c = try e.cycle(got.items[got.items.len - 1], .{}, prng.random(), &.{});
-        try got.appendSlice(testing.allocator, c.tokens[0..c.n]);
+    const lens = if (m.arch.hasSliding()) [_]usize{ 200, m.arch.sliding_window + 400 } else [_]usize{ 200, 0 };
+    for (lens) |plen| {
+        if (plen == 0) continue;
+        e.reset(true);
+        const prompt = try testPrompt(testing.allocator, plen);
+        defer testing.allocator.free(prompt);
+        var want: [48]u32 = undefined;
+        try greedy(e, (try e.sync(prompt, null)).logits, want.len, &want);
+        if (e.drafter == null) continue;
+        e.reset(true);
+        const s = try e.sync(prompt, null);
+        var got: std.ArrayList(u32) = .empty;
+        defer got.deinit(testing.allocator);
+        try got.append(testing.allocator, argmax(s.logits));
+        var prng = std.Random.DefaultPrng.init(1);
+        var cycles: usize = 0;
+        while (got.items.len < want.len) : (cycles += 1) {
+            const c = try e.cycle(got.items[got.items.len - 1], .{}, prng.random(), &.{});
+            try got.appendSlice(testing.allocator, c.tokens[0..c.n]);
+        }
+        std.debug.print("speculative (prompt={d}): {d} tokens in {d} cycles\n", .{ plen, want.len, cycles });
+        try testing.expectEqualSlices(u32, &want, got.items[0..want.len]);
     }
-    std.debug.print("speculative: {d} tokens in {d} cycles\n", .{ want.len, cycles });
-    try testing.expectEqualSlices(u32, &want, got.items[0..want.len]);
 }
 
 test "pack on the ANE: a checkpoint taken mid-prefill restores its position's state (ANE_TEST_PACK)" {
@@ -2902,35 +2910,40 @@ test "pack on the ANE: a restored checkpoint continues like the live state (ANE_
     const e = try Engine.open(m, io, 0);
     defer e.deinit();
     e.useCache(&cache, 256);
-    const prompt = try testPrompt(a, 600);
-    defer a.free(prompt);
-    // Live: 24 greedy tokens, with a checkpoint after 16 as a finished request leaves one.
-    var live: [24]u32 = undefined;
-    var logits = (try e.sync(prompt, null)).logits;
-    for (&live, 0..) |*t, i| {
-        if (i == 16) e.checkpoint();
-        t.* = argmax(logits);
-        logits = try e.step(t.*);
-    }
-    // The same prompt again: from the checkpoint before its last `decode_rows` tokens.
-    e.reset(false);
-    const s2 = try e.sync(prompt, null);
-    try testing.expectEqual(prompt.len - m.arch.decode_rows, s2.cached);
-    logits = s2.logits;
-    for (live) |want| {
-        try testing.expectEqual(want, argmax(logits));
-        logits = try e.step(want);
-    }
-    // The prompt and 17 generated tokens: from the checkpoint at +16.
-    const p3 = try std.mem.concat(a, u32, &.{ prompt, live[0..17] });
-    defer a.free(p3);
-    e.reset(false);
-    const s3 = try e.sync(p3, null);
-    try testing.expectEqual(prompt.len + 16, s3.cached);
-    logits = s3.logits;
-    for (live[17..]) |want| {
-        try testing.expectEqual(want, argmax(logits));
-        logits = try e.step(want);
+    const lens = if (m.arch.hasSliding()) [_]usize{ 600, m.arch.sliding_window + 400 } else [_]usize{ 600, 0 };
+    for (lens) |plen| {
+        if (plen == 0) continue;
+        e.reset(true);
+        const prompt = try testPrompt(a, plen);
+        defer a.free(prompt);
+        // Live: 24 greedy tokens, with a checkpoint after 16 as a finished request leaves one.
+        var live: [24]u32 = undefined;
+        var logits = (try e.sync(prompt, null)).logits;
+        for (&live, 0..) |*t, i| {
+            if (i == 16) e.checkpoint();
+            t.* = argmax(logits);
+            logits = try e.step(t.*);
+        }
+        // The same prompt again: from the checkpoint before its last `decode_rows` tokens.
+        e.reset(false);
+        const s2 = try e.sync(prompt, null);
+        try testing.expectEqual(prompt.len - m.arch.decode_rows, s2.cached);
+        logits = s2.logits;
+        for (live) |want| {
+            try testing.expectEqual(want, argmax(logits));
+            logits = try e.step(want);
+        }
+        // The prompt and 17 generated tokens: from the checkpoint at +16.
+        const p3 = try std.mem.concat(a, u32, &.{ prompt, live[0..17] });
+        defer a.free(p3);
+        e.reset(false);
+        const s3 = try e.sync(p3, null);
+        try testing.expectEqual(prompt.len + 16, s3.cached);
+        logits = s3.logits;
+        for (live[17..]) |want| {
+            try testing.expectEqual(want, argmax(logits));
+            logits = try e.step(want);
+        }
     }
 }
 

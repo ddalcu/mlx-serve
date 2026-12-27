@@ -59,8 +59,6 @@ pub const Config = struct {
     taps: []const u32,
     group: u32,
     rank: u32,
-    /// Residual downscale inside the drafter to keep layer-0 activations in fp16 (256 for Qwen3.8).
-    resid_scale: f32 = RESID_SCALE,
 
     pub fn grp(self: Config) u32 {
         return self.nh / self.nkv;
@@ -84,10 +82,9 @@ pub fn parseConfig(a: std.mem.Allocator, json: []const u8) !Config {
     const d = dc.object;
     const rp = o.get("rope_parameters") orelse return error.BadDrafter;
     const taps_v = d.get("target_layer_ids") orelse return error.BadDrafter;
-    if (taps_v != .array) return error.BadDrafter;
+    if (taps_v != .array or taps_v.array.items.len == 0) return error.BadDrafter;
     const taps = try a.alloc(u32, taps_v.array.items.len);
     for (taps_v.array.items, taps) |v, *t| t.* = if (v == .integer and v.integer >= 0) @intCast(v.integer) else return error.BadDrafter;
-    const eps: f32 = @floatCast(num(o.get("rms_norm_eps")) orelse 1e-6);
     const c: Config = .{
         .hidden = try int(o.get("hidden_size")),
         .ffn = try int(o.get("intermediate_size")),
@@ -97,14 +94,12 @@ pub fn parseConfig(a: std.mem.Allocator, json: []const u8) !Config {
         .hd = try int(o.get("head_dim")),
         .window = try int(o.get("sliding_window")),
         .theta = num(if (rp == .object) rp.object.get("rope_theta") else null) orelse return error.BadDrafter,
-        .eps = eps,
+        .eps = @floatCast(num(o.get("rms_norm_eps")) orelse 1e-6),
         .block = try int(d.get("block_size")),
         .mask_token = try int(d.get("mask_token_id")),
         .taps = taps,
         .group = try int(d.get("conv_group_size")),
         .rank = try int(d.get("selector_rank")),
-        // Keep sqrt(eps)/resid_scale in normal fp16 (> 6.1e-5) for eps >= 1e-5 packs (Muse) while leaving Qwen3.8 at 256.
-        .resid_scale = if (eps >= 1e-5) 16.0 else RESID_SCALE,
     };
     if ((try int(d.get("conv_kernel_size"))) != 2 or (try int(d.get("selector_top_k"))) != TOP_K) return error.UnsupportedDrafter;
     if (c.block == 0 or c.block > MAX_R or c.hidden % c.group != 0 or c.nh % c.nkv != 0 or c.hd > 256 or c.rank > 512) return error.UnsupportedDrafter;
@@ -453,7 +448,7 @@ pub fn buildPart(prog: *Program, part: Part) !void {
         }
         if (is_first and !is_last) try outs.append(prog.allocator, try g.named(fused, "fused"));
         if (is_last) {
-            const h = try rmsHiddenNorm(g, x, norm.?, c.hidden, c.eps, c.resid_scale);
+            const h = try rmsHidden(g, x, norm.?, c.hidden, c.eps);
             try outs.append(prog.allocator, try g.named(try g.conv(h, try g.weight(sel.?), 1), "hp"));
             try outs.append(prog.allocator, try g.named(h, "hidden"));
         } else {
@@ -499,8 +494,7 @@ pub fn buildPart(prog: *Program, part: Part) !void {
 fn fuseFeat(g: *Builder, c: Config, fc_ws: []const Weight, hidden_norm: Blob.Entry, feats: []const Var) !Var {
     var acc = try lin(g, feats[0], fc_ws[0]);
     for (feats[1..], fc_ws[1..]) |f, w| acc = try g.add(acc, try lin(g, f, w));
-    if (c.resid_scale == RESID_SCALE) return rmsHidden(g, acc, hidden_norm, c.hidden, c.eps);
-    return rmsHiddenScaled(g, acc, hidden_norm, c.hidden, c.eps, 1.0 / FEAT_SCALE);
+    return rmsHidden(g, acc, hidden_norm, c.hidden, c.eps);
 }
 
 fn rmsHidden(g: *Builder, x: Var, w: Blob.Entry, n: u32, eps: f32) !Var {
@@ -509,27 +503,6 @@ fn rmsHidden(g: *Builder, x: Var, w: Blob.Entry, n: u32, eps: f32) !Var {
     const e = try g.constant(&.{ 1, 1, 1, 1 }, &.{eps});
     const ms = try g.add(try g.mean(try g.mul(xs, xs), &.{1}), try g.div(e, try g.mul(m, m)));
     return g.mul(try g.mul(xs, try g.rsqrt(ms, 0)), try g.constBlob(&.{ 1, n, 1, 1 }, w));
-}
-
-/// Dispatch to `rmsHidden` for Qwen3.8 (`resid_scale == RESID_SCALE`, keeping its Forge MIL identical)
-/// and `rmsHiddenScaled` for scaled-epsilon packs (`resid_scale != RESID_SCALE`, e.g. Muse).
-fn rmsHiddenNorm(g: *Builder, x: Var, w: Blob.Entry, n: u32, eps: f32, scale: f32) !Var {
-    if (scale == RESID_SCALE or scale == 1.0) return rmsHidden(g, x, w, n, eps);
-    return rmsHiddenScaled(g, x, w, n, eps, scale);
-}
-
-/// Scale-free RMSNorm on `x = x_true / scale`: divides `eps` by `scale^2` via `(sqrt(eps)/scale / m)^2`
-/// so downscaled residuals do not inflate `eps` by `scale^2` in fp16.
-fn rmsHiddenScaled(g: *Builder, x: Var, w: Blob.Entry, n: u32, eps: f32, scale: f32) !Var {
-    const m = try g.maxS(try g.max(try g.abs(x), &.{1}), 1e-4);
-    const xs = try g.div(x, m);
-    const sr = @sqrt(eps) / scale;
-    const mean_sq = try g.mean(try g.mul(xs, xs), &.{1});
-    const inv = if (sr >= 1e-4) blk: {
-        const r = try g.div(try g.constant(&.{ 1, 1, 1, 1 }, &.{sr}), m);
-        break :blk try g.rsqrt(try g.add(mean_sq, try g.mul(r, r)), 0);
-    } else try g.rsqrt(mean_sq, 1e-7);
-    return g.mul(try g.mul(xs, inv), try g.constBlob(&.{ 1, n, 1, 1 }, w));
 }
 
 fn rmsLast(g: *Builder, x: Var, w: Blob.Entry, len: u32, eps: f32) !Var {
@@ -597,12 +570,11 @@ fn layer(g: *Builder, c: Config, w: LayerW, x_in: Var, kc: Var, vc: Var, kx: Var
     const W = c.window;
     const r_cap = c.ingestRows();
     const grp = c.grp();
-    const rs = c.resid_scale;
     var x = x_in;
-    var n = try rmsHiddenNorm(g, x, w.in_ln, c.hidden, c.eps, if (first) 1.0 else rs);
-    // The residual is carried / resid_scale from here (Qwen3.8 layer 0's down projection reaches ~1.4e5,
-    // past fp16); layer 0's input norm reads the embeddings unscaled.
-    if (first and rs != 1.0) x = try g.mulS(x, 1.0 / rs);
+    var n = try rmsHidden(g, x, w.in_ln, c.hidden, c.eps);
+    // The residual is carried / RESID_SCALE from here (layer 0's down projection reaches ~1.4e5,
+    // past fp16); the norm above reads the embeddings unscaled.
+    if (first) x = try g.mulS(x, 1.0 / RESID_SCALE);
     try dbg(g, d_out, n, "d_n");
     var dyn = try lin(g, n, w.akp);
     try dbg(g, d_out, dyn, "d_dyn");
@@ -628,14 +600,14 @@ fn layer(g: *Builder, c: Config, w: LayerW, x_in: Var, kc: Var, vc: Var, kx: Var
     o = try g.reshape(try g.transpose(try g.reshape(o, &.{ c.nh, T, c.hd }), &.{ 0, 2, 1 }), &.{ 1, c.nh * c.hd, 1, T });
     try dbg(g, d_out, o, "d_o");
     // The residual scale goes on the projection's INPUT: its output would overflow before a later scale.
-    o = try lin(g, if (rs != 1.0) try g.mulS(o, 1.0 / rs) else o, w.o);
+    o = try lin(g, try g.mulS(o, 1.0 / RESID_SCALE), w.o);
     x = try g.add(x, try gconv(g, c, o, dyn, 1, w.abase[1], T));
     try dbg(g, d_out, x, "d_x1");
-    n = try rmsHiddenNorm(g, x, w.post_ln, c.hidden, c.eps, rs);
+    n = try rmsHidden(g, x, w.post_ln, c.hidden, c.eps);
     dyn = try lin(g, n, w.mkp);
     const m = try gconv(g, c, n, dyn, 0, w.mbase[0], T);
     const mlp_in = try g.mul(try tsilu(g, try lin(g, m, w.gate)), try lin(g, m, w.up));
-    const y = try lin(g, if (rs != 1.0) try g.mulS(mlp_in, 1.0 / rs) else mlp_in, w.down);
+    const y = try lin(g, try g.mulS(mlp_in, 1.0 / RESID_SCALE), w.down);
     return g.add(x, try gconv(g, c, y, dyn, 1, w.mbase[1], T));
 }
 
@@ -657,6 +629,13 @@ test "drafter config: the DFlash2 contract with its conv and selector" {
     try testing.expectEqualSlices(u32, &.{ 5, 19, 33, 47, 61 }, c.taps);
     try testing.expectEqual(@as(u32, 4), c.grp());
     try testing.expectEqual(@as(f64, 1e7), c.theta);
+    try testing.expectError(error.BadDrafter, parseConfig(arena.allocator(),
+        \\{"dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248070,
+        \\ "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": []},
+        \\ "head_dim": 128, "hidden_size": 5120, "intermediate_size": 17408, "num_attention_heads": 32,
+        \\ "num_hidden_layers": 5, "num_key_value_heads": 8, "rms_norm_eps": 1e-06,
+        \\ "rope_parameters": {"rope_theta": 10000000}, "sliding_window": 2048}
+    ));
 }
 
 test "selector walk: each row picks by unary + successor . (predecessor[prev] * hp), chaining prev" {

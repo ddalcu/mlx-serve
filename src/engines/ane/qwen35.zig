@@ -818,15 +818,15 @@ fn rmsHidden(g: *Builder, x: Var, w: Blob.Entry, A: Arch) !Var {
 fn rmsHiddenEps(g: *Builder, x: Var, w: Blob.Entry, A: Arch, eps_val: f32) !Var {
     const m = try g.maxS(try g.max(try g.abs(x), &.{1}), 1e-3);
     const xs = try g.div(x, m);
-    const mean_sq = try g.mean(try g.mul(xs, xs), &.{1});
+    // Emit `eps` before `mean_sq` when `eps_val >= 1e-6` so Qwen3.8/Qwen3 MIL stays byte-identical.
     // Sub-fp16 epsilons (e.g. post_norm_eps = 1e-8) round to 0 in fp16; compute (sqrt(eps) / m)^2 in normal fp16.
     const ms = if (eps_val >= 1e-6) blk: {
         const eps = try g.constant(&.{ 1, 1, 1, 1 }, &.{eps_val});
-        break :blk try g.add(mean_sq, try g.div(eps, try g.mul(m, m)));
+        break :blk try g.add(try g.mean(try g.mul(xs, xs), &.{1}), try g.div(eps, try g.mul(m, m)));
     } else blk: {
         const sr = try g.constant(&.{ 1, 1, 1, 1 }, &.{@sqrt(eps_val)});
         const r = try g.div(sr, m);
-        break :blk try g.add(mean_sq, try g.mul(r, r));
+        break :blk try g.add(try g.mean(try g.mul(xs, xs), &.{1}), try g.mul(r, r));
     };
     return g.mul(try g.mul(xs, try g.rsqrt(ms, 0)), try g.constBlob(&.{ 1, A.hidden, 1, 1 }, w));
 }
@@ -1299,10 +1299,11 @@ pub fn partRange(vocab: u32, parts: u32, i: u32) struct { lo: u32, hi: u32 } {
     return .{ .lo = i * step, .hi = @min(vocab, (i + 1) * step) };
 }
 
-/// The vocabulary rows of lane `lane`'s head program: the first or second half.
+/// The vocabulary rows of lane `lane`'s head program: the first or second half,
+/// split on a `HEAD_ALIGN` boundary so both lanes' parts stay 64-aligned.
 pub fn headHalf(vocab: u32, lane: u1, lanes: u32) struct { lo: u32, hi: u32 } {
     if (lanes == 1) return .{ .lo = 0, .hi = vocab };
-    const mid = vocab / 2;
+    const mid = @min(vocab, std.mem.alignForward(u32, vocab / 2, HEAD_ALIGN));
     return if (lane == 0) .{ .lo = 0, .hi = mid } else .{ .lo = mid, .hi = vocab };
 }
 
@@ -1374,21 +1375,34 @@ fn headBase(pack: *const Pack, prefix: []const u8, b: []u8) ![]const u8 {
 const testing = std.testing;
 
 test "head parts: every vocabulary row in exactly one part, aligned, at most 32768 rows and 96 MiB of weights" {
-    const v: u32 = 248320;
-    for ([_]u32{ 1024, 5120 }) |hidden| {
-        const n = headParts(v, hidden);
-        var covered: u32 = 0;
-        for (0..n) |i| {
-            const r = partRange(v, n, @intCast(i));
-            try testing.expectEqual(covered, r.lo);
-            try testing.expect(r.hi - r.lo <= 32768);
-            try testing.expectEqual(@as(u32, 0), r.lo % HEAD_ALIGN);
-            try testing.expect(@as(u64, r.hi - r.lo) * hidden <= 96 << 20);
-            covered = r.hi;
+    for ([_]struct { u32, u32 }{ .{ 248320, 1024 }, .{ 248320, 5120 }, .{ 202048, 6656 } }) |case| {
+        const v, const hidden = case;
+        for ([_]u32{ 1, 2 }) |lanes| {
+            var total: u32 = 0;
+            for (0..lanes) |lane| {
+                const half = headHalf(v, @intCast(lane), lanes);
+                try testing.expectEqual(total, half.lo);
+                try testing.expectEqual(@as(u32, 0), half.lo % HEAD_ALIGN);
+                const span = half.hi - half.lo;
+                const n = headParts(span, hidden);
+                var covered: u32 = 0;
+                for (0..n) |i| {
+                    const r = partRange(span, n, @intCast(i));
+                    try testing.expectEqual(covered, r.lo);
+                    try testing.expect(r.hi - r.lo <= 32768);
+                    try testing.expectEqual(@as(u32, 0), r.lo % HEAD_ALIGN);
+                    try testing.expectEqual(@as(u32, 0), (r.hi - r.lo) % HEAD_ALIGN);
+                    try testing.expect(@as(u64, r.hi - r.lo) * hidden <= 96 << 20);
+                    covered = r.hi;
+                }
+                try testing.expectEqual(span, covered);
+                total = half.hi;
+            }
+            try testing.expectEqual(v, total);
         }
-        try testing.expectEqual(v, covered);
     }
-    try testing.expectEqual(@as(u32, 8), headParts(v, 1024));
+    try testing.expectEqual(@as(u32, 8), headParts(248320, 1024));
+    try testing.expectEqual(@as(u32, 101056), headHalf(202048, 0, 2).hi);
 }
 
 /// A pack of random dense bf16 tensors for a tiny `A` under the prefix "model" (tests).
@@ -1673,7 +1687,7 @@ test "head program: each lane's half of the vocabulary, the partials added befor
         const out = try prog.take();
         defer std.heap.c_allocator.free(out.blob);
         try testing.expect(std.mem.indexOf(u8, out.text, "func head<ios18>(tensor<fp16, [1, 256, 1, 8]> x, tensor<fp16, [1, 256, 1, 8]> p0, tensor<fp16, [1, 256, 1, 8]> p1)") != null);
-        try testing.expect(std.mem.indexOf(u8, out.text, "tensor<fp16, [1, 500, 1, 8]> logits0") != null);
+        try testing.expect(std.mem.indexOf(u8, out.text, if (lane == 0) "tensor<fp16, [1, 512, 1, 8]> logits0" else "tensor<fp16, [1, 488, 1, 8]> logits0") != null);
         try testing.expect(std.mem.indexOf(u8, out.text, "func head_raw<ios18>(tensor<fp16, [1, 256, 1, 8]> x)") != null);
     }
 }

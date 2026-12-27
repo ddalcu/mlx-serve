@@ -12,6 +12,7 @@ const env = @import("../../env.zig");
 const build_options = @import("build_options");
 const abi = @import("../../abi/engine.zig");
 const model_mod = @import("../../sdk/config/model.zig");
+const quant_config = @import("../../sdk/config/quantization_config.zig");
 const book_mod = @import("../own_thread/book.zig");
 const logits = @import("../own_thread/logits.zig");
 const lm = @import("lm.zig");
@@ -93,9 +94,26 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             return model_mod.parseConfigLegacy(io, gpa, model_dir);
         }
 
+        /// Whether `<model_dir>/config.json` declares a foreign `quantization_config.quant_method`
+        /// (e.g. Meta's `fractional_q4`), refused before `aneAdmit` evicts RAM.
+        fn hasForeignQuant(model_dir: []const u8) bool {
+            const path = std.fs.path.join(gpa, &.{ model_dir, "config.json" }) catch return false;
+            defer gpa.free(path);
+            const data = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4 << 20)) catch return false;
+            defer gpa.free(data);
+            const parsed = std.json.parseFromSlice(std.json.Value, gpa, data, .{}) catch return false;
+            defer parsed.deinit();
+            return parsed.value == .object and quant_config.foreign(parsed.value.object);
+        }
+
         /// Dense qwen3_5, Qwen3, and muse_glimmer packs (`lm.archOf`).
         pub fn probe(model_dir: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
-            var cfg = parse(abi.items(u8, model_dir)) catch {
+            const dir = abi.items(u8, model_dir);
+            if (hasForeignQuant(dir)) {
+                out.* = abi.Verdict.refuse(.unsupported, "quantization_config names a foreign quant_method");
+                return false;
+            }
+            var cfg = parse(dir) catch {
                 out.* = abi.Verdict.refuse(.unsupported, "no readable config.json in the pack");
                 return false;
             };
@@ -115,7 +133,9 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
         fn loadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
             const settings = parseSettings(abi.items(u8, o.settings_json)) catch return abi.Verdict.refuse(.unsupported, "settings_json does not parse");
             defer settings.deinit();
-            var cfg = parse(abi.items(u8, o.model_dir)) catch return abi.Verdict.refuse(.unsupported, "no readable config.json in the pack");
+            const dir = abi.items(u8, o.model_dir);
+            if (hasForeignQuant(dir)) return abi.Verdict.refuse(.unsupported, "quantization_config names a foreign quant_method");
+            var cfg = parse(dir) catch return abi.Verdict.refuse(.unsupported, "no readable config.json in the pack");
             defer cfg.deinit(gpa);
             const arch = B.archOf(&cfg) catch return abi.Verdict.refuse(.unsupported, "does not run on the Neural Engine: dense qwen3_5, Qwen3, and muse_glimmer packs only");
             bytes.* = B.loadBytes(arch, settings.value.slots);
@@ -513,6 +533,28 @@ test "ane adapter: bias, penalties and logprobs on the host rows; EOS from the c
     _ = Fake.table.submit(e, 2, &.{ .prompt = abi.span(u32, &prompt), .max_tokens = 3, .sampling = .{ .temperature = 0, .presence_penalty = 2 } }, pen.sink());
     pen.wait();
     try testing.expectEqualSlices(u32, &.{ 50, 104, 105 }, pen.toks.items);
+}
+
+test "ane adapter: probe and loadBytes refuse foreign quant_method before RAM admission" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"muse_glimmer","quantization_config":{"quant_method":"fractional_q4"},
+        \\ "text_config":{"model_type":"muse_glimmer_text","hidden_size":6656,"intermediate_size":19968,
+        \\  "num_hidden_layers":4,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,
+        \\  "vocab_size":202048,"sliding_window":2048,
+        \\  "layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"]}}
+    });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    const R = Adapter(lm, testing.allocator);
+    var v: abi.Verdict = .{};
+    try testing.expect(!R.table.probe(abi.span(u8, dir), .{}, &v));
+    try testing.expectEqual(.unsupported, v.code);
+    const host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
+    const o: abi.Open = .{ .model_dir = abi.span(u8, dir), .model_type = .{}, .config_json = .{}, .context = 0, .max_concurrent = 1, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
+    var bytes: u64 = 0;
+    try testing.expectEqual(.unsupported, R.table.load_bytes(&o, &bytes).code);
 }
 
 // ── against a real pack on the Neural Engine (`MLX_SERVE_TEST_ANE_MODEL`; skipped without it)
