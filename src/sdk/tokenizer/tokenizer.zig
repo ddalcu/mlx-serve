@@ -611,14 +611,13 @@ pub const Tokenizer = struct {
 
     /// Single-token counterpart to `decode(allocator, &.{id}, false)` that appends directly into
     /// caller-owned `out` (reusing its capacity), avoiding per-token heap allocations once warmed.
+    /// A byte token appends its raw byte: the caller joins the character (`Utf8Carry`).
     pub fn decodeAppend(self: *const Tokenizer, allocator: std.mem.Allocator, id: u32, out: *std.ArrayList(u8)) !void {
         switch (self.tok_type) {
             .sentencepiece_bpe => {
                 const token = self.id_to_token.get(id) orelse return;
                 if (self.byte_fallback_decode) {
-                    if (byteTokenValue(token)) |b| {
-                        return if (b < 0x80) out.append(allocator, b) else out.appendSlice(allocator, "\xef\xbf\xbd");
-                    }
+                    if (byteTokenValue(token)) |b| return out.append(allocator, b);
                 }
                 try appendSentencePieceBytes(allocator, out, token);
             },
@@ -1276,13 +1275,17 @@ test "Tokenizer.decodeAppend matches decode bit-for-bit across all tokenizer typ
         try addTok(&tok, a, 3, "<0xF0>");
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
-        for ([_]u32{ 1, 2, 3, 999 }) |id| {
+        for ([_]u32{ 1, 2, 999 }) |id| {
             const expected = try tok.decode(a, &.{id}, false);
             defer a.free(expected);
             buf.clearRetainingCapacity();
             try tok.decodeAppend(a, id, &buf);
             try testing.expectEqualStrings(expected, buf.items);
         }
+        // A byte token is part of a character: it appends raw for the caller to join.
+        buf.clearRetainingCapacity();
+        try tok.decodeAppend(a, 3, &buf);
+        try testing.expectEqualStrings("\xf0", buf.items);
     }
     {
         var tok = Tokenizer.initEmptyForTests(a, .wordpiece);
