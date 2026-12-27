@@ -985,7 +985,7 @@ fn buildSwaMask(
     s: mlx.mlx_stream,
 ) !?mlx.mlx_array {
     // Skip when KV fits entirely inside the bidirectional window for the query.
-    if (kv_len <= window and query_offset + 1 <= kv_len + window) return null;
+    if (kv_len <= window and query_offset < window) return null;
 
     // q_idx = query_offset (scalar); k_idx = arange(kv_len)
     var k_idx = mlx.mlx_array_new();
@@ -1156,10 +1156,12 @@ fn layerForward(
     defer if (mask_owned) |m| {
         _ = mlx.mlx_array_free(m);
     };
+    // The view's row 0 is not position 0 behind a sliding ring or a window-sized read span.
+    const query_row = rope_offset - (@as(c_int, @intCast(tgt_entry.offset)) - kv_len);
     mask_owned = if (layer.layer_type == .sliding_attention)
-        try buildSwaMask(rope_offset, kv_len, @intCast(self.config.sliding_window), s)
+        try buildSwaMask(query_row, kv_len, @intCast(self.config.sliding_window), s)
     else
-        try buildFullMask(rope_offset, kv_len, s);
+        try buildFullMask(query_row, kv_len, s);
 
     // SDPA
     const scale: f32 = 1.0; // Gemma 4 uses scale=1.0 (q_norm absorbs it)
