@@ -104,30 +104,16 @@ pub var g_lan_discover: bool = false;
 /// proxied with the provider's key. Started by `serve()` beside the LAN.
 pub var g_providers: ?*providers_mod.Providers = null;
 
-/// Should boot print the open-bind warning? True only when serve mode is about
-/// to listen on a non-loopback address the user never chose: no explicit
-/// `--host` (the default is still 0.0.0.0) and no `--lan-share` (which needs
-/// the wide bind). A future release flips the default to 127.0.0.1 — at which
-/// point the host check silences this without a code change.
-pub fn shouldWarnOpenBind(host_explicit: bool, lan_share: bool, host: []const u8) bool {
-    if (host_explicit or lan_share) return false;
-    return !(std.mem.startsWith(u8, host, "127.") or
-        std.mem.eql(u8, host, "::1") or
-        std.mem.eql(u8, host, "localhost"));
+/// The bind address: `--host` when given, else this machine only; `--lan-share` needs the network.
+pub fn bindHost(explicit: ?[]const u8, lan_share: bool) []const u8 {
+    return explicit orelse if (lan_share) "0.0.0.0" else "127.0.0.1";
 }
 
-test "shouldWarnOpenBind: warn only on an UNCHOSEN non-loopback bind" {
-    // Default bind (0.0.0.0, nobody asked) → warn: a first-launch user is
-    // serving whatever network the laptop joins.
-    try std.testing.expect(shouldWarnOpenBind(false, false, "0.0.0.0"));
-    // Someone who CHOSE the bind is not nagged — explicit --host (any value)…
-    try std.testing.expect(!shouldWarnOpenBind(true, false, "0.0.0.0"));
-    // …or --lan-share, which needs the wide bind by design.
-    try std.testing.expect(!shouldWarnOpenBind(false, true, "0.0.0.0"));
-    // Loopback defaults never warn (the future 127.0.0.1 default).
-    try std.testing.expect(!shouldWarnOpenBind(false, false, "127.0.0.1"));
-    try std.testing.expect(!shouldWarnOpenBind(false, false, "localhost"));
-    try std.testing.expect(!shouldWarnOpenBind(false, false, "::1"));
+test "bindHost: this machine only unless --host or --lan-share opens it" {
+    try std.testing.expectEqualStrings("127.0.0.1", bindHost(null, false));
+    try std.testing.expectEqualStrings("0.0.0.0", bindHost(null, true));
+    try std.testing.expectEqualStrings("0.0.0.0", bindHost("0.0.0.0", false));
+    try std.testing.expectEqualStrings("127.0.0.1", bindHost("127.0.0.1", true));
 }
 
 const io_util = @import("../../sdk/util/io_util.zig");

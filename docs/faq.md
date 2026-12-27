@@ -68,7 +68,7 @@ If your test gate needs exact-string matches, run it with this recipe. Making th
 
 ## Where does my data go?
 
-Nowhere off your machines. Everything runs locally — no analytics, no telemetry, no cloud calls. The HTTP server listens on your local network interface by default (`--host 0.0.0.0`) so your own devices can reach it; set `--host 127.0.0.1` to make it strictly local, or `--api-key` to gate every non-localhost request. With LAN Sharing on, prompts sent to a shared model travel only across your local network to the Mac hosting that model. Open source under MIT.
+Nowhere off your machines. Everything runs locally — no analytics, no telemetry, no cloud calls. The HTTP server answers this machine only by default; to reach it from your other devices, start it with `--host 0.0.0.0` (in the app: Settings ▸ Server ▸ Host) and set `--api-key` to gate every non-localhost request. With LAN Sharing on, prompts sent to a shared model travel only across your local network to the Mac hosting that model. Open source under MIT.
 
 ## How do I update?
 

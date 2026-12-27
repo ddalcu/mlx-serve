@@ -29,7 +29,7 @@ Loading + residency:
 - **A reload FREES retained CPU state off-mutex while `.loading`** (`releaseRetainedCpuState`): a refcount-less reader takes the mutex AND skips `.loading` entries.
 - **Embedded engines** (llama.cpp, the Neural Engine) are reached only through their `abi/engine.zig` tables (`src/host/engines/`), each on its own thread: one llama.cpp sequence per request (`session_claims` ≤ `Info.max_concurrent`); the context is the owner's record, decided from the engine's `context_for` and confirmed with what it opened (the stub's dims are a placeholder no MLX sizer may bill); the `Tokenizer` is a STUB — count via `server.encodeText`, stop on the ENGINE's set (`Info.eos`, #667); embeddings refuse by NAME; a llama trim is FALLIBLE (cold-prefill on refusal). Guard: `tests/test_llama_gguf.sh`.
 - **An embedding SUB-BATCH is its own forward** (cache reset per sub-batch). Guard: `tests/test_embeddings.sh` [4c].
-- **A READY model never advertises LESS than its stub** (`readyHasChat`). Default bind 0.0.0.0 WARNS (`shouldWarnOpenBind`).
+- **A READY model never advertises LESS than its stub** (`readyHasChat`).
 - **One port, one server** (`listenExclusive`): std's `reuse_address` also sets SO_REUSEPORT (a second instance stole the port); macOS clears it after bind, Linux (which joins the reuseport group AT bind) never sets it (`listenExclusiveLinux`).
 
 Memory bills + admission:

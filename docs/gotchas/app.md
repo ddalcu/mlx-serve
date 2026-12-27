@@ -127,8 +127,9 @@ is staged and checked by every packager.
 Defect: (design traps) only the VM-owning process can open vsock, so TUIs ride dropbear baked into the image over a
 dedicated forwarder. Without a devpts mount every PTY session dies while tty-less ssh works; the general forwarder
 must skip port 22; the guest reaches the host via the per-boot NAT gateway (configs sed'd at boot, with the real API
-key: guest traffic is not loopback); every re-pull changes dropbear's host key at the same port, so known_hosts is
-app-owned and reset per boot.
+key: a `0.0.0.0` server sees a non-loopback peer; a server bound to this Mac only is reached through
+`SandboxHostRelay`); every re-pull changes dropbear's host key at the same port, so known_hosts is app-owned and
+reset per boot.
 
 ### Sandbox terminals: an unmount is a SIGTERM; configure agents from their save path
 Defect: switching to the Activity tab killed a live pi session; hermes ignored a config written from its docs. Cause:

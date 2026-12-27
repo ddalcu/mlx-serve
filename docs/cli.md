@@ -50,7 +50,7 @@ mlx-serve --serve --model-dir ~/.mlx-serve/models
 mlx-serve --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --serve
 ```
 
-`mlx-serve --help` lists every flag. Defaults are `--host 0.0.0.0 --port 11234`.
+`mlx-serve --help` lists every flag. Defaults are `--host 127.0.0.1 --port 11234`: the server answers this machine only, and `--host 0.0.0.0` lets other devices and containers connect.
 
 ## One-shot, without a server
 
@@ -71,7 +71,7 @@ A size flag (`N{KB,MB,GB}`) counts in powers of 1024: a bare `N` is GB, `NB` is 
 | `--glp FILE` | off | Steer the model with a GLP control vector ([spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)): a GGUF v3 file of per-layer unit directions, `direction.N` for layer `N`, project mode, so a request naming `<model>+glp` runs `h <- h - alpha (h . d) d` at each steered layer (the plain name stays stock) ([api.md](api.md#glp-control-vector)). Served on `qwen4_exp` packs (Qwen3.8-Flash-Next, Qwen4, Qwen4-MoE) at `residual_stream_post_layer` and on DeepSeek-V4.1 at `hc_fold_pre_engram`; needs `--model`. A file the reader cannot apply as written (mode, hook, rank, version, a non-unit or corrupt direction) stops the launch; a vector of another width or past the model's depth, a model whose plugin takes no vector, and every engine beside MLX are refused at the load, each by name: never served unsteered. A vector keeps its own SSD cache namespace |
 | `--glp-alpha X` | the file's `glp.alpha_default` | Strength of `--glp`: 1.0 removes the component exactly, 0 is the stock model bit for bit. Needs `--glp` |
 | `--serve` | on unless `--prompt` | Start the HTTP server (implied; kept for older scripts) |
-| `--host ADDR` | `0.0.0.0` | Bind address: an IPv4 address or `localhost` (`0.0.0.0` = all interfaces, `127.0.0.1` = strictly local) |
+| `--host ADDR` | `127.0.0.1` | Bind address: an IPv4 address or `localhost`. The default answers this machine only; `0.0.0.0` answers every interface (add `--api-key` on a network you do not trust) |
 | `--port N` | `11234` | Port for the HTTP server |
 | `--prompt TEXT` | none | Run one prompt offline and exit (no server) |
 | `--max-tokens N` | `100` | Maximum tokens to generate |
@@ -119,12 +119,12 @@ A size flag (`N{KB,MB,GB}`) counts in powers of 1024: a bare `N` is GB, `NB` is 
 | `--prefix-cache-mem N{KB,MB,GB}` | `2 GB`, or one session at the working context on hybrid (Qwen3.5+, GLM-5.3-Flash, Nemotron-H, LFM2, Ling), sliding-ring (Laguna, gpt-oss, Gemma 4) and qwen4_exp models when larger | Shared-prefix KV cache memory cap. A model's `prefix_cache_mem` in `model-settings.json` outranks it and applies to a loaded model without a restart |
 | `--prefix-cache-disk N{MB,GB}` | off | SSD tier: prefixes survive restarts (11K-token restart TTFT 5.9 s → 0.7 s). One server per model uses it: a second one runs without it |
 | `--cache-transfer` | off | Opt-in peer KV-cache export/import over HTTP and macOS Thunderbolt 5 RDMA ([api.md](api.md#kv-cache-transfer)) for loopback peers only; respects `--api-key-strict` |
-| `--cache-transfer-key-file PATH` | off | Opt-in peer KV-cache transfer from any IP via `Authorization: Bearer <key>` ([api.md](api.md#kv-cache-transfer)). Same file rules as `--ablation-key-file` (owner, mode 0600, at least 32 bytes), must differ from `--api-key`, never loopback-exempt |
+| `--cache-transfer-key-file PATH` | off | Opt-in peer KV-cache transfer from any IP via `Authorization: Bearer <key>` ([api.md](api.md#kv-cache-transfer)). Same file rules as `--ablation-key-file` (owner, mode 0600, at least 32 bytes), must differ from `--api-key`, never loopback-exempt. Another machine also needs `--host 0.0.0.0` |
 | `--shutdown-persist-secs N` | `45` | On SIGTERM, finish writing the SSD-tier slices not yet on disk for at most N seconds, then exit; 0 disables. Under launchd, set `ExitTimeOut` above it |
 | `--metrics` | off | Prometheus `/metrics` + live dashboard panel on `/` |
 | `--strict-model-ids` | off | A `model` this server does not serve is a 404 `model_not_found` (Anthropic `not_found_error` on `/v1/messages`, Ollama `{"error"}` on `/api/`) instead of the default model's answer; an omitted `model`, `"mlx-serve"` and Model Settings aliases still mean the default |
-| `--api-key KEY` | none | Require a key for non-localhost requests (localhost stays open) |
-| `--lan-share <all\|id,...>` | off | Share the listed models (or all) with your local network over Bonjour — only inference is exposed, model management stays host-local |
+| `--api-key KEY` | none | Require a key for non-localhost requests (localhost stays open); it does not open the port, `--host` does |
+| `--lan-share <all\|id,...>` | off | Share the listed models (or all) with your local network over Bonjour — only inference is exposed, model management stays host-local. Binds `0.0.0.0` unless `--host` says otherwise |
 | `--lan-discover` | off | Discover models other Macs share: they appear in `/v1/models` as `model@peer` and requests proxy to that Mac |
 | `--lan-name NAME` | hostname | The Bonjour name other Macs see |
 | `--dist pipeline\|tensor` | off | Serve `--dist-model` across this Mac and a second one over Thunderbolt 5 RDMA: `pipeline` gives each Mac a run of layers (Qwen3.8-Flash-Next, DeepSeek-V4.1), `tensor` gives each half of every MoE expert (Flash Next; DeepSeek-V4.1 its attention heads too); with a MiniMax-H3 pack each video step's rows are split instead, when that is faster. The other Mac runs `mlx-serve worker --coordinator IP:PORT --device rdma_enX` and finds the same model in its own library. On macOS the worker needs Local Network access (Privacy & Security): a worker started from an ssh shell can run for hours before macOS re-checks the connection and drops it, so start it from launchd or the app |

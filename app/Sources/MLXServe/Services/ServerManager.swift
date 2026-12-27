@@ -241,6 +241,7 @@ class ServerManager: ObservableObject {
         }
         port = options.port
         api.host = options.host
+        AgentSandbox.shared.setLocalServer(port: ServerOptions.isThisMacOnly(options.bindHost) ? options.port : nil)
         APIClient.localKey = options.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         status = .starting
         lastError = ""
@@ -353,6 +354,8 @@ class ServerManager: ObservableObject {
             }
         }
         process = nil
+        // The guest's relay must not forward to whatever takes the port next.
+        AgentSandbox.shared.setLocalServer(port: nil)
         status = .stopped
         modelInfo = nil
         // `residentChatModel` falls back to `allModels.first { loaded }` when
