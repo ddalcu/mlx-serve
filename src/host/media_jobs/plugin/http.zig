@@ -83,7 +83,7 @@ pub fn advance(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *
         for (inputs.items) |b| allocator.free(b);
         inputs.deinit(allocator);
     }
-    try collectInputs(allocator, body, t.modality, &inputs);
+    try collectInputs(allocator, body, t.modality, e.caps.edit_ref_cap, &inputs);
     const spans = try allocator.alloc(abi.Str, inputs.items.len);
     defer allocator.free(spans);
     for (inputs.items, spans) |b, *s| s.* = .of(b);
@@ -320,8 +320,9 @@ fn routeHint(e: *const Engine, route: gen.GenRoute) ?[]const u8 {
 
 /// The uploads in body order, base64-decoded (a WebP arrives as a PNG of the same pixels): image = `image` then each
 /// `ref_images` entry, mesh = `image` then each `images` entry. An entry that is not a base64 string arrives empty:
-/// the plugin names it, in its own order of checks.
-fn collectInputs(a: std.mem.Allocator, body: []const u8, modality: abi.Modality, out: *std.ArrayList([]u8)) !void {
+/// the plugin names it, in its own order of checks. So does one past `cap` uploads (16 when the pack names none):
+/// the plugin counts it in its own refusal, and it is never decoded.
+fn collectInputs(a: std.mem.Allocator, body: []const u8, modality: abi.Modality, cap: u32, out: *std.ArrayList([]u8)) !void {
     if (modality != .image and modality != .mesh) return;
     const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return; // the plugin names a bad body
     defer parsed.deinit();
@@ -330,7 +331,8 @@ fn collectInputs(a: std.mem.Allocator, body: []const u8, modality: abi.Modality,
     if (o.get("image")) |v| try out.append(a, try decoded(a, v));
     const list = o.get(if (modality == .image) "ref_images" else "images") orelse return;
     if (list != .array) return;
-    for (list.array.items) |v| try out.append(a, try decoded(a, v));
+    const limit: usize = if (cap > 0) cap else 16;
+    for (list.array.items) |v| try out.append(a, if (out.items.len < limit) try decoded(a, v) else try a.alloc(u8, 0));
 }
 
 fn decoded(a: std.mem.Allocator, v: std.json.Value) ![]u8 {
@@ -1093,4 +1095,19 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(lora_bad);
     try testing.expect(std.mem.startsWith(u8, lora_bad, "HTTP/1.1 400 "));
     try testing.expect(std.mem.indexOf(u8, lora_bad, "out_of_memory") == null);
+}
+
+// Uploads past what the model takes are counted, so its own refusal names them, and never decoded.
+test "plugin arm: reference images past the pack's count arrive empty" {
+    const a = testing.allocator;
+    const body = "{\"image\":\"aGk=\",\"ref_images\":[\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\"]}";
+    var inputs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (inputs.items) |b| a.free(b);
+        inputs.deinit(a);
+    }
+    try collectInputs(a, body, .image, 0, &inputs);
+    try testing.expectEqual(@as(usize, 21), inputs.items.len);
+    for (inputs.items[0..16]) |b| try testing.expectEqualStrings("hi", b);
+    for (inputs.items[16..]) |b| try testing.expectEqual(@as(usize, 0), b.len);
 }
