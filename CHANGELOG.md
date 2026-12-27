@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A large request waiting for memory is no longer passed over forever by newer small ones.**
+
+- **Disconnecting a streaming request mid-reply keeps its prompt and answer cached** for the next turn.
+
+- **Non-streaming requests stop generating at their stop string** instead of running on to the limit.
+
 - **Cancelling a media bundle download keeps models you already had**: cancelling an LTX download deleted an installed Gemma 3 12B.
 
 - **Quitting or a crash in the middle of a reply or agent run no longer loses your prompt and what the run had done.**
