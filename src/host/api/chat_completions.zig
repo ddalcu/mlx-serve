@@ -250,7 +250,7 @@ pub fn handleChatCompletions(
                             continue;
                         };
                         const n = media.images(img_slot).items.len;
-                        if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFromConfig(config))) image_decode_failed = true;
+                        if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFromConfig(config), &media.budget)) image_decode_failed = true;
                         for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
                     } else if (std.mem.eql(u8, ptype.string, "video_url")) {
                         // A video is, on the wire, an ordered array of already-
@@ -267,7 +267,7 @@ pub fn handleChatCompletions(
                             if (f == .string) frame_urls.append(allocator, f.string) catch continue;
                         }
                         const before = media.videos(vid_slot).items.len;
-                        appendVideoUrlContent(allocator, media.videos(vid_slot), frame_urls.items, visionPreprocFromConfig(config));
+                        appendVideoUrlContent(allocator, media.videos(vid_slot), frame_urls.items, visionPreprocFromConfig(config), &media.budget);
                         // The rate the client sampled the frames at (a plugin tower's timestamps read it).
                         if (vid_obj.object.get("fps")) |f| if (media.videos(vid_slot).items.len > before) {
                             const rate: f64 = switch (f) {
@@ -378,6 +378,11 @@ pub fn handleChatCompletions(
         });
     }
 
+    if (media.budget.refusal) |why| {
+        log.warn("POST /v1/chat/completions -> 400 ({s})\n", .{why});
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
+        return;
+    }
     if (image_decode_failed) {
         log.warn("POST /v1/chat/completions -> 400 (undecodable image)\n", .{});
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", IMAGE_DECODE_REJECT, 400);

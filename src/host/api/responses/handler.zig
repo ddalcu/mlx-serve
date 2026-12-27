@@ -577,6 +577,11 @@ fn handleResponsesInner(
     };
     defer pi.deinit();
 
+    if (pi.media_budget.refusal) |why| {
+        log.warn("POST /v1/responses -> 400 ({s})\n", .{why});
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
+        return;
+    }
     if (pi.image_decode_failed) {
         log.warn("POST /v1/responses -> 400 (undecodable image)\n", .{});
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", IMAGE_DECODE_REJECT, 400);

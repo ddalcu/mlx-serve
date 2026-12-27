@@ -381,7 +381,7 @@ pub fn handleAnthropicMessages(
                                 for (result_arr.items) |part| {
                                     lines += partLines(part, &.{"text"}, part_sep);
                                     const n = media.images(result_imgs).items.len;
-                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config))) image_decode_failed = true;
+                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config), &media.budget)) image_decode_failed = true;
                                     for (media.images(result_imgs).items[n..]) |*img| img.text_lines = lines;
                                 }
                             },
@@ -407,7 +407,7 @@ pub fn handleAnthropicMessages(
                                 if (msg_text.items.len > 0) try msg_text.appendSlice(allocator, part_sep);
                                 try msg_text.appendSlice(allocator, text);
                             }
-                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config))) {
+                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config), &media.budget)) {
                             image_decode_failed = true;
                         }
                         for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
@@ -518,6 +518,11 @@ pub fn handleAnthropicMessages(
 
     if (try chat_mod.foldSystemMessages(allocator, &messages, true)) |joined| try content_allocs.append(allocator, joined);
 
+    if (media.budget.refusal) |why| {
+        log.warn("POST /v1/messages -> 400 ({s})\n", .{why});
+        try sendAnthropicError(allocator, stream, "invalid_request_error", why, 400);
+        return;
+    }
     if (image_decode_failed) {
         log.warn("POST /v1/messages -> 400 (undecodable image)\n", .{});
         try sendAnthropicError(allocator, stream, "invalid_request_error", IMAGE_DECODE_REJECT, 400);
