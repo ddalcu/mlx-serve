@@ -9,6 +9,10 @@
 - **LTX video refuses a request it cannot fit, by name**, instead of crashing the server (also for H3 sizes past the response cap).
 
 - **A guided LTX video loads its text encoder once instead of twice.**
+- **Requests under a cache group, runtime adapter, `+glp` or ablation variant now reuse their own prefix cache** instead of prefilling every turn from scratch.
+
+- **A second server sharing an SSD prefix-cache directory now runs without the disk tier** instead of overwriting the first one's entries.
+
 - **A video is limited to 768 frames and a request's decoded images and frames to a quarter of the Mac's memory**, and Qwen video decoding uses far less memory.
 
 - **An image more than 200 times longer than it is wide is refused by name** on Qwen-family vision, LFM3 and Ming-Image edits, and very thin images no longer overshoot the LFM2-VL and Nemotron size caps.
