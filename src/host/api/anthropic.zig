@@ -62,6 +62,7 @@ const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking
 const schemaMasksThinking = @import("../chat/reasoning/request.zig").schemaMasksThinking;
 const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const splitNonStreamResponse = @import("../chat/reasoning/request.zig").splitNonStreamResponse;
+const StopWatch = @import("../chat/reasoning/request.zig").StopWatch;
 const continuationRejectReason = @import("request_text.zig").continuationRejectReason;
 const joinedTextParts = @import("request_text.zig").joinedTextParts;
 const partLines = @import("request_text.zig").partLines;
@@ -974,7 +975,9 @@ fn handleAnthropicNonStreaming(
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
     // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, stream);
+    var watch = StopWatch.forChat(stop_sequences, rp, enable_thinking, has_tools, sampling);
+    defer watch.deinit(allocator);
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, &watch, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
 

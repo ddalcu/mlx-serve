@@ -62,6 +62,7 @@ const schemaMasksThinking = @import("../../chat/reasoning/request.zig").schemaMa
 const resolveReasoningPolicy = @import("../../chat/reasoning/request.zig").resolveReasoningPolicy;
 const splitFromStreamGate = @import("../../chat/reasoning/request.zig").splitFromStreamGate;
 const splitNonStreamResponse = @import("../../chat/reasoning/request.zig").splitNonStreamResponse;
+const StopWatch = @import("../../chat/reasoning/request.zig").StopWatch;
 const SplitResponse = @import("../../chat/reasoning/request.zig").SplitResponse;
 const requestCacheKey = @import("../request_text.zig").requestCacheKey;
 const echoModelName = @import("../request_text.zig").echoModelName;
@@ -1156,7 +1157,9 @@ fn handleResponsesInner(
         const slot_mrope = mm.mrope;
         mm.mrope = .{};
         // Propagates to `handleResponses`' one error arm, shared with the streaming half.
-        result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, mm.media, cache_key, slot_mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, stream);
+        var watch = StopWatch.forChat(stop_sequences.items, rp, enable_thinking, active_has_tools, sampling);
+        defer watch.deinit(allocator);
+        result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, mm.media, cache_key, slot_mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, &watch, stream);
     }
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);

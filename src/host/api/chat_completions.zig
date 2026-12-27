@@ -40,6 +40,7 @@ const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const messageReasoningFromObj = @import("../chat/reasoning/request.zig").messageReasoningFromObj;
 const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const splitNonStreamResponse = @import("../chat/reasoning/request.zig").splitNonStreamResponse;
+const StopWatch = @import("../chat/reasoning/request.zig").StopWatch;
 pub const splitConstrainedResponse = @import("../chat/reasoning/request.zig").splitConstrainedResponse;
 const armThinkBound = @import("../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../chat/reasoning/request.zig").armToolForce;
@@ -1137,7 +1138,10 @@ fn handleNonStreamingGeneration(
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto or speech != null);
     // Propagates to `handleChatCompletions`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, logprobs_n, false, kv_quant_override, kv_attn_explicit, if (speech != null) .{ .speech = .{} } else if (rp.atomic.active()) .token_ids else .text, stream);
+    var watch = StopWatch.forChat(stop_sequences, rp, enable_thinking, has_tools, sampling);
+    defer watch.deinit(allocator);
+    // A spoken reply's frames are not its text.
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, logprobs_n, false, kv_quant_override, kv_attn_explicit, if (speech != null) .{ .speech = .{} } else if (rp.atomic.active()) .token_ids else .text, if (speech != null) null else &watch, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
     defer if (result.logprobs) |lps| {

@@ -31,6 +31,7 @@ pub const table: host.Api = .{
     .submit = submit,
     .complete = complete,
     .cancel = cancel,
+    .cancel_at_stop = cancelAtStop,
     .ensure_loaded = ensureLoaded,
     .release = scheduler.release,
     .release_status = scheduler.releaseStatus,
@@ -120,6 +121,11 @@ fn complete(sch: *Scheduler, slot: *Slot) void {
 }
 
 fn cancel(slot: *Slot) void {
+    slot.cancel();
+}
+
+fn cancelAtStop(slot: *Slot) void {
+    slot.stop_matched.store(true, .release);
     slot.cancel();
 }
 

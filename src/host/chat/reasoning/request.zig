@@ -497,6 +497,68 @@ fn contentRangeFromSpans(full_content: []const u8, visible: []const u8, spans: [
     return .{ .start = s, .end = @max(tok_end, s) };
 }
 
+fn replyGate(rp: ReasoningPolicy, enable_thinking: bool, has_tools: bool) chat_mod.ReasoningGate {
+    return chat_mod.ReasoningGate.init(.{
+        .dialect = rp.dialect,
+        .atomic = rp.atomic,
+        .enable_thinking = enable_thinking,
+        .prompt_opened_think = rp.opens_think,
+        .split_thinking = rp.split_thinking,
+        .has_tools = has_tools,
+        .hold_content = true,
+        .keep_reasoning_buf = true,
+        .keep_raw_buf = true,
+    });
+}
+
+/// Reads a non-streamed reply as it decodes, by the rule that later cuts it, so the request ends on its stop string
+/// instead of decoding what the reply drops.
+pub const StopWatch = struct {
+    stops: []const []const u8,
+    /// An atomic-think reply is read by its splitter's gate; every other reply as text.
+    gate: ?chat_mod.ReasoningGate = null,
+    /// `answerStopCut`'s flag for a chat reply; null cuts the raw text (`/v1/completions`).
+    opened_by_template: ?bool = null,
+    text_rule: stops_mod.StopStream = .{},
+    carry: Utf8Carry = .{},
+    text: std.ArrayList(u8) = .empty,
+    piece: std.ArrayList(u8) = .empty,
+    sent: std.ArrayList(u8) = .empty,
+
+    /// The watch for a reply `splitNonStreamResponse` will split.
+    pub fn forChat(stops: []const []const u8, rp: ReasoningPolicy, enable_thinking: bool, has_tools: bool, sampling: request_mod.SamplingParams) StopWatch {
+        const constrained = sampling.constraint != null and sampling.constraint.?.proto != null;
+        return .{
+            .stops = stops,
+            .gate = if (rp.atomic.active()) replyGate(rp, enable_thinking, has_tools) else null,
+            .opened_by_template = rp.opens_think and !constrained,
+            .text_rule = .{ .thinking = rp.split_thinking, .dialect = rp.dialect },
+            .carry = .{ .strip_lead_space = !constrained },
+        };
+    }
+
+    pub fn deinit(self: *StopWatch, a: std.mem.Allocator) void {
+        if (self.gate) |*g| g.deinit(a);
+        self.text_rule.deinit(a);
+        self.text.deinit(a);
+        self.piece.deinit(a);
+        self.sent.deinit(a);
+    }
+
+    /// Takes the reply's next token; true once a stop string has ended the reply.
+    pub fn push(self: *StopWatch, a: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, id: u32) !bool {
+        if (self.stops.len == 0) return false;
+        const drop = if (self.gate) |*g| g.dropsCarryBefore(id) else false;
+        const piece = (try self.carry.decodeAppend(a, lm, tok, id, drop, &self.piece)).text;
+        if (self.gate) |*g| {
+            if (piece.len == 0) g.noteCarryToken() else _ = try g.step(a, id, piece, self.stops, self.carry.len);
+            return g.stopped;
+        }
+        if (piece.len == 0) return false;
+        return (try self.text_rule.feedInto(a, &self.text, piece, self.stops, self.opened_by_template, &self.sent)).stop != null;
+    }
+};
+
 /// Unified non-streaming response split shared across chat, Anthropic, and Responses.
 /// When `rp.atomic.active()`, replays `emitted_ids` through the same `ReasoningGate` used by
 /// streaming so stream/non-stream parity holds by construction.
@@ -516,17 +578,7 @@ pub fn splitNonStreamResponse(
     keep_markup: bool,
 ) !SplitResponse {
     if (rp.atomic.active()) {
-        var gate = chat_mod.ReasoningGate.init(.{
-            .dialect = rp.dialect,
-            .atomic = rp.atomic,
-            .enable_thinking = enable_thinking,
-            .prompt_opened_think = rp.opens_think,
-            .split_thinking = rp.split_thinking,
-            .has_tools = has_tools,
-            .hold_content = true,
-            .keep_reasoning_buf = true,
-            .keep_raw_buf = true,
-        });
+        var gate = replyGate(rp, enable_thinking, has_tools);
         defer gate.deinit(allocator);
 
         var carry: Utf8Carry = .{ .strip_lead_space = sampling.constraint == null or sampling.constraint.?.proto == null };
@@ -1215,6 +1267,51 @@ test "an absent reasoning budget arms an unreachable bound, a set one keeps its 
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), thinkBoundBudget(-1));
     try std.testing.expectEqual(@as(u32, 0), thinkBoundBudget(0));
     try std.testing.expectEqual(@as(u32, 2048), thinkBoundBudget(2048));
+}
+
+// Bar: a non-streamed reply ends at the token completing its stop string, split or not, never on a stop it reasoned.
+test "StopWatch: a split stop ends the reply at its last token, not one spelled in the reasoning" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for (tok.byte_to_unicode, 0..) |cp, byte| {
+        var buf: [4]u8 = undefined;
+        const text = try a.dupe(u8, buf[0..try std.unicode.utf8Encode(cp, &buf)]);
+        try tok.vocab.put(text, @intCast(byte));
+        try tok.id_to_token.put(@intCast(byte), text);
+        try tok.unicode_to_byte.put(cp, @intCast(byte));
+    }
+    const OPEN: u32 = 1000;
+    const CLOSE: u32 = 1001;
+    for ([_]struct { id: u32, text: []const u8 }{ .{ .id = OPEN, .text = "<think>" }, .{ .id = CLOSE, .text = "</think>" } }) |e| {
+        const dup = try a.dupe(u8, e.text);
+        try tok.id_to_token.put(e.id, dup);
+        try tok.special_tokens.put(dup, e.id);
+    }
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+
+    const thinking: ReasoningPolicy = .{ .dialect = .bare_think, .opens_think = true, .split_thinking = true, .atomic = .{} };
+    var atomic = thinking;
+    atomic.atomic = .{ .opener = OPEN, .closer = CLOSE };
+    const Case = struct { stop: []const u8, ids: []const u32, rp: ?ReasoningPolicy, at: usize };
+    const paris = [_]u32{ 'P', 'a', 'r', 'i', 's' };
+    const spelled = paris ++ [_]u32{ '<', '/', 't', 'h', 'i', 'n', 'k', '>' } ++ paris ++ [_]u32{'!'};
+    const special = paris ++ [_]u32{CLOSE} ++ paris ++ [_]u32{'!'};
+    for ([_]Case{
+        .{ .stop = "\n\n", .ids = &.{ 'a', '\n', '\n', 'b' }, .rp = null, .at = 2 },
+        .{ .stop = "é", .ids = &.{ 'a', 0xc3, 0xa9, 'b' }, .rp = null, .at = 2 },
+        .{ .stop = "Paris", .ids = &spelled, .rp = thinking, .at = 17 },
+        .{ .stop = "Paris", .ids = &special, .rp = atomic, .at = 10 },
+    }) |c| {
+        const stops = [_][]const u8{c.stop};
+        var watch: StopWatch = if (c.rp) |rp| .forChat(&stops, rp, true, false, .{}) else .{ .stops = &stops };
+        defer watch.deinit(a);
+        const at = for (c.ids, 0..) |id, i| {
+            if (try watch.push(a, &lm, &tok, id)) break i;
+        } else c.ids.len;
+        try std.testing.expectEqual(c.at, at);
+    }
 }
 
 test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, doubled/mid closers, logprob range, and loop trim" {

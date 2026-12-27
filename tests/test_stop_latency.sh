@@ -60,6 +60,57 @@ if [ "$up" != "1" ]; then
     exit 1
 fi
 
+# A stop string ends a non-streamed request too: the reply is the stream's and nothing past it is decoded.
+STOP_OK=1
+python3 - "$BASE" <<'PY' || STOP_OK=0
+import json, sys, urllib.request
+
+base = sys.argv[1]
+ask = "Count from 1 to 100, comma separated, numbers only."
+common = {"model": "mlx-serve", "temperature": 0}
+turns = [{"role": "user", "content": ask}]
+
+def post(path, body):
+    req = urllib.request.Request(base + path, json.dumps({**common, **body}).encode(), {"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=300)
+
+prompt = {"prompt": "numbers = [1, 2, 3, 4, 5, 6, 7, 8,", "max_tokens": 400, "stop": ["\n"]}
+streamed = "".join(json.loads(l[6:])["choices"][0]["text"]
+                   for l in post("/v1/completions", {**prompt, "stream": True}) if l.startswith(b"data: {"))
+
+def completions():
+    r = json.load(post("/v1/completions", prompt))
+    c = r["choices"][0]
+    assert c["text"] == streamed, f"non-stream {c['text']!r} != stream {streamed!r}"
+    return c["text"], c["finish_reason"] == "stop", r["usage"]["completion_tokens"], "9", "\n"
+
+def chat():
+    r = json.load(post("/v1/chat/completions", {"messages": turns, "max_tokens": 400, "stop": ["12"],
+                                                "chat_template_kwargs": {"enable_thinking": False}}))
+    c = r["choices"][0]
+    return c["message"]["content"], c["finish_reason"] == "stop", r["usage"]["completion_tokens"], "11", "12"
+
+def messages():
+    r = json.load(post("/v1/messages", {"messages": turns, "max_tokens": 400, "stop_sequences": ["12"],
+                                        "thinking": {"type": "disabled"}}))
+    text = "".join(b.get("text", "") for b in r["content"])
+    return text, r["stop_reason"] == "stop_sequence", r["usage"]["output_tokens"], "11", "12"
+
+def responses():
+    r = json.load(post("/v1/responses", {"input": ask, "max_output_tokens": 400, "stop": ["12"],
+                                         "reasoning": {"effort": "none"}}))
+    text = "".join(p.get("text", "") for i in r["output"] if i["type"] == "message" for p in i["content"])
+    return text, r["status"] == "completed", r["usage"]["output_tokens"], "11", "12"
+
+bad = 0
+for case in (completions, chat, messages, responses):
+    text, stopped, tokens, keeps, cuts = case()
+    ok = stopped and keeps in text and cuts not in text and tokens <= 80
+    bad += not ok
+    print(f"  {'ok ' if ok else 'FAIL'} non-stream {case.__name__}: {tokens} tokens, stopped={stopped}, text ends {text[-12:]!r}")
+sys.exit(1 if bad else 0)
+PY
+
 # Per kill-at-T test: fire a long streaming request, drop the connection
 # after T seconds with SO_LINGER=0 (immediate RST), then read the server
 # log for the matching finish line and compute (server_total - client_count).
@@ -155,6 +206,10 @@ done
 
 echo
 echo "  passed: $PASS / $((PASS+FAIL))"
+if [ "$STOP_OK" != "1" ]; then
+    echo -e "${RED}FAIL${NC} a non-streamed reply kept decoding past its stop string"
+    exit 1
+fi
 if [ "$FAIL" -gt 0 ]; then
     echo -e "${RED}FAIL${NC} $FAIL of $((PASS+FAIL)) kill points exceeded the latency budget"
     exit 1

@@ -33,6 +33,8 @@ pub const Api = struct {
     submit: *const fn (*Scheduler, *const params.SubmitParams, *?*Slot) Err,
     complete: *const fn (*Scheduler, *Slot) void,
     cancel: *const fn (*Slot) void,
+    /// `cancel` for a reply that already ends at a stop string.
+    cancel_at_stop: *const fn (*Slot) void,
     // ── models
     ensure_loaded: *const fn (*Scheduler, []const u8, *?*LoadedModel) Err,
     release: *const fn (*Scheduler, *LoadedModel) void,
