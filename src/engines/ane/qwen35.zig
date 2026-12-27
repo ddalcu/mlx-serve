@@ -31,8 +31,9 @@ const Weight = mil.Weight;
 const Pack = pack_mod.Pack;
 const Linear = pack_mod.Linear;
 
-/// Rows of a decode / verify call, and the pending rows it leaves.
+/// Default rows of a decode / verify call, and the widest supported (`Arch.decode_rows`).
 pub const P: u32 = 8;
+pub const MAX_P: u32 = 16;
 /// Rows of a prefill call: the conv's weight fetch costs the same up to 64 rows on the M5 ANE.
 pub const TP: u32 = 64;
 /// DeltaNet sub-chunk of the prefill entry (fp16 error vs the per-token recurrence stays ~1e-3 at 8).
@@ -59,15 +60,74 @@ pub const Arch = struct {
     tie: bool,
     /// `q_proj` carries a sigmoid output gate per head (qwen3_5); Qwen3 dense has none.
     gate: bool = true,
+    /// Rows of a decode / verify call (8 for qwen3_5 / qwen3; 16 for muse_glimmer to match its DFlash2 assistant).
+    decode_rows: u32 = P,
+    /// Post-norm epsilon for sandwich-norm layers (`0` = same as `eps`).
+    post_eps: f32 = 0,
+    /// Gemma2-centered sandwich norms (`1 + w` folded at load on all four layer norms; `model.norm` stays plain).
+    sandwich_norms: bool = false,
+    /// Weight-less per-head RMS norm on Q and K (no `q_norm.weight` / `k_norm.weight` tensors).
+    qk_norm_weightless: bool = false,
+    /// Multiplier folded into attention score scale (`qk_scale_factor / sqrt(hd)`).
+    qk_scale_factor: f32 = 1.0,
+    /// Separate per-channel sigmoid attention output gate (`self_attn.gate_proj`, `[nh * hd, hidden]`).
+    separate_attn_gate: bool = false,
+    /// Weight-less RMS norm on target token embeddings on the host (drafter still reads raw embeddings).
+    normed_embeddings: bool = false,
+    /// Fixed sliding-window ring length for non-global attention layers (`0` = all attention layers are global).
+    sliding_window: u32 = 0,
+    /// Bit `l` = 1 when layer `l` is full/global attention (used when `sliding_window > 0`).
+    global_layers: u128 = 0,
+    /// Bit `l` = 1 when layer `l` skips RoPE (NoPE).
+    no_rope_layers: u128 = 0,
+    /// Target LM-head output multiplier (never applied to `head_raw`).
+    output_multiplier: f32 = 1.0,
+    /// Target LM-head tanh softcap (`0` = off; never applied to `head_raw`).
+    softcap: f32 = 0,
 
     pub fn isLinear(self: Arch, l: u32) bool {
         return (l + 1) % self.full_interval != 0;
+    }
+
+    pub fn isSliding(self: Arch, l: u32) bool {
+        return !self.isLinear(l) and self.sliding_window > 0 and ((self.global_layers >> @intCast(l)) & 1) == 0;
+    }
+
+    pub fn isNoRope(self: Arch, l: u32) bool {
+        return ((self.no_rope_layers >> @intCast(l)) & 1) != 0;
+    }
+
+    pub fn hasAttnGate(self: Arch) bool {
+        return self.gate or self.separate_attn_gate;
     }
 
     /// Whether any layer is DeltaNet (every one is attention when the interval is 1).
     pub fn hasLinear(self: Arch) bool {
         return self.full_interval > 1;
     }
+
+    pub fn hasSliding(self: Arch) bool {
+        if (self.sliding_window == 0) return false;
+        for (0..self.layers) |l| if (self.isSliding(@intCast(l))) return true;
+        return false;
+    }
+
+    pub fn hasFullAttn(self: Arch) bool {
+        for (0..self.layers) |l| {
+            const li: u32 = @intCast(l);
+            if (!self.isLinear(li) and !self.isSliding(li)) return true;
+        }
+        return false;
+    }
+
+    pub fn attnScale(self: Arch) f32 {
+        return self.qk_scale_factor / @sqrt(@as(f32, @floatFromInt(self.hd)));
+    }
+
+    pub fn effectivePostEps(self: Arch) f32 {
+        return if (self.post_eps > 0) self.post_eps else self.eps;
+    }
+
     pub fn kd(self: Arch) u32 {
         return self.nk * self.dk;
     }
@@ -95,11 +155,13 @@ pub const Arch = struct {
 
     /// The shapes this graph handles, refused by name otherwise.
     pub fn check(self: Arch) error{UnsupportedArch}!void {
-        if (self.full_interval == 0 or self.nh % self.nkv != 0 or self.rot % 2 != 0 or self.rot > self.hd or self.hidden % 64 != 0) return error.UnsupportedArch;
-        if (self.hasLinear() and (self.nk == 0 or self.nv % self.nk != 0 or self.dv < P)) return error.UnsupportedArch;
+        if (self.full_interval == 0 or self.layers == 0 or self.layers > 128 or self.decode_rows == 0 or self.decode_rows > MAX_P) return error.UnsupportedArch;
+        if (self.nkv == 0 or self.nh % self.nkv != 0 or self.rot % 2 != 0 or self.rot > self.hd or self.hidden % 64 != 0) return error.UnsupportedArch;
+        if (self.sliding_window > KV_TILE or (self.gate and self.separate_attn_gate)) return error.UnsupportedArch;
+        if (self.hasLinear() and (self.nk == 0 or self.nv % self.nk != 0 or self.dv < self.decode_rows)) return error.UnsupportedArch;
     }
 
-    /// Rows of `q_proj` per query head: the query, then its gate when there is one.
+    /// Rows of `q_proj` per query head: the query, then its gate when packed inside `q_proj`.
     pub fn qRows(self: Arch) u32 {
         return if (self.gate) 2 * self.hd else self.hd;
     }
@@ -120,8 +182,14 @@ const Pending = struct { lin: Linear, w: Weight };
 
 const LayerW = struct {
     linear: bool,
+    sliding: bool = false,
+    no_rope: bool = false,
     ln1: Blob.Entry,
     ln2: Blob.Entry,
+    post_attn_ln: ?Blob.Entry = null,
+    post_ffn_ln: ?Blob.Entry = null,
+    /// Previous layer's post-FFN norm (2-lane sandwich mode applies it to `p0 + p1` at layer `l > 0` entry).
+    prev_ffn_ln: ?Blob.Entry = null,
     gate: Weight,
     up: Weight,
     down: Weight,
@@ -140,6 +208,7 @@ const LayerW = struct {
     k: Weight = undefined,
     v: Weight = undefined,
     o: Weight = undefined,
+    attn_gate: ?Weight = null,
     qn: Blob.Entry = undefined,
     kn: Blob.Entry = undefined,
 };
@@ -206,10 +275,16 @@ pub const Program = struct {
         const p = self.prefix;
         const all = [_][2]u32{};
         const ffn = [_][2]u32{.{ ln_ * H.ffn, H.ffn }};
+        const norm_plus: f32 = if (A.sandwich_norms) 1.0 else 0.0;
         var w: LayerW = .{
             .linear = A.isLinear(l),
-            .ln1 = try self.vector(try fmtb(&b, "{s}.input_layernorm.weight", .{ln}), A.hidden, 0),
-            .ln2 = try self.vector(try fmtb(&b, "{s}.post_attention_layernorm.weight", .{ln}), A.hidden, 0),
+            .sliding = A.isSliding(l),
+            .no_rope = A.isNoRope(l),
+            .ln1 = try self.vector(try fmtb(&b, "{s}.input_layernorm.weight", .{ln}), A.hidden, norm_plus),
+            .ln2 = try self.vector(try fmtb(&b, "{s}.{s}", .{ ln, if (A.sandwich_norms) "pre_feedforward_layernorm.weight" else "post_attention_layernorm.weight" }), A.hidden, norm_plus),
+            .post_attn_ln = if (A.sandwich_norms) try self.vector(try fmtb(&b, "{s}.post_attention_layernorm.weight", .{ln}), A.hidden, 1.0) else null,
+            .post_ffn_ln = if (A.sandwich_norms) try self.vector(try fmtb(&b, "{s}.post_feedforward_layernorm.weight", .{ln}), A.hidden, 1.0) else null,
+            .prev_ffn_ln = if (self.lanes == 2 and A.sandwich_norms and l > 0) try self.vector(try fmtb(&b, "layers.{d}.post_feedforward_layernorm.weight", .{l - 1}), A.hidden, 1.0) else null,
             .gate = try self.linear(try fmtb(&b, "{s}.{s}.mlp.gate_proj", .{ p, ln }), A.ffn, A.hidden, &ffn, 0, A.hidden),
             .up = try self.linear(try fmtb(&b, "{s}.{s}.mlp.up_proj", .{ p, ln }), A.ffn, A.hidden, &ffn, 0, A.hidden),
             .down = try self.linear(try fmtb(&b, "{s}.{s}.mlp.down_proj", .{ p, ln }), A.hidden, A.ffn, &all, ln_ * H.ffn, H.ffn),
@@ -257,8 +332,14 @@ pub const Program = struct {
             w.k = try self.linear(try fmtb(&b, "{s}.{s}.self_attn.k_proj", .{ p, ln }), A.nkv * A.hd, A.hidden, &kvh, 0, A.hidden);
             w.v = try self.linear(try fmtb(&b, "{s}.{s}.self_attn.v_proj", .{ p, ln }), A.nkv * A.hd, A.hidden, &kvh, 0, A.hidden);
             w.o = try self.linear(try fmtb(&b, "{s}.{s}.self_attn.o_proj", .{ p, ln }), A.hidden, A.nh * A.hd, &all, ln_ * H.nh * A.hd, H.nh * A.hd);
-            w.qn = try self.vector(try fmtb(&b, "{s}.self_attn.q_norm.weight", .{ln}), A.hd, 0);
-            w.kn = try self.vector(try fmtb(&b, "{s}.self_attn.k_norm.weight", .{ln}), A.hd, 0);
+            if (A.separate_attn_gate) {
+                const gh = [_][2]u32{.{ ln_ * H.nh * A.hd, H.nh * A.hd }};
+                w.attn_gate = try self.linear(try fmtb(&b, "{s}.{s}.self_attn.gate_proj", .{ p, ln }), A.nh * A.hd, A.hidden, &gh, 0, A.hidden);
+            }
+            if (!A.qk_norm_weightless) {
+                w.qn = try self.vector(try fmtb(&b, "{s}.self_attn.q_norm.weight", .{ln}), A.hd, 0);
+                w.kn = try self.vector(try fmtb(&b, "{s}.self_attn.k_norm.weight", .{ln}), A.hd, 0);
+            }
         }
         return w;
     }
@@ -294,17 +375,19 @@ pub const ChunkInfo = struct {
     count: u32,
     gdn_j: []const u32,
     att_j: []const u32,
+    has_full: bool = false,
 };
 
 /// The bytes one of `lanes` lanes' program over layers [first, first + count) holds (INT8 weights + scales).
 pub fn unitBytes(A: Arch, first: u32, count: u32, lanes: u32) u64 {
     var n: u64 = 0;
+    const attn_gate_rows: u64 = if (A.separate_attn_gate) A.nh * A.hd else 0;
     for (first..first + count) |l| {
         n += 3 * @as(u64, A.ffn) * A.hidden;
         n += if (A.isLinear(@intCast(l)))
             @as(u64, A.hidden) * (A.cdim() + A.vd() + 2 * A.nv) + @as(u64, A.vd()) * A.hidden
         else
-            @as(u64, A.hidden) * (A.nh * A.qRows() + 2 * A.nkv * A.hd) + @as(u64, A.nh) * A.hd * A.hidden;
+            @as(u64, A.hidden) * (A.nh * A.qRows() + attn_gate_rows + 2 * A.nkv * A.hd) + @as(u64, A.nh) * A.hd * A.hidden;
     }
     n /= lanes;
     return n + n / 512 + (8 << 20);
@@ -332,10 +415,13 @@ pub fn unitIo(A: Arch, first: u32, count: u32, contexts: usize, lanes: u32, taps
     // x and each lane's partial in, xo and po out: every round but `po` (its own input, po out);
     // `pm` returns its projections in place of po.
     const resid = 1 + lanes + 2;
-    const gate: u32 = @intFromBool(A.gate);
+    const gate: u32 = @intFromBool(A.hasAttnGate());
     const c: u32 = @intCast(contexts);
     var n: u32 = 0;
     var linear: u32 = 0;
+    var full_attn: u32 = 0;
+    var slide_attn: u32 = 0;
+    var roped_attn: u32 = 0;
     // A fused decode's per-layer inputs and outputs (states or K / V), and its taps.
     var own: u32 = 0;
     for (first..first + count) |li| {
@@ -346,15 +432,23 @@ pub fn unitIo(A: Arch, first: u32, count: u32, contexts: usize, lanes: u32, taps
             linear += 1;
             own += 6;
         } else {
-            n += (resid - 1 + 2 + 3 + gate) + (2 + gate) + resid;
-            if (lanes > 1) n += c * (resid + 5 + 2) + resid;
+            const rope_io: u32 = if (A.isNoRope(l)) 0 else 2;
+            const slide = A.isSliding(l);
+            n += (resid - 1 + rope_io + 3 + gate) + (2 + gate) + resid;
+            if (lanes > 1) n += (if (slide) @as(u32, 1) else c) * (resid + rope_io + 3 + 2) + resid;
+            if (slide) slide_attn += 1 else full_attn += 1;
+            if (!A.isNoRope(l)) roped_attn += 1;
             own += 4;
         }
         if (l > 0 and std.mem.indexOfScalar(u32, taps, l - 1) != null) own += 1;
     }
     if (lanes == 1) {
-        const shared: u32 = 4 + @as(u32, if (linear > 0) 3 else 0) + @as(u32, if (linear < count) 3 else 0);
-        n += (if (linear < count) c else 1) * (shared + own);
+        const shared: u32 = 4 +
+            @as(u32, if (linear > 0) 3 else 0) +
+            @as(u32, if (roped_attn > 0) 2 else 0) +
+            @as(u32, if (full_attn > 0) 1 else 0) +
+            @as(u32, if (slide_attn > 0) 1 else 0);
+        n += (if (full_attn > 0) c else 1) * (shared + own);
     }
     return n;
 }
@@ -401,28 +495,31 @@ pub fn roundName(buf: []u8, r: Round, j: u32, ctx: u32) [:0]const u8 {
 pub fn buildUnit(prog: *Program, first: u32, count: u32, lane: u1, ctxs: []const u32, taps: []const u32, arena: std.mem.Allocator) !ChunkInfo {
     var gdn: std.ArrayList(u32) = .empty;
     var att: std.ArrayList(u32) = .empty;
+    var has_full = false;
     const ws = try arena.alloc(LayerW, count);
     for (ws, 0..) |*w, jj| {
         const j: u32 = @intCast(jj);
         w.* = try prog.layer(first + j, lane);
         try (if (w.linear) &gdn else &att).append(arena, j);
+        if (!w.linear and !w.sliding) has_full = true;
         if (prog.lanes > 1) {
-            if (w.linear) try emitRound(prog, w.*, j, .dm, 0) else for (ctxs) |c| try emitRound(prog, w.*, j, .dm, c);
+            if (w.linear or w.sliding) try emitRound(prog, w.*, j, .dm, 0) else for (ctxs) |c| try emitRound(prog, w.*, j, .dm, c);
             try emitRound(prog, w.*, j, .df, 0);
         }
         for ([_]Round{ .pm, .po, .pf }) |r| try emitRound(prog, w.*, j, r, 0);
     }
     if (prog.lanes == 1) {
-        if (att.items.len == 0) try emitDecode(prog, ws, first, 0, taps) else for (ctxs) |c| try emitDecode(prog, ws, first, c, taps);
+        if (!has_full) try emitDecode(prog, ws, first, 0, taps) else for (ctxs) |c| try emitDecode(prog, ws, first, c, taps);
     }
-    return .{ .first = first, .count = count, .gdn_j = gdn.items, .att_j = att.items };
+    return .{ .first = first, .count = count, .gdn_j = gdn.items, .att_j = att.items, .has_full = has_full };
 }
 
 fn emitRound(prog: *Program, w: LayerW, j: u32, r: Round, ctx: u32) !void {
     const A = prog.arch;
     const H = A.share(prog.lanes);
     const g = &prog.g;
-    const T: u32 = if (r == .dm or r == .df) P else TP;
+    const dr = A.decode_rows;
+    const T: u32 = if (r == .dm or r == .df) dr else TP;
     var ins: [12]mil.Input = undefined;
     var n: usize = 0;
     var nb: [8][24]u8 = undefined;
@@ -438,20 +535,28 @@ fn emitRound(prog: *Program, w: LayerW, j: u32, r: Round, ctx: u32) !void {
     const np: usize = if (r == .po) 0 else 1 + prog.lanes; // inputs before the round's own
     switch (r) {
         .dm => if (w.linear) {
-            S.add(&ins, &n, "conv_sel", Shape.of(&.{ 3, P + 3 }));
-            S.add(&ins, &n, "commit", Shape.of(&.{ 1, P, 1 }));
-            S.add(&ins, &n, "commit_last", Shape.of(&.{ 1, P, 1 }));
-            S.add(&ins, &n, try fmtb(&nb[0], "conv{d}", .{j}), Shape.of(&.{ P + 3, H.cdim() }));
+            S.add(&ins, &n, "conv_sel", Shape.of(&.{ 3, dr + 3 }));
+            S.add(&ins, &n, "commit", Shape.of(&.{ 1, dr, 1 }));
+            S.add(&ins, &n, "commit_last", Shape.of(&.{ 1, dr, 1 }));
+            S.add(&ins, &n, try fmtb(&nb[0], "conv{d}", .{j}), Shape.of(&.{ dr + 3, H.cdim() }));
             S.add(&ins, &n, try fmtb(&nb[1], "rec{d}", .{j}), Shape.of(&.{ H.nv, A.dk, A.dv }));
-            S.add(&ins, &n, try fmtb(&nb[2], "pend{d}", .{j}), Shape.of(&.{ H.nv, 3 * P + 1, A.dv }));
+            S.add(&ins, &n, try fmtb(&nb[2], "pend{d}", .{j}), Shape.of(&.{ H.nv, 3 * dr + 1, A.dv }));
         } else {
-            S.add(&ins, &n, "cos", Shape.of(&.{ T, A.rot }));
-            S.add(&ins, &n, "sin", Shape.of(&.{ T, A.rot }));
-            S.add(&ins, &n, "mask", histShape(H, ctx, .mask));
-            S.add(&ins, &n, try fmtb(&nb[0], "k{d}", .{j}), histShape(H, ctx, .keys));
-            S.add(&ins, &n, try fmtb(&nb[1], "v{d}", .{j}), histShape(H, ctx, .values));
+            if (!w.no_rope) {
+                S.add(&ins, &n, "cos", Shape.of(&.{ T, A.rot }));
+                S.add(&ins, &n, "sin", Shape.of(&.{ T, A.rot }));
+            }
+            if (w.sliding) {
+                S.add(&ins, &n, "smask", slideMaskShape(A, T));
+                S.add(&ins, &n, try fmtb(&nb[0], "k{d}", .{j}), slideShape(H, .keys));
+                S.add(&ins, &n, try fmtb(&nb[1], "v{d}", .{j}), slideShape(H, .values));
+            } else {
+                S.add(&ins, &n, "mask", histShape(H, ctx, .mask));
+                S.add(&ins, &n, try fmtb(&nb[0], "k{d}", .{j}), histShape(H, ctx, .keys));
+                S.add(&ins, &n, try fmtb(&nb[1], "v{d}", .{j}), histShape(H, ctx, .values));
+            }
         },
-        .pm => if (!w.linear) {
+        .pm => if (!w.linear and !w.no_rope) {
             S.add(&ins, &n, "cos", Shape.of(&.{ T, A.rot }));
             S.add(&ins, &n, "sin", Shape.of(&.{ T, A.rot }));
         },
@@ -459,7 +564,7 @@ fn emitRound(prog: *Program, w: LayerW, j: u32, r: Round, ctx: u32) !void {
             S.add(&ins, &n, "og", Shape.of(&.{ 1, H.vd(), 1, T }));
         } else {
             S.add(&ins, &n, "oa", Shape.of(&.{ T, H.nh * A.hd }));
-            if (A.gate) S.add(&ins, &n, "gate_in", Shape.of(&.{ T, H.nh * A.hd }));
+            if (A.hasAttnGate()) S.add(&ins, &n, "gate_in", Shape.of(&.{ T, H.nh * A.hd }));
         },
         .df, .pf => {},
     }
@@ -475,16 +580,28 @@ fn emitRound(prog: *Program, w: LayerW, j: u32, r: Round, ctx: u32) !void {
         }
     };
     if (r == .po) {
-        try O.put(&outs, &no, g, if (w.linear) try lin(g, v[0], w.out) else try attnOut(g, H, w, v[0], if (A.gate) v[1] else null, T), "po");
+        var po = if (w.linear) try lin(g, v[0], w.out) else try attnOut(g, H, w, v[0], if (A.hasAttnGate()) v[1] else null, T);
+        if (prog.lanes == 1 and A.sandwich_norms) po = try rmsHiddenEps(g, po, w.post_attn_ln.?, A, A.effectivePostEps());
+        try O.put(&outs, &no, g, po, "po");
         return g.end(outs[0..no]);
     }
-    var x = try g.add(v[0], v[1]);
-    if (prog.lanes == 2) x = try g.add(x, v[2]);
+    // 2-lane sandwich: sum both lanes' partials before applying the previous sublayer's post-norm.
+    const prev_post: ?Blob.Entry = if (prog.lanes == 2 and A.sandwich_norms) switch (r) {
+        .df, .pf => w.post_attn_ln,
+        .dm, .pm => w.prev_ffn_ln,
+        .po => unreachable,
+    } else null;
+    const x = try combineResid(g, v[0], v[1], if (prog.lanes == 2) v[2] else null, prev_post, A);
     try O.put(&outs, &no, g, x, "xo");
     switch (r) {
-        .df, .pf => try O.put(&outs, &no, g, try mlp(g, H, w, try rmsHidden(g, x, w.ln2, A)), "po"),
+        .df, .pf => {
+            var po = try mlp(g, H, w, try rmsHidden(g, x, w.ln2, A));
+            if (prog.lanes == 1 and A.sandwich_norms) po = try rmsHiddenEps(g, po, w.post_ffn_ln.?, A, A.effectivePostEps());
+            try O.put(&outs, &no, g, po, "po");
+        },
         .dm => {
-            const mx = try decodeMixer(g, H, w, try rmsHidden(g, x, w.ln1, A), v[np..n], ctx);
+            var mx = try decodeMixer(g, H, w, try rmsHidden(g, x, w.ln1, A), v[np..n], ctx);
+            if (prog.lanes == 1 and A.sandwich_norms) mx.po = try rmsHiddenEps(g, mx.po, w.post_attn_ln.?, A, A.effectivePostEps());
             try O.put(&outs, &no, g, mx.po, "po");
             no += try putMixerState(g, w, j, mx, outs[no..]);
         },
@@ -494,7 +611,7 @@ fn emitRound(prog: *Program, w: LayerW, j: u32, r: Round, ctx: u32) !void {
                 const pj = try gdnProj(g, w, h);
                 for ([_]Var{ pj.qkv, pj.z, pj.a, pj.b }, [_][]const u8{ "qkv", "z", "a", "b" }) |pv, pn| try O.put(&outs, &no, g, pv, pn);
             } else {
-                const pj = try attnProj(g, H, w, h, v[np], v[np + 1], T);
+                const pj = try attnProj(g, H, w, h, if (w.no_rope) null else v[np], if (w.no_rope) null else v[np + 1], T);
                 try O.put(&outs, &no, g, pj.q, "q");
                 try O.put(&outs, &no, g, pj.k, try fmtb(&nb[3], "k{d}_new", .{j}));
                 try O.put(&outs, &no, g, pj.v, try fmtb(&nb[4], "v{d}_new", .{j}));
@@ -506,20 +623,33 @@ fn emitRound(prog: *Program, w: LayerW, j: u32, r: Round, ctx: u32) !void {
     try g.end(outs[0..no]);
 }
 
-/// A decode mixer over P rows of the normed residual `h`: its partial and the state it hands on.
+/// Residual + partial(s), with optional post-norm on the summed partial (2-lane sandwich norms).
+fn combineResid(g: *Builder, x_in: Var, p0: Var, p1_opt: ?Var, post_ln: ?Blob.Entry, A: Arch) !Var {
+    if (post_ln) |ln| {
+        const delta = if (p1_opt) |p1| try g.add(p0, p1) else p0;
+        return g.add(x_in, try rmsHiddenEps(g, delta, ln, A, A.effectivePostEps()));
+    }
+    var x = try g.add(x_in, p0);
+    if (p1_opt) |p1| x = try g.add(x, p1);
+    return x;
+}
+
+/// A decode mixer over `H.decode_rows` rows of the normed residual `h`: its partial and the state it hands on.
 /// `in` is the mixer's own inputs in `emitRound` order: DeltaNet conv_sel, commit, commit_last,
-/// conv, rec, pend; attention cos, sin, mask, k, v.
+/// conv, rec, pend; attention [cos, sin (when !no_rope)], mask/smask, k, v.
 const Mixed = struct { po: Var, st: [3]Var };
 
 fn decodeMixer(g: *Builder, H: Arch, w: LayerW, h: Var, in: []const Var, ctx: u32) !Mixed {
+    const dr = H.decode_rows;
     if (w.linear) {
-        const c: Common = .{ .cos = undefined, .sin = undefined, .mask = undefined, .conv_sel = in[0], .commit = in[1], .commit_last = in[2], .conv_sel_out = null, .valid = null, .T = P, .ctx = 0 };
+        const c: Common = .{ .cos = undefined, .sin = undefined, .mask = undefined, .conv_sel = in[0], .commit = in[1], .commit_last = in[2], .conv_sel_out = null, .valid = null, .T = dr, .ctx = 0 };
         const res = try gdnCoreDecode(g, H, try gdnParamsConst(g, H, w), try gdnProj(g, w, h), .{ in[3], in[4], in[5] }, c);
         return .{ .po = try lin(g, res.o, w.out), .st = .{ res.conv, res.rec, res.pend } };
     }
-    const pj = try attnProj(g, H, w, h, in[0], in[1], P);
-    const o = try attnCore(g, H, pj.q, pj.k, pj.v, in[3], in[4], in[2], P, ctx, ctx);
-    return .{ .po = try attnOut(g, H, w, o, pj.gate, P), .st = .{ pj.k, pj.v, undefined } };
+    const off: usize = if (w.no_rope) 0 else 2;
+    const pj = try attnProj(g, H, w, h, if (w.no_rope) null else in[0], if (w.no_rope) null else in[1], dr);
+    const o = try attnCore(g, H, pj.q, pj.k, pj.v, in[off + 1], in[off + 2], in[off], dr, if (w.sliding) H.sliding_window else ctx, if (w.sliding) H.sliding_window else ctx, w.sliding);
+    return .{ .po = try attnOut(g, H, w, o, pj.gate, dr), .st = .{ pj.k, pj.v, undefined } };
 }
 
 /// Name a decode mixer's state outputs into `out` (`conv<j>_out`, `rec<j>_out`, `pend<j>_out`;
@@ -537,19 +667,30 @@ fn putMixerState(g: *Builder, w: LayerW, j: u32, mx: Mixed, out: []Var) !usize {
     return 2;
 }
 
-/// One lane's whole unit decoded in one procedure (`dc`, or `dc_<ctx>` with attention): the
+/// One lane's whole unit decoded in one procedure (`dc`, or `dc_<ctx>` with full attention): the
 /// layers' mixer and MLP back to back as their rounds would run, handing on the last residual
 /// (`xo`) and partial (`po`). The residual after each drafter tap layer in [first - 1,
 /// first + count - 1) comes out as `tap<l>`.
 fn emitDecode(prog: *Program, ws: []const LayerW, first: u32, ctx: u32, taps: []const u32) !void {
     const A = prog.arch;
     const g = &prog.g;
+    const dr = A.decode_rows;
     var ins: [64]mil.Input = undefined;
     var nb: [64][24]u8 = undefined;
     var n: usize = 0;
-    const resid = Shape.of(&.{ 1, A.hidden, 1, P });
+    const resid = Shape.of(&.{ 1, A.hidden, 1, dr });
     var lin_n: usize = 0;
-    for (ws) |w| lin_n += @intFromBool(w.linear);
+    var full_n: usize = 0;
+    var slide_n: usize = 0;
+    var roped_n: usize = 0;
+    for (ws) |w| {
+        if (w.linear) {
+            lin_n += 1;
+        } else {
+            if (w.sliding) slide_n += 1 else full_n += 1;
+            if (!w.no_rope) roped_n += 1;
+        }
+    }
     const S = struct {
         fn add(list: []mil.Input, at: *usize, name: []const u8, shape: Shape) void {
             list[at.*] = .{ .name = name, .shape = shape };
@@ -558,24 +699,32 @@ fn emitDecode(prog: *Program, ws: []const LayerW, first: u32, ctx: u32, taps: []
     };
     S.add(&ins, &n, "x", resid);
     S.add(&ins, &n, "p0", resid);
+    const lin_at = n;
     if (lin_n > 0) {
-        S.add(&ins, &n, "conv_sel", Shape.of(&.{ 3, P + 3 }));
-        S.add(&ins, &n, "commit", Shape.of(&.{ 1, P, 1 }));
-        S.add(&ins, &n, "commit_last", Shape.of(&.{ 1, P, 1 }));
+        S.add(&ins, &n, "conv_sel", Shape.of(&.{ 3, dr + 3 }));
+        S.add(&ins, &n, "commit", Shape.of(&.{ 1, dr, 1 }));
+        S.add(&ins, &n, "commit_last", Shape.of(&.{ 1, dr, 1 }));
     }
-    if (lin_n < ws.len) {
-        S.add(&ins, &n, "cos", Shape.of(&.{ P, A.rot }));
-        S.add(&ins, &n, "sin", Shape.of(&.{ P, A.rot }));
-        S.add(&ins, &n, "mask", histShape(A, ctx, .mask));
+    const rope_at = n;
+    if (roped_n > 0) {
+        S.add(&ins, &n, "cos", Shape.of(&.{ dr, A.rot }));
+        S.add(&ins, &n, "sin", Shape.of(&.{ dr, A.rot }));
     }
+    const mask_at = n;
+    if (full_n > 0) S.add(&ins, &n, "mask", histShape(A, ctx, .mask));
+    const smask_at = n;
+    if (slide_n > 0) S.add(&ins, &n, "smask", slideMaskShape(A, dr));
     const shared_n = n;
     for (ws, 0..) |w, jj| {
         const j: u32 = @intCast(jj);
         const k = 3 * jj;
         if (w.linear) {
-            S.add(&ins, &n, try fmtb(&nb[k], "conv{d}", .{j}), Shape.of(&.{ P + 3, A.cdim() }));
+            S.add(&ins, &n, try fmtb(&nb[k], "conv{d}", .{j}), Shape.of(&.{ dr + 3, A.cdim() }));
             S.add(&ins, &n, try fmtb(&nb[k + 1], "rec{d}", .{j}), Shape.of(&.{ A.nv, A.dk, A.dv }));
-            S.add(&ins, &n, try fmtb(&nb[k + 2], "pend{d}", .{j}), Shape.of(&.{ A.nv, 3 * P + 1, A.dv }));
+            S.add(&ins, &n, try fmtb(&nb[k + 2], "pend{d}", .{j}), Shape.of(&.{ A.nv, 3 * dr + 1, A.dv }));
+        } else if (w.sliding) {
+            S.add(&ins, &n, try fmtb(&nb[k], "k{d}", .{j}), slideShape(A, .keys));
+            S.add(&ins, &n, try fmtb(&nb[k + 1], "v{d}", .{j}), slideShape(A, .values));
         } else {
             S.add(&ins, &n, try fmtb(&nb[k], "k{d}", .{j}), histShape(A, ctx, .keys));
             S.add(&ins, &n, try fmtb(&nb[k + 1], "v{d}", .{j}), histShape(A, ctx, .values));
@@ -598,20 +747,31 @@ fn emitDecode(prog: *Program, ws: []const LayerW, first: u32, ctx: u32, taps: []
             no += 1;
         }
         var in: [6]Var = undefined;
-        const ns: usize = if (w.linear) 3 else 2;
+        var ni: usize = 0;
         if (w.linear) {
-            @memcpy(in[0..3], v[2..5]);
+            @memcpy(in[0..3], v[lin_at .. lin_at + 3]);
+            @memcpy(in[3..6], v[at .. at + 3]);
+            ni = 6;
+            at += 3;
         } else {
-            const c0: usize = if (lin_n > 0) 5 else 2;
-            @memcpy(in[0..3], v[c0 .. c0 + 3]);
+            if (!w.no_rope) {
+                in[ni] = v[rope_at];
+                in[ni + 1] = v[rope_at + 1];
+                ni += 2;
+            }
+            in[ni] = v[if (w.sliding) smask_at else mask_at];
+            in[ni + 1] = v[at];
+            in[ni + 2] = v[at + 1];
+            ni += 3;
+            at += 2;
         }
-        @memcpy(in[3 .. 3 + ns], v[at .. at + ns]);
-        at += ns;
-        const mx = try decodeMixer(g, A, w, try rmsHidden(g, h, w.ln1, A), in[0 .. 3 + ns], ctx);
+        const mx = try decodeMixer(g, A, w, try rmsHidden(g, h, w.ln1, A), in[0..ni], ctx);
         no += try putMixerState(g, w, j, mx, outs[no..]);
+        const attn_delta = if (A.sandwich_norms) try rmsHiddenEps(g, mx.po, w.post_attn_ln.?, A, A.effectivePostEps()) else mx.po;
         x = h;
-        h = try g.add(x, mx.po);
-        p = try mlp(g, A, w, try rmsHidden(g, h, w.ln2, A));
+        h = try g.add(x, attn_delta);
+        const mlp_raw = try mlp(g, A, w, try rmsHidden(g, h, w.ln2, A));
+        p = if (A.sandwich_norms) try rmsHiddenEps(g, mlp_raw, w.post_ffn_ln.?, A, A.effectivePostEps()) else mlp_raw;
         x = h;
     }
     outs[0] = try g.named(x, "xo");
@@ -652,10 +812,22 @@ fn softplus(g: *Builder, x: Var) !Var {
 
 /// RMSNorm over the channels of x (1, C, 1, T), scale-free: xs = x / max|x| keeps the squares in [0, 1].
 fn rmsHidden(g: *Builder, x: Var, w: Blob.Entry, A: Arch) !Var {
+    return rmsHiddenEps(g, x, w, A, A.eps);
+}
+
+fn rmsHiddenEps(g: *Builder, x: Var, w: Blob.Entry, A: Arch, eps_val: f32) !Var {
     const m = try g.maxS(try g.max(try g.abs(x), &.{1}), 1e-3);
     const xs = try g.div(x, m);
-    const eps = try g.constant(&.{ 1, 1, 1, 1 }, &.{A.eps});
-    const ms = try g.add(try g.mean(try g.mul(xs, xs), &.{1}), try g.div(eps, try g.mul(m, m)));
+    // Emit `eps` before `mean_sq` when `eps_val >= 1e-6` so Qwen3.8/Qwen3 MIL stays byte-identical.
+    // Sub-fp16 epsilons (e.g. post_norm_eps = 1e-8) round to 0 in fp16; compute (sqrt(eps) / m)^2 in normal fp16.
+    const ms = if (eps_val >= 1e-6) blk: {
+        const eps = try g.constant(&.{ 1, 1, 1, 1 }, &.{eps_val});
+        break :blk try g.add(try g.mean(try g.mul(xs, xs), &.{1}), try g.div(eps, try g.mul(m, m)));
+    } else blk: {
+        const sr = try g.constant(&.{ 1, 1, 1, 1 }, &.{@sqrt(eps_val)});
+        const r = try g.div(sr, m);
+        break :blk try g.add(try g.mean(try g.mul(xs, xs), &.{1}), try g.mul(r, r));
+    };
     return g.mul(try g.mul(xs, try g.rsqrt(ms, 0)), try g.constBlob(&.{ 1, A.hidden, 1, 1 }, w));
 }
 
@@ -663,6 +835,15 @@ fn rmsHidden(g: *Builder, x: Var, w: Blob.Entry, A: Arch) !Var {
 fn rmsLast(g: *Builder, x: Var, w: Blob.Entry, len: u32, eps: f32) !Var {
     const ms = try g.mean(try g.mul(x, x), &.{-1});
     return g.mul(try g.mul(x, try g.rsqrt(ms, eps)), try g.constBlob(&.{len}, w));
+}
+
+/// Scale-free weight-less RMSNorm over the last axis of a rank-3 tensor `[T, heads, hd]`.
+fn rmsLastWeightless(g: *Builder, x: Var, eps_val: f32) !Var {
+    const m = try g.maxS(try g.max(try g.abs(x), &.{-1}), 1e-3);
+    const xs = try g.div(x, m);
+    const eps = try g.constant(&.{ 1, 1, 1 }, &.{eps_val});
+    const ms = try g.add(try g.mean(try g.mul(xs, xs), &.{-1}), try g.div(eps, try g.mul(m, m)));
+    return g.mul(xs, try g.rsqrt(ms, 0));
 }
 
 fn lin(g: *Builder, x: Var, w: Weight) !Var {
@@ -747,11 +928,12 @@ fn gdnFront(g: *Builder, A: Arch, prm: GdnParams, pj: GdnProj, st: [3]Var, c: Co
         gg = try g.mul(gg, va);
     }
     // S' = S exp(cum_k-1) + (k_j c_j exp(min(cum_k-1 - cum_j, 0)))^T (u - wk S)
+    const dr = A.decode_rows;
     const pend = st[2];
-    const kp = try g.slice(pend, &.{ 0, 0, 0 }, &.{ A.nv, P, A.dk });
-    const up = try g.slice(pend, &.{ 0, P, 0 }, &.{ A.nv, 2 * P, A.dv });
-    const wkp = try g.slice(pend, &.{ 0, 2 * P, 0 }, &.{ A.nv, 3 * P, A.dk });
-    const cum_p = try g.reshape(try g.slice(pend, &.{ 0, 3 * P, 0 }, &.{ A.nv, 3 * P + 1, P }), &.{ A.nv, P, 1 });
+    const kp = try g.slice(pend, &.{ 0, 0, 0 }, &.{ A.nv, dr, A.dk });
+    const up = try g.slice(pend, &.{ 0, dr, 0 }, &.{ A.nv, 2 * dr, A.dv });
+    const wkp = try g.slice(pend, &.{ 0, 2 * dr, 0 }, &.{ A.nv, 3 * dr, A.dk });
+    const cum_p = try g.reshape(try g.slice(pend, &.{ 0, 3 * dr, 0 }, &.{ A.nv, 3 * dr + 1, dr }), &.{ A.nv, dr, 1 });
     const total = try g.sum(try g.mul(cum_p, c.commit_last), &.{1});
     const kd_ = try g.mul(try g.mul(kp, c.commit), try g.exp(try g.minS(try g.sub(total, cum_p), 0)));
     const s1 = try g.add(try g.mul(st[1], try g.exp(total)), try g.matmul(kd_, try g.sub(up, try g.matmul(wkp, st[1], false, false)), true, false));
@@ -853,7 +1035,7 @@ fn gdnCorePrefill(g: *Builder, A: Arch, prm: GdnParams, pj: GdnProj, st: [3]Var,
         s = try g.add(try g.mul(s, try g.exp(tb)), try g.matmul(try Sl.of(g, kdc, A.nv, b, C, A.dk), vn, true, false));
     }
     const o = try g.concat(outs[0..NB], 1);
-    const conv_out = try g.concat(&.{ try g.matmul(c.conv_sel_out.?, f.rows, false, false), try g.zeros(&.{ P, A.cdim() }) }, 0);
+    const conv_out = try g.concat(&.{ try g.matmul(c.conv_sel_out.?, f.rows, false, false), try g.zeros(&.{ A.decode_rows, A.cdim() }) }, 0);
     return .{ .o = try gdnFinish(g, A, prm, o, f.z, T), .conv = conv_out, .rec = s, .pend = try g.mulS(st[2], 0) };
 }
 
@@ -861,19 +1043,26 @@ fn gdnCorePrefill(g: *Builder, A: Arch, prm: GdnParams, pj: GdnProj, st: [3]Var,
 /// rows (KV head, T, head dim), roped and normed, and the output gate (T, nh * hd) when there is one.
 const AttnProj = struct { q: Var, k: Var, v: Var, gate: ?Var };
 
-fn attnProj(g: *Builder, A: Arch, w: LayerW, h: Var, cos: Var, sin: Var, T: u32) !AttnProj {
+fn attnProj(g: *Builder, A: Arch, w: LayerW, h: Var, cos: ?Var, sin: ?Var, T: u32) !AttnProj {
     const hd = A.hd;
     const qg = try g.reshape(try tmajor(g, try lin(g, h, w.q), A.nh * A.qRows(), T), &.{ T, A.nh, A.qRows() });
-    const qh0 = try rmsLast(g, if (A.gate) try g.slice(qg, &.{ 0, 0, 0 }, &.{ T, A.nh, hd }) else qg, w.qn, hd, A.eps);
-    const gate = if (A.gate) try g.reshape(try g.slice(qg, &.{ 0, 0, hd }, &.{ T, A.nh, 2 * hd }), &.{ T, A.nh * hd }) else null;
-    const kh0 = try rmsLast(g, try g.reshape(try tmajor(g, try lin(g, h, w.k), A.nkv * hd, T), &.{ T, A.nkv, hd }), w.kn, hd, A.eps);
+    const q_raw = if (A.gate) try g.slice(qg, &.{ 0, 0, 0 }, &.{ T, A.nh, hd }) else qg;
+    const qh0 = if (A.qk_norm_weightless) try rmsLastWeightless(g, q_raw, A.eps) else try rmsLast(g, q_raw, w.qn, hd, A.eps);
+    const gate: ?Var = if (A.gate)
+        try g.reshape(try g.slice(qg, &.{ 0, 0, hd }, &.{ T, A.nh, 2 * hd }), &.{ T, A.nh * hd })
+    else if (A.separate_attn_gate)
+        try tmajor(g, try lin(g, h, w.attn_gate.?), A.nh * hd, T)
+    else
+        null;
+    const k_raw = try g.reshape(try tmajor(g, try lin(g, h, w.k), A.nkv * hd, T), &.{ T, A.nkv, hd });
+    const kh0 = if (A.qk_norm_weightless) try rmsLastWeightless(g, k_raw, A.eps) else try rmsLast(g, k_raw, w.kn, hd, A.eps);
     const vh = try g.reshape(try tmajor(g, try lin(g, h, w.v), A.nkv * hd, T), &.{ T, A.nkv, hd });
-    const c3 = try g.reshape(cos, &.{ T, 1, A.rot });
-    const s3 = try g.reshape(sin, &.{ T, 1, A.rot });
-    const qh = try rope(g, qh0, A, T, A.nh, c3, s3);
+    const c3 = if (w.no_rope) null else try g.reshape(cos.?, &.{ T, 1, A.rot });
+    const s3 = if (w.no_rope) null else try g.reshape(sin.?, &.{ T, 1, A.rot });
+    const qh = if (w.no_rope) qh0 else try rope(g, qh0, A, T, A.nh, c3.?, s3.?);
     return .{
         .q = try g.reshape(try g.transpose(qh, &.{ 1, 0, 2 }), &.{ A.nkv, A.grp() * T, hd }),
-        .k = try g.transpose(try rope(g, kh0, A, T, A.nkv, c3, s3), &.{ 1, 0, 2 }),
+        .k = try g.transpose(if (w.no_rope) kh0 else try rope(g, kh0, A, T, A.nkv, c3.?, s3.?), &.{ 1, 0, 2 }),
         .v = try g.transpose(vh, &.{ 1, 0, 2 }),
         .gate = gate,
     };
@@ -896,21 +1085,43 @@ pub fn histShape(A: Arch, ctx: u32, what: Hist) Shape {
     };
 }
 
+/// Fixed ring-buffer shape for a sliding-window layer (`sliding_window <= KV_TILE`, single tile).
+pub fn slideShape(A: Arch, what: Hist) Shape {
+    return switch (what) {
+        .keys => Shape.of(&.{ A.nkv, A.hd, A.sliding_window }),
+        .values => Shape.of(&.{ A.nkv, A.sliding_window, A.hd }),
+        .mask => unreachable,
+    };
+}
+
+pub fn slideMaskShape(A: Arch, T: u32) Shape {
+    return Shape.of(&.{ T, A.sliding_window });
+}
+
 /// Attention over [the first h positions of a `ctx` history (masked) | this call's T rows
 /// (causal)]. Within one tile, one softmax; across tiles, each tile's own softmax output, merged
 /// by its exponential sum against the overall max (scaled by 1/256 so the sums stay in fp16).
-fn attnCore(g: *Builder, A: Arch, q: Var, k: Var, v: Var, kc: Var, vc: Var, mask: Var, T: u32, ctx: u32, h: u32) !Var {
+/// When `sliding`, `mask` is 2D `[T, h]` (each query row in the block has its own window left edge).
+fn attnCore(g: *Builder, A: Arch, q: Var, k: Var, v: Var, kc: Var, vc: Var, mask: Var, T: u32, ctx: u32, h: u32, sliding: bool) !Var {
     const hd = A.hd;
     const grp = A.grp();
-    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+    const scale = A.attnScale();
     // Causal block mask, rows (g, t) per KV head.
     const cm = try g.allocator.alloc(f32, grp * T * T);
     defer g.allocator.free(cm);
     for (0..grp * T) |r| for (0..T) |col| {
-        cm[r * T + col] = if (col <= r % T) 0 else -1e4;
+        cm[r * T + col] = if (col <= r % T and (!sliding or (r % T) - col < h)) 0 else -1e4;
     };
     const sc_b = try g.add(try g.mulS(try g.matmul(q, k, false, true), scale), try g.constant(&.{ grp * T, T }, cm));
-    const o = if (ctx <= KV_TILE) blk: {
+    const o = if (sliding) blk: {
+        const sc_raw = try g.mulS(try g.matmul(q, kc, false, false), scale);
+        const sc_h = try g.reshape(try g.add(try g.reshape(sc_raw, &.{ A.nkv, grp, T, h }), try g.reshape(mask, &.{ 1, 1, T, h })), &.{ A.nkv, grp * T, h });
+        const pr = try g.softmax(try g.concat(&.{ sc_h, sc_b }, 2), -1);
+        break :blk try g.add(
+            try g.matmul(try g.sliceAxis(pr, 2, 0, h), vc, false, false),
+            try g.matmul(try g.sliceAxis(pr, 2, h, h + T), v, false, false),
+        );
+    } else if (ctx <= KV_TILE) blk: {
         const kh = if (h < ctx) try g.sliceAxis(kc, 2, 0, h) else kc;
         const vh = if (h < ctx) try g.sliceAxis(vc, 1, 0, h) else vc;
         const mh = if (h < ctx) try g.sliceAxis(mask, 1, 0, h) else mask;
@@ -992,18 +1203,19 @@ fn rope(g: *Builder, t: Var, A: Arch, T: u32, n: u32, c3: Var, s3: Var) !Var {
 /// parameters; every DeltaNet layer of the model runs through it.
 pub fn gdnCoreInputs(A: Arch) [16]mil.Input {
     const T = TP;
+    const dr = A.decode_rows;
     return .{
         .{ .name = "qkv", .shape = Shape.of(&.{ 1, A.cdim(), 1, T }) },
         .{ .name = "z", .shape = Shape.of(&.{ 1, A.vd(), 1, T }) },
         .{ .name = "a", .shape = Shape.of(&.{ 1, A.nv, 1, T }) },
         .{ .name = "b", .shape = Shape.of(&.{ 1, A.nv, 1, T }) },
-        .{ .name = "conv", .shape = Shape.of(&.{ P + 3, A.cdim() }) },
+        .{ .name = "conv", .shape = Shape.of(&.{ dr + 3, A.cdim() }) },
         .{ .name = "rec", .shape = Shape.of(&.{ A.nv, A.dk, A.dv }) },
-        .{ .name = "pend", .shape = Shape.of(&.{ A.nv, 3 * P + 1, A.dv }) },
-        .{ .name = "conv_sel", .shape = Shape.of(&.{ 3, P + 3 }) },
+        .{ .name = "pend", .shape = Shape.of(&.{ A.nv, 3 * dr + 1, A.dv }) },
+        .{ .name = "conv_sel", .shape = Shape.of(&.{ 3, dr + 3 }) },
         .{ .name = "conv_sel_out", .shape = Shape.of(&.{ 3, T + 3 }) },
-        .{ .name = "commit", .shape = Shape.of(&.{ 1, P, 1 }) },
-        .{ .name = "commit_last", .shape = Shape.of(&.{ 1, P, 1 }) },
+        .{ .name = "commit", .shape = Shape.of(&.{ 1, dr, 1 }) },
+        .{ .name = "commit_last", .shape = Shape.of(&.{ 1, dr, 1 }) },
         .{ .name = "valid", .shape = Shape.of(&.{ 1, T, 1 }) },
         .{ .name = "cw", .shape = Shape.of(&.{ 4, A.cdim() }) },
         .{ .name = "neg_a", .shape = Shape.of(&.{ A.nv, 1, 1 }) },
@@ -1012,7 +1224,8 @@ pub fn gdnCoreInputs(A: Arch) [16]mil.Input {
     };
 }
 
-/// The weight-free program of the prefill mixers: `gdn_p64` and one `att_p64_<ctx>` per context.
+/// The weight-free program of the prefill mixers: `gdn_p64`, `att_p64_slide` (when sliding), and
+/// `att_p64_<ctx>_<h>` per context (when global attention is present).
 pub fn buildCores(g: *Builder, A: Arch, ctxs: []const u32) !void {
     const T = TP;
     if (A.hasLinear()) {
@@ -1028,9 +1241,22 @@ pub fn buildCores(g: *Builder, A: Arch, ctxs: []const u32) !void {
         const r = try gdnCorePrefill(g, A, prm, .{ .qkv = v[0], .z = v[1], .a = v[2], .b = v[3] }, .{ v[4], v[5], v[6] }, c);
         try g.end(&.{ try g.named(r.o, "o"), try g.named(r.conv, "conv_out"), try g.named(r.rec, "rec_out"), try g.named(r.pend, "pend_out") });
     }
+    if (A.hasSliding()) {
+        var v: [6]Var = undefined;
+        try g.begin("att_p64_slide", &.{
+            .{ .name = "q", .shape = Shape.of(&.{ A.nkv, A.grp() * T, A.hd }) },
+            .{ .name = "k_new", .shape = Shape.of(&.{ A.nkv, T, A.hd }) },
+            .{ .name = "v_new", .shape = Shape.of(&.{ A.nkv, T, A.hd }) },
+            .{ .name = "k", .shape = slideShape(A, .keys) },
+            .{ .name = "v", .shape = slideShape(A, .values) },
+            .{ .name = "smask", .shape = slideMaskShape(A, T) },
+        }, &v);
+        const o = try attnCore(g, A, v[0], v[1], v[2], v[3], v[4], v[5], T, A.sliding_window, A.sliding_window, true);
+        try g.end(&.{try g.named(o, "o")});
+    }
     // Per context, ATT_SLICES variants over the first h history positions of the same inputs: a
     // prompt's attention costs what its history holds, not what its context could.
-    for (ctxs) |ctx| for (1..ATT_SLICES + 1) |i| {
+    if (A.hasFullAttn()) for (ctxs) |ctx| for (1..ATT_SLICES + 1) |i| {
         const h: u32 = @intCast(ctx * i / ATT_SLICES);
         var nb: [32]u8 = undefined;
         var v: [6]Var = undefined;
@@ -1042,7 +1268,7 @@ pub fn buildCores(g: *Builder, A: Arch, ctxs: []const u32) !void {
             .{ .name = "v", .shape = histShape(A, ctx, .values) },
             .{ .name = "mask", .shape = histShape(A, ctx, .mask) },
         }, &v);
-        const o = try attnCore(g, A, v[0], v[1], v[2], v[3], v[4], v[5], T, ctx, h);
+        const o = try attnCore(g, A, v[0], v[1], v[2], v[3], v[4], v[5], T, ctx, h, false);
         try g.end(&.{try g.named(o, "o")});
     };
 }
@@ -1073,10 +1299,11 @@ pub fn partRange(vocab: u32, parts: u32, i: u32) struct { lo: u32, hi: u32 } {
     return .{ .lo = i * step, .hi = @min(vocab, (i + 1) * step) };
 }
 
-/// The vocabulary rows of lane `lane`'s head program: the first or second half.
+/// The vocabulary rows of lane `lane`'s head program: the first or second half,
+/// split on a `HEAD_ALIGN` boundary so both lanes' parts stay 64-aligned.
 pub fn headHalf(vocab: u32, lane: u1, lanes: u32) struct { lo: u32, hi: u32 } {
     if (lanes == 1) return .{ .lo = 0, .hi = vocab };
-    const mid = vocab / 2;
+    const mid = @min(vocab, std.mem.alignForward(u32, vocab / 2, HEAD_ALIGN));
     return if (lane == 0) .{ .lo = 0, .hi = mid } else .{ .lo = mid, .hi = vocab };
 }
 
@@ -1088,6 +1315,10 @@ pub fn buildHead(prog: *Program, lane: u1) !void {
     const A = prog.arch;
     var b: [256]u8 = undefined;
     const norm = try prog.vector("norm.weight", A.hidden, 0);
+    const last_post_ffn: ?Blob.Entry = if (prog.lanes == 2 and A.sandwich_norms)
+        try prog.vector(try fmtb(&b, "layers.{d}.post_feedforward_layernorm.weight", .{A.layers - 1}), A.hidden, 1.0)
+    else
+        null;
     const base = if (A.tie) try fmtb(&b, "{s}.embed_tokens", .{prog.prefix}) else try headBase(prog.pack, prog.prefix, &b);
     const full = try Linear.find(prog.pack, base, A.vocab, A.hidden);
     const half = headHalf(A.vocab, lane, prog.lanes);
@@ -1100,7 +1331,7 @@ pub fn buildHead(prog: *Program, lane: u1) !void {
         try prog.pending.append(prog.allocator, .{ .lin = part, .w = ws[i] });
     }
     const g = &prog.g;
-    const resid = Shape.of(&.{ 1, A.hidden, 1, P });
+    const resid = Shape.of(&.{ 1, A.hidden, 1, A.decode_rows });
     for ([_][]const u8{ "head", "head_raw" }) |fname| {
         const normed = std.mem.eql(u8, fname, "head");
         var v: [3]Var = undefined;
@@ -1109,13 +1340,22 @@ pub fn buildHead(prog: *Program, lane: u1) !void {
         try g.begin(fname, ins[0..n], v[0..n]);
         var x = v[0];
         if (normed) {
-            x = try g.add(x, v[1]);
-            if (prog.lanes == 2) x = try g.add(x, v[2]);
+            x = try combineResid(g, v[0], v[1], if (prog.lanes == 2) v[2] else null, last_post_ffn, A);
         }
         const h = if (normed) try rmsHidden(g, x, norm, A) else x;
         var outs: [32]Var = undefined;
-        // Channel-major (1, part, 1, P): transposing to (P, part) on the ANE doubled the head's time.
-        for (0..parts) |i| outs[i] = try g.named(try lin(g, h, ws[i]), try fmtb(&b, "logits{d}", .{i}));
+        // Channel-major (1, part, 1, decode_rows): transposing to (decode_rows, part) on the ANE doubled the head's time.
+        for (0..parts) |i| {
+            var y = try lin(g, h, ws[i]);
+            if (normed) {
+                if (A.softcap > 0) {
+                    y = try g.mulS(try g.tanh(try g.mulS(y, A.output_multiplier / A.softcap)), A.softcap);
+                } else if (A.output_multiplier != 1.0) {
+                    y = try g.mulS(y, A.output_multiplier);
+                }
+            }
+            outs[i] = try g.named(y, try fmtb(&b, "logits{d}", .{i}));
+        }
         try g.end(outs[0..parts]);
     }
 }
@@ -1135,21 +1375,34 @@ fn headBase(pack: *const Pack, prefix: []const u8, b: []u8) ![]const u8 {
 const testing = std.testing;
 
 test "head parts: every vocabulary row in exactly one part, aligned, at most 32768 rows and 96 MiB of weights" {
-    const v: u32 = 248320;
-    for ([_]u32{ 1024, 5120 }) |hidden| {
-        const n = headParts(v, hidden);
-        var covered: u32 = 0;
-        for (0..n) |i| {
-            const r = partRange(v, n, @intCast(i));
-            try testing.expectEqual(covered, r.lo);
-            try testing.expect(r.hi - r.lo <= 32768);
-            try testing.expectEqual(@as(u32, 0), r.lo % HEAD_ALIGN);
-            try testing.expect(@as(u64, r.hi - r.lo) * hidden <= 96 << 20);
-            covered = r.hi;
+    for ([_]struct { u32, u32 }{ .{ 248320, 1024 }, .{ 248320, 5120 }, .{ 202048, 6656 } }) |case| {
+        const v, const hidden = case;
+        for ([_]u32{ 1, 2 }) |lanes| {
+            var total: u32 = 0;
+            for (0..lanes) |lane| {
+                const half = headHalf(v, @intCast(lane), lanes);
+                try testing.expectEqual(total, half.lo);
+                try testing.expectEqual(@as(u32, 0), half.lo % HEAD_ALIGN);
+                const span = half.hi - half.lo;
+                const n = headParts(span, hidden);
+                var covered: u32 = 0;
+                for (0..n) |i| {
+                    const r = partRange(span, n, @intCast(i));
+                    try testing.expectEqual(covered, r.lo);
+                    try testing.expect(r.hi - r.lo <= 32768);
+                    try testing.expectEqual(@as(u32, 0), r.lo % HEAD_ALIGN);
+                    try testing.expectEqual(@as(u32, 0), (r.hi - r.lo) % HEAD_ALIGN);
+                    try testing.expect(@as(u64, r.hi - r.lo) * hidden <= 96 << 20);
+                    covered = r.hi;
+                }
+                try testing.expectEqual(span, covered);
+                total = half.hi;
+            }
+            try testing.expectEqual(v, total);
         }
-        try testing.expectEqual(v, covered);
     }
-    try testing.expectEqual(@as(u32, 8), headParts(v, 1024));
+    try testing.expectEqual(@as(u32, 8), headParts(248320, 1024));
+    try testing.expectEqual(@as(u32, 101056), headHalf(202048, 0, 2).hi);
 }
 
 /// A pack of random dense bf16 tensors for a tiny `A` under the prefix "model" (tests).
@@ -1187,6 +1440,10 @@ pub const TestPack = struct {
         for (0..A.layers) |l| {
             try S.put(self, r, try fmtb(&b, "model.layers.{d}.input_layernorm.weight", .{l}), &.{H}, 0.1, 0);
             try S.put(self, r, try fmtb(&b, "model.layers.{d}.post_attention_layernorm.weight", .{l}), &.{H}, 0.1, 0);
+            if (A.sandwich_norms) {
+                try S.put(self, r, try fmtb(&b, "model.layers.{d}.pre_feedforward_layernorm.weight", .{l}), &.{H}, 0.1, 0);
+                try S.put(self, r, try fmtb(&b, "model.layers.{d}.post_feedforward_layernorm.weight", .{l}), &.{H}, 0.1, 0);
+            }
             try S.put(self, r, try fmtb(&b, "model.layers.{d}.mlp.gate_proj.weight", .{l}), &.{ A.ffn, H }, fan(H), 0);
             try S.put(self, r, try fmtb(&b, "model.layers.{d}.mlp.up_proj.weight", .{l}), &.{ A.ffn, H }, fan(H), 0);
             try S.put(self, r, try fmtb(&b, "model.layers.{d}.mlp.down_proj.weight", .{l}), &.{ H, A.ffn }, fan(A.ffn), 0);
@@ -1205,8 +1462,11 @@ pub const TestPack = struct {
                 try S.put(self, r, try fmtb(&b, "model.layers.{d}.self_attn.k_proj.weight", .{l}), &.{ A.nkv * A.hd, H }, fan(H), 0);
                 try S.put(self, r, try fmtb(&b, "model.layers.{d}.self_attn.v_proj.weight", .{l}), &.{ A.nkv * A.hd, H }, fan(H), 0);
                 try S.put(self, r, try fmtb(&b, "model.layers.{d}.self_attn.o_proj.weight", .{l}), &.{ H, A.nh * A.hd }, fan(A.nh * A.hd), 0);
-                try S.put(self, r, try fmtb(&b, "model.layers.{d}.self_attn.q_norm.weight", .{l}), &.{A.hd}, 0.1, 0);
-                try S.put(self, r, try fmtb(&b, "model.layers.{d}.self_attn.k_norm.weight", .{l}), &.{A.hd}, 0.1, 0);
+                if (A.separate_attn_gate) try S.put(self, r, try fmtb(&b, "model.layers.{d}.self_attn.gate_proj.weight", .{l}), &.{ A.nh * A.hd, H }, fan(H), 0);
+                if (!A.qk_norm_weightless) {
+                    try S.put(self, r, try fmtb(&b, "model.layers.{d}.self_attn.q_norm.weight", .{l}), &.{A.hd}, 0.1, 0);
+                    try S.put(self, r, try fmtb(&b, "model.layers.{d}.self_attn.k_norm.weight", .{l}), &.{A.hd}, 0.1, 0);
+                }
             }
         }
         return self;
@@ -1223,6 +1483,37 @@ pub const TestPack = struct {
 };
 
 pub const tiny: Arch = .{ .hidden = 256, .ffn = 512, .layers = 4, .vocab = 1000, .nk = 2, .nv = 4, .dk = 128, .dv = 128, .nh = 4, .nkv = 2, .hd = 256, .rot = 64, .rope_theta = 1e7, .eps = 1e-6, .full_interval = 4, .tie = false };
+const tiny_muse: Arch = .{
+    .hidden = 256,
+    .ffn = 512,
+    .layers = 4,
+    .vocab = 1000,
+    .nk = 0,
+    .nv = 0,
+    .dk = 0,
+    .dv = 0,
+    .nh = 4,
+    .nkv = 2,
+    .hd = 128,
+    .rot = 128,
+    .rope_theta = 500000,
+    .eps = 1e-5,
+    .full_interval = 1,
+    .tie = false,
+    .gate = false,
+    .decode_rows = 16,
+    .post_eps = 1e-8,
+    .sandwich_norms = true,
+    .qk_norm_weightless = true,
+    .qk_scale_factor = 3.87,
+    .separate_attn_gate = true,
+    .normed_embeddings = true,
+    .sliding_window = 64,
+    .global_layers = @as(u128, 1) << 3,
+    .no_rope_layers = @as(u128, 1) << 3,
+    .output_multiplier = 0.19611613513818404,
+    .softcap = 20.0,
+};
 
 test "chunk starts: every lane program within the compiler's ceilings, as large as they allow" {
     const a = testing.allocator;
@@ -1250,15 +1541,121 @@ test "unitIo counts the inputs and outputs buildUnit emits" {
     q3.full_interval = 1;
     q3.gate = false;
     q3.rot = q3.hd;
-    for ([_]Arch{ tiny, q3 }) |A| for ([_]u32{ 1, 2 }) |lanes| {
+    for ([_]Arch{ tiny, q3, tiny_muse }) |A| for ([_]u32{ 1, 2 }) |lanes| {
         const tp = try TestPack.init(a, A, 1);
         defer tp.deinit();
-        var prog = try Program.init(a, A, &tp.pack, "model", unitBytes(A, 0, 4, lanes));
+        // Test both a whole mixed chunk (sliding + full) and a sliding-only sub-chunk (layers 0..3).
+        const spans = [_][2]u32{ .{ 0, 4 }, .{ 0, 3 } };
+        for (spans) |sp| {
+            var prog = try Program.init(a, A, &tp.pack, "model", unitBytes(A, sp[0], sp[1], lanes));
+            defer prog.deinit();
+            prog.lanes = lanes;
+            _ = try buildUnit(&prog, sp[0], sp[1], 0, &.{ 256, 512 }, &.{ 1, 2 }, arena.allocator());
+            try testing.expectEqual(unitIo(A, sp[0], sp[1], 2, lanes, &.{ 1, 2 }), prog.g.io);
+        }
+    };
+}
+
+test "muse program: sliding ring, NoPE full layer, sandwich norms, separate gate, and softcapped head (raw for drafter)" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const muse = tiny_muse;
+    try muse.check();
+    try testing.expect(muse.splits());
+    const tp = try TestPack.init(a, muse, 7);
+    defer tp.deinit();
+    // 1-lane sliding-only chunk emits a single `dc` procedure (no context suffix) with `smask`.
+    {
+        var prog = try Program.init(a, muse, &tp.pack, "model", unitBytes(muse, 0, 3, 1));
+        defer prog.deinit();
+        const info = try buildUnit(&prog, 0, 3, 0, &.{ 256, 512 }, &.{1}, arena.allocator());
+        try testing.expect(!info.has_full);
+        const out = try prog.take();
+        defer std.heap.c_allocator.free(out.blob);
+        try testing.expect(std.mem.indexOf(u8, out.text, "func dc<ios18>(") != null);
+        try testing.expect(std.mem.indexOf(u8, out.text, "tensor<fp16, [16, 64]> smask") != null);
+        try testing.expect(std.mem.indexOf(u8, out.text, "func dc_256<ios18>(") == null);
+    }
+    // 2-lane full chunk: sliding layer 0 has `dm0` with `smask`; NoPE full layer 3 has `pm3` with no cos/sin.
+    {
+        var prog = try Program.init(a, muse, &tp.pack, "model", unitBytes(muse, 0, 4, 2));
+        defer prog.deinit();
+        prog.lanes = 2;
+        const info = try buildUnit(&prog, 0, 4, 0, &.{256}, &.{}, arena.allocator());
+        try testing.expect(info.has_full);
+        const out = try prog.take();
+        defer std.heap.c_allocator.free(out.blob);
+        try testing.expect(std.mem.indexOf(u8, out.text, "func dm0<ios18>(") != null);
+        try testing.expect(std.mem.indexOf(u8, out.text, "func dm3_256<ios18>(tensor<fp16, [1, 256, 1, 16]> x, tensor<fp16, [1, 256, 1, 16]> p0, tensor<fp16, [1, 256, 1, 16]> p1, tensor<fp16, [1, 256]> mask") != null);
+        try testing.expect(std.mem.indexOf(u8, out.text, "func pm3<ios18>(tensor<fp16, [1, 256, 1, 64]> x, tensor<fp16, [1, 256, 1, 64]> p0, tensor<fp16, [1, 256, 1, 64]> p1)") != null);
+    }
+    // Head (1-lane and 2-lane): `head` applies tanh softcap (and 2-lane post-FFN norm on p0+p1), `head_raw` stays raw.
+    for ([_]u32{ 1, 2 }) |lanes| {
+        var prog = try Program.init(a, muse, &tp.pack, "model", 4 << 20);
         defer prog.deinit();
         prog.lanes = lanes;
-        _ = try buildUnit(&prog, 0, 4, 0, &.{ 256, 512 }, &.{ 1, 2 }, arena.allocator());
-        try testing.expectEqual(unitIo(A, 0, 4, 2, lanes, &.{ 1, 2 }), prog.g.io);
-    };
+        try buildHead(&prog, 0);
+        const out = try prog.take();
+        defer std.heap.c_allocator.free(out.blob);
+        const raw_pos = std.mem.indexOf(u8, out.text, "func head_raw<ios18>(tensor<fp16, [1, 256, 1, 16]> x)").?;
+        try testing.expect(std.mem.indexOf(u8, out.text[0..raw_pos], "= tanh(") != null);
+        try testing.expect(std.mem.indexOf(u8, out.text[raw_pos..], "= tanh(") == null);
+        if (lanes == 2) try testing.expect(std.mem.indexOf(u8, out.text[0..raw_pos], "tensor<fp16, [1, 256, 1, 16]> p1)") != null);
+    }
+    // Cores: emits `att_p64_slide` beside the global cores, and no `gdn_p64`.
+    {
+        var blob = try Blob.init(std.heap.c_allocator, 1 << 20);
+        defer blob.deinit();
+        var g = try Builder.init(a, &blob);
+        defer g.deinit();
+        try buildCores(&g, muse, &.{256});
+        const text = try g.finish();
+        try testing.expect(std.mem.indexOf(u8, text, "func att_p64_slide<ios18>(") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "func att_p64_256_256<ios18>(") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "func gdn_p64<ios18>(") == null);
+    }
+}
+
+// The compile cache is keyed by program text: any change to these recompiles every Qwen user's cache.
+test "qwen program text is pinned: lane units, heads and prefill cores" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var hybrid = tiny;
+    hybrid.vocab = 1024; // both lanes' head halves stay 64-aligned
+    var dense = hybrid;
+    dense.full_interval = 1;
+    dense.gate = false;
+    dense.rot = dense.hd;
+    var h = std.hash.Wyhash.init(0);
+    for ([_]Arch{ hybrid, dense }) |A| {
+        const tp = try TestPack.init(a, A, 1);
+        defer tp.deinit();
+        for ([_]u32{ 1, 2 }) |lanes| {
+            var prog = try Program.init(a, A, &tp.pack, "model", unitBytes(A, 0, 4, lanes));
+            defer prog.deinit();
+            prog.lanes = lanes;
+            _ = try buildUnit(&prog, 0, 4, 0, &.{ 256, 512 }, &.{1}, arena.allocator());
+            const unit = try prog.take();
+            defer std.heap.c_allocator.free(unit.blob);
+            h.update(unit.text);
+            var head = try Program.init(a, A, &tp.pack, "model", 4 << 20);
+            defer head.deinit();
+            head.lanes = lanes;
+            try buildHead(&head, 0);
+            const out = try head.take();
+            defer std.heap.c_allocator.free(out.blob);
+            h.update(out.text);
+        }
+        var blob = try Blob.init(std.heap.c_allocator, 1 << 20);
+        defer blob.deinit();
+        var g = try Builder.init(a, &blob);
+        defer g.deinit();
+        try buildCores(&g, A, &.{256});
+        h.update(try g.finish());
+    }
+    try testing.expectEqual(@as(u64, 13892745179278487605), h.final());
 }
 
 test "lane program: every round takes the residual and both partials and returns its own" {
@@ -1331,7 +1728,7 @@ test "head program: each lane's half of the vocabulary, the partials added befor
         const out = try prog.take();
         defer std.heap.c_allocator.free(out.blob);
         try testing.expect(std.mem.indexOf(u8, out.text, "func head<ios18>(tensor<fp16, [1, 256, 1, 8]> x, tensor<fp16, [1, 256, 1, 8]> p0, tensor<fp16, [1, 256, 1, 8]> p1)") != null);
-        try testing.expect(std.mem.indexOf(u8, out.text, "tensor<fp16, [1, 500, 1, 8]> logits0") != null);
+        try testing.expect(std.mem.indexOf(u8, out.text, if (lane == 0) "tensor<fp16, [1, 512, 1, 8]> logits0" else "tensor<fp16, [1, 488, 1, 8]> logits0") != null);
         try testing.expect(std.mem.indexOf(u8, out.text, "func head_raw<ios18>(tensor<fp16, [1, 256, 1, 8]> x)") != null);
     }
 }

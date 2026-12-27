@@ -236,7 +236,7 @@ pub const Launch = struct {
     prefix_cache_disk_bytes: u64 = 0,
     ssm_checkpoint_stride: u32 = 256,
     ssm_checkpoint_max: u32 = 16,
-    /// `--ane`: serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine.
+    /// `--ane`: serve dense qwen3_5, Qwen3, and muse_glimmer MLX packs on the Neural Engine.
     ane: bool = false,
 };
 pub const launch_shared = @import("../../sdk/util/shared.zig").Shared(Launch, "launch", .{}, @This());

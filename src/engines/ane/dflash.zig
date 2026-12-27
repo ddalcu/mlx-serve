@@ -28,16 +28,20 @@ const Blob = mil.Blob;
 pub const TOP_K = 16;
 const RESID_SCALE: f32 = 256;
 pub const FEAT_SCALE: f32 = 0.125;
-/// Context rows a `draft` call ingests, and a `ctx64` call.
+/// Context rows a `draft` call ingests by default, and the widest supported (`Config.ingestRows`).
 pub const R: u32 = 8;
+pub const MAX_R: u32 = 16;
 pub const RP: u32 = 64;
 const NEG: f16 = -1e4;
-/// Tests: layer 0's intermediates as extra `draft` outputs (`d_*`).
-var debug_outs: ?*std.ArrayList(Var) = null;
-var debug_alloc: std.mem.Allocator = undefined;
 
-fn dbg(g: *Builder, x: Var, name: []const u8) !void {
-    if (debug_outs) |l| try l.append(debug_alloc, try g.named(x, name));
+/// Tests: optional sink collecting layer 0's intermediates as extra `draft` outputs (`d_*`).
+const DebugOuts = struct {
+    list: *std.ArrayList(Var),
+    alloc: std.mem.Allocator,
+};
+
+fn dbg(g: *Builder, out: ?DebugOuts, x: Var, name: []const u8) !void {
+    if (out) |d| try d.list.append(d.alloc, try g.named(x, name));
 }
 
 pub const Config = struct {
@@ -62,6 +66,10 @@ pub const Config = struct {
     pub fn groups(self: Config) u32 {
         return self.hidden / self.group;
     }
+    /// Context rows ingested per `draft` call (matches `block`, so a full accepted cycle never spills to `ctx64`).
+    pub fn ingestRows(self: Config) u32 {
+        return self.block;
+    }
 };
 
 /// The drafter's config.json (a DFlash2 `dflash_config` with a 2-tap conv and a candidate selector).
@@ -74,7 +82,7 @@ pub fn parseConfig(a: std.mem.Allocator, json: []const u8) !Config {
     const d = dc.object;
     const rp = o.get("rope_parameters") orelse return error.BadDrafter;
     const taps_v = d.get("target_layer_ids") orelse return error.BadDrafter;
-    if (taps_v != .array) return error.BadDrafter;
+    if (taps_v != .array or taps_v.array.items.len == 0) return error.BadDrafter;
     const taps = try a.alloc(u32, taps_v.array.items.len);
     for (taps_v.array.items, taps) |v, *t| t.* = if (v == .integer and v.integer >= 0) @intCast(v.integer) else return error.BadDrafter;
     const c: Config = .{
@@ -94,7 +102,7 @@ pub fn parseConfig(a: std.mem.Allocator, json: []const u8) !Config {
         .rank = try int(d.get("selector_rank")),
     };
     if ((try int(d.get("conv_kernel_size"))) != 2 or (try int(d.get("selector_top_k"))) != TOP_K) return error.UnsupportedDrafter;
-    if (c.hidden % c.group != 0 or c.nh % c.nkv != 0 or c.hd > 256 or c.rank > 512) return error.UnsupportedDrafter;
+    if (c.block == 0 or c.block > MAX_R or c.hidden % c.group != 0 or c.nh % c.nkv != 0 or c.hd > 256 or c.rank > 512) return error.UnsupportedDrafter;
     return c;
 }
 
@@ -151,16 +159,16 @@ pub fn walk(anchor: u32, rank: usize, cand: []const [TOP_K]u32, unary: []const [
     }
 }
 
-/// The additive attention mask of a draft call: columns [ring (W) | new rows (R) | block (T)]. A ring
+/// The additive attention mask of a draft call: columns [ring (W) | new rows (r_cap) | block (T)]. A ring
 /// slot or a new row is visible to query position q when it holds a position within `window` of q.
-pub fn fillMask(m: rt.Tensor, slot_pos: []const i64, rows: []const i64, q0: i64, T: usize, window: i64) void {
+pub fn fillMask(m: rt.Tensor, slot_pos: []const i64, rows: []const i64, q0: i64, T: usize, window: i64, r_cap: usize) void {
     const W = slot_pos.len;
     for (0..T) |i| {
         const q = q0 + @as(i64, @intCast(i));
         const row = m.row(f16, &.{ @intCast(i), 0 });
         for (slot_pos, row[0..W]) |p, *x| x.* = if (p >= 0 and @abs(q - p) < window) 0 else NEG;
-        for (row[W .. W + R], 0..) |*x, j| x.* = if (j < rows.len and @abs(q - rows[j]) < window) 0 else NEG;
-        @memset(row[W + R ..], 0);
+        for (row[W .. W + r_cap], 0..) |*x, j| x.* = if (j < rows.len and @abs(q - rows[j]) < window) 0 else NEG;
+        @memset(row[W + r_cap ..], 0);
     }
 }
 
@@ -187,6 +195,44 @@ const LayerW = struct {
 
 const Pending = struct { lin: pack_mod.Linear, w: Weight };
 
+pub const MAX_PARTS: usize = 4;
+const SINGLE_MAX_BYTES: u64 = 1800 << 20;
+const SPLIT_PART_BYTES: u64 = 1600 << 20;
+/// ANE compiler rejects 1x1 convs whose channel axis exceeds 32768 (same ceiling as `qwen35.headParts`).
+const MAX_CONV_CH: u32 = 32768;
+const MAX_FC_CHUNKS: usize = 8;
+
+const FcChunk = struct { col0: u32, cols: u32 };
+
+fn fcChunks(c: Config, buf: *[MAX_FC_CHUNKS]FcChunk) !usize {
+    const total = c.hidden * @as(u32, @intCast(c.taps.len));
+    if (total <= MAX_CONV_CH) {
+        buf[0] = .{ .col0 = 0, .cols = total };
+        return 1;
+    }
+    const max_taps: u32 = MAX_CONV_CH / c.hidden;
+    if (max_taps == 0) return error.UnsupportedDrafter;
+    const step = max_taps * c.hidden;
+    var n: usize = 0;
+    var off: u32 = 0;
+    while (off < total) : (n += 1) {
+        if (n >= MAX_FC_CHUNKS) return error.UnsupportedDrafter;
+        const take = @min(step, total - off);
+        buf[n] = .{ .col0 = off, .cols = take };
+        off += take;
+    }
+    return n;
+}
+
+fn featName(buf: []u8, n_fc: usize, idx: usize) ![]const u8 {
+    return if (n_fc == 1) "feat" else fmtb(buf, "feat{d}", .{idx});
+}
+
+pub const Part = struct {
+    first: u32,
+    count: u32,
+};
+
 pub const Program = struct {
     allocator: std.mem.Allocator,
     cfg: Config,
@@ -196,9 +242,13 @@ pub const Program = struct {
     pending: std.ArrayList(Pending) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, cfg: Config, pack: *const pack_mod.Pack) !Program {
+        return initPart(allocator, cfg, pack, .{ .first = 0, .count = cfg.layers });
+    }
+
+    pub fn initPart(allocator: std.mem.Allocator, cfg: Config, pack: *const pack_mod.Pack, part: Part) !Program {
         const blob = try allocator.create(Blob);
         errdefer allocator.destroy(blob);
-        blob.* = try Blob.init(std.heap.c_allocator, programBytes(cfg));
+        blob.* = try Blob.init(std.heap.c_allocator, partBytes(cfg, part));
         errdefer blob.deinit();
         return .{ .allocator = allocator, .cfg = cfg, .pack = pack, .blob = blob, .g = try Builder.init(allocator, blob) };
     }
@@ -211,8 +261,11 @@ pub const Program = struct {
     }
 
     fn linear(self: *Program, name: []const u8, out: u32, in: u32) !Weight {
-        const src = try pack_mod.Linear.find(self.pack, name, out, in);
-        const w: Weight = .{ .out = out, .in = in, .codes = try self.blob.add(.int8, @as(usize, out) * in), .scales = try self.blob.add(.fp16, @as(usize, out) * 2) };
+        return self.linearView(try pack_mod.Linear.find(self.pack, name, out, in));
+    }
+
+    fn linearView(self: *Program, src: pack_mod.Linear) !Weight {
+        const w: Weight = .{ .out = src.out, .in = src.in, .codes = try self.blob.add(.int8, @as(usize, src.out) * src.in), .scales = try self.blob.add(.fp16, @as(usize, src.out) * 2) };
         try self.pending.append(self.allocator, .{ .lin = src, .w = w });
         return w;
     }
@@ -242,27 +295,76 @@ pub const Program = struct {
     }
 };
 
-pub fn programBytes(c: Config) u64 {
-    const per = @as(u64, c.hidden) * (c.nh * c.hd + 2 * c.nkv * c.hd + 3 * c.ffn + 4 * c.groups() * 2) + @as(u64, c.nh) * c.hd * c.hidden;
-    const n = per * c.layers + @as(u64, c.hidden) * c.hidden * c.taps.len + @as(u64, c.rank) * c.hidden;
+pub fn layerBytes(c: Config) u64 {
+    return @as(u64, c.hidden) * (c.nh * c.hd + 2 * c.nkv * c.hd + 3 * c.ffn + 4 * c.groups() * 2) + @as(u64, c.nh) * c.hd * c.hidden;
+}
+
+pub fn partBytes(c: Config, part: Part) u64 {
+    var n = layerBytes(c) * part.count;
+    if (part.first == 0) n += @as(u64, c.hidden) * c.hidden * c.taps.len;
+    if (part.first + part.count == c.layers) n += @as(u64, c.rank) * c.hidden;
     return n + n / 256 + (32 << 20);
+}
+
+pub fn programBytes(c: Config) u64 {
+    return partBytes(c, .{ .first = 0, .count = c.layers });
+}
+
+/// Partition the drafter's layers across 1..MAX_PARTS ANE programs. Packs that fit one program keep
+/// a single part unchanged; larger drafters (e.g. Muse-Glimmer 30B, ~2.5 GiB) split under 1600 MiB/part.
+pub fn partPlan(c: Config, buf: *[MAX_PARTS]Part) !usize {
+    if (programBytes(c) <= SINGLE_MAX_BYTES) {
+        buf[0] = .{ .first = 0, .count = c.layers };
+        return 1;
+    }
+    var n: usize = 0;
+    var first: u32 = 0;
+    while (first < c.layers) {
+        if (n >= MAX_PARTS or partBytes(c, .{ .first = first, .count = 1 }) > SINGLE_MAX_BYTES) return error.UnsupportedDrafter;
+        var count: u32 = 1;
+        while (first + count < c.layers and partBytes(c, .{ .first = first, .count = count + 1 }) <= SPLIT_PART_BYTES) {
+            count += 1;
+        }
+        buf[n] = .{ .first = first, .count = count };
+        n += 1;
+        first += count;
+    }
+    return n;
 }
 
 fn fmtb(buf: []u8, comptime fmt: []const u8, args: anytype) ![]const u8 {
     return std.fmt.bufPrint(buf, fmt, args) catch error.NameTooLong;
 }
 
-/// Both functions of the drafter program over the tensors of the pack at `drafter/`.
+/// Both functions of the drafter program over all layers (single-program drafter).
 pub fn build(prog: *Program) !void {
+    return buildPart(prog, .{ .first = 0, .count = prog.cfg.layers });
+}
+
+/// Both functions (`draft` and `ctx64`) of one part `[part.first, part.first + part.count)` of the drafter.
+/// Part 0 owns `fc` + `hidden_norm` and emits `fused` (when split); intermediate parts pass `x_out` -> `x`;
+/// the last part owns `norm` + `candidate_selector.hidden_projection` and emits `hp`, `hidden`.
+pub fn buildPart(prog: *Program, part: Part) !void {
     const c = prog.cfg;
+    const is_first = part.first == 0;
+    const is_last = part.first + part.count == c.layers;
     var b: [128]u8 = undefined;
-    const fc = try prog.linear("fc", c.hidden, c.hidden * @as(u32, @intCast(c.taps.len)));
-    const hidden_norm = try prog.vector("hidden_norm.weight", 0, c.hidden);
-    const norm = try prog.vector("norm.weight", 0, c.hidden);
-    const sel = try prog.linear("candidate_selector.hidden_projection", c.rank, c.hidden);
-    const lw = try prog.allocator.alloc(LayerW, c.layers);
+    var fc_chunks_buf: [MAX_FC_CHUNKS]FcChunk = undefined;
+    const n_fc: usize = if (is_first) try fcChunks(c, &fc_chunks_buf) else 0;
+    var fc_ws: [MAX_FC_CHUNKS]Weight = undefined;
+    if (is_first) {
+        const fc_full = try pack_mod.Linear.find(prog.pack, "fc", c.hidden, c.hidden * @as(u32, @intCast(c.taps.len)));
+        for (fc_chunks_buf[0..n_fc], 0..) |ch, ci| {
+            fc_ws[ci] = try prog.linearView(try fc_full.view(&.{}, ch.col0, ch.cols));
+        }
+    }
+    const hidden_norm: ?Blob.Entry = if (is_first) try prog.vector("hidden_norm.weight", 0, c.hidden) else null;
+    const norm: ?Blob.Entry = if (is_last) try prog.vector("norm.weight", 0, c.hidden) else null;
+    const sel: ?Weight = if (is_last) try prog.linear("candidate_selector.hidden_projection", c.rank, c.hidden) else null;
+    const lw = try prog.allocator.alloc(LayerW, part.count);
     defer prog.allocator.free(lw);
-    for (lw, 0..) |*w, i| {
+    for (lw, 0..) |*w, j| {
+        const i = part.first + @as(u32, @intCast(j));
         w.q = try prog.linear(try fmtb(&b, "layers.{d}.self_attn.q_proj", .{i}), c.nh * c.hd, c.hidden);
         w.k = try prog.linear(try fmtb(&b, "layers.{d}.self_attn.k_proj", .{i}), c.nkv * c.hd, c.hidden);
         w.v = try prog.linear(try fmtb(&b, "layers.{d}.self_attn.v_proj", .{i}), c.nkv * c.hd, c.hidden);
@@ -284,7 +386,8 @@ pub fn build(prog: *Program) !void {
     const g = &prog.g;
     const T = c.block;
     const W = c.window;
-    const feat_rows = c.hidden * @as(u32, @intCast(c.taps.len));
+    const r_cap = c.ingestRows();
+    const ctx_in: usize = if (is_first) n_fc else 1;
 
     // draft
     {
@@ -295,70 +398,104 @@ pub fn build(prog: *Program) !void {
             for (names.items) |n| prog.allocator.free(n);
             names.deinit(prog.allocator);
         }
+        if (is_first) {
+            for (fc_chunks_buf[0..n_fc], 0..) |ch, ci| {
+                const fnm = try prog.allocator.dupe(u8, try featName(&b, n_fc, ci));
+                try names.append(prog.allocator, fnm);
+                try ins.append(prog.allocator, .{ .name = fnm, .shape = Shape.of(&.{ 1, ch.cols, 1, r_cap }) });
+            }
+        } else {
+            try ins.append(prog.allocator, .{ .name = "fused", .shape = Shape.of(&.{ 1, c.hidden, 1, r_cap }) });
+        }
         try ins.appendSlice(prog.allocator, &.{
-            .{ .name = "feat", .shape = Shape.of(&.{ 1, feat_rows, 1, R }) },
-            .{ .name = "ctx_cos", .shape = Shape.of(&.{ R, c.hd }) },
-            .{ .name = "ctx_sin", .shape = Shape.of(&.{ R, c.hd }) },
+            .{ .name = "ctx_cos", .shape = Shape.of(&.{ r_cap, c.hd }) },
+            .{ .name = "ctx_sin", .shape = Shape.of(&.{ r_cap, c.hd }) },
             .{ .name = "x", .shape = Shape.of(&.{ 1, c.hidden, 1, T }) },
             .{ .name = "q_cos", .shape = Shape.of(&.{ T, c.hd }) },
             .{ .name = "q_sin", .shape = Shape.of(&.{ T, c.hd }) },
-            .{ .name = "mask", .shape = Shape.of(&.{ T, W + R + T }) },
+            .{ .name = "mask", .shape = Shape.of(&.{ T, W + r_cap + T }) },
         });
-        for (0..c.layers) |i| for ([_][]const u8{ "kc", "vc" }) |p| {
-            const n = try std.fmt.allocPrint(prog.allocator, "{s}{d}", .{ p, i });
-            try names.append(prog.allocator, n);
-            try ins.append(prog.allocator, .{ .name = n, .shape = Shape.of(&.{ c.nkv, W, c.hd }) });
-        };
+        for (0..part.count) |j| {
+            const i = part.first + @as(u32, @intCast(j));
+            for ([_][]const u8{ "kc", "vc" }) |p| {
+                const n = try std.fmt.allocPrint(prog.allocator, "{s}{d}", .{ p, i });
+                try names.append(prog.allocator, n);
+                try ins.append(prog.allocator, .{ .name = n, .shape = Shape.of(&.{ c.nkv, W, c.hd }) });
+            }
+        }
         const v = try prog.allocator.alloc(Var, ins.items.len);
         defer prog.allocator.free(v);
         try g.begin("draft", ins.items, v);
-        const kvs = try context(g, c, lw, fc, hidden_norm, v[0], v[1], v[2], R);
+        const fused = if (is_first) try fuseFeat(g, c, fc_ws[0..n_fc], hidden_norm.?, v[0..n_fc]) else v[0];
+        const kvs = try contextFromFused(g, c, lw, fused, v[ctx_in], v[ctx_in + 1], r_cap);
         defer prog.allocator.free(kvs);
-        var x = v[3];
+        var x = v[ctx_in + 2];
         var dl: std.ArrayList(Var) = .empty;
         defer dl.deinit(prog.allocator);
-        if (env.get(.ANE_DRAFT_DEBUG) != null) {
-            debug_outs = &dl;
-            debug_alloc = prog.allocator;
+        const l0_dbg: ?DebugOuts = if (is_first and env.get(.ANE_DRAFT_DEBUG) != null) .{ .list = &dl, .alloc = prog.allocator } else null;
+        for (lw, 0..) |w, j| {
+            const is_l0 = is_first and j == 0;
+            const d_out: ?DebugOuts = if (is_l0) l0_dbg else null;
+            x = try layer(g, c, w, x, v[ctx_in + 6 + 2 * j], v[ctx_in + 7 + 2 * j], kvs[2 * j], kvs[2 * j + 1], v[ctx_in + 3], v[ctx_in + 4], v[ctx_in + 5], is_l0, d_out);
+            if (is_l0) try dbg(g, d_out, x, "d_x0");
         }
-        defer debug_outs = null;
-        for (lw, 0..) |w, i| {
-            x = try layer(g, c, w, x, v[7 + 2 * i], v[8 + 2 * i], kvs[2 * i], kvs[2 * i + 1], v[4], v[5], v[6], i == 0);
-            if (i == 0) {
-                try dbg(g, x, "d_x0");
-                debug_outs = null;
-            }
-        }
-        const h = try rmsHidden(g, x, norm, c.hidden, c.eps);
+        // Emitted before the KV outputs: program text is the compile cache key.
+        const final_h: ?Var = if (is_last) try rmsHidden(g, x, norm.?, c.hidden, c.eps) else null;
         var outs: std.ArrayList(Var) = .empty;
         defer outs.deinit(prog.allocator);
-        for (0..c.layers) |i| {
-            try outs.append(prog.allocator, try g.named(kvs[2 * i], try fmtb(&b, "k_new{d}", .{i})));
-            try outs.append(prog.allocator, try g.named(kvs[2 * i + 1], try fmtb(&b, "v_new{d}", .{i})));
+        for (0..part.count) |j| {
+            const i = part.first + @as(u32, @intCast(j));
+            try outs.append(prog.allocator, try g.named(kvs[2 * j], try fmtb(&b, "k_new{d}", .{i})));
+            try outs.append(prog.allocator, try g.named(kvs[2 * j + 1], try fmtb(&b, "v_new{d}", .{i})));
         }
-        try outs.append(prog.allocator, try g.named(try g.conv(h, try g.weight(sel), 1), "hp"));
-        try outs.append(prog.allocator, try g.named(h, "hidden"));
+        if (is_first and !is_last) try outs.append(prog.allocator, try g.named(fused, "fused"));
+        if (final_h) |h| {
+            try outs.append(prog.allocator, try g.named(try g.conv(h, try g.weight(sel.?), 1), "hp"));
+            try outs.append(prog.allocator, try g.named(h, "hidden"));
+        } else {
+            try outs.append(prog.allocator, try g.named(x, "x_out"));
+        }
         try outs.appendSlice(prog.allocator, dl.items);
         try g.end(outs.items);
     }
     // ctx64
     {
-        var v: [3]Var = undefined;
-        try g.begin("ctx64", &.{
-            .{ .name = "feat", .shape = Shape.of(&.{ 1, feat_rows, 1, RP }) },
-            .{ .name = "ctx_cos", .shape = Shape.of(&.{ RP, c.hd }) },
-            .{ .name = "ctx_sin", .shape = Shape.of(&.{ RP, c.hd }) },
-        }, &v);
-        const kvs = try context(g, c, lw, fc, hidden_norm, v[0], v[1], v[2], RP);
+        var ins_buf: [MAX_FC_CHUNKS + 2]mil.Input = undefined;
+        var names: [MAX_FC_CHUNKS][16]u8 = undefined;
+        var ni: usize = 0;
+        if (is_first) {
+            for (fc_chunks_buf[0..n_fc], 0..) |ch, ci| {
+                ins_buf[ni] = .{ .name = try featName(&names[ci], n_fc, ci), .shape = Shape.of(&.{ 1, ch.cols, 1, RP }) };
+                ni += 1;
+            }
+        } else {
+            ins_buf[ni] = .{ .name = "fused", .shape = Shape.of(&.{ 1, c.hidden, 1, RP }) };
+            ni += 1;
+        }
+        ins_buf[ni] = .{ .name = "ctx_cos", .shape = Shape.of(&.{ RP, c.hd }) };
+        ins_buf[ni + 1] = .{ .name = "ctx_sin", .shape = Shape.of(&.{ RP, c.hd }) };
+        ni += 2;
+        var v: [MAX_FC_CHUNKS + 2]Var = undefined;
+        try g.begin("ctx64", ins_buf[0..ni], v[0..ni]);
+        const fused = if (is_first) try fuseFeat(g, c, fc_ws[0..n_fc], hidden_norm.?, v[0..n_fc]) else v[0];
+        const kvs = try contextFromFused(g, c, lw, fused, v[ctx_in], v[ctx_in + 1], RP);
         defer prog.allocator.free(kvs);
         var outs: std.ArrayList(Var) = .empty;
         defer outs.deinit(prog.allocator);
-        for (0..c.layers) |i| {
-            try outs.append(prog.allocator, try g.named(kvs[2 * i], try fmtb(&b, "k_new{d}", .{i})));
-            try outs.append(prog.allocator, try g.named(kvs[2 * i + 1], try fmtb(&b, "v_new{d}", .{i})));
+        for (0..part.count) |j| {
+            const i = part.first + @as(u32, @intCast(j));
+            try outs.append(prog.allocator, try g.named(kvs[2 * j], try fmtb(&b, "k_new{d}", .{i})));
+            try outs.append(prog.allocator, try g.named(kvs[2 * j + 1], try fmtb(&b, "v_new{d}", .{i})));
         }
+        if (is_first and !is_last) try outs.append(prog.allocator, try g.named(fused, "fused"));
         try g.end(outs.items);
     }
+}
+
+fn fuseFeat(g: *Builder, c: Config, fc_ws: []const Weight, hidden_norm: Blob.Entry, feats: []const Var) !Var {
+    var acc = try lin(g, feats[0], fc_ws[0]);
+    for (feats[1..], fc_ws[1..]) |f, w| acc = try g.add(acc, try lin(g, f, w));
+    return rmsHidden(g, acc, hidden_norm, c.hidden, c.eps);
 }
 
 fn rmsHidden(g: *Builder, x: Var, w: Blob.Entry, n: u32, eps: f32) !Var {
@@ -393,9 +530,8 @@ fn rope(g: *Builder, t: Var, cos: Var, sin: Var, hd: u32) !Var {
     return g.add(try g.mul(t, cos), try g.mul(rh, sin));
 }
 
-/// Per layer K / V of `rows` context rows: fc over the taps, RMSNorm, the layer's k / v projections.
-fn context(g: *Builder, c: Config, lw: []const LayerW, fc: Weight, hidden_norm: Blob.Entry, feat: Var, cos: Var, sin: Var, rows: u32) ![]Var {
-    const fused = try rmsHidden(g, try lin(g, feat, fc), hidden_norm, c.hidden, c.eps);
+/// Per layer K / V of `rows` already-fused context rows (`rmsHidden(fc(feat), hidden_norm)`).
+fn contextFromFused(g: *Builder, c: Config, lw: []const LayerW, fused: Var, cos: Var, sin: Var, rows: u32) ![]Var {
     const out = try g.allocator.alloc(Var, 2 * lw.len);
     for (lw, 0..) |w, i| {
         const k = try rmsLast(g, try heads(g, try lin(g, fused, w.k), c.nkv, c.hd, rows), w.kn, c.hd, c.eps);
@@ -430,25 +566,26 @@ fn tsilu(g: *Builder, x: Var) !Var {
     return g.mul(h, try g.addS(try g.tanh(h), 1));
 }
 
-fn layer(g: *Builder, c: Config, w: LayerW, x_in: Var, kc: Var, vc: Var, kx: Var, vx: Var, q_cos: Var, q_sin: Var, mask: Var, first: bool) !Var {
+fn layer(g: *Builder, c: Config, w: LayerW, x_in: Var, kc: Var, vc: Var, kx: Var, vx: Var, q_cos: Var, q_sin: Var, mask: Var, first: bool, d_out: ?DebugOuts) !Var {
     const T = c.block;
     const W = c.window;
+    const r_cap = c.ingestRows();
     const grp = c.grp();
     var x = x_in;
     var n = try rmsHidden(g, x, w.in_ln, c.hidden, c.eps);
     // The residual is carried / RESID_SCALE from here (layer 0's down projection reaches ~1.4e5,
     // past fp16); the norm above reads the embeddings unscaled.
     if (first) x = try g.mulS(x, 1.0 / RESID_SCALE);
-    try dbg(g, n, "d_n");
+    try dbg(g, d_out, n, "d_n");
     var dyn = try lin(g, n, w.akp);
-    try dbg(g, dyn, "d_dyn");
+    try dbg(g, d_out, dyn, "d_dyn");
     const a = try gconv(g, c, n, dyn, 0, w.abase[0], T);
-    try dbg(g, a, "d_a");
+    try dbg(g, d_out, a, "d_a");
     const q = try rope(g, try rmsLast(g, try heads(g, try lin(g, a, w.q), c.nh, c.hd, T), w.qn, c.hd, c.eps), q_cos, q_sin, c.hd);
     const kb = try rope(g, try rmsLast(g, try heads(g, try lin(g, a, w.k), c.nkv, c.hd, T), w.kn, c.hd, c.eps), q_cos, q_sin, c.hd);
     const vb = try heads(g, try lin(g, a, w.v), c.nkv, c.hd, T);
-    try dbg(g, q, "d_q");
-    try dbg(g, kb, "d_kb");
+    try dbg(g, d_out, q, "d_q");
+    try dbg(g, d_out, kb, "d_kb");
     const qg = try g.reshape(q, &.{ c.nkv, grp * T, c.hd });
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
     const sc = try g.mulS(try g.concat(&.{
@@ -456,21 +593,22 @@ fn layer(g: *Builder, c: Config, w: LayerW, x_in: Var, kc: Var, vc: Var, kx: Var
         try g.matmul(qg, kx, false, true),
         try g.matmul(qg, kb, false, true),
     }, 2), scale);
-    const cols = W + R + T;
+    const cols = W + r_cap + T;
     const s4 = try g.add(try g.reshape(sc, &.{ c.nkv, grp, T, cols }), mask);
     const pr = try g.reshape(try g.softmax(s4, -1), &.{ c.nkv, grp * T, cols });
-    var o = try g.add(try g.matmul(try g.sliceAxis(pr, 2, 0, W), vc, false, false), try g.matmul(try g.sliceAxis(pr, 2, W, W + R), vx, false, false));
-    o = try g.add(o, try g.matmul(try g.sliceAxis(pr, 2, W + R, cols), vb, false, false));
+    var o = try g.add(try g.matmul(try g.sliceAxis(pr, 2, 0, W), vc, false, false), try g.matmul(try g.sliceAxis(pr, 2, W, W + r_cap), vx, false, false));
+    o = try g.add(o, try g.matmul(try g.sliceAxis(pr, 2, W + r_cap, cols), vb, false, false));
     o = try g.reshape(try g.transpose(try g.reshape(o, &.{ c.nh, T, c.hd }), &.{ 0, 2, 1 }), &.{ 1, c.nh * c.hd, 1, T });
-    try dbg(g, o, "d_o");
+    try dbg(g, d_out, o, "d_o");
     // The residual scale goes on the projection's INPUT: its output would overflow before a later scale.
     o = try lin(g, try g.mulS(o, 1.0 / RESID_SCALE), w.o);
     x = try g.add(x, try gconv(g, c, o, dyn, 1, w.abase[1], T));
-    try dbg(g, x, "d_x1");
+    try dbg(g, d_out, x, "d_x1");
     n = try rmsHidden(g, x, w.post_ln, c.hidden, c.eps);
     dyn = try lin(g, n, w.mkp);
     const m = try gconv(g, c, n, dyn, 0, w.mbase[0], T);
-    const y = try lin(g, try g.mulS(try g.mul(try tsilu(g, try lin(g, m, w.gate)), try lin(g, m, w.up)), 1.0 / RESID_SCALE), w.down);
+    const mlp_in = try g.mul(try tsilu(g, try lin(g, m, w.gate)), try lin(g, m, w.up));
+    const y = try lin(g, try g.mulS(mlp_in, 1.0 / RESID_SCALE), w.down);
     return g.add(x, try gconv(g, c, y, dyn, 1, w.mbase[1], T));
 }
 
@@ -492,6 +630,13 @@ test "drafter config: the DFlash2 contract with its conv and selector" {
     try testing.expectEqualSlices(u32, &.{ 5, 19, 33, 47, 61 }, c.taps);
     try testing.expectEqual(@as(u32, 4), c.grp());
     try testing.expectEqual(@as(f64, 1e7), c.theta);
+    try testing.expectError(error.BadDrafter, parseConfig(arena.allocator(),
+        \\{"dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 248070,
+        \\ "selector_rank": 256, "selector_top_k": 16, "target_layer_ids": []},
+        \\ "head_dim": 128, "hidden_size": 5120, "intermediate_size": 17408, "num_attention_heads": 32,
+        \\ "num_hidden_layers": 5, "num_key_value_heads": 8, "rms_norm_eps": 1e-06,
+        \\ "rope_parameters": {"rope_theta": 10000000}, "sliding_window": 2048}
+    ));
 }
 
 test "selector walk: each row picks by unary + successor . (predecessor[prev] * hp), chaining prev" {
@@ -551,41 +696,76 @@ pub const Fn = struct {
     ins: []Buf,
     outs: []Buf,
 
+    pub fn buf(self: Fn, name: []const u8, out: bool) ?Buf {
+        for (if (out) self.outs else self.ins) |b| if (std.mem.eql(u8, b.name, name)) return b;
+        return null;
+    }
+
     pub fn t(self: Fn, name: []const u8, out: bool) rt.Tensor {
-        for (if (out) self.outs else self.ins) |b| if (std.mem.eql(u8, b.name, name)) return b.t;
-        unreachable;
+        return self.buf(name, out).?.t;
     }
 
     pub fn surf(self: Fn, name: []const u8, out: bool) rt.SurfaceRef {
-        for (if (out) self.outs else self.ins) |b| if (std.mem.eql(u8, b.name, name)) return b.surf.ref;
-        unreachable;
+        return self.buf(name, out).?.surf.ref;
     }
 };
 
-pub const Buf = struct { name: []const u8, surf: rt.Surface, t: rt.Tensor };
+pub const Buf = struct { name: []const u8, surf: rt.Surface, io: rt.Io, t: rt.Tensor, owned: bool = true };
 
 fn rankOf(name: []const u8) u8 {
-    if (std.mem.eql(u8, name, "feat") or std.mem.eql(u8, name, "x") or std.mem.eql(u8, name, "hp") or std.mem.eql(u8, name, "hidden")) return 4;
+    if (std.mem.startsWith(u8, name, "feat") or std.mem.eql(u8, name, "fused") or std.mem.eql(u8, name, "x") or std.mem.eql(u8, name, "x_out") or std.mem.eql(u8, name, "hp") or std.mem.eql(u8, name, "hidden")) return 4;
     if (std.mem.endsWith(u8, name, "cos") or std.mem.endsWith(u8, name, "sin") or std.mem.eql(u8, name, "mask")) return 2;
     return 3;
 }
 
-/// Buffers for every input and output of `proc` (each its own surface) and a request over them.
+fn sameLayout(a: rt.Io, b: rt.Io) bool {
+    return a.dtype == b.dtype and a.batches == b.batches and a.channels == b.channels and a.depth == b.depth and
+        a.height == b.height and a.width == b.width and a.batch_stride == b.batch_stride and
+        a.depth_stride == b.depth_stride and a.plane_stride == b.plane_stride and a.row_stride == b.row_stride;
+}
+
+/// Buffers for every input and output of `proc` and a request over them.
 pub fn bind(a: std.mem.Allocator, prog: rt.Program, instance: u32, proc: u32) !Fn {
+    return bindPart(a, prog, instance, proc, null, null);
+}
+
+/// Bind one drafter part, sharing read-only inputs (`ctx_cos`/`ctx_sin`/`q_cos`/`q_sin`/`mask`) and
+/// zero-copy handoff surfaces (`fused` from `p0`, `x_out` -> `x` from `prev`) across split parts.
+pub fn bindPart(a: std.mem.Allocator, prog: rt.Program, instance: u32, proc: u32, p0: ?Fn, prev: ?Fn) !Fn {
     var bufs: [2]std.ArrayList(Buf) = .{ .empty, .empty };
-    errdefer for (bufs) |l| for (l.items) |b| b.surf.release();
+    errdefer for (bufs) |l| for (l.items) |b| if (b.owned) b.surf.release();
     var refs: [2][64]rt.SurfaceRef = undefined;
     for (0..2) |o| {
         const n = prog.ioCount(proc, o == 1);
         if (n > 64) return error.BadDrafter;
         for (0..n) |i| {
             const io = try prog.io(proc, o == 1, @intCast(i));
-            const surf = try rt.Surface.create(io.bytes());
-            const lanes = [4]u32{ io.batches, io.channels, io.height, io.width };
             const name = try a.dupe(u8, io.nameSlice());
-            const r = rankOf(name);
-            try bufs[o].append(a, .{ .name = name, .surf = surf, .t = try rt.Tensor.of(surf.base, io, lanes[4 - r ..]) });
-            refs[o][i] = surf.ref;
+            const shared: ?Buf = if (o == 0) blk: {
+                if (prev) |pr| if (std.mem.eql(u8, name, "x")) break :blk pr.buf("x_out", true);
+                if (p0) |f0| {
+                    if (std.mem.eql(u8, name, "fused")) break :blk f0.buf("fused", true);
+                    for ([_][]const u8{ "ctx_cos", "ctx_sin", "q_cos", "q_sin", "mask" }) |sn| {
+                        if (std.mem.eql(u8, name, sn)) break :blk f0.buf(sn, false);
+                    }
+                }
+                break :blk null;
+            } else null;
+            if (shared) |sb| {
+                if (!sameLayout(sb.io, io)) {
+                    log.err("[ane] drafter {s}: split parts disagree on layout\n", .{name});
+                    return error.LayoutMismatch;
+                }
+                try bufs[o].append(a, .{ .name = name, .surf = sb.surf, .io = io, .t = sb.t, .owned = false });
+                refs[o][i] = sb.surf.ref;
+            } else {
+                const surf = try rt.Surface.create(io.bytes());
+                errdefer surf.release();
+                const lanes = [4]u32{ io.batches, io.channels, io.height, io.width };
+                const r = rankOf(name);
+                try bufs[o].append(a, .{ .name = name, .surf = surf, .io = io, .t = try rt.Tensor.of(surf.base, io, lanes[4 - r ..]), .owned = true });
+                refs[o][i] = surf.ref;
+            }
         }
     }
     var err: rt.ErrBuf = .{};
@@ -598,31 +778,65 @@ pub fn bind(a: std.mem.Allocator, prog: rt.Program, instance: u32, proc: u32) !F
 
 pub fn release(f: Fn) void {
     f.req.deinit();
-    for (f.ins) |b| b.surf.release();
-    for (f.outs) |b| b.surf.release();
+    for (f.ins) |b| if (b.owned) b.surf.release();
+    for (f.outs) |b| if (b.owned) b.surf.release();
 }
 
-/// One slot's drafter: its two functions' buffers, the K / V ring, the queued context rows.
+/// One slot's drafter: 1..MAX_PARTS program parts (`draft` + `ctx64`), the K / V ring, the queued context rows.
 pub const Drafter = struct {
     allocator: std.mem.Allocator,
     cfg: Config,
-    draft: Fn,
-    ctx64: Fn,
-    /// The `kc<i>` / `vc<i>` inputs of `draft`: the ring, written by the host.
+    nparts: usize,
+    parts: [MAX_PARTS]Part,
+    drafts: [MAX_PARTS]Fn,
+    ctx64s: [MAX_PARTS]Fn,
+    /// The `kc<i>` / `vc<i>` inputs across the parts: the ring, written by the host.
     rings: [][2]rt.Tensor,
     slot_pos: []i64,
     pending: std.ArrayList(Row) = .empty,
     feat_dim: usize,
 
     pub fn init(a: std.mem.Allocator, cfg: Config, draft: Fn, ctx64: Fn) !Drafter {
-        var d: Drafter = .{ .allocator = a, .cfg = cfg, .draft = draft, .ctx64 = ctx64, .rings = try a.alloc([2]rt.Tensor, cfg.layers), .slot_pos = try a.alloc(i64, cfg.window), .feat_dim = @as(usize, cfg.hidden) * cfg.taps.len };
+        return initParts(a, cfg, &.{.{ .first = 0, .count = cfg.layers }}, &.{draft}, &.{ctx64});
+    }
+
+    pub fn initParts(a: std.mem.Allocator, cfg: Config, parts: []const Part, drafts: []const Fn, ctx64s: []const Fn) !Drafter {
+        std.debug.assert(parts.len > 0 and parts.len <= MAX_PARTS and drafts.len == parts.len and ctx64s.len == parts.len);
+        const rings = try a.alloc([2]rt.Tensor, cfg.layers);
+        errdefer a.free(rings);
+        const slot_pos = try a.alloc(i64, cfg.window);
+        errdefer a.free(slot_pos);
+        var d: Drafter = .{
+            .allocator = a,
+            .cfg = cfg,
+            .nparts = parts.len,
+            .parts = undefined,
+            .drafts = undefined,
+            .ctx64s = undefined,
+            .rings = rings,
+            .slot_pos = slot_pos,
+            .feat_dim = @as(usize, cfg.hidden) * cfg.taps.len,
+        };
+        @memcpy(d.parts[0..parts.len], parts);
+        @memcpy(d.drafts[0..parts.len], drafts);
+        @memcpy(d.ctx64s[0..parts.len], ctx64s);
         var name: [16]u8 = undefined;
-        for (d.rings, 0..) |*r, i| {
-            r[0] = draft.t(std.fmt.bufPrint(&name, "kc{d}", .{i}) catch unreachable, false);
-            r[1] = draft.t(std.fmt.bufPrint(&name, "vc{d}", .{i}) catch unreachable, false);
-        }
+        for (parts, drafts) |pt, df| for (0..pt.count) |j| {
+            const i = pt.first + @as(u32, @intCast(j));
+            d.rings[i][0] = df.t(std.fmt.bufPrint(&name, "kc{d}", .{i}) catch unreachable, false);
+            d.rings[i][1] = df.t(std.fmt.bufPrint(&name, "vc{d}", .{i}) catch unreachable, false);
+        };
         d.reset();
         return d;
+    }
+
+    pub fn releaseFns(self: *const Drafter) void {
+        var p = self.nparts;
+        while (p > 0) {
+            p -= 1;
+            release(self.drafts[p]);
+            release(self.ctx64s[p]);
+        }
     }
 
     pub fn deinit(self: *Drafter) void {
@@ -634,9 +848,15 @@ pub const Drafter = struct {
 
     pub fn bufferBytes(self: *const Drafter) u64 {
         var n: u64 = 0;
-        for ([_]Fn{ self.draft, self.ctx64 }) |f| {
-            for (f.ins) |b| n += b.surf.bytes;
-            for (f.outs) |b| n += b.surf.bytes;
+        for (0..self.nparts) |p| {
+            for ([_]Fn{ self.drafts[p], self.ctx64s[p] }) |f| {
+                for (f.ins) |b| if (b.owned) {
+                    n += b.surf.bytes;
+                };
+                for (f.outs) |b| if (b.owned) {
+                    n += b.surf.bytes;
+                };
+            }
         }
         return n;
     }
@@ -707,45 +927,55 @@ pub const Drafter = struct {
     }
 
     /// Queue committed target feature rows (n x feat_dim, contiguous); flushed in RP-row `ctx64`
-    /// calls, the last <= R go with the next draft call.
+    /// calls, the last <= `ingestRows()` go with the next draft call.
     pub fn addContext(self: *Drafter, feats: []const f16, p0: i64, n: usize) !void {
+        const r_cap: usize = self.cfg.ingestRows();
         for (0..n) |j| try self.pending.append(self.allocator, .{
             .feat = try self.allocator.dupe(f16, feats[j * self.feat_dim ..][0..self.feat_dim]),
             .pos = p0 + @as(i64, @intCast(j)),
         });
-        while (self.pending.items.len > R) {
-            const n_rows = @min(RP, self.pending.items.len - R);
+        while (self.pending.items.len > r_cap) {
+            const n_rows = @min(RP, self.pending.items.len - r_cap);
             const rows = self.pending.items[0..n_rows];
-            self.fill(self.ctx64, rows);
-            try run(self.ctx64);
-            self.commit(self.ctx64, rows);
+            self.fill(self.ctx64s[0], rows);
+            for (0..self.nparts) |p| try run(self.ctx64s[p]);
+            self.commitAll(self.ctx64s[0..self.nparts], rows);
             for (rows) |r| self.allocator.free(r.feat);
             self.pending.replaceRangeAssumeCapacity(0, n_rows, &.{});
         }
     }
 
     fn fill(self: *Drafter, f: Fn, rows: []const Row) void {
-        const feat = f.t("feat", false);
+        var chunks: [MAX_FC_CHUNKS]FcChunk = undefined;
+        const n_fc = fcChunks(self.cfg, &chunks) catch unreachable;
         const cos = f.t("ctx_cos", false);
         const sin = f.t("ctx_sin", false);
-        const d = cos.dims[1];
-        const n = feat.dims[3];
+        const n = cos.dims[0];
+        var nb: [16]u8 = undefined;
+        var feats: [MAX_FC_CHUNKS]rt.Tensor = undefined;
+        for (0..n_fc) |ci| feats[ci] = f.t(featName(&nb, n_fc, ci) catch unreachable, false);
         for (0..n) |j| {
             const pos: i64 = if (j < rows.len) rows[j].pos else 0;
             ropeRow(cos.row(f16, &.{ @intCast(j), 0 }), sin.row(f16, &.{ @intCast(j), 0 }), @intCast(pos), self.cfg.theta);
-            for (0..feat.dims[1]) |c| feat.f16At(&.{ 0, @intCast(c), 0, @intCast(j) }).* = if (j < rows.len) @floatCast(@as(f32, rows[j].feat[c]) * FEAT_SCALE) else 0;
+            for (chunks[0..n_fc], feats[0..n_fc]) |ch, ft| {
+                for (0..ch.cols) |c| {
+                    ft.f16At(&.{ 0, @intCast(c), 0, @intCast(j) }).* = if (j < rows.len) @floatCast(@as(f32, rows[j].feat[ch.col0 + c]) * FEAT_SCALE) else 0;
+                }
+            }
         }
-        _ = d;
     }
 
-    /// The new rows' K / V into their ring slots, after the call that computed them.
-    fn commit(self: *Drafter, f: Fn, rows: []const Row) void {
+    /// The new rows' K / V into their ring slots across all parts, after the calls that computed them.
+    fn commitAll(self: *Drafter, fns: []const Fn, rows: []const Row) void {
         var name: [16]u8 = undefined;
-        for (self.rings, 0..) |r, i| for (r, [_][]const u8{ "k_new", "v_new" }) |ring, kind| {
-            const src = f.t(std.fmt.bufPrint(&name, "{s}{d}", .{ kind, i }) catch unreachable, true);
-            for (rows, 0..) |row, j| {
-                const s: u32 = @intCast(@mod(row.pos, @as(i64, self.cfg.window)));
-                for (0..self.cfg.nkv) |h| @memcpy(ring.row(f16, &.{ @intCast(h), s, 0 }), src.row(f16, &.{ @intCast(h), @intCast(j), 0 }));
+        for (self.parts[0..self.nparts], fns) |pt, f| for (0..pt.count) |jj| {
+            const i = pt.first + @as(u32, @intCast(jj));
+            for (self.rings[i], [_][]const u8{ "k_new", "v_new" }) |ring, kind| {
+                const src = f.t(std.fmt.bufPrint(&name, "{s}{d}", .{ kind, i }) catch unreachable, true);
+                for (rows, 0..) |row, j| {
+                    const s: u32 = @intCast(@mod(row.pos, @as(i64, self.cfg.window)));
+                    for (0..self.cfg.nkv) |h| @memcpy(ring.row(f16, &.{ @intCast(h), s, 0 }), src.row(f16, &.{ @intCast(h), @intCast(j), 0 }));
+                }
             }
         };
         for (rows) |row| self.slot_pos[@intCast(@mod(row.pos, @as(i64, self.cfg.window)))] = row.pos;
@@ -761,31 +991,32 @@ pub const Drafter = struct {
 
     /// Run the draft block after `anchor` (at position p0, not yet in the target): `emb_anchor` and
     /// `emb_mask` are the target's embedding rows. The block's normed hidden states are left in the
-    /// `hidden` output for the head; the queued rows are committed to the ring.
+    /// last part's `hidden` output for the head; the queued rows are committed to the ring.
     pub fn block(self: *Drafter, p0: i64, emb_anchor: []const f32, emb_mask: []const f32) !void {
-        std.debug.assert(self.pending.items.len <= R);
+        const r_cap: usize = self.cfg.ingestRows();
+        std.debug.assert(self.pending.items.len <= r_cap);
         const rows = self.pending.items;
-        const f = self.draft;
+        const f = self.drafts[0];
         const T = self.cfg.block;
         self.fill(f, rows);
         const qc = f.t("q_cos", false);
         const qs = f.t("q_sin", false);
         for (0..T) |i| ropeRow(qc.row(f16, &.{ @intCast(i), 0 }), qs.row(f16, &.{ @intCast(i), 0 }), @intCast(p0 + @as(i64, @intCast(i))), self.cfg.theta);
-        var rp: [R]i64 = undefined;
+        var rp: [MAX_R]i64 = undefined;
         for (rows, 0..) |r, j| rp[j] = r.pos;
-        fillMask(f.t("mask", false), self.slot_pos, rp[0..rows.len], p0, T, self.cfg.window);
+        fillMask(f.t("mask", false), self.slot_pos, rp[0..rows.len], p0, T, self.cfg.window, r_cap);
         const x = f.t("x", false);
         for (0..self.cfg.hidden) |h| for (0..T) |r| {
             x.f16At(&.{ 0, @intCast(h), 0, @intCast(r) }).* = @floatCast(if (r == 0) emb_anchor[h] else emb_mask[h]);
         };
-        try run(f);
-        self.commit(f, rows);
+        for (0..self.nparts) |p| try run(self.drafts[p]);
+        self.commitAll(self.drafts[0..self.nparts], rows);
         self.clearPending();
     }
 
     /// Row r of the selector projection (`hp`), into `out`.
     pub fn hp(self: *const Drafter, r: usize, out: []f32) void {
-        const t = self.draft.t("hp", true);
+        const t = self.drafts[self.nparts - 1].t("hp", true);
         for (out, 0..) |*v, c| v.* = t.f16At(&.{ 0, @intCast(c), 0, @intCast(r) }).*;
     }
 };
@@ -838,8 +1069,58 @@ test "drafter program: draft and ctx64 over one weight blob, every ring and new-
     try prog.fill(2);
     const out = try prog.take();
     defer std.heap.c_allocator.free(out.blob);
+    // The compile cache is keyed by program text: a change here recompiles every Qwen3.8 drafter.
+    try testing.expectEqual(@as(u64, 2442302334481624183), std.hash.Wyhash.hash(0, out.text));
     for ([_][]const u8{ "func draft<ios18>(", "func ctx64<ios18>(", "tensor<fp16, [8, 80]> mask", "tensor<fp16, [1, 512, 1, 64]> feat", "-> (k_new0, v_new0, k_new1, v_new1, hp, hidden);", "-> (k_new0, v_new0, k_new1, v_new1);" }) |needle|
         try testing.expect(std.mem.indexOf(u8, out.text, needle) != null);
+    // block_size = 16 (Muse 1.5 assistant): ingestRows = 16, mask = [16, 64 + 16 + 16].
+    var c16 = c;
+    c16.block = 16;
+    var prog16 = try Program.init(a, c16, &pk);
+    defer prog16.deinit();
+    try build(&prog16);
+    const out16 = try prog16.take();
+    defer std.heap.c_allocator.free(out16.blob);
+    try testing.expect(std.mem.indexOf(u8, out16.text, "tensor<fp16, [16, 96]> mask") != null);
+    try testing.expect(std.mem.indexOf(u8, out16.text, "tensor<fp16, [1, 512, 1, 16]> feat") != null);
+
+    // Split 2-part drafter: Part 0 emits `fused` + `x_out`; Part 1 consumes `fused` + `x` and emits `hp` + `hidden`.
+    {
+        var p0 = try Program.initPart(a, c16, &pk, .{ .first = 0, .count = 1 });
+        defer p0.deinit();
+        try buildPart(&p0, .{ .first = 0, .count = 1 });
+        const o0 = try p0.take();
+        defer std.heap.c_allocator.free(o0.blob);
+        try testing.expect(std.mem.indexOf(u8, o0.text, "-> (k_new0, v_new0, fused, x_out);") != null);
+        try testing.expect(std.mem.indexOf(u8, o0.text, "-> (k_new0, v_new0, fused);") != null);
+        var p1 = try Program.initPart(a, c16, &pk, .{ .first = 1, .count = 1 });
+        defer p1.deinit();
+        try buildPart(&p1, .{ .first = 1, .count = 1 });
+        const o1 = try p1.take();
+        defer std.heap.c_allocator.free(o1.blob);
+        try testing.expect(std.mem.indexOf(u8, o1.text, "tensor<fp16, [1, 256, 1, 16]> fused") != null);
+        try testing.expect(std.mem.indexOf(u8, o1.text, "-> (k_new1, v_new1, hp, hidden);") != null);
+        try testing.expect(std.mem.indexOf(u8, o1.text, "-> (k_new1, v_new1);") != null);
+    }
+
+    // partPlan: Qwen3.8 stays 1 part; Muse 1.5 splits into 2 parts both under 1600 MiB.
+    var parts: [MAX_PARTS]Part = undefined;
+    const q38: Config = .{ .hidden = 5120, .ffn = 17408, .layers = 5, .nh = 32, .nkv = 8, .hd = 128, .window = 2048, .theta = 1e7, .eps = 1e-6, .block = 8, .mask_token = 248070, .taps = &.{ 5, 19, 33, 47, 61 }, .group = 16, .rank = 256 };
+    try testing.expectEqual(@as(usize, 1), try partPlan(q38, &parts));
+    const muse: Config = .{ .hidden = 6656, .ffn = 19968, .layers = 5, .nh = 32, .nkv = 8, .hd = 128, .window = 2048, .theta = 5e5, .eps = 1e-5, .block = 16, .mask_token = 201818, .taps = &.{ 1, 13, 25, 37, 49 }, .group = 16, .rank = 256 };
+    const np = try partPlan(muse, &parts);
+    try testing.expectEqual(@as(usize, 2), np);
+    try testing.expectEqual(@as(u32, 0), parts[0].first);
+    try testing.expectEqual(@as(u32, 2), parts[0].count);
+    try testing.expectEqual(@as(u32, 2), parts[1].first);
+    try testing.expectEqual(@as(u32, 3), parts[1].count);
+    for (parts[0..np]) |pt| try testing.expect(partBytes(muse, pt) <= SPLIT_PART_BYTES);
+    // fcChunks: Qwen3.8 (25600 <= 32768) stays 1 input; Muse 1.5 (33280 > 32768) splits into 26624 + 6656.
+    var fcs: [MAX_FC_CHUNKS]FcChunk = undefined;
+    try testing.expectEqual(@as(usize, 1), try fcChunks(q38, &fcs));
+    try testing.expectEqual(@as(usize, 2), try fcChunks(muse, &fcs));
+    try testing.expectEqual(@as(u32, 26624), fcs[0].cols);
+    try testing.expectEqual(@as(u32, 6656), fcs[1].cols);
 }
 
 test "dump: the drafter program for the ANE runner (ANE_DRAFT_DIR, ANE_DRAFT_PACK = a drafter dir)" {
