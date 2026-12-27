@@ -9,6 +9,11 @@
 - **LTX video refuses a request it cannot fit, by name**, instead of crashing the server (also for H3 sizes past the response cap).
 
 - **A guided LTX video loads its text encoder once instead of twice.**
+- **A model served by an engine plugin or Sushi that does not fit in memory now unloads idle models and retries** instead of being left failed.
+
+- **MiniMax-H3 split across Macs no longer hangs on the first video after the model is unloaded and loaded again.**
+
+- **A DeepSeek-V4.1 `--dist tensor` step that fails on the server's Mac no longer hangs the next request**; the group is refused until restarted.
 
 - **Unattended agent runs stay in their folder**: scheduled tasks below YOLO, Quick Launcher and Telegram turns could change directory out of it and read or write anywhere.
 
