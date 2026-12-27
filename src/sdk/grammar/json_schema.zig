@@ -64,7 +64,7 @@ pub const Node = struct {
     obj_additional: bool = false,
 
     // enum / const
-    enum_values: []const EnumValue = &.{},
+    enum_values: []const EnumValue = &.{}, // sorted by `json`
 
     // any_of (and one_of)
     any_of_options: []const *const Node = &.{},
@@ -346,11 +346,16 @@ fn lessThanProperty(_: void, a: Property, b: Property) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
+fn lessThanEnumValue(_: void, a: EnumValue, b: EnumValue) bool {
+    return std.mem.lessThan(u8, a.json, b.json);
+}
+
 fn makeEnumValues(arena: std.mem.Allocator, items: []const std.json.Value) ParseError![]EnumValue {
     var out = try arena.alloc(EnumValue, items.len);
     for (items, 0..) |v, i| {
         out[i] = .{ .json = try canonicalJson(arena, v) };
     }
+    std.mem.sort(EnumValue, out, {}, lessThanEnumValue);
     return out;
 }
 
@@ -507,11 +512,11 @@ test "enum values render to canonical JSON" {
     defer s.deinit();
     try testing.expectEqual(Kind.enum_, s.root.kind);
     try testing.expectEqual(@as(usize, 5), s.root.enum_values.len);
-    try testing.expectEqualStrings("\"text\"", s.root.enum_values[0].json);
-    try testing.expectEqualStrings("\"cruise_cards\"", s.root.enum_values[1].json);
+    try testing.expectEqualStrings("\"cruise_cards\"", s.root.enum_values[0].json);
+    try testing.expectEqualStrings("\"text\"", s.root.enum_values[1].json);
     try testing.expectEqualStrings("42", s.root.enum_values[2].json);
-    try testing.expectEqualStrings("true", s.root.enum_values[3].json);
-    try testing.expectEqualStrings("null", s.root.enum_values[4].json);
+    try testing.expectEqualStrings("null", s.root.enum_values[3].json);
+    try testing.expectEqualStrings("true", s.root.enum_values[4].json);
 }
 
 test "const collapses to single-element enum" {
