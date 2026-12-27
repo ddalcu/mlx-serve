@@ -397,6 +397,12 @@ const Requests = struct {
         h.sch.resident_hot_cache_bytes = .init(0);
         h.sch.reclaimable_hot_cache_bytes = .init(0);
         h.sch.resident_live_kv_bytes = .init(0);
+        h.sch.shutdown = .init(false);
+        h.sch.budget_revise_sw = null;
+        h.sch.no_batched_decode = false;
+        h.sch.force_batched = false;
+        h.sch.gen_reserve_bytes = 0;
+        h.sch.inflight_generated_tokens = .init(0);
         return h;
     }
 
@@ -932,6 +938,39 @@ test "deepseek_v41 served: a prefill cancelled past the commit floor is committe
     defer s.deinit();
     try testing.expectEqual(@as(u32, @intCast(stop)), s.cached_tokens);
     finish_request.releasePluginSlot(s);
+}
+
+/// A dense pack and its requests, for whole passes of the scheduler.
+fn expectLlamaPass(comptime check: fn (*Requests) anyerror!void) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const llama = @import("../llama/plugin.zig");
+    const p = try Served.open(&llama.table, (try llama.conformanceFixture(arena.allocator())).files, "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    defer h.sch.decoding.deinit(testing.allocator);
+    defer h.sch.pending.deinit(testing.allocator);
+    try check(h);
+}
+
+test "llama served: a pass admits nothing newer than a request held beyond the bound" {
+    try expectLlamaPass(struct {
+        fn check(h: *Requests) !void {
+            const held = try h.newSlot(&.{ 3, 17, 42, 9, 7, 25, 1, 60 });
+            defer held.deinit();
+            const newer = try h.newSlot(&.{ 5, 8 });
+            defer newer.deinit();
+            held.held_sw = @import("../../sdk/util/io_util.zig").Stopwatch.init(h.sch.io);
+            held.held_sw.?.started_at.nanoseconds -= 60 * std.time.ns_per_s;
+            try h.sch.pending.appendSlice(testing.allocator, &.{ held, newer });
+            _ = @import("../../engines/mlx/step.zig").chatPass(&h.sch, .yield);
+            try testing.expectEqual(@as(usize, 1), h.sch.pending.items.len);
+            try testing.expect(h.sch.pending.items[0] == newer);
+            try testing.expect(held.completion_tokens > 0);
+        }
+    }.check);
 }
 
 test "deepseek_v41 served: a request that ends inside a decode tick is charged that tick's decode time" {
