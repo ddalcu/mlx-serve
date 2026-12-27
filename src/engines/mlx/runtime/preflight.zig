@@ -18,6 +18,8 @@ const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
 const weights_load = @import("../../../sdk/weights/load.zig");
 const cold_load = @import("cold_load.zig");
+const http_server = @import("../../../host/http/server.zig");
+const cache_budget = @import("../cache/budget.zig");
 const defaultKvBits = @import("../admission/bills.zig").defaultKvBits;
 const wholeFileBytes = @import("../../../sdk/weights/dist_cut.zig").wholeFileBytes;
 const testing = std.testing;
@@ -287,8 +289,17 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 /// `gpu_limit` = Metal's working-set limit (0 = unknown): a lowered `iogpu.wired_limit_mb` makes
 /// it bind below free RAM, and weights past it OOM in warmup instead of refusing by name.
 /// Memory a load of `need` bytes can use. A resident media cache is opportunistic, so a load that
-/// would be refused makes it let go first and the figure is read again. A tensor worker has no registry.
+/// would be refused makes it let go first and the figure is read again; then old prompts. A tensor worker has no registry.
 pub fn availForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
+    const avail = availBesidePrompts(registry, io, need);
+    const want = loadRequirementBytes(need);
+    if (registry == null or !memInsufficientForLoad(need, avail) or (loadGpuLimit() > 0 and want > loadGpuLimit())) return avail;
+    const sch = http_server.launch().global_scheduler orelse return avail;
+    return if (cache_budget.yieldForLoad(sch, want - avail) > 0) availBesidePrompts(registry, io, need) else avail;
+}
+
+/// `availForLoad` with the old prompts kept.
+fn availBesidePrompts(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
     var avail = loadAvail(io);
     if (memInsufficientForLoad(need, avail)) {
         const released = if (registry) |r| r.releaseMediaSets(io, null) else 0;

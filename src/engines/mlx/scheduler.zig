@@ -96,7 +96,7 @@ pub const configBatchesDecode = @import("batching/verdict.zig").configBatchesDec
 pub const modelBatchable = @import("batching/verdict.zig").modelBatchable;
 pub const liveDecodingCount = @import("batching/verdict.zig").liveDecodingCount;
 pub const BudgetRevise = @import("cache/budget.zig").BudgetRevise;
-pub const reclaimableHotCacheBytesFor = @import("cache/budget.zig").reclaimableHotCacheBytesFor;
+pub const hotCacheRoomFor = @import("cache/budget.zig").hotCacheRoomFor;
 pub const armShutdownDeadline = @import("cache/budget.zig").armShutdownDeadline;
 pub const reviseHotCacheBudgets = @import("cache/budget.zig").reviseHotCacheBudgets;
 pub const persistAtShutdown = @import("cache/budget.zig").persistAtShutdown;
@@ -190,6 +190,9 @@ test {
 /// entry out (the only restore whose rows the request will not allocate).
 /// {needed, available} of the same cold bill, for the sibling ledger.
 pub var prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool) [2]u64 = null;
+
+/// Bytes the bill `prefill_admission_fits` decides on lacks.
+pub var prefill_admission_short: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) u64 = null;
 
 pub var prefill_admission_fits: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) bool = null;
 
