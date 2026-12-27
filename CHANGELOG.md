@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A client that stops reading a media result no longer freezes chat and media for everyone else.**
+
+- **LTX video refuses a request it cannot fit, by name**, instead of crashing the server (also for H3 sizes past the response cap).
+
+- **A guided LTX video loads its text encoder once instead of twice.**
+
 - **Unattended agent runs stay in their folder**: scheduled tasks below YOLO, Quick Launcher and Telegram turns could change directory out of it and read or write anywhere.
 
 - **The agent's browser no longer opens local files outside the working folder** in unattended runs, or whenever the Agent Sandbox is on.
