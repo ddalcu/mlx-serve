@@ -557,6 +557,41 @@ test "ane adapter: probe and loadBytes refuse foreign quant_method before RAM ad
     try testing.expectEqual(.unsupported, R.table.load_bytes(&o, &bytes).code);
 }
 
+// `archOf` reads ModelConfig fields by name: a mock struct cannot see a renamed one fall back to its default.
+test "ane adapter: a Muse-Glimmer config.json parses into the arch the trunk builds" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"muse_glimmer","quantization":{"group_size":64,"bits":4,"mode":"affine"},
+        \\"text_config":{"model_type":"muse_glimmer_text","hidden_size":6656,"intermediate_size":19968,
+        \\"num_hidden_layers":8,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"vocab_size":202048,
+        \\"sliding_window":2048,"layer_types":["sliding_attention","sliding_attention","sliding_attention",
+        \\"full_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],
+        \\"layer_rope_theta":[500000.0,500000.0,500000.0,0,500000.0,500000.0,500000.0,0],
+        \\"rope_parameters":{"rope_theta":500000.0,"rope_type":"default"},"rms_norm_eps":1e-05,"post_norm_eps":1e-08,
+        \\"qk_scale_factor":3.87,"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0,
+        \\"tie_word_embeddings":false}}
+    });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    const R = Adapter(lm, testing.allocator);
+    var v: abi.Verdict = .{};
+    try testing.expect(R.table.probe(abi.span(u8, dir), .{}, &v));
+    var cfg = try R.parse(dir);
+    defer cfg.deinit(testing.allocator);
+    const a = try lm.archOf(&cfg);
+    try testing.expectEqual(@as(u32, 2048), a.sliding_window);
+    try testing.expectEqual(@as(u128, 0b10001000), a.global_layers);
+    try testing.expectEqual(@as(u128, 0b10001000), a.no_rope_layers);
+    try testing.expectEqual(@as(f32, 500000), a.rope_theta);
+    try testing.expectEqual(@as(f32, 1e-5), a.eps);
+    try testing.expectEqual(@as(f32, 1e-8), a.post_eps);
+    try testing.expectEqual(@as(f32, 3.87), a.qk_scale_factor);
+    try testing.expectApproxEqAbs(@as(f32, 0.19611613), a.output_multiplier, 1e-7);
+    try testing.expectEqual(@as(f32, 20), a.softcap);
+    try testing.expect(a.sandwich_norms and a.separate_attn_gate and a.qk_norm_weightless and a.normed_embeddings and !a.tie);
+}
+
 // ── against a real pack on the Neural Engine (`MLX_SERVE_TEST_ANE_MODEL`; skipped without it)
 
 fn realPack() ?[]const u8 {
