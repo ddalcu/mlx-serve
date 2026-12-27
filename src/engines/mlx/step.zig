@@ -316,16 +316,21 @@ const BatchRun = struct {
         while (run.recruit()) {}
         if (run.n_group <= prefill_rows.GROUP_MIN_ROWS or run.group_tokens <= prefill_rows.GROUP_MAX_TAIL) return run.advance();
 
-        // Publish one decode-share chunk first. Batch later rows only when a whole group
-        // fits in one prefill chunk, otherwise release the shortest row on its own.
+        // Release one decode-share chunk first. Later waves may fit a minimum group of
+        // short rows even when their combined tails exceed one chunk.
+        const short_tail = @import("prefill_interleave.zig").BOUNDARY_MAX_TAIL;
         while (run.next < run.n_group) {
             const start = run.next;
-            const budget = if (start == 0) @import("prefill_interleave.zig").BOUNDARY_MAX_TAIL else prefill_rows.GROUP_MAX_TAIL;
+            const budget = if (start == 0) short_tail else prefill_rows.GROUP_MAX_TAIL;
             var tokens: usize = 0;
+            var all_short = true;
             run.end = start;
             while (run.end < run.n_group) : (run.end += 1) {
-                tokens += slotJoinTail(run.buf[run.end]);
-                if (run.end > start and tokens > budget) break;
+                const tail = slotJoinTail(run.buf[run.end]);
+                tokens += tail;
+                all_short = all_short and tail <= short_tail;
+                const fill_group = start != 0 and all_short and run.end - start < prefill_rows.GROUP_MIN_ROWS;
+                if (run.end > start and tokens > budget and !fill_group) break;
             }
             if (start != 0 and run.end - start < prefill_rows.GROUP_MIN_ROWS) run.end = start + 1;
             g.members = run.buf[start..run.end];
@@ -1351,15 +1356,17 @@ test "joint prefill releases a late arrival before the rest of a large burst" {
     lead.error_code = null;
     lead.request_start_ts = .zero;
     lead.first_token_ns = 100;
-    var prompt: [900]u32 = @splat(7);
+    var prompt: [1100]u32 = @splat(7);
     var slots: [7]Slot = undefined;
     var batch: [slots.len]*Slot = undefined;
-    const Case = enum { late, medium, peer, small, disabled, cancelled, held };
+    const Case = enum { late, long, boundary, medium, peer, small, disabled, cancelled, held };
     for (std.enums.values(Case)) |case| {
         const width: usize = switch (case) {
             .small => 200,
             .medium => 580,
-            else => prompt.len,
+            .long => prompt.len,
+            .boundary => 1024,
+            else => 900,
         };
         for (&slots, &batch) |*s, *b| {
             s.model = &model;
@@ -1387,8 +1394,8 @@ test "joint prefill releases a late arrival before the rest of a large burst" {
         Stub.n = 0;
         run.go();
         const want: []const usize = switch (case) {
-            .late => &.{ 1, 2, 3, 4, 5, 6 },
-            .medium => &.{ 1, 4 },
+            .long => &.{ 1, 2, 3, 4, 5, 6 },
+            .late, .boundary, .medium => &.{ 1, 4 },
             .held => &.{1},
             else => &.{},
         };

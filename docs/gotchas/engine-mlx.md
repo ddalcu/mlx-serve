@@ -1072,9 +1072,9 @@ Defect: a cold 29.8 GiB n-gram table gave 1.6-3.0 s TTFT after startup though th
 put a warm table on the slower pool (#821). Fix: `NgramTable.calibrateArm` measures both read arms on the inference
 thread before and after warming, median of 5 trials; explicit overrides win. A warm verdict could still hold a boot on
 the slower pool (#1392): the serial arm sampled the table's first half and the pool its second, which the page cache
-can hold unequally. Fix: the arms sample alternate stripes of the whole table, and a POOLED warm verdict is re-measured
-on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
-table ...`, `... a POOLED warm verdict is re-measured ...`.
+can hold unequally. Both arms now sample alternate stripes. A POOLED warm verdict is rechecked on fresh rows
+up to six times until SERIAL wins. A cold pool win followed by a warm serial win also gets one check under load
+because weight pages can displace the freshly warmed table. The `ngram prefill calibration` tests cover both paths.
 
 ### `ngram_warm` counted bytes read, and a dashboard read it as bytes resident
 Defect: `/props` `ngram_warm {bytes, total}` sat at 32.0/32.0 GB for a week while the table's pages came and went;

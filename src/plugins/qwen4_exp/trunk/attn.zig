@@ -1110,7 +1110,7 @@ test "batchedAttnUsesPerSlot: eight short Qwen4 slots on M4 avoid KV stacking" {
     try std.testing.expect(!batchedAttnUsesPerSlot(256, &views, 1, false));
 }
 
-test "Qwen4 eight-slot decode and verify agree with stacked attention on unequal short prefixes" {
+test "Qwen4 eight-slot attention tracks fp32 on unequal short prefixes" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const parity = @import("../../../sdk/testing/parity.zig");
     var trunk: Trunk = undefined;
@@ -1120,10 +1120,15 @@ test "Qwen4 eight-slot decode and verify agree with stacked attention on unequal
     const rnd = prng.random();
     var views: [8]DenseKVView = @splat(.{ .k = .{}, .v = .{}, .owned = true });
     defer for (&views) |*view| view.deinit();
+    var g = @import("../../../mlx/ops.zig").Graph.init(std.testing.allocator, trunk.s);
+    defer g.deinit();
+    var wide = views;
     for (&views, 0..) |*view, i| {
         const shape = [_]c_int{ 1, 2, @intCast(529 + i), 256 };
         view.k = try parity.testRandWeightBf16(rnd, &shape, trunk.s);
         view.v = try parity.testRandWeightBf16(rnd, &shape, trunk.s);
+        view.kv_cap = shape[2];
+        wide[i] = .{ .k = try g.astype(view.k, .float32), .v = try g.astype(view.v, .float32), .owned = false, .kv_cap = shape[2] };
     }
     const fused: [8]bool = @splat(false);
     for ([_]c_int{ 1, 2, 3 }) |seq| {
@@ -1133,7 +1138,10 @@ test "Qwen4 eight-slot decode and verify agree with stacked attention on unequal
         defer _ = mlx.mlx_array_free(stacked);
         const separate = try trunk.perSlotBatchedAttn(q, &views, &fused, seq, 0.0625);
         defer _ = mlx.mlx_array_free(separate);
-        try std.testing.expectEqualSlices(c_int, mlx.getShape(stacked), mlx.getShape(separate));
-        try std.testing.expect(try parity.maxAbsDiffF32(stacked, separate, trunk.s) < 5e-3);
+        const truth = try g.adopt(try trunk.stackedBatchedAttn(try g.astype(q, .float32), &wide, seq, 0.0625, .{ .ctx = null }));
+        const before = try parity.testErrVsTruth(stacked, truth, trunk.s);
+        const after = try parity.testErrVsTruth(separate, truth, trunk.s);
+        try std.testing.expect(after.rms <= before.rms);
+        try std.testing.expect(after.max <= before.max);
     }
 }

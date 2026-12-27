@@ -310,6 +310,11 @@ var planner_depth_two_reject_logged = false;
 
 const ProbeSource = enum { calibrate, recovery };
 
+// Rebuilding eight stale hidden states is costly on G16S. Keep other groups on the normal probe schedule.
+fn limitReprime(rows: usize) bool {
+    return rows == 8 and @import("../../../mlx/device.zig").device().isG16s();
+}
+
 /// Widths for a calibration or recovery probe round, priced against the plain
 /// tick. False leaves `decision` untouched: no candidate, no price, or over budget.
 fn planProbe(
@@ -321,7 +326,7 @@ fn planProbe(
 ) bool {
     const zero_widths: [Planner.MAX_ROWS]u8 = @splat(0);
     var candidate: [Planner.MAX_ROWS]u8 = @splat(0);
-    var may_defer = source == .recovery and active.len == 8;
+    var may_defer = source == .recovery and limitReprime(active.len);
     for (active, rows, 0..) |slot, row, i| {
         const gen = &slot.legacy_gen.?;
         may_defer = may_defer and gen.mtp_hidden_stale and gen.mtp_planner_recovery.mayDefer(gen.completion_tokens);
@@ -495,12 +500,13 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
             probe_rounds = @min(probe_rounds, slot.legacy_gen.?.mtp_planner_probes);
         };
-        if (probe_rounds >= Planner.PROBES_DONE) {
+        if (probe_rounds >= Planner.PROBES_DONE and limitReprime(active.len)) {
             for (active, decision.widths[0..active.len]) |slot, width| {
                 const gen = &slot.legacy_gen.?;
-                if (width > 0 and gen.mtp_planner_recovery.cooling(active.len, gen.completion_tokens, gen.mtp_hidden_stale)) {
+                if (width > 0 and gen.mtp_planner_recovery.cooling(gen.completion_tokens, gen.mtp_hidden_stale)) {
                     decision.widths = @splat(0);
                     decision.rate = decision.plain_rate;
+                    if (prices.price(decision.widths[0..active.len])) |plain| decision.upper_ms = plain.ms + 2 * @sqrt(plain.variance);
                     break;
                 }
             }
@@ -1690,6 +1696,11 @@ test "runBatchedMtpHeadTick consumes a latched MLX error and spares the next dec
 }
 
 test "eight-row recovery defers an uncompetitive reprime but preserves exploration" {
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .gen = 16, .apple_suffix = 's' };
+    try testing.expect(!limitReprime(4));
     var xfm: Transformer = undefined;
     xfm.mtp_group_cost = .{};
     var model: LoadedModel = undefined;
@@ -1704,7 +1715,7 @@ test "eight-row recovery defers an uncompetitive reprime but preserves explorati
         slot.legacy_gen = @as(Generator, undefined);
         const gen = &slot.legacy_gen.?;
         gen.completion_tokens = 60;
-        gen.max_tokens = 1000;
+        gen.max_tokens = 512;
         gen.mtp_hidden_stale = true;
         gen.mtp_planner_recovery = .{};
         gen.mtp_planner_probes = Planner.PROBES_DONE;
@@ -1727,7 +1738,10 @@ test "eight-row recovery defers an uncompetitive reprime but preserves explorati
     const before = decision;
     try testing.expect(!planProbe(&prices, &slots, &rows, &decision, .recovery));
     try testing.expectEqualDeep(before, decision);
-    for (slots) |slot| slot.legacy_gen.?.completion_tokens = 600;
+    device.device_override = .{ .gen = 17, .nax = true };
+    try testing.expect(planProbe(&prices, &slots, &rows, &decision, .recovery));
+    device.device_override = .{ .gen = 16, .apple_suffix = 's' };
+    for (slots) |slot| slot.legacy_gen.?.completion_tokens = 384;
     try testing.expect(planProbe(&prices, &slots, &rows, &decision, .recovery));
     for (slots) |slot| {
         const gen = &slot.legacy_gen.?;

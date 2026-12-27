@@ -980,7 +980,7 @@ const PrefetchPool = struct {
     warm_finished: std.atomic.Value(bool) = .init(false),
     prefer_pool: bool = false,
     calib: Calibration = .{},
-    /// Re-measures of a POOLED warm verdict so far, and prefill-width gathers to the next (0 = none due).
+    /// Rechecks so far and prefill-width gathers to the next (0 = none due).
     rechecks: u8 = 0,
     recheck_in: u32 = 0,
     /// Highest `kv_len / min_kv` boundary already calibrated on this run (0 = below first boundary).
@@ -999,10 +999,11 @@ const PrefetchPool = struct {
     threads: [N]std.Thread = undefined,
 
     fn recordCalibration(self: *PrefetchPool, result: Calibration) void {
+        // The warmer can briefly make serial reads cheap before the rest of the model becomes resident.
+        const cold_pool = result.phase == .warmed and self.calib.phase == .load and self.prefer_pool;
         self.calib = result;
         self.prefer_pool = plePrefillPrefetchArm(result.serial_ns, result.pool_ns);
-        // A warm pool win can be a snapshot of a page cache still refilling the table; a serial win stands.
-        const again = result.phase != .load and self.prefer_pool and self.rechecks < PLE_RECHECKS;
+        const again = result.phase != .load and (self.prefer_pool or cold_pool) and self.rechecks < PLE_RECHECKS;
         self.recheck_in = if (again) @as(u32, PLE_RECHECK_FIRST) << @intCast(2 * self.rechecks) else 0;
     }
 
@@ -1127,7 +1128,7 @@ pub const PrefillPrefetchMode = enum { off, kv_gated, on };
 const PLE_CALIBRATION_ROWS = 128;
 const PLE_CALIBRATION_TRIALS = 5;
 const PLE_CALIBRATION_STRIPES = 64;
-/// Prefill-width gathers before a POOLED warm verdict's first re-measure; each later one waits 4x longer.
+/// Prefill-width gathers before the first recheck. Later checks wait 4x longer.
 const PLE_RECHECK_FIRST = 16;
 const PLE_RECHECKS = 6;
 const CalibrationPhase = enum { load, warmed, recheck };
@@ -2378,4 +2379,27 @@ test "NgramTable.parse and dequantRow support F16 affine scales/biases and rejec
         "\"scales\":{\"dtype\":\"F16\",\"shape\":[1,2],\"data_offsets\":[8,12]}," ++
         "\"biases\":{\"dtype\":\"BF16\",\"shape\":[1,2],\"data_offsets\":[12,16]}}";
     try testing.expectError(error.NgramTableHeader, NgramTable.parse(&buf, header_mixed, 0));
+}
+
+test "ngram prefill calibration: a warm reversal of a cold pool win gets one check under load" {
+    const wide = PREFILL_SAY_MIN_ROWS;
+    const cold = Calibration{ .phase = .load, .serial_ns = 10_000, .pool_ns = 1000 };
+    const hot = Calibration{ .phase = .warmed, .serial_ns = 200, .pool_ns = 400 };
+    for ([_]bool{ false, true }) |evicted| {
+        var p: PrefetchPool = .{};
+        p.recordCalibration(cold);
+        p.recordCalibration(hot);
+        try testing.expect(!p.prefer_pool);
+        for (0..PLE_RECHECK_FIRST - 1) |_| {
+            try testing.expect(!p.recheckDue(wide - 1));
+            try testing.expect(!p.recheckDue(wide));
+        }
+        try testing.expect(p.recheckDue(wide));
+        var next = if (evicted) cold else hot;
+        next.phase = .recheck;
+        p.recordCalibration(next);
+        try testing.expectEqual(evicted, p.prefer_pool);
+        for (0..4 * PLE_RECHECK_FIRST - 1) |_| try testing.expect(!p.recheckDue(wide));
+        try testing.expectEqual(evicted, p.recheckDue(wide));
+    }
 }

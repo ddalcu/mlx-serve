@@ -205,6 +205,10 @@ pub const Device = struct {
     gpu_cores: u32 = 0, // 0 = unknown
     cuda_cc: [2]u8 = .{ 0, 0 }, // compute capability; 0.0 off CUDA
 
+    pub fn isG16s(self: Device) bool {
+        return self.gen == 16 and self.apple_suffix == 's' and !self.phone and !self.nax;
+    }
+
     pub fn osAtLeast(self: Device, major: u16, minor: u16) bool {
         return self.os[0] > major or (self.os[0] == major and self.os[1] >= minor);
     }

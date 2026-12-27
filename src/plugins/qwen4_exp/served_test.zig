@@ -1620,7 +1620,7 @@ test "qwen4_exp served: grouped prefill can yield a decode without changing eith
     const p = try Pair.open(.q4, 1683);
     defer p.close();
     const trunk = p.served.qwen4Trunk().?;
-    var slots: [6]Slot = undefined;
+    var slots: [8]Slot = undefined;
     for (&slots) |*slot| try slot.init(trunk.config.num_hidden_layers);
     defer for (&slots) |*slot| slot.deinit(&p.served);
     var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
@@ -1647,7 +1647,7 @@ test "qwen4_exp served: grouped prefill can yield a decode without changing eith
     defer if (guest.result) |r| {
         _ = mlx.mlx_array_free(r);
     };
-    for (slots[4..]) |*slot| _ = try g.adopt(try trunk.forwardQwen4With(&slot.ctx, other));
+    for (slots[4..6]) |*slot| _ = try g.adopt(try trunk.forwardQwen4With(&slot.ctx, other));
     const expected = try g.adopt(try trunk.forwardQwen4With(&slots[4].ctx, token));
     var base: [2]Array = undefined;
     try trunk.forwardQwen4PrefillRows(&.{ prompt, other }, &.{ &slots[0].ctx, &slots[1].ctx }, &base);
@@ -1664,4 +1664,15 @@ test "qwen4_exp served: grouped prefill can yield a decode without changing eith
         const live = try g.adopt(try trunk.forwardQwen4With(&slots[j].ctx, token));
         try testing.expectEqual(@as(f32, 0), try maxDiff(ref, live, mlx.gpuStream()));
     }
+
+    // A failed prefill owns its error even when a decoder is ready to run.
+    slots[6].ctx.group_interleave = slots[2].ctx.group_interleave;
+    defer mlx.resetFaultChunkForTest();
+    mlx.latchErrorForTest("grouped prefill failure");
+    var failed: [2]Array = undefined;
+    const result = trunk.forwardQwen4PrefillRows(&.{ prompt, other }, &.{ &slots[6].ctx, &slots[7].ctx }, &failed);
+    defer if (result) |_| freeCaps(&failed) else |_| {};
+    try testing.expectError(error.MlxFailure, result);
+    try testing.expectEqual(@as(usize, 1), guest.calls);
+    try testing.expect(!mlx.errorPending());
 }

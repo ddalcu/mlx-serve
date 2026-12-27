@@ -249,7 +249,8 @@ pub fn filterTopKTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, to
 /// An unseeded draw needs only the retained logits. A full row leaves `ids` empty.
 pub fn filterDrawRows(res: *mlx.mlx_array, ids: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, top_k: u32, s: mlx.mlx_stream) !void {
     const shape = mlx.getShape(logits);
-    if (top_k == 0 or top_k >= shape[shape.len - 1]) return filterTopKTopP(res, logits, top_p, top_k, s);
+    if (shape.len != 2 or shape[0] != 8 or top_k == 0 or top_k >= shape[1] or !@import("../../../mlx/device.zig").device().isG16s())
+        return filterTopKTopP(res, logits, top_p, top_k, s);
     var vals = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vals);
     var columns = mlx.mlx_array_new();
@@ -1118,6 +1119,10 @@ test "shortlist top-p equals the whole row's ranking, ties and 248320-wide rows"
 }
 
 test "shortlist draws keep only k columns and reconstruct every filtered eight-row logit" {
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .gen = 16, .apple_suffix = 's' };
     const s = mlx.gpuStream();
     const v = 248320;
     const shape = [_]c_int{ 8, v };
@@ -1153,6 +1158,26 @@ test "shortlist draws keep only k columns and reconstruct every filtered eight-r
         defer _ = mlx.mlx_array_free(restored);
         try mlx.check(mlx.mlx_put_along_axis(&restored, empty, ids, draw, -1, s));
         try samplerTestExpectSameBits(dense, restored, data.len, s);
+    }
+}
+
+test "shortlist draws keep the vocabulary off the eight-row G16S path" {
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    const s = mlx.gpuStream();
+    const data: [8 * 16]f32 = @splat(0.5);
+    for ([_]device.Device{ .{ .gen = 17, .nax = true }, .{ .gen = 16, .apple_suffix = 's', .phone = true }, .{ .gen = 16, .apple_suffix = 's' } }, [_]c_int{ 8, 8, 7 }) |gpu, rows| {
+        device.device_override = gpu;
+        const logits = mlx.mlx_array_new_data(&data, &.{ rows, 16 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(logits);
+        var draw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(draw);
+        var ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids);
+        try filterDrawRows(&draw, &ids, logits, 0.95, 4, s);
+        try testing.expect(ids.ctx == null);
+        try testing.expectEqualSlices(c_int, mlx.getShape(logits), mlx.getShape(draw));
     }
 }
 

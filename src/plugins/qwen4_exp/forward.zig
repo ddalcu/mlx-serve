@@ -535,6 +535,8 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             };
             try mlx.check(mlx.mlx_eval(vec));
             if (ctxs[0].group_interleave) |hook| {
+                // The decoder consumes the same error latch as the prefill.
+                if (mlx.errorPending()) try mlx.checkError();
                 // A nested decode may replace the trunk's per-forward QSA and RoPE scratch.
                 self.fwd_gen = gens[n - 1];
                 hook.call(hook.ctx);

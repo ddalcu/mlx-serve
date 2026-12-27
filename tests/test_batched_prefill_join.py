@@ -4,26 +4,30 @@
 Run against an already warm server with eight slots. Count text and reasoning deltas only.
 The first newcomer must start before the halfway point, with the original stream still moving.
 
-    python3 tests/test_batched_prefill_join.py 19513
-    python3 tests/test_batched_prefill_join.py 19513 --model GEMMA4 --spec-stop
+    python3 tests/test_batched_prefill_join.py 19513 --server-log server.log
+    python3 tests/test_batched_prefill_join.py 19513 --server-log server.log --one-token
+    python3 tests/test_batched_prefill_join.py 19513 --server-log server.log --model GEMMA4 --spec-stop
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+from pathlib import Path
 from threading import Barrier, Event
 from time import perf_counter as now
 import urllib.request
 import uuid
 
 
-def probe(port, model, tag, spec_stop=False):
+def probe(port, model, tag, server_log, spec_stop=False, one_token=False):
     ready = Event()
     gate = Barrier(8, timeout=30)
+    offset = server_log.stat().st_size if server_log else 0
+    limit = 1 if one_token else 64
 
     def stream(prompt, lead=False):
-        body = dict(model=model, temperature=0, max_tokens=384 if lead else 64,
+        body = dict(model=model, temperature=0, max_tokens=384 if lead else limit,
                     messages=[dict(role="user", content=prompt)], stream=True,
                     stream_options={"include_usage": True})
         if spec_stop:
@@ -83,6 +87,11 @@ def probe(port, model, tag, spec_stop=False):
     last = max(r["frames"][0] for r in rows)
     assert all(r["start"] < first for r in rows)
     assert old["frames"][3] < start < last < old["frames"][-1]
+    if server_log:
+        with server_log.open("rb") as log:
+            log.seek(offset)
+            marker = b"pld=disabled (company:" if spec_stop else b"[batched-prefill] late arrivals"
+            assert marker in log.read(), f"no {marker!r} during this batch"
     if spec_stop:
         print(json.dumps(dict(tag=tag, lead=old, joiners=rows)), flush=True)
         for i, row in enumerate(rows):
@@ -93,11 +102,16 @@ def probe(port, model, tag, spec_stop=False):
     bounds = [start, *progress, last]
     gaps = [b - a for a, b in zip(bounds, bounds[1:])]
     central = sum(start + (last - start) / 4 < t < last - (last - start) / 4 for t in progress)
+    first_done_ms = (min(r["end"] for r in rows) - start) * 1000
     print(json.dumps(dict(port=port, tag=tag, lead=old, joiners=rows, central=central,
+                          firstDoneMs=round(first_done_ms, 2),
                           ttftMs=[round((r["frames"][0] - r["start"]) * 1000, 2) for r in rows],
                           maxGapMs=round(max(gaps) * 1000, 2))), flush=True)
     assert first - start < (last - start) / 2, "all arrivals waited for the full prefill"
     assert central, "the original stream stalled while admitting new requests"
+    if one_token:
+        assert all(r["output"] == 1 for r in rows)
+        assert first_done_ms < 3440, f"first one-token response took {first_done_ms:.0f} ms"
 
 
 if __name__ == "__main__":
@@ -105,6 +119,11 @@ if __name__ == "__main__":
     parser.add_argument("port", type=int)
     parser.add_argument("--model", default="Qwen4-35B-A3B-oQ4e-mtp")
     parser.add_argument("--tag", default=uuid.uuid4().hex)
-    parser.add_argument("--spec-stop", action="store_true", help="check Gemma 4 EOS when prompt lookup yields to a batch")
+    log = parser.add_mutually_exclusive_group(required=True)
+    log.add_argument("--server-log", type=Path, help="check this batch's server log for engagement")
+    log.add_argument("--reference", action="store_true", help="measure another build without the engagement marker")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--spec-stop", action="store_true", help="check Gemma 4 EOS when prompt lookup yields to a batch")
+    mode.add_argument("--one-token", action="store_true", help="check first completion on M4 Max")
     args = parser.parse_args()
-    probe(args.port, args.model, args.tag, args.spec_stop)
+    probe(args.port, args.model, args.tag, args.server_log, args.spec_stop, args.one_token)

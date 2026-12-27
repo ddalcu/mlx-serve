@@ -2445,9 +2445,10 @@ const GqmmNax = struct {
         return if (self.kind == .paired) 2 else 1;
     }
 
-    /// Routed rows: the shape's rows, or four a token through the row map (a top-4 routing).
+    /// A mapped projection routes each token to eight SIMD or four NAX experts.
     fn routed(self: *const GqmmNax, shape: Shape) usize {
-        return if (self.kind == .mm) shape.rows else 4 * shape.rows;
+        if (self.kind == .mm) return shape.rows;
+        return shape.rows * @as(usize, if (self.launch == &simd_launch) 8 else 4);
     }
 
     fn planAt(self: *const GqmmNax, shape: Shape) gqn.Plan {
@@ -2709,14 +2710,6 @@ const GqmmNax = struct {
         const s = self.rig.stream();
         const ids = self.rig.ins.items[0].view;
         const x = self.args;
-        if (self.launch == &simd_launch) {
-            const tiles = try gqn.scanTiles(ids, @intCast(self.m), @intCast(self.ne), gqs.bm, s);
-            defer tiles.deinit();
-            const pair: ?gqs.Pair = if (self.kind == .paired) .{ .up = .{ .w = x[4], .s = x[5], .b = x[6] }, .sig = x[10], .rmap = x[11] } else null;
-            const y = try gqs.project(s, x[0], .{ .w = x[1], .s = x[2], .b = x[3] }, pair, tiles, @intCast(self.m));
-            defer _ = mlx.mlx_array_free(y);
-            return self.rig.bytesOf(&.{y});
-        }
         const none = mlx.mlx_array{ .ctx = null };
         const bias = if (self.mx()) none else x[3];
         const up_bias = if (self.mx()) none else x[6];
@@ -2745,8 +2738,8 @@ fn registerSimd(set: *kc.Set) !void {
     const gather = "MLX gather_qmm (sorted rhs indices)";
     const chain = "take (the row map) -> " ++ gather ++ " for gate and up -> sigmoid -> multiply -> multiply";
     try set.add(NaxScan, .init(a, 256), .{ .name = "gather_qmm_simd tile scan", .accum = .none, .depth = routeDepth, .out = .f32, .nan = .{ .stated = nax_rule }, .served = &.{ .{ .rows = 1024, .n = 16, .k = 1 }, .{ .rows = 7080, .n = 16, .k = 1 } } }, null);
-    try set.add(GqmmNax, .initSimd(a, .paired), .{ .name = "gather_qmm_simd paired bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = chain, .served = &.{ .{ .rows = 33, .n = 128, .k = 256 }, .{ .rows = 17, .n = 512, .k = 2048 } } }, null);
-    try set.add(GqmmNax, .initSimd(a, .mm), .{ .name = "gather_qmm_simd down bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = gather, .served = &.{ .{ .rows = 129, .n = 128, .k = 256 }, .{ .rows = 67, .n = 2048, .k = 512 } } }, null);
+    try set.add(GqmmNax, .initSimd(a, .paired), .{ .name = "gather_qmm_simd paired bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = chain, .served = &.{ .{ .rows = 33, .n = 128, .k = 256 }, .{ .rows = 128, .n = 512, .k = 2048 } } }, null);
+    try set.add(GqmmNax, .initSimd(a, .mm), .{ .name = "gather_qmm_simd down bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = gather, .served = &.{ .{ .rows = 129, .n = 128, .k = 256 }, .{ .rows = 1024, .n = 2048, .k = 512 } } }, null);
 }
 
 fn registerNax(set: *kc.Set) !void {
@@ -3641,22 +3634,49 @@ test "kernel contract moe: SIMD prefill gates 1-4" {
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
 
+fn fullSimdBank(g: *ops.Graph, w: *const [3]mlx.mlx_array) !moe_affine4.Bank {
+    return .{ .w = try g.repeat(w[0], 32, 0), .s = try g.repeat(w[1], 32, 0), .b = try g.repeat(w[2], 32, 0) };
+}
+
 test "kernel contract moe: SIMD prefill matches sorted gather and the shipped tile scan" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpu = device_mod.device();
-    if (gpu.gen != 16 or gpu.apple_suffix != 's') return error.SkipZigTest;
+    if (gpu.gen != 16 or gpu.apple_suffix != 's' or gpu.phone or gpu.nax) return error.SkipZigTest;
     const a = std.testing.allocator;
-    for ([_]NaxKind{ .paired, .mm }) |kind| {
-        var t = GqmmNax.initSimd(a, kind);
-        defer t.deinit();
-        const paired = kind == .paired;
-        const shape = Shape{ .rows = if (paired) 67 else 268, .k = if (paired) 2048 else 512, .n = if (paired) 512 else 2048 };
-        try std.testing.expect(try t.prepare(shape, .random, 7));
+    var gu = GqmmNax.initSimd(a, .paired);
+    defer gu.deinit();
+    var down = GqmmNax.initSimd(a, .mm);
+    defer down.deinit();
+    try std.testing.expect(try gu.prepare(.{ .rows = 128, .k = 2048, .n = 512 }, .random, 7));
+    try std.testing.expect(try down.prepare(.{ .rows = 1024, .k = 512, .n = 2048 }, .random, 8));
+    // Expand each of eight independent banks to 32 experts. Four routes per expert
+    // exercise all 256 IDs without holding three full dequantized banks on the host.
+    for ([_]*GqmmNax{ &gu, &down }) |t| {
+        try std.testing.expectEqual(@as(usize, 1024), t.m);
+        for (t.ids, 0..) |*id, i| id.* = @floatFromInt(i / 128);
+        try t.bind();
+    }
+    const s = gu.rig.stream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const x = try g.reshape(gu.args[0], &.{ 128, 2048 });
+    const ids = try g.repeat(try g.arange(0, 256, 1, .uint32), 4, 0);
+    const gate = try fullSimdBank(&g, gu.args[1..4]);
+    const up = try fullSimdBank(&g, gu.args[4..7]);
+    const out = try fullSimdBank(&g, down.args[1..4]);
+    const map = gu.args[11];
+    try std.testing.expect(gqs.supported(s, 128, x, ids, map, gate, up, out));
+    const tiles = try gqn.scanTiles(ids, 1024, 256, gqs.bm, s);
+    defer tiles.deinit();
+    const act = try g.adopt(try gqs.project(s, x, gate, .{ .up = up, .sig = gu.args[10], .rmap = map }, tiles, 1024));
+    const y = try g.adopt(try gqs.project(s, act, out, null, tiles, 1024));
+    down.args[0] = try g.expandDims(act, 1);
+    for ([_]*GqmmNax{ &gu, &down }, [_]mlx.mlx_array{ act, y }) |t, result| {
         try t.run();
         const ours = try a.dupe(u8, t.rig.outputBytes());
         defer a.free(ours);
         try std.testing.expectEqualSlices(u8, try t.replaced(), ours);
-        try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
+        try std.testing.expectEqualSlices(u8, try metal.bytes(result), ours);
     }
 }
 

@@ -469,12 +469,13 @@ pub const Recovery = struct {
     }
 
     pub fn mayDefer(self: Recovery, completed: u32) bool {
-        return self.last_spec_tokens == 0 and completed < RECOVERY_GAP + RETRY_GAP;
+        // Count the first retry from the start of plain decode, as width() does.
+        return self.last_spec_tokens == 0 and completed < RETRY_GAP;
     }
 
     // Once plain decode discards the hidden state, reprime only after the same gap as recovery.
-    pub fn cooling(self: Recovery, rows: usize, completed: u32, stale: bool) bool {
-        return rows == 8 and stale and self.last_spec_tokens != 0 and completed -| self.last_spec_tokens < self.retryGap();
+    pub fn cooling(self: Recovery, completed: u32, stale: bool) bool {
+        return stale and self.last_spec_tokens != 0 and completed -| self.last_spec_tokens < self.retryGap();
     }
 
     pub fn width(self: Recovery, completed: u32, remaining: u32, cap: u8, probes: u8) ?u8 {
@@ -655,22 +656,28 @@ test "eight capped rows price each distinct cohort once" {
 
 test "eight rows cool down after a speculative exit before priming again" {
     var recovery: Recovery = .{};
-    try testing.expect(!recovery.cooling(8, 2, true));
+    try testing.expect(!recovery.cooling(2, true));
     recovery.observe(150, false);
-    try testing.expect(recovery.cooling(8, 151, true));
-    try testing.expect(recovery.cooling(8, 197, true));
-    try testing.expect(!recovery.cooling(8, 198, true));
-    try testing.expect(!recovery.cooling(8, 151, false));
-    try testing.expect(!recovery.cooling(4, 151, true));
+    try testing.expect(recovery.cooling(151, true));
+    try testing.expect(recovery.cooling(197, true));
+    try testing.expect(!recovery.cooling(198, true));
+    try testing.expect(!recovery.cooling(151, false));
     recovery.observe(210, true);
-    try testing.expect(recovery.cooling(8, 212, true));
+    try testing.expect(recovery.cooling(212, true));
     try testing.expectEqual(@as(?u8, 2), recovery.width(212, 200, 4, 16));
+}
+
+test "eight rows leave room to retry recovery in a 512-token response" {
+    const recovery = Recovery{};
+    try testing.expect(recovery.mayDefer(60));
+    try testing.expect(!recovery.mayDefer(384));
+    try testing.expectEqual(@as(?u8, 2), recovery.width(384, 512 - 384, 2, PROBES_DONE));
 }
 
 test "eight rows respect the longer recovery gap after a losing burst" {
     var recovery: Recovery = .{};
     for (0..4) |i| recovery.observe(50 + @as(u32, @intCast(i)), true);
-    try testing.expect(recovery.cooling(8, 436, true));
-    try testing.expect(!recovery.cooling(8, 437, true));
-    try testing.expect(!recovery.cooling(8, 54, false));
+    try testing.expect(recovery.cooling(436, true));
+    try testing.expect(!recovery.cooling(437, true));
+    try testing.expect(!recovery.cooling(54, false));
 }

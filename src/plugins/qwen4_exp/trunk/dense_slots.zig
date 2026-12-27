@@ -54,10 +54,39 @@ fn apply(s: mlx.mlx_stream, k: mlx.mlx_fast_metal_kernel, cfg: Cfg, args: []cons
 }
 
 pub fn eligible(gpu: device.Device) bool {
-    return gpu.gen == 16 and gpu.apple_suffix == 's' and !gpu.nax and !gpu.phone and env.get(.MLX_SDPA_BLOCKS) == null;
+    return gpu.isG16s() and env.get(.MLX_SDPA_BLOCKS) == null;
+}
+
+// A solo warm request never builds the eight-cache variants. Compile both partial dtypes on the width sweep.
+pub fn warm(t: *const @import("../trunk.zig").Trunk) !bool {
+    if (!eligible(device.device()) or !mlx.metalKernelsAvailable() or !mlx.streamIsGpu(t.s)) return false;
+    if (t.config.head_dim != 256 or t.config.num_attention_heads != 16 or t.config.num_key_value_heads != 2) return false;
+    var g = @import("../../../mlx/ops.zig").Graph.init(t.allocator, t.s);
+    defer g.deinit();
+    const q = try g.contiguous(try g.zeros(&.{ 8, 16, 1, 256 }, .bfloat16));
+    for ([_]c_int{ 512, 1024 }) |n| {
+        const kv = try g.contiguous(try g.zeros(&.{ 1, 2, n, 256 }, .bfloat16));
+        const views: [8]DenseKVView = @splat(.{ .k = kv, .v = kv, .kv_cap = n, .owned = false });
+        const out = (try run(t.s, q, &views, 0.0625)) orelse return false;
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+    }
+    return true;
 }
 
 pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, views: []const DenseKVView, scale: f32) !?mlx.mlx_array {
+    const out = (try run(s, q, views, scale)) orelse return null;
+    const Once = struct {
+        var logged = false;
+    };
+    if (!Once.logged) {
+        Once.logged = true;
+        log.info("[qwen4] dense slot attention engaged (slots=8 head_dim=256)\n", .{});
+    }
+    return out;
+}
+
+fn run(s: mlx.mlx_stream, q: mlx.mlx_array, views: []const DenseKVView, scale: f32) !?mlx.mlx_array {
     if (views.len != 8 or !eligible(device.device()) or !mlx.metalKernelsAvailable() or !mlx.streamIsGpu(s)) return null;
     if (mlx.mlx_array_dtype(q) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(q), &.{ 8, 16, 1, 256 })) return null;
     var args: [inputs.len]mlx.mlx_array = undefined;
@@ -83,10 +112,7 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, views: []const DenseKVView, s
         args[3 + i * 2] = v.v;
     }
     if (part_kernel == null) part_kernel = try kernel("msv_qwen4_slots_part", &inputs, &.{ "vals_out", "weight" }, part_source);
-    if (merge_kernel == null) {
-        merge_kernel = try kernel("msv_qwen4_slots_merge", &.{ "part", "weight", "meta" }, &.{"out"}, merge_source);
-        log.info("[qwen4] dense slot attention engaged (slots=8 head_dim=256)\n", .{});
-    }
+    if (merge_kernel == null) merge_kernel = try kernel("msv_qwen4_slots_merge", &.{ "part", "weight", "meta" }, &.{"out"}, merge_source);
     const cfg = try makeConfigs(key);
     defer for (cfg) |c| {
         _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -152,4 +178,23 @@ test "qwen4 dense slots match solo SDPA across its split threshold and decline u
         defer _ = mlx.mlx_array_free(ref);
         try std.testing.expectEqualSlices(u8, try bytes(ref), try bytes(got));
     }
+}
+
+test "qwen4 dense slot warmup selects the eight-cache geometry only" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!eligible(device.device())) return error.SkipZigTest;
+    var t: @import("../trunk.zig").Trunk = undefined;
+    t.allocator = std.testing.allocator;
+    t.s = mlx.gpuStream();
+    t.config = .{ .head_dim = 256, .num_attention_heads = 16, .num_key_value_heads = 2 };
+    try std.testing.expect(try warm(&t));
+    try std.testing.expect(part_kernel != null and merge_kernel != null);
+    t.config.num_attention_heads = 24;
+    try std.testing.expect(!try warm(&t));
+    t.config.num_attention_heads = 16;
+    t.config.num_key_value_heads = 4;
+    try std.testing.expect(!try warm(&t));
+    t.config.num_key_value_heads = 2;
+    t.config.head_dim = 128;
+    try std.testing.expect(!try warm(&t));
 }

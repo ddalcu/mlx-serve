@@ -4,7 +4,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const device = @import("../../../mlx/device.zig");
 const Bank = @import("moe_affine4.zig").Bank;
-const Tiles = @import("gather_qmm_nax.zig").Tiles;
+const gather = @import("gather_qmm_nax.zig");
 const A = mlx.mlx_array;
 
 pub const source = @import("../../../mlx/kernels.zig").source("kernels/moe/gather_qmm_simd.metal");
@@ -24,14 +24,13 @@ fn bankMatches(b: Bank, k: c_int, n: c_int) bool {
 
 pub fn supported(s: mlx.mlx_stream, tokens: c_int, x: A, ids: A, rmap: A, gate: Bank, up: Bank, down: Bank) bool {
     if (tokens < 128 or tokens > 8192 or !mlx.metalKernelsAvailable() or !mlx.streamIsGpu(s)) return false;
-    const gpu = device.device();
-    if (gpu.gen != 16 or gpu.apple_suffix != 's' or gpu.phone or gpu.nax) return false;
+    if (!device.device().isG16s()) return false;
     return matches(x, .bfloat16, &.{ tokens, 2048 }) and matches(ids, .uint32, &.{tokens * 8}) and
         matches(rmap, .uint32, &.{tokens * 8}) and bankMatches(gate, 2048, 512) and
         bankMatches(up, 2048, 512) and bankMatches(down, 512, 2048);
 }
 
-pub fn project(s: mlx.mlx_stream, x: A, bank: Bank, pair: ?Pair, tiles: Tiles, rows: c_int) !A {
+pub fn project(s: mlx.mlx_stream, x: A, bank: Bank, pair: ?Pair, tiles: gather.Tiles, rows: c_int) !A {
     if (kernel == null) {
         const ins = mlx.mlx_vector_string_new_data(&inputs, inputs.len);
         defer _ = mlx.mlx_vector_string_free(ins);
@@ -58,13 +57,5 @@ pub fn project(s: mlx.mlx_stream, x: A, bank: Bank, pair: ?Pair, tiles: Tiles, r
     // Down specializes away the second bank, sigmoid table and row map.
     const p = pair orelse Pair{ .up = bank, .sig = bank.b, .rmap = tiles.tiles };
     const args = [_]A{ x, bank.w, bank.s, bank.b, p.up.w, p.up.s, p.up.b, tiles.tiles, tiles.count, p.sig, p.rmap };
-    const in = mlx.mlx_vector_array_new_data(&args, args.len);
-    defer _ = mlx.mlx_vector_array_free(in);
-    var out = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(out);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out, kernel.?, in, cfg, s));
-    var y = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(y);
-    try mlx.check(mlx.mlx_vector_array_get(&y, out, 0));
-    return y;
+    return gather.applyOne(kernel.?, &args, cfg, s);
 }
