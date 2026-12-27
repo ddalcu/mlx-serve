@@ -9,6 +9,8 @@
 - **LTX video refuses a request it cannot fit, by name**, instead of crashing the server (also for H3 sizes past the response cap).
 
 - **A guided LTX video loads its text encoder once instead of twice.**
+- **⌘R, pasting a folder and Return on a failed terminal act on the chat or terminal you are looking at**, not one shown earlier.
+
 - **Requests under a cache group, runtime adapter, `+glp` or ablation variant now reuse their own prefix cache** instead of prefilling every turn from scratch.
 
 - **A second server sharing an SSD prefix-cache directory now runs without the disk tier** instead of overwriting the first one's entries.
