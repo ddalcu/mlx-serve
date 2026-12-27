@@ -8,6 +8,7 @@ const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const isBareToolName = @import("xml_element.zig").isBareToolName;
 const earliestIndexOfAny = @import("parse.zig").earliestIndexOfAny;
+const namedInSentence = @import("markup_trim.zig").namedInSentence;
 
 pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
     var pos: usize = 0;
@@ -44,7 +45,7 @@ pub fn parseHy3ToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
                 continue;
             }
             name_start = p + wrap_len;
-        } else if (after_base < text.len and text[after_base] == '>' and blk: {
+        } else if (after_base < text.len and text[after_base] == '>' and !namedInSentence(text[p..]) and blk: {
             // Bare `<tool_call>` has two sub-formats sharing this opener:
             //   • Hermes JSON `<tool_call>{…}` / function-tag `<tool_call><function=…>`
             //     → the generic scan reads those; fall through.
