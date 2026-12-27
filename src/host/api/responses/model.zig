@@ -24,7 +24,8 @@ pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8),
         },
         .float => |f| {
             var n: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&n, "{d}", .{f}) catch "0";
+            const s = std.fmt.bufPrint(&n, "{d}", .{f}) catch
+                std.fmt.bufPrint(&n, "{e}", .{f}) catch unreachable;
             try buf.appendSlice(allocator, s);
         },
         .string => |s| try appendJsonString(allocator, buf, s),
@@ -1309,6 +1310,22 @@ test "serializeJsonValue writes nested keys and strings without scratch allocati
     var buf = std.ArrayList(u8).initBuffer(&storage);
     try serializeJsonValue(testing.failing_allocator, &buf, parsed.value);
     try testing.expectEqualStrings(json, buf.items);
+}
+
+test "serializeJsonValue preserves tool schema bounds outside the decimal buffer" {
+    const schema = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"minimum":1e-40,"maximum":1e40}
+    , .{});
+    defer schema.deinit();
+
+    var storage: [128]u8 = undefined;
+    var buf = std.ArrayList(u8).initBuffer(&storage);
+    try serializeJsonValue(testing.failing_allocator, &buf, schema.value);
+    const Bounds = struct { minimum: f64, maximum: f64 };
+    const parsed = try std.json.parseFromSlice(Bounds, testing.allocator, buf.items, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(f64, 1e-40), parsed.value.minimum);
+    try testing.expectEqual(@as(f64, 1e40), parsed.value.maximum);
 }
 
 test "appendNestedFunctionTool escapes the name and description in the output buffer" {
