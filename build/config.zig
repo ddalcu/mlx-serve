@@ -47,10 +47,65 @@ pub fn readLlamaTag(b: *std.Build) ?[]const u8 {
     return if (trimmed.len == 0) null else b.dupe(trimmed);
 }
 
-/// `CFBundleShortVersionString` out of the checked-in app/Info.plist — the one
-/// place the current CalVer is committed (app/build.sh stamps it on every real
-/// build). Read at configure time so a plain `zig build` reports the same
-/// version the last shipped build did, instead of a made-up literal.
+pub const Version = struct {
+    release: []const u8,
+    // Null for a stamped build, empty for source without Git metadata.
+    revision: ?[]const u8 = null,
+
+    pub fn resolve(b: *std.Build) Version {
+        if (b.option([]const u8, "version", "Version string")) |v| return .{ .release = v };
+        // Git tags, HEAD and tracked edits can change between incremental builds.
+        b.graph.poisonCache();
+        const fallback = readAppVersion(b) orelse "0.0.0-dev";
+        const root = buildRootHandle(b);
+        // An unpacked source archive can itself be inside someone else's repository.
+        root.access(b.graph.io, ".git", .{}) catch return .{ .release = fallback, .revision = "" };
+        const opts: std.Build.RunOptions = .{ .cwd = .{ .dir = root }, .stderr_behavior = .ignore };
+        const result = b.runFallible(&.{
+            "git",     "describe",              "--tags",    "--long",     "--always",  "--abbrev=12",
+            "--match", "v[0-9]*.[0-9]*.[0-9]*", "--exclude", "v*[!0-9.]*", "--exclude", "*.*.*.*",
+        }, opts);
+        const label = switch (result) {
+            .success => |out| std.mem.trim(u8, out, " \t\r\n"),
+            else => return .{ .release = fallback, .revision = "" },
+        };
+        // build-mlx.sh patches the pinned submodules in place. A different pin still counts as an edit.
+        const state: []const u8 = switch (b.runFallible(&.{ "git", "diff", "--quiet", "--ignore-submodules=dirty", "HEAD", "--" }, opts)) {
+            .success => "",
+            .bad_exit_code => |code| if (code == 1) "-dirty" else "-unknown",
+            else => "-unknown",
+        };
+        const description = b.fmt("{s}{s}", .{ label, state });
+        // The tag globs admit v<digits>.<digits>.<digits>. --long puts -<distance>-g before the revision.
+        if (std.mem.lastIndexOf(u8, description, "-g")) |i| {
+            return .{ .release = std.mem.sliceTo(description[1..], '-'), .revision = description[i + 2 ..] };
+        }
+        return .{ .release = fallback, .revision = description };
+    }
+
+    pub fn addDisplay(self: Version, b: *std.Build, exe: *std.Build.Module) void {
+        const opts = b.addOptions();
+        opts.addOption([]const u8, "value", self.display(b));
+        exe.addOptions("cli_version", opts);
+    }
+
+    pub fn display(self: Version, b: *std.Build) []const u8 {
+        const rev = self.revision orelse return self.release;
+        if (rev.len == 0) return b.fmt("{s} (source)", .{self.release});
+        return b.fmt("{s} (source {s})", .{ self.release, rev });
+    }
+};
+
+/// Only the host prints the source revision. Keep it out of the engine and plugin object cache keys.
+pub fn copyUnitImports(unit: *std.Build.Module, exe: *std.Build.Module, root: []const u8) void {
+    var it = exe.import_table.iterator();
+    while (it.next()) |e| {
+        const name = e.key_ptr.*;
+        if (std.mem.eql(u8, name, "cli_version") and !std.mem.eql(u8, root, "src/host_unit.zig")) continue;
+        unit.addImport(name, if (e.value_ptr.* == exe) unit else e.value_ptr.*);
+    }
+}
+
 pub fn readAppVersion(b: *std.Build) ?[]const u8 {
     const bytes = buildRootHandle(b).readFileAlloc(
         b.graph.io,

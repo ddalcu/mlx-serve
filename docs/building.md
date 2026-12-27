@@ -34,6 +34,8 @@ export PATH="$PWD/.zig-toolchain:$PATH"
 zig build -Doptimize=ReleaseFast                     # always ReleaseFast; Debug is 2-4x slower
 ```
 
+A direct `zig build` uses the nearest reachable release tag (`vYY.M.N`) or the version in `app/Info.plist` when no tag is available. The CLI banner and `--version` show the short commit, with `-dirty` for tracked edits or `-unknown` if Git cannot check for edits. A source archive shows `(source)`. Passing `-Dversion=<version>`, as the app packaging scripts do, prints the explicit version.
+
 ### Incremental builds on macOS
 
 Run `zig build check` for a type check of the server and tests without LLVM code generation.

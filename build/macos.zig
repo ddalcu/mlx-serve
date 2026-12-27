@@ -25,16 +25,7 @@ pub const Graph = struct {
     test_contracts_mod: *std.Build.Module,
 
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, units: bool) Graph {
-        // App version. Release builds pass it explicitly (app/build.sh computes the
-        // next CalVer from the GitHub releases and stamps it into app/Info.plist;
-        // the release workflow passes the tag). A plain `zig build` used to fall
-        // back to a literal "0.1.0-dev", which then showed up as the version in
-        // `--version` AND on the console page — so a dev build reported a version
-        // that exists nowhere. Default to the checked-in Info.plist stamp instead:
-        // one source of truth, already in the repo, and the same string the last
-        // real build shipped. Same pattern as the engine pins below.
-        const version = b.option([]const u8, "version", "Version string") orelse config.readAppVersion(b) orelse "0.0.0-dev";
-
+        const version = config.Version.resolve(b);
         const mas = b.option(bool, "mas", "MAS build (no curl/model-pull subprocess)") orelse false;
 
         // Engine-version pins surfaced by `mlx-serve --version` (the macOS app spawns
@@ -51,7 +42,7 @@ pub const Graph = struct {
         const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
         const slow_tests = b.option(bool, "slow-tests", "Also run the slow corpus-replay and benchmark tests") orelse false;
         const opt_inputs: BuildOptionInputs = .{
-            .version = version,
+            .version = version.release,
             .mas = mas,
             .mlx_c_version = mlx_c_version,
             .llama_tag = llama_tag,
@@ -77,6 +68,7 @@ pub const Graph = struct {
             .c_modules = .init(b, target, optimize),
         };
         const exe_mod = shared.engineModule(b, target, optimize, host, "src/single.zig", .{});
+        version.addDisplay(b, exe_mod);
         const test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig", .{});
         const test_core_mod = shared.engineModule(b, target, optimize, host, "src/tests_core.zig", .{ .mesh = false });
         const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .llama = false, .mesh = false });
@@ -90,7 +82,7 @@ pub const Graph = struct {
             .target = target,
             .optimize = optimize,
             .host = host,
-            .version = version,
+            .version = version.release,
             .units = units,
             .exe_mod = exe_mod,
             .check = b.step("check", "Type-check everything, emitting no binary"),
@@ -273,8 +265,7 @@ const Units = struct {
 fn unitModule(g: *const Graph, includes: []const std.Build.Module.IncludeDir, root: []const u8) *std.Build.Module {
     const b = g.b;
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = g.target, .optimize = g.optimize, .link_libcpp = true, .strip = g.exe_mod.strip });
-    var it = g.exe_mod.import_table.iterator();
-    while (it.next()) |e| m.addImport(e.key_ptr.*, if (e.value_ptr.* == g.exe_mod) m else e.value_ptr.*);
+    config.copyUnitImports(m, g.exe_mod, root);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     libs.addMlxLib(b, m);
     return m;

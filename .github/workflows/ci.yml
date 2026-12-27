@@ -122,7 +122,7 @@ jobs:
 
       - name: Smoke test mlx-serve binary
         run: |
-          ./zig-out/bin/mlx-serve --version
+          bash tests/test_dev_version.sh ./zig-out/bin/mlx-serve
           ./zig-out/bin/mlx-serve --help > /dev/null
 
       # Static guard: staged metallib contains the *_nax kernels, minos >= 26.2,

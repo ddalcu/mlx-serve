@@ -60,6 +60,7 @@ const ane_mod = @import("sdk/ane/offload.zig");
 const ple_gpu = @import("plugins/qwen4_exp/ple_gpu.zig");
 
 pub const VERSION: []const u8 = build_options.version;
+const display_version = @import("cli_version").value;
 
 // ggml runtime version (llama.cpp), linked into the macOS exe. Referenced only
 // by the `--version` report, which runs before any engine init.
@@ -900,7 +901,7 @@ pub fn main(init: std.process.Init) !void {
             _ = mlx.mlx_version(&mlx_ver);
             const info = version_mod.Info{
                 // The build mode rides the app line: the bench scripts refuse a Debug binary by it.
-                .app = VERSION ++ " (" ++ @tagName(@import("builtin").mode) ++ ")",
+                .app = display_version ++ " (" ++ @tagName(@import("builtin").mode) ++ ")",
                 .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
                 .mlx_c = build_options.mlx_c_version,
                 .nax = @import("mlx/device.zig").naxStatus(),
@@ -1784,7 +1785,7 @@ pub fn main(init: std.process.Init) !void {
     var ver = mlx.mlx_string_new();
     defer _ = mlx.mlx_string_free(ver);
     try mlx.check(mlx.mlx_version(&ver));
-    log.info("mlx-serve {s} (MLX {s})\n", .{ VERSION, mlx.mlx_string_data(ver) });
+    log.info("mlx-serve {s} (MLX {s})\n", .{ display_version, mlx.mlx_string_data(ver) });
 
     // Echo the resolved arguments — makes drafter/target mismatches obvious
     // from the log without having to scroll through the whole launch line in
@@ -2118,7 +2119,7 @@ fn runGenServe(
     pld: server_mod.PldDefaults,
     spec: SpecLoadFlags,
 ) !void {
-    log.info("mlx-serve {s} (native {s} engine)\n", .{ VERSION, @tagName(modality) });
+    log.info("mlx-serve {s} (native {s} engine)\n", .{ display_version, @tagName(modality) });
     log.info("[args] model: {s}\n", .{model_dir});
     log.info("[args] serve: {s}:{d}\n", .{ host, port });
 
@@ -2251,7 +2252,7 @@ fn runHeadlessServe(
     pld: server_mod.PldDefaults,
     spec: SpecLoadFlags,
 ) !void {
-    log.info("mlx-serve {s} (headless — models load on demand)\n", .{VERSION});
+    log.info("mlx-serve {s} (headless — models load on demand)\n", .{display_version});
     log.info("[args] serve: {s}:{d}\n", .{ host, port });
 
     var stub = try gen_mod.buildStubCpuState(allocator, .image);
@@ -2384,7 +2385,7 @@ fn runGgufServe(
     defer allocator.free(gguf_path);
     const model_ctx = settings.ctx_size orelse ctx_size;
 
-    log.info("mlx-serve {s} (llama.cpp engine, GGUF backend)\n", .{VERSION});
+    log.info("mlx-serve {s} (llama.cpp engine, GGUF backend)\n", .{display_version});
     log.info("[args] model: {s}\n", .{gguf_path});
     log.info("[args] serve: {s}:{d}, ctx-size={d}\n", .{ host, port, model_ctx });
 
