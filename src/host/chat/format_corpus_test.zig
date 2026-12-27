@@ -2196,21 +2196,22 @@ const corpus = [_]Expect{
 /// family. `<|"|>` is Gemma 4's string delimiter; the rest are think/tool
 /// markers from every supported template family.
 const leak_tags = [_][]const u8{
-    "<think>",              "</think>",        "<|channel>",        "<channel|>",
-    "<|tool_call",          "<tool_call",      "<|\"|>",
+    "<think>",                      "</think>",             "<|channel>",      "<channel|>",
+    "<|tool_call",                  "<tool_call",           "<|\"|>",          "<turn|>",
     // Inkling message-channel markers (each a single special token).
-               "<|content_text|>",
-    "<|content_thinking|>", "<|end_message|>", "<|message_model|>", "<|content_invoke_tool_json|>",
+    "<|content_text|>",             "<|content_thinking|>", "<|end_message|>", "<|message_model|>",
+    "<|content_invoke_tool_json|>",
     // MiniCPM5 V3 attribute XML. Deliberately the ATTRIBUTE-BEARING spellings,
     // never a bare `<function`: the corpus carries `<functional>` prose that
     // must keep flowing, and a guard that fails on ordinary words is a guard
     // nobody can keep green.
-    "<function name=",      "<param name=",    "</function>",       "</param>",
+    "<function name=",      "<param name=",    "</function>",
+    "</param>",
     // DeepSeek-V4 DSML marker (covers invoke/parameter/tool_calls forms).
     "<｜DSML｜",
     // Muse-Glimmer channel markers (each a single special token). The
     // `assistant to=` header TEXT between them is covered by the split tests.
-    "<|start|>",            "<|message|>",     "<|eom|>",           "<|eot|>",
+    "<|start|>",                    "<|message|>",          "<|eom|>",         "<|eot|>",
 };
 
 /// Tool-call wrapper openers that must never appear in reasoning_content
