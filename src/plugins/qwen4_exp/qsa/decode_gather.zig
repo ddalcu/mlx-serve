@@ -23,6 +23,7 @@ const attn256RandBf16 = @import("../../../sdk/blocks/attention/attn256.zig").att
 const attn256Reference = @import("../../../sdk/blocks/attention/attn256.zig").attn256Reference;
 const fusedSdpa256Masked = @import("../../../sdk/blocks/attention/attn256.zig").fusedSdpa256Masked;
 const DenseKVView = @import("../../../sdk/blocks/attention/kv_view.zig").DenseKVView;
+const qsa_ssd_offload = @import("../../../sdk/kv/qsa_ssd_offload.zig");
 const splitMaskedSdpa256 = @import("../../../sdk/blocks/attention/sdpa.zig").splitMaskedSdpa256;
 const qwen4Standin = @import("../../../sdk/diag/standin.zig").qwen4Standin;
 const maxAbsDiffF32 = @import("../../../sdk/testing/parity.zig").maxAbsDiffF32;
@@ -497,6 +498,18 @@ pub fn qsaBatchedGatherAttn(
     return stacked;
 }
 
+/// Flushes any pending host-side PLE arrays before an SSD offload eval or spill.
+pub fn flushHostPle(self: *Trunk, ctx: *ForwardCtx, slot_ctx: ?*ForwardCtx) !void {
+    if (ctx.ple_pending) |pp| {
+        if (!pp.gpu) try self.flushDeferredPle(ctx);
+    }
+    if (slot_ctx) |sc| {
+        if (sc.ple_pending) |pp| {
+            if (!pp.gpu) try self.flushDeferredPle(sc);
+        }
+    }
+}
+
 pub fn qsaBatchedAttn(
     self: *Trunk,
     ctx: *ForwardCtx,
@@ -516,8 +529,16 @@ pub fn qsaBatchedAttn(
     if (!any_blocks) return null;
     const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
     var views = try self.allocator.alloc(DenseKVView, slots.len);
+    @memset(views, .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false });
+    var compacts: [qsa_ssd_offload.MAX_SLOTS]?qsa_ssd_offload.CompactView = @splat(null);
     defer {
-        for (views) |*dv| dv.deinit();
+        for (views, 0..) |*dv, i| {
+            if (i < compacts.len and compacts[i] != null) {
+                compacts[i].?.deinit();
+            } else {
+                dv.deinit();
+            }
+        }
         self.allocator.free(views);
     }
     var blks = try self.allocator.alloc(mlx.mlx_array, slots.len);
@@ -527,8 +548,23 @@ pub fn qsaBatchedAttn(
     const arms = try self.allocator.alloc(QsaArm, slots.len);
     defer self.allocator.free(arms);
     for (slots, 0..) |slot_ctx, i| {
-        views[i] = try slot_ctx.cache.denseView(layer, self.s);
-        blks[i] = slot_ctx.qsa_blocks;
+        if (slot_ctx.cache.hasSsdLayerSpill(layer)) {
+            if (slot_ctx.qsa_blocks.ctx == null) return error.SsdOffloadMissingBlocks;
+            if (i >= compacts.len) return error.SsdOffloadTooManySlots;
+            try flushHostPle(self, ctx, slot_ctx);
+            compacts[i] = try slot_ctx.cache.ssd_offload.?.gatherCompact(
+                &slot_ctx.cache.entries[layer],
+                layer,
+                slot_ctx.qsa_blocks,
+                @intCast(ratio),
+                self.s,
+            );
+            views[i] = compacts[i].?.view;
+            blks[i] = compacts[i].?.blocks;
+        } else {
+            views[i] = try slot_ctx.cache.denseView(layer, self.s);
+            blks[i] = slot_ctx.qsa_blocks;
+        }
         slot_masks[i] = slot_ctx.qsa_mask;
     }
     if (!gather.qsa_batched_gather_logged) {
@@ -536,6 +572,20 @@ pub fn qsaBatchedAttn(
         log.info("[qsa-batched-gather] engaged (slots={d} S={d})\n", .{ slots.len, seq_len });
     }
     const stacked = try qsaBatchedGatherAttn(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms);
+    errdefer _ = mlx.mlx_array_free(stacked);
+    if (!ctx.spec_verify) {
+        const min_offset = self.config.indexer_budget + self.config.indexer_compress_ratio;
+        for (slots) |sc| {
+            if (!sc.spec_verify and sc.qsa_blocks.ctx != null and
+                sc.cache.entries[layer].offset > min_offset and
+                qsa_ssd_offload.willSpillLayer(sc.cache, layer, @intCast(ratio)))
+            {
+                try flushHostPle(self, ctx, sc);
+                const r_u32: u32 = @intCast(ratio);
+                _ = try qsa_ssd_offload.maybeSpillLayer(sc.cache, layer, r_u32, self.s, stacked);
+            }
+        }
+    }
     for (slots, arms) |slot_ctx, arm| {
         slot_ctx.qsa_arms.note(arm);
         if (self.cost_trace_active) self.cost_attention |= switch (arm) {

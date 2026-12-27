@@ -74,6 +74,7 @@ pub const cells = .{
     @import("mlx/ffi.zig").latch_shared,
     @import("mlx/ffi.zig").fault_chunk,
     @import("mlx/ffi.zig").fault_step,
+    @import("sdk/kv/qsa_ssd_offload.zig").cli_shared,
 };
 
 /// References each cell's exported address function, and the kernel loader's exported `resolve` a plugin binds to too:

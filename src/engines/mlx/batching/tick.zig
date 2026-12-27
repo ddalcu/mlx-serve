@@ -6,6 +6,7 @@ const transformer_mod = @import("../transformer.zig");
 const generate_mod = @import("../generate.zig");
 const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
+const qsa_ssd_offload = @import("../../../sdk/kv/qsa_ssd_offload.zig");
 const Transformer = transformer_mod.Transformer;
 const ForwardCtx = transformer_mod.ForwardCtx;
 const group_cost_mod = @import("../spec/mtp_group_cost.zig");
@@ -13,6 +14,7 @@ const group_cost_mod = @import("../spec/mtp_group_cost.zig");
 const MAX_BATCH_GROUP = @import("verdict.zig").MAX_BATCH_GROUP;
 const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
 const publishDecoded = @import("../decode.zig").publishDecoded;
+const filterSlotSpillFloor = @import("../decode.zig").filterSlotSpillFloor;
 const finishSlot = @import("../finish.zig").finishSlot;
 const finishSlotWithCommit = @import("../finish.zig").finishSlotWithCommit;
 const Scheduler = @import("../scheduler.zig").Scheduler;
@@ -37,6 +39,14 @@ pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
 }
 
 fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
+    return runBatchedDecodeTickInnerWithFloor(sch, active, qsa_ssd_offload.MIN_FREE_DISK_BYTES);
+}
+
+fn runBatchedDecodeTickInnerWithFloor(
+    sch: *Scheduler,
+    active: []*Slot,
+    floor_bytes: u64,
+) !void {
     const N = active.len;
     if (N == 0) return;
     const allocator = sch.allocator;
@@ -85,6 +95,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     const live = try allocator.alloc(*Slot, N);
     defer allocator.free(live);
     var live_n: usize = 0;
+    var batch_spill_reserved: u64 = 0;
     for (active) |slot| {
         const gen = if (slot.legacy_gen) |*g| g else {
             slot.markError("no_generator");
@@ -94,7 +105,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
             continue;
         }
-        if(gen.sampling.constraint != null and gen.has_pending_logits) {
+        if (gen.sampling.constraint != null and gen.has_pending_logits) {
             // A constrained slot from the serial step: the token its pending logits hold is sampled and emitted now.
             const emitted = gen.drainConstrainedForBatch(slot.allocator) catch |err| {
                 slot.markError(@errorName(err));
@@ -143,6 +154,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
                 continue;
             }
         }
+        if (!filterSlotSpillFloor(slot, 1, &batch_spill_reserved, floor_bytes)) continue;
         live[live_n] = slot;
         live_n += 1;
     }
@@ -532,6 +544,78 @@ test "batched tick stops a speculative lookahead before forwarding, committing o
     try expectKeyLevel(ended);
     try t.expectEqualSlices(u32, &.{106}, slots[1].out_buf.items);
     try expectKeyLevel(slots[1]);
+}
+
+test "batched tick isolates a slot whose +1 spill breaches the disk floor" {
+    const builtin = @import("builtin");
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or
+        comptime builtin.os.tag == .windows)
+    {
+        return error.SkipZigTest;
+    }
+    const t = std.testing;
+    const a = t.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const saved = qsa_ssd_offload.cli().*;
+    qsa_ssd_offload.cli().* = .{ .enabled = true, .tail_window = 128, .spill_min = 64 };
+    defer {
+        qsa_ssd_offload.cli().releaseCache();
+        qsa_ssd_offload.cli().* = saved;
+    }
+    var sv: @import("../plugin/proof.zig").Served = undefined;
+    try sv.open(.{}, 0x5c4e);
+    defer sv.close();
+    sv.cfg.indexer_compress_ratio = 4;
+    var fixture: TickFixture = undefined;
+    try fixture.init(&sv, io);
+    defer fixture.deinit();
+
+    // Prompt lengths: 190 (+1 = 191 < 192 -> no spill) vs 191 (+1 = 192 -> crosses spill floor).
+    var p0: [190]u32 = @splat(5);
+    var p1: [191]u32 = @splat(7);
+    p0[0] = 3;
+    p1[0] = 9;
+    const prompts = [2][]const u32{ &p0, &p1 };
+    var tok: @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined;
+    const law = generate_mod.SamplingParams{ .temperature = 0 };
+    var slots: [2]*Slot = undefined;
+    var made: usize = 0;
+    defer for (slots[0..made]) |s| s.deinit();
+    for (&slots, prompts) |*ptr, prompt| {
+        const s = try Slot.init(
+            a,
+            io,
+            &sv.cfg,
+            .{
+                .model = fixture.entry,
+                .prompt_ids = prompt,
+                .sampling = law,
+                .eos_token_ids = &.{},
+                .max_tokens = 8,
+            },
+            .dense,
+        );
+        ptr.* = s;
+        made += 1;
+        s.cache.ssd_offload_enabled = true;
+        s.legacy_gen = try generate_mod.Generator.initWithOptions(
+            io,
+            a,
+            &sv.xfm,
+            &tok,
+            prompt,
+            8,
+            law,
+            &.{},
+            .{ .ctx = s.ctx, .skip_lazy_preforward = true },
+        );
+    }
+    try runBatchedDecodeTickInnerWithFloor(&fixture.sch, &slots, std.math.maxInt(u64));
+    try t.expect(slots[0].error_code == null);
+    try t.expectEqual(@as(usize, 1), slots[0].out_buf.items.len);
+    try t.expectEqual(.errored, slots[1].state);
+    try t.expectEqualStrings("SsdOffloadLowDiskSpace", slots[1].error_code.?);
+    try t.expectEqual(@as(usize, 0), slots[1].out_buf.items.len);
 }
 
 const TickFixture = struct {

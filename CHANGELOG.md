@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Qwen4 QSA models can spill cold BF16 KV blocks to an unlinked `F_NOCACHE` file under `TMPDIR` (or `/tmp`) with `--kv-offload-ssd`**, keeping unified memory flat at long contexts with a RAM-scaled decode host cache (`128–1024 MiB`). Stores uncompressed BF16 KV past the 4,096-token tail (`~20 KiB/tok` on 35B, `~4 KiB/tok` on 0.8B), aborts a spill if volume free space drops below a 2 GiB floor, retains unlinked spill files for prefix-cached entries until eviction or exit, trades slower decode and extra SSD reads relative to resident KV, and cannot be combined with `--kv-quant`.
+
 ## v27.1.1 — Bigger models. Faster answers.
 
 ![MLX-Serve v27.1.1 — Panda holding sushi and a wave. Qwen4 35B on a 24 GB Mac, HY4.1 Flash on a 96 GB Mac. Sushi is back. Meet Splash.](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v27.1.1/banner.png)

@@ -9,6 +9,7 @@ const generate_mod = @import("../generate.zig");
 const model_registry_mod = @import("../../../host/registry/registry.zig");
 const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
+const qsa_ssd_offload = @import("../../../sdk/kv/qsa_ssd_offload.zig");
 const Transformer = transformer_mod.Transformer;
 const KVCache = transformer_mod.KVCache;
 const ForwardCtx = transformer_mod.ForwardCtx;
@@ -27,6 +28,7 @@ const groupAttendsPerSlot = @import("../batching/verdict.zig").groupAttendsPerSl
 const fillGroupPadWasteKvLens = @import("../batching/verdict.zig").fillGroupPadWasteKvLens;
 const runDecodeTick = @import("../decode.zig").runDecodeTick;
 const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
+const filterSlotSpillFloor = @import("../decode.zig").filterSlotSpillFloor;
 const finishSlot = @import("../finish.zig").finishSlot;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
@@ -579,6 +581,57 @@ pub fn mtpCrowdThresholdFor(slot: *const Slot) usize {
     return if (mtpRoundsStaySolo(slot)) 3 else mtpCrowdThreshold();
 }
 
+/// Drops any MTP verify row whose upcoming spill (`max(verify_len)` tokens) breaches `floor_bytes`,
+/// deinit'ing its `MtpRoundState` and compacting surviving slices in place.
+fn filterMtpVerifySpillFloor(
+    states: []generate_mod.Generator.MtpRoundState,
+    live: []*Slot,
+    gens: ?[]*generate_mod.Generator,
+    floor_bytes: u64,
+) usize {
+    var width: usize = 0;
+    for (states) |*st| width = @max(width, st.verify_len);
+    var reserved: u64 = 0;
+    var kept: usize = 0;
+    for (0..states.len) |i| {
+        const extra: usize = if (states.len > 1) width else states[i].verify_len;
+        if (!filterSlotSpillFloor(live[i], extra, &reserved, floor_bytes)) {
+            states[i].deinit(live[i].allocator);
+            continue;
+        }
+        if (kept != i) {
+            states[kept] = states[i];
+            live[kept] = live[i];
+            if (gens) |g| g[kept] = g[i];
+        }
+        kept += 1;
+    }
+    return kept;
+}
+
+/// Filters `states[0..vn.*]`/`vlive`/`vgens` against `floor_bytes` and updates `vn.*` BEFORE
+/// calling `verify_fn`, so a verify failure never double-frees dropped rows in the caller's defer.
+fn runMtpGroupVerifyStep(
+    vgens: []*generate_mod.Generator,
+    states: []generate_mod.Generator.MtpRoundState,
+    vlive: []*Slot,
+    vn: *usize,
+    floor_bytes: u64,
+    comptime verify_fn: anytype,
+) !void {
+    const kept = filterMtpVerifySpillFloor(
+        states[0..vn.*],
+        vlive[0..vn.*],
+        vgens[0..vn.*],
+        floor_bytes,
+    );
+    vn.* = kept;
+    if (kept == 0) return;
+    var sts: [MAX_BATCH_GROUP]*generate_mod.Generator.MtpRoundState = undefined;
+    for (states[0..kept], 0..) |*st, i| sts[i] = st;
+    try verify_fn(vgens[0..kept], sts[0..kept]);
+}
+
 fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     var inner_err: ?anyerror = null;
     runBatchedMtpHeadTickInner(sch, group) catch |e| {
@@ -719,20 +772,27 @@ fn runBatchedMtpHeadTickInner(sch: *Scheduler, group: []*Slot) !void {
     }
     if (vn == 0) return;
 
-    var sts: [MAX_BATCH_GROUP]*generate_mod.Generator.MtpRoundState = undefined;
-    for (states[0..vn], 0..) |*st, i| sts[i] = st;
-    if (generate_mod.Generator.mtpGroupVerify(vgens[0..vn], sts[0..vn])) |_| {
-        generate_mod.Generator.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| {
-            settleGroupVerifyRollback(vlive[0], false) catch {};
-            if (mlx.errorPending()) return e;
-            for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
-            return;
-        };
-    } else |e| {
+    runMtpGroupVerifyStep(
+        &vgens,
+        &states,
+        &vlive,
+        &vn,
+        qsa_ssd_offload.MIN_FREE_DISK_BYTES,
+        generate_mod.Generator.mtpGroupVerify,
+    ) catch |e| {
         if (mlx.errorPending()) return e;
         for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
         return;
-    }
+    };
+    if (vn == 0) return;
+    var sts: [MAX_BATCH_GROUP]*generate_mod.Generator.MtpRoundState = undefined;
+    for (states[0..vn], 0..) |*st, i| sts[i] = st;
+    generate_mod.Generator.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| {
+        settleGroupVerifyRollback(vlive[0], false) catch {};
+        if (mlx.errorPending()) return e;
+        for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
+        return;
+    };
     var results: [MAX_BATCH_GROUP]?generate_mod.Generator.DrafterStepResult = @splat(null);
     errdefer for (vlive[0..vn], results[0..vn]) |slot, r| {
         if (r) |res| slot.allocator.free(res.tokens);
@@ -972,6 +1032,13 @@ fn runBatchedMtpTickInner(sch: *Scheduler, group: []*Slot) !void {
             n += 1;
         }
     }
+    if (n == 0) return;
+    n = filterMtpVerifySpillFloor(
+        states[0..n],
+        live[0..n],
+        null,
+        qsa_ssd_offload.MIN_FREE_DISK_BYTES,
+    );
     if (n == 0) return;
 
     var results: [MAX_BATCH_GROUP]?Generator.DrafterStepResult = @splat(null);
@@ -1670,4 +1737,131 @@ test "runBatchedMtpHeadTick consumes a latched MLX error and spares the next dec
     try testing.expect(!mlx.errorPending());
     // Next unrelated decode checkpoint sees a clean latch and succeeds.
     try mlx.checkErrorDecode();
+}
+
+test "MTP group verify isolates a slot whose verify_len spill breaches the disk floor" {
+    const builtin = @import("builtin");
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu() or
+        comptime builtin.os.tag == .windows)
+    {
+        return error.SkipZigTest;
+    }
+    const s = mlx.gpuStream();
+    const ta = testing.allocator;
+    const saved = qsa_ssd_offload.cli().*;
+    qsa_ssd_offload.cli().* = .{ .enabled = true, .tail_window = 128, .spill_min = 64 };
+    defer {
+        qsa_ssd_offload.cli().releaseCache();
+        qsa_ssd_offload.cli().* = saved;
+    }
+
+    var cfg = std.mem.zeroes(@import("../../../sdk/config/model.zig").ModelConfig);
+    cfg.indexer_compress_ratio = 4;
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+
+    // Slot 0 has 187 tokens (187+4=191 < 192 -> fits); Slot 1 has 188 (188+4=192 -> spills).
+    // With verify_len=4, only verify-width lookahead catches Slot 1 (a +1 check would miss it).
+    var slots_buf: [2]Slot = undefined;
+    var gens_buf: [2]Generator = undefined;
+    var states: [2]Generator.MtpRoundState = undefined;
+    const lens = [2]usize{ 187, 188 };
+    for (&slots_buf, &gens_buf, &states, lens) |*slot, *gen, *st, n_tok| {
+        slot.allocator = ta;
+        slot.io = testing.io;
+        slot.out_mu = .init;
+        slot.out_cond = .init;
+        slot.out_event = .unset;
+        slot.sink = null;
+        slot.model = &model;
+        slot.state = .decoding;
+        slot.finished = false;
+        slot.error_code = null;
+        slot.cache = try KVCache.init(ta, 1);
+        slot.cache.ssd_offload_enabled = true;
+        const sh = [_]c_int{ 1, 2, @intCast(n_tok), 256 };
+        const raw = try ta.alloc(u16, 2 * n_tok * 256);
+        defer ta.free(raw);
+        @memset(raw, 0);
+        const ka = mlx.mlx_array_new_data(raw.ptr, &sh, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(ka);
+        const va = mlx.mlx_array_new_data(raw.ptr, &sh, 4, .bfloat16);
+        defer _ = mlx.mlx_array_free(va);
+        var vw = try slot.cache.update(0, ka, va, s, 0);
+        vw.deinit();
+
+        gen.* = undefined;
+        st.* = .{
+            .chain = .{
+                .plan = undefined,
+                .off0 = 0,
+                .t1 = 0,
+                .t1_arr = .{ .ctx = null },
+                .drafts = try ta.alloc(u32, 3),
+                .draft_arrs = &.{},
+                .n_drafted = 0,
+                .conf_arrs = null,
+                .n_conf = 0,
+                .q_probs = null,
+                .n_qp = 0,
+                .h_chain = null,
+                .m = 3,
+            },
+            .tracing = false,
+            .ph = io_util.Stopwatch.init(testing.io),
+            .round_watch = io_util.Stopwatch.init(testing.io),
+            .kv_step_snap = n_tok,
+            .kv_snap = null,
+            .moe_seq_offset_snap = n_tok,
+            .verify_input = mlx.mlx_array_new(),
+            .verify_len = 4,
+        };
+    }
+    var kept: usize = 2;
+    var vlive = [2]*Slot{ &slots_buf[0], &slots_buf[1] };
+    var vgens = [2]*Generator{ &gens_buf[0], &gens_buf[1] };
+    defer {
+        for (states[0..kept], vlive[0..kept]) |*st, sl| st.deinit(sl.allocator);
+        for (&slots_buf) |*sl| {
+            sl.cache.deinit();
+            if (sl.error_code) |ec| ta.free(ec);
+        }
+    }
+
+    const FakeVerify = struct {
+        fn ok(gs: []const *Generator, sts: []const *Generator.MtpRoundState) !void {
+            if (gs.len != 1 or sts.len != 1) return error.TestUnexpectedResult;
+        }
+        fn fail(gs: []const *Generator, sts: []const *Generator.MtpRoundState) !void {
+            if (gs.len != 1 or sts.len != 1) return error.TestUnexpectedResult;
+            return error.TestVerifyFailed;
+        }
+    };
+    // Verify error path updates `kept` BEFORE returning so caller defer never double-frees.
+    try testing.expectError(
+        error.TestVerifyFailed,
+        runMtpGroupVerifyStep(
+            &vgens,
+            &states,
+            &vlive,
+            &kept,
+            std.math.maxInt(u64),
+            FakeVerify.fail,
+        ),
+    );
+    try testing.expectEqual(@as(usize, 1), kept);
+    try testing.expectEqual(&slots_buf[0], vlive[0]);
+    try testing.expect(slots_buf[0].error_code == null);
+    try testing.expectEqual(.errored, slots_buf[1].state);
+    try testing.expectEqualStrings("SsdOffloadLowDiskSpace", slots_buf[1].error_code.?);
+    // Remaining survivor still passes verify cleanly.
+    try runMtpGroupVerifyStep(
+        &vgens,
+        &states,
+        &vlive,
+        &kept,
+        std.math.maxInt(u64),
+        FakeVerify.ok,
+    );
+    try testing.expectEqual(@as(usize, 1), kept);
 }

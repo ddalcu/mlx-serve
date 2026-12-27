@@ -451,6 +451,18 @@ pub fn initWithOptions(
         .width_min = @intCast(PREFILL_CHUNK),
         .width_max = @intCast(PREFILL_CHUNK),
     };
+    if (ctx.cache.config.scheme != .off) {
+        ctx.cache.ssd_offload_enabled = false;
+    } else if (!ctx.cache.ssd_offload_enabled and xfm.config.indexer_budget > 0 and
+        @import("../../../sdk/kv/qsa_ssd_offload.zig").cli().enabled)
+    {
+        ctx.cache.ssd_offload_enabled = true;
+        ctx.cache.split_prefix_enabled = false;
+    }
+    if (ctx.cache.ssd_offload_enabled) {
+        options.ssm_checkpoint_max = 1;
+        options.ssm_low_anchors = 0;
+    }
 
     const salvageCancelled = struct {
         fn run(a: std.mem.Allocator, sink_opt: @TypeOf(options.cancelled_checkpoint_sink), list: *std.ArrayList(SSMCheckpoint), entries: ?[]transformer_mod.SSMCacheEntry, stream: mlx.mlx_stream, forwarded: usize) void {
@@ -510,7 +522,7 @@ pub fn initWithOptions(
             max_tokens,
             PREFILL_CHUNK,
         );
-        ctx.cache.reserve(@intCast(reserved_tokens));
+        if (!ctx.cache.ssd_offload_enabled) ctx.cache.reserve(@intCast(reserved_tokens));
         // The arch's own per-request buffers reserve at the same length.
         if (mtp_cache) |*mc| mc.activate();
         transformer_mod.reserveQsaHistoryWithHead(
@@ -945,7 +957,7 @@ pub fn initWithOptions(
         ctx.prompt_spans = whole_plan.?.spans;
         // The cache capacity and QSA history rings the chunk loop reserves: a model that appends span by span grows them no more often.
         const whole_reserved = reservedPrefillTokens(&xfm.config, total_ctx_for_chunk, max_tokens, PREFILL_CHUNK);
-        ctx.cache.reserve(@intCast(whole_reserved));
+        if (!ctx.cache.ssd_offload_enabled) ctx.cache.reserve(@intCast(whole_reserved));
         if (mtp_cache) |*mc| mc.activate();
         transformer_mod.reserveQsaHistoryWithHead(
             ctx.ssm_entries,

@@ -34,6 +34,7 @@ const kvBytesPerTokenAtBits = @import("bills.zig").kvBytesPerTokenAtBits;
 const statePerTokenBilled = @import("bills.zig").statePerTokenBilled;
 const retainedSsmCheckpointBytes = @import("bills.zig").retainedSsmCheckpointBytes;
 const sessionBytesPerToken = @import("bills.zig").sessionBytesPerToken;
+const qsaOffloadStandingFixedBytes = @import("bills.zig").qsaOffloadStandingFixedBytes;
 const perRequestPrefillChunkEnabled = @import("prefill_chunk.zig").perRequestPrefillChunkEnabled;
 const streamedHotCacheCapped = @import("glm5_bill.zig").streamedHotCacheCapped;
 const GLM5_HOT_CACHE_BYTES = @import("glm5_bill.zig").GLM5_HOT_CACHE_BYTES;
@@ -151,7 +152,9 @@ pub fn planHotCache(
     const chunk = billedPrefillChunk(config, kv_bits, ceiling, active_weights, sizer_ctx_kv, requested, chunk_override);
     const reserve_chunk = clampReserveWidth(config, chunk);
     const reserve = prefillTransientReserve(config, kv_bits, reserve_chunk);
-    const ctx_kv: u64 = sessionBytesPerToken(config, kv_bits) *| ctx_tokens +| slotFixedKvBytes(config, kv_bits, chunk);
+    const ctx_kv: u64 = sessionBytesPerToken(config, kv_bits) *| ctx_tokens +|
+        slotFixedKvBytes(config, kv_bits, chunk) +|
+        qsaOffloadStandingFixedBytes(config, kv_bits, chunk);
     return .{
         .chunk = chunk,
         .reserve_chunk = reserve_chunk,
@@ -221,7 +224,8 @@ pub fn ssdFirstSessionTokensNow(config: *const model_mod.ModelConfig, kv_bits: u
         ceiling,
         active_mem,
         ctxSizingCacheReserve(config),
-        prefillTransientReserve(config, kv_bits, chunk),
+        prefillTransientReserve(config, kv_bits, chunk) +|
+            qsaOffloadStandingFixedBytes(config, kv_bits, chunk),
         sessionBytesPerToken(config, kv_bits),
         config.contextCap(),
     );
@@ -230,7 +234,9 @@ pub fn ssdFirstSessionTokensNow(config: *const model_mod.ModelConfig, kv_bits: u
 /// The bytes the SSD-first budget floors at: one session at the working context, at the width the cache stores.
 pub fn ssdFirstSessionKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling: u64, active_mem: u64, chunk: u32) u64 {
     return sessionBytesPerToken(config, kv_bits) *|
-        ssdFirstSessionTokensNow(config, kv_bits, ceiling, active_mem, chunk) +| slotFixedKvBytes(config, kv_bits, chunk);
+        ssdFirstSessionTokensNow(config, kv_bits, ceiling, active_mem, chunk) +|
+        slotFixedKvBytes(config, kv_bits, chunk) +|
+        qsaOffloadStandingFixedBytes(config, kv_bits, chunk);
 }
 
 /// The SSD-first arm of `prefixCacheMemForLoad`, gate and log included. Null when the arch

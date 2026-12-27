@@ -112,7 +112,8 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
             adopted = true;
 
             return token;
-        } else |_| {
+        } else |err| {
+            if (self.ctx.cache.ssd_offload_enabled) return err;
             // lazyForward failed — fall through to slow path
             try mlx.check(mlx.mlx_array_eval(lazy_token));
             var val: i32 = 0;
@@ -179,7 +180,7 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
         if (self.last_logprob) |*lp| allocator.free(lp.top_logprobs);
         self.last_logprob = self.pending_logprob;
         self.pending_logprob = result.logprob_result;
-        self.startAsyncForward(result.token_id);
+        try self.startAsyncForward(result.token_id);
         return token;
     }
 
@@ -187,7 +188,11 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     const lazy_token = self.sampleLazy(step_logits);
     _ = mlx.mlx_array_free(step_logits);
 
-    const next_logits = lazyForward(self.xfm, &self.ctx, lazy_token) catch {
+    const next_logits = lazyForward(self.xfm, &self.ctx, lazy_token) catch |err| {
+        if (self.ctx.cache.ssd_offload_enabled) {
+            _ = mlx.mlx_array_free(lazy_token);
+            return err;
+        }
         try mlx.check(mlx.mlx_array_eval(lazy_token));
         var val: i32 = 0;
         try mlx.check(mlx.mlx_array_item_int32(&val, lazy_token));
@@ -517,7 +522,9 @@ pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u3
             _ = mlx.mlx_async_eval(vec);
             _ = mlx.mlx_vector_array_free(vec);
             next_logits = nl;
-        } else |_| {}
+        } else |err| {
+            if (self.ctx.cache.ssd_offload_enabled) return err;
+        }
     }
     errdefer if (next_logits) |nl| {
         _ = mlx.mlx_array_free(nl);
@@ -697,13 +704,16 @@ pub fn checkStop(self: *Generator) !bool {
 }
 
 /// Legacy sync forward for logprobs path.
-pub fn startAsyncForward(self: *Generator, token_id: u32) void {
+pub fn startAsyncForward(self: *Generator, token_id: u32) !void {
     const tok_i32: i32 = @intCast(token_id);
     const tok_shape = [_]c_int{ 1, 1 };
     const tok_input = mlx.mlx_array_new_data(&tok_i32, &tok_shape, 2, .int32);
     defer _ = mlx.mlx_array_free(tok_input);
 
-    const logits = self.xfm.forwardWith(&self.ctx, tok_input) catch return;
+    const logits = self.xfm.forwardWith(&self.ctx, tok_input) catch |err| {
+        if (self.ctx.cache.ssd_offload_enabled) return err;
+        return;
+    };
     const arr = [_]mlx.mlx_array{logits};
     const vec = mlx.mlx_vector_array_new_data(&arr, 1);
     _ = mlx.mlx_async_eval(vec);
