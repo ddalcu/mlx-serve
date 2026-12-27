@@ -1881,6 +1881,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             dsv41_mod.clusterHooks().tp_arm = &dsv41TpArm;
             dsv41_mod.clusterHooks().tp_snap = &dsv41TpSnap;
             dsv41_mod.clusterHooks().tp_load = &dsv41TpLoad;
+            dsv41_mod.clusterHooks().tp_failed = &dsv41TpFailed;
             return;
         },
         .rows => {
@@ -1912,6 +1913,15 @@ fn dsv41TpSum(x: mlx.mlx_array) anyerror!mlx.mlx_array {
 fn dsv41TpGather(x: mlx.mlx_array) anyerror!mlx.mlx_array {
     const link = cluster().tp_link orelse return error.DistWorkerNotJoined;
     return link.allGather(x);
+}
+
+/// Host, DeepSeek-V4.1 tensor: rank 0's step failed; no later one may follow, by header or by bell (`tp_live`).
+fn dsv41TpFailed() void {
+    if (peer()) |p| {
+        log.err("[dist] tensor step failed on this Mac, restart the group\n", .{});
+        p.breakTensorLink();
+    }
+    cluster().tp_live = null;
 }
 
 /// The sums the step before this one built, logged where a prompt step ends or the count is not a decode step's.
@@ -4673,6 +4683,19 @@ test "dist: a failed step ends the workers of a drafting group through their bel
             try std.testing.expectEqual(Bell.msg_byte, try worker.wait());
         }
     }
+}
+
+test "dist: after a failed DeepSeek-V4.1 step no later one goes out, by header or by bell" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    cluster().peer_slot = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "", .split = null, .ready = true };
+    cluster().tp_live = TpLive.after(7, 3, false);
+    defer {
+        cluster().peer_slot = null;
+        cluster().tp_live = null;
+    }
+    dsv41TpFailed();
+    try std.testing.expect(!try dsv41TpPipe(7, 3));
+    try std.testing.expectError(error.DistWorkerLoadFailed, dsv41TpStep(&.{5}, 3, false, false, false, 7, null));
 }
 
 test "dist N-rank: a load before every worker joined fails at once, as forming until the join timeout and late after it" {
