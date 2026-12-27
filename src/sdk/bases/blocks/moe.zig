@@ -1878,10 +1878,11 @@ const FixedRouter = struct {
     }
 };
 
-test "moe: Vulkan softmax router matches the MLX chain bit for bit at E=256 K=8" {
-    if (mlx.metalKernelsAvailable() or mlx.cudaAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
+test "moe: softmax router preserves ordered ids and bf16 rounding at E=256 K=8" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     const testing = std.testing;
     const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
     try testing.expect(mlx.streamOnGpuDevice(s));
     var g = Graph.init(testing.allocator, s);
     defer g.deinit();
@@ -1902,20 +1903,22 @@ test "moe: Vulkan softmax router matches the MLX chain bit for bit at E=256 K=8"
     router_kernel.moe_router_fused_override = true;
     defer router_kernel.moe_router_fused_override = old;
 
-    for ([_]c_int{ 1, 4 }) |rows| {
-        var values: [4 * E]f32 = undefined;
-        const active = values[0 .. @as(usize, @intCast(rows)) * E];
-        for (active, 0..) |*v, i| {
-            // Distinct logits at decode; also exercise ties at the top-K boundary in prefill.
-            const row = i / E;
-            const key = (i * 73 + row * 19) % E;
-            v.* = @as(f32, @floatFromInt(if (row == 0) key else key / 5)) / 32.0;
-        }
-        const logits = try g.astype(try g.fromSlice(f32, active, &.{ 1, rows, E }), .bfloat16);
+    var values: [2 * E]f32 = @splat(0);
+    @memset(values[0..E], -100);
+    values[255] = 0;
+    @memset(values[32..40], -1);
+    const ids = [_]u32{ 255, 32, 33, 34, 35, 36, 37, 38, 0, 1, 2, 3, 4, 5, 6, 7 };
+    // Row 0 sums to 0.91015625 with bf16 rounding after each add, versus 0.90625 with a single final round.
+    var weights: [2 * K]f32 = @splat(0.125);
+    weights[0] = 0.279296875;
+    @memset(weights[1..K], 0.1025390625);
+    for ([_]c_int{ 1, 2 }) |rows| {
+        const n: usize = @intCast(rows);
+        const shape = [_]c_int{ 1, rows, K };
+        const logits = try g.astype(try g.fromSlice(f32, values[0 .. n * E], &.{ 1, rows, E }), .bfloat16);
         const got = try route(&w, &g, logits, null);
-        const want = try adoptRouting(&g, try routing.moeRoutingChain(logits, K, s));
-        try ops.expectBitEqual(got.inds, want.inds);
-        try ops.expectBitEqual(got.scores, want.scores);
+        try ops.expectBitEqual(got.inds, try g.fromSlice(u32, ids[0 .. n * K], &shape));
+        try ops.expectBitEqual(got.scores, try g.astype(try g.fromSlice(f32, weights[0 .. n * K], &shape), .bfloat16));
     }
 }
 
