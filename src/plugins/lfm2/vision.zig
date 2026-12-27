@@ -54,6 +54,9 @@ pub fn smartResize(
         const beta = @sqrt((fh * fw) / max_pixels);
         h_bar = @max(ff, std.math.floor(fh / beta / ff) * ff);
         w_bar = @max(ff, std.math.floor(fw / beta / ff) * ff);
+        // A side floored up to `ff` leaves the other one over the budget.
+        h_bar = @min(h_bar, @max(ff, std.math.floor(max_pixels / w_bar / ff) * ff));
+        w_bar = @min(w_bar, @max(ff, std.math.floor(max_pixels / h_bar / ff) * ff));
     } else if (h_bar * w_bar < min_pixels) {
         const beta = @sqrt(min_pixels / (fh * fw));
         h_bar = std.math.ceil(fh * beta / ff) * ff;
@@ -846,6 +849,14 @@ test "smartResize matches the reference token-budget table" {
             std.debug.print("smartResize({d}x{d}).w = {d}, want {d}\n", .{ c.h, c.w, r.w, c.tw });
             return e;
         };
+    }
+}
+
+// The thumbnail of a thin strip stays inside the token budget: the floor of one factor per side does not lift it.
+test "smartResize keeps a very thin strip inside the pixel budget" {
+    for ([_][2]u32{ .{ 1, 100_000 }, .{ 100_000, 1 } }) |hw| {
+        const r = smartResize(hw[0], hw[1], 16, 2, 64, 256);
+        try testing.expect(@as(u64, r.h) * r.w <= 256 * 32 * 32);
     }
 }
 
