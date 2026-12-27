@@ -119,4 +119,188 @@ extension ToolsToggleLiveTests {
         XCTAssertTrue(out.first?.contains(Self.marker) ?? false, "\(out)")
         XCTAssertTrue(out.last?.contains(Self.marker) ?? false, "\(out)")
     }
+
+    // MARK: - Approvals in the chat window
+
+    /// An app whose window has nothing to gate on: one chat model on disk.
+    private func windowApp(script: [[String: Any]]) throws -> AppState {
+        let model = NSHomeDirectory() + "/.mlx-serve/models/fake/model"
+        try FileManager.default.createDirectory(atPath: model, withIntermediateDirectories: true)
+        try #"{"model_type":"llama"}"#.write(toFile: model + "/config.json", atomically: true, encoding: .utf8)
+        try Data(count: 2 << 20).write(to: URL(fileURLWithPath: model + "/model.safetensors"))
+        return app(port: try startServer(script: script))
+    }
+
+    private func agentChat(_ appState: AppState, dir: String, title: String) -> UUID {
+        var s = ChatSession(title: title)
+        s.mode = .agent
+        s.workingDirectory = dir
+        s.messages = [ChatMessage(role: .user, content: "go")]
+        appState.chatSessions.append(s)
+        return s.id
+    }
+
+    /// The chat window's root view with the objects its scene injects.
+    private func chatWindow(_ a: AppState) -> NSWindow {
+        _ = NSApplication.shared
+        let root = ChatView()
+            .environmentObject(a).environmentObject(HFSearchService()).environmentObject(a.downloads)
+            .environmentObject(a.imageGen).environmentObject(a.videoGen).environmentObject(a.audioGen)
+            .environmentObject(a.musicGen).environmentObject(a.soundGen).environmentObject(a.model3dGen)
+            .environmentObject(a.taskScheduler).environmentObject(a.terminals).environmentObject(a.agents)
+            .environmentObject(a.server).environmentObject(a.toolExecutor).environmentObject(a.agentMemory)
+            .environmentObject(a.mcpManager).environmentObject(a.chatEngine).environmentObject(a.voice)
+            .environmentObject(a.processRegistry)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: root))
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 1160, height: 780))
+        window.makeKeyAndOrderFront(nil)
+        return window
+    }
+
+    private func key(_ characters: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags, in window: NSWindow) {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                                     timestamp: ProcessInfo.processInfo.systemUptime,
+                                     windowNumber: window.windowNumber, context: nil,
+                                     characters: characters, charactersIgnoringModifiers: characters,
+                                     isARepeat: false, keyCode: code)!
+        _ = window.performKeyEquivalent(with: event)
+    }
+
+    /// ⌘R on `session`: a turn the view itself starts, so its own approval gate runs.
+    private func regenerate(_ session: UUID, _ appState: AppState, _ window: NSWindow) async throws {
+        // The hidden shortcut keeps the action it was last enabled with: passing
+        // through a chat with nothing to regenerate arms it for `session`.
+        let empty = ChatSession(title: "empty")
+        appState.chatSessions.append(empty)
+        appState.activeChatId = empty.id
+        try await Task.sleep(nanoseconds: 300_000_000)
+        appState.activeChatId = session
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let before = requestCount()
+        key("r", 15, .command, in: window)
+        try await waitUntil(10, "the model request") { requestCount() > before }
+    }
+
+    /// SwiftUI hosts a sheet in a window of its own, which `attachedSheet` misses.
+    private func sheet(on window: NSWindow) -> NSWindow? {
+        NSApp.windows.first { $0.isSheet && $0.isVisible && $0.sheetParent === window }
+    }
+
+    /// Return is Allow; "Allow all tools" is the middle one of the three buttons.
+    private func answer(_ window: NSWindow, allowAll: Bool = false) async throws {
+        let shown = try XCTUnwrap(sheet(on: window))
+        try await Task.sleep(nanoseconds: 500_000_000)
+        if allowAll {
+            let buttons = (shown.contentView?.subviews ?? []).filter { "\(type(of: $0))" == "KeyViewProxy" }
+                .sorted { $0.frame.minX < $1.frame.minX }
+            let button = try XCTUnwrap(buttons.count == 3 ? buttons[1] : nil, "\(buttons.count) buttons")
+            let middle = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                shown.sendEvent(NSEvent.mouseEvent(
+                    with: type, location: middle, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: shown.windowNumber,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+            }
+        } else {
+            key("\r", 36, [], in: shown)
+        }
+    }
+
+    func testAToolCallStillAsksAfterTheChatLeavesTheScreen() async throws {
+        let (dir, _) = try workspace()
+        let appState = try windowApp(script: [
+            ["tool": "shell", "args": ["command": "touch made.txt"], "delay": 2],
+            ["content": "done"],
+        ])
+        let id = agentChat(appState, dir: dir, title: "A")
+        let window = chatWindow(appState)
+        defer { window.close() }
+
+        try await regenerate(id, appState, window)
+        appState.showSettings()
+        try await waitUntil(12, "the approval sheet") { sheet(on: window) != nil }
+        guard sheet(on: window) != nil else { return appState.chatEngine.stop() }
+        try await answer(window)
+        try await waitUntil(12, "the turn to end") { appState.chatEngine.activeTurnSessionIds.isEmpty }
+        XCTAssertTrue(exists(dir + "/made.txt"))
+    }
+
+    func testStoppingATurnTakesItsQuestionDown() async throws {
+        let (dir, _) = try workspace()
+        let appState = try windowApp(script: [["tool": "shell", "args": ["command": "touch made.txt"]]])
+        let id = agentChat(appState, dir: dir, title: "A")
+        let window = chatWindow(appState)
+        defer { window.close(); appState.chatEngine.stop() }
+
+        try await regenerate(id, appState, window)
+        try await waitUntil(12, "the approval sheet") { sheet(on: window) != nil }
+        appState.chatEngine.stop(sessionId: id)
+        try await waitUntil(12, "the sheet to close") { sheet(on: window) == nil }
+        XCTAssertTrue(appState.chatEngine.approvals.pending.isEmpty)
+        XCTAssertFalse(exists(dir + "/made.txt"))
+    }
+
+    func testASecondChatsApprovalDoesNotReplaceTheFirst() async throws {
+        let (dir, _) = try workspace()
+        let appState = try windowApp(script: [
+            ["tool": "shell", "args": ["command": "touch a.txt"], "delay": 4],
+            ["tool": "shell", "args": ["command": "touch b.txt"], "delay": 4],
+            ["content": "done"],
+        ])
+        let a = agentChat(appState, dir: dir, title: "A")
+        let b = agentChat(appState, dir: dir, title: "B")
+        let window = chatWindow(appState)
+        defer { window.close(); appState.chatEngine.stop() }
+
+        try await regenerate(a, appState, window)
+        try await regenerate(b, appState, window)
+        try await waitUntil(12, "both calls to be waiting") {
+            [a, b].allSatisfy { id in
+                appState.chatSessions.first { $0.id == id }?.messages.contains { $0.isAgentSummary } ?? false
+            }
+        }
+        // A started first, so it asks first; B's request then takes over the sheet.
+        for made in ["/a.txt", "/b.txt"] {
+            try await waitUntil(12, "an approval sheet") { sheet(on: window) != nil }
+            guard sheet(on: window) != nil else { break }
+            try await answer(window)
+            try await waitUntil(12, made) { exists(dir + made) }
+        }
+        try await waitUntil(12, "both turns to end") { appState.chatEngine.activeTurnSessionIds.isEmpty }
+        XCTAssertTrue(exists(dir + "/a.txt"), "the first chat's call")
+        XCTAssertTrue(exists(dir + "/b.txt"), "the second chat's call")
+    }
+
+    func testAllowAllGrantsTheAskingChatNotTheVisibleOne() async throws {
+        let (dir, _) = try workspace()
+        let appState = try windowApp(script: [
+            ["tool": "shell", "args": ["command": "touch a.txt"], "delay": 2], ["content": "done"],
+            ["tool": "shell", "args": ["command": "touch b.txt"]], ["content": "done"],
+            ["tool": "shell", "args": ["command": "touch c.txt"]], ["content": "done"],
+        ])
+        let a = agentChat(appState, dir: dir, title: "A")
+        let b = agentChat(appState, dir: dir, title: "B")
+        let window = chatWindow(appState)
+        defer { window.close(); appState.chatEngine.stop() }
+        func idle() -> Bool { appState.chatEngine.activeTurnSessionIds.isEmpty }
+
+        try await regenerate(a, appState, window)
+        appState.activeChatId = b   // the user is looking at B when A asks
+        try await waitUntil(12, "A's approval") { sheet(on: window) != nil }
+        try await answer(window, allowAll: true)
+        try await waitUntil(12, "A's turn") { idle() }
+
+        try await regenerate(b, appState, window)
+        try await waitUntil(12, "B's approval or turn end") { sheet(on: window) != nil || idle() }
+        XCTAssertNotNil(sheet(on: window), "B was never granted anything")
+        XCTAssertFalse(exists(dir + "/b.txt"), "B's call ran unasked")
+        if sheet(on: window) != nil { try await answer(window) }
+        try await waitUntil(12, "B's turn") { idle() }
+
+        try await regenerate(a, appState, window)
+        try await waitUntil(12, "A's turn") { idle() || sheet(on: window) != nil }
+        XCTAssertNil(sheet(on: window), "A was granted all tools")
+        XCTAssertTrue(exists(dir + "/c.txt"))
+    }
 }

@@ -8,6 +8,8 @@ import AppKit
 /// buttons resume it with the user's choice.
 struct ToolApprovalRequest: Identifiable {
     let id = UUID()
+    /// The chat that asked; nil for voice, which shows its own card.
+    var sessionId: UUID? = nil
     let toolName: String
     let arguments: [String: String]
     /// Raw JSON arguments — used when `arguments` is the post-parse dict but
@@ -24,10 +26,11 @@ enum ToolApprovalChoice {
 
 /// Sheet body. Renders the tool name, a pretty-printed argument block, and
 /// three buttons. Allow / Deny resume the continuation with that choice;
-/// Always Allow flips a per-session flag (in the parent view) and resumes
-/// with `.allow`.
+/// Always Allow also flips the asking chat's allow-all flag.
 struct ToolApprovalSheet: View {
     let request: ToolApprovalRequest
+    /// Which chat is asking: the sheet can come up over another one.
+    var chatTitle: String? = nil
     let onAllow: () -> Void
     let onDeny: () -> Void
     let onAllowAll: () -> Void
@@ -73,6 +76,12 @@ struct ToolApprovalSheet: View {
                     Text(L10n.text(headline))
                         .font(.app(.subheadline))
                         .foregroundStyle(.secondary)
+                    if let chatTitle {
+                        Label(chatTitle, systemImage: "bubble.left")
+                            .font(.app(.caption))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer()
             }
@@ -148,6 +157,28 @@ struct ToolApprovalSheet: View {
         }
         .padding(20)
         .frame(width: 520)
+    }
+}
+
+/// The window's approval sheet, over whichever pane is up: the chat that asked
+/// may not be on screen.
+private struct ToolApprovalPresenter: ViewModifier {
+    @ObservedObject var approvals: ToolApprovals
+    let chatTitle: (UUID?) -> String?
+
+    func body(content: Content) -> some View {
+        // Only an answer removes a request, so a dismissal writes nothing back.
+        let first = Binding(get: { approvals.pending.first }, set: { _ in })
+        content.sheet(item: first) { req in
+            ToolApprovalSheet(request: req,
+                              chatTitle: chatTitle(req.sessionId),
+                              onAllow: { approvals.resolve(req.id, .allow) },
+                              onDeny: { approvals.resolve(req.id, .deny) },
+                              onAllowAll: { approvals.resolve(req.id, .allow, allowAll: true) })
+                // The next request can take over an open sheet, whose buttons
+                // would keep this one's actions.
+                .id(req.id)
+        }
     }
 }
 
@@ -461,6 +492,16 @@ struct ChatView: View {
         .sheet(isPresented: $appState.usageDashboardPresented) {
             UsageDashboardSheet(usage: server.usage)
         }
+        // Typed turns only: voice approves inline next to its orb (and in the tray).
+        .modifier(ToolApprovalPresenter(approvals: appState.chatEngine.approvals,
+                                        chatTitle: approvalChatTitle))
+    }
+
+    private func approvalChatTitle(_ id: UUID?) -> String? {
+        guard let session = appState.chatSessions.first(where: { $0.id == id }) else { return nil }
+        let title = ChatSessionTitle.display(title: session.title,
+                                             agentName: appState.agents.agent(id: session.agentId)?.name)
+        return ChatSessionTitle.isPlaceholder(title) ? L10n.text(title) : title
     }
 
     /// The three-column modes (Tasks, Agents), in ONE split view.
@@ -2068,11 +2109,6 @@ struct ChatDetailView: View {
     @State private var pendingVideos: [ChatVideo] = []
     @State private var pendingAudio: [ChatAudio] = []
     @StateObject private var recorder = AudioRecorder()
-    // Tool-approval gate state. `pendingApproval` is set right before each
-    // tool call when Agent mode is on; the sheet at the bottom of `body`
-    // observes it and resumes `approvalContinuation` with the user's choice.
-    @State private var pendingApproval: ToolApprovalRequest?
-    @State private var toolAllowList = SessionToolAllowList()
     // Plain Bool (not @FocusState): the composer is an NSTextView wrapper, so
     // AppKit first-responder is the source of truth and GrowingTextEditor mirrors
     // it back into this flag. The Cmd+V attach monitor reads it; on-appear and
@@ -2436,10 +2472,7 @@ struct ChatDetailView: View {
         // Re-arm the approval gate every time the user re-enters Agent mode.
         // "Always allow this session" decays here — for THIS tab only; other
         // tabs keep their decision.
-        if !on {
-            toolAllowList.rearm(sessionId)
-            chatEngine.revokeTools(sessionId: sessionId)
-        }
+        if !on { chatEngine.revokeTools(sessionId: sessionId) }
     }
 
     // MARK: Per-chat tool switches
@@ -3064,15 +3097,6 @@ struct ChatDetailView: View {
             MCPMarketplaceView()
                 .environmentObject(mcpManager)
         }
-        // Typed-turn approvals only. Voice turns approve through the
-        // controller's own `pendingApproval`, rendered inline next to the orb
-        // (and in the tray) — never through this sheet.
-        .sheet(item: $pendingApproval) { req in
-            ToolApprovalSheet(request: req,
-                              onAllow: { resolveApproval(.allow) },
-                              onDeny: { resolveApproval(.deny) },
-                              onAllowAll: { resolveApproval(.allow, allowAll: true) })
-        }
         .onAppear {
             inputFocused = true
             syncTogglesFromSession()
@@ -3191,9 +3215,7 @@ struct ChatDetailView: View {
         }
         .onChange(of: sessionId) { _, _ in
             // The view is reused across tabs, so reload the toolbar toggles from
-            // the newly-visible session. The allow-list is NOT reset here — it's
-            // keyed by session id, so each tab keeps its own decision across
-            // switches (a session re-arms only when its Agent toggle goes off).
+            // the newly-visible session.
             syncTogglesFromSession()
             restoreAttachedFolderIfNeeded()
             recoverSteeringNoteIfIdle()
@@ -3914,16 +3936,6 @@ struct ChatDetailView: View {
 
     // MARK: - Voice Mode
 
-    /// Resume the pending tool-approval continuation with the user's choice.
-    /// Drives the text-chat approval sheet (the in-window orb and tray panel
-    /// resolve their own approvals through the controller).
-    private func resolveApproval(_ choice: ToolApprovalChoice, allowAll: Bool = false) {
-        guard let req = pendingApproval else { return }
-        if allowAll { toolAllowList.allowAll(sessionId) }
-        req.continuation.resume(returning: choice)
-        pendingApproval = nil
-    }
-
     /// Start hands-free voice from the composer toggle. The controller is
     /// app-level; the toggle already ended any voice running elsewhere (the
     /// "move it here" click), so by the time this runs the mic is free. The
@@ -4066,7 +4078,7 @@ struct ChatDetailView: View {
         chatEngine.runTurn(sessionId: sessionId, userText: text,
                            images: attachedImages, videos: attachedVideos, audio: attachedAudio,
                            config: buildTurnConfig(),
-                           approval: { await requestToolApproval($0) })
+                           approval: chatEngine.approvals.gate(for: sessionId))
         // Your own message always wins: sending from halfway up the history used
         // to leave you exactly there, because auto-follow was off and nothing
         // else scrolled.
@@ -4163,7 +4175,7 @@ struct ChatDetailView: View {
     private func regenerateLastResponse() {
         guard canRegenerate else { return }
         chatEngine.regenerate(sessionId: sessionId, config: buildTurnConfig(),
-                               approval: { await requestToolApproval($0) })
+                               approval: chatEngine.approvals.gate(for: sessionId))
         // Same rule as a fresh send: the reply you just asked for is the thing
         // to be looking at, wherever in the history the request came from.
         applyScroll(.userSentMessage)
@@ -4187,34 +4199,11 @@ struct ChatDetailView: View {
         chatEngine.runTurn(sessionId: sessionId, userText: trimmed,
                            images: images, videos: videos, audio: audio,
                            config: buildTurnConfig(),
-                           approval: { await requestToolApproval($0) })
+                           approval: chatEngine.approvals.gate(for: sessionId))
         // An edit is started from wherever that message sits, which is by
         // definition not the bottom — follow the resend down to it.
         applyScroll(.userSentMessage)
     }
-
-    /// Ask the user to approve a single tool call. Returns true on Allow /
-    /// Always Allow, false on Deny. Bypassed entirely when this session is on
-    /// the allow-list. Bounces to the main actor (state mutations + sheet
-    /// presentation) and suspends on a checked continuation until the sheet
-    /// resumes it.
-    @MainActor
-    private func requestToolApproval(_ tc: APIClient.ToolCall) async -> Bool {
-        // Read-only search over a folder the user explicitly attached — never
-        // worth an approval interruption (docs-only mode has no other tools).
-        if tc.name == "searchDocuments" { return true }
-        if toolAllowList.allowsAll(sessionId) { return true }
-        let choice: ToolApprovalChoice = await withCheckedContinuation { (cont: CheckedContinuation<ToolApprovalChoice, Never>) in
-            pendingApproval = ToolApprovalRequest(
-                toolName: tc.name,
-                arguments: tc.arguments,
-                rawArguments: tc.rawArguments,
-                continuation: cont
-            )
-        }
-        return choice == .allow
-    }
-
 }
 
 // MARK: - Context Monitor

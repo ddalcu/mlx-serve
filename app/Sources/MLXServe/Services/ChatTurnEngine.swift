@@ -114,12 +114,54 @@ struct SessionToolAllowList {
     mutating func rearm(_ id: UUID) { allowed.remove(id) }
 }
 
+/// Tool calls waiting for the user, oldest first. App-level, so a request
+/// outlives the view that started its turn.
+@MainActor
+final class ToolApprovals: ObservableObject {
+    @Published private(set) var pending: [ToolApprovalRequest] = []
+    private var allowList = SessionToolAllowList()
+
+    /// The approval gate of one chat's turn.
+    func gate(for sessionId: UUID) -> (APIClient.ToolCall) async -> Bool {
+        { await self.request($0, for: sessionId) }
+    }
+
+    func request(_ tc: APIClient.ToolCall, for sessionId: UUID) async -> Bool {
+        // Read-only search over a folder the user attached: never worth an interruption.
+        if tc.name == "searchDocuments" || allowList.allowsAll(sessionId) { return true }
+        // A turn stopped on its way here has nobody left to withdraw its request.
+        if Task.isCancelled { return false }
+        let choice: ToolApprovalChoice = await withCheckedContinuation { continuation in
+            pending.append(ToolApprovalRequest(
+                sessionId: sessionId, toolName: tc.name, arguments: tc.arguments,
+                rawArguments: tc.rawArguments, continuation: continuation))
+        }
+        return choice == .allow
+    }
+
+    func resolve(_ id: UUID, _ choice: ToolApprovalChoice, allowAll: Bool = false) {
+        guard let index = pending.firstIndex(where: { $0.id == id }) else { return }
+        let request = pending.remove(at: index)
+        if allowAll, let sessionId = request.sessionId { allowList.allowAll(sessionId) }
+        request.continuation.resume(returning: choice)
+    }
+
+    /// The chat's turn is gone: refuse whatever it was waiting on.
+    func withdraw(_ sessionId: UUID) {
+        for request in pending where request.sessionId == sessionId { resolve(request.id, .deny) }
+    }
+
+    func rearm(_ sessionId: UUID) { allowList.rearm(sessionId) }
+}
+
 @MainActor
 final class ChatTurnEngine: ObservableObject, TurnRunning {
     /// Owning app state. `unowned` because the engine lives exactly as long as
     /// `AppState` does (it's a `lazy var` on it) — there is never a window where
     /// the engine outlives its owner.
     unowned let appState: AppState
+
+    let approvals = ToolApprovals()
 
     /// True while ANY session's turn is in flight. Kept as the coarse signal
     /// for surfaces that only care about GPU business (TaskScheduler's defer
@@ -519,6 +561,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     /// tool call see it (the turn itself keeps going for MCP or a folder).
     func revokeTools(sessionId: UUID) {
         ledger.revokeTools(session: sessionId)
+        approvals.rearm(sessionId)
     }
 
     /// Stop one session's in-flight turn; other sessions keep streaming.
@@ -526,6 +569,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         guard ledger.activeSessionIds.contains(sessionId) else { return }
         tasks[sessionId]?.cancel()
         tasks[sessionId] = nil
+        approvals.withdraw(sessionId)
         ledger.endAll(session: sessionId)
         liveTokensBySession.removeValue(forKey: sessionId)
         endActivity(for: sessionId)
