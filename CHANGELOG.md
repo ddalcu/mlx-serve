@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Cancelling a media bundle download keeps models you already had**: cancelling an LTX download deleted an installed Gemma 3 12B.
+
+- **Quitting or a crash in the middle of a reply or agent run no longer loses your prompt and what the run had done.**
+
+- **The app uses far less memory with a long chat history full of pictures and videos.**
+
+- **Long replies stream more smoothly, and text you select stays selected while the reply is still coming.**
+
+- **LAN sharing without an API key no longer lets another machine run an unshared model** by naming it in a `?model=` query.
+
+- **`pull` and `/api/pull` accept only `org/repo` names**, so a crafted name can no longer reach outside the models folder.
+
 - **A JSON tool call quoted inside a sentence stays text**: an answer that showed an example such as `you would send {"name": "read_file", ...}` ran the tool.
 
 - **JSON schemas with more than 64 enum values or object properties work in full**: entries past the 64th could not be generated, and required ones were not enforced.
