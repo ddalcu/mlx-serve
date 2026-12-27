@@ -20,6 +20,7 @@ const logVisionPixelClamp = @import("prepare.zig").logVisionPixelClamp;
 const RequestMedia = @import("request_media.zig").RequestMedia;
 const decodeRadioVideo = @import("../../plugins/nemotron_h/media.zig").decodeRadioVideo;
 const solidPngUrl = @import("request_media.zig").solidPngUrl;
+const appendImageUrlContent = @import("request_media.zig").appendImageUrlContent;
 const eg2ProcessorConfig = @import("prepare.zig").eg2ProcessorConfig;
 
 /// Resize `src` onto a `canvas_h` x `canvas_w` normalized CHW buffer, owned by
@@ -250,7 +251,7 @@ pub fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp
         const rs = switch (vp.mode) {
             .muse => muse_vision.smartResize(src_h, src_w, factor, if (vp.max_tokens > 0) vp.max_tokens else model_mod.MUSE_MAX_IMAGE_TOKENS),
             .lfm2 => lfm2_vision.smartResize(src_h, src_w, vp.patch, vp.merge, vp.min_tokens, vp.max_tokens),
-            else => qwen_vision.smartResizeImage(src_h, src_w, factor, min_pixels, max_pixels),
+            else => if (qwen_vision.tooThin(src_h, src_w)) return null else qwen_vision.smartResizeImage(src_h, src_w, factor, min_pixels, max_pixels),
         };
         const rh = rs.h;
         const rw = rs.w;
@@ -394,6 +395,7 @@ fn decodeVideoUrlContent(allocator: std.mem.Allocator, frame_urls: []const []con
     const max_pixels = bounds.max;
     if (bounds.clamped) logVisionPixelClamp(vp.max_pixels);
     const first = decoded.items[0];
+    if (qwen_vision.tooThin(first.h, first.w)) return null;
     const rs = qwen_vision.smartResizeImage(first.h, first.w, factor, min_pixels, max_pixels);
     const rh = rs.h;
     const rw = rs.w;
@@ -635,6 +637,24 @@ test "EmbeddingGemma 2 video: client frames become one clip, cut to the cap with
     const broken = [_][]const u8{ frames[0], "data:image/png;base64,AAAA" };
     appendVideoUrlContent(a, media.videos(bad), &broken, vp);
     try testing.expect(media.videosSlice(bad) == null);
+}
+
+// The reference processor refuses a picture past 200:1: the min-pixel upscale of a thinner one outgrows any pixel cap.
+test "decode: a picture past 200 to 1 is refused, one at 200 to 1 is not" {
+    const a = testing.allocator;
+    const vp: chat_mod.VisionPreproc = .{ .mode = .qwen };
+    const at = try solidPngUrl(a, 200, 1, .{ 9, 9, 9, 255 });
+    defer a.free(at);
+    const past = try solidPngUrl(a, 1, 201, .{ 9, 9, 9, 255 });
+    defer a.free(past);
+    var media = RequestMedia.init(a);
+    defer media.deinit();
+    const images = try media.openImages();
+    try testing.expect(appendImageUrlContent(a, media.images(images), at, vp));
+    try testing.expect(!appendImageUrlContent(a, media.images(images), past, vp));
+    const video = try media.openVideos();
+    appendVideoUrlContent(a, media.videos(video), &.{past}, vp);
+    try testing.expect(media.videosSlice(video) == null);
 }
 
 test "radio video frames share frame 0's patch grid" {

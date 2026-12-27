@@ -80,6 +80,12 @@ pub fn smartResizeImage(height: u32, width: u32, factor: u32, min_pixels: u32, m
     return .{ .h = @intFromFloat(h_bar), .w = @intFromFloat(w_bar) };
 }
 
+/// The reference processor refuses a picture past 200:1 before it resizes: the min-pixel upscale of a
+/// thinner one has no bound.
+pub fn tooThin(height: u32, width: u32) bool {
+    return @max(height, width) > 200 * @as(u64, @min(height, width));
+}
+
 /// Convenience wrapper using the Qwen3VL processor defaults.
 pub fn smartResizeDefault(height: u32, width: u32) Resized {
     return smartResizeImage(height, width, FACTOR, MIN_PIXELS, MAX_PIXELS);
