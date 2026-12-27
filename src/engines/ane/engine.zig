@@ -93,7 +93,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             return model_mod.parseConfigLegacy(io, gpa, model_dir);
         }
 
-        /// Dense qwen3_5 and Qwen3 packs (`lm.archOf`).
+        /// Dense qwen3_5, Qwen3, and muse_glimmer packs (`lm.archOf`).
         pub fn probe(model_dir: abi.Str, _: abi.Str, out: *abi.Verdict) callconv(.c) bool {
             var cfg = parse(abi.items(u8, model_dir)) catch {
                 out.* = abi.Verdict.refuse(.unsupported, "no readable config.json in the pack");
@@ -101,7 +101,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             };
             defer cfg.deinit(gpa);
             _ = B.archOf(&cfg) catch {
-                out.* = abi.Verdict.refuse(.unsupported, "does not run on the Neural Engine: dense qwen3_5 and Qwen3 packs only");
+                out.* = abi.Verdict.refuse(.unsupported, "does not run on the Neural Engine: dense qwen3_5, Qwen3, and muse_glimmer packs only");
                 return false;
             };
             return true;
@@ -117,7 +117,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             defer settings.deinit();
             var cfg = parse(abi.items(u8, o.model_dir)) catch return abi.Verdict.refuse(.unsupported, "no readable config.json in the pack");
             defer cfg.deinit(gpa);
-            const arch = B.archOf(&cfg) catch return abi.Verdict.refuse(.unsupported, "does not run on the Neural Engine: dense qwen3_5 and Qwen3 packs only");
+            const arch = B.archOf(&cfg) catch return abi.Verdict.refuse(.unsupported, "does not run on the Neural Engine: dense qwen3_5, Qwen3, and muse_glimmer packs only");
             bytes.* = B.loadBytes(arch, settings.value.slots);
             return .{};
         }
@@ -299,7 +299,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                         else => return err,
                     };
                     r.stats.rounds += 1;
-                    r.stats.drafted += B.P - 1;
+                    r.stats.drafted += c.drafted;
                     r.stats.accepted += c.accepted;
                     if (r.commit(c.tokens[0..c.n], &.{})) |why| return why;
                     tok = c.tokens[c.n - 1];
@@ -338,7 +338,7 @@ const FakeLm = struct {
     pub const Sampling = lm.Sampling;
     pub const Synced = struct { logits: []const f16, cached: usize };
     const Error = error{ ContextFull, Cancelled, OutOfMemory };
-    pub const Cycle = struct { tokens: [P]u32, n: usize, accepted: usize };
+    pub const Cycle = struct { tokens: [P]u32, n: usize, accepted: usize, drafted: usize = P - 1 };
     pub fn archOf(cfg: anytype) error{UnsupportedArch}!Arch {
         if (cfg.num_experts > 0) return error.UnsupportedArch; // as lm.archOf: dense packs only
         return .{};

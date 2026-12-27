@@ -292,7 +292,7 @@ fn printUsage(io: std.Io) void {
         \\                        per token). On by default for quantized Flash Next
         \\                        packs on an integrated NVIDIA GPU (DGX Spark).
         \\                        A model's "lm_head_mxfp8" setting wins.
-        \\  --ane               Serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine
+        \\  --ane               Serve dense qwen3_5, Qwen3, and muse_glimmer MLX packs on the Neural Engine
         \\                        instead of the GPU (a model's "ane" setting in
         \\                        model-settings.json wins). The first load on a
         \\                        Mac builds and compiles its ANE programs (cached).
