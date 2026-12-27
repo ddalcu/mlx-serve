@@ -6070,6 +6070,14 @@ struct MarkdownText: View {
         return built
     }
 
+    /// Rendered tables, quotes and rules. A text table is one object its cells
+    /// share, so reusing an unchanged one keeps a streaming update off it.
+    private static let tableCache: NSCache<NSString, NSAttributedString> = {
+        let c = NSCache<NSString, NSAttributedString>()
+        c.countLimit = 256
+        return c
+    }()
+
     private static func buildAttributedString(
         for source: String,
         theme: LaTeXTheme
@@ -6087,6 +6095,21 @@ struct MarkdownText: View {
             // Items are their own blocks and carry their own newline; the
             // spacer only opens and closes the list.
             if idx > 0, !(isItem(idx) && isItem(idx - 1)) { result.append(blockSpacer()) }
+            var tableKey: NSString?
+            switch block {
+            case .table, .quote, .thematicBreak:
+                tableKey = """
+                \(idx)\u{0}\(theme.rawValue)\u{0}\(ChatMetrics.transcriptFontSize)\u{0}\
+                \(ChatMetrics.compactMode)\u{0}\(block)
+                """ as NSString
+            default:
+                break
+            }
+            if let tableKey, let hit = tableCache.object(forKey: tableKey) {
+                result.append(hit)
+                continue
+            }
+            let start = result.length
             switch block {
             case .paragraph(let text):
                 // Leading + a real gap after each paragraph (single-newline
@@ -6228,6 +6251,10 @@ struct MarkdownText: View {
                 ]
                 result.append(NSAttributedString(string: content, attributes: attrs))
 
+            }
+            if let tableKey {
+                tableCache.setObject(result.attributedSubstring(from: NSRange(location: start, length: result.length - start)),
+                                     forKey: tableKey)
             }
         }
         return result
@@ -6663,18 +6690,35 @@ fileprivate struct SelectableMarkdownNSText: NSViewRepresentable {
             .underlineStyle: NSUnderlineStyle.single.rawValue,
             .cursor: NSCursor.pointingHand,
         ]
-        tv.textStorage?.setAttributedString(attributed)
+        tv.show(attributed)
         return tv
     }
 
     func updateNSView(_ nsView: IntrinsicTextView, context: Context) {
-        // Only mutate the storage if the assistant's content actually changed.
-        // Streaming chunks call updateNSView many times per second; an unconditional
-        // replace would interrupt an active selection on every frame.
-        if nsView.textStorage?.isEqual(to: attributed) == false {
-            nsView.textStorage?.setAttributedString(attributed)
-            nsView.invalidateIntrinsicContentSize()
+        nsView.show(attributed)
+    }
+}
+
+extension NSAttributedString {
+    /// Where the first paragraph `new` changes begins. A rebuilt text table counts
+    /// as changed from its first cell, because its cells must share one object.
+    fileprivate func unchangedPrefix(of new: NSAttributedString) -> Int {
+        func blocks(_ attributes: [Key: Any]) -> [NSTextBlock] {
+            (attributes[.paragraphStyle] as? NSParagraphStyle)?.textBlocks ?? []
         }
+        let limit = min(length, new.length)
+        var same = 0
+        while same < limit {
+            var here = NSRange(), there = NSRange()
+            let old = attributes(at: same, effectiveRange: &here)
+            let next = new.attributes(at: same, effectiveRange: &there)
+            guard (old as NSDictionary).isEqual(to: next), blocks(old).elementsEqual(blocks(next), by: ===) else { break }
+            same = min(NSMaxRange(here), NSMaxRange(there), limit)
+        }
+        let a = string as NSString, b = new.string as NSString
+        var i = 0
+        while i < same, a.character(at: i) == b.character(at: i) { i += 1 }
+        return a.paragraphRange(for: NSRange(location: i, length: 0)).location
     }
 }
 
@@ -6718,6 +6762,21 @@ fileprivate final class IntrinsicTextView: NSTextView {
     /// several times per pass — so the answer is cached until something that can
     /// actually change it happens.
     private var cachedHeight: CGFloat?
+
+    /// What `show` was last given; the storage itself substitutes fonts.
+    private var shown = NSAttributedString()
+
+    /// Replaces from the first changed paragraph, so a streaming reply lays out only
+    /// its end and a selection above it stays.
+    func show(_ attributed: NSAttributedString) {
+        guard let textStorage, attributed !== shown, !attributed.isEqual(to: shown) else { return }
+        let keep = shown.unchangedPrefix(of: attributed)
+        textStorage.replaceCharacters(
+            in: NSRange(location: keep, length: textStorage.length - keep),
+            with: attributed.attributedSubstring(from: NSRange(location: keep, length: attributed.length - keep)))
+        shown = attributed
+        invalidateIntrinsicContentSize()
+    }
 
     override var intrinsicContentSize: NSSize {
         if let cachedHeight { return NSSize(width: NSView.noIntrinsicMetric, height: cachedHeight) }
