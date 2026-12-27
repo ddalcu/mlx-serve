@@ -49,6 +49,12 @@ pub fn peakBytes(dir_sum: u64, spare_transformer: u64, text_encoder: u64) u64 {
     return (dir_sum -| spare_transformer) + text_encoder;
 }
 
+/// What every run reads: one transformer variant, the connector and the conv decoder.
+pub fn runWeightBytes(dir: *const abi.PackDir, m: *const abi.Machine) u64 {
+    const dit = @max(variantBytes(dir, m, "transformer-dev.safetensors"), variantBytes(dir, m, "transformer-distilled.safetensors"));
+    return dit + dir.fileBytes("connector.safetensors") + dir.fileBytes("vae_decoder.safetensors");
+}
+
 /// One transformer variant as resident (its int8 copy under `--w8a8`).
 fn variantBytes(dir: *const abi.PackDir, m: *const abi.Machine, name: []const u8) u64 {
     return (if (m.w8a8) pack_bytes.int8Resident(dir, name) else null) orelse dir.fileBytes(name);

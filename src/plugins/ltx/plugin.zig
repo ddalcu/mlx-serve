@@ -12,6 +12,7 @@ const log = @import("../../sdk/util/log.zig");
 const lora = @import("../../sdk/weights/lora.zig");
 const frame_in = @import("../../sdk/media/frame_in.zig");
 const video_out = @import("../../sdk/media/video_out.zig");
+const system = @import("../../sdk/util/system.zig");
 const wav = @import("../../sdk/media/wav.zig");
 const ltx = @import("video.zig");
 const ltx_audio = @import("audio.zig");
@@ -179,8 +180,16 @@ fn run(p: *Plugin, req: *const abi.Request, progress: *const abi.Progress) !Verd
     const num_frames = u32Field(&b, "num_frames", 9);
     const height = u32Field(&b, "height", 256);
     const width = u32Field(&b, "width", 384);
+    // Under one latent cell there is nothing to denoise or decode.
+    if (width < 32 or height < 32 or num_frames < 1) return bad("'width' and 'height' must be at least 32 and 'num_frames' at least 1");
     const rgb = video_out.rgbBytes(num_frames, width, height);
     if (rgb > video_out.MAX_RGB_BYTES) return req.refuseFmt(.unsupported, video_out.TOO_LARGE, video_out.TOO_LARGE_FMT, .{ num_frames, width, height, rgb / (1024 * 1024), video_out.MAX_RGB_BYTES / (1024 * 1024) });
+    // Refused before anything allocates: a Metal OOM mid-run takes the server down. The DiT and connector are
+    // read on first use, so until then they come off the headroom here.
+    const machine = req.machine orelse &abi.Machine{};
+    const unread = config.runWeightBytes(dir, machine) -| system.memoryNow().active;
+    const conv_vae = !std.mem.eql(u8, b.str("decoder") orelse "", "diffusion");
+    if (memoryRefusal(req, num_frames, height, width, conv_vae, job.gpuHeadroom() -| unread)) |v| return v;
     const seed = b.uint("seed") orelse 42;
 
     const pipeline = engine_mod.Pipeline.fromName(b.str("pipeline"));
@@ -236,7 +245,6 @@ fn run(p: *Plugin, req: *const abi.Request, progress: *const abi.Progress) !Verd
     };
 
     // The DiffVAE is LTX's own decoder; its tile budget follows the memory free when this request began.
-    const machine = req.machine orelse &abi.Machine{};
     var vae_choice = ltx.VaeChoice{ .conv = &e.vae, .seed = seed +% 0x5DEC0DE, .tile_tokens = diffvae_fwd.tileTokensForMemory(machine.ram_available) };
     if (b.str("decoder")) |dec| {
         if (std.mem.eql(u8, dec, "diffusion")) {
@@ -278,6 +286,27 @@ fn run(p: *Plugin, req: *const abi.Request, progress: *const abi.Progress) !Verd
     gpa.free(p.result);
     p.result = members;
     return .ok;
+}
+
+/// GPU bytes past the loaded pack: per latent token of the denoise, and per output pixel of the conv VAE decode
+/// (all frames together, or one frame alone, which its convolutions cannot split). Set under the measured peaks,
+/// so only a video that cannot fit is refused.
+const DENOISE_TOKEN_BYTES: u64 = 150_000;
+const DECODE_PIXEL_BYTES: u64 = 140;
+const DECODE_FRAME_PIXEL_BYTES: u64 = 700;
+
+/// A video whose denoise or decode cannot fit `room`, refused by name. The DiffVAE tiles itself to the machine.
+fn memoryRefusal(req: *const abi.Request, frames: u32, height: u32, width: u32, conv_vae: bool, room: u64) ?Verdict {
+    const l = ltx.computeVideoLatentShape(frames, height, width);
+    const tokens = @as(u64, l.F) * l.H * l.W;
+    const frame_px = @as(u64, l.H) * l.W * 32 * 32;
+    const decode = frame_px * @max((@as(u64, l.F) * 8 - 7) * DECODE_PIXEL_BYTES, DECODE_FRAME_PIXEL_BYTES);
+    const need = @max(tokens * DENOISE_TOKEN_BYTES, if (conv_vae) decode else 0);
+    if (need <= room) return null;
+    const gb = 1024.0 * 1024.0 * 1024.0;
+    return req.refuseFmt(.too_large, "this video needs more GPU memory than is free: shrink 'width', 'height' or 'num_frames'", "{d}x{d} x {d} frames needs ~{d:.1} GB of GPU memory but {d:.1} GB is free: shrink 'width', 'height' or 'num_frames', or unload another model", .{
+        width, height, frames, @as(f64, @floatFromInt(need)) / gb, @as(f64, @floatFromInt(room)) / gb,
+    });
 }
 
 fn generate(
@@ -522,6 +551,9 @@ test "ltx plugin: a seeded clip on the tiny 2.5 pack is deterministic JSON membe
     inline for (.{
         .{ "{}", "missing 'prompt'" },
         .{ "{\"prompt\":\"x\",\"steps\":0}", "'steps' must be in [1,100]" },
+        .{ "{\"prompt\":\"x\",\"width\":16}", "'width' and 'height' must be at least 32 and 'num_frames' at least 1" },
+        .{ "{\"prompt\":\"x\",\"height\":0}", "'width' and 'height' must be at least 32 and 'num_frames' at least 1" },
+        .{ "{\"prompt\":\"x\",\"num_frames\":0}", "'width' and 'height' must be at least 32 and 'num_frames' at least 1" },
         .{ "{\"prompt\":\"x\",\"pipeline\":\"two_stage\",\"width\":96}", "two-stage pipelines need width/height divisible by 64 (half-resolution stage)" },
         .{ "{\"prompt\":\"x\",\"pipeline\":\"two_stage\"}", "two-stage pipelines require vae_encoder.safetensors (latent statistics) — download it into the model dir" },
         .{ "{\"prompt\":\"x\",\"audio\":\"AAAA\"}", "audio-to-video requires a two-stage pipeline — set \"pipeline\":\"two_stage\" or \"two_stage_hq\"" },
@@ -529,4 +561,14 @@ test "ltx plugin: a seeded clip on the tiny 2.5 pack is deterministic JSON membe
         .{ "{\"prompt\":\"x\",\"decoder\":\"diffusion\"}", "'decoder':\"diffusion\" requires vae_diffusion_decoder.safetensors — the 8-bit LTX-2.5 pack ships it, the 4-bit pack does not" },
         .{ "{\"prompt\":\"x\",\"decoder\":\"other\"}", "'decoder' must be \"conv\" or \"diffusion\"" },
     }) |c| try testing.expectEqualStrings(c[1], (try pack.run(c[0])).refused.why.slice());
+}
+
+test "ltx plugin: a video past the free GPU memory is refused by name, one inside it is not" {
+    var buf: [256]u8 = undefined;
+    var len: usize = 0;
+    const req: abi.Request = .{ .body = .of(""), .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
+    try testing.expect(memoryRefusal(&req, 25, 512, 768, true, 8 << 30) == null);
+    const v = memoryRefusal(&req, 1, 16384, 16384, true, 8 << 30) orelse return error.TestUnexpectedResult;
+    try testing.expect(v.code == .too_large);
+    try testing.expect(std.mem.startsWith(u8, buf[0..len], "16384x16384 x 1 frames needs ~"));
 }
