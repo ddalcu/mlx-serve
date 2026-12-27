@@ -977,7 +977,7 @@ let workspaceRequiredMessage = "no working folder is set for this session — th
 /// Resolve a path and verify it stays within the working directory.
 /// Returns the resolved absolute path, or throws if it escapes the workspace
 /// — or when no workspace is set at all (never unconfined).
-private func resolveAndConfine(_ path: String, workingDirectory: String?, readableRoots: [String] = []) throws -> String {
+func resolveAndConfine(_ path: String, workingDirectory: String?, readableRoots: [String] = []) throws -> String {
     guard let wd = workingDirectory else {
         throw ToolError.executionFailed(workspaceRequiredMessage)
     }

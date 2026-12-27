@@ -189,6 +189,36 @@ final class AgentCapabilityGateTests: XCTestCase {
                       "Tools off must refuse the built-in shell tool")
     }
 
+    func testAnUnattendedTurnCannotMoveOutOfItsFolder() async throws {
+        // Bar: with nobody to approve it, cwd may not move the root the file tools are confined to.
+        let base = (NSTemporaryDirectory() as NSString).appendingPathComponent("acg-\(UUID().uuidString)")
+        let root = (base as NSString).appendingPathComponent("root")
+        let sub = (root as NSString).appendingPathComponent("sub")
+        try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: base) }
+        func cd(_ path: String, from start: String?, confinedTo: String?) async -> String? {
+            var wd = start
+            _ = await AgentEngine.executeToolCall(
+                APIClient.ToolCall(id: "1", name: "cwd", arguments: ["path": path], rawArguments: ""),
+                workingDirectory: &wd, repetition: AgentEngine.RepetitionTracker(), iteration: 0,
+                agentMemory: AgentMemory(), confinedTo: confinedTo)
+            return wd
+        }
+
+        for escape in [base, "..", "~", "sub/../.."] {
+            let wd = await cd(escape, from: root, confinedTo: root)
+            XCTAssertEqual(wd, root, escape)
+        }
+        let unset = await cd("..", from: nil, confinedTo: root)
+        XCTAssertNil(unset, "a relative move with no working directory yet starts at the root")
+        let down = await cd("sub", from: root, confinedTo: root)
+        XCTAssertEqual(down, sub)
+        let back = await cd("..", from: sub, confinedTo: root)
+        XCTAssertEqual(back, root)
+        let attended = await cd(base, from: root, confinedTo: nil)
+        XCTAssertEqual(attended, base, "a watched chat goes where the user lets it")
+    }
+
     func testRevokingToolsMidTurnRefusesTheNextBuiltInCall() async throws {
         // Bar: Tools switched off during a running turn stops its next shell call.
         let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("acg-\(UUID().uuidString)")

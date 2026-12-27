@@ -306,6 +306,9 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         var tools: Set<AgentToolKind> = Set(AgentToolKind.allCases)
         /// Skip the approval gate for this turn (an agent that declared it).
         var autoApprove: Bool = false
+        /// Nobody watches this turn to approve a move, so `cwd` stays inside the
+        /// folder it started in.
+        var confinedToWorkspace: Bool = false
         /// Sampling overrides; nil = the path's own default (the tool loop and
         /// plain chat do NOT share one).
         var temperature: Double? = nil
@@ -1040,6 +1043,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                               workingDirectory initialWorkDir: String?,
                               approval: @escaping (APIClient.ToolCall) async -> Bool) async throws {
         var workingDirectory = initialWorkDir
+        let confinedRoot = turnConfig.confinedToWorkspace
+            ? initialWorkDir ?? ChatSession.defaultWorkingDirectory : nil
         // One media generation per USER TURN, not per round — a round cap can't
         // bound a model that just calls again next round. This token identifies
         // the turn for every round below.
@@ -1522,7 +1527,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     processRegistry: appState.processRegistry,
                     sessionId: sessionId,
                     // Re-read: Tools can go off while this round streamed.
-                    allowedTools: config.revokingTools(ledger.toolsRevoked(session: sessionId)).dispatchTools
+                    allowedTools: config.revokingTools(ledger.toolsRevoked(session: sessionId)).dispatchTools,
+                    confinedTo: confinedRoot
                 )
                 try Task.checkCancellation()
                 roundOutputs.append(result.output)

@@ -157,7 +157,9 @@ enum QuickLauncherLogic {
     /// Forward the resolved agent settings (including tools and MCP) so
     /// capabilities advertised to the model match what the launcher can run.
     static func turnConfig(resolved: ResolvedAgentSettings = ResolvedAgentSettings()) -> ChatTurnEngine.TurnConfig {
-        ChatTurnEngine.TurnConfig.from(resolved)
+        var config = ChatTurnEngine.TurnConfig.from(resolved)
+        config.confinedToWorkspace = !resolved.autoApprove
+        return config
     }
 
     /// Quick Launcher has no interactive approval UI: auto-approve only what
