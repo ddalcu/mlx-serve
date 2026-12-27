@@ -439,6 +439,8 @@ pub fn buildPart(prog: *Program, part: Part) !void {
             x = try layer(g, c, w, x, v[ctx_in + 6 + 2 * j], v[ctx_in + 7 + 2 * j], kvs[2 * j], kvs[2 * j + 1], v[ctx_in + 3], v[ctx_in + 4], v[ctx_in + 5], is_l0, d_out);
             if (is_l0) try dbg(g, d_out, x, "d_x0");
         }
+        // Emitted before the KV outputs: program text is the compile cache key.
+        const final_h: ?Var = if (is_last) try rmsHidden(g, x, norm.?, c.hidden, c.eps) else null;
         var outs: std.ArrayList(Var) = .empty;
         defer outs.deinit(prog.allocator);
         for (0..part.count) |j| {
@@ -447,8 +449,7 @@ pub fn buildPart(prog: *Program, part: Part) !void {
             try outs.append(prog.allocator, try g.named(kvs[2 * j + 1], try fmtb(&b, "v_new{d}", .{i})));
         }
         if (is_first and !is_last) try outs.append(prog.allocator, try g.named(fused, "fused"));
-        if (is_last) {
-            const h = try rmsHidden(g, x, norm.?, c.hidden, c.eps);
+        if (final_h) |h| {
             try outs.append(prog.allocator, try g.named(try g.conv(h, try g.weight(sel.?), 1), "hp"));
             try outs.append(prog.allocator, try g.named(h, "hidden"));
         } else {
@@ -1068,6 +1069,8 @@ test "drafter program: draft and ctx64 over one weight blob, every ring and new-
     try prog.fill(2);
     const out = try prog.take();
     defer std.heap.c_allocator.free(out.blob);
+    // The compile cache is keyed by program text: a change here recompiles every Qwen3.8 drafter.
+    try testing.expectEqual(@as(u64, 2442302334481624183), std.hash.Wyhash.hash(0, out.text));
     for ([_][]const u8{ "func draft<ios18>(", "func ctx64<ios18>(", "tensor<fp16, [8, 80]> mask", "tensor<fp16, [1, 512, 1, 64]> feat", "-> (k_new0, v_new0, k_new1, v_new1, hp, hidden);", "-> (k_new0, v_new0, k_new1, v_new1);" }) |needle|
         try testing.expect(std.mem.indexOf(u8, out.text, needle) != null);
     // block_size = 16 (Muse 1.5 assistant): ingestRows = 16, mask = [16, 64 + 16 + 16].

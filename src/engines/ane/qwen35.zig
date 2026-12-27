@@ -1617,6 +1617,47 @@ test "muse program: sliding ring, NoPE full layer, sandwich norms, separate gate
     }
 }
 
+// The compile cache is keyed by program text: any change to these recompiles every Qwen user's cache.
+test "qwen program text is pinned: lane units, heads and prefill cores" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var hybrid = tiny;
+    hybrid.vocab = 1024; // both lanes' head halves stay 64-aligned
+    var dense = hybrid;
+    dense.full_interval = 1;
+    dense.gate = false;
+    dense.rot = dense.hd;
+    var h = std.hash.Wyhash.init(0);
+    for ([_]Arch{ hybrid, dense }) |A| {
+        const tp = try TestPack.init(a, A, 1);
+        defer tp.deinit();
+        for ([_]u32{ 1, 2 }) |lanes| {
+            var prog = try Program.init(a, A, &tp.pack, "model", unitBytes(A, 0, 4, lanes));
+            defer prog.deinit();
+            prog.lanes = lanes;
+            _ = try buildUnit(&prog, 0, 4, 0, &.{ 256, 512 }, &.{1}, arena.allocator());
+            const unit = try prog.take();
+            defer std.heap.c_allocator.free(unit.blob);
+            h.update(unit.text);
+            var head = try Program.init(a, A, &tp.pack, "model", 4 << 20);
+            defer head.deinit();
+            head.lanes = lanes;
+            try buildHead(&head, 0);
+            const out = try head.take();
+            defer std.heap.c_allocator.free(out.blob);
+            h.update(out.text);
+        }
+        var blob = try Blob.init(std.heap.c_allocator, 1 << 20);
+        defer blob.deinit();
+        var g = try Builder.init(a, &blob);
+        defer g.deinit();
+        try buildCores(&g, A, &.{256});
+        h.update(try g.finish());
+    }
+    try testing.expectEqual(@as(u64, 13892745179278487605), h.final());
+}
+
 test "lane program: every round takes the residual and both partials and returns its own" {
     const a = testing.allocator;
     const tp = try TestPack.init(a, tiny, 1);
