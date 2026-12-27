@@ -879,11 +879,24 @@ struct WebSearchHandler: ToolHandler {
 // MARK: - Built-in Browser (WKWebView)
 
 struct BrowseHandler: ToolHandler {
+    /// An unattended turn: local pages stay inside the working directory.
+    var confined = false
+    var sandboxEnabled: @Sendable () -> Bool = { AgentSandbox.shared.isEnabled }
+
     func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
         let action = parameters["action"] ?? "navigate"
 
         return try await withBrowserToolTimeout("browse(\(action))") {
             let browser = await BrowserManager.shared
+
+            // A local page is a file read: the target, or without one the page already up.
+            if confined || sandboxEnabled() {
+                let target = parameters["url"].flatMap { BrowserManager.resolveURL($0, workingDirectory: workingDirectory) }
+                let onScreen = await browser.webView.url
+                if let page = target ?? onScreen, page.isFileURL {
+                    _ = try resolveAndConfine(page.path, workingDirectory: workingDirectory)
+                }
+            }
 
             switch action {
             case "navigate":

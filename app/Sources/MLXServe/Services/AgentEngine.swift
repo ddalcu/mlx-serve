@@ -701,7 +701,7 @@ enum AgentEngine {
         processRegistry: ProcessRegistry? = nil,
         sessionId: UUID? = nil,
         allowedTools: Set<AgentToolKind>? = nil,
-        /// Non-nil on an unattended turn: `cwd` may not leave it.
+        /// Non-nil on an unattended turn: `cwd` and local pages may not leave it.
         confinedTo root: String? = nil
     ) async -> ToolResult {
         // Normalize the model-emitted name (strip a leaked trailing ':' etc.)
@@ -887,9 +887,10 @@ enum AgentEngine {
             }
         }
 
-        guard let effectiveTool, let handler = toolHandlers[effectiveTool] else {
+        guard let effectiveTool, let registered = toolHandlers[effectiveTool] else {
             return "Error: Unknown tool '\(name)'"
         }
+        let handler = effectiveTool == .browse ? BrowseHandler(confined: root != nil) : registered
         do {
             let output = try await handler.execute(parameters: args, workingDirectory: workingDirectory)
             if effectiveTool == .shell, let cmd = args["command"] {

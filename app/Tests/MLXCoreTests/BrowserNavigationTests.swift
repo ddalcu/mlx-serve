@@ -49,6 +49,42 @@ final class BrowserPublishedStateTests: XCTestCase {
         XCTAssertEqual(m.pageTitle, "Pushy 2")
     }
 
+    /// Bar: under confinement or the sandbox, browse reads no local page outside the folder.
+    func testAConfinedBrowseReadsLocalPagesOnlyInsideItsFolder() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = base.appendingPathComponent("root")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try "inside-marker".write(to: root.appendingPathComponent("in.txt"), atomically: true, encoding: .utf8)
+        let secret = base.appendingPathComponent("secret.txt")
+        try "outside-marker".write(to: secret, atomically: true, encoding: .utf8)
+
+        func browse(_ handler: BrowseHandler, _ parameters: [String: String]) async -> String {
+            do { return try await handler.execute(parameters: parameters, workingDirectory: root.path) }
+            catch { return "Error: \(error.localizedDescription)" }
+        }
+        let confined = BrowseHandler(confined: true, sandboxEnabled: { false })
+        let sandboxed = BrowseHandler(sandboxEnabled: { true })
+        for handler in [confined, sandboxed] {
+            let inside = await browse(handler, ["url": "in.txt"])
+            XCTAssertTrue(inside.contains("inside-marker"), inside)
+            for target in [secret.path, secret.absoluteString, "FILE://" + secret.path, "../secret.txt"] {
+                let out = await browse(handler, ["url": target])
+                XCTAssertFalse(out.contains("outside-marker"), "\(target): \(out)")
+            }
+        }
+
+        // A page someone else left up is no way in.
+        _ = try await BrowserManager.shared.load(secret)
+        for action in ["readText", "readHTML", "extractText", "navigate"] {
+            let out = await browse(confined, ["action": action])
+            XCTAssertTrue(out.contains("outside the workspace"), "\(action): \(out)")
+        }
+
+        let attended = await browse(BrowseHandler(sandboxEnabled: { false }), ["url": secret.path])
+        XCTAssertTrue(attended.contains("outside-marker"), attended)
+    }
+
     func testLoadReturnsTheNewPagesTitleWhenTheTitleObserverIsLate() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

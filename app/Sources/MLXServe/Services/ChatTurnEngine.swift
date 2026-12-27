@@ -306,8 +306,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         var tools: Set<AgentToolKind> = Set(AgentToolKind.allCases)
         /// Skip the approval gate for this turn (an agent that declared it).
         var autoApprove: Bool = false
-        /// Nobody watches this turn to approve a move, so `cwd` stays inside the
-        /// folder it started in.
+        /// Nobody watches this turn to approve a move, so `cwd` and local pages
+        /// stay inside the folder it started in.
         var confinedToWorkspace: Bool = false
         /// Sampling overrides; nil = the path's own default (the tool loop and
         /// plain chat do NOT share one).

@@ -71,6 +71,15 @@ extension ToolsToggleLiveTests {
         XCTAssertFalse(out.joined().contains(Self.marker), "\(out)")
     }
 
+    func testAReadOnlyTaskCannotBrowseAFileOutsideItsFolder() async throws {
+        let file = try outsideFolder() + "/secret.txt"
+        let out = try await taskOutputs(.readOnly, script: [
+            ["tool": "browse", "args": ["action": "navigate", "url": "file://" + file]],
+            ["tool": "browse", "args": ["action": "readText", "url": file]],
+        ])
+        XCTAssertFalse(out.joined().contains(Self.marker), "\(out)")
+    }
+
     /// Tool outputs of one chat turn of `script`, run from `dir`.
     private func turnOutputs(dir: String, script: [[String: Any]],
                              config: (ResolvedAgentSettings) -> ChatTurnEngine.TurnConfig,
@@ -90,11 +99,12 @@ extension ToolsToggleLiveTests {
         let (dir, _) = try workspace()
         let outside = try outsideFolder()
         let out = try await turnOutputs(dir: dir, script: [
+            ["tool": "browse", "args": ["action": "navigate", "url": outside + "/secret.txt"]],
             ["tool": "cwd", "args": ["path": outside]],
             ["tool": "readFile", "args": ["path": "secret.txt"]],
         ], config: { QuickLauncherLogic.turnConfig(resolved: $0) },
            approval: { QuickLauncherLogic.isToolApproved($0.name) })
-        XCTAssertEqual(out.count, 2)
+        XCTAssertEqual(out.count, 3)
         XCTAssertFalse(out.joined().contains(Self.marker), "\(out)")
     }
 
