@@ -9,6 +9,14 @@
 - **LTX video refuses a request it cannot fit, by name**, instead of crashing the server (also for H3 sizes past the response cap).
 
 - **A guided LTX video loads its text encoder once instead of twice.**
+- **A video is limited to 768 frames and a request's decoded images and frames to a quarter of the Mac's memory**, and Qwen video decoding uses far less memory.
+
+- **An image more than 200 times longer than it is wide is refused by name** on Qwen-family vision, LFM3 and Ming-Image edits, and very thin images no longer overshoot the LFM2-VL and Nemotron size caps.
+
+- **Reference images and video frames past a media model's limits are no longer decoded before the request is refused.**
+
+- **Audio at unusual sample rates no longer makes the server ask for gigabytes of memory to resample it.**
+
 - **A model served by an engine plugin or Sushi that does not fit in memory now unloads idle models and retries** instead of being left failed.
 
 - **MiniMax-H3 split across Macs no longer hangs on the first video after the model is unloaded and loaded again.**
