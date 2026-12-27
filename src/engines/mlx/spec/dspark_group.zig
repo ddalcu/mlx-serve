@@ -353,11 +353,11 @@ fn groupAcceptAndCap(
         } else if (gen.dspark_stochastic) {
             const rows_l = try rowsOf(logits, off, ch.len, vocab, s);
             defer _ = mlx.mlx_array_free(rows_l);
-            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.eos_token_ids);
+            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.dsparkStops());
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         } else {
-            const v = greedySlotVerdict(ch, best[off..], caps[k], gen.eos_token_ids);
+            const v = greedySlotVerdict(ch, best[off..], caps[k], gen.dsparkStops());
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         }
@@ -394,6 +394,7 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
     g0.penalty_counts = .{};
     g0.xfm = &xfm;
     g0.eos_token_ids = &eos;
+    g0.dspark_stops = null;
     g0.dspark_stochastic = true;
     g0.dspark_typical = null;
     g0.dspark_typical_rounds = 0;
@@ -404,6 +405,7 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
     g1.penalty_counts = .{};
     g1.xfm = &xfm;
     g1.eos_token_ids = &eos;
+    g1.dspark_stops = null;
     g1.dspark_stochastic = false;
     g1.dspark_typical = null;
     g1.sampling = .{ .temperature = 0 };
@@ -484,6 +486,7 @@ test "dspark_group: enter() drain on pending EOS records forwarded_stop_len=1" {
     gen.timer = io_util.Stopwatch.init(clk.io());
     gen.generated_ids = .empty;
     gen.eos_token_ids = &eos;
+    gen.dspark_stops = null;
     gen.consecutive_pad = 0;
     gen.has_pending_token = true;
     gen.pending_token = mlx.mlx_array_new_data(&tok_i32, &shape, 1, .int32);
