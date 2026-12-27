@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A JSON tool call quoted inside a sentence stays text**: an answer that showed an example such as `you would send {"name": "read_file", ...}` ran the tool.
+
+- **JSON schemas with more than 64 enum values or object properties work in full**: entries past the 64th could not be generated, and required ones were not enforced.
+
+- **Streamed emoji and rare characters arrive intact on SentencePiece models** that spell them as byte tokens, instead of as replacement characters.
+
 - **A Qwen4 or Qwen3.8-Flash-Next pack whose router scores more experts than the pack holds is refused at load**, with the tensor's name, instead of loading and answering with garbage.
 
 - **Old prompts of every loaded model make room before anything else has to**: when a second model, an image or video job or a long prompt goes short of memory, the prompts used longest ago leave the prefix caches first, only as many as needed. Before, an idle model was unloaded, or the request refused, while another model's cache held the memory.
