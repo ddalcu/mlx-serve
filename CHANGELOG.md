@@ -6,6 +6,8 @@
 
 - **Muse-Glimmer 30B and its DFlash2 assistant run on the Neural Engine with `--ane`** (text only: no images or grammar there).
 
+- **STQ packs run on Sushi 2.0.0-preview2** (Qwen4 and DeepSeek-V4.1). Hy4-Flash STQ packs no longer load: that build of Sushi's engine leaves Hy4 out.
+
 - **Gemma 4's assistant drafter works again in long conversations** (past about 1,000 tokens it had been switching itself off), and drafting rounds no longer copy the KV cache.
 
 - **A client that stops reading a media result no longer freezes chat and media for everyone else.**
