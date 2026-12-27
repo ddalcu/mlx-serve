@@ -169,12 +169,6 @@ extension ToolsToggleLiveTests {
 
     /// ⌘R on `session`: a turn the view itself starts, so its own approval gate runs.
     private func regenerate(_ session: UUID, _ appState: AppState, _ window: NSWindow) async throws {
-        // The hidden shortcut keeps the action it was last enabled with: passing
-        // through a chat with nothing to regenerate arms it for `session`.
-        let empty = ChatSession(title: "empty")
-        appState.chatSessions.append(empty)
-        appState.activeChatId = empty.id
-        try await Task.sleep(nanoseconds: 300_000_000)
         appState.activeChatId = session
         try await Task.sleep(nanoseconds: 700_000_000)
         let before = requestCount()
@@ -303,4 +297,85 @@ extension ToolsToggleLiveTests {
         XCTAssertNil(sheet(on: window), "A was granted all tools")
         XCTAssertTrue(exists(dir + "/c.txt"))
     }
+
+    // MARK: - Keys act on what is on screen
+
+    /// Shows `first`, then `second`: the views are reused, so `second` is what
+    /// a key must act on.
+    private func show(_ first: ChatWorkspace, then second: ChatWorkspace, chats: [UUID] = [],
+                      in appState: AppState) async throws {
+        for (i, workspace) in [first, second].enumerated() {
+            if i < chats.count { appState.activeChatId = chats[i] }
+            appState.chatWorkspace = workspace
+            try await Task.sleep(nanoseconds: 700_000_000)
+        }
+    }
+
+    func testRegenerateActsOnTheChatOnScreen() async throws {
+        let (dir, _) = try workspace()
+        let appState = try windowApp(script: [["content": "again", "delay": 3]])
+        let ids = ["A", "B"].map { agentChat(appState, dir: dir, title: $0) }
+        let window = chatWindow(appState)
+        defer { window.close(); appState.chatEngine.stop() }
+
+        try await show(.conversation, then: .conversation, chats: ids, in: appState)
+        key("r", 15, .command, in: window)
+        try await waitUntil(10, "the turn") { !appState.chatEngine.activeTurnSessionIds.isEmpty }
+        XCTAssertEqual(appState.chatEngine.activeTurnSessionIds, [ids[1]])
+    }
+
+    func testPastingAFolderAttachesItToTheChatOnScreen() async throws {
+        let (dir, _) = try workspace()
+        let folder = URL(fileURLWithPath: try outsideFolder())
+        let appState = try windowApp(script: [])
+        let ids = ["A", "B"].map { agentChat(appState, dir: dir, title: $0) }
+        let window = chatWindow(appState)
+        defer { window.close() }
+
+        try await show(.conversation, then: .conversation, chats: ids, in: appState)
+        holdingOnClipboard(folder) {
+            // The paste monitor sees events the application dispatches, not the window.
+            NSApp.sendEvent(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: .command,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9)!)
+        }
+        XCTAssertEqual(appState.chatSessions.filter { $0.attachedFolderPath != nil }.map(\.title), ["B"])
+    }
+
+    /// Runs `body` with `url` as the clipboard. Stands in for it: the real one is
+    /// the user's, and a headless session has none.
+    private func holdingOnClipboard(_ url: URL, _ body: () -> Void) {
+        let general = class_getClassMethod(NSPasteboard.self, NSSelectorFromString("generalPasteboard"))!
+        let clipboard = Clipboard(url)
+        let stub: @convention(block) (AnyObject) -> AnyObject = { _ in clipboard }
+        let real = method_setImplementation(general, imp_implementationWithBlock(stub))
+        defer { method_setImplementation(general, real) }
+        body()
+    }
+
+    func testReturnRetriesTheTerminalOnScreen() async throws {
+        let (dir, _) = try workspace()
+        let appState = try windowApp(script: [])
+        let cli = try XCTUnwrap(CLILauncher.cli(id: "claude"))
+        appState.server.status = .stopped   // both rows fail and offer Start Server
+        let ids = [0, 1].map { _ in appState.terminals.startHost(cli: cli, workspace: dir) }
+        let window = chatWindow(appState)
+        defer { window.close(); ids.forEach { appState.closeTerminal($0) } }
+
+        try await show(.terminal(ids[0]), then: .terminal(ids[1]), in: appState)
+        appState.server.status = .running
+        key("\r", 36, [], in: window)
+        // Read before the retry task runs; closing the rows keeps it from launching.
+        let retried = ids.filter { appState.terminals.sessions.session($0)?.phase == .preparing }
+        ids.forEach { appState.closeTerminal($0) }
+        XCTAssertEqual(retried, [ids[1]])
+    }
+}
+
+private final class Clipboard: NSObject {
+    let url: URL
+    init(_ url: URL) { self.url = url }
+    @objc(readObjectsForClasses:options:)
+    func readObjects(classes: NSArray, options: NSDictionary?) -> NSArray? { [url as NSURL] }
 }

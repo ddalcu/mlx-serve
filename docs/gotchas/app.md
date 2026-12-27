@@ -489,3 +489,10 @@ right. Cause: each row carried `.id(entry.index)` for `scrollTo` beside `ForEach
 views it had built for indexes 0-3 of the unfiltered list and drew them for the filtered rows at those indexes. Fix:
 the row's tag is its only identity and `scrollTo` takes the tag. Guard: a `!.id(entry.index)` pin in
 `scripts/lint_pins.txt`.
+
+## ⌘R, ⌘V and Return acted on a chat that was not on screen (2026-12-27)
+Defect: after switching chats, ⌘R regenerated the previous one and a pasted folder was attached to the first chat the
+window had shown; Return on a failed terminal row retried another row. Cause: the views are reused, a
+`.keyboardShortcut` button keeps the action it was last enabled with, and an `NSEvent` monitor added in `onAppear`
+keeps that `self`, so both held an old `sessionId`. Fix: `.id` the button by its input and register the monitor again
+on each switch. Guards: `AgentApprovalLiveTests` (opt-in, needs a real window).
