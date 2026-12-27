@@ -10,6 +10,8 @@
 
 - **A guided LTX video loads its text encoder once instead of twice.**
 
+- **A reply that mentions `<tool_call>` is no longer cut off there** when the request declares tools.
+
 - **Unattended agent runs stay in their folder**: scheduled tasks below YOLO, Quick Launcher and Telegram turns could change directory out of it and read or write anywhere.
 
 - **The agent's browser no longer opens local files outside the working folder** in unattended runs, or whenever the Agent Sandbox is on.
