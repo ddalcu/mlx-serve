@@ -1613,3 +1613,55 @@ test "qwen4_exp served: load refuses stream_experts on a tensor split" {
         try testing.expect(std.mem.indexOf(u8, why.why.slice(), "stream_experts") != null);
     }
 }
+
+test "qwen4_exp served: grouped prefill can yield a decode without changing either continuation" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const p = try Pair.open(.q4, 1683);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    var slots: [6]Slot = undefined;
+    for (&slots) |*slot| try slot.init(trunk.config.num_hidden_layers);
+    defer for (&slots) |*slot| slot.deinit(&p.served);
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const prompt = try tokens(&g, &.{ 5, 11, 17, 23, 3, 9, 15, 21, 27, 33, 7, 13, 19, 8, 1, 12, 16 });
+    const other = try tokens(&g, &.{ 12, 3, 24, 9, 5, 11, 17, 23, 3, 9, 15, 21, 27, 33, 7 });
+    const token = try tokens(&g, &.{31});
+    const Guest = struct {
+        trunk: *@import("trunk.zig").Trunk,
+        ctx: *ForwardCtx,
+        token: Array,
+        calls: usize = 0,
+        result: ?Array = null,
+
+        fn tick(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.calls > 1) return;
+            self.result = self.trunk.forwardQwen4With(self.ctx, self.token) catch return;
+            _ = mlx.mlx_array_eval(self.result.?);
+        }
+    };
+    var guest = Guest{ .trunk = trunk, .ctx = &slots[5].ctx, .token = token };
+    defer if (guest.result) |r| {
+        _ = mlx.mlx_array_free(r);
+    };
+    for (slots[4..]) |*slot| _ = try g.adopt(try trunk.forwardQwen4With(&slot.ctx, other));
+    const expected = try g.adopt(try trunk.forwardQwen4With(&slots[4].ctx, token));
+    var base: [2]Array = undefined;
+    try trunk.forwardQwen4PrefillRows(&.{ prompt, other }, &.{ &slots[0].ctx, &slots[1].ctx }, &base);
+    defer freeCaps(&base);
+    slots[2].ctx.group_interleave = .{ .ctx = &guest, .call = Guest.tick };
+    var yielded: [2]Array = undefined;
+    try trunk.forwardQwen4PrefillRows(&.{ prompt, other }, &.{ &slots[2].ctx, &slots[3].ctx }, &yielded);
+    defer freeCaps(&yielded);
+    try testing.expectEqual(@as(usize, 1), guest.calls);
+    try testing.expectEqual(@as(f32, 0), try maxDiff(expected, guest.result orelse return error.MissingDecode, mlx.gpuStream()));
+    for (base, yielded) |a, b| try testing.expectEqual(@as(f32, 0), try maxDiff(a, b, mlx.gpuStream()));
+    for ([_]usize{ 0, 1, 4 }, [_]usize{ 2, 3, 5 }) |i, j| {
+        const ref = try g.adopt(try trunk.forwardQwen4With(&slots[i].ctx, token));
+        const live = try g.adopt(try trunk.forwardQwen4With(&slots[j].ctx, token));
+        try testing.expectEqual(@as(f32, 0), try maxDiff(ref, live, mlx.gpuStream()));
+    }
+}

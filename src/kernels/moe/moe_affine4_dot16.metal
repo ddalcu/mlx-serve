@@ -1,8 +1,26 @@
+// Codes j and j+4 occupy the same nibble in adjacent halfwords. Both fit exactly in half.
+inline half2 mlxserve_a4_codes(uint w, int j) {
+  return half2(as_type<ushort2>((w >> (4 * j)) & 0x000f000fu));
+}
+
+template <bool PAIRED>
 inline float mlxserve_a4_dot16(uint2 w, thread const float* x) {
   float a = 0.0f, b = 0.0f;
-  for (int j = 0; j < 8; ++j) {
-    a += x[j] * float((w.x >> (4 * j)) & 0xFu);
-    b += x[8 + j] * float((w.y >> (4 * j)) & 0xFu);
+  if constexpr (PAIRED) {
+    half2 lo[4], hi[4];
+    for (int j = 0; j < 4; ++j) {
+      lo[j] = mlxserve_a4_codes(w.x, j);
+      hi[j] = mlxserve_a4_codes(w.y, j);
+    }
+    for (int j = 0; j < 8; ++j) {
+      a += x[j] * float(lo[j % 4][j / 4]);
+      b += x[8 + j] * float(hi[j % 4][j / 4]);
+    }
+  } else {
+    for (int j = 0; j < 8; ++j) {
+      a += x[j] * float((w.x >> (4 * j)) & 0xFu);
+      b += x[8 + j] * float((w.y >> (4 * j)) & 0xFu);
+    }
   }
   return a + b;
 }
@@ -32,10 +50,10 @@ inline float mlxserve_aff_dot8x2(ulong lo, ulong hi, thread const float* x) {
 }
 
 // One lane's 16 consecutive codes of an affine row, `chunk` 16-value chunks into the row at `p` (2 * BITS bytes each).
-template <int BITS>
+template <int BITS, bool PAIRED = false>
 inline float mlxserve_aff_dot16(const device uint32_t* p, size_t chunk, thread const float* x) {
   if constexpr (BITS == 4) {
-    return mlxserve_a4_dot16(((const device uint2*)p)[chunk], x);
+    return mlxserve_a4_dot16<PAIRED>(((const device uint2*)p)[chunk], x);
   } else if constexpr (BITS == 3) {
     return mlxserve_a3_dot16((const device ushort*)p + chunk * 3, x);
   } else if constexpr (BITS == 8) {
@@ -57,4 +75,14 @@ inline float mlxserve_aff_dot16(const device uint32_t* p, size_t chunk, thread c
     }
     return mlxserve_aff_dot8x2<BITS>(lo, hi, x);
   }
+}
+
+// Within the 8 x 8 routes, pair adjacent occurrences of an expert.
+// Return 64 for a singleton, 65 for a route handled by its earlier mate.
+inline uint mlxserve_a4_mate(uint combo, uint lane, uint expert, uint lo, uint hi) {
+  const uint a = lane, b = lane + 32;
+  const bool ma = lo == expert, mb = hi == expert;
+  const uint rank = simd_sum(uint(ma && a < combo) + uint(mb && b < combo));
+  if (rank & 1u) return 65;
+  return simd_min(min(ma && a > combo ? a : 64u, mb && b > combo ? b : 64u));
 }

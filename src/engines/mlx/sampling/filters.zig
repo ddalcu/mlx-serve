@@ -246,6 +246,26 @@ pub fn filterTopKTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, to
     return applyTopP(res, logits, top_p, top_k, s);
 }
 
+/// An unseeded draw needs only the retained logits. A full row leaves `ids` empty.
+pub fn filterDrawRows(res: *mlx.mlx_array, ids: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, top_k: u32, s: mlx.mlx_stream) !void {
+    const shape = mlx.getShape(logits);
+    if (top_k == 0 or top_k >= shape[shape.len - 1]) return filterTopKTopP(res, logits, top_p, top_k, s);
+    var vals = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(vals);
+    var columns = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(columns);
+    try topRanksDescending(&vals, &columns, logits, top_k, s);
+    if (top_p < 1) {
+        var keep = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(keep);
+        try nucleusMask(&keep, vals, top_p, s);
+        const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+        defer _ = mlx.mlx_array_free(neg_inf);
+        try mlx.check(mlx.mlx_where(res, keep, vals, neg_inf, s));
+    } else try mlx.check(mlx.mlx_array_set(res, vals));
+    try mlx.check(mlx.mlx_array_set(ids, columns));
+}
+
 pub fn applyMinP(res: *mlx.mlx_array, logits: mlx.mlx_array, min_p: f32, s: mlx.mlx_stream) !void {
     var max_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(max_logits);
@@ -288,6 +308,21 @@ fn applyTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bou
         try mlx.check(mlx.mlx_take_along_axis(&vals, logits, ids, -1, s));
     }
 
+    var in_nucleus = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(in_nucleus);
+    try nucleusMask(&in_nucleus, vals, top_p, s);
+    var zeros = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(zeros);
+    try mlx.check(mlx.mlx_zeros(&zeros, shape.ptr, shape.len, .bool_, s));
+    var mask = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(mask);
+    try mlx.check(mlx.mlx_put_along_axis(&mask, zeros, ids, in_nucleus, -1, s));
+    const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
+    defer _ = mlx.mlx_array_free(neg_inf);
+    try mlx.check(mlx.mlx_where(res, mask, logits, neg_inf, s));
+}
+
+fn nucleusMask(res: *mlx.mlx_array, vals: mlx.mlx_array, top_p: f32, s: mlx.mlx_stream) !void {
     // f32 throughout: mlx instantiates cumsum at the INPUT dtype and a bf16
     // accumulator loses nucleus tail mass. The ranked values ARE the row's
     // finite entries (top-k left exactly k), so their softmax is the row's.
@@ -307,19 +342,7 @@ fn applyTopP(res: *mlx.mlx_array, logits: mlx.mlx_array, top_p: f32, nucleus_bou
     try mlx.check(mlx.mlx_cumsum_axis(&above, probs, -1, false, false, mlx.mlx_optional_dtype.none(), s));
     const threshold = mlx.mlx_array_new_float(@max(top_p, std.math.floatMin(f32)));
     defer _ = mlx.mlx_array_free(threshold);
-    var in_nucleus = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(in_nucleus);
-    try mlx.check(mlx.mlx_less(&in_nucleus, above, threshold, s));
-
-    var zeros = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(zeros);
-    try mlx.check(mlx.mlx_zeros(&zeros, shape.ptr, shape.len, .bool_, s));
-    var mask = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(mask);
-    try mlx.check(mlx.mlx_put_along_axis(&mask, zeros, ids, in_nucleus, -1, s));
-    const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
-    defer _ = mlx.mlx_array_free(neg_inf);
-    try mlx.check(mlx.mlx_where(res, mask, logits, neg_inf, s));
+    try mlx.check(mlx.mlx_less(res, above, threshold, s));
 }
 
 /// Penalties over the tokens generated so far: `repeat_penalty` divides a positive logit and
@@ -1091,6 +1114,45 @@ test "shortlist top-p equals the whole row's ranking, ties and 248320-wide rows"
                 try samplerTestExpectSameBits(a, b, rows, s);
             }
         }
+    }
+}
+
+test "shortlist draws keep only k columns and reconstruct every filtered eight-row logit" {
+    const s = mlx.gpuStream();
+    const v = 248320;
+    const shape = [_]c_int{ 8, v };
+    const data = try testing.allocator.alloc(f32, 8 * v);
+    defer testing.allocator.free(data);
+    for (0..8) |r| samplerTestRow(data[r * v ..][0..v], 97 + r, 6);
+    @memset(data[0..v], 0.5);
+    @memset(data[v .. 2 * v - 1], -std.math.inf(f32));
+    const logits = mlx.mlx_array_new_data(data.ptr, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const floor = mlx.mlx_array_new_float(-std.math.inf(f32));
+    defer _ = mlx.mlx_array_free(floor);
+    var empty = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(empty);
+    try mlx.check(mlx.mlx_broadcast_to(&empty, floor, &shape, shape.len, s));
+    for ([_]f32{ 0.95, 0, 1, 0.2, 0.9, 1 }, [_]u32{ 20, 20, 20, 1, 0, v }) |p, k| {
+        var dense = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dense);
+        try filterTopKTopP(&dense, logits, p, k, s);
+        var draw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(draw);
+        var ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids);
+        try filterDrawRows(&draw, &ids, logits, p, k, s);
+        if (k == 0 or k >= v) {
+            try testing.expect(ids.ctx == null);
+            try samplerTestExpectSameBits(dense, draw, data.len, s);
+            continue;
+        }
+        try testing.expectEqualSlices(c_int, &.{ 8, @intCast(k) }, mlx.getShape(draw));
+        try testing.expectEqualSlices(c_int, mlx.getShape(draw), mlx.getShape(ids));
+        var restored = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(restored);
+        try mlx.check(mlx.mlx_put_along_axis(&restored, empty, ids, draw, -1, s));
+        try samplerTestExpectSameBits(dense, restored, data.len, s);
     }
 }
 

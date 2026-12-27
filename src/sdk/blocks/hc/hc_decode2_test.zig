@@ -178,3 +178,11 @@ test "hc decode2: a multi-row read matches each row read alone (4/5/6-bit, per-r
     try parityRows(512, 64, 4, 64, 0x2D0DE4, 3);
     for ([_]u32{ 5, 6 }) |bits| try parityRows(2560, 320, bits, 64, 0x2D0DE5 + bits, 5);
 }
+
+test "hc decode2: eight Qwen4 rows share down weights and match individual reads" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpu = @import("../../../mlx/device.zig").device();
+    const before = hc_decode2.served_split;
+    try parityRows(2048, 256, 8, 64, 0x2D0DE8, 8);
+    try testing.expectEqual(before + @as(u64, if (gpu.gen == 16 and !gpu.phone) 2 else 0), hc_decode2.served_split);
+}

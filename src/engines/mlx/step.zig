@@ -223,6 +223,13 @@ fn prefillBatchTokens(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefil
         if (run.n_group >= prefill_rows.GROUP_MIN_ROWS) {
             prefill_rows.active = &group;
             defer prefill_rows.active = null;
+            const gpu = @import("../../mlx/device.zig").device();
+            if (gpu.gen == 16 and !gpu.phone and prefillDecodeShare() > 0 and @import("batching/verdict.zig").liveDecodingCount(sch) != 0 and
+                prefill_rows.canInterleave(buf[0]))
+            {
+                run.group_clock = io_util.Stopwatch.init(sch.io);
+                group.interleave = .{ .ctx = &run, .call = BatchRun.onGroupEval };
+            }
             run.go();
         } else run.n_group = 0;
         run.group = null;
@@ -263,11 +270,77 @@ const BatchRun = struct {
     tick_ns: ?u64 = null,
     joined_ns: u64 = 0,
 
+    group_clock: io_util.Stopwatch = undefined,
+    group_last_ns: u64 = 0,
+
+    fn onGroupEval(p: *anyopaque) void {
+        const run: *BatchRun = @ptrCast(@alignCast(p));
+        run.groupBoundary(prefillDecodeShare(), run.group_clock.read());
+    }
+
+    // A joint forward has no chunk boundary. Yield one tick at an existing sync, never admit
+    // a newcomer here, and leave short prefills and the group's own rows together.
+    fn groupBoundary(run: *BatchRun, share: f32, elapsed_ns: u64) void {
+        // An eval just below this floor can defer a tick for almost twice the interval.
+        if (share <= 0 or elapsed_ns -| run.group_last_ns < 250 * std.time.ns_per_ms) return;
+        const group = run.group orelse return;
+        const budget = @import("prefill_interleave.zig").decodeShareBudgetNs(elapsed_ns -| group.decode_ns, share);
+        if (group.decode_ns >= budget) return;
+        const ns = run.tick(run.sch);
+        group.decode_ns +|= ns;
+        run.group_last_ns = if (ns == 0) std.math.maxInt(u64) else elapsed_ns +| ns;
+    }
+
     fn resume_(p: *anyopaque) void {
-        @as(*BatchRun, @ptrCast(@alignCast(p))).go();
+        @as(*BatchRun, @ptrCast(@alignCast(p))).advance();
+    }
+
+    // Peers queued while the first prompt was prefilling still belong to the original burst.
+    fn joinedAfterFirstToken(run: *BatchRun) bool {
+        const sch = run.sch;
+        var arrival = run.buf[0].request_start_ts.nanoseconds;
+        for (run.buf[1..run.n_group]) |s| arrival = @min(arrival, s.request_start_ts.nanoseconds);
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        for (sch.decoding.items) |s| {
+            if (s.model != run.buf[0].model or s.cancelled.load(.acquire) or s.finished or s.error_code != null) continue;
+            if (s.first_token_ns != 0 and s.request_start_ts.nanoseconds + s.first_token_ns < arrival) return true;
+        }
+        return false;
     }
 
     fn go(run: *BatchRun) void {
+        const g = run.group orelse return run.advance();
+        const hook = g.interleave orelse return run.advance();
+        if (!run.joinedAfterFirstToken()) return run.advance();
+        while (run.recruit()) {}
+        if (run.n_group <= prefill_rows.GROUP_MIN_ROWS or run.group_tokens <= prefill_rows.GROUP_MAX_TAIL) return run.advance();
+
+        // Publish one decode-share chunk first. Batch later rows only when a whole group
+        // fits in one prefill chunk, otherwise release the shortest row on its own.
+        while (run.next < run.n_group) {
+            const start = run.next;
+            const budget = if (start == 0) @import("prefill_interleave.zig").BOUNDARY_MAX_TAIL else prefill_rows.GROUP_MAX_TAIL;
+            var tokens: usize = 0;
+            run.end = start;
+            while (run.end < run.n_group) : (run.end += 1) {
+                tokens += slotJoinTail(run.buf[run.end]);
+                if (run.end > start and tokens > budget) break;
+            }
+            if (start != 0 and run.end - start < prefill_rows.GROUP_MIN_ROWS) run.end = start + 1;
+            g.members = run.buf[start..run.end];
+            if (start == 0) log.info("[batched-prefill] late arrivals (rows={d} tokens={d} first_wave={d})\n", .{ run.n_group, run.group_tokens, run.end });
+            run.group_clock = io_util.Stopwatch.init(run.sch.io);
+            run.group_last_ns = 0;
+            run.advance();
+            if (run.next >= run.n_group) break;
+            g.deinit();
+            g.* = .{ .members = &.{}, .rest = resume_, .rest_ctx = run, .interleave = hook };
+            _ = run.tick(run.sch);
+        }
+    }
+
+    fn advance(run: *BatchRun) void {
         while (true) {
             while (run.next < run.end) {
                 const pi = run.next;
@@ -282,7 +355,8 @@ const BatchRun = struct {
     /// members got ready), as the group's last member, listed in `sch.prefilling` like the rest.
     fn recruit(run: *BatchRun) bool {
         const g = run.group orelse return false;
-        if (g.done or run.n_group == MAX_BATCH_ROWS or run.len == run.buf.len) return false;
+        // A split wave has a fixed membership. Its original lead may already be released.
+        if (g.done or g.members.len != run.n_group or run.n_group == MAX_BATCH_ROWS or run.len == run.buf.len) return false;
         const sch = run.sch;
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
@@ -1219,4 +1293,108 @@ test "prefillBatch: driving more rows than memory fits requeues excess slots ins
     _ = prefillBatch(&sch, &wave2, wave2.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0);
     try testing.expectEqual(@as(usize, 24), Stub.decoded);
     try testing.expectEqual(@as(usize, 8), sch.pending.items.len);
+}
+
+test "joint prefill budgets one decode per elapsed interval and stops with the decoder" {
+    const Stub = struct {
+        var calls: usize = 0;
+        fn tick(_: *Scheduler) u64 {
+            calls += 1;
+            return if (calls <= 2) 50 * std.time.ns_per_ms else 0;
+        }
+    };
+    var sch: Scheduler = undefined;
+    var run = BatchRun{ .sch = &sch, .buf = &.{}, .len = 0, .prefill = undefined, .joins = joinsNone, .drain_after_ns = 0, .n_group = 7, .end = 7, .tick = Stub.tick };
+    var group = prefill_rows.Group{ .members = &.{}, .rest = BatchRun.resume_, .rest_ctx = &run };
+    run.group = &group;
+    const ms = std.time.ns_per_ms;
+    Stub.calls = 0;
+    run.groupBoundary(0, 1000 * ms);
+    run.groupBoundary(0.25, 150 * ms);
+    try testing.expectEqual(@as(usize, 0), Stub.calls);
+    // Two consecutive slow evaluations must not block a decoder for both intervals.
+    run.groupBoundary(0.25, 290 * ms);
+    try testing.expectEqual(@as(usize, 1), Stub.calls);
+    run.groupBoundary(0.25, 540 * ms);
+    run.groupBoundary(0.05, 620 * ms);
+    try testing.expectEqual(@as(usize, 1), Stub.calls);
+    run.groupBoundary(0.25, 630 * ms);
+    try testing.expectEqual(@as(usize, 2), Stub.calls);
+    run.groupBoundary(0.25, 1400 * ms);
+    run.groupBoundary(0.25, 1900 * ms);
+    try testing.expectEqual(@as(usize, 3), Stub.calls);
+    try testing.expectEqual(@as(u64, 100 * ms), group.decode_ns);
+}
+
+test "joint prefill releases a late arrival before the rest of a large burst" {
+    const Stub = struct {
+        var ticks: [7]usize = undefined;
+        var n: usize = 0;
+        var held: ?*Slot = null;
+        fn tick(sch: *Scheduler) u64 {
+            ticks[n] = sch.prefilling_from;
+            n += 1;
+            return std.time.ns_per_ms;
+        }
+        fn prefill(_: *Scheduler, s: *Slot) AdmitOutcome {
+            if (s == held) return .held;
+            if (prefill_rows.forSlot(s)) |g| g.rest(g.rest_ctx);
+            return .decoding;
+        }
+    };
+    var model: @import("../../host/registry/registry.zig").LoadedModel = undefined;
+    model.transformer = null;
+    var lead: Slot = undefined;
+    lead.model = &model;
+    lead.cancelled = .init(false);
+    lead.finished = false;
+    lead.error_code = null;
+    lead.request_start_ts = .zero;
+    lead.first_token_ns = 100;
+    var prompt: [900]u32 = @splat(7);
+    var slots: [7]Slot = undefined;
+    var batch: [slots.len]*Slot = undefined;
+    const Case = enum { late, medium, peer, small, disabled, cancelled, held };
+    for (std.enums.values(Case)) |case| {
+        const width: usize = switch (case) {
+            .small => 200,
+            .medium => 580,
+            else => prompt.len,
+        };
+        for (&slots, &batch) |*s, *b| {
+            s.model = &model;
+            s.request_start_ts = .fromNanoseconds(101);
+            s.full_prompt = prompt[0..width];
+            s.skip_prefix_cache = true;
+            s.in_pass = .init(1);
+            s.held_sw = null;
+            b.* = s;
+        }
+        if (case == .peer) slots[3].request_start_ts = .fromNanoseconds(99);
+        lead.cancelled.store(case == .cancelled, .release);
+        Stub.held = if (case == .held) batch[1] else null;
+        var sch: Scheduler = undefined;
+        recruitTestScheduler(&sch, &batch);
+        defer sch.pending.deinit(testing.allocator);
+        defer sch.decoding.deinit(testing.allocator);
+        try sch.decoding.append(testing.allocator, &lead);
+        var run: BatchRun = .{ .sch = &sch, .buf = &batch, .len = batch.len, .prefill = Stub.prefill, .joins = joinsNone, .drain_after_ns = 0, .n_group = batch.len, .group_tokens = width * batch.len, .end = batch.len, .tick = Stub.tick };
+        var group = prefill_rows.Group{ .members = &batch, .rest = BatchRun.resume_, .rest_ctx = &run };
+        if (case != .disabled) group.interleave = .{ .ctx = &run, .call = BatchRun.onGroupEval };
+        run.group = &group;
+        prefill_rows.active = &group;
+        defer prefill_rows.active = null;
+        Stub.n = 0;
+        run.go();
+        const want: []const usize = switch (case) {
+            .late => &.{ 1, 2, 3, 4, 5, 6 },
+            .medium => &.{ 1, 4 },
+            .held => &.{1},
+            else => &.{},
+        };
+        try testing.expectEqualSlices(usize, want, Stub.ticks[0..Stub.n]);
+        try expectSlots(if (case == .held) batch[1..] else &.{}, sch.pending.items);
+        try testing.expectEqual(batch.len, sch.prefilling_from);
+        for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
+    }
 }

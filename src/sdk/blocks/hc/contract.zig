@@ -811,6 +811,124 @@ const Nd = struct {
     }
 };
 
+/// Four token rows share each 8-bit weight, with an inject tail copied per stream.
+const SplitDown = struct {
+    const h = 2048;
+    const k = HC * h;
+    const rank = 256;
+    const rows = 8;
+    const shape = Shape{ .rows = rows, .n = rank, .k = k };
+    const kernel = metal.Launch{
+        .name = "mlxserve_hc_read_down",
+        .inputs = &.{ "xn", "inj_in", "dw_q", "dw_s", "dw_b" },
+        .outputs = &.{"parts_out"},
+        .source = hd2.DOWN_SOURCE,
+        .header = hd2.PACK8_HEADER,
+        .tg_bytes = 0,
+        .min_gen = 16,
+    };
+
+    rig: metal.Rig,
+    launch: *const metal.Launch = &kernel,
+    arena: std.heap.ArenaAllocator,
+    x: []f64 = &.{},
+    inj: []f64 = &.{},
+    dw: host.Quant = undefined,
+    args: [5]mlx.mlx_array = undefined,
+
+    fn init(a: std.mem.Allocator) SplitDown {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *SplitDown) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(_: *const SplitDown, sh: Shape) ?metal.Geometry {
+        if (sh.rows != rows or sh.n != rank or sh.k != k) return null;
+        var g = metal.Geometry{ .grid = .{ 32 * rank * HC, 1, rows / 4 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{rows * HC * (rank + HC)}, .float32);
+        g.dtype("T", .bfloat16);
+        g.int("HC", HC);
+        g.int("H", h);
+        g.int("R", rank);
+        g.int("GS", 64);
+        return g;
+    }
+
+    pub fn prepare(self: *SplitDown, sh: Shape, fill: spec.Fill, seed: u64) !bool {
+        // The sums gate caps rows at four. Stress both independent four-row tiles.
+        var requested = sh;
+        if (fill == .stress and requested.rows == 4) requested.rows = rows;
+        if (self.geometry(requested) == null) return false;
+        self.rig.reset();
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        self.x = try host.uniform(a, rng, rows * k, -4, 4, .bfloat16);
+        self.inj = try host.uniform(a, rng, rows * HC * HC, -1, 1, .float32);
+        self.dw = try host.quantize(a, rng, rank, k, 8, 64, .bfloat16);
+        switch (fill) {
+            .random => {},
+            .nonfinite => host.plant(self.x, rows * HC, h),
+            .stress => {
+                for (self.x) |*v| v.* = if (rng.boolean()) 1 else -1;
+                try integerWeights(a, rng, &self.dw, rank, k, 8, 64, false);
+            },
+        }
+        self.args = .{
+            try self.rig.input(.bfloat16, &.{rows * k}, self.x),
+            try self.rig.input(.float32, &.{rows * HC * HC}, self.inj),
+            try self.rig.input(.uint32, &.{ rank, k / 4 }, self.dw.words),
+            try self.rig.input(.bfloat16, &.{ rank, k / 64 }, self.dw.scales),
+            try self.rig.input(.bfloat16, &.{ rank, k / 64 }, self.dw.biases),
+        };
+        return true;
+    }
+
+    pub fn run(self: *SplitDown) !void {
+        try self.rig.launch(self.launch, self.geometry(shape).?, &self.args);
+    }
+
+    pub fn count(_: *const SplitDown) usize {
+        return rows * HC * (rank + HC);
+    }
+
+    fn outputsIn(self: *const SplitDown, out: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) void {
+        var terms: [h]f64 = undefined;
+        for (0..rows * HC) |stream| {
+            const base = (stream % HC) * h;
+            const pp = stream * (rank + HC);
+            for (0..rank) |n| {
+                var m: f64 = 0;
+                for (&terms, 0..) |*t, i| {
+                    const x = self.x[stream * h + i];
+                    const at = n * k + base + i;
+                    // The scaled dot and the bias sum carry infinities independently.
+                    const bias = self.dw.biases[at / 64];
+                    const scaled = x * (self.dw.w[at] - bias);
+                    t.* = scaled + x * bias;
+                    m += @abs(scaled) + @abs(x * bias);
+                }
+                out[pp + n] = if (acc) |ac| spec.sumIn(ac, order, &terms) else host.sum(&terms);
+                if (mag) |mm| mm[pp + n] = host.allowance(spec.gamma(16 + 2 + h / 512 + 5, U) * m);
+            }
+            @memcpy(out[pp + rank ..][0..HC], self.inj[stream * HC ..][0..HC]);
+            if (mag) |mm| @memset(mm[pp + rank ..][0..HC], 0);
+        }
+    }
+
+    pub fn reference(self: *const SplitDown, want: []f64, mag: []f64) !void {
+        self.outputsIn(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *const SplitDown, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        self.outputsIn(out, null, acc, order);
+    }
+};
+
 /// Integer weights for gate 4: scale 1, bias minus half the code range, so a value is code - mid; with `mirror`, the
 /// first half of each row is positive (its partial sums grow past fp16's integers), the second negates it, and the
 /// first value is 1.
@@ -882,6 +1000,7 @@ const Up = struct {
         if (self.vec) {
             g.int("ROWS", rows);
             g.int("SGS", hd2.UPV_SGS);
+            g.int("ACT_BYTES", 4);
         } else g.int("COLS", 16);
         return g;
     }
@@ -1070,6 +1189,10 @@ const up4 = u2Launch(1024);
 const up16 = u2Launch(1024);
 const upv8 = u2vLaunch(576);
 
+fn registerSplitDown(set: *kc.Set) !void {
+    try set.add(SplitDown, .init(set.a), decodeSpec("hc_read_down 8-bit shared rows", .f32, &.{SplitDown.shape}, .{}), null);
+}
+
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
     try set.add(PrefillNorm, .init(a, false, .streams), prefillNormSpec("hc_prefill_norm bf16", false), null);
@@ -1099,6 +1222,7 @@ pub fn register(set: *kc.Set) !void {
         try set.add(PrefillUpMix, .init(a, bits), up_mix, null);
     }
     const exact: spec.Sums = .{};
+    try registerSplitDown(set);
     try set.add(Nd, .init(a, &nd8, .{ .bits = 8 }, .streams), decodeSpec("hc_read_nd 8-bit (normed + written streams)", .bf16, decode_rows, norm_sums), null);
     try set.add(Nd, .init(a, &nd8, .{ .bits = 8 }, .partials), decodeSpec("hc_read_nd 8-bit (down + inject partials)", .f32, decode_rows, exact), null);
     try set.add(Nd, .init(a, &nd8, .{ .bits = 8, .wr = false }, .streams), decodeSpec("hc_read_nd 8-bit (no pending write)", .bf16, decode_one, norm_sums), null);
@@ -1239,4 +1363,29 @@ test "kernel contract hc: hc_decode2_nd multi-row outputs match row-by-row singl
             }
         }
     }
+}
+
+test "kernel contract hc: shared down handles integer stress on its full tile" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerSplitDown(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &tally);
+    try std.testing.expectEqual(@as(usize, 1), tally.passed);
+    try std.testing.expectEqual(@as(usize, 0), tally.problems());
+}
+
+test "kernel contract hc: shared down launch matches the shipped wrapper" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var down = SplitDown.init(std.testing.allocator);
+    defer down.deinit();
+    try std.testing.expect(try down.prepare(SplitDown.shape, .random, 27));
+    try down.run();
+    const cfg = try hd2.downConfig();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const out = try hd2.applyDown(down.rig.stream(), cfg, &down.args);
+    defer _ = mlx.mlx_array_free(out);
+    try std.testing.expectEqualSlices(u8, down.rig.outputBytes(), try metal.bytes(out));
 }

@@ -92,6 +92,17 @@ const down_launches = [2]metal.Launch{
     .{ .name = dr.GQMV_DOWNRED_NAMES[1], .inputs = &dr_nv_in, .outputs = &.{"y"}, .source = dr.GQMV_DOWNRED_SOURCES[1], .header = gq.header(.fp4), .tg_bytes = down_tg, .m1 = 512, .m2 = 512 },
 };
 
+const paired_down = metal.Launch{ .name = "mlxserve_moe_a4_paired_down", .inputs = dr_aff_in[0..5], .outputs = &.{"y"}, .source = moe_affine4.PAIRED_DOWN, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 512, .m2 = 512 };
+const paired_sum = metal.Launch{ .name = "mlxserve_moe_a4_paired_sum", .inputs = &.{ "act", "scores", "sdown", "glog" }, .outputs = &.{"y"}, .source = moe_affine4.PAIRED_SUM, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
+
+fn pairedDownGeometry() metal.Geometry {
+    var g: metal.Geometry = .{ .grid = .{ 32, 128, 64 }, .tg = .{ 32, 2, 1 } };
+    g.out(&.{ 8, 8, 2048 }, .bfloat16);
+    g.dtype("T", .bfloat16);
+    g.int("ROWS", 4);
+    return g;
+}
+
 /// An expert bank [E, N, K] as its checkpoint stores it: affine (MLX's quantize), NVFP4 (e2m1 nibbles, one e4m3 scale
 /// a 16-group, no biases) or MXFP4 (one e8m0 scale a 32-group).
 const Bank = struct {
@@ -237,6 +248,7 @@ const Gather = struct {
     gscale: bool = false,
     uscale: bool = false,
     shared: bool = false,
+    paired: bool = false,
     lpr: usize = 8,
     /// Experts in the bank.
     ne: usize = E,
@@ -297,7 +309,7 @@ const Gather = struct {
     }
 
     fn rowsKind(self: *const Gather) bool {
-        return self.kind == .gateup_rows or self.kind == .down_rows;
+        return self.paired or self.kind == .gateup_rows or self.kind == .down_rows;
     }
 
     fn slots(self: *const Gather) usize {
@@ -328,6 +340,16 @@ const Gather = struct {
     }
 
     pub fn geometry(self: *const Gather, shape: Shape) ?metal.Geometry {
+        if (self.paired) {
+            if (shape.rows != 8 or shape.n != 2048 or shape.k != 512) return null;
+            if (self.kind == .qmv) return pairedDownGeometry();
+            var sum: metal.Geometry = .{ .grid = .{ 32, 64, 8 }, .tg = .{ 32, 2, 1 } };
+            sum.out(&.{ 8, 2048 }, self.dt);
+            sum.dtype("T", self.dt);
+            sum.int("ROWS", 1);
+            sum.int("SHARED", @intFromBool(self.shared));
+            return sum;
+        }
         const n: c_int = @intCast(shape.n);
         const k = shape.k;
         if (shape.rows == 0 or shape.n == 0 or k == 0 or k % self.gs() != 0) return null;
@@ -379,7 +401,10 @@ const Gather = struct {
         return g;
     }
 
-    pub fn prepare(self: *Gather, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+    pub fn prepare(self: *Gather, requested: Shape, fill: spec.Fill, seed: u64) !bool {
+        // The sums gate trims rows to four. Pairing needs all 64 routes even for stress inputs.
+        var shape = requested;
+        if (self.paired and fill == .stress) shape.rows = 8;
         if (self.geometry(shape) == null) return false;
         const a = self.rig.a;
         self.shape = shape;
@@ -519,6 +544,11 @@ const Gather = struct {
     }
 
     pub fn run(self: *Gather) !void {
+        if (self.paired) {
+            if (self.kind == .qmv) return self.rig.launch(self.launch, pairedDownGeometry(), self.args[0..5]);
+            try self.base.launch(&paired_down, pairedDownGeometry(), self.args[0..5]);
+            return self.rig.launch(self.launch, self.geometry(self.shape).?, &.{ self.base.output(0), self.args[5], self.args[8], self.args[9] });
+        }
         try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.n_args]);
     }
 
@@ -612,13 +642,13 @@ const Gather = struct {
                 // Each slot's rounding to T, its product, and the bf16 chain over the slots: perGroup + 2 roundings.
                 var allow_v = err * (1 + ut) + spec.gamma(@floatFromInt(self.perGroup() + 2), ut) * (big + err) + 0x1p-133 * @as(f64, @floatFromInt(self.perGroup()));
                 if (self.shared) {
-                    // The kernel's own chain for the shared term: an f32 sigmoid rounded to T, then its product
-                    // rounded to T (`down_reduce.fmt.metal`). Gate 4 holds the output to exact sums plus the last
-                    // rounding only, so the reference must carry these two, or a routed sum that cancels the
-                    // shared row leaves a correct kernel outside a bound scaled by the small result.
+                    // Metal rounds exp, the denominator and the reciprocal separately for bf16.
+                    // A half input uses the float overload. Keep these roundings before cancellation.
                     const gl = self.glog[row];
-                    const sy: f64 = @as(f32, @floatCast(1.0 / (1.0 + @exp(@abs(gl)))));
-                    const sig = host.rt(self.dt, if (gl < 0) sy else @as(f32, @floatCast(1.0 - sy)));
+                    const work: mlx.mlx_dtype = if (dt == .bfloat16) dt else .float32;
+                    const ex = host.rt(work, @exp(@abs(gl)));
+                    const sy = host.rt(work, 1 / host.rt(work, 1 + ex));
+                    const sig = host.rt(dt, if (gl < 0) sy else 1 - sy);
                     const sh = host.rt(self.dt, sig * self.sdown[at]);
                     y.* += sh;
                     allow_v += spec.gamma(4, ut) * (@abs(sum) + @abs(sh) + err) + 0x1p-133;
@@ -708,6 +738,7 @@ const Gather = struct {
                 // The solo kernel through its declared launch: the shipped solo wrapper caches its config without K.
                 var solo = self.*;
                 solo.kind = .down;
+                solo.paired = false;
                 solo.shape.rows = TOPK;
                 const b = self.bankArgs(0);
                 const sc = try g.reshape(try g.sliceAxis(self.args[self.n_args - 5], 0, ri, ri + 1), &.{topk});
@@ -757,6 +788,11 @@ const Gather = struct {
             .up = if (self.uscale) self.args[self.n_args - 1] else null,
             .clamp = self.limit,
         };
+        if (self.paired and self.kind == .qmv) {
+            const act = try moe_affine4.pairedDown(s, x, .{ .w = b0[0], .s = b0[1], .b = b0[2] }, inds);
+            defer _ = mlx.mlx_array_free(act);
+            return self.rig.bytesOf(&.{act});
+        }
         const y = switch (self.kind) {
             .qmv => try gq.gatherQmvAct(s, x, b0[0], b0[1], b0[2], inds, nb, gsz, self.mode(), self.px, self.act2),
             .gateup => blk: {
@@ -2205,6 +2241,8 @@ fn registerVerify(set: *kc.Set) !void {
 
 const ksrc = @import("../../../mlx/kernels.zig").source;
 const gqn = @import("gather_qmm_nax.zig");
+const gqs = @import("gather_qmm_simd.zig");
+const simd_launch = metal.Launch{ .name = "msv_gqmm_simd", .inputs = &gqs.inputs, .outputs = &.{"y"}, .source = gqs.source, .tg_bytes = 0, .min_gen = 16 };
 const hc_prefill = @import("../hc/hc_prefill.zig");
 const nax_header = gqn.NAX_HEADER;
 const nax_mapped_header = nax_header ++ ksrc("kernels/moe/gather_qmm_nax_mapped_header.metal");
@@ -2296,7 +2334,7 @@ const NaxScan = struct {
     }
 
     pub fn geometry(self: *const NaxScan, shape: Shape) ?metal.Geometry {
-        if (shape.rows == 0 or self.ne > 2048 or (shape.n != 4 and shape.n != 64 and shape.n != 96 and shape.n != 128)) return null;
+        if (shape.rows == 0 or self.ne > 2048 or (shape.n != 4 and shape.n != 16 and shape.n != 64 and shape.n != 96 and shape.n != 128)) return null;
         var g = metal.Geometry{ .grid = .{ 1024, 1, 1 }, .tg = .{ 1024, 1, 1 } };
         g.out(&.{@intCast(4 * self.maxTiles(shape))}, .uint32);
         g.out(&.{1}, .uint32);
@@ -2386,6 +2424,12 @@ const GqmmNax = struct {
         return .{ .rig = metal.Rig.init(a), .launch = &nax_launches[@backingInt(kind)], .kind = kind, .ne = ne, .banks = .{ bank, bank } };
     }
 
+    fn initSimd(a: std.mem.Allocator, kind: NaxKind) GqmmNax {
+        var case = init(a, kind, .affine, 4, 64, 8);
+        case.launch = &simd_launch;
+        return case;
+    }
+
     pub fn deinit(self: *GqmmNax) void {
         const a = self.rig.a;
         self.rig.deinit();
@@ -2412,6 +2456,19 @@ const GqmmNax = struct {
 
     pub fn geometry(self: *const GqmmNax, shape: Shape) ?metal.Geometry {
         if (shape.rows == 0 or shape.n % 32 != 0 or shape.k % 32 != 0 or shape.k % self.banks[0].aff.gs != 0) return null;
+        if (self.launch == &simd_launch) {
+            const paired = self.kind == .paired;
+            const threads: c_int = if (paired) 64 else 32;
+            const rows: c_int = @intCast(self.routed(shape));
+            const n: c_int = @intCast(shape.n);
+            const mt = naxMaxTiles(self.routed(shape), self.ne, gqs.bm);
+            var g = metal.Geometry{ .grid = .{ threads, @intCast(shape.n / 32), @intCast(mt) }, .tg = .{ threads, 1, 1 } };
+            g.out(if (paired) &.{ rows, n } else &.{ rows, 1, n }, .bfloat16);
+            g.int("K", shape.k);
+            g.int("N", shape.n);
+            g.flag("GU", paired);
+            return g;
+        }
         const p = self.planAt(shape);
         const mt: c_int = @intCast(naxMaxTiles(self.routed(shape), self.ne, @intCast(p.bm)));
         const n: c_int = @intCast(shape.n);
@@ -2441,7 +2498,7 @@ const GqmmNax = struct {
     }
 
     pub fn prepare(self: *GqmmNax, shape: Shape, fill: spec.Fill, seed: u64) !bool {
-        if (!device_mod.naxAvailable()) return error.NaxOnly;
+        if (self.launch != &simd_launch and !device_mod.naxAvailable()) return error.NaxOnly;
         if (self.geometry(shape) == null) return false;
         const a = self.rig.a;
         self.shape = shape;
@@ -2484,11 +2541,11 @@ const GqmmNax = struct {
         const rows: c_int = @intCast(self.m);
         // The ids are input 0 of the rig (the wrapper's and the baseline's); the kernel reads them through the tiles.
         _ = try rig.input(.uint32, &.{rows}, self.ids);
-        const p = self.planAt(shape);
-        const mt = naxMaxTiles(self.m, self.ne, @intCast(p.bm));
+        const bm: usize = if (self.launch == &simd_launch) gqs.bm else @intCast(self.planAt(shape).bm);
+        const mt = naxMaxTiles(self.m, self.ne, bm);
         const tiles = try a.alloc(u32, 4 * mt);
         defer a.free(tiles);
-        const tc = hostTiles(self.ids, self.ne, @intCast(p.bm), mt, tiles);
+        const tc = hostTiles(self.ids, self.ne, bm, mt, tiles);
         const tf = try a.alloc(f64, tiles.len);
         defer a.free(tf);
         for (tf, tiles) |*o, v| o.* = @floatFromInt(v);
@@ -2522,6 +2579,14 @@ const GqmmNax = struct {
     }
 
     pub fn run(self: *GqmmNax) !void {
+        if (self.launch == &simd_launch) {
+            const x = self.args;
+            const inputs = if (self.kind == .paired)
+                x[0..9].* ++ .{ x[10], x[11] }
+            else
+                x[0..4].* ++ x[1..4].* ++ .{ x[4], x[5], x[3], x[4] };
+            return self.rig.launch(self.launch, self.geometry(self.shape).?, &inputs);
+        }
         try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.n_args]);
     }
 
@@ -2644,6 +2709,14 @@ const GqmmNax = struct {
         const s = self.rig.stream();
         const ids = self.rig.ins.items[0].view;
         const x = self.args;
+        if (self.launch == &simd_launch) {
+            const tiles = try gqn.scanTiles(ids, @intCast(self.m), @intCast(self.ne), gqs.bm, s);
+            defer tiles.deinit();
+            const pair: ?gqs.Pair = if (self.kind == .paired) .{ .up = .{ .w = x[4], .s = x[5], .b = x[6] }, .sig = x[10], .rmap = x[11] } else null;
+            const y = try gqs.project(s, x[0], .{ .w = x[1], .s = x[2], .b = x[3] }, pair, tiles, @intCast(self.m));
+            defer _ = mlx.mlx_array_free(y);
+            return self.rig.bytesOf(&.{y});
+        }
         const none = mlx.mlx_array{ .ctx = null };
         const bias = if (self.mx()) none else x[3];
         const up_bias = if (self.mx()) none else x[6];
@@ -2666,6 +2739,15 @@ const GqmmNax = struct {
 };
 
 const nax_rule = "integer ids in, integer tiles out: no non-finite value exists; at the extremes (every row on the first or the last expert) the tiles stay exact";
+
+fn registerSimd(set: *kc.Set) !void {
+    const a = set.a;
+    const gather = "MLX gather_qmm (sorted rhs indices)";
+    const chain = "take (the row map) -> " ++ gather ++ " for gate and up -> sigmoid -> multiply -> multiply";
+    try set.add(NaxScan, .init(a, 256), .{ .name = "gather_qmm_simd tile scan", .accum = .none, .depth = routeDepth, .out = .f32, .nan = .{ .stated = nax_rule }, .served = &.{ .{ .rows = 1024, .n = 16, .k = 1 }, .{ .rows = 7080, .n = 16, .k = 1 } } }, null);
+    try set.add(GqmmNax, .initSimd(a, .paired), .{ .name = "gather_qmm_simd paired bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = chain, .served = &.{ .{ .rows = 33, .n = 128, .k = 256 }, .{ .rows = 17, .n = 512, .k = 2048 } } }, null);
+    try set.add(GqmmNax, .initSimd(a, .mm), .{ .name = "gather_qmm_simd down bf16 (4-bit g64)", .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = gather, .served = &.{ .{ .rows = 129, .n = 128, .k = 256 }, .{ .rows = 67, .n = 2048, .k = 512 } } }, null);
+}
 
 fn registerNax(set: *kc.Set) !void {
     const a = set.a;
@@ -3174,12 +3256,32 @@ pub fn register(set: *kc.Set) !void {
     try registerFp4(set);
     try registerRouter(set);
     try registerVerify(set);
+    try registerSimd(set);
     try registerNax(set);
     try registerInt8(set);
     try registerStream(set);
 }
 
+fn registerPairedDown(set: *kc.Set) !void {
+    const shape = &[_]Shape{.{ .rows = 8, .n = 2048, .k = 512 }};
+    var g = Gather.init(set.a, .qmv, .affine, 4, 64);
+    g.paired = true;
+    g.px = true;
+    g.ne = 16;
+    g.launch = &paired_down;
+    try add(set, g, "paired down bf16 (8 x top-8, 4-bit g64)", shape, null, null);
+    inline for (.{ false, true }) |shared| {
+        g = Gather.init(set.a, .down_rows, .affine, 4, 64);
+        g.paired = true;
+        g.shared = shared;
+        g.ne = 16;
+        g.launch = &paired_sum;
+        try add(set, g, if (shared) "paired down sum bf16 (gated shared)" else "paired down sum bf16", shape, "down_reduce per row", null);
+    }
+}
+
 fn registerGathers(set: *kc.Set) !void {
+    try registerPairedDown(set);
     const a = set.a;
     // Gate/up projections (one x, top-k 8), the down projection (x per expert), Nemotron's fc1 with ReLU^2.
     const up_served: []const Shape = &.{ .{ .rows = 8, .n = 256, .k = 2048 }, .{ .rows = 6, .n = 512, .k = 1024 } };
@@ -3502,6 +3604,62 @@ test "kernel contract moe: each verify launch is its wrapper's bytes, the prefil
     }
 }
 
+test "kernel contract moe: SIMD prefill rejects partial banks and invalid row maps" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var rig = metal.Rig.init(a);
+    defer rig.deinit();
+    const s = rig.stream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const scales = try g.zeros(&.{ 256, 512, 32 }, .bfloat16);
+    const out_scales = try g.zeros(&.{ 256, 2048, 8 }, .bfloat16);
+    const gate = moe_affine4.Bank{ .w = try g.zeros(&.{ 256, 512, 256 }, .uint32), .s = scales, .b = scales };
+    const down = moe_affine4.Bank{ .w = try g.zeros(&.{ 256, 2048, 64 }, .uint32), .s = out_scales, .b = out_scales };
+    const gpu = device_mod.device();
+    for ([_]c_int{ 127, 128, 885, 8192, 8193 }) |n| {
+        const x = try g.zeros(&.{ n, 2048 }, .bfloat16);
+        const ids = try g.zeros(&.{n * 8}, .uint32);
+        const short = try g.zeros(&.{n * 8 - 1}, .uint32);
+        const eligible = gpu.gen == 16 and gpu.apple_suffix == 's' and !gpu.phone and !gpu.nax and n >= 128 and n <= 8192;
+        try std.testing.expectEqual(eligible, gqs.supported(s, n, x, ids, ids, gate, gate, down));
+        try std.testing.expect(!gqs.supported(s, n, x, ids, short, gate, gate, down));
+        try std.testing.expect(!gqs.supported(s, n, x, ids, ids, gate, gate, gate));
+        try std.testing.expect(!gqs.supported(s, n, x, ids, ids, gate, .{ .w = gate.w, .s = scales, .b = .{} }, down));
+    }
+}
+
+test "kernel contract moe: SIMD prefill gates 1-4" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerSimd(&set);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    try std.testing.expectEqual(@as(usize, 3), t.passed);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+test "kernel contract moe: SIMD prefill matches sorted gather and the shipped tile scan" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpu = device_mod.device();
+    if (gpu.gen != 16 or gpu.apple_suffix != 's') return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]NaxKind{ .paired, .mm }) |kind| {
+        var t = GqmmNax.initSimd(a, kind);
+        defer t.deinit();
+        const paired = kind == .paired;
+        const shape = Shape{ .rows = if (paired) 67 else 268, .k = if (paired) 2048 else 512, .n = if (paired) 512 else 2048 };
+        try std.testing.expect(try t.prepare(shape, .random, 7));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try t.replaced(), ours);
+        try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
+    }
+}
+
 test "kernel contract moe: the NAX scan chained into each NAX gather launch is the wrapper's bytes" {
     if (mlx.noGpuBackend() or !device_mod.naxAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -3642,4 +3800,16 @@ test "dsv41 int8 routed gather recovers every affine code through the production
             for (got, 0..) |v, i| try std.testing.expectEqual(@as(f64, @floatFromInt(codes[(i % n) * k + k - 1 - i / n])), v);
         }
     }
+}
+
+test "kernel contract moe: paired down and gated sum match solo launches" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerPairedDown(&set);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    try std.testing.expectEqual(@as(usize, 3), t.passed);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }

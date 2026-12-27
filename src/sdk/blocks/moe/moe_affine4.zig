@@ -231,7 +231,7 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
     const su = if (shared_fold) |sf| sf.up else ug.up;
     const sd_b = if (shared_fold) |sf| sf.down else ug.down;
     const se = @divExact(si, inter);
-    const act = try apply(gateup_kernel.?, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, sg.w, sg.s, sg.b, su.w, su.s, su.b }, &.{ topk + se, inter }, dt, .{ 32, @divExact(inter, ROWS), topk + se }, ROWS, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", se }, .{ "BITS", bits }, .{ "SBITS", sbits }, .{ "SGS", sgs } }, s);
+    const act = try apply(gateup_kernel.?, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, sg.w, sg.s, sg.b, su.w, su.s, su.b }, &.{ topk + se, inter }, dt, .{ 32, @divExact(inter, ROWS), topk + se }, ROWS, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "PAIR", 0 }, .{ "SE", se }, .{ "BITS", bits }, .{ "SBITS", sbits }, .{ "SGS", sgs } }, s);
     defer _ = mlx.mlx_array_free(act);
     const sh = shared orelse Shared{ .down = scores, .logit = scores };
     const glog = if (shared_fold) |sf| sf.logit else sh.logit;
@@ -280,7 +280,35 @@ pub fn gateupRowsForDecode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: 
     }
     const gbind = if (views) |v| v.gate else gate;
     const ubind = if (views) |v| v.up else up;
-    return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", 0 }, .{ "BITS", bits }, .{ "SBITS", bits }, .{ "SGS", gs } }, s);
+    const pair = pairRoutes(rows, topk, bits, gs, hidden, inter);
+    return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "PAIR", @intFromBool(pair) }, .{ "SE", 0 }, .{ "BITS", bits }, .{ "SBITS", bits }, .{ "SGS", gs } }, s);
+}
+
+pub fn pairRoutes(rows: c_int, topk: c_int, bits: c_int, gs: c_int, hidden: c_int, inter: c_int) bool {
+    if (rows != 8 or topk != 8 or bits != 4 or gs != 64 or hidden != 2048 or inter != 512) return false;
+    const gpu = @import("../../../mlx/device.zig").deviceGeneration();
+    return gpu.gen == 16 and !gpu.phone;
+}
+
+pub const PAIRED_DOWN = kernelSource("kernels/moe/moe_affine4_paired_down.metal");
+pub const PAIRED_SUM = kernelSource("kernels/moe/moe_affine4_paired_sum.metal");
+var paired_down_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var paired_sum_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+/// The two routes can belong to different rows, so write each slot before summing in router order.
+pub fn pairedDown(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array) !mlx.mlx_array {
+    if (paired_down_kernel == null) {
+        paired_down_kernel = try makeKernel("mlxserve_moe_a4_paired_down", &.{ "x", "w_q", "scales", "biases", "inds" }, PAIRED_DOWN);
+        log.info("[moe] paired down engaged: B=8 topk=8 inter=512 hidden=2048 bits=4 gs=64\n", .{});
+    }
+    const rows = 4;
+    return apply(paired_down_kernel.?, &.{ x, bank.w, bank.s, bank.b, inds }, &.{ 8, 8, 2048 }, mlx.mlx_array_dtype(x), .{ 32, 2048 / (4 * rows), 64 }, rows, &.{}, s);
+}
+
+pub fn pairedSum(s: mlx.mlx_stream, act: mlx.mlx_array, scores: mlx.mlx_array, shared: ?Shared) !mlx.mlx_array {
+    if (paired_sum_kernel == null) paired_sum_kernel = try makeKernel("mlxserve_moe_a4_paired_sum", &.{ "act", "scores", "sdown", "glog" }, PAIRED_SUM);
+    const sh = shared orelse Shared{ .down = act, .logit = scores };
+    return apply(paired_sum_kernel.?, &.{ act, scores, sh.down, sh.logit }, &.{ 8, 2048 }, mlx.mlx_array_dtype(act), .{ 32, 64, 8 }, 1, &.{.{ "SHARED", @intFromBool(shared != null) }}, s);
 }
 
 fn gateUpTile(rows: c_int, inter: c_int, bits: c_int, solo_dual_nax: bool) c_int {
@@ -851,4 +879,22 @@ test "moe affine-4 decode: declines mismatched bit-widths" {
     try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[6].b, null, null, null, null, inds, scores, sigtab, 64)) == null);
     // 3-bit routed with 4-bit ungated shared declines.
     try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[5].b, null, null, null, .{ .gate = qb[7].b, .up = qb[7].b, .down = qb[8].b }, inds, scores, sigtab, 64)) == null);
+}
+
+test "paired down selects only measured eight-row M4 geometry" {
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_gen_override;
+    defer device.device_gen_override = saved;
+    device.device_gen_override = .{ .gen = 16, .phone = false };
+    try testing.expect(pairRoutes(8, 8, 4, 64, 2048, 512));
+    try testing.expect(!pairRoutes(7, 8, 4, 64, 2048, 512));
+    try testing.expect(!pairRoutes(8, 6, 4, 64, 2048, 512));
+    try testing.expect(!pairRoutes(8, 8, 8, 64, 2048, 512));
+    try testing.expect(!pairRoutes(8, 8, 4, 32, 2048, 512));
+    try testing.expect(!pairRoutes(8, 8, 4, 64, 4096, 512));
+    try testing.expect(!pairRoutes(8, 8, 4, 64, 2048, 768));
+    device.device_gen_override = .{ .gen = 17, .phone = false };
+    try testing.expect(!pairRoutes(8, 8, 4, 64, 2048, 512));
+    device.device_gen_override = .{ .gen = 16, .phone = true };
+    try testing.expect(!pairRoutes(8, 8, 4, 64, 2048, 512));
 }

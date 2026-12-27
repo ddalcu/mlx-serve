@@ -68,6 +68,13 @@ fn groupKind(xfm: *Transformer) GroupKind {
     return .unsupported;
 }
 
+/// Only the resident trunk can yield a joint forward to a nested decode.
+pub fn canInterleave(slot: *Slot) bool {
+    const xfm = slot.model.transformer orelse return false;
+    const t = intree.inner(xfm) orelse return false;
+    return !pluginBatchesPrefill(xfm) and !t.hasStreamedExperts() and t.dist_peer == null and t.tp == null and t.outside == null;
+}
+
 /// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS` and
 /// bounded by `GROUP_MAX_TOKENS`), then the rest, each in its own order. Returns the group's size: a lone eligible
 /// slot opens a group later arrivals join.
@@ -160,6 +167,8 @@ pub const Group = struct {
     /// Prefills the slots after the one arriving (the scheduler's chain).
     rest: *const fn (*anyopaque) void,
     rest_ctx: *anyopaque,
+    interleave: ?@import("../generate/options.zig").InterleaveHook = null,
+    decode_ns: u64 = 0,
     xfm: *Transformer = undefined,
     rows: [MAX_BATCH_ROWS]Row = undefined,
     n: usize = 0,
@@ -186,7 +195,8 @@ pub const Group = struct {
 
     fn flush(g: *Group) void {
         g.done = true;
-        if (g.n < 2) return;
+        // Single-row waves still need the layer-boundary decode hook.
+        if (g.n < 2 and !(g.members.len == 1 and g.interleave != null)) return;
         g.joint() catch |e| {
             g.failed = e;
             for (g.rows[0..g.n]) |*row| row.deinit();
@@ -231,6 +241,7 @@ pub const Group = struct {
             }
             try mlx.check(mlx.mlx_eval(tvec));
         }
+        if (g.n == 1) return;
         const Once = struct {
             var logged = false;
         };
@@ -271,6 +282,9 @@ pub const Group = struct {
             .plugin => try plugin_driver.forwardPrefillGroup(g.xfm, ctxs[0..m], tokens[0..m], out[0..m]),
             .trunk => {
                 const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
+                const prev = ctxs[0].group_interleave;
+                defer ctxs[0].group_interleave = prev;
+                ctxs[0].group_interleave = g.interleave;
                 try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
             },
             .unsupported => return error.PrefillRowsUnsupported,

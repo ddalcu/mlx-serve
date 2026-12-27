@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Seven cold prompts join a streaming Qwen4 on an M4 with the default decode share.
+
+Run against an already warm server with eight slots. Count text and reasoning deltas only.
+The first newcomer must start before the halfway point, with the original stream still moving.
+
+    python3 tests/test_batched_prefill_join.py 19513
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from threading import Barrier, Event
+from time import perf_counter as now
+import urllib.request
+import uuid
+
+
+def probe(port, model, tag):
+    ready = Event()
+    gate = Barrier(8, timeout=30)
+
+    def stream(prompt, lead=False):
+        body = dict(model=model, temperature=0, max_tokens=384 if lead else 64,
+                    messages=[dict(role="user", content=prompt)], stream=True,
+                    stream_options={"include_usage": True})
+        data = json.dumps(body).encode()
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data,
+                                     {"Content-Type": "application/json"})
+        frames, usage = [], {}
+        if not lead:
+            gate.wait()
+        start = now()
+        with urllib.request.urlopen(req, timeout=180) as response:
+            for line in response:
+                if not line.startswith(b"data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == b"[DONE]":
+                    break
+                event = json.loads(raw)
+                usage = event.get("usage") or usage
+                for choice in event.get("choices", []):
+                    delta = choice.get("delta") or {}
+                    if any(delta.get(key) for key in ("content", "reasoning_content", "reasoning")):
+                        frames.append(now())
+                        if lead and len(frames) == 4:
+                            ready.set()
+            else:
+                raise AssertionError("stream ended without [DONE]")
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+        assert frames and usage["completion_tokens"] > 0 and cached <= 30, usage
+        return dict(start=start, frames=frames, end=now(), cached=cached, tokens=usage["prompt_tokens"],
+                    output=usage["completion_tokens"], body=hashlib.sha256(data).hexdigest())
+
+    def join(i):
+        prompt = f"[{i}-{tag}] What is the largest reading in this table?\n"
+        prompt += "\n".join(f"Reading {j}: {(j * 31 + i) % 102} units in station {(7 * i + j) % 13}." for j in range(55))
+        return stream(prompt)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        lead = pool.submit(stream, f"[{tag}-lead] Write an extensive report in 30 sections on railway infrastructure. "
+                           "Provide concrete examples. Aim for 2500 words.", True)
+        assert ready.wait(90), "lead did not start"
+        jobs = [pool.submit(join, i) for i in range(7)]
+        gate.wait()
+        rows = [job.result() for job in jobs]
+        old = lead.result()
+
+    start = min(r["start"] for r in rows)
+    first = min(r["frames"][0] for r in rows)
+    last = max(r["frames"][0] for r in rows)
+    assert all(r["start"] < first and 700 <= r["tokens"] <= 1024 for r in rows)
+    assert old["frames"][3] < start < last < old["frames"][-1]
+    progress = [t for t in old["frames"] if start < t < last]
+    bounds = [start, *progress, last]
+    gaps = [b - a for a, b in zip(bounds, bounds[1:])]
+    central = sum(start + (last - start) / 4 < t < last - (last - start) / 4 for t in progress)
+    print(json.dumps(dict(port=port, tag=tag, lead=old, joiners=rows, central=central,
+                          ttftMs=[round((r["frames"][0] - r["start"]) * 1000, 2) for r in rows],
+                          maxGapMs=round(max(gaps) * 1000, 2))), flush=True)
+    assert first - start < (last - start) / 2, "all arrivals waited for the full prefill"
+    assert central, "the original stream stalled while admitting new requests"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("port", type=int)
+    parser.add_argument("--model", default="Qwen4-35B-A3B-oQ4e-mtp")
+    parser.add_argument("--tag", default=uuid.uuid4().hex)
+    args = parser.parse_args()
+    probe(args.port, args.model, args.tag)

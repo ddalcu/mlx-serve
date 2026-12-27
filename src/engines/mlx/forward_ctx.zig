@@ -68,6 +68,8 @@ pub const ForwardCtx = struct {
     capture_hidden_all: ?*mlx.mlx_array = null,
     /// A batched prefill's rows for this prompt (`batched/prefill_rows.zig`): `forwardWith` reads them in place of forwarding.
     prefilled: ?*@import("batched/prefill_rows.zig").Row = null,
+    /// The first row of a joint forward may yield to existing decoders at an evaluation boundary.
+    group_interleave: ?@import("generate/options.zig").InterleaveHook = null,
     /// qwen4_exp: receives the PRE-mixer hyper-connection stream `[B, L,
     /// hc*hidden]` (all positions) — what the MTP head consumes.
     capture_stream_all: ?*mlx.mlx_array = null,

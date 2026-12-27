@@ -918,7 +918,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         if (cancelled_prefill) slot.cached_tokens = hot_matched;
         return err;
     };
-    slot.prefill_interleaved_ns = interleave_ctx.decode_ns;
+    slot.prefill_interleaved_ns = interleave_ctx.decode_ns +| if (pr_group) |g| g.decode_ns else 0;
     gen.timeout_ns = slot.timeout_ns;
     gen.logprobs_n = slot.logprobs_n;
     gen.warm = slot.warm;

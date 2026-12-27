@@ -60,6 +60,7 @@ pub const Affine4 = struct {
     sbits: u32 = 4,
     sgs: usize = GS,
     tokens: usize = 1,
+    paired: bool = false,
     row_tile: usize = 1,
     /// Fill both dispatches' inputs (the drift guard chains them).
     both: bool = false,
@@ -153,6 +154,7 @@ pub const Affine4 = struct {
             g.int("N", ci);
             g.int("GS", GS);
             g.int("TOPK", topk);
+            g.int("PAIR", @intFromBool(self.paired and toks == 8 and topk == 8 and s == 0));
             g.int("SE", s);
             g.int("BITS", self.bits);
             // The shared arm's own quant constants — a fold's banks may sit at another width than the routed ones.
@@ -198,7 +200,8 @@ pub const Affine4 = struct {
         const stress = fill == .stress;
         const up = self.part == .gateup or self.both;
         const down = self.part == .downred or self.both;
-        if (up) for (self.banks[0..2]) |*b| try b.fill(a, rng, topk * i, h, DT, stress);
+        const experts = topk + @as(usize, @intFromBool(self.tokens == 8));
+        if (up) for (self.banks[0..2]) |*b| try b.fill(a, rng, experts * i, h, DT, stress);
         if (down) try self.banks[2].fill(a, rng, topk * h, i, DT, stress);
         if (self.shared == .ungated or self.shared == .fold) {
             if (up) for (self.banks[3..5]) |*b| try b.fill(a, rng, i, h, DT, stress);
@@ -220,6 +223,8 @@ pub const Affine4 = struct {
         for (0..self.tokens) |t| {
             const slice = self.inds[t * topk ..][0..topk];
             for (slice, 0..) |*v, j| v.* = @floatFromInt(j);
+            // Give two experts odd hit counts, with the singleton in the last token.
+            if (self.tokens == 8 and t == 7) slice[0] = @floatFromInt(topk);
             rng.shuffle(f64, slice);
         }
         self.scores = try a.alloc(f64, topk);
@@ -278,8 +283,9 @@ pub const Affine4 = struct {
         else
             try rig.input(.uint32, &.{@intCast(topk)}, self.inds);
         if (self.part == .gateup or self.both) {
-            const g = try bank3(rig, &self.banks[0], topk, i, h);
-            const u = try bank3(rig, &self.banks[1], topk, i, h);
+            const experts = topk + @as(usize, @intFromBool(self.tokens == 8));
+            const g = try bank3(rig, &self.banks[0], experts, i, h);
+            const u = try bank3(rig, &self.banks[1], experts, i, h);
             const sg = if (self.shared == .ungated or self.shared == .fold) try bank3(rig, &self.banks[3], null, i, h) else g;
             const su = if (self.shared == .ungated or self.shared == .fold) try bank3(rig, &self.banks[4], null, i, h) else u;
             const x_arr = if (self.tokens > 1)
@@ -564,6 +570,7 @@ fn addFold(set: *kc.Set, comptime name: []const u8, part: Part, bits: u32, sbits
 fn addRows(set: *kc.Set, comptime name: []const u8, bits: u32, tokens: usize, row_tile: usize, served: []const Shape, bad_control: bool) !void {
     var k = Affine4.init(set.a, .gateup, .none, bits);
     k.tokens = tokens;
+    k.paired = tokens == 8;
     k.row_tile = row_tile;
     k.sp = specOf(name, served);
     if (bad_control) {
@@ -580,6 +587,7 @@ pub fn register(set: *kc.Set) !void {
     try add(set, "moe_affine4 gate+up bf16 (top-10, 640 x 2560)", .gateup, .none, 4, &.{.{ .rows = 10, .n = 640, .k = 2560 }});
     try addRows(set, "moe_affine4 gate+up bf16 multi-row (B=2, ROWS=1, top-8, 512 x 2048)", 4, 2, 1, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
     try addRows(set, "moe_affine4 gate+up bf16 multi-row (B=5, ROWS=2, top-8, 512 x 2048)", 4, 5, 2, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
+    try addRows(set, "moe_affine4 gate+up paired routes (B=8, top-8)", 4, 8, 2, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
     try addRows(set, "moe_affine4 gate+up bf16 multi-row control (tok=0)", 4, 2, 1, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, true);
     try add(set, "moe_affine4 gate+up bf16 (top-6 + an ungated shared slice)", .gateup, .ungated, 4, &.{.{ .rows = 6, .n = 256, .k = 1024 }});
     // oQ4e's fold: the gated shared expert's banks ride at their own quant — 8-bit g128 beside routed 4-bit g64.
@@ -610,28 +618,39 @@ test "kernel contract qwen4_exp: multi-row gateup passes gates 1-4 and catches t
     defer set.deinit();
     try addRows(&set, "moe_affine4 gate+up bf16 multi-row (B=2, ROWS=1, top-8, 512 x 2048)", 4, 2, 1, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
     try addRows(&set, "moe_affine4 gate+up bf16 multi-row (B=5, ROWS=2, top-8, 512 x 2048)", 4, 5, 2, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
+    try addRows(&set, "moe_affine4 gate+up paired routes (B=8, top-8)", 4, 8, 2, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
     try addRows(&set, "moe_affine4 gate+up bf16 multi-row control (tok=0)", 4, 2, 1, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, true);
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
-    try std.testing.expectEqual(@as(usize, 2), t.passed);
+    try std.testing.expectEqual(@as(usize, 3), t.passed);
     try std.testing.expectEqual(@as(usize, 1), t.caught);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
 
 test "kernel contract qwen4_exp: gateupRows matches the multi-row launch bytes" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     const B = moe_affine4.Bank;
-    for ([_][3]usize{ .{ 2, 1, 4 }, .{ 5, 2, 4 }, .{ 5, 2, 8 } }) |cfg| {
+    for ([_][3]usize{ .{ 2, 1, 4 }, .{ 5, 2, 4 }, .{ 8, 2, 4 }, .{ 5, 2, 8 } }) |cfg| {
         var k = Affine4.init(a, .gateup, .none, @intCast(cfg[2]));
         defer k.deinit();
         k.tokens = cfg[0];
         k.row_tile = cfg[1];
         k.sp = specOf("t", &.{.{ .rows = 8, .n = 512, .k = 2048 }});
         try std.testing.expect(try k.prepare(.{ .rows = 8, .n = 512, .k = 2048 }, .random, 41 + cfg[0]));
+        if (k.tokens == 8) {
+            // Pre-scaling activations to decode nibbles can flush tiny inputs and change signed zeros.
+            for (k.x[0..2048]) |*x| x.* *= 0x1p-120;
+            k.gu[0] = try k.rig.input(DT, &.{ 8, 2048 }, k.x);
+        }
         try k.run();
         const ours = try a.dupe(u8, k.rig.outputBytes());
         defer a.free(ours);
+        if (k.tokens == 8) {
+            k.paired = true;
+            try k.run();
+            try std.testing.expectEqualSlices(u8, ours, k.rig.outputBytes());
+        }
         const gu = k.gu;
         const gate = B{ .w = gu[1], .s = gu[2], .b = gu[3] };
         const up = B{ .w = gu[4], .s = gu[5], .b = gu[6] };

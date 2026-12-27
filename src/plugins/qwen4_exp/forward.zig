@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const device = @import("../../mlx/device.zig");
 const mrope = @import("../../sdk/vision/mrope.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -407,6 +408,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         _ = mlx.mlx_array_free(p);
     };
     const n_layers = layerCap(cfg.num_hidden_layers);
+    const gpu = device.deviceGeneration();
     for (0..n_layers) |layer_idx| {
         const lw = &ml[layer_idx];
         if (lw.ple) |*pw| {
@@ -516,15 +518,31 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         defer _ = mlx.mlx_array_free(mlp_out);
         try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
         try glp.steer(self, layer_idx, &h, 1, total, &pending);
-        if (prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
+        const checkpoint = groupCheckpoint(total, layer_idx + 1, n_layers, eval_cadence, cfg.hidden_size, gpu);
+        if (checkpoint != .skip) {
             // One sync for every row: `evalCadencePoint`'s reason to name each conv_state holds per row.
             const vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(vec);
             _ = mlx.mlx_vector_array_append_value(vec, h);
+            if (checkpoint == .submit) {
+                // The pending HC write keeps mlp_out outside h until the next layer.
+                _ = mlx.mlx_vector_array_append_value(vec, mlp_out);
+                try mlx.check(mlx.mlx_async_eval(vec));
+                continue;
+            }
             for (ctxs) |ctx| for (ctx.ssm_entries.?) |*e| {
                 if (e.initialized and e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
             };
             try mlx.check(mlx.mlx_eval(vec));
+            if (ctxs[0].group_interleave) |hook| {
+                // A nested decode may replace the trunk's per-forward QSA and RoPE scratch.
+                self.fwd_gen = gens[n - 1];
+                hook.call(hook.ctx);
+                if (self.fwd_gen != gens[n - 1]) for (gens[0..n]) |*gen| {
+                    self.fwd_gen +%= 1;
+                    gen.* = self.fwd_gen;
+                };
+            }
         }
     }
 
@@ -585,9 +603,21 @@ fn cudaVerifyLadder(seq: c_int, verify: bool) u32 {
     return if (verify and seq >= 2 and seq <= 8) 4 else 0;
 }
 
+fn batchedDecodeLadder(stride: u32, batch: c_int, hidden: u32, gpu: device.DeviceGen) u32 {
+    // One full layer can cover the next layer's graph build on the eight-row M4 path.
+    if (stride == QWEN4_DECODE_ASYNC_LADDER_DEFAULT and batch == 8 and hidden == SOLO_HIDDEN and gpu.gen == 16 and !gpu.phone) return 1;
+    return stride;
+}
+
 fn prefillCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, dual_nax: bool) CadenceAction {
     if (!prefillEvalCadenceApplies(seq) or (done != layers and done % cadence != 0)) return .skip;
     return if (dual_nax and cadence > 1 and done != layers) .submit else .wait;
+}
+
+fn groupCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, hidden: u32, gpu: device.DeviceGen) CadenceAction {
+    if (seq >= 512 and done != layers and cadence == PREFILL_EVAL_CADENCE_DEFAULT and done % cadence == 1 and
+        hidden == SOLO_HIDDEN and gpu.gen == 16 and !gpu.phone) return .submit;
+    return prefillCheckpoint(seq, done, layers, cadence, false);
 }
 
 /// `x[:, start:start+len]` of a `[1, T, D]` array.
@@ -685,7 +715,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     defer if (pending) |*pd| pd.deinit();
 
     const dual_nax = if (ctx.batch_slots == null and self.dist_peer == null and mlx.streamIsGpu(self.s)) blk: {
-        const gpu = @import("../../mlx/device.zig").device();
+        const gpu = device.device();
         break :blk gpu.nax and gpu.dies == 2;
     } else false;
     const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
@@ -698,7 +728,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         else
             verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo))
     else if (ctx.batch_slots != null)
-        self.decode_async_ladder_qwen4
+        batchedDecodeLadder(self.decode_async_ladder_qwen4, batch, cfg.hidden_size, device.deviceGeneration())
     else
         self.decode_async_ladder;
     self.solo_decode = solo and (!is_prefill or ladder != 0);
@@ -2596,6 +2626,17 @@ test "qwen4 decode ladder: serial decode keeps the default off; an explicit stri
     }
 }
 
+test "qwen4 decode ladder: eight M4 rows submit each layer and retain explicit overrides" {
+    const m4 = device.DeviceGen{ .gen = 16, .phone = false };
+    const stride = QWEN4_DECODE_ASYNC_LADDER_DEFAULT;
+    try testing.expectEqual(1, batchedDecodeLadder(stride, 8, 2048, m4));
+    for ([_]c_int{ 1, 2, 7, 9, 16 }) |batch| try testing.expectEqual(stride, batchedDecodeLadder(stride, batch, 2048, m4));
+    try testing.expectEqual(stride, batchedDecodeLadder(stride, 8, 3840, m4));
+    try testing.expectEqual(stride, batchedDecodeLadder(stride, 8, 2048, .{ .gen = 16, .phone = true }));
+    try testing.expectEqual(stride, batchedDecodeLadder(stride, 8, 2048, .{ .gen = 17, .phone = false }));
+    for ([_]u32{ 0, 1, 2, 8 }) |override| try testing.expectEqual(override, batchedDecodeLadder(override, 8, 2048, m4));
+}
+
 test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits and per-slot history bit-identical to off" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     standin.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
@@ -2604,8 +2645,7 @@ test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits a
     try rig.init();
     defer rig.deinit();
     const alloc = testing.allocator;
-    // Arms: off, on at stride 1, on at the shipped stride, and an unfilled leaf.
-    const strides = [_]u32{ 0, 1, QWEN4_DECODE_ASYNC_LADDER_DEFAULT };
+    const strides = [_]u32{ 0, 1, 2, QWEN4_DECODE_ASYNC_LADDER_DEFAULT };
     const prompts = [2][]const i32{ &.{ 5, 17, 42, 9 }, &.{ 11, 4, 19 } };
     var slots: [strides.len + 1][2]*Qwen4TestSlot = undefined;
     var made: usize = 0;
@@ -2639,6 +2679,28 @@ test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits a
             }
         }
     }
+}
+
+test "qwen4 prefill overlaps one layer after each joint wait without moving a decode boundary" {
+    const m4 = device.DeviceGen{ .gen = 16, .phone = false };
+    const cadence = PREFILL_EVAL_CADENCE_DEFAULT;
+    for (1..41) |i| {
+        const expected: CadenceAction = switch (i % 4) {
+            0 => .wait,
+            1 => .submit,
+            else => .skip,
+        };
+        try std.testing.expectEqual(expected, groupCheckpoint(4096, i, 40, cadence, 2048, m4));
+    }
+    try std.testing.expectEqual(CadenceAction.wait, groupCheckpoint(885, 9, 9, cadence, 2048, m4));
+    try std.testing.expectEqual(CadenceAction.wait, groupCheckpoint(4096, 1, 40, 1, 2048, m4));
+    try std.testing.expectEqual(CadenceAction.skip, groupCheckpoint(4096, 1, 40, 2, 2048, m4));
+    try std.testing.expectEqual(CadenceAction.skip, groupCheckpoint(7, 1, 40, cadence, 2048, m4));
+    try std.testing.expectEqual(CadenceAction.skip, groupCheckpoint(511, 1, 40, cadence, 2048, m4));
+    try std.testing.expectEqual(CadenceAction.submit, groupCheckpoint(512, 1, 40, cadence, 2048, m4));
+    try std.testing.expectEqual(CadenceAction.skip, groupCheckpoint(885, 1, 40, cadence, 3840, m4));
+    try std.testing.expectEqual(CadenceAction.skip, groupCheckpoint(885, 1, 40, cadence, 2048, .{ .gen = 17, .phone = false }));
+    try std.testing.expectEqual(CadenceAction.skip, groupCheckpoint(885, 1, 40, cadence, 2048, .{ .gen = 16, .phone = true }));
 }
 
 test "qwen4 prefill submits intermediate checkpoints but waits at the last layer and under memory pressure" {

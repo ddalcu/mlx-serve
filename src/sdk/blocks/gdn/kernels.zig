@@ -7,7 +7,8 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const gdn_decode = @import("decode.zig");
 const testing = std.testing;
-const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
+const device = @import("../../../mlx/device.zig");
+const naxAvailable = device.naxAvailable;
 const evalToF32 = @import("../../testing/parity.zig").evalToF32;
 const hostF32 = @import("../../testing/parity.zig").hostF32;
 const maxAbsDiff = @import("../../testing/parity.zig").maxAbsDiff;
@@ -466,17 +467,16 @@ var gdn_blocked_cached: [GDN_BLOCKED_TBS.len]?mlx.mlx_fast_metal_kernel = @splat
 /// The blocked kernel's time block.
 pub const GDN_BLOCK_T: u32 = 32;
 
-// Body of the blocked-seq kernel; the `constexpr int TB = N;` line is
-// prepended per block size by gdnBlockedSource (one cached kernel per TB,
-// DISTINCT names — two specializations sharing a name bind the wrong binary).
-// Faithful transcription of oMLX's _KERNEL_S_SRC with one generalization:
-// state loads/stores go through vec<StT,4> (theirs hard-codes float4 — their
-// state is fp32, ours rides the ssm_state buffer's own dtype exactly like the
-// stock kernel, so cross-chunk behavior is unchanged).
+// Block size and load width both need distinct names in the Metal cache.
+// State loads and stores keep the buffer's own dtype across chunks.
 const GDN_KERNEL_BLOCKED_BODY = kernelSource("kernels/gdn/gated_delta_blocked_body.metal");
 
-fn gdnBlockedSource(comptime tb: u32) [:0]const u8 {
-    return std.fmt.comptimePrint("constexpr int TB = {d};\n", .{tb}) ++ GDN_KERNEL_BLOCKED_BODY;
+fn gdnStageWidth(tb: u32, gpu: device.DeviceGen) u32 {
+    return if (tb == 32 and gpu.gen == 16 and !gpu.phone) 4 else 1;
+}
+
+pub fn gdnBlockedSource(comptime tb: u32, comptime width: u32) [:0]const u8 {
+    return std.fmt.comptimePrint("constexpr int TB = {d}, STAGE = {d};\n", .{ tb, width }) ++ GDN_KERNEL_BLOCKED_BODY;
 }
 
 fn getGdnKernelBlocked(tb: u32) !mlx.mlx_fast_metal_kernel {
@@ -489,11 +489,12 @@ fn getGdnKernelBlocked(tb: u32) !mlx.mlx_fast_metal_kernel {
             defer _ = mlx.mlx_vector_string_free(in_vec);
             const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
             defer _ = mlx.mlx_vector_string_free(out_vec);
+            const wide = gdnStageWidth(cand, device.deviceGeneration()) == 4;
             const kernel = mlx.mlx_fast_metal_kernel_new(
-                std.fmt.comptimePrint("gated_delta_blocked_tb{d}", .{cand}),
+                if (wide) "gated_delta_blocked_tb32_x4" else std.fmt.comptimePrint("gated_delta_blocked_tb{d}", .{cand}),
                 in_vec,
                 out_vec,
-                gdnBlockedSource(cand),
+                if (wide) gdnBlockedSource(cand, 4) else gdnBlockedSource(cand, 1),
                 "",
                 true,
                 false,
@@ -1590,6 +1591,15 @@ fn gdnChunkContinuity(route: GdnRoute) !void {
     const part2_y = try evalToF32(al, part2.y, n2, s);
     defer al.free(part2_y);
     try testing.expect(maxAbsDiff(tail_f, part2_y) < tol);
+}
+
+test "GDN blocked-seq stages four inputs only on a full M4 time block" {
+    const m4 = device.DeviceGen{ .gen = 16, .phone = false };
+    try testing.expectEqual(4, gdnStageWidth(gdnBlockTFor(32, 128, 2).?, m4));
+    try testing.expectEqual(1, gdnStageWidth(gdnBlockTFor(32, 128, 4).?, m4));
+    try testing.expectEqual(1, gdnStageWidth(48, m4));
+    try testing.expectEqual(1, gdnStageWidth(32, .{ .gen = 16, .phone = true }));
+    try testing.expectEqual(1, gdnStageWidth(32, .{ .gen = 17, .phone = false }));
 }
 
 test "gdnBlockTFor: the block size follows the INPUT WIDTH, not a bf16 assumption" {
