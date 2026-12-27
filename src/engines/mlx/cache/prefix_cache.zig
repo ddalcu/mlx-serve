@@ -564,6 +564,8 @@ const Entry = struct {
     hold: enum { none, shared, stays } = .none,
     /// The request that saved it, or one it shares with that has left (the slot's address), until that slot is freed: both hold the same buffers.
     saved_by: ?usize = null,
+    /// Kept by `placeEntries`; null until it saw the entry.
+    cover: ?Cover = null,
 
     fn stays(e: *const Entry) bool {
         return e.checked_out_by != null or e.hold == .stays;
@@ -592,6 +594,19 @@ pub const Start = struct {
         if (!a.frozen and !b.frozen and !(a.checkpoints and b.checkpoints)) return false;
         const n = @min(MIN_CANCELLED_COMMIT_TOKENS, a.ids.len, b.ids.len);
         return std.mem.eql(u32, a.ids[0..n], b.ids[0..n]);
+    }
+};
+
+/// An entry as it was last compared with the others, and a larger one that may hold the same buffers (by its id).
+const Cover = struct {
+    id: u64,
+    start: Start,
+    bytes: u64,
+    by: union(enum) { changed, left, none, entry: u64 } = .changed,
+
+    fn covers(a: Cover, b: Cover) bool {
+        const larger = a.bytes > b.bytes or (a.bytes == b.bytes and a.id < b.id);
+        return larger and a.start.mayShare(b.start);
     }
 };
 
@@ -4004,6 +4019,7 @@ pub const HotPrefixCache = struct {
             if (merged_cps) |cps| {
                 for (cps) |*cp| merged_ssm_bytes += ssmCheckpointBytes(cp);
             }
+            self.forgetCover(e);
             e.tokens = tokens_owned;
             e.digest_hash_len = 0;
             e.digest_prefix_hash = 0;
@@ -5148,9 +5164,14 @@ pub const HotPrefixCache = struct {
         return ghost.list;
     }
 
+    /// As many records of dropped or served prompts as entries, at least 32: a save hashes its tokens once for each.
+    fn arcRecordCap(self: *const HotPrefixCache) usize {
+        return @min(self.max_entries, @max(32, self.entries.items.len));
+    }
+
     fn arcNoteServed(self: *HotPrefixCache, e: *const Entry, len: usize) void {
         if (self.ssd_first or self.max_entries == 0 or !arcEnabled() or e.media.len != 0 or len > e.tokens.len) return;
-        while (self.arc_served.items.len >= self.max_entries) _ = self.arc_served.orderedRemove(0);
+        while (self.arc_served.items.len >= self.arcRecordCap()) _ = self.arc_served.orderedRemove(0);
         self.arc_served.append(self.allocator, .{
             .workload = e.cache_key,
             .module_key = if (e.module) |m| m.prefix_key else null,
@@ -5211,7 +5232,7 @@ pub const HotPrefixCache = struct {
             _ = self.arc_ghosts.orderedRemove(i);
             break;
         }
-        while (self.arc_ghosts.items.len >= self.max_entries) _ = self.arc_ghosts.orderedRemove(0);
+        while (self.arc_ghosts.items.len >= self.arcRecordCap()) _ = self.arc_ghosts.orderedRemove(0);
         self.arc_ghosts.append(self.allocator, .{
             .key = key,
             .prefix_key = prefix_key,
@@ -5259,6 +5280,7 @@ pub const HotPrefixCache = struct {
     fn evictAtWithCancellation(self: *HotPrefixCache, lru_idx: usize, reason: []const u8, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
         // A native record still waiting out its quiet period is written as it leaves RAM.
         const e = &self.entries.items[lru_idx];
+        self.forgetCover(e);
         if (self.native_quiet_ms > 0 and e.disk_dirty and e.module == null and e.checked_out_by == null and !self.supersededNative(e))
             self.spillDeclinedToDisk(&e.snapshot, e.tokens, e.has_tools, e.media, e.ssm_checkpoints, if (e.media.len == 0) specCommits(&e.dflash, &e.mtp) else .{});
         // Its request still holds what they share.
@@ -5372,18 +5394,44 @@ pub const HotPrefixCache = struct {
 
     /// What surely comes back when all entries that can leave do: of those that may share buffers only the largest counts,
     /// and none marked. `all`: as if no request had taken one over.
-    pub fn leavingBytes(self: *const HotPrefixCache, all: bool) u64 {
+    pub fn leavingBytes(self: *HotPrefixCache, all: bool) u64 {
+        self.placeEntries();
         var bytes: u64 = 0;
-        next: for (self.entries.items, 0..) |*e, i| {
-            if (e.hold != .none or (!all and e.stays())) continue;
-            const own = e.start();
-            for (self.entries.items, 0..) |*o, j| {
-                const larger = o.kv_bytes > e.kv_bytes or (o.kv_bytes == e.kv_bytes and j < i);
-                if (larger and own.mayShare(o.start())) continue :next;
-            }
-            bytes +|= e.kv_bytes;
+        for (self.entries.items) |*e| {
+            if (e.cover.?.by == .none and e.hold == .none and (all or !e.stays())) bytes +|= e.kv_bytes;
         }
         return bytes;
+    }
+
+    /// Compares only what changed since the last call, and what lost its larger entry: all pairs would hold up running answers.
+    fn placeEntries(self: *HotPrefixCache) void {
+        const items = self.entries.items;
+        for (items) |*e| {
+            const now: Cover = .{ .id = e.id, .start = e.start(), .bytes = e.kv_bytes };
+            if (e.cover) |c| if (c.bytes == now.bytes and std.meta.eql(c.start, now.start)) continue;
+            self.forgetCover(e);
+            e.cover = now;
+        }
+        for (items) |*e| {
+            const c = &e.cover.?;
+            const changed = c.by == .changed;
+            if (!changed and c.by != .left) continue;
+            c.by = for (items) |*o| {
+                if (o.cover.?.covers(c.*)) break .{ .entry = o.id };
+            } else .none;
+            if (changed) for (items) |*o| if (o.cover.?.by == .none and c.covers(o.cover.?)) {
+                o.cover.?.by = .{ .entry = c.id };
+            };
+        }
+    }
+
+    /// Before the entry leaves or gets other tokens.
+    fn forgetCover(self: *HotPrefixCache, e: *Entry) void {
+        if (e.cover == null) return;
+        e.cover = null;
+        for (self.entries.items) |*o| if (o.cover) |*c| if (c.by == .entry and c.by.entry == e.id) {
+            c.by = .left;
+        };
     }
 
     /// The entry that leaves next for any model's work and when it was last used; an awaited one after all others.
@@ -15407,6 +15455,26 @@ test "prefix_cache ARC adapts to recent and frequent entries that return after e
     try testing.expect(cache.findModuleMatch(binding, &ids[3], false, &.{}, null, dense) == null);
 }
 
+test "prefix_cache ARC: the records of dropped and served prompts follow the entries held, not the entry limit" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    // Room for 40 of the fake's 40-byte states.
+    var cache = HotPrefixCache.initWithMem(testing.allocator, 512, 40 * 40);
+    defer cache.deinit();
+    var ids: [120][1]u32 = undefined;
+    var snaps: [ids.len]ModuleFake.Snap = undefined;
+    for (&ids, &snaps, 1..) |*id, *snap, i| {
+        id[0] = @intCast(i);
+        snap.* = ModuleDiskTest.snap(&fake, id);
+        _ = try snap.put(&cache, binding, &.{});
+        const hit = cache.findModuleMatch(binding, &.{ id[0], 999 }, false, &.{}, null, kv_quant.KVQuantConfig.dense).?;
+        try testing.expectEqual(1, cache.restoreModule(binding, hit.entry_id, 0));
+    }
+    try testing.expectEqual([3]usize{ 40, 40, 40 }, .{ cache.entries.items.len, cache.arc_ghosts.items.len, cache.arc_served.items.len });
+}
+
 const ArcColdBurst = struct { new: [4]bool, old: [2]bool };
 
 /// Six slots: four entries reused once, then four new ones; which of the new ones stay findable, and old 0 and 1.
@@ -18280,4 +18348,39 @@ test "SSD spec sidecar: decode-end MTP restores the missing row after restart" {
     tier.entries.items[idx].spec_mtp.?.tail_width += 1;
     try testing.expectEqual(@as(?usize, null), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 600, s, .mtp));
     try testing.expectEqual(@as(?usize, 0), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 599, s, .mtp));
+}
+
+test "leavingBytes: after any entry comes, goes or changes it counts what comparing all pairs would, of equal sizes the oldest" {
+    const dense = kv_quant.KVQuantConfig.dense;
+    var cache = HotPrefixCache.initWithMem(testing.allocator, 1000, 0);
+    defer cache.deinit();
+    var prng: std.Random.DefaultPrng = .init(7);
+    const rand = prng.random();
+    for (0..400) |step| {
+        const n = cache.entries.items.len;
+        if (n < 8 or (n < 40 and rand.boolean())) {
+            // Four starts, some shorter than what decides, half on frozen rows.
+            const ids = try testing.allocator.alloc(u32, rand.intRangeAtMost(usize, 100, 300));
+            const start = rand.uintLessThan(u32, 4);
+            for (ids, 0..) |*t, i| t.* = @intCast(i * (start + 1));
+            const layers = try testing.allocator.alloc(transformer_mod.KVCacheEntry, 1);
+            layers[0] = std.mem.zeroes(transformer_mod.KVCacheEntry);
+            layers[0].prefix_len = rand.uintLessThan(u32, 2);
+            try cache.entries.append(testing.allocator, .{ .tokens = ids, .has_tools = false, .snapshot = .{ .entries = layers, .step = ids.len, .allocator = testing.allocator, .config = dense }, .last_used = step, .id = step + 1, .quant_config = dense, .kv_bytes = rand.uintLessThan(u64, 6) });
+        } else if (rand.boolean()) {
+            cache.evictAt(rand.uintLessThan(usize, n), "test");
+        } else {
+            const e = &cache.entries.items[rand.uintLessThan(usize, n)];
+            if (rand.boolean()) e.kv_bytes += 1 else e.snapshot.entries[0].prefix_len ^= 1;
+        }
+        var want: u64 = 0;
+        next: for (cache.entries.items) |*e| {
+            for (cache.entries.items) |*o| {
+                const first = o.kv_bytes > e.kv_bytes or (o.kv_bytes == e.kv_bytes and o.id < e.id);
+                if (first and o.start().mayShare(e.start())) continue :next;
+            }
+            want += e.kv_bytes;
+        }
+        try testing.expectEqual(want, cache.leavingBytes(true));
+    }
 }

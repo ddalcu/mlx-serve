@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A prompt cache with a chosen size is filled up to that size**: it holds up to 512 prompts instead of 32, unless `--prefix-cache-entries` says otherwise.
+
 ## v27.1.1 — Splash, voices and a safer server
 
 ### Highlights

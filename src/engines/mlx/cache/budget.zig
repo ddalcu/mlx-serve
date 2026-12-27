@@ -112,6 +112,8 @@ fn followCacheSettingsAt(sch: *Scheduler, now_ms: i64) ?u32 {
         const edit = file.cacheMemEdit(sch.io, .{ .path = entry.path, .real = entry.real_path }, entry.gguf_file, &entry.cache_mem_seen) orelse continue;
         if (std.meta.eql(config.prefix_cache_mem_override, edit.bytes)) continue;
         config.prefix_cache_mem_override = edit.bytes;
+        // Lowered, the next save drops what is over it.
+        if (hc.ram_enabled) hc.max_entries = hot_cache_plan.entryLimit(config, sch.prefix_cache_capacity, sch.prefix_cache_mem_bytes);
         const published = hot_cache_plan.resolvedPrefixCacheMem();
         const squeezed = hc.squeezed_from != 0;
         reviseBudget(sch, entry, false);
@@ -1023,6 +1025,7 @@ fn initPressureTestScheduler(sch: *Scheduler, reg: *ModelRegistry) void {
     sch.valkey_tier = null;
     sch.prefix_cache_mem_resolver = budget200Mb;
     sch.prefix_cache_mem_bytes = 0;
+    sch.prefix_cache_capacity = 32;
     sch.memory_pressure = memoryPressureGauge();
     sch.cache_settings_ms = 0;
     sch.metrics = null;
@@ -1377,6 +1380,7 @@ test "prefix_cache_mem: a loaded model follows the settings file, and a file tha
 
     settings.refreshNow(testing.io);
     try testing.expectEqual(24 * GB, try follow.edit(null, 5_000));
+    try testing.expectEqual(hot_cache_plan.ENTRIES_BESIDE_A_SIZE, fx.hc.max_entries);
     try testing.expectEqual(8 * GB, try follow.edit("{\"/m/m\": {\"prefix_cache_mem\": \"8GB\"}}", 5_000));
     try testing.expectEqual(8 * GB, hot_cache_plan.resolvedPrefixCacheMem());
     // Lowered by hand, not by a shortage: no idle media model is unloaded for it.
@@ -1397,4 +1401,5 @@ test "prefix_cache_mem: a loaded model follows the settings file, and a file tha
     fx.hc.squeezed_from = 300 * GB;
     try testing.expectEqual(2 * GB, try follow.edit("{\"/m/m\": {}}", 5_000));
     try testing.expectEqual(300 * GB, fx.hc.squeezed_from);
+    try testing.expectEqual(32, fx.hc.max_entries);
 }

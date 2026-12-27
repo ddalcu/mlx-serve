@@ -192,6 +192,11 @@ cache_becomes $((1200 << 20)) "a value that is no size"
 check "[7] logged once" "$([ "$(grep -c "prefix_cache_mem not applied" "$LOG")" = "1" ] && echo 1 || echo 0)"
 rm "$SETTINGS"
 cache_becomes $((900 << 20)) "taken back"
+check "[7] a size at launch allows 512 entries" "$(grep -q "\[hot-cache\] resident=.*/512 entries" "$LOG" && echo 1 || echo 0)"
+printf '{ "%s": { "prefix_cache_mem": "0" } }' "$MODEL_A" >"$SETTINGS"
+for _ in $(seq 1 40); do [ "$(cache_mem)" != "$((900 << 20))" ] && break; sleep 0.25; done
+post chat/completions "${CHAT/Hi/Hello}" >/dev/null
+check "[7] without a byte budget the default count holds" "$(grep "\[hot-cache\] resident=" "$LOG" | tail -1 | grep -q "/32 entries" && echo 1 || echo 0)"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = "0" ]

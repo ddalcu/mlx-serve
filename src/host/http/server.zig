@@ -218,6 +218,8 @@ pub const Launch = struct {
     global_scheduler: ?*Scheduler = null,
     configured_kv_quant: ?kv_quant_mod.KVQuantConfig = null,
     prefix_cache_capacity: u32 = 32,
+    /// `--prefix-cache-entries` was given: that count holds beside a size too.
+    prefix_cache_entries_explicit: bool = false,
     prefix_cache_ram_enabled: bool = true,
     prefix_cache_mem_bytes: u64 = PREFIX_CACHE_MEM_DEFAULT,
     prefix_cache_mem_explicit: bool = false,
@@ -576,9 +578,9 @@ pub fn serve(
             });
         } else if (admission.resolvedPrefixCacheMem() > 0) {
             const cap_mb = @as(f64, @floatFromInt(admission.resolvedPrefixCacheMem())) / (1024.0 * 1024.0);
-            log.info("Hot prefix cache: ENABLED (capacity={d}, mem-cap={d:.1} MB){s}\n", .{ launch().prefix_cache_capacity, cap_mb, ssm_note });
+            log.info("Hot prefix cache: ENABLED (mem-cap={d:.1} MB){s}\n", .{ cap_mb, ssm_note });
         } else {
-            log.info("Hot prefix cache: ENABLED (capacity={d}, mem-cap=unlimited){s}\n", .{ launch().prefix_cache_capacity, ssm_note });
+            log.info("Hot prefix cache: ENABLED (mem-cap=unlimited){s}\n", .{ssm_note});
         }
         if (config.has_hybrid_layers) {
             log.info("  ssm-checkpoint-stride={d} tokens, max={d}/entry\n", .{ launch().ssm_checkpoint_stride, launch().ssm_checkpoint_max });
