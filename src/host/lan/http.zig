@@ -15,7 +15,6 @@ const request_model = @import("../api/request_model.zig");
 const Conn = @import("../http/conn.zig").Conn;
 const isRoute = @import("server_root").http_routes.isRoute;
 const resolveRequestModelId = @import("../api/request_model.zig").resolveRequestModelId;
-const parseModelFromRequest = @import("../api/request_model.zig").parseModelFromRequest;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const logSafePath = @import("../http/respond.zig").logSafePath;
 const peerIsLoopback = @import("../http/auth.zig").peerIsLoopback;
@@ -42,22 +41,16 @@ pub fn isTunneledRequest(raw_headers: []const u8) bool {
 }
 
 /// LAN-share gate decision for one non-loopback request; null = allowed.
-/// The effective model resolves exactly like dispatch will (unknown/absent
-/// ids fall back to the default model, or 404 under `--strict-model-ids`), so the gate can never disagree with
-/// what would actually run.
-pub fn lanShareDenial(l: *lan_mod.Lan, registry: *ModelRegistry, method: []const u8, path: []const u8, body: []const u8, content_type: []const u8, tunneled: bool) ?[]const u8 {
+/// `requested` is the id dispatch runs (body `model`, else `?model=`), and it resolves as dispatch resolves it
+/// (unknown/absent ids fall back to the default model, or 404 under `--strict-model-ids`).
+pub fn lanShareDenial(l: *lan_mod.Lan, registry: *ModelRegistry, method: []const u8, path: []const u8, requested: []const u8, tunneled: bool) ?[]const u8 {
     switch (lan_mod.routeClass(method, path)) {
         .open => return null,
         .denied => return "This endpoint is host-local; LAN sharing exposes inference on shared models only",
         .model_gated => {},
     }
-    var mid_buf: [512]u8 = undefined;
-    const raw = lan_mod.unescapeJsonSlashes(
-        &mid_buf,
-        parseModelFromRequest(body, content_type) orelse "",
-    );
     // A `+glp` id runs its base model: the gate asks about that one, as dispatch does.
-    const mid = request_model.glpBase(raw, path) orelse raw;
+    const mid = request_model.glpBase(requested, path) orelse requested;
     if (lan_mod.splitRemoteId(mid)) |rid| if (registry.peek(mid) == null) {
         // A provider is the host owner's paid key: never reachable from the LAN.
         if (http_server.g_providers) |p| if (p.isProvider(rid.peer)) return "Provider models are host-local";
@@ -207,44 +200,34 @@ test "lanShareDenial: shared inference surface only, resolved like dispatch" {
     }
 
     // Open routes pass with no model check; host-local ones are denied.
-    try std.testing.expect(lanShareDenial(&l, reg, "GET", "/health", "", "application/json", false) == null);
-    try std.testing.expect(lanShareDenial(&l, reg, "GET", "/v1/models", "", "application/json", false) == null);
-    try std.testing.expect(lanShareDenial(&l, reg, "OPTIONS", "/v1/messages", "", "application/json", false) == null);
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/load-model", "{}", "application/json", false) != null);
-    try std.testing.expect(lanShareDenial(&l, reg, "GET", "/metrics", "", "application/json", false) != null);
-    try std.testing.expect(lanShareDenial(&l, reg, "GET", "/", "", "application/json", false) != null);
+    try std.testing.expect(lanShareDenial(&l, reg, "GET", "/health", "", false) == null);
+    try std.testing.expect(lanShareDenial(&l, reg, "GET", "/v1/models", "", false) == null);
+    try std.testing.expect(lanShareDenial(&l, reg, "OPTIONS", "/v1/messages", "", false) == null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/load-model", "", false) != null);
+    try std.testing.expect(lanShareDenial(&l, reg, "GET", "/metrics", "", false) != null);
+    try std.testing.expect(lanShareDenial(&l, reg, "GET", "/", "", false) != null);
 
     // Shared model allowed; unshared denied — on chat AND media surfaces.
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "{\"model\":\"gemma-4-e4b-it-4bit\"}", "application/json", false) == null);
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "{\"model\":\"qwen3.6-27b\"}", "application/json", false) != null);
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/images/generations", "{\"model\":\"qwen3.6-27b\"}", "application/json", false) != null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "gemma-4-e4b-it-4bit", false) == null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "qwen3.6-27b", false) != null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/images/generations", "qwen3.6-27b", false) != null);
 
     // Omitted / unknown ids resolve to the default model exactly like
     // dispatch will — here the default is shared, so both pass.
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "{}", "application/json", false) == null);
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "{\"model\":\"gpt-4\"}", "application/json", false) == null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "", false) == null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "gpt-4", false) == null);
     // A PATH names its own entry, never the default: the unshared model's dir is denied.
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "{\"model\":\"/m/q\"}", "application/json", false) != null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "/m/q", false) != null);
     // A `+glp` id is its base model's: an unshared one stays denied, never read as an unknown name.
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "{\"model\":\"qwen3.6-27b+glp\"}", "application/json", false) != null);
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "{\"model\":\"gemma-4-e4b-it-4bit+glp\"}", "application/json", false) == null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "qwen3.6-27b+glp", false) != null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "gemma-4-e4b-it-4bit+glp", false) == null);
 
     // @peer ids: a DIRECT client (not tunneled) may initiate the single hop —
     // the old blanket deny also 403'd the agent-sandbox guest, which reaches
     // this host over the VM NAT interface. A request that
     // ARRIVED through a peer's tunnel never hops again (the multi-hop bound).
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "{\"model\":\"x@peer\"}", "application/json", false) == null);
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "{\"model\":\"x@peer\"}", "application/json", true) != null);
-
-    // `/v1/images/edits` is model_gated but its body is multipart, so a
-    // JSON-only scan reads NO id and every edit silently gets default-model
-    // semantics — the gate would then disagree with what dispatch runs, which
-    // is the one thing this function promises it never does.
-    const mp_ct = "multipart/form-data; boundary=B";
-    const mp_unshared = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nqwen3.6-27b\r\n--B--\r\n";
-    const mp_shared = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngemma-4-e4b-it-4bit\r\n--B--\r\n";
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/images/edits", mp_unshared, mp_ct, false) != null);
-    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/images/edits", mp_shared, mp_ct, false) == null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "x@peer", false) == null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "x@peer", true) != null);
 }
 
 test "isTunneledRequest keys on the lan.tunnel marker header, case-insensitive" {

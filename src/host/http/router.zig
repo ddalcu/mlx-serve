@@ -303,13 +303,22 @@ pub fn handleConnection(
         }
     }
 
+    // The requested model is read once, so the LAN gate judges exactly what dispatch runs. It comes from the RAW body,
+    // where Swift writes `org/repo` as `org\/repo`: unescaped here for every consumer below.
+    var model_id_buf: [512]u8 = undefined;
+    var query_model_buf: [512]u8 = undefined;
+    // The proxies splice over the value as written, so they also get the raw slice.
+    const body_model = if (isBinaryBodyRoute(path)) null else parseModelFromRequest(request_body, request_content_type);
+    const query_model = if (body_model == null) queryModel(&query_model_buf, raw_path) else null;
+    var requested_model_id = lan_mod.unescapeJsonSlashes(&model_id_buf, body_model orelse query_model orelse "");
+
     // ── LAN sharing gate. With sharing ON and no --api-key set, a non-loopback
     //    client gets exactly the shared inference surface: allowlisted routes
     //    (lan.routeClass) on shared models only. With a key set, unauthorized
     //    non-loopback requests already died above and key-holders keep full
     //    access — so this gate only exists in keyless mode.
     if (!cache_internal and lanGateApplies(stream)) {
-        if (lanShareDenial(http_server.g_lan.?, registry, method, path, request_body, request_content_type, isTunneledRequest(request[0..header_end_pos]))) |denial| {
+        if (lanShareDenial(http_server.g_lan.?, registry, method, path, requested_model_id, isTunneledRequest(request[0..header_end_pos]))) |denial| {
             log.debug("{s} {s} -> 403 (lan: {s})\n", .{ method, path, denial });
             try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", denial, 403);
             return;
@@ -497,20 +506,6 @@ pub fn handleConnection(
     // names like "gpt-4" or "claude-opus-4-x" expecting the local server to
     // just respond with whatever it has loaded; the multi-model registry's
     // strict-id semantics are opt-in by sending an id we registered.
-    // Swift's JSON writers escape '/' as '\\/' (Foundation does this
-    // unconditionally, both JSONSerialization and JSONEncoder). That is legal
-    // JSON, but the id is read out of the RAW body, so an HF-style `org/repo`
-    // id arrived as `Runpod\\/FLUX.2-…`, matched nothing in the registry, and
-    // silently fell through to the default model — a 400 "does not support
-    // this media modality" on the gen endpoints, and a wrong-model answer on
-    // chat (live from the iPhone app). Canonicalise once, here,
-    // so every consumer below (proxy, peek, ensureLoaded) sees the real id.
-    var model_id_buf: [512]u8 = undefined;
-    var query_model_buf: [512]u8 = undefined;
-    // The proxies splice over the value as written, so they also get the raw slice.
-    const body_model = if (isBinaryBodyRoute(path)) null else parseModelFromRequest(request_body, request_content_type);
-    const query_model = if (body_model == null) queryModel(&query_model_buf, raw_path) else null;
-    var requested_model_id = lan_mod.unescapeJsonSlashes(&model_id_buf, body_model orelse query_model orelse "");
     // ── LAN-discovered remote model (`<id>@<peer>`) → proxy the request to
     //    its host byte-for-byte, model field rewritten to the bare id.
     //    Any DIRECT client may initiate the hop (loopback app, the
@@ -1196,6 +1191,59 @@ test "an unauthenticated POST under --api-key-strict is refused before its body 
     try std.testing.expect(std.mem.startsWith(u8, chat, "HTTP/1.1 401"));
     const form = try keylessStrictReply("POST / HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 104857600\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, form, "HTTP/1.1 401"));
+}
+
+test "the LAN share gate judges the model dispatch runs, ?model= included" {
+    const a = std.testing.allocator;
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 3, 0, null);
+    defer reg.deinit();
+    _ = try reg.registerStub("open", "/m/open", 1);
+    _ = try reg.registerStub("private", "/m/private", 1);
+    try reg.setDefault("open");
+    var l = lan_mod.Lan{ .alloc = a, .port = 0, .discover = false, .peers = .init(a), .known = .init(a), .share = try lan_mod.SharedSet.parse(a, "open") };
+    defer {
+        l.share.?.deinit(a);
+        l.peers.deinit();
+        l.known.deinit();
+    }
+    // Every request here is answered before the scheduler is used.
+    var sch: @import("../gpu_thread/scheduler.zig").Scheduler = undefined;
+    const prev = .{ http_server.global_registry, http_server.launch().global_scheduler, http_server.g_lan, http_server.g_api_key };
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.launch().global_scheduler = prev[1];
+        http_server.g_lan = prev[2];
+        http_server.g_api_key = prev[3];
+    }
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = &sch;
+    http_server.g_lan = &l;
+    http_server.g_api_key = null;
+
+    // `{}` earns a 400 from dispatch without loading anything: a 400 means the gate let it through.
+    const json = "application/json";
+    const Case = struct { target: []const u8, content_type: []const u8 = json, body: []const u8 = "{}", status: []const u8 };
+    for ([_]Case{
+        .{ .target = "/v1/chat/completions?model=private", .status = "HTTP/1.1 403" },
+        .{ .target = "/v1/chat/completions?model=open", .status = "HTTP/1.1 400" },
+        .{ .target = "/v1/chat/completions", .status = "HTTP/1.1 400" },
+        .{ .target = "/v1/images/edits", .content_type = "multipart/form-data; boundary=B", .body = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nprivate\r\n--B--\r\n", .status = "HTTP/1.1 403" },
+    }) |case| {
+        var req_buf: [512]u8 = undefined;
+        const req = try std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ case.target, case.content_type, case.body.len, case.body });
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 5 }, .port = 0 } } } }, std.testing.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+        _ = std.c.send(sv[1], req.ptr, req.len, 0);
+        try handleConnection(a, &conn);
+        try conn.flush();
+        var buf: [2048]u8 = undefined;
+        const n: usize = @intCast(@max(std.c.recv(sv[1], &buf, buf.len, std.c.MSG.DONTWAIT), 0));
+        try std.testing.expectEqualStrings(case.status, buf[0..@min(n, case.status.len)]);
+    }
 }
 
 test "cache transfer routes accept bodies above 512 MiB under the 4 GiB ceiling" {
