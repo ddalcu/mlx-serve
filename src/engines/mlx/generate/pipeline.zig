@@ -181,16 +181,18 @@ pub const ForcedCommit = struct {
     /// regular tick to publish.
     emitted: []const u32,
     stopped: bool,
-    /// The forward's DFlash taps joined the assistant context: DFlash may keep drafting.
-    dflash_synced: bool = false,
+    /// The bound drafter saw the span (DFlash taps, a drafter's hidden, an MTP head's history): it may keep drafting.
+    synced: bool = false,
 };
 
 /// Commit `forced` through the model as ONE multi-token forward, from any
 /// of the three inter-tick states (pipelined, spec exit, shim-seeded), and
 /// leave the generator in the shim-seeded state a regular `next()` reads.
-/// A bound DFlash drafter's taps for the span are parked (`ForcedCommit.dflash_synced`).
+/// The bound drafter is kept in step with the span where it can be (`ForcedCommit.synced`).
 pub fn commitForcedTokens(self: *Generator, allocator: std.mem.Allocator, forced: []const u32) !ForcedCommit {
     std.debug.assert(forced.len > 0);
+    // A pipelined step's token was forwarded without a hidden capture: `last_hidden` is behind it.
+    const hidden_current = !self.has_pending_token;
     var emitted = std.ArrayList(u32).empty;
     errdefer emitted.deinit(allocator);
     var input = std.ArrayList(u32).empty;
@@ -223,10 +225,25 @@ pub fn commitForcedTokens(self: *Generator, allocator: std.mem.Allocator, forced
     self.consecutive_pad = 0;
     self.loop_guard_start = self.generated_ids.items.len;
 
-    const ids_i32 = try allocator.alloc(i32, input.items.len);
+    const synced = try forwardSpan(self, allocator, input.items, hidden_current);
+    self.next_token_id = forced[forced.len - 1];
+    return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = false, .synced = synced };
+}
+
+/// From the spec-exit state (`next_token_id` decided, not in the cache), forward it and leave its successor's
+/// logits pending, unpublished, as the pipeline would. True = the bound drafter saw it (`ForcedCommit.synced`).
+pub fn seedPendingLogits(self: *Generator, allocator: std.mem.Allocator) !bool {
+    std.debug.assert(!self.has_pending_token and !self.has_pending_logits);
+    return forwardSpan(self, allocator, &.{self.next_token_id}, true);
+}
+
+/// Forward `input` into the cache as ONE span, leaving the last row's logits pending. `hidden_current` = `last_hidden`
+/// is the row before `input[0]`. True = the bound drafter saw the span.
+fn forwardSpan(self: *Generator, allocator: std.mem.Allocator, input: []const u32, hidden_current: bool) !bool {
+    const ids_i32 = try allocator.alloc(i32, input.len);
     defer allocator.free(ids_i32);
-    for (input.items, 0..) |t, i| ids_i32[i] = @intCast(t);
-    const shape = [_]c_int{ 1, @intCast(input.items.len) };
+    for (input, 0..) |t, i| ids_i32[i] = @intCast(t);
+    const shape = [_]c_int{ 1, @intCast(input.len) };
     const tok_input = mlx.mlx_array_new_data(ids_i32.ptr, &shape, 2, .int32);
     defer _ = mlx.mlx_array_free(tok_input);
     const dflash_live = self.dflash != null and self.dflash_ctx != null and !self.spec_disabled_runtime;
@@ -241,8 +258,21 @@ pub fn commitForcedTokens(self: *Generator, allocator: std.mem.Allocator, forced
         self.ctx.capture_layers = &cl;
         self.ctx.capture_ssm_seq = false; // a forced span never rolls back
     }
+    // A drafter seeds its next round from the last row's hidden; an MTP head that keeps a history takes every row.
+    const drafter_live = self.drafter != null and !self.spec_disabled_runtime and hidden_current and self.has_last_hidden;
+    const head_joins = hidden_current and self.mtpSpanJoinsHistory();
+    var hidden = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hidden);
+    var hidden_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hidden_all);
+    const saved_hidden = self.ctx.capture_hidden;
+    const saved_all = self.ctx.capture_hidden_all;
+    if (drafter_live or head_joins) self.ctx.capture_hidden = &hidden;
+    if (head_joins) self.ctx.capture_hidden_all = &hidden_all;
     const forward = self.xfm.forwardWith(&self.ctx, tok_input);
     self.ctx.capture_layers = null;
+    self.ctx.capture_hidden = saved_hidden;
+    self.ctx.capture_hidden_all = saved_all;
     const all_logits = try forward;
     defer _ = mlx.mlx_array_free(all_logits);
     const shp = mlx.getShape(all_logits);
@@ -258,10 +288,17 @@ pub fn commitForcedTokens(self: *Generator, allocator: std.mem.Allocator, forced
     _ = mlx.mlx_vector_array_free(vec);
     self.pending_logits = logits;
     self.has_pending_logits = true;
-    self.next_token_id = forced[forced.len - 1];
     self.mtp_hidden_stale = true;
-    if (dflash_live) try self.dflashPark(allocator, caps, @intCast(input.items.len));
-    return .{ .emitted = try emitted.toOwnedSlice(allocator), .stopped = false, .dflash_synced = dflash_live };
+    if (dflash_live) try self.dflashPark(allocator, caps, @intCast(input.len));
+    if (head_joins) try self.mtpJoinHistory(allocator, input, hidden_all);
+    if (drafter_live or head_joins) {
+        _ = mlx.mlx_array_free(self.last_hidden);
+        self.last_hidden = hidden;
+        hidden = mlx.mlx_array_new();
+    }
+    if (self.dflash != null) return dflash_live;
+    if (self.drafter != null) return drafter_live;
+    return head_joins;
 }
 
 /// The ONE place a partial accept rolls recurrent state back from the verify capture:

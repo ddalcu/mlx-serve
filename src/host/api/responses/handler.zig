@@ -36,6 +36,7 @@ const getTimeoutNs = @import("../../http/server.zig").getTimeoutNs;
 const Utf8Carry = @import("../tokenize.zig").Utf8Carry;
 const armThinkBound = @import("../../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../../chat/reasoning/request.zig").armToolForce;
+const armToolNameWindow = @import("../../chat/reasoning/request.zig").armToolNameWindow;
 const promptOpensMuseHeader = @import("../../chat/reasoning/request.zig").promptOpensMuseHeader;
 const resolveReasoningProtocol = @import("../../chat/reasoning/request.zig").resolveReasoningProtocol;
 const DEFAULT_STRUCTURED_OUTPUT_MAX_TOKENS = @import("store.zig").DEFAULT_STRUCTURED_OUTPUT_MAX_TOKENS;
@@ -756,6 +757,13 @@ fn handleResponsesInner(
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, if (active_has_tools) tool_choice.forced else null);
     defer if (tool_force) |tf| allocator.free(tf.forced);
     if (tool_force) |*tf| sampling.tool_force = tf;
+    var name_arena = std.heap.ArenaAllocator.init(allocator);
+    defer name_arena.deinit();
+    var alias_names: std.ArrayList([]const u8) = .empty;
+    var alias_keys = namespace_aliases.aliases.keyIterator();
+    while (alias_keys.next()) |k| try alias_names.append(name_arena.allocator(), k.*);
+    var tool_window = armToolNameWindow(allocator, name_arena.allocator(), stream.io, lm, tok, active_tools_json, alias_names.items);
+    if (tool_window) |*w| sampling.tool_window = w;
 
     // ── pre-allocate response id (used in streaming envelopes too) ──
     const resp_id = try responses_mod.makeId(stream.io, allocator, "resp");

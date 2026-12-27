@@ -164,6 +164,56 @@ pub fn mtpResumeAfterForced(self: *Generator, allocator: std.mem.Allocator) !boo
     return true;
 }
 
+/// May a plain span (forced tokens, a tool-call name window) join the head's history? Only an M-RoPE request's head,
+/// which cannot re-seed (`mtpResumeAfterForced`), between rounds; a group's workers do not hold the trunk rows.
+pub fn mtpSpanJoinsHistory(self: *const Generator) bool {
+    const head = self.mtp orelse return false;
+    if (self.mtp_cache == null or self.ctx.mrope_pos == null) return false;
+    const keeps = switch (head) {
+        .qwen, .qwen4 => true,
+        .plugin => |h| !h.onRanks(),
+    };
+    return keeps and self.has_last_hidden and !self.spec_disabled_runtime and !self.mtp_planner_owned and
+        !self.mtp_adaptive.sticky_serial and self.mtp_serial_exit == .none and self.mtp_serial_left == 0;
+}
+
+/// Append a plain span to the head's history as committed rows, each id beside the hidden of the row before it
+/// (`last_hidden`, then the span's own `hidden_all`), so the next round drafts with no gap (an M-RoPE head needs it).
+pub fn mtpJoinHistory(self: *Generator, allocator: std.mem.Allocator, ids: []const u32, hidden_all: mlx.mlx_array) !void {
+    const s = self.xfm.s;
+    const mc = &self.mtp_cache.?;
+    // A cross-round pre-draft left draft rows past the committed end: drop them before the stash lands.
+    const keep = self.mtpCommittedHistoryLen();
+    try self.mtpDetachHead(allocator, false);
+    try mc.truncate(keep, s);
+    try self.mtpApplyStash();
+    const ids_i32 = try allocator.alloc(i32, ids.len);
+    defer allocator.free(ids_i32);
+    for (ids, ids_i32) |t, *o| o.* = @intCast(t);
+    const id_arr = mlx.mlx_array_new_data(ids_i32.ptr, &[_]c_int{@intCast(ids.len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(id_arr);
+    var hidden = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hidden);
+    if (ids.len == 1) {
+        try mlx.check(mlx.mlx_array_set(&hidden, self.last_hidden));
+    } else {
+        const h = mlx.getShape(hidden_all)[2];
+        var before = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(before);
+        try mlx.check(mlx.mlx_slice(&before, hidden_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(ids.len - 1), h }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        _ = mlx.mlx_vector_array_append_value(vec, self.last_hidden);
+        _ = mlx.mlx_vector_array_append_value(vec, before);
+        try mlx.check(mlx.mlx_concatenate_axis(&hidden, vec, 1, s));
+    }
+    // A committed-history append, as `mtpApplyStash`: the mixer and the vocab projection are dead work.
+    const out = try self.mtp.?.forward(self.xfm, mc, id_arr, hidden, @intCast(mc.step()), .none, self.mtpMropeContext(), ids);
+    if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
+    if (out.hidden_next.ctx != null) _ = mlx.mlx_array_free(out.hidden_next);
+    if (out.rerank_x.ctx != null) _ = mlx.mlx_array_free(out.rerank_x);
+}
+
 pub fn mtpSerialOneToken(allocator: std.mem.Allocator, tok: u32) !DrafterStepResult {
     const tokens = try allocator.alloc(u32, 1);
     tokens[0] = tok;

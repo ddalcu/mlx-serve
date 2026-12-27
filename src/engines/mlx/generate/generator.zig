@@ -183,6 +183,9 @@ pub const Generator = struct {
     /// chokepoint when the request samples (temp ≥ 0.01, top_k ≠ 1) and the
     /// stochastic arm isn't env-killed; meaningless unless `dspark_enabled`.
     dspark_stochastic: bool = false,
+    /// A DSpark round's stop ids when a tool-call name window is armed: the eos ids and the call opener, which a round
+    /// leaves pending so the window samples what follows it. Null = `eos_token_ids`.
+    dspark_stops: ?[]u32 = null,
     /// The stochastic arm's typical pair (`dspark.Rule.typical`, LOSSY: the request's `mtp_acceptance`, or a served
     /// drafter's `default_typical`), null for the exact rule. Copied drafts keep the exact rule whatever it is
     /// (`dspark.draftRule`).
@@ -665,6 +668,7 @@ pub const Generator = struct {
             _ = mlx.mlx_array_free(self.last_hidden);
             self.has_last_hidden = false;
         }
+        if (self.dspark_stops) |st| allocator.free(st);
         if (self.speech) |st| {
             st.deinit();
             st.a.destroy(st);
@@ -779,6 +783,7 @@ pub const Generator = struct {
     pub const drainPipelineForSpec = @import("pipeline.zig").drainPipelineForSpec;
     pub const ForcedCommit = @import("pipeline.zig").ForcedCommit;
     pub const commitForcedTokens = @import("pipeline.zig").commitForcedTokens;
+    pub const seedPendingLogits = @import("pipeline.zig").seedPendingLogits;
     pub const PldStepResult = @import("../spec/pld.zig").PldStepResult;
     pub const nextDspark = @import("../spec/dspark.zig").nextDspark;
     pub const dsparkCopyStep = @import("../spec/dspark.zig").dsparkCopyStep;
@@ -894,6 +899,8 @@ pub const Generator = struct {
     pub const mtpGroupPreDraft = @import("../spec/mtp/serial.zig").mtpGroupPreDraft;
     pub const mtpSerialMayResume = @import("../spec/mtp/serial.zig").mtpSerialMayResume;
     pub const mtpResumeAfterForced = @import("../spec/mtp/serial.zig").mtpResumeAfterForced;
+    pub const mtpSpanJoinsHistory = @import("../spec/mtp/serial.zig").mtpSpanJoinsHistory;
+    pub const mtpJoinHistory = @import("../spec/mtp/serial.zig").mtpJoinHistory;
     pub const mtpDetachHead = @import("../spec/mtp/serial.zig").mtpDetachHead;
     pub const mtpApplyStash = @import("../spec/mtp/serial.zig").mtpApplyStash;
     const mtpSerialOneToken = @import("../spec/mtp/serial.zig").mtpSerialOneToken;
@@ -1139,6 +1146,18 @@ pub const Generator = struct {
         if (tt == self.answer_temperature) return null;
         const tb = self.sampling.think_bound orelse return null;
         return tb.phaseChangeIndex(pending, drafts);
+    }
+
+    /// A DSpark round's stop ids: the eos ids, plus the call opener when a name window is armed.
+    pub fn dsparkStops(self: *const Generator) []const u32 {
+        return self.dspark_stops orelse self.eos_token_ids;
+    }
+
+    /// The first of a round's accepted drafts that opens a tool call under a name window: the round stops there
+    /// with the opener pending, so the window samples what follows it (`toolNameTick`).
+    pub fn toolOpenerCut(self: *const Generator, drafts: []const u32) ?usize {
+        const w = self.sampling.tool_window orelse return null;
+        return std.mem.indexOfScalar(u32, drafts, w.opener_id);
     }
 
     /// Whether `pending` flips `in_think` under an active split thinking temperature.

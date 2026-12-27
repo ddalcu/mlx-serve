@@ -1169,6 +1169,12 @@ pub fn initWithOptions(
             .pld_enabled = pld_active,
             .dspark_enabled = dspark_active,
             .dspark_stochastic = dspark_stochastic,
+            .dspark_stops = if (!dspark_active) null else if (sampling_in.tool_window) |w| blk: {
+                const st = try allocator.alloc(u32, eos_token_ids.len + 1);
+                @memcpy(st[0..eos_token_ids.len], eos_token_ids);
+                st[eos_token_ids.len] = w.opener_id;
+                break :blk st;
+            } else null,
             .dspark_typical = dspark_typical,
             // A streamed EXL3 bank verifies the whole block on a greedy request: its verify costs about a plain tick.
             // A plugin's drafter runs the rounds its load's ladder prices; a load not timed yet decodes plainly. One that
