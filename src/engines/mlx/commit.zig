@@ -300,8 +300,6 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         publishHotCacheResidency(sch);
         return;
     };
-    // The KV cache keys no variant: a slot that ran one leaves nothing there.
-    if (slot.cache_variant != 0) return;
     const gen_ptr = if (slot.legacy_gen) |*g| g else {
         // A Generator-less slot whose cache is non-empty is a prefill the
         // client disconnected from mid-chunk-loop: initWithOptions threw
@@ -1153,4 +1151,63 @@ test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and
 
     try runCase(a, s, false);
     try runCase(a, s, true);
+}
+
+// A cache variant's KV, in RAM or on SSD, serves that variant's requests and no other's.
+test "commitSlotIfApplicable: a variant's KV is reused under that variant only" {
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path: [512]u8 = undefined;
+    const base = path[0..try tmp.dir.realPath(testing.io, &path)];
+
+    var prompt: [600]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(i + 1);
+    var lm: @import("../../host/registry/registry.zig").LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    var cfg: @import("../../sdk/config/model.zig").ModelConfig = .{};
+    cfg.num_hidden_layers = 1;
+    var sch = cacheScheduler(a);
+    // A group's hash fills all 64 bits.
+    const group: u64 = 0xfedc_ba98_7654_3210;
+    const cases = [_]struct { group: u64, adapter: u64, hit: bool }{
+        .{ .group = 0, .adapter = 0, .hit = false },
+        .{ .group = group + 1, .adapter = 0, .hit = false },
+        .{ .group = 0, .adapter = 9, .hit = false },
+        .{ .group = group, .adapter = 0, .hit = true },
+    };
+    // The second boot starts with an empty RAM cache and reads the SSD tier.
+    for (0..2) |boot| {
+        var hc = prefix_cache_mod.HotPrefixCache.init(a, 4);
+        defer hc.deinit();
+        hc.ssd_first = true;
+        hc.disk = try @import("cache/ssd/disk_tier.zig").DiskTier.init(a, testing.io, base, "fp-variant", 0, 128);
+        lm.prefix_cache = &hc;
+        var params: @import("scheduler/params.zig").SubmitParams = .{ .model = &lm, .prompt_ids = &prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .cache_group = group };
+        if (boot == 0) {
+            const slot = try Slot.init(a, testing.io, &cfg, params, .dense);
+            defer slot.deinit();
+            var k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k);
+            try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 1, prompt.len, 4 }, 4, .float32, s));
+            var view = try slot.cache.update(0, k, k, s, 0);
+            view.deinit();
+            slot.cancelled_prefill.forwarded = prompt.len;
+            commitSlotIfApplicable(&sch, slot);
+            hc.flushPendingDisk(s);
+        }
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        for (cases) |c| {
+            params.cache_group = c.group;
+            params.adapter_id = c.adapter;
+            const slot = try Slot.init(a, testing.io, &cfg, params, .dense);
+            defer slot.deinit();
+            // Admission's estimate of what is left to read keys the RAM entry the same way.
+            if (boot == 0) try testing.expectEqual(c.hit, @import("prefill_interleave.zig").slotUncachedTail(slot) < prompt.len);
+            const restored = try hc.lookupAndRestore(&slot.cache, &slot.moe_seq_offset, null, s, &prompt, false, &.{}, null, null);
+            try testing.expectEqual(c.hit, restored.matched > 0);
+        }
+    }
 }

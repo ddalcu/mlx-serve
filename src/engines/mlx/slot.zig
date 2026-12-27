@@ -413,6 +413,10 @@ pub const Slot = struct {
             .priority = params.priority,
         };
 
+        // A module cache keys its variant on its entries; the server's own KV keys it in the config its rows carry.
+        const module = if (params.model.transformer) |xfm| prefix_cache_mod.ModuleBinding.init(xfm) != null else false;
+        if (!module) slot.cache.config.variant = slot.cache_variant;
+
         // ForwardCtx points at fields owned by `slot` — must outlive the
         // Generator. The slot is heap-allocated so addresses are stable
         // until `complete` frees it.
@@ -487,7 +491,6 @@ pub const Slot = struct {
     pub fn cacheLookup(self: *const Slot) ?prefix_cache_mod.HotPrefixCache.Lookup {
         if (self.prefix_cache == null or self.skip_prefix_cache or self.cancelled.load(.acquire)) return null;
         const binding = if (self.model.transformer) |xfm| prefix_cache_mod.ModuleBinding.forVariant(xfm, self.cache_variant) else null;
-        if (binding == null and self.cache_variant != 0) return null;
         return .{ .ids = self.full_prompt, .binding = binding, .has_tools = self.has_tools, .media = self.media, .media_rows = self.vision_embeddings, .quant_config = self.cache.config, .hybrid = self.ssm_entries != null };
     }
 

@@ -3858,6 +3858,8 @@ pub const DiskTier = struct {
     /// downgrade discard the whole tier. v6 = inherited chunks, v5 = the MTP head's QSA half.
     fn metaVersionFor(e: IndexEntry) u8 {
         if (e.kind == .module) return 10;
+        // v12 = a cache variant's rows: an older reader would serve them to any request.
+        if (e.quant.variant != 0) return 12;
         // v11 = ring layers missing from the chunks before `ring.from`: an older reader would restore them short.
         if (e.ring != null) return 11;
         // v9 = media-keyed identity: an older reader must NOT load these into
@@ -3902,6 +3904,8 @@ pub const DiskTier = struct {
             try out.print(a, "{{\"pos\":{d},\"bytes\":{d}}}", .{ pos, sz });
         }
         try out.appendSlice(a, "]");
+        // Signed decimal, as media keys below: the reader yields a signed integer.
+        if (e.quant.variant != 0) try out.print(a, ",\"variant\":{d}", .{@as(i64, @bitCast(e.quant.variant))});
         if (e.qsa_history_rows > 0 or e.qsa_history_bytes > 0) {
             try out.print(a, ",\"qsa_history\":{{\"bytes\":{d},\"rows\":{d},\"inherited\":{}}}", .{
                 e.qsa_history_bytes,
@@ -4095,8 +4099,8 @@ pub const DiskTier = struct {
         // v9 adds media spans (meta "media"). A v9 entry read by an older binary
         // fails that binary's gate and is dropped — the honest outcome for
         // media-keyed rows, never a token-only restore past a placeholder.
-        if (version < 2 or version > 11) return null;
-        const ring: ?RingMeta = if (version == 11) (parseRingMeta(obj) orelse return null) else null;
+        if (version < 2 or version > 12) return null;
+        const ring: ?RingMeta = if (version == 11 or obj.contains("ring")) (parseRingMeta(obj) orelse return null) else null;
         // v6: the leading `inherited_chunks` chunk files are hard links into a donor's.
         const inherited_rec: u64 = jsonU64(obj, "inherited_chunks") orelse 0;
         var kv_len = jsonU64(obj, "kv_len") orelse return null;
@@ -4112,7 +4116,8 @@ pub const DiskTier = struct {
         if (chunk_tokens != self.chunk_tokens) return null;
         if (kv_len == 0 or kv_len > n_tokens) return null;
 
-        const quant = manifestQuant(obj) orelse return null;
+        var quant = manifestQuant(obj) orelse return null;
+        if (version == 12) quant.variant = @bitCast(jsonInt(i64, obj, "variant") orelse return null);
 
         const n_chunks: u64 = (kv_len + chunk_tokens - 1) / chunk_tokens;
         if (chunk_bytes_v.array.items.len != n_chunks) return null;

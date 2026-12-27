@@ -4180,7 +4180,9 @@ pub const HotPrefixCache = struct {
         if (self.pending_disk) |*old| {
             // A commit that extends the pending prefix covers it; another session's is parked for
             // the flushes to finish. At most one waits: an older one still parked is dropped.
-            if (old.has_tools != has_tools or !std.mem.startsWith(u32, tokens, old.tokens)) {
+            if (old.has_tools != has_tools or !std.meta.eql(old.snapshot.config, source_cache.config) or
+                !std.mem.startsWith(u32, tokens, old.tokens))
+            {
                 if (self.finishing_disk) |*f| {
                     log.info("  [disk-cache] dropped an unfinished {d}-token snapshot for a newer session's\n", .{f.tokens.len});
                     f.deinit(self.allocator);
@@ -4592,6 +4594,7 @@ pub const HotPrefixCache = struct {
 
     fn nativeSupersedes(newer: *const Entry, older: *const Entry, chunk: usize) bool {
         if (newer == older or newer.module != null or newer.has_tools != older.has_tools) return false;
+        if (!std.meta.eql(newer.quant_config, older.quant_config)) return false;
         if (lastRead(newer) < lastRead(older) or newer.tokens.len < older.tokens.len) return false;
         const shared = std.mem.indexOfDiff(u32, newer.tokens, older.tokens) orelse older.tokens.len;
         return shared + chunk > older.tokens.len;
@@ -6271,6 +6274,32 @@ test "HotPrefixCache: disk-only commit persists the full prefix and retains no R
     }
 }
 
+test "HotPrefixCache: SSD-only, another variant's commit keeps the pending record" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    hc.ssd_first = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-pending-variant", 0, 128);
+    hc.disk.?.ssd_first = true;
+    hc.disk.?.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+    defer hc.deinit();
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 2, 600);
+    var ids: [600]u32 = undefined;
+    for (&ids, 0..) |*x, i| x.* = @intCast(i + 7);
+
+    _ = try hc.commit(&cache, &ids, false);
+    cache.config.variant = 5;
+    _ = try hc.commit(&cache, &ids, false);
+    for (0..8) |_| hc.flushPendingDisk(s);
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+}
+
 test "HotPrefixCache: SSD-only LFM2 conv state survives background flush and restart" {
     const a = testing.allocator;
     const io = testing.io;
@@ -6456,6 +6485,34 @@ test "HotPrefixCache: a native record is written once its conversation goes quie
     var d = b;
     d[0] = 6;
     _ = try hc.commit(&cache, &d, false);
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+}
+
+test "HotPrefixCache: a newer record of another variant leaves an owed one its SSD write" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-variant", 0, 128);
+    defer hc.deinit();
+    hc.native_quiet_ms = 60_000;
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 2, 600);
+    var ids: [600]u32 = undefined;
+    for (&ids, 0..) |*x, i| x.* = @intCast(i + 7);
+
+    _ = try hc.commit(&cache, &ids, false);
+    cache.config.variant = 5;
+    _ = try hc.commit(&cache, &ids, false);
+    hc.flushPendingDisk(s);
+    for (hc.entries.items) |*e| e.touched_ms -= 60_001;
+    if (hc.pending_disk) |*p| p.captured_ms -= 60_001;
+    var n: usize = 0;
+    while (hc.disk_dirty and n < 16) : (n += 1) _ = hc.flushOwedSlice(s);
     try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
 }
 
