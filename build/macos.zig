@@ -25,6 +25,9 @@ pub const Graph = struct {
     test_contracts_mod: *std.Build.Module,
 
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, units: bool) Graph {
+        // app/build.sh and release.yml pass -Dversion to keep the server and app bundle in sync.
+        // Direct Zig builds use the nearest reachable release tag, like scripts/dev-version.sh,
+        // so the app can find the matching plugin kit from the server's version.
         const version = config.Version.resolve(b);
         const mas = b.option(bool, "mas", "MAS build (no curl/model-pull subprocess)") orelse false;
 

@@ -106,6 +106,9 @@ pub fn copyUnitImports(unit: *std.Build.Module, exe: *std.Build.Module, root: []
     }
 }
 
+/// The checked-in app/Info.plist supplies CFBundleShortVersionString as a fallback
+/// when Git cannot identify a release tag. Packaging stamps only the bundle copy,
+/// so the checked-in version can lag behind the latest release.
 pub fn readAppVersion(b: *std.Build) ?[]const u8 {
     const bytes = buildRootHandle(b).readFileAlloc(
         b.graph.io,
