@@ -47,6 +47,8 @@ pub fn readLlamaTag(b: *std.Build) ?[]const u8 {
     return if (trimmed.len == 0) null else b.dupe(trimmed);
 }
 
+/// Benchmarks need to distinguish commits between releases. Keep the revision in the
+/// CLI and startup logs so API clients and plugin kit filenames retain the release number.
 pub const Version = struct {
     release: []const u8,
     // Null for a stamped build, empty for source without Git metadata.
@@ -54,31 +56,46 @@ pub const Version = struct {
 
     pub fn resolve(b: *std.Build) Version {
         if (b.option([]const u8, "version", "Version string")) |v| return .{ .release = v };
+
         // Git tags, HEAD and tracked edits can change between incremental builds.
         b.graph.poisonCache();
         const fallback = readAppVersion(b) orelse "0.0.0-dev";
         const root = buildRootHandle(b);
         // An unpacked source archive can itself be inside someone else's repository.
         root.access(b.graph.io, ".git", .{}) catch return .{ .release = fallback, .revision = "" };
+
+        // Match scripts/dev-version.sh. Git's * also matches letters and extra dots,
+        // so exclude those tags before Git chooses the nearest release.
         const opts: std.Build.RunOptions = .{ .cwd = .{ .dir = root }, .stderr_behavior = .ignore };
-        const result = b.runFallible(&.{
-            "git",     "describe",              "--tags",    "--long",     "--always",  "--abbrev=12",
-            "--match", "v[0-9]*.[0-9]*.[0-9]*", "--exclude", "v*[!0-9.]*", "--exclude", "*.*.*.*",
+        const describe = b.runFallible(&.{
+            "git",       "describe",
+            "--tags",    "--long",
+            "--always",  "--abbrev=12",
+            "--match",   "v[0-9]*.[0-9]*.[0-9]*",
+            "--exclude", "v*[!0-9.]*",
+            "--exclude", "*.*.*.*",
         }, opts);
-        const label = switch (result) {
+        const label = switch (describe) {
             .success => |out| std.mem.trim(u8, out, " \t\r\n"),
             else => return .{ .release = fallback, .revision = "" },
         };
+
         // build-mlx.sh patches the pinned submodules in place. A different pin still counts as an edit.
-        const state: []const u8 = switch (b.runFallible(&.{ "git", "diff", "--quiet", "--ignore-submodules=dirty", "HEAD", "--" }, opts)) {
+        const diff = b.runFallible(&.{ "git", "diff", "--quiet", "--ignore-submodules=dirty", "HEAD", "--" }, opts);
+        const state: []const u8 = switch (diff) {
             .success => "",
             .bad_exit_code => |code| if (code == 1) "-dirty" else "-unknown",
             else => "-unknown",
         };
+
+        // --long gives vYY.M.N-<distance>-g<sha> even at a tag. Without a tag, --always gives just <sha>.
         const description = b.fmt("{s}{s}", .{ label, state });
-        // The tag globs admit v<digits>.<digits>.<digits>. --long puts -<distance>-g before the revision.
-        if (std.mem.lastIndexOf(u8, description, "-g")) |i| {
-            return .{ .release = std.mem.sliceTo(description[1..], '-'), .revision = description[i + 2 ..] };
+        const marker = "-g";
+        if (std.mem.lastIndexOf(u8, description, marker)) |index| {
+            return .{
+                .release = std.mem.sliceTo(description[1..], '-'),
+                .revision = description[index + marker.len ..],
+            };
         }
         return .{ .release = fallback, .revision = description };
     }

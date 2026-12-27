@@ -1,9 +1,10 @@
 #!/bin/bash
-# The version a build that cuts no release stamps: the newest release tag (vYY.M.N) behind HEAD, so the engine and the
-# plugin kit the app fetches for it match the source; the plist's version when the checkout has no such tag.
+# Use the nearest reachable release tag (vYY.M.N) so the app fetches the matching plugin kit.
+# Without a release tag, fall back to the version in the supplied plist.
 # Usage: dev-version.sh <repo> <Info.plist>
 set -euo pipefail
 tag=
+# An archive unpacked inside another checkout must not inherit its parent's tags.
 if [[ -e "$1/.git" ]]; then
     tag="$(git -C "$1" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' \
         --exclude 'v*[!0-9.]*' --exclude '*.*.*.*' 2>/dev/null || true)"
