@@ -24,11 +24,12 @@ pub fn normalize(a: std.mem.Allocator, s: []const u8) !?[]u8 {
     while (true) {
         const start = at -| 1;
         const end = firstAt(s, at, false) orelse s.len;
-        if (!std.unicode.utf8ValidateSlice(s[start..end])) {
+        const view = std.unicode.Utf8View.init(s[start..end]) catch {
             out.deinit(a);
             return null;
-        }
-        if (try normalizeWhole(a, s[start..end])) |n| {
+        };
+        const normalized = if (mayChange(view)) try normalizeWhole(a, view) else null;
+        if (normalized) |n| {
             defer a.free(n);
             try out.appendSlice(a, s[copied..start]);
             try out.appendSlice(a, n);
@@ -44,6 +45,32 @@ pub fn normalize(a: std.mem.Allocator, s: []const u8) !?[]u8 {
     return try out.toOwnedSlice(a);
 }
 
+/// A run can change only at a decomposition that won't recompose, a combining mark, or a composition's
+/// second character (including Hangul V and T). One bit per 32 code points; a hit just takes the full path.
+fn mayChange(view: std.unicode.Utf8View) bool {
+    const blocks = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        var bits = std.StaticBitSet(0x110000 / 32).empty;
+        var composites = std.StaticBitSet(0x110000).empty;
+        for (table.comp) |c| {
+            composites.set(c[2]);
+            bits.set(c[1] / 32);
+        }
+        for (table.decomp) |d| {
+            if (!composites.isSet(d[0])) bits.set(d[0] / 32);
+        }
+        for (table.ccc) |r| {
+            for (r[0] / 32..r[1] / 32 + 1) |b| bits.set(b);
+        }
+        for (V_BASE..V_BASE + V_COUNT) |cp| bits.set(cp / 32);
+        for (T_BASE + 1..T_BASE + T_COUNT) |cp| bits.set(cp / 32);
+        break :blk bits;
+    };
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| if (blocks.isSet(cp / 32)) return true;
+    return false;
+}
+
 /// The first index from `from` whose byte is non-ASCII (`high`) or ASCII (`!high`), sixteen bytes a compare.
 fn firstAt(s: []const u8, from: usize, high: bool) ?usize {
     const V = @Vector(16, u8);
@@ -57,12 +84,9 @@ fn firstAt(s: []const u8, from: usize, high: bool) ?usize {
     return null;
 }
 
-/// `normalize` of the whole of `s` at once.
-fn normalizeWhole(a: std.mem.Allocator, s: []const u8) !?[]u8 {
-    for (s) |b| {
-        if (b >= 0x80) break;
-    } else return null;
-    var view = std.unicode.Utf8View.init(s) catch return null;
+/// Normalize the whole view without the quick check.
+fn normalizeWhole(a: std.mem.Allocator, view: std.unicode.Utf8View) !?[]u8 {
+    const s = view.bytes;
     var cps: std.ArrayList(u21) = .empty;
     defer cps.deinit(a);
     var it = view.iterator();
@@ -183,7 +207,9 @@ test "nfc: composes, reorders marks, splits precomposed + mark, keeps exclusions
         .{ "\u{212B}", "\u{C5}" }, // singleton decomposition
         .{ "\u{958}", "\u{915}\u{93C}" }, // composition exclusion stays split
         .{ "か\u{3099}", "が" },
+        .{ "\u{9C7}\u{9BE}", "\u{9CB}" }, // both have combining class zero
         .{ "\u{1112}\u{1161}\u{11AB}", "한" },
+        .{ "하\u{11AB}", "한" },
         .{ "\u{301}e", "\u{301}e" }, // a leading mark does not compose
     };
     for (cases) |c| {
@@ -191,9 +217,11 @@ test "nfc: composes, reorders marks, splits precomposed + mark, keeps exclusions
         defer if (got.ptr != c[0].ptr) a.free(got);
         try std.testing.expectEqualStrings(c[1], got);
     }
-    // NFC already, ASCII, invalid UTF-8: unchanged, nothing allocated.
-    for ([_][]const u8{ "déjà vu", "plain ascii", "한국어", "\xff\xfe" }) |s|
-        try std.testing.expect((try normalize(a, s)) == null);
+}
+
+test "nfc: stable runs need no scratch allocation" {
+    for ([_][]const u8{ "déjà vu", "plain ascii", "한국어", "中文", "a→b", "\xff\xfe" }) |s|
+        try std.testing.expect((try normalize(std.testing.failing_allocator, s)) == null);
 }
 
 test "nfc: no composition takes an ASCII second, and ASCII has class 0 and no decomposition" {
@@ -207,9 +235,18 @@ test "nfc: no composition takes an ASCII second, and ASCII has class 0 and no de
 test "nfc: normalizing the non-ASCII stretches equals normalizing the whole text" {
     const a = std.testing.allocator;
     const pieces = [_][]const u8{
-        "a",       "e",         " ",          "\n",           "x1",     "\u{301}",  "\u{300}", "\u{323}", "\u{327}",
-        "\u{302}", "\u{E9}",    "\u{C5}",     "\u{212B}",     "\u{958}", "か",       "\u{3099}", "\u{1112}", "\u{1161}",
-        "\u{11AB}", "한",       "—",          "→",            "\u{1F600}", "\xff",   "\xe2\x80", "ß",       "\u{1EC7}",
+        "a",         "e",        " ",        "\n",       "x1",      "\u{301}", "\u{300}", "\u{323}", "\u{327}",
+        "\u{302}",   "\u{E9}",   "\u{C5}",   "\u{212B}", "\u{958}",
+        "か",
+        "\u{3099}",  "\u{1112}", "\u{1161}", "\u{11AB}",
+        "한",
+        "—",
+        "→",
+        "\u{1F600}", "\xff",     "\xe2\x80",
+        "ß",
+        "\u{1EC7}",
+        "하",
+        "\u{9C7}",   "\u{9BE}",
     };
     var prng = std.Random.DefaultPrng.init(0x0fc0);
     const r = prng.random();
@@ -225,7 +262,7 @@ test "nfc: normalizing the non-ASCII stretches equals normalizing the whole text
             n += p.len;
         }
         const s = buf[0..n];
-        const want = try normalizeWhole(a, s);
+        const want = if (std.unicode.Utf8View.init(s)) |view| try normalizeWhole(a, view) else |_| null;
         defer if (want) |w| a.free(w);
         const got = try normalize(a, s);
         defer if (got) |g| a.free(g);
