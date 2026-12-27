@@ -479,7 +479,7 @@ test "parseToolCalls: raw JSON / ATEM nesting with [TOOL_CALLS]" {
     }
     // Deferred fallback after unparsed `<function=` prose + raw JSON containing quoted `[TOOL_CALLS]` must NOT steal into Mistral.
     {
-        const text = "Use <function=foo> or JSON: {\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        const text = "Use <function=foo> or JSON:\n{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
         const calls = (try parseToolCalls(allocator, text)).?;
         defer freeParsedCalls(calls);
         try testing.expectEqual(@as(usize, 1), calls.len);

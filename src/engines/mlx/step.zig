@@ -187,6 +187,16 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
 /// A slot held this long stops what would start beside it: the live set drains and it runs.
 const HELD_DRAIN_AFTER_NS: u64 = 10 * std.time.ns_per_s;
 
+/// The head of `pending` that may be admitted: it ends at a slot held past the bound, so nothing newer starts.
+/// A media job's reserve does not drain, so its chat runs on. Caller holds `queue_mu`.
+pub fn admissiblePending(sch: *Scheduler) []*Slot {
+    if (sch.gen_reserve_bytes == 0) for (sch.pending.items, 1..) |s, end| {
+        const sw = s.held_sw orelse continue;
+        if (sw.read() >= HELD_DRAIN_AFTER_NS and !s.cancelled.load(.acquire)) return sch.pending.items[0..end];
+    };
+    return sch.pending.items;
+}
+
 /// Prefills an admitted batch in order; each slot holds `in_pass` and is listed in `sch.prefilling`.
 /// A slot held for memory goes back to `pending` and the rest are still tried: each is billed on its
 /// own, and the batch is sorted by uncached tail while the bill is cold. A slot held `drain_after_ns`
@@ -277,8 +287,9 @@ const BatchRun = struct {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
         // Past the slots this pass held back, which head `pending`.
-        const from = @min(run.n_held, sch.pending.items.len);
-        const i = for (sch.pending.items[from..], from..) |s, i| {
+        const waiting = admissiblePending(sch);
+        const from = @min(run.n_held, waiting.len);
+        const i = for (waiting[from..], from..) |s, i| {
             if (run.joins(sch, run.buf[0], s, &run.group_tokens, run.n_group)) break i;
         } else return false;
         const slot = sch.pending.orderedRemove(i);
@@ -409,8 +420,9 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         }
         var cand_buf: [MAX_BATCH_ROWS]AdmitCand = undefined;
         var cand_facts: [MAX_BATCH_ROWS]prefill_rows.Fact = undefined;
-        const n_cands = @min(sch.pending.items.len, cand_buf.len);
-        for (sch.pending.items[0..n_cands], 0..) |s, i| {
+        const waiting = admissiblePending(sch);
+        const n_cands = @min(waiting.len, cand_buf.len);
+        for (waiting[0..n_cands], 0..) |s, i| {
             cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotSingleFlight(sch.no_batched_decode, s) };
             cand_facts[i] = prefill_rows.factOf(s, sch.no_batched_decode);
         }
@@ -544,8 +556,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 5. Cull finished / errored / cancelled from `decoding`. The slot
     //    still belongs to its connection thread until that thread calls
     //    `complete`; we just stop touching it.
-    // A slot cancelled here by the engine (SIGTERM's `cancelAllInFlight`) tells its stream, whose reader waits on
-    // the stream, not the slot; a client's cancel reached the stream first. Sent past `queue_mu` (the stream locks).
+    // A cancelled slot finishes like any other, so its cache settles, and past `queue_mu` (the stream locks). One the
+    // engine cancelled (SIGTERM's `cancelAllInFlight`) tells its stream, whose reader waits on the stream, not the slot.
     var cancelled: [64]*Slot = undefined;
     var n_cancelled: usize = 0;
     const module_bytes = @import("cache/budget.zig").moduleStateBytes(sch);
@@ -575,11 +587,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         }
         publishLiveKvResidency(sch, null, module_bytes);
     }
-    for (cancelled[0..n_cancelled]) |s| {
-        @import("finish.zig").releasePluginSlot(s);
-        s.markFinished("cancelled");
-    }
-    if (n_cancelled > 0) @import("cache/budget.zig").publishHotCacheResidency(sch);
+    for (cancelled[0..n_cancelled]) |s| finishSlot(sch, s, "cancelled");
     return if (ran) .ran else .idle;
 }
 
@@ -930,9 +938,35 @@ fn recruitTestScheduler(sch: *Scheduler, batch: []*Slot) void {
     sch.queue_mu = .init;
     sch.pending = .empty;
     sch.decoding = .empty;
+    sch.gen_reserve_bytes = 0;
     @memcpy(sch.prefilling[0..batch.len], batch);
     sch.prefilling_from = 0;
     sch.n_prefilling = batch.len;
+}
+
+test "a batched prefill takes nothing queued behind a slot held beyond the bound" {
+    // Bar: the held slot does not join (too long to group), and the joinable one behind it is not taken past it.
+    RecruitStub.reset();
+    var slots: [3]Slot = undefined;
+    for (&slots) |*s| {
+        s.in_pass = .init(0);
+        s.held_sw = null;
+        s.cancelled = .init(false);
+    }
+    slots[1].held_sw = io_util.Stopwatch.init(testing.io);
+    slots[1].held_sw.?.started_at.nanoseconds -= 60 * std.time.ns_per_s;
+    RecruitStub.other = &slots[1];
+    var buf: [16]*Slot = undefined;
+    buf[0] = &slots[0];
+    _ = slots[0].in_pass.fetchAdd(1, .acq_rel);
+    var sch: Scheduler = undefined;
+    recruitTestScheduler(&sch, buf[0..1]);
+    defer sch.pending.deinit(testing.allocator);
+    try sch.pending.appendSlice(testing.allocator, &.{ &slots[1], &slots[2] });
+
+    _ = prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1);
+    try expectSlots(&.{&slots[0]}, RecruitStub.started[0..RecruitStub.n_started]);
+    try expectSlots(&.{ &slots[1], &slots[2] }, sch.pending.items);
 }
 
 test "a lone request takes the requests queued behind it into its batched prefill, as one group of four" {

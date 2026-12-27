@@ -191,6 +191,12 @@ enum AttachmentStore {
         }
     }
 
+    /// Mapped, not read, so a loaded history holds no attachment in memory until
+    /// something looks at it. Safe because `write` replaces a file, never edits one.
+    static func read(_ path: String) -> Data? {
+        try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
+    }
+
     /// Whether a stored path really is one of ours.
     ///
     /// The delete path reads `ChatImage.path` out of saved history, so it is
@@ -280,6 +286,6 @@ enum AttachmentStore {
     static func videoFrames(at folder: String) -> [Data] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
         return names.filter { $0.hasPrefix("frame_") }.sorted()
-            .compactMap { FileManager.default.contents(atPath: (folder as NSString).appendingPathComponent($0)) }
+            .compactMap { read((folder as NSString).appendingPathComponent($0)) }
     }
 }

@@ -422,6 +422,7 @@ final class TaskScheduler: ObservableObject {
                                     workDir: resolved.workingDirectory)
         var config = ChatTurnEngine.TurnConfig.from(resolved)
         config.modelPath = resolved.modelPath
+        config.confinedToWorkspace = task.autonomy != .yolo
         if let userText {
             runEngine.runTurn(sessionId: sessionId, userText: userText,
                               images: nil, videos: nil, audio: nil, config: config, approval: approval)

@@ -151,7 +151,7 @@ pub const Resolved = struct {
 ///   "gemma4" / "gemma4:12b"           (alias table)
 ///   "org/repo" / "org/repo:tag"       (direct, tag stripped)
 ///   "hf.co/org/repo", "huggingface.co/org/repo"
-/// Returns null for unknown alias-shaped names (no '/').
+/// Returns null for unknown alias-shaped names (no '/') and for a '/' name that is not a repo id.
 pub fn resolveShortName(name: []const u8) ?Resolved {
     var n = name;
     for ([_][]const u8{ "hf.co/", "huggingface.co/", "https://huggingface.co/" }) |prefix| {
@@ -164,6 +164,7 @@ pub fn resolveShortName(name: []const u8) ?Resolved {
     n = ollama.stripTag(n);
     if (n.len == 0) return null;
     if (std.mem.indexOfScalar(u8, n, '/') != null) {
+        if (!isRepoId(n)) return null;
         // Direct org/repo reference; a tag picks a GGUF quant.
         const tag = if (tagged.len > n.len) tagged[n.len + 1 ..] else "";
         return .{ .repo = n, .quant = if (std.mem.eql(u8, tag, "latest")) "" else tag };
@@ -186,6 +187,17 @@ pub fn resolveShortName(name: []const u8) ?Resolved {
         }
     }
     return null;
+}
+
+/// Exactly `org/repo` in the Hub's name alphabet: the id becomes a path under the models root and part of a URL.
+fn isRepoId(id: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, id, '/');
+    var count: usize = 0;
+    while (parts.next()) |part| : (count += 1) {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        for (part) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
+    }
+    return count == 2;
 }
 
 /// `~/.mlx-serve/models/<org>/<repo>` — the single models root shared with
@@ -1070,6 +1082,19 @@ test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
     // Unknown alias-shaped name → null.
     try testing.expect(resolveShortName("doesnotexist") == null);
     try testing.expect(resolveShortName("gemma4:nosuchtag") == null);
+}
+
+test "cli: a direct repo id is exactly org/repo, so it cannot leave the models root or bend the Hub URL" {
+    // The id is joined onto ~/.mlx-serve/models and spliced into the listing URL.
+    for ([_][]const u8{
+        "../../api/models/org/repo", "org/repo/../../../x", "x/..",       "./x",         "org/.",
+        "/abs/path",                 "org//repo",           "org/repo/",  "org/repo?x",  "org/repo#x",
+        "org/re%2e",                 "org/a\\..\\..",       "hf.co/../x", "a/b/c",       "hf.co/org",
+    }) |bad| try testing.expect(resolveShortName(bad) == null);
+    // Dots, dashes and underscores are part of real names; a tag still picks a quant.
+    const r = resolveShortName("Qwen-x/Qwen3.6-27B_GGUF:Q4_K_M").?;
+    try testing.expectEqualStrings("Qwen-x/Qwen3.6-27B_GGUF", r.repo);
+    try testing.expectEqualStrings("Q4_K_M", r.quant);
 }
 
 test "cli: modelDestPath layout" {

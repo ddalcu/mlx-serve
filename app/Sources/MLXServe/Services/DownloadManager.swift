@@ -995,6 +995,7 @@ class DownloadManager: ObservableObject {
 
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete",
                                                fileIndex: neededFiles.count, fileCount: neededFiles.count)
+            bundleFetches[repoId] = nil
         } catch {
             // User-cancelled? Skip the .failed row + alert — `start()`'s
             // wrapper will drop the entry and remove partials.
@@ -1400,6 +1401,10 @@ class DownloadManager: ObservableObject {
     /// as the chat model arriving (`ChatModelPill.chatDownload`).
     private(set) var mediaBundleRepos: Set<String> = []
 
+    /// Component repos a bundle started fetching and nothing has completed since,
+    /// each with whether the bundle created the folder. A bundle cancel touches only these.
+    private var bundleFetches: [String: Bool] = [:]
+
     /// Download a bundle's components sequentially (skipping any already on
     /// disk). `onFinish` runs once after the last component settles. Stops the
     /// bundle if a component fails.
@@ -1414,22 +1419,41 @@ class DownloadManager: ObservableObject {
             for comp in bundle.components {
                 if Task.isCancelled { break }
                 if self.componentReady(comp) { continue }
+                if self.bundleFetches[comp.repo] == nil {
+                    self.bundleFetches[comp.repo] = !FileManager.default.fileExists(atPath: self.newLayoutDir(for: comp.repo))
+                }
                 await self.download(repoId: comp.repo, selection: comp.selection)
                 if Task.isCancelled { break }
                 if self.downloads[comp.repo]?.status == .failed { break }
             }
-            _ = self.endPaused(bundle.id, repos: bundle.components.map(\.repo))
+            if !self.endPaused(bundle.id, repos: bundle.components.map(\.repo)), Task.isCancelled {
+                self.discardUnfinished(bundle)
+            }
             self.activeTasks.removeValue(forKey: bundle.id)
             onFinish()
         }
         activeTasks[bundle.id] = task
     }
 
-    /// Cancel a bundle download and every component's in-flight transfer.
+    /// Cancel a bundle download. A live task cleans up once it has stopped writing.
     func cancelBundle(_ bundle: MediaBundle) {
-        activeTasks[bundle.id]?.cancel()
-        activeTasks.removeValue(forKey: bundle.id)
-        for comp in bundle.components { cancel(comp.repo) }
+        guard let task = activeTasks[bundle.id] else { return discardUnfinished(bundle) }
+        task.cancel()
+    }
+
+    /// A component already on disk is an installed model and stays. Of what the bundle was
+    /// fetching, a folder it created goes whole; one that held files loses only the partials.
+    private func discardUnfinished(_ bundle: MediaBundle) {
+        for comp in bundle.components where activeTasks[comp.repo] == nil {
+            guard let created = bundleFetches.removeValue(forKey: comp.repo) else { continue }
+            downloads.removeValue(forKey: comp.repo)
+            let dir = newLayoutDir(for: comp.repo)
+            if created {
+                Self.removeModelFiles(at: dir, roots: [modelsDir])
+            } else {
+                Self.removePartials(under: dir)
+            }
+        }
     }
 
     /// True when every component of the bundle is present + complete on disk.
@@ -1596,6 +1620,10 @@ class DownloadManager: ObservableObject {
     /// the branch here covers the no-live-task case (already finished, or cancel
     /// fired before start).
     func cancel(_ repoId: String) {
+        // A bundle component has no task of its own: its row cancels the bundle.
+        if activeTasks[repoId] == nil, bundleFetches[repoId] != nil, case .bundle(let bundle) = lastRequest[repoId] {
+            return cancelBundle(bundle)
+        }
         activeTasks[repoId]?.cancel()
         if activeTasks[repoId] == nil {
             downloads.removeValue(forKey: repoId)

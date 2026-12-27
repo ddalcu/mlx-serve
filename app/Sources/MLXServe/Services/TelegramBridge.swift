@@ -363,9 +363,10 @@ final class TelegramBridge: ObservableObject {
             thinkingEnabled: cfg.enableThinking,
             autoApprove: false,
             workingDirectory: (cfg.agentMode || cfg.useMCP) ? workspace : nil)
-        let turnConfig = ChatTurnEngine.TurnConfig.from(
+        var turnConfig = ChatTurnEngine.TurnConfig.from(
             resolved,
             telegramChatId: chatId)   // so the agent's createTask reports back here
+        turnConfig.confinedToWorkspace = !resolved.autoApprove
 
         engine.runTurn(
             sessionId: sessionId,

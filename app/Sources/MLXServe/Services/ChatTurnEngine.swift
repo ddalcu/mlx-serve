@@ -114,12 +114,54 @@ struct SessionToolAllowList {
     mutating func rearm(_ id: UUID) { allowed.remove(id) }
 }
 
+/// Tool calls waiting for the user, oldest first. App-level, so a request
+/// outlives the view that started its turn.
+@MainActor
+final class ToolApprovals: ObservableObject {
+    @Published private(set) var pending: [ToolApprovalRequest] = []
+    private var allowList = SessionToolAllowList()
+
+    /// The approval gate of one chat's turn.
+    func gate(for sessionId: UUID) -> (APIClient.ToolCall) async -> Bool {
+        { await self.request($0, for: sessionId) }
+    }
+
+    func request(_ tc: APIClient.ToolCall, for sessionId: UUID) async -> Bool {
+        // Read-only search over a folder the user attached: never worth an interruption.
+        if tc.name == "searchDocuments" || allowList.allowsAll(sessionId) { return true }
+        // A turn stopped on its way here has nobody left to withdraw its request.
+        if Task.isCancelled { return false }
+        let choice: ToolApprovalChoice = await withCheckedContinuation { continuation in
+            pending.append(ToolApprovalRequest(
+                sessionId: sessionId, toolName: tc.name, arguments: tc.arguments,
+                rawArguments: tc.rawArguments, continuation: continuation))
+        }
+        return choice == .allow
+    }
+
+    func resolve(_ id: UUID, _ choice: ToolApprovalChoice, allowAll: Bool = false) {
+        guard let index = pending.firstIndex(where: { $0.id == id }) else { return }
+        let request = pending.remove(at: index)
+        if allowAll, let sessionId = request.sessionId { allowList.allowAll(sessionId) }
+        request.continuation.resume(returning: choice)
+    }
+
+    /// The chat's turn is gone: refuse whatever it was waiting on.
+    func withdraw(_ sessionId: UUID) {
+        for request in pending where request.sessionId == sessionId { resolve(request.id, .deny) }
+    }
+
+    func rearm(_ sessionId: UUID) { allowList.rearm(sessionId) }
+}
+
 @MainActor
 final class ChatTurnEngine: ObservableObject, TurnRunning {
     /// Owning app state. `unowned` because the engine lives exactly as long as
     /// `AppState` does (it's a `lazy var` on it) — there is never a window where
     /// the engine outlives its owner.
     unowned let appState: AppState
+
+    let approvals = ToolApprovals()
 
     /// True while ANY session's turn is in flight. Kept as the coarse signal
     /// for surfaces that only care about GPU business (TaskScheduler's defer
@@ -306,6 +348,9 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         var tools: Set<AgentToolKind> = Set(AgentToolKind.allCases)
         /// Skip the approval gate for this turn (an agent that declared it).
         var autoApprove: Bool = false
+        /// Nobody watches this turn to approve a move, so `cwd` and local pages
+        /// stay inside the folder it started in.
+        var confinedToWorkspace: Bool = false
         /// Sampling overrides; nil = the path's own default (the tool loop and
         /// plain chat do NOT share one).
         var temperature: Double? = nil
@@ -516,6 +561,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     /// tool call see it (the turn itself keeps going for MCP or a folder).
     func revokeTools(sessionId: UUID) {
         ledger.revokeTools(session: sessionId)
+        approvals.rearm(sessionId)
     }
 
     /// Stop one session's in-flight turn; other sessions keep streaming.
@@ -523,6 +569,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         guard ledger.activeSessionIds.contains(sessionId) else { return }
         tasks[sessionId]?.cancel()
         tasks[sessionId] = nil
+        approvals.withdraw(sessionId)
         ledger.endAll(session: sessionId)
         liveTokensBySession.removeValue(forKey: sessionId)
         endActivity(for: sessionId)
@@ -767,6 +814,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             userMsg.videos = videos
             userMsg.audio = audio
             appState.appendMessage(to: sessionId, message: userMsg)
+            appState.saveChatHistory()
         }
 
         let api = APIClient()
@@ -955,6 +1003,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             userMsg.videos = videos
             userMsg.audio = audio
             appState.appendMessage(to: sessionId, message: userMsg)
+            appState.saveChatHistory()
         }
 
         let api = APIClient()
@@ -1038,6 +1087,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                               workingDirectory initialWorkDir: String?,
                               approval: @escaping (APIClient.ToolCall) async -> Bool) async throws {
         var workingDirectory = initialWorkDir
+        let confinedRoot = turnConfig.confinedToWorkspace
+            ? initialWorkDir ?? ChatSession.defaultWorkingDirectory : nil
         // One media generation per USER TURN, not per round — a round cap can't
         // bound a model that just calls again next round. This token identifies
         // the turn for every round below.
@@ -1520,7 +1571,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     processRegistry: appState.processRegistry,
                     sessionId: sessionId,
                     // Re-read: Tools can go off while this round streamed.
-                    allowedTools: config.revokingTools(ledger.toolsRevoked(session: sessionId)).dispatchTools
+                    allowedTools: config.revokingTools(ledger.toolsRevoked(session: sessionId)).dispatchTools,
+                    confinedTo: confinedRoot
                 )
                 try Task.checkCancellation()
                 roundOutputs.append(result.output)
@@ -1609,6 +1661,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 handles.append(contentsOf: roundHandles)
                 appState.chatSessions[sIdx].messages[mIdx].processHandles = handles
             }
+            // The round's tools have already changed things; keep the record of it.
+            appState.saveChatHistory()
 
             // Stop if the model made no progress for several consecutive rounds
             // (every tool call failed/blocked) rather than grinding to the cap.

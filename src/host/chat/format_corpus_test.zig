@@ -1184,6 +1184,23 @@ const corpus = [_]Expect{
         .tool_arg_key = "path",
         .tool_arg_value = "a.txt",
     },
+    .{
+        .family = "gemma3",
+        .name = "a call spelled inside a sentence is an example, not a call",
+        .raw = "To create the file you would send {\"name\": \"write\", \"arguments\": {\"path\": \"a.txt\", \"content\": \"hi\"}} yourself.",
+        .tools_json = write_read_tools_schema,
+        .no_tool_calls = true,
+        .content_contains = "you would send",
+    },
+    .{
+        .family = "gemma3",
+        .name = "prose, then the call in its own fenced block",
+        .raw = "Okay, I'll create it.\n\n```tool_call\n{\"name\": \"write\", \"arguments\": {\"path\": \"a.txt\", \"content\": \"hi\"}}\n```",
+        .tools_json = write_read_tools_schema,
+        .tool_name = "write",
+        .tool_arg_key = "path",
+        .tool_arg_value = "a.txt",
+    },
     // ── Hy3 / Hunyuan 3 (hy_v3): suffixed think tags + arg_key/arg_value tool
     // format. Entries are template-spec-shaped (chat_template.jinja, HYTK
     // ":opensource"); replace/extend with harvested live bytes once the 295B

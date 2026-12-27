@@ -4,6 +4,36 @@
 
 - **The next turn of a long chat starts sooner**: only the text behind the last known special token is tokenized again, not the whole chat.
 
+- **Unattended agent runs stay in their folder**: scheduled tasks below YOLO, Quick Launcher and Telegram turns could change directory out of it and read or write anywhere.
+
+- **The agent's browser no longer opens local files outside the working folder** in unattended runs, or whenever the Agent Sandbox is on.
+
+- **Tool approvals stay with the chat that asked**: requests queue, "Allow all tools" applies to that chat only, and the question appears even after you leave it.
+
+- **A large request waiting for memory is no longer passed over forever by newer small ones.**
+
+- **Disconnecting a streaming request mid-reply keeps its prompt and answer cached** for the next turn.
+
+- **Non-streaming requests stop generating at their stop string** instead of running on to the limit.
+
+- **Cancelling a media bundle download keeps models you already had**: cancelling an LTX download deleted an installed Gemma 3 12B.
+
+- **Quitting or a crash in the middle of a reply or agent run no longer loses your prompt and what the run had done.**
+
+- **The app uses far less memory with a long chat history full of pictures and videos.**
+
+- **Long replies stream more smoothly, and text you select stays selected while the reply is still coming.**
+
+- **LAN sharing without an API key no longer lets another machine run an unshared model** by naming it in a `?model=` query.
+
+- **`pull` and `/api/pull` accept only `org/repo` names**, so a crafted name can no longer reach outside the models folder.
+
+- **A JSON tool call quoted inside a sentence stays text**: an answer that showed an example such as `you would send {"name": "read_file", ...}` ran the tool.
+
+- **JSON schemas with more than 64 enum values or object properties work in full**: entries past the 64th could not be generated, and required ones were not enforced.
+
+- **Streamed emoji and rare characters arrive intact on SentencePiece models** that spell them as byte tokens, instead of as replacement characters.
+
 - **A Qwen4 or Qwen3.8-Flash-Next pack whose router scores more experts than the pack holds is refused at load**, with the tensor's name, instead of loading and answering with garbage.
 
 - **Old prompts of every loaded model make room before anything else has to**: when a second model, an image or video job or a long prompt goes short of memory, the prompts used longest ago leave the prefix caches first, only as many as needed. Before, an idle model was unloaded, or the request refused, while another model's cache held the memory.
