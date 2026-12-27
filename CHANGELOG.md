@@ -32,6 +32,7 @@
 - **Sushi packs** now download with their optional looped-reasoning adapter.
 - **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
 - **A warm-up that a busy server cut short runs again at the next load**, instead of never.
+- **Ablation works on outside plugins under `--dist tensor`**, profiles with a row per layer included: every Mac runs the request's ablation, and a split that cannot is refused by name.
 
 ### Before you upgrade
 

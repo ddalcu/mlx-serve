@@ -28,9 +28,10 @@ With `--ablation-profiles <dir>` and `--ablation-key-file <path>`, `/v1/chat/com
 its residual stream (Arditi et al. 2024, "Refusal in Language Models Is Mediated by a Single Direction"), and the
 response carries `X-Ablation: profile=<name>; strength=<s>; hash=<hex>`, the only confirmation that it ran ablated.
 A missing or wrong key is a 401. Every other problem is a named 400: an unknown, refused or mismatched profile, a bad
-strength or field, a model whose plugin lacks `Caps.ablation`, or the field sent to `/v1/messages`, `/v1/responses`,
-the Ollama routes or a proxied `<id>@<provider>` / `<id>@<peer>` model. Other endpoints ignore it. The key is
-compared with surrounding whitespace trimmed; browsers may send `X-Ablation-Key` and read `X-Ablation` cross-origin.
+strength or field, a model whose plugin lacks `Caps.ablation`, a model split by layers (`--dist pipeline`), a tensor
+plugin that serves no batched decode on its group, or the field sent to `/v1/messages`, `/v1/responses`, the Ollama
+routes or a proxied `<id>@<provider>` / `<id>@<peer>` model. Other endpoints ignore it. The key is compared with
+surrounding whitespace trimmed; browsers may send `X-Ablation-Key` and read `X-Ablation` cross-origin.
 
 A request's ablation always runs `isolated`: it restores and commits nothing beside the unablated requests. Sharing is
 the server operator's call: `prefix_cache` is a model setting (below), because a request that shares

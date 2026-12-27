@@ -1569,6 +1569,10 @@ pub const DistOps = extern struct {
 /// group. A plugin without group hooks gets `step`, or `verify` and `finish`, while a request decodes alone, and
 /// `Mode.batched_rows` beside others. The group decodes plain if a rank has no drafter, other stages, another block, other
 /// hooks or another `group_width`.
+///
+/// With `Caps.ablation`, `Forward.ablation` holds the same table on every rank, in a draft round's `step`, `step_group`
+/// of one and `verify` too; an ablated request joins no group round. The host refuses one on a group without batched
+/// text decode.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.

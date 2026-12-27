@@ -28,7 +28,7 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
     if (live == 0) sch.promise_ledger = .{ .epoch = sch.promise_ledger.epoch +% 1 };
     const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
-    const need = bill[0] +| ablation_req.billBytes(slot.ctx.ablation);
+    const need = bill[0] +| ablation_req.billBytes(slot.ctx.ablation, cfg.dist_tensor_slots);
     const active_now = system.memoryNow().active;
     const fits = admissionFits(need, bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
     if (!holdsForMemory(fits, live > 0 or sch.gen_reserve_bytes > 0)) {

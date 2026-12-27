@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
+const ablation_req = @import("../../../sdk/request/ablation.zig");
 const env = @import("../../../env.zig");
 const driver = @import("driver.zig");
 const distributed = @import("../cluster/distributed.zig");
@@ -28,6 +29,7 @@ const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
 const runDecodeTick = @import("../decode.zig").runDecodeTick;
 const specYieldTick = @import("../prefill_interleave.zig").specYieldTick;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
+const settle = @import("settle.zig");
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 
 const testing = std.testing;
@@ -299,7 +301,9 @@ const Ranks = struct {
     tables: [4]abi.ModelTable = undefined,
     loop: distributed.TensorLoopback = undefined,
     peer: distributed.Peer = undefined,
-    calls: [4]std.ArrayList(struct { kind: Kind, asked: u64 }) = @splat(.empty),
+    calls: [4]std.ArrayList(struct { kind: Kind, asked: u64, ablated: bool }) = @splat(.empty),
+    /// What `start` runs a request under.
+    ablation: ?ablation_req.Request = null,
     /// What a verify returned for each request, until its finish: every rank must have evaluated it by then.
     logits: [4][4]mlx.mlx_array = @splat(@splat(.{ .ctx = null })),
     /// Rank zero's call that fails, and the worker whose next group round keeps less for its last request.
@@ -397,8 +401,15 @@ const Ranks = struct {
             inline for (.{ f.accept_cap, f.draft_temperature, f.draft_seed, f.top_k, f.top_p, f.min_p }) |v| h.update(std.mem.asBytes(&v));
             if (f.suppress_mask.ctx != null) h.update(std.mem.sliceAsBytes(mlx.mlx_array_data_bool(.{ .ctx = f.suppress_mask.ctx }).?[0..256]));
         }
+        var ablated = false;
+        for (fs) |*f| {
+            var table: distributed.AblatedRank = .{};
+            try table.keep(f.ablation);
+            h.update(table.buf[0..table.len]);
+            ablated = ablated or f.ablation != null;
+        }
         const at = p.calls[rank].items.len;
-        try p.calls[rank].append(testing.allocator, .{ .kind = kind, .asked = h.final() });
+        try p.calls[rank].append(testing.allocator, .{ .kind = kind, .asked = h.final(), .ablated = ablated });
         if (rank == 0) for (p.calls[1..p.size]) |c| {
             if (c.items.len <= at or !std.meta.eql(p.calls[0].items[at], c.items[at])) return error.RanksDiffer;
         };
@@ -418,9 +429,26 @@ const Ranks = struct {
         return n;
     }
 
+    fn countAblated(p: *const Ranks, kind: Kind) usize {
+        var n: usize = 0;
+        for (p.calls[0].items) |c| n += @intFromBool(c.kind == kind and c.ablated);
+        return n;
+    }
+
+    /// Every load serves ablation; `rows` layers over the fixture's width, for the caller to free.
+    fn ablates(p: *Ranks, rows: usize) ![]f32 {
+        for (p.b[0..p.size]) |*b| {
+            b.xfm.config.plugin.?.parsed.caps.ablation = true;
+            b.xfm.config.plugin.?.parsed.caps.ablation_layers = true;
+        }
+        const table = try testing.allocator.alloc(f32, rows * p.b[0].xfm.config.hidden_size);
+        for (table, 1..) |*v, i| v.* = @floatFromInt(i);
+        return table;
+    }
+
     fn start(p: *Ranks, native: bool, sampling: SamplingParams) !*Slot {
         const a = testing.allocator;
-        const s = try Slot.init(a, p.sch.io, &p.b[0].cfg, .{ .model = &p.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = &.{masked}, .max_tokens = 64, .enable_mtp = native }, .dense);
+        const s = try Slot.init(a, p.sch.io, &p.b[0].cfg, .{ .model = &p.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = &.{masked}, .max_tokens = 64, .enable_mtp = native, .ablation = p.ablation }, .dense);
         errdefer s.deinit();
         var tok: Tokenizer = undefined; // never read by the Generator
         s.legacy_gen = try Generator.initWithOptions(p.sch.io, a, &p.b[0].xfm, &tok, &prompt, 64, sampling, &.{masked}, .{ .mtp_enabled = native, .ctx = s.ctx });
@@ -1262,6 +1290,75 @@ test "plugin native drafter: a tensor group's worker refuses a malformed round a
     distributed.broadcastPluginTpFree(&p.peer, ctx.plugin_slot);
     try testing.expectEqual(@as(?anyerror, error.DistPeerDiverged), p.loop.ended[1]);
     try testing.expectEqual(calls + 1, p.calls[1].items.len);
+}
+
+// Bar: an ablated request's prompt, whole rounds and verifies run under rank zero's own table on every worker, byte for
+// byte (`note`), beside plain requests that draft as a group. No group round takes an ablated one, on any rank.
+test "plugin native drafter: a tensor group ablates a request's rounds alike on every rank" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    for ([_]bool{ false, true }) |declines| {
+        var p: Ranks = undefined;
+        try p.open(&@as([2]Ranks.Load, @splat(.{})));
+        defer p.close();
+        p.declines = declines;
+        const rows = try p.ablates(4);
+        defer testing.allocator.free(rows);
+        const half = rows.len / 2;
+        var want: [24]u32 = undefined;
+        try p.alone(false, .{ .temperature = 0 }, &want);
+        oracle = .{ .want = &want, .prompt_len = Ranks.prompt.len };
+        var s: [4]*Slot = undefined;
+        p.ablation = .{ .direction = rows[0..half], .read = rows[half..], .rows = 2, .sites = abi.ablation_site_attn, .strength = 0.5, .key = 7 };
+        s[0] = try p.start(true, .{ .temperature = 0 });
+        p.ablation = .{ .direction = rows[0 .. half / 2], .strength = 1, .key = 9, .prefix = .shared };
+        s[1] = try p.start(true, .{ .temperature = 1, .top_p = 1e-6, .seed = 5 });
+        p.ablation = null;
+        for (s[2..]) |*x| x.* = try p.start(true, .{ .temperature = 0 });
+        try testing.expect(p.countAblated(.forward) > 0);
+        for (0..3) |_| try p.tick();
+        // Each takes a round of one. Where the drafter declines it, the greedy one takes `step`, the sampled one a verify.
+        const split: usize = if (declines) 3 else 0;
+        try testing.expectEqual(3 + 3, p.countAblated(.step_group));
+        try testing.expectEqual(split, p.countAblated(.step));
+        try testing.expectEqual(split, p.countAblated(.verify));
+        try testing.expectEqual(3 + 3 + 3, p.count(.step_group));
+        try testing.expectEqual(split, p.count(.verify_group));
+
+        const x = &p.b[0].xfm;
+        const mixed = [_]*ForwardCtx{ &s[0].legacy_gen.?.ctx, &s[2].legacy_gen.?.ctx };
+        const asks: [2]driver.RoundAsk = @splat(.{ .cap = 3 });
+        const calls = p.calls[1].items.len;
+        var whole: [2]abi.Round = undefined;
+        var open: [2]driver.Verified = undefined;
+        try testing.expectError(error.PluginForwardUnsupported, driver.nativeStepGroup(x, &mixed, &.{ 1, 1 }, &asks, &whole));
+        try testing.expectError(error.PluginForwardUnsupported, driver.nativeVerifyGroup(x, &mixed, &.{ 1, 1 }, &asks, &open));
+        try testing.expect(p.peer.ready and p.calls[1].items.len == calls);
+        for (s) |y| {
+            const got = y.legacy_gen.?.generated_ids.items;
+            try testing.expectEqualSlices(u32, want[0..got.len], got);
+            try p.end(y);
+        }
+    }
+}
+
+// Bar: an ablated request that comes while a verify is open ends the group, as any message out of turn does.
+test "plugin native drafter: a tensor group's worker takes no ablation between a verify and its finish" {
+    var p: Ranks = undefined;
+    try p.open(&@as([2]Ranks.Load, @splat(.{})));
+    defer p.close();
+    const rows = try p.ablates(1);
+    defer testing.allocator.free(rows);
+    oracle = .{ .want = &@as([8]u32, @splat(9)), .prompt_len = Ranks.prompt.len };
+    const s = try p.start(true, .{ .temperature = 0 });
+    const x = &p.b[0].xfm;
+    (try driver.nativeVerify(x, &s.legacy_gen.?.ctx, 9, .{ .cap = 3 })).free();
+    var other = s.ctx;
+    other.plugin_slot = 0;
+    other.ablation = .{ .direction = rows, .strength = 1, .key = 9 };
+    const id = settle.slotId(x.plugin.?, &other);
+    try testing.expectEqual(@as(?anyerror, error.DistPeerDiverged), p.loop.ended[1]);
+    try testing.expect(!p.loop.workers[1].states.contains(id));
 }
 
 // Bar: requests that gave up drafting for the batched group, being more than a group round carries (17 for 16) or beside

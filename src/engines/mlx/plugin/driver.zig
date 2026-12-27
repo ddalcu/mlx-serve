@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
+const ablation_req = @import("../../../sdk/request/ablation.zig");
 const quant_abi = @import("../../../abi/quant.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const evalMany = @import("../../../mlx/ops.zig").evalMany;
@@ -1453,7 +1454,7 @@ fn roundServes(xfm: *const Transformer, b: *Bound, ctx: *const ForwardCtx) !void
 /// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength, key, cache share
 /// and sites per slot, a layered slot's rows and read rows in a `[slots, R, hidden]` table; a slot without one gets
 /// zeros at strength 0.
-const Ablated = struct {
+pub const Ablated = struct {
     abl: abi.Ablation = .{},
     strengths: [MAX_BATCH_ROWS]f32 = undefined,
     keys: [MAX_BATCH_ROWS]u64 = undefined,
@@ -1463,6 +1464,11 @@ const Ablated = struct {
 
     /// Null when no slot of the forward is ablated; else the table, valid until `deinit`.
     fn init(self: *Ablated, ctxs: []const *const ForwardCtx) !?*const abi.Ablation {
+        return self.of(ForwardCtx, ctxs);
+    }
+
+    /// `init` over whatever holds the slots' requests: a tensor worker has its generations, no contexts.
+    pub fn of(self: *Ablated, comptime Holder: type, ctxs: []const *const Holder) !?*const abi.Ablation {
         const first = for (ctxs) |c| {
             if (c.ablation) |a| break a;
         } else return null;
@@ -1521,7 +1527,7 @@ const Ablated = struct {
     }
 
     /// Idempotent: safe on a table that was never built and on a second call.
-    fn deinit(self: *Ablated) void {
+    pub fn deinit(self: *Ablated) void {
         if (self.abl.directions.ctx) |ctx| {
             _ = mlx.mlx_array_free(.{ .ctx = ctx });
             self.abl.directions = .{};
@@ -3265,6 +3271,9 @@ const PrefixRanks = struct {
     ack: ?wire.Msg = null,
     corrupt: bool = false,
     prompt: []const u32 = &ids,
+    /// What `request` runs under, and its tables on the way to a worker.
+    ablation: ?ablation_req.Request = null,
+    arming: distributed.MediaPipe = .{},
 
     fn init(r: *PrefixRanks, slots: u32) !void {
         const a = std.testing.allocator;
@@ -3302,12 +3311,16 @@ const PrefixRanks = struct {
     fn send(ctx: *const anyopaque, m: wire.Msg, rank: u32) !void {
         const r = get(ctx);
         try std.testing.expect(r.ack == null);
+        if (m[0] == distributed.OP_PLUGIN_TP_ARM) return r.arming.link(0).sendOp(m, rank);
         r.sent = m;
         const begins = m[0] == distributed.OP_PLUGIN_PREFIX and m[1] == @backingInt(prefix.Op.begin);
         if (!begins and try r.live[rank - 1].payloadLen(m) == 0) try r.deliver(rank, &.{});
     }
     fn sendBody(ctx: *const anyopaque, a: mlx.mlx_array, rank: u32) !void {
-        try get(ctx).deliver(rank, mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
+        const r = get(ctx);
+        if (r.arming.n_ops == 0) return r.deliver(rank, mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
+        try r.arming.link(0).sendNow(a, rank);
+        if (r.arming.n_sent == 2) try r.arming.deliver(&r.live[rank - 1]);
     }
     fn recv(ctx: *const anyopaque, _: u32) !wire.Msg {
         const r = get(ctx);
@@ -3321,11 +3334,12 @@ const PrefixRanks = struct {
         slot.model = &r.loaded;
         slot.prefix_cache = hc;
         slot.ctx.plugin_slot = 0;
+        slot.ctx.ablation = r.ablation;
         slot.full_prompt = @constCast(r.prompt);
         slot.skip_prefix_cache = false;
         slot.module_boundary = null;
         slot.module_start = null;
-        slot.cache_variant = 0;
+        slot.cache_variant = if (r.ablation) |a| (if (a.prefix == .isolated) a.key else 0) else 0;
         slot.media = &.{};
         slot.mrope_pos = null;
         slot.vision_embeddings = null;
@@ -3378,9 +3392,11 @@ const HostRanks = struct {
         /// What the last step was asked for: its spans' ends and where it filed its state.
         spans: [2]u64 = @splat(0),
         filed: u64 = 0,
+        ablated: distributed.AblatedRank = .{},
 
         fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             const self: *Model = @ptrCast(@alignCast(m));
+            self.ablated.keep(f.ablation) catch return .refuse(.failed, "the table does not fit");
             self.run(f) catch return .refuse(.failed, "fake step failed");
             if (f.want_hidden) out.hidden = answerRows(f.rows);
             if (f.logits != .none) out.logits = answerRows(if (f.logits == .last_row) 1 else f.rows);
@@ -3450,6 +3466,8 @@ const HostRanks = struct {
     kv: KVCache = undefined,
     slot: PrefixRanks.Slot = undefined,
     recurrent: bool,
+    binding: plugin_config.Binding = undefined,
+    config: ModelConfig = undefined,
 
     fn init(h: *HostRanks, slots: u32) !void {
         const a = std.testing.allocator;
@@ -3471,13 +3489,26 @@ const HostRanks = struct {
         }
     }
     fn deinit(h: *HostRanks) void {
-        for (&h.hosts) |*p| p.deinit();
         h.r.deinit();
+        for (&h.hosts) |*p| p.deinit();
         h.kv.deinit();
         for (&h.ssm) |*e| {
             _ = mlx.mlx_array_free(e.conv_state);
             _ = mlx.mlx_array_free(e.ssm_state);
         }
+    }
+    /// The next requests run under an ablation that shares the cache as `prefix` says.
+    fn ablate(h: *HostRanks, prefix: ablation_req.Prefix) void {
+        h.binding = .{ .table = &h.r.table, .parsed = .{ .caps = .{ .ablation = true } } };
+        h.config = .{ .plugin = &h.binding, .hidden_size = 2 };
+        for (&h.r.live) |*w| w.config = &h.config;
+        h.r.ablation = .{ .direction = &.{ 0.6, 0.8 }, .strength = 0.5, .key = 9, .prefix = prefix };
+    }
+    /// The last step ran under one table on every rank.
+    fn expectAblated(h: *const HostRanks) !void {
+        const want = &h.models[0].ablated;
+        try std.testing.expect(want.len > 0);
+        for (h.models[1..]) |*m| try std.testing.expectEqualSlices(u8, want.buf[0..want.len], m.ablated.buf[0..m.ablated.len]);
     }
     /// Reads `prompt` in the generator's steps: up to its last token, or to the checkpoint of a recurrent model.
     fn read(h: *HostRanks, prompt: []const u32, hc: *PrefixRanks.prefix_cache.HotPrefixCache) !usize {
@@ -3507,9 +3538,11 @@ const HostRanks = struct {
         const id = h.slot.ctx.plugin_slot;
         const reads = pos < h.r.prompt.len;
         var at = slotFor(&h.r.xs[0], &h.slot.ctx);
+        var ablated: Ablated = .{};
+        defer ablated.deinit();
         var out: abi.ForwardOut = .{};
         defer _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-        try callTensor(&h.r.bounds[0], &h.r.peer, &.{ .mode = if (tokens.len == 1) .decode else if (reads) .prefill else .verify, .prefill = tokens.len > 1 and reads, .logits = .last_row, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{@as(u32, @intCast(pos))}), .caches = .of(&.{at.handle()}), .cache_ops = &cache_ops.ops }, &out, &.{});
+        try callTensor(&h.r.bounds[0], &h.r.peer, &.{ .mode = if (tokens.len == 1) .decode else if (reads) .prefill else .verify, .prefill = tokens.len > 1 and reads, .logits = .last_row, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{@as(u32, @intCast(pos))}), .caches = .of(&.{at.handle()}), .cache_ops = &cache_ops.ops, .ablation = try ablated.init(&.{&h.slot.ctx}) }, &out, &.{});
     }
     /// The token at `pos`, or with it two drafts that both miss. The workers go back at their next step.
     fn reply(h: *HostRanks, pos: usize, token: u32, drafts: bool) !void {
@@ -3655,6 +3688,36 @@ test "tensor prefix asks for a state inside a step only where rank zero folds, a
     try t.expectEqual(0, h.hosts[0].live.get(h.slot.ctx.plugin_slot).?.n);
 }
 
+test "tensor prefix restores under a shared ablation that every rank holds first, and an isolated one reads cold" {
+    const t = std.testing;
+    var prompt: [50]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    var h: HostRanks = .{ .recurrent = false };
+    try h.init(2);
+    defer h.deinit();
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+    defer hc.deinit();
+    _ = try h.read(&prompt, &hc);
+    try t.expect(try h.r.commit(&h.slot));
+    settle.release(&h.r.xs[0], &h.slot.ctx);
+    for ([_]ablation_req.Prefix{ .shared, .isolated }) |share| {
+        h.ablate(share);
+        const restored = try h.open(&prompt, &hc);
+        try t.expectEqual(share == .shared, restored > 0);
+        for (&h.r.live) |*w| {
+            const st = w.states.get(h.slot.ctx.plugin_slot) orelse return error.NoGeneration;
+            const held = st.ablation orelse return error.NotArmed;
+            try t.expect(st.pos == restored and held.key == 9 and held.prefix == share);
+        }
+        try h.rest(restored);
+        try h.expectAblated();
+        // `keep` checks that the workers saved what rank zero did.
+        if (share == .isolated) try t.expect(!try h.r.commit(&h.slot));
+        settle.release(&h.r.xs[0], &h.slot.ctx);
+        for (&h.r.live) |*w| try t.expectEqual(0, w.states.count());
+    }
+}
+
 test "tensor prefix cuts a host model's saved prompt to what another one shares, on every rank" {
     const t = std.testing;
     var first: [50]u32 = undefined;
@@ -3741,7 +3804,9 @@ fn expectSharedStart(folds: bool) !void {
     var h: HostRanks = .{ .recurrent = true };
     try h.init(4);
     defer h.deinit();
-    var parsed: plugin_config.Binding = .{ .table = &h.r.table, .parsed = .{ .caps = .{ .folds_prompt_tail = folds } } };
+    // The state after the cut goes on in a new generation, which takes the request's ablation along.
+    h.ablate(.shared);
+    var parsed: plugin_config.Binding = .{ .table = &h.r.table, .parsed = .{ .caps = .{ .ablation = true, .folds_prompt_tail = folds } } };
     h.r.table.bill = &Turns.bill;
     h.r.xs[0] = try shell.moduleShell(t.allocator, .{ .plugin = &parsed, .num_hidden_layers = 1, .vocab_size = 1, .has_sliding_window = false }, mlx.mlx_default_cpu_stream_new());
     h.r.xs[0].plugin = &h.r.bounds[0];
@@ -3817,6 +3882,7 @@ fn expectSharedStart(folds: bool) !void {
             try t.expectEqual(0, sinks.sink_bytes);
         }
         try h.rest(at);
+        try h.expectAblated();
         try t.expectEqual(answer, h.answers());
         try t.expectEqual(1, h.r.bounds[0].tensor_live);
         try t.expect(try h.r.commit(&h.slot));
