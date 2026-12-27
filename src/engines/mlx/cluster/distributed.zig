@@ -1413,6 +1413,9 @@ pub fn release() void {
     p.peer_pos = 0;
     p.mirror_prefix = false;
     p.head_steps = false;
+    // The next load's worker gathers again (`h3_split.serveWorker`): the next job must measure beside it.
+    p.host_calib_us = 0;
+    p.link_bytes_per_us = 0;
     const released = sendEach(p.link.size, LinkRelease{ .link = &p.link });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
@@ -5087,6 +5090,15 @@ test "after the stop message rank 0 sends the worker nothing more" {
     shutdown();
     try std.testing.expect(!peer().?.ready); // the model's unload at teardown must not message a stopped worker
     try std.testing.expect(cluster().stopping.load(.acquire));
+}
+
+test "dist: an unload forgets what the loaded model measured, so the next job gathers beside its reloaded worker" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest; // a cluster exists only on macOS
+    cluster().peer_slot = .{ .link = .{ .group = undefined, .rank = 0, .size = 1 }, .mode = .rows, .model = "/m/H3", .split = null, .planned = true, .ready = true, .host_calib_us = 5, .link_bytes_per_us = 3 };
+    defer cluster().peer_slot = null;
+    release();
+    try std.testing.expectEqual(0, peer().?.host_calib_us);
+    try std.testing.expectEqual(0, peer().?.link_bytes_per_us);
 }
 
 test "shutdown reads a worker's reply to the plan before its stop, and sends none to one that refused" {
