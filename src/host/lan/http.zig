@@ -52,10 +52,6 @@ pub fn lanShareDenial(l: *lan_mod.Lan, registry: *ModelRegistry, method: []const
     }
     // A `+glp` id runs its base model: the gate asks about that one, as dispatch does.
     const mid = request_model.glpBase(requested, path) orelse requested;
-    if (lan_mod.splitRemoteId(mid)) |rid| if (registry.peek(mid) == null) {
-        // A provider is the host owner's paid key: never reachable from the LAN.
-        if (http_server.g_providers) |p| if (p.isProvider(rid.peer)) return "Provider models are host-local";
-    };
     if (lan_mod.splitRemoteId(mid) != null and registry.peek(mid) == null) {
         // A remote (@peer) id from a DIRECT client is allowed — dispatch
         // proxies exactly one hop and the peer's own gate governs its model
@@ -178,6 +174,11 @@ fn proxiedBody(allocator: std.mem.Allocator, body: []const u8, raw: ?[]const u8,
 }
 
 pub fn handleProviderProxy(allocator: std.mem.Allocator, stream: *Conn, prov: *providers_mod.Providers, path: []const u8, body: []const u8, raw_model: ?[]const u8, full_id: []const u8) !void {
+    // A provider is the owner's paid key: without --api-key only this machine may spend it.
+    if (http_server.g_api_key == null and !peerIsLoopback(stream)) {
+        try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "Provider models are host-local; other machines need --api-key on this server", 403);
+        return;
+    }
     if (!isRoute(path, "/v1/chat/completions")) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Provider models are served on /v1/chat/completions only", 400);
         return;
@@ -264,6 +265,47 @@ test "lanShareDenial: shared inference surface only, resolved like dispatch" {
     // ARRIVED through a peer's tunnel never hops again (the multi-hop bound).
     try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "x@peer", false) == null);
     try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "x@peer", true) != null);
+}
+
+test "a provider model spends the owner's key for this machine or an --api-key client, never a keyless LAN one" {
+    const a = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Nothing listens on port 1, so a request the server forwards answers 502.
+    try tmp.dir.writeFile(io, .{ .sub_path = "providers.json", .data = "[{\"name\":\"cloud\",\"url\":\"http://127.0.0.1:1/v1\",\"api_key\":\"k\"}]" });
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const prov = try a.create(providers_mod.Providers);
+    prov.* = .{ .alloc = a, .io = io, .path = try std.fs.path.join(a, &.{ root[0..try tmp.dir.realPath(io, &root)], "providers.json" }) };
+    defer prov.shutdown();
+    _ = try prov.reload();
+
+    const prev_key = http_server.g_api_key;
+    defer http_server.g_api_key = prev_key;
+    const lan: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 5 }, .port = 0 } };
+    const local: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    const Case = struct { key: ?[]const u8, peer: std.Io.net.IpAddress, status: []const u8 };
+    for ([_]Case{
+        .{ .key = null, .peer = lan, .status = "HTTP/1.1 403" },
+        .{ .key = null, .peer = local, .status = "HTTP/1.1 502" },
+        // With a key set, the router has already refused anyone who lacks it.
+        .{ .key = "s", .peer = lan, .status = "HTTP/1.1 502" },
+    }) |case| {
+        http_server.g_api_key = case.key;
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = case.peer } }, io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+        try handleProviderProxy(a, &conn, prov, "/v1/chat/completions", "{\"model\":\"gpt@cloud\"}", null, "gpt@cloud");
+        try conn.flush();
+        var buf: [1024]u8 = undefined;
+        const n: usize = @intCast(@max(std.c.recv(sv[1], &buf, buf.len, std.c.MSG.DONTWAIT), 0));
+        try std.testing.expectEqualStrings(case.status, buf[0..@min(n, case.status.len)]);
+    }
 }
 
 test "isTunneledRequest keys on the lan.tunnel marker header, case-insensitive" {
