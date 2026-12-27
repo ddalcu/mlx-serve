@@ -878,7 +878,7 @@ pub fn handleAnthropicMessages(
     if (tool_force) |*tf| sampling.tool_force = tf;
     var name_arena = std.heap.ArenaAllocator.init(allocator);
     defer name_arena.deinit();
-    var tool_window = armToolNameWindow(allocator, name_arena.allocator(), stream.io, lm, tok, if (has_tools) tools_json else null);
+    var tool_window = armToolNameWindow(allocator, name_arena.allocator(), stream.io, lm, tok, if (has_tools) tools_json else null, &.{});
     if (tool_window) |*w| sampling.tool_window = w;
     // One token per tick: no draft round can carry the turn past the forced opener.
     if (tool_force != null) {

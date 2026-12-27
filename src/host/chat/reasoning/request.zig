@@ -632,11 +632,11 @@ pub fn armToolForce(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const 
 /// Arm the tool-call name window over the declared names (`NameWindow`), or null off the MLX engine or the XML
 /// dialect, or when the opener is not one atomic token. Built in `arena`, which outlives generation; `gpa` builds the
 /// model's token-byte table on first use.
-pub fn armToolNameWindow(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, lm: *LoadedModel, tok: *const Tokenizer, tools_json: ?[]const u8) ?request_mod.NameWindow {
+pub fn armToolNameWindow(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, lm: *LoadedModel, tok: *const Tokenizer, tools_json: ?[]const u8, aliases: []const []const u8) ?request_mod.NameWindow {
     const tj = tools_json orelse return null;
     if (lm.transformer == null) return null;
     const cc = lm.chat_config orelse return null;
-    const spellings = (chat_mod.nameWindowSpellings(arena, cc.chat_template, tj) catch return null) orelse return null;
+    const spellings = (chat_mod.nameWindowSpellings(arena, cc.chat_template, tj, aliases) catch return null) orelse return null;
     const opener = atomicTokenId(arena, tok, chat_mod.NAME_WINDOW_OPENER) orelse return null;
     const tb = lm.grammarTokenBytes(gpa, io) catch return null;
     return request_mod.NameWindow.init(arena, opener, spellings, tb) catch null;

@@ -759,7 +759,10 @@ fn handleResponsesInner(
     if (tool_force) |*tf| sampling.tool_force = tf;
     var name_arena = std.heap.ArenaAllocator.init(allocator);
     defer name_arena.deinit();
-    var tool_window = armToolNameWindow(allocator, name_arena.allocator(), stream.io, lm, tok, active_tools_json);
+    var alias_names: std.ArrayList([]const u8) = .empty;
+    var alias_keys = namespace_aliases.aliases.keyIterator();
+    while (alias_keys.next()) |k| try alias_names.append(name_arena.allocator(), k.*);
+    var tool_window = armToolNameWindow(allocator, name_arena.allocator(), stream.io, lm, tok, active_tools_json, alias_names.items);
     if (tool_window) |*w| sampling.tool_window = w;
 
     // ── pre-allocate response id (used in streaming envelopes too) ──
