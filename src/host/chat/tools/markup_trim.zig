@@ -132,7 +132,7 @@ pub fn namedInSentence(at: []const u8) bool {
         if (!std.mem.startsWith(u8, at, tag)) continue;
         const after = at[tag.len..];
         const rest = std.mem.trimStart(u8, after, " \t");
-        if (rest.len == 0 or std.mem.indexOfScalar(u8, "\r\n{[<\"", rest[0]) != null) return false;
+        if (rest.len == 0 or std.mem.indexOfScalar(u8, "\r\n{[<", rest[0]) != null) return false;
         return rest.len < after.len or !(std.ascii.isAlphabetic(rest[0]) or rest[0] == '_');
     }
     return false;
@@ -233,6 +233,7 @@ test "trimLeakedToolMarkup keeps a tool tag a sentence names, and cuts one a cal
         "Hermes also has <tool_calls> blocks.",
         "Gemma opens a call with <|tool_call> and closes it.",
         "Mistral's [TOOL_CALLS] token starts a call.",
+        "The tag \"<tool_call>\" opens a call, and the reply goes on.",
     };
     for (mentions) |m| {
         try testing.expect((try parseToolCalls(testing.allocator, m)) == null);
