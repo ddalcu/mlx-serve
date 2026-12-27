@@ -955,6 +955,23 @@ fn expectLlamaPass(comptime check: fn (*Requests) anyerror!void) !void {
     try check(h);
 }
 
+test "llama served: a decode cancelled between ticks leaves its prompt and answer in the cache" {
+    try expectLlamaPass(struct {
+        fn check(h: *Requests) !void {
+            const step = @import("../../engines/mlx/step.zig");
+            const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
+            const s = try h.newSlot(&prompt);
+            defer s.deinit();
+            try testing.expectEqual(.decoding, step.prefillAdmitted(&h.sch, s));
+            s.cancel();
+            _ = step.chatPass(&h.sch, .yield);
+            const entries = h.entry.prefix_cache.?.entries.items;
+            try testing.expectEqual(@as(usize, 1), entries.len);
+            try testing.expectEqualSlices(u32, &prompt, entries[0].tokens[0..prompt.len]);
+        }
+    }.check);
+}
+
 test "llama served: a pass admits nothing newer than a request held beyond the bound" {
     try expectLlamaPass(struct {
         fn check(h: *Requests) !void {

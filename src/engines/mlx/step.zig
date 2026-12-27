@@ -556,8 +556,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 5. Cull finished / errored / cancelled from `decoding`. The slot
     //    still belongs to its connection thread until that thread calls
     //    `complete`; we just stop touching it.
-    // A slot cancelled here by the engine (SIGTERM's `cancelAllInFlight`) tells its stream, whose reader waits on
-    // the stream, not the slot; a client's cancel reached the stream first. Sent past `queue_mu` (the stream locks).
+    // A cancelled slot finishes like any other, so its cache settles, and past `queue_mu` (the stream locks). One the
+    // engine cancelled (SIGTERM's `cancelAllInFlight`) tells its stream, whose reader waits on the stream, not the slot.
     var cancelled: [64]*Slot = undefined;
     var n_cancelled: usize = 0;
     const module_bytes = @import("cache/budget.zig").moduleStateBytes(sch);
@@ -587,11 +587,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         }
         publishLiveKvResidency(sch, null, module_bytes);
     }
-    for (cancelled[0..n_cancelled]) |s| {
-        @import("finish.zig").releasePluginSlot(s);
-        s.markFinished("cancelled");
-    }
-    if (n_cancelled > 0) @import("cache/budget.zig").publishHotCacheResidency(sch);
+    for (cancelled[0..n_cancelled]) |s| finishSlot(sch, s, "cancelled");
     return if (ran) .ran else .idle;
 }
 
