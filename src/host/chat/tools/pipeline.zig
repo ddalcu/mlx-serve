@@ -464,6 +464,35 @@ test "parseToolCallsForRequest: raw-JSON call with a DECLARED name still parses"
     try std.testing.expectEqualStrings("write", calls[0].name);
 }
 
+test "parseToolCallsForRequest: JSON mid-sentence is an example; prose then the call on its own line is a call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools =
+        \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]
+    ;
+    const call = "{\"name\":\"read_file\",\"arguments\":{\"path\":\"x\"}}";
+    for ([_][]const u8{
+        "To read it you would send " ++ call ++ " and wait.",
+        "The payload is `" ++ call ++ "`.",
+        "A batch looks like [" ++ call ++ "] on the wire.",
+    }) |text| {
+        try std.testing.expect(try parseToolCallsForRequest(a, text, tools, true) == null);
+    }
+    // Models without a trained tool format write prose, then the call in a fenced
+    // block; a marker may be glued to the object.
+    for ([_][]const u8{
+        "I'll read it.\n\n```tool_call\n" ++ call ++ "\n```",
+        "I'll read it.\n```json\n[" ++ call ++ "]\n```",
+        "I'll read it.\n" ++ call,
+        "<|python_tag|>" ++ call,
+        "functools[" ++ call ++ "]",
+    }) |text| {
+        const calls = (try parseToolCallsForRequest(a, text, tools, true)) orelse return error.ExpectedToolCall;
+        try std.testing.expectEqualStrings("read_file", calls[0].name);
+    }
+}
+
 test "parseToolCallsForRequest: tag-format call with an UNDECLARED name is kept" {
     // An EXPLICIT tag-format call (<tool_call>…) to a name the request never
     // declared still goes to the client — "tool not found" is model-visible
@@ -863,7 +892,7 @@ test "parseToolCallsForRequest: raw JSON, ATEM, and Mistral [TOOL_CALLS] nesting
 
     // 6. Deferred fallback: unparsed `<function=` prose + raw JSON containing quoted `[TOOL_CALLS]` keeps raw JSON `write` (`inferred=true`).
     {
-        const text = "Do not use <function=foo> here: {\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        const text = "Do not use <function=foo> here:\n{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
         const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
         defer freeCalls(allocator, calls);
         try std.testing.expectEqual(@as(usize, 1), calls.len);

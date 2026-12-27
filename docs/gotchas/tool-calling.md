@@ -258,6 +258,13 @@ retried the same 16K-token write. Cause: the raw-JSON fallback accepts any objec
 calls are `.inferred` and `filterInferredBySchema` drops undeclared names (ungated: it corrects our heuristic);
 explicit tag calls are never filtered. Guard: the chokepoint tests and corpus "Hallucinated raw-JSON tool calls".
 
+### A JSON example inside a sentence is not a call
+Defect: "you would send {"name":"read_file",…}" in a normal answer ran `read_file` after the prose had streamed.
+Cause: the raw-JSON fallback took the first object anywhere in the text, and the declared-name filter cannot tell an
+example of a real tool from a call. Fix: `midSentence`: an object after a space or a quote on its line is an example;
+"prose, then a fenced call" (Gemma 3) and marker-glued calls stay. A fenced example is byte-identical to a call and
+still runs. Guard: the chokepoint test and corpus "a call spelled inside a sentence".
+
 ### The parse layer's hard invariants, pinned by real traffic
 Defect: an 8-hour agent soak found five more weak-model parse bugs: a malformed `<parameter=limit=1` spilled a name
 across lines, a repeated parameter made a duplicate key (std.json rejects it), a bare `<function=` with the wrapper
