@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Gemma 4's assistant drafter works again in long conversations** (past about 1,000 tokens it had been switching itself off), and drafting rounds no longer copy the KV cache.
+
 - **A client that stops reading a media result no longer freezes chat and media for everyone else.**
 
 - **LTX video refuses a request it cannot fit, by name**, instead of crashing the server (also for H3 sizes past the response cap).
