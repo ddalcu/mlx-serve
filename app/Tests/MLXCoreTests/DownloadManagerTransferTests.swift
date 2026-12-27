@@ -159,6 +159,68 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir), "cancel must leave zero footprint")
     }
 
+    /// A bundle's dependency can be a chat model installed long before (LTX's Gemma 3 12B).
+    func testCancellingABundleKeepsTheComponentAlreadyInstalled() async throws {
+        let installed = "acme/text-encoder"
+        let files = Self.fixtureFiles()
+        let installedDir = try writeModel(installed, files)
+        let firstChunk = expectation(description: "first data chunk sent")
+        HuggingFaceStubProtocol.serve(repo: repoId, files: files, throttle: true) {
+            firstChunk.fulfill()
+        }
+        let bundle = Self.bundle([repoId, installed])
+        let manager = DownloadManager(modelsRoot: tempRoot)
+
+        let finished = expectation(description: "bundle settled")
+        manager.startBundle(bundle) { finished.fulfill() }
+        await fulfillment(of: [firstChunk], timeout: 10)
+        manager.cancelBundle(bundle)
+        await fulfillment(of: [finished], timeout: 30)
+
+        for (name, body) in files {
+            XCTAssertEqual(try? Data(contentsOf: URL(fileURLWithPath: (installedDir as NSString).appendingPathComponent(name))),
+                           body, "\(name) of the installed model")
+        }
+        XCTAssertNil(manager.downloads[repoId])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)),
+                       "what the bundle was fetching leaves nothing")
+    }
+
+    /// A folder that held files before the bundle ran (a pack short of a newer file) keeps them,
+    /// also when the cancel comes from the repo's own row in the Downloads tab.
+    func testCancellingAPausedBundleKeepsWhatTheFolderAlreadyHeld() async throws {
+        let dir = try writeModel(repoId, [("older.safetensors", Data("weights".utf8))])
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles(), throttle: true)
+        let bundle = Self.bundle([repoId], marker: "newer.json")
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.startBundle(bundle) { paused.fulfill() }
+        try await waitForPartial(under: dir)
+        manager.pauseBundle(bundle)
+        await fulfillment(of: [paused], timeout: 30)
+
+        manager.cancel(repoId)
+
+        XCTAssertNil(manager.downloads[repoId])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent("older.safetensors")))
+        XCTAssertTrue(Self.strays(in: dir).isEmpty, "left behind: \(Self.strays(in: dir))")
+    }
+
+    private func writeModel(_ repo: String, _ files: [(String, Data)]) throws -> String {
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repo)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        for (name, body) in files {
+            try body.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
+        }
+        return dir
+    }
+
+    private static func bundle(_ repos: [String], marker: String = "config.json") -> MediaBundle {
+        MediaBundle(id: "test:\(repos[0])", displayName: "test",
+                    components: repos.map { MediaComponent(repo: $0, selection: .chatDefault, readyMarkers: [marker]) },
+                    sizeEstimateGB: 0)
+    }
+
     /// The GGUF twin of the test above, and NOT covered by it: a quant download
     /// unwinds through `finalizeIfCancelledGguf` → `removeGgufQuant`, a
     /// completely different cleanup path from the whole-repo `wipeDownloadDir`.
