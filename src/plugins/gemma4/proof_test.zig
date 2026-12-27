@@ -640,7 +640,10 @@ test "gemma4 plugin: LTX 2.5's text encoder states over a left-padded prompt rep
     try p.save(dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense31b });
     const ids = [_]i32{ 0, 0, 0, 0, 7, 19, 42, 5, 88, 3, 61, 200 };
-    const states = try @import("../ltx/video.zig").gemmaCapture4(io, a, dir, &ids, 0, fixture.stream());
+    const ltx = @import("../ltx/video.zig");
+    var trunk = try ltx.openGemma4(io, a, dir);
+    defer trunk.close(true);
+    const states = try ltx.gemmaCapture4(&trunk, a, &ids, 0, fixture.stream());
     defer {
         for (states) |x| _ = mlx.mlx_array_free(x);
         a.free(states);

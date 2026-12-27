@@ -433,15 +433,14 @@ fn tinyDit(a: std.mem.Allocator) ![]u8 {
     return t.bytes();
 }
 
-fn tinyConnector(a: std.mem.Allocator) ![]u8 {
+fn tinyConnector(a: std.mem.Allocator, video_dim: u64) ![]u8 {
     var t = Tensors.init(a, 202);
     const agg = TE * (TE_LAYERS + 1);
-    try dense(&t, "connector.text_embedding_projection.video_aggregate_embed", V, agg);
+    try dense(&t, "connector.text_embedding_projection.video_aggregate_embed", video_dim, agg);
     try dense(&t, "connector.text_embedding_projection.audio_aggregate_embed", AU, agg);
-    inline for (.{ .{ "connector.video_embeddings_connector", V }, .{ "connector.audio_embeddings_connector", AU } }) |c| {
-        const dim = c[1];
-        const p = c[0] ++ ".transformer_1d_blocks.0";
-        try t.rand(c[0] ++ ".learnable_registers", .{}, &.{ 128, dim }, .BF16, 0.5);
+    inline for (.{ "connector.video_embeddings_connector", "connector.audio_embeddings_connector" }, [2]u64{ video_dim, AU }) |name, dim| {
+        const p = name ++ ".transformer_1d_blocks.0";
+        try t.rand(name ++ ".learnable_registers", .{}, &.{ 128, dim }, .BF16, 0.5);
         inline for (.{ "to_q", "to_k", "to_v", "to_out.0" }) |n| try dense(&t, p ++ ".attn1." ++ n, dim, dim);
         try dense(&t, p ++ ".attn1.to_gate_logits", 2, dim);
         try t.fill(p ++ ".attn1.q_norm.weight", .{}, &.{dim}, .BF16, 1);
@@ -474,9 +473,9 @@ fn tinyVae(a: std.mem.Allocator) ![]u8 {
 }
 
 /// A two-layer Gemma-3 text model (the 2.5 pack's in-pack encoder slot; the capture reads every layer's state).
-fn tinyGemma(a: std.mem.Allocator) ![]u8 {
+fn tinyGemma(a: std.mem.Allocator, vocab: u64) ![]u8 {
     var t = Tensors.init(a, 204);
-    try t.rand("model.embed_tokens.weight", .{}, &.{ 260, TE }, .BF16, 0.5);
+    try t.rand("model.embed_tokens.weight", .{}, &.{ vocab, TE }, .BF16, 0.5);
     for (0..TE_LAYERS) |l| {
         inline for (.{ "input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm" }) |n|
             try t.fill("model.layers.{d}." ++ n ++ ".weight", .{l}, &.{TE}, .BF16, 0);
@@ -500,7 +499,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
             \\ "connector":{"num_blocks":1}}
             },
             .{ .name = "transformer-dev.safetensors", .bytes = try tinyDit(a) },
-            .{ .name = "connector.safetensors", .bytes = try tinyConnector(a) },
+            .{ .name = "connector.safetensors", .bytes = try tinyConnector(a, V) },
             .{ .name = "vae_decoder.safetensors", .bytes = try tinyVae(a) },
             .{ .name = "gemma4-12b-ltx-v1/config.json", .bytes = 
             \\{"model_type":"gemma3_text","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":2,
@@ -508,7 +507,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
             \\ "query_pre_attn_scalar":32,"rope_theta":1000000.0,"rope_local_base_freq":10000.0,
             \\ "sliding_window":512,"sliding_window_pattern":6,"max_position_embeddings":2048}
             },
-            .{ .name = "gemma4-12b-ltx-v1/model.safetensors", .bytes = try tinyGemma(a) },
+            .{ .name = "gemma4-12b-ltx-v1/model.safetensors", .bytes = try tinyGemma(a, 260) },
             .{ .name = "gemma4-12b-ltx-v1/tokenizer.json", .bytes = tok },
         }),
         .body = "{\"prompt\":\"a red ball rolls\",\"num_frames\":9,\"width\":64,\"height\":64,\"steps\":2,\"seed\":3}",
@@ -571,4 +570,85 @@ test "ltx plugin: a video past the free GPU memory is refused by name, one insid
     const v = memoryRefusal(&req, 1, 16384, 16384, true, 8 << 30) orelse return error.TestUnexpectedResult;
     try testing.expect(v.code == .too_large);
     try testing.expect(std.mem.startsWith(u8, buf[0..len], "16384x16384 x 1 frames needs ~"));
+}
+
+// Bar: one encoder load gives each prompt of a pair the embeds it gets on its own, bit for bit.
+test "ltx plugin: a prompt pair's negative is what that prompt encodes to alone" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+    const e = @as(*Plugin, @ptrCast(@alignCast(pack.engine))).e;
+    const pos = try engine_mod.tokenizePadded(a, &e.tok, "a red ball rolls");
+    const neg = try engine_mod.tokenizePadded(a, &e.tok, engine_mod.NEGATIVE_PROMPT);
+    var pair = try ltx.encodeTextLtx(&e.connector, io(), testing.allocator, e.ltx_cfg, e.gemma_dir, pos, neg, engine_mod.PAD_ID, e.s);
+    defer pair.deinit();
+    var alone = try ltx.encodeTextLtx(&e.connector, io(), testing.allocator, e.ltx_cfg, e.gemma_dir, neg, null, engine_mod.PAD_ID, e.s);
+    defer alone.deinit();
+    const parity = @import("../../sdk/testing/parity.zig");
+    try testing.expect(try parity.bf16BitEqual(pair.neg.?.video, alone.pos.video, e.s));
+    try testing.expect(try parity.bf16BitEqual(pair.neg.?.audio, alone.pos.audio, e.s));
+    try testing.expect(!try parity.bf16BitEqual(pair.pos.video, alone.pos.video, e.s));
+}
+
+// Bar: the states can be freed once the projection returns, so a pair's waiting prompt adds no memory.
+test "ltx plugin: the connector projection keeps nothing of the encoder's states" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+    const e = @as(*Plugin, @ptrCast(@alignCast(pack.engine))).e;
+    const data = try a.alloc(f32, 1024 * TE);
+    @memset(data, 1);
+    var states: [TE_LAYERS + 1]mlx.mlx_array = undefined;
+    for (&states) |*st| st.* = mlx.mlx_array_new_data(data.ptr, &[_]c_int{ 1, 1024, TE }, 3, .float32);
+    var proj = try ltx.connectorProject(&e.connector, testing.allocator, &states, e.s);
+    defer proj.deinit();
+    var before: usize = 0;
+    var after: usize = 0;
+    _ = mlx.mlx_get_active_memory(&before);
+    for (states) |st| _ = mlx.mlx_array_free(st);
+    _ = mlx.mlx_get_active_memory(&after);
+    try testing.expect(before -| after >= states.len * data.len * @sizeOf(f32));
+}
+
+// Bar: an encoder 16 MB heavier does not raise the encode's peak, so it is freed before the connector runs.
+test "ltx plugin: the text encoder and the connector's working set are never held at once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A connector wide enough that its working set outweighs the tiny encoder's forward.
+    const wide = 512;
+    var peaks: [2]usize = undefined;
+    for ([_]u32{ 260, 260 + (16 << 20) / (TE * 2) }, &peaks) |vocab, *peak| {
+        var fx = try conformanceFixture(a);
+        const files = try a.dupe(sdk.fixture.File, fx.files);
+        for (files) |*f| {
+            if (std.mem.eql(u8, f.name, "connector.safetensors")) f.bytes = try tinyConnector(a, wide);
+            if (std.mem.eql(u8, f.name, "gemma4-12b-ltx-v1/model.safetensors")) f.bytes = try tinyGemma(a, vocab);
+            if (std.mem.eql(u8, f.name, "gemma4-12b-ltx-v1/config.json"))
+                f.bytes = try std.mem.replaceOwned(u8, a, f.bytes, "\"vocab_size\":260", try std.fmt.allocPrint(a, "\"vocab_size\":{d}", .{vocab}));
+        }
+        fx.files = files;
+        var pack = try MediaPack.openFixture(a, fx);
+        defer pack.close();
+        const e = @as(*Plugin, @ptrCast(@alignCast(pack.engine))).e;
+        var cfg = e.ltx_cfg;
+        cfg.head_dim = wide / cfg.num_heads;
+        const ids = try engine_mod.tokenizePadded(a, &e.tok, "a red ball rolls");
+        var idle: usize = 0;
+        // The first encode reads the connector's weights, which stay; the second is measured.
+        for (0..2) |_| {
+            _ = mlx.mlx_clear_cache();
+            _ = mlx.mlx_get_active_memory(&idle);
+            _ = mlx.mlx_reset_peak_memory();
+            var text = try ltx.encodeTextLtx(&e.connector, io(), testing.allocator, cfg, e.gemma_dir, ids, null, engine_mod.PAD_ID, e.s);
+            text.deinit();
+        }
+        _ = mlx.mlx_get_peak_memory(peak);
+        peak.* -= idle;
+    }
+    try testing.expect(peaks[1] < peaks[0] + (8 << 20));
 }
