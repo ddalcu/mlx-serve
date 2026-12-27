@@ -19,6 +19,7 @@ const verifyGdnProjection = verify_projection.verifyGdnProjection;
 const MAX_BATCH_ROWS = @import("../../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const ForwardCtx = @import("../../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const FullAttnWeights = @import("../../../engines/mlx/layer_weights.zig").FullAttnWeights;
+const AttnLora = @import("linear.zig").AttnLora;
 const SSMCacheEntry = @import("../../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const Trunk = @import("../trunk.zig").Trunk;
 
@@ -92,7 +93,11 @@ pub fn verifyRowsJoined(
             .attention => try verifyAttnProjection(self.s, joined, @field(w, name ++ "_w"), @field(w, name ++ "_s"), @field(w, name ++ "_b"), widths[0..inputs.len]),
             .gdn => try verifyGdnProjection(self.s, joined, @field(w, name ++ "_w"), @field(w, name ++ "_s"), @field(w, name ++ "_b"), widths[0..inputs.len]),
         };
-        @field(projections, name) = part orelse return null;
+        const y = part orelse return null;
+        @field(projections, name) = switch (kind) {
+            .attention => try self.addAttnLora(y, joined, @intCast(layer), @field(AttnLora.Slot, name)),
+            .gdn => y,
+        };
     }
     var flat: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
     defer for (flat[0..inputs.len]) |value| {
@@ -126,7 +131,10 @@ pub fn verifyRowsJoined(
     defer _ = mlx.mlx_array_free(joined_flat);
     try mlx.check(mlx.mlx_concatenate_axis(&joined_flat, flat_vec, 1, self.s));
     const projected = switch (kind) {
-        .attention => try verifyAttnProjection(self.s, joined_flat, out_w, out_s, out_b, widths[0..inputs.len]),
+        .attention => if (try verifyAttnProjection(self.s, joined_flat, out_w, out_s, out_b, widths[0..inputs.len])) |y|
+            try self.addAttnLora(y, joined_flat, @intCast(layer), .o)
+        else
+            null,
         .gdn => try verifyGdnProjection(self.s, joined_flat, out_w, out_s, out_b, widths[0..inputs.len]),
     };
     defer if (projected) |value| {
@@ -145,7 +153,7 @@ pub fn verifyRowsJoined(
             errdefer _ = mlx.mlx_array_free(result[i]);
             try mlx.check(mlx.mlx_slice(&result[i], value, &.{ 0, offset, 0 }, 3, &.{ 1, offset + widths[i], mlx.getShape(value)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
         } else result[i] = switch (kind) {
-            .attention => try self.attnProj(flat[i], out_w, out_s, out_b, false, @intCast(layer)),
+            .attention => try self.attnProj(flat[i], out_w, out_s, out_b, false, @intCast(layer), .o),
             .gdn => try self.qmatmul(flat[i], out_w, out_s, out_b),
         };
         built += 1;

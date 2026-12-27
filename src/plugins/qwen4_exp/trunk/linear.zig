@@ -128,14 +128,48 @@ pub fn rowGroupServes(self: *const Trunk, rows: c_int) bool {
     return rows <= FUSED_ROWS_MAX_M;
 }
 
-/// Attention projection with the decode-only requant (`batch == 1 and !is_prefill`: serial decode and verify).
-pub inline fn attnProj(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, decode_shape: bool, layer: u32) !mlx.mlx_array {
-    if (decode_shape and sc.ctx == null and decode_attn_quant.decodeAttnQuantEnabled()) {
-        if (self.attnDqFor(w, layer) catch null) |dq| {
-            return qmatmulBits(x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
+/// One full-attention layer's `--lora` refs; `qkv` is q, k and v as one ref over the joined row group.
+pub const AttnLora = struct {
+    q: lora.Ref = lora.no_ref,
+    k: lora.Ref = lora.no_ref,
+    v: lora.Ref = lora.no_ref,
+    o: lora.Ref = lora.no_ref,
+    qkv: lora.Ref = lora.no_ref,
+
+    pub const Slot = std.meta.FieldEnum(AttnLora);
+
+    pub fn deinit(self: *AttnLora) void {
+        inline for (comptime std.meta.fieldNames(AttnLora)) |name| {
+            const ref = @field(self, name);
+            if (ref.at.ctx != null) _ = mlx.mlx_array_free(ref.at);
+            if (ref.bt.ctx != null) _ = mlx.mlx_array_free(ref.bt);
         }
+        self.* = .{};
     }
-    return self.qmatmul(x, w, sc, bi);
+};
+
+/// `y`, a layer's `slot` projection of `x`, plus its adapter's delta. Takes `y`. The MTP head's layer id is past
+/// the trunk's layers, so no adapter reaches it.
+pub inline fn addAttnLora(self: *const Trunk, y: mlx.mlx_array, x: mlx.mlx_array, layer: u32, comptime slot: AttnLora.Slot) !mlx.mlx_array {
+    if (layer >= self.attn_lora.len) return y;
+    const ref = @field(self.attn_lora[layer], @tagName(slot));
+    if (ref.at.ctx == null) return y;
+    defer _ = mlx.mlx_array_free(y);
+    return lora.addTo(y, x, &.{ref}, self.s);
+}
+
+/// Attention projection with the decode-only requant (`batch == 1 and !is_prefill`: serial decode and verify) and
+/// the layer's adapter.
+pub inline fn attnProj(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, decode_shape: bool, layer: u32, comptime slot: AttnLora.Slot) !mlx.mlx_array {
+    const y = blk: {
+        if (decode_shape and sc.ctx == null and decode_attn_quant.decodeAttnQuantEnabled()) {
+            if (self.attnDqFor(w, layer) catch null) |dq| {
+                break :blk try qmatmulBits(x, dq.w, dq.s, dq.b, dq.bits, dq.group_size, dq.mode, self.s);
+            }
+        }
+        break :blk try self.qmatmul(x, w, sc, bi);
+    };
+    return self.addAttnLora(y, x, layer, slot);
 }
 
 /// The decode side copy of a dense attention weight, cached by the weight's pointer with its

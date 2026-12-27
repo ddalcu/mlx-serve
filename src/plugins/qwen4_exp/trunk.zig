@@ -32,6 +32,7 @@ const moe_block = @import("../../sdk/bases/blocks/moe.zig");
 const MoeMlpWeights = @import("../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
 const routed_weights = @import("../../sdk/weights/routed.zig");
 const streamed_weights = @import("../../sdk/weights/streamed.zig");
+const AttnLora = @import("trunk/linear.zig").AttnLora;
 
 pub const Trunk = struct {
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
@@ -49,6 +50,8 @@ pub const Trunk = struct {
     /// at every projection site — the joined vocabulary verify and the MTP draft head read the same
     /// adjusted logits. `no_ref` when the launch names none.
     lm_head_lora: lora.Ref = lora.no_ref,
+    /// The `--lora` refs of each trunk layer's attention projections, by layer; empty when the launch names none.
+    attn_lora: []AttnLora = &.{},
     /// A ternary 2-bit pack: its projections read the 2-bit kernels (`trunk/linear.zig` `qmatmul`).
     ternary_2bit: bool = false,
     moe_layers: []MoeLayerWeights,
@@ -276,6 +279,7 @@ pub const Trunk = struct {
     pub const verifyFeatureEnabled = @import("trunk/linear.zig").verifyFeatureEnabled;
     pub const rowGroupServes = @import("trunk/linear.zig").rowGroupServes;
     pub const attnProj = @import("trunk/linear.zig").attnProj;
+    pub const addAttnLora = @import("trunk/linear.zig").addAttnLora;
     pub const attnDqFor = @import("trunk/linear.zig").attnDqFor;
     pub const rmsNorm = @import("trunk/linear.zig").rmsNorm;
     pub const silu = @import("trunk/linear.zig").silu;
@@ -455,6 +459,8 @@ pub const Trunk = struct {
         self.w8a8.deinit(self.allocator);
         if (self.lm_head_lora.at.ctx != null) _ = mlx.mlx_array_free(self.lm_head_lora.at);
         if (self.lm_head_lora.bt.ctx != null) _ = mlx.mlx_array_free(self.lm_head_lora.bt);
+        for (self.attn_lora) |*l| l.deinit();
+        self.allocator.free(self.attn_lora);
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
         inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail, self.compiled_moe_shared_tail }) |c| {
