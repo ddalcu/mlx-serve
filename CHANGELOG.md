@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Unattended agent runs stay in their folder**: scheduled tasks below YOLO, Quick Launcher and Telegram turns could change directory out of it and read or write anywhere.
+
+- **The agent's browser no longer opens local files outside the working folder** in unattended runs, or whenever the Agent Sandbox is on.
+
+- **Tool approvals stay with the chat that asked**: requests queue, "Allow all tools" applies to that chat only, and the question appears even after you leave it.
+
 - **A large request waiting for memory is no longer passed over forever by newer small ones.**
 
 - **Disconnecting a streaming request mid-reply keeps its prompt and answer cached** for the next turn.
