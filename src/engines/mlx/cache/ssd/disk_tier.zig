@@ -424,6 +424,8 @@ pub const DiskTier = struct {
     io: std.Io,
     /// Absolute root for this model's entries (`<base>/<fingerprint>`). Owned.
     root: []u8,
+    /// `lockRoot`'s file, when this tier owns its root against other processes.
+    root_lock: ?std.Io.File = null,
     /// Byte budget across all entries. 0 = unbounded.
     max_bytes: u64,
     chunk_tokens: u32,
@@ -538,6 +540,19 @@ pub const DiskTier = struct {
     pub const ModuleCandidate = struct { id: u64, n: u32, prefix_key: u64 };
     pub const ModuleCancellation = enum { memory_pressure, unload, invalidation, shutdown_expiry, holder_exhaustion, superseded };
     const PendingModuleFile = struct { id: u64, path: []u8, bytes: []u8, meta: bool };
+
+    /// One process per root: two scans hand out the same entry ids and delete each other's unfinished records.
+    /// Take it before `init` scans; `root_lock` holds it until `deinit`, and the kernel no longer than the process.
+    pub fn lockRoot(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8, fingerprint: []const u8) !std.Io.File {
+        if (base_dir.len == 0 or !std.fs.path.isAbsolute(base_dir)) return error.BadDiskCacheDir;
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}/lock", .{ base_dir, fingerprint });
+        defer allocator.free(path);
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+        return std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.WouldBlock => error.DiskCacheInUse,
+            else => err,
+        };
+    }
 
     /// Create the tier rooted at `<base>/<fingerprint>` and scan whatever
     /// already exists there. Crash leftovers (no meta.json) are deleted.
@@ -1333,6 +1348,8 @@ pub const DiskTier = struct {
         }
         self.entries.deinit(self.allocator);
         self.allocator.free(self.root);
+        // Last: the writer has drained.
+        if (self.root_lock) |f| f.close(self.io);
     }
 
     /// Free everything an IndexEntry owns. Every removal path (deinit,
