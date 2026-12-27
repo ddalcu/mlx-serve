@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Muse-Glimmer 30B and its DFlash2 assistant run on the Neural Engine with `--ane`** (text only: no images or grammar there).
+
 - **Gemma 4's assistant drafter works again in long conversations** (past about 1,000 tokens it had been switching itself off), and drafting rounds no longer copy the KV cache.
 
 - **A client that stops reading a media result no longer freezes chat and media for everyone else.**
