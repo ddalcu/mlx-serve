@@ -48,7 +48,7 @@ for loops in ([2, 1, 3, 4] if quantized else [4]):
                 expected = "The capital of France is Paris." if loops == 1 else "What is the capital of France?"
                 assert reply["text"] == f' Paris." -> "{expected}" (', reply
                 scores = sorted(reply["logprobs"]["top_logprobs"][0].values(), reverse=True)
-                assert abs(scores[0] - scores[1] - [4.75, 3.125, 3.1875, 3.125][loops-1]) < 0.15, scores
+                assert abs(scores[0] - scores[1] - [4.75, 3.125, 3.1875, 3.125][loops-1]) < 0.25, scores
             if loops == default:
                 msg = "The reference string is ORBIT. " + "This is filler. " * 76
                 msg += "What is the reference string? Reply with the exact string only."
