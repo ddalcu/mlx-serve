@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Qwen3 on the Neural Engine (`--ane`) answers correctly again**: it produced repeated or blank text at every context size.
+
+- **With the prompt cache off, Neural Engine models no longer compute a reply's first word from the wrong prompt position.**
+
 - **The server now answers this Mac only**: to reach it from another device or a container again, set Settings → Server → Host to `0.0.0.0` (command line: `--host 0.0.0.0`); existing app installs are switched over once, and LAN Sharing keeps working.
 
 - **Muse-Glimmer 30B and its DFlash2 assistant run on the Neural Engine with `--ane`** (text only: no images or grammar there).

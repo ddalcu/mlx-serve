@@ -295,6 +295,8 @@ pub const Job = struct {
     lin: Linear,
     codes: []i8 = &.{},
     scales: []align(1) f16 = &.{},
+    /// Factor on the INT8 row scales.
+    gain: f32 = 1,
     /// FP16 output instead of INT8 (codes / scales unused).
     dense: []align(1) f16 = &.{},
 };
@@ -323,7 +325,12 @@ pub fn convert(allocator: std.mem.Allocator, jobs: []const Job, threads: usize) 
                 } else return;
                 const r1 = @min(r0 + step, j.lin.out);
                 const s = scratch[0..j.lin.in];
-                if (j.dense.len > 0) f16Rows(j.lin, r0, r1, j.dense, s) else int8Rows(j.lin, r0, r1, j.codes, j.scales, s);
+                if (j.dense.len > 0) {
+                    f16Rows(j.lin, r0, r1, j.dense, s);
+                } else {
+                    int8Rows(j.lin, r0, r1, j.codes, j.scales, s);
+                    for (j.scales[r0..r1]) |*v| v.* = @floatCast(@as(f32, v.*) * j.gain);
+                }
             }
         }
     };
