@@ -926,6 +926,8 @@ const Remote = struct {
     name_len: usize = 0,
     resident_mib: u32 = 0,
     prefix_capable: bool = false,
+    /// It takes a prompt's state from inside a step (`HostPrefix.fold`).
+    folds: bool = false,
     /// Rows mode: this worker's time for one calibration pass.
     calib_us: u64 = 0,
     /// Tensor plugins: what the worker drafts with (`draftWord`).
@@ -934,9 +936,10 @@ const Remote = struct {
     plugin: i32 = 0,
 
     /// A worker's READY (`readyMsg`).
-    fn takeReady(r: *Remote, m: Msg) void {
+    pub fn takeReady(r: *Remote, m: Msg) void {
         r.resident_mib = @intCast(@max(m[2], 0));
-        r.prefix_capable = m[4] == 1;
+        r.prefix_capable = m[4] == 1 or m[4] == 2;
+        r.folds = m[4] == 2;
         r.drafts = m[6];
         r.plugin = m[3];
     }
@@ -996,6 +999,11 @@ pub const Peer = struct {
     pub fn workersSupportPrefix(self: *const Peer) bool {
         if (!self.ready or self.link.size < 2) return false;
         for (self.remotes[1..self.link.size]) |r| if (!r.prefix_capable) return false;
+        return true;
+    }
+
+    pub fn workersFold(self: *const Peer) bool {
+        for (self.remotes[1..self.link.size]) |r| if (!r.folds) return false;
         return true;
     }
 
@@ -3087,8 +3095,16 @@ pub fn draftWord(xfm: *const Transformer) i32 {
     });
 }
 
-fn readyMsg(active: usize, prefix: bool, plugin: i32, drafts: i32) Msg {
-    return .{ MAGIC, 0, mib(active), plugin, @intFromBool(prefix), 0, drafts, 0 };
+/// What a rank does with prompt states: 0 = it keeps none, 1 = it does, 2 = also those a folded step files.
+pub fn prefixWord(xfm: *const Transformer) i32 {
+    if (!plugin_driver.tensorPrefixCapable(xfm)) return 0;
+    const h = xfm.plugin.?.host_prefix orelse return 1;
+    return if (h.folds) 2 else 1;
+}
+
+/// `prefix`: `prefixWord`.
+pub fn readyMsg(active: usize, prefix: i32, plugin: i32, drafts: i32) Msg {
+    return .{ MAGIC, 0, mib(active), plugin, prefix, 0, drafts, 0 };
 }
 
 /// How a round runs on every rank: `NativeDrafter.step` for one request, `step_group`, or a `verify` (of several,
@@ -3594,8 +3610,8 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
 
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
-    const capable = plugin_driver.tensorPrefixCapable(&xfm);
-    try sendMsg(link, readyMsg(active, capable, fit_key.pluginWord(b_cfg.table), draftWord(&xfm)), 0);
+    const keeps = prefixWord(&xfm);
+    try sendMsg(link, readyMsg(active, keeps, fit_key.pluginWord(b_cfg.table), draftWord(&xfm)), 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
     var prefix: tensor_prefix.Worker = .{ .xfm = &xfm, .allocator = allocator };
@@ -3607,7 +3623,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         .s = s,
         .base = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} },
         .limit = pl.tensor_slots,
-        .prefix = if (capable) &prefix else null,
+        .prefix = if (keeps != 0) &prefix else null,
         .xfm = &xfm,
         .head = if (head) |*h| h else null,
     };
@@ -5537,7 +5553,7 @@ pub const TensorLoopback = struct {
         var p: Peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = self.size }, .model = "", .split = null, .ready = true, .tensor_slots = slots, .split_link = .{ .vt = &vt, .ctx = self, .rank = 0, .size = self.size } };
         for (loads[1..], self.workers[1..loads.len], p.remotes[1..loads.len]) |xfm, *w, *r| {
             w.* = .{ .allocator = std.testing.allocator, .config = &xfm.config, .bound = xfm.plugin.?, .s = xfm.s, .base = .{ .kv = &xfm.cache }, .limit = slots, .xfm = xfm };
-            r.takeReady(readyMsg(0, false, 0, draftWord(xfm)));
+            r.takeReady(readyMsg(0, 0, 0, draftWord(xfm)));
         }
         return p;
     }
@@ -5584,7 +5600,7 @@ test "dist: a worker with another version of the model's plugin is refused" {
         .{ .host = own, .worker = 0, .same = true },
     }) |c| {
         var p: Peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 4 }, .model = "", .split = null, .plugin = c.host };
-        p.remotes[3].takeReady(readyMsg(0, false, c.worker, 0));
+        p.remotes[3].takeReady(readyMsg(0, 0, c.worker, 0));
         if (c.same) try p.samePlugin(3) else try t.expectError(error.DistPluginMismatch, p.samePlugin(3));
     }
 }
@@ -5816,6 +5832,11 @@ test "tensor prefix one-token suffix preserves prefill and row exact in decode m
     host.remotes[1].prefix_capable = true;
     host.tensor_slots = 1;
     try t.expect(host.workersSupportPrefix());
+    // What a worker says of its prompt states: none, kept, or also taken from inside a step.
+    for ([_]i32{ 0, 1, 2 }) |word| {
+        host.remotes[1].takeReady(readyMsg(0, word, 0, 0));
+        try t.expect(host.workersSupportPrefix() == (word > 0) and host.workersFold() == (word == 2));
+    }
 }
 
 /// Rank zero's messages in order. The worker takes them with its own receives, and one no send matches would hang.
