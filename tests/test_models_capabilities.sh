@@ -288,8 +288,9 @@ for m in r["data"]:
             print("fail:params_on_non_chat_row:%s" % m.get("id")); sys.exit()
         continue
     want = {"max_tokens", "temperature", "stop"}
-    if "tool_use" in caps: want |= {"tools", "tool_choice"}
-    if "json_schema" in caps: want |= {"response_format"}
+    if "tool_use" in caps: want |= {"tools"}
+    # An engine without a grammar (llama.cpp, the Neural Engine, Splash) has no tool gate either.
+    if "json_schema" in caps: want |= {"tool_choice", "response_format"}
     if "reasoning" in caps: want |= {"reasoning_effort"}
     if not isinstance(p, list) or not want <= set(p):
         print("fail:%s:%r missing %r" % (m.get("id"), p, sorted(want - set(p or [])))); sys.exit()
