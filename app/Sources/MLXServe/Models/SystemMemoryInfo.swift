@@ -1,13 +1,10 @@
 import Foundation
-import Metal
 
 /// This Mac's memory, framed the way a model picker needs it: how much RAM the
 /// machine HAS, and how much of it can actually be USED for a model.
 struct SystemMemoryInfo: Equatable {
     let totalBytes: UInt64
     let usableBytes: UInt64
-    /// Whether the Splash engine runs here (M3+, macOS 26.4+); the only engine some packs load on.
-    var runsSplash: Bool = true
 
     static let bytesPerGiB = 1_073_741_824.0
     /// The share of the usable budget a model may fill and still leave room for context; past it a fit is `.tight`.
@@ -49,9 +46,7 @@ struct SystemMemoryInfo: Equatable {
     static func current() -> SystemMemoryInfo {
         let total = ProcessInfo.processInfo.physicalMemory
         let usable = SystemMetrics.gpuMemoryLimitBytes().map { UInt64($0) } ?? total / 4 * 3
-        let splash = MTLCreateSystemDefaultDevice()?.supportsFamily(.apple9) == true
-            && ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 26, minorVersion: 4, patchVersion: 0))
-        return SystemMemoryInfo(totalBytes: total, usableBytes: min(usable, total), runsSplash: splash)
+        return SystemMemoryInfo(totalBytes: total, usableBytes: min(usable, total))
     }
 }
 

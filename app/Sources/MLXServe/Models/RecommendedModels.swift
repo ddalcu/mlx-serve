@@ -60,7 +60,6 @@ private let bytesPerGiB: Double = 1_073_741_824
 enum RecommendedModelFamily: String {
     case gemma = "Gemma"
     case qwen = "Qwen"
-    case muse = "Muse"
     case liquid = "Liquid"
     case inkling = "Inkling"
     case largest = "Largest models"
@@ -116,8 +115,6 @@ struct RecommendedModelPick: Identifiable, Hashable {
     var ggufFilename: String? = nil
     /// The quant label for a repo whose name spells none (a maker's own release); nil = read it off the repo id.
     var quant: String? = nil
-    /// Served only by the Splash engine (M3+, macOS 26.4+): never offered to a Mac that has none.
-    var needsSplash: Bool = false
 
     var sizeLabel: String { String(format: "~%.1f GB", sizeGB) }
 
@@ -178,7 +175,7 @@ struct RecommendedModelPick: Identifiable, Hashable {
     /// ImageGenView warns and lets the user proceed anyway), so a pick that
     /// doesn't meet requirements stays fully downloadable/usable here too.
     func meetsSystemRequirements(memory: SystemMemoryInfo) -> Bool {
-        (!needsSplash || memory.runsSplash) && memory.fit(neededGB: approxRAMNeededGB).fitsAtAll
+        memory.fit(neededGB: approxRAMNeededGB).fitsAtAll
     }
 }
 
@@ -476,27 +473,6 @@ extension RecommendedModelPick {
         ramOverrideGB: 26.1
     )
 
-    /// Meta's own 4-bit Muse Glimmer 1.5 30B. Its `fractional_q4` weights only load on Splash, with Meta's draft
-    /// beside them; RAM is what Splash bills, the two packs' weights (21.6 GB).
-    static let museGlimmerInt4 = RecommendedModelPick(
-        id: "muse-glimmer-int4",
-        name: "Muse Glimmer 1.5 30B",
-        tagline: "Meta's 30B, sees images",
-        blurb: "Meta's 30-billion-parameter model in its own 4-bit build: a strong all-rounder for chat and code that reads images too. It runs on the Splash engine with a small drafting helper (a separate 5.5 GB download the app offers), so it needs an M3 or newer Mac on macOS 26.4 or later, and about 20 GB of memory.",
-        repoId: "meta-models/Muse-Glimmer-1.5-30B-INT4",
-        sizeGB: 16.0,
-        family: .muse,
-        intelligence: 55,
-        intelligenceIsEstimated: true,
-        speed: 24,
-        speedIsWithMtp: true,
-        contextTokens: 1_048_576,
-        activeParamsB: 30.0,
-        ramOverrideGB: 20.1,
-        quant: "INT4",
-        needsSplash: true
-    )
-
     /// Qwen4-35B-A3B in beamster's Sushi STQ 2.25 bpw pack. RAM is Sushi's own load preflight, resident and with
     /// no vision tower (13.0 GB, measured 2026-12-28 on an M5 Ultra): over a 16 GB Mac's budget.
     /// `speed` is scored with its draft head, which runs by default.
@@ -580,8 +556,6 @@ extension RecommendedModelPick {
         .mimo9b, .bonsai2_27b, .qwen4_35bA3bStq, .qwen4_35bA3b8bit,
     ]
 
-    static let museCatalog: [RecommendedModelPick] = [.museGlimmerInt4]
-
     /// The largest models this app runs, ascending by on-disk size (the app's smallest-first convention).
     static let largestCatalog: [RecommendedModelPick] = [
         .nemochonkNanoStq, .nemochonkNanoMxfp4, .deepseekV41FlashSushi, .deepseekV41Flash, .deepseekV41FlashLossless,
@@ -598,7 +572,7 @@ extension RecommendedModelPick {
     /// Every curated pick: the pane's sections plus the Gemma picks the welcome screen and the starter offer —
     /// the union the score invariants sweep and the one list a new section can't slip past.
     static let allCatalogs: [RecommendedModelPick] =
-        gemmaCatalog + qwenCatalog + museCatalog + liquidCatalog + inklingCatalog + largestCatalog
+        gemmaCatalog + qwenCatalog + liquidCatalog + inklingCatalog + largestCatalog
 
     // MARK: - The recommendation, per Mac
 
@@ -609,7 +583,7 @@ extension RecommendedModelPick {
         (512, [.deepseekV41FlashLossless]),
         (256, [.deepseekV41FlashSushi, .deepseekV41Flash]),
         (48, [.nemochonkNanoMxfp4, .qwen4_35bA3b8bit]),
-        (32, [.nemochonkNanoStq, .museGlimmerInt4, .inkling2Mini8bit]),
+        (32, [.nemochonkNanoStq, .inkling2Mini8bit]),
         (16, [.qwen4_35bA3bStq, .bonsai2_27b, .mimo9b]),
         (0, [.lfm3_1_7b, .lfm3Omni2b]),
     ]
