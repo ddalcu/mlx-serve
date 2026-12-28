@@ -13,13 +13,14 @@ what sets the voice: `base` clones a clip (ECAPA-TDNN speaker encoder, plus its 
 
 ## Request contract
 `input` (or `text`), `ref_audio` (base64 24 kHz mono PCM16 WAV: clones on a checkpoint with a speaker encoder; an
-unusable one (bad base64, undecodable WAV, under 0.1 s, no speaker encoder) is a named 400, empty or absent = the plain
+unusable one (bad base64, undecodable WAV, under 0.1 s or over 30 s, no speaker encoder) is a named 400, empty or absent = the plain
 voice), `ref_text` (what `ref_audio` says: the talker continues the clip, delivery included; a named 400 without
-`ref_audio`, past 30 s of it, or on a pack with no `encoder.*` in `speech_tokenizer/`), `warm_only` (embed + cache
+`ref_audio` or on a pack with no `encoder.*` in `speech_tokenizer/`), `warm_only` (embed + cache
 `ref_audio` without synthesizing, and its codes with `ref_text`; answers `{"warmed":true,"cache":"hit"|"miss"}`, a hit
 only when all of it was cached; 8 clips, least recently used out), `language` (a `talker_config.codec_language_id` name, any case, dialects
 excluded: the codec prefix becomes `[think, think_bos, <id>, think_eos]`; absent or `auto` = the auto prefix; anything
-else a named 400), `seed` (the sampler's; absent = 0). Generation stops at codec EOS or 2048 frames.
+else a named 400), `seed` (the sampler's; absent = 0). `input`, `ref_text` and `instructions` are at most 4096
+characters each (a named 400). Generation stops at codec EOS or 2048 frames.
 
 Voice controls are honoured or refused by name, never dropped:
 - `voice` (or `speaker`): on CustomVoice a `talker_config.spk_id` name (any case), REQUIRED; the 400 lists the
