@@ -739,9 +739,15 @@ pub fn register(set: *kc.Set) !void {
     try @import("contract_qsa_gather.zig").register(set);
     try @import("contract_qsa_attn.zig").register(set);
     try @import("contract_qsa_slots.zig").register(set);
+    try @import("contract_dense_slots.zig").register(set);
 }
 
 // ── tests ──
+
+test "kernel contract qwen4_exp: dense slots agree with their shipped launch" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try @import("contract_dense_slots.zig").verify();
+}
 
 test "kernel contract qwen4_exp: each declared launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;

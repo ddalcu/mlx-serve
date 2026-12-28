@@ -33,7 +33,8 @@ const MropeCosSin = @import("../../../sdk/blocks/rope/mrope.zig").MropeCosSin;
 const mropeContext = @import("../../../engines/mlx/methods/mrope.zig").mropeContext;
 const yarnMscale = @import("../../../engines/mlx/methods/yarn.zig").yarnMscale;
 const fusedSdpa256Prefill = @import("../../../sdk/blocks/attention/attn256.zig").fusedSdpa256Prefill;
-const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
+const device = @import("../../../mlx/device.zig");
+const naxAvailable = device.naxAvailable;
 const batchedAttnPerSlot = @import("../../../sdk/blocks/attention/batched.zig").batchedAttnPerSlot;
 const stridedSigmoidGateMul = @import("../../../sdk/blocks/attention/gates.zig").stridedSigmoidGateMul;
 const kvAttnFusedEligible = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").kvAttnFusedEligible;
@@ -335,7 +336,7 @@ pub fn gatedFullAttnProjected(
                     noteQsaArmForSlots(slots, .mask);
                     if (self.cost_trace_active) self.cost_attention |= 16;
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, ctx.qsa_mask);
-                } else if (batchedAttnUsesPerSlot(self.config.head_dim, dense_views, naxAvailable())) {
+                } else if (batchedAttnUsesPerSlot(self.config.head_dim, dense_views, seq_len, naxAvailable())) {
                     attn_out_b = try self.perSlotBatchedAttn(q_rope, dense_views, fused_buf[0..slots.len], seq_len, attn_scale);
                 } else {
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, .{ .ctx = null });
@@ -981,11 +982,14 @@ pub fn padAndStackBatchedKV(
     return stacked;
 }
 
-/// On NAX Macs at `head_dim == 256` (Qwen4 full-attention layers), or when any slot holds
-/// deferred `sym_i8` KV, attending each slot's own view beats padding/stacking KV and building
-/// a per-layer `[N, 1, S, kv_max]` additive mask even below `BATCHED_PER_SLOT_ATTN_MIN_KV` (1024).
-pub fn batchedAttnUsesPerSlot(head_dim: usize, views: []const DenseKVView, nax: bool) bool {
+/// At head dimension 256, NAX and eight-slot G16S decode save the KV copies and additive
+/// mask even below the usual per-slot threshold. Deferred sym_i8 always reads in place.
+pub fn batchedAttnUsesPerSlot(head_dim: usize, views: []const DenseKVView, seq_len: c_int, nax: bool) bool {
     for (views) |dv| if (dv.isSym8()) return true;
+    if (head_dim == 256 and seq_len == 1 and views.len == 8 and device.device().isG16s()) {
+        for (views) |dv| if (dv.scheme != .off) return batchedAttnPerSlot(views);
+        return true;
+    }
     return (nax and head_dim == 256) or batchedAttnPerSlot(views);
 }
 
@@ -1000,6 +1004,9 @@ pub fn perSlotBatchedAttn(
     seq_len: c_int,
     attn_scale: f32,
 ) !mlx.mlx_array {
+    if (seq_len == 1) {
+        if (try @import("dense_slots.zig").attend(self.s, q, views, attn_scale)) |out| return out;
+    }
     const none_mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none_mask);
     var outs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
@@ -1059,10 +1066,10 @@ pub fn ropeAtPositions(self: *Trunk, x: mlx.mlx_array, rope_dims: c_int, theta: 
     return self.ropeApplyCosSin(x, rope_dims, cs.cos, cs.sin);
 }
 
-test "batchedAttnUsesPerSlot: NAX hd=256 and sym_i8 views engage per-slot below 1024; non-NAX dense keeps 1024 floor" {
-    try std.testing.expect(batchedAttnUsesPerSlot(256, &.{}, true));
-    try std.testing.expect(!batchedAttnUsesPerSlot(256, &.{}, false));
-    try std.testing.expect(!batchedAttnUsesPerSlot(128, &.{}, true));
+test "batchedAttnUsesPerSlot: NAX hd=256 and sym_i8 views engage per-slot below 1024" {
+    try std.testing.expect(batchedAttnUsesPerSlot(256, &.{}, 1, true));
+    try std.testing.expect(!batchedAttnUsesPerSlot(256, &.{}, 1, false));
+    try std.testing.expect(!batchedAttnUsesPerSlot(128, &.{}, 1, true));
     const dummy = mlx.mlx_array{ .ctx = @ptrFromInt(8) };
     const sym8_view = DenseKVView{
         .k = .{ .ctx = null },
@@ -1076,5 +1083,64 @@ test "batchedAttnUsesPerSlot: NAX hd=256 and sym_i8 views engage per-slot below 
         .bits = 8,
         .group_size = 16,
     };
-    try std.testing.expect(batchedAttnUsesPerSlot(256, &.{sym8_view}, false));
+    try std.testing.expect(batchedAttnUsesPerSlot(256, &.{sym8_view}, 1, false));
+}
+
+test "batchedAttnUsesPerSlot: eight short Qwen4 slots on G16S avoid KV stacking" {
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .gen = 16, .apple_suffix = 's' };
+    const data: [540]u8 = @splat(0);
+    const k = mlx.mlx_array_new_data(&data, &.{ 1, 1, 540, 1 }, 4, .uint8);
+    defer _ = mlx.mlx_array_free(k);
+    const views: [8]DenseKVView = @splat(.{ .k = k, .v = k, .owned = false });
+    try std.testing.expect(batchedAttnUsesPerSlot(256, &views, 1, false));
+    try std.testing.expect(!batchedAttnUsesPerSlot(256, &views, 3, false));
+    try std.testing.expect(!batchedAttnUsesPerSlot(256, views[0..7], 1, false));
+    try std.testing.expect(!batchedAttnUsesPerSlot(128, &views, 1, false));
+    var quantized = views;
+    quantized[7].scheme = .affine;
+    try std.testing.expect(!batchedAttnUsesPerSlot(256, &quantized, 1, false));
+    device.device_override = .{ .gen = 16, .apple_suffix = 'g' };
+    try std.testing.expect(!batchedAttnUsesPerSlot(256, &views, 1, false));
+    device.device_override = .{ .gen = 15 };
+    try std.testing.expect(!batchedAttnUsesPerSlot(256, &views, 1, false));
+    device.device_override = .{ .gen = 16, .phone = true };
+    try std.testing.expect(!batchedAttnUsesPerSlot(256, &views, 1, false));
+}
+
+test "Qwen4 eight-slot attention tracks fp32 on unequal short prefixes" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const parity = @import("../../../sdk/testing/parity.zig");
+    var trunk: Trunk = undefined;
+    trunk.s = mlx.gpuStream();
+    trunk.allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(1512);
+    const rnd = prng.random();
+    var views: [8]DenseKVView = @splat(.{ .k = .{}, .v = .{}, .owned = true });
+    defer for (&views) |*view| view.deinit();
+    var g = @import("../../../mlx/ops.zig").Graph.init(std.testing.allocator, trunk.s);
+    defer g.deinit();
+    var wide = views;
+    for (&views, 0..) |*view, i| {
+        const shape = [_]c_int{ 1, 2, @intCast(529 + i), 256 };
+        view.k = try parity.testRandWeightBf16(rnd, &shape, trunk.s);
+        view.v = try parity.testRandWeightBf16(rnd, &shape, trunk.s);
+        view.kv_cap = shape[2];
+        wide[i] = .{ .k = try g.astype(view.k, .float32), .v = try g.astype(view.v, .float32), .owned = false, .kv_cap = shape[2] };
+    }
+    const fused: [8]bool = @splat(false);
+    for ([_]c_int{ 1, 2, 3 }) |seq| {
+        const q = try parity.testRandWeightBf16(rnd, &.{ 8, 16, seq, 256 }, trunk.s);
+        defer _ = mlx.mlx_array_free(q);
+        const stacked = try trunk.stackedBatchedAttn(q, &views, seq, 0.0625, .{ .ctx = null });
+        defer _ = mlx.mlx_array_free(stacked);
+        const separate = try trunk.perSlotBatchedAttn(q, &views, &fused, seq, 0.0625);
+        defer _ = mlx.mlx_array_free(separate);
+        const truth = try g.adopt(try trunk.stackedBatchedAttn(try g.astype(q, .float32), &wide, seq, 0.0625, .{ .ctx = null }));
+        const before = try parity.testErrVsTruth(stacked, truth, trunk.s);
+        const after = try parity.testErrVsTruth(separate, truth, trunk.s);
+        try std.testing.expect(after.rms <= before.rms);
+        try std.testing.expect(after.max <= before.max);
+    }
 }

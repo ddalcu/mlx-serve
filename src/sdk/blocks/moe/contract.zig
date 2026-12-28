@@ -92,6 +92,17 @@ const down_launches = [2]metal.Launch{
     .{ .name = dr.GQMV_DOWNRED_NAMES[1], .inputs = &dr_nv_in, .outputs = &.{"y"}, .source = dr.GQMV_DOWNRED_SOURCES[1], .header = gq.header(.fp4), .tg_bytes = down_tg, .m1 = 512, .m2 = 512 },
 };
 
+const paired_down = metal.Launch{ .name = "mlxserve_moe_a4_paired_down", .inputs = dr_aff_in[0..5], .outputs = &.{"y"}, .source = moe_affine4.PAIRED_DOWN, .header = moe_affine4.PAIRED_HEADER, .tg_bytes = 0, .m1 = 512, .m2 = 512 };
+const paired_sum = metal.Launch{ .name = "mlxserve_moe_a4_paired_sum", .inputs = &.{ "act", "scores", "sdown", "glog" }, .outputs = &.{"y"}, .source = moe_affine4.PAIRED_SUM, .header = moe_affine4.PAIRED_HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
+
+fn pairedDownGeometry() metal.Geometry {
+    var g: metal.Geometry = .{ .grid = .{ 32, 128, 64 }, .tg = .{ 32, 2, 1 } };
+    g.out(&.{ 8, 8, 2048 }, .bfloat16);
+    g.dtype("T", .bfloat16);
+    g.int("ROWS", 4);
+    return g;
+}
+
 /// An expert bank [E, N, K] as its checkpoint stores it: affine (MLX's quantize), NVFP4 (e2m1 nibbles, one e4m3 scale
 /// a 16-group, no biases) or MXFP4 (one e8m0 scale a 32-group).
 const Bank = struct {
@@ -237,6 +248,7 @@ const Gather = struct {
     gscale: bool = false,
     uscale: bool = false,
     shared: bool = false,
+    paired: bool = false,
     lpr: usize = 8,
     /// Experts in the bank.
     ne: usize = E,
@@ -297,7 +309,7 @@ const Gather = struct {
     }
 
     fn rowsKind(self: *const Gather) bool {
-        return self.kind == .gateup_rows or self.kind == .down_rows;
+        return self.paired or self.kind == .gateup_rows or self.kind == .down_rows;
     }
 
     fn slots(self: *const Gather) usize {
@@ -328,6 +340,16 @@ const Gather = struct {
     }
 
     pub fn geometry(self: *const Gather, shape: Shape) ?metal.Geometry {
+        if (self.paired) {
+            if (shape.rows != 8 or shape.n != 2048 or shape.k != 512) return null;
+            if (self.kind == .qmv) return pairedDownGeometry();
+            var sum: metal.Geometry = .{ .grid = .{ 32, 64, 8 }, .tg = .{ 32, 2, 1 } };
+            sum.out(&.{ 8, 2048 }, self.dt);
+            sum.dtype("T", self.dt);
+            sum.int("ROWS", 1);
+            sum.int("SHARED", @intFromBool(self.shared));
+            return sum;
+        }
         const n: c_int = @intCast(shape.n);
         const k = shape.k;
         if (shape.rows == 0 or shape.n == 0 or k == 0 or k % self.gs() != 0) return null;
@@ -379,7 +401,10 @@ const Gather = struct {
         return g;
     }
 
-    pub fn prepare(self: *Gather, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+    pub fn prepare(self: *Gather, requested: Shape, fill: spec.Fill, seed: u64) !bool {
+        // The sums gate trims rows to four. Pairing needs all 64 routes even for stress inputs.
+        var shape = requested;
+        if (self.paired and fill == .stress) shape.rows = 8;
         if (self.geometry(shape) == null) return false;
         const a = self.rig.a;
         self.shape = shape;
@@ -519,6 +544,11 @@ const Gather = struct {
     }
 
     pub fn run(self: *Gather) !void {
+        if (self.paired) {
+            if (self.kind == .qmv) return self.rig.launch(self.launch, pairedDownGeometry(), self.args[0..5]);
+            try self.base.launch(&paired_down, pairedDownGeometry(), self.args[0..5]);
+            return self.rig.launch(self.launch, self.geometry(self.shape).?, &.{ self.base.output(0), self.args[5], self.args[8], self.args[9] });
+        }
         try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.n_args]);
     }
 
@@ -612,13 +642,13 @@ const Gather = struct {
                 // Each slot's rounding to T, its product, and the bf16 chain over the slots: perGroup + 2 roundings.
                 var allow_v = err * (1 + ut) + spec.gamma(@floatFromInt(self.perGroup() + 2), ut) * (big + err) + 0x1p-133 * @as(f64, @floatFromInt(self.perGroup()));
                 if (self.shared) {
-                    // The kernel's own chain for the shared term: an f32 sigmoid rounded to T, then its product
-                    // rounded to T (`down_reduce.fmt.metal`). Gate 4 holds the output to exact sums plus the last
-                    // rounding only, so the reference must carry these two, or a routed sum that cancels the
-                    // shared row leaves a correct kernel outside a bound scaled by the small result.
+                    // Metal rounds exp, the denominator and the reciprocal separately for bf16.
+                    // A half input uses the float overload. Keep these roundings before cancellation.
                     const gl = self.glog[row];
-                    const sy: f64 = @as(f32, @floatCast(1.0 / (1.0 + @exp(@abs(gl)))));
-                    const sig = host.rt(self.dt, if (gl < 0) sy else @as(f32, @floatCast(1.0 - sy)));
+                    const work: mlx.mlx_dtype = if (dt == .bfloat16) dt else .float32;
+                    const ex = host.rt(work, @exp(@abs(gl)));
+                    const sy = host.rt(work, 1 / host.rt(work, 1 + ex));
+                    const sig = host.rt(dt, if (gl < 0) sy else 1 - sy);
                     const sh = host.rt(self.dt, sig * self.sdown[at]);
                     y.* += sh;
                     allow_v += spec.gamma(4, ut) * (@abs(sum) + @abs(sh) + err) + 0x1p-133;
@@ -708,6 +738,7 @@ const Gather = struct {
                 // The solo kernel through its declared launch: the shipped solo wrapper caches its config without K.
                 var solo = self.*;
                 solo.kind = .down;
+                solo.paired = false;
                 solo.shape.rows = TOPK;
                 const b = self.bankArgs(0);
                 const sc = try g.reshape(try g.sliceAxis(self.args[self.n_args - 5], 0, ri, ri + 1), &.{topk});
@@ -757,6 +788,11 @@ const Gather = struct {
             .up = if (self.uscale) self.args[self.n_args - 1] else null,
             .clamp = self.limit,
         };
+        if (self.paired and self.kind == .qmv) {
+            const act = try moe_affine4.pairedDown(s, x, .{ .w = b0[0], .s = b0[1], .b = b0[2] }, inds);
+            defer _ = mlx.mlx_array_free(act);
+            return self.rig.bytesOf(&.{act});
+        }
         const y = switch (self.kind) {
             .qmv => try gq.gatherQmvAct(s, x, b0[0], b0[1], b0[2], inds, nb, gsz, self.mode(), self.px, self.act2),
             .gateup => blk: {
@@ -787,6 +823,7 @@ fn gatherSpec(comptime name: []const u8, g: Gather, served: []const Shape, repla
         .name = name,
         .accum = .f32,
         .depth = depthK,
+        .g16s = g.paired,
         .ops = if (g.act2) 1 else 0,
         .mids = if (g.act2) 2 else 0,
         .out = host.elemOf(g.dt),
@@ -3179,7 +3216,26 @@ pub fn register(set: *kc.Set) !void {
     try registerStream(set);
 }
 
+fn registerPairedDown(set: *kc.Set) !void {
+    const shape = &[_]Shape{.{ .rows = 8, .n = 2048, .k = 512 }};
+    var g = Gather.init(set.a, .qmv, .affine, 4, 64);
+    g.paired = true;
+    g.px = true;
+    g.ne = 16;
+    g.launch = &paired_down;
+    try add(set, g, "paired down bf16 (8 x top-8, 4-bit g64)", shape, null, null);
+    inline for (.{ false, true }) |shared| {
+        g = Gather.init(set.a, .down_rows, .affine, 4, 64);
+        g.paired = true;
+        g.shared = shared;
+        g.ne = 16;
+        g.launch = &paired_sum;
+        try add(set, g, if (shared) "paired down sum bf16 (gated shared)" else "paired down sum bf16", shape, "down_reduce per row", null);
+    }
+}
+
 fn registerGathers(set: *kc.Set) !void {
+    try registerPairedDown(set);
     const a = set.a;
     // Gate/up projections (one x, top-k 8), the down projection (x per expert), Nemotron's fc1 with ReLU^2.
     const up_served: []const Shape = &.{ .{ .rows = 8, .n = 256, .k = 2048 }, .{ .rows = 6, .n = 512, .k = 1024 } };
@@ -3642,4 +3698,17 @@ test "dsv41 int8 routed gather recovers every affine code through the production
             for (got, 0..) |v, i| try std.testing.expectEqual(@as(f64, @floatFromInt(codes[(i % n) * k + k - 1 - i / n])), v);
         }
     }
+}
+
+test "kernel contract moe: paired down and gated sum match solo launches" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    if (!device_mod.device().isG16s()) return error.SkipZigTest;
+    try registerPairedDown(&set);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    try std.testing.expectEqual(@as(usize, 3), t.passed);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
 }

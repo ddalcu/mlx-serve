@@ -32,13 +32,13 @@ pub const DOWNRED_SOURCE = kernelSource("kernels/moe/moe_affine4_downred.metal")
 var gateup_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var downred_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var engaged = false;
-fn makeKernel(name: [*:0]const u8, ins: []const [*:0]const u8, source: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
+fn makeKernel(name: [*:0]const u8, ins: []const [*:0]const u8, source: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const outs = [_][*:0]const u8{"y"};
     const in_vec = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const k = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, source, DOT16, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, source, header, true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
     return k;
 }
@@ -218,11 +218,11 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
 
     if (gateup_kernel == null) {
         const ins = [_][*:0]const u8{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "sigtab", "sg_q", "sg_scales", "sg_biases", "su_q", "su_scales", "su_biases" };
-        gateup_kernel = try makeKernel("mlxserve_moe_a4_gateup", &ins, GATEUP_SOURCE);
+        gateup_kernel = try makeKernel("mlxserve_moe_a4_gateup", &ins, GATEUP_SOURCE, DOT16);
     }
     if (downred_kernel == null) {
         const ins = [_][*:0]const u8{ "act", "wd_q", "d_scales", "d_biases", "inds", "scores", "sdown", "glog", "sd_q", "sd_scales", "sd_biases" };
-        downred_kernel = try makeKernel("mlxserve_moe_a4_downred", &ins, DOWNRED_SOURCE);
+        downred_kernel = try makeKernel("mlxserve_moe_a4_downred", &ins, DOWNRED_SOURCE, DOT16);
     }
     const bound = views orelse Views{ .gate = gate, .up = up, .down = down };
     // Without a shared expert its operands are never read; any array of the right type binds.
@@ -276,11 +276,47 @@ pub fn gateupRowsForDecode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: 
     const topk = ish[1];
     if (gateup_kernel == null) {
         const ins = [_][*:0]const u8{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "sigtab", "sg_q", "sg_scales", "sg_biases", "su_q", "su_scales", "su_biases" };
-        gateup_kernel = try makeKernel("mlxserve_moe_a4_gateup", &ins, GATEUP_SOURCE);
+        gateup_kernel = try makeKernel("mlxserve_moe_a4_gateup", &ins, GATEUP_SOURCE, DOT16);
     }
     const gbind = if (views) |v| v.gate else gate;
     const ubind = if (views) |v| v.up else up;
+    if (dt == .bfloat16 and pairRoutes(rows, topk, bits, gs, hidden, inter, gsh[0])) {
+        if (paired_gateup_kernel == null) {
+            paired_gateup_kernel = try makeKernel("mlxserve_moe_a4_paired_gateup", &.{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "sigtab" }, PAIRED_GATEUP, PAIRED_HEADER);
+            log.info("[moe] paired gate/up engaged: rows=8 topk=8\n", .{});
+        }
+        return try apply(paired_gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{}, s);
+    }
     return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", 0 }, .{ "BITS", bits }, .{ "SBITS", bits }, .{ "SGS", gs } }, s);
+}
+
+pub fn pairRoutes(rows: c_int, topk: c_int, bits: c_int, gs: c_int, hidden: c_int, inter: c_int, experts: c_int) bool {
+    if (rows != 8 or topk != 8 or bits != 4 or gs != 64 or hidden != 2048 or inter != 512 or experts != 256) return false;
+    return @import("../../../mlx/device.zig").device().isG16s();
+}
+
+pub const PAIRED_HEADER = kernelSource("kernels/moe/moe_affine4_paired_header.metal");
+pub const PAIRED_GATEUP = kernelSource("kernels/moe/moe_affine4_paired_gateup.metal");
+var paired_gateup_kernel: ?mlx.mlx_fast_metal_kernel = null;
+pub const PAIRED_DOWN = kernelSource("kernels/moe/moe_affine4_paired_down.metal");
+pub const PAIRED_SUM = kernelSource("kernels/moe/moe_affine4_paired_sum.metal");
+var paired_down_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var paired_sum_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+/// The two routes can belong to different rows, so write each slot before summing in router order.
+pub fn pairedDown(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array) !mlx.mlx_array {
+    if (paired_down_kernel == null) {
+        paired_down_kernel = try makeKernel("mlxserve_moe_a4_paired_down", &.{ "x", "w_q", "scales", "biases", "inds" }, PAIRED_DOWN, PAIRED_HEADER);
+        log.info("[moe] paired down engaged: B=8 topk=8 inter=512 hidden=2048 bits=4 gs=64\n", .{});
+    }
+    const rows = 4;
+    return apply(paired_down_kernel.?, &.{ x, bank.w, bank.s, bank.b, inds }, &.{ 8, 8, 2048 }, mlx.mlx_array_dtype(x), .{ 32, 2048 / (4 * rows), 64 }, rows, &.{}, s);
+}
+
+pub fn pairedSum(s: mlx.mlx_stream, act: mlx.mlx_array, scores: mlx.mlx_array, shared: ?Shared) !mlx.mlx_array {
+    if (paired_sum_kernel == null) paired_sum_kernel = try makeKernel("mlxserve_moe_a4_paired_sum", &.{ "act", "scores", "sdown", "glog" }, PAIRED_SUM, PAIRED_HEADER);
+    const sh = shared orelse Shared{ .down = act, .logit = scores };
+    return apply(paired_sum_kernel.?, &.{ act, scores, sh.down, sh.logit }, &.{ 8, 2048 }, mlx.mlx_array_dtype(act), .{ 32, 64, 8 }, 1, &.{.{ "SHARED", @intFromBool(shared != null) }}, s);
 }
 
 fn gateUpTile(rows: c_int, inter: c_int, bits: c_int, solo_dual_nax: bool) c_int {
@@ -851,4 +887,25 @@ test "moe affine-4 decode: declines mismatched bit-widths" {
     try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[6].b, null, null, null, null, inds, scores, sigtab, 64)) == null);
     // 3-bit routed with 4-bit ungated shared declines.
     try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[5].b, null, null, null, .{ .gate = qb[7].b, .up = qb[7].b, .down = qb[8].b }, inds, scores, sigtab, 64)) == null);
+}
+
+test "paired projections select only measured eight-row G16S geometry" {
+    const device = @import("../../../mlx/device.zig");
+    const prev = device.device_override;
+    defer device.device_override = prev;
+    device.device_override = .{ .gen = 16, .apple_suffix = 's' };
+    try testing.expect(pairRoutes(8, 8, 4, 64, 2048, 512, 256));
+    try testing.expect(!pairRoutes(8, 8, 4, 64, 2048, 512, 128));
+    try testing.expect(!pairRoutes(7, 8, 4, 64, 2048, 512, 256));
+    try testing.expect(!pairRoutes(8, 6, 4, 64, 2048, 512, 256));
+    try testing.expect(!pairRoutes(8, 8, 8, 64, 2048, 512, 256));
+    try testing.expect(!pairRoutes(8, 8, 4, 32, 2048, 512, 256));
+    try testing.expect(!pairRoutes(8, 8, 4, 64, 4096, 512, 256));
+    try testing.expect(!pairRoutes(8, 8, 4, 64, 2048, 768, 256));
+    device.device_override = .{ .gen = 16, .apple_suffix = 'g' };
+    try testing.expect(!pairRoutes(8, 8, 4, 64, 2048, 512, 256));
+    device.device_override = .{ .gen = 17, .nax = true };
+    try testing.expect(!pairRoutes(8, 8, 4, 64, 2048, 512, 256));
+    device.device_override = .{ .gen = 16, .phone = true };
+    try testing.expect(!pairRoutes(8, 8, 4, 64, 2048, 512, 256));
 }

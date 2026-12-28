@@ -7,6 +7,7 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
+const a4 = @import("moe_affine4.zig");
 const gather_qmv = @import("gather_qmv.zig");
 const deviceGeneration = @import("../../../mlx/device.zig").deviceGeneration;
 const testReadF32 = @import("../../testing/parity.zig").testReadF32;
@@ -93,7 +94,7 @@ pub fn downredLpr() c_int {
 }
 
 /// Gated shared-expert payload folded into the down+reduce epilogue (`sigmoid(logit) * down + routed`).
-pub const Shared = struct { down: mlx.mlx_array, logit: mlx.mlx_array };
+pub const Shared = a4.Shared;
 
 const DownRedCfgKey = struct { nrows: c_int, topk: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, lpr: c_int, one_row: bool, shared: bool };
 const DownRedCfgSlot = struct {
@@ -228,6 +229,14 @@ fn downReduceLaunch(
         if (mlx.mlx_array_dtype(sh.down) != xd or mlx.mlx_array_dtype(sh.logit) != xd) return null;
         if (mlx.mlx_array_size(sh.down) != @as(usize, @intCast(nrows)) * @as(usize, @intCast(N))) return null;
         if (mlx.mlx_array_size(sh.logit) != @as(usize, @intCast(nrows))) return null;
+    }
+
+    if (d == .affine and xd == .bfloat16 and a4.pairRoutes(nrows, topk, @intCast(bits), @intCast(group_size), N, K, wsh[0]) and
+        mlx.mlx_array_dtype(w) == .uint32 and mlx.mlx_array_dtype(sc) == xd and mlx.mlx_array_dtype(bi) == xd)
+    {
+        const act = try a4.pairedDown(s, x, .{ .w = w, .s = sc, .b = bi }, inds);
+        defer _ = mlx.mlx_array_free(act);
+        return try a4.pairedSum(s, act, scores, shared);
     }
 
     const has_shared = shared != null;
