@@ -108,8 +108,8 @@ class BrowserManager: ObservableObject {
     }
 
     private func navigate(_ url: URL) async throws -> String {
-        try await withThrowingTaskGroup(of: String.self) { group in
-            group.addTask { @MainActor in
+        do {
+            return try await firstResult(within: 30, orTimeout: "Navigation timed out after 30s: \(url.absoluteString)") { @MainActor in
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
                     self.navDelegate.begin(continuation)
                     if url.isFileURL {
@@ -119,13 +119,13 @@ class BrowserManager: ObservableObject {
                     }
                 }
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: 30_000_000_000)
-                throw ToolError.executionFailed("Navigation timed out after 30s: \(url.absoluteString)")
-            }
-            let result = try await group.next()!
-            group.cancelAll()
-            return result
+        } catch let error as CancellationError {
+            // The load given up on is still in flight: end it, or its late callback answers the next one.
+            webView.stopLoading()
+            throw error
+        } catch ToolError.timedOut(let message) {
+            webView.stopLoading()
+            throw ToolError.timedOut(message)
         }
     }
 
@@ -219,19 +219,9 @@ class BrowserManager: ObservableObject {
     /// Result is converted to String on the main actor to avoid sending non-Sendable
     /// `Any?` values across task boundaries.
     private func evaluateJSWithTimeout(_ script: String, description: String) async throws -> String {
-        try await withThrowingTaskGroup(of: String.self) { group in
-            let capturedWebView = webView
-            group.addTask { @MainActor in
-                let raw = try await capturedWebView.evaluateJavaScript(script)
-                return jsResultToString(raw)
-            }
-            group.addTask {
-                try await Task.sleep(nanoseconds: 25_000_000_000)
-                throw ToolError.executionFailed("browser \(description) timed out after 25s")
-            }
-            let result = try await group.next()!
-            group.cancelAll()
-            return result
+        let capturedWebView = webView
+        return try await firstResult(within: 25, orTimeout: "browser \(description) timed out after 25s") { @MainActor in
+            jsResultToString(try await capturedWebView.evaluateJavaScript(script))
         }
     }
 
@@ -290,6 +280,26 @@ class BrowserManager: ObservableObject {
 
         return result
     }
+}
+
+// MARK: - Deadline
+
+/// `work`'s result, unless the deadline or a cancel comes first. A task group cannot do this: it
+/// returns only once every child has, and a WebKit callback that never comes cannot be cancelled.
+func firstResult<T: Sendable>(within seconds: Double, orTimeout message: String,
+                              of work: @escaping @Sendable () async throws -> T) async throws -> T {
+    let (stream, outcome) = AsyncThrowingStream<T, Error>.makeStream()
+    let worker = Task {
+        do { outcome.yield(try await work()); outcome.finish() } catch { outcome.finish(throwing: error) }
+    }
+    let timer = Task {
+        try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        outcome.finish(throwing: ToolError.timedOut(message))
+    }
+    defer { worker.cancel(); timer.cancel() }
+    for try await value in stream { return value }
+    // The stream ends quietly only when this task is cancelled.
+    throw CancellationError()
 }
 
 // MARK: - Navigation Delegate

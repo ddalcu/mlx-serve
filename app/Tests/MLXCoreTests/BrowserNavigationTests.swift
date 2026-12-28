@@ -92,6 +92,44 @@ final class BrowserPublishedStateTests: XCTestCase {
         XCTAssertTrue(attended.contains("outside-marker"), attended)
     }
 
+    /// Stop (and the timeouts, which wait the same way) must get the turn back from a
+    /// page that never answers.
+    func testStopReturnsFromAPageThatNeverAnswers() async throws {
+        // A callback that never comes: the deadline answers for it.
+        do {
+            _ = try await firstResult(within: 0.2, orTimeout: "stuck") {
+                await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in }
+            }
+            XCTFail("returned a result nobody produced")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "stuck")
+        }
+
+        // Listens and never accepts: the connection opens, no response comes.
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        defer { Darwin.close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        try withUnsafeMutablePointer(to: &address) {
+            try $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                guard Darwin.bind(fd, $0, length) == 0, listen(fd, 4) == 0, getsockname(fd, $0, &length) == 0 else {
+                    throw XCTSkip("cannot listen on loopback here")
+                }
+            }
+        }
+        let url = "http://127.0.0.1:\(UInt16(bigEndian: address.sin_port))/"
+        let turn = Task { try await BrowserManager.shared.navigate(to: url) }
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        let stopped = Date()
+        turn.cancel()
+        let outcome = await turn.result
+        XCTAssertLessThan(Date().timeIntervalSince(stopped), 5)
+        guard case .failure(let error) = outcome else { return XCTFail("navigated nowhere: \(outcome)") }
+        XCTAssertTrue(error is CancellationError, "\(error)")
+    }
+
     func testLoadReturnsTheNewPagesTitleWhenTheTitleObserverIsLate() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

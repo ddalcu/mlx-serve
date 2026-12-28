@@ -6,12 +6,14 @@ enum ToolError: LocalizedError {
     case missingParameter(String)
     case executionFailed(String)
     case unsupportedTool(String)
+    case timedOut(String)
 
     var errorDescription: String? {
         switch self {
         case .missingParameter(let p): "Missing parameter: \(p)"
         case .executionFailed(let msg): msg
         case .unsupportedTool(let t): "Unsupported tool: \(t)"
+        case .timedOut(let msg): msg
         }
     }
 }
@@ -825,16 +827,8 @@ private func withBrowserToolTimeout<T: Sendable>(
     _ description: String,
     _ body: @escaping @Sendable () async throws -> T
 ) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
-        group.addTask { try await body() }
-        group.addTask {
-            try await Task.sleep(nanoseconds: browserToolTimeoutSeconds * 1_000_000_000)
-            throw ToolError.executionFailed("\(description) timed out after \(browserToolTimeoutSeconds)s")
-        }
-        let result = try await group.next()!
-        group.cancelAll()
-        return result
-    }
+    try await firstResult(within: Double(browserToolTimeoutSeconds),
+                          orTimeout: "\(description) timed out after \(browserToolTimeoutSeconds)s", of: body)
 }
 
 // MARK: - Web Search (DuckDuckGo)
