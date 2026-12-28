@@ -12,7 +12,7 @@ const ChatConfig = @import("types.zig").ChatConfig;
 const renderChatTemplate = @import("render.zig").renderChatTemplate;
 const appendJsonString = @import("../../sdk/util/json_text.zig").appendJsonString;
 
-/// How an assistant message with NO content should serialize.
+/// How an assistant tool-call turn with NO content should serialize; any other empty content is "".
 ///
 /// Most templates read `message.content is none` / `if message.content`, and
 /// `null` is what they expect. Harmony (gpt_oss) does BOTH of these in
@@ -165,7 +165,9 @@ fn serializeMessagesJsonImpl(allocator: std.mem.Allocator, messages: []const Mes
         } else if (msg.content.len > 0) {
             try appendJsonString(allocator, &buf, msg.content);
         } else switch (empty_content) {
-            .null_literal => try buf.appendSlice(allocator, "null"),
+            // Only a turn that carries calls has no content: a template prints or concatenates an
+            // empty tool result, and null there renders as `None`.
+            .null_literal => try buf.appendSlice(allocator, if (msg.tool_calls != null) "null" else "\"\""),
             .empty_string => try buf.appendSlice(allocator, "\"\""),
         }
 
@@ -592,4 +594,28 @@ test "serializeMessagesJsonOpts: harmony gets \"\" for empty content, everyone e
     const lp = try std.json.parseFromSlice(std.json.Value, allocator, legacy, .{});
     defer lp.deinit();
     try testing.expect(lp.value.array.items[1].object.get("content").? == .null);
+}
+
+test "renderChatTemplate: an empty tool result is an empty string, never None" {
+    const a = testing.allocator;
+    var config = ChatConfig{
+        .chat_template = "{%- for m in messages -%}{%- if m.role == 'tool' -%}<r>{{ m.content }}</r><c>{{ 'x' + m.content }}</c>{%- else -%}<{{ m.role }}>{%- endif -%}{%- endfor -%}{# {{ tools }} #}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    const calls = [_]ToolCall{.{ .id = "c1", .name = "sh", .arguments = "{}" }};
+    const messages = [_]Message{
+        .{ .role = "user", .content = "run" },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "", .tool_call_id = "c1" },
+    };
+    const out = try renderChatTemplate(a, &messages, &config, "[]", null, false, null, false);
+    defer a.free(out);
+    try testing.expectEqualStrings("<user><assistant><r></r><c>x</c>", out);
+    // The call turn itself still carries null.
+    const json = try serializeMessagesJson(a, messages[1..2]);
+    defer a.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "\"content\":null") != null);
 }
