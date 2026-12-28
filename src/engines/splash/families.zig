@@ -671,7 +671,9 @@ fn createPrivateDir(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
     const private: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
     for (0..1000) |_| {
         const seq = process.get().assembly_seq.fetchAdd(1, .monotonic);
-        const path = try std.fmt.allocPrint(allocator, "{s}/mlx-serve-splash-{d}-{d}", .{ tmp, std.c.getpid(), seq });
+        // Windows' `pid_t` is a HANDLE; there the counter and the exclusive create keep names apart.
+        const pid: u64 = if (builtin.os.tag == .windows) 0 else @intCast(std.c.getpid());
+        const path = try std.fmt.allocPrint(allocator, "{s}/mlx-serve-splash-{d}-{d}", .{ tmp, pid, seq });
         errdefer allocator.free(path);
         std.Io.Dir.cwd().createDir(io, path, private) catch |err| switch (err) {
             error.PathAlreadyExists => {
