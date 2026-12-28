@@ -953,14 +953,14 @@ test "pld: a round stops at the thinking closer under a split thinking temperatu
 
     var greedy: [6]u32 = undefined;
     {
-        var xfm = try plugin_driver.load(io, a, &config, path, s);
+        var xfm = try plugin_driver.load(io, a, &config, path, mlx.gpuStream()); // the transformer frees its stream
         defer xfm.deinit();
         var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, greedy.len, .{ .temperature = 0.0 }, &.{}, .{ .skip_lazy_preforward = true });
         defer gen.deinit(a);
         for (&greedy) |*id| id.* = (try gen.next(a)) orelse return error.TestUnexpectedStop;
     }
 
-    var xfm = try plugin_driver.load(io, a, &config, path, s);
+    var xfm = try plugin_driver.load(io, a, &config, path, mlx.gpuStream());
     defer xfm.deinit();
     const closer = greedy[1];
     var bound: @import("../../../sdk/request/forced.zig").ThinkBound = .{ .budget = std.math.maxInt(u32), .opener_id = null, .closer_id = closer, .forced = &.{}, .in_think = true };
