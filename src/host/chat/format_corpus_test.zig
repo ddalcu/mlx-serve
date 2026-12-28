@@ -2223,6 +2223,8 @@ const leak_tags = [_][]const u8{
     // Muse-Glimmer channel markers (each a single special token). The
     // `assistant to=` header TEXT between them is covered by the split tests.
     "<|start|>",            "<|message|>",     "<|eom|>",           "<|eot|>",
+    // Gemma 4 end of turn.
+    "<turn|>",
 };
 
 /// Tool-call wrapper openers that must never appear in reasoning_content
