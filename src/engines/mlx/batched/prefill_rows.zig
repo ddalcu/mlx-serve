@@ -190,11 +190,15 @@ pub const Group = struct {
         g.joint() catch |e| {
             g.failed = e;
         };
-        if (g.failed == null and !mlx.errorPending()) return;
+        if (g.failed != null or mlx.errorPending()) g.discardFailed();
+    }
+
+    fn discardFailed(g: *Group) void {
         // Later command buffers can still fail. Consume the group's latch before another slot decodes.
         if (!mlx.noGpuBackend()) mlx.drainGpu();
         if (mlx.errorPending()) mlx.checkError() catch |e| {
-            g.failed = e;
+            const classified = if (g.failed) |first| first == error.OutOfMemory or first == error.MlxFailure else false;
+            if (!classified) g.failed = e;
         };
         for (g.rows[0..g.n]) |*row| row.deinit();
     }
@@ -450,8 +454,8 @@ test "Row.take: spans in order, captures filled, a wrong width refused, the ctx 
 
 test "a failed prefill group consumes its latch before tails and the next decode" {
     const proof = @import("../plugin/proof.zig");
-    const llama = @import("../../../plugins/llama/plugin.zig");
     const Fault = struct {
+        var single: @FieldType(abi.ModelTable, "forward") = undefined;
         var calls: usize = 0;
         const At = enum { chunk, refuse, snapshot, chunk_eval, tail_eval };
         const oom = "[METAL] Command buffer execution failed: Insufficient Memory.";
@@ -467,7 +471,7 @@ test "a failed prefill group consumes its latch before tails and the next decode
         fn forward(m: *anyopaque, fs: [*]const abi.Forward, out: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
             calls += 1;
             for (fs[0..n], 0..) |*f, i| {
-                const v = llama.table.forward(m, f, &out[i]);
+                const v = single(m, f, &out[i]);
                 if (!v.isOk()) return v;
             }
             if (at == .chunk or at == .refuse) mlx.latchErrorForTest(oom);
@@ -478,6 +482,7 @@ test "a failed prefill group consumes its latch before tails and the next decode
     try served.open(.{}, 0x5c4e);
     defer served.close();
     var table = served.xfm.plugin.?.table.*;
+    Fault.single = table.forward;
     table.forward_group = &Fault.forward;
     served.xfm.plugin.?.table = &table;
     served.xfm.config.plugin.?.table = &table;
@@ -510,4 +515,18 @@ test "a failed prefill group consumes its latch before tails and the next decode
         try testing.expectEqual(@as(?anyerror, error.OutOfMemory), g.failed);
         try mlx.checkErrorDecode();
     }
+}
+
+test "prefill rows drain a later callback without replacing the classified failure" {
+    const Stub = struct {
+        fn rest(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    var group = Group{ .members = &.{}, .rest_ctx = &marker, .rest = Stub.rest, .failed = error.OutOfMemory };
+    mlx.resetFaultChunkForTest();
+    defer mlx.resetFaultChunkForTest();
+    mlx.latchErrorForTest("[slice_update] Invalid slice sizes.");
+    group.discardFailed();
+    try testing.expectEqual(@as(?anyerror, error.OutOfMemory), group.failed);
+    try mlx.checkErrorDecode();
 }

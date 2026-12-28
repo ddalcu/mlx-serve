@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 
 def probe(port, model, server_log):
     ready = Event()
+    refused = Event()
     gate = Barrier(7, timeout=30)
     offset = server_log.stat().st_size
 
@@ -30,18 +31,20 @@ def probe(port, model, server_log):
 
     def lead():
         count = 0
+        resumed = False
         with send("lead", True) as r:
             for line in r:
                 if not line.startswith(b"data:"):
                     continue
                 payload = line[5:].strip()
                 if payload == b"[DONE]":
-                    return count
+                    return resumed
                 chunk = json.loads(payload)
                 assert "error" not in chunk, chunk
                 for choice in chunk.get("choices", []):
                     assert choice.get("finish_reason") != "error", choice
                     if any(choice.get("delta", {}).get(k) for k in ("content", "reasoning_content", "reasoning")):
+                        resumed = resumed or refused.is_set()
                         count += 1
                         if count == 4:
                             ready.set()
@@ -56,13 +59,14 @@ def probe(port, model, server_log):
         except HTTPError as exc:
             msg = exc.read().decode()
             assert exc.code == 503 and "memory" in msg.lower(), (exc.code, msg)
+            refused.set()
             return exc.code
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         active = pool.submit(lead)
         assert ready.wait(90), "lead did not start"
         results = list(pool.map(join, range(7)))
-        assert active.result() > 4
+        assert active.result(), "no lead output after the first 503"
     with server_log.open("rb") as log:
         log.seek(offset)
         assert b"injected by mlx-fault-chunk" in log.read()
