@@ -457,6 +457,7 @@ test "RADIO video availability rejects a forced clip before encoding with a name
     encoder.plugin_media = null;
     var entry: LoadedModel = undefined;
     entry.vision_encoder = &encoder;
+    entry.engine = null;
     entry.tokenizer = null;
     const config = model_mod.ModelConfig{ .radio_vision = true, .image_token_id = 18 };
     const clip = chat_mod.VideoData{ .pixels = "", .grid_t = 3, .grid_h = 64, .grid_w = 64 };

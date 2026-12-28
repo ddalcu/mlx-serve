@@ -1566,7 +1566,9 @@ fn checkQueueRoute(comptime wait: bool, comptime check: anytype) !void {
     defer reg.deinit();
     const entry = try reg.registerStub("m", "/nonexistent/m", 1);
     try reg.setDefault("m");
+    // A ready engine is asked whether it is alive: it needs a table.
     var engine: @import("../engines/served.zig").Served = undefined;
+    engine.table = &@import("../../testing/fake_engine.zig").own_thread;
     entry.engine = &engine;
     entry.state = .ready;
     defer entry.engine = null;
