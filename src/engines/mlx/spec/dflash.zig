@@ -40,6 +40,7 @@ const mtpDepthPolicy = @import("mtp/ev_plan.zig").mtpDepthPolicy;
 const probsAllPositions = @import("../sampling/spec_sampling.zig").probsAllPositions;
 const probsAtLastPos = @import("../sampling/spec_sampling.zig").probsAtLastPos;
 const sampleFromProbs = @import("../sampling/spec_sampling.zig").sampleFromProbs;
+const seedKey = @import("../sampling/lazy.zig").seedKey;
 const selectorQRow = @import("../sampling/spec_sampling.zig").selectorQRow;
 const sliceProbRow = @import("../sampling/spec_sampling.zig").sliceProbRow;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
@@ -545,11 +546,12 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
                 var logq = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(logq);
                 try mlx.check(mlx.mlx_log(&logq, qrow, s));
-                const null_key = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(null_key);
+                // Keyed like every other draw, so a seeded request drafts, and so emits, the same again.
+                const key = seedKey(self.nextDraw());
+                defer _ = mlx.mlx_array_free(key);
                 var sampled = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(sampled);
-                try mlx.check(mlx.mlx_random_categorical(&sampled, logq, -1, null_key, s));
+                try mlx.check(mlx.mlx_random_categorical(&sampled, logq, -1, key, s));
                 try mlx.check(mlx.mlx_array_eval(sampled));
                 const sd = mlx.mlx_array_data_int32(sampled) orelse return error.MlxArrayDataNull;
                 prev = @intCast(sd[0]);
@@ -1618,6 +1620,61 @@ test "lilicorr missing restored anchor takes a plain round and recovers it" {
     try gen.dflashFlushPending(a);
     try testing.expect(gen.dflash_ctx.?.anchor.ctx != null);
     try testing.expectEqual(gen.ctx.cache.step, gen.dflash_ctx.?.absLen());
+}
+
+// Bar: a seeded sampled request repeats itself when the drafter's Markov head draws the drafts.
+test "dflash: a seeded sampled request with a Markov-head drafter repeats itself" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp_trunk = std.testing.tmpDir(.{});
+    defer tmp_trunk.cleanup();
+    var trunk_buf: [512]u8 = undefined;
+    const trunk_path = trunk_buf[0..try tmp_trunk.dir.realPath(io, &trunk_buf)];
+    try dflash_mod.TinyFix.writeTrunk(io, tmp_trunk.dir, trunk_path, s);
+    var tmp_asst = std.testing.tmpDir(.{});
+    defer tmp_asst.cleanup();
+    var asst_buf: [512]u8 = undefined;
+    const asst_path = asst_buf[0..try tmp_asst.dir.realPath(io, &asst_buf)];
+    try dflash_mod.TinyFix.writeMarkovAssistant(io, tmp_asst.dir, asst_path, s);
+
+    var config = try model_mod.parseConfig(io, allocator, trunk_path);
+    defer config.deinit(allocator);
+    var tok_dummy: Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+    const want: usize = 24;
+
+    var runs: [2][want]u32 = undefined;
+    for (&runs) |*out| {
+        var xfm = try plugin_driver.load(io, allocator, &config, trunk_path, mlx.gpuStream()); // the transformer owns its stream
+        defer xfm.deinit();
+        var dm = try dflash_mod.loadDflash(io, allocator, mlx.gpuStream(), asst_path);
+        defer dm.deinit();
+        try dm.bind(&xfm);
+        // A trunk the row-exact kernels do not cover: its rounds draft by sampling instead of coupling to the draws.
+        xfm.config.row_exact_covered = false;
+        var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, want, .{ .temperature = 1.0, .seed = 7 }, &.{}, .{
+            .dflash_enabled = true,
+            .dflash = &dm,
+            .dflash_min_accepted_per_round = 0,
+        });
+        defer gen.deinit(allocator);
+        try testing.expect(!gen.sampling.keyed);
+        var n: usize = 0;
+        while (n < want) {
+            const res = (try gen.nextDflash(allocator)) orelse break;
+            defer allocator.free(res.tokens);
+            for (res.tokens) |t| {
+                if (n < want) out[n] = t;
+                n += 1;
+            }
+        }
+        try testing.expect(n >= want);
+        try testing.expect(gen.dflash_attempted > 0);
+    }
+    try testing.expectEqualSlices(u32, &runs[0], &runs[1]);
 }
 
 test "dflash: nextDflash greedy equals serial decode, invariants exact each round" {
