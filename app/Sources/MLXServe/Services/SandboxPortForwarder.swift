@@ -240,6 +240,7 @@ final class SandboxPortForwarder: @unchecked Sendable {
 /// The guest dials this Mac at the NAT gateway, where a server bound to this Mac only is not
 /// listening. This listens there and forwards to loopback, answering that one guest.
 /// The guest reports its own address, so only a VM bridge is ever listened on.
+/// A BSD socket, because `NWListener` refuses a port the server already holds on another address.
 final class SandboxHostRelay: @unchecked Sendable {
     struct Interface: Equatable {
         var name: String
