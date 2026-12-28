@@ -1749,3 +1749,25 @@ test "ReasoningGate text mode: a thought naming a tool tag streams on, and so do
     try testing.expectEqualStrings("A <tool_call> tag. Go. ", call.reasoning);
     try testing.expectEqualStrings("", call.content);
 }
+
+test "ReasoningGate text mode: a direct answer with tools and thinking on streams as it arrives" {
+    const a = testing.allocator;
+    var g = ReasoningGate.init(.{ .dialect = .gemma, .enable_thinking = true, .gated = true, .has_tools = true });
+    defer g.deinit(a);
+    const direct = try collectGateText(a, &g, &.{ .{ 1, "The answer" }, .{ 2, " is 4." } }, &.{});
+    defer a.free(direct.reasoning);
+    defer a.free(direct.content);
+    try testing.expectEqualStrings("The answer is 4.", direct.content);
+    try testing.expectEqualStrings("", direct.reasoning);
+
+    // A thought the model opens itself, after a blank lead, is still held and split.
+    var t = ReasoningGate.init(.{ .dialect = .gemma, .enable_thinking = true, .gated = true, .has_tools = true });
+    defer t.deinit(a);
+    const own = try collectGateText(a, &t, &.{
+        .{ 1, "\n" }, .{ 2, "<|channel>" }, .{ 3, "thought\n" }, .{ 4, "plan" }, .{ 5, "<channel|>" }, .{ 6, "ok" },
+    }, &.{});
+    defer a.free(own.reasoning);
+    defer a.free(own.content);
+    try testing.expectEqualStrings("plan", own.reasoning);
+    try testing.expectEqualStrings("ok", own.content);
+}
