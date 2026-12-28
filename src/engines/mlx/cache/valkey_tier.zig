@@ -28,6 +28,8 @@ const MAX_HKEYS_ITEMS: usize = 4096;
 const MAX_HKEYS_BYTES: usize = 256 * 1024;
 const MAX_QUEUED_JOBS: usize = 8;
 const MAX_QUEUED_BYTES: usize = 1024 * 1024 * 1024;
+/// Valkey's and Redis's default `proto-max-bulk-len`.
+const DEFAULT_MAX_VALUE_BYTES: usize = 512 * 1024 * 1024;
 const MIN_EXPORT_HEADROOM_BYTES: usize = 4096;
 const META_DEADLINE_MS: i64 = 1_000;
 const BLOB_DEADLINE_MS: i64 = 8_000;
@@ -468,6 +470,8 @@ pub const ValkeyTier = struct {
     env_password: ?[]const u8 = null,
     endpoint: valkey_url.Endpoint,
     cooldown_until_ms: std.atomic.Value(i64) = .init(0),
+    /// The largest entry worth sending, lowered once the server refuses a larger one.
+    max_value_bytes: std.atomic.Value(u64) = .init(MAX_QUEUED_BYTES),
     staged_bytes: std.atomic.Value(u64) = .init(0),
     exported_mu: os_mutex.Mutex = .{},
     exported_ring: [256]ExportedKey = @splat(.{}),
@@ -719,7 +723,7 @@ pub const ValkeyTier = struct {
             break :blk MAX_QUEUED_BYTES -| self.queued_bytes;
         };
         const headroom = prefill_chunk.prefillHeadroomNow(cfg, budget.stagedHostBytes(sch));
-        const max_bytes: usize = @intCast(@min(@as(u64, room), headroom));
+        const max_bytes: usize = @intCast(@min(@as(u64, room), headroom, self.max_value_bytes.load(.monotonic)));
         if (max_bytes < MIN_EXPORT_HEADROOM_BYTES) return;
 
         const outcome = peer_transfer.exportWireModule(
@@ -825,7 +829,14 @@ pub const ValkeyTier = struct {
             .{ argc, blob_key.len, blob_key, job.bytes.len },
         );
         try conn.writeAll(set_hdr, deadline);
-        try conn.writeAll(job.bytes, deadline);
+        conn.writeAll(job.bytes, deadline) catch |err| {
+            if (err != error.WriteFailed or job.bytes.len <= DEFAULT_MAX_VALUE_BYTES) return err;
+            // The server closes on a value past its limit: not an outage, and not worth sending again.
+            conn.close();
+            self.max_value_bytes.store(DEFAULT_MAX_VALUE_BYTES, .monotonic);
+            log.warn("[valkey-cache] server refused n={d} bytes={d} (proto-max-bulk-len); entries over 512 MiB stay local\n", .{ job.n, job.bytes.len });
+            return;
+        };
         if (self.endpoint.ttl_secs > 0) {
             const ttl_str = try std.fmt.bufPrint(&ttl_buf, "{d}", .{self.endpoint.ttl_secs});
             const ex_tail = try std.fmt.bufPrint(&cmd_buf, "\r\n$2\r\nEX\r\n${d}\r\n{s}\r\n", .{ ttl_str.len, ttl_str });
@@ -1033,4 +1044,44 @@ test "valkey_tier: a full index is started over before a lookup would refuse it"
         }
         try std.testing.expectEqualStrings(want, cmd[0]);
     }
+}
+
+test "valkey_tier: a value past the server's limit is dropped, not an outage" {
+    if (comptime is_windows) return;
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    try setNonblock(fds[0]);
+    var client: RespConn = .{ .fd = fds[0] };
+    defer client.close();
+    var tier: ValkeyTier = .{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .key_namespace = "ns",
+        .endpoint = .{ .host = "127.0.0.1" },
+    };
+    // Raw, so the pages stay untouched: the peer is gone before the value is read.
+    const len = DEFAULT_MAX_VALUE_BYTES + 1;
+    const raw = std.heap.page_allocator.rawAlloc(len, .@"1", @returnAddress()) orelse return error.OutOfMemory;
+    defer std.heap.page_allocator.rawFree(raw[0..len], .@"1", @returnAddress());
+    const bytes = raw[0..len];
+    var ids: [MIN_REMOTE_TOKENS]u32 = @splat(7);
+    // A server closes on a value past `proto-max-bulk-len`; the header still fits the socket buffer.
+    const Server = struct {
+        fn run(fd: c_int) void {
+            var buf: [64]u8 = undefined;
+            _ = std.c.read(fd, &buf, buf.len);
+            _ = std.c.close(fd);
+        }
+    };
+    const server = try std.Thread.spawn(.{}, Server.run, .{fds[1]});
+    defer server.join();
+    try tier.storeJob(&client, .{
+        .ns = .{ .hi = 1, .lo = 2 },
+        .anchor = anchorHash(&ids),
+        .n = ids.len,
+        .hash = prefixHash(&ids),
+        .bytes = bytes,
+    });
+    try std.testing.expect(!client.isOpen());
+    try std.testing.expectEqual(@as(u64, DEFAULT_MAX_VALUE_BYTES), tier.max_value_bytes.load(.monotonic));
 }
