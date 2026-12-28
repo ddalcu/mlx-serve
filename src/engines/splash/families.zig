@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("../../sdk/util/log.zig");
+const env = @import("../../env.zig");
 const json_text = @import("../../sdk/util/json_text.zig");
 const qwen_vision = @import("../../sdk/vision/qwen_vision.zig");
 
@@ -54,9 +55,10 @@ pub const Family = enum {
     }
 };
 
+const Device = enum(u8) { unchecked, served, declined };
+
 const DeviceState = struct {
-    checked: bool = false,
-    ok: bool = false,
+    device: std.atomic.Value(Device) = .init(.unchecked),
     assembly_seq: std.atomic.Value(u64) = .init(1),
 };
 
@@ -94,37 +96,55 @@ fn isValidBinary(io: std.Io, allocator: std.mem.Allocator, bin_path: []const u8)
     return mst.kind == .file;
 }
 
-/// Whether this Mac satisfies Splash's M3+ / macOS 26.4+ floor and has a staged Splash binary.
-/// Runs `splash device-check` at most once per process.
-pub fn available(io: std.Io, allocator: std.mem.Allocator) bool {
-    _ = io;
-    if (comptime builtin.os.tag != .macos) return false;
-    const st = process.get();
-    if (st.checked) return st.ok;
+/// The variables a `splash` child may see: what it and Metal read, never the server's tokens or keys.
+pub fn childEnviron(allocator: std.mem.Allocator) !std.process.Environ.Map {
+    var map = std.process.Environ.Map.init(allocator);
+    errdefer map.deinit();
+    for ([_][*:0]const u8{ "HOME", "TMPDIR", "PATH", "USER", "LOGNAME" }) |name|
+        if (env.byName(name)) |v| try map.put(std.mem.span(name), std.mem.span(v));
+    return map;
+}
+
+/// How long `splash device-check` may take before this Mac counts as unserved.
+const DEVICE_CHECK_MS = 10_000;
+
+fn deviceCheck(allocator: std.mem.Allocator, bin: []const u8, timeout_ms: u32) bool {
     // Own a Threaded Io backed by `allocator`: callers behind the C ABI pass `global_single_threaded.io()`,
     // whose allocator is `.failing` and makes `std.process.run` fail with OutOfMemory.
     var threaded: std.Io.Threaded = .init(allocator, .{});
     defer threaded.deinit();
-    const proc_io = threaded.io();
-    const bin = findBinary(proc_io, allocator) orelse {
-        log.debug("[splash] binary not found\n", .{});
-        st.checked = true;
-        st.ok = false;
-        return false;
-    };
-    defer allocator.free(bin);
-    const res = std.process.run(allocator, proc_io, .{ .argv = &.{ bin, "device-check" } }) catch |err| {
-        log.debug("[splash] device-check spawn failed for {s}: {s}\n", .{ bin, @errorName(err) });
-        st.checked = true;
-        st.ok = false;
+    var environ = childEnviron(allocator) catch return false;
+    defer environ.deinit();
+    const res = std.process.run(allocator, threaded.io(), .{
+        .argv = &.{ bin, "device-check" },
+        .environ_map = &environ,
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
+    }) catch |err| {
+        log.debug("[splash] device-check failed for {s}: {s}\n", .{ bin, @errorName(err) });
         return false;
     };
     defer allocator.free(res.stdout);
     defer allocator.free(res.stderr);
     const ok = res.term == .exited and res.term.exited == 0;
     if (!ok) log.debug("[splash] device-check declined ({s}): {s}\n", .{ bin, res.stderr });
-    st.checked = true;
-    st.ok = ok;
+    return ok;
+}
+
+/// Whether this Mac satisfies Splash's M3+ / macOS 26.4+ floor and has a staged Splash binary.
+/// Runs `splash device-check` once per process.
+pub fn available(io: std.Io, allocator: std.mem.Allocator) bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    const st = process.get();
+    switch (st.device.load(.acquire)) {
+        .served => return true,
+        .declined => return false,
+        .unchecked => {},
+    }
+    const ok = if (findBinary(io, allocator)) |bin| blk: {
+        defer allocator.free(bin);
+        break :blk deviceCheck(allocator, bin, DEVICE_CHECK_MS);
+    } else false;
+    st.device.store(if (ok) .served else .declined, .release);
     return ok;
 }
 
@@ -293,8 +313,7 @@ pub fn findDraft(
             allocator.free(p);
         } else |_| {}
     }
-    const home = std.c.getenv("HOME");
-    const home_slice: []const u8 = if (home) |h| std.mem.span(h) else "";
+    const home_slice: []const u8 = if (env.get(.HOME)) |h| std.mem.span(h) else "";
     for (family.draftRepos()) |repo| {
         // ~/.mlx-serve/drafters/<org>/<repo>
         if (home_slice.len > 0) {
@@ -326,8 +345,8 @@ fn findInHfCache(io: std.Io, allocator: std.mem.Allocator, home: []const u8, rep
     const org = repo[0..slash];
     const name = repo[slash + 1 ..];
     const hub_root: []u8 = blk: {
-        if (std.c.getenv("HF_HUB_CACHE")) |v| break :blk allocator.dupe(u8, std.mem.span(v)) catch return null;
-        if (std.c.getenv("HF_HOME")) |v| break :blk std.fs.path.join(allocator, &.{ std.mem.span(v), "hub" }) catch return null;
+        if (env.get(.HF_HUB_CACHE)) |v| break :blk allocator.dupe(u8, std.mem.span(v)) catch return null;
+        if (env.get(.HF_HOME)) |v| break :blk std.fs.path.join(allocator, &.{ std.mem.span(v), "hub" }) catch return null;
         if (home.len == 0) return null;
         break :blk std.fs.path.join(allocator, &.{ home, ".cache", "huggingface", "hub" }) catch return null;
     };
@@ -586,9 +605,22 @@ fn containsVisionKey(buf: []const u8) bool {
     return false;
 }
 
+/// Whether `config.json` says the pack carries a vision tower Splash's `family` could serve.
+pub fn declaresVision(allocator: std.mem.Allocator, family: Family, config_json: []const u8) bool {
+    if (family == .flint) return false;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const safe = json_text.quoteNonFiniteIfNeeded(a, config_json) catch return false;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, safe, .{}) catch return false;
+    if (parsed != .object) return false;
+    if (parsed.object.get("language_model_only")) |v| if (v == .bool and v.bool) return false;
+    const vc = parsed.object.get("vision_config") orelse return false;
+    return vc == .object;
+}
+
 /// True when `model_dir` declares a vision tower in `config.json` AND carries vision weights in its safetensors.
 pub fn hasVisionWeights(io: std.Io, allocator: std.mem.Allocator, family: Family, model_dir: []const u8, config_json: []const u8) bool {
-    if (family == .flint) return false;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -596,12 +628,7 @@ pub fn hasVisionWeights(io: std.Io, allocator: std.mem.Allocator, family: Family
         const p = std.fs.path.join(a, &.{ model_dir, "config.json" }) catch return false;
         break :blk std.Io.Dir.cwd().readFileAlloc(io, p, a, .limited(4 << 20)) catch return false;
     };
-    const safe = json_text.quoteNonFiniteIfNeeded(a, raw) catch return false;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, safe, .{}) catch return false;
-    if (parsed != .object) return false;
-    if (parsed.object.get("language_model_only")) |v| if (v == .bool and v.bool) return false;
-    const vc = parsed.object.get("vision_config") orelse return false;
-    if (vc != .object) return false;
+    if (!declaresVision(allocator, family, raw)) return false;
 
     // Fast path: sharded safetensors index JSON.
     if (std.fs.path.join(a, &.{ model_dir, "model.safetensors.index.json" })) |idx_path| {
@@ -629,24 +656,45 @@ pub fn hasVisionWeights(io: std.Io, allocator: std.mem.Allocator, family: Family
     return containsVisionKey(hdr);
 }
 
-/// Creates a zero-copy Splash assembly directory (`/tmp/mlx-serve-splash-<pid>-<seq>`) holding `model.json`
-/// plus symlinks for `config.json`, `target/`, `draft/`, and (when `vision` is true) `vision/`.
-/// Caller cleans up via `removeAssembly`.
+/// A new directory under `$TMPDIR` only this user can enter. Creation is exclusive, so a directory someone
+/// else made is never used. Caller frees the path.
+fn createPrivateDir(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
+    const tmp = std.mem.trimEnd(u8, if (env.get(.TMPDIR)) |t| std.mem.span(t) else "/tmp", "/");
+    const private: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
+    for (0..1000) |_| {
+        const seq = process.get().assembly_seq.fetchAdd(1, .monotonic);
+        const path = try std.fmt.allocPrint(allocator, "{s}/mlx-serve-splash-{d}-{d}", .{ tmp, std.c.getpid(), seq });
+        errdefer allocator.free(path);
+        std.Io.Dir.cwd().createDir(io, path, private) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                allocator.free(path);
+                continue;
+            },
+            else => return err,
+        };
+        return path;
+    }
+    return error.PathAlreadyExists;
+}
+
+/// Creates a zero-copy Splash assembly directory holding `model.json` plus symlinks for `config.json`,
+/// `target/`, `draft/`, and (when `vision` is true) `vision/`. Caller cleans up via `removeAssembly`.
 pub fn createAssembly(
     io: std.Io,
     allocator: std.mem.Allocator,
     model_name: []const u8,
-    model_dir: []const u8,
-    draft_dir: []const u8,
+    model_path: []const u8,
+    draft_path: []const u8,
     vision: bool,
 ) ![]u8 {
-    const pid = std.c.getpid();
-    const seq = process.get().assembly_seq.fetchAdd(1, .monotonic);
-    const dir_path = try std.fmt.allocPrint(allocator, "/tmp/mlx-serve-splash-{d}-{d}", .{ pid, seq });
-    errdefer allocator.free(dir_path);
-
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, dir_path);
+    // Link targets are absolute: a relative one would resolve from inside the assembly.
+    const model_dir = try cwd.realPathFileAlloc(io, model_path, allocator);
+    defer allocator.free(model_dir);
+    const draft_dir = try cwd.realPathFileAlloc(io, draft_path, allocator);
+    defer allocator.free(draft_dir);
+    const dir_path = try createPrivateDir(io, allocator);
+    errdefer allocator.free(dir_path);
     errdefer cwd.deleteTree(io, dir_path) catch {};
 
     const cfg_src = try std.fs.path.join(allocator, &.{ model_dir, "config.json" });
@@ -828,17 +876,93 @@ test "families: a splash planted under the working directory is never the binary
     try testing.expectEqual(@as(?[]u8, null), found);
 }
 
+test "families: the assembly is a private dir under TMPDIR whose links resolve, also from relative paths" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model");
+    try tmp.dir.createDirPath(io, "draft");
+    try tmp.dir.createDirPath(io, "tmpdir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "draft/config.json", .data = "{}" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const tmpdir = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/tmpdir", .{base}, 0);
+    defer testing.allocator.free(tmpdir);
+    var saved = env.override(.TMPDIR, tmpdir.ptr);
+    defer saved.restore();
+
+    // Relative to the working directory, as `--drafter ./draft` or `--model ./model` give them.
+    const model_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/model", .{tmp.sub_path});
+    defer testing.allocator.free(model_dir);
+    const draft_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/draft", .{tmp.sub_path});
+    defer testing.allocator.free(draft_dir);
+    const asm_dir = try createAssembly(io, testing.allocator, "m", model_dir, draft_dir, true);
+    defer {
+        removeAssembly(io, asm_dir);
+        testing.allocator.free(asm_dir);
+    }
+    try testing.expect(std.mem.startsWith(u8, asm_dir, tmpdir));
+    const st = try std.Io.Dir.cwd().statFile(io, asm_dir, .{});
+    try testing.expectEqual(@as(u32, 0o700), @as(u32, st.permissions.toMode()) & 0o777);
+    var dir = try std.Io.Dir.cwd().openDir(io, asm_dir, .{});
+    defer dir.close(io);
+    for ([_][]const u8{ "config.json", "target/config.json", "draft/config.json", "vision/config.json", "model.json" }) |name|
+        _ = try dir.statFile(io, name, .{});
+    // Removing the assembly removes the links, never what they point at.
+    removeAssembly(io, asm_dir);
+    _ = try tmp.dir.statFile(io, "model/config.json", .{});
+    _ = try tmp.dir.statFile(io, "draft/config.json", .{});
+}
+
+test "families: device-check answers by its exit and is given up on when it hangs" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const scripts = [_]struct { name: []const u8, body: []const u8, ok: bool }{
+        .{ .name = "yes", .body = "#!/bin/sh\nexit 0\n", .ok = true },
+        .{ .name = "no", .body = "#!/bin/sh\nexit 1\n", .ok = false },
+        .{ .name = "hang", .body = "#!/bin/sh\nexec /bin/sleep 30\n", .ok = false },
+    };
+    for (scripts) |sc| {
+        try tmp.dir.writeFile(io, .{ .sub_path = sc.name, .data = sc.body, .flags = .{ .permissions = .executable_file } });
+        const bin = try std.fs.path.join(testing.allocator, &.{ base, sc.name });
+        defer testing.allocator.free(bin);
+        const start = std.Io.Timestamp.now(io, .awake);
+        try testing.expectEqual(sc.ok, deviceCheck(testing.allocator, bin, 2_000));
+        try testing.expect(start.untilNow(io, .awake).toMilliseconds() < 8_000);
+    }
+}
+
+test "families: a declared vision tower without its weights is seen" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const cfg = "{\"vision_config\":{}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"model.layers.0.w\":\"a\"}}" });
+    try testing.expect(declaresVision(testing.allocator, .qwen4_35b, cfg));
+    try testing.expect(!hasVisionWeights(io, testing.allocator, .qwen4_35b, dir, cfg));
+    try testing.expect(!declaresVision(testing.allocator, .flint, cfg));
+    try testing.expect(!declaresVision(testing.allocator, .qwen4_35b, "{\"vision_config\":{},\"language_model_only\":true}"));
+    try testing.expect(!declaresVision(testing.allocator, .qwen4_35b, "{}"));
+}
+
 test "families: available works even when called with global_single_threaded Io" {
     // Regression: C-ABI probe passes global_single_threaded.io() whose allocator is .failing;
     // available() must use its own allocator-backed Threaded Io so device-check does not OOM.
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    const saved = process.get().*;
-    defer process.get().* = saved;
-    process.get().checked = false;
-    process.get().ok = false;
+    const saved = process.get().device.load(.acquire);
+    defer process.get().device.store(saved, .release);
+    process.get().device.store(.unchecked, .release);
     const bin = findBinary(testing.io, testing.allocator) orelse return error.SkipZigTest;
     testing.allocator.free(bin);
-    // Just verifying it completes and caches `checked = true` without OOM; on M3+ macOS 26.4+ it returns true.
+    // Verifying it completes and records an answer without OOM; on M3+ macOS 26.4+ it returns true.
     _ = available(std.Io.Threaded.global_single_threaded.io(), testing.allocator);
-    try testing.expect(process.get().checked);
+    try testing.expect(process.get().device.load(.acquire) != .unchecked);
 }
