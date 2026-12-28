@@ -46,28 +46,28 @@ pub fn normalize(a: std.mem.Allocator, s: []const u8) !?[]u8 {
 }
 
 /// A run can change only at a decomposition that won't recompose, a combining mark, or a composition's
-/// second character (including Hangul V and T). One bit per 32 code points; a hit just takes the full path.
+/// second character (including Hangul V and T). One bit per 16 code points; a hit just takes the full path.
 fn mayChange(view: std.unicode.Utf8View) bool {
     const blocks = comptime blk: {
         @setEvalBranchQuota(100_000);
-        var bits = std.StaticBitSet(0x110000 / 32).empty;
+        var bits = std.StaticBitSet(0x110000 / 16).empty;
         var composites = std.StaticBitSet(0x110000).empty;
         for (table.comp) |c| {
             composites.set(c[2]);
-            bits.set(c[1] / 32);
+            bits.set(c[1] / 16);
         }
         for (table.decomp) |d| {
-            if (!composites.isSet(d[0])) bits.set(d[0] / 32);
+            if (!composites.isSet(d[0])) bits.set(d[0] / 16);
         }
         for (table.ccc) |r| {
-            for (r[0] / 32..r[1] / 32 + 1) |b| bits.set(b);
+            for (r[0] / 16..r[1] / 16 + 1) |b| bits.set(b);
         }
-        for (V_BASE..V_BASE + V_COUNT) |cp| bits.set(cp / 32);
-        for (T_BASE + 1..T_BASE + T_COUNT) |cp| bits.set(cp / 32);
+        for (V_BASE..V_BASE + V_COUNT) |cp| bits.set(cp / 16);
+        for (T_BASE + 1..T_BASE + T_COUNT) |cp| bits.set(cp / 16);
         break :blk bits;
     };
     var it = view.iterator();
-    while (it.nextCodepoint()) |cp| if (blocks.isSet(cp / 32)) return true;
+    while (it.nextCodepoint()) |cp| if (blocks.isSet(cp / 16)) return true;
     return false;
 }
 
@@ -220,7 +220,7 @@ test "nfc: composes, reorders marks, splits precomposed + mark, keeps exclusions
 }
 
 test "nfc: stable runs need no scratch allocation" {
-    for ([_][]const u8{ "déjà vu", "plain ascii", "한국어", "中文", "a→b", "\xff\xfe" }) |s|
+    for ([_][]const u8{ "déjà vu", "plain ascii", "한국어", "中文", "a→b", "\u{201C}a\u{201D} \u{2014} b\u{2019}s", "\xff\xfe" }) |s|
         try std.testing.expect((try normalize(std.testing.failing_allocator, s)) == null);
 }
 
