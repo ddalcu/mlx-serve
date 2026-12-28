@@ -5,34 +5,37 @@
 ### Highlights
 
 - **Splash, a second engine for Apple Silicon.** On M3 and later with macOS 26.4+, eight model families (Qwen4, Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B, Muse-Glimmer 1.5, Inkling 2 Mini and Flint) run on Splash when a DFlash2 draft is on disk. Qwen4-35B on an M5 Ultra read a 6,400-token prompt about **3.5x faster** and counted out numbers about **1.8x faster** than on MLX; ordinary prose gains far less.
-- **New speech.** Phonon and Supertonic 3 voices, a live microphone conversation API, and live face, head and body motion from speech. Phonon speaks on the CPU, so 12 listeners cost a running chat about 3% of its speed instead of 14%.
+- **New speech.** Phonon and Supertonic 3 voices, a live microphone conversation API, live face, head and body motion from speech, and system-wide dictation in the app. Phonon speaks on the CPU, so 12 listeners cost a running chat about 3% of its speed instead of 14%.
 - **Photo to 3D in seconds** with FLiTo Gaussian splats (research and non-commercial use only).
-- **Share one prompt cache between machines** through Valkey or Redis, size it per model while the server runs, and partition it with `X-Cache-Group`.
-- **Faster everyday work.** Long chats start their next turn sooner, edits that repeat a file draft faster (Qwen3.6-27B: 28% more tokens per second over five file edits), and Muse-Glimmer 1.5 writes code about 4x faster with its DFlash2 assistant.
-- **More room on big and multiple Macs.** NemoChonk Flash frees 31 GiB when it needs the space, takes images and drafts across machines, and NemoChonk Dory 2.0 4B is new.
+- **Share one prompt cache between machines** through Valkey or Redis (trusted networks only), size it per model while the server runs, and partition it with `X-Cache-Group`.
+- **Faster everyday work.** Long chats start their next turn sooner, edits that repeat a file draft faster (Qwen3.6-27B with MTP on an M5 Ultra: 28% more tokens per second over five file edits), and Muse-Glimmer 1.5 writes code about 4x faster with its DFlash2 assistant.
+- **More room on big and multiple Macs.** NemoChonk Flash frees 31 GiB when it needs the space, takes images and drafts across machines, and Nemotron Labs Dory 2.0 4B is new.
 
 ### Fixes
 
-- **Security:** web pages can no longer use your server, saved provider keys cannot be spent from the network, and the agent stays inside its working folder.
-- **Tool calls** are more reliable: no more empty arguments on Qwen3.5-style models, no stalls or cut-offs on replies that merely mention a tool, and only declared tools are called.
+- **Security:** other websites can no longer use your server, saved provider keys cannot be spent from the network, and unattended agent runs stay inside their working folder.
+- **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
 - **Requests sent together** no longer fail or break each other's replies.
 - **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
 - **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
 - **Downloads** no longer leave corrupt or half-installed models, and cancelling one keeps the models you already had.
-- **NVIDIA and Linux:** faster music generation, no VRAM lost to a host-RAM reserve, and compiled kernels survive a reboot.
+- **NVIDIA and Linux:** faster music generation (lossy MXFP8 by default on RTX 50 cards; `--no-w8a8` turns it off), no VRAM lost to a host-RAM reserve, and compiled kernels survive a reboot.
 
 ### Before you upgrade
 
 | If you use | What’s changed |
 |---|---|
 | The server from another device or a container | It now answers this Mac only. Set Settings → Server → Host to `0.0.0.0` (`--host 0.0.0.0`). |
-| A web app in a browser | List its origin in Settings → “Allowed web origins” (`--allow-origins`), including `file://` and `app://` apps. |
-| A reverse proxy on the same machine | Clients now need the API key. |
-| A supported model with a DFlash2 draft | It runs on Splash, which refuses JSON schemas, forced tool choice, log probabilities, logit bias and embeddings. Pick `MLX (GPU)` in the model’s settings, or start with `--no-splash`. |
+| A web app from another origin | List it in Settings → “Allowed web origins” (`--allow-origins`): `app://…` for desktop apps, `null` for `file://` pages. Pages served from `localhost` need nothing. |
+| The console or API in a browser under a domain name (Tailscale `*.ts.net`, your own DNS) | List that origin there too. IP addresses, `localhost` and `.local` or `.lan` names need nothing. |
+| A reverse proxy on the same machine | Its clients no longer count as this Mac: with an API key set, they now need it. |
+| A supported model with a DFlash2 draft | On M3+ with macOS 26.4+ it runs on Splash, which refuses JSON mode and JSON schemas, forced tool choice, log probabilities, video input and embeddings. Pick `MLX (GPU)` in the model’s settings, or start with `--no-splash`. |
 | LAN sharing with a key | Update every Mac together. |
 | Hy4-Flash STQ packs | They no longer load. |
 | `--prefix-cache-mem`, `--prefix-cache-disk`, `--max-resident-mem` | A number with no unit now means GB. |
 | The SSD prompt cache | At load, older prompts of other models beyond the disk limit are removed. |
+| Qwen3-TTS speech | Text over 4,096 characters is now refused; send it in parts. |
+| `--lora` or `--glp` with a GGUF model | Refused instead of silently ignored. |
 | Apple Intelligence chat or Quick Create | Both are removed. |
 
 ### Thank you
