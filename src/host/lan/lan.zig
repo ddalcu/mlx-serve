@@ -300,13 +300,34 @@ pub const Remote = struct {
 /// What a peer's address showed about its API key: `proven` = it holds the one we saved for its name.
 pub const Auth = enum { none, needs_key, proven };
 
+/// The HMAC key of `lanProof`: the typed key through PBKDF2 (OWASP's rounds for SHA-256), so a proof read
+/// off the network costs that much per guessed key. Kept per key: every refusal and discovery needs it.
+fn proofKey(key: []const u8) [32]u8 {
+    const Entry = struct { of: [32]u8, stretched: [32]u8 };
+    const Cache = struct {
+        var mu: os_mutex.Mutex = .{};
+        var entries: [8]Entry = undefined;
+        var used: usize = 0;
+    };
+    var of: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(key, &of, .{});
+    Cache.mu.lock();
+    defer Cache.mu.unlock();
+    for (Cache.entries[0..@min(Cache.used, Cache.entries.len)]) |e| if (std.mem.eql(u8, &e.of, &of)) return e.stretched;
+    const slot = &Cache.entries[Cache.used % Cache.entries.len];
+    slot.of = of;
+    std.crypto.pwhash.pbkdf2(&slot.stretched, key, "mlx-serve lan proof key", 600_000, std.crypto.auth.hmac.sha2.HmacSha256) catch unreachable; // fixed, valid parameters
+    Cache.used += 1;
+    return slot.stretched;
+}
+
 /// Proof that a keyed server knows the key, sent in its 401 to a discovering peer that asked with
 /// `X-MLX-LAN-Challenge`: the peer sends its saved key only after it, since any host can advertise a
 /// name. The address is the one the peer dialed, so relaying the challenge to the real server gets a
 /// proof for another address.
 pub fn lanProof(key: []const u8, nonce: []const u8, ip4: [4]u8, port: u16) [64]u8 {
     const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
-    var h = Hmac.init(key);
+    var h = Hmac.init(&proofKey(key));
     h.update("mlx-serve lan proof\n");
     h.update(nonce);
     h.update(&ip4);
@@ -1787,6 +1808,13 @@ const KeyedPeer = struct {
         }
     }
 };
+
+// Bar: a proof read off the network costs a PBKDF2 run per guessed key, and two versions agree on it (the known
+// answer is Python's hashlib).
+test "lan: the proof is keyed by the stretched key, not the typed one" {
+    const got = lanProof("s3cret", "0123456789abcdef0123456789abcdef", .{ 192, 168, 1, 20 }, 11234);
+    try t.expectEqualStrings("a7497c4c5eebfbd41bb8418ab90855f9092a73c4092227acf3fddfd78ac1bbcf", &got);
+}
 
 test "lan: the saved key is sent only after the peer proves it holds it for this address" {
     const a = t.allocator;
