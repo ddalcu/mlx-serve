@@ -661,6 +661,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `mask_add_global_only` | `bool` | `false` | `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it. |
 | `bidirectional` | `bool align(8)` | `false` | A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it. |
 | `glp` | `bool align(8)` | `false` | The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset, the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is. |
+| `cancel` | `?*const u8 align(8)` | `null` | Cooperative cancel pointer for whole-prompt prefills (`Caps.whole_prompt_prefill`): the host sets it true when the client disconnects (`@atomicLoad(.acquire)`). Read it through `cancelFlag`: aligned past an older host's end, as `glp` is. |
 
 ### `Ablation` (extern struct)
 
