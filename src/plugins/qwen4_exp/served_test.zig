@@ -743,8 +743,8 @@ test "qwen4_exp glp: a vector at alpha 0 is the stock model bit for bit, every l
     defer armed.deinit(x);
     armed.ctx.glp = true;
     const ids = [_]i32{ 3, 17, 42, 99, 7, 50 };
-    var s_cap: [8]Array = undefined;
-    var a_cap: [8]Array = undefined;
+    var s_cap: [8]Array = @splat(.{ .ctx = null });
+    var a_cap: [8]Array = @splat(.{ .ctx = null });
     defer freeCaps(s_cap[0..n]);
     defer freeCaps(a_cap[0..n]);
     var stock_run: Run = .{};
