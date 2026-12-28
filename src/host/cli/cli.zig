@@ -451,13 +451,15 @@ fn fileSizeAt(io: std.Io, dir_path: []const u8, rel: []const u8) ?u64 {
     return st.size;
 }
 
+/// In a model directory from a pull's first file to its last: a pull cut between files leaves no `.partial`.
+const PULL_MARKER = ".pull-incomplete";
 /// True when the model directory already holds a COMPLETE, loadable
 /// checkpoint. "config.json exists" is NOT enough: an interrupted `pull`
 /// (Ctrl-C mid-weights) leaves config.json + *.partial, and treating that
 /// as present skipped the resume and fed a weightless dir to the loader
 /// (live SIGSEGV — see tests/test_partial_download.sh). Complete means: no
 /// .partial leftovers anywhere (top level or one subdir deep, e.g.
-/// mtp/weights.safetensors.partial), plus config.json AND at least one
+/// mtp/weights.safetensors.partial) and no unfinished pull, plus config.json AND at least one
 /// .safetensors for MLX dirs — or any .gguf, which is self-contained.
 pub fn modelPresent(io: std.Io, dir_path: []const u8) bool {
     if (dir_path.len == 0 or !std.fs.path.isAbsolute(dir_path)) return false;
@@ -474,7 +476,7 @@ fn modelPresentInDir(io: std.Io, dir: std.Io.Dir) bool {
     while (it.next(io) catch null) |entry| {
         switch (entry.kind) {
             .file => {
-                if (std.mem.endsWith(u8, entry.name, ".partial")) return false;
+                if (std.mem.endsWith(u8, entry.name, ".partial") or std.mem.eql(u8, entry.name, PULL_MARKER)) return false;
                 if (std.mem.eql(u8, entry.name, "config.json") or std.mem.eql(u8, entry.name, "params.json")) has_config = true;
                 if (std.mem.endsWith(u8, entry.name, ".safetensors")) has_safetensors = true;
                 if (std.mem.endsWith(u8, entry.name, ".gguf")) has_gguf = true;
@@ -549,6 +551,10 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
     }
     reporter.say("{d} files, {d} MB total", .{ wanted, total_bytes / (1024 * 1024) });
 
+    var dest = try std.Io.Dir.cwd().createDirPathOpen(io, dest_dir, .{});
+    defer dest.close(io);
+    try dest.writeFile(io, .{ .sub_path = PULL_MARKER, .data = "" });
+
     var idx: usize = 0;
     for (files) |f| {
         if (!wantedFile(r, f.path, media)) continue;
@@ -573,6 +579,7 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
             return error.PullFailed;
         };
     }
+    try dest.deleteFile(io, PULL_MARKER);
     reporter.say("success: {s} ready", .{resolved.repo});
 }
 
@@ -1720,6 +1727,27 @@ fn withFakeHub(hub_: *FakeHub, comptime body: fn (*FakeHub, []const u8) anyerror
     try body(hub_, dest);
 }
 
+test "cli: a pull that fails between files leaves the model not present until a pull finishes" {
+    if (no_fake_hub) return error.SkipZigTest;
+    var hub_ = try FakeHub.listen();
+    defer _ = std.c.close(hub_.listener);
+    hub_.second = .missing;
+    try withFakeHub(&hub_, struct {
+        fn body(h: *FakeHub, dest: []const u8) !void {
+            var ctx = PullCtx{ .hub = h, .dest = dest };
+            ctx.pull();
+            try testing.expectEqual(@as(?anyerror, error.PullFailed), ctx.failed);
+            // config.json and the first shard are there, and no `.partial`.
+            try testing.expectEqual(@as(?u64, 4), fileSizeAt(testing.io, dest, "model-00001-of-00002.safetensors"));
+            try testing.expect(!modelPresent(testing.io, dest));
+            h.second = .ok;
+            ctx.pull();
+            try testing.expectEqual(@as(?anyerror, null), ctx.failed);
+            try testing.expect(modelPresent(testing.io, dest));
+        }
+    }.body);
+}
+
 test "cli: a pull whose client hung up kills curl" {
     if (no_fake_hub) return error.SkipZigTest;
     var hub_ = try FakeHub.listen();
@@ -1733,6 +1761,7 @@ test "cli: a pull whose client hung up kills curl" {
             try testing.expectEqual(@as(?anyerror, error.PullCancelled), ctx.failed);
             // Long before the hub lets the stalled transfer go.
             try testing.expect(started.durationTo(.now(testing.io, .awake)).toMilliseconds() < 6000);
+            try testing.expect(!modelPresent(testing.io, dest));
         }
     }.body);
 }
