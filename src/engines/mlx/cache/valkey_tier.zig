@@ -836,7 +836,16 @@ pub const ValkeyTier = struct {
         try conn.expectSimpleOk(deadline);
 
         try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "HSET", idx_key, field, "1" }), deadline);
-        _ = try conn.readInteger(deadline);
+        // Fields only accumulate and a lookup refuses more than MAX_HKEYS_ITEMS, so a long index starts over.
+        if (try conn.readInteger(deadline) == 1) {
+            try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "HLEN", idx_key }), deadline);
+            if (try conn.readInteger(deadline) > MAX_HKEYS_ITEMS / 2) {
+                try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "DEL", idx_key }), deadline);
+                _ = try conn.readInteger(deadline);
+                try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "HSET", idx_key, field, "1" }), deadline);
+                _ = try conn.readInteger(deadline);
+            }
+        }
         if (self.endpoint.ttl_secs > 0) {
             const ttl_str = try std.fmt.bufPrint(&ttl_buf, "{d}", .{self.endpoint.ttl_secs});
             try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "EXPIRE", idx_key, ttl_str }), deadline);
@@ -934,7 +943,7 @@ test "valkey_tier: namespace, digest matching, pack_identity, candidate ranking,
         .key_namespace = "team-alpha",
         .endpoint = .{ .host = "127.0.0.1", .ttl_secs = 120 },
     };
-    try server.writeAll("+OK\r\n:1\r\n:1\r\n", dl);
+    try server.writeAll("+OK\r\n:1\r\n:1\r\n:1\r\n", dl);
     try tier.storeJob(&client, .{
         .ns = ns,
         .anchor = anchorHash(&ids),
@@ -942,7 +951,7 @@ test "valkey_tier: namespace, digest matching, pack_identity, candidate ranking,
         .hash = prefixHash(&ids),
         .bytes = @constCast("MSVPFC-wire"),
     });
-    for (0..3) |_| {
+    for (0..4) |_| {
         const cmd = try server.readBulkArrayAlloc(std.testing.allocator, 8, 4096, dl);
         for (cmd) |a| std.testing.allocator.free(a);
         std.testing.allocator.free(cmd);
@@ -986,4 +995,42 @@ test "valkey_tier: namespace, digest matching, pack_identity, candidate ranking,
     const t0 = crt.monotonicMs();
     try std.testing.expectError(error.TimedOut, drip_client.readBulkAlloc(std.testing.allocator, 1024, t0 + 110));
     try std.testing.expect(crt.monotonicMs() - t0 < 400);
+}
+
+test "valkey_tier: a full index is started over before a lookup would refuse it" {
+    if (comptime is_windows) return;
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    try setNonblock(fds[0]);
+    try setNonblock(fds[1]);
+    var client: RespConn = .{ .fd = fds[0] };
+    defer client.close();
+    var server: RespConn = .{ .fd = fds[1] };
+    defer server.close();
+    var tier: ValkeyTier = .{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .key_namespace = "ns",
+        .endpoint = .{ .host = "127.0.0.1" },
+    };
+    var ids: [MIN_REMOTE_TOKENS]u32 = @splat(7);
+
+    const dl = crt.monotonicMs() + 2_000;
+    // SET, a new index field, a length past what a lookup reads, DEL, the field again.
+    try server.writeAll("+OK\r\n:1\r\n:4097\r\n:1\r\n:1\r\n", dl);
+    try tier.storeJob(&client, .{
+        .ns = .{ .hi = 1, .lo = 2 },
+        .anchor = anchorHash(&ids),
+        .n = ids.len,
+        .hash = prefixHash(&ids),
+        .bytes = @constCast("wire"),
+    });
+    for ([_][]const u8{ "SET", "HSET", "HLEN", "DEL", "HSET" }) |want| {
+        const cmd = try server.readBulkArrayAlloc(std.testing.allocator, 8, 4096, dl);
+        defer {
+            for (cmd) |a| std.testing.allocator.free(a);
+            std.testing.allocator.free(cmd);
+        }
+        try std.testing.expectEqualStrings(want, cmd[0]);
+    }
 }
