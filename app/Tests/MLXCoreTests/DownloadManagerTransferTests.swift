@@ -350,6 +350,47 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertTrue(manager.hasPartialDownload(repoId))
     }
 
+    /// A repo folder is a shelf: it can hold another quant's progress and no complete model at all.
+    func testCancellingAPausedGgufQuantKeepsTheRestOfTheRepoFolder() async throws {
+        let quant = GgufQuant(filename: "m-Q4_K_M.gguf", label: "Q4_K_M")
+        let dir = try writeModel(repoId, [("m-Q8_0.gguf.partial", Data("half".utf8)), ("notes.txt", Data("mine".utf8))])
+        HuggingFaceStubProtocol.serve(repo: repoId, files: [(quant.filename, Self.pseudoRandom(bytes: 17 << 20))],
+                                      throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.startGguf(repoId: repoId, quant: quant) { paused.fulfill() }
+        try await waitForPartial(under: dir, of: quant.filename)
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+
+        manager.cancel(repoId)
+
+        XCTAssertNil(manager.downloads[repoId])
+        XCTAssertFalse(Self.exists(dir, quant.filename + ".partial"))
+        XCTAssertFalse(Self.exists(dir, quant.filename + ".partial.parts"))
+        XCTAssertTrue(Self.exists(dir, "m-Q8_0.gguf.partial"), "another quant's progress")
+        XCTAssertTrue(Self.exists(dir, "notes.txt"))
+    }
+
+    func testCancellingAPausedVariantDropsItsOwnFolderOnly() async throws {
+        let repoDir = try writeModel(repoId, [("notes.txt", Data("mine".utf8))])
+        let variantDir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId + "-4bit")
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles().map { ("4bit/" + $0.0, $0.1) },
+                                      throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.startMlxVariant(repoId: repoId, variant: MlxVariant(folder: "4bit", label: "4-bit", sizeBytes: 0)) { paused.fulfill() }
+        try await waitForPartial(under: variantDir)
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+
+        manager.cancel(repoId)
+
+        XCTAssertNil(manager.downloads[repoId])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: variantDir), "no remnant that reads as a model")
+        XCTAssertTrue(Self.exists(repoDir, "notes.txt"), "the repo's own folder is not this download's")
+    }
+
     /// After a relaunch nothing remembers the transfer: the folder's own marker names the repo and the
     /// variant, so its My Models row resumes into the same folder.
     func testAVariantPausedBeforeARelaunchResumesFromItsMyModelsRow() async throws {

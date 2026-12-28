@@ -25,16 +25,6 @@ class DownloadManager: ObservableObject {
     /// In-flight `download`/`downloadGguf` tasks keyed by repoId, so the
     /// Cancel button can interrupt them. Removed in the wrapper's `defer`.
     private var activeTasks: [String: Task<Void, Never>] = [:]
-    /// The shard paths a repo's in-flight GGUF transfer is fetching (one entry
-    /// for a single-file quant, many for a sharded one), so a cancel can be
-    /// scoped to that one quant instead of the whole folder (which may already
-    /// hold quants downloaded earlier). The first entry is the primary shard.
-    private var activeGgufShards: [String: [String]] = [:]
-    /// The destination repoId an in-flight MLX-variant transfer is writing to
-    /// (`<org>/<repo>-4bit`), keyed by the SOURCE repo the progress row belongs
-    /// to. Same reason as `activeGgufShards`: a cancel must take down the one
-    /// variant being fetched, never the sibling quants already on disk.
-    private var activeVariantDest: [String: String] = [:]
 
     struct DownloadState: Equatable {
         /// Fraction of the WHOLE transfer: bytes banked across every file
@@ -1605,16 +1595,10 @@ class DownloadManager: ObservableObject {
     func startGguf(repoId: String, quant: GgufQuant, onFinish: @escaping @MainActor () -> Void) {
         lastRequest[repoId] = .gguf(quant)
         activeTasks[repoId]?.cancel()
-        // Scope cancellation to this quant up front; the task augments the list
-        // with the MTP dependency once it's resolved from the repo tree.
-        activeGgufShards[repoId] = quant.allFiles
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            let files = quant.allFiles
-            self.activeGgufShards[repoId] = files
-            await self.downloadGguf(repoId: repoId, files: files)
-            self.finalizeIfCancelledGguf(repoId: repoId, shards: files)
-            self.activeGgufShards.removeValue(forKey: repoId)
+            await self.downloadGguf(repoId: repoId, files: quant.allFiles)
+            self.finalizeIfCancelledGguf(repoId: repoId, shards: quant.allFiles)
             self.activeTasks.removeValue(forKey: repoId)
             onFinish()
         }
@@ -1635,12 +1619,10 @@ class DownloadManager: ObservableObject {
         lastRequest[repoId] = .mlxVariant(variant)
         activeTasks[repoId]?.cancel()
         let dest = MlxVariantScan.localRepoId(repoId: repoId, folder: variant.folder)
-        activeVariantDest[repoId] = dest
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.download(repoId: repoId, selection: .mlxVariant(variant.folder), destRepoId: dest)
             self.finalizeIfCancelledVariant(repoId: repoId, dest: dest)
-            self.activeVariantDest.removeValue(forKey: repoId)
             self.activeTasks.removeValue(forKey: repoId)
             onFinish()
         }
@@ -1666,9 +1648,8 @@ class DownloadManager: ObservableObject {
     }
 
     /// Post-await cleanup for `startGguf`. Removes only the cancelled quant's
-    /// shards (via `removeGgufQuant` on the primary, which for a sharded quant
-    /// takes the whole subfolder), taking the repo folder down only when nothing
-    /// servable is left — never a sibling quant.
+    /// shards (`removeGgufQuant` on the primary), taking the repo folder down only
+    /// when nothing servable is left — never a sibling quant.
     private func finalizeIfCancelledGguf(repoId: String, shards: [String]) {
         guard Task.isCancelled, !endPaused(repoId, repos: [repoId]) else { return }
         downloads.removeValue(forKey: repoId)
@@ -1696,26 +1677,19 @@ class DownloadManager: ObservableObject {
         activeTasks[repoId]?.cancel()
         if activeTasks[repoId] == nil {
             let state = downloads.removeValue(forKey: repoId)
-            // A paused resume or update fills a model's own folder, which is never wiped.
             switch lastRequest[repoId] {
+            // A paused resume or update fills a model's own folder, which is never wiped.
             case .resume: return
             case .update(let check): return Self.removePartials(state?.files, under: check.dir)
+            // A repo folder is a shelf: only what this quant or variant was writing goes.
+            case .gguf(let quant): return Self.removePartials(quant.allFiles, under: newLayoutDir(for: repoId))
+            case .mlxVariant(let variant):
+                let dest = MlxVariantScan.localRepoId(repoId: repoId, folder: variant.folder)
+                Self.removeModelFiles(at: newLayoutDir(for: dest), roots: [modelsDir])
+                return
             default: break
             }
-            // A GGUF folder can hold quants from earlier downloads — those are
-            // finished models, not this transfer's remnants, so the whole-folder
-            // wipe must not run over them.
-            if let dest = activeVariantDest[repoId] {
-                // Same scoping as GGUF: the repo is a shelf, so wipe the one
-                // variant's dir rather than anything under the repo's name.
-                Self.removeModelFiles(at: newLayoutDir(for: dest), roots: [modelsDir])
-                activeVariantDest.removeValue(forKey: repoId)
-            } else if let shards = activeGgufShards[repoId], let primary = shards.first {
-                // Destination-scoped, like `finalizeIfCancelledGguf`.
-                let dir = Self.existingModelDir(rootDir: modelsDir, repoId: repoId) ?? newLayoutDir(for: repoId)
-                removeGgufQuant(at: (dir as NSString).appendingPathComponent(primary))
-                activeGgufShards.removeValue(forKey: repoId)
-            } else if Self.downloadedGgufPaths(rootDir: modelsDir, repoId: repoId).isEmpty {
+            if Self.downloadedGgufPaths(rootDir: modelsDir, repoId: repoId).isEmpty {
                 wipeDownloadDir(repoId)
             }
         }
@@ -1788,8 +1762,8 @@ class DownloadManager: ObservableObject {
     /// author dir is pruned, never climbing past a scan root.
     ///
     /// `path` is the quant's PRIMARY file: a single-file quant's `.gguf`, or a
-    /// sharded quant's `-00001-of-…` shard. For a sharded quant the whole quant
-    /// subfolder (every shard) goes, then the repo folder if that emptied it.
+    /// sharded quant's `-00001-of-…` shard. For a sharded quant every file of that
+    /// split set goes, partials included, and its folder only if that left nothing.
     /// Returns true when `path` is gone.
     ///
     /// A quant that never COMMITTED exists only as `<path>.partial` (plus its
@@ -1802,25 +1776,41 @@ class DownloadManager: ObservableObject {
     nonisolated static func removeGgufQuant(at path: String, roots: [String]) -> Bool {
         let fm = FileManager.default
 
-        // The repo folder goes with its last quant, unless it is still a model
+        // A folder goes with its last quant, unless it is still a model
         // or holds another quant's unfinished download.
+        func isSpent(_ dir: String) -> Bool {
+            ggufQuantPaths(inDir: dir).isEmpty
+                && !fm.fileExists(atPath: (dir as NSString).appendingPathComponent("config.json"))
+                && fm.enumerator(atPath: dir)?.contains(where: { ($0 as? String)?.hasSuffix(".partial") == true }) != true
+        }
         func pruneRepo(_ dir: String) {
-            guard ggufQuantPaths(inDir: dir).isEmpty,
-                  !fm.fileExists(atPath: (dir as NSString).appendingPathComponent("config.json")),
-                  fm.enumerator(atPath: dir)?.contains(where: { ($0 as? String)?.hasSuffix(".partial") == true }) != true
-            else { return }
-            removeModelFiles(at: dir, roots: roots)
+            if isSpent(dir) { removeModelFiles(at: dir, roots: roots) }
         }
 
-        // Sharded quant: `path` is a `-NNNNN-of-MMMMM` shard whose siblings live
-        // in the SAME per-quant subfolder. Remove the subfolder outright, then
-        // prune the repo folder (and its author dir). Distinct from the
-        // single-file arm, whose containing dir IS the repo folder holding
-        // sibling quants.
+        // Sharded quant: its shards can share a folder with other quants, or lie
+        // in the repo folder itself, so only the files of this split set go.
         if GgufQuant.shardCount(forName: path) != nil {
-            let quantDir = (path as NSString).deletingLastPathComponent
-            try? fm.removeItem(atPath: quantDir)
-            pruneRepo((quantDir as NSString).deletingLastPathComponent)
+            let shardDir = (path as NSString).deletingLastPathComponent
+            let set = GgufQuant.shardGroupKey((path as NSString).lastPathComponent)
+            for name in (try? fm.contentsOfDirectory(atPath: shardDir)) ?? [] {
+                var file = name
+                for suffix in [".parts", ".partial"] where file.hasSuffix(suffix) { file.removeLast(suffix.count) }
+                guard GgufQuant.shardCount(forName: file) != nil, GgufQuant.shardGroupKey(file) == set else { continue }
+                try? fm.removeItem(atPath: (shardDir as NSString).appendingPathComponent(name))
+            }
+            guard isSpent(shardDir) else { return !fm.fileExists(atPath: path) }
+            // The repo above a per-quant folder goes too. A parent holding other folders
+            // is an author's, and nothing above a scan root is ours.
+            let parent = (shardDir as NSString).deletingLastPathComponent
+            let isRoot = roots.contains { ($0 as NSString).standardizingPath == (shardDir as NSString).standardizingPath }
+            let hasSiblingFolder = (try? fm.contentsOfDirectory(atPath: parent))?.contains { name in
+                var isDir: ObjCBool = false
+                return name != (shardDir as NSString).lastPathComponent && !name.hasPrefix(".")
+                    && fm.fileExists(atPath: (parent as NSString).appendingPathComponent(name), isDirectory: &isDir)
+                    && isDir.boolValue
+            } ?? true
+            if !isRoot, !hasSiblingFolder { pruneRepo(parent) }
+            pruneRepo(shardDir)
             return !fm.fileExists(atPath: path)
         }
 
