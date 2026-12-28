@@ -11,6 +11,8 @@ const abi = @import("../../abi/plugin.zig");
 const mlx_gguf = @import("../quant/gguf/claim.zig");
 const glm_adapt = @import("../../engines/mlx/load/glm_adapt.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
+const fractional_q4 = @import("../quant/fractional_q4.zig");
+const quant_config = @import("quantization_config.zig");
 const model_discovery = @import("../../host/registry/discovery.zig");
 const model_settings = @import("../../host/registry/model_settings.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
@@ -1102,6 +1104,12 @@ pub const ModelConfig = struct {
     /// Recurrent (SSM / conv) layers beside attention: a cached state restores only at a checkpoint.
     pub fn hasSsmLayers(self: *const ModelConfig) bool {
         return self.has_hybrid_layers or self.full_attention_interval > 0;
+    }
+
+    /// Meta's packed INT4 (the plugin names it): the load repacks it into affine triples.
+    pub fn packedQ4(self: *const ModelConfig) bool {
+        const b = self.plugin orelse return false;
+        return std.mem.eql(u8, b.parsed.weights.quant_layout.slice(), fractional_q4.method);
     }
 
     /// Sliding layers cache a bounded ring of rows, as mlx-lm's `RotatingKVCache`, not every token:
@@ -2767,6 +2775,10 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         config.quant_bits = 4;
         config.quant_group_size = 16;
         config.quant_mode = .nvfp4;
+    }
+    if (quant_config.packedQ4(outer)) {
+        config.quant_bits = 4;
+        config.quant_group_size = fractional_q4.group_size;
     }
 
     // EOS tokens
@@ -4972,6 +4984,7 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     if (config.dist_dsv41) |p| try retainPart(&weights, Dsv41Keep{ .pair = p });
     if (config.dist_shard) |sh| if (!plugin_dist and sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
     if (config.modelopt) try modelopt_pack.adapt(&weights, model_dir, if (config.dist_span) |sp| sp.total else config.num_hidden_layers, config.swiglu_limit > 0.0, config.dist_span, config.dist_shard);
+    if (config.packedQ4()) try fractional_q4.adapt(&weights);
     if (config.dist_shard) |sh| if (!plugin_dist) try shardExperts(&weights, sh, config.modelopt);
     if (config.isDsv41() and !(if (config.dist_dsv41) |p| p.worker else false)) try loadDsv41Residents(io, allocator, &weights, model_dir);
     if (config.isQwen4()) {

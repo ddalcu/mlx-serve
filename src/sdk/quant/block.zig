@@ -6,6 +6,7 @@ const abi = @import("../../abi/quant.zig");
 const common = @import("../../abi/common.zig");
 const fp8_grid = @import("fp8_block128_gemv.zig");
 const json_text = @import("../util/json_text.zig");
+const packed_q4 = @import("../config/quantization_config.zig").packed_q4_method;
 const pack_dir_mod = @import("../util/pack_dir.zig");
 
 const Str = abi.Str;
@@ -47,10 +48,12 @@ pub fn mlxMode(mode: []const u8) bool {
     return false;
 }
 
-/// What the block declares; a ModelOpt block is NVFP4 g16 (its MXFP8 linears resolve per weight).
+/// What the block declares; a ModelOpt block is NVFP4 g16 (its MXFP8 linears resolve per weight), a packed
+/// fractional_q4 one the affine triples its load repacks into (`fractional_q4.zig`).
 pub fn declared(a: std.mem.Allocator, block_json: []const u8) Declared {
     const o = parseObject(a, block_json) orelse return .{};
     if (eqlField(o, "quant_method", "modelopt")) return .{ .bits = 4, .group_size = 16, .mode = "nvfp4" };
+    if (eqlField(o, "quant_method", packed_q4)) return .{ .bits = 4, .group_size = 128 };
     var d: Declared = .{};
     if (uintField(o, "bits")) |b| d.bits = b;
     if (uintField(o, "group_size")) |g| d.group_size = g;
@@ -245,7 +248,7 @@ fn methodIs(block_json: Str, method: []const u8) bool {
 }
 
 fn claimsAffine(block_json: Str, _: Str) callconv(.c) Claim {
-    return if (mlxBlockOf(block_json, &.{"affine"})) .by_type else .no;
+    return if (mlxBlockOf(block_json, &.{"affine"}) or methodIs(block_json, packed_q4)) .by_type else .no;
 }
 
 fn claimsMxfp8(block_json: Str, _: Str) callconv(.c) Claim {

@@ -193,7 +193,9 @@ fn residentModelDiskBytesCore(
         if (try GroupShare.bytes(group_share, model_dir, config, null)) |bytes| return bytes;
     }
     const shards = try shardResidentBytes(allocator, io, model_dir, config);
-    const whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
+    var whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
+    // The repack doubles a packed pack's per-256 scales and offsets: 4 more bytes per 128 bytes of codes.
+    if (config.packedQ4()) whole +|= shards / 32;
     return (try GroupShare.bytes(group_share, model_dir, config, whole)).?;
 }
 
