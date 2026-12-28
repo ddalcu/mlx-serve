@@ -457,3 +457,5 @@ appends the rows to its history (`mtpJoinHistory`); the release drains back to s
 re-seeds (`mtpResumeAfterForced`). The MTP planner's drain skips the per-row guards, so it yields while a window
 holds (`NameWindow.holds`). A turn that never opens a call reads only host-held ids. Guard: `NameWindow` tests,
 `toolNameTick`, `mtpRoundBoundary`, `walkTree`, PLD cut, the `forced span` and DSpark stop/drain tests.
+PLD keeps running after the release, so its round drains the pending state first (`nextPld`): drafting from the
+window's last token forwarded it twice and every PLD tool call came out with `{}` arguments.
