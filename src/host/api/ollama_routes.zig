@@ -306,6 +306,12 @@ const OllamaPullSink = struct {
     headers_sent: bool = false,
     write_failed: bool = false,
 
+    /// The client hung up: the pull ends instead of downloading for nobody.
+    fn gone(impl: *anyopaque) bool {
+        const self: *OllamaPullSink = @ptrCast(@alignCast(impl));
+        return self.write_failed or self.stream.peerClosed();
+    }
+
     fn report(impl: *anyopaque, line: []const u8) void {
         const self: *OllamaPullSink = @ptrCast(@alignCast(impl));
         if (self.quiet) return;
@@ -339,7 +345,7 @@ const OllamaPullSink = struct {
 /// resolver + layout as `mlx-serve pull`), then register-by-path so the
 /// model is immediately loadable by name. Streams NDJSON status lines
 /// unless the client passed `stream:false`.
-fn handleOllamaPull(allocator: std.mem.Allocator, stream: *Conn, body: []const u8) !void {
+pub fn handleOllamaPull(allocator: std.mem.Allocator, stream: *Conn, body: []const u8) !void {
     // No `curl`, no arbitrary-path downloads in the App Store build — the Swift
     // app owns model downloads via URLSession into the container.
     if (@import("build_options").mas) {
@@ -377,13 +383,19 @@ fn handleOllamaPull(allocator: std.mem.Allocator, stream: *Conn, body: []const u
 
     log.info("POST /api/pull {s} -> {s}\n", .{ requested, dest });
     var sink = OllamaPullSink{ .stream = stream, .allocator = allocator, .quiet = !wants_stream };
-    const reporter = cli_mod.Reporter{ .impl = &sink, .reportFn = &OllamaPullSink.report };
+    const reporter = cli_mod.Reporter{ .impl = &sink, .reportFn = &OllamaPullSink.report, .goneFn = &OllamaPullSink.gone };
     if (!cli_mod.modelPresent(stream.io, dest)) {
-        cli_mod.pullRepo(allocator, stream.io, resolved, dest, reporter, false) catch {
+        cli_mod.pullRepo(allocator, stream.io, resolved, dest, reporter, false) catch |err| {
+            if (err == error.PullCancelled) {
+                log.info("POST /api/pull {s} cancelled: the client hung up\n", .{requested});
+                return;
+            }
+            const busy = err == error.PullInFlight;
+            const message = if (busy) "this model is already being pulled" else "pull failed (partials kept — retry to resume)";
             if (sink.headers_sent) {
-                sink.emit("error", "pull failed (partials kept — retry to resume)") catch {};
+                sink.emit("error", message) catch {};
             } else {
-                try sendOllamaError(allocator, stream, "500 Internal Server Error", "pull failed (partials kept — retry to resume)");
+                try sendOllamaError(allocator, stream, if (busy) "409 Conflict" else "500 Internal Server Error", message);
             }
             return;
         };
