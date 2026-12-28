@@ -3132,6 +3132,15 @@ private struct EnginesSectionContent: View {
 
     var body: some View {
         let opts = $appState.serverOptions
+        EngineGroup(name: "Splash", blurb: "Metal 4 + DFlash2 engine for Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, and Flint on M3+ (macOS 26.4+).", boxed: grouped) {
+            if let m = meta["enableSplash"] {
+                SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.enableSplash)) {
+                    Toggle("", isOn: opts.enableSplash)
+                        .labelsHidden()
+                        .toggleStyle(.switch).font(.app(.body))
+                }
+            }
+        }
         EngineGroup(name: "mlx-serve-gguf", blurb: "GGUF files on MLX itself. Experimental.", boxed: grouped) {
             if let m = meta["mlxGguf"] {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.mlxGguf)) {

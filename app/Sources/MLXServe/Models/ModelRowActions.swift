@@ -52,13 +52,24 @@ enum ModelRowActions {
             && [.mlxServe, .custom].contains(model.source)
     }
 
-    /// The live transfer filling this row's folder, keyed the way the pill
-    /// joins a download to a path (`ChatModelPill.isTransfer`).
+    /// The live transfer filling this row's folder, matched by its actual destination
+    /// directory when recorded (covers `destDirOverride` and multi-variant subfolders),
+    /// else by repo id (`ChatModelPill.isTransfer`).
     static func transfer(for model: LocalModel,
                          in downloads: [String: DownloadManager.DownloadState])
         -> (repoId: String, state: DownloadManager.DownloadState)? {
-        downloads
-            .filter { $0.value.status == .downloading && ChatModelPill.isTransfer(of: $0.key, for: model.path) }
+        let rawDir = model.quantFile == nil
+            ? model.path
+            : (model.path as NSString).deletingLastPathComponent
+        let modelDir = (rawDir as NSString).standardizingPath
+        return downloads
+            .filter { repoId, state in
+                guard state.status == .downloading else { return false }
+                if let dest = state.destDir {
+                    return (dest as NSString).standardizingPath == modelDir
+                }
+                return ChatModelPill.isTransfer(of: repoId, for: model.path)
+            }
             .min { $0.key < $1.key }
             .map { ($0.key, $0.value) }
     }

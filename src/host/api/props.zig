@@ -179,11 +179,15 @@ fn embeddedEngineSettings(st: PropsSettings, engine: PropsEngine, engine_mtp: bo
 
 fn propsSettingsFor(io: std.Io, lm: *LoadedModel) PropsSettings {
     const engine: PropsEngine = if (lm.engine) |e| e.kind else .mlx;
-    // The Neural Engine drafts with a DFlash drafter, not an MTP head.
-    const engine_mtp = if (lm.engine) |e| e.kind != .ane and e.caps().drafts else false;
+    // The Neural Engine and Splash draft with DFlash, not an MTP head.
+    const engine_mtp = if (lm.engine) |e| e.kind != .ane and e.kind != .splash and e.caps().drafts else false;
     const gen = sampling.requestProfile(io, lm);
     var out = embeddedEngineSettings(mlxPropsSettingsWithProfile(lm, gen), engine, engine_mtp);
     if (engine == .ane) out.kv_quant = "off";
+    if (engine == .splash) {
+        out.drafter = "dflash";
+        out.kv_quant = "8";
+    }
     return out;
 }
 

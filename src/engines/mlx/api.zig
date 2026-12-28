@@ -212,6 +212,7 @@ fn pairFields(gpa: std.mem.Allocator) ?[]u8 {
 }
 
 fn supportsVideo(lm: *const LoadedModel) bool {
+    if (lm.engine) |e| return e.caps().video;
     const ve = lm.vision_encoder orelse return false;
     if (ve.plugin_media) |p| return p.parsed.caps.video;
     if (ve.radio) |radio| return radio.video_w.ctx != null;
@@ -226,8 +227,8 @@ fn facts(lm: *const LoadedModel, out: *host.Facts) void {
         .has_mtp = lm.mtp != null,
         .has_transformer = lm.transformer != null,
         .module_owned = if (lm.transformer) |t| t.ownsModuleDecodeState() else false,
-        .images = if (lm.vision_encoder) |ve| ve.supportsImages() else false,
-        .audio = if (lm.vision_encoder) |ve| ve.supportsAudio() else false,
+        .images = if (lm.vision_encoder) |ve| ve.supportsImages() else if (lm.engine) |e| e.caps().images else false,
+        .audio = if (lm.vision_encoder) |ve| ve.supportsAudio() else if (lm.engine) |e| e.caps().audio else false,
         // Transcription: Qwen3-ASR's tower, or a speech model's own (its card's ASR recipe, `handleTranscriptions`).
         .hears = if (lm.vision_encoder) |ve| ve.qwen_audio != null or (ve.supportsAudio() and (lm.config.?.speech() != null or lm.config.?.isNemoSpeech())) else false,
         .video = supportsVideo(lm),

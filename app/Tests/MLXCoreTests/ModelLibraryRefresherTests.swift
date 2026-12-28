@@ -93,6 +93,21 @@ final class ModelLibraryRefresherTests: XCTestCase {
         XCTAssertEqual(applied, ["latest"], "a superseded scan must never be applied")
     }
 
+    @MainActor
+    func testRefreshAndWaitAppliesSlowScanBeforeReturning() async {
+        let refresher = ModelLibraryRefresher()
+        var applied: [String] = []
+
+        await refresher.refreshAndWait(inputs: emptyInputs) { _ in
+            Thread.sleep(forTimeInterval: 0.05)
+            return [fakeModel("slow")]
+        } apply: { models in
+            applied = models.map(\.id)
+        }
+
+        XCTAssertEqual(applied, ["slow"], "awaited poll scans must finish and publish instead of being superseded")
+    }
+
     // MARK: - The captured inputs are what the scan reads
 
     func testTheStaticScanUsesOnlyItsCapturedInputs() throws {

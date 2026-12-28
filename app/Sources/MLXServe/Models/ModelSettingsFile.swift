@@ -354,6 +354,10 @@ struct ModelSettingsFile {
         entries[Self.key(path)]
     }
 
+    func hasSettings(for path: String) -> Bool {
+        override(for: path)?.hasSettings ?? false
+    }
+
     /// Another model that already answers to `alias`, if any.
     func pathUsingAlias(_ alias: String, except path: String) -> String? {
         entries.first { $0.key != Self.key(path) && $0.value.alias == alias }?.key

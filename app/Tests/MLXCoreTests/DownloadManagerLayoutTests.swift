@@ -1091,4 +1091,37 @@ final class HuggingFaceRootTests: XCTestCase {
                        "a launch that DOES carry the var is authoritative")
         XCTAssertEqual(merged["HF_TOKEN"], "shell")
     }
+
+    /// Directory scan caching skips recursive directorySize + JSON parsing for settled folders
+    /// while invalidating on file/config edits and bypassing folders with `.partial` files.
+    func testMakeLocalModelsCacheInvalidatesOnChangesAndBypassesPartials() throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("acme/cached-model")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let cfgPath = (dir as NSString).appendingPathComponent("config.json")
+        let shardPath = (dir as NSString).appendingPathComponent("model.safetensors")
+        try #"{"model_type":"qwen3"}"#.write(toFile: cfgPath, atomically: true, encoding: .utf8)
+        try Data(count: 2_000_000).write(to: URL(fileURLWithPath: shardPath))
+
+        let first = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached-model", idKey: "acme/cached-model", source: .mlxServe)
+        let second = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached-model", idKey: "acme/cached-model", source: .mlxServe)
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(first.first?.modelType, "qwen3")
+
+        // Adding a `.partial` file bypasses cache and picks up growing bytes immediately.
+        let partialPath = (dir as NSString).appendingPathComponent("model-00002.safetensors.partial")
+        try Data(count: 100_000).write(to: URL(fileURLWithPath: partialPath))
+        let partial1 = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached-model", idKey: "acme/cached-model", source: .mlxServe)
+        XCTAssertEqual(partial1.first?.defect, .interruptedDownload)
+        try Data(count: 500_000).write(to: URL(fileURLWithPath: partialPath))
+        let partial2 = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached-model", idKey: "acme/cached-model", source: .mlxServe)
+        XCTAssertGreaterThan(partial2.first?.sizeBytes ?? 0, partial1.first?.sizeBytes ?? 0)
+
+        // Removing partial + modifying config.json invalidates settled cache cleanly.
+        try FileManager.default.removeItem(atPath: partialPath)
+        try #"{"model_type":"qwen4_moe"}"#.write(toFile: cfgPath, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: cfgPath)
+        let updated = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached-model", idKey: "acme/cached-model", source: .mlxServe)
+        XCTAssertEqual(updated.first?.modelType, "qwen4_moe")
+        XCTAssertNil(updated.first?.defect)
+    }
 }

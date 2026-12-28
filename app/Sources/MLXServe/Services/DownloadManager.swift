@@ -4,8 +4,14 @@ import AppKit
 @MainActor
 class DownloadManager: ObservableObject {
     @Published var downloads: [String: DownloadState] = [:] {
-        // Any download event can change what is on disk.
-        didSet { readyCache.removeAll() }
+        // Keep readyCache across 250 ms byte-progress ticks while transfers stay `.downloading`,
+        // but still clear on any status transition, addition, removal, or explicit reset (`downloads = [:]`).
+        didSet {
+            let isProgressTick = !downloads.isEmpty
+                && oldValue.count == downloads.count
+                && oldValue.allSatisfy { downloads[$0.key]?.status == .downloading && $0.value.status == .downloading }
+            if !isProgressTick { readyCache.removeAll() }
+        }
     }
     /// New files per checked pack, keyed by repo (`PackUpdateCheck`).
     @Published var packUpdates: [String: PackUpdate] = [:]
@@ -30,7 +36,7 @@ class DownloadManager: ObservableObject {
     /// variant being fetched, never the sibling quants already on disk.
     private var activeVariantDest: [String: String] = [:]
 
-    struct DownloadState {
+    struct DownloadState: Equatable {
         /// Fraction of the WHOLE transfer: bytes banked across every file
         /// divided by the repo's total. There is deliberately no per-file
         /// fraction to render — every bar in the app drew one, so a repo of
@@ -45,6 +51,9 @@ class DownloadManager: ObservableObject {
         var fileIndex: Int = 0
         var fileCount: Int = 0
         var bytesPerSecond: Double = 0
+        /// Actual destination directory the transfer is writing into (may differ from `newLayoutDir`
+        /// when `destDirOverride` or `destRepoId` is used).
+        var destDir: String? = nil
 
         enum Status: Equatable {
             case idle, downloading, paused, completed, failed
@@ -62,6 +71,14 @@ class DownloadManager: ObservableObject {
         var percentFormatted: String {
             String(format: "%.0f%%", progress * 100)
         }
+    }
+
+    /// Mutate one `DownloadState` in a single `@Published` dictionary write so multi-field
+    /// updates emit one SwiftUI invalidation instead of N.
+    private func updateDownload(_ repoId: String, _ mutate: (inout DownloadState) -> Void) {
+        guard var state = downloads[repoId] else { return }
+        mutate(&state)
+        if state != downloads[repoId] { downloads[repoId] = state }
     }
 
     /// Where new downloads land. `~/.mlx-serve/models` unless the user has
@@ -855,7 +872,7 @@ class DownloadManager: ObservableObject {
         // model to every resolver (live 2026-08-08).
         let destDir = destDirOverride ?? newLayoutDir(for: destRepoId ?? repoId)
 
-        downloads[repoId] = DownloadState(status: .downloading, statusText: "Fetching file list...")
+        downloads[repoId] = DownloadState(status: .downloading, statusText: "Fetching file list...", destDir: destDir)
 
         do {
             // `?recursive=true` so the listing includes nested sidecars — most
@@ -925,19 +942,24 @@ class DownloadManager: ObservableObject {
                    let existingSize = attrs[.size] as? Int64,
                    existingSize == fileSize && fileSize > 0 {
                     downloadedSize += fileSize
-                    downloads[repoId]?.progress = totalSize > 0 ? Double(downloadedSize) / Double(totalSize) : 0
-                    downloads[repoId]?.statusText = "Skipped \(filePath) (exists)"
-                    downloads[repoId]?.fileIndex = idx + 1
-                    downloads[repoId]?.fileCount = neededFiles.count
+                    let progress = totalSize > 0 ? Double(downloadedSize) / Double(totalSize) : 0
+                    updateDownload(repoId) {
+                        $0.progress = progress
+                        $0.statusText = "Skipped \(filePath) (exists)"
+                        $0.fileIndex = idx + 1
+                        $0.fileCount = neededFiles.count
+                    }
                     continue
                 }
 
                 let sizeStr = formatBytes(fileSize)
-                downloads[repoId]?.currentFile = (filePath as NSString).lastPathComponent
-                downloads[repoId]?.fileIndex = idx + 1
-                downloads[repoId]?.fileCount = neededFiles.count
-                downloads[repoId]?.bytesPerSecond = 0
-                downloads[repoId]?.statusText = "\(filePath) (\(sizeStr))"
+                updateDownload(repoId) {
+                    $0.currentFile = (filePath as NSString).lastPathComponent
+                    $0.fileIndex = idx + 1
+                    $0.fileCount = neededFiles.count
+                    $0.bytesPerSecond = 0
+                    $0.statusText = "\(filePath) (\(sizeStr))"
+                }
 
                 let fileURL = Self.hubURL("/\(repoId)/resolve/main/\(filePath)")!
                 let maxRetries = 20
@@ -1064,9 +1086,11 @@ class DownloadManager: ObservableObject {
     private func endPaused(_ key: String, repos: [String]) -> Bool {
         guard pausing.remove(key) != nil else { return false }
         for repo in repos where downloads[repo]?.status == .downloading {
-            downloads[repo]?.status = .paused
-            downloads[repo]?.bytesPerSecond = 0
-            downloads[repo]?.statusText = "Paused"
+            updateDownload(repo) {
+                $0.status = .paused
+                $0.bytesPerSecond = 0
+                $0.statusText = "Paused"
+            }
         }
         return true
     }
@@ -1779,7 +1803,7 @@ class DownloadManager: ObservableObject {
     func downloadGguf(repoId: String, files shards: [String], destDirOverride: String? = nil) async {
         let destDir = destDirOverride ?? newLayoutDir(for: repoId)
         let primaryName = ((shards.first ?? "") as NSString).lastPathComponent
-        downloads[repoId] = DownloadState(status: .downloading, statusText: "Fetching \(primaryName)...")
+        downloads[repoId] = DownloadState(status: .downloading, statusText: "Fetching \(primaryName)...", destDir: destDir)
 
         do {
             try FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
@@ -1943,9 +1967,12 @@ class DownloadManager: ObservableObject {
             // `fileBytesTotal` includes bytes resumed from a previous run, so
             // this is the whole transfer's position, not this session's.
             let overallDownloaded = baseDownloaded + fileBytesTotal
+            let progress = totalSize > 0 ? Double(overallDownloaded) / Double(totalSize) : 0
             Task { @MainActor [weak self] in
-                self?.downloads[repoId]?.bytesPerSecond = speed
-                self?.downloads[repoId]?.progress = totalSize > 0 ? Double(overallDownloaded) / Double(totalSize) : 0
+                self?.updateDownload(repoId) {
+                    $0.bytesPerSecond = speed
+                    $0.progress = progress
+                }
             }
         }
         try await downloader.run()
@@ -1989,9 +2016,71 @@ class DownloadManager: ObservableObject {
     /// downloaded two of.
     ///
     /// `nonisolated` + static so it's testable against a temp dir.
+    private struct DirScanKey: Hashable {
+        let resolved: String
+        let displayName: String
+        let idKey: String
+        let source: LocalModelSource
+    }
+
+    private struct DirScanStamp: Equatable {
+        let dirMtime: TimeInterval
+        let configMtime: TimeInterval
+        let drafterMtime: TimeInterval
+        let mtpMtime: TimeInterval
+        let entryCount: Int
+    }
+
+    private final class DirScanCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [DirScanKey: (stamp: DirScanStamp, models: [LocalModel])] = [:]
+
+        func get(_ key: DirScanKey, stamp: DirScanStamp) -> [LocalModel]? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let hit = entries[key], hit.stamp == stamp else { return nil }
+            return hit.models
+        }
+
+        func set(_ key: DirScanKey, stamp: DirScanStamp, models: [LocalModel]) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries.count > 1024 { entries.removeAll(keepingCapacity: true) }
+            entries[key] = (stamp, models)
+        }
+    }
+
+    private nonisolated static let dirScanCache = DirScanCache()
+
+    private nonisolated static func modTime(_ path: String) -> TimeInterval {
+        ((try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+    }
+
     nonisolated static func makeLocalModels(atDir dirPath: String, displayName: String, idKey: String, source: LocalModelSource) -> [LocalModel] {
         let resolved = (dirPath as NSString).resolvingSymlinksInPath
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: resolved)) ?? []
+        let hasPartial = entries.contains { $0.hasSuffix(".partial") || $0.hasSuffix(".incomplete") }
+        let cacheKey = DirScanKey(resolved: resolved, displayName: displayName, idKey: idKey, source: source)
+        let stamp: DirScanStamp? = hasPartial ? nil : DirScanStamp(
+            dirMtime: modTime(resolved),
+            configMtime: modTime((resolved as NSString).appendingPathComponent("config.json")),
+            drafterMtime: modTime((resolved as NSString).appendingPathComponent("drafter")),
+            mtpMtime: modTime((resolved as NSString).appendingPathComponent("mtp")),
+            entryCount: entries.count
+        )
+        if let stamp, let cached = dirScanCache.get(cacheKey, stamp: stamp) {
+            return cached
+        }
+        let result = scanLocalModelsUncached(resolved: resolved, entries: entries,
+                                             displayName: displayName, idKey: idKey, source: source)
+        if let stamp { dirScanCache.set(cacheKey, stamp: stamp, models: result) }
+        return result
+    }
+
+    private nonisolated static func scanLocalModelsUncached(
+        resolved: String, entries: [String],
+        displayName: String, idKey: String, source: LocalModelSource
+    ) -> [LocalModel] {
 
         // GGUF: one entry per servable quant (SHARD GROUP), sorted so the order
         // is stable across filesystems. `ggufQuantPaths` walks subfolders (so a
@@ -2260,7 +2349,7 @@ class DownloadManager: ObservableObject {
             toolRoots: ToolModelRoots.detected(lmStudioRoot: lmStudioRoot).orderedWithSource
                 .map { LocalScanInputs.ToolRoot(path: $0.path, source: $0.source) },
             inFlightDirs: Set(downloads.filter { $0.value.status == .downloading }
-                .map { (newLayoutDir(for: $0.key) as NSString).standardizingPath })
+                .map { (($0.value.destDir ?? newLayoutDir(for: $0.key)) as NSString).standardizingPath })
         )
     }
 

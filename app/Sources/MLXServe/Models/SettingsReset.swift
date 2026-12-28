@@ -124,6 +124,7 @@ enum SettingsReset {
 
         case .engines:
             return [
+                f("enableSplash") { $0.enableSplash = $1.enableSplash },
                 f("mlxGguf") { $0.mlxGguf = $1.mlxGguf },
                 f("llamaKvQuant") { $0.llamaKvQuant = $1.llamaKvQuant },
                 f("llamaCacheEntries") { $0.llamaCacheEntries = $1.llamaCacheEntries },

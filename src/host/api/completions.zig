@@ -443,7 +443,7 @@ fn handleNonStreamingCompletion(
     // Every failure class propagates to the surface's one error arm (`sendGenerationError`), shared with the streaming twin.
     var watch: StopWatch = .{ .stops = stop_sequences };
     defer watch.deinit(allocator);
-    var result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, cache_key, .{}, logprobs_n, prompt_logprobs, null, null, .text, &watch, stream);
+    var result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, &.{}, cache_key, .{}, logprobs_n, prompt_logprobs, null, null, .text, &watch, stream);
     _ = &result;
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);

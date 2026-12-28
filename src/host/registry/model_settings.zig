@@ -17,7 +17,7 @@ const parseSizeArg = @import("../cli/cli.zig").parseSizeArg;
 
 /// What can serve a model; the per-model `engine` setting (Model Settings' engine picker) and each
 /// `/v1/models` row's `engines` use these names. No setting leaves the choice to the server.
-pub const Engine = enum { mlx, ane, llama };
+pub const Engine = enum { mlx, ane, llama, splash };
 pub const Qwen4Mode = @import("../../sdk/blocks/dit/w8a8.zig").Qwen4Mode;
 
 pub const Override = struct {
@@ -65,8 +65,16 @@ pub const Override = struct {
     pub fn aneChoice(o: Override) ?bool {
         return switch (o.engine orelse return o.ane) {
             .ane => true,
-            .mlx => false,
+            .mlx, .splash => false,
             .llama => o.ane,
+        };
+    }
+
+    /// Whether the model runs on Splash: `true` for `"splash"`, `false` when another engine is pinned, null for auto.
+    pub fn splashChoice(o: Override) ?bool {
+        return switch (o.engine orelse return null) {
+            .splash => true,
+            .mlx, .ane, .llama => false,
         };
     }
 
@@ -74,7 +82,7 @@ pub const Override = struct {
     pub fn ggufEngine(o: Override) ?engine_pick.Engine {
         return switch (o.engine orelse return null) {
             .llama => .llama,
-            .mlx, .ane => null,
+            .mlx, .ane, .splash => null,
         };
     }
 
@@ -1016,6 +1024,12 @@ test "model_settings: engine names an engine; it outranks the ane switch and for
     try std.testing.expect(s.lookup(t, "/m/e").isEmpty());
     try std.testing.expect(s.lookup(t, "/m/f").isEmpty());
     try std.testing.expectEqual(@as(?bool, true), s.lookup(t, "/m/g").aneChoice());
+    try std.testing.expectEqual(@as(?bool, null), s.lookup(t, "/m/g").splashChoice());
+    try std.testing.expectEqual(@as(?bool, false), s.lookup(t, "/m/b").splashChoice());
+    var sp = try parse(std.testing.allocator, "{\"\\/m\\/s\": {\"engine\": \"splash\"}}");
+    defer sp.deinit();
+    try std.testing.expectEqual(@as(?bool, true), sp.lookup(t, "/m/s").splashChoice());
+    try std.testing.expectEqual(@as(?bool, false), sp.lookup(t, "/m/s").aneChoice());
 }
 
 test "qwen4 W8A8 settings select a per-model mode" {

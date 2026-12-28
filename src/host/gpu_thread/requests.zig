@@ -58,6 +58,7 @@ pub const LoadRequest = struct {
     /// `--ane-prefill` survives cold loads (the flag-eater class).
     ane_prefill: bool = false,
     ane: bool = false,
+    splash: bool = true,
     ane_slots: u32 = 1,
     ane_chunk_resolver: ?*const fn (*model_mod.ModelConfig) u32 = null,
     ane_headroom_resolver: ?*const fn (*const model_mod.ModelConfig, u32) u64 = null,

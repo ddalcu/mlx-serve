@@ -2053,6 +2053,10 @@
 "GGUF files on MLX itself. Experimental." = "MLX에서 직접 실행하는 GGUF 파일입니다. 실험적 기능입니다.";
 "Serves every other .gguf file. Its own kernels and KV layout, so the MLX rows do not apply." = "그 밖의 모든 .gguf 파일을 실행합니다. 자체 커널과 KV 레이아웃을 쓰므로 MLX 항목은 적용되지 않습니다.";
 "Serve GGUF files on MLX (experimental)" = "MLX에서 GGUF 파일 실행(실험적)";
+"Use Splash engine (Metal 4 + DFlash2)" = "Splash 엔진 사용(Metal 4 + DFlash2)";
+"Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off to run everything on MLX." = "macOS 26.4 이상이 설치된 M3 이상 Mac에서 지원 모델(Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint)을 Splash로 실행합니다. 끄면 모든 모델을 MLX로 실행합니다.";
+"Metal 4 + DFlash2 engine for Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, and Flint on M3+ (macOS 26.4+)." = "M3 이상(macOS 26.4 이상)에서 Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint를 실행하는 Metal 4 + DFlash2 엔진입니다.";
+"Splash (Metal 4)" = "Splash (Metal 4)";
 "Open %@ in Decisions" = "의사결정에서 %@ 열기";
 "Refer to the pictures by number — the source is image 1, references follow in order: “replace the face of the man in image 1 with the face from image 2”. Click a picture to drop its name into the prompt." = "그림은 번호로 지칭하세요 — 원본이 image 1이고 참조 그림이 순서대로 이어집니다: “replace the face of the man in image 1 with the face from image 2”. 그림을 클릭하면 그 이름이 프롬프트에 삽입됩니다.";
 "Requires the fx CLI: https://fx.sh" = "fx CLI가 필요합니다: https://fx.sh";
@@ -2661,3 +2665,9 @@
 "Copy Command" = "명령어 복사";
 "Pairing code" = "페어링 코드";
 "🔒 Send me the pairing code shown in MLX-Serve → Settings → Messaging to lock this bot to your chat." = "🔒 이 봇을 내 채팅에 고정하려면 MLX-Serve → 설정 → 메시징에 표시된 페어링 코드를 보내세요.";
+"Bundled Metal 4 + DFlash2 engine for supported models on M3+ Macs running macOS 26.4+." = "macOS 26.4+ 및 M3 이상 Mac에서 지원 모델을 실행하는 내장 Metal 4 + DFlash2 엔진입니다.";
+"What serves this model; Automatic leaves it to the server. Splash runs supported models on Metal 4 with DFlash2; Neural Engine leaves the GPU free (text only; first load compiles for minutes)." = "이 모델을 실행할 엔진입니다. 자동은 서버가 결정합니다. Splash는 지원 모델을 Metal 4와 DFlash2로 실행하고, Neural Engine은 GPU를 비워 둡니다(텍스트 전용, 첫 로드 시 몇 분간 컴파일).";
+"Resuming…" = "이어받는 중…";
+"%lld rule" = "규칙 %lld개";
+"%lld rules" = "규칙 %lld개";
+"Invalid" = "잘못됨";

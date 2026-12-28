@@ -264,6 +264,9 @@ struct ServerOptions: Codable, Equatable {
     var osReserveGiB: Int? = nil
 
     // MARK: Engines
+    /// Splash Metal 4 + DFlash2 engine on M3+ / macOS 26.4+. Default ON, mirroring
+    /// main.zig (`launch().splash = true`); emits `--no-splash` only when turned off.
+    var enableSplash: Bool = true
     /// `--mlx-gguf`. EXPERIMENTAL: lib/mlx-serve-gguf claims the `.gguf` files
     /// it can serve on MLX itself; the rest still go to llama.cpp. Off,
     /// mirroring main.zig `mlx_gguf_enabled = false`.
@@ -650,6 +653,7 @@ struct ServerOptions: Codable, Equatable {
         llamaCacheEntries == other.llamaCacheEntries &&
         llamaMtpDrafts == other.llamaMtpDrafts &&
         llamaUbatch == other.llamaUbatch &&
+        enableSplash == other.enableSplash &&
         mlxGguf == other.mlxGguf &&
         tokenizeCacheEntries == other.tokenizeCacheEntries &&
         prefillChunk == other.prefillChunk
@@ -932,6 +936,9 @@ struct ServerOptions: Codable, Equatable {
         if let gib = osReserveGiB {
             args += ["--os-reserve-gib", "\(gib)"]
         }
+        if !enableSplash {
+            args += ["--no-splash"]
+        }
         if mlxGguf {
             args += ["--mlx-gguf"]
         }
@@ -1134,6 +1141,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaCacheEntries) { llamaCacheEntries = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaMtpDrafts) { llamaMtpDrafts = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaUbatch) { llamaUbatch = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .enableSplash) { enableSplash = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .mlxGguf) { mlxGguf = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .tokenizeCacheEntries) { tokenizeCacheEntries = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .prefillChunk) { prefillChunk = v }
@@ -1453,6 +1461,10 @@ extension ServerOptions {
         "skipMemPreflight": .init(
             title: "Skip memory pre-flight check",
             explainer: "Load models even when memory looks too low, which can crash the server.",
+            needsRestart: true),
+        "enableSplash": .init(
+            title: "Use Splash engine (Metal 4 + DFlash2)",
+            explainer: "Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off to run everything on MLX.",
             needsRestart: true),
         "mlxGguf": .init(
             title: "Serve GGUF files on MLX (experimental)",

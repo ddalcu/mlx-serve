@@ -12,6 +12,7 @@ const stub_cache = @import("../registry/stub_cache.zig");
 const gen = @import("../media_jobs/gen.zig");
 const served = @import("../engines/served.zig");
 const ane_rt = @import("../../engines/ane/rt.zig");
+const splash_engine = @import("../../engines/splash/engine.zig");
 const outside = @import("../plugins/loader.zig");
 
 pub const Engine = @import("../registry/model_settings.zig").Engine;
@@ -43,8 +44,13 @@ pub fn enginesFor(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mo
         return set;
     }
     set.insert(.mlx);
-    if (modality.fromType(model_type) == null and ane_rt.available() and
-        accepts(served.table(.ane).?.probe, path)) set.insert(.ane);
+    if (modality.fromType(model_type) == null) {
+        if (ane_rt.available() and accepts(served.table(.ane).?.probe, path)) set.insert(.ane);
+        var sv: abi.Verdict = .{};
+        const l = @import("../http/server.zig").launch();
+        const launch_drafter: ?[]const u8 = if (l.drafter_dir.len > 0) l.drafter_dir else null;
+        if (splash_engine.probeWithRoots(path, "", launch_drafter, l.modelRoots(), &sv)) set.insert(.splash);
+    }
     return set;
 }
 
@@ -79,9 +85,11 @@ pub fn write(allocator: std.mem.Allocator, out: *std.ArrayList(u8), chat_ctx: ?u
 /// The facts of one registry entry, its engines answered once (`LoadedModel.engines`). Registry mutex held.
 pub fn forEntry(allocator: std.mem.Allocator, io: std.Io, entry: anytype, model_type: []const u8, chat_ctx: ?u64, mlx_gguf: bool) ![]u8 {
     if (entry.engines == null) entry.engines = enginesFor(io, allocator, entry.path, model_type, mlx_gguf).bits.mask;
+    var set: Engines = .{ .bits = .{ .mask = @intCast(entry.engines.?) } };
+    if (entry.engine) |eng| if (eng.kind == .splash) set.insert(.splash);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try write(allocator, &out, chat_ctx, modalityName(io, entry.path, model_type), .{ .bits = .{ .mask = @intCast(entry.engines.?) } }, outside.servingName(io, entry.path), stub_cache.peek(io, entry.path).expert_bank);
+    try write(allocator, &out, chat_ctx, modalityName(io, entry.path, model_type), set, outside.servingName(io, entry.path), stub_cache.peek(io, entry.path).expert_bank);
     return out.toOwnedSlice(allocator);
 }
 

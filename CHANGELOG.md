@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Supported MLX models (text and vision) can run on Splash (Metal 4 + DFlash2) on M3+ Macs running macOS 26.4+** when bundled, with a server-wide toggle (`--no-splash`, Settings → Engines → Splash), a per-model engine picker (`Splash (Metal 4)` / `MLX (GPU)`), colored tray and My Models badges (`Splash`, `Sushi`, `ANE`), and unified `abi.Engine` image plumbing ready for embedded engines (Splash today, Sushi once its dylib exposes `media_rows`).
+- **My Models: clicking Size on Disk or Model sorts each group**, resuming an interrupted download shows progress right away instead of staying stuck on `Interrupted`, and large libraries no longer re-read `model-settings.json` per row or stall background rescans.
+- **Chat model selector (`⌘L` / composer pill): smoother hover on large libraries and a per-row Model Settings button** (blue when overrides are saved), and Model Settings collapses **Generation defaults** by default.
+- **Lower idle and streaming CPU in the macOS app**: settled Markdown blocks stay cached while replies stream, settled model folders skip repeated full-disk size crawls during downloads, and status/download polls coalesce redundant redraws.
+
 - **Several machines can share a prefix cache through Valkey or Redis** (`--prefix-cache-valkey`, trusted networks only): a prompt one has already processed starts much faster on another.
 - **Phonon speech runs on the CPU, beside the GPU's work**: a chat with 12 listeners loses about 3% of its speed instead of 14%, and 12 voices at once are spoken twice as fast (M5 Ultra).
 

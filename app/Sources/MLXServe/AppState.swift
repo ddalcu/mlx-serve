@@ -919,6 +919,14 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Awaited variant for polling loops so a scan slower than the poll interval finishes
+    /// and publishes before the next tick starts.
+    func refreshModelsAndWait() async {
+        await libraryRefresher.refreshAndWait(inputs: downloads.scanInputs()) { [weak self] models in
+            self?.adoptDiscoveredModels(models)
+        }
+    }
+
     private func adoptDiscoveredModels(_ models: [LocalModel]) {
         scannedModels = models
         localModels = LocalModel.withServedModalities(models, rows: server.allModels)

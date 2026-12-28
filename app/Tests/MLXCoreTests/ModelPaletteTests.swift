@@ -328,4 +328,29 @@ final class ModelPaletteTests: XCTestCase {
         server.allModels = []
         XCTAssertNil(server.chatGLP)
     }
+
+    func testGroupedPreservesFlatIndicesAndLocalPathsOnlyForLocalModels() {
+        let rows = ModelPalette.rows(local: [
+            local("a/one", source: .mlxServe),
+            local("b/two", source: .custom),
+            local("c/three", source: .custom),
+        ], lan: [lan("remote@studio", peer: "studio")])
+
+        XCTAssertEqual(rows.map(\.localPath), ["/models/a/one", "/models/b/two", "/models/c/three", nil])
+
+        let sections = ModelPalette.grouped(rows)
+        XCTAssertEqual(sections.map(\.section), [
+            LocalModelSource.mlxServe.sectionTitle,
+            LocalModelSource.custom.sectionTitle,
+            ModelPalette.networkSection,
+        ])
+        XCTAssertEqual(sections.flatMap { $0.entries.map(\.index) }, [0, 1, 2, 3])
+
+        var file = ModelSettingsFile()
+        var o = ModelOverride()
+        o.ctxSize = 32768
+        file.set(o, for: "/models/b/two")
+        XCTAssertFalse(file.hasSettings(for: "/models/a/one"))
+        XCTAssertTrue(file.hasSettings(for: "/models/b/two"))
+    }
 }

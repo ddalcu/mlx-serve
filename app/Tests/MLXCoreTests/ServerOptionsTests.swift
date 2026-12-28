@@ -782,6 +782,25 @@ extension ServerOptionsTests {
         XCTAssertTrue(opts.toCLIArgs().contains("--mlx-gguf"))
     }
 
+    func testSplashDefaultsOnAndEmitsNoSplashWhenOff() throws {
+        // Mirrors main.zig `launch().splash = true`: default omits the flag; turning off emits `--no-splash`.
+        XCTAssertTrue(ServerOptions().enableSplash)
+        XCTAssertFalse(ServerOptions().toCLIArgs().contains("--no-splash"))
+        var opts = ServerOptions()
+        opts.enableSplash = false
+        XCTAssertTrue(opts.toCLIArgs().contains("--no-splash"))
+        let data = try JSONEncoder().encode(opts)
+        let decoded = try JSONDecoder().decode(ServerOptions.self, from: data)
+        XCTAssertFalse(decoded.enableSplash)
+
+        let info = ModelInfo(name: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", quantBits: 4, layers: 40,
+                             hiddenSize: 2048, vocabSize: 248320, contextLength: 1048576,
+                             modelMaxTokens: 1048576, engineName: "splash")
+        XCTAssertEqual(info.engine, .splash)
+        XCTAssertEqual(info.engineBadge, "Splash")
+        XCTAssertFalse(ServerEngine.splash.isMlxPath)
+    }
+
     func testAStaleSsdStreamingKeyStillDecodes() throws {
         // A settings file saved while the ds4 engine shipped carries the key; it must not fail the load.
         let json = #"{"ssdStreaming": true, "mlxGguf": true}"#.data(using: .utf8)!

@@ -15,7 +15,7 @@ const metrics_mod = @import("../metrics/metrics.zig");
 
 /// Which engine serves an opened model: the Model Settings `engine` spellings, and `plugin` (an outside engine plugin,
 /// for the models it names; never a setting). `.mlx` has no table here.
-pub const Kind = enum { mlx, ane, llama, sushi, plugin };
+pub const Kind = enum { mlx, ane, llama, sushi, splash, plugin };
 
 /// The table serving `kind`; null for MLX, an outside plugin's (`loader.engineFor`) and an engine this build leaves out.
 pub fn table(kind: Kind) ?*const abi.Engine {
@@ -24,6 +24,7 @@ pub fn table(kind: Kind) ?*const abi.Engine {
         .llama => if (build_options.llama_engine) &@import("../../engines/llama/engine.zig").table else null,
         .ane => &@import("../../engines/ane/engine.zig").table,
         .sushi => @import("sushi.zig").table(),
+        .splash => &@import("../../engines/splash/engine.zig").table,
     };
 }
 
@@ -34,6 +35,7 @@ pub fn displayName(kind: Kind) []const u8 {
         .llama => "the embedded llama.cpp engine (GGUF)",
         .ane => "the Neural Engine",
         .sushi => "Sushi (STQ)",
+        .splash => "Splash (Metal 4)",
         .plugin => "an outside engine plugin",
     };
 }
@@ -47,6 +49,11 @@ pub fn fromGguf(e: engine_pick.Engine) Kind {
 /// Whether an MLX pack asks for the Neural Engine: its `ane` setting, else `--ane`.
 pub fn aneWanted(config: anytype, flag: bool) bool {
     return config.ane_override orelse flag;
+}
+
+/// Whether a pack asks for Splash: its `engine` setting, else `--no-splash` (default on).
+pub fn splashWanted(config: anytype, flag: bool) bool {
+    return config.splash_override orelse flag;
 }
 
 /// What the host's metrics sum across the engines beside MLX: requests not yet prefilled, their prompt tokens
@@ -126,7 +133,7 @@ pub const Served = struct {
             log.err("[{s}] engine open failed: {s}\n", .{ @tagName(kind), abi.items(u8, v.why) });
             return openError(abi.items(u8, v.why));
         };
-        if ((kind == .plugin or kind == .sushi) and (s.info.threading != .own_thread or t.step != null)) {
+        if ((kind == .plugin or kind == .sushi or kind == .splash) and (s.info.threading != .own_thread or t.step != null)) {
             log.err("[plugin] {s}: an outside engine runs its own runtime on its own thread (`Threading.own_thread`)\n", .{abi.items(u8, s.info.name)});
             t.close(s.handle);
             return error.EngineNotOwnThread;

@@ -52,8 +52,15 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
         if (!sm.found) return null;
         in.model_max = if (sm.served_pack) sm.context_cap else sm.max_position_embeddings;
         const ane = served.table(.ane).?;
+        const splash = served.table(.splash).?;
+        const launch_cfg = @import("../http/server.zig").launch();
         var v: abi.Verdict = .{};
-        if ((ov.aneChoice() orelse @import("../http/server.zig").launch().ane) and ane.probe(abi.span(u8, path), .{}, &v)) {
+        if ((ov.splashChoice() orelse launch_cfg.splash) and
+            @import("../../engines/splash/engine.zig").probeWithRoots(path, "", ov.drafter, launch_cfg.modelRoots(), &v))
+        {
+            in.runtime = .outside;
+            in.runtime_limit = engineAnswer(splash, path, owner.decide(in).manualTokens());
+        } else if ((ov.aneChoice() orelse launch_cfg.ane) and ane.probe(abi.span(u8, path), .{}, &v)) {
             in.runtime = .ane;
             in.runtime_limit = engineAnswer(ane, path, owner.decide(in).manualTokens());
         } else if (sm.streamed or (sm.experts_stream and ov.stream_experts != null)) {

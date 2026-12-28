@@ -39,6 +39,24 @@ final class ModelRowActionsTests: XCTestCase {
         XCTAssertNil(ModelRowActions.transfer(for: m, in: ["ddalcu/Q-4bit": done]))
     }
 
+    /// A resumed download writing via `destDirOverride` matches its exact folder on disk
+    /// (and never falsely matches a sibling copy with the same repo name in another root).
+    func testTransferMatchesExactDestDirWhenRecorded() {
+        let homeCopy = LocalModel(id: "mlxServe:Jundot/Q", name: "Jundot/Q",
+                                  path: "/Users/x/.mlx-serve/models/Jundot/Q",
+                                  sizeFormatted: "4.6 GB", modelType: "qwen4_moe", source: .mlxServe, kind: .base,
+                                  defect: .interruptedDownload)
+        let extCopy = LocalModel(id: "custom:Jundot/Q", name: "Jundot/Q",
+                                 path: "/Volumes/4TB/models/Jundot/Q",
+                                 sizeFormatted: "4.6 GB", modelType: "qwen4_moe", source: .custom, kind: .base,
+                                 defect: .interruptedDownload)
+        let state = DownloadManager.DownloadState(progress: 0.2, status: .downloading, statusText: "Resuming…",
+                                                  destDir: "/Users/x/.mlx-serve/models/Jundot/Q")
+        XCTAssertEqual(ModelRowActions.transfer(for: homeCopy, in: ["Jundot/Q": state])?.repoId, "Jundot/Q")
+        XCTAssertNil(ModelRowActions.transfer(for: extCopy, in: ["Jundot/Q": state]),
+                     "exact destDir must not claim a different root's copy")
+    }
+
     /// Our own tree: trash from the start, no lock to click.
     /// An unfinished download we own can be resumed from its row; a folder another tool owns, a complete
     /// model, a folder with no weights at all, or one still downloading cannot.

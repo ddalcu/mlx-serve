@@ -107,11 +107,13 @@ const formatLogprobsObject = @import("logprobs.zig").formatLogprobsObject;
 const parseKvQuantOverride = @import("sampling.zig").parseKvQuantOverride;
 const MropeData = @import("../media/encode.zig").MropeData;
 const MultimodalPrompt = @import("../media/encode.zig").MultimodalPrompt;
+const lmAcceptsMedia = @import("../media/encode.zig").lmAcceptsMedia;
 const prepareMultimodalPrompt = @import("../media/encode.zig").prepareMultimodalPrompt;
 const multimodalFailure = @import("../media/encode.zig").multimodalFailure;
 const parseAudioInput = @import("../media/encode.zig").parseAudioInput;
 const AUDIO_DECODE_REJECT = @import("../media/request_media.zig").AUDIO_DECODE_REJECT;
-const visionPreprocFromConfig = @import("../media/prepare.zig").visionPreprocFromConfig;
+const visionPreprocFor = @import("../media/prepare.zig").visionPreprocFor;
+const abi = @import("../../abi/engine.zig");
 const RequestMedia = @import("../media/request_media.zig").RequestMedia;
 const appendImageUrlContent = @import("../media/request_media.zig").appendImageUrlContent;
 const IMAGE_DECODE_REJECT = @import("../media/request_media.zig").IMAGE_DECODE_REJECT;
@@ -250,7 +252,7 @@ pub fn handleChatCompletions(
                             continue;
                         };
                         const n = media.images(img_slot).items.len;
-                        if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFromConfig(config), &media.budget)) image_decode_failed = true;
+                        if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFor(lm, config), &media.budget)) image_decode_failed = true;
                         for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
                     } else if (std.mem.eql(u8, ptype.string, "video_url")) {
                         // A video is, on the wire, an ordered array of already-
@@ -267,7 +269,7 @@ pub fn handleChatCompletions(
                             if (f == .string) frame_urls.append(allocator, f.string) catch continue;
                         }
                         const before = media.videos(vid_slot).items.len;
-                        appendVideoUrlContent(allocator, media.videos(vid_slot), frame_urls.items, visionPreprocFromConfig(config), &media.budget);
+                        appendVideoUrlContent(allocator, media.videos(vid_slot), frame_urls.items, visionPreprocFor(lm, config), &media.budget);
                         // The rate the client sampled the frames at (a plugin tower's timestamps read it).
                         if (vid_obj.object.get("fps")) |f| if (media.videos(vid_slot).items.len > before) {
                             const rate: f64 = switch (f) {
@@ -749,7 +751,7 @@ pub fn handleChatCompletions(
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
         return;
     };
-    if (lm.vision_encoder == null) {
+    if (!lmAcceptsMedia(lm)) {
         if (mediaRejectReason(messages.items, continue_final)) |reason| {
             log.warn("POST /v1/chat/completions -> 400 ({s})\n", .{reason});
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -823,7 +825,7 @@ pub fn handleChatCompletions(
     }
     var mm: MultimodalPrompt = .{};
     defer mm.deinit(allocator);
-    if (lm.vision_encoder != null) {
+    if (lmAcceptsMedia(lm)) {
         mm = prepareMultimodalPrompt(allocator, lm, config, messages.items, &prompt_ids_raw) catch |err| {
             allocator.free(prompt_ids_raw);
             const f = multimodalFailure(err);
@@ -985,18 +987,18 @@ pub fn handleChatCompletions(
     const sub_mrope = mm.mrope;
     mm.mrope = .{}; // ownership transferred to the sub-handler → slot
     if (is_stream and speech_ask != null) {
-        speech_stream.handle(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, model_name, include_usage, if (has_tools) tools_json else null, allow_parallel_tools, sub_ve, mm.media, cache_key, sub_mrope, tokenize_ns) catch |err| {
+        speech_stream.handle(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, model_name, include_usage, if (has_tools) tools_json else null, allow_parallel_tools, sub_ve, mm.media, mm.engine_media, cache_key, sub_mrope, tokenize_ns) catch |err| {
             logStreamError(err);
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else if (is_stream) {
-        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, include_usage, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, return_progress) catch |err| {
+        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, include_usage, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, return_progress) catch |err| {
             logStreamError(err);
             // One mapping with the non-streaming arm: an HTTP status before the SSE head, an SSE `error` event after.
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else {
-        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, speech_ask) catch |err| {
+        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, speech_ask) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };
@@ -1097,6 +1099,7 @@ fn handleNonStreamingGeneration(
     allow_batch_mtp: bool,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     cache_key: u64,
     mrope: MropeData,
     /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
@@ -1146,7 +1149,7 @@ fn handleNonStreamingGeneration(
     var watch = StopWatch.forChat(stop_sequences, rp, enable_thinking, has_tools, sampling);
     defer watch.deinit(allocator);
     // A spoken reply's frames are not its text.
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, logprobs_n, false, kv_quant_override, kv_attn_explicit, if (speech != null) .{ .speech = .{} } else if (rp.atomic.active()) .token_ids else .text, if (speech != null) null else &watch, stream);
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, engine_media, cache_key, mrope, logprobs_n, false, kv_quant_override, kv_attn_explicit, if (speech != null) .{ .speech = .{} } else if (rp.atomic.active()) .token_ids else .text, if (speech != null) null else &watch, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
     defer if (result.logprobs) |lps| {

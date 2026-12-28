@@ -86,9 +86,10 @@ const jsonEscape = @import("../format.zig").jsonEscape;
 const formatTimingsObject = @import("../format.zig").formatTimingsObject;
 const parseKvQuantOverride = @import("../sampling.zig").parseKvQuantOverride;
 const MultimodalPrompt = @import("../../media/encode.zig").MultimodalPrompt;
+const lmAcceptsMedia = @import("../../media/encode.zig").lmAcceptsMedia;
 const prepareMultimodalPrompt = @import("../../media/encode.zig").prepareMultimodalPrompt;
 const multimodalFailure = @import("../../media/encode.zig").multimodalFailure;
-const visionPreprocFromConfig = @import("../../media/prepare.zig").visionPreprocFromConfig;
+const visionPreprocFor = @import("../../media/prepare.zig").visionPreprocFor;
 const appendImageUrlContent = @import("../../media/request_media.zig").appendImageUrlContent;
 const IMAGE_DECODE_REJECT = @import("../../media/request_media.zig").IMAGE_DECODE_REJECT;
 const sendStreamKeepalive = @import("../../http/sse.zig").sendStreamKeepalive;
@@ -570,7 +571,7 @@ fn handleResponsesInner(
     }
 
     // ── parse input → messages ──
-    var pi = responses_mod.parseInput(allocator, input_val, instructions, prev_messages, &namespace_aliases, appendImageUrlContent, visionPreprocFromConfig(config), chat_config.partSeparator()) catch |err| {
+    var pi = responses_mod.parseInput(allocator, input_val, instructions, prev_messages, &namespace_aliases, appendImageUrlContent, visionPreprocFor(lm, config), chat_config.partSeparator()) catch |err| {
         log.warn("POST /v1/responses -> 400 (input parse: {s})\n", .{@errorName(err)});
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Failed to parse input", 400);
         return;
@@ -625,7 +626,7 @@ fn handleResponsesInner(
         }
     }
 
-    if (lm.vision_encoder == null) {
+    if (!lmAcceptsMedia(lm)) {
         if (mediaRejectReason(pi.messages.items, false)) |reason| {
             log.warn("POST /v1/responses -> 400 ({s})\n", .{reason});
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -677,7 +678,7 @@ fn handleResponsesInner(
     const cache_key = requestCacheKey(root);
     var mm: MultimodalPrompt = .{};
     defer mm.deinit(allocator);
-    if (lm.vision_encoder != null) {
+    if (lmAcceptsMedia(lm)) {
         mm = prepareMultimodalPrompt(allocator, lm, config, pi.messages.items, &prompt_ids_raw) catch |err| {
             allocator.free(prompt_ids_raw);
             const f = multimodalFailure(err);
@@ -965,6 +966,7 @@ fn handleResponsesInner(
             .mtp_depth = lm.mtp_depth,
             .vision_embeddings = slot_ve_resp,
             .media = mm.media,
+            .engine_media = mm.engine_media,
             .cache_key = cache_key,
             .cache_group = stream.cache_group,
             .client = stream.client,
@@ -1164,7 +1166,7 @@ fn handleResponsesInner(
         // Propagates to `handleResponses`' one error arm, shared with the streaming half.
         var watch = StopWatch.forChat(stop_sequences.items, rp, enable_thinking, active_has_tools, sampling);
         defer watch.deinit(allocator);
-        result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, mm.media, cache_key, slot_mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, &watch, stream);
+        result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, mm.media, mm.engine_media, cache_key, slot_mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, &watch, stream);
     }
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);

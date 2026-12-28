@@ -102,6 +102,9 @@ final class ModelSettingsMtpRowsTests: XCTestCase {
 final class ModelSettingsEngineRowTests: XCTestCase {
     func testThePickerOffersAutomaticAndTheRowsEngines() {
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "ane"], stored: nil), ["", "mlx", "ane"])
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "splash"], stored: nil), ["", "mlx", "splash"])
+        XCTAssertEqual(ModelSettingsApply.engineLabel("splash"), "Splash (Metal 4)")
+        XCTAssertFalse(ModelSettingsApply.mlxRows(isGguf: false, engine: .splash, isStq: false))
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx"], stored: nil), [], "one engine is no choice")
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: [], stored: nil), [], "an older server lists none")
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx"], stored: "ane"), ["", "mlx", "ane"],

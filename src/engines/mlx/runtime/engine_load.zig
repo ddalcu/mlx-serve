@@ -22,6 +22,11 @@ const availForLoad = @import("preflight.zig").availForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const AneSettings = @import("../../ane/engine.zig").Settings;
+const splash_engine = @import("../../splash/engine.zig");
+const splash_families = @import("../../splash/families.zig");
+const glp_mod = @import("../../../sdk/weights/glp.zig");
+const lora_mod = @import("../../../sdk/weights/lora.zig");
+const distributed = @import("../cluster/distributed.zig");
 const owner = @import("../../../host/registry/served_context.zig");
 const gguf_pick = @import("../../../sdk/quant/gguf/engine_pick.zig");
 const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
@@ -203,6 +208,146 @@ pub fn aneBytes(gpa: std.mem.Allocator, dir: []const u8, slots: u32) ?u64 {
     const o: abi.Open = .{ .model_dir = .of(dir), .model_type = .{}, .config_json = .{}, .context = 0, .max_concurrent = slots, .memory_budget = 0, .settings_json = .of(settings), .options_json = .{}, .host = &host };
     var bytes: u64 = 0;
     return if (served_mod.table(.ane).?.load_bytes(&o, &bytes).code == .ok) bytes else null;
+}
+
+/// Try to open `params.model_dir` on Splash (Metal 4 + DFlash2).
+/// Returns `true` when Splash opened and installed the model, `false` to fall back to MLX (auto mode).
+/// When the user explicitly pinned `"engine": "splash"`, failures return an error instead of silently falling back.
+pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
+    const explicit = params.config.splash_override == true;
+    const gpa = sch.allocator;
+    // Splash requires a DFlash2 draft; explicit `--no-drafter` or `"drafter": "off"` skips Splash in auto mode.
+    const chosen = drafterFor(params.no_drafter, params.drafter_dir, params.config.drafter_override);
+    if (chosen) |d| if (d.len == 0) {
+        if (explicit) {
+            log.err("[splash] {s}: Splash requires a DFlash2 draft; clear drafter=off or switch engine to MLX\n", .{params.model_dir});
+            return error.EngineProbeRefused;
+        }
+        log.debug("[splash] skip {s}: drafter explicitly disabled\n", .{params.model_dir});
+        return false;
+    };
+    // Auto mode yields to MLX when MLX-only features (GLP, LoRA, Thunderbolt cluster) are armed.
+    if (!explicit) {
+        if (distributed.isActive()) {
+            log.debug("[splash] skip {s}: cluster active\n", .{params.model_dir});
+            return false;
+        }
+        if (glp_mod.launchFor(params.model_dir)) |armed| {
+            glp_mod.releaseVector(armed.vector);
+            log.debug("[splash] skip {s}: GLP armed\n", .{params.model_dir});
+            return false;
+        }
+        if (lora_mod.launchFor(params.model_dir).any()) {
+            log.debug("[splash] skip {s}: LoRA armed\n", .{params.model_dir});
+            return false;
+        }
+    }
+
+    const roots = @import("../../../host/http/server.zig").launch().modelRoots();
+    const cfg_path = try std.fs.path.join(gpa, &.{ params.model_dir, "config.json" });
+    defer gpa.free(cfg_path);
+    const cfg = std.Io.Dir.cwd().readFileAlloc(sch.io, cfg_path, gpa, .limited(4 << 20)) catch |err| {
+        log.debug("[splash] skip {s}: read config.json failed ({s})\n", .{ params.model_dir, @errorName(err) });
+        return false;
+    };
+    defer gpa.free(cfg);
+
+    const fam = splash_families.matchDir(sch.io, gpa, params.model_dir, cfg) orelse {
+        if (explicit) {
+            log.err("[splash] {s}: model architecture or quantization is not served by Splash\n", .{params.model_dir});
+            return error.EngineProbeRefused;
+        }
+        log.debug("[splash] skip {s}: not a supported Splash family/quant\n", .{params.model_dir});
+        return false;
+    };
+    const draft_path = splash_families.findDraft(sch.io, gpa, fam, params.model_dir, chosen, roots) orelse {
+        if (explicit) {
+            log.err("[splash] {s}: no matching DFlash2 draft found on disk for {s}\n", .{ params.model_dir, fam.name() });
+            return error.EngineProbeRefused;
+        }
+        log.debug("[splash] skip {s}: no matching DFlash2 draft found for {s}\n", .{ params.model_dir, fam.name() });
+        return false;
+    };
+    defer gpa.free(draft_path);
+
+    var v: abi.Verdict = .{};
+    if (!splash_engine.probeWithRoots(params.model_dir, cfg, draft_path, roots, &v)) {
+        if (explicit) {
+            log.err("[splash] refuses {s}: {s}\n", .{ params.model_dir, v.why.slice() });
+            return error.EngineProbeRefused;
+        }
+        log.debug("[splash] skip {s}: probe declined ({s})\n", .{ params.model_dir, v.why.slice() });
+        return false;
+    }
+
+    const pre_settings = try std.json.Stringify.valueAlloc(gpa, splash_engine.Settings{
+        .drafter = draft_path,
+        .search_roots = roots,
+    }, .{});
+    defer gpa.free(pre_settings);
+    const host = served_mod.loadHost(sch);
+    const bill_open: abi.Open = .{
+        .model_dir = .of(params.model_dir),
+        .model_type = .of(params.config.model_type),
+        .config_json = .of(cfg),
+        .context = 0,
+        .max_concurrent = sch.queue_cap,
+        .memory_budget = 0,
+        .settings_json = .of(pre_settings),
+        .options_json = .{},
+        .host = &host,
+    };
+    var need: u64 = 0;
+    const t = served_mod.table(.splash).?;
+    if (t.load_bytes(&bill_open, &need).code != .ok) {
+        if (explicit) return error.EngineProbeRefused;
+        return false;
+    }
+    makeRoomInRam(sch, params.entry.id, need);
+    const avail = availForLoad(sch.registry, sch.io, need);
+    if (!scheduler_mod.globals().skip_mem_preflight and memInsufficientForLoad(need, avail)) {
+        log.warn("[splash] {s} needs ~{d:.1} GB, {d:.1} GB available\n", .{
+            params.model_dir,
+            @as(f64, @floatFromInt(loadRequirementBytes(need))) / 1_073_741_824.0,
+            @as(f64, @floatFromInt(avail)) / 1_073_741_824.0,
+        });
+        if (explicit) return error.InsufficientMemory;
+        return false;
+    }
+
+    // Keep Qwen4 / Flash-Next PLE table resident in RAM when the box has >= 16 GiB headroom past weights.
+    const ple_mem: u64 = if ((fam == .qwen4_35b or fam == .qwen38_flash_next) and avail >= need + (16 << 30))
+        14 << 30
+    else
+        0;
+    const settings = try std.json.Stringify.valueAlloc(gpa, splash_engine.Settings{
+        .drafter = draft_path,
+        .search_roots = roots,
+        .ple_memory_bytes = ple_mem,
+        .load_vision = params.load_vision,
+    }, .{});
+    defer gpa.free(settings);
+
+    const spec: Served.Spec = .{
+        .model_dir = params.model_dir,
+        .model_type = params.config.model_type,
+        .max_concurrent = @max(sch.queue_cap, 4),
+        .settings_json = settings,
+        .config_json = cfg,
+    };
+    var at = spec;
+    const decided = try decideEngineContext(params, t, spec, fam.maxContext(), .outside);
+    at.context = if (params.entry.served.source == .model_setting) decided else 0;
+    const s = Served.open(gpa, .splash, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics) catch |err| {
+        if (explicit) return err;
+        log.warn("[splash] {s} failed to open ({s}); serving on MLX\n", .{ params.model_dir, @errorName(err) });
+        return false;
+    };
+    errdefer s.close();
+    try confirmEngineContext(params, s);
+    const owned_draft = try gpa.dupe(u8, draft_path);
+    install(sch, params, s, owned_draft);
+    return true;
 }
 
 /// Build (or restore) the programs and publish the model; false when the open failed (the GPU then serves it).

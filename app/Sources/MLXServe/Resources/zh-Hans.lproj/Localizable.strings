@@ -730,6 +730,10 @@
 "GGUF files on MLX itself. Experimental." = "直接在 MLX 上运行 GGUF 文件。实验性功能。";
 "Serves every other .gguf file. Its own kernels and KV layout, so the MLX rows do not apply." = "运行其余所有 .gguf 文件。使用自己的内核和 KV 布局，MLX 的选项对其无效。";
 "Serve GGUF files on MLX (experimental)" = "在 MLX 上运行 GGUF 文件（实验性）";
+"Use Splash engine (Metal 4 + DFlash2)" = "使用 Splash 引擎（Metal 4 + DFlash2）";
+"Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off to run everything on MLX." = "在运行 macOS 26.4 及以上的 M3 及更新 Mac 上使用 Splash 运行受支持的模型（Qwen4、Qwen3.8、Qwen3.6、Muse Glimmer、Inkling、Flint）。关闭后将全部使用 MLX 运行。";
+"Metal 4 + DFlash2 engine for Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, and Flint on M3+ (macOS 26.4+)." = "面向 M3 及更新芯片（macOS 26.4 及以上）的 Metal 4 + DFlash2 引擎，支持 Qwen4、Qwen3.8、Qwen3.6、Muse Glimmer、Inkling 与 Flint。";
+"Splash (Metal 4)" = "Splash（Metal 4）";
 "GGUF file-format version the engine reads." = "引擎读取的 GGUF 文件格式版本。";
 "GGUF format" = "GGUF 格式";
 "GPU %lld%%" = "GPU 占用 %lld%%";
@@ -3095,3 +3099,9 @@
 "Copy Command" = "复制命令";
 "Pairing code" = "配对码";
 "🔒 Send me the pairing code shown in MLX-Serve → Settings → Messaging to lock this bot to your chat." = "🔒 请把 MLX-Serve → 设置 → 消息 中显示的配对码发给我，即可将机器人锁定到你的聊天。";
+"Bundled Metal 4 + DFlash2 engine for supported models on M3+ Macs running macOS 26.4+." = "适用于运行 macOS 26.4+ 的 M3 及以上 Mac 的内置 Metal 4 + DFlash2 引擎。";
+"What serves this model; Automatic leaves it to the server. Splash runs supported models on Metal 4 with DFlash2; Neural Engine leaves the GPU free (text only; first load compiles for minutes)." = "运行此模型的后端；“自动”由服务器决定。Splash 在 Metal 4 上配合 DFlash2 运行受支持的模型；神经网络引擎可释放 GPU（仅限文本，首次加载需编译数分钟）。";
+"Resuming…" = "正在继续下载…";
+"%lld rule" = "%lld 条规则";
+"%lld rules" = "%lld 条规则";
+"Invalid" = "无效";

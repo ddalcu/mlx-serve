@@ -29,14 +29,24 @@ final class ModelLibraryRefresher {
         scan: @escaping Scan = DownloadManager.discoverLocalModels,
         apply: @escaping Apply
     ) {
+        Task { [weak self] in
+            await self?.refreshAndWait(inputs: inputs, scan: scan, apply: apply)
+        }
+    }
+
+    /// Runs one scan off the main actor, applies it on the main actor if still newest,
+    /// and returns once done. Polling loops await this before sleeping so slow disks
+    /// (large libraries) never starve updates by superseding every scan before it finishes.
+    func refreshAndWait(
+        inputs: DownloadManager.LocalScanInputs,
+        scan: @escaping Scan = DownloadManager.discoverLocalModels,
+        apply: @escaping Apply
+    ) async {
         generation &+= 1
         let generation = self.generation
-        Task { [weak self] in
-            guard let self else { return }
-            // Detached: a plain `Task` inherits the main actor and puts the walk back on it.
-            let models = await Task.detached(priority: .utility) { scan(inputs) }.value
-            guard !Task.isCancelled, self.generation == generation else { return }
-            apply(models)
-        }
+        // Detached: a plain `Task` inherits the main actor and puts the walk back on it.
+        let models = await Task.detached(priority: .utility) { scan(inputs) }.value
+        guard !Task.isCancelled, self.generation == generation else { return }
+        apply(models)
     }
 }

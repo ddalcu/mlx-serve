@@ -300,6 +300,7 @@ pub fn init(
         .llama = params.llama,
         .ane_prefill = params.ane_prefill,
         .ane = params.ane,
+        .splash = params.splash,
         .ane_slots = params.ane_slots,
         .ane_chunk_resolver = if (params.ane_resolvers) &@import("admission/prefill_chunk.zig").pinPrefillChunk else null,
         .ane_headroom_resolver = if (params.ane_resolvers) &@import("admission/bills.zig").aneGateHeadroom else null,
@@ -639,7 +640,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
             if (slot.holds_session) releaseSessionLocked(self, slot);
             return err;
         };
-        engine_requests.submit(slot, e) catch |err| {
+        engine_requests.submit(slot, e, params.engine_media) catch |err| {
             _ = self.offloaded.pop();
             if (slot.holds_session) releaseSessionLocked(self, slot);
             return err;
@@ -1089,6 +1090,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         .llama = self.llama,
         .ane_prefill = self.ane_prefill,
         .ane = self.ane,
+        .splash = self.splash,
         .ane_slots = self.ane_slots,
         .ane_chunk_resolver = self.ane_chunk_resolver,
         .ane_headroom_resolver = self.ane_headroom_resolver,

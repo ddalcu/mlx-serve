@@ -704,9 +704,9 @@ class ServerManager: ObservableObject {
         if let props = try? await api.fetchProps(port: port) {
             var memory = props.memory
             memory.gpuLimitBytes = SystemMetrics.gpuMemoryLimitBytes()
-            memoryInfo = memory
-            specCost = props.specCost
-            batching = props.batching
+            if memoryInfo != memory { memoryInfo = memory }
+            if specCost != props.specCost { specCost = props.specCost }
+            if batching != props.batching { batching = props.batching }
             noteCluster(props.cluster)
             await noteRegistryGeneration(props.registryGeneration)
         }

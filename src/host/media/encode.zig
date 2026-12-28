@@ -1,6 +1,7 @@
 //! MediaPieces, encodeMediaItems; MultimodalPrompt; prepareMultimodalItems, parseAudioInput
 
 const std = @import("std");
+const abi = @import("../../abi/engine.zig");
 const wav = @import("../../sdk/media/wav.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const chat_mod = @import("../chat/chat.zig");
@@ -163,23 +164,39 @@ pub const MropeData = struct {
     delta: i32 = 0,
 };
 
+/// Whether `lm` can encode media on this load: an MLX vision/audio tower OR an embedded `abi.Engine`
+/// that declared image/video/audio capabilities with a `media_rows` hook.
+pub fn lmAcceptsMedia(lm: *const LoadedModel) bool {
+    if (lm.vision_encoder != null) return true;
+    if (lm.engine) |e| {
+        const c = e.caps();
+        return (c.images or c.video or c.audio) and e.table.media_rows != null;
+    }
+    return false;
+}
+
 /// One request's media, ready for a slot: the soft tokens, the per-item
 /// prefix-cache key and the M-RoPE table. Owns all three until moved out.
 pub const MultimodalPrompt = struct {
     embeddings: ?mlx.mlx_array = null,
     media: []MediaSpan = &.{},
+    /// Decoded media items for an `abi.Engine` beside MLX (`abi.Request.media`).
+    /// Each entry's `.data` borrows its decoded pixel buffer from `messages` / `RequestMedia`.
+    engine_media: []abi.Media = &.{},
     mrope: MropeData = .{},
-    /// Soft-token rows in `embeddings`.
+    /// Soft-token rows in `embeddings` (or engine media rows).
     rows: usize = 0,
 
-    /// Bytes of the concatenated soft tokens (bf16 at the text width).
+    /// Bytes of the concatenated MLX soft tokens (bf16 at the text width); 0 when served by an external engine.
     pub fn bytes(self: MultimodalPrompt, config: *const model_mod.ModelConfig) u64 {
+        if (self.embeddings == null) return 0;
         return @as(u64, self.rows) * config.hidden_size * 2;
     }
 
     pub fn deinit(self: *MultimodalPrompt, allocator: std.mem.Allocator) void {
         if (self.embeddings) |e| _ = mlx.mlx_array_free(e);
         allocator.free(self.media);
+        allocator.free(self.engine_media);
         if (self.mrope.pos) |p| allocator.free(p);
         self.* = .{};
     }
@@ -218,6 +235,57 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
 
     var out: MultimodalPrompt = .{};
     errdefer out.deinit(allocator);
+
+    // Embedded `abi.Engine` (Splash, Sushi, outside engine plugins): ask the engine's `media_rows`
+    // how many placeholder rows each item takes, expand placeholders identically to MLX, and attach
+    // `abi.Media` spans pointing at the decoded RGB8 buffers.
+    if (lm.vision_encoder == null) {
+        const eng = lm.engine orelse return error.MediaUnsupported;
+        const media_rows_fn = eng.table.media_rows orelse return error.MediaUnsupported;
+        const caps = eng.caps();
+        const engine_media = try allocator.alloc(abi.Media, items.len);
+        out.engine_media = engine_media;
+        for (items, item_tokens, engine_media, 0..) |item, *tok_out, *em, k| {
+            switch (item) {
+                .image => |imgs| {
+                    if (!caps.images or imgs.len != 1) return error.MediaUnsupported;
+                    const img = imgs[0];
+                    const rgb_len = std.math.mul(usize, @as(usize, img.width) * img.height, 3) catch return error.MediaUnsupported;
+                    if (rgb_len == 0 or img.pixels.len < rgb_len) return error.MediaUnsupported;
+                    em.* = .{
+                        .kind = .image,
+                        .at = 0,
+                        .width = img.width,
+                        .height = img.height,
+                        .data = abi.span(u8, img.pixels[0..rgb_len]),
+                        .hash = mp.item_keys[k],
+                    };
+                    const rows = media_rows_fn(eng.handle, em);
+                    if (rows == 0) return error.MediaUnsupported;
+                    tok_out.* = rows;
+                },
+                .video => return error.VideoUnsupported,
+                .audio => return error.MediaUnsupported,
+            }
+        }
+        const empty_keep = try allocator.alloc(?[]const bool, items.len);
+        defer allocator.free(empty_keep);
+        @memset(empty_keep, null);
+        const expanded = if (lm.tokenizer) |tok|
+            try expandMedia(allocator, prompt_ids.*, items, item_tokens, mp.item_keys, mt, tok, empty_keep)
+        else
+            try expandMedia(allocator, prompt_ids.*, items, item_tokens, mp.item_keys, mt, ByteTokenizer{}, empty_keep);
+        out.media = expanded.media;
+        for (engine_media, expanded.media) |*em, m| em.at = m.start;
+        for (item_tokens) |n| out.rows += n;
+        log.info("  Multimodal ({s}): {d} item(s), {d} image tokens; prompt {d} -> {d} tokens\n", .{
+            @tagName(eng.kind), items.len, out.rows, prompt_ids.len, expanded.ids.len,
+        });
+        allocator.free(prompt_ids.*);
+        prompt_ids.* = expanded.ids;
+        return out;
+    }
+
     // A plugin's item is one encoder piece: its run is the piece's.
     if (config.plugin_media and mp.pieces.len != items.len) return error.MediaPlaceholderMismatch;
     const encoded = try encodeMediaItems(allocator, lm, items, mp, item_tokens, config.plugin_media);
@@ -261,6 +329,7 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
 /// The error response for a failed `prepareMultimodalPrompt`.
 pub fn multimodalFailure(err: anyerror) struct { status: []const u8, code: u16, kind: []const u8, message: []const u8 } {
     if (err == error.VideoUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "video input is not supported by this model's loaded vision tower" };
+    if (err == error.MediaUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "media input is not supported by this model or image dimensions exceed the vision tower's limits" };
     if (err == error.DistTensorMediaUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "this model takes no image, video or audio input on a tensor group; run it on one machine" };
     if (err == error.MediaPlaceholderMismatch) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = MEDIA_PLACEHOLDER_REJECT };
     return .{ .status = "500 Internal Server Error", .code = 500, .kind = "server_error", .message = "media encoding failed" };
@@ -411,4 +480,49 @@ test "a tensor group's media refusal reaches the client as a named 400" {
     try testing.expectEqual(@as(u16, 400), failure.code);
     try testing.expectEqualStrings("invalid_request_error", failure.kind);
     try testing.expect(std.mem.indexOf(u8, failure.message, "tensor group") != null);
+}
+
+test "prepareMultimodalItems expands placeholders and builds abi.Media for an embedded abi.Engine" {
+    const a = testing.allocator;
+    const Served = @import("../engines/served.zig").Served;
+    const Fake = struct {
+        fn mediaRows(_: *anyopaque, m: *const abi.Media) callconv(.c) u32 {
+            return if (m.kind == .image and m.width == 4 and m.height == 2) 5 else 0;
+        }
+    };
+    var tbl: abi.Engine = undefined;
+    tbl.media_rows = Fake.mediaRows;
+    var dummy: u8 = 0;
+    var served: Served = undefined;
+    served.kind = .splash;
+    served.table = &tbl;
+    served.handle = &dummy;
+    served.info.caps = .{ .images = true };
+
+    var entry: LoadedModel = undefined;
+    entry.vision_encoder = null;
+    entry.engine = &served;
+    entry.tokenizer = null;
+    try testing.expect(lmAcceptsMedia(&entry));
+
+    const config = model_mod.ModelConfig{ .qwen_vision = true, .image_token_id = 248056 };
+    // 4x2 RGB8 image (24 bytes) + trailing RGBA (32 bytes) to verify pure RGB8 slicing.
+    var raw: [24 + 32]u8 = @splat(0x7F);
+    const imgs = [_]chat_mod.ImageData{.{ .pixels = &raw, .width = 4, .height = 2 }};
+    const items = [_]MediaItem{.{ .image = &imgs }};
+    var ids = try a.dupe(u32, &.{ 10, 248055, 248056, 248057, 20 });
+    defer a.free(ids);
+
+    var mm = try prepareMultimodalItems(a, &entry, &config, &items, &ids);
+    defer mm.deinit(a);
+    try testing.expectEqual(@as(?mlx.mlx_array, null), mm.embeddings);
+    try testing.expectEqual(@as(u64, 0), mm.bytes(&config));
+    try testing.expectEqual(@as(usize, 5), mm.rows);
+    try testing.expectEqualSlices(u32, &.{ 10, 248055, 248056, 248056, 248056, 248056, 248056, 248057, 20 }, ids);
+    try testing.expectEqual(@as(usize, 1), mm.engine_media.len);
+    try testing.expectEqual(abi.MediaKind.image, mm.engine_media[0].kind);
+    try testing.expectEqual(@as(u32, 2), mm.engine_media[0].at);
+    try testing.expectEqual(@as(u32, 4), mm.engine_media[0].width);
+    try testing.expectEqual(@as(u32, 2), mm.engine_media[0].height);
+    try testing.expectEqual(@as(usize, 24), mm.engine_media[0].data.len);
 }

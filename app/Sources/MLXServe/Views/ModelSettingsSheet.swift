@@ -49,6 +49,8 @@ enum ModelSettingsApply {
         case "mlx": return "MLX (GPU)"
         case "ane": return "Neural Engine"
         case "llama": return "llama.cpp"
+        case "splash": return "Splash (Metal 4)"
+        case "sushi": return "Sushi (STQ)"
         default: return engine
         }
     }
@@ -70,9 +72,9 @@ enum ModelSettingsApply {
     }
 
     /// Whether the MLX-only rows (KV cache, expert streaming, speculation, prefill, config overrides, GLP) apply:
-    /// not on a GGUF's engines, nor on Sushi, which takes only the context, template and sampling.
+    /// not on a GGUF's engines, nor on Sushi or Splash, which manage their own KV and speculation.
     static func mlxRows(isGguf: Bool, engine: ServerEngine?, isStq: Bool) -> Bool {
-        !isGguf && (engine.map { $0 != .sushi } ?? !isStq)
+        !isGguf && (engine.map { $0 != .sushi && $0 != .splash } ?? !isStq)
     }
 
     /// The packs whose plugin declares `Caps.glp` (`qwen4_exp` and `deepseek_v41`).
@@ -98,6 +100,7 @@ struct ModelSettingsSheet: View {
     @State private var addingCustom = false
     @State private var customKey = ""
     @State private var customValue = ""
+    @State private var showGenerationDefaults = false
     /// The `config_overrides` box, as typed; `override.configOverrides` only takes it while it is valid.
     @State private var configText = ""
     @State private var busy = false
@@ -169,10 +172,10 @@ struct ModelSettingsSheet: View {
     private var hasQwen4Prefill: Bool {
         mlxRows && local?.supportsQwen4Prefill == true && AnePrefillAdvice.liveIsM5Family
     }
-    private var hasInt8PrefillRoute: Bool { ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
+    private var hasInt8PrefillRoute: Bool { mlxRows && ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
-    private var hasLoopCdRoute: Bool { ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
+    private var hasLoopCdRoute: Bool { mlxRows && ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
 
     /// An engine beside MLX applies no GLP vector and refuses the load that arms one.
     private var hasGlp: Bool { mlxRows && ModelSettingsApply.hasGlpRoute(modelType: modelType) }
@@ -217,7 +220,7 @@ struct ModelSettingsSheet: View {
         if mlxRows { n += 2 } // the config_overrides box and its explainer
         if !isGguf { n += 2 + override.templateKwargs.count + (addingCustom ? 1 : 0) }
         if hasGlp { n += 3 }
-        return min(650, CGFloat(44 * n + 50 + 10 * 72))
+        return min(650, CGFloat(44 * n + 50 + (showGenerationDefaults ? 10 * 72 : 44)))
     }
 
     @ViewBuilder
@@ -438,7 +441,7 @@ struct ModelSettingsSheet: View {
                         Text(ModelSettingsApply.engineLabel(e)).font(.app(.body)).tag(e)
                     }
                 }
-                .help("What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes).")
+                .help("What serves this model; Automatic leaves it to the server. Splash runs supported models on Metal 4 with DFlash2; Neural Engine leaves the GPU free (text only; first load compiles for minutes).")
                 }
                 if mlxRows {
                     Section {
@@ -474,16 +477,30 @@ struct ModelSettingsSheet: View {
                 if hasGlp {
                     glpSection
                 }
-                Section("Generation defaults") {
-                    if override.extra["generation_defaults"] != nil {
-                        Text("The stored generation policy contains invalid or unsupported fields. It is preserved; correct model-settings.json before editing it here.")
-                            .font(.app(.caption)).foregroundStyle(.orange)
+                Section {
+                    DisclosureGroup(isExpanded: $showGenerationDefaults) {
+                        if override.extra["generation_defaults"] != nil {
+                            Text("The stored generation policy contains invalid or unsupported fields. It is preserved; correct model-settings.json before editing it here.")
+                                .font(.app(.caption)).foregroundStyle(.orange)
+                        }
+                        GenerationDefaultsRows(profile: $override.generationDefaults, inheritance: "Global",
+                                               inherited: inheritedGeneration)
+                            .disabled(override.extra["generation_defaults"] != nil)
+                        Text("Applies to the next request without reloading. Model rules replace global values and their client-override policy.")
+                            .font(.app(.caption)).foregroundStyle(.secondary)
+                    } label: {
+                        HStack {
+                            Text("Generation defaults").font(.app(.body))
+                            Spacer()
+                            if override.extra["generation_defaults"] != nil {
+                                Text("Invalid").font(.app(.caption)).foregroundStyle(.orange)
+                            } else if !override.generationDefaults.rules.isEmpty {
+                                let count = override.generationDefaults.rules.count
+                                Text(L10n.format(count == 1 ? "%lld rule" : "%lld rules", Int64(count)))
+                                    .font(.app(.caption)).foregroundStyle(.tint)
+                            }
+                        }
                     }
-                    GenerationDefaultsRows(profile: $override.generationDefaults, inheritance: "Global",
-                                           inherited: inheritedGeneration)
-                        .disabled(override.extra["generation_defaults"] != nil)
-                    Text("Applies to the next request without reloading. Model rules replace global values and their client-override policy.")
-                        .font(.app(.caption)).foregroundStyle(.secondary)
                 }
                 if !isGguf {
                     Section {

@@ -97,6 +97,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p.name(), .plugin, @ptrCast(@alignCast(p.manifest.table)));
     // An STQ pack of a type Sushi runs is Sushi's.
     if (@import("../../host/engines/sushi.zig").serves(params.model_dir)) return engines_load.loadOutside(sch, params, "sushi", .sushi, engines_served.table(.sushi) orelse return error.EngineUnavailable);
+    // Splash Metal 4 + DFlash2 engine for its 8 families on M3+ / macOS 26.4+ (`--no-splash` or model `engine=mlx` opts out).
+    if (params.gguf == null and engines_served.splashWanted(params.config, params.splash) and try engines_load.splashOpen(sch, params)) return;
     const ane_declined = if (@hasField(Inner, "ane_declined")) params.ane_declined else false;
     if (params.gguf == null and engines_served.aneWanted(params.config, params.ane) and !ane_declined and engines_load.aneAdmit(sch, params) and try engines_load.aneOpen(sch, params)) return;
     if (params.gguf) |route| return engines_load.loadGguf(sch, params, route);

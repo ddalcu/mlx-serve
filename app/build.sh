@@ -211,6 +211,8 @@ build_engine() {
     bash "$PROJECT_ROOT/scripts/fetch-llama.sh"
     echo "→ Fetching Sushi's engine dylib..."
     bash "$PROJECT_ROOT/scripts/fetch-sushi.sh"
+    echo "→ Staging Splash native engine (optional)..."
+    bash "$PROJECT_ROOT/scripts/stage-splash.sh"
     # Build the pinned mlx + mlx-c submodules into lib/mlx (NAX kernels enabled —
     # the brew bottle ships without them). Idempotent: no-op when the stage
     # matches the pinned SHAs. Needs full Xcode (Metal Toolchain), so it runs
@@ -422,6 +424,7 @@ if [ "$FAST_DEV" = "1" ] \
    && [ ! "$MLX_STAGE_LIB/libmlxc.dylib" -nt "$CONTENTS/Frameworks/libmlxc.dylib" ] \
    && [ ! "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" -nt "$CONTENTS/Frameworks/libllama.dylib" ] \
    && [ ! "$PROJECT_ROOT/lib/sushi/libsushi_engine.dylib" -nt "$CONTENTS/Frameworks/libsushi_engine.dylib" ] \
+   && ( [ ! -f "$PROJECT_ROOT/lib/splash/splash" ] || { [ -f "$CONTENTS/Frameworks/splash" ] && [ ! "$PROJECT_ROOT/lib/splash/splash" -nt "$CONTENTS/Frameworks/splash" ]; } ) \
    && codesign --verify "$CONTENTS/Frameworks/"*.dylib 2>/dev/null; then
     STAGE_FRAMEWORKS=0
     echo "→ Reusing bundled frameworks (FAST_DEV)"
@@ -448,6 +451,15 @@ if [ "$STAGE_FRAMEWORKS" = "1" ]; then
     for slib in libsushi_engine.dylib sushi.metallib; do
         cp "$PROJECT_ROOT/lib/sushi/$slib" "$CONTENTS/Frameworks/"
     done
+
+    # Splash's native Metal 4 engine (scripts/stage-splash.sh), spawned by mlx-serve for its 8 families on M3+.
+    # Splash loads splash.metallib (and host-step.metallib) from the directory holding its own executable.
+    if [ -f "$PROJECT_ROOT/lib/splash/splash" ]; then
+        for sfile in splash splash.metallib host-step.metallib; do
+            [ -f "$PROJECT_ROOT/lib/splash/$sfile" ] && cp "$PROJECT_ROOT/lib/splash/$sfile" "$CONTENTS/Frameworks/"
+        done
+        chmod +x "$CONTENTS/Frameworks/splash"
+    fi
 
     # SwiftOGG's binary deps: YbridOpus + YbridOgg dynamic frameworks (libopus +
     # libogg). VoicePreprocessor uses them to decode Telegram Ogg/Opus voice notes,
@@ -568,6 +580,9 @@ if [ "$STAGE_FRAMEWORKS" = "1" ]; then
     for fw in "$CONTENTS/Frameworks/"*.dylib; do
         [ -f "$fw" ] && codesign "${SIGN_OPTS[@]}" "$fw" && echo "  Signed: $(basename "$fw")"
     done
+    if [ -f "$CONTENTS/Frameworks/splash" ]; then
+        codesign "${SIGN_OPTS[@]}" "$CONTENTS/Frameworks/splash" && echo "  Signed: splash"
+    fi
 
     # Sign embedded .framework bundles (YbridOpus/YbridOgg) — re-sign over the
     # vendor signature with our identity so dyld accepts them under hardened runtime.
