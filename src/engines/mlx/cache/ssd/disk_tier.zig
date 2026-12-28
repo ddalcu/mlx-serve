@@ -4462,22 +4462,29 @@ pub fn sweepBase(
             };
             // A `.tmp` older than the same bar is a crash leftover of the writer's tmp+rename.
             reapStaleTmp(io, e_abs);
-            const bytes = dirBytes(io, e_abs);
-            total += bytes;
-            victims.append(allocator, .{ .path = e_abs, .bytes = bytes, .mtime = st.mtime.nanoseconds }) catch {
+            victims.append(allocator, .{ .path = e_abs, .bytes = 0, .mtime = st.mtime.nanoseconds }) catch {
                 allocator.free(e_abs);
             };
         }
     }
 
     if (strays > 0) log.info("  [disk-cache] swept {d} stray entry directories under {s}\n", .{ strays, base_dir });
-    if (total <= sibling_budget) return;
-
     std.mem.sort(Victim, victims.items, {}, struct {
         fn lt(_: void, a: Victim, b: Victim) bool {
             return a.mtime < b.mtime;
         }
     }.lt);
+    // Chunk share hard-links one file into several entries: it is billed once, to the newest, the last one
+    // whose removal frees it.
+    var seen = Inodes.init(allocator);
+    defer seen.deinit();
+    var i = victims.items.len;
+    while (i > 0) {
+        i -= 1;
+        victims.items[i].bytes = dirBytes(io, victims.items[i].path, &seen);
+        total += victims.items[i].bytes;
+    }
+    if (total <= sibling_budget) return;
     var freed: u64 = 0;
     for (victims.items) |v| {
         if (total -| freed <= sibling_budget) break;
@@ -4526,7 +4533,10 @@ fn reapStaleTmp(io: std.Io, dir_abs: []const u8) void {
 }
 
 /// Total bytes of the regular files directly inside `dir_abs`.
-fn dirBytes(io: std.Io, dir_abs: []const u8) u64 {
+const Inodes = std.AutoHashMap(std.Io.File.INode, void);
+
+/// Bytes of the files directly in `dir_abs`, less those `seen` already holds.
+fn dirBytes(io: std.Io, dir_abs: []const u8, seen: ?*Inodes) u64 {
     var d = std.Io.Dir.openDirAbsolute(io, dir_abs, .{ .iterate = true }) catch return 0;
     defer d.close(io);
     var total: u64 = 0;
@@ -4534,6 +4544,7 @@ fn dirBytes(io: std.Io, dir_abs: []const u8) u64 {
     while (it.next(io) catch null) |dent| {
         if (dent.kind != .file) continue;
         const st = d.statFile(io, dent.name, .{}) catch continue;
+        if (seen) |s| if ((s.fetchPut(st.inode, {}) catch null) != null) continue;
         total += st.size;
     }
     return total;
@@ -8284,6 +8295,30 @@ test "DiskTier: the root-wide sweep drops strays and never touches the live tier
     try testing.expect(tmp.dir.statFile(io, "fp-inflight/e3/c000000.safetensors", .{}) catch null != null);
 }
 
+test "DiskTier: the root-wide sweep bills a hard-linked chunk once" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    for ([_][]const u8{ "fp-other/e1", "fp-other/e2" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fp-other/e1/meta.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fp-other/e2/meta.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fp-other/e1/c000000.safetensors", .data = &@as([4096]u8, @splat(1)) });
+    try tmp.dir.hardLink("fp-other/e1/c000000.safetensors", tmp.dir, "fp-other/e2/c000000.safetensors", io, .{});
+    const keep = try std.fmt.allocPrint(testing.allocator, "{s}/fp-live", .{base});
+    defer testing.allocator.free(keep);
+
+    // 4 KB on disk under a 6 KB budget.
+    sweepBase(testing.allocator, io, base, keep, 6000);
+    _ = try tmp.dir.statFile(io, "fp-other/e1/meta.json", .{});
+    _ = try tmp.dir.statFile(io, "fp-other/e2/meta.json", .{});
+
+    sweepBase(testing.allocator, io, base, keep, 100);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-other/e1/meta.json", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-other/e2/meta.json", .{}));
+}
+
 test "DiskTier: SSM retention spacing is priced against the tier, not just capped" {
     // Span-preserving survivors sit ~L/K apart; K=16 halves the old K=8 gap at the 383k shape.
     // The bar is derived from the constant.
@@ -9764,7 +9799,7 @@ test "DiskTier: in-place commits keep an entry's bytes equal to the files it own
             var d = try std.Io.Dir.openDirAbsolute(t.io, dir, .{});
             defer d.close(t.io);
             const meta = try d.statFile(t.io, "meta.json", .{});
-            return dirBytes(t.io, dir) - meta.size;
+            return dirBytes(t.io, dir, null) - meta.size;
         }
     };
 
