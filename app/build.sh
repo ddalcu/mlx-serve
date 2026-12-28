@@ -211,7 +211,7 @@ build_engine() {
     bash "$PROJECT_ROOT/scripts/fetch-llama.sh"
     echo "→ Fetching Sushi's engine dylib..."
     bash "$PROJECT_ROOT/scripts/fetch-sushi.sh"
-    echo "→ Staging Splash native engine (optional)..."
+    echo "→ Staging Splash native engine..."
     bash "$PROJECT_ROOT/scripts/stage-splash.sh"
     # Build the pinned mlx + mlx-c submodules into lib/mlx (NAX kernels enabled —
     # the brew bottle ships without them). Idempotent: no-op when the stage
@@ -455,10 +455,11 @@ if [ "$STAGE_FRAMEWORKS" = "1" ]; then
     # Splash's native Metal 4 engine (scripts/stage-splash.sh), spawned by mlx-serve for its 8 families on M3+.
     # Splash loads splash.metallib (and host-step.metallib) from the directory holding its own executable.
     if [ -f "$PROJECT_ROOT/lib/splash/splash" ]; then
-        for sfile in splash splash.metallib host-step.metallib; do
-            [ -f "$PROJECT_ROOT/lib/splash/$sfile" ] && cp "$PROJECT_ROOT/lib/splash/$sfile" "$CONTENTS/Frameworks/"
+        cp "$PROJECT_ROOT/lib/splash/splash" "$PROJECT_ROOT/lib/splash/"*.metallib "$CONTENTS/Frameworks/"
+        mkdir -p "$CONTENTS/Resources/splash"
+        for sfile in splash.version LICENSE THIRD_PARTY_NOTICES; do
+            cp "$PROJECT_ROOT/lib/splash/$sfile" "$CONTENTS/Resources/splash/"
         done
-        chmod +x "$CONTENTS/Frameworks/splash"
     fi
 
     # SwiftOGG's binary deps: YbridOpus + YbridOgg dynamic frameworks (libopus +

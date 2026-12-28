@@ -917,6 +917,7 @@ pub fn main(init: std.process.Init) !void {
             var mlx_ver = mlx.mlx_string_new();
             defer _ = mlx.mlx_string_free(mlx_ver);
             _ = mlx.mlx_version(&mlx_ver);
+            var splash_buf: [128]u8 = undefined;
             const info = version_mod.Info{
                 // The build mode rides the app line: the bench scripts refuse a Debug binary by it.
                 .app = display_version ++ " (" ++ @tagName(@import("builtin").mode) ++ ")",
@@ -927,7 +928,7 @@ pub fn main(init: std.process.Init) !void {
                 .ggml_commit = ggmlEngineCommit(),
                 .llama_tag = build_options.llama_tag,
                 .gguf_format = GGUF_FORMAT_VERSION,
-                .splash = @import("engines/splash/families.zig").versionStatus(io, allocator),
+                .splash = @import("engines/splash/families.zig").versionStatus(io, allocator, &splash_buf),
             };
             var ver_buf: [512]u8 = undefined;
             var ver_w = std.Io.File.stdout().writerStreaming(io, &ver_buf);

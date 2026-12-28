@@ -87,8 +87,8 @@ check("-pre-release" in str(version_step.get("run", "")),
 rel_with = steps.get("Create Release", {}).get("with", {})
 check(rel_with.get("draft") in (True, "true"),
       "the release is still created as a draft")
-check("prerelease" not in rel_with,
-      "the workflow never sets the prerelease flag itself (manual, by design)")
+check("contains(steps.version.outputs.tag, '-pre-release.')" in str(rel_with.get("prerelease", "")),
+      "a -pre-release tag is flagged as a pre-release (homebrew.yml skips those), and only such a tag")
 
 # The Linux tarballs are linux.yml's build of the same commit, attached to the
 # draft: never rebuilt here, never on a PR or a dry run.

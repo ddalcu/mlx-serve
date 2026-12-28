@@ -73,9 +73,11 @@ pub fn findBinary(io: std.Io, allocator: std.mem.Allocator) ?[]u8 {
     if (std.process.executablePath(io, &exe_buf)) |exe_len| {
         const exe_dir = std.fs.path.dirname(exe_buf[0..exe_len]) orelse "";
         const rels = [_][]const []const u8{
-            &.{ exe_dir, "..", "Frameworks", "splash" },
+            &.{ exe_dir, "..", "Frameworks", "splash" }, // the app bundle
+            &.{ exe_dir, "lib", "splash" }, // the CLI tarball
+            &.{ exe_dir, "..", "libexec", "splash" }, // Homebrew, which installs the tarball's lib/ there
             &.{ exe_dir, "splash" },
-            &.{ exe_dir, "..", "..", "lib", "splash", "splash" },
+            &.{ exe_dir, "..", "..", "lib", "splash", "splash" }, // a checkout
         };
         for (rels) |parts| {
             const p = std.fs.path.join(allocator, parts) catch continue;
@@ -149,14 +151,26 @@ pub fn available(io: std.Io, allocator: std.mem.Allocator) bool {
 }
 
 /// One-line status for `mlx-serve --version`, empty when Splash is not bundled on disk.
-pub fn versionStatus(io: std.Io, allocator: std.mem.Allocator) []const u8 {
+pub fn versionStatus(io: std.Io, allocator: std.mem.Allocator, buf: []u8) []const u8 {
     if (comptime builtin.os.tag != .macos) return "";
     const bin = findBinary(io, allocator) orelse return "";
-    allocator.free(bin);
-    return if (available(io, allocator))
-        "on (1.9.2, Metal 4 + DFlash2)"
-    else
-        "off (requires M3+ and macOS 26.4+)";
+    defer allocator.free(bin);
+    if (!available(io, allocator)) return "off (requires M3+ and macOS 26.4+)";
+    var version_buf: [64]u8 = undefined;
+    const version = bundledVersion(io, allocator, bin, &version_buf) orelse return "on (Metal 4 + DFlash2)";
+    return std.fmt.bufPrint(buf, "on ({s}, Metal 4 + DFlash2)", .{version}) catch "on (Metal 4 + DFlash2)";
+}
+
+/// The staged `splash.version` (scripts/stage-splash.sh): beside `bin`, or in the app bundle's Resources.
+fn bundledVersion(io: std.Io, allocator: std.mem.Allocator, bin: []const u8, buf: []u8) ?[]const u8 {
+    const dir = std.fs.path.dirname(bin) orelse return null;
+    for ([_][]const []const u8{ &.{ dir, "splash.version" }, &.{ dir, "..", "Resources", "splash", "splash.version" } }) |parts| {
+        const p = std.fs.path.join(allocator, parts) catch return null;
+        defer allocator.free(p);
+        const raw = std.Io.Dir.cwd().readFile(io, p, buf) catch continue;
+        return std.mem.trim(u8, raw, " \r\n");
+    }
+    return null;
 }
 
 fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
@@ -962,4 +976,28 @@ test "families: available works even when called with global_single_threaded Io"
     // Verifying it completes and records an answer without OOM; on M3+ macOS 26.4+ it returns true.
     _ = available(std.Io.Threaded.global_single_threaded.io(), testing.allocator);
     try testing.expect(process.get().device.load(.acquire) != .unchecked);
+}
+
+test "families: the staged version is read beside the binary or from the app bundle's Resources" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = base_buf[0..try tmp.dir.realPath(io, &base_buf)];
+    try tmp.dir.createDirPath(io, "lib");
+    try tmp.dir.createDirPath(io, "Contents/Frameworks");
+    try tmp.dir.createDirPath(io, "Contents/Resources/splash");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/splash.version", .data = "1.9.2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Contents/Resources/splash/splash.version", .data = "2.0.0\n" });
+    var buf: [64]u8 = undefined;
+    for ([_]struct { bin: []const u8, want: ?[]const u8 }{
+        .{ .bin = "lib/splash", .want = "1.9.2" },
+        .{ .bin = "Contents/Frameworks/splash", .want = "2.0.0" },
+        .{ .bin = "splash", .want = null },
+    }) |case| {
+        const bin = try std.fs.path.join(testing.allocator, &.{ base, case.bin });
+        defer testing.allocator.free(bin);
+        const got = bundledVersion(io, testing.allocator, bin, &buf);
+        if (case.want) |w| try testing.expectEqualStrings(w, got.?) else try testing.expect(got == null);
+    }
 }
