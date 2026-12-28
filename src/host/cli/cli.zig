@@ -320,7 +320,7 @@ pub fn isTorchShadowBin(path: []const u8) bool {
 
 pub fn shouldDownload(path: []const u8) bool {
     if (std.mem.indexOfScalar(u8, path, '/')) |_| {
-        const sidecar_dirs = [_][]const u8{ "mtp/", "drafter/", "g2p/", "speech_tokenizer/", "engram/", "tensors/", "audio_tokenizer/" };
+        const sidecar_dirs = [_][]const u8{ "mtp/", "drafter/", "g2p/", "speech_tokenizer/", "engram/", "tensors/", "audio_tokenizer/", "loop/" };
         for (sidecar_dirs) |d| {
             if (std.mem.startsWith(u8, path, d)) break;
         } else return false;
@@ -1194,6 +1194,9 @@ test "cli: shouldDownload chat-default selection" {
     try testing.expect(shouldDownload("drafter/model.safetensors"));
     // A model that speaks (LFM3-Audio, Omni): its speech codec.
     try testing.expect(shouldDownload("audio_tokenizer/model.safetensors"));
+    // A Sushi pack bakes its looped-reasoning adapter in `loop/`; its card art stays out.
+    try testing.expect(shouldDownload("loop/loop_adapter_mlx.safetensors"));
+    try testing.expect(!shouldDownload("assets/decode.png"));
     try testing.expect(!shouldDownload(".gitattributes"));
     try testing.expect(shouldDownload(".mistral5-stq")); // a Sushi Mistral 5 pack's marker
     try testing.expect(!shouldDownload("README.md"));

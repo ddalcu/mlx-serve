@@ -110,6 +110,20 @@ final class DownloadManagerLayoutTests: XCTestCase {
         XCTAssertTrue(paths.contains("audio_tokenizer/config.json"))
     }
 
+    /// The files of the two recommended Sushi packs the engine reads, as their repos list them.
+    func testSelectNeededFilesTakesASushiPackWholeButItsCardArt() {
+        let qwen = ["config.json", "layer-0.safetensors", "mtp-0.safetensors", "ngram-00000.safetensors",
+                    "trunk-stq.safetensors", "tokenizer.json", "chat_template.jinja",
+                    "loop/loop_adapter_mlx.json", "loop/loop_adapter_mlx.safetensors"]
+        let nano = [".mistral5-stq", "params.json", "tekken.json", "consolidated-00001-of-00031.safetensors",
+                    "consolidated.safetensors.index.json", "expert_usage.json", "tune-manifest.json"]
+        for pack in [qwen, nano] {
+            let listing = (pack + ["assets/decode.png", ".gitattributes", "README.md"])
+                .map { ["path": $0, "type": "file", "size": 10] as [String: Any] }
+            XCTAssertEqual(Set(DownloadManager.selectNeededFiles(from: listing).map { $0.0 }), Set(pack))
+        }
+    }
+
     func testSelectNeededFilesIncludesMtpSidecarSkipsOtherNestedDirs() {
         let entries: [[String: Any]] = [
             ["path": "config.json", "type": "file", "size": 100],
