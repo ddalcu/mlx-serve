@@ -39,16 +39,21 @@ final class TelegramTests: XCTestCase {
 
     /// Access gate is the bot's only protection against a stranger driving the
     /// local model/agent, so its three branches are pinned exactly.
-    func testAccessAdoptsFirstChatThenLocks() {
+    func testAccessAdoptsOnlyTheChatWithThePairingCodeThenLocks() {
         var c = ServerOptions.TelegramConfig()
-        // Empty allow-list → first chat is adopted (trust-on-first-use).
-        XCTAssertEqual(c.access(forChatId: 555), .adopt)
+        func access(_ chatId: Int64, _ text: String) -> ServerOptions.TelegramAccess {
+            c.access(forChatId: chatId, text: text, pairingCode: "01234567")
+        }
+        // Empty allow-list → only the code shown in the app adopts a chat.
+        XCTAssertEqual(access(555, "hi"), .unpaired)
+        XCTAssertEqual(access(555, ""), .unpaired)
+        XCTAssertEqual(access(555, " 01234567\n"), .adopt)
 
         // Once an owner is on the list, that owner is allowed…
         c.allowedChatIds = [555]
-        XCTAssertEqual(c.access(forChatId: 555), .allowed)
-        // …and everyone else is rejected.
-        XCTAssertEqual(c.access(forChatId: 999), .rejected)
+        XCTAssertEqual(access(555, "hi"), .allowed)
+        // …and everyone else is rejected, code or not.
+        XCTAssertEqual(access(999, "01234567"), .rejected)
     }
 
     func testTelegramConfigRoundTripsThroughServerOptions() throws {
