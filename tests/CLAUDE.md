@@ -115,6 +115,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_first_token_early.sh` prefill token streams first · `test_stream_keepalive.sh` (+ `stream_keepalive_probe.py`) socket liveness
 - `test_disconnect_cancel.sh`, `test_stop_latency.sh`, `test_cancel_commit.sh`, `test_cancel_mid_tick.sh` cancellation
 - `test_shutdown_midstream.sh` SIGTERM mid-stream · `test_connection_thread_reaping.sh` thread stacks reclaimed
+- `test_batched_prefill_error.py` a grouped MLX failure leaves a live stream and the next request intact
 - `test_mlx_error_recovery.sh` an MLX fault costs one request · `test_sleep_inhibit.sh` power assertions
 - `test_multiclient_stress.sh` agents + chats + TTS + image on one server · `test_soak_24h.sh` 4-way soak
 
