@@ -1001,16 +1001,50 @@ func resolveAndConfine(_ path: String, workingDirectory: String?, readableRoots:
         resolved = (wd as NSString).appendingPathComponent(path)
     }
 
-    // Normalize to resolve ".." and symlinks for accurate prefix check
+    // `standardizingPath` folds ".." textually and leaves symlinks alone, so the
+    // check compares where the two really are.
     let normalizedResolved = (resolved as NSString).standardizingPath
     let normalizedWd = (wd as NSString).standardizingPath
+    let real = followingSymlinks(normalizedResolved)
 
-    let within = { (root: String) in normalizedResolved == root || normalizedResolved.hasPrefix(root + "/") }
-    guard within(normalizedWd) || readableRoots.contains(where: { within(($0 as NSString).standardizingPath) }) else {
-        throw ToolError.executionFailed("Access denied: path '\(path)' resolves to '\(normalizedResolved)' which is outside the workspace '\(normalizedWd)'")
+    let within = { (path: String?, root: String?) in
+        guard let path, let root else { return false }
+        return path == root || path.hasPrefix(root + "/")
+    }
+    // A readable root also covers its own links: the user put them there (a linked skill folder).
+    guard within(real, followingSymlinks(normalizedWd))
+            || readableRoots.contains(where: { within(normalizedResolved, ($0 as NSString).standardizingPath) }) else {
+        throw ToolError.executionFailed("Access denied: path '\(path)' resolves to '\(real ?? normalizedResolved)' which is outside the workspace '\(normalizedWd)'")
     }
 
     return normalizedResolved
+}
+
+/// The absolute `path` with every symlink followed, including one whose target does
+/// not exist yet (a write would create it there). nil past the kernel's own link
+/// limit. `realpath` cannot answer for a file about to be created.
+private func followingSymlinks(_ path: String) -> String? {
+    var done = "/"
+    var pending = (path as NSString).pathComponents.filter { $0 != "/" }
+    var followed = 0
+    while !pending.isEmpty {
+        let next = pending.removeFirst()
+        if next == "." { continue }
+        if next == ".." {
+            done = (done as NSString).deletingLastPathComponent
+            continue
+        }
+        let candidate = (done as NSString).appendingPathComponent(next)
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate) else {
+            done = candidate
+            continue
+        }
+        followed += 1
+        if followed > MAXSYMLINKS { return nil }
+        if target.hasPrefix("/") { done = "/" }
+        pending.insert(contentsOf: (target as NSString).pathComponents.filter { $0 != "/" }, at: 0)
+    }
+    return done
 }
 
 // MARK: - Executor

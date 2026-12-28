@@ -89,7 +89,7 @@ enum ApprovalPolicy {
 
     /// True if `path` resolves inside `workingDirectory`. Mirrors the containment
     /// check in `ToolExecutor.resolveAndConfine` (kept independent so this stays a
-    /// pure function). A nil path means "no path-based escape" (allow); a nil
+    /// pure function; only that one follows symlinks, and it is the one that enforces). A nil path means "no path-based escape" (allow); a nil
     /// working directory means we can't prove confinement (deny confinement).
     static func isConfined(_ path: String?, to workingDirectory: String?) -> Bool {
         guard let path, !path.isEmpty else { return true }
