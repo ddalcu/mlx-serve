@@ -298,14 +298,16 @@ struct ShellHandler: ToolHandler {
 
     /// Foreground execution with the timeout backstop. A command still alive at
     /// the timeout is adopted by the registry (never killed) when one is present;
-    /// with no registry it's killed and reported — today's behavior.
+    /// with no registry it's killed and reported. Cancelling the turn kills it.
     private func runForeground(command: String, cwd: String, workingDirectory: String?) async throws -> String {
         let timeout = timeoutSeconds
         let registry = self.registry
         let sessionId = self.sessionId
         let handleBox = self.handleBox
+        let hook = CancelHook()
 
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+        return try await withTaskCancellationHandler {
+          try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 let process = ProcessRegistry.makeProcess(command: command, workingDirectory: workingDirectory)
                 let outPipe = process.standardOutput as! Pipe
@@ -349,6 +351,7 @@ struct ShellHandler: ToolHandler {
                 process.terminationHandler = { _ in exitSem.signal() }
 
                 do {
+                    if hook.isCancelled { throw CancellationError() }
                     try process.run()
                 } catch {
                     outPipe.fileHandleForReading.readabilityHandler = nil
@@ -359,6 +362,7 @@ struct ShellHandler: ToolHandler {
                     return
                 }
                 let pid = process.processIdentifier
+                hook.arm { if process.isRunning { ProcessRegistry.terminateTree(leader: pid) } }
 
                 // Single-resume guard: the adopt branch resumes from a hopped
                 // MainActor task, so a near-simultaneous real exit must not
@@ -377,7 +381,7 @@ struct ShellHandler: ToolHandler {
                     errPipe.fileHandleForReading.readabilityHandler = nil
                     finishOut()
                     finishErr()
-                    if let registry {
+                    if let registry, !hook.isCancelled {
                         let prior = cap.combined()
                         Task { @MainActor in
                             let managed = registry.adopt(process: process, command: command,
@@ -408,6 +412,9 @@ struct ShellHandler: ToolHandler {
                 finish(ShellMessages.completed(cwd: cwd, body: cap.foregroundBody(),
                                                exitCode: process.terminationStatus))
             }
+          }
+        } onCancel: {
+            hook.cancel()
         }
     }
 }
