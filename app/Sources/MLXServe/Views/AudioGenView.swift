@@ -122,6 +122,14 @@ enum VoiceGenInputs {
     static func showsReference(_ model: AudioModelPreset) -> Bool {
         model.supportsCloning
     }
+
+    /// True when the selected model can generate right now: a LAN pick, a
+    /// downloaded bundle on disk, or a local model discovered by `/v1/models`
+    /// (including external plugins with custom directory layouts).
+    static func isReady(model: AudioModelPreset, lanModel: String?,
+                        bundleReady: Bool, serverModels: [ModelInfo]) -> Bool {
+        lanModel != nil || bundleReady || ServerManager.hasLocalModel(model.id, in: serverModels)
+    }
 }
 
 /// Voice tab — neural TTS with zero-shot voice cloning, run natively by the
@@ -188,6 +196,16 @@ struct VoiceGenView: View {
         .onDisappear { stopDictation() }
         .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
+        .onChange(of: server.allModels.map(\.name)) { _, _ in
+            let s = AudioGenSettings.load()
+            guard lanModel == nil, model.id != s.modelId else { return }
+            let resolved = s.resolvedModel(models: server.allModels)
+            if resolved.id != model.id {
+                hydrating = true
+                model = resolved
+                DispatchQueue.main.async { hydrating = false }
+            }
+        }
         .onChange(of: service.phase) { _, phase in
             // A new generation stops whatever is still playing.
             if case .running = phase { stopPlayback() }
@@ -377,6 +395,14 @@ struct VoiceGenView: View {
         dictating = false
     }
 
+    private var isModelReady: Bool {
+        VoiceGenInputs.isReady(
+            model: model,
+            lanModel: lanModel,
+            bundleReady: downloads.bundleReady(model.bundle),
+            serverModels: server.allModels)
+    }
+
     /// Best-per-capability up front, everything else behind "Other Models", and
     /// the Download button ON the model — see `MediaModelChooser`. The transfer
     /// bar and residency both belong to the model, not to the output, so they
@@ -384,7 +410,7 @@ struct VoiceGenView: View {
     private var modelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             modelChooser
-            if lanModel == nil && !downloads.bundleReady(model.bundle) {
+            if !isModelReady {
                 BundleDownloadBar(bundle: model.bundle, showsStartButton: false)
             }
         }
@@ -517,7 +543,7 @@ struct VoiceGenView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: [.command])
-                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (lanModel == nil && !downloads.bundleReady(model.bundle)))
+                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isModelReady)
             }
         }
     }

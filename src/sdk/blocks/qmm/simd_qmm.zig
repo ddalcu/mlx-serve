@@ -386,6 +386,7 @@ test "simd_qmm: mma over half the simdgroups per threadgroup gives the same bits
 }
 
 test "simd_qmm: a shape whose probe fails on this GPU declines by name and leaves no latch" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const wf = try randBf16(&.{ 72, 128 }, 0.02, 3, s);
     defer _ = mlx.mlx_array_free(wf);

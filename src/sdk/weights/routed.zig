@@ -33,6 +33,9 @@ pub const Routed = struct {
     phase_fn: ?*const fn (*anyopaque, bool) Ret(void) = null,
     /// A prompt pass's predicted routes of model layer `layer` (every row's ids), read while its attention runs.
     read_ahead_fn: ?*const fn (*anyopaque, u32, []const u16) Ret(void) = null,
+    /// Optional async prefetch of a layer's next distinct expert group (`<= max_call_experts` IDs) while the current
+    /// fetched group runs on the GPU; the next matching `fetch` awaits and adopts it.
+    prefetch_fn: ?*const fn (*anyopaque, u32, []const u16) Ret(void) = null,
     /// Routed ids a decode-phase call takes: a wider call is a prompt pass, which a source refuses in decode.
     decode_ids: usize = max_call_ids,
     /// True when the source installed a next-layer lookahead selector and consumes predictor scores.

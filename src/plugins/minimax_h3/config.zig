@@ -234,9 +234,8 @@ pub fn availBytes(host_avail: u64, gpu_limit: u64, gpu_active: u64) u64 {
     return @min(host_avail, gpu_limit -| gpu_active);
 }
 
-/// What a staged DiT run is checked against: the bytes it needs and the bytes that hold them. CUDA keeps file-loaded
-/// weights in managed memory that pages to host RAM, so there the DiT is billed to RAM and only the activations to
-/// the GPU.
+/// What a staged DiT run is checked against: the bytes it needs and the bytes that hold them. Where weights page to
+/// host RAM (`mlx.weightsPage`) the DiT is billed to RAM and only the activations to the GPU.
 pub fn canvasBill(dit: u64, activations: u64, host_avail: u64, gpu_limit: u64, gpu_active: u64, weights_page: bool) struct { need: u64, avail: u64 } {
     if (host_avail == 0 and gpu_limit != 0)
         return .{ .need = if (weights_page) activations else dit + activations, .avail = gpu_limit -| gpu_active };
@@ -317,7 +316,8 @@ pub const PackSizes = struct { te: u64, dit_file: u64, video_vae: u64, audio_vae
 pub const PlanIn = struct {
     sizes: PackSizes,
     streaming: bool = false,
-    /// The DiT term of the staged plan: AdaLN precompute on (not a two-time pack), the Turbo LoRA in use.
+    /// The DiT term of the staged plan: AdaLN precompute on (not a two-time pack), and `sizes.turbo_lora` (the Turbo
+    /// LoRA, or an image request's own adapters) in use.
     precompute: bool,
     turbo: bool,
     /// Residency is allowed (`residentEnabled`, no `--ane-video`), and what the cache holds now.
@@ -338,6 +338,8 @@ pub const PlanIn = struct {
 pub const Plan = struct {
     /// The resident set's bytes, or null for the staged plan.
     resident: ?u64 = null,
+    /// The most the request may hold: a resident set with its margin, or the largest stage.
+    ceiling: u64 = 0,
     /// The pool the encodes run under.
     lift: u64 = 0,
     refused: ?struct { what: enum { encode, canvas }, need: u64, avail: u64, dit: u64 = 0 } = null,
@@ -345,7 +347,8 @@ pub const Plan = struct {
 
 /// A request's memory plan before any stage loads (a Metal OOM mid-step is uncatchable): resident while the whole set,
 /// the request and a margin fit; else staged, refused by name when its encode or DiT stage does not fit. The encode's
-/// lift then takes what the plan leaves of live free memory less that margin, never past the billed lift.
+/// lift then takes what the plan leaves of live free memory less that margin, never past the billed lift. A set is kept
+/// only inside the GPU's own limit, also where weights page to host RAM.
 pub fn plan(in: PlanIn) Plan {
     const sz = in.sizes;
     // A staged retry releases this model before loading a stage.
@@ -353,6 +356,9 @@ pub fn plan(in: PlanIn) Plan {
     const gpu = in.gpu_active -| in.cache_now;
     const avail = availBytes(host, in.gpu_limit, gpu);
     const full = in.gpu_limit != 0 and gpu >= in.gpu_limit;
+    // A card full of weights that page to RAM still has its whole size for a stage's own buffers.
+    const stage_gpu = if (full and in.weights_page) 0 else gpu;
+    const stage_avail = availBytes(host, in.gpu_limit, stage_gpu);
     const init_held = if (in.init) in.encode_held else 0;
     const need = residentBytes(sz.te, sz.dit_file, sz.video_vae + sz.audio_vae, sz.turbo_lora, @max(in.activations, init_held));
     const margin = residentMargin(in.total_ram);
@@ -361,16 +367,19 @@ pub fn plan(in: PlanIn) Plan {
         const lift = encodeLift(in.billed_lift, in.total_ram, avail -| margin, set + in.encode_held);
         // Only credit the core weights. Codecs can be partial or quantized and
         // a Realita resident releases the AdaLN matrices after precomputation.
-        return .{ .resident = sz.te + ditResidentBytes(sz.dit_file, in.streaming), .lift = lift };
+        return .{ .resident = sz.te + ditResidentBytes(sz.dit_file, in.streaming), .ceiling = need + margin, .lift = lift };
     }
-    if (in.init and (avail > 0 or full) and sz.video_vae + in.encode_held > avail)
-        return .{ .refused = .{ .what = .encode, .need = sz.video_vae + in.encode_held, .avail = avail } };
+    if (in.init and (stage_avail > 0 or full) and sz.video_vae + in.encode_held > stage_avail)
+        return .{ .refused = .{ .what = .encode, .need = sz.video_vae + in.encode_held, .avail = stage_avail } };
     const codecs = if (in.streaming) sz.video_vae + sz.audio_vae else 0;
     const dit = ditResidentBytes(sz.dit_file, in.precompute) + (if (in.turbo) sz.turbo_lora else 0);
-    const bill = canvasBill(dit, in.activations + codecs, host, in.gpu_limit, gpu, in.weights_page);
+    const bill = canvasBill(dit, in.activations + codecs, host, in.gpu_limit, stage_gpu, in.weights_page);
     if (dit > 0 and (bill.avail > 0 or full) and bill.need > bill.avail)
         return .{ .refused = .{ .what = .canvas, .need = bill.need, .avail = bill.avail, .dit = dit } };
-    return .{ .lift = encodeLift(in.billed_lift, in.total_ram, avail -| margin, sz.video_vae + in.encode_held) };
+    return .{
+        .ceiling = @max(sz.te, @max(dit, sz.video_vae + sz.audio_vae) + in.activations + codecs),
+        .lift = encodeLift(in.billed_lift, in.total_ram, avail -| margin, sz.video_vae + in.encode_held),
+    };
 }
 
 const InitCanvas = struct { width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
@@ -643,6 +652,7 @@ test "h3 plan: the encode lifts into what the plan leaves of free memory less th
             try std.testing.expect(f.what != .encode or flash8.video_vae + q.held > free - warm_cache);
         } else if (q.p.resident) |bytes| {
             try std.testing.expect(bytes <= free -| margin);
+            try std.testing.expect(q.p.ceiling > bytes + margin and q.p.ceiling <= free);
         } else if (q.p.lift > 0) {
             try std.testing.expect(flash8.video_vae + q.held + q.p.lift + margin <= free);
         }
@@ -667,12 +677,21 @@ test "h3 plan: exhausted GPU room is distinct from an unknown limit" {
     try std.testing.expect(plan(req).refused != null);
     req.gpu_limit = 0;
     try std.testing.expect(plan(req).refused == null);
+    // Weights that page to RAM can fill the card and still run, but not beside buffers larger than the card.
+    req.host_avail = 60 * GB;
+    req.gpu_limit = 48 * GB;
+    req.gpu_active = req.gpu_limit;
+    req.weights_page = true;
+    try std.testing.expect(plan(req).refused == null and plan(req).resident == null);
+    req.activations = 49 * GB;
+    try std.testing.expect(plan(req).refused != null);
 }
 
 test "h3 plan: Realita stages both codecs beside the streaming DiT" {
     const GB: u64 = 1 << 30;
     var req = flashPlan(64 * GB, 18 * GB, 0, 256, 256, 22, false).in;
     try std.testing.expect(plan(req).refused == null);
+    try std.testing.expectEqual(@max(flash8.te, flash8.dit_file + req.activations), plan(req).ceiling);
     req.streaming = true;
     const denial = plan(req).refused orelse return error.ExpectedRefusal;
     try std.testing.expectEqual(flash8.dit_file + flash8.video_vae + flash8.audio_vae + req.activations, denial.need);

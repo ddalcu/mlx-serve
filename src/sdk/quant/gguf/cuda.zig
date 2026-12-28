@@ -1358,8 +1358,8 @@ test "int8 IQ gathers and SwiGLU agree with the exact ones at K 256 and 2048" {
     const experts = 4;
     const pairs: c_int = 6;
     var prng = std.Random.DefaultPrng.init(0x1D4);
+    // Borrowed from the process-wide cache: freeing it leaves every later reader a dangling handle.
     const sigtab = try @import("../../blocks/mlp/fused_activations.zig").swigluSigTable(s, .bfloat16, a);
-    defer _ = mlx.mlx_array_free(sigtab);
     inline for ([_]GgmlType{ .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s }) |ty| for ([_]c_int{ 256, 2048 }) |K| {
         const bb = ty.blockBytes();
         const nb: usize = @intCast(@divExact(K, 256));

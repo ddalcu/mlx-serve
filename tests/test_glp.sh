@@ -93,8 +93,8 @@ def props():
         return json.loads(r.read())
 
 
-def ask(prompt):
-    body = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 24, "stream": False,
+def ask(prompt, model):
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 24, "stream": False,
             "logprobs": True, "top_logprobs": 5, "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -107,7 +107,12 @@ def ask(prompt):
 if sys.argv[2] == "props":
     print(json.dumps(props().get("glp")))
 else:
-    print(json.dumps([ask(p) for p in PROMPTS]))
+    with urllib.request.urlopen(BASE + "/v1/models", timeout=60) as r:
+        ids = {m["id"] for m in json.load(r)["data"] if m["loaded"]}
+    base, = [mid for mid in ids if not mid.endswith("+glp")]
+    model = base + "+glp" if sys.argv[2] == "steer" else base
+    assert model in ids, (model, ids)
+    print(json.dumps([ask(p, model) for p in PROMPTS]))
 PYEOF
 
 # start <log> <flags...>: this script's server on $PORT, up to a 600 s load; 1 when it never gets healthy.
@@ -172,12 +177,13 @@ srv_stop "$SERVER_PID"; SERVER_PID=""
 
 start "$WORK/zero.log" --glp "$VECTOR" --glp-alpha 0 || { echo "[fail] alpha-0 server did not start"; tail -5 "$WORK/zero.log"; exit 1; }
 python3 -I "$WORK/probe.py" "$PORT" props >"$WORK/zero.props" || fails=$((fails + 1))
-python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/zero.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" steer >"$WORK/zero.json" || fails=$((fails + 1))
 srv_stop "$SERVER_PID"; SERVER_PID=""
 
 start "$WORK/steered.log" --glp "$VECTOR" --glp-alpha 1 || { echo "[fail] steered server did not start"; tail -5 "$WORK/steered.log"; exit 1; }
 python3 -I "$WORK/probe.py" "$PORT" props >"$WORK/steered.props" || fails=$((fails + 1))
-python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/steered.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/plain.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" steer >"$WORK/steered.json" || fails=$((fails + 1))
 srv_stop "$SERVER_PID"; SERVER_PID=""
 
 python3 -I - "$WORK" <<'PYEOF'
@@ -194,6 +200,7 @@ def load(name):
 
 stock, zero, steered = load("stock.json"), load("zero.json"), load("steered.json")
 armed = load("steered.props")
+assert load("plain.json") == stock, "the plain model id must stay unsteered with a vector armed"
 same = zero == stock
 print(f"[{'ok' if same else 'fail'}] --glp-alpha 0: tokens and logprobs equal the stock model's")
 fails += 0 if same else 1
@@ -228,7 +235,7 @@ json.dump({model: {"glp": {"path": vector, "alpha": 1}}}, open(path, "w"))
 PYEOF
 start "$WORK/settings.log" || { echo "[fail] saved-vector server did not start"; tail -5 "$WORK/settings.log"; exit 1; }
 python3 -I "$WORK/probe.py" "$PORT" props >"$WORK/settings.props" || fails=$((fails + 1))
-python3 -I "$WORK/probe.py" "$PORT" answer >"$WORK/settings.json" || fails=$((fails + 1))
+python3 -I "$WORK/probe.py" "$PORT" steer >"$WORK/settings.json" || fails=$((fails + 1))
 srv_stop "$SERVER_PID"; SERVER_PID=""
 
 printf '%s\n' "{\"$MODEL\":{}}" >"$WORK/.mlx-serve/model-settings.json"

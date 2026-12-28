@@ -144,17 +144,30 @@ pub fn qsaVerifyGatherAttn(
     if (bs[0] != 1 or bs[1] != seq_len or bs[2] <= 0) return dq.no(.geometry);
     const kb: c_int = bs[2];
 
-    if (kv_view.k.ctx == null or kv_view.v.ctx == null) return dq.no(.geometry);
-    const ks = mlx.getShape(kv_view.k);
-    if (ks.len != 4 or ks[0] != 1) return dq.no(.geometry);
-    const h_kv: c_int = ks[1];
-    const kv: c_int = ks[2];
-    dq.kv = kv;
-    if (h_kv <= 0 or kv <= 0 or @rem(h_q, h_kv) != 0) return dq.no(.geometry);
-    if (ks[3] != head_dim) return dq.no(.geometry);
-    const vs = mlx.getShape(kv_view.v);
-    if (vs.len != 4 or vs[0] != 1 or vs[1] != h_kv or vs[2] != kv or vs[3] != head_dim) return dq.no(.geometry);
-    if (kv <= qsaVerifyGatherMinKvFor(kv_view.has_quant_triple)) return dq.no(.kv_floor);
+    var h_kv: c_int = 0;
+    var kv: c_int = 0;
+    if (kv_view.isSym8()) {
+        const kqs = mlx.getShape(kv_view.k_triple_q);
+        const vqs = mlx.getShape(kv_view.v_triple_q);
+        if (kqs.len != 4 or vqs.len != 4 or kqs[0] != 1 or vqs[0] != 1) return dq.no(.geometry);
+        h_kv = kqs[1];
+        kv = kqs[2];
+        dq.kv = kv;
+        if (h_kv <= 0 or kv <= 0 or @rem(h_q, h_kv) != 0) return dq.no(.geometry);
+        if (kqs[3] * 4 != head_dim or vqs[1] != h_kv or vqs[2] != kv or vqs[3] * 4 != head_dim) return dq.no(.geometry);
+    } else {
+        if (kv_view.k.ctx == null or kv_view.v.ctx == null) return dq.no(.geometry);
+        const ks = mlx.getShape(kv_view.k);
+        if (ks.len != 4 or ks[0] != 1) return dq.no(.geometry);
+        h_kv = ks[1];
+        kv = ks[2];
+        dq.kv = kv;
+        if (h_kv <= 0 or kv <= 0 or @rem(h_q, h_kv) != 0) return dq.no(.geometry);
+        if (ks[3] != head_dim) return dq.no(.geometry);
+        const vs = mlx.getShape(kv_view.v);
+        if (vs.len != 4 or vs[0] != 1 or vs[1] != h_kv or vs[2] != kv or vs[3] != head_dim) return dq.no(.geometry);
+    }
+    if (kv <= qsaVerifyGatherMinKvFor(kv_view.isQuant())) return dq.no(.kv_floor);
 
     const geom = QsaVerifyGeom.compute(seq_len, kv, ratio, kb) orelse return dq.no(.width);
     if (geom.k_blocks <= 0 or geom.rows <= 0 or geom.rows >= kv) return dq.no(.no_win);
@@ -313,15 +326,35 @@ pub fn qsaVerifyGatherAttn(
     defer _ = mlx.mlx_array_free(add4);
     try mlx.check(mlx.mlx_reshape(&add4, addv, &[_]c_int{ 1, 1, seq_len, geom.rows }, 4, s));
 
-    // Gather rows: quant triples when the view carries affine 4/8-bit (then
-    // dequantize ONLY the subset — the whole point at `--kv-quant 8`), else
-    // dense rows. Dequantize groups along D, so subset-first is exactly
-    // full-first-restricted (pinned by the take-then-dequantize test).
+    // Gather rows: quant buffers when the view carries sym_i8 gs=16 or affine 4/8-bit
+    // (dequantizing ONLY the subset), else dense rows. Dequantize groups along D, so
+    // subset-first is exactly full-first-restricted (pinned by the take-then-dequantize test).
     var gk = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gk);
     var gv = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gv);
-    if (kv_view.has_quant_triple and (kv_view.bits == 4 or kv_view.bits == 8)) {
+    if (kv_view.isSym8() and kv_view.bits == 8 and kv_view.group_size == 16) {
+        const kq = kv_view.k_triple_q;
+        const vq = kv_view.v_triple_q;
+        const kqs = mlx.getShape(kq);
+        const vqs = mlx.getShape(vq);
+        if (kqs.len != 4 or vqs.len != 4 or kqs[0] != 1 or vqs[0] != 1 or
+            kqs[1] != h_kv or vqs[1] != h_kv or kqs[2] != kv or vqs[2] != kv) return dq.no(.quant_layout);
+        const gkq = try takeContig(s, kq, tok_u32, 2);
+        defer _ = mlx.mlx_array_free(gkq);
+        const gks = try takeContig(s, kv_view.k_triple_scales, tok_u32, 2);
+        defer _ = mlx.mlx_array_free(gks);
+        const gvq = try takeContig(s, vq, tok_u32, 2);
+        defer _ = mlx.mlx_array_free(gvq);
+        const gvs = try takeContig(s, kv_view.v_triple_scales, tok_u32, 2);
+        defer _ = mlx.mlx_array_free(gvs);
+        const gkd = try kv_quant.dequantizeSymI8(s, gkq, gks, kv_view.group_size, kv_view.dense_dtype);
+        defer _ = mlx.mlx_array_free(gkd);
+        const gvd = try kv_quant.dequantizeSymI8(s, gvq, gvs, kv_view.group_size, kv_view.dense_dtype);
+        defer _ = mlx.mlx_array_free(gvd);
+        try mlx.check(mlx.mlx_array_set(&gk, gkd));
+        try mlx.check(mlx.mlx_array_set(&gv, gvd));
+    } else if (kv_view.has_quant_triple and (kv_view.bits == 4 or kv_view.bits == 8)) {
         const kq = kv_view.k_triple_q;
         const vq = kv_view.v_triple_q;
         if (kq.ctx == null or vq.ctx == null) return dq.no(.quant_layout);
@@ -801,6 +834,8 @@ test "qsa route: dense bf16 verify at kv 20000 takes the fused kernel through th
     // the dense-variant seam's false must restore the mask route.
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
+    // CUDA serves these rows from its own per-row kernel (`qsa_decode_cuda.attend`).
+    const fused_arm: u8 = if (mlx.cudaAvailable()) 4 else 1;
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
     const kv: c_int = 20000;
@@ -844,7 +879,7 @@ test "qsa route: dense bf16 verify at kv 20000 takes the fused kernel through th
         };
         for (0..12) |li| {
             const r = try qsaSlotAttn(s, q, &view, blocks, &mask_new, &arms_new, seq, ratio, scale);
-            try std.testing.expectEqual(@as(u8, 1), r.cost_bit);
+            try std.testing.expectEqual(fused_arm, r.cost_bit);
             if (li == 0) fused_out = r.out else _ = mlx.mlx_array_free(r.out);
         }
         const new_ops = mlx.op_count.load(.monotonic) - before_new;
@@ -875,8 +910,7 @@ test "qsa route: dense bf16 verify at kv 20000 takes the fused kernel through th
         std.debug.print("[qsa-route] dense S={d} kv={d}, 12 layers: fused route {d} ops, mask route {d} ops\n", .{ seq, kv, new_ops, old_ops });
         // Measured on the M5 Ultra: S=4 60 vs 105, S=6 60 vs 141. The mask route's cost grows
         // with S (one split-sdpa group per two rows); the bar is three ops saved per layer.
-        try std.testing.expect(old_ops > new_ops);
-        try std.testing.expect(old_ops - new_ops >= 3 * 12);
+        if (mlx.metalKernelsAvailable()) try std.testing.expect(old_ops >= new_ops + 3 * 12);
         try std.testing.expect((try attn256Cosine(fused_out, mask_out, s)) > 0.99999);
     }
 }
@@ -931,4 +965,55 @@ test "qsa route: qsaWantsBlocks admits verify widths wherever the fused kernel s
     sparse_attn.qsa_attn_min_s_override = null;
     transformer.qsa_gather_override = false;
     try std.testing.expect(!qsaWantsBlocks(1, 40000, 4, false));
+}
+
+test "qsaVerifyGatherAttn: sym8gs16 4-buffer subset-dequant matches F32 reference" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    const prev_vg = qsa_verify_gather_override;
+    const prev_min = qsa_verify_gather_min_kv_override;
+    defer {
+        qsa_verify_gather_override = prev_vg;
+        qsa_verify_gather_min_kv_override = prev_min;
+    }
+    qsa_verify_gather_override = true;
+    qsa_verify_gather_min_kv_override = 1;
+
+    var prng = std.Random.DefaultPrng.init(0x5A8_7E12);
+    const rnd = prng.random();
+    const ratio: c_int = 4;
+    const kv: c_int = 3075;
+    const kb: c_int = 32;
+    const seq_len: c_int = 6;
+    const scale: f32 = 1.0 / 16.0;
+
+    const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, seq_len, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k_dense = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kv, 256 }, s);
+    defer _ = mlx.mlx_array_free(k_dense);
+    const v_dense = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kv, 256 }, s);
+    defer _ = mlx.mlx_array_free(v_dense);
+
+    var cache = try KVCache.initWithConfig(ta, 1, kv_quant.KVQuantConfig.symI8());
+    defer cache.deinit();
+    var view = try cache.update(0, k_dense, v_dense, s, 0);
+    defer view.deinit();
+    try std.testing.expect(view.isSym8());
+    try std.testing.expect(!view.has_quant_triple);
+
+    const bh = try qsaVerifyBlocksHost(ta, rnd, seq_len, kv, kb, ratio);
+    defer ta.free(bh);
+    const blocks = mlx.mlx_array_new_data(bh.ptr, &[_]c_int{ 1, seq_len, kb }, 3, .int32);
+    defer _ = mlx.mlx_array_free(blocks);
+    const mask = try qsaMaskFromBlocks(s, blocks, kv, ratio);
+    defer _ = mlx.mlx_array_free(mask);
+
+    const got = (try qsaVerifyGatherAttn(s, q, &view, blocks, ratio, scale)) orelse return error.VerifyGatherDeclined;
+    defer _ = mlx.mlx_array_free(got);
+    const dv = try view.dense(s);
+    const ref = try attn256Reference(q, dv.k, dv.v, scale, "array", mask, s);
+    defer _ = mlx.mlx_array_free(ref);
+    try std.testing.expect((try attn256MaxDiff(got, ref, s)) < 0.015);
+    try std.testing.expect((try attn256Cosine(got, ref, s)) > 0.9999);
 }

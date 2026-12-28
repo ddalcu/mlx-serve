@@ -138,6 +138,9 @@ struct ChatModelPill: View {
                         .frame(maxWidth: compact ? Self.compactNameWidth : Self.maxNameWidth,
                                alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
+                    if server.lanChatModelId == nil, server.chatGLP != nil {
+                        Text(verbatim: "+glp").font(.app(.caption, weight: .semibold))
+                    }
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.app(.caption2, weight: .semibold))
                         .foregroundStyle(.secondary)

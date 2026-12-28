@@ -104,30 +104,16 @@ pub var g_lan_discover: bool = false;
 /// proxied with the provider's key. Started by `serve()` beside the LAN.
 pub var g_providers: ?*providers_mod.Providers = null;
 
-/// Should boot print the open-bind warning? True only when serve mode is about
-/// to listen on a non-loopback address the user never chose: no explicit
-/// `--host` (the default is still 0.0.0.0) and no `--lan-share` (which needs
-/// the wide bind). A future release flips the default to 127.0.0.1 — at which
-/// point the host check silences this without a code change.
-pub fn shouldWarnOpenBind(host_explicit: bool, lan_share: bool, host: []const u8) bool {
-    if (host_explicit or lan_share) return false;
-    return !(std.mem.startsWith(u8, host, "127.") or
-        std.mem.eql(u8, host, "::1") or
-        std.mem.eql(u8, host, "localhost"));
+/// The bind address: `--host` when given, else this machine only; `--lan-share` needs the network.
+pub fn bindHost(explicit: ?[]const u8, lan_share: bool) []const u8 {
+    return explicit orelse if (lan_share) "0.0.0.0" else "127.0.0.1";
 }
 
-test "shouldWarnOpenBind: warn only on an UNCHOSEN non-loopback bind" {
-    // Default bind (0.0.0.0, nobody asked) → warn: a first-launch user is
-    // serving whatever network the laptop joins.
-    try std.testing.expect(shouldWarnOpenBind(false, false, "0.0.0.0"));
-    // Someone who CHOSE the bind is not nagged — explicit --host (any value)…
-    try std.testing.expect(!shouldWarnOpenBind(true, false, "0.0.0.0"));
-    // …or --lan-share, which needs the wide bind by design.
-    try std.testing.expect(!shouldWarnOpenBind(false, true, "0.0.0.0"));
-    // Loopback defaults never warn (the future 127.0.0.1 default).
-    try std.testing.expect(!shouldWarnOpenBind(false, false, "127.0.0.1"));
-    try std.testing.expect(!shouldWarnOpenBind(false, false, "localhost"));
-    try std.testing.expect(!shouldWarnOpenBind(false, false, "::1"));
+test "bindHost: this machine only unless --host or --lan-share opens it" {
+    try std.testing.expectEqualStrings("127.0.0.1", bindHost(null, false));
+    try std.testing.expectEqualStrings("0.0.0.0", bindHost(null, true));
+    try std.testing.expectEqualStrings("0.0.0.0", bindHost("0.0.0.0", false));
+    try std.testing.expectEqualStrings("127.0.0.1", bindHost("127.0.0.1", true));
 }
 
 const io_util = @import("../../sdk/util/io_util.zig");
@@ -238,7 +224,7 @@ pub const Launch = struct {
     prefix_cache_valkey_namespace: []const u8 = "",
     ssm_checkpoint_stride: u32 = 256,
     ssm_checkpoint_max: u32 = 16,
-    /// `--ane`: serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine.
+    /// `--ane`: serve dense qwen3_5, Qwen3, and muse_glimmer MLX packs on the Neural Engine.
     ane: bool = false,
 };
 pub const launch_shared = @import("../../sdk/util/shared.zig").Shared(Launch, "launch", .{}, @This());
@@ -450,6 +436,11 @@ pub fn serve(
         return err;
     };
     defer server.deinit(io);
+    // Before any other thread runs: the inference thread wakes for edits only if the file read here names a cache size.
+    request_model.g_model_aliases.alloc = load_params.registry.allocator;
+    request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
+    request_model.g_model_aliases.refreshNow(io);
+    load_params.registry.pin_settings = &request_model.g_model_aliases;
     var startup: StartupResponder = .{ .server = &server, .registry = load_params.registry, .allocator = allocator, .io = io };
     if (!load_params.no_initial_load) startup.start();
     defer startup.stop();
@@ -504,9 +495,6 @@ pub fn serve(
     global_registry = scheduler.registry;
     defer global_registry = null;
     defer @import("model_queue.zig").deinit(scheduler.registry.allocator);
-    request_model.g_model_aliases.alloc = scheduler.registry.allocator;
-    request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
-    scheduler.registry.pin_settings = &request_model.g_model_aliases;
     sampling.g_generation_settings.alloc = scheduler.registry.allocator;
     sampling.g_generation_settings.path = model_settings_mod.homeFile(&sampling.g_generation_settings_path, "generation-settings.json");
 

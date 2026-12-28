@@ -30,6 +30,9 @@ the Qwen3-VL tower in `text_encoder/`; mlx-community's spelling ships no root co
 - The edit prefix cache keeps the text + reference K/V of the first step; target-only steps reuse it. The block-causal
   segment walk (`segmentSdpaWalk`) equals the dense mask; two adjacent image blocks stay separate segments.
 - Text tokens read the t=0 modulation row, image (target) tokens the sampled-t row; an edit's references read t=0.
+- With FP8 tensor cores (`config.fp8`, LOSSY, `--no-w8a8` off) the block linears load as MXFP8. A target-only step reads
+  one modulation row, so its blocks run FP8 end to end (`blockFp8`); the first step, with its text rows, and a linear
+  with an adapter take the op chain.
 - The fused RoPE equals the chain bit for bit (separate f32 roundings, `fp contract(off)`); the edit forward never
   takes it.
 

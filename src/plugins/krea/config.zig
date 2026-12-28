@@ -59,9 +59,13 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     };
 }
 
-/// Everything stays resident; the DiT at its int8 size under `--w8a8`, unless `--ane-image` keeps a quantized DiT
-/// packed for the ANE seam (a bf16 one converts as without it).
+/// Whether the DiT's block linears load as MXFP8 copies.
+pub const fp8 = pack_bytes.fitsMxfp8;
+
+/// Everything stays resident; the DiT at its MXFP8 copy where `fp8` says so, else at its int8 size under `--w8a8`,
+/// unless `--ane-image` keeps a quantized DiT packed for the ANE seam (a bf16 one converts as without it).
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
+    if (fp8(dir, m)) return pack_bytes.residentMxfp8(dir);
     return pack_bytes.residentWeights(dir, m, !m.ane_image or !pack_bytes.ditQuantized(dir));
 }
 
@@ -96,4 +100,16 @@ test "krea config: a krea2_raw pack runs real CFG at Krea's scale" {
     var c: abi.MediaCaps = .{};
     caps(&dir, &c);
     try testing.expect(c.guidance and c.default_guidance == 4.5);
+}
+
+test "krea config: the bill is the MXFP8 copies' where they load" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var dit = @import("../../sdk/testing/tensors.zig").Tensors.init(arena.allocator(), 1);
+    try dit.rand("blocks.0.attn.wq.weight", .{}, &.{ 64, 256 }, .BF16, 1);
+    const mem: fixture.MemDir = .{ .files = &.{.{ .name = "transformer_bf16.safetensors", .bytes = try dit.bytes() }} };
+    const dir = mem.packDir();
+    const copies = pack_bytes.residentMxfp8(&dir);
+    try testing.expectEqual(copies, billLoad(&dir, &.{ .mxfp8 = true, .gpu_working_set = copies * 2 }));
+    try testing.expect(billLoad(&dir, &.{ .mxfp8 = true, .gpu_working_set = copies }) != copies);
 }

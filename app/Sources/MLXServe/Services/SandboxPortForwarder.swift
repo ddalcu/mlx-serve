@@ -212,7 +212,7 @@ final class SandboxPortForwarder: @unchecked Sendable {
 
     /// Bidirectional byte pump between an accepted host connection and a fresh
     /// connection into the guest. Either side closing/erroring tears down both.
-    private static func relay(client: NWConnection, to host: NWEndpoint.Host, port: NWEndpoint.Port, on queue: DispatchQueue) {
+    fileprivate static func relay(client: NWConnection, to host: NWEndpoint.Host, port: NWEndpoint.Port, on queue: DispatchQueue) {
         let upstream = NWConnection(host: host, port: port, using: .tcp)
         client.start(queue: queue)
         upstream.start(queue: queue)
@@ -233,4 +233,103 @@ final class SandboxPortForwarder: @unchecked Sendable {
             pump(from: src, to: dst)
         }
     }
+}
+
+// MARK: - Guest → this Mac
+
+/// The guest dials this Mac at the NAT gateway, where a server bound to this Mac only is not
+/// listening. This listens there and forwards to loopback, answering that one guest.
+/// The guest reports its own address, so only a VM bridge is ever listened on.
+final class SandboxHostRelay: @unchecked Sendable {
+    struct Interface: Equatable {
+        var name: String
+        var address: String
+        var netmask: String
+    }
+
+    struct Route: Equatable {
+        var address: String
+        var port: UInt16
+        var guest: String
+        var target: String
+        var targetPort: UInt16
+    }
+
+    private let queue = DispatchQueue(label: "mlxserve.sandbox.hostrelay")
+    private var route: Route?          // guarded by `queue`
+    private var listener: NWListener?  // guarded by `queue`
+
+    deinit { listener?.cancel() }
+
+    /// This Mac's address on the guest's subnet. vmnet's bridges are `bridge100` and up
+    /// (`bridge0` is the Thunderbolt Bridge).
+    static func gateway(forGuest guest: String, among interfaces: [Interface]) -> String? {
+        func bytes(_ ip: String) -> [UInt8]? { IPv4Address(ip).map { [UInt8]($0.rawValue) } }
+        guard let g = bytes(guest) else { return nil }
+        return interfaces.first { i in
+            guard i.name.hasPrefix("bridge1"), let a = bytes(i.address), let m = bytes(i.netmask),
+                  m != [0, 0, 0, 0] else { return false }
+            return zip(zip(a, g), m).allSatisfy { $0.0 & $1 == $0.1 & $1 }
+        }?.address
+    }
+
+    static func route(guest: String, serverPort: UInt16,
+                      interfaces: [Interface] = hostInterfaces()) -> Route? {
+        gateway(forGuest: guest, among: interfaces).map {
+            Route(address: $0, port: serverPort, guest: guest, target: "127.0.0.1", targetPort: serverPort)
+        }
+    }
+
+    static func hostInterfaces() -> [Interface] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
+        defer { freeifaddrs(head) }
+        // A netmask's sockaddr may be cut short of its zero bytes.
+        func dotted(_ sa: UnsafeMutablePointer<sockaddr>) -> String {
+            (4..<8).map { $0 < Int(sa.pointee.sa_len) ? String(UnsafeRawPointer(sa).load(fromByteOffset: $0, as: UInt8.self)) : "0" }
+                .joined(separator: ".")
+        }
+        return sequence(first: first, next: { $0.pointee.ifa_next }).compactMap { p in
+            guard let addr = p.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
+                  let mask = p.pointee.ifa_netmask else { return nil }
+            return Interface(name: String(cString: p.pointee.ifa_name), address: dotted(addr), netmask: dotted(mask))
+        }
+    }
+
+    /// Opens, moves or closes the listener to match `next`; a failed one is retried on the next call.
+    func update(_ next: Route?) {
+        queue.sync {
+            guard next != route else { return }
+            listener?.cancel()
+            listener = nil
+            route = nil
+            guard let next, let port = NWEndpoint.Port(rawValue: next.port),
+                  let targetPort = NWEndpoint.Port(rawValue: next.targetPort),
+                  let guest = IPv4Address(next.guest) else { return }
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(next.address), port: port)
+            guard let opened = try? NWListener(using: params) else { return }
+            opened.newConnectionHandler = { [queue] client in
+                guard case .hostPort(.ipv4(let peer), _) = client.endpoint, peer.rawValue == guest.rawValue else {
+                    client.cancel()
+                    return
+                }
+                SandboxPortForwarder.relay(client: client, to: NWEndpoint.Host(next.target), port: targetPort, on: queue)
+            }
+            opened.stateUpdateHandler = { [weak self, weak opened] state in
+                guard case .failed(let error) = state else { return }
+                NSLog("[sandbox] the guest cannot reach the server at \(next.address):\(next.port): \(error)")
+                opened?.cancel()
+                guard let self, self.listener === opened else { return }
+                self.listener = nil
+                self.route = nil
+            }
+            opened.start(queue: queue)
+            listener = opened
+            route = next
+        }
+    }
+
+    func stop() { update(nil) }
 }

@@ -159,7 +159,7 @@ pub fn register(set: *kc.Set) !void {
 // ── tests ──
 
 test "kernel contract vision: the deformable columns pass gates 1-4" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();

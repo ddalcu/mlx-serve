@@ -6,6 +6,13 @@ import XCTest
 /// A wrong arg here would silently launch the server with the wrong config,
 /// so we lock down the contract.
 final class ServerOptionsTests: XCTestCase {
+    func testSymmetricKvQuantReachesTheServerFlag() {
+        var o = ServerOptions()
+        o.kvQuant = .sym8
+        let args = o.toCLIArgs()
+        XCTAssertEqual(args.firstIndex(of: "--kv-quant").map { args[$0 + 1] }, "sym8gs16")
+    }
+
     func testDefaultsProduceCanonicalArgs() {
         let opts = ServerOptions()
         let args = opts.toCLIArgs()
@@ -13,7 +20,7 @@ final class ServerOptionsTests: XCTestCase {
         // Always present.
         XCTAssertEqual(args.first, "--serve")
         XCTAssertTrue(contains(args, flag: "--port", value: "11234"))
-        XCTAssertTrue(contains(args, flag: "--host", value: "0.0.0.0"))
+        XCTAssertTrue(contains(args, flag: "--host", value: "127.0.0.1"))
         XCTAssertTrue(contains(args, flag: "--log-level", value: "info"))
         // Default `ctxSize == 0` means "Auto" — server picks the memory-bounded
         // safe ceiling at startup. The CLI flag is omitted entirely in that
@@ -307,6 +314,54 @@ final class ServerOptionsTests: XCTestCase {
         opts.migrateLegacyPrefixCacheMem(defaults)
         XCTAssertTrue(contains(opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB),
                                flag: "--prefix-cache-mem", value: "2GB"))
+    }
+
+    func testServerListensOnThisMacOnlyUnlessSomethingOpensIt() {
+        var o = ServerOptions()
+        func bound() -> String {
+            let args = o.toCLIArgs()
+            return args[args.firstIndex(of: "--host")! + 1]
+        }
+        o.host = "  "
+        XCTAssertEqual(bound(), "127.0.0.1")
+        o.apiKey = "secret"
+        XCTAssertEqual(bound(), "127.0.0.1", "a key does not open the port")
+        o.host = "0.0.0.0"
+        XCTAssertEqual(bound(), "0.0.0.0")
+
+        // Sharing models needs the network; a switch with nothing to share does not.
+        o.host = "127.0.0.1"
+        o.lanShareEnabled = true
+        o.lanShareAll = false
+        XCTAssertEqual(bound(), "127.0.0.1")
+        o.lanSharedModels = ["org/model"]
+        XCTAssertEqual(bound(), "0.0.0.0")
+        o.host = "192.168.1.20"
+        XCTAssertEqual(bound(), "192.168.1.20")
+        o.host = "localhost"
+        o.lanSharedModels = []
+        o.lanShareAll = true
+        XCTAssertEqual(bound(), "0.0.0.0")
+        o.lanShareEnabled = false
+        o.lanDiscoverEnabled = true
+        XCTAssertEqual(bound(), "localhost")
+    }
+
+    /// Every launch saved the old default, so it moves to this Mac once; a later "0.0.0.0" stays.
+    func testLegacyHostDefaultMovesToThisMacOnce() throws {
+        let defaults = UserDefaults(suiteName: "HostDefaultMigration.\(UUID().uuidString)")!
+        var opts = try JSONDecoder().decode(ServerOptions.self, from: Data(#"{"host":"0.0.0.0"}"#.utf8))
+        opts.migrateLegacyHostDefault(defaults)
+        XCTAssertEqual(opts.host, "127.0.0.1")
+
+        opts.host = "0.0.0.0"
+        opts.migrateLegacyHostDefault(defaults)
+        XCTAssertEqual(opts.host, "0.0.0.0")
+
+        var specific = ServerOptions()
+        specific.host = "192.168.1.20"
+        specific.migrateLegacyHostDefault(UserDefaults(suiteName: "HostDefaultMigration.\(UUID().uuidString)")!)
+        XCTAssertEqual(specific.host, "192.168.1.20")
     }
 
     func testHighConcurrencySettingsSurviveReloadAndLaunch() throws {
@@ -940,6 +995,24 @@ extension ServerOptionsTests {
         o.wakePhrase = "hey jarvis"
         let back = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(o))
         XCTAssertEqual(back.wakePhrase, "hey jarvis")
+    }
+
+    func testVoiceSilenceTimeoutSurvivesSettingsRoundTrip() throws {
+        let legacy = try JSONDecoder().decode(ServerOptions.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacy.voiceSilenceTimeout, 1.1)
+        var options = legacy
+        options.voiceSilenceTimeout = 2.5
+        let saved = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(options))
+        XCTAssertEqual(saved.voiceSilenceTimeout, 2.5)
+        XCTAssertEqual(saved.transcriptAutoStopMinutes, 10)
+        XCTAssertTrue(legacy.serverLaunchEquals(saved))
+    }
+
+    func testVoiceSilenceTimeoutStaysWithinSliderRange() throws {
+        for (input, expected) in [(0, 0.5), (60, 5.0)] {
+            let data = Data(#"{"voiceSilenceTimeout":\#(input)}"#.utf8)
+            XCTAssertEqual(try JSONDecoder().decode(ServerOptions.self, from: data).voiceSilenceTimeout, expected)
+        }
     }
 
     func testThinkingSoundDefaultsDecodesTolerantlyAndNeedsNoRestart() throws {

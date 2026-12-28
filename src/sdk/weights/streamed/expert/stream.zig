@@ -537,6 +537,9 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             /// live route owns a window of `max_route_ids` transient rows, so the
             /// transient rows must hold `wide_depth` windows.
             wide_depth: u8 = 1,
+            /// Concurrent route depth configured after `grow` (decode phase).
+            /// Values > 1 require `transient_release == false` and `<= wide_depth`.
+            decode_wide_depth: u8 = 1,
             /// The phase change's transient release installed (`releaseTransient`, then the grow's window 0); off: the whole
             /// scratch stays through decode.
             transient_release: bool = false,
@@ -891,7 +894,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             n_parts: u32 = 0,
             parts: [max_route_ids]Part = undefined,
             state: enum { free, live, released } = .free,
-            /// Its transient window (prefill routes beside a live one: `Options.wide_depth`).
+            /// Its transient window (concurrent routes beside a live one: `Options.wide_depth`).
             window: u8 = 0,
             /// Decode layer calls with the lookahead class: this call's settle value.
             tag: i64 = 0,
@@ -971,6 +974,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             decode_window_rows: u32 = 0,
             records_per_part: u32,
             wide_depth: u8 = 1,
+            decode_wide_depth: u8 = 1,
             phase: Phase = .prefill,
             failed: bool = false,
             routes: [route_capacity]Route = @splat(.{}),
@@ -1160,6 +1164,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 if (opt.rows.len != n_layers) return error.InvalidRows;
                 for (opt.rows) |r| if (r > bank.n_experts) return error.InvalidRows;
                 if (opt.wide_depth < 1 or opt.wide_depth > max_wide_depth or opt.transient_rows < @as(u32, opt.wide_depth) * opt.max_route_ids) return error.InvalidOptions;
+                if (opt.decode_wide_depth < 1 or opt.decode_wide_depth > opt.wide_depth or (opt.transient_release and opt.decode_wide_depth > 1)) return error.InvalidOptions;
                 const minis = maxMinis(bank);
                 if (opt.decode_route_ids > opt.max_route_ids) return error.InvalidOptions;
                 if (opt.max_route_ids == 0 or opt.max_route_ids > max_route_ids or opt.transient_rows < opt.max_route_ids or minis > max_minis or
@@ -1359,6 +1364,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     .decode_window_rows = opt.decode_window_rows,
                     .records_per_part = opt.records_per_part,
                     .wide_depth = opt.wide_depth,
+                    .decode_wide_depth = opt.decode_wide_depth,
                     .selector = selector,
                     .la_base = if (opt.lookahead) |la| (if (la.wide == 0) la.budget else @min(la.base, la.budget)) else 0,
                     .la_credit = if (opt.lookahead) |la| la_wide.Credit.of(la.wide, bank.layers.len / (if (comptime multi_bank) B.banks_per_layer else 1)) else .{},
@@ -1857,7 +1863,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 if (self.n_free == 0) return self.fail(error.RoutesExhausted);
                 self.n_free -= 1;
                 const r = &self.routes[self.free[self.n_free]];
-                // A prefill route beside live ones of its layer: their slots are held,
+                // A route beside live ones of its layer: their slots are held,
                 // its transient loads take the first window no route holds; so are the
                 // slots a deferred call still reads (`holdBase`).
                 const held_set = &self.held_scratch;
@@ -3748,9 +3754,9 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     ls.policy.refreshPins();
                 }
                 self.phase = .decode;
-                // Decode routes take one window: no decode plan ever runs beside a live route's held slots (the decode
-                // policy has no held set; `shrink` restores the prompt's depth).
-                self.wide_depth = 1;
+                // Default decode depth is 1; callers opting into `decode_wide_depth = 2` keep disjoint
+                // transient windows while `policy.planWith` protects the live route's held slots.
+                self.wide_depth = self.decode_wide_depth;
                 self.route_lookahead = self.selector != null;
                 self.route_preread = self.route_lookahead and self.preread;
                 if (self.direct_block != 0) self.checkRowsDirect(.grow) catch |e| return self.failDirect(e);

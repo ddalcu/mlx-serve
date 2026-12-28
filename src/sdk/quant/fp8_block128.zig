@@ -276,7 +276,7 @@ test "fp8_block128: the prompt route's weight is bf16(code x scale), each code o
 // Bar: every output is the kernel-order host sum (`fp8_block128_gemv.hostDot`) rounded once, at 1..8 rows and K split
 // 1, 4 and 8 ways; 9 rows take the prompt route (MLX's matmul over the bf16 weight).
 test "fp8_block128: the GEMV is the kernel-order host sum at every width up to 8 rows; wider rows take the prompt route" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);

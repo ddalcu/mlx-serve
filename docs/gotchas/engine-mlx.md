@@ -59,9 +59,10 @@ Defect: a pi session on Inkling 2 with 64 screenshots cold-prefilled ten prompts
 each diverging inside the previous answer. Cause: `respell` skipped any prompt with media, since a respelled answer
 moves every image after it; and the fallback, the previous prompt's end checkpoint, had been thinned away: the cap
 spread 16 checkpoints over the whole prompt, though a sliding ring restores nothing below its floor. Fix: `respell`
-moves each media span with the run that carries it (refused when one starts inside a respelled run; M-RoPE prompts
-stay out), and `mergeCheckpointLists` drops checkpoints below the entry's `ringFloor` before the cap thins. Guards:
-`respell: an image after a respelled answer…`, `HotPrefixCache: a sliding entry's checkpoint cap keeps…`.
+moves each media span with the run that carries it (refused when one starts inside a respelled run) and each M-RoPE
+position with its token, and `mergeCheckpointLists` drops checkpoints below the entry's `ringFloor` before the cap
+thins. Guards: `respell: an image after a respelled answer…`, `respell: an M-RoPE prompt's positions…`,
+`HotPrefixCache: a sliding entry's checkpoint cap keeps…`.
 
 ### Sliding layers keep the full buffer; the view is what is trimmed
 Defect: (design) Gemma 4 E4B's 512-token window. Fix: the buffer keeps every row, as mlx-lm's `RotatingKVCache` does;
@@ -765,6 +766,16 @@ Built-but-never-dispatched is visible only to engagement counts.
 ### ANE prefill is M4-and-below
 Defect: two M5 Max testers measured -11%/-7.5% at the shipped default: NAX GPU prefill outruns the ANE seam. Fix:
 `ane.anePrefillAllowed` refuses on NAX by name (`MLX_SERVE_ANE_FORCE=1` overrides).
+
+### The LM engine: Qwen3 gave garbage, two independent bugs
+Defect: dense Qwen3 on `--ane` produced repeated or blank text at every context size; qwen3_5 looked fine. Causes:
+(1) the ANE's INT8 conv turns an input past 65504 / 16 (about 4096) into inf, and Qwen3's ungated attention grows massive
+activations (first token: MLP products of 4000-8000) so `down_proj` blew up; (2) the head after a prefill read the
+partial sum at position 0 instead of the last row (partial buffers were rank 3, indexed as rank 4, on every arch;
+the server reaches it with the prefix cache off, since a checkpoint leaves the last 8 tokens to a decode call).
+Fix: ungated MLPs carry 1/16 in the row scales from `up` to `down` (program text unchanged), partials are rank 4, and
+`Tensor.offset` asserts the index matches the rank. Guards: `dense MLP on the ANE: products past 4096 ...`,
+`prefill hands the head its last row ...`, `pack on the ANE: a prefilled prompt ...` (ANE_TEST_PACK).
 
 ## DFlash2 and MTP heads in the wild
 
@@ -1941,6 +1952,13 @@ kernels it actually dispatches to.
 **Fix/guard:** warm the EXACT kernel under test, not just the model — a warm-up whose width and type
 reach the same dispatch arm — and never report a single-trial arm. The ubenches call `rampClocks`
 and run best-of-N for the same reason.
+
+## A shared CUDA kernel ran in the dtypes of the model before it
+Defect: the MXFP8 block tests of Krea, Qwen-Image and MOSS-Image failed in a process that had run FLUX.2's, and passed
+alone; a server that loads both has the same mix-up. Cause: MLX caches a custom CUDA kernel's generated source by the
+kernel's name and template arguments, not by its pointer types, so a bf16 stream was read through the f32 build.
+Fix: `sdk/blocks/cuda_launch.zig` passes the input and output dtypes as a template argument. Guard: `cuda launch: one
+kernel over two output dtypes is two builds`.
 
 ## A GEMM that wins 4x in the ubench and nothing end-to-end
 

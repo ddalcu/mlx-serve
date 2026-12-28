@@ -32,48 +32,66 @@ pub const Live = struct {
 pub fn canTick(a: std.mem.Allocator, body: []const u8, e: *Engine) bool {
     const t = e.table;
     // CUDA fixes the memory limit for one request before the first tick.
-    return e.caps.pcm_stream and !mlx.cudaAvailable() and t.size >= @sizeOf(abi.MediaTable) and t.pcm_tick != null and
+    return e.caps.pcm_stream and !mlx.cudaAvailable() and hookOf(t, "pcm_tick") != null and
         t.set_loras == null and sse.bodyWantsTrue(body, "stream") and wantsPcm(a, body);
 }
 
-pub fn advance(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, route: gen.GenRoute, model_id: []const u8, stream: ?*Live) !void {
+/// How the client takes the audio: raw samples, and frame by frame.
+const Shape = struct { pcm: bool, live: bool };
+
+/// The checks every job passes first, its LoRA stack installed; null = the request has its answer.
+fn admitted(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, route: gen.GenRoute) !?Shape {
     const t = e.table;
-    // Even a disconnected stream must resume once for the plugin to free its state.
-    if (stream) |s| if (s.state != null) return tick(s, e, conn, model_id);
     // A job that waited in the queue may have lost its client already: it never reaches the GPU.
-    if (conn.peerClosed()) return logLeft(t, " before the job started");
-    if (routeHint(e, route)) |hint| return gen.sendError(conn, 400, hint);
+    if (conn.peerClosed()) {
+        logLeft(t, " before the job started");
+        return null;
+    }
+    if (routeHint(e, route)) |hint| return refuse(conn, 400, hint);
     const pcm = route == .speech and wantsPcm(allocator, body);
     const live = route == .speech and e.caps.pcm_stream and sse.bodyWantsTrue(body, "stream");
-    if (pcm and !live and sse.bodyWantsTrue(body, "stream")) return gen.sendError(conn, 400, "a streamed answer is WAV: 'response_format' must be \"wav\"");
+    if (pcm and !live and sse.bodyWantsTrue(body, "stream")) return refuse(conn, 400, "a streamed answer is WAV: 'response_format' must be \"wav\"");
 
     var path_bufs: [lora_mod.MAX_LORAS][]u8 = undefined;
     var scales: [lora_mod.MAX_LORAS]f32 = undefined;
     const n = gen.parseLoraFields(allocator, body, &path_bufs, &scales, server_mod.peerIsLoopback(conn)) catch |err| switch (err) {
-        error.TooManyLoraPaths => return gen.sendError(conn, 400, "too many 'lora_paths' (max 8)"),
-        error.BadLoraPathsJson => return gen.sendError(conn, 400, "invalid 'lora_paths' (must be a JSON array of strings)"),
-        error.BadLoraScalesJson => return gen.sendError(conn, 400, "invalid 'lora_scales' (numbers, comma/space separated, or a JSON array)"),
-        error.LoraPathsLocalOnly => return gen.sendError(conn, 403, gen.LORA_LOCAL_ONLY_MSG),
+        error.TooManyLoraPaths => return refuse(conn, 400, "too many 'lora_paths' (max 8)"),
+        error.BadLoraPathsJson => return refuse(conn, 400, "invalid 'lora_paths' (must be a JSON array of strings)"),
+        error.BadLoraScalesJson => return refuse(conn, 400, "invalid 'lora_scales' (numbers, comma/space separated, or a JSON array)"),
+        error.LoraPathsLocalOnly => return refuse(conn, 403, gen.LORA_LOCAL_ONLY_MSG),
         error.OutOfMemory => return err,
     };
     defer for (path_bufs[0..n]) |p| allocator.free(p);
-    if (t.set_loras == null and n > 0) return gen.sendError(conn, 400, "this model does not take LoRA adapters ('lora_path' / 'lora_paths')");
+    if (t.set_loras == null and n > 0) return refuse(conn, 400, "this model does not take LoRA adapters ('lora_path' / 'lora_paths')");
     if (t.set_loras) |set| {
         var loras: [lora_mod.MAX_LORAS]abi.Lora = undefined;
         for (path_bufs[0..n], scales[0..n], loras[0..n]) |p, s, *l| l.* = .{ .path = .of(p), .scale = s };
         const v = set(e.handle, .of(loras[0..n]));
         if (!v.isOk()) {
             if (v.code == .busy) {
-                return gen.sendTypedError(conn, 503, if (mlx.gpuContextLost()) null else "out_of_memory", v.why.slice());
+                try gen.sendTypedError(conn, 503, if (mlx.gpuContextLost()) null else "out_of_memory", v.why.slice());
+                return null;
             }
-            return gen.sendError(conn, 400, v.why.slice());
+            return refuse(conn, 400, v.why.slice());
         }
     }
+    return .{ .pcm = pcm, .live = live };
+}
 
+fn refuse(conn: *Conn, status: u16, msg: []const u8) !?Shape {
+    try gen.sendError(conn, status, msg);
+    return null;
+}
+
+pub fn advance(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, route: gen.GenRoute, model_id: []const u8, stream: ?*Live) !void {
+    const t = e.table;
+    // Even a disconnected stream must resume once for the plugin to free its state.
+    if (stream) |s| if (s.state != null) return tick(s, e, conn, model_id);
+    const shape = try admitted(allocator, conn, body, e, route) orelse return;
     if (stream) |s| {
         s.job = Job.init(allocator, conn, body, model_id, false);
         s.job.sink.live = true;
-        s.job.wire();
+        s.job.wire(engine.machine());
         s.job.req.dir = &e.pack;
         s.job.pcm = true;
         return tick(s, e, conn, model_id);
@@ -83,17 +101,17 @@ pub fn advance(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *
         for (inputs.items) |b| allocator.free(b);
         inputs.deinit(allocator);
     }
-    try collectInputs(allocator, body, t.modality, &inputs);
+    try collectInputs(allocator, body, t.modality, e.caps.edit_ref_cap, &inputs);
     const spans = try allocator.alloc(abi.Str, inputs.items.len);
     defer allocator.free(spans);
     for (inputs.items, spans) |b, *s| s.* = .of(b);
 
-    var job = Job.init(allocator, conn, body, model_id, t.modality != .decision and !(live and pcm));
-    job.sink.live = live;
-    job.wire();
+    var job = Job.init(allocator, conn, body, model_id, t.modality != .decision and !(shape.live and shape.pcm));
+    job.sink.live = shape.live;
+    job.wire(engine.machine());
     job.req.inputs = .of(spans);
     job.req.dir = &e.pack;
-    job.pcm = pcm;
+    job.pcm = shape.pcm;
     const had_error = mlx.errorPending();
     const v = t.step(e.handle, &job.req, &job.sink.progress());
     if (!v.isOk() and job.sink.left) return logLeft(t, "");
@@ -102,7 +120,7 @@ pub fn advance(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *
     if (job.sink.prog.cancelled()) return logLeft(t, " after the last step");
     // A failure latched during the job is the job's, even when the plugin answered ok: never a 200 over it.
     if (!had_error and mlx.errorPending()) return job.fail(abi.Verdict.refuse(.failed, "generation failed"));
-    if (live and pcm) return finishPcm(&job, conn, model_id);
+    if (shape.live and shape.pcm) return finishPcm(&job, conn, model_id);
     var out: abi.Str = .{};
     const ev = t.encode(e.handle, &out);
     if (!ev.isOk()) return job.fail(ev);
@@ -130,6 +148,68 @@ fn tick(stream: *Live, e: *Engine, conn: *Conn, model_id: []const u8) !void {
     return finishPcm(job, conn, model_id);
 }
 
+/// Logs a job whose response was not sent; out of memory is still answered: an SSE error once the stream began, else a 503.
+pub fn jobFailed(conn: *Conn, route: gen.GenRoute, err: anyerror) void {
+    if (err == error.OutOfMemory) {
+        if (conn.sse_headers_sent) {
+            sse.sendTypedError(conn, "out_of_memory", "out of memory");
+        } else {
+            gen.sendTypedError(conn, 503, "out_of_memory", "out of memory") catch {};
+        }
+    }
+    log.warn("[gen] {s} job failed: {s}\n", .{ @tagName(route), @errorName(err) });
+}
+
+/// Speech the plugin makes without MLX, on the calling thread: it never waits for the GPU's work, nor holds it up.
+/// False = the job belongs on the inference thread.
+pub fn speakBeside(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, model_id: []const u8) !bool {
+    return speakHere(allocator, conn, body, e, model_id) catch |err| {
+        if (err != error.OutOfMemory) return err;
+        jobFailed(conn, .speech, err);
+        return true;
+    };
+}
+
+fn speakHere(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, model_id: []const u8) !bool {
+    const run = hookOf(e.table, "beside") orelse return false;
+    if (e.table.set_loras != null) return false;
+    const shape = try admitted(allocator, conn, body, e, .speech) orelse return true;
+    var spoken = Spoken{ .job = Job.init(allocator, conn, body, model_id, !(shape.live and shape.pcm)) };
+    const job = &spoken.job;
+    defer media_progress.streamKeepalive().* = null; // `wire` points it at this connection
+    job.beside = true;
+    job.sink.live = shape.live;
+    job.wire(e.machine);
+    job.req.dir = &e.pack;
+    job.pcm = shape.pcm;
+    if (!run(e.handle, &job.req, &job.sink.progress(), &spoken, Spoken.finish)) return false;
+    try spoken.sent;
+    return true;
+}
+
+const Spoken = struct {
+    job: Job,
+    sent: anyerror!void = {},
+
+    fn finish(ctx: *anyopaque, v: abi.Verdict, wav: abi.Str) callconv(.c) void {
+        const self: *Spoken = @ptrCast(@alignCast(ctx));
+        self.sent = self.answer(v, wav.slice());
+    }
+    fn answer(self: *Spoken, v: abi.Verdict, wav: []const u8) !void {
+        const job = &self.job;
+        if (job.sink.left or job.sink.prog.cancelled()) return log.info("[gen] speech job cancelled: the client left\n", .{});
+        if (!v.isOk()) return job.fail(v);
+        if (job.sink.live and job.pcm) return finishPcm(job, job.sink.sctx.conn, job.req.model_id.slice());
+        return job.send(.audio, wav, "");
+    }
+};
+
+/// The table's optional hook `name`; null too when the table was built before that field.
+fn hookOf(t: *const abi.MediaTable, comptime name: []const u8) @FieldType(abi.MediaTable, name) {
+    const T = abi.MediaTable;
+    return if (t.size < @offsetOf(T, name) + @sizeOf(@FieldType(T, name))) null else @field(t, name);
+}
+
 fn finishPcm(job: *Job, conn: *Conn, model_id: []const u8) !void {
     if (!job.sink.began) return job.fail(.refuse(.failed, "no audio frames"));
     try conn.writeAll("0\r\n\r\n");
@@ -150,8 +230,51 @@ fn wantsPcm(a: std.mem.Allocator, body: []const u8) bool {
     return f == .string and std.mem.eql(u8, f.string, "pcm");
 }
 
-/// One queued request of a merged decision pass.
-pub const Queued = struct { allocator: std.mem.Allocator, conn: *Conn, body: []const u8 };
+/// Streamed WAVs keep their own progress channel. Requests needing the
+/// normal PCM, adapter or warm-up handling stay on the single-job path.
+pub fn speechJoinBytes(a: std.mem.Allocator, body: []const u8, e: *Engine) u64 {
+    const t = e.table;
+    if (hookOf(t, "speech_batch") == null or t.set_loras != null or t.extras != null or
+        e.caps.pcm_stream or !e.caps.routes.speech or !mlx.metalKernelsAvailable()) return 0;
+    const join = hookOf(t, "speech_join_bytes") orelse return 0;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return 0;
+    defer parsed.deinit();
+    if (parsed.value != .object) return 0;
+    const obj = parsed.value.object;
+    for (obj.keys()) |k| if (std.mem.startsWith(u8, k, "lora_") or std.mem.eql(u8, k, "warm_only")) return 0;
+    if (obj.get("response_format")) |format| if (format != .string or !std.mem.eql(u8, format.string, "wav")) return 0;
+    return join(e.handle, .of(body));
+}
+
+fn speechDone(ctx: *anyopaque, verdict: abi.Verdict, wav: abi.Str) callconv(.c) void {
+    const j: *Job = @ptrCast(@alignCast(ctx));
+    if (j.sink.left or j.sink.prog.cancelled()) return;
+    const v = if (verdict.isOk() and mlx.errorPending()) abi.Verdict.refuse(.failed, "generation failed") else verdict;
+    (if (v.isOk()) j.send(.audio, wav.slice(), "") else j.fail(v)) catch |err|
+        log.warn("[gen] speech response not sent: {s}\n", .{@errorName(err)});
+}
+
+pub fn handleSpeakers(e: *Engine, model_id: []const u8, queued: []const Queued) void {
+    var speakers: [abi.max_speakers]abi.SpeechJob = undefined;
+    var n: usize = 0;
+    for (queued) |q| {
+        const live = q.live.?;
+        const j = &live.job;
+        // Even a disconnected owner must resume for its lane to be released.
+        if (live.state == null) {
+            if (q.conn.peerClosed()) continue;
+            j.* = Job.init(q.allocator, q.conn, q.body, model_id, true);
+            j.wire(engine.machine());
+            j.req.dir = &e.pack;
+        }
+        speakers[n] = .{ .request = &j.req, .state = &live.state, .progress = j.sink.progress(), .ctx = j, .finish = speechDone };
+        n += 1;
+    }
+    if (n != 0) e.table.speech_batch.?(e.handle, .of(speakers[0..n]));
+}
+
+/// One queued request of a merged pass.
+pub const Queued = struct { allocator: std.mem.Allocator, conn: *Conn, body: []const u8, live: ?*Live = null };
 
 /// Decision requests queued together, answered in one `step_batch` pass (one verdict and result each); a table
 /// without `step_batch` answers them one by one.
@@ -173,7 +296,7 @@ pub fn handleMany(e: *Engine, model_id: []const u8, queued: []const Queued) void
     defer a.free(results);
     for (queued, jobs, reqs) |q, *j, *r| {
         j.* = Job.init(q.allocator, q.conn, q.body, model_id, false);
-        j.wire();
+        j.wire(engine.machine());
         j.req.dir = &e.pack;
         r.* = j.req;
     }
@@ -226,9 +349,33 @@ pub fn direct(e: *Engine, a: std.mem.Allocator, body: []const u8, inputs: []cons
     const req: abi.Request = .{ .body = .of(body), .inputs = .of(inputs), .message = .{ .ptr = msg.ptr, .cap = msg.len, .len = &msg_len }, .machine = &mach, .dir = &e.pack };
     const v = e.table.step(e.handle, &req, progress);
     var out: abi.Str = .{};
-    const ev = if (v.isOk()) e.table.encode(e.handle, &out) else v;
-    if (!ev.isOk()) return .{ .refused = .{ .code = ev.code, .why = if (msg_len > 0) msg[0..msg_len] else ev.why.slice() } };
-    return .{ .ok = try a.dupe(u8, out.slice()) };
+    return answer(a, if (v.isOk()) e.table.encode(e.handle, &out) else v, out, msg[0..msg_len]);
+}
+
+fn answer(a: std.mem.Allocator, v: abi.Verdict, result: abi.Str, text: []const u8) error{OutOfMemory}!Direct {
+    if (!v.isOk()) return .{ .refused = .{ .code = v.code, .why = if (text.len > 0) text else v.why.slice() } };
+    return .{ .ok = try a.dupe(u8, result.slice()) };
+}
+
+/// `direct` on the calling thread, for a job the plugin runs without MLX (`MediaTable.beside`); null = the job needs
+/// the inference thread. Asks MLX nothing: the machine is the load's copy and the error latch is another job's.
+pub fn beside(e: *Engine, a: std.mem.Allocator, body: []const u8, inputs: []const abi.Str, progress: *const abi.Progress, msg: []u8) error{OutOfMemory}!?Direct {
+    const run = hookOf(e.table, "beside") orelse return null;
+    const Finish = struct {
+        a: std.mem.Allocator,
+        msg: []const u8,
+        msg_len: usize = 0,
+        out: error{OutOfMemory}!Direct = undefined,
+
+        fn take(ctx: *anyopaque, v: abi.Verdict, result: abi.Str) callconv(.c) void {
+            const f: *@This() = @ptrCast(@alignCast(ctx));
+            f.out = answer(f.a, v, result, f.msg[0..f.msg_len]);
+        }
+    };
+    var f: Finish = .{ .a = a, .msg = msg };
+    const req: abi.Request = .{ .body = .of(body), .inputs = .of(inputs), .message = .{ .ptr = msg.ptr, .cap = msg.len, .len = &f.msg_len }, .machine = &e.machine, .dir = &e.pack };
+    if (!run(e.handle, &req, progress, &f, Finish.take)) return null;
+    return try f.out;
 }
 
 /// A job's progress when nothing may run between its steps (a live job can itself be a guest of another job).
@@ -277,8 +424,9 @@ fn routeHint(e: *const Engine, route: gen.GenRoute) ?[]const u8 {
 
 /// The uploads in body order, base64-decoded (a WebP arrives as a PNG of the same pixels): image = `image` then each
 /// `ref_images` entry, mesh = `image` then each `images` entry. An entry that is not a base64 string arrives empty:
-/// the plugin names it, in its own order of checks.
-fn collectInputs(a: std.mem.Allocator, body: []const u8, modality: abi.Modality, out: *std.ArrayList([]u8)) !void {
+/// the plugin names it, in its own order of checks. So does one past `cap` uploads (16 when the pack names none):
+/// the plugin counts it in its own refusal, and it is never decoded.
+fn collectInputs(a: std.mem.Allocator, body: []const u8, modality: abi.Modality, cap: u32, out: *std.ArrayList([]u8)) !void {
     if (modality != .image and modality != .mesh) return;
     const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return; // the plugin names a bad body
     defer parsed.deinit();
@@ -287,7 +435,8 @@ fn collectInputs(a: std.mem.Allocator, body: []const u8, modality: abi.Modality,
     if (o.get("image")) |v| try out.append(a, try decoded(a, v));
     const list = o.get(if (modality == .image) "ref_images" else "images") orelse return;
     if (list != .array) return;
-    for (list.array.items) |v| try out.append(a, try decoded(a, v));
+    const limit: usize = if (cap > 0) cap else 16;
+    for (list.array.items) |v| try out.append(a, if (out.items.len < limit) try decoded(a, v) else try a.alloc(u8, 0));
 }
 
 fn decoded(a: std.mem.Allocator, v: std.json.Value) ![]u8 {
@@ -306,6 +455,8 @@ const Job = struct {
     mach: abi.Machine = .{},
     started: io_util.Stopwatch,
     pcm: bool = false,
+    /// Runs off the inference thread, where a latched MLX error is another job's.
+    beside: bool = false,
 
     /// `streams`: the modality answers `"stream": true` with SSE (decisions never do).
     fn init(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, model_id: []const u8, streams: bool) Job {
@@ -317,9 +468,9 @@ const Job = struct {
         };
     }
 
-    fn wire(self: *Job) void {
+    fn wire(self: *Job, mach: abi.Machine) void {
         self.req.message = .{ .ptr = &self.msg_buf, .cap = self.msg_buf.len, .len = &self.msg_len };
-        self.mach = engine.machine();
+        self.mach = mach;
         self.req.machine = &self.mach;
         self.sink.prog = self.sink.sctx.progress();
     }
@@ -330,7 +481,8 @@ const Job = struct {
     }
 
     /// Whether `v` is a memory refusal or runtime OOM (never a lost GPU context, which only a restart clears).
-    fn isOutOfMemory(v: abi.Verdict) bool {
+    fn isOutOfMemory(self: *const Job, v: abi.Verdict) bool {
+        if (self.beside) return v.code == .too_large or v.code == .busy;
         if (mlx.gpuContextLost()) return false;
         if (v.code == .too_large or v.code == .busy) return true;
         const latched = mlx.peekErrorName() orelse return false;
@@ -346,13 +498,13 @@ const Job = struct {
         // No final zero chunk on failure so a reader detects a truncated PCM stream.
         if (self.sink.live and self.sink.began and !self.sink.sctx.stream) return;
         const refusal = v.code == .unsupported or v.code == .too_large;
-        const err_type: ?[]const u8 = if (isOutOfMemory(v)) "out_of_memory" else null;
+        const err_type: ?[]const u8 = if (self.isOutOfMemory(v)) "out_of_memory" else null;
         if (self.sink.sctx.stream and (self.sink.began or !refusal)) {
             try self.sink.begin();
             sse.sendTypedError(conn, err_type, msg);
             return;
         }
-        const status: u16 = if (refusal) 400 else if (v.code == .busy) 503 else gen.jobFailureStatus(error.MediaJobFailed);
+        const status: u16 = if (refusal) 400 else if (v.code == .busy) 503 else if (self.beside) 500 else gen.jobFailureStatus(error.MediaJobFailed);
         return gen.sendTypedError(conn, status, err_type, msg);
     }
 
@@ -410,19 +562,7 @@ const Sink = struct {
     fn writePcm(self: *Sink, pcm: []const u8) !void {
         if (pcm.len == 0) return;
         try self.begin();
-        const conn = self.sctx.conn;
-        if (self.sctx.stream) {
-            const encoder = std.base64.standard.Encoder;
-            const data = try std.heap.c_allocator.alloc(u8, encoder.calcSize(pcm.len));
-            defer std.heap.c_allocator.free(data);
-            try conn.writeAllNoFlush("data: {\"type\":\"audio\",\"format\":\"pcm16\",\"sample_rate\":24000,\"data\":\"");
-            try conn.writeAllNoFlush(encoder.encode(data, pcm));
-            return conn.writeAll("\"}\n\n");
-        }
-        var size: [24]u8 = undefined;
-        try conn.writeAllNoFlush(try std.fmt.bufPrint(&size, "{x}\r\n", .{pcm.len}));
-        try conn.writeAllNoFlush(pcm);
-        try conn.writeAll("\r\n");
+        try gen.sendAudioFrame(std.heap.c_allocator, self.sctx.conn, self.sctx.stream, 24000, pcm);
     }
 
     fn begin(self: *Sink) !void {
@@ -432,7 +572,7 @@ const Sink = struct {
             try self.sctx.conn.writeAll(sse.headers);
             self.sctx.conn.sse_headers_sent = true;
         } else if (self.live) {
-            try self.sctx.conn.writeAll("HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+            try self.sctx.conn.writeAll(gen.PCM_STREAM_HEAD);
         }
     }
 
@@ -611,6 +751,107 @@ test "plugin arm: the reserve is the table's request bill as is, below the load 
         Fake.request_peak = peak;
         try testing.expectEqual(peak, e.requestPeak("{}"));
     }
+}
+
+test "plugin arm: a job runs beside the inference thread with the load's machine, or is left to it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Run = struct {
+        fn beside(_: *anyopaque, req: *const abi.Request, _: *const abi.Progress, ctx: *anyopaque, finish: *const fn (*anyopaque, abi.Verdict, abi.Str) callconv(.c) void) callconv(.c) bool {
+            const body = req.body.slice();
+            if (std.mem.eql(u8, body, "long")) return false;
+            var said = [_]u8{ 'm', 'o', 'v', 'e' };
+            if (std.mem.eql(u8, body, "bad")) finish(ctx, req.refuseFmt(.unsupported, "bad", "bad {d}", .{req.machine.?.ram_total}), .{}) else finish(ctx, .ok, .of(&said));
+            // The result is only this call's: a caller that kept the slice would read this.
+            @memset(&said, 'x');
+            return true;
+        }
+    };
+    var t = Fake.table(.motion, false);
+    t.beside = Run.beside;
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.machine.ram_total = 7;
+    var msg: [32]u8 = undefined;
+    const got = (try beside(e, testing.allocator, "live", &.{}, &no_yield, &msg)).?;
+    defer testing.allocator.free(got.ok);
+    try testing.expectEqualStrings("move", got.ok);
+    try testing.expectEqualStrings("bad 7", (try beside(e, testing.allocator, "bad", &.{}, &no_yield, &msg)).?.refused.why);
+    try testing.expect(try beside(e, testing.allocator, "long", &.{}, &no_yield, &msg) == null);
+    t.size = @offsetOf(abi.MediaTable, "beside");
+    try testing.expect(try beside(e, testing.allocator, "live", &.{}, &no_yield, &msg) == null);
+}
+
+test "plugin arm: a table that ends with speech_join_bytes joins, one that ends before it does not" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Run = struct {
+        fn joinBytes(_: *const anyopaque, _: abi.Str) callconv(.c) u64 {
+            return 7;
+        }
+        fn batch(_: *anyopaque, _: abi.Span(abi.SpeechJob)) callconv(.c) void {}
+    };
+    var t = Fake.table(.audio, false);
+    t.speech_batch = Run.batch;
+    t.speech_join_bytes = Run.joinBytes;
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    t.size = @offsetOf(abi.MediaTable, "speech_join_bytes") + @sizeOf(@FieldType(abi.MediaTable, "speech_join_bytes"));
+    try testing.expectEqual(if (mlx.metalKernelsAvailable()) @as(u64, 7) else 0, speechJoinBytes(testing.allocator, "{}", e));
+    t.size = @offsetOf(abi.MediaTable, "speech_join_bytes");
+    try testing.expectEqual(0, speechJoinBytes(testing.allocator, "{}", e));
+}
+
+test "plugin arm: grouped speech keeps progress, WAVs and refusals with their owners" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Run = struct {
+        fn joinBytes(_: *const anyopaque, _: abi.Str) callconv(.c) u64 {
+            return 7;
+        }
+        fn batch(_: *anyopaque, items: abi.Span(abi.SpeechJob)) callconv(.c) void {
+            const callers = items.slice();
+            const p = callers[0].progress;
+            p.report(p.ctx, .of("Generating audio"), 8, 0);
+            const rejected = callers[1];
+            rejected.finish(rejected.ctx, .refuse(.unsupported, "invalid reference"), .{});
+            callers[0].finish(callers[0].ctx, .ok, .of("WAVE"));
+        }
+
+        fn run(conns: *[2]Conn, eng: *Engine, al: std.mem.Allocator) void {
+            var live: [2]Live = @splat(.{});
+            handleSpeakers(eng, "voices", &.{
+                .{ .allocator = al, .conn = &conns[0], .live = &live[0], .body = "{\"stream\":true}" },
+                .{ .allocator = al, .conn = &conns[1], .live = &live[1], .body = "{}" },
+            });
+        }
+    };
+    var t = Fake.table(.audio, false);
+    t.speech_batch = Run.batch;
+    t.speech_join_bytes = Run.joinBytes;
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    try testing.expectEqual(if (mlx.metalKernelsAvailable()) @as(u64, 7) else 0, speechJoinBytes(a, "{}", e));
+    t.speech_join_bytes = null;
+    try testing.expectEqual(0, speechJoinBytes(a, "{}", e));
+    t.speech_join_bytes = Run.joinBytes;
+    var metrics = metrics_mod.Metrics.init();
+    server_mod.g_metrics = &metrics;
+    defer server_mod.g_metrics = null;
+    try testing.expectEqual(0, speechJoinBytes(a, "{\"response_format\":\"pcm\"}", e));
+    try testing.expectEqual(0, speechJoinBytes(a, "{\"lora_path\":\"test\"}", e));
+    try testing.expectEqual(0, speechJoinBytes(a, "{\"warm_only\":true}", e));
+    const got = try captureMany(a, 2, Run.run, .{ e, a });
+    defer for (got) |g| a.free(g);
+    try testing.expect(std.mem.indexOf(u8, got[0], "Generating audio") != null);
+    try testing.expect(std.mem.indexOf(u8, got[0], "V0FWRQ==") != null);
+    try testing.expect(std.mem.indexOf(u8, got[0], "invalid reference") == null);
+    const bad = try capture(a, sendErr, .{ 400, "invalid reference" });
+    defer a.free(bad);
+    try testing.expectEqualStrings(bad, got[1]);
 }
 
 test "plugin arm: merged decision requests run as one batch, each answered with its own body or composed refusal" {
@@ -845,6 +1086,81 @@ test "phonon: a streaming speech backend writes raw PCM chunks during step and c
     try testing.expect(std.mem.startsWith(u8, bad, "HTTP/1.1 400"));
 }
 
+fn besideRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
+    try testing.expect(try speakBeside(a, conn, body, e, "w"));
+}
+
+fn queuedRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
+    try testing.expect(!try speakBeside(a, conn, body, e, "w"));
+}
+
+test "plugin arm: speech beside the inference thread answers as the queued job does, whatever MLX error another job latched" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale);
+    var t = Fake.table(.audio, false);
+    t.beside = struct {
+        fn run(_: *anyopaque, req: *const abi.Request, p: *const abi.Progress, ctx: *anyopaque, finish: *const fn (*anyopaque, abi.Verdict, abi.Str) callconv(.c) void) callconv(.c) bool {
+            if (std.mem.indexOf(u8, req.body.slice(), "queue") != null) return false;
+            const v = Fake.one(req);
+            const raw = p.pcm != null and std.mem.indexOf(u8, req.body.slice(), "pcm") != null;
+            if (v.isOk() and raw) _ = p.pcm.?(p.ctx, .of("abcd"));
+            finish(ctx, v, .of(if (raw) "" else "RIFFwav"));
+            return true;
+        }
+    }.run;
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    e.caps.pcm_stream = true;
+    mlx.latchErrorForTest("[metal::malloc] Attempting to allocate too much, insufficient memory");
+    defer _ = mlx.takeError(&stale);
+    const cases = [_]struct { body: []const u8, starts: []const u8, ends: []const u8 }{
+        .{ .body = "{\"stream\":true,\"response_format\":\"pcm\"}", .starts = "HTTP/1.1 200", .ends = "\r\n\r\n4\r\nabcd\r\n0\r\n\r\n" },
+        .{ .body = "{}", .starts = "HTTP/1.1 200", .ends = "RIFFwav" },
+        .{ .body = "{\"input\":\"bad\"}", .starts = "HTTP/1.1 400", .ends = "" },
+        .{ .body = "{\"lora_path\":\"/tmp/a.safetensors\"}", .starts = "HTTP/1.1 400", .ends = "" },
+    };
+    for (cases) |c| {
+        const got = try capture(a, besideRoute, .{ a, c.body, e });
+        defer a.free(got);
+        try testing.expect(std.mem.startsWith(u8, got, c.starts) and std.mem.endsWith(u8, got, c.ends));
+        try testing.expect(std.mem.indexOf(u8, got, "out_of_memory") == null);
+    }
+    try testing.expect(mlx.errorPending());
+    // Left to the queue: nothing is written.
+    const left = try capture(a, queuedRoute, .{ a, "{\"input\":\"queue\"}", e });
+    defer a.free(left);
+    try testing.expectEqualStrings("", left);
+}
+
+test "plugin arm: speech beside the inference thread answers an out-of-memory, as a 503 or in its stream" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = Fake.table(.audio, false);
+    t.beside = struct {
+        fn run(_: *anyopaque, _: *const abi.Request, _: *const abi.Progress, ctx: *anyopaque, finish: *const fn (*anyopaque, abi.Verdict, abi.Str) callconv(.c) void) callconv(.c) bool {
+            finish(ctx, .ok, .of("RIFFwav"));
+            return true;
+        }
+    }.run;
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    const plain = try capture(a, besideRoute, .{ testing.failing_allocator, "{}", e });
+    defer a.free(plain);
+    try testing.expect(std.mem.startsWith(u8, plain, "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, plain, "\"type\":\"out_of_memory\"") != null);
+    const streamed = try capture(a, besideRoute, .{ testing.failing_allocator, "{\"stream\":true}", e });
+    defer a.free(streamed);
+    try testing.expect(std.mem.startsWith(u8, streamed, "HTTP/1.1 200 "));
+    try testing.expect(std.mem.indexOf(u8, streamed, "HTTP/1.1 503") == null);
+    try testing.expect(std.mem.indexOf(u8, streamed, "\"type\":\"error\",\"code\":\"out_of_memory\"") != null);
+}
+
 test "plugin arm: response_format pcm answers the WAV's samples with no header on speech only; a pcm stream is a named 400" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -1011,4 +1327,19 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(lora_bad);
     try testing.expect(std.mem.startsWith(u8, lora_bad, "HTTP/1.1 400 "));
     try testing.expect(std.mem.indexOf(u8, lora_bad, "out_of_memory") == null);
+}
+
+// Uploads past what the model takes are counted, so its own refusal names them, and never decoded.
+test "plugin arm: reference images past the pack's count arrive empty" {
+    const a = testing.allocator;
+    const body = "{\"image\":\"aGk=\",\"ref_images\":[\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\",\"aGk=\"]}";
+    var inputs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (inputs.items) |b| a.free(b);
+        inputs.deinit(a);
+    }
+    try collectInputs(a, body, .image, 0, &inputs);
+    try testing.expectEqual(@as(usize, 21), inputs.items.len);
+    for (inputs.items[0..16]) |b| try testing.expectEqualStrings("hi", b);
+    for (inputs.items[16..]) |b| try testing.expectEqual(@as(usize, 0), b.len);
 }

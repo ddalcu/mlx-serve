@@ -110,6 +110,15 @@ pub const Conn = struct {
     /// running prefill's chunk boundaries with a longer uncached tail (`engines/mlx/prefill_interleave.zig`
     /// `PRIORITY_MAX_TAIL`). From another machine the header is ignored, not refused: it changes no output.
     priority: bool = false,
+    /// Set while the inference thread writes (`holdWrites`): bytes the socket does not take within
+    /// `HOLD_PATIENCE_MS` wait in `held` for `flush` on the connection thread.
+    hold: bool = false,
+    held: std.ArrayList(u8) = .empty,
+    held_sent: usize = 0,
+    /// What is left of the patience: one budget for the whole response.
+    hold_wait_ms: i64 = HOLD_PATIENCE_MS,
+
+    const HOLD_PATIENCE_MS: i64 = 250;
 
     pub fn init(c: *Conn, stream: std.Io.net.Stream, io: std.Io) void {
         c.stream = stream;
@@ -130,6 +139,10 @@ pub const Conn = struct {
         c.fallback_from = null;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
+        c.hold = false;
+        c.held = .empty;
+        c.held_sent = 0;
+        c.hold_wait_ms = HOLD_PATIENCE_MS;
         c.heartbeat = .{ .last_write_ms = nowMsMonotonic(io) };
     }
 
@@ -226,6 +239,8 @@ pub const Conn = struct {
     pub fn writeAll(c: *Conn, data: []const u8) !void {
         c.heartbeat.noteWrite(nowMsMonotonic(c.io));
         if (c.ollama_sink) |s| return s.feed(data);
+        if (c.hold) return c.sendOrHold(data);
+        try c.sendHeld();
         try c.writer().writeAll(data);
         try c.writer().flush();
     }
@@ -233,12 +248,77 @@ pub const Conn = struct {
     pub fn writeAllNoFlush(c: *Conn, data: []const u8) !void {
         c.heartbeat.noteWrite(nowMsMonotonic(c.io));
         if (c.ollama_sink) |s| return s.feed(data);
+        if (c.hold) return c.sendOrHold(data);
+        try c.sendHeld();
         try c.writer().writeAll(data);
     }
 
     pub fn flush(c: *Conn) !void {
         c.heartbeat.noteWrite(nowMsMonotonic(c.io));
         if (c.ollama_sink != null) return;
+        if (c.hold) return c.sendOrHold("");
+        try c.sendHeld();
+        try c.writer().flush();
+    }
+
+    /// On around writes from the inference thread, so a client that is not reading cannot stall it. The socket goes
+    /// non-blocking meanwhile (`MSG_DONTWAIT` still blocks a large `send` on macOS). Windows keeps the blocking path.
+    pub fn holdWrites(c: *Conn, on: bool) void {
+        if (comptime builtin.os.tag == .windows) return;
+        const fd = c.stream.socket.handle;
+        const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+        const flags = std.c.fcntl(fd, std.c.F.GETFL);
+        _ = std.c.fcntl(fd, std.c.F.SETFL, if (on) flags | nonblock else flags & ~nonblock);
+        c.hold = on;
+    }
+
+    /// `data` behind whatever is already held, as far as the socket takes it; the rest is held.
+    fn sendOrHold(c: *Conn, data: []const u8) !void {
+        if (comptime builtin.os.tag == .windows) unreachable;
+        c.held_sent += try c.sendSome(c.held.items[c.held_sent..]);
+        var rest = data;
+        if (c.held_sent == c.held.items.len) {
+            c.held.clearRetainingCapacity();
+            c.held_sent = 0;
+            rest = data[try c.sendSome(data)..];
+        }
+        try c.held.appendSlice(std.heap.c_allocator, rest);
+    }
+
+    /// How much of `data` the socket accepted, waiting for room only while the patience lasts.
+    fn sendSome(c: *Conn, data: []const u8) !usize {
+        const fd = c.stream.socket.handle;
+        var sent: usize = 0;
+        while (sent < data.len) {
+            const n = std.c.send(fd, data[sent..].ptr, data.len - sent, 0);
+            if (n >= 0) {
+                sent += @intCast(n);
+                continue;
+            }
+            switch (std.posix.errno(n)) {
+                .INTR => {},
+                .AGAIN => {
+                    if (c.hold_wait_ms <= 0) break;
+                    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+                    const from = nowMsMonotonic(c.io);
+                    const ready = std.posix.poll(&fds, @intCast(c.hold_wait_ms)) catch return error.WriteFailed;
+                    c.hold_wait_ms -= @max(1, nowMsMonotonic(c.io) - from);
+                    if (ready == 0) break;
+                },
+                else => return error.WriteFailed,
+            }
+        }
+        return sent;
+    }
+
+    /// The connection thread's blocking send of what a held write left behind.
+    fn sendHeld(c: *Conn) !void {
+        if (c.held.capacity == 0) return;
+        defer {
+            c.held.clearAndFree(std.heap.c_allocator);
+            c.held_sent = 0;
+        }
+        try c.writer().writeAll(c.held.items[c.held_sent..]);
         try c.writer().flush();
     }
 

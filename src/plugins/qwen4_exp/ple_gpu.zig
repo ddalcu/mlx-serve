@@ -416,8 +416,10 @@ pub fn embedBatched(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t:
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 2, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n * width), 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        const dim: c_int = @intCast(t.dim);
+        const n_heads: c_int = @intCast(h.n_heads);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, dim, n_heads, @intCast(n)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(dim, 256), 1, 1));
         const ins = mlx.mlx_vector_array_new_data(&.{ tbl.arr, ids_c, prev_arr, params_arr }, 4);
         defer _ = mlx.mlx_vector_array_free(ins);
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try getKernel(), ins, cfg, s));
@@ -563,7 +565,7 @@ fn randIds(r: std.Random, out: []u32) void {
 }
 
 test "ple gpu: 10k random ids embed bit-identical to the CPU gather on every head" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 1);
     defer fx.deinit();
@@ -578,7 +580,7 @@ test "ple gpu: 10k random ids embed bit-identical to the CPU gather on every hea
 }
 
 test "ple gpu: an eos at every chunk position and inside prev hashes like rowIds" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(4, 4);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 2);
     defer fx.deinit();
@@ -604,7 +606,7 @@ test "ple gpu: an eos at every chunk position and inside prev hashes like rowIds
 }
 
 test "ple gpu: every shipped width dequantizes like the CPU gather" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var prng = std.Random.DefaultPrng.init(9);
     var ids: [512]u32 = undefined;
@@ -636,7 +638,7 @@ test "ple gpu: the CUDA arm's pinned IQ4_NL table embeds bit-identical to the CP
 }
 
 test "ple gpu: an 8192-token chunk that reaches the last table row matches the CPU gather" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 3);
     defer fx.deinit();
@@ -667,7 +669,7 @@ fn openEmbeddedFixture(td: *std.testing.TmpDir, variant: qwen4_ple.FixtureVarian
 }
 
 test "ple gpu: an embedded sharded table, weight scale included, embeds like the host gather" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     // Two heads of primes 2 and 3 over a 6-row table: every shard is read.
     const h = try qwen4.NgramHash.init(TEST_VOCAB, 3, 1, 2, 6, 1234, 0, TEST_EOS);
     try testing.expectEqual(@as(u64, 6), h.total_rows);
@@ -687,7 +689,7 @@ test "ple gpu: an embedded sharded table, weight scale included, embeds like the
 }
 
 test "ple gpu: a ModelOpt NVFP4 table embeds like the host gather" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try qwen4.NgramHash.init(TEST_VOCAB, 2, 1, 2, 3, 1234, 0, TEST_EOS);
     try testing.expectEqual(@as(u64, 3), h.total_rows);
     var prng = std.Random.DefaultPrng.init(13);
@@ -707,7 +709,7 @@ test "ple gpu: a ModelOpt NVFP4 table embeds like the host gather" {
 }
 
 test "ple gpu: an embedded F8_E4M3 table embeds like the host gather" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try qwen4.NgramHash.init(TEST_VOCAB, 2, 1, 2, 3, 1234, 0, TEST_EOS);
     try testing.expectEqual(@as(u64, 3), h.total_rows);
     var prng = std.Random.DefaultPrng.init(15);
@@ -727,7 +729,7 @@ test "ple gpu: an embedded F8_E4M3 table embeds like the host gather" {
 }
 
 test "ple gpu: an embedded affine table embeds like the host gather at every width" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try qwen4.NgramHash.init(TEST_VOCAB, 2, 1, 2, 2, 1234, 0, TEST_EOS);
     try testing.expectEqual(@as(u64, 2), h.total_rows);
     var prng = std.Random.DefaultPrng.init(14);
@@ -819,7 +821,7 @@ test "ple gpu autoCtxRoom: scales KV reserve with active --kv-quant bit width" {
 }
 
 test "ple gpu wrap: the buffer IS the mapping, and a misaligned base never reaches MLX" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 4);
     defer fx.deinit();
@@ -832,7 +834,7 @@ test "ple gpu wrap: the buffer IS the mapping, and a misaligned base never reach
 }
 
 test "ple gpu wrap: the mapping outlives the table until MLX drops its last reference" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     var fx = try writeFixture(4, h.total_rows, 64, 32, 5);
     const tbl = try wrap(&fx.table);
@@ -884,7 +886,7 @@ test "ple gpu: the real ngram table embeds bit-identical to the CPU gather past 
 }
 
 test "ple gpu: batched embed matches per-slot CPU gather across heterogeneous histories" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(4, 6);
     var fx = try writeFixture(8, h.total_rows, 64, 32, 3);
     defer fx.deinit();
@@ -924,7 +926,7 @@ test "ple gpu: batched embed matches per-slot CPU gather across heterogeneous hi
 }
 
 test "ple gpu: F16 affine scales and biases match CPU gather bit-identically at 4-bit and 6-bit" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
     inline for (.{ 4, 6 }) |bits| {
         var fx = try writeFixtureWithDtype(bits, h.total_rows, 128, 64, 17 + bits, true);
@@ -936,6 +938,20 @@ test "ple gpu: F16 affine scales and biases match CPU gather bit-identically at 
         var ids: [256]u32 = undefined;
         randIds(prng.random(), &ids);
         const prev = [_]u32{ 17, 404 };
+        try expectArmsEqual(tbl, &h, &fx.table, &prev, &ids);
+    }
+}
+
+test "ple gpu: non-multiple-of-32 head dims broadcast row across partial simdgroups bit-identically" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const h = try testHash(3, 4);
+    const ids = [_]u32{ 5, 17, TEST_EOS, 42, 91, 3, 12, 88 };
+    const prev = [_]u32{ 7, 19 };
+    for ([_]u32{ 8, 40 }) |dim| {
+        var fx = try writeFixture(4, h.total_rows, dim, 8, 1234 + @as(u64, dim));
+        defer fx.deinit();
+        const tbl = try wrap(&fx.table);
+        defer tbl.release();
         try expectArmsEqual(tbl, &h, &fx.table, &prev, &ids);
     }
 }

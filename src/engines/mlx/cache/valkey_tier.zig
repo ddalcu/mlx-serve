@@ -405,6 +405,7 @@ pub fn modelMetaForLoad(entry: *const LoadedModel) ?LoadedModel.RemoteCacheMeta 
 
 pub fn localBestFromDigests(
     digests: []const HotCacheDigest,
+    cache: ?*const prefix_cache_mod.HotPrefixCache,
     prompt_ids: []const u32,
     variant: u64,
     has_tools: bool,
@@ -412,7 +413,7 @@ pub fn localBestFromDigests(
 ) usize {
     var best: usize = 0;
     for (digests) |d| {
-        if (d.prefix_hash == 0 or d.restorable_len < MIN_REMOTE_TOKENS) continue;
+        if (d.cache != cache or d.prefix_hash == 0 or d.restorable_len < MIN_REMOTE_TOKENS) continue;
         if (d.restorable_len > prompt_ids.len) continue;
         if (d.variant != variant or d.has_tools != has_tools) continue;
         if (!std.meta.eql(d.quant, quant)) continue;
@@ -449,11 +450,9 @@ fn slotNamespace(slot: *const Slot) ?Namespace {
 fn publishedLocalBest(sch: *Scheduler, slot: *const Slot) usize {
     sch.digest_mu.lockUncancelable(sch.io);
     defer sch.digest_mu.unlock(sch.io);
-    if (sch.hot_cache_digests.len == 0 or sch.digest_cache != slot.model.prefix_cache) {
-        return 0;
-    }
     return localBestFromDigests(
         sch.hot_cache_digests,
+        slot.model.prefix_cache,
         slot.full_prompt,
         slot.cache_variant,
         slot.has_tools,
@@ -890,9 +889,9 @@ test "valkey_tier: namespace, digest matching, pack_identity, candidate ranking,
             .quant = kv_quant.KVQuantConfig.dense,
         },
     };
-    try std.testing.expectEqual(@as(usize, 384), localBestFromDigests(&digests, &ids, 0, false, kv_quant.KVQuantConfig.dense));
-    try std.testing.expectEqual(@as(usize, 0), localBestFromDigests(&digests, &ids, 0, true, kv_quant.KVQuantConfig.dense));
-    try std.testing.expectEqual(@as(usize, 0), localBestFromDigests(&digests, ids[0..300], 0, false, kv_quant.KVQuantConfig.dense));
+    try std.testing.expectEqual(@as(usize, 384), localBestFromDigests(&digests, null, &ids, 0, false, kv_quant.KVQuantConfig.dense));
+    try std.testing.expectEqual(@as(usize, 0), localBestFromDigests(&digests, null, &ids, 0, true, kv_quant.KVQuantConfig.dense));
+    try std.testing.expectEqual(@as(usize, 0), localBestFromDigests(&digests, null, ids[0..300], 0, false, kv_quant.KVQuantConfig.dense));
 
     var tmp_a = std.testing.tmpDir(.{});
     defer tmp_a.cleanup();

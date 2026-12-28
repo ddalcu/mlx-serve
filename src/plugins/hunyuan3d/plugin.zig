@@ -360,7 +360,7 @@ test "hunyuan3d: a job whose GPU stage latched a failure is refused by class, ne
 }
 
 test "hunyuan3d: an SDF chunk whose eval fails is an error, never an unevaluated array for the host to read" {
-    if (mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

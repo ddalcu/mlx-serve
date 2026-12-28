@@ -4390,7 +4390,7 @@ const mix_nax_l = metal.Launch{ .name = "dsv41_hc_mix_nax", .inputs = mix_l.inpu
 const norm_l = launch("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "", 4 * 32, 1024, true);
 const stage_l = launch("dsv41_hc_stage", hc_stage_ins, &.{ "h_out", "z" }, v41.HC_STAGE_SOURCE, "", 2 * 4 * 32, 1024, true);
 const stage_x_l = launch("dsv41_hc_stage_x", hc_stage_x_ins, &.{ "h_out", "z", "x1" }, v41.HC_STAGE_X_SOURCE, "", 2 * 4 * 32, 1024, true);
-const idx_l = launch("dsv41_index_scores", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_SCORE_SOURCE, "", 4 * IH * IHD, 416, false);
+const idx_l = launch("dsv41_index_scores", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_SCORE_SOURCE, "", 4 * (8 * 16 * 20 + IH), 416, false);
 const tile_l = launch("dsv41_index_tile", &.{ "q", "keys", "w", "meta", "wsc" }, &.{"scores"}, v41.IDX_TILE_SOURCE, "", 2 * IdxTile.KT * IHD + 4 * IH + 4 * 4 * 64, 1024, false);
 const idx_nax_l = metal.Launch{ .name = "dsv41_index_nax", .inputs = &.{ "q", "keys", "w", "meta", "wsc" }, .outputs = &.{"scores"}, .source = v41.IDX_NAX_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = v41.idxNaxGeom(1, 1, IHD).bn * IHD * 2, .offline = false, .min_gen = 17 };
 const idx_nax_wide_l = metal.Launch{ .name = "dsv41_index_nax_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 2 * 32 * IHD * 2, .offline = false, .min_gen = 17 };

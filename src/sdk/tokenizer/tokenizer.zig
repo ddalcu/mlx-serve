@@ -419,11 +419,26 @@ pub const Tokenizer = struct {
 
     /// Encode text to token IDs (no BOS/EOS added, except WordPiece adds [CLS]/[SEP]).
     pub fn encode(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
-        return self.encodeFrom(allocator, text, true);
+        return self.encodeFrom(allocator, text, true, null);
     }
 
-    /// `encode`; `at_start` false for a piece in the middle of a text (SentencePiece adds no start prefix).
-    fn encodeFrom(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8, at_start: bool) ![]u32 {
+    /// A place right behind a special token: `ids` ids stand for the first `text` bytes, whatever follows them.
+    pub const Border = struct { text: usize = 0, ids: usize = 0 };
+
+    /// The ids of a chat's text and the borders in it, in order.
+    pub const Encoded = struct {
+        ids: std.ArrayList(u32) = .empty,
+        borders: std.ArrayList(Border) = .empty,
+
+        pub fn deinit(self: *Encoded, allocator: std.mem.Allocator) void {
+            self.ids.deinit(allocator);
+            self.borders.deinit(allocator);
+        }
+    };
+
+    /// `encode`; `at_start` false for a piece in the middle of a text (SentencePiece adds no start prefix). `borders`
+    /// gets the place behind each special token, counted from this piece.
+    fn encodeFrom(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8, at_start: bool, borders: ?*std.ArrayList(Border)) ![]u32 {
         // Split text around special tokens, encode segments with BPE, insert special token IDs
         var result = std.ArrayList(u32).empty;
         errdefer result.deinit(allocator);
@@ -457,6 +472,7 @@ pub const Tokenizer = struct {
                 try result.append(allocator, m.id);
                 pos += m.bytes.len;
                 seg_start = pos;
+                if (borders) |b| try b.append(allocator, .{ .text = pos, .ids = result.items.len });
             } else {
                 pos += 1;
             }
@@ -555,37 +571,57 @@ pub const Tokenizer = struct {
     /// marked token encodes as plain text, piece by piece; a lone marker (a template string op split the pair)
     /// is dropped but still ends the piece, so text on either side cannot join into a special.
     pub fn encodeMarked(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        var out: Encoded = .{};
+        defer out.deinit(allocator);
+        try self.extendMarked(allocator, text, &out);
+        return out.ids.toOwnedSlice(allocator);
+    }
+
+    /// How far a text must equal another one behind a border for the ids before that border to be the same: no special
+    /// token or marker that starts before the border looks further.
+    pub fn borderReach(self: *const Tokenizer) usize {
+        var longest: usize = 0;
+        var it = self.special_tokens.keyIterator();
+        while (it.next()) |k| longest = @max(longest, k.len);
+        return longest + CONTROL_END.len;
+    }
+
+    /// `encodeMarked` of the rest of `text` behind `out`'s last border, where `out`'s ids end; all of it for an empty `out`.
+    pub fn extendMarked(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8, out: *Encoded) !void {
         const prefix = CONTROL_START[0..3]; // both markers share it; the 4th byte tells them apart
         var local_index: ?SpecialIndex = null;
         defer if (local_index) |*x| x.deinit(allocator);
         const index = try self.specialIndex(allocator, &local_index);
-        var out = std.ArrayList(u32).empty;
-        errdefer out.deinit(allocator);
-        var piece: usize = 0;
-        var pos: usize = 0;
+        const from: Border = out.borders.getLastOrNull() orelse .{};
+        std.debug.assert(out.ids.items.len == from.ids);
+        var piece = from.text;
+        var pos = from.text;
         while (std.mem.indexOfPos(u8, text, pos, prefix)) |at| {
             pos = at + 1;
             if (at + CONTROL_START.len > text.len or (text[at + 3] != CONTROL_START[3] and text[at + 3] != CONTROL_END[3])) continue;
-            try self.appendEncoded(allocator, &out, text[piece..at], piece == 0, false);
+            try self.appendEncoded(allocator, out, text, piece, at);
             pos = at + CONTROL_START.len;
             piece = pos;
             if (text[at + 3] != CONTROL_START[3] or pos == text.len) continue;
             const len = for (index.candidates(text[pos])) |c| {
                 if (std.mem.startsWith(u8, text[pos..], c.bytes) and std.mem.startsWith(u8, text[pos + c.bytes.len ..], CONTROL_END)) break c.bytes.len;
             } else continue;
-            try self.appendEncoded(allocator, &out, text[pos..][0..len], false, true);
+            const plain = try self.encodeSegment(allocator, text[pos..][0..len], false);
+            defer allocator.free(plain);
+            try out.ids.appendSlice(allocator, plain);
             pos += len + CONTROL_END.len;
             piece = pos;
         }
-        try self.appendEncoded(allocator, &out, text[piece..], piece == 0, false);
-        return out.toOwnedSlice(allocator);
+        try self.appendEncoded(allocator, out, text, piece, text.len);
     }
 
-    fn appendEncoded(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), text: []const u8, at_start: bool, as_text: bool) !void {
-        if (text.len == 0) return;
-        const ids = if (as_text) try self.encodeSegment(allocator, text, at_start) else try self.encodeFrom(allocator, text, at_start);
+    fn appendEncoded(self: *const Tokenizer, allocator: std.mem.Allocator, out: *Encoded, text: []const u8, start: usize, end: usize) !void {
+        if (start == end) return;
+        const known = out.borders.items.len;
+        const ids = try self.encodeFrom(allocator, text[start..end], start == 0, &out.borders);
         defer allocator.free(ids);
-        try out.appendSlice(allocator, ids);
+        for (out.borders.items[known..]) |*b| b.* = .{ .text = start + b.text, .ids = out.ids.items.len + b.ids };
+        try out.ids.appendSlice(allocator, ids);
     }
 
     /// Encode a text segment (no special tokens) using the appropriate method.
@@ -611,14 +647,13 @@ pub const Tokenizer = struct {
 
     /// Single-token counterpart to `decode(allocator, &.{id}, false)` that appends directly into
     /// caller-owned `out` (reusing its capacity), avoiding per-token heap allocations once warmed.
+    /// A byte token appends its raw byte: the caller joins the character (`Utf8Carry`).
     pub fn decodeAppend(self: *const Tokenizer, allocator: std.mem.Allocator, id: u32, out: *std.ArrayList(u8)) !void {
         switch (self.tok_type) {
             .sentencepiece_bpe => {
                 const token = self.id_to_token.get(id) orelse return;
                 if (self.byte_fallback_decode) {
-                    if (byteTokenValue(token)) |b| {
-                        return if (b < 0x80) out.append(allocator, b) else out.appendSlice(allocator, "\xef\xbf\xbd");
-                    }
+                    if (byteTokenValue(token)) |b| return out.append(allocator, b);
                 }
                 try appendSentencePieceBytes(allocator, out, token);
             },
@@ -1276,13 +1311,17 @@ test "Tokenizer.decodeAppend matches decode bit-for-bit across all tokenizer typ
         try addTok(&tok, a, 3, "<0xF0>");
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(a);
-        for ([_]u32{ 1, 2, 3, 999 }) |id| {
+        for ([_]u32{ 1, 2, 999 }) |id| {
             const expected = try tok.decode(a, &.{id}, false);
             defer a.free(expected);
             buf.clearRetainingCapacity();
             try tok.decodeAppend(a, id, &buf);
             try testing.expectEqualStrings(expected, buf.items);
         }
+        // A byte token is part of a character: it appends raw for the caller to join.
+        buf.clearRetainingCapacity();
+        try tok.decodeAppend(a, 3, &buf);
+        try testing.expectEqualStrings("\xf0", buf.items);
     }
     {
         var tok = Tokenizer.initEmptyForTests(a, .wordpiece);

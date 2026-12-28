@@ -37,7 +37,7 @@ trap cleanup EXIT
 srv_wait_health "$BASE" 300 0.5 "$SERVER_PID" || { echo "FAIL: server did not come up"; tail -20 "$LOG"; exit 1; }
 
 python3 -I - "$BASE" "$LOG" <<'PY'
-import base64, json, re, sys, urllib.request, urllib.error
+import base64, json, re, struct, sys, urllib.request, urllib.error
 base, log = sys.argv[1], sys.argv[2]
 fails = []
 def ok(name, cond, got=""):
@@ -88,19 +88,47 @@ if speaks:
     done = [e for e in events if e.get("type") == "complete"]
     ok("[4] /v1/audio/speech streams like every voice", st == 200 and done and done[0].get("format") == "wav"
        and base64.b64decode(done[0]["data"])[:4] == b"RIFF", body[:200])
-    form = (b"--X\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n"
-            b"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
-            + wav + b"\r\n--X--\r\n")
-    st, body = post("/v1/audio/transcriptions", form, "multipart/form-data; boundary=X")
-    heard = json.loads(body).get("text", "") if st == 200 else body
+    chunks = [base64.b64decode(e["data"]) for e in events if e.get("type") == "audio"]
+    whole = base64.b64decode(done[0]["data"])[44:] if done else b""
+    ok("[4] its audio events are the clip, in pieces", len(chunks) > 1 and b"".join(chunks) == whole,
+       (len(chunks), sum(map(len, chunks)), len(whole)))
+    def hear(wav):
+        form = (b"--X\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nen\r\n"
+                b"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+                + wav + b"\r\n--X--\r\n")
+        st, body = post("/v1/audio/transcriptions", form, "multipart/form-data; boundary=X")
+        return st, (json.loads(body).get("text", "") if st == 200 else str(body))
+    # Takes differ request to request (the card samples its audio), so a bare stream is judged by what it says.
+    st, raw = post("/v1/audio/speech", {"input": "Hello there.", "voice": "american-english-female", "stream": True,
+                                        "response_format": "pcm"})
+    head = b"RIFF" + struct.pack("<I4s4sIHHIIHH4sI", 36 + len(raw), b"WAVE", b"fmt ", 16, 1, 1, 24000, 48000, 2, 16, b"data", len(raw))
+    st2, said_raw = hear(head + raw)
+    ok("[4] a streamed pcm answer is the speech, bare", st == 200 and st2 == 200 and raw[:4] != b"RIFF"
+       and words(said_raw) == ["hello", "there"], (st, len(raw), said_raw))
+    st, heard = hear(wav)
     ok("[5] transcription hears the speech", st == 200 and words(heard) == words(line), heard)
 
-    st, r = chat([{"role": "user", "content": [said(wav), {"type": "text", "text": "Where does the train go?"}]}],
-                 modalities=["text", "audio"], audio={"voice": "default", "format": "wav"})
+    question = [{"role": "user", "content": [said(wav), {"type": "text", "text": "Where does the train go?"}]}]
+    st, r = chat(question, modalities=["text", "audio"], audio={"voice": "default", "format": "wav"})
     a = r["choices"][0]["message"].get("audio") or {} if st == 200 else {}
     reply = base64.b64decode(a.get("data", ""))
     ok("[6] spoken reply is message.audio", st == 200 and r["choices"][0]["message"]["content"] is None
        and reply[:4] == b"RIFF" and len(reply) > 44 + 24000 and a.get("transcript"), r if st != 200 else a.get("transcript"))
+    # Every replay below starts from the prefix the request above left, so batched and solo
+    # speakers differ only in their company. Compare the payload without the audio id.
+    from concurrent.futures import ThreadPoolExecutor
+    def replay(seed):
+        code, res = chat(question, seed=seed, modalities=["text", "audio"], audio={"format": "wav"})
+        if code != 200: return None
+        data = res["choices"][0]["message"]["audio"]
+        return data["transcript"], data["data"]
+    solo = [replay(i) for i in (16, 9)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        together = list(pool.map(replay, (9, 16)))
+    ok("[6] seeded speakers sharing steps match their solo bytes",
+       all(v and v[0] and v[1] for v in solo) and together == solo[::-1],
+       [v and len(v[1]) for v in solo + together])
+
     if reply:
         st2, r2 = chat([{"role": "system", "content": "Perform ASR in English."}, {"role": "user", "content": [said(reply)]}])
         back = r2["choices"][0]["message"]["content"] if st2 == 200 else r2

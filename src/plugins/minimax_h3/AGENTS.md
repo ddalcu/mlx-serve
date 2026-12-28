@@ -37,7 +37,9 @@ client that wants it bit-for-bit muxes it back over the output.
 - A request is billed on its OWN sequence (`requestRows` x `ROW_BYTES` + the fast recipe's attention cache): it prices
   the resident plan, and the staged plan's DiT stage is refused by name before any stage loads (Metal OOM is
   uncatchable). Live RAM comes from `Request.machine`.
-- A resident DiT keeps its modulation weights. Realita projects its four-step reference schedule at its original width, then the additional clocks, before releasing those weights.
+- A resident DiT keeps its adapters in the cache (a LoRA stack's refs point into the stack that bound them) and its
+  modulation weights (MiniMax-H3-Image's one schedule does not need them). Realita projects its four-step reference
+  schedule at its original width, then the additional clocks, before releasing those weights.
 - A Realita clean history pass excludes the motion prompt. Cache rotated keys only while their temporal positions remain fixed.
 - Check the vision tower in both portrait-size orders. MLX caches configuration defaults, including ones derived from a grid.
 - Two reuse levers never stack: a forward after a step-cache skip recomputes attention (`attnBroadcastRefresh`).
@@ -54,7 +56,7 @@ client that wants it bit-for-bit muxes it back over the output.
 - Oracles: `tests/dump_minimax_h3_fixtures.py` (toy DiT block, layout, vision) in `h3.zig` tests.
   `tests/dump_minimax_h3_flash_fixture.py`: one Flash DiT forward vs stable-diffusion.cpp (`minimax h3 flash parity`).
 
-## The row from the root architecture table
+## Model facts
 
 MiniMax-H3 text-to-audio-video: joint denoise, 17k+5 frame ladder, 24 fps, two partitions (fl2va/ref2va — `tasks` is
 the ONLY discriminator), Turbo LoRA, chained windows, fast recipe default-on. FastH3 Omni = REF2VA's 8-step PDD

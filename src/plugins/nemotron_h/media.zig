@@ -11,6 +11,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 
 const MediaTokens = @import("../../host/media/placeholders.zig").MediaTokens;
 const decodeFrameUrl = @import("../../host/media/decode.zig").decodeFrameUrl;
+const MediaBudget = @import("../../host/media/request_media.zig").MediaBudget;
 
 /// One RADIO clip: each tubelet is its label, `<img>`, the kept `<image>` ids, `</img>`.
 /// The label is tokenized alone so the specials stay atoms. A short last group
@@ -66,13 +67,16 @@ pub fn radioMediaTokens(lm: *LoadedModel, config: *const model_mod.ModelConfig) 
 /// RADIO video: every frame resized to frame 0's patch grid, CLIP-normalized,
 /// concatenated as float32 CHW. `grid_h` / `grid_w` are pixels, `grid_t` is the
 /// raw frame count. Null when any frame is not a decodable image.
-pub fn decodeRadioVideo(allocator: std.mem.Allocator, frame_urls: []const []const u8) ?chat_mod.VideoData {
+pub fn decodeRadioVideo(allocator: std.mem.Allocator, frame_urls: []const []const u8, budget: *MediaBudget) ?chat_mod.VideoData {
     if (frame_urls.len == 0) return null;
     var vb: ?radio_vision.VideoBuilder = null;
     for (frame_urls, 0..) |url, i| {
         const frame = decodeFrameUrl(allocator, url, true) orelse return cancelRadioVideo(allocator, vb);
         defer frame.deinit(allocator);
-        if (vb == null) vb = radio_vision.VideoBuilder.init(allocator, frame_urls.len, frame.h, frame.w) catch return null;
+        if (vb == null) {
+            vb = radio_vision.VideoBuilder.init(allocator, frame_urls.len, frame.h, frame.w) catch return null;
+            if (!budget.take(vb.?.buf.len)) return cancelRadioVideo(allocator, vb);
+        }
         vb.?.add(allocator, i, frame.rgb, frame.h, frame.w) catch return cancelRadioVideo(allocator, vb);
     }
     const prepared = vb.?.finish() catch return cancelRadioVideo(allocator, vb);

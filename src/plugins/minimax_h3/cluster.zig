@@ -195,8 +195,9 @@ pub fn begin(pack_dir: []const u8, io: std.Io, model: *h3.Model, turbo: bool, us
         else => return err,
     };
     const n = p.link.size;
+    // The worker gathers once per load: a calibration that failed here must not gather again without it.
+    if (p.link_bytes_per_us.* == 0) p.link_bytes_per_us.* = try row_split.measureGather(p.ops, io);
     if (p.host_calib_us.* == 0) {
-        p.link_bytes_per_us.* = try row_split.measureGather(p.ops, io);
         p.host_calib_us.* = try calibrate(model, io, s);
         log.info("[h3-split] this Mac: {d} us per {d}-row pass, the workers: {any} us; {d:.1} GB/s into each Mac\n", .{ p.host_calib_us.*, CALIB_ROWS, p.worker_calib_us[1..n], p.link_bytes_per_us.* / 1000 });
     }
@@ -373,22 +374,86 @@ test "localRuns clips each run to one Mac's rows and renumbers them" {
     try std.testing.expectEqualSlices(h3.ModRun, &.{ .{ .start = 0, .end = 50, .mod_row = 3 }, .{ .start = 50, .end = 70, .mod_row = 6 } }, hi);
 }
 
+test "row split: a job after a failed calibration runs only the collectives its worker still runs" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var model = try fixtureModel(arena.allocator(), &tmp, s);
+    defer model.deinit();
+
+    const Group = struct {
+        var gathers: u32 = 0;
+        var calib_us: u64 = 0;
+        var bytes_per_us: f64 = 0;
+        var exchanges: u64 = 0;
+        var link: wire.Link = undefined;
+        fn echo(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            gathers += 1;
+            var o = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&o, .{ .ctx = x.ctx });
+            out.* = .{ .ctx = o.ctx };
+            return .ok;
+        }
+        fn refuse(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) abi.Verdict {
+            return .refuse(.failed, "out of memory");
+        }
+        fn serves(_: []const u8) bool {
+            return true;
+        }
+        fn plan(_: []const u8, _: i32, _: i32) anyerror!Pair {
+            return .{
+                .link = &link,
+                .ops = .{ .all_sum = echo, .all_gather = echo, .world_size = 2 },
+                .host_calib_us = &calib_us,
+                .link_bytes_per_us = &bytes_per_us,
+                .exchanges = &exchanges,
+                .worker_free_mib = 0,
+            };
+        }
+    };
+    Group.link = .{ .ctx = undefined, .vt = undefined, .rank = 0, .size = 2 };
+    hooks().serves = &Group.serves;
+    hooks().plan_rows = &Group.plan;
+    defer hooks().* = .{};
+    // Calibration runs the DiT's blocks, so a split whose gather is refused fails it.
+    var two: row_split.Shares = .{ .n = 2 };
+    two.at[1] = CALIB_ROWS;
+    two.at[2] = 2 * CALIB_ROWS;
+    const broken: RowSplit = .{ .link = &Group.link, .ops = .{ .all_sum = Group.refuse, .all_gather = Group.refuse, .world_size = 2 }, .shares = two };
+    model.split = &broken;
+    try std.testing.expectError(error.DistGatherFailed, begin("/m/H3", std.testing.io, &model, false, 0, 1000, false, s));
+    const first = Group.gathers;
+    model.split = null;
+    try std.testing.expect(try begin("/m/H3", std.testing.io, &model, false, 0, 1000, false, s) == null);
+    try std.testing.expectEqual(first, Group.gathers);
+    try std.testing.expect(Group.calib_us > 0);
+}
+
+/// The conformance fixture's DiT, one block, from a file under `tmp`.
+fn fixtureModel(arena: std.mem.Allocator, tmp: *std.testing.TmpDir, s: S) !h3.Model {
+    const dit = try @import("plugin.zig").fixtureDit(arena, true, 1);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "transformer.safetensors", .data = try dit.bytes() });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    const path = try std.fs.path.join(arena, &.{ dir, "transformer.safetensors" });
+    // The fixture's geometry (`plugin.conformanceFixture`'s config.json).
+    const cfg: h3.Config = .{ .hidden_size = 64, .num_layers = 1, .token_refiner_num_layers = 1, .num_attention_heads = 2, .attention_head_dim = 32, .ffn_hidden_size = 64, .text_dim = 64, .timestep_input_dim = 32, .time_embed_hidden_size = 64, .time_embed_dim = 32, .rope_inv_freq_len = 4 };
+    return h3.loadDit(std.testing.allocator, path, cfg, .float32, s);
+}
+
 test "row split: H3's blocks over three simulated Macs, uneven shares, equal one Mac's" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const dit = try @import("plugin.zig").fixtureDit(arena.allocator(), true, 1);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "transformer.safetensors", .data = try dit.bytes() });
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
-    const path = try std.fs.path.join(arena.allocator(), &.{ dir, "transformer.safetensors" });
-    // The fixture's geometry (`plugin.conformanceFixture`'s config.json).
-    const cfg: h3.Config = .{ .hidden_size = 64, .num_layers = 1, .token_refiner_num_layers = 1, .num_attention_heads = 2, .attention_head_dim = 32, .ffn_hidden_size = 64, .text_dim = 64, .timestep_input_dim = 32, .time_embed_hidden_size = 64, .time_embed_dim = 32, .rope_inv_freq_len = 4 };
-    var model = try h3.loadDit(a, path, cfg, .float32, s);
+    var model = try fixtureModel(arena.allocator(), &tmp, s);
     defer model.deinit();
 
     const rows: u32 = 21;
@@ -402,8 +467,10 @@ test "row split: H3's blocks over three simulated Macs, uneven shares, equal one
     try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ @intCast(rows), hidden }, 2, .float32, 0, 1, key, s));
     var rope: h3.RopeTables = .{ .cos = mlx.mlx_array_new(), .sin = mlx.mlx_array_new() };
     defer rope.deinit();
-    try mlx.check(mlx.mlx_random_normal(&rope.cos, &[_]c_int{ 1, @intCast(rows), 1, half }, 4, .float32, 0, 0.5, .{ .ctx = null }, s));
-    try mlx.check(mlx.mlx_random_normal(&rope.sin, &[_]c_int{ 1, @intCast(rows), 1, half }, 4, .float32, 0, 0.5, .{ .ctx = null }, s));
+    for ([_]*mlx.mlx_array{ &rope.cos, &rope.sin }, 6..) |table, seed| {
+        try mlx.check(mlx.mlx_random_key(&key, seed));
+        try mlx.check(mlx.mlx_random_normal(table, &[_]c_int{ 1, @intCast(rows), 1, half }, 4, .float32, 0, 0.5, key, s));
+    }
     const t_emb = try model.timeEmbedAs(&.{ .same(500.0), .same(250.0) }, s);
     defer _ = mlx.mlx_array_free(t_emb);
     const runs = [_]h3.ModRun{ .{ .start = 0, .end = 10, .mod_row = 0 }, .{ .start = 10, .end = rows, .mod_row = 3 } };

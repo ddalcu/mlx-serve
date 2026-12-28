@@ -348,7 +348,9 @@ pub fn DecoderAttention(comptime opts: Options) type {
                 dense[i] = kv.dense(views[i]);
                 packed_reads[i] = views[i].packed_reads;
             }
-            const attn = if (batched.batchedAttnPerSlot(dense[0..got]))
+            // A spoken frame must retain the solo reduction order even for
+            // short prompts. Padding to a neighbour's length can change its codes.
+            const attn = if (w.q.independent_rows or batched.batchedAttnPerSlot(dense[0..got]))
                 try slot_reads.perSlot(g, q_rope, dense[0..got], packed_reads[0..got], s, geo.scale)
             else
                 try slot_reads.stacked(g, q_rope, dense[0..got], s, geo.scale);
@@ -501,6 +503,7 @@ const host = @import("../../testing/kernel_contract/host.zig");
 const gdnParityRand = @import("../../blocks/gdn/decode_fused.zig").gdnParityRand;
 const gated_attention = @import("gated_attention.zig");
 const laguna_attention = @import("laguna_attention.zig");
+const MAX_BATCH_ROWS = @import("../run.zig").MAX_BATCH_ROWS;
 
 const testing = std.testing;
 
@@ -566,15 +569,21 @@ fn driveAttentionAt(comptime B: type, w: *const B.Weights, x: Array, rows: c_int
 /// through `.batched_rows`; the forward's memo rides along so the shared dyn offsets/table get
 /// the same recall/remember coverage a real forward gives them.
 fn driveBatched(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, rows: c_int, positions: []const u32, fused: ?bool, a: std.mem.Allocator, s: mlx.mlx_stream) !DriveOut {
+    return driveBatchedAfter(B, w, x, slots, rows, positions, null, fused, a, s);
+}
+
+/// The driveBatched driver whose slots already hold their first `positions[i]` rows of `past` (as keys and as values).
+/// One slot runs the ordinary `.decode` read.
+fn driveBatchedAfter(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, rows: c_int, positions: []const u32, past: ?Array, fused: ?bool, a: std.mem.Allocator, s: mlx.mlx_stream) !DriveOut {
     qk_norm_rope.qk_fused_override = fused;
     defer qk_norm_rope.qk_fused_override = null;
     const before = qk_norm_rope.qk_fused_fires;
     var g = ops.Graph.init(a, s);
     defer g.deinit();
     const n: usize = @intCast(slots);
-    var kvcs: [8]KVCache = undefined;
-    var slot_arr: [8]KVOps.Slot = undefined;
-    var handles: [8]abi.Handle = undefined;
+    var kvcs: [MAX_BATCH_ROWS]KVCache = undefined;
+    var slot_arr: [MAX_BATCH_ROWS]KVOps.Slot = undefined;
+    var handles: [MAX_BATCH_ROWS]abi.Handle = undefined;
     for (0..n) |i| {
         kvcs[i] = try KVCache.init(a, 1);
         slot_arr[i] = .{ .kv = &kvcs[i] };
@@ -583,12 +592,19 @@ fn driveBatched(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, r
     defer {
         for (0..n) |i| kvcs[i].deinit();
     }
+    if (past) |rows_before| for (handles[0..n], positions) |h, len| {
+        const sh = mlx.getShape(rows_before);
+        const kv_rows: abi.Array = .{ .ctx = (try g.slice(rows_before, &.{ 0, 0, 0, 0 }, &.{ 1, sh[1], @intCast(len), sh[3] })).ctx };
+        var seen: abi.KvView = .{};
+        if (!KVOps.ops.append(h, 0, kv_rows, kv_rows, 0, .{ .ctx = s.ctx }, &seen).isOk()) return error.CacheOpFailed;
+        KVOps.ops.release(&seen);
+    };
     var shared = block.Shared.init(1.0e-6, 1.0e-6);
     defer shared.deinit();
     var memo = block.Memo{ .g = &g };
     var c = Ctx{
         .g = &g,
-        .mode = .batched_rows,
+        .mode = if (past != null and slots == 1) .decode else .batched_rows,
         .rows = rows,
         .slots = slots,
         .positions = positions,
@@ -601,8 +617,53 @@ fn driveBatched(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, r
     return .{ .out = try host.read(a, out, s), .fires = qk_norm_rope.qk_fused_fires - before };
 }
 
+test "attention blocks: every slot of the engine's widest batch reads as it does alone" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var prng = std.Random.DefaultPrng.init(0x5107);
+    const rnd = prng.random();
+    const n = MAX_BATCH_ROWS;
+    const w = try gdnParityRand(rnd, &.{ 32, 32 }, 0.5, .float32, s);
+    defer _ = mlx.mlx_array_free(w);
+    const norm = try gdnParityRand(rnd, &.{16}, 1.0, .float32, s);
+    defer _ = mlx.mlx_array_free(norm);
+    const x = try gdnParityRand(rnd, &.{ n, 1, 32 }, 1.0, .float32, s);
+    defer _ = mlx.mlx_array_free(x);
+    const past = try gdnParityRand(rnd, &.{ 1, 2, 1030, 16 }, 1.0, .float32, s);
+    defer _ = mlx.mlx_array_free(past);
+    const geo = Geo{ .heads = 2, .kv_heads = 2, .head_dim = 16, .scale = 0.25, .rope_dims = 16, .rope_base = 10000.0, .rope_scale = 1.0 };
+    const D = DecoderAttention(.{});
+    const G = gated_attention.GatedAttention;
+    const L = laguna_attention.LagunaAttention(.{});
+    const dw = D.Weights{ .q = .{ .w = w }, .k = .{ .w = w }, .v = .{ .w = w }, .o = .{ .w = w }, .q_norm = norm, .k_norm = norm, .geo = geo };
+    const gw = G.Weights{ .q = .{ .lin = .{ .w = w } }, .k = .{ .lin = .{ .w = w } }, .v = .{ .lin = .{ .w = w } }, .o = .{ .lin = .{ .w = w } }, .q_norm = norm, .k_norm = norm, .geo = .{ .heads = 2, .kv_heads = 2, .head_dim = 16, .scale = 0.25, .rope_dims = 16, .rope_base = 10000.0, .output_gate = false } };
+    const lw = L.Weights{ .q = .{ .w = w }, .k = .{ .w = w }, .v = .{ .w = w }, .o = .{ .w = w }, .q_norm = norm, .k_norm = norm, .geo = geo };
+    // Short histories take the stacked, masked read; one of 1,024 rows or more sends the whole batch slot by slot.
+    for ([_]u32{ 5, 1030 }) |last| {
+        var at: [n]u32 = undefined;
+        for (&at, 0..) |*p, i| p.* = @intCast(1 + i % 7);
+        at[n - 1] = last;
+        inline for (.{ D, G, L }, .{ &dw, &gw, &lw }) |B, weights| {
+            const all = try driveBatchedAfter(B, weights, x, n, 1, &at, past, false, a, s);
+            defer a.free(all.out);
+            const width = all.out.len / n;
+            for (0..n) |i| {
+                var g = ops.Graph.init(a, s);
+                defer g.deinit();
+                const lo: c_int = @intCast(i);
+                const alone = try driveBatchedAfter(B, weights, try g.slice(x, &.{ lo, 0, 0 }, &.{ lo + 1, 1, 32 }), 1, 1, at[i..][0..1], past, false, a, s);
+                defer a.free(alone.out);
+                for (alone.out, all.out[i * width ..][0..width]) |want, got| try testing.expectApproxEqAbs(want, got, 1e-4);
+            }
+        }
+    }
+}
+
 test "attention blocks: the fused qk-norm+rope arms are bit-equal to the composed chain" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // Without Metal every arm is the composed chain.
+    const fused: u64 = @intFromBool(mlx.metalKernelsAvailable());
     const a = testing.allocator;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xD0C4);
@@ -640,7 +701,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         try testing.expectEqual(@as(u64, 0), ref.fires);
         const got = try driveAttention(D, &dw, x, rows, true, false, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
     }
     // A draft tree keeps the composed chain (tree rows do not sit at offset+p);
@@ -677,7 +738,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
             try testing.expectEqual(@as(u64, 0), ref.fires);
             const got = try driveAttention(D, &dw256, x, rows, true, false, a, s);
             defer a.free(got.out);
-            try testing.expectEqual(@as(u64, 1), got.fires);
+            try testing.expectEqual(fused, got.fires);
             try testing.expectEqualSlices(f64, ref.out, got.out);
         }
     }
@@ -705,13 +766,13 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         defer a.free(ref2.out);
         const got2 = try driveBatched(D, &dw, x2, 2, 1, &.{ 64, 200 }, true, a, s);
         defer a.free(got2.out);
-        try testing.expectEqual(@as(u64, 1), got2.fires);
+        try testing.expectEqual(fused, got2.fires);
         try testing.expectEqualSlices(f64, ref2.out, got2.out);
         const ref4 = try driveBatched(D, &dw, xb4, 4, 1, &.{ 5, 64, 1024, 4091 }, false, a, s);
         defer a.free(ref4.out);
         const got4 = try driveBatched(D, &dw, xb4, 4, 1, &.{ 5, 64, 1024, 4091 }, true, a, s);
         defer a.free(got4.out);
-        try testing.expectEqual(@as(u64, 1), got4.fires);
+        try testing.expectEqual(fused, got4.fires);
         try testing.expectEqualSlices(f64, ref4.out, got4.out);
         // A value-normed batch keeps the composed chain (the arm has no v stage).
         const DV2 = DecoderAttention(.{ .value_norm = true });
@@ -743,15 +804,15 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         try testing.expectEqual(@as(u64, 0), ref.fires);
         const got = try driveAttention(GA, &gw, x, rows, true, false, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
     }
-    {
+    if (fused == 1) {
         const ref = try driveAttention(GA, &gw, x4, 4, false, false, a, s);
         defer a.free(ref.out);
         const got = try driveAttention(GA, &gw, x4, 4, true, true, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqual(ref.out.len, got.out.len);
         // The tree sdpa kernel orders reductions differently from the chain's;
         // a chain tree gives the same positions and ancestors, so the rows
@@ -772,7 +833,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         try testing.expectEqual(@as(u64, 0), ref.fires);
         const got = try driveAttention(LA, &lw, x, rows, true, false, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
     }
     // n=2 batched rows at unequal offsets ride the shared dyn table — same
@@ -784,7 +845,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         defer a.free(ref.out);
         const got = try driveBatched(LA, &lw, x2, 2, 1, &.{ 64, 200 }, true, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
     }
     // A NoPE layer declines the wide arm past the solo row (fires == 0 at S=4)
@@ -803,7 +864,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         defer a.free(ref1.out);
         const got1 = try driveAttention(LA, &lnw, x1, 1, true, false, a, s);
         defer a.free(got1.out);
-        try testing.expectEqual(@as(u64, 1), got1.fires);
+        try testing.expectEqual(fused, got1.fires);
         try testing.expectEqualSlices(f64, ref1.out, got1.out);
     }
     // Past the wide dispatch's 4096-KV ceiling: the solo row keeps the narrow
@@ -814,7 +875,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         defer a.free(ref.out);
         const got = try driveAttentionAt(LA, &lw, x1, 1, 5000, true, false, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
         const ref4 = try driveAttentionAt(LA, &lw, x4, 4, 5000, false, false, a, s);
         defer a.free(ref4.out);

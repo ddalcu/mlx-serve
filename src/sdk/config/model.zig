@@ -94,13 +94,35 @@ pub fn parsePoolingSidecar(content: []const u8) !?PoolingMode {
     return null;
 }
 
+/// `<org>/<repo>` for a Hugging Face hub-cache snapshot (`…/models--<org>--<repo>/snapshots/<40-hex commit>`), else
+/// null: the folder's own name there is the commit, which names no model.
+pub fn hubCacheRepoId(buf: []u8, path: []const u8) ?[]const u8 {
+    const commit = std.fs.path.basename(path);
+    if (commit.len != 40) return null;
+    for (commit) |c| if (!std.ascii.isHex(c)) return null;
+    const snapshots = std.fs.path.dirname(path) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(snapshots), "snapshots")) return null;
+    const repo_dir = std.fs.path.basename(std.fs.path.dirname(snapshots) orelse return null);
+    const prefix = "models--";
+    if (!std.mem.startsWith(u8, repo_dir, prefix) or repo_dir.len == prefix.len) return null;
+    const name = repo_dir[prefix.len..];
+    if (name.len > buf.len) return null;
+    @memcpy(buf[0..name.len], name);
+    const sep = std.mem.indexOf(u8, name, "--") orelse return buf[0..name.len];
+    buf[sep] = '/';
+    @memmove(buf[sep + 1 .. name.len - 1], name[sep + 2 ..]);
+    return buf[0 .. name.len - 1];
+}
+
 /// Known-family pooling fallback for checkpoints that ship neither an explicit
 /// `pooling_mode` nor the ST sidecar (the mlx-community conversions strip it).
 /// Gated on the arch so a directory name can never flip an unrelated model:
 /// qwen3* named *embedding* → last-token (Qwen3-Embedding's contract), BERT
 /// bge-/mxbai-embed → CLS (their model cards' contract). Everything else null
-/// → the mean default.
-pub fn poolingFromDirName(dir_basename: []const u8, model_type: []const u8) ?PoolingMode {
+/// → the mean default. The name is the folder's, or the repo's for a hub-cache snapshot.
+pub fn poolingFromDirName(model_dir: []const u8, model_type: []const u8) ?PoolingMode {
+    var id_buf: [256]u8 = undefined;
+    const dir_basename = std.fs.path.basename(hubCacheRepoId(&id_buf, model_dir) orelse model_dir);
     var lower_buf: [256]u8 = undefined;
     if (dir_basename.len > lower_buf.len) return null;
     const lower = std.ascii.lowerString(&lower_buf, dir_basename);
@@ -120,20 +142,7 @@ pub const Qwen4NormConvention = enum { delta, folded };
 
 pub const Llama3Rope = @import("../blocks/rope/rope.zig").Llama3Rope;
 
-/// `thinker_config.audio_config` of a Qwen3-ASR pack (mlx-audio's `AudioEncoderConfig`).
-pub const QwenAudioConfig = struct {
-    d_model: u32 = 1024,
-    layers: u32 = 24,
-    heads: u32 = 16,
-    ffn: u32 = 4096,
-    mel_bins: u32 = 128,
-    downsample: u32 = 480,
-    /// Half a conv chunk in mel frames.
-    n_window: u32 = 50,
-    /// Attention window in mel frames.
-    n_window_infer: u32 = 800,
-    output_dim: u32 = 2048,
-};
+pub const QwenAudioConfig = @import("qwen_audio.zig").QwenAudioConfig;
 
 /// Qwen3-ForcedAligner: the trunk's head classifies each `<timestamp>` row
 /// into steps of `step_ms` (src/plugins/qwen3_asr/forced_align.zig).
@@ -538,6 +547,9 @@ pub const ModelConfig = struct {
     ane_override: ?bool = null,
     /// The model's `stream_experts` setting: its routed experts read from the pack into slot rows; null = resident.
     stream_experts_override: ?@import("../weights/streamed.zig").Setting = null,
+    /// The model's `prefix_cache_mem` setting in bytes; null = `--prefix-cache-mem`. `followCacheSettings` moves it on a
+    /// loaded model, on the inference thread.
+    prefix_cache_mem_override: ?u64 = null,
     /// Dense context K/V a loaded DFlash drafter keeps per trunk token, per request. Stamped at load.
     drafter_ctx_bytes_per_token: u64 = 0,
     /// `drafter` setting: null or "auto" = the in-dir probe, "off", or a path. Owned.
@@ -1872,7 +1884,7 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         } else |_| {}
     }
     if (config.pooling_mode == null) {
-        if (poolingFromDirName(std.fs.path.basename(model_dir), config.model_type)) |m| {
+        if (poolingFromDirName(model_dir, config.model_type)) |m| {
             config.pooling_mode = m;
             log.info("[embed] pooling inferred from checkpoint name: {s}\n", .{@tagName(m)});
         }
@@ -8885,6 +8897,26 @@ test "pooling: known-family directory-name fallback" {
     // EmbeddingGemma is mean-pooled via its own bidirectional path — the name
     // fallback must not touch non-qwen3 archs on the "embedding" substring.
     try testing.expectEqual(@as(?PoolingMode, null), poolingFromDirName("embeddinggemma-300m-8bit", "gemma3_text"));
+}
+
+test "pooling: a loaded hub-cache snapshot is named by its repo, not its commit" {
+    const io = std.testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const snap = "models--mlx-community--Qwen3-Embedding-0.6B-4bit-DWQ/snapshots/0123456789abcdef0123456789abcdef01234567";
+    try tmp.dir.createDirPath(io, snap);
+    try tmp.dir.writeFile(io, .{ .sub_path = snap ++ "/config.json", .data =
+        \\{"model_type":"qwen3","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":8,"num_key_value_heads":8,
+        \\ "head_dim":8,"intermediate_size":128,"vocab_size":256,"max_position_embeddings":1024,"rms_norm_eps":1e-6,
+        \\ "rope_theta":1000000.0,"hidden_act":"silu"}
+    });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(testing.allocator, &.{ root, snap });
+    defer testing.allocator.free(path);
+    var config = try parseConfig(io, testing.allocator, path);
+    defer config.deinit(testing.allocator);
+    try testing.expectEqual(@as(?PoolingMode, .last_token), config.pooling_mode);
 }
 
 test "pooling: effectivePooling defaults to mean; encoder capability unions" {

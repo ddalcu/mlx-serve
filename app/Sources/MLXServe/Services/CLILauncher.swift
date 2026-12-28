@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 
@@ -9,11 +10,9 @@ import SwiftUI
 /// the main actor and refreshed on demand.
 @MainActor
 final class CLILauncher: ObservableObject {
-    /// What the user has right now.
+    enum ScanState { case checking, failed, complete }
+    @Published private(set) var scanState: ScanState = .checking
     @Published private(set) var available: [LauncherCLI] = []
-    /// Keep rescanning off the initial launch path until we actually have a result.
-    @Published private(set) var hasScanned = false
-
     private nonisolated static let candidates: [LauncherCLI] = [
         .claudeCode,
         .pi,
@@ -31,8 +30,52 @@ final class CLILauncher: ObservableObject {
     /// (same CLIs, same order) by `CLISetupInstructionsTests`.
     nonisolated static var candidateIds: [String] { candidates.map(\.id) }
 
-    /// What the "On this Mac" section shows: the detected CLIs plus the plain
-    /// shell, which has nothing to detect.
+    struct MenuRow: Identifiable {
+        let cli: LauncherCLI
+        enum Action: Equatable { case launch, install(String), checking, retry }
+        let action: Action
+        var id: String { cli.id }
+
+        var title: String {
+            switch action {
+            case .launch: L10n.text(cli.displayName)
+            case .install: L10n.format("%@ — Install…", cli.displayName)
+            case .checking: cli.displayName + " — " + L10n.text("Checking…")
+            case .retry: cli.displayName + " — " + L10n.text("Retry")
+            }
+        }
+
+        func isEnabled(serverRunning: Bool) -> Bool {
+            switch action {
+            case .checking: false
+            case .install, .retry: true
+            case .launch: !cli.requiresServer || serverRunning
+            }
+        }
+    }
+
+    var rows: [MenuRow] { Self.menuRows(available: available, state: scanState) }
+
+    nonisolated static func menuRows(available: [LauncherCLI], state: ScanState) -> [MenuRow] {
+        (candidates + [.shell]).compactMap { cli in
+            if let installed = available.first(where: { $0.id == cli.id }) {
+                return MenuRow(cli: installed, action: .launch)
+            }
+            let package: String
+            switch cli.id {
+            case "claude": package = "@anthropic-ai/claude-code"
+            case "codex": package = "@openai/codex"
+            default: return nil
+            }
+            let action: MenuRow.Action = switch state {
+            case .checking: .checking
+            case .failed: .retry
+            case .complete: .install("npm install -g " + package)
+            }
+            return MenuRow(cli: cli, action: action)
+        }
+    }
+
     nonisolated static func offered(detected: [LauncherCLI]) -> [LauncherCLI] {
         detected + [.shell]
     }
@@ -43,21 +86,87 @@ final class CLILauncher: ObservableObject {
         return offered(detected: candidates).first { $0.id == id }
     }
 
-    init() {
+    static let shared = CLILauncher()
+    private let bundled: @MainActor () -> [LauncherCLI]
+    private let scan: @MainActor () async -> [LauncherCLI]?
+    private var activation: AnyCancellable?
+    private var scanning = false
+    private var needsRescan = false
+
+    init(center: NotificationCenter = .default,
+         bundled: @escaping @MainActor () -> [LauncherCLI] = { CLILauncher.bundledCLIs() },
+         scan: @escaping @MainActor () async -> [LauncherCLI]? = { await CLILauncher.detectInstalled() }) {
+        self.bundled = bundled
+        self.scan = scan
+        guard BuildFeatures.current.cliLauncher else { return }
+        available = Self.offered(detected: bundled())
+        activation = center.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in await self?.refresh() }
+            }
         Task { await refresh() }
     }
 
     /// Re-scan PATH. Cheap — one `command -v` sweep in a single shell invocation.
     func refresh() async {
-        // The App Store build cannot detect or launch other apps (App Review
-        // 2.5.2) — it has no host shell to scan PATH with, either. Stay empty.
-        guard BuildFeatures.current.cliLauncher else {
-            self.hasScanned = true
+        guard BuildFeatures.current.cliLauncher else { return }
+        // Coalesce overlapping requests without missing installs during a scan.
+        guard !scanning else {
+            needsRescan = true
             return
         }
-        let found = await Self.detectInstalled()
-        self.available = Self.offered(detected: found)
-        self.hasScanned = true
+        scanning = true
+        repeat {
+            needsRescan = false
+            scanState = .checking
+            let detected = await scan()
+            if Task.isCancelled {
+                scanState = .failed
+                if needsRescan { Task { await refresh() } }
+                break
+            }
+            // A successful PATH lookup wins. A failed lookup cannot rule out a bundled CLI.
+            let found = detected ?? available.filter { $0 != .shell }
+            let fallback = bundled().filter { !found.contains($0) }
+            available = Self.offered(detected: found + fallback)
+            scanState = detected == nil ? .failed : .complete
+        } while needsRescan
+        scanning = false
+    }
+
+    // A shell startup script may block or leave a child holding stdout open.
+    nonisolated static func probe(_ script: String, timeout: TimeInterval, login: Bool = false) async -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        proc.arguments = (login ? ["-i", "-l"] : ["-f"]) + ["-c", script]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        let fd = pipe.fileHandleForReading.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { return nil }
+        do { try proc.run() } catch { return nil }
+        let deadline = ContinuousClock.now + .seconds(timeout)
+        var bytes = [UInt8](repeating: 0, count: 16384)
+        var output = Data()
+        while !Task.isCancelled && ContinuousClock.now < deadline {
+            let exited = !proc.isRunning
+            let count = read(fd, &bytes, bytes.count)
+            if count > 0 {
+                output.append(contentsOf: bytes.prefix(count))
+                if output.count > 131072 { output = output.suffix(65536) }
+            } else if exited {
+                guard proc.terminationStatus == 0 else { return nil }
+                return String(decoding: output, as: UTF8.self)
+            } else if count == 0 || errno == EAGAIN || errno == EINTR {
+                try? await Task.sleep(for: .milliseconds(10))
+            } else {
+                break
+            }
+        }
+        // Interactive zsh ignores SIGTERM. Only stop the probe we started.
+        if proc.isRunning { _ = Darwin.kill(proc.processIdentifier, SIGKILL) }
+        return nil
     }
 
     /// Resolve installed binaries by running a single `command -v` sweep inside
@@ -73,56 +182,44 @@ final class CLILauncher: ObservableObject {
     /// Output is keyed (`name=path`) instead of positional so any stray
     /// stdout from `.zshrc` (e.g. `pyenv init`, version managers) can't
     /// misalign parsing.
-    private static func detectInstalled() async -> [LauncherCLI] {
+    private static func detectInstalled() async -> [LauncherCLI]? {
         let names = candidates.map { $0.binaryName }
         let script = names.map { "printf '%s=%s\\n' \($0) \"$(command -v \($0) 2>/dev/null)\"" }.joined(separator: "; ")
 
-        let output = await Task.detached { () -> String in
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            proc.arguments = ["-i", "-l", "-c", script]
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = Pipe()
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                return String(data: data, encoding: .utf8) ?? ""
-            } catch {
-                return ""
-            }
-        }.value
+        // Version managers can take several seconds to initialize. Bound only a stuck shell.
+        guard let output = await probe(script, timeout: 60, login: true) else { return nil }
 
         var resolvedByName: [String: String] = [:]
         for line in output.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let eq = line.firstIndex(of: "=") else { continue }
             let key = String(line[..<eq])
             let value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty else { continue }
+
             // Only keep keys we actually asked about — guards against any
             // stray `foo=bar` lines printed from user rc files.
             if names.contains(key) { resolvedByName[key] = value }
         }
 
-        var result: [LauncherCLI] = []
-        let home = NSHomeDirectory()
-        for cli in candidates {
-            var path = resolvedByName[cli.binaryName]
-            if path == nil || !FileManager.default.isExecutableFile(atPath: path!) {
-                // Not on PATH — a desktop app may bundle it (codex inside
-                // ChatGPT.app/Codex.app).
-                path = cli.fallbackPaths
-                    .map { $0.replacingOccurrences(of: "$HOME", with: home) }
-                    .first { FileManager.default.isExecutableFile(atPath: $0) }
-            }
-            guard let resolved = path,
-                  FileManager.default.isExecutableFile(atPath: resolved) else { continue }
-            var updated = cli
-            updated.resolvedPath = resolved
-            result.append(updated)
+        guard names.allSatisfy({ resolvedByName[$0] != nil }) else { return nil }
+        return candidates.compactMap { cli in
+            guard let path = resolvedByName[cli.binaryName], !path.isEmpty,
+                  FileManager.default.isExecutableFile(atPath: path) else { return nil }
+            var installed = cli
+            installed.resolvedPath = path
+            return installed
         }
-        return result
+    }
+
+    private static func bundledCLIs() -> [LauncherCLI] {
+        let home = NSHomeDirectory()
+        return candidates.compactMap { cli in
+            guard let path = cli.fallbackPaths.lazy
+                .map({ $0.replacingOccurrences(of: "$HOME", with: home) })
+                .first(where: FileManager.default.isExecutableFile(atPath:)) else { return nil }
+            var installed = cli
+            installed.resolvedPath = path
+            return installed
+        }
     }
 
     /// OpenCode has no root `--model` flag and resolves models in a shared background service that never sees our
@@ -349,12 +446,7 @@ extension LauncherCLI {
                                 atomically: true, encoding: .utf8)
             }
         },
-        fallbackPaths: [
-            "/Applications/ChatGPT.app/Contents/Resources/codex",
-            "/Applications/Codex.app/Contents/Resources/codex",
-            "$HOME/Applications/ChatGPT.app/Contents/Resources/codex",
-            "$HOME/Applications/Codex.app/Contents/Resources/codex",
-        ],
+        fallbackPaths: AgentConfigs.codexFallbackPaths,
         resumeArgs: "resume --last",
         scriptBody: { baseURL, model, cdLine, budget, _ in
             let args = AgentConfigs.codexConfigArgs(baseURL: baseURL, model: model, budget: budget,
@@ -544,95 +636,87 @@ extension LauncherCLI {
 
 // MARK: - UI
 
-/// Launcher button for the menu bar: one `Menu` with the detected host CLIs
-/// (launched in Terminal.app against the local server) plus the sandboxed
-/// agents (pi/hermes INSIDE the guest VM — a terminal row of the chat window,
-/// via `openSandboxAgent`). The sandbox rows are always present, so the button no
-/// longer hides when no host CLI is installed — running an agent needs
-/// nothing on the host anymore.
+/// Installation guides stay accessible while the server is stopped.
 @MainActor
 struct CLILauncherButton: View {
-    let baseURL: String
-    let servedModelId: String
-    /// The running server's EFFECTIVE context (`/v1/models` meta.context_length).
-    /// pi and opencode budget their own `max_tokens` against the number we write
-    /// into their config, so passing nil here silently caps every agent session
-    /// at the conservative fallback. See `AgentBudget`.
-    let serverContextLength: Int?
-    /// Full registry snapshot (`ServerManager.allModels`) — the chat-capable
-    /// subset becomes each CLI's in-agent /model switch list.
-    let models: [ModelInfo]
-    let isEnabled: Bool
+    let serverRunning: Bool
     /// Start a sandbox terminal for an agent id (nil = plain shell) — every
     /// surface routes to `AppState.startTerminal(agentId:)`.
     let openSandboxAgent: (String?) -> Void
     /// Start a host CLI in a terminal row — `AppState.startTerminal(hostCLI:)`.
     let openHostCLI: (LauncherCLI) -> Void
 
-    @StateObject private var detector = CLILauncher()
+    @ObservedObject private var detector = CLILauncher.shared
     @State private var hovering = false
 
     var body: some View {
-        Group {
-            if !isEnabled || !detector.hasScanned {
-                // A disabled Menu with a plain button style draws no label, so
-                // the tile vanished with the server; show the gray face instead.
-                TrayTileFace(icon: "terminal", title: "Code", isEnabled: false)
-                    .help(isEnabled ? "Scanning for coding agents…" : "Start the server to launch a coding agent")
-            } else {
-                Menu {
-                    CLILauncherMenuItems(detector: detector, baseURL: baseURL,
-                                         servedModelId: servedModelId,
-                                         serverContextLength: serverContextLength,
-                                         models: models,
-                                         openSandboxAgent: openSandboxAgent,
-                                         openHostCLI: openHostCLI)
-                } label: {
-                    // The tray tile's own face (`TrayTileFace`), so the Code
-                    // menu matches its Chat / Tasks / Quit siblings and the
-                    // Media Generation row above them.
-                    TrayTileFace(icon: "terminal", title: "Code",
-                                 hovering: hovering, isEnabled: isEnabled)
-                }
-                // `.button` (not `.borderlessButton`, which throws the custom
-                // label away and draws a plain menu title) + a plain button so
-                // the tile face IS the control.
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .frame(maxWidth: .infinity)
-                .onHover { hovering = $0 }
-                .help("Launch a coding agent — on this Mac (\(detector.available.isEmpty ? "none detected" : detector.available.map(\.displayName).joined(separator: ", "))) or inside the sandbox (pi, hermes)")
-            }
+        Menu {
+            CLILauncherMenuItems(detector: detector, serverRunning: serverRunning,
+                                 openSandboxAgent: openSandboxAgent,
+                                 openHostCLI: openHostCLI)
+        } label: {
+            // The tray tile's own face (`TrayTileFace`), so the Code
+            // menu matches its Chat / Tasks / Quit siblings and the
+            // Media Generation row above them.
+            TrayTileFace(icon: "terminal", title: "Code",
+                         hovering: hovering, isEnabled: true)
         }
-        .task { await detector.refresh() }
+        // `.button` (not `.borderlessButton`, which throws the custom
+        // label away and draws a plain menu title) + a plain button so
+        // the tile face IS the control.
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .frame(maxWidth: .infinity)
+        .onHover { hovering = $0 }
+        .help("Launch a coding agent — on this Mac (\(detector.available.isEmpty ? "none detected" : detector.available.map(\.displayName).joined(separator: ", "))) or inside the sandbox (pi, hermes)")
+        .onAppear { Task { await detector.refresh() } }
     }
 }
 
-/// The launcher dropdown's BODY — the detected host CLIs plus the sandboxed
-/// agents. Shared by the tray's Code button and the chat empty state's Code
-/// Launcher chip: one list, so the two surfaces cannot drift (a CLI the tray
-/// gains that the chip never offers is the silent-hole class).
+/// Shared by Tools, the tray, the sidebar and the empty chat.
 @MainActor
 struct CLILauncherMenuItems: View {
     @ObservedObject var detector: CLILauncher
-    let baseURL: String
-    let servedModelId: String
-    let serverContextLength: Int?
-    let models: [ModelInfo]
+    let serverRunning: Bool
     let openSandboxAgent: (String?) -> Void
     let openHostCLI: (LauncherCLI) -> Void
 
+    private func showInstallGuide(_ cli: LauncherCLI, command: String) {
+        // Wait for the menu to close before starting the modal run loop.
+        DispatchQueue.main.async {
+            AppActivation.focus()
+            let alert = NSAlert()
+            alert.messageText = L10n.format("Install %@", cli.displayName)
+            alert.informativeText = L10n.text("Run this command in Terminal with npm installed, then return here to refresh the list.")
+                + "\n\n" + command
+            if cli == .codex {
+                alert.informativeText += "\n\n" + L10n.text("You can also install the ChatGPT desktop app, which includes Codex.")
+            }
+            alert.addButton(withTitle: L10n.text("Copy Command"))
+            alert.addButton(withTitle: L10n.text("Close"))
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(command, forType: .string)
+            }
+        }
+    }
+
     var body: some View {
-        if !detector.available.isEmpty {
-            Section("On this Mac") {
-                ForEach(detector.available) { cli in
-                    Button {
-                        openHostCLI(cli)
-                    } label: {
-                        Label(L10n.text(cli.displayName), systemImage: cli.iconSystemName ?? "terminal").font(.app(.body))
+        Section("On this Mac") {
+            ForEach(detector.rows) { row in
+                Button {
+                    switch row.action {
+                    case .install(let command): showInstallGuide(row.cli, command: command)
+                    case .launch: openHostCLI(row.cli)
+                    case .retry: Task { await detector.refresh() }
+                    case .checking: break
                     }
+                } label: {
+                    Label(row.title, systemImage: row.action == .launch ? (row.cli.iconSystemName ?? "terminal") : "arrow.down.circle")
+                        .font(.app(.body))
                 }
+                .disabled(!row.isEnabled(serverRunning: serverRunning))
             }
         }
         Section("In the sandbox") {
@@ -642,6 +726,7 @@ struct CLILauncherMenuItems: View {
                 } label: {
                     Label("\(spec.displayName) in Sandbox", systemImage: "shippingbox").font(.app(.body))
                 }
+                .disabled(!serverRunning)
             }
             Button {
                 openSandboxAgent(nil)

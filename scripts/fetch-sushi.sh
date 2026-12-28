@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Stage Sushi's prebuilt engine dylib (github.com/beamivalice/sushi releases) into lib/sushi: libsushi_engine.dylib
-# (mlx-serve's engine table, `mlx_serve_engine_v1`; serves STQ packs) beside its sushi.metallib (it decodes WebP itself).
+# (mlx-serve's engine table v1, exported as `sushi_engine_v1`; serves STQ packs) beside its sushi.metallib.
 # The server dlopens it at run time (src/host/engines/sushi.zig); app/build.sh bundles + signs it.
 # The tag and the tarball's sha256 are pinned here: bump both together.
 set -euo pipefail
 
-SUSHI_TAG="v1.11.1"
-SUSHI_SHA256="59a9bc77510776c94e036b398db512e4e28d43cb658728d301c2bfe11578f285"
+SUSHI_TAG="v2.0.0-preview2"
+SUSHI_SHA256="14e805131137681035d591a5eaf2d560a6924bc6a5fe0cc6bdd97e4ded292a8e"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="$REPO_ROOT/lib/sushi"

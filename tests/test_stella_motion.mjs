@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
 const [base, model, wav, asr] = process.argv.slice(2)
-let dim // values a frame: 126, or 129 for a pack with head translation
+let dim // values a frame: 126, 129 with head translation, 149 with a body too
 
 const file = readFileSync(wav)
 const data = file.indexOf('data', 12)
@@ -20,7 +20,7 @@ async function motion(samples, query = {}) {
   if (!r.ok) return { status: r.status, error: body.toString() }
   const frames = Number(r.headers.get('x-motion-frames'))
   if (frames) dim ??= body.length / frames / 4
-  assert.ok(!frames || dim === 126 || dim === 129, `${dim} values a frame`)
+  assert.ok(!frames || [126, 129, 149].includes(dim), `${dim} values a frame`)
   assert.equal(body.length, frames * (dim ?? 0) * 4)
   const values = new Float32Array(body.buffer.slice(body.byteOffset, body.byteOffset + body.length))
   assert.ok(values.every(Number.isFinite))

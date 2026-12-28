@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The house-rule lint over src/ (plan section 10); `zig build lint` runs it, `zig build lint-test` its tests.
+"""The house-rule lint over src/ and the AGENTS.md / CLAUDE.md files (plan section 10); `zig build lint` runs it, `zig build lint-test` its tests.
 
   python3 scripts/lint.py [--all] [--json PATH] [--strict]
 
@@ -24,6 +24,8 @@ PINS = "scripts/lint_pins.txt"
 FULL_TEST_ROOT = "src/tests.zig"
 SPLIT_TEST_ROOTS = ("src/tests_core.zig", "src/tests_llm.zig", "src/tests_media.zig", "src/tests_contracts.zig")
 ENFORCED = "scripts/lint_enforced.txt"
+# An agent loads these whole when it works in their folder.
+DOC_CAP, DOC_RULE_CAP = 30_000, 360
 
 # Spellings of a plugin's model in code besides its folder name (compared as lowercase word runs).
 PLUGIN_ALIASES = {"qwen4_exp": ["qwen4"], "glm5_next": ["glm5", "glm"], "deepseek_v41": ["dsv41", "deepseek41"],
@@ -54,6 +56,8 @@ RULES = [
     ("pin-unmatched", "a scripts/lint_pins.txt line no file matches (a `!` line: one some file holds)"),
     ("test-root-split", "a test file src/tests.zig imports that no -Dunits root (src/tests_<suite>.zig) imports"),
     ("file-over-cap", f"a file over {SOFT_CAP} production lines"),
+    ("doc-over-cap", f"an AGENTS.md or CLAUDE.md over {DOC_CAP} bytes"),
+    ("doc-rule-length", f"an AGENTS.md or CLAUDE.md rule over {DOC_RULE_CAP} characters"),
 ]
 RULE_IDS = [r for r, _ in RULES]
 
@@ -445,6 +449,24 @@ def split_root_gaps(files):
             yield i, f"{p} runs only under -Dunits=false: import it from a src/tests_<suite>.zig root too"
 
 
+def instruction_files():
+    """Every AGENTS.md and CLAUDE.md of the repo (submodules under lib/ are not ours): path → text."""
+    pats = [d + n for d in ("", "app/", "app-web/", "tests/", "src/**/") for n in ("AGENTS.md", "CLAUDE.md")]
+    return {p: read_text(p) for pat in pats for p in glob.glob(pat, recursive=True)}
+
+
+def check_docs(docs):
+    """(rule id, path, line index, message) per instruction file too large, and per bullet too long."""
+    for path, text in sorted(docs.items()):
+        size = len(text.encode())
+        if size > DOC_CAP:
+            yield "doc-over-cap", path, 0, f"{size} bytes, cap {DOC_CAP}"
+        for m in re.finditer(r"^- .*(?:\n[ \t]+\S.*)*", text, re.M):
+            n = len(" ".join(m.group().split()))
+            if n > DOC_RULE_CAP:
+                yield "doc-rule-length", path, text.count("\n", 0, m.start()), f"{n} characters"
+
+
 def read_text(p):
     with open(p, errors="replace") as f:
         return f.read()
@@ -492,8 +514,8 @@ def forks(f):
             yield i, m.group(1)
 
 
-def run(files, pins_text, enforced):
-    """Lint every file. files: path → text. Returns the report dict."""
+def run(files, pins_text, enforced, docs=None):
+    """Lint every file. files, docs (the instruction files): path → text. Returns the report dict."""
     plugins = sorted({plugin_of(p) for p in files if plugin_of(p)})
     ctx = Ctx(plugins)
     viol = {r: [] for r in RULE_IDS}  # (path, line index, message, in test)
@@ -510,6 +532,8 @@ def run(files, pins_text, enforced):
         viol["pin-unmatched"].append((PINS, n - 1, msg, False))
     for i, msg in split_root_gaps(files):
         viol["test-root-split"].append((FULL_TEST_ROOT, i, msg, True))
+    for rid, path, i, msg in check_docs(docs or {}):
+        viol[rid].append((path, i, msg, False))
     return {"viol": viol, "prod_by_folder": prod_by_folder, "forks": fork_list, "enforced": enforced,
             "files": len(files)}
 
@@ -598,7 +622,7 @@ def main(argv):
     if unknown:
         print(f"lint: unknown rule in {ENFORCED}: {', '.join(unknown)}", file=sys.stderr)
         return 2
-    res = run(files, pins, enforced)
+    res = run(files, pins, enforced, instruction_files())
     report(res, time.time() - t0, show_all, json_path)
     failed = failed_rules(res)
     if strict and failed:

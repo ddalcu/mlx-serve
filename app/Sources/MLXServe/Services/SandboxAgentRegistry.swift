@@ -196,12 +196,11 @@ enum SandboxAgentRegistry {
 /// fix named, never a silent failure or a hung terminal.
 enum SandboxCliPreflight {
 
-    /// The guest reaches the host at the NAT gateway address, which is
-    /// non-loopback traffic to the server — a loopback-bound server is
-    /// unreachable from inside the VM.
+    /// The guest reaches this Mac at the NAT gateway: a wildcard bind answers it there, and
+    /// `SandboxHostRelay` carries it to a server bound to this Mac only. One other address does neither.
     static func serverBindReachableFromGuest(host: String) -> Bool {
         let h = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        return h.isEmpty || h == "0.0.0.0" || h == "::"
+        return h == "0.0.0.0" || h == "::" || ServerOptions.isThisMacOnly(h)
     }
 
     static func issues(sandboxEnabled: Bool, networkOn: Bool,
@@ -216,7 +215,7 @@ enum SandboxCliPreflight {
         if !serverRunning {
             out.append(L10n.format("the server isn't running — load a model first; %@ talks to it", L10n.text("the sandboxed agent")))
         } else if !serverBindReachableFromGuest(host: serverHost) {
-            out.append("the server is bound to \(serverHost.trimmingCharacters(in: .whitespacesAndNewlines)) — the guest can only reach it when the server listens on 0.0.0.0 (Settings → Server → Host)")
+            out.append("the server is bound to \(serverHost.trimmingCharacters(in: .whitespacesAndNewlines)) — the guest can only reach it when the server listens on 127.0.0.1 or 0.0.0.0 (Settings → Server → Host)")
         }
         return out
     }

@@ -141,6 +141,10 @@ pub const HotCacheDigest = struct {
     variant: u64 = 0,
     has_tools: bool = false,
     quant: KVQuantConfig = .dense,
+    /// The cache the entry is in, compared only, never read.
+    cache: ?*const handles.HotPrefixCache = null,
+    /// When set, no entry: what this model's cache holds beyond what other models' work can count on.
+    rest_of: ?u64 = null,
 };
 
 /// One per server. Created by the engine (`mlx.start`), which spawns the GPU thread that drains these queues.
@@ -259,6 +263,8 @@ pub const Scheduler = struct {
     /// is charged its part before `finishSlot` records and publishes its decode time.
     decode_tick: ?io_util.Stopwatch = null,
     memory_pressure: PressureGauge = .{},
+    /// When `followCacheSettings` last looked at model-settings.json.
+    cache_settings_ms: i64 = 0,
     promise_ledger: PromiseLedger = .{},
     /// Inference thread only. Greater than 0 while a prefill started at a chunk boundary runs: it may
     /// tick decoders at its own boundaries but never admits.
@@ -276,7 +282,6 @@ pub const Scheduler = struct {
     hot_cache_digests: []HotCacheDigest = &.{},
     /// The residency the digests describe, published in the same critical section.
     digest_residency: u64 = 0,
-    digest_cache: ?*const handles.HotPrefixCache = null,
     digest_mu: std.Io.Mutex = .init,
 
     max_concurrent: u32,

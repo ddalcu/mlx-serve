@@ -325,6 +325,8 @@ pub const MtpCacheRef = union(enum) {
         kv: KVCache,
         ssm: []SSMCacheEntry,
         next_head: u32 = 0,
+        /// How far the trunk is ahead of the history (`bindTrunk`): a tensor group's head step names its hidden rows by it.
+        trunk_ahead: i64 = 0,
 
         pub fn init(allocator: std.mem.Allocator, heads: u32) !PluginRef {
             var cache = try KVCache.init(allocator, heads);
@@ -421,6 +423,11 @@ pub const MtpCacheRef = union(enum) {
                 break :blk r.t;
             },
         };
+    }
+
+    /// The next history row pairs with the trunk's hidden row at `at`, the ones after it with the rows that follow.
+    pub fn bindTrunk(self: *MtpCacheRef, at: usize) void {
+        if (self.* == .plugin) self.plugin.trunk_ahead = @as(i64, @intCast(at)) - @as(i64, @intCast(self.plugin.kv.seqLen(0)));
     }
 
     pub fn truncate(self: *MtpCacheRef, len: usize, s: mlx.mlx_stream) !void {

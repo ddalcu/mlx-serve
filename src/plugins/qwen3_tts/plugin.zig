@@ -26,6 +26,8 @@ pub const table = abi.MediaTable{
     .unload = &unload,
     .step = &step,
     .encode = &encode,
+    .speech_batch = speechBatch,
+    .speech_join_bytes = joinBytes,
 };
 
 const gpa = std.heap.c_allocator;
@@ -36,6 +38,8 @@ const max_frames = 2048;
 
 const Engine = struct {
     synth: tts.Synthesizer,
+    grouped: bool,
+    batch: ?tts.TtsModel.VoiceBatch = null,
     /// The last job's result: a WAV, or the warm-up's JSON (static).
     out: []const u8 = &.{},
     owned: bool = false,
@@ -58,8 +62,16 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         out.* = Verdict.refuse(.failed, "qwen3_tts: out of memory");
         return null;
     };
-    e.* = .{ .synth = synth };
+    e.* = .{ .synth = synth, .grouped = synth.model.canGroup() };
     return e;
+}
+
+/// A speaker more in a batch: its talker KV (K and V, f32) at the frame cap, and its clip's encode.
+fn joinBytes(ep: *const anyopaque, body: abi.Str) callconv(.c) u64 {
+    const e: *const Engine = @ptrCast(@alignCast(ep));
+    if (!e.grouped) return 0;
+    const c = &e.synth.model.cfg;
+    return @as(u64, 2 * @sizeOf(f32) * max_frames) * c.t_layers * c.t_kv * c.t_head_dim + config.clipPeak(body.slice());
 }
 
 fn unload(ep: *anyopaque) callconv(.c) void {
@@ -147,10 +159,106 @@ fn voiceOf(cfg: *const tts.TtsConfig, b: *const job.Body) union(enum) { voice: ?
 }
 
 fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) callconv(.c) Verdict {
+    return prepare(@ptrCast(@alignCast(ep)), req, progress, null);
+}
+
+const Lane = tts.TtsModel.VoiceLane;
+
+fn finishVoice(r: *const abi.SpeechJob, v: Verdict, result: abi.Str) void {
+    if (r.state.*) |ptr| {
+        const l: *Lane = @ptrCast(@alignCast(ptr));
+        l.deinit(gpa);
+        gpa.destroy(l);
+        r.state.* = null;
+    }
+    r.finish(r.ctx, v, result);
+}
+
+/// One frame per caller. The host may refill vacant slots before the next
+/// step. Offset, progress, cancellation and the frame limit belong to a voice.
+fn speechBatch(ep: *anyopaque, group: abi.Span(abi.SpeechJob)) callconv(.c) void {
     const e: *Engine = @ptrCast(@alignCast(ep));
+    const m = &e.synth.model;
+    const requests = group.slice();
+    if (e.batch == null) {
+        e.batch = tts.TtsModel.VoiceBatch.init(m) catch |err| {
+            for (requests) |*r| finishVoice(r, job.failure(err, "predictor setup failed"), .{});
+            return;
+        };
+    }
+    defer {
+        for (requests) |*r| {
+            if (r.state.* != null) break;
+        } else {
+            e.batch.?.deinit(gpa);
+            e.batch = null;
+        }
+    }
+    var lanes: [abi.max_speakers]*Lane = undefined;
+    var owners: [abi.max_speakers]*const abi.SpeechJob = undefined;
+    var n: usize = 0;
+    var joined: usize = 0;
+    for (requests) |*r| {
+        const lane: *Lane = if (r.state.*) |p| @ptrCast(@alignCast(p)) else blk: {
+            const l = gpa.create(Lane) catch {
+                r.finish(r.ctx, .refuse(.busy, "out of memory"), .{});
+                continue;
+            };
+            const v = prepare(e, r.request, &r.progress, l);
+            if (!v.isOk()) {
+                gpa.destroy(l);
+                r.finish(r.ctx, v, .{});
+                continue;
+            }
+            r.state.* = l;
+            joined += 1;
+            break :blk l;
+        };
+        const frame: u32 = @intCast(lane.frames.items.len + @as(usize, @intFromBool(lane.pending != null)));
+        if (frame % 4 == 0) {
+            const progress = job.progressOf(&r.progress);
+            if (frame % 8 == 0) progress.emit("Generating audio", frame, 0);
+            if (progress.boundary()) {
+                log.info("[tts] grouped speaker cancelled at frame {d}\n", .{frame});
+                finishVoice(r, job.client_left, .{});
+                continue;
+            }
+        }
+        lanes[n] = lane;
+        owners[n] = r;
+        n += 1;
+    }
+    if (n == 0) return;
+    if (joined > 0 and n > 1) log.info("[tts] grouped {d} speakers ({d} joined)\n", .{ n, joined });
+    _ = e.batch.?.step(m, lanes[0..n]) catch |err| {
+        for (owners[0..n]) |r| finishVoice(r, job.failure(err, "speech prediction failed"), .{});
+        return;
+    };
+    for (lanes[0..n], owners[0..n]) |l, r| {
+        if (!l.done and l.frames.items.len + 1 < max_frames) continue;
+        if (!l.done) l.accept(m) catch |err| {
+            finishVoice(r, job.failure(err, "speech read failed"), .{});
+            continue;
+        };
+        const progress = job.progressOf(&r.progress);
+        if (progress.boundary()) {
+            finishVoice(r, job.client_left, .{});
+            continue;
+        }
+        progress.emit("Decoding audio", 0, 0);
+        const out = e.synth.finishVoice(l) catch |err| {
+            finishVoice(r, job.failure(err, "speech decode failed"), .{});
+            continue;
+        };
+        defer gpa.free(out);
+        finishVoice(r, .ok, .of(out));
+    }
+}
+
+fn prepare(e: *Engine, req: *const abi.Request, progress: *const abi.Progress, lane: ?*tts.TtsModel.VoiceLane) Verdict {
     var body = job.Body.parse(gpa, req.body.slice()) orelse return bad("invalid JSON body");
     defer body.deinit();
-    if (body.flag("warm_only")) return warm(e, &body);
+    if (body.flag("warm_only")) return if (lane == null) warm(e, &body) else bad("warm-up is a separate job");
 
     const text = body.str("input") orelse body.str("text") orelse return bad("missing 'input'");
     if (text.len == 0) return bad("empty 'input'");
@@ -175,14 +283,19 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const instruct = optText(&body, "instructions") catch return bad("'instructions' must be a string");
     if (instruct != null and !cfg.takesInstruct()) return bad(no_instructions);
     if (instruct == null and cfg.kind == .voice_design) return bad(needs_instructions);
-    const out = e.synth.synthesizeWav(text, max_frames, job.progressOf(progress), .{
+    const voice: tts.Synthesizer.Request = .{
         .ref_audio = if (clip) |c| c.samples else null,
         .ref_text = if (clip) |c| c.text else null,
         .speaker = speaker,
         .instruct = instruct,
         .language = language,
         .seed = body.uint("seed") orelse 0,
-    }) catch |err| return switch (err) {
+    };
+    if (lane) |l| {
+        l.* = e.synth.startVoice(text, job.progressOf(progress), voice) catch |err| return job.failure(err, "voice setup failed");
+        return .ok;
+    }
+    const out = e.synth.synthesizeWav(text, max_frames, job.progressOf(progress), voice) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
         else => job.failure(err, "synthesis failed"),
     };
@@ -509,6 +622,19 @@ fn whyOf(pack: *MediaPack, body: []const u8) ![]const u8 {
     try testing.expect(out == .refused);
     try testing.expectEqual(0, events);
     return out.refused.why.slice();
+}
+
+test "qwen3_tts plugin: immediate EOS cannot return a header-only WAV" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var pack = try MediaPack.open(al);
+    defer pack.close();
+    // Greedy sampling on this fixture prefers EOS over every acoustic code.
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    e.synth.model.cfg.temperature = 0;
+    const bytes = try wavOf(al, &pack, "{\"input\":\"Hi.\"}");
+    try testing.expectEqual(@as(usize, 44 + 1920 * 2), bytes.len);
 }
 
 test "qwen3_tts plugin: a seed picks the draw" {

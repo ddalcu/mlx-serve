@@ -9,10 +9,12 @@ import XCTest
 final class CustomMediaModelsTests: XCTestCase {
 
     private func info(_ name: String, arch: String, caps: [String],
-                      lan: String? = nil) -> ModelInfo {
+                      lan: String? = nil, modality: String? = nil,
+                      bytesOnDisk: UInt64? = nil) -> ModelInfo {
         ModelInfo(name: name, quantBits: 4, layers: 0, hiddenSize: 0,
                   vocabSize: 0, contextLength: 0, modelMaxTokens: 0,
-                  architecture: arch, capabilities: caps, lanPeer: lan)
+                  architecture: arch, capabilities: caps, bytesOnDisk: bytesOnDisk,
+                  lanPeer: lan, modality: modality)
     }
 
     func testLocalPhononPacksAppearOnceAndRestoreTheirOwnBundle() throws {
@@ -255,5 +257,82 @@ final class CustomMediaModelsTests: XCTestCase {
         XCTAssertEqual(resolved.frameOptions, VideoModelPreset.minimaxH3.frameOptions)
         // Unknown remote id with no matching entry: unchanged old behavior.
         XCTAssertEqual(s.resolvedModel(models: []).id, VideoModelPreset.ltx23Q4.id)
+    }
+
+    func testUnknownSpeechBackendNeverReceivesReferenceAudio() throws {
+        let row = info("ext/custom", arch: "plugin_tts", caps: ["audio", "voice_cloning", "cloning"], modality: "speech")
+        let model = try XCTUnwrap(CustomMediaModels.audioPresets(from: [row]).first)
+        XCTAssertFalse(VoiceGenInputs.showsReference(model))
+        XCTAssertNil(AudioGenRequest.clonableReference(.init(model: model, text: "hi", refAudioPath: "/tmp/old.wav")))
+        XCTAssertNil(VoiceCloneMenuModel.resolvedCloneModel(configured: model, customs: [model],
+                                                           isDownloaded: { $0.id == model.id }))
+    }
+
+    func testAnyServedSpeechModalityModelJoinsTheVoiceList() {
+        let models = [
+            info("ext/pocket-tts", arch: "pocket_tts", caps: ["audio"], modality: "speech", bytesOnDisk: 1_200_000_000),
+            info("local/Supertonic-3-8bit", arch: "supertonic", caps: ["audio"], modality: "speech"),
+            info("ext/kokoro-plugin", arch: "kokoro", caps: ["audio"], modality: "speech"),
+            info("ext/music-plugin", arch: "my_music", caps: ["audio", "music"], modality: "music"),
+            info("ext/sound-plugin", arch: "my_sound", caps: ["audio", "sound"], modality: "sound"),
+            info("ext/lfm3-chat", arch: "lfm3_audio", caps: ["chat", "audio", "speech"]),
+        ]
+        let audio = CustomMediaModels.audioPresets(from: models)
+        XCTAssertEqual(audio.map(\.id),
+                       ["ext/kokoro-plugin", "ext/pocket-tts", "local/Supertonic-3-8bit"])
+
+        let kokoro = audio.first { $0.id == "ext/kokoro-plugin" }!
+        XCTAssertFalse(kokoro.supportsCloning)
+        XCTAssertEqual(kokoro.backend, .kokoro)
+
+        let supertonic = audio.first { $0.id == "local/Supertonic-3-8bit" }!
+        XCTAssertFalse(supertonic.supportsCloning)
+        XCTAssertEqual(supertonic.backend, .supertonic)
+
+        // Unknown speech backend defaults to no cloning.
+        let ext = audio.first { $0.id == "ext/pocket-tts" }!
+        XCTAssertFalse(ext.supportsCloning)
+        XCTAssertEqual(ext.backend, .customSpeech)
+        XCTAssertEqual(ext.bundle.components[0].readyMarkers, ["config.json"])
+        XCTAssertEqual(ext.approxDownloadGB, 1.2, accuracy: 0.01)
+    }
+
+    func testLanAndSavedCustomSpeechModelsResolveThroughAudioGenSettings() {
+        let models = [
+            info("ext/chatterbox@studio", arch: "chatterbox", caps: ["audio"],
+                 lan: "studio", modality: "speech"),
+        ]
+        var lanSettings = AudioGenSettings()
+        lanSettings.modelId = "lan:ext/chatterbox@studio"
+        let resolvedLan = lanSettings.resolvedModel(models: models)
+        XCTAssertEqual(resolvedLan.id, "ext/chatterbox")
+        XCTAssertFalse(resolvedLan.supportsCloning)
+        XCTAssertEqual(resolvedLan.backend, .customSpeech)
+
+        var localSettings = AudioGenSettings()
+        localSettings.modelId = "ext/local-tts"
+        let localModels = [info("ext/local-tts", arch: "my_tts", caps: ["audio"], modality: "speech")]
+        XCTAssertEqual(localSettings.resolvedModel(models: localModels).id, "ext/local-tts")
+        XCTAssertFalse(localSettings.resolvedModel(models: localModels).supportsCloning)
+        XCTAssertEqual(localSettings.resolvedModel(models: []).id, AudioModelPreset.qwen3TTS06B8bit.id)
+    }
+}
+
+extension CustomMediaModelsTests {
+    func testVoiceChoicesUseLocalSpeechModelsAndTypedSpeakers() throws {
+        var omni = info("omni", arch: "lfm3_omni", caps: [], modality: "chat")
+        omni.speaks = true
+        let rows = [omni, info("mine", arch: "qwen3_tts", caps: [], modality: "speech"),
+                    info("plain", arch: "external", caps: [], modality: "speech"),
+                    info("peer", arch: "qwen3_tts", caps: [], lan: "Mac", modality: "speech"),
+                    info("music", arch: "acestep", caps: [], modality: "music")]
+        XCTAssertEqual(VoiceCloneMenuModel.speechModels(rows).map(\.name), ["mine", "omni", "plain"])
+        let data = Data(#"{"tts_model_type":"custom_voice","talker_config":{"spk_id":{"ryan":3061,"aiden":2861}}}"#.utf8)
+        let pack = try JSONDecoder().decode(VoicePack.self, from: data)
+        XCTAssertEqual(pack.speakers, ["aiden", "ryan"])
+        XCTAssertFalse(pack.canClone)
+        let base = try JSONDecoder().decode(VoicePack.self, from: Data(#"{"tts_model_type":"base"}"#.utf8))
+        XCTAssertTrue(base.canClone)
+        XCTAssertTrue(base.speakers.isEmpty)
     }
 }

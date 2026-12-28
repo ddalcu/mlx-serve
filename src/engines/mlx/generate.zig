@@ -23,6 +23,7 @@ pub const TokenLogprob = @import("sampling/logprobs.zig").TokenLogprob;
 pub const LogprobResult = @import("sampling/logprobs.zig").LogprobResult;
 pub const ThinkBound = @import("../../sdk/request/forced.zig").ThinkBound;
 pub const ToolForce = @import("../../sdk/request/forced.zig").ToolForce;
+pub const NameWindow = @import("../../sdk/request/name_window.zig").NameWindow;
 pub const SamplingParams = @import("sampling/params.zig").SamplingParams;
 pub const buildSuppressMask = @import("sampling/params.zig").buildSuppressMask;
 pub const fillSuppressMask = @import("sampling/params.zig").fillSuppressMask;

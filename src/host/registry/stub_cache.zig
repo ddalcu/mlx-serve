@@ -96,7 +96,7 @@ pub fn peek(io: std.Io, abs_path: []const u8) StubMeta {
 /// (`poolingFromDirName`) will, for the metadata-less mlx-community conversions.
 pub fn servesEmbeddings(sm: StubMeta, abs_path: []const u8, arch_hint: []const u8) bool {
     return std.mem.eql(u8, arch_hint, "bert") or (sm.found and sm.has_embedding) or
-        model_mod.poolingFromDirName(std.fs.path.basename(abs_path), arch_hint) != null;
+        model_mod.poolingFromDirName(abs_path, arch_hint) != null;
 }
 
 /// Answers that went to the files (a test reads it to prove a render read none).

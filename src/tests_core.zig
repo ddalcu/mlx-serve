@@ -31,6 +31,7 @@ test {
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");
+    _ = @import("host/plugin_ane_motion_test.zig");
     _ = @import("sdk/util/os_mutex.zig");
     _ = @import("sdk/util/crt.zig");
     _ = @import("sdk/util/large_page_allocator.zig");
@@ -93,6 +94,7 @@ test {
     _ = @import("engines/mlx/vision_encoder.zig");
     _ = @import("sdk/vision/qwen_vision.zig");
     _ = @import("host/api/audio/transcription.zig");
+    _ = @import("host/api/audio/motion.zig");
     _ = @import("host/api/speech.zig");
     _ = @import("sdk/vision/mrope.zig");
     _ = @import("engines/ane/engine.zig");

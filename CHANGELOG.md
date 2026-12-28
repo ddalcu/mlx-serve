@@ -2,35 +2,177 @@
 
 ## Unreleased
 
+- **Phonon speech runs on the CPU, beside the GPU's work**: a chat with 12 listeners loses about 3% of its speed instead of 14%, and 12 voices at once are spoken twice as fast (M5 Ultra).
+
+- **`pull` no longer resumes a partial file left by the app's multi-connection download**, which could produce a corrupt model.
+
+- **LAN sharing: a saved peer API key is sent only to a peer that proves it already holds it**; keyed sharing needs both Macs on this version. Network clients of a server with no key can no longer use your saved peer keys.
+- **LAN sharing: image edits and transcriptions sent to `model@peer` work.**
+- **Cluster: another machine on the network can no longer take a worker's place while the group forms**, and a failed join no longer hangs the server on the next load (restart it to join again).
+- **Linux/CUDA: discrete GPUs no longer lose VRAM from the context limit to a host-RAM reserve.**
+- **Model downloads**: `/api/pull` stops when the client disconnects, an interrupted download no longer counts as installed, and a second download of the same model is refused instead of corrupting it.
+
+- **Read-only tasks and the Quick Launcher no longer click or run scripts in the built-in browser without asking**, and the browser refuses `javascript:` links.
+- **The Telegram bot now locks only to the chat that sends the pairing code** shown in Settings → Messaging. Bots that already have an owner are unaffected.
+- **The agent's file tools no longer follow symbolic links out of the working folder.**
+- **Edited replies, chosen reply versions, toolbar toggles and folder picks are saved right away.**
+- **Stop now ends the running shell command**, on the Mac and in the sandbox.
+- **A stuck web page no longer hangs the agent**: browser timeouts and Stop work.
+- **Replies and tool arguments with Unicode line separators are no longer partly lost.**
+- **Cancelling while the server is starting no longer spins the app.**
+
+- **Closing the client now stops more media jobs during decoding** (Stable Audio 3, long Kokoro inputs, TRELLIS.2 and Pixal3D meshes, LTX video), instead of running them to the end.
+
+- **Tool schemas with very small or very large number bounds reach the model intact** on `/v1/responses` and `/v1/messages` (they were turned into 0).
+
+- **Qwen3 on the Neural Engine (`--ane`) answers correctly again**: it produced repeated or blank text at every context size.
+
+- **With the prompt cache off, Neural Engine models no longer compute a reply's first word from the wrong prompt position.**
+
+- **The server now answers this Mac only**: to reach it from another device or a container again, set Settings → Server → Host to `0.0.0.0` (command line: `--host 0.0.0.0`); existing app installs are switched over once, and LAN Sharing keeps working.
+
+- **Muse-Glimmer 30B and its DFlash2 assistant run on the Neural Engine with `--ane`** (text only: no images or grammar there).
+
+- **STQ packs run on Sushi 2.0.0-preview2** (Qwen4 and DeepSeek-V4.1). Hy4-Flash STQ packs no longer load: that build of Sushi's engine leaves Hy4 out.
+
+- **Gemma 4's assistant drafter works again in long conversations** (past about 1,000 tokens it had been switching itself off), and drafting rounds no longer copy the KV cache.
+
+- **A client that stops reading a media result no longer freezes chat and media for everyone else.**
+
+- **A server with no `model-settings.json` no longer logs it as unreadable.**
+
+- **LTX video refuses a request it cannot fit, by name**, instead of crashing the server (also for H3 sizes past the response cap).
+
+- **A guided LTX video loads its text encoder once instead of twice.**
+- **⌘R, pasting a folder and Return on a failed terminal act on the chat or terminal you are looking at**, not one shown earlier.
+
+- **Requests under a cache group, runtime adapter, `+glp` or ablation variant now reuse their own prefix cache** instead of prefilling every turn from scratch.
+
+- **A second server sharing an SSD prefix-cache directory now runs without the disk tier** instead of overwriting the first one's entries.
+
+- **A video is limited to 768 frames and a request's decoded images and frames to a quarter of the Mac's memory**, and Qwen video decoding uses far less memory.
+
+- **An image more than 200 times longer than it is wide is refused by name** on Qwen-family vision, LFM3 and Ming-Image edits, and very thin images no longer overshoot the LFM2-VL and Nemotron size caps.
+
+- **Reference images and video frames past a media model's limits are no longer decoded before the request is refused.**
+
+- **Audio at unusual sample rates no longer makes the server ask for gigabytes of memory to resample it.**
+
+- **A model served by an engine plugin or Sushi that does not fit in memory now unloads idle models and retries** instead of being left failed.
+
+- **MiniMax-H3 split across Macs no longer hangs on the first video after the model is unloaded and loaded again.**
+
+- **A DeepSeek-V4.1 `--dist tensor` step that fails on the server's Mac no longer hangs the next request**; the group is refused until restarted.
+
+- **A reply that mentions `<tool_call>` is no longer cut off there** when the request declares tools.
+
+- **The next turn of a long chat starts sooner**: only the text behind the last known special token is tokenized again, not the whole chat.
+
+- **Unattended agent runs stay in their folder**: scheduled tasks below YOLO, Quick Launcher and Telegram turns could change directory out of it and read or write anywhere.
+
+- **The agent's browser no longer opens local files outside the working folder** in unattended runs, or whenever the Agent Sandbox is on.
+
+- **Tool approvals stay with the chat that asked**: requests queue, "Allow all tools" applies to that chat only, and the question appears even after you leave it.
+
+- **A large request waiting for memory is no longer passed over forever by newer small ones.**
+
+- **Disconnecting a streaming request mid-reply keeps its prompt and answer cached** for the next turn.
+
+- **Non-streaming requests stop generating at their stop string** instead of running on to the limit.
+
+- **Cancelling a media bundle download keeps models you already had**: cancelling an LTX download deleted an installed Gemma 3 12B.
+
+- **Quitting or a crash in the middle of a reply or agent run no longer loses your prompt and what the run had done.**
+
+- **The app uses far less memory with a long chat history full of pictures and videos.**
+
+- **Long replies stream more smoothly, and text you select stays selected while the reply is still coming.**
+
+- **LAN sharing without an API key no longer lets another machine run an unshared model** by naming it in a `?model=` query.
+
+- **`pull` and `/api/pull` accept only `org/repo` names**, so a crafted name can no longer reach outside the models folder.
+
+- **A JSON tool call quoted inside a sentence stays text**: an answer that showed an example such as `you would send {"name": "read_file", ...}` ran the tool.
+
+- **JSON schemas with more than 64 enum values or object properties work in full**: entries past the 64th could not be generated, and required ones were not enforced.
+
+- **Streamed emoji and rare characters arrive intact on SentencePiece models** that spell them as byte tokens, instead of as replacement characters.
+
+- **A Qwen4 or Qwen3.8-Flash-Next pack whose router scores more experts than the pack holds is refused at load**, with the tensor's name, instead of loading and answering with garbage.
+
+- **Old prompts of every loaded model make room before anything else has to**: when a second model, an image or video job or a long prompt goes short of memory, the prompts used longest ago leave the prefix caches first, only as many as needed. Before, an idle model was unloaded, or the request refused, while another model's cache held the memory.
+
+- **A tool call names only a declared tool on Qwen 3.5+, Qwen4 and other `<tool_call>\n<function=` models**: once the model opens a call, its name is held to the request's tools until the name closes, with speculative decoding still on everywhere else (#1708).
+
+- **The app offers the symmetric 8-bit KV cache**, in Settings ▸ KV cache quantization and in a model's own settings (`--kv-quant sym8gs16`): it stays closer to the uncompressed cache than 8-bit does, for about 6% more cache memory (#2082).
+
+- **Hands-free voice chat waits as long as you ask before sending your turn**: Settings ▸ Voice & Transcribe ▸ Voice chat silence, 0.5 to 5 s (default 1.1) (#2086).
+
+- **Qwen3-Embedding and bge packs loaded from the Hugging Face cache are recognised as embedding models**: from a `snapshots/<commit>` folder they were listed as chat models and embedded with mean pooling instead of their own (#2090).
+
+- **A long chat keeps its cache when you attach an image or video on Qwen vision and MiniCPM-V models**: the server could re-read almost the whole conversation when an earlier answer was spelled in unusual tokens (#2065).
+
+- **Inkling 2's own drafter and those of outside plugins keep drafting where the server used to fall back to one token a step**: after a refused draft it judged the next one by refusals alone.
+
+- **Edits are written faster when the reply repeats a file with small changes**: a draft copied from the prompt goes on past a single changed token, and later copies carry the new one (Qwen3.6-27B with MTP: 28% more tok/s over five file edits on an M5 Ultra).
+
+- **Nemotron Labs Dory 2.0 4B** runs on Apple Silicon with one to four passes through its recurrent layers. Set `n_recurrent_loops` in Model Settings → Config overrides and reload to change the checkpoint’s default.
+
 - **Control-token spellings in chat content stay text in two more cases**: a sanitize marker (U+F0000/U+F0001) inside a spelling no longer unmarks it, and DeepSeek's fullwidth-bar tags count as control tokens on every model even when not flagged special (DeepSeek-V4.1's task and reminder tokens, the FIM tags of DeepSeek V3/R1).
 
 - **Qwen3-TTS Base clones a clip's delivery, not just its voice**: send `ref_text`, the transcript of `ref_audio`, and speech continues the recording; `warm_only` readies up to 8 clips to switch between.
 
+- **A full prefix cache drops the conversation unused the longest**: a new chat that shared only the chat template's first tokens with an old entry made that entry the newest, so a more recent conversation was dropped instead.
+
 - **Requests that arrive together with the same prompt read it once** for models that own their cache (DeepSeek-V4.1, outside plugins): the prompt is saved when it has been read, not when its answer ends.
+
+- **Outside plugins draft on several Macs** (`--dist tensor`): a plugin that brings its own drafter runs it on every Mac, for one request or several at once, instead of decoding one token a step. A Mac with another version of the plugin is refused at the load.
+
+- **A next turn reuses more of its chat with `--dist tensor`** on outside plugins whose model has sliding-window layers: a saved prompt can be cut a little before its end instead of being read again.
 
 - **A multi-Mac server whose model failed to load now exits on SIGTERM** instead of hanging until killed.
 
 - **`--ctx-size` above 262144 now applies to a DeepSeek-V4.1 pack running with `stream_experts`**, and a streamed model advertises the context it actually serves instead of the one it was asked for (#2037).
 
+- **Loading a model while a request to another one ends is safe again**: the other model could be unloaded to make room before its ended request was cleaned up, and the cleanup then read freed memory.
+
 - **A full prefix cache keeps answers again** for models that own their cache (DeepSeek-V4.1, outside plugins): a finished answer and a prompt now make room by age.
+
+- **Ablation profiles can hold a row per layer**: a version 2 profile gives each layer its own write and read direction, and `sites` picks which writes to ablate (DeepSeek-V4.1, on one Mac and a tensor split).
 
 - **A model can run an ablation from its settings**: `model-settings.json` takes `"ablation": {"profile", "strength", "prefix_cache"}` for requests that name none, and a strength now goes up to 30.
 
+- **The prompt cache can be sized per model, while the server runs**: `"prefix_cache_mem": "24GB"` in `model-settings.json` outranks `--prefix-cache-mem`, and a loaded model follows an edit within seconds (the first one on an idle server: with the next request).
+
 - **NemoChonk reads long prompts faster**: on Metal, sparse attention picks its positions with a radix select instead of sorting them all (about 6% more prompt tok/s at 53k tokens on an M4 Max).
 
+- **Song, image and 3D models run on a build without a GPU** (`MLX_BACKEND=cpu`): Qwen-Image, MOSS-Image, Ming-Image, TRELLIS.2 and Pixal3D jobs were refused as too large, and ACE-Step, Music3 and YuE2 did not load.
+
+- **NemoChonk long prefills use less memory**: DSA indexer tiles now release their score graphs in bounded groups instead of retaining every tile until the block eval.
+
 - **`X-Ablation` works on DeepSeek-V4.1 under `--dist tensor`**: every Mac runs the request's ablation.
+
+- **A conversation whose next message is already waiting keeps its saved prompt** (text requests): when the prompt cache is full it evicts entries that none of the next 8 waiting requests goes on from first, so that message does not read its whole prompt again.
 
 - **NemoChonk takes images on `--dist tensor`**, with or without batched decode, and a plugin that cannot is refused by name instead of giving its ranks different rows.
 
 - **A request under a cache variant starts cold on a model that keeps its own conversation state** (DeepSeek-V4.1 streamed or split): `+glp`, adapter and `X-Cache-Group` requests no longer resume another request's rows.
 
+- **A Mac in a `--dist tensor` group refuses an outside plugin's model that does not fit its memory** before the load, when the plugin states what each Mac holds.
+
 - **DeepSeek-V4.1 prompts match DeepSeek's encoder for multi-part messages**: text parts are joined by a blank line, and chat completions gives each system message its own turn instead of merging them (#2020).
+
+- **Several chats that stopped drafting because more ran at once than draft together draft again once the others are done** (Inkling 2 with a drafter, outside plugins with a drafter of their own) instead of decoding without drafts until only one is left.
 
 - **A downloaded Qwen4 tiktoken pack shows as downloaded** in Recommended and Discover instead of keeping its Download button (#2018).
 
+- **NemoChonk on several Macs (`--dist tensor`) now copies repeated text from the prompt** (`--pld`), as it does on one Mac, so a reply that returns an edited file needs fewer steps.
+
+- **NemoChonk on several Macs (`--dist tensor`) now drafts with its MTP head** (`--mtp`), as it does on one Mac, while one request is running.
+
 - **`--lora` and `--glp` are refused where nothing would apply them** (llama.cpp GGUFs and the other engines beside MLX) instead of being silently ignored; a pack on the Neural Engine falls back to the GPU (#2013).
 
-- **Live facial, head and body motion from speech**: `stella_gnm_motion` packs (15 or 30 fps, body channels where the pack has them) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
+- **Live facial, head and body motion from speech**: `stella_gnm_motion` packs (15 or 30 fps, body channels where the pack has them) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion. A pack may hear with Qwen3-ASR's audio encoder instead of WavLM; at 30 fps its live chunks run on the Neural Engine, beside chat on the GPU. `temperature` sets how lively the face is.
 
 - **A chat request to an embedding model is refused** with a pointer to `/v1/embeddings`, instead of answering with repeated noise, and such a model is no longer picked as the default.
 

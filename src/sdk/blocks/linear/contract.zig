@@ -474,6 +474,10 @@ pub fn register(set: *kc.Set) !void {
     const a = set.a;
     const gu = @import("gemm_bf16_cuda.zig");
     try kc.limits.checkCudaAll(a, .{ .name = gu.kernel.name, .threads = gu.threads, .dynamic = gu.kernel.shared_bytes, .opt_in = true, .min_sm = 120 }, 0);
+    const fp8 = @import("gemm_mxfp8_cuda.zig");
+    inline for (.{ fp8.add_kernel, fp8.swiglu_kernel, fp8.heads_kernel, fp8.quantize_kernel }) |k|
+        try kc.limits.checkCudaAll(a, .{ .name = k.name, .threads = 256, .dynamic = k.shared_bytes, .opt_in = k.shared_bytes > 0, .min_sm = 120 }, 0);
+    try kc.limits.checkCudaAll(a, .{ .name = fp8.ada_norm_kernel.name, .threads = 128, .min_sm = 120 }, 4 * @sizeOf(f32));
     const head = @import("bf16_head_cuda.zig");
     inline for (.{ mlx.mlx_dtype.bfloat16, mlx.mlx_dtype.float32 }) |dtype| {
         try kc.limits.checkCudaAll(a, .{ .name = head.kernel(dtype).name, .threads = head.threads }, 0);

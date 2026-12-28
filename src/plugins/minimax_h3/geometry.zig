@@ -293,6 +293,8 @@ pub const DecCfg = struct {
     rope_axes: u32 = 3,
     num_register_tokens: u32 = 4,
     eps: f32 = 1e-5,
+    /// The blocks multiply and attend in bf16, whatever the stream's dtype.
+    bf16_blocks: bool = false,
 
     /// MiniMax-H3-Image's 2D ViT decoder (`AutoencoderKLMiniMaxH3Image`).
     pub const image: DecCfg = .{ .layers = 24, .heads = 16, .head_dim = 64, .patch_size_t = 1, .rope_dim_ratio = 0.5, .rope_axes = 2 };

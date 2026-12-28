@@ -1454,17 +1454,16 @@ struct VideoModelPreset: Identifiable, Hashable {
 
 // MARK: - Audio presets (TTS / voice cloning)
 
-/// A neural text-to-speech model served by mlx-serve's NATIVE Qwen3-TTS engine
-/// (`src/plugins/qwen3_tts/tts.zig`). Only the `qwen3_tts` architecture is supported — the engine
-/// dispatches on `config.json`'s `model_type`, so non-Qwen3-TTS checkpoints
-/// (e.g. the old gpt2-based MOSS-TTS) can't load and aren't offered here.
+/// A neural text-to-speech model served by mlx-serve's `/v1/audio/speech`
+/// endpoint (built-in Qwen3-TTS / Ming-3.0-tts / Kokoro backends, or any
+/// external plugin advertising the `speech` modality).
 ///
 /// We deliberately don't surface the macOS system voices here — those live in
 /// Voice mode. This panel is neural-only.
 struct AudioModelPreset: Identifiable, Hashable {
     var id: String
     var name: String
-    /// Open `mlx-community` Qwen3-TTS repo (downloaded via DownloadManager).
+    /// Model repository or local registry id.
     var repo: String
     /// Rough on-disk weight size, GB (first-run download). Shown in the picker.
     let approxDownloadGB: Double
@@ -1476,12 +1475,38 @@ struct AudioModelPreset: Identifiable, Hashable {
     /// Plain-English explanation shown under the model in the Media pane.
     let description: String
     /// A discovered pack keeps its backend when its ID and repo change.
-    enum Backend { case qwen3, ming, kokoro, phonon }
+    enum Backend { case qwen3, ming, kokoro, phonon, supertonic, customSpeech }
     var backend: Backend = .qwen3
     var supportsCloning: Bool { backend == .qwen3 || backend == .ming }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
+
+    /// Family template for locally converted Supertonic 3 packs (fixed voices,
+    /// no cloning — `ref_audio` is a named 400 server-side).
+    static let supertonic = AudioModelPreset(
+        id: "supertonic/supertonic-3",
+        name: "Supertonic 3",
+        repo: "local/Supertonic-3-8bit",
+        approxDownloadGB: 0.4,
+        approxRAMGB: 1,
+        recommendedRefSeconds: 0,
+        description: "Fast multilingual speech with built-in preset voices.",
+        backend: .supertonic
+    )
+
+    static func customSpeech(id: String, approxDownloadGB: Double = 2.0, approxRAMGB: Int = 4) -> AudioModelPreset {
+        AudioModelPreset(
+            id: id,
+            name: id,
+            repo: id,
+            approxDownloadGB: approxDownloadGB,
+            approxRAMGB: approxRAMGB,
+            recommendedRefSeconds: 0,
+            description: "Speech synthesis model.",
+            backend: .customSpeech
+        )
+    }
 
     /// Qwen3-TTS 0.6B (Base) 8-bit — the lightest supported model. Default.
     /// Affine 8-bit talker + code predictor; the codec decoder and speaker

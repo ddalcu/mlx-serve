@@ -26,6 +26,7 @@ const plugin_driver = @import("plugin/driver.zig");
 const slotSpecMode = @import("spec/wiring.zig").slotSpecMode;
 const prefillAdmitted = @import("step.zig").prefillAdmitted;
 const AdmitOutcome = @import("step.zig").AdmitOutcome;
+const admissiblePending = @import("step.zig").admissiblePending;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const scheduler_mod = @import("server_root").mlx_scheduler;
 
@@ -101,12 +102,16 @@ pub fn specYieldTick(active: []const *Slot) void {
         const yields = yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark);
         if (gen.spec_disabled_runtime) {
             // A `.company` yield answered an overlap, not the request: once the slot stops
-            // yielding (solo, or below the crowd) a company-disabled DFlash slot re-arms on
-            // a fresh assistant window — plain rounds never extended `dflash_ctx`, so its
-            // pre-yield rows were stale by the overlap's length. Other disable reasons
-            // (acceptance, think/tool bounds, adaptive) stay sticky.
-            if (gen.spec_disable_reason == .company and mode == .dflash and !(yields and company.others > 0)) {
-                gen.rearmDflashAfterCompany(s.allocator) catch {};
+            // yielding (solo, below the crowd, or few enough for a group round) it re-arms, a
+            // company-disabled DFlash slot on a fresh assistant window — plain rounds never
+            // extended `dflash_ctx`, so its pre-yield rows were stale by the overlap's length.
+            // Other disable reasons (acceptance, think/tool bounds, adaptive) stay sticky.
+            if (gen.spec_disable_reason == .company and !(yields and company.others > 0)) {
+                switch (mode) {
+                    .dflash => gen.rearmDflashAfterCompany(s.allocator) catch {},
+                    .dspark => gen.rearmDsparkAfterCompany(),
+                    else => {},
+                }
                 if (!gen.spec_disabled_runtime) s.company_ticks = 0;
             }
             continue;
@@ -314,8 +319,8 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot, priority_room_ns: u64, c
         .priority_room_ns = priority_room_ns,
         .chunk_ns = chunk_ns,
     };
-    const n = @min(sch.pending.items.len, 32);
-    for (sch.pending.items[0..n], 0..) |s, i| {
+    const waiting = admissiblePending(sch);
+    for (waiting[0..@min(waiting.len, 32)], 0..) |s, i| {
         if (s.cancelled.load(.acquire)) continue;
         const c: BoundaryCand = .{
             .exclusive = slotSingleFlight(sch.no_batched_decode, s),
@@ -374,7 +379,7 @@ fn admitSmallAtBoundary(ic: *InterleaveCtx, share: f32, budget: *BoundaryBudget,
 /// that skips the cache, or carries media (media rows are never matched by token), counts whole.
 pub fn slotUncachedTail(slot: *Slot) usize {
     const total = slot.full_prompt.len;
-    if (slot.skip_prefix_cache or slot.cache_variant != 0 or slot.media.len > 0) return total;
+    if (slot.skip_prefix_cache or slot.media.len > 0) return total;
     const hc = if (slot.prefix_cache) |p| p else return total;
     return total - @min(total, hc.peekMatchedTokens(slot.full_prompt, slot.has_tools, slot.cache.config, slot.ssm_entries != null));
 }
@@ -500,7 +505,6 @@ fn writeThroughEnabled() bool {
 /// worth at least one chunk.
 pub fn writeThroughArmed(slot: *Slot, new_span: usize) bool {
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.prefix_cache) |p| p else return false;
-    if (slot.cache_variant != 0) return false;
     if (hc.disk) |*d| if (d.module_context != null) return false;
     if (!writeThroughEnabled()) {
         if (hc.ssd_first and !write_through_off_logged.swap(true, .monotonic)) {
@@ -801,6 +805,7 @@ const BoundaryFixture = struct {
         f.sch.boundary_depth = 0;
         f.sch.boundary_outer = null;
         f.sch.boundary_slot = null;
+        f.sch.gen_reserve_bytes = 0;
         f.sch.max_concurrent = 8;
         f.sch.no_batched_decode = false;
         f.sch.valkey_tier = null;
@@ -841,6 +846,7 @@ const BoundaryFixture = struct {
         s.error_code = null;
         s.cancelled = .init(false);
         s.in_pass = .init(0);
+        s.held_sw = null;
         return s;
     }
 
@@ -1003,6 +1009,24 @@ test "boundary admission: a small request arriving while a priority request pref
     f.boundary(&ic);
     try testing.expectEqual(@as(?usize, 1), FakePrefill.admittedAt(small));
     try testing.expectEqual(@as(?usize, BOUNDARY_MAX_TAIL), FakePrefill.max_tail[1]);
+}
+
+test "boundary admission: nothing newer starts past a slot held beyond the bound, unless a media job holds the memory" {
+    for ([_]u64{ 0, 1 }) |gen_reserve| {
+        var f: BoundaryFixture = undefined;
+        f.init();
+        defer f.deinit();
+        f.sch.gen_reserve_bytes = gen_reserve;
+        var ic = f.outer();
+        const held = f.slot(BOUNDARY_MAX_TAIL + 1, false);
+        held.held_sw = io_util.Stopwatch.init(testing.io);
+        held.held_sw.?.started_at.nanoseconds -= 60 * std.time.ns_per_s;
+        const newer = f.slot(64, false);
+        try f.pend(held);
+        try f.pend(newer);
+        f.boundary(&ic);
+        try testing.expectEqual(@as(?usize, if (gen_reserve == 0) null else 0), FakePrefill.admittedAt(newer));
+    }
 }
 
 test "BoundaryBudget: stops at the count or the time cap, whichever comes first" {

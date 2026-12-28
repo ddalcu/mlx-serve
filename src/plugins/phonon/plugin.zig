@@ -18,8 +18,8 @@ pub const table = abi.MediaTable{
     .load = load,
     .unload = unload,
     .step = step,
-    .pcm_tick = pcmTick,
     .encode = encode,
+    .beside = beside,
 };
 const a = std.heap.c_allocator;
 const Verdict = abi.Verdict;
@@ -30,11 +30,12 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         out.* = .refuse(.failed, "phonon: out of memory");
         return null;
     };
-    e.* = .{ .model = Model.init(ctx.model_dir.slice(), .{ .ctx = ctx.stream.ctx }) catch |err| {
+    e.bytes = &.{};
+    e.model.init(ctx.model_dir.slice()) catch |err| {
         a.destroy(e);
-        out.* = job.failure(err, "phonon: model load failed");
+        out.* = job.failureBeside(err, "phonon: model load failed");
         return null;
-    } };
+    };
     return e;
 }
 fn unload(ptr: *anyopaque) callconv(.c) void {
@@ -61,29 +62,42 @@ const Output = struct {
 };
 fn step(ptr: *anyopaque, r: *const abi.Request, p: *const abi.Progress) callconv(.c) Verdict {
     const e: *Engine = @ptrCast(@alignCast(ptr));
+    a.free(e.bytes);
+    e.bytes = &.{};
+    return speak(&e.model, r, p, &e.bytes);
+}
+fn beside(ptr: *anyopaque, r: *const abi.Request, p: *const abi.Progress, ctx: *anyopaque, finish: *const fn (*anyopaque, Verdict, abi.Str) callconv(.c) void) callconv(.c) bool {
+    const e: *const Engine = @ptrCast(@alignCast(ptr));
+    var bytes: []u8 = &.{};
+    defer a.free(bytes);
+    const v = speak(&e.model, r, p, &bytes);
+    finish(ctx, v, .of(bytes));
+    return true;
+}
+
+/// One utterance; `out` stays empty when its samples went out as raw PCM.
+fn speak(m: *const Model, r: *const abi.Request, p: *const abi.Progress, out: *[]u8) Verdict {
     var raw = false;
     var stream: Model.Stream = undefined;
-    const v = begin(e, r, &stream, &raw);
+    const v = begin(m, r, &stream, &raw);
     if (!v.isOk()) return v;
     defer stream.deinit();
     var output = Output{ .p = p, .raw = raw and p.size >= @sizeOf(abi.Progress) and p.pcm != null };
     defer output.samples.deinit(a);
-    a.free(e.bytes);
-    e.bytes = &.{};
     p.report(p.ctx, .{}, 0, 0);
-    while (stream.tick(&e.model, &output) catch |err| return failure(err)) {}
-    if (!output.raw) e.bytes = wav.encodePcm16Mono(a, output.samples.items, 24000) catch |err| return job.failure(err, "WAV encoding failed");
+    while (stream.tick(m, &output) catch |err| return failure(err)) {}
+    if (!output.raw) out.* = wav.encodePcm16Mono(a, output.samples.items, 24000) catch |err| return job.failureBeside(err, "WAV encoding failed");
     return .ok;
 }
 
-fn begin(e: *Engine, r: *const abi.Request, stream: *Model.Stream, raw: ?*bool) Verdict {
+fn begin(m: *const Model, r: *const abi.Request, stream: *Model.Stream, raw: *bool) Verdict {
     var b = job.Body.parse(a, r.body.slice()) orelse return .refuse(.unsupported, "invalid JSON");
     defer b.deinit();
     const text = b.str("input") orelse b.str("text") orelse return .refuse(.unsupported, "missing 'input'");
     if ((std.unicode.utf8CountCodepoints(text) catch 4097) > 4096) return .refuse(.unsupported, "invalid input or text longer than 4096 characters");
     if (b.get("ref_audio") != null or b.flag("warm_only")) return .refuse(.unsupported, "Phonon takes precomputed voice embeddings, not reference audio");
     if (b.str("language")) |lang| {
-        for (e.model.cfg.languages) |supported| {
+        for (m.cfg.languages) |supported| {
             if (std.ascii.eqlIgnoreCase(lang, supported)) break;
         } else return .refuse(.unsupported, "language not supported by this Phonon checkpoint");
     }
@@ -93,8 +107,8 @@ fn begin(e: *Engine, r: *const abi.Request, stream: *Model.Stream, raw: ?*bool) 
     if (!(temp >= 0 and temp <= 2)) return .refuse(.unsupported, "invalid temperature");
     const fmt = b.str("response_format") orelse "wav";
     if (!std.mem.eql(u8, fmt, "wav") and !std.mem.eql(u8, fmt, "pcm")) return .refuse(.unsupported, "Phonon supports wav and pcm");
-    if (raw) |out| out.* = b.flag("stream") and std.mem.eql(u8, fmt, "pcm");
-    stream.init(&e.model, text, b.str("voice") orelse "default", temp, b.uint("seed") orelse 4242424242424242) catch |err| return failure(err);
+    raw.* = b.flag("stream") and std.mem.eql(u8, fmt, "pcm");
+    stream.init(m, text, b.str("voice") orelse "default", temp, b.uint("seed") orelse 4242424242424242) catch |err| return failure(err);
     return .ok;
 }
 
@@ -103,29 +117,8 @@ fn failure(err: anyerror) Verdict {
         error.Cancelled => job.client_left,
         error.EmptyText => .refuse(.unsupported, "empty input"),
         error.InvalidVoice => .refuse(.unsupported, "unknown Phonon voice"),
-        else => job.failure(err, "phonon: synthesis failed"),
+        else => job.failureBeside(err, "phonon: synthesis failed"),
     };
-}
-
-fn pcmTick(ptr: *anyopaque, r: *const abi.Request, p: *const abi.Progress, slot: *?*anyopaque) callconv(.c) Verdict {
-    const e: *Engine = @ptrCast(@alignCast(ptr));
-    const stream: *Model.Stream = if (slot.*) |s| @ptrCast(@alignCast(s)) else blk: {
-        const s = a.create(Model.Stream) catch return failure(error.OutOfMemory);
-        const v = begin(e, r, s, null);
-        if (!v.isOk()) {
-            a.destroy(s);
-            return v;
-        }
-        break :blk s;
-    };
-    slot.* = null;
-    defer if (slot.* == null) {
-        stream.deinit();
-        a.destroy(stream);
-    };
-    var output = Output{ .p = p, .raw = true };
-    if (stream.tick(&e.model, &output) catch |err| return failure(err)) slot.* = stream;
-    return .ok;
 }
 
 fn encode(ptr: *anyopaque, out: *abi.Str) callconv(.c) Verdict {
@@ -199,50 +192,89 @@ test "phonon: the tiny decoder produces four frames through EOS and resets" {
     try std.testing.expect((try pack.run("{\"input\":\"hi\",\"instructions\":\"whisper\"}")) == .refused);
 }
 
-test "phonon: interleaved PCM streams match serial voices, cancellation only releases its stream" {
+test "phonon: speakers on their own threads match serial speech, and one who leaves stops alone" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     var pack = try MediaPack.open(alloc);
     defer pack.close();
-    const Capture = struct {
-        state: ?*anyopaque = null,
-        frames: usize = 0,
+    const Speaker = struct {
+        engine: *anyopaque,
+        body: []const u8,
+        leaves: bool = false,
         bytes: [3840 * 4]u8 = undefined,
-        cancel: bool = false,
+        len: usize = 0,
+        finished: usize = 0,
+        verdict: Verdict = .{},
         fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
         fn boundary(ctx: ?*anyopaque) callconv(.c) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            return self.cancel;
+            return self.leaves and self.len > 0;
         }
         fn emit(ctx: ?*anyopaque, data: abi.Str) callconv(.c) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            if (self.frames >= 4 or data.len != 3840) return false;
-            @memcpy(self.bytes[self.frames * 3840 ..][0..3840], data.slice());
-            self.frames += 1;
+            if (self.len + data.len > self.bytes.len) return false;
+            @memcpy(self.bytes[self.len..][0..data.len], data.slice());
+            self.len += data.len;
             return true;
         }
-        fn tick(self: *@This(), ptr: *anyopaque, body: []const u8) bool {
-            return table.pcm_tick.?(ptr, &.{ .body = .of(body) }, &.{ .ctx = self, .boundary = boundary, .report = report, .pcm = emit }, &self.state).isOk();
+        fn finish(ctx: *anyopaque, v: Verdict, wave: abi.Str) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.finished += 1;
+            self.verdict = v;
+            if (wave.len != 0) self.len = 0;
+        }
+        fn run(self: *@This()) void {
+            _ = table.beside.?(self.engine, &.{ .body = .of(self.body) }, &.{ .ctx = self, .boundary = boundary, .report = report, .pcm = emit }, self, finish);
         }
     };
-    const bodies = [_][]const u8{ "{\"input\":\"hello\",\"voice\":\"amy\"}", "{\"input\":\"hello\",\"voice\":\"ben\",\"seed\":3}" };
+    const bodies = [_][]const u8{
+        "{\"input\":\"hello\",\"voice\":\"amy\",\"stream\":true,\"response_format\":\"pcm\"}",
+        "{\"input\":\"hello\",\"voice\":\"ben\",\"seed\":3,\"stream\":true,\"response_format\":\"pcm\"}",
+    };
     var expected: [2][]const u8 = undefined;
-    for (bodies, &expected) |body, *bytes| bytes.* = try alloc.dupe(u8, (try pack.run(body)).ok[44..]);
-    var streams = [_]Capture{ .{}, .{} };
-    var dropped: Capture = .{};
-    try std.testing.expect(dropped.tick(pack.engine, bodies[0]));
-    dropped.cancel = true;
-    for (1..5) |n| {
-        for (&streams, bodies) |*s, body| {
-            try std.testing.expect(s.tick(pack.engine, body));
-            try std.testing.expectEqual(n, s.frames);
-            try std.testing.expectEqual(n < 4, s.state != null);
-        }
-        if (n == 1) {
-            try std.testing.expect(!dropped.tick(pack.engine, bodies[0]));
-            try std.testing.expect(dropped.state == null);
-        }
+    for (bodies, &expected) |body, *bytes| bytes.* = try alloc.dupe(u8, (try pack.run(try std.mem.replaceOwned(u8, alloc, body, ",\"stream\":true,\"response_format\":\"pcm\"", ""))).ok[44..]);
+    var speakers: [8]Speaker = undefined;
+    var threads: [8]std.Thread = undefined;
+    for (&speakers, 0..) |*s, i| s.* = .{ .engine = pack.engine, .body = bodies[i % 2], .leaves = i == 5 };
+    for (&threads, &speakers) |*t, *s| t.* = try std.Thread.spawn(.{}, Speaker.run, .{s});
+    for (threads) |t| t.join();
+    for (&speakers, 0..) |*s, i| {
+        try std.testing.expectEqual(1, s.finished);
+        try std.testing.expectEqual(i != 5, s.verdict.isOk());
+        try std.testing.expectEqualSlices(u8, expected[i % 2][0..if (i == 5) 3840 else 3840 * 4], s.bytes[0..s.len]);
     }
-    for (&streams, expected) |*s, bytes| try std.testing.expectEqualSlices(u8, bytes, &s.bytes);
+}
+
+test "phonon: a failure is its own, whatever MLX error another job latched" {
+    const mlx = @import("../../mlx/ffi.zig");
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale);
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory. at array.cpp:352");
+    defer _ = mlx.takeError(&stale);
+    try std.testing.expectEqual(Verdict.Code.failed, failure(error.Unexpected).code);
+    try std.testing.expectEqual(Verdict.Code.busy, failure(error.OutOfMemory).code);
+}
+
+test "phonon: speech matches the reference on the tiny pack, with and without a full attention window" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Every 487th sample from 500, recorded from the MLX model that `ptts` was compared with.
+    const cases = [_]struct { context: []const u8, temperature: []const u8, want: [15]i16 }{
+        .{ .context = "250", .temperature = "0", .want = .{ 141, -755, -558, 164, -675, -836, -1136, -918, 155, 1188, -407, -389, -1854, -123, 17 } },
+        .{ .context = "250", .temperature = "0.3", .want = .{ 367, -250, -75, 337, -400, -593, -924, -889, 254, 1196, -356, -412, -1737, 145, 105 } },
+        .{ .context = "20", .temperature = "0", .want = .{ 141, -755, -558, 164, -674, -902, -1167, -1015, -182, 645, -470, -101, -1524, -6, 49 } },
+        .{ .context = "20", .temperature = "0.3", .want = .{ 367, -250, -75, 337, -428, -639, -985, -872, 0, 1099, -519, -333, -1597, 366, 715 } },
+    };
+    for (cases) |c| {
+        var fx = try conformanceFixture(alloc);
+        const files = try alloc.dupe(sdk.fixture.File, fx.files);
+        files[0].bytes = try std.mem.replaceOwned(u8, alloc, files[0].bytes, "_context\":250", try std.fmt.allocPrint(alloc, "_context\":{s}", .{c.context}));
+        fx.files = files;
+        var pack = try MediaPack.openFixture(alloc, fx);
+        defer pack.close();
+        const out = (try pack.run(try std.fmt.allocPrint(alloc, "{{\"input\":\"hello\",\"temperature\":{s}}}", .{c.temperature}))).ok;
+        for (c.want, 0..) |want, i| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(want)), @as(f32, @floatFromInt(std.mem.readInt(i16, out[44 + 2 * (500 + 487 * i) ..][0..2], .little))), 2);
+    }
 }

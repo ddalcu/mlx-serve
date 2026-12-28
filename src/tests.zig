@@ -42,6 +42,7 @@ test {
     _ = @import("sdk/blocks/hc/hc_decode2_test.zig");
     _ = @import("sdk/blocks/linear/qmatmul_test.zig");
     _ = @import("sdk/blocks/linear/gemm_bf16_cuda.zig");
+    _ = @import("sdk/blocks/linear/gemm_mxfp8_cuda.zig");
     _ = @import("sdk/blocks/linear/qmv_rows_test.zig");
     _ = @import("sdk/blocks/linear/verify_projection_test.zig");
     _ = @import("sdk/blocks/linear/verify_qmm_test.zig");
@@ -101,6 +102,7 @@ test {
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");
+    _ = @import("host/plugin_ane_motion_test.zig");
     _ = @import("sdk/util/os_mutex.zig");
     _ = @import("sdk/util/crt.zig");
     _ = @import("sdk/util/large_page_allocator.zig");
@@ -198,10 +200,11 @@ test {
     _ = @import("plugins/deepseek_v41/vision.zig");
     _ = @import("plugins/qwen3_5/minicpm_vision.zig");
     _ = @import("plugins/qwen3_5/minicpm_canvas.zig");
-    _ = @import("plugins/qwen3_asr/audio_tower.zig");
+    _ = @import("plugins/qwen3_asr/audio_tower_test.zig");
     _ = @import("plugins/qwen3_asr/forced_align.zig");
     _ = @import("plugins/nemotron_diarization/diarization.zig");
     _ = @import("host/api/audio/transcription.zig");
+    _ = @import("host/api/audio/motion.zig");
     _ = @import("host/api/speech.zig");
     _ = @import("sdk/vision/mrope.zig");
     _ = @import("engines/ane/engine.zig");

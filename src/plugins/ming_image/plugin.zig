@@ -8,6 +8,7 @@ const sdk = @import("../../sdk/root.zig");
 const job = @import("../../sdk/media/job.zig");
 const image_request = @import("../../sdk/media/image_request.zig");
 const image_pixels = @import("../../sdk/media/image_pixels.zig");
+const qwen_vision = @import("../../sdk/vision/qwen_vision.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const ming = @import("ming_image.zig");
@@ -112,6 +113,7 @@ fn editJob(e: *Engine, req: *const abi.Request, j: *const image_request.Job, pro
     if (j.size_given) return Verdict.named(.unsupported, "'size' is not supported for a Ming-Image edit: the result keeps the picture's aspect at about 1 MP");
     const src = image_pixels.decodeRgba(gpa, j.image.?) orelse return Verdict.refuse(.unsupported, "could not decode 'image' (PNG/JPEG/WebP supported)");
     defer src.deinit(gpa);
+    if (qwen_vision.tooThin(src.h, src.w)) return Verdict.named(.unsupported, "'image' is more than 200 times longer than it is wide");
     if (promptRefusal(e, j.prompt, vision.tokensFor(ed.vcfg, src.h, src.w))) |v| return v;
     const sz = config.editSizes(src.w, src.h, config.EDIT_HIGHRES);
     // The reference rides as a second frame: the DiT's sequence doubles.

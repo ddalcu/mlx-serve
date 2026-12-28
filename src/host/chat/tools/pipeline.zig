@@ -6,7 +6,7 @@ const chat_mod = @import("../chat.zig");
 const log = @import("../../../sdk/util/log.zig");
 const http_server = @import("../../http/server.zig");
 
-const jsonEscape = @import("../../api/format.zig").jsonEscape;
+const json_text = @import("../../../sdk/util/json_text.zig");
 
 /// The auto budget's own tightness question: under a quarter of the window left.
 pub fn autoBudgetWindowTight(remaining: u32, effective_ctx: u32) bool {
@@ -25,16 +25,22 @@ pub fn toolCallFinishReason(pre_parse: []const u8) []const u8 {
     return if (std.mem.eql(u8, pre_parse, "length")) "length" else "tool_calls";
 }
 
-/// The `tool_calls` array of one streamed chat-completions delta: name, id and
-/// the full arguments in ONE delta, every string escaped.
+/// The `tool_calls` array of one streamed chat-completions delta. The caller
+/// supplies a generated id; the name and arguments are encoded as JSON strings.
 pub fn streamToolCallDelta(allocator: std.mem.Allocator, index: usize, id: []const u8, name: []const u8, arguments: []const u8) ![]u8 {
-    const esc_name = try jsonEscape(allocator, name);
-    defer allocator.free(esc_name);
-    const esc_args = try jsonEscape(allocator, arguments);
-    defer allocator.free(esc_args);
-    return std.fmt.allocPrint(allocator,
-        \\[{{"index":{d},"id":"{s}","type":"function","function":{{"name":{s},"arguments":{s}}}}}]
-    , .{ index, id, esc_name, esc_args });
+    const prefix = "[{{\"index\":{d},\"id\":\"{s}\",\"type\":\"function\",\"function\":{{\"name\":";
+    const between = ",\"arguments\":";
+    const suffix = "}}]";
+    const overhead = comptime std.fmt.count(prefix, .{ std.math.maxInt(usize), "" }) + between.len + suffix.len + 4;
+    var out = try std.Io.Writer.Allocating.initCapacity(allocator, overhead + id.len + name.len + arguments.len);
+    defer out.deinit();
+    const writer = &out.writer;
+    writer.print(prefix, .{ index, id }) catch return error.OutOfMemory;
+    json_text.write(writer, name) catch return error.OutOfMemory;
+    writer.writeAll(between) catch return error.OutOfMemory;
+    json_text.write(writer, arguments) catch return error.OutOfMemory;
+    writer.writeAll(suffix) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 /// A repetition-loop cut may land inside an otherwise recognizable tool call.
@@ -270,6 +276,28 @@ test "streamed tool-call delta escapes the name and arguments (#748)" {
     try std.testing.expectEqualStrings(args, function.get("arguments").?.string);
 }
 
+test "streamed tool-call delta preserves the wire bytes" {
+    const allocator = std.testing.allocator;
+    const delta = try streamToolCallDelta(allocator, 42, "call_1_42", "né\xff\"\x00", "a\\b\n\t🙂");
+    defer allocator.free(delta);
+    try std.testing.expectEqualStrings(
+        \\[{"index":42,"id":"call_1_42","type":"function","function":{"name":"né�\"\u0000","arguments":"a\\b\n\t🙂"}}]
+    , delta);
+}
+
+test "streamed tool-call delta grows for escape-heavy arguments" {
+    const allocator = std.testing.allocator;
+    var args: [4096]u8 = undefined;
+    for (0..1024) |i| @memcpy(args[i * 4 ..][0..4], "\"\\\n\x1b");
+    const delta = try streamToolCallDelta(allocator, 0, "call_1_0", "", &args);
+    defer allocator.free(delta);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, delta, .{});
+    defer parsed.deinit();
+    const function = parsed.value.array.items[0].object.get("function").?.object;
+    try std.testing.expectEqualStrings("", function.get("name").?.string);
+    try std.testing.expectEqualStrings(&args, function.get("arguments").?.string);
+}
+
 test "parseToolCallsForRequest coerces args to the schema (server-side chokepoint wiring)" {
     // The chokepoint every HTTP surface routes through must actually invoke the
     // schema coercion — not just parse. This pins the WIRING (a mis-wire that
@@ -434,6 +462,35 @@ test "parseToolCallsForRequest: raw-JSON call with a DECLARED name still parses"
         allocator.free(calls);
     }
     try std.testing.expectEqualStrings("write", calls[0].name);
+}
+
+test "parseToolCallsForRequest: JSON mid-sentence is an example; prose then the call on its own line is a call" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools =
+        \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]
+    ;
+    const call = "{\"name\":\"read_file\",\"arguments\":{\"path\":\"x\"}}";
+    for ([_][]const u8{
+        "To read it you would send " ++ call ++ " and wait.",
+        "The payload is `" ++ call ++ "`.",
+        "A batch looks like [" ++ call ++ "] on the wire.",
+    }) |text| {
+        try std.testing.expect(try parseToolCallsForRequest(a, text, tools, true) == null);
+    }
+    // Models without a trained tool format write prose, then the call in a fenced
+    // block; a marker may be glued to the object.
+    for ([_][]const u8{
+        "I'll read it.\n\n```tool_call\n" ++ call ++ "\n```",
+        "I'll read it.\n```json\n[" ++ call ++ "]\n```",
+        "I'll read it.\n" ++ call,
+        "<|python_tag|>" ++ call,
+        "functools[" ++ call ++ "]",
+    }) |text| {
+        const calls = (try parseToolCallsForRequest(a, text, tools, true)) orelse return error.ExpectedToolCall;
+        try std.testing.expectEqualStrings("read_file", calls[0].name);
+    }
 }
 
 test "parseToolCallsForRequest: tag-format call with an UNDECLARED name is kept" {
@@ -835,7 +892,7 @@ test "parseToolCallsForRequest: raw JSON, ATEM, and Mistral [TOOL_CALLS] nesting
 
     // 6. Deferred fallback: unparsed `<function=` prose + raw JSON containing quoted `[TOOL_CALLS]` keeps raw JSON `write` (`inferred=true`).
     {
-        const text = "Do not use <function=foo> here: {\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        const text = "Do not use <function=foo> here:\n{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
         const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
         defer freeCalls(allocator, calls);
         try std.testing.expectEqual(@as(usize, 1), calls.len);

@@ -347,14 +347,14 @@ fn readF32(a: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
 }
 
 test "moe affine-4 decode: no worse than the per-slot gather kernels against the f32 truth (Flash Next geometry, K not a whole block)" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try routedDecodeCase(4, 64, 2560, 640, 10);
     try routedDecodeCase(3, 64, 2048, 768, 8);
     try routedDecodeCase(3, 32, 2048, 768, 8);
 }
 
 test "moe affine decode: 2/5/6/8-bit banks are no worse than the per-slot gather kernels against the f32 truth" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try routedDecodeCase(8, 64, 2048, 512, 8);
     try routedDecodeCase(8, 32, 2048, 512, 8);
     try routedDecodeCase(6, 64, 2048, 512, 8);
@@ -513,7 +513,7 @@ fn routedDecodeCase(comptime bits: u32, comptime group_size: u32, comptime H: c_
 }
 
 test "moe affine-4 decode: an ungated shared expert folded into both kernels is no worse than the separate chain against the f32 truth (Flint, Kolibri-1, Hunyuan 3 geometries)" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try ungatedFoldCase(4, 2048, 512, 1024, 6);
     try ungatedFoldCase(4, 2560, 512, 512, 6);
     try ungatedFoldCase(4, 4096, 1536, 1536, 8);
@@ -643,14 +643,14 @@ fn ungatedFoldCase(comptime bits: c_int, comptime H: c_int, comptime I: c_int, c
 }
 
 test "moe affine-4 decode: a gated shared expert folded into both kernels is no worse than the separate chain against the f32 truth (Qwen4-A3B geometry)" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try gatedFoldCase(4, 4, 64, 2048, 512, 1024, 6);
     try gatedFoldCase(4, 4, 64, 2560, 512, 512, 8);
     try gatedFoldCase(3, 3, 64, 2048, 512, 1024, 6);
 }
 
 test "moe affine decode: a shared expert stored at another width still folds — 8-bit g128 beside routed 4-bit g64 (oQ4e)" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try gatedFoldCase(4, 8, 128, 2048, 512, 1024, 6);
     try gatedFoldCase(4, 8, 128, 2560, 512, 512, 8);
     try gatedFoldCase(4, 6, 128, 2048, 512, 1024, 6);
@@ -791,7 +791,7 @@ fn gatedFoldCase(comptime bits: c_int, comptime sbits: c_int, comptime sgs: c_in
 }
 
 test "moe affine-4 decode: declines mismatched bit-widths" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xA4DC);
     const rnd = prng.random();

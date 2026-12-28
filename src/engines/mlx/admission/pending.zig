@@ -12,6 +12,7 @@ const liveDecodingCount = @import("../batching/verdict.zig").liveDecodingCount;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const scheduler_mod = @import("../scheduler.zig");
+const ablation_req = @import("../../../sdk/request/ablation.zig");
 
 /// Cold bill against live memory; the gated arch runs its own warm pass inside `runPrefill`.
 pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
@@ -22,17 +23,19 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
         if (p.tensor_slots != 0 and b.tensor_live >= p.tensor_slots) return true;
     };
     if (cfg.longCtxGated()) return false;
-    const numbers_fn = scheduler_mod.prefill_admission_numbers orelse return false;
+    const numbers_fn = scheduler_mod.globals().prefill_admission_numbers orelse return false;
     // A prefill hosting a nested admission holds memory but is in no list: it is company too.
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
-    if (live == 0) sch.promise_ledger = .{};
+    if (live == 0) sch.promise_ledger = .{ .epoch = sch.promise_ledger.epoch +% 1 };
     const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
+    const need = bill[0] +| ablation_req.billBytes(slot.ctx.ablation);
     const active_now = system.memoryNow().active;
-    const fits = admissionFits(bill[0], bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
+    const fits = admissionFits(need, bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
     if (!holdsForMemory(fits, live > 0 or sch.gen_reserve_bytes > 0)) {
         if (slot.memory_promised == 0) {
-            slot.memory_promised = bill[0];
-            sch.promise_ledger.admit(bill[0], active_now);
+            slot.memory_promised = need;
+            slot.promise_epoch = sch.promise_ledger.epoch;
+            sch.promise_ledger.admit(need, active_now);
         }
         return false;
     }
@@ -44,7 +47,7 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
 }
 
 pub fn releasePromise(sch: *Scheduler, slot: *Slot) void {
-    sch.promise_ledger.release(slot.memory_promised);
+    if (slot.promise_epoch == sch.promise_ledger.epoch) sch.promise_ledger.release(slot.memory_promised);
     slot.memory_promised = 0;
 }
 

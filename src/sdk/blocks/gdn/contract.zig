@@ -1507,7 +1507,7 @@ test "kernel contract gdn: each declared launch is the shipped wrapper's, byte f
 }
 
 test "kernel contract gdn decode_k1 and decode_k1_fold: pass gates 1-4" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();

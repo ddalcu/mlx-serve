@@ -11,13 +11,14 @@ with the KDA-hybrid family's readers (`sdk/bases/kda_hybrid/config.zig`) and loa
   (pinned in `glm5_next/model_config.zig`). Refuses (as the engine does): KDA LoRA gates, a lower bound >= 0,
   `use_mla_nope`, value/up-proj norms and nGPT, a non-sigmoid score, a gate granularity other than head-wise, no
   `kv_lora_rank`.
-- Forward (`table_forward.zig`, a copy of the deleted `forwardMoeWith` bailing arms): KDA through `slots.kda`
-  (`sdk/bases/kda_hybrid/kda.zig`), naive MLA (`mla.zig`, a copy of the deleted `mlaAttnWith`) appending
+- Forward (`table_forward.zig`): KDA through `slots.kda`
+  (`sdk/bases/kda_hybrid/kda.zig`), naive MLA (`mla.zig`) appending
   `[B, H, S, nope+rope]` keys and `[B, H, S, v]`
-  values per head through `CacheOps`, the residual + norm fusions in the legacy order, captures = the layer output.
+  values per head through `CacheOps`, captures = the layer output.
   One slot at a time (the engine never batches it: `kda_vector_gate`).
 - Proof: `glm5_next/proof_test.zig` (`expectSteps` on `sdk/bases/kda_hybrid/fixture.zig`'s `lingFiles`): logits,
-  captures, KDA states and verify captures bit-equal to the deleted legacy forward's tape (`fixtures/steps.tape`).
+  captures, KDA states and verify captures bit-equal to a frozen tape
+  (`fixtures/steps.tape`).
   Conformance passes on the same pack.
 - Bill: `kv_per_token` per attention head (MLA expands the latent before the write), bf16 `ssm_checkpoint`,
   `prefill_score_width` = nope + rope.
@@ -31,15 +32,14 @@ with the KDA-hybrid family's readers (`sdk/bases/kda_hybrid/config.zig`) and loa
 - Ling-3.1's clamps AFTER the SiLU, per layer: `expert_swiglu_limit_list` (routed, the bank's or the composed chain's)
   and `share_expert_swiglu_limit_list` (shared, `moe.Moe.Weights.shared_limit_out`); GLM's clamp is BEFORE it.
 
-Served, legacy forward deleted (`engines/mlx/plugin/served.zig`; `glm5_next/served_test.zig`: steps and greedy
-through the driver). DFlash via `trunk_weight` + captures.
+Served (`glm5_next/served_test.zig`: steps and greedy through the driver). DFlash via `trunk_weight` + captures.
 - MTP head (`head.zig`, streaming packs only): the NextN layer at `num_hidden_layers` (`trunk.lingHead`), one
-  MLA + MoE block over `cat[enorm(embed), hnorm(h)]`, `final_layernorm` out; no legacy oracle (the served test runs it).
+  MLA + MoE block over `cat[enorm(embed), hnorm(h)]`, `final_layernorm` out; no oracle (the served test runs it).
 - A head the outside plugin runs (EXL3) is no `trunk_weight`: drafts re-score on a 4-bit g64 copy of its rows
   (`trunk.draftReadout`, the evaluated width; billed in `resident_bytes`) after shortlisting on the engine's 3-bit
   copy of it (billed by the engine). The trunk's logits keep the plugin's head.
 
-## Rules (from root AGENTS.md)
+## Rules
 - KDA = GDN with a PER-CHANNEL gate (the `_vec` kernel); per-head vs per-channel gating is an INDEXING contract.
 - A lower bound may REPLACE the formula (`kdaUsesBoundedGate`).
 - MLA = naive DeepSeek-V3 with an ASYMMETRIC K192/V128 cache; `--kv-quant 4|8` serve it.
@@ -49,10 +49,9 @@ through the driver). DFlash via `trunk_weight` + captures.
 ## Known issues
 - A capturing verify leaves the last row of `spec_state_seq` unwritten by design (the final state is its own output):
   the proof compares the rows rollback reads.
-- No `[dtype-trace]` or ladder diagnostics on the table forward; the dense layer has no ANE arm (the legacy
-  `denseMLPMaybeAne` never engaged here: ANE prefill serves `qwen3_5_moe` only).
+- No `[dtype-trace]` or ladder diagnostics on the table forward; the dense layer has no ANE arm.
 
-## The row from the root architecture table
+## Model facts
 
 Ling 3.0 (BailingMoeV3): KDA + MLA hybrid MoE, `layer_group_size` → `full_attention_interval`; KDA = GDN with
 PER-CHANNEL gate (`_vec` kernel), BOUNDED-SIGMOID gate (`kda_lower_bound` REPLACES softplus), sigmoid out-gate; MLA =

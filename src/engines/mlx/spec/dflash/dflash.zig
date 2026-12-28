@@ -4596,6 +4596,7 @@ test "dflash2: groupedDynConv matches the closed form on a hand-computed case" {
 }
 
 test "dflash2: topKRows picks each row's k largest logits, each id at its value" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend()) return;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
@@ -4651,6 +4652,7 @@ test "dflash2: topKRows picks each row's k largest logits, each id at its value"
 }
 
 test "dflash2: the one-kernel dyn conv equals the op chain bit for bit" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend()) return;
     const s = mlx.gpuStream();
     const shapes = [_][]const c_int{ &.{ 1, 16, 5120 }, &.{ 1, 16, 2, 320 }, &.{ 2, 5120 } };
@@ -5592,7 +5594,7 @@ test "dflash: fused qkv, kv, and gate_up row views match separate projections" {
 }
 
 test "dflash: rerankSelectApply matches CPU selectPath when true top-K lies inside the shortlist" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
     const M: usize = 4;
@@ -5685,7 +5687,7 @@ test "dflash: rerankSelectApply matches CPU selectPath when true top-K lies insi
 }
 
 test "dflash: rerankSelectApply dense (bits=0) matches exact dense bf16 CPU selectPath at K=32 H=3072" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
 
@@ -5786,7 +5788,7 @@ test "dflash: rerankSelectApply dense (bits=0) matches exact dense bf16 CPU sele
 }
 
 test "dflash: rerankSelectApply dense (bits=0) rejects dtype mismatches and invalid geometry, and aligns mixed fp16/bf16" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
 

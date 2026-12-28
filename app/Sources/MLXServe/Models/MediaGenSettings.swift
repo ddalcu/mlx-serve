@@ -256,9 +256,15 @@ extension AudioGenSettings {
     var resolvedModel: AudioModelPreset { resolvedModel(models: []) }
 
     func resolvedModel(models: [ModelInfo]) -> AudioModelPreset {
-        AudioModelPreset.allIncludingVoiceOnly.first { $0.id == modelId }
-            ?? CustomMediaModels.audioPreset(for: modelId, from: models)
-            ?? .qwen3TTS06B8bit
+        if let local = AudioModelPreset.allIncludingVoiceOnly.first(where: { $0.id == modelId }) { return local }
+        if let lan = LanPick.lanId(modelId) {
+            let base = LanPick.base(of: lan)
+            if let matched = AudioModelPreset.allIncludingVoiceOnly.first(where: { $0.id == base }) { return matched }
+            if let custom = CustomMediaModels.audioPreset(for: base, from: models) { return custom }
+        } else if let custom = CustomMediaModels.audioPreset(for: modelId, from: models) {
+            return custom
+        }
+        return .qwen3TTS06B8bit
     }
 
     init(from decoder: Decoder) throws {

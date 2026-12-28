@@ -571,6 +571,26 @@ final class MediaBundleTests: XCTestCase {
         XCTAssertFalse(DownloadManager.componentReady(comp, modelsRoot: root))
     }
 
+    func testCustomSpeechBundleDoesNotRequireQwenOrMingMarkers() throws {
+        let fm = FileManager.default
+        let root = NSTemporaryDirectory() + "customspeech-\(UUID().uuidString)"
+        let modelDir = (root as NSString).appendingPathComponent("ext/my-tts")
+        try fm.createDirectory(atPath: modelDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: root) }
+
+        let preset = AudioModelPreset.customSpeech(id: "ext/my-tts")
+        let comp = preset.bundle.components[0]
+        XCTAssertFalse(comp.readyMarkers.contains("speech_tokenizer"))
+        XCTAssertFalse(comp.readyMarkers.contains("campplus.safetensors"))
+        XCTAssertFalse(DownloadManager.componentReady(comp, modelsRoot: root))
+
+        fm.createFile(atPath: (modelDir as NSString).appendingPathComponent("config.json"),
+                      contents: Data("{\"model_type\":\"my_tts\"}".utf8))
+        fm.createFile(atPath: (modelDir as NSString).appendingPathComponent("model.safetensors"),
+                      contents: Data([0, 1, 2]))
+        XCTAssertTrue(DownloadManager.componentReady(comp, modelsRoot: root))
+    }
+
     func testKreaBundleIsSinglePublicRecursiveComponent() {
         let k = ImageModelPreset.krea2Turbo.bundle
         // One public component, no gated dependency, recursive (pulls the weight subdirs).

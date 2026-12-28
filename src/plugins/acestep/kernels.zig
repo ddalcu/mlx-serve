@@ -599,7 +599,7 @@ test "acestep kernels: fused snakeBetaLog and snakeResBetaLog match reference" {
 }
 
 test "acestep kernels: polyphase conv_t1 matches mlx_conv_transpose1d across all Oobleck strides" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
 

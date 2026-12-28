@@ -1,21 +1,27 @@
-//! Streaming Phonon. The two causal transformers have independent KV histories.
-//! Mimi also carries the left edge of each convolution from frame to frame.
+//! Phonon on the CPU, in f32 and without MLX: any thread can speak, beside the inference thread and the GPU.
+//! The two causal transformers have independent KV histories. Mimi also carries the left edge of each convolution
+//! from frame to frame. A `Model` is immutable once loaded; a `Stream` holds everything an utterance writes.
 const std = @import("std");
-const mlx = @import("../../mlx/ffi.zig");
-const ops = @import("../../mlx/ops.zig");
-const compiled = @import("../../sdk/bases/blocks/compiled.zig");
-const gelu = @import("../../sdk/blocks/mlp/gelu.zig");
-const load = @import("../../sdk/weights/load.zig");
+const math = @import("math.zig");
+const Mat = math.Mat;
+const weights = @import("weights.zig");
 const Tokenizer = @import("text.zig").Tokenizer;
-const A = ops.Array;
-const G = ops.Graph;
-const shape = ops.shape;
-const Weights = load.Weights;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const gpa = std.heap.c_allocator;
 const conditions = "flow_lm.condition_provider.conditioners.";
 const net = "flow_lm.flow_net.";
+/// Frames Mimi decodes together after a chunk's first: BLAS packs each weight once for all their rows.
+const batch = 4;
+/// Rows a transformer takes at once. A longer prompt runs in parts.
+const max_rows = 64;
+/// Samples per frame.
+const hop = 1920;
+/// Text tokens per chunk (`Tokenizer.chunk`), and the frames one may take.
+const max_text = 200;
+fn frames(tokens: usize) usize {
+    return (tokens * 25 + 5) / 6 + 25;
+}
 
 const Config = struct {
     languages: []const Str = &.{"en"},
@@ -70,292 +76,611 @@ const Config = struct {
     }
 };
 
-fn name(comptime fmt: Str, args: anytype, buf: *[192]u8) Str {
-    return std.fmt.bufPrint(buf, fmt, args) catch unreachable;
-}
-// Accept both training and exported tensor names. Rename keys once, leaving the
-// frame loop with a single lookup and a single owner of every MLX handle.
-fn canonicalize(w: *Weights, a: Allocator) !void {
-    const mappings = [_][2]Str{
+/// Training and exported tensor names, under one spelling.
+fn canonical(a: Allocator, key: Str) error{OutOfMemory}!Str {
+    for ([_][2]Str{
         .{ "flow_lm.backbone.", "flow_lm.transformer." },
         .{ "flow_lm.flow.", net },
         .{ "flow_lm.conditioner.", conditions ++ "transcript_in_segment." },
         .{ "flow_lm.speaker_proj_weight", conditions ++ "speaker_wavs.output_proj.weight" },
         .{ "mimi.model.", "mimi." },
-    };
-    const keys = try a.alloc(Str, w.count());
-    var it = w.map.keyIterator();
-    for (keys) |*k| k.* = it.next().?.*;
-    for (keys) |k| for (mappings) |pair| {
-        if (!std.mem.startsWith(u8, k, pair[0])) continue;
-        const key = try std.mem.concat(w.allocator, u8, &.{ pair[1], k[pair[0].len..] });
-        errdefer w.allocator.free(key);
-        if (w.map.contains(key)) return error.DuplicateWeight;
-        try w.map.put(key, w.get(k).?);
-        _ = w.map.remove(k);
-        w.allocator.free(k);
-        break;
-    };
+    }) |pair| if (std.mem.startsWith(u8, key, pair[0])) return std.mem.concat(a, u8, &.{ pair[1], key[pair[0].len..] });
+    return key;
 }
-fn weight(w: *const Weights, k: Str) !A {
-    return w.get(k) orelse error.MissingWeight;
-}
-const Layer = struct {
-    w: *const Weights,
-    prefix: Str,
-    fn get(self: Layer, suffix: Str) !A {
+
+/// Copies checked tensors into the model's memory, in the order the CPU reads them.
+const Loader = struct {
+    a: Allocator,
+    /// Freed once the model is loaded.
+    temp: Allocator,
+    t: *const weights.Tensors,
+
+    fn get(l: Loader, comptime fmt: Str, args: anytype) ?weights.Tensor {
         var buf: [192]u8 = undefined;
-        return weight(self.w, name("{s}{s}", .{ self.prefix, suffix }, &buf));
+        return l.t.map.get(std.fmt.bufPrint(&buf, fmt, args) catch return null);
     }
-    fn lin(self: Layer, g: *G, x: A, comptime part: Str, bias: bool) !A {
-        return g.linear(x, try self.get(part ++ ".weight"), if (bias) try self.get(part ++ ".bias") else null);
+    fn vec(l: Loader, comptime fmt: Str, args: anytype, len: usize) ![]const f32 {
+        const t = l.get(fmt, args) orelse return error.MissingWeight;
+        if (t.len() != len) return error.BadWeight;
+        return t.read(l.a);
     }
-    fn norm(self: Layer, g: *G, x: A, comptime part: Str, eps: f32) !A {
-        return g.layerNorm(x, try self.get(part ++ ".weight"), try self.get(part ++ ".bias"), eps);
+    /// A linear weight `[out, in]`, or a one-tap convolution's `[out, in, 1]`.
+    fn mat(l: Loader, comptime fmt: Str, args: anytype, in: usize) !Mat {
+        const t = l.get(fmt, args) orelse return error.MissingWeight;
+        if (t.rank < 2 or t.shape[1] != in or t.shape[2] != 1) return error.BadWeight;
+        return l.reorder(t, 0, 2, 1);
     }
-};
-
-fn retain(g: *G, dst: *A, x: A) void {
-    const held = g.escape(x);
-    if (dst.ctx != null) _ = mlx.mlx_array_free(dst.*);
-    dst.* = held;
-}
-
-const Cache = struct {
-    slots: [24]A = @splat(.{}),
-    offset: c_int = 0,
-    fn deinit(c: *Cache) void {
-        for (c.slots) |v| if (v.ctx != null) {
-            _ = mlx.mlx_array_free(v);
+    /// `w[x][y][z]` from `t`, read as an `[x][y · z]` matrix. The arguments name `t`'s axis for z, y and x.
+    fn reorder(l: Loader, t: weights.Tensor, comptime z: usize, comptime y: usize, comptime x: usize) !Mat {
+        const stride = [3]usize{ t.shape[1] * t.shape[2], t.shape[2], 1 };
+        const out = t.shape[y] * t.shape[z];
+        const w = try l.a.alloc(f32, t.len());
+        for (0..t.shape[x]) |i| for (0..t.shape[y]) |j| for (0..t.shape[z]) |k| {
+            w[(i * t.shape[y] + j) * t.shape[z] + k] = t.at(i * stride[x] + j * stride[y] + k * stride[z]);
         };
+        return .{ .w = w, .in = t.shape[x], .out = out };
     }
-    fn append(c: *Cache, g: *G, i: usize, v: A, limit: c_int) !A {
-        const slot = &c.slots[i];
-        const all = if (slot.ctx != null) try g.concat(&.{ slot.*, v }, 2) else v;
-        const stop = shape(all)[2];
-        retain(g, slot, if (limit != 0 and stop >= limit) try g.sliceAxis(all, 2, stop - limit + 1, stop) else all);
-        return all;
+    fn linear(l: Loader, comptime fmt: Str, args: anytype, in: usize) !Linear {
+        const m = try l.mat(fmt ++ ".weight", args, in);
+        return .{ .m = m, .bias = try l.vec(fmt ++ ".bias", args, m.out) };
+    }
+    fn norm(l: Loader, comptime fmt: Str, args: anytype, len: usize, eps: f32) !Norm {
+        return .{ .scale = try l.vec(fmt ++ ".weight", args, len), .bias = try l.vec(fmt ++ ".bias", args, len), .eps = eps };
     }
 };
 
-fn heads(g: *G, qkv: A, start: c_int, h: c_int, d: c_int, base: f32, offset: c_int, rotate: bool) !A {
-    const x = try g.splitHeads(try g.sliceAxis(qkv, 2, start, start + h * d), h, d);
-    if (!rotate) return x;
-    // Phonon pairs adjacent channels (traditional RoPE).
-    return g.call(mlx.mlx_fast_rope, .{ x, d, true, mlx.mlx_optional_float.some(base), 1.0, offset, A{} });
-}
-
-fn transformer(e: *const Model, g: *G, input: A, cache: *Cache, comptime mimi: bool) !A {
-    const f = e.cfg.flow_lm;
-    const m = e.cfg.mimi;
-    const h: c_int = if (mimi) m.transformer_num_heads else f.num_heads;
-    const kv: c_int = if (mimi) h else f.num_kv_heads orelse f.num_heads;
-    const width: c_int = if (mimi) m.transformer_d_model orelse m.dimension else f.attn_dim orelse f.d_model;
-    const d = @divExact(width, h);
-    const base = if (mimi) m.transformer_max_period else f.max_period;
-    const limit: c_int = if (mimi) m.transformer_context else 0;
-    const prefix = if (mimi) "mimi.decoder_transformer.transformer.layers." else "flow_lm.transformer.layers.";
-    const count = if (mimi) m.transformer_num_layers else f.num_layers;
-    const exact = if (mimi) m.gelu == .erf else f.gelu == .erf;
-    const rows = shape(input)[1];
-    const keys = rows + if (cache.slots[0].ctx != null) shape(cache.slots[0])[2] else @as(c_int, 0);
-    const mask: ops.Mask = if (mimi and keys > limit) blk: {
-        const idx = try g.arange(0, @floatFromInt(keys), 1, .int32);
-        const pos = try g.reshape(try g.sliceAxis(idx, 0, keys - rows, keys), &.{ rows, 1 });
-        const delta = try g.sub(pos, idx);
-        const future = try g.less(delta, try g.scalar(0, .int32));
-        const past = try g.greater(delta, try g.scalar(@floatFromInt(limit - 1), .int32));
-        const zero = try g.scalar(0, .float32);
-        const off = try g.scalar(-std.math.inf(f32), .float32);
-        break :blk .{ .array = try g.where(future, off, try g.where(past, off, zero)) };
-    } else if (rows == 1) .none else .causal;
-    var x = input;
-    for (0..count) |i| {
-        var buf: [192]u8 = undefined;
-        const l = Layer{ .w = &e.w, .prefix = name(prefix ++ "{d}.", .{i}, &buf) };
-        const qkv = try l.lin(g, try l.norm(g, x, "norm1", 1e-5), "self_attn.in_proj", false);
-        if (shape(qkv).len != 3 or shape(qkv)[2] != width + 2 * kv * d) return error.BadWeight;
-        const q = try heads(g, qkv, 0, h, d, base, cache.offset, true);
-        const k = try cache.append(g, 2 * i, try heads(g, qkv, width, kv, d, base, cache.offset, true), limit);
-        const v = try cache.append(g, 2 * i + 1, try heads(g, qkv, width + kv * d, kv, d, base, cache.offset, false), limit);
-        const a = try g.sdpa(q, k, v, 1 / @sqrt(@as(f32, @floatFromInt(d))), mask);
-        const out = try l.lin(g, try g.mergeHeads(a), "self_attn.out_proj", false);
-        x = try g.add(x, if (mimi) try g.mul(out, try l.get("layer_scale_1.scale")) else out);
-        const ff = try l.lin(g, try l.norm(g, x, "norm2", 1e-5), "linear1", false);
-        const act = if (exact) try e.gelu_op.apply(g, ff) else try gelu.geluTanh(g, ff, .float32, gelu.SQRT_2_PI);
-        const y = try l.lin(g, act, "linear2", false);
-        x = try g.add(x, if (mimi) try g.mul(y, try l.get("layer_scale_2.scale")) else y);
+const Linear = struct {
+    m: Mat,
+    bias: []const f32,
+    fn apply(l: Linear, y: []f32, x: []const f32) void {
+        const rows = x.len / l.m.in;
+        l.m.mul(y, x);
+        math.addRows(y[0 .. rows * l.m.out], l.bias);
     }
-    cache.offset += shape(input)[1];
-    return x;
-}
+};
 
-fn timeEmbedding(g: *G, w: *const Weights) !A {
-    var t: [2]A = undefined;
-    inline for (0..2) |i| {
-        const layer = Layer{ .w = w, .prefix = std.fmt.comptimePrint(net ++ "time_embed.{d}.", .{i}) };
-        const phase = try g.mulScalar(try layer.get("freqs"), @floatFromInt(i));
-        const xy = try g.concat(&.{ try g.cos(phase), try g.sin(phase) }, 0);
-        const hidden = try g.silu(try layer.lin(g, xy, "mlp.0", true));
-        const v = try layer.lin(g, hidden, "mlp.2", true);
-        t[i] = try g.rmsNorm(v, try layer.get("mlp.3.alpha"), 1e-5);
-    }
-    return g.mulScalar(try g.add(t[0], t[1]), 0.5);
-}
-
-fn modulate(g: *G, x: A, params: A) !A {
-    if (shape(x).len != 3 or shape(params).len != 3 or shape(params)[2] < 2 * shape(x)[2]) return error.BadWeight;
-    const d = shape(x)[2];
-    const shift = try g.sliceAxis(params, 2, 0, d);
-    const scale = try g.sliceAxis(params, 2, d, 2 * d);
-    return g.add(shift, try g.mul(x, try g.addScalar(scale, 1)));
-}
-
-fn flow(e: *const Model, g: *G, z: A, noise: A) !A {
-    const l = Layer{ .w = &e.w, .prefix = net };
-    var y = try l.lin(g, z, "cond_embed", true);
-    if (e.time.ctx != null) y = try g.add(y, e.time);
-    y = try g.silu(y);
-    var x = try l.lin(g, noise, "input_proj", true);
-    for (0..e.cfg.flow_lm.flow_depth) |i| {
-        var buf: [192]u8 = undefined;
-        const r = Layer{ .w = &e.w, .prefix = name(net ++ "res_blocks.{d}.", .{i}, &buf) };
-        const p = try r.lin(g, y, "adaLN_modulation.1", true);
-        const h = try modulate(g, try r.norm(g, x, "in_ln", 1e-6), p);
-        const mlp = try r.lin(g, try g.silu(try r.lin(g, h, "mlp.0", true)), "mlp.2", true);
-        const d = shape(x)[2];
-        x = try g.add(x, try g.mul(mlp, try g.sliceAxis(p, 2, 2 * d, 3 * d)));
-    }
-    const p = try l.lin(g, y, "final_layer.adaLN_modulation.1", true);
-    const out = try l.lin(g, try modulate(g, try g.layerNorm(x, .{}, .{}, 1e-6), p), "final_layer.linear", true);
-    return if (e.cfg.flow_lm.flow_type == .drifting) out else g.add(noise, out);
-}
-
-// Keep each elementwise chain to one dispatch across sequence lengths.
-fn Activation(comptime op: fn (*G, A) anyerror!A) type {
-    return struct {
-        closure: compiled.Closure = .{ .ctx = null },
-        fn run(stream: *const ops.Stream, in: []const A, out: *[1]A) !void {
-            var g = G.init(gpa, stream.*);
-            defer g.deinit();
-            out[0] = g.escape(try op(&g, in[0]));
+const Norm = struct {
+    scale: []const f32,
+    bias: []const f32,
+    eps: f32,
+    fn apply(n: Norm, y: []f32, x: []const f32) void {
+        const d = n.scale.len;
+        var i: usize = 0;
+        while (i < x.len) : (i += d) {
+            const row = y[i..][0..d];
+            math.standardize(row, x[i..][0..d], n.eps);
+            math.mul(row, n.scale);
+            math.add(row, n.bias);
         }
-        fn init(stream: ops.Stream) @This() {
-            return if (mlx.streamOnGpuDevice(stream)) .{ .closure = compiled.compile(ops.Stream, stream, 1, run, true) } else .{};
+    }
+};
+
+const Transformer = struct {
+    const Block = struct { norm1: Norm, norm2: Norm, qkv: Mat, out: Mat, up: Mat, down: Mat, scale: ?[2][]const f32 };
+    blocks: []const Block,
+    d_model: usize,
+    heads: usize,
+    kv: usize,
+    d: usize,
+    /// Keys a row attends to, itself included; 0 = all of them.
+    context: usize,
+    /// Angle per position of each channel pair.
+    freqs: []const f32,
+    exact_gelu: bool,
+    ff: usize,
+
+    const Spec = struct { layers: usize, d_model: usize, attn: usize, heads: usize, kv: usize, context: usize, period: f32, exact_gelu: bool, scaled: bool };
+    fn load(l: Loader, comptime prefix: Str, s: Spec) !Transformer {
+        const d = s.attn / s.heads;
+        const blocks = try l.a.alloc(Block, s.layers);
+        var ff: usize = 0;
+        for (blocks, 0..) |*b, i| {
+            const p = prefix ++ "{d}.";
+            const up = try l.mat(p ++ "linear1.weight", .{i}, s.d_model);
+            b.* = .{
+                .norm1 = try l.norm(p ++ "norm1", .{i}, s.d_model, 1e-5),
+                .norm2 = try l.norm(p ++ "norm2", .{i}, s.d_model, 1e-5),
+                .qkv = try l.mat(p ++ "self_attn.in_proj.weight", .{i}, s.d_model),
+                .out = try l.mat(p ++ "self_attn.out_proj.weight", .{i}, s.attn),
+                .up = up,
+                .down = try l.mat(p ++ "linear2.weight", .{i}, up.out),
+                .scale = if (s.scaled) .{ try l.vec(p ++ "layer_scale_1.scale", .{i}, s.d_model), try l.vec(p ++ "layer_scale_2.scale", .{i}, s.d_model) } else null,
+            };
+            if (b.qkv.out != (s.heads + 2 * s.kv) * d or b.out.out != s.d_model or b.down.out != s.d_model) return error.BadWeight;
+            ff = @max(ff, up.out);
         }
-        fn apply(self: @This(), g: *G, x: A) !A {
-            if (self.closure.ctx != null) {
-                if (try compiled.apply(g, self.closure, &.{x}, 1)) |out| return out[0];
+        const freqs = try l.a.alloc(f32, d / 2);
+        for (freqs, 0..) |*f, i| f.* = std.math.pow(f32, s.period, -@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(d / 2)));
+        return .{ .blocks = blocks, .d_model = s.d_model, .heads = s.heads, .kv = s.kv, .d = d, .context = s.context, .freqs = freqs, .exact_gelu = s.exact_gelu, .ff = ff };
+    }
+
+    /// Keys and values `[layer][kv head][cap][d]`, and the scratch of one pass.
+    const Cache = struct {
+        k: []f32,
+        v: []f32,
+        cap: usize,
+        /// Rows held, and the position of the next one.
+        len: usize = 0,
+        pos: usize = 0,
+        normed: []f32,
+        wide: []f32,
+        heads: []f32,
+        scores: []f32,
+        turns: [][2]f32,
+        fn init(a: Allocator, t: *const Transformer, cap: usize) !Cache {
+            const n = t.blocks.len * t.kv * cap * t.d;
+            return .{
+                .cap = cap,
+                .k = try a.alloc(f32, n),
+                .v = try a.alloc(f32, n),
+                .normed = try a.alloc(f32, max_rows * t.d_model),
+                .wide = try a.alloc(f32, max_rows * @max(t.ff, (t.heads + 2 * t.kv) * t.d)),
+                .heads = try a.alloc(f32, max_rows * @max(t.d_model, t.heads * t.d)),
+                .scores = try a.alloc(f32, max_rows * cap),
+                .turns = try a.alloc([2]f32, max_rows * t.d / 2),
+            };
+        }
+        /// Moves the last `keep` rows of every head from `src` to the front of this cache.
+        fn take(c: *Cache, t: *const Transformer, src: *const Cache, keep: usize) void {
+            for (0..t.blocks.len * t.kv) |i| {
+                const from = (i * src.cap + src.len - keep) * t.d;
+                @memmove(c.k[i * c.cap * t.d ..][0 .. keep * t.d], src.k[from..][0 .. keep * t.d]);
+                @memmove(c.v[i * c.cap * t.d ..][0 .. keep * t.d], src.v[from..][0 .. keep * t.d]);
             }
-            return op(g, x);
+            c.pos = src.pos;
+            c.len = keep;
         }
     };
-}
 
-fn elu(g: *G, x: A) !A {
-    const zero = try g.scalar(0, .float32);
-    return g.add(try g.maximum(x, zero), try g.addScalar(try g.exp(try g.minimum(x, zero)), -1));
-}
+    /// `x[rows][d_model]`, in place.
+    fn run(t: *const Transformer, c: *Cache, x: []f32) !void {
+        var i: usize = 0;
+        while (i < x.len) : (i += max_rows * t.d_model) try t.part(c, x[i..@min(x.len, i + max_rows * t.d_model)]);
+    }
 
-const State = struct {
-    lm: Cache = .{},
-    codec: Cache = .{},
-    edges: [14]A = @splat(.{}),
-    latent: A = .{},
-    fn deinit(s: *State) void {
-        s.lm.deinit();
-        s.codec.deinit();
-        for (s.edges) |v| if (v.ctx != null) {
-            _ = mlx.mlx_array_free(v);
+    fn part(t: *const Transformer, c: *Cache, x: []f32) !void {
+        const rows = x.len / t.d_model;
+        if (c.len + rows > c.cap) c.take(t, c, @min(c.len, t.context -| 1));
+        if (c.len + rows > c.cap) return error.ContextFull;
+        const half = t.d / 2;
+        for (0..rows) |r| for (t.freqs, c.turns[r * half ..][0..half]) |f, *turn| {
+            const angle = @as(f32, @floatFromInt(c.pos + r)) * f;
+            turn.* = .{ @cos(angle), @sin(angle) };
         };
-        if (s.latent.ctx != null) _ = mlx.mlx_array_free(s.latent);
+        const normed = c.normed[0..x.len];
+        for (t.blocks, 0..) |*b, layer| {
+            b.norm1.apply(normed, x);
+            b.qkv.mul(c.wide, normed);
+            t.attend(c, layer, rows, b.qkv.out);
+            b.out.mul(normed, c.heads[0 .. rows * t.heads * t.d]);
+            if (b.scale) |s| scaleRows(normed, s[0]);
+            math.add(x, normed);
+
+            b.norm2.apply(normed, x);
+            const wide = c.wide[0 .. rows * b.up.out];
+            b.up.mul(wide, normed);
+            if (t.exact_gelu) math.geluErf(wide) else math.geluTanh(wide);
+            b.down.mul(normed, wide);
+            if (b.scale) |s| scaleRows(normed, s[1]);
+            math.add(x, normed);
+        }
+        c.len += rows;
+        c.pos += rows;
     }
 
-    fn conv(g: *G, l: Layer, comptime part: Str, input: A, edge: ?*A) !A {
-        const w = try l.get(part ++ "weight");
-        if (shape(w).len != 3 or shape(w)[1] < 1) return error.BadWeight;
-        const k = shape(w)[1];
-        var x = input;
-        if (edge) |p| {
-            x = if (p.ctx == null) try g.padAxis(x, 1, k - 1, 0) else try g.concat(&.{ p.*, x }, 1);
-            const len = shape(x)[1];
-            retain(g, p, try g.sliceAxis(x, 1, len - k + 1, len));
+    /// `c.wide` holds each row's heads as Q, K, V; the attended values land in `c.heads`.
+    fn attend(t: *const Transformer, c: *Cache, layer: usize, rows: usize, width: usize) void {
+        const d = t.d;
+        for (0..rows) |r| {
+            const row = c.wide[r * width ..][0..width];
+            for (0..t.heads + t.kv) |h| rotate(row[h * d ..][0..d], c.turns[r * d / 2 ..][0 .. d / 2]);
+            for (0..t.kv) |h| {
+                const at = ((layer * t.kv + h) * c.cap + c.len + r) * d;
+                @memcpy(c.k[at..][0..d], row[(t.heads + h) * d ..][0..d]);
+                @memcpy(c.v[at..][0..d], row[(t.heads + t.kv + h) * d ..][0..d]);
+            }
         }
-        const y = if (k == 1) try g.linear(x, try g.reshape(w, &.{ shape(w)[0], -1 }), null) else try g.conv1d(x, w, 1, 0, 1, 1);
-        return g.add(y, try l.get(part ++ "bias"));
-    }
-
-    // Every decoder transpose kernel spans two strides. Keep the second half
-    // of its last row for the next frame; the bias is applied after overlap.
-    fn overlap(g: *G, y: A, edge: *A, stride: c_int) !A {
-        const n = shape(y)[1] - stride;
-        const body = try g.sliceAxis(y, 1, 0, n);
-        const result = if (edge.ctx == null) body else try g.add(body, try g.padAxis(edge.*, 1, 0, n - stride));
-        retain(g, edge, try g.sliceAxis(y, 1, n, n + stride));
-        return result;
-    }
-    fn decode(s: *State, g: *G, e: *const Model) !A {
-        const w = &e.w;
-        const z = try g.add(try g.mul(s.latent, try weight(w, "flow_lm.emb_std")), try weight(w, "flow_lm.emb_mean"));
-        const proj = try weight(w, "mimi.quantizer.output_proj.weight");
-        if (shape(proj).len < 2) return error.BadWeight;
-        var x = try g.linear(z, try g.reshape(proj, &.{ shape(proj)[0], -1 }), null);
-        if (w.get("mimi.upsample.convtr.convtr.weight")) |us| {
-            if (shape(us).len != 3 or @mod(shape(us)[2], 2) != 0 or shape(us)[2] == 0) return error.BadWeight;
-            const kernel = try g.transpose(us, &.{ 1, 2, 0 });
-            x = try overlap(g, try g.mul(x, kernel), &s.edges[0], @divExact(shape(kernel)[1], 2));
+        const end = c.len + rows;
+        // The oldest key the first row sees. Later rows drop one more each.
+        const first = if (t.context == 0) 0 else (c.len + 1) -| t.context;
+        const n = end - first;
+        for (0..t.heads) |h| {
+            const at = ((layer * t.kv + h * t.kv / t.heads) * c.cap + first) * d;
+            const scores = c.scores[0 .. rows * n];
+            math.product(.{ .rows = rows, .inner = d, .cols = n, .x = c.wide.ptr + h * d, .ldx = width, .w = c.k.ptr + at, .ldw = d, .y = scores.ptr, .ldy = n, .scale = 1 / @sqrt(@as(f32, @floatFromInt(d))), .transposed = true });
+            for (0..rows) |r| {
+                const row = scores[r * n ..][0..n];
+                const hi = c.len + r + 1 - first;
+                const lo = if (t.context == 0) 0 else hi -| t.context;
+                @memset(row[0..lo], 0);
+                @memset(row[hi..], 0);
+                math.softmax(row[lo..hi]);
+            }
+            math.product(.{ .rows = rows, .inner = n, .cols = d, .x = scores.ptr, .ldx = n, .w = c.v.ptr + at, .ldw = d, .y = c.heads.ptr + h * d, .ldy = t.heads * d });
         }
-        if (w.get("mimi.decoder_transformer.input_proj.weight")) |p| x = try g.linear(x, p, null);
-        x = try transformer(e, g, x, &s.codec, true);
-        if (w.get("mimi.decoder_transformer.output_proj.0.weight")) |p| x = try g.linear(x, p, null);
-        const prefix = "mimi.decoder.model.";
-        x = try conv(g, .{ .w = w, .prefix = prefix }, "0.conv.", x, &s.edges[1]);
-        for (e.cfg.mimi.ratios, 0..) |stride, i| {
-            var buf: [192]u8 = undefined;
-            const up = Layer{ .w = w, .prefix = name(prefix ++ "{d}.convtr.", .{3 * i + 2}, &buf) };
-            const kernel = try up.get("weight");
-            if (shape(kernel).len != 3 or shape(kernel)[1] != 2 * stride) return error.BadWeight;
-            const y = try g.convTranspose1d(try e.elu_op.apply(g, x), kernel, stride, 0, 1, 0, 1);
-            x = try g.add(try overlap(g, y, &s.edges[2 + 2 * i], stride), try up.get("bias"));
-            const r = Layer{ .w = w, .prefix = name(prefix ++ "{d}.block.", .{3 * i + 3}, &buf) };
-            const h = try conv(g, r, "1.conv.", try e.elu_op.apply(g, x), &s.edges[3 + 2 * i]);
-            x = try g.add(x, try conv(g, r, "3.conv.", try e.elu_op.apply(g, h), null));
-        }
-        var buf: [192]u8 = undefined;
-        return conv(g, .{ .w = w, .prefix = name(prefix ++ "{d}.", .{3 * e.cfg.mimi.ratios.len + 2}, &buf) }, "conv.", try e.elu_op.apply(g, x), &s.edges[13]);
     }
 };
 
-fn condition(g: *G, e: *const Model, voice: Str) !A {
-    var result = try g.zeros(&.{ 1, 1, e.cfg.flow_lm.d_model }, .float32);
-    for (e.cfg.conditioners) |c| {
-        if (c.name.len > 64) return error.BadCondition;
-        var buf: [192]u8 = undefined;
-        const l = Layer{ .w = &e.w, .prefix = name(conditions ++ "{s}.", .{c.name}, &buf) };
-        const values = if (c.lut) |lut| blk: {
-            if (lut.possible_values.len == 0) return error.BadCondition;
-            const target = if (std.mem.eql(u8, c.name, "num_speakers")) "1" else if (isDefault(voice)) blk2: {
-                if (lut.default_value) |def| for (lut.possible_values) |v| {
-                    if (std.mem.eql(u8, v, def)) break :blk2 v;
-                };
-                break :blk2 lut.possible_values[0];
-            } else voice;
-            const idx = for (lut.possible_values, 0..) |id, i| {
-                if (std.ascii.eqlIgnoreCase(id, target)) break @as(i32, @intCast(i));
-            } else return error.InvalidVoice;
-            const table = try l.get("embed.weight");
-            if (shape(table).len != 2 or idx >= shape(table)[0]) return error.BadCondition;
-            break :blk try g.sliceAxis(table, 0, idx, idx + 1);
-        } else if (c.continuous) |cc| blk: {
-            if (cc.dim > 4096 or cc.dim % 2 != 0) return error.BadCondition;
-            // Zero duration delta: cos(0) followed by sin(0).
-            const sh = &[_]c_int{ 1, cc.dim / 2 };
-            break :blk try g.concat(&.{ try g.ones(sh, .float32), try g.zeros(sh, .float32) }, 1);
-        } else return error.BadCondition;
-        const out = if (e.w.get(name(conditions ++ "{s}.output_proj.weight", .{c.name}, &buf))) |p| try g.linear(values, p, null) else values;
-        result = try g.add(result, out);
+/// Phonon pairs adjacent channels.
+fn rotate(x: []f32, turns: []const [2]f32) void {
+    for (turns, 0..) |t, i| {
+        const a = x[2 * i];
+        const b = x[2 * i + 1];
+        x[2 * i] = a * t[0] - b * t[1];
+        x[2 * i + 1] = a * t[1] + b * t[0];
     }
-    return result;
+}
+
+fn scaleRows(x: []f32, s: []const f32) void {
+    var i: usize = 0;
+    while (i < x.len) : (i += s.len) math.mul(x[i..][0..s.len], s);
+}
+
+/// The flow head: one step from noise to a latent.
+const Flow = struct {
+    const Res = struct { norm: Norm, params: Linear, up: Linear, down: Linear };
+    cond: Linear,
+    in: Linear,
+    res: []const Res,
+    params: Linear,
+    out: Linear,
+    time: ?[]const f32,
+    residual: bool,
+
+    fn load(l: Loader, c: Config, z: usize) !Flow {
+        const cond = try l.linear(net ++ "cond_embed", .{}, z);
+        const w = cond.m.out;
+        const res = try l.a.alloc(Res, c.flow_lm.flow_depth);
+        for (res, 0..) |*r, i| {
+            const p = net ++ "res_blocks.{d}.";
+            const up = try l.linear(p ++ "mlp.0", .{i}, w);
+            r.* = .{ .norm = try l.norm(p ++ "in_ln", .{i}, w, 1e-6), .params = try l.linear(p ++ "adaLN_modulation.1", .{i}, w), .up = up, .down = try l.linear(p ++ "mlp.2", .{i}, up.m.out) };
+            if (r.params.m.out != 3 * w or up.m.out != w or r.down.m.out != w) return error.BadWeight;
+        }
+        const self = Flow{
+            .cond = cond,
+            .in = try l.linear(net ++ "input_proj", .{}, c.flow_lm.ldim),
+            .res = res,
+            .params = try l.linear(net ++ "final_layer.adaLN_modulation.1", .{}, w),
+            .out = try l.linear(net ++ "final_layer.linear", .{}, w),
+            .time = if (c.flow_lm.flow_type == .lsd) try timeEmbedding(l, w) else null,
+            .residual = c.flow_lm.flow_type != .drifting,
+        };
+        if (w > 2048 or self.in.m.out != w or self.params.m.out != 2 * w or self.out.m.out != c.flow_lm.ldim) return error.BadWeight;
+        return self;
+    }
+
+    fn run(f: *const Flow, latent: []f32, z: []const f32, noise: []const f32) void {
+        const w = f.cond.m.out;
+        var bufs: [4][2048]f32 = undefined;
+        const y = bufs[0][0..w];
+        const x = bufs[1][0..w];
+        const h = bufs[2][0..w];
+        const g = bufs[3][0..w];
+        var params: [3 * 2048]f32 = undefined;
+        f.cond.apply(y, z);
+        if (f.time) |t| math.add(y, t);
+        math.silu(y);
+        f.in.apply(x, noise);
+        for (f.res) |*r| {
+            r.params.apply(&params, y);
+            r.norm.apply(h, x);
+            modulate(h, params[0..w], params[w..][0..w]);
+            r.up.apply(g, h);
+            math.silu(g);
+            r.down.apply(h, g);
+            math.mul(h, params[2 * w ..][0..w]);
+            math.add(x, h);
+        }
+        f.params.apply(&params, y);
+        math.standardize(h, x, 1e-6);
+        modulate(h, params[0..w], params[w..][0..w]);
+        f.out.apply(latent, h);
+        if (f.residual) math.add(latent, noise);
+    }
+
+    fn modulate(x: []f32, shift: []const f32, scale: []const f32) void {
+        for (x, shift, scale) |*v, a, b| v.* = a + v.* * (b + 1);
+    }
+
+    /// The mean of the embeddings of times 0 and 1, the ends of the single step.
+    fn timeEmbedding(l: Loader, w: usize) ![]const f32 {
+        const sum = try l.a.alloc(f32, w);
+        @memset(sum, 0);
+        for (0..2) |i| {
+            const p = net ++ "time_embed.{d}.";
+            const freqs = try (l.get(p ++ "freqs", .{i}) orelse return error.MissingWeight).read(l.temp);
+            const up = try l.linear(p ++ "mlp.0", .{i}, 2 * freqs.len);
+            const down = try l.linear(p ++ "mlp.2", .{i}, up.m.out);
+            const alpha = try l.vec(p ++ "mlp.3.alpha", .{i}, w);
+            if (down.m.out != w) return error.BadWeight;
+            const x = try l.temp.alloc(f32, 2 * freqs.len);
+            for (freqs, 0..) |f, j| {
+                const phase = f * @as(f32, @floatFromInt(i));
+                x[j] = @cos(phase);
+                x[freqs.len + j] = @sin(phase);
+            }
+            const h = try l.temp.alloc(f32, up.m.out);
+            up.apply(h, x);
+            math.silu(h);
+            const y = try l.temp.alloc(f32, w);
+            down.apply(y, h);
+            var square: f32 = 0;
+            for (y) |v| square += v * v;
+            const rms = @sqrt(square / @as(f32, @floatFromInt(w)) + 1e-5);
+            for (sum, y, alpha) |*s, v, k| s.* += 0.5 * v * k / rms;
+        }
+        return sum;
+    }
+};
+
+/// Mimi: one latent to one frame of samples.
+const Decoder = struct {
+    /// A causal convolution, `[taps][in][out]`.
+    const Conv = struct {
+        w: []const f32,
+        bias: []const f32,
+        in: usize,
+        out: usize,
+        fn load(l: Loader, comptime fmt: Str, args: anytype, in: usize) !Conv {
+            const t = l.get(fmt ++ ".weight", args) orelse return error.MissingWeight;
+            if (t.rank != 3 or t.shape[1] != in) return error.BadWeight;
+            const w = try l.reorder(t, 0, 1, 2);
+            return .{ .w = w.w, .bias = try l.vec(fmt ++ ".bias", args, t.shape[0]), .in = in, .out = t.shape[0] };
+        }
+        fn taps(c: Conv) usize {
+            return c.w.len / (c.in * c.out);
+        }
+        fn edge(c: Conv) usize {
+            return (c.taps() - 1) * c.in;
+        }
+        /// `y[rows][out]` from `x[rows][in]`, whose buffer has room for `past` before it. `past` holds the rows
+        /// before `x` and takes its last ones.
+        fn run(c: Conv, y: []f32, x: []f32, past: []f32) void {
+            const all = x.ptr - past.len;
+            @memcpy(all[0..past.len], past);
+            @memcpy(past, all[x.len..][0..past.len]);
+            const rows = x.len / c.in;
+            math.fillRows(y[0 .. rows * c.out], c.bias);
+            for (0..c.taps()) |t| {
+                const m = Mat{ .w = c.w[t * c.in * c.out ..][0 .. c.in * c.out], .in = c.in, .out = c.out };
+                m.mulAdd(y, all[t * c.in ..][0..x.len]);
+            }
+        }
+    };
+    /// A transposed convolution whose kernel spans two strides, `[in][2 · stride · out]`.
+    const Up = struct {
+        m: Mat,
+        bias: []const f32,
+        /// `y[rows · stride][out]`: each row's first half over the last row's second, which `past` carries.
+        fn run(u: Up, y: []f32, x: []const f32, past: []f32, wide: []f32) void {
+            const rows = x.len / u.m.in;
+            u.m.mul(wide, x);
+            const half = u.m.out / 2;
+            for (0..rows) |r| {
+                const now = wide[2 * r * half ..][0..half];
+                const before = if (r == 0) past else wide[(2 * r - 1) * half ..][0..half];
+                var i: usize = 0;
+                while (i < half) : (i += u.bias.len) {
+                    for (y[r * half + i ..][0..u.bias.len], now[i..][0..u.bias.len], before[i..][0..u.bias.len], u.bias) |*o, p, q, k| o.* = p + q + k;
+                }
+            }
+            @memcpy(past, wide[(2 * rows - 1) * half ..][0..half]);
+        }
+    };
+    const Stage = struct { up: Up, conv: Conv, down: Linear };
+    std_: []const f32,
+    mean: []const f32,
+    proj: Mat,
+    /// Depthwise `[taps][dimension]`, spanning two strides; null = one row a frame.
+    spread: ?[]const f32,
+    rows: usize,
+    in: ?Mat,
+    transformer: Transformer,
+    out: ?Mat,
+    first: Conv,
+    stages: []const Stage,
+    last: Conv,
+    /// Floats carried between frames, in the largest of a convolution's, and in one frame's largest signal and
+    /// upsampler product.
+    edges: usize,
+    pad: usize,
+    signal: usize,
+    wide: usize,
+
+    fn load(l: Loader, c: Config) !Decoder {
+        const m = c.mimi;
+        const inner: usize = m.transformer_d_model orelse m.dimension;
+        const spread = l.get("mimi.upsample.convtr.convtr.weight", .{});
+        const self_rows: usize = if (spread) |s| s.shape[2] / 2 else 1;
+        var rows: usize = hop;
+        for (m.ratios) |r| rows /= r;
+        const proj = try l.mat("mimi.quantizer.output_proj.weight", .{}, c.flow_lm.ldim);
+        if (rows != self_rows or rows * batch > max_rows or proj.out != m.dimension) return error.BadWeight;
+        if (spread) |s| if (s.shape[0] != m.dimension or s.shape[1] != 1 or s.shape[2] != 2 * rows) return error.BadWeight;
+        const in: ?Mat = if (l.get("mimi.decoder_transformer.input_proj.weight", .{}) != null) try l.mat("mimi.decoder_transformer.input_proj.weight", .{}, m.dimension) else null;
+        const out: ?Mat = if (l.get("mimi.decoder_transformer.output_proj.0.weight", .{}) != null) try l.mat("mimi.decoder_transformer.output_proj.0.weight", .{}, inner) else null;
+        if ((if (in) |p| p.out else m.dimension) != inner) return error.BadWeight;
+        const first = try Conv.load(l, "mimi.decoder.model.0.conv", .{}, if (out) |p| p.out else inner);
+        const stages = try l.a.alloc(Stage, m.ratios.len);
+        var edges = (if (spread != null) rows * m.dimension else 0) + first.edge();
+        var pad = first.edge();
+        var signal = rows * @max(m.dimension, inner, first.in, first.out);
+        var most: usize = 0;
+        var width = first.out;
+        for (stages, m.ratios, 0..) |*s, stride, i| {
+            const t = l.get("mimi.decoder.model.{d}.convtr.weight", .{3 * i + 2}) orelse return error.MissingWeight;
+            if (t.rank != 3 or t.shape[0] != width or t.shape[2] != 2 * @as(usize, stride)) return error.BadWeight;
+            const wide = try l.reorder(t, 1, 2, 0);
+            most = @max(most, rows * wide.out);
+            rows *= stride;
+            width = t.shape[1];
+            const conv = try Conv.load(l, "mimi.decoder.model.{d}.block.1.conv", .{3 * i + 3}, width);
+            s.* = .{
+                .up = .{ .m = wide, .bias = try l.vec("mimi.decoder.model.{d}.convtr.bias", .{3 * i + 2}, width) },
+                .conv = conv,
+                .down = try l.linear("mimi.decoder.model.{d}.block.3.conv", .{3 * i + 3}, conv.out),
+            };
+            if (s.down.m.out != width) return error.BadWeight;
+            edges += stride * width + conv.edge();
+            pad = @max(pad, conv.edge());
+            signal = @max(signal, rows * width);
+            most = @max(most, rows * conv.out);
+        }
+        const last = try Conv.load(l, "mimi.decoder.model.{d}.conv", .{3 * m.ratios.len + 2}, width);
+        if (last.out != 1) return error.BadWeight;
+        return .{
+            .std_ = try l.vec("flow_lm.emb_std", .{}, c.flow_lm.ldim),
+            .mean = try l.vec("flow_lm.emb_mean", .{}, c.flow_lm.ldim),
+            .proj = proj,
+            .spread = if (spread) |s| (try l.reorder(s, 0, 1, 2)).w else null,
+            .rows = self_rows,
+            .in = in,
+            .transformer = try .load(l, "mimi.decoder_transformer.transformer.layers.", .{ .layers = m.transformer_num_layers, .d_model = inner, .attn = inner, .heads = m.transformer_num_heads, .kv = m.transformer_num_heads, .context = m.transformer_context, .period = m.transformer_max_period, .exact_gelu = m.gelu == .erf, .scaled = true }),
+            .out = out,
+            .first = first,
+            .stages = stages,
+            .last = last,
+            .edges = edges + last.edge(),
+            .pad = @max(pad, last.edge()),
+            .signal = signal,
+            .wide = most,
+        };
+    }
+
+    const State = struct {
+        cache: Transformer.Cache,
+        edges: []f32,
+        signals: [2][]f32,
+        wide: []f32,
+        fn init(a: Allocator, d: *const Decoder) !State {
+            var s = State{
+                .cache = try .init(a, &d.transformer, 2 * d.transformer.context + max_rows),
+                .edges = try a.alloc(f32, d.edges),
+                .signals = undefined,
+                .wide = try a.alloc(f32, batch * d.wide),
+            };
+            for (&s.signals) |*w| w.* = try a.alloc(f32, d.pad + batch * d.signal);
+            s.reset();
+            return s;
+        }
+        fn reset(s: *State) void {
+            s.cache.len = 0;
+            s.cache.pos = 0;
+            @memset(s.edges, 0);
+        }
+    };
+
+    /// `pcm[n][hop]` from `latents[n][..]`, `n` at most `batch`.
+    fn run(d: *const Decoder, s: *State, latents: []const f32, pcm: []f32) !void {
+        var x = s.signals[0][d.pad..];
+        var y = s.signals[1][d.pad..];
+        var edges = s.edges;
+        const take = struct {
+            fn f(all: *[]f32, n: usize) []f32 {
+                defer all.* = all.*[n..];
+                return all.*[0..n];
+            }
+        }.f;
+        const n = latents.len / d.proj.in;
+        var z: [batch * 256]f32 = undefined;
+        for (0..n) |i| for (z[i * d.mean.len ..][0..d.mean.len], latents[i * d.mean.len ..][0..d.mean.len], d.std_, d.mean) |*v, a, b, c| {
+            v.* = a * b + c;
+        };
+        const dim = d.proj.out;
+        var rows = n * d.rows;
+        if (d.spread) |kernel| {
+            d.proj.mul(y, z[0..latents.len]);
+            const past = take(&edges, d.rows * dim);
+            for (0..n) |i| for (0..d.rows) |r| {
+                for (x[(i * d.rows + r) * dim ..][0..dim], past[r * dim ..][0..dim], y[i * dim ..][0..dim], kernel[r * dim ..][0..dim], kernel[(d.rows + r) * dim ..][0..dim]) |*out, *p, v, k0, k1| {
+                    out.* = v * k0 + p.*;
+                    p.* = v * k1;
+                }
+            };
+        } else d.proj.mul(x, z[0..latents.len]);
+        if (d.in) |p| {
+            p.mul(y, x[0 .. rows * dim]);
+            std.mem.swap([]f32, &x, &y);
+        }
+        const inner = d.transformer.d_model;
+        try d.transformer.run(&s.cache, x[0 .. rows * inner]);
+        if (d.out) |p| {
+            p.mul(y, x[0 .. rows * inner]);
+            std.mem.swap([]f32, &x, &y);
+        }
+        d.first.run(y, x[0 .. rows * d.first.in], take(&edges, d.first.edge()));
+        std.mem.swap([]f32, &x, &y);
+        for (d.stages) |*g| {
+            const in = x[0 .. rows * g.up.m.in];
+            math.elu(in, in);
+            g.up.run(y, in, take(&edges, g.up.m.out / 2), s.wide);
+            rows *= g.up.m.out / 2 / g.conv.in;
+            std.mem.swap([]f32, &x, &y);
+
+            const sum = x[0 .. rows * g.conv.in];
+            const act = y[0..sum.len];
+            math.elu(act, sum);
+            const hidden = s.wide[0 .. rows * g.conv.out];
+            g.conv.run(hidden, act, take(&edges, g.conv.edge()));
+            math.elu(hidden, hidden);
+            math.addRows(sum, g.down.bias);
+            g.down.m.mulAdd(sum, hidden);
+        }
+        const in = x[0 .. rows * d.last.in];
+        math.elu(in, in);
+        d.last.run(pcm, in, edges);
+    }
+};
+
+/// A conditioner added to every row: one row per value, already projected to the model's width.
+const Condition = struct {
+    name: Str,
+    values: []const Str,
+    default: usize,
+    rows: []const f32,
+
+    fn load(l: Loader, c: @typeInfo(@FieldType(Config, "conditioners")).pointer.child, d_model: usize) !Condition {
+        if (c.name.len > 64) return error.BadCondition;
+        var self = Condition{ .name = c.name, .values = &.{}, .default = 0, .rows = undefined };
+        const table: weights.Tensor = if (c.lut) |lut| blk: {
+            if (lut.possible_values.len == 0) return error.BadCondition;
+            self.values = lut.possible_values;
+            if (lut.default_value) |def| for (lut.possible_values, 0..) |v, i| {
+                if (std.mem.eql(u8, v, def)) self.default = i;
+            };
+            const t = l.get(conditions ++ "{s}.embed.weight", .{c.name}) orelse return error.MissingWeight;
+            if (t.rank != 2 or t.shape[0] < lut.possible_values.len) return error.BadCondition;
+            break :blk t;
+        } else if (c.continuous) |cc| blk: {
+            if (cc.dim == 0 or cc.dim > 4096 or cc.dim % 2 != 0) return error.BadCondition;
+            // Zero duration delta: cos(0) followed by sin(0).
+            const zero = try l.temp.alloc(f32, cc.dim);
+            @memset(zero[0 .. cc.dim / 2], 1);
+            @memset(zero[cc.dim / 2 ..], 0);
+            break :blk .{ .shape = .{ 1, cc.dim, 1 }, .rank = 2, .raw = std.mem.sliceAsBytes(zero) };
+        } else return error.BadCondition;
+        self.rows = try projected(l, table, conditions ++ "{s}.output_proj.weight", .{c.name}, d_model);
+        return self;
+    }
+
+    fn row(c: *const Condition, voice: Str, d_model: usize) ![]const f32 {
+        const target = if (std.mem.eql(u8, c.name, "num_speakers")) "1" else voice;
+        const i = if (c.values.len == 0 or isDefault(target)) c.default else for (c.values, 0..) |id, i| {
+            if (std.ascii.eqlIgnoreCase(id, target)) break i;
+        } else return error.InvalidVoice;
+        return c.rows[i * d_model ..][0..d_model];
+    }
+};
+
+/// `t [n, dim]` through the projection of that name, when the pack has one.
+fn projected(l: Loader, t: weights.Tensor, comptime fmt: Str, args: anytype, width: usize) ![]const f32 {
+    if (l.get(fmt, args) == null) return if (t.shape[1] == width) t.read(l.a) else error.BadWeight;
+    const m = try l.mat(fmt, args, t.shape[1]);
+    if (m.out != width) return error.BadWeight;
+    const out = try l.a.alloc(f32, t.shape[0] * width);
+    m.mul(out, try t.read(l.temp));
+    return out;
 }
 
 fn isDefault(v: Str) bool {
@@ -365,224 +690,248 @@ fn isDefault(v: Str) bool {
 pub const Model = struct {
     arena: std.heap.ArenaAllocator,
     path: Str,
-    w: Weights,
     cfg: Config,
     tok: Tokenizer,
-    stream: ops.Stream,
-    time: A = .{},
-    voice: A = .{},
-    primed: Cache = .{},
-    sampler: compiled.Closure = .{ .ctx = null },
-    gelu_op: Activation(gelu.geluErf) = .{},
-    elu_op: Activation(elu) = .{},
-    pub fn init(path: Str, stream: ops.Stream) !Model {
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer arena.deinit();
-        const a = arena.allocator();
+    lm: Transformer,
+    flow: Flow,
+    decoder: Decoder,
+    conditioners: []const Condition,
+    /// Text rows, and those that open every prompt.
+    embed: []const f32,
+    text_sink: []const f32,
+    voice_proj: ?Mat,
+    voice_sink: []const f32,
+    bos: []const f32,
+    latent_in: Mat,
+    norm: Norm,
+    z_proj: ?Mat,
+    eos: Linear,
+    /// The default voice's keys and values.
+    primed: ?Transformer.Cache = null,
+
+    pub fn init(self: *Model, path: Str) !void {
+        self.* = undefined;
+        self.arena = .init(gpa);
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        // Pages go straight back to the system, unlike a freed malloc block.
+        var temp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer temp.deinit();
         const io = std.Io.Threaded.global_single_threaded.io();
         var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
         defer dir.close(io);
         const json = try dir.readFileAlloc(io, "config.json", a, .limited(256 * 1024));
-        const cfg = try std.json.parseFromSliceLeaky(Config, a, json, .{ .ignore_unknown_fields = true });
-        try cfg.validate();
-        const tok = try Tokenizer.parse(a, try dir.readFileAlloc(io, "tokenizer.json", a, .limited(8 << 20)), cfg.flow_lm.n_bins);
-        var w = try load.loadWeightsFile(gpa, path, "model.safetensors");
-        errdefer w.deinit();
-        try canonicalize(&w, a);
-        var g = G.init(gpa, stream);
-        defer g.deinit();
-        var it = w.map.iterator();
-        const tensors = try a.alloc(A, w.count());
-        for (tensors) |*arr| {
-            const entry = it.next().?;
-            const k = entry.key_ptr.*;
-            const v = entry.value_ptr;
-            if (ops.dtype(v.*) != .float32) retain(&g, v, try g.astype(v.*, .float32));
-            // MLX uses channels-last kernels. Reorder once, before the first frame.
-            if (std.mem.startsWith(u8, k, "mimi.decoder.model.") and std.mem.endsWith(u8, k, ".weight")) {
-                if (shape(v.*).len != 3) return error.BadWeight;
-                const order: []const c_int = if (std.mem.endsWith(u8, k, ".convtr.weight")) &.{ 1, 2, 0 } else &.{ 0, 2, 1 };
-                retain(&g, v, try g.contiguous(try g.transpose(v.*, order)));
-            }
-            arr.* = v.*;
-        }
-        try ops.evalMany(tensors);
-        const owned_path = try a.dupe(u8, path);
-        var self = Model{ .arena = arena, .path = owned_path, .w = w, .cfg = cfg, .tok = tok, .stream = stream };
-        if (cfg.flow_lm.flow_type == .lsd) {
-            const t = try timeEmbedding(&g, &w);
-            try ops.eval(t);
-            self.time = g.escape(t);
-        }
-        errdefer if (self.time.ctx != null) {
-            _ = mlx.mlx_array_free(self.time);
-        };
+        self.path = try a.dupe(u8, path);
+        self.cfg = try std.json.parseFromSliceLeaky(Config, a, json, .{ .ignore_unknown_fields = true });
+        try self.cfg.validate();
+        const f = self.cfg.flow_lm;
+        self.tok = try Tokenizer.parse(a, try dir.readFileAlloc(io, "tokenizer.json", a, .limited(8 << 20)), f.n_bins);
+        const tensors = try weights.Tensors.open(temp.allocator(), io, dir, "model.safetensors", canonical);
+        const l = Loader{ .a = a, .temp = temp.allocator(), .t = &tensors };
+        self.lm = try .load(l, "flow_lm.transformer.layers.", .{ .layers = f.num_layers, .d_model = f.d_model, .attn = f.attn_dim orelse f.d_model, .heads = f.num_heads, .kv = f.num_kv_heads orelse f.num_heads, .context = 0, .period = f.max_period, .exact_gelu = f.gelu == .erf, .scaled = false });
+        self.norm = try l.norm("flow_lm.out_norm", .{}, f.d_model, 1e-5);
+        self.z_proj = if (l.get("flow_lm.z_proj.weight", .{}) != null) try l.mat("flow_lm.z_proj.weight", .{}, f.d_model) else null;
+        const z = if (self.z_proj) |p| p.out else f.d_model;
+        if (z > 2048) return error.BadWeight;
+        self.eos = try l.linear("flow_lm.out_eos", .{}, z);
+        self.flow = try .load(l, self.cfg, z);
+        self.decoder = try .load(l, self.cfg);
+        self.bos = try l.vec("flow_lm.bos_emb", .{}, f.ldim);
+        self.latent_in = try l.mat("flow_lm.input_linear.weight", .{}, f.ldim);
+        const text = l.get(conditions ++ "transcript_in_segment.embed.weight", .{}) orelse return error.MissingWeight;
+        if (text.rank != 2 or text.shape[0] < f.n_bins or self.eos.m.out != 1 or self.latent_in.out != f.d_model) return error.BadWeight;
+        self.embed = try projected(l, text, conditions ++ "transcript_in_segment.output_proj.weight", .{}, f.d_model);
+        self.text_sink = try sink(l, "transcript_in_segment", f.d_model);
+        self.voice_sink = try sink(l, "speaker_wavs", f.d_model);
+        const speaker = conditions ++ "speaker_wavs.output_proj.weight";
+        self.voice_proj = if (l.get(speaker, .{})) |t| try l.mat(speaker, .{}, t.shape[1]) else null;
+        const conditioners = try a.alloc(Condition, self.cfg.conditioners.len);
+        for (conditioners, self.cfg.conditioners) |*out, c| out.* = try .load(l, c, f.d_model);
+        self.conditioners = conditioners;
+        self.primed = null;
         const has_voice = if (dir.access(io, "default-voice.safetensors", .{})) true else |_| false;
-        if (self.speakers() or has_voice) {
-            const voice = try self.loadVoice(&g, "default-voice.safetensors");
-            try ops.eval(voice);
-            self.voice = g.escape(voice);
-            errdefer _ = mlx.mlx_array_free(self.voice);
-            errdefer self.primed.deinit();
-            const h = try transformer(&self, &g, self.voice, &self.primed, false);
-            try ops.eval(h);
+        if (self.voice_proj != null or has_voice) {
+            const rows = try self.loadVoice(temp.allocator(), "default-voice.safetensors");
+            var primed = try Transformer.Cache.init(a, &self.lm, rows.len / f.d_model);
+            try self.lm.run(&primed, rows);
+            self.primed = primed;
         }
-        self.gelu_op = .init(stream);
-        self.elu_op = .init(stream);
-        return self;
     }
-    fn speakers(e: *const Model) bool {
-        return e.w.get(conditions ++ "speaker_wavs.output_proj.weight") != null;
+
+    fn sink(l: Loader, comptime which: Str, d_model: usize) ![]const f32 {
+        const t = l.get(conditions ++ which ++ ".sink", .{}) orelse return &.{};
+        if (t.rank != 3 or t.shape[0] != 1 or t.shape[1] > 512 or t.shape[2] != d_model) return error.BadWeight;
+        return t.read(l.a);
     }
-    fn loadVoice(e: *const Model, g: *G, rel: Str) !A {
-        var voice = load.loadWeightsFile(gpa, e.path, rel) catch return error.InvalidVoice;
-        defer voice.deinit();
-        const latent = voice.get("speaker_wavs");
-        var v = latent orelse voice.get("emb") orelse voice.get("audio_prompt") orelse return error.InvalidVoice;
-        v = try g.astype(v, .float32);
-        if (shape(v).len == 2) v = try g.expandDims(v, 0);
-        if (shape(v).len != 3 or shape(v)[0] != 1) return error.InvalidVoice;
-        if (latent != null) {
-            const p = try weight(&e.w, conditions ++ "speaker_wavs.output_proj.weight");
-            if (shape(p).len != 2 or shape(v)[1] != shape(p)[1]) return error.InvalidVoice;
-            v = try g.linear(try g.transpose(v, &.{ 0, 2, 1 }), p, null);
+
+    /// A voice file as prompt rows.
+    fn loadVoice(e: *const Model, a: Allocator, rel: Str) ![]f32 {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var dir = std.Io.Dir.cwd().openDir(io, e.path, .{}) catch return error.InvalidVoice;
+        defer dir.close(io);
+        const file = weights.Tensors.open(a, io, dir, rel, null) catch |err| return if (err == error.OutOfMemory) err else error.InvalidVoice;
+        const latent = file.map.get("speaker_wavs");
+        const t = latent orelse file.map.get("emb") orelse file.map.get("audio_prompt") orelse return error.InvalidVoice;
+        const s = switch (t.rank) {
+            2 => [2]usize{ t.shape[0], t.shape[1] },
+            3 => if (t.shape[0] == 1) [2]usize{ t.shape[1], t.shape[2] } else return error.InvalidVoice,
+            else => return error.InvalidVoice,
+        };
+        const d = e.cfg.flow_lm.d_model;
+        const n = if (latent != null) s[1] else s[0];
+        if (n < 1 or n > 512) return error.InvalidVoice;
+        const out = try a.alloc(f32, e.voice_sink.len + n * d);
+        @memcpy(out[0..e.voice_sink.len], e.voice_sink);
+        const rows = out[e.voice_sink.len..];
+        if (latent == null) {
+            if (s[1] != d) return error.InvalidVoice;
+            for (rows, 0..) |*v, i| v.* = t.at(i);
+        } else {
+            // Latents are [channels, frames].
+            const p = e.voice_proj orelse return error.InvalidVoice;
+            if (s[0] != p.in or p.out != d) return error.InvalidVoice;
+            const x = try a.alloc(f32, n * p.in);
+            for (0..n) |i| for (0..p.in) |j| {
+                x[i * p.in + j] = t.at(j * n + i);
+            };
+            p.mul(rows, x);
         }
-        if (shape(v)[1] < 1 or shape(v)[1] > 512 or shape(v)[2] != e.cfg.flow_lm.d_model) return error.InvalidVoice;
-        if (e.w.get(conditions ++ "speaker_wavs.sink")) |prefix| v = try g.concat(&.{ prefix, v }, 1);
-        return v;
+        return out;
     }
+
     pub fn deinit(e: *Model) void {
-        if (e.time.ctx != null) _ = mlx.mlx_array_free(e.time);
-        compiled.free(&e.sampler);
-        compiled.free(&e.gelu_op.closure);
-        compiled.free(&e.elu_op.closure);
-        e.primed.deinit();
-        if (e.voice.ctx != null) _ = mlx.mlx_array_free(e.voice);
-        e.w.deinit();
         e.arena.deinit();
     }
 
-    const Sampler = struct { model: *const Model };
-    fn sampleGraph(ptr: *const Sampler, inputs: []const A, out: *[1]A) !void {
-        const e = ptr.model;
-        var g = G.init(gpa, e.stream);
-        defer g.deinit();
-        out[0] = g.escape(try flow(e, &g, inputs[0], inputs[1]));
-    }
-    fn sample(e: *Model, g: *G, z: A, noise: A) !A {
-        if (e.sampler.ctx != null) {
-            if (try compiled.apply(g, e.sampler, &.{ z, noise }, 1)) |out| return out[0];
-        }
-        return flow(e, g, z, noise);
-    }
-    /// One utterance. Only immutable weights and compiled ops are shared.
+    /// One utterance, on one thread at a time.
     pub const Stream = struct {
         arena: std.heap.ArenaAllocator,
-        graph: G,
-        prompt: A = .{},
-        sum: A = .{},
-        tokens: []const i32 = &.{},
-        ids: []const i32 = &.{},
+        cache: Transformer.Cache,
+        decoder: Decoder.State,
+        /// Rows of the voice, which every chunk starts from.
+        voice_rows: usize = 0,
+        sum: []f32,
+        prompt: []f32,
+        latent: [256]f32 = undefined,
+        /// Frames decoded by one tick.
+        pcm: []f32,
+        tokens: []const i32,
         temp: f32,
         prng: std.Random.DefaultPrng,
-        state: State = .{},
         tail: usize = 0,
         stop: usize = 0,
         index: usize = 0,
 
-        pub fn init(self: *Stream, e: *Model, text: Str, voice: Str, temperature: f32, seed: u64) !void {
-            self.* = .{ .arena = .init(gpa), .graph = .init(gpa, e.stream), .temp = temperature, .prng = .init(seed) };
-            errdefer self.deinit();
-            const a = self.arena.allocator();
-            const g = &self.graph;
-            var prompt = e.voice;
-            if (prompt.ctx == null and !isDefault(voice)) {
-                for (e.cfg.conditioners) |c| {
+        pub fn init(self: *Stream, e: *const Model, text: Str, voice: Str, temperature: f32, seed: u64) !void {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            errdefer arena.deinit();
+            const a = arena.allocator();
+            const d = e.cfg.flow_lm.d_model;
+            var named: ?[]f32 = null;
+            if (!isDefault(voice)) {
+                if (e.primed != null) {
+                    if (voice.len > 96) return error.InvalidVoice;
+                    for (voice) |b| if (!std.ascii.isAlphanumeric(b) and b != '_' and b != '-') return error.InvalidVoice;
+                    named = try e.loadVoice(a, try std.fmt.allocPrint(a, "voices/{s}.safetensors", .{voice}));
+                } else for (e.conditioners) |c| {
                     if (std.mem.eql(u8, c.name, "voice_name")) break;
                 } else return error.InvalidVoice;
             }
-            if (prompt.ctx != null and !isDefault(voice)) {
-                if (voice.len > 96) return error.InvalidVoice;
-                for (voice) |b| if (!std.ascii.isAlphanumeric(b) and b != '_' and b != '-') return error.InvalidVoice;
-                prompt = try e.loadVoice(g, try std.fmt.allocPrint(a, "voices/{s}.safetensors", .{voice}));
-            }
-            const sum = try condition(g, e, voice);
+            const sum = try a.alloc(f32, d);
+            @memset(sum, 0);
+            for (e.conditioners) |*c| math.add(sum, try c.row(voice, d));
             const tokens = try e.tok.encode(a, text);
-            if (e.sampler.ctx == null and mlx.streamOnGpuDevice(e.stream)) e.sampler = compiled.compile(Sampler, .{ .model = e }, 1, sampleGraph, false);
-
-            self.tokens = tokens;
-            self.prompt = prompt;
-            self.sum = sum;
+            const voice_rows = if (named) |rows| rows.len / d else if (e.primed) |p| p.len else 0;
+            const opening = e.text_sink.len / d + max_text + 1;
+            self.* = .{
+                .arena = undefined,
+                .cache = try .init(a, &e.lm, voice_rows + opening + frames(max_text)),
+                .decoder = try .init(a, &e.decoder),
+                .voice_rows = voice_rows,
+                .sum = sum,
+                .prompt = try a.alloc(f32, opening * d),
+                .pcm = try a.alloc(f32, batch * hop),
+                .tokens = tokens,
+                .temp = temperature,
+                .prng = .init(seed),
+            };
+            if (named) |rows| try e.lm.run(&self.cache, rows) else if (e.primed) |*p| self.cache.take(&e.lm, p, p.len);
+            self.arena = arena;
         }
         pub fn deinit(self: *Stream) void {
-            self.state.deinit();
-            self.graph.deinit();
             self.arena.deinit();
         }
-        pub fn tick(self: *Stream, e: *Model, sink: anytype) !bool {
-            if (sink.cancelled()) return error.Cancelled;
-            const prompt = self.prompt;
-            const state = &self.state;
-            const use_prefix = prompt.ctx != null and prompt.ctx == e.voice.ctx;
+
+        /// Speaks a chunk's first frame, or the next `batch`; false after the last.
+        pub fn tick(self: *Stream, e: *const Model, sinks: anytype) !bool {
+            if (sinks.cancelled()) return error.Cancelled;
+            var ids: []const i32 = &.{};
+            const width = e.bos.len;
             if (self.index == self.stop) {
                 if (self.tokens.len == 0) return false;
-                state.deinit();
-                state.* = .{};
                 const part = e.tok.chunk(self.tokens);
-                self.ids = self.tokens[0..part.len];
+                ids = self.tokens[0..part.len];
                 self.tokens = self.tokens[part.len..];
                 self.index = 0;
-                self.stop = (part.len * 25 + 5) / 6 + 25;
+                self.stop = frames(part.len);
                 self.tail = part.tail;
-                if (use_prefix) {
-                    state.lm.offset = e.primed.offset;
-                    for (e.primed.slots, &state.lm.slots) |src, *dst| if (src.ctx != null) {
-                        dst.* = mlx.mlx_array_new();
-                        try mlx.check(mlx.mlx_array_set(dst, src));
-                    };
+                self.cache.len = self.voice_rows;
+                self.cache.pos = self.voice_rows;
+                self.decoder.reset();
+                @memcpy(self.latent[0..width], e.bos);
+            }
+            var latents: [batch * 256]f32 = undefined;
+            var n: usize = 0;
+            while (n < @as(usize, if (ids.len != 0) 1 else batch) and self.index < self.stop) : (n += 1) {
+                if (try self.nextLatent(e, ids)) self.stop = @min(self.stop, self.index + self.tail + 1);
+                @memcpy(latents[n * width ..][0..width], self.latent[0..width]);
+                self.index += 1;
+            }
+            const pcm = self.pcm[0 .. n * hop];
+            try e.decoder.run(&self.decoder, latents[0 .. n * width], pcm);
+            for (pcm) |v| if (!std.math.isFinite(v)) return error.BadFrame;
+            // Match Gradium's 20 ms raised-cosine fade at each decoder reset.
+            if (ids.len != 0) for (pcm[0..480], 0..) |*v, j| {
+                v.* *= 0.5 - 0.5 * @cos(std.math.pi * (@as(f32, @floatFromInt(j)) / 480));
+            };
+            for (0..n) |i| {
+                if (i != 0 and sinks.cancelled()) return error.Cancelled;
+                try sinks.send(pcm[i * hop ..][0..hop]);
+            }
+            return self.index < self.stop or self.tokens.len != 0;
+        }
+
+        /// Replaces `latent` with the next one. `ids` opens a chunk. True once the text is spoken.
+        fn nextLatent(self: *Stream, e: *const Model, ids: []const i32) !bool {
+            const d = e.cfg.flow_lm.d_model;
+            const latent = self.latent[0..e.bos.len];
+            var n: usize = 0;
+            if (ids.len != 0) {
+                @memcpy(self.prompt[0..e.text_sink.len], e.text_sink);
+                n = e.text_sink.len;
+                for (ids) |id| {
+                    @memcpy(self.prompt[n..][0..d], e.embed[@as(usize, @intCast(id)) * d ..][0..d]);
+                    n += d;
                 }
             }
-            const ids = self.ids;
-            const i = self.index;
-            const f = e.cfg.flow_lm;
-            const lm = Layer{ .w = &e.w, .prefix = "flow_lm." };
-            const rng = self.prng.random();
-            const temp = self.temp;
-            var g = G.init(gpa, e.stream);
-            defer g.deinit();
-            const prev = if (i == 0) try g.reshape(try lm.get("bos_emb"), &.{ 1, 1, f.ldim }) else state.latent;
-            var x = try g.add(try lm.lin(&g, prev, "input_linear", false), self.sum);
-            if (i == 0) {
-                const table = try weight(&e.w, conditions ++ "transcript_in_segment.embed.weight");
-                const idx = try g.fromSlice(i32, ids, &.{ 1, @intCast(ids.len) });
-                var emb = try g.take(table, idx, 0);
-                if (e.w.get(conditions ++ "transcript_in_segment.output_proj.weight")) |p| emb = try g.linear(emb, p, null);
-                if (e.w.get(conditions ++ "transcript_in_segment.sink")) |prefix| emb = try g.concat(&.{ prefix, emb }, 1);
-                x = if (prompt.ctx != null and !use_prefix) try g.concat(&.{ prompt, emb, x }, 1) else try g.concat(&.{ emb, x }, 1);
-            }
-            const h = try transformer(e, &g, x, &state.lm, false);
-            const len = shape(h)[1];
-            var z = try lm.norm(&g, if (len == 1) h else try g.sliceAxis(h, 1, len - 1, len), "out_norm", 1e-5);
-            if (e.w.get("flow_lm.z_proj.weight")) |p| z = try g.linear(z, p, null);
-            const eos = try lm.lin(&g, z, "out_eos", true);
-            var noise: [256]f32 = undefined;
-            for (noise[0..f.ldim]) |*v| v.* = if (temp == 0) 0 else rng.floatNorm(f32) * @sqrt(temp);
-            retain(&g, &state.latent, try e.sample(&g, z, try g.fromSlice(f32, noise[0..f.ldim], &.{ 1, 1, f.ldim })));
-            const pcm = try g.contiguous(try state.decode(&g, e));
-            try ops.evalMany(&.{ pcm, eos });
-            if (mlx.mlx_array_size(pcm) != 1920) return error.BadFrame;
-            if ((mlx.mlx_array_data_float32(eos) orelse return error.BadFrame)[0] > e.cfg.eos_threshold) self.stop = @min(self.stop, i + self.tail + 1);
-            const samples = (mlx.mlx_array_data_float32(pcm) orelse return error.BadFrame)[0..1920];
-            for (samples) |v| if (!std.math.isFinite(v)) return error.BadFrame;
-            if (i == 0) {
-                // Match Gradium's 20 ms raised-cosine fade at each decoder reset.
-                var first: [1920]f32 = samples[0..1920].*;
-                for (first[0..480], 0..) |*v, j| v.* *= 0.5 - 0.5 * @cos(std.math.pi * (@as(f32, @floatFromInt(j)) / 480));
-                try sink.send(&first);
-            } else try sink.send(samples);
+            const row = self.prompt[n..][0..d];
+            e.latent_in.mul(row, latent);
+            math.add(row, self.sum);
+            try e.lm.run(&self.cache, self.prompt[0 .. n + d]);
 
-            self.index += 1;
-            return self.index < self.stop or self.tokens.len != 0;
+            var bufs: [2][2048]f32 = undefined;
+            var z = bufs[0][0..d];
+            e.norm.apply(z, row);
+            if (e.z_proj) |p| {
+                p.mul(&bufs[1], z);
+                z = bufs[1][0..p.out];
+            }
+            var eos: [1]f32 = undefined;
+            e.eos.apply(&eos, z);
+            var noise: [256]f32 = undefined;
+            for (noise[0..latent.len]) |*v| v.* = if (self.temp == 0) 0 else self.prng.random().floatNorm(f32) * @sqrt(self.temp);
+            e.flow.run(latent, z, noise[0..latent.len]);
+            return eos[0] > e.cfg.eos_threshold;
         }
     };
 };

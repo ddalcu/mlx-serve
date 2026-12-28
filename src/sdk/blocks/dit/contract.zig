@@ -6,6 +6,8 @@
 //! template arguments), so the served shapes keep a few heads: the float64 references fit a Debug build.
 //! Known issues: the quantizers and the attention drop a NaN from a scale or a channel max (`metal::max`), so a NaN
 //! input gives finite scales and outputs (gate 1: `scale_drops_nan`, `attn_drops_nan`).
+//! CUDA twins (`dit_qkv.cu`, `attn_swiglu.cu`): gate 5 only, there is no rig for the others; their tests in
+//! `dit_kernels.zig` pin them to the op chain on CUDA.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -1181,6 +1183,7 @@ const attn_drops_nan: spec.Known = .{ .gate = .nonfinite, .finding = "the channe
 
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
+    inline for (.{ dk.qkv_cuda, dk.attn_swiglu }) |k| try kc.limits.checkCudaAll(a, .{ .name = k.name, .threads = 256 }, 0);
     try set.add(Qkv, .init(a, qwen_layout), qkvSpec("dit_qkv bf16 (Qwen-Image: 24 heads, f32 norm)"), null);
     try set.add(Qkv, .init(a, krea_layout), qkvSpec("dit_qkv bf16 (Krea: 24/8 heads, gate columns, rounded norm)"), null);
     const qkv_served: []const Shape = &.{ .{ .rows = 1024, .n = 4, .k = 128 }, .{ .rows = 333, .n = 2, .k = 128 } };

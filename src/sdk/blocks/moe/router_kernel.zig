@@ -473,6 +473,7 @@ fn routerRefRow(keys: []const f64, k: usize, out_ids: []usize) void {
 }
 
 test "fused MoE router reproduces the softmax routing chain's top-K and beats its weights" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     // Selection is discrete: a different expert set is a different model, so
     // the ids are asserted EXACTLY against an fp64 host reference. The weights
     // follow the kernel rule — no worse than the fp64 reference, never
@@ -580,6 +581,7 @@ test "fused MoE router reproduces the softmax routing chain's top-K and beats it
 }
 
 test "fused softmax router folds the shared-expert gate's logit: routing unchanged, the logit within a bf16 ulp of the f64 dot" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x6A7E10);
@@ -650,6 +652,7 @@ test "fused softmax router folds the shared-expert gate's logit: routing unchang
 }
 
 test "fused softmax router: a router with no spare simdgroup routes without the gate logit" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x6A7E11);
     const rnd = prng.random();
@@ -681,7 +684,7 @@ test "fused softmax router: a router with no spare simdgroup routes without the 
 }
 
 test "fused GROUPED MoE router reproduces groupLimitedRouting at the SHIPPED 512/8/4/8 geometry" {
-    if (mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
+    if (mlx.cudaAvailable() or mlx.noGpuBackend()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     // Bit equality with the composed chain is the bar, not "close enough": the
     // first live A/B of the plain fused router computed a cleaner softmax and
     // diverged on gemma4-26B-A4B at token ~80 (the INT4 near-tie class,
@@ -814,7 +817,7 @@ test "fused GROUPED MoE router reproduces groupLimitedRouting at the SHIPPED 512
 }
 
 test "fused MoE router reproduces the hy3 sigmoid+bias routing chain" {
-    if (mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
+    if (mlx.cudaAvailable() or mlx.noGpuBackend()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5EED2026);
@@ -915,7 +918,7 @@ test "fused MoE router reproduces the hy3 sigmoid+bias routing chain" {
 }
 
 test "fused MoE router reproduces the kolibri1 logit+bias routing chain" {
-    if (mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
+    if (mlx.cudaAvailable() or mlx.noGpuBackend()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x4B011B21);

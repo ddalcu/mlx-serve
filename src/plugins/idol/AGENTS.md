@@ -72,7 +72,7 @@ places the anchors (a CPU systematic-sampling descent) -> the Gaussian decoder t
   the Gaussian activation (exact), a 4-step sampler (cos 0.998), the end-to-end run (`IDOL_PACK`, `IDOL_IMAGE`,
   `IDOL_OUT` writes `splat.ply` + `splat.glb`). `tests/test_idol_3d.sh` is the HTTP surface.
 
-## The row from the root architecture table
+## Model facts
 
 speridlabs/idol (Apache-2.0): `model_type: idol` (the release's `config.json` has none: claimed by its denoiser's
 class `LatentSeqMMFlowModel`), `.mesh` modality, a Gaussian splat as a disc-mesh or `KHR_gaussian_splatting` GLB. Pack adds

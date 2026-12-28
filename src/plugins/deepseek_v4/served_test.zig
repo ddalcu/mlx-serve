@@ -376,6 +376,8 @@ const Requests = struct {
         h.sch.queue_mu = .init;
         h.sch.decoding = .empty;
         h.sch.pending = .empty;
+        h.sch.prefilling_from = 0;
+        h.sch.n_prefilling = 0;
         h.sch.cleanup_queue = .empty;
         h.sch.offloaded = .empty;
         h.sch.gen_queue = .empty;
@@ -386,6 +388,7 @@ const Requests = struct {
         h.sch.max_concurrent = 4;
         h.sch.boundary_depth = 0;
         h.sch.boundary_outer = null;
+        @import("../../engines/mlx/cache/budget.zig").emptyQueues(&h.sch);
         h.sch.decode_tick = null;
         h.sch.hot_prefix_cache = h.entry.prefix_cache;
         h.sch.valkey_tier = null;
@@ -395,6 +398,12 @@ const Requests = struct {
         h.sch.resident_hot_cache_bytes = .init(0);
         h.sch.reclaimable_hot_cache_bytes = .init(0);
         h.sch.resident_live_kv_bytes = .init(0);
+        h.sch.shutdown = .init(false);
+        h.sch.budget_revise_sw = null;
+        h.sch.no_batched_decode = false;
+        h.sch.force_batched = false;
+        h.sch.gen_reserve_bytes = 0;
+        h.sch.inflight_generated_tokens = .init(0);
         return h;
     }
 
@@ -930,6 +939,56 @@ test "deepseek_v41 served: a prefill cancelled past the commit floor is committe
     defer s.deinit();
     try testing.expectEqual(@as(u32, @intCast(stop)), s.cached_tokens);
     finish_request.releasePluginSlot(s);
+}
+
+/// A dense pack and its requests, for whole passes of the scheduler.
+fn expectLlamaPass(comptime check: fn (*Requests) anyerror!void) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const llama = @import("../llama/plugin.zig");
+    const p = try Served.open(&llama.table, (try llama.conformanceFixture(arena.allocator())).files, "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    defer h.sch.decoding.deinit(testing.allocator);
+    defer h.sch.pending.deinit(testing.allocator);
+    try check(h);
+}
+
+test "llama served: a decode cancelled between ticks leaves its prompt and answer in the cache" {
+    try expectLlamaPass(struct {
+        fn check(h: *Requests) !void {
+            const step = @import("../../engines/mlx/step.zig");
+            const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
+            const s = try h.newSlot(&prompt);
+            defer s.deinit();
+            try testing.expectEqual(.decoding, step.prefillAdmitted(&h.sch, s));
+            s.cancel();
+            _ = step.chatPass(&h.sch, .yield);
+            const entries = h.entry.prefix_cache.?.entries.items;
+            try testing.expectEqual(@as(usize, 1), entries.len);
+            try testing.expectEqualSlices(u32, &prompt, entries[0].tokens[0..prompt.len]);
+        }
+    }.check);
+}
+
+test "llama served: a pass admits nothing newer than a request held beyond the bound" {
+    try expectLlamaPass(struct {
+        fn check(h: *Requests) !void {
+            const held = try h.newSlot(&.{ 3, 17, 42, 9, 7, 25, 1, 60 });
+            defer held.deinit();
+            const newer = try h.newSlot(&.{ 5, 8 });
+            defer newer.deinit();
+            held.held_sw = @import("../../sdk/util/io_util.zig").Stopwatch.init(h.sch.io);
+            held.held_sw.?.started_at.nanoseconds -= 60 * std.time.ns_per_s;
+            try h.sch.pending.appendSlice(testing.allocator, &.{ held, newer });
+            _ = @import("../../engines/mlx/step.zig").chatPass(&h.sch, .yield);
+            try testing.expectEqual(@as(usize, 1), h.sch.pending.items.len);
+            try testing.expect(h.sch.pending.items[0] == newer);
+            try testing.expect(held.completion_tokens > 0);
+        }
+    }.check);
 }
 
 test "deepseek_v41 served: a request that ends inside a decode tick is charged that tick's decode time" {
@@ -1702,11 +1761,11 @@ test "deepseek_v41 served: a prefill that fails after admission gives its memory
             return false;
         }
     };
-    const old_numbers = scheduler.prefill_admission_numbers;
-    defer scheduler.prefill_admission_numbers = old_numbers;
+    const old_numbers = scheduler.globals().prefill_admission_numbers;
+    defer scheduler.globals().prefill_admission_numbers = old_numbers;
     const old_fits = scheduler.prefill_admission_fits;
     defer scheduler.prefill_admission_fits = old_fits;
-    scheduler.prefill_admission_numbers = &Bill.numbers;
+    scheduler.globals().prefill_admission_numbers = &Bill.numbers;
     scheduler.prefill_admission_fits = &Bill.refuse;
     const s = try h.newSlot(&.{ 3, 17, 42, 9, 7, 25, 1, 60 });
     defer s.deinit();
@@ -1714,4 +1773,32 @@ test "deepseek_v41 served: a prefill that fails after admission gives its memory
     try testing.expectEqual(@as(u64, 0), h.sch.promise_ledger.promised);
     try testing.expectEqual(@as(u64, 0), s.memory_promised);
     finish_request.releasePluginSlot(s);
+}
+
+test "deepseek_v41 served: an ablated slot's admission promise carries its write and read tables" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    h.sch.promise_ledger = .{};
+    h.sch.gen_reserve_bytes = 0;
+    const Bill = struct {
+        fn numbers(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
+            return .{ 1 << 30, 1 << 40 };
+        }
+    };
+    const old_numbers = scheduler.globals().prefill_admission_numbers;
+    defer scheduler.globals().prefill_admission_numbers = old_numbers;
+    scheduler.globals().prefill_admission_numbers = &Bill.numbers;
+    const pending = @import("../../engines/mlx/admission/pending.zig");
+    const s = try h.newSlot(&.{ 3, 17, 42, 9 });
+    defer s.deinit();
+    const rows: [3 * 64]f32 = @splat(0.125);
+    s.ctx.ablation = .{ .direction = &rows, .strength = 1, .key = 5, .rows = 3, .read = &rows };
+    try testing.expect(!pending.slotHoldsForMemory(&h.sch, s));
+    try testing.expectEqual(@as(u64, (1 << 30) + 2 * 2 * rows.len * @sizeOf(f32)), s.memory_promised);
+    pending.releasePromise(&h.sch, s);
 }

@@ -36,6 +36,7 @@ const admitMtpForCtx = @import("request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const armThinkBound = @import("../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../chat/reasoning/request.zig").armToolForce;
+const armToolNameWindow = @import("../chat/reasoning/request.zig").armToolNameWindow;
 const resolveReasoningProtocol = @import("../chat/reasoning/request.zig").resolveReasoningProtocol;
 const launchMaxTokensDefault = @import("sampling.zig").launchMaxTokensDefault;
 const parseRequestSeed = @import("sampling.zig").parseRequestSeed;
@@ -61,6 +62,7 @@ const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking
 const schemaMasksThinking = @import("../chat/reasoning/request.zig").schemaMasksThinking;
 const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const splitNonStreamResponse = @import("../chat/reasoning/request.zig").splitNonStreamResponse;
+const StopWatch = @import("../chat/reasoning/request.zig").StopWatch;
 const continuationRejectReason = @import("request_text.zig").continuationRejectReason;
 const joinedTextParts = @import("request_text.zig").joinedTextParts;
 const partLines = @import("request_text.zig").partLines;
@@ -157,53 +159,6 @@ pub fn anthropicRunFinish(client_gone: bool, stopped: bool, engine_finish: []con
     return engine_finish;
 }
 
-/// Serialize a std.json.Value to JSON text, appending to buf.
-fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: std.json.Value) !void {
-    switch (value) {
-        .null => try buf.appendSlice(allocator, "null"),
-        .bool => |b| try buf.appendSlice(allocator, if (b) "true" else "false"),
-        .integer => |i| {
-            var num_buf: [24]u8 = undefined;
-            const s = std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch "0";
-            try buf.appendSlice(allocator, s);
-        },
-        .float => |f| {
-            var num_buf: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&num_buf, "{d}", .{f}) catch "0";
-            try buf.appendSlice(allocator, s);
-        },
-        .string => |s| {
-            const escaped = try jsonEscape(allocator, s);
-            defer allocator.free(escaped);
-            try buf.appendSlice(allocator, escaped);
-        },
-        .array => |arr| {
-            try buf.append(allocator, '[');
-            for (arr.items, 0..) |item, idx| {
-                if (idx > 0) try buf.append(allocator, ',');
-                try serializeJsonValue(allocator, buf, item);
-            }
-            try buf.append(allocator, ']');
-        },
-        .object => |obj| {
-            try buf.append(allocator, '{');
-            var iter = obj.iterator();
-            var first = true;
-            while (iter.next()) |entry| {
-                if (!first) try buf.append(allocator, ',');
-                first = false;
-                const ek = try jsonEscape(allocator, entry.key_ptr.*);
-                defer allocator.free(ek);
-                try buf.appendSlice(allocator, ek);
-                try buf.append(allocator, ':');
-                try serializeJsonValue(allocator, buf, entry.value_ptr.*);
-            }
-            try buf.append(allocator, '}');
-        },
-        .number_string => |s| try buf.appendSlice(allocator, s),
-    }
-}
-
 /// Convert Anthropic tools format to OpenAI tools format for chat template compatibility.
 fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Array) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
@@ -225,7 +180,7 @@ fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Arra
         try buf.appendSlice(allocator, esc_d);
         try buf.appendSlice(allocator, ",\"parameters\":");
         if (tool.get("input_schema")) |schema_val| {
-            try serializeJsonValue(allocator, &buf, schema_val);
+            try responses_mod.serializeJsonValue(allocator, &buf, schema_val);
         } else {
             try buf.appendSlice(allocator, "{}");
         }
@@ -379,7 +334,7 @@ pub fn handleAnthropicMessages(
                                 for (result_arr.items) |part| {
                                     lines += partLines(part, &.{"text"}, part_sep);
                                     const n = media.images(result_imgs).items.len;
-                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config))) image_decode_failed = true;
+                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config), &media.budget)) image_decode_failed = true;
                                     for (media.images(result_imgs).items[n..]) |*img| img.text_lines = lines;
                                 }
                             },
@@ -405,7 +360,7 @@ pub fn handleAnthropicMessages(
                                 if (msg_text.items.len > 0) try msg_text.appendSlice(allocator, part_sep);
                                 try msg_text.appendSlice(allocator, text);
                             }
-                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config))) {
+                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config), &media.budget)) {
                             image_decode_failed = true;
                         }
                         for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
@@ -453,7 +408,7 @@ pub fn handleAnthropicMessages(
                             // Serialize input object to JSON string
                             var args_buf = std.ArrayList(u8).empty;
                             if (block.object.get("input")) |input_val| {
-                                try serializeJsonValue(allocator, &args_buf, input_val);
+                                try responses_mod.serializeJsonValue(allocator, &args_buf, input_val);
                             } else {
                                 try args_buf.appendSlice(allocator, "{}");
                             }
@@ -516,6 +471,11 @@ pub fn handleAnthropicMessages(
 
     if (try chat_mod.foldSystemMessages(allocator, &messages, true)) |joined| try content_allocs.append(allocator, joined);
 
+    if (media.budget.refusal) |why| {
+        log.warn("POST /v1/messages -> 400 ({s})\n", .{why});
+        try sendAnthropicError(allocator, stream, "invalid_request_error", why, 400);
+        return;
+    }
     if (image_decode_failed) {
         log.warn("POST /v1/messages -> 400 (undecodable image)\n", .{});
         try sendAnthropicError(allocator, stream, "invalid_request_error", IMAGE_DECODE_REJECT, 400);
@@ -875,6 +835,10 @@ pub fn handleAnthropicMessages(
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);
     if (tool_force) |*tf| sampling.tool_force = tf;
+    var name_arena = std.heap.ArenaAllocator.init(allocator);
+    defer name_arena.deinit();
+    var tool_window = armToolNameWindow(allocator, name_arena.allocator(), stream.io, lm, tok, if (has_tools) tools_json else null, &.{});
+    if (tool_window) |*w| sampling.tool_window = w;
     // One token per tick: no draft round can carry the turn past the forced opener.
     if (tool_force != null) {
         enable_pld = false;
@@ -888,7 +852,9 @@ pub fn handleAnthropicMessages(
     const sub_mrope = mm.mrope;
     mm.mrope = .{}; // ownership transferred to the sub-handler → slot
     if (is_stream) {
-        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
+        const tools = root.get("tools");
+        const definitions = if (has_tools and tools != null and tools.? == .array) tools.?.array.items else &.{};
+        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, definitions, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
             logStreamError(err);
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
@@ -967,7 +933,9 @@ fn handleAnthropicNonStreaming(
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
     // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, stream);
+    var watch = StopWatch.forChat(stop_sequences, rp, enable_thinking, has_tools, sampling);
+    defer watch.deinit(allocator);
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, &watch, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
 
@@ -1169,4 +1137,14 @@ test "anthropicRunFinish: a slot aborted under a connected client is a shutdown,
     try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, true, "abort"));
     try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, false, "stop"));
     try std.testing.expectEqualStrings("length", try anthropicRunFinish(false, false, "length"));
+}
+
+test "buildOpenAIToolsJson keeps schema bounds outside the decimal buffer" {
+    const tools = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\[{"name":"measure","input_schema":{"minimum":1e-40,"maximum":1e40}}]
+    , .{});
+    defer tools.deinit();
+    const out = try buildOpenAIToolsJson(std.testing.allocator, tools.value.array);
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "{\"minimum\":1e-40,\"maximum\":1e40}") != null);
 }

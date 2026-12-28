@@ -377,6 +377,10 @@ and `src/sdk/blocks/moe/gather_qmm_int8_nax.zig` (with its kernels under `src/ke
 are adapted from Sushi's `affine_int8_nax` and `sushi_hc_mix_nax` under the MIT License.
 The pure-Zig WebP decoder under `src/sdk/media/webp/` is ported from Sushi's `src/webp/` (commit
 d0f43cebd44fa2959d40ff488e9e54686ba2ad2b, test helper from 23df72355c23b47d494887734765d447cd2cb2b0).
+The symmetric INT8 group-16 (`sym_i8`, `sym8gs16`) KV cache quantization format, quantize/dequantize/append
+kernels (`src/kernels/attention/sym8_kv_{quant,dequant,append}.metal`), and Qwen4 QSA `sym_i8` sparse-attention
+kernels (`src/plugins/qwen4_exp/kernels/{qsa_nax_sym8*,attn_qsa256_sym8*,qsa_decode_*sym8*,qsa_attn_sym8_*}.metal`)
+and routing/probe logic are ported from Sushi commits f80aa4ff0, 28daacddf, and 5892cf76f.
 The macOS app ships Sushi's prebuilt `libsushi_engine.dylib` and `sushi.metallib`
 (the release tarball pinned in `scripts/fetch-sushi.sh`) under the MIT License.
 
@@ -866,3 +870,31 @@ and they are listed because they made that work possible.
 
 Model weights downloaded at runtime carry their own licenses from their
 publishers. mlx-serve does not redistribute them.
+
+Dory 2.0 implementation adapted from NetProjects' dory2.py, MIT licensed.
+https://huggingface.co/netprojects/Nemotron-Labs-Dory2.0-4B-MLX-8bit/blob/cf2d5f1968c34d62e5359e719acfa1775aea02c5/dory2.py
+
+src/fixtures/model-configs/dory2.json contains the corresponding architecture settings with redundant
+per-weight quantization entries omitted. Weights are not distributed here.
+NVIDIA Nemotron-Labs Dory 2.0 4B is licensed under OpenMDW 1.1.
+
+MIT License
+Copyright (c) 2026 NetProjects
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

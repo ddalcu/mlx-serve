@@ -46,6 +46,8 @@ enum ActiveAgentVoice {
                 if !path.trimmingCharacters(in: .whitespaces).isEmpty {
                     return .clone(clipPath: path)
                 }
+            case .customTTS(let config):
+                if !config.model.isEmpty { return .customTTS(config) }
             case .lfm3(let v):
                 let name = v.trimmingCharacters(in: .whitespaces)
                 if !name.isEmpty { return .lfm3(voice: name) }
@@ -60,6 +62,8 @@ enum ActiveAgentVoice {
             return .kokoro(voice: v.isEmpty ? "af_heart" : v)
         case .clone:
             return options.voiceClonePath.isEmpty ? nil : .clone(clipPath: options.voiceClonePath)
+        case .customTTS:
+            return options.customVoice.model.isEmpty ? nil : .customTTS(options.customVoice)
         case .lfm3:
             let v = options.lfm3Voice.trimmingCharacters(in: .whitespaces)
             return .lfm3(voice: v.isEmpty ? "american-english-female" : v)

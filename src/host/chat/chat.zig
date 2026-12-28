@@ -12,6 +12,8 @@ pub const ChatConfig = @import("types.zig").ChatConfig;
 pub const loadChatConfig = @import("template_load.zig").loadChatConfig;
 pub const adoptChatTemplate = @import("template_load.zig").adoptChatTemplate;
 pub const formatChat = @import("template_load.zig").formatChat;
+pub const renderMarkedChat = @import("template_load.zig").renderMarkedChat;
+pub const encodeRenderedChat = @import("template_load.zig").encodeRenderedChat;
 pub const renderChatTemplate = @import("render.zig").renderChatTemplate;
 pub const serializeMessagesJson = @import("serialize.zig").serializeMessagesJson;
 pub const serializeMessagesJsonFor = @import("serialize.zig").serializeMessagesJsonFor;
@@ -109,6 +111,8 @@ pub const toolsDeclare = @import("tools/tool_choice.zig").toolsDeclare;
 pub const declaresTools = @import("tools/tool_choice.zig").declaresTools;
 pub const narrowForced = @import("tools/tool_choice.zig").narrowForced;
 pub const forcedToolOpener = @import("tools/tool_choice.zig").forcedToolOpener;
+pub const nameWindowSpellings = @import("tools/tool_choice.zig").nameWindowSpellings;
+pub const NAME_WINDOW_OPENER = @import("tools/tool_choice.zig").NAME_WINDOW_OPENER;
 
 test {
     _ = @import("continuation.zig");

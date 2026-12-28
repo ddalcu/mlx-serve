@@ -43,8 +43,27 @@ pub const Linear = struct {
     /// loaded adapter that installed them and must outlive every forward until it clears the field.
     lora_refs: [lora_stack.MAX_LORAS]lora_stack.Ref = @splat(lora_stack.no_ref),
     lora_count: u8 = 0,
+    /// Keep solo rounding for simultaneous one-token speech rows.
+    independent_rows: bool = false,
 
     pub fn forward(l: *const Linear, g: *Graph, x: Array) !Array {
+        if (l.independent_rows and l.s.ctx != null and l.b.ctx != null and l.mode == .affine and l.bias.ctx == null and l.ext == null and l.lora_count == 0 and l.rht == null) {
+            const sh = ops.shape(x);
+            if (sh.len == 3 and sh[0] > 1 and sh[1] == 1) {
+                // Broadcast the same matrix to each caller as a one-row product.
+                // Flattening the batch changes the summation order.
+                return g.call(mlx.mlx_quantized_matmul, .{
+                    x,
+                    try g.expandDims(l.w, 0),
+                    try g.expandDims(l.s, 0),
+                    try g.expandDims(l.b, 0),
+                    true,
+                    mlx.mlx_optional_int.some(@intCast(l.group_size)),
+                    mlx.mlx_optional_int.some(@intCast(l.bits)),
+                    "affine",
+                });
+            }
+        }
         if (l.bias.ctx == null) return g.adopt(try l.project(g, x));
         var t = g.scope();
         defer t.deinit();
@@ -242,6 +261,10 @@ test "linear: forwardRows gives each row of an affine projection its own one-row
         w.* = try l.forward(&g, one);
     }
     try ops.expectBitEqual(try l.forwardRows(&g, x), try g.concat(&want, 1));
+    var independent = l;
+    independent.independent_rows = true;
+    const batch = try g.reshape(x, &.{ rows, 1, in });
+    try ops.expectBitEqual(try independent.forward(&g, batch), try g.concat(&want, 0));
 }
 
 test "linear: runtime lora refs equal the folded weight's output" {

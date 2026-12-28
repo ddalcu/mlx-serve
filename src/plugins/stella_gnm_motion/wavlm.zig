@@ -1,5 +1,5 @@
 //! WavLM-base-plus up to layer 10, as the reference runs it: phonetic features are
-//! the mean of layers 4 and 5, emotional ones the mean of 8, 9 and 10, at 50 Hz; then the pack's PCA projection.
+//! the mean of layers 4 and 5, emotional ones the mean of 8, 9 and 10, at 50 Hz.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -19,8 +19,6 @@ const eps = 1e-5;
 pub const Wavlm = struct {
     a: std.mem.Allocator,
     w: *const Weights,
-    /// The `wavlm_pca.*` tensors, which ship beside the flow weights.
-    pca: *const Weights,
     heads: c_int,
     hidden: c_int,
     /// Conv kernels in MLX's [out, k, in], and the weight-normalized positional one.
@@ -30,10 +28,10 @@ pub const Wavlm = struct {
     bias: Array = .{},
     bias_len: c_int = 0,
 
-    pub fn init(a: std.mem.Allocator, w: *const Weights, pca: *const Weights, s: ops.Stream) !Wavlm {
+    pub fn init(a: std.mem.Allocator, w: *const Weights, s: ops.Stream) !Wavlm {
         const q = try get(w, "encoder.layers.0.attention.q_proj.weight");
         const rel = try get(w, "encoder.layers.0.attention.rel_attn_embed.weight");
-        var self: Wavlm = .{ .a = a, .w = w, .pca = pca, .hidden = ops.shape(q)[0], .heads = ops.shape(rel)[1] };
+        var self: Wavlm = .{ .a = a, .w = w, .hidden = ops.shape(q)[0], .heads = ops.shape(rel)[1] };
         errdefer self.deinit();
         var g = Graph.init(a, s);
         defer g.deinit();
@@ -104,15 +102,6 @@ pub const Wavlm = struct {
         const phonetic = try g.mulScalar(try g.add(taps[4], taps[5]), 0.5);
         const emotional = try g.div(try g.add(try g.add(taps[8], taps[9]), taps[10]), try g.scalar(3, .float32));
         return g.reshape(try g.concat(&.{ phonetic, emotional }, 2), &.{ t, 2 * self.hidden });
-    }
-
-    /// The pack's PCA of each half, standardized: [T, 2 * hidden] to [T, wavlm_dim] (not yet clipped).
-    pub fn project(self: *const Wavlm, g: *Graph, features: Array) !Array {
-        const h = self.hidden;
-        const ph = try g.matmul(try g.sub(try g.sliceAxis(features, 1, 0, h), try get(self.pca, "wavlm_pca.ph_mean")), try get(self.pca, "wavlm_pca.ph_basis"));
-        const em = try g.matmul(try g.sub(try g.sliceAxis(features, 1, h, 2 * h), try get(self.pca, "wavlm_pca.em_mean")), try get(self.pca, "wavlm_pca.em_basis"));
-        const both = try g.concat(&.{ ph, em }, 1);
-        return g.div(try g.sub(both, try get(self.pca, "wavlm_pca.w_mean")), try get(self.pca, "wavlm_pca.w_std"));
     }
 
     fn layer(self: *Wavlm, g: *Graph, x: Array, li: usize, bias: Array) !Array {

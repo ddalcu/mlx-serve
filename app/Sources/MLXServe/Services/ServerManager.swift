@@ -9,7 +9,12 @@ class ServerManager: ObservableObject {
     /// Plan 05 Phase G — full registry snapshot, refreshed on the slow-poll
     /// loop. UI uses this for the "Loaded Models" section and the model
     /// picker. First entry mirrors `modelInfo` (server sorts default first).
-    @Published var allModels: [ModelInfo] = []
+    @Published var allModels: [ModelInfo] = [] {
+        didSet {
+            if let chatGLP, !allModels.contains(where: { $0.glpID == chatGLP.id }) { self.chatGLP = nil }
+        }
+    }
+    @Published var chatGLP: GLPVariant?
     /// Each model mid-load, by path, whichever client asked for it, while the server process is up.
     @Published private(set) var loadProgress: [String: LoadProgress] = [:]
     private var loadsInFlight = 0
@@ -36,7 +41,9 @@ class ServerManager: ObservableObject {
     /// PATH (the server cold-loads it, or waits out a load in flight). Never the
     /// bare alias while something is picked: a headless server has no default.
     func chatRequestModelId(selectedPath: String) -> String? {
-        lanChatModelId ?? (selectedPath.isEmpty ? residentChatModel?.name : selectedPath)
+        if let lanChatModelId { return lanChatModelId }
+        if let chatGLP, chatGLP.path == selectedPath { return chatGLP.id }
+        return selectedPath.isEmpty ? residentChatModel?.name : selectedPath
     }
     /// Metadata for the chat model (context length, vision, architecture):
     /// the LAN entry when one is selected and discovered, else the local
@@ -234,6 +241,7 @@ class ServerManager: ObservableObject {
         }
         port = options.port
         api.host = options.host
+        AgentSandbox.shared.setLocalServer(port: ServerOptions.isThisMacOnly(options.bindHost) ? options.port : nil)
         APIClient.localKey = options.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         status = .starting
         lastError = ""
@@ -346,6 +354,8 @@ class ServerManager: ObservableObject {
             }
         }
         process = nil
+        // The guest's relay must not forward to whatever takes the port next.
+        AgentSandbox.shared.setLocalServer(port: nil)
         status = .stopped
         modelInfo = nil
         // `residentChatModel` falls back to `allModels.first { loaded }` when
@@ -846,6 +856,14 @@ class ServerManager: ObservableObject {
         await refreshModels()
     }
 
+    nonisolated static func hasLocalModel(_ id: String, in models: [ModelInfo]) -> Bool {
+        models.contains { $0.lanPeer == nil && $0.name == id }
+    }
+
+    func hasLocalModel(_ id: String) -> Bool {
+        Self.hasLocalModel(id, in: allModels)
+    }
+
     /// Media-gen model prep shared by all five gen services. A LAN model id
     /// passes straight through — the hosting PEER loads on demand and manages
     /// its own memory, so there is nothing to resolve, load, or unload here.
@@ -857,12 +875,19 @@ class ServerManager: ObservableObject {
             let port = try await ensureRunning(forGenModelDir: "")
             return (port, lan, nil)
         }
-        guard let dir = resolveModelDir(repo) else {
-            throw GenServerError.modelMissing(repo)
+        if let dir = resolveModelDir(repo) {
+            let port = try await ensureRunning(forGenModelDir: dir)
+            let info = try await loadModel(id: dir)  // registry id = dir basename
+            return (port, info.name, info.name)
         }
-        let port = try await ensureRunning(forGenModelDir: dir)
-        let info = try await loadModel(id: dir)  // registry id = dir basename
-        return (port, info.name, info.name)
+        // A discovered local model (e.g. an external plugin's pack whose layout
+        // differs from standard safetensors) loads directly by its registry id.
+        if hasLocalModel(repo) {
+            let port = try await ensureRunning(forGenModelDir: "")
+            let info = try await loadModel(id: repo)
+            return (port, info.name, info.name)
+        }
+        throw GenServerError.modelMissing(repo)
     }
 
     /// Errors surfaced to the media-gen services.
@@ -908,7 +933,7 @@ class ServerManager: ObservableObject {
             case .stopped: throw GenServerError.startFailed("server was stopped")
             case .starting: break
             }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try await Task.sleep(nanoseconds: 300_000_000)
         }
         throw GenServerError.startFailed("server did not become ready in time")
     }

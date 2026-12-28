@@ -2176,7 +2176,7 @@ test "half precision activations keep their dtype and stay close to f32" {
 }
 
 test "shape and type mistakes are errors, not GPU faults" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const w = try TestWeight.init(.iq4_nl);
     defer w.deinit();

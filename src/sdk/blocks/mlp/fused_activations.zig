@@ -306,7 +306,6 @@ fn swigluCuda(s: mlx.mlx_stream, gate: mlx.mlx_array, up: mlx.mlx_array, sigtab:
         const c = mlx.mlx_fast_cuda_kernel_config_new();
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, sh.ptr, sh.len, dt));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", dt));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "NSZ", ni));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, @divTrunc(ni + 255, 256) * 256, 1, 1));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, 256, 1, 1));
         swiglu_cuda_cfg = c;

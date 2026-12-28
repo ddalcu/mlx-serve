@@ -20,6 +20,8 @@ const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const prefillTransientReserveAtKv = @import("bills.zig").prefillTransientReserveAtKv;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
 const aneGateHeadroom = @import("bills.zig").aneGateHeadroom;
+const autoPrefillChunkCap = @import("prefill_chunk.zig").autoPrefillChunkCap;
+const mlx = @import("../../../mlx/ffi.zig");
 const PREFILL_CHUNK_LADDER = @import("prefill_chunk.zig").PREFILL_CHUNK_LADDER;
 const PREFILL_RESERVE_BUDGET_SHARE = @import("prefill_chunk.zig").PREFILL_RESERVE_BUDGET_SHARE;
 const HOT_CACHE_FLOOR_BYTES = @import("prefill_chunk.zig").HOT_CACHE_FLOOR_BYTES;
@@ -215,6 +217,7 @@ test "planHotCache: an out-of-the-box boot gets the whole remaining headroom, ne
     const cap: u64 = @min(serving / PREFILL_RESERVE_BUDGET_SHARE, (serving -| sizer_ctx_kv) -| HOT_CACHE_FLOOR_BYTES);
     for (PREFILL_CHUNK_LADDER) |c| {
         if (c <= boot.chunk) break;
+        if (c > autoPrefillChunkCap(mlx.cudaAvailable())) continue;
         try t.expect(prefillTransientReserve(&cfg, kv_bits, c) > cap);
     }
 
@@ -361,6 +364,12 @@ test "kvBytesPerTokenAtBits: the KV bill follows the CONFIGURED quant width" {
     // guard must not disagree about what one token costs.
     try t.expectEqual(dense * 9 / 32, kvBytesPerTokenAtBits(dense, 4)); // 18432
     try t.expectEqual(dense * 17 / 32, kvBytesPerTokenAtBits(dense, 8));
+    // sym_i8 gs=16: D + 2*(D/16) = 9/8*D bytes vs 2*D dense -> exact 9/16 (9 bits/elem).
+    try t.expectEqual(dense * 9 / 16, kvBytesPerTokenAtBits(dense, 9));
+    try t.expectEqual(dense * 9 / 16, @import("bills.zig").kvBytesPerTokenForConfig(dense, transformer_mod.KVQuantConfig.symI8()));
+    try t.expectEqual(@as(u64, 576), @import("bills.zig").kvBytesPerTokenForConfig(256 * 2 * 2, transformer_mod.KVQuantConfig.symI8()));
+    try t.expectEqual(@as(u64, 432), @import("bills.zig").kvBytesPerTokenForConfig(192 * 2 * 2, transformer_mod.KVQuantConfig.symI8()));
+    try t.expectEqual(@as(u64, 9), @import("bills.zig").billedKvBits(transformer_mod.KVQuantConfig.symI8()));
     // 4-bit is what makes the 16 GB tier reachable: under a third of dense.
     try t.expect(kvBytesPerTokenAtBits(dense, 4) * 3 < dense);
 }
@@ -913,6 +922,8 @@ test "prefillDequantWeightBytes: affine-quantized weights only, and it reads the
     cfg.intermediate_size_declared = true;
     cfg.quant_bits = 4;
     cfg.quant_mode = .affine;
+    defer prefill_dq_gemm.prefill_dq_gemm_override = null;
+    prefill_dq_gemm.prefill_dq_gemm_override = true; // off by default on CUDA
     try t.expectEqual(@as(u64, 3 * 19968 * 6656 * 2), prefillDequantWeightBytes(&cfg));
 
     // Dense bf16: the route never runs, and the measurement agrees — a bf16
@@ -929,7 +940,6 @@ test "prefillDequantWeightBytes: affine-quantized weights only, and it reads the
 
     // The estimator must not bill an allocation the kill switch removed.
     prefill_dq_gemm.prefill_dq_gemm_override = false;
-    defer prefill_dq_gemm.prefill_dq_gemm_override = null;
     try t.expectEqual(@as(u64, 0), prefillDequantWeightBytes(&cfg));
 }
 

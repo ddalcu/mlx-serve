@@ -592,6 +592,8 @@ test "glm5_next kda: a model's stages that decline leave a prompt's and a verify
     try withToyLing(struct {
         fn run(b: *both.Both) anyerror!void {
             const m = host.of(b.xfm.plugin.?.model);
+            // A recurrence and a capture of a model's own are Metal kernels: elsewhere neither is asked.
+            const metal: usize = @intFromBool(mlx.metalKernelsAvailable());
             const la = try kdaLayer(m);
             var g = ops.Graph.init(testing.allocator, m.s);
             defer g.deinit();
@@ -618,7 +620,7 @@ test "glm5_next kda: a model's stages that decline leave a prompt's and a verify
             var p = copyOf(&base);
             defer p.deinit();
             const got_p = try g.adopt(try kda.forward(m, xp, la, &p, 1, np, true, false));
-            try testing.expectEqual([5]usize{ 1, 1, 0, 0, 0 }, [5]usize{ ProbeStages.prologue_calls, ProbeStages.serves_calls, ProbeStages.run_calls, ProbeStages.gate_calls, ProbeStages.capture_calls });
+            try testing.expectEqual([5]usize{ 1, metal, 0, 0, 0 }, [5]usize{ ProbeStages.prologue_calls, ProbeStages.serves_calls, ProbeStages.run_calls, ProbeStages.gate_calls, ProbeStages.capture_calls });
             try testing.expectEqual([2]usize{ 0, 1 }, [2]usize{ ProbeStages.prework_calls, ProbeStages.epilogue_calls });
             try testing.expect(!ProbeStages.epilogue_verify);
             try testing.expect(!ProbeStages.cold);
@@ -629,11 +631,11 @@ test "glm5_next kda: a model's stages that decline leave a prompt's and a verify
             var v = copyOf(&base);
             defer v.deinit();
             const got_v = try g.adopt(try kda.forward(m, xv, la, &v, 1, nv, false, true));
-            try testing.expectEqual([5]usize{ 1, 1, 0, 1, 1 }, [5]usize{ ProbeStages.prologue_calls, ProbeStages.serves_calls, ProbeStages.run_calls, ProbeStages.gate_calls, ProbeStages.capture_calls });
+            try testing.expectEqual([5]usize{ 1, metal, 0, 1, metal }, [5]usize{ ProbeStages.prologue_calls, ProbeStages.serves_calls, ProbeStages.run_calls, ProbeStages.gate_calls, ProbeStages.capture_calls });
             try testing.expectEqual([2]usize{ 1, 2 }, [2]usize{ ProbeStages.prework_calls, ProbeStages.epilogue_calls });
             try testing.expect(ProbeStages.epilogue_verify);
             try ops.expectBitEqual(ProbeStages.pw_conv_in, base.conv_state);
-            try ops.expectBitEqual(ProbeStages.state_in, base.ssm_state);
+            if (metal == 1) try ops.expectBitEqual(ProbeStages.state_in, base.ssm_state);
             try ops.expectBitEqual(got_v, want_v);
             try expectSameEntry(&v, &stock_v);
         }
@@ -644,7 +646,7 @@ test "glm5_next kda: a model's stages that decline leave a prompt's and a verify
 // the prologue's heads and the slot's state, the slot takes the prologue's window and the recurrence's state, and the
 // layer's output is the epilogue over the recurrence's y.
 test "glm5_next kda: a model's prompt stages serve a prompt's rows, and the layer and the slot take their outputs" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try withToyLing(struct {
         fn run(b: *both.Both) anyerror!void {
             const m = host.of(b.xfm.plugin.?.model);
@@ -698,7 +700,7 @@ test "glm5_next kda: a model's prompt stages serve a prompt's rows, and the laye
 // output and the slot's state, the slot takes its state and every row's state, keeps the conv window and conv inputs
 // the stock conv captures, and the layer's output is the epilogue over the capture's y.
 test "glm5_next kda: a model's verify stages serve a verify's rows, and the layer and the slot take their outputs" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try withToyLing(struct {
         fn run(b: *both.Both) anyerror!void {
             const m = host.of(b.xfm.plugin.?.model);
@@ -756,7 +758,7 @@ test "glm5_next kda: a model's verify stages serve a verify's rows, and the laye
 // gets its q, k, v and beta, the slot takes its conv window and conv input, and the layer's output is the epilogue over
 // the capture's y.
 test "glm5_next kda: a model's verify prework serves a verify's rows, and the capture and the slot take its outputs" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     try withToyLing(struct {
         fn run(b: *both.Both) anyerror!void {
             const m = host.of(b.xfm.plugin.?.model);

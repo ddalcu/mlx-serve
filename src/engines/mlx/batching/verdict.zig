@@ -116,7 +116,7 @@ pub fn groupPadsKv(slot: *const Slot) bool {
 pub fn groupAttendsPerSlot(slot: *const Slot) bool {
     const cfg = slot.model.config orelse return true;
     if (!cfg.longCtxGated()) return true;
-    return device.naxAvailable() and slot.cache.config.scheme != .affine and transformer_mod.qsaBatchedGatherOn(1);
+    return device.naxAvailable() and !slot.cache.config.isQuant() and transformer_mod.qsaBatchedGatherOn(1);
 }
 
 /// The padding waste the whole group would pay; reported by the cap's log.
@@ -141,7 +141,7 @@ pub fn batchKvLenOfWith(cache: *const KVCache, cfg: ?*const model_mod.ModelConfi
     const c = cfg orelse return raw;
     if (!c.longCtxGated()) return raw;
     const gather_on = transformer_mod.qsaBatchedGatherOn(seq_len);
-    const is_quant = cache.config.scheme == .affine;
+    const is_quant = cache.config.isQuant();
     const min_kv: u32 = if (seq_len <= 1 and !is_quant and gather_on and device.naxAvailable())
         0
     else

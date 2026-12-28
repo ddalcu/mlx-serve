@@ -31,7 +31,27 @@ final class VoicePaneInputsTests: XCTestCase {
     /// The pane's own gate reads the same capability, so the control and the
     /// request cannot disagree about whether a clip is wanted.
     func testThePaneAsksForAClipOnExactlyThoseModels() {
+        let customPlain = AudioModelPreset.customSpeech(id: "ext/my-plain-tts")
         XCTAssertTrue(VoiceGenInputs.showsReference(.qwen3TTS06B8bit))
+        XCTAssertTrue(VoiceGenInputs.showsReference(.mingTTS8bit))
+        XCTAssertFalse(VoiceGenInputs.showsReference(customPlain))
+        XCTAssertFalse(VoiceGenInputs.showsReference(.supertonic))
         XCTAssertFalse(VoiceGenInputs.showsReference(.kokoro82M))
+
+        XCTAssertEqual(AudioGenRequest.clonableReference(request(.mingTTS8bit, path: "/tmp/voice.wav")),
+                       "/tmp/voice.wav")
+        XCTAssertNil(AudioGenRequest.clonableReference(request(customPlain, path: "/tmp/voice.wav")))
+        XCTAssertNil(AudioGenRequest.clonableReference(request(.supertonic, path: "/tmp/voice.wav")))
+    }
+
+    func testVoicePaneReadinessAcceptsDiscoveredServerModels() {
+        let custom = AudioModelPreset.customSpeech(id: "ext/my-tts")
+        let row = ModelInfo(name: "ext/my-tts", quantBits: 0, layers: 0, hiddenSize: 0,
+                            vocabSize: 0, contextLength: 0, modelMaxTokens: 0,
+                            architecture: "my_tts", capabilities: ["audio"], modality: "speech")
+        XCTAssertFalse(VoiceGenInputs.isReady(model: custom, lanModel: nil, bundleReady: false, serverModels: []))
+        XCTAssertTrue(VoiceGenInputs.isReady(model: custom, lanModel: nil, bundleReady: false, serverModels: [row]))
+        XCTAssertTrue(VoiceGenInputs.isReady(model: custom, lanModel: nil, bundleReady: true, serverModels: []))
+        XCTAssertTrue(VoiceGenInputs.isReady(model: custom, lanModel: "ext/my-tts@peer", bundleReady: false, serverModels: []))
     }
 }

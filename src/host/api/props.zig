@@ -260,7 +260,7 @@ pub fn mlxPropsSettingsWithProfile(lm: *LoadedModel, gen: generation_settings.Pr
     const mp = mlx_engine.modelProps(lm);
     var out = noModelPropsSettings(gen);
     out.engine = "mlx";
-    out.kv_quant = if (engineIs(lm, .llama)) @tagName(http_server.llama_settings.kv_quant) else if (kv.isQuant()) (if (kv.bits == 4) "4" else "8") else "off";
+    out.kv_quant = if (engineIs(lm, .llama)) @tagName(http_server.llama_settings.kv_quant) else kv.wireName();
     out.decode_attn_quant = mp.decode_attn_quant;
     out.mtp_loaded = mp.mtp_loaded;
     out.mtp_default_on = defaultEnableMtp(lm.mtp != null, dsv4DraftStages(lm));

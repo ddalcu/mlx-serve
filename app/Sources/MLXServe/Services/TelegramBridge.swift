@@ -43,6 +43,11 @@ final class TelegramBridge: ObservableObject {
     /// reads this so a createTask spawned from a Telegram turn waits for that turn
     /// to finish instead of running a second engine against the model concurrently.
     @Published private(set) var isProcessing = false
+    /// Proves that the chat asking to own an unlocked bot belongs to someone at this Mac.
+    /// Settings shows it; adopting a chat spends it.
+    @Published private(set) var pairingCode = TelegramBridge.newPairingCode()
+
+    private static func newPairingCode() -> String { String(format: "%08d", Int.random(in: 0..<100_000_000)) }
 
     /// Owning app state. `unowned` because the bridge is a `lazy var` on
     /// `AppState` — it never outlives its owner.
@@ -68,7 +73,8 @@ final class TelegramBridge: ObservableObject {
     /// Telegram long-poll hold, seconds. The URLSession request timeout must
     /// comfortably exceed this.
     private let pollTimeout = 25
-    private let session: URLSession = {
+    /// Replaced by tests, which have no network.
+    var session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 60
         c.timeoutIntervalForResource = 120
@@ -202,7 +208,7 @@ final class TelegramBridge: ObservableObject {
 
     // MARK: - Per-message handling
 
-    private func handle(_ update: TelegramUpdate, token: String) async {
+    func handle(_ update: TelegramUpdate, token: String) async {
         let text = update.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let chatId = update.chatId
         // Either text or a media attachment is needed to act (parse already
@@ -211,20 +217,23 @@ final class TelegramBridge: ObservableObject {
 
         // Access gate — read live so allow-list edits in Settings take effect at
         // once. This is the bot's only protection against a stranger driving the
-        // local model, so it runs before anything else. Applies to attachment-
-        // only messages too (a photo is enough to adopt a first chat).
-        switch appState.serverOptions.telegram.access(forChatId: chatId) {
+        // local model, so it runs before anything else.
+        switch appState.serverOptions.telegram.access(forChatId: chatId, text: text, pairingCode: pairingCode) {
+        case .unpaired:
+            await send(token: token, chatId: chatId,
+                       text: L10n.text("🔒 Send me the pairing code shown in MLX-Serve → Settings → Messaging to lock this bot to your chat."))
+            return
         case .rejected:
             await send(token: token, chatId: chatId, text: "⛔️ This bot is locked to another chat.")
             return
         case .adopt:
-            // Trust-on-first-use: the first chat to message becomes the owner.
             // Mutating serverOptions persists it (AppState.didSet) and harmlessly
             // re-enters reconcile() as a no-op (token/enabled unchanged).
             appState.serverOptions.telegram.allowedChatIds.append(chatId)
+            pairingCode = Self.newPairingCode()
             await send(token: token, chatId: chatId,
                        text: L10n.format("✅ Locked to this chat. I'll relay your messages to the local model on %@. Send /new anytime to start a fresh conversation.", hostName()))
-            // Fall through and answer this first message (unless it's a command).
+            return  // the message was the code, not a prompt
         case .allowed:
             break
         }
@@ -363,9 +372,10 @@ final class TelegramBridge: ObservableObject {
             thinkingEnabled: cfg.enableThinking,
             autoApprove: false,
             workingDirectory: (cfg.agentMode || cfg.useMCP) ? workspace : nil)
-        let turnConfig = ChatTurnEngine.TurnConfig.from(
+        var turnConfig = ChatTurnEngine.TurnConfig.from(
             resolved,
             telegramChatId: chatId)   // so the agent's createTask reports back here
+        turnConfig.confinedToWorkspace = !resolved.autoApprove
 
         engine.runTurn(
             sessionId: sessionId,

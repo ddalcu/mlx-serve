@@ -26,6 +26,9 @@ const Session = struct {
     available: std.Io.Condition = .init,
     pending: [3]Clip = undefined,
     count: usize = 0,
+    // Only the worker's current partial observes this flag. A queued or
+    // running final must finish even if the next turn has already begun.
+    superseded: std.atomic.Value(bool) = .init(false),
     duplex: WsBridge.Duplex = .{},
     motion: ?*Listener = null,
 
@@ -34,7 +37,8 @@ const Session = struct {
         defer a.free(json);
         try s.conn.ws_mode.?.sendText(json);
     }
-    fn enqueue(s: *Session, turn: u32, samples: []const f32, final: bool) !void {
+    fn enqueue(s: *Session, turn: u32, samples: []const f32, event: vad.Event) !void {
+        const final = event == .final;
         const io = s.conn.io;
         s.lock.lockUncancelable(io);
         defer s.lock.unlock(io);
@@ -42,6 +46,11 @@ const Session = struct {
         if (s.count > 0 and !s.pending[s.count - 1].final) {
             s.count -= 1;
             a.free(s.pending[s.count].pcm);
+        }
+        if (event != .partial) {
+            s.superseded.store(true, .release);
+            try s.send(.{ .type = "speech.stopped", .turn = turn, .discarded = !final });
+            if (!final) return;
         }
         if (s.count == s.pending.len) {
             if (!final) return;
@@ -55,6 +64,7 @@ const Session = struct {
         const io = s.conn.io;
         s.lock.lockUncancelable(io);
         s.duplex.closed.store(true, .release);
+        s.superseded.store(true, .release);
         s.available.signal(io);
         s.lock.unlock(io);
         t.join();
@@ -70,6 +80,7 @@ const Session = struct {
                 return;
             }
             const clip = s.pending[0];
+            if (!clip.final) s.superseded.store(false, .release);
             s.count -= 1;
             @memmove(s.pending[0..s.count], s.pending[1..][0..s.count]);
             s.lock.unlock(io);
@@ -81,7 +92,7 @@ const Session = struct {
     }
     fn recognize(s: *Session, clip: Clip) !void {
         const conn = s.conn;
-        const permit = switch (try queue.admit(a, conn, s.model, true)) {
+        const permit = switch (try queue.admitWithWait(a, conn, s.model, true, clip.final)) {
             .admitted => |p| p,
             .cancelled => return,
             .refused => |e| {
@@ -100,8 +111,12 @@ const Session = struct {
         if (s.duplex.closed.load(.acquire)) return;
         if (gate.textGenRejectReason(gate.textGenTargetOf(lm)) != null or !@import("../../engines/mlx.zig").facts(lm).hears)
             return error.ExpectedSpeechRecognizer;
-        const heard = (try audio.transcribeClip(a, conn, lm, .{ .file = "", .language = s.lang }, clip.pcm)) orelse return;
+        const heard = (try audio.transcribeClip(a, conn, lm, .{ .file = "", .language = s.lang }, clip.pcm, if (clip.final) null else &s.superseded)) orelse return;
         defer a.free(heard.raw);
+        // Serialize the last partial with the endpoint notification.
+        if (!clip.final) s.lock.lockUncancelable(conn.io);
+        defer if (!clip.final) s.lock.unlock(conn.io);
+        if (!clip.final and s.superseded.load(.acquire)) return;
         const kind: Slice = if (clip.final) "transcript.final" else "transcript.partial";
         try s.send(.{ .type = kind, .turn = clip.turn, .text = heard.t.text, .language = heard.t.language });
     }
@@ -153,11 +168,9 @@ const Session = struct {
                     replying = false;
                     if (s.motion) |m| m.restart();
                 },
-                .partial => try s.enqueue(turn, detector.pcm.items, false),
-                .final, .discarded => {
-                    try s.send(.{ .type = "speech.stopped", .turn = turn, .discarded = event == .discarded });
-                    if (event == .final) try s.enqueue(turn, detector.pcm.items, true);
-                    detector.reset();
+                .partial, .final, .discarded => {
+                    try s.enqueue(turn, detector.pcm.items, event);
+                    if (event != .partial) detector.reset();
                 },
             }
         }

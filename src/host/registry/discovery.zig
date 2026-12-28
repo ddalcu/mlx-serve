@@ -793,6 +793,7 @@ pub const StubMeta = struct {
     /// A served pack whose weights stream (`Caps.streamed_weights`), or that can on `stream_experts`.
     streamed: bool = false,
     experts_stream: bool = false,
+    experts_stream_prefetch: bool = false,
     /// The routed experts `stream_experts` would stream; null when the pack cannot.
     expert_bank: ?ExpertBank = null,
     quant_bits: u32 = 0,
@@ -832,9 +833,9 @@ pub const ExpertBank = struct { experts: u32, row_bytes: u64, scratch_bytes: u64
 
 /// The bank of the MLX pack at `dir`, read off the preflight's own bill (`Streamed.packBytes`, linear in the rows);
 /// null when the stream cannot read its experts.
-pub fn expertBank(a: std.mem.Allocator, dir: []const u8) ?ExpertBank {
-    const none = streamed.Streamed.packBytes(a, dir, .{ .rows = 0 }) catch return null;
-    const one = streamed.Streamed.packBytes(a, dir, .{ .rows = 1 }) catch return null;
+pub fn expertBank(a: std.mem.Allocator, dir: []const u8, double_buffer: bool) ?ExpertBank {
+    const none = streamed.Streamed.packBytes(a, dir, .{ .rows = 0 }, double_buffer) catch return null;
+    const one = streamed.Streamed.packBytes(a, dir, .{ .rows = 1 }, double_buffer) catch return null;
     const row = one.slots -| none.slots;
     if (row == 0) return null;
     const experts = std.math.cast(u32, none.experts / row) orelse return null;
@@ -979,6 +980,7 @@ fn applyServedStub(meta: *StubMeta, st: mlx_engine.PluginStub) void {
     meta.context_cap = std.math.cast(u32, st.shell.context_cap) orelse std.math.maxInt(u32);
     meta.streamed = st.caps.streamed_weights;
     meta.experts_stream = st.caps.experts_stream;
+    meta.experts_stream_prefetch = st.caps.experts_stream_prefetch;
     meta.quant_bits = st.shell.quant.bits;
     meta.is_moe = st.caps.moe;
     meta.has_vision = st.caps.images;
@@ -1015,7 +1017,7 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
     var meta = parseStubMeta(allocator, bytes, sniff.present);
     const plugin_stub = mlx_engine.api().plugin_stub(io, allocator, trimmed, bytes);
     if (plugin_stub) |p| applyServedStub(&meta, p);
-    if (meta.experts_stream) meta.expert_bank = expertBank(allocator, trimmed);
+    if (meta.experts_stream) meta.expert_bank = expertBank(allocator, trimmed, meta.experts_stream_prefetch);
     // A chat pack with no template of its own runs the embedded one, and each of those thinks.
     meta.has_thinking = meta.has_chat and (sniff.thinking or !sniff.present);
     if (meta.has_chat) {
@@ -2321,14 +2323,14 @@ test "expertBank: experts per layer, one slot row and the scratch, so rows x row
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
 
     // An expert's record: 3 x (weight + scales + biases) = 1920 B at the narrow layer, 3840 B at the wide one.
-    const bank = expertBank(a, dir).?;
+    const bank = expertBank(a, dir, false).?;
     try std.testing.expectEqual(ExpertBank{ .experts = 4, .row_bytes = 5760, .scratch_bytes = 48 * 5760 }, bank);
     for ([_]u32{ 1, 3 }) |rows| {
-        const bill = try streamed.Streamed.packBytes(a, dir, .{ .rows = rows });
+        const bill = try streamed.Streamed.packBytes(a, dir, .{ .rows = rows }, false);
         try std.testing.expectEqual(bank.scratch_bytes + rows * bank.row_bytes, bill.slots);
         try std.testing.expectEqual(bank.experts * bank.row_bytes, bill.experts);
     }
-    try std.testing.expectEqual(@as(?ExpertBank, null), expertBank(a, "/nonexistent-pack"));
+    try std.testing.expectEqual(@as(?ExpertBank, null), expertBank(a, "/nonexistent-pack", false));
 }
 
 test "readStubMeta: has_thinking reads the template on disk" {

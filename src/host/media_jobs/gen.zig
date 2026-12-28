@@ -526,6 +526,26 @@ pub const MUSIC_ROUTE_HINT = "loaded audio model is a music generator; POST /v1/
 pub const TTS_ROUTE_HINT = "loaded audio model is a TTS voice; POST /v1/audio/speech";
 pub const SOUND_ROUTE_HINT = "loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations";
 
+/// A raw PCM stream's head; its chunks follow, and the zero chunk only when the audio is complete.
+pub const PCM_STREAM_HEAD = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+
+/// Streamed speech, 16-bit mono: an SSE `audio` event, or one chunk of a raw PCM body.
+pub fn sendAudioFrame(allocator: std.mem.Allocator, conn: *Conn, want_sse: bool, sample_rate: u32, pcm: []const u8) !void {
+    if (want_sse) {
+        const encoder = std.base64.standard.Encoder;
+        const data = try allocator.alloc(u8, encoder.calcSize(pcm.len));
+        defer allocator.free(data);
+        var head: [96]u8 = undefined;
+        try conn.writeAllNoFlush(try std.fmt.bufPrint(&head, "data: {{\"type\":\"audio\",\"format\":\"pcm16\",\"sample_rate\":{d},\"data\":\"", .{sample_rate}));
+        try conn.writeAllNoFlush(encoder.encode(data, pcm));
+        return conn.writeAll("\"}\n\n");
+    }
+    var size: [24]u8 = undefined;
+    try conn.writeAllNoFlush(try std.fmt.bufPrint(&size, "{x}\r\n", .{pcm.len}));
+    try conn.writeAllNoFlush(pcm);
+    try conn.writeAll("\r\n");
+}
+
 /// `extra` is a JSON fragment (`,"key":value`) spliced into the streaming `complete` event.
 pub fn sendWavWith(allocator: std.mem.Allocator, conn: *Conn, wav: []const u8, want_stream: bool, extra: []const u8) !void {
     if (want_stream) {
@@ -686,10 +706,15 @@ fn sumSafetensorsIn(io: std.Io, dir: std.Io.Dir) u64 {
 
 const h3_bill = @import("../../plugins/minimax_h3/config.zig");
 
-/// Frees every H3 engine's resident cache; returns the bytes released. For a load that would
-/// otherwise be refused for memory.
-pub fn releaseMediaResidency() u64 {
-    return minimax_h3.releaseAllResidents();
+/// Frees every H3 engine's resident cache but the one of the plugin handle `keep`; returns the bytes released.
+/// For work that would otherwise be refused for memory.
+pub fn releaseMediaResidency(keep: ?*const anyopaque) u64 {
+    return minimax_h3.releaseAllResidents(keep);
+}
+
+/// What the H3 engine at `handle` keeps loaded now; null for any other plugin.
+pub fn residentSetBytes(handle: *const anyopaque) ?u64 {
+    return minimax_h3.residentBytes(handle);
 }
 
 /// The generation peak a media load preflight bills: the media plugin's load bill, else the pack's safetensors —
@@ -1597,7 +1622,7 @@ test "fitRefDims preserves aspect, caps at ~1MP, rounds to multiples of 32, neve
 
 test "decodeImageToBCHW covers with a center crop instead of stretching" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // 100x50 source: black | white(center 50 cols) | black. Covering a 50x50
     // target must sample ONLY the centered square window → all white.

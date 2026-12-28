@@ -295,7 +295,7 @@ pub fn parseAs(comptime asr: bool, dir: *const abi.PackDir, config_json: abi.Str
     c.join_gate_up = !stub and span == null and c.embedding_pack and !c.tie_word_embeddings and
         field(outer, "quantization") == null and field(outer, "quantization_config") == null;
 
-    var p: abi.Parsed = .{ .caps = .{ .batches_decode = !moe and c.rope != .dynamic, .moe = moe, .dflash_capture = true, .experts_stream = moe } };
+    var p: abi.Parsed = .{ .caps = .{ .batches_decode = !moe and c.rope != .dynamic, .moe = moe, .dflash_capture = true, .experts_stream = moe, .experts_stream_prefetch = moe } };
     const s = &p.shell;
     s.* = .{
         .vocab_size = c.vocab_size,

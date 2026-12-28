@@ -1,5 +1,5 @@
 //! Stella GNM motion's claims, bills, pack numbers and request fields, MLX-free: a `stella_gnm_motion` config.json
-//! beside the flow weights (`model.safetensors`) and WavLM (`wavlm.safetensors`).
+//! beside the flow weights (`model.safetensors`) and its ears (`wavlm.safetensors` or `qwen.safetensors`).
 
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
@@ -26,6 +26,17 @@ pub const body_dims = 20;
 pub const mel_hz = 60;
 pub const max_layers = 16;
 const default_dilations = [max_layers]u32{ 1, 2, 4, 1, 2, 4, 1, 2, 1, 2, 4, 8, 1, 2, 4, 8 };
+/// What a pack hears words with; its weights are `<name>.safetensors`.
+pub const Ears = enum {
+    wavlm,
+    qwen,
+
+    pub fn file(e: Ears) []const u8 {
+        return switch (e) {
+            inline else => |kind| @tagName(kind) ++ ".safetensors",
+        };
+    }
+};
 /// Affect values a request may pass: mode_sing, smile, brow_furrow, brow_raise, expr_energy, head_energy.
 pub const max_affect = 6;
 
@@ -36,10 +47,19 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
 
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
     _ = m;
-    return bill.files(dir, &.{ "model.safetensors", "wavlm.safetensors" });
+    const files = bill.files(dir, &.{ required_file, Ears.wavlm.file(), Ears.qwen.file() });
+    if (comptime !@import("builtin").os.tag.isDarwin()) return files;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const buf = a.alloc(u8, 1 << 20) catch return files;
+    var why: abi.Verdict = .{};
+    const pack = parsePack(a, dir.readFile("config.json", buf, &why) orelse return files) catch return files;
+    // The Neural Engine keeps its own copy at half precision: the ears' file is that already, the flow's is f32.
+    return files + if (pack.onNeuralEngine()) dir.fileBytes(pack.ears.file()) + dir.fileBytes(required_file) / 2 else 0;
 }
 
-/// A long clip's whole peak: the weights, and the larger of WavLM over a ten-second piece and the flow's [T, T] masks
+/// A long clip's whole peak: the weights, and the larger of the ears over their longest piece and the flow's [T, T] masks
 /// at 30 fps. A live chunk is never billed.
 pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
     _ = .{ dir, m };
@@ -83,6 +103,8 @@ pub const Pack = struct {
     motion_dim: u32,
     has_translation: bool = false,
     has_body: bool = false,
+    ears: Ears = .wavlm,
+    /// Values a frame keeps of what the ears hear.
     wavlm_dim: u32,
     affect_dim: u32,
     rho_head: f32 = 0,
@@ -93,6 +115,11 @@ pub const Pack = struct {
     /// Self then partner prosody.
     p_mean: [8]f32,
     p_std: [8]f32,
+
+    /// Whether the Neural Engine's programs serve it: they are one shape, the 30 fps packs' that hear with Qwen.
+    pub fn onNeuralEngine(p: Pack) bool {
+        return p.ears == .qwen and p.fps == 30;
+    }
 
     pub fn extraDims(p: Pack) usize {
         return @as(usize, if (p.has_translation) trans_dims else 0) + @as(usize, if (p.has_body) body_dims else 0);
@@ -122,6 +149,7 @@ pub fn parsePack(a: std.mem.Allocator, json: []const u8) !Pack {
         motion_dim: u32,
         has_translation: bool = false,
         has_body: bool = false,
+        ears: Ears = .wavlm,
         wavlm_dim: u32,
         affect_dim: u32,
         rho_head: f32 = 0,
@@ -171,6 +199,7 @@ pub fn parsePack(a: std.mem.Allocator, json: []const u8) !Pack {
         .motion_dim = j.motion_dim,
         .has_translation = j.has_translation,
         .has_body = j.has_body,
+        .ears = j.ears,
         .wavlm_dim = j.wavlm_dim,
         .affect_dim = j.affect_dim,
         .rho_head = j.rho_head,
@@ -192,6 +221,8 @@ pub const Params = struct {
     /// Emit every frame the audio covers, the lookahead past its end replicated.
     final: bool = false,
     cfg: f32 = 2.0,
+    /// The expressions' noise, in place of the pack's `temp_expr`.
+    temperature: ?f32 = null,
     steps: u32 = 6,
     sample_rate: u32 = 16000,
     affect: [max_affect]f32 = @splat(0),
@@ -221,6 +252,10 @@ pub fn parseParams(json: []const u8, affect_dim: u32) union(enum) { ok: Params, 
     if (o.get("cfg")) |c| {
         p.cfg = number(c) orelse return .{ .bad = "motion: 'cfg' is a number" };
         if (!(p.cfg >= 0 and p.cfg <= 10)) return .{ .bad = "motion: 'cfg' is between 0 and 10" };
+    }
+    if (o.get("temperature")) |t| {
+        p.temperature = number(t) orelse return .{ .bad = "motion: 'temperature' is a number" };
+        if (!(p.temperature.? >= 0 and p.temperature.? <= 10)) return .{ .bad = "motion: 'temperature' is between 0 and 10" };
     }
     if (o.get("steps")) |s| {
         if (s != .integer or s.integer < 1 or s.integer > 32) return .{ .bad = "motion: 'steps' is a whole number from 1 to 32" };
@@ -265,17 +300,39 @@ test "stella config: a long clip is billed at least what it was measured to peak
     try testing.expectEqual(bill_of("{}"), bill_of("{\"samples\":99,\"sample_rate\":0}"));
 }
 
+test "stella config: a load is billed its files, and the Neural Engine's own copy of a pack it serves" {
+    const rest =
+        \\"n_mels":64,"lookahead":2,"width":16,"layers":2,"heads":2,"motion_dim":6,"wavlm_dim":8,"affect_dim":6,
+        \\"exp_indices":[3],"y_mean":[0,0,0,0,0,0],"y_std":[1,1,1,1,1,1],"p_mean":[0,0,0,0,0,0,0,0],"p_std":[1,1,1,1,1,1,1,1]}
+    ;
+    const copy: u64 = if (@import("builtin").os.tag.isDarwin()) 100 + 40 / 2 else 0;
+    for ([_]struct { []const u8, []const u8, u64 }{
+        .{ "{\"fps\":15,\"subframes\":4," ++ rest, "wavlm.safetensors", 140 },
+        .{ "{\"fps\":30,\"subframes\":2," ++ rest, "wavlm.safetensors", 140 },
+        .{ "{\"ears\":\"qwen\",\"fps\":15,\"subframes\":4," ++ rest, "qwen.safetensors", 140 },
+        .{ "{\"ears\":\"qwen\",\"fps\":30,\"subframes\":2," ++ rest, "qwen.safetensors", 140 + copy },
+    }) |c| {
+        const mem: sdk.fixture.MemDir = .{ .files = &.{
+            .{ .name = "config.json", .bytes = c[0] },
+            .{ .name = "model.safetensors", .bytes = &@as([40]u8, @splat(0)) },
+            .{ .name = c[1], .bytes = &@as([100]u8, @splat(0)) },
+        } };
+        const dir = mem.packDir();
+        try testing.expectEqual(c[2], billLoad(&dir, &.{}));
+    }
+}
+
 test "stella config: a request reads its fields and refuses the rest by name" {
-    const ok = parseParams("{\"session\":\"a1\",\"reset\":true,\"cfg\":3,\"steps\":8,\"sample_rate\":24000,\"affect\":[1,0,0,0,0.5,2]}", 6).ok;
+    const ok = parseParams("{\"session\":\"a1\",\"reset\":true,\"cfg\":3,\"temperature\":0.5,\"steps\":8,\"sample_rate\":24000,\"affect\":[1,0,0,0,0.5,2]}", 6).ok;
     try testing.expectEqualStrings("a1", ok.session());
-    try testing.expect(ok.reset and !ok.final and ok.cfg == 3 and ok.steps == 8 and ok.sample_rate == 24000);
+    try testing.expect(ok.reset and !ok.final and ok.cfg == 3 and ok.temperature.? == 0.5 and ok.steps == 8 and ok.sample_rate == 24000);
     try testing.expectEqual(@as(f32, 0.5), ok.affect[4]);
     const d = parseParams("{}", 6).ok;
-    try testing.expect(d.cfg == 2 and d.steps == 6 and d.sample_rate == 16000 and d.session_len == 0 and d.affect[0] == 0);
+    try testing.expect(d.cfg == 2 and d.temperature == null and d.steps == 6 and d.sample_rate == 16000 and d.session_len == 0 and d.affect[0] == 0);
     for ([_][]const u8{
-        "[]",                      "{\"steps\":0}",       "{\"steps\":33}",        "{\"cfg\":-1}",
-        "{\"sample_rate\":22050}", "{\"affect\":[1,2]}",  "{\"reset\":1}",         "{\"session\":5}",
-        "{\"session\":\"" ++ @as([65]u8, @splat('x')) ++ "\"}",
+        "[]",                                                   "{\"steps\":0}",        "{\"steps\":33}", "{\"cfg\":-1}",
+        "{\"sample_rate\":22050}",                              "{\"affect\":[1,2]}",   "{\"reset\":1}",  "{\"session\":5}",
+        "{\"session\":\"" ++ @as([65]u8, @splat('x')) ++ "\"}", "{\"temperature\":11}",
     }) |bad| try testing.expect(parseParams(bad, 6) == .bad);
 }
 
@@ -333,6 +390,7 @@ test "stella config: a pack's numbers, and a geometry this plugin does not serve
         .{ "\"subframes\":2", "\"subframes\":4" },
         .{ "\"dilations\":[4,8]", "\"dilations\":[4]" },
         .{ "\"attn_window\":192", "\"attn_window\":0" },
+        .{ "\"affect_dim\":6", "\"affect_dim\":8" },
         .{ "\"temp_head\":0.7", "\"temp_head\":-1" },
         .{ "\"eye_fc\":2.5", "\"eye_fc\":0" },
     }) |edit| {

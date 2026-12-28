@@ -104,6 +104,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         .vsa = contract,
         .resident = h3.Resident.init(gpa),
     };
+    e.resident.owner = e;
     h3.registerResident(&e.resident);
     return e;
 }
@@ -245,6 +246,11 @@ fn badRefVideo(req: *const abi.Request, index: usize) Verdict {
     return req.refuseFmt(.unsupported, "a 'ref_videos' frame could not be decoded (PNG/JPEG expected)", "could not decode a 'ref_videos'[{d}] frame (PNG/JPEG expected)", .{index});
 }
 
+fn listLen(b: *const job.Body, key: []const u8) usize {
+    const v = b.get(key) orelse return 0;
+    return if (v == .array) v.array.items.len else 0;
+}
+
 /// The REF2VA references decoded into `out` in `resolveRefs` order; a reference the server cannot use is a named
 /// refusal, never dropped (the generation would succeed and ignore what the user asked it to follow).
 fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u32, gen_frames: u32, chained: bool, voice_ref: bool, s: mlx.mlx_stream, out: *std.ArrayList(h3.RefMedia)) !?Verdict {
@@ -254,6 +260,8 @@ fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u3
         if (std.mem.eql(u8, raw, "max")) break :blk .max;
         return bad("'ref_image_size' must be \"match\" or \"max\"");
     };
+    if (h3.refCountReject(listLen(b, "ref_images"), listLen(b, "ref_videos"), listLen(b, "ref_audios"), chained)) |why|
+        return Verdict.named(.unsupported, why.message());
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -273,10 +281,11 @@ fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u3
         if (item != .object) return bad("'ref_videos' must be an array of {\"frames\":[…],\"audio\":\"…\"} objects");
         const fr = item.object.get("frames") orelse return req.refuseFmt(.unsupported, "a 'ref_videos' entry needs a 'frames' array", "'ref_videos'[{d}] needs a 'frames' array of base64 PNG/JPEG strings", .{vi});
         if (fr != .array) return req.refuseFmt(.unsupported, "a 'ref_videos' entry needs a 'frames' array", "'ref_videos'[{d}] needs a 'frames' array of base64 PNG/JPEG strings", .{vi});
-        const frames = try a.alloc([]u8, fr.array.items.len);
-        for (fr.array.items, frames, 0..) |f, *dst, fi| {
+        // The output cannot reach past its own length: later frames are never decoded.
+        const frames = try a.alloc([]u8, @min(fr.array.items.len, gen_frames));
+        for (fr.array.items, 0..) |f, fi| {
             if (f != .string) return req.refuseFmt(.unsupported, "a 'ref_videos' frames array is malformed", "'ref_videos'[{d}].frames must be an array of base64 PNG/JPEG strings", .{vi});
-            dst.* = job.imageUpload(a, f.string) catch return req.refuseFmt(.unsupported, "a 'ref_videos' frame is not valid base64", "'ref_videos'[{d}].frames[{d}] is not valid base64", .{ vi, fi });
+            if (fi < frames.len) frames[fi] = job.imageUpload(a, f.string) catch return req.refuseFmt(.unsupported, "a 'ref_videos' frame is not valid base64", "'ref_videos'[{d}].frames[{d}] is not valid base64", .{ vi, fi });
         }
         try videos.append(a, frames);
         var track: ?[]f32 = null;
@@ -307,8 +316,7 @@ fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u3
     for (videos.items, tracks.items, in_v, 0..) |fr, track, *r, i| {
         if (fr.len == 0) return req.refuseFmt(.unsupported, "a 'ref_videos' entry has no frames", "'ref_videos'[{d}] has no frames", .{i});
         const sz = image_pixels.nativeSize(fr[0]) orelse return req.refuseFmt(.unsupported, "a 'ref_videos' frame could not be decoded (PNG/JPEG expected)", "could not decode 'ref_videos'[{d}].frames[0] (PNG/JPEG expected)", .{i});
-        // A reference longer than the generation is cut before it snaps to the ladder: the output cannot reach it.
-        r.* = .{ .kind = .video, .w = sz.w, .h = sz.h, .frames = @min(@as(u32, @intCast(fr.len)), gen_frames), .soundtrack_samples = if (track) |p| @intCast(p.len / 2) else null };
+        r.* = .{ .kind = .video, .w = sz.w, .h = sz.h, .frames = @intCast(fr.len), .soundtrack_samples = if (track) |p| @intCast(p.len / 2) else null };
     }
     const in_a = try a.alloc(h3.RefInput, audios.items.len);
     for (audios.items, in_a) |pcm, *r| r.* = .{ .kind = .audio, .audio_samples = @intCast(pcm.len / 2) };
@@ -692,7 +700,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const mem = memNow(req);
     const vae_file = dir.fileBytes("video_vae.safetensors");
     const encode_held = config.requestEncodeHeld(width, height, shape.frame_count, init.pixels != null, chain_windows, e.supports_refs, ref_rows);
-    const plan = config.plan(.{
+    const plan = e.resident.plan(.{
         .streaming = e.realita,
         .sizes = .{
             .te = dir.fileBytes("text_encoder.safetensors"),
@@ -710,14 +718,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .total_ram = mem.total,
         .gpu_limit = mem.gpu_limit,
         .gpu_active = mem.gpu_active,
-        .weights_page = mlx.cudaAvailable(),
+        .weights_page = mlx.weightsPage(),
         .activations = activations,
         .encode_held = encode_held,
         .init = init.pixels != null,
         .billed_lift = config.billedEncodeLift(vae_file, encode_held, &e.machine),
     });
-    // The staged plan starts from a clean slate.
-    if (plan.resident == null) _ = e.resident.release();
     if (plan.refused) |r| {
         const gb = 1024.0 * 1024.0 * 1024.0;
         return switch (r.what) {
@@ -729,7 +735,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
                 const cache = bcast_row > 0;
                 break :canvas req.refuseFmt(.too_large, "the canvas does not fit in memory: use a smaller canvas or fewer frames", "{d}x{d} x {d} frames needs ~{d:.1} GB ({d:.1} GB DiT{s} + {d:.1} GB for {d} sequence rows{s}) but {d:.1} GB is available: use a smaller canvas or fewer frames{s}", .{
                     width,                                     height,                                                              shape.frame_count,
-                    @as(f64, @floatFromInt(r.need)) / gb,      @as(f64, @floatFromInt(r.dit)) / gb,                                 if (mlx.cudaAvailable()) " paged to RAM" else "",
+                    @as(f64, @floatFromInt(r.need)) / gb,      @as(f64, @floatFromInt(r.dit)) / gb,                                 if (mlx.weightsPage()) " paged to RAM" else "",
                     @as(f64, @floatFromInt(activations)) / gb, rows,                                                                if (cache) " with the fast recipe's attention cache" else "",
                     @as(f64, @floatFromInt(r.avail)) / gb,     if (cache) ", or \"turbo\", which keeps no attention cache" else "",
                 });
@@ -750,6 +756,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
 
     var paths_c: [lora.MAX_LORAS][]const u8 = undefined;
     for (e.lora_paths[0..e.lora_n], 0..) |p, i| paths_c[i] = p;
+    const limit = e.resident.liftLimit(plan);
+    defer limit.restore();
     const io = std.Io.Threaded.global_single_threaded.io();
     var res = h3.generate(gpa, io, paths, .{
         .condition_key = if (e.realita and plan.resident != null) @import("realita_cache.zig").conditionKey(
@@ -998,6 +1006,12 @@ fn fixtureVaeEncoder(vae: *sdk.tensors.Tensors) !void {
 
 const testing = std.testing;
 
+/// Free RAM the tiny pack's request cannot fit: room for the weights but not the request in one memory, too little for
+/// the weights alone on a discrete CUDA card.
+pub fn noRoom() u64 {
+    return if (mlx.cudaAvailable() and !mlx.cudaIntegrated()) 1024 else 1 << 20;
+}
+
 test "minimax_h3 plugin: a request that names no canvas runs the pack's trained canvas, not a toy one" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1032,7 +1046,7 @@ test "minimax_h3 plugin: a canvas past the live memory is refused before any sta
     defer arena.deinit();
     var pack = try MediaPack.open(arena.allocator());
     defer pack.close();
-    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1 << 20 };
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = noRoom() };
     var buf: [512]u8 = undefined;
     var len: usize = 0;
     const dir = pack.mem.packDir();
@@ -1103,6 +1117,51 @@ test "minimax_h3 plugin: a reference the server cannot use is refused by name, n
     defer none.deinit(gpa);
     try testing.expect((try references(&req, &none_b, 864, 480, 124, false, false, s, &none)) == null);
     try testing.expectEqual(@as(usize, 0), none.items.len);
+}
+
+test "minimax_h3 plugin: too many references are refused before any is decoded" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const cases = [_]struct { body: []const u8, chained: bool = false, needle: []const u8 }{
+        .{ .body = "{\"ref_images\":[\"!\",\"!\",\"!\",\"!\",\"!\",\"!\",\"!\",\"!\",\"!\",\"!\"]}", .needle = "'ref_images' takes at most 9" },
+        .{ .body = "{\"ref_videos\":[{},{},{}]}", .chained = true, .needle = "at most 2 with" },
+        .{ .body = "{\"ref_audios\":[\"!\",\"!\",\"!\",\"!\"]}", .needle = "'ref_audios' takes at most 3" },
+    };
+    for (cases) |c| {
+        var buf: [256]u8 = undefined;
+        var len: usize = 0;
+        const req: abi.Request = .{ .body = .of(c.body), .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
+        var b = job.Body.parse(testing.allocator, c.body).?;
+        defer b.deinit();
+        var out: std.ArrayList(h3.RefMedia) = .empty;
+        defer out.deinit(gpa);
+        const v = (try references(&req, &b, 64, 64, 5, c.chained, false, s, &out)) orelse return error.ExpectedRejection;
+        const msg = if (len > 0) buf[0..len] else v.why.slice();
+        testing.expect(std.mem.indexOf(u8, msg, c.needle) != null) catch |e| {
+            std.debug.print("{s}: {s}\n", .{ c.body, msg });
+            return e;
+        };
+    }
+    // Frames past the generation's length are never used, so they are never decoded.
+    const video = try testFrames(a, 5, 64, 64);
+    const body = try std.fmt.allocPrint(a, "{{\"ref_videos\":[{{\"frames\":{s},\"!\"]}}]}}", .{video[0 .. video.len - 1]});
+    var buf: [256]u8 = undefined;
+    var len: usize = 0;
+    const req: abi.Request = .{ .body = .of(body), .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
+    var b = job.Body.parse(testing.allocator, body).?;
+    defer b.deinit();
+    var out: std.ArrayList(h3.RefMedia) = .empty;
+    defer {
+        for (out.items) |*ref| ref.deinit();
+        out.deinit(gpa);
+    }
+    testing.expect(try references(&req, &b, 64, 64, 5, false, false, s, &out) == null) catch |e| {
+        std.debug.print("{s}\n", .{buf[0..len]});
+        return e;
+    };
 }
 
 test "minimax_h3 plugin: valid references leave no refusal to mask a later failure" {
@@ -1420,7 +1479,7 @@ test "minimax_h3 plugin: REF2VA pack admits chain_windows and bills continuation
     defer pack.close();
 
     // Verify REF2VA chain_windows: 2 clears pre-load gating and bills target (2*4 + 2*8 = 24) + continuation (2*4 = 8) = 32 rows.
-    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1 << 20 };
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = noRoom() };
     var buf: [512]u8 = undefined;
     var len: usize = 0;
     const dir = pack.mem.packDir();
@@ -1458,7 +1517,7 @@ test "minimax_h3 plugin: ref-only Omni pack enforces chained ref caps and bills 
 
     // 2 ref_videos + chain_windows: 2 clears cap and ref decoding, billing target (2*1 + 2*8 = 18) + 2 ref_videos (4) + continuation (2) = 24 rows.
     const two_vid_body = try std.fmt.allocPrint(a, "{{\"prompt\":\"<Video 1> moves\",\"width\":32,\"height\":32,\"num_frames\":5,\"steps\":2,\"chain_windows\":2,\"ref_videos\":[{{\"frames\":{s}}},{{\"frames\":{s}}}]}}", .{ five_fr, five_fr });
-    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1 << 20 };
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = noRoom() };
     var buf: [512]u8 = undefined;
     var len: usize = 0;
     const dir = pack.mem.packDir();

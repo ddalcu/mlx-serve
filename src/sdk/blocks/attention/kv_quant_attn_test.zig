@@ -237,7 +237,7 @@ test "qkv decode kernel parity: multi-block split-KV merge (T_k > BLOCK)" {
 }
 
 test "qkv decode simdgroup-matrix kernel: two head tiles, 8-bit dims across words, ragged spans; block kernel when off" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     // Dispatch leaves the kernel to the block kernel on NAX; forced off, it is checked on every GPU.
     const nax = @import("../linear/verify_qmm_nax.zig");
     const saved = nax.vqmm_nax_probe_override;
@@ -256,7 +256,7 @@ test "qkv decode simdgroup-matrix kernel: two head tiles, 8-bit dims across word
 }
 
 test "qkv decode simdgroup-matrix kernel: a NAX GPU keeps the block kernel at 4K keys" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const nax = @import("../linear/verify_qmm_nax.zig");
     // Both arms forced, so the test means the same on an M4 and an M5.
     const saved = nax.vqmm_nax_probe_override;
@@ -272,7 +272,7 @@ test "qkv decode simdgroup-matrix kernel: a NAX GPU keeps the block kernel at 4K
 }
 
 test "qkv decode simdgroup-matrix kernel: a NAX GPU serves the read under a bias a head and sinks on it" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const nax = @import("../linear/verify_qmm_nax.zig");
     // Bar: on a NAX tile Inkling's read takes the kernel; the plain read keeps the block kernel (the test above).
     const saved = nax.vqmm_nax_probe_override;

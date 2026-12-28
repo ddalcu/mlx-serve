@@ -59,6 +59,16 @@ final class VoicePreviewer: ObservableObject {
     func preview(_ spec: String, engine: VoiceEngine = .kokoro) {
         let voice = spec.trimmingCharacters(in: .whitespaces)
         guard !voice.isEmpty else { return }
+        switch engine {
+        case .phonon: preview(.phonon)
+        case .lfm3: preview(.lfm3(voice: voice))
+        default: preview(.kokoro(voice: voice))
+        }
+    }
+
+    func preview(_ selection: NeuralVoice) {
+        let voice = selection.id
+        guard !voice.isEmpty else { return }
 
         generation += 1
         let gen = generation
@@ -69,11 +79,6 @@ final class VoicePreviewer: ObservableObject {
         inFlight = Task { [weak self] in
             guard let self else { return }
             let text = KokoroVoiceCatalog.previewSentence(for: voice)
-            let selection: NeuralVoice = switch engine {
-            case .phonon: .phonon
-            case .lfm3: .lfm3(voice: voice)
-            default: .kokoro(voice: voice)
-            }
             let data = await self.synthesize(text, selection)
             // A newer preview started while this one was synthesizing — drop it
             // rather than talking over the voice the user actually wants.

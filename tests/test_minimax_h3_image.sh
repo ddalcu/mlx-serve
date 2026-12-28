@@ -3,7 +3,8 @@
 # preflight's NUMBER (the text encoder stage binds the 4-bit pack, never the ~37 GB sum), named 400s (a step count, a
 # side past 6272, a bad `min_generation_area`), a seeded text-to-image PNG at the requested size that is a picture (no
 # seams on the 16-px latent grid), a small request generated on the minimum-area canvas and resized back (logged), and
-# an edit of that image that keeps its size, counts one reference and is a picture too.
+# an edit of that image that keeps its size, counts one reference and is a picture too, and a repeated request that
+# loads nothing.
 #
 #   H3_IMAGE_MODEL=<dir> ./tests/test_minimax_h3_image.sh [port]   # default ddalcu/MiniMax-H3-Image-MLX-Serve-4bit; SKIP without
 #
@@ -28,11 +29,11 @@ trap 'srv_stop "$SRV"' EXIT
 srv_wait_health "http://127.0.0.1:$PORT" 180 1 "$SRV" || { echo "FAIL: server did not start"; tail -8 "$LOG"; exit 1; }
 rc=0
 
-# [1] capability + staged preflight: max(TE 15.8, DiT 18.7 shedding AdaLN, VAE 2.3), not their sum.
+# [1] capability + staged preflight: max(TE 15.8, DiT 18.7 shedding AdaLN or its FP8 copies, VAE 2.3), not their sum.
 curl -s "http://127.0.0.1:$PORT/v1/models" | grep -q '"image"' \
   && echo "PASS: /v1/models advertises image" || { echo "FAIL: /v1/models missing image capability"; rc=1; }
 PEAK=$(grep -m1 "media peak" "$LOG" | sed -E 's/.*media peak ~([0-9.]+) GB.*/\1/')
-if [ -n "$PEAK" ] && python3 -c "import sys; sys.exit(0 if 12.0 < float('$PEAK') < 20.0 else 1)"; then
+if [ -n "$PEAK" ] && python3 -c "import sys; sys.exit(0 if 12.0 < float('$PEAK') < 24.0 else 1)"; then
   echo "PASS: media preflight billed the biggest stage (~$PEAK GB)"
 else
   echo "FAIL: media preflight peak '$PEAK' GB is not the staged bill"; rc=1
@@ -205,6 +206,20 @@ if [ "$d0" = "512x384" ] && [ "$d1" = "512x384" ] && ! cmp -s "$OUT/lora_s0.png"
 else
   echo "FAIL: runtime LoRA check (d0=$d0 d1=$d1)"; rc=1
 fi
+
+# [8] the same request twice in a row draws the same picture; on CUDA the second loads neither the text encoder nor the DiT.
+B='{"prompt":"a lighthouse on a cliff","size":"512x384","seed":3,"min_generation_area":196608}'
+k1=$(post "$B" "$OUT/keep1.png")
+n=$(grep -c "resident hit" "$LOG")
+k2=$(post "$B" "$OUT/keep2.png")
+hits=$(($(grep -c "resident hit" "$LOG") - n))
+# RAM, and on a card of its own the GPU memory too.
+free=$({ grep -o 'available [0-9]*' "$LOG" | head -1; grep -o 'on the GPU, [0-9]*' "$LOG" | head -1; } | tr -dc '0-9\n' | sort -n | head -1)
+if [ "$k1$k2" != 512x384512x384 ] || ! cmp -s "$OUT/keep1.png" "$OUT/keep2.png"; then echo "FAIL: a request failed or the second drew another picture ($k1, $k2)"; rc=1
+elif [ "$(uname)" = Darwin ]; then [ $hits = 0 ] && echo "PASS: a Mac frees every stage, same picture" || { echo "FAIL: a Mac kept the model"; rc=1; }
+elif [ "${free:-0}" -lt 60 ]; then echo "SKIP: the set, a request and the margin need up to 60 GB free, ${free:-?} GB were"
+elif [ $hits = 2 ]; then echo "PASS: the second request hit the text encoder and the DiT, same picture"
+else echo "FAIL: the second request loaded the model again"; rc=1; fi
 
 echo "outputs: $OUT"
 exit $rc

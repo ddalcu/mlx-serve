@@ -285,6 +285,8 @@ pub const SubmitParams = struct {
 pub const PromiseLedger = struct {
     base_active: u64 = 0,
     promised: u64 = 0,
+    /// Raised when the ledger starts over: a promise of an earlier one is not in it any more.
+    epoch: u32 = 0,
 
     pub fn outstanding(self: PromiseLedger, active_now: u64) u64 {
         return self.promised -| (active_now -| self.base_active);

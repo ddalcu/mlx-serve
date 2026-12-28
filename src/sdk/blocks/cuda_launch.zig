@@ -1,4 +1,5 @@
-//! MLX custom kernels on the inference thread. A name identifies one source and pointer signature.
+//! MLX custom kernels on the inference thread. A name identifies one source.
+const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const Graph = @import("../../mlx/ops.zig").Graph;
 const Scope = @import("../../mlx/scope.zig").Scope;
@@ -108,6 +109,11 @@ fn apply(
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(config, grid[0], grid[1], grid[2]));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(config, block[0], block[1], block[2]));
     for (args) |arg| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, arg[0], arg[1]));
+    // MLX caches a CUDA kernel's source by its name and arguments, not by the pointer types it was generated for.
+    var types: u32 = 0;
+    for (inputs) |a| types = types *% 31 +% @as(u32, @intCast(@intFromEnum(mlx.mlx_array_dtype(a))));
+    for (outputs) |out| types = types *% 31 +% @as(u32, @intCast(@intFromEnum(out.dtype)));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, "TYPES_", @intCast(types & std.math.maxInt(c_int))));
     for (outputs) |out| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, out.shape.ptr, out.shape.len, out.dtype));
 
     const in = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
@@ -116,4 +122,17 @@ fn apply(
     errdefer _ = mlx.mlx_vector_array_free(out);
     try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&out, kernel, in, config, stream));
     return out;
+}
+
+test "cuda launch: one kernel over two output dtypes is two builds" {
+    const s = mlx.gpuStream();
+    if (!enabled(s)) return error.SkipZigTest;
+    var g = Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const copy: Kernel = .{ .name = "launch_copy", .inputs = &.{"x"}, .outputs = &.{"out"}, .body = "float v = x[threadIdx.x]; out[threadIdx.x] = v;" };
+    const x = try g.adopt(mlx.mlx_array_new_data(&[_]i32{ 1, 2, 3, 4 }, &[_]c_int{4}, 1, .int32));
+    for ([_]mlx.mlx_dtype{ .float16, .float32 }) |dt| {
+        const y = try launchGraph(&g, copy, .{x}, .{.{ .shape = &.{4}, .dtype = dt }}, .{ 4, 1, 1 }, .{ 4, 1, 1 }, &.{}, "launch_copy\n", .{});
+        try @import("../../mlx/ops.zig").expectBitEqual(try g.astype(y[0], .int32), x);
+    }
 }
