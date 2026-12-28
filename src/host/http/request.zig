@@ -357,13 +357,13 @@ pub fn cacheImportPeakFits(io: std.Io, peak: u64, already_reserved: u64, request
 pub fn drainBody(stream: *Conn, head: *const RequestHead, limit_ms: i64) void {
     var scratch: [16 * 1024]u8 = undefined;
     var left = @min(head.totalSize(), max_request_bytes) -| head.len;
-    const started_ms = nowMsMonotonic(stream.io);
-    var drained: usize = 0;
-    while (left > 0 and stream.awaitReadable(bodyWaitMs(stream, started_ms, drained, limit_ms))) {
+    // A total, not a gap or a rate: a refused request is owed nothing for sending more.
+    const deadline = nowMsMonotonic(stream.io) + limit_ms;
+    // The clock is tested here too: buffered bytes make `awaitReadable` true at any time.
+    while (left > 0 and nowMsMonotonic(stream.io) < deadline and stream.awaitReadable(deadline - nowMsMonotonic(stream.io))) {
         const n = stream.read(scratch[0..@min(left, scratch.len)]) catch break;
         if (n == 0) break;
         left -= n;
-        drained += n;
     }
 }
 
@@ -489,6 +489,34 @@ test "readRequest: a client that stalls its head or body, or drips its head, is 
     try testing.expect(try readerGivesUp(head ++ "Content-Length: 100\r\n\r\n{}", 200, 0));
     // A body dripped just inside the gap limit: the rate floor ends it.
     try testing.expect(try readerGivesUp(head ++ "Content-Length: 100000\r\n\r\n{}", 300, 50));
+}
+
+test "drainBody: a refused request is read for a fixed time, however fast its body keeps coming" {
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    defer conn.close();
+    defer _ = std.c.close(sv[1]);
+    const head: RequestHead = .{ .content_length = max_request_bytes };
+    var done = std.atomic.Value(bool).init(false);
+    const drainer = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn, h: *const RequestHead, d: *std.atomic.Value(bool)) void {
+            drainBody(c, h, 200);
+            d.store(true, .release);
+        }
+    }.run, .{ &conn, &head, &done });
+    // 400 KB/s, far above the rate floor.
+    const chunk: [4096]u8 = @splat('x');
+    var waited: u64 = 0;
+    while (!done.load(.acquire) and waited < 2000) : (waited += 10) {
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .real) catch {};
+        _ = std.c.send(sv[1], &chunk, chunk.len, std.c.MSG.DONTWAIT);
+    }
+    const gave_up = done.load(.acquire);
+    _ = std.c.shutdown(sv[1], 1); // ends a drain that is still reading
+    drainer.join();
+    try testing.expect(gave_up);
 }
 
 test "readRequest: bytes past Content-Length are dropped, a short body is no request, a wrapping Content-Length is a 413" {
