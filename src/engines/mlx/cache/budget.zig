@@ -330,7 +330,7 @@ fn markHeld(s: *const Slot) void {
 
 /// The largest bill of the prompts in line: a load leaves them the room they were let in on, and they wait for each other.
 fn waitingBill(sch: *Scheduler) u64 {
-    const bill = @import("../scheduler.zig").prefill_admission_numbers orelse return 0;
+    const bill = @import("../scheduler.zig").globals().prefill_admission_numbers orelse return 0;
     var most: u64 = 0;
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);

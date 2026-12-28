@@ -101,6 +101,7 @@ pub const ROUTES = [_]Route{
         .{ .name = "reset", .description = "1 starts the session over" },
         .{ .name = "final", .description = "1 emits every frame the audio covers" },
         .{ .name = "cfg", .description = "Guidance, 0 to 10 (default 2)" },
+        .{ .name = "temperature", .description = "How lively the face is, 0 to 10 (default the model's own)" },
         .{ .name = "steps", .description = "Sampler steps, 1 to 32 (default 6)" },
         .{ .name = "affect", .description = "Comma-separated affect values, one per model dimension" },
     } },

@@ -369,6 +369,8 @@ fn effectiveAvailableBytes(host_avail: u64, proc_avail: u64, gpu_limit: u64) u64
     return if (gpu_limit > 0) @min(avail, gpu_limit) else avail;
 }
 
+/// Would loading `weights_bytes` beside `avail_bytes` free risk a Metal OOM? An unknown figure (0) never blocks a load.
+/// The headroom is lean on purpose: `avail_bytes` under-counts what macOS reclaims once MLX allocates.
 pub fn memInsufficientForLoad(weights_bytes: u64, avail_bytes: u64) bool {
     if (weights_bytes == 0 or avail_bytes == 0) return false;
     // Headroom over the weights for warmup buffers + a baseline KV cache (see
@@ -580,9 +582,9 @@ test "residentModelDiskBytes: a served pack is billed by its plugin's resident_b
 test "residentModelDiskBytes subtracts vision payload when --no-vision or !has_vision, unless plugin owns resident_bytes" {
     const io = std.testing.io;
     const scheduler_mod = @import("../scheduler.zig");
-    const saved = scheduler_mod.no_vision_global;
-    defer scheduler_mod.no_vision_global = saved;
-    scheduler_mod.no_vision_global = false;
+    const saved = scheduler_mod.globals().no_vision;
+    defer scheduler_mod.globals().no_vision = saved;
+    scheduler_mod.globals().no_vision = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -596,7 +598,7 @@ test "residentModelDiskBytes subtracts vision payload when --no-vision or !has_v
 
     var cfg: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .has_vision = true };
     try std.testing.expectEqual(@as(u64, shard_buf.len), try residentModelDiskBytes(std.testing.allocator, io, dir, &cfg));
-    scheduler_mod.no_vision_global = true;
+    scheduler_mod.globals().no_vision = true;
     const no_vis = try residentModelDiskBytes(std.testing.allocator, io, dir, &cfg);
     try std.testing.expectEqual(@as(u64, shard_buf.len - 16), no_vis);
     // An in-dir drafter that would be dropped under the full bill fits once vision bytes are deducted.

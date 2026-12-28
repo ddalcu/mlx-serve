@@ -65,7 +65,7 @@ side-by-side real Buttons, no gesture on the container.
 
 ### A legacy `.alert(item:)` on an ancestor shadows a descendant's alert
 Defect: the close confirmation never appeared though its binding was set. Cause: legacy alerts on an ancestor swallow
-a descendant's. Fix: one presentation path per window. Guard: `testSandboxWindowHasExactlyOneAlertPresentationPath`.
+a descendant's. Fix: one presentation path per window.
 
 ## Engines, tasks, voice
 
@@ -463,15 +463,6 @@ encoder returned no decoder configuration." Cause: `encode-video.ts` configured 
 "realtime"`, which lets the encoder drop frames it cannot keep up with (Chrome kept 17 of 25 noisy 512x288 frames);
 when it drops every frame, no chunk carries the `decoderConfig`. Fix: the default `quality` mode, which drops none.
 Guard: `openShotEncoder` "keeps every frame…" in `app-web/test/shot-encoder.test.ts`.
-
-## Burned-in captions came out white, or a fifth too bright (2026-11-19)
-
-Defect: the Templates captioner returned a solid white video for a 256x448 test clip, and on a real 544x960 H3 clip
-every frame came out about 19% brighter than the source. Cause: `AVVideoCompositionCoreAnimationTool` renders
-canvases of 320x576 and below as white, and composites an untagged clip in a different colour space (tagging the
-composition Rec. 709 did not change it). Fix: `CaptionBurner` composites the caption images per frame in
-`videoComposition(with:applyingCIFiltersWithHandler:)`, which keeps the source's colours at every size. Guard:
-`CaptionBurnerTests.testBurnDrawsTheCaptionAndKeepsTheAudio` measures the frame outside the caption against the source.
 
 ## The sandbox guest lost files whose names differ only in case (#1409)
 

@@ -1335,6 +1335,7 @@ pub const ModelRegistry = struct {
 
     /// Re-reads `keep_resident` for every resident model, so pinning or unpinning a loaded model applies at the next
     /// eviction decision instead of its next load. The file is read outside `mutex`, the pins are set under it.
+    /// The engine calls this too, so the host's `Io` is rebuilt here before the file's errors are compared.
     pub fn refreshKeepResident(self: *ModelRegistry) void {
         const cache = self.pin_settings orelse return;
         if (cache.alloc == null) return; // not read yet: an empty file would unpin every model
@@ -1342,7 +1343,7 @@ pub const ModelRegistry = struct {
         var pins: [64]bool = undefined;
         const ready = self.readyModels(&ready_buf);
         for (ready, pins[0..ready.len]) |e, *pin| {
-            var o = cache.overrideFor(self.io, self.allocator, e.path);
+            var o = cache.overrideFor(io_util.local(self.io), self.allocator, e.path);
             defer o.deinit(self.allocator);
             pin.* = o.keep_resident orelse false;
         }

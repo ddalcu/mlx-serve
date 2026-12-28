@@ -79,7 +79,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
         return error.EngineProbeRefused;
     }
     makeRoomInRam(sch, params.entry.id, need);
-    if (!scheduler_mod.skip_mem_preflight) {
+    if (!scheduler_mod.globals().skip_mem_preflight) {
         const avail = availForLoad(sch.registry, sch.io, need);
         if (memInsufficientForLoad(need, avail)) {
             log.err("[plugin] {s} needs ~{d:.1} GB for {s}, {d:.1} GB available\n", .{
@@ -180,7 +180,7 @@ pub fn aneAdmit(sch: *Scheduler, params: anytype) bool {
     // Its own preflight: the int8 copies outweigh a 4-bit pack's shards, and the GPU arm checks those.
     const need = aneBytes(sch.allocator, params.model_dir, params.ane_slots) orelse return false;
     makeRoomInRam(sch, params.entry.id, need);
-    if (!scheduler_mod.skip_mem_preflight) {
+    if (!scheduler_mod.globals().skip_mem_preflight) {
         const avail = availForLoad(sch.registry, sch.io, need);
         if (memInsufficientForLoad(need, avail)) {
             log.warn("[ane] {s} needs ~{d:.1} GB on the Neural Engine, {d:.1} GB available; serving it on the GPU\n", .{

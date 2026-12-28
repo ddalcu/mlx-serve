@@ -362,7 +362,7 @@ fn beginTestLoad(t: *TwoModels, short: u64, plan: ?usize) !*LoadedModel {
 }
 
 test "a load takes the room of the oldest prompts before it unloads or refuses: under the cap, in RAM and at its memory check" {
-    const bill = &scheduler_mod.prefill_admission_numbers;
+    const bill = &scheduler_mod.globals().prefill_admission_numbers;
     bill.* = struct {
         fn f(_: *const @import("../../../sdk/config/model.zig").ModelConfig, ids: usize, _: u32, _: @import("../transformer.zig").KVQuantConfig, _: bool) [2]u64 {
             return .{ ids * MIB, 0 };

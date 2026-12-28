@@ -202,7 +202,7 @@ pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize
 pub fn installSchedulerHooks(on: bool) void {
     scheduler_mod.prefill_admission_fits = if (on) &prefillFitsNow else null;
     scheduler_mod.prefill_admission_short = if (on) &prefillShortNow else null;
-    scheduler_mod.prefill_admission_numbers = if (on) &prefillBillNumbersNow else null;
+    scheduler_mod.globals().prefill_admission_numbers = if (on) &prefillBillNumbersNow else null;
     scheduler_mod.prefill_request_chunk = if (on) &requestPrefillChunkNow else null;
     // The published budget is per model; retire it whenever the scheduler drops the cache.
     scheduler_mod.hot_cache_budget_invalidate = if (on) &clearResolvedPrefixCacheMem else null;

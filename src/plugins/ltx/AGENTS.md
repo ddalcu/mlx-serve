@@ -8,7 +8,7 @@ LTX-2.5 DiffVAE decoder (`"decoder":"diffusion"`).
   conformance pack (a 2.5 layout: DiT, connector and decoder at 64/32 widths, a two-layer Gemma-3 in the encoder slot).
 - `config.zig`: claims (`AudioVideo` + `connector.safetensors`), the resident bill (one variant, plus the 2.3 encoder).
 - `engine.zig`: the loaded pack (variant swap, lazy upsampler/DiffVAE, LoRA stack, `resolveGemmaDir`), prompt padding,
-  guider defaults, the a2vid gates; the legacy handler shares it until the flip.
+  guider defaults, the a2vid gates.
 - `video.zig` / `audio.zig`: the pipeline, the text encoders, the DiT, the VAEs. Geometry is `LtxConfig`: the released
   packs omit the `transformer`/`connector` sections and keep the defaults.
 - `diffvae.zig` / `diffvae_forward.zig` / `diffvae_kernel.zig`: DiffVAE geometry and tiling, the MLX pass, the fused

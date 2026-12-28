@@ -1923,7 +1923,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             self.tensor_slots = if (pluginSupportsTensor(config, self.link.size)) tensorSlots(config.caps(), limit) else 0;
             pl.tensor_slots = self.tensor_slots;
             pl.tensor_media = config.caps().tensor_media;
-            pl.skip_mem_preflight = @import("../scheduler.zig").skip_mem_preflight;
+            pl.skip_mem_preflight = @import("../scheduler.zig").globals().skip_mem_preflight;
             self.head_steps = headSteps(config, self.tensor_slots, mtp);
             pl.stages = self.head_steps;
             log.info("[dist] tensor plugin: {d} live text slot(s)\n", .{@max(1, pl.tensor_slots)});

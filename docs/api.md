@@ -232,6 +232,7 @@ The Stella model itself is not published; this is the serving code only.
 | `reset=1` | Start the session over |
 | `final=1` | Emit every frame the audio covers. Otherwise a session holds back the pack's `lookahead` (2 frames at 15 fps, 4 at 30) until it has heard past them |
 | `cfg`, `steps` | Guidance 0 to 10 (default 2) and sampler steps 1 to 32 (default 6) |
+| `temperature` | How lively the face is, 0 to 10 (default the model's own) |
 | `affect` | Six comma-separated values |
 
 ### Phonon speech
@@ -243,7 +244,7 @@ The Stella model itself is not published; this is the serving code only.
 ```
 
 - Streamed PCM uses HTTP chunked transfer with signed little-endian 16-bit mono samples at 24 kHz. Queue samples as they arrive. The decoder emits 1,920 samples (80 ms) per frame. Network reads can split or combine frames.
-- The MLX server can interleave up to twelve live Phonon streams for one model when memory allows. It advances each by one frame per round. This is a scheduling limit. End-to-end call capacity also depends on transcription, chat, motion and playback buffering.
+- Phonon runs on the CPU. Each request speaks on its own thread, so requests do not wait for each other or for the GPU, and a chat keeps nearly all of its speed. Each speaker takes about 25 MB. End-to-end call capacity also depends on transcription, chat, motion and playback buffering.
 - With `stream: true` and the default WAV format, SSE `audio` events contain base64 PCM in `data`, `format: "pcm16"` and `sample_rate: 24000`. The final `complete` event carries the entire WAV for compatibility. Play either the frames or the final file once.
 - Without streaming, choose WAV (default) or PCM. Omit `voice` to use the checkpoint’s default speaker.
 - In **Audio & Music → Voice**, select a local Phonon model to see its built-in voices or compatible speakers from [Gradium’s voice catalog](https://huggingface.co/gradium/phonon-voices). The app downloads each selected embedding on first use and saves it under `voices/<voice_id>.safetensors` in the model directory.

@@ -9,7 +9,9 @@ const ops = @import("../../mlx/ops.zig");
 const config = @import("config.zig");
 const frontend = @import("frontend.zig");
 const Flow = @import("flow.zig").Flow;
-const Wavlm = @import("wavlm.zig").Wavlm;
+const ears = @import("ears.zig");
+const normal = @import("noise.zig").normal;
+const ane_mod = @import("ane.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -21,8 +23,6 @@ const mel_hz = config.mel_hz;
 const history_ms = 2400;
 /// Mel rows read before the first token's frame, past the stem's own reach.
 const stem_margin_rows = 16;
-/// Least audio WavLM reads for a live chunk, samples.
-const context = 3 * frontend.sample_rate;
 /// Span of a session's mel and pitch statistics.
 const stats_seconds = 10;
 /// A session's statistics never anchor below speech level, else silence would be normalized up into speech.
@@ -38,9 +38,11 @@ const seed = 21;
 pub const Model = struct {
     pack: config.Pack,
     front: *const frontend.Frontend,
-    wavlm: *Wavlm,
+    ears: *ears.Ears,
     flow: Flow,
     s: ops.Stream,
+    /// Serves the chunk instead of MLX, which is then never called.
+    ane: ?*ane_mod.Ane = null,
 };
 
 /// One side's audio and what was computed from the parts that can no longer change.
@@ -190,7 +192,7 @@ pub fn chunk(a: Allocator, m: Model, s: *Session, in: Input) !Output {
 
     const dim: usize = m.pack.motion_dim;
     const new: usize = @intCast(covered - s.next);
-    const past: usize = s.z.items.len / dim;
+    const past = s.z.items.len / dim;
     const tokens = past + new;
     const first = s.next - past;
     const from = first -| stem_margin_rows / rows_per_frame;
@@ -203,24 +205,25 @@ pub fn chunk(a: Allocator, m: Model, s: *Session, in: Input) !Output {
     defer arena.deinit();
     const scratch = arena.allocator();
 
-    // Conditioning: the two stems, then prosody, WavLM and affect per frame.
+    // Conditioning: both sides' mel for the stem, then prosody, words and affect per frame.
     const rest_dim: usize = 8 + 2 * m.pack.wavlm_dim + m.pack.affect_dim;
     const rest = try scratch.alloc(f32, span * rest_dim);
-    var stems: [2]Array = undefined;
-    for ([_]*Track{ &s.self, &s.partner }, &stems, 0..) |track, *stem, side| {
+    var mel: [2][][n_mels]f32 = undefined;
+    var absent: [2]bool = undefined;
+    for ([_]*Track{ &s.self, &s.partner }, &mel, &absent, 0..) |track, *side_mel, *none, side| {
         const rows = try scratch.alloc([n_mels]f32, span * rows_per_frame);
+        side_mel.* = rows;
         const prosody = try scratch.alloc([4]f32, span);
-        const wavlm = try scratch.alloc(f32, span * m.pack.wavlm_dim);
-        const absent = !track.heard or (in.live and quiet(track, from * frontend.sample_rate / fps));
-        if (absent) {
+        const words = try scratch.alloc(f32, span * m.pack.wavlm_dim);
+        none.* = !track.heard or (in.live and quiet(track, from * frontend.sample_rate / fps));
+        if (none.*) {
             for (rows) |*r| r.* = @splat(-2.5);
             @memset(prosody, .{ -4, 0, 0, 0 });
-            @memset(wavlm, 0);
+            @memset(words, 0);
         } else {
             try frontendFeatures(a, m, track, in.live, from, rows, prosody);
-            try wavlmFeatures(&g, a, m, track, in.live, from, wavlm, in.turn);
+            try wordFeatures(&g, a, m, track, in.live, from, words, in.turn);
         }
-        stem.* = try m.flow.stem(&g, try g.fromSlice(f32, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(rows)), &.{ 1, @intCast(rows.len), n_mels }));
         const w: usize = m.pack.wavlm_dim;
         for (0..span) |i| {
             const row = rest[i * rest_dim ..][0..rest_dim];
@@ -228,28 +231,37 @@ pub fn chunk(a: Allocator, m: Model, s: *Session, in: Input) !Output {
                 const p = side * 4 + k;
                 row[p] = std.math.clamp((prosody[i][k] - m.pack.p_mean[p]) / m.pack.p_std[p], -6, 6);
             }
-            @memcpy(row[8 + side * w ..][0..w], wavlm[i * w ..][0..w]);
+            @memcpy(row[8 + side * w ..][0..w], words[i * w ..][0..w]);
             @memcpy(row[8 + 2 * w ..], in.params.affect[0..m.pack.affect_dim]);
         }
     }
-    const features = try g.concat(&.{ stems[0], stems[1], try g.fromSlice(f32, rest, &.{ 1, @intCast(span), @intCast(rest_dim) }) }, 2);
-    const cond = try g.sliceAxis(try m.flow.condition(&g, features), 1, @intCast(first - from), @intCast(first - from + tokens));
-    const uncond: ?Array = if (in.params.cfg == 1) null else blk: {
-        const zero = try g.zeros(&.{ 1, @intCast(tokens), ops.shape(features)[2] }, .float32);
-        break :blk try m.flow.condition(&g, zero);
-    };
 
     // Noise: the history keeps the values it was drawn with.
     const noise = try scratch.alloc(f32, tokens * dim);
-    @memcpy(noise[0 .. past * dim], s.z.items);
-    try drawNoise(&g, m.pack, s.next, noise[0 .. past * dim], noise[past * dim ..]);
+    @memcpy(noise[0 .. past * dim], s.z.items[s.z.items.len - past * dim ..]);
+    drawNoise(m.pack, s.next, noise[0 .. past * dim], noise[past * dim ..]);
     const start_noise = try scratch.alloc(f32, noise.len);
-    temper(m.pack, noise, start_noise);
-    const shape = [_]c_int{ 1, @intCast(tokens), @intCast(dim) };
-    const known: ?Array = if (past > 0) try g.fromSlice(f32, s.y.items, &.{ 1, @intCast(past), @intCast(dim) }) else null;
-    const sampled = try g.contiguous(try m.flow.sample(&g, cond, uncond, try g.fromSlice(f32, start_noise, &shape), known, in.params.steps, in.params.cfg, in.turn));
-    try ops.eval(sampled);
-    const y = (mlx.mlx_array_data_float32(sampled) orelse return error.MlxFailure)[0 .. new * dim];
+    var pack = m.pack;
+    pack.temp_expr = in.params.temperature orelse pack.temp_expr;
+    temper(pack, noise, start_noise);
+    const known = s.y.items[s.y.items.len - past * dim ..];
+    const y = if (m.ane) |ane| blk: {
+        var stems: [2][]const f32 = undefined;
+        for (&stems, mel, absent) |*stem, rows, none| stem.* = try ane.stem(scratch, rows[0..if (none) @min(rows.len, ane_mod.settled_rows) else rows.len]);
+        // The programs take 96 frames, so a long request is sampled in steps of 1.6 s over one draw of noise and one set
+        // of features, each clamped to the frames before it. With less than half a window of those the head jolts.
+        const y = try scratch.alloc(f32, tokens * dim);
+        @memcpy(y[0..known.len], known);
+        var at = past;
+        while (at < tokens) {
+            const end = @min(tokens, at + @max(ane_mod.frames / 2, ane_mod.frames -| at));
+            const begin = end -| ane_mod.frames;
+            const heard: ane_mod.Features = .{ .stems = stems, .rest = rest, .first = @intCast(first + begin - from + lead), .span = span };
+            try ane.sample(heard, start_noise[begin * dim .. end * dim], y[begin * dim .. at * dim], in.params.cfg, y[at * dim .. end * dim]);
+            at = end;
+        }
+        break :blk y[known.len..];
+    } else try sampleGpu(&g, m, in, mel, rest, @intCast(first - from), start_noise, known);
 
     const motion = try a.alloc(f32, new * dim);
     errdefer a.free(motion);
@@ -270,11 +282,33 @@ pub fn chunk(a: Allocator, m: Model, s: *Session, in: Input) !Output {
     s.next = covered;
     if (in.live) {
         const oldest = s.next -| (history + stem_margin_rows / rows_per_frame);
-        const keep = @min(oldest * frontend.sample_rate / fps, total -| context) -| frontend.sample_rate;
+        const keep = @min(oldest * frontend.sample_rate / fps, total -| m.ears.reads().context) -| frontend.sample_rate;
         s.self.trim(keep, oldest, fps);
         s.partner.trim(keep, oldest, fps);
     }
     return .{ .start = start, .motion = motion };
+}
+
+/// The new frames, sampled by MLX: the conditioning of the span (`skip` frames before the first sampled one), then the
+/// flow. Good as long as `g`.
+fn sampleGpu(g: *Graph, m: Model, in: Input, mel: [2][]const [n_mels]f32, rest: []const f32, skip: c_int, noise: []const f32, known: []const f32) ![]const f32 {
+    const dim: c_int = @intCast(m.pack.motion_dim);
+    const tokens = @divExact(@as(c_int, @intCast(noise.len)), dim);
+    const span: c_int = @intCast(mel[0].len / (mel_hz / m.pack.fps));
+    var stems: [2]Array = undefined;
+    for (mel, &stems) |rows, *stem|
+        stem.* = try m.flow.stem(g, try g.fromSlice(f32, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(rows)), &.{ 1, @intCast(rows.len), n_mels }));
+    const features = try g.concat(&.{ stems[0], stems[1], try g.fromSlice(f32, rest, &.{ 1, span, @divExact(@as(c_int, @intCast(rest.len)), span) }) }, 2);
+    const cond = try g.sliceAxis(try m.flow.condition(g, features), 1, skip, skip + tokens);
+    const uncond: ?Array = if (in.params.cfg == 1) null else blk: {
+        const zero = try g.zeros(&.{ 1, tokens, ops.shape(features)[2] }, .float32);
+        break :blk try m.flow.condition(g, zero);
+    };
+    const past = @divExact(@as(c_int, @intCast(known.len)), dim);
+    const y: ?Array = if (past > 0) try g.fromSlice(f32, known, &.{ 1, past, dim }) else null;
+    const sampled = try g.contiguous(try m.flow.sample(g, cond, uncond, try g.fromSlice(f32, noise, &.{ 1, tokens, dim }), y, in.params.steps, in.params.cfg, in.turn));
+    try ops.eval(sampled);
+    return (mlx.mlx_array_data_float32(sampled) orelse return error.MlxFailure)[0 .. noise.len - known.len];
 }
 
 /// Whether nothing from sample `from` on rises above silence.
@@ -320,27 +354,21 @@ pub fn frontendFeatures(a: Allocator, m: Model, t: *const Track, live: bool, fro
     frontend.prosody(frames[skip..], rms_ref, f0_ref, prosody);
 }
 
-/// Projected WavLM features of the frames from `from`, resampled from 50 Hz to their centers. A live chunk reads a
-/// recent window; a whole clip reads ten-second pieces blended over their overlaps.
-pub fn wavlmFeatures(g: *Graph, a: Allocator, m: Model, t: *const Track, live: bool, from: u64, out: []f32, turn: ?*const abi.Progress) !void {
+/// What the ears hear in the frames from `from`, projected and read at their centers. A live chunk reads a recent
+/// window; long audio is read in pieces blended over their two shared seconds.
+pub fn wordFeatures(g: *Graph, a: Allocator, m: Model, t: *const Track, live: bool, from: u64, out: []f32, turn: ?*const abi.Progress) !void {
     const width: usize = m.pack.wavlm_dim;
-    const total = t.total;
-    var base: u64 = 0;
-    if (live) {
-        // A multiple of 320 samples keeps the window's 50 Hz frames on the clip's grid.
-        const first = from * frontend.sample_rate / m.pack.fps;
-        base = @min(total -| context, first -| frontend.sample_rate / 4);
-        base = @max(base - base % 320, (t.start + 319) / 320 * 320);
-    }
-    const length: usize = @intCast(@max(total - base, 4000));
+    const reads = m.ears.reads();
+    const base, const length = m.ears.window(t.total, if (live) from * frontend.sample_rate / m.pack.fps else null, t.start);
     const audio = try a.alloc(f32, length);
     defer a.free(audio);
-    frontend.window(t.pcm.items, t.start, @intCast(base), audio);
+    frontend.window(t.pcm.items, t.start, base, audio);
 
-    const piece = 10 * frontend.sample_rate;
-    const hop = 8 * frontend.sample_rate;
-    const overlap = 2 * 50;
-    const count = (length - 80) / 320;
+    const shared = 2 * frontend.sample_rate;
+    const piece = if (m.ane != null) ane_mod.samples else reads.piece;
+    const hop = piece - shared;
+    const overlap = shared / reads.grid * reads.rows;
+    const count = (length - reads.tail) / reads.grid * reads.rows;
     const acc = try a.alloc(f32, count * width);
     defer a.free(acc);
     const weight = try a.alloc(f32, count);
@@ -350,24 +378,30 @@ pub fn wavlmFeatures(g: *Graph, a: Allocator, m: Model, t: *const Track, live: b
     var at: usize = 0;
     while (true) {
         const end = @min(length, at + piece);
+        const seg = audio[at..end];
         var scope = g.scope();
         defer scope.deinit();
-        const seg = audio[at..end];
-        const features = try m.wavlm.encode(&scope, seg, if (live) wavlm_floor else 0);
-        const projected = try scope.contiguous(try m.wavlm.project(&scope, features));
-        try ops.eval(projected);
-        const data = mlx.mlx_array_data_float32(projected) orelse return error.MlxFailure;
-        const offset = at / 320;
-        const rows: usize = @intCast(ops.shape(projected)[0]);
+        var heard: []const f32 = &.{};
+        defer if (m.ane != null) a.free(heard);
+        if (m.ane) |ane| heard = try ane.hear(a, seg) else {
+            const features = try m.ears.encode(&scope, seg, if (live) wavlm_floor else 0);
+            const projected = try scope.contiguous(try ears.project(&scope, m.flow.w, features));
+            try ops.eval(projected);
+            const data = mlx.mlx_array_data_float32(projected) orelse return error.MlxFailure;
+            heard = data[0 .. @as(usize, @intCast(ops.shape(projected)[0])) * width];
+        }
+        const offset = at / reads.grid * reads.rows;
+        const rows = heard.len / width;
         const n = @min(rows, count - offset);
+        const last: f32 = @floatFromInt(overlap - 1);
         for (0..n) |i| {
             var w: f32 = 1;
             if (n > overlap) {
-                if (at > 0 and i < overlap) w = 0.05 + 0.95 * @as(f32, @floatFromInt(i)) / (overlap - 1);
-                if (end < length and i >= n - overlap) w = 1 - 0.95 * @as(f32, @floatFromInt(i - (n - overlap))) / (overlap - 1);
+                if (at > 0 and i < overlap) w = 0.05 + 0.95 * @as(f32, @floatFromInt(i)) / last;
+                if (end < length and i >= n - overlap) w = 1 - 0.95 * @as(f32, @floatFromInt(i - (n - overlap))) / last;
             }
             weight[offset + i] += w;
-            for (acc[(offset + i) * width ..][0..width], data[i * width ..][0..width]) |*d, v| d.* += v * w;
+            for (acc[(offset + i) * width ..][0..width], heard[i * width ..][0..width]) |*d, v| d.* += v * w;
         }
         if (turn) |p| if (p.boundary(p.ctx)) return error.ClientLeft;
         if (end == length) break;
@@ -377,28 +411,27 @@ pub fn wavlmFeatures(g: *Graph, a: Allocator, m: Model, t: *const Track, live: b
     for (0..count) |i| for (acc[i * width ..][0..width]) |*v| {
         v.* /= @max(weight[i], 1e-6);
     };
+    readAt(m, acc, base, from, out);
+}
 
-    const offset: f64 = @floatFromInt(base / 320);
-    const step = 50.0 / @as(f64, @floatFromInt(m.pack.fps));
+/// `readings` of the window from sample `base` at the centers of the frames from `from`.
+fn readAt(m: Model, readings: []const f32, base: i64, from: u64, out: []f32) void {
+    const width: usize = m.pack.wavlm_dim;
+    const count = readings.len / width;
     for (0..out.len / width) |k| {
-        const center = (@as(f64, @floatFromInt(from + k)) + 0.5) * step - 0.5 - offset;
-        const x = std.math.clamp(center, 0, @max(@as(f64, @floatFromInt(count)) - 1.001, 0));
+        const x = std.math.clamp(m.ears.position(from + k, m.pack.fps, base), 0, @max(@as(f64, @floatFromInt(count)) - 1.001, 0));
         const lo: usize = @intFromFloat(x);
         const hi = @min(lo + 1, count - 1);
         const u: f32 = @floatCast(x - @as(f64, @floatFromInt(lo)));
-        for (out[k * width ..][0..width], acc[lo * width ..][0..width], acc[hi * width ..][0..width]) |*d, p, q|
+        for (out[k * width ..][0..width], readings[lo * width ..][0..width], readings[hi * width ..][0..width]) |*d, p, q|
             d.* = std.math.clamp(p * (1 - u) + q * u, -6, 6);
     }
 }
 
 /// Unit normal noise for the frames from `start`, filtered as AR(1) with the pack's rho continuing `before`.
-pub fn drawNoise(g: *Graph, pack: config.Pack, start: u64, before: []const f32, out: []f32) !void {
+pub fn drawNoise(pack: config.Pack, start: u64, before: []const f32, out: []f32) void {
     const dim: usize = pack.motion_dim;
-    const key = try g.call(mlx.mlx_random_key, .{@as(u64, seed) ^ (start *% 0x9e3779b97f4a7c15)});
-    const sh = [_]c_int{ 1, @intCast(out.len / dim), @intCast(dim) };
-    const eps = try g.call(mlx.mlx_random_normal, .{ &sh, @as(usize, 3), ops.Dtype.float32, @as(f32, 0), @as(f32, 1), (try g.splitKey(key))[1] });
-    try ops.eval(eps);
-    @memcpy(out, (mlx.mlx_array_data_float32(eps) orelse return error.MlxFailure)[0..out.len]);
+    normal(@as(u64, seed) ^ (start *% 0x9e3779b97f4a7c15), out);
     if (pack.rho_head <= 0 and pack.rho_expr <= 0) return;
     const extra = pack.extraDims();
     for (out, 0..) |*v, i| {

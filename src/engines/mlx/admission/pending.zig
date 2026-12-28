@@ -23,7 +23,7 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
         if (p.tensor_slots != 0 and b.tensor_live >= p.tensor_slots) return true;
     };
     if (cfg.longCtxGated()) return false;
-    const numbers_fn = scheduler_mod.prefill_admission_numbers orelse return false;
+    const numbers_fn = scheduler_mod.globals().prefill_admission_numbers orelse return false;
     // A prefill hosting a nested admission holds memory but is in no list: it is company too.
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);
     if (live == 0) sch.promise_ledger = .{ .epoch = sch.promise_ledger.epoch +% 1 };

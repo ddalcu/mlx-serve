@@ -2992,12 +2992,12 @@ test "plugin driver: the load settings carry the model's lm_head_mxfp8 and mtp" 
     c.ctx_override = 262144;
     try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false,\"ctx_size\":262144}", loadSettings(&buf, &c));
     const scheduler_mod = @import("../scheduler.zig");
-    const saved = scheduler_mod.no_vision_global;
-    defer scheduler_mod.no_vision_global = saved;
-    scheduler_mod.no_vision_global = false;
+    const saved = scheduler_mod.globals().no_vision;
+    defer scheduler_mod.globals().no_vision = saved;
+    scheduler_mod.globals().no_vision = false;
     c = .{ .has_vision = true };
     try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
-    scheduler_mod.no_vision_global = true;
+    scheduler_mod.globals().no_vision = true;
     try std.testing.expectEqualStrings("{\"vision\":false}", loadSettings(&buf, &c));
     c.has_vision = false;
     try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
