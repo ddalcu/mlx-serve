@@ -409,6 +409,11 @@ fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
 fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_path: []const u8, size: u64, reporter: Reporter, show_progress: bool) !void {
     const partial = try std.fmt.allocPrint(allocator, "{s}.partial", .{dest_path});
     defer allocator.free(partial);
+    // The app writes its `.partial` at several offsets and keeps them in this sidecar: a resume from the
+    // file's length would leave the holes, and the size check would pass.
+    const parts = try std.fmt.allocPrint(allocator, "{s}.parts", .{partial});
+    defer allocator.free(parts);
+    if (std.Io.Dir.cwd().statFile(io, parts, .{})) |_| return error.PartialFromApp else |_| {}
 
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
@@ -597,8 +602,11 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
         const url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/main/{s}", .{ hub.base(), resolved.repo, f.path });
         defer allocator.free(url);
         curlDownload(allocator, io, url, dest_path, f.size, reporter, show_progress) catch |err| {
-            if (err == error.PullCancelled) return err;
-            reporter.say("error: download failed for {s} (rerun to resume)", .{f.path});
+            switch (err) {
+                error.PullCancelled => return err,
+                error.PartialFromApp => reporter.say("error: the app has an unfinished download of {s}: finish it there, or delete {s}.partial and {s}.partial.parts", .{ f.path, f.path, f.path }),
+                else => reporter.say("error: download failed for {s} (rerun to resume)", .{f.path}),
+            }
             return error.PullFailed;
         };
     }
@@ -1698,7 +1706,14 @@ const FakeHub = struct {
                 else => "BBBB",
             };
             var out: [512]u8 = undefined;
-            const reply = if (body) |b|
+            const range = "\r\nRange: bytes=";
+            const from: usize = if (std.mem.indexOf(u8, req[0..got], range)) |at|
+                std.fmt.parseInt(usize, std.mem.sliceTo(req[at + range.len .. got], '-'), 10) catch 0
+            else
+                0;
+            const reply = if (body) |b| if (from > 0 and from < b.len)
+                std.fmt.bufPrint(&out, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{d}/{d}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ from, b.len - 1, b.len, b.len - from, b[from..] }) catch return
+            else
                 std.fmt.bufPrint(&out, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b.len, b }) catch return
             else
                 "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1811,6 +1826,28 @@ test "cli: a second pull of a directory being pulled is refused" {
             var second = PullCtx{ .hub = h, .dest = dest };
             second.pull();
             try testing.expectEqual(@as(?anyerror, error.PullInFlight), second.failed);
+        }
+    }.body);
+}
+
+test "cli: a partial the app wrote in chunks is not resumed by its length" {
+    if (no_fake_hub) return error.SkipZigTest;
+    var hub_ = try FakeHub.listen();
+    defer _ = std.c.close(hub_.listener);
+    try withFakeHub(&hub_, struct {
+        fn body(h: *FakeHub, dest: []const u8) !void {
+            // The app's later chunk landed and its first did not: a hole where a resume would keep it.
+            var dir = try std.Io.Dir.cwd().createDirPathOpen(testing.io, dest, .{});
+            defer dir.close(testing.io);
+            try dir.writeFile(testing.io, .{ .sub_path = "model-00002-of-00002.safetensors.partial", .data = "\x00\x00" });
+            try dir.writeFile(testing.io, .{ .sub_path = "model-00002-of-00002.safetensors.partial.parts", .data = "{}" });
+            var ctx = PullCtx{ .hub = h, .dest = dest };
+            ctx.pull();
+            try testing.expectEqual(@as(?u64, null), fileSizeAt(testing.io, dest, "model-00002-of-00002.safetensors"));
+            try testing.expectEqual(@as(?anyerror, error.PullFailed), ctx.failed);
+            // Both stay for the app to finish.
+            try testing.expectEqual(@as(?u64, 2), fileSizeAt(testing.io, dest, "model-00002-of-00002.safetensors.partial"));
+            try testing.expectEqual(@as(?u64, 2), fileSizeAt(testing.io, dest, "model-00002-of-00002.safetensors.partial.parts"));
         }
     }.body);
 }

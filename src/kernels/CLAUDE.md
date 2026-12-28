@@ -1,0 +1,1 @@
+@../sdk/AGENTS.md

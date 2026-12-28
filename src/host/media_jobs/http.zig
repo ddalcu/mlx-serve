@@ -6,7 +6,6 @@ const log = @import("../../sdk/util/log.zig");
 const scheduler_mod = @import("../gpu_thread/requests.zig");
 const model_registry_mod = @import("../registry/registry.zig");
 const media_mod = @import("gen.zig");
-const sse_mod = @import("sse.zig");
 const plugin_http = @import("plugin/http.zig");
 const PluginEngine = @import("plugin/engine.zig").Engine;
 const http_server = @import("../http/server.zig");
@@ -36,16 +35,8 @@ fn genJobRun(ctx: *anyopaque) void {
     const p = job.lm.media_plugin orelse return;
     job.conn.holdWrites(true);
     defer job.conn.holdWrites(false);
-    plugin_http.advance(job.allocator, job.conn, job.body, p, job.route, job.lm.id, if (job.live) |*l| l else null) catch |err| {
-        if (err == error.OutOfMemory) {
-            if (job.conn.sse_headers_sent) {
-                sse_mod.sendTypedError(job.conn, "out_of_memory", "out of memory");
-            } else {
-                media_mod.sendTypedError(job.conn, 503, "out_of_memory", "out of memory") catch {};
-            }
-        }
-        log.warn("[gen] {s} job failed: {s}\n", .{ @tagName(job.route), @errorName(err) });
-    };
+    plugin_http.advance(job.allocator, job.conn, job.body, p, job.route, job.lm.id, if (job.live) |*l| l else null) catch |err|
+        plugin_http.jobFailed(job.conn, job.route, err);
 }
 
 /// Inference-thread entry point for mergeable jobs queued back to back for one
@@ -66,8 +57,8 @@ fn genJobRunMany(ctxs: []const *anyopaque) void {
 
 /// Dispatch a media-generation request to the inference thread. `lm` is the
 /// already-resolved + refcounted model (so it can't be evicted mid-gen). The
-/// generation runs on the scheduler's inference thread (the sole mlx caller);
-/// the body writes its own response. A wrong-modality target gets a clear 400.
+/// generation runs on the scheduler's inference thread (the sole mlx caller), or right here when the plugin
+/// speaks without MLX; the body writes its own response. A wrong-modality target gets a clear 400.
 pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *model_registry_mod.LoadedModel, route: media_mod.GenRoute) !void {
     const scheduler = http_server.launch().global_scheduler orelse {
         try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Scheduler not ready", 503);
@@ -77,6 +68,7 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
         try sendWrongModel(allocator, stream, "Target model does not support this modality. Load the matching image/audio/video/3D/decision model and target it by id.", 400);
         return;
     }
+    if (route == .speech) if (lm.media_plugin) |p| if (try plugin_http.speakBeside(allocator, stream, body, p, lm.id)) return;
     var job = GenJob{ .allocator = allocator, .conn = stream, .body = body, .lm = lm, .route = route };
     var req = scheduler_mod.GenRequest{ .ctx = &job, .run = genJobRun, .model = lm, .decision = route == .decisions };
     if (lm.media_plugin) |p| {

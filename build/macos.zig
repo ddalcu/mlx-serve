@@ -198,7 +198,7 @@ const Shared = struct {
         libs.addMlxLib(b, mod);
 
         if (host.frameworks) |fw_path| mod.addFrameworkPath(.{ .cwd_relative = fw_path });
-        for ([_][]const u8{ "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface" }) |f| mod.linkFramework(f, .{});
+        for ([_][]const u8{ "Accelerate", "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface" }) |f| mod.linkFramework(f, .{});
         return mod;
     }
 };
@@ -515,6 +515,8 @@ fn coreTestFilters() []const []const u8 {
         "kit_header.",
         "sdk.config.",
         "sdk.dylib.",
+        "sdk.host_process.",
+        "test_process.",
         "sdk.quant.mxfp8.",
         "sdk.tokenizer.",
         "sdk.grammar.",

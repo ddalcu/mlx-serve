@@ -225,6 +225,11 @@ pub const MediaTable = extern struct {
     /// What this request takes joining a running `speech_batch`, in bytes; 0 = it runs on its own. Asked before
     /// choosing the frame scheduler: read-only, no MLX calls.
     speech_join_bytes: ?*const fn (*const anyopaque, body: Str) callconv(.c) u64 = null,
+    /// Runs one job on the calling thread, beside the inference thread, without MLX: no call, no array, no error latch,
+    /// and no file read through it. Any thread, many at once. `finish` is called exactly once, before the return, with
+    /// the verdict and `encode`'s result (empty when the audio went through `progress.pcm`), valid only during that
+    /// call. False = the job needs the inference thread; nothing was started and `finish` was not called.
+    beside: ?*const fn (e: *anyopaque, req: *const Request, progress: *const Progress, ctx: *anyopaque, finish: *const fn (ctx: *anyopaque, v: Verdict, result: Str) callconv(.c) void) callconv(.c) bool = null,
     pub const min_size = @offsetOf(MediaTable, "pcm_tick");
 };
 
