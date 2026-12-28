@@ -91,8 +91,9 @@ pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_m
     beginModulePrompt(slot, binding, slot.full_prompt, n) catch |err| {
         if (n == 0) return err;
         if (binding.peer) |p| if (p.failed) return err;
+        const passing = kv_disk_cache.restoreFailurePassing(err, had_error);
         mlx.dropLatchedErrorUnless(had_error);
-        if (selected) |match| if (match.source == .disk) slot.prefix_cache.?.disk.?.retireModule(match.disk_id);
+        if (selected) |match| if (match.source == .disk and !passing) slot.prefix_cache.?.disk.?.retireModule(match.disk_id);
         n = 0;
         try beginModulePrompt(slot, binding, slot.full_prompt, 0);
     };
@@ -224,7 +225,11 @@ fn modulePromptMatch(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, cuts:
 fn restoreModuleMatch(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, match: prefix_cache_mod.ModuleMatch, id: u32) usize {
     if (match.source == .ram and match.cut > 0) return slot.prefix_cache.?.restoreModuleCut(binding, match.entry_id, id, match.cut);
     if (match.source == .ram) return slot.prefix_cache.?.restoreModule(binding, match.entry_id, id);
+    const had_error = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had_error);
     const restored = restoreDiskModule(sch, slot, binding, match, id) catch |err| {
+        // Asked while the latch still stands: a passing failure keeps the record.
+        if (!kv_disk_cache.restoreFailurePassing(err, had_error)) slot.prefix_cache.?.disk.?.retireModule(match.disk_id);
         log.warn("[disk-cache] module import id={d} failed: {s}; prefilling cold\n", .{ match.disk_id, @errorName(err) });
         return 0;
     };
@@ -248,9 +253,6 @@ pub const ModuleImportProbe = struct {
 fn restoreDiskModule(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, match: prefix_cache_mod.ModuleMatch, id: u32) !bool {
     const hc = slot.prefix_cache orelse return false;
     const d = if (hc.disk) |*disk| disk else return false;
-    const had_error = mlx.errorPending();
-    defer mlx.dropLatchedErrorUnless(had_error);
-    errdefer d.retireModule(match.disk_id);
     const header = try d.readModuleHeader(match.disk_id);
     defer d.allocator.free(header);
     var peak: u64 = 0;

@@ -418,6 +418,17 @@ fn rawBytes(a: mlx.mlx_array) ?[*]const u8 {
     };
 }
 
+/// Whether a failed restore says nothing about the files, so the record stays. With `had_error` another
+/// call's message holds the latch and this one's cannot be read. Ask while the latch still stands.
+pub fn restoreFailurePassing(err: anyerror, had_error: bool) bool {
+    return err == error.OutOfMemory or err == error.DiskCacheRestoreDeferred or had_error or mlx.latchedErrorIsPassing();
+}
+
+/// Callers invalidate the entry on `MlxError`, so a passing failure leaves under another name.
+fn restoreError(err: anyerror, had_error: bool) anyerror {
+    return if (err == error.MlxError and restoreFailurePassing(err, had_error)) error.DiskCacheRestoreDeferred else err;
+}
+
 pub const DiskTier = struct {
     allocator: std.mem.Allocator,
     blob_allocator: std.mem.Allocator,
@@ -988,15 +999,22 @@ pub const DiskTier = struct {
         const idx = self.moduleIndex(id) orelse return error.DiskCacheModuleMissing;
         const e = &self.entries.items[idx];
         if (e.poisoned or e.module.?.state != .committed) return error.DiskCacheModuleMissing;
-        errdefer self.retireModuleEntry(e, .failed, "module import read failed");
-        try self.validateModuleFiles(e);
+        self.validateModuleFiles(e) catch |err| return self.failModuleRead(e, err, had_error);
         var list = std.ArrayList(NamedTensor).empty;
         errdefer self.freeNamed(&list);
         const cpu = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(cpu);
-        for (e.module.?.manifest.part_bytes, 0..) |_, part| try self.loadModulePart(e, @intCast(part), &list, cpu);
+        for (e.module.?.manifest.part_bytes, 0..) |_, part| {
+            self.loadModulePart(e, @intCast(part), &list, cpu) catch |err| return self.failModuleRead(e, err, had_error);
+        }
         e.last_used = self.bump();
         return list;
+    }
+
+    fn failModuleRead(self: *DiskTier, e: *IndexEntry, err: anyerror, had_error: bool) anyerror {
+        const named = restoreError(err, had_error);
+        if (!restoreFailurePassing(named, had_error)) self.retireModuleEntry(e, .failed, "module import read failed");
+        return named;
     }
 
     fn loadModulePart(self: *DiskTier, e: *const IndexEntry, part: u32, list: *std.ArrayList(NamedTensor), cpu: mlx.mlx_stream) !void {
@@ -1514,7 +1532,7 @@ pub const DiskTier = struct {
         // This entry's staged chunks must be on disk before the readback.
         self.drainEntry(self.entries.items[idx].id);
         const e = &self.entries.items[idx];
-        try self.restoreKvInto(cache, e, limit, s);
+        self.restoreKvInto(cache, e, limit, s) catch |err| return restoreError(err, had_error);
         e.last_used = self.bump();
         // Bump meta.json mtime so cross-restart LRU sees the use.
         self.writeMeta(e.*) catch {};
@@ -1544,7 +1562,7 @@ pub const DiskTier = struct {
         if (std.mem.indexOfScalar(u32, e.ssm_positions, cp_pos) == null) return error.DiskCacheNoCheckpoint;
         // Load the checkpoint FIRST (transient, no side effects on the live
         // state) so a corrupt/missing file fails before the cache is touched.
-        var cp = try self.loadSsmFile(e.id, cp_pos, ssm_entries.len);
+        var cp = self.loadSsmFile(e.id, cp_pos, ssm_entries.len) catch |err| return restoreError(err, had_error);
         defer cp.deinit(self.allocator);
         const want_rows = DiskTier.qsaHistoryRowsOf(&cp);
         // The overlay is owed unless the pooled bank is on THIS checkpoint: every checkpoint
@@ -1588,9 +1606,9 @@ pub const DiskTier = struct {
             if (qsa_overlay) |*q| q.deinit(self.allocator);
             qsa_overlay = .{ .pos = 0, .layers = try self.allocator.alloc(transformer_mod.SSMCacheEntrySnapshot, 0) };
         }
-        try self.restoreKvInto(cache, e, cp_pos, s);
+        self.restoreKvInto(cache, e, cp_pos, s) catch |err| return restoreError(err, had_error);
         errdefer cache.truncate(0, s) catch {};
-        try transformer_mod.restoreSsmCheckpoint(ssm_entries, &cp);
+        transformer_mod.restoreSsmCheckpoint(ssm_entries, &cp) catch |err| return restoreError(err, had_error);
         errdefer {
             for (ssm_entries) |*ent| {
                 _ = mlx.mlx_array_free(ent.conv_state);
@@ -1603,7 +1621,7 @@ pub const DiskTier = struct {
             }
         }
         if (qsa_overlay) |*qsa_cp| {
-            try transformer_mod.applyQsaHistoryAt(ssm_entries, qsa_cp, cp_pos, s, true);
+            transformer_mod.applyQsaHistoryAt(ssm_entries, qsa_cp, cp_pos, s, true) catch |err| return restoreError(err, had_error);
         }
         e.last_used = self.bump();
         self.writeMeta(e.*) catch {};
