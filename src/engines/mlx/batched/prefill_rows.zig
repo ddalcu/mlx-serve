@@ -68,13 +68,6 @@ fn groupKind(xfm: *Transformer) GroupKind {
     return .unsupported;
 }
 
-/// Only the resident trunk can yield a joint forward to a nested decode.
-pub fn canInterleave(slot: *Slot) bool {
-    const xfm = slot.model.transformer orelse return false;
-    const t = intree.inner(xfm) orelse return false;
-    return !pluginBatchesPrefill(xfm) and !t.hasStreamedExperts() and t.dist_peer == null and t.tp == null and t.outside == null;
-}
-
 /// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS` and
 /// bounded by `GROUP_MAX_TOKENS`), then the rest, each in its own order. Returns the group's size: a lone eligible
 /// slot opens a group later arrivals join.
@@ -167,8 +160,6 @@ pub const Group = struct {
     /// Prefills the slots after the one arriving (the scheduler's chain).
     rest: *const fn (*anyopaque) void,
     rest_ctx: *anyopaque,
-    interleave: ?@import("../generate/options.zig").InterleaveHook = null,
-    decode_ns: u64 = 0,
     xfm: *Transformer = undefined,
     rows: [MAX_BATCH_ROWS]Row = undefined,
     n: usize = 0,
@@ -195,16 +186,11 @@ pub const Group = struct {
 
     fn flush(g: *Group) void {
         g.done = true;
-        // Single-row waves still need the layer-boundary decode hook.
-        if (g.n < 2 and !(g.members.len == 1 and g.interleave != null)) return;
+        if (g.n < 2) return;
         g.joint() catch |e| {
             g.failed = e;
+            for (g.rows[0..g.n]) |*row| row.deinit();
         };
-        // A failed launch can both return an error and leave the latch set for the next tick.
-        if (mlx.errorPending()) mlx.checkError() catch |e| {
-            g.failed = e;
-        };
-        if (g.failed != null) for (g.rows[0..g.n]) |*row| row.deinit();
     }
 
     fn joint(g: *Group) !void {
@@ -227,7 +213,6 @@ pub const Group = struct {
                 };
             }
             try mlx.check(mlx.mlx_eval(vec));
-            if (mlx.errorPending()) try mlx.checkError();
         }
         for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| if (row.ctx.ssm_entries) |entries| {
             row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, entries, pos, g.xfm.s);
@@ -246,7 +231,6 @@ pub const Group = struct {
             }
             try mlx.check(mlx.mlx_eval(tvec));
         }
-        if (g.n == 1) return;
         const Once = struct {
             var logged = false;
         };
@@ -287,9 +271,6 @@ pub const Group = struct {
             .plugin => try plugin_driver.forwardPrefillGroup(g.xfm, ctxs[0..m], tokens[0..m], out[0..m]),
             .trunk => {
                 const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
-                const prev = ctxs[0].group_interleave;
-                defer ctxs[0].group_interleave = prev;
-                ctxs[0].group_interleave = g.interleave;
                 try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
             },
             .unsupported => return error.PrefillRowsUnsupported,
@@ -456,22 +437,4 @@ test "Row.take: spans in order, captures filled, a wrong width refused, the ctx 
     _ = mlx.mlx_array_free(l1);
     try testing.expect(ctx.prefilled == null);
     try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, a2));
-}
-
-test "a failed prefill group owns its latched error across the next decode" {
-    const dummy = struct {
-        fn rest(_: *anyopaque) void {}
-    };
-    var xfm: Transformer = undefined;
-    xfm.plugin = null;
-    xfm.config = .{};
-    var ctx: ForwardCtx = undefined;
-    var g: Group = .{ .xfm = &xfm, .members = &.{}, .rest_ctx = &ctx, .rest = dummy.rest, .n = 2 };
-    defer g.deinit();
-    for (g.rows[0..g.n]) |*row| row.* = .{ .ctx = &ctx, .allocator = testing.allocator, .chunk = &.{}, .tail = &.{}, .cp_pos = null };
-    defer mlx.resetFaultChunkForTest();
-    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory.");
-    g.flush();
-    try testing.expectEqual(error.OutOfMemory, g.failed.?);
-    try mlx.checkErrorDecode();
 }

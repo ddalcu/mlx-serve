@@ -159,53 +159,6 @@ pub fn anthropicRunFinish(client_gone: bool, stopped: bool, engine_finish: []con
     return engine_finish;
 }
 
-/// Serialize a std.json.Value to JSON text, appending to buf.
-fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: std.json.Value) !void {
-    switch (value) {
-        .null => try buf.appendSlice(allocator, "null"),
-        .bool => |b| try buf.appendSlice(allocator, if (b) "true" else "false"),
-        .integer => |i| {
-            var num_buf: [24]u8 = undefined;
-            const s = std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch "0";
-            try buf.appendSlice(allocator, s);
-        },
-        .float => |f| {
-            var num_buf: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&num_buf, "{d}", .{f}) catch "0";
-            try buf.appendSlice(allocator, s);
-        },
-        .string => |s| {
-            const escaped = try jsonEscape(allocator, s);
-            defer allocator.free(escaped);
-            try buf.appendSlice(allocator, escaped);
-        },
-        .array => |arr| {
-            try buf.append(allocator, '[');
-            for (arr.items, 0..) |item, idx| {
-                if (idx > 0) try buf.append(allocator, ',');
-                try serializeJsonValue(allocator, buf, item);
-            }
-            try buf.append(allocator, ']');
-        },
-        .object => |obj| {
-            try buf.append(allocator, '{');
-            var iter = obj.iterator();
-            var first = true;
-            while (iter.next()) |entry| {
-                if (!first) try buf.append(allocator, ',');
-                first = false;
-                const ek = try jsonEscape(allocator, entry.key_ptr.*);
-                defer allocator.free(ek);
-                try buf.appendSlice(allocator, ek);
-                try buf.append(allocator, ':');
-                try serializeJsonValue(allocator, buf, entry.value_ptr.*);
-            }
-            try buf.append(allocator, '}');
-        },
-        .number_string => |s| try buf.appendSlice(allocator, s),
-    }
-}
-
 /// Convert Anthropic tools format to OpenAI tools format for chat template compatibility.
 fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Array) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
@@ -227,7 +180,7 @@ fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Arra
         try buf.appendSlice(allocator, esc_d);
         try buf.appendSlice(allocator, ",\"parameters\":");
         if (tool.get("input_schema")) |schema_val| {
-            try serializeJsonValue(allocator, &buf, schema_val);
+            try responses_mod.serializeJsonValue(allocator, &buf, schema_val);
         } else {
             try buf.appendSlice(allocator, "{}");
         }
@@ -381,7 +334,7 @@ pub fn handleAnthropicMessages(
                                 for (result_arr.items) |part| {
                                     lines += partLines(part, &.{"text"}, part_sep);
                                     const n = media.images(result_imgs).items.len;
-                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config))) image_decode_failed = true;
+                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config), &media.budget)) image_decode_failed = true;
                                     for (media.images(result_imgs).items[n..]) |*img| img.text_lines = lines;
                                 }
                             },
@@ -407,7 +360,7 @@ pub fn handleAnthropicMessages(
                                 if (msg_text.items.len > 0) try msg_text.appendSlice(allocator, part_sep);
                                 try msg_text.appendSlice(allocator, text);
                             }
-                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config))) {
+                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config), &media.budget)) {
                             image_decode_failed = true;
                         }
                         for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
@@ -455,7 +408,7 @@ pub fn handleAnthropicMessages(
                             // Serialize input object to JSON string
                             var args_buf = std.ArrayList(u8).empty;
                             if (block.object.get("input")) |input_val| {
-                                try serializeJsonValue(allocator, &args_buf, input_val);
+                                try responses_mod.serializeJsonValue(allocator, &args_buf, input_val);
                             } else {
                                 try args_buf.appendSlice(allocator, "{}");
                             }
@@ -518,6 +471,11 @@ pub fn handleAnthropicMessages(
 
     if (try chat_mod.foldSystemMessages(allocator, &messages, true)) |joined| try content_allocs.append(allocator, joined);
 
+    if (media.budget.refusal) |why| {
+        log.warn("POST /v1/messages -> 400 ({s})\n", .{why});
+        try sendAnthropicError(allocator, stream, "invalid_request_error", why, 400);
+        return;
+    }
     if (image_decode_failed) {
         log.warn("POST /v1/messages -> 400 (undecodable image)\n", .{});
         try sendAnthropicError(allocator, stream, "invalid_request_error", IMAGE_DECODE_REJECT, 400);
@@ -1179,4 +1137,14 @@ test "anthropicRunFinish: a slot aborted under a connected client is a shutdown,
     try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, true, "abort"));
     try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, false, "stop"));
     try std.testing.expectEqualStrings("length", try anthropicRunFinish(false, false, "length"));
+}
+
+test "buildOpenAIToolsJson keeps schema bounds outside the decimal buffer" {
+    const tools = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\[{"name":"measure","input_schema":{"minimum":1e-40,"maximum":1e40}}]
+    , .{});
+    defer tools.deinit();
+    const out = try buildOpenAIToolsJson(std.testing.allocator, tools.value.array);
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "{\"minimum\":1e-40,\"maximum\":1e40}") != null);
 }

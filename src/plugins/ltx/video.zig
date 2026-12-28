@@ -471,11 +471,11 @@ pub const VaeChoice = struct {
 
     /// `[1,128,F,H,W]` latent → `[1,3,F',H',W']` pixels in [-1,1]; both arms
     /// return the same shape and range, so callers are decoder-agnostic.
-    pub fn decode(self: VaeChoice, alloc: std.mem.Allocator, latent_bcfhw: mlx.mlx_array, s: S) !mlx.mlx_array {
+    pub fn decode(self: VaeChoice, alloc: std.mem.Allocator, latent_bcfhw: mlx.mlx_array, progress: ?Progress, s: S) !mlx.mlx_array {
         if (self.diffusion) |d| {
-            return diffvae_fwd.decode(alloc, d, diffvae.production, latent_bcfhw, .{ .seed = self.seed, .tile_tokens = self.tile_tokens }, s);
+            return diffvae_fwd.decode(alloc, d, diffvae.production, latent_bcfhw, .{ .seed = self.seed, .tile_tokens = self.tile_tokens, .progress = progress }, s);
         }
-        return vaeDecode(self.conv, latent_bcfhw, s);
+        return vaeDecode(self.conv, latent_bcfhw, progress, s);
     }
 };
 
@@ -484,7 +484,7 @@ const UpSpec = struct { up_idx: u32, sf: u32, tf: u32 };
 
 /// Decode an LTX latent `[B,128,F,H,W]` (BCFHW) → pixels `[B,3,8F-7,32H,32W]`
 /// (BCFHW). Weights live in `comp` (the vae_decoder component). Runs on stream `s`.
-pub fn vaeDecode(comp: *const Component, latent_bcfhw: mlx.mlx_array, s: S) !mlx.mlx_array {
+pub fn vaeDecode(comp: *const Component, latent_bcfhw: mlx.mlx_array, progress: ?Progress, s: S) !mlx.mlx_array {
     // BCFHW → BFHWC.
     var x = try transposeTo(latent_bcfhw, &[_]c_int{ 0, 2, 3, 4, 1 }, s);
 
@@ -560,6 +560,10 @@ pub fn vaeDecode(comp: *const Component, latent_bcfhw: mlx.mlx_array, s: S) !mlx
             _ = mlx.mlx_array_free(dts);
         }
         _ = mlx.mlx_array_eval(x); // keep the lazy graph bounded across stages
+        if (progress) |p| if (p.boundary()) {
+            _ = mlx.mlx_array_free(x);
+            return error.Cancelled;
+        };
     }
 
     // conv_out(silu(pixel_norm(x))) (128→48).
@@ -4388,7 +4392,7 @@ pub fn generateVideoFrames(
     };
     const latent = try unpatchifyVideo(canvas_v, F, H, W, s);
     defer _ = mlx.mlx_array_free(latent);
-    const pixels = try vae.decode(alloc, latent, s);
+    const pixels = try vae.decode(alloc, latent, progress, s);
     defer _ = mlx.mlx_array_free(pixels);
     const psh = mlx.getShape(pixels); // [1,3,F_px,H_px,W_px]
     const rgb = try framesToU8(pixels, alloc, s);
@@ -4785,7 +4789,7 @@ pub fn generateVideoFramesTwoStage(
     };
     const latent = try unpatchifyVideo(canvas2, F, H2, W2, s);
     defer _ = mlx.mlx_array_free(latent);
-    const pixels = try vae.decode(alloc, latent, s);
+    const pixels = try vae.decode(alloc, latent, progress, s);
     defer _ = mlx.mlx_array_free(pixels);
     const psh = mlx.getShape(pixels); // [1,3,F_px,H_px,W_px]
     const rgb = try framesToU8(pixels, alloc, s);
@@ -5028,7 +5032,7 @@ test "ltx vaeDecode reproduces reference VideoDecoder" {
     defer _ = mlx.mlx_array_free(lat);
     try mlx.check(mlx.mlx_astype(&lat, lat_f32, .bfloat16, s));
 
-    const out = try vaeDecode(&comp, lat, s);
+    const out = try vaeDecode(&comp, lat, null, s);
     defer _ = mlx.mlx_array_free(out);
     var outf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(outf);
@@ -5185,7 +5189,7 @@ test "ltx preview: the Latent2RGB preview resembles the decoded frame" {
     defer allocator.free(ctrl);
     preview_mod.latentSliceToRgb(ctrl_map, lat_host, lt, lh, lw, 0, ctrl);
 
-    const out = try vaeDecode(&dec, lat, s);
+    const out = try vaeDecode(&dec, lat, null, s);
     defer _ = mlx.mlx_array_free(out);
     var outf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(outf);
@@ -6204,7 +6208,7 @@ test "ltx DiT latent-to-frames reproduces reference decode" {
 
     const latent = try unpatchifyVideo(tokens, 2, 8, 12, s);
     defer _ = mlx.mlx_array_free(latent);
-    const pixels = try vaeDecode(&comp, latent, s);
+    const pixels = try vaeDecode(&comp, latent, null, s);
     defer _ = mlx.mlx_array_free(pixels);
     const frames = try framesToU8(pixels, allocator, s);
     defer allocator.free(frames);

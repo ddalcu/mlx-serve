@@ -164,11 +164,11 @@ enum QuickLauncherLogic {
 
     /// Quick Launcher has no interactive approval UI: auto-approve only what
     /// `ApprovalPolicy` treats as read-only and reject everything else.
-    static func isToolApproved(_ toolName: String) -> Bool {
+    static func isToolApproved(_ toolName: String, arguments: [String: String] = [:]) -> Bool {
         ApprovalPolicy.decide(
             tool: toolName,
             autonomy: .readOnly,
-            arguments: [:],
+            arguments: arguments,
             rawArguments: "",
             workingDirectory: nil
         ) == .allow
@@ -438,7 +438,7 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
         let resolved = appState.resolvedAgentSettings(agentId: appState.defaultAgentId)
         appState.chatEngine.runTurn(sessionId: sid, userText: text, images: nil, videos: nil, audio: nil,
                                     config: QuickLauncherLogic.turnConfig(resolved: resolved),
-                                    approval: { tc in QuickLauncherLogic.isToolApproved(tc.name) })
+                                    approval: { tc in QuickLauncherLogic.isToolApproved(tc.name, arguments: tc.arguments) })
         updatePanelFrame(keepTopEdge: true)
     }
 

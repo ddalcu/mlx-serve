@@ -68,8 +68,6 @@ pub const ForwardCtx = struct {
     capture_hidden_all: ?*mlx.mlx_array = null,
     /// A batched prefill's rows for this prompt (`batched/prefill_rows.zig`): `forwardWith` reads them in place of forwarding.
     prefilled: ?*@import("batched/prefill_rows.zig").Row = null,
-    /// The first row of a joint forward may yield to existing decoders at an evaluation boundary.
-    group_interleave: ?@import("generate/options.zig").InterleaveHook = null,
     /// qwen4_exp: receives the PRE-mixer hyper-connection stream `[B, L,
     /// hc*hidden]` (all positions) — what the MTP head consumes.
     capture_stream_all: ?*mlx.mlx_array = null,
@@ -127,6 +125,8 @@ pub const ForwardCtx = struct {
     vision_splice_offset: usize = 0,
     /// The scheduler's prefill-progress gauge, handed to a plugin that chunks a whole-prompt prefill itself.
     prefill_progress: ?*std.atomic.Value(u64) = null,
+    /// Cooperative abort flag polled between layers by whole-prompt prefills (`Forward.cancel`).
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
     /// A whole-prompt prefill's plan, absolute (`Forward.prompt_spans`, `Forward.ssm_checkpoints`), and the list its
     /// `CacheOps.checkpoint` calls file onto.
     prompt_spans: []const u64 = &.{},

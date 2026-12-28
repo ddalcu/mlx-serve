@@ -165,6 +165,7 @@ pub const Trunk = struct {
     // forward.zig
     pub const forwardQwen4Stream = @import("forward.zig").forwardQwen4Stream;
     pub const forwardQwen4VerifyRows = @import("forward.zig").forwardQwen4VerifyRows;
+    pub const forwardQwen4LayerMajor = @import("forward.zig").forwardQwen4LayerMajor;
     pub const forwardQwen4PrefillRows = @import("forward.zig").forwardQwen4PrefillRows;
     pub const forwardQwen4With = @import("forward.zig").forwardQwen4With;
     pub const QWEN4_DECODE_ASYNC_LADDER_DEFAULT = @import("forward.zig").QWEN4_DECODE_ASYNC_LADDER_DEFAULT;
@@ -361,7 +362,7 @@ pub const Trunk = struct {
     pub const splitSsmToSlots = @import("trunk/batched.zig").splitSsmToSlots;
     // glp.zig
     pub const armGlp = @import("glp.zig").armGlp;
-    pub const warmupDenseSlots = @import("trunk/dense_slots.zig").warm;
+    pub const warmupEight = @import("trunk/warmup.zig").warmupEight;
 
     // trunk/warmup.zig
     pub const warmupSpecVerify = @import("trunk/warmup.zig").warmupSpecVerify;

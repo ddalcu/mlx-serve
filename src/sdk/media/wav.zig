@@ -240,35 +240,34 @@ pub fn resampleSinc(a: std.mem.Allocator, x: []const f32, orig_sr: u32, new_sr: 
     const new: usize = new_sr / g;
     const base: f64 = @as(f64, @floatFromInt(@min(orig, new))) * 0.99;
     const width: usize = @intFromFloat(@ceil(6.0 * @as(f64, @floatFromInt(orig)) / base));
-    const K = 2 * width + orig;
-    const kernel = try a.alloc(f32, new * K);
+    // Phase i's filter has taps `orig * i / new ..+ S`; the rest clamp to zero in f32, so the input rate
+    // never sizes the table.
+    const S = 2 * width + 2;
+    const kernel = try a.alloc(f32, new * S);
     defer a.free(kernel);
     for (0..new) |i| {
         // (arange(0, -new, -1, f32) / new) in f32, then promoted to f64.
         const ti: f64 = @floatCast(-@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(new)));
-        for (0..K) |k| {
+        for (kernel[i * S ..][0..S], orig * i / new..) |*tap, k| {
             const idx = (@as(f64, @floatFromInt(k)) - @as(f64, @floatFromInt(width))) / @as(f64, @floatFromInt(orig));
             var t = std.math.clamp((ti + idx) * base, -6.0, 6.0);
             const w = std.math.pow(f64, @cos(t * std.math.pi / 6.0 / 2.0), 2);
             t *= std.math.pi;
             const sinc: f64 = if (t == 0) 1.0 else @sin(t) / t;
-            kernel[i * K + k] = @floatCast(sinc * w * (base / @as(f64, @floatFromInt(orig))));
+            tap.* = @floatCast(sinc * w * (base / @as(f64, @floatFromInt(orig))));
         }
     }
     const len = x.len;
-    const lp = len + 2 * width + orig;
-    const J = (lp - K) / orig + 1;
     const n_out: usize = (new * len + orig - 1) / orig;
     const out = try a.alloc(f32, n_out);
-    for (0..J) |j| {
+    for (0..len / orig + 1) |j| {
         for (0..new) |i| {
             const o = j * new + i;
             if (o >= n_out) break;
             var acc: f64 = 0;
-            for (0..K) |k| {
-                const p = j * orig + k; // index into the padded signal
+            for (kernel[i * S ..][0..S], j * orig + orig * i / new..) |tap, p| { // p indexes the padded signal
                 if (p < width or p >= width + len) continue;
-                acc += @as(f64, x[p - width]) * @as(f64, kernel[i * K + k]);
+                acc += @as(f64, x[p - width]) * @as(f64, tap);
             }
             out[o] = @floatCast(acc);
         }
@@ -439,6 +438,22 @@ test "resampleLinear same-rate is a copy" {
     const out = try resampleLinear(a, &pcm, 1, 16000, 16000);
     defer a.free(out);
     try std.testing.expectEqualSlices(f32, &pcm, out);
+}
+
+// The filter table holds only taps that can be nonzero, so an odd input rate costs MiB, not GiB.
+test "resampleSinc from an odd rate stays small and keeps a DC level" {
+    var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
+    defer std.debug.assert(limited.deinit() == .ok);
+    limited.requested_memory_limit = 24 << 20;
+    const a = limited.allocator();
+    const x: [4410]f32 = @splat(0.5);
+    for ([_][2]u32{ .{ 44101, 16000 }, .{ 383999, 16000 }, .{ 383999, 44100 } }) |r| {
+        const y = try resampleSinc(a, &x, r[0], r[1]);
+        defer a.free(y);
+        const want = (@as(u64, r[1]) * x.len + r[0] - 1) / r[0];
+        try std.testing.expectEqual(@as(usize, want), y.len);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), y[y.len / 2], 1e-3);
+    }
 }
 
 test "toStereoInterleaved duplicates mono, keeps stereo, drops extra channels" {

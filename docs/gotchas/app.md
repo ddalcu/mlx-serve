@@ -127,8 +127,9 @@ is staged and checked by every packager.
 Defect: (design traps) only the VM-owning process can open vsock, so TUIs ride dropbear baked into the image over a
 dedicated forwarder. Without a devpts mount every PTY session dies while tty-less ssh works; the general forwarder
 must skip port 22; the guest reaches the host via the per-boot NAT gateway (configs sed'd at boot, with the real API
-key: guest traffic is not loopback); every re-pull changes dropbear's host key at the same port, so known_hosts is
-app-owned and reset per boot.
+key: a `0.0.0.0` server sees a non-loopback peer; a server bound to this Mac only is reached through
+`SandboxHostRelay`); every re-pull changes dropbear's host key at the same port, so known_hosts is app-owned and
+reset per boot.
 
 ### Sandbox terminals: an unmount is a SIGTERM; configure agents from their save path
 Defect: switching to the Activity tab killed a live pi session; hermes ignored a config written from its docs. Cause:
@@ -489,3 +490,21 @@ right. Cause: each row carried `.id(entry.index)` for `scrollTo` beside `ForEach
 views it had built for indexes 0-3 of the unfiltered list and drew them for the filtered rows at those indexes. Fix:
 the row's tag is its only identity and `scrollTo` takes the tag. Guard: a `!.id(entry.index)` pin in
 `scripts/lint_pins.txt`.
+
+## ⌘R, ⌘V and Return acted on a chat that was not on screen (2026-12-27)
+Defect: after switching chats, ⌘R regenerated the previous one and a pasted folder was attached to the first chat the
+window had shown; Return on a failed terminal row retried another row. Cause: the views are reused, a
+`.keyboardShortcut` button keeps the action it was last enabled with, and an `NSEvent` monitor added in `onAppear`
+keeps that `self`, so both held an old `sessionId`. Fix: `.id` the button by its input and register the monitor again
+on each switch. Guards: `AgentApprovalLiveTests` (opt-in, needs a real window).
+
+## Reply text and file bodies went missing from a stream
+Defect: parts of a reply, or of a tool call's arguments, were silently missing. Cause: `bytes.lines` also splits on
+U+2028, U+2029 and U+0085, which the server's JSON carries raw, so a `data:` line broke in two and neither half
+parsed. Fix: `bytes.sseLines` ends a line at LF or CRLF only. Guard: `SSELinesTests`.
+
+## A stuck web page hung the agent turn past its timeouts, and Stop
+Defect: a page that never answered hung the turn; the 25 s and 30 s timeouts never fired and Stop did nothing. Cause:
+each raced a continuation child against a timer in a task group, and a group returns only once every child has. Fix:
+`firstResult(within:orTimeout:of:)` returns on the first of the result, the deadline and a cancel. Guard:
+`BrowserPublishedStateTests.testStopReturnsFromAPageThatNeverAnswers`.

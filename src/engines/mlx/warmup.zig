@@ -73,12 +73,8 @@ pub fn sweepWidth(self: *Transformer, width: u32) !void {
         self.resetCache() catch {};
         _ = mlx.mlx_clear_cache();
     }
-    if (width == 8 and self.cache.config.scheme == .off) {
-        if (self.qwen4Trunk()) |t| {
-            if (try @import("modules/call.zig").call("qwen4_warmup_dense_slots", .{t})) {
-                @import("../../sdk/util/log.zig").info("[qwen4] warmed eight-slot attention (bf16 and fp32 partials)\n", .{});
-            }
-        }
+    if (width == 8) {
+        if (self.qwen4Trunk()) |t| try @import("modules/call.zig").call("qwen4_warmup_eight", .{ t, self.cache.config.scheme == .off });
     }
     const ids: [32]i32 = @splat(0);
     for ([_]u32{ 8, @min(width, ids.len) }) |rows| {

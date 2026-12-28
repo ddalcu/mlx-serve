@@ -22,8 +22,7 @@ threadgroup T xs[H];
 threadgroup float npart[8];
 threadgroup float tgi[8 * HC];
 const int base = s * H;
-// With R == 0 the injection group alone normalizes the stream for a separate down launch.
-const bool down = R != 0 && (ROWS == 1 ? g >= 0 : g < NDG);
+const bool down = ROWS == 1 ? g >= 0 : g < NDG;
 
 // The down weights do not wait for the norm: every load of this simdgroup's rows goes out first,
 // then reused across all `ROWS` token rows so `down_w` is read from DRAM once instead of `ROWS` times.
@@ -136,7 +135,7 @@ for (int dr = 0; dr < ROWS; ++dr) {
     }
   }
   // Device stores come last: a later device load waits on every earlier store it cannot prove disjoint.
-  if (R == 0 || g == 0) {
+  if (g == 0) {
     for (int i = 0; i < PER; ++i) {
       xn_out[xrow + base + int(t) + 256 * i] = xnv[i];
       if (WR) xs_out[xrow + base + int(t) + 256 * i] = written[i];

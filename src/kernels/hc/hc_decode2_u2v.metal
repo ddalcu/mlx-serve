@@ -11,9 +11,7 @@ constexpr int R_by_gs = R / GS;
 constexpr int PV = R / 4;
 constexpr int PU4 = PV / (4 * VPW);
 constexpr int PR = R + HC;
-// SiLU already rounds to T. Keep that value in shared memory and widen before the dot.
-using Act = metal::conditional_t<ACT_BYTES == 2, T, float>;
-threadgroup Act act_tg[ROWS * R];
+threadgroup float act_tg[ROWS * R];
 const size_t wrow = (size_t)h * (size_t)H + (size_t)j;
 const device uint4* wq4 = (const device uint4*)(uw_q + wrow * (size_t)R_by_p) + part * PU4;
 uint4 wv[PU4];
@@ -33,7 +31,7 @@ for (uint e = tid; e < uint(ROWS * R); e += uint(SGS * 32)) {
   for (int s = 0; s < HC; ++s) tsum += parts_in[(size_t)(r * HC + s) * PR + k];
   const T v = T(tsum);
   const T sig = T(1.0f / (1.0f + metal::exp(-float(v))));
-  act_tg[e] = Act(v * sig);
+  act_tg[e] = float(v * sig);
 }
 if (INJ != 0 && threadgroup_position_in_grid.x == 0 && tid < uint(ROWS * HC)) {
   const int r = int(tid) / HC;
@@ -54,7 +52,7 @@ for (int i = 0; i < PU4; ++i) {
     for (int b = 0; b < VPW; ++b) {
       const float wf = float((words[wd] >> (b * BITS)) & ((1u << BITS) - 1u)) * sc[i] + bi[i];
       const int k = k0 + wd * VPW + b;
-      for (int r = 0; r < ROWS; ++r) acc[r] += float(act_tg[r * R + k]) * wf;
+      for (int r = 0; r < ROWS; ++r) acc[r] += act_tg[r * R + k] * wf;
     }
   }
 }

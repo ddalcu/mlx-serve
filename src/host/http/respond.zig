@@ -250,14 +250,14 @@ test "the default-level log lines never carry the API key either" {
     }
     const models = try a.alloc(lan_mod.PeerModel, 1);
     models[0] = .{ .id = try a.dupe(u8, "gemma"), .entry_json = try a.dupe(u8, "{}") };
-    l.installPeer("studio", .{ 127, 0, 0, 1 }, 1, models, false, .{});
+    l.installPeer("studio", .{ 127, 0, 0, 1 }, 1, models, .none, .{});
     var sv: [2]std.posix.fd_t = undefined;
     try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
     defer conn.close();
     defer _ = std.c.close(sv[1]);
-    try handleLanProxy(a, &conn, &l, "POST", "/v1/chat/completions?key=s3cret", "{\"model\":\"gemma@studio\"}", null, "gemma@studio");
+    try handleLanProxy(a, &conn, &l, "POST", "/v1/chat/completions?key=s3cret", "", "{\"model\":\"gemma@studio\"}", null, "gemma@studio");
 
     const logged = try tmp.dir.readFileAlloc(std.Io.Threaded.global_single_threaded.io(), "s.log", a, .limited(1 << 20));
     defer a.free(logged);

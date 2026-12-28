@@ -424,6 +424,8 @@ pub const DiskTier = struct {
     io: std.Io,
     /// Absolute root for this model's entries (`<base>/<fingerprint>`). Owned.
     root: []u8,
+    /// `lockRoot`'s file, when this tier owns its root against other processes.
+    root_lock: ?std.Io.File = null,
     /// Byte budget across all entries. 0 = unbounded.
     max_bytes: u64,
     chunk_tokens: u32,
@@ -538,6 +540,19 @@ pub const DiskTier = struct {
     pub const ModuleCandidate = struct { id: u64, n: u32, prefix_key: u64 };
     pub const ModuleCancellation = enum { memory_pressure, unload, invalidation, shutdown_expiry, holder_exhaustion, superseded };
     const PendingModuleFile = struct { id: u64, path: []u8, bytes: []u8, meta: bool };
+
+    /// One process per root: two scans hand out the same entry ids and delete each other's unfinished records.
+    /// Take it before `init` scans; `root_lock` holds it until `deinit`, and the kernel no longer than the process.
+    pub fn lockRoot(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8, fingerprint: []const u8) !std.Io.File {
+        if (base_dir.len == 0 or !std.fs.path.isAbsolute(base_dir)) return error.BadDiskCacheDir;
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}/lock", .{ base_dir, fingerprint });
+        defer allocator.free(path);
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+        return std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.WouldBlock => error.DiskCacheInUse,
+            else => err,
+        };
+    }
 
     /// Create the tier rooted at `<base>/<fingerprint>` and scan whatever
     /// already exists there. Crash leftovers (no meta.json) are deleted.
@@ -1333,6 +1348,8 @@ pub const DiskTier = struct {
         }
         self.entries.deinit(self.allocator);
         self.allocator.free(self.root);
+        // Last: the writer has drained.
+        if (self.root_lock) |f| f.close(self.io);
     }
 
     /// Free everything an IndexEntry owns. Every removal path (deinit,
@@ -3858,6 +3875,8 @@ pub const DiskTier = struct {
     /// downgrade discard the whole tier. v6 = inherited chunks, v5 = the MTP head's QSA half.
     fn metaVersionFor(e: IndexEntry) u8 {
         if (e.kind == .module) return 10;
+        // v12 = a cache variant's rows: an older reader would serve them to any request.
+        if (e.quant.variant != 0) return 12;
         // v11 = ring layers missing from the chunks before `ring.from`: an older reader would restore them short.
         if (e.ring != null) return 11;
         // v9 = media-keyed identity: an older reader must NOT load these into
@@ -3902,6 +3921,8 @@ pub const DiskTier = struct {
             try out.print(a, "{{\"pos\":{d},\"bytes\":{d}}}", .{ pos, sz });
         }
         try out.appendSlice(a, "]");
+        // Signed decimal, as media keys below: the reader yields a signed integer.
+        if (e.quant.variant != 0) try out.print(a, ",\"variant\":{d}", .{@as(i64, @bitCast(e.quant.variant))});
         if (e.qsa_history_rows > 0 or e.qsa_history_bytes > 0) {
             try out.print(a, ",\"qsa_history\":{{\"bytes\":{d},\"rows\":{d},\"inherited\":{}}}", .{
                 e.qsa_history_bytes,
@@ -4095,8 +4116,8 @@ pub const DiskTier = struct {
         // v9 adds media spans (meta "media"). A v9 entry read by an older binary
         // fails that binary's gate and is dropped — the honest outcome for
         // media-keyed rows, never a token-only restore past a placeholder.
-        if (version < 2 or version > 11) return null;
-        const ring: ?RingMeta = if (version == 11) (parseRingMeta(obj) orelse return null) else null;
+        if (version < 2 or version > 12) return null;
+        const ring: ?RingMeta = if (version == 11 or obj.contains("ring")) (parseRingMeta(obj) orelse return null) else null;
         // v6: the leading `inherited_chunks` chunk files are hard links into a donor's.
         const inherited_rec: u64 = jsonU64(obj, "inherited_chunks") orelse 0;
         var kv_len = jsonU64(obj, "kv_len") orelse return null;
@@ -4112,7 +4133,8 @@ pub const DiskTier = struct {
         if (chunk_tokens != self.chunk_tokens) return null;
         if (kv_len == 0 or kv_len > n_tokens) return null;
 
-        const quant = manifestQuant(obj) orelse return null;
+        var quant = manifestQuant(obj) orelse return null;
+        if (version == 12) quant.variant = @bitCast(jsonInt(i64, obj, "variant") orelse return null);
 
         const n_chunks: u64 = (kv_len + chunk_tokens - 1) / chunk_tokens;
         if (chunk_bytes_v.array.items.len != n_chunks) return null;

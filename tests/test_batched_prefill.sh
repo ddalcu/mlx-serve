@@ -51,7 +51,7 @@ def ask(messages):
 
 
 def convo(i, tag=""):
-    return [{"role": "user", "content": f"[{tag}{i}] {PAD}\n\n{FACTS[i][0]} Answer in one short sentence. Spell out any numbers as English words."}]
+    return [{"role": "user", "content": f"[{tag}{i}] {PAD}\n\n{FACTS[i][0]} Answer in one short sentence."}]
 
 
 def at_once(tag):

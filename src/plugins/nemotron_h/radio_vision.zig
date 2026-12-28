@@ -86,6 +86,10 @@ pub fn targetPatches(src_h: u32, src_w: u32, budget_in: u32) PatchGrid {
     snapToDivisor(&th, tw, budget);
     snapToDivisor(&tw, th, budget);
     if (th == 0 or tw == 0) return .{ .w = 32, .h = 32 };
+    // A side held at its floor leaves the other one over the budget.
+    if (th * tw > budget) {
+        if (tw > th) tw = budget / th / DOWNSAMPLE * DOWNSAMPLE else th = budget / tw / DOWNSAMPLE * DOWNSAMPLE;
+    }
     return .{ .w = tw, .h = th };
 }
 
@@ -1308,6 +1312,14 @@ test "radio targetPatches keeps a wide image inside the patch cap" {
     try std.testing.expect(g.w % 2 == 0 and g.h % 2 == 0);
     try std.testing.expect(g.w * g.h <= ENGINE_MAX_PATCHES);
     try std.testing.expect(g.w * g.h >= MIN_PATCHES);
+}
+
+test "radio targetPatches keeps a very thin strip inside the patch cap" {
+    for ([_][2]u32{ .{ 1, 100_000 }, .{ 100_000, 1 } }) |hw| {
+        const g = targetPatches(hw[0], hw[1], ENGINE_MAX_PATCHES);
+        try std.testing.expect(g.w * g.h <= ENGINE_MAX_PATCHES);
+        try std.testing.expect(g.w % DOWNSAMPLE == 0 and g.h % DOWNSAMPLE == 0);
+    }
 }
 
 test "radio targetPatchesVideo stays within the patch budget at extreme aspect ratios" {

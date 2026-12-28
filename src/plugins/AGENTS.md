@@ -75,6 +75,7 @@ Vision:
 - **Nemotron omni's native MTP config requires a final vision LayerNorm BEFORE pixel shuffle**, even if a conversion omitted MTP weights; projector quantization is per linear. Guards: Super RADIO reference fixtures and format corpus.
 
 Media backends:
+- **Every long loop of a job polls `Progress.boundary`, not only the denoise** (decode windows, tiles and stages, text windows), after its work is evaluated: a loop without it runs to its end for a client that left. Guard: a `MediaPack.expectLeaves` test per loop.
 - **A condition works only as TRAINING fed it**: `instrumental` as TEXT (`[Instrumental]`; + lyrics = NAMED 400, `instrumentalConflicts`); Stable Audio 3 `seconds_total` as whole seconds >= 1 (`trainedSeconds`; a fraction is noise, reference too).
 - **xatlas segments one connected surface on ONE thread** (`uvwrap.parametrizeParallel`: median-split regions as `faceMaterialData` = one chart group per core; 1M faces 424 s → 3.4 s). Hunyuan paint keeps `parametrize`.
 - **A plugin whose load moves to a GPU stream runs its kernels in the conformance suite** even though the suite hands it a

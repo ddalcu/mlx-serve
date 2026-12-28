@@ -773,7 +773,8 @@ final class VzGuest {
     /// host path, which spawns a fresh `zsh -l -c` per command. Filesystem state
     /// (installed packages, files) persists as before. Callers that need a
     /// sticky cwd pass it in.
-    func exec(_ command: String, cwd: String? = nil, timeout: TimeInterval = 120) throws -> ExecResult {
+    func exec(_ command: String, cwd: String? = nil, timeout: TimeInterval = 120,
+              cancel: CancelHook? = nil) throws -> ExecResult {
         guard vm != nil, !isFinished else { throw GuestError.guestExited }
 
         if config.transport == .vsock {
@@ -788,7 +789,8 @@ final class VzGuest {
                 stream: stream,
                 request: .init(command: command, cwd: cwd ?? ""),
                 timeout: timeout,
-                streaming: .init(onStdout: { merged.append($0) }, onStderr: { merged.append($0) }))
+                streaming: .init(onStdout: { merged.append($0) }, onStderr: { merged.append($0) }),
+                cancel: cancel)
             return ExecResult(
                 output: String(decoding: merged, as: UTF8.self),
                 stdout: result.stdout,

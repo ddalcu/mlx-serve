@@ -475,7 +475,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     }
     if (module_binding == null) if (slot.prefix_cache) |hc| {
-        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and slot.cache_variant == 0 and respellPrompt(slot, hc, xfm_ptr))
+        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and respellPrompt(slot, hc, xfm_ptr))
             prefill_tokens = slot.full_prompt;
         {
             // Only build a restore target when this request will actually
@@ -513,7 +513,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 if (dfl_target) |*dc| .{ .cache = &dc.cache, .base_pos = &dfl_base } else null,
                 if (mtp_kv) |k| .{ .cache = k, .base_pos = &mtp_base, .head = mtp_head, .tail_hidden = &mtp_tail } else null,
                 @intFromPtr(slot),
-                slot.skip_prefix_cache or slot.cache_variant != 0,
+                slot.skip_prefix_cache,
             ) catch |err| blk: {
                 log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{@errorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
@@ -896,6 +896,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
             .progress_cell = slot.progress,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
+            .has_company = (scheduler_mod.liveDecodingCount(sch) + liveStreams(sch)) > 0,
             .prefill_rows = @import("batched/prefill_rows.zig").forSlot(slot),
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
                 .{ .ctx = &write_through_ctx, .call = prefillWriteThroughCb }
@@ -918,7 +919,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         if (cancelled_prefill) slot.cached_tokens = hot_matched;
         return err;
     };
-    slot.prefill_interleaved_ns = interleave_ctx.decode_ns +| if (pr_group) |g| g.decode_ns else 0;
+    slot.prefill_interleaved_ns = interleave_ctx.decode_ns;
     gen.timeout_ns = slot.timeout_ns;
     gen.logprobs_n = slot.logprobs_n;
     gen.warm = slot.warm;

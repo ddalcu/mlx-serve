@@ -186,6 +186,71 @@ final class SandboxPortForwarderTests: XCTestCase {
         XCTAssertEqual(fwd.activePorts, [port])
     }
 
+    // MARK: guest → this Mac
+
+    func testHostRelayListensOnTheVmBridgeSharedWithTheGuest() {
+        let interfaces: [SandboxHostRelay.Interface] = [
+            .init(name: "lo0", address: "127.0.0.1", netmask: "255.0.0.0"),
+            .init(name: "en0", address: "192.168.1.20", netmask: "255.255.255.0"),
+            .init(name: "bridge0", address: "169.254.3.1", netmask: "255.255.0.0"),
+            .init(name: "bridge100", address: "192.168.64.1", netmask: "255.255.255.0"),
+        ]
+        func gateway(_ guest: String) -> String? { SandboxHostRelay.gateway(forGuest: guest, among: interfaces) }
+        XCTAssertEqual(gateway("192.168.64.7"), "192.168.64.1")
+        // The guest reports its own address: one naming the LAN or the Thunderbolt Bridge opens nothing.
+        XCTAssertNil(gateway("192.168.1.33"))
+        XCTAssertNil(gateway("169.254.9.9"))
+        XCTAssertNil(gateway("192.168.65.7"))
+        XCTAssertNil(gateway("not an address"))
+        XCTAssertEqual(SandboxHostRelay.route(guest: "192.168.64.7", serverPort: 11234, interfaces: interfaces),
+                       .init(address: "192.168.64.1", port: 11234, guest: "192.168.64.7",
+                             target: "127.0.0.1", targetPort: 11234))
+        XCTAssertTrue(SandboxHostRelay.hostInterfaces().contains { $0.address == "127.0.0.1" })
+    }
+
+    /// The guest is played by loopback and the server by a ::1 echo service.
+    func testHostRelayForwardsTheGuestsConnections() {
+        let port = UInt16.random(in: 20000...30000)
+        let servicePort = port + 10000
+        let q = DispatchQueue(label: "test.host.relay")
+        let fd = startEchoService(port: servicePort)
+        defer { close(fd) }
+
+        let relay = SandboxHostRelay()
+        defer { relay.stop() }
+        relay.update(.init(address: "127.0.0.1", port: port, guest: "127.0.0.1",
+                           target: "::1", targetPort: servicePort))
+
+        expectRelayedEcho(hostSide: "127.0.0.1", port: port, q: q)
+    }
+
+    /// Anyone who can route to the gateway address is not the guest.
+    func testHostRelayDropsOtherPeers() {
+        let port = UInt16.random(in: 20000...30000)
+        let servicePort = port + 10000
+        let q = DispatchQueue(label: "test.host.relay.other")
+        let fd = startEchoService(port: servicePort)
+        defer { close(fd) }
+
+        let relay = SandboxHostRelay()
+        defer { relay.stop() }
+        relay.update(.init(address: "127.0.0.1", port: port, guest: "192.0.2.7",
+                           target: "::1", targetPort: servicePort))
+
+        let dropped = expectation(description: "a peer that is not the guest is closed unanswered")
+        let client = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+        client.stateUpdateHandler = { state in
+            guard case .ready = state else { return }
+            client.send(content: Data("ping".utf8), completion: .contentProcessed { _ in })
+            client.receive(minimumIncompleteLength: 1, maximumLength: 1024) { data, _, isComplete, error in
+                if data?.isEmpty ?? true, isComplete || error != nil { dropped.fulfill() }
+            }
+        }
+        client.start(queue: q)
+        defer { client.cancel() }
+        wait(for: [dropped], timeout: 10)
+    }
+
     // MARK: tool-result URL steer
 
     /// The model composes its "server is up at <url>" reply straight from this

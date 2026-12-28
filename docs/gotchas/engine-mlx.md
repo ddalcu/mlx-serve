@@ -767,6 +767,16 @@ Built-but-never-dispatched is visible only to engagement counts.
 Defect: two M5 Max testers measured -11%/-7.5% at the shipped default: NAX GPU prefill outruns the ANE seam. Fix:
 `ane.anePrefillAllowed` refuses on NAX by name (`MLX_SERVE_ANE_FORCE=1` overrides).
 
+### The LM engine: Qwen3 gave garbage, two independent bugs
+Defect: dense Qwen3 on `--ane` produced repeated or blank text at every context size; qwen3_5 looked fine. Causes:
+(1) the ANE's INT8 conv turns an input past 65504 / 16 (about 4096) into inf, and Qwen3's ungated attention grows massive
+activations (first token: MLP products of 4000-8000) so `down_proj` blew up; (2) the head after a prefill read the
+partial sum at position 0 instead of the last row (partial buffers were rank 3, indexed as rank 4, on every arch;
+the server reaches it with the prefix cache off, since a checkpoint leaves the last 8 tokens to a decode call).
+Fix: ungated MLPs carry 1/16 in the row scales from `up` to `down` (program text unchanged), partials are rank 4, and
+`Tensor.offset` asserts the index matches the rank. Guards: `dense MLP on the ANE: products past 4096 ...`,
+`prefill hands the head its last row ...`, `pack on the ANE: a prefilled prompt ...` (ANE_TEST_PACK).
+
 ## DFlash2 and MTP heads in the wild
 
 ### DFlash2 port (incoai): names, a bare `qwen3` type, a reverted seam, a prompt gate
@@ -845,12 +855,6 @@ of the need (must stay below 2.0, the worst case of a pair); the longest slots d
 Defect: `MLX_SERVE_FORCE_BATCHED=1` at one slot still has `batch == 1`, which arms decode-attn-quant and the fused
 QK-norm gates that real N>1 does not. Fix: `tests/test_batched_equivalence.sh` runs a real two-stream arm and both
 kernels log `[batched] ... engaged (slots=N)`; an arm whose curls did not overlap reports NOT-RUN.
-
-### A speculative handoff can leave an end token outside KV
-When prompt lookup yielded to plain batched decode, Gemma 4 could emit `<turn|>` and count it as output.
-The end token was already sampled, but no pending logits made the batch drain its pipeline. Check every
-unconstrained lookahead before forwarding or committing it. A constrained row forwards its last committed token.
-Guards include `batched tick stops a speculative lookahead` and `test_batched_prefill_join.py --spec-stop`.
 
 ### A plain row in the batched tick skipped the serial step's per-tick guards
 Defect: a plain request decoding beside others ran a repetition loop to `max_tokens` that the same request alone had
@@ -1072,9 +1076,9 @@ Defect: a cold 29.8 GiB n-gram table gave 1.6-3.0 s TTFT after startup though th
 put a warm table on the slower pool (#821). Fix: `NgramTable.calibrateArm` measures both read arms on the inference
 thread before and after warming, median of 5 trials; explicit overrides win. A warm verdict could still hold a boot on
 the slower pool (#1392): the serial arm sampled the table's first half and the pool its second, which the page cache
-can hold unequally. Both arms now sample alternate stripes. A POOLED warm verdict is rechecked on fresh rows
-up to six times until SERIAL wins. A cold pool win followed by a warm serial win also gets one check under load
-because weight pages can displace the freshly warmed table. The `ngram prefill calibration` tests cover both paths.
+can hold unequally. Fix: the arms sample alternate stripes of the whole table, and a POOLED warm verdict is re-measured
+on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
+table ...`, `... a POOLED warm verdict is re-measured ...`.
 
 ### `ngram_warm` counted bytes read, and a dashboard read it as bytes resident
 Defect: `/props` `ngram_warm {bytes, total}` sat at 32.0/32.0 GB for a week while the table's pages came and went;

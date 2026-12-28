@@ -81,7 +81,7 @@ fn recurLaunch(comptime route: Route, comptime capture: bool, comptime m: u32) m
         .outputs = if (capture) &.{ "y", "state_seq", "state_out" } else &.{ "y", "state_out" },
         .source = switch (route) {
             .stock, .stock_vec => gk.gdnKernelSource(vec, capture),
-            .blocked => gk.gdnBlockedSource(32, 1),
+            .blocked => "constexpr int TB = 32;\n" ++ kernelSource("kernels/gdn/gated_delta_blocked_body.metal"),
             .pipelined, .pipelined_wide => kernelSource("kernels/gdn/gdn_pipelined.metal"),
         },
         // blocked: k_s, q_s [32][136] and v_s [32][40] bf16, g_s, b_s [32] f32; pipelined: k_s, q_s [12][128] bf16,
@@ -316,12 +316,6 @@ const stock = recurLaunch(.stock, false, 1024);
 const stock_seq = recurLaunch(.stock, true, 1024);
 const stock_vec = recurLaunch(.stock_vec, false, 1024);
 const blocked = recurLaunch(.blocked, false, 640);
-const blocked_x4 = blk: {
-    var launch = blocked;
-    launch.name = "gated_delta_blocked_tb32_x4";
-    launch.source = gk.gdnBlockedSource(32, 4);
-    break :blk launch;
-};
 const pipelined = recurLaunch(.pipelined, false, 1024);
 const pipelined_wide = recurLaunch(.pipelined_wide, false, 1024);
 
@@ -1282,8 +1276,6 @@ pub fn register(set: *kc.Set) !void {
     try set.add(Recur, .init(a, &stock_vec, .stock_vec, false, f32s, .states), recurSpec("gated_delta_step_vec bf16, f32 state (state)", .states, f32s, decode_t, 0), null);
     try set.add(Recur, .init(a, &blocked, .blocked, false, f32s, .y), recurSpec("gated_delta_blocked_tb32 bf16, f32 state (y)", .y, f32s, prefill_t, 32), null);
     try set.add(Recur, .init(a, &blocked, .blocked, false, f32s, .states), recurSpec("gated_delta_blocked_tb32 bf16, f32 state (state)", .states, f32s, prefill_t, 32), null);
-    try set.add(Recur, .init(a, &blocked_x4, .blocked, false, f32s, .y), recurSpec("gated_delta_blocked_tb32_x4 bf16, f32 state (y)", .y, f32s, prefill_t, 32), null);
-    try set.add(Recur, .init(a, &blocked_x4, .blocked, false, f32s, .states), recurSpec("gated_delta_blocked_tb32_x4 bf16, f32 state (state)", .states, f32s, prefill_t, 32), null);
     try set.add(Recur, .init(a, &pipelined, .pipelined, false, f32s, .y), recurSpec("gated_delta_pipelined_tb12 bf16, f32 state (y)", .y, f32s, prefill_t, 12), null);
     try set.add(Recur, .init(a, &pipelined, .pipelined, false, f32s, .states), recurSpec("gated_delta_pipelined_tb12 bf16, f32 state (state)", .states, f32s, prefill_t, 12), null);
     try set.add(Recur, .init(a, &pipelined_wide, .pipelined_wide, false, f32s, .y), recurSpec("gated_delta_pipelined_tb12 DB32 bf16, f32 state (y)", .y, f32s, prefill_t, 12), null);
@@ -1501,7 +1493,7 @@ fn runAllRecur(t: *Recur, shape: Shape) !void {
 }
 
 test "kernel contract gdn: each declared launch is the shipped wrapper's, byte for byte" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();

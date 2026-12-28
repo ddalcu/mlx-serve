@@ -5,7 +5,6 @@ const testing = std.testing;
 pub const MAX_ROWS = @import("../../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 pub const MAX_DEPTH = 16;
 pub const MIN_SAMPLES = 3;
-const required_speedup = 1.05;
 
 pub const History = struct {
     trials: [MAX_DEPTH]u16 = @splat(0),
@@ -124,7 +123,7 @@ fn consider(rows: []const Row, provider: anytype, widths: []const u8, baseline: 
     const delay = @max(upper, price.max_gap_ms);
     for (rows) |row| if (delay > row.latency_ms) return;
     const rate = 1000 * tokens / (price.mean_upper_ms orelse upper);
-    if (rate <= baseline * required_speedup or rate <= decision.rate) return;
+    if (rate <= baseline * 1.05 or rate <= decision.rate) return;
     @memcpy(decision.widths[0..rows.len], widths);
     decision.rate = rate;
     decision.upper_ms = upper;
@@ -163,7 +162,6 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
                 }
             }
             for ([_]bool{ false, true }) |drop| {
-                if (!drop and width >= max_cap) continue;
                 var scores: [MAX_ROWS]f32 = @splat(0);
                 var order: [MAX_ROWS]usize = undefined;
                 for (rows, 0..) |row, i| {
@@ -176,14 +174,8 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
                     }
                 }.before);
                 var candidate = base;
-                var changed: usize = 0;
                 for (order[0 .. rows.len - 1]) |i| {
-                    const next = if (drop) 0 else @min(width * 2, @min(rows[i].cap, MAX_DEPTH));
-                    if (next == base[i]) continue;
-                    candidate[i] = next;
-                    changed += 1;
-                    // The single-row search already priced a drop or a one-step increase.
-                    if (changed == 1 and (drop or next == base[i] + 1)) continue;
+                    candidate[i] = if (drop) 0 else @min(width * 2, @min(rows[i].cap, MAX_DEPTH));
                     consider(rows, provider, candidate[0..rows.len], baseline, &decision);
                 }
             }
@@ -442,46 +434,17 @@ pub fn shouldProbe(decision: Decision, rounds: u8) bool {
 }
 
 const RECOVERY_GAP: u32 = 48;
-const RECOVERY_BURST = 4;
-const RETRY_GAP = RECOVERY_GAP * 8;
-
-// Even a perfect burst must be able to turn its measured width into a winning choice.
-// Use mean costs here so noisy or unpriced widths still get a chance to recover.
-pub fn recoveryCanWin(rows: []const Row, widths: []const u8, plain: Price, probe: Price) bool {
-    if (!validPrice(plain) or !validPrice(probe)) return true;
-    var tokens: f32 = 0;
-    for (rows, widths) |row, width| {
-        if (width == 0 or width > MAX_DEPTH or row.history.trials[width - 1] < MIN_SAMPLES) return true;
-        var optimistic = row.history.*;
-        for (0..RECOVERY_BURST) |_| optimistic.observe(width, width);
-        tokens += optimistic.expected(width);
-    }
-    return tokens * plain.ms > required_speedup * @as(f32, @floatFromInt(rows.len)) * probe.ms;
-}
 
 pub const Recovery = struct {
     last_spec_tokens: u32 = 0,
     rounds: u8 = 0,
     burst: u8 = 0,
 
-    fn retryGap(self: Recovery) u32 {
-        return if (self.rounds >= RECOVERY_BURST) RETRY_GAP else RECOVERY_GAP;
-    }
-
-    pub fn mayDefer(self: Recovery, completed: u32) bool {
-        // Count the first retry from the start of plain decode, as width() does.
-        return self.last_spec_tokens == 0 and completed < RETRY_GAP;
-    }
-
-    // Once plain decode discards the hidden state, reprime only after the same gap as recovery.
-    pub fn cooling(self: Recovery, completed: u32, stale: bool) bool {
-        return stale and self.last_spec_tokens != 0 and completed -| self.last_spec_tokens < self.retryGap();
-    }
-
     pub fn width(self: Recovery, completed: u32, remaining: u32, cap: u8, probes: u8) ?u8 {
         if (probes < PROBES_NARROW or remaining < 96 or cap == 0 or self.rounds >= 8) return null;
         // A burst that lost measured the same acceptance four times: retry once the output has moved on.
-        if (self.burst == 0 and completed -| self.last_spec_tokens < self.retryGap()) return null;
+        const gap: u32 = RECOVERY_GAP << @intCast(3 * (self.rounds / 4));
+        if (self.burst == 0 and completed -| self.last_spec_tokens < gap) return null;
         return @min(2, cap);
     }
 
@@ -489,7 +452,7 @@ pub const Recovery = struct {
         self.last_spec_tokens = completed;
         if (recovering) self.rounds +|= 1;
         // Four rounds leave three recurring observations after the transition.
-        self.burst = if (recovering) (self.burst + 1) % RECOVERY_BURST else 0;
+        self.burst = if (recovering) (self.burst + 1) % 4 else 0;
     }
 };
 
@@ -631,53 +594,4 @@ test "entry drains a returning plain pipeline so new MTP rows can regroup" {
     try testing.expectEqual(Entry.wait_predraft, entry(false, true));
     try testing.expectEqual(Entry.wait_predraft, entry(true, true));
     try testing.expectEqual(Entry.choose, entry(false, false));
-}
-
-test "eight capped rows price each distinct cohort once" {
-    const Prices = struct {
-        seen: [256]u8 = @splat(0),
-
-        fn price(self: *@This(), widths: []const u8) ?Price {
-            var mask: u8 = 0;
-            for (widths) |width| mask = (mask << 1) | width;
-            self.seen[mask] += 1;
-            return .{ .ms = if (mask == 0x3f) 10 else 20, .samples = 100 };
-        }
-    };
-    const h = healthy();
-    const rows: [8]Row = @splat(.{ .history = &h, .cap = 1 });
-    var prices: Prices = .{};
-    const decision = choose(&rows, &prices);
-    try testing.expectEqualSlices(u8, &.{ 0, 0, 1, 1, 1, 1, 1, 1 }, decision.widths[0..8]);
-    try testing.expectEqual(1, prices.seen[0xff]);
-    try testing.expectEqual(1, prices.seen[0x7f]);
-    try testing.expectEqual(16, std.mem.count(u8, &prices.seen, &.{1}));
-}
-
-test "eight rows cool down after a speculative exit before priming again" {
-    var recovery: Recovery = .{};
-    try testing.expect(!recovery.cooling(2, true));
-    recovery.observe(150, false);
-    try testing.expect(recovery.cooling(151, true));
-    try testing.expect(recovery.cooling(197, true));
-    try testing.expect(!recovery.cooling(198, true));
-    try testing.expect(!recovery.cooling(151, false));
-    recovery.observe(210, true);
-    try testing.expect(recovery.cooling(212, true));
-    try testing.expectEqual(@as(?u8, 2), recovery.width(212, 200, 4, 16));
-}
-
-test "eight rows leave room to retry recovery in a 512-token response" {
-    const recovery = Recovery{};
-    try testing.expect(recovery.mayDefer(60));
-    try testing.expect(!recovery.mayDefer(384));
-    try testing.expectEqual(@as(?u8, 2), recovery.width(384, 512 - 384, 2, PROBES_DONE));
-}
-
-test "eight rows respect the longer recovery gap after a losing burst" {
-    var recovery: Recovery = .{};
-    for (0..4) |i| recovery.observe(50 + @as(u32, @intCast(i)), true);
-    try testing.expect(recovery.cooling(436, true));
-    try testing.expect(!recovery.cooling(437, true));
-    try testing.expect(!recovery.cooling(54, false));
 }

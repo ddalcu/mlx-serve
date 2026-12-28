@@ -156,6 +156,76 @@ fn bellAddress(cfg: Config) !Coordinator {
     return c;
 }
 
+/// An IPv4 network, both words as they sit on the wire.
+const Subnet = struct {
+    addr: u32,
+    mask: u32,
+
+    fn has(s: Subnet, ip4: [4]u8) bool {
+        return (@as(u32, @bitCast(ip4)) ^ s.addr) & s.mask == 0;
+    }
+};
+
+const IfAddrs = extern struct {
+    next: ?*const IfAddrs,
+    name: [*:0]const u8,
+    flags: c_uint,
+    addr: ?*const std.posix.sockaddr,
+    netmask: ?*const std.posix.sockaddr,
+    dstaddr: ?*const std.posix.sockaddr,
+    data: ?*anyopaque,
+};
+extern "c" fn getifaddrs(list: *?*IfAddrs) c_int;
+extern "c" fn freeifaddrs(list: ?*IfAddrs) void;
+
+/// The address in an AF_INET `sockaddr`, or in a netmask, which macOS may cut short of its zero bytes.
+fn ipv4Word(sa: *const std.posix.sockaddr) u32 {
+    const raw: [*]const u8 = @ptrCast(sa);
+    var ip: [4]u8 = @splat(0);
+    for (&ip, 4..) |*b, i| if (i < sa.len) {
+        b.* = raw[i];
+    };
+    return @bitCast(ip);
+}
+
+/// The networks a bell may come from past a pair, where rank 0 listens on every address: each cable port
+/// `--device` names, and the network of the coordinator address it was given. A worker dials over one of
+/// these; a host elsewhere on the LAN does not, and gets no rank.
+fn bellSubnets(cfg: Config, out: []Subnet) ![]const Subnet {
+    const given: u32 = @bitCast((try parseCoordinator(cfg.coordinator)).ip4);
+    var lb: [max_ranks][]const u8 = undefined;
+    const devices = try deviceList(cfg, &lb);
+    var list: ?*IfAddrs = null;
+    if (getifaddrs(&list) != 0) return error.DistNoBell;
+    defer freeifaddrs(list);
+    var n: usize = 0;
+    var next: ?*const IfAddrs = list;
+    while (next) |i| : (next = i.next) {
+        const sa = i.addr orelse continue;
+        const mask = i.netmask orelse continue;
+        if (sa.family != std.posix.AF.INET or n == out.len) continue;
+        const addr = ipv4Word(sa);
+        if (addr != given and !namesPort(devices, std.mem.span(i.name))) continue;
+        const m = ipv4Word(mask);
+        if (m == 0) continue;
+        out[n] = .{ .addr = addr, .mask = m };
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// Whether `--device`'s ports include the network interface `name` (`rdma_en3` is `en3`'s).
+fn namesPort(devices: []const []const u8, name: []const u8) bool {
+    for (devices) |entry| {
+        var it = std.mem.splitScalar(u8, entry, '+');
+        while (it.next()) |raw| {
+            const port = std.mem.trim(u8, raw, " ");
+            if (std.mem.startsWith(u8, port, "rdma_") and std.mem.eql(u8, port["rdma_".len..], name)) return true;
+        }
+    }
+    return false;
+}
+
 pub const LayerSpan = @import("../../../sdk/weights/shard.zig").LayerSpan;
 
 pub const Shard = @import("../../../sdk/weights/shard.zig").Shard;
@@ -200,7 +270,9 @@ pub const Link = struct {
         // Rank 0 files each worker's bell, by the rank it names, while the group forms. A worker dials its bell
         // before JACCL, so a rank with no bell has not started: the join names it.
         const coord = try bellAddress(cfg);
-        var rv: Rendezvous = .{ .listener = if (cfg.rank == 0) Bell.listen(coord, cfg.size - 1) else Bell.none, .size = cfg.size };
+        var subnet_buf: [32]Subnet = undefined;
+        const allowed: ?[]const Subnet = if (cfg.rank == 0 and cfg.size > 2) try bellSubnets(cfg, &subnet_buf) else null;
+        var rv: Rendezvous = .{ .listener = if (cfg.rank == 0) Bell.listen(coord, cfg.size - 1) else Bell.none, .size = cfg.size, .allowed = allowed };
         defer rv.close();
         var acceptor: ?std.Thread = if (rv.listener != Bell.none) std.Thread.spawn(.{ .stack_size = 1 << 16 }, Rendezvous.run, .{&rv}) catch null else null;
         defer if (acceptor) |t| {
@@ -345,13 +417,26 @@ const Bell = struct {
         return fd;
     }
 
-    /// One worker's connection and the rank it names, or null when none came within `ms`.
-    fn acceptRank(listener: std.c.fd_t, ms: i32) ?struct { rank: u32, bell: Bell } {
+    /// One worker's connection, its address and the rank it names, or null when none came within `ms`. A
+    /// caller outside `allowed` (null: any) is closed at once, so it holds up no worker.
+    fn acceptRank(listener: std.c.fd_t, ms: i32, allowed: ?[]const Subnet) ?struct { rank: u32, bell: Bell, ip4: [4]u8 } {
         if (listener == none) return null;
         var fds = [_]std.posix.pollfd{.{ .fd = listener, .events = std.posix.POLL.IN, .revents = 0 }};
         if ((std.posix.poll(&fds, ms) catch return null) == 0) return null;
-        const fd = std.c.accept(listener, null, null);
+        var sa: std.posix.sockaddr.in = undefined;
+        var sa_len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+        const fd = std.c.accept(listener, @ptrCast(&sa), &sa_len);
         if (fd < 0) return null;
+        const ip4: [4]u8 = @bitCast(sa.addr);
+        if (allowed) |nets| {
+            for (nets) |net| {
+                if (net.has(ip4)) break;
+            } else {
+                log.warn("[dist] a bell from {d}.{d}.{d}.{d} is on no cable of --device nor the coordinator's network; closed\n", .{ ip4[0], ip4[1], ip4[2], ip4[3] });
+                _ = std.c.close(fd);
+                return null;
+            }
+        }
         const b: Bell = .{ .fd = noDelay(fd) };
         var rb = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
         var rank: [1]u8 = undefined;
@@ -359,7 +444,14 @@ const Bell = struct {
             _ = std.c.close(fd);
             return null;
         }
-        return .{ .rank = rank[0], .bell = b };
+        return .{ .rank = rank[0], .bell = b, .ip4 = ip4 };
+    }
+
+    /// Whether the peer has closed or errored, without waiting.
+    fn gone(b: Bell) bool {
+        var x: [1]u8 = undefined;
+        const n = std.c.recv(b.fd, &x, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT);
+        return n == 0 or (n < 0 and std.c._errno().* != @backingInt(std.c.E.AGAIN));
     }
 
     /// A worker's bell: connected, then its rank.
@@ -462,11 +554,15 @@ const Bell = struct {
 };
 
 /// Rank 0's side of the bells while the group forms: files each connection under the rank it names, a
-/// restarted worker's replacing the one before it, until stopped.
+/// restarted worker's replacing the one before it, until stopped. A live rank is never taken by another host.
 const Rendezvous = struct {
     listener: std.c.fd_t,
     size: u32,
+    /// Where a bell may come from; null: anywhere the listener is reached.
+    allowed: ?[]const Subnet = null,
     bells: [max_ranks]Bell = @splat(.{}),
+    /// Each filed bell's address.
+    from: [max_ranks][4]u8 = undefined,
     mu: std.atomic.Mutex = .unlocked,
     stop: std.atomic.Value(bool) = .init(false),
 
@@ -476,7 +572,7 @@ const Rendezvous = struct {
 
     fn run(self: *Rendezvous) void {
         while (!self.stop.load(.acquire)) {
-            const got = Bell.acceptRank(self.listener, 100) orelse continue;
+            const got = Bell.acceptRank(self.listener, 100, self.allowed) orelse continue;
             if (got.rank == 0 or got.rank >= self.size) {
                 log.warn("[dist] a bell named rank {d} of a {d}-Mac group; closed\n", .{ got.rank, self.size });
                 _ = std.c.close(got.bell.fd);
@@ -484,8 +580,15 @@ const Rendezvous = struct {
             }
             self.lock();
             defer self.mu.unlock();
-            if (self.bells[got.rank].open()) _ = std.c.close(self.bells[got.rank].fd);
+            const old = self.bells[got.rank];
+            if (old.open() and !std.mem.eql(u8, &self.from[got.rank], &got.ip4) and !old.gone()) {
+                log.warn("[dist] a second Mac named rank {d}, which is connected; closed\n", .{got.rank});
+                _ = std.c.close(got.bell.fd);
+                continue;
+            }
+            if (old.open()) _ = std.c.close(old.fd);
             self.bells[got.rank] = got.bell;
+            self.from[got.rank] = got.ip4;
             cluster().bells_seen.store(bellMask(&self.bells, self.size), .release);
         }
     }
@@ -1204,6 +1307,8 @@ const ClusterState = struct {
     last_job_mu: std.atomic.Mutex = .unlocked,
     last_split: [2]u32 = .{ 0, 0 },
     peer_slot: ?Peer = null,
+    /// A join failed once the workers were talking: their hellos are spent, and each waits for the plan.
+    join_failed: bool = false,
     /// Round trips since the last timing line, and their totals (µs): the whole exchange and the
     /// worker's share of it.
     timing: struct { n: u32 = 0, round_us: u64 = 0, worker_us: u64 = 0 } = .{},
@@ -1413,6 +1518,9 @@ pub fn release() void {
     p.peer_pos = 0;
     p.mirror_prefix = false;
     p.head_steps = false;
+    // The next load's worker gathers again (`h3_split.serveWorker`): the next job must measure beside it.
+    p.host_calib_us = 0;
+    p.link_bytes_per_us = 0;
     const released = sendEach(p.link.size, LinkRelease{ .link = &p.link });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
@@ -1702,6 +1810,12 @@ fn join() !*Peer {
             log.err("[dist] worker rank {d} {s} {s}: download the same model there, then join again\n", .{ r.rank, if (r.code == MISMATCH) "has another copy of" else "does not have", std.fs.path.basename(g.model) });
             return error.DistWorkerMissingModel;
         }
+        // Read again, a hello never comes: the worker waits on the plan, and both ends would receive forever.
+        if (cluster().join_failed) {
+            log.err("[dist] joining the workers failed earlier; restart this server to form the group again\n", .{});
+            return error.DistJoinFailed;
+        }
+        errdefer cluster().join_failed = true;
         const link = &cluster().joined_link;
         var p: Peer = .{ .link = link.*, .mode = g.mode, .model = g.model, .split = g.split };
         for (1..link.size) |k| {
@@ -1878,6 +1992,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             dsv41_mod.clusterHooks().tp_arm = &dsv41TpArm;
             dsv41_mod.clusterHooks().tp_snap = &dsv41TpSnap;
             dsv41_mod.clusterHooks().tp_load = &dsv41TpLoad;
+            dsv41_mod.clusterHooks().tp_failed = &dsv41TpFailed;
             return;
         },
         .rows => {
@@ -1909,6 +2024,15 @@ fn dsv41TpSum(x: mlx.mlx_array) anyerror!mlx.mlx_array {
 fn dsv41TpGather(x: mlx.mlx_array) anyerror!mlx.mlx_array {
     const link = cluster().tp_link orelse return error.DistWorkerNotJoined;
     return link.allGather(x);
+}
+
+/// Host, DeepSeek-V4.1 tensor: rank 0's step failed; no later one may follow, by header or by bell (`tp_live`).
+fn dsv41TpFailed() void {
+    if (peer()) |p| {
+        log.err("[dist] tensor step failed on this Mac, restart the group\n", .{});
+        p.breakTensorLink();
+    }
+    cluster().tp_live = null;
 }
 
 /// The sums the step before this one built, logged where a prompt step ends or the count is not a decode step's.
@@ -4432,7 +4556,7 @@ test "the bell wakes rank 1 once per ring, says which ring, and reports a host t
     defer _ = std.c.close(listener);
     const worker = Bell.connect(coord, 1);
     try std.testing.expect(worker.open());
-    const got = Bell.acceptRank(listener, 10_000).?;
+    const got = Bell.acceptRank(listener, 10_000, null).?;
     try std.testing.expectEqual(@as(u32, 1), got.rank);
     const host = got.bell;
     try host.ring();
@@ -4479,7 +4603,7 @@ test "an idle bell notices a peer that vanished within a minute, on both ends" {
     const worker = Bell.connect(coord, 1);
     try std.testing.expect(worker.open());
     defer _ = std.c.close(worker.fd);
-    const host = Bell.acceptRank(listener, 10_000).?.bell;
+    const host = Bell.acceptRank(listener, 10_000, null).?.bell;
     defer _ = std.c.close(host.fd);
     for ([_]Bell{ host, worker }) |b| {
         var v: [4]c_int = .{ 0, 0, 0, 0 };
@@ -4530,7 +4654,7 @@ test "the worker answers whether it has the host's copy of the model when it joi
         worker.bells[0] = Bell.connect(coord, 1);
         defer _ = std.c.close(worker.bells[0].fd);
         var host: Link = .{ .group = undefined, .rank = 0, .size = 2 };
-        host.bells[1] = Bell.acceptRank(listener, 10_000).?.bell;
+        host.bells[1] = Bell.acceptRank(listener, 10_000, null).?.bell;
         defer _ = std.c.close(host.bells[1].fd);
         const asker = try std.Thread.spawn(.{}, askForModel, .{ &host, 1 });
         const root = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base, c.root });
@@ -4621,6 +4745,104 @@ test "dist N-rank: rank 0 files each worker's bell under the rank it names, and 
     try std.testing.expectEqual(@as(u32, 0b1110), bellMask(&link.bells, 4));
 }
 
+test "dist N-rank: past a pair a bell is taken only from a named cable port or the coordinator's network" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    // `lo0` stands in for a cable port: loopback is the only network a test has.
+    var buf: [32]Subnet = undefined;
+    const cases = [_]struct { device: []const u8, coordinator: []const u8, taken: bool }{
+        .{ .device = "-,rdma_lo0,rdma_en99", .coordinator = "10.254.77.1:39451", .taken = true },
+        .{ .device = "-,rdma_en98,rdma_en99", .coordinator = "127.0.0.1:39451", .taken = true },
+        .{ .device = "-,rdma_en98,rdma_en99", .coordinator = "10.254.77.1:39451", .taken = false },
+    };
+    for (cases) |c| {
+        const allowed = try bellSubnets(.{ .rank = 0, .size = 3, .coordinator = c.coordinator, .device = c.device }, &buf);
+        const coord: Coordinator = .{ .ip4 = .{ 127, 0, 0, 1 }, .port = 39451 };
+        const listener = Bell.listen(coord, 2);
+        try std.testing.expect(listener >= 0);
+        defer _ = std.c.close(listener);
+        const worker = Bell.connect(coord, 1);
+        try std.testing.expect(worker.open());
+        defer _ = std.c.close(worker.fd);
+        const got = Bell.acceptRank(listener, 10_000, allowed);
+        defer if (got) |g| {
+            _ = std.c.close(g.bell.fd);
+        };
+        try std.testing.expectEqual(c.taken, got != null);
+    }
+}
+
+test "dist N-rank: another host cannot take a connected worker's rank; a gone worker's rank is free" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const coord: Coordinator = .{ .ip4 = .{ 127, 0, 0, 1 }, .port = 39461 };
+    var rv: Rendezvous = .{ .listener = Bell.listen(coord, 2), .size = 3 };
+    try std.testing.expect(rv.listener >= 0);
+    defer rv.close();
+    // The worker's bell, from an address other than the one the newcomer dials from.
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    rv.bells[1] = .{ .fd = sv[0] };
+    rv.from[1] = .{ 10, 254, 77, 2 };
+    const worker: Bell = .{ .fd = sv[1] };
+    const t = try std.Thread.spawn(.{}, Rendezvous.run, .{&rv});
+    defer {
+        rv.stop.store(true, .release);
+        t.join();
+    }
+    const other = Bell.connect(coord, 1);
+    try std.testing.expect(other.open());
+    defer _ = std.c.close(other.fd);
+    // Refused: its connection ends, and the worker's bell is still the one that rings.
+    var fds = [_]std.posix.pollfd{.{ .fd = other.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 3000));
+    try std.testing.expectError(error.DistPeerGone, other.wait());
+    try rv.bells[1].ring();
+    try std.testing.expectEqual(Bell.msg_byte, try worker.wait());
+
+    _ = std.c.close(worker.fd);
+    const next = Bell.connect(coord, 1);
+    defer _ = std.c.close(next.fd);
+    var waited: u32 = 0;
+    while (rv.seen() != 0b10 or std.mem.eql(u8, &rv.from[1], &.{ 10, 254, 77, 2 })) : (waited += 10) {
+        try std.testing.expect(waited < 3000);
+        crt.sleepMs(10);
+    }
+    rv.lock();
+    defer rv.mu.unlock();
+    try rv.bells[1].ring();
+    try std.testing.expectEqual(Bell.msg_byte, try next.wait());
+}
+
+// Bar: a join that failed past the first ring is never read again, which would wait on a worker that waits on us.
+test "dist: after a failed join a load fails at once instead of ringing the worker again" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const st = cluster();
+    const saved = .{ st.group, st.joined_link, st.join_failed, st.joined.load(.acquire), st.copies[1].load(.acquire) };
+    defer {
+        st.group = saved[0];
+        st.joined_link = saved[1];
+        st.join_failed = saved[2];
+        st.joined.store(saved[3], .release);
+        st.copies[1].store(saved[4], .release);
+        st.peer_slot = null;
+    }
+    // The read end of a pipe stands for a bell that cannot be rung.
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    var link: Link = .{ .group = undefined, .rank = 0, .size = 2 };
+    link.bells[1] = .{ .fd = fds[0] };
+    st.group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/x", .split = null };
+    st.joined_link = link;
+    st.join_failed = false;
+    st.peer_slot = null;
+    st.copies[1].store(-1, .release);
+    st.joined.store(true, .release);
+    try std.testing.expectError(error.DistPeerGone, join());
+    try std.testing.expectError(error.DistJoinFailed, join());
+}
+
 test "dist N-rank: the watcher names the worker whose bell closed, after reading the others' step times" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     var pairs: [4][2]std.c.fd_t = undefined;
@@ -4670,6 +4892,19 @@ test "dist: a failed step ends the workers of a drafting group through their bel
             try std.testing.expectEqual(Bell.msg_byte, try worker.wait());
         }
     }
+}
+
+test "dist: after a failed DeepSeek-V4.1 step no later one goes out, by header or by bell" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    cluster().peer_slot = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "", .split = null, .ready = true };
+    cluster().tp_live = TpLive.after(7, 3, false);
+    defer {
+        cluster().peer_slot = null;
+        cluster().tp_live = null;
+    }
+    dsv41TpFailed();
+    try std.testing.expect(!try dsv41TpPipe(7, 3));
+    try std.testing.expectError(error.DistWorkerLoadFailed, dsv41TpStep(&.{5}, 3, false, false, false, 7, null));
 }
 
 test "dist N-rank: a load before every worker joined fails at once, as forming until the join timeout and late after it" {
@@ -5087,6 +5322,15 @@ test "after the stop message rank 0 sends the worker nothing more" {
     shutdown();
     try std.testing.expect(!peer().?.ready); // the model's unload at teardown must not message a stopped worker
     try std.testing.expect(cluster().stopping.load(.acquire));
+}
+
+test "dist: an unload forgets what the loaded model measured, so the next job gathers beside its reloaded worker" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest; // a cluster exists only on macOS
+    cluster().peer_slot = .{ .link = .{ .group = undefined, .rank = 0, .size = 1 }, .mode = .rows, .model = "/m/H3", .split = null, .planned = true, .ready = true, .host_calib_us = 5, .link_bytes_per_us = 3 };
+    defer cluster().peer_slot = null;
+    release();
+    try std.testing.expectEqual(0, peer().?.host_calib_us);
+    try std.testing.expectEqual(0, peer().?.link_bytes_per_us);
 }
 
 test "shutdown reads a worker's reply to the plan before its stop, and sends none to one that refused" {

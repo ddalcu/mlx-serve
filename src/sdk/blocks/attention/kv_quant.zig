@@ -49,6 +49,9 @@ pub const KVQuantConfig = struct {
     /// Elements sharing one scale (and bias for affine) along the last axis:
     /// 64 for affine 4/8-bit, 16 for `sym_i8`.
     group_size: u32,
+    /// The prefix-cache variant whose weights or steering computed the rows (`ablation.cacheVariant`), 0 = plain.
+    /// Part of the config so every reuse check keeps variants apart, as it does layouts.
+    variant: u64 = 0,
 
     pub const dense: KVQuantConfig = .{ .scheme = .off, .bits = 0, .group_size = 0 };
 

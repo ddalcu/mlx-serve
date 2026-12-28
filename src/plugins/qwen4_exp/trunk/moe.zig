@@ -11,7 +11,6 @@ const log = @import("../../../sdk/util/log.zig");
 const outside_mod = @import("../outside.zig");
 const abi = @import("../../../abi/plugin.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
-const gather_qmm_simd = @import("../../../sdk/blocks/moe/gather_qmm_simd.zig");
 const gather_qmv = @import("../../../sdk/blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig");
 const down_reduce = @import("../../../sdk/blocks/moe/down_reduce.zig");
@@ -697,19 +696,6 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const gate_experts = mlx.getShape(mw.switch_gate_w)[0];
         const heuristic_experts: c_int = if (streamed_mw != null) @intCast(cfg.num_experts) else gate_experts;
         const row_block = total_inds >= 16 and heuristic_experts > 0 and @divTrunc(total_inds, heuristic_experts) >= 4;
-        const gate_bank = moe_affine4.Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b };
-        const up_bank = moe_affine4.Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b };
-        const down_bank = moe_affine4.Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b };
-        const simd_prefill = row_block and !nax_available and !self.spec_capture_ssm and !verify_route and
-            fused_act == null and shared_tiles == null and streamed_mw == null and self.outside == null and
-            !has_gate_scale and mw.up_expert_scale.ctx == null and swigluFusedEnabled() and
-            gate_qp.bits == 4 and gate_qp.group_size == 64 and affine4Eligible(cfg, gate_qp, up_qp, down_qp) and
-            gather_qmm_simd.supported(self.s, B * S, x_flat, sorted_inds, lhs_idx, gate_bank, up_bank, down_bank);
-        if (simd_prefill) {
-            shared_tiles = try gather_qmm_nax.scanTiles(sorted_inds, total_inds, gate_experts, gather_qmm_simd.bm, self.s);
-            const sig = try swigluSigTable(self.s, .bfloat16, std.heap.c_allocator);
-            fused_act = try gather_qmm_simd.project(self.s, x_flat, gate_bank, .{ .up = up_bank, .sig = sig, .rmap = lhs_idx }, shared_tiles.?, total_inds);
-        }
         // Batched decode and batched verify (B >= 2) at 0.25..4 rows/expert (M >= 128): MLX's stock
         // gather_qmm falls back to per-row gather_qmv, whereas sortedGateUpPrompt + sortedGatherPrompt
         // read each active expert once; solo verify (B == 1) keeps its own verified path.
@@ -836,11 +822,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             try verifyExpertReuse(self.s, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, sorted_inds)
         else
             null;
-        if (simd_prefill) {
-            const out = try gather_qmm_simd.project(self.s, expert_act, down_bank, null, shared_tiles.?, total_inds);
-            _ = mlx.mlx_array_free(down_3d);
-            down_3d = out;
-        } else if (int8_tiles) |tiles| {
+        if (int8_tiles) |tiles| {
             const out = try self.w8a8.expert(expert_act, mw.switch_down_w, null, tiles, self.s);
             _ = mlx.mlx_array_free(down_3d);
             down_3d = out;
@@ -1247,6 +1229,7 @@ pub fn moeDecodeGatherQmvRows(
     const dshape = [_]c_int{ B, D };
     try mlx.check(mlx.mlx_reshape(&x_2d, expert_x, &dshape, 2, self.s));
 
+    const paired = moe_affine4.pairRoutes(batch, seq, gate_qp.bits, gate_qp.group_size) and affine4Eligible(self.config, gate_qp, up_qp, down_qp);
     const act_3d = blk: {
         if (affine4Eligible(self.config, gate_qp, up_qp, null) and
             mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null)
@@ -1255,7 +1238,12 @@ pub fn moeDecodeGatherQmvRows(
             if (xd == .bfloat16 or xd == .float16) {
                 const sigtab = try swigluSigTable(self.s, xd, std.heap.c_allocator);
                 const Bank = moe_affine4.Bank;
-                if (try moe_affine4.gateupRowsForDecode(self.s, x_2d, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, mw.bank_views, inds_u32, sigtab, gate_qp.group_size, self.solo_decode)) |a| break :blk a;
+                const gate = Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b };
+                const up = Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b };
+                if (paired) {
+                    if (try moe_affine4.pairedGateUp(self.s, x_2d, gate, up, mw.bank_views, inds_u32, sigtab)) |a| break :blk a;
+                }
+                if (try moe_affine4.gateupRowsForDecode(self.s, x_2d, gate, up, mw.bank_views, inds_u32, sigtab, gate_qp.group_size, self.solo_decode)) |a| break :blk a;
             }
         }
         break :blk (try gatherQmvGateUpRows(
@@ -1279,7 +1267,15 @@ pub fn moeDecodeGatherQmvRows(
     defer _ = mlx.mlx_array_free(scores_2d);
     const kshape2 = [_]c_int{ B, K };
     try mlx.check(mlx.mlx_reshape(&scores_2d, norm_scores, &kshape2, 2, self.s));
-    const sum_2d = (try gatherQmvDownReduceRows(
+    const paired_sum = if (paired) try moe_affine4.pairedReduce(
+        self.s,
+        act_3d,
+        .{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b },
+        inds_u32,
+        scores_2d,
+        if (shared) |sh| .{ .down = sh.down, .logit = sh.logit } else null,
+    ) else null;
+    const sum_2d = paired_sum orelse (try gatherQmvDownReduceRows(
         self.s,
         act_3d,
         mw.switch_down_w,

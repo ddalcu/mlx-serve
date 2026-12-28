@@ -121,6 +121,8 @@ pub const Spec = struct {
     known: ?Known = null,
     /// It runs on the tensor units: the engine calls it only where `naxAvailable()`, so elsewhere it is not gated.
     nax: bool = false,
+    /// The replacement targets G16S. Gate 5 still checks launch limits on every family.
+    g16s: bool = false,
 };
 
 /// One output of a kernel whose outputs differ in type (`Spec.outs`).

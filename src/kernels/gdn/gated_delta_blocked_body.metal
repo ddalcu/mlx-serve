@@ -36,18 +36,14 @@ device OutT* y_base = y + ((size_t)b * T * Hv + hv) * Dv + dv0;
 for (int t0 = 0; t0 < T; t0 += TB) {
     const int tt = min(TB, T - t0);
     // cooperative staging (coalesced): k/q rows, v slice, g/beta
-    for (int p = tid; p < tt * (Dk / STAGE); p += 256) {
-        const int r = p / (Dk / STAGE), d = p % (Dk / STAGE) * STAGE;
-        const size_t src = (size_t)(t0 + r) * krow + d;
-        for (int i = 0; i < STAGE; ++i) {
-            k_s[r][d + i] = static_cast<InT>(k_base[src + i]);
-            q_s[r][d + i] = static_cast<InT>(q_base[src + i]);
-        }
+    for (int p = tid; p < tt * Dk; p += 256) {
+        const int r = p / Dk, d = p % Dk;
+        k_s[r][d] = static_cast<InT>(k_base[(size_t)(t0 + r) * krow + d]);
+        q_s[r][d] = static_cast<InT>(q_base[(size_t)(t0 + r) * krow + d]);
     }
-    for (int p = tid; p < tt * (DB / STAGE); p += 256) {
-        const int r = p / (DB / STAGE), d = p % (DB / STAGE) * STAGE;
-        const size_t src = (size_t)(t0 + r) * Hv * Dv + d;
-        for (int i = 0; i < STAGE; ++i) v_s[r][d + i] = static_cast<InT>(v_base[src + i]);
+    for (int p = tid; p < tt * DB; p += 256) {
+        const int r = p / DB, d = p % DB;
+        v_s[r][d] = static_cast<InT>(v_base[(size_t)(t0 + r) * Hv * Dv + d]);
     }
     for (int p = tid; p < tt; p += 256) {
         g_s[p] = (float)g[((size_t)b * T + t0 + p) * Hv + hv];
@@ -72,18 +68,11 @@ for (int t0 = 0; t0 < T; t0 += TB) {
         }
         float part = p4.x + p4.y + p4.z + p4.w;
         // reduce across the 8 segment-threads of this dv row
-        if constexpr (STAGE == 4) {
-            // The same reduction tree reaches all eight lanes without a broadcast.
-            part += simd_shuffle_xor(part, 4);
-            part += simd_shuffle_xor(part, 2);
-            part += simd_shuffle_xor(part, 1);
-        } else {
-            part += simd_shuffle_down(part, 4);
-            part += simd_shuffle_down(part, 2);
-            part += simd_shuffle_down(part, 1);
-            part = simd_shuffle(part, (tid % 32) / 8 * 8);
-        }
-        const float delta = ((float)v_s[t][dvr] - part) * bt;
+        part += simd_shuffle_down(part, 4);
+        part += simd_shuffle_down(part, 2);
+        part += simd_shuffle_down(part, 1);
+        const float kv_mem = simd_shuffle(part, (tid % 32) / 8 * 8);
+        const float delta = ((float)v_s[t][dvr] - kv_mem) * bt;
 
         float4 o4 = 0.0f;
         for (int i = 0; i < 4; ++i) {

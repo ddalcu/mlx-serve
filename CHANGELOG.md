@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **LAN sharing: a saved peer API key is sent only to a peer that proves it already holds it**; keyed sharing needs both Macs on this version. Network clients of a server with no key can no longer use your saved peer keys.
+- **LAN sharing: image edits and transcriptions sent to `model@peer` work.**
+- **Cluster: another machine on the network can no longer take a worker's place while the group forms**, and a failed join no longer hangs the server on the next load (restart it to join again).
+- **Linux/CUDA: discrete GPUs no longer lose VRAM from the context limit to a host-RAM reserve.**
+- **Model downloads**: `/api/pull` stops when the client disconnects, an interrupted download no longer counts as installed, and a second download of the same model is refused instead of corrupting it.
+
+- **Read-only tasks and the Quick Launcher no longer click or run scripts in the built-in browser without asking**, and the browser refuses `javascript:` links.
+- **The Telegram bot now locks only to the chat that sends the pairing code** shown in Settings → Messaging. Bots that already have an owner are unaffected.
+- **The agent's file tools no longer follow symbolic links out of the working folder.**
+- **Edited replies, chosen reply versions, toolbar toggles and folder picks are saved right away.**
+- **Stop now ends the running shell command**, on the Mac and in the sandbox.
+- **A stuck web page no longer hangs the agent**: browser timeouts and Stop work.
+- **Replies and tool arguments with Unicode line separators are no longer partly lost.**
+- **Cancelling while the server is starting no longer spins the app.**
+
+- **Closing the client now stops more media jobs during decoding** (Stable Audio 3, long Kokoro inputs, TRELLIS.2 and Pixal3D meshes, LTX video), instead of running them to the end.
+
+- **Tool schemas with very small or very large number bounds reach the model intact** on `/v1/responses` and `/v1/messages` (they were turned into 0).
+
+- **Qwen3 on the Neural Engine (`--ane`) answers correctly again**: it produced repeated or blank text at every context size.
+
+- **With the prompt cache off, Neural Engine models no longer compute a reply's first word from the wrong prompt position.**
+
+- **The server now answers this Mac only**: to reach it from another device or a container again, set Settings → Server → Host to `0.0.0.0` (command line: `--host 0.0.0.0`); existing app installs are switched over once, and LAN Sharing keeps working.
+
+- **Muse-Glimmer 30B and its DFlash2 assistant run on the Neural Engine with `--ane`** (text only: no images or grammar there).
+
+- **STQ packs run on Sushi 2.0.0-preview2** (Qwen4 and DeepSeek-V4.1). Hy4-Flash STQ packs no longer load: that build of Sushi's engine leaves Hy4 out.
+
 - **Gemma 4's assistant drafter works again in long conversations** (past about 1,000 tokens it had been switching itself off), and drafting rounds no longer copy the KV cache.
 
 - **A client that stops reading a media result no longer freezes chat and media for everyone else.**
@@ -9,6 +38,29 @@
 - **LTX video refuses a request it cannot fit, by name**, instead of crashing the server (also for H3 sizes past the response cap).
 
 - **A guided LTX video loads its text encoder once instead of twice.**
+- **⌘R, pasting a folder and Return on a failed terminal act on the chat or terminal you are looking at**, not one shown earlier.
+
+- **Requests under a cache group, runtime adapter, `+glp` or ablation variant now reuse their own prefix cache** instead of prefilling every turn from scratch.
+
+- **A second server sharing an SSD prefix-cache directory now runs without the disk tier** instead of overwriting the first one's entries.
+
+- **A video is limited to 768 frames and a request's decoded images and frames to a quarter of the Mac's memory**, and Qwen video decoding uses far less memory.
+
+- **An image more than 200 times longer than it is wide is refused by name** on Qwen-family vision, LFM3 and Ming-Image edits, and very thin images no longer overshoot the LFM2-VL and Nemotron size caps.
+
+- **Reference images and video frames past a media model's limits are no longer decoded before the request is refused.**
+
+- **Audio at unusual sample rates no longer makes the server ask for gigabytes of memory to resample it.**
+
+- **A model served by an engine plugin or Sushi that does not fit in memory now unloads idle models and retries** instead of being left failed.
+
+- **MiniMax-H3 split across Macs no longer hangs on the first video after the model is unloaded and loaded again.**
+
+- **A DeepSeek-V4.1 `--dist tensor` step that fails on the server's Mac no longer hangs the next request**; the group is refused until restarted.
+
+- **A reply that mentions `<tool_call>` is no longer cut off there** when the request declares tools.
+
+- **The next turn of a long chat starts sooner**: only the text behind the last known special token is tokenized again, not the whole chat.
 
 - **Unattended agent runs stay in their folder**: scheduled tasks below YOLO, Quick Launcher and Telegram turns could change directory out of it and read or write anywhere.
 
@@ -54,7 +106,11 @@
 
 - **A long chat keeps its cache when you attach an image or video on Qwen vision and MiniCPM-V models**: the server could re-read almost the whole conversation when an earlier answer was spelled in unusual tokens (#2065).
 
+- **Inkling 2's own drafter and those of outside plugins keep drafting where the server used to fall back to one token a step**: after a refused draft it judged the next one by refusals alone.
+
 - **Edits are written faster when the reply repeats a file with small changes**: a draft copied from the prompt goes on past a single changed token, and later copies carry the new one (Qwen3.6-27B with MTP: 28% more tok/s over five file edits on an M5 Ultra).
+
+- **Nemotron Labs Dory 2.0 4B** runs on Apple Silicon with one to four passes through its recurrent layers. Set `n_recurrent_loops` in Model Settings → Config overrides and reload to change the checkpoint’s default.
 
 - **Control-token spellings in chat content stay text in two more cases**: a sanitize marker (U+F0000/U+F0001) inside a spelling no longer unmarks it, and DeepSeek's fullwidth-bar tags count as control tokens on every model even when not flagged special (DeepSeek-V4.1's task and reminder tokens, the FIM tags of DeepSeek V3/R1).
 

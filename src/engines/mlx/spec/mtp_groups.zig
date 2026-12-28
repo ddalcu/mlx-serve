@@ -310,11 +310,6 @@ var planner_depth_two_reject_logged = false;
 
 const ProbeSource = enum { calibrate, recovery };
 
-// Rebuilding eight stale hidden states is costly on G16S. Keep other groups on the normal probe schedule.
-fn limitReprime(rows: usize) bool {
-    return rows == 8 and @import("../../../mlx/device.zig").device().isG16s();
-}
-
 /// Widths for a calibration or recovery probe round, priced against the plain
 /// tick. False leaves `decision` untouched: no candidate, no price, or over budget.
 fn planProbe(
@@ -326,22 +321,14 @@ fn planProbe(
 ) bool {
     const zero_widths: [Planner.MAX_ROWS]u8 = @splat(0);
     var candidate: [Planner.MAX_ROWS]u8 = @splat(0);
-    var may_defer = source == .recovery and limitReprime(active.len);
     for (active, rows, 0..) |slot, row, i| {
         const gen = &slot.legacy_gen.?;
-        may_defer = may_defer and gen.mtp_hidden_stale and gen.mtp_planner_recovery.mayDefer(gen.completion_tokens);
         candidate[i] = switch (source) {
             .calibrate => Planner.probeWidth(gen.mtp_planner_probes, gen.max_tokens -| gen.completion_tokens, row.cap),
             .recovery => gen.mtp_planner_recovery.width(gen.completion_tokens, gen.max_tokens -| gen.completion_tokens, row.cap, gen.mtp_planner_probes),
         } orelse return false;
     }
     const plain = prices.price(zero_widths[0..active.len]) orelse return false;
-    if (may_defer) {
-        const widths = candidate[0..active.len];
-        if (prices.price(widths)) |probe| {
-            if (!Planner.recoveryCanWin(rows, widths, plain, probe)) return false;
-        }
-    }
     const estimate = prices.probeEstimate(candidate[0..active.len], plain);
     var latency_limit: f32 = std.math.floatMax(f32);
     var available = true;
@@ -500,17 +487,6 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
             probe_rounds = @min(probe_rounds, slot.legacy_gen.?.mtp_planner_probes);
         };
-        if (probe_rounds >= Planner.PROBES_DONE and limitReprime(active.len)) {
-            for (active, decision.widths[0..active.len]) |slot, width| {
-                const gen = &slot.legacy_gen.?;
-                if (width > 0 and gen.mtp_planner_recovery.cooling(gen.completion_tokens, gen.mtp_hidden_stale)) {
-                    decision.widths = @splat(0);
-                    decision.rate = decision.plain_rate;
-                    if (prices.price(decision.widths[0..active.len])) |plain| decision.upper_ms = plain.ms + 2 * @sqrt(plain.variance);
-                    break;
-                }
-            }
-        }
         if (!planner_depth_two_reject_logged and probe_rounds >= 12 and Planner.shouldProbe(decision, probe_rounds)) {
             var depth_two: [Planner.MAX_ROWS]u8 = @splat(0);
             var expected: f32 = 0;
@@ -581,6 +557,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (zn > 0) try runBatchedDecodeTick(sch, plains[0..zn]);
     return true;
 }
+
 
 fn mtpRoundsStaySolo(slot: *const Slot) bool {
     const t = slot.model.transformer orelse return true;
@@ -1693,61 +1670,4 @@ test "runBatchedMtpHeadTick consumes a latched MLX error and spares the next dec
     try testing.expect(!mlx.errorPending());
     // Next unrelated decode checkpoint sees a clean latch and succeeds.
     try mlx.checkErrorDecode();
-}
-
-test "eight-row recovery defers an uncompetitive reprime but preserves exploration" {
-    const device = @import("../../../mlx/device.zig");
-    const saved = device.device_override;
-    defer device.device_override = saved;
-    device.device_override = .{ .gen = 16, .apple_suffix = 's' };
-    try testing.expect(!limitReprime(4));
-    var xfm: Transformer = undefined;
-    xfm.mtp_group_cost = .{};
-    var model: LoadedModel = undefined;
-    model.transformer = &xfm;
-    const storage = try testing.allocator.alloc(Slot, 8);
-    defer testing.allocator.free(storage);
-    var slots: [8]*Slot = undefined;
-    var rows: [8]Planner.Row = undefined;
-    var geometry = group_cost_mod.GroupShape{ .n = 8, .kv_format = 8, .head_format = 8 };
-    for (storage, 0..) |*slot, i| {
-        slot.model = &model;
-        slot.legacy_gen = @as(Generator, undefined);
-        const gen = &slot.legacy_gen.?;
-        gen.completion_tokens = 60;
-        gen.max_tokens = 512;
-        gen.mtp_hidden_stale = true;
-        gen.mtp_planner_recovery = .{};
-        gen.mtp_planner_probes = Planner.PROBES_DONE;
-        gen.mtp_planner_history = .{};
-        for (0..Planner.PRIOR_TRIALS) |_| gen.mtp_planner_history.observe(2, 0);
-        rows[i] = .{ .history = &gen.mtp_planner_history };
-        slots[i] = slot;
-        geometry.rows[i] = group_cost_mod.GroupShape.row(1, 1, 1, 2, 1, 3, 1);
-    }
-    var prices = PlannerPrices{ .slots = &slots, .geometry = geometry };
-    const plain = prices.keyFor(&slots, &@as([8]u8, @splat(0)));
-    const spec = prices.keyFor(&slots, &@as([8]u8, @splat(2)));
-    const gaps: [8]f32 = @splat(55);
-    const tokens: [8]u32 = @splat(1);
-    for (0..Planner.MIN_SAMPLES) |_| _ = xfm.mtp_group_cost.observeShape(plain, 22, &tokens, &gaps, .round);
-    var decision = Planner.choose(&rows, &prices);
-    try testing.expect(planProbe(&prices, &slots, &rows, &decision, .recovery));
-    for (0..Planner.MIN_SAMPLES) |_| _ = xfm.mtp_group_cost.observeShape(spec, 55, &tokens, &gaps, .round);
-    decision = Planner.choose(&rows, &prices);
-    const before = decision;
-    try testing.expect(!planProbe(&prices, &slots, &rows, &decision, .recovery));
-    try testing.expectEqualDeep(before, decision);
-    device.device_override = .{ .gen = 17, .nax = true };
-    try testing.expect(planProbe(&prices, &slots, &rows, &decision, .recovery));
-    device.device_override = .{ .gen = 16, .apple_suffix = 's' };
-    for (slots) |slot| slot.legacy_gen.?.completion_tokens = 384;
-    try testing.expect(planProbe(&prices, &slots, &rows, &decision, .recovery));
-    for (slots) |slot| {
-        const gen = &slot.legacy_gen.?;
-        gen.completion_tokens = 60;
-        gen.mtp_planner_history = .{};
-        for (0..Planner.PRIOR_TRIALS) |_| gen.mtp_planner_history.observe(2, 2);
-    }
-    try testing.expect(planProbe(&prices, &slots, &rows, &decision, .recovery));
 }

@@ -75,6 +75,7 @@ const lanGateApplies = @import("../lan/http.zig").lanGateApplies;
 const isTunneledRequest = @import("../lan/http.zig").isTunneledRequest;
 const lanShareDenial = @import("../lan/http.zig").lanShareDenial;
 const handleLanProxy = @import("../lan/http.zig").handleLanProxy;
+const sendLanProofRefusal = @import("../lan/http.zig").sendLanProofRefusal;
 const handleProviderProxy = @import("../lan/http.zig").handleProviderProxy;
 const handleProvidersReload = @import("../lan/http.zig").handleProvidersReload;
 const queryParamValue = @import("auth.zig").queryParamValue;
@@ -172,6 +173,7 @@ fn keyGateCovers(stream: *const Conn, method: []const u8, path: []const u8) bool
 
 fn sendKeyRefusal(stream: *Conn, method: []const u8, path: []const u8, raw_headers: []const u8, raw_path: []const u8) !void {
     log.debug("{s} {s} -> 401 (missing/invalid API key)\n", .{ method, path });
+    if (try sendLanProofRefusal(stream, raw_headers)) return;
     if (wantsLoginPage(method, path, raw_headers))
         try sendResponse(stream, "401 Unauthorized", "text/html; charset=utf-8", loginPage(raw_headers, raw_path))
     else
@@ -532,7 +534,7 @@ pub fn handleConnection(
         !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
         if (try refuseProxiedAblation(allocator, stream, request_body)) return;
-        try handleLanProxy(allocator, stream, http_server.g_lan.?, method, raw_path, request_body, body_model, requested_model_id);
+        try handleLanProxy(allocator, stream, http_server.g_lan.?, method, raw_path, request[0..header_end_pos], request_body, body_model, requested_model_id);
         return;
     }
     const text_gen = isTextGenRoute(method, path);

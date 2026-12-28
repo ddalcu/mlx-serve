@@ -23,6 +23,8 @@ pub fn prepare(p: *const abi.Parsed, in: *const abi.MediaInput, budget: u64, out
     if (in.kind == .audio or frames == 0 or in.width == 0 or in.height == 0 or
         in.rgb.len != frames * @as(usize, in.width) * in.height * C)
         return Verdict.refuse(.failed, "lfm3: images and clips of RGB frames only");
+    if (in.kind == .image and qwen_vision.tooThin(in.height, in.width))
+        return Verdict.refuse(.unsupported, "lfm3: an image more than 200 times longer than it is wide is refused");
     const cap: u32 = @intCast(@min(budget, std.math.maxInt(u32)));
     const size = if (in.kind == .image)
         qwen_vision.smartResizeImage(in.height, in.width, v.patch * v.merge, v.image_min_pixels, @min(v.image_max_pixels, cap))
@@ -200,4 +202,18 @@ test "lfm3 media: a clip's groups are stamped at their frames' mean, the padded 
     try testing.expectEqual(@as(f64, 0.25), groupSeconds(0, 2, 5, 2.0));
     try testing.expectEqual(@as(f64, 1.25), groupSeconds(1, 2, 5, 2.0));
     try testing.expectEqual(@as(f64, 2.0), groupSeconds(2, 2, 5, 2.0));
+}
+
+test "lfm3 media: a picture past 200 to 1 is refused" {
+    var c: config.Config = undefined;
+    c.vision = .{ .hidden = 0, .intermediate = 0, .layers = 0, .heads = 0, .kv_heads = 0 };
+    const p: abi.Parsed = .{ .private = &c };
+    const rgb: [603]u8 = @splat(0);
+    const in: abi.MediaInput = .{ .kind = .image, .width = 201, .height = 1, .rgb = .of(&rgb) };
+    var out: abi.MediaItem = .{};
+    const v = prepare(&p, &in, 1 << 20, &out);
+    defer if (v.isOk()) {
+        _ = mlx.mlx_array_free(.{ .ctx = out.pixels.ctx });
+    };
+    try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
 }

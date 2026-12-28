@@ -159,7 +159,7 @@ final class TerminalSessionStore: ObservableObject {
             sandboxEnabled: sandbox.isEnabled,
             networkOn: opts.sandbox.network,
             serverRunning: needsServer ? server.status == .running : true,
-            serverHost: needsServer ? opts.host : "0.0.0.0")
+            serverHost: needsServer ? opts.bindHost : "0.0.0.0")
         if issues.isEmpty {
             launch(into: id, agent: agent, workspace: s.workspace, resume: s.resumes)
         } else {

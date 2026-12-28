@@ -2977,6 +2977,9 @@ struct ChatDetailView: View {
                 .disabled(!canRegenerate)
                 .frame(width: 0, height: 0)
                 .opacity(0)
+                // A shortcut keeps the action it was last enabled with, and
+                // this view is reused across chats.
+                .id(sessionId)
         )
         .onDrop(of: [.image, .pdf, .audio, .movie, .fileURL], isTargeted: nil) { providers in
             for provider in providers {
@@ -3103,16 +3106,7 @@ struct ChatDetailView: View {
             restoreAttachedFolderIfNeeded()
             recoverSteeringNoteIfIdle()
             applyScroll(.transcriptShown)
-            // Cmd+V into the focused chat input: if the clipboard holds an image,
-            // PDF, or folder, attach it (same as the attach button / drag-drop)
-            // and swallow the paste; plain text still pastes into the field.
-            pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                guard inputFocused,
-                      event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                      event.charactersIgnoringModifiers == "v"
-                else { return event }
-                return pasteAttachmentsFromClipboard() ? nil : event
-            }
+            watchPaste()
         }
         .onDisappear {
             // Generation lives on the app-level engine now — closing the chat
@@ -3219,6 +3213,7 @@ struct ChatDetailView: View {
             syncTogglesFromSession()
             restoreAttachedFolderIfNeeded()
             recoverSteeringNoteIfIdle()
+            watchPaste()
             // Scroll state is per-view, and the view is reused across tabs — so
             // without this, leaving one chat scrolled up opened the next one
             // unpinned at whatever offset the previous conversation's content
@@ -3452,6 +3447,20 @@ struct ChatDetailView: View {
     }
 
     // MARK: - Paste-to-attach
+
+    /// Cmd+V into the focused chat input: if the clipboard holds an image, PDF,
+    /// or folder, attach it and swallow the paste; plain text still pastes. The
+    /// monitor keeps the chat it was registered for, so a switch registers anew.
+    private func watchPaste() {
+        if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard inputFocused,
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  event.charactersIgnoringModifiers == "v"
+            else { return event }
+            return pasteAttachmentsFromClipboard() ? nil : event
+        }
+    }
 
     /// Route the current clipboard to the same pending-attachment lists as the
     /// attach button (image / PDF / audio) and the folder picker (mini-RAG).

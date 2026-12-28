@@ -32,6 +32,39 @@ final class ChatHistorySaveTests: XCTestCase {
         XCTAssertEqual(app.savedMessages(id)?.last?.isStreaming, false)
     }
 
+    /// A crash must not bring the old reply or the old switches back: changes made
+    /// without an explicit save (edits, revision picks, toolbar toggles) reach disk too.
+    func testAChangeNobodySavedReachesDiskOnItsOwn() async throws {
+        _ = NSApplication.shared
+        let app = RecordingAppState(startServerAtLaunch: false)
+        var reply = ChatMessage(role: .assistant, content: "old")
+        reply.revisions = [MessageRevision(content: "first"), MessageRevision(content: "old")]
+        reply.activeRevision = 1
+        var session = ChatSession(title: "edit")
+        session.messages = [reply]
+        app.chatSessions.append(session)
+        func saved() -> ChatSession? { app.saved.last?.first { $0.id == session.id } }
+        func settle(_ done: () -> Bool) async throws {
+            for _ in 0..<50 where !done() { try await Task.sleep(nanoseconds: 100_000_000) }
+        }
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        app.saved = []
+
+        app.selectRevision(in: session.id, messageId: reply.id, index: 0)
+        try await settle { saved()?.messages.last?.content == "first" }
+        XCTAssertEqual(saved()?.messages.last?.content, "first")
+
+        app.editAssistantMessage(in: session.id, messageId: reply.id, newText: "new")
+        try await settle { saved()?.messages.last?.content == "new" }
+        XCTAssertEqual(saved()?.messages.last?.content, "new")
+
+        // A view writes the session in place (the Think toggle).
+        let index = try XCTUnwrap(app.chatSessions.firstIndex { $0.id == session.id })
+        app.chatSessions[index].enableThinking = true
+        try await settle { saved()?.enableThinking == true }
+        XCTAssertEqual(saved()?.enableThinking, true)
+    }
+
     private func startTurn(tools: Bool) -> (RecordingAppState, UUID) {
         _ = NSApplication.shared
         let app = RecordingAppState(startServerAtLaunch: false)

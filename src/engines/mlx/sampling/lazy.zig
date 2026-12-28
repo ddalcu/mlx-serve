@@ -380,11 +380,9 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
         _ = mlx.mlx_array_free(current);
         current = next;
     }
-    var columns = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(columns);
     if (p0.top_k > 0 or p0.top_p < 1.0) {
         var next = mlx.mlx_array_new();
-        @import("filters.zig").filterDrawRows(&next, &columns, current, p0.top_p, p0.top_k, s) catch {
+        filterTopKTopP(&next, current, p0.top_p, p0.top_k, s) catch {
             _ = mlx.mlx_array_free(next);
             next = current;
             current = mlx.mlx_array_new();
@@ -405,13 +403,6 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
     try mlx.check(mlx.mlx_random_categorical(&sampled, current, -1, key, s));
-    // Seeded rows take the per-row arm above and retain the full-vocabulary noise layout.
-    if (columns.ctx != null) {
-        var g = @import("../../../mlx/ops.zig").Graph.init(std.heap.page_allocator, s);
-        defer g.deinit();
-        const selected = try g.takeAlong(columns, try g.expandDims(sampled, -1), -1);
-        try mlx.check(mlx.mlx_array_set(&sampled, try g.astype(try g.reshape(selected, &.{n}), .uint32)));
-    }
     _ = mlx.mlx_array_free(current);
     owned = false;
     return sampled;
@@ -562,34 +553,6 @@ test "batched stacked seedless rows honour a suppress mask" {
     try testing.expectEqual(@as(i32, @intCast(solo1)), ids[1]);
     try testing.expect(ids[0] != 1);
     try testing.expect(ids[1] != 1);
-}
-
-test "batched stacked draws map each filtered rank back to its own vocabulary" {
-    const s = mlx.gpuStream();
-    const mask = try buildSuppressMask(&.{511}, 0, 512, s);
-    defer _ = mlx.mlx_array_free(mask);
-    var rows: [8]mlx.mlx_array = undefined;
-    var expected: [8]i32 = undefined;
-    for (&rows, &expected, 0..) |*row, *id, i| {
-        var logits: [512]f32 = @splat(0);
-        const best = 510 - 53 * i;
-        logits[best] = 1;
-        logits[511] = 2;
-        id.* = @intCast(best);
-        row.* = mlx.mlx_array_new_data(&logits, &.{ 1, 1, 512 }, 3, .float32);
-    }
-    defer for (rows) |row| {
-        _ = mlx.mlx_array_free(row);
-    };
-    for ([_]f32{ 0.95, 1 }) |p| {
-        var params: [8]SamplingParams = @splat(.{ .temperature = 0.7, .top_k = 20, .top_p = p, .min_p = 0.8, .suppress_mask = mask });
-        var ids: [8]i32 = undefined;
-        sample_rows_evals = 0;
-        try sampleRows(&ids, &rows, &params, s);
-        try testing.expectEqualSlices(i32, &expected, &ids);
-        try testing.expectEqual(1, sample_rows_evals);
-        for (params) |row| try testing.expectEqual(1, row.draw);
-    }
 }
 
 test "batched seeded draws keep per-row keys" {

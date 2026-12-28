@@ -22,6 +22,7 @@ const FLOOR: f64 = 0x1p-133;
 
 const gateup_in = [_][*:0]const u8{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "sigtab", "sg_q", "sg_scales", "sg_biases", "su_q", "su_scales", "su_biases" };
 const downred_in = [_][*:0]const u8{ "act", "wd_q", "d_scales", "d_biases", "inds", "scores", "sdown", "glog", "sd_q", "sd_scales", "sd_biases" };
+const paired_gateup = metal.Launch{ .name = "mlxserve_moe_a4_paired_gateup", .inputs = gateup_in[0..9], .outputs = &.{"y"}, .source = moe_affine4.PAIRED_GATEUP, .header = moe_affine4.PAIRED_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 16 };
 const launches = [2]metal.Launch{
     .{ .name = "mlxserve_moe_a4_gateup", .inputs = &gateup_in, .outputs = &.{"y"}, .source = moe_affine4.GATEUP_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "mlxserve_moe_a4_downred", .inputs = &downred_in, .outputs = &.{"y"}, .source = moe_affine4.DOWNRED_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 },
@@ -60,7 +61,6 @@ pub const Affine4 = struct {
     sbits: u32 = 4,
     sgs: usize = GS,
     tokens: usize = 1,
-    paired: bool = false,
     row_tile: usize = 1,
     /// Fill both dispatches' inputs (the drift guard chains them).
     both: bool = false,
@@ -124,6 +124,7 @@ pub const Affine4 = struct {
 
     /// The wrapper's dispatch: a simdgroup a row (or row_tile rows), two a group; gate+up's z the token*slot combos, down's one.
     fn geometryOf(self: *const Affine4, part: Part, shape: Shape) ?metal.Geometry {
+        if (self.launch == &paired_gateup and (shape.rows != 8 or shape.n != 512 or shape.k != 2048)) return null;
         const h = hiddenOf(part, shape);
         const i = interOf(part, shape);
         const rt = if (part == .gateup) self.row_tile else 1;
@@ -149,12 +150,12 @@ pub const Affine4 = struct {
         }
         g.dtype("T", DT);
         g.int("ROWS", crt);
+        if (self.launch == &paired_gateup) return g;
         if (part == .gateup) {
             g.int("K", ch);
             g.int("N", ci);
             g.int("GS", GS);
             g.int("TOPK", topk);
-            g.int("PAIR", @intFromBool(self.paired and toks == 8 and topk == 8 and s == 0));
             g.int("SE", s);
             g.int("BITS", self.bits);
             // The shared arm's own quant constants — a fold's banks may sit at another width than the routed ones.
@@ -186,7 +187,10 @@ pub const Affine4 = struct {
         return self.tokens * self.slotsPerToken();
     }
 
-    pub fn prepare(self: *Affine4, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+    pub fn prepare(self: *Affine4, requested: Shape, fill: spec.Fill, seed: u64) !bool {
+        // Gate 4 caps rows at four. The paired kernel always reads all 64 routes.
+        var shape = requested;
+        if (self.launch == &paired_gateup and fill == .stress) shape.rows = 8;
         if (self.geometry(shape) == null) return false;
         const a = self.rig.a;
         self.shape = shape;
@@ -307,7 +311,7 @@ pub const Affine4 = struct {
 
     pub fn run(self: *Affine4) !void {
         const g = self.geometry(self.shape).?;
-        if (self.part == .gateup) try self.rig.launch(self.launch, g, &self.gu) else try self.rig.launch(self.launch, g, &self.dn);
+        if (self.part == .gateup) try self.rig.launch(self.launch, g, self.gu[0..self.launch.inputs.len]) else try self.rig.launch(self.launch, g, &self.dn);
     }
 
     pub fn count(self: *const Affine4) usize {
@@ -570,9 +574,10 @@ fn addFold(set: *kc.Set, comptime name: []const u8, part: Part, bits: u32, sbits
 fn addRows(set: *kc.Set, comptime name: []const u8, bits: u32, tokens: usize, row_tile: usize, served: []const Shape, bad_control: bool) !void {
     var k = Affine4.init(set.a, .gateup, .none, bits);
     k.tokens = tokens;
-    k.paired = tokens == 8;
+    if (tokens == 8) k.launch = &paired_gateup;
     k.row_tile = row_tile;
     k.sp = specOf(name, served);
+    k.sp.g16s = k.launch == &paired_gateup;
     if (bad_control) {
         k.launch = &bad_tok_launch;
         try set.add(Affine4, k, k.sp, .shapes);
@@ -622,7 +627,9 @@ test "kernel contract qwen4_exp: multi-row gateup passes gates 1-4 and catches t
     try addRows(&set, "moe_affine4 gate+up bf16 multi-row control (tok=0)", 4, 2, 1, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, true);
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
-    try std.testing.expectEqual(@as(usize, 3), t.passed);
+    const paired = @import("../../mlx/device.zig").device().isG16s();
+    try std.testing.expectEqual(@as(usize, if (paired) 3 else 2), t.passed);
+    try std.testing.expectEqual(@as(usize, @intFromBool(!paired)), t.skipped);
     try std.testing.expectEqual(@as(usize, 1), t.caught);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 }
@@ -646,18 +653,45 @@ test "kernel contract qwen4_exp: gateupRows matches the multi-row launch bytes" 
         try k.run();
         const ours = try a.dupe(u8, k.rig.outputBytes());
         defer a.free(ours);
-        if (k.tokens == 8) {
-            k.paired = true;
+        if (k.tokens == 8 and @import("../../mlx/device.zig").device().isG16s()) {
+            k.launch = &paired_gateup;
             try k.run();
             try std.testing.expectEqualSlices(u8, ours, k.rig.outputBytes());
         }
-        const gu = k.gu;
+        var graph = @import("../../mlx/ops.zig").Graph.init(a, k.rig.stream());
+        defer graph.deinit();
+        var gu = k.gu;
+        if (k.tokens == 8) {
+            // Only nine experts have fan-out. Keep the production bank shape without a large host fixture.
+            for (gu[1..7]) |*bank| {
+                const pad = try graph.repeat(try graph.sliceAxis(bank.*, 0, 0, 1), 247, 0);
+                bank.* = try graph.concat(&.{ pad, bank.* }, 0);
+            }
+            gu[7] = try graph.add(gu[7], try graph.scalar(247, .uint32));
+        }
         const gate = B{ .w = gu[1], .s = gu[2], .b = gu[3] };
         const up = B{ .w = gu[4], .s = gu[5], .b = gu[6] };
         const y = (try moe_affine4.gateupRows(k.rig.stream(), gu[0], gate, up, null, gu[7], gu[8], GS)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         const got = try k.rig.bytesOf(&.{y});
         try std.testing.expectEqualSlices(u8, got, ours);
+        if (k.tokens == 8) {
+            const result = try moe_affine4.pairedGateUp(k.rig.stream(), gu[0], gate, up, null, gu[7], gu[8]);
+            if (@import("../../mlx/device.zig").device().isG16s()) {
+                const paired = result orelse return error.Declined;
+                defer _ = mlx.mlx_array_free(paired);
+                try std.testing.expectEqualSlices(u8, ours, try k.rig.bytesOf(&.{paired}));
+                var owned: std.ArrayList(mlx.mlx_array) = .empty;
+                defer {
+                    for (owned.items) |v| _ = mlx.mlx_array_free(v);
+                    owned.deinit(a);
+                }
+                const views = (try moe_affine4.bindViews(gate, up, gate, &owned, a, k.rig.stream())) orelse return error.NoViews;
+                const via_view = (try moe_affine4.pairedGateUp(k.rig.stream(), gu[0], gate, up, views, gu[7], gu[8])) orelse return error.Declined;
+                defer _ = mlx.mlx_array_free(via_view);
+                try std.testing.expectEqualSlices(u8, ours, try k.rig.bytesOf(&.{via_view}));
+            } else try std.testing.expect(result == null);
+        }
         if (cfg[2] == 8) {
             const solo = (try moe_affine4.gateupRowsForDecode(k.rig.stream(), gu[0], gate, up, null, gu[7], gu[8], GS, true)) orelse return error.Declined;
             defer _ = mlx.mlx_array_free(solo);
@@ -687,4 +721,23 @@ test "kernel contract qwen4_exp: the affine-4 launches, chained, are moe_affine4
         defer a.free(got[0]);
         try std.testing.expectEqualSlices(u8, got[1], got[0]);
     };
+}
+
+test "kernel contract qwen4_exp: a G16S-only group on M5 keeps the ordinary multi-row gate" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const device = @import("../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .gen = 17, .nax = true };
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    const shape = &[_]Shape{.{ .rows = 8, .n = 512, .k = 2048 }};
+    try addRows(&set, "ordinary", 4, 5, 2, shape, false);
+    try addRows(&set, "paired", 4, 8, 2, shape, false);
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    try std.testing.expectEqual(1, t.skipped);
+    try std.testing.expectEqual(1, t.passed);
+    try std.testing.expectEqual(0, t.problems());
 }

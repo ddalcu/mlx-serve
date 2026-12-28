@@ -11,6 +11,7 @@ const testing = std.testing;
 const reviseHotCacheBudgets = @import("../scheduler.zig").reviseHotCacheBudgets;
 const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
 const settleSlotCache = @import("../commit.zig").settleSlotCache;
+const releasePromise = @import("../admission/pending.zig").releasePromise;
 const finish_mod = @import("../finish.zig");
 const recordSlotCleanup = finish_mod.recordSlotCleanup;
 const releasePluginSlot = finish_mod.releasePluginSlot;
@@ -184,6 +185,8 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     var cleanup_xfms: [MAX_BATCH_GROUP]?*const Transformer = undefined;
     for (cleanup_batch[0..cleanup_n], 0..) |s, i| {
         cleanup_xfms[i] = s.model.transformer;
+        // `complete()` can take a slot off `decoding` before the cull that gives its promise back.
+        releasePromise(sch, s);
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
         // and its committed KV (prompt + every emitted token) would die
@@ -231,3 +234,76 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
 }
 
 // ── tests ──
+
+test "a request that is over gives back its own memory promise and no other" {
+    const TwoModels = @import("../cache/budget.zig").TwoModels;
+    const scheduler_mod = @import("../scheduler.zig");
+    const slotHoldsForMemory = @import("../admission/pending.zig").slotHoldsForMemory;
+    const GB: u64 = 1 << 30;
+    const Bill = struct {
+        // Two fit side by side with the margin, a third does not.
+        fn numbers(_: *const @import("../../../sdk/config/model.zig").ModelConfig, _: usize, _: u32, _: @import("../transformer.zig").KVQuantConfig, _: bool) [2]u64 {
+            return .{ 10 * GB, 25 * GB };
+        }
+    };
+    const numbers_before = scheduler_mod.prefill_admission_numbers;
+    defer scheduler_mod.prefill_admission_numbers = numbers_before;
+    scheduler_mod.prefill_admission_numbers = &Bill.numbers;
+    const How = enum { ended, client_left, cleaned_late };
+    for ([_]How{ .ended, .client_left, .cleaned_late }) |how| {
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        var xfm = try @import("../modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], @import("../../../mlx/ffi.zig").mlx_default_cpu_stream_new());
+        defer xfm.deinit();
+        t.model[0].transformer = &xfm;
+        defer t.model[0].transformer = null;
+        const sch = &t.sch;
+        sch.allocator = testing.allocator;
+        sch.queue_cond = .init;
+        sch.submit_cond = .init;
+        sch.in_flight = 3;
+        sch.gen_reserve_bytes = 0;
+        sch.promise_ledger = .{};
+        if (how != .cleaned_late) {
+            const long = try t.request(0, &.{1}); // `deinit` frees what is still in a list
+            try testing.expect(!slotHoldsForMemory(sch, long));
+            try sch.decoding.append(testing.allocator, long);
+        }
+        const short = try t.request(0, &.{2});
+        try testing.expect(!slotHoldsForMemory(sch, short));
+        if (how == .cleaned_late) {
+            // `complete()` unlists it and waits for the pass that has it: the next request finds nobody live.
+            const alone = try t.request(0, &.{4});
+            short.in_pass = .init(1);
+            try sch.decoding.append(testing.allocator, short);
+            const reader = try std.Thread.spawn(.{}, scheduler_mod.complete, .{ sch, short });
+            var listed: usize = 1;
+            while (listed > 0) {
+                std.Thread.yield() catch {};
+                sch.queue_mu.lockUncancelable(sch.io);
+                defer sch.queue_mu.unlock(sch.io);
+                listed = sch.decoding.items.len;
+            }
+            const early = drainSideQueues(sch);
+            const held = slotHoldsForMemory(sch, alone);
+            sch.decoding.appendAssumeCapacity(alone);
+            _ = short.in_pass.fetchSub(1, .acq_rel);
+            reader.join();
+            try testing.expect(!early and !held);
+            try testing.expect(drainSideQueues(sch));
+            try testing.expectEqual(alone.memory_promised, sch.promise_ledger.promised);
+            continue;
+        }
+        try sch.decoding.append(testing.allocator, short);
+        const next = try t.request(0, &.{3});
+        try sch.pending.append(testing.allocator, next);
+        try testing.expect(slotHoldsForMemory(sch, next));
+        // Its connection thread is faster than the pass that would have culled it.
+        short.finished = how == .ended;
+        scheduler_mod.complete(sch, short);
+        try testing.expect(drainSideQueues(sch));
+        try testing.expect(!slotHoldsForMemory(sch, next));
+        try testing.expectEqual(20 * GB, sch.promise_ledger.promised);
+    }
+}

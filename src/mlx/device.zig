@@ -198,7 +198,7 @@ pub const Device = struct {
     gen: u32 = 0, // Apple GPU generation (17 = M5); 0 off Apple or unknown
     phone: bool = false,
     dies: u8 = 1, // 2 on a dual-die GPU (the Ultra: the arch ends in `d`)
-    apple_suffix: u8 = 0, // MLX chooses SDPA reduction widths by the architecture suffix.
+    apple_suffix: u8 = 0,
     nax: bool = false, // `naxAvailable()`
     os: [2]u16 = .{ 0, 0 }, // Darwin product version, major.minor (iOS's on a phone); 0.0 off Darwin
     ram_bytes: u64 = 0, // 0 = unknown, never "tiny"
@@ -361,8 +361,10 @@ test "deviceFrom: generation, dies, phone and the OS version from the probes" {
 
     try testing.expectEqual(@as(u8, 2), deviceFrom(.{ .arch = "APPLEGPU_G17D", .os_ver = "" }).dies);
     try testing.expectEqual(@as(u8, 1), deviceFrom(.{ .arch = "applegpu_g17s", .os_ver = "" }).dies);
-    try testing.expectEqual(@as(u8, 's'), deviceFrom(.{ .arch = "AppleGPU_G16S", .os_ver = "" }).apple_suffix);
-    try testing.expectEqual(@as(u8, 0), deviceFrom(.{ .arch = "applegpu_g16", .os_ver = "" }).apple_suffix);
+    try testing.expect(deviceFrom(.{ .arch = "AppleGPU_G16S", .os_ver = "" }).isG16s());
+    for ([_][]const u8{ "g16", "g16g", "g16p", "g16c", "g17s", "g15s", "air64_v27" }) |arch|
+        try testing.expect(!deviceFrom(.{ .arch = arch, .os_ver = "" }).isG16s());
+    try testing.expect(!deviceFrom(.{ .arch = "g16s", .os_ver = "", .nax = true }).isG16s());
     try testing.expectEqual(@as(u8, 1), deviceFrom(.{ .arch = "metal_d", .os_ver = "" }).dies); // no GPU generation, no Ultra
     try testing.expect(deviceFrom(.{ .arch = "applegpu_g18p", .os_ver = "" }).phone);
     const vm = deviceFrom(.{ .arch = "air64_v27", .os_ver = "26.2" });

@@ -16,6 +16,7 @@ const part: metal.Launch = .{
     .source = slots.part_source,
     .contiguous = false,
     .tg_bytes = 0,
+    .offline = false,
     .min_gen = 16,
 };
 
@@ -26,6 +27,7 @@ const merge: metal.Launch = .{
     .source = slots.merge_source,
     .contiguous = false,
     .tg_bytes = 0,
+    .offline = false,
     .min_gen = 16,
 };
 
@@ -65,7 +67,7 @@ const Fixture = struct {
     }
 
     pub fn geometry(self: *const Fixture, sh: Shape) ?metal.Geometry {
-        if (sh.rows < 1 or sh.rows > 8 or sh.n != 256 or sh.k < 512 or sh.k > 2048) return null;
+        if (sh.rows != 8 or sh.n != 256 or sh.k < 512 or sh.k > 2048) return null;
         const b: c_int = @intCast(sh.rows);
         const ns: c_int = @intCast(splits(sh));
         if (self.launch == &part) {
@@ -213,6 +215,7 @@ pub fn register(set: *kc.Set) !void {
         const shapes: []const Shape = if (wide) &.{.{ .rows = 8, .n = 256, .k = 513 }} else &.{ .{ .rows = 8, .n = 256, .k = 1024 }, .{ .rows = 8, .n = 256, .k = 1025 } };
         try set.add(Fixture, .init(set.a, &part), .{
             .name = "qwen4 dense slots partials " ++ suffix,
+            .g16s = true,
             .accum = .f32,
             .depth = host.depthOne,
             .out = .f32,
@@ -221,6 +224,7 @@ pub fn register(set: *kc.Set) !void {
         }, null);
         try set.add(Fixture, .init(set.a, &merge), .{
             .name = "qwen4 dense slots merge " ++ suffix,
+            .g16s = true,
             .accum = .f32,
             .depth = host.depthOne,
             .out = .bf16,
@@ -237,6 +241,9 @@ pub fn verify() !void {
     defer p.deinit();
     var m = Fixture.init(a, &merge);
     defer m.deinit();
+    for ([_]*Fixture{ &p, &m }) |fixture| {
+        try std.testing.expect(fixture.geometry(.{ .rows = 4, .n = 256, .k = 512 }) == null);
+    }
     for ([_]usize{ 513, 1024, 1025 }) |n| {
         const sh = Shape{ .rows = 8, .n = 256, .k = n };
         try std.testing.expect(try p.prepare(sh, .random, 1512));

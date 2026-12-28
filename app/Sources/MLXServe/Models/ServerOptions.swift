@@ -43,7 +43,7 @@ struct CustomVoice: Codable, Equatable, Hashable, Sendable {
 
 struct ServerOptions: Codable, Equatable {
     // MARK: Server-launch flags (require restart)
-    var host: String = "0.0.0.0"
+    var host: String = "127.0.0.1"
     var port: UInt16 = 11234
     var ctxSize: Int = 0                // 0 = Auto (memory-bounded safe ceiling, capped at model max)
     var noVision: Bool = false
@@ -528,8 +528,8 @@ struct ServerOptions: Codable, Equatable {
         /// The agent (persona) the bot answers as; nil = none, i.e. the app's own
         /// settings and the three flags above verbatim.
         var agentId: UUID?
-        /// Telegram chat IDs allowed to use the bot. Empty = adopt the first
-        /// chat that messages (TOFU); the bridge appends the adopted id here.
+        /// Telegram chat IDs allowed to use the bot. Empty = adopt the chat that
+        /// sends the app's pairing code; the bridge appends its id here.
         var allowedChatIds: [Int64] = []
 
         /// True when the config is actually runnable (enabled + a non-blank token).
@@ -545,10 +545,10 @@ struct ServerOptions: Codable, Equatable {
 
         /// Access decision for an incoming chat id. Pure — drives the bridge's
         /// gate and is unit-tested without any network.
-        func access(forChatId chatId: Int64) -> TelegramAccess {
+        func access(forChatId chatId: Int64, text: String, pairingCode: String) -> TelegramAccess {
             if allowedChatIds.contains(chatId) { return .allowed }
-            if allowedChatIds.isEmpty { return .adopt }
-            return .rejected
+            guard allowedChatIds.isEmpty else { return .rejected }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines) == pairingCode ? .adopt : .unpaired
         }
     }
 
@@ -556,8 +556,10 @@ struct ServerOptions: Codable, Equatable {
     enum TelegramAccess: Equatable {
         /// Chat is on the allow-list — answer it.
         case allowed
-        /// No allow-list yet — adopt this chat (add to `allowedChatIds`) then answer.
+        /// No allow-list yet and the chat sent the pairing code — add it to `allowedChatIds`.
         case adopt
+        /// No allow-list yet and no code — anyone can find a bot, so ask for it.
+        case unpaired
         /// An allow-list exists and this chat isn't on it — refuse.
         case rejected
     }
@@ -750,13 +752,10 @@ struct ServerOptions: Codable, Equatable {
     /// the FIRST folder's copy of a repeated model id.
     func toCLIArgs(modelDirs: [String],
                    physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> [String] {
-        // The host field is free text in Settings — a cleared field must not
-        // launch `--host ""` (the server would fail to bind).
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         var args: [String] = [
             "--serve",
             "--port", "\(port)",
-            "--host", trimmedHost.isEmpty ? "0.0.0.0" : trimmedHost,
+            "--host", bindHost,
             "--log-level", logLevel.rawValue,
         ]
         // File logging is ON by default server-side — emit only the opt-out.
@@ -937,6 +936,30 @@ struct ServerOptions: Codable, Equatable {
             args += ["--mlx-gguf"]
         }
         return args
+    }
+
+    /// Whether `host` (trimmed; empty is the default) listens on this Mac only.
+    static func isThisMacOnly(_ host: String) -> Bool {
+        host.isEmpty || host == "localhost" || host.hasPrefix("127.")
+    }
+
+    /// The address the server binds. A this-Mac Host widens to every interface while models are shared.
+    var bindHost: String {
+        // Free text in Settings: a cleared field must not launch `--host ""`.
+        let typed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isThisMacOnly(typed) else { return typed }
+        if lanShareEnabled && (lanShareAll || lanSharedModels.contains { !$0.isEmpty }) { return "0.0.0.0" }
+        return typed.isEmpty ? "127.0.0.1" : typed
+    }
+
+    private static let hostMigratedKey = "hostThisMacDefaultMigrated"
+
+    /// Every launch saved the old default "0.0.0.0" as if chosen, so it moves to this Mac once.
+    /// A "0.0.0.0" set after that is the user's.
+    mutating func migrateLegacyHostDefault(_ defaults: UserDefaults = .standard) {
+        guard !defaults.bool(forKey: Self.hostMigratedKey) else { return }
+        defaults.set(true, forKey: Self.hostMigratedKey)
+        if host.trimmingCharacters(in: .whitespacesAndNewlines) == "0.0.0.0" { host = "127.0.0.1" }
     }
 
     private static let prefixCacheMemMigratedKey = "prefixCacheMemAutoMigrated"

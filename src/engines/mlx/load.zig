@@ -1145,15 +1145,18 @@ fn settleServedContext(params: anytype, prior: served_context.ServedContext, mod
 
 /// A module tier borrows its loaded transformer and keeps its compatibility identity in its own root.
 pub fn initPrefixDisk(a: std.mem.Allocator, io: std.Io, base: []const u8, fingerprint: []const u8, cap: u64, chunk: u32, binding: ?prefix_cache_mod.ModuleBinding, path: []const u8) !kv_disk_cache.DiskTier {
-    const b = binding orelse return kv_disk_cache.DiskTier.init(a, io, base, fingerprint, cap, chunk);
-    const identity = try modulePackFingerprint(a, io, path, fingerprint);
-    defer a.free(identity);
-    var tier = try kv_disk_cache.DiskTier.initWithModule(a, io, base, identity, cap, chunk, .{
-        .identity = identity,
+    const identity = if (binding != null) try modulePackFingerprint(a, io, path, fingerprint) else null;
+    defer if (identity) |i| a.free(i);
+    const key = identity orelse fingerprint;
+    const lock = try kv_disk_cache.DiskTier.lockRoot(a, io, base, key);
+    errdefer lock.close(io);
+    var tier = try kv_disk_cache.DiskTier.initWithModule(a, io, base, key, cap, chunk, if (binding) |b| .{
+        .identity = key,
         .user = @constCast(b.xfm),
         .validate = &validateModuleHeader,
-    });
-    tier.module_context.?.identity = std.fs.path.basename(tier.root);
+    } else null);
+    if (tier.module_context) |*m| m.identity = std.fs.path.basename(tier.root);
+    tier.root_lock = lock;
     return tier;
 }
 
@@ -1602,4 +1605,52 @@ test "load: checkWarmupLatch clears swallowed MLX latches and aborts on GPU memo
     try testing.expectError(error.GpuContextLost, checkWarmupLatch(false));
     try testing.expect(!mlx.errorPending());
     try testing.expectError(error.GpuContextLost, checkWarmupLatch(true));
+}
+
+// Two servers on one cache dir never write each other's entries: the second runs without the tier.
+test "initPrefixDisk: a second tier on a held root is refused, so the holder restores its own rows" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path: [512]u8 = undefined;
+    const base = path[0..try tmp.dir.realPath(io, &path)];
+
+    var first = try initPrefixDisk(a, io, base, "fp", 0, 128, null, "");
+    defer first.deinit();
+    var second: ?kv_disk_cache.DiskTier = initPrefixDisk(a, io, base, "fp", 0, 128, null, "") catch |err| blk: {
+        try testing.expectEqual(error.DiskCacheInUse, err);
+        break :blk null;
+    };
+    defer if (second) |*d| d.deinit();
+
+    // Each takes its entry ids from its own scan, then persists rows filled with its own number.
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+    var other = tokens;
+    other[0] = 1;
+    for ([_]?*kv_disk_cache.DiskTier{ &first, if (second) |*d| d else null }, [_]f32{ 1, 2 }, [_]*const [600]u32{ &tokens, &other }) |tier, value, ids| {
+        const d = tier orelse continue;
+        const scalar = mlx.mlx_array_new_float(value);
+        defer _ = mlx.mlx_array_free(scalar);
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        try mlx.check(mlx.mlx_full(&k, &[_]c_int{ 1, 1, 600, 8 }, 4, scalar, .float32, s));
+        var cache = try transformer_mod.KVCache.init(a, 1);
+        defer cache.deinit();
+        var view = try cache.update(0, k, k, s, 0);
+        view.deinit();
+        _ = try d.appendCommit(cache.entries, cache.step, cache.config, ids, false, null, s);
+    }
+
+    var back = try transformer_mod.KVCache.init(a, 1);
+    defer back.deinit();
+    _ = try first.restoreInto(&back, first.bestMatch(&tokens, false, back.config, &.{}).?.idx, s);
+    var f32s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f32s);
+    try mlx.check(mlx.mlx_astype(&f32s, back.entries[0].keys, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f32s));
+    try testing.expectEqual(@as(f32, 1), mlx.mlx_array_data_float32(f32s).?[0]);
+    try testing.expect(second == null);
 }

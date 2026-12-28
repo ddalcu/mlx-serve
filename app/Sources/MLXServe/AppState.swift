@@ -681,6 +681,7 @@ class AppState: ObservableObject {
             opts.save()
         }
         opts.migrateLegacyPrefixCacheMem()
+        opts.migrateLegacyHostDefault()
         opts.save()
         self.serverOptions = opts
         self.mcpMode = UserDefaults.standard.bool(forKey: "mcpMode")
@@ -724,6 +725,12 @@ class AppState: ObservableObject {
             }
         }
         loadChatHistory()
+        // Edits, revision picks, toggles and folder picks write `chatSessions` without saving:
+        // save once any change settles (the store writes only what differs), so a crash keeps it.
+        $chatSessions.dropFirst()
+            .debounce(for: .seconds(1), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.saveChatHistory() }
+            .store(in: &cancellables)
         // A quit mid-turn ends it as Stop does, and keeps the transcript.
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
                                                object: nil, queue: nil) { [weak self] _ in
