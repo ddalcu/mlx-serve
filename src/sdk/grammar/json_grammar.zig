@@ -210,6 +210,7 @@ pub const Grammar = struct {
         if (self.stack.items.len != 1) return false;
         return switch (self.topConst().sub) {
             .accepted => true,
+            .in_number => |n| numberCanEnd(n.phase),
             .in_enum => |e| e.can_end,
             else => false,
         };
@@ -595,12 +596,15 @@ fn stepNumber(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     return .consumed;
 }
 
+fn numberCanEnd(phase: NumberPhase) bool {
+    return switch (phase) {
+        .leading_zero, .int_digits, .frac_digits, .exp_digits => true,
+        .after_minus, .after_dot, .after_exp, .after_exp_sign => false,
+    };
+}
+
 fn numberEndAndReplay(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
-    const phase = g.top().sub.in_number.phase;
-    switch (phase) {
-        .after_minus, .after_dot, .after_exp, .after_exp_sign => return .reject,
-        else => {},
-    }
+    if (!numberCanEnd(g.top().sub.in_number.phase)) return .reject;
     try popAccepted(g);
     return .{ .replay = byte };
 }
@@ -969,6 +973,24 @@ test "root numeric enum can stop at a prefix or continue" {
     try feed(&g, "2");
     try testing.expect(!g.isComplete());
     try feed(&g, "3");
+    try testing.expect(g.isComplete());
+}
+
+test "root number is complete after a digit" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"number"}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    try feed(&g, "-");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "1");
+    try testing.expect(g.isComplete());
+    try feed(&g, ".");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "5");
     try testing.expect(g.isComplete());
 }
 
