@@ -623,7 +623,7 @@ const Chat = struct {
         var info: abi.AuxSnapshotInfo = .{};
         try testing.expect(driver.auxDescribe(live.xfm, c.snap, &info).isOk() and info.n == c.n);
         var bytes = driver.auxBytes(live.xfm, c.snap);
-        c.id = (try tensor_prefix.store(peer, live.ctx.plugin_slot, c.n, info.prefix_key, &bytes)) orelse return error.TestPromptNotKept;
+        c.id = (try tensor_prefix.store(peer, live.ctx.plugin_slot, c.n, info.prefix_key, &bytes, null)) orelse return error.TestPromptNotKept;
     }
 };
 

@@ -3379,6 +3379,8 @@ pub const TensorWorker = struct {
         pos: usize = 0,
         /// What a snapshot of this generation has to match (`tensor_prefix`).
         prompt: std.ArrayList(u32) = .empty,
+        /// It is the end of an answer, where the state already stands.
+        ended: bool = false,
 
         pub fn slot(st: *State) cache_ops.Slot {
             return .{ .kv = &st.kv, .ssm = st.ssm };

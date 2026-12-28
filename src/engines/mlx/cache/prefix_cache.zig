@@ -3034,10 +3034,11 @@ pub const HotPrefixCache = struct {
         var aux_bytes = plugin_driver.auxBytes(binding.xfm, snapshot);
         var mirror_id: u64 = 0;
         if (binding.peer) |p| {
-            if (tail_from != 0 or media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
+            if (media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
             var key: u64 = 0;
             if (!plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk() or key != prefix_key or mlx.errorPending()) return .declined;
-            mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes) orelse {
+            const answers: tensor_prefix.Yield = .{ .ctx = self, .more = &yieldTail };
+            mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes, if (tail_from == 0) answers else null) orelse {
                 self.logModuleDecline(ids.len, aux_bytes, "a worker kept no copy; if it had no room, its log says so");
                 return .declined;
             };
@@ -3096,7 +3097,7 @@ pub const HotPrefixCache = struct {
         // A prompt whose request still answers counts as in use, whichever kind of entry needs the room.
         for (self.entries.items) |*e| if (e.module) |m| if (m.answering) self.touch(e);
         const own = if (tail_from > 0) self.ownBoundary(binding, ids, eff_media, has_tools, quant_config, tail_from) else null;
-        const room = if (tail_from > 0) self.makeTailRoom(aux_bytes, cache_key, own) else blk: {
+        const room = if (tail_from > 0) self.makeTailRoom(aux_bytes, cache_key, own, binding.peer != null) else blk: {
             self.incoming_tip = .{ .binding = binding, .ids = ids, .media = eff_media, .has_tools = has_tools, .quant_config = quant_config };
             defer self.incoming_tip = null;
             // An over-budget state takes the whole budget: everything else goes first, so only it overshoots.
@@ -3335,20 +3336,38 @@ pub const HotPrefixCache = struct {
 
     /// A decode-end entry makes room by age too, but never from `own`, the prompt boundary it goes on from, from an
     /// awaited entry, nor from a state still owed to the SSD: it is not written there itself.
-    fn makeTailRoom(self: *HotPrefixCache, bytes: u64, cache_key: u64, own: ?u64) bool {
+    /// `spare_prompts`: no conversation in use loses its newest prompt either. A tensor group has no SSD to read one back from.
+    fn makeTailRoom(self: *HotPrefixCache, bytes: u64, cache_key: u64, own: ?u64, spare_prompts: bool) bool {
         // What stays whatever is evicted. Without room beside it, nothing is evicted for a commit that is declined anyway.
         var stays: u64 = self.residentBytes() - self.current_kv_bytes;
         var count: usize = 0;
-        for (self.entries.items) |*e| if (e.last_used == own or e.checked_out_by != null or e.awaited > 0 or self.entryExportOwed(e)) {
+        for (self.entries.items, 0..) |*e, i| if (e.last_used == own or e.checked_out_by != null or e.awaited > 0 or self.entryExportOwed(e) or (spare_prompts and self.isLiveTip(i))) {
             stays +|= e.kv_bytes;
             count += 1;
         };
         if (count >= self.max_entries or (self.max_kv_bytes > 0 and stays +| bytes > self.max_kv_bytes)) return false;
         while (self.entries.items.len >= self.max_entries or (self.max_kv_bytes > 0 and self.residentBytes() > self.max_kv_bytes - bytes)) {
             const i = self.lruIndexWithFilter(own, cache_key, true, true, null) orelse return false;
+            if (spare_prompts and self.isLiveTip(i)) return false;
             self.evictCapacityAt(i, "for a decode-end checkpoint", null);
         }
         return true;
+    }
+
+    /// A worker has less room than rank zero's budget allows: answers leave before a prompt is declined.
+    fn yieldTail(ctx: *anyopaque, bytes: u64) bool {
+        const self: *HotPrefixCache = @ptrCast(@alignCast(ctx));
+        if (self.max_kv_bytes > 0 and bytes > self.max_kv_bytes) return false;
+        self.evictCapacityAt(self.oldestTail(null) orelse return false, "for a prompt a worker has no room for", null);
+        return true;
+    }
+
+    /// Whether entry `i` is the newest prompt of a conversation that is not idle.
+    fn isLiveTip(self: *const HotPrefixCache, i: usize) bool {
+        const e = &self.entries.items[i];
+        if (e.module) |m| if (m.tail_from > 0) return false;
+        const idle = self.stale_after_ms > 0 and crt.monotonicMs() - e.touched_ms > self.stale_after_ms;
+        return !idle and !self.isModuleRung(i);
     }
 
     /// `last_used` of the prompt boundary a decode-end entry of `ids` goes on from, `tail_from` the prompt's length.
@@ -5657,7 +5676,20 @@ pub const HotPrefixCache = struct {
     /// documents before another workload's conversation. Entries idle past `stale_after_ms` go first, an awaited one never.
     fn lruIndexWithFilter(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64, skip_exporting: bool, allow_arc: bool, arc_incoming: ?ArcList) ?usize {
         const i = self.lruVictim(protect, incoming_key, skip_exporting, allow_arc, arc_incoming) orelse return null;
+        if (self.entries.items[i].module) |m| if (m.binding.peer != null and self.isLiveTip(i)) return self.oldestTail(protect) orelse i;
         return self.ownTail(i, protect) orelse i;
+    }
+
+    /// The decode-end entry a tensor group gives up before any live prompt: it saves reading one answer, the prompt a
+    /// whole conversation, and there is no SSD behind either.
+    fn oldestTail(self: *const HotPrefixCache, protect: ?u64) ?usize {
+        var best: ?usize = null;
+        for (self.entries.items, 0..) |*e, i| {
+            const m = e.module orelse continue;
+            if (m.tail_from == 0 or e.stays() or e.awaited > 0 or e.last_used == protect) continue;
+            if (best == null or e.last_used < self.entries.items[best.?].last_used) best = i;
+        }
+        return best;
     }
 
     /// The decode-end entry that goes on from prompt boundary `i` and leaves before it: the next turn needs the prompt
@@ -13671,7 +13703,7 @@ test "HotPrefixCache: entries that waiting prompts go on from leave last, the la
     cache.awaitEntry(.{ .ids = &tokens[2] }, 2);
     // A decode end takes neither, and nothing leaves for one that would not fit beside them.
     cache.max_kv_bytes = 300;
-    try testing.expect(!cache.makeTailRoom(150, 0, null));
+    try testing.expect(!cache.makeTailRoom(150, 0, null, false));
     try testing.expectEqual(@as(usize, 3), cache.entries.items.len);
     cache.awaitEntry(.{ .ids = &tokens[1] }, 3);
     cache.awaitEntry(.{ .ids = &tokens[0] }, 4);
