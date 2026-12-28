@@ -405,7 +405,8 @@ fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
 /// Download one file to `<dest_dir>/<file>` via curl (`-C -` resume onto a
 /// .partial, atomic rename on success). `show_progress` inherits stderr so
 /// the terminal gets curl's progress bar; the server-side pull passes false.
-fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_path: []const u8, reporter: Reporter, show_progress: bool) !void {
+/// `size` (0 = the listing gave none) is what the finished file must weigh.
+fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_path: []const u8, size: u64, reporter: Reporter, show_progress: bool) !void {
     const partial = try std.fmt.allocPrint(allocator, "{s}.partial", .{dest_path});
     defer allocator.free(partial);
 
@@ -439,6 +440,14 @@ fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_
         .exited => |code| if (code != 0) return error.DownloadFailed,
         else => return error.DownloadFailed,
     }
+    // A wrong length is not a resumable prefix (other bytes than listed): it goes, so the next pull starts over.
+    if (size > 0) {
+        const st = std.Io.Dir.cwd().statFile(io, partial, .{}) catch return error.DownloadFailed;
+        if (st.size != size) {
+            std.Io.Dir.cwd().deleteFile(io, partial) catch {};
+            return error.DownloadFailed;
+        }
+    }
     std.Io.Dir.renameAbsolute(partial, dest_path, io) catch return error.DownloadFailed;
 }
 
@@ -453,6 +462,10 @@ fn fileSizeAt(io: std.Io, dir_path: []const u8, rel: []const u8) ?u64 {
 
 /// In a model directory from a pull's first file to its last: a pull cut between files leaves no `.partial`.
 const PULL_MARKER = ".pull-incomplete";
+/// Held locked by the one pull writing a directory: two curls resuming one `.partial` interleave their bytes.
+/// Never deleted, so every pull locks the same file.
+const PULL_LOCK = ".pull.lock";
+
 /// True when the model directory already holds a COMPLETE, loadable
 /// checkpoint. "config.json exists" is NOT enough: an interrupted `pull`
 /// (Ctrl-C mid-weights) leaves config.json + *.partial, and treating that
@@ -553,6 +566,12 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
 
     var dest = try std.Io.Dir.cwd().createDirPathOpen(io, dest_dir, .{});
     defer dest.close(io);
+    const lock = dest.createFile(io, PULL_LOCK, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
+        if (err != error.WouldBlock) return err;
+        reporter.say("error: {s} is already being pulled", .{resolved.repo});
+        return error.PullInFlight;
+    };
+    defer lock.close(io);
     try dest.writeFile(io, .{ .sub_path = PULL_MARKER, .data = "" });
 
     var idx: usize = 0;
@@ -573,9 +592,9 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
         reporter.say("[{d}/{d}] pulling {s} ({d} MB)", .{ idx, wanted, f.path, f.size / (1024 * 1024) });
         const url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/main/{s}", .{ hub.base(), resolved.repo, f.path });
         defer allocator.free(url);
-        curlDownload(allocator, io, url, dest_path, reporter, show_progress) catch |err| {
+        curlDownload(allocator, io, url, dest_path, f.size, reporter, show_progress) catch |err| {
             if (err == error.PullCancelled) return err;
-            reporter.say("error: download failed for {s} (partial kept — rerun to resume)", .{f.path});
+            reporter.say("error: download failed for {s} (rerun to resume)", .{f.path});
             return error.PullFailed;
         };
     }
@@ -1744,6 +1763,50 @@ test "cli: a pull that fails between files leaves the model not present until a 
             ctx.pull();
             try testing.expectEqual(@as(?anyerror, null), ctx.failed);
             try testing.expect(modelPresent(testing.io, dest));
+        }
+    }.body);
+}
+
+test "cli: a file shorter than the listing says is never renamed into place" {
+    if (no_fake_hub) return error.SkipZigTest;
+    var hub_ = try FakeHub.listen();
+    defer _ = std.c.close(hub_.listener);
+    hub_.second = .short;
+    try withFakeHub(&hub_, struct {
+        fn body(h: *FakeHub, dest: []const u8) !void {
+            var ctx = PullCtx{ .hub = h, .dest = dest };
+            ctx.pull();
+            try testing.expectEqual(@as(?anyerror, error.PullFailed), ctx.failed);
+            try testing.expectEqual(@as(?u64, null), fileSizeAt(testing.io, dest, "model-00002-of-00002.safetensors"));
+            try testing.expectEqual(@as(?u64, null), fileSizeAt(testing.io, dest, "model-00002-of-00002.safetensors.partial"));
+            h.second = .ok;
+            ctx.pull();
+            try testing.expectEqual(@as(?anyerror, null), ctx.failed);
+        }
+    }.body);
+}
+
+test "cli: a second pull of a directory being pulled is refused" {
+    if (no_fake_hub) return error.SkipZigTest;
+    var hub_ = try FakeHub.listen();
+    defer _ = std.c.close(hub_.listener);
+    hub_.second = .stall;
+    try withFakeHub(&hub_, struct {
+        fn body(h: *FakeHub, dest: []const u8) !void {
+            var first = PullCtx{ .hub = h, .dest = dest };
+            const t1 = try std.Thread.spawn(.{}, PullCtx.pull, .{&first});
+            defer {
+                first.leave.store(true, .release);
+                t1.join();
+            }
+            var waited: u32 = 0;
+            while (h.stalls.load(.acquire) == 0) : (waited += 10) {
+                try testing.expect(waited < 8000);
+                testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+            var second = PullCtx{ .hub = h, .dest = dest };
+            second.pull();
+            try testing.expectEqual(@as(?anyerror, error.PullInFlight), second.failed);
         }
     }.body);
 }
