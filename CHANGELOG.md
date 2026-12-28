@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`pull` no longer resumes a partial file left by the app's multi-connection download**, which could produce a corrupt model.
+
 - **LAN sharing: a saved peer API key is sent only to a peer that proves it already holds it**; keyed sharing needs both Macs on this version. Network clients of a server with no key can no longer use your saved peer keys.
 - **LAN sharing: image edits and transcriptions sent to `model@peer` work.**
 - **Cluster: another machine on the network can no longer take a worker's place while the group forms**, and a failed join no longer hangs the server on the next load (restart it to join again).
