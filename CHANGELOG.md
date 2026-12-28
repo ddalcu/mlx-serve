@@ -23,6 +23,7 @@
 - **Responses API:** a turn's text and parallel tool calls replay as one assistant turn, and an empty tool result reaches the model as empty rather than `None`.
 - **Tool calls no longer arrive with empty arguments** on Qwen3.5-style models at default settings (a regression since the last release).
 - **One request that fails while several are being read together no longer breaks the replies already streaming.**
+- **A request sent together with others no longer fails with "generation failed"** when it reuses only the start of a long cached prompt (Qwen4).
 - **Vulkan (Linux): mixture-of-experts models route with MLX's own ops**, matching the other backends' numbers.
 - **Several machines can share a prefix cache through Valkey or Redis** (`--prefix-cache-valkey`, trusted networks only): a prompt one has already processed starts much faster on another.
 - **Phonon speech runs on the CPU, beside the GPU's work**: a chat with 12 listeners loses about 3% of its speed instead of 14%, and 12 voices at once are spoken twice as fast (M5 Ultra).
