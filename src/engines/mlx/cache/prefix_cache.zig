@@ -4726,7 +4726,7 @@ pub const HotPrefixCache = struct {
         d.ssd_first = self.ssd_first;
         d.enableBackgroundWriter();
         // Startup sweep of strays + root-wide LRU across sibling fingerprints.
-        if (self.ssd_first) d.sweepSiblings();
+        d.sweepSiblings();
     }
 
     /// #330 adjacent: when the byte budget is exceeded with the just-updated
@@ -6317,6 +6317,37 @@ test "HotPrefixCache: disk-only commit persists the full prefix and retains no R
         try testing.expectEqual(@as(usize, 0), hc.entryCount());
         try testing.expectEqual(@as(u64, 0), hc.residentBytes());
     }
+}
+
+test "HotPrefixCache: arming a disk tier trims other models' roots to its budget, never a held one" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var ids: [600]u32 = undefined;
+    for (&ids, 0..) |*x, i| x.* = @intCast(i + 7);
+    for ([_][]const u8{ "fp-gone", "fp-loaded" }) |fp| {
+        var other = HotPrefixCache.initWithMem(testing.allocator, 1, 0);
+        defer other.deinit();
+        other.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, fp, 0, 128);
+        var cache = try KVCache.init(testing.allocator, 1);
+        defer cache.deinit();
+        try testFillCache(&cache, s, 1, 600);
+        _ = try other.commit(&cache, &ids, false);
+        other.flushPendingDisk(s);
+    }
+    const held = try kv_disk_cache.DiskTier.lockRoot(testing.allocator, io, base, "fp-loaded");
+    defer held.close(io);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 1, 0);
+    defer hc.deinit();
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-new", 1, 128);
+    hc.armDiskTier(&.{ .model_type = "llama" });
+    try testing.expect(!hc.ssd_first);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-gone/e1/meta.json", .{}));
+    _ = try tmp.dir.statFile(io, "fp-loaded/e1/meta.json", .{});
 }
 
 test "HotPrefixCache: SSD-only, another variant's commit keeps the pending record" {

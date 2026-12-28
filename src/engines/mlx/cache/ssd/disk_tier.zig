@@ -1407,11 +1407,12 @@ pub const DiskTier = struct {
     }
 
     /// Sweep other models' fingerprints under the same base: strays always, LRU once they
-    /// collectively exceed one budget's worth. SSD-first only.
+    /// collectively exceed one budget's worth. Every tier sweeps: nothing else removes a root
+    /// whose weights, settings or model are gone.
     pub fn sweepSiblings(self: *DiskTier) void {
-        if (!self.ssd_first) return;
         const base = self.base_dir orelse return;
-        self.refreshDiskBudget();
+        if (self.max_bytes == 0) return;
+        if (self.ssd_first) self.refreshDiskBudget();
         sweepBase(self.allocator, self.io, base, self.root, self.max_bytes);
     }
 
@@ -4404,8 +4405,8 @@ pub const DiskTier = struct {
 /// the stale KV (GC'd by the disk budget eventually; different fingerprint
 /// dirs never mix). 16 hex chars of XxHash64.
 /// Root-wide LRU sweep across sibling model fingerprints (never `keep_root`, which the tier's
-/// own `scan` owns), oldest first until they fit `sibling_budget`, plus index-less strays that
-/// are old enough to be crash leftovers. Best effort.
+/// own `scan` owns, nor a root a server holds), oldest first until they fit `sibling_budget`, plus
+/// index-less strays that are old enough to be crash leftovers. Best effort.
 pub fn sweepBase(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -4431,6 +4432,9 @@ pub fn sweepBase(
         const fp_abs = std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, fp.name }) catch continue;
         defer allocator.free(fp_abs);
         if (std.mem.eql(u8, fp_abs, keep_root)) continue; // the live tier owns its own
+        // Another loaded model's (or server's) live root: its owner keeps it to its own budget.
+        const lock = DiskTier.lockRoot(allocator, io, base_dir, fp.name) catch continue;
+        lock.close(io);
 
         var fpd = std.Io.Dir.openDirAbsolute(io, fp_abs, .{ .iterate = true }) catch continue;
         defer fpd.close(io);
