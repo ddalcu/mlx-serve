@@ -248,7 +248,7 @@ pub fn speechJoinBytes(a: std.mem.Allocator, body: []const u8, e: *Engine) u64 {
 
 fn speechDone(ctx: *anyopaque, verdict: abi.Verdict, wav: abi.Str) callconv(.c) void {
     const j: *Job = @ptrCast(@alignCast(ctx));
-    if (j.sink.left or j.sink.prog.cancelled()) return;
+    if (j.sink.left or j.sink.prog.cancelled()) return log.info("[gen] {s} job cancelled: the client left\n", .{j.name.slice()});
     const v = if (verdict.isOk() and mlx.errorPending()) abi.Verdict.refuse(.failed, "generation failed") else verdict;
     (if (v.isOk()) j.send(.audio, wav.slice(), "") else j.fail(v)) catch |err|
         log.warn("[gen] speech response not sent: {s}\n", .{@errorName(err)});
@@ -262,8 +262,12 @@ pub fn handleSpeakers(e: *Engine, model_id: []const u8, queued: []const Queued) 
         const j = &live.job;
         // Even a disconnected owner must resume for its lane to be released.
         if (live.state == null) {
-            if (q.conn.peerClosed()) continue;
+            if (q.conn.peerClosed()) {
+                logLeft(e.table, " before the job started");
+                continue;
+            }
             j.* = Job.init(q.allocator, q.conn, q.body, model_id, true);
+            j.name = e.table.name;
             j.wire(engine.machine());
             j.req.dir = &e.pack;
         }
@@ -457,6 +461,8 @@ const Job = struct {
     pcm: bool = false,
     /// Runs off the inference thread, where a latched MLX error is another job's.
     beside: bool = false,
+    /// The table's name, for a job whose `finish` callback sees only the job.
+    name: abi.Str = .{},
 
     /// `streams`: the modality answers `"stream": true` with SSE (decisions never do).
     fn init(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, model_id: []const u8, streams: bool) Job {
