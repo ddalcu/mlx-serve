@@ -144,6 +144,9 @@ pub const KVCache = struct {
     /// The most tokens a grow allocates for: the context plus the widest verify (0: no limit). The proportional
     /// policy's slack past it would never be written.
     grow_limit: usize = 0,
+    /// A full layer's grow is evaluated at once, so one layer at a time holds its old and its new buffer. Left to the
+    /// forward's own evaluation, a narrow step that grows holds two copies of the whole cache.
+    grow_at_once: bool = false,
     /// Opt-in for QSA dense-KV models: freeze long restored prefixes read-only instead of COW copying them.
     split_prefix_enabled: bool = false,
     /// Per-cache threshold; null takes the GPU's (`splitPrefixMin`). Lowered in unit tests.
@@ -180,6 +183,7 @@ pub const KVCache = struct {
         var fresh = try initWithConfig(self.allocator, num_layers, config);
         fresh.split_prefix_enabled = self.split_prefix_enabled;
         fresh.min_split_prefix = self.min_split_prefix;
+        fresh.grow_at_once = self.grow_at_once;
         self.deinit();
         self.* = fresh;
     }
@@ -1218,6 +1222,7 @@ pub const KVCache = struct {
             try growQuantBuf(s, &entry.values, g, new_shape[0], new_shape[1], v_head_dim, dtype);
             entry.base += g.drop;
             entry.initialized = true;
+            if (self.grow_at_once and g.kept > 0 and entry.window == 0) for ([_]mlx.mlx_array{ entry.keys, entry.values }) |x| try mlx.check(mlx.mlx_array_eval(x));
         }
 
         // 4. slice_update — write new_k/new_v into buffer at offset

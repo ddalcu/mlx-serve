@@ -130,7 +130,7 @@ pub fn positionsOf(xfm: *const Transformer) Positions {
 }
 
 /// The rows a request's caches hold, where its next forward or draft round starts.
-fn positionOf(b: *const Bound, ctx: *const ForwardCtx) usize {
+pub fn positionOf(b: *const Bound, ctx: *const ForwardCtx) usize {
     return if (b.positions == .kv_step) ctx.cache.step else ctx.moe_seq_offset.*;
 }
 
@@ -3265,6 +3265,10 @@ const PrefixRanks = struct {
     ack: ?wire.Msg = null,
     corrupt: bool = false,
     prompt: []const u32 = &ids,
+    /// What the request that ends generated, all of it read by the model.
+    answer: []const u32 = &.{},
+    /// Tokens the model read past them.
+    ahead: usize = 0,
 
     fn init(r: *PrefixRanks, slots: u32) !void {
         const a = std.testing.allocator;
@@ -3303,8 +3307,8 @@ const PrefixRanks = struct {
         const r = get(ctx);
         try std.testing.expect(r.ack == null);
         r.sent = m;
-        const begins = m[0] == distributed.OP_PLUGIN_PREFIX and m[1] == @backingInt(prefix.Op.begin);
-        if (!begins and try r.live[rank - 1].payloadLen(m) == 0) try r.deliver(rank, &.{});
+        const ids_follow = m[0] == distributed.OP_PLUGIN_PREFIX and prefix.Op.carriesIds(m[1]);
+        if (!ids_follow and try r.live[rank - 1].payloadLen(m) == 0) try r.deliver(rank, &.{});
     }
     fn sendBody(ctx: *const anyopaque, a: mlx.mlx_array, rank: u32) !void {
         try get(ctx).deliver(rank, mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
@@ -3343,6 +3347,15 @@ const PrefixRanks = struct {
         var gen: @import("../generate.zig").Generator = undefined;
         gen.ctx.plugin_slot = slot.ctx.plugin_slot;
         gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(std.testing.allocator);
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop_len = 0;
+        if (r.answer.len > 0) {
+            try gen.generated_ids.appendSlice(std.testing.allocator, r.answer);
+            gen.ctx = slot.ctx;
+            slot.cache.step = slot.full_prompt.len + r.answer.len + r.ahead;
+            slot.moe_seq_offset = slot.cache.step;
+        }
         slot.legacy_gen = gen;
         slot.error_code = null;
         slot.was_pad_only = false;
@@ -3950,6 +3963,197 @@ test "tensor prefix cuts a host model's saved prompt as far as its ring still ho
             try t.expectEqual(first.len - 1, again);
         }
         try t.expectEqual(answers[0], answers[1]);
+    }
+}
+
+// Bar: a prompt whose ring is held for the next turn leaves the full layer's rows to the live request alone, so its
+// answer is written in place, and the saved prompt gives back both as they stood at the prompt's end.
+test "tensor prefix holds a prompt's rings alone while its answer is written" {
+    const t = std.testing;
+    const a = t.allocator;
+    const s = mlx.gpuStream();
+    const window = 8;
+    const ring = 64;
+    const Rows = struct {
+        fn append(kv: *KVCache, from: usize, n: usize) !void {
+            var v: [512]f32 = undefined;
+            for (v[0..n], from..) |*x, i| x.* = @floatFromInt(i);
+            const k = mlx.mlx_array_new_data(&v, &.{ 1, 1, @intCast(n), 1 }, 4, .float32);
+            defer _ = mlx.mlx_array_free(k);
+            _ = try kv.update(0, k, k, mlx.gpuStream(), 0);
+            _ = try kv.updateSliding(1, k, k, mlx.gpuStream(), window, window, ring);
+            kv.step = from + n;
+            for (kv.entries) |e| for ([_]mlx.mlx_array{ e.keys, e.values }) |x| try mlx.check(mlx.mlx_array_eval(x));
+        }
+        fn at(kv: *const KVCache, layer: usize) !usize {
+            return @intFromPtr(mlx.mlx_array_data_float32(kv.entries[layer].keys) orelse return error.NoData);
+        }
+        /// The last `n` rows `layer` holds before `end`.
+        fn expect(kv: *const KVCache, layer: usize, end: usize, n: usize) !void {
+            const e = kv.entries[layer];
+            try t.expectEqual(end, e.offset);
+            const held = mlx.mlx_array_data_float32(e.keys).?;
+            for (end - n..end) |i| try t.expectEqual(@as(f32, @floatFromInt(i)), held[i - e.base]);
+        }
+    };
+    var kv = try KVCache.init(a, 2);
+    defer kv.deinit();
+    var h: HostPrefix = .{ .allocator = a, .s = s };
+    defer h.deinit();
+    try h.bind(0, .{ .kv = &kv });
+    var prompt: [300]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast(i);
+    try t.expect(HostPrefix.hooks.begin_prompt(&h, 0, .of(&prompt), .{}, 0, true).isOk());
+    var pos: usize = 0;
+    while (pos < 299) : (pos = kv.step) try Rows.append(&kv, pos, @min(ring, 299 - pos));
+    const slot: cache_ops.Slot = .{ .kv = &kv };
+    h.reach(0, &slot, 299);
+    const before = try Rows.at(&kv, 0);
+    for (299..400) |i| try Rows.append(&kv, i, 1);
+    try t.expectEqual(before, try Rows.at(&kv, 0));
+    // An answer long enough that a buffer sized for the prompt would be smaller than the rows it left.
+    for (400..1100) |i| try Rows.append(&kv, i, 1);
+    try t.expect(1100 > KVCache.nextCapacity(299, 300));
+
+    var snap: abi.Handle = null;
+    try t.expect(HostPrefix.hooks.snapshot(&h, 0, &snap).isOk());
+    try t.expect(snap != null);
+    var info: abi.AuxSnapshotInfo = .{};
+    try t.expect(HostPrefix.hooks.describe(&h, snap, &info).isOk());
+    try t.expectEqual(299, info.n);
+    try t.expectEqual(KVCache.bufferCapacity(kv.entries[0].keys), info.capacity);
+
+    // The next turn: the snapshot goes once its rows are bound, so the request that took it over writes in place too.
+    var next = try KVCache.init(a, 2);
+    defer next.deinit();
+    try h.bind(1, .{ .kv = &next });
+    try t.expect(HostPrefix.hooks.restore_at(&h, 1, snap, 299).isOk());
+    try Rows.expect(&next, 0, 299, 299);
+    try Rows.expect(&next, 1, 299, window);
+    HostPrefix.hooks.free(&h, snap);
+    h.release(0);
+    try kv.reinit(2, kv.config);
+    const taken = try Rows.at(&next, 0);
+    try Rows.append(&next, 299, 20);
+    try t.expectEqual(taken, try Rows.at(&next, 0));
+    try Rows.expect(&next, 0, 319, 319);
+    try Rows.expect(&next, 1, 319, window);
+
+    // Saved with its answer: a turn that goes on from it reads neither again, and one that leaves the answer further
+    // back than the ring reaches still finds the prompt.
+    try h.bind(0, .{ .kv = &kv });
+    try t.expect(HostPrefix.hooks.begin_prompt(&h, 0, .of(&prompt), .{}, 0, true).isOk());
+    pos = 0;
+    while (pos < 299) : (pos = kv.step) try Rows.append(&kv, pos, @min(ring, 299 - pos));
+    h.reach(0, &slot, 299);
+    var held: [1100]u32 = undefined;
+    for (&held, 0..) |*id, i| id.* = @intCast(i);
+    for (299..1099) |i| try Rows.append(&kv, i, 1);
+    try t.expect(!h.extend(0, &held));
+    // Two rows more than the answer: a stop token and a lookahead.
+    for (1099..1102) |i| try Rows.append(&kv, i, 1);
+    try t.expect(h.extend(0, &held));
+    var both: abi.Handle = null;
+    try t.expect(HostPrefix.hooks.snapshot(&h, 0, &both).isOk());
+    defer HostPrefix.hooks.free(&h, both);
+    try t.expect(HostPrefix.hooks.describe(&h, both, &info).isOk());
+    try t.expectEqual(1100, info.n);
+    for ([_][2]usize{ .{ 1100, 1100 }, .{ 1090, 1090 }, .{ 700, 299 }, .{ 299, 299 }, .{ 290, 290 }, .{ 100, 0 } }) |c| {
+        try t.expectEqual(c[1], HostPrefix.reaches(both, c[0]));
+        if (c[1] == 0) continue;
+        try h.bind(1, .{ .kv = &next });
+        try t.expect(HostPrefix.hooks.restore_at(&h, 1, both, c[1]).isOk());
+        try Rows.expect(&next, 0, c[1], c[1]);
+        try Rows.expect(&next, 1, c[1], window);
+    }
+    try t.expect(!HostPrefix.hooks.restore_at(&h, 1, both, 700).isOk());
+}
+
+// Bar: the turn after an answer starts behind it on every rank, one that leaves the answer starts where it does or at
+// the prompt's end, and each answers as a cold read does. One entry serves both.
+test "tensor prefix saves a host model's answer with its prompt, on every rank" {
+    const t = std.testing;
+    const window = 8;
+    var ids: [630]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    const asked = 200;
+    const answered = 600;
+    // Where the next prompt leaves the first one's answer, and where it starts. The ring dropped the answer's first rows,
+    // and was held at the first prompt's last step but one.
+    for ([_][2]usize{ .{ 630, answered }, .{ 590, 590 }, .{ 250, 192 } }) |c| for ([_]u32{ 0, window }) |w| for ([_]u32{ 0, 2 }) |slots| for ([_]bool{ false, true }) |drafts| {
+        if (drafts and slots != 0) continue;
+        var next = ids;
+        for (next[c[0]..]) |*id| id.* += 200;
+        var answers: [2][3]f32 = undefined;
+        for (&answers, [_]bool{ false, true }) |*answer, warm| {
+            var h: HostRanks = .{ .recurrent = false };
+            for (&h.models) |*m| m.window = w;
+            try h.init(slots);
+            defer h.deinit();
+            var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+            defer hc.deinit();
+            if (warm) {
+                _ = try h.read(ids[0..asked], &hc);
+                for (ids[asked..answered], asked..) |id, pos| try h.reply(pos, id, drafts);
+                h.r.answer = ids[asked..answered];
+                try t.expect(try h.r.commit(&h.slot));
+                h.r.answer = &.{};
+                try t.expectEqual(1, hc.entries.items.len);
+                try t.expectEqual(answered, hc.entries.items[0].tokens.len);
+                settle.release(&h.r.xs[0], &h.slot.ctx);
+            }
+            const restored = try h.read(&next, &hc);
+            answer.* = h.answers();
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+            try t.expectEqual(if (!warm) 0 else if (w == 0) @min(c[0], answered) else c[1], restored);
+        }
+        try t.expectEqual(answers[0], answers[1]);
+    };
+}
+
+// Bar: the answer is saved from a request that read a token ahead of it, or filled its buffer; where one rank does not
+// take the answer, every rank still has the prompt.
+test "tensor prefix keeps the prompt where a rank refuses its answer, and an answer read past its end" {
+    const t = std.testing;
+    var ids: [300]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    const asked = 200;
+    // Rows that slide out of a window, and rows that all stay, in a buffer of a known size.
+    for ([_]u32{ 8, 0 }) |window| {
+        var cold: [3]f32 = undefined;
+        for ([_]enum { cold, ahead, full, refused }{ .cold, .ahead, .full, .refused }) |case| {
+            var h: HostRanks = .{ .recurrent = false };
+            for (&h.models) |*m| m.window = window;
+            try h.init(2);
+            defer h.deinit();
+            var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 4);
+            defer hc.deinit();
+            if (case != .cold) {
+                _ = try h.read(ids[0..asked], &hc);
+                const room = KVCache.bufferCapacity(h.slot.cache.entries[0].keys);
+                const end = if (case == .full) room else asked + 20;
+                for (ids[asked..end], asked..) |id, pos| try h.reply(pos, id, false);
+                if (case == .ahead) try h.reply(end, 77, false);
+                h.r.ahead = @intFromBool(case == .ahead);
+                h.r.answer = ids[asked..end];
+                if (case == .refused) h.r.live[1].states.getPtr(h.slot.ctx.plugin_slot).?.pos = end - 1;
+                try t.expect(try h.r.commit(&h.slot));
+                h.r.answer = &.{};
+                settle.release(&h.r.xs[0], &h.slot.ctx);
+                try t.expectEqual(1, hc.entries.items.len);
+                const kept = if (case == .refused) @as(usize, if (window == 0) asked - 31 else 192) else end;
+                try t.expectEqual(kept, hc.entries.items[0].tokens.len);
+                try t.expectEqual(kept, try h.open(&ids, &hc));
+                const binding = PrefixRanks.prefix_cache.ModuleBinding.init(&h.r.xs[0]).?;
+                if (window == 0) try t.expectEqual(room, hc.restoredModuleCapacity(binding, kept).?);
+                try h.rest(kept);
+                try t.expectEqual(cold, h.answers());
+            } else {
+                _ = try h.read(&ids, &hc);
+                cold = h.answers();
+            }
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+        }
     }
 }
 

@@ -4,7 +4,9 @@ const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
-const KVCacheSnapshot = @import("../kv/cache.zig").KVCacheSnapshot;
+const kv_cache = @import("../../../sdk/kv/cache.zig");
+const KVCache = kv_cache.KVCache;
+const KVCacheSnapshot = kv_cache.KVCacheSnapshot;
 const ssm = @import("../ssm/entry.zig");
 const checkpoint = @import("../ssm/checkpoint.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -23,10 +25,21 @@ const Live = struct {
     /// The prompt whose state is wanted; empty once it is handed over, or for none.
     prompt: []u32 = &.{},
     /// Where that state stands, 0 before a step reached it. The KV rows up to here stay in the live cache, so only what
-    /// the next step replaces is held: the recurrent states, and the whole cache where a ring may drop rows.
+    /// the next step replaces is held: the recurrent states, and the rings, which may drop rows. Holding a full layer's
+    /// rows as well would have the next step copy the whole text, and keep both copies until the answer ends.
     n: usize = 0,
     states: []ssm.SSMCacheEntrySnapshot = &.{},
     rings: ?KVCacheSnapshot = null,
+    /// The prompt and its answer, which the next snapshot covers instead of the prompt alone (`extend`). The prompt's
+    /// own state stays until the slot goes: where the longer one is declined, it is saved after all.
+    answered: []u32 = &.{},
+};
+
+/// The rings of a prompt whose answer is saved with it, as they stood at the prompt's end. The answer moves the live
+/// ones on, and a next turn may leave it further back than they reach.
+const Early = struct {
+    n: usize,
+    kv: KVCacheSnapshot,
 };
 
 const Snapshot = struct {
@@ -34,6 +47,7 @@ const Snapshot = struct {
     ids: []u32,
     kv: KVCacheSnapshot,
     ssm: []ssm.SSMCacheEntrySnapshot,
+    early: ?Early = null,
 
     fn from(h: abi.Handle) *Snapshot {
         return @ptrCast(@alignCast(h.?));
@@ -42,27 +56,46 @@ const Snapshot = struct {
     fn destroy(snap: *Snapshot) void {
         const a = snap.allocator;
         snap.kv.deinit();
+        if (snap.early) |*e| e.kv.deinit();
         for (snap.ssm) |*e| ssm.ssmSnapshotDeinit(e);
         a.free(snap.ssm);
         a.free(snap.ids);
         a.destroy(snap);
     }
 
-    /// KV rows can be dropped off the end; `truncate` refuses a ring whose window is gone there. A recurrent state
-    /// stands only where it was taken.
-    fn holds(snap: *const Snapshot, pos: u64) bool {
-        if (pos == snap.ids.len) return true;
-        return pos > 0 and pos < snap.ids.len and snap.ssm.len == 0;
+    /// The furthest place at or before `pos` this restores to, 0 for none. KV rows can be dropped off the end, as far
+    /// back as a ring still holds the window; past that the rings of the prompt's end serve. A recurrent state stands
+    /// only where it was taken.
+    fn stand(snap: *const Snapshot, pos: usize) usize {
+        if (pos >= snap.ids.len) return snap.ids.len;
+        if (snap.ssm.len != 0) return 0;
+        if (pos >= snap.kv.ringFloor()) return pos;
+        const e = &(snap.early orelse return 0);
+        const at = @min(pos, e.n);
+        return if (at >= e.kv.ringFloor()) at else 0;
+    }
+
+    /// Tokens its full layers hold before a buffer grows. A ring drops rows and grows on its own.
+    fn capacity(snap: *const Snapshot) u64 {
+        var least: ?u64 = null;
+        for (snap.kv.entries) |e| if (e.initialized and e.window == 0) {
+            const n = e.prefix_len + KVCache.bufferCapacity(e.keys);
+            least = @min(least orelse n, n);
+        };
+        return least orelse 0;
     }
 
     fn bytes(snap: *const Snapshot) u64 {
-        var total = snap.kv.bytes();
+        var total = snap.kv.bytes() + if (snap.early) |e| e.kv.bytes() else 0;
         for (snap.ssm) |e| for ([_]mlx.mlx_array{ e.conv_state, e.ssm_state, e.aux_state, e.qsa_pooled }) |a| {
             total += ssm.arrayBytes(a);
         };
         return total;
     }
 };
+
+/// A saved prompt of at least this many bytes goes to the request that restores it instead of being copied for it.
+pub const MOVE_BYTES: u64 = 1 << 30;
 
 pub fn deinit(h: *HostPrefix) void {
     var it = h.live.valueIterator();
@@ -75,6 +108,7 @@ fn disarm(h: *HostPrefix, l: *Live) void {
     for (l.states) |*e| ssm.ssmSnapshotDeinit(e);
     h.allocator.free(l.states);
     if (l.rings) |*kv| kv.deinit();
+    h.allocator.free(l.answered);
     l.* = .{ .at = l.at };
 }
 
@@ -82,6 +116,7 @@ fn disarm(h: *HostPrefix, l: *Live) void {
 pub fn bind(h: *HostPrefix, slot: u32, at: cache_ops.Slot) !void {
     const e = try h.live.getOrPut(h.allocator, slot);
     if (e.found_existing) e.value_ptr.at = at else e.value_ptr.* = .{ .at = at };
+    at.kv.grow_at_once = true;
 }
 
 pub fn release(h: *HostPrefix, slot: u32) void {
@@ -166,10 +201,56 @@ fn fix(h: *HostPrefix, l: *Live, at: *const cache_ops.Slot, want: usize, pos: us
     const ringed = for (at.kv.entries) |e| {
         if (e.window != 0) break true;
     } else false;
-    if (ringed) l.rings = try at.kv.snapshot();
+    if (ringed) {
+        const kv = try at.kv.snapshot();
+        for (kv.entries) |*e| if (e.window == 0) {
+            kv_cache.freeKVEntry(e);
+            e.* = kv_cache.newEmptyKVEntry();
+        };
+        l.rings = kv;
+    }
     l.states = try h.allocator.alloc(ssm.SSMCacheEntrySnapshot, at.ssm.len);
     for (l.states, at.ssm) |*d, *e| d.* = ssm.ssmSnapshot(e);
     l.n = if (ringed or at.ssm.len != 0) pos else want;
+}
+
+/// Has the next snapshot of `slot` end with its answer: `ids`, the prompt and what was read after it. Rows past them,
+/// drafts that missed or a stop token, leave the caches. False, with nothing changed, where the caches hold less, or
+/// hold a recurrent state, which has no way back to that end.
+pub fn extend(h: *HostPrefix, slot: u32, ids: []const u32) bool {
+    const l = h.live.getPtr(slot) orelse return false;
+    if (l.at.ssm.len != 0) return false;
+    if (l.prompt.len != 0 and (l.n == 0 or l.n > ids.len or !std.mem.eql(u32, l.prompt[0..l.n], ids[0..l.n]))) return false;
+    for (l.at.kv.entries) |*e| if (e.initialized and e.offset < ids.len) return false;
+    const own = h.allocator.dupe(u32, ids) catch return false;
+    l.at.kv.truncate(ids.len, h.s) catch {
+        h.allocator.free(own);
+        return false;
+    };
+    h.allocator.free(l.answered);
+    l.answered = own;
+    return true;
+}
+
+/// Has the next snapshot of `slot` end at its prompt again, unless it is to hold `n` tokens and does with the answer.
+pub fn settle(h: *HostPrefix, slot: u32, n: usize) void {
+    const l = h.live.getPtr(slot) orelse return;
+    if (l.answered.len == n) return;
+    h.allocator.free(l.answered);
+    l.answered = &.{};
+}
+
+/// Whether `snap` restores wherever `other` does, an earlier end of the same tokens.
+pub fn covers(snap: abi.Handle, other: abi.Handle) bool {
+    const a = Snapshot.from(snap);
+    const b = Snapshot.from(other);
+    const from = @max(b.kv.ringFloor(), 1);
+    return a.stand(b.ids.len) == b.ids.len and a.stand(from) == from;
+}
+
+/// The furthest place at or before `pos` that `snap` restores to, 0 for none.
+pub fn reaches(snap: abi.Handle, pos: usize) usize {
+    return Snapshot.from(snap).stand(pos);
 }
 
 /// The state of `l`'s prompt, which it gives up. It shares the live KV buffers: the slot's next append copies them.
@@ -179,16 +260,59 @@ fn take(h: *HostPrefix, l: *Live) !*Snapshot {
     errdefer a.destroy(snap);
     const ids = try a.dupe(u32, l.prompt[0..l.n]);
     errdefer a.free(ids);
-    snap.* = .{ .allocator = a, .ids = ids, .kv = l.rings orelse try l.at.kv.snapshot(), .ssm = l.states };
+    var kv = try l.at.kv.snapshot();
+    // The full layers end at the prompt too: counted to the answer's end, a long one has the next turn take the buffer
+    // for one much too large, and copy it (`restoredOversized`).
+    for (kv.entries) |*e| if (e.initialized and e.window == 0 and l.n >= e.prefix_len) {
+        e.offset = @min(e.offset, l.n);
+    };
+    kv.step = @min(kv.step, l.n);
+    // The rings as they stood at the prompt's end.
+    if (l.rings) |*held| {
+        for (kv.entries, held.entries) |*e, *r| if (r.window != 0) std.mem.swap(kv_cache.KVCacheEntry, e, r);
+        held.deinit();
+    }
+    snap.* = .{ .allocator = a, .ids = ids, .kv = kv, .ssm = l.states };
     l.rings = null;
     l.states = &.{};
     return snap;
 }
 
+/// `take` of the prompt with its answer. The live request keeps its prompt's own state.
+fn takeAnswered(h: *HostPrefix, l: *Live) !*Snapshot {
+    const a = h.allocator;
+    const snap = try a.create(Snapshot);
+    errdefer a.destroy(snap);
+    var early: ?Early = null;
+    errdefer if (early) |*e| e.kv.deinit();
+    if (l.rings) |held| {
+        var at = l.at.kv.*;
+        at.entries = held.entries;
+        early = .{ .n = l.n, .kv = try at.snapshot() };
+    }
+    snap.* = .{ .allocator = a, .ids = l.answered, .kv = try l.at.kv.snapshot(), .ssm = &.{}, .early = early };
+    l.answered = &.{};
+    return snap;
+}
+
 fn install(h: *HostPrefix, at: cache_ops.Slot, snap: *const Snapshot, pos: usize) !void {
     if (at.kv.entries.len != snap.kv.entries.len or at.ssm.len != snap.ssm.len) return error.CacheShapeMismatch;
-    try at.kv.restore(&snap.kv);
+    var kv = snap.kv;
+    defer if (kv.entries.ptr != snap.kv.entries.ptr) h.allocator.free(kv.entries);
+    if (pos < snap.kv.ringFloor()) {
+        const early = &(snap.early orelse return error.SlidingRowsDropped);
+        kv.entries = try h.allocator.dupe(kv_cache.KVCacheEntry, snap.kv.entries);
+        for (kv.entries, early.kv.entries) |*e, ring| if (ring.window != 0) {
+            e.* = ring;
+        };
+    }
+    try at.kv.restore(&kv);
     try at.kv.truncate(pos, h.s);
+    // One this large is moved, not shared (`MOVE_BYTES`): its buffers are the slot's own then, however few rows it keeps
+    // of them, and a copy to a smaller one takes longer than it saves (`KVCache.restoredOversized`).
+    if (snap.kv.bytes() >= MOVE_BYTES) for (at.kv.entries) |*e| if (e.initialized and e.window == 0 and e.shared_view) {
+        e.shared_rows = e.offset - e.base;
+    };
     for (at.ssm, snap.ssm) |*e, *from| {
         ssm.ssmFreeSpecCapture(e);
         try ssm.ssmRestore(e, from);
@@ -231,6 +355,10 @@ const Hooks = struct {
         out.* = null;
         const h = host(m);
         const l = h.live.getPtr(slot) orelse return .ok;
+        if (l.answered.len > 0) {
+            out.* = h.takeAnswered(l) catch return .refuse(.failed, "no memory for the answer's state");
+            return .ok;
+        }
         if (l.n == 0) return .ok;
         defer h.disarm(l);
         out.* = h.take(l) catch return .refuse(.failed, "no memory for the prompt state");
@@ -241,7 +369,7 @@ const Hooks = struct {
         const h = host(m);
         const from = Snapshot.from(snap);
         const l = h.live.getPtr(slot) orelse return .refuse(.unsupported, "no caches are named for this slot");
-        if (!from.holds(pos)) return .refuse(.unsupported, "a prompt state is restored where it was taken");
+        if (pos == 0 or from.stand(pos) != pos) return .refuse(.unsupported, "a prompt state is restored where it was taken");
         h.install(l.at, from, pos) catch return .refuse(.unsupported, "the caches did not take the prompt state");
         return .ok;
     }
@@ -268,8 +396,8 @@ const Hooks = struct {
     }
 
     fn describe(_: *anyopaque, snap: abi.Handle, out: *abi.AuxSnapshotInfo) callconv(.c) Verdict {
-        const ids = Snapshot.from(snap).ids;
-        out.* = .{ .n = ids.len, .ids = .of(ids), .prefix_key = keyOf(ids) };
+        const from = Snapshot.from(snap);
+        out.* = .{ .n = from.ids.len, .ids = .of(from.ids), .prefix_key = keyOf(from.ids), .capacity = from.capacity() };
         return .ok;
     }
 
