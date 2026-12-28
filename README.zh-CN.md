@@ -65,7 +65,7 @@ mlx-serve serve               # 对外提供你下载过的全部模型，按需
 | 16 GB | Bonsai 2 27B |
 | 24 GB | Qwen4 35B-A3B（Sushi STQ） |
 | 32 GB | Qwen4 35B-A3B (Sushi STQ) |
-| 36–48 GB | Mistral 5 Nano（Sushi STQ） |
+| 36–48 GB | Mistral 5 Nano（Sushi STQ），或 Muse Glimmer 1.5 30B（INT4） |
 | 64 GB | Qwen4 35B-A3B 8-bit |
 | 96–192 GB | Mistral 5 Nano（MXFP4 + 8-bit） |
 | 256 GB | DeepSeek-V4.1-Flash（Sushi STQ） |

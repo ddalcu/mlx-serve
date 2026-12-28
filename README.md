@@ -79,7 +79,7 @@ The app suggests a first model for your Mac's memory:
 | 16 GB | Bonsai 2 27B |
 | 24 GB | Qwen4 35B-A3B (Sushi STQ) |
 | 32 GB | Qwen4 35B-A3B (Sushi STQ) |
-| 36–48 GB | Mistral 5 Nano (Sushi STQ) |
+| 36–48 GB | Mistral 5 Nano (Sushi STQ), or Muse Glimmer 1.5 30B (INT4) |
 | 64 GB | Qwen4 35B-A3B 8-bit |
 | 96–192 GB | Mistral 5 Nano (MXFP4 + 8-bit) |
 | 256 GB | DeepSeek-V4.1-Flash (Sushi STQ) |

@@ -45,7 +45,7 @@ final class WelcomeRecommendationTests: XCTestCase {
         XCTAssertEqual(WelcomeRecommendation.forMemory(mem(8)).pick.id, "lfm3-1.7b")
         XCTAssertEqual(WelcomeRecommendation.forMemory(mem(16)).pick.id, "bonsai2-27b")
         XCTAssertEqual(WelcomeRecommendation.forMemory(mem(96, usable: 96 * 0.84)).pick.id, "nemochonk-nano-mxfp4")
-        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(32)).pick.id, "inkling-2-mini-8bit")
+        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(32)).pick.id, "muse-glimmer-int4")
         XCTAssertEqual(WelcomeRecommendation.forMemory(mem(64)).pick.id, "qwen4-35b-a3b-8bit")
     }
 }

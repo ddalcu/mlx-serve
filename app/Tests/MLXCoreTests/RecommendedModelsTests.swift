@@ -22,6 +22,7 @@ final class RecommendedModelsTests: XCTestCase {
     func testAllCatalogsIsTheUnionOfTheSections() {
         let union = RecommendedModelPick.gemmaCatalog
             + RecommendedModelPick.qwenCatalog
+            + RecommendedModelPick.museCatalog
             + RecommendedModelPick.liquidCatalog
             + RecommendedModelPick.inklingCatalog
             + RecommendedModelPick.largestCatalog
@@ -33,7 +34,7 @@ final class RecommendedModelsTests: XCTestCase {
     /// The pane draws one section per family (Gemma 4, Qwen, Liquid LFM3, Largest).
     func testEveryFamilyIsPresent() {
         let families = Set(allRecommended.map(\.family))
-        XCTAssertEqual(families, [.gemma, .qwen, .liquid, .inkling, .largest])
+        XCTAssertEqual(families, [.gemma, .qwen, .muse, .liquid, .inkling, .largest])
     }
 
     /// A family catalog can't be empty — a section with zero rows would be a
@@ -141,7 +142,7 @@ final class RecommendedModelsTests: XCTestCase {
     /// fastest model here and Flash-Next sits below it.
     func testMtpScoredPicksAreTheOnesShippingADraftHead() {
         let mtp = Set(allRecommended.filter(\.speedIsWithMtp).map(\.id))
-        XCTAssertEqual(mtp, ["bonsai2-27b", "qwen4-35b-a3b-stq",
+        XCTAssertEqual(mtp, ["bonsai2-27b", "qwen4-35b-a3b-stq", "muse-glimmer-int4",
                              "nemochonk-nano-stq", "nemochonk-nano-mxfp4", "deepseek-v41-flash-stq",
                              "deepseek-v41-flash", "deepseek-v41-flash-lossless", "inkling-2-mini-8bit"])
         XCTAssertEqual(RecommendedModelPick.qwen4_35bA3bStq.speed, allRecommended.map(\.speed).max())
@@ -186,7 +187,7 @@ final class RecommendedModelsTests: XCTestCase {
     /// point of carrying the flag.
     func testOnlyTheModelsAbsentFromTheIndexAreFlaggedEstimated() {
         let estimated = Set(allRecommended.filter(\.intelligenceIsEstimated).map(\.id))
-        XCTAssertEqual(estimated, ["bonsai2-27b", "mimo-9b", "lfm3-1.7b", "lfm3-omni-2b",
+        XCTAssertEqual(estimated, ["bonsai2-27b", "mimo-9b", "lfm3-1.7b", "lfm3-omni-2b", "muse-glimmer-int4",
                                    "inkling-2-mini-8bit", "qwen4-35b-a3b-stq", "qwen4-35b-a3b-8bit",
                                    "nemochonk-nano-stq", "nemochonk-nano-mxfp4", "deepseek-v41-flash-stq",
                                    "deepseek-v41-flash", "deepseek-v41-flash-lossless"])

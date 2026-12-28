@@ -21,6 +21,7 @@ final class WelcomeModelPicksTests: XCTestCase {
         let qwen4Eight = "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"
         let nanoStq = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw"
         let nano = "ddalcu/NemoChonk-Nano-95B-A7B-Preview-MLX-Serve-MXFP4-8bit"
+        let muse = "meta-models/Muse-Glimmer-1.5-30B-INT4"
         let inkling = "ddalcu/Inkling-2-Mini-MLX-8bit"
         let dsStq = "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw"
         let dsIq = "ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-iQ-MLX-3.0bpw"
@@ -30,8 +31,8 @@ final class WelcomeModelPicksTests: XCTestCase {
         XCTAssertEqual(ids(mac(24, usable: 16)), [qwen4Stq, bonsai, mimo])
         // A stock 32 GB Mac can hold neither Nano resident (26.1 GB) nor Inkling (23.6 GB).
         XCTAssertEqual(ids(mac(32, usable: 21.3)), [qwen4Stq, bonsai, mimo], "steps down a band")
-        XCTAssertEqual(ids(mac(36, usable: 28.1)), [nanoStq, inkling])
-        XCTAssertEqual(ids(mac(48)), [nanoStq, inkling], "52 GB and 41 GB do not fit 36")
+        XCTAssertEqual(ids(mac(36, usable: 28.1)), [nanoStq, muse, inkling])
+        XCTAssertEqual(ids(mac(48)), [nanoStq, muse, inkling], "52 GB and 41 GB do not fit 36")
         XCTAssertEqual(ids(mac(64)), [qwen4Eight])
         XCTAssertEqual(ids(mac(96)), [nano, qwen4Eight])
         XCTAssertEqual(ids(mac(128, usable: 107.5)), [nano, qwen4Eight])
@@ -54,7 +55,7 @@ final class WelcomeModelPicksTests: XCTestCase {
     /// One list drives every surface: whatever a Mac can be offered is a row of the Recommended pane.
     func testEveryOfferedPickIsARowOfTheRecommendedTable() {
         let rows = Set((RecommendedModelPick.liquidCatalog + RecommendedModelPick.qwenCatalog
-            + RecommendedModelPick.inklingCatalog
+            + RecommendedModelPick.museCatalog + RecommendedModelPick.inklingCatalog
             + RecommendedModelPick.largestCatalog).map(\.repoId))
         XCTAssertEqual(Set(RecommendedModelPick.tiers.flatMap(\.picks).map(\.repoId)), rows)
     }
