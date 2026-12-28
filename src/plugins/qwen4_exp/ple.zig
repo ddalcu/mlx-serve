@@ -95,6 +95,8 @@ pub fn advancePlePrev(entry: *SSMCacheEntry, prev: [8]u32, ids: []const u32, ctx
 
 /// Test meter: device reads of a batched tick's deferred PLE ids (one per group flush).
 pub var deferred_ple_group_syncs: u64 = 0;
+/// Test meter: chunks that took the prefetched host gather.
+pub var ple_prefetch_takes: u64 = 0;
 
 /// Host-side n-gram gather: `[B, S, ple_embed_dim]` bf16 for this chunk's
 /// token ids, advancing the token history. Serial: `entry`'s history over
@@ -440,11 +442,16 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     const emb_dim: usize = st.table.?.dim * nh;
     const host = try self.allocator.alloc(f32, n * emb_dim);
     defer self.allocator.free(host);
-    var gclk: ProfClock = if (prof.profileFwdOn()) ProfClock.init() else undefined;
     // The pool's arm is a kv-length question; `ctx.moe_seq_offset` is the pre-chunk
     // position (`cache.step` is 0 forever on a GDN trunk).
-    st.table.?.gather(rows, host, @intCast(ctx.moe_seq_offset.*));
-    if (prof.profileFwdOn()) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
+    pleGatherPacked(&st.table.?, rows, host, pk, @intCast(ctx.moe_seq_offset.*), @intCast(seq_len), "");
+}
+
+/// The table read and bf16 pack (RNE): `host` and `pk` are both `[n][emb_dim]`. No mlx calls.
+fn pleGatherPacked(table: *const qwen4_mod.NgramTable, rows: []const i64, host: []f32, pk: []u16, kv_len: u64, seq_len: usize, tag: []const u8) void {
+    var gclk: ProfClock = if (prof.profileFwdOn()) ProfClock.init() else undefined;
+    table.gather(rows, host, kv_len);
+    if (prof.profileFwdOn()) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms{s}\n", .{ seq_len, @as(f64, @floatFromInt(gclk.lap())) / 1e6, tag });
     std.debug.assert(pk.len == host.len);
     for (host, pk) |v, *o| o.* = qwen4_mod.bf16Rne(v);
 }
@@ -540,10 +547,7 @@ pub const PlePrefetch = struct {
 
     fn worker(self: *PlePrefetch) void {
         const n = self.cur_len;
-        var gclk: ProfClock = if (prof.profileFwdOn()) ProfClock.init() else undefined;
-        self.table.gather(self.rows[0 .. n * self.nh], self.host[0 .. n * self.emb_dim], self.cur_kv);
-        if (prof.profileFwdOn()) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms (async)\n", .{ n, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
-        for (self.host[0 .. n * self.emb_dim], self.pk[0 .. n * self.emb_dim]) |v, *o| o.* = qwen4_mod.bf16Rne(v);
+        pleGatherPacked(self.table, self.rows[0 .. n * self.nh], self.host[0 .. n * self.emb_dim], self.pk[0 .. n * self.emb_dim], self.cur_kv, n, " (async)");
     }
 
     pub fn start(self: *PlePrefetch, t: *Trunk, token_ids: mlx.mlx_array, prev: [8]u32, chunk_idx: usize, len_c: c_int, kv_len: u64) !void {
@@ -580,6 +584,7 @@ pub const PlePrefetch = struct {
         if (self.cur_len != n) return null;
         const capture = t.pleClaimSpecCapture(entry, n);
         _ = pleAdvanceSerial(t.qwen4.?, entry, self.ids[0..n], capture);
+        ple_prefetch_takes += 1;
         const shape = [_]c_int{ 1, len_c, @intCast(self.emb_dim) };
         return mlx.mlx_array_new_data(self.pk[0 .. n * self.emb_dim].ptr, &shape, 3, .bfloat16);
     }

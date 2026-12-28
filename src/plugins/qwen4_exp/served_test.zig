@@ -31,6 +31,7 @@ const ple_gpu = @import("ple_gpu.zig");
 const fixture = @import("fixture.zig");
 const lora = @import("../../sdk/weights/lora.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
+const ple = @import("ple.zig");
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -1553,6 +1554,55 @@ test "qwen4_exp served: stream_experts matches resident across greedy, MTP, grou
     const m: *qwen4.Model = @ptrCast(@alignCast(live.served.plugin.?.model));
     const st = m.experts.?.src.stats();
     try testing.expect(st.expert_cache_evictions > 0 and st.expert_cache_hits > 0);
+}
+
+test "qwen4_exp served: layer-major takes the prefetched PLE gather and matches the synchronous one" {
+    // Bar: chunks of 256+ tokens take the prefetch, logits and PLE history bit-equal to the synchronous gather.
+    if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const p = try Pair.openStreamed(.q4, 43, .{ .sign_head = true }, .{ .rows = 3 });
+    defer p.close();
+    const x = p.served.qwen4Trunk().?;
+    const st = x.qwen4.?;
+    // The fixture's bf16 table never prefetches: serve a 4-bit one from the host.
+    var q4 = try ple_gpu.writeFixture(4, st.hash.total_rows, st.table.?.dim, 16, 5);
+    defer q4.deinit();
+    const table = st.table;
+    const gpu = st.gpu;
+    st.table = q4.table;
+    st.gpu = null;
+    defer {
+        st.table = table;
+        st.gpu = gpu;
+    }
+
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    var prompt: [577]i32 = undefined;
+    for (&prompt, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % fixture.vocab);
+    const ids = try tokens(&g, &prompt);
+    const spans = [_]u64{ 300, 560, 577 };
+
+    var sync: Slot = undefined;
+    try sync.init(p.scfg.num_hidden_layers);
+    defer sync.deinit(&p.served);
+    var pre: Slot = undefined;
+    try pre.init(p.scfg.num_hidden_layers);
+    defer pre.deinit(&p.served);
+    // `ple_defer` keeps the gather on this thread (a streamed trunk never defers it).
+    sync.ctx.ple_defer = true;
+
+    const takes = ple.ple_prefetch_takes;
+    const want = try g.adopt(try x.forwardQwen4LayerMajor(&sync.ctx, ids, &spans, null, &.{}, null));
+    try x.evalAndSettleStreamed(&.{want});
+    try testing.expectEqual(takes, ple.ple_prefetch_takes);
+    const got = try g.adopt(try x.forwardQwen4LayerMajor(&pre.ctx, ids, &spans, null, &.{}, null));
+    try x.evalAndSettleStreamed(&.{got});
+    try testing.expectEqual(takes + 2, ple.ple_prefetch_takes);
+    try ops.expectBitEqual(got, want);
+    for (sync.ssm, pre.ssm) |s, q| {
+        try testing.expectEqual(s.ple_prev_valid, q.ple_prev_valid);
+        try testing.expectEqualSlices(u32, &s.ple_prev, &q.ple_prev);
+    }
 }
 
 test "qwen4_exp served: forwardQwen4LayerMajor matches chunked forwardQwen4With across logits, hidden and SSM state" {

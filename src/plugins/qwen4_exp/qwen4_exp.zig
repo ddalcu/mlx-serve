@@ -552,7 +552,8 @@ pub const NgramTable = struct {
         self.calibrate(.load);
     }
 
-    /// Only the inference thread may use the reader pool or update its measured policy.
+    /// One gather at a time (the inference thread's, or the `PlePrefetch` worker it joins) may use
+    /// the reader pool or update its measured policy.
     fn refreshAfterWarm(self: *const NgramTable, rows: usize, kv_len: u64) void {
         const p = self.pool orelse return;
         if (plePrefillPrefetchMode() != .kv_gated) return;
