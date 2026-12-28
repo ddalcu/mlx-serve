@@ -49,7 +49,7 @@ curl http://localhost:11234/v1/responses \
 
 ## Splash 与 MLX
 
-在 M3 及更新机型且 macOS 26.4+ 上，受支持系列（Qwen4、Qwen3.8-Flash-Next、Qwen3.8-27B、Qwen3.6-35B、Qwen3.5-122B、Muse-Glimmer 1.5、Inkling 2 Mini、Flint）的模型，如果磁盘上有它的 DFlash2 草稿模型，就运行在 Splash 上。Splash 会用指明功能名称的 400 拒绝以下请求：JSON 模式与 JSON schema（`response_format`、Ollama `format`）、强制 `tool_choice`、`logprobs`、视频与音频输入，以及嵌入。要使用这些功能，请让模型运行在 MLX 上：在应用的模型设置中选择 `MLX (GPU)`（`model-settings.json` 中的 `"engine": "mlx"`），或用 `--no-splash` 启动服务器。
+在 M3 及更新机型且 macOS 26.4+ 上，受支持系列（Qwen4-35B、Qwen3.8-27B、Qwen3.6-35B、Qwen3.5-122B、Muse-Glimmer 1.5）的模型，如果磁盘上有它的 DFlash2 草稿模型，就运行在 Splash 上。Splash 会用指明功能名称的 400 拒绝以下请求：JSON 模式与 JSON schema（`response_format`、Ollama `format`）、强制 `tool_choice`、`logprobs`、视频与音频输入，以及嵌入。要使用这些功能，请让模型运行在 MLX 上：在应用的模型设置中选择 `MLX (GPU)`（`model-settings.json` 中的 `"engine": "mlx"`），或用 `--no-splash` 启动服务器。
 
 ## Ollama API
 

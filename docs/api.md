@@ -153,7 +153,7 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 
 ## Splash and MLX
 
-On M3 and later with macOS 26.4+, a model of a supported family (Qwen4, Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B, Muse-Glimmer 1.5, Inkling 2 Mini, Flint) with its DFlash2 draft on disk runs on Splash. Splash refuses these with a 400 that names the feature: JSON mode and JSON schemas (`response_format`, Ollama `format`), a forced `tool_choice`, `logprobs`, video and audio input, and embeddings. To use them, run the model on MLX: pick `MLX (GPU)` in the app's Model Settings (`"engine": "mlx"` in `model-settings.json`), or start the server with `--no-splash`.
+On M3 and later with macOS 26.4+, a model of a supported family (Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B, Muse-Glimmer 1.5) with its DFlash2 draft on disk runs on Splash. Splash refuses these with a 400 that names the feature: JSON mode and JSON schemas (`response_format`, Ollama `format`), a forced `tool_choice`, `logprobs`, video and audio input, and embeddings. To use them, run the model on MLX: pick `MLX (GPU)` in the app's Model Settings (`"engine": "mlx"` in `model-settings.json`), or start the server with `--no-splash`.
 
 ## Ollama API
 

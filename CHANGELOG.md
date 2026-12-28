@@ -4,7 +4,7 @@
 
 ### Highlights
 
-- **Splash, a second engine for Apple Silicon.** On M3 and later with macOS 26.4+, eight model families (Qwen4, Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B, Muse-Glimmer 1.5, Inkling 2 Mini and Flint) run on Splash when a DFlash2 draft is on disk. Qwen4-35B on an M5 Ultra read a 6,400-token prompt about **3.5x faster** and counted out numbers about **1.8x faster** than on MLX; ordinary prose gains far less.
+- **Splash, a second engine for Apple Silicon.** On M3 and later with macOS 26.4+, Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B and Muse-Glimmer 1.5 run on Splash when their DFlash2 draft is on disk. Qwen4-35B on an M5 Ultra read a 6,400-token prompt about **3.5x faster** and counted out numbers about **1.8x faster** than on MLX; ordinary prose gains far less.
 - **New speech.** Phonon and Supertonic 3 voices, a live microphone conversation API, live face, head and body motion from speech, and system-wide dictation in the app. Phonon speaks on the CPU, so 12 listeners cost a running chat about 3% of its speed instead of 14%.
 - **Photo to 3D in seconds** with FLiTo Gaussian splats (research and non-commercial use only).
 - **Share one prompt cache between machines** through Valkey or Redis (trusted networks only), size it per model while the server runs, and partition it with `X-Cache-Group`.
