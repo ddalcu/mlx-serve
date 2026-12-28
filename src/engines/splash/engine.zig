@@ -167,23 +167,27 @@ const State = struct {
     family: families.Family,
     host: abi.Host,
     caps: abi.Caps,
-    eos: []u32,
+    exit_ms: u32,
+    eos: []u32 = &.{},
     startup_buf: [192]u8 = undefined,
-    startup_len: usize = 0,
 
-    write_mu: std.Io.Mutex = .init,
-    write_buf: std.ArrayList(u8) = .empty,
-
+    /// Guards the fields up to `reaped`.
     mu: std.Io.Mutex = .init,
     active: std.AutoHashMapUnmanaged(u64, LiveReq) = .empty,
+    /// Frames for the writer thread, which alone writes the pipe: no caller waits on a busy child.
+    outbox: std.ArrayList([]u8) = .empty,
+    outbox_cond: std.Io.Condition = .init,
     closing: bool = false,
     unhealthy: bool = false,
+    reaped: bool = false,
 
     resident_bytes: std.atomic.Value(u64) = .init(0),
+    status_seen: std.atomic.Value(bool) = .init(false),
     next_salt: std.atomic.Value(u64) = .init(1),
     next_corr: std.atomic.Value(u64) = .init(1),
 
     reader_thread: ?std.Thread = null,
+    writer_thread: ?std.Thread = null,
     stderr_thread: ?std.Thread = null,
 };
 
@@ -191,9 +195,18 @@ fn stateOf(h: *anyopaque) *State {
     return @ptrCast(@alignCast(h));
 }
 
-fn readExact(file: std.Io.File, io: std.Io, buf: []u8) !void {
+/// Fails after `ms` without a byte to read (-1 = no limit).
+fn waitReadable(file: std.Io.File, ms: i32) !void {
+    if (comptime builtin.os.tag != .macos) return;
+    if (ms < 0) return;
+    var fds = [_]std.posix.pollfd{.{ .fd = file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&fds, ms) == 0) return error.Timeout;
+}
+
+fn readExact(file: std.Io.File, io: std.Io, buf: []u8, silence_ms: i32) !void {
     var off: usize = 0;
     while (off < buf.len) {
+        try waitReadable(file, silence_ms);
         const n = try file.readStreaming(io, &.{buf[off..]});
         if (n == 0) return error.EndOfStream;
         off += n;
@@ -209,13 +222,13 @@ fn writeAll(file: std.Io.File, io: std.Io, data: []const u8) !void {
     }
 }
 
-fn readOneFrame(file: std.Io.File, io: std.Io, payload_buf: *std.ArrayList(u8)) !proto.Header {
+fn readOneFrame(file: std.Io.File, io: std.Io, payload_buf: *std.ArrayList(u8), silence_ms: i32) !proto.Header {
     var hbuf: [proto.HEADER_BYTES]u8 = undefined;
-    try readExact(file, io, &hbuf);
+    try readExact(file, io, &hbuf, silence_ms);
     const hdr = try proto.decodeHeader(&hbuf);
     const len: usize = @intCast(hdr.payload_len);
     try payload_buf.resize(gpa, len);
-    if (len > 0) try readExact(file, io, payload_buf.items);
+    if (len > 0) try readExact(file, io, payload_buf.items, silence_ms);
     return hdr;
 }
 
@@ -242,6 +255,45 @@ fn stderrPump(st: *State) void {
     if (line.items.len > 0) st.host.log(st.host.ctx, 1, abi.span(u8, line.items));
 }
 
+/// SIGKILL, unless already reaped: its pid may be another process's by then.
+fn killChild(st: *State) void {
+    if (comptime builtin.os.tag != .macos) return;
+    st.mu.lockUncancelable(st.io);
+    defer st.mu.unlock(st.io);
+    if (!st.reaped) if (st.child.id) |pid| {
+        _ = std.c.kill(pid, .KILL);
+    };
+}
+
+/// Waits for the child to exit, killing it after `ms`, and reaps it.
+fn reapWithin(st: *State, ms: u32) void {
+    if (comptime builtin.os.tag != .macos) return;
+    const pid = st.child.id orelse return;
+    var waited: u32 = 0;
+    while (true) : (waited +|= 10) {
+        st.mu.lockUncancelable(st.io);
+        if (std.c.waitpid(pid, null, std.c.W.NOHANG) != 0) {
+            st.reaped = true;
+        } else if (waited >= ms) {
+            _ = std.c.kill(pid, .KILL);
+        }
+        const reaped = st.reaped;
+        st.mu.unlock(st.io);
+        if (reaped) return;
+        st.io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+}
+
+/// The native process is lost: it is killed and every request fails; `alive` then has the host load it again.
+fn lose(st: *State, comptime why: []const u8) void {
+    st.mu.lockUncancelable(st.io);
+    const closing = st.closing;
+    st.mu.unlock(st.io);
+    if (closing) return;
+    killChild(st);
+    failAllActive(st, why);
+}
+
 fn failAllActive(st: *State, comptime why: []const u8) void {
     var drained: std.ArrayList(struct { id: u64, sink: abi.Sink }) = .empty;
     defer drained.deinit(gpa);
@@ -253,6 +305,7 @@ fn failAllActive(st: *State, comptime why: []const u8) void {
         drained.append(gpa, .{ .id = e.key_ptr.*, .sink = e.value_ptr.sink }) catch {};
     }
     st.active.clearRetainingCapacity();
+    st.outbox_cond.broadcast(st.io);
     st.mu.unlock(st.io);
 
     const ev: abi.Event = .{
@@ -263,11 +316,38 @@ fn failAllActive(st: *State, comptime why: []const u8) void {
     for (drained.items) |item| _ = item.sink.event(item.sink.ctx, item.id, &ev);
 }
 
+/// Hands `frame` (owned, freed on failure) to the writer; caller holds `mu`.
+fn pushLocked(st: *State, frame: []u8) !void {
+    st.outbox.append(gpa, frame) catch |err| {
+        gpa.free(frame);
+        return err;
+    };
+    st.outbox_cond.signal(st.io);
+}
+
 fn sendControl(st: *State, frame_type: proto.FrameType, value: u64) void {
-    const frame = proto.encodeU64Frame(frame_type, value);
-    st.write_mu.lockUncancelable(st.io);
-    defer st.write_mu.unlock(st.io);
-    if (st.child.stdin) |f| writeAll(f, st.io, &frame) catch {};
+    const frame = gpa.dupe(u8, &proto.encodeU64Frame(frame_type, value)) catch return;
+    st.mu.lockUncancelable(st.io);
+    defer st.mu.unlock(st.io);
+    pushLocked(st, frame) catch {};
+}
+
+/// Writes queued frames until the engine closes, then closes the pipe: end of input asks Splash to exit.
+fn writerLoop(st: *State) void {
+    const stdin = st.child.stdin orelse return;
+    st.mu.lockUncancelable(st.io);
+    while (true) {
+        while (st.outbox.items.len == 0 and !st.closing and !st.unhealthy) st.outbox_cond.waitUncancelable(st.io, &st.mu);
+        if (st.outbox.items.len == 0) break;
+        const frame = st.outbox.orderedRemove(0);
+        st.mu.unlock(st.io);
+        const sent = writeAll(stdin, st.io, frame);
+        gpa.free(frame);
+        sent catch lose(st, "Splash pipe write failed");
+        st.mu.lockUncancelable(st.io);
+    }
+    st.mu.unlock(st.io);
+    stdin.close(st.io);
 }
 
 fn readerLoop(st: *State) void {
@@ -278,20 +358,16 @@ fn readerLoop(st: *State) void {
     defer scratch.deinit(gpa);
 
     while (true) {
-        const hdr = readOneFrame(stdout, st.io, &payload) catch |err| {
+        const hdr = readOneFrame(stdout, st.io, &payload, -1) catch |err| {
             st.mu.lockUncancelable(st.io);
             const closing = st.closing;
             st.mu.unlock(st.io);
-            if (!closing) {
-                log.err("[splash] native transport read ended: {s}\n", .{@errorName(err)});
-                failAllActive(st, "Splash native process exited unexpectedly");
-            }
-            return;
+            if (!closing) log.err("[splash] native transport read ended: {s}\n", .{@errorName(err)});
+            return lose(st, "Splash native process exited unexpectedly");
         };
         const ev = proto.decodeEvent(hdr.frame_type, payload.items, &scratch, gpa) catch |err| {
             log.err("[splash] protocol decode error: {s}\n", .{@errorName(err)});
-            failAllActive(st, "Splash protocol decode error");
-            return;
+            return lose(st, "Splash protocol decode error");
         };
         switch (ev) {
             .start => |s| {
@@ -321,29 +397,16 @@ fn readerLoop(st: *State) void {
                 }
             },
             .pixels_request => |pr| {
-                const SpanSlice = struct { idx: u32, pixels: []const u8 };
-                var to_send: std.ArrayList(SpanSlice) = .empty;
-                defer to_send.deinit(gpa);
                 st.mu.lockUncancelable(st.io);
-                if (st.active.getPtr(pr.request_id)) |r| {
-                    for (pr.spans) |idx| {
-                        if (idx < r.span_pixels.len) {
-                            to_send.append(gpa, .{ .idx = idx, .pixels = r.span_pixels[idx] }) catch {};
-                        }
-                    }
-                }
+                if (st.active.getPtr(pr.request_id)) |r| for (pr.spans) |idx| {
+                    if (idx >= r.span_pixels.len) continue;
+                    var frame: std.ArrayList(u8) = .empty;
+                    defer frame.deinit(gpa);
+                    proto.appendImagePixelsFrame(gpa, &frame, pr.request_id, idx, r.span_pixels[idx]) catch continue;
+                    const owned = frame.toOwnedSlice(gpa) catch continue;
+                    pushLocked(st, owned) catch {};
+                };
                 st.mu.unlock(st.io);
-                // Safe without holding st.mu: `span_pixels` is only freed on `.done`/`.err` in this thread
-                // or in `close` after joining this thread.
-                for (to_send.items) |item| {
-                    st.write_mu.lockUncancelable(st.io);
-                    st.write_buf.clearRetainingCapacity();
-                    const enc_ok = if (proto.appendImagePixelsFrame(gpa, &st.write_buf, pr.request_id, item.idx, item.pixels)) true else |_| false;
-                    if (enc_ok) {
-                        if (st.child.stdin) |f| writeAll(f, st.io, st.write_buf.items) catch {};
-                    }
-                    st.write_mu.unlock(st.io);
-                }
             },
             .tokens => |t| {
                 var sink_opt: ?abi.Sink = null;
@@ -416,11 +479,13 @@ fn readerLoop(st: *State) void {
                     }
                 } else {
                     log.err("[splash] engine error ({s}): {s}\n", .{ e.code, e.message });
-                    failAllActive(st, "Splash engine unhealthy");
-                    return;
+                    return lose(st, "Splash engine unhealthy");
                 }
             },
-            .status_json => |sj| updateResidentFromStatus(st, sj.json),
+            .status_json => |sj| {
+                updateResidentFromStatus(st, sj.json);
+                st.status_seen.store(true, .release);
+            },
             else => {},
         }
     }
@@ -447,8 +512,6 @@ fn updateResidentFromStatus(st: *State, json: []const u8) void {
 
 fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const dir = abi.items(u8, o.model_dir);
-    const cfg = abi.items(u8, o.config_json);
     const bin = families.findBinary(io, gpa) orelse {
         out.* = abi.Verdict.refuse(.unsupported, "Splash binary not staged");
         return null;
@@ -458,6 +521,23 @@ fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*a
         out.* = abi.Verdict.refuse(.unsupported, "Splash requires macOS 26.4+ on M3+");
         return null;
     }
+    return openBinary(bin, o, info, out, .{});
+}
+
+/// Deadlines on the native process.
+const Limits = struct {
+    /// The longest silence while it loads before the load is given up.
+    ready_silence_ms: i32 = 600_000,
+    /// How long it may take to report its memory after Ready.
+    status_ms: u32 = 30_000,
+    /// How long it may take to exit once its input closes before it is killed.
+    exit_ms: u32 = 10_000,
+};
+
+fn openBinary(bin: []const u8, o: *const abi.Open, info: *abi.Info, out: *abi.Verdict, limits: Limits) ?*anyopaque {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = abi.items(u8, o.model_dir);
+    const cfg = abi.items(u8, o.config_json);
     const fam = families.matchDir(io, gpa, dir, cfg) orelse {
         out.* = abi.Verdict.refuse(.unsupported, "model architecture is not served by Splash");
         return null;
@@ -531,6 +611,8 @@ fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*a
         argv.appendSlice(gpa, &.{ "--ple-memory", ple_arg }) catch return failAlloc(out);
     }
 
+    var environ = families.childEnviron(gpa) catch return failAlloc(out);
+    defer environ.deinit();
     const st = gpa.create(State) catch return failAlloc(out);
     st.* = .{
         .threaded = std.Io.Threaded.init(gpa, .{}),
@@ -545,7 +627,7 @@ fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*a
             .drafts = true,
             .prefix_cache = true,
         },
-        .eos = &.{},
+        .exit_ms = limits.exit_ms,
     };
     st.io = st.threaded.io();
     st.child = std.process.spawn(st.io, .{
@@ -553,6 +635,7 @@ fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*a
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
+        .environ_map = &environ,
     }) catch {
         st.threaded.deinit();
         gpa.destroy(st);
@@ -565,72 +648,30 @@ fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*a
     // Pump stderr on its own thread while waiting for Ready so Splash never stalls on a full pipe.
     st.stderr_thread = std.Thread.spawn(.{}, stderrPump, .{st}) catch null;
 
-    // Wait for Warming* -> Ready | StartFailed.
-    var payload: std.ArrayList(u8) = .empty;
-    defer payload.deinit(gpa);
-    var scratch: std.ArrayList(u32) = .empty;
-    defer scratch.deinit(gpa);
-    var ready_ev: ?proto.Ready = null;
-    var warm_total_sent = false;
-    var warm_done: u32 = 0;
-
-    while (ready_ev == null) {
-        const hdr = readOneFrame(st.child.stdout.?, st.io, &payload) catch {
-            out.* = abi.Verdict.refuse(.failed, "Splash exited before reporting ready");
-            teardownFailedOpen(st);
-            return null;
-        };
-        const ev = proto.decodeEvent(hdr.frame_type, payload.items, &scratch, gpa) catch {
-            out.* = abi.Verdict.refuse(.failed, "Splash sent invalid startup frame");
-            teardownFailedOpen(st);
-            return null;
-        };
-        switch (ev) {
-            .warming => |w| {
-                if (st.host.progress) |pf| {
-                    if (!warm_total_sent and w.steps > 0) {
-                        pf(st.host.ctx, .load_total, @intCast(w.steps));
-                        warm_total_sent = true;
-                    }
-                    if (w.steps_done > warm_done) {
-                        pf(st.host.ctx, .load_done, @intCast(w.steps_done - warm_done));
-                        warm_done = w.steps_done;
-                    }
-                }
-            },
-            .ready => |r| {
-                st.eos = gpa.dupe(u32, r.stop_tokens) catch {
-                    teardownFailedOpen(st);
-                    return failAlloc(out);
-                };
-                ready_ev = r;
-            },
-            .start_failed => |sf| {
-                log.err("[splash] start failed (kind={d}): {s}\n", .{ sf.kind, sf.message });
-                out.* = abi.Verdict.refuse(.failed, "Splash refused model start");
-                teardownFailedOpen(st);
-                return null;
-            },
-            else => {},
-        }
-    }
-
-    const r = ready_ev.?;
-    st.caps.images = r.vision;
-    st.reader_thread = std.Thread.spawn(.{}, readerLoop, .{st}) catch {
-        out.* = abi.Verdict.refuse(.failed, "failed to start Splash reader thread");
-        teardownFailedOpen(st);
+    const r = awaitReady(st, limits.ready_silence_ms, out) orelse {
+        destroy(st);
         return null;
     };
+    st.caps.images = r.vision;
+    st.writer_thread = std.Thread.spawn(.{}, writerLoop, .{st}) catch null;
+    st.reader_thread = std.Thread.spawn(.{}, readerLoop, .{st}) catch null;
+    if (st.writer_thread == null or st.reader_thread == null) {
+        out.* = abi.Verdict.refuse(.failed, "failed to start Splash's pipe threads");
+        destroy(st);
+        return null;
+    }
 
-    // Ask once for live memory accounting.
+    // The host bills `memory` as soon as the model is published: wait for Splash's own figure.
     sendControl(st, .status_request, st.next_corr.fetchAdd(1, .monotonic));
+    var waited: u32 = 0;
+    while (!st.status_seen.load(.acquire) and alive(st) and waited < limits.status_ms) : (waited += 5) {
+        st.io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
 
     const vis_str: []const u8 = if (r.vision) " · vision" else "";
     const startup = std.fmt.bufPrint(&st.startup_buf, "Splash ({s}) · DFlash2{s} · ctx {d} · max_concurrent {d}", .{
         fam.name(), vis_str, r.max_context, r.max_concurrent,
     }) catch "Splash (Metal 4 + DFlash2)";
-    st.startup_len = startup.len;
 
     info.* = .{
         .name = abi.span(u8, "splash"),
@@ -641,10 +682,60 @@ fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*a
         .max_concurrent = r.max_concurrent,
         .embedding_dims = 0,
         .eos = abi.span(u32, st.eos),
-        .startup = abi.span(u8, st.startup_buf[0..st.startup_len]),
+        .startup = abi.span(u8, startup),
         .vocab_size = r.vocab_size,
     };
     return st;
+}
+
+const Ready = struct { vision: bool, max_context: u32, max_concurrent: u32, vocab_size: u32 };
+
+/// Reads `Warming`* up to `Ready`; null with `out` set when Splash refuses, dies or stays silent.
+fn awaitReady(st: *State, silence_ms: i32, out: *abi.Verdict) ?Ready {
+    var payload: std.ArrayList(u8) = .empty;
+    defer payload.deinit(gpa);
+    var scratch: std.ArrayList(u32) = .empty;
+    defer scratch.deinit(gpa);
+    var warm_total_sent = false;
+    var warm_done: u32 = 0;
+    while (true) {
+        const hdr = readOneFrame(st.child.stdout.?, st.io, &payload, silence_ms) catch |err| {
+            out.* = if (err == error.Timeout)
+                abi.Verdict.refuse(.failed, "Splash went silent while loading")
+            else
+                abi.Verdict.refuse(.failed, "Splash exited before reporting ready");
+            return null;
+        };
+        const ev = proto.decodeEvent(hdr.frame_type, payload.items, &scratch, gpa) catch {
+            out.* = abi.Verdict.refuse(.failed, "Splash sent invalid startup frame");
+            return null;
+        };
+        switch (ev) {
+            .warming => |w| if (st.host.progress) |pf| {
+                if (!warm_total_sent and w.steps > 0) {
+                    pf(st.host.ctx, .load_total, @intCast(w.steps));
+                    warm_total_sent = true;
+                }
+                if (w.steps_done > warm_done) {
+                    pf(st.host.ctx, .load_done, @intCast(w.steps_done - warm_done));
+                    warm_done = w.steps_done;
+                }
+            },
+            .ready => |r| {
+                st.eos = gpa.dupe(u32, r.stop_tokens) catch {
+                    out.* = abi.Verdict.refuse(.failed, "OutOfMemory");
+                    return null;
+                };
+                return .{ .vision = r.vision, .max_context = r.max_context, .max_concurrent = r.max_concurrent, .vocab_size = r.vocab_size };
+            },
+            .start_failed => |sf| {
+                log.err("[splash] start failed (kind={d}): {s}\n", .{ sf.kind, sf.message });
+                out.* = abi.Verdict.refuse(.failed, "Splash refused model start");
+                return null;
+            },
+            else => {},
+        }
+    }
 }
 
 fn failAlloc(out: *abi.Verdict) ?*anyopaque {
@@ -652,51 +743,34 @@ fn failAlloc(out: *abi.Verdict) ?*anyopaque {
     return null;
 }
 
-fn teardownFailedOpen(st: *State) void {
+/// Ends the process (a clean exit where it takes one within `exit_ms`), fails what is left and frees `st`.
+fn destroy(st: *State) void {
+    st.mu.lockUncancelable(st.io);
     st.closing = true;
-    if (st.child.stdin) |f| {
-        f.close(st.io);
-        st.child.stdin = null;
-    }
-    st.child.kill(st.io);
+    st.outbox_cond.broadcast(st.io);
+    st.mu.unlock(st.io);
+    // The writer closes the pipe once drained; without one it is closed here.
+    if (st.writer_thread == null) if (st.child.stdin) |f| f.close(st.io);
+    reapWithin(st, st.exit_ms);
+    if (st.writer_thread) |t| t.join();
+    if (st.reader_thread) |t| t.join();
     if (st.stderr_thread) |t| t.join();
+    if (st.child.stdout) |f| f.close(st.io);
+    if (st.child.stderr) |f| f.close(st.io);
+
+    failAllActive(st, "engine closed");
     families.removeAssembly(st.io, st.assembly_dir);
     gpa.free(st.assembly_dir);
     gpa.free(st.eos);
-    st.write_buf.deinit(gpa);
+    for (st.outbox.items) |frame| gpa.free(frame);
+    st.outbox.deinit(gpa);
     st.active.deinit(gpa);
     st.threaded.deinit();
     gpa.destroy(st);
 }
 
 fn close(h: *anyopaque) callconv(.c) void {
-    const st = stateOf(h);
-    st.mu.lockUncancelable(st.io);
-    st.closing = true;
-    st.mu.unlock(st.io);
-
-    // Closing stdin requests a clean EOF shutdown in Splash (`FdTransport`).
-    st.write_mu.lockUncancelable(st.io);
-    if (st.child.stdin) |f| {
-        f.close(st.io);
-        st.child.stdin = null;
-    }
-    st.write_mu.unlock(st.io);
-
-    if (st.reader_thread) |t| t.join();
-    _ = st.child.wait(st.io) catch {
-        st.child.kill(st.io);
-    };
-    if (st.stderr_thread) |t| t.join();
-
-    failAllActive(st, "engine closed");
-    families.removeAssembly(st.io, st.assembly_dir);
-    gpa.free(st.assembly_dir);
-    gpa.free(st.eos);
-    st.write_buf.deinit(gpa);
-    st.active.deinit(gpa);
-    st.threaded.deinit();
-    gpa.destroy(st);
+    destroy(stateOf(h));
 }
 
 fn nowUnixMicros(io: std.Io) u64 {
@@ -762,18 +836,6 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
         }
     }
 
-    st.mu.lockUncancelable(st.io);
-    if (st.closing or st.unhealthy) {
-        st.mu.unlock(st.io);
-        return abi.Verdict.refuse(.failed, "Splash engine is closed or unhealthy");
-    }
-    st.active.put(gpa, id, live) catch {
-        st.mu.unlock(st.io);
-        return abi.Verdict.refuse(.failed, "OutOfMemory");
-    };
-    pixels_owned = true;
-    st.mu.unlock(st.io);
-
     const now_us = nowUnixMicros(st.io);
     const budget_us: u64 = 3600 * 1_000_000;
     var flags: u32 = proto.RequestFlags.return_progress;
@@ -786,10 +848,10 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
     const rep = if (r.sampling.repeat_penalty > 0.0) r.sampling.repeat_penalty else 1.0;
     const seed: u64 = if (r.sampling.seeded) r.sampling.seed else st.next_salt.fetchAdd(1, .monotonic) ^ now_us;
 
-    st.write_mu.lockUncancelable(st.io);
-    defer st.write_mu.unlock(st.io);
-    st.write_buf.clearRetainingCapacity();
-    proto.appendRequestFrame(gpa, &st.write_buf, .{
+    // The frame holds the request's copy, so nothing reads `r` once a sink can be called.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    proto.appendRequestFrame(gpa, &buf, .{
         .request_id = id,
         .priority = if (r.background) .background else .normal,
         .absolute_deadline_unix_micros = now_us + budget_us,
@@ -808,34 +870,25 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
         .flags = flags,
         .cache_salt_lo = salt_lo,
         .cache_salt_hi = salt_hi,
-    }) catch {
-        st.mu.lockUncancelable(st.io);
-        if (st.active.fetchRemove(id)) |kv| {
-            var val = kv.value;
-            val.freeSpanPixels();
-        }
-        st.mu.unlock(st.io);
+    }) catch return abi.Verdict.refuse(.failed, "OutOfMemory");
+    const frame = buf.toOwnedSlice(gpa) catch return abi.Verdict.refuse(.failed, "OutOfMemory");
+
+    // A refusal means no sink call: the request is in `active` only if its frame is queued.
+    st.mu.lockUncancelable(st.io);
+    defer st.mu.unlock(st.io);
+    if (st.closing or st.unhealthy) {
+        gpa.free(frame);
+        return abi.Verdict.refuse(.failed, "Splash engine is closed or unhealthy");
+    }
+    st.active.put(gpa, id, live) catch {
+        gpa.free(frame);
         return abi.Verdict.refuse(.failed, "OutOfMemory");
     };
-
-    const stdin = st.child.stdin orelse {
-        st.mu.lockUncancelable(st.io);
-        if (st.active.fetchRemove(id)) |kv| {
-            var val = kv.value;
-            val.freeSpanPixels();
-        }
-        st.mu.unlock(st.io);
-        return abi.Verdict.refuse(.failed, "Splash stdin closed");
+    pushLocked(st, frame) catch {
+        _ = st.active.remove(id);
+        return abi.Verdict.refuse(.failed, "OutOfMemory");
     };
-    writeAll(stdin, st.io, st.write_buf.items) catch {
-        st.mu.lockUncancelable(st.io);
-        if (st.active.fetchRemove(id)) |kv| {
-            var val = kv.value;
-            val.freeSpanPixels();
-        }
-        st.mu.unlock(st.io);
-        return abi.Verdict.refuse(.failed, "Splash pipe write failed");
-    };
+    pixels_owned = true;
     return .{};
 }
 
@@ -860,6 +913,13 @@ fn status(h: *anyopaque, out: *abi.Status) callconv(.c) void {
 fn memory(h: *anyopaque, out: *abi.Memory) callconv(.c) void {
     const st = stateOf(h);
     out.* = .{ .active = st.resident_bytes.load(.monotonic) };
+}
+
+fn alive(h: *anyopaque) callconv(.c) bool {
+    const st = stateOf(h);
+    st.mu.lockUncancelable(st.io);
+    defer st.mu.unlock(st.io);
+    return !st.unhealthy;
 }
 
 fn trim(h: *anyopaque, _: u64) callconv(.c) u64 {
@@ -890,6 +950,7 @@ test "splash: mediaRows reports family-specific merged tokens when vision is act
     try testing.expectEqual(@as(u32, 0), mediaRows(&st, &m));
 }
 
+
 test "splash: updateResidentFromStatus parses memory JSON" {
     var st: State = undefined;
     st.resident_bytes = .init(0);
@@ -915,4 +976,194 @@ test "splash: trimAtEos strips trailing and mid-batch EOS tokens and respects ig
     const r4 = trimAtEos(&.{ 19, 248046 }, &.{});
     try testing.expect(!r4.hit_eos);
     try testing.expectEqualSlices(u32, &.{ 19, 248046 }, r4.emit);
+}
+
+// ── the native process, faked (src/testing/fake_splash.py) ──
+
+const TEST_LIMITS: Limits = .{ .ready_silence_ms = 5_000, .status_ms = 5_000, .exit_ms = 1_000 };
+
+const Fake = struct {
+    tmp: testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    bin: []const u8 = "",
+    model: []const u8 = "",
+    settings: []const u8 = "",
+    handle: ?*anyopaque = null,
+    info: abi.Info = undefined,
+    host: abi.Host = .{ .ctx = undefined, .log = hostLog, .wake = hostWake },
+    mu: std.Io.Mutex = .init,
+    finished: std.ArrayList(struct { id: u64, reason: abi.Reason }) = .empty,
+    tokens: std.ArrayList(u32) = .empty,
+
+    fn hostLog(_: *anyopaque, _: u8, _: abi.Str) callconv(.c) void {}
+    fn hostWake(_: *anyopaque) callconv(.c) void {}
+
+    fn event(ctx: *anyopaque, id: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+        const f: *Fake = @ptrCast(@alignCast(ctx));
+        f.mu.lockUncancelable(testing.io);
+        defer f.mu.unlock(testing.io);
+        switch (ev.kind) {
+            .tokens => f.tokens.appendSlice(testing.allocator, abi.items(u32, ev.tokens)) catch {},
+            .finished => f.finished.append(testing.allocator, .{ .id = id, .reason = ev.reason }) catch {},
+            else => {},
+        }
+        return .go;
+    }
+
+    /// A model dir the fake reads its `script` from, beside a draft and the fake binary.
+    fn init(f: *Fake, script: []const u8) !void {
+        if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+        f.* = .{ .tmp = testing.tmpDir(.{}), .arena = .init(testing.allocator) };
+        const a = f.arena.allocator();
+        const io = testing.io;
+        try f.tmp.dir.createDirPath(io, "model");
+        try f.tmp.dir.createDirPath(io, "draft");
+        try f.tmp.dir.writeFile(io, .{ .sub_path = "splash", .data = @embedFile("../../testing/fake_splash.py"), .flags = .{ .permissions = .executable_file } });
+        try f.tmp.dir.writeFile(io, .{ .sub_path = "model/config.json", .data = "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"model_type\":\"qwen4_moe_text\",\"hidden_size\":2048,\"num_hidden_layers\":40,\"num_experts\":256,\"vocab_size\":248320}}" });
+        try f.tmp.dir.writeFile(io, .{ .sub_path = "model/fake.json", .data = script });
+        try f.tmp.dir.writeFile(io, .{ .sub_path = "draft/config.json", .data = "{}" });
+        try f.tmp.dir.writeFile(io, .{ .sub_path = "draft/model.safetensors", .data = "x" });
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const base = try a.dupe(u8, buf[0..try f.tmp.dir.realPath(io, &buf)]);
+        f.bin = try std.fs.path.join(a, &.{ base, "splash" });
+        f.model = try std.fs.path.join(a, &.{ base, "model" });
+        f.settings = try std.json.Stringify.valueAlloc(a, Settings{ .drafter = try std.fs.path.join(a, &.{ base, "draft" }) }, .{});
+    }
+
+    fn deinit(f: *Fake) void {
+        if (f.handle) |h| close(h);
+        f.finished.deinit(testing.allocator);
+        f.tokens.deinit(testing.allocator);
+        f.arena.deinit();
+        f.tmp.cleanup();
+    }
+
+    fn open_(f: *Fake, context: u32, budget: u64, limits: Limits) !void {
+        const o: abi.Open = .{ .model_dir = .of(f.model), .model_type = .{}, .config_json = .{}, .context = context, .max_concurrent = 4, .memory_budget = budget, .settings_json = .of(f.settings), .options_json = .{}, .host = &f.host };
+        var v: abi.Verdict = .{};
+        f.handle = openBinary(f.bin, &o, &f.info, &v, limits) orelse return error.OpenRefused;
+    }
+
+    fn request(f: *Fake, id: u64, prompt: []const u32, eos: []const u32) abi.Verdict {
+        const r: abi.Request = .{ .prompt = abi.span(u32, prompt), .max_tokens = 16, .eos = abi.span(u32, eos) };
+        return submit(f.handle.?, id, &r, .{ .ctx = f, .event = event });
+    }
+
+    fn finishedCount(f: *Fake) usize {
+        f.mu.lockUncancelable(testing.io);
+        defer f.mu.unlock(testing.io);
+        return f.finished.items.len;
+    }
+
+    fn waitFinished(f: *Fake, n: usize) !void {
+        for (0..1000) |_| {
+            if (f.finishedCount() >= n) return;
+            try testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.NeverFinished;
+    }
+
+    /// What the fake recorded of how it was started.
+    fn seen(f: *Fake) !Seen {
+        const a = f.arena.allocator();
+        const bytes = try f.tmp.dir.readFileAlloc(testing.io, "model/seen.json", a, .limited(1 << 20));
+        return std.json.parseFromSliceLeaky(Seen, a, bytes, .{});
+    }
+};
+
+const Seen = struct { argv: []const []const u8, env: []const []const u8, pid: i64 };
+
+fn msSince(start: std.Io.Timestamp) i64 {
+    return start.untilNow(testing.io, .awake).toMilliseconds();
+}
+
+test "splash process: a request runs to its tokens and one terminator" {
+    var f: Fake = undefined;
+    try f.init("{\"tokens\":[11,12,7]}");
+    defer f.deinit();
+    try f.open_(0, 0, TEST_LIMITS);
+    try testing.expect(f.request(1, &.{ 1, 2, 3 }, &.{7}).isOk());
+    try f.waitFinished(1);
+    try testing.expectEqualSlices(u32, &.{ 11, 12 }, f.tokens.items);
+}
+
+test "splash process: it gets the decided context, the memory budget and no secrets" {
+    const env = @import("../../env.zig");
+    var saved = env.override(.HF_TOKEN, "hf_secret");
+    defer saved.restore();
+    var f: Fake = undefined;
+    try f.init("{}");
+    defer f.deinit();
+    try f.open_(32768, 9_000_000_000, TEST_LIMITS);
+    const s = try f.seen();
+    try testing.expectEqualStrings("serve-native", s.argv[0]);
+    try testing.expectEqualStrings("32768", s.argv[2]);
+    try testing.expectEqualStrings("9000000000", s.argv[3]);
+    var home = false;
+    for (s.env) |name| {
+        try testing.expect(!std.mem.eql(u8, name, "HF_TOKEN"));
+        if (std.mem.eql(u8, name, "HOME")) home = true;
+    }
+    try testing.expect(home);
+}
+
+test "splash process: a child that dies or talks garbage is killed, fails each request once, and is not alive" {
+    for ([_][]const u8{ "die_on_request", "garbage_on_request", "die_after_ready" }) |mode| {
+        var f: Fake = undefined;
+        var script: [64]u8 = undefined;
+        try f.init(try std.fmt.bufPrint(&script, "{{\"mode\":\"{s}\"}}", .{mode}));
+        defer f.deinit();
+        try f.open_(0, 0, TEST_LIMITS);
+        var prompt: [64]u32 = undefined;
+        @memset(&prompt, 1);
+        var refused: usize = 0;
+        for (1..4) |id| if (!f.request(id, &prompt, &.{}).isOk()) {
+            refused += 1;
+        };
+        try f.waitFinished(3 - refused);
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+        try testing.expectEqual(3 - refused, f.finishedCount());
+        for (f.finished.items) |x| try testing.expectEqual(abi.Reason.failed, x.reason);
+        try testing.expect(!alive(f.handle.?));
+    }
+}
+
+test "splash process: a load that stalls is given up" {
+    var f: Fake = undefined;
+    try f.init("{\"mode\":\"hang_ready\"}");
+    defer f.deinit();
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    try testing.expectError(error.OpenRefused, f.open_(0, 0, .{ .ready_silence_ms = 1_500, .exit_ms = 500 }));
+    try testing.expect(msSince(start) < 8_000);
+}
+
+test "splash process: a child that stops reading blocks no submit, and close still returns" {
+    var f: Fake = undefined;
+    try f.init("{\"mode\":\"stall_stdin\"}");
+    defer f.deinit();
+    try f.open_(0, 0, TEST_LIMITS);
+    const prompt = try testing.allocator.alloc(u32, 1 << 20);
+    defer testing.allocator.free(prompt);
+    @memset(prompt, 1);
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    try testing.expect(f.request(1, prompt, &.{}).isOk());
+    cancel(f.handle.?, 1);
+    try testing.expect(msSince(start) < 500);
+    close(f.handle.?);
+    f.handle = null;
+    try testing.expect(msSince(start) < 8_000);
+    try testing.expectEqual(@as(usize, 1), f.finishedCount());
+}
+
+test "splash process: a child that outlives its input is killed at close" {
+    var f: Fake = undefined;
+    try f.init("{\"mode\":\"ignore_eof\"}");
+    defer f.deinit();
+    try f.open_(0, 0, TEST_LIMITS);
+    const pid: std.c.pid_t = @intCast((try f.seen()).pid);
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    close(f.handle.?);
+    f.handle = null;
+    try testing.expect(msSince(start) < 8_000);
+    try testing.expect(std.c.kill(pid, @enumFromInt(0)) != 0);
 }
