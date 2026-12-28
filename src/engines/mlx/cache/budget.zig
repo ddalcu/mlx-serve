@@ -1034,6 +1034,10 @@ fn initPressureTestScheduler(sch: *Scheduler, reg: *ModelRegistry) void {
     sch.resident_live_kv_bytes = .init(0);
     sch.queue_mu = .init;
     sch.decoding = .empty;
+    sch.kv_quant_config = .dense;
+    sch.gen_reserve_bytes = 0;
+    sch.promise_ledger = .{};
+    sch.boundary_outer = null;
 }
 
 const PressureTestFixture = struct {
