@@ -101,6 +101,11 @@ test "kernel contract gate 5: every registered launch fits every chip, every lim
     var controls: usize = 0;
     for (set.kernels.items) |k| {
         const mark = out.items.len;
+        // Offline M1/M2 capture evaluates the launch on the local GPU.
+        if (k.spec.g16s) {
+            const launch = k.vt.launch.?(k.ctx);
+            try std.testing.expect(!launch.offline and launch.min_gen == 16);
+        }
         const n = try gate5(a, k, &out);
         const known = if (k.spec.known) |kn| kn.gate == .limits else false;
         if (k.control == .limits) {

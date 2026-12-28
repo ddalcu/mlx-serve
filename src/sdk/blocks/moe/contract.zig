@@ -92,8 +92,8 @@ const down_launches = [2]metal.Launch{
     .{ .name = dr.GQMV_DOWNRED_NAMES[1], .inputs = &dr_nv_in, .outputs = &.{"y"}, .source = dr.GQMV_DOWNRED_SOURCES[1], .header = gq.header(.fp4), .tg_bytes = down_tg, .m1 = 512, .m2 = 512 },
 };
 
-const paired_down = metal.Launch{ .name = "mlxserve_moe_a4_paired_down", .inputs = dr_aff_in[0..5], .outputs = &.{"y"}, .source = moe_affine4.PAIRED_DOWN, .header = moe_affine4.PAIRED_HEADER, .tg_bytes = 0, .m1 = 512, .m2 = 512 };
-const paired_sum = metal.Launch{ .name = "mlxserve_moe_a4_paired_sum", .inputs = &.{ "act", "scores", "sdown", "glog" }, .outputs = &.{"y"}, .source = moe_affine4.PAIRED_SUM, .header = moe_affine4.PAIRED_HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
+const paired_down = metal.Launch{ .name = "mlxserve_moe_a4_paired_down", .inputs = dr_aff_in[0..5], .outputs = &.{"y"}, .source = moe_affine4.PAIRED_DOWN, .header = moe_affine4.PAIRED_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 16 };
+const paired_sum = metal.Launch{ .name = "mlxserve_moe_a4_paired_sum", .inputs = &.{ "act", "scores", "sdown", "glog" }, .outputs = &.{"y"}, .source = moe_affine4.PAIRED_SUM, .header = moe_affine4.PAIRED_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 16 };
 
 fn pairedDownGeometry() metal.Geometry {
     var g: metal.Geometry = .{ .grid = .{ 32, 128, 64 }, .tg = .{ 32, 2, 1 } };

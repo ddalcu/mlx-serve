@@ -25,6 +25,7 @@ const ROWS_TG: c_int = 8 * RPS;
 const COLS_TG: c_int = 16;
 
 pub const ND_SOURCE = kernelSource("kernels/hc/hc_decode2_nd.metal");
+pub const NORM_SOURCE = kernelSource("kernels/hc/hc_decode2_norm.metal");
 pub const DOWN_SOURCE = kernelSource("kernels/hc/hc_decode2_down.metal");
 
 pub const U2_SOURCE = kernelSource("kernels/hc/hc_decode2_u2.metal");
@@ -110,6 +111,7 @@ const Armed = struct {
     upv: ?mlx.mlx_fast_metal_kernel_config,
 };
 var nd_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var norm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var down_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_v_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -212,14 +214,14 @@ pub fn read(
     } else blk: {
         const gpu = @import("../../../mlx/device.zig").device();
         const split = splitDownRows(gpu, key);
-        const nd_rank = if (split) 0 else R;
-        const groups = @divExact(nd_rank, ROWS_TG) + inj;
+        const groups = @divExact(R, ROWS_TG) + inj;
         const adjacent = adjacentDownRows(gpu, key);
-        // In the row loop the injection group is group zero. With rank zero it also writes the normalized input.
-        const loop_rows = split or (gpu.nax and !adjacent);
-        const grid = [3]c_int{ if (adjacent) 256 * rows else 256, groups * hc, if (gpu.nax or split) 1 else rows };
-        const nd_rows_tmpl: c_int = if (loop_rows) rows else 1;
-        const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * (nd_rank + hc), .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, grid, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", nd_rank }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);
+        const grid = [3]c_int{ if (adjacent) 256 * rows else 256, groups * hc, if (gpu.nax) 1 else rows };
+        const nd_rows_tmpl: c_int = if (gpu.nax and !adjacent) rows else 1;
+        const nd = if (split)
+            try config(&.{ .{ rows * K, dt }, .{ rows * hc * hc, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, splitNormGrid(rows, hc), 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "WR", wr } }, dt)
+        else
+            try config(&.{ .{ rows * K, dt }, .{ rows * hc * (R + hc), .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, grid, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(nd);
         const down = if (split) try downConfig() else null;
         errdefer if (down) |c| {
@@ -247,7 +249,12 @@ pub fn read(
     const wi = if (pend) |p| p.inj else nw;
     // Dense weights carry no scales; the kernel never reads the operands bound in their place.
     const dsb: [4]mlx.mlx_array = if (dense) .{ nw, nw, nw, nw } else .{ ds, db, us, ub };
-    try run(nd_kernel.?, cfgs.nd, &.{ x, nw, if (inj == 1) iw else nw, eps, wo, wi, dw, dsb[0], dsb[1] }, s, &nd_out);
+    if (cfgs.down != null) {
+        if (norm_kernel == null) norm_kernel = try makeKernel("mlxserve_hc_read_norm", &.{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in" }, &.{ "xn_out", "parts_out", "xs_out" }, NORM_SOURCE);
+        try run(norm_kernel.?, cfgs.nd, &.{ x, nw, iw, eps, wo, wi }, s, &nd_out);
+    } else {
+        try run(nd_kernel.?, cfgs.nd, &.{ x, nw, if (inj == 1) iw else nw, eps, wo, wi, dw, dsb[0], dsb[1] }, s, &nd_out);
+    }
     defer _ = mlx.mlx_array_free(nd_out[0]);
     defer _ = mlx.mlx_array_free(nd_out[1]);
     errdefer _ = mlx.mlx_array_free(nd_out[2]);
@@ -280,6 +287,10 @@ pub fn read(
     }
     served += 1;
     return .{ .mixed = upmix[0], .inj = inj_out, .stream = stream };
+}
+
+pub fn splitNormGrid(rows: c_int, hc: c_int) [3]c_int {
+    return .{ 256, hc, rows };
 }
 
 fn downConfig() !mlx.mlx_fast_metal_kernel_config {

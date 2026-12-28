@@ -334,7 +334,12 @@ pub fn sums(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
     for (s.served) |x| if (x.k > shape.k) {
         shape = x;
     };
-    shape.rows = @min(shape.rows, 4);
+    // Keep the served shape when a fixed-width launch cannot run the smaller stress case.
+    if (shape.rows > 4) {
+        var narrow = shape;
+        narrow.rows = 4;
+        if (k.vt.geometry == null or k.vt.geometry.?(k.ctx, narrow) != null) shape = narrow;
+    }
     if (!try k.vt.prepare(k.ctx, shape, .stress, seed)) return say(.fail, .sums, s.name, "refused a served shape", .{});
     const n = k.vt.count(k.ctx);
     const buf = try a.alloc(f64, 4 * n);

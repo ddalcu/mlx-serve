@@ -74,14 +74,15 @@ fn expectClose(ref: mlx.mlx_array, got: mlx.mlx_array, s: mlx.mlx_stream) !void 
     try testing.expect(dot / @sqrt(nr * ng) >= 0.9999);
 }
 
-/// Row `row` of `a`, whose dim 1 holds the rows (rank 3: [1,rows,n], rank 4: [1,rows,n,1]).
+/// One row from a batch of slots or a sequence of verify tokens.
 fn sliceRow(a: mlx.mlx_array, row: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     const shape = mlx.getShape(a);
     var start: [4]c_int = @splat(0);
     var stop: [4]c_int = @splat(1);
     @memcpy(stop[0..shape.len], shape);
-    start[1] = row;
-    stop[1] = row + 1;
+    const axis: usize = if (shape[0] == 1) 1 else 0;
+    start[axis] = row;
+    stop[axis] = row + 1;
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_slice(&out, a, &start, shape.len, &stop, shape.len, &[_]c_int{ 1, 1, 1, 1 }, shape.len, s));
@@ -98,7 +99,8 @@ fn expectEqualBits(ref: mlx.mlx_array, got: mlx.mlx_array, s: mlx.mlx_stream) !v
     try testing.expectEqualSlices(f32, rh, gh);
 }
 
-fn parityRows(h: c_int, r: c_int, bits: u32, gs: u32, seed: u64, rows: c_int) !void {
+fn parityRows(h: c_int, r: c_int, bits: u32, gs: u32, seed: u64, batch: c_int, seq: c_int) !void {
+    const rows = batch * seq;
     const xfm = @import("../../../engines/mlx/transformer.zig");
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(seed);
@@ -115,15 +117,15 @@ fn parityRows(h: c_int, r: c_int, bits: u32, gs: u32, seed: u64, rows: c_int) !v
     const up = try quantRandom(rnd, k, r, bits, gs, s);
     defer up.deinit();
     // The weight stays lazy on purpose: the launch choice must not depend on whether an earlier read evaluated it.
-    const x = try randBf16(rnd, &.{ 1, rows, k }, 4.0, 0.0, s);
+    const x = try randBf16(rnd, &.{ batch, seq, k }, 4.0, 0.0, s);
     defer _ = mlx.mlx_array_free(x);
     const nw = try randBf16(rnd, &.{ hc, h }, 1.0, 1.0, s);
     defer _ = mlx.mlx_array_free(nw);
     const iw = try randBf16(rnd, &.{ k, hc }, 0.1, 0.0, s);
     defer _ = mlx.mlx_array_free(iw);
-    const wo = try randBf16(rnd, &.{ 1, rows, h }, 2.0, 0.0, s);
+    const wo = try randBf16(rnd, &.{ batch, seq, h }, 2.0, 0.0, s);
     defer _ = mlx.mlx_array_free(wo);
-    const wi = try randBf16(rnd, &.{ 1, rows, hc, 1 }, 1.0, 1.0, s);
+    const wi = try randBf16(rnd, &.{ batch, seq, hc, 1 }, 1.0, 1.0, s);
     defer _ = mlx.mlx_array_free(wi);
 
     const cases = [_]struct { inject: bool, pending: bool }{ .{ .inject = true, .pending = false }, .{ .inject = true, .pending = true }, .{ .inject = false, .pending = false } };
@@ -132,7 +134,7 @@ fn parityRows(h: c_int, r: c_int, bits: u32, gs: u32, seed: u64, rows: c_int) !v
         const pend: ?xfm.HcPending = if (c.pending) .{ .out = wo, .inj = wi } else null;
         const before = hc_decode2.served;
         const before_vec = hc_decode2.served_vec;
-        const got = (try xfm.hcReadFused(s, x, 1, rows, nw, down.w, down.s, down.b, up.w, up.s, up.b, inj_w, 1e-6, hc, h, bits, gs, pend)) orelse return error.HcFusedDeclined;
+        const got = (try xfm.hcReadFused(s, x, batch, seq, nw, down.w, down.s, down.b, up.w, up.s, up.b, inj_w, 1e-6, hc, h, bits, gs, pend)) orelse return error.HcFusedDeclined;
         defer {
             _ = mlx.mlx_array_free(got.mixed);
             if (got.inj.ctx != null) _ = mlx.mlx_array_free(got.inj);
@@ -170,19 +172,21 @@ fn parityRows(h: c_int, r: c_int, bits: u32, gs: u32, seed: u64, rows: c_int) !v
 
 test "hc decode2: a multi-row read matches each row read alone (Flash Next geometry, 8-bit, vectorized up launch)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    for ([_]c_int{ 2, 6, 9, 16 }) |rows| try parityRows(2560, 320, 8, 64, 0x2D0DE9 + @as(u64, @intCast(rows)), rows);
+    for ([_]c_int{ 2, 6, 9, 16 }) |rows| try parityRows(2560, 320, 8, 64, 0x2D0DE9 + @as(u64, @intCast(rows)), 1, rows);
 }
 
 test "hc decode2: a multi-row read matches each row read alone (4/5/6-bit, per-row up launch)" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    try parityRows(512, 64, 4, 64, 0x2D0DE4, 3);
-    for ([_]u32{ 5, 6 }) |bits| try parityRows(2560, 320, bits, 64, 0x2D0DE5 + bits, 5);
+    try parityRows(512, 64, 4, 64, 0x2D0DE4, 1, 3);
+    for ([_]u32{ 5, 6 }) |bits| try parityRows(2560, 320, bits, 64, 0x2D0DE5 + bits, 1, 5);
 }
 
 test "hc decode2: eight Qwen4 rows share down weights and match individual reads" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpu = @import("../../../mlx/device.zig").device();
     const before = hc_decode2.served_split;
-    try parityRows(2048, 256, 8, 64, 0x2D0DE8, 8);
+    try parityRows(2048, 256, 8, 64, 0x2D0DE8, 1, 8);
+    try testing.expectEqual(before, hc_decode2.served_split);
+    try parityRows(2048, 256, 8, 64, 0x2D0DE8, 8, 1);
     try testing.expectEqual(before + @as(u64, if (gpu.isG16s()) 2 else 0), hc_decode2.served_split);
 }

@@ -86,6 +86,14 @@ pub fn attend(s: mlx.mlx_stream, q: mlx.mlx_array, views: []const DenseKVView, s
     return out;
 }
 
+pub fn viewLength(v: DenseKVView) ?c_int {
+    if (v.scheme != .off or v.has_split_prefix or v.k.ctx == null or v.v.ctx == null) return null;
+    if (mlx.mlx_array_dtype(v.k) != .bfloat16 or mlx.mlx_array_dtype(v.v) != .bfloat16) return null;
+    const sh = mlx.getShape(v.k);
+    if (sh.len != 4 or sh[0] != 1 or sh[1] != 2 or sh[3] != 256 or !std.mem.eql(c_int, mlx.getShape(v.v), sh)) return null;
+    return sh[2];
+}
+
 fn run(s: mlx.mlx_stream, q: mlx.mlx_array, views: []const DenseKVView, scale: f32) !?mlx.mlx_array {
     if (views.len != 8 or !eligible(device.device()) or !mlx.metalKernelsAvailable() or !mlx.streamIsGpu(s)) return null;
     if (mlx.mlx_array_dtype(q) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(q), &.{ 8, 16, 1, 256 })) return null;
@@ -95,11 +103,7 @@ fn run(s: mlx.mlx_stream, q: mlx.mlx_array, views: []const DenseKVView, scale: f
     meta[0] = @bitCast(scale);
     var key = Shape{};
     for (views, 0..) |v, i| {
-        if (v.scheme != .off or v.has_split_prefix or v.k.ctx == null or v.v.ctx == null) return null;
-        if (mlx.mlx_array_dtype(v.k) != .bfloat16 or mlx.mlx_array_dtype(v.v) != .bfloat16) return null;
-        const sh = mlx.getShape(v.k);
-        if (sh.len != 4 or sh[0] != 1 or sh[1] != 2 or sh[3] != 256 or !std.mem.eql(c_int, mlx.getShape(v.v), sh)) return null;
-        const n = sh[2];
+        const n = viewLength(v) orelse return null;
         if (n < 512 or n > 2048 or v.kv_cap < n or v.kv_cap > std.math.maxInt(i32) / 256) return null;
         // Match MLX sdpa_vector and both g16s two-pass widths per slot, even in a mixed batch.
         const splits: c_int = if (n < 1024) 32 else if (n == 1024) 64 else 128;

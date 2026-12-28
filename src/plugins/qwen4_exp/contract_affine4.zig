@@ -22,7 +22,7 @@ const FLOOR: f64 = 0x1p-133;
 
 const gateup_in = [_][*:0]const u8{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "sigtab", "sg_q", "sg_scales", "sg_biases", "su_q", "su_scales", "su_biases" };
 const downred_in = [_][*:0]const u8{ "act", "wd_q", "d_scales", "d_biases", "inds", "scores", "sdown", "glog", "sd_q", "sd_scales", "sd_biases" };
-const paired_gateup = metal.Launch{ .name = "mlxserve_moe_a4_paired_gateup", .inputs = gateup_in[0..9], .outputs = &.{"y"}, .source = moe_affine4.PAIRED_GATEUP, .header = moe_affine4.PAIRED_HEADER, .tg_bytes = 0, .m1 = 512, .m2 = 512 };
+const paired_gateup = metal.Launch{ .name = "mlxserve_moe_a4_paired_gateup", .inputs = gateup_in[0..9], .outputs = &.{"y"}, .source = moe_affine4.PAIRED_GATEUP, .header = moe_affine4.PAIRED_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 16 };
 const launches = [2]metal.Launch{
     .{ .name = "mlxserve_moe_a4_gateup", .inputs = &gateup_in, .outputs = &.{"y"}, .source = moe_affine4.GATEUP_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 },
     .{ .name = "mlxserve_moe_a4_downred", .inputs = &downred_in, .outputs = &.{"y"}, .source = moe_affine4.DOWNRED_SOURCE, .header = moe_affine4.DOT16, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 },
@@ -665,8 +665,9 @@ test "kernel contract qwen4_exp: gateupRows matches the multi-row launch bytes" 
             // Only nine experts have fan-out. Keep the production bank shape without a large host fixture.
             for (gu[1..7]) |*bank| {
                 const pad = try graph.repeat(try graph.sliceAxis(bank.*, 0, 0, 1), 247, 0);
-                bank.* = try graph.concat(&.{ bank.*, pad }, 0);
+                bank.* = try graph.concat(&.{ pad, bank.* }, 0);
             }
+            gu[7] = try graph.add(gu[7], try graph.scalar(247, .uint32));
         }
         const gate = B{ .w = gu[1], .s = gu[2], .b = gu[3] };
         const up = B{ .w = gu[4], .s = gu[5], .b = gu[6] };
@@ -680,6 +681,15 @@ test "kernel contract qwen4_exp: gateupRows matches the multi-row launch bytes" 
                 const paired = result orelse return error.Declined;
                 defer _ = mlx.mlx_array_free(paired);
                 try std.testing.expectEqualSlices(u8, ours, try k.rig.bytesOf(&.{paired}));
+                var owned: std.ArrayList(mlx.mlx_array) = .empty;
+                defer {
+                    for (owned.items) |v| _ = mlx.mlx_array_free(v);
+                    owned.deinit(a);
+                }
+                const views = (try moe_affine4.bindViews(gate, up, gate, &owned, a, k.rig.stream())) orelse return error.NoViews;
+                const via_view = (try moe_affine4.pairedGateUp(k.rig.stream(), gu[0], gate, up, views, gu[7], gu[8])) orelse return error.Declined;
+                defer _ = mlx.mlx_array_free(via_view);
+                try std.testing.expectEqualSlices(u8, ours, try k.rig.bytesOf(&.{via_view}));
             } else try std.testing.expect(result == null);
         }
         if (cfg[2] == 8) {

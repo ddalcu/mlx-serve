@@ -993,11 +993,7 @@ pub fn batchedAttnUsesPerSlot(head_dim: usize, views: []const DenseKVView, nax: 
 // Short prefixes use per-slot SDPA until the eight-cache kernel can take over.
 fn eightSlotRead(head_dim: usize, heads: c_int, views: []const DenseKVView, seq_len: c_int) bool {
     if (seq_len != 1 or head_dim != 256 or heads != 16 or views.len != 8 or !device.device().isG16s()) return false;
-    for (views) |v| {
-        if (v.scheme != .off or v.has_split_prefix or v.k.ctx == null or v.v.ctx == null) return false;
-        const k = mlx.getShape(v.k);
-        if (k.len != 4 or k[0] != 1 or k[1] != 2 or k[3] != 256 or mlx.mlx_array_dtype(v.k) != .bfloat16) return false;
-    }
+    for (views) |v| _ = @import("dense_slots.zig").viewLength(v) orelse return false;
     return true;
 }
 
@@ -1113,6 +1109,9 @@ test "batchedAttnUsesPerSlot: eight short Qwen4 slots on G16S avoid KV stacking"
     defer _ = mlx.mlx_array_free(other);
     const one_head: [8]DenseKVView = @splat(.{ .k = other, .v = other, .owned = false });
     try std.testing.expect(!eightSlotRead(256, 16, &one_head, 1));
+    var mismatch = views;
+    mismatch[6].v = other;
+    try std.testing.expect(!eightSlotRead(256, 16, &mismatch, 1));
     var quantized = views;
     quantized[7].scheme = .affine;
     try std.testing.expect(!eightSlotRead(256, 16, &quantized, 1));
@@ -1127,6 +1126,10 @@ test "batchedAttnUsesPerSlot: eight short Qwen4 slots on G16S avoid KV stacking"
 test "Qwen4 eight-slot attention tracks fp32 on unequal short prefixes" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!@import("dense_slots.zig").eligible(device.device())) return error.SkipZigTest;
+    for ([_]usize{ 384, 511, 529 }) |shortest| try checkEightSlotRead(shortest);
+}
+
+fn checkEightSlotRead(shortest: usize) !void {
     const parity = @import("../../../sdk/testing/parity.zig");
     var trunk: Trunk = undefined;
     trunk.s = mlx.gpuStream();
@@ -1139,7 +1142,7 @@ test "Qwen4 eight-slot attention tracks fp32 on unequal short prefixes" {
     defer g.deinit();
     var wide = views;
     for (&views, 0..) |*view, i| {
-        const shape = [_]c_int{ 1, 2, @intCast(529 + i), 256 };
+        const shape = [_]c_int{ 1, 2, @intCast(shortest + i), 256 };
         view.k = try parity.testRandWeightBf16(rnd, &shape, trunk.s);
         view.v = try parity.testRandWeightBf16(rnd, &shape, trunk.s);
         view.kv_cap = shape[2];
@@ -1151,7 +1154,8 @@ test "Qwen4 eight-slot attention tracks fp32 on unequal short prefixes" {
     defer _ = mlx.mlx_array_free(q);
     const stacked = try trunk.stackedBatchedAttn(q, &views, seq, 0.0625, .{ .ctx = null });
     defer _ = mlx.mlx_array_free(stacked);
-    const separate = (try @import("dense_slots.zig").attend(trunk.s, q, &views, 0.0625)) orelse return error.DenseSlotsDeclined;
+    const fused: [8]bool = @splat(false);
+    const separate = try trunk.perSlotBatchedAttn(q, &views, &fused, seq, 0.0625);
     defer _ = mlx.mlx_array_free(separate);
     const truth = try g.adopt(try trunk.stackedBatchedAttn(try g.astype(q, .float32), &wide, seq, 0.0625, .{ .ctx = null }));
     const before = try parity.testErrVsTruth(stacked, truth, trunk.s);

@@ -653,7 +653,7 @@ const Nd = struct {
     }
 
     pub fn geometry(self: *const Nd, shape: Shape) ?metal.Geometry {
-        return self.geometryWith(shape, self.cfg.split or @import("../../../mlx/device.zig").naxAvailable());
+        return self.geometryWith(shape, !self.cfg.split and @import("../../../mlx/device.zig").naxAvailable());
     }
 
     fn geometryWith(self: *const Nd, shape: Shape, loop_rows: bool) ?metal.Geometry {
@@ -662,12 +662,12 @@ const Nd = struct {
         const c = self.cfg;
         const rows: c_int = @intCast(shape.rows);
         if (shape.rows < 1 or shape.rows > 16) return null;
-        if (c.split and (shape.k != dim.k or shape.n != dim.r or shape.rows > SplitDown.rows)) return null;
+        if (c.split and (shape.k != dim.k or shape.n != dim.r or shape.rows != SplitDown.rows)) return null;
         const inj: c_int = @intFromBool(c.inj);
         const width: c_int = @intCast(dim.k);
         const nr: c_int = @intCast(rank);
         const groups = @divExact(nr, 8) + inj;
-        var g = metal.Geometry{ .grid = .{ 256, groups * HC, if (loop_rows) 1 else rows }, .tg = .{ 256, 1, 1 } };
+        var g = metal.Geometry{ .grid = if (c.split) hd2.splitNormGrid(rows, HC) else .{ 256, groups * HC, if (loop_rows) 1 else rows }, .tg = .{ 256, 1, 1 } };
         g.out(&.{rows * width}, .bfloat16);
         g.out(&.{rows * HC * (nr + HC)}, .float32);
         g.out(&.{if (c.wr) rows * width else 1}, .bfloat16);
@@ -675,6 +675,10 @@ const Nd = struct {
         g.dtype("T", .bfloat16);
         g.int("HC", HC);
         g.int("H", dim.h);
+        if (c.split) {
+            g.int("WR", @intFromBool(c.wr));
+            return g;
+        }
         g.int("R", rank);
         g.int("GS", c.gs);
         g.int("BITS", c.bits);
@@ -736,7 +740,7 @@ const Nd = struct {
     }
 
     pub fn run(self: *Nd) !void {
-        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.launch.inputs.len]);
     }
 
     pub fn count(self: *const Nd) usize {
@@ -848,6 +852,7 @@ const SplitDown = struct {
         .source = hd2.DOWN_SOURCE,
         .header = hd2.PACK8_HEADER,
         .tg_bytes = 0,
+        .offline = false,
         .min_gen = 16,
     };
 
@@ -881,10 +886,7 @@ const SplitDown = struct {
     }
 
     pub fn prepare(self: *SplitDown, sh: Shape, fill: spec.Fill, seed: u64) !bool {
-        // The sums gate caps rows at four. Stress both independent four-row tiles.
-        var requested = sh;
-        if (fill == .stress and requested.rows == 4) requested.rows = rows;
-        if (self.geometry(requested) == null) return false;
+        if (self.geometry(sh) == null) return false;
         self.rig.reset();
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
@@ -1008,7 +1010,7 @@ const Up = struct {
         const c = self.cfg;
         const rows: c_int = @intCast(shape.rows);
         if (shape.rows < 1 or shape.rows > 16) return null;
-        if (c.split and (shape.k != dim.k or shape.n != dim.r or shape.rows > SplitDown.rows)) return null;
+        if (c.split and (shape.k != dim.k or shape.n != dim.r or shape.rows != SplitDown.rows)) return null;
         var g: metal.Geometry = if (self.vec)
             .{ .grid = .{ 32 * hd2.UPV_SGS * @divExact(hidden, 2 * hd2.UPV_SGS), 1, 1 }, .tg = .{ 32 * hd2.UPV_SGS, 1, 1 } }
         else
@@ -1218,15 +1220,20 @@ const up16 = u2Launch(1024);
 const upv8 = u2vLaunch(576);
 
 const split_cfg = Cfg{ .bits = 8, .split = true };
-const split_nd = blk: {
-    var l = nd8;
-    l.tg_bytes = 2 * SplitDown.h + 4 * 8 + 4 * 8 * HC;
-    l.min_gen = 16;
-    break :blk l;
+const split_nd = metal.Launch{
+    .name = "mlxserve_hc_read_norm",
+    .inputs = nd8.inputs[0..6],
+    .outputs = nd8.outputs,
+    .source = hd2.NORM_SOURCE,
+    .header = hd2.PACK8_HEADER,
+    .tg_bytes = 4 * 8 * (1 + HC),
+    .offline = false,
+    .min_gen = 16,
 };
 const split_up = blk: {
     var l = upv8;
     l.tg_bytes = 4 * SplitDown.rows * SplitDown.rank;
+    l.offline = false;
     l.min_gen = 16;
     break :blk l;
 };
@@ -1295,7 +1302,7 @@ fn decodeDrift(a: std.mem.Allocator, nd: *Nd, up: *Up, rows: usize) !void {
     try std.testing.expect(try nd.prepare(shape, .random, 11));
     var geo = nd.geometry(nd.shape).?;
     geo.unread = 0;
-    try nd.rig.launch(nd.launch, geo, &nd.args);
+    try nd.rig.launch(nd.launch, geo, nd.args[0..nd.launch.inputs.len]);
     try std.testing.expect(try up.prepare(shape, .random, 12));
     up.args[0] = nd.rig.output(0);
     up.args[1] = nd.rig.output(1);
@@ -1430,10 +1437,21 @@ test "kernel contract hc: shared down handles integer stress on its full tile" {
     var set = kc.Set.init(a);
     defer set.deinit();
     try registerSplitDown(&set);
+    var short = SplitDown.shape;
+    short.rows = 4;
+    for (set.kernels.items) |k| try std.testing.expect(k.vt.geometry.?(k.ctx, short) == null);
     var tally: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &tally);
     try std.testing.expectEqual(@as(usize, 4), tally.passed);
     try std.testing.expectEqual(@as(usize, 0), tally.problems());
+}
+
+test "kernel contract hc: split norm assigns one threadgroup per row and stream" {
+    var nd = Nd.init(std.testing.allocator, &split_nd, split_cfg, .streams);
+    defer nd.deinit();
+    const g = nd.geometry(SplitDown.shape).?;
+    try std.testing.expectEqual([3]c_int{ 256, HC, SplitDown.rows }, g.grid);
+    try std.testing.expectEqual([3]c_int{ 256, 1, 1 }, g.tg);
 }
 
 test "kernel contract hc: shared down chain matches the eight-row read" {
