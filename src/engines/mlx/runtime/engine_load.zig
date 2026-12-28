@@ -36,9 +36,12 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     defer info.deinit(sch.allocator);
     const trained = info.context_length;
     const spec: Served.Spec = .{ .model_dir = route.path, .max_concurrent = sch.queue_cap, .settings_json = settings };
-    const ctx = try decideEngineContext(params, served_mod.table(kind) orelse return error.EngineUnavailable, spec, trained, .llama);
+    const t = served_mod.table(kind) orelse return error.EngineUnavailable;
     var at = spec;
-    at.context = ctx;
+    at.context = try decideEngineContext(params, t, spec, trained, .llama);
+    const host = served_mod.loadHost(sch);
+    const o: abi.Open = .{ .model_dir = .of(route.path), .model_type = .{}, .config_json = .{}, .context = at.context, .max_concurrent = sch.queue_cap, .memory_budget = 0, .settings_json = .of(settings), .options_json = .{}, .host = &host };
+    try admitBill(sch, params, "llama.cpp", route.path, t, &o);
     const s = try Served.open(sch.allocator, kind, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
     try confirmEngineContext(params, s);
@@ -72,25 +75,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
     }
     const host = served_mod.loadHost(sch);
     const o: abi.Open = .{ .model_dir = .of(params.model_dir), .model_type = .of(params.config.model_type), .config_json = .of(cfg), .context = 0, .max_concurrent = sch.queue_cap, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
-    var need: u64 = 0;
-    const bill = t.load_bytes(&o, &need);
-    if (bill.code != .ok) {
-        log.err("[plugin] {s} cannot bill {s}: {s}\n", .{ name, params.model_dir, bill.why.slice() });
-        return error.EngineProbeRefused;
-    }
-    makeRoomInRam(sch, params.entry.id, need);
-    if (!scheduler_mod.globals().skip_mem_preflight) {
-        const avail = availForLoad(sch.registry, sch.io, need);
-        if (memInsufficientForLoad(need, avail)) {
-            log.err("[plugin] {s} needs ~{d:.1} GB for {s}, {d:.1} GB available\n", .{
-                name,
-                @as(f64, @floatFromInt(loadRequirementBytes(need))) / 1_073_741_824.0,
-                params.model_dir,
-                @as(f64, @floatFromInt(avail)) / 1_073_741_824.0,
-            });
-            return error.InsufficientMemory;
-        }
-    }
+    try admitBill(sch, params, name, params.model_dir, t, &o);
     const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = sch.queue_cap, .config_json = cfg };
     var at = spec;
     // The engine's own window is its to say: no model maximum of ours to check it against.
@@ -101,6 +86,28 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
     try confirmEngineContext(params, s);
     if (s.chatTemplate()) |tmpl| try chat_mod.adoptChatTemplate(params.chat_config, tmpl);
     install(sch, params, s, "");
+}
+
+/// An engine beside MLX bills its own load (`load_bytes`): idle models make room for it, or it is refused by name.
+fn admitBill(sch: *Scheduler, params: anytype, name: []const u8, path: []const u8, t: *const abi.Engine, o: *const abi.Open) !void {
+    var need: u64 = 0;
+    const bill = t.load_bytes(o, &need);
+    if (bill.code != .ok) {
+        log.err("[engine] {s} cannot bill {s}: {s}\n", .{ name, path, bill.why.slice() });
+        return error.EngineProbeRefused;
+    }
+    makeRoomInRam(sch, params.entry.id, need);
+    if (scheduler_mod.globals().skip_mem_preflight) return;
+    const avail = availForLoad(sch.registry, sch.io, need);
+    if (memInsufficientForLoad(need, avail)) {
+        log.err("[engine] {s} needs ~{d:.1} GB for {s}, {d:.1} GB available\n", .{
+            name,
+            @as(f64, @floatFromInt(loadRequirementBytes(need))) / 1_073_741_824.0,
+            path,
+            @as(f64, @floatFromInt(avail)) / 1_073_741_824.0,
+        });
+        return error.InsufficientMemory;
+    }
 }
 
 /// The stub's zeroed geometry takes the GGUF's own: the header's dimensions and trained window, the engine's vocab.
@@ -355,6 +362,43 @@ test "an outside engine's memory refusal is InsufficientMemory: the load unloads
         .tokenize_cache_entries = @as(u32, 0),
     };
     try testing.expectError(error.InsufficientMemory, loadOutside(&sch, params, "example engine", .plugin, &t));
+}
+
+test "a GGUF past free memory is refused before llama.cpp opens it" {
+    const testing = std.testing;
+    if (served_mod.table(.llama) == null) return error.SkipZigTest;
+    const overrides = @import("../../../sdk/util/system.zig").memoryOverrides();
+    const saved = overrides.*;
+    defer overrides.* = saved;
+    overrides.load_available = 1;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header = try gguf_pick.buildHeader(testing.allocator, &.{.{ .key = "general.architecture", .value = .{ .str = "qwen3" } }});
+    defer testing.allocator.free(header);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.gguf", .data = header });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fs.path.join(testing.allocator, &.{ buf[0..try tmp.dir.realPath(testing.io, &buf)], "m.gguf" });
+    defer testing.allocator.free(path);
+    const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer registry.deinit();
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_cap = 1;
+    sch.registry = registry;
+    sch.hot_prefix_cache = null;
+    sch.metrics = null;
+    sch.engine_gauges = .{};
+    var config: ModelConfig = .{ .model_type = "gguf" };
+    const params = .{
+        .entry = try registry.registerStub("cold-gguf", path, 0),
+        .config = &config,
+        .llama = @import("../../../sdk/quant/gguf/llama_settings.zig").Settings{},
+        .tok = @as(*tokenizer_mod.Tokenizer, undefined),
+        .chat_config = @as(*chat_mod.ChatConfig, undefined),
+        .tokenize_cache_entries = @as(u32, 0),
+    };
+    try testing.expectError(error.InsufficientMemory, loadGguf(&sch, params, .{ .path = path, .engine = .llama }));
 }
 
 test "Sushi opens at its own window unless the model's ctx_size asks for one" {
