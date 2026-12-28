@@ -69,7 +69,7 @@ main() {
   url=$(normalize "$url")
   printf 'mlx-serve: %s\n' "$url" >&2
   curl -fsS -m 5 "$url/health" >/dev/null 2>&1 ||
-    die "no mlx-serve answers at $url. Is MLX Core running there? From another machine, use that Mac's address and port 11234."
+    die "no mlx-serve answers at $url. Is MLX Core running there? From another machine, use that Mac's address and port 11234, and set its Host to 0.0.0.0 (Settings > Server)."
 
   # n|id|name|command|installer|shell|state per agent on offer; the default is the last one used,
   # else the first one installed, else the first on offer

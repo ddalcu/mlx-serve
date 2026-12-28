@@ -835,7 +835,7 @@ const Buf = struct {
 fn rankOf(name: []const u8) u8 {
     const pairs = .{
         .{ "x", 4 },        .{ "y", 4 },     .{ "x0", 4 },           .{ "x1", 4 },       .{ "xo", 4 },          .{ "og", 4 },
-        .{ "qkv", 4 },      .{ "z", 4 },     .{ "a", 4 },            .{ "b", 4 },        .{ "cos", 2 },         .{ "sin", 2 },
+        .{ "qkv", 4 },      .{ "z", 4 },     .{ "a", 4 },            .{ "b", 4 },        .{ "p", 4 },           .{ "cos", 2 },         .{ "sin", 2 },
         .{ "mask", 2 },     .{ "smask", 2 }, .{ "oa", 2 },           .{ "gate", 2 },     .{ "conv_sel", 2 },    .{ "conv_sel_out", 2 },
         .{ "commit", 3 },   .{ "commit_last", 3 }, .{ "valid", 3 },  .{ "q", 3 },
     };
@@ -852,6 +852,20 @@ fn ioDims(io: rt.Io, rank: u8, out: *[4]u32) []const u32 {
     const lanes = [4]u32{ io.batches, io.channels, io.height, io.width };
     @memcpy(out[0..rank], lanes[4 - rank ..]);
     return out[0..rank];
+}
+
+/// The engine's view of buffer `name` over `base`: the rank follows from the name.
+fn view(base: [*]u8, io: rt.Io, name: []const u8) rt.Error!rt.Tensor {
+    var d: [4]u32 = undefined;
+    return rt.Tensor.of(base, io, ioDims(io, rankOf(name), &d));
+}
+
+/// Position `p` of a [1, C, 1, W] residual or partial into the first `rows` positions of another.
+fn spreadRow(src: rt.Tensor, dst: rt.Tensor, p: u32, rows: u32) void {
+    for (0..src.dims[1]) |h| {
+        const v = src.f16At(&.{ 0, @intCast(h), 0, p }).*;
+        for (0..rows) |r| dst.f16At(&.{ 0, @intCast(h), 0, @intCast(r) }).* = v;
+    }
 }
 
 fn sameLayout(a: rt.Io, b: rt.Io) bool {
@@ -1534,8 +1548,7 @@ pub const Engine = struct {
         const b = try a.create(Buf);
         const surf = try rt.Surface.create(io.bytes());
         errdefer surf.release();
-        var d: [4]u32 = undefined;
-        b.* = .{ .name = try a.dupe(u8, name), .surf = surf, .io = io, .t = try rt.Tensor.of(surf.base, io, ioDims(io, rankOf(name), &d)) };
+        b.* = .{ .name = try a.dupe(u8, name), .surf = surf, .io = io, .t = try view(surf.base, io, name) };
         return b;
     }
 
@@ -1866,16 +1879,12 @@ pub const Engine = struct {
         self.hi = @max(self.hi, self.pos);
         if (!logits) return &.{};
         // The head reads the decode rounds' last residual and partials: the last real row, in every row.
-        const H = self.model.arch.hidden;
         const dr = self.model.arch.decode_rows;
         const R = 2 * self.model.arch.layers;
         const HR = self.model.headRound();
         for (0..self.model.lanes) |l| {
             for ([_]*Buf{ self.res[1][l][R % 2].?, self.part[1][l][(R + 1) % 2].? }, [_]*Buf{ self.res[0][l][HR % 2].?, self.part[0][l][(HR + 1) % 2].? }) |src, dst| {
-                for (0..H) |h| {
-                    const v = src.t.f16At(&.{ 0, @intCast(h), 0, n - 1 }).*;
-                    for (0..dr) |r| dst.t.f16At(&.{ 0, @intCast(h), 0, @intCast(r) }).* = v;
-                }
+                spreadRow(src.t, dst.t, n - 1, dr);
             }
         }
         try self.runRounds(&self.head_round);
@@ -2770,6 +2779,26 @@ test "KV history: positions [a, b) out and back across tiles and padded rows, th
     try testing.expectEqual(@as(f16, 0), c.at(1, 0, 0).*);
 }
 
+test "prefill hands the head its last row, the partial sum as the residual" {
+    // A [1, 4, 1, 8] activation: how the programs declare residuals ("x") and partial sums ("p").
+    var io = std.mem.zeroes(rt.Io);
+    io.batches = 1;
+    io.channels = 4;
+    io.depth = 1;
+    io.height = 1;
+    io.width = 8;
+    io.row_stride = 16;
+    io.plane_stride = 16;
+    io.batch_stride = 64;
+    for ([_][]const u8{ "x", "p" }) |name| {
+        var src: [32]f16 = undefined;
+        for (&src, 0..) |*v, i| v.* = @floatFromInt(i);
+        var dst: [32]f16 = @splat(0);
+        spreadRow(try view(@ptrCast(&src), io, name), try view(@ptrCast(&dst), io, name), 5, 8);
+        for (dst, 0..) |v, i| try testing.expectEqual(@as(f16, @floatFromInt(i / 8 * 8 + 5)), v);
+    }
+}
+
 // ── gated: a real pack on the Neural Engine (ANE_TEST_PACK=<MLX pack dir>) ──
 
 const model_mod = @import("../../sdk/config/model.zig");
@@ -2897,6 +2926,37 @@ test "pack on the ANE: a prompt past the first context decodes like a short one 
     try testing.expect(e.ctx > m.ctxs[0]);
     for (0..24) |_| logits = try e.step(argmax(logits));
     try testing.expect(std.math.isFinite(@as(f32, logits[0])));
+}
+
+/// The last logits of `prompt` fed as its first `head` tokens, then decode calls, into `out`.
+fn fedLogits(m: *Model, prompt: []const u32, head: usize, out: []f32) !void {
+    const e = try Engine.open(m, testing.io, 0);
+    defer e.deinit();
+    var logits = try e.feed(prompt[0..head], null, null);
+    var i = head;
+    while (i < prompt.len) : (i += m.arch.decode_rows) logits = try e.feed(prompt[i..][0..m.arch.decode_rows], null, null);
+    for (out, logits) |*v, l| v.* = l;
+}
+
+test "pack on the ANE: a prefilled prompt ends like one fed in decode calls (ANE_TEST_PACK)" {
+    const io = testing.io;
+    const a = testing.allocator;
+    const m = (try testModel(io, 1)) orelse return error.SkipZigTest;
+    defer m.deinit();
+    const dr = m.arch.decode_rows;
+    const prompt = try testPrompt(a, 3 * dr);
+    defer a.free(prompt);
+    const want = try a.alloc(f32, m.arch.vocab);
+    defer a.free(want);
+    const got = try a.alloc(f32, m.arch.vocab);
+    defer a.free(got);
+    // The last logits from the prefill head (2 blocks of rows), then from a decode call over the
+    // history a prefill wrote.
+    for ([_]usize{ 2 * dr, 3 * dr }) |len| {
+        try fedLogits(m, prompt[0..len], dr, want);
+        try fedLogits(m, prompt[0..len], 2 * dr, got);
+        try testing.expect(cosine(want, got) > 0.999);
+    }
 }
 
 test "pack on the ANE: a restored checkpoint continues like the live state (ANE_TEST_PACK)" {

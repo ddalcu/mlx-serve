@@ -178,7 +178,7 @@ pub const Arch = struct {
 };
 
 /// One weight entry of a program: where its codes and scales go and what fills them.
-const Pending = struct { lin: Linear, w: Weight };
+const Pending = struct { lin: Linear, w: Weight, gain: f32 = 1 };
 
 const LayerW = struct {
     linear: bool,
@@ -250,6 +250,13 @@ pub const Program = struct {
         return w;
     }
 
+    /// `w`'s row scales times `gain` once converted.
+    fn rescale(self: *Program, w: Weight, gain: f32) void {
+        for (self.pending.items) |*p| if (p.w.codes.data == w.codes.data) {
+            p.gain = gain;
+        };
+    }
+
     /// A dense vector of the pack as an FP16 entry, `plus` added. MLX packs store the qwen3_5 norms
     /// with HF's +1 folded in (mlx-lm's sanitize), all but the DeltaNet gated norm's plain weight.
     fn vector(self: *Program, name: []const u8, len: u32, plus: f32) !Blob.Entry {
@@ -289,6 +296,12 @@ pub const Program = struct {
             .up = try self.linear(try fmtb(&b, "{s}.{s}.mlp.up_proj", .{ p, ln }), A.ffn, A.hidden, &ffn, 0, A.hidden),
             .down = try self.linear(try fmtb(&b, "{s}.{s}.mlp.down_proj", .{ p, ln }), A.hidden, A.ffn, &all, ln_ * H.ffn, H.ffn),
         };
+        // Ungated attention grows massive activations (Qwen3's first token: MLP products of 4000 to
+        // 8000) and the ANE's INT8 conv turns an input past 65504 / 16 into inf: `up` hands `down` 1/16.
+        if (!A.hasAttnGate()) {
+            self.rescale(w.up, 1.0 / 16.0);
+            self.rescale(w.down, 16);
+        }
         if (w.linear) {
             // The conv's channels and in_proj_qkv's rows: this lane's q, k and v heads.
             const ch = [_][2]u32{ .{ ln_ * H.kd(), H.kd() }, .{ A.kd() + ln_ * H.kd(), H.kd() }, .{ 2 * A.kd() + ln_ * H.vd(), H.vd() } };
@@ -352,6 +365,7 @@ pub const Program = struct {
             .lin = pd.lin,
             .codes = std.mem.bytesAsSlice(i8, self.blob.data(pd.w.codes)),
             .scales = std.mem.bytesAsSlice(f16, self.blob.data(pd.w.scales.?)),
+            .gain = pd.gain,
         };
         try pack_mod.convert(self.allocator, jobs, threads);
     }
@@ -1656,6 +1670,81 @@ test "qwen program text is pinned: lane units, heads and prefill cores" {
         h.update(try g.finish());
     }
     try testing.expectEqual(@as(u64, 13892745179278487605), h.final());
+}
+
+test "dense MLP on the ANE: products past 4096 stay finite and match the math" {
+    const rt = @import("rt.zig");
+    const mlx = @import("../../mlx/ffi.zig");
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !rt.available()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var A = tiny;
+    A.full_interval = 1;
+    A.gate = false;
+    A.rot = A.hd;
+    const tp = try TestPack.init(a, A, 3);
+    defer tp.deinit();
+    var prog = try Program.init(a, A, &tp.pack, "model", 4 << 20);
+    defer prog.deinit();
+    const w = try prog.layer(0, 0);
+    const shape = Shape.of(&.{ 1, A.hidden, 1, 8 });
+    var v: [1]Var = undefined;
+    try prog.g.begin("m", &.{.{ .name = "x", .shape = shape }}, &v);
+    try prog.g.end(&.{try prog.g.named(try mlp(&prog.g, A, w, v[0]), "y")});
+    try prog.fill(1);
+    const built = try prog.take();
+    var err: rt.ErrBuf = .{};
+    const ane = try rt.Program.create("mlp", built.text, built.blob, &.{0}, &err);
+    defer ane.deinit();
+    const proc = try ane.function("m");
+    const xi = try ane.io(proc, false, 0);
+    const yi = try ane.io(proc, true, 0);
+    const xs = try rt.Surface.create(xi.bytes());
+    defer xs.release();
+    const ys = try rt.Surface.create(yi.bytes());
+    defer ys.release();
+    const x = try rt.Tensor.of(xs.base, xi, shape.dims());
+    const y = try rt.Tensor.of(ys.base, yi, shape.dims());
+    // Inputs of +-100: gate times up reaches tens of thousands, as on Qwen3's first token.
+    var prng = std.Random.DefaultPrng.init(5);
+    for (0..A.hidden) |i| for (0..8) |t| {
+        x.f16At(&.{ 0, @intCast(i), 0, @intCast(t) }).* = if (prng.random().boolean()) 100 else -100;
+    };
+    const req = try ane.request(0, proc, &.{xs.ref}, &.{ys.ref}, &err);
+    defer req.deinit();
+    try req.run(&err);
+
+    const gate = tp.pack.get("model.layers.0.mlp.gate_proj.weight").?;
+    const up = tp.pack.get("model.layers.0.mlp.up_proj.weight").?;
+    const down = tp.pack.get("model.layers.0.mlp.down_proj.weight").?;
+    const prod = try a.alloc(f32, A.ffn);
+    defer a.free(prod);
+    var xy: f64 = 0;
+    var xx: f64 = 0;
+    var yy: f64 = 0;
+    var widest: f32 = 0;
+    for (0..8) |t| {
+        for (prod, 0..) |*p, j| {
+            var g: f32 = 0;
+            var u: f32 = 0;
+            for (0..A.hidden) |i| {
+                const xv: f32 = x.f16At(&.{ 0, @intCast(i), 0, @intCast(t) }).*;
+                g += gate.at(j * A.hidden + i) * xv;
+                u += up.at(j * A.hidden + i) * xv;
+            }
+            p.* = g / (1 + @exp(-g)) * u;
+            widest = @max(widest, @abs(p.*));
+        }
+        for (0..A.hidden) |h| {
+            var want: f64 = 0;
+            for (prod, 0..) |p, j| want += down.at(h * A.ffn + j) * p;
+            const got: f64 = y.f16At(&.{ 0, @intCast(h), 0, @intCast(t) }).*;
+            xy += want * got;
+            xx += want * want;
+            yy += got * got;
+        }
+    }
+    try testing.expect(widest > 4096);
+    try testing.expect(xy / @sqrt(xx * yy) > 0.999);
 }
 
 test "lane program: every round takes the residual and both partials and returns its own" {

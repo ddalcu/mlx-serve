@@ -2,7 +2,15 @@
 
 ## Unreleased
 
+- **Qwen3 on the Neural Engine (`--ane`) answers correctly again**: it produced repeated or blank text at every context size.
+
+- **With the prompt cache off, Neural Engine models no longer compute a reply's first word from the wrong prompt position.**
+
+- **The server now answers this Mac only**: to reach it from another device or a container again, set Settings → Server → Host to `0.0.0.0` (command line: `--host 0.0.0.0`); existing app installs are switched over once, and LAN Sharing keeps working.
+
 - **Muse-Glimmer 30B and its DFlash2 assistant run on the Neural Engine with `--ane`** (text only: no images or grammar there).
+
+- **STQ packs run on Sushi 2.0.0-preview2** (Qwen4 and DeepSeek-V4.1). Hy4-Flash STQ packs no longer load: that build of Sushi's engine leaves Hy4 out.
 
 - **Gemma 4's assistant drafter works again in long conversations** (past about 1,000 tokens it had been switching itself off), and drafting rounds no longer copy the KV cache.
 
@@ -30,6 +38,8 @@
 - **MiniMax-H3 split across Macs no longer hangs on the first video after the model is unloaded and loaded again.**
 
 - **A DeepSeek-V4.1 `--dist tensor` step that fails on the server's Mac no longer hangs the next request**; the group is refused until restarted.
+
+- **A reply that mentions `<tool_call>` is no longer cut off there** when the request declares tools.
 
 - **Unattended agent runs stay in their folder**: scheduled tasks below YOLO, Quick Launcher and Telegram turns could change directory out of it and read or write anywhere.
 

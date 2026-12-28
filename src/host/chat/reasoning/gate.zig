@@ -1287,6 +1287,44 @@ test "ReasoningGate: a tools stream holds trailing whitespace until more text or
     };
 }
 
+// A tag the model only names reaches both channels whole, though the gate holds everything after it.
+test "ReasoningGate: a tools stream delivers a reply that names a tool tag" {
+    const a = testing.allocator;
+    for ([_]bool{ true, false }) |atomic| {
+        var g = ReasoningGate.init(.{
+            .dialect = .bare_think,
+            .atomic = if (atomic) .{ .opener = OPENER, .closer = CLOSER } else .{},
+            .enable_thinking = true,
+            .prompt_opened_think = true,
+            .gated = true,
+            .has_tools = true,
+        });
+        defer g.deinit(a);
+        const out = try collectGateText(a, &g, &.{
+            .{ 1, "Name the " },
+            .{ 2, "<tool_call>" },
+            .{ 1, " tag." },
+            .{ CLOSER, "</think>" },
+            .{ 1, "The raw" },
+            .{ 1, " " },
+            .{ 2, "<tool_call>" },
+            .{ 1, " tag stays." },
+        }, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        const tail = try g.endTail(a);
+        defer tail.deinit(a);
+        const content = try std.mem.concat(a, u8, &.{ out.content, tail.content });
+        defer a.free(content);
+        var reasoning: std.ArrayList(u8) = .empty;
+        defer reasoning.deinit(a);
+        try reasoning.appendSlice(a, out.reasoning);
+        while (nextUnstreamedCleanReasoning(tail.reasoning, &g.reasoning_streamed, g.dialect)) |r| try reasoning.appendSlice(a, r);
+        try testing.expectEqualStrings("Name the <tool_call> tag.", reasoning.items);
+        try testing.expectEqualStrings("The raw <tool_call> tag stays.", content);
+    }
+}
+
 test "ReasoningGate text mode: Gemma mid-turn re-open, bare_think foreign immunity, and endTail" {
     const a = testing.allocator;
 

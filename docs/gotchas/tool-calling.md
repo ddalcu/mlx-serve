@@ -304,6 +304,14 @@ the model its own malformed markup; a marker split across tokens and a mangled o
 concatenates before cutting; `/v1/messages` non-stream cuts at emission because it parses the split text. Guard: three
 capture corpus entries + the reasoning-side markup invariant.
 
+### A reply that named the tool tag stopped at it
+Defect: with tools, Qwen4 asked about `<tool_call>` answered `The raw` and `stop`, no call (#2136); "<tool_call> and
+</tool_call>" parsed as a call named `and`. Cause: trim and parser took the tag whatever followed. Fix, shared by both
+(`namedInSentence`): a closed `<tool_call>`, `<|tool_call>` or `[TOOL_CALLS]` whose own line goes on with prose is text;
+a new line, a tag, JSON or a glued name still opens a call. The first byte past the blanks decides: `ReasoningScan`
+reuses splits and needs the verdict to flip at most once. Guard: the mention/call unit test, the gated-stream test,
+corpus "prose naming the tool_call tag".
+
 ### No `tools` = raw text on both paths
 Defect: LFM2.5 answering in its own call format with no `tools` field returned `content: ""` non-streamed but raw text
 streamed. Fix: the non-stream split keeps markup when the request has no tools, as vLLM, SGLang, llama.cpp and Ollama

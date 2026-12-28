@@ -166,7 +166,7 @@ mlx-serve serve</pre></div>
       <tr><th>Flag</th><th>Meaning</th></tr>
       <tr><td><code>--model &lt;dir&gt;</code></td><td>Path to a model directory (alternative to the pulled-library workflow).</td></tr>
       <tr><td><code>--serve</code></td><td>HTTP server mode (with <code>--model</code>; the <code>serve</code> subcommand implies it).</td></tr>
-      <tr><td><code>--host &lt;ip&gt;</code> / <code>--port &lt;n&gt;</code></td><td>Bind address and port (defaults <code>0.0.0.0</code> : <code>11234</code>).</td></tr>
+      <tr><td><code>--host &lt;ip&gt;</code> / <code>--port &lt;n&gt;</code></td><td>Bind address and port (defaults <code>127.0.0.1</code> : <code>11234</code>, this machine only; <code>--host 0.0.0.0</code> lets other devices connect).</td></tr>
       <tr><td><code>--model-dir &lt;dir&gt;</code></td><td>Directory of models to discover at startup — they appear in <code>/v1/models</code> and load on demand.</td></tr>
       <tr><td><code>--ctx-size &lt;n&gt;</code></td><td>Max context length (default: auto-budgeted from the model max and available GPU memory).</td></tr>
       <tr><td><code>--timeout &lt;n&gt;</code></td><td><b>Stall</b> timeout: abort after <i>n</i> seconds without a new token (default 300, 0 = off). A request that keeps generating never times out.</td></tr>

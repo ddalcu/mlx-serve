@@ -767,6 +767,16 @@ Built-but-never-dispatched is visible only to engagement counts.
 Defect: two M5 Max testers measured -11%/-7.5% at the shipped default: NAX GPU prefill outruns the ANE seam. Fix:
 `ane.anePrefillAllowed` refuses on NAX by name (`MLX_SERVE_ANE_FORCE=1` overrides).
 
+### The LM engine: Qwen3 gave garbage, two independent bugs
+Defect: dense Qwen3 on `--ane` produced repeated or blank text at every context size; qwen3_5 looked fine. Causes:
+(1) the ANE's INT8 conv turns an input past 65504 / 16 (about 4096) into inf, and Qwen3's ungated attention grows massive
+activations (first token: MLP products of 4000-8000) so `down_proj` blew up; (2) the head after a prefill read the
+partial sum at position 0 instead of the last row (partial buffers were rank 3, indexed as rank 4, on every arch;
+the server reaches it with the prefix cache off, since a checkpoint leaves the last 8 tokens to a decode call).
+Fix: ungated MLPs carry 1/16 in the row scales from `up` to `down` (program text unchanged), partials are rank 4, and
+`Tensor.offset` asserts the index matches the rank. Guards: `dense MLP on the ANE: products past 4096 ...`,
+`prefill hands the head its last row ...`, `pack on the ANE: a prefilled prompt ...` (ANE_TEST_PACK).
+
 ## DFlash2 and MTP heads in the wild
 
 ### DFlash2 port (incoai): names, a bare `qwen3` type, a reverted seam, a prompt gate

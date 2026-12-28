@@ -122,6 +122,10 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// close the ssh mapping. Zero changes to SandboxPortForwarder itself —
     /// `targetPortOverride` is the seam.
     private var sshForwarder: SandboxPortForwarder?
+    /// Carries the guest to a server bound to this Mac only (created per networked boot).
+    private var hostRelay: SandboxHostRelay?
+    /// That server's port; nil when the launched one listens wider. Guarded by `lock`.
+    private var localServerPort: UInt16?
     /// Live CLI sessions (embedded terminal / agent TUIs) pinning the guest —
     /// while non-empty, a workspace switch that needs a remount is DECLINED
     /// instead of silently rebooting the VM out from under the session.
@@ -146,6 +150,11 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     // MARK: Configuration (from Settings)
 
     var isEnabled: Bool { lock.lock(); defer { lock.unlock() }; return enabled }
+
+    /// The server just launched: its port when it listens on this Mac only, else nil.
+    func setLocalServer(port: UInt16?) {
+        lock.lock(); localServerPort = port; lock.unlock()
+    }
 
     /// A build with no host shell (the App Store build) cannot have the sandbox
     /// off: `ShellHandler.route` already forces every command into the guest,
@@ -255,16 +264,19 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         let g = guest
         let fwd = forwarder
         let sfwd = sshForwarder
+        let relay = hostRelay
         guest = nil
         sharedRoot = nil
         mountedProjects = [:]
         forwarder = nil
         sshForwarder = nil
+        hostRelay = nil
         currentSshPort = nil
         rootfsPath = nil
         bootLock.unlock()
         fwd?.stop()
         sfwd?.stop()
+        relay?.stop()
         setGuestRunning(false)
         setSshPort(nil)
         return g
@@ -1213,6 +1225,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         guest?.shutdown(); guest = nil; sharedRoot = nil; mountedProjects = [:]
         forwarder?.stop(); forwarder = nil
         sshForwarder?.stop(); sshForwarder = nil
+        hostRelay?.stop(); hostRelay = nil
         currentSshPort = nil; rootfsPath = nil
         setSshPort(nil)
         terminalCwd = "/workspace" // a fresh guest starts in its workdir
@@ -1309,6 +1322,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                                    exitCode: 0, at: Date()))
             }
             forwarder = fwd
+            hostRelay = SandboxHostRelay()
         }
         if bootSshPort != nil {
             // Own forwarder for ssh: same class, fixed mapping localhost:<port> →
@@ -1321,9 +1335,14 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         }
         var announcedIP: String?
         var reclaim: GuestMemoryReclaim?
-        g.onNetSnapshot = { [weak self, weak g, weak fwd = forwarder, weak sshFwd = sshForwarder] text in
+        g.onNetSnapshot = { [weak self, weak g, weak fwd = forwarder, weak sshFwd = sshForwarder, weak relay = hostRelay] text in
             guard let self else { return }
             let snap = GuestNetParser.parse(text)
+            // Before the ssh mirror: a session must find the server when it lands.
+            if let relay, let ip = snap.ip {
+                let port = { self.lock.lock(); defer { self.lock.unlock() }; return self.localServerPort }()
+                relay.update(port.flatMap { SandboxHostRelay.route(guest: ip, serverPort: $0) })
+            }
             if let total = snap.memTotalKB, let avail = snap.memAvailableKB {
                 self.setGuestMemory(GuestMemory(totalKB: total, availableKB: avail))
                 if let g, let free = snap.memFreeKB, g.memoryBytes > 0 {
@@ -1361,6 +1380,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
             g.shutdown()
             forwarder?.stop(); forwarder = nil
             sshForwarder?.stop(); sshForwarder = nil
+            hostRelay?.stop(); hostRelay = nil
             NSLog("[sandbox] boot failed: \(error)\n--- guest console tail ---\n\(tail)\n--- end ---")
             throw SandboxError(message: L10n.format("sandbox failed to start: %@. Turn off the Agent Sandbox in Settings to run on the host, or check the base image. (guest console tail written to the server log)", String(describing: error)))
         }

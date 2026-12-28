@@ -2249,7 +2249,7 @@ private struct ServerSectionContent: View {
                         get: { appState.serverOptions.host },
                         set: { appState.serverOptions.host = $0.trimmingCharacters(in: .whitespaces) }
                     ),
-                    prompt: Text("0.0.0.0")
+                    prompt: Text("127.0.0.1")
                 )
                 .textFieldStyle(.roundedBorder)
                 .font(.app(.body).monospacedDigit())
