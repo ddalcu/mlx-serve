@@ -272,6 +272,10 @@ pub fn init(
     if (force_batched) {
         log.info("[scheduler] force_batched=on (MLX_SERVE_FORCE_BATCHED=1) — single-slot ticks will route through batched kernel\n", .{});
     }
+    const launch = @import("../../host/http/server.zig").launch();
+    launch.no_drafter = params.no_drafter;
+    launch.drafter_dir = params.drafter_dir;
+    launch.primary_model_dir = params.model_dir;
     self.* = .{
         .allocator = allocator,
         .io = io,

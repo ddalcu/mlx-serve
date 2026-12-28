@@ -1095,7 +1095,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--drafter") and i + 1 < args.len) {
             i += 1;
             drafter_dir = args[i];
-            server_mod.launch().drafter_dir = args[i];
         } else if (std.mem.eql(u8, args[i], "--draft-block-size") and i + 1 < args.len) {
             i += 1;
             draft_block_size = try std.fmt.parseInt(u32, args[i], 10);

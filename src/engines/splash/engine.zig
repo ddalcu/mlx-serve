@@ -52,26 +52,17 @@ pub const table: abi.Engine = .{
 /// Fast probe (no per-model subprocess): macOS M3+/26.4+ with staged `splash`, matching one of Splash's 8 families,
 /// supported quantization, and a DFlash2 draft on disk (in `~/.mlx-serve/drafters/`, model dirs, or HF cache).
 pub fn probe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callconv(.c) bool {
-    return probeWithRoots(abi.items(u8, model_dir), abi.items(u8, config_json), null, &.{}, out);
-}
-
-pub fn probeWithRoots(
-    dir: []const u8,
-    config_json: []const u8,
-    explicit_drafter: ?[]const u8,
-    search_roots: []const []const u8,
-    out: *abi.Verdict,
-) bool {
     const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = abi.items(u8, model_dir);
     if (!families.available(io, gpa)) {
         out.* = abi.Verdict.refuse(.unsupported, "Splash requires macOS 26.4+ on M3+ with staged splash binary");
         return false;
     }
-    const fam = families.matchDir(io, gpa, dir, config_json) orelse {
+    const fam = families.matchDir(io, gpa, dir, abi.items(u8, config_json)) orelse {
         out.* = abi.Verdict.refuse(.unsupported, "model architecture or quantization is not served by Splash");
         return false;
     };
-    const draft = families.findDraft(io, gpa, fam, dir, explicit_drafter, search_roots) orelse {
+    const draft = families.findDraft(io, gpa, fam, dir, null, &.{}) orelse {
         out.* = abi.Verdict.refuse(.unsupported, "no matching DFlash2 draft found on disk for Splash");
         return false;
     };

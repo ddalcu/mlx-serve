@@ -12,7 +12,6 @@ const stub_cache = @import("../registry/stub_cache.zig");
 const gen = @import("../media_jobs/gen.zig");
 const served = @import("../engines/served.zig");
 const ane_rt = @import("../../engines/ane/rt.zig");
-const splash_engine = @import("../../engines/splash/engine.zig");
 const outside = @import("../plugins/loader.zig");
 
 pub const Engine = @import("../registry/model_settings.zig").Engine;
@@ -46,10 +45,18 @@ pub fn enginesFor(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mo
     set.insert(.mlx);
     if (modality.fromType(model_type) == null) {
         if (ane_rt.available() and accepts(served.table(.ane).?.probe, path)) set.insert(.ane);
-        var sv: abi.Verdict = .{};
-        const l = @import("../http/server.zig").launch();
-        const launch_drafter: ?[]const u8 = if (l.drafter_dir.len > 0) l.drafter_dir else null;
-        if (splash_engine.probeWithRoots(path, "", launch_drafter, l.modelRoots(), &sv)) set.insert(.splash);
+        // Listed where pinning it would load.
+        const pick = served.splashPick(io, allocator, path, "", .{
+            .setting = true,
+            .launch_on = true,
+            .ane = false,
+            .drafter = served.launchDrafter(path, null),
+            .roots = @import("../http/server.zig").launch().modelRoots(),
+        });
+        if (pick == .takes) {
+            allocator.free(pick.takes.draft);
+            set.insert(.splash);
+        }
     }
     return set;
 }
