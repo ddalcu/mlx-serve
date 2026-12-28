@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MLXCore
 
@@ -327,5 +328,83 @@ final class ModelPaletteTests: XCTestCase {
         XCTAssertNil(variant.benchmarkID(resident: server.allModels.last!))
         server.allModels = []
         XCTAssertNil(server.chatGLP)
+    }
+
+    // MARK: - The drawn row
+
+    @MainActor
+    private func rowView(index: Int = 0, onPick: @escaping () -> Void = {},
+                         onOpenSettings: (() -> Void)? = nil) -> ModelPaletteRowView {
+        let row = ModelPalette.rows(local: [local("a/one")], lan: [])[0]
+        return ModelPaletteRowView(index: index, row: row, isCurrent: false, isSelected: false, hasOverrides: false,
+                                   onPick: onPick, onHoverEnter: {}, onOpenSettings: onOpenSettings)
+    }
+
+    /// Filtering moves a row without changing it; an equal row keeps its old hover closure, and Return then
+    /// loads whatever sits at the old position.
+    @MainActor
+    func testARowThatMovedIsNotEqualToWhereItWas() {
+        XCTAssertTrue(rowView(index: 2) == rowView(index: 2))
+        XCTAssertFalse(rowView(index: 2) == rowView(index: 0))
+    }
+
+    /// The padding around a row belongs to its button: a click there picks it.
+    @MainActor
+    func testTheRowsEdgesTakeTheClick() throws {
+        var picks = 0, opened = 0
+        let host = NSHostingView(rootView: rowView(onPick: { picks += 1 }, onOpenSettings: { opened += 1 })
+            .frame(width: 400))
+        let height = host.fittingSize.height
+        let window = NSWindow(contentRect: NSRect(x: -20000, y: -20000, width: 400, height: height),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        window.orderFrontRegardless()
+        addTeardownBlock { @MainActor in window.orderOut(nil) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        func click(_ x: CGFloat, _ y: CGFloat) {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                window.sendEvent(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: y), modifierFlags: [],
+                                                    timestamp: ProcessInfo.processInfo.systemUptime,
+                                                    windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                                    clickCount: 1, pressure: 1)!)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            }
+        }
+
+        click(100, height / 2)
+        XCTAssertEqual(picks, 1, "the middle of the row")
+        click(4, height / 2)
+        XCTAssertEqual(picks, 2, "the leading inset")
+        click(100, height - 2)
+        XCTAssertEqual(picks, 3, "the top inset")
+        click(100, 2)
+        XCTAssertEqual(picks, 4, "the bottom inset")
+        click(396, height / 2)
+        XCTAssertEqual(opened, 1, "the trailing inset is the settings button's")
+    }
+
+    func testGroupedPreservesFlatIndicesAndLocalPathsOnlyForLocalModels() {
+        let rows = ModelPalette.rows(local: [
+            local("a/one", source: .mlxServe),
+            local("b/two", source: .custom),
+            local("c/three", source: .custom),
+        ], lan: [lan("remote@studio", peer: "studio")])
+
+        XCTAssertEqual(rows.map(\.localPath), ["/models/a/one", "/models/b/two", "/models/c/three", nil])
+
+        let sections = ModelPalette.grouped(rows)
+        XCTAssertEqual(sections.map(\.section), [
+            LocalModelSource.mlxServe.sectionTitle,
+            LocalModelSource.custom.sectionTitle,
+            ModelPalette.networkSection,
+        ])
+        XCTAssertEqual(sections.flatMap { $0.entries.map(\.index) }, [0, 1, 2, 3])
+
+        var file = ModelSettingsFile()
+        var o = ModelOverride()
+        o.ctxSize = 32768
+        file.set(o, for: "/models/b/two")
+        XCTAssertFalse(file.hasSettings(for: "/models/a/one"))
+        XCTAssertTrue(file.hasSettings(for: "/models/b/two"))
     }
 }

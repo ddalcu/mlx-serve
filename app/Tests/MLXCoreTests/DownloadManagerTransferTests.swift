@@ -350,6 +350,47 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertTrue(manager.hasPartialDownload(repoId))
     }
 
+    /// A repo folder is a shelf: it can hold another quant's progress and no complete model at all.
+    func testCancellingAPausedGgufQuantKeepsTheRestOfTheRepoFolder() async throws {
+        let quant = GgufQuant(filename: "m-Q4_K_M.gguf", label: "Q4_K_M")
+        let dir = try writeModel(repoId, [("m-Q8_0.gguf.partial", Data("half".utf8)), ("notes.txt", Data("mine".utf8))])
+        HuggingFaceStubProtocol.serve(repo: repoId, files: [(quant.filename, Self.pseudoRandom(bytes: 17 << 20))],
+                                      throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.startGguf(repoId: repoId, quant: quant) { paused.fulfill() }
+        try await waitForPartial(under: dir, of: quant.filename)
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+
+        manager.cancel(repoId)
+
+        XCTAssertNil(manager.downloads[repoId])
+        XCTAssertFalse(Self.exists(dir, quant.filename + ".partial"))
+        XCTAssertFalse(Self.exists(dir, quant.filename + ".partial.parts"))
+        XCTAssertTrue(Self.exists(dir, "m-Q8_0.gguf.partial"), "another quant's progress")
+        XCTAssertTrue(Self.exists(dir, "notes.txt"))
+    }
+
+    func testCancellingAPausedVariantDropsItsOwnFolderOnly() async throws {
+        let repoDir = try writeModel(repoId, [("notes.txt", Data("mine".utf8))])
+        let variantDir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId + "-4bit")
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles().map { ("4bit/" + $0.0, $0.1) },
+                                      throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.startMlxVariant(repoId: repoId, variant: MlxVariant(folder: "4bit", label: "4-bit", sizeBytes: 0)) { paused.fulfill() }
+        try await waitForPartial(under: variantDir)
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+
+        manager.cancel(repoId)
+
+        XCTAssertNil(manager.downloads[repoId])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: variantDir), "no remnant that reads as a model")
+        XCTAssertTrue(Self.exists(repoDir, "notes.txt"), "the repo's own folder is not this download's")
+    }
+
     /// After a relaunch nothing remembers the transfer: the folder's own marker names the repo and the
     /// variant, so its My Models row resumes into the same folder.
     func testAVariantPausedBeforeARelaunchResumesFromItsMyModelsRow() async throws {
@@ -563,6 +604,165 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(s2))), shard2)
     }
 
+    // MARK: - Resume from a My Models row
+
+    /// Cancel while Hugging Face is still being asked: nothing has been written, so nothing may go. Here the row
+    /// is a copy in another folder, and the models folder holds a complete one under the same repo name.
+    func testCancellingAResumeBeforeTheTransferKeepsEveryFile() async throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("elsewhere/\(repoId)")
+        let model = try writeInterrupted(at: dir)
+        let other = try writeModel(repoId, [("installed.safetensors", Data("weights".utf8))])
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.resumeFiles())
+        let manager = DownloadManager(modelsRoot: tempRoot)
+
+        let finished = expectation(description: "resume settled")
+        manager.resume(model) { finished.fulfill() }
+        manager.cancel(repoId)
+        await fulfillment(of: [finished], timeout: 10)
+
+        XCTAssertNil(manager.downloads[repoId])
+        XCTAssertTrue(Self.exists(other, "installed.safetensors"), "another copy of the model")
+        XCTAssertTrue(Self.exists(dir, "done.safetensors"), "a finished shard")
+    }
+
+    func testAResumePausedBeforeTheTransferStaysPausedUntilRetried() async throws {
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        let model = try writeInterrupted(at: dir)
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.resumeFiles())
+        let manager = DownloadManager(modelsRoot: tempRoot)
+
+        let paused = expectation(description: "paused")
+        manager.resume(model) { paused.fulfill() }
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 10)
+        XCTAssertEqual(manager.downloads[repoId]?.status, .paused)
+        XCTAssertFalse(Self.exists(dir, "model.safetensors"))
+
+        let finished = expectation(description: "retried")
+        manager.retry(repoId: repoId) { finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 30)
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed, manager.downloads[repoId]?.error ?? "")
+        XCTAssertTrue(Self.exists(dir, "model.safetensors"))
+    }
+
+    func testCancellingAPausedResumeKeepsFinishedFiles() async throws {
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        let model = try writeInterrupted(at: dir)
+        let firstChunk = expectation(description: "first data chunk sent")
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.resumeFiles(), throttle: true) { firstChunk.fulfill() }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+
+        let paused = expectation(description: "paused")
+        manager.resume(model) { paused.fulfill() }
+        await fulfillment(of: [firstChunk], timeout: 10)
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 30)
+        XCTAssertEqual(manager.downloads[repoId]?.status, .paused)
+
+        manager.cancel(repoId)
+
+        XCTAssertNil(manager.downloads[repoId])
+        XCTAssertTrue(Self.exists(dir, "done.safetensors"))
+        XCTAssertTrue(Self.exists(dir, "config.json"))
+        XCTAssertTrue(Self.strays(in: dir).isEmpty, "left behind: \(Self.strays(in: dir))")
+    }
+
+    /// The listing answers the check, then fails when the transfer asks which shards to fetch.
+    func testAResumeWhoseSecondListingFailsEndsAsFailed() async throws {
+        let file = "m-Q4_K_M.gguf"
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        _ = try writeModel(repoId, [(file + ".partial", Data())])
+        HuggingFaceStubProtocol.serve(repo: repoId, files: [(file, Self.pseudoRandom(bytes: 1 << 20))],
+                                      listingsBeforeFailure: 1)
+        let manager = QuietManager(modelsRoot: tempRoot)
+
+        let finished = expectation(description: "resume settled")
+        manager.resume(quantModel(dir, file)) { finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 10)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .failed)
+        XCTAssertEqual(manager.alerts, ["Could not reach Hugging Face."])
+    }
+
+    /// Cancel drops the resumed quant's own partial, not the progress of another quant in the same folder.
+    func testCancellingAResumedQuantKeepsASiblingsPartial() async throws {
+        let file = "m-Q4_K_M.gguf", sibling = "m-Q8_0.gguf"
+        let dir = try writeModel(repoId, [(file + ".partial", Data()), (sibling + ".partial", Data("kept".utf8))])
+        let firstChunk = expectation(description: "first data chunk sent")
+        HuggingFaceStubProtocol.serve(repo: repoId,
+                                      files: [(file, Self.pseudoRandom(bytes: 1 << 20)),
+                                              (sibling, Self.pseudoRandom(bytes: 1 << 20))],
+                                      throttle: true) { firstChunk.fulfill() }
+        let manager = DownloadManager(modelsRoot: tempRoot)
+
+        let finished = expectation(description: "resume settled")
+        manager.resume(quantModel(dir, file)) { finished.fulfill() }
+        await fulfillment(of: [firstChunk], timeout: 10)
+        manager.cancel(repoId)
+        await fulfillment(of: [finished], timeout: 30)
+
+        XCTAssertNil(manager.downloads[repoId])
+        XCTAssertFalse(Self.exists(dir, file + ".partial"))
+        XCTAssertTrue(Self.exists(dir, sibling + ".partial"))
+    }
+
+    /// The sibling's row offers its trash while another quant downloads, so deleting it must leave that
+    /// download alone: its folder, its partial and its row.
+    func testDeletingASiblingQuantLeavesTheRunningDownloadAlone() async throws {
+        let wanted = "m-Q4_K_M.gguf", sibling = "m-Q8_0.gguf"
+        let dir = try writeModel(repoId, [(sibling, Self.pseudoRandom(bytes: 1 << 20))])
+        HuggingFaceStubProtocol.serve(repo: repoId,
+                                      files: [(wanted, Self.pseudoRandom(bytes: 1 << 20)),
+                                              (sibling, Self.pseudoRandom(bytes: 1 << 20))],
+                                      throttle: true)
+        let manager = DownloadManager(modelsRoot: tempRoot)
+
+        let finished = expectation(description: "download settled")
+        manager.startGguf(repoId: repoId, quant: GgufQuant(filename: wanted, label: "Q4_K_M")) { finished.fulfill() }
+        try await waitForPartial(under: dir, of: wanted)
+        XCTAssertNil(ModelRowActions.transfer(for: quantModel(dir, sibling), in: manager.downloads))
+        XCTAssertNotNil(ModelRowActions.transfer(for: quantModel(dir, wanted), in: manager.downloads))
+
+        manager.deleteModel(quantModel(dir, sibling))
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .downloading)
+        XCTAssertTrue(Self.exists(dir, wanted + ".partial"))
+        await fulfillment(of: [finished], timeout: 30)
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed, manager.downloads[repoId]?.error ?? "")
+        XCTAssertTrue(Self.exists(dir, wanted))
+        XCTAssertFalse(Self.exists(dir, sibling))
+    }
+
+    /// Records failure alerts: a modal one would hang the run.
+    private final class QuietManager: DownloadManager {
+        var alerts: [String] = []
+        override func presentFailureAlert(repoId: String, message: String) { alerts.append(message) }
+    }
+
+    private static func resumeFiles() -> [(String, Data)] {
+        fixtureFiles() + [("done.safetensors", pseudoRandom(bytes: 1 << 20))]
+    }
+
+    /// A download that stopped: everything but the big shard is on disk.
+    private func writeInterrupted(at dir: String) throws -> LocalModel {
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        for (name, body) in Self.resumeFiles() where name != "model.safetensors" {
+            try body.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
+        }
+        return LocalModel(id: "custom:\(repoId)", name: repoId, path: dir, sizeFormatted: "1 MB",
+                          modelType: "llama", source: .custom, kind: .base, defect: .missingShards)
+    }
+
+    private func quantModel(_ dir: String, _ file: String) -> LocalModel {
+        LocalModel(id: "mlxServe:\(repoId)#\(file)", name: repoId,
+                   path: (dir as NSString).appendingPathComponent(file), sizeFormatted: "1 MB",
+                   modelType: "gguf", source: .mlxServe, kind: .base, quantFile: file)
+    }
+
+    private static func exists(_ dir: String, _ file: String) -> Bool {
+        FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(file))
+    }
+
     func testRemainingBytesToDownloadEdgeCases() throws {
         // Bar: completed exact-size files contribute 0; mismatched files,
         // corrupt sidecars, and missing files count full size; valid partials
@@ -659,19 +859,22 @@ final class HuggingFaceStubProtocol: URLProtocol {
     private static var repos: [String: [(String, Data)]] = [:]
     private static var throttle = false
     private static var shardChunkFailuresLeft = 0
+    private static var listingsLeft: Int?
     private static var recorded: [Recorded] = []
     private static var onFirstData: (@Sendable () -> Void)?
     private static var generation: UInt64 = 0
     private static let streamQueue = DispatchQueue(label: "hf.stub.stream", qos: .userInitiated)
 
+    /// `listingsBeforeFailure`: the tree listing answers that many times, then 500.
     static func serve(repo: String, files: [(String, Data)], throttle: Bool = false,
-                      failFirstNShardChunks: Int = 0,
+                      failFirstNShardChunks: Int = 0, listingsBeforeFailure: Int? = nil,
                       onFirstData: (@Sendable () -> Void)? = nil) {
         lock.lock(); defer { lock.unlock() }
         self.generation &+= 1
         self.repos = repo.isEmpty ? [:] : [repo: files]
         self.throttle = throttle
         self.shardChunkFailuresLeft = failFirstNShardChunks
+        self.listingsLeft = listingsBeforeFailure
         self.recorded = []
         self.onFirstData = onFirstData
     }
@@ -684,6 +887,7 @@ final class HuggingFaceStubProtocol: URLProtocol {
         self.repos = repos
         self.throttle = false
         self.shardChunkFailuresLeft = 0
+        self.listingsLeft = nil
         self.recorded = []
         self.onFirstData = nil
     }
@@ -726,6 +930,15 @@ final class HuggingFaceStubProtocol: URLProtocol {
             let repo = path.dropFirst("/api/models/".count).split(separator: "/").prefix(2).joined(separator: "/")
             guard let files = repos[repo] else {
                 send(status: 404, body: Data(), headers: [:])
+                return
+            }
+            let refused = Self.lock.withLock {
+                guard let left = Self.listingsLeft else { return false }
+                Self.listingsLeft = max(left - 1, 0)
+                return left == 0
+            }
+            if refused {
+                send(status: 500, body: Data(), headers: [:])
                 return
             }
             let entries = files.map { ["type": "file", "path": $0.0, "size": $0.1.count] as [String: Any] }

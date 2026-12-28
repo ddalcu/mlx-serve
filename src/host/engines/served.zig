@@ -11,11 +11,14 @@ const io_util = @import("../../sdk/util/io_util.zig");
 const log = @import("../../sdk/util/log.zig");
 const glp = @import("../../sdk/weights/glp.zig");
 const lora = @import("../../sdk/weights/lora.zig");
+const splash_families = @import("../../engines/splash/families.zig");
+const distributed = @import("../../engines/mlx/cluster/distributed.zig");
+const cold_load = @import("../../engines/mlx/runtime/cold_load.zig");
 const metrics_mod = @import("../metrics/metrics.zig");
 
 /// Which engine serves an opened model: the Model Settings `engine` spellings, and `plugin` (an outside engine plugin,
 /// for the models it names; never a setting). `.mlx` has no table here.
-pub const Kind = enum { mlx, ane, llama, sushi, plugin };
+pub const Kind = enum { mlx, ane, llama, sushi, splash, plugin };
 
 /// The table serving `kind`; null for MLX, an outside plugin's (`loader.engineFor`) and an engine this build leaves out.
 pub fn table(kind: Kind) ?*const abi.Engine {
@@ -24,6 +27,7 @@ pub fn table(kind: Kind) ?*const abi.Engine {
         .llama => if (build_options.llama_engine) &@import("../../engines/llama/engine.zig").table else null,
         .ane => &@import("../../engines/ane/engine.zig").table,
         .sushi => @import("sushi.zig").table(),
+        .splash => &@import("../../engines/splash/engine.zig").table,
     };
 }
 
@@ -34,6 +38,7 @@ pub fn displayName(kind: Kind) []const u8 {
         .llama => "the embedded llama.cpp engine (GGUF)",
         .ane => "the Neural Engine",
         .sushi => "Sushi (STQ)",
+        .splash => "Splash (Metal 4)",
         .plugin => "an outside engine plugin",
     };
 }
@@ -47,6 +52,64 @@ pub fn fromGguf(e: engine_pick.Engine) Kind {
 /// Whether an MLX pack asks for the Neural Engine: its `ane` setting, else `--ane`.
 pub fn aneWanted(config: anytype, flag: bool) bool {
     return config.ane_override orelse flag;
+}
+
+/// What decides whether Splash takes a pack on this launch.
+pub const SplashAsk = struct {
+    /// Model Settings `engine`: true = splash, false = another engine, null = automatic.
+    setting: ?bool,
+    /// Off under `--no-splash`.
+    launch_on: bool,
+    /// The pack asks for the Neural Engine.
+    ane: bool,
+    /// The drafter the launch or Model Settings chose: "" = none, null = find one.
+    drafter: ?[]const u8,
+    /// Folders searched for a draft beside the pack's own.
+    roots: []const []const u8 = &.{},
+    /// Whether this Mac and this build can run Splash at all.
+    available: *const fn (std.Io, std.mem.Allocator) bool = splash_families.available,
+};
+
+pub const SplashPick = union(enum) {
+    /// The caller frees `draft`.
+    takes: struct { family: splash_families.Family, draft: []u8 },
+    /// Why not.
+    declines: []const u8,
+};
+
+/// One rule for the load and for `/v1/models`. Automatic mode also leaves to MLX (or the Neural Engine) what
+/// Splash lacks: `--ane`, a cluster, GLP and LoRA.
+pub fn splashPick(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, config_json: []const u8, ask: SplashAsk) SplashPick {
+    if (ask.setting == false) return .{ .declines = "its engine setting names another engine" };
+    if (ask.setting == null) {
+        if (!ask.launch_on) return .{ .declines = "--no-splash" };
+        if (ask.ane) return .{ .declines = "the pack asks for the Neural Engine" };
+        if (distributed.isActive()) return .{ .declines = "a cluster is active" };
+        if (glp.launchFor(dir)) |armed| {
+            glp.releaseVector(armed.vector);
+            return .{ .declines = "a GLP vector is armed" };
+        }
+        if (lora.launchFor(dir).any()) return .{ .declines = "a LoRA adapter is armed" };
+    }
+    if (ask.drafter) |d| if (d.len == 0) return .{ .declines = "Splash needs a DFlash2 draft and the drafter is off" };
+    const family = splash_families.matchDir(io, gpa, dir, config_json) orelse return .{ .declines = "Splash does not serve this architecture or quantization" };
+    if (!ask.available(io, gpa)) return .{ .declines = "Splash needs macOS 26.4+ on an M3 or later and its bundled binary" };
+    const draft = splash_families.findDraft(io, gpa, family, dir, ask.drafter, ask.roots) orelse return .{ .declines = "no matching DFlash2 draft on disk" };
+    return .{ .takes = .{ .family = family, .draft = draft } };
+}
+
+/// The drafter a load of `dir` takes on this launch with the model's `setting`: "" = none, null = find one.
+pub fn launchDrafter(dir: []const u8, setting: ?[]const u8) ?[]const u8 {
+    const l = @import("../http/server.zig").launch();
+    return cold_load.drafterFor(l.no_drafter, cold_load.coldLoadDrafterDir(l.no_drafter, l.primary_model_dir, l.drafter_dir, dir), setting);
+}
+
+/// What a Splash load may wire in all: what the OS grants now (`avail`, 0 = unknown), no more than
+/// `--max-resident-mem` (`cap`, 0 = off) leaves beside `resident`. 0 = Splash's own limit.
+pub fn splashBudget(avail: u64, cap: u64, resident: u64) u64 {
+    if (cap == 0) return avail;
+    const room = @max(cap -| resident, 1);
+    return if (avail == 0) room else @min(avail, room);
 }
 
 /// What the host's metrics sum across the engines beside MLX: requests not yet prefilled, their prompt tokens
@@ -77,6 +140,7 @@ pub const Served = struct {
         max_concurrent: u32 = 1,
         settings_json: []const u8 = "",
         config_json: []const u8 = "",
+        memory_budget: u64 = 0,
     };
 
     /// Opens `kind` on `spec`; a refusal is the engine's own error by name (`OpenError`), logged.
@@ -116,7 +180,7 @@ pub const Served = struct {
             .config_json = abi.span(u8, spec.config_json),
             .context = spec.context,
             .max_concurrent = spec.max_concurrent,
-            .memory_budget = 0,
+            .memory_budget = spec.memory_budget,
             .settings_json = abi.span(u8, spec.settings_json),
             .options_json = .{},
             .host = &s.host,
@@ -126,7 +190,7 @@ pub const Served = struct {
             log.err("[{s}] engine open failed: {s}\n", .{ @tagName(kind), abi.items(u8, v.why) });
             return openError(abi.items(u8, v.why));
         };
-        if ((kind == .plugin or kind == .sushi) and (s.info.threading != .own_thread or t.step != null)) {
+        if ((kind == .plugin or kind == .sushi or kind == .splash) and (s.info.threading != .own_thread or t.step != null)) {
             log.err("[plugin] {s}: an outside engine runs its own runtime on its own thread (`Threading.own_thread`)\n", .{abi.items(u8, s.info.name)});
             t.close(s.handle);
             return error.EngineNotOwnThread;
@@ -143,6 +207,12 @@ pub const Served = struct {
 
     pub fn caps(s: *const Served) abi.Caps {
         return s.info.caps;
+    }
+
+    /// False once the engine lost its runtime and serves nothing until it is opened again.
+    pub fn alive(s: *const Served) bool {
+        const f = s.table.aliveFn() orelse return true;
+        return f(s.handle);
     }
 
     /// What the engine holds now (its weights, KV and caches; outside MLX's counters).
@@ -250,6 +320,100 @@ test "aneWanted: the model's setting wins over --ane" {
     try testing.expect(!aneWanted(Cfg{ .ane_override = null }, false));
     try testing.expect(!aneWanted(Cfg{ .ane_override = false }, true));
     try testing.expect(aneWanted(Cfg{ .ane_override = true }, false));
+}
+
+test "splashPick: a setting pins it; automatic mode yields to what Splash lacks" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model");
+    try tmp.dir.createDirPath(io, "draft");
+    const cfg = "{\"model_type\":\"qwen4_moe\",\"vision_config\":{},\"text_config\":{\"model_type\":\"qwen4_moe_text\",\"hidden_size\":2048,\"num_hidden_layers\":40,\"num_experts\":256,\"vocab_size\":248320}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/config.json", .data = cfg });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/model.safetensors.index.json", .data = "{\"weight_map\":{\"model.layers.0.w\":\"a\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "draft/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "draft/model.safetensors", .data = "x" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const model = try std.fs.path.join(testing.allocator, &.{ base, "model" });
+    defer testing.allocator.free(model);
+    const draft = try std.fs.path.join(testing.allocator, &.{ base, "draft" });
+    defer testing.allocator.free(draft);
+
+    const Can = struct {
+        fn yes(_: std.Io, _: std.mem.Allocator) bool {
+            return true;
+        }
+        fn no(_: std.Io, _: std.mem.Allocator) bool {
+            return false;
+        }
+    };
+    const auto: SplashAsk = .{ .setting = null, .launch_on = true, .ane = false, .drafter = draft, .available = Can.yes };
+    const Case = struct { ask: SplashAsk, takes: bool };
+    var pinned = auto;
+    pinned.setting = true;
+    var other = auto;
+    other.setting = false;
+    var off = auto;
+    off.launch_on = false;
+    var off_pinned = off;
+    off_pinned.setting = true;
+    var ane = auto;
+    ane.ane = true;
+    var ane_pinned = ane;
+    ane_pinned.setting = true;
+    var no_draft = pinned;
+    no_draft.drafter = "";
+    var unavailable = pinned;
+    unavailable.available = Can.no;
+    for ([_]Case{
+        .{ .ask = auto, .takes = true },
+        .{ .ask = pinned, .takes = true },
+        .{ .ask = other, .takes = false },
+        .{ .ask = off, .takes = false },
+        .{ .ask = off_pinned, .takes = true },
+        .{ .ask = ane, .takes = false },
+        .{ .ask = ane_pinned, .takes = true },
+        .{ .ask = no_draft, .takes = false },
+        .{ .ask = unavailable, .takes = false },
+    }) |c| switch (splashPick(io, testing.allocator, model, cfg, c.ask)) {
+        .takes => |t| {
+            testing.allocator.free(t.draft);
+            try testing.expect(c.takes);
+        },
+        .declines => try testing.expect(!c.takes),
+    };
+    // A launch's GLP vector or LoRA adapter leaves the automatic choice to MLX.
+    lora.setLaunch(model, .{ .path = "/adapters/pi" }, &.{});
+    defer lora.setLaunch("", null, &.{});
+    try testing.expect(splashPick(io, testing.allocator, model, cfg, auto) == .declines);
+}
+
+test "splashBudget: what the OS grants, within what --max-resident-mem leaves" {
+    try testing.expectEqual(@as(u64, 0), splashBudget(0, 0, 0));
+    try testing.expectEqual(@as(u64, 100), splashBudget(100, 0, 30));
+    try testing.expectEqual(@as(u64, 70), splashBudget(100, 100, 30));
+    try testing.expectEqual(@as(u64, 40), splashBudget(40, 100, 30));
+    try testing.expectEqual(@as(u64, 60), splashBudget(0, 90, 30));
+    // Nothing left still bounds it: 0 would mean unbounded.
+    try testing.expectEqual(@as(u64, 1), splashBudget(100, 30, 50));
+}
+
+test "openTable: the memory budget reaches the engine" {
+    const Seen = struct {
+        var budget: u64 = 0;
+        fn open(o: *const abi.Open, _: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
+            budget = o.memory_budget;
+            out.* = abi.Verdict.refuse(.failed, "recorded");
+            return null;
+        }
+    };
+    var table_ = @import("../../testing/fake_engine.zig").own_thread;
+    table_.open = &Seen.open;
+    var progress: load_progress.Progress = .{};
+    var gauges: Gauges = .{};
+    try testing.expectError(error.EngineOpenFailed, Served.openTable(testing.allocator, .llama, &table_, .{ .model_dir = "/m", .memory_budget = 123 }, &progress, &gauges, null));
+    try testing.expectEqual(@as(u64, 123), Seen.budget);
 }
 
 test "openTable: an outside engine that wants the host's GPU thread is refused by name and closed" {

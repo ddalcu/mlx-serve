@@ -607,6 +607,7 @@ struct ModelInfo {
         case "mlx-gguf": return .mlxGguf
         case "llama", "gguf": return .llama
         case "sushi": return .sushi
+        case "splash": return .splash
         default: break // pre-field server or unknown future value → infer
         }
         switch architecture {
@@ -638,8 +639,23 @@ struct ModelInfo {
         case .llama: return "GGUF"
         case .mlxGguf: return "MLX GGUF"
         case .sushi: return "Sushi"
+        case .splash: return "Splash"
         }
     }
+
+    /// Accent color category shared by tray and My Models engine chips.
+    enum EngineBadgeTone: Equatable { case neutral, purple, cyan, orange }
+
+    static func engineBadgeTone(for badge: String) -> EngineBadgeTone {
+        switch badge {
+        case "ANE": return .purple
+        case "Splash": return .cyan
+        case "Sushi": return .orange
+        default: return .neutral
+        }
+    }
+
+    var engineBadgeTone: EngineBadgeTone { Self.engineBadgeTone(for: engineBadge) }
 
     /// "KV4" / "KV8" while this model stores a quantized KV cache.
     var kvBadge: String? {
@@ -714,6 +730,8 @@ enum ServerEngine: String, CaseIterable {
     case mlxGguf
     /// An STQ pack on Sushi's bundled engine: context, template and sampling apply; no MLX knob does.
     case sushi
+    /// Splash's bundled Metal 4 + DFlash2 engine on M3+ / macOS 26.4+.
+    case splash
 
     /// The MLX forward, whatever the weights' container: MLX-only knobs
     /// (spec decode, kv-quant, prefix cache) apply here.
@@ -782,7 +800,7 @@ struct SpecCostInfo: Equatable {
     }
 }
 
-struct MemoryInfo {
+struct MemoryInfo: Equatable {
     var activeBytes: Int64
     var peakBytes: Int64
     /// RAM available for a new allocation — the server's pre-flight number

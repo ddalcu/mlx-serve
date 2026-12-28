@@ -399,7 +399,7 @@ pub fn renderModelEntry(
             if (mtp_loaded) "true" else "false",
             if (mtp_loaded or peekStubMeta(io, entry.path).has_mtp) "true" else "false",
             if (config.rowExactDecode()) "true" else "false",
-            configuredKvQuantFor(config).wireName(),
+            if (entry.engine != null and entry.engine.?.kind == .splash) "8" else configuredKvQuantFor(config).wireName(),
             gen_temp_str,
             gen_top_p_str,
             gen_top_k_str,

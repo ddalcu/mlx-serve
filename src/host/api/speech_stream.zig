@@ -4,6 +4,7 @@
 
 const auth = @import("../http/auth.zig");
 const std = @import("std");
+const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const request_mod = @import("../../sdk/request/request.zig");
@@ -44,6 +45,7 @@ pub fn handle(
     allow_parallel_tools: bool,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     cache_key: u64,
     mrope: MropeData,
     tokenize_ns: u64,
@@ -79,6 +81,7 @@ pub fn handle(
         .kv_attn_fused = false,
         .vision_embeddings = vision_embeddings,
         .media = media,
+        .engine_media = engine_media,
         .cache_key = cache_key,
         .cache_group = stream.cache_group,
         .client = stream.client,

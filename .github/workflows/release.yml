@@ -205,6 +205,9 @@ jobs:
       - name: Fetch Sushi's engine dylib (STQ packs)
         run: bash scripts/fetch-sushi.sh
 
+      - name: Stage Splash's native engine
+        run: bash scripts/stage-splash.sh
+
       # Same key as ci.yml, so a tag build restores what main's CI already compiled.
       - name: Cache Zig build artifacts
         uses: actions/cache@v4
@@ -326,6 +329,12 @@ jobs:
           # binary's @executable_path/lib rpath finds it here, and it finds sushi.metallib beside it.
           cp lib/sushi/libsushi_engine.dylib lib/sushi/sushi.metallib "$STAGING/lib/"
 
+          # Splash's native engine (scripts/stage-splash.sh), spawned by mlx-serve. It loads its metallibs from
+          # its own folder. Signed below; the license and notices travel with the binary.
+          cp lib/splash/splash lib/splash/*.metallib lib/splash/splash.version "$STAGING/lib/"
+          cp lib/splash/LICENSE "$STAGING/SPLASH-LICENSE"
+          cp lib/splash/THIRD_PARTY_NOTICES "$STAGING/SPLASH-THIRD_PARTY_NOTICES"
+
           install_name_tool -change \
             @rpath/libmlxc.dylib \
             @executable_path/lib/libmlxc.dylib \
@@ -345,7 +354,7 @@ jobs:
           # future @rpath sibling deps) resolves to the same lib/ dir we just populated.
           install_name_tool -add_rpath @loader_path "$STAGING/lib/libmlx.dylib" 2>/dev/null || true
 
-          for lib in "$STAGING/lib/"*.dylib; do
+          for lib in "$STAGING/lib/"*.dylib "$STAGING/lib/splash"; do
             [ -f "$lib" ] && codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$lib"
           done
           # Outside plugins are compiled on the user's Mac (ad-hoc signed): library validation would refuse them.
@@ -441,6 +450,11 @@ jobs:
           # Mirrors app/build.sh.
           cp lib/sushi/libsushi_engine.dylib lib/sushi/sushi.metallib "$CONTENTS/Frameworks/"
 
+          # Splash's native engine, spawned by mlx-serve; signed with the Frameworks below. Mirrors app/build.sh.
+          cp lib/splash/splash lib/splash/*.metallib "$CONTENTS/Frameworks/"
+          mkdir -p "$CONTENTS/Resources/splash"
+          cp lib/splash/splash.version lib/splash/LICENSE lib/splash/THIRD_PARTY_NOTICES "$CONTENTS/Resources/splash/"
+
           # YbridOpus + YbridOgg dynamic frameworks (libopus/libogg) pulled by the
           # SwiftOGG SPM dep — VoicePreprocessor uses them to decode Telegram
           # Ogg/Opus voice notes. SwiftPM fetched them into app/.build/artifacts;
@@ -489,7 +503,7 @@ jobs:
 
           # Sign inside-out
           chmod -R u+w "$APP"
-          for fw in "$CONTENTS/Frameworks/"*.metallib "$CONTENTS/Frameworks/"*.dylib; do
+          for fw in "$CONTENTS/Frameworks/"*.metallib "$CONTENTS/Frameworks/"*.dylib "$CONTENTS/Frameworks/splash"; do
             [ -f "$fw" ] && codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$fw"
           done
           # Embedded .framework bundles (YbridOpus/YbridOgg) — re-sign over the
@@ -580,6 +594,8 @@ jobs:
           name: mlx-serve v${{ steps.version.outputs.version }}
           body: ${{ steps.changelog.outputs.notes }}
           draft: true
+          # A preview tag stays a pre-release: homebrew.yml never serves it.
+          prerelease: ${{ contains(steps.version.outputs.tag, '-pre-release.') }}
           files: |
             mlx-serve-bin-macos-arm64.tar.gz
             MLX-Serve.dmg

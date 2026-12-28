@@ -545,6 +545,8 @@ pub const ModelConfig = struct {
     lm_head_mxfp8_override: ?bool = null,
     /// The model's `ane` setting: serve it on the Neural Engine; null follows `--ane`.
     ane_override: ?bool = null,
+    /// The model's `engine` setting for Splash: `true` forces Splash, `false` disables it; null follows `--no-splash`.
+    splash_override: ?bool = null,
     /// The model's `stream_experts` setting: its routed experts read from the pack into slot rows; null = resident.
     stream_experts_override: ?@import("../weights/streamed.zig").Setting = null,
     /// The model's `prefix_cache_mem` setting in bytes; null = `--prefix-cache-mem`. `followCacheSettings` moves it on a

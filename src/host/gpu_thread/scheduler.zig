@@ -207,6 +207,7 @@ pub const Scheduler = struct {
     /// `--ane-prefill`, retained for cold loads (same class as `mtp_enabled`).
     ane_prefill: bool,
     ane: bool,
+    splash: bool = true,
     ane_slots: u32,
     ane_chunk_resolver: ?*const fn (*ModelConfig) u32,
     ane_headroom_resolver: ?*const fn (*const ModelConfig, u32) u64,

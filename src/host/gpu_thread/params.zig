@@ -80,6 +80,8 @@ pub const LoadParams = struct {
     ane_prefill: bool = false,
     /// `--ane`: serve the qwen3_5 dense packs on the Neural Engine (a model's `ane` setting wins).
     ane: bool = false,
+    /// Splash Metal 4 engine default (`--no-splash` sets false; a model's `engine` setting wins).
+    splash: bool = true,
     /// Engines on one load of each Neural Engine model (`--ane-slots`): that many requests run at once.
     ane_slots: u32 = 1,
     /// The Neural Engine build compiles fixed-shape tiles against the server's prefill-chunk pin, and gates on
@@ -232,6 +234,9 @@ pub const SubmitParams = struct {
     vision_embeddings: ?mlx.mlx_array = null,
     /// Media items in the prompt, for the prefix-cache key. Borrowed; the slot copies it.
     media: []const MediaSpan = &.{},
+    /// Decoded media items for an `abi.Engine` beside MLX (`abi.Request.media`).
+    /// Borrowed across the synchronous `submit` call; the engine copies what it keeps.
+    engine_media: []const abi.Media = &.{},
     /// Workload key for hot-cache eviction (`server.requestCacheKey`, 0 = anonymous).
     cache_key: u64 = 0,
     /// The request's `X-Cache-Group` (`Conn.cache_group`): a client-chosen salt folded into the

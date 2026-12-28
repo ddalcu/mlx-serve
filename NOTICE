@@ -14,6 +14,18 @@ Apache License, Version 2.0
 ================================================================================
 
 --------------------------------------------------------------------------------
+Splash
+https://github.com/incoai/splash
+Copyright incoai / Splash contributors
+Licensed under the Apache License, Version 2.0.
+
+Splash's native Metal 4 inference runtime (`splash`, `splash.metallib`,
+`host-step.metallib`, staged by `scripts/stage-splash.sh`) is optionally bundled
+and driven over its native binary protocol (`src/engines/splash/`). Its Metal
+kernels include MIT-licensed GGUF quantization material from llama.cpp and
+Looped Qwen, and Apache-2.0 int8 prefill schedules from oMLX.
+
+--------------------------------------------------------------------------------
 NVIDIA Nemotron / RADIO and Model Optimizer LiLiCorr
 https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16
 https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16

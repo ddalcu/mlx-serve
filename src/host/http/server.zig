@@ -228,6 +228,19 @@ pub const Launch = struct {
     ssm_checkpoint_max: u32 = 16,
     /// `--ane`: serve dense qwen3_5, Qwen3, and muse_glimmer MLX packs on the Neural Engine.
     ane: bool = false,
+    /// Splash Metal 4 + DFlash2 engine on M3+ / macOS 26.4+ (`--no-splash` turns it off).
+    splash: bool = true,
+    /// `--drafter`, `--no-drafter` and the `--model` they belong to, as the scheduler holds them (`launchDrafter`).
+    drafter_dir: []const u8 = "",
+    no_drafter: bool = false,
+    primary_model_dir: []const u8 = "",
+    /// Registered `--model-dir` folders, also searched for Splash DFlash2 draft checkpoints.
+    model_roots_buf: [8][]const u8 = @splat(""),
+    model_roots_len: u8 = 0,
+
+    pub fn modelRoots(self: *const Launch) []const []const u8 {
+        return self.model_roots_buf[0..self.model_roots_len];
+    }
 };
 pub const launch_shared = @import("../../sdk/util/shared.zig").Shared(Launch, "launch", .{}, @This());
 pub inline fn launch() *Launch {

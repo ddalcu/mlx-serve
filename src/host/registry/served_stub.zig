@@ -52,8 +52,21 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
         if (!sm.found) return null;
         in.model_max = if (sm.served_pack) sm.context_cap else sm.max_position_embeddings;
         const ane = served.table(.ane).?;
+        const splash = served.table(.splash).?;
+        const launch_cfg = @import("../http/server.zig").launch();
         var v: abi.Verdict = .{};
-        if ((ov.aneChoice() orelse @import("../http/server.zig").launch().ane) and ane.probe(abi.span(u8, path), .{}, &v)) {
+        const pick = served.splashPick(io, a, path, "", .{
+            .setting = ov.splashChoice(),
+            .launch_on = launch_cfg.splash,
+            .ane = ov.aneChoice() orelse launch_cfg.ane,
+            .drafter = served.launchDrafter(path, ov.drafter),
+            .roots = launch_cfg.modelRoots(),
+        });
+        if (pick == .takes) {
+            a.free(pick.takes.draft);
+            in.runtime = .outside;
+            in.runtime_limit = engineAnswer(splash, path, owner.decide(in).manualTokens());
+        } else if ((ov.aneChoice() orelse launch_cfg.ane) and ane.probe(abi.span(u8, path), .{}, &v)) {
             in.runtime = .ane;
             in.runtime_limit = engineAnswer(ane, path, owner.decide(in).manualTokens());
         } else if (sm.streamed or (sm.experts_stream and ov.stream_experts != null)) {

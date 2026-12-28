@@ -722,13 +722,18 @@ struct StatusMenuView: View {
                         .background(.quaternary)
                         .clipShape(Capsule())
                 }
-                let ane = info.engineBadge == "ANE"
+                let engineTint: Color = switch info.engineBadgeTone {
+                case .purple: .purple
+                case .cyan: .cyan
+                case .orange: .orange
+                case .neutral: .secondary
+                }
                 Text(verbatim: info.engineBadge)
                     .font(.app(.caption2).weight(.semibold))
-                    .foregroundStyle(ane ? Color.purple : Color.secondary)
+                    .foregroundStyle(engineTint)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(ane ? Color.purple.opacity(0.15) : Color.secondary.opacity(0.15))
+                    .background(engineTint.opacity(0.15))
                     .clipShape(Capsule())
                     .help("Engine serving this model")
                 if let kv = info.kvBadge {

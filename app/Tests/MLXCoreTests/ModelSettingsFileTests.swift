@@ -144,6 +144,7 @@ final class ModelSettingsFileTests: XCTestCase {
         o.engineChoice = nil
         XCTAssertTrue(o.isEmpty)
         XCTAssertEqual(ModelOverride(json: ["engine": "llama"]).engineChoice, "llama")
+        XCTAssertEqual(ModelOverride(json: ["engine": "splash"]).engineChoice, "splash")
         XCTAssertTrue(ModelOverride(json: ["engine": "ds4"]).changesLoad(from: ModelOverride()))
     }
 

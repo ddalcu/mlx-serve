@@ -235,7 +235,7 @@ pub fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedMo
     const spec = false;
     const mtp = config.isNemoSpeech();
     var timer = Stopwatch.init(stream.io);
-    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, 0, .{}, 0, false, null, null, if (superseded) |flag| .{ .partial_ids = flag } else .token_ids, null, stream) catch |err| {
+    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, mm.engine_media, 0, .{}, 0, false, null, null, if (superseded) |flag| .{ .partial_ids = flag } else .token_ids, null, stream) catch |err| {
         if (err == error.Superseded) return null;
         log.err("  -> {s}\n", .{@errorName(err)});
         sendGenerationError(allocator, stream, err, .openai) catch {};
@@ -297,7 +297,7 @@ pub fn handleSpeech(allocator: std.mem.Allocator, stream: *Conn, body: []const u
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, max_tokens, config, false, null, lm, false, 0)) return;
     var timer = Stopwatch.init(stream.io);
     var live: speech_stream.Live = .{ .conn = stream, .sse = format == .wav };
-    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = 0 }, config.eosTokenSlice(), 0, false, false, false, false, false, false, getTimeoutNs(), null, &.{}, 0, .{}, 0, false, null, null, .{ .speech = .{ .live = if (want_stream) &live else null } }, null, stream) catch |err| {
+    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = 0 }, config.eosTokenSlice(), 0, false, false, false, false, false, false, getTimeoutNs(), null, &.{}, &.{}, 0, .{}, 0, false, null, null, .{ .speech = .{ .live = if (want_stream) &live else null } }, null, stream) catch |err| {
         log.err("  -> {s}\n", .{@errorName(err)});
         // A raw PCM body carries no error: without its zero chunk the reader sees it cut short.
         if (live.sse or !live.began) sendGenerationError(allocator, stream, err, .openai) catch {};

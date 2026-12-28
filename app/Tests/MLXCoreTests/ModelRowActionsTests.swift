@@ -39,6 +39,49 @@ final class ModelRowActionsTests: XCTestCase {
         XCTAssertNil(ModelRowActions.transfer(for: m, in: ["ddalcu/Q-4bit": done]))
     }
 
+    /// A resumed download writing via `destDirOverride` matches its exact folder on disk
+    /// (and never falsely matches a sibling copy with the same repo name in another root).
+    func testTransferMatchesExactDestDirWhenRecorded() {
+        let homeCopy = LocalModel(id: "mlxServe:Jundot/Q", name: "Jundot/Q",
+                                  path: "/Users/x/.mlx-serve/models/Jundot/Q",
+                                  sizeFormatted: "4.6 GB", modelType: "qwen4_moe", source: .mlxServe, kind: .base,
+                                  defect: .interruptedDownload)
+        let extCopy = LocalModel(id: "custom:Jundot/Q", name: "Jundot/Q",
+                                 path: "/Volumes/4TB/models/Jundot/Q",
+                                 sizeFormatted: "4.6 GB", modelType: "qwen4_moe", source: .custom, kind: .base,
+                                 defect: .interruptedDownload)
+        let state = DownloadManager.DownloadState(progress: 0.2, status: .downloading, statusText: "Resuming…",
+                                                  destDir: "/Users/x/.mlx-serve/models/Jundot/Q")
+        XCTAssertEqual(ModelRowActions.transfer(for: homeCopy, in: ["Jundot/Q": state])?.repoId, "Jundot/Q")
+        XCTAssertNil(ModelRowActions.transfer(for: extCopy, in: ["Jundot/Q": state]),
+                     "exact destDir must not claim a different root's copy")
+    }
+
+    /// A GGUF folder is a shelf: only the quants a transfer is fetching show it, nested split shards included.
+    func testAQuantRowShowsOnlyATransferOfItsOwnFile() {
+        let repo = "/Users/x/.mlx-serve/models/org/m-GGUF"
+        func row(_ file: String) -> LocalModel {
+            LocalModel(id: "mlxServe:org/m-GGUF#\(file)", name: "org/m-GGUF", path: "\(repo)/\(file)",
+                       sizeFormatted: "1 GB", modelType: "gguf", source: .mlxServe, kind: .base,
+                       quantFile: (file as NSString).lastPathComponent)
+        }
+        let shards = ["Q4/m-Q4-00001-of-00002.gguf", "Q4/m-Q4-00002-of-00002.gguf"]
+        let downloads = ["org/m-GGUF": DownloadManager.DownloadState(status: .downloading, destDir: repo, files: shards)]
+        XCTAssertNotNil(ModelRowActions.transfer(for: row(shards[0]), in: downloads))
+        XCTAssertNil(ModelRowActions.transfer(for: row("m-Q8_0.gguf"), in: downloads))
+    }
+
+    /// One transfer per repo: Resume on a sibling quant would do nothing while another downloads.
+    func testResumeIsNotDrawnWhileTheRepoIsAlreadyDownloading() {
+        let m = LocalModel(id: "mlxServe:org/m-GGUF#m-Q8_0.gguf", name: "org/m-GGUF",
+                           path: "/Users/x/.mlx-serve/models/org/m-GGUF/m-Q8_0.gguf", sizeFormatted: "1 GB",
+                           modelType: "gguf", source: .mlxServe, kind: .base, quantFile: "m-Q8_0.gguf",
+                           defect: .interruptedDownload)
+        let running = DownloadManager.DownloadState(status: .downloading)
+        XCTAssertTrue(ModelRowActions.showsResume(m, downloads: ["org/other": running]))
+        XCTAssertFalse(ModelRowActions.showsResume(m, downloads: ["org/m-GGUF": running]))
+    }
+
     /// Our own tree: trash from the start, no lock to click.
     /// An unfinished download we own can be resumed from its row; a folder another tool owns, a complete
     /// model, a folder with no weights at all, or one still downloading cannot.

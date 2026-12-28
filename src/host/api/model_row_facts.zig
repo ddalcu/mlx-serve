@@ -43,8 +43,21 @@ pub fn enginesFor(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mo
         return set;
     }
     set.insert(.mlx);
-    if (modality.fromType(model_type) == null and ane_rt.available() and
-        accepts(served.table(.ane).?.probe, path)) set.insert(.ane);
+    if (modality.fromType(model_type) == null) {
+        if (ane_rt.available() and accepts(served.table(.ane).?.probe, path)) set.insert(.ane);
+        // Listed where pinning it would load.
+        const pick = served.splashPick(io, allocator, path, "", .{
+            .setting = true,
+            .launch_on = true,
+            .ane = false,
+            .drafter = served.launchDrafter(path, null),
+            .roots = @import("../http/server.zig").launch().modelRoots(),
+        });
+        if (pick == .takes) {
+            allocator.free(pick.takes.draft);
+            set.insert(.splash);
+        }
+    }
     return set;
 }
 
@@ -79,9 +92,11 @@ pub fn write(allocator: std.mem.Allocator, out: *std.ArrayList(u8), chat_ctx: ?u
 /// The facts of one registry entry, its engines answered once (`LoadedModel.engines`). Registry mutex held.
 pub fn forEntry(allocator: std.mem.Allocator, io: std.Io, entry: anytype, model_type: []const u8, chat_ctx: ?u64, mlx_gguf: bool) ![]u8 {
     if (entry.engines == null) entry.engines = enginesFor(io, allocator, entry.path, model_type, mlx_gguf).bits.mask;
+    var set: Engines = .{ .bits = .{ .mask = @intCast(entry.engines.?) } };
+    if (entry.engine) |eng| if (eng.kind == .splash) set.insert(.splash);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try write(allocator, &out, chat_ctx, modalityName(io, entry.path, model_type), .{ .bits = .{ .mask = @intCast(entry.engines.?) } }, outside.servingName(io, entry.path), stub_cache.peek(io, entry.path).expert_bank);
+    try write(allocator, &out, chat_ctx, modalityName(io, entry.path, model_type), set, outside.servingName(io, entry.path), stub_cache.peek(io, entry.path).expert_bank);
     return out.toOwnedSlice(allocator);
 }
 

@@ -274,6 +274,9 @@ fn printUsage(io: std.Io) void {
         \\  --no-mtp            Disable the Qwen native MTP head (auto-loaded
         \\                        when the model dir ships mtp/weights.safetensors;
         \\                        priority: MTP > drafter > PLD).
+        \\  --no-splash         Disable the Splash Metal 4 + DFlash2 engine on M3+
+        \\                        macOS 26.4+ and serve those models on MLX instead
+        \\                        (a model's `engine` setting still wins).
         \\  --ple-gpu           Qwen3.8-Flash-Next and Qwen4 with n-gram PLE: prefer
         \\                        GPU gather when the table fits the working set.
         \\                        Auto (default) also reserves room in RAM for
@@ -914,6 +917,7 @@ pub fn main(init: std.process.Init) !void {
             var mlx_ver = mlx.mlx_string_new();
             defer _ = mlx.mlx_string_free(mlx_ver);
             _ = mlx.mlx_version(&mlx_ver);
+            var splash_buf: [128]u8 = undefined;
             const info = version_mod.Info{
                 // The build mode rides the app line: the bench scripts refuse a Debug binary by it.
                 .app = display_version ++ " (" ++ @tagName(@import("builtin").mode) ++ ")",
@@ -924,6 +928,7 @@ pub fn main(init: std.process.Init) !void {
                 .ggml_commit = ggmlEngineCommit(),
                 .llama_tag = build_options.llama_tag,
                 .gguf_format = GGUF_FORMAT_VERSION,
+                .splash = @import("engines/splash/families.zig").versionStatus(io, allocator, &splash_buf),
             };
             var ver_buf: [512]u8 = undefined;
             var ver_w = std.Io.File.stdout().writerStreaming(io, &ver_buf);
@@ -1146,6 +1151,8 @@ pub fn main(init: std.process.Init) !void {
             no_plugins = true;
         } else if (std.mem.eql(u8, args[i], "--no-mtp")) {
             enable_mtp = false;
+        } else if (std.mem.eql(u8, args[i], "--no-splash")) {
+            server_mod.launch().splash = false;
         } else if (std.mem.eql(u8, args[i], "--mtp")) {
             // The default now; still accepted so existing launch lines work,
             // and the way to opt in on CUDA.
@@ -1413,6 +1420,11 @@ pub fn main(init: std.process.Init) !void {
             } else {
                 log.err("--model-dir: at most {d} folders (got one more: {s})\n", .{ extra_roots.len + 1, args[i] });
                 std.process.exit(1);
+            }
+            const l = server_mod.launch();
+            if (l.model_roots_len < l.model_roots_buf.len) {
+                l.model_roots_buf[l.model_roots_len] = args[i];
+                l.model_roots_len += 1;
             }
         } else if (std.mem.eql(u8, args[i], "--max-resident-models") and i + 1 < args.len) {
             // Plan 05 Phase D: cap on .ready entries in the registry.
@@ -2254,6 +2266,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.cache_transfer = server_mod.g_cache_transfer.enabled();
     p.ane_prefill = ane_prefill;
     p.ane = server_mod.launch().ane;
+    p.splash = server_mod.launch().splash;
     p.ane_slots = ane_slots;
     p.ane_resolvers = true;
     p.metrics = server_mod.g_metrics;

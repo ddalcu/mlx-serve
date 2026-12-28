@@ -133,9 +133,10 @@ pub const PROMPT_LOGPROBS_UNAVAILABLE_MSG = "'echo' with 'logprobs' is not suppo
 
 /// Prompt logprobs read every row of the MLX prefill's logits. An embedded engine never
 /// forwards the prompt row by row; the module-owned DeepSeek forwards return the last row only.
-const PromptLogprobsSupport = struct { engine_backed: bool = false, module_owned: bool = false };
+const PromptLogprobsSupport = struct { engine_backed: bool = false, module_owned: bool = false, splash: bool = false };
 
 fn promptLogprobsRejectReason(model: PromptLogprobsSupport) ?[]const u8 {
+    if (model.splash) return "This model runs on Splash, which does not serve prompt logprobs ('echo' with 'logprobs'). " ++ @import("../engines/refusal.zig").splash_to_mlx;
     return if (model.engine_backed or model.module_owned) PROMPT_LOGPROBS_UNAVAILABLE_MSG else null;
 }
 
@@ -223,6 +224,7 @@ pub fn handleCompletions(
     if (prompt_logprobs) if (promptLogprobsRejectReason(.{
         .engine_backed = lm.engineBacked(),
         .module_owned = mlx_engine.facts(lm).module_owned,
+        .splash = lm.engineKind() == .splash,
     })) |reason| {
         log.warn("POST /v1/completions -> 400 (echo logprobs: prefill returns no per-row logits)\n", .{});
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -443,7 +445,7 @@ fn handleNonStreamingCompletion(
     // Every failure class propagates to the surface's one error arm (`sendGenerationError`), shared with the streaming twin.
     var watch: StopWatch = .{ .stops = stop_sequences };
     defer watch.deinit(allocator);
-    var result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, cache_key, .{}, logprobs_n, prompt_logprobs, null, null, .text, &watch, stream);
+    var result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, &.{}, cache_key, .{}, logprobs_n, prompt_logprobs, null, null, .text, &watch, stream);
     _ = &result;
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
@@ -798,6 +800,7 @@ test "promptLogprobsRejectReason: only a prefill that returns every row can scor
     try std.testing.expect(promptLogprobsRejectReason(.{}) == null);
     try std.testing.expect(promptLogprobsRejectReason(.{ .engine_backed = true }) != null);
     try std.testing.expect(promptLogprobsRejectReason(.{ .module_owned = true }) != null);
+    try std.testing.expect(std.mem.indexOf(u8, promptLogprobsRejectReason(.{ .engine_backed = true, .splash = true }).?, "--no-splash") != null);
 }
 
 test "echoRejectReason: echo is served without stream, refused by name with it" {

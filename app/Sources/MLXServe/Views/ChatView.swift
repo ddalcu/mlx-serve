@@ -6068,11 +6068,12 @@ struct MarkdownText: View {
         return built
     }
 
-    /// Rendered tables, quotes and rules. A text table is one object its cells
-    /// share, so reusing an unchanged one keeps a streaming update off it.
-    private static let tableCache: NSCache<NSString, NSAttributedString> = {
+    /// Rendered blocks (paragraphs, headings, list items, tables, quotes, rules, code).
+    /// Caching every settled block avoids O(N²) inline markdown + LaTeX re-parsing on each
+    /// streaming flush while keeping one `NSTextView` so selections survive streaming.
+    private static let blockCache: NSCache<NSString, NSAttributedString> = {
         let c = NSCache<NSString, NSAttributedString>()
-        c.countLimit = 256
+        c.countLimit = 1024
         return c
     }()
 
@@ -6089,21 +6090,27 @@ struct MarkdownText: View {
             return false
         }
 
+        let fontSize = ChatMetrics.transcriptFontSize
+        let codeFontSize = ChatMetrics.transcriptCodeFontSize
+        let compact = ChatMetrics.compactMode
+
         for (idx, block) in blocks.enumerated() {
             // Items are their own blocks and carry their own newline; the
             // spacer only opens and closes the list.
             if idx > 0, !(isItem(idx) && isItem(idx - 1)) { result.append(blockSpacer()) }
-            var tableKey: NSString?
+            let blockKey: NSString
             switch block {
             case .table, .quote, .thematicBreak:
-                tableKey = """
-                \(idx)\u{0}\(theme.rawValue)\u{0}\(ChatMetrics.transcriptFontSize)\u{0}\
-                \(ChatMetrics.compactMode)\u{0}\(block)
-                """ as NSString
-            default:
-                break
+                // Include `idx`: each text table/quote is its own NSTextTable identity.
+                blockKey = "\(idx)\u{0}\(theme.rawValue)\u{0}\(fontSize)\u{0}\(compact)\u{0}\(block)" as NSString
+            case .listItem:
+                blockKey = "li\u{0}\(isItem(idx + 1))\u{0}\(theme.rawValue)\u{0}\(fontSize)\u{0}\(compact)\u{0}\(block)" as NSString
+            case .code:
+                blockKey = "cd\u{0}\(theme.rawValue)\u{0}\(codeFontSize)\u{0}\(compact)\u{0}\(block)" as NSString
+            case .paragraph, .heading, .xmlBlock:
+                blockKey = "bl\u{0}\(theme.rawValue)\u{0}\(fontSize)\u{0}\(compact)\u{0}\(block)" as NSString
             }
-            if let tableKey, let hit = tableCache.object(forKey: tableKey) {
+            if let hit = blockCache.object(forKey: blockKey) {
                 result.append(hit)
                 continue
             }
@@ -6250,10 +6257,8 @@ struct MarkdownText: View {
                 result.append(NSAttributedString(string: content, attributes: attrs))
 
             }
-            if let tableKey {
-                tableCache.setObject(result.attributedSubstring(from: NSRange(location: start, length: result.length - start)),
-                                     forKey: tableKey)
-            }
+            blockCache.setObject(result.attributedSubstring(from: NSRange(location: start, length: result.length - start)),
+                                 forKey: blockKey)
         }
         return result
     }

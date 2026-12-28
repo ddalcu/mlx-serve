@@ -48,6 +48,9 @@ test {
     _ = @import("engines/llama/engine.zig");
     _ = @import("host/engines/served.zig");
     _ = @import("host/engines/sushi.zig");
+    _ = @import("engines/splash/protocol.zig");
+    _ = @import("engines/splash/families.zig");
+    _ = @import("engines/splash/engine.zig");
     _ = @import("engines/mlx/runtime/offload.zig");
     _ = @import("host/engines/stream.zig");
     _ = @import("host/engines/refusal.zig");

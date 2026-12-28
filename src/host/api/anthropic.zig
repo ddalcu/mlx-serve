@@ -87,9 +87,11 @@ const jsonEscape = @import("format.zig").jsonEscape;
 const parseKvQuantOverride = @import("sampling.zig").parseKvQuantOverride;
 const MropeData = @import("../media/encode.zig").MropeData;
 const MultimodalPrompt = @import("../media/encode.zig").MultimodalPrompt;
+const lmAcceptsMedia = @import("../media/encode.zig").lmAcceptsMedia;
 const prepareMultimodalPrompt = @import("../media/encode.zig").prepareMultimodalPrompt;
 const multimodalFailure = @import("../media/encode.zig").multimodalFailure;
-const visionPreprocFromConfig = @import("../media/prepare.zig").visionPreprocFromConfig;
+const visionPreprocFor = @import("../media/prepare.zig").visionPreprocFor;
+const abi = @import("../../abi/engine.zig");
 const RequestMedia = @import("../media/request_media.zig").RequestMedia;
 const appendAnthropicImageBlock = @import("../media/request_media.zig").appendAnthropicImageBlock;
 const IMAGE_DECODE_REJECT = @import("../media/request_media.zig").IMAGE_DECODE_REJECT;
@@ -334,7 +336,7 @@ pub fn handleAnthropicMessages(
                                 for (result_arr.items) |part| {
                                     lines += partLines(part, &.{"text"}, part_sep);
                                     const n = media.images(result_imgs).items.len;
-                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config), &media.budget)) image_decode_failed = true;
+                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFor(lm, config), &media.budget)) image_decode_failed = true;
                                     for (media.images(result_imgs).items[n..]) |*img| img.text_lines = lines;
                                 }
                             },
@@ -360,7 +362,7 @@ pub fn handleAnthropicMessages(
                                 if (msg_text.items.len > 0) try msg_text.appendSlice(allocator, part_sep);
                                 try msg_text.appendSlice(allocator, text);
                             }
-                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config), &media.budget)) {
+                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFor(lm, config), &media.budget)) {
                             image_decode_failed = true;
                         }
                         for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
@@ -665,8 +667,8 @@ pub fn handleAnthropicMessages(
     // endpoint has always given.
     const continue_final = chat_mod.continuationRequested(messages.items) and
         continuationRejectReason(lm.engineOwnsTemplate()) == null;
-    if (lm.vision_encoder == null) {
-        if (mediaRejectReason(messages.items, continue_final)) |reason| {
+    if (!lmAcceptsMedia(lm)) {
+        if (mediaRejectReason(messages.items, continue_final, lm.engineKind())) |reason| {
             log.warn("POST /v1/messages -> 400 ({s})\n", .{reason});
             try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
             return;
@@ -721,7 +723,7 @@ pub fn handleAnthropicMessages(
     const cache_key = requestCacheKey(root);
     var mm: MultimodalPrompt = .{};
     defer mm.deinit(allocator);
-    if (lm.vision_encoder != null) {
+    if (lmAcceptsMedia(lm)) {
         mm = prepareMultimodalPrompt(allocator, lm, config, messages.items, &prompt_ids_raw) catch |err| {
             allocator.free(prompt_ids_raw);
             const f = multimodalFailure(err);
@@ -854,12 +856,12 @@ pub fn handleAnthropicMessages(
     if (is_stream) {
         const tools = root.get("tools");
         const definitions = if (has_tools and tools != null and tools.? == .array) tools.?.array.items else &.{};
-        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, definitions, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
+        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, definitions, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
             logStreamError(err);
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
     } else {
-        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
+        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
@@ -893,6 +895,7 @@ fn handleAnthropicNonStreaming(
     allow_batch_mtp: bool,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     mrope: MropeData,
     cache_key: u64,
     /// Wave 1.A: per-request KV-quant override.
@@ -935,7 +938,7 @@ fn handleAnthropicNonStreaming(
     // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
     var watch = StopWatch.forChat(stop_sequences, rp, enable_thinking, has_tools, sampling);
     defer watch.deinit(allocator);
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, &watch, stream);
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, engine_media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, &watch, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
 

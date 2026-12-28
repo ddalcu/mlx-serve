@@ -394,6 +394,11 @@ pub const LoadedModel = struct {
         return self.engine != null;
     }
 
+    /// The engine beside MLX serving it; null on MLX.
+    pub fn engineKind(self: *const LoadedModel) ?@import("../engines/served.zig").Kind {
+        return if (self.engine) |e| e.kind else null;
+    }
+
     /// Its engine renders its own chat prompt (`Caps.owns_template`): a continuation has nowhere to go.
     pub fn engineOwnsTemplate(self: *const LoadedModel) bool {
         const e = self.engine orelse return false;

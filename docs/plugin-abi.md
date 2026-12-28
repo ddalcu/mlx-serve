@@ -2033,6 +2033,7 @@ Valid only during `submit`: the engine copies what it keeps.
 | `options_json` | `Str` | `.{}` | enable_mtp, enable_drafter, enable_batch_mtp, kv_quant, draft depths... |
 | `no_drafts` | `bool` | `false` | no speculative round of any kind: the plain reference of the exactness contracts |
 | `prompt_logprobs` | `bool` | `false` | Caps.prompt_logprobs |
+| `salt` | `u64` | `0` | kept state is never shared across salts (X-Cache-Group, adapter, GLP, ablation) |
 
 ### `Logprob` (extern struct)
 
@@ -2142,6 +2143,7 @@ Runs on the engine's thread; returns at once. `stop` ends the request as `finish
 | `render` | `?*const fn (e: *anyopaque, chat_json: Str, out: [*]u32, cap: usize) callconv(.c) usize` |  |  |
 | `admission` | `?*const Admission` | `null` |  |
 | `context_for` | `?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict` | `null` | The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 = the engine's own). Null = known only once it opens. |
+| `alive` | `?*const fn (e: *anyopaque) callconv(.c) bool` | `null` | False once the engine lost its runtime (a process of its own died): the host unloads it and loads it again on the next request. Null = it cannot lose it. |
 
 ### `Admission` (extern struct)
 

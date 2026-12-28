@@ -241,4 +241,34 @@ final class ModelBrowserSectionTests: XCTestCase {
             XCTAssertNotNil(m.externalReadOnlyReason, "\(src) needs a read-only badge explanation")
         }
     }
+
+    func testMyModelsSortBySizeAndNameWithinEachGroup() {
+        let small = LocalModel(id: "s", name: "alpha", path: "/m/s", sizeFormatted: "2 GB",
+                               modelType: "qwen3", source: .mlxServe, kind: .base, sizeBytes: 2_000_000_000)
+        let huge = LocalModel(id: "h", name: "zulu", path: "/m/h", sizeFormatted: "50 GB",
+                              modelType: "qwen3", source: .mlxServe, kind: .base, sizeBytes: 50_000_000_000)
+        let mid = LocalModel(id: "m", name: "bravo", path: "/m/m", sizeFormatted: "10 GB",
+                             modelType: "qwen3", source: .mlxServe, kind: .base, sizeBytes: 10_000_000_000)
+
+        var sort: LocalModelSort = .nameAsc
+        sort.toggleSize()
+        XCTAssertEqual(sort, .sizeDesc, "first click on Size on Disk puts largest models first")
+        XCTAssertEqual(ModelBrowserUse.groupedBySource([small, huge, mid], filter: "", sort: sort)[0].models.map(\.name),
+                       ["zulu", "bravo", "alpha"])
+
+        sort.toggleSize()
+        XCTAssertEqual(sort, .sizeAsc)
+        XCTAssertEqual(ModelBrowserUse.groupedBySource([small, huge, mid], filter: "", sort: sort)[0].models.map(\.name),
+                       ["alpha", "bravo", "zulu"])
+
+        sort.toggleModel()
+        XCTAssertEqual(sort, .nameAsc)
+        XCTAssertEqual(ModelBrowserUse.groupedBySource([small, huge, mid], filter: "", sort: sort)[0].models.map(\.name),
+                       ["alpha", "bravo", "zulu"])
+
+        sort.toggleModel()
+        XCTAssertEqual(sort, .nameDesc)
+        XCTAssertEqual(ModelBrowserUse.groupedBySource([small, huge, mid], filter: "", sort: sort)[0].models.map(\.name),
+                       ["zulu", "bravo", "alpha"])
+    }
 }
