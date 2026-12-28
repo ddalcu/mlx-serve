@@ -27,6 +27,7 @@ const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMembe
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const qwen4 = @import("plugin.zig");
 const streamed = @import("../../sdk/weights/streamed.zig");
+const routed = @import("../../sdk/weights/routed.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const fixture = @import("fixture.zig");
 const lora = @import("../../sdk/weights/lora.zig");
@@ -742,8 +743,8 @@ test "qwen4_exp glp: a vector at alpha 0 is the stock model bit for bit, every l
     defer armed.deinit(x);
     armed.ctx.glp = true;
     const ids = [_]i32{ 3, 17, 42, 99, 7, 50 };
-    var s_cap: [8]Array = undefined;
-    var a_cap: [8]Array = undefined;
+    var s_cap: [8]Array = @splat(.{ .ctx = null });
+    var a_cap: [8]Array = @splat(.{ .ctx = null });
     defer freeCaps(s_cap[0..n]);
     defer freeCaps(a_cap[0..n]);
     var stock_run: Run = .{};
@@ -1687,6 +1688,41 @@ test "qwen4_exp served: forwardQwen4LayerMajor matches chunked forwardQwen4With 
     defer lm_slot.ctx.cancel_flag = null;
     try testing.expectError(error.Cancelled, lm.served.qwen4Trunk().?.forwardQwen4LayerMajor(&lm_slot.ctx, full_ids, &spans, null, &.{}, null));
     try testing.expectEqual(saved_off, lm_slot.off);
+}
+
+test "qwen4_exp served: a wide layer-major prefill reads experts ahead of each streamed layer" {
+    // Bar: a 4096-token super-chunk queues every layer's low expert ids once, before that layer's fetch; 4095 queues none.
+    if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const Spy = struct {
+        var calls: usize = 0;
+        var wrong: usize = 0;
+        fn prefetch(_: *anyopaque, layer: u32, ids: []const u16) routed.Ret(void) {
+            if (layer != calls or !std.mem.eql(u16, ids, &.{ 0, 1, 2, 3 })) wrong += 1;
+            calls += 1;
+            return .of({});
+        }
+    };
+    const lm = try Pair.openStreamed(.q4, 43, .{ .sign_head = true }, .{ .rows = 3 });
+    defer lm.close();
+    const x = lm.served.qwen4Trunk().?;
+    // The tiny bank is too narrow for the source's own prefetch, so the spy stands where it would.
+    for (x.streamed_moes) |*m| m.*.?.streamed.?.routed.prefetch_fn = Spy.prefetch;
+
+    var prompt: [4096]i32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(2 + i % 100);
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    for ([_]u64{ 4095, 4096 }, [_]usize{ 0, 4 }) |len, want| {
+        var slot: Slot = undefined;
+        try slot.init(lm.scfg.num_hidden_layers);
+        defer slot.deinit(&lm.served);
+        const ids = try tokens(&g, prompt[0..@intCast(len)]);
+        const logits = try x.forwardQwen4LayerMajor(&slot.ctx, ids, &.{ 2048, len }, null, &.{}, null);
+        defer _ = mlx.mlx_array_free(logits);
+        try x.evalAndSettleStreamed(&.{logits});
+        try testing.expectEqual(want, Spy.calls);
+    }
+    try testing.expectEqual(@as(usize, 0), Spy.wrong);
 }
 
 test "qwen4_exp served: load refuses stream_experts on a tensor split" {

@@ -28,6 +28,7 @@ const served_media = @import("../media_jobs/plugin/served.zig");
 const log = @import("../../sdk/util/log.zig");
 const hub = @import("../../sdk/util/hub.zig");
 const providers = @import("../api/providers.zig");
+const curl_auth = @import("../curl_auth.zig");
 
 // ── Unparsed-argument reporting ─────────────────────────────────────────
 
@@ -368,24 +369,23 @@ pub const Reporter = struct {
     }
 };
 
-/// Appends the shared curl argv prefix; returns the owned Authorization
-/// header string when HF_TOKEN is set (caller frees).
-fn curlBaseArgs(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator) !?[]u8 {
+/// Appends the shared curl argv prefix; returns the Authorization header when HF_TOKEN is set
+/// (caller `deinit`s it once curl has exited).
+fn curlBaseArgs(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator) !?curl_auth.AuthHeader {
     try list.appendSlice(allocator, &.{ "curl", "-fL", "--retry", "3", "--retry-delay", "2" });
-    if (env.get(.HF_TOKEN)) |tok| {
-        const header = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{std.mem.span(tok)});
-        try list.appendSlice(allocator, &.{ "-H", header });
-        return header;
-    }
-    return null;
+    const tok = env.get(.HF_TOKEN) orelse return null;
+    const auth = try curl_auth.AuthHeader.init(allocator, std.mem.span(tok));
+    errdefer auth.deinit(allocator);
+    try list.appendSlice(allocator, &.{ "-H", auth.arg });
+    return auth;
 }
 
 /// GET a small HTTPS document (the tree listing) via curl; returns stdout.
 fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
-    const header_storage = try curlBaseArgs(&argv, allocator);
-    defer if (header_storage) |h| allocator.free(h);
+    const auth = try curlBaseArgs(&argv, allocator);
+    defer if (auth) |a| a.deinit(allocator);
     try argv.appendSlice(allocator, &.{ "-s", url });
     const result = std.process.run(allocator, io, .{
         .argv = argv.items,
@@ -417,8 +417,8 @@ fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_
 
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
-    const header_storage = try curlBaseArgs(&argv, allocator);
-    defer if (header_storage) |h| allocator.free(h);
+    const auth = try curlBaseArgs(&argv, allocator);
+    defer if (auth) |a| a.deinit(allocator);
     try argv.appendSlice(allocator, &.{ "--create-dirs", "-C", "-", "-o", partial });
     if (show_progress) {
         try argv.append(allocator, "--progress-bar");
@@ -1116,6 +1116,26 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
 // ── Tests ───────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "cli: HF_TOKEN reaches the Hub without appearing in curl's argv" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var upstream: curl_auth.TestUpstream = .{
+        .token = "hf_argv_probe_93c1",
+        .reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    };
+    var held = env.override(.HF_TOKEN, "hf_argv_probe_93c1");
+    defer held.restore();
+    try upstream.start();
+    var url: [64]u8 = undefined;
+    const body = curlFetch(a, std.testing.io, try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/tree", .{upstream.port}));
+    upstream.join();
+    defer if (body) |b| a.free(b) else |_| {};
+    try std.testing.expectEqualStrings("ok", try body);
+    try std.testing.expectEqual(1, upstream.authorized);
+    try std.testing.expectEqual(1, upstream.seen);
+    try std.testing.expectEqual(0, upstream.listed);
+}
 
 test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
     // Bare alias picks the family default.

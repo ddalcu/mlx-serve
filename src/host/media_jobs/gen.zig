@@ -527,7 +527,7 @@ pub const TTS_ROUTE_HINT = "loaded audio model is a TTS voice; POST /v1/audio/sp
 pub const SOUND_ROUTE_HINT = "loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations";
 
 /// A raw PCM stream's head; its chunks follow, and the zero chunk only when the audio is complete.
-pub const PCM_STREAM_HEAD = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+pub const PCM_STREAM_HEAD = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
 
 /// Streamed speech, 16-bit mono: an SSE `audio` event, or one chunk of a raw PCM body.
 pub fn sendAudioFrame(allocator: std.mem.Allocator, conn: *Conn, want_sse: bool, sample_rate: u32, pcm: []const u8) !void {
@@ -756,7 +756,7 @@ fn sendJsonPieces(conn: *Conn, allocator: std.mem.Allocator, pieces: []const []c
     var num: [20]u8 = undefined;
     const ns = std.fmt.bufPrint(&num, "{d}", .{len}) catch unreachable;
     try hdr.appendSlice(allocator, ns);
-    try hdr.appendSlice(allocator, "\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
+    try hdr.appendSlice(allocator, "\r\nConnection: close\r\n\r\n");
     try conn.writeAllNoFlush(hdr.items);
     conn.length_framed = true;
     for (pieces[0 .. pieces.len - 1]) |p| try conn.writeAllNoFlush(p);
@@ -772,7 +772,7 @@ fn sendBytes(conn: *Conn, allocator: std.mem.Allocator, content_type: []const u8
     var num: [20]u8 = undefined;
     const ns = std.fmt.bufPrint(&num, "{d}", .{payload.len}) catch unreachable;
     try hdr.appendSlice(allocator, ns);
-    try hdr.appendSlice(allocator, "\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
+    try hdr.appendSlice(allocator, "\r\nConnection: close\r\n\r\n");
     try conn.writeAllNoFlush(hdr.items);
     conn.length_framed = true;
     try conn.writeAll(payload);
@@ -800,7 +800,7 @@ pub fn sendTypedError(conn: *Conn, code: u16, err_type: ?[]const u8, msg: []cons
     // Short of memory now is worth a retry, as a full admission queue is; a 400 too_large never is.
     if (code == 503 and err_type != null and std.mem.eql(u8, err_type.?, "out_of_memory")) conn.retry_after = true;
     var hdr: [256]u8 = undefined;
-    const head = std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} Error\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n{s}\r\n", .{ code, body.len, if (conn.retry_after) "Retry-After: 1\r\n" else "" }) catch return;
+    const head = std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} Error\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n{s}\r\n", .{ code, body.len, if (conn.retry_after) "Retry-After: 1\r\n" else "" }) catch return;
     try conn.writeAllNoFlush(head);
     conn.length_framed = true;
     try conn.writeAll(body);

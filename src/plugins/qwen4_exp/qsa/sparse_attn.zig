@@ -2251,7 +2251,7 @@ test "qsaSlotAttnWithPlace: scratch_active placed draft arm matches cache-append
 }
 
 test "qsaSparseAttn & qsaDecodeSym8: sym8gs16 split-K (S=1,2,6,15) and solo/placed S=1 match F32 ref at Hq=16 and Hq=24" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5A8_5917);

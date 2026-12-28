@@ -54,7 +54,7 @@ fn admitted(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Eng
 
     var path_bufs: [lora_mod.MAX_LORAS][]u8 = undefined;
     var scales: [lora_mod.MAX_LORAS]f32 = undefined;
-    const n = gen.parseLoraFields(allocator, body, &path_bufs, &scales, server_mod.peerIsLoopback(conn)) catch |err| switch (err) {
+    const n = gen.parseLoraFields(allocator, body, &path_bufs, &scales, server_mod.peerIsThisMachine(conn)) catch |err| switch (err) {
         error.TooManyLoraPaths => return refuse(conn, 400, "too many 'lora_paths' (max 8)"),
         error.BadLoraPathsJson => return refuse(conn, 400, "invalid 'lora_paths' (must be a JSON array of strings)"),
         error.BadLoraScalesJson => return refuse(conn, 400, "invalid 'lora_scales' (numbers, comma/space separated, or a JSON array)"),
@@ -1327,6 +1327,23 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(lora_bad);
     try testing.expect(std.mem.startsWith(u8, lora_bad, "HTTP/1.1 400 "));
     try testing.expect(std.mem.indexOf(u8, lora_bad, "out_of_memory") == null);
+}
+
+fn proxiedImageRoute(conn: *Conn, a: std.mem.Allocator, body: []const u8, e: *Engine) !void {
+    conn.forwarded = true;
+    return imageRoute(conn, a, body, e);
+}
+
+test "plugin arm: 'lora_path' is refused for a client behind a same-host proxy" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const t = Fake.table(.image, false);
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    const reply = try capture(a, proxiedImageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", e });
+    defer a.free(reply);
+    try testing.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 403 "));
 }
 
 // Uploads past what the model takes are counted, so its own refusal names them, and never decoded.

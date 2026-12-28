@@ -1410,7 +1410,7 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
 }
 
 test "qsa batched decode & subset-dequant gather: sym8gs16 2..6 slots match solos byte-for-byte and subset-dequant matches ref" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5A8_BA7C);

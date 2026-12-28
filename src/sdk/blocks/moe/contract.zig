@@ -3406,7 +3406,7 @@ test "kernel contract moe: the fp4 launches, chained, are moe_fp4.decode's bytes
 }
 
 test "kernel contract moe: each router launch is moeRouterTopK's bytes" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();

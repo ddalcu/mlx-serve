@@ -10,18 +10,17 @@ const isJsonLiteral = @import("../../../sdk/util/json_text.zig").isJsonLiteral;
 const appendJsonString = @import("../../../sdk/util/json_text.zig").appendJsonString;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 
-/// End of a `<parameter=…>` value: the LAST `</parameter>` before the next opener (a value may
-/// spell its own close tag); an unclosed parameter falls back to the first close.
+/// End of a `<parameter=…>` value: the LAST `</parameter>` before the next opener that follows a
+/// close. A value may spell its own close tag, and name the opener before closing anything (a file
+/// that documents the format).
 fn hermesValueEnd(body: []const u8, val_start: usize) ?usize {
-    const bound = std.mem.indexOfPos(u8, body, val_start, "<parameter=") orelse body.len;
-    var best: ?usize = null;
-    var i = val_start;
-    while (std.mem.indexOfPos(u8, body, i, "</parameter>")) |at| {
+    var end = std.mem.indexOfPos(u8, body, val_start, "</parameter>") orelse return null;
+    const bound = std.mem.indexOfPos(u8, body, end, "<parameter=") orelse body.len;
+    while (std.mem.indexOfPos(u8, body, end + 1, "</parameter>")) |at| {
         if (at >= bound) break;
-        best = at;
-        i = at + 1;
+        end = at;
     }
-    return best orelse std.mem.indexOfPos(u8, body, val_start, "</parameter>");
+    return end;
 }
 
 /// If `at` falls inside a `<parameter=…>` value, the position just past that value's close; else null.
@@ -721,4 +720,27 @@ test "a collapsed call whose tool name arrives as the first <parameter=> still n
     // A first parameter that carries a value is a parameter; a body with its opener is left alone.
     try std.testing.expect((try hermesCollapsedOpenerRepair(allocator, "<parameter=path>\nsrc\n</parameter>")) == null);
     try std.testing.expect((try hermesCollapsedOpenerRepair(allocator, "<function=x>\n<parameter=a>\n<parameter=b>")) == null);
+}
+
+test "parseHermesToolCall keeps a value that documents the parameter format whole" {
+    const allocator = testing.allocator;
+    const doc = "Call format:\n<parameter=path>\n/tmp/x\n</parameter>\n</function>\nDone.";
+    const text = "<tool_call>\n<function=write>\n<parameter=content>\n" ++ doc ++
+        "\n</parameter>\n<parameter=path>\n./a.md\n</parameter>\n</function>\n</tool_call>";
+    const calls = (try parseToolCalls(allocator, text)).?;
+    defer freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(doc, parsed.value.object.get("content").?.string);
+    try testing.expectEqualStrings("./a.md", parsed.value.object.get("path").?.string);
+}
+
+test "parseToolCalls keeps back-to-back parameter calls apart" {
+    const allocator = testing.allocator;
+    const call = "<tool_call>\n<function=read>\n<parameter=path>\n./a\n</parameter>\n</function>\n</tool_call>";
+    const calls = (try parseToolCalls(allocator, call ++ "\n" ++ call)).?;
+    defer freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 2), calls.len);
+    for (calls) |c| try testing.expectEqualStrings("{\"path\":\"./a\"}", c.arguments);
 }

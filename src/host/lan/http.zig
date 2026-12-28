@@ -18,7 +18,7 @@ const isRoute = @import("server_root").http_routes.isRoute;
 const resolveRequestModelId = @import("../api/request_model.zig").resolveRequestModelId;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const logSafePath = @import("../http/respond.zig").logSafePath;
-const peerIsLoopback = @import("../http/auth.zig").peerIsLoopback;
+const peerIsThisMachine = @import("../http/auth.zig").peerIsThisMachine;
 const findHeaderValueCI = @import("../http/auth.zig").findHeaderValueCI;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const jsonEscape = @import("../api/format.zig").jsonEscape;
@@ -28,7 +28,7 @@ const jsonEscape = @import("../api/format.zig").jsonEscape;
 /// client is not local.
 pub fn lanGateApplies(stream: *const Conn) bool {
     const l = http_server.g_lan orelse return false;
-    return l.sharing() and http_server.g_api_key == null and !peerIsLoopback(stream);
+    return l.sharing() and http_server.g_api_key == null and !peerIsThisMachine(stream);
 }
 
 /// True when this request arrived through another mlx-serve's LAN tunnel
@@ -52,10 +52,6 @@ pub fn lanShareDenial(l: *lan_mod.Lan, registry: *ModelRegistry, method: []const
     }
     // A `+glp` id runs its base model: the gate asks about that one, as dispatch does.
     const mid = request_model.glpBase(requested, path) orelse requested;
-    if (lan_mod.splitRemoteId(mid)) |rid| if (registry.peek(mid) == null) {
-        // A provider is the host owner's paid key: never reachable from the LAN.
-        if (http_server.g_providers) |p| if (p.isProvider(rid.peer)) return "Provider models are host-local";
-    };
     if (lan_mod.splitRemoteId(mid) != null and registry.peek(mid) == null) {
         // A remote (@peer) id from a DIRECT client is allowed — dispatch
         // proxies exactly one hop and the peer's own gate governs its model
@@ -155,7 +151,7 @@ pub fn handleLanProxy(allocator: std.mem.Allocator, stream: *Conn, l: *lan_mod.L
     defer allocator.free(rewritten);
     // A saved key is the host owner's: spent only at an address that proved it holds it, and for this
     // machine and callers the key gate let in, never for a keyless client on the network.
-    const spend = remote.proven and (peerIsLoopback(stream) or http_server.g_api_key != null);
+    const spend = remote.proven and (peerIsThisMachine(stream) or http_server.g_api_key != null);
     const key = if (spend) l.peerKey(allocator, rid.peer) else null;
     defer if (key) |k| allocator.free(k);
     log.info("[lan] proxy {s} {s} -> \"{s}\" @ {d}.{d}.{d}.{d}:{d}\n", .{ method, logSafePath(raw_path), rid.peer, remote.ip4[0], remote.ip4[1], remote.ip4[2], remote.ip4[3], remote.port });
@@ -178,6 +174,11 @@ fn proxiedBody(allocator: std.mem.Allocator, body: []const u8, raw: ?[]const u8,
 }
 
 pub fn handleProviderProxy(allocator: std.mem.Allocator, stream: *Conn, prov: *providers_mod.Providers, path: []const u8, body: []const u8, raw_model: ?[]const u8, full_id: []const u8) !void {
+    // A provider is the owner's paid key: without --api-key only this machine may spend it.
+    if (http_server.g_api_key == null and !peerIsThisMachine(stream)) {
+        try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "Provider models are host-local; other machines need --api-key on this server", 403);
+        return;
+    }
     if (!isRoute(path, "/v1/chat/completions")) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Provider models are served on /v1/chat/completions only", 400);
         return;
@@ -212,6 +213,28 @@ pub fn handleProvidersReload(allocator: std.mem.Allocator, stream: *Conn) !void 
 }
 
 // ── tests ──
+
+test "lanGateApplies: a client behind a same-host proxy is gated like any remote one" {
+    const a = std.testing.allocator;
+    var l = lan_mod.Lan{ .alloc = a, .port = 0, .discover = false, .peers = .init(a), .known = .init(a), .share = try lan_mod.SharedSet.parse(a, "m") };
+    defer {
+        l.share.?.deinit(a);
+        l.peers.deinit();
+        l.known.deinit();
+    }
+    const prev = .{ http_server.g_lan, http_server.g_api_key };
+    defer {
+        http_server.g_lan = prev[0];
+        http_server.g_api_key = prev[1];
+    }
+    http_server.g_lan = &l;
+    http_server.g_api_key = null;
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+    try std.testing.expect(!lanGateApplies(&conn));
+    conn.forwarded = true;
+    try std.testing.expect(lanGateApplies(&conn));
+}
 
 test "lanShareDenial: shared inference surface only, resolved like dispatch" {
     const a = std.testing.allocator;
@@ -264,6 +287,49 @@ test "lanShareDenial: shared inference surface only, resolved like dispatch" {
     // ARRIVED through a peer's tunnel never hops again (the multi-hop bound).
     try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "x@peer", false) == null);
     try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "x@peer", true) != null);
+}
+
+test "a provider model spends the owner's key for this machine or an --api-key client, never a keyless LAN one" {
+    const a = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Nothing listens on port 1, so a request the server forwards answers 502.
+    try tmp.dir.writeFile(io, .{ .sub_path = "providers.json", .data = "[{\"name\":\"cloud\",\"url\":\"http://127.0.0.1:1/v1\",\"api_key\":\"k\"}]" });
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const prov = try a.create(providers_mod.Providers);
+    prov.* = .{ .alloc = a, .io = io, .path = try std.fs.path.join(a, &.{ root[0..try tmp.dir.realPath(io, &root)], "providers.json" }) };
+    defer prov.shutdown();
+    _ = try prov.reload();
+
+    const prev_key = http_server.g_api_key;
+    defer http_server.g_api_key = prev_key;
+    const lan: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 5 }, .port = 0 } };
+    const local: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    const Case = struct { key: ?[]const u8, peer: std.Io.net.IpAddress, forwarded: bool = false, status: []const u8 };
+    for ([_]Case{
+        .{ .key = null, .peer = lan, .status = "HTTP/1.1 403" },
+        .{ .key = null, .peer = local, .status = "HTTP/1.1 502" },
+        .{ .key = null, .peer = local, .forwarded = true, .status = "HTTP/1.1 403" },
+        // With a key set, the router has already refused anyone who lacks it.
+        .{ .key = "s", .peer = lan, .status = "HTTP/1.1 502" },
+    }) |case| {
+        http_server.g_api_key = case.key;
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = case.peer } }, io);
+        conn.forwarded = case.forwarded;
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+        try handleProviderProxy(a, &conn, prov, "/v1/chat/completions", "{\"model\":\"gpt@cloud\"}", null, "gpt@cloud");
+        try conn.flush();
+        var buf: [1024]u8 = undefined;
+        const n: usize = @intCast(@max(std.c.recv(sv[1], &buf, buf.len, std.c.MSG.DONTWAIT), 0));
+        try std.testing.expectEqualStrings(case.status, buf[0..@min(n, case.status.len)]);
+    }
 }
 
 test "isTunneledRequest keys on the lan.tunnel marker header, case-insensitive" {
@@ -341,6 +407,7 @@ fn proxiedRequest(client_ip: [4]u8, headers: []const u8, out: []u8) ![]const u8 
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .{ .bytes = client_ip, .port = 5000 } } } }, std.testing.io);
     defer conn.close();
+    conn.forwarded = @import("../http/auth.zig").isForwarded(headers); // the router's stamp
     const th = try std.Thread.spawn(.{}, RecordingPeer.serve, .{&peer});
     const body = "{\"model\":\"gemma@Studio\",\"prompt\":\"END\"}";
     const raw = body[10 .. 10 + "gemma@Studio".len];
@@ -366,6 +433,10 @@ test "lan proxy: a saved peer key is never spent for a keyless client on the net
 
     const local = try proxiedRequest(.{ 127, 0, 0, 1 }, "", &buf);
     try std.testing.expect(std.mem.indexOf(u8, local, "Authorization: Bearer s3cret") != null);
+
+    // Through a reverse proxy on this machine the client is somewhere else.
+    const proxied = try proxiedRequest(.{ 127, 0, 0, 1 }, "X-Forwarded-For: 203.0.113.9\r\n", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, proxied, "s3cret") == null);
 
     // With --api-key set, a network client only gets this far by presenting it.
     http_server.g_api_key = "serving";
@@ -408,6 +479,8 @@ test "lan: a keyed sharer's discovery refusal proves the key, and the peer's sav
     http_server.g_api_key = "s3cret";
     http_server.g_api_key_strict = true;
 
+    // Stretched before any clock starts: an unoptimized PBKDF2 outlasts the server's accept and the client's read.
+    _ = lan_mod.lanProof("s3cret", "", .{ 127, 0, 0, 1 }, 0);
     const listener = try RecordingPeer.listen();
     defer _ = std.c.close(listener.listener);
     // The challenge, then the keyed request.
@@ -423,11 +496,11 @@ test "lan: a keyed sharer's discovery refusal proves the key, and the peer's sav
             }
         }
     }.run, .{listener.listener});
+    defer server.join();
 
     var proven = false;
     const models = try lan_mod.fetchPeerModels(a, .{ 127, 0, 0, 1 }, listener.port, "Studio", "another-process", "s3cret", &proven, null);
     lan_mod.freePeerModels(a, models);
-    server.join();
     try std.testing.expect(proven);
 }
 

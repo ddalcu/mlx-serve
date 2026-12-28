@@ -20,6 +20,7 @@ const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
+const log = @import("../../util/log.zig");
 
 /// Default group size for symmetric signed INT8 KV quantization (`sym_i8`).
 pub const sym_i8_group_size: u32 = 16;
@@ -66,6 +67,14 @@ pub const KVQuantConfig = struct {
 
     pub fn isSym8(self: KVQuantConfig) bool {
         return self.scheme == .sym_i8;
+    }
+
+    /// `self`, or null with a warning where this backend cannot hold it: sym8gs16 quantizes, appends and reads its
+    /// KV only in Metal kernels.
+    pub fn servable(self: KVQuantConfig, source: []const u8) ?KVQuantConfig {
+        if (self.scheme != .sym_i8 or mlx.metalKernelsAvailable()) return self;
+        log.warn("{s}: sym8gs16 needs Metal; use off, 4 or 8 on this backend\n", .{source});
+        return null;
     }
 
     pub fn isQuant(self: KVQuantConfig) bool {
@@ -1623,7 +1632,7 @@ test "KVQuantConfig.symI8 geometry, parsing and wireName preserve affine backwar
 }
 
 test "quantizeSymI8 + dequantizeSymI8 round-trip at gs=16 (D=256 and D=192) with finite extremes and exact ties" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     for ([_]c_int{ 256, 192 }) |dim| {
         const src = try buildSmoothBf16(s, dim);
@@ -1688,7 +1697,7 @@ test "quantizeSymI8 + dequantizeSymI8 round-trip at gs=16 (D=256 and D=192) with
 }
 
 test "dequantizeSymI8 sanitizes non-finite fp16 scales to zero" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const q_rows = [_]u32{
         0x01010101, 0x01010101, 0x01010101, 0x01010101,
@@ -1713,7 +1722,7 @@ test "dequantizeSymI8 sanitizes non-finite fp16 scales to zero" {
 }
 
 test "quantizeSymI8Pair and appendSymI8InPlace match quantizeSymI8 bit-for-bit on transposed strided K/V" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     // Build [B=1, S=5, H=2, D] then transpose axes [0,2,1,3] -> strided [1, 2, 5, D] with strides[3]==1.
     const k_raw = try buildSmoothBHTD(s, 1, 5, 2, 192);

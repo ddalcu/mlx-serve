@@ -2534,6 +2534,8 @@
 "Lower plays it safe, higher takes more chances. Default 1." = "낮을수록 안정적이고, 높을수록 더 과감해집니다. 기본값 1.";
 "Require the key on this Mac too" = "이 Mac에서도 키 요구";
 "Apps on this Mac must send the key as well; this app and the coding agents it launches send it for you." = "이 Mac의 앱도 키를 보내야 합니다. 이 앱과 이 앱이 실행하는 코딩 에이전트는 자동으로 키를 보냅니다.";
+"Allowed web origins" = "허용할 웹 출처";
+"Other web pages and apps that may call this server from a browser, comma-separated, like app://obsidian.md; pages on this Mac always can." = "브라우저에서 이 서버를 호출할 수 있는 다른 웹 페이지와 앱을 쉼표로 구분해 입력합니다(예: app://obsidian.md). 이 Mac의 페이지는 항상 허용됩니다.";
 "%@ can't send this server's API key; turn off \"Require the key on this Mac too\" and restart the server" = "%@은(는) 이 서버의 API 키를 보낼 수 없습니다. \"이 Mac에서도 키 요구\"를 끄고 서버를 다시 시작하세요";
 "The edit keeps the picture's shape at about 1 megapixel." = "편집 결과는 사진의 비율을 유지하며 약 1메가픽셀로 나옵니다.";
 "%@ is not loaded yet. Your next message loads it first." = "%@ 모델이 아직 로드되지 않았습니다. 다음 메시지에서 먼저 로드합니다.";

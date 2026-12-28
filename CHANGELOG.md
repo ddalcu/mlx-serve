@@ -6,7 +6,18 @@
 - **My Models: clicking Size on Disk or Model sorts each group**, resuming an interrupted download shows progress right away instead of staying stuck on `Interrupted`, and large libraries no longer re-read `model-settings.json` per row or stall background rescans.
 - **Chat model selector (`⌘L` / composer pill): smoother hover on large libraries and a per-row Model Settings button** (blue when overrides are saved), and Model Settings collapses **Generation defaults** by default.
 - **Lower idle and streaming CPU in the macOS app**: settled Markdown blocks stay cached while replies stream, settled model folders skip repeated full-disk size crawls during downloads, and status/download polls coalesce redundant redraws.
-
+- **Long prompts on streamed Qwen4 are read a little faster** when experts come off the SSD (thanks @chrisvil).
+- **NVIDIA and Linux:** `--kv-quant sym8gs16` now says it needs Metal instead of failing every request; a request or saved model setting asking for it is ignored with a warning.
+- **Security: web pages you did not open can no longer use your server.** Browser requests are accepted from this machine and from the server's own page; list any other origin in Settings > "Allowed web origins" (`--allow-origins`). Web apps loaded from `file://` or `app://` need listing too.
+- **Security: your saved provider keys can no longer be spent from the network** on a server without an API key, and secrets no longer appear in the process list.
+- **Behind a reverse proxy on the same machine, clients now need the API key** and get none of the local-only privileges.
+- **Stalled or crawling connections are dropped**, at most 512 are served at once, and the Agent Sandbox reaches the model without exposing it to the network.
+- **Tool calls and streaming with tools are more reliable:** a thought that only mentions a tag like `<tool_call>` no longer stalls the reply, Gemma 4 direct answers stream as they are written, arguments containing `<parameter=` are no longer cut off, and the text `null` stays text.
+- **Structured output** counts `maxLength` in characters, accepts a `pattern` it cannot enforce instead of failing, and lets a bare object hold data.
+- **Responses API:** a turn's text and parallel tool calls replay as one assistant turn, and an empty tool result reaches the model as empty rather than `None`.
+- **Tool calls no longer arrive with empty arguments** on Qwen3.5-style models at default settings (a regression since the last release).
+- **One request that fails while several are being read together no longer breaks the replies already streaming.**
+- **Vulkan (Linux): mixture-of-experts models route with MLX's own ops**, matching the other backends' numbers.
 - **Several machines can share a prefix cache through Valkey or Redis** (`--prefix-cache-valkey`, trusted networks only): a prompt one has already processed starts much faster on another.
 - **Phonon speech runs on the CPU, beside the GPU's work**: a chat with 12 listeners loses about 3% of its speed instead of 14%, and 12 voices at once are spoken twice as fast (M5 Ultra).
 

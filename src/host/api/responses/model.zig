@@ -622,10 +622,10 @@ pub fn parseInput(
             try pi.messages.append(allocator, .{ .role = "user", .content = s });
         },
         .array => |arr| {
-            var reasoning_turn: ?usize = null;
+            var turn: ?usize = null;
             for (arr.items) |item| {
                 if (item != .object) {
-                    reasoning_turn = null;
+                    turn = null;
                     continue;
                 }
                 const obj = item.object;
@@ -633,25 +633,26 @@ pub fn parseInput(
                 const t_val = obj.get("type") orelse {
                     // Bare {role, content} (some clients omit "type":"message")
                     try appendMessageItem(allocator, &pi, obj, image_decoder, vp);
-                    try joinReasoningTurn(allocator, &pi, &reasoning_turn, before);
+                    try joinAssistantTurn(allocator, &pi, &turn, before);
                     continue;
                 };
                 if (t_val != .string) {
-                    reasoning_turn = null;
+                    turn = null;
                     continue;
                 }
                 const t = t_val.string;
                 const is_call = std.mem.eql(u8, t, "function_call") or std.mem.eql(u8, t, "custom_tool_call");
-                if (!std.mem.eql(u8, t, "message") and !is_call) reasoning_turn = null;
+                // A dropped reasoning item leaves the turn open.
+                if (!std.mem.eql(u8, t, "message") and !std.mem.eql(u8, t, "reasoning") and !is_call) turn = null;
                 if (std.mem.eql(u8, t, "message")) {
                     try appendMessageItem(allocator, &pi, obj, image_decoder, vp);
-                    try joinReasoningTurn(allocator, &pi, &reasoning_turn, before);
+                    try joinAssistantTurn(allocator, &pi, &turn, before);
                 } else if (is_call) {
                     try appendFunctionCallInputItem(allocator, &pi, obj, namespace_aliases);
                     if (pi.messages.items.len > before and std.mem.eql(u8, t, "custom_tool_call")) {
                         try pending_patches.put(pi.messages.items[before].tool_calls.?[0].id, {});
                     }
-                    try joinReasoningTurn(allocator, &pi, &reasoning_turn, before);
+                    try joinAssistantTurn(allocator, &pi, &turn, before);
                 } else if (isToolOutput(t)) {
                     if (std.mem.eql(u8, t, "custom_tool_call_output")) {
                         const id = obj.get("call_id") orelse continue;
@@ -660,7 +661,7 @@ pub fn parseInput(
                     try appendFunctionCallOutputItem(allocator, &pi, obj, image_decoder, vp);
                     pi.has_current_tool_output = true;
                 } else if (std.mem.eql(u8, t, "reasoning")) {
-                    if (try appendReasoningInputItem(allocator, &pi, obj)) reasoning_turn = pi.messages.items.len - 1;
+                    if (try appendReasoningInputItem(allocator, &pi, obj)) turn = pi.messages.items.len - 1;
                 } else if (std.mem.eql(u8, t, "compaction")) {
                     appendCompactionInputItem(allocator, &pi, obj) catch {};
                 } else {
@@ -732,27 +733,26 @@ fn appendReasoningInputItem(
     return true;
 }
 
-// A Responses reasoning item and the following text/calls belong to one
-// assistant turn. Keep parallel calls together, but never cross tool/user
-// boundaries or collapse separate nonempty assistant messages.
-fn joinReasoningTurn(
+// One model turn arrives as separate items (reasoning, text, each call), so
+// consecutive assistant items are one turn. Two nonempty texts stay two turns.
+fn joinAssistantTurn(
     allocator: std.mem.Allocator,
     pi: *ParsedInput,
     turn: *?usize,
     before: usize,
 ) !void {
-    const index = turn.* orelse return;
-    if (pi.messages.items.len != before + 1) {
+    if (pi.messages.items.len != before + 1 or !std.mem.eql(u8, pi.messages.items[before].role, "assistant")) {
         turn.* = null;
         return;
     }
     const next = pi.messages.items[before];
+    const index = turn.* orelse {
+        turn.* = before;
+        return;
+    };
     const target = &pi.messages.items[index];
-    if (!std.mem.eql(u8, next.role, "assistant") or
-        (target.content.len > 0 and next.content.len > 0) or
-        (target.images != null and next.images != null))
-    {
-        turn.* = null;
+    if ((target.content.len > 0 and next.content.len > 0) or (target.images != null and next.images != null)) {
+        turn.* = before;
         return;
     }
     if (next.tool_calls) |calls| {
@@ -1641,7 +1641,7 @@ test "parseInput resolves echoes of two groups that share one join" {
     var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqualStrings("a__b__c", pi.messages.items[0].tool_calls.?[0].name);
-    try testing.expectEqualStrings("a__b__c_2", pi.messages.items[1].tool_calls.?[0].name);
+    try testing.expectEqualStrings("a__b__c_2", pi.messages.items[0].tool_calls.?[1].name);
 }
 
 test "buildToolsJson with null aliases still emits wire names and leaks nothing" {
@@ -2333,4 +2333,29 @@ test "custom apply_patch keeps only paired results across turns" {
     try testing.expectEqual(2, second.messages.items.len);
     try testing.expect(second.has_current_tool_output);
     try testing.expectEqualStrings("applied", second.messages.items[1].content);
+}
+
+test "parseInput: a turn's message and parallel calls are one assistant turn" {
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"role":"user","content":"compare"},
+        \\ {"role":"assistant","content":[{"type":"output_text","text":"checking both"}]},
+        \\ {"type":"function_call","call_id":"c1","name":"lookup","arguments":"{\"id\":1}"},
+        \\ {"type":"function_call","call_id":"c2","name":"lookup","arguments":"{\"id\":2}"},
+        \\ {"type":"function_call_output","call_id":"c1","output":"first"},
+        \\ {"type":"function_call_output","call_id":"c2","output":"second"},
+        \\ {"type":"function_call","call_id":"c3","name":"lookup","arguments":"{}"},
+        \\ {"type":"function_call","call_id":"c4","name":"lookup","arguments":"{}"}]
+    , .{});
+    defer parsed.deinit();
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
+    defer pi.deinit();
+    const roles = [_][]const u8{ "user", "assistant", "tool", "tool", "assistant" };
+    try testing.expectEqual(roles.len, pi.messages.items.len);
+    for (roles, pi.messages.items) |role, m| try testing.expectEqualStrings(role, m.role);
+    const turn = pi.messages.items[1];
+    try testing.expectEqualStrings("checking both", turn.content);
+    try testing.expectEqual(@as(usize, 2), turn.tool_calls.?.len);
+    try testing.expectEqualStrings("c2", turn.tool_calls.?[1].id);
+    try testing.expectEqual(@as(usize, 2), pi.messages.items[4].tool_calls.?.len);
 }

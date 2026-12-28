@@ -26,7 +26,7 @@ fn beatUntil(ctx: *anyopaque, done: *const std.atomic.Value(bool)) void {
 }
 
 /// SSE response headers (no Content-Length — the body is an event stream).
-pub const headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+pub const headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
 
 /// A `Progress` sink that writes one `data: {…progress…}` SSE event per call
 /// (`total == 0` signals an indeterminate bar, e.g. audio of unknown length).
