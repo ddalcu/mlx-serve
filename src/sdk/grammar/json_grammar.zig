@@ -84,7 +84,10 @@ fn isWs(b: u8) bool {
 const StringPhase = enum { content, after_backslash, unicode_hex };
 
 const StringState = struct {
-    byte_count: u32 = 0,
+    /// Characters typed: the unit `minLength`/`maxLength` count.
+    chars: u32 = 0,
+    /// Continuation bytes the character being typed still needs.
+    pending: u2 = 0,
     phase: StringPhase = .content,
     hex_remaining: u3 = 0,
 };
@@ -216,9 +219,10 @@ pub const Grammar = struct {
         };
     }
 
-    /// Bytes still admissible in the string body the next byte lands in
+    /// Characters still admissible in the string body the next byte lands in
     /// (content phase, no escape in flight): `maxLength` minus what was typed,
-    /// or `maxInt` when unbounded. Null in every other state.
+    /// or `maxInt` when unbounded. Null in every other state, and while the last
+    /// character `maxLength` admits is still arriving.
     pub fn stringBodyRoom(self: *const Grammar) ?u32 {
         if (self.dead) return null;
         const frame = self.topConst();
@@ -228,7 +232,8 @@ pub const Grammar = struct {
         };
         if (s.phase != .content) return null;
         const max = frame.schema.str_max_len orelse return std.math.maxInt(u32);
-        return max -| s.byte_count;
+        if (s.pending > 0 and s.chars >= max) return null;
+        return max -| s.chars;
     }
 
     /// Bitset of bytes that would be accepted by the grammar in its current state.
@@ -470,30 +475,39 @@ fn stepString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
 
     switch (s.phase) {
         .content => {
+            const full = if (schema.str_max_len) |max| s.chars >= max else false;
             if (byte == '"') {
-                if (schema.str_min_len) |min| if (s.byte_count < min) return .reject;
+                // At maxLength the character in flight finishes before the string closes.
+                if (full and s.pending > 0) return .reject;
+                if (schema.str_min_len) |min| if (s.chars < min) return .reject;
                 try popAccepted(g);
                 return .consumed;
             }
             if (byte == '\\') {
                 // Every escape adds one to the length: at maxLength none can
                 // finish and the mask would come back empty. `"` is the way out.
-                if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
+                if (full) return .reject;
                 s.phase = .after_backslash;
                 g.top().sub = .{ .in_string = s };
                 return .consumed;
             }
             if (byte < 0x20) return .reject;
-            if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
-            s.byte_count += 1;
+            const continuation = byte & 0xC0 == 0x80;
+            if (full and !(continuation and s.pending > 0)) return .reject;
+            if (continuation) {
+                s.pending -|= 1;
+            } else {
+                s.chars += 1;
+                s.pending = @intCast((std.unicode.utf8ByteSequenceLength(byte) catch 1) - 1);
+            }
             g.top().sub = .{ .in_string = s };
             return .consumed;
         },
         .after_backslash => {
             switch (byte) {
                 '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {
-                    if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
-                    s.byte_count += 1;
+                    if (schema.str_max_len) |max| if (s.chars >= max) return .reject;
+                    s.chars += 1;
                     s.phase = .content;
                     g.top().sub = .{ .in_string = s };
                     return .consumed;
@@ -512,8 +526,8 @@ fn stepString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             if (!ok) return .reject;
             s.hex_remaining -= 1;
             if (s.hex_remaining == 0) {
-                if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
-                s.byte_count += 1;
+                if (schema.str_max_len) |max| if (s.chars >= max) return .reject;
+                s.chars += 1;
                 s.phase = .content;
             }
             g.top().sub = .{ .in_string = s };
@@ -1063,7 +1077,7 @@ test "grammar respects minLength and maxLength" {
 
 test "a string at maxLength admits its closing quote and no escape" {
     // A `\` at maxLength opens an escape no character can finish, so the mask
-    // comes back empty. maxLength counts raw bytes and whole escapes, one each.
+    // comes back empty. maxLength counts characters, a whole escape being one.
     const max3 =
         \\{"type":"string","maxLength":3}
     ;
@@ -1074,7 +1088,7 @@ test "a string at maxLength admits its closing quote and no escape" {
         .{ .schema = max3, .prefix = "\"abc", .byte = '\\', .ok = false },
         .{ .schema = max3, .prefix = "\"abc", .byte = '"', .ok = true },
         .{ .schema = max3, .prefix = "\"ab\\u00e9", .byte = '\\', .ok = false },
-        .{ .schema = max3, .prefix = "\"a\xc3\xa9", .byte = '\\', .ok = false },
+        .{ .schema = max3, .prefix = "\"ab\xc3\xa9", .byte = '\\', .ok = false },
         // One unit short, an escape still finishes.
         .{ .schema = max3, .prefix = "\"ab", .byte = '\\', .ok = true },
         .{ .schema = max3, .prefix = "\"ab\\", .byte = 'n', .ok = true },
@@ -1422,4 +1436,26 @@ test "a value whose schema names no type accepts any object" {
     defer g.deinit();
     try feed(&g, "{\"meta\":{\"k\":[1,{\"x\":null}]}}");
     try testing.expect(g.isComplete());
+}
+
+test "maxLength counts characters and never cuts one" {
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":3}");
+    defer schema.deinit();
+    {
+        var g = try Grammar.init(testing.allocator, &schema);
+        defer g.deinit();
+        try feed(&g, "\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\"");
+        try testing.expect(g.isComplete());
+    }
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "\"ab\xe6");
+    // Inside the third character only the bytes that finish it are left.
+    var mask = try g.allowedBytes();
+    try testing.expect(mask.contains(0x97));
+    for ("\"\\cx\xe6") |b| try testing.expect(!mask.contains(b));
+    try feed(&g, "\x97\xa5");
+    mask = try g.allowedBytes();
+    try testing.expect(mask.contains('"'));
+    for ("x\\\x97\xe6") |b| try testing.expect(!mask.contains(b));
 }
