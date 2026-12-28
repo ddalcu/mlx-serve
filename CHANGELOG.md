@@ -85,6 +85,8 @@
 
 - **A long chat keeps its cache when you attach an image or video on Qwen vision and MiniCPM-V models**: the server could re-read almost the whole conversation when an earlier answer was spelled in unusual tokens (#2065).
 
+- **Inkling 2's own drafter and those of outside plugins keep drafting where the server used to fall back to one token a step**: after a refused draft it judged the next one by refusals alone.
+
 - **Edits are written faster when the reply repeats a file with small changes**: a draft copied from the prompt goes on past a single changed token, and later copies carry the new one (Qwen3.6-27B with MTP: 28% more tok/s over five file edits on an M5 Ultra).
 
 - **Nemotron Labs Dory 2.0 4B** runs on Apple Silicon with one to four passes through its recurrent layers. Set `n_recurrent_loops` in Model Settings → Config overrides and reload to change the checkpoint’s default.
