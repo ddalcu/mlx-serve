@@ -82,6 +82,7 @@ Next door: prefix cache `cache/AGENTS.md`, spec decode `spec/AGENTS.md`, kernels
 - **Every KV buffer is sized from the operand it stores** (K and V widths differ on MLA); a scheme with a shape constraint refuses at LOAD.
 - **`--decode-attn-quant` is on by default and LOSSY** (`attnDqFor`: side copies at decode and verify, prefill dense): A/B each newly adopted dense arch.
 - **A fallible re-init behind a `deinit` leaves a freed object**: build first, then swap (`KVCache.reinit`); a handle freed before a fallible op is reset AT the free (`updateDense`).
+- **A layer can hold no private tail** (`keys.ctx == null`: a split prefix truncated inside itself): gather a cache's buffers with `KVCache.appendEvalArrays`, never by hand.
 - **KV growth is proportional** (`nextCapacity`) and stops at the context plus the widest verify (`limitGrowth`, set per request).
 - **`mlx_clear_cache()` per chunk, per emitted block, on cleanup and at prefill handover is not optional**, except while a live SSM group holds a bounded warm pool (`finish.keepsWarmPool`). `applyMlxCacheLimit` runs once, in `main()`.
 - **SSM and hybrid state**: init checks `ssm_state.ctx == null`, snapshots guard each field, `Generator.advanceStep` is the one step mover. State outside the KVCache needs `CacheHooks.aux` AND a `Transformer.deinit` arm.

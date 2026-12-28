@@ -219,11 +219,7 @@ pub const Group = struct {
             const vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(vec);
             for (g.rows[0..g.n]) |*row| {
-                for (row.ctx.cache.entries) |*entry| {
-                    if (!entry.initialized) continue;
-                    _ = mlx.mlx_vector_array_append_value(vec, entry.keys);
-                    _ = mlx.mlx_vector_array_append_value(vec, entry.values);
-                }
+                row.ctx.cache.appendEvalArrays(vec);
                 if (row.cp_pos != null) if (row.ctx.ssm_entries) |entries| for (entries) |*e| {
                     if (e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
                     if (e.ssm_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.ssm_state);
@@ -536,6 +532,58 @@ test "prefill rows drain a later callback without replacing the classified failu
     group.discardFailed();
     try testing.expectEqual(@as(?anyerror, error.OutOfMemory), group.failed);
     try mlx.checkErrorDecode();
+}
+
+test "a batched prefill takes a row whose shared prefix was rewound inside itself" {
+    const proof = @import("../plugin/proof.zig");
+    const Stub = struct {
+        var single: @FieldType(abi.ModelTable, "forward") = undefined;
+        fn rest(_: *anyopaque) void {}
+        fn group(m: *anyopaque, fs: [*]const abi.Forward, out: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            for (fs[0..n], 0..) |*f, i| {
+                const v = single(m, f, &out[i]);
+                if (!v.isOk()) return v;
+            }
+            return abi.Verdict.ok;
+        }
+    };
+    var served: proof.Served = undefined;
+    try served.open(.{}, 0x5c4e);
+    defer served.close();
+    var table = served.xfm.plugin.?.table.*;
+    Stub.single = table.forward;
+    table.forward_group = &Stub.group;
+    served.xfm.plugin.?.table = &table;
+    served.xfm.config.plugin.?.table = &table;
+    served.xfm.config.plugin.?.parsed.caps.batches_prefill = true;
+    var slots: [2]proof.Slot = undefined;
+    for (&slots) |*slot| try slot.init(served.layers);
+    defer for (&slots) |*slot| slot.deinit();
+    // Slot 1 as a cache hit leaves it: restored, appended to (the prefix freezes), then cut below the freeze.
+    const kv = &slots[1].kv;
+    kv.split_prefix_enabled = true;
+    kv.min_split_prefix = 4;
+    for ([_][]const i32{ &.{ 1, 2, 3, 4, 5, 6 }, &.{7} }) |ids| {
+        const toks = mlx.mlx_array_new_data(@ptrCast(ids.ptr), &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
+        defer _ = mlx.mlx_array_free(toks);
+        _ = mlx.mlx_array_free(try served.xfm.forwardWith(&slots[1].ctx, toks));
+        var snap = try kv.snapshot();
+        defer snap.deinit();
+        try kv.restore(&snap);
+    }
+    try kv.truncate(4, served.xfm.s);
+    try testing.expect(kv.entries[0].prefix_len == 4 and kv.entries[0].keys.ctx == null);
+    var g: Group = .{ .xfm = &served.xfm, .members = &.{}, .rest_ctx = &slots, .rest = Stub.rest };
+    defer g.deinit();
+    // A restored row has no chunk span, so only the cold row's chunk forwards before the group's eval.
+    for (&slots, [_][]const i32{ &.{ 1, 2 }, &.{} }) |*slot, chunk| {
+        slot.ctx.prefill = true;
+        g.rows[g.n] = .{ .ctx = &slot.ctx, .allocator = testing.allocator, .chunk = chunk, .tail = &.{3}, .cp_pos = null };
+        g.n += 1;
+    }
+    g.flush();
+    try testing.expectEqual(@as(?anyerror, null), g.failed);
+    try mlx.checkError();
 }
 
 test "a failed prefill group owns the error reported at GPU synchronization" {
