@@ -217,12 +217,30 @@ pub const Acceptance = struct {
 pub const Ladder = struct {
     /// A plain step of the serial pipeline.
     plain: f32,
+    /// A greedy request's, where the model runs it itself (`Timing.own_plain`).
+    plain_greedy: ?f32 = null,
+    /// What a plain step costs over `plain` in a round that others share (`of`).
+    beside: f32 = 0,
     /// A round that verifies drafts it was handed, by their count (0 = none: a plain step run as a round).
     copies: [MAX_ROWS]f32,
     /// A round whose drafter drafts, by the drafts it verifies (0 = it drafted and verified none).
     drafts: [MAX_ROWS]f32,
     /// The most drafts the drafter makes.
     block: u32,
+
+    /// The ladder a request chooses its rounds on.
+    pub fn of(l: Ladder, sampled: bool) Ladder {
+        var out = l;
+        if (sampled) return out;
+        out.plain = l.plain_greedy orelse return out;
+        out.beside = l.loneRow();
+        return out;
+    }
+
+    /// The ms a pass of one row saves against the line of the wider ones: a round that others share never runs as one row.
+    fn loneRow(l: *const Ladder) f32 {
+        return @max(0, l.copies[1] - (l.copies[4] - l.copies[1]) / 3 - l.copies[0]);
+    }
 
     /// The costs a copy round is chosen on: a plain step, then the round by its rows.
     pub fn copyCosts(l: *const Ladder) Costs {
@@ -253,20 +271,28 @@ pub const Timing = struct {
     pub const Round = struct { kind: Kind, drafts: u32 };
 
     block: u32,
+    /// The model runs a greedy request's plain steps itself: the last cells time those (`greedyPart`).
+    own_plain: bool = false,
     cell: u32 = 0,
     rep: u32 = 0,
     /// The plain cell's ticks so far.
     ticks: f32 = 0,
     plain: f32 = std.math.inf(f32),
+    plain_greedy: f32 = std.math.inf(f32),
     copies: [MAX_ROWS]f32 = @splat(std.math.inf(f32)),
     drafts: [MAX_ROWS]f32 = @splat(std.math.inf(f32)),
 
     pub fn cells(t: *const Timing) u32 {
-        return PLAIN_CELLS + MAX_ROWS + t.block;
+        return PLAIN_CELLS + MAX_ROWS + t.block + if (t.own_plain) PLAIN_CELLS else 0;
+    }
+
+    /// Whether the round to run now is a greedy request's, not a sampled one's.
+    pub fn greedyPart(t: *const Timing) bool {
+        return t.own_plain and t.cell >= t.cells() - PLAIN_CELLS;
     }
 
     fn at(t: *const Timing) Round {
-        if (t.cell < PLAIN_CELLS) return .{ .kind = .plain, .drafts = 0 };
+        if (t.cell < PLAIN_CELLS or t.greedyPart()) return .{ .kind = .plain, .drafts = 0 };
         if (t.cell < PLAIN_CELLS + MAX_ROWS) return .{ .kind = .copy, .drafts = t.cell - PLAIN_CELLS };
         return .{ .kind = .draft, .drafts = t.cell + 1 - PLAIN_CELLS - MAX_ROWS };
     }
@@ -290,7 +316,8 @@ pub const Timing = struct {
         };
         t.rep += 1;
         if (t.rep > REPS) {
-            if (r.kind == .plain and std.math.isFinite(t.ticks) and t.ticks > 0) t.plain = @min(t.plain, t.ticks / REPS);
+            const plain = if (t.greedyPart()) &t.plain_greedy else &t.plain;
+            if (r.kind == .plain and std.math.isFinite(t.ticks) and t.ticks > 0) plain.* = @min(plain.*, t.ticks / REPS);
             t.ticks = 0;
             t.rep = 0;
             t.cell += 1;
@@ -305,7 +332,8 @@ pub const Timing = struct {
         var drafter: f32 = if (t.block == 0) 0 else std.math.inf(f32);
         for (1..t.block + 1) |k| drafter = @min(drafter, t.drafts[k] - t.copies[k]);
         l.drafts[0] = t.copies[0] + @max(drafter, 0);
-        for ([_]f32{ l.plain, l.drafts[0] } ++ l.copies) |ms| if (!std.math.isFinite(ms)) return null;
+        if (t.own_plain) l.plain_greedy = t.plain_greedy;
+        for ([_]f32{ l.plain, l.of(false).plain, l.drafts[0] } ++ l.copies) |ms| if (!std.math.isFinite(ms)) return null;
         for (l.drafts[1 .. t.block + 1]) |ms| if (!std.math.isFinite(ms)) return null;
         return l;
     }
@@ -316,20 +344,28 @@ pub const Controller = struct {
     ladder: Ladder,
     acc: Acceptance,
     copy: CopyStats = .{},
+    /// Other requests share its rounds, where a plain step is one more row of theirs.
+    shared: bool = false,
 
     pub const Round = struct { kind: Timing.Kind, drafts: u32 = 0 };
+
+    fn priced(c: *const Controller, costs: Costs) Costs {
+        var out = costs;
+        if (c.shared) out[1] += c.ladder.beside;
+        return out;
+    }
 
     /// The drafted round that pays most, of at most `cap` drafts; one row = a plain step pays more.
     pub fn drafted(c: *const Controller, cap: u32) Choice {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n = @min(cap, c.ladder.block, MAX_DRAFTS);
         c.acc.fill(p[0..n]);
-        return chooseRows(p[0..n], &c.ladder.draftCosts());
+        return chooseRows(p[0..n], &c.priced(c.ladder.draftCosts()));
     }
 
     /// The copy round that pays most, of a copy `len` tokens long that agreed `suffix` tokens back.
     pub fn copied(c: *const Controller, suffix: u32, len: u32) Choice {
-        return copyChoice(&c.copy, suffix, len, &c.ladder.copyCosts());
+        return copyChoice(&c.copy, suffix, len, &c.priced(c.ladder.copyCosts()));
     }
 
     /// The round to run: a copy (`copy_len` > 0 tokens that agreed `suffix` back), the drafter's block of at most
@@ -562,4 +598,38 @@ test "Controller: the width follows what came after the last outcome, not the ou
     try testing.expectEqual(@as(u32, 8), c.drafted(7).rows);
     c.acc.observe(7, 7, true);
     try testing.expectEqual(@as(u32, 1), c.drafted(7).rows);
+}
+
+test "Controller: a greedy request weighs drafts against the model's own plain step, a sampled one against the serial pipeline's" {
+    var t: Timing = .{ .block = 1, .own_plain = true };
+    while (t.next()) |r| t.took(switch (r.kind) {
+        .draft => 14,
+        .copy => 13,
+        .plain => if (t.greedyPart()) 6 else 10,
+    });
+    const l = t.ladder().?;
+    // A draft that lands every second time: 14 ms / 1.5 tokens = 9.3 ms a token.
+    const acc: Acceptance = .{ .prior = 0.5 };
+    const greedy: Controller = .{ .ladder = l.of(false), .acc = acc };
+    const sampled: Controller = .{ .ladder = l.of(true), .acc = acc };
+    try testing.expectEqual(Timing.Kind.plain, greedy.choose(1, 0, 0).kind);
+    try testing.expectEqual(Timing.Kind.draft, sampled.choose(1, 0, 0).kind);
+}
+
+test "Controller: beside others the model's own plain step is no lone row, and a ladder without one is as it was" {
+    var l = testLadder(4.5, 1.3, 3);
+    l.copies[0..5].* = .{ 9.1, 12.5, 13.8, 15, 16.4 };
+    l.drafts[0..6].* = .{ 12.2, 15.6, 16.8, 18.3, 19.7, 20.6 };
+    l.block = 5;
+    try testing.expectApproxEqAbs(@as(f32, 2.1), l.loneRow(), 0.01);
+    l.plain_greedy = 8.4;
+    var c: Controller = .{ .ladder = l.of(false), .acc = .{ .prior = 0.5 } };
+    try testing.expectEqual(@as(u32, 1), c.drafted(5).rows);
+    c.shared = true;
+    try testing.expect(c.drafted(5).rows > 1);
+    c.acc.prior = 0.35;
+    try testing.expectEqual(@as(u32, 1), c.drafted(5).rows);
+    try testing.expectEqual(@as(f32, 0), l.of(true).beside);
+    l.plain_greedy = null;
+    try testing.expectEqual(@as(f32, 0), l.of(false).beside);
 }

@@ -2039,6 +2039,14 @@ pub fn nativeEveryRound(xfm: *const Transformer) bool {
     return nd.size >= @offsetOf(abi.NativeDrafter, "every_round") + @sizeOf(bool) and nd.every_round;
 }
 
+/// Whether the served model's native drafter runs a plain step itself, as a round without drafts (`NativeDrafter.plain_rounds`).
+pub fn nativePlainRounds(xfm: *const Transformer) bool {
+    const nd = nativeDrafter(xfm) orelse return false;
+    if (nd.size < @offsetOf(abi.NativeDrafter, "plain_rounds") + @sizeOf(@FieldType(abi.NativeDrafter, "plain_rounds"))) return false;
+    if (nativeStages(xfm) == 0) return false;
+    return if (nd.plain_rounds) |f| f(xfm.plugin.?.model) else false;
+}
+
 /// One native drafter round from the committed token `t1` (`NativeDrafter.step`); the model's state,
 /// `ctx.cache.step` and `ctx.moe_seq_offset` move to the round's position.
 pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) !abi.Round {

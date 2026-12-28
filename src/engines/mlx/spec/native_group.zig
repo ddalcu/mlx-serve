@@ -46,6 +46,7 @@ pub fn runNativeGroups(sch: *Scheduler, slots: []*Slot) !void {
         var g0 = start;
         while (g0 < end) {
             const sub = slots[g0..@min(end, g0 + @max(width, 1))];
+            for (sub) |slot| dspark.shareRounds(&slot.legacy_gen.?, sub.len > 1);
             if (sub.len == 1) try runSingleDecodeTick(sch, sub[0]) else try runGroupTick(sch, sub);
             g0 += sub.len;
         }

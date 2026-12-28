@@ -67,7 +67,8 @@ pub fn toolNameTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     if (gen.logprobs_n > 0) return false;
     w.observe(gen.generated_ids.items);
     // A pipelined token is read only inside the window: there it costs the sync the masked step pays anyway.
-    if (gen.has_pending_token and w.at == null) return releaseNameWindow(sch, slot, gen, w);
+    // The model's own plain step (`heldPlain`) stands where the pipeline does, so the window opens at the same token.
+    if ((gen.has_pending_token or gen.heldPlain()) and w.at == null) return releaseNameWindow(sch, slot, gen, w);
     const node = w.after(w.at, try gen.upcomingToken()) orelse return releaseNameWindow(sch, slot, gen, w);
     if (!generate_mod.forcedBoundaryCanContinue(gen.completion_tokens, gen.max_tokens, 2)) return releaseNameWindow(sch, slot, gen, w);
     const allowed = w.buildMask(node);

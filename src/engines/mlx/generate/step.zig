@@ -12,6 +12,7 @@ const Transformer = transformer_mod.Transformer;
 const ForwardCtx = transformer_mod.ForwardCtx;
 const Constraint = @import("../grammar/constraint.zig").Constraint;
 const Generator = @import("generator.zig").Generator;
+const plain_step = @import("plain_step.zig");
 const applyGrammarMask = @import("../sampling/sampler.zig").applyGrammarMask;
 const computeLogprobs = @import("../sampling/logprobs.zig").computeLogprobs;
 const sampleToken = @import("../sampling/sampler.zig").sampleToken;
@@ -34,6 +35,7 @@ const tokenStops = @import("../../../sdk/request/stops.zig").tokenStops;
 pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     if (self.done) return null;
     if (self.sampling.constraint != null) return self.nextConstrained(allocator);
+    if (plain_step.serves(self)) return plain_step.next(self, allocator);
 
     // Transition shim: speculative-decode paths may exit with
     // `next_token_id` set but `pending_logits` unset (drafter's exit

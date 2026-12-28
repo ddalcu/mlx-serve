@@ -30,6 +30,7 @@ const Planner = @import("spec/mtp_groups.zig").Planner;
 const tryPlannerTick = @import("spec/mtp_groups.zig").tryPlannerTick;
 const mtpCrowdThresholdFor = @import("spec/mtp_groups.zig").mtpCrowdThresholdFor;
 const runMtpGroups = @import("spec/mtp_groups.zig").runMtpGroups;
+const dspark = @import("spec/dspark.zig");
 const dspark_group = @import("spec/dspark_group.zig");
 const native_group = @import("spec/native_group.zig");
 const SpecTickMode = @import("spec/wiring.zig").SpecTickMode;
@@ -138,6 +139,8 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     // byte-equivalence test can run the batched kernel at active.len==1 and
     // assert it matches the single-slot path token-for-token.
     if (active.len == 1 and !sch.force_batched) {
+        // `runNativeGroups` says who shares rounds, and is not reached.
+        if (active[0].legacy_gen) |*gen| dspark.shareRounds(gen, false);
         try runSingleDecodeTick(sch, active[0]);
         return;
     }

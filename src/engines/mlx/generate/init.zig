@@ -1258,7 +1258,7 @@ pub fn initWithOptions(
             // A plugin's drafter runs the rounds its load's ladder prices; a load not timed yet decodes plainly. One that
             // drafts every round (`NativeDrafter.every_round`) gets no policy: it runs the drafter's block each round.
             .dspark_pol = if (!dspark_active) null else if (intree.dsv41(xfm)) |dm| dsparkPolicy(xfm.dspark_plain, if (!dspark_stochastic and dm.cfg.dsv41_exl3_bank) std.math.maxInt(u32) else 0) else if (plugin_driver.nativeDrafter(xfm) != null and !plugin_driver.nativeEveryRound(xfm)) .{
-                .rounds = if (xfm.plugin.?.ladder) |l| .{ .ladder = l, .acc = .{ .prior = if (dspark_stochastic) spec_rounds.Acceptance.SAMPLED else spec_rounds.Acceptance.GREEDY } } else null,
+                .rounds = if (xfm.plugin.?.ladder) |l| .{ .ladder = l.of(dspark_stochastic), .acc = .{ .prior = if (dspark_stochastic) spec_rounds.Acceptance.SAMPLED else spec_rounds.Acceptance.GREEDY } } else null,
             } else null,
             .drafter = if (drafter_active) options.drafter else null,
             .drafter_block_size = options.drafter_block_size,
