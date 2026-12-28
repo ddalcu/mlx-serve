@@ -511,6 +511,24 @@ test "decode: a header asking for more than 64 MP of pixels is refused before th
     try testing.expect(decodeRgbOwned(testing.allocator, &bmp, true) == null);
 }
 
+test "decode: a top-down BMP (negative height) decodes, its first row on top" {
+    // 2 x 2 at 24 bits: each row is two BGR pixels and 2 bytes of padding.
+    var bmp: [54 + 16]u8 = @splat(0);
+    bmp[0..2].* = "BM".*;
+    std.mem.writeInt(u32, bmp[10..14], 54, .little);
+    std.mem.writeInt(u32, bmp[14..18], 40, .little);
+    std.mem.writeInt(i32, bmp[18..22], 2, .little);
+    std.mem.writeInt(i32, bmp[22..26], -2, .little);
+    std.mem.writeInt(u16, bmp[26..28], 1, .little);
+    std.mem.writeInt(u16, bmp[28..30], 24, .little);
+    bmp[54..57].* = .{ 0, 0, 255 }; // red
+    const img = decodeRgbOwned(testing.allocator, &bmp, true) orelse return error.BadImage;
+    defer img.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, img.rgb[0..3]);
+    const size = @import("../../sdk/media/image_pixels.zig").nativeSize(&bmp) orelse return error.BadImage;
+    try testing.expectEqual(@as(u32, 2), size.h);
+}
+
 test "clef: transparent image RGB follows the checkpoint processor" {
     const a = std.testing.allocator;
     const bytes = try @import("../../plugins/clef/http_test.zig").readFile(std.testing.io, "tests/fixtures/robot.png");
