@@ -479,6 +479,8 @@ test "lan: a keyed sharer's discovery refusal proves the key, and the peer's sav
     http_server.g_api_key = "s3cret";
     http_server.g_api_key_strict = true;
 
+    // Stretched before any clock starts: an unoptimized PBKDF2 outlasts the server's accept and the client's read.
+    _ = lan_mod.lanProof("s3cret", "", .{ 127, 0, 0, 1 }, 0);
     const listener = try RecordingPeer.listen();
     defer _ = std.c.close(listener.listener);
     // The challenge, then the keyed request.
@@ -494,11 +496,11 @@ test "lan: a keyed sharer's discovery refusal proves the key, and the peer's sav
             }
         }
     }.run, .{listener.listener});
+    defer server.join();
 
     var proven = false;
     const models = try lan_mod.fetchPeerModels(a, .{ 127, 0, 0, 1 }, listener.port, "Studio", "another-process", "s3cret", &proven, null);
     lan_mod.freePeerModels(a, models);
-    server.join();
     try std.testing.expect(proven);
 }
 
