@@ -561,7 +561,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // own: the restore covered less than the pre-filter peeked (SSD tier, lien, QSA gap, a checkout
     // taken meanwhile). Nothing has been forwarded yet, so hand the entry back and let it wait.
     if (slot.boundary_max_tail) |max_tail| if (prefill_tokens.len > max_tail) {
-        resetRestoredSlot(slot);
+        resetRestoredSlot(slot, "tail over the boundary limit");
         return error.BoundaryTailTooLarge;
     };
 
