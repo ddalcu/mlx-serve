@@ -27,6 +27,16 @@ enum ApprovalPolicy {
         "searchDocuments", "listProcesses",
     ]
 
+    /// `browse` both looks and acts: only these actions look. Anything else (click, executeJS) asks like a write.
+    static let readOnlyBrowseActions: Set<String> = [
+        "navigate", "readText", "readHTML", "extractText", "screenshot", "getInfo", "show",
+    ]
+
+    static func isReadOnly(_ tool: String, _ arguments: [String: String]) -> Bool {
+        guard readOnlyTools.contains(tool) else { return false }
+        return tool != "browse" || readOnlyBrowseActions.contains(arguments["action"] ?? "navigate")
+    }
+
     /// Tools that write to a path argument and can therefore be confined to a folder.
     static let pathWriteTools: Set<String> = ["writeFile", "editFile"]
 
@@ -46,12 +56,12 @@ enum ApprovalPolicy {
             return .allow
 
         case .readOnly:
-            return readOnlyTools.contains(tool)
+            return isReadOnly(tool, arguments)
                 ? .allow
                 : .ask(reason: "Read-only task — “\(tool)” can change things, so it needs your OK.")
 
         case .workspace:
-            if readOnlyTools.contains(tool) { return .allow }
+            if isReadOnly(tool, arguments) { return .allow }
             if pathWriteTools.contains(tool) {
                 return isConfined(arguments["path"], to: workingDirectory)
                     ? .allow

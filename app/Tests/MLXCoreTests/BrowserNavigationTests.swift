@@ -25,6 +25,13 @@ final class BrowserURLResolutionTests: XCTestCase {
         XCTAssertEqual(BrowserManager.resolveURL("missing.html", workingDirectory: wd)?.absoluteString, "https://missing.html")
         XCTAssertNil(BrowserManager.resolveURL("", workingDirectory: nil))
     }
+
+    /// Loading a `javascript:` URL runs it in the page that is up, so a plain "navigate" could act on a signed-in site.
+    func testScriptURLsAreNotNavigable() {
+        for raw in ["javascript://%0Avoid(0)", "JavaScript://x%0Avoid(0)", " javascript://x "] {
+            XCTAssertNil(BrowserManager.resolveURL(raw, workingDirectory: nil), raw)
+        }
+    }
 }
 
 /// The URL bar reads what the manager publishes: link clicks, back/forward and

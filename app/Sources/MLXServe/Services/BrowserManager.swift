@@ -70,7 +70,11 @@ class BrowserManager: ObservableObject {
     nonisolated static func resolveURL(_ raw: String, workingDirectory: String?) -> URL? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
-        if s.contains("://") { return URL(string: s) }
+        if s.contains("://") {
+            // A `javascript:` URL runs in the page that is up, which would make "navigate" a script call.
+            let url = URL(string: s)
+            return url?.scheme?.lowercased() == "javascript" ? nil : url
+        }
         if s.hasPrefix("/") || s.hasPrefix("~") {
             return URL(fileURLWithPath: (s as NSString).expandingTildeInPath)
         }
