@@ -145,7 +145,8 @@ pub fn addLlamaLib(b: *std.Build, module: *std.Build.Module) void {
     // root). dyld tries every LC_RPATH entry in order and silently skips
     // ones that don't resolve, so listing both depths here is safe — each
     // binary finds its own and ignores the other.
-    if (os != .windows) {
+    // Mach-O only: an ELF loader reads "@loader_path/..." as a directory relative to the caller's.
+    if (os.isDarwin()) {
         module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/llama/lib" });
         module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/llama/lib" });
     }
@@ -178,8 +179,10 @@ pub fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
     // stays relocatable across machines. Two entries for the same reason —
     // the installed exe and the `zig build test` binary sit at different
     // depths under the build root.
-    module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/mlx/lib" });
-    module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
+    if (module.resolved_target.?.result.os.tag.isDarwin()) {
+        module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/mlx/lib" });
+        module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
+    }
 }
 
 /// The expert stream's C side (`src/sdk/weights/streamed/csrc/`, absorbed from davidtai/mlx-stream): the read pool

@@ -87,8 +87,8 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         }
         libs.addMlxLib(b, mod);
         libs.addLlamaLib(b, mod);
-        // ELF has no @loader_path: the Mach-O rpaths emitted above are inert here,
-        // so the loader never finds libmlxc.so. Mirror them in $ORIGIN form.
+        // ELF has no @loader_path: $ORIGIN is the binary's own directory, two levels below the root as
+        // zig-out/bin and three as .zig-cache/o/<hash>.
         for ([_][]const u8{ "mlx/lib", "llama/lib" }) |dir| {
             mod.addRPath(.{ .cwd_relative = b.fmt("$ORIGIN/../../lib/{s}", .{dir}) });
             mod.addRPath(.{ .cwd_relative = b.fmt("$ORIGIN/../../../lib/{s}", .{dir}) });
@@ -111,6 +111,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // on every run and runs `ldd` on cold builds.
     if (!windows) {
         exe.linker_allow_shlib_undefined = true;
+        // Zig would add each library directory as an rpath as given, relative to the caller's directory. The test
+        // binary keeps those: it is never shipped, and a cache outside the tree has no $ORIGIN path to the libraries.
+        exe.each_lib_rpath = false;
         exportPluginSymbols(b, exe);
     }
     const units_step = b.step("units", "Compile every unit (-Dunits: host, engine, plugin groups) without linking");
