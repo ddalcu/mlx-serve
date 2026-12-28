@@ -12,12 +12,6 @@ const testing = std.testing;
 const parseImageUrlContent = @import("request_media.zig").parseImageUrlContent;
 const decodeImageToPixels = @import("decode.zig").decodeImageToPixels;
 
-/// Decode a JPEG/PNG image buffer to float32 CHW pixels, resized to target_size.
-/// Uses stb_image for decoding, then nearest-neighbor resize + CHW conversion.
-/// Decode an image content URL into preprocessed float32 CHW pixels. Supports:
-///   data:image/x-mlx-pixels;base64,... (already-preprocessed float32 CHW)
-///   data:image/jpeg|png|webp|...;base64,... (decoded + resized via stb_image / the WebP decoder)
-/// Returns null on any decode failure (caller treats as missing image).
 /// Derive per-request image preprocessing params for a loaded model: engines behind `abi.Engine`
 /// receive host-decoded raw RGB8 pixels (`abi.Media.data`) and resize in their own tower.
 pub fn visionPreprocFor(lm: *const LoadedModel, config: *const model_mod.ModelConfig) chat_mod.VisionPreproc {
@@ -27,6 +21,12 @@ pub fn visionPreprocFor(lm: *const LoadedModel, config: *const model_mod.ModelCo
     return visionPreprocFromConfig(config);
 }
 
+/// Decode a JPEG/PNG image buffer to float32 CHW pixels, resized to target_size.
+/// Uses stb_image for decoding, then nearest-neighbor resize + CHW conversion.
+/// Decode an image content URL into preprocessed float32 CHW pixels. Supports:
+///   data:image/x-mlx-pixels;base64,... (already-preprocessed float32 CHW)
+///   data:image/jpeg|png|webp|...;base64,... (decoded + resized via stb_image / the WebP decoder)
+/// Returns null on any decode failure (caller treats as missing image).
 /// Derive per-request image preprocessing params from the loaded model config.
 pub fn visionPreprocFromConfig(config: *const model_mod.ModelConfig) chat_mod.VisionPreproc {
     // The plugin's own `prepare` resizes: the host only decodes.

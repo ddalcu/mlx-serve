@@ -167,12 +167,11 @@ pub const MropeData = struct {
 };
 
 /// Whether `lm` can encode media on this load: an MLX vision/audio tower OR an embedded `abi.Engine`
-/// that declared image/video/audio capabilities with a `media_rows` hook.
+/// that declared images with a `media_rows` hook (the engine path takes nothing else).
 pub fn lmAcceptsMedia(lm: *const LoadedModel) bool {
     if (lm.vision_encoder != null) return true;
     if (lm.engine) |e| {
-        const c = e.caps();
-        return (c.images or c.video or c.audio) and e.table.media_rows != null;
+        return e.caps().images and e.table.media_rows != null;
     }
     return false;
 }
@@ -468,6 +467,22 @@ test "RADIO video availability rejects a forced clip before encoding with a name
     const failure = multimodalFailure(error.VideoUnsupported);
     try testing.expectEqual(@as(u16, 400), failure.code);
     try testing.expect(std.mem.indexOf(u8, failure.message, "video") != null);
+}
+
+test "an engine's media path takes images only, so no video or audio is advertised for it" {
+    var served: engines_served.Served = undefined;
+    served.info.caps = .{ .images = true, .video = true, .audio = true };
+    var entry: LoadedModel = undefined;
+    entry.vision_encoder = null;
+    entry.engine = &served;
+    entry.transformer = null;
+    entry.prefix_cache = null;
+    entry.mtp = null;
+    entry.config = null;
+    const facts = @import("../engines/mlx.zig").facts(&entry);
+    try testing.expect(facts.images);
+    try testing.expect(!facts.audio);
+    try testing.expect(!facts.video);
 }
 
 test "video on a Splash model is refused with how to use MLX instead" {
