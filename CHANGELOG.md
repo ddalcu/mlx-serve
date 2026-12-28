@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **One request that fails while several are being read together no longer breaks the replies already streaming.**
+- **Vulkan (Linux): mixture-of-experts models route with MLX's own ops**, matching the other backends' numbers.
 - **Several machines can share a prefix cache through Valkey or Redis** (`--prefix-cache-valkey`, trusted networks only): a prompt one has already processed starts much faster on another.
 - **Phonon speech runs on the CPU, beside the GPU's work**: a chat with 12 listeners loses about 3% of its speed instead of 14%, and 12 voices at once are spoken twice as fast (M5 Ultra).
 
