@@ -2,6 +2,9 @@
 //! installed on. GGUFs open on the inference thread; a Neural Engine build may run on a thread of its own.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const mlx = @import("../../../mlx/ffi.zig");
+const gguf_files = @import("../../../sdk/quant/gguf/files.zig");
 const abi = @import("../../../abi/engine.zig");
 const tokenizer_mod = @import("../../../sdk/tokenizer/tokenizer.zig");
 const tokenize_cache_mod = @import("../../../host/tokenizer/cache.zig");
@@ -41,7 +44,7 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     at.context = try decideEngineContext(params, t, spec, trained, .llama);
     const host = served_mod.loadHost(sch);
     const o: abi.Open = .{ .model_dir = .of(route.path), .model_type = .{}, .config_json = .{}, .context = at.context, .max_concurrent = sch.queue_cap, .memory_budget = 0, .settings_json = .of(settings), .options_json = .{}, .host = &host };
-    try admitBill(sch, params, "llama.cpp", route.path, t, &o);
+    try admitBill(sch, params, "llama.cpp", route.path, t, &o, gguf_files.ggufBytes(sch.io, route.path));
     const s = try Served.open(sch.allocator, kind, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
     try confirmEngineContext(params, s);
@@ -75,7 +78,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
     }
     const host = served_mod.loadHost(sch);
     const o: abi.Open = .{ .model_dir = .of(params.model_dir), .model_type = .of(params.config.model_type), .config_json = .of(cfg), .context = 0, .max_concurrent = sch.queue_cap, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
-    try admitBill(sch, params, name, params.model_dir, t, &o);
+    try admitBill(sch, params, name, params.model_dir, t, &o, null);
     const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = sch.queue_cap, .config_json = cfg };
     var at = spec;
     // The engine's own window is its to say: no model maximum of ours to check it against.
@@ -89,7 +92,9 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
 }
 
 /// An engine beside MLX bills its own load (`load_bytes`): idle models make room for it, or it is refused by name.
-fn admitBill(sch: *Scheduler, params: anytype, name: []const u8, path: []const u8, t: *const abi.Engine, o: *const abi.Open) !void {
+/// `weights` marks llama.cpp, whose bill already holds the KV the load headroom stands for: the headroom is figured
+/// on the weights, and the whole bill needs only its compute buffers beside it.
+fn admitBill(sch: *Scheduler, params: anytype, name: []const u8, path: []const u8, t: *const abi.Engine, o: *const abi.Open, weights: ?u64) !void {
     var need: u64 = 0;
     const bill = t.load_bytes(o, &need);
     if (bill.code != .ok) {
@@ -98,11 +103,14 @@ fn admitBill(sch: *Scheduler, params: anytype, name: []const u8, path: []const u
     }
     makeRoomInRam(sch, params.entry.id, need);
     if (scheduler_mod.globals().skip_mem_preflight) return;
+    // Native Linux with a discrete GPU: llama.cpp loads into VRAM and the reading is host RAM.
+    if (weights != null and !builtin.os.tag.isDarwin() and !mlx.weightsInDeviceMemory()) return;
     const avail = availForLoad(sch.registry, sch.io, need);
-    if (memInsufficientForLoad(need, avail)) {
+    const required = @max(loadRequirementBytes(weights orelse need), need +| (1 << 30));
+    if (need > 0 and avail > 0 and avail < required) {
         log.err("[engine] {s} needs ~{d:.1} GB for {s}, {d:.1} GB available\n", .{
             name,
-            @as(f64, @floatFromInt(loadRequirementBytes(need))) / 1_073_741_824.0,
+            @as(f64, @floatFromInt(required)) / 1_073_741_824.0,
             path,
             @as(f64, @floatFromInt(avail)) / 1_073_741_824.0,
         });
@@ -366,7 +374,7 @@ test "an outside engine's memory refusal is InsufficientMemory: the load unloads
 
 test "a GGUF past free memory is refused before llama.cpp opens it" {
     const testing = std.testing;
-    if (served_mod.table(.llama) == null) return error.SkipZigTest;
+    if (served_mod.table(.llama) == null or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const overrides = @import("../../../sdk/util/system.zig").memoryOverrides();
     const saved = overrides.*;
     defer overrides.* = saved;
@@ -399,6 +407,34 @@ test "a GGUF past free memory is refused before llama.cpp opens it" {
         .tokenize_cache_entries = @as(u32, 0),
     };
     try testing.expectError(error.InsufficientMemory, loadGguf(&sch, params, .{ .path = path, .engine = .llama }));
+}
+
+test "a bill that holds its KV takes the load headroom on the weights alone" {
+    const testing = std.testing;
+    const overrides = @import("../../../sdk/util/system.zig").memoryOverrides();
+    const saved = overrides.*;
+    defer overrides.* = saved;
+    overrides.load_available = 1536 << 20;
+    overrides.device_working_set = 1 << 40;
+    const Table = struct {
+        fn loadBytes(_: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+            bytes.* = 512 << 20;
+            return .{};
+        }
+    };
+    var t: abi.Engine = undefined;
+    t.load_bytes = Table.loadBytes;
+    const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer registry.deinit();
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.registry = registry;
+    const params = .{ .entry = try registry.registerStub("cold", "/nonexistent", 0) };
+    var host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
+    const o: abi.Open = .{ .model_dir = .{}, .model_type = .{}, .config_json = .{}, .context = 0, .max_concurrent = 1, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
+    try admitBill(&sch, params, "llama.cpp", "m.gguf", &t, &o, 4096);
+    try testing.expectError(error.InsufficientMemory, admitBill(&sch, params, "engine", "m", &t, &o, null));
 }
 
 test "Sushi opens at its own window unless the model's ctx_size asks for one" {
