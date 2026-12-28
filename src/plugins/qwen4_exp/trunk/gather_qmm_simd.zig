@@ -23,27 +23,29 @@ fn matches(x: A, dt: mlx.mlx_dtype, shape: []const c_int) bool {
 }
 
 fn supportsBank(bank: Bank, qp: quant.QuantParams) bool {
-    const Seen = struct {
-        var dense: std.EnumSet(mlx.mlx_dtype) = .empty;
-        var raw: std.StaticBitSet(std.enums.directEnumArrayLen(gguf.GgmlType, 64)) = .empty;
-        var groups: std.EnumArray(quant.QuantMode, [9]std.StaticBitSet(129)) = .initFill(@splat(.empty));
+    const Once = struct {
+        var logged: struct {
+            dense: std.EnumSet(mlx.mlx_dtype) = .empty,
+            raw: std.StaticBitSet(std.enums.directEnumArrayLen(gguf.GgmlType, 64)) = .empty,
+            groups: std.EnumArray(quant.QuantMode, [9]std.StaticBitSet(129)) = .initFill(@splat(.empty)),
+        } = .{};
     };
     // Dense banks and raw ggml blocks inherit the model's bit count in QuantParams.
     if (bank.w.ctx == null) return false;
     if (bank.s.ctx == null) {
         const dt = mlx.mlx_array_dtype(bank.w);
-        if (!Seen.dense.contains(dt)) log.info("[moe] SIMD prefill declined {s}\n", .{if (dt == .bfloat16) "bf16" else @tagName(dt)});
-        Seen.dense.insert(dt);
+        if (!Once.logged.dense.contains(dt)) log.info("[moe] SIMD prefill declined {s}\n", .{if (dt == .bfloat16) "bf16" else @tagName(dt)});
+        Once.logged.dense.insert(dt);
     } else if (gguf.infoOf(bank.w, bank.s)) |info| {
         if (std.enums.tagName(gguf.GgmlType, info.ty)) |name| {
             const i = @backingInt(info.ty);
-            if (!Seen.raw.isSet(i)) log.info("[moe] SIMD prefill declined gguf {s}\n", .{name});
-            Seen.raw.set(i);
+            if (!Once.logged.raw.isSet(i)) log.info("[moe] SIMD prefill declined gguf {s}\n", .{name});
+            Once.logged.raw.set(i);
         }
     } else {
         if (qp.mode == .affine and qp.bits == 4 and qp.group_size == 64) return true;
         if (qp.bits <= 8 and qp.group_size <= 128) {
-            const seen = &Seen.groups.getPtr(qp.mode)[qp.bits];
+            const seen = &Once.logged.groups.getPtr(qp.mode)[qp.bits];
             if (seen.isSet(qp.group_size)) return false;
             seen.set(qp.group_size);
         }
