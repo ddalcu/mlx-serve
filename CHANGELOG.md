@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Long prompts on streamed Qwen4 are read a little faster** when experts come off the SSD (thanks @chrisvil).
+- **NVIDIA and Linux:** `--kv-quant sym8gs16` now says it needs Metal instead of failing every request; a request or saved model setting asking for it is ignored with a warning.
 - **Security: web pages you did not open can no longer use your server.** Browser requests are accepted from this machine and from the server's own page; list any other origin in Settings > "Allowed web origins" (`--allow-origins`). Web apps loaded from `file://` or `app://` need listing too.
 - **Security: your saved provider keys can no longer be spent from the network** on a server without an API key, and secrets no longer appear in the process list.
 - **Behind a reverse proxy on the same machine, clients now need the API key** and get none of the local-only privileges.
