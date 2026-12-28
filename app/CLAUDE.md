@@ -139,6 +139,7 @@ A second copy of any of these is how it broke before.
 ## Sandbox, terminals, MCP, browser
 
 - **Sandbox text is CRLF** and Swift sees `"\r\n"` as ONE character: normalize before collapsing `\r`, split with `\.isNewline`. The port forwarder binds 127.0.0.1 and ::1.
+- **`NWListener` refuses a port another process holds on ANY address**: `SandboxHostRelay` takes the server's own port, so it listens on a BSD socket. Guard: `testHostRelayListensBesideAServerOnTheSamePort`.
 - **What is placed at spawn is respawned when the setting changes**: MCP servers on a sandbox toggle (`placementChanged`), the share on a workspace change (`noteWorkspaceChanged`). A Settings pick restarts live sessions; a chat-tab pick declines while one is pinned.
 - **Agent CLIs in the guest run over ssh** (`SandboxSSH`): our own keys, `known_hosts` reset per boot, port 22 left out of the general forwarder. Agent config mirrors what the CLI's own setup SAVES, not its docs. Guard: `SandboxAgentRegistryTests`.
 - **A terminal session belongs to `TerminalSessionStore`, never to a view**: `dismantleNSView` must not terminate it, or closing a window kills it. Host shell scripts `exec` their shell, else the row closes on open. Guard: `TerminalSessionListTests`.
