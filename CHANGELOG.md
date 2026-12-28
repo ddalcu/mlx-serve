@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **LAN sharing: a saved peer API key is sent only to a peer that proves it already holds it**; keyed sharing needs both Macs on this version. Network clients of a server with no key can no longer use your saved peer keys.
+- **LAN sharing: image edits and transcriptions sent to `model@peer` work.**
+- **Cluster: another machine on the network can no longer take a worker's place while the group forms**, and a failed join no longer hangs the server on the next load (restart it to join again).
+- **Linux/CUDA: discrete GPUs no longer lose VRAM from the context limit to a host-RAM reserve.**
+- **Model downloads**: `/api/pull` stops when the client disconnects, an interrupted download no longer counts as installed, and a second download of the same model is refused instead of corrupting it.
+
 - **Read-only tasks and the Quick Launcher no longer click or run scripts in the built-in browser without asking**, and the browser refuses `javascript:` links.
 - **The Telegram bot now locks only to the chat that sends the pairing code** shown in Settings → Messaging. Bots that already have an owner are unaffected.
 - **The agent's file tools no longer follow symbolic links out of the working folder.**

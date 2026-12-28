@@ -566,12 +566,16 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
 
     var dest = try std.Io.Dir.cwd().createDirPathOpen(io, dest_dir, .{});
     defer dest.close(io);
-    const lock = dest.createFile(io, PULL_LOCK, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| {
-        if (err != error.WouldBlock) return err;
-        reporter.say("error: {s} is already being pulled", .{resolved.repo});
-        return error.PullInFlight;
+    // A filesystem without file locks (some network mounts) pulls unlocked rather than not at all.
+    const lock: ?std.Io.File = dest.createFile(io, PULL_LOCK, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.FileLocksUnsupported => null,
+        error.WouldBlock => {
+            reporter.say("error: {s} is already being pulled", .{resolved.repo});
+            return error.PullInFlight;
+        },
+        else => return err,
     };
-    defer lock.close(io);
+    defer if (lock) |l| l.close(io);
     try dest.writeFile(io, .{ .sub_path = PULL_MARKER, .data = "" });
 
     var idx: usize = 0;
