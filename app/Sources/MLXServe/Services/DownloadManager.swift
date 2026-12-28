@@ -302,7 +302,9 @@ class DownloadManager: ObservableObject {
                     || indexedShards.contains(path) else { return nil }
             }
             let ext = (path as NSString).pathExtension.lowercased()
-            guard neededExtensions.contains(ext) || (path as NSString).lastPathComponent == "chat_template.jinja" else { return nil }
+            // `.mistral5-stq` marks a Sushi Mistral 5 pack (same exception as `cli.shouldDownload`).
+            guard neededExtensions.contains(ext) || (path as NSString).lastPathComponent == "chat_template.jinja"
+                    || path == ".mistral5-stq" else { return nil }
             if Self.isTorchShadowWeight(path) { return nil }
             // Per-bundle junk filter.
             if selection.excludeSubstrings.contains(where: { path.contains($0) }) { return nil }
@@ -2186,6 +2188,10 @@ class DownloadManager: ObservableObject {
         if let marked {
             meta.modelType = marked
             meta.lacksMediaMarkers = false
+            // A Mistral 5 pack has no config.json: Sushi's block is in its params.json.
+            if marked == "mistral_large5" {
+                meta.isStq = isSushiPack(atPath: (resolved as NSString).appendingPathComponent("params.json"))
+            }
         }
         let modelType = meta.modelType
 
@@ -2326,6 +2332,15 @@ class DownloadManager: ObservableObject {
         var isStq = false
     }
 
+    /// Whether the config at `path` is one Sushi's converter wrote: STQ experts, or a `sushi_*` block.
+    /// Twin of `marked` in `src/host/engines/sushi.zig`.
+    nonisolated static func isSushiPack(atPath path: String) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path),
+              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return (cfg["expert_quant"] as? [String: Any])?["format"] as? String == "stq"
+            || cfg.keys.contains { $0.hasPrefix("sushi_") }
+    }
+
     /// Parse the subset of `config.json` the Downloaded tab surfaces. `nonisolated`
     /// + static so it's unit-testable against a temp config without a real model.
     /// Tolerant of missing keys — every field is optional and defaults sensibly.
@@ -2334,7 +2349,7 @@ class DownloadManager: ObservableObject {
         guard let data = FileManager.default.contents(atPath: configPath),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return meta }
         meta.supportsQwen4Prefill = Qwen4Prefill.supports(cfg)
-        meta.isStq = (cfg["expert_quant"] as? [String: Any])?["format"] as? String == "stq"
+        meta.isStq = isSushiPack(atPath: configPath)
         if let mt = cfg["model_type"] as? String {
             meta.modelType = mt
             meta.lacksMediaMarkers = !mediaMarkersHold(modelType: mt, config: cfg)

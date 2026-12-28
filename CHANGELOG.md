@@ -22,6 +22,7 @@
 - **Downloads** no longer leave corrupt or half-installed models, and cancelling one keeps the models you already had.
 - **NVIDIA and Linux:** faster music generation (lossy MXFP8 by default on RTX 50 cards; `--no-w8a8` turns it off), no VRAM lost to a host-RAM reserve, compiled kernels survive a reboot, and long prompts no longer fail with `--kv-quant 4` or `8`.
 - **Homebrew:** STQ packs find their engine instead of failing to load.
+- **Every model Sushi supports now runs on it without an update here**: the server asks the bundled Sushi engine which packs it serves instead of keeping its own list, which adds Mistral 5 (NemoChonk) STQ packs. Packs MLX already serves stay on MLX.
 
 ### Before you upgrade
 

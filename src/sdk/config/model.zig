@@ -2881,6 +2881,12 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
     if (jsonField(root, "image_token_index")) |v| {
         if (v == .integer and config.image_token_id == 0) config.image_token_id = try jsonU32(v);
     }
+    // Raw Mistral `params.json` keeps it in the tower's block.
+    if (jsonField(root, "vision_encoder")) |ve| if (ve == .object and config.image_token_id == 0) {
+        if (jsonField(ve.object, "image_token_id")) |v| if (v == .integer) {
+            config.image_token_id = try jsonU32(v);
+        };
+    };
     if (jsonField(root, "boi_token_id")) |v| {
         if (v == .integer) config.boi_token_id = try jsonU32(v);
     }
@@ -10395,6 +10401,13 @@ test "parseConfigWith: raw Mistral 5 params.json without model_type hands off to
     try std.testing.expectEqual(@as(u32, 10), cfg.num_experts_per_tok);
     try std.testing.expectEqual(@as(?f32, 1.0), cfg.gen_temperature);
     try std.testing.expect(cfg.plugin != null);
+}
+
+test "parseConfigFromJson: the image token of a raw Mistral params.json, whose tower block names it" {
+    const a = std.testing.allocator;
+    var cfg = try parseConfigFromJson(a, "{\"dim\":3072,\"vocab_size\":262144,\"hybrid_layer_pattern\":\"M-\",\"gdp\":{},\"vision_encoder\":{\"image_token_id\":10}}");
+    defer cfg.deinit(a);
+    try std.testing.expectEqual(@as(u32, 10), cfg.image_token_id);
 }
 
 fn writeRankWeight(dir: std.Io.Dir, file: []const u8, comptime name: []const u8, cut: bool) !void {

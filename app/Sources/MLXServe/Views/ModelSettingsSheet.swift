@@ -50,7 +50,7 @@ enum ModelSettingsApply {
         case "ane": return "Neural Engine"
         case "llama": return "llama.cpp"
         case "splash": return "Splash (Metal 4)"
-        case "sushi": return "Sushi (STQ)"
+        case "sushi": return "Sushi"
         default: return engine
         }
     }

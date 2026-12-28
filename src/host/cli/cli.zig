@@ -330,6 +330,8 @@ pub fn shouldDownload(path: []const u8) bool {
 
 /// The name filter alone: a media pack keeps what passes it at any depth.
 fn shouldDownloadFile(path: []const u8) bool {
+    // `.mistral5-stq` marks a Sushi Mistral 5 pack (same exception as the app's `selectNeededFiles`).
+    if (std.mem.eql(u8, path, ".mistral5-stq")) return true;
     if (path.len == 0 or path[0] == '.') return false;
     const skip_exact = [_][]const u8{ "README.md", "LICENSE", "LICENSE.txt", "USE_POLICY.md" };
     for (skip_exact) |s| {
@@ -1193,6 +1195,7 @@ test "cli: shouldDownload chat-default selection" {
     // A model that speaks (LFM3-Audio, Omni): its speech codec.
     try testing.expect(shouldDownload("audio_tokenizer/model.safetensors"));
     try testing.expect(!shouldDownload(".gitattributes"));
+    try testing.expect(shouldDownload(".mistral5-stq")); // a Sushi Mistral 5 pack's marker
     try testing.expect(!shouldDownload("README.md"));
     try testing.expect(!shouldDownload("assets/demo.png"));
     try testing.expect(!shouldDownload("banner.png"));

@@ -24,6 +24,8 @@ const streamed = @import("../../sdk/weights/streamed.zig");
 const served_media = @import("../media_jobs/plugin/served.zig");
 const modality = @import("modality.zig");
 const mlx_engine = @import("../engines/mlx.zig");
+const engine_abi = @import("../../abi/engine.zig");
+const sushi = @import("../engines/sushi.zig");
 const outside_plugins = @import("../plugins/loader.zig");
 const pack_dir = @import("pack_dir.zig");
 const FsPackDir = pack_dir.FsPackDir;
@@ -82,7 +84,7 @@ pub fn isMediaModelType(model_type: []const u8) bool {
 }
 
 /// A registered plugin claims `model_type` (with optional config bytes and pack dir for `.by_marker` claims).
-fn isSupportedModelTypeWith(model_type: []const u8, config_json: []const u8, dir: *const @import("../../abi/common.zig").PackDir) bool {
+pub fn isSupportedModelTypeWith(model_type: []const u8, config_json: []const u8, dir: *const @import("../../abi/common.zig").PackDir) bool {
     if (isMediaModelType(model_type)) return true;
     for (registry.entries) |e| if (e.model) |t| if (t.claims(.of(model_type), .of(config_json), dir) != .no) return true;
     return false;
@@ -139,16 +141,18 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     const declared: []const u8 = sdk_plugin.modelTypeFromObject(root);
     // `/v1/models` writes the type unescaped.
     if (!plainModelType(declared)) return .missing_or_unparseable;
+    const fs: FsPackDir = .{ .io = io, .root = sub };
+    const pd = fs.packDir();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs = pbuf[0 .. sub.realPath(io, &pbuf) catch return .missing_or_unparseable];
     // An engine plugin's model is its own: no MLX check applies.
-    if (outside_plugins.engineFor(entry_name) != null or @import("../engines/sushi.zig").claims(root)) return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
+    if (outside_plugins.engineFor(entry_name) != null or sushi.servesConfig(abs, root, bytes, &pd)) return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
     // The DFlash contract outranks model_type: v1 assistants at least carry a
     // `*_assistant` suffix, but a DFlash2 sidecar is config-indistinguishable
     // from its trunk family without this probe (one predicate, shared with
     // the loader's own detection).
     if (dflash.isDflashConfigJson(root)) return .drafter;
     if (declared.len == 0) return .missing_or_unparseable;
-    const fs: FsPackDir = .{ .io = io, .root = sub };
-    const pd = fs.packDir();
     const outside_win = outside_plugins.winner(declared, bytes, &pd) != null;
     if (!isSupportedModelTypeWith(declared, bytes, &pd) and !outside_win) {
         const dup = allocator.dupe(u8, declared) catch return .missing_or_unparseable;
@@ -1021,6 +1025,13 @@ fn applyServedStub(meta: *StubMeta, st: mlx_engine.PluginStub) void {
     meta.has_speech = st.speaks;
 }
 
+/// A row offers what the staged Sushi takes, not all its pack's config names: images once the engine lays them out.
+fn limitToSushi(meta: *StubMeta, engine: ?*const engine_abi.Engine) void {
+    meta.has_vision = meta.has_vision and engine != null and engine.?.media_rows != null;
+    meta.has_video = false;
+    meta.has_audio = false;
+}
+
 /// Read `StubMeta` for the model directory at `abs_path` (config.json + a
 /// chat-template-presence check). Best-effort: any I/O / parse failure yields
 /// `.found=false`. `/v1/models` asks through `stub_cache.zig`, which keeps the
@@ -1049,6 +1060,7 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
     var meta = parseStubMeta(allocator, bytes, sniff.present);
     const plugin_stub = mlx_engine.api().plugin_stub(io, allocator, trimmed, bytes);
     if (plugin_stub) |p| applyServedStub(&meta, p);
+    if (sushi.serves(trimmed)) limitToSushi(&meta, sushi.table());
     if (meta.experts_stream) meta.expert_bank = expertBank(allocator, trimmed, meta.experts_stream_prefetch);
     // A chat pack with no template of its own runs the embedded one, and each of those thinks.
     meta.has_thinking = meta.has_chat and (sniff.thinking or !sniff.present);
@@ -2584,6 +2596,26 @@ test "discoverModels finds a split quant in its quant folder, and an org folder 
     try testing.expectEqualStrings("gguf", result.models[0].model_type);
     try testing.expectEqual(@as(?u64, 10), result.models[0].bytes_on_disk);
     try testing.expectEqualStrings("org2/flat-GGUF", result.models[1].id);
+}
+
+test "an unloaded Sushi row offers images only when its engine lays them out, and never video" {
+    const json = "{\"model_type\":\"qwen4_moe\",\"vision_config\":{},\"video_token_id\":7}";
+    var t = @import("../../testing/fake_engine.zig").host_gpu_thread;
+    t.media_rows = struct {
+        fn rows(_: *anyopaque, _: *const engine_abi.Media) callconv(.c) u32 {
+            return 1;
+        }
+    }.rows;
+    var with = parseStubMeta(testing.allocator, json, true);
+    limitToSushi(&with, &t);
+    try testing.expect(with.has_vision and !with.has_video);
+    t.media_rows = null;
+    for ([_]?*const engine_abi.Engine{ &t, null }) |engine| {
+        var without = parseStubMeta(testing.allocator, json, true);
+        try testing.expect(without.has_vision and without.has_video);
+        limitToSushi(&without, engine);
+        try testing.expect(!without.has_vision and !without.has_video);
+    }
 }
 
 test "parseStubMeta: detects Mistral raw params.json vision_encoder and multimodal.vision_encoder_args" {

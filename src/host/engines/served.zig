@@ -37,7 +37,7 @@ pub fn displayName(kind: Kind) []const u8 {
         .mlx => "MLX",
         .llama => "the embedded llama.cpp engine (GGUF)",
         .ane => "the Neural Engine",
-        .sushi => "Sushi (STQ)",
+        .sushi => "Sushi",
         .splash => "Splash (Metal 4)",
         .plugin => "an outside engine plugin",
     };

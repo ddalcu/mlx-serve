@@ -1089,7 +1089,7 @@ struct LocalModel: Identifiable, Hashable {
     /// Active MoE experts per token (`num_experts_per_tok`).
     var activeExperts: Int? = nil
     var supportsQwen4Prefill = false
-    /// `expert_quant.format` is "stq": a Sushi pack, served by Sushi's engine.
+    /// A pack Sushi's converter wrote (`DownloadManager.isSushiPack`), served by Sushi's engine.
     var isStq = false
     /// The dir ships an MTP head (`DownloadManager.dirHasMtpHead`).
     var hasMtpHead: Bool = false

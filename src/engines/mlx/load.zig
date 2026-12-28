@@ -95,7 +95,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     params.entry.load_progress.start(io_util.nowMsMonotonic(sch.io));
     // A model an outside engine plugin names is its, over every built-in.
     if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p.name(), .plugin, @ptrCast(@alignCast(p.manifest.table)));
-    // An STQ pack of a type Sushi runs is Sushi's.
+    // A pack Sushi serves is Sushi's.
     if (@import("../../host/engines/sushi.zig").serves(params.model_dir)) return engines_load.loadOutside(sch, params, "sushi", .sushi, engines_served.table(.sushi) orelse return error.EngineUnavailable);
     // Splash Metal 4 + DFlash2 engine for its 8 families on M3+ / macOS 26.4+ (`--no-splash` or model `engine=mlx` opts out).
     if (params.gguf == null and try engines_load.splashOpen(sch, params)) return;
