@@ -223,6 +223,7 @@ pub const Group = struct {
         }
         for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| if (row.ctx.ssm_entries) |entries| {
             row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, entries, pos, g.xfm.s);
+            if (mlx.errorPending()) return error.MlxError;
         };
         const tail_tokens = try g.forwardSpans(.tail);
         if (tail_tokens > 0) {
@@ -451,7 +452,16 @@ test "a failed prefill group consumes its latch before tails and the next decode
     const llama = @import("../../../plugins/llama/plugin.zig");
     const Fault = struct {
         var calls: usize = 0;
-        var refuse: bool = false;
+        const At = enum { chunk, refuse, snapshot };
+        const oom = "[METAL] Command buffer execution failed: Insufficient Memory.";
+        var at: At = .chunk;
+        var snapshots: usize = 0;
+        // Only the checkpoint uses the row allocator. Latch between its forward and the next row.
+        fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            snapshots += 1;
+            mlx.latchErrorForTest(oom);
+            return testing.allocator.rawAlloc(len, alignment, ret_addr);
+        }
         fn rest(_: *anyopaque) void {}
         fn forward(m: *anyopaque, fs: [*]const abi.Forward, out: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
             calls += 1;
@@ -459,8 +469,8 @@ test "a failed prefill group consumes its latch before tails and the next decode
                 const v = llama.table.forward(m, f, &out[i]);
                 if (!v.isOk()) return v;
             }
-            mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory.");
-            return if (refuse) abi.Verdict.refuse(.failed, "group failed") else abi.Verdict.ok;
+            if (at != .snapshot) mlx.latchErrorForTest(oom);
+            return if (at == .refuse) abi.Verdict.refuse(.failed, "group failed") else abi.Verdict.ok;
         }
     };
     var served: proof.Served = undefined;
@@ -471,7 +481,11 @@ test "a failed prefill group consumes its latch before tails and the next decode
     served.xfm.plugin.?.table = &table;
     served.xfm.config.plugin.?.table = &table;
     served.xfm.config.plugin.?.parsed.caps.batches_prefill = true;
-    for ([_]bool{ false, true }) |refuse| {
+    var vtable = testing.allocator.vtable.*;
+    vtable.alloc = &Fault.alloc;
+    const alloc = std.mem.Allocator{ .ptr = testing.allocator.ptr, .vtable = &vtable };
+    for ([_]Fault.At{ .chunk, .refuse, .snapshot }) |at| {
+        var entries: [2]@import("../ssm/entry.zig").SSMCacheEntry = @splat(.{ .conv_state = .{}, .ssm_state = .{}, .initialized = false });
         var slots: [2]proof.Slot = undefined;
         var g: Group = .{ .xfm = &served.xfm, .members = &.{}, .rest_ctx = &slots, .rest = Fault.rest };
         defer for (slots[0..g.n]) |*slot| slot.deinit();
@@ -479,13 +493,16 @@ test "a failed prefill group consumes its latch before tails and the next decode
         for (&slots) |*slot| {
             try slot.init(served.layers);
             slot.ctx.prefill = true;
-            g.rows[g.n] = .{ .ctx = &slot.ctx, .allocator = testing.allocator, .chunk = &.{ 1, 2 }, .tail = &.{3}, .cp_pos = null };
+            slot.ctx.ssm_entries = entries[g.n..][0..1];
+            g.rows[g.n] = .{ .ctx = &slot.ctx, .allocator = alloc, .chunk = &.{ 1, 2 }, .tail = &.{3}, .cp_pos = 2 };
             g.n += 1;
         }
         defer mlx.resetFaultChunkForTest();
         Fault.calls = 0;
-        Fault.refuse = refuse;
+        Fault.at = at;
+        Fault.snapshots = 0;
         g.flush();
+        try testing.expectEqual(@as(usize, @intFromBool(at == .snapshot)), Fault.snapshots);
         try testing.expectEqual(1, Fault.calls);
         try testing.expectEqual(@as(?anyerror, error.OutOfMemory), g.failed);
         try mlx.checkErrorDecode();
