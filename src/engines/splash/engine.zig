@@ -332,6 +332,14 @@ fn sendControl(st: *State, frame_type: proto.FrameType, value: u64) void {
     pushLocked(st, frame) catch {};
 }
 
+/// Ends a running request: its `Done` finishes it as `stop`.
+fn stopRequest(st: *State, id: u64) void {
+    st.mu.lockUncancelable(st.io);
+    if (st.active.getPtr(id)) |r| r.stopped = true;
+    st.mu.unlock(st.io);
+    sendControl(st, .stop, id);
+}
+
 /// Writes queued frames until the engine closes, then closes the pipe: end of input asks Splash to exit.
 fn writerLoop(st: *State) void {
     const stdin = st.child.stdin orelse return;
@@ -429,7 +437,7 @@ fn readerLoop(st: *State) void {
                         };
                         if (sink.event(sink.ctx, t.request_id, &out_ev) == .stop) want_stop = true;
                     }
-                    if (want_stop) sendControl(st, .stop, t.request_id);
+                    if (want_stop) stopRequest(st, t.request_id);
                 }
             },
             .done => |d| {
@@ -447,10 +455,10 @@ fn readerLoop(st: *State) void {
                         .decode_ns = d.decode_micros * 1000,
                         .spec_mode = abi.span(u8, "dflash"),
                     };
+                    // A request we stopped is `stop`, also where Splash calls it cancelled.
                     const reason: abi.Reason = switch (d.reason) {
-                        .stop => .stop,
                         .length => .length,
-                        .cancelled => .cancelled,
+                        .cancelled => if (val.stopped) .stop else .cancelled,
                         else => .stop,
                     };
                     const out_ev: abi.Event = .{
@@ -1098,6 +1106,16 @@ test "splash process: it gets the decided context, the memory budget and no secr
         if (std.mem.eql(u8, name, "HOME")) home = true;
     }
     try testing.expect(home);
+}
+
+test "splash process: a stop the host asked for finishes as stop, whatever Splash calls it" {
+    var f: Fake = undefined;
+    try f.init("{\"mode\":\"cancels_on_stop\",\"tokens\":[11,7]}");
+    defer f.deinit();
+    try f.open_(0, 0, TEST_LIMITS);
+    try testing.expect(f.request(1, &.{ 1, 2 }, &.{7}).isOk());
+    try f.waitFinished(1);
+    try testing.expectEqual(abi.Reason.stop, f.finished.items[0].reason);
 }
 
 test "splash process: a child that dies or talks garbage is killed, fails each request once, and is not alive" {
