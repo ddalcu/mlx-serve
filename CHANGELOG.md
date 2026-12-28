@@ -18,6 +18,7 @@
 - **Requests sent together** no longer fail or break each other's replies.
 - **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
 - **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
+- **Plugins** built for an earlier release are offered a rebuild after the update instead of showing a loader error.
 - **Downloads** no longer leave corrupt or half-installed models, and cancelling one keeps the models you already had.
 - **NVIDIA and Linux:** faster music generation (lossy MXFP8 by default on RTX 50 cards; `--no-w8a8` turns it off), no VRAM lost to a host-RAM reserve, and compiled kernels survive a reboot.
 - **Homebrew:** STQ packs find their engine instead of failing to load.

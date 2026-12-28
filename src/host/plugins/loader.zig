@@ -189,7 +189,7 @@ pub const Plugin = struct {
     }
 };
 
-/// `rebuild`: refused by negotiation (another MLX, ABI or table version), which a rebuild against this kit fixes.
+/// `rebuild`: built for another host (another MLX, ABI, table version or server cell), which a rebuild fixes.
 pub const Refusal = struct { path: []const u8, why: []const u8, rebuild: bool = false };
 
 pub const Set = struct {
@@ -253,9 +253,17 @@ pub const Opened = union(enum) {
     ok: Plugin,
     /// Allocated in the caller's allocator.
     refused: []const u8,
-    /// Refused by negotiation as built for another host: a rebuild with this release's kit loads it.
+    /// Refused as built for another host (by negotiation or by dlopen): a rebuild with this release's kit loads it.
     stale: []const u8,
 };
+
+/// A dylib dlopen rejected. One missing a server cell (its name carries the cell's layout) was built from another
+/// release's kit: negotiation never runs, so say here that a rebuild loads it.
+fn unloadable(a: Allocator, err: []const u8) !Opened {
+    if (std.mem.indexOf(u8, err, "mlx_serve_shared_") != null)
+        return .{ .stale = try std.fmt.allocPrint(a, "plugin was built against another release's kit: rebuild it with this release's kit ({s})", .{err}) };
+    return .{ .refused = try std.fmt.allocPrint(a, "does not load: {s}", .{err}) };
+}
 
 pub const Library = struct {
     sha256: [Sha256.digest_length * 2]u8,
@@ -284,7 +292,7 @@ pub fn open(a: Allocator, path: []const u8, lib: *Library, host_mlx: []const u8)
     defer a.free(z);
     const mode: std.c.RTLD = if (builtin.os.tag == .macos) .{ .NOW = true, .LOCAL = true } else .{ .NOW = true };
     const handle = std.c.dlopen(z, mode) orelse
-        return .{ .refused = try std.fmt.allocPrint(a, "does not load: {s}", .{if (std.c.dlerror()) |e| std.mem.span(e) else "dlopen failed"}) };
+        return unloadable(a, if (std.c.dlerror()) |e| std.mem.span(e) else "dlopen failed");
     // dlopen caches by pathname. Keep the CLOEXEC fd for the mapping's lifetime, even if negotiation refuses it.
     lib.file = null;
     const sym = std.c.dlsym(handle, dylib_abi.symbol) orelse
@@ -794,6 +802,25 @@ test "outside plugins: /props names each plugin loaded or refused, and which a r
     try testing.expectEqualStrings(
         \\[{"name":"turbo","loaded":true,"options":{"TURBO_FRAC":null}}]
     , lan);
+}
+
+test "outside plugins: a dylib bound to another release's server cells is offered a rebuild" {
+    const cases = [_]struct { []const u8, bool }{
+        // dlopen's words on macOS, then on Linux.
+        .{ "dlopen(/p/a.dylib, 0x0006): symbol not found in flat namespace '_mlx_serve_shared_log_state_f987aa42'", true },
+        .{ "/proc/self/fd/7: undefined symbol: mlx_serve_shared_log_state_f987aa42", true },
+        .{ "dlopen(/h/.mlx-serve/plugins/a.dylib, 0x0006): Library not loaded: @rpath/libfoo.dylib", false },
+    };
+    for (cases) |c| {
+        const got = try unloadable(testing.allocator, c[0]);
+        const why = switch (got) {
+            .refused, .stale => |w| w,
+            .ok => unreachable,
+        };
+        defer testing.allocator.free(why);
+        try testing.expectEqual(c[1], got == .stale);
+        try testing.expect(std.mem.indexOf(u8, why, c[0]) != null);
+    }
 }
 
 test "outside plugins: a failed load names the plugins a rebuild would bring back" {
