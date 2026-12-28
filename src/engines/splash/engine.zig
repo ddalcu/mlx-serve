@@ -491,23 +491,13 @@ fn readerLoop(st: *State) void {
     }
 }
 
+/// `memory_actual.current_bytes` of Splash's status report (`runtime/engine/Status.cpp`).
 fn updateResidentFromStatus(st: *State, json: []const u8) void {
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{}) catch return;
-    if (parsed != .object) return;
-    const mem = parsed.object.get("memory") orelse return;
-    if (mem != .object) return;
-    const keys = [_][]const u8{ "metal_allocated_bytes", "allocated_bytes", "resident_bytes", "plan_bytes" };
-    for (keys) |k| {
-        if (mem.object.get(k)) |v| switch (v) {
-            .integer => |n| if (n > 0) {
-                st.resident_bytes.store(@intCast(n), .monotonic);
-                return;
-            },
-            else => {},
-        };
-    }
+    const Report = struct { memory_actual: struct { current_bytes: u64 = 0 } = .{} };
+    const parsed = std.json.parseFromSlice(Report, gpa, json, .{ .ignore_unknown_fields = true }) catch return;
+    defer parsed.deinit();
+    const bytes = parsed.value.memory_actual.current_bytes;
+    if (bytes > 0) st.resident_bytes.store(bytes, .monotonic);
 }
 
 fn open(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
@@ -951,13 +941,6 @@ test "splash: mediaRows reports family-specific merged tokens when vision is act
 }
 
 
-test "splash: updateResidentFromStatus parses memory JSON" {
-    var st: State = undefined;
-    st.resident_bytes = .init(0);
-    updateResidentFromStatus(&st, "{\"memory\":{\"metal_allocated_bytes\":12345678}}");
-    try testing.expectEqual(@as(u64, 12_345_678), st.resident_bytes.load(.monotonic));
-}
-
 test "splash: trimAtEos strips trailing and mid-batch EOS tokens and respects ignore_eos" {
     const eos = [_]u32{ 248044, 248046 };
     const r1 = trimAtEos(&.{ 19, 248046 }, &eos);
@@ -1085,6 +1068,16 @@ test "splash process: a request runs to its tokens and one terminator" {
     try testing.expect(f.request(1, &.{ 1, 2, 3 }, &.{7}).isOk());
     try f.waitFinished(1);
     try testing.expectEqualSlices(u32, &.{ 11, 12 }, f.tokens.items);
+}
+
+test "splash process: the engine bills what Splash reports it holds, known once open" {
+    var f: Fake = undefined;
+    try f.init("{}");
+    defer f.deinit();
+    try f.open_(0, 0, TEST_LIMITS);
+    var m: abi.Memory = .{};
+    memory(f.handle.?, &m);
+    try testing.expectEqual(@as(u64, 123456), m.active);
 }
 
 test "splash process: it gets the decided context, the memory budget and no secrets" {
