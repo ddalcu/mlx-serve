@@ -36,7 +36,7 @@ mlx-serve pull gemma4:26b     # 只下载，支持断点续传
 mlx-serve serve               # 对外提供你下载过的全部模型，按需加载
 ```
 
-服务器监听 `http://localhost:11234`。任何 OpenAI、Anthropic 或 Ollama 客户端都能直接连上；在浏览器里打开这个地址，就是内置的网页控制台。
+服务器监听 `http://localhost:11234`。任何 OpenAI、Anthropic 或 Ollama 客户端都能直接连上；在浏览器里打开这个地址，就是内置的网页控制台。服务器只接受本机连接：要让其它设备或容器访问，请用 `--host 0.0.0.0` 启动（应用内：设置 ▸ 服务器 ▸ 主机）。
 
 ### iPhone
 

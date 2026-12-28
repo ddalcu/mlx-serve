@@ -151,6 +151,10 @@ curl http://localhost:11234/v1/responses \
 
 Stateful chains via `previous_response_id`, full streaming SSE with per-event `sequence_number`, schema-conformant envelope with `tools` / `tool_choice` / `text` / `reasoning` / `usage` echo. `POST /v1/responses/compact` returns an opaque base64 history blob that round-trips back as a `compaction` input item without any LLM call. Same endpoint also accepts an `Upgrade: websocket` handshake — each text frame is a `response.create` JSON message, and each SSE event becomes one outbound text frame.
 
+## Splash and MLX
+
+On M3 and later with macOS 26.4+, a model of a supported family (Qwen4, Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B, Muse-Glimmer 1.5, Inkling 2 Mini, Flint) with its DFlash2 draft on disk runs on Splash. Splash refuses these with a 400 that names the feature: JSON mode and JSON schemas (`response_format`, Ollama `format`), a forced `tool_choice`, `logprobs`, video and audio input, and embeddings. To use them, run the model on MLX: pick `MLX (GPU)` in the app's Model Settings (`"engine": "mlx"` in `model-settings.json`), or start the server with `--no-splash`.
+
 ## Ollama API
 
 `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/embed`, `/api/pull` speak the Ollama wire (NDJSON streaming, tool calls with object arguments, `thinking`, `format` JSON schemas, `name:latest` model names), so the whole Ollama client ecosystem works against mlx-serve unchanged — point Raycast, Obsidian, Enchanted, Open WebUI, `ollama-python`/`js` at `http://localhost:11234` where they had `http://localhost:11434`.

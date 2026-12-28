@@ -32,6 +32,8 @@
 
 都能用 —— 任何使用 OpenAI 聊天补全或 Anthropic Messages 协议的客户端都能用。mlx-serve 还实现了较新的 OpenAI Responses API（`/v1/responses`），供想要通过 `previous_response_id` 做有状态链式调用的客户端使用，并在同一个端点上提供 WebSocket 传输。
 
+容器里或另一台机器上的客户端，需要服务器用 `--host 0.0.0.0` 启动（应用内：设置 ▸ 服务器 ▸ 主机）。来自其它来源的浏览器应用还需要加入允许列表：`--allow-origins`（应用内：“Allowed web origins”）。
+
 ## mlx-serve 能在本地运行 DeepSeek V4 Flash 吗？
 
 能，在 128 GB+ 的 Apple Silicon Mac 上。打开 MLX-Serve 模型浏览器，选 DeepSeek-V4-Flash，点下载。自 v26.7.12 起，safetensors 版本跑在我们自己的 MLX 引擎上，而不是经由 GGUF：284B 参数、13B 激活、1M 上下文，支持聊天、思考、工具调用与流式，M4 Max 上单流解码约 30 tok/s，用 DSpark（`--dspark`，检查点自带的草稿阶段）大约翻倍。Agent 模式与 MCP 工具在 DSV4 上同样可用。它需要检查点的 0731 发行版；更早的预览版会在加载时被拒绝。

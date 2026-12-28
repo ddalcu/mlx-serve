@@ -50,7 +50,7 @@ mlx-serve pull gemma4:26b     # download only, resumable
 mlx-serve serve               # serve everything you downloaded; models load when asked for
 ```
 
-The server listens on `http://localhost:11234`. Point any OpenAI, Anthropic or Ollama client at it, or open that address in a browser for the built-in web console.
+The server listens on `http://localhost:11234`. Point any OpenAI, Anthropic or Ollama client at it, or open that address in a browser for the built-in web console. It answers this Mac only: to reach it from another device or a container, start it with `--host 0.0.0.0` (in the app: Settings ▸ Server ▸ Host).
 
 ### iPhone
 

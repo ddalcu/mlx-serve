@@ -47,6 +47,10 @@ curl http://localhost:11234/v1/responses \
 
 通过 `previous_response_id` 做有状态串联，完整的流式 SSE 带每个事件的 `sequence_number`，符合 schema 的信封会回显 `tools` / `tool_choice` / `text` / `reasoning` / `usage`。`POST /v1/responses/compact` 返回一段不透明的 base64 历史 blob，它可以在不做任何 LLM 调用的情况下以 `compaction` 输入项的形态回传。同一端点也接受 `Upgrade: websocket` 握手 —— 每个文本帧就是一条 `response.create` JSON 消息，每个 SSE 事件则变成一条出站文本帧。
 
+## Splash 与 MLX
+
+在 M3 及更新机型且 macOS 26.4+ 上，受支持系列（Qwen4、Qwen3.8-Flash-Next、Qwen3.8-27B、Qwen3.6-35B、Qwen3.5-122B、Muse-Glimmer 1.5、Inkling 2 Mini、Flint）的模型，如果磁盘上有它的 DFlash2 草稿模型，就运行在 Splash 上。Splash 会用指明功能名称的 400 拒绝以下请求：JSON 模式与 JSON schema（`response_format`、Ollama `format`）、强制 `tool_choice`、`logprobs`、视频与音频输入，以及嵌入。要使用这些功能，请让模型运行在 MLX 上：在应用的模型设置中选择 `MLX (GPU)`（`model-settings.json` 中的 `"engine": "mlx"`），或用 `--no-splash` 启动服务器。
+
 ## Ollama API
 
 `/api/chat`、`/api/generate`、`/api/tags`、`/api/show`、`/api/ps`、`/api/embed`、`/api/pull` 遵循 Ollama 协议（NDJSON 流式、参数为对象的工具调用、`thinking`、`format` JSON schema、`name:latest` 形式的模型名），所以整个 Ollama 客户端生态都能原样对接 mlx-serve —— 把 Raycast、Obsidian、Enchanted、Open WebUI、`ollama-python`/`js` 原本指向 `http://localhost:11434` 的地方改成 `http://localhost:11234` 即可。
