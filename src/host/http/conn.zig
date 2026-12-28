@@ -9,6 +9,7 @@ const ollama_mod = @import("../api/ollama/translate.zig");
 const nowMsMonotonic = io_util.nowMsMonotonic;
 const testing = std.testing;
 const http_server = @import("server.zig");
+const log = @import("../../sdk/util/log.zig");
 
 const WsBridge = @import("../api/responses/ws.zig").WsBridge;
 const socketReadable = @import("listen.zig").socketReadable;
@@ -125,6 +126,9 @@ pub const Conn = struct {
 
     const HOLD_PATIENCE_MS: i64 = 250;
 
+    /// A client that takes no byte for this long is gone: the write fails and its slot is freed.
+    const SEND_STALL_LIMIT_S = 60;
+
     pub fn init(c: *Conn, stream: std.Io.net.Stream, io: std.Io) void {
         c.stream = stream;
         c.io = io;
@@ -135,6 +139,7 @@ pub const Conn = struct {
         c.clearAblation();
         tuneSocket(stream.socket.handle);
         c.write_state = stream.writer(io, &c.write_buf);
+        if (comptime builtin.os.tag != .windows) c.write_state.interface.vtable = &.{ .drain = drain };
         c.read_state = stream.reader(io, &c.read_buf);
         c.ws_mode = null;
         c.ollama_sink = null;
@@ -163,6 +168,45 @@ pub const Conn = struct {
         _ = std.c.setsockopt(handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &one, @sizeOf(c_int));
         if (comptime builtin.os.tag.isDarwin()) {
             _ = std.c.setsockopt(handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+        }
+        const stall: std.posix.timeval = .{ .sec = SEND_STALL_LIMIT_S, .usec = 0 };
+        _ = std.c.setsockopt(handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, &stall, @sizeOf(std.posix.timeval));
+    }
+
+    /// The socket writer's drain. `std`'s calls a timed-out send (`EAGAIN`) a program bug and
+    /// panics, so accepted sockets send through this one.
+    fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const w: *std.Io.net.Stream.Writer = @alignCast(@fieldParentPtr("interface", io_w));
+        try sendAll(w, io_w.buffered());
+        io_w.end = 0;
+        var n: usize = 0;
+        for (data, 1..) |bytes, i| {
+            for (0..if (i == data.len) splat else 1) |_| {
+                try sendAll(w, bytes);
+                n += bytes.len;
+            }
+        }
+        return n;
+    }
+
+    fn sendAll(w: *std.Io.net.Stream.Writer, bytes: []const u8) std.Io.Writer.Error!void {
+        const fd = w.stream.socket.handle;
+        var sent: usize = 0;
+        while (sent < bytes.len) {
+            const n = std.c.send(fd, bytes[sent..].ptr, bytes.len - sent, std.posix.MSG.NOSIGNAL);
+            if (n >= 0) {
+                sent += @intCast(n);
+                continue;
+            }
+            switch (std.posix.errno(n)) {
+                .INTR => continue,
+                .AGAIN => log.warn("[http] client stopped reading; dropping the connection\n", .{}),
+                else => {},
+            }
+            // What is written after this, and `close`, then fail or finish at once.
+            _ = std.posix.system.shutdown(fd, std.posix.SHUT.RDWR);
+            w.err = error.ConnectionResetByPeer;
+            return error.WriteFailed;
         }
     }
 
@@ -812,4 +856,34 @@ test "Conn.allowOrigin: the CORS lines go on the final head once, and not beside
         len += @intCast(n);
     }
     try testing.expectEqualStrings(want, buf[0..len]);
+}
+
+test "Conn: a client that stops reading fails the write instead of holding the thread" {
+    if (comptime builtin.os.tag == .windows) return;
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(testing.io, .{ .reuse_address = true });
+    defer listener.deinit(testing.io);
+    var client = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
+    defer client.close(testing.io);
+    const accepted = try listener.accept(testing.io);
+    var conn: Conn = undefined;
+    Conn.init(&conn, accepted, testing.io);
+    defer conn.stream.close(testing.io);
+    const fd = accepted.socket.handle;
+
+    var limit: std.posix.timeval = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.posix.timeval);
+    try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, &limit, &len));
+    try testing.expect(limit.sec > 0 and limit.sec <= 120);
+
+    const short: std.posix.timeval = .{ .sec = 0, .usec = 100_000 };
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&short));
+    const body = try testing.allocator.alloc(u8, 16 * 1024 * 1024);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    try testing.expectError(error.WriteFailed, conn.writeAll(body));
+    // The connection is dead from here: what a handler still writes fails at once.
+    const from = nowMsMonotonic(testing.io);
+    try testing.expectError(error.WriteFailed, conn.writeAll(body));
+    try testing.expect(nowMsMonotonic(testing.io) - from < 90);
 }
