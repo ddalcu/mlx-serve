@@ -652,3 +652,11 @@ test "ltx plugin: the text encoder and the connector's working set are never hel
     }
     try testing.expect(peaks[1] < peaks[0] + (8 << 20));
 }
+
+test "ltx plugin: a client that left stops the video decode" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    try pack.expectLeaves(pack.fx.body, &.{}, "Decoding video", 0);
+}

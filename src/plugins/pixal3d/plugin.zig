@@ -239,3 +239,14 @@ test "pixal3d: the tiny pack's voxels (conditioning, structure, cascade, texture
     };
     try golden.expect("pixal3d_voxels", &arrays);
 }
+
+test "pixal3d: a client that left stops the shape decode" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    var inputs: [8]abi.Str = undefined;
+    for (pack.fx.inputs, inputs[0..pack.fx.inputs.len]) |x, *s| s.* = .of(x);
+    try pack.expectLeaves(pack.fx.body, inputs[0..pack.fx.inputs.len], "trellis-shape-decode", 0);
+}

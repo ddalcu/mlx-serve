@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **LAN sharing: a saved peer API key is sent only to a peer that proves it already holds it**; keyed sharing needs both Macs on this version. Network clients of a server with no key can no longer use your saved peer keys.
+- **LAN sharing: image edits and transcriptions sent to `model@peer` work.**
+- **Cluster: another machine on the network can no longer take a worker's place while the group forms**, and a failed join no longer hangs the server on the next load (restart it to join again).
+- **Linux/CUDA: discrete GPUs no longer lose VRAM from the context limit to a host-RAM reserve.**
+- **Model downloads**: `/api/pull` stops when the client disconnects, an interrupted download no longer counts as installed, and a second download of the same model is refused instead of corrupting it.
+
+- **Read-only tasks and the Quick Launcher no longer click or run scripts in the built-in browser without asking**, and the browser refuses `javascript:` links.
+- **The Telegram bot now locks only to the chat that sends the pairing code** shown in Settings → Messaging. Bots that already have an owner are unaffected.
+- **The agent's file tools no longer follow symbolic links out of the working folder.**
+- **Edited replies, chosen reply versions, toolbar toggles and folder picks are saved right away.**
+- **Stop now ends the running shell command**, on the Mac and in the sandbox.
+- **A stuck web page no longer hangs the agent**: browser timeouts and Stop work.
+- **Replies and tool arguments with Unicode line separators are no longer partly lost.**
+- **Cancelling while the server is starting no longer spins the app.**
+
+- **Closing the client now stops more media jobs during decoding** (Stable Audio 3, long Kokoro inputs, TRELLIS.2 and Pixal3D meshes, LTX video), instead of running them to the end.
+
 - **Tool schemas with very small or very large number bounds reach the model intact** on `/v1/responses` and `/v1/messages` (they were turned into 0).
 
 - **Qwen3 on the Neural Engine (`--ane`) answers correctly again**: it produced repeated or blank text at every context size.
@@ -42,6 +59,8 @@
 - **A DeepSeek-V4.1 `--dist tensor` step that fails on the server's Mac no longer hangs the next request**; the group is refused until restarted.
 
 - **A reply that mentions `<tool_call>` is no longer cut off there** when the request declares tools.
+
+- **The next turn of a long chat starts sooner**: only the text behind the last known special token is tokenized again, not the whole chat.
 
 - **Unattended agent runs stay in their folder**: scheduled tasks below YOLO, Quick Launcher and Telegram turns could change directory out of it and read or write anywhere.
 

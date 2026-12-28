@@ -4028,7 +4028,7 @@ private struct SandboxSectionContent: View {
 
 /// Settings for the Telegram bot bridge. The whole thing is two steps for the
 /// user: create a bot in @BotFather, paste the token, flip the switch — then
-/// message the bot once to lock it to your chat (trust-on-first-use). `@Observed`
+/// send the bot the pairing code to lock it to your chat. `@Observed`
 /// on the live bridge so the status pill updates as it connects.
 private struct MessagingSectionContent: View {
     @EnvironmentObject var appState: AppState
@@ -4111,7 +4111,7 @@ private struct MessagingSectionContent: View {
         }
 
         // Allow-list / lock control.
-        SearchableRow(searchText: ["Locked to", "Reset lock", Self.lockExplainer]) {
+        SearchableRow(searchText: ["Locked to", "Reset lock", "Pairing code", Self.lockExplainer]) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
                     Text("Locked to")
@@ -4130,6 +4130,16 @@ private struct MessagingSectionContent: View {
                         .disabled(telegram.allowedChatIds.isEmpty)
                     }
                 }
+                if telegram.allowedChatIds.isEmpty {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("Pairing code")
+                            .font(.app(.body))
+                        Spacer(minLength: 12)
+                        Text(verbatim: bridge.pairingCode)
+                            .font(.app(.body).monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
                 Text(L10n.text(Self.lockExplainer))
                     .font(.app(.caption2))
                     .foregroundStyle(.secondary)
@@ -4139,7 +4149,7 @@ private struct MessagingSectionContent: View {
 
         // Setup steps. The divider rides inside the searchable row so a
         // filtered view never leaves a dangling separator behind.
-        SearchableRow(searchText: ["Setup", "BotFather", "newbot", "token", "lock it to your chat"],
+        SearchableRow(searchText: ["Setup", "BotFather", "newbot", "token", "pairing code"],
                       separatorGap: nil) {
             VStack(alignment: .leading, spacing: 6) {
                 Divider()
@@ -4150,7 +4160,7 @@ private struct MessagingSectionContent: View {
                     .font(.app(.caption2)).foregroundStyle(.secondary)
                 Text("2. Copy the token it gives you and paste it above.")
                     .font(.app(.caption2)).foregroundStyle(.secondary)
-                Text("3. Turn on “Enable Telegram bot”, then message your bot once to lock it to your chat.")
+                Text("3. Turn on “Enable Telegram bot”, then send your bot the pairing code above to lock it to your chat.")
                     .font(.app(.caption2)).foregroundStyle(.secondary)
                 Link("Open @BotFather ↗", destination: URL(string: "https://t.me/botfather")!)
                     .font(.app(.caption2))
@@ -4160,12 +4170,12 @@ private struct MessagingSectionContent: View {
         }
     }
 
-    private static let lockExplainer = "The first chat that messages the bot is adopted as the owner; everyone else is refused. Reset to hand the bot to a different chat."
+    private static let lockExplainer = "Only a chat that sends the pairing code can use the bot; everyone else is refused. Reset to hand the bot to a different chat."
 
     private var lockLabel: String {
         let ids = telegram.allowedChatIds
         switch ids.count {
-        case 0: return "no chat yet (first to message wins)"
+        case 0: return "no chat yet (waiting for the pairing code)"
         case 1: return "chat \(ids[0])"
         default: return "\(ids.count) chats"
         }

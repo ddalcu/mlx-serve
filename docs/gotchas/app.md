@@ -497,3 +497,14 @@ window had shown; Return on a failed terminal row retried another row. Cause: th
 `.keyboardShortcut` button keeps the action it was last enabled with, and an `NSEvent` monitor added in `onAppear`
 keeps that `self`, so both held an old `sessionId`. Fix: `.id` the button by its input and register the monitor again
 on each switch. Guards: `AgentApprovalLiveTests` (opt-in, needs a real window).
+
+## Reply text and file bodies went missing from a stream
+Defect: parts of a reply, or of a tool call's arguments, were silently missing. Cause: `bytes.lines` also splits on
+U+2028, U+2029 and U+0085, which the server's JSON carries raw, so a `data:` line broke in two and neither half
+parsed. Fix: `bytes.sseLines` ends a line at LF or CRLF only. Guard: `SSELinesTests`.
+
+## A stuck web page hung the agent turn past its timeouts, and Stop
+Defect: a page that never answered hung the turn; the 25 s and 30 s timeouts never fired and Stop did nothing. Cause:
+each raced a continuation child against a timer in a task group, and a group returns only once every child has. Fix:
+`firstResult(within:orTimeout:of:)` returns on the first of the result, the deadline and a cancel. Guard:
+`BrowserPublishedStateTests.testStopReturnsFromAPageThatNeverAnswers`.

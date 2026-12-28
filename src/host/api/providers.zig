@@ -760,7 +760,7 @@ pub fn proxyChat(alloc: std.mem.Allocator, io: std.Io, up: Upstream, body: []con
 
 /// Blocking read with a 1 s client-disconnect probe, so an abandoned chat
 /// tears curl down instead of paying the provider for the whole answer.
-fn pollRead(out: std.Io.File, buf: []u8, conn: anytype) !usize {
+pub fn pollRead(out: std.Io.File, buf: []u8, conn: anytype) !usize {
     if (comptime @import("builtin").os.tag == .windows) {
         const client = struct {
             fn gone(c: @TypeOf(conn)) bool {

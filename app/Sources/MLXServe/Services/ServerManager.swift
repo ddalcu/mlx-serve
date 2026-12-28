@@ -933,7 +933,7 @@ class ServerManager: ObservableObject {
             case .stopped: throw GenServerError.startFailed("server was stopped")
             case .starting: break
             }
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            try await Task.sleep(nanoseconds: 300_000_000)
         }
         throw GenServerError.startFailed("server did not become ready in time")
     }

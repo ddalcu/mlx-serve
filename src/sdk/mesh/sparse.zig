@@ -17,6 +17,7 @@ const std = @import("std");
 const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
+const Progress = @import("../media/progress.zig").Progress;
 const model_mod = @import("../weights/load.zig");
 const scope_mod = @import("../../mlx/scope.zig");
 
@@ -431,6 +432,8 @@ pub const Decoder = struct {
     pred_subdiv: bool,
     act: mlx.mlx_dtype,
     owned: std.ArrayList(A) = .empty,
+    /// The job's poll, between blocks: a client that left ends the decode (`error.Cancelled`).
+    progress: ?Progress = null,
 
     pub const Cfg = struct {
         model_channels: []const usize,
@@ -501,7 +504,10 @@ pub const Decoder = struct {
         var h = try sc.astype(try self.from_latent.forward(sc, z), self.act);
         for (self.stages, 0..) |*st, i| {
             const nbr = try plan.levels.items[i].neighbors(gpa);
-            for (st.blocks) |*b| h = try stepScoped(sc, h, b, nbr);
+            for (st.blocks) |*b| {
+                if (self.progress) |p| if (p.boundary()) return error.Cancelled;
+                h = try stepScoped(sc, h, b, nbr);
+            }
             if (st.up) |*up| {
                 var bsc = Scope.init(gpa, sc.s);
                 defer bsc.deinit();

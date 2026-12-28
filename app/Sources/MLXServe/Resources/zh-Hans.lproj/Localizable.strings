@@ -157,7 +157,7 @@
 "2048 × 2048 (max) · ~50s" = "2048 × 2048（最大）· 约 50 秒";
 "2048 × 512 (panorama 4:1)" = "2048 × 512（全景 4:1）";
 "256 (balanced)" = "256（均衡）";
-"3. Turn on “Enable Telegram bot”, then message your bot once to lock it to your chat." = "3. 打开“启用 Telegram 机器人”，然后给你的机器人发一条消息，即可将它锁定到你的聊天。";
+"3. Turn on “Enable Telegram bot”, then send your bot the pairing code above to lock it to your chat." = "3. 打开“启用 Telegram 机器人”，然后把上面的配对码发给你的机器人，即可将它锁定到你的聊天。";
 "384 (fine)" = "384（精细）";
 "3D Generation — photo to mesh (Hunyuan3D 2.1)" = "3D 生成 —— 照片生成网格（Hunyuan3D 2.1）";
 "3D Model" = "3D 模型";
@@ -1696,7 +1696,7 @@
 "The edit comes back at the source image's own size." = "编辑结果会按源图自身的尺寸返回。";
 "The fastest model here" = "这里最快的模型";
 "The file is kept at %@." = "文件已保留在 %@。";
-"The first chat that messages the bot is adopted as the owner; everyone else is refused. Reset to hand the bot to a different chat." = "第一个给机器人发消息的会话会被设为主人；其他所有会话都会被拒绝。重置后可把机器人交给另一个会话。";
+"Only a chat that sends the pairing code can use the bot; everyone else is refused. Reset to hand the bot to a different chat." = "只有发送过配对码的会话可以使用机器人；其他所有会话都会被拒绝。重置后可把机器人交给另一个会话。";
 "The highest-fidelity voice model here, at full precision — best for expressive, long-form narration when you have the RAM to spare." = "这里保真度最高的全精度语音模型 —— 内存充足时最适合富有表现力的长篇朗读。";
 "The icon top-right: start the server, switch models, talk." = "右上角的图标：启动服务器、切换模型、对话。";
 "The lightest voice model — quick to generate speech and clone a voice from a short reference clip, with a small memory footprint." = "最轻的语音模型 —— 快速生成语音，并能从短参考片段克隆声音，内存占用小。";
@@ -1961,7 +1961,7 @@
 "mulling" = "反复掂量";
 "name" = "名称";
 "no" = "否";
-"no chat yet (first to message wins)" = "还没有会话（先发消息者胜出）";
+"no chat yet (waiting for the pairing code)" = "还没有会话（等待配对码）";
 "no model is loaded — start the server before opening a %@ session" = "未加载任何模型 —— 请先启动服务器，再打开 %@ 会话";
 "no working folder is set for this session — the agent's file tools always run confined to one, in every mode. Set a working folder (the folder icon on the Agent pill, or Settings → Agent Sandbox) and retry." = "本次会话没有设置工作文件夹 —— 无论哪种模式，Agent 的文件工具始终被限制在一个文件夹内运行。请设置一个工作文件夹（Agent 胶囊上的文件夹图标，或设置 → Agent 沙盒），然后重试。";
 "none" = "无";
@@ -3093,3 +3093,5 @@
 "Run this command in Terminal with npm installed, then return here to refresh the list." = "请先安装 npm，在终端中运行以下命令，然后回到这里刷新列表。";
 "You can also install the ChatGPT desktop app, which includes Codex." = "也可以安装内置 Codex 的 ChatGPT 桌面应用。";
 "Copy Command" = "复制命令";
+"Pairing code" = "配对码";
+"🔒 Send me the pairing code shown in MLX-Serve → Settings → Messaging to lock this bot to your chat." = "🔒 请把 MLX-Serve → 设置 → 消息 中显示的配对码发给我，即可将机器人锁定到你的聊天。";

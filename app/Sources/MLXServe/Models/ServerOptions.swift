@@ -528,8 +528,8 @@ struct ServerOptions: Codable, Equatable {
         /// The agent (persona) the bot answers as; nil = none, i.e. the app's own
         /// settings and the three flags above verbatim.
         var agentId: UUID?
-        /// Telegram chat IDs allowed to use the bot. Empty = adopt the first
-        /// chat that messages (TOFU); the bridge appends the adopted id here.
+        /// Telegram chat IDs allowed to use the bot. Empty = adopt the chat that
+        /// sends the app's pairing code; the bridge appends its id here.
         var allowedChatIds: [Int64] = []
 
         /// True when the config is actually runnable (enabled + a non-blank token).
@@ -545,10 +545,10 @@ struct ServerOptions: Codable, Equatable {
 
         /// Access decision for an incoming chat id. Pure — drives the bridge's
         /// gate and is unit-tested without any network.
-        func access(forChatId chatId: Int64) -> TelegramAccess {
+        func access(forChatId chatId: Int64, text: String, pairingCode: String) -> TelegramAccess {
             if allowedChatIds.contains(chatId) { return .allowed }
-            if allowedChatIds.isEmpty { return .adopt }
-            return .rejected
+            guard allowedChatIds.isEmpty else { return .rejected }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines) == pairingCode ? .adopt : .unpaired
         }
     }
 
@@ -556,8 +556,10 @@ struct ServerOptions: Codable, Equatable {
     enum TelegramAccess: Equatable {
         /// Chat is on the allow-list — answer it.
         case allowed
-        /// No allow-list yet — adopt this chat (add to `allowedChatIds`) then answer.
+        /// No allow-list yet and the chat sent the pairing code — add it to `allowedChatIds`.
         case adopt
+        /// No allow-list yet and no code — anyone can find a bot, so ask for it.
+        case unpaired
         /// An allow-list exists and this chat isn't on it — refuse.
         case rejected
     }
