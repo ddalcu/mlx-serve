@@ -190,6 +190,16 @@ fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64)
     return readBody(allocator, stream, &head, limit_ms);
 }
 
+/// A body must average this after its first `limit_ms`: a sender that only beats the gap limit
+/// would hold its thread and buffer for weeks. 16 KiB/s is below any link that carries a request.
+const MIN_BODY_BYTES_PER_MS = 16;
+
+/// How long to wait for more of a body: the gap limit, cut short by the rate floor.
+fn bodyWaitMs(stream: *Conn, started_ms: i64, received: usize, limit_ms: i64) i64 {
+    const rate_deadline = started_ms + limit_ms + @as(i64, @intCast(received / MIN_BODY_BYTES_PER_MS));
+    return @min(limit_ms, rate_deadline - nowMsMonotonic(stream.io));
+}
+
 /// False when no complete head arrived in time.
 pub fn readHead(stream: *Conn, head: *RequestHead, limit_ms: i64) !bool {
     const head_deadline = nowMsMonotonic(stream.io) + limit_ms;
@@ -296,8 +306,9 @@ pub fn readBody(allocator: std.mem.Allocator, stream: *Conn, head: *RequestHead,
     errdefer allocator.free(buf);
     var total_read = @min(head.len, total_size);
     @memcpy(buf[0..total_read], head.buf[0..total_read]);
+    const started_ms = nowMsMonotonic(stream.io);
     while (total_read < total_size) {
-        if (!stream.awaitReadable(limit_ms)) {
+        if (!stream.awaitReadable(bodyWaitMs(stream, started_ms, total_read, limit_ms))) {
             allocator.free(buf);
             return null;
         }
@@ -346,10 +357,13 @@ pub fn cacheImportPeakFits(io: std.Io, peak: u64, already_reserved: u64, request
 pub fn drainBody(stream: *Conn, head: *const RequestHead, limit_ms: i64) void {
     var scratch: [16 * 1024]u8 = undefined;
     var left = @min(head.totalSize(), max_request_bytes) -| head.len;
-    while (left > 0 and stream.awaitReadable(limit_ms)) {
+    const started_ms = nowMsMonotonic(stream.io);
+    var drained: usize = 0;
+    while (left > 0 and stream.awaitReadable(bodyWaitMs(stream, started_ms, drained, limit_ms))) {
         const n = stream.read(scratch[0..@min(left, scratch.len)]) catch break;
         if (n == 0) break;
         left -= n;
+        drained += n;
     }
 }
 
@@ -473,6 +487,8 @@ test "readRequest: a client that stalls its head or body, or drips its head, is 
     try testing.expect(try readerGivesUp(head, 200, 0));
     try testing.expect(try readerGivesUp(head, 300, 50));
     try testing.expect(try readerGivesUp(head ++ "Content-Length: 100\r\n\r\n{}", 200, 0));
+    // A body dripped just inside the gap limit: the rate floor ends it.
+    try testing.expect(try readerGivesUp(head ++ "Content-Length: 100000\r\n\r\n{}", 300, 50));
 }
 
 test "readRequest: bytes past Content-Length are dropped, a short body is no request, a wrapping Content-Length is a 413" {
