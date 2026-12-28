@@ -143,6 +143,7 @@ const EnumState = struct {
     lo: u32,
     hi: u32,
     byte_count: u32,
+    can_end: bool = false,
 };
 
 const KeywordState = struct {
@@ -204,9 +205,15 @@ pub const Grammar = struct {
         return self.dead;
     }
 
-    /// True once the root value has been fully parsed. (Trailing whitespace allowed.)
+    /// True when the root value can end at this byte.
     pub fn isComplete(self: *const Grammar) bool {
-        return self.stack.items.len == 1 and self.stack.items[0].sub == .accepted;
+        if (self.stack.items.len != 1) return false;
+        return switch (self.topConst().sub) {
+            .accepted => true,
+            .in_number => |n| numberCanEnd(n.phase),
+            .in_enum => |e| e.can_end,
+            else => false,
+        };
     }
 
     /// Bytes still admissible in the string body the next byte lands in
@@ -589,12 +596,15 @@ fn stepNumber(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     return .consumed;
 }
 
+fn numberCanEnd(phase: NumberPhase) bool {
+    return switch (phase) {
+        .leading_zero, .int_digits, .frac_digits, .exp_digits => true,
+        .after_minus, .after_dot, .after_exp, .after_exp_sign => false,
+    };
+}
+
 fn numberEndAndReplay(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
-    const phase = g.top().sub.in_number.phase;
-    switch (phase) {
-        .after_minus, .after_dot, .after_exp, .after_exp_sign => return .reject,
-        else => {},
-    }
+    if (!numberCanEnd(g.top().sub.in_number.phase)) return .reject;
     try popAccepted(g);
     return .{ .replay = byte };
 }
@@ -621,12 +631,25 @@ fn narrowEnum(g: *Grammar, e: EnumState, byte: u8) std.mem.Allocator.Error!StepR
     const values = g.top().schema.enum_values;
     const next: NextByte = .{ .at = e.byte_count, .byte = byte };
     const run = std.sort.equalRange(schema_mod.EnumValue, values[e.lo..e.hi], next, NextByte.order);
-    if (run[0] == run[1]) return .reject;
+    if (run[0] == run[1]) {
+        if (!e.can_end) return .reject;
+        try popAccepted(g);
+        return .{ .replay = byte };
+    }
     const lo = e.lo + @as(u32, @intCast(run[0]));
+    const hi = e.lo + @as(u32, @intCast(run[1]));
     const byte_count = e.byte_count + 1;
-    g.top().sub = .{ .in_enum = .{ .lo = lo, .hi = e.lo + @as(u32, @intCast(run[1])), .byte_count = byte_count } };
-    // A value typed in full heads the run.
-    if (values[lo].json.len == byte_count) try popAccepted(g);
+    // An exact match sorts before its extensions (1 before 10).
+    if (values[hi - 1].json.len == byte_count) {
+        try popAccepted(g);
+    } else {
+        g.top().sub = .{ .in_enum = .{
+            .lo = lo,
+            .hi = hi,
+            .byte_count = byte_count,
+            .can_end = values[lo].json.len == byte_count,
+        } };
+    }
     return .consumed;
 }
 
@@ -917,6 +940,58 @@ test "grammar enforces enum values" {
         defer g.deinit();
         try testing.expectError(error.GrammarRejected, feed(&g, "{\"role\":\"guest"));
     }
+}
+
+test "numeric enum allows both a complete value and its extensions" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"array","items":{"enum":[100,1,10]}}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    try feed(&g, "[1");
+    const mask = try g.allowedBytes();
+    try testing.expect(mask.contains('0'));
+    try testing.expect(mask.contains(','));
+    try testing.expect(mask.contains(']'));
+    try testing.expect(!mask.contains('2'));
+    try feed(&g, ",10 ,100,1]");
+    try testing.expect(g.isComplete());
+}
+
+test "root numeric enum can stop at a prefix or continue" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"enum":[1,123]}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    try feed(&g, "1");
+    try testing.expect(g.isComplete());
+    try feed(&g, "2");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "3");
+    try testing.expect(g.isComplete());
+}
+
+test "root number is complete after a digit" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"number"}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    try feed(&g, "-");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "1");
+    try testing.expect(g.isComplete());
+    try feed(&g, ".");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "5");
+    try testing.expect(g.isComplete());
 }
 
 test "grammar accepts array of integers" {
