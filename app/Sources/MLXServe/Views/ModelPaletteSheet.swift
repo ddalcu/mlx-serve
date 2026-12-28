@@ -83,8 +83,8 @@ struct ModelPaletteSheet: View {
             // index the old list happened to be on.
             select(ModelPalette.selection(in: matches, current: currentTag))
         }
-        .onReceive(appState.$localModels.dropFirst()) { _ in rebuildRows() }
-        .onReceive(server.$allModels.dropFirst()) { _ in rebuildRows() }
+        .onReceive(appState.$localModels.dropFirst()) { rebuildRows(local: $0) }
+        .onReceive(server.$allModels.dropFirst()) { rebuildRows(served: $0) }
     }
 
     // MARK: - Pieces
@@ -118,6 +118,7 @@ struct ModelPaletteSheet: View {
                                 let path = entry.row.localPath
                                 let hasOverrides = path.map { settingsFile.hasSettings(for: $0) } ?? false
                                 ModelPaletteRowView(
+                                    index: entry.index,
                                     row: entry.row,
                                     isCurrent: entry.row.tag == activeTag,
                                     isSelected: clampedSelection == entry.index,
@@ -190,10 +191,11 @@ struct ModelPaletteSheet: View {
 
     // MARK: - Cache
 
-    private func rebuildRows() {
-        allRows = ModelPalette.rows(local: appState.localModels,
-                                    lan: server.lanModels(capability: "chat"),
-                                    served: server.allModels)
+    /// A publisher passes what changed: it fires before its object holds the new value.
+    private func rebuildRows(local: [LocalModel]? = nil, served: [ModelInfo]? = nil) {
+        let served = served ?? server.allModels
+        // `rows` itself keeps only the LAN peers that advertise chat.
+        allRows = ModelPalette.rows(local: local ?? appState.localModels, lan: served, served: served)
         rebuildMatches()
     }
 
@@ -245,7 +247,9 @@ struct ModelPaletteSheet: View {
 
 /// Equatable leaf row so moving the pointer only redraws the old and new
 /// highlighted rows instead of re-diffing the whole palette.
-private struct ModelPaletteRowView: View, Equatable {
+struct ModelPaletteRowView: View, Equatable {
+    /// Position in the filtered list: what hovering selects.
+    let index: Int
     let row: ModelPaletteRow
     let isCurrent: Bool
     let isSelected: Bool
@@ -255,7 +259,8 @@ private struct ModelPaletteRowView: View, Equatable {
     let onOpenSettings: (() -> Void)?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.row == rhs.row
+        lhs.index == rhs.index
+            && lhs.row == rhs.row
             && lhs.isCurrent == rhs.isCurrent
             && lhs.isSelected == rhs.isSelected
             && lhs.hasOverrides == rhs.hasOverrides
@@ -263,7 +268,8 @@ private struct ModelPaletteRowView: View, Equatable {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        // The insets are inside the buttons, so the whole row takes clicks.
+        HStack(spacing: 0) {
             Button(action: onPick) {
                 HStack(spacing: 10) {
                     // The checkmark says which model is answering NOW; the
@@ -294,6 +300,9 @@ private struct ModelPaletteRowView: View, Equatable {
                     }
                     Spacer(minLength: 0)
                 }
+                .padding(.leading, 16)
+                .padding(.trailing, onOpenSettings == nil ? 16 : 8)
+                .padding(.vertical, 7)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -303,6 +312,8 @@ private struct ModelPaletteRowView: View, Equatable {
                     Image(systemName: "slider.horizontal.3")
                         .foregroundStyle(hasOverrides ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
                         .padding(4)
+                        .padding(.trailing, 12)
+                        .frame(maxHeight: .infinity)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -310,8 +321,8 @@ private struct ModelPaletteRowView: View, Equatable {
                 .help(hasOverrides ? "Model settings (this model has its own context / KV settings)" : "Model settings")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 7)
+        // The settings button fills the row's height, no more.
+        .fixedSize(horizontal: false, vertical: true)
         .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
         .contentShape(Rectangle())
         // The highlight follows the mouse, so Return picks what it points at.

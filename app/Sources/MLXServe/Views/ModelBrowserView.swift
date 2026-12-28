@@ -779,8 +779,10 @@ private struct MyModelsPane: View {
 
     private var showsSettings: Bool { ModelBrowserMetrics.showsLocalSettings(forDetailWidth: paneWidth) }
 
-    private func rebuildGroups() {
-        let g = ModelBrowserUse.groupedBySource(appState.localModels, filter: filter, sort: sort)
+    /// `models` comes from the publisher, which fires before `appState` holds them.
+    private func rebuildGroups(_ models: [LocalModel]? = nil) {
+        settingsFile = ModelSettingsFile.load()
+        let g = ModelBrowserUse.groupedBySource(models ?? appState.localModels, filter: filter, sort: sort)
         groups = g
         stripes = ModelBrowserMetrics.stripedRows(groupSizes: g.map { $0.models.count })
         total = g.reduce(0) { $0 + $1.models.count }
@@ -947,13 +949,12 @@ private struct MyModelsPane: View {
         )
         .navigationTitle("My Models")
         .onAppear {
-            settingsFile = ModelSettingsFile.load()
             rebuildGroups()
             updateDiskSpace()
         }
         .onChange(of: filter) { _, _ in rebuildGroups() }
         .onChange(of: sort) { _, _ in rebuildGroups() }
-        .onReceive(appState.$localModels.dropFirst()) { _ in rebuildGroups() }
+        .onReceive(appState.$localModels.dropFirst()) { rebuildGroups($0) }
         .onChange(of: appState.localModels.count) { _, _ in
             updateDiskSpace()
         }
@@ -2345,7 +2346,7 @@ private struct LocalModelRow: View {
                     } else {
                         ProgressView().controlSize(.small)
                     }
-                } else if ModelRowActions.showsResume(model) {
+                } else if ModelRowActions.showsResume(model, downloads: downloads.downloads) {
                     Button { downloads.resume(model) { appState.refreshModels() } } label: {
                         Image(systemName: "arrow.clockwise.circle")
                             .foregroundStyle(.tint)
@@ -2465,7 +2466,7 @@ private struct LocalModelRow: View {
                     .font(.app(.body)) }
                 Button { downloads.cancel(live.repoId) } label: { Text("Cancel Download")
                     .font(.app(.body)) }
-            } else if ModelRowActions.showsResume(model) {
+            } else if ModelRowActions.showsResume(model, downloads: downloads.downloads) {
                 Button { downloads.resume(model) { appState.refreshModels() } } label: { Text("Resume Download")
                     .font(.app(.body)) }
                 Button(role: .destructive) { confirmDelete = true } label: { Text("Delete\u{2026}")
