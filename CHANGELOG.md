@@ -6,6 +6,7 @@
 - **My Models: clicking Size on Disk or Model sorts each group**, resuming an interrupted download shows progress right away instead of staying stuck on `Interrupted`, and large libraries no longer re-read `model-settings.json` per row or stall background rescans.
 - **Chat model selector (`⌘L` / composer pill): smoother hover on large libraries and a per-row Model Settings button** (blue when overrides are saved), and Model Settings collapses **Generation defaults** by default.
 - **Lower idle and streaming CPU in the macOS app**: settled Markdown blocks stay cached while replies stream, settled model folders skip repeated full-disk size crawls during downloads, and status/download polls coalesce redundant redraws.
+- **Speech, images and sampling:** voice cloning uses the first 30 seconds of a long clip, speech input over 4096 characters and images over 64 megapixels are refused with a clear error, a transcription stops when you disconnect, seeded DFlash replies repeat, and drafted replies stop thinking where they should.
 - **The SSD prompt cache no longer grows without bound**: at load, older saved prompts of other models beyond the disk limit are removed, and a memory spike while restoring one no longer deletes it.
 - **Large GGUF models are handled properly:** split files and context memory count against memory limits, idle models are unloaded to make room, and a model that cannot fit is refused with a clear error.
 - **A model that failed to load can load again** once its setting is changed, without restarting the server.

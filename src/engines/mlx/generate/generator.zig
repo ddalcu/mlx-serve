@@ -183,8 +183,8 @@ pub const Generator = struct {
     /// chokepoint when the request samples (temp ≥ 0.01, top_k ≠ 1) and the
     /// stochastic arm isn't env-killed; meaningless unless `dspark_enabled`.
     dspark_stochastic: bool = false,
-    /// A DSpark round's stop ids when a tool-call name window is armed: the eos ids and the call opener, which a round
-    /// leaves pending so the window samples what follows it. Null = `eos_token_ids`.
+    /// A DSpark round's stop ids when it must leave more than the eos ids pending (`dsparkStopIds`). Null =
+    /// `eos_token_ids`.
     dspark_stops: ?[]u32 = null,
     /// The stochastic arm's typical pair (`dspark.Rule.typical`, LOSSY: the request's `mtp_acceptance`, or a served
     /// drafter's `default_typical`), null for the exact rule. Copied drafts keep the exact rule whatever it is
@@ -1148,9 +1148,17 @@ pub const Generator = struct {
         return tb.phaseChangeIndex(pending, drafts);
     }
 
-    /// A DSpark round's stop ids: the eos ids, plus the call opener when a name window is armed.
+    /// A DSpark round's stop ids: the eos ids, plus what else it must leave pending (`dsparkStopIds`).
     pub fn dsparkStops(self: *const Generator) []const u32 {
         return self.dspark_stops orelse self.eos_token_ids;
+    }
+
+    /// Where every speculative round after `t1` stops keeping drafts: the first that flips a split thinking
+    /// temperature or opens a tool call under a name window. That draft stays pending, so what follows it is
+    /// sampled by the rules it switches on.
+    pub fn draftCut(self: *const Generator, t1: u32, drafts: []const u32) ?usize {
+        const end = self.thinkingTempBoundary(t1, drafts);
+        return self.toolOpenerCut(drafts[0 .. end orelse drafts.len]) orelse end;
     }
 
     /// The first of a round's accepted drafts that opens a tool call under a name window: the round stops there
@@ -1195,6 +1203,13 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
     gen.syncThinkingTemperature();
     try testing.expectApproxEqAbs(@as(f32, 0.9), gen.sampling.temperature, 1e-6);
     try testing.expectEqual(@as(?usize, 1), gen.thinkingTempBoundary(5, &.{ 6, CLOSE, 7, 8 }));
+    // A round stops at whichever comes first, the closer or a tool-call opener.
+    var window: @import("../../../sdk/request/name_window.zig").NameWindow = .{ .opener_id = 7, .nodes = &.{}, .token_bytes = undefined, .mask = &.{} };
+    gen.sampling.tool_window = &window;
+    try testing.expectEqual(@as(?usize, 1), gen.draftCut(5, &.{ 6, CLOSE, 7, 8 }));
+    try testing.expectEqual(@as(?usize, 0), gen.draftCut(5, &.{ 7, CLOSE, 8 }));
+    try testing.expectEqual(@as(?usize, null), gen.draftCut(5, &.{ 6, 8 }));
+    gen.sampling.tool_window = null;
     try testing.expect(!gen.thinkingTempChangesOn(5));
     try testing.expect(gen.thinkingTempChangesOn(CLOSE));
 

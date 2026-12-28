@@ -382,7 +382,7 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         // Position `accepted`'s argmax is already read: no extra GPU work.
         next_pending = @intCast(argmax_data[accepted]);
     }
-    if (self.toolOpenerCut(drafts[0..accepted])) |i| {
+    if (self.draftCut(t1, drafts[0..accepted])) |i| {
         accepted = @intCast(i);
         next_pending = drafts[i];
     }

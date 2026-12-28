@@ -134,6 +134,8 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
     defer if (aligner) |al| if (al.lm) |m| http_server.launch().global_scheduler.?.release(m);
     var start: usize = 0;
     for (ends) |end| {
+        // A long clip is many pieces of work: none for a client that left.
+        if (stream.peerClosed()) return log.info("  transcription ended: the client left\n", .{});
         const heard = (try transcribeClip(allocator, stream, lm, form, pcm[start..end], null)) orelse return;
         defer allocator.free(heard.raw);
         const t = heard.t;
@@ -424,7 +426,7 @@ fn alignPiece(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, pcm
     defer allocator.free(ids);
 
     // The job frees the audio rows on the inference thread.
-    var job = AlignJob{ .allocator = allocator, .lm = lm, .ids = ids, .rows = mm.embeddings.?, .timestamp_token = fa.timestamp_token_id };
+    var job = AlignJob{ .allocator = allocator, .client = stream, .lm = lm, .ids = ids, .rows = mm.embeddings.?, .timestamp_token = fa.timestamp_token_id };
     mm.embeddings = null;
     var timer = Stopwatch.init(stream.io);
     var req = scheduler_mod.GenRequest{ .ctx = &job, .run = alignJobRun, .model = lm };
@@ -510,7 +512,7 @@ fn alignOwn(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, pcm: 
         speakers = @intCast(wh.speakers);
     };
 
-    var job = OwnTimesJob{ .allocator = allocator, .lm = lm, .pcm = pcm, .units = all.items, .activity = activity, .speakers = speakers };
+    var job = OwnTimesJob{ .allocator = allocator, .client = stream, .lm = lm, .pcm = pcm, .units = all.items, .activity = activity, .speakers = speakers };
     var timer = Stopwatch.init(stream.io);
     var req = scheduler_mod.GenRequest{ .ctx = &job, .run = ownTimesRun, .model = lm };
     http_server.launch().global_scheduler.?.runGeneration(&req) catch |err| {
@@ -573,6 +575,7 @@ fn ownWords(a: std.mem.Allocator, units: []const forced_align_mod.Unit, slot: []
 
 const OwnTimesJob = struct {
     allocator: std.mem.Allocator,
+    client: *Conn,
     lm: *LoadedModel,
     pcm: []const f32,
     units: []const []const u8,
@@ -584,6 +587,7 @@ const OwnTimesJob = struct {
 
 fn ownTimesRun(ctx: *anyopaque) void {
     const job: *OwnTimesJob = @ptrCast(@alignCast(ctx));
+    if (job.client.peerClosed()) return;
     job.ms = mlx_engine.pluginWordTimes(job.allocator, job.lm, job.pcm, job.units, job.activity, job.speakers) catch |err| {
         // A plugin's own error name travels as the engine's `last`.
         job.err = if (err == error.EngineFailed) err_name.last() else @errorName(err);
@@ -594,7 +598,7 @@ fn ownTimesRun(ctx: *anyopaque) void {
 
 /// Speaker activity over `pcm` from the speech model's own speaker expert; null when it already sent the error.
 fn diarizeOwn(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, pcm: []const f32, speakers: *u32) !?[]f32 {
-    var job = OwnDiarizeJob{ .allocator = allocator, .lm = lm, .pcm = pcm };
+    var job = OwnDiarizeJob{ .allocator = allocator, .client = stream, .lm = lm, .pcm = pcm };
     var timer = Stopwatch.init(stream.io);
     var req = scheduler_mod.GenRequest{ .ctx = &job, .run = ownDiarizeRun, .model = lm };
     http_server.launch().global_scheduler.?.runGeneration(&req) catch |err| {
@@ -613,6 +617,7 @@ fn diarizeOwn(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, pcm
 
 const OwnDiarizeJob = struct {
     allocator: std.mem.Allocator,
+    client: *Conn,
     lm: *LoadedModel,
     pcm: []const f32,
     probs: ?[]f32 = null,
@@ -621,6 +626,7 @@ const OwnDiarizeJob = struct {
 
 fn ownDiarizeRun(ctx: *anyopaque) void {
     const job: *OwnDiarizeJob = @ptrCast(@alignCast(ctx));
+    if (job.client.peerClosed()) return;
     job.probs = mlx_engine.pluginDiarize(job.allocator, job.lm, job.pcm, &job.speakers) catch |err| {
         log.err("  diarization failed: {s}\n", .{@errorName(err)});
         return;
@@ -630,6 +636,7 @@ fn ownDiarizeRun(ctx: *anyopaque) void {
 /// One aligner pass, run on the inference thread (the sole mlx caller).
 const AlignJob = struct {
     allocator: std.mem.Allocator,
+    client: *Conn,
     lm: *LoadedModel,
     ids: []const u32,
     rows: mlx.mlx_array,
@@ -640,6 +647,7 @@ const AlignJob = struct {
 fn alignJobRun(ctx: *anyopaque) void {
     const job: *AlignJob = @ptrCast(@alignCast(ctx));
     defer _ = mlx.mlx_array_free(job.rows);
+    if (job.client.peerClosed()) return;
     job.classes = mlx_engine.timestampClasses(job.allocator, job.lm, job.ids, job.rows, job.timestamp_token) catch |err| {
         log.err("  alignment failed: {s}\n", .{@errorName(err)});
         return;
@@ -649,7 +657,7 @@ fn alignJobRun(ctx: *anyopaque) void {
 /// Speaker activity over `pcm` from the diarizer `lm`, on the inference thread.
 /// Null when it already sent the error.
 fn diarizeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, pcm: []const f32, speakers: *u32) !?[]f32 {
-    var job = DiarizeJob{ .allocator = allocator, .plugin = lm.media_plugin, .pcm = pcm };
+    var job = DiarizeJob{ .allocator = allocator, .client = stream, .plugin = lm.media_plugin, .pcm = pcm };
     var timer = Stopwatch.init(stream.io);
     var req = scheduler_mod.GenRequest{ .ctx = &job, .run = diarizeJobRun, .model = lm };
     http_server.launch().global_scheduler.?.runGeneration(&req) catch |err| {
@@ -668,6 +676,7 @@ fn diarizeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, pc
 
 const DiarizeJob = struct {
     allocator: std.mem.Allocator,
+    client: *Conn,
     /// The diarizer's plugin (`media_plugin`).
     plugin: ?*PluginEngine,
     pcm: []const f32,
@@ -678,6 +687,7 @@ const DiarizeJob = struct {
 fn diarizeJobRun(ctx: *anyopaque) void {
     const job: *DiarizeJob = @ptrCast(@alignCast(ctx));
     const p = job.plugin orelse return;
+    if (job.client.peerClosed()) return;
     const r = plugin_http.diarize(p, job.allocator, job.pcm) orelse return;
     job.probs = r.probs;
     job.speakers = r.speakers;

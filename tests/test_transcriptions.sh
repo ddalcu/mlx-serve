@@ -241,6 +241,14 @@ assert w[-1]['end']>d-10 and all(x['end']<=d for x in w), (w[-1], d)" || { echo 
   [ $(( $(grep -c "  aligned " "$LOG") - before )) -eq 2 ] || { echo "FAIL: a 210 s clip is not two pieces"; exit 1; }
   echo "PASS: a 210 s clip is two pieces, timed end to end"
 
+  # A client that leaves stops the work: the rest of its clip is neither transcribed nor timed.
+  heard=$(grep -c "<- .*language=" "$LOG"); aligned=$(grep -c "  aligned " "$LOG")
+  curl -s -m 1 "$(url $T)" -F file=@"$TMP/long10.wav" -F model="$ID" -F response_format=verbose_json >/dev/null
+  lines=-1; while [ "$(wc -l <"$LOG")" != "$lines" ]; do lines=$(wc -l <"$LOG"); sleep 15; done # the server went quiet
+  heard=$(( $(grep -c "<- .*language=" "$LOG") - heard )); aligned=$(( $(grep -c "  aligned " "$LOG") - aligned ))
+  [ "$heard" -le 1 ] && [ "$aligned" -eq 0 ] || { echo "FAIL: a client that left kept the server working: $heard pieces heard, $aligned timed"; tail -20 "$LOG"; exit 1; }
+  echo "PASS: a client that leaves stops its transcription"
+
   # 6b. Speakers from Nemotron 3 Diarization, rescanned in beside the aligner.
   DIARIZER="${DIARIZER_MODEL:-$(find_model mlx-community/Nemotron-3-Diarization-8bit || echo "$HOME/.mlx-serve/models/mlx-community/Nemotron-3-Diarization-8bit")}"
   pick_voice() { # preferred name, else the first voice of a locale

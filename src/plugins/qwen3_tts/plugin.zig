@@ -85,6 +85,12 @@ fn bad(comptime why: []const u8) Verdict {
     return Verdict.refuse(.unsupported, why);
 }
 
+/// A text field is tokenized and prefilled in one pass: the cap the sibling speech plugins put on 'input'.
+fn tooLong(comptime field: []const u8, text: []const u8) ?Verdict {
+    if ((std.unicode.utf8CountCodepoints(text) catch text.len) <= 4096) return null;
+    return bad("'" ++ field ++ "' is longer than 4096 characters");
+}
+
 const no_voices = "this model has no built-in voices: leave 'voice' out (a Base pack clones 'ref_audio', a VoiceDesign pack takes 'instructions')";
 const unknown_voice = "'voice' must be one of this model's voices";
 const no_instructions = "this model takes no 'instructions' (VoiceDesign and 1.7B CustomVoice checkpoints do)";
@@ -94,7 +100,7 @@ const no_encoder = "this pack has no speech tokenizer encoder: leave 'ref_text' 
 
 /// Samples: 0.1 s, clear of the 5 mel frames the speaker encoder's widest reflect pad reads.
 const min_clip = 2400;
-/// The most a transcript clone encodes and reads back.
+/// The most a clone reads: its mel, speaker embedding and codes are each made whole, on the inference thread.
 const max_clip_s = 30;
 
 /// The voice to clone: samples (owned) and, when the request sends it, what they say.
@@ -104,16 +110,18 @@ const Clip = struct { samples: []f32, text: ?[]const u8 };
 /// empty field is not sent; a reference that cannot be used is refused, never answered in a different voice.
 fn clipOf(e: *const Engine, b: *const job.Body) union(enum) { none, clip: Clip, bad: Verdict } {
     const text = optText(b, "ref_text") catch return .{ .bad = bad("'ref_text' must be a string") };
+    if (text) |t| if (tooLong("ref_text", t)) |v| return .{ .bad = v };
     const b64 = b.str("ref_audio") orelse "";
     if (b64.len == 0) return if (text == null) .none else .{ .bad = bad("'ref_text' is what 'ref_audio' says: send both") };
     const bytes = job.base64Decode(gpa, b64) catch return .{ .bad = bad("ref_audio is not valid base64") };
     defer gpa.free(bytes);
-    const samples = wav.decodePcm16Mono(gpa, bytes) catch return .{ .bad = bad("ref_audio is not a decodable WAV") };
+    var samples = wav.decodePcm16Mono(gpa, bytes) catch return .{ .bad = bad("ref_audio is not a decodable WAV") };
+    const most = max_clip_s * 24000;
     const why: ?Verdict = if (!e.synth.supportsCloning())
         bad("ref_audio requires a model with a speaker encoder")
     else if (samples.len < min_clip)
         bad("ref_audio is too short to hold a voice")
-    else if (text != null and samples.len > max_clip_s * 24000)
+    else if (text != null and samples.len > most)
         bad(std.fmt.comptimePrint("ref_audio with 'ref_text' is longer than the {d} s limit", .{max_clip_s}))
     else if (text != null and !e.synth.codec.has_encoder)
         bad(no_encoder)
@@ -123,6 +131,11 @@ fn clipOf(e: *const Engine, b: *const job.Body) union(enum) { none, clip: Clip, 
         gpa.free(samples);
         return .{ .bad = v };
     }
+    // A voice without a transcript is taken from the clip's start; a transcript says all of it, so that is never cut.
+    if (samples.len > most) samples = gpa.realloc(samples, most) catch |err| {
+        gpa.free(samples);
+        return .{ .bad = job.failure(err, "out of memory reading ref_audio") };
+    };
     return .{ .clip = .{ .samples = samples, .text = text } };
 }
 
@@ -262,6 +275,7 @@ fn prepare(e: *Engine, req: *const abi.Request, progress: *const abi.Progress, l
 
     const text = body.str("input") orelse body.str("text") orelse return bad("missing 'input'");
     if (text.len == 0) return bad("empty 'input'");
+    if (tooLong("input", text)) |v| return v;
     const clip: ?Clip = switch (clipOf(e, &body)) {
         .none => null,
         .clip => |c| c,
@@ -281,6 +295,7 @@ fn prepare(e: *Engine, req: *const abi.Request, progress: *const abi.Progress, l
         },
     };
     const instruct = optText(&body, "instructions") catch return bad("'instructions' must be a string");
+    if (instruct) |s| if (tooLong("instructions", s)) |v| return v;
     if (instruct != null and !cfg.takesInstruct()) return bad(no_instructions);
     if (instruct == null and cfg.kind == .voice_design) return bad(needs_instructions);
     const voice: tts.Synthesizer.Request = .{
@@ -779,6 +794,39 @@ test "qwen3_tts plugin: a transcript or clip that cannot clone is refused by nam
     for (cases) |c| for ([_][]const u8{ ",\"input\":\"hi\"", ",\"warm_only\":true" }) |job_kind|
         try testing.expectEqualStrings(c[2], try whyOf(&pack, try clipBody(al, c[0], try std.mem.concat(al, u8, &.{ c[1], job_kind }))));
     _ = try wavOf(al, &pack, try clipBody(al, try clipB64(al, 160, min_clip), ",\"input\":\"hi\""));
+}
+
+test "qwen3_tts plugin: without a transcript a clip past 30 s clones from its first 30 s" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var pack = try MediaPack.openFixture(al, try tinyPack(al, .{ .speaker = true }));
+    defer pack.close();
+    // The app sends a chosen clip whole. The cache keys the samples read, so a hit is the same voice.
+    const long = try clipBody(al, try clipB64(al, 160, max_clip_s * 24000 + 24000), ",\"warm_only\":true");
+    try testing.expectEqualStrings(miss, (try pack.run(long)).ok);
+    const cut = try clipBody(al, try clipB64(al, 160, max_clip_s * 24000), ",\"warm_only\":true");
+    try testing.expectEqualStrings(hit, (try pack.run(cut)).ok);
+}
+
+test "qwen3_tts plugin: a text field past 4096 characters is refused by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var pack = try MediaPack.openFixture(al, try tinyPack(al, .{ .speaker = true }));
+    defer pack.close();
+    const most = try al.alloc(u8, 4096 * 2); // 4096 characters, two bytes each
+    for (0..4096) |i| most[2 * i ..][0..2].* = "\u{e9}".*;
+    const past = try std.mem.concat(al, u8, &.{ most, "a" });
+    const speak = "{{\"input\":\"{s}\"}}";
+    try testing.expectEqualStrings("RIFF", (try pack.run(try std.fmt.allocPrint(al, speak, .{most}))).ok[0..4]);
+    try testing.expectEqualStrings("'input' is longer than 4096 characters", try whyOf(&pack, try std.fmt.allocPrint(al, speak, .{past})));
+    try testing.expectEqualStrings("'instructions' is longer than 4096 characters", try whyOf(&pack, try std.fmt.allocPrint(al, "{{\"input\":\"hi\",\"instructions\":\"{s}\"}}", .{past})));
+    const clip = try clipB64(al, 160, min_clip);
+    for ([_][]const u8{ "\"input\":\"hi\"", "\"warm_only\":true" }) |job_kind| {
+        const extra = try std.fmt.allocPrint(al, ",\"ref_text\":\"{s}\",{s}", .{ past, job_kind });
+        try testing.expectEqualStrings("'ref_text' is longer than 4096 characters", try whyOf(&pack, try clipBody(al, clip, extra)));
+    }
 }
 
 test "qwen3_tts encoder: a frame per 1920 samples begun, each blind to what follows it" {

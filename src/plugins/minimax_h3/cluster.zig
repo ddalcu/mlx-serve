@@ -21,6 +21,8 @@ pub const RowSplit = struct {
     link: *const wire.Link,
     ops: abi.DistOps,
     shares: row_split.Shares,
+    /// Rank 0: a step's rows are out and not all back, so the workers are in its gathers.
+    in_step: bool = false,
 
     /// Every row's keys and values from this Mac's `[1, H, n, hd]` pair, in rank order.
     pub fn gatherKv(self: *const RowSplit, k: mlx.mlx_array, v: mlx.mlx_array, s: S) ![2]mlx.mlx_array {
@@ -36,11 +38,12 @@ pub const RowSplit = struct {
 
     /// Rank 0, each step: hands each worker its rows and what modulates them, and returns this Mac's rows with their
     /// runs and RoPE rows.
-    pub fn shareRows(self: *const RowSplit, h: mlx.mlx_array, t_emb: mlx.mlx_array, runs: []const h3.ModRun, rope: h3.RopeTables, refresh: bool, a: std.mem.Allocator, s: S) !Mine {
+    pub fn shareRows(self: *RowSplit, h: mlx.mlx_array, t_emb: mlx.mlx_array, runs: []const h3.ModRun, rope: h3.RopeTables, refresh: bool, a: std.mem.Allocator, s: S) !Mine {
         if (t_emb.ctx == null) return error.H3SplitNeedsTimeEmbedding;
         const sh = &self.shares;
         const te = mlx.getShape(t_emb);
         const half = mlx.getShape(rope.cos)[3];
+        self.in_step = true;
         for (1..sh.n) |k| {
             const lo = sh.at[k];
             const hi = sh.at[k + 1];
@@ -70,7 +73,7 @@ pub const RowSplit = struct {
     }
 
     /// Rank 0, each step: this Mac's output rows followed by each worker's.
-    pub fn collectRows(self: *const RowSplit, mine: mlx.mlx_array, s: S) !mlx.mlx_array {
+    pub fn collectRows(self: *RowSplit, mine: mlx.mlx_array, s: S) !mlx.mlx_array {
         try mlx.check(mlx.mlx_array_eval(mine));
         const hidden = mlx.getShape(mine)[1];
         var parts: [row_split.max_ranks]mlx.mlx_array = undefined;
@@ -83,6 +86,7 @@ pub const RowSplit = struct {
             parts[k] = try self.link.recvNow(&.{ @intCast(self.shares.count(@intCast(k))), hidden }, mlx.mlx_array_dtype(mine), @intCast(k));
             got += 1;
         }
+        self.in_step = false;
         return cat(parts[0..self.shares.n], 0, s);
     }
 };
@@ -180,6 +184,8 @@ pub const Job = struct {
     split: RowSplit,
 
     pub fn end(self: *Job) void {
+        // A step that failed halfway leaves the workers in its gathers, where END never arrives.
+        if (self.split.in_step) return self.split.link.drop();
         self.split.link.sendOpAll(.{ wire.OP_H3_END, 0, 0, 0, 0, 0, 0, 0 }) catch {};
     }
 };
@@ -324,7 +330,7 @@ pub fn serveWorker(allocator: std.mem.Allocator, io: std.Io, link: *const wire.L
                 const runs = try allocator.alloc(h3.ModRun, @intCast(m[3]));
                 defer allocator.free(runs);
                 for (runs, 0..) |*r, i| r.* = .{ .start = @intCast(flat[i * 3]), .end = @intCast(flat[i * 3 + 1]), .mod_row = @intCast(flat[i * 3 + 2]) };
-                const split: RowSplit = .{ .link = link, .ops = ops, .shares = shares };
+                var split: RowSplit = .{ .link = link, .ops = ops, .shares = shares };
                 model.split = &split;
                 defer model.split = null;
                 try model.runBlocks(&h, t_emb, .{ .ctx = null }, runs, rope, null, if (bcast) |*b| b else null, m[4] != 0, s);
@@ -423,7 +429,7 @@ test "row split: a job after a failed calibration runs only the collectives its 
     var two: row_split.Shares = .{ .n = 2 };
     two.at[1] = CALIB_ROWS;
     two.at[2] = 2 * CALIB_ROWS;
-    const broken: RowSplit = .{ .link = &Group.link, .ops = .{ .all_sum = Group.refuse, .all_gather = Group.refuse, .world_size = 2 }, .shares = two };
+    var broken: RowSplit = .{ .link = &Group.link, .ops = .{ .all_sum = Group.refuse, .all_gather = Group.refuse, .world_size = 2 }, .shares = two };
     model.split = &broken;
     try std.testing.expectError(error.DistGatherFailed, begin("/m/H3", std.testing.io, &model, false, 0, 1000, false, s));
     const first = Group.gathers;
@@ -431,6 +437,55 @@ test "row split: a job after a failed calibration runs only the collectives its 
     try std.testing.expect(try begin("/m/H3", std.testing.io, &model, false, 0, 1000, false, s) == null);
     try std.testing.expectEqual(first, Group.gathers);
     try std.testing.expect(Group.calib_us > 0);
+}
+
+test "row split: a step that fails halfway drops the workers instead of sending END" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    const Group = struct {
+        var last_op: i32 = 0;
+        var dropped: u32 = 0;
+        var lost = false;
+        fn sendOp(_: *const anyopaque, m: wire.Msg, _: u32) anyerror!void {
+            last_op = m[0];
+        }
+        fn sendNow(_: *const anyopaque, _: mlx.mlx_array, _: u32) anyerror!void {}
+        fn recvNow(_: *const anyopaque, shape: []const c_int, dtype: mlx.mlx_dtype, _: u32) anyerror!mlx.mlx_array {
+            if (lost) return error.DistPeerGone;
+            var x = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&x, shape.ptr, shape.len, dtype, mlx.gpuStream()));
+            return x;
+        }
+        fn drop(_: *const anyopaque) void {
+            dropped += 1;
+        }
+        const vt: wire.Link.VTable = .{ .send_op = sendOp, .recv_op = undefined, .send_now = sendNow, .recv_now = recvNow, .drop = drop };
+    };
+    const link: wire.Link = .{ .ctx = undefined, .vt = &Group.vt, .rank = 0, .size = 2 };
+    var two: row_split.Shares = .{ .n = 2 };
+    two.at[1] = 2;
+    two.at[2] = 4;
+    var h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h);
+    try mlx.check(mlx.mlx_zeros(&h, &[_]c_int{ 4, 8 }, 2, .float32, s));
+    var rope: h3.RopeTables = .{ .cos = mlx.mlx_array_new(), .sin = mlx.mlx_array_new() };
+    defer rope.deinit();
+    try mlx.check(mlx.mlx_zeros(&rope.cos, &[_]c_int{ 1, 4, 1, 4 }, 4, .float32, s));
+    try mlx.check(mlx.mlx_zeros(&rope.sin, &[_]c_int{ 1, 4, 1, 4 }, 4, .float32, s));
+    const runs = [_]h3.ModRun{.{ .start = 0, .end = 4, .mod_row = 0 }};
+    for ([_]bool{ false, true }) |fails| {
+        Group.lost = fails;
+        var job: Job = .{ .split = .{ .link = &link, .ops = undefined, .shares = two } };
+        var mine = try job.split.shareRows(h, h, &runs, rope, true, a, s);
+        defer mine.deinit(a);
+        if (job.split.collectRows(mine.h, s)) |whole| {
+            _ = mlx.mlx_array_free(whole);
+        } else |err| try std.testing.expect(fails and err == error.DistPeerGone);
+        job.end();
+        try std.testing.expectEqual(if (fails) wire.OP_H3_STEP else wire.OP_H3_END, Group.last_op);
+        try std.testing.expectEqual(@as(u32, @intFromBool(fails)), Group.dropped);
+    }
 }
 
 /// The conformance fixture's DiT, one block, from a file under `tmp`.
@@ -499,7 +554,7 @@ test "row split: H3's blocks over three simulated Macs, uneven shares, equal one
             defer mine.deinit();
             const local = try localRuns(a, &runs, sh.at[r], sh.at[r + 1]);
             defer a.free(local);
-            const split: RowSplit = .{ .link = undefined, .ops = g.ops(@intCast(r)), .shares = sh };
+            var split: RowSplit = .{ .link = undefined, .ops = g.ops(@intCast(r)), .shares = sh };
             model.split = &split;
             defer model.split = null;
             try model.runBlocks(&h, t_emb, .{ .ctx = null }, local, mine, null, null, true, s);

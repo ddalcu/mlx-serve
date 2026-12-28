@@ -445,7 +445,7 @@ pub fn nextPld(
                 accepted += 1;
             }
             accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
-            if (self.toolOpenerCut(draft[0..accepted])) |cut| {
+            if (self.draftCut(t1, draft[0..accepted])) |cut| {
                 accepted = @intCast(cut);
                 break :blk draft[cut];
             }
@@ -470,8 +470,8 @@ pub fn nextPld(
             }
             try mlx.check(mlx.mlx_array_eval(picked.lazy()));
             const greedy_ids = try picked.ids(1 + m);
-            // Matching stops before a tool-call opener: the target's own token there is the next pending one.
-            const matched = matchGreedyVerifyIds(greedy_ids, draft[0 .. self.toolOpenerCut(draft) orelse m], self.completion_tokens, self.max_tokens);
+            // Matching stops before the round's cut: the target's own token there is the next pending one.
+            const matched = matchGreedyVerifyIds(greedy_ids, draft[0 .. self.draftCut(t1, draft) orelse m], self.completion_tokens, self.max_tokens);
             accepted = matched.accepted;
             full_accept = accepted == m;
             if (!need_row_sample) {
@@ -930,4 +930,50 @@ test "pld truncate rollback matches snapshot restore bit-for-bit on dense and kv
     var ssm_ok: bool = false;
     try mlx.check(mlx.mlx_array_item_bool(&ssm_ok, ssm_all));
     try t.expect(ssm_ok);
+}
+
+// Bar: under a split thinking temperature a round keeps nothing past the thinking closer: it stays pending, so what
+// follows it is sampled at the answer temperature.
+test "pld: a round stops at the thinking closer under a split thinking temperature" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.gpuStream();
+    const model_mod = @import("../../../sdk/config/model.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    try @import("dflash/dflash.zig").TinyFix.writeTrunk(io, tmp.dir, path, s);
+    var config = try model_mod.parseConfig(io, a, path);
+    defer config.deinit(a);
+    var tok: @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+
+    var greedy: [6]u32 = undefined;
+    {
+        var xfm = try plugin_driver.load(io, a, &config, path, mlx.gpuStream()); // the transformer frees its stream
+        defer xfm.deinit();
+        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, greedy.len, .{ .temperature = 0.0 }, &.{}, .{ .skip_lazy_preforward = true });
+        defer gen.deinit(a);
+        for (&greedy) |*id| id.* = (try gen.next(a)) orelse return error.TestUnexpectedStop;
+    }
+
+    var xfm = try plugin_driver.load(io, a, &config, path, mlx.gpuStream());
+    defer xfm.deinit();
+    const closer = greedy[1];
+    var bound: @import("../../../sdk/request/forced.zig").ThinkBound = .{ .budget = std.math.maxInt(u32), .opener_id = null, .closer_id = closer, .forced = &.{}, .in_think = true };
+    // The thought decodes greedily and the lookup holds its continuation, so the round drafts exactly that.
+    var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, 16, .{ .temperature = 0.9, .thinking_temperature = 0.0, .think_bound = &bound, .seed = 1 }, &.{}, .{
+        .pld_enabled = true,
+        .lookup_prompt = &greedy,
+        .skip_lazy_preforward = true,
+    });
+    defer gen.deinit(a);
+    const res = (try gen.nextPld(a, 4, 1)) orelse return error.TestUnexpectedStop;
+    defer a.free(res.tokens);
+    try t.expectEqual(@as(u64, 1), gen.pld_attempted);
+    try t.expectEqualSlices(u32, greedy[0..1], res.tokens);
+    try t.expectEqual(closer, gen.next_token_id);
 }

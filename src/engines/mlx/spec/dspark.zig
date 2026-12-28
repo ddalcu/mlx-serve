@@ -820,6 +820,26 @@ pub fn dsparkStochasticRound(self: *Generator, allocator: std.mem.Allocator, com
     return round;
 }
 
+/// The ids a round must leave pending when there are more than the eos ids (`Generator.draftCut`'s, as the stop ids
+/// a drafter takes): the call opener under a name window, and the markers that flip a split thinking temperature.
+/// Null = the eos ids alone.
+pub fn dsparkStopIds(allocator: std.mem.Allocator, eos: []const u32, sampling: SamplingParams, answer_temperature: f32) !?[]u32 {
+    var extra: [4]u32 = undefined;
+    var n: usize = 0;
+    if (sampling.tool_window) |w| {
+        extra[n] = w.opener_id;
+        n += 1;
+    }
+    if (sampling.think_bound) |tb| if (sampling.thinking_temperature) |tt| if (tt != answer_temperature) {
+        for ([_]?u32{ tb.closer_id, tb.opener_id, tb.opener_next }) |marker| if (marker) |id| {
+            extra[n] = id;
+            n += 1;
+        };
+    };
+    if (n == 0) return null;
+    return try std.mem.concat(allocator, u32, &.{ eos, extra[0..n] });
+}
+
 /// A sampled round's outcome: the drafts kept and the token pending after them.
 pub const Verdict = struct { accepted: u32, next_token: u32 };
 
