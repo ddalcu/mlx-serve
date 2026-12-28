@@ -73,7 +73,8 @@ pub fn forcedToolOpener(allocator: std.mem.Allocator, template: []const u8, forc
     {
         return switch (forced) {
             .any => try allocator.dupe(u8, "[TOOL_CALLS]"),
-            .name => |n| try std.fmt.allocPrint(allocator, "[TOOL_CALLS]{s}[ARGS]{{", .{n}),
+            // Not past `[ARGS]`: the tokenizer writes `{"` as one token, and a lone `{` splits it.
+            .name => |n| try std.fmt.allocPrint(allocator, "[TOOL_CALLS]{s}[ARGS]", .{n}),
         };
     }
     return null;
@@ -189,6 +190,17 @@ test "narrowForced: a forced choice over one declared tool names it; several too
     try testing.expect(narrowForced(.any, o.get("odd")) == .any);
     try testing.expect(narrowForced(.any, null) == .any);
     try testing.expectEqualStrings("b", narrowForced(.{ .name = "b" }, o.get("one")).name);
+}
+
+test "forcedToolOpener: the Mistral dialect stops at [ARGS] and leaves the object to the model" {
+    const a = testing.allocator;
+    const named = (try forcedToolOpener(a, "[TOOL_CALLS] [ARGS]", .{ .name = "get_weather" })).?;
+    defer a.free(named);
+    // Tekken writes `{"` as one token: after a lone `{` the model answered `{...}`, so the call had no arguments.
+    try testing.expectEqualStrings("[TOOL_CALLS]get_weather[ARGS]", named);
+    const any = (try forcedToolOpener(a, "[TOOL_CALLS] [ARGS]", .any)).?;
+    defer a.free(any);
+    try testing.expectEqualStrings("[TOOL_CALLS]", any);
 }
 
 test "forcedToolOpener: the XML dialect commits a call in the template's own spelling" {

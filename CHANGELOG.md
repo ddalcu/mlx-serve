@@ -14,7 +14,7 @@
 ### Fixes
 
 - **Security:** other websites can no longer use your server, saved provider keys cannot be spent from the network, and unattended agent runs stay inside their working folder.
-- **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
+- **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, a required call (`tool_choice`) to NemoChonk or Mistral no longer arrives with empty arguments, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
 - **Requests sent together** no longer fail or break each other's replies.
 - **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
 - **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
