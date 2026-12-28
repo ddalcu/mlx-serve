@@ -1878,7 +1878,7 @@ pub fn mlxErrorIsGpuTimeout(msg: []const u8) bool {
 pub fn drainGpu() void {
     const s = gpuStream();
     defer _ = mlx_stream_free(s);
-    _ = mlx_synchronize(s);
+    check(mlx_synchronize(s)) catch {};
 }
 
 /// True when an error is latched and `pred` holds for its message; the latch stays.
