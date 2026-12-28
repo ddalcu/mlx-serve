@@ -46,6 +46,31 @@ pub fn requiredMediaMarker(model_type: []const u8) ?[]const u8 {
     return null;
 }
 
+/// In a model directory from a pull's first file to its last: a pull cut between files leaves no `.partial`.
+pub const PULL_MARKER = ".pull-incomplete";
+
+/// A file still only `.partial`, or `pull`'s marker over missing weights. The marker alone proves nothing:
+/// the app finishes a cut pull and leaves it behind.
+pub fn halfPulled(io: std.Io, dir: std.Io.Dir) bool {
+    var weights: u32 = 0;
+    var shards: u32 = 0; // the N of `model-00001-of-N.safetensors`
+    var folders = false; // a media pack's weights sit in them, out of sight here
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .directory and entry.name[0] != '.') {
+            folders = true;
+        } else if (std.mem.cutSuffix(u8, entry.name, ".partial")) |final| {
+            _ = dir.statFile(io, final, .{}) catch return true;
+        } else if (std.mem.cutSuffix(u8, entry.name, ".safetensors")) |stem| {
+            weights += 1;
+            const of = std.mem.lastIndexOf(u8, stem, "-of-") orelse continue;
+            shards = @max(shards, std.fmt.parseInt(u32, stem[of + "-of-".len ..], 10) catch 0);
+        }
+    }
+    _ = dir.statFile(io, PULL_MARKER, .{}) catch return false;
+    return weights < shards or (weights == 0 and !folders);
+}
+
 /// Models a transcription leans on that serve no request of their own: the
 /// forced aligner and the speaker diarizer.
 pub fn isTranscriptionCompanion(model_type: []const u8) bool {
@@ -605,6 +630,13 @@ fn tryAddModel(
         };
     };
     errdefer if (model_type.len > 0) allocator.free(model_type);
+
+    // A GGUF repo lists by its finished files: a cut second quant leaves the first one servable.
+    if (!std.mem.eql(u8, model_type, "gguf") and halfPulled(io, sub)) {
+        log.info("[discovery] skip {s}: unfinished download (pull it again to resume)", .{name});
+        allocator.free(model_type);
+        return true;
+    }
 
     // An incomplete media pack stays invisible, like any half-pulled
     // download (see `requiredMediaMarker`).
@@ -2239,6 +2271,41 @@ test "discovery skips an incomplete media pack (media model_type without its mar
 
     try testing.expectEqual(@as(usize, 1), result.models.len);
     try testing.expectEqualStrings("ddalcu/h3-complete", result.models[0].id);
+}
+
+test "discovery skips a half-pulled checkpoint" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const files = [_][]const u8{
+        // `pull` cut in its only weight file, between two shards, and an app download cut in its second shard.
+        "org/pull-cut/.pull-incomplete", "org/pull-cut/model.safetensors.partial",
+        "org/pull-between/.pull-incomplete", "org/pull-between/model-00001-of-00002.safetensors",
+        "org/app-cut/model-00001-of-00002.safetensors", "org/app-cut/model-00002-of-00002.safetensors.partial",
+        // Still whole: a cut `pull` the app then finished (its marker stays), a file fetched again beside its
+        // finished copy, and a GGUF whose second quant was cut.
+        "org/app-finished/.pull-incomplete", "org/app-finished/model-00001-of-00002.safetensors",
+        "org/app-finished/model-00002-of-00002.safetensors",
+        "org/media-finished/.pull-incomplete", "org/media-finished/transformer/model.safetensors",
+        "org/refetch/model.safetensors", "org/refetch/model.safetensors.partial",
+        "org/gguf/.pull-incomplete", "org/gguf/m-Q4_K_M.gguf", "org/gguf/m-Q8_0.gguf.partial",
+    };
+    for (files) |f| {
+        try tmp.dir.createDirPath(io, std.fs.path.dirname(f).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "0123" });
+        var cfg: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&cfg, "{s}/config.json", .{std.fs.path.dirname(f).?}), .data = "{\"model_type\":\"qwen3\"}" });
+    }
+
+    var result = try discoverModelsInDir(io, testing.allocator, tmp.dir, "/root");
+    defer result.deinit();
+
+    try testing.expectEqual(@as(usize, 4), result.models.len);
+    try testing.expectEqualStrings("org/app-finished", result.models[0].id);
+    try testing.expectEqualStrings("org/gguf", result.models[1].id);
+    try testing.expectEqualStrings("org/media-finished", result.models[2].id);
+    try testing.expectEqualStrings("org/refetch", result.models[3].id);
 }
 
 test "probeModelDir refuses an incomplete media pack by name" {

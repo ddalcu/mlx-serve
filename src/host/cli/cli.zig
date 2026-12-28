@@ -465,8 +465,7 @@ fn fileSizeAt(io: std.Io, dir_path: []const u8, rel: []const u8) ?u64 {
     return st.size;
 }
 
-/// In a model directory from a pull's first file to its last: a pull cut between files leaves no `.partial`.
-const PULL_MARKER = ".pull-incomplete";
+const PULL_MARKER = model_discovery.PULL_MARKER;
 /// Held locked by the one pull writing a directory: two curls resuming one `.partial` interleave their bytes.
 /// Never deleted, so every pull locks the same file.
 const PULL_LOCK = ".pull.lock";
@@ -871,6 +870,8 @@ fn printModelRow(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, di
     defer if (abs) |a| allocator.free(a);
     const kind_label: []const u8 = blk: {
         const a = abs orelse break :blk "?";
+        // As discovery decides it, so `list` never offers what `/v1/models` leaves out.
+        if (!model_discovery.isGgufModelPath(io, a) and model_discovery.halfPulled(io, dir.*)) break :blk "incomplete";
         const kind = model_discovery.classifyModelPath(io, allocator, a) orelse break :blk "?";
         break :blk kind.label();
     };
@@ -1575,6 +1576,28 @@ test "cli: list shows a split quant in its quant folder, and an org of split rep
     try testing.expectEqual(@as(usize, 2), try listTree(io, testing.allocator, &w, &root, "/nonexistent"));
     for ([_][]const u8{ "huihui-ai/X-GGUF ", "org2/flat-GGUF " }) |name| {
         try testing.expect(std.mem.indexOf(u8, w.buffered(), name) != null);
+    }
+}
+
+test "cli: list marks a half-pulled checkpoint incomplete, not a GGUF with one quant cut" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "org/cut");
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/cut/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/cut/model.safetensors.partial", .data = "x" });
+    try tmp.dir.createDirPath(io, "org/gguf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/gguf/m-Q4_K_M.gguf", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/gguf/m-Q8_0.gguf.partial", .data = "x" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try testing.expectEqual(@as(usize, 2), try listTree(io, testing.allocator, &w, &tmp.dir, root));
+    var lines = std.mem.tokenizeScalar(u8, w.buffered(), '\n');
+    while (lines.next()) |line| {
+        try testing.expectEqual(std.mem.startsWith(u8, line, "org/cut "), std.mem.indexOf(u8, line, "incomplete") != null);
     }
 }
 
