@@ -13,8 +13,9 @@ what sets the voice: `base` clones a clip (ECAPA-TDNN speaker encoder, plus its 
 
 ## Request contract
 `input` (or `text`), `ref_audio` (base64 24 kHz mono PCM16 WAV: clones on a checkpoint with a speaker encoder; an
-unusable one (bad base64, undecodable WAV, under 0.1 s or over 30 s, no speaker encoder) is a named 400, empty or absent = the plain
-voice), `ref_text` (what `ref_audio` says: the talker continues the clip, delivery included; a named 400 without
+unusable one (bad base64, undecodable WAV, under 0.1 s, no speaker encoder) is a named 400, empty or absent = the plain
+voice; without `ref_text` only its first 30 s are read, since the app sends a chosen clip whole), `ref_text` (what
+`ref_audio` says: the talker continues the clip, delivery included; a named 400 over 30 s, without
 `ref_audio` or on a pack with no `encoder.*` in `speech_tokenizer/`), `warm_only` (embed + cache
 `ref_audio` without synthesizing, and its codes with `ref_text`; answers `{"warmed":true,"cache":"hit"|"miss"}`, a hit
 only when all of it was cached; 8 clips, least recently used out), `language` (a `talker_config.codec_language_id` name, any case, dialects
