@@ -39,6 +39,7 @@ Next door: prefix cache `cache/AGENTS.md`, spec decode `spec/AGENTS.md`, kernels
 - **A Metal OOM is UNCATCHABLE**: refuse by name before the forward. At the working-set edge Metal returns ZEROS before it aborts.
 - **Gates, preflight and commit read ONE estimator** (`estimatePeakResidentBytes` → `gateEstimateBytes`), and a refusal quotes the number it compared (`loadRequirementBytes`).
 - **The registry gate bills what is RESIDENT, not the `.safetensors` sum** (`planEvictionsLocked`: weights or live MLX bytes); a victim frees its hot cache too. A load also unloads idle models to fit free RAM (`makeRoomInRam`).
+- **A second engine is billed at the load gate by its pack** (`enginePackBytes`), not its `load_bytes`: Sushi's is 0, and only the gate reads `--max-resident-mem`. A pack over the cap streams, so idle models leave and it is not refused (`load_streams`). Guard: `an engine pack's cold load is billed under --max-resident-mem`.
 - **KV is billed per CACHING layer at the arch's own K/V widths** (`kvBytesPerToken` ← `attnCacheLayerCount`; sliding rings in `slotFixedKvBytes`). The stored and the scored width are two parameters (`prefillScoreHeadDim`).
 - **The prefill working set includes the arch's own streams** (`prefillStreamBytesPerToken`) plus `PREFILL_RUNTIME_FLOOR_BYTES`; a lazily copied side-channel state must be NAMED in the cadence eval (`evalCadencePoint`).
 - **A bill follows its buffer**: price what the arch reads (`prefillAttnKeys`, `prefillFfnWidth`), once per slot when the buffer is per slot.

@@ -324,6 +324,8 @@ pub const LoadedModel = struct {
     cache_leaves: std.atomic.Value(u64) = .init(0),
     /// This load fits under the cap only once old prompts leave (`planEvictionsLocked`), which its own thread does.
     load_yields: bool = false,
+    /// Set by the load gate for a second engine's pack bigger than the memory cap: the cap never refuses it.
+    load_streams: bool = false,
     /// Estimated bytes reserved against `ModelRegistry.reserved_bytes` while
     /// this entry is mid-load (`.loading`). Lets concurrent loaders see this
     /// pending allocation in the budget gate so two loads can't both pass and
@@ -1322,6 +1324,10 @@ pub const ModelRegistry = struct {
 
             // Over the model cap alone, only a model that takes a slot frees one.
             const victim = self.pickLruEvictable(exclude_id, mem_ok) orelse {
+                if (count_ok) if (loading) |e| if (e.load_streams) {
+                    e.load_yields = false;
+                    return n; // every idle model is out, and a streaming load goes on
+                };
                 // Can't satisfy the caps — roll back every marking we made.
                 for (out[0..n]) |v| self.unmarkEvictingLocked(v);
                 return null;

@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
 const resident = @import("resident.zig");
+const pack_index = @import("pack_index.zig");
 const shard_mod = @import("shard.zig");
 const pd = @import("../util/pack_dir.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
@@ -671,6 +672,11 @@ pub fn isVisionWeightKey(key: []const u8) bool {
 /// Stored bytes of the embedded MTP tensors, from shard headers alone; a tensor counts in the shard the index gives it.
 pub fn mtpWeightBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) u64 {
     return matchingTensorBytes(io, allocator, model_dir, isMtpWeightKey);
+}
+
+/// Stored bytes of the n-gram table (`pack_index.embeddedTensorName`), from shard headers alone.
+pub fn embeddedTableBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) u64 {
+    return matchingTensorBytes(io, allocator, model_dir, pack_index.embeddedTensorName);
 }
 
 /// Stored bytes of the vision tensors gated by `load_vision`, from shard headers alone.

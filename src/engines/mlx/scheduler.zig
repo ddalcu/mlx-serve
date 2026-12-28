@@ -147,6 +147,7 @@ const mlxActiveBytes = @import("runtime/preflight.zig").mlxActiveBytes;
 const pleTableBill = @import("runtime/preflight.zig").pleTableBill;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
+const enginePackBytes = @import("runtime/preflight.zig").enginePackBytes;
 const declineAccel = @import("runtime/preflight.zig").declineAccel;
 pub const loadRequirementBytes = @import("runtime/preflight.zig").loadRequirementBytes;
 
@@ -956,8 +957,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| return preloadFailed(self, entry, err)
     else
         null;
-    const discovered_bytes = entry.bytes_on_disk;
-    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, if (mlx_text) .mlx_text else if (engine_bills) .engine else .disk);
+    const discovered_bytes = if (engine_bills) enginePackBytes(self.allocator, self.io, entry.path) else entry.bytes_on_disk;
+    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
     // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
     if (validated_model_bytes) |billed| if (@import("runtime/preflight.zig").accelOverCap(self.io, owned.config, billed, self.registry.max_resident_mem)) {
         if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;
@@ -1007,7 +1008,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // Estimate post-load bytes (see `gateEstimateBytes` for why a media
         // entry cannot be billed by its directory's size).
         const estimated: u64 = gateEstimateBytes(media_peak, gate_model_bytes, owned.config.num_hidden_layers, owned.config.hidden_size) +
-            pleTableBill(self.io, owned.config, gate_model_bytes orelse 0);
+            // The n-gram table on the GPU is MLX's arm; an engine reads its own from disk.
+            (if (engine_bills) 0 else pleTableBill(self.io, owned.config, gate_model_bytes orelse 0));
 
         // Reserve this load's estimate BEFORE planning eviction, so a
         // concurrent loader sees the pending allocation in its own gate.
@@ -1015,6 +1017,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // (one's bytes not yet committed at markReady), both skip eviction,
         // and oversubscribe GPU memory → Metal OOM → process crash.
         self.registry.reserveLoadLocked(entry, estimated);
+        // An engine streams a pack bigger than the cap: idle models leave for it, and the cap does not refuse it.
+        entry.load_streams = engine_bills and loadExceedsMemCap(estimated, self.registry.max_resident_mem);
 
         // Evict LRU victims until both caps hold for this reservation
         // (multi-victim). On failure — every other resident model is pinned
@@ -1026,7 +1030,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
             // idle server the cause is always the static cap (#126), and
             // the flag that moves it is not otherwise discoverable.
             const gb = 1024.0 * 1024.0 * 1024.0;
-            if (loadExceedsMemCap(estimated, self.registry.max_resident_mem)) {
+            const over_alone = !entry.load_streams and loadExceedsMemCap(estimated, self.registry.max_resident_mem);
+            if (over_alone) {
                 log.err("Refusing to load {s}: needs ~{d:.2} GB, more than --max-resident-mem {d:.2} GB on its own, so unloading other models cannot help. Raise the cap.\n", .{
                     entry.id,
                     @as(f64, @floatFromInt(estimated)) / gb,
@@ -1048,7 +1053,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
                 self.registry.max_resident_models,
                 @as(f64, @floatFromInt(self.registry.max_resident_mem)) / gb,
             });
-            if (!loadExceedsMemCap(estimated, self.registry.max_resident_mem)) if (self.registry.keptResidentLocked()) |kept|
+            if (!over_alone) if (self.registry.keptResidentLocked()) |kept|
                 log.err("  {s} is idle but kept resident (keep_resident in model-settings.json), so it was not unloaded for {s}.\n", .{ kept.id, entry.id });
             self.registry.markUnloadedLocked(entry); // releases the reservation
             self.registry.mutex.unlock(self.io);
@@ -1520,6 +1525,104 @@ test "a load refused for memory leaves the registry unlocked and the entry unloa
     try t.expectEqual(model_registry_mod.LoadState.unloaded, cold.state);
     try t.expectEqual(@as(u32, 0), cold.refcount.load(.acquire));
     try t.expectEqual(@as(u64, 0), reg.reserved_bytes);
+}
+
+test "an engine pack's cold load is billed under --max-resident-mem: idle models leave, its n-gram table stays on disk" {
+    const t = std.testing;
+    const io = t.io;
+    const loader = @import("../../host/plugins/loader.zig");
+    const Str = @import("../../abi/common.zig").Str;
+    const gib: u64 = 1 << 30;
+
+    // An engine plugin that serves the folder `engine-pack`.
+    var table: u8 = 0;
+    const names = [_]Str{.of("engine-pack")};
+    const manifest: @import("../../abi/dylib.zig").Manifest = .{ .name = .of("toy_engine"), .kind = .engine, .mlx = .{}, .table = &table, .fixture = undefined, .fixture_free = undefined, .models = .of(&names) };
+    const state = loader.process.get();
+    const saved = state.*;
+    defer state.* = saved;
+    var plugins: [1]loader.Plugin = undefined;
+    state.* = .{ .set = .{ .plugins = .initBuffer(&plugins) } };
+    state.set.plugins.appendAssumeCapacity(.{ .path = "toy.dylib", .manifest = &manifest, .sha256 = @splat('0') });
+
+    const shard = struct {
+        fn write(dir: std.Io.Dir, name: []const u8, tensor: []const u8, bytes: u64) !void {
+            var buf: [256]u8 = undefined;
+            const header = try std.fmt.bufPrint(buf[8..], "{{\"{s}\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[0,{d}]}}}}", .{ tensor, bytes, bytes });
+            std.mem.writeInt(u64, buf[0..8], header.len, .little);
+            const f = try dir.createFile(std.testing.io, name, .{});
+            defer f.close(std.testing.io);
+            try f.writeStreamingAll(std.testing.io, buf[0 .. 8 + header.len]);
+            try f.setLength(std.testing.io, 8 + header.len + bytes);
+        }
+    };
+    const ngram = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+
+    // Qwen4 with the n-gram table in a file of its own, which MLX's `--ple-gpu` arm would bill.
+    const qwen4_exp =
+        \\{"model_type":"qwen4_exp","vocab_size":1,"ple_layer_ids":[2],"ple_embed_dim":64,"ngram_size":3,
+        \\ "heads_per_ngram":1,"ngram_vocab_size_base":2,"make_ngram_vocab_size_divisible_by":6,"split_ngram_parts":3}
+    ;
+    const ple = ple_gpu.pleGpu();
+    const saved_ple = ple.mode;
+    defer ple.mode = saved_ple;
+    ple.mode = .on;
+
+    // A 24 GiB cap with an idle 10 GiB model resident.
+    const cases = [_]struct { config: []const u8 = "{\"model_type\":\"qwen4_moe\"}", trunk: u64, ngram_table: u64 = 0, table_file: u64 = 0, idle: model_registry_mod.LoadState }{
+        .{ .trunk = 16 * gib, .idle = .evicting }, // does not fit beside the idle model
+        .{ .trunk = 64 * gib, .idle = .evicting }, // larger than the cap: the engine streams it, so it loads
+        .{ .trunk = 8 * gib, .ngram_table = 40 * gib, .idle = .ready }, // the table is read from disk
+        .{ .config = qwen4_exp, .trunk = 8 * gib, .table_file = 40 * gib, .idle = .ready }, // nor is MLX's GPU copy billed
+    };
+    for (cases) |c| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "engine-pack");
+        var pack = try tmp.dir.openDir(io, "engine-pack", .{});
+        defer pack.close(io);
+        try pack.writeFile(io, .{ .sub_path = "config.json", .data = c.config });
+        try pack.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"{{ messages }}\"}" });
+        try pack.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
+        try shard.write(pack, "trunk.safetensors", "trunk.weight", c.trunk);
+        if (c.ngram_table > 0) {
+            try pack.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"trunk.weight\":\"trunk.safetensors\",\"" ++ ngram ++ "\":\"ngram.safetensors\"}}" });
+            try shard.write(pack, "ngram.safetensors", ngram, c.ngram_table);
+        }
+        if (c.table_file > 0) {
+            const f = try pack.createFile(io, "ngram_table.bin", .{});
+            defer f.close(io);
+            try f.setLength(io, c.table_file);
+        }
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = pbuf[0..try pack.realPath(io, &pbuf)];
+
+        var reg = try ModelRegistry.init(t.allocator, io, null, 4, 24 * gib, null);
+        defer reg.deinit();
+        const idle = try reg.registerStub("idle", "idle", 10 * gib);
+        reg.mutex.lockUncancelable(io);
+        reg.markReadyLocked(idle, 10 * gib);
+        reg.mutex.unlock(io);
+        _ = try reg.registerStub("cold", path, null);
+
+        var sch: Scheduler = undefined;
+        sch.allocator = t.allocator;
+        sch.io = io;
+        sch.registry = reg;
+        sch.gguf_ctx_size = 0;
+        sch.mtp_enabled = false;
+        sch.ane = false;
+        sch.ane_slots = 0;
+        sch.no_drafter = true;
+        sch.primary_model_dir = "";
+        sch.drafter_dir = "";
+        sch.queue_mu = .init;
+        // No inference thread: a load the gate admits ends at the queue.
+        sch.shutdown = .init(true);
+
+        try t.expectError(error.Shutdown, ensureLoadedOnce(&sch, "cold"));
+        try t.expectEqual(c.idle, idle.state);
+    }
 }
 
 test "a load step the host ran short on, or one that lost the claim, leaves the model's entry alone" {

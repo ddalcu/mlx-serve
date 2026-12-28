@@ -113,7 +113,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     const model_bytes = try fitAccel(sch, params, params.resident_model_bytes orelse blk: {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
-        break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, .mlx_text).?;
+        break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
     });
     const declined = ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane));
     const served_prior = params.entry.served;
