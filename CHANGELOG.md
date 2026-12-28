@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Tool calls no longer arrive with empty arguments** on Qwen3.5-style models at default settings (a regression since the last release).
 - **One request that fails while several are being read together no longer breaks the replies already streaming.**
 - **Vulkan (Linux): mixture-of-experts models route with MLX's own ops**, matching the other backends' numbers.
 - **Several machines can share a prefix cache through Valkey or Redis** (`--prefix-cache-valkey`, trusted networks only): a prompt one has already processed starts much faster on another.
