@@ -913,6 +913,41 @@ test "plugin native drafter: a sampled round's finish leaves the committed rows 
     }
 }
 
+// Bar: a sampled round keeps nothing past the thinking closer under a split thinking temperature.
+test "plugin native drafter: a sampled round stops at the thinking closer under a split thinking temperature" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var b: proof.Served = undefined;
+    // A seed whose greedy stream does not repeat.
+    try b.open(.{ .quantized = true }, 0x9a87);
+    defer b.close();
+    const a = testing.allocator;
+    var want: [8]u32 = undefined;
+    try decode(&b.xfm, false, false, want.len, &.{}, &want);
+    oracle = .{ .want = &want, .prompt_len = 6 };
+    defer oracle = .{};
+    open_verify = .{ .drafts = 3 };
+    b.xfm.plugin.?.table = &sampled_table;
+    b.xfm.config.plugin.?.parsed.spec.native_stages = 1;
+    b.xfm.config.plugin.?.parsed.spec.native_block = 4;
+    try b.xfm.resetCache();
+    var tok: Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    const closer = want[1];
+    var bound: @import("../../../sdk/request/forced.zig").ThinkBound = .{ .budget = std.math.maxInt(u32), .opener_id = null, .closer_id = closer, .forced = &.{}, .in_think = true };
+    // Sampled, but min_p 1 leaves only the argmax, so a right draft is always kept.
+    var gen = try Generator.initWithOptions(std.Io.Threaded.global_single_threaded.io(), a, &b.xfm, &tok, &prompt, 16, .{ .temperature = 0.6, .thinking_temperature = 0.9, .min_p = 1.0, .think_bound = &bound, .seed = 3 }, &.{}, .{ .mtp_enabled = true });
+    defer gen.deinit(a);
+    try testing.expect(gen.dspark_stochastic);
+    try testing.expectEqual(want[0], gen.next_token_id);
+    gen.dspark_pol = null;
+    trunk = .{ .x = &b.xfm, .ctx = &gen.ctx };
+    const res = (try gen.nextDspark(a)) orelse return error.TestUnexpectedStop;
+    defer a.free(res.tokens);
+    try testing.expectEqualSlices(u32, want[0..1], res.tokens);
+    try testing.expectEqual(closer, gen.next_token_id);
+}
+
 // Bar: a round that commits more than it left in the cache fails the request instead of reading a short history.
 test "plugin native drafter: a round that appends less than it commits fails" {
     var b: proof.Served = undefined;

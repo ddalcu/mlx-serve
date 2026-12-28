@@ -43,11 +43,7 @@ fn mtpRoundBoundary(
     if (stop_prefix.stop) |token| log.debug("[mtp-stop] accepted EOS token={d} accepted={d}->{d}\n", .{ token, raw_accepted, stop_prefix.accepted });
     var accepted = stop_prefix.accepted;
     var boundary_token: ?u32 = stop_prefix.stop;
-    if (self.thinkingTempBoundary(t1, drafts[0..accepted])) |idx| {
-        accepted = @intCast(idx);
-        boundary_token = drafts[idx];
-    }
-    if (self.toolOpenerCut(drafts[0..accepted])) |idx| {
+    if (self.draftCut(t1, drafts[0..accepted])) |idx| {
         accepted = @intCast(idx);
         boundary_token = drafts[idx];
     }
