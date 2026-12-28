@@ -250,7 +250,7 @@ test "the default-level log lines never carry the API key either" {
     }
     const models = try a.alloc(lan_mod.PeerModel, 1);
     models[0] = .{ .id = try a.dupe(u8, "gemma"), .entry_json = try a.dupe(u8, "{}") };
-    l.installPeer("studio", .{ 127, 0, 0, 1 }, 1, models, false, .{});
+    l.installPeer("studio", .{ 127, 0, 0, 1 }, 1, models, .none, .{});
     var sv: [2]std.posix.fd_t = undefined;
     try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
     var conn: Conn = undefined;
