@@ -70,7 +70,8 @@ pub fn probe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callco
     return true;
 }
 
-fn dirSafetensorsBytes(io: std.Io, dir: []const u8) u64 {
+/// The weight bytes a load of `dir` bills (`loadBytes`).
+pub fn dirSafetensorsBytes(io: std.Io, dir: []const u8) u64 {
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return 0;
     defer d.close(io);
     var total: u64 = 0;

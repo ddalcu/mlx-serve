@@ -3107,3 +3107,6 @@
 "%lld rule" = "%lld 条规则";
 "%lld rules" = "%lld 条规则";
 "Invalid" = "无效";
+"Run %@ on Splash?" = "用 Splash 运行 %@？";
+"Splash, a second engine for Apple Silicon, needs the DFlash2 draft model %@ (%@ download).\n\nDraft license: %@.\n\nUntil then this model runs on MLX. Model Settings can switch it back to MLX at any time." = "Splash 是面向 Apple 芯片的第二个引擎，需要 DFlash2 草稿模型 %@（下载 %@）。\n\n草稿模型许可证：%@。\n\n在此之前，该模型运行在 MLX 上。可随时在模型设置中切换回 MLX。";
+"Keep MLX" = "继续用 MLX";

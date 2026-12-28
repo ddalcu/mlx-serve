@@ -12,6 +12,10 @@ const log = @import("../../sdk/util/log.zig");
 const glp = @import("../../sdk/weights/glp.zig");
 const lora = @import("../../sdk/weights/lora.zig");
 const splash_families = @import("../../engines/splash/families.zig");
+const splash_engine = @import("../../engines/splash/engine.zig");
+const preflight = @import("../../engines/mlx/runtime/preflight.zig");
+const model_settings = @import("../registry/model_settings.zig");
+const env = @import("../../env.zig");
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const cold_load = @import("../../engines/mlx/runtime/cold_load.zig");
 const metrics_mod = @import("../metrics/metrics.zig");
@@ -27,7 +31,7 @@ pub fn table(kind: Kind) ?*const abi.Engine {
         .llama => if (build_options.llama_engine) &@import("../../engines/llama/engine.zig").table else null,
         .ane => &@import("../../engines/ane/engine.zig").table,
         .sushi => @import("sushi.zig").table(),
-        .splash => &@import("../../engines/splash/engine.zig").table,
+        .splash => &splash_engine.table,
     };
 }
 
@@ -73,9 +77,13 @@ pub const SplashAsk = struct {
 pub const SplashPick = union(enum) {
     /// The caller frees `draft`.
     takes: struct { family: splash_families.Family, draft: []u8 },
+    /// Everything fits, but no draft is on disk and none was named.
+    needs_draft: splash_families.Family,
     /// Why not.
     declines: []const u8,
 };
+
+pub const DraftOffer = splash_families.DraftOffer;
 
 /// One rule for the load and for `/v1/models`. Automatic mode also leaves to MLX (or the Neural Engine) what
 /// Splash lacks: `--ane`, a cluster, GLP and LoRA.
@@ -94,8 +102,52 @@ pub fn splashPick(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, config_js
     if (ask.drafter) |d| if (d.len == 0) return .{ .declines = "Splash needs a DFlash2 draft and the drafter is off" };
     const family = splash_families.matchDir(io, gpa, dir, config_json) orelse return .{ .declines = "Splash does not serve this architecture or quantization" };
     if (!ask.available(io, gpa)) return .{ .declines = "Splash needs macOS 26.4+ on an M3 or later and its bundled binary" };
-    const draft = splash_families.findDraft(io, gpa, family, dir, ask.drafter, ask.roots) orelse return .{ .declines = "no matching DFlash2 draft on disk" };
+    const draft = splash_families.findDraft(io, gpa, family, dir, ask.drafter, ask.roots) orelse
+        return if (ask.drafter == null) .{ .needs_draft = family } else .{ .declines = "no matching DFlash2 draft on disk" };
     return .{ .takes = .{ .family = family, .draft = draft } };
+}
+
+/// The ask a load of `dir` makes on this launch with the model's settings `ov`.
+pub fn launchSplashAsk(dir: []const u8, ov: *const model_settings.Override) SplashAsk {
+    const l = @import("../http/server.zig").launch();
+    return .{
+        .setting = ov.splashChoice(),
+        .launch_on = l.splash,
+        .ane = ov.aneChoice() orelse l.ane,
+        .drafter = launchDrafter(dir, ov.drafter),
+        .roots = l.modelRoots(),
+    };
+}
+
+/// `family`'s draft for the pack at `dir`, only where the load preflight would pass with it in `capacity` bytes: a
+/// download that could not move the pack to Splash is not offered.
+pub fn fittingOffer(io: std.Io, family: splash_families.Family, dir: []const u8, capacity: u64) ?DraftOffer {
+    const offer = family.draftOffer() orelse return null;
+    const need = splash_engine.dirSafetensorsBytes(io, dir) + offer.bytes;
+    return if (preflight.memInsufficientForLoad(need, capacity)) null else offer;
+}
+
+/// What the load preflight could grant Splash on this Mac with nothing else resident (0 = unknown, never too small).
+pub fn splashCapacity(resident_cap: u64) u64 {
+    return splashBudget(preflight.loadGpuLimit(), resident_cap, 0);
+}
+
+/// The draft `/v1/models` offers for the pack at `dir`: Splash would take it with that draft on disk.
+pub fn splashOffer(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, ask: SplashAsk, capacity: u64) ?DraftOffer {
+    if (!ask.available(io, gpa)) return null; // spares a Mac without Splash the config read
+    switch (splashPick(io, gpa, dir, "", ask)) {
+        .needs_draft => |family| return fittingOffer(io, family, dir, capacity),
+        .takes => |t| gpa.free(t.draft),
+        .declines => {},
+    }
+    return null;
+}
+
+/// The one line a load logs when only the missing draft keeps the pack on MLX.
+pub fn missingDraftNote(buf: []u8, dir: []const u8, offer: DraftOffer) []const u8 {
+    return std.fmt.bufPrint(buf, "[splash] {s}: using MLX, not Splash: its DFlash2 draft is not on disk. For Splash run `mlx-serve pull {s}` ({d:.1} GB) and load the model again. Draft license: {s}", .{
+        dir, offer.repo, @as(f64, @floatFromInt(offer.bytes)) / 1e9, offer.license,
+    }) catch "[splash] using MLX: the DFlash2 draft is not on disk";
 }
 
 /// The drafter a load of `dir` takes on this launch with the model's `setting`: "" = none, null = find one.
@@ -381,12 +433,79 @@ test "splashPick: a setting pins it; automatic mode yields to what Splash lacks"
             testing.allocator.free(t.draft);
             try testing.expect(c.takes);
         },
-        .declines => try testing.expect(!c.takes),
+        .needs_draft, .declines => try testing.expect(!c.takes),
     };
     // A launch's GLP vector or LoRA adapter leaves the automatic choice to MLX.
     lora.setLaunch(model, .{ .path = "/adapters/pi" }, &.{});
     defer lora.setLaunch("", null, &.{});
     try testing.expect(splashPick(io, testing.allocator, model, cfg, auto) == .declines);
+}
+
+test "splashOffer: only a pack that lacks nothing but its draft is offered one" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "model");
+    const cfg = "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"model_type\":\"qwen4_moe_text\",\"hidden_size\":2048,\"num_hidden_layers\":40,\"num_experts\":256,\"vocab_size\":248320}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/config.json", .data = cfg });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const model = try std.fs.path.joinZ(testing.allocator, &.{ base, "model" });
+    defer testing.allocator.free(model);
+    // Nowhere this test does not own holds a draft.
+    const home = env.override(.HOME, model.ptr);
+    defer home.restore();
+    const hub = env.override(.HF_HUB_CACHE, model.ptr);
+    defer hub.restore();
+
+    const Can = struct {
+        fn yes(_: std.Io, _: std.mem.Allocator) bool {
+            return true;
+        }
+        fn no(_: std.Io, _: std.mem.Allocator) bool {
+            return false;
+        }
+    };
+    const auto: SplashAsk = .{ .setting = null, .launch_on = true, .ane = false, .drafter = null, .available = Can.yes };
+    const big: u64 = 256 << 30;
+    try testing.expectEqualStrings("incoai/Qwen4-35B-A3B-DFlash2", splashOffer(io, testing.allocator, model, auto, big).?.repo);
+    var pinned = auto;
+    pinned.setting = true;
+    try testing.expect(splashOffer(io, testing.allocator, model, pinned, big) != null);
+    var mlx = auto;
+    mlx.setting = false;
+    var off = auto;
+    off.launch_on = false;
+    var no_drafter = auto;
+    no_drafter.drafter = "";
+    var named = auto;
+    named.drafter = "/nowhere/draft";
+    var old_mac = auto;
+    old_mac.available = Can.no;
+    for ([_]SplashAsk{ mlx, off, no_drafter, named, old_mac }) |ask|
+        try testing.expect(splashOffer(io, testing.allocator, model, ask, big) == null);
+
+    // Nor is one offered on a Mac the preflight would refuse with it: the oQ4e pack's size (sparse), in a 48 GB
+    // Mac's working set and then a 64 GB Mac's.
+    {
+        const weights = try tmp.dir.createFile(io, "model/model.safetensors", .{});
+        defer weights.close(io);
+        try weights.setLength(io, 35_215_477_491);
+    }
+    try testing.expect(splashOffer(io, testing.allocator, model, auto, 36 << 30) == null);
+    try testing.expect(splashOffer(io, testing.allocator, model, auto, 48 << 30) != null);
+
+    // With the draft on disk there is nothing left to offer.
+    try tmp.dir.createDirPath(io, "model/drafter");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/drafter/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/drafter/model.safetensors", .data = "x" });
+    try testing.expect(splashOffer(io, testing.allocator, model, auto, big) == null);
+}
+
+test "missingDraftNote: names MLX, the pull command and the license" {
+    var buf: [512]u8 = undefined;
+    const note = missingDraftNote(&buf, "/m/q4", splash_families.Family.qwen4_35b.draftOffer().?);
+    try testing.expectEqualStrings("[splash] /m/q4: using MLX, not Splash: its DFlash2 draft is not on disk. For Splash run `mlx-serve pull incoai/Qwen4-35B-A3B-DFlash2` (0.8 GB) and load the model again. Draft license: Apache 2.0: commercial use allowed; keep its license and notices if you redistribute it", note);
 }
 
 test "splashBudget: what the OS grants, within what --max-resident-mem leaves" {

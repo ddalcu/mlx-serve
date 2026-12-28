@@ -53,7 +53,24 @@ pub const Family = enum {
             .flint => &.{"incoai/Flint-DFlash2"},
         };
     }
+
+    /// The draft to offer a pack that has none: `draftRepos()[0]`, its license as Hugging Face states it and its
+    /// download size. Null where no draft was seen loading.
+    pub fn draftOffer(self: Family) ?DraftOffer {
+        const apache = "Apache 2.0: commercial use allowed; keep its license and notices if you redistribute it";
+        const license: []const u8, const bytes: u64 = @as(struct { []const u8, u64 }, switch (self) {
+            .qwen4_35b => .{ apache, 790_630_903 },
+            .qwen38_27b => .{ apache, 3_849_112_936 },
+            .qwen36_35b => .{ apache, 1_052_819_737 },
+            .muse_glimmer_30b => .{ "Apache 2.0 with Meta's Muse Glimmer Usage Policy: no unlawful, military or weapons use; 18+", 5_544_365_263 },
+            .qwen38_flash_next, .qwen35_122b, .inkling2_mini, .flint => return null,
+        });
+        return .{ .repo = self.draftRepos()[0], .license = license, .bytes = bytes };
+    }
 };
+
+/// What `/v1/models` and the load warning name when a pack lacks only its draft.
+pub const DraftOffer = struct { repo: []const u8, license: []const u8, bytes: u64 };
 
 const Device = enum(u8) { unchecked, served, declined };
 
@@ -778,6 +795,15 @@ test "families: matches Qwen4-35B, Qwen3.8-27B, Muse-Glimmer and rejects STQ / u
     try testing.expectEqual(@as(?Family, null), matchConfigObject(try parseObj(a,
         \\{"model_type":"qwen3_5","text_config":{"model_type":"qwen3_5_text","hidden_size":1024,"num_hidden_layers":28,"vocab_size":248320}}
     )));
+}
+
+test "families: a draft is offered only where one was seen loading, from the repo the lookup searches first" {
+    try testing.expectEqualStrings("incoai/Qwen4-35B-A3B-DFlash2", Family.qwen4_35b.draftOffer().?.repo);
+    for (std.enums.values(Family)) |f| if (f.draftOffer()) |o| {
+        try testing.expectEqualStrings(f.draftRepos()[0], o.repo);
+        try testing.expect(o.bytes > 100 << 20 and std.mem.startsWith(u8, o.license, "Apache 2.0"));
+    };
+    for ([_]Family{ .qwen38_flash_next, .qwen35_122b, .inkling2_mini, .flint }) |f| try testing.expect(f.draftOffer() == null);
 }
 
 test "families: findDraft respects off, explicit path, and search roots; createAssembly round-trips" {

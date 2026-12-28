@@ -561,6 +561,8 @@ struct ModelInfo {
     var engines: [String] = []
     /// `stream_experts`: the routed experts Model Settings can stream from SSD; nil when the pack cannot.
     var expertBank: ExpertBank? = nil
+    /// `splash_draft`: the download that would move this pack to Splash; nil when none would.
+    var splashDraft: SplashDraftOffer? = nil
 
     /// Whether this LAN-mirrored entry serves `capability` — the tray
     /// empty-state and the "On Your Network" pickers count through this, not

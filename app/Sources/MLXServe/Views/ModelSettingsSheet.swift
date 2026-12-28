@@ -620,24 +620,14 @@ struct ModelSettingsSheet: View {
             self.error = "Could not write model-settings.json: \(error.localizedDescription)"
             return
         }
-        switch plan {
-        case .saveOnly:
-            break
-        case .refresh:
-            await server.refreshModels()
-        case .restart:
-            server.stop()
-            server.start(modelPath: appState.selectedModelPath, options: appState.serverOptions)
-        case .reload:
-            reloading = true
-            defer { reloading = false }
-            do {
-                try await server.unloadModel(id: live!.name)
-                _ = try await server.loadModel(id: request.path, setDefault: request.path == appState.selectedModelPath)
-            } catch {
-                self.error = "Saved, but the reload failed: \(error.localizedDescription)"
-                return
-            }
+        let plan = plan
+        reloading = plan == .reload
+        defer { reloading = false }
+        do {
+            try await appState.apply(plan, resident: live?.name ?? "", path: request.path)
+        } catch {
+            self.error = "Saved, but the reload failed: \(error.localizedDescription)"
+            return
         }
         dismiss()
     }

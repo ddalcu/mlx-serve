@@ -155,6 +155,8 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 
 On M3 and later with macOS 26.4+, a model of a supported family (Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B, Muse-Glimmer 1.5) with its DFlash2 draft on disk runs on Splash. Splash refuses these with a 400 that names the feature: JSON mode and JSON schemas (`response_format`, Ollama `format`), a forced `tool_choice`, `logprobs`, video and audio input, and embeddings. To use them, run the model on MLX: pick `MLX (GPU)` in the app's Model Settings (`"engine": "mlx"` in `model-settings.json`), or start the server with `--no-splash`.
 
+Without the draft the model runs on MLX. When Splash would fit this Mac's memory with it (the load preflight counts the whole pack and the draft, so Qwen4-35B oQ4e needs a 64 GB Mac), then for Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B and Muse-Glimmer 1.5 the load logs the `mlx-serve pull` command and the draft's license, the model's `/v1/models` row carries `splash_draft` (`repo`, `license`, `bytes`), and the app offers the download. Nothing is downloaded unasked. The drafts are Apache 2.0; Muse-Glimmer's also falls under Meta's Muse Glimmer Usage Policy.
+
 ## Ollama API
 
 `/api/chat`, `/api/generate`, `/api/tags`, `/api/show`, `/api/ps`, `/api/embed`, `/api/pull` speak the Ollama wire (NDJSON streaming, tool calls with object arguments, `thinking`, `format` JSON schemas, `name:latest` model names), so the whole Ollama client ecosystem works against mlx-serve unchanged — point Raycast, Obsidian, Enchanted, Open WebUI, `ollama-python`/`js` at `http://localhost:11234` where they had `http://localhost:11434`.

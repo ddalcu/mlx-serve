@@ -266,6 +266,8 @@ pub const LoadedModel = struct {
     served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
     /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits); answered once, like the claim.
     engines: ?u8 = null,
+    /// The DFlash2 draft that would move this pack to Splash (`models.refreshStubs`).
+    splash_offer: ?@import("../engines/served.zig").DraftOffer = null,
 
     /// A media pack served through its plugin table (`media_jobs/plugin/served.zig`), whatever its modality. When
     /// non-null the MLX/llama fields stay null; freed FIRST in deinit/unloadResident (it owns the bulk of the GPU

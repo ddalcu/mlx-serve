@@ -22,7 +22,8 @@ const model_settings_mod = @import("../registry/model_settings.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
 const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
-const EngineKind = @import("../engines/served.zig").Kind;
+const served = @import("../engines/served.zig");
+const EngineKind = served.Kind;
 const media_mod = @import("../media_jobs/gen.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
 const metrics = @import("../status.zig");
@@ -688,25 +689,31 @@ pub fn refreshStubs(allocator: std.mem.Allocator, io: std.Io, registry: *ModelRe
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Pack = struct { path: []const u8, gguf: bool, ready: bool };
+    const Pack = struct { id: []const u8, path: []const u8, gguf: bool, ready: bool, offer: ?served.DraftOffer = null };
     var packs = std.ArrayList(Pack).empty;
     {
         registry.mutex.lockUncancelable(io);
         defer registry.mutex.unlock(io);
         var it = registry.entries.valueIterator();
         while (it.next()) |e| try packs.append(a, .{
+            .id = try a.dupe(u8, e.*.id),
             .path = try a.dupe(u8, e.*.path),
             .gguf = std.mem.eql(u8, e.*.arch_hint, "gguf") and !(e.*.mlx_gguf_claim orelse false),
             .ready = e.*.state == .ready,
         });
     }
-    for (packs.items) |p| {
+    for (packs.items) |*p| {
         _ = stubMeta(io, a, p.path);
-        if (p.ready) continue;
         var ov = request_model.g_model_aliases.overrideFor(io, a, p.path);
         defer ov.deinit(a);
-        served_stub.refresh(io, a, p.path, p.gguf, &ov);
+        if (!p.gguf) p.offer = served.splashOffer(io, a, p.path, served.launchSplashAsk(p.path, &ov), served.splashCapacity(registry.max_resident_mem));
+        if (!p.ready) served_stub.refresh(io, a, p.path, p.gguf, &ov);
     }
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    for (packs.items) |p| if (registry.entries.get(p.id)) |e| {
+        e.splash_offer = p.offer;
+    };
 }
 
 /// `/v1/models`' "machine" (behind the API key, unlike `/health`): the OS, the device model
@@ -1381,6 +1388,45 @@ test "input_modalities renders resident video weights and native unloaded capabi
     entry.state = .unloaded;
     try refreshStubs(a, io, reg);
     try expect_modalities(a, io, entry, &.{ "text", "image", "video" });
+}
+
+test "a row offers the Splash draft a pack lacks, only while this launch would take it" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"model_type\":\"qwen4_moe_text\",\"hidden_size\":2048,\"num_hidden_layers\":40,\"num_experts\":256,\"vocab_size\":248320}}" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    const env = @import("../../env.zig");
+    const home_z = try a.dupeSentinel(u8, path, 0);
+    defer a.free(home_z);
+    const home = env.override(.HOME, home_z.ptr);
+    defer home.restore();
+    const hub = env.override(.HF_HUB_CACHE, home_z.ptr);
+    defer hub.restore();
+    // A Mac that runs Splash, whatever this one is.
+    const device = &@import("../../engines/splash/families.zig").process.get().device;
+    const saved = device.load(.acquire);
+    defer device.store(saved, .release);
+    device.store(.served, .release);
+    const launch_splash = &http_server.launch().splash;
+    defer launch_splash.* = true;
+
+    const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStubWithArch("q4", path, 0, "qwen4_moe");
+    for ([_]bool{ true, false }) |on| {
+        launch_splash.* = on;
+        try refreshStubs(a, io, reg);
+        const json = try renderModelEntry(a, io, entry, null);
+        defer a.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        const offer = parsed.value.object.get("splash_draft");
+        if (!on) try testing.expect(offer == null) else try testing.expectEqualStrings("incoai/Qwen4-35B-A3B-DFlash2", offer.?.object.get("repo").?.string);
+    }
 }
 
 /// A row's `input_modalities`, loaded or not: text, then what the model reads besides.

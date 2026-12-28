@@ -250,6 +250,16 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     });
     const fam, const draft_path = switch (pick) {
         .takes => |p| .{ p.family, p.draft },
+        .needs_draft => |family| {
+            var note: [1024]u8 = undefined;
+            const offer = served_mod.fittingOffer(sch.io, family, params.model_dir, served_mod.splashCapacity(sch.registry.max_resident_mem));
+            if (explicit) {
+                log.err("[splash] {s}: no matching DFlash2 draft on disk{s}{s}\n", .{ params.model_dir, if (offer != null) "; mlx-serve pull " else "", if (offer) |o| o.repo else "" });
+                return error.EngineProbeRefused;
+            }
+            if (offer) |o| log.warn("{s}\n", .{served_mod.missingDraftNote(&note, params.model_dir, o)});
+            return false;
+        },
         .declines => |why| {
             if (explicit) {
                 log.err("[splash] {s}: {s}\n", .{ params.model_dir, why });

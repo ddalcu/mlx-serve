@@ -64,13 +64,7 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
         const splash = served.table(.splash).?;
         const launch_cfg = @import("../http/server.zig").launch();
         var v: abi.Verdict = .{};
-        const pick = served.splashPick(io, a, path, "", .{
-            .setting = ov.splashChoice(),
-            .launch_on = launch_cfg.splash,
-            .ane = ov.aneChoice() orelse launch_cfg.ane,
-            .drafter = served.launchDrafter(path, ov.drafter),
-            .roots = launch_cfg.modelRoots(),
-        });
+        const pick = served.splashPick(io, a, path, "", served.launchSplashAsk(path, ov));
         if (pick == .takes) {
             a.free(pick.takes.draft);
             in.runtime = .outside;

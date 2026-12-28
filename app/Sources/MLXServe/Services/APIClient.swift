@@ -310,7 +310,8 @@ class APIClient {
             agentBudget: AgentBudget.parse(first["agent_budget"]),
             modality: first["modality"] as? String,
             engines: first["engines"] as? [String] ?? [],
-            expertBank: ExpertBank.parse(first["stream_experts"])
+            expertBank: ExpertBank.parse(first["stream_experts"]),
+            splashDraft: SplashDraftOffer.parse(first["splash_draft"])
         )
     }
 
