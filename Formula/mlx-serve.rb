@@ -52,6 +52,9 @@ class MlxServe < Formula
              "#{bin}/mlx-serve"
     end
 
+    # Sushi's engine is dlopened as @rpath/libsushi_engine.dylib, which -change cannot repoint.
+    system "install_name_tool", "-add_rpath", libexec.to_s, "#{bin}/mlx-serve"
+
     # Re-sign after rpath patching (hardened runtime invalidates on modification)
     system "codesign", "--force", "--sign", "-", "#{libexec}/libmlxc.dylib"
     system "codesign", "--force", "--sign", "-", "#{bin}/mlx-serve"

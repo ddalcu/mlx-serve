@@ -444,6 +444,9 @@ for f in ("Formula/mlx-serve.rb", "Casks/mlx-serve.rb"):
 formula = open("Formula/mlx-serve.rb").read()
 check(re.search(r'"@rpath/libmlx\.dylib",\s*"#\{libexec\}/libmlx\.dylib",\s*"#\{bin\}/mlx-serve"', formula),
       "formula repoints the binary's @rpath/libmlx.dylib into libexec")
+# Sushi's dylib is dlopened as @rpath/libsushi_engine.dylib, which no -change can repoint.
+check(re.search(r'"-add_rpath",\s*libexec\.to_s,\s*"#\{bin\}/mlx-serve"', formula),
+      "formula gives the binary an rpath to libexec for the dylibs it dlopens")
 
 # ── Only a pull request may build below ReleaseFast: linux-assets and windows-assets attach what the push and
 # dispatch runs built.
