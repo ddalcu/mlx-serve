@@ -475,7 +475,7 @@ pub fn pleAdvanceSerial(st: *const qwen4_mod.Qwen4State, entry: *SSMCacheEntry, 
     return prev;
 }
 
-/// Minimum chunk width to run the host PLE table gather asynchronously behind the preceding layer or chunk.
+/// Minimum chunk width to run the host PLE table gather asynchronously behind the preceding layer.
 pub const PLE_PREFETCH_MIN_TOKS: c_int = 256;
 
 /// Single-slot async host PLE gather for `runQwen4LayerPass` (`layer_major`).

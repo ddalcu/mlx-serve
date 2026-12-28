@@ -1557,7 +1557,7 @@ test "qwen4_exp served: stream_experts matches resident across greedy, MTP, grou
 }
 
 test "qwen4_exp served: layer-major takes the prefetched PLE gather and matches the synchronous one" {
-    // Bar: chunks of 256+ tokens take the prefetch, logits and PLE history bit-equal to the synchronous gather.
+    // Bar: a wide first chunk takes the prefetch, logits and PLE history bit-equal to the synchronous gather.
     if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const p = try Pair.openStreamed(.q4, 43, .{ .sign_head = true }, .{ .rows = 3 });
     defer p.close();
@@ -1597,7 +1597,7 @@ test "qwen4_exp served: layer-major takes the prefetched PLE gather and matches 
     try testing.expectEqual(takes, ple.ple_prefetch_takes);
     const got = try g.adopt(try x.forwardQwen4LayerMajor(&pre.ctx, ids, &spans, null, &.{}, null));
     try x.evalAndSettleStreamed(&.{got});
-    try testing.expectEqual(takes + 2, ple.ple_prefetch_takes);
+    try testing.expectEqual(takes + 1, ple.ple_prefetch_takes);
     try ops.expectBitEqual(got, want);
     for (sync.ssm, pre.ssm) |s, q| {
         try testing.expectEqual(s.ple_prev_valid, q.ple_prev_valid);

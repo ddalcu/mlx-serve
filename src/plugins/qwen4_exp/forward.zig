@@ -834,7 +834,7 @@ fn runQwen4LayerPass(
     const si = qwen4Standin();
     const multi = opts.layer_major;
     const concat_chunks = nc > 1;
-    // Overlap host PLE table reads across layer 0 (chunk 0) and consecutive layer-1 chunks when CPU PLE is active.
+    // Chunk 0's host PLE gather runs behind layer 0's eval. Later chunks build lazily, with nothing to run behind.
     var ple_pf: ?ple_mod.PlePrefetch = null;
     defer if (ple_pf) |*pf| pf.deinit();
     if (multi and ctx.batch_slots == null and !ctx.ple_defer) if (self.qwen4) |st| {
@@ -872,10 +872,6 @@ fn runQwen4LayerPass(
                     null;
                 const add = try self.pleForward(ctx, h_chunks[ci], id_chunks[ci], pw, entry, layer_idx, opts.batch, len_c, pref_emb);
                 defer _ = mlx.mlx_array_free(add);
-                if (ple_pf) |*pf| if (pf.layer_idx == layer_idx and ci + 1 < nc and lens[ci + 1] >= ple_mod.PLE_PREFETCH_MIN_TOKS) {
-                    const next_prev = ple_mod.plePrevOf(entry, self.qwen4.?.hash.eos);
-                    try pf.start(self, id_chunks[ci + 1], next_prev, ci + 1, lens[ci + 1], abs_starts[ci + 1]);
-                };
                 var h_ple = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_add(&h_ple, h_chunks[ci], add, self.s));
                 _ = mlx.mlx_array_free(h_chunks[ci]);
