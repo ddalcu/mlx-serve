@@ -2205,6 +2205,8 @@ fn registerVerify(set: *kc.Set) !void {
 
 const ksrc = @import("../../../mlx/kernels.zig").source;
 const gqn = @import("gather_qmm_nax.zig");
+const gqs = @import("gather_qmm_simd.zig");
+const simd_launch = metal.Launch{ .name = "msv_gqmm_simd", .inputs = &gqs.inputs, .outputs = &.{"y"}, .source = gqs.source, .tg_bytes = 0, .offline = false, .min_gen = 16 };
 const hc_prefill = @import("../hc/hc_prefill.zig");
 const nax_header = gqn.NAX_HEADER;
 const nax_mapped_header = nax_header ++ ksrc("kernels/moe/gather_qmm_nax_mapped_header.metal");
@@ -2296,7 +2298,7 @@ const NaxScan = struct {
     }
 
     pub fn geometry(self: *const NaxScan, shape: Shape) ?metal.Geometry {
-        if (shape.rows == 0 or self.ne > 2048 or (shape.n != 4 and shape.n != 64 and shape.n != 96 and shape.n != 128)) return null;
+        if (shape.rows == 0 or self.ne > 2048 or (shape.n != 4 and shape.n != 32 and shape.n != 64 and shape.n != 96 and shape.n != 128)) return null;
         var g = metal.Geometry{ .grid = .{ 1024, 1, 1 }, .tg = .{ 1024, 1, 1 } };
         g.out(&.{@intCast(4 * self.maxTiles(shape))}, .uint32);
         g.out(&.{1}, .uint32);
@@ -2386,6 +2388,16 @@ const GqmmNax = struct {
         return .{ .rig = metal.Rig.init(a), .launch = &nax_launches[@backingInt(kind)], .kind = kind, .ne = ne, .banks = .{ bank, bank } };
     }
 
+    fn initSimd(a: std.mem.Allocator, kind: NaxKind) GqmmNax {
+        var case = init(a, kind, .affine, 4, 64, 8);
+        case.launch = &simd_launch;
+        return case;
+    }
+
+    fn isSimd(self: *const GqmmNax) bool {
+        return self.launch == &simd_launch;
+    }
+
     pub fn deinit(self: *GqmmNax) void {
         const a = self.rig.a;
         self.rig.deinit();
@@ -2401,9 +2413,10 @@ const GqmmNax = struct {
         return if (self.kind == .paired) 2 else 1;
     }
 
-    /// Routed rows: the shape's rows, or four a token through the row map (a top-4 routing).
+    /// A mapped projection routes each token to eight SIMD or four NAX experts.
     fn routed(self: *const GqmmNax, shape: Shape) usize {
-        return if (self.kind == .mm) shape.rows else 4 * shape.rows;
+        if (self.kind == .mm) return shape.rows;
+        return shape.rows * @as(usize, if (self.isSimd()) gqs.routes else 4);
     }
 
     fn planAt(self: *const GqmmNax, shape: Shape) gqn.Plan {
@@ -2412,6 +2425,20 @@ const GqmmNax = struct {
 
     pub fn geometry(self: *const GqmmNax, shape: Shape) ?metal.Geometry {
         if (shape.rows == 0 or shape.n % 32 != 0 or shape.k % 32 != 0 or shape.k % self.banks[0].aff.gs != 0) return null;
+        if (self.isSimd()) {
+            const paired = self.kind == .paired;
+            if (!gqs.projectionFits(self.routed(shape), shape.k, shape.n)) return null;
+            const threads: c_int = if (paired) 64 else 32;
+            const rows: c_int = @intCast(self.routed(shape));
+            const n: c_int = @intCast(shape.n);
+            const mt = naxMaxTiles(self.routed(shape), self.ne, gqs.bm);
+            var g = metal.Geometry{ .grid = .{ threads, @intCast(shape.n / 32), @intCast(mt) }, .tg = .{ threads, 1, 1 } };
+            g.out(if (paired) &.{ rows, n } else &.{ rows, 1, n }, .bfloat16);
+            g.int("K", shape.k);
+            g.int("N", shape.n);
+            g.flag("GU", paired);
+            return g;
+        }
         const p = self.planAt(shape);
         const mt: c_int = @intCast(naxMaxTiles(self.routed(shape), self.ne, @intCast(p.bm)));
         const n: c_int = @intCast(shape.n);
@@ -2441,7 +2468,7 @@ const GqmmNax = struct {
     }
 
     pub fn prepare(self: *GqmmNax, shape: Shape, fill: spec.Fill, seed: u64) !bool {
-        if (!device_mod.naxAvailable()) return error.NaxOnly;
+        if (!self.isSimd() and !device_mod.naxAvailable()) return error.NaxOnly;
         if (self.geometry(shape) == null) return false;
         const a = self.rig.a;
         self.shape = shape;
@@ -2484,11 +2511,11 @@ const GqmmNax = struct {
         const rows: c_int = @intCast(self.m);
         // The ids are input 0 of the rig (the wrapper's and the baseline's); the kernel reads them through the tiles.
         _ = try rig.input(.uint32, &.{rows}, self.ids);
-        const p = self.planAt(shape);
-        const mt = naxMaxTiles(self.m, self.ne, @intCast(p.bm));
+        const bm: usize = if (self.isSimd()) gqs.bm else @intCast(self.planAt(shape).bm);
+        const mt = naxMaxTiles(self.m, self.ne, bm);
         const tiles = try a.alloc(u32, 4 * mt);
         defer a.free(tiles);
-        const tc = hostTiles(self.ids, self.ne, @intCast(p.bm), mt, tiles);
+        const tc = hostTiles(self.ids, self.ne, bm, mt, tiles);
         const tf = try a.alloc(f64, tiles.len);
         defer a.free(tf);
         for (tf, tiles) |*o, v| o.* = @floatFromInt(v);
@@ -2522,6 +2549,14 @@ const GqmmNax = struct {
     }
 
     pub fn run(self: *GqmmNax) !void {
+        if (self.isSimd()) {
+            const x = self.args;
+            const inputs = if (self.kind == .paired)
+                x[0..9].* ++ .{ x[10], x[11] }
+            else
+                x[0..4].* ++ x[1..4].* ++ .{ x[4], x[5], x[3], x[4] };
+            return self.rig.launch(self.launch, self.geometry(self.shape).?, &inputs);
+        }
         try self.rig.launch(self.launch, self.geometry(self.shape).?, self.args[0..self.n_args]);
     }
 
@@ -2666,6 +2701,16 @@ const GqmmNax = struct {
 };
 
 const nax_rule = "integer ids in, integer tiles out: no non-finite value exists; at the extremes (every row on the first or the last expert) the tiles stay exact";
+
+fn registerSimd(set: *kc.Set) !void {
+    const a = set.a;
+    const gather = "MLX gather_qmm (sorted rhs indices)";
+    const chain = "take (the row map) -> " ++ gather ++ " for gate and up -> sigmoid -> multiply -> multiply";
+    try set.add(NaxScan, .init(a, 256), .{ .name = "gather_qmm_simd tile scan", .accum = .none, .depth = routeDepth, .out = .f32, .nan = .{ .stated = nax_rule }, .served = &.{ .{ .rows = 1024, .n = gqs.bm, .k = 1 }, .{ .rows = 7080, .n = gqs.bm, .k = 1 } } }, null);
+    // MLX uses sorted gather at four assignments per expert. The rig has eight experts.
+    try set.add(GqmmNax, .initSimd(a, .paired), .{ .name = "gather_qmm_simd paired bf16 (4-bit g64)", .g16s = true, .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = chain, .tiles = .{ .{ .size = gqs.bm, .min = 4 }, .{}, .{} }, .served = &.{ .{ .rows = 128, .n = 512, .k = 2048 }, .{ .rows = 129, .n = 512, .k = 2048 } } }, null);
+    try set.add(GqmmNax, .initSimd(a, .mm), .{ .name = "gather_qmm_simd down bf16 (4-bit g64)", .g16s = true, .accum = .f32, .depth = gqDepth, .out = .bf16, .replaces = gather, .tiles = .{ .{ .size = gqs.bm, .min = 32 }, .{}, .{} }, .served = &.{ .{ .rows = 1024, .n = 2048, .k = 512 }, .{ .rows = 1032, .n = 2048, .k = 512 } } }, null);
+}
 
 fn registerNax(set: *kc.Set) !void {
     const a = set.a;
@@ -3174,6 +3219,7 @@ pub fn register(set: *kc.Set) !void {
     try registerFp4(set);
     try registerRouter(set);
     try registerVerify(set);
+    try registerSimd(set);
     try registerNax(set);
     try registerInt8(set);
     try registerStream(set);
@@ -3499,6 +3545,181 @@ test "kernel contract moe: each verify launch is its wrapper's bytes, the prefil
             _ = mlx.mlx_array_free(x);
         };
         try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{ got.inverse, got.sorted, got.lhs }), ours);
+    }
+}
+
+test "kernel contract moe: SIMD prefill rejects partial banks and invalid row maps" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var rig = metal.Rig.init(a);
+    defer rig.deinit();
+    const s = rig.stream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const scales = try g.zeros(&.{ 256, 512, 32 }, .bfloat16);
+    const out_scales = try g.zeros(&.{ 256, 2048, 8 }, .bfloat16);
+    const gate = moe_affine4.Bank{ .w = try g.zeros(&.{ 256, 512, 256 }, .uint32), .s = scales, .b = scales };
+    const down = moe_affine4.Bank{ .w = try g.zeros(&.{ 256, 2048, 64 }, .uint32), .s = out_scales, .b = out_scales };
+    const gpu = device_mod.device();
+    const precision = @import("../linear/prefill_dq_gemm.zig");
+    const saved = precision.f16_prefill_override;
+    defer precision.f16_prefill_override = saved;
+    precision.f16_prefill_override = false;
+    try std.testing.expect(gqs.banksMatch(gate, gate, down));
+    try std.testing.expect(!gqs.banksMatch(gate, gate, gate));
+    try std.testing.expect(!gqs.banksMatch(gate, .{ .w = gate.w, .s = scales, .b = .{} }, down));
+    for ([_]c_int{ 127, 128, 885, 8192, 8193 }) |n| {
+        const x = try g.zeros(&.{ n, 2048 }, .bfloat16);
+        const ids = try g.zeros(&.{n * 8}, .uint32);
+        const short = try g.zeros(&.{n * 8 - 1}, .uint32);
+        const eligible = gpu.isG16s() and n >= 128 and n <= 8192;
+        try std.testing.expectEqual(eligible, gqs.supportsInputs(s, n, x, ids, ids));
+        precision.f16_prefill_override = true;
+        try std.testing.expect(!gqs.supportsInputs(s, n, x, ids, ids));
+        precision.f16_prefill_override = false;
+        try std.testing.expect(!gqs.supportsInputs(s, n, x, ids, short));
+    }
+}
+
+test "kernel contract moe: SIMD prefill keeps launch checks off G16S without dispatching" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerSimd(&set);
+    try std.testing.expectEqual(3, set.kernels.items.len);
+    const saved = device_mod.device_override;
+    defer device_mod.device_override = saved;
+    for ([_]device_mod.Device{ .{ .gen = 17, .nax = true }, .{ .gen = 16, .apple_suffix = 'g' } }) |gpu| {
+        device_mod.device_override = gpu;
+        var t: kc.gates.Tally = .{};
+        try kc.gates.runAll(a, set.kernels.items[1..], 0xc0de, &t);
+        try std.testing.expectEqual(2, t.skipped);
+        try std.testing.expectEqual(0, t.problems());
+    }
+}
+
+test "kernel contract moe: SIMD prefill only serves affine four-bit weights with groups of 64" {
+    for (std.enums.values(@import("../../quant/params.zig").QuantMode)) |mode| {
+        for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |bits| {
+            for ([_]u32{ 32, 64, 128 }) |gs| {
+                try std.testing.expectEqual(mode == .affine and bits == 4 and gs == 64, gqs.supportsQuant(.{ .mode = mode, .bits = bits, .group_size = gs }));
+            }
+        }
+    }
+}
+
+test "kernel contract moe: SIMD prefill geometry checks tile alignment and index bounds" {
+    const a = std.testing.allocator;
+    var paired = GqmmNax.initSimd(a, .paired);
+    defer paired.deinit();
+    var down = GqmmNax.initSimd(a, .mm);
+    defer down.deinit();
+    // Small projections are valid arithmetic even below the full-layer dispatch crossover.
+    try std.testing.expect(paired.geometry(.{ .rows = 1, .n = 512, .k = 2048 }) != null);
+    try std.testing.expect(paired.geometry(.{ .rows = 128, .n = 128, .k = 256 }) != null);
+    try std.testing.expect(paired.geometry(.{ .rows = 128, .n = 512, .k = 2048 }) != null);
+    try std.testing.expect(paired.geometry(.{ .rows = 8193, .n = 512, .k = 2048 }) == null);
+    try std.testing.expect(down.geometry(.{ .rows = 1024, .n = 2048, .k = 512 }) != null);
+    try std.testing.expect(down.geometry(.{ .rows = 65537, .n = 2048, .k = 512 }) == null);
+    try std.testing.expect(down.geometry(.{ .rows = 1024, .n = 128, .k = 256 }) != null);
+    try std.testing.expect(paired.geometry(.{ .rows = 128, .n = 0, .k = 256 }) == null);
+    try std.testing.expect(down.geometry(.{ .rows = 128, .n = 96, .k = 0 }) == null);
+    try std.testing.expect(paired.geometry(.{ .rows = 128, .n = 48, .k = 256 }) == null);
+    try std.testing.expect(down.geometry(.{ .rows = 128, .n = 128, .k = 96 }) == null);
+    try std.testing.expect(paired.geometry(.{ .rows = 128, .n = 8192, .k = 8192 }) == null);
+    try std.testing.expect(down.geometry(.{ .rows = 65536, .n = 32, .k = 131072 }) == null);
+}
+
+test "kernel contract moe: SIMD prefill gates 1-4" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!device_mod.device().isG16s()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerSimd(&set);
+    for (set.kernels.items) |k| {
+        if (k.spec.g16s) try std.testing.expectEqual(.pass, try kc.gates.one(a, .nonfinite, k, 0xc0de));
+    }
+    var t: kc.gates.Tally = .{};
+    try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
+    try std.testing.expectEqual(@as(usize, 3), t.passed);
+    try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+fn fullSimdBank(g: *ops.Graph, w: *const [3]mlx.mlx_array) !moe_affine4.Bank {
+    return .{ .w = try g.repeat(w[0], 32, 0), .s = try g.repeat(w[1], 32, 0), .b = try g.repeat(w[2], 32, 0) };
+}
+
+test "kernel contract moe: SIMD prefill matches sorted gather and the shipped tile scan" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!device_mod.device().isG16s()) return error.SkipZigTest;
+    const precision = @import("../linear/prefill_dq_gemm.zig");
+    const saved_precision = precision.f16_prefill_override;
+    defer precision.f16_prefill_override = saved_precision;
+    precision.f16_prefill_override = false;
+    const a = std.testing.allocator;
+    var gu = GqmmNax.initSimd(a, .paired);
+    defer gu.deinit();
+    var down = GqmmNax.initSimd(a, .mm);
+    defer down.deinit();
+    try std.testing.expect(try gu.prepare(.{ .rows = 128, .k = 2048, .n = 512 }, .random, 7));
+    try std.testing.expect(try down.prepare(.{ .rows = 1024, .k = 512, .n = 2048 }, .random, 8));
+    // Each block repeats one reference bank across 32 expert IDs.
+    for ([_]*GqmmNax{ &gu, &down }) |t| {
+        try std.testing.expectEqual(@as(usize, 1024), t.m);
+        for (t.ids, 0..) |*id, i| id.* = @floatFromInt(i / 128);
+        try t.bind();
+    }
+    const s = gu.rig.stream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const x = try g.reshape(gu.args[0], &.{ 128, 2048 });
+    var routes: [1024]u32 = undefined;
+    for (0..8) |block| {
+        const counts: []const usize = switch (block) {
+            0 => &.{ 8, 9, 16, 17, 24, 25, 28, 1 },
+            1 => &.{ 31, 32, 33, 2, 30 },
+            else => &@as([32]usize, @splat(4)),
+        };
+        var start = block * 128;
+        for (counts, (block * 32)..) |count, expert| {
+            @memset(routes[start..][0..count], @intCast(expert));
+            start += count;
+        }
+        try std.testing.expectEqual((block + 1) * 128, start);
+    }
+    const ids = try g.fromSlice(u32, &routes, &.{routes.len});
+    const gate = try fullSimdBank(&g, gu.args[1..4]);
+    const up = try fullSimdBank(&g, gu.args[4..7]);
+    const out = try fullSimdBank(&g, down.args[1..4]);
+    const map = gu.args[11];
+    try std.testing.expect(gqs.supportsInputs(s, 128, x, ids, map) and gqs.banksMatch(gate, up, out));
+    const tiles = try gqn.scanTiles(ids, 1024, 256, gqs.bm, s);
+    defer tiles.deinit();
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (owned.items) |v| _ = mlx.mlx_array_free(v);
+        owned.deinit(a);
+    }
+    const views = (try moe_affine4.bindViews(gate, up, out, &owned, a, s)).?;
+    try std.testing.expectEqual(1, mlx.getShape(views.gate.w)[0]);
+    const pair = gqs.Pair{ .up = views.up, .sig = gu.args[10], .rmap = map };
+    {
+        const saved = device_mod.device_override;
+        defer device_mod.device_override = saved;
+        device_mod.device_override = .{ .gen = 17, .nax = true };
+        try std.testing.expectError(error.UnsupportedDevice, gqs.project(s, x, gate, pair, tiles, 1024));
+    }
+    const act = try g.adopt(try gqs.project(s, x, views.gate, pair, tiles, 1024));
+    const y = try g.adopt(try gqs.project(s, act, views.down, null, tiles, 1024));
+    down.args[0] = try g.expandDims(act, 1);
+    for ([_]*GqmmNax{ &gu, &down }, [_]mlx.mlx_array{ act, y }) |t, result| {
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try t.replaced(), ours);
+        try std.testing.expectEqualSlices(u8, try metal.bytes(result), ours);
     }
 }
 

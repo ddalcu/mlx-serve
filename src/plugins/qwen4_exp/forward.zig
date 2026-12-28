@@ -529,6 +529,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                 if (e.initialized and e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
             };
             try mlx.check(mlx.mlx_eval(vec));
+            try interleaveGroup(self, ctxs[0], gens[0..n], layer_idx + 1, n_layers, eval_cadence);
         }
     }
 
@@ -574,6 +575,21 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
         done += 1;
     }
+}
+
+fn interleaveGroup(self: *Trunk, ctx: *const ForwardCtx, gens: []u64, done: usize, layers: usize, cadence: u32) !void {
+    const point = ctx.group_interleave orelse return;
+    const target = (layers * point.percent + 99) / 100;
+    if (done == layers or done < target or done -| cadence >= target) return;
+    // A pending error belongs to the joint forward, before the decode tick starts.
+    if (mlx.errorPending()) try mlx.checkError();
+    self.fwd_gen = gens[gens.len - 1];
+    point.tick.call(point.tick.ctx);
+    // Nested forwards can replace the trunk's per-forward QSA and RoPE scratch.
+    if (self.fwd_gen != gens[gens.len - 1]) for (gens) |*gen| {
+        self.fwd_gen +%= 1;
+        gen.* = self.fwd_gen;
+    };
 }
 
 const CadenceAction = enum { skip, submit, wait };
@@ -3103,4 +3119,38 @@ test "qwen4 prefill submits intermediate checkpoints but waits at the last layer
     try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 4, 40, 4, false));
     try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 39, 39, 4, true));
     try std.testing.expectEqual(CadenceAction.submit, prefillCheckpoint(4096, 4, 40, 4, true));
+}
+
+test "late prefill: one interior wait yields, a failed prefill consumes its own error" {
+    const Stub = struct {
+        fn tick(p: *anyopaque) void {
+            const t: *Trunk = @ptrCast(@alignCast(p));
+            t.fwd_gen +%= 1;
+        }
+    };
+    var trunk: Trunk = undefined;
+    trunk.fwd_gen = 3;
+    var gens = [_]u64{ 1, 2, 3 };
+    var ctx: ForwardCtx = undefined;
+    ctx.group_interleave = .{ .tick = .{ .ctx = &trunk, .call = Stub.tick }, .percent = 40 };
+    for (1..41) |done| if (done % 4 == 0) {
+        try interleaveGroup(&trunk, &ctx, &gens, done, 40, 4);
+        if (done < 16) try testing.expectEqual(@as(u64, 3), trunk.fwd_gen);
+    };
+    try testing.expectEqualSlices(u64, &.{ 5, 6, 7 }, &gens);
+    try interleaveGroup(&trunk, &ctx, &gens, 4, 4, 4);
+    try testing.expectEqual(@as(u64, 7), trunk.fwd_gen);
+    // Without an earlier solo row, the halfway point balances the live stream's two gaps.
+    ctx.group_interleave.?.percent = 50;
+    var all = [_]u64{ 1, 2, 3, 4, 5, 6, 7 };
+    try interleaveGroup(&trunk, &ctx, &all, 16, 40, 4);
+    try std.testing.expectEqual(@as(u64, 7), trunk.fwd_gen);
+    try interleaveGroup(&trunk, &ctx, &all, 20, 40, 4);
+    try std.testing.expectEqual(@as(u64, 15), trunk.fwd_gen);
+    trunk.fwd_gen = 7;
+    defer mlx.resetFaultChunkForTest();
+    mlx.latchErrorForTest("joint prefill failure");
+    try testing.expectError(error.MlxFailure, interleaveGroup(&trunk, &ctx, &gens, 50, 100, 1));
+    try testing.expect(!mlx.errorPending());
+    try testing.expectEqual(@as(u64, 7), trunk.fwd_gen);
 }

@@ -919,13 +919,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         if (cancelled_prefill) slot.cached_tokens = hot_matched;
         return err;
     };
-    slot.prefill_interleaved_ns = interleave_ctx.decode_ns;
+    slot.prefill_interleaved_ns = interleave_ctx.decode_ns +| if (pr_group) |g| g.decode_ns else 0;
     gen.timeout_ns = slot.timeout_ns;
     gen.logprobs_n = slot.logprobs_n;
     gen.warm = slot.warm;
     if (slot.times_rounds) gen.timeRounds();
 
     slot.legacy_gen = gen;
+    if (pr_group) |g| try g.checkSoloSample();
     // The last chunks' transient is freed AFTER the loop's own per-chunk clear, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top of
     // it. Returned once here at the handover of a long prefill when no batch is decoding.
