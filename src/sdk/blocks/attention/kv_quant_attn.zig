@@ -314,7 +314,7 @@ fn decodeKernel(
     mask_in: mlx.mlx_array,
     sinks_in: ?mlx.mlx_array,
 ) !?mlx.mlx_array {
-    if (!qkvDecKernelEnabled()) return null;
+    if (!mlx.metalKernelsAvailable() or !qkvDecKernelEnabled()) return null; // CUDA and Vulkan read dense
     if (view.isSym8()) return sym8_attn.decodeKernelSym8(s, q, view, scale, mask_mode, mask_in, sinks_in);
     if (!view.has_quant_triple) return null;
     if (!qkvVerifyForced() and mlx.mlx_array_ndim(q) == 4 and mlx.mlx_array_ndim(view.k_triple_q) == 4 and
@@ -671,6 +671,7 @@ pub fn qkvAttnVerifyKernel(
     scale: f32,
     mask_mode: []const u8,
 ) !?mlx.mlx_array {
+    if (!mlx.metalKernelsAvailable()) return null;
     if (view.isSym8()) return sym8_attn.verifyKernelSym8(s, q, view, scale, mask_mode);
     if (!qkvVerifyForced() and view.has_quant_triple and mlx.mlx_array_ndim(q) == 4 and mlx.mlx_array_ndim(view.k_triple_q) == 4) {
         if (qkvMppWins(mlx.getShape(q)[2], mlx.getShape(view.k_triple_q)[2])) {
