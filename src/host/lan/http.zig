@@ -152,7 +152,7 @@ pub fn handleLanProxy(allocator: std.mem.Allocator, stream: *Conn, l: *lan_mod.L
     defer allocator.free(rewritten);
     // A saved key is the host owner's: spent only at an address that proved it holds it, and for this
     // machine and callers the key gate let in, never for a keyless client on the network.
-    const spend = remote.proven and (peerIsLoopback(stream) or http_server.g_api_key != null);
+    const spend = remote.proven and (peerIsThisMachine(stream) or http_server.g_api_key != null);
     const key = if (spend) l.peerKey(allocator, rid.peer) else null;
     defer if (key) |k| allocator.free(k);
     log.info("[lan] proxy {s} {s} -> \"{s}\" @ {d}.{d}.{d}.{d}:{d}\n", .{ method, logSafePath(raw_path), rid.peer, remote.ip4[0], remote.ip4[1], remote.ip4[2], remote.ip4[3], remote.port });
@@ -386,6 +386,7 @@ fn proxiedRequest(client_ip: [4]u8, headers: []const u8, out: []u8) ![]const u8 
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .{ .bytes = client_ip, .port = 5000 } } } }, std.testing.io);
     defer conn.close();
+    conn.forwarded = @import("../http/auth.zig").isForwarded(headers); // the router's stamp
     const th = try std.Thread.spawn(.{}, RecordingPeer.serve, .{&peer});
     const body = "{\"model\":\"gemma@Studio\",\"prompt\":\"END\"}";
     const raw = body[10 .. 10 + "gemma@Studio".len];
@@ -411,6 +412,10 @@ test "lan proxy: a saved peer key is never spent for a keyless client on the net
 
     const local = try proxiedRequest(.{ 127, 0, 0, 1 }, "", &buf);
     try std.testing.expect(std.mem.indexOf(u8, local, "Authorization: Bearer s3cret") != null);
+
+    // Through a reverse proxy on this machine the client is somewhere else.
+    const proxied = try proxiedRequest(.{ 127, 0, 0, 1 }, "X-Forwarded-For: 203.0.113.9\r\n", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, proxied, "s3cret") == null);
 
     // With --api-key set, a network client only gets this far by presenting it.
     http_server.g_api_key = "serving";
