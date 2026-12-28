@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Several machines can share a prefix cache through Valkey or Redis** (`--prefix-cache-valkey`, trusted networks only): a prompt one has already processed starts much faster on another.
 - **Phonon speech runs on the CPU, beside the GPU's work**: a chat with 12 listeners loses about 3% of its speed instead of 14%, and 12 voices at once are spoken twice as fast (M5 Ultra).
 
 - **`pull` no longer resumes a partial file left by the app's multi-connection download**, which could produce a corrupt model.
