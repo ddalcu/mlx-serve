@@ -383,7 +383,7 @@ fn printUsage(io: std.Io) void {
         \\                        8192 past 128K on QSA models; pass 0 to force full).
         \\  --kv-quant <mode>   KV-cache quantization scheme:
         \\                        off (default), 4, 8     — affine group quant (gs=64).
-        \\                        sym8gs16 (sym8, sym_i8) — symmetric INT8 (gs=16, fp16 scales).
+        \\                        sym8gs16 (sym8, sym_i8) — symmetric INT8 (gs=16, fp16 scales), Metal only.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
         \\  --ablation-profiles <dir> --ablation-key-file <path>
@@ -1443,7 +1443,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--kv-quant") and i + 1 < args.len) {
             i += 1;
             if (KVQuantConfig.fromString(args[i])) |cfg| {
-                kv_quant_config = cfg;
+                kv_quant_config = cfg.servable("--kv-quant") orelse std.process.exit(1);
             } else {
                 log.err("--kv-quant: expected one of {{off, 4, 8, sym8gs16}}; got '{s}'\n", .{args[i]});
                 std.process.exit(1);

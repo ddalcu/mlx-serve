@@ -10761,7 +10761,7 @@ test "DiskTier manifestQuant: accepts sym_i8 gs=16 and rejects mismatched bits/g
 }
 
 test "DiskTier sym_i8: persists and restores 4-tensor chunks (k, v, ks, vs) without biases" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const io = std.testing.io;
     const s = mlx.gpuStream();
     var tmp = testing.tmpDir(.{ .iterate = true });

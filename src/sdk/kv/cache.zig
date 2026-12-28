@@ -1954,6 +1954,7 @@ test "KVCache.appendSpans matches per-lane update bit-for-bit across affine 4/8-
     const total_t: c_int = 16;
 
     for (schemes, 0..) |scheme, si| {
+        if (scheme.isSym8() and !mlx.metalKernelsAvailable()) continue; // a Metal append
         for ([_]bool{ false, true }) |sliding| {
             const win: u32 = if (sliding) 16 else 0;
             const ring: u32 = if (sliding) 32 else 0;

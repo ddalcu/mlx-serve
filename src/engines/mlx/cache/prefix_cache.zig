@@ -12335,7 +12335,7 @@ test "prefix cache: the trim's row price is the entry's own bytes divided by its
         kv_quant.KVQuantConfig.affine(4),
         kv_quant.KVQuantConfig.symI8(),
     }) |cfg| {
-        if (cfg.scheme == .sym_i8 and mlx.noGpuBackend()) continue; // its append is a kernel
+        if (cfg.scheme == .sym_i8 and (!mlx.metalKernelsAvailable() or mlx.noGpuBackend())) continue; // a Metal append
         var cache = try KVCache.initWithConfig(testing.allocator, 2, cfg);
         defer cache.deinit();
 

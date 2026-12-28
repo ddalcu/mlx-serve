@@ -2335,7 +2335,7 @@ test "qsaPackedGatherServesView: routes gqa=8 vs gqa=12 and enforces sym_i8 gs=1
 }
 
 test "gatherQsa256SymI8: NAX and non-NAX match F32 reference at Hq=16 (Qwen4-35B) and Hq=24, including QSAFE and probe latch" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const prev_nax = qsa_nax_override;
     const prev_flip = qsa_nax_probe_flip_sym_i8_override;
