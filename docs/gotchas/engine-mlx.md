@@ -856,6 +856,12 @@ Defect: `MLX_SERVE_FORCE_BATCHED=1` at one slot still has `batch == 1`, which ar
 QK-norm gates that real N>1 does not. Fix: `tests/test_batched_equivalence.sh` runs a real two-stream arm and both
 kernels log `[batched] ... engaged (slots=N)`; an arm whose curls did not overlap reports NOT-RUN.
 
+### A speculative handoff can leave an end token outside KV
+When prompt lookup yielded to plain batched decode, Gemma 4 could emit `<turn|>` and count it as output.
+The end token was already sampled, but no pending logits made the batch drain its pipeline. Check every
+unconstrained lookahead before forwarding or committing it. A constrained row forwards its last committed token.
+Guards include `batched tick stops a speculative lookahead` and `test_batched_eos.py`.
+
 ### A plain row in the batched tick skipped the serial step's per-tick guards
 Defect: a plain request decoding beside others ran a repetition loop to `max_tokens` that the same request alone had
 cut (`[loop-stop]`); its `reasoning_budget_tokens` never closed the thought and `tool_choice: required` never forced

@@ -123,19 +123,23 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
                 }
                 if (tok != 0) slot.was_pad_only = false;
                 slot.completion_tokens = gen.completion_tokens;
-                if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
-                    finishSlot(sch, slot, "stop");
-                    continue;
-                }
-                if (slot.completion_tokens >= slot.max_tokens) {
-                    finishSlot(sch, slot, "length");
-                    continue;
-                }
             } else {
                 // checkStop fired on the pipelined lookahead (EOS / pad-run
                 // / max_tokens / timeout); nothing to emit.
                 slot.completion_tokens = gen.completion_tokens;
                 finishSlot(sch, slot, gen.finish_reason);
+                continue;
+            }
+        }
+        // A speculative decoder can hand off a bare lookahead with no pipeline to drain.
+        // Constrained rows forward an already committed token instead.
+        if (gen.sampling.constraint == null) {
+            if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
+                finishSlot(sch, slot, "stop");
+                continue;
+            }
+            if (slot.completion_tokens >= slot.max_tokens) {
+                finishSlot(sch, slot, "length");
                 continue;
             }
         }
@@ -314,21 +318,8 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         gen.next_token_id = @intCast(val);
         if (Planner.enabled()) plannerOutputClock(slot, gen);
 
-        // Stop checks (mirrors Generator.checkStop).
-        if (generate_mod.isEosId(emit, slot.eos_token_ids)) {
-            // Per existing contract, emit IS NOT yielded when it's EOS — the
-            // STOP token comes BEFORE the yield. But here the cache has
-            // already moved past it. The legacy path's checkStop runs on the
-            // NEXT token (it's checked before emit). To preserve that
-            // behavior we emit and then mark finished if `next_token_id` is
-            // EOS (i.e. STOP is the next sampled token, ignored).
-            slot.pushToken(emit);
-            slot.completion_tokens = gen.completion_tokens;
-            // not finished yet; next tick's checkStop on next_token_id ends it
-        } else {
-            slot.pushToken(emit);
-            slot.completion_tokens = gen.completion_tokens;
-        }
+        slot.pushToken(emit);
+        slot.completion_tokens = gen.completion_tokens;
 
         if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
             finishers[n_fin] = .{ .slot = slot, .reason = "stop" };
@@ -510,4 +501,56 @@ test "batched tick: constrained rows stay level with their KV and draw their sol
 fn expectKeyLevel(slot: *const Slot) !void {
     const gen = &slot.legacy_gen.?;
     try std.testing.expectEqual(slot.cache.step, slot.prompt_ids.len + gen.generated_ids.items.len - gen.unforwarded_tail);
+}
+
+test "batched tick stops a speculative lookahead before forwarding, committing or emitting it" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var sv: @import("../plugin/proof.zig").Served = undefined;
+    try sv.open(.{}, 0x5c4e);
+    defer sv.close();
+    var reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("fixture", "/fixture", 1);
+    entry.config = &sv.cfg;
+    entry.transformer = &sv.xfm;
+    defer entry.config = null;
+    defer entry.transformer = null;
+    var sch: Scheduler = undefined;
+    sch.allocator = a;
+    sch.io = io;
+    sch.metrics = null;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    sch.hot_prefix_cache = null;
+    sch.hot_cache_digests = &.{};
+    sch.digest_mu = .init;
+    sch.decode_tick = null;
+
+    const prompt = &[_]u32{ 3, 7, 1, 12, 30, 5 };
+    var tok: @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined;
+    const law = generate_mod.SamplingParams{ .temperature = 0 };
+    var slots: [2]*Slot = undefined;
+    var made: usize = 0;
+    defer for (slots[0..made]) |s| s.deinit();
+    for (&slots, 0..) |*ptr, i| {
+        const eos: []const u32 = if (i == 0) &.{ 1, 106, 50 } else &.{};
+        const s = try Slot.init(a, io, &sv.cfg, .{ .model = entry, .prompt_ids = prompt, .sampling = law, .eos_token_ids = eos, .max_tokens = 8 }, .dense);
+        ptr.* = s;
+        made += 1;
+        s.legacy_gen = try generate_mod.Generator.initWithOptions(io, a, &sv.xfm, &tok, prompt, 8, law, eos, .{ .ctx = s.ctx, .skip_lazy_preforward = true });
+        // A speculative round leaves the next token sampled, outside KV and without pending logits.
+        s.legacy_gen.?.next_token_id = 106;
+    }
+    try runBatchedDecodeTickInner(&sch, &slots);
+    const ended = slots[0];
+    try t.expectEqual(@as(usize, 0), ended.out_buf.items.len);
+    try t.expect(ended.finished);
+    try t.expectEqualStrings("stop", ended.finish_reason);
+    try t.expectEqual(0, ended.completion_tokens);
+    try t.expectEqual(0, ended.legacy_gen.?.generated_ids.items.len);
+    try expectKeyLevel(ended);
+    try t.expectEqualSlices(u32, &.{106}, slots[1].out_buf.items);
+    try expectKeyLevel(slots[1]);
 }

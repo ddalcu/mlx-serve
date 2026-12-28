@@ -201,6 +201,7 @@ Spec decode:
   trade time with each other, and the least tick read the step a quarter short, which prices every round as a loss.
 - **One owner settles the caches after a native drafter's round**, one slot's or a group's (`settleNativeRound`, `NativeDrafter`'s rows rule): the round reports `p0 + n`, every layer that held `p0` rows holds at least that many, the rows past it leave the cache, and `cache.step` and `moe_seq_offset` follow. No other code moves them after a round; a round that breaks the rule fails the request. `Forward.settles_round` tells a plugin the host does it.
 - **A block decoder checks its ENTRY token first** (`generate.tokenStops`, all five); only an ALL-pad generation declines commit (`commitDeclinesPadOnly`); a cancel mid batched tick still RECORDS the row (`batchedTickAction`).
+- **A speculative handoff can have a bare lookahead**. Check an unconstrained row for EOS before the batched forward, even without a pending pipeline.
 - **The token budget is a PRE-COMMIT invariant in every block decoder**; blocks publish through ONE `+= 1` loop.
 - **A spec path that refuses a KV scheme must be gated at LOAD, or implemented**: `compactRows` refused quantized KV mid-decode, so a draft tree under `--kv-quant 8` 500'd the second request. Guard: smoke `drafter_kv8`.
 - **A per-round buffer takes the max over EVERY round producer** (`generate.MAX_ROUND_DRAFTS`: head chain AND prompt lookup; a 14-draft lookup overflowed a `MAX_DEPTH` stash). A segfault on a field nothing writes ⇒ replay on ReleaseSafe.
