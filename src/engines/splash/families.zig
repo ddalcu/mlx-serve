@@ -592,14 +592,8 @@ pub fn prepareVisionImage(allocator: std.mem.Allocator, family: Family, rgb: []c
 }
 
 fn containsVisionKey(buf: []const u8) bool {
-    const needles = [_][]const u8{
-        "\"vision_tower.",
-        "\"visual.",
-        "\"model.visual.",
-        "\"vision_model.",
-        "\"model.vision_tower.",
-    };
-    for (needles) |n| {
+    // Anywhere in a weight name: a pack nests its tower (`language_model.`, `model.`, ...).
+    for ([_][]const u8{ "vision_tower.", "visual.", "vision_model." }) |n| {
         if (std.mem.indexOf(u8, buf, n) != null) return true;
     }
     return false;
@@ -946,6 +940,9 @@ test "families: a declared vision tower without its weights is seen" {
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
     const cfg = "{\"vision_config\":{}}";
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"model.layers.0.w\":\"a\"}}" });
+    try testing.expect(containsVisionKey("{\"weight_map\":{\"language_model.vision_tower.blocks.0.w\":\"a\"}}"));
+    try testing.expect(containsVisionKey("{\"model.visual.patch_embed.w\":{}}"));
+    try testing.expect(!containsVisionKey("{\"model.layers.0.mlp.gate_proj.weight\":{}}"));
     try testing.expect(declaresVision(testing.allocator, .qwen4_35b, cfg));
     try testing.expect(!hasVisionWeights(io, testing.allocator, .qwen4_35b, dir, cfg));
     try testing.expect(!declaresVision(testing.allocator, .flint, cfg));
