@@ -722,7 +722,7 @@ const Nd = struct {
         const dense = c.bits == 16;
         const nw = try rig.input(.bfloat16, &.{ HC, @intCast(dim.h) }, self.nw);
         self.args = .{
-            try rig.input(.bfloat16, &.{ 1, rws, @intCast(dim.k) }, self.x),
+            try rig.input(.bfloat16, if (c.split) &.{ rws, 1, @intCast(dim.k) } else &.{ 1, rws, @intCast(dim.k) }, self.x),
             nw,
             if (c.inj) try rig.input(.bfloat16, &.{ @intCast(dim.k), HC }, self.iw) else nw,
             try rig.input(.float32, &.{1}, &[_]f64{EPS}),
@@ -1434,20 +1434,6 @@ test "kernel contract hc: shared down handles integer stress on its full tile" {
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &tally);
     try std.testing.expectEqual(@as(usize, 4), tally.passed);
     try std.testing.expectEqual(@as(usize, 0), tally.problems());
-}
-
-test "kernel contract hc: shared down launch matches the shipped wrapper" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    if (!@import("../../../mlx/device.zig").device().isG16s()) return error.SkipZigTest;
-    var down = SplitDown.init(std.testing.allocator);
-    defer down.deinit();
-    try std.testing.expect(try down.prepare(SplitDown.shape, .random, 27));
-    try down.run();
-    const cfg = try hd2.downConfig();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const out = try hd2.applyDown(down.rig.stream(), cfg, &down.args);
-    defer _ = mlx.mlx_array_free(out);
-    try std.testing.expectEqualSlices(u8, down.rig.outputBytes(), try metal.bytes(out));
 }
 
 test "kernel contract hc: shared down chain matches the eight-row read" {

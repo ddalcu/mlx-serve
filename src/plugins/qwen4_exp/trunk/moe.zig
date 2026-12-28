@@ -1229,6 +1229,7 @@ pub fn moeDecodeGatherQmvRows(
     const dshape = [_]c_int{ B, D };
     try mlx.check(mlx.mlx_reshape(&x_2d, expert_x, &dshape, 2, self.s));
 
+    const paired = moe_affine4.pairRoutes(batch, seq, gate_qp.bits, gate_qp.group_size) and affine4Eligible(self.config, gate_qp, up_qp, down_qp);
     const act_3d = blk: {
         if (affine4Eligible(self.config, gate_qp, up_qp, null) and
             mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null)
@@ -1237,7 +1238,12 @@ pub fn moeDecodeGatherQmvRows(
             if (xd == .bfloat16 or xd == .float16) {
                 const sigtab = try swigluSigTable(self.s, xd, std.heap.c_allocator);
                 const Bank = moe_affine4.Bank;
-                if (try moe_affine4.gateupRowsForDecode(self.s, x_2d, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, mw.bank_views, inds_u32, sigtab, gate_qp.group_size, self.solo_decode)) |a| break :blk a;
+                const gate = Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b };
+                const up = Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b };
+                if (paired) {
+                    if (try moe_affine4.pairedGateUp(self.s, x_2d, gate, up, mw.bank_views, inds_u32, sigtab)) |a| break :blk a;
+                }
+                if (try moe_affine4.gateupRowsForDecode(self.s, x_2d, gate, up, mw.bank_views, inds_u32, sigtab, gate_qp.group_size, self.solo_decode)) |a| break :blk a;
             }
         }
         break :blk (try gatherQmvGateUpRows(
@@ -1261,7 +1267,15 @@ pub fn moeDecodeGatherQmvRows(
     defer _ = mlx.mlx_array_free(scores_2d);
     const kshape2 = [_]c_int{ B, K };
     try mlx.check(mlx.mlx_reshape(&scores_2d, norm_scores, &kshape2, 2, self.s));
-    const sum_2d = (try gatherQmvDownReduceRows(
+    const paired_sum = if (paired) try moe_affine4.pairedReduce(
+        self.s,
+        act_3d,
+        .{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b },
+        inds_u32,
+        scores_2d,
+        if (shared) |sh| .{ .down = sh.down, .logit = sh.logit } else null,
+    ) else null;
+    const sum_2d = paired_sum orelse (try gatherQmvDownReduceRows(
         self.s,
         act_3d,
         mw.switch_down_w,

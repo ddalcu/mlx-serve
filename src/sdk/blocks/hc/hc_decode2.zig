@@ -101,7 +101,7 @@ fn run(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config,
     }
 }
 
-const Key = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: c_int, dtype: mlx.mlx_dtype, rows: c_int, solo: bool };
+const Key = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: c_int, dtype: mlx.mlx_dtype, rows: c_int, solo: bool, slots: bool = false };
 const Armed = struct {
     key: Key,
     nd: mlx.mlx_fast_metal_kernel_config,
@@ -190,7 +190,8 @@ pub fn read(
 
     const shape = mlx.getShape(x);
     const solo = shape.len >= 3 and shape[0] == 1 and shape[1] == rows;
-    const key = Key{ .solo = solo, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = gs, .dtype = dt, .rows = rows };
+    const slots = shape.len >= 3 and shape[0] == 8 and shape[1] == 1;
+    const key = Key{ .slots = slots, .solo = solo, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = gs, .dtype = dt, .rows = rows };
     if (nd_kernel == null) {
         const ins = [_][*:0]const u8{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in", "dw_q", "dw_s", "dw_b" };
         const outs = [_][*:0]const u8{ "xn_out", "parts_out", "xs_out" };
@@ -281,11 +282,12 @@ pub fn read(
     return .{ .mixed = upmix[0], .inj = inj_out, .stream = stream };
 }
 
-pub fn downConfig() !mlx.mlx_fast_metal_kernel_config {
+fn downConfig() !mlx.mlx_fast_metal_kernel_config {
     return config(&.{.{ 8 * 4 * (256 + 4), .float32 }}, .{ 32 * 256 * 4, 1, 2 }, 256, &.{ .{ "HC", 4 }, .{ "H", 2048 }, .{ "R", 256 }, .{ "GS", 64 } }, .bfloat16);
 }
 
-pub fn applyDown(s: mlx.mlx_stream, cfg: mlx.mlx_fast_metal_kernel_config, inputs: *const [5]mlx.mlx_array) !mlx.mlx_array {
+fn applyDown(s: mlx.mlx_stream, cfg: mlx.mlx_fast_metal_kernel_config, inputs: *const [5]mlx.mlx_array) !mlx.mlx_array {
+    if (!mlx.streamIsGpu(s)) return error.MetalKernelUnavailable;
     if (down_kernel == null) {
         down_kernel = try makeKernel("mlxserve_hc_read_down", &.{ "xn", "inj_in", "dw_q", "dw_s", "dw_b" }, &.{"parts_out"}, DOWN_SOURCE);
         log.info("[qwen4] split hyper-connection down engaged: rows=8 tile=4\n", .{});
@@ -297,7 +299,7 @@ pub fn applyDown(s: mlx.mlx_stream, cfg: mlx.mlx_fast_metal_kernel_config, input
 
 // Normalize each stream once when the extra launch pays for itself in shared down weights.
 fn splitDownRows(d: @import("../../../mlx/device.zig").Device, key: Key) bool {
-    return d.isG16s() and key.rows == 8 and key.hc == 4 and key.h == 2048 and
+    return d.isG16s() and key.slots and key.rows == 8 and key.hc == 4 and key.h == 2048 and
         key.r == 256 and key.inj == 1 and key.bits == 8 and key.gs == 64 and key.dtype == .bfloat16;
 }
 
@@ -326,8 +328,11 @@ test "HC down row parallelism on dual-die NAX for short Qwen4 reads" {
 
 test "HC split down requires eight injected bf16 rows on G16S" {
     const gpu = @import("../../../mlx/device.zig").Device{ .gen = 16, .apple_suffix = 's' };
-    const key = Key{ .hc = 4, .h = 2048, .r = 256, .inj = 1, .wr = 1, .bits = 8, .gs = 64, .dtype = .bfloat16, .rows = 8, .solo = false };
+    const key = Key{ .hc = 4, .h = 2048, .r = 256, .inj = 1, .wr = 1, .bits = 8, .gs = 64, .dtype = .bfloat16, .rows = 8, .solo = false, .slots = true };
     try std.testing.expect(splitDownRows(gpu, key));
+    var verify = key;
+    verify.slots = false;
+    try std.testing.expect(!splitDownRows(gpu, verify));
     try std.testing.expect(!splitDownRows(.{ .gen = 16, .apple_suffix = 'g' }, key));
     try std.testing.expect(!splitDownRows(.{ .gen = 16, .phone = true }, key));
     try std.testing.expect(!splitDownRows(.{ .gen = 17, .nax = true }, key));

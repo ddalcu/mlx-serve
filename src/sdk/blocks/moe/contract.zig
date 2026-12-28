@@ -788,11 +788,6 @@ const Gather = struct {
             .up = if (self.uscale) self.args[self.n_args - 1] else null,
             .clamp = self.limit,
         };
-        if (self.paired and self.kind == .qmv) {
-            const act = try moe_affine4.pairedDown(s, x, .{ .w = b0[0], .s = b0[1], .b = b0[2] }, inds);
-            defer _ = mlx.mlx_array_free(act);
-            return self.rig.bytesOf(&.{act});
-        }
         const y = switch (self.kind) {
             .qmv => try gq.gatherQmvAct(s, x, b0[0], b0[1], b0[2], inds, nb, gsz, self.mode(), self.px, self.act2),
             .gateup => blk: {
@@ -3208,6 +3203,7 @@ pub fn register(set: *kc.Set) !void {
     }
 
     try registerGathers(set);
+    try registerPairedDown(set);
     try registerFp4(set);
     try registerRouter(set);
     try registerVerify(set);
@@ -3235,7 +3231,6 @@ fn registerPairedDown(set: *kc.Set) !void {
 }
 
 fn registerGathers(set: *kc.Set) !void {
-    try registerPairedDown(set);
     const a = set.a;
     // Gate/up projections (one x, top-k 8), the down projection (x per expert), Nemotron's fc1 with ReLU^2.
     const up_served: []const Shape = &.{ .{ .rows = 8, .n = 256, .k = 2048 }, .{ .rows = 6, .n = 512, .k = 1024 } };
@@ -3431,6 +3426,7 @@ test "kernel contract moe: each declared launch is the shipped wrapper's, byte f
     defer set.deinit();
     try registerGathers(&set);
     for (set.kernels.items) |k| {
+        try std.testing.expect(!k.spec.g16s);
         const t: *Gather = @ptrCast(@alignCast(k.ctx));
         // The wrappers pick the lanes per row by device.
         if ((t.kind == .down or t.kind == .down_rows) and t.lpr != @as(usize, @intCast(dr.downredLpr()))) continue;
@@ -3711,4 +3707,30 @@ test "kernel contract moe: paired down and gated sum match solo launches" {
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
     try std.testing.expectEqual(@as(usize, 3), t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+test "kernel contract moe: paired down via the full expert bank matches the declared launches" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!device_mod.device().isG16s()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try registerPairedDown(&set);
+    for (set.kernels.items) |k| {
+        const t: *Gather = @ptrCast(@alignCast(k.ctx));
+        if (t.kind != .down_rows) continue;
+        try std.testing.expect(try t.prepare(k.spec.served[0], .random, 7));
+        try t.run();
+        const s = t.rig.stream();
+        var g = ops.Graph.init(a, s);
+        defer g.deinit();
+        var b = t.bankArgs(0);
+        // Duplicate the sixteen test experts in blocks and route to the last copy.
+        for (&b) |*v| v.* = try g.repeat(v.*, 16, 0);
+        const inds = try g.addScalar(try g.mulScalar(t.indsArg(), 16), 15);
+        const shared: ?moe_affine4.Shared = if (t.shared) .{ .down = t.args[t.n_args - 2], .logit = t.args[t.n_args - 1] } else null;
+        const out = (try moe_affine4.pairedReduce(s, t.args[0], .{ .w = b[0], .s = b[1], .b = b[2] }, inds, t.args[t.n_args - 5], shared)) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(out);
+        try std.testing.expectEqualSlices(u8, t.rig.outputBytes(), try metal.bytes(out));
+    }
 }

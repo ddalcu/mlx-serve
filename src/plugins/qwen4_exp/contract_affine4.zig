@@ -658,13 +658,30 @@ test "kernel contract qwen4_exp: gateupRows matches the multi-row launch bytes" 
             try k.run();
             try std.testing.expectEqualSlices(u8, ours, k.rig.outputBytes());
         }
-        const gu = k.gu;
+        var graph = @import("../../mlx/ops.zig").Graph.init(a, k.rig.stream());
+        defer graph.deinit();
+        var gu = k.gu;
+        if (k.tokens == 8) {
+            // Only nine experts have fan-out. Keep the production bank shape without a large host fixture.
+            for (gu[1..7]) |*bank| {
+                const pad = try graph.repeat(try graph.sliceAxis(bank.*, 0, 0, 1), 247, 0);
+                bank.* = try graph.concat(&.{ bank.*, pad }, 0);
+            }
+        }
         const gate = B{ .w = gu[1], .s = gu[2], .b = gu[3] };
         const up = B{ .w = gu[4], .s = gu[5], .b = gu[6] };
         const y = (try moe_affine4.gateupRows(k.rig.stream(), gu[0], gate, up, null, gu[7], gu[8], GS)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         const got = try k.rig.bytesOf(&.{y});
         try std.testing.expectEqualSlices(u8, got, ours);
+        if (k.tokens == 8) {
+            const result = try moe_affine4.pairedGateUp(k.rig.stream(), gu[0], gate, up, null, gu[7], gu[8]);
+            if (@import("../../mlx/device.zig").device().isG16s()) {
+                const paired = result orelse return error.Declined;
+                defer _ = mlx.mlx_array_free(paired);
+                try std.testing.expectEqualSlices(u8, ours, try k.rig.bytesOf(&.{paired}));
+            } else try std.testing.expect(result == null);
+        }
         if (cfg[2] == 8) {
             const solo = (try moe_affine4.gateupRowsForDecode(k.rig.stream(), gu[0], gate, up, null, gu[7], gu[8], GS, true)) orelse return error.Declined;
             defer _ = mlx.mlx_array_free(solo);
