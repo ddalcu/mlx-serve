@@ -1307,6 +1307,8 @@ const ClusterState = struct {
     last_job_mu: std.atomic.Mutex = .unlocked,
     last_split: [2]u32 = .{ 0, 0 },
     peer_slot: ?Peer = null,
+    /// A join failed once the workers were talking: their hellos are spent, and each waits for the plan.
+    join_failed: bool = false,
     /// Round trips since the last timing line, and their totals (µs): the whole exchange and the
     /// worker's share of it.
     timing: struct { n: u32 = 0, round_us: u64 = 0, worker_us: u64 = 0 } = .{},
@@ -1808,6 +1810,12 @@ fn join() !*Peer {
             log.err("[dist] worker rank {d} {s} {s}: download the same model there, then join again\n", .{ r.rank, if (r.code == MISMATCH) "has another copy of" else "does not have", std.fs.path.basename(g.model) });
             return error.DistWorkerMissingModel;
         }
+        // Read again, a hello never comes: the worker waits on the plan, and both ends would receive forever.
+        if (cluster().join_failed) {
+            log.err("[dist] joining the workers failed earlier; restart this server to form the group again\n", .{});
+            return error.DistJoinFailed;
+        }
+        errdefer cluster().join_failed = true;
         const link = &cluster().joined_link;
         var p: Peer = .{ .link = link.*, .mode = g.mode, .model = g.model, .split = g.split };
         for (1..link.size) |k| {
@@ -4802,6 +4810,37 @@ test "dist N-rank: another host cannot take a connected worker's rank; a gone wo
     defer rv.mu.unlock();
     try rv.bells[1].ring();
     try std.testing.expectEqual(Bell.msg_byte, try next.wait());
+}
+
+// Bar: a join that failed past the first ring is never read again, which would wait on a worker that waits on us.
+test "dist: after a failed join a load fails at once instead of ringing the worker again" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const st = cluster();
+    const saved = .{ st.group, st.joined_link, st.join_failed, st.joined.load(.acquire), st.copies[1].load(.acquire) };
+    defer {
+        st.group = saved[0];
+        st.joined_link = saved[1];
+        st.join_failed = saved[2];
+        st.joined.store(saved[3], .release);
+        st.copies[1].store(saved[4], .release);
+        st.peer_slot = null;
+    }
+    // The read end of a pipe stands for a bell that cannot be rung.
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer for (fds) |fd| {
+        _ = std.c.close(fd);
+    };
+    var link: Link = .{ .group = undefined, .rank = 0, .size = 2 };
+    link.bells[1] = .{ .fd = fds[0] };
+    st.group = .{ .io = std.testing.io, .allocator = std.testing.allocator, .mode = .pipeline, .model = "/m/x", .split = null };
+    st.joined_link = link;
+    st.join_failed = false;
+    st.peer_slot = null;
+    st.copies[1].store(-1, .release);
+    st.joined.store(true, .release);
+    try std.testing.expectError(error.DistPeerGone, join());
+    try std.testing.expectError(error.DistJoinFailed, join());
 }
 
 test "dist N-rank: the watcher names the worker whose bell closed, after reading the others' step times" {
