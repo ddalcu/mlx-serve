@@ -15,6 +15,9 @@ pub fn refused() *Refused {
     return refused_tls.get();
 }
 
+/// How to get what Splash does not serve.
+pub const splash_to_mlx = "To use MLX instead, set this model's engine to \"mlx\" in its settings, or turn Splash off (--no-splash, or Settings → Engines).";
+
 /// The 400 for `refused`: the engine, the feature, the fix.
 pub fn refusalMessage(buf: []u8) []const u8 {
     const r = refused().* orelse return "This model's engine does not serve this request.";
@@ -22,6 +25,7 @@ pub fn refusalMessage(buf: []u8) []const u8 {
     const fix = switch (r.kind) {
         .ane => "Use a GPU model for that.",
         .mlx => "Use a GGUF model for that.",
+        .splash => splash_to_mlx,
         else => "Use an MLX model for that.",
     };
     return std.fmt.bufPrint(buf, "This model runs on {s}, which does not serve {s}. {s}", .{ served_mod.displayName(r.kind), feature(r.cap), fix }) catch
@@ -37,6 +41,9 @@ fn feature(cap: []const u8) []const u8 {
         .{ "think_budget", "a reasoning budget" },
         .{ "tool_gate", "forced tool calls (tool_choice)" },
         .{ "prompt_logprobs", "prompt logprobs" },
+        .{ "video", "video input" },
+        .{ "audio", "audio input" },
+        .{ "images", "this image" },
     };
     inline for (names) |n| if (std.mem.eql(u8, cap, n[0])) return n[1];
     return cap;
@@ -55,4 +62,22 @@ test "refusalMessage: names the engine, the feature and the fix, once" {
     try testing.expectEqualStrings("This model runs on the embedded llama.cpp engine (GGUF), which does not serve repetition, frequency or presence penalties. Use an MLX model for that.", refusalMessage(&buf));
     refused().* = .{ .kind = .mlx, .cap = "logit_bias" };
     try testing.expectEqualStrings("This model runs on MLX, which does not serve logit_bias. Use a GGUF model for that.", refusalMessage(&buf));
+}
+
+test "refusalMessage: a Splash model says how to use MLX instead" {
+    var buf: [320]u8 = undefined;
+    const fix = " To use MLX instead, set this model's engine to \"mlx\" in its settings, or turn Splash off (--no-splash, or Settings → Engines).";
+    inline for (.{
+        .{ "grammar", "structured output (response_format, grammars)" },
+        .{ "tool_gate", "forced tool calls (tool_choice)" },
+        .{ "logprobs", "logprobs" },
+        .{ "logit_bias", "logit_bias" },
+        .{ "think_budget", "a reasoning budget" },
+        .{ "video", "video input" },
+        .{ "audio", "audio input" },
+        .{ "embeddings", "embeddings" },
+    }) |case| {
+        refused().* = .{ .kind = .splash, .cap = case[0] };
+        try testing.expectEqualStrings("This model runs on Splash (Metal 4), which does not serve " ++ case[1] ++ "." ++ fix, refusalMessage(&buf));
+    }
 }

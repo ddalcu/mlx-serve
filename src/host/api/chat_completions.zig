@@ -752,7 +752,7 @@ pub fn handleChatCompletions(
         return;
     };
     if (!lmAcceptsMedia(lm)) {
-        if (mediaRejectReason(messages.items, continue_final)) |reason| {
+        if (mediaRejectReason(messages.items, continue_final, lm.engineKind())) |reason| {
             log.warn("POST /v1/chat/completions -> 400 ({s})\n", .{reason});
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
             return;

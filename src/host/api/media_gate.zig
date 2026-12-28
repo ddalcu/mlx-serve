@@ -1,6 +1,8 @@
 //! TextGenTarget, media/text-gen reject reasons, dropMedia
 
 const std = @import("std");
+const engines_served = @import("../engines/served.zig");
+const refusal = @import("../engines/refusal.zig");
 const chat_mod = @import("../chat/chat.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const model_registry_mod = @import("../registry/registry.zig");
@@ -43,7 +45,7 @@ pub const TextGenTarget = struct {
 /// house). Older and tool-result media are dropped from the render instead
 /// (`dropMedia`), so a session that switched models, or an agent's image read,
 /// does not wedge every later turn.
-pub fn mediaRejectReason(messages: []const chat_mod.Message, continue_final: bool) ?[]const u8 {
+pub fn mediaRejectReason(messages: []const chat_mod.Message, continue_final: bool, engine: ?engines_served.Kind) ?[]const u8 {
     var i = messages.len;
     // A continuation's trailing assistant prefix belongs to the latest turn.
     if (continue_final and i > 0) i -= 1;
@@ -52,8 +54,15 @@ pub fn mediaRejectReason(messages: []const chat_mod.Message, continue_final: boo
         const m = messages[i];
         if (std.mem.eql(u8, m.role, "assistant")) break;
         if (!std.mem.eql(u8, m.role, "user")) continue;
-        if (m.images != null or m.videos != null) return "This model is serving without its vision tower (--no-vision, no vision weights, or on the Neural Engine); image/video content is not supported";
-        if (m.audio != null) return "This model is serving without its audio embedder; input_audio content is not supported";
+        const splash = engine == .splash;
+        if (m.images != null or m.videos != null) return if (splash)
+            "This model runs on Splash, which serves it without a vision tower. " ++ refusal.splash_to_mlx
+        else
+            "This model is serving without its vision tower (--no-vision, no vision weights, or on the Neural Engine); image/video content is not supported";
+        if (m.audio != null) return if (splash)
+            "This model runs on Splash, which does not serve audio input. " ++ refusal.splash_to_mlx
+        else
+            "This model is serving without its audio embedder; input_audio content is not supported";
     }
     return null;
 }
@@ -187,16 +196,27 @@ test "textGenRejectReason: a decoder embedder is sent to /v1/embeddings" {
 test "mediaRejectReason: media on a tower-less model is refused by name, text passes" {
     const t = std.testing;
     const text = [_]chat_mod.Message{.{ .role = "user", .content = "hi" }};
-    try t.expect(mediaRejectReason(&text, false) == null);
+    try t.expect(mediaRejectReason(&text, false, null) == null);
     const img = [_]chat_mod.Message{ .{ .role = "user", .content = "hi" }, .{ .role = "user", .content = "look", .images = &[_]chat_mod.ImageData{} } };
-    try t.expect(std.mem.indexOf(u8, mediaRejectReason(&img, false).?, "vision tower") != null);
+    try t.expect(std.mem.indexOf(u8, mediaRejectReason(&img, false, null).?, "vision tower") != null);
     const aud = [_]chat_mod.Message{.{ .role = "user", .content = "listen", .audio = &[_]chat_mod.AudioData{} }};
-    try t.expect(std.mem.indexOf(u8, mediaRejectReason(&aud, false).?, "audio") != null);
+    try t.expect(std.mem.indexOf(u8, mediaRejectReason(&aud, false, null).?, "audio") != null);
     const history = [_]chat_mod.Message{ img[1], .{ .role = "assistant", .content = "a house" }, .{ .role = "user", .content = "thanks" } };
-    try t.expect(mediaRejectReason(&history, false) == null);
+    try t.expect(mediaRejectReason(&history, false, null) == null);
     // A continuation's trailing assistant prefix is not the turn boundary.
     const prefill = [_]chat_mod.Message{ img[1], .{ .role = "assistant", .content = "It shows" } };
-    try t.expect(mediaRejectReason(&prefill, true) != null);
+    try t.expect(mediaRejectReason(&prefill, true, null) != null);
+}
+
+test "mediaRejectReason: a Splash model says how to use MLX instead" {
+    const t = std.testing;
+    const img = [_]chat_mod.Message{.{ .role = "user", .content = "look", .images = &[_]chat_mod.ImageData{} }};
+    const aud = [_]chat_mod.Message{.{ .role = "user", .content = "listen", .audio = &[_]chat_mod.AudioData{} }};
+    for ([_][]const chat_mod.Message{ &img, &aud }) |messages| {
+        const reason = mediaRejectReason(messages, false, .splash).?;
+        try t.expect(std.mem.indexOf(u8, reason, "Splash") != null);
+        try t.expect(std.mem.indexOf(u8, reason, "--no-splash") != null);
+    }
 }
 
 test "imageUrlOfPart: the object and bare-string shapes name the URL, any other shape is refused" {

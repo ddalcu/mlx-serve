@@ -627,7 +627,7 @@ fn handleResponsesInner(
     }
 
     if (!lmAcceptsMedia(lm)) {
-        if (mediaRejectReason(pi.messages.items, false)) |reason| {
+        if (mediaRejectReason(pi.messages.items, false, lm.engineKind())) |reason| {
             log.warn("POST /v1/responses -> 400 ({s})\n", .{reason});
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
             return;

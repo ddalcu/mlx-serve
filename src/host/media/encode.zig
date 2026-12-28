@@ -4,6 +4,8 @@ const std = @import("std");
 const abi = @import("../../abi/engine.zig");
 const wav = @import("../../sdk/media/wav.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const engines_served = @import("../engines/served.zig");
+const engine_refusal = @import("../engines/refusal.zig");
 const chat_mod = @import("../chat/chat.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const radio_vision = @import("../../plugins/nemotron_h/radio_vision.zig");
@@ -215,7 +217,7 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
     if (items.len == 0) return .{};
     var videos: usize = 0;
     for (items) |it| videos += @intFromBool(it == .video);
-    if (videos > 0 and !loadedSupportsVideo(lm)) return error.VideoUnsupported;
+    if (videos > 0 and !loadedSupportsVideo(lm)) return if (lm.engine) |e| engineRefuses(e, "video") else error.VideoUnsupported;
     const mt = radioMediaTokens(lm, config);
     if (config.radio_vision and videos > 0 and (mt.video_sentinel == 0 or mt.img_end == 0 or mt.video_sentinel == config.image_token_id)) {
         log.warn("  media: RADIO video needs distinct <img> and </img> special tokens\n", .{});
@@ -248,7 +250,7 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
         for (items, item_tokens, engine_media, 0..) |item, *tok_out, *em, k| {
             switch (item) {
                 .image => |imgs| {
-                    if (!caps.images or imgs.len != 1) return error.MediaUnsupported;
+                    if (!caps.images or imgs.len != 1) return engineRefuses(eng, "images");
                     const img = imgs[0];
                     const rgb_len = std.math.mul(usize, @as(usize, img.width) * img.height, 3) catch return error.MediaUnsupported;
                     if (rgb_len == 0 or img.pixels.len < rgb_len) return error.MediaUnsupported;
@@ -261,11 +263,11 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
                         .hash = mp.item_keys[k],
                     };
                     const rows = media_rows_fn(eng.handle, em);
-                    if (rows == 0) return error.MediaUnsupported;
+                    if (rows == 0) return engineRefuses(eng, "images");
                     tok_out.* = rows;
                 },
-                .video => return error.VideoUnsupported,
-                .audio => return error.MediaUnsupported,
+                .video => return engineRefuses(eng, "video"),
+                .audio => return engineRefuses(eng, "audio"),
             }
         }
         const empty_keep = try allocator.alloc(?[]const bool, items.len);
@@ -326,8 +328,18 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
     return out;
 }
 
+/// The refusal that names the engine, the input and the fix (`multimodalFailure`).
+fn engineRefuses(e: *const engines_served.Served, cap: []const u8) error{EngineUnsupported} {
+    engine_refusal.refused().* = .{ .kind = e.kind, .cap = cap };
+    return error.EngineUnsupported;
+}
+
+/// An engine's refusal, spelled per request thread.
+threadlocal var refusal_buf: [320]u8 = undefined;
+
 /// The error response for a failed `prepareMultimodalPrompt`.
 pub fn multimodalFailure(err: anyerror) struct { status: []const u8, code: u16, kind: []const u8, message: []const u8 } {
+    if (err == error.EngineUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = engine_refusal.refusalMessage(&refusal_buf) };
     if (err == error.VideoUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "video input is not supported by this model's loaded vision tower" };
     if (err == error.MediaUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "media input is not supported by this model or image dimensions exceed the vision tower's limits" };
     if (err == error.DistTensorMediaUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "this model takes no image, video or audio input on a tensor group; run it on one machine" };
@@ -456,6 +468,29 @@ test "RADIO video availability rejects a forced clip before encoding with a name
     const failure = multimodalFailure(error.VideoUnsupported);
     try testing.expectEqual(@as(u16, 400), failure.code);
     try testing.expect(std.mem.indexOf(u8, failure.message, "video") != null);
+}
+
+test "video on a Splash model is refused with how to use MLX instead" {
+    const a = testing.allocator;
+    var table = @import("../../testing/fake_engine.zig").own_thread;
+    var served: engines_served.Served = undefined;
+    served.table = &table;
+    served.kind = .splash;
+    served.info.caps = .{ .images = true };
+    var entry: LoadedModel = undefined;
+    entry.vision_encoder = null;
+    entry.engine = &served;
+    entry.tokenizer = null;
+    const config = model_mod.ModelConfig{};
+    const clip = chat_mod.VideoData{ .pixels = "", .grid_t = 3, .grid_h = 64, .grid_w = 64 };
+    const items = [_]MediaItem{.{ .video = &clip }};
+    var ids = try a.dupe(u32, &.{19});
+    defer a.free(ids);
+    try testing.expectError(error.EngineUnsupported, prepareMultimodalItems(a, &entry, &config, &items, &ids));
+    const failure = multimodalFailure(error.EngineUnsupported);
+    try testing.expectEqual(@as(u16, 400), failure.code);
+    try testing.expect(std.mem.indexOf(u8, failure.message, "video input") != null);
+    try testing.expect(std.mem.indexOf(u8, failure.message, "--no-splash") != null);
 }
 
 test "parseAudioContent decodes base64 float32 PCM and rejects bad lengths" {

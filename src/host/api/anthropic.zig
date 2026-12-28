@@ -668,7 +668,7 @@ pub fn handleAnthropicMessages(
     const continue_final = chat_mod.continuationRequested(messages.items) and
         continuationRejectReason(lm.engineOwnsTemplate()) == null;
     if (!lmAcceptsMedia(lm)) {
-        if (mediaRejectReason(messages.items, continue_final)) |reason| {
+        if (mediaRejectReason(messages.items, continue_final, lm.engineKind())) |reason| {
             log.warn("POST /v1/messages -> 400 ({s})\n", .{reason});
             try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
             return;

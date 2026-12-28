@@ -81,10 +81,13 @@ pub fn handleEmbeddings(
     body: []const u8,
     lm: *LoadedModel,
 ) !void {
-    // Engine-backed (GGUF) models have no MLX transformer and both embed
-    // paths forward through it: refuse by name before anything is queued.
+    // Engine-backed models have no MLX transformer and both embed paths
+    // forward through it: refuse by name before anything is queued.
     if (lm.transformer == null) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "This model runs on an embedded engine (GGUF); embeddings are not supported. Load an MLX embedding model instead.", null);
+        const refusal = @import("../engines/refusal.zig");
+        var buf: [320]u8 = undefined;
+        if (lm.engine) |e| refusal.refused().* = .{ .kind = e.kind, .cap = "embeddings" };
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", refusal.refusalMessage(&buf), null);
         return;
     }
     const tok = lm.tokenizer.?;
