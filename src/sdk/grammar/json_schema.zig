@@ -9,17 +9,16 @@
 //!   * minLength / maxLength
 //!   * minItems / maxItems
 //!   * minimum / maximum / exclusiveMinimum / exclusiveMaximum
-//!   * pattern (regex; see regex.zig)
+//!   * pattern: accepted, never enforced (the model reads it in the prompt)
 //!   * $ref to a local JSON pointer (`#`, `#/$defs/Name`, `#/definitions/Name`),
 //!     recursive refs included; any other ref stays `any`
 //!
 //! Strict OpenAI mode: when `additionalProperties` is unspecified, defaults to `false`.
 //!
-//! A `Schema` owns an arena allocator; freeing the schema frees every node, string,
-//! property name, and compiled regex in one shot.
+//! A `Schema` owns an arena allocator; freeing the schema frees every node, string
+//! and property name in one shot.
 
 const std = @import("std");
-const regex = @import("../tokenizer/regex.zig");
 
 pub const Kind = enum {
     any,
@@ -46,7 +45,6 @@ pub const Node = struct {
     // string
     str_min_len: ?u32 = null,
     str_max_len: ?u32 = null,
-    str_pattern: ?*const regex.Nfa = null,
 
     // number / integer
     num_min: ?f64 = null,
@@ -90,7 +88,6 @@ pub const ParseError = error{
     InvalidSchema,
     UnsupportedConstruct,
     OutOfMemory,
-    InvalidPattern,
 };
 
 /// Parse a `std.json.Value` into a `Schema`. The returned schema owns its memory.
@@ -256,16 +253,10 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
             .num_excl_max = readF64(obj, "exclusiveMaximum"),
         };
     } else if (std.mem.eql(u8, t, "string")) {
-        var pattern_nfa: ?*const regex.Nfa = null;
-        if (obj.get("pattern")) |pv| {
-            if (pv != .string) return error.InvalidSchema;
-            pattern_nfa = regex.compile(arena, pv.string) catch return error.InvalidPattern;
-        }
         node.* = .{
             .kind = .string,
             .str_min_len = readU32(obj, "minLength"),
             .str_max_len = readU32(obj, "maxLength"),
-            .str_pattern = pattern_nfa,
         };
     } else if (std.mem.eql(u8, t, "array")) {
         var items_node: ?*const Node = null;
@@ -658,4 +649,10 @@ test "a $ref chain that never reaches a schema relaxes to any" {
     );
     defer s.deinit();
     try testing.expectEqual(Kind.any, s.root.kind);
+}
+
+test "a pattern the regex engine cannot compile is not a rejection" {
+    var s = try parseStr(testing.allocator, "{\"type\":\"string\",\"pattern\":\"^(?!x).*$\"}");
+    defer s.deinit();
+    try testing.expectEqual(Kind.string, s.root.kind);
 }
