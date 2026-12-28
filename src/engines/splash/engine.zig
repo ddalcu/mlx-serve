@@ -839,7 +839,8 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
     var flags: u32 = proto.RequestFlags.return_progress;
     if (r.eos.len == 0) flags |= proto.RequestFlags.ignore_eos;
 
-    const salt_lo: u64 = if (r.cache.cold) st.next_salt.fetchAdd(1, .monotonic) else r.cache.key;
+    // Splash shares kept prefixes within a salt: the host's isolation salt, or a new one for a cold read.
+    const salt_lo: u64 = if (r.cache.cold) st.next_salt.fetchAdd(1, .monotonic) else r.salt;
     const salt_hi: u64 = if (r.cache.cold) 0x5350_4C41_5348_0001 else 0;
     const temp = @max(r.sampling.temperature, 0.0);
     const top_p = if (r.sampling.top_p > 0.0 and r.sampling.top_p <= 1.0) r.sampling.top_p else 1.0;
@@ -1106,6 +1107,19 @@ test "splash process: it gets the decided context, the memory budget and no secr
         if (std.mem.eql(u8, name, "HOME")) home = true;
     }
     try testing.expect(home);
+}
+
+test "splash process: kept state is salted by the request's salt, not its workload key" {
+    var f: Fake = undefined;
+    try f.init("{}");
+    defer f.deinit();
+    try f.open_(0, 0, TEST_LIMITS);
+    const r: abi.Request = .{ .prompt = abi.span(u32, &.{1}), .max_tokens = 4, .salt = 77, .cache = .{ .key = 5 } };
+    try testing.expect(submit(f.handle.?, 1, &r, .{ .ctx = &f, .event = Fake.event }).isOk());
+    try testing.expect(f.request(2, &.{1}, &.{}).isOk());
+    try f.waitFinished(2);
+    const salts = try f.tmp.dir.readFileAlloc(testing.io, "model/salts.txt", f.arena.allocator(), .limited(256));
+    try testing.expectEqualStrings("77 0\n0 0\n", salts);
 }
 
 test "splash process: a stop the host asked for finishes as stop, whatever Splash calls it" {

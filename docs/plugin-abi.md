@@ -2033,6 +2033,7 @@ Valid only during `submit`: the engine copies what it keeps.
 | `options_json` | `Str` | `.{}` | enable_mtp, enable_drafter, enable_batch_mtp, kv_quant, draft depths... |
 | `no_drafts` | `bool` | `false` | no speculative round of any kind: the plain reference of the exactness contracts |
 | `prompt_logprobs` | `bool` | `false` | Caps.prompt_logprobs |
+| `salt` | `u64` | `0` | kept state is never shared across salts (X-Cache-Group, adapter, GLP, ablation) |
 
 ### `Logprob` (extern struct)
 

@@ -163,6 +163,7 @@ pub const Request = extern struct {
     options_json: Str = .{}, // enable_mtp, enable_drafter, enable_batch_mtp, kv_quant, draft depths...
     no_drafts: bool = false, // no speculative round of any kind: the plain reference of the exactness contracts
     prompt_logprobs: bool = false, // Caps.prompt_logprobs
+    salt: u64 = 0, // kept state is never shared across salts (X-Cache-Group, adapter, GLP, ablation)
 };
 
 pub const Logprob = extern struct { token: u32, logprob: f32, top: Span(Bias) }; // top: (token, logprob) pairs
@@ -389,7 +390,7 @@ test "engine abi: extern layouts are pinned (64-bit)" {
     try expectLayout(ToolGate, 48, .{ .size = 0, .opener = 8, .names = 24, .think_end = 40 });
     try expectLayout(Media, 40, .{ .kind = 0, .at = 4, .width = 8, .height = 12, .data = 16, .hash = 32 });
     try expectLayout(CacheHint, 24, .{ .history_len = 0, .key = 8, .keep = 16, .cold = 17 });
-    try expectLayout(Request, 208, .{ .size = 0, .prompt = 8, .media = 24, .max_tokens = 40, .sampling = 48, .eos = 104, .logprobs = 120, .grammar = 128, .think = 136, .tool_gate = 144, .cache = 152, .background = 176, .options_json = 184, .no_drafts = 200, .prompt_logprobs = 201 });
+    try expectLayout(Request, 216, .{ .size = 0, .prompt = 8, .media = 24, .max_tokens = 40, .sampling = 48, .eos = 104, .logprobs = 120, .grammar = 128, .think = 136, .tool_gate = 144, .cache = 152, .background = 176, .options_json = 184, .no_drafts = 200, .prompt_logprobs = 201, .salt = 208 });
     try expectLayout(Logprob, 24, .{ .token = 0, .logprob = 4, .top = 8 });
     try expectLayout(Stats, 80, .{ .size = 0, .rounds = 8, .drafted = 16, .accepted = 24, .prefill_ns = 32, .decode_ns = 40, .spec_mode = 48, .telemetry_json = 64 });
     try expectLayout(Event, 200, .{ .size = 0, .kind = 4, .cached = 8, .tokens = 16, .logprobs = 32, .reason = 48, .stats = 56, .verdict = 64, .prompt_tokens = 88, .prompt_logprobs = 96, .constraint_at = 112, .constraint_offset = 116, .finish_details = 120, .loop_trim_start = 136, .refused_needed = 144, .refused_available = 152, .codes = 160, .samples = 176, .sample_rate = 192 });

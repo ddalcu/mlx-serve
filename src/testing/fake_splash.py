@@ -65,6 +65,8 @@ def main():
                 os._exit(1)
         elif kind == REQUEST:
             request = struct.unpack_from("<Q", payload, 0)[0]
+            with open(os.path.join(root, "salts.txt"), "a") as stream:
+                stream.write("%d %d\n" % struct.unpack_from("<QQ", payload, 86))
             if mode == "die_on_request":
                 os._exit(1)
             if mode == "garbage_on_request":
