@@ -29,6 +29,7 @@ const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const testing = @import("../../engines/mlx/kv/cache.zig").testing;
 const glp = @import("glp.zig");
+const ple_mod = @import("ple.zig");
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const CheckpointSink = @import("../../sdk/kv/cache_ops.zig").CheckpointSink;
 const SSMCacheEntrySnapshot = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntrySnapshot;
@@ -419,7 +420,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                 self.fwd_gen = gens[i];
                 const hs = try tokenSlice(self.s, h, starts[i], seqs[i]);
                 defer _ = mlx.mlx_array_free(hs);
-                parts[i] = try self.pleForward(ctxs[i], hs, token_rows[i], pw, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i]);
+                parts[i] = try self.pleForward(ctxs[i], hs, token_rows[i], pw, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i], null);
                 made += 1;
             }
             const add = try concatTokens(self.s, parts[0..n]);
@@ -833,6 +834,23 @@ fn runQwen4LayerPass(
     const si = qwen4Standin();
     const multi = opts.layer_major;
     const concat_chunks = nc > 1;
+    // Overlap host PLE table reads across layer 0 (chunk 0) and consecutive layer-1 chunks when CPU PLE is active.
+    var ple_pf: ?ple_mod.PlePrefetch = null;
+    defer if (ple_pf) |*pf| pf.deinit();
+    if (multi and ctx.batch_slots == null and !ctx.ple_defer) if (self.qwen4) |st| {
+        if (st.gpu == null and st.table != null and st.table.?.bits != 16) {
+            for (0..n_layers) |li_scan| {
+                if (ml[li_scan].ple != null) {
+                    ple_pf = ple_mod.PlePrefetch.init(self.allocator, st, li_scan);
+                    if (lens[0] >= ple_mod.PLE_PREFETCH_MIN_TOKS) {
+                        const prev0 = ple_mod.plePrevOf(&opts.entries[li_scan], st.hash.eos);
+                        try ple_pf.?.start(self, id_chunks[0], prev0, 0, lens[0], abs_starts[0]);
+                    }
+                    break;
+                }
+            }
+        }
+    };
     for (0..n_layers) |layer_idx| {
         if (ctx.cancel_flag) |cf| if (cf.load(.acquire)) return error.Cancelled;
         const li: u32 = @intCast(layer_idx);
@@ -848,8 +866,16 @@ fn runQwen4LayerPass(
             }
             if (lw.ple) |*pw| {
                 try self.hcFlush(&h_chunks[ci], opts.batch, len_c, &pending_chunks[ci]);
-                const add = try self.pleForward(ctx, h_chunks[ci], id_chunks[ci], pw, entry, layer_idx, opts.batch, len_c);
+                const pref_emb: ?mlx.mlx_array = if (ple_pf) |*pf|
+                    (if (pf.layer_idx == layer_idx) try pf.take(self, entry, ci, len_c) else null)
+                else
+                    null;
+                const add = try self.pleForward(ctx, h_chunks[ci], id_chunks[ci], pw, entry, layer_idx, opts.batch, len_c, pref_emb);
                 defer _ = mlx.mlx_array_free(add);
+                if (ple_pf) |*pf| if (pf.layer_idx == layer_idx and ci + 1 < nc and lens[ci + 1] >= ple_mod.PLE_PREFETCH_MIN_TOKS) {
+                    const next_prev = ple_mod.plePrevOf(entry, self.qwen4.?.hash.eos);
+                    try pf.start(self, id_chunks[ci + 1], next_prev, ci + 1, lens[ci + 1], abs_starts[ci + 1]);
+                };
                 var h_ple = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_add(&h_ple, h_chunks[ci], add, self.s));
                 _ = mlx.mlx_array_free(h_chunks[ci]);
@@ -991,6 +1017,10 @@ fn runQwen4LayerPass(
             const done = opts.super_start + ((@as(u64, layer_idx) + 1) * opts.super_len) / @as(u64, n_layers);
             p.store(done, .monotonic);
         }
+        if (ple_pf) |*pf| if (pf.layer_idx == layer_idx) {
+            pf.deinit();
+            ple_pf = null;
+        };
     }
 }
 

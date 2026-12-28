@@ -205,7 +205,7 @@ pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, 
 
 pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: usize, index: usize) !void {
     try self.hcFlush(&row.h, 1, row.seq, &row.pending);
-    const add = try self.pleForward(row.ctx, row.h, row.tokens, pw, &row.entries[layer], layer, 1, row.seq);
+    const add = try self.pleForward(row.ctx, row.h, row.tokens, pw, &row.entries[layer], layer, 1, row.seq, null);
     defer _ = mlx.mlx_array_free(add);
     var with_ple = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(with_ple);

@@ -468,13 +468,131 @@ pub fn pleAdvanceSerial(st: *const qwen4_mod.Qwen4State, entry: *SSMCacheEntry, 
     return prev;
 }
 
+/// Minimum chunk width to run the host PLE table gather asynchronously behind the preceding layer or chunk.
+pub const PLE_PREFETCH_MIN_TOKS: c_int = 256;
+
+/// Single-slot async host PLE gather for `runQwen4LayerPass` (`layer_major`).
+/// Reuses one `rows`/`host`/`pk`/`ids` buffer set across chunks (allocated/freed on the inference thread) and holds
+/// exclusive ownership of `table`/`PrefetchPool` until `join()` or `deinit()`; `table.gather()` may still touch
+/// pool calibration state on rare recalibration ticks, so callers must never access the table concurrently.
+pub const PlePrefetch = struct {
+    a: std.mem.Allocator,
+    table: *const qwen4_mod.NgramTable,
+    hash: *const qwen4_mod.NgramHash,
+    layer_idx: usize,
+    emb_dim: usize,
+    nh: usize,
+    rows: []i64 = &.{},
+    host: []f32 = &.{},
+    pk: []u16 = &.{},
+    ids: []u32 = &.{},
+    cur_len: usize = 0,
+    cur_kv: u64 = 0,
+    cur_chunk: ?usize = null,
+    thread: ?std.Thread = null,
+
+    pub fn init(a: std.mem.Allocator, st: *const qwen4_mod.Qwen4State, layer_idx: usize) PlePrefetch {
+        const tbl = &st.table.?;
+        const nh = st.hash.n_heads;
+        return .{
+            .a = a,
+            .table = tbl,
+            .hash = &st.hash,
+            .layer_idx = layer_idx,
+            .emb_dim = tbl.dim * nh,
+            .nh = nh,
+        };
+    }
+
+    pub fn join(self: *PlePrefetch) void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+    }
+
+    pub fn deinit(self: *PlePrefetch) void {
+        self.join();
+        if (self.rows.len != 0) self.a.free(self.rows);
+        if (self.host.len != 0) self.a.free(self.host);
+        if (self.pk.len != 0) self.a.free(self.pk);
+        if (self.ids.len != 0) self.a.free(self.ids);
+        self.* = undefined;
+    }
+
+    fn ensureCap(self: *PlePrefetch, n: usize) !void {
+        if (self.ids.len >= n) return;
+        const need_rows = n * self.nh;
+        const need_vals = n * self.emb_dim;
+        if (self.rows.len != 0) self.a.free(self.rows);
+        if (self.host.len != 0) self.a.free(self.host);
+        if (self.pk.len != 0) self.a.free(self.pk);
+        if (self.ids.len != 0) self.a.free(self.ids);
+        self.rows = &.{};
+        self.host = &.{};
+        self.pk = &.{};
+        self.ids = &.{};
+        self.rows = try self.a.alloc(i64, need_rows);
+        self.host = try self.a.alloc(f32, need_vals);
+        self.pk = try self.a.alloc(u16, need_vals);
+        self.ids = try self.a.alloc(u32, n);
+    }
+
+    fn worker(self: *PlePrefetch) void {
+        const n = self.cur_len;
+        var gclk: ProfClock = if (prof.profileFwdOn()) ProfClock.init() else undefined;
+        self.table.gather(self.rows[0 .. n * self.nh], self.host[0 .. n * self.emb_dim], self.cur_kv);
+        if (prof.profileFwdOn()) log.info("[qwen4-prof] ple gather S={d}: {d:.2} ms (async)\n", .{ n, @as(f64, @floatFromInt(gclk.lap())) / 1e6 });
+        for (self.host[0 .. n * self.emb_dim], self.pk[0 .. n * self.emb_dim]) |v, *o| o.* = qwen4_mod.bf16Rne(v);
+    }
+
+    pub fn start(self: *PlePrefetch, t: *Trunk, token_ids: mlx.mlx_array, prev: [8]u32, chunk_idx: usize, len_c: c_int, kv_len: u64) !void {
+        self.join();
+        self.cur_chunk = null;
+        if (len_c < PLE_PREFETCH_MIN_TOKS) return;
+        const n: usize = @intCast(len_c);
+        if (mlx.mlx_array_size(token_ids) != n) return;
+        const ids_c = try t.pleEvalIds(token_ids);
+        defer _ = mlx.mlx_array_free(ids_c);
+        const src = mlx.mlx_array_data_int32(ids_c) orelse return error.TokenIdsUnreadable;
+        try self.ensureCap(n);
+        for (0..n) |i| self.ids[i] = @intCast(src[i]);
+        const ctx_len: usize = self.hash.ngram_size - 1;
+        self.hash.rowIds(prev[0..ctx_len], self.ids[0..n], self.rows[0 .. n * self.nh]);
+        self.cur_len = n;
+        self.cur_kv = kv_len;
+        self.thread = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, worker, .{self}) catch blk: {
+            // Run inline on spawn failure to reuse the already-allocated buffers instead of allocating a second copy.
+            worker(self);
+            break :blk null;
+        };
+        self.cur_chunk = chunk_idx;
+    }
+
+    pub fn take(self: *PlePrefetch, t: *Trunk, entry: *SSMCacheEntry, chunk_idx: usize, len_c: c_int) !?mlx.mlx_array {
+        self.join();
+        if (self.cur_chunk != chunk_idx) {
+            self.cur_chunk = null;
+            return null;
+        }
+        self.cur_chunk = null;
+        const n: usize = @intCast(len_c);
+        if (self.cur_len != n) return null;
+        const capture = t.pleClaimSpecCapture(entry, n);
+        _ = pleAdvanceSerial(t.qwen4.?, entry, self.ids[0..n], capture);
+        const shape = [_]c_int{ 1, len_c, @intCast(self.emb_dim) };
+        return mlx.mlx_array_new_data(self.pk[0 .. n * self.emb_dim].ptr, &shape, 3, .bfloat16);
+    }
+};
+
 /// Qwen4ExpTextPLELayer.forward → the `[B,S,hc*hidden]` addend. Batched
 /// decode hands in the MERGED conv window as `entry.aux_state`.
-pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_ids: mlx.mlx_array, pw: *const PleWeights, entry: *SSMCacheEntry, layer: usize, batch: c_int, seq_len: c_int) !mlx.mlx_array {
+/// Takes ownership of `prefetched_emb` when provided.
+pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_ids: mlx.mlx_array, pw: *const PleWeights, entry: *SSMCacheEntry, layer: usize, batch: c_int, seq_len: c_int, prefetched_emb: ?mlx.mlx_array) !mlx.mlx_array {
     const cfg = &self.config;
     const hc: c_int = @intCast(cfg.hc_count);
     const hidden: c_int = @intCast(cfg.hidden_size);
-    const emb = try self.pleEmbedding(ctx, token_ids, entry, layer, seq_len);
+    const emb = if (prefetched_emb) |pe| pe else try self.pleEmbedding(ctx, token_ids, entry, layer, seq_len);
     defer _ = mlx.mlx_array_free(emb);
     if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.ple_emb, emb);
 
@@ -1574,6 +1692,72 @@ test "qwen4 PLE gpu arm: deferred batched forward settles history and spec captu
     try expectPleHistoryEqual(&e1_h[0], &e1[0]);
     try testing.expect(e0[0].spec_ple_len > 0);
     try testing.expect(e1[0].spec_ple_len > 0);
+}
+
+test "qwen4 PLE async prefetch matches synchronous pleEmbedding and advances history identically" {
+    // Bar: PlePrefetch.start/take matches synchronous pleEmbedding bit-identically across mixed widths, keeps returned copies independent of pk reuse, and joins on mismatch.
+    const a = testing.allocator;
+    var fx: PleArmFixture = undefined;
+    try fx.init(false);
+    defer fx.deinit();
+    var sync_entry = pleArmEntry();
+    var async_entry = pleArmEntry();
+    var ctx = fx.ctx();
+
+    var c0_ids: [256]i32 = undefined;
+    var c1_ids: [17]i32 = undefined;
+    var c2_ids: [513]i32 = undefined;
+    for (&c0_ids, 0..) |*v, i| v.* = @intCast((i * 3 + 2) % 128);
+    for (&c1_ids, 0..) |*v, i| v.* = @intCast((i * 7 + 5) % 128);
+    for (&c2_ids, 0..) |*v, i| v.* = @intCast((i * 5 + 13) % 128);
+    const c0_arr = mlx.mlx_array_new_data(&c0_ids, &[_]c_int{ 1, c0_ids.len }, 2, .int32);
+    defer _ = mlx.mlx_array_free(c0_arr);
+    const c1_arr = mlx.mlx_array_new_data(&c1_ids, &[_]c_int{ 1, c1_ids.len }, 2, .int32);
+    defer _ = mlx.mlx_array_free(c1_arr);
+    const c2_arr = mlx.mlx_array_new_data(&c2_ids, &[_]c_int{ 1, c2_ids.len }, 2, .int32);
+    defer _ = mlx.mlx_array_free(c2_arr);
+
+    const st = fx.xfm().qwen4.?;
+    var pf = PlePrefetch.init(a, st, 0);
+    defer pf.deinit();
+
+    // Chunk 0 (256 tok): mismatch joins and clears so fallback cannot race.
+    try pf.start(fx.xfm(), c0_arr, plePrevOf(&async_entry, st.hash.eos), 0, c0_ids.len, 0);
+    try testing.expect((try pf.take(fx.xfm(), &async_entry, 99, c0_ids.len)) == null);
+    try testing.expect(pf.thread == null and pf.cur_chunk == null);
+
+    // Chunk 0 (256 tok) with matching take matches sync bit-for-bit.
+    try pf.start(fx.xfm(), c0_arr, plePrevOf(&async_entry, st.hash.eos), 0, c0_ids.len, 0);
+    const got0 = (try pf.take(fx.xfm(), &async_entry, 0, c0_ids.len)).?;
+    defer _ = mlx.mlx_array_free(got0);
+    const ref0 = try fx.xfm().pleEmbedding(&ctx, c0_arr, &sync_entry, 0, c0_ids.len);
+    defer _ = mlx.mlx_array_free(ref0);
+    const ref0_s = mlx.mlx_array_data_bfloat16(ref0).?[0..mlx.mlx_array_size(ref0)];
+    const got0_s = mlx.mlx_array_data_bfloat16(got0).?[0..mlx.mlx_array_size(got0)];
+    try testing.expectEqualSlices(u16, ref0_s, got0_s);
+    try testing.expectEqual(sync_entry.ple_prev_valid, async_entry.ple_prev_valid);
+    try testing.expectEqualSlices(u32, &sync_entry.ple_prev, &async_entry.ple_prev);
+
+    // Chunk 1 (17 tok, below threshold): leaves no pending job and runs synchronously.
+    try pf.start(fx.xfm(), c1_arr, plePrevOf(&async_entry, st.hash.eos), 1, c1_ids.len, c0_ids.len);
+    try testing.expect((try pf.take(fx.xfm(), &async_entry, 1, c1_ids.len)) == null);
+    const got1 = try fx.xfm().pleEmbedding(&ctx, c1_arr, &async_entry, 0, c1_ids.len);
+    defer _ = mlx.mlx_array_free(got1);
+    const ref1 = try fx.xfm().pleEmbedding(&ctx, c1_arr, &sync_entry, 0, c1_ids.len);
+    defer _ = mlx.mlx_array_free(ref1);
+    try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(ref1).?[0..mlx.mlx_array_size(ref1)], mlx.mlx_array_data_bfloat16(got1).?[0..mlx.mlx_array_size(got1)]);
+    try testing.expectEqualSlices(u32, &sync_entry.ple_prev, &async_entry.ple_prev);
+
+    // Chunk 2 (513 tok, grows buffers and chains from the short sync chunk at non-zero offset).
+    try pf.start(fx.xfm(), c2_arr, plePrevOf(&async_entry, st.hash.eos), 2, c2_ids.len, c0_ids.len + c1_ids.len);
+    const got2 = (try pf.take(fx.xfm(), &async_entry, 2, c2_ids.len)).?;
+    defer _ = mlx.mlx_array_free(got2);
+    const ref2 = try fx.xfm().pleEmbedding(&ctx, c2_arr, &sync_entry, 0, c2_ids.len);
+    defer _ = mlx.mlx_array_free(ref2);
+    try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(ref2).?[0..mlx.mlx_array_size(ref2)], mlx.mlx_array_data_bfloat16(got2).?[0..mlx.mlx_array_size(got2)]);
+    try testing.expectEqualSlices(u32, &sync_entry.ple_prev, &async_entry.ple_prev);
+    // Previously returned embedding remains untouched after pk buffer growth/overwrite.
+    try testing.expectEqualSlices(u16, ref0_s, got0_s);
 }
 
 test "qwen4 PLE gpu arm: with --no-ple-gpu the load wraps no table buffer and a forward never dispatches" {
