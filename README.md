@@ -75,12 +75,15 @@ The app suggests a first model for your Mac's memory:
 
 | Memory | Suggested model |
 |---|---|
-| 16 GB | Gemma 4 E4B |
-| 18–24 GB | Gemma 4 12B |
-| 32 GB | Qwen 3.8 27B |
-| 36 GB | Qwen 3.8 27B 6-bit |
-| 48–64 GB | Qwen 3.8 27B 8-bit |
-| 96 GB and up | Qwen3.8-Flash-Next (125B, about 6B active per token) |
+| 8 GB | LFM3 1.7B |
+| 16 GB | Bonsai 2 27B |
+| 24 GB | Qwen4 35B-A3B (Sushi STQ) |
+| 32 GB | Muse Glimmer 1.5 30B (M3 or newer; Qwen4 35B-A3B Sushi STQ otherwise) |
+| 36–48 GB | Mistral 5 Nano (Sushi STQ) |
+| 64 GB | Qwen4 35B-A3B 8-bit |
+| 96–192 GB | Mistral 5 Nano (MXFP4 + 8-bit) |
+| 256 GB | DeepSeek-V4.1-Flash (Sushi STQ) |
+| 512 GB | DeepSeek-V4.1-Flash, lossless |
 | 128 GB | Also GLM-5.3-Flash and DeepSeek-V4.1-Flash, their experts streamed from the SSD |
 | 256 GB | Also GLM-5.3-Flash in memory (NVIDIA's FP4 pack) |
 

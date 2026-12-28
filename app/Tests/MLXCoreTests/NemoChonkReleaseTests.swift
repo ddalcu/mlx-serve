@@ -50,15 +50,15 @@ final class NemoChonkReleaseTests: XCTestCase {
         XCTAssertEqual(stq.map { ($0.path as NSString).lastPathComponent }, ["Packed"])
     }
 
-    func testThePickIsMistralsReleaseForA96GBMac() {
-        let p = RecommendedModelPick.nemochonkNano
-        XCTAssertEqual(p.repoId, "mistralai/NemoChonk-Nano-95B-A7B-Preview")
-        XCTAssertEqual(p.quantLabel, "FP8 + MXFP4")
+    func testTheNanoPicksAreOfferedWhereTheyFit() {
+        XCTAssertEqual(RecommendedModelPick.nemochonkNanoStq.quantLabel, "Sushi-STQ 2 bpw")
         XCTAssertTrue(supportedModelTypes.contains("mistral_large5"))
         let mac = { (gb: Double) in
-            SystemMemoryInfo(totalBytes: UInt64(gb * 1_073_741_824), usableBytes: UInt64(gb * 0.84 * 1_073_741_824))
+            SystemMemoryInfo(totalBytes: UInt64(gb * 1_073_741_824), usableBytes: UInt64(gb * 0.75 * 1_073_741_824))
         }
-        XCTAssertTrue(p.meetsSystemRequirements(memory: mac(96)))
-        XCTAssertFalse(p.meetsSystemRequirements(memory: mac(64)))
+        XCTAssertTrue(RecommendedModelPick.nemochonkNanoStq.meetsSystemRequirements(memory: mac(36)))
+        XCTAssertFalse(RecommendedModelPick.nemochonkNanoStq.meetsSystemRequirements(memory: mac(32)))
+        XCTAssertTrue(RecommendedModelPick.nemochonkNanoMxfp4.meetsSystemRequirements(memory: mac(96)))
+        XCTAssertFalse(RecommendedModelPick.nemochonkNanoMxfp4.meetsSystemRequirements(memory: mac(64)))
     }
 }

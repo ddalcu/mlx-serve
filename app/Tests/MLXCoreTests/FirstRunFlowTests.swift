@@ -160,7 +160,7 @@ final class FirstRunFlowTests: XCTestCase {
     }
 
     func testStarterLeadNamesTheDownloadSize() {
-        XCTAssertEqual(RecommendedStarterCard.lead(for: .gemmaE4B), "A fast, capable assistant · 4.8 GB")
+        XCTAssertEqual(RecommendedStarterCard.lead(for: .lfm3_1_7b), "A fast, capable assistant · 1.9 GB")
     }
 
     /// A partial transfer says Resume, not Download — a user who quit mid-pull

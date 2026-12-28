@@ -394,7 +394,7 @@ struct WelcomeView: View {
     private var runModelsPanel: some View {
         let memory = SystemMemoryInfo.current()
         let picks = WelcomeModelPicks.forMemory(memory)
-        let recommendedId = WelcomeModelPicks.recommendedId(in: picks, memory: memory)
+        let recommendedId = picks.first?.id
         return VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 8) {
                 panelLabel("THIS MAC")

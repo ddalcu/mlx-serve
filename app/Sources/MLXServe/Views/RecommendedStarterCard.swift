@@ -125,13 +125,11 @@ struct RecommendedStarterCard: View {
     /// other rows in the Model Browser, and read as noise on a card showing one
     /// model to someone who has never downloaded any.
     static func lead(for pick: RecommendedModelPick) -> String {
-        let what: String
-        switch pick.id {
-        case "gemma-4-e4b":     what = "A fast, capable assistant"
-        case "gemma-4-12b":     what = "A capable all-round assistant"
-        case "qwen38-27b":      what = "A strong assistant, great at code"
-        case "qwen38-flash-next": what = "A frontier-class assistant, fast for its size"
-        default:                what = "A local AI assistant"
+        let what = switch pick.family {
+        case .qwen:    "A strong assistant, great at code"
+        case .largest: "A frontier-class assistant, fast for its size"
+        case .liquid:  "A fast, capable assistant"
+        default:       "A capable all-round assistant"
         }
         return "\(what) · \(String(format: "%.1f GB", pick.sizeGB))"
     }
