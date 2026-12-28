@@ -291,13 +291,13 @@ pub fn openEmbedded(model_dir: []const u8, expected: EmbeddedSpec) !?EmbeddedTab
             return next;
         }
     }.call;
-    // `shard_N.weight` names NVFP4, community F8_E4M3 and dense BF16 tables alike;
-    // per-shard scale parts pin NVFP4, else the weight tensor's own dtype classifies it.
+    // `shard_N.weight` names NVFP4, community F8_E4M3 and dense BF16 tables alike, and mlx-vlm leaves
+    // an unquantized table BF16 under the affine names: without per-shard scale parts the weight dtype classifies it.
     var form = fmt.?;
-    if (form == .nvfp4 and scale_parts == 0) {
+    if (scale_parts == 0 and (form == .nvfp4 or (form == .affine and scale_file == null))) {
         const id = try openNamed(&files, &file_ids, a, model_dir, candidates[0].files[0] orelse return error.EmbeddedPleMissing);
         const dt = try pack_index.tensorDtype(files.items[id].obj, candidates[0].names[0] orelse return error.EmbeddedPleMissing);
-        form = if (std.mem.eql(u8, dt, "F8_E4M3")) .fp8 else if (std.mem.eql(u8, dt, "BF16")) .bf16 else if (std.mem.eql(u8, dt, "U8")) .nvfp4 else return error.EmbeddedPleDtype;
+        form = if (std.mem.eql(u8, dt, "BF16")) .bf16 else if (form == .affine) .affine else if (std.mem.eql(u8, dt, "F8_E4M3")) .fp8 else if (std.mem.eql(u8, dt, "U8")) .nvfp4 else return error.EmbeddedPleDtype;
     }
     const nparts = partCount(form);
     if (found != nshards * nparts) return error.EmbeddedPleMissing;
@@ -459,11 +459,10 @@ pub fn writeAffineFixture(td: *std.testing.TmpDir, bits: u32) !void {
     try writeSafetensors(td, "a.safetensors", header, data);
 }
 
-/// Qwen's release: a dense BF16 table in `shard_N.weight` rows, no scales. Rows 0-1 in shard 0, row 2 in shard 1,
+/// A dense BF16 table in `p`N`.weight` rows, no scales. Rows 0-1 in shard 0, row 2 in shard 1,
 /// dim 4; row r holds r + 1, -(r + 1), 0.5, 2.
-pub fn writeBf16Fixture(td: *std.testing.TmpDir) !void {
+pub fn writeBf16Fixture(td: *std.testing.TmpDir, comptime p: []const u8) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const p = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_";
     try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"" ++ p ++ "0.weight\":\"a.safetensors\",\"" ++ p ++ "1.weight\":\"b.safetensors\"}}" });
     const bf16 = [_]u16{ 0x3f80, 0xbf80, 0x3f00, 0x4000, 0x4000, 0xc000, 0x3f00, 0x4000, 0x4040, 0xc040, 0x3f00, 0x4000 };
     var bytes: [24]u8 = undefined;

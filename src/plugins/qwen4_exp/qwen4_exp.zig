@@ -1473,26 +1473,44 @@ test "embedded PLE refuses an NVFP4 table whose group is not 16" {
     try std.testing.expectError(error.EmbeddedPleGeometry, embedded_ple.openEmbedded(path_buf[0..path_len], .{ .rows = 3, .dim = 32, .shards = 2 }));
 }
 
-test "embedded PLE reads Qwen's dense BF16 shards (weights only) row for row" {
+test "embedded PLE reads dense BF16 shards (weights only) under Qwen's, mlx-vlm's and mlx-lm's names" {
     const io = std.Io.Threaded.global_single_threaded.io();
-    var td = std.testing.tmpDir(.{});
-    defer td.cleanup();
-    try embedded_ple.writeBf16Fixture(&td);
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path_len = try td.dir.realPath(io, &path_buf);
-    var table = try NgramTable.openEmbedded(path_buf[0..path_len], .{ .rows = 3, .dim = 4, .shards = 2 });
-    defer table.close();
-    try std.testing.expectEqual(embedded_ple.Format.bf16, table.fmt);
-    try std.testing.expectEqual(@as(u64, 24), table.embeddedPayloadBytes());
-    var out: [4]f32 = undefined;
-    for (0..3) |r| {
-        table.row(r, &out);
-        const v: f32 = @floatFromInt(r + 1);
-        try std.testing.expectEqualSlices(f32, &.{ v, -v, 0.5, 2 }, &out);
+    // Two equal-slice shards, or two heads: the fixture's shards hold 2 and 1 rows.
+    var spec: embedded_ple.EmbeddedSpec = .{ .rows = 3, .dim = 4, .shards = 2, .n_heads = 2 };
+    spec.head_rows[0..2].* = .{ 2, 1 };
+    inline for (.{
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_",
+        "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.",
+        "model.layers.1.ple.ple_embedding.ngram_embedding.",
+    }) |names| {
+        var td = std.testing.tmpDir(.{});
+        defer td.cleanup();
+        try embedded_ple.writeBf16Fixture(&td, names);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path_len = try td.dir.realPath(io, &path_buf);
+        var table = try NgramTable.openEmbedded(path_buf[0..path_len], spec);
+        defer table.close();
+        try std.testing.expectEqual(embedded_ple.Format.bf16, table.fmt);
+        try std.testing.expectEqual(@as(u64, 24), table.embeddedPayloadBytes());
+        var out: [4]f32 = undefined;
+        for (0..3) |r| {
+            table.row(r, &out);
+            const v: f32 = @floatFromInt(r + 1);
+            try std.testing.expectEqualSlices(f32, &.{ v, -v, 0.5, 2 }, &out);
+        }
+        var gathered: [8]f32 = undefined;
+        table.gather(&.{ 2, 0 }, &gathered, 0);
+        try std.testing.expectEqualSlices(f32, &.{ 3, -3, 0.5, 2, 1, -1, 0.5, 2 }, &gathered);
     }
-    var gathered: [8]f32 = undefined;
-    table.gather(&.{ 2, 0 }, &gathered, 0);
-    try std.testing.expectEqualSlices(f32, &.{ 3, -3, 0.5, 2, 1, -1, 0.5, 2 }, &gathered);
+    // A dense table beside a global weight_scale stays refused: its rows would be read unscaled.
+    var scaled = std.testing.tmpDir(.{});
+    defer scaled.cleanup();
+    const p = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.";
+    try embedded_ple.writeBf16Fixture(&scaled, p ++ "shards.");
+    try scaled.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"" ++ p ++ "shards.0.weight\":\"a.safetensors\",\"" ++ p ++ "shards.1.weight\":\"b.safetensors\",\"" ++ p ++ "weight_scale\":\"a.safetensors\"}}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try scaled.dir.realPath(io, &path_buf);
+    try std.testing.expectError(error.EmbeddedPleMissing, NgramTable.openEmbedded(path_buf[0..path_len], spec));
 }
 
 test "embedded PLE dequantizes an F8_E4M3 row with the pack's weight scale" {
