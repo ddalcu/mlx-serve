@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Security: web pages you did not open can no longer use your server.** Browser requests are accepted from this machine and from the server's own page; list any other origin in Settings > "Allowed web origins" (`--allow-origins`). Web apps loaded from `file://` or `app://` need listing too.
+- **Security: your saved provider keys can no longer be spent from the network** on a server without an API key, and secrets no longer appear in the process list.
+- **Behind a reverse proxy on the same machine, clients now need the API key** and get none of the local-only privileges.
+- **Stalled or crawling connections are dropped**, at most 512 are served at once, and the Agent Sandbox reaches the model without exposing it to the network.
 - **Tool calls no longer arrive with empty arguments** on Qwen3.5-style models at default settings (a regression since the last release).
 - **One request that fails while several are being read together no longer breaks the replies already streaming.**
 - **Vulkan (Linux): mixture-of-experts models route with MLX's own ops**, matching the other backends' numbers.
