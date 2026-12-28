@@ -47,25 +47,30 @@ enum ModelRowActions {
     }
 
     /// True when the row offers Resume: an unfinished download in a folder we write to.
-    static func showsResume(_ model: LocalModel) -> Bool {
+    static func showsResume(_ model: LocalModel,
+                            downloads: [String: DownloadManager.DownloadState] = [:]) -> Bool {
         !model.isDownloading && [.interruptedDownload, .missingShards].contains(model.defect)
             && [.mlxServe, .custom].contains(model.source)
+            // One transfer per repo: `resume` does nothing while another quant of it downloads.
+            && !downloads.contains { $0.value.status == .downloading && ChatModelPill.isTransfer(of: $0.key, for: model.path) }
     }
 
     /// The live transfer filling this row's folder, matched by its actual destination
     /// directory when recorded (covers `destDirOverride` and multi-variant subfolders),
-    /// else by repo id (`ChatModelPill.isTransfer`).
+    /// else by repo id (`ChatModelPill.isTransfer`). A GGUF folder is a shelf, so there
+    /// the transfer must be fetching the row's own file.
     static func transfer(for model: LocalModel,
                          in downloads: [String: DownloadManager.DownloadState])
         -> (repoId: String, state: DownloadManager.DownloadState)? {
-        let rawDir = model.quantFile == nil
-            ? model.path
-            : (model.path as NSString).deletingLastPathComponent
-        let modelDir = (rawDir as NSString).standardizingPath
+        let path = (model.path as NSString).standardizingPath
+        let modelDir = model.quantFile == nil ? path : (path as NSString).deletingLastPathComponent
         return downloads
             .filter { repoId, state in
                 guard state.status == .downloading else { return false }
                 if let dest = state.destDir {
+                    if let files = state.files {
+                        return files.contains { ((dest as NSString).appendingPathComponent($0) as NSString).standardizingPath == path }
+                    }
                     return (dest as NSString).standardizingPath == modelDir
                 }
                 return ChatModelPill.isTransfer(of: repoId, for: model.path)

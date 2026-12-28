@@ -1124,4 +1124,55 @@ final class HuggingFaceRootTests: XCTestCase {
         XCTAssertEqual(updated.first?.modelType, "qwen4_moe")
         XCTAssertNil(updated.first?.defect)
     }
+
+    private func scan(_ dir: String) -> LocalModel? {
+        DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached", idKey: "acme/cached", source: .mlxServe).first
+    }
+
+    /// The last shard of a split quant lands by a rename inside the quant's subfolder.
+    func testAShardLandingInASubfolderEndsTheInterruptedState() throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("acme/split-gguf")
+        let quant = (dir as NSString).appendingPathComponent("Q4")
+        try FileManager.default.createDirectory(atPath: quant, withIntermediateDirectories: true)
+        let first = (quant as NSString).appendingPathComponent("m-00001-of-00002.gguf")
+        let second = (quant as NSString).appendingPathComponent("m-00002-of-00002.gguf")
+        try Data(count: 2_000_000).write(to: URL(fileURLWithPath: first))
+        try Data(count: 2_000_000).write(to: URL(fileURLWithPath: second + ".partial"))
+        XCTAssertEqual(scan(dir)?.defect, .interruptedDownload)
+
+        try FileManager.default.moveItem(atPath: second + ".partial", toPath: second)
+
+        XCTAssertNotNil(scan(dir))
+        XCTAssertNil(scan(dir)?.defect)
+    }
+
+    func testWeightsArrivingInASubfolderAreSeen() throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("acme/pack")
+        let sub = (dir as NSString).appendingPathComponent("transformer")
+        try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+        try "{}".write(toFile: (dir as NSString).appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(scan(dir)?.defect, .missingWeights)
+
+        try Data(count: 2_000_000).write(to: URL(fileURLWithPath: (sub as NSString).appendingPathComponent("model.safetensors")))
+
+        XCTAssertNil(scan(dir)?.defect)
+    }
+
+    /// A file growing under its own name leaves the folder's own mtime and entry count alone.
+    func testAFileGrowingInPlaceIsSeen() throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("acme/growing")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try "{}".write(toFile: (dir as NSString).appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        let shard = (dir as NSString).appendingPathComponent("model.safetensors")
+        try Data(count: 10).write(to: URL(fileURLWithPath: shard))
+        XCTAssertEqual(scan(dir)?.defect, .missingWeights)
+
+        let handle = try XCTUnwrap(FileHandle(forWritingAtPath: shard))
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(count: 2_000_000))
+        try handle.close()
+
+        XCTAssertNil(scan(dir)?.defect)
+        XCTAssertGreaterThan(scan(dir)?.sizeBytes ?? 0, 2_000_000)
+    }
 }

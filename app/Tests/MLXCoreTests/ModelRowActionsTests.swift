@@ -57,6 +57,31 @@ final class ModelRowActionsTests: XCTestCase {
                      "exact destDir must not claim a different root's copy")
     }
 
+    /// A GGUF folder is a shelf: only the quants a transfer is fetching show it, nested split shards included.
+    func testAQuantRowShowsOnlyATransferOfItsOwnFile() {
+        let repo = "/Users/x/.mlx-serve/models/org/m-GGUF"
+        func row(_ file: String) -> LocalModel {
+            LocalModel(id: "mlxServe:org/m-GGUF#\(file)", name: "org/m-GGUF", path: "\(repo)/\(file)",
+                       sizeFormatted: "1 GB", modelType: "gguf", source: .mlxServe, kind: .base,
+                       quantFile: (file as NSString).lastPathComponent)
+        }
+        let shards = ["Q4/m-Q4-00001-of-00002.gguf", "Q4/m-Q4-00002-of-00002.gguf"]
+        let downloads = ["org/m-GGUF": DownloadManager.DownloadState(status: .downloading, destDir: repo, files: shards)]
+        XCTAssertNotNil(ModelRowActions.transfer(for: row(shards[0]), in: downloads))
+        XCTAssertNil(ModelRowActions.transfer(for: row("m-Q8_0.gguf"), in: downloads))
+    }
+
+    /// One transfer per repo: Resume on a sibling quant would do nothing while another downloads.
+    func testResumeIsNotDrawnWhileTheRepoIsAlreadyDownloading() {
+        let m = LocalModel(id: "mlxServe:org/m-GGUF#m-Q8_0.gguf", name: "org/m-GGUF",
+                           path: "/Users/x/.mlx-serve/models/org/m-GGUF/m-Q8_0.gguf", sizeFormatted: "1 GB",
+                           modelType: "gguf", source: .mlxServe, kind: .base, quantFile: "m-Q8_0.gguf",
+                           defect: .interruptedDownload)
+        let running = DownloadManager.DownloadState(status: .downloading)
+        XCTAssertTrue(ModelRowActions.showsResume(m, downloads: ["org/other": running]))
+        XCTAssertFalse(ModelRowActions.showsResume(m, downloads: ["org/m-GGUF": running]))
+    }
+
     /// Our own tree: trash from the start, no lock to click.
     /// An unfinished download we own can be resumed from its row; a folder another tool owns, a complete
     /// model, a folder with no weights at all, or one still downloading cannot.

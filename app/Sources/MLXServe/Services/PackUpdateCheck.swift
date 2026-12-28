@@ -220,37 +220,7 @@ extension DownloadManager {
         updateSweep = nil
     }
 
-    /// Finish an unfinished download from its My Models row, after a relaunch too: the folder's marker (or
-    /// its name) says which repo and files it is, and only what is missing or partial is fetched into it.
-    func resume(_ m: LocalModel, onFinish: @escaping @MainActor () -> Void) {
-        let base = m.quantFile == nil ? m.path : (m.path as NSString).deletingLastPathComponent
-        let marker = PackSource.read(dir: base) ?? PackSource.read(dir: (base as NSString).deletingLastPathComponent)
-        let pendingRepo = marker?.repo ?? ModelCard.repoId(localName: m.name) ?? m.name
-        if downloads[pendingRepo]?.status == .downloading { return }
-        // Show immediate feedback on the row and Downloads tab while Hugging Face answers the tree listing.
-        downloads[pendingRepo] = DownloadState(status: .downloading, statusText: "Resuming…", destDir: base)
-        Task { @MainActor in
-            let check = await checkForUpdate(m, drafterOff: ModelSettingsFile.load().override(for: m.path)?.drafter == "off")
-            // Respect Cancel pressed while Hugging Face was still answering the tree listing.
-            guard downloads[pendingRepo]?.status == .downloading else { return }
-            let why: String
-            switch check.result {
-            case .update:
-                if check.repo != pendingRepo { downloads.removeValue(forKey: pendingRepo) }
-                return startUpdate(check, onFinish: onFinish)
-            case .skipped(let reason): why = "Cannot resume: \(reason)."
-            case .failed: why = "Could not reach Hugging Face."
-            case .upToDate, .localCopy: why = "Nothing to resume: Hugging Face has no missing files for this folder."
-            }
-            if downloads[pendingRepo]?.statusText == "Resuming…" {
-                downloads.removeValue(forKey: pendingRepo)
-            }
-            presentFailureAlert(repoId: check.repo.isEmpty ? m.name : check.repo, message: why)
-            onFinish()
-        }
-    }
-
-    private func checkForUpdate(_ m: LocalModel, drafterOff: Bool) async -> UpdateCheck {
+    func checkForUpdate(_ m: LocalModel, drafterOff: Bool) async -> UpdateCheck {
         let base = m.quantFile == nil ? m.path : (m.path as NSString).deletingLastPathComponent
         let marker = PackSource.read(dir: base) ?? PackSource.read(dir: (base as NSString).deletingLastPathComponent)
         let repo: String
