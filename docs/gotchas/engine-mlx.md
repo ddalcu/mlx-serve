@@ -860,7 +860,7 @@ kernels log `[batched] ... engaged (slots=N)`; an arm whose curls did not overla
 When prompt lookup yielded to plain batched decode, Gemma 4 could emit `<turn|>` and count it as output.
 The end token was already sampled, but no pending logits made the batch drain its pipeline. Check every
 unconstrained lookahead before forwarding or committing it. A constrained row forwards its last committed token.
-Guards include `batched tick stops a speculative lookahead` and `test_batched_eos.py`.
+Guard: `batched tick stops a speculative lookahead`.
 
 ### A plain row in the batched tick skipped the serial step's per-tick guards
 Defect: a plain request decoding beside others ran a repetition loop to `max_tokens` that the same request alone had

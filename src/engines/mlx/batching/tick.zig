@@ -94,8 +94,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
             continue;
         }
-        const bare = !gen.has_pending_logits and !gen.has_pending_token;
-        if (gen.sampling.constraint != null and gen.has_pending_logits) {
+        if(gen.sampling.constraint != null and gen.has_pending_logits) {
             // A constrained slot from the serial step: the token its pending logits hold is sampled and emitted now.
             const emitted = gen.drainConstrainedForBatch(slot.allocator) catch |err| {
                 slot.markError(@errorName(err));
@@ -136,7 +135,6 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         // Constrained rows forward an already committed token instead.
         if (gen.sampling.constraint == null) {
             if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
-                if (bare) log.debug("[batched] stopped on a bare EOS lookahead (slots={d})\n", .{N});
                 finishSlot(sch, slot, "stop");
                 continue;
             }
