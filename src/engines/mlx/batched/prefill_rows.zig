@@ -155,6 +155,18 @@ pub fn forSlot(slot: *Slot) ?*Group {
     return if (g.member(slot)) g else null;
 }
 
+/// A throwing forward can return before a pending Metal error reaches the latch.
+pub fn drainFailure(first: anyerror) anyerror {
+    if (!mlx.noGpuBackend()) mlx.drainGpu();
+    if (mlx.errorPending()) mlx.checkError() catch |e| {
+        return switch (first) {
+            error.OutOfMemory, error.MlxFailure => first,
+            else => e,
+        };
+    };
+    return first;
+}
+
 pub const Group = struct {
     members: []const *Slot,
     /// Prefills the slots after the one arriving (the scheduler's chain).
@@ -194,12 +206,7 @@ pub const Group = struct {
     }
 
     fn discardFailed(g: *Group) void {
-        // Later command buffers can still fail. Consume the group's latch before another slot decodes.
-        if (!mlx.noGpuBackend()) mlx.drainGpu();
-        if (mlx.errorPending()) mlx.checkError() catch |e| {
-            const classified = if (g.failed) |first| first == error.OutOfMemory or first == error.MlxFailure else false;
-            if (!classified) g.failed = e;
-        };
+        g.failed = drainFailure(g.failed orelse error.MlxError);
         for (g.rows[0..g.n]) |*row| row.deinit();
     }
 
@@ -527,6 +534,23 @@ test "prefill rows drain a later callback without replacing the classified failu
     defer mlx.resetFaultChunkForTest();
     mlx.latchErrorForTest("[slice_update] Invalid slice sizes.");
     group.discardFailed();
+    try testing.expectEqual(@as(?anyerror, error.OutOfMemory), group.failed);
+    try mlx.checkErrorDecode();
+}
+
+test "a failed prefill group owns the error reported at GPU synchronization" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const Stub = struct {
+        fn rest(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    var group = Group{ .members = &.{}, .rest_ctx = &marker, .rest = Stub.rest, .failed = error.MlxError };
+    mlx.resetFaultChunkForTest();
+    defer mlx.resetFaultChunkForTest();
+    mlx.armLatchingFaultWithForTest(1, "[METAL] Command buffer execution failed: Insufficient Memory.");
+    defer mlx.armLatchingFaultForTest(0);
+    group.discardFailed();
+    try testing.expect(mlx.latchingFaultFiredForTest());
     try testing.expectEqual(@as(?anyerror, error.OutOfMemory), group.failed);
     try mlx.checkErrorDecode();
 }

@@ -110,6 +110,18 @@ pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     return outcome;
 }
 
+fn settlePrefillFailure(slot: *Slot, cause: anyerror) anyerror {
+    if (!@import("../../mlx/ffi.zig").errorPending()) {
+        // The group has already drained its own failure. A solo retry can fail independently.
+        if (prefill_rows.forSlot(slot)) |g| if (g.failed) |e| if (e == cause) return cause;
+        switch (cause) {
+            error.PrefillHeldForMemory, error.BoundaryTailTooLarge, error.QsaHistoryGap => return cause,
+            else => {},
+        }
+    }
+    return prefill_rows.drainFailure(cause);
+}
+
 fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     const scope = log.beginRequest(slot.request_id, false);
     defer log.endRequest(scope);
@@ -124,7 +136,9 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     var prefill_sw = io_util.Stopwatch.init(sch.io);
     var qsa_gap_retried = false;
     prefill: while (true) {
-        runPrefill(sch, slot) catch |err| {
+        const pending = @import("../../mlx/ffi.zig").errorPending();
+        runPrefill(sch, slot) catch |cause| {
+            const err = if (pending) cause else settlePrefillFailure(slot, cause);
             if (err == error.Cancelled) {
                 log.info("[scheduler] prefill aborted: client disconnected\n", .{});
                 finishSlot(sch, slot, "cancelled");
@@ -770,6 +784,104 @@ test "a pass that empties the decode list publishes zero in-flight generated tok
     defer sch.queue_mu.unlock(sch.io);
     publishLiveKvResidency(&sch, null, 0);
     try testing.expectEqual(@as(u64, 0), sch.inflight_generated_tokens.load(.monotonic));
+}
+
+test "a failed solo prefill leaves no MLX error for the next decode" {
+    const ffi = @import("../../mlx/ffi.zig");
+    const abi = @import("../../abi/plugin.zig");
+    const Fault = struct {
+        called: bool = false,
+        delayed: bool,
+
+        fn forward(m: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const fault: *@This() = @ptrCast(m);
+            fault.called = f.prefill;
+            const oom = "[METAL] Command buffer execution failed: Insufficient Memory.";
+            if (fault.delayed) ffi.armLatchingFaultWithForTest(1, oom) else ffi.latchErrorForTest(oom);
+            return .refuse(.failed, "solo forward failed");
+        }
+    };
+    const table: abi.ModelTable = .{
+        .name = .of("solo_fault"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = &Fault.forward,
+        .cache = &.{},
+        .weights = &.{},
+    };
+    for ([_]bool{ false, true }) |delayed| {
+        if (delayed and ffi.noGpuBackend()) continue;
+        var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
+        var served: @import("../../sdk/config/served_context.zig").ServedContext = .{ .state = .decided, .tokens = 128 };
+        var t: @import("cache/budget.zig").TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        t.sch.promise_ledger = .{};
+        t.sch.gen_reserve_bytes = 0;
+        t.sch.live_gen_ms = 0;
+        t.sch.no_batched_decode = false;
+        t.cfg[0] = .{ .model_type = "solo_fault", .num_hidden_layers = 1, .plugin = &binding, .served = &served };
+        var xfm = try @import("modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], ffi.mlx_default_cpu_stream_new());
+        defer xfm.deinit();
+        var fault: Fault = .{ .delayed = delayed };
+        var bound: @import("plugin/driver.zig").Bound = .{ .table = &table, .model = &fault };
+        xfm.plugin = &bound;
+        defer xfm.plugin = null;
+        var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(testing.allocator, .byte_level_bpe);
+        defer tok.deinit();
+        t.model[0].transformer = &xfm;
+        defer t.model[0].transformer = null;
+        t.model[0].tokenizer = &tok;
+        defer t.model[0].tokenizer = null;
+        const slot = try t.request(0, &.{ 1, 2, 3 });
+        defer slot.deinit();
+        slot.prefix_cache = null;
+        slot.in_pass.store(1, .release);
+        defer _ = slot.in_pass.fetchSub(1, .acq_rel);
+        ffi.resetFaultChunkForTest();
+        defer ffi.resetFaultChunkForTest();
+        defer ffi.armLatchingFaultForTest(0);
+        slot.boundary_max_tail = 1;
+        ffi.latchErrorForTest("earlier decode failure");
+        try testing.expectEqual(AdmitOutcome.tail_too_large, prefillAdmitted(&t.sch, slot));
+        try testing.expectError(error.MlxFailure, ffi.checkErrorDecode());
+        slot.boundary_max_tail = null;
+        try testing.expectEqual(AdmitOutcome.errored, prefillAdmitted(&t.sch, slot));
+        try testing.expect(fault.called);
+        if (delayed) try testing.expect(ffi.latchingFaultFiredForTest());
+        try ffi.checkErrorDecode();
+        try testing.expectEqualStrings("OutOfMemory", slot.error_code orelse return error.MissingSlotError);
+    }
+}
+
+test "a failed prefill drains cancellation after submission" {
+    try expectLatePrefillError(error.Cancelled);
+}
+
+test "a failed module prefill drains an error reported after the call returns" {
+    try expectLatePrefillError(error.EngineFailed);
+}
+
+fn expectLatePrefillError(cause: anyerror) !void {
+    const ffi = @import("../../mlx/ffi.zig");
+    if (ffi.noGpuBackend()) return error.SkipZigTest;
+    var slot: Slot = undefined;
+    ffi.resetFaultChunkForTest();
+    defer ffi.resetFaultChunkForTest();
+    defer ffi.armLatchingFaultForTest(0);
+    try testing.expectEqual(cause, settlePrefillFailure(&slot, cause));
+    ffi.armLatchingFaultWithForTest(1, "[METAL] Command buffer execution failed: Insufficient Memory.");
+    for ([_]anyerror{ error.PrefillHeldForMemory, error.BoundaryTailTooLarge, error.QsaHistoryGap }) |control| {
+        try testing.expectEqual(control, settlePrefillFailure(&slot, control));
+    }
+    try testing.expect(!ffi.latchingFaultFiredForTest());
+    try testing.expectEqual(error.OutOfMemory, settlePrefillFailure(&slot, cause));
+    try testing.expect(ffi.latchingFaultFiredForTest());
+    try ffi.checkErrorDecode();
 }
 
 test "a slot held for memory does not hold back the rest of its batch" {
