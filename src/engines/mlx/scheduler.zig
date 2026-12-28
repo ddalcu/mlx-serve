@@ -885,6 +885,19 @@ fn loadAfterUnloadingIdle(comptime T: type, ctx: anytype, load: fn (@TypeOf(ctx)
     }
 }
 
+/// A CPU-side load step failed before the claim. The entry keeps the pack's failure (/v1/models shows it, the next
+/// request fails fast) unless another request's load owns it by now or the host merely ran short.
+fn preloadFailed(self: *Scheduler, entry: *LoadedModel, err: anyerror) anyerror {
+    self.registry.mutex.lockUncancelable(self.io);
+    defer self.registry.mutex.unlock(self.io);
+    if (entry.state == .unloaded and !loads.failureRetries(@errorName(err))) self.registry.markErrorLocked(entry, @errorName(err));
+    return switch (err) {
+        error.OutOfMemory => error.InsufficientMemory,
+        error.UnsupportedQuantMode, error.UnsupportedQuantBits => err,
+        else => error.LoadFailed,
+    };
+}
+
 fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // A lost GPU context fails every MLX call: nothing is loaded or served until a restart.
     if (mlx.gpuContextLost()) return error.GpuContextLost;
@@ -908,19 +921,10 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
 
     // CPU-only pre-load: parse config / load tokenizer / load chat
     // config. Cheap (~tens of ms); kept outside the mutex so other
-    // requests on other models stay unblocked. On failure, mark the
-    // entry `.error_state` so /v1/models surfaces the failure (and
-    // future ensureLoaded calls fail fast instead of re-tripping the
-    // same parse error). FileNotFound / parse errors land here.
+    // requests on other models stay unblocked (`preloadFailed`).
     var settings = model_settings.overrideFor(self.allocator, self.io, entry.path);
     defer settings.deinit(self.allocator);
-    const cpu_state = preloadCpuState(self.allocator, self.io, entry.path, settings.ctx_size orelse self.gguf_ctx_size, settings.ggufEngine()) catch |err| {
-        self.registry.mutex.lockUncancelable(self.io);
-        self.registry.markErrorLocked(entry, @errorName(err));
-        self.registry.mutex.unlock(self.io);
-        if (err == error.UnsupportedQuantMode or err == error.UnsupportedQuantBits) return err;
-        return error.LoadFailed;
-    };
+    const cpu_state = preloadCpuState(self.allocator, self.io, entry.path, settings.ctx_size orelse self.gguf_ctx_size, settings.ggufEngine()) catch |err| return preloadFailed(self, entry, err);
     // Ownership: on success transfers to the entry inside the
     // inference thread's `doLoadOnInferenceThread`; on any error from
     // here on, free them ourselves before returning.
@@ -949,12 +953,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     const engine_bills = owned.gguf == null and @import("../../host/plugins/loader.zig").engineServes(entry.path);
     const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and !engine_bills;
     const validated_model_bytes: ?u64 = if (mlx_text)
-        residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| {
-            self.registry.mutex.lockUncancelable(self.io);
-            if (entry.state == .unloaded) self.registry.markErrorLocked(entry, @errorName(err));
-            self.registry.mutex.unlock(self.io);
-            return error.LoadFailed;
-        }
+        residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| return preloadFailed(self, entry, err)
     else
         null;
     const discovered_bytes = entry.bytes_on_disk;
@@ -1521,6 +1520,41 @@ test "a load refused for memory leaves the registry unlocked and the entry unloa
     try t.expectEqual(model_registry_mod.LoadState.unloaded, cold.state);
     try t.expectEqual(@as(u32, 0), cold.refcount.load(.acquire));
     try t.expectEqual(@as(u64, 0), reg.reserved_bytes);
+}
+
+test "a load step the host ran short on, or one that lost the claim, leaves the model's entry alone" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen3\"}" });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    var reg = try ModelRegistry.init(t.allocator, io, null, 2, 0, null);
+    defer reg.deinit();
+    const cold = try reg.registerStub("cold", path, null);
+
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    var sch: Scheduler = undefined;
+    sch.allocator = failing.allocator();
+    sch.io = io;
+    sch.registry = reg;
+    sch.gguf_ctx_size = 0;
+    try t.expectError(error.InsufficientMemory, ensureLoadedOnce(&sch, "cold"));
+    try t.expectEqual(model_registry_mod.LoadState.unloaded, cold.state);
+
+    reg.mutex.lockUncancelable(io);
+    try t.expect(reg.tryBeginLoadLocked(cold)); // another request's load
+    reg.mutex.unlock(io);
+    try t.expectEqual(error.LoadFailed, preloadFailed(&sch, cold, error.FileNotFound));
+    try t.expectEqual(model_registry_mod.LoadState.loading, cold.state);
+    reg.mutex.lockUncancelable(io);
+    reg.markUnloadedLocked(cold);
+    reg.mutex.unlock(io);
+    try t.expectEqual(error.LoadFailed, preloadFailed(&sch, cold, error.ProcessFdQuotaExceeded));
+    try t.expectEqual(model_registry_mod.LoadState.unloaded, cold.state);
+    try t.expectEqual(error.LoadFailed, preloadFailed(&sch, cold, error.FileNotFound));
+    try t.expectEqual(model_registry_mod.LoadState.error_state, cold.state);
 }
 
 test "a live MTP slot never ticks regular, an unarmed one always does" {

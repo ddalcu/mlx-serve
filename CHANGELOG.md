@@ -6,6 +6,11 @@
 - **My Models: clicking Size on Disk or Model sorts each group**, resuming an interrupted download shows progress right away instead of staying stuck on `Interrupted`, and large libraries no longer re-read `model-settings.json` per row or stall background rescans.
 - **Chat model selector (`⌘L` / composer pill): smoother hover on large libraries and a per-row Model Settings button** (blue when overrides are saved), and Model Settings collapses **Generation defaults** by default.
 - **Lower idle and streaming CPU in the macOS app**: settled Markdown blocks stay cached while replies stream, settled model folders skip repeated full-disk size crawls during downloads, and status/download polls coalesce redundant redraws.
+- **The SSD prompt cache no longer grows without bound**: at load, older saved prompts of other models beyond the disk limit are removed, and a memory spike while restoring one no longer deletes it.
+- **Large GGUF models are handled properly:** split files and context memory count against memory limits, idle models are unloaded to make room, and a model that cannot fit is refused with a clear error.
+- **A model that failed to load can load again** once its setting is changed, without restarting the server.
+- **A failed embedding or image/audio encoding request no longer fails a chat**, and a request waiting for memory gives its cached prompt back meanwhile.
+- **Source builds say which commit they are** in `mlx-serve --version` (thanks @chrisunderscorek), and plugins can use the Hadamard quant blocks through the kit (thanks @Teejer).
 - **Long prompts on streamed Qwen4 are read a little faster** when experts come off the SSD (thanks @chrisvil).
 - **NVIDIA and Linux:** `--kv-quant sym8gs16` now says it needs Metal instead of failing every request; a request or saved model setting asking for it is ignored with a warning.
 - **Security: web pages you did not open can no longer use your server.** Browser requests are accepted from this machine and from the server's own page; list any other origin in Settings > "Allowed web origins" (`--allow-origins`). Web apps loaded from `file://` or `app://` need listing too.

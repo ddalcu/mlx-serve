@@ -4726,7 +4726,7 @@ pub const HotPrefixCache = struct {
         d.ssd_first = self.ssd_first;
         d.enableBackgroundWriter();
         // Startup sweep of strays + root-wide LRU across sibling fingerprints.
-        if (self.ssd_first) d.sweepSiblings();
+        d.sweepSiblings();
     }
 
     /// #330 adjacent: when the byte budget is exceeded with the just-updated
@@ -6319,6 +6319,37 @@ test "HotPrefixCache: disk-only commit persists the full prefix and retains no R
     }
 }
 
+test "HotPrefixCache: arming a disk tier trims other models' roots to its budget, never a held one" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var ids: [600]u32 = undefined;
+    for (&ids, 0..) |*x, i| x.* = @intCast(i + 7);
+    for ([_][]const u8{ "fp-gone", "fp-loaded" }) |fp| {
+        var other = HotPrefixCache.initWithMem(testing.allocator, 1, 0);
+        defer other.deinit();
+        other.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, fp, 0, 128);
+        var cache = try KVCache.init(testing.allocator, 1);
+        defer cache.deinit();
+        try testFillCache(&cache, s, 1, 600);
+        _ = try other.commit(&cache, &ids, false);
+        other.flushPendingDisk(s);
+    }
+    const held = try kv_disk_cache.DiskTier.lockRoot(testing.allocator, io, base, "fp-loaded");
+    defer held.close(io);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 1, 0);
+    defer hc.deinit();
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-new", 1, 128);
+    hc.armDiskTier(&.{ .model_type = "llama" });
+    try testing.expect(!hc.ssd_first);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-gone/e1/meta.json", .{}));
+    _ = try tmp.dir.statFile(io, "fp-loaded/e1/meta.json", .{});
+}
+
 test "HotPrefixCache: SSD-only, another variant's commit keeps the pending record" {
     const io = std.testing.io;
     const s = mlx.gpuStream();
@@ -6877,6 +6908,53 @@ test "HotPrefixCache: an SSD entry that fails to restore is poisoned, not retrie
     try testing.expectEqual(@as(usize, 0), res.matched);
     try testing.expect(hc2.disk.?.entryPoisoned(id));
     mlx.dropLatchedErrorUnless(false);
+}
+
+test "HotPrefixCache: an SSD restore that runs out of memory keeps the entry" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 7);
+    for ([_]bool{ false, true }) |hybrid| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const base = buf[0..try tmp.dir.realPath(io, &buf)];
+        {
+            var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+            hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-starved", 0, 128);
+            defer hc.deinit();
+            var cache = try KVCache.init(testing.allocator, 3);
+            defer cache.deinit();
+            try testFillCache(&cache, s, 3, 600);
+            if (hybrid) {
+                var ssm = pcBuildHybrid(s, 100.0, 500.0);
+                defer pcFreeHybrid(&ssm);
+                const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+                cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &ssm, 512, s);
+                _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+            } else _ = try hc.commit(&cache, &tokens, false);
+            hc.flushPendingDisk(s);
+        }
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-starved", 0, 128);
+        defer hc.deinit();
+        const id = hc.disk.?.entries.items[0].id;
+        var cache = try KVCache.init(testing.allocator, 3);
+        defer cache.deinit();
+        var ssm = pcEmptySsm();
+        defer pcFreeHybrid(&ssm);
+        const states: ?[]SSMCacheEntry = if (hybrid) &ssm else null;
+        var moe_off: usize = 0;
+        mlx.armLatchingFaultWithForTest(1, "[metal::malloc] Unable to allocate 8589934592 bytes.");
+        const starved = try hc.lookupAndRestore(&cache, &moe_off, states, s, &tokens, false, &.{}, null, null);
+        try testing.expect(mlx.latchingFaultFiredForTest());
+        try testing.expectEqual(@as(usize, 0), starved.matched);
+        try testing.expect(!mlx.errorPending());
+        try testing.expect(!hc.disk.?.entryPoisoned(id));
+        const retry = try hc.lookupAndRestore(&cache, &moe_off, states, s, &tokens, false, &.{}, null, null);
+        try testing.expectEqual(@as(usize, if (hybrid) 512 else 599), retry.matched);
+    }
 }
 
 test "HotPrefixCache: RAM match at least as long as disk skips the SSD read" {
@@ -13875,6 +13953,11 @@ const ModuleFake = struct {
     fail_slice: bool = false,
     cuts: [4]Snap = undefined,
     n_cuts: usize = 0,
+    /// Where a restore from disk runs out of memory.
+    starve: enum { none, import, begin } = .none,
+    imported: Snap = undefined,
+
+    const starved_msg = "[metal::malloc] Unable to allocate 8589934592 bytes.";
 
     const Snap = struct {
         owner: *ModuleFake,
@@ -13933,7 +14016,26 @@ const ModuleFake = struct {
         out.* = key;
         return .ok;
     }
-    fn begin(_: *anyopaque, _: u32, _: plugin_abi.Span(u32), _: plugin_abi.Array, _: u64, _: bool) callconv(.c) plugin_abi.Verdict {
+    fn begin(m: *anyopaque, _: u32, _: plugin_abi.Span(u32), _: plugin_abi.Array, restored_rows: u64, _: bool) callconv(.c) plugin_abi.Verdict {
+        if (get(m).starve != .begin or restored_rows == 0) return .ok;
+        mlx.latchErrorForTest(starved_msg);
+        return plugin_abi.Verdict.refuse(.failed, "fake prompt setup failed");
+    }
+    fn importPlan(_: *anyopaque, _: plugin_abi.Str, out_peak: *u64) callconv(.c) plugin_abi.Verdict {
+        out_peak.* = 0;
+        return .ok;
+    }
+    fn importArrays(m: *anyopaque, ids: plugin_abi.Span(u32), _: plugin_abi.Str, _: plugin_abi.Span(plugin_abi.AuxTensor), out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+        const f = get(m);
+        out.* = null;
+        if (f.starve == .import) {
+            mlx.latchErrorForTest(starved_msg);
+            return plugin_abi.Verdict.refuse(.failed, "fake import failed");
+        }
+        var key: u64 = 0;
+        for (ids.slice()) |id| key += id;
+        f.imported = .{ .owner = f, .ids = ids.slice(), .key = key };
+        out.* = &f.imported;
         return .ok;
     }
     fn noSnapshot(_: *anyopaque, _: u32, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
@@ -14014,9 +14116,9 @@ const ModuleFake = struct {
         .describe = &describe,
         .prefix_key = &prefixKey,
         .begin_prompt = &begin,
-        .import_plan = undefined,
+        .import_plan = &importPlan,
         .export_arrays = &exportArrays,
-        .import_arrays = undefined,
+        .import_arrays = &importArrays,
     };
     const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
     const weights: plugin_abi.WeightHooks = .{};
@@ -16608,6 +16710,63 @@ test "failed and cancelled requests keep the restored module entry and its expor
         try testing.expectEqual(.ram, again.source);
         try testing.expectEqual(hit.entry_id, again.entry_id);
         try testing.expectEqual(@as(u64, 0), hc.module_export_losses_total);
+    }
+}
+
+test "HotPrefixCache module: a restore that runs out of memory keeps the SSD record" {
+    const a = testing.allocator;
+    const prefill = @import("../prefill.zig");
+    const registry = @import("../../../host/registry/registry.zig");
+    for ([_]bool{ false, true }) |at_prompt_setup| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var fake: ModuleFake = .{};
+        var bound: plugin_driver.Bound = undefined;
+        var xfm = try @import("../modules/shell.zig").moduleShell(a, .{ .num_hidden_layers = 0 }, mlx.mlx_default_cpu_stream_new());
+        defer xfm.deinit();
+        const binding = fake.bind(&bound, &xfm);
+        defer xfm.plugin = null;
+        var hc = try ModuleDiskTest.init(&tmp, 1);
+        defer hc.deinit();
+        var ids = ModuleDiskTest.ids(7);
+        var snap = ModuleDiskTest.snap(&fake, ids[0..512]);
+        _ = try snap.put(&hc, binding, &.{});
+        const cpu = mlx.weightLoadStream();
+        defer _ = mlx.mlx_stream_free(cpu);
+        try ModuleDiskTest.finish(&hc, cpu);
+        hc.evictAt(0, "test: only the SSD record is left");
+        const id = hc.disk.?.entries.items[0].id;
+
+        var model: registry.LoadedModel = undefined;
+        model.transformer = &xfm;
+        model.config = &xfm.config;
+        var slot: @import("../slot.zig").Slot = undefined;
+        slot.model = &model;
+        slot.prefix_cache = &hc;
+        slot.cache = try KVCache.init(a, 0);
+        defer slot.cache.deinit();
+        slot.moe_seq_offset = 0;
+        slot.full_prompt = &ids;
+        slot.vision_embeddings = null;
+        slot.mrope_pos = null;
+        slot.media = &.{};
+        slot.has_tools = false;
+        slot.skip_prefix_cache = false;
+        slot.cache_variant = 0;
+        slot.cache_key = 0;
+        slot.session = 0;
+        slot.module_start = null;
+        slot.ctx = .{ .cache = &slot.cache, .moe_seq_offset = &slot.moe_seq_offset, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null };
+        var sch = @import("../commit.zig").cacheScheduler(a);
+        sch.registry = try registry.ModelRegistry.init(a, testing.io, null, 4, 0, null);
+        defer sch.registry.deinit();
+
+        fake.starve = if (at_prompt_setup) .begin else .import;
+        try testing.expectEqual(0, try prefill.restoreModulePrompt(&sch, &slot, binding));
+        try testing.expect(!mlx.errorPending());
+        try testing.expectEqual(.committed, hc.disk.?.moduleState(id).?);
+        fake.starve = .none;
+        try testing.expectEqual(512, try prefill.restoreModulePrompt(&sch, &slot, binding));
     }
 }
 

@@ -33,6 +33,7 @@ const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
 const specYieldTick = @import("prefill_interleave.zig").specYieldTick;
 const orderByTail = @import("prefill_interleave.zig").orderByTail;
 const emptySlotCache = @import("prefill_interleave.zig").emptySlotCache;
+const resetRestoredSlot = @import("prefill_interleave.zig").resetRestoredSlot;
 const slotJoinTail = @import("prefill_interleave.zig").slotJoinTail;
 const interleaveDecodeTick = @import("prefill_interleave.zig").interleaveDecodeTick;
 const joinTickOwed = @import("prefill_interleave.zig").joinTickOwed;
@@ -146,7 +147,7 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
             }
             if (err == error.BoundaryTailTooLarge) return .tail_too_large;
             if (err == error.PrefillHeldForMemory) {
-                emptySlotCache(slot);
+                resetRestoredSlot(slot, "held for memory");
                 if (slot.legacy_gen) |*g| {
                     g.deinit(slot.allocator);
                     slot.legacy_gen = null;
@@ -926,6 +927,37 @@ test "a slot held for memory does not hold back the rest of its batch" {
     try expectSlots(&.{ warm_a, warm_c, queued }, sch.pending.items);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
     try testing.expectEqual(@as(usize, 0), sch.n_prefilling);
+}
+
+test "a request held after checking its cache entry out gives the entry back" {
+    const mlx = @import("../../mlx/ffi.zig");
+    const TwoModels = @import("cache/budget.zig").TwoModels;
+    const admit = @import("admission/admit.zig");
+    admit.installSchedulerHooks(true);
+    defer admit.installSchedulerHooks(false);
+    var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(testing.allocator, .byte_level_bpe);
+    defer tok.deinit();
+    var t: TwoModels = .{};
+    try t.init(1);
+    defer t.deinit();
+    var xfm = try @import("modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], mlx.mlx_default_cpu_stream_new());
+    defer xfm.deinit();
+    t.model[0].transformer = &xfm;
+    defer t.model[0].transformer = null;
+    t.model[0].tokenizer = &tok;
+    defer t.model[0].tokenizer = null;
+    try t.save(0, 3000, 8, 20_000);
+    // Another model's request is over but not freed by the loop yet: this one is held until it is.
+    try t.sch.cleanup_queue.append(testing.allocator, try t.request(1, &.{1}));
+    const ids = TwoModels.prompt(4096, 100_000);
+    const slot = try t.request(0, &ids);
+    defer slot.deinit();
+    t.leaveFree(admit.prefillAdmissionBill(&t.cfg[0], ids.len, 16, .dense, null, .{}).needed - 90 * TwoModels.MIB);
+    // The restore gave the slot its entry (`checkoutRestored`) before admission held it.
+    const entries = &t.model[0].prefix_cache.?.entries;
+    entries.items[0].checked_out_by = @intFromPtr(slot);
+    try testing.expectEqual(AdmitOutcome.held, prefillAdmitted(&t.sch, slot));
+    try testing.expectEqual(@as(?usize, null), entries.items[0].checked_out_by);
 }
 
 test "requests with little to read join between two ticks while the decoders keep their share" {
