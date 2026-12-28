@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Tool schemas with very small or very large number bounds reach the model intact** on `/v1/responses` and `/v1/messages` (they were turned into 0).
+
 - **Qwen3 on the Neural Engine (`--ane`) answers correctly again**: it produced repeated or blank text at every context size.
 
 - **With the prompt cache off, Neural Engine models no longer compute a reply's first word from the wrong prompt position.**

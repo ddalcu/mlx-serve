@@ -186,7 +186,7 @@ RESULT=$(curl -sf "$BASE/v1/responses" \
   -d '{
     "model":"mlx-serve",
     "input":"Do not call any tools. Reply with a JSON object whose answer is beach.",
-    "tools":[{"type":"function","name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],
+    "tools":[{"type":"function","name":"measure","parameters":{"type":"object","properties":{"value":{"type":"number","minimum":1e-40,"maximum":1e40}},"required":["value"]}}],
     "text":{"format":{"type":"json_schema","name":"direct_answer","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}}},
     "max_output_tokens":96,
     "temperature":0
@@ -196,6 +196,8 @@ OK_OPTIONAL_SCHEMA=$(echo "$RESULT" | python3 -c "
 import sys, json
 try:
     r = json.loads(sys.stdin.read())
+    value = r['tools'][0]['parameters']['properties']['value']
+    assert (value['minimum'], value['maximum']) == (1e-40, 1e40), f'changed tool bounds: {value}'
     fc = next((it for it in r['output'] if it['type'] == 'function_call'), None)
     assert fc is None, 'unexpected function_call output item'
     msg = next((it for it in r['output'] if it['type'] == 'message'), None)
