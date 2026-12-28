@@ -15,7 +15,7 @@ HTTP surfaces, request parsing, streams, sampling surfaces, LAN. Stories: `docs/
 - **A `/v1/models` row that is not resident answers from `registry/stub_cache.zig`** (kept while its dir's entries keep their size and mtime): LAN peers and agent CLIs poll the list, and a per-row file read is paid by every row on every call.
 - **Providers**: `<model>@<name>` from `~/.mlx-serve/providers.json` proxies `/v1/chat/completions` ONLY (other surfaces = named 400) through curl with the provider's key; rows ride `/v1/models` with a `provider` badge while the probe answers, a non-empty `models` list FILTERS the provider's list (and IS the list when it has none), none when unreachable. Never shared to the LAN. Design: `docs/reference.md`.
 - **LAN sharing**: proxy is a TRANSPORT; keyless gate = `routeClass` × `SharedSet`; `<id>@<peer>` mirroring; loops impossible by construction (self-token + tunnel marker, one hop). Design: `docs/reference.md`.
-- **Observability** (`--metrics`): zero cost off; TTFT at prefill completion; live tok/s via ONE atomic per tick; `/metrics.json` `usage` = the success counters split per model id (64 rows, `other` past them); an embedding (`embedding_*`, `mlx_serve:embedding_seconds`) and a media job (`media_*`, `mlx_serve:media_job_seconds`) count apart, once their 200 is written (to the Ollama translator on `/api/embed*`), never in the generation counters. `--api-key`: loopback exempt; `/health`+OPTIONS open; `constTimeEql`. No admin surface.
+- **Observability** (`--metrics`): zero cost off; TTFT at prefill completion; live tok/s via ONE atomic per tick; `/metrics.json` `usage` = the success counters split per model id (64 rows, `other` past them); an embedding (`embedding_*`, `mlx_serve:embedding_seconds`) and a media job (`media_*`, `mlx_serve:media_job_seconds`) count apart, once their 200 is written (to the Ollama translator on `/api/embed*`), never in the generation counters. `--api-key`: this machine exempt; `/health`+OPTIONS open; `constTimeEql`. No admin surface.
 
 ### Tool calling (server pipeline)
 
@@ -78,6 +78,12 @@ Sampling + logprobs + streams:
 - A Responses WebSocket keeps the canonical model ID. Each turn takes the queue permit before the model reference and drops both before the next read, or eviction can deadlock with HTTP admission.
 - **`Conn.close` sends FIN, then waits for the PEER to hang up (≤ 5 min) when the body is close-delimited** (SSE, NDJSON: no `Content-Length`): closed under a lagging reader, the kernel's `fin_timeout` RSTs it and the client gets ECONNRESET after every byte. A response written with a `Content-Length` sets `Conn.length_framed` and closes at once; an unmarked head keeps the wait. Guard: `tests/test_responses_streaming.sh` [G].
 - **Grammar**: every state has a legal byte; the mask never walks the vocabulary (#380, `token_mask.buildMask`, `nextConstrained` lazy); NO whitespace OUTSIDE the root, the model's own layout inside (`MAX_FREE_WS` 16); token→bytes tables are per-MODEL (`grammarTokenBytes`). Guard: `tests/test_json_mode_multi_model.sh`.
+
+Who may call:
+- **Browser pages pass `auth.admitBrowser`** (`--allow-origins`); no response head writes `Access-Control-Allow-Origin`: `Conn` adds it to whatever head goes out, relayed ones too.
+- **Owner-only acts test `peerIsThisMachine`, not `peerIsLoopback`** (key exemption, provider keys, loopback cache transfer): a same-host reverse proxy connects from loopback.
+- **A secret for curl goes through `curl_auth.AuthHeader`**, never argv: every local user reads the process table.
+- **No `SO_SNDTIMEO` or `O_NONBLOCK` under a `std` socket writer**: it panics on `EAGAIN`. Accepted sockets send through `Conn.drain`.
 
 LAN + console:
 - **LAN**: per-INTERFACE dns_sd callbacks, loopback-first fetches, eviction via `attemptKnown`; proxying bounded by the TUNNEL MARKER (`isTunneledRequest` at gate AND dispatch, ONE hop, `error.SelfFetch`).
