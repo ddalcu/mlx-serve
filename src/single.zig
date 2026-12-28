@@ -6,6 +6,7 @@ pub const mlx = server.mlx;
 pub const io_util = server.io_util;
 pub const log = server.log;
 pub const http_routes = @import("host/http/router.zig");
+pub const source_revision = @import("cli_version").revision;
 pub const mlx_scheduler = @import("engines/mlx/scheduler.zig");
 
 comptime {

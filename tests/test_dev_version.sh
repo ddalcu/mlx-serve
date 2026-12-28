@@ -83,7 +83,8 @@ if [[ $# -gt 0 ]]; then
     release=$(bash "$ROOT/scripts/dev-version.sh" "$ROOT" "$ROOT/app/Info.plist")
     rev=$(git -C "$ROOT" rev-parse --short=12 HEAD)
     case "$first_line" in
-        "mlx-serve $release (source $rev)"*|"mlx-serve $release (source $rev-dirty)"*) ;;
+        "mlx-serve $release (source $rev)"*) ;;
+        "mlx-serve $release (source $rev-dirty)"*) rev="$rev-dirty" ;;
         *) echo "FAIL built CLI: got '$first_line', expected release $release at $rev"; fail=1 ;;
     esac
 
@@ -96,12 +97,18 @@ if [[ $# -gt 0 ]]; then
     pid=$!
     trap 'srv_stop "$pid"; rm -rf "$tmp"' EXIT
     srv_wait_health "$url" 120 0.5 "$pid" || { cat "$tmp/server.log"; exit 1; }
-    server_version=$(curl -fsS -m 5 "$url/props" |
-        python3 -c 'import json,sys; print(json.load(sys.stdin)["server_version"])') || {
-        echo "FAIL could not read server_version from /props" >&2
+    versions=$(curl -fsS -m 5 "$url/props" |
+        python3 -c 'import json, sys
+props = json.load(sys.stdin)
+settings = props["settings"]
+print(props["server_version"], settings["version"], settings.get("revision", ""))') || {
+        echo "FAIL could not read version fields from /props" >&2
         cat "$tmp/server.log" >&2
         exit 1
     }
+    read -r server_version settings_version revision <<< "$versions"
     check "/props keeps the release number" "$server_version" "$release"
+    check "/props settings keep the release number" "$settings_version" "$release"
+    check "/props settings match the CLI revision" "$revision" "$rev"
 fi
 exit $fail
