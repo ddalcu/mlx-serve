@@ -61,6 +61,7 @@ pub const cells = .{
     @import("sdk/weights/lora.zig").props_shared,
     @import("engines/mlx/transformer.zig").cli_shared,
     @import("engines/mlx/generate.zig").prefillCli_shared,
+    @import("engines/mlx/scheduler.zig").globals_shared,
     @import("engines/mlx/cluster/distributed.zig").cluster_shared,
     @import("engines/mlx/cluster/overlap.zig").relay_tls,
     @import("engines/mlx/diag/profile.zig").profileState_shared,

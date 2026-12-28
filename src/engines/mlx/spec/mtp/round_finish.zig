@@ -47,6 +47,10 @@ fn mtpRoundBoundary(
         accepted = @intCast(idx);
         boundary_token = drafts[idx];
     }
+    if (self.toolOpenerCut(drafts[0..accepted])) |idx| {
+        accepted = @intCast(idx);
+        boundary_token = drafts[idx];
+    }
     return .{
         .accepted = accepted,
         .boundary_token = boundary_token,
@@ -741,4 +745,15 @@ test "mtpRoundBoundary: truncates at thinking phase change and does not score th
     const eos_before_close = mtpRoundBoundary(&gen, 5, &.{ 6, EOS, CLOSE, 8 }, 4, 4);
     try testing.expectEqual(@as(u32, 1), eos_before_close.accepted);
     try testing.expectEqual(@as(?u32, EOS), eos_before_close.boundary_token);
+
+    // A tool-call opener under a name window cuts the round too: the window samples what follows it.
+    const OPENER: u32 = 50;
+    var w: @import("../../../../sdk/request/name_window.zig").NameWindow = .{ .opener_id = OPENER, .nodes = &.{}, .token_bytes = undefined, .mask = &.{} };
+    gen.sampling.tool_window = &w;
+    const opener_cut = mtpRoundBoundary(&gen, 5, &.{ 6, 7, OPENER, 8 }, 4, 4);
+    try testing.expectEqual(@as(u32, 2), opener_cut.accepted);
+    try testing.expectEqual(@as(?u32, OPENER), opener_cut.boundary_token);
+    const close_first = mtpRoundBoundary(&gen, 5, &.{ 6, CLOSE, OPENER, 8 }, 4, 4);
+    try testing.expectEqual(@as(u32, 1), close_first.accepted);
+    try testing.expectEqual(@as(?u32, CLOSE), close_first.boundary_token);
 }

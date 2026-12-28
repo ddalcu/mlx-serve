@@ -25,10 +25,29 @@ pub const Refusal = error{ AblationStrength, AblationSlots };
 /// Whether this tree's ABI has `Forward.ablation`; without it the module serves none.
 pub const supported = @hasField(abi.Forward, "ablation");
 
-/// One slot's ablation as the forward hands it: the directions table `[slots, hidden]` f32, the slot's row of it, its
-/// strength, the host's key (equal keys ablate identically; 0 = none given) and whether it shares the unablated requests'
-/// cache (`abi.Ablation.shared`).
-pub const Spec = struct { directions: abi.Array, row: usize = 0, strength: f32, key: u64 = 0, shared: bool = false };
+/// One slot's ablation as the forward hands it: the directions table (`[slots, hidden]` f32, or `[slots, R, hidden]`
+/// beside its `reads`), the slot's row of it, its strength and the host's key (equal keys ablate identically; 0 = none
+/// given), whether it shares the unablated requests' cache (`abi.Ablation.shared`); of a layered table the `rows` it uses
+/// (0 = its row 0 for every write) and its `sites` (0 = all).
+pub const Spec = struct { directions: abi.Array, row: usize = 0, strength: f32, key: u64 = 0, rows: u32 = 0, reads: abi.Array = .{}, sites: u8 = 0, shared: bool = false };
+
+/// Where a write lands: its site and, past the embedding, its layer (a DSpark stage's index runs past the trunk's).
+pub const At = union(enum) {
+    embed,
+    attn: usize,
+    ffn: usize,
+    engram: usize,
+
+    /// Whether `sites` (0 = every write) names it.
+    fn in(at: At, sites: u8) bool {
+        return sites == 0 or sites & switch (at) {
+            .embed => abi.ablation_site_embed,
+            .attn => abi.ablation_site_attn,
+            .ffn => abi.ablation_site_ffn,
+            .engram => abi.ablation_site_engram,
+        } != 0;
+    }
+};
 
 /// Slot `k`'s ablation, or null: a host whose `Forward` ends before `ablation`, a forward without one, or a strength of
 /// 0 (that slot runs plain). A table without one strength per slot, or with a strength outside [0, `max_strength`],
@@ -44,7 +63,19 @@ pub fn ofSlot(f: *const abi.Forward, k: usize) Refusal!?Spec {
         if (strength == 0) return null;
         const keyed = a.size >= @offsetOf(abi.Ablation, "keys") + @sizeOf(abi.Span(u64)) and a.keys.len == strengths.len;
         const shares = a.size >= @offsetOf(abi.Ablation, "shared") + @sizeOf(abi.Span(u8)) and a.shared.len == strengths.len;
-        return .{ .directions = a.directions, .row = k, .strength = strength, .key = if (keyed) a.keys.slice()[k] else 0, .shared = shares and a.shared.slice()[k] != 0 };
+        var spec: Spec = .{ .directions = a.directions, .row = k, .strength = strength, .key = if (keyed) a.keys.slice()[k] else 0, .shared = shares and a.shared.slice()[k] != 0 };
+        if (a.size >= @offsetOf(abi.Ablation, "sites") + @sizeOf(abi.Span(u8))) {
+            if (a.rows.len > 0) {
+                if (a.rows.len != strengths.len) return error.AblationSlots;
+                spec.rows = a.rows.slice()[k];
+                spec.reads = a.reads;
+            }
+            if (a.sites.len > 0) {
+                if (a.sites.len != strengths.len) return error.AblationSlots;
+                spec.sites = a.sites.slice()[k];
+            }
+        }
+        return spec;
     }
 }
 
@@ -53,71 +84,99 @@ pub fn of(f: *const abi.Forward) Refusal!?Spec {
     return ofSlot(f, 0);
 }
 
-/// Whether `a`'s table is `[slots, dim]` f32 and holds the slot's row.
-pub fn shapeOk(a: Spec, slots: usize, dim: usize) bool {
+/// Whether `a`'s table is `[slots, dim]` f32 (layered: `[slots, R, dim]` with `reads` alike and `rows` <= R) and holds
+/// the slot's row; `slots` null: any number of them.
+pub fn shapeOk(a: Spec, slots: ?usize, dim: usize) bool {
     const d: A = .{ .ctx = a.directions.ctx };
-    if (d.ctx == null) return false;
+    const q: A = .{ .ctx = a.reads.ctx };
+    if (d.ctx == null or mlx.mlx_array_dtype(d) != .float32) return false;
     const sh = mlx.getShape(d);
-    return sh.len == 2 and sh[0] == slots and sh[1] == dim and a.row < slots and mlx.mlx_array_dtype(d) == .float32;
+    if (sh.len != @as(usize, if (q.ctx == null) 2 else 3) or sh[0] != slots orelse @as(usize, @intCast(sh[0])) or a.row >= sh[0] or sh[sh.len - 1] != dim) return false;
+    if (q.ctx == null) return a.rows == 0;
+    return a.rows <= sh[1] and mlx.mlx_array_dtype(q) == .float32 and std.mem.eql(c_int, mlx.getShape(q), sh);
 }
 
 /// An armed ablation: the unit direction `r` `[dim]`, the same as a column `col` `[dim, 1]` and the strength `s`, all
-/// f32, with the key of the table it came from.
+/// f32, with the key of the table it came from. Layered (`rows` > 0): `r` is the write rows `[rows, dim]` and `col`
+/// the unit read rows `[rows, dim]`, row 0 the embedding's and row `l + 1` layer `l`'s; `sites` 0 = every write.
 pub const Ablation = struct {
     r: A,
     col: A,
     s: A,
     key: u64 = 0,
+    rows: u32 = 0,
+    sites: u8 = 0,
 
     pub fn deinit(self: Ablation) void {
         for ([_]A{ self.r, self.col, self.s }) |x| _ = mlx.mlx_array_free(x);
     }
 };
 
-/// `a` armed: its row of the table as `r` and as `col`, and its strength, new arrays the caller owns. Nothing is left
-/// allocated when it fails.
+/// `a` armed: its row of the table as `r` and as `col` (layered: its rows of the write and read tables), and its
+/// strength, new arrays the caller owns. Nothing is left allocated when it fails.
 pub fn armed(a: Spec, dim: usize, s: S) !Ablation {
-    const d: A = .{ .ctx = a.directions.ctx };
-    if (d.ctx == null) return error.AblationShape;
-    const sh = mlx.getShape(d);
-    if (sh.len != 2 or a.row >= sh[0] or sh[1] != dim or mlx.mlx_array_dtype(d) != .float32) return error.AblationShape;
-    var row = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row);
-    const lo = [_]c_int{ @intCast(a.row), 0 };
-    const hi = [_]c_int{ @intCast(a.row + 1), @intCast(dim) };
-    const step = [_]c_int{ 1, 1 };
-    try mlx.check(mlx.mlx_slice(&row, d, &lo, 2, &hi, 2, &step, 2, s));
-    var r = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(r);
-    try mlx.check(mlx.mlx_reshape(&r, row, &[_]c_int{@intCast(dim)}, 1, s));
-    var col = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(col);
-    try mlx.check(mlx.mlx_reshape(&col, row, &[_]c_int{ @intCast(dim), 1 }, 2, s));
-    return .{ .r = r, .col = col, .s = mlx.mlx_array_new_float(a.strength), .key = a.key };
+    if (!shapeOk(a, null, dim)) return error.AblationShape;
+    const r = try tableRows(.{ .ctx = a.directions.ctx }, a, dim, s);
+    defer _ = mlx.mlx_array_free(r);
+    const q = if (a.rows > 0) try tableRows(.{ .ctx = a.reads.ctx }, a, dim, s) else ref(r);
+    defer _ = mlx.mlx_array_free(q);
+    return ofRows(r, q, a, s);
+}
+
+/// The rows `[max(rows, 1), dim]` `a` uses of its table `t`, a new array.
+fn tableRows(t: A, a: Spec, dim: usize, s: S) !A {
+    const nd = mlx.getShape(t).len;
+    const n: c_int = @intCast(@max(a.rows, 1));
+    const d: c_int = @intCast(dim);
+    var part = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(part);
+    const lo = [_]c_int{ @intCast(a.row), 0, 0 };
+    const hi = [_]c_int{ lo[0] + 1, if (nd == 3) n else d, d };
+    try mlx.check(mlx.mlx_slice(&part, t, &lo, nd, &hi, nd, &[_]c_int{ 1, 1, 1 }, nd, s));
+    return reshaped(part, &.{ n, d }, s);
+}
+
+/// The ablation of the write and read rows `r` and `q` `[max(rows, 1), dim]` under the scalars of `of` (a `Spec` or a
+/// `Wire`), new arrays.
+fn ofRows(r: A, q: A, of_: anytype, s: S) !Ablation {
+    const sh = mlx.getShape(r);
+    const w = try reshaped(r, if (of_.rows == 0) sh[1..] else sh, s);
+    errdefer _ = mlx.mlx_array_free(w);
+    const col = try reshaped(q, if (of_.rows == 0) &.{ sh[1], 1 } else sh, s);
+    return .{ .r = w, .col = col, .s = mlx.mlx_array_new_float(of_.strength), .key = of_.key, .rows = of_.rows, .sites = of_.sites };
+}
+
+fn reshaped(x: A, shape: []const c_int, s: S) !A {
+    var o = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_reshape(&o, x, shape.ptr, shape.len, s));
+    return o;
 }
 
 /// New handles on `a`'s arrays: a snapshot's own, or the ablation of a state restored from one.
 pub fn retain(a: ?Ablation) ?Ablation {
     const x = a orelse return null;
-    return .{ .r = ref(x.r), .col = ref(x.col), .s = ref(x.s), .key = x.key };
+    return .{ .r = ref(x.r), .col = ref(x.col), .s = ref(x.s), .key = x.key, .rows = x.rows, .sites = x.sites };
 }
 
-/// An ablation as it crosses to the other tensor ranks (`dsv41.tpArm`): its direction `r` `[1, dim]` f32, strength and key.
-pub const Wire = struct { r: A, strength: f32, key: u64 };
+/// An ablation as it crosses to the other tensor ranks (`dsv41.tpArm`): its write and read rows `[max(rows, 1), dim]`
+/// f32, strength, key and sites.
+pub const Wire = struct { r: A, q: A, strength: f32, key: u64, rows: u32 = 0, sites: u8 = 0 };
 
-/// `a` for the wire: its direction as a new `[1, dim]` array the caller owns.
+/// `a` for the wire: its rows as new arrays the caller owns.
 pub fn toWire(a: Ablation, s: S) !Wire {
     var strength: f32 = 0;
     try mlx.check(mlx.mlx_array_item_float32(&strength, a.s));
-    var r = mlx.mlx_array_new();
+    const sh = mlx.getShape(a.r);
+    const shape = [_]c_int{ @intCast(@max(a.rows, 1)), sh[sh.len - 1] };
+    const r = try reshaped(a.r, &shape, s);
     errdefer _ = mlx.mlx_array_free(r);
-    try mlx.check(mlx.mlx_reshape(&r, a.r, &[_]c_int{ 1, mlx.getShape(a.r)[0] }, 2, s));
-    return .{ .r = r, .strength = strength, .key = a.key };
+    return .{ .r = r, .q = try reshaped(a.col, &shape, s), .strength = strength, .key = a.key, .rows = a.rows, .sites = a.sites };
 }
 
-/// The ablation a wire carries, armed on this rank like a one-row table (`dim` wide): new arrays the caller owns.
-pub fn fromWire(w: Wire, dim: usize, s: S) !Ablation {
-    return armed(.{ .directions = .{ .ctx = w.r.ctx }, .strength = w.strength, .key = w.key }, dim, s);
+/// The ablation a wire carries, armed on this rank: new arrays the caller owns.
+pub fn fromWire(w: Wire, s: S) !Ablation {
+    return ofRows(w.r, w.q, w, s);
 }
 
 /// The resident bytes of an ablation's arrays: `r` `[dim]`, `col` `[dim, 1]` and `s` `[1]`, all f32. What a state or
@@ -215,41 +274,67 @@ pub fn stateDisarm(st: *dsv41.State) void {
     st.ablation = null;
 }
 
-/// `y - s (y . r) r` over the last axis, in f32, back in `y`'s dtype, under the ablation of the pass being built
-/// (`Dsv41Model.ablation`); `y` itself under none.
-pub fn ablate(sc: *Scope, m: *const dsv41.Dsv41Model, y: A) !A {
-    return if (m.ablation) |ab| ablateWith(sc, ab, y) else y;
+/// `y - s (y . q) r` over the last axis, in f32, back in `y`'s dtype, under the ablation of the pass being built
+/// (`Dsv41Model.ablation`) at the write `at`; `y` itself under none, or where the ablation leaves `at` alone.
+pub fn ablate(sc: *Scope, m: *const dsv41.Dsv41Model, at: At, y: A) !A {
+    return if (m.ablation) |ab| ablateWith(sc, ab, at, y) else y;
 }
 
-pub fn ablateWith(sc: *Scope, ab: Ablation, y: A) !A {
-    return sc.keep(try projectOut(y, ab.col, ab.s, ab.r, sc.s));
+pub fn ablateWith(sc: *Scope, ab: Ablation, at: At, y: A) !A {
+    const d = try pick(sc, ab, at) orelse return y;
+    return sc.keep(try projectOut(y, d.col, ab.s, d.r, sc.s));
+}
+
+/// Whether `ab` ablates the write at `at` by its one unit row `r`, read and written (what `engramGateAbl` fuses): no
+/// layered table, and `at`'s site among its sites.
+pub fn oneRowAt(ab: Ablation, at: At) bool {
+    return ab.rows == 0 and at.in(ab.sites);
+}
+
+/// The write `r` `[dim]` and read column `[dim, 1]` `ab` applies at `at`; null where it leaves the write alone.
+fn pick(sc: *Scope, ab: Ablation, at: At) !?struct { r: A, col: A } {
+    if (!at.in(ab.sites)) return null;
+    if (ab.rows == 0) return .{ .r = ab.r, .col = ab.col };
+    const row = switch (at) {
+        .embed => 0,
+        inline else => |layer| layer + 1,
+    };
+    if (row >= ab.rows) return null;
+    const dim = mlx.getShape(ab.r)[1];
+    return .{
+        .r = try sc.reshape(try sc.slice(ab.r, 0, row, row + 1), &.{dim}),
+        .col = try sc.reshape(try sc.slice(ab.col, 0, row, row + 1), &.{ dim, 1 }),
+    };
 }
 
 /// `ablate` of an FFN output an expand already wrote into the stream (`x2 = post y + comb^T x1`, `[L, hc, dim]`, its
-/// mix `comb` `[L, hc, hc]`): copy k's component of the output along `r` is `x2_k . r - sum_j comb[j, k] (x1_j . r)`,
+/// mix `comb` `[L, hc, hc]`): copy k's component of the output along `q` is `x2_k . q - sum_j comb[j, k] (x1_j . q)`,
 /// so the stream ends as the expand of the ablated output would.
-pub fn ablateExpanded(sc: *Scope, m: *const dsv41.Dsv41Model, x1: A, x2: A, comb: A) !A {
-    return if (m.ablation) |ab| ablateExpandedWith(sc, ab, x1, x2, comb) else x2;
+pub fn ablateExpanded(sc: *Scope, m: *const dsv41.Dsv41Model, at: At, x1: A, x2: A, comb: A) !A {
+    return if (m.ablation) |ab| ablateExpandedWith(sc, ab, at, x1, x2, comb) else x2;
 }
 
-pub fn ablateExpandedWith(sc: *Scope, ab: Ablation, x1: A, x2: A, comb: A) !A {
+pub fn ablateExpandedWith(sc: *Scope, ab: Ablation, at: At, x1: A, x2: A, comb: A) !A {
+    const d = try pick(sc, ab, at) orelse return x2;
     const x2f = try sc.astype(x2, .float32);
-    const d1 = try sc.matmul(try sc.astype(try sc.reshape(x1, mlx.getShape(x2)), .float32), ab.col); // [L, hc, 1]
+    const d1 = try sc.matmul(try sc.astype(try sc.reshape(x1, mlx.getShape(x2)), .float32), d.col); // [L, hc, 1]
     const mixed = try sc.matmul(try sc.transpose(try sc.astype(comb, .float32), &.{ 0, 2, 1 }), d1);
-    const share = try sc.mul(try sc.sub(try sc.matmul(x2f, ab.col), mixed), ab.s);
-    return sc.astype(try sc.sub(x2f, try sc.mul(share, ab.r)), mlx.mlx_array_dtype(x2));
+    const share = try sc.mul(try sc.sub(try sc.matmul(x2f, d.col), mixed), ab.s);
+    return sc.astype(try sc.sub(x2f, try sc.mul(share, d.r)), mlx.mlx_array_dtype(x2));
 }
 
-/// `ablate` of the value slice of the Engram `wkv` rows `[L, (hc + 1) * dim]`: the per-copy keys only feed the gate.
-pub fn ablateValue(sc: *Scope, m: *const dsv41.Dsv41Model, kv: A) !A {
-    return if (m.ablation) |ab| ablateValueWith(sc, ab, kv, @as(usize, m.cfg.dsv4_hc_mult) * m.cfg.hidden_size) else kv;
+/// `ablate` of the value slice of the Engram `wkv` rows `[L, (hc + 1) * dim]` of layer `li`: the per-copy keys only
+/// feed the gate.
+pub fn ablateValue(sc: *Scope, m: *const dsv41.Dsv41Model, li: usize, kv: A) !A {
+    return if (m.ablation) |ab| ablateValueWith(sc, ab, li, kv, @as(usize, m.cfg.dsv4_hc_mult) * m.cfg.hidden_size) else kv;
 }
 
 /// `ablateWith` of the columns of `kv` past `split` (the value), the rest as they are.
-pub fn ablateValueWith(sc: *Scope, ab: Ablation, kv: A, split: usize) !A {
+pub fn ablateValueWith(sc: *Scope, ab: Ablation, li: usize, kv: A, split: usize) !A {
+    if (try pick(sc, ab, .{ .engram = li }) == null) return kv;
     const sh = mlx.getShape(kv);
     const n: usize = @intCast(sh[sh.len - 1]);
-    const value = try ablateWith(sc, ab, try sc.slice(kv, -1, split, n));
+    const value = try ablateWith(sc, ab, .{ .engram = li }, try sc.slice(kv, -1, split, n));
     return sc.concat(&.{ try sc.slice(kv, -1, 0, split), value }, -1);
 }
 

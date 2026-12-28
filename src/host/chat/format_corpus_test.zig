@@ -232,6 +232,8 @@ const Expect = struct {
     /// Expected name of the LAST parsed tool call (pins per-call name repair
     /// in multi-call outputs — e.g. the Inkling marker-echoed payload name).
     last_tool_name: ?[]const u8 = null,
+    /// The reply names a tool tag in a sentence: it is text, so the leak invariants do not apply.
+    names_tags: bool = false,
 };
 
 /// Claude Code's Edit tool, post `server.buildOpenAIToolsJson`. `replace_all`
@@ -1184,6 +1186,23 @@ const corpus = [_]Expect{
         .tool_arg_key = "path",
         .tool_arg_value = "a.txt",
     },
+    .{
+        .family = "gemma3",
+        .name = "a call spelled inside a sentence is an example, not a call",
+        .raw = "To create the file you would send {\"name\": \"write\", \"arguments\": {\"path\": \"a.txt\", \"content\": \"hi\"}} yourself.",
+        .tools_json = write_read_tools_schema,
+        .no_tool_calls = true,
+        .content_contains = "you would send",
+    },
+    .{
+        .family = "gemma3",
+        .name = "prose, then the call in its own fenced block",
+        .raw = "Okay, I'll create it.\n\n```tool_call\n{\"name\": \"write\", \"arguments\": {\"path\": \"a.txt\", \"content\": \"hi\"}}\n```",
+        .tools_json = write_read_tools_schema,
+        .tool_name = "write",
+        .tool_arg_key = "path",
+        .tool_arg_value = "a.txt",
+    },
     // ── Hy3 / Hunyuan 3 (hy_v3): suffixed think tags + arg_key/arg_value tool
     // format. Entries are template-spec-shaped (chat_template.jinja, HYTK
     // ":opensource"); replace/extend with harvested live bytes once the 295B
@@ -1976,6 +1995,16 @@ const corpus = [_]Expect{
         .content_contains = "<invoke name=\"bash\"> tags",
     },
     .{
+        // A sentence naming the tag is not a call: Qwen4 replies stopped at it.
+        .family = "qwen4_exp",
+        .name = "prose naming the tool_call tag keeps the whole reply",
+        .raw = "The raw <tool_call> tag used to leak into the text, but now it does not.",
+        .tools_json = bash_tool_schema,
+        .no_tool_calls = true,
+        .content_exact = "The raw <tool_call> tag used to leak into the text, but now it does not.",
+        .names_tags = true,
+    },
+    .{
         // The native call wins: invoke markup inside its parameter value is payload.
         .family = "qwen3_5",
         .name = "invoke markup inside a Hermes parameter value is payload",
@@ -2194,6 +2223,8 @@ const leak_tags = [_][]const u8{
     // Muse-Glimmer channel markers (each a single special token). The
     // `assistant to=` header TEXT between them is covered by the split tests.
     "<|start|>",            "<|message|>",     "<|eom|>",           "<|eot|>",
+    // Gemma 4 end of turn.
+    "<turn|>",
 };
 
 /// Tool-call wrapper openers that must never appear in reasoning_content
@@ -2379,11 +2410,11 @@ test "format corpus: recorded model outputs across families" {
         const content: []const u8 = if (calls != null) "" else split.content;
 
         // Universal leak invariant: visible content never carries control tags.
-        for (leak_tags) |tag| {
+        if (!entry.names_tags) for (leak_tags) |tag| {
             if (std.mem.indexOf(u8, content, tag) != null) {
                 try fail(entry, "control tag leaked into visible content", content);
             }
-        }
+        };
 
         // …and reasoning_content never carries TOOL-CALL markup or raw channel
         // openers. Reasoning is round-tripped by clients into later history.

@@ -260,3 +260,11 @@ test "stable_audio3 plugin: the tiny pack claims by its Stability marker and bil
     const want = fx.file("model.safetensors").?.len + fx.file("t5gemma-b-b-ul2/model.safetensors").?.len;
     try testing.expectEqual(@as(u64, want), config.billLoad(&dir, &.{}));
 }
+
+test "stable_audio3 plugin: a client that left stops the decode" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try @import("../../sdk/testing/media_pack.zig").MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLeaves(pack.fx.body, &.{}, "decode", 0);
+}

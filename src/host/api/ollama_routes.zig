@@ -33,11 +33,10 @@ const handleChatCompletions = routes.chat_completions_api.handleChatCompletions;
 const handleCompletions = routes.completions_api.handleCompletions;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 
-/// Sink output path: writes translated bytes DIRECTLY through the Conn's
-/// writer interface, bypassing the `ollama_sink` hook in writeAll.
+/// Sink output path: the translated bytes, past the `ollama_sink` hook in writeAll.
 fn ollamaSinkOut(impl: *anyopaque, data: []const u8) anyerror!void {
     const c: *Conn = @ptrCast(@alignCast(impl));
-    try c.writer().writeAll(data);
+    try c.send(data);
     try c.writer().flush();
 }
 
@@ -306,6 +305,12 @@ const OllamaPullSink = struct {
     headers_sent: bool = false,
     write_failed: bool = false,
 
+    /// The client hung up: the pull ends instead of downloading for nobody.
+    fn gone(impl: *anyopaque) bool {
+        const self: *OllamaPullSink = @ptrCast(@alignCast(impl));
+        return self.write_failed or self.stream.peerClosed();
+    }
+
     fn report(impl: *anyopaque, line: []const u8) void {
         const self: *OllamaPullSink = @ptrCast(@alignCast(impl));
         if (self.quiet) return;
@@ -321,7 +326,6 @@ const OllamaPullSink = struct {
                 "Content-Type: application/x-ndjson\r\n" ++
                 "Cache-Control: no-cache\r\n" ++
                 "Connection: close\r\n" ++
-                "Access-Control-Allow-Origin: *\r\n" ++
                 "\r\n");
         }
         var out: std.Io.Writer.Allocating = .init(self.allocator);
@@ -339,7 +343,7 @@ const OllamaPullSink = struct {
 /// resolver + layout as `mlx-serve pull`), then register-by-path so the
 /// model is immediately loadable by name. Streams NDJSON status lines
 /// unless the client passed `stream:false`.
-fn handleOllamaPull(allocator: std.mem.Allocator, stream: *Conn, body: []const u8) !void {
+pub fn handleOllamaPull(allocator: std.mem.Allocator, stream: *Conn, body: []const u8) !void {
     // No `curl`, no arbitrary-path downloads in the App Store build — the Swift
     // app owns model downloads via URLSession into the container.
     if (@import("build_options").mas) {
@@ -377,13 +381,19 @@ fn handleOllamaPull(allocator: std.mem.Allocator, stream: *Conn, body: []const u
 
     log.info("POST /api/pull {s} -> {s}\n", .{ requested, dest });
     var sink = OllamaPullSink{ .stream = stream, .allocator = allocator, .quiet = !wants_stream };
-    const reporter = cli_mod.Reporter{ .impl = &sink, .reportFn = &OllamaPullSink.report };
+    const reporter = cli_mod.Reporter{ .impl = &sink, .reportFn = &OllamaPullSink.report, .goneFn = &OllamaPullSink.gone };
     if (!cli_mod.modelPresent(stream.io, dest)) {
-        cli_mod.pullRepo(allocator, stream.io, resolved, dest, reporter, false) catch {
+        cli_mod.pullRepo(allocator, stream.io, resolved, dest, reporter, false) catch |err| {
+            if (err == error.PullCancelled) {
+                log.info("POST /api/pull {s} cancelled: the client hung up\n", .{requested});
+                return;
+            }
+            const busy = err == error.PullInFlight;
+            const message = if (busy) "this model is already being pulled" else "pull failed (partials kept — retry to resume)";
             if (sink.headers_sent) {
-                sink.emit("error", "pull failed (partials kept — retry to resume)") catch {};
+                sink.emit("error", message) catch {};
             } else {
-                try sendOllamaError(allocator, stream, "500 Internal Server Error", "pull failed (partials kept — retry to resume)");
+                try sendOllamaError(allocator, stream, if (busy) "409 Conflict" else "500 Internal Server Error", message);
             }
             return;
         };
@@ -587,4 +597,18 @@ test "quantizationJson: a declared width is N-bit, an undeclared one is null" {
     var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("\"8-bit\"", quantizationJson(&buf, 8));
     try testing.expectEqualStrings("null", quantizationJson(&buf, 0));
+}
+
+test "the Ollama translator's reply head carries an allowed origin's CORS lines" {
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    defer conn.stream.close(std.testing.io);
+    try std.testing.expect(conn.allowOrigin("http://localhost:3000"));
+    try ollamaSinkOut(&conn, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n");
+    var buf: [256]u8 = undefined;
+    const n = std.c.recv(sv[1], &buf, buf.len, 0);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(@max(n, 0))], "\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\n") != null);
 }

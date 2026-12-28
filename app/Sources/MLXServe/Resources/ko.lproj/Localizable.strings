@@ -709,7 +709,7 @@
 "Edit System Prompt" = "시스템 프롬프트 편집";
 "Not enough free memory to load the model. Quit some other apps to free memory, or turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n" = "모델을 로드할 여유 메모리가 부족합니다. 다른 앱을 종료하여 메모리를 확보하거나, 설정 ▸ 메모리 사전 검사 건너뛰기를 켜거나, 더 작은 모델을 선택하세요.\n\n";
 "Select the image the clip should land on. The first frame sets the size; this one is fitted to it." = "클립이 끝날 이미지를 선택하세요. 크기는 첫 프레임이 정하며, 이 이미지는 그에 맞춰집니다.";
-"3. Turn on “Enable Telegram bot”, then message your bot once to lock it to your chat." = "3. “Telegram 봇 활성화”를 켠 다음, 봇에게 메시지를 한 번 보내 내 채팅에 고정하세요.";
+"3. Turn on “Enable Telegram bot”, then send your bot the pairing code above to lock it to your chat." = "3. “Telegram 봇 활성화”를 켠 다음, 위의 페어링 코드를 봇에게 보내 내 채팅에 고정하세요.";
 "Open MLX Serve Folder" = "MLX Serve 폴더 열기";
 "%@ now · %@ avg tok/s" = "현재 %@ · 평균 %@ tok/s";
 "Not reported by the server yet" = "서버에서 아직 보고되지 않음";
@@ -1209,7 +1209,7 @@
 "Maximum RAM for the prefix cache. Accepts '2GB', '512MB', '0' (disable byte cap). Default 2GB." = "프리픽스 캐시의 최대 RAM입니다. '2GB', '512MB', '0'(바이트 한도 비활성화)을 입력할 수 있습니다. 기본값 2GB.";
 "Open Settings → Context size. A larger window needs more memory and takes effect when the server restarts." = "설정 → 컨텍스트 크기를 여세요. 창이 클수록 더 많은 메모리가 필요하며, 서버가 다시 시작될 때 적용됩니다.";
 "Multi" = "다중";
-"no chat yet (first to message wins)" = "아직 채팅 없음(처음 메시지를 보낸 채팅이 소유자가 됨)";
+"no chat yet (waiting for the pairing code)" = "아직 채팅 없음(페어링 코드를 기다리는 중)";
 "Connect from your terminal:" = "터미널에서 연결:";
 "Checking…" = "확인 중…";
 "Image" = "이미지";
@@ -1608,7 +1608,7 @@
 "Download stalled" = "다운로드 멈춤";
 "Get" = "받기";
 "🧹 Started a new conversation." = "🧹 새 대화를 시작했습니다.";
-"The first chat that messages the bot is adopted as the owner; everyone else is refused. Reset to hand the bot to a different chat." = "봇에게 처음 메시지를 보낸 채팅이 소유자로 지정되며, 다른 사람은 모두 거부됩니다. 다른 채팅에 봇을 넘기려면 재설정하세요.";
+"Only a chat that sends the pairing code can use the bot; everyone else is refused. Reset to hand the bot to a different chat." = "페어링 코드를 보낸 채팅만 봇을 사용할 수 있으며, 다른 사람은 모두 거부됩니다. 다른 채팅에 봇을 넘기려면 재설정하세요.";
 "Decode" = "디코딩";
 "More steps refine the video further at the cost of speed. ~8 is fast, ~30 is the reference default." = "스텝이 많을수록 비디오가 더 정교해지지만 속도가 느려집니다. ~8은 빠르고, ~30은 참조 기본값입니다.";
 "Copy Log" = "로그 복사";
@@ -1950,6 +1950,8 @@
 "Guidance" = "가이던스";
 "Gemma 4 31B (4-bit)" = "Gemma 4 31B(4비트)";
 "8-bit (≈2× smaller KV)" = "8비트 (KV ≈2× 축소)";
+"8-bit symmetric (≈2× smaller KV)" = "8비트 대칭 (KV ≈2× 축소)";
+"8-bit symmetric" = "8비트 대칭";
 "Response" = "응답";
 "Context window" = "컨텍스트 윈도우";
 "Force off" = "강제 끔";
@@ -2531,6 +2533,8 @@
 "Lower plays it safe, higher takes more chances. Default 1." = "낮을수록 안정적이고, 높을수록 더 과감해집니다. 기본값 1.";
 "Require the key on this Mac too" = "이 Mac에서도 키 요구";
 "Apps on this Mac must send the key as well; this app and the coding agents it launches send it for you." = "이 Mac의 앱도 키를 보내야 합니다. 이 앱과 이 앱이 실행하는 코딩 에이전트는 자동으로 키를 보냅니다.";
+"Allowed web origins" = "허용할 웹 출처";
+"Other web pages and apps that may call this server from a browser, comma-separated, like app://obsidian.md; pages on this Mac always can." = "브라우저에서 이 서버를 호출할 수 있는 다른 웹 페이지와 앱을 쉼표로 구분해 입력합니다(예: app://obsidian.md). 이 Mac의 페이지는 항상 허용됩니다.";
 "%@ can't send this server's API key; turn off \"Require the key on this Mac too\" and restart the server" = "%@은(는) 이 서버의 API 키를 보낼 수 없습니다. \"이 Mac에서도 키 요구\"를 끄고 서버를 다시 시작하세요";
 "The edit keeps the picture's shape at about 1 megapixel." = "편집 결과는 사진의 비율을 유지하며 약 1메가픽셀로 나옵니다.";
 "%@ is not loaded yet. Your next message loads it first." = "%@ 모델이 아직 로드되지 않았습니다. 다음 메시지에서 먼저 로드합니다.";
@@ -2655,3 +2659,10 @@
 "Use %@ anyway?" = "그래도 %@ 단축키를 사용하시겠습니까?";
 "macOS also uses this shortcut and may handle it first. Your system settings will stay unchanged." = "macOS에서도 이 단축키를 사용하므로 시스템이 먼저 반응할 수 있습니다. 시스템 설정은 변경되지 않습니다.";
 "Use Anyway" = "그래도 사용";
+"Install %@" = "%@ 설치";
+"%@ — Install…" = "%@ — 설치…";
+"Run this command in Terminal with npm installed, then return here to refresh the list." = "npm을 설치한 후 터미널에서 다음 명령을 실행하고 여기로 돌아오면 목록이 새로 고쳐집니다.";
+"You can also install the ChatGPT desktop app, which includes Codex." = "Codex가 포함된 ChatGPT 데스크톱 앱을 설치해도 됩니다.";
+"Copy Command" = "명령어 복사";
+"Pairing code" = "페어링 코드";
+"🔒 Send me the pairing code shown in MLX-Serve → Settings → Messaging to lock this bot to your chat." = "🔒 이 봇을 내 채팅에 고정하려면 MLX-Serve → 설정 → 메시징에 표시된 페어링 코드를 보내세요.";

@@ -207,7 +207,7 @@ struct ChatImage: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         path = try c.decodeIfPresent(String.self, forKey: .path)
-        data = path.flatMap { FileManager.default.contents(atPath: $0) } ?? Data()
+        data = path.flatMap(AttachmentStore.read) ?? Data()
     }
 
     /// Sniffed, not assumed: an attachment we encoded ourselves is PNG, and
@@ -643,7 +643,11 @@ struct ModelInfo {
 
     /// "KV4" / "KV8" while this model stores a quantized KV cache.
     var kvBadge: String? {
-        kvQuant == "4" || kvQuant == "8" ? "KV\(kvQuant)" : nil
+        switch kvQuant {
+        case "4": "KV4"
+        case "8", "sym8gs16": "KV8"
+        default: nil
+        }
     }
 
     /// Whether this entry can answer a chat request at all. A generator

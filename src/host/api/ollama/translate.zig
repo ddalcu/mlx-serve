@@ -897,7 +897,6 @@ pub const Sink = struct {
             "Content-Type: application/x-ndjson\r\n" ++
             "Cache-Control: no-cache\r\n" ++
             "Connection: close\r\n" ++
-            "Access-Control-Allow-Origin: *\r\n" ++
             "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n" ++
             "Access-Control-Allow-Headers: " ++ ALLOW_HEADERS ++ "\r\n" ++
             "Access-Control-Expose-Headers: X-Ablation\r\n");
@@ -1058,7 +1057,7 @@ pub const Sink = struct {
         try w.writeAll(status);
         try w.writeAll("\r\nContent-Type: application/json\r\n");
         try w.print("Content-Length: {d}\r\n", .{body.len});
-        try w.writeAll("Connection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Ablation\r\n");
+        try w.writeAll("Connection: close\r\nAccess-Control-Expose-Headers: X-Ablation\r\n");
         if (self.ablation) |line| try w.writeAll(line);
         try w.writeAll("\r\n");
         try w.writeAll(body);

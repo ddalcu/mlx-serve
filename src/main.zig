@@ -173,9 +173,9 @@ fn printUsage(io: std.Io) void {
         \\                      output) for requests to "<model>+glp"; needs --model
         \\  --glp-alpha <x>     Override the vector's glp.alpha_default (needs --glp)
         \\  --serve             Start HTTP server mode (the default unless --prompt)
-        \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —
-        \\                      open to the local network; a future version will
-        \\                      default to 127.0.0.1)
+        \\  --host <ip>         IPv4 bind address or localhost (default: 127.0.0.1,
+        \\                      this machine only; 0.0.0.0 lets other devices on the
+        \\                      network connect. --lan-share opens it without --host)
         \\  --port <n>          Bind port (default: 11234)
         \\  --ctx-size <n>      Maximum context length (default: model max)
         \\  --config-overrides <json>   JSON object deep-merged into EVERY
@@ -292,7 +292,7 @@ fn printUsage(io: std.Io) void {
         \\                        per token). On by default for quantized Flash Next
         \\                        packs on an integrated NVIDIA GPU (DGX Spark).
         \\                        A model's "lm_head_mxfp8" setting wins.
-        \\  --ane               Serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine
+        \\  --ane               Serve dense qwen3_5, Qwen3, and muse_glimmer MLX packs on the Neural Engine
         \\                        instead of the GPU (a model's "ane" setting in
         \\                        model-settings.json wins). The first load on a
         \\                        Mac builds and compiles its ANE programs (cached).
@@ -383,7 +383,7 @@ fn printUsage(io: std.Io) void {
         \\                        8192 past 128K on QSA models; pass 0 to force full).
         \\  --kv-quant <mode>   KV-cache quantization scheme:
         \\                        off (default), 4, 8     — affine group quant (gs=64).
-        \\                        sym8gs16 (sym8, sym_i8) — symmetric INT8 (gs=16, fp16 scales).
+        \\                        sym8gs16 (sym8, sym_i8) — symmetric INT8 (gs=16, fp16 scales), Metal only.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
         \\  --ablation-profiles <dir> --ablation-key-file <path>
@@ -429,6 +429,8 @@ fn printUsage(io: std.Io) void {
         \\                      Evicts LRU entries until the budget fits.
         \\                      Pass 0/off to disable the byte budget. A number
         \\                        without a unit is GB.
+        \\                      A model's "prefix_cache_mem" in
+        \\                        model-settings.json wins, also while it runs.
         \\  --prefix-cache-disk <n>{{KB,MB,GB}}
         \\                      SSD tier for the prefix cache (default: off).
         \\                      Seen prefixes persist under ~/.mlx-serve/kv-cache
@@ -436,6 +438,12 @@ fn printUsage(io: std.Io) void {
         \\                        evictions instead of recomputed. Can use many
         \\                        GB of disk, so it's opt-in; e.g. 10GB. 0/off
         \\                        disables. A number without a unit is GB.
+        \\  --prefix-cache-valkey <endpoint>
+        \\                      Remote Valkey/Redis prefix-cache tier (default: off;
+        \\                        host[:port] or valkey://[user:pass@]host[:port][?ttl=s],
+        \\                        or MLX_SERVE_VALKEY_PASSWORD; 0/off disables).
+        \\  --prefix-cache-valkey-namespace <prefix>
+        \\                      Key prefix for --prefix-cache-valkey (default: mlx-serve).
         \\  --recall             Draft from a persistent record of the token ids
         \\                        the server has read and written, so repeated
         \\                        text (a re-sent prompt, a regenerated reply,
@@ -508,7 +516,8 @@ fn printUsage(io: std.Io) void {
         \\  --tokenize-cache-entries <n>
         \\                      Per-model LRU cache of chat-template render +
         \\                        tokenize results (default: 4). Skips re-
-        \\                        rendering identical messages on warm reuse.
+        \\                        rendering identical messages on warm reuse; a
+        \\                        chat that grew tokenizes only its new part.
         \\                        0 disables.
         \\  --llama-cache-entries <n>
         \\                      For GGUF models served via llama.cpp, the
@@ -576,7 +585,9 @@ fn printUsage(io: std.Io) void {
         \\                        Anthropic/Ollama APIs + index page + metrics).
         \\                        Accepts Authorization: Bearer, x-api-key, HTTP
         \\                        Basic (key = password), or ?api_key=. /health
-        \\                        stays open. Unset = no auth (default).
+        \\                        stays open. Loopback needs no key, unless a
+        \\                        forwarding header (X-Forwarded-For, ...) shows
+        \\                        a proxy. Unset = no auth (default).
         \\  --api-key-strict    Require the key from loopback too (localhost is
         \\                        exempt by default). For embedders that want
         \\                        "only the key holder drives inference" on a
@@ -593,6 +604,13 @@ fn printUsage(io: std.Io) void {
         \\                        after trimming whitespace; a bad file stops
         \\                        the launch. Give one of --api-key,
         \\                        --api-key-env, --api-key-file.
+        \\  --allow-origins <origin,...|*>
+        \\                      Let web pages from these origins call the server
+        \\                      (e.g. https://chat.example.com,app://obsidian.md).
+        \\                      A browser is otherwise answered only for pages on
+        \\                      this machine and pages the server serves under an
+        \\                      IP address or a local name. "*" answers any page.
+        \\                      Clients that are not browsers are unaffected.
         \\  --lan-share <all|id,...>
         \\                      Share models with the local network: advertise
         \\                        this server over Bonjour and let LAN clients
@@ -811,8 +829,7 @@ pub fn main(init: std.process.Init) !void {
     var extra_roots: [7][]const u8 = undefined;
     var extra_roots_n: usize = 0;
     var port: u16 = 11234;
-    var host: []const u8 = "0.0.0.0";
-    var host_explicit = false;
+    var host_arg: ?[]const u8 = null;
     // `--log-file <path|off>`. null = default (`~/.mlx-serve/logs/mlx-serve-<port>.log`).
     var log_file_arg: ?[]const u8 = null;
     var serve_mode = false;
@@ -960,10 +977,9 @@ pub fn main(init: std.process.Init) !void {
             port = try std.fmt.parseInt(u16, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
             i += 1;
-            host = args[i];
-            host_explicit = true;
-            if (server_mod.parseIp4(host) == null) {
-                log.err("--host takes an IPv4 address or localhost, got '{s}'\n", .{host});
+            host_arg = args[i];
+            if (server_mod.parseIp4(args[i]) == null) {
+                log.err("--host takes an IPv4 address or localhost, got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             }
         } else if (std.mem.eql(u8, args[i], "--serve")) {
@@ -1089,6 +1105,10 @@ pub fn main(init: std.process.Init) !void {
             if (args[i].len > 0) server_mod.g_api_key = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-strict")) {
             server_mod.g_api_key_strict = true;
+        } else if (std.mem.eql(u8, args[i], "--allow-origins") and i + 1 < args.len) {
+            i += 1;
+            // Borrowed from argv, like --api-key.
+            server_mod.g_allow_origins = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-env") and i + 1 < args.len) {
             i += 1;
             api_key_env_given = true;
@@ -1266,6 +1286,19 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
+        } else if (std.mem.eql(u8, args[i], "--prefix-cache-valkey") and i + 1 < args.len) {
+            i += 1;
+            const parsed = @import("sdk/util/valkey_url.zig").parse(args[i]) catch |err| {
+                log.err("--prefix-cache-valkey: invalid endpoint ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            server_mod.launch().prefix_cache_valkey = if (parsed != null) args[i] else "";
+        } else if (std.mem.eql(u8, args[i], "--prefix-cache-valkey-namespace") and i + 1 < args.len) {
+            i += 1;
+            server_mod.launch().prefix_cache_valkey_namespace = @import("sdk/util/valkey_url.zig").validateNamespace(args[i]) catch {
+                log.err("--prefix-cache-valkey-namespace: invalid namespace '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, args[i], "--recall")) {
             engine_flags.recall = true;
         } else if (std.mem.eql(u8, args[i], "--recall-shared")) {
@@ -1410,7 +1443,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--kv-quant") and i + 1 < args.len) {
             i += 1;
             if (KVQuantConfig.fromString(args[i])) |cfg| {
-                kv_quant_config = cfg;
+                kv_quant_config = cfg.servable("--kv-quant") orelse std.process.exit(1);
             } else {
                 log.err("--kv-quant: expected one of {{off, 4, 8, sym8gs16}}; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
@@ -1479,6 +1512,8 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         }
     }
+    const host = server_mod.bindHost(host_arg, server_mod.g_lan_share_spec != null);
+
     // Fail closed: an explicitly requested key file that cannot be loaded
     // stops the launch, it never falls back to an open server. The error
     // names the path and the reason, never the key itself.
@@ -1692,10 +1727,8 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         }
         // Above every serve dispatch (GGUF/headless/media return early below).
-        if (server_mod.shouldWarnOpenBind(host_explicit, server_mod.g_lan_share_spec != null, host)) {
-            log.warn("Listening on {s}:{d} — reachable by every device on the network this machine is on.\n", .{ host, port });
-            log.warn("Restrict to this machine with --host 127.0.0.1 (a future version will make that the default).\n", .{});
-        }
+        if (host_arg == null and server_mod.g_lan_share_spec == null)
+            log.info("Serving this machine only; add --host 0.0.0.0 to let other devices and containers connect.\n", .{});
     }
 
     // `mlx-serve run` on a TTY: chat REPL on a side thread. It polls
@@ -2209,6 +2242,8 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.prefix_cache_mem_bytes = l.prefix_cache_mem_bytes;
     p.prefix_cache_clamp = true;
     p.prefix_cache_disk_bytes = l.prefix_cache_disk_bytes;
+    p.prefix_cache_valkey = l.prefix_cache_valkey;
+    p.prefix_cache_valkey_namespace = l.prefix_cache_valkey_namespace;
     p.ssm_checkpoint_stride = launchSsmCheckpointStride();
     p.ssm_checkpoint_max = l.ssm_checkpoint_max;
     p.tokenize_cache_entries = server_mod.tokenize_cache_entries;

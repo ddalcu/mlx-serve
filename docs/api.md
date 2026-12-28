@@ -51,7 +51,11 @@ each request on that model that names no `ablation` with a 503 naming why.
 
 A profile is a directory: `manifest.json` (`"format": "mlx-serve-ablation"`, `"version": 1`, `hidden_size`,
 `base_config_sha256`: sha256 of the base pack's exact `config.json` bytes) and `direction.safetensors` (one tensor
-`direction`, `[hidden]`, F32/F16/BF16, normalized at load). Make the key with
+`direction`, `[hidden]`, F32/F16/BF16, normalized at load). Version 2 adds an optional `"sites"` list (`embed`, `attn`,
+`ffn`, `engram`: the writes it ablates) and `"layers": N`: `direction` is then `[N, hidden]` (row 0 the embedding, row
+`l + 1` layer `l`, each used as given so its norm scales that layer) beside an optional `read` `[N, hidden]` (unit rows;
+default the write rows normalized), so a write loses `strength (y . q) r`; a version 1 manifest naming either is
+refused. Make the key with
 `openssl rand -hex 32 > key && chmod 600 key` and serve only over TLS or loopback: the header is a bearer secret.
 
 ### GLP control vector
@@ -228,6 +232,7 @@ The Stella model itself is not published; this is the serving code only.
 | `reset=1` | Start the session over |
 | `final=1` | Emit every frame the audio covers. Otherwise a session holds back the pack's `lookahead` (2 frames at 15 fps, 4 at 30) until it has heard past them |
 | `cfg`, `steps` | Guidance 0 to 10 (default 2) and sampler steps 1 to 32 (default 6) |
+| `temperature` | How lively the face is, 0 to 10 (default the model's own) |
 | `affect` | Six comma-separated values |
 
 ### Phonon speech
@@ -239,7 +244,7 @@ The Stella model itself is not published; this is the serving code only.
 ```
 
 - Streamed PCM uses HTTP chunked transfer with signed little-endian 16-bit mono samples at 24 kHz. Queue samples as they arrive. The decoder emits 1,920 samples (80 ms) per frame. Network reads can split or combine frames.
-- The MLX server can interleave up to twelve live Phonon streams for one model when memory allows. It advances each by one frame per round. This is a scheduling limit. End-to-end call capacity also depends on transcription, chat, motion and playback buffering.
+- Phonon runs on the CPU. Each request speaks on its own thread, so requests do not wait for each other or for the GPU, and a chat keeps nearly all of its speed. Each speaker takes about 25 MB. End-to-end call capacity also depends on transcription, chat, motion and playback buffering.
 - With `stream: true` and the default WAV format, SSE `audio` events contain base64 PCM in `data`, `format: "pcm16"` and `sample_rate: 24000`. The final `complete` event carries the entire WAV for compatibility. Play either the frames or the final file once.
 - Without streaming, choose WAV (default) or PCM. Omit `voice` to use the checkpoint’s default speaker.
 - In **Audio & Music → Voice**, select a local Phonon model to see its built-in voices or compatible speakers from [Gradium’s voice catalog](https://huggingface.co/gradium/phonon-voices). The app downloads each selected embedding on first use and saves it under `voices/<voice_id>.safetensors` in the model directory.
@@ -283,7 +288,7 @@ Opt-in peer transfer moves a committed prefix-cache snapshot between `mlx-serve`
 
 MLX text models with a prefix cache transfer (Llama, Qwen 3, Qwen 3.5 dense and MoE...): a text entry goes as per-layer K/V plus, on a hybrid, its SSM state at that length; a session export sends the session's newest RAM entry. `deepseek_v41` sends its module state (`AuxHooks.export_arrays` / `import_arrays`), with session tips on the SSD too. A model served by llama.cpp, one whose pack turns prefix reuse off (`deepseek_v4`), or one whose state holds more than K/V and SSM (`qwen4_exp`) answers `422 unsupported_model`.
 
-- **Auth:** `--cache-transfer` admits loopback peers only (`403` from remote IPs; honors `--api-key-strict`). `--cache-transfer-key-file <path>` requires `Authorization: Bearer <key>` from any IP (including loopback), validated in constant time against a `0600` file (>= 32 bytes, owned by the server user, distinct from `--api-key`; `401` on mismatch).
+- **Auth:** `--cache-transfer` admits loopback peers only (`403` from remote IPs; honors `--api-key-strict`). `--cache-transfer-key-file <path>` requires `Authorization: Bearer <key>` from any IP (including loopback), validated in constant time against a `0600` file (>= 32 bytes, owned by the server user, distinct from `--api-key`; `401` on mismatch). A peer on another machine also needs the server started with `--host 0.0.0.0`.
 - **Session tagging:** passing `X-Session-Key: <id>` on chat requests tags the committed prefix-cache entry (and SSD session index) for bodyless session export; untrusted remote peers cannot tag sessions.
 - **Cache groups:** `X-Cache-Group: <id>` partitions the prefix cache for that request — entries committed under one group never restore into another (they miss, they are not evicted), and requests sharing a group share hits. An RL trainer pins it to a policy epoch + rollout group so a hot weight reload's rollouts keep their hits across reloads while stale-group entries can never be restored. `0` (absent) is the shared namespace.
 

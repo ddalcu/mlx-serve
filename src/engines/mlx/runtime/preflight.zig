@@ -18,6 +18,8 @@ const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
 const weights_load = @import("../../../sdk/weights/load.zig");
 const cold_load = @import("cold_load.zig");
+const http_server = @import("../../../host/http/server.zig");
+const cache_budget = @import("../cache/budget.zig");
 const defaultKvBits = @import("../admission/bills.zig").defaultKvBits;
 const wholeFileBytes = @import("../../../sdk/weights/dist_cut.zig").wholeFileBytes;
 const testing = std.testing;
@@ -146,6 +148,12 @@ pub fn residentModelDiskBytes(allocator: std.mem.Allocator, io: std.Io, model_di
 const GroupShare = struct {
     group: @import("../cluster/distributed.zig").Group,
     avail: []const u64,
+
+    fn bytes(gs: ?GroupShare, dir: []const u8, config: *const model_mod.ModelConfig, whole: ?u64) !?u64 {
+        const dist = @import("../cluster/distributed.zig");
+        if (gs) |g| return dist.shareForRanks(g.group, config, whole, g.avail);
+        return dist.hostShare(dir, config, whole);
+    }
 };
 
 fn residentModelDiskBytesCore(
@@ -180,9 +188,13 @@ fn residentModelDiskBytesCore(
             }
         };
     }
+    // Let an exact rank bill read the headers once, before wholeFileBytes would read them for the fallback.
+    if (config.stream_experts_override == null and dist.pluginHasDist(config)) {
+        if (try GroupShare.bytes(group_share, model_dir, config, null)) |bytes| return bytes;
+    }
     const shards = try shardResidentBytes(allocator, io, model_dir, config);
     const whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
-    return if (group_share) |gs| dist.shareForRanks(gs.group, config, whole, gs.avail) else dist.hostShare(model_dir, config, whole);
+    return (try GroupShare.bytes(group_share, model_dir, config, whole)).?;
 }
 
 fn baseShardBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
@@ -277,11 +289,20 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 /// `gpu_limit` = Metal's working-set limit (0 = unknown): a lowered `iogpu.wired_limit_mb` makes
 /// it bind below free RAM, and weights past it OOM in warmup instead of refusing by name.
 /// Memory a load of `need` bytes can use. A resident media cache is opportunistic, so a load that
-/// would be refused makes it let go first and the figure is read again.
-pub fn availForLoad(registry: *model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
+/// would be refused makes it let go first and the figure is read again; then old prompts. A tensor worker has no registry.
+pub fn availForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
+    const avail = availBesidePrompts(registry, io, need);
+    const want = loadRequirementBytes(need);
+    if (registry == null or !memInsufficientForLoad(need, avail) or (loadGpuLimit() > 0 and want > loadGpuLimit())) return avail;
+    const sch = http_server.launch().global_scheduler orelse return avail;
+    return if (cache_budget.yieldForLoad(sch, want - avail) > 0) availBesidePrompts(registry, io, need) else avail;
+}
+
+/// `availForLoad` with the old prompts kept.
+fn availBesidePrompts(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
     var avail = loadAvail(io);
     if (memInsufficientForLoad(need, avail)) {
-        const released = registry.releaseMediaSets(io, null);
+        const released = if (registry) |r| r.releaseMediaSets(io, null) else 0;
         if (released > 0) {
             model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
             avail = loadAvail(io);
@@ -348,6 +369,8 @@ fn effectiveAvailableBytes(host_avail: u64, proc_avail: u64, gpu_limit: u64) u64
     return if (gpu_limit > 0) @min(avail, gpu_limit) else avail;
 }
 
+/// Would loading `weights_bytes` beside `avail_bytes` free risk a Metal OOM? An unknown figure (0) never blocks a load.
+/// The headroom is lean on purpose: `avail_bytes` under-counts what macOS reclaims once MLX allocates.
 pub fn memInsufficientForLoad(weights_bytes: u64, avail_bytes: u64) bool {
     if (weights_bytes == 0 or avail_bytes == 0) return false;
     // Headroom over the weights for warmup buffers + a baseline KV cache (see
@@ -408,7 +431,7 @@ pub fn preflightVerdict(weights_bytes: u64, drafter_bytes: u64, avail_bytes: u64
 pub fn loadRequirementBytes(weights_bytes: u64) u64 {
     const HEADROOM_CAP: u64 = 6 * 1024 * 1024 * 1024;
     const headroom: u64 = @min(weights_bytes / 8, HEADROOM_CAP) + 1024 * 1024 * 1024;
-    return weights_bytes + headroom;
+    return weights_bytes +| headroom;
 }
 
 /// The `iogpu.wired_limit_mb` that admits a load needing `need` bytes when Metal's working-set limit (`gpu_limit`)
@@ -559,9 +582,9 @@ test "residentModelDiskBytes: a served pack is billed by its plugin's resident_b
 test "residentModelDiskBytes subtracts vision payload when --no-vision or !has_vision, unless plugin owns resident_bytes" {
     const io = std.testing.io;
     const scheduler_mod = @import("../scheduler.zig");
-    const saved = scheduler_mod.no_vision_global;
-    defer scheduler_mod.no_vision_global = saved;
-    scheduler_mod.no_vision_global = false;
+    const saved = scheduler_mod.globals().no_vision;
+    defer scheduler_mod.globals().no_vision = saved;
+    scheduler_mod.globals().no_vision = false;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -575,7 +598,7 @@ test "residentModelDiskBytes subtracts vision payload when --no-vision or !has_v
 
     var cfg: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .has_vision = true };
     try std.testing.expectEqual(@as(u64, shard_buf.len), try residentModelDiskBytes(std.testing.allocator, io, dir, &cfg));
-    scheduler_mod.no_vision_global = true;
+    scheduler_mod.globals().no_vision = true;
     const no_vis = try residentModelDiskBytes(std.testing.allocator, io, dir, &cfg);
     try std.testing.expectEqual(@as(u64, shard_buf.len - 16), no_vis);
     // An in-dir drafter that would be dropped under the full bill fits once vision bytes are deducted.
@@ -712,6 +735,11 @@ test "settledAvail: a refused reading waits while freed memory still reaches the
     var fits = Seq{ .vals = &.{0} };
     try std.testing.expectEqual(200 * GB, settledAvail(10 * GB, 200 * GB, &fits, Seq.measure, Seq.pause));
     try std.testing.expectEqual(@as(usize, 0), fits.i);
+}
+
+test "loadRequirementBytes: a bill past every Mac's memory is refused, not wrapped" {
+    try std.testing.expectEqual(std.math.maxInt(u64), loadRequirementBytes(std.math.maxInt(u64)));
+    try std.testing.expect(memInsufficientForLoad(std.math.maxInt(u64) - 1, 512 << 30));
 }
 
 test "waitForUnload: only a load an unload just freed room for waits" {

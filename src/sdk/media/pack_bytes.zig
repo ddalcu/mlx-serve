@@ -68,7 +68,8 @@ pub fn ditBytes(dir: *const PackDir, w8a8: bool) u64 {
     return ditBytesAs(dir, if (w8a8) .int8 else null);
 }
 
-fn ditBytesAs(dir: *const PackDir, copy: ?w8a8_bill.Copy) u64 {
+/// The DiT's shards with their converted linears at `copy`; null: their file bytes.
+pub fn ditBytesAs(dir: *const PackDir, copy: ?w8a8_bill.Copy) u64 {
     var buf: [list_cap]u8 = undefined;
     var shards = ditShards(dir, &buf) orelse return 0;
     var total: u64 = 0;
@@ -107,7 +108,11 @@ pub fn residentWeights(dir: *const PackDir, m: *const abi.Machine, converts: boo
 /// Whether a DiT's block linears load as MXFP8 copies, about twice a 4-bit pack's bytes: only where they leave a
 /// quarter of the GPU's memory to the forward, so a 16 GB card keeps a 9B DiT packed.
 pub fn fitsMxfp8(dir: *const PackDir, m: *const abi.Machine) bool {
-    return m.takesMxfp8() and residentMxfp8(dir) <= m.gpu_working_set / 4 * 3;
+    return m.takesMxfp8() and leavesForward(residentMxfp8(dir), m);
+}
+
+pub fn leavesForward(copies: u64, m: *const abi.Machine) bool {
+    return copies <= m.gpu_working_set / 4 * 3;
 }
 
 /// The pack's weights with the DiT's converted linears as MXFP8 copies.

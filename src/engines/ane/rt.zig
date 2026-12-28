@@ -106,6 +106,8 @@ pub const Tensor = struct {
     }
 
     pub fn offset(self: Tensor, idx: []const u32) usize {
+        // A short index leaves the last axes at 0: silently the wrong element.
+        std.debug.assert(idx.len == self.rank);
         var o: usize = 0;
         for (idx, 0..) |x, i| o += @as(usize, x) * self.strides[i];
         return o;

@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import SwiftUI
 @testable import MLXCore
@@ -57,16 +58,104 @@ final class ChatEmptyStateTests: XCTestCase {
         XCTAssertEqual(dmg.filter { $0.action != .codeLauncher }, mas)
     }
 
-    /// The chip's dropdown is the tray Code button's own menu body — one
-    /// shared `CLILauncherMenuItems`, or the two lists drift (the tray gains
-    /// a CLI the chip never offers).
-    func testCodeLauncherChipSharesTheTrayMenuItems() throws {
-        let chipSource = try source("Sources/MLXServe/Views/ChatEmptyState.swift")
-        XCTAssertTrue(chipSource.contains("CLILauncherMenuItems("),
-                      "the Code Launcher chip must render the shared menu body")
-        let traySource = try source("Sources/MLXServe/Services/CLILauncher.swift")
-        XCTAssertTrue(traySource.contains("CLILauncherMenuItems("),
-                      "the tray Code button must render the shared menu body")
+    func testNoInstallGuidesBeforeFirstScan() {
+        let rows = CLILauncher.menuRows(available: [], state: .checking)
+        XCTAssertEqual(rows.map(\.id), ["claude", "codex"])
+        XCTAssertTrue(rows.allSatisfy { $0.action == .checking && !$0.isEnabled(serverRunning: true) })
+    }
+
+    @MainActor
+    func testFailedLoginScanStillFindsBundledCLI() async throws {
+        try XCTSkipUnless(BuildFeatures.current.cliLauncher)
+        let scan = expectation(description: "failed scan")
+        var bundle = LauncherCLI.codex
+        bundle.resolvedPath = "/Applications/ChatGPT.app/Contents/Resources/codex"
+        let detector = CLILauncher(center: NotificationCenter(), bundled: { [bundle] }) {
+            scan.fulfill()
+            return nil
+        }
+        XCTAssertEqual(detector.rows.map(\.action), [.checking, .launch, .launch])
+        await fulfillment(of: [scan], timeout: 2)
+        XCTAssertEqual(detector.available, [bundle, .shell])
+        XCTAssertEqual(detector.rows.map(\.action), [.retry, .launch, .launch])
+        XCTAssertTrue(detector.rows[0].isEnabled(serverRunning: false))
+    }
+
+    @MainActor
+    func testRescanRechecksMissingToolsAndOffersRetryAfterFailure() async throws {
+        try XCTSkipUnless(BuildFeatures.current.cliLauncher)
+        let initial = expectation(description: "initial scan")
+        let started = expectation(description: "rescan")
+        var resume: CheckedContinuation<[LauncherCLI]?, Never>?
+        var first = true
+        let detector = CLILauncher(center: NotificationCenter(), bundled: { [] }) {
+            if first {
+                first = false
+                initial.fulfill()
+                return [.codex]
+            }
+            return await withCheckedContinuation {
+                resume = $0
+                started.fulfill()
+            }
+        }
+        await fulfillment(of: [initial], timeout: 2)
+        XCTAssertEqual(detector.rows.first?.action, .install("npm install -g @anthropic-ai/claude-code"))
+        let scan = Task { await detector.refresh() }
+        await fulfillment(of: [started], timeout: 2)
+        XCTAssertEqual(detector.rows.map(\.action), [.checking, .launch, .launch])
+        resume?.resume(returning: nil)
+        await scan.value
+        XCTAssertEqual(detector.rows.map(\.action), [.retry, .launch, .launch])
+    }
+
+    @MainActor
+    func testCancelledLauncherScanPreservesInstalledTools() async throws {
+        try XCTSkipUnless(BuildFeatures.current.cliLauncher)
+        let initial = expectation(description: "initial scan")
+        let started = expectation(description: "second scan")
+        var count = 0
+        let detector = CLILauncher(center: NotificationCenter(), bundled: { [] }) {
+            count += 1
+            if count == 1 {
+                initial.fulfill()
+                return [.claudeCode]
+            }
+            if count == 3 { return nil }
+            if count > 3 { return [] }
+            started.fulfill()
+            try? await Task.sleep(for: .seconds(1))
+            return []
+        }
+        await fulfillment(of: [initial], timeout: 2)
+        let scan = Task { await detector.refresh() }
+        await fulfillment(of: [started], timeout: 2)
+        scan.cancel()
+        await scan.value
+        XCTAssertEqual(detector.available, [.claudeCode, .shell])
+        await detector.refresh()
+        XCTAssertEqual(detector.available, [.claudeCode, .shell])
+        await detector.refresh()
+        XCTAssertEqual(detector.available, [.shell])
+    }
+
+    @MainActor
+    func testActivationDiscoversNewCLIWithoutServerRestart() async throws {
+        try XCTSkipUnless(BuildFeatures.current.cliLauncher)
+        let center = NotificationCenter()
+        let initial = expectation(description: "initial scan")
+        let updated = expectation(description: "Codex discovered")
+        var installed: [LauncherCLI] = []
+        let detector = CLILauncher(center: center, bundled: { [] }) { installed }
+        let subscription = detector.$available.dropFirst().sink { rows in
+            if rows.contains(.codex) { updated.fulfill() } else { initial.fulfill() }
+        }
+        defer { subscription.cancel() }
+        await fulfillment(of: [initial], timeout: 2)
+        installed = [.codex]
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        await fulfillment(of: [updated], timeout: 2)
+        XCTAssertEqual(detector.available, [.codex, .shell])
     }
 
     /// The four generators are PAGES of the chat window now, not windows —
@@ -125,19 +214,6 @@ final class ChatEmptyStateTests: XCTestCase {
         }
     }
 
-    func testOnlyTheCodeLauncherRequiresTheRunningServer() {
-        // Windows open fine with the server stopped (they load on demand);
-        // only a CLI launch bakes the live server's URL into the session it
-        // starts — the tray disables its Code button for the same reason.
-        for chip in ChatEmptyState.chips(cliLauncherAvailable: true) {
-            let stopped = ChatEmptyState.isEnabled(chip, serverRunning: false)
-            let running = ChatEmptyState.isEnabled(chip, serverRunning: true)
-            XCTAssertTrue(running, "\(chip.id) must be enabled with the server up")
-            XCTAssertEqual(stopped, chip.action != .codeLauncher,
-                           "\(chip.id) has the wrong server gating")
-        }
-    }
-
     // MARK: Wiring (source audits)
 
     func testChatViewRendersTheChipRowOnEmptyConversations() throws {
@@ -164,8 +240,6 @@ final class ChatEmptyStateTests: XCTestCase {
                       "the Scheduled Tasks item must still show its title")
         // And every one of those titles is on the ladder, not at a bare 13pt.
         XCTAssertFalse(app.contains("Button(\"Browse Models"), "a Button title arg is off-ladder")
-        XCTAssertTrue(app.contains("BuildFeatures.current.cliLauncher"),
-                      "the Claude Code menu item must carry the MAS gate")
     }
 
     /// Iterating the catalog is not the same as RENDERING it: the media items

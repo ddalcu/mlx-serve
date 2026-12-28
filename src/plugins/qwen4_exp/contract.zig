@@ -308,8 +308,7 @@ const PleGather = struct {
     pub fn geometry(self: *const PleGather, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.n != self.hash.n_heads * PLE_DIM or slot(shape.k) == null) return null;
         const total_rows = self.batch * shape.rows;
-        const total: c_int = @intCast(total_rows * shape.n);
-        var g = metal.Geometry{ .grid = .{ total, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ PLE_DIM, @intCast(self.hash.n_heads), @intCast(total_rows) }, .tg = .{ @min(PLE_DIM, 256), 1, 1 } };
         g.out(&.{ @intCast(total_rows), @intCast(shape.n) }, .bfloat16);
         return g;
     }
@@ -511,8 +510,7 @@ const PleGatherFp8 = struct {
     /// The wrapper's launch: one thread an output element, 256 a group; `k` is 8, fp8's only width.
     pub fn geometry(self: *const PleGatherFp8, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.n != self.hash.n_heads * PLE_DIM or shape.k != 8) return null;
-        const total: c_int = @intCast(shape.rows * shape.n);
-        var g = metal.Geometry{ .grid = .{ total, 1, 1 }, .tg = .{ 256, 1, 1 } };
+        var g = metal.Geometry{ .grid = .{ PLE_DIM, @intCast(self.hash.n_heads), @intCast(shape.rows) }, .tg = .{ @min(PLE_DIM, 256), 1, 1 } };
         g.out(&.{ @intCast(shape.rows), @intCast(shape.n) }, .bfloat16);
         return g;
     }

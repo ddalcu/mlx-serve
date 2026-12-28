@@ -165,7 +165,8 @@ pub fn dflashTreeRound(
 
     // Walk the target's tokens down the tree.
     var path_rows: [MAX_W]u32 = undefined;
-    var accepted: u32 = walkTree(parents[0..w], toks[0..w], ids[0..w], self.eos_token_ids, &path_rows);
+    const opener: ?u32 = if (self.sampling.tool_window) |tw| tw.opener_id else null;
+    var accepted: u32 = walkTree(parents[0..w], toks[0..w], ids[0..w], self.eos_token_ids, opener, &path_rows);
     accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
     const next_pending: u32 = @intCast(ids[path_rows[accepted]]);
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
@@ -260,6 +261,8 @@ pub fn walkTree(
     toks: []const i32,
     ids: []const i32,
     eos_token_ids: []const u32,
+    /// A tool-call opener under a name window: the walk stops before it too, so it is the next pending token.
+    opener: ?u32,
     path_rows: *[DFLASH_TREE_W]u32,
 ) u32 {
     path_rows[0] = 0;
@@ -267,7 +270,7 @@ pub fn walkTree(
     walk: while (true) {
         const cur = path_rows[accepted];
         const want: i32 = ids[cur];
-        if (want >= 0 and isEosId(@intCast(want), eos_token_ids)) break;
+        if (want >= 0 and (isEosId(@intCast(want), eos_token_ids) or @as(u32, @intCast(want)) == opener)) break;
         for (1..parents.len) |c| {
             if (parents[c] == @as(i32, @intCast(cur)) and toks[c] == want) {
                 accepted += 1;
@@ -280,6 +283,19 @@ pub fn walkTree(
     return accepted;
 }
 
+test "walkTree stops before a tool-call opener and leaves it pending" {
+    const testing = std.testing;
+    // Tree: 0(root=10) -> 1(20) -> 2(OPENER=7) -> 3(30); the target agrees all the way down.
+    const parents = [_]i32{ -1, 0, 1, 2 };
+    const toks = [_]i32{ 10, 20, 7, 30 };
+    const ids = [_]i32{ 20, 7, 30, 99 };
+    var path_rows: [DFLASH_TREE_W]u32 = undefined;
+    try testing.expectEqual(@as(u32, 3), walkTree(&parents, &toks, &ids, &.{}, null, &path_rows));
+    const accepted = walkTree(&parents, &toks, &ids, &.{}, 7, &path_rows);
+    try testing.expectEqual(@as(u32, 1), accepted);
+    try testing.expectEqual(@as(i32, 7), ids[path_rows[accepted]]);
+}
+
 test "walkTree stops before EOS and leaves next_pending on the EOS token" {
     const testing = std.testing;
     // Tree: 0(root=10) -> 1(20) -> 2(EOS=2) -> 3(30); also 1(20) -> 4(40).
@@ -288,7 +304,7 @@ test "walkTree stops before EOS and leaves next_pending on the EOS token" {
     const ids = [_]i32{ 20, 2, 30, 99, 99 };
     const eos = [_]u32{2};
     var path_rows: [DFLASH_TREE_W]u32 = undefined;
-    const accepted = walkTree(&parents, &toks, &ids, &eos, &path_rows);
+    const accepted = walkTree(&parents, &toks, &ids, &eos, null, &path_rows);
     try testing.expectEqual(@as(u32, 1), accepted);
     try testing.expectEqual(@as(u32, 0), path_rows[0]);
     try testing.expectEqual(@as(u32, 1), path_rows[1]);
@@ -298,7 +314,7 @@ test "walkTree stops before EOS and leaves next_pending on the EOS token" {
     const ids_root_eos = [_]i32{ 2, 30, 30, 99, 99 };
     const parents_root_eos = [_]i32{ -1, 0, 1, 2, 1 };
     const toks_root_eos = [_]i32{ 10, 2, 30, 40, 50 };
-    const accepted0 = walkTree(&parents_root_eos, &toks_root_eos, &ids_root_eos, &eos, &path_rows);
+    const accepted0 = walkTree(&parents_root_eos, &toks_root_eos, &ids_root_eos, &eos, null, &path_rows);
     try testing.expectEqual(@as(u32, 0), accepted0);
     try testing.expectEqual(@as(u32, 0), path_rows[0]);
     try testing.expectEqual(@as(i32, 2), ids_root_eos[path_rows[accepted0]]);

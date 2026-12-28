@@ -145,7 +145,7 @@ fn countSlot(m: *metrics_mod.Metrics, slot: anytype, outcome: metrics_mod.Outcom
     if (slot.metrics_recorded) return false;
     slot.metrics_recorded = true;
     return m.recordRequest(
-        outcome,
+        if (outcome == .cancelled and slot.stop_matched.load(.acquire)) .success else outcome,
         slot.first_token_ns,
         slot.prefill_ns,
         slot.decode_ns,
@@ -336,6 +336,7 @@ const OutcomeStub = struct {
     error_code: ?[]const u8 = null,
     finish_reason: []const u8 = "",
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stop_matched: std.atomic.Value(bool) = .init(false),
     metrics_recorded: bool = false,
     first_token_ns: u64 = 5_000_000,
     prefill_ns: u64 = 4_000_000,
@@ -445,6 +446,14 @@ test "outcome row 7: a slot refused before its first forward is a rejection, not
     s.complete();
     recordSlotCleanup(&m, &s);
     try expectOutcomes(&m, 0, 0, 0, 1);
+}
+
+// Bar: a request cancelled because its reply ends at a stop string is a completed one.
+test "outcome row 8: a cancel at a matched stop string counts success" {
+    var m = metrics_mod.Metrics.init();
+    var s = OutcomeStub{ .stop_matched = .init(true) };
+    s.finish(&m, "cancelled");
+    try expectOutcomes(&m, 1, 0, 0, 0);
 }
 
 test "outcome row 9: metrics off does no work and leaves the slot untouched" {

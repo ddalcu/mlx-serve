@@ -79,7 +79,18 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
         return error.EngineProbeRefused;
     }
     makeRoomInRam(sch, params.entry.id, need);
-    if (!scheduler_mod.skip_mem_preflight and memInsufficientForLoad(need, availForLoad(sch.registry, sch.io, need))) return error.NotEnoughMemory;
+    if (!scheduler_mod.globals().skip_mem_preflight) {
+        const avail = availForLoad(sch.registry, sch.io, need);
+        if (memInsufficientForLoad(need, avail)) {
+            log.err("[plugin] {s} needs ~{d:.1} GB for {s}, {d:.1} GB available\n", .{
+                name,
+                @as(f64, @floatFromInt(loadRequirementBytes(need))) / 1_073_741_824.0,
+                params.model_dir,
+                @as(f64, @floatFromInt(avail)) / 1_073_741_824.0,
+            });
+            return error.InsufficientMemory;
+        }
+    }
     const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = sch.queue_cap, .config_json = cfg };
     var at = spec;
     // The engine's own window is its to say: no model maximum of ours to check it against.
@@ -169,7 +180,7 @@ pub fn aneAdmit(sch: *Scheduler, params: anytype) bool {
     // Its own preflight: the int8 copies outweigh a 4-bit pack's shards, and the GPU arm checks those.
     const need = aneBytes(sch.allocator, params.model_dir, params.ane_slots) orelse return false;
     makeRoomInRam(sch, params.entry.id, need);
-    if (!scheduler_mod.skip_mem_preflight) {
+    if (!scheduler_mod.globals().skip_mem_preflight) {
         const avail = availForLoad(sch.registry, sch.io, need);
         if (memInsufficientForLoad(need, avail)) {
             log.warn("[ane] {s} needs ~{d:.1} GB on the Neural Engine, {d:.1} GB available; serving it on the GPU\n", .{
@@ -307,6 +318,43 @@ test "an engine that opens less than a per-model ctx_size fails the load by name
     const flag = owner.confirm(owner.decide(.{ .launch_ctx = 8192, .runtime_limit = null, .runtime = .outside }), 4096, "example engine");
     try testing.expectEqual(@as(?u32, 4096), flag.advertised());
     try testing.expectEqual(owner.Source.launch_flag_clamped, flag.source);
+}
+
+test "an outside engine's memory refusal is InsufficientMemory: the load unloads idle models and retries" {
+    const testing = std.testing;
+    const overrides = @import("../../../sdk/util/system.zig").memoryOverrides();
+    const saved = overrides.*;
+    defer overrides.* = saved;
+    overrides.load_available = 1;
+    const Table = struct {
+        fn probe(_: abi.Str, _: abi.Str, _: *abi.Verdict) callconv(.c) bool {
+            return true;
+        }
+        fn loadBytes(_: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
+            bytes.* = 1 << 20;
+            return .{};
+        }
+    };
+    var t: abi.Engine = undefined;
+    t.probe = Table.probe;
+    t.load_bytes = Table.loadBytes;
+    const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer registry.deinit();
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_cap = 1;
+    sch.registry = registry;
+    var config: ModelConfig = .{ .model_type = "example" };
+    const params = .{
+        .model_dir = @as([]const u8, "/nonexistent"),
+        .config = &config,
+        .entry = try registry.registerStub("cold", "/nonexistent", 0),
+        .tok = @as(*tokenizer_mod.Tokenizer, undefined),
+        .chat_config = @as(*chat_mod.ChatConfig, undefined),
+        .tokenize_cache_entries = @as(u32, 0),
+    };
+    try testing.expectError(error.InsufficientMemory, loadOutside(&sch, params, "example engine", .plugin, &t));
 }
 
 test "Sushi opens at its own window unless the model's ctx_size asks for one" {

@@ -51,7 +51,7 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
   - Other devices stay on MLX's `qmm_sm80`.
   - `qmv_cuda` declines unless the weight is 4- or 8-bit affine, group 32/64/128, bf16/f16, and `k % 128 == 0`.
 - **Music DiT linears (ACE-Step, the YuE2 NAR, HeartMuLa's codec) run MXFP8 on sm_100 and later** (LOSSY, on by default, `--no-w8a8` off): `sdk/blocks/linear/mxfp8_cuda.zig` requantizes them at load, replacing the packed weights, and runs MLX's cuBLASLt `qqmm`.
-- **The block linears of FLUX.2, Krea, Qwen-Image and MOSS-Image run MXFP8 there too** (same switch), on sm_120 and sm_121 through a GEMM of our own (`sdk/blocks/linear/gemm_mxfp8_cuda.zig`): the norm hands it FP8 rows, and it writes the heads, the gated activation's rows or the residual sum itself, so no bf16 copy of a stream is made. The FP8 copy is about twice a 4-bit pack's bytes, so `config.fp8` keeps the pack where the copy leaves less than a quarter of the GPU's memory.
+- **The block linears of FLUX.2, Krea, Qwen-Image, MOSS-Image and MiniMax-H3-Image run MXFP8 there too** (same switch), on sm_120 and sm_121 through a GEMM of our own (`sdk/blocks/linear/gemm_mxfp8_cuda.zig`): the norm hands it FP8 rows, and it writes the heads, the gated activation's rows or the residual sum itself, so no bf16 copy of a stream is made. The FP8 copy is about twice a 4-bit pack's bytes, so `config.fp8` keeps the pack where the copy leaves less than a quarter of the GPU's memory.
 
 ## Memory
 

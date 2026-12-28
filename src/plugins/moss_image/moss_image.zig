@@ -492,7 +492,7 @@ fn blockFp8(g: *Graph, b: *const Block, x: A, ctx: Hooks.Ctx, f: Fp8Step) !?A {
         .w = w,
         .act = .situ,
         .heads = .{ n, n },
-        .pos = .{ .qn = try g.astype(b.q_norm, .bfloat16), .kn = try g.astype(b.k_norm, .bfloat16), .cos = f.cos, .sin = f.sin, .eps = EPS, .half = true },
+        .pos = .{ .qn = try g.astype(b.q_norm, .bfloat16), .kn = try g.astype(b.k_norm, .bfloat16), .cos = f.cos, .sin = f.sin, .eps = EPS, .half = 64 },
     }).forward(g, x);
 }
 

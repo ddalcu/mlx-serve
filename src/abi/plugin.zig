@@ -93,6 +93,10 @@ pub const Shell = extern struct {
     model_type: Str = .{},
 };
 
+/// A server built from this kit keeps a tensor group's prompt whose tail is folded (`Caps.folds_prompt_tail`). Without
+/// this declaration a plugin should leave the cap off there: the group then keeps no prompt.
+pub const tensor_folds_prompt_tail = true;
+
 /// Model facts the host keeps once at load. Defaults are the generic model's.
 pub const Caps = packed struct(u64) {
     batches_decode: bool = false,
@@ -162,6 +166,8 @@ pub const Caps = packed struct(u64) {
     /// which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt
     /// costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The
     /// host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device.
+    /// A tensor group folds where every rank has those kernels and the host keeps every rank's prompt states, which it
+    /// takes at the same position. A model with a sliding layer or its own decode state reads its tail apart there.
     folds_prompt_tail: bool = false,
     /// Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched
     /// prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin
@@ -195,7 +201,10 @@ pub const Caps = packed struct(u64) {
     /// Every drafter this load can use runs on every rank of a tensor group: a rank loads its own part of it and takes
     /// rank zero's draft steps in order. The host binds no sidecar drafter there.
     tensor_drafts: bool = false,
-    _: u19 = 0,
+    /// With `ablation`: the plugin reads `Ablation.rows`, `reads` and `sites`. Without it the host refuses a profile that
+    /// has layers or names its writes.
+    ablation_layers: bool = false,
+    _: u18 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -780,6 +789,25 @@ test "abi plugin: LoadCtx.distOps and DistHooks.supportsTensor return null/false
     try std.testing.expect(dh.supportsPipeline(&parsed, 2));
 }
 
+test "abi plugin: dist rank_bytes follows supports_pipeline and requires the complete pointer" {
+    const T = struct {
+        fn bill(_: *const Parsed, _: Str, _: Str, _: u32, _: u32, _: *u64) callconv(.c) Verdict {
+            return .ok;
+        }
+    };
+    const old_size = @offsetOf(DistHooks, "supports_pipeline") + @sizeOf(@FieldType(DistHooks, "supports_pipeline"));
+    try std.testing.expectEqual(old_size, @offsetOf(DistHooks, "rank_bytes"));
+    var d: DistHooks = .{ .plan = undefined, .serve = undefined };
+    try std.testing.expect(d.rankBytes() == null);
+    d.rank_bytes = &T.bill;
+    d.size = old_size;
+    try std.testing.expect(d.rankBytes() == null);
+    d.size += @sizeOf(@FieldType(DistHooks, "rank_bytes")) - 1;
+    try std.testing.expect(d.rankBytes() == null);
+    d.size += 1;
+    try std.testing.expect(d.rankBytes() == &T.bill);
+}
+
 pub const Mode = enum(u8) { prefill, decode, verify, batched_rows };
 pub const Logits = enum(u8) { last_row, all_rows, none };
 
@@ -911,6 +939,10 @@ pub const Forward = extern struct {
     /// The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset,
     /// the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is.
     glp: bool align(8) = false,
+    /// Cooperative cancel pointer for whole-prompt prefills (`Caps.whole_prompt_prefill`): the host sets it true
+    /// when the client disconnects (`@atomicLoad(.acquire)`). Read it through `cancelFlag`: aligned past an older
+    /// host's end, as `glp` is.
+    cancel: ?*const u8 align(8) = null,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
@@ -919,14 +951,21 @@ pub const Forward = extern struct {
     pub fn steered(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "glp") + @sizeOf(bool) and f.glp;
     }
+
+    pub fn cancelFlag(f: *const Forward) ?*const std.atomic.Value(bool) {
+        if (f.size < @offsetOf(Forward, "cancel") + @sizeOf(?*const u8)) return null;
+        return if (f.cancel) |p| @ptrCast(p) else null;
+    }
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
 /// unit direction from everything it writes to the residual stream (the embedding and each sublayer's output), so
-/// `y <- y - s (y . r) r`. The arrays are the host's, valid for the call.
+/// `y <- y - s (y . r) r`; a layered table gives each layer its own write `r` and read `q`. The arrays are the host's,
+/// valid for the call.
 pub const Ablation = extern struct {
     size: u32 = @sizeOf(Ablation),
-    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry.
+    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry, or `[slots, R, hidden]` as given with
+    /// `rows`.
     directions: Array = .{},
     /// One per slot, in [0, 30]; 0 = that slot is not ablated.
     strengths: Span(f32) = .{},
@@ -935,7 +974,20 @@ pub const Ablation = extern struct {
     /// One per slot: 1 when it shares the unablated requests' cache. It continues plain rows, never an isolated slot's,
     /// and its own rows count as plain. Empty or 0 = isolated.
     shared: Span(u8) = .{},
+    /// Layered tables: one per slot, the rows of `directions` (`[slots, R, hidden]`) it uses, row 0 the embedding and
+    /// row `l + 1` layer `l`'s writes (a layer past them is not ablated); 0 = its row 0 for every write. A layered
+    /// row is used as given (its norm scales that layer); empty = the `[slots, hidden]` table of unit rows.
+    rows: Span(u32) = .{},
+    /// With `rows`: the unit read directions, the shape of `directions`, so a write loses `s (y . q) r`.
+    reads: Array = .{},
+    /// One per slot: the writes it ablates (`ablation_site_*` bits); empty or 0 = every write.
+    sites: Span(u8) = .{},
 };
+
+pub const ablation_site_embed: u8 = 1;
+pub const ablation_site_attn: u8 = 2;
+pub const ablation_site_ffn: u8 = 4;
+pub const ablation_site_engram: u8 = 8;
 
 /// The engine's calls a forward makes at a layer's projections: each returns true with new references in its outputs
 /// when it computed them from input `x` (`[1, rows, hidden]`), false to leave them to the model.
@@ -1268,6 +1320,8 @@ pub const HeadHooks = extern struct {
 /// it; the host then drops the rows past it (a verify's rejected drafts) and moves its position to it. A model may
 /// append every verified row or only the kept ones, never fewer. It rewinds only its own state (recurrent state,
 /// histories, the drafter's source row). A round that breaks the rule fails the request.
+/// A slot's rounds can resume after plain steps, batched ones too: the drafter's own state may then end before
+/// `f.positions[0]`. That is no error: the model never drafts from such rows, it starts that state anew.
 pub const NativeDrafter = extern struct {
     size: u32 = @sizeOf(NativeDrafter),
     /// One greedy round on the model's own state: `f.tokens` is the committed token `t1` (not yet in the state, which
@@ -1495,7 +1549,7 @@ pub const DistOps = extern struct {
 /// The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch
 /// between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives.
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
-/// step. This protocol covers plain text prefill and decode. `resume_prompt` and speculative verification stay off.
+/// step. This protocol covers plain text prefill and decode, and the draft rounds below. `resume_prompt` stays off.
 ///
 /// Tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and
 /// `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`, with or without `Caps.tensor_batched`.
@@ -1506,6 +1560,15 @@ pub const DistOps = extern struct {
 /// With `Caps.tensor_media`, a prompt step whose tokens hold `Parsed.placeholder_ids` brings `Forward.media` on every
 /// rank: `[1, k, hidden]`, that step's k rows alone, with `media_offset` zero. Every other step's `media` is null.
 /// `MediaHooks` run on rank zero alone. A model with M-RoPE axes (`Parsed.mrope`) is still refused media.
+///
+/// With `Caps.tensor_drafts` and `Caps.tensor_batched` the load's `NativeDrafter` (`SpecFacts.native_stages`) runs on every
+/// rank: each gets the same `step_group`, or the same `verify_group` and then `finish_group` with the counts rank zero
+/// accepted, for one request or several, and rewinds its own state. Every rank must return the same rounds, whose
+/// collectives end inside `step_group` and `finish_group`; the host evaluates what a verify returns. `step_group` refuses
+/// a round it does not serve with `.unsupported`, on every rank alike and before any collective. Any other failure ends the
+/// group. A plugin without group hooks gets `step`, or `verify` and `finish`, while a request decodes alone, and
+/// `Mode.batched_rows` beside others. The group decodes plain if a rank has no drafter, other stages, another block, other
+/// hooks or another `group_width`.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
@@ -1522,6 +1585,15 @@ pub const DistHooks = extern struct {
     /// Whether this parsed model supports pipeline parallelism across `hosts` ranks.
     /// Null or absent on older structs = true (legacy pipeline plugins). Read through `supportsPipeline`.
     supports_pipeline: ?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool = null,
+    /// Weight bytes tensor rank `rank` of `size` holds after its load, without KV and transients, read from the pack at
+    /// `model_dir`; `settings_json` is what this rank's load gets as `LoadCtx.settings_json`. Null = the host bills its
+    /// share of the whole pack. Read through `rankBytes`.
+    rank_bytes: ?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, rank: u32, size: u32, out: *u64) callconv(.c) Verdict = null,
+
+    pub fn rankBytes(d: *const DistHooks) @FieldType(DistHooks, "rank_bytes") {
+        if (d.size < @offsetOf(DistHooks, "rank_bytes") + @sizeOf(@FieldType(DistHooks, "rank_bytes"))) return null;
+        return d.rank_bytes;
+    }
 
     pub fn supportsTensor(d: *const DistHooks, p: *const Parsed, hosts: u32) bool {
         if (d.size < @offsetOf(DistHooks, "supports_tensor") + @sizeOf(?*const fn (*const Parsed, u32) callconv(.c) bool)) return false;
@@ -1704,9 +1776,15 @@ test "abi plugin: an older plugin's caps word ends at experts_stream_prefetch, a
 }
 
 test "abi plugin: an older plugin's caps word ends at tensor_follows_verify, and reads tensor_drafts unset" {
-    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_drafts") + 1, @bitOffsetOf(Caps, "ablation_layers"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_drafts")) - 1);
     try testing.expect(older.tensor_follows_verify and !older.tensor_drafts);
+}
+
+test "abi plugin: an older plugin's caps word ends at tensor_drafts, and reads ablation_layers unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "ablation_layers") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "ablation_layers")) - 1);
+    try testing.expect(older.tensor_drafts and !older.ablation_layers);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
@@ -1728,6 +1806,16 @@ test "abi plugin: a Forward of an older size ends before glp, which it reads uns
     try testing.expect(f.steered());
     f.size = @intCast(older);
     try testing.expect(!f.steered());
+}
+
+test "abi plugin: a Forward of an older size ends before cancel, which it reads null" {
+    const older = std.mem.alignForward(usize, @offsetOf(Forward, "glp") + 1, @alignOf(Forward));
+    try testing.expect(@offsetOf(Forward, "cancel") >= older);
+    var flag: std.atomic.Value(bool) = .init(true);
+    var f: Forward = .{ .mode = .prefill, .rows = 1, .tokens = .{}, .cancel = @ptrCast(&flag.raw) };
+    try testing.expect(f.cancelFlag() != null and f.cancelFlag().?.load(.acquire));
+    f.size = @intCast(older);
+    try testing.expect(f.cancelFlag() == null);
 }
 
 test "abi plugin: a Parsed of an older size ends before engine_config, which it reads unset" {

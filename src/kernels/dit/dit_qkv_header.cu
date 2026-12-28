@@ -1,6 +1,6 @@
-// One warp, one head's row: RMS norm by weight nw, rounded to T, then RoPE by the row's 64 angles on pairs of neighbours, with HALF
-// on column i and i + 64; four columns per lane.
-template <bool HALF = false, typename T>
+// One warp, one head's row: RMS norm by weight nw, rounded to T, then RoPE by the row's 64 angles on pairs of neighbours, or by
+// HALF angles on columns i and i + HALF, those past 2 HALF unrotated; four columns per lane.
+template <int HALF = 0, typename T>
 __device__ __forceinline__ void norm_rope(T* dst, const T* src, const T* nw, const float* cs, const float* sn, float eps) {
   const int lane = threadIdx.x & 31;
   float n[4], ss = 0;
@@ -17,11 +17,13 @@ __device__ __forceinline__ void norm_rope(T* dst, const T* src, const T* nw, con
     n[i] = static_cast<float>(static_cast<T>(n[i] * inv * static_cast<float>(nw[lane * 4 + i])));
   }
   if (HALF) {
+    constexpr int D = HALF ? HALF / 4 : 1;
+    const int pair = lane < D ? lane + D : lane < 2 * D ? lane - D : lane;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const int a = (lane & 15) * 4 + i;
-      const float o = __shfl_xor_sync(0xffffffffu, n[i], 16);
-      dst[lane * 4 + i] = n[i] * cs[a] + (lane < 16 ? -o : o) * sn[a];
+      const int a = lane % D * 4 + i;
+      const float o = __shfl_sync(0xffffffffu, n[i], pair);
+      dst[lane * 4 + i] = pair == lane ? n[i] : n[i] * cs[a] + (lane < D ? -o : o) * sn[a];
     }
     return;
   }

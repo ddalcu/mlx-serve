@@ -426,6 +426,7 @@ pub const Decoder = struct {
         self.latents_mean = try ownAs(w, a, "latents_mean", "", mlx.mlx_dtype.float32, s);
         self.latents_std = try ownAs(w, a, "latents_std", "", mlx.mlx_dtype.float32, s);
 
+        const block_dt = if (cfg.bf16_blocks) .bfloat16 else dt;
         self.blocks = try a.alloc(DecBlockW, cfg.layers);
         for (self.blocks, 0..) |*b, i| {
             const p = try std.fmt.allocPrint(a, "decoder.transformer_blocks.{d}", .{i});
@@ -443,14 +444,14 @@ pub const Decoder = struct {
                 .norm2 = try ownAs(w, a, p, ".norm2.weight", dt, s),
                 .scale1 = try ownAs(w, a, p, ".scale1", dt, s),
                 .scale2 = try ownAs(w, a, p, ".scale2", dt, s),
-                .qkv_w = decoderLinear(try loadLinT(w, a, attn_p, dt, s)),
-                .qkv_b = try ownAs(w, a, attn_p, ".bias", dt, s),
-                .out_w = decoderLinear(try loadLinT(w, a, out_p, dt, s)),
-                .out_b = try ownAs(w, a, out_p, ".bias", dt, s),
-                .w1 = decoderLinear(try loadLinT(w, a, w1_p, dt, s)),
-                .w1_b = try ownAs(w, a, w1_p, ".bias", dt, s),
-                .w2 = decoderLinear(try loadLinT(w, a, w2_p, dt, s)),
-                .w2_b = try ownAs(w, a, w2_p, ".bias", dt, s),
+                .qkv_w = decoderLinear(try loadLinT(w, a, attn_p, block_dt, s)),
+                .qkv_b = try ownAs(w, a, attn_p, ".bias", block_dt, s),
+                .out_w = decoderLinear(try loadLinT(w, a, out_p, block_dt, s)),
+                .out_b = try ownAs(w, a, out_p, ".bias", block_dt, s),
+                .w1 = decoderLinear(try loadLinT(w, a, w1_p, block_dt, s)),
+                .w1_b = try ownAs(w, a, w1_p, ".bias", block_dt, s),
+                .w2 = decoderLinear(try loadLinT(w, a, w2_p, block_dt, s)),
+                .w2_b = try ownAs(w, a, w2_p, ".bias", block_dt, s),
             };
         }
         return self;
@@ -537,7 +538,7 @@ pub const Decoder = struct {
         const n = mlx.getShape(qkv)[1];
         const heads: c_int = @intCast(cfg.heads);
         const hd: c_int = @intCast(cfg.head_dim);
-        if (hd == 64 and cfg.rotDim() == 48) {
+        if (hd == 64 and cfg.rotDim() == 48 and mlx.getShape(qkv)[0] == 1) {
             const flat = try reshape(qkv, &.{ n, 3 * heads * hd }, s);
             defer _ = mlx.mlx_array_free(flat);
             if (try @import("glue.zig").qkvPrep(.vae, flat, .{}, .{}, rope.cos, rope.sin, cfg.eps, heads, 24, s)) |f|
@@ -547,7 +548,7 @@ pub const Decoder = struct {
         // chunks the LAST axis — so q/k/v are interleaved PER HEAD, not three
         // contiguous blocks. This differs from the DiT's split and is exactly
         // the kind of layout slip that still produces plausible output.
-        const v4 = try reshape(qkv, &[_]c_int{ 1, n, heads, 3 * hd }, s);
+        const v4 = try reshape(qkv, &[_]c_int{ -1, n, heads, 3 * hd }, s);
         defer _ = mlx.mlx_array_free(v4);
         var parts: [3]mlx.mlx_array = undefined;
         try splitEqual(v4, 3, 3, &parts, s);
@@ -570,7 +571,8 @@ pub const Decoder = struct {
                 cur = nn;
                 const rp = try h3.applyRopePub(cur, rope, @intCast(cfg.rotDim() / 2), hd, s);
                 _ = mlx.mlx_array_free(cur);
-                cur = rp;
+                defer _ = mlx.mlx_array_free(rp);
+                cur = try astype(rp, mlx.mlx_array_dtype(qkv), s);
             }
             const tr = try transpose(cur, &[_]c_int{ 0, 2, 1, 3 }, s);
             _ = mlx.mlx_array_free(cur);
@@ -609,7 +611,7 @@ pub const Decoder = struct {
         try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&attn, t[0], t[1], t[2], scale, "", null_a, null_a, false, s));
         const at = try transpose(attn, &[_]c_int{ 0, 2, 1, 3 }, s);
         defer _ = mlx.mlx_array_free(at);
-        const af = try reshape(at, &[_]c_int{ 1, n, heads * hd }, s);
+        const af = try reshape(at, &[_]c_int{ -1, n, heads * hd }, s);
         defer _ = mlx.mlx_array_free(af);
         const ao = try project(&b.out_w, af, b.out_b, s);
         defer _ = mlx.mlx_array_free(ao);
@@ -622,9 +624,11 @@ pub const Decoder = struct {
         defer _ = mlx.mlx_array_free(n2);
         const y = try project(&b.w1, n2, b.w1_b, s);
         defer _ = mlx.mlx_array_free(y);
-        const flat = try reshape(y, &.{ n, -1 }, s);
+        const flat = try reshape(y, &.{ -1, mlx.getShape(y)[2] }, s);
         defer _ = mlx.mlx_array_free(flat);
-        const ff = try h3.swigluDown(flat, &b.w2, b.w2_b, s);
+        const down = try h3.swigluDown(flat, &b.w2, b.w2_b, s);
+        defer _ = mlx.mlx_array_free(down);
+        const ff = try reshape(down, &.{ -1, n, heads * hd }, s);
         defer _ = mlx.mlx_array_free(ff);
         const gated2 = try mulA(ff, b.scale2, s);
         defer _ = mlx.mlx_array_free(gated2);
@@ -633,18 +637,19 @@ pub const Decoder = struct {
         return out;
     }
 
-    /// One untiled ViT pass: latent [1, C, t, h, w] -> pixels [1, 3, t*4, h*16, w*16].
+    /// One untiled ViT pass over B latents of one extent, each its own picture: [B, C, t, h, w] -> pixels [B, 3, t*4, h*16, w*16].
     pub fn decodePixels(self: *const Decoder, z: mlx.mlx_array, s: S) !mlx.mlx_array {
         const cfg = self.cfg;
         const shp = mlx.getShape(z);
+        const batch = shp[0];
         const t: u32 = @intCast(shp[2]);
         const hh: u32 = @intCast(shp[3]);
         const ww: u32 = @intCast(shp[4]);
         const n_patches: c_int = @intCast(t * hh * ww);
         const n_suffix: u32 = 1 + cfg.num_register_tokens;
 
-        // [1,C,t,h,w] -> [1, t*h*w, C]
-        const flat = try reshape(z, &[_]c_int{ 1, @intCast(cfg.in_channels), n_patches }, s);
+        // [B,C,t,h,w] -> [B, t*h*w, C]
+        const flat = try reshape(z, &[_]c_int{ batch, @intCast(cfg.in_channels), n_patches }, s);
         defer _ = mlx.mlx_array_free(flat);
         const tr = try transpose(flat, &[_]c_int{ 0, 2, 1 }, s);
         defer _ = mlx.mlx_array_free(tr);
@@ -657,11 +662,15 @@ pub const Decoder = struct {
 
         // Append the learned register tokens and ONE zero token; both carry
         // all-zero position ids.
-        var zero_shape = [_]c_int{ 1, 1, @intCast(cfg.dim()) };
+        var zero_shape = [_]c_int{ batch, 1, @intCast(cfg.dim()) };
         var zeros = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(zeros);
         try mlx.check(mlx.mlx_zeros(&zeros, &zero_shape, 3, self.dtype, s));
-        var h = try concat(&[_]mlx.mlx_array{ h0, self.register_tokens, zeros }, 1, s);
+        const reg_shape = [_]c_int{ batch, @intCast(cfg.num_register_tokens), @intCast(cfg.dim()) };
+        var registers = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(registers);
+        try mlx.check(mlx.mlx_broadcast_to(&registers, self.register_tokens, &reg_shape, 3, s));
+        var h = try concat(&[_]mlx.mlx_array{ h0, registers, zeros }, 1, s);
         defer _ = mlx.mlx_array_free(h);
 
         const n_rows: usize = @as(usize, @intCast(n_patches)) + n_suffix;
@@ -684,17 +693,17 @@ pub const Decoder = struct {
         const kept = try sliceAxis(po, 1, 0, n_patches, s);
         defer _ = mlx.mlx_array_free(kept);
 
-        // [1, t*h*w, C*pt*ph*pw] -> [1, C, t*pt, h*ph, w*pw]
+        // [B, t*h*w, C*pt*ph*pw] -> [B, C, t*pt, h*ph, w*pw]
         const pt: c_int = @intCast(cfg.patch_size_t);
         const ps: c_int = @intCast(cfg.patch_size);
         const oc: c_int = @intCast(cfg.out_channels);
-        const v = try reshape(kept, &[_]c_int{ 1, @intCast(t), @intCast(hh), @intCast(ww), oc, pt, ps, ps }, s);
+        const v = try reshape(kept, &[_]c_int{ batch, @intCast(t), @intCast(hh), @intCast(ww), oc, pt, ps, ps }, s);
         defer _ = mlx.mlx_array_free(v);
         const perm = try transpose(v, &[_]c_int{ 0, 4, 1, 5, 2, 6, 3, 7 }, s);
         defer _ = mlx.mlx_array_free(perm);
         const permc = try contig(perm, s);
         defer _ = mlx.mlx_array_free(permc);
-        return reshape(permc, &[_]c_int{ 1, oc, @intCast(t * cfg.patch_size_t), @intCast(hh * cfg.patch_size), @intCast(ww * cfg.patch_size) }, s);
+        return reshape(permc, &[_]c_int{ batch, oc, @intCast(t * cfg.patch_size_t), @intCast(hh * cfg.patch_size), @intCast(ww * cfg.patch_size) }, s);
     }
 };
 
@@ -738,14 +747,28 @@ fn blendAxis(a_arr: mlx.mlx_array, b_arr: mlx.mlx_array, extent: u32, axis: usiz
     return concat(&[_]mlx.mlx_array{ mixed, rest }, @intCast(axis), s);
 }
 
+/// Tiles lo..hi of the grid, row by row, in one ViT pass: they share their extent and so their rope table.
+fn decodeTiles(dec: *const Decoder, z: mlx.mlx_array, yp: TilePlan, xp: TilePlan, lo: usize, hi: usize, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+    var g = ops.Graph.init(alloc, s);
+    defer g.deinit();
+    const subs = try g.a.alloc(mlx.mlx_array, hi - lo);
+    defer g.a.free(subs);
+    for (subs, lo..) |*sub, at| {
+        const y0, const x0 = .{ yp.starts[at / xp.count()] / VAE_RATIO, xp.starts[at % xp.count()] / VAE_RATIO };
+        const rows = try g.sliceAxis(z, 3, @intCast(y0), @intCast(y0 + yp.len / VAE_RATIO));
+        sub.* = try g.sliceAxis(rows, 4, @intCast(x0), @intCast(x0 + xp.len / VAE_RATIO));
+    }
+    return dec.decodePixels(try g.concat(subs, 0), s);
+}
+
 /// Decode a latent chunk in tiles when it exceeds the selected tile extent.
 ///
 /// Tiles are decoded independently (each renormalizes its own rope coordinates,
 /// which is why this is not equivalent to one big pass), cross-faded into their
 /// up/left neighbours over the planned overlap, then trimmed so the kept extents
 /// tile the canvas exactly. Row-major assembly by concatenation rather than
-/// writes into a mutable canvas.
-fn decodeSpatial(dec: *const Decoder, z: mlx.mlx_array, fast: bool, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+/// writes into a mutable canvas. `batch` tiles go through the ViT at a time.
+fn decodeSpatial(dec: *const Decoder, z: mlx.mlx_array, fast: bool, batch: usize, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
     const shp = mlx.getShape(z);
     const lat_h: u32 = @intCast(shp[3]);
     const lat_w: u32 = @intCast(shp[4]);
@@ -774,9 +797,11 @@ fn decodeSpatial(dec: *const Decoder, z: mlx.mlx_array, fast: bool, alloc: std.m
         _ = mlx.mlx_array_free(r);
     };
 
-    for (yp.starts, 0..) |y0, i| {
-        const zi = y0 / VAE_RATIO;
-        const zl = yp.len / VAE_RATIO;
+    var run: mlx.mlx_array = .{ .ctx = null };
+    defer if (run.ctx != null) {
+        _ = mlx.mlx_array_free(run);
+    };
+    for (0..yp.count()) |i| {
         var new_tails = try alloc.alloc(?mlx.mlx_array, xp.count());
         defer alloc.free(new_tails);
         @memset(new_tails, null);
@@ -795,14 +820,14 @@ fn decodeSpatial(dec: *const Decoder, z: mlx.mlx_array, fast: bool, alloc: std.m
             _ = mlx.mlx_array_free(v);
         };
 
-        for (xp.starts, 0..) |x0, j| {
-            const zj = x0 / VAE_RATIO;
-            const zw = xp.len / VAE_RATIO;
-            const sub_h = try sliceAxis(z, 3, @intCast(zi), @intCast(zi + zl), s);
-            defer _ = mlx.mlx_array_free(sub_h);
-            const sub = try sliceAxis(sub_h, 4, @intCast(zj), @intCast(zj + zw), s);
-            defer _ = mlx.mlx_array_free(sub);
-            var tile = try dec.decodePixels(sub, s);
+        for (0..xp.count()) |j| {
+            const at = i * xp.count() + j;
+            if (at % batch == 0) {
+                const next = try decodeTiles(dec, z, yp, xp, at, @min(at + batch, yp.count() * xp.count()), alloc, s);
+                if (run.ctx != null) _ = mlx.mlx_array_free(run);
+                run = next;
+            }
+            var tile = try sliceAxis(run, 0, @intCast(at % batch), @intCast(at % batch + 1), s);
             errdefer _ = mlx.mlx_array_free(tile);
 
             // Capture the strips the NEXT row/column will blend against, taken
@@ -929,13 +954,16 @@ fn unitPixels(decoded: mlx.mlx_array, pshape: []const c_int, s: S) !mlx.mlx_arra
     return cl;
 }
 
+/// Tiles of one picture that go through bf16 blocks together. More of them leave a GB10's cache between two ops.
+const IMAGE_TILES = 4;
+
 /// One image: normalized latents [1,C,1,H,W] -> RGB [1,3,H*16,W*16] in [0, 1]. The 2D decoder has no temporal
 /// clip to walk; the canvas is still decoded in the reference's blended 256-pixel tiles.
 pub fn decodeImage(dec: *const Decoder, z_norm: mlx.mlx_array, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
     if (mlx.getShape(z_norm)[2] != 1 or dec.cfg.patch_size_t != 1) return error.NotAnImageLatent;
     const z = try decoderInput(dec, z_norm, s);
     defer _ = mlx.mlx_array_free(z);
-    const px = try decodeSpatial(dec, z, false, alloc, s);
+    const px = try decodeSpatial(dec, z, false, if (dec.cfg.bf16_blocks) IMAGE_TILES else 1, alloc, s);
     defer _ = mlx.mlx_array_free(px);
     const shp = mlx.getShape(px);
     const flat = try reshape(px, &[_]c_int{ 1, 3, shp[3], shp[4] }, s);
@@ -983,7 +1011,7 @@ pub fn decode(dec: *const Decoder, z_norm: mlx.mlx_array, fast: bool, alloc: std
         if (t_start >= t_end) continue;
         const clip_z = try sliceAxis(z, 2, @intCast(t_start), @intCast(t_end), s);
         defer _ = mlx.mlx_array_free(clip_z);
-        const clip_dec = try decodeSpatial(dec, clip_z, fast, alloc, s);
+        const clip_dec = try decodeSpatial(dec, clip_z, fast, 1, alloc, s);
         defer _ = mlx.mlx_array_free(clip_dec);
         const clip_frames: u32 = @intCast(mlx.getShape(clip_dec)[2]);
 
@@ -1076,7 +1104,7 @@ pub const RealitaDecoder = struct {
             return null;
         }
         const input = try g.adopt(try decoderInput(dec, try g.sliceAxis(joined, 2, 0, window), s));
-        const decoded = try g.adopt(try decodeSpatial(dec, input, self.fast, alloc, s));
+        const decoded = try g.adopt(try decodeSpatial(dec, input, self.fast, 1, alloc, s));
         const saved = if (last) null else try g.adopt(try sliceAxis(joined, 2, TOKENS_CHUNK_SIZE, n, s));
         const trimmed = try g.adopt(try self.trim(decoded, last, alloc, s));
         if (self.pending) |p| _ = mlx.mlx_array_free(p);
@@ -1160,6 +1188,40 @@ test "minimax h3 realita video: chunked decoder matches full H3 on the tiny pack
     try ops.evalMany(&.{ clip, live });
     const values = mlx.mlx_array_size(clip);
     for (mlx.mlx_array_data_float32(clip).?[0..values], mlx.mlx_array_data_float32(live).?[0..values]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4);
+}
+
+test "minimax h3: tiles decoded together give the picture they give one by one, and bf16 blocks stay near it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try @import("../../sdk/testing/media_pack.zig").MediaPack(@import("plugin.zig")).open(a);
+    defer pack.close();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try pack.tmp.dir.realPath(testing.io, &path)];
+    var w = try model_mod.loadWeightsSingleFile(a, try std.fs.path.join(a, &.{ dir, "video_vae.safetensors" }));
+    defer w.deinit();
+    var g = ops.Graph.init(a, pack.stream);
+    defer g.deinit();
+    // 40 x 24 latents: more tiles than one batch of four, the last batch not full.
+    const z = try g.adopt(try h3.randomNormal(&.{ 1, 24, 1, 40, 24 }, 17, .float32, g.s));
+    var px: [3][]const f32 = undefined;
+    for (&px, [_]bool{ false, false, true }, [_]usize{ 1, 4, 4 }) |*out, bf16, batch| {
+        var dec = try Decoder.load(a, &w, .{ .layers = 1, .heads = 2, .head_dim = 16, .bf16_blocks = bf16 }, .float32, g.s);
+        defer dec.deinit();
+        const y = try g.contiguous(try g.adopt(try decodeSpatial(&dec, z, false, batch, a, g.s)));
+        try testing.expectEqualSlices(c_int, &.{ 1, 3, 4, 640, 384 }, mlx.getShape(y));
+        try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y));
+        try ops.eval(y);
+        out.* = mlx.mlx_array_data_float32(y).?[0..mlx.mlx_array_size(y)];
+    }
+    var off: f64 = 0;
+    var power: f64 = 0;
+    for (px[0], px[1], px[2]) |one, together, bf16| {
+        try testing.expectApproxEqAbs(one, together, 1e-4);
+        off += (one - bf16) * (one - bf16);
+        power += one * one;
+    }
+    try testing.expect(off > 0 and off < power * 1e-4);
 }
 
 test "minimax h3 realita video: emit 17 frames, blend five and flush the final tail" {

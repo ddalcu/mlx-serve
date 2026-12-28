@@ -9,6 +9,7 @@ const ollama_mod = @import("../api/ollama/translate.zig");
 const nowMsMonotonic = io_util.nowMsMonotonic;
 const testing = std.testing;
 const http_server = @import("server.zig");
+const log = @import("../../sdk/util/log.zig");
 
 const WsBridge = @import("../api/responses/ws.zig").WsBridge;
 const socketReadable = @import("listen.zig").socketReadable;
@@ -17,7 +18,7 @@ const sendResponseFramed = @import("respond.zig").sendResponseFramed;
 const SSE_ALLOW_HEADERS_DEFAULT = @import("respond.zig").SSE_ALLOW_HEADERS_DEFAULT;
 const sendSseHeaders = @import("respond.zig").sendSseHeaders;
 const findHeaderValue = @import("request.zig").findHeaderValue;
-const peerIsLoopback = @import("auth.zig").peerIsLoopback;
+const peerIsThisMachine = @import("auth.zig").peerIsThisMachine;
 const AblationRequest = @import("../../sdk/request/ablation.zig").Request;
 const readRequestOver = @import("request.zig").readRequestOver;
 
@@ -91,6 +92,11 @@ pub const Conn = struct {
     ablation: ?AblationRequest = null,
     ablation_header: [192]u8 = undefined,
     ablation_header_len: usize = 0,
+    /// The CORS lines owed to the next response head, for a browser page whose `Origin` is allowed.
+    cors: [320]u8 = undefined,
+    cors_len: usize = 0,
+    /// The current request came through a proxy (`auth.isForwarded`).
+    forwarded: bool = false,
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
@@ -110,15 +116,30 @@ pub const Conn = struct {
     /// running prefill's chunk boundaries with a longer uncached tail (`engines/mlx/prefill_interleave.zig`
     /// `PRIORITY_MAX_TAIL`). From another machine the header is ignored, not refused: it changes no output.
     priority: bool = false,
+    /// Set while the inference thread writes (`holdWrites`): bytes the socket does not take within
+    /// `HOLD_PATIENCE_MS` wait in `held` for `flush` on the connection thread.
+    hold: bool = false,
+    held: std.ArrayList(u8) = .empty,
+    held_sent: usize = 0,
+    /// What is left of the patience: one budget for the whole response.
+    hold_wait_ms: i64 = HOLD_PATIENCE_MS,
+
+    const HOLD_PATIENCE_MS: i64 = 250;
+
+    /// A client that takes no byte for this long is gone: the write fails and its slot is freed.
+    const SEND_STALL_LIMIT_S = 60;
 
     pub fn init(c: *Conn, stream: std.Io.net.Stream, io: std.Io) void {
         c.stream = stream;
         c.io = io;
         c.client = .other;
         c.priority = false;
+        c.cors_len = 0;
+        c.forwarded = false;
         c.clearAblation();
         tuneSocket(stream.socket.handle);
         c.write_state = stream.writer(io, &c.write_buf);
+        if (comptime builtin.os.tag != .windows) c.write_state.interface.vtable = &.{ .drain = drain };
         c.read_state = stream.reader(io, &c.read_buf);
         c.ws_mode = null;
         c.ollama_sink = null;
@@ -130,6 +151,10 @@ pub const Conn = struct {
         c.fallback_from = null;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
+        c.hold = false;
+        c.held = .empty;
+        c.held_sent = 0;
+        c.hold_wait_ms = HOLD_PATIENCE_MS;
         c.heartbeat = .{ .last_write_ms = nowMsMonotonic(io) };
     }
 
@@ -144,6 +169,45 @@ pub const Conn = struct {
         if (comptime builtin.os.tag.isDarwin()) {
             _ = std.c.setsockopt(handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, &one, @sizeOf(c_int));
         }
+        const stall: std.posix.timeval = .{ .sec = SEND_STALL_LIMIT_S, .usec = 0 };
+        _ = std.c.setsockopt(handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, &stall, @sizeOf(std.posix.timeval));
+    }
+
+    /// The socket writer's drain. `std`'s calls a timed-out send (`EAGAIN`) a program bug and
+    /// panics, so accepted sockets send through this one.
+    fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const w: *std.Io.net.Stream.Writer = @alignCast(@fieldParentPtr("interface", io_w));
+        try sendAll(w, io_w.buffered());
+        io_w.end = 0;
+        var n: usize = 0;
+        for (data, 1..) |bytes, i| {
+            for (0..if (i == data.len) splat else 1) |_| {
+                try sendAll(w, bytes);
+                n += bytes.len;
+            }
+        }
+        return n;
+    }
+
+    fn sendAll(w: *std.Io.net.Stream.Writer, bytes: []const u8) std.Io.Writer.Error!void {
+        const fd = w.stream.socket.handle;
+        var sent: usize = 0;
+        while (sent < bytes.len) {
+            const n = std.c.send(fd, bytes[sent..].ptr, bytes.len - sent, std.posix.MSG.NOSIGNAL);
+            if (n >= 0) {
+                sent += @intCast(n);
+                continue;
+            }
+            switch (std.posix.errno(n)) {
+                .INTR => continue,
+                .AGAIN => log.warn("[http] client stopped reading; dropping the connection\n", .{}),
+                else => {},
+            }
+            // What is written after this, and `close`, then fail or finish at once.
+            _ = std.posix.system.shutdown(fd, std.posix.SHUT.RDWR);
+            w.err = error.ConnectionResetByPeer;
+            return error.WriteFailed;
+        }
     }
 
     /// Replaces the previous request's client, so a request without a User-Agent never inherits it.
@@ -153,7 +217,7 @@ pub const Conn = struct {
 
     pub fn noteRequestHeadersAt(c: *Conn, headers: []const u8, head_read_ms: i64) void {
         c.client = instr.Client.fromUserAgent(findHeaderValue(headers, "user-agent"));
-        c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsLoopback(c) else false;
+        c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsThisMachine(c) else false;
         c.clearAblation();
         c.ablation_key = findHeaderValue(headers, "x-ablation-key");
         c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
@@ -226,19 +290,115 @@ pub const Conn = struct {
     pub fn writeAll(c: *Conn, data: []const u8) !void {
         c.heartbeat.noteWrite(nowMsMonotonic(c.io));
         if (c.ollama_sink) |s| return s.feed(data);
-        try c.writer().writeAll(data);
-        try c.writer().flush();
+        try c.send(data);
+        if (!c.hold) try c.writer().flush();
     }
 
     pub fn writeAllNoFlush(c: *Conn, data: []const u8) !void {
         c.heartbeat.noteWrite(nowMsMonotonic(c.io));
         if (c.ollama_sink) |s| return s.feed(data);
+        try c.send(data);
+    }
+
+    /// `origin` may read this request's response. False when it is too long to echo.
+    pub fn allowOrigin(c: *Conn, origin: []const u8) bool {
+        const lines = std.fmt.bufPrint(&c.cors, "Access-Control-Allow-Origin: {s}\r\nVary: Origin\r\n", .{origin}) catch return false;
+        c.cors_len = lines.len;
+        return true;
+    }
+
+    /// `data` to the socket, past the Ollama sink: what the sink translates comes out here.
+    pub fn send(c: *Conn, data: []const u8) !void {
+        try c.put(try c.sendCorsLines(data));
+    }
+
+    /// Puts the owed CORS lines behind the response head's status line and returns what of `data`
+    /// is left to send. Here, so relayed peer and provider heads get them too; a head that already
+    /// names an origin stays as it is (two would make the browser drop the reply).
+    fn sendCorsLines(c: *Conn, data: []const u8) ![]const u8 {
+        if (c.cors_len == 0 or !std.mem.startsWith(u8, data, "HTTP/1.1 ") or std.mem.startsWith(u8, data, "HTTP/1.1 100 ")) return data;
+        const lines = c.cors[0..c.cors_len];
+        const eol = (std.mem.indexOf(u8, data, "\r\n") orelse return data) + 2;
+        c.cors_len = 0;
+        const head = data[0 .. std.mem.indexOf(u8, data, "\r\n\r\n") orelse data.len];
+        if (std.ascii.findIgnoreCase(head, "\r\nAccess-Control-Allow-Origin:") != null) return data;
+        try c.put(data[0..eol]);
+        try c.put(lines);
+        return data[eol..];
+    }
+
+    fn put(c: *Conn, data: []const u8) !void {
+        if (c.hold) return c.sendOrHold(data);
+        try c.sendHeld();
         try c.writer().writeAll(data);
     }
 
     pub fn flush(c: *Conn) !void {
         c.heartbeat.noteWrite(nowMsMonotonic(c.io));
         if (c.ollama_sink != null) return;
+        if (c.hold) return c.sendOrHold("");
+        try c.sendHeld();
+        try c.writer().flush();
+    }
+
+    /// On around writes from the inference thread, so a client that is not reading cannot stall it. The socket goes
+    /// non-blocking meanwhile (`MSG_DONTWAIT` still blocks a large `send` on macOS). Windows keeps the blocking path.
+    pub fn holdWrites(c: *Conn, on: bool) void {
+        if (comptime builtin.os.tag == .windows) return;
+        const fd = c.stream.socket.handle;
+        const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+        const flags = std.c.fcntl(fd, std.c.F.GETFL);
+        _ = std.c.fcntl(fd, std.c.F.SETFL, if (on) flags | nonblock else flags & ~nonblock);
+        c.hold = on;
+    }
+
+    /// `data` behind whatever is already held, as far as the socket takes it; the rest is held.
+    fn sendOrHold(c: *Conn, data: []const u8) !void {
+        if (comptime builtin.os.tag == .windows) unreachable;
+        c.held_sent += try c.sendSome(c.held.items[c.held_sent..]);
+        var rest = data;
+        if (c.held_sent == c.held.items.len) {
+            c.held.clearRetainingCapacity();
+            c.held_sent = 0;
+            rest = data[try c.sendSome(data)..];
+        }
+        try c.held.appendSlice(std.heap.c_allocator, rest);
+    }
+
+    /// How much of `data` the socket accepted, waiting for room only while the patience lasts.
+    fn sendSome(c: *Conn, data: []const u8) !usize {
+        const fd = c.stream.socket.handle;
+        var sent: usize = 0;
+        while (sent < data.len) {
+            const n = std.c.send(fd, data[sent..].ptr, data.len - sent, 0);
+            if (n >= 0) {
+                sent += @intCast(n);
+                continue;
+            }
+            switch (std.posix.errno(n)) {
+                .INTR => {},
+                .AGAIN => {
+                    if (c.hold_wait_ms <= 0) break;
+                    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+                    const from = nowMsMonotonic(c.io);
+                    const ready = std.posix.poll(&fds, @intCast(c.hold_wait_ms)) catch return error.WriteFailed;
+                    c.hold_wait_ms -= @max(1, nowMsMonotonic(c.io) - from);
+                    if (ready == 0) break;
+                },
+                else => return error.WriteFailed,
+            }
+        }
+        return sent;
+    }
+
+    /// The connection thread's blocking send of what a held write left behind.
+    fn sendHeld(c: *Conn) !void {
+        if (c.held.capacity == 0) return;
+        defer {
+            c.held.clearAndFree(std.heap.c_allocator);
+            c.held_sent = 0;
+        }
+        try c.writer().writeAll(c.held.items[c.held_sent..]);
         try c.writer().flush();
     }
 
@@ -605,6 +765,10 @@ test "Conn: X-MLX-Priority: high from this machine marks its own request only" {
     conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
     conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n");
     try testing.expect(!conn.priority);
+    // A client behind a proxy on this machine is somewhere else.
+    conn.forwarded = true;
+    conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
+    try testing.expect(!conn.priority);
     // From another machine the header is a normal request, the trust a LoRA path needs.
     const remote: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 9 }, .port = 4242 } };
     Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = remote } }, io);
@@ -667,4 +831,63 @@ test "Conn.init enables TCP_NODELAY (and SO_NOSIGPIPE on Darwin) on accepted TCP
         try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(conn.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, &nosigpipe, &opt_len));
         try testing.expect(nosigpipe != 0);
     }
+}
+
+test "Conn.allowOrigin: the CORS lines go on the final head once, and not beside a relayed one" {
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    defer conn.stream.close(testing.io);
+    try testing.expect(conn.allowOrigin("http://localhost:3000"));
+    try conn.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
+    try conn.writeAll("HTTP/1.1 200 OK\r\nA: b\r\n\r\n");
+    try conn.writeAll("HTTP/1.1 in a body\r\n");
+    try testing.expect(conn.allowOrigin("http://localhost:3000"));
+    try conn.writeAll("HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
+    try testing.expect(!conn.allowOrigin(&@as([400]u8, @splat('x'))));
+
+    const want = "HTTP/1.1 100 Continue\r\n\r\n" ++
+        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\nVary: Origin\r\nA: b\r\n\r\n" ++
+        "HTTP/1.1 in a body\r\n" ++
+        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    var buf: [1024]u8 = undefined;
+    var len: usize = 0;
+    while (len < want.len) {
+        const n = std.c.recv(sv[1], buf[len..].ptr, buf.len - len, std.posix.MSG.DONTWAIT);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    try testing.expectEqualStrings(want, buf[0..len]);
+}
+
+test "Conn: a client that stops reading fails the write instead of holding the thread" {
+    if (comptime builtin.os.tag == .windows) return;
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(testing.io, .{ .reuse_address = true });
+    defer listener.deinit(testing.io);
+    var client = try listener.socket.address.connect(testing.io, .{ .mode = .stream });
+    defer client.close(testing.io);
+    const accepted = try listener.accept(testing.io);
+    var conn: Conn = undefined;
+    Conn.init(&conn, accepted, testing.io);
+    defer conn.stream.close(testing.io);
+    const fd = accepted.socket.handle;
+
+    var limit: std.posix.timeval = undefined;
+    var len: std.posix.socklen_t = @sizeOf(std.posix.timeval);
+    try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, &limit, &len));
+    try testing.expect(limit.sec > 0 and limit.sec <= 120);
+
+    const short: std.posix.timeval = .{ .sec = 0, .usec = 100_000 };
+    try std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&short));
+    const body = try testing.allocator.alloc(u8, 16 * 1024 * 1024);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    try testing.expectError(error.WriteFailed, conn.writeAll(body));
+    // The connection is dead from here: what a handler still writes fails at once.
+    const from = nowMsMonotonic(testing.io);
+    try testing.expectError(error.WriteFailed, conn.writeAll(body));
+    try testing.expect(nowMsMonotonic(testing.io) - from < 90);
 }

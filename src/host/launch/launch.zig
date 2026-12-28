@@ -47,15 +47,14 @@ pub const AgentKind = enum {
     zcode,
 
     pub fn fromName(name: []const u8) ?AgentKind {
-        // The codex rebrand: issue #188 asks for `mlx-serve launch chatgpt`.
-        if (std.mem.eql(u8, name, "chatgpt")) return .codex;
+        if (std.mem.eql(u8, name, "chatgpt") or std.mem.eql(u8, name, "codex-cli")) return .codex;
         inline for (@typeInfo(AgentKind).@"enum".field_names, 0..) |f, i| {
             if (std.mem.eql(u8, name, f)) return @fromBackingInt(@intCast(i));
         }
         return null;
     }
 
-    pub const names = "claude, pi, omp, opencode, codex, hermes, aider, fx, grok, zcode";
+    pub const names = "claude, pi, omp, opencode, codex (aliases: chatgpt, codex-cli), hermes, aider, fx, grok, zcode";
 };
 
 // ── Config builders (pure — unit-tested below) ──────────────────────────
@@ -617,16 +616,14 @@ pub fn scriptFor(allocator: std.mem.Allocator, kind: AgentKind, base_url: []cons
             try out.appendSlice(allocator, "\nopencode --standalone");
         },
         .codex => {
-            // PATH first, then the CLI the desktop app bundles (codex's
-            // rebranded app installs as ChatGPT.app or Codex.app, bundle id
-            // com.openai.codex, CLI at Contents/Resources/codex) — a
-            // desktop-app-only user has no codex on PATH. Mirrors the Swift
-            // AgentConfigs.codexBinResolver.
+            // Match Swift resolution order: PATH, then the current and legacy bundle layouts.
             try out.appendSlice(allocator,
                 \\CODEX_BIN="$(command -v codex)"
                 \\if [ -z "$CODEX_BIN" ]; then
                 \\  for app in "/Applications/ChatGPT.app" "/Applications/Codex.app" "$HOME/Applications/ChatGPT.app" "$HOME/Applications/Codex.app"; do
-                \\    if [ -x "$app/Contents/Resources/codex" ]; then CODEX_BIN="$app/Contents/Resources/codex"; break; fi
+                \\    for rel in "Contents/Resources/codex-cli/bin/codex" "Contents/Resources/codex"; do
+                \\      if [ -x "$app/$rel" ]; then CODEX_BIN="$app/$rel"; break 2; fi
+                \\    done
                 \\  done
                 \\fi
                 \\if [ -z "$CODEX_BIN" ]; then echo "codex is not installed: npm install -g @openai/codex, or install the ChatGPT app"; exit 127; fi
@@ -1076,6 +1073,7 @@ const LaunchArgs = struct {
 
 fn parseLaunchArgs(args: []const []const u8) !LaunchArgs {
     if (args.len == 0) return error.Usage;
+    if (std.mem.eql(u8, args[0], "-h") or std.mem.eql(u8, args[0], "--help")) return error.Help;
     const kind = AgentKind.fromName(args[0]) orelse return error.UnknownAgent;
     var out = LaunchArgs{ .kind = kind };
     var i: usize = 1;
@@ -1105,7 +1103,7 @@ fn parseLaunchArgs(args: []const []const u8) !LaunchArgs {
         } else if (std.mem.eql(u8, arg, "--no-start")) {
             out.no_start = true;
         } else if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-            return error.Usage;
+            return error.Help;
         } else {
             return error.Usage;
         }
@@ -1113,36 +1111,35 @@ fn parseLaunchArgs(args: []const []const u8) !LaunchArgs {
     return out;
 }
 
-fn printLaunchUsage() void {
-    log.err(
-        \\usage: mlx-serve launch <agent> [options] [-- <extra agent args>]
-        \\
-        \\agents: {s}
-        \\
-        \\options:
-        \\  --model <id>   Serve this model (default: the server's default model)
-        \\  --url <base>   Server base URL (default: http://127.0.0.1:<port>)
-        \\  --port <n>     Server port for the default URL (default: 11234)
-        \\  --api-key <k>  The server's --api-key, for the agent and the model list
-        \\                 (default: $MLX_SERVE_API_KEY, the safe form: argv is
-        \\                 visible to every user in `ps`)
-        \\  --print        Write the config files and print the launch script
-        \\                 instead of running the agent
-        \\  --no-start     Never auto-start the MLX-Serve app when the server is down
-        \\
-        \\Anything after `--` is passed to the agent, e.g.:
-        \\  mlx-serve launch codex -- resume
-        \\
-    , .{AgentKind.names});
-}
+const launch_usage = std.fmt.comptimePrint(
+    \\usage: mlx-serve launch <agent> [options] [-- <extra agent args>]
+    \\
+    \\agents: {s}
+    \\
+    \\options:
+    \\  --model <id>   Serve this model (default: the server's default model)
+    \\  --url <base>   Server base URL (default: http://127.0.0.1:<port>)
+    \\  --port <n>     Server port for the default URL (default: 11234)
+    \\  --api-key <k>  The server's --api-key, for the agent and the model list
+    \\                 (default: $MLX_SERVE_API_KEY, the safe form: argv is
+    \\                 visible to every user in `ps`)
+    \\  --print        Write the config files and print the launch script
+    \\                 instead of running the agent
+    \\  --no-start     Never auto-start the MLX-Serve app when the server is down
+    \\
+    \\Anything after `--` is passed to the agent, e.g.:
+    \\  mlx-serve launch codex -- resume
+    \\
+, .{AgentKind.names});
 
 pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     const parsed = parseLaunchArgs(args) catch |err| {
         switch (err) {
+            error.Help => return std.Io.File.stdout().writeStreamingAll(io, launch_usage),
             error.UnknownAgent => log.err("unknown agent '{s}' — supported: {s}\n", .{ args[0], AgentKind.names }),
             else => {},
         }
-        printLaunchUsage();
+        log.err("{s}", .{launch_usage});
         std.process.exit(1);
     };
 
@@ -1322,9 +1319,24 @@ test "codex launch ships the current-contract instructions file under its dedica
     }
     const data = shipped orelse return error.MissingInstructionsFile;
     try t.expectEqualStrings(codex_model_instructions, data);
-    // The shipped text must teach the current contract: the editing path is
-    // exec_command, no stale tool or rule, no vendor identity for the model.
-    try t.expect(std.mem.indexOf(u8, data, "apply_patch") == null);
+    // A CLI without a dedicated patch tool must receive a single patch on stdin.
+    const start = "```sh\n";
+    var remaining = data;
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Add File: note.txt\n+first line\n+second line\n*** End Patch\n",
+        "*** Begin Patch\n*** Update File: note.txt\n@@\n-second line\n+edited line\n+another line\n*** End Patch\n",
+    }) |expected| {
+        const example = (std.mem.indexOf(u8, remaining, start) orelse return error.MissingPatchExample) + start.len;
+        const end = std.mem.indexOfPos(u8, remaining, example, "\n```") orelse return error.UnclosedExample;
+        const probe = try std.mem.concat(arena.allocator(), u8, &.{
+            "apply_patch() { [ \"$#\" -eq 0 ] || exit 1; cat; }\n",
+            remaining[example..end],
+        });
+        const result = try std.process.run(arena.allocator(), t.io, .{ .argv = &.{ "/bin/sh", "-c", probe } });
+        try t.expect(result.term == .exited and result.term.exited == 0);
+        try t.expectEqualStrings(expected, result.stdout);
+        remaining = remaining[end..];
+    }
     try t.expect(std.mem.indexOf(u8, data, "Preamble") == null);
     try t.expect(std.mem.indexOf(u8, data, "GPT") == null);
     try t.expect(std.mem.indexOf(u8, data, "exec_command") != null);
@@ -1536,6 +1548,16 @@ test "aider metadata: litellm keys per openai/<id> entry" {
     try t.expectEqual(@as(i64, 1024), row.get("max_output_tokens").?.integer);
 }
 
+test "launch help lists both Codex aliases and accepts standalone help" {
+    for ([_][]const u8{ "-h", "--help" }) |flag| {
+        try t.expectError(error.Help, parseLaunchArgs(&.{flag}));
+        try t.expectError(error.Help, parseLaunchArgs(&.{ "codex", flag }));
+    }
+    for ([_][]const u8{ "chatgpt", "codex-cli" }) |alias| {
+        try t.expect(std.mem.indexOf(u8, AgentKind.names, alias) != null);
+    }
+}
+
 test "launch args: passthrough after --, unknown agent named, url trailing slash trimmed" {
     const parsed = try parseLaunchArgs(&.{ "codex", "--url", "http://x:1/", "--print", "--", "resume", "-a" });
     try t.expectEqual(AgentKind.codex, parsed.kind);
@@ -1545,8 +1567,8 @@ test "launch args: passthrough after --, unknown agent named, url trailing slash
     try t.expectEqualStrings("resume", parsed.extras[0]);
     try t.expectError(error.UnknownAgent, parseLaunchArgs(&.{"cursor"}));
     try t.expectError(error.UnknownAgent, parseLaunchArgs(&.{"opencode2"}));
-    // The rebrand alias from issue #188's own wording.
     try t.expectEqual(AgentKind.codex, (try parseLaunchArgs(&.{"chatgpt"})).kind);
+    try t.expectEqual(AgentKind.codex, (try parseLaunchArgs(&.{"codex-cli"})).kind);
 }
 
 test "script assembly: extras are shell-quoted onto the invocation line" {
@@ -1563,7 +1585,8 @@ test "codex script falls back to the desktop app's bundled CLI (ChatGPT.app rebr
     try t.expect(std.mem.indexOf(u8, script, "/Applications/ChatGPT.app") != null);
     try t.expect(std.mem.indexOf(u8, script, "/Applications/Codex.app") != null);
     try t.expect(std.mem.indexOf(u8, script, "$HOME/Applications") != null);
-    try t.expect(std.mem.indexOf(u8, script, "Contents/Resources/codex") != null);
+    try t.expect(std.mem.indexOf(u8, script, "\"Contents/Resources/codex-cli/bin/codex\"") != null);
+    try t.expect(std.mem.indexOf(u8, script, "\"Contents/Resources/codex\"") != null);
     // Never exec an empty resolution — refuse with the install hint.
     try t.expect(std.mem.indexOf(u8, script, "exit 127") != null);
     try t.expect(std.mem.indexOf(u8, script, "\ncodex_launch() { \"$CODEX_BIN\"") != null);

@@ -9,6 +9,8 @@ const log = @import("../../sdk/util/log.zig");
 
 /// The app's Frameworks and the CLI's lib/ are rpaths of the binary; the build tree's lib/sushi is the dev one.
 const lib_path = "@rpath/libsushi_engine.dylib";
+/// Sushi exports the version 1 table under its own name, not `abi.entry_symbol`.
+const entry_symbol = "sushi_engine_v1";
 const model_types = [_][]const u8{ "qwen4_exp", "qwen4_moe", "deepseek_v41", "hy_v4_flash" };
 
 /// Whether a parsed `config.json` is Sushi's: one of its model types, with `expert_quant.format` "stq".
@@ -49,8 +51,14 @@ pub fn table() ?*const abi.Engine {
         log.err("[sushi] {s} does not load: {s}\n", .{ lib_path, if (std.c.dlerror()) |e| std.mem.span(e) else "dlopen failed" });
         return null;
     };
-    const sym = std.c.dlsym(h, abi.entry_symbol) orelse {
-        log.err("[sushi] {s} exports no {s}\n", .{ lib_path, abi.entry_symbol });
+    st.table = tableIn(h);
+    return st.table;
+}
+
+/// The table a loaded dylib exports, or null (logged).
+fn tableIn(h: *anyopaque) ?*const abi.Engine {
+    const sym = std.c.dlsym(h, entry_symbol) orelse {
+        log.err("[sushi] {s} exports no {s}\n", .{ lib_path, entry_symbol });
         return null;
     };
     const t: *const abi.Engine = @ptrCast(@alignCast(sym));
@@ -58,7 +66,6 @@ pub fn table() ?*const abi.Engine {
         log.err("[sushi] engine table v{d} ({d} bytes); this host takes v{d}: update Sushi\n", .{ t.version, t.size, abi.version });
         return null;
     }
-    st.table = t;
     return t;
 }
 
@@ -81,6 +88,12 @@ test "sushi claims only STQ packs of its model types" {
     try testing.expect(!claims(try parsed(a, "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":4}}")));
     try testing.expect(!claims(try parsed(a, "{\"model_type\":\"qwen4_exp\",\"expert_quant\":{\"format\":\"exl3\"}}")));
     try testing.expect(!claims(try parsed(a, "{\"model_type\":\"glm5_next\",\"expert_quant\":{\"format\":\"stq\"}}")));
+}
+
+test "the staged sushi dylib exports a table this host takes" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const h = std.c.dlopen("lib/sushi/libsushi_engine.dylib", .{ .NOW = true, .LOCAL = true }) orelse return error.SkipZigTest;
+    try testing.expect(tableIn(h) != null);
 }
 
 test "sushi takes only a table of this host's version" {

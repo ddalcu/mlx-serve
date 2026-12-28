@@ -24,6 +24,8 @@ pub const Audio = struct { self: []const u8 = &.{}, partner: []const u8 = &.{} }
 /// The plugin's result (frame rate, first frame, frame count as u32, f32 frames), owned by the caller, or its refusal.
 pub const Reply = plugin_http.Direct;
 
+const out_of_memory: Reply = .{ .refused = .{ .code = .busy, .why = "out of memory" } };
+
 const Job = struct {
     a: std.mem.Allocator,
     engine: *PluginEngine,
@@ -42,8 +44,7 @@ const Job = struct {
             progress.ctx = job;
             progress.boundary = turn;
         }
-        job.reply = plugin_http.direct(job.engine, job.a, job.params, &inputs, &progress, job.msg) catch
-            .{ .refused = .{ .code = .busy, .why = "out of memory" } };
+        job.reply = plugin_http.direct(job.engine, job.a, job.params, &inputs, &progress, job.msg) catch out_of_memory;
     }
 
     /// Between a long clip's stages: live chunks and chat get their turn, and a client that left ends it.
@@ -57,11 +58,12 @@ const Job = struct {
 /// The most audio bytes a side may hold for its job to count as a live chunk (10 s at 24 kHz).
 const live_bytes = 10 * 24000 * @sizeOf(f32);
 
-/// Run one motion job and wait for it; a live chunk goes ahead of other media work, a long clip from `conn` takes its
-/// turn and is billed by its length (`samples` in `params`). A refusal's text is static or in `msg`.
+/// Run one motion job and wait for it: on this thread when the plugin can, else a live chunk ahead of other media work;
+/// a long clip from `conn` takes its turn and is billed by its length (`samples` in `params`). A refusal's text is static or in `msg`.
 pub fn submit(a: std.mem.Allocator, sch: *Scheduler, lm: *LoadedModel, params: []const u8, audio: Audio, msg: []u8, conn: ?*Conn) !Reply {
     const engine = lm.media_plugin orelse return error.NotAMotionModel;
     const live = @max(audio.self.len, audio.partner.len) <= live_bytes;
+    if (plugin_http.beside(engine, a, params, &.{ .of(audio.self), .of(audio.partner) }, &plugin_http.no_yield, msg) catch return out_of_memory) |reply| return reply;
     var job = Job{ .a = a, .engine = engine, .params = params, .audio = audio, .msg = msg, .conn = if (live) null else conn };
     var req = GenRequest{ .ctx = &job, .run = Job.run, .model = lm, .live = live, .peak_bytes = if (live) 0 else engine.requestPeak(params) };
     try sch.runGeneration(&req);
@@ -74,10 +76,10 @@ pub fn serves(lm: *const LoadedModel) bool {
 
 const Field = struct { name: []const u8, kind: enum { text, flag, number, numbers } };
 const fields = [_]Field{
-    .{ .name = "session", .kind = .text },   .{ .name = "reset", .kind = .flag },
-    .{ .name = "final", .kind = .flag },     .{ .name = "cfg", .kind = .number },
-    .{ .name = "steps", .kind = .number },   .{ .name = "sample_rate", .kind = .number },
-    .{ .name = "affect", .kind = .numbers },
+    .{ .name = "session", .kind = .text },       .{ .name = "reset", .kind = .flag },
+    .{ .name = "final", .kind = .flag },         .{ .name = "cfg", .kind = .number },
+    .{ .name = "temperature", .kind = .number }, .{ .name = "steps", .kind = .number },
+    .{ .name = "sample_rate", .kind = .number }, .{ .name = "affect", .kind = .numbers },
 };
 
 /// The query's fields and the audio's length as the plugin's JSON parameters. A value that is not what its field takes
@@ -130,7 +132,7 @@ fn statusOf(code: abi.Verdict.Code, why: []const u8) struct { line: []const u8, 
     return switch (code) {
         .unsupported => .{ .line = "400 Bad Request", .kind = "invalid_request_error", .code = 400 },
         .too_large => .{ .line = "413 Payload Too Large", .kind = "invalid_request_error", .code = 413 },
-        .busy => .{ .line = "503 Service Unavailable", .kind = if (std.mem.eql(u8, why, "out of memory")) "out_of_memory" else "server_busy", .code = 503 },
+        .busy => .{ .line = "503 Service Unavailable", .kind = if (std.mem.eql(u8, why, out_of_memory.refused.why)) "out_of_memory" else "server_busy", .code = 503 },
         .ok, .failed => .{ .line = "500 Internal Server Error", .kind = "server_error", .code = 500 },
     };
 }
@@ -163,7 +165,7 @@ pub fn handle(a: std.mem.Allocator, stream: *Conn, raw_path: []const u8, body: [
     var head: [512]u8 = undefined;
     const header = try std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\n" ++
         "X-Motion-Start: {d}\r\nX-Motion-Frames: {d}\r\nX-Motion-Fps: {d}\r\nConnection: close\r\n" ++
-        "Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Motion-Start, X-Motion-Frames, X-Motion-Fps\r\n\r\n", .{ result.len - 12, start, frames, fps });
+        "Access-Control-Expose-Headers: X-Motion-Start, X-Motion-Frames, X-Motion-Fps\r\n\r\n", .{ result.len - 12, start, frames, fps });
     try stream.writeAllNoFlush(header);
     stream.length_framed = true;
     try stream.writeAll(result[12..]);
@@ -348,15 +350,36 @@ pub const Listener = struct {
 const testing = std.testing;
 
 test "motion query: each present field reaches the plugin's JSON, a bad value as a string it will name" {
-    const got = try paramsFromQuery(testing.allocator, "/v1/audio/motion?model=m&sample_rate=24000&session=a%22b&reset=1&final=false&cfg=2.5&steps=6&affect=1,0,-0.5", 3200);
+    const got = try paramsFromQuery(testing.allocator, "/v1/audio/motion?model=m&sample_rate=24000&session=a%22b&reset=1&final=false&cfg=2.5&temperature=0.9&steps=6&affect=1,0,-0.5", 3200);
     defer testing.allocator.free(got);
-    try testing.expectEqualStrings("{\"samples\":3200,\"session\":\"a\\\"b\",\"reset\":true,\"final\":false,\"cfg\":2.5,\"steps\":6,\"sample_rate\":24000,\"affect\":[1,0,-0.5]}", got);
+    try testing.expectEqualStrings("{\"samples\":3200,\"session\":\"a\\\"b\",\"reset\":true,\"final\":false,\"cfg\":2.5,\"temperature\":0.9,\"steps\":6,\"sample_rate\":24000,\"affect\":[1,0,-0.5]}", got);
     const bad = try paramsFromQuery(testing.allocator, "/v1/audio/motion?steps=six&reset=maybe&cfg=nan", 0);
     defer testing.allocator.free(bad);
     try testing.expectEqualStrings("{\"samples\":0,\"reset\":\"maybe\",\"cfg\":\"nan\",\"steps\":\"six\"}", bad);
     const none = try paramsFromQuery(testing.allocator, "/v1/audio/motion", 0);
     defer testing.allocator.free(none);
     try testing.expectEqualStrings("{\"samples\":0}", none);
+}
+
+test "motion submit: a job beside the inference thread that runs out of memory is a 503 refusal, not an error" {
+    var t: abi.MediaTable = undefined;
+    t.size = @sizeOf(abi.MediaTable);
+    t.beside = struct {
+        fn run(_: *anyopaque, _: *const abi.Request, _: *const abi.Progress, ctx: *anyopaque, finish: *const fn (*anyopaque, abi.Verdict, abi.Str) callconv(.c) void) callconv(.c) bool {
+            finish(ctx, .ok, .of("frames"));
+            return true;
+        }
+    }.run;
+    var engine: PluginEngine = undefined;
+    engine.table = &t;
+    engine.handle = &t;
+    var lm: LoadedModel = undefined;
+    lm.media_plugin = &engine;
+    var msg: [32]u8 = undefined;
+    const reply = try submit(testing.failing_allocator, undefined, &lm, "{}", .{}, &msg, null);
+    const st = statusOf(reply.refused.code, reply.refused.why);
+    try testing.expectEqual(503, st.code);
+    try testing.expectEqualStrings("out_of_memory", st.kind);
 }
 
 test "motion socket frame: magic, restart flag and count ahead of the frames; nothing for no frames" {

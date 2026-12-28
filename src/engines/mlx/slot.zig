@@ -146,6 +146,7 @@ pub const Slot = struct {
     /// Since the first memory hold: past `HELD_DRAIN_AFTER_NS` nothing new prefills behind the slot.
     held_sw: ?@import("../../sdk/util/io_util.zig").Stopwatch = null,
     memory_promised: u64 = 0,
+    promise_epoch: u32 = 0,
     /// This tick decodes plain (batched) although the slot's MTP head is armed: the
     /// batched forward captures its hidden so the next solo tick can resume speculating.
     mtp_plain_tick: bool = false,
@@ -192,6 +193,8 @@ pub const Slot = struct {
     /// Generated tokens the loop guard has already seen.
     loop_guard_seen: usize = 0,
     cancelled: std.atomic.Value(bool),
+    /// Set before `cancelled` when the reply already ends at a stop string: the request counts as completed.
+    stop_matched: std.atomic.Value(bool) = .init(false),
     /// Inference thread only: the request's outcome has been counted in `Metrics`.
     metrics_recorded: bool = false,
     /// A kernel warm-up the server serves itself (`warm_requests`): its stats are no client's, so they stay out of the log.
@@ -411,6 +414,10 @@ pub const Slot = struct {
             .priority = params.priority,
         };
 
+        // A module cache keys its variant on its entries; the server's own KV keys it in the config its rows carry.
+        const module = if (params.model.transformer) |xfm| prefix_cache_mod.ModuleBinding.init(xfm) != null else false;
+        if (!module) slot.cache.config.variant = slot.cache_variant;
+
         // ForwardCtx points at fields owned by `slot` — must outlive the
         // Generator. The slot is heap-allocated so addresses are stable
         // until `complete` frees it.
@@ -479,6 +486,13 @@ pub const Slot = struct {
     pub fn tensorPrefixEligible(self: *const Slot) bool {
         return !self.skip_prefix_cache and self.full_prompt.len > 1 and self.cache_variant == 0 and
             self.media.len == 0 and self.vision_embeddings == null and self.mrope_pos == null;
+    }
+
+    /// What this request will ask its prefix cache for once it runs; null when it will not look there.
+    pub fn cacheLookup(self: *const Slot) ?prefix_cache_mod.HotPrefixCache.Lookup {
+        if (self.prefix_cache == null or self.skip_prefix_cache or self.cancelled.load(.acquire)) return null;
+        const binding = if (self.model.transformer) |xfm| prefix_cache_mod.ModuleBinding.forVariant(xfm, self.cache_variant) else null;
+        return .{ .ids = self.full_prompt, .binding = binding, .has_tools = self.has_tools, .media = self.media, .media_rows = self.vision_embeddings, .quant_config = self.cache.config, .hybrid = self.ssm_entries != null };
     }
 
     /// Inference thread: the echo sink, emptied first, since a retried prefill starts over.

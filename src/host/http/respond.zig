@@ -34,7 +34,7 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
     }
 
     var hdr_buf: [768]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: " ++ SSE_ALLOW_HEADERS_DEFAULT ++ "\r\nAccess-Control-Expose-Headers: X-Ablation\r\n{s}{s}\r\n", .{
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: " ++ SSE_ALLOW_HEADERS_DEFAULT ++ "\r\nAccess-Control-Expose-Headers: X-Ablation\r\n{s}{s}\r\n", .{
         status,
         content_type,
         body.len,
@@ -107,7 +107,6 @@ pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8
         "Content-Type: text/event-stream\r\n" ++
         "Cache-Control: no-cache\r\n" ++
         "Connection: close\r\n" ++
-        "Access-Control-Allow-Origin: *\r\n" ++
         "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n" ++
         "Access-Control-Allow-Headers: ");
     try stream.writeAllNoFlush(allow_headers);
@@ -250,14 +249,14 @@ test "the default-level log lines never carry the API key either" {
     }
     const models = try a.alloc(lan_mod.PeerModel, 1);
     models[0] = .{ .id = try a.dupe(u8, "gemma"), .entry_json = try a.dupe(u8, "{}") };
-    l.installPeer("studio", .{ 127, 0, 0, 1 }, 1, models, false, .{});
+    l.installPeer("studio", .{ 127, 0, 0, 1 }, 1, models, .none, .{});
     var sv: [2]std.posix.fd_t = undefined;
     try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
     var conn: Conn = undefined;
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
     defer conn.close();
     defer _ = std.c.close(sv[1]);
-    try handleLanProxy(a, &conn, &l, "POST", "/v1/chat/completions?key=s3cret", "{\"model\":\"gemma@studio\"}", null, "gemma@studio");
+    try handleLanProxy(a, &conn, &l, "POST", "/v1/chat/completions?key=s3cret", "", "{\"model\":\"gemma@studio\"}", null, "gemma@studio");
 
     const logged = try tmp.dir.readFileAlloc(std.Io.Threaded.global_single_threaded.io(), "s.log", a, .limited(1 << 20));
     defer a.free(logged);

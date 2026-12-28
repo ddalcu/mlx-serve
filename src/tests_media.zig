@@ -106,4 +106,6 @@ test {
     _ = @import("plugins/stella_gnm_motion/wavlm.zig");
     _ = @import("plugins/stella_gnm_motion/flow.zig");
     _ = @import("plugins/stella_gnm_motion/stream.zig");
+    _ = @import("plugins/stella_gnm_motion/noise.zig");
+    _ = @import("plugins/stella_gnm_motion/ane.zig");
 }

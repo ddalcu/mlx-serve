@@ -30,6 +30,11 @@ Pack: `ddalcu/MiniMax-H3-Image-MLX-Serve-4bit`, converter `tests/convert_minimax
 - A request is priced on its own rows (`requestRows`) before any stage loads, by H3's `Resident.plan`: on CUDA the set
   stays loaded while it, the request and a margin fit (`MLX_SERVE_H3_RESIDENT=0`: never), else each stage is freed after use.
   The kept set is larger than the load bill a CUDA job runs under, so the job lifts MLX's memory limit (`liftLimit`).
+- With FP8 tensor cores (`config.fp8`, LOSSY, `--no-w8a8` off) the block linears load as MXFP8 and a block runs FP8 end
+  to end (`h3.blockFp8`); a linear with an adapter sends its block to the op chain. The copies stay in GPU memory, where
+  packed weights page: a request too large beside them runs on the packed DiT.
+- The VAE decoder runs in f32 as released. On CUDA its blocks multiply in bf16 around an f32 stream (`bf16_blocks`),
+  a few tiles at a time; a bf16 stream would err by more than the picture's 8-bit rounding.
 - The pack has one schedule, so a kept DiT still frees its modulation weights: `scheduleTs` holds the steps and the
   references' clock, and other adapters reload the DiT. A load that fails before the DiT is in releases the whole set.
 

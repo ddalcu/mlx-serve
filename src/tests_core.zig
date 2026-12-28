@@ -31,6 +31,7 @@ test {
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");
+    _ = @import("host/plugin_ane_motion_test.zig");
     _ = @import("sdk/util/os_mutex.zig");
     _ = @import("sdk/util/crt.zig");
     _ = @import("sdk/util/large_page_allocator.zig");
@@ -93,6 +94,7 @@ test {
     _ = @import("engines/mlx/vision_encoder.zig");
     _ = @import("sdk/vision/qwen_vision.zig");
     _ = @import("host/api/audio/transcription.zig");
+    _ = @import("host/api/audio/motion.zig");
     _ = @import("host/api/speech.zig");
     _ = @import("sdk/vision/mrope.zig");
     _ = @import("engines/ane/engine.zig");
@@ -125,7 +127,9 @@ test {
     _ = @import("sdk/tokenizer/tokenizer.zig");
     _ = @import("engines/mlx/cache/prefix_cache.zig");
     _ = @import("engines/mlx/cache/peer_wire.zig");
+    _ = @import("sdk/util/valkey_url.zig");
     _ = @import("engines/mlx/cache/peer_transfer.zig");
+    _ = @import("engines/mlx/cache/valkey_tier.zig");
     _ = @import("engines/mlx/cache/peer_kv.zig");
     _ = @import("engines/mlx/cache/pack_identity.zig");
     _ = @import("engines/mlx/cache/boundary.zig");

@@ -9,6 +9,7 @@ const crt = @import("../../sdk/util/crt.zig");
 const os_mutex = @import("../../sdk/util/os_mutex.zig");
 const log = @import("../../sdk/util/log.zig");
 const lan = @import("../lan/lan.zig");
+const curl_auth = @import("../curl_auth.zig");
 const agent_budget = @import("../launch/budget.zig");
 
 pub const Model = lan.PeerModel;
@@ -748,12 +749,9 @@ fn spawnCurl(alloc: std.mem.Allocator, io: std.Io, argv: *std.ArrayList([]const 
     var config = std.Io.Writer.Allocating.init(alloc);
     defer config.deinit();
     if (key) |k| {
-        if (std.mem.indexOfAny(u8, k, "\r\n\x00") != null) return error.InvalidKey;
         try argv.appendSlice(alloc, &.{ "--config", "-" });
         const w = &config.writer;
-        try w.writeAll(if (protocol == .anthropic) "header = \"x-api-key: " else "header = \"Authorization: Bearer ");
-        try std.json.Stringify.encodeJsonStringChars(k, .{}, w);
-        try w.writeAll("\"\n");
+        try curl_auth.AuthHeader.writeConfig(w, if (protocol == .anthropic) .api_key else .bearer, k);
         if (body != null) try w.writeAll("data-binary = \"@-\"\n");
     } else if (body != null) {
         try argv.appendSlice(alloc, &.{ "--data-binary", "@-" });
@@ -872,7 +870,7 @@ pub fn proxyChat(alloc: std.mem.Allocator, io: std.Io, up: Upstream, body: []con
 
 /// Blocking read with a 1 s client-disconnect probe, so an abandoned chat
 /// tears curl down instead of paying the provider for the whole answer.
-fn pollRead(out: std.Io.File, buf: []u8, conn: anytype) !usize {
+pub fn pollRead(out: std.Io.File, buf: []u8, conn: anytype) !usize {
     if (comptime @import("builtin").os.tag == .windows) {
         const client = struct {
             fn gone(c: @TypeOf(conn)) bool {
@@ -1209,6 +1207,30 @@ test "providers: proxyChat relays status + content-type, streams the decoded bod
             "data: {\"a\":1}\n\ndata: [DONE]\n\n",
         sink.buf.items,
     );
+}
+
+test "providers: the key reaches the provider without appearing in any process's argv" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = t.allocator;
+    var upstream: curl_auth.TestUpstream = .{
+        .token = "sk-argv-probe-41d7",
+        .reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",
+        .count = 2,
+    };
+    try upstream.start();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{upstream.port});
+    var up = Upstream{ .url = url, .api_key = try a.dupe(u8, upstream.token), .bare = try a.dupe(u8, "gpt") };
+    defer up.deinit(a);
+    var sink = TestSink{ .alloc = a };
+    defer sink.buf.deinit(a);
+    try proxyChat(a, t.io, up, "{}", &sink);
+    var name = "cloud".*;
+    const answer = curlProbe(a, t.io, .{ .name = &name, .url = url, .api_key = up.api_key, .models = &.{} }, null);
+    upstream.join();
+    if (answer) |got| a.free(got.body);
+    try t.expectEqual(2, upstream.authorized);
+    try t.expectEqual(2, upstream.seen);
+    try t.expectEqual(0, upstream.listed);
 }
 
 test "providers: proxyChat on a dead port is ProviderConnectionRefused with nothing written" {

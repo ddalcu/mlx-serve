@@ -13,7 +13,8 @@ const ops = @import("../../mlx/ops.zig");
 const env = @import("../../env.zig");
 const frontend = @import("frontend.zig");
 const stream = @import("stream.zig");
-const Wavlm = @import("wavlm.zig").Wavlm;
+const Ears = @import("ears.zig").Ears;
+const ane = @import("ane.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -30,18 +31,22 @@ pub const table = abi.MediaTable{
     .unload = &unload,
     .step = &step,
     .encode = &encode,
+    .beside = &beside,
 };
 
 const gpa = std.heap.c_allocator;
 const Verdict = abi.Verdict;
 /// Recover abandoned streams under pressure, never evict a recent speaker.
-const max_sessions = 16;
+const max_sessions = 64;
 const idle_ms = 30_000;
 
+/// A live session's place, free while `id_len` is 0.
 const Slot = struct {
     id_buf: [config.max_session_id]u8 = undefined,
     id_len: u8 = 0,
     used: i64 = 0,
+    /// A chunk is running on it; its next one waits.
+    busy: bool = false,
     session: stream.Session = .{},
 
     fn id(s: *const Slot) []const u8 {
@@ -52,20 +57,24 @@ const Slot = struct {
 const Engine = struct {
     flow: resident.Weights,
     gates: @import("flow.zig").Gates = .{},
-    wavlm_w: resident.Weights,
+    ears_w: resident.Weights,
     pack: config.Pack,
     front: frontend.Frontend = undefined,
-    wavlm: Wavlm = undefined,
+    ears: Ears = undefined,
     s: mlx.mlx_stream,
     owns_stream: bool,
-    sessions: std.ArrayList(Slot) = .empty,
+    /// Live chunks run here when the machine and the pack allow it, any number at once; MLX serves the rest.
+    ane: ?*ane.Ane = null,
+    lock: std.Io.Mutex = .init,
+    released: std.Io.Condition = .init,
+    sessions: [max_sessions]Slot = @splat(.{}),
     result: []u8 = &.{},
 
     fn model(e: *Engine) stream.Model {
         return .{
             .pack = e.pack,
             .front = &e.front,
-            .wavlm = &e.wavlm,
+            .ears = &e.ears,
             .flow = .{
                 .w = &e.flow,
                 .gates = &e.gates,
@@ -79,42 +88,59 @@ const Engine = struct {
         };
     }
 
-    /// A final chunk takes ownership of its history and never displaces another live call.
-    fn session(e: *Engine, params: *const config.Params, once: *stream.Session) !*stream.Session {
+    /// The session `params` names, for this caller alone until `release`. A final chunk takes ownership of its history in
+    /// `once` and never displaces another live call.
+    fn acquire(e: *Engine, params: *const config.Params, once: *stream.Session) error{SessionsBusy}!*stream.Session {
         const id = params.session();
-        const now = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .boot).toMilliseconds();
-        var slot: ?*Slot = null;
-        for (e.sessions.items, 0..) |*s, i| if (std.mem.eql(u8, s.id(), id)) {
-            if (params.reset) {
-                s.session.deinit(gpa);
-                s.session = .{};
-            }
-            if (params.final) {
-                once.* = e.sessions.swapRemove(i).session;
-                return once;
-            }
-            slot = s;
-            break;
-        };
-        if (slot == null) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const now = std.Io.Timestamp.now(io, .boot).toMilliseconds();
+        e.lock.lockUncancelable(io);
+        defer e.lock.unlock(io);
+        const slot = while (e.find(id)) |s| {
+            if (!s.busy) break s;
+            e.released.waitUncancelable(io, &e.lock);
+        } else blk: {
             if (params.final) return once;
-            if (e.sessions.items.len < max_sessions) {
-                slot = try e.sessions.addOne(gpa);
-                slot.?.* = .{};
-            } else {
-                slot = &e.sessions.items[0];
-                for (e.sessions.items[1..]) |*s| if (s.used < slot.?.used) {
-                    slot = s;
-                };
-                if (now - slot.?.used < idle_ms) return error.SessionsBusy;
-                slot.?.session.deinit(gpa);
-                slot.?.session = .{};
-            }
-            @memcpy(slot.?.id_buf[0..id.len], id);
-            slot.?.id_len = @intCast(id.len);
+            const s = e.find("") orelse try e.idlest(now);
+            s.session.deinit(gpa);
+            s.* = .{ .id_len = @intCast(id.len) };
+            @memcpy(s.id_buf[0..id.len], id);
+            break :blk s;
+        };
+        if (params.reset) {
+            slot.session.deinit(gpa);
+            slot.session = .{};
         }
-        slot.?.used = now;
-        return &slot.?.session;
+        if (params.final) {
+            once.* = slot.session;
+            slot.* = .{};
+            return once;
+        }
+        slot.used = now;
+        slot.busy = true;
+        return &slot.session;
+    }
+
+    fn release(e: *Engine, session: *stream.Session) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        e.lock.lockUncancelable(io);
+        defer e.lock.unlock(io);
+        @as(*Slot, @fieldParentPtr("session", session)).busy = false;
+        e.released.broadcast(io);
+    }
+
+    fn find(e: *Engine, id: []const u8) ?*Slot {
+        for (&e.sessions) |*s| if (std.mem.eql(u8, s.id(), id)) return s;
+        return null;
+    }
+
+    fn idlest(e: *Engine, now: i64) error{SessionsBusy}!*Slot {
+        var slot: ?*Slot = null;
+        for (&e.sessions) |*s| if (!s.busy and (slot == null or s.used < slot.?.used)) {
+            slot = s;
+        };
+        const s = slot orelse return error.SessionsBusy;
+        return if (now - s.used < idle_ms) error.SessionsBusy else s;
     }
 };
 
@@ -136,7 +162,7 @@ fn checkFlow(w: *const resident.Weights, p: config.Pack) !void {
     if (audio.len != 2 or audio[1] != features) return error.BadPackConfig;
 }
 
-fn open(dir: []const u8, s: mlx.mlx_stream, owns: bool) !*Engine {
+fn open(dir: []const u8, s: mlx.mlx_stream, owns: bool, host: ?*const anyopaque) !*Engine {
     const io = std.Io.Threaded.global_single_threaded.io();
     const path = try std.fmt.allocPrint(gpa, "{s}/config.json", .{dir});
     defer gpa.free(path);
@@ -146,26 +172,34 @@ fn open(dir: []const u8, s: mlx.mlx_stream, owns: bool) !*Engine {
     errdefer pack.deinit(gpa);
     var flow = try residentFile(dir, "model.safetensors");
     errdefer flow.deinit();
-    var wavlm_w = try residentFile(dir, "wavlm.safetensors");
-    errdefer wavlm_w.deinit();
+    var ears_w = try residentFile(dir, pack.ears.file());
+    errdefer ears_w.deinit();
     const pca = ops.shape(try @import("wavlm.zig").get(&flow, "wavlm_pca.w_mean"));
     if (pca.len != 1 or pca[0] != pack.wavlm_dim) return error.BadPackConfig;
     const e = try gpa.create(Engine);
     errdefer gpa.destroy(e);
-    e.* = .{ .flow = flow, .wavlm_w = wavlm_w, .pack = pack, .s = s, .owns_stream = owns };
+    e.* = .{ .flow = flow, .ears_w = ears_w, .pack = pack, .s = s, .owns_stream = owns };
     e.gates = .init(s);
     errdefer e.gates.deinit();
     try checkFlow(&e.flow, pack);
+    if (pack.onNeuralEngine()) if (neuralEngine(host)) |engine| {
+        e.ane = try ane.Ane.start(gpa, engine, &e.pack, &e.flow, &e.ears_w, s);
+    };
+    errdefer if (e.ane) |x| x.deinit();
     try @import("flow.zig").prepareDepthwise(&e.flow, pack.dilations[0..pack.layers], s);
     e.front.init();
-    e.wavlm = try .init(gpa, &e.wavlm_w, &e.flow, s);
+    e.ears = try .init(gpa, pack.ears, &e.ears_w, s);
     return e;
+}
+
+fn neuralEngine(host: ?*const anyopaque) ?*const @import("../../abi/host.zig").HostAne {
+    return (@import("../../sdk/host.zig").Host.of(host) catch return null).ane();
 }
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     const owns = ctx.stream.ctx == null;
     const s: mlx.mlx_stream = if (owns) mlx.mlx_default_gpu_stream_new() else .{ .ctx = ctx.stream.ctx };
-    return open(ctx.model_dir.slice(), s, owns) catch |err| {
+    return open(ctx.model_dir.slice(), s, owns, ctx.host) catch |err| {
         if (owns) _ = mlx.mlx_stream_free(s);
         out.* = Verdict.named(.failed, @errorName(err));
         return null;
@@ -174,11 +208,11 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
 
 fn unload(ep: *anyopaque) callconv(.c) void {
     const e: *Engine = @ptrCast(@alignCast(ep));
-    for (e.sessions.items) |*s| s.session.deinit(gpa);
-    e.sessions.deinit(gpa);
+    for (&e.sessions) |*s| s.session.deinit(gpa);
+    if (e.ane) |x| x.deinit();
     e.gates.deinit();
-    e.wavlm.deinit();
-    e.wavlm_w.deinit();
+    e.ears.deinit();
+    e.ears_w.deinit();
     e.flow.deinit();
     e.pack.deinit(gpa);
     if (e.owns_stream) _ = mlx.mlx_stream_free(e.s);
@@ -192,43 +226,84 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .ok => |p| p,
         .bad => |why| return Verdict.named(.unsupported, why),
     };
+    const result = switch (run(e, e.model(), &params, req, progress)) {
+        .ok => |r| r,
+        .refused => |v| return v,
+        .failed => |err| return if (err == error.ClientLeft) job.client_left else job.failure(err, failed),
+    };
+    if (job.latched()) |v| {
+        gpa.free(result);
+        return v;
+    }
+    progress.report(progress.ctx, .of("motion"), 1, 1);
+    gpa.free(e.result);
+    e.result = result;
+    return .ok;
+}
+
+/// A session's chunk on the caller's thread, by the Neural Engine and the CPU.
+fn beside(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress, ctx: *anyopaque, finish: *const fn (*anyopaque, Verdict, abi.Str) callconv(.c) void) callconv(.c) bool {
+    const e: *Engine = @ptrCast(@alignCast(ep));
+    if (!(e.ane orelse return false).ready()) return false;
+    const params = switch (config.parseParams(req.body.slice(), e.pack.affect_dim)) {
+        .ok => |p| p,
+        .bad => return false,
+    };
+    if (params.session_len == 0 or params.steps != ane.steps) return false;
+    var m = e.model();
+    m.ane = e.ane;
+    switch (run(e, m, &params, req, progress)) {
+        .ok => |result| {
+            finish(ctx, .ok, .of(result));
+            gpa.free(result);
+        },
+        .refused => |v| finish(ctx, v, .{}),
+        .failed => |err| finish(ctx, job.failureBeside(err, failed), .{}),
+    }
+    return true;
+}
+
+const failed = "motion generation failed";
+
+const Outcome = union(enum) {
+    /// Owned by the caller.
+    ok: []u8,
+    refused: Verdict,
+    failed: anyerror,
+};
+
+fn run(e: *Engine, m: stream.Model, params: *const config.Params, req: *const abi.Request, progress: *const abi.Progress) Outcome {
     const inputs = req.inputs.slice();
     const refusal = "motion takes the speaker's mono f32 PCM and optionally the partner's";
-    if (inputs.len < 1 or inputs.len > 2) return Verdict.refuse(.unsupported, refusal);
+    if (inputs.len < 1 or inputs.len > 2) return .{ .refused = .refuse(.unsupported, refusal) };
     var pcm: [2][]f32 = .{ &.{}, &.{} };
     defer for (pcm) |p| gpa.free(p);
     for (inputs, pcm[0..inputs.len]) |in, *p| {
-        if (in.len % @sizeOf(f32) != 0) return Verdict.refuse(.unsupported, refusal);
-        if (in.len / @sizeOf(f32) > @as(u64, stream.max_samples) * params.sample_rate / frontend.sample_rate) return Verdict.refuse(.too_large, "motion takes at most five minutes of audio a request");
+        if (in.len % @sizeOf(f32) != 0) return .{ .refused = .refuse(.unsupported, refusal) };
+        if (in.len / @sizeOf(f32) > @as(u64, stream.max_samples) * params.sample_rate / frontend.sample_rate) return .{ .refused = .refuse(.too_large, "motion takes at most five minutes of audio a request") };
         // The upload's bytes carry no alignment promise.
-        p.* = gpa.alloc(f32, in.len / @sizeOf(f32)) catch return Verdict.refuse(.busy, "out of memory");
+        p.* = gpa.alloc(f32, in.len / @sizeOf(f32)) catch |err| return .{ .failed = err };
         @memcpy(std.mem.sliceAsBytes(p.*), in.slice());
-        for (p.*) |v| if (!std.math.isFinite(v)) return Verdict.refuse(.unsupported, "motion: the audio holds samples that are not finite numbers");
+        for (p.*) |v| if (!std.math.isFinite(v)) return .{ .refused = .refuse(.unsupported, "motion: the audio holds samples that are not finite numbers") };
     }
     const live = params.session_len > 0;
-    if (!live and pcm[0].len == 0 and pcm[1].len == 0) return Verdict.refuse(.unsupported, "motion: no audio");
-    if (progress.boundary(progress.ctx)) return job.client_left;
+    if (!live and pcm[0].len == 0 and pcm[1].len == 0) return .{ .refused = .refuse(.unsupported, "motion: no audio") };
+    if (progress.boundary(progress.ctx)) return .{ .refused = job.client_left };
 
     var once: stream.Session = .{};
     defer once.deinit(gpa);
-    const session = if (live) e.session(&params, &once) catch |err| switch (err) {
-        error.SessionsBusy => return Verdict.refuse(.busy, "All motion sessions are busy. Try again shortly."),
-        error.OutOfMemory => return Verdict.refuse(.busy, "out of memory"),
-    } else &once;
-    const out = stream.chunk(gpa, e.model(), session, .{ .params = params, .self = pcm[0], .partner = pcm[1], .live = live, .turn = if (live) null else progress }) catch |err|
-        return if (err == error.ClientLeft) job.client_left else job.failure(err, "motion generation failed");
+    const session = if (live) e.acquire(params, &once) catch return .{ .refused = .refuse(.busy, "All motion sessions are busy. Try again shortly.") } else &once;
+    defer if (session != &once) e.release(session);
+    const in: stream.Input = .{ .params = params.*, .self = pcm[0], .partner = pcm[1], .live = live, .turn = if (live) null else progress };
+    const out = stream.chunk(gpa, m, session, in) catch |err| return .{ .failed = err };
     defer gpa.free(out.motion);
-    if (job.latched()) |v| return v;
-    progress.report(progress.ctx, .of("motion"), 1, 1);
 
-    const result = gpa.alloc(u8, 12 + out.motion.len * @sizeOf(f32)) catch return Verdict.refuse(.busy, "out of memory");
+    const result = gpa.alloc(u8, 12 + out.motion.len * @sizeOf(f32)) catch |err| return .{ .failed = err };
     std.mem.writeInt(u32, result[0..4], e.pack.fps, .little);
     std.mem.writeInt(u32, result[4..8], @truncate(out.start), .little);
     std.mem.writeInt(u32, result[8..12], @intCast(out.motion.len / e.pack.motion_dim), .little);
     @memcpy(result[12..], std.mem.sliceAsBytes(out.motion));
-    gpa.free(e.result);
-    e.result = result;
-    return .ok;
+    return .{ .ok = result };
 }
 
 fn encode(ep: *anyopaque, out: *abi.Str) callconv(.c) Verdict {
@@ -241,11 +316,29 @@ fn encode(ep: *anyopaque, out: *abi.Str) callconv(.c) Verdict {
 /// A tiny random pack: a flow of two 16-wide blocks over an 11-layer 32-wide WavLM, six motion dimensions, and 200 ms
 /// of audio.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    return tinyPack(a, .wavlm);
+}
+
+/// The tiny pack as the Neural Engine takes them: 30 fps, hearing with Qwen (`host/plugin_ane_motion_test.zig`).
+pub fn aneFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    var fx = try tinyPack(a, .qwen);
+    const files = try a.dupe(sdk.fixture.File, fx.files);
+    files[0].bytes =
+        \\{"model_type":"stella_gnm_motion","ears":"qwen","fps":30,"subframes":2,"n_mels":64,"lookahead":4,"attn_window":6,
+        \\"dilations":[4,8],"width":16,"layers":2,"heads":2,"motion_dim":6,"wavlm_dim":8,"affect_dim":6,"exp_indices":[0],
+        \\"y_mean":[0,0,0,0,0,0],"y_std":[1,1,1,1,1,1],"p_mean":[0,0,0,0,0,0,0,0],"p_std":[1,1,1,1,1,1,1,1],"rho_head":0.5}
+    ;
+    fx.files = files;
+    return fx;
+}
+
+/// `conformanceFixture`, or the same flow hearing with a two-layer 64-wide Qwen encoder.
+fn tinyPack(a: std.mem.Allocator, comptime ears: config.Ears) !sdk.fixture.Fixture {
     const width = 16;
     const motion = 6;
     const wavlm = 8;
     const affect = 6;
-    const hidden = 32;
+    const hidden = if (ears == .qwen) 64 else 32;
     const heads = 2;
     const feat = 2 * 128 + 8 + 2 * wavlm + affect;
 
@@ -294,42 +387,61 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     try t.fill("wavlm_pca.w_std", .{}, &.{wavlm}, .F32, 1);
 
     var v = sdk.tensors.Tensors.init(a, 74);
-    const strides = [_]u64{ 5, 2, 2, 2, 2, 2, 2 };
-    for (strides, 0..) |_, i| {
-        const kernel: u64 = if (i == 0) 10 else if (i < 5) 3 else 2;
-        const in: u64 = if (i == 0) 1 else hidden;
-        try v.rand("feature_extractor.conv_layers.{d}.conv.weight", .{i}, &.{ hidden, in, kernel }, .F32, 0.2);
-    }
-    try norm(&v, "feature_extractor.conv_layers.0.layer_norm", .{}, hidden);
-    try norm(&v, "feature_projection.layer_norm", .{}, hidden);
-    try linear(&v, "feature_projection.projection", .{}, hidden, hidden);
-    try v.rand("encoder.pos_conv_embed.conv.weight_v", .{}, &.{ hidden, hidden / 16, 4 }, .F32, 0.2);
-    try v.fill("encoder.pos_conv_embed.conv.weight_g", .{}, &.{ hidden, 1, 1 }, .F32, 0.5);
-    try v.fill("encoder.pos_conv_embed.conv.bias", .{}, &.{hidden}, .F32, 0);
-    try norm(&v, "encoder.layer_norm", .{}, hidden);
-    try v.rand("encoder.layers.0.attention.rel_attn_embed.weight", .{}, &.{ 320, heads }, .F32, 0.2);
-    for (0..11) |i| {
-        const at = "encoder.layers.{d}.attention.";
-        inline for (.{ "q_proj", "k_proj", "v_proj", "out_proj" }) |p| try linear(&v, at ++ p, .{i}, hidden, hidden);
-        try linear(&v, at ++ "gru_rel_pos_linear", .{i}, 8, hidden / heads);
-        try v.fill(at ++ "gru_rel_pos_const", .{i}, &.{ 1, heads, 1, 1 }, .F32, 1);
-        try norm(&v, "encoder.layers.{d}.layer_norm", .{i}, hidden);
-        try linear(&v, "encoder.layers.{d}.feed_forward.intermediate_dense", .{i}, 2 * hidden, hidden);
-        try linear(&v, "encoder.layers.{d}.feed_forward.output_dense", .{i}, hidden, 2 * hidden);
-        try norm(&v, "encoder.layers.{d}.final_layer_norm", .{i}, hidden);
+    if (ears == .qwen) {
+        const at = "audio_tower.";
+        for (1..4) |i| {
+            try v.rand(at ++ "conv2d{d}.weight", .{i}, &.{ 8, 3, 3, if (i == 1) 1 else 8 }, .F32, 0.2);
+            try v.rand(at ++ "conv2d{d}.bias", .{i}, &.{8}, .F32, 0.05);
+        }
+        try v.rand(at ++ "conv_out.weight", .{}, &.{ hidden, 8 * 16 }, .F32, 0.2);
+        for (0..2) |i| {
+            inline for (.{ "q_proj", "k_proj", "v_proj", "out_proj" }) |p| try linear(&v, at ++ "layers.{d}.self_attn." ++ p, .{i}, hidden, hidden);
+            try norm(&v, at ++ "layers.{d}.self_attn_layer_norm", .{i}, hidden);
+            try norm(&v, at ++ "layers.{d}.final_layer_norm", .{i}, hidden);
+            try linear(&v, at ++ "layers.{d}.fc1", .{i}, 2 * hidden, hidden);
+            try linear(&v, at ++ "layers.{d}.fc2", .{i}, hidden, 2 * hidden);
+        }
+        try norm(&v, at ++ "ln_post", .{}, hidden);
+        try linear(&v, at ++ "proj1", .{}, hidden, hidden);
+        try linear(&v, at ++ "proj2", .{}, hidden, hidden);
+    } else {
+        const strides = [_]u64{ 5, 2, 2, 2, 2, 2, 2 };
+        for (strides, 0..) |_, i| {
+            const kernel: u64 = if (i == 0) 10 else if (i < 5) 3 else 2;
+            const in: u64 = if (i == 0) 1 else hidden;
+            try v.rand("feature_extractor.conv_layers.{d}.conv.weight", .{i}, &.{ hidden, in, kernel }, .F32, 0.2);
+        }
+        try norm(&v, "feature_extractor.conv_layers.0.layer_norm", .{}, hidden);
+        try norm(&v, "feature_projection.layer_norm", .{}, hidden);
+        try linear(&v, "feature_projection.projection", .{}, hidden, hidden);
+        try v.rand("encoder.pos_conv_embed.conv.weight_v", .{}, &.{ hidden, hidden / 16, 4 }, .F32, 0.2);
+        try v.fill("encoder.pos_conv_embed.conv.weight_g", .{}, &.{ hidden, 1, 1 }, .F32, 0.5);
+        try v.fill("encoder.pos_conv_embed.conv.bias", .{}, &.{hidden}, .F32, 0);
+        try norm(&v, "encoder.layer_norm", .{}, hidden);
+        try v.rand("encoder.layers.0.attention.rel_attn_embed.weight", .{}, &.{ 320, heads }, .F32, 0.2);
+        for (0..11) |i| {
+            const at = "encoder.layers.{d}.attention.";
+            inline for (.{ "q_proj", "k_proj", "v_proj", "out_proj" }) |p| try linear(&v, at ++ p, .{i}, hidden, hidden);
+            try linear(&v, at ++ "gru_rel_pos_linear", .{i}, 8, hidden / heads);
+            try v.fill(at ++ "gru_rel_pos_const", .{i}, &.{ 1, heads, 1, 1 }, .F32, 1);
+            try norm(&v, "encoder.layers.{d}.layer_norm", .{i}, hidden);
+            try linear(&v, "encoder.layers.{d}.feed_forward.intermediate_dense", .{i}, 2 * hidden, hidden);
+            try linear(&v, "encoder.layers.{d}.feed_forward.output_dense", .{i}, hidden, 2 * hidden);
+            try norm(&v, "encoder.layers.{d}.final_layer_norm", .{i}, hidden);
+        }
     }
 
     const pcm = try a.alloc(f32, 3200);
     for (pcm, 0..) |*x, i| x.* = 0.3 * @sin(@as(f32, @floatFromInt(i)) * 0.17);
     return .{
         .files = try a.dupe(sdk.fixture.File, &.{
-            .{ .name = "config.json", .bytes =
-            \\{"model_type":"stella_gnm_motion","fps":15,"subframes":4,"n_mels":64,"lookahead":2,"width":16,"layers":2,
-            \\"heads":2,"motion_dim":6,"wavlm_dim":8,"affect_dim":6,"exp_indices":[0],"y_mean":[0,0,0,0,0,0],
-            \\"y_std":[1,1,1,1,1,1],"p_mean":[0,0,0,0,0,0,0,0],"p_std":[1,1,1,1,1,1,1,1]}
+            .{ .name = "config.json", .bytes = "{\"ears\":\"" ++ @tagName(ears) ++ "\"," ++
+                \\"model_type":"stella_gnm_motion","fps":15,"subframes":4,"n_mels":64,"lookahead":2,"width":16,"layers":2,
+                \\"heads":2,"motion_dim":6,"wavlm_dim":8,"affect_dim":6,"exp_indices":[0],"y_mean":[0,0,0,0,0,0],
+                \\"y_std":[1,1,1,1,1,1],"p_mean":[0,0,0,0,0,0,0,0],"p_std":[1,1,1,1,1,1,1,1]}
             },
             .{ .name = "model.safetensors", .bytes = try t.bytes() },
-            .{ .name = "wavlm.safetensors", .bytes = try v.bytes() },
+            .{ .name = ears.file(), .bytes = try v.bytes() },
         }),
         .body = "{\"steps\":2}",
         .inputs = try a.dupe([]const u8, &.{std.mem.sliceAsBytes(pcm)}),
@@ -386,19 +498,66 @@ test "stella plugin: a session's chunks continue one timeline, and reset starts 
     try testing.expectEqual(@as(u32, 0), d.start);
 }
 
+test "stella plugin: a pack may hear with Qwen's encoder, a whisper too" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fx = try tinyPack(a, .qwen);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (fx.files) |f| try tmp.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const e = try open(dir, s, false, null);
+    defer unload(e);
+    const m = e.model();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+
+    // The Neural Engine's path computes the encoder's mel on the CPU.
+    const noise = try a.alloc(f32, 5 * 16000);
+    @import("noise.zig").normal(3, noise);
+    for (noise, 0..) |*x, i| x.* *= 0.1 * @sin(@as(f32, @floatFromInt(i)) * 1e-4);
+    const mel = try values(&g, try g.transpose(try g.adopt(try e.ears.qwen.tower.features(noise)), &.{ 1, 0 }));
+    const whisper = try a.create(frontend.Whisper);
+    whisper.init();
+    const rows = try a.alloc([frontend.Whisper.mels]f32, 500);
+    whisper.rows(noise, rows);
+    try expectClose("whisper mel", mel, std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(rows)), 1e-3);
+
+    // Nine seconds take two pieces of the encoder's eight; blended over the two seconds they share.
+    var track: stream.Track = .{};
+    defer track.deinit(gpa);
+    const pcm = try a.alloc(f32, 9 * 16000);
+    for (pcm, 0..) |*x, i| x.* = 0.3 * @sin(@as(f32, @floatFromInt(i)) * 0.17);
+    try track.push(gpa, pcm, 16000, true);
+    var words: [9 * 15 * 8]f32 = undefined;
+    try stream.wordFeatures(&g, a, m, &track, false, 0, &words, null);
+    for (words) |v| try testing.expect(std.math.isFinite(v));
+
+    // WavLM's live floor would mute this one.
+    for (pcm) |*x| x.* *= 0.005;
+    var hush: stream.Track = .{};
+    defer hush.deinit(gpa);
+    try hush.push(gpa, pcm, 16000, true);
+    var live: [15 * 8]f32 = undefined;
+    try stream.wordFeatures(&g, a, m, &hush, true, 8 * 15, &live, null);
+    for (live) |v| try testing.expect(std.math.isFinite(v) and v != 0);
+}
+
 test "stella sessions: a full house refuses a new timeline, final frees its slot and an idle one is recycled" {
-    var e: Engine = .{ .flow = undefined, .wavlm_w = undefined, .pack = undefined, .s = undefined, .owns_stream = false };
-    defer {
-        for (e.sessions.items) |*slot| slot.session.deinit(gpa);
-        e.sessions.deinit(gpa);
-    }
+    var e: Engine = .{ .flow = undefined, .ears_w = undefined, .pack = undefined, .s = undefined, .owns_stream = false };
+    defer for (&e.sessions) |*slot| slot.session.deinit(gpa);
     var once: stream.Session = .{};
     const ask = struct {
         fn ask(engine: *Engine, spare: *stream.Session, id: usize, extra: []const u8) !*stream.Session {
             var buf: [96]u8 = undefined;
             const json = try std.fmt.bufPrint(&buf, "{{\"session\":\"s{d}\"{s}}}", .{ id, extra });
             const params = config.parseParams(json, 6).ok;
-            return engine.session(&params, spare);
+            const got = try engine.acquire(&params, spare);
+            if (got != spare) engine.release(got);
+            return got;
         }
     }.ask;
     for (0..max_sessions) |i| _ = try ask(&e, &once, i, "");
@@ -406,13 +565,16 @@ test "stella sessions: a full house refuses a new timeline, final frees its slot
 
     // A closing socket's `reset` and `final` give the slot back without taking another.
     try testing.expectEqual(&once, try ask(&e, &once, 3, ",\"reset\":true,\"final\":true"));
-    try testing.expectEqual(max_sessions - 1, e.sessions.items.len);
+    try testing.expectEqual(&e.sessions[3], e.find("").?);
     try testing.expectEqual(&once, try ask(&e, &once, 99, ",\"final\":true"));
     _ = try ask(&e, &once, max_sessions, "");
 
-    for (e.sessions.items) |*slot| slot.used += idle_ms;
-    e.sessions.items[5].used -= 2 * idle_ms;
-    const idle = &e.sessions.items[5];
+    for (&e.sessions) |*slot| slot.used += idle_ms;
+    const idle = &e.sessions[5];
+    idle.used -= 2 * idle_ms;
+    idle.busy = true;
+    try testing.expectError(error.SessionsBusy, ask(&e, &once, 100, ""));
+    idle.busy = false;
     try testing.expectEqual(&idle.session, try ask(&e, &once, 100, ""));
     try testing.expectEqualStrings("s100", idle.id());
     try testing.expectError(error.SessionsBusy, ask(&e, &once, 101, ""));
@@ -443,7 +605,7 @@ test "stella plugin: a whole clip yields between its stages, also to its own eng
     var t: Turn = .{ .pack = &pack };
     const progress: abi.Progress = .{ .ctx = &t, .report = Turn.report, .boundary = Turn.boundary };
     try testing.expectEqualSlices(u8, alone, (try pack.runWithProgress("{\"steps\":2}", &clip, &progress)).ok);
-    // Before the work, after WavLM's one piece, after each of two steps.
+    // Before the work, after the ears' one piece, after each of two steps.
     try testing.expectEqual(@as(u32, 4), t.polls);
 
     t = .{ .pack = &pack, .leave_at = 3 };
@@ -547,13 +709,13 @@ fn expectClose(what: []const u8, want: []const f32, got: []const f32, tolerance:
 
 // The packs' fixtures ran MLX's TF32 matmuls (~1e-3 relative), so each bar past the frontend covers a run without
 // them. A fixture with `x0_scaled` also carries the filtered output and sampled six steps; the older one eight.
-test "stella parity: the frontend, WavLM, the flow and the sampler match the reference on 2 s of speech" {
+test "stella parity: the frontend, the ears, the flow and the sampler match the reference on 2 s of speech" {
     const dir = std.mem.span(env.get(.STELLA_GNM_PACK) orelse return error.SkipZigTest);
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    const e = try open(dir, s, false);
+    const e = try open(dir, s, false, null);
     defer unload(e);
     var fx = try resident.loadWeightsFile(a, dir, "parity_fixture.safetensors");
     defer fx.deinit();
@@ -585,7 +747,7 @@ test "stella parity: the frontend, WavLM, the flow and the sampler match the ref
     try expectClose("mel", try values(&g, try get(&fx, "self_mel")), std.mem.bytesAsSlice(f32, std.mem.asBytes(&rows)), 1e-4);
     try expectClose("prosody", try values(&g, try get(&fx, "self_prosody")), std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(prosody[0..n])), 1e-5);
 
-    // WavLM, from the samples the reference gave it.
+    // The ears, from the samples the reference gave them.
     const pcm = try values(&g, try get(&fx, "pcm16"));
     var heard: stream.Track = .{};
     defer heard.deinit(gpa);
@@ -593,7 +755,7 @@ test "stella parity: the frontend, WavLM, the flow and the sampler match the ref
     const wdim: usize = e.pack.wavlm_dim;
     const wavlm = try a.alloc(f32, n * wdim);
     defer a.free(wavlm);
-    try stream.wavlmFeatures(&g, a, m, &heard, false, 0, wavlm, null);
+    try stream.wordFeatures(&g, a, m, &heard, false, 0, wavlm, null);
     try expectClose("wavlm", try values(&g, try get(&fx, "wavlm_proj")), wavlm, 2e-2);
 
     // The velocity at t = 0.5, conditional and unconditional.
@@ -621,7 +783,7 @@ test "stella parity: the frontend, WavLM, the flow and the sampler match the ref
     defer a.free(unit);
     const noise = try a.alloc(f32, n * dim);
     defer a.free(noise);
-    try stream.drawNoise(&g, e.pack, 0, &.{}, unit);
+    stream.drawNoise(e.pack, 0, &.{}, unit);
     stream.temper(e.pack, unit, noise);
     if (newer) {
         // Only this format's velocity input is the sampler's starting noise.

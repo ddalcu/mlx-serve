@@ -471,11 +471,11 @@ pub const VaeChoice = struct {
 
     /// `[1,128,F,H,W]` latent → `[1,3,F',H',W']` pixels in [-1,1]; both arms
     /// return the same shape and range, so callers are decoder-agnostic.
-    pub fn decode(self: VaeChoice, alloc: std.mem.Allocator, latent_bcfhw: mlx.mlx_array, s: S) !mlx.mlx_array {
+    pub fn decode(self: VaeChoice, alloc: std.mem.Allocator, latent_bcfhw: mlx.mlx_array, progress: ?Progress, s: S) !mlx.mlx_array {
         if (self.diffusion) |d| {
-            return diffvae_fwd.decode(alloc, d, diffvae.production, latent_bcfhw, .{ .seed = self.seed, .tile_tokens = self.tile_tokens }, s);
+            return diffvae_fwd.decode(alloc, d, diffvae.production, latent_bcfhw, .{ .seed = self.seed, .tile_tokens = self.tile_tokens, .progress = progress }, s);
         }
-        return vaeDecode(self.conv, latent_bcfhw, s);
+        return vaeDecode(self.conv, latent_bcfhw, progress, s);
     }
 };
 
@@ -484,7 +484,7 @@ const UpSpec = struct { up_idx: u32, sf: u32, tf: u32 };
 
 /// Decode an LTX latent `[B,128,F,H,W]` (BCFHW) → pixels `[B,3,8F-7,32H,32W]`
 /// (BCFHW). Weights live in `comp` (the vae_decoder component). Runs on stream `s`.
-pub fn vaeDecode(comp: *const Component, latent_bcfhw: mlx.mlx_array, s: S) !mlx.mlx_array {
+pub fn vaeDecode(comp: *const Component, latent_bcfhw: mlx.mlx_array, progress: ?Progress, s: S) !mlx.mlx_array {
     // BCFHW → BFHWC.
     var x = try transposeTo(latent_bcfhw, &[_]c_int{ 0, 2, 3, 4, 1 }, s);
 
@@ -560,6 +560,10 @@ pub fn vaeDecode(comp: *const Component, latent_bcfhw: mlx.mlx_array, s: S) !mlx
             _ = mlx.mlx_array_free(dts);
         }
         _ = mlx.mlx_array_eval(x); // keep the lazy graph bounded across stages
+        if (progress) |p| if (p.boundary()) {
+            _ = mlx.mlx_array_free(x);
+            return error.Cancelled;
+        };
     }
 
     // conv_out(silu(pixel_norm(x))) (128→48).
@@ -975,6 +979,8 @@ pub fn connectorProject(comp: *const Component, allocator: std.mem.Allocator, st
     var stacked = mlx.mlx_array_new(); // [1,T,188160]
     defer _ = mlx.mlx_array_free(stacked);
     try mlx.check(mlx.mlx_reshape(&stacked, normed, &[_]c_int{ 1, T, hidden * @as(c_int, @intCast(stack.len)) }, 3, s));
+    // Realized here so the caller can free `stack` before the connector's working set.
+    _ = mlx.mlx_array_eval(stacked);
 
     const video = try projOne(comp, allocator, stacked, "video", @intCast(hidden), s);
     errdefer _ = mlx.mlx_array_free(video);
@@ -1544,6 +1550,15 @@ fn causalPadMask(allocator: std.mem.Allocator, ids: []const i32, pad_id: i32, s:
     return mask;
 }
 
+/// The LTX 2.5 encoder pack at `gemma_dir`, loaded; `close(true)` frees it.
+pub fn openGemma4(io: std.Io, allocator: std.mem.Allocator, gemma_dir: []const u8) !trunk_mod.Trunk {
+    var trunk = trunk_mod.Trunk.parse(io, allocator, gemma_dir, &.{ &@import("../gemma4/plugin.zig").table, &@import("../gemma3/plugin.zig").table }, "{}") catch |e|
+        return if (e == error.TrunkUnsupported) error.GemmaCaptureUnavailable else e;
+    errdefer trunk.close(false);
+    try trunk.load(io, allocator, gemma_dir, mlx.gpuStream(), null);
+    return trunk;
+}
+
 /// LTX 2.5's text encoder: 49 hidden states out of the Lightricks-tuned
 /// Gemma-4-12B the pack ships in `gemma4-12b-ltx-v1/`.
 ///
@@ -1560,14 +1575,8 @@ fn causalPadMask(allocator: std.mem.Allocator, ids: []const i32, pad_id: i32, s:
 /// rides in on `ForwardCtx.prefill_mask_add`. ONE forward, no chunking: the
 /// term is sized to the whole prompt.
 ///
-/// Caller owns the returned states and the slice.
-pub fn gemmaCapture4(io: std.Io, allocator: std.mem.Allocator, gemma_dir: []const u8, ids: []const i32, pad_id: i32, s: S) ![]mlx.mlx_array {
-    var trunk = trunk_mod.Trunk.parse(io, allocator, gemma_dir, &.{ &@import("../gemma4/plugin.zig").table, &@import("../gemma3/plugin.zig").table }, "{}") catch |e|
-        return if (e == error.TrunkUnsupported) error.GemmaCaptureUnavailable else e;
-    var loaded = false;
-    defer trunk.close(loaded);
-    try trunk.load(io, allocator, gemma_dir, mlx.gpuStream(), null);
-    loaded = true;
+/// `trunk` is that pack, loaded (`openGemma4`). Caller owns the returned states and the slice.
+pub fn gemmaCapture4(trunk: *trunk_mod.Trunk, allocator: std.mem.Allocator, ids: []const i32, pad_id: i32, s: S) ![]mlx.mlx_array {
     var cache = try trunk_mod.Cache.init(allocator, trunk.parsed.shell.num_hidden_layers);
     defer cache.deinit();
 
@@ -1590,7 +1599,7 @@ pub fn gemmaCapture4(io: std.Io, allocator: std.mem.Allocator, gemma_dir: []cons
     // states[0] is the embedding output AFTER Gemma's sqrt(hidden) scale —
     // what `output_hidden_states` returns as hidden_states[0], and what the
     // connector's 49-state aggregate projection was trained against.
-    states[0] = try trunkEmbedding(&trunk, ids_arr);
+    states[0] = try trunkEmbedding(trunk, ids_arr);
     done = 1;
 
     const mask = try causalPadMask(allocator, ids, pad_id, s);
@@ -1611,8 +1620,7 @@ pub fn gemmaCapture4(io: std.Io, allocator: std.mem.Allocator, gemma_dir: []cons
     }
 
     // The captures are refcount-shared with a LAZY graph whose leaves are the
-    // trunk's weights, and the trunk closes on the way out — so realize them
-    // here or the frees below pull the inputs out from under it.
+    // trunk's weights, which the caller closes — so realize them here.
     for (states) |st| _ = mlx.mlx_array_eval(st);
     return states;
 }
@@ -1707,13 +1715,11 @@ fn clipResidual(x: mlx.mlx_array, y: mlx.mlx_array, s: S) !mlx.mlx_array {
 }
 
 /// Capture the 49 Gemma-3 hidden states for `ids` (length T, left-padded with
-/// `pad_id`). Returns an owned slice of 49 arrays [1,T,3840]; caller frees each
-/// + the slice. Weights loaded from `gemma_dir` (multi-shard, CPU stream).
-pub fn gemmaCapture(io: std.Io, allocator: std.mem.Allocator, gemma_dir: []const u8, ids: []const i32, pad_id: i32, s: S) ![]mlx.mlx_array {
+/// `pad_id`) from the loaded Gemma-3 weights `w`. Returns an owned slice of 49
+/// arrays [1,T,3840]; caller frees each + the slice.
+pub fn gemmaCapture(w: *const Weights, allocator: std.mem.Allocator, ids: []const i32, pad_id: i32, s: S) ![]mlx.mlx_array {
     const cfg = GemmaCfg{};
     const T: c_int = @intCast(ids.len);
-    var w = try weights_load.loadWeights(io, allocator, gemma_dir);
-    defer w.deinit();
 
     // Arena for the per-call key strings.
     var arena_inst = std.heap.ArenaAllocator.init(allocator);
@@ -1732,9 +1738,9 @@ pub fn gemmaCapture(io: std.Io, allocator: std.mem.Allocator, gemma_dir: []const
     const id_shape = [_]c_int{T};
     const ids_arr = mlx.mlx_array_new_data(ids.ptr, &id_shape, 1, .int32);
     defer _ = mlx.mlx_array_free(ids_arr);
-    const emb_w = try gGet(&w, "language_model.model.embed_tokens.weight");
-    const emb_s = try gGet(&w, "language_model.model.embed_tokens.scales");
-    const emb_b = try gGet(&w, "language_model.model.embed_tokens.biases");
+    const emb_w = try gGet(w, "language_model.model.embed_tokens.weight");
+    const emb_s = try gGet(w, "language_model.model.embed_tokens.scales");
+    const emb_b = try gGet(w, "language_model.model.embed_tokens.biases");
     var rw = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(rw);
     try mlx.check(mlx.mlx_take_axis(&rw, emb_w, ids_arr, 0, s));
@@ -1768,7 +1774,7 @@ pub fn gemmaCapture(io: std.Io, allocator: std.mem.Allocator, gemma_dir: []const
     var li: u32 = 0;
     while (li < cfg.layers) : (li += 1) {
         const base = if ((li + 1) % 6 == 0) cfg.theta_global else cfg.theta_local;
-        const nh = try gLayer(&w, a, li, states[li], mask, base, cfg, s);
+        const nh = try gLayer(w, a, li, states[li], mask, base, cfg, s);
         states[li + 1] = nh;
         done += 1;
         _ = mlx.mlx_array_eval(nh); // bound the lazy graph (GPU watchdog)
@@ -4154,22 +4160,64 @@ pub const TextEmbeds = struct {
     }
 };
 
-/// Full text-conditioning path: gemmaCapture (49 states) → connectorProject →
-/// connectorTransform (per modality). `ids` is the left-padded token sequence;
-/// pads are replaced by learnable registers inside connectorTransform.
-pub fn encodeTextLtx(connector: *const Component, io: std.Io, alloc: std.mem.Allocator, cfg: LtxConfig, gemma_dir: []const u8, ids: []const i32, pad_id: i32, s: S) !TextEmbeds {
+/// The conditioning for a prompt and, when a guider needs the unconditional forward, its negative.
+pub const TextPair = struct {
+    pos: TextEmbeds,
+    neg: ?TextEmbeds = null,
+    pub fn deinit(self: *TextPair) void {
+        self.pos.deinit();
+        if (self.neg) |*n| n.deinit();
+    }
+};
+
+/// Full text-conditioning path: the encoder's 49 states → connectorProject →
+/// connectorTransform (per modality), both prompts from ONE load of the encoder. The encoder is
+/// freed before the connector runs: each needs GBs, and a 36 GB Mac has no room for both.
+/// `ids` are left-padded token sequences; pads are replaced by learnable
+/// registers inside connectorTransform.
+pub fn encodeTextLtx(connector: *const Component, io: std.Io, alloc: std.mem.Allocator, cfg: LtxConfig, gemma_dir: []const u8, pos_ids: []const i32, neg_ids: ?[]const i32, pad_id: i32, s: S) !TextPair {
+    const prompts = [2]?[]const i32{ pos_ids, neg_ids };
+    var states: [2]?[]mlx.mlx_array = .{ null, null };
+    defer for (states) |st| if (st) |x| freeStates(alloc, x);
     // The connector's aggregate projection is trained against ONE encoder's
     // 49-state stack, so the version picks the encoder — never a probe of
     // what happens to be in `gemma_dir`.
-    const states = switch (cfg.version) {
-        .v23 => try gemmaCapture(io, alloc, gemma_dir, ids, pad_id, s),
-        .v25 => try gemmaCapture4(io, alloc, gemma_dir, ids, pad_id, s),
-    };
-    defer {
-        for (states) |st| _ = mlx.mlx_array_free(st);
-        alloc.free(states);
+    switch (cfg.version) {
+        .v23 => {
+            var w = try weights_load.loadWeights(io, alloc, gemma_dir);
+            defer w.deinit();
+            for (prompts, &states) |ids, *st| {
+                if (ids) |t| st.* = try gemmaCapture(&w, alloc, t, pad_id, s);
+            }
+        },
+        .v25 => {
+            var trunk = try openGemma4(io, alloc, gemma_dir);
+            defer trunk.close(true);
+            for (prompts, &states) |ids, *st| {
+                if (ids) |t| st.* = try gemmaCapture4(&trunk, alloc, t, pad_id, s);
+            }
+        },
     }
-    var proj = try connectorProject(connector, alloc, states, s);
+    var out: TextPair = .{ .pos = try connectStates(connector, alloc, cfg, &states[0], pos_ids, pad_id, s) };
+    errdefer out.deinit();
+    if (neg_ids) |ids| out.neg = try connectStates(connector, alloc, cfg, &states[1], ids, pad_id, s);
+    return out;
+}
+
+fn freeStates(alloc: std.mem.Allocator, states: []mlx.mlx_array) void {
+    for (states) |st| _ = mlx.mlx_array_free(st);
+    alloc.free(states);
+}
+
+/// The connector over one prompt's states, which it takes from `slot` and frees. Evaluated here.
+fn connectStates(connector: *const Component, alloc: std.mem.Allocator, cfg: LtxConfig, slot: *?[]mlx.mlx_array, ids: []const i32, pad_id: i32, s: S) !TextEmbeds {
+    var proj = blk: {
+        defer {
+            freeStates(alloc, slot.*.?);
+            slot.* = null;
+        }
+        break :blk try connectorProject(connector, alloc, slot.*.?, s);
+    };
     defer proj.deinit();
     var n_valid: u32 = 0;
     for (ids) |t| {
@@ -4178,6 +4226,8 @@ pub fn encodeTextLtx(connector: *const Component, io: std.Io, alloc: std.mem.All
     const video = try connectorTransform(connector, alloc, proj.video, n_valid, cfg.videoDim(), cfg.head_dim, cfg.connector_num_blocks, "connector.video_embeddings_connector", s);
     errdefer _ = mlx.mlx_array_free(video);
     const audio = try connectorTransform(connector, alloc, proj.audio, n_valid, cfg.audioDim(), cfg.audio_head_dim, cfg.connector_num_blocks, "connector.audio_embeddings_connector", s);
+    _ = mlx.mlx_array_eval(video);
+    _ = mlx.mlx_array_eval(audio);
     return .{ .video = video, .audio = audio };
 }
 
@@ -4274,20 +4324,12 @@ pub fn generateVideoFrames(
 
     // ── text embeds (positive; negative only when CFG needs it) ──
     if (progress) |p| p.emit("Encoding prompt", 0, num_steps);
-    var pos = try encodeTextLtx(connector, io, alloc, cfg, gemma_dir, pos_ids, pad_id, s);
-    defer pos.deinit();
-    _ = mlx.mlx_array_eval(pos.video);
-    _ = mlx.mlx_array_eval(pos.audio);
-    var neg: ?TextEmbeds = null;
-    defer if (neg) |*n| n.deinit();
-    if (vp.needsUncond() or ap.needsUncond()) {
-        neg = try encodeTextLtx(connector, io, alloc, cfg, gemma_dir, neg_ids, pad_id, s);
-        _ = mlx.mlx_array_eval(neg.?.video);
-        _ = mlx.mlx_array_eval(neg.?.audio);
-    }
-    // Each encodeTextLtx loaded + freed the full Gemma encoder (~8 GB) —
-    // freed buffers sit in MLX's allocator cache. Trim before the denoise
-    // loop so they don't ride on top of the transformer's peak working set.
+    var text = try encodeTextLtx(connector, io, alloc, cfg, gemma_dir, pos_ids, if (vp.needsUncond() or ap.needsUncond()) neg_ids else null, pad_id, s);
+    defer text.deinit();
+    const pos = text.pos;
+    const neg = text.neg;
+    // The freed encoder sits in MLX's allocator cache: trim it before the
+    // denoise loop so it doesn't ride on the transformer's peak working set.
     _ = mlx.mlx_clear_cache();
 
     // ── positions + schedule ──
@@ -4350,7 +4392,7 @@ pub fn generateVideoFrames(
     };
     const latent = try unpatchifyVideo(canvas_v, F, H, W, s);
     defer _ = mlx.mlx_array_free(latent);
-    const pixels = try vae.decode(alloc, latent, s);
+    const pixels = try vae.decode(alloc, latent, progress, s);
     defer _ = mlx.mlx_array_free(pixels);
     const psh = mlx.getShape(pixels); // [1,3,F_px,H_px,W_px]
     const rgb = try framesToU8(pixels, alloc, s);
@@ -4612,19 +4654,11 @@ pub fn generateVideoFramesTwoStage(
 
     // ── text embeds (positive + negative — stage 1 always runs CFG) ──
     if (progress) |p| p.emit("Encoding prompt", 0, total);
-    var pos = try encodeTextLtx(connector, io, alloc, cfg, gemma_dir, pos_ids, pad_id, s);
-    defer pos.deinit();
-    _ = mlx.mlx_array_eval(pos.video);
-    _ = mlx.mlx_array_eval(pos.audio);
-    var neg: ?TextEmbeds = null;
-    defer if (neg) |*n| n.deinit();
-    if (vp.needsUncond() or ap.needsUncond()) {
-        neg = try encodeTextLtx(connector, io, alloc, cfg, gemma_dir, neg_ids, pad_id, s);
-        _ = mlx.mlx_array_eval(neg.?.video);
-        _ = mlx.mlx_array_eval(neg.?.audio);
-    }
-    // Trim the two freed Gemma-encoder loads out of MLX's allocator cache
-    // before the denoise stages (same rationale as generateVideoFrames).
+    var text = try encodeTextLtx(connector, io, alloc, cfg, gemma_dir, pos_ids, if (vp.needsUncond() or ap.needsUncond()) neg_ids else null, pad_id, s);
+    defer text.deinit();
+    const pos = text.pos;
+    const neg = text.neg;
+    // Same trim as generateVideoFrames.
     _ = mlx.mlx_clear_cache();
 
     // ── stage 1: half resolution, guided ──
@@ -4755,7 +4789,7 @@ pub fn generateVideoFramesTwoStage(
     };
     const latent = try unpatchifyVideo(canvas2, F, H2, W2, s);
     defer _ = mlx.mlx_array_free(latent);
-    const pixels = try vae.decode(alloc, latent, s);
+    const pixels = try vae.decode(alloc, latent, progress, s);
     defer _ = mlx.mlx_array_free(pixels);
     const psh = mlx.getShape(pixels); // [1,3,F_px,H_px,W_px]
     const rgb = try framesToU8(pixels, alloc, s);
@@ -4998,7 +5032,7 @@ test "ltx vaeDecode reproduces reference VideoDecoder" {
     defer _ = mlx.mlx_array_free(lat);
     try mlx.check(mlx.mlx_astype(&lat, lat_f32, .bfloat16, s));
 
-    const out = try vaeDecode(&comp, lat, s);
+    const out = try vaeDecode(&comp, lat, null, s);
     defer _ = mlx.mlx_array_free(out);
     var outf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(outf);
@@ -5155,7 +5189,7 @@ test "ltx preview: the Latent2RGB preview resembles the decoded frame" {
     defer allocator.free(ctrl);
     preview_mod.latentSliceToRgb(ctrl_map, lat_host, lt, lh, lw, 0, ctrl);
 
-    const out = try vaeDecode(&dec, lat, s);
+    const out = try vaeDecode(&dec, lat, null, s);
     defer _ = mlx.mlx_array_free(out);
     var outf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(outf);
@@ -5393,7 +5427,9 @@ test "ltx gemmaCapture reproduces reference hidden states" {
     const ids = try readI32(io, allocator, idp);
     defer allocator.free(ids);
 
-    const states = try gemmaCapture(io, allocator, dir, ids, 0, s);
+    var w = try weights_load.loadWeights(io, allocator, dir);
+    defer w.deinit();
+    const states = try gemmaCapture(&w, allocator, ids, 0, s);
     defer {
         for (states) |st| _ = mlx.mlx_array_free(st);
         allocator.free(states);
@@ -6172,7 +6208,7 @@ test "ltx DiT latent-to-frames reproduces reference decode" {
 
     const latent = try unpatchifyVideo(tokens, 2, 8, 12, s);
     defer _ = mlx.mlx_array_free(latent);
-    const pixels = try vaeDecode(&comp, latent, s);
+    const pixels = try vaeDecode(&comp, latent, null, s);
     defer _ = mlx.mlx_array_free(pixels);
     const frames = try framesToU8(pixels, allocator, s);
     defer allocator.free(frames);
@@ -6247,8 +6283,9 @@ test "ltx DiT encodeTextLtx reproduces PromptEncoder" {
     const ids = try readI32(io, allocator, idp);
     defer allocator.free(ids);
 
-    var emb = try encodeTextLtx(&comp, io, allocator, .{}, gdir, ids, 0, s);
-    defer emb.deinit();
+    var text = try encodeTextLtx(&comp, io, allocator, .{}, gdir, ids, null, 0, s);
+    defer text.deinit();
+    const emb = text.pos;
     var vf = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vf);
     try mlx.check(mlx.mlx_astype(&vf, emb.video, .float32, s));

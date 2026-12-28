@@ -90,21 +90,34 @@ final class SandboxPortForwarderTests: XCTestCase {
 
     // MARK: end-to-end loopback forward
 
-    /// Echo-once "guest" service: BSD IPv6 socket, strictly ::1 (IPV6_V6ONLY).
+    /// Echo-once service: a BSD socket, strictly ::1 (IPV6_V6ONLY) unless `ipv4` takes 127.0.0.1.
     /// Returns the listening fd (caller closes).
-    private func startEchoService(port: UInt16) -> Int32 {
-        let fd = socket(AF_INET6, SOCK_STREAM, 0)
+    private func startEchoService(port: UInt16, ipv4: Bool = false) -> Int32 {
+        let fd = socket(ipv4 ? AF_INET : AF_INET6, SOCK_STREAM, 0)
         XCTAssertGreaterThanOrEqual(fd, 0)
         var on: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
-        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, socklen_t(MemoryLayout<Int32>.size))
-        var addr = sockaddr_in6()
-        addr.sin6_family = sa_family_t(AF_INET6)
-        addr.sin6_port = port.bigEndian
-        addr.sin6_addr = in6addr_loopback
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+        var v4 = sockaddr_in()
+        v4.sin_family = sa_family_t(AF_INET)
+        v4.sin_port = port.bigEndian
+        v4.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var v6 = sockaddr_in6()
+        v6.sin6_family = sa_family_t(AF_INET6)
+        v6.sin6_port = port.bigEndian
+        v6.sin6_addr = in6addr_loopback
+        let bound: Int32
+        if ipv4 {
+            bound = withUnsafePointer(to: &v4) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        } else {
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, socklen_t(MemoryLayout<Int32>.size))
+            bound = withUnsafePointer(to: &v6) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
             }
         }
         XCTAssertEqual(bound, 0, "could not bind the fake guest service")
@@ -184,6 +197,88 @@ final class SandboxPortForwarderTests: XCTestCase {
 
         expectRelayedEcho(hostSide: "::1", port: port, q: q)
         XCTAssertEqual(fwd.activePorts, [port])
+    }
+
+    // MARK: guest → this Mac
+
+    func testHostRelayListensOnTheVmBridgeSharedWithTheGuest() {
+        let interfaces: [SandboxHostRelay.Interface] = [
+            .init(name: "lo0", address: "127.0.0.1", netmask: "255.0.0.0"),
+            .init(name: "en0", address: "192.168.1.20", netmask: "255.255.255.0"),
+            .init(name: "bridge0", address: "169.254.3.1", netmask: "255.255.0.0"),
+            .init(name: "bridge100", address: "192.168.64.1", netmask: "255.255.255.0"),
+        ]
+        func gateway(_ guest: String) -> String? { SandboxHostRelay.gateway(forGuest: guest, among: interfaces) }
+        XCTAssertEqual(gateway("192.168.64.7"), "192.168.64.1")
+        // The guest reports its own address: one naming the LAN or the Thunderbolt Bridge opens nothing.
+        XCTAssertNil(gateway("192.168.1.33"))
+        XCTAssertNil(gateway("169.254.9.9"))
+        XCTAssertNil(gateway("192.168.65.7"))
+        XCTAssertNil(gateway("not an address"))
+        XCTAssertEqual(SandboxHostRelay.route(guest: "192.168.64.7", serverPort: 11234, interfaces: interfaces),
+                       .init(address: "192.168.64.1", port: 11234, guest: "192.168.64.7",
+                             target: "127.0.0.1", targetPort: 11234))
+        XCTAssertTrue(SandboxHostRelay.hostInterfaces().contains { $0.address == "127.0.0.1" })
+    }
+
+    /// The guest is played by loopback and the server by a ::1 echo service.
+    func testHostRelayForwardsTheGuestsConnections() {
+        let port = UInt16.random(in: 20000...30000)
+        let servicePort = port + 10000
+        let q = DispatchQueue(label: "test.host.relay")
+        let fd = startEchoService(port: servicePort)
+        defer { close(fd) }
+
+        let relay = SandboxHostRelay()
+        defer { relay.stop() }
+        relay.update(.init(address: "127.0.0.1", port: port, guest: "127.0.0.1",
+                           target: "::1", targetPort: servicePort))
+
+        expectRelayedEcho(hostSide: "127.0.0.1", port: port, q: q)
+    }
+
+    /// Anyone who can route to the gateway address is not the guest.
+    func testHostRelayDropsOtherPeers() {
+        let port = UInt16.random(in: 20000...30000)
+        let servicePort = port + 10000
+        let q = DispatchQueue(label: "test.host.relay.other")
+        let fd = startEchoService(port: servicePort)
+        defer { close(fd) }
+
+        let relay = SandboxHostRelay()
+        defer { relay.stop() }
+        relay.update(.init(address: "127.0.0.1", port: port, guest: "192.0.2.7",
+                           target: "::1", targetPort: servicePort))
+
+        let dropped = expectation(description: "a peer that is not the guest is closed unanswered")
+        let client = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .tcp)
+        client.stateUpdateHandler = { state in
+            guard case .ready = state else { return }
+            client.send(content: Data("ping".utf8), completion: .contentProcessed { _ in })
+            client.receive(minimumIncompleteLength: 1, maximumLength: 1024) { data, _, isComplete, error in
+                if data?.isEmpty ?? true, isComplete || error != nil { dropped.fulfill() }
+            }
+        }
+        client.start(queue: q)
+        defer { client.cancel() }
+        wait(for: [dropped], timeout: 10)
+    }
+
+    /// Production's shape: the server holds the port on loopback and the relay takes the same port on
+    /// the address the guest dials. This Mac's LAN address stands in for the VM bridge.
+    func testHostRelayListensBesideAServerOnTheSamePort() throws {
+        guard let own = SandboxHostRelay.hostInterfaces().first(where: { $0.name.hasPrefix("en") })?.address else {
+            throw XCTSkip("needs an address besides loopback")
+        }
+        let port = UInt16.random(in: 20000...30000)
+        let fd = startEchoService(port: port, ipv4: true)
+        defer { close(fd) }
+
+        let relay = SandboxHostRelay()
+        defer { relay.stop() }
+        relay.update(.init(address: own, port: port, guest: own, target: "127.0.0.1", targetPort: port))
+
+        expectRelayedEcho(hostSide: NWEndpoint.Host(own), port: port, q: DispatchQueue(label: "test.host.relay.same"))
     }
 
     // MARK: tool-result URL steer

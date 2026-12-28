@@ -47,7 +47,7 @@ pub const DrafterStepResult = struct {
 ///      it's the drafter's own `post_proj` output.
 ///      All drafter forwards in one round share `rope_offset =
 ///      target.cache.step` (per upstream `set_shared_kv`).
-///   2. Snapshot KV + SSM, run target verify forward over
+///   2. Note the KV length, snapshot SSM, run target verify forward over
 ///      `[t1, draft0..draft_{m-1}]` length `block_size` with
 ///      `forwardCaptureHidden` so we get the new `h_prev` at position m.
 ///   3. Walk argmax(verify_logits[i]) vs draft[i] for i in 0..m-1.
@@ -211,9 +211,9 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         }
     }
 
-    // ── Phase 2: snapshot KV + SSM + DSV4 ──
-    var kv_snap = try self.ctx.cache.snapshot();
-    defer kv_snap.deinit();
+    // ── Phase 2: rollback anchors ──
+    // KV rewinds by offset alone: a held snapshot makes the verify forward copy every layer's buffer.
+    const kv_step = self.ctx.cache.step;
     var ssm_snaps: ?[]SSMCacheEntrySnapshot = null;
     defer if (ssm_snaps) |snaps| {
         for (snaps) |*sn| ssmSnapshotDeinit(sn);
@@ -382,6 +382,10 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         // Position `accepted`'s argmax is already read: no extra GPU work.
         next_pending = @intCast(argmax_data[accepted]);
     }
+    if (self.toolOpenerCut(drafts[0..accepted])) |i| {
+        accepted = @intCast(i);
+        next_pending = drafts[i];
+    }
 
     // ── Phase 5: commit / rollback ──
     if (accepted == m) {
@@ -425,7 +429,7 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
     _ = mlx.mlx_array_free(new_hidden);
     new_hidden = .{ .ctx = null };
 
-    try self.ctx.cache.restore(&kv_snap);
+    try self.ctx.cache.truncate(kv_step, s);
     if (ssm_snaps) |snaps| {
         for (self.ctx.ssm_entries.?, snaps) |*entry, *sn| try ssmRestore(entry, sn);
     }

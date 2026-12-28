@@ -10,6 +10,18 @@ final class ModelSettingsFileTests: XCTestCase {
         NSTemporaryDirectory() + "model-settings-\(UUID().uuidString)/model-settings.json"
     }
 
+    func testSymmetricKvQuantKeepsTheServerSpellingAndReadsItsAliases() throws {
+        let path = tempPath()
+        var file = ModelSettingsFile()
+        file.set(ModelOverride(kvQuant: .sym8), for: "/m/a")
+        try file.save(path: path)
+        XCTAssertTrue(try String(contentsOfFile: path, encoding: .utf8).contains("\"kv_quant\" : \"sym8gs16\""))
+        for alias in ["sym8", "sym_i8", "sym8gs16"] {
+            try "{\"/m/a\": {\"kv_quant\": \"\(alias)\"}}".write(toFile: path, atomically: true, encoding: .utf8)
+            XCTAssertEqual(ModelSettingsFile.load(path: path).override(for: "/m/a")?.kvQuant, .sym8, alias)
+        }
+    }
+
     func testRoundTripKeepsOnlySetFieldsAndTrimsTheSlash() throws {
         let path = tempPath()
         var file = ModelSettingsFile.load(path: path)

@@ -66,6 +66,8 @@ final class ModelOverrideBadgesTests: XCTestCase {
         XCTAssertEqual(badges(o).map(\.text), ["KV 4-bit"])
         o.kvQuant = .off
         XCTAssertEqual(badges(o).map(\.text), ["KV off"])
+        o.kvQuant = .sym8
+        XCTAssertEqual(badges(o).map(\.text), ["KV 8-bit symmetric"])
         o.kvQuant = nil
         o.ctxSize = 100_000
         XCTAssertEqual(badges(o).map(\.text), ["100k ctx"])

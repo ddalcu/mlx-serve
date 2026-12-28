@@ -12,6 +12,7 @@ const testing = std.testing;
 const finishSlot = @import("finish.zig").finishSlot;
 const thinkBoundTick = @import("logit_features.zig").thinkBoundTick;
 const toolForceTick = @import("logit_features.zig").toolForceTick;
+const toolNameTick = @import("logit_features.zig").toolNameTick;
 const commitForcedTick = @import("logit_features.zig").commitForcedTick;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
@@ -166,7 +167,8 @@ pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
         return true;
     }
     if (try thinkBoundTick(sch, slot, gen)) return true;
-    return toolForceTick(sch, slot, gen);
+    if (try toolForceTick(sch, slot, gen)) return true;
+    return toolNameTick(sch, slot, gen);
 }
 
 // ── tests ──

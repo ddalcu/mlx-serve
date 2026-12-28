@@ -968,7 +968,7 @@ test "qsa route: qsaWantsBlocks admits verify widths wherever the fused kernel s
 }
 
 test "qsaVerifyGatherAttn: sym8gs16 4-buffer subset-dequant matches F32 reference" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const prev_vg = qsa_verify_gather_override;

@@ -67,7 +67,7 @@ echo "── Booting A (shares '$(basename "$MODEL")' as \"$PEER_NAME\") + B (he
 "$BINARY" --model "$MODEL" --serve --port "$PORT_A" --log-level debug \
     --lan-share all --lan-name "$PEER_NAME" --lan-discover --log-file off >"$LOG_A" 2>&1 &
 PID_A=$!
-"$BINARY" --serve --port "$PORT_B" --model-dir "$EMPTY_DIR" --log-level debug \
+"$BINARY" --serve --host 0.0.0.0 --port "$PORT_B" --model-dir "$EMPTY_DIR" --log-level debug \
     --lan-discover --log-file off >"$LOG_B" 2>&1 &
 PID_B=$!
 wait_health "$PORT_A" || { bad "server A never became healthy"; cat "$LOG_A" | tail -20; exit 1; }

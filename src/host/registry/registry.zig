@@ -155,6 +155,12 @@ pub const ReasoningMarker = struct {
 };
 
 pub const LoadedModel = struct {
+    pub const RemoteCacheMeta = struct {
+        layout_key: u64,
+        settings_key: u64,
+        module_owned: bool,
+    };
+
     allocator: std.mem.Allocator,
 
     /// Identifier exposed via `/v1/models` and the request `model` field.
@@ -174,6 +180,8 @@ pub const LoadedModel = struct {
     config_digest_state: std.atomic.Value(u8) = .init(0),
     /// This load's `cache/pack_identity.zig` job, started when the load completes (`doLoadOnInferenceThread`).
     pack_identity: ?*@import("../../engines/mlx/cache/pack_identity.zig").Job = null,
+    /// Namespace keys for `valkey_tier`, captured at load before the entry is marked ready.
+    remote_cache_meta: ?RemoteCacheMeta = null,
     /// Approximate weight bytes on disk (sum of *.safetensors). Used for
     /// pre-load eviction estimates so we don't oversubscribe wired memory.
     bytes_on_disk: ?u64,
@@ -279,6 +287,11 @@ pub const LoadedModel = struct {
     /// `refreshKeepResident`: no automatic eviction (caps, idle sweep, RAM preflight) picks this model once `.ready`; an
     /// explicit unload still does.
     keep_resident: bool = false,
+    /// `followCacheSettings`' place in the edits of `prefix_cache_mem`. Inference thread only.
+    cache_mem_seen: u32 = 0,
+    /// The `.gguf` its folder serves, the other name the settings file may have for it. Each load looks it up, so that
+    /// following an edit resolves no path. Owned.
+    gguf_file: ?model_settings.ModelPath = null,
     /// Number of in-flight callers holding a borrowed pointer. Incremented
     /// by `ensureLoaded`, decremented by `release`. Eviction is blocked
     /// while refcount > 0. Atomic so the inference thread can observe it
@@ -302,6 +315,10 @@ pub const LoadedModel = struct {
     /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees. A media model's are
     /// measured on CUDA only, and again after each job (`noteMediaBytes`).
     bytes_live: u64 = 0,
+    /// Bytes of this model's old prompts that can leave for other work, as the inference thread last published them.
+    cache_leaves: std.atomic.Value(u64) = .init(0),
+    /// This load fits under the cap only once old prompts leave (`planEvictionsLocked`), which its own thread does.
+    load_yields: bool = false,
     /// Estimated bytes reserved against `ModelRegistry.reserved_bytes` while
     /// this entry is mid-load (`.loading`). Lets concurrent loaders see this
     /// pending allocation in the budget gate so two loads can't both pass and
@@ -425,6 +442,12 @@ pub const LoadedModel = struct {
         self.allocator.free(self.id);
         self.allocator.free(self.path);
         if (self.real_path.len > 0) self.allocator.free(self.real_path);
+        self.setGgufFile(null);
+    }
+
+    pub fn setGgufFile(self: *LoadedModel, file: ?model_settings.ModelPath) void {
+        if (self.gguf_file) |f| f.deinit(self.allocator);
+        self.gguf_file = file;
     }
 
     /// Free tokenizer-dependent CPU state (`token_bytes`, `reasoning_markers`,
@@ -1170,6 +1193,7 @@ pub const ModelRegistry = struct {
     pub fn markReadyLocked(self: *ModelRegistry, entry: *LoadedModel, bytes_resident: u64) void {
         _ = generations().load.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry); // pending estimate → actual residency
+        entry.cache_leaves.store(0, .monotonic);
         entry.bytes_resident = bytes_resident;
         generations().last_unload.consume(bytes_resident);
         entry.state = .ready;
@@ -1250,23 +1274,31 @@ pub const ModelRegistry = struct {
     /// too small) — in which case any victims marked here are rolled back so
     /// the registry is left untouched. Caller holds `mutex` and must drain each
     /// returned victim's refcount, then hand them to the load request to free.
+    /// Old prompts of all models count as free and go before any model; the loading entry's `load_yields` says the
+    /// plan needs them.
     pub fn planEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, live_bytes: u64) ?usize {
         var n: usize = 0;
         var freed: u64 = 0;
         // Live bytes a victim gives back: its weights and its hot prefix cache.
         var freed_live: u64 = 0;
         var freed_slots: u32 = 0;
-        const loading_slot: u32 = if (self.entries.get(exclude_id)) |e| @intFromBool(takesSlot(e)) else 1;
+        const loading = self.entries.get(exclude_id);
+        const loading_slot: u32 = if (loading) |e| @intFromBool(takesSlot(e)) else 1;
+        var prompts = self.cacheLeavesLocked();
         while (true) {
             // Resident-after-plan = current minus what these victims free, plus
             // every in-flight reservation (including this load's own estimate).
-            const projected_mem = @max(self.current_resident_bytes -| freed, live_bytes -| freed_live) + self.reserved_bytes;
+            const kept_live = live_bytes -| freed_live;
+            const projected_mem = @max(self.current_resident_bytes -| freed, kept_live -| prompts) + self.reserved_bytes;
             // Slots: .ready+.evicting now and every other load in flight, minus the
             // victims we'll drop, plus this load (currently `.loading`, becomes resident).
             const projected_count = self.countSlotsLocked(exclude_id) - freed_slots + loading_slot;
             const mem_ok = self.max_resident_mem == 0 or projected_mem <= self.max_resident_mem;
             const count_ok = projected_count <= self.max_resident_models;
-            if (mem_ok and count_ok) return n;
+            if (mem_ok and count_ok) {
+                if (loading) |e| e.load_yields = self.max_resident_mem != 0 and kept_live + self.reserved_bytes > self.max_resident_mem;
+                return n;
+            }
 
             // Over the model cap alone, only a model that takes a slot frees one.
             const victim = self.pickLruEvictable(exclude_id, mem_ok) orelse {
@@ -1281,10 +1313,21 @@ pub const ModelRegistry = struct {
             self.markEvictingLocked(victim); // now `.evicting` → pickLru won't repick
             freed += victim.bytes_resident;
             freed_live += liveBytesFreed(victim);
+            prompts -|= victim.cache_leaves.load(.monotonic);
             freed_slots += @intFromBool(takesSlot(victim));
             out[n] = victim;
             n += 1;
         }
+    }
+
+    /// Bytes old prompts of all ready models give back. Caller holds `mutex`.
+    pub fn cacheLeavesLocked(self: *ModelRegistry) u64 {
+        var bytes: u64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.*.state == .ready) {
+            bytes +|= e.*.cache_leaves.load(.monotonic);
+        };
+        return bytes;
     }
 
     /// `planEvictionsLocked`, but a plan that only fails for a model already on its way out waits for
@@ -1300,29 +1343,36 @@ pub const ModelRegistry = struct {
 
     /// Re-reads `keep_resident` for every resident model, so pinning or unpinning a loaded model applies at the next
     /// eviction decision instead of its next load. The file is read outside `mutex`, the pins are set under it.
+    /// The engine calls this too, so the host's `Io` is rebuilt here before the file's errors are compared.
     pub fn refreshKeepResident(self: *ModelRegistry) void {
         const cache = self.pin_settings orelse return;
         if (cache.alloc == null) return; // not read yet: an empty file would unpin every model
-        var ready: [64]*LoadedModel = undefined;
+        var ready_buf: [64]*LoadedModel = undefined;
         var pins: [64]bool = undefined;
-        var n: usize = 0;
-        self.mutex.lockUncancelable(self.io);
-        var it = self.entries.valueIterator();
-        while (it.next()) |e| if (e.*.state == .ready and n < ready.len) {
-            ready[n] = e.*;
-            n += 1;
-        };
-        self.mutex.unlock(self.io);
-        for (ready[0..n], pins[0..n]) |e, *pin| {
-            var o = cache.overrideFor(self.io, self.allocator, e.path);
+        const ready = self.readyModels(&ready_buf);
+        for (ready, pins[0..ready.len]) |e, *pin| {
+            var o = cache.overrideFor(io_util.local(self.io), self.allocator, e.path);
             defer o.deinit(self.allocator);
             pin.* = o.keep_resident orelse false;
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        for (ready[0..n], pins[0..n]) |e, pin| if (e.state == .ready) {
+        for (ready, pins[0..ready.len]) |e, pin| if (e.state == .ready) {
             e.keep_resident = pin;
         };
+    }
+
+    /// The models that are `.ready` now, as many as `buf` holds. Takes `mutex`.
+    pub fn readyModels(self: *ModelRegistry, buf: []*LoadedModel) []*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var n: usize = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.*.state == .ready and n < buf.len) {
+            buf[n] = e.*;
+            n += 1;
+        };
+        return buf[0..n];
     }
 
     /// An idle model the caps' planner would have picked but `keep_resident` holds, for a refusal to name.

@@ -1,6 +1,6 @@
 //! The audio frontend, as the reference computes it: a 60 Hz 64-bin Slaney log-mel,
-//! the prosody [log_rms, delta, log_f0, vconf] at the motion rate, and a streaming 16/24 kHz resampler with scipy's
-//! `resample_poly` filter. Signals are read at absolute sample positions; anything outside them is zero.
+//! the prosody [log_rms, delta, log_f0, vconf] at the motion rate, a streaming 16/24 kHz resampler with scipy's
+//! `resample_poly` filter, and the Whisper log-mel Qwen's ears take. Signals are read at absolute sample positions; anything outside them is zero.
 
 const std = @import("std");
 
@@ -34,6 +34,49 @@ pub fn window(pcm: []const f32, base: u64, start: i64, out: []f32) void {
     if (hi > lo) @memcpy(out[lo..hi], pcm[@intCast(rel + @as(i64, @intCast(lo)))..][0 .. hi - lo]);
 }
 
+/// `mels` Slaney filters between two frequencies over the `bins` of a real transform of 16 kHz audio.
+fn Filters(comptime mels: usize, comptime bins: usize) type {
+    return struct {
+        /// Filter m covers bins `lo[m]..hi[m]`; its weights sit at `weights[off[m]..]`.
+        lo: [mels]u16,
+        hi: [mels]u16,
+        off: [mels]u16,
+        weights: [2 * bins]f32,
+
+        fn init(f: *@This(), from: f64, to: f64) void {
+            var freqs: [mels + 2]f64 = undefined;
+            const m_lo = hzToMel(from);
+            const m_hi = hzToMel(to);
+            for (&freqs, 0..) |*x, i| x.* = melToHz(m_lo + (m_hi - m_lo) * @as(f64, @floatFromInt(i)) / (mels + 1));
+            var used: u16 = 0;
+            for (0..mels) |m| {
+                const lo = freqs[m];
+                const mid = freqs[m + 1];
+                const hi = freqs[m + 2];
+                const enorm = 2.0 / (hi - lo);
+                f.off[m] = used;
+                f.lo[m] = 0;
+                f.hi[m] = 0;
+                for (0..bins) |k| {
+                    const hz = @as(f64, sample_rate / 2) * @as(f64, @floatFromInt(k)) / (bins - 1);
+                    const w = @min((hz - lo) / (mid - lo), (hi - hz) / (hi - mid));
+                    if (w <= 0) continue;
+                    if (f.hi[m] == 0) f.lo[m] = @intCast(k);
+                    f.hi[m] = @intCast(k + 1);
+                    f.weights[used] = @floatCast(w * enorm);
+                    used += 1;
+                }
+            }
+        }
+
+        fn energy(f: *const @This(), power: *const [bins]V, m: usize) [lanes]f64 {
+            var acc: V = @splat(0);
+            for (power[f.lo[m]..f.hi[m]], f.weights[f.off[m]..][0 .. f.hi[m] - f.lo[m]]) |p, w| acc += p * @as(V, @splat(w));
+            return acc;
+        }
+    };
+}
+
 /// The tables the mel front end needs: Hann window, FFT twiddles and the Slaney filters over 50..7600 Hz.
 pub const Frontend = struct {
     hann: [n_fft]f32,
@@ -41,11 +84,7 @@ pub const Frontend = struct {
     cos: [fft_half]f64,
     sin: [fft_half]f64,
     rev: [fft_half]u8,
-    /// Filter m covers bins `lo[m]..hi[m]`; its weights sit at `weights[off[m]..]`.
-    lo: [n_mels]u16,
-    hi: [n_mels]u16,
-    off: [n_mels]u16,
-    weights: [2 * n_bins]f32,
+    filters: Filters(n_mels, n_bins),
 
     pub fn init(f: *Frontend) void {
         for (&f.hann, 0..) |*h, i| h.* = @floatCast(0.5 - 0.5 * @cos(2 * std.math.pi * @as(f64, @floatFromInt(i)) / (n_fft - 1)));
@@ -55,29 +94,7 @@ pub const Frontend = struct {
             s.* = @sin(a);
         }
         for (&f.rev, 0..) |*r, i| r.* = @bitReverse(@as(u8, @intCast(i)));
-        var freqs: [n_mels + 2]f64 = undefined;
-        const m_lo = hzToMel(50);
-        const m_hi = hzToMel(7600);
-        for (&freqs, 0..) |*x, i| x.* = melToHz(m_lo + (m_hi - m_lo) * @as(f64, @floatFromInt(i)) / (n_mels + 1));
-        var used: u16 = 0;
-        for (0..n_mels) |m| {
-            const lo = freqs[m];
-            const mid = freqs[m + 1];
-            const hi = freqs[m + 2];
-            const enorm = 2.0 / (hi - lo);
-            f.off[m] = used;
-            f.lo[m] = 0;
-            f.hi[m] = 0;
-            for (0..n_bins) |k| {
-                const hz = @as(f64, sample_rate / 2) * @as(f64, @floatFromInt(k)) / (n_bins - 1);
-                const w = @min((hz - lo) / (mid - lo), (hi - hz) / (hi - mid));
-                if (w <= 0) continue;
-                if (f.hi[m] == 0) f.lo[m] = @intCast(k);
-                f.hi[m] = @intCast(k + 1);
-                f.weights[used] = @floatCast(w * enorm);
-                used += 1;
-            }
-        }
+        f.filters.init(50, 7600);
     }
 
     /// Raw log10 mel rows `j0..j0+rows.len`. Clip statistics and normalization follow (`normalizeMel`).
@@ -99,9 +116,7 @@ pub const Frontend = struct {
             var pw: [n_bins]V = undefined;
             f.power(&re, &im, &pw);
             for (0..n_mels) |m| {
-                var acc: V = @splat(0);
-                for (pw[f.lo[m]..f.hi[m]], f.weights[f.off[m]..][0 .. f.hi[m] - f.lo[m]]) |p, w| acc += p * @as(V, @splat(w));
-                const energy: [lanes]f64 = acc;
+                const energy = f.filters.energy(&pw, m);
                 for (energy[0..n], rows[i..][0..n]) |e, *row| row[m] = @floatCast(std.math.log10(@max(e, 1e-7)));
             }
         }
@@ -149,6 +164,106 @@ pub const Frontend = struct {
             const xi = ei + odr * wi + odi * wr;
             out[k] = xr * xr + xi * xi;
         }
+    }
+};
+
+/// Whisper's log-mel as Qwen's ears take it: centered 400-sample Hann windows every 160 samples, 128 Slaney filters.
+pub const Whisper = struct {
+    pub const mels = 128;
+    pub const hop = 160;
+    const n = 400;
+    const radices = [_]usize{ 4, 4, 5, 5 };
+
+    hann: [n]f64,
+    /// exp(-2*pi*i*k / n).
+    cos: [n]f64,
+    sin: [n]f64,
+    filters: Filters(mels, n / 2 + 1),
+
+    pub fn init(w: *Whisper) void {
+        for (&w.hann, &w.cos, &w.sin, 0..) |*h, *c, *s, k| {
+            const a = 2 * std.math.pi * @as(f64, @floatFromInt(k)) / n;
+            h.* = 0.5 - 0.5 * @cos(a);
+            c.* = @cos(a);
+            s.* = -@sin(a);
+        }
+        w.filters.init(0, sample_rate / 2);
+    }
+
+    /// The rows of `pcm`, mirrored at its ends: at most 80 dB below the loudest value, then (x + 4) / 4.
+    pub fn rows(w: *const Whisper, pcm: []const f32, out: [][mels]f32) void {
+        std.debug.assert(out.len == pcm.len / hop);
+        const last = 2 * (@as(i64, @intCast(pcm.len)) - 1);
+        var peak: f32 = -std.math.inf(f32);
+        var i: usize = 0;
+        // Two real windows a complex lane.
+        while (i < out.len) : (i += 2 * lanes) {
+            var z: [2][n][2][lanes]f64 = @splat(@splat(@splat(@splat(0))));
+            for (0..@min(2 * lanes, out.len - i)) |j| {
+                const start = @as(i64, @intCast((i + j) * hop)) - n / 2;
+                for (&z[0], w.hann, 0..) |*x, h, k| {
+                    const at = start + @as(i64, @intCast(k));
+                    x[j / lanes][j % lanes] = h * pcm[@intCast(if (at < 0) -at else @min(at, last - at))];
+                }
+            }
+            var re: [n / 2 + 1]V = undefined;
+            var im: [n / 2 + 1]V = undefined;
+            const f = w.transform(&z);
+            for (&re, &im, 0..) |*a, *b, k| {
+                const p = f[k];
+                const q = f[(n - k) % n];
+                const pr: V = p[0];
+                const pi: V = p[1];
+                const qr: V = q[0];
+                const qi: V = q[1];
+                const quarter: V = @splat(0.25);
+                a.* = quarter * ((pr + qr) * (pr + qr) + (pi - qi) * (pi - qi));
+                b.* = quarter * ((pi + qi) * (pi + qi) + (pr - qr) * (pr - qr));
+            }
+            for (0..mels) |m| {
+                const energy = w.filters.energy(&re, m) ++ w.filters.energy(&im, m);
+                for (out[i..@min(i + 2 * lanes, out.len)], energy[0..@min(2 * lanes, out.len - i)]) |*row, e| {
+                    row[m] = @log10(@as(f32, @floatCast(@max(e, 1e-10))));
+                    peak = @max(peak, row[m]);
+                }
+            }
+        }
+        for (out) |*row| for (row) |*x| {
+            x.* = (@max(x.*, peak - 8) + 4) / 4;
+        };
+    }
+
+    /// The transform of `z[0]` (`z[1]` is scratch), one Stockham pass a radix.
+    fn transform(w: *const Whisper, z: *[2][n][2][lanes]f64) *const [n][2][lanes]f64 {
+        var stride: usize = 1;
+        inline for (radices, 0..) |r, pass| {
+            const from = &z[pass % 2];
+            const to = &z[(pass + 1) % 2];
+            const m = n / stride / r;
+            for (0..m) |p| for (0..r) |k| {
+                var c: [r]V = undefined;
+                var s: [r]V = undefined;
+                for (&c, &s, 0..) |*cj, *sj, j| {
+                    const at = (stride * p * k + n / r * j * k) % n;
+                    cj.* = @splat(w.cos[at]);
+                    sj.* = @splat(w.sin[at]);
+                }
+                for (0..stride) |q| {
+                    var re: V = @splat(0);
+                    var im: V = @splat(0);
+                    inline for (0..r) |j| {
+                        const x = &from[q + stride * (p + m * j)];
+                        const xr: V = x[0];
+                        const xi: V = x[1];
+                        re += xr * c[j] - xi * s[j];
+                        im += xr * s[j] + xi * c[j];
+                    }
+                    to[q + stride * (r * p + k)] = .{ re, im };
+                }
+            };
+            stride *= r;
+        }
+        return &z[radices.len % 2];
     }
 };
 

@@ -7,6 +7,7 @@ const sdk = @import("../../sdk/root.zig");
 const config_fields = @import("../../sdk/media/config_fields.zig");
 const geometry_mod = @import("../minimax_h3/geometry.zig");
 const h3_bill = @import("../minimax_h3/config.zig");
+const pack_bytes = @import("../../sdk/media/pack_bytes.zig");
 
 pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .name = "minimax_h3_image",
@@ -103,10 +104,25 @@ pub fn requestRows(w: u32, h: u32, refs: []const [2]u32) u64 {
     return rows;
 }
 
+/// The DiT with its block linears as MXFP8 copies, its modulation weights freed.
+fn ditMxfp8(dir: *const abi.PackDir) u64 {
+    const file = pack_bytes.ditBytes(dir, false);
+    return pack_bytes.ditBytesAs(dir, .mxfp8) -| (file - h3_bill.ditResidentBytes(file, true));
+}
+
+/// `pack_bytes.fitsMxfp8` for a DiT that frees its modulation weights.
+pub fn fp8(dir: *const abi.PackDir, m: *const abi.Machine) bool {
+    return m.takesMxfp8() and pack_bytes.leavesForward(ditMxfp8(dir), m);
+}
+
+/// The DiT as a request holds it, as MXFP8 copies or as packed.
+pub fn ditResident(dir: *const abi.PackDir, m: *const abi.Machine, copies: bool) u64 {
+    return if (copies) ditMxfp8(dir) else h3_bill.ditResidentBytes(h3_bill.ditFileBytes(dir, m), true);
+}
+
 /// The staged plan's peak: the text encoder is freed before the DiT loads and the DiT before the VAE.
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
-    const dit = h3_bill.ditResidentBytes(h3_bill.ditFileBytes(dir, m), true);
-    return h3_bill.peakBytes(dir.fileBytes("text_encoder.safetensors"), dit, dir.fileBytes("image_vae.safetensors"), 0);
+    return h3_bill.peakBytes(dir.fileBytes("text_encoder.safetensors"), ditResident(dir, m, fp8(dir, m)), dir.fileBytes("image_vae.safetensors"), 0);
 }
 
 /// The step refuses a canvas that does not fit against live memory, by name (`h3_bill.plan`).
@@ -175,4 +191,22 @@ test "minimax_h3_image config: the staged peak bills the biggest stage" {
     const dit = h3_bill.ditResidentBytes(18_700_000_000, true);
     try testing.expectEqual(te, h3_bill.peakBytes(te, dit, 2_340_000_000, 0));
     try testing.expect(te < 16 * GB);
+}
+
+test "minimax_h3_image config: the DiT is billed as its MXFP8 copies where they load" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var dit = @import("../../sdk/testing/tensors.zig").Tensors.init(arena.allocator(), 1);
+    try dit.rand("blocks.0.attn.qkv_proj.weight", .{}, &.{ 192, 256 }, .BF16, 1);
+    try dit.rand("blocks.0.adaln_proj.linear.weight", .{}, &.{ 512, 64 }, .BF16, 1);
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "transformer.safetensors", .bytes = try dit.bytes() }} };
+    const dir = mem.packDir();
+    const file = dir.fileBytes("transformer.safetensors");
+    const kept = h3_bill.ditResidentBytes(file, true);
+    // The block linear alone converts; the modulation weights go as without it.
+    const copies = kept - 192 * 256 * 2 + 192 * 256 + 192 * 256 / 32;
+    const base = h3_bill.REQUEST_BASE_BYTES;
+    try testing.expectEqual(copies + base, billLoad(&dir, &.{ .mxfp8 = true, .gpu_working_set = copies * 2 }));
+    try testing.expectEqual(kept + base, billLoad(&dir, &.{ .mxfp8 = true, .gpu_working_set = copies }));
+    try testing.expectEqual(kept + base, billLoad(&dir, &.{ .gpu_working_set = copies * 2 }));
 }

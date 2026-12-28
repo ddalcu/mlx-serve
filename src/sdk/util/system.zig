@@ -367,7 +367,7 @@ pub fn underMemoryPressure(level: u32) bool {
 }
 
 /// Total physical RAM (hw.memsize on Darwin; /proc/meminfo on Linux). 0 on failure.
-fn hostTotalMemBytes() u64 {
+pub fn hostTotalMemBytes() u64 {
     if (comptime builtin.os.tag == .windows) return windowsMemStatus().ullTotalPhys;
     if (comptime !builtin.os.tag.isDarwin()) return linuxMemInfoKib("MemTotal:") * 1024;
     var total_mem: u64 = 0;

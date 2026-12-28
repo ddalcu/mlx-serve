@@ -102,10 +102,13 @@ test {
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");
+    _ = @import("host/plugin_ane_motion_test.zig");
     _ = @import("sdk/util/os_mutex.zig");
     _ = @import("sdk/util/crt.zig");
     _ = @import("sdk/util/large_page_allocator.zig");
     _ = @import("sdk/util/rtfmt.zig");
+    _ = @import("sdk/util/valkey_url.zig");
+    _ = @import("engines/mlx/cache/valkey_tier.zig");
     _ = @import("env.zig");
     _ = @import("sdk/util/win_io.zig");
     _ = @import("sdk/quant/gguf/claim.zig");
@@ -197,10 +200,11 @@ test {
     _ = @import("plugins/deepseek_v41/vision.zig");
     _ = @import("plugins/qwen3_5/minicpm_vision.zig");
     _ = @import("plugins/qwen3_5/minicpm_canvas.zig");
-    _ = @import("plugins/qwen3_asr/audio_tower.zig");
+    _ = @import("plugins/qwen3_asr/audio_tower_test.zig");
     _ = @import("plugins/qwen3_asr/forced_align.zig");
     _ = @import("plugins/nemotron_diarization/diarization.zig");
     _ = @import("host/api/audio/transcription.zig");
+    _ = @import("host/api/audio/motion.zig");
     _ = @import("host/api/speech.zig");
     _ = @import("sdk/vision/mrope.zig");
     _ = @import("engines/ane/engine.zig");

@@ -98,7 +98,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     if (!e.k.hasVoice(sp.voice)) return req.refuseFmt(.unsupported, "unknown voice", "unknown voice '{s}'; see /v1/models for the available voices", .{sp.voice});
     progress.report(progress.ctx, .{}, 0, 0);
     if (progress.boundary(progress.ctx)) return job.client_left;
-    const wav = e.k.synthesizeWav(sp.text, sp.voice, sp.speed, sp.seed) catch |err| return switch (err) {
+    const wav = e.k.synthesizeWav(sp.text, sp.voice, sp.speed, sp.seed, job.progressOf(progress)) catch |err| return switch (err) {
+        error.Cancelled => job.client_left,
         error.EmptyKokoroInput => bad("'input' has no speakable text"),
         else => job.failure(err, "synthesis failed"),
     };
@@ -286,3 +287,14 @@ test "kokoro plugin: a seeded job on the tiny pack is a deterministic WAV" {
 }
 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());
+
+test "kokoro plugin: a client that left stops a long input between its windows" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    // Several 30-phoneme windows; the first poll (before synthesis) finds the client still there.
+    const long: [20][7]u8 = @splat("hello. ".*);
+    const body = try std.fmt.allocPrint(arena.allocator(), "{{\"input\":\"{s}\",\"voice\":\"af_heart\"}}", .{std.mem.asBytes(&long)});
+    try pack.expectLeaves(body, &.{}, "", 1);
+}

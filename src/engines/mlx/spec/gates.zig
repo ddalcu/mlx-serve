@@ -133,13 +133,28 @@ pub fn specShouldReenable(committed: []const u32, generated_len: usize) bool {
 
 /// Decode plain in the batched group. Lifts for DFlash once the slot stops yielding —
 /// `specYieldTick` calls `rearmDflashAfterCompany` (plain rounds never extend the assistant
-/// context, so it re-seeds a fresh window); PLD's periodic re-enable check resumes on the
-/// serial path.
+/// context, so it re-seeds a fresh window) — and for DSpark (`rearmDsparkAfterCompany`); PLD's
+/// periodic re-enable check resumes on the serial path.
 pub fn yieldSpecToCompany(self: *Generator, mode: []const u8) void {
     if (self.spec_disabled_runtime) return;
     log.info("  {s}=disabled (company: decoding plain in the batched group)\n", .{mode});
     self.spec_disabled_runtime = true;
     self.spec_disable_reason = .company;
+}
+
+/// Back from the batched group after a `.company` yield. A batched plain tick leaves no pipeline; what a serial one left,
+/// the next tick drains (`nextDspark`). DeepSeek-V4.1's stages followed the plain steps and draft on. Inkling 2's drafter
+/// did not: its first round drafts nothing and its context starts anew. The text is exact either way. The policy's
+/// tick-to-tick watches start over: the overlap is no sample of theirs.
+pub fn rearmDsparkAfterCompany(self: *Generator) void {
+    std.debug.assert(self.spec_disabled_runtime and self.spec_disable_reason == .company);
+    self.spec_disabled_runtime = false;
+    self.spec_disable_reason = .none;
+    if (self.dspark_pol) |*pol| {
+        pol.plain_watch = null;
+        pol.timing_watch = null;
+    }
+    log.info("  dspark=re-armed (the company it decoded plain with has left)\n", .{});
 }
 
 /// DFlash runtime economics gate. Sticky within the request: once a

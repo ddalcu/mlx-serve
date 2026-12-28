@@ -4,6 +4,7 @@ const std = @import("std");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const chat_mod = @import("../chat/chat.zig");
 const log = @import("../../sdk/util/log.zig");
+const json_text = @import("../../sdk/util/json_text.zig");
 const model_registry_mod = @import("../registry/registry.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -270,6 +271,38 @@ test "detokenizeResponseJson escapes arbitrary token bytes (control-byte class)"
     const plain = try detokenizeResponseJson(allocator, "hello");
     defer allocator.free(plain);
     try testing.expectEqualStrings("{\"content\":\"hello\"}", plain);
+}
+
+test "Utf8Carry joins byte-fallback tokens into the character the buffered decode writes" {
+    const a = testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+    defer tok.deinit();
+    tok.byte_fallback_decode = true;
+    for ([_][]const u8{ "<0xF0>", "<0x9F>", "<0x98>", "<0x80>", "\xe2\x96\x81ok", "<0xC3>" }, 0..) |token, id| {
+        try tok.id_to_token.put(@intCast(id), token);
+    }
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(a);
+    // A whole character split over four tokens, then a run that never completes.
+    for ([_][]const u32{ &.{ 0, 1, 2, 3, 4 }, &.{ 5, 4 } }) |ids| {
+        got.clearRetainingCapacity();
+        var carry: Utf8Carry = .{};
+        for (ids) |id| {
+            const dec = try carry.decodeAppend(a, &lm, &tok, id, false, &buf);
+            try got.appendSlice(a, dec.text);
+        }
+        const want = try tok.decode(a, ids, false);
+        defer a.free(want);
+        // What the client reads: the JSON escaper replaces invalid bytes.
+        const sent = try json_text.utf8Sanitize(a, got.items);
+        defer a.free(sent);
+        try testing.expectEqualStrings(want, sent);
+    }
 }
 
 test "Utf8Carry ships the SentencePiece lead space like the buffered decode" {

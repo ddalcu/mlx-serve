@@ -398,16 +398,7 @@ struct MLXCoreApp: App {
 
                 Divider()
 
-                // DMG builds only — the MAS build can't detect or launch
-                // other apps' CLIs (same gate as the tray's Code button).
-                if BuildFeatures.current.cliLauncher {
-                    Button {
-                        launchClaudeCodeWithPicker(
-                            baseURL: appState.server.baseURL,
-                            serverBudget: appState.server.chatModelInfo?.agentBudget)
-                    } label: { Text("Launch Claude Code…")
-                        .font(.app(.body)) }
-                }
+                ToolsCodeLauncherMenu(appState: appState, server: appState.server)
 
                 // No .keyboardShortcut here: ⌃Space is registered as a GLOBAL
                 // Carbon hotkey (QuickLauncherController); a menu key
@@ -504,5 +495,27 @@ private struct DeleteChatCommand: View {
             .font(.app(.body)) }
             .keyboardShortcut(.delete, modifiers: [.command])
             .disabled(appState.chatDeletionTarget == nil)
+    }
+}
+
+private struct ToolsCodeLauncherMenu: View {
+    @ObservedObject var appState: AppState
+    @ObservedObject var server: ServerManager
+    @ObservedObject private var detector = CLILauncher.shared
+
+    var body: some View {
+        if BuildFeatures.current.cliLauncher {
+            Menu {
+                CLILauncherMenuItems(
+                    detector: detector,
+                    serverRunning: server.status == .running,
+                    openSandboxAgent: { appState.startTerminal(agentId: $0) },
+                    openHostCLI: { appState.startTerminal(hostCLI: $0) })
+            } label: { Text("Code Launcher")
+                .font(.app(.body)) }
+            .onChange(of: server.status) { _, status in
+                if status == .running { Task { await detector.refresh() } }
+            }
+        }
     }
 }

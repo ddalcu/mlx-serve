@@ -396,7 +396,11 @@ final class HFDirectLookupTests: XCTestCase {
 
         XCTAssertEqual(manager.downloads[repoId]?.status, .completed, manager.downloads[repoId]?.error ?? "")
         XCTAssertTrue(manager.isReady(repoId))
-        let local = manager.discoverLocalModels()
+        // Not the instance's own scan, which also reads this Mac's LM Studio and Hugging Face folders.
+        let local = DownloadManager.discoverLocalModels(DownloadManager.LocalScanInputs(
+            ownedRoots: [tempRoot], lmStudioRoot: nil, huggingFaceRoot: nil,
+            customRoot: nil, toolRoots: [], inFlightDirs: []
+        ))
         XCTAssertEqual(local.map(\.modelType), ["mistral_large5"])
         XCTAssertTrue(local[0].isChatPickable)
     }

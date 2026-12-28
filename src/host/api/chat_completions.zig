@@ -40,9 +40,11 @@ const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const messageReasoningFromObj = @import("../chat/reasoning/request.zig").messageReasoningFromObj;
 const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const splitNonStreamResponse = @import("../chat/reasoning/request.zig").splitNonStreamResponse;
+const StopWatch = @import("../chat/reasoning/request.zig").StopWatch;
 pub const splitConstrainedResponse = @import("../chat/reasoning/request.zig").splitConstrainedResponse;
 const armThinkBound = @import("../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../chat/reasoning/request.zig").armToolForce;
+const armToolNameWindow = @import("../chat/reasoning/request.zig").armToolNameWindow;
 const resolveReasoningProtocol = @import("../chat/reasoning/request.zig").resolveReasoningProtocol;
 const omittedMaxTokensDefault = @import("sampling.zig").omittedMaxTokensDefault;
 const launchMaxTokensDefault = @import("sampling.zig").launchMaxTokensDefault;
@@ -248,7 +250,7 @@ pub fn handleChatCompletions(
                             continue;
                         };
                         const n = media.images(img_slot).items.len;
-                        if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFromConfig(config))) image_decode_failed = true;
+                        if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFromConfig(config), &media.budget)) image_decode_failed = true;
                         for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
                     } else if (std.mem.eql(u8, ptype.string, "video_url")) {
                         // A video is, on the wire, an ordered array of already-
@@ -265,7 +267,7 @@ pub fn handleChatCompletions(
                             if (f == .string) frame_urls.append(allocator, f.string) catch continue;
                         }
                         const before = media.videos(vid_slot).items.len;
-                        appendVideoUrlContent(allocator, media.videos(vid_slot), frame_urls.items, visionPreprocFromConfig(config));
+                        appendVideoUrlContent(allocator, media.videos(vid_slot), frame_urls.items, visionPreprocFromConfig(config), &media.budget);
                         // The rate the client sampled the frames at (a plugin tower's timestamps read it).
                         if (vid_obj.object.get("fps")) |f| if (media.videos(vid_slot).items.len > before) {
                             const rate: f64 = switch (f) {
@@ -376,6 +378,11 @@ pub fn handleChatCompletions(
         });
     }
 
+    if (media.budget.refusal) |why| {
+        log.warn("POST /v1/chat/completions -> 400 ({s})\n", .{why});
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
+        return;
+    }
     if (image_decode_failed) {
         log.warn("POST /v1/chat/completions -> 400 (undecodable image)\n", .{});
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", IMAGE_DECODE_REJECT, 400);
@@ -960,6 +967,10 @@ pub fn handleChatCompletions(
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);
     if (tool_force) |*tf| sampling.tool_force = tf;
+    var name_arena = std.heap.ArenaAllocator.init(allocator);
+    defer name_arena.deinit();
+    var tool_window = armToolNameWindow(allocator, name_arena.allocator(), stream.io, lm, tok, if (has_tools) tools_json else null, &.{});
+    if (tool_window) |*w| sampling.tool_window = w;
     // One token per tick: no draft round can carry the turn past the forced opener.
     if (tool_force != null) {
         enable_pld = false;
@@ -1132,7 +1143,10 @@ fn handleNonStreamingGeneration(
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto or speech != null);
     // Propagates to `handleChatCompletions`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, logprobs_n, false, kv_quant_override, kv_attn_explicit, if (speech != null) .{ .speech = .{} } else if (rp.atomic.active()) .token_ids else .text, stream);
+    var watch = StopWatch.forChat(stop_sequences, rp, enable_thinking, has_tools, sampling);
+    defer watch.deinit(allocator);
+    // A spoken reply's frames are not its text.
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, logprobs_n, false, kv_quant_override, kv_attn_explicit, if (speech != null) .{ .speech = .{} } else if (rp.atomic.active()) .token_ids else .text, if (speech != null) null else &watch, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
     defer if (result.logprobs) |lps| {

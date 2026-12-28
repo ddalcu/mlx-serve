@@ -11,6 +11,7 @@ const err_name = @import("../../sdk/util/err_name.zig");
 const instr = @import("../metrics/metrics.zig");
 const testing = std.testing;
 const http_server = @import("server.zig");
+const topLevelValueStart = @import("request.zig").topLevelValueStart;
 
 const Conn = @import("conn.zig").Conn;
 const AdmissionBill = @import("../../abi/engine.zig").Bill;
@@ -274,52 +275,26 @@ pub fn sendGenerationError(allocator: std.mem.Allocator, stream: *Conn, err: any
 /// Extract a top-level JSON field's raw value from a JSON object body.
 /// Returns the raw substring for the field value (e.g., the array or object).
 pub fn extractJsonField(body: []const u8, field: []const u8) ?[]const u8 {
-    var level: usize = 0;
-    var pos: usize = 0;
-    while (pos < body.len) : (pos += 1) {
-        switch (body[pos]) {
-            '{', '[' => level += 1,
-            '}', ']' => level -|= 1,
-            else => {},
-        }
-        if (body[pos] != '"') continue;
-        const key_start = pos + 1;
-        var key_end = key_start;
-        while (key_end < body.len and body[key_end] != '"') : (key_end += 1) {
-            if (body[key_end] == '\\') key_end += 1;
-        }
-        if (key_end >= body.len) return null;
-        pos = key_end;
-        if (level != 1 or !std.mem.eql(u8, body[key_start..key_end], field)) continue;
+    const start = topLevelValueStart(body, field) orelse return null;
 
-        var i = key_end + 1;
-        while (i < body.len and (body[i] == ' ' or body[i] == '\n' or body[i] == '\r' or body[i] == '\t')) i += 1;
-        if (i >= body.len or body[i] != ':') continue;
-        i += 1;
-        while (i < body.len and (body[i] == ' ' or body[i] == '\n' or body[i] == '\r' or body[i] == '\t')) i += 1;
-        if (i >= body.len) return null;
-
-        // Now extract the value - find matching bracket/brace
-        const start = i;
-        const open = body[start];
-        const close: u8 = if (open == '[') ']' else if (open == '{') '}' else return null;
-        var depth: usize = 1;
-        var j = start + 1;
-        var in_string = false;
-        while (j < body.len and depth > 0) {
-            if (body[j] == '\\' and in_string) {
-                j += 1; // skip escaped char
-            } else if (body[j] == '"') {
-                in_string = !in_string;
-            } else if (!in_string) {
-                if (body[j] == open) depth += 1;
-                if (body[j] == close) depth -= 1;
-            }
-            j += 1;
+    // Find the matching bracket/brace.
+    const open = body[start];
+    const close: u8 = if (open == '[') ']' else if (open == '{') '}' else return null;
+    var depth: usize = 1;
+    var j = start + 1;
+    var in_string = false;
+    while (j < body.len and depth > 0) {
+        if (body[j] == '\\' and in_string) {
+            j += 1; // skip escaped char
+        } else if (body[j] == '"') {
+            in_string = !in_string;
+        } else if (!in_string) {
+            if (body[j] == open) depth += 1;
+            if (body[j] == close) depth -= 1;
         }
-        if (depth == 0) return body[start..j];
-        return null;
+        j += 1;
     }
+    if (depth == 0) return body[start..j];
     return null;
 }
 

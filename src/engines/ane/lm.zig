@@ -23,6 +23,7 @@ const dflash = @import("dflash.zig");
 const abi = @import("../../abi/engine.zig");
 
 pub const P = q35.P;
+pub const MAX_P = q35.MAX_P;
 const TP = q35.TP;
 pub const Arch = q35.Arch;
 const EntryKind = q35.EntryKind;
@@ -38,12 +39,18 @@ pub const Error = error{
 };
 
 /// Bytes a load of `arch` with `slots` engines holds at its top context: the int8 weights and each
-/// slot's fp16 KV (the gate's and the preflight's bill; the KV grows to it rung by rung).
+/// slot's fp16 KV (global layers at `top_context`, sliding layers at `arch.sliding_window`).
 pub fn loadBytes(arch: Arch, slots: u32) u64 {
-    var attn: u64 = 0;
-    for (0..arch.layers) |l| attn += @intFromBool(!arch.isLinear(@intCast(l)));
+    var full: u64 = 0;
+    var slide: u64 = 0;
+    for (0..arch.layers) |l| {
+        const li: u32 = @intCast(l);
+        if (arch.isLinear(li)) continue;
+        if (arch.isSliding(li)) slide += 1 else full += 1;
+    }
     const top_ctx: u64 = top_context;
-    return q35.modelBytes(arch) + @as(u64, @max(slots, 1)) * attn * 2 * arch.nkv * arch.hd * 2 * top_ctx;
+    const per_row: u64 = 2 * @as(u64, arch.nkv) * arch.hd * 2;
+    return q35.modelBytes(arch) + @as(u64, @max(slots, 1)) * per_row * (full * top_ctx + slide * arch.sliding_window);
 }
 
 /// The ladder's top rung: the most context a default load holds (`Model.maxPositions`).
@@ -75,30 +82,107 @@ pub const Options = struct {
     defined_vocab: u32 = 0,
 };
 
-/// The architecture of a dense qwen3_5 (`ModelConfig` spells every variant `qwen3_5_moe`) or Qwen3
-/// pack, or `UnsupportedArch`: experts, Hadamard-rotated (Prism) packs, embedding packs (no
-/// embeddings here) and other families.
+fn cfgStruct(comptime C: type) type {
+    return switch (@typeInfo(C)) {
+        .pointer => |p| p.child,
+        else => C,
+    };
+}
+
+fn fieldOr(cfg: anytype, comptime name: []const u8, default: anytype) @TypeOf(default) {
+    const T = cfgStruct(@TypeOf(cfg));
+    return if (@hasField(T, name)) @field(cfg, name) else default;
+}
+
+/// The architecture of a dense qwen3_5 (`ModelConfig` spells every variant `qwen3_5_moe`), Qwen3, or
+/// muse_glimmer pack, or `UnsupportedArch`: experts, Hadamard-rotated (Prism) packs, embedding packs
+/// (no embeddings here) and other families.
 pub fn archOf(cfg: anytype) Error!Arch {
+    const T = cfgStruct(@TypeOf(cfg));
     const qwen3 = std.mem.eql(u8, cfg.model_type, "qwen3");
-    if (!qwen3 and !std.mem.eql(u8, cfg.model_type, "qwen3_5_moe")) return error.UnsupportedArch;
+    const muse = std.mem.eql(u8, cfg.model_type, "muse_glimmer") or std.mem.eql(u8, cfg.model_type, "muse_glimmer_text");
+    if (!qwen3 and !muse and !std.mem.eql(u8, cfg.model_type, "qwen3_5_moe")) return error.UnsupportedArch;
     if (cfg.num_experts > 0 or cfg.hadamard_block != 0 or cfg.hasEmbeddingCapability()) return error.UnsupportedArch;
-    if (!qwen3 and (cfg.full_attention_interval == 0 or cfg.linear_num_value_heads == 0)) return error.UnsupportedArch;
+    if (muse) {
+        if (cfg.num_hidden_layers == 0 or cfg.num_hidden_layers > 128 or cfg.head_dim != 128) return error.UnsupportedArch;
+        const sw = fieldOr(cfg, "sliding_window", @as(u32, 0));
+        if (sw == 0 or sw > q35.KV_TILE) return error.UnsupportedArch;
+        if (!fieldOr(cfg, "has_explicit_layer_types", true)) return error.UnsupportedArch;
+        if (fieldOr(cfg, "global_head_dim", @as(u32, 0)) != 0 or
+            fieldOr(cfg, "num_kv_shared_layers", @as(u32, 0)) != 0 or
+            fieldOr(cfg, "attention_k_eq_v", false) or
+            fieldOr(cfg, "rope_scaling_factor", @as(f32, 1.0)) != 1.0)
+            return error.UnsupportedArch;
+        var global_mask: u128 = 0;
+        var no_rope_mask: u128 = 0;
+        if (@hasField(T, "layer_is_global")) {
+            for (0..cfg.num_hidden_layers) |i| if (cfg.layer_is_global[i]) {
+                global_mask |= @as(u128, 1) << @intCast(i);
+            };
+        }
+        if (@hasField(T, "layer_no_rope")) {
+            for (0..cfg.num_hidden_layers) |i| if (cfg.layer_no_rope[i]) {
+                no_rope_mask |= @as(u128, 1) << @intCast(i);
+            };
+        }
+        const local_theta = fieldOr(cfg, "rope_local_base_freq", @as(f32, 0));
+        if (local_theta > 0 and local_theta != cfg.rope_theta and (global_mask & ~no_rope_mask) != 0) return error.UnsupportedArch;
+        const post_eps = fieldOr(cfg, "post_norm_eps", @as(f32, 0));
+        const qk_sf = fieldOr(cfg, "qk_scale_factor", @as(f32, 0));
+        const out_mult = fieldOr(cfg, "output_multiplier", @as(f32, 0));
+        const a: Arch = .{
+            .hidden = cfg.hidden_size,
+            .ffn = cfg.intermediate_size,
+            .layers = cfg.num_hidden_layers,
+            .vocab = cfg.vocab_size,
+            .nk = 0,
+            .nv = 0,
+            .dk = 0,
+            .dv = 0,
+            .nh = cfg.num_attention_heads,
+            .nkv = cfg.num_key_value_heads,
+            .hd = cfg.head_dim,
+            .rot = cfg.head_dim,
+            .rope_theta = if (local_theta > 0) local_theta else cfg.rope_theta,
+            .eps = cfg.rms_norm_eps,
+            .full_interval = 1,
+            .tie = cfg.tie_word_embeddings,
+            .gate = false,
+            .post_eps = if (post_eps > 0) post_eps else cfg.rms_norm_eps,
+            .sandwich_norms = fieldOr(cfg, "norm_has_offset", true),
+            .qk_norm_weightless = fieldOr(cfg, "qk_norm_weightless", true),
+            .qk_scale_factor = if (qk_sf > 0) qk_sf else 1.0,
+            .separate_attn_gate = fieldOr(cfg, "attn_sigmoid_gate", true),
+            .normed_embeddings = fieldOr(cfg, "normed_embeddings", true),
+            .sliding_window = sw,
+            .global_layers = global_mask,
+            .no_rope_layers = no_rope_mask,
+            .output_multiplier = if (out_mult > 0) out_mult else 1.0,
+            .softcap = fieldOr(cfg, "final_logit_softcapping", @as(f32, 0)),
+        };
+        a.check() catch return error.UnsupportedArch;
+        return a;
+    }
+    const full_iv = fieldOr(cfg, "full_attention_interval", @as(u32, 0));
+    const lin_nv = fieldOr(cfg, "linear_num_value_heads", @as(u32, 0));
+    if (!qwen3 and (full_iv == 0 or lin_nv == 0)) return error.UnsupportedArch;
+    const prf = fieldOr(cfg, "partial_rotary_factor", @as(f32, 1.0));
     const a: Arch = .{
         .hidden = cfg.hidden_size,
         .ffn = cfg.intermediate_size,
         .layers = cfg.num_hidden_layers,
         .vocab = cfg.vocab_size,
-        .nk = cfg.linear_num_key_heads,
-        .nv = cfg.linear_num_value_heads,
-        .dk = cfg.linear_key_head_dim,
-        .dv = cfg.linear_value_head_dim,
+        .nk = fieldOr(cfg, "linear_num_key_heads", @as(u32, 0)),
+        .nv = lin_nv,
+        .dk = fieldOr(cfg, "linear_key_head_dim", @as(u32, 0)),
+        .dv = fieldOr(cfg, "linear_value_head_dim", @as(u32, 0)),
         .nh = cfg.num_attention_heads,
         .nkv = cfg.num_key_value_heads,
         .hd = cfg.head_dim,
-        .rot = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor),
+        .rot = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * prf),
         .rope_theta = cfg.rope_theta,
         .eps = cfg.rms_norm_eps,
-        .full_interval = if (qwen3) 1 else cfg.full_attention_interval,
+        .full_interval = if (qwen3) 1 else full_iv,
         .tie = cfg.tie_word_embeddings,
         .gate = !qwen3,
     };
@@ -116,18 +200,20 @@ fn cacheGroup(buf: []u8, dir: []const u8) [:0]const u8 {
 
 /// The compile-cache variant of a configuration: what decides the programs' text. Not the engine
 /// build: entries are keyed by the program itself, and a rebuild that still emits them restores them.
-fn cacheVariant(buf: []u8, lanes: u32, ctxs: []const u32, taps: []const u32) [:0]const u8 {
+fn cacheVariant(buf: []u8, lanes: u32, decode_rows: u32, ctxs: []const u32, taps: []const u32) [:0]const u8 {
     var h = std.hash.Wyhash.init(lanes);
     h.update(std.mem.sliceAsBytes(ctxs));
     h.update(std.mem.sliceAsBytes(taps));
+    if (decode_rows != P) h.update(std.mem.asBytes(&decode_rows));
     return std.fmt.bufPrintSentinel(buf, "{x:0>16}", .{h.final()}, 0) catch unreachable;
 }
 
 /// Lanes for a model on a Mac with `engines` Neural Engines: two split every layer when the shapes
 /// split and the model is not small (`q35.smallModel`): halving each engine's read then outweighs the
-/// wait between a layer's rounds.
+/// wait between a layer's rounds. Sandwich-norm packs (Muse) stay on one lane by default until two-lane
+/// execution is verified on a dual-ANE Ultra (`ANE_TEST_LANES=2` / explicit `Options.lanes = 2` still runs it).
 pub fn lanesFor(arch: Arch, engines: u32) u32 {
-    return if (engines >= 2 and arch.splits() and !q35.smallModel(arch)) 2 else 1;
+    return if (engines >= 2 and arch.splits() and !q35.smallModel(arch) and !arch.sandwich_norms) 2 else 1;
 }
 
 /// Run requests in order on this thread.
@@ -363,16 +449,20 @@ pub const Model = struct {
     head_parts: [2]u32,
     head_proc: [2]u32,
     head_raw_proc: [2]u32,
-    /// The weight-free prefill mixers over one lane's heads: `gdn_p64`, and per context the attention
-    /// cores over its history slices (`q35.ATT_SLICES`, shortest first); one load per (slot, lane).
+    /// The weight-free prefill mixers over one lane's heads: `gdn_p64`, `att_p64_slide` (when sliding),
+    /// and per context the global attention cores over its history slices (`q35.ATT_SLICES`, shortest first);
+    /// one load per (slot, lane).
     cores: rt.Program,
     gdn_core: u32,
+    att_slide_core: u32,
     att_core: [][q35.ATT_SLICES]u32,
     instances: u32,
-    /// The pack's DFlash2 drafter: its config, program, tensors (selector codebooks) and the target's
-    /// embedding row of its mask token. Null decodes one token per call.
+    /// The pack's DFlash2 drafter: its config, 1..MAX_PARTS programs, tensors (selector codebooks)
+    /// and the target's embedding row of its mask token. Null decodes one token per call.
     dcfg: ?dflash.Config = null,
-    dprog: ?rt.Program = null,
+    dpart_count: usize = 0,
+    dparts: [dflash.MAX_PARTS]dflash.Part = undefined,
+    dprogs: [dflash.MAX_PARTS]?rt.Program = @splat(null),
     dpack: ?*pack_mod.Pack = null,
     selector: dflash.Selector = undefined,
     mask_emb: []f32 = &.{},
@@ -400,7 +490,8 @@ pub const Model = struct {
         self.suppress_ids = try a.dupe(u32, opts.suppress_ids);
         self.defined_vocab = opts.defined_vocab;
         self.dcfg = null;
-        self.dprog = null;
+        self.dpart_count = 0;
+        self.dprogs = @splat(null);
         self.dpack = null;
         self.mask_emb = &.{};
         self.lanes = if (opts.lanes > 0) opts.lanes else lanesFor(arch, ane.aneInstanceCount(ane.chipBrand()));
@@ -426,9 +517,9 @@ pub const Model = struct {
         defer build_mu.unlock(io);
         var gb: [32]u8 = undefined;
         var vb: [32]u8 = undefined;
-        rt.cacheLineage(cacheGroup(&gb, dir), cacheVariant(&vb, self.lanes, self.ctxs, self.taps()));
+        rt.cacheLineage(cacheGroup(&gb, dir), cacheVariant(&vb, self.lanes, self.arch.decode_rows, self.ctxs, self.taps()));
         defer rt.cacheLineage("", "");
-        const starts = try q35.chunkStarts(a, arch, self.lanes, self.ctxs.len, self.taps());
+        const starts = try q35.chunkStarts(a, self.arch, self.lanes, self.ctxs.len, self.taps());
         self.chunks = starts.len;
         self.units = try a.alloc(UnitProg, self.chunks * self.lanes);
         _ = trace();
@@ -439,7 +530,7 @@ pub const Model = struct {
         const biggest = @max(q35.MAX_PROGRAM_BYTES, @as(u64, arch.vocab) * arch.hidden / self.lanes);
         const lanes: usize = @intCast(std.math.clamp(ane.totalMemBytes() / 8 / @max(biggest, 1), 1, @min(8, cpus)));
         const nunits = self.units.len;
-        const B = Build{ .model = self, .io = io, .pfx = pfx, .starts = starts, .threads = @max(1, cpus / lanes), .n = nunits + self.lanes + @as(usize, if (self.dcfg != null) 2 else 1), .progress = opts.progress };
+        const B = Build{ .model = self, .io = io, .pfx = pfx, .starts = starts, .threads = @max(1, cpus / lanes), .n = nunits + self.lanes + 1 + self.dpart_count, .progress = opts.progress };
         report(opts.progress, .load_total, @intCast(B.n));
         var build = B;
         const workers = try allocator.alloc(std.Thread, lanes - 1);
@@ -455,30 +546,36 @@ pub const Model = struct {
             for (self.units, 0..) |u, i| if (build.done[i]) u.prog.deinit();
             for (0..self.lanes) |l| if (build.done[nunits + l]) self.heads[l].deinit();
             if (build.done[nunits + self.lanes]) self.cores.deinit();
-            if (self.dcfg != null and build.done[nunits + self.lanes + 1]) self.dprog.?.deinit();
+            for (0..self.dpart_count) |p| if (build.done[nunits + self.lanes + 1 + p]) self.dprogs[p].?.deinit();
             return err;
         }
         errdefer {
             for (self.units) |u| u.prog.deinit();
             for (self.heads[0..self.lanes]) |h| h.deinit();
             self.cores.deinit();
-            if (self.dprog) |d| d.deinit();
+            for (0..self.dpart_count) |p| if (self.dprogs[p]) |d| d.deinit();
         }
         for (0..self.chunks) |ci| {
             const info = self.units[ci * self.lanes].info;
             self.weight_bytes += q35.unitBytes(arch, info.first, info.count, 1);
         }
         self.weight_bytes += @as(u64, arch.vocab) * (arch.hidden + 2);
-        if (self.dcfg) |dc| self.weight_bytes += dflash.programBytes(dc);
+        if (self.dcfg) |dc| for (self.dparts[0..self.dpart_count]) |pt| {
+            self.weight_bytes += dflash.partBytes(dc, pt);
+        };
         for (0..self.lanes) |l| {
             self.head_proc[l] = self.heads[l].function("head") catch return error.LoadFailed;
             self.head_raw_proc[l] = self.heads[l].function("head_raw") catch return error.LoadFailed;
         }
-        self.gdn_core = if (arch.hasLinear()) self.cores.function("gdn_p64") catch return error.LoadFailed else 0;
-        self.att_core = try a.alloc([q35.ATT_SLICES]u32, self.ctxs.len);
-        for (self.ctxs, self.att_core) |c, *procs| for (procs, 1..) |*pi, i| {
-            pi.* = self.cores.function(q35.attCoreName(&nb, c, @intCast(c * i / q35.ATT_SLICES)) catch unreachable) catch return error.LoadFailed;
-        };
+        self.gdn_core = if (self.arch.hasLinear()) self.cores.function("gdn_p64") catch return error.LoadFailed else 0;
+        self.att_slide_core = if (self.arch.hasSliding()) self.cores.function("att_p64_slide") catch return error.LoadFailed else 0;
+        self.att_core = if (self.arch.hasFullAttn()) blk: {
+            const ac = try a.alloc([q35.ATT_SLICES]u32, self.ctxs.len);
+            for (self.ctxs, ac) |c, *procs| for (procs, 1..) |*pi, i| {
+                pi.* = self.cores.function(q35.attCoreName(&nb, c, @intCast(c * i / q35.ATT_SLICES)) catch unreachable) catch return error.LoadFailed;
+            };
+            break :blk ac;
+        } else &.{};
         // Entries of this model the build did not use are an older engine's.
         rt.cacheSweep();
         const dt = @divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
@@ -565,20 +662,30 @@ pub const Model = struct {
                 log.info("[ane] prefill cores ready ({s}, {d:.1} s)\n", .{ if (m.cores.cacheHit()) "cached" else "compiled", m.cores.compileSeconds() });
                 return;
             }
-            if (i == nunits + m.lanes + 1) {
-                var prog = try dflash.Program.init(m.allocator, m.dcfg.?, m.dpack.?);
+            if (i >= nunits + m.lanes + 1) {
+                const p = i - (nunits + m.lanes + 1);
+                const part = m.dparts[p];
+                var prog = try dflash.Program.initPart(m.allocator, m.dcfg.?, m.dpack.?, part);
                 defer prog.deinit();
-                try dflash.build(&prog);
+                try dflash.buildPart(&prog, part);
                 try prog.fill(b.threads);
                 const out = try prog.take();
                 @memset(hb[0..m.instances], 0);
+                var nb: [24]u8 = undefined;
+                const dname: [:0]const u8 = if (m.dpart_count == 1)
+                    "drafter"
+                else
+                    std.fmt.bufPrintSentinel(&nb, "drafter{d}", .{p}, 0) catch unreachable;
                 var err: rt.ErrBuf = .{};
-                m.dprog = rt.Program.create("drafter", out.text, out.blob, hb[0..m.instances], &err) catch |e| {
-                    log.err("[ane] drafter: {s}\n", .{err.text()});
+                const compiled = rt.Program.create(dname, out.text, out.blob, hb[0..m.instances], &err) catch |e| {
+                    log.err("[ane] {s}: {s}\n", .{ dname, err.text() });
                     return e;
                 };
-                b.built(m.dprog.?);
-                log.info("[ane] drafter ready ({s}, {d:.1} s)\n", .{ if (m.dprog.?.cacheHit()) "cached" else "compiled", m.dprog.?.compileSeconds() });
+                b.mu.lockUncancelable(b.io);
+                m.dprogs[p] = compiled;
+                b.mu.unlock(b.io);
+                b.built(compiled);
+                log.info("[ane] {s} ready ({s}, {d:.1} s)\n", .{ dname, if (compiled.cacheHit()) "cached" else "compiled", compiled.compileSeconds() });
                 return;
             }
             if (i >= nunits) {
@@ -614,11 +721,16 @@ pub const Model = struct {
             const a = m.arena.allocator();
             const u = &m.units[i];
             u.prog = compiled;
-            u.info = .{ .first = info.first, .count = info.count, .gdn_j = try a.dupe(u32, info.gdn_j), .att_j = try a.dupe(u32, info.att_j) };
+            u.info = .{ .first = info.first, .count = info.count, .gdn_j = try a.dupe(u32, info.gdn_j), .att_j = try a.dupe(u32, info.att_j), .has_full = info.has_full };
             for ([_]*[]u32{ &u.pm, &u.po, &u.pf }) |list| list.* = try a.alloc(u32, count);
             if (m.fused()) {
-                u.dc = try a.alloc(u32, m.ctxs.len);
-                for (m.ctxs, u.dc) |c, *pi| pi.* = compiled.function(q35.decodeName(&nb, if (info.att_j.len > 0) c else 0)) catch return error.LoadFailed;
+                if (info.has_full) {
+                    u.dc = try a.alloc(u32, m.ctxs.len);
+                    for (m.ctxs, u.dc) |c, *pi| pi.* = compiled.function(q35.decodeName(&nb, c)) catch return error.LoadFailed;
+                } else {
+                    u.dc = try a.alloc(u32, 1);
+                    u.dc[0] = compiled.function(q35.decodeName(&nb, 0)) catch return error.LoadFailed;
+                }
             } else {
                 u.dm = try a.alloc([]u32, count);
                 u.df = try a.alloc(u32, count);
@@ -626,9 +738,10 @@ pub const Model = struct {
             for (0..count) |jj| {
                 const j: u32 = @intCast(jj);
                 const linear = std.mem.indexOfScalar(u32, info.gdn_j, j) != null;
+                const slide = A.isSliding(first + j);
                 if (!m.fused()) {
                     u.dm[jj] = try a.alloc(u32, m.ctxs.len);
-                    for (m.ctxs, u.dm[jj]) |c, *pi| pi.* = compiled.function(q35.roundName(&nb, .dm, j, if (linear) 0 else c)) catch return error.LoadFailed;
+                    for (m.ctxs, u.dm[jj]) |c, *pi| pi.* = compiled.function(q35.roundName(&nb, .dm, j, if (linear or slide) 0 else c)) catch return error.LoadFailed;
                     u.df[jj] = compiled.function(q35.roundName(&nb, .df, j, 0)) catch return error.LoadFailed;
                 }
                 for ([_]q35.Round{ .pm, .po, .pf }, [_][]u32{ u.pm, u.po, u.pf }) |r, list| list[jj] = compiled.function(q35.roundName(&nb, r, j, 0)) catch return error.LoadFailed;
@@ -655,13 +768,19 @@ pub const Model = struct {
         const a = self.arena.allocator();
         const json = std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ ddir, "config.json" }), a, .limited(1 << 20)) catch return error.NoDrafter;
         const dc = try dflash.parseConfig(a, json);
-        if (dc.block != P or dc.hidden != self.arch.hidden or dc.mask_token >= self.arch.vocab) return error.DrafterMismatch;
+        const want_rows = if (dc.block > 0 and dc.block <= MAX_P and (!self.arch.hasLinear() or self.arch.dv >= dc.block)) dc.block else self.arch.decode_rows;
+        if (dc.block != want_rows or dc.hidden != self.arch.hidden or dc.mask_token >= self.arch.vocab) return error.DrafterMismatch;
         for (dc.taps) |t| if (t + 1 >= self.arch.layers) return error.DrafterMismatch;
+        var parts: [dflash.MAX_PARTS]dflash.Part = undefined;
+        const nparts = try dflash.partPlan(dc, &parts);
         const dp = try pack_mod.Pack.open(io, self.allocator, ddir);
         errdefer dp.close();
         self.selector = try dflash.Selector.of(dp, self.arch.vocab, dc.rank);
         self.mask_emb = try a.alloc(f32, self.arch.hidden);
         self.embed.row(dc.mask_token, self.mask_emb);
+        self.arch.decode_rows = want_rows;
+        self.dparts = parts;
+        self.dpart_count = nparts;
         self.dpack = dp;
         self.dcfg = dc;
     }
@@ -670,7 +789,7 @@ pub const Model = struct {
         for (self.units) |u| u.prog.deinit();
         for (self.heads[0..self.lanes]) |h| h.deinit();
         self.cores.deinit();
-        if (self.dprog) |d| d.deinit();
+        for (0..self.dpart_count) |p| if (self.dprogs[p]) |d| d.deinit();
         if (self.dpack) |d| d.close();
         self.pack.close();
         self.arena.deinit();
@@ -716,9 +835,9 @@ const Buf = struct {
 fn rankOf(name: []const u8) u8 {
     const pairs = .{
         .{ "x", 4 },        .{ "y", 4 },     .{ "x0", 4 },           .{ "x1", 4 },       .{ "xo", 4 },          .{ "og", 4 },
-        .{ "qkv", 4 },      .{ "z", 4 },     .{ "a", 4 },            .{ "b", 4 },        .{ "cos", 2 },         .{ "sin", 2 },
-        .{ "mask", 2 },     .{ "oa", 2 },    .{ "gate", 2 },         .{ "conv_sel", 2 }, .{ "conv_sel_out", 2 }, .{ "commit", 3 },
-        .{ "commit_last", 3 }, .{ "valid", 3 }, .{ "q", 3 },
+        .{ "qkv", 4 },      .{ "z", 4 },     .{ "a", 4 },            .{ "b", 4 },        .{ "p", 4 },           .{ "cos", 2 },         .{ "sin", 2 },
+        .{ "mask", 2 },     .{ "smask", 2 }, .{ "oa", 2 },           .{ "gate", 2 },     .{ "conv_sel", 2 },    .{ "conv_sel_out", 2 },
+        .{ "commit", 3 },   .{ "commit_last", 3 }, .{ "valid", 3 },  .{ "q", 3 },
     };
     inline for (pairs) |p| if (std.mem.eql(u8, name, p[0])) return p[1];
     if (std.mem.startsWith(u8, name, "tap")) return 4;
@@ -733,6 +852,20 @@ fn ioDims(io: rt.Io, rank: u8, out: *[4]u32) []const u32 {
     const lanes = [4]u32{ io.batches, io.channels, io.height, io.width };
     @memcpy(out[0..rank], lanes[4 - rank ..]);
     return out[0..rank];
+}
+
+/// The engine's view of buffer `name` over `base`: the rank follows from the name.
+fn view(base: [*]u8, io: rt.Io, name: []const u8) rt.Error!rt.Tensor {
+    var d: [4]u32 = undefined;
+    return rt.Tensor.of(base, io, ioDims(io, rankOf(name), &d));
+}
+
+/// Position `p` of a [1, C, 1, W] residual or partial into the first `rows` positions of another.
+fn spreadRow(src: rt.Tensor, dst: rt.Tensor, p: u32, rows: u32) void {
+    for (0..src.dims[1]) |h| {
+        const v = src.f16At(&.{ 0, @intCast(h), 0, p }).*;
+        for (0..rows) |r| dst.f16At(&.{ 0, @intCast(h), 0, @intCast(r) }).* = v;
+    }
 }
 
 fn sameLayout(a: rt.Io, b: rt.Io) bool {
@@ -759,7 +892,7 @@ fn findBuf(list: []const *Buf, name: []const u8) ?*Buf {
 pub const Synced = struct { logits: []const f16, cached: usize };
 
 /// One speculative cycle's output: the accepted drafts, then the target's next token.
-pub const Cycle = struct { tokens: [P]u32, n: usize, accepted: usize };
+pub const Cycle = struct { tokens: [MAX_P]u32, n: usize, accepted: usize, drafted: usize = P - 1 };
 
 /// A call's rounds: every lane's requests (owned by the engine's request cache), cut into rounds
 /// by `ends` (round r runs requests [ends[r - 1], ends[r]) of each lane). Every lane finishes a
@@ -905,6 +1038,8 @@ pub const Engine = struct {
     tapbufs: [2]BufList = .{ .empty, .empty },
     shared: [2]BufList = .{ .empty, .empty },
     mask: [2]?*Buf = .{ null, null },
+    /// Sliding-window 2D masks: `[0]` decode `[decode_rows, W]`, `[1]` prefill `[TP, W]` (fixed across context rungs).
+    smask: [2]?*Buf = .{ null, null },
     /// Prefill: each lane's projections and core outputs.
     pf: [2]BufList = .{ .empty, .empty },
     /// Every request the plans run, built once per binding (a plan is a list of them).
@@ -975,7 +1110,7 @@ pub const Engine = struct {
         self.inv = try a.alloc(f64, A.rot / 2);
         ropeInv(self.inv, A.rot, A.rope_theta);
         self.scratch = try a.alloc(Cand, A.vocab);
-        self.rows = try a.alloc(f16, @as(usize, P) * A.vocab);
+        self.rows = try a.alloc(f16, @as(usize, A.decode_rows) * A.vocab);
         self.emb_scratch = try a.alloc(f32, A.hidden);
         const nu = model.units.len;
         self.st = try a.alloc([2]BufList, nu);
@@ -1011,18 +1146,39 @@ pub const Engine = struct {
     fn openDrafter(self: *Engine, dc: dflash.Config) !void {
         const m = self.model;
         const a = self.arena.allocator();
-        const dp = m.dprog.?;
-        const draft = try dflash.bind(a, dp, self.instance, dp.function("draft") catch return error.LoadFailed);
-        errdefer dflash.release(draft);
-        const ctx64 = try dflash.bind(a, dp, self.instance, dp.function("ctx64") catch return error.LoadFailed);
-        errdefer dflash.release(ctx64);
+        const np = m.dpart_count;
+        var drafts: [dflash.MAX_PARTS]dflash.Fn = undefined;
+        var ctx64s: [dflash.MAX_PARTS]dflash.Fn = undefined;
+        var bound_d: usize = 0;
+        var bound_c: usize = 0;
+        errdefer {
+            while (bound_c > 0) {
+                bound_c -= 1;
+                dflash.release(ctx64s[bound_c]);
+            }
+            while (bound_d > 0) {
+                bound_d -= 1;
+                dflash.release(drafts[bound_d]);
+            }
+        }
+        for (0..np) |p| {
+            const dp = m.dprogs[p].?;
+            const p0_d: ?dflash.Fn = if (p > 0) drafts[0] else null;
+            const prev_d: ?dflash.Fn = if (p > 0) drafts[p - 1] else null;
+            drafts[p] = try dflash.bindPart(a, dp, self.instance, dp.function("draft") catch return error.LoadFailed, p0_d, prev_d);
+            bound_d += 1;
+            const p0_c: ?dflash.Fn = if (p > 0) ctx64s[0] else null;
+            const prev_c: ?dflash.Fn = if (p > 0) ctx64s[p - 1] else null;
+            ctx64s[p] = try dflash.bindPart(a, dp, self.instance, dp.function("ctx64") catch return error.LoadFailed, p0_c, prev_c);
+            bound_c += 1;
+        }
         var o: usize = 0;
         for (0..m.lanes) |l| {
             var err: rt.ErrBuf = .{};
             var outs: [32]rt.SurfaceRef = undefined;
             for (self.logit_parts[o..][0..m.head_parts[l]], 0..) |b, i| outs[i] = b.surf.ref;
             o += m.head_parts[l];
-            try self.own(&self.head_raw, l, try m.heads[l].request(self.instance, m.head_raw_proc[l], &.{draft.surf("hidden", true)}, outs[0..m.head_parts[l]], &err));
+            try self.own(&self.head_raw, l, try m.heads[l].request(self.instance, m.head_raw_proc[l], &.{drafts[np - 1].surf("hidden", true)}, outs[0..m.head_parts[l]], &err));
         }
         try self.head_raw.cut(self.allocator, m.lanes);
         var nb: [16]u8 = undefined;
@@ -1031,10 +1187,11 @@ pub const Engine = struct {
             for (dc.taps, list.*) |l, *t| t.* = (findBuf(self.tapbufs[k].items, std.fmt.bufPrint(&nb, "tap{d}", .{l}) catch unreachable) orelse return error.LoadFailed).t;
         }
         self.feat = try a.alloc(f16, TP * @as(usize, dc.taps.len) * dc.hidden);
-        self.drafter = try dflash.Drafter.init(self.allocator, dc, draft, ctx64);
+        self.drafter = try dflash.Drafter.initParts(self.allocator, dc, m.dparts[0..np], drafts[0..np], ctx64s[0..np]);
     }
 
-    /// The KV history and both masks at context `ctx`, from the attention rounds' inputs.
+    /// The KV history and masks at context `ctx`, from the attention rounds' inputs.
+    /// Sliding-window buffers and `smask` are bound once and reused across context resizes.
     fn bindKv(self: *Engine, ctx: u32) !void {
         const m = self.model;
         self.dropCtxRequests();
@@ -1042,7 +1199,7 @@ pub const Engine = struct {
         for (m.units, 0..) |u, ui| for (u.info.att_j, 0..) |j, n| {
             // A fused unit's procedure reads every attention layer's history at once.
             if (m.fused() and n > 0) break;
-            const proc = if (m.fused()) u.dc[ci] else u.dm[j][ci];
+            const proc = if (m.fused()) u.dc[if (u.info.has_full) ci else 0] else u.dm[j][ci];
             for (0..u.prog.ioCount(proc, false)) |i| {
                 const io = try u.prog.io(proc, false, @intCast(i));
                 const name = io.nameSlice();
@@ -1050,6 +1207,8 @@ pub const Engine = struct {
                     _ = try self.listBuf(&self.kv[ui], io, name);
                 } else if (std.mem.eql(u8, name, "mask")) {
                     for (&self.mask) |*mk| _ = try self.slotBuf(mk, io, "mask");
+                } else if (std.mem.eql(u8, name, "smask")) {
+                    _ = try self.slotBuf(&self.smask[0], io, "smask");
                 }
             }
         };
@@ -1129,6 +1288,7 @@ pub const Engine = struct {
         }
         if (isKv(name)) return findBuf(self.kv[s.unit].items, name) orelse error.LoadFailed;
         if (std.mem.eql(u8, name, "mask")) return self.mask[k] orelse error.LoadFailed;
+        if (std.mem.eql(u8, name, "smask")) return self.slotBuf(&self.smask[k], io, "smask");
         if (std.mem.endsWith(u8, name, "_new")) return self.listBuf(&self.outs[s.unit][k], io, name);
         if (std.mem.eql(u8, name, "gate_in")) return self.listBuf(&self.pf[s.lane], io, "gate");
         for ([_][]const u8{ "qkv", "z", "a", "b", "q", "gate", "og", "oa" }) |pn| if (std.mem.eql(u8, name, pn)) return self.listBuf(&self.pf[s.lane], io, name);
@@ -1184,7 +1344,8 @@ pub const Engine = struct {
         if (ni > ins.len or no > outs.len) return error.LoadFailed;
         for (0..ni) |i| {
             const io = try prog.io(proc, false, @intCast(i));
-            if (isKv(io.nameSlice()) or std.mem.eql(u8, io.nameSlice(), "mask")) bound = true;
+            const nm = io.nameSlice();
+            if ((isKv(nm) and !self.isSlidingKv(s.unit, nm)) or std.mem.eql(u8, nm, "mask")) bound = true;
             ins[i] = try use(try self.resolve(s, io, false), io);
         }
         for (0..no) |i| {
@@ -1211,7 +1372,7 @@ pub const Engine = struct {
             const info = m.units[c * m.lanes].info;
             if (m.fused()) {
                 const s: Site = .{ .unit = c, .lane = 0, .kind = .decode, .round = c, .layer = info.first, .j = 0, .par = par, .fused = true };
-                try rs.add(self.allocator, 0, try self.request(m.units[c].prog, self.instance, m.units[c].dc[ci], s));
+                try rs.add(self.allocator, 0, try self.request(m.units[c].prog, self.instance, m.units[c].dc[if (info.has_full) ci else 0], s));
                 try rs.cut(self.allocator, 1);
                 continue;
             }
@@ -1248,12 +1409,14 @@ pub const Engine = struct {
                 const j: u32 = @intCast(jj);
                 const layer = info.first + j;
                 const linear = std.mem.indexOfScalar(u32, info.gdn_j, j) != null;
+                const slide = !linear and m.arch.isSliding(layer);
+                const core_proc = if (linear) m.gdn_core else if (slide) m.att_slide_core else m.att_core[ai][slice];
                 for (0..m.lanes) |l| {
                     const ui = c * m.lanes + l;
                     const u = m.units[ui];
                     const s: Site = .{ .unit = ui, .lane = @intCast(l), .kind = .prefill, .round = 2 * layer, .layer = layer, .j = j, .par = par };
                     try rs.add(self.allocator, l, try self.request(u.prog, self.instance, u.pm[jj], s));
-                    try rs.add(self.allocator, l, try self.coreRequest(s, if (linear) m.gdn_core else m.att_core[ai][slice], linear));
+                    try rs.add(self.allocator, l, try self.coreRequest(s, core_proc, linear, slide));
                     try rs.add(self.allocator, l, try self.request(u.prog, self.instance, u.po[jj], s));
                 }
                 try rs.cut(self.allocator, m.lanes);
@@ -1272,7 +1435,7 @@ pub const Engine = struct {
 
     /// A lane's mixer core for layer j of its unit: the cores name a layer's states, parameters and
     /// KV without its index.
-    fn coreRequest(self: *Engine, s: Site, proc: u32, linear: bool) !rt.Request {
+    fn coreRequest(self: *Engine, s: Site, proc: u32, linear: bool, sliding: bool) !rt.Request {
         const m = self.model;
         const key = keyOf(m.cores, self.instance * m.lanes + s.lane, proc, s);
         if (self.reqs.get(key)) |c| return c.req;
@@ -1312,7 +1475,7 @@ pub const Engine = struct {
             log.err("[ane] bind core: {s}\n", .{err.text()});
             return x;
         };
-        return self.remember(key, r, !linear);
+        return self.remember(key, r, !linear and !sliding);
     }
 
     fn isParam(name: []const u8) bool {
@@ -1364,6 +1527,14 @@ pub const Engine = struct {
         return true;
     }
 
+    fn kvLayerIndex(name: []const u8) u32 {
+        return std.fmt.parseInt(u32, name[1..], 10) catch unreachable;
+    }
+
+    fn isSlidingKv(self: *const Engine, unit: usize, name: []const u8) bool {
+        return isKv(name) and self.model.arch.isSliding(self.model.units[unit].info.first + kvLayerIndex(name));
+    }
+
     fn isState(name: []const u8) bool {
         const base = if (std.mem.endsWith(u8, name, "_out")) name[0 .. name.len - 4] else name;
         for ([_][]const u8{ "conv", "rec", "pend" }) |p| {
@@ -1377,8 +1548,7 @@ pub const Engine = struct {
         const b = try a.create(Buf);
         const surf = try rt.Surface.create(io.bytes());
         errdefer surf.release();
-        var d: [4]u32 = undefined;
-        b.* = .{ .name = try a.dupe(u8, name), .surf = surf, .io = io, .t = try rt.Tensor.of(surf.base, io, ioDims(io, rankOf(name), &d)) };
+        b.* = .{ .name = try a.dupe(u8, name), .surf = surf, .io = io, .t = try view(surf.base, io, name) };
         return b;
     }
 
@@ -1434,13 +1604,13 @@ pub const Engine = struct {
         for (self.part) |k| for (k) |l| for (l) |b| S.slot(b);
         for (self.zero) |b| S.slot(b);
         for (self.mask) |b| S.slot(b);
+        for (self.smask) |b| S.slot(b);
         for (self.tapbufs) |l| S.list(l.items);
         for (self.shared) |l| S.list(l.items);
         for (self.pf) |l| S.list(l.items);
         S.list(self.logit_parts);
         if (self.drafter) |*d| {
-            dflash.release(d.draft);
-            dflash.release(d.ctx64);
+            d.releaseFns();
             d.deinit();
         }
         self.fed.deinit(self.allocator);
@@ -1487,6 +1657,7 @@ pub const Engine = struct {
         for (self.tapbufs) |l| n += S.list(l.items);
         for (self.shared) |l| n += S.list(l.items);
         for (self.pf) |l| n += S.list(l.items);
+        for (self.smask) |b| n += S.slot(b);
         n += S.list(self.logit_parts);
         if (self.drafter) |*d| n += d.bufferBytes();
         return n;
@@ -1521,19 +1692,51 @@ pub const Engine = struct {
 
     // ── KV ──
 
-    /// Switch to another context of the ladder: new KV and mask buffers, rows [0, keep) moved.
+    /// Switch to another context of the ladder: new global KV and mask buffers, rows [0, keep) moved.
+    /// Sliding-window ring buffers stay pinned across all context transitions.
     fn resize(self: *Engine, ctx: u32) !void {
         const keep = @min(self.hi, ctx);
         const from = self.ctx;
-        const old_kv = try self.allocator.dupe(BufList, self.kv);
-        defer self.allocator.free(old_kv);
+        const old_kv = try self.allocator.alloc(BufList, self.kv.len);
+        @memset(old_kv, .empty);
+        defer {
+            for (old_kv) |*l| l.deinit(self.allocator);
+            self.allocator.free(old_kv);
+        }
+        // Pass 1 (fallible): record global KV buffers without mutating `self.kv`.
+        for (self.kv, old_kv, 0..) |cur, *old, ui| {
+            for (cur.items) |b| {
+                if (!self.isSlidingKv(ui, b.name)) try old.append(self.allocator, b);
+            }
+        }
+        // Pass 2 (infallible): compact pinned sliding buffers in place.
+        for (self.kv, 0..) |*cur, ui| {
+            var n: usize = 0;
+            for (cur.items) |b| {
+                if (self.isSlidingKv(ui, b.name)) {
+                    cur.items[n] = b;
+                    n += 1;
+                }
+            }
+            cur.items.len = n;
+        }
         const old_mask = self.mask;
-        for (self.kv) |*l| l.* = .empty;
         self.mask = .{ null, null };
         self.bindKv(ctx) catch |err| {
-            for (self.kv) |l| for (l.items) |b| b.surf.release();
+            for (self.kv, old_kv, 0..) |*cur, old, ui| {
+                var n: usize = 0;
+                for (cur.items) |b| {
+                    if (self.isSlidingKv(ui, b.name)) {
+                        cur.items[n] = b;
+                        n += 1;
+                    } else {
+                        b.surf.release();
+                    }
+                }
+                cur.items.len = n;
+                cur.appendSliceAssumeCapacity(old.items);
+            }
             for (self.mask) |b| if (b) |x| x.surf.release();
-            @memcpy(self.kv, old_kv);
             self.mask = old_mask;
             self.ctx = from;
             return err;
@@ -1557,9 +1760,10 @@ pub const Engine = struct {
         return false;
     }
 
-    /// Fresh DeltaNet states at position 0; `shrink` returns to the smallest (fastest) context.
+    /// Fresh DeltaNet states and sliding rings at position 0; `shrink` returns to the smallest (fastest) context.
     pub fn reset(self: *Engine, shrink: bool) void {
         for (self.st) |s| for (s[self.par].items) |b| b.t.zero();
+        for (self.kv, 0..) |l, ui| for (l.items) |b| if (self.isSlidingKv(ui, b.name)) b.t.zero();
         self.pos = 0;
         self.pending = 0;
         self.hi = 0;
@@ -1577,12 +1781,15 @@ pub const Engine = struct {
     // ── calls ──
 
     /// The embeddings of `ids` into every lane's first residual (padding rows repeat the last id).
+    /// Applies weight-less RMSNorm when `arch.normed_embeddings` (target trunk only; drafter reads raw rows).
     fn put(self: *Engine, kind: EntryKind, ids: []const u32, rows: u32) void {
-        const H = self.model.arch.hidden;
+        const A = self.model.arch;
+        const H = A.hidden;
         const k = @intFromEnum(kind);
         for (0..rows) |r| {
             const id = ids[@min(r, ids.len - 1)];
             self.model.embed.row(id, self.emb_scratch);
+            if (A.normed_embeddings) rmsNormInPlace(self.emb_scratch, A.eps);
             for (0..self.model.lanes) |l| {
                 const x = self.res[k][l][0].?.t;
                 for (0..H) |h| x.f16At(&.{ 0, @intCast(h), 0, @intCast(r) }).* = @floatCast(self.emb_scratch[h]);
@@ -1627,16 +1834,20 @@ pub const Engine = struct {
             const w = mb.t.dims[1];
             for (0..self.ctx) |i| mb.t.f16At(&.{ @intCast(i / w), @intCast(i % w) }).* = if (i < p0) 0 else -1e4;
         }
+        if (self.smask[@intFromEnum(kind)]) |smb| {
+            fillSlideMask(smb.t, p0, n, rows, self.model.arch.sliding_window);
+        }
     }
 
-    /// Up to P tokens at `pos` through the decode rounds; returns after the head ran (rows = ids).
+    /// Up to `decode_rows` tokens at `pos` through the decode rounds; returns after the head ran (rows = ids).
     pub fn call(self: *Engine, ids: []const u32) !void {
-        std.debug.assert(ids.len > 0 and ids.len <= P);
+        const dr = self.model.arch.decode_rows;
+        std.debug.assert(ids.len > 0 and ids.len <= dr);
         const n: u32 = @intCast(ids.len);
         if (!try self.fit(self.pos + n)) return error.ContextFull;
         const t0 = if (trace()) std.Io.Timestamp.now(self.io, .awake) else undefined;
-        self.put(.decode, ids, P);
-        self.common(.decode, self.pos, n, P, self.pending);
+        self.put(.decode, ids, dr);
+        self.common(.decode, self.pos, n, dr, self.pending);
         if (trace()) log.info("[ane-trace] prep {d:.2} ms\n", .{@as(f64, @floatFromInt(t0.untilNow(self.io, .awake).nanoseconds)) / 1e6});
         try self.runRounds(try self.plan(self.model.ctxIndex(self.ctx), self.par));
         try self.runRounds(&self.head_round);
@@ -1668,15 +1879,12 @@ pub const Engine = struct {
         self.hi = @max(self.hi, self.pos);
         if (!logits) return &.{};
         // The head reads the decode rounds' last residual and partials: the last real row, in every row.
-        const H = self.model.arch.hidden;
+        const dr = self.model.arch.decode_rows;
         const R = 2 * self.model.arch.layers;
         const HR = self.model.headRound();
         for (0..self.model.lanes) |l| {
             for ([_]*Buf{ self.res[1][l][R % 2].?, self.part[1][l][(R + 1) % 2].? }, [_]*Buf{ self.res[0][l][HR % 2].?, self.part[0][l][(HR + 1) % 2].? }) |src, dst| {
-                for (0..H) |h| {
-                    const v = src.t.f16At(&.{ 0, @intCast(h), 0, n - 1 }).*;
-                    for (0..P) |r| dst.t.f16At(&.{ 0, @intCast(h), 0, @intCast(r) }).* = v;
-                }
+                spreadRow(src.t, dst.t, n - 1, dr);
             }
         }
         try self.runRounds(&self.head_round);
@@ -1684,37 +1892,41 @@ pub const Engine = struct {
     }
 
     /// Row r of the last head call's logits. The head writes them channel-major (one 64-byte line of
-    /// P values per vocabulary entry); the first read gathers every row in one pass.
+    /// `decode_rows` values per vocabulary entry); the first read gathers every row in one pass.
     pub fn logitsRow(self: *Engine, r: usize) []const f16 {
         const V = self.model.arch.vocab;
+        const dr = self.model.arch.decode_rows;
         if (!self.rows_ready) {
             for (self.logit_parts, self.part_start) |b, o| {
                 const n = b.t.dims[1];
                 const pitch = b.t.strides[1];
                 for (0..n) |v| {
                     const line: [*]align(1) const f16 = @ptrCast(b.t.base + v * pitch);
-                    for (0..P) |row| self.rows[row * V + o + v] = line[row];
+                    for (0..dr) |row| self.rows[row * V + o + v] = line[row];
                 }
             }
-            for (0..P) |row| suppress(self.rows[row * V ..][0..V], self.model.suppress_ids, self.model.defined_vocab);
+            for (0..dr) |row| suppress(self.rows[row * V ..][0..V], self.model.suppress_ids, self.model.defined_vocab);
             self.rows_ready = true;
         }
         return self.rows[r * V ..][0..V];
     }
 
-    /// Accepted K / V rows of the last call of `kind` into the cache at [p0, p0 + count).
+    /// Accepted K / V rows of the last call of `kind` into the cache at [p0, p0 + count) (mod W for sliding layers).
     fn appendRows(self: *Engine, kind: EntryKind, p0: u32, count: u32) void {
         if (count == 0) return;
         const k = @intFromEnum(kind);
         var key: [16]u8 = undefined;
         const hd = self.model.arch.hd;
+        const W = self.model.arch.sliding_window;
         for (self.model.units, 0..) |u, ui| for (u.info.att_j) |j| {
+            const slide = self.model.arch.isSliding(u.info.first + j);
             const kn = findBuf(self.outs[ui][k].items, std.fmt.bufPrint(&key, "k{d}_new", .{j}) catch unreachable).?.t;
             const vn = findBuf(self.outs[ui][k].items, std.fmt.bufPrint(&key, "v{d}_new", .{j}) catch unreachable).?.t;
             const kh: Hist = .{ .t = findBuf(self.kv[ui].items, std.fmt.bufPrint(&key, "k{d}", .{j}) catch unreachable).?.t, .keys = true };
             const vh: Hist = .{ .t = findBuf(self.kv[ui].items, std.fmt.bufPrint(&key, "v{d}", .{j}) catch unreachable).?.t, .keys = false };
             for (0..kh.t.dims[1]) |h| for (0..count) |r| {
-                const t: u32 = p0 + @as(u32, @intCast(r));
+                const pos: u32 = p0 + @as(u32, @intCast(r));
+                const t: u32 = if (slide) pos % W else pos;
                 const hh: u32 = @intCast(h);
                 const rr: u32 = @intCast(r);
                 const krow = kn.row(f16, &.{ hh, rr, 0 });
@@ -1724,16 +1936,17 @@ pub const Engine = struct {
         };
     }
 
-    /// Prompt tokens from `pos`: prefill blocks while more than P remain, then decode calls.
+    /// Prompt tokens from `pos`: prefill blocks while more than `decode_rows` remain, then decode calls.
     /// Returns the last token's logits row. Positions from `ingest_from` on also go into the
     /// drafter's context (its window only sees the last W + R rows before the prompt's end).
     pub fn feed(self: *Engine, ids: []const u32, stop: ?*const std.atomic.Value(bool), ingest_from: ?u32) ![]const f16 {
+        const dr = self.model.arch.decode_rows;
         var i: usize = 0;
         var out: []const f16 = &.{};
         while (i < ids.len) {
             if (stop) |s| if (s.load(.acquire)) return error.Cancelled;
             const r = ids.len - i;
-            if (r > P) {
+            if (r > dr) {
                 const blk = @min(r, TP);
                 const p0 = self.pos;
                 out = try self.prefillBlock(ids[i .. i + blk], blk == r);
@@ -1743,7 +1956,7 @@ pub const Engine = struct {
                 i += blk;
                 if (self.cache != null and self.pos >= self.next_cp) self.checkpoint();
             } else {
-                const n: u32 = @intCast(@min(r, P));
+                const n: u32 = @intCast(@min(r, dr));
                 try self.call(ids[i .. i + n]);
                 out = self.logitsRow(n - 1);
                 if (self.ingesting(self.pos, n, ingest_from)) try self.ingest(self.features(.decode, n), self.pos, n, ingest_from.?);
@@ -1805,15 +2018,16 @@ pub const Engine = struct {
 
     fn cycleOnce(self: *Engine, anchor: u32, s: Sampling, rng: std.Random, eos: []const u32) !Cycle {
         const d = &self.drafter.?;
+        const dr = self.model.arch.decode_rows;
         const p = self.pos;
-        if (!try self.fit(p + P)) return error.ContextFull;
-        var ids: [P]u32 = undefined;
+        if (!try self.fit(p + dr)) return error.ContextFull;
+        var ids: [MAX_P]u32 = undefined;
         ids[0] = anchor;
-        try self.propose(d, anchor, p, ids[1..P]);
-        try self.call(ids[0..P]);
+        try self.propose(d, anchor, p, ids[1..dr]);
+        try self.call(ids[0..dr]);
         var k: usize = 0;
         var nxt: ?u32 = null;
-        while (k < P - 1) : (k += 1) {
+        while (k < dr - 1) : (k += 1) {
             const dk = ids[k + 1];
             if (verifyDraft(self.logitsRow(k), dk, s, rng, self.scratch)) |t| {
                 nxt = t;
@@ -1824,21 +2038,22 @@ pub const Engine = struct {
                 break;
             }
         }
-        const next = nxt orelse sample(self.logitsRow(P - 1), s, rng, self.scratch);
+        const next = nxt orelse sample(self.logitsRow(dr - 1), s, rng, self.scratch);
         const committed: u32 = @intCast(k + 1);
         try d.addContext(self.features(.decode, committed), p, committed);
         self.accept(committed);
         try self.fed.appendSlice(self.allocator, ids[0..committed]);
-        var out: Cycle = .{ .tokens = undefined, .n = k + 1, .accepted = k };
+        var out: Cycle = .{ .tokens = undefined, .n = k + 1, .accepted = k, .drafted = dr - 1 };
         @memcpy(out.tokens[0..k], ids[1 .. k + 1]);
         out.tokens[k] = next;
         return out;
     }
 
-    /// Draft P - 1 tokens after `anchor` at position p: the drafter block, the head over its rows,
+    /// Draft `decode_rows - 1` tokens after `anchor` at position p: the drafter block, the head over its rows,
     /// each row's top-16 candidates walked through the selector.
     fn propose(self: *Engine, d: *dflash.Drafter, anchor: u32, p: u32, out: []u32) !void {
         const m = self.model;
+        const dr = m.arch.decode_rows;
         const t0 = if (trace()) std.Io.Timestamp.now(self.io, .awake) else undefined;
         m.embed.row(anchor, self.emb_scratch);
         try d.block(p, self.emb_scratch, m.mask_emb);
@@ -1850,13 +2065,13 @@ pub const Engine = struct {
             @as(f64, @floatFromInt(t2.durationTo(t1).nanoseconds)) / -1e6,
             @as(f64, @floatFromInt(t2.untilNow(self.io, .awake).nanoseconds)) / 1e6,
         });
-        var cand: [P][dflash.TOP_K]u32 = undefined;
-        var unary: [P][dflash.TOP_K]f32 = undefined;
-        var hp_rows: [P][]f32 = undefined;
+        var cand: [MAX_P][dflash.TOP_K]u32 = undefined;
+        var unary: [MAX_P][dflash.TOP_K]f32 = undefined;
+        var hp_rows: [MAX_P][]f32 = undefined;
         const rank = d.cfg.rank;
-        const hp_buf = try self.allocator.alloc(f32, rank * P);
+        const hp_buf = try self.allocator.alloc(f32, rank * dr);
         defer self.allocator.free(hp_buf);
-        const steps = P - 1;
+        const steps = dr - 1;
         for (0..steps) |i| {
             const top = topK(self.logitsRow(i + 1), dflash.TOP_K, self.scratch);
             for (top, 0..) |c, j| {
@@ -1866,7 +2081,7 @@ pub const Engine = struct {
             hp_rows[i] = hp_buf[i * rank ..][0..rank];
             d.hp(i + 1, hp_rows[i]);
         }
-        var hp_const: [P][]const f32 = undefined;
+        var hp_const: [MAX_P][]const f32 = undefined;
         for (0..steps) |i| hp_const[i] = hp_rows[i];
         dflash.walk(anchor, rank, cand[0..steps], unary[0..steps], hp_const[0..steps], m.selector.pred, m.selector.succ, out);
     }
@@ -1884,7 +2099,8 @@ pub const Engine = struct {
     /// checkpoint when that reaches further, else start over. Returns the last prompt token's logits
     /// and how many prompt tokens were already in the state. A cancelled sync leaves the state reset.
     pub fn sync(self: *Engine, prompt: []const u32, stop: ?*const std.atomic.Value(bool)) !Synced {
-        const from: ?u32 = if (self.drafter) |d| @intCast(prompt.len -| (d.cfg.window + dflash.R)) else null;
+        const dr = self.model.arch.decode_rows;
+        const from: ?u32 = if (self.drafter) |d| @intCast(prompt.len -| (d.cfg.window + d.cfg.ingestRows())) else null;
         const n = self.fed.items.len;
         var start: usize = if (n > 0 and prompt.len > n and std.mem.eql(u32, self.fed.items, prompt[0..n])) n else 0;
         if (self.cache) |c| {
@@ -1902,9 +2118,9 @@ pub const Engine = struct {
         if (start == 0) self.reset(true);
         const cached = start;
         self.gauge(.todo, prompt.len - start);
-        // A checkpoint before the prompt's last P tokens: a chat's next turn renders this turn's
+        // A checkpoint before the prompt's last `decode_rows` tokens: a chat's next turn renders this turn's
         // generation prompt differently, so the prefix it shares ends about there.
-        const turn = prompt.len -| P;
+        const turn = prompt.len -| dr;
         if (self.cache != null and turn > start) {
             _ = self.feed(prompt[start..turn], stop, from) catch |err| return self.dropState(err);
             self.checkpoint();
@@ -1990,16 +2206,18 @@ pub const Engine = struct {
 
     fn kvLen(self: *const Engine, rows: u32) usize {
         var len: usize = 0;
-        for (self.kv) |l| for (l.items) |b| {
+        for (self.kv, 0..) |l, ui| for (l.items) |b| {
+            if (self.isSlidingKv(ui, b.name)) continue;
             len += Hist.of(b).len(rows);
         };
         return len;
     }
 
-    /// KV rows [a, b) of every attention layer into `buf` (`out`) or back from it.
+    /// Global KV rows [a, b) of every non-sliding attention layer into `buf` (`out`) or back from it.
     fn moveKv(self: *Engine, a: u32, b: u32, buf: []u8, out: bool) void {
         var o: usize = 0;
-        for (self.kv) |l| for (l.items) |kb| {
+        for (self.kv, 0..) |l, ui| for (l.items) |kb| {
+            if (self.isSlidingKv(ui, kb.name)) continue;
             const h = Hist.of(kb);
             const len = h.len(b - a);
             h.move(a, b, buf[o..][0..len], out);
@@ -2007,12 +2225,15 @@ pub const Engine = struct {
         };
     }
 
-    /// The pending count and the DeltaNet states (dense, in their surfaces' layout), then the
-    /// drafter's context when it holds any.
+    /// The pending count, DeltaNet states, and sliding-window ring surfaces (in their surfaces' layout),
+    /// then the drafter's context when it holds any.
     fn stateLen(self: *const Engine) usize {
         var len: usize = @sizeOf(u32);
         for (self.st) |s| for (s[self.par].items) |b| {
             len += b.surf.bytes;
+        };
+        for (self.kv, 0..) |l, ui| for (l.items) |b| {
+            if (self.isSlidingKv(ui, b.name)) len += b.surf.bytes;
         };
         if (self.drafter) |*d| if (d.hasContext()) {
             len += d.snapLen();
@@ -2027,6 +2248,10 @@ pub const Engine = struct {
             @memcpy(out[o..][0..b.surf.bytes], b.surf.base[0..b.surf.bytes]);
             o += b.surf.bytes;
         };
+        for (self.kv, 0..) |l, ui| for (l.items) |b| if (self.isSlidingKv(ui, b.name)) {
+            @memcpy(out[o..][0..b.surf.bytes], b.surf.base[0..b.surf.bytes]);
+            o += b.surf.bytes;
+        };
         if (self.drafter) |*d| if (o < out.len) d.save(out[o..]);
     }
 
@@ -2037,9 +2262,39 @@ pub const Engine = struct {
             @memcpy(b.surf.base[0..b.surf.bytes], in[o..][0..b.surf.bytes]);
             o += b.surf.bytes;
         };
+        for (self.kv, 0..) |l, ui| for (l.items) |b| if (self.isSlidingKv(ui, b.name)) {
+            @memcpy(b.surf.base[0..b.surf.bytes], in[o..][0..b.surf.bytes]);
+            o += b.surf.bytes;
+        };
         if (self.drafter) |*d| if (o < in.len) try d.load(in[o..]) else d.reset();
     }
 };
+
+/// Weight-less f32 RMSNorm in place (`x /= sqrt(mean(x^2) + eps)`), used for `Arch.normed_embeddings`.
+pub fn rmsNormInPlace(xs: []f32, eps: f32) void {
+    var ss: f64 = 0;
+    for (xs) |v| ss += @as(f64, v) * @as(f64, v);
+    const inv: f32 = @floatCast(1.0 / @sqrt(ss / @as(f64, @floatFromInt(xs.len)) + @as(f64, eps)));
+    for (xs) |*v| v.* *= inv;
+}
+
+/// 2D sliding-window ring mask `[rows, W]` for a block of `n` real tokens starting at `p0`.
+/// Ring slot `s` holds key position `p` in `[p0 - min(p0, W), p0)` with `p % W == s`; visible iff `q - p < W`.
+pub fn fillSlideMask(m: rt.Tensor, p0: u32, n: u32, rows: u32, W: u32) void {
+    for (0..rows) |r| {
+        const q = rowPos(p0, n, @intCast(r));
+        const row = m.row(f16, &.{ @intCast(r), 0 });
+        for (0..W) |s| {
+            const ss: u32 = @intCast(s);
+            if (p0 == 0 or (p0 <= W and ss >= p0)) {
+                row[s] = -1e4;
+            } else {
+                const p: u32 = if (p0 <= W) ss else ((p0 - 1 - ss) / W) * W + ss;
+                row[s] = if (q - p < W) 0 else -1e4;
+            }
+        }
+    }
+}
 
 /// A KV history buffer: keys (tile, head, dim, position) or values (tile, head, position, dim);
 /// history position p lives in tile p / width at p % width (`q35.histShape`).
@@ -2225,6 +2480,105 @@ test "arch: qwen3_5 and qwen3 dense packs; experts and Hadamard packs are refuse
     try testing.expect(q3.splits());
     // Qwen3-Embedding is a qwen3 pack too; embeddings stay on the GPU.
     try testing.expectError(error.UnsupportedArch, archOf(Cfg{ .model_type = "qwen3", .full_attention_interval = 0, .linear_num_value_heads = 0, .embedding = true }));
+}
+
+test "arch: muse_glimmer sets sliding window, NoPE global layers, sandwich norms, and 910 MiB/slot KV bill" {
+    var layer_is_global: [128]bool = @splat(false);
+    var layer_no_rope: [128]bool = @splat(false);
+    for (0..52) |i| if ((i + 1) % 4 == 0) {
+        layer_is_global[i] = true;
+        layer_no_rope[i] = true;
+    };
+    const MuseCfg = struct {
+        model_type: []const u8 = "muse_glimmer",
+        num_experts: u32 = 0,
+        hadamard_block: u32 = 0,
+        hidden_size: u32 = 6656,
+        intermediate_size: u32 = 19968,
+        num_hidden_layers: u32 = 52,
+        vocab_size: u32 = 202048,
+        num_attention_heads: u32 = 32,
+        num_key_value_heads: u32 = 2,
+        head_dim: u32 = 128,
+        rope_theta: f32 = 500000.0,
+        rope_local_base_freq: f32 = 500000.0,
+        rms_norm_eps: f32 = 1e-5,
+        post_norm_eps: f32 = 1e-8,
+        qk_scale_factor: f32 = 3.87,
+        output_multiplier: f32 = 0.19611613513818404,
+        final_logit_softcapping: f32 = 20.0,
+        sliding_window: u32 = 2048,
+        tie_word_embeddings: bool = false,
+        norm_has_offset: bool = true,
+        qk_norm_weightless: bool = true,
+        attn_sigmoid_gate: bool = true,
+        normed_embeddings: bool = true,
+        has_explicit_layer_types: bool = true,
+        global_head_dim: u32 = 0,
+        num_kv_shared_layers: u32 = 0,
+        attention_k_eq_v: bool = false,
+        rope_scaling_factor: f32 = 1.0,
+        layer_is_global: [128]bool,
+        layer_no_rope: [128]bool,
+        fn hasEmbeddingCapability(_: @This()) bool {
+            return false;
+        }
+    };
+    const base: MuseCfg = .{ .layer_is_global = layer_is_global, .layer_no_rope = layer_no_rope };
+    const a = try archOf(&base);
+    try testing.expect(!a.hasLinear() and a.hasSliding() and a.hasFullAttn());
+    try testing.expect(a.isSliding(0) and !a.isSliding(3) and !a.isNoRope(0) and a.isNoRope(3));
+    try testing.expect(a.sandwich_norms and a.separate_attn_gate and a.qk_norm_weightless and a.normed_embeddings);
+    try testing.expectEqual(P, a.decode_rows);
+    try testing.expect(a.splits());
+    try testing.expectEqual(@as(u32, 1), lanesFor(a, 2));
+    // 13 full layers @ 64K (832 MiB) + 39 sliding layers @ 2048 (78 MiB) = 910 MiB per slot.
+    try testing.expectEqual(@as(u64, 910) << 20, loadBytes(a, 2) - loadBytes(a, 1));
+    // Unsupported muse variants are refused.
+    for ([_]MuseCfg{
+        .{ .layer_is_global = layer_is_global, .layer_no_rope = layer_no_rope, .head_dim = 256 },
+        .{ .layer_is_global = layer_is_global, .layer_no_rope = layer_no_rope, .sliding_window = 0 },
+        .{ .layer_is_global = layer_is_global, .layer_no_rope = layer_no_rope, .sliding_window = q35.KV_TILE + 1 },
+        .{ .layer_is_global = layer_is_global, .layer_no_rope = layer_no_rope, .num_experts = 8 },
+        .{ .layer_is_global = layer_is_global, .layer_no_rope = layer_no_rope, .has_explicit_layer_types = false },
+        .{ .layer_is_global = layer_is_global, .layer_no_rope = layer_no_rope, .global_head_dim = 256 },
+        .{ .layer_is_global = layer_is_global, .layer_no_rope = layer_no_rope, .rope_scaling_factor = 2.0 },
+    }) |bad| try testing.expectError(error.UnsupportedArch, archOf(&bad));
+}
+
+test "fillSlideMask: exact per-row visibility before and after ring wrap" {
+    const W: u32 = 4;
+    var buf: [4 * 8]u8 align(2) = @splat(0);
+    const m: rt.Tensor = .{ .base = &buf, .dtype = .fp16, .rank = 2, .dims = .{ 3, W, 1, 1 }, .strides = .{ 8, 2, 0, 0 }, .bytes = buf.len };
+    const expectRow = struct {
+        fn check(expected: [W]f16, actual: []align(1) const f16) !void {
+            try testing.expectEqual(expected.len, actual.len);
+            for (expected, actual) |e, a| try testing.expectEqual(e, a);
+        }
+    }.check;
+    // Before wrap: p0 = 2 (slots 0, 1 valid; 2, 3 empty), block of 3 rows at positions 2, 3, 4.
+    fillSlideMask(m, 2, 3, 3, W);
+    // Row 0 (pos 2): sees 0, 1. Row 1 (pos 3): sees 0, 1. Row 2 (pos 4): pos 0 expired (4 - 0 == 4), sees 1 only!
+    try expectRow(.{ 0, 0, -1e4, -1e4 }, m.row(f16, &.{ 0, 0 }));
+    try expectRow(.{ 0, 0, -1e4, -1e4 }, m.row(f16, &.{ 1, 0 }));
+    try expectRow(.{ -1e4, 0, -1e4, -1e4 }, m.row(f16, &.{ 2, 0 }));
+    // Past wrap: p0 = 6 (ring holds [4, 5, 2, 3] at slots [0, 1, 2, 3]), block of 2 real rows (pos 6, 7) + 1 pad row (pos 7).
+    fillSlideMask(m, 6, 2, 3, W);
+    // Row 0 (pos 6): 6 - 2 == 4 expired (slot 2); slots 0(4), 1(5), 3(3) visible.
+    try expectRow(.{ 0, 0, -1e4, 0 }, m.row(f16, &.{ 0, 0 }));
+    // Row 1 (pos 7): 7 - 2 == 5 & 7 - 3 == 4 expired (slots 2, 3); slots 0(4), 1(5) visible.
+    try expectRow(.{ 0, 0, -1e4, -1e4 }, m.row(f16, &.{ 1, 0 }));
+    // Pad row 2 repeats pos 7.
+    try expectRow(.{ 0, 0, -1e4, -1e4 }, m.row(f16, &.{ 2, 0 }));
+}
+
+test "rmsNormInPlace normalizes to unit RMS" {
+    var xs = [_]f32{ 3.0, -4.0, 0.0, 5.0 };
+    rmsNormInPlace(&xs, 1e-5);
+    // mean(x^2) = (9 + 16 + 0 + 25) / 4 = 12.5
+    const inv: f32 = @floatCast(1.0 / @sqrt(12.5 + 1e-5));
+    try testing.expectApproxEqRel(@as(f32, 3.0) * inv, xs[0], 1e-6);
+    try testing.expectApproxEqRel(@as(f32, -4.0) * inv, xs[1], 1e-6);
 }
 
 test "load bill: the int8 weights and every slot's KV at the top context" {
@@ -2425,14 +2779,39 @@ test "KV history: positions [a, b) out and back across tiles and padded rows, th
     try testing.expectEqual(@as(f16, 0), c.at(1, 0, 0).*);
 }
 
+test "prefill hands the head its last row, the partial sum as the residual" {
+    // A [1, 4, 1, 8] activation: how the programs declare residuals ("x") and partial sums ("p").
+    var io = std.mem.zeroes(rt.Io);
+    io.batches = 1;
+    io.channels = 4;
+    io.depth = 1;
+    io.height = 1;
+    io.width = 8;
+    io.row_stride = 16;
+    io.plane_stride = 16;
+    io.batch_stride = 64;
+    for ([_][]const u8{ "x", "p" }) |name| {
+        var src: [32]f16 = undefined;
+        for (&src, 0..) |*v, i| v.* = @floatFromInt(i);
+        var dst: [32]f16 = @splat(0);
+        spreadRow(try view(@ptrCast(&src), io, name), try view(@ptrCast(&dst), io, name), 5, 8);
+        for (dst, 0..) |v, i| try testing.expectEqual(@as(f16, @floatFromInt(i / 8 * 8 + 5)), v);
+    }
+}
+
 // ── gated: a real pack on the Neural Engine (ANE_TEST_PACK=<MLX pack dir>) ──
 
 const model_mod = @import("../../sdk/config/model.zig");
 
 fn testModel(io: std.Io, slots: u32) !?*Model {
     const dir = env.get(.ANE_TEST_PACK) orelse return null;
-    const drafter = try std.fs.path.join(testing.allocator, &.{ std.mem.span(dir), "drafter" });
-    defer testing.allocator.free(drafter);
+    const dir_s = std.mem.trimEnd(u8, std.mem.span(dir), "/");
+    const in_dir = try std.fs.path.join(testing.allocator, &.{ dir_s, "drafter" });
+    defer testing.allocator.free(in_dir);
+    const sibling = try std.fmt.allocPrint(testing.allocator, "{s}-assistant", .{dir_s});
+    defer testing.allocator.free(sibling);
+    const has_in = std.Io.Dir.cwd().access(io, in_dir, .{}) != error.FileNotFound;
+    const drafter = if (has_in) in_dir else sibling;
     // ANE_TEST_LANES=1 runs the one-engine path on an Ultra.
     const lanes: u32 = if (env.get(.ANE_TEST_LANES)) |l| std.fmt.parseInt(u32, std.mem.span(l), 10) catch 0 else 0;
     return testModelWith(io, .{ .slots = slots, .drafter = drafter, .lanes = lanes });
@@ -2479,24 +2858,29 @@ test "pack on the ANE: speculative greedy equals plain greedy (ANE_TEST_PACK)" {
     defer m.deinit();
     const e = try Engine.open(m, io, 0);
     defer e.deinit();
-    const prompt = try testPrompt(testing.allocator, 200);
-    defer testing.allocator.free(prompt);
-    var want: [48]u32 = undefined;
-    try greedy(e, (try e.sync(prompt, null)).logits, want.len, &want);
-    if (e.drafter == null) return;
-    e.reset(true);
-    const s = try e.sync(prompt, null);
-    var got: std.ArrayList(u32) = .empty;
-    defer got.deinit(testing.allocator);
-    try got.append(testing.allocator, argmax(s.logits));
-    var prng = std.Random.DefaultPrng.init(1);
-    var cycles: usize = 0;
-    while (got.items.len < want.len) : (cycles += 1) {
-        const c = try e.cycle(got.items[got.items.len - 1], .{}, prng.random(), &.{});
-        try got.appendSlice(testing.allocator, c.tokens[0..c.n]);
+    const lens = if (m.arch.hasSliding()) [_]usize{ 200, m.arch.sliding_window + 400 } else [_]usize{ 200, 0 };
+    for (lens) |plen| {
+        if (plen == 0) continue;
+        e.reset(true);
+        const prompt = try testPrompt(testing.allocator, plen);
+        defer testing.allocator.free(prompt);
+        var want: [48]u32 = undefined;
+        try greedy(e, (try e.sync(prompt, null)).logits, want.len, &want);
+        if (e.drafter == null) continue;
+        e.reset(true);
+        const s = try e.sync(prompt, null);
+        var got: std.ArrayList(u32) = .empty;
+        defer got.deinit(testing.allocator);
+        try got.append(testing.allocator, argmax(s.logits));
+        var prng = std.Random.DefaultPrng.init(1);
+        var cycles: usize = 0;
+        while (got.items.len < want.len) : (cycles += 1) {
+            const c = try e.cycle(got.items[got.items.len - 1], .{}, prng.random(), &.{});
+            try got.appendSlice(testing.allocator, c.tokens[0..c.n]);
+        }
+        std.debug.print("speculative (prompt={d}): {d} tokens in {d} cycles\n", .{ plen, want.len, cycles });
+        try testing.expectEqualSlices(u32, &want, got.items[0..want.len]);
     }
-    std.debug.print("speculative: {d} tokens in {d} cycles\n", .{ want.len, cycles });
-    try testing.expectEqualSlices(u32, &want, got.items[0..want.len]);
 }
 
 test "pack on the ANE: a checkpoint taken mid-prefill restores its position's state (ANE_TEST_PACK)" {
@@ -2544,6 +2928,37 @@ test "pack on the ANE: a prompt past the first context decodes like a short one 
     try testing.expect(std.math.isFinite(@as(f32, logits[0])));
 }
 
+/// The last logits of `prompt` fed as its first `head` tokens, then decode calls, into `out`.
+fn fedLogits(m: *Model, prompt: []const u32, head: usize, out: []f32) !void {
+    const e = try Engine.open(m, testing.io, 0);
+    defer e.deinit();
+    var logits = try e.feed(prompt[0..head], null, null);
+    var i = head;
+    while (i < prompt.len) : (i += m.arch.decode_rows) logits = try e.feed(prompt[i..][0..m.arch.decode_rows], null, null);
+    for (out, logits) |*v, l| v.* = l;
+}
+
+test "pack on the ANE: a prefilled prompt ends like one fed in decode calls (ANE_TEST_PACK)" {
+    const io = testing.io;
+    const a = testing.allocator;
+    const m = (try testModel(io, 1)) orelse return error.SkipZigTest;
+    defer m.deinit();
+    const dr = m.arch.decode_rows;
+    const prompt = try testPrompt(a, 3 * dr);
+    defer a.free(prompt);
+    const want = try a.alloc(f32, m.arch.vocab);
+    defer a.free(want);
+    const got = try a.alloc(f32, m.arch.vocab);
+    defer a.free(got);
+    // The last logits from the prefill head (2 blocks of rows), then from a decode call over the
+    // history a prefill wrote.
+    for ([_]usize{ 2 * dr, 3 * dr }) |len| {
+        try fedLogits(m, prompt[0..len], dr, want);
+        try fedLogits(m, prompt[0..len], 2 * dr, got);
+        try testing.expect(cosine(want, got) > 0.999);
+    }
+}
+
 test "pack on the ANE: a restored checkpoint continues like the live state (ANE_TEST_PACK)" {
     const io = testing.io;
     const a = testing.allocator;
@@ -2555,35 +2970,40 @@ test "pack on the ANE: a restored checkpoint continues like the live state (ANE_
     const e = try Engine.open(m, io, 0);
     defer e.deinit();
     e.useCache(&cache, 256);
-    const prompt = try testPrompt(a, 600);
-    defer a.free(prompt);
-    // Live: 24 greedy tokens, with a checkpoint after 16 as a finished request leaves one.
-    var live: [24]u32 = undefined;
-    var logits = (try e.sync(prompt, null)).logits;
-    for (&live, 0..) |*t, i| {
-        if (i == 16) e.checkpoint();
-        t.* = argmax(logits);
-        logits = try e.step(t.*);
-    }
-    // The same prompt again: from the checkpoint before its last P tokens.
-    e.reset(false);
-    const s2 = try e.sync(prompt, null);
-    try testing.expectEqual(prompt.len - P, s2.cached);
-    logits = s2.logits;
-    for (live) |want| {
-        try testing.expectEqual(want, argmax(logits));
-        logits = try e.step(want);
-    }
-    // The prompt and 17 generated tokens: from the checkpoint at +16.
-    const p3 = try std.mem.concat(a, u32, &.{ prompt, live[0..17] });
-    defer a.free(p3);
-    e.reset(false);
-    const s3 = try e.sync(p3, null);
-    try testing.expectEqual(prompt.len + 16, s3.cached);
-    logits = s3.logits;
-    for (live[17..]) |want| {
-        try testing.expectEqual(want, argmax(logits));
-        logits = try e.step(want);
+    const lens = if (m.arch.hasSliding()) [_]usize{ 600, m.arch.sliding_window + 400 } else [_]usize{ 600, 0 };
+    for (lens) |plen| {
+        if (plen == 0) continue;
+        e.reset(true);
+        const prompt = try testPrompt(a, plen);
+        defer a.free(prompt);
+        // Live: 24 greedy tokens, with a checkpoint after 16 as a finished request leaves one.
+        var live: [24]u32 = undefined;
+        var logits = (try e.sync(prompt, null)).logits;
+        for (&live, 0..) |*t, i| {
+            if (i == 16) e.checkpoint();
+            t.* = argmax(logits);
+            logits = try e.step(t.*);
+        }
+        // The same prompt again: from the checkpoint before its last `decode_rows` tokens.
+        e.reset(false);
+        const s2 = try e.sync(prompt, null);
+        try testing.expectEqual(prompt.len - m.arch.decode_rows, s2.cached);
+        logits = s2.logits;
+        for (live) |want| {
+            try testing.expectEqual(want, argmax(logits));
+            logits = try e.step(want);
+        }
+        // The prompt and 17 generated tokens: from the checkpoint at +16.
+        const p3 = try std.mem.concat(a, u32, &.{ prompt, live[0..17] });
+        defer a.free(p3);
+        e.reset(false);
+        const s3 = try e.sync(p3, null);
+        try testing.expectEqual(prompt.len + 16, s3.cached);
+        logits = s3.logits;
+        for (live[17..]) |want| {
+            try testing.expectEqual(want, argmax(logits));
+            logits = try e.step(want);
+        }
     }
 }
 

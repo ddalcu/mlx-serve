@@ -127,6 +127,16 @@ final class LocalizationTests: XCTestCase {
         }
     }
 
+    func testChineseModelBrowserFooter() throws {
+        let bundle = try XCTUnwrap(Bundle(path: Self.catalogURL.deletingLastPathComponent().path))
+        let space = bundle.localizedString(forKey: "%@ available", value: nil, table: nil)
+        XCTAssertEqual(String(format: space, "5.54 TB"), "可用空间 5.54 TB")
+        for (count, key) in [(1, "%lld model on disk"), (22, "%lld models on disk")] {
+            let format = bundle.localizedString(forKey: key, value: nil, table: nil)
+            XCTAssertEqual(String(format: format, Int64(count)), "\(count) 个本地模型")
+        }
+    }
+
     /// The file is a working table: resolving it through a bundle returns the
     /// same strings the catalog declares, escapes and all.
     ///

@@ -356,25 +356,42 @@ pub fn formatChat(
     /// Extend the trailing assistant message instead of answering after it.
     continue_final: bool,
 ) ![]u32 {
+    const rendered = try renderMarkedChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
+    defer allocator.free(rendered);
+    var out: Tokenizer.Encoded = .{};
+    defer out.deinit(allocator);
+    try encodeRenderedChat(allocator, tok, chat_config, rendered, &out);
+    return out.ids.toOwnedSlice(allocator);
+}
+
+/// `formatChat`'s text, its untrusted control tokens marked for `encodeRenderedChat`.
+pub fn renderMarkedChat(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    messages: []const Message,
+    chat_config: *const ChatConfig,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    continue_final: bool,
+) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const marked = try markUntrustedContent(arena.allocator(), tok, messages, chat_config);
-    const rendered = try renderChatTemplate(allocator, marked, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
-    defer allocator.free(rendered);
+    return renderChatTemplate(allocator, marked, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
+}
 
-    var ids = std.ArrayList(u32).empty;
-    errdefer ids.deinit(allocator);
-
-    const body = try tok.encodeMarked(allocator, rendered);
-    defer allocator.free(body);
+/// The ids of a rendered chat. `out` is empty or what `TokenizeCache.start` found for `rendered`.
+pub fn encodeRenderedChat(allocator: std.mem.Allocator, tok: *const Tokenizer, chat_config: *const ChatConfig, rendered: []const u8, out: *Tokenizer.Encoded) !void {
+    const whole = out.ids.items.len == 0;
+    try tok.extendMarked(allocator, rendered, out);
     // A template that writes `{{ bos_token }}` itself already opens with it (Gemma 3): one BOS, as mlx-lm and HF give.
-    if (chat_config.add_bos_token) if (tok.bos_id) |bos| if (body.len == 0 or body[0] != bos) {
-        try ids.append(allocator, bos);
+    if (whole and chat_config.add_bos_token) if (tok.bos_id) |bos| if (out.ids.items.len == 0 or out.ids.items[0] != bos) {
+        try out.ids.insert(allocator, 0, bos);
+        for (out.borders.items) |*b| b.ids += 1;
     };
-    try ids.appendSlice(allocator, body);
-    log.debug("  prompt: {d} chars -> {d} tokens\n", .{ rendered.len, ids.items.len });
-
-    return ids.toOwnedSlice(allocator);
+    log.debug("  prompt: {d} chars -> {d} tokens\n", .{ rendered.len, out.ids.items.len });
 }
 
 /// A control token inside a user, system or tool turn is TEXT, never a turn marker (transformers'

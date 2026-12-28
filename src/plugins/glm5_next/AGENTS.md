@@ -16,14 +16,14 @@ Ling 3.0 (`plugins/bailing_hybrid`) run on the KDA-hybrid base, `sdk/bases/kda_h
   the pack's fit for this server's key, `bank-fit/<id>.json`, on its ceiling), binds each routed layer
   (`moe.bindRouted`), takes each forward's phase and settles after its eval. Serial decode, no images (`bankFacts`).
 - Load (`trunk.zig`): reads the driver's resident source (`LoadCtx.weights`: the engine's map with the GLM
-  adapter applied, `engines/mlx/load/glm_adapt.zig`) in the layout the deleted legacy load built: q|k|v and the convs joined, GLM's decode row
+  adapter applied, `engines/mlx/load/glm_adapt.zig`) as: q|k|v and the convs joined, GLM's decode row
   group `[qkv | z | a | b]`, f32 KDA tables, DSA and MLA projections, the MoE block's weights, the `mtp.0` head.
-  Quant params resolve per weight at load (`resolve`, the legacy `computeQuantParams` over known input widths).
-  `Model` carries the helpers the forwards took from `Transformer` (`mm`, `rmsNorm`, `narrowAddNorm`, `embedding`,
-  `lmHead`, `denseMlp`), same op order; `headMm` is `table_forward.zig`'s. The load takes `trunk.Hooks`: this plugin
+  Quant params resolve per weight at load (`resolve`).
+  `Model` carries the shared helpers (`mm`, `rmsNorm`, `narrowAddNorm`, `embedding`,
+  `lmHead`, `denseMlp`); `headMm` is `table_forward.zig`'s. The load takes `trunk.Hooks`: this plugin
   passes `fused_decode` (`moe_fused.zig`); `router` (a routed layer's
   own router) and the model's KDA stages (`KdaConsts.stages`) are for an outside plugin's own kernels.
-- KDA (`kda.zig`): the per-channel-gate arms of the legacy `gatedDeltaNetProjected` on a slot's `Entry`: GLM's
+- KDA (`kda.zig`): the per-channel-gate arms on a slot's `Entry`: GLM's
   one-dispatch decode/verify (`kda_recurrence.decodeStep`), low-rank gates, the fused prework, the per-core prompt
   recurrence; Ling's softplus gate (compiled at load) and the stock vector-gate kernels.
 - MoE (`moe.zig`, Ling's too, the MTP head's): the shared `sdk/bases/blocks/moe.zig` block; GLM's one-kernel decode
@@ -38,22 +38,20 @@ Ling 3.0 (`plugins/bailing_hybrid`) run on the KDA-hybrid base, `sdk/bases/kda_h
   read with the trunk and made resident by `load`, its block over the head's one-layer cache at the cache's OWN length (`CacheOps.len`),
   never the trunk position. DFlash: captures through `Forward.capture_layers`; the policy stays engine-side.
 - Proof (`proof_test.zig`, tiny random pack at the release's DSA geometry, `fixture.zig`): every row's logits, both
-  captured layers, every KDA state and verify capture bit-equal to the deleted legacy forward's tapes
-  (`fixtures/*.tape`, same-device digests) over prefill, decodes, verify windows past the indexer budget, a later
-  chunk; batched rows (two row groups); a device token; media rows over two chunks; the `mtp.0` head. Served (`served_test.zig`, the driver on the legacy config via
-  `both.zig`): steps, pipelined greedy, media; the head through `MtpHeadRef.plugin` incl. a pinned-depth round loop.
+  captured layers, every KDA state and verify capture bit-equal to frozen tapes (`fixtures/*.tape`, same-device digests)
+  over prefill, decodes, verify windows past the indexer budget, a later chunk; batched rows (two row groups); a device
+  token; media rows over two chunks; the `mtp.0` head. Served (`served_test.zig`): steps, pipelined greedy, media; the
+  head through `MtpHeadRef.plugin` incl. a pinned-depth round loop.
 - Bill: `kv_per_token` (latent + indexer key and gate per DSA layer), `ssm_checkpoint` (f32). The prefill bill stays
-  `bill.zig`'s `glm5PrefillMemoryNeeded` (the served config is the legacy parse, so `isGlm5()` arms still read it).
-- Discovery: caps advertise what legacy discovery did (no images for a `_text` pack's vestigial tower), with two
-  changes: never video (a `video_token_id` is a token the engine never reads for GLM), and a ModelOpt pack's unloaded
-  row names 4 bits, as its loaded row always did (legacy discovery read only `quantization.bits`).
+  `bill.zig`'s `glm5PrefillMemoryNeeded` (`isGlm5()` arms read it).
+- Discovery: caps advertise no images for a `_text` pack's vestigial tower and never video (a `video_token_id` is a
+  token the engine never reads for GLM); a ModelOpt pack's unloaded row names 4 bits, as its loaded row does.
 
-Served, legacy forward deleted (`engines/mlx/plugin/served.zig` `legacy_removed`: a pack the plugin declines is
-refused by name). GLM-5.3 (`glm_moe_dsa`) is not served in-tree.
+GLM-5.3 (`glm_moe_dsa`) is not served in-tree.
 Batched verify rows (`batched_rows`, rows > 1) are refused by name: the engine keeps GLM's MTP rounds solo
 (`mtpRoundsStaySolo`), so nothing calls it.
 
-## Rules (from root AGENTS.md)
+## Rules
 - A norm's epsilon sits where the REFERENCE puts it: fla's l2norm adds it to the SUM (`gdnQkNormEps`: 1e-6/dk).
 - A capture gate is a promise the forward keeps: GLM taps the MEAN of its hyper-connection streams.
 - A sparse target's DFlash is policy-driven (`dflash_policy.zig`).
@@ -65,16 +63,16 @@ Batched verify rows (`batched_rows`, rows > 1) are refused by name: the engine k
 
 ## Known issues
 - With a vocab under 16384 rows the engine's served-head readout builds a 3-bit
-  draft head the legacy GLM head never built (drafts only, never output): needs a `SpecFacts` fact.
+  draft head (drafts only, never output): needs a `SpecFacts` fact.
 - Kernel contracts for the 20 `kernels/*.metal` rows are not registered.
 - No `[dtype-trace]` or layer-cap diagnostics on the table forward.
-- The dense layer's one-row decode takes the unclamped joined SwiGLU (`Model.denseMlp`), as the legacy forward did,
-  though the config declares `swiglu_limit`; wider rows clamp. Kept for bit-equality; unverified against the reference.
+- The dense layer's one-row decode takes the unclamped joined SwiGLU (`Model.denseMlp`), though the config declares
+  `swiglu_limit`; wider rows clamp. Kept for bit-equality; unverified against the reference.
 - Not ported (no GLM or Ling pack uses them): the ternary 2-bit arm of `qmatmul`, the RHT arms, ANE prefill.
 - `vision.zig` (the tower the engine calls) and `bill.zig` (the engine's prefill bill) still import the engine's
   `ModelConfig`/`Transformer`.
 
-## The row from the root architecture table
+## Model facts
 
 GLM-5.3-Flash: KDA (f32 state) + DSA (absorbed NoPE MLA, indexer past position 2051) inside mHC, 288-expert MoE.
 Thinking ON. Batches decode (`forwardGlmBatchedDecode`); MTP = its `mtp.0` layer. Vision = `vision.zig`, rows spliced
