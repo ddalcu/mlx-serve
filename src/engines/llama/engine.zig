@@ -149,10 +149,8 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             const weights = gguf_files.ggufBytes(io, path);
             var info = engine_pick.readFromFile(io, gpa, path) catch return weights;
             defer info.deinit(gpa);
-            const head = if (info.key_length > 0) info.key_length else info.headDim();
-            const heads = if (info.head_count_kv > 0) info.head_count_kv else info.head_count;
             const cells = @as(u64, n_ctx) * std.math.clamp(s.seqs, 1, load.max_seqs);
-            const values = cells *| info.block_count *| heads *| head;
+            const values = cells *| info.kvValuesPerCell();
             // ggml packs 32 values as 34 bytes (Q8_0) or 18 (Q4_0); K and V alike.
             const one_side = switch (s.kv_quant) {
                 .off => values *| 2,
@@ -602,6 +600,35 @@ test "llama adapter: the bill and residency are every shard and every sequence's
     var need: u64 = 0;
     try testing.expectEqual(abi.Verdict.Code.ok, Fake.table.load_bytes(&o, &need).code);
     try testing.expectEqual(header.len + 10 + 4096 * 2 * 2 * 16 / 32 * 34 * 2, need);
+}
+
+test "llama adapter: the KV bill follows the layers as llama.cpp lays them out" {
+    // gemma-4's shape: heads per layer, narrower sliding layers, last layers reading an earlier layer's KV.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header = try engine_pick.buildHeader(testing.allocator, &.{
+        .{ .key = "general.architecture", .value = .{ .str = "gemma4" } },
+        .{ .key = "gemma4.block_count", .value = .{ .u32_v = 6 } },
+        .{ .key = "gemma4.embedding_length", .value = .{ .u32_v = 64 } },
+        .{ .key = "gemma4.attention.head_count", .value = .{ .u32_v = 8 } },
+        .{ .key = "gemma4.attention.head_count_kv", .value = .{ .u32_array = &.{ 4, 4, 2, 4, 4, 4 } } },
+        .{ .key = "gemma4.attention.key_length", .value = .{ .u32_v = 64 } },
+        .{ .key = "gemma4.attention.key_length_swa", .value = .{ .u32_v = 32 } },
+        .{ .key = "gemma4.attention.sliding_window_pattern", .value = .{ .bool_array = &.{ true, true, false, true, true, true } } },
+        .{ .key = "gemma4.attention.shared_kv_layers", .value = .{ .u32_v = 2 } },
+    });
+    defer testing.allocator.free(header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "g.gguf", .data = header });
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/g.gguf", .{root[0..try tmp.dir.realPath(io, &root)]});
+
+    const host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
+    const o: abi.Open = .{ .model_dir = abi.span(u8, path), .model_type = .{}, .config_json = .{}, .context = 4096, .max_concurrent = 1, .memory_budget = 0, .settings_json = abi.span(u8, "{\"seqs\":1}"), .options_json = .{}, .host = &host };
+    var need: u64 = 0;
+    try testing.expectEqual(abi.Verdict.Code.ok, Fake.table.load_bytes(&o, &need).code);
+    // Sliding layers 0, 1, 3: 4 heads x 32. Full layer 2: 2 x 64. Layers 4 and 5 hold none. K and V, 2 bytes each.
+    try testing.expectEqual(header.len + 4096 * (3 * 4 * 32 + 2 * 64) * 2 * 2, need);
 }
 
 test "llama adapter: an EOG id ends a request unemitted; a follow-up reuses its sequence's prefix; Info" {
