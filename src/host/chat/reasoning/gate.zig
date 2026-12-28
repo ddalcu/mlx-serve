@@ -35,6 +35,7 @@ const normalizeEmbeddedThinkBlocks = @import("split.zig").normalizeEmbeddedThink
 const streamTailContent = @import("split.zig").streamTailContent;
 const ThinkScan = @import("stream_gate.zig").ThinkScan;
 const ToolScan = @import("stream_gate.zig").ToolScan;
+const thinkOpenTagLenAt = @import("think_tags.zig").thinkOpenTagLenAt;
 const ReasoningScan = @import("stream_gate.zig").ReasoningScan;
 const streamThinkGateScan = @import("stream_gate.zig").streamThinkGateScan;
 const streamTailIsReasoning = @import("stream_gate.zig").streamTailIsReasoning;
@@ -715,6 +716,16 @@ pub const ReasoningGate = struct {
 
     // ── text mode (boundary decided by dialect-scoped text scanners) ──
 
+    /// The tool hold, off for a tag an open thought only names: that is prose, and holding on it
+    /// froze the thought and the answer after it.
+    fn toolHeld(self: *ReasoningGate, buf: []const u8) bool {
+        if (!self.tool_scan.holds(buf)) return false;
+        const head = std.mem.trimStart(u8, buf, " \n");
+        const thinking = !self.think_closed and (self.prompt_opened_think or
+            thinkOpenTagLenAt(head) != null or std.mem.startsWith(u8, head, "<|channel>thought"));
+        return !thinking or !self.tool_scan.namesOnly(buf);
+    }
+
     fn stepText(
         self: *ReasoningGate,
         allocator: std.mem.Allocator,
@@ -763,7 +774,7 @@ pub const ReasoningGate = struct {
     fn stepTextGated(self: *ReasoningGate, allocator: std.mem.Allocator, token_text: []const u8) !void {
         if (self.hold_content) {
             // Responses tool-active mode: stream leading reasoning incrementally while holding all content.
-            if (!self.think_closed and !self.tool_scan.holds(self.raw_buf.items)) {
+            if (!self.think_closed and !self.toolHeld(self.raw_buf.items)) {
                 const verdict = streamThinkGateScan(self.raw_buf.items, self.enable_thinking, false, self.prompt_opened_think, &self.think_scan);
                 const still_open = verdict == .hold_thinking;
                 if (!still_open) self.think_closed = true;
@@ -781,7 +792,7 @@ pub const ReasoningGate = struct {
         try self.token_lens.append(allocator, token_text.len);
 
         const buf = self.text_buf.items;
-        if (self.tool_scan.holds(buf)) return;
+        if (self.toolHeld(buf)) return;
 
         const is_bare = isBareThinkDialect(self.dialect);
         switch (streamThinkGateScan(buf, self.enable_thinking, self.think_closed, self.prompt_opened_think, &self.think_scan)) {
@@ -1705,4 +1716,36 @@ test "endReasoning: what followed a closed thought is never resent as reasoning"
     const quoted = "Use <think> and </think> before <tool_call><function=Read></function></tool_call>";
     try testing.expectEqualStrings("", endReasoning(quoted, "Use", false, true, .bare_think));
     try testing.expectEqualStrings("more", endReasoning(reopened, "more", false, true, .gemma));
+}
+
+test "ReasoningGate text mode: a thought naming a tool tag streams on, and so does the answer" {
+    const a = testing.allocator;
+    var g = ReasoningGate.init(.{ .dialect = .gemma, .enable_thinking = true, .gated = true, .has_tools = true });
+    defer g.deinit(a);
+    const thought = try collectGateText(a, &g, &.{
+        .{ 1, "<|channel>" }, .{ 2, "thought\n" }, .{ 3, "Explain the " },
+        .{ 4, "<tool" },      .{ 5, "_call>" },    .{ 6, " tag." },
+        // Prose well past the tag: the gate stops rescanning, and must not stop watching.
+        .{ 7, " Then the model writes the call, and the client runs it." },
+    }, &.{});
+    defer a.free(thought.reasoning);
+    defer a.free(thought.content);
+    try testing.expectEqualStrings("Explain the <tool_call> tag. Then the model writes the call, and the client runs it.", thought.reasoning);
+    const answer = try collectGateText(a, &g, &.{ .{ 7, "<channel|>" }, .{ 8, "It wraps a call." } }, &.{});
+    defer a.free(answer.reasoning);
+    defer a.free(answer.content);
+    try testing.expectEqualStrings("It wraps a call.", answer.content);
+
+    // A call the thought really opens stays held, the close it spells in an argument included.
+    var held = ReasoningGate.init(.{ .dialect = .gemma, .enable_thinking = true, .gated = true, .has_tools = true });
+    defer held.deinit(a);
+    const call = try collectGateText(a, &held, &.{
+        .{ 1, "<|channel>" }, .{ 2, "thought\n" }, .{ 3, "A <tool_call> tag. " },
+        .{ 4, "Go. " },      .{ 5, "<|tool_call>call:w{c:<|\"|>" },
+        .{ 6, "<channel|>" }, .{ 7, "x" },
+    }, &.{});
+    defer a.free(call.reasoning);
+    defer a.free(call.content);
+    try testing.expectEqualStrings("A <tool_call> tag. Go. ", call.reasoning);
+    try testing.expectEqualStrings("", call.content);
 }
