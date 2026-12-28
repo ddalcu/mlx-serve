@@ -88,16 +88,14 @@ pub const Version = struct {
             else => "-unknown",
         };
 
-        // --long gives vYY.M.N-<distance>-g<sha> even at a tag. Without a tag, --always gives just <sha>.
-        const description = b.fmt("{s}{s}", .{ label, state });
-        const marker = "-g";
-        if (std.mem.lastIndexOf(u8, description, marker)) |index| {
-            return .{
-                .release = std.mem.sliceTo(description[1..], '-'),
-                .revision = description[index + marker.len ..],
-            };
-        }
-        return .{ .release = fallback, .revision = description };
+        return fromGitDescription(b.fmt("{s}{s}", .{ label, state }), fallback);
+    }
+
+    // --long gives vYY.M.N-<distance>-g<sha> even at a tag. Without a tag, --always gives just <sha>.
+    fn fromGitDescription(description: []const u8, fallback: []const u8) Version {
+        const tag_and_distance, const revision = std.mem.cut(u8, description, "-g") orelse
+            return .{ .release = fallback, .revision = description };
+        return .{ .release = std.mem.sliceTo(tag_and_distance[1..], '-'), .revision = revision };
     }
 
     pub fn addDisplay(self: Version, b: *std.Build, exe: *std.Build.Module) void {
@@ -402,4 +400,14 @@ test "ReleaseFast test binaries strip by default and respect explicit symbols" {
     try std.testing.expectEqual(true, testStrip(.fast, null).?);
     try std.testing.expectEqual(false, testStrip(.fast, false).?);
     try std.testing.expectEqual(null, testStrip(.safe, null));
+}
+
+test "build config: source revisions stay out of the release used by the API and plugin kit" {
+    const tagged = Version.fromGitDescription("v26.12.6-12-g123456abcdef-dirty", "26.11.4");
+    try std.testing.expectEqualStrings("26.12.6", tagged.release);
+    try std.testing.expectEqualStrings("123456abcdef-dirty", tagged.revision.?);
+
+    const untagged = Version.fromGitDescription("123456abcdef", "26.11.4");
+    try std.testing.expectEqualStrings("26.11.4", untagged.release);
+    try std.testing.expectEqualStrings("123456abcdef", untagged.revision.?);
 }
