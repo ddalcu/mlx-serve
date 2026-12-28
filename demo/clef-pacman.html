@@ -28,7 +28,7 @@
 </style>
 
 <h1>MLX-Serve - Clef vs d1 Pac-Man Duel</h1>
-<div class="sub">Two Pac-Men and no humans, each driven by its own decision model. The model scores every open direction (typed <code>score</code>, 0 to 3) and the Pac-Man takes the best one via <code>POST /v1/decisions</code>. Same rules and question format for both; only the model differs.</div>
+<div class="sub">Two Pac-Men and no humans, each driven by its own decision model. The model scores every open direction (typed <code>score</code>, 0 to 3) and the Pac-Man takes the best one via <code>POST /v1/decisions</code>. Same rules and question format for both; only the model differs. Serve this folder over localhost (<code>python3 -m http.server</code>): a page opened from disk may not call the server.</div>
 
 <div class="bar">
   <input id="api" size="24" title="mlx-serve base URL">
