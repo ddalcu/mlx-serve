@@ -2143,6 +2143,7 @@ Runs on the engine's thread; returns at once. `stop` ends the request as `finish
 | `render` | `?*const fn (e: *anyopaque, chat_json: Str, out: [*]u32, cap: usize) callconv(.c) usize` |  |  |
 | `admission` | `?*const Admission` | `null` |  |
 | `context_for` | `?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict` | `null` | The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 = the engine's own). Null = known only once it opens. |
+| `alive` | `?*const fn (e: *anyopaque) callconv(.c) bool` | `null` | False once the engine lost its runtime (a process of its own died): the host unloads it and loads it again on the next request. Null = it cannot lose it. |
 
 ### `Admission` (extern struct)
 

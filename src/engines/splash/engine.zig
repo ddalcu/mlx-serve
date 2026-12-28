@@ -46,6 +46,7 @@ pub const table: abi.Engine = .{
     .chat_template = null,
     .render = null,
     .context_for = contextFor,
+    .alive = alive,
 };
 
 /// Fast probe (no per-model subprocess): macOS M3+/26.4+ with staged `splash`, matching one of Splash's 8 families,

@@ -152,6 +152,12 @@ pub const Served = struct {
         return s.info.caps;
     }
 
+    /// False once the engine lost its runtime and serves nothing until it is opened again.
+    pub fn alive(s: *const Served) bool {
+        const f = s.table.aliveFn() orelse return true;
+        return f(s.handle);
+    }
+
     /// What the engine holds now (its weights, KV and caches; outside MLX's counters).
     pub fn residentBytes(s: *const Served) u64 {
         var m: abi.Memory = .{};

@@ -887,7 +887,12 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // Fast path: ready entries. registry.ensureLoaded handles waiting
     // out .loading / .evicting transitions by other callers.
     const fast_result = self.registry.ensureLoaded(id_or_empty);
-    if (fast_result) |lm| return lm else |err| switch (err) {
+    if (fast_result) |lm| {
+        if (engineAlive(lm)) return lm;
+        log.warn("[registry] {s}: its engine stopped; loading it again\n", .{lm.id});
+        self.registry.releaseStatus(lm);
+        try unloadEntry(self, lm.id, null, false, true);
+    } else |err| switch (err) {
         error.NotLoaded => {}, // fall through to slow path
         else => return err,
     }
@@ -1200,10 +1205,10 @@ pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
 }
 
 fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
-    try unloadEntry(self, id_or_empty, idle_window_ms, refuse_busy);
+    try unloadEntry(self, id_or_empty, idle_window_ms, refuse_busy, false);
     // The aligner and diarizer a transcription loaded take no slot, so only this frees them.
     self.registry.refreshKeepResident();
-    while (orphanCompanion(self)) |id| unloadEntry(self, id, 0, true) catch break;
+    while (orphanCompanion(self)) |id| unloadEntry(self, id, 0, true, false) catch break;
 }
 
 fn orphanCompanion(self: *Scheduler) ?[]const u8 {
@@ -1212,7 +1217,13 @@ fn orphanCompanion(self: *Scheduler) ?[]const u8 {
     return (self.registry.pickOrphanCompanionLocked() orelse return null).id;
 }
 
-fn unloadEntry(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
+/// False for an engine that lost its runtime; the caller holds a reference or the registry mutex.
+fn engineAlive(lm: *const LoadedModel) bool {
+    return lm.engine == null or lm.engine.?.alive();
+}
+
+/// `dead_only`: nothing happens unless the engine is still the dead one (another caller may have reloaded it).
+fn unloadEntry(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool, dead_only: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
     if (idle_window_ms != null) self.registry.refreshKeepResident(); // `idleEvictable` below reads the pin
     {
@@ -1241,6 +1252,10 @@ fn unloadEntry(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, 
                 },
                 .ready => break :wait,
             }
+        }
+        if (dead_only and engineAlive(entry)) {
+            self.registry.mutex.unlock(self.io);
+            return;
         }
         if (idle_window_ms) |window_ms| {
             const now_ms = io_util.nowMsMonotonic(self.io);
@@ -1527,6 +1542,44 @@ test "company: a slot on an engine beside MLX never batches, so it does not coun
     try testing.expect(!hasCompany(&sch));
     sch.in_flight = 3;
     try testing.expect(hasCompany(&sch));
+}
+
+test "a model whose engine lost its runtime is unloaded for a fresh load, not handed out" {
+    const t = std.testing;
+    const io = t.io;
+    const Dead = struct {
+        fn alive(_: *anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    var table = @import("../../testing/fake_engine.zig").own_thread;
+    table.alive = &Dead.alive;
+
+    var reg = try ModelRegistry.init(t.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("dead", "dead", 1024);
+    var served: engines_served.Served = undefined;
+    served.table = &table;
+    served.handle = undefined;
+    entry.engine = &served;
+    reg.mutex.lockUncancelable(io);
+    reg.markReadyLocked(entry, 1024);
+    reg.mutex.unlock(io);
+    defer {
+        entry.engine = null;
+        entry.state = .unloaded;
+    }
+
+    var sch: Scheduler = undefined;
+    sch.allocator = t.allocator;
+    sch.io = io;
+    sch.registry = reg;
+    sch.queue_mu = .init;
+    // No inference thread: the unload stops at its queue.
+    sch.shutdown = .init(true);
+    try t.expectError(error.Shutdown, ensureLoadedOnce(&sch, "dead"));
+    try t.expectEqual(model_registry_mod.LoadState.evicting, entry.state);
+    try t.expectEqual(@as(u32, 0), entry.refcount.load(.acquire));
 }
 
 test "failInFlight: a decoding request ends with the error by name, its stuck pass released" {
