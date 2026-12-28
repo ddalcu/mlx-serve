@@ -287,6 +287,9 @@ pub const LoadedModel = struct {
     /// `refreshKeepResident`: no automatic eviction (caps, idle sweep, RAM preflight) picks this model once `.ready`; an
     /// explicit unload still does.
     keep_resident: bool = false,
+    /// The model-settings.json version the last load attempt started under: a failed load is tried again once the file
+    /// changes, as the setting that refused it may be fixed.
+    settings_seen: u32 = 0,
     /// `followCacheSettings`' place in the edits of `prefix_cache_mem`. Inference thread only.
     cache_mem_seen: u32 = 0,
     /// The `.gguf` its folder serves, the other name the settings file may have for it. Each load looks it up, so that
@@ -583,8 +586,8 @@ pub const ModelRegistry = struct {
     /// refcount == 0 whose `last_used_ms` is older than this window. Read
     /// there, not here — the registry only carries the setting.
     idle_evict_secs: ?u32,
-    /// The model-settings.json the request path keeps (`server.zig` sets it), for `refreshKeepResident`; null = a pin
-    /// changes only at a load.
+    /// The model-settings.json the request path keeps (`server.zig` sets it), for `refreshKeepResident` and to retry a
+    /// failed load after an edit; null = a pin changes only at a load, a failure stays until a rescan.
     pin_settings: ?*model_settings.Cache = null,
 
     mutex: std.Io.Mutex,
@@ -941,6 +944,10 @@ pub const ModelRegistry = struct {
     ///
     /// Caller MUST call `release(lm)` once done with the returned pointer.
     pub fn ensureLoaded(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
+        const settings: u32 = if (self.pin_settings) |s| blk: {
+            s.refreshNow(io_util.local(self.io)); // outside `mutex`: it reads the file
+            break :blk s.version();
+        } else 0;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const entry = try self.resolveEntryLocked(id_or_empty);
@@ -955,8 +962,14 @@ pub const ModelRegistry = struct {
                     self.state_cond.waitUncancelable(self.io, &self.mutex);
                     continue;
                 },
-                .error_state => return loadErrorFromName(entry.error_name),
-                .unloaded => return error.NotLoaded,
+                .error_state => {
+                    if (entry.settings_seen == settings) return loadErrorFromName(entry.error_name);
+                    self.markUnloadedLocked(entry);
+                },
+                .unloaded => {
+                    entry.settings_seen = settings;
+                    return error.NotLoaded;
+                },
             }
         }
     }
@@ -2158,6 +2171,30 @@ test "ModelRegistry: ensureLoaded reports error_state" {
     try testing.expectError(error.LoadFailed, reg.ensureLoaded("broken"));
     try testing.expect(stub.error_name != null);
     try testing.expectEqualStrings("MissingVisionWeights", stub.error_name.?);
+}
+
+test "ModelRegistry: a failed load is tried again once model-settings.json changes" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fs.path.join(testing.allocator, &.{ buf[0..try tmp.dir.realPath(io, &buf)], "model-settings.json" });
+    defer testing.allocator.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"/m\": {\"ctx_size\": 1000000}}" });
+    var cache: model_settings.Cache = .{ .path = path, .alloc = testing.allocator, .recheck_ms = 0 };
+    defer cache.deinit();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 3, 0, null);
+    defer reg.deinit();
+    reg.pin_settings = &cache;
+    const stub = try reg.registerStub("m", "/m", 1024);
+    try testing.expectError(error.NotLoaded, reg.ensureLoaded("m")); // the attempt the load below belongs to
+    reg.mutex.lockUncancelable(io);
+    reg.markErrorLocked(stub, "ContextUnservable");
+    reg.mutex.unlock(io);
+    try testing.expectError(error.LoadFailed, reg.ensureLoaded("m"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"/m\": {\"ctx_size\": 4096}}" });
+    try testing.expectError(error.NotLoaded, reg.ensureLoaded("m"));
+    try testing.expectEqual(LoadState.unloaded, stub.state);
 }
 
 test "ModelRegistry: memory-refused loads keep their identity, other failures expose their name" {
