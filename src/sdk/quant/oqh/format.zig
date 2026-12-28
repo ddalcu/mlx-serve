@@ -5,6 +5,7 @@
 const std = @import("std");
 const abi = @import("../../../abi/quant.zig");
 const mlx = @import("../../../mlx/ffi.zig");
+const device = @import("../../../mlx/device.zig").device;
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const Graph = @import("../../../mlx/ops.zig").Graph;
 const native = @import("../native.zig");
@@ -182,16 +183,24 @@ fn matrices(w: *const abi.Weight) c_int {
 
 // ── the products ──
 
-/// Whether `pairs` rows run on written-out matrices; `product` then takes its experts sorted, a row of `x` each.
-fn wide(w: *const abi.Weight, pairs: c_int) bool {
-    return pairs > direct_rows * matrices(w);
+/// Whether `pairs` rows run on written-out matrices, one answer for a linear or a bank's joined gate and up and its down:
+/// written out, `product` takes its experts sorted, a row of `x` each.
+pub fn wide(bank: []const *const abi.Weight, pairs: c_int) bool {
+    var rows: u32 = direct_rows;
+    var written: u64 = 0;
+    for (bank) |w| {
+        const c = codes[w.bits];
+        rows = @min(rows, c.off_nax);
+        written += @as(u64, mlx.mlx_array_size(arr(w.w))) * 256 / c.words * 2;
+    }
+    return pairs > @as(c_int, @intCast(codes_mod.directRows(rows, written, device().nax))) * matrices(bank[0]);
 }
 
 /// The rotated rows `x` through matrices `experts` `[pairs]`, still rotated: `[pairs, n]`, f32 from the codes, f16 (1/256
 /// and unscaled) from written-out matrices.
-fn product(g: *Graph, w: *const abi.Weight, x: Array, experts: Array, top: c_int) !Array {
+fn product(g: *Graph, w: *const abi.Weight, x: Array, experts: Array, top: c_int, written: bool) !Array {
     const pairs = shapeOf(experts)[0];
-    if (!wide(w, pairs)) return decode(g, w, x, experts, top);
+    if (!written) return decode(g, w, x, experts, top);
     const wt = try g.transpose(try decode(g, w, null, null, 1), &.{ 0, 2, 1 });
     const rows = try g.astype(x, .float16);
     if (matrices(w) == 1) return g.matmul(rows, try g.reshape(wt, shapeOf(wt)[1..]));
@@ -217,7 +226,7 @@ fn linear(w: *const abi.Weight, x: Array, s: mlx.mlx_stream) !Array {
     const rows: c_int = @intCast(mlx.mlx_array_size(x) / @as(usize, @intCast(k)));
     const none: [direct_rows]i32 = @splat(0);
     const first = try if (rows > direct_rows) g.zeros(&.{rows}, .int32) else g.adopt(mlx.mlx_array_new_data(&none, &.{rows}, 1, .int32));
-    const y = try product(&g, w, try rotated(&g, w, x, rows, k), first, 1);
+    const y = try product(&g, w, try rotated(&g, w, x, rows, k), first, 1, wide(&.{w}, rows));
     var to: [8]c_int = undefined;
     @memcpy(to[0..sh.len], sh);
     to[sh.len - 1] = shapeOf(y)[1];
@@ -240,14 +249,15 @@ fn experts4(gate_up: *const abi.Weight, down: *const abi.Weight, x: Array, inds:
     var ids = try g.astype(try g.reshape(inds, &.{pairs}), .int32);
     var in = try rotated(&g, gate_up, x, @divExact(pairs, top), d);
     var at: ?Array = null;
-    if (wide(gate_up, pairs)) {
+    const written = wide(&.{ gate_up, down }, pairs);
+    if (written) {
         const order = try g.argsort(ids, 0);
         at = try g.argsort(order, 0);
         ids = try g.take(ids, order, 0);
         in = try g.take(try g.astype(in, .float16), try g.call(mlx.mlx_floor_divide, .{ order, try g.scalar(@floatFromInt(top), .uint32) }), 0);
     }
-    const gu = try product(&g, gate_up, in, ids, if (at == null) top else 1);
-    const y = try product(&g, down, try gated(&g, gate_up, down, gu, ids), ids, 1);
+    const gu = try product(&g, gate_up, in, ids, if (written) 1 else top, written);
+    const y = try product(&g, down, try gated(&g, gate_up, down, gu, ids), ids, 1, written);
     return g.escape(try sum(&g, down, y, ids, at, scores, top, shapeOf(x), mlx.mlx_array_dtype(x)));
 }
 

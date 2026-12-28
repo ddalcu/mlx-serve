@@ -398,22 +398,37 @@ test "groupKind: an adapted binding without the hook is never dispatched to the 
 test "batched prefill oqh: a joint pass writes experts out only where a row's own bill holds them" {
     var xfm: Transformer = undefined;
     xfm.plugin = null;
-    // Flash-Next: 819 rows run on the codes, 820 write 512 experts out.
-    xfm.config = .{ .oqh = true, .num_experts = 512, .num_experts_per_tok = 10, .hidden_size = 2560, .moe_intermediate_size = 640 };
+    const device = @import("../../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    var d = device.device();
+    // Both of t4 experts. Flash-Next: 819 rows run on the codes, 820 write 512 experts out, on NAX and off it.
+    const flash: ModelConfig = .{ .num_experts = 512, .num_experts_per_tok = 10, .hidden_size = 2560, .moe_intermediate_size = 640 };
+    // Qwen4-35B-A3B: up to 512 rows run on the codes, off NAX 256.
+    const a3b: ModelConfig = .{ .num_experts = 256, .num_experts_per_tok = 8, .hidden_size = 2048, .moe_intermediate_size = 512 };
     const ids: [900]i32 = @splat(0);
-    const Case = struct { rows: usize, chunk: usize, tail: usize = 0, joint: bool };
+    const Case = struct { config: ModelConfig, rows: usize = 3, chunk: usize, tail: usize = 0, joint: bool, joint_off_nax: bool };
     for ([_]Case{
-        .{ .rows = 3, .chunk = 500, .joint = false },
-        .{ .rows = 3, .chunk = 0, .tail = 500, .joint = false },
-        .{ .rows = 3, .chunk = 200, .tail = 200, .joint = true },
-        .{ .rows = 3, .chunk = 900, .joint = true },
-    }) |c| for ([_]bool{ true, false }) |oqh| {
+        .{ .config = flash, .chunk = 500, .joint = false, .joint_off_nax = false },
+        .{ .config = flash, .chunk = 0, .tail = 500, .joint = false, .joint_off_nax = false },
+        .{ .config = flash, .chunk = 200, .tail = 200, .joint = true, .joint_off_nax = true },
+        .{ .config = flash, .chunk = 900, .joint = true, .joint_off_nax = true },
+        .{ .config = a3b, .chunk = 85, .joint = true, .joint_off_nax = true },
+        .{ .config = a3b, .chunk = 100, .joint = true, .joint_off_nax = false },
+        .{ .config = a3b, .chunk = 0, .tail = 100, .joint = true, .joint_off_nax = false },
+        .{ .config = a3b, .chunk = 200, .joint = false, .joint_off_nax = false },
+        .{ .config = a3b, .chunk = 300, .joint = false, .joint_off_nax = true },
+    }) |c| for ([_]u32{ 8, 8, 0 }, [_]bool{ true, false, false }) |oqh, nax| {
+        errdefer std.debug.print("{d} experts, chunk {d}, tail {d}, oqh {d}, nax {}\n", .{ c.config.num_experts, c.chunk, c.tail, oqh, nax });
+        d.nax = nax;
+        device.device_override = d;
+        xfm.config = c.config;
         xfm.config.oqh = oqh;
         var g: Group = .{ .members = &.{}, .rest = undefined, .rest_ctx = undefined, .xfm = &xfm, .n = c.rows };
         for (g.rows[0..c.rows]) |*r| r.* = .{ .ctx = undefined, .allocator = testing.allocator, .chunk = ids[0..c.chunk], .tail = ids[0..c.tail], .cp_pos = null };
         g.flush();
         // This fixture has no trunk: a joint pass fails on it, rows left to themselves do not.
-        try testing.expectEqual(@as(?anyerror, if (c.joint or !oqh) error.PrefillRowsUnsupported else null), g.failed);
+        try testing.expectEqual(@as(?anyerror, if ((if (nax) c.joint else c.joint_off_nax) or oqh == 0) error.PrefillRowsUnsupported else null), g.failed);
     };
 }
 

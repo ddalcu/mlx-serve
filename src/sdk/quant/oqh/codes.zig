@@ -9,21 +9,58 @@ const Str = abi.Str;
 const Verdict = abi.Verdict;
 
 /// A code's 16x16 tile: `words` u32, `step` trellis bits a four-value step, `fine` bits a value beside the trellis;
-/// a value is `scale * coarse + delta * fine - center256 / 256`.
-pub const Code = struct { name: []const u8, words: u32, step: u32, fine: u32 = 0, muls: u32 = 1, scale: u32 = 1, delta: u32 = 0, center256: u32 };
+/// a value is `scale * coarse + delta * fine - center256 / 256`. Past `off_nax` rows a matrix is faster written out on
+/// a GPU without NAX.
+pub const Code = struct { name: []const u8, words: u32, step: u32, fine: u32 = 0, muls: u32 = 1, scale: u32 = 1, delta: u32 = 0, center256: u32, off_nax: u32 };
 
 pub const codes = [_]Code{
-    .{ .name = "t2", .words = 16, .step = 8, .center256 = 32347 },
-    .{ .name = "t2p5", .words = 20, .step = 10, .center256 = 32347 },
-    .{ .name = "t3", .words = 24, .step = 12, .center256 = 32347 },
-    .{ .name = "t3p5", .words = 28, .step = 6, .fine = 2, .muls = 2, .delta = 4, .center256 = 21 * 256 },
-    .{ .name = "t4", .words = 32, .step = 8, .fine = 2, .muls = 3, .delta = 4, .center256 = 57 * 128 },
-    .{ .name = "t5", .words = 40, .step = 8, .fine = 3, .muls = 3, .scale = 4, .delta = 7, .center256 = 229 * 128 },
-    .{ .name = "t6", .words = 48, .step = 8, .fine = 4, .muls = 3, .scale = 4, .delta = 3, .center256 = 225 * 128 },
+    .{ .name = "t2", .words = 16, .step = 8, .center256 = 32347, .off_nax = 16 },
+    .{ .name = "t2p5", .words = 20, .step = 10, .center256 = 32347, .off_nax = 16 },
+    .{ .name = "t3", .words = 24, .step = 12, .center256 = 32347, .off_nax = 16 },
+    .{ .name = "t3p5", .words = 28, .step = 6, .fine = 2, .muls = 2, .delta = 4, .center256 = 21 * 256, .off_nax = 12 },
+    .{ .name = "t4", .words = 32, .step = 8, .fine = 2, .muls = 3, .delta = 4, .center256 = 57 * 128, .off_nax = 8 },
+    .{ .name = "t5", .words = 40, .step = 8, .fine = 3, .muls = 3, .scale = 4, .delta = 7, .center256 = 229 * 128, .off_nax = 10 },
+    .{ .name = "t6", .words = 48, .step = 8, .fine = 4, .muls = 3, .scale = 4, .delta = 3, .center256 = 225 * 128, .off_nax = 8 },
 };
 
-/// Rows a matrix multiplies straight from its codes; past them the matrix is written out for MLX's matmul.
+/// Rows a matrix multiplies straight from its codes on NAX, and the most off it.
 pub const direct_rows = 16;
+
+/// The least MLX's buffer pool holds by default (`mlxCacheLimitBytes`; `MLX_SERVE_CACHE_LIMIT` and media generation on a
+/// small Mac go lower). A bank past it may be allocated anew every layer, which eats what writing it out from fewer rows
+/// gains.
+pub const pooled_bytes = 2 << 30;
+
+/// Rows a matrix multiplies straight from its codes; past them it is written out for MLX's matmul, with its whole bank:
+/// `written` bytes in f16.
+pub fn directRows(off_nax: u32, written: u64, nax: bool) u32 {
+    return if (nax or written > pooled_bytes) direct_rows else off_nax;
+}
+
+/// The fewest `off_nax` rows of any code.
+const fewest_rows = blk: {
+    var rows: u32 = direct_rows;
+    for (codes) |c| rows = @min(rows, c.off_nax);
+    break :blk rows;
+};
+
+/// The fewest `off_nax` rows among the codes of the pack's routed experts, 0 without the marker. A marker that names
+/// none of them counts as `fewest_rows`: the prefill's bill reads this.
+pub fn expertRows(root: std.json.ObjectMap) u32 {
+    const marker = root.get("omlx_oqh") orelse return 0;
+    if (marker == .null) return 0;
+    var fewest: ?u32 = null;
+    if (marker == .object) if (marker.object.get("tensors")) |tensors| if (tensors == .object) {
+        for (tensors.object.keys(), tensors.object.values()) |path, t| {
+            if (std.mem.indexOf(u8, path, ".switch_mlp.") == null or t != .object) continue;
+            const name = t.object.get("code") orelse continue;
+            for (codes) |c| if (name == .string and std.mem.eql(u8, c.name, name.string)) {
+                fewest = @min(fewest orelse c.off_nax, c.off_nax);
+            };
+        }
+    };
+    return fewest orelse fewest_rows;
+}
 
 /// The routed experts a config declares.
 const Experts = struct { num_experts: c_int = 0, hidden_size: c_int = 0, moe_intermediate_size: c_int = 0 };

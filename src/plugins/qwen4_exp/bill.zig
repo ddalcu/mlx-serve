@@ -7,7 +7,8 @@ const gather_mod = @import("qsa/gather.zig");
 const score_mod = @import("../../sdk/blocks/attention/sparse_block/score.zig");
 const attn256 = @import("../../sdk/blocks/attention/attn256.zig");
 const model_mod = @import("../../sdk/config/model.zig");
-const direct_rows = @import("../../sdk/quant/oqh/codes.zig").direct_rows;
+const directRows = @import("../../sdk/quant/oqh/codes.zig").directRows;
+const device = @import("../../mlx/device.zig");
 const qconfig = @import("config.zig");
 const toModelConfig = @import("model_config.zig").toModelConfig;
 
@@ -42,8 +43,9 @@ pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64
 /// them; the layers before it are released by then.
 pub fn oqhMatrixBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
     const experts: u64 = config.num_experts;
-    if (!config.oqh or fwd * config.num_experts_per_tok <= direct_rows * experts) return 0;
-    return 3 * experts * config.moe_intermediate_size * config.hidden_size * 2;
+    const written = 3 * experts * config.moe_intermediate_size * config.hidden_size * 2;
+    if (config.oqh == 0 or fwd * config.num_experts_per_tok <= directRows(config.oqh, written, device.device().nax) * experts) return 0;
+    return written;
 }
 
 /// Layers between a prefill's evals: every one where oQh experts are written out, or the next layers' matrices are
@@ -112,23 +114,81 @@ test "qwen4_exp bill: a wide pass bills one layer of oQh experts written out, at
     const t = std.testing;
     const needed = @import("../../engines/mlx/admission/prefill_chunk.zig").prefillNeededAtChunk;
     const json = @embedFile("../../fixtures/model-configs/qwen4_exp-iq-mlx-4.7bpw.json");
-    const marked = try std.mem.concat(t.allocator, u8, &.{ "{\"omlx_oqh\":{\"version\":2},", json[std.mem.indexOfScalar(u8, json, '{').? + 1 ..] });
+    const marked = try std.mem.concat(t.allocator, u8, &.{ "{\"omlx_oqh\":{\"version\":2,\"tensors\":{\"l.0.mlp.switch_mlp.down_proj\":{\"code\":\"t3\"},\"l.1.mlp.switch_mlp.down_proj\":{\"code\":\"t4\"}}},", json[std.mem.indexOfScalar(u8, json, '{').? + 1 ..] });
     defer t.allocator.free(marked);
-    var c = try model_mod.parseConfigFromJson(t.allocator, marked);
-    defer c.deinit(t.allocator);
-    var plain = c;
-    plain.oqh = false;
-    var p: abi.Parsed = .{};
-    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = marked }} };
-    try t.expect(qconfig.parse(&mem.packDir(), .of(marked), .{}, null, true, &p).isOk());
-    defer qconfig.freeParsed(&p);
-    // Flash-Next: 512 experts of 2560 x 640, 10 a token.
-    for ([_]u32{ 819, 820 }, [_]u64{ 0, 5_033_164_800 }, [_]u32{ 4, 1 }) |chunk, written, cadence| {
-        try t.expectEqual(cadence, evalCadence(&c, chunk, 4));
-        try t.expectEqual(written, prefillTransientReserve(&c, 16, chunk) - prefillTransientReserve(&plain, 16, chunk));
-        try t.expectEqual(written, needed(&c, 8192, 1, 16, chunk, .{}) - needed(&plain, 8192, 1, 16, chunk, .{}));
-        try t.expectEqual(written, prefillBytes(&p, 8192, chunk, 16, 0) - qsaMaskBytes(&c, chunk, 8192));
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    var d = device.device();
+    // Experts of 2560 x 640, 10 a token, the heaviest t4. Flash-Next has 512; 218 are the most within the buffer pool.
+    const Case = struct { experts: u32, nax: bool, last: u32, written: u64 };
+    for ([_]Case{
+        .{ .experts = 512, .nax = true, .last = 819, .written = 5_033_164_800 },
+        .{ .experts = 512, .nax = false, .last = 819, .written = 5_033_164_800 },
+        .{ .experts = 219, .nax = false, .last = 350, .written = 2_152_857_600 },
+        .{ .experts = 218, .nax = true, .last = 348, .written = 2_143_027_200 },
+        .{ .experts = 218, .nax = false, .last = 174, .written = 2_143_027_200 },
+    }) |case| {
+        errdefer std.debug.print("{d} experts, nax {}\n", .{ case.experts, case.nax });
+        d.nax = case.nax;
+        device.device_override = d;
+        var nb: [32]u8 = undefined;
+        const sized = try std.mem.replaceOwned(u8, t.allocator, marked, "\"num_experts\": 512", try std.fmt.bufPrint(&nb, "\"num_experts\": {d}", .{case.experts}));
+        defer t.allocator.free(sized);
+        var c = try model_mod.parseConfigFromJson(t.allocator, sized);
+        defer c.deinit(t.allocator);
+        var plain = c;
+        plain.oqh = 0;
+        var p: abi.Parsed = .{};
+        const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = sized }} };
+        try t.expect(qconfig.parse(&mem.packDir(), .of(sized), .{}, null, true, &p).isOk());
+        defer qconfig.freeParsed(&p);
+        for ([_]u32{ case.last, case.last + 1 }, [_]u64{ 0, case.written }, [_]u32{ 4, 1 }) |chunk, written, cadence| {
+            try t.expectEqual(cadence, evalCadence(&c, chunk, 4));
+            try t.expectEqual(written, prefillTransientReserve(&c, 16, chunk) - prefillTransientReserve(&plain, 16, chunk));
+            try t.expectEqual(written, needed(&c, 8192, 1, 16, chunk, .{}) - needed(&plain, 8192, 1, 16, chunk, .{}));
+            try t.expectEqual(written, prefillBytes(&p, 8192, chunk, 16, 0) - qsaMaskBytes(&c, chunk, 8192));
+        }
     }
+}
+
+test "qwen4_exp oqh: a pass writes its experts out from the row its bill counts them, on NAX and off it" {
+    const t = std.testing;
+    const quant = @import("../../abi/quant.zig");
+    const mlx = @import("../../mlx/ffi.zig");
+    const codes = @import("../../sdk/quant/oqh/codes.zig").codes;
+    const wide = @import("../../sdk/quant/oqh/format.zig").wide;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    var d = device.device();
+    const Case = struct { experts: u32, top: u32, hidden: u32, inter: u32, off_nax: [7]u32 };
+    for ([_]Case{
+        // Flash-Next, 5 GB a bank: 16 rows a matrix everywhere.
+        .{ .experts = 512, .top = 10, .hidden = 2560, .inter = 640, .off_nax = @splat(819) },
+        // Qwen4-35B-A3B, 1.6 GB: t2 to t6 at 16, 16, 16, 12, 8, 10 and 8 off NAX.
+        .{ .experts = 256, .top = 8, .hidden = 2048, .inter = 512, .off_nax = .{ 512, 512, 512, 384, 256, 320, 256 } },
+    }) |case| for (codes, case.off_nax, 0..) |code, off_nax, bits| for ([_]bool{ true, false }) |nax| {
+        errdefer std.debug.print("{d} experts of {s}, nax {}\n", .{ case.experts, code.name, nax });
+        d.nax = nax;
+        device.device_override = d;
+        var bank: [2]quant.Weight = @splat(.{ .bits = @intCast(bits) });
+        defer for (&bank) |w| {
+            _ = mlx.mlx_array_free(.{ .ctx = w.w.ctx });
+        };
+        // Never evaluated: only their shapes are read.
+        for (&bank, [_]u32{ 2 * case.inter, case.hidden }, [_]u32{ case.hidden, case.inter }) |*w, n, k| {
+            var words = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&words, &[_]c_int{ @intCast(case.experts), @intCast(n), @intCast(k * code.words / 256) }, 3, .uint32, s));
+            w.w = .{ .ctx = words.ctx };
+        }
+        const config: model_mod.ModelConfig = .{ .oqh = code.off_nax, .num_experts = case.experts, .num_experts_per_tok = case.top, .hidden_size = case.hidden, .moe_intermediate_size = case.inter };
+        const last = if (nax) 16 * case.experts / case.top else off_nax;
+        for ([_]u32{ last, last + 1 }, [_]bool{ false, true }) |rows, written| {
+            try t.expectEqual(written, wide(&.{ &bank[0], &bank[1] }, @intCast(rows * case.top)));
+            try t.expectEqual(written, oqhMatrixBytes(&config, rows) > 0);
+        }
+    };
 }
 
 test "qsaMaskBytes: a qwen4_exp twin bills the QSA mask and steps a rung the qwen3_5 twin keeps" {

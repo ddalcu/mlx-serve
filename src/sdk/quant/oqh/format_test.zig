@@ -8,7 +8,9 @@ const resident = @import("../../weights/resident.zig");
 const ref = @import("../../testing/oqh.zig");
 const Tensors = @import("../../testing/tensors.zig").Tensors;
 const format = @import("format.zig");
-const all_codes = @import("codes.zig").codes;
+const codes_mod = @import("codes.zig");
+const all_codes = codes_mod.codes;
+const device = @import("../../../mlx/device.zig");
 const table = format.table;
 const testing = std.testing;
 
@@ -60,11 +62,19 @@ fn miss(got: abi.Array, want: []const f64) !f64 {
     return worst / @sqrt(sq / @as(f64, @floatFromInt(want.len)));
 }
 
-/// f32 sums straight from the codes; f16 matrices and rows past `direct_rows`.
+/// f32 sums straight from the codes; f16 matrices and rows past the codes' reach.
 const direct_miss = 5e-6;
 const wide_miss = 5e-3;
 /// A bf16 output's last rounding, of values up to four times their RMS.
 const bf16_miss = 2e-2;
+
+/// This machine, with or without NAX.
+fn pinNax(nax: bool) void {
+    device.device_override = null;
+    var d = device.device();
+    d.nax = nax;
+    device.device_override = d;
+}
 
 fn randomRows(a: std.mem.Allocator, len: usize, seed: u64) !struct { []f64, []f32 } {
     var prng = std.Random.DefaultPrng.init(seed);
@@ -100,7 +110,9 @@ test "quant oqh: a linear, and the halves of a joined gate and up, multiply as t
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for (all_codes, [_]usize{ 640, 512, 1536, 128, 640, 1024, 768 }, 1..) |c, k, seed| {
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    for (all_codes, [_]usize{ 640, 512, 1536, 128, 640, 1024, 768 }, [_]usize{ 16, 16, 16, 12, 8, 10, 8 }, 1..) |c, k, off_nax, seed| {
         const n = 256;
         var t = Tensors.init(a, 0);
         const m = try ref.Matrix.init(&t, "l.gate_up_proj", c, 0, n, k, @intCast(seed));
@@ -113,7 +125,10 @@ test "quant oqh: a linear, and the halves of a joined gate and up, multiply as t
             var w: abi.Weight = .{};
             try testing.expect(table.load_tensor(&ctx, .of(name), 0, &w).isOk());
             defer table.release(&w);
-            for ([_]usize{ 1, format.direct_rows, format.direct_rows + 1 }) |rows| {
+            for ([_]bool{ true, true, true, false, false }, [_]usize{ 1, 0, 1, 0, 1 }, 0..) |nax, past, step| {
+                pinNax(nax);
+                const last = if (nax) 16 else off_nax;
+                const rows = if (step == 0) 1 else last + past;
                 const x, const xf = try randomRows(a, rows * k, seed);
                 const want = try a.alloc(f64, rows * (hi - lo));
                 for (0..rows) |i| {
@@ -127,7 +142,7 @@ test "quant oqh: a linear, and the halves of a joined gate and up, multiply as t
                 try testing.expect(table.matmul(&w, .{ .ctx = xa.ctx }, ctx.stream, &got).isOk());
                 const off = try miss(got, want);
                 errdefer std.debug.print("{s} {s} k {d}, {d} rows: {e}\n", .{ c.name, name, k, rows, off });
-                try testing.expect(off < if (rows <= format.direct_rows) @as(f64, direct_miss) else wide_miss);
+                try testing.expect(if (rows <= last) off < direct_miss else off > direct_miss and off < wide_miss);
             }
         }
         var none: abi.Weight = .{};
@@ -154,8 +169,12 @@ test "quant oqh: routed experts sum as their float64 matrices, straight from the
     var bank: [3]abi.Weight = @splat(.{});
     defer for (&bank) |*w| table.release(w);
     for (&bank, [_][]const u8{ "b.gate_proj", "b.up_proj", "b.down_proj" }) |*w, name| try testing.expect(table.load_bank(&ctx, .of(name), 0, w).isOk());
-    // Flash-Next serves 10 experts a token in bf16.
-    for ([_]usize{ 1, 5, 40, 4, 5 }, [_]usize{ 2, 2, 2, 10, 10 }, [_]mlx.mlx_dtype{ .float32, .float32, .float32, .bfloat16, .bfloat16 }) |rows, top, dt| {
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    // Flash-Next serves 10 experts a token in bf16. Off NAX the t4 down takes the t2p5 gate and up along at 24 pairs.
+    for ([_]usize{ 1, 5, 40, 12, 13, 4, 5 }, [_]usize{ 2, 2, 2, 2, 2, 10, 10 }, [_]mlx.mlx_dtype{ .float32, .float32, .float32, .float32, .float32, .bfloat16, .bfloat16 }) |rows, top, dt| for ([_]bool{ true, false }) |nax| {
+        pinNax(nax);
+        const last: usize = if (nax) 16 * e else 8 * e;
         const x, const xf = try randomRows(a, rows * d, rows);
         for (x, xf) |*v, *f| {
             f.* = @bitCast(@as(u32, @bitCast(f.* * 8)) & 0xffff0000); // exact in bf16
@@ -191,7 +210,30 @@ test "quant oqh: routed experts sum as their float64 matrices, straight from the
         try testing.expectEqual(dt, mlx.mlx_array_dtype(.{ .ctx = got.ctx }));
         const off = try miss(got, want);
         errdefer std.debug.print("{d} rows of {d}: {e}\n", .{ rows, top, off });
-        try testing.expect(off < if (dt == .bfloat16) @as(f64, bf16_miss) else if (rows * top <= format.direct_rows * e) @as(f64, direct_miss) else wide_miss);
+        try testing.expect(off < if (dt == .bfloat16) @as(f64, bf16_miss) else if (rows * top <= last) @as(f64, direct_miss) else wide_miss);
+        if (dt == .float32) try testing.expectEqual(rows * top > last, off > direct_miss);
+    };
+}
+
+test "quant oqh: a pack's experts count at the fewest rows of their codes, and a bank past the buffer pool at 16" {
+    const Case = struct { json: []const u8, rows: u32 };
+    for ([_]Case{
+        .{ .json = "{}", .rows = 0 },
+        .{ .json = "{\"omlx_oqh\":{\"version\":2}}", .rows = 8 },
+        .{ .json = "{\"omlx_oqh\":{\"tensors\":{\"l.0.self_attn.o_proj\":{\"code\":\"t3\"}}}}", .rows = 8 },
+        .{ .json = "{\"omlx_oqh\":{\"tensors\":{\"l.0.self_attn.o_proj\":{\"code\":\"t6\"},\"l.0.mlp.switch_mlp.down_proj\":{\"code\":\"t3\"}}}}", .rows = 16 },
+        .{ .json = "{\"omlx_oqh\":{\"tensors\":{\"l.0.mlp.switch_mlp.down_proj\":{\"code\":\"t3p5\"},\"l.1.mlp.switch_mlp.down_proj\":{\"code\":\"t5\"}}}}", .rows = 10 },
+    }) |c| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.json, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(c.rows, codes_mod.expertRows(parsed.value.object));
+    }
+    // The smallest pool MLX is given, on a Mac of any size.
+    const pool = @import("../../../mlx/state.zig").mlxCacheLimitBytes(1);
+    try testing.expectEqual(pool, codes_mod.pooled_bytes);
+    for ([_]u64{ pool, pool + 1 }, [_]u32{ 8, 16 }) |written, rows| {
+        try testing.expectEqual(rows, codes_mod.directRows(8, written, false));
+        try testing.expectEqual(16, codes_mod.directRows(8, written, true));
     }
 }
 
