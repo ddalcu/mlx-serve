@@ -130,6 +130,7 @@ pub const SamplingDefaults = struct {
 
 /// Effective serving settings, resolved the way a request that sends no overrides sees them.
 const PropsSettings = struct {
+    revision: []const u8 = "",
     engine: []const u8,
     kv_quant: []const u8,
     kv_attn_mode: KvAttnMode,
@@ -225,6 +226,7 @@ pub fn resolveSamplingDefaults(
 
 /// Server-wide settings before any model is loaded (shared base for both `/props` arms).
 pub fn noModelPropsSettings(gen: generation_settings.Profile) PropsSettings {
+    const root = @import("root");
     const launch = http_server.launch();
     const cfg = http_server.serverState().server_config;
     const es = mlx_engine.settings();
@@ -233,6 +235,7 @@ pub fn noModelPropsSettings(gen: generation_settings.Profile) PropsSettings {
     else
         "off";
     return .{
+        .revision = if (@hasDecl(root, "source_revision")) root.source_revision else "",
         .engine = "none",
         .kv_quant = kv_q,
         .kv_attn_mode = cfg.kv_attn_mode,
@@ -293,6 +296,9 @@ fn fmtOptU32(buf: []u8, v: ?u32) ![]const u8 {
 
 /// The /props "settings" object: leading-comma fragment spliced before the props root close.
 pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 {
+    // llmprobe saves the settings object with each run. Keep the Git identity separate from the release.
+    var revision_buf: [96]u8 = undefined;
+    const revision_json = if (st.revision.len == 0) "" else try std.fmt.bufPrint(&revision_buf, ",\"revision\":{f}", .{std.json.fmt(st.revision, .{})});
     var param_buf: [32]u8 = undefined;
     const param: []const u8 = switch (st.mtp_acceptance) {
         .exact => "null",
@@ -316,17 +322,14 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
         try fmtOptU32(&tk_buf, st.sampling_defaults.top_k),
         st.sampling_defaults.max_tokens,
     });
-    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\",\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"decode_attn_quant\":{},\"prefill_chunk\":{d},\"mtp\":{s},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"ctx_size\":{d},\"request_timeout_sec\":{d},\"sampling_defaults\":{s},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d}}}}}", .{
-        build_options.version,     st.engine,
-        st.kv_quant,               @tagName(st.kv_attn_mode),
-        st.decode_attn_quant,      st.prefill_chunk,
-        mtp_json,                  st.drafter,
-        st.pld.enable,             st.pld.draft_len,
-        st.pld.key_len,            st.max_concurrent,
-        st.prefill_decode_share,   st.ctx_size,
-        st.request_timeout_sec,    samp_json,
-        st.prefix_cache_ram_enabled, st.prefix_cache_mem_bytes,
-        st.prefix_cache_disk_bytes,
+    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\"{s},\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"decode_attn_quant\":{},\"prefill_chunk\":{d},\"mtp\":{s},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"ctx_size\":{d},\"request_timeout_sec\":{d},\"sampling_defaults\":{s},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d}}}}}", .{
+        build_options.version,     revision_json,              st.engine,
+        st.kv_quant,               @tagName(st.kv_attn_mode),  st.decode_attn_quant,
+        st.prefill_chunk,          mtp_json,                   st.drafter,
+        st.pld.enable,             st.pld.draft_len,           st.pld.key_len,
+        st.max_concurrent,         st.prefill_decode_share,    st.ctx_size,
+        st.request_timeout_sec,    samp_json,                  st.prefix_cache_ram_enabled,
+        st.prefix_cache_mem_bytes, st.prefix_cache_disk_bytes,
     });
 }
 
@@ -680,6 +683,7 @@ test "glpPropsJson: the /props glp object names the vector, never its path" {
 
 test "settingsPropsJson: /props names the effective serving settings a benchmark ran under" {
     const frag = try settingsPropsJson(testing.allocator, .{
+        .revision = "123456abcdef-dirty",
         .engine = "mlx",
         .kv_quant = "8",
         .kv_attn_mode = .auto,
@@ -706,6 +710,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     defer parsed.deinit();
     const st = (parsed.value.object.get("settings") orelse return error.MissingSettings).object;
     try testing.expectEqualStrings(build_options.version, st.get("version").?.string);
+    try testing.expectEqualStrings("123456abcdef-dirty", (st.get("revision") orelse return error.MissingRevision).string);
     try testing.expectEqualStrings("8", st.get("kv_quant").?.string);
     try testing.expectEqualStrings("auto", st.get("kv_attn_mode").?.string);
     try testing.expect(st.get("decode_attn_quant").?.bool);
@@ -720,6 +725,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     defer testing.allocator.free(exact);
     var ep = try std.json.parseFromSlice(std.json.Value, testing.allocator, exact[",\"settings\":".len..], .{});
     defer ep.deinit();
+    try testing.expect(!ep.value.object.contains("revision"));
     try testing.expect(ep.value.object.get("mtp").?.object.get("acceptance_param").? == .null);
 }
 

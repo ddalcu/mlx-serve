@@ -8,6 +8,7 @@ const main_mod = @import("main.zig");
 
 // What the absorbed modules read from their host root (`mlx_host`), as `main.zig` declares them.
 pub const http_routes = @import("host/http/router.zig");
+pub const source_revision = @import("cli_version").revision;
 pub const env = main_mod.env;
 pub const mlx = main_mod.mlx;
 pub const io_util = main_mod.io_util;

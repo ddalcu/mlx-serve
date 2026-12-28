@@ -47,8 +47,8 @@ pub fn readLlamaTag(b: *std.Build) ?[]const u8 {
     return if (trimmed.len == 0) null else b.dupe(trimmed);
 }
 
-/// Benchmarks need to distinguish commits between releases. Keep the revision in the
-/// CLI and startup logs so API clients and plugin kit filenames retain the release number.
+/// Benchmarks need to distinguish commits between releases. Report the revision
+/// separately so API version fields and plugin kit filenames retain the release number.
 pub const Version = struct {
     release: []const u8,
     // Null for a stamped build, empty for source without Git metadata.
@@ -101,6 +101,7 @@ pub const Version = struct {
     pub fn addDisplay(self: Version, b: *std.Build, exe: *std.Build.Module) void {
         const opts = b.addOptions();
         opts.addOption([]const u8, "value", self.display(b));
+        opts.addOption([]const u8, "revision", self.revision orelse "");
         exe.addOptions("cli_version", opts);
     }
 
@@ -111,7 +112,7 @@ pub const Version = struct {
     }
 };
 
-/// Only the host prints the source revision. Keep it out of the engine and plugin object cache keys.
+/// Only the host reports the source revision. Keep it out of the engine and plugin object cache keys.
 pub fn copyUnitImports(unit: *std.Build.Module, exe: *std.Build.Module, root: []const u8) void {
     var it = exe.import_table.iterator();
     while (it.next()) |e| {

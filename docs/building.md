@@ -34,13 +34,13 @@ export PATH="$PWD/.zig-toolchain:$PATH"
 zig build -Doptimize=ReleaseFast                     # always ReleaseFast; Debug is 2-4x slower
 ```
 
-To identify a benchmark build, save the first line of `./zig-out/bin/mlx-serve --version` or the server startup log.
-For example, a source build can print `mlx-serve 26.12.6 (source 4f67fcb94eb7) (fast)` while `/props` reports
-`server_version` as `26.12.6`. The revision gets `-dirty` for tracked edits or `-unknown` if Git cannot check for edits.
+For benchmark runs, `GET /props` exposes the same revision as `./zig-out/bin/mlx-serve --version` and the startup log.
+For example, `mlx-serve 26.12.6 (source 123456abcdef) (fast)` reports `123456abcdef` in `settings.revision`.
+The revision gets `-dirty` for tracked edits or `-unknown` if Git cannot check for edits.
 
 A direct Zig build uses the nearest reachable release tag (`vYY.M.N`). A shallow checkout without a reachable
 tag falls back to `app/Info.plist`, which can lag behind the latest release. A source archive without Git metadata
-shows `(source)`. An explicit `-Dversion=<version>` takes precedence and omits the source label.
+shows `(source)`. An explicit `-Dversion=<version>` takes precedence and omits the source label. Both cases omit `settings.revision`.
 
 ### Incremental builds on macOS
 
