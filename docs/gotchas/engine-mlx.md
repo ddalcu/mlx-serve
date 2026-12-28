@@ -846,14 +846,6 @@ Defect: four concurrent repetitive prompts decoded serially at 9.5 tok/s each wi
 Cause: `batchable` refused any slot whose request armed PLD; PLD drafted nothing and its yield gate turned it off.
 Fix: `slotTicksRegular` reads dispatch (`specTickMode` + `spec_disabled_runtime`); 12.3 tok/s each.
 
-### A joint prefill can stall the stream that was already decoding
-
-Seven Qwen4 prompts can fit in one joint forward, leaving no chunk boundary for a running stream.
-Splitting every burst into smaller groups rereads the weights and delays the last request. On G16S,
-short groups yield once at a layer sync. A long group can serve one row first if all seven are ready.
-The nested decode needs fresh forward generations and must leave prefill errors with the outer group.
-Covered by `tests/test_batched_prefill_join.py`.
-
 ### A batched group is bounded by padding waste, not slot count
 Defect: one slot at 100k beside three at 1k built a ~6.5 GB padded per-tick transient no gate billed: an uncatchable
 OOM. Fix: `groupKeepCount` keeps the largest prefix (by kv_len) whose padded tensor stays within `MAX_PAD_WASTE` 1.5

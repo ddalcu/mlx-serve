@@ -14,11 +14,6 @@ const CheckpointSink = @import("kv/cache_ops.zig").CheckpointSink;
 const CacheSlot = @import("kv/cache_ops.zig").Slot;
 const Transformer = @import("transformer.zig").Transformer;
 
-pub const GroupInterleave = struct {
-    tick: @import("generate/options.zig").InterleaveHook,
-    percent: u8,
-};
-
 /// A draft tree's verify rows: row w sits at position offset + depth[w], and
 /// its keys and recurrence follow its ancestors.
 pub const SpecTree = struct {
@@ -73,8 +68,6 @@ pub const ForwardCtx = struct {
     capture_hidden_all: ?*mlx.mlx_array = null,
     /// A batched prefill's rows for this prompt (`batched/prefill_rows.zig`): `forwardWith` reads them in place of forwarding.
     prefilled: ?*@import("batched/prefill_rows.zig").Row = null,
-    /// Borrowed only by the first row during the joint chunk forward.
-    group_interleave: ?GroupInterleave = null,
     /// qwen4_exp: receives the PRE-mixer hyper-connection stream `[B, L,
     /// hc*hidden]` (all positions) — what the MTP head consumes.
     capture_stream_all: ?*mlx.mlx_array = null,

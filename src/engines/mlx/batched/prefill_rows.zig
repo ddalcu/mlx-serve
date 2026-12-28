@@ -14,7 +14,6 @@ const plugin_config = @import("../plugin/config.zig");
 const abi = @import("../../../abi/plugin.zig");
 const checkpoint = @import("../ssm/checkpoint.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
-const GroupInterleave = @import("../forward_ctx.zig").GroupInterleave;
 const Transformer = @import("../transformer.zig").Transformer;
 const MAX_BATCH_ROWS = @import("layered.zig").MAX_BATCH_ROWS;
 const Slot = @import("../slot.zig").Slot;
@@ -67,27 +66,6 @@ fn groupKind(xfm: *Transformer) GroupKind {
     if (pluginBatchesPrefill(xfm)) return .plugin;
     if (intree.inner(xfm) != null) return .trunk;
     return .unsupported;
-}
-
-/// Only the resident in-tree trunk can yield a joint forward to a nested decode.
-pub fn canInterleave(slot: *Slot) bool {
-    const xfm = slot.model.transformer orelse return false;
-    const t = intree.inner(xfm) orelse return false;
-    return !pluginBatchesPrefill(xfm) and !t.hasStreamedExperts() and t.dist_peer == null and
-        t.tp == null and t.outside == null and lateLayout(&t.config, t.moe_layers);
-}
-
-fn lateLayout(cfg: *const @import("../../../sdk/config/model.zig").ModelConfig, layers: []const @import("../layer_weights.zig").MoeLayerWeights) bool {
-    if (cfg.hidden_size != 2048 or cfg.num_experts != 256 or cfg.num_experts_per_tok != 8 or
-        cfg.moe_intermediate_size != 512 or cfg.hidden_act != .silu or cfg.swiglu_limit > 0 or layers.len == 0) return false;
-    if (@import("../../../sdk/blocks/linear/prefill_dq_gemm.zig").f16PrefillEnabled()) return false;
-    if (!@import("../../../sdk/blocks/mlp/fused_activations.zig").swigluFusedEnabled()) return false;
-    // The extra forward only pays for itself when the remaining rows can reuse the SIMD tiles.
-    for (layers) |*layer| switch (layer.mlp) {
-        .moe => |*mw| if (!@import("../../../sdk/blocks/moe/gather_qmm_simd.zig").supportsWeights(mw)) return false,
-        .dense => return false,
-    };
-    return true;
 }
 
 /// `order` = the group first (the eligible slots of the first eligible one's model, at most `MAX_BATCH_ROWS` and
@@ -194,8 +172,6 @@ pub const Group = struct {
     /// Prefills the slots after the one arriving (the scheduler's chain).
     rest: *const fn (*anyopaque) void,
     rest_ctx: *anyopaque,
-    interleave: ?GroupInterleave = null,
-    decode_ns: u64 = 0,
     xfm: *Transformer = undefined,
     rows: [MAX_BATCH_ROWS]Row = undefined,
     n: usize = 0,
@@ -218,11 +194,6 @@ pub const Group = struct {
         if (!g.done) g.flush();
         if (g.failed) |e| return e;
         if (row.n_spans > 0) ctx.prefilled = row;
-    }
-
-    pub fn checkSoloSample(g: *const Group) !void {
-        // A split lead samples alone and must own its error before another slot can decode.
-        if (g.members.len == 1 and mlx.errorPending()) try mlx.checkError();
     }
 
     fn flush(g: *Group) void {
@@ -288,11 +259,6 @@ pub const Group = struct {
         if (level_info) log.info("[batched-prefill] engaged (rows={d} tokens={d})\n", .{ g.n, chunk_tokens + tail_tokens }) else log.debug("[batched-prefill] engaged (rows={d} tokens={d})\n", .{ g.n, chunk_tokens + tail_tokens });
     }
 
-    fn chunkHook(g: *const Group, chunk_rows: usize) ?GroupInterleave {
-        // A cached row can have only a tail. A held slot never arrives at all.
-        return if (g.n == g.members.len and chunk_rows >= 2) g.interleave else null;
-    }
-
     /// One joint forward over every row's chunk (or tail) span; returns the tokens it forwarded.
     fn forwardSpans(g: *Group, which: enum { chunk, tail }) !usize {
         var tokens: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
@@ -325,9 +291,6 @@ pub const Group = struct {
             .plugin => try plugin_driver.forwardPrefillGroup(g.xfm, ctxs[0..m], tokens[0..m], out[0..m]),
             .trunk => {
                 const t = intree.inner(g.xfm) orelse return error.PrefillRowsUnsupported;
-                const prev = ctxs[0].group_interleave;
-                defer ctxs[0].group_interleave = prev;
-                ctxs[0].group_interleave = if (which == .chunk) g.chunkHook(m) else null;
                 try modules.call("qwen4_prefill_rows", .{ t, tokens[0..m], ctxs[0..m], out[0..m] });
             },
             .unsupported => return error.PrefillRowsUnsupported,
@@ -459,109 +422,6 @@ test "groupOrder: the first eligible slot's model leads, others keep their order
     var short_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = 64 });
     var short_ord: [MAX_BATCH_ROWS]usize = undefined;
     try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&short_tails, &short_ord));
-}
-
-test "late prefill: a split lead reports errors from its final sample before publication" {
-    const Stub = struct {
-        fn noop(_: *anyopaque) void {}
-    };
-    defer mlx.resetFaultChunkForTest();
-    var members: [2]*Slot = undefined;
-    var group = Group{ .members = members[0..1], .rest = Stub.noop, .rest_ctx = &members };
-    try group.checkSoloSample();
-    mlx.latchErrorForTest("failed sample");
-    try std.testing.expectError(error.MlxFailure, group.checkSoloSample());
-    try std.testing.expect(!mlx.errorPending());
-    group.members = &members;
-    group.failed = error.QsaHistoryGap;
-    mlx.latchErrorForTest("unrelated");
-    try group.checkSoloSample();
-    try std.testing.expect(mlx.takeErrorIf("unrelated"));
-}
-
-test "late prefill: the split needs affine4 on every routed expert bank" {
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var g = @import("../../../mlx/ops.zig").Graph.init(std.testing.allocator, cpu);
-    defer g.deinit();
-    const precision = @import("../../../sdk/blocks/linear/prefill_dq_gemm.zig");
-    const saved = precision.f16_prefill_override;
-    defer precision.f16_prefill_override = saved;
-    precision.f16_prefill_override = false;
-    var cfg = @import("../../../sdk/config/model.zig").ModelConfig{
-        .hidden_size = 2048,
-        .num_experts = 256,
-        .num_experts_per_tok = 8,
-        .moe_intermediate_size = 512,
-        .quant_bits = 4,
-        .hidden_act = .silu,
-    };
-    var layers: [2]@import("../layer_weights.zig").MoeLayerWeights = undefined;
-    for (&layers) |*layer| {
-        layer.mlp = .{ .moe = undefined };
-        const mw = &layer.mlp.moe;
-        mw.bank_views = .{ .gate = undefined, .up = undefined, .down = undefined };
-        mw.gate_expert_scale = .{};
-        mw.up_expert_scale = .{};
-        mw.switch_gate_w = try g.zeros(&.{ 256, 512, 256 }, .uint32);
-        mw.switch_gate_s = try g.zeros(&.{ 256, 512, 32 }, .bfloat16);
-        mw.switch_gate_b = mw.switch_gate_s;
-        mw.switch_up_w = mw.switch_gate_w;
-        mw.switch_up_s = mw.switch_gate_s;
-        mw.switch_up_b = mw.switch_gate_b;
-        mw.switch_down_w = try g.zeros(&.{ 256, 2048, 64 }, .uint32);
-        mw.switch_down_s = try g.zeros(&.{ 256, 2048, 8 }, .bfloat16);
-        mw.switch_down_b = mw.switch_down_s;
-    }
-    try std.testing.expect(lateLayout(&cfg, &layers));
-    const act = @import("../../../sdk/blocks/mlp/fused_activations.zig");
-    const fused = act.swiglu_fused_override;
-    defer act.swiglu_fused_override = fused;
-    act.swiglu_fused_override = false;
-    try std.testing.expect(!lateLayout(&cfg, &layers));
-    act.swiglu_fused_override = true;
-    const views = layers[1].mlp.moe.bank_views;
-    layers[1].mlp.moe.bank_views = null;
-    try std.testing.expect(!lateLayout(&cfg, &layers));
-    layers[1].mlp.moe.bank_views = views;
-    cfg.swiglu_limit = 7.0;
-    try std.testing.expect(!lateLayout(&cfg, &layers));
-    cfg.swiglu_limit = 0.0;
-    // The pack default may differ from the actual expert tensors.
-    cfg.quant_bits = 8;
-    try std.testing.expect(lateLayout(&cfg, &layers));
-    const bank = &layers[1].mlp.moe;
-    const original = bank.*;
-    for ([_]c_int{ 2, 3, 4, 5, 6, 8 }) |bits| {
-        for ([_]c_int{ 32, 64, 128 }) |gs| {
-            bank.switch_gate_w = try g.zeros(&.{ 256, 512, 64 * bits }, .uint32);
-            bank.switch_gate_s = try g.zeros(&.{ 256, 512, @divExact(2048, gs) }, .bfloat16);
-            bank.switch_gate_b = bank.switch_gate_s;
-            try std.testing.expectEqual(bits == 4 and gs == 64, lateLayout(&cfg, &layers));
-        }
-    }
-    bank.* = original;
-    cfg.quant_bits = 4;
-    precision.f16_prefill_override = true;
-    try std.testing.expect(!lateLayout(&cfg, &layers));
-    precision.f16_prefill_override = false;
-    layers[1].mlp.moe.switch_down_w = try g.zeros(&.{ 256, 2048, 128 }, .uint32);
-    try std.testing.expect(!lateLayout(&cfg, &layers));
-}
-
-test "late prefill: a tail-only row still belongs to the group" {
-    const Stub = struct {
-        fn noop(_: *anyopaque) void {}
-    };
-    var members: [6]*Slot = undefined;
-    var group = Group{ .members = &members, .rest = Stub.noop, .rest_ctx = &members, .n = members.len };
-    try std.testing.expect(group.chunkHook(5) == null);
-    group.interleave = .{ .tick = .{ .ctx = &members, .call = Stub.noop }, .percent = 50 };
-    try std.testing.expect(group.chunkHook(6) != null);
-    try std.testing.expect(group.chunkHook(5) != null);
-    try std.testing.expect(group.chunkHook(1) == null);
-    group.n -= 1;
-    try std.testing.expect(group.chunkHook(5) == null);
 }
 
 test "Row.take: spans in order, captures filled, a wrong width refused, the ctx released after the last" {

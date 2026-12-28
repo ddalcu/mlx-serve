@@ -11,7 +11,7 @@ const log = @import("../../../sdk/util/log.zig");
 const outside_mod = @import("../outside.zig");
 const abi = @import("../../../abi/plugin.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
-const gather_qmm_simd = @import("../../../sdk/blocks/moe/gather_qmm_simd.zig");
+const gather_qmm_simd = @import("gather_qmm_simd.zig");
 const gather_qmv = @import("../../../sdk/blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig");
 const down_reduce = @import("../../../sdk/blocks/moe/down_reduce.zig");
@@ -699,8 +699,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const row_block = total_inds >= 16 and heuristic_experts > 0 and @divTrunc(total_inds, heuristic_experts) >= 4;
         const simd_prefill = row_block and !nax_available and !self.spec_capture_ssm and !verify_route and
             fused_act == null and shared_tiles == null and streamed_mw == null and self.outside == null and
-            swigluFusedEnabled() and gather_qmm_simd.supportsQuant(gate_qp) and affine4Eligible(cfg, gate_qp, up_qp, down_qp) and
-            gather_qmm_simd.supportsInputs(self.s, B * S, x_flat, sorted_inds, lhs_idx) and gather_qmm_simd.supportsWeights(mw);
+            swigluFusedEnabled() and gather_qmm_simd.supportsInputs(self.s, B * S, K, x_flat, sorted_inds, lhs_idx) and
+            gather_qmm_simd.supportsWeights(mw, .{ gate_qp, up_qp, down_qp }, total_inds, route_experts, D) and
+            affine4Eligible(cfg, gate_qp, up_qp, down_qp);
         if (simd_prefill) {
             shared_tiles = try gather_qmm_nax.scanTiles(sorted_inds, total_inds, gate_experts, gather_qmm_simd.bm, self.s);
             const sig = try swigluSigTable(self.s, .bfloat16, std.heap.c_allocator);
@@ -834,8 +835,6 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             null;
         if (simd_prefill) {
             const out = try gather_qmm_simd.project(self.s, expert_act, mw.bank_views.?.down, null, shared_tiles.?, total_inds);
-            if (self.moe_layers.len != 0 and self.moe_layers[0].mlp == .moe and mw_in == &self.moe_layers[0].mlp.moe)
-                log.debug("[moe] SIMD prefill (tokens={d})\n", .{B * S});
             _ = mlx.mlx_array_free(down_3d);
             down_3d = out;
         } else if (int8_tiles) |tiles| {
