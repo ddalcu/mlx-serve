@@ -39,7 +39,8 @@ keys) are declined `unsupported`. `bidirectional.zig` is the encoder base of bot
 - A KV-shared layer reads the last earlier layer of its type (`Config.kvSource`); it projects only q.
 - The PLE tail at one decode row is ONE dispatch (`fusedGeluPleProj`): bit-equal to the table lookup, multiply and
   qmm, and it shortens the dependent chain, which is why it pays on the small E models.
-- Per-layer inputs read id 0 at image positions (the reference's `text_mask`); media rows splice before them.
+- Per-layer inputs read id 0 at image, video and audio positions (the reference's `multimodal_mask`); media rows splice
+  before them.
 - A 26B-A4B layer's router reads the RAW residual after attention, the experts its `pre_feedforward_layernorm_2` norm.
   An fp4 decode kernel that fuses SwiGLU is wrong for these experts (`proof_test.zig` checks decode against the verify
   row).

@@ -162,7 +162,7 @@ test "gemma4 plugin: image rows splice bit-equal on an E-series pack (per-layer 
     try b.expectDone();
 }
 
-test "gemma4 plugin: a unified pack's image and audio rows (its encoder-free embedder's) splice bit-equal" {
+test "gemma4 plugin: a unified pack's image rows (its encoder-free embedder's) splice bit-equal" {
     var p = fixture.Pack.init(0x9e52);
     defer p.deinit();
     try writeGemma4(&p, .{}, 256, 2, true, false);
@@ -173,9 +173,43 @@ test "gemma4 plugin: a unified pack's image and audio rows (its encoder-free emb
     var b = try proof.Both.openAs(&gemma4.table, &p, json, oracle("unified"));
     defer b.close();
     try testing.expect(b.cfg.is_gemma4_unified and b.xfm.plugin != null);
+    // Audio rows: "per-layer inputs read id 0 at audio and video positions too" (the legacy forward, which recorded the
+    // tape, read their ids from the per-layer table).
     try proof.expectMedia(&b, 250);
-    try proof.expectMedia(&b, 251);
     try b.expectDone();
+}
+
+test "gemma4 plugin: per-layer inputs read id 0 at audio and video positions too" {
+    var p = fixture.Pack.init(0x9e4e);
+    defer p.deinit();
+    try writeGemma4(&p, .{}, 256, 2, true, false);
+    const vision = try withVision(e_series);
+    defer testing.allocator.free(vision);
+    const json = try std.mem.replaceOwned(u8, testing.allocator, vision, "{\"model_type\":\"gemma4\",", "{\"model_type\":\"gemma4\",\"audio_token_id\":251,\"video_token_id\":252,\"audio_config\":{\"hidden_size\":64},");
+    defer testing.allocator.free(json);
+    var b = try proof.Both.openAs(&gemma4.table, &p, json, .none);
+    defer b.close();
+    var g = ops.Graph.init(testing.allocator, b.xfm.s);
+    defer g.deinit();
+    var vals: [3 * H]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x1a6e);
+    for (&vals) |*v| v.* = prng.random().float(f32) - 0.5;
+    const rows = try g.astype(try g.fromSlice(f32, &vals, &.{ 1, 3, H }), .bfloat16);
+    // The media rows replace their placeholders' embeddings, so only the per-layer table lookup could still tell an
+    // audio position (251) from a video one (252).
+    var outs: [2]mlx.mlx_array = undefined;
+    for (&outs, [_]i32{ 251, 252 }) |*out, id| {
+        var s: proof.Slot = undefined;
+        try s.init(b.cfg.num_hidden_layers);
+        defer s.deinit();
+        s.ctx.vision_embeddings = rows;
+        out.* = try g.adopt(try b.xfm.forwardWith(&s.ctx, try fixture.tokens(&g, &.{ 2, 17, id, id, id, 42, 99, 7 })));
+    }
+    const eq = try g.call(mlx.mlx_array_equal, .{ outs[0], outs[1], false });
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    try testing.expect(same);
 }
 
 test "gemma4 plugin: a 31B-like bf16 pack (no PLE, K=V full layers, untied head) is bit-equal to the legacy forward" {
