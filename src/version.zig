@@ -93,7 +93,7 @@ test "version: report renders one name-value line per component" {
     , s);
 }
 
-test "version: empty ggml commit drops the parenthetical; blank pins read as unknown" {
+test "version: a staged Splash has its own line" {
     const s = try report(std.testing.allocator, .{
         .app = "26.7.9",
         .mlx = "0.32.0",
@@ -109,7 +109,7 @@ test "version: empty ggml commit drops the parenthetical; blank pins read as unk
     try std.testing.expect(std.mem.indexOf(u8, s, "splash on (1.9.2, Metal 4 + DFlash2)\n") != null);
 }
 
-test "version: empty ggml commit drops the parenthetical; blank pins read as unknown (legacy)" {
+test "version: empty ggml commit drops the parenthetical; blank pins read as unknown" {
     const s = try report(std.testing.allocator, .{
         .app = "26.7.9",
         .mlx = "0.32.0",
