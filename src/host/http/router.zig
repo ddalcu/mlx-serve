@@ -69,7 +69,8 @@ const logSafeBody = @import("respond.zig").logSafeBody;
 const findHeaderValue = @import("request.zig").findHeaderValue;
 const apiKeyGateApplies = @import("auth.zig").apiKeyGateApplies;
 const admitBrowser = @import("auth.zig").admitBrowser;
-const peerIsLoopback = @import("auth.zig").peerIsLoopback;
+const isForwarded = @import("auth.zig").isForwarded;
+const peerIsThisMachine = @import("auth.zig").peerIsThisMachine;
 const checkCacheTransferAuth = @import("auth.zig").checkCacheTransferAuth;
 const sendCacheTransferDenial = @import("auth.zig").sendCacheTransferDenial;
 const lanGateApplies = @import("../lan/http.zig").lanGateApplies;
@@ -167,7 +168,7 @@ pub fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
 }
 
 fn keyGateCovers(stream: *const Conn, method: []const u8, path: []const u8) bool {
-    return apiKeyGateApplies(http_server.g_api_key != null, http_server.g_api_key_strict, peerIsLoopback(stream)) and
+    return apiKeyGateApplies(http_server.g_api_key != null, http_server.g_api_key_strict, peerIsThisMachine(stream)) and
         !std.mem.eql(u8, method, "OPTIONS") and
         !(std.mem.eql(u8, method, "GET") and isRoute(path, "/health"));
 }
@@ -231,6 +232,7 @@ pub fn handleConnection(
     };
     var head: RequestHead = .{};
     if (!try readHead(stream, &head, REQUEST_READ_LIMIT_MS)) return;
+    stream.forwarded = isForwarded(head.bytes());
     if (!try admitBrowser(allocator, stream, head.bytes()) or try refusedBeforeBody(stream, &head))
         return drainBody(stream, &head, REQUEST_READ_LIMIT_MS);
     const raw = (try readBody(allocator, stream, &head, REQUEST_READ_LIMIT_MS)) orelse return;
@@ -1950,6 +1952,22 @@ test {
     _ = @import("../media/qwen_mrope.zig");
 }
 
+/// One request from a loopback peer through `handleConnection`: the reply's head.
+fn replyHead(request: []const u8, buf: []u8) ![]const u8 {
+    var c: QueueClient = .{};
+    try c.open(request);
+    defer _ = std.c.close(c.peer);
+    _ = std.c.shutdown(c.peer, 1);
+    c.run();
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.recv(c.peer, buf[len..].ptr, buf.len - len, 0);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    return buf[0 .. std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") orelse len];
+}
+
 test "a browser page reaches the server only from this machine, from the server itself, or from a listed origin" {
     const a = std.testing.allocator;
     var reg = try ModelRegistry.init(a, std.testing.io, null, 1, 0, null);
@@ -1999,19 +2017,8 @@ test "a browser page reaches the server only from this machine, from the server 
         errdefer std.debug.print("case: {s} {s}\n", .{ case.line, case.head });
         http_server.g_allow_origins = case.allow;
         var request: [512]u8 = undefined;
-        var c: QueueClient = .{};
-        try c.open(try std.fmt.bufPrint(&request, "{s} HTTP/1.1\r\n{s}\r\n", .{ case.line, case.head }));
-        defer _ = std.c.close(c.peer);
-        _ = std.c.shutdown(c.peer, 1);
-        c.run();
         var buf: [4096]u8 = undefined;
-        var len: usize = 0;
-        while (len < buf.len) {
-            const n = std.c.recv(c.peer, buf[len..].ptr, buf.len - len, 0);
-            if (n <= 0) break;
-            len += @intCast(n);
-        }
-        const head = buf[0 .. std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") orelse len];
+        const head = try replyHead(try std.fmt.bufPrint(&request, "{s} HTTP/1.1\r\n{s}\r\n", .{ case.line, case.head }), &buf);
         var status: [16]u8 = undefined;
         try std.testing.expect(std.mem.startsWith(u8, head, try std.fmt.bufPrint(&status, "HTTP/1.1 {s} ", .{case.status})));
         if (case.echo) |origin| {
@@ -2019,5 +2026,38 @@ test "a browser page reaches the server only from this machine, from the server 
             try std.testing.expect(std.mem.indexOf(u8, head, try std.fmt.bufPrint(&line, "\r\nAccess-Control-Allow-Origin: {s}\r\nVary: Origin", .{origin})) != null);
             try std.testing.expectEqual(1, std.mem.count(u8, head, "Access-Control-Allow-Origin"));
         } else try std.testing.expect(std.mem.indexOf(u8, head, "Access-Control-Allow-Origin") == null);
+    }
+}
+
+test "behind a reverse proxy on this machine a client is not local: --api-key is asked for" {
+    const a = std.testing.allocator;
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const prev = .{ http_server.global_registry, http_server.g_api_key, http_server.g_cache_transfer };
+    http_server.global_registry = reg;
+    http_server.g_api_key = "s3cret";
+    http_server.g_cache_transfer = .loopback;
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.g_api_key = prev[1];
+        http_server.g_cache_transfer = prev[2];
+    }
+    const Case = struct { head: []const u8, line: []const u8 = "GET /v1/models", status: []const u8 };
+    const proxied = "X-Forwarded-For: 203.0.113.7\r\n";
+    for ([_]Case{
+        .{ .head = "", .status = "200" },
+        .{ .head = proxied, .status = "401" },
+        .{ .head = "Forwarded: for=203.0.113.7\r\n", .status = "401" },
+        .{ .head = "CF-Connecting-IP: 203.0.113.7\r\n", .status = "401" },
+        .{ .head = "X-Real-IP: 203.0.113.7\r\n", .status = "401" },
+        .{ .head = proxied ++ "Authorization: Bearer s3cret\r\n", .status = "200" },
+        .{ .head = proxied ++ "Content-Length: 0\r\n", .line = "POST /v1/cache/export", .status = "403" },
+    }) |case| {
+        errdefer std.debug.print("case: {s} {s}\n", .{ case.line, case.head });
+        var request: [256]u8 = undefined;
+        var buf: [4096]u8 = undefined;
+        const head = try replyHead(try std.fmt.bufPrint(&request, "{s} HTTP/1.1\r\n{s}\r\n", .{ case.line, case.head }), &buf);
+        var status: [16]u8 = undefined;
+        try std.testing.expect(std.mem.startsWith(u8, head, try std.fmt.bufPrint(&status, "HTTP/1.1 {s} ", .{case.status})));
     }
 }

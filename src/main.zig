@@ -585,7 +585,9 @@ fn printUsage(io: std.Io) void {
         \\                        Anthropic/Ollama APIs + index page + metrics).
         \\                        Accepts Authorization: Bearer, x-api-key, HTTP
         \\                        Basic (key = password), or ?api_key=. /health
-        \\                        stays open. Unset = no auth (default).
+        \\                        stays open. Loopback needs no key, unless a
+        \\                        forwarding header (X-Forwarded-For, ...) shows
+        \\                        a proxy. Unset = no auth (default).
         \\  --api-key-strict    Require the key from loopback too (localhost is
         \\                        exempt by default). For embedders that want
         \\                        "only the key holder drives inference" on a

@@ -94,6 +94,8 @@ pub const Conn = struct {
     /// The CORS lines owed to the next response head, for a browser page whose `Origin` is allowed.
     cors: [320]u8 = undefined,
     cors_len: usize = 0,
+    /// The current request came through a proxy (`auth.isForwarded`).
+    forwarded: bool = false,
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
@@ -129,6 +131,7 @@ pub const Conn = struct {
         c.client = .other;
         c.priority = false;
         c.cors_len = 0;
+        c.forwarded = false;
         c.clearAblation();
         tuneSocket(stream.socket.handle);
         c.write_state = stream.writer(io, &c.write_buf);

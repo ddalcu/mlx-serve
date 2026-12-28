@@ -45,6 +45,19 @@ pub fn peerIsLoopback(conn: *const Conn) bool {
     return ipIsLoopback(conn.stream.socket.address);
 }
 
+/// A reverse proxy or tunnel on this machine connects from loopback for a client that is
+/// somewhere else; the headers it adds say so.
+pub fn isForwarded(raw_headers: []const u8) bool {
+    for ([_][]const u8{ "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip", "cf-connecting-ip" }) |name|
+        if (findHeaderValueCI(raw_headers, name) != null) return true;
+    return false;
+}
+
+/// A client on this machine itself, which may act without the key.
+pub fn peerIsThisMachine(conn: *const Conn) bool {
+    return peerIsLoopback(conn) and !conn.forwarded;
+}
+
 /// Whether this connection is trusted to tag committed KV-cache entries with `X-Session-Key`.
 pub fn sessionTagAllowed(conn: *const Conn) bool {
     return switch (http_server.g_cache_transfer) {
@@ -121,7 +134,7 @@ pub fn checkCacheTransferAuth(
     switch (cfg) {
         .disabled => return .disabled,
         .loopback => {
-            if (!ipIsLoopback(peer)) return .forbidden_peer;
+            if (!ipIsLoopback(peer) or isForwarded(raw_headers)) return .forbidden_peer;
             if (apiKeyGateApplies(http_server.g_api_key != null, http_server.g_api_key_strict, true) and
                 !apiKeyAuthorized(raw_headers, raw_path))
             {
@@ -543,6 +556,7 @@ test "checkCacheTransferAuth: disabled, loopback-only, and key-file policies" {
     try std.testing.expectEqual(CacheTransferVerdict.allowed, checkCacheTransferAuth(.loopback, lo6, "", "/v1/cache/import"));
     try std.testing.expectEqual(CacheTransferVerdict.forbidden_peer, checkCacheTransferAuth(.loopback, lan, "", "/v1/cache/import"));
     try std.testing.expectEqual(CacheTransferVerdict.forbidden_peer, checkCacheTransferAuth(.loopback, private10, "", "/v1/cache/import"));
+    try std.testing.expectEqual(CacheTransferVerdict.forbidden_peer, checkCacheTransferAuth(.loopback, lo4, "X-Forwarded-For: 203.0.113.7\r\n", "/v1/cache/import"));
 
     // Loopback mode respects --api-key-strict when --api-key is set.
     http_server.g_api_key = "serving-secret";

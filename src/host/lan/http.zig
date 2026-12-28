@@ -19,6 +19,7 @@ const resolveRequestModelId = @import("../api/request_model.zig").resolveRequest
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const logSafePath = @import("../http/respond.zig").logSafePath;
 const peerIsLoopback = @import("../http/auth.zig").peerIsLoopback;
+const peerIsThisMachine = @import("../http/auth.zig").peerIsThisMachine;
 const findHeaderValueCI = @import("../http/auth.zig").findHeaderValueCI;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const jsonEscape = @import("../api/format.zig").jsonEscape;
@@ -175,7 +176,7 @@ fn proxiedBody(allocator: std.mem.Allocator, body: []const u8, raw: ?[]const u8,
 
 pub fn handleProviderProxy(allocator: std.mem.Allocator, stream: *Conn, prov: *providers_mod.Providers, path: []const u8, body: []const u8, raw_model: ?[]const u8, full_id: []const u8) !void {
     // A provider is the owner's paid key: without --api-key only this machine may spend it.
-    if (http_server.g_api_key == null and !peerIsLoopback(stream)) {
+    if (http_server.g_api_key == null and !peerIsThisMachine(stream)) {
         try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "Provider models are host-local; other machines need --api-key on this server", 403);
         return;
     }
@@ -286,10 +287,11 @@ test "a provider model spends the owner's key for this machine or an --api-key c
     defer http_server.g_api_key = prev_key;
     const lan: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 5 }, .port = 0 } };
     const local: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
-    const Case = struct { key: ?[]const u8, peer: std.Io.net.IpAddress, status: []const u8 };
+    const Case = struct { key: ?[]const u8, peer: std.Io.net.IpAddress, forwarded: bool = false, status: []const u8 };
     for ([_]Case{
         .{ .key = null, .peer = lan, .status = "HTTP/1.1 403" },
         .{ .key = null, .peer = local, .status = "HTTP/1.1 502" },
+        .{ .key = null, .peer = local, .forwarded = true, .status = "HTTP/1.1 403" },
         // With a key set, the router has already refused anyone who lacks it.
         .{ .key = "s", .peer = lan, .status = "HTTP/1.1 502" },
     }) |case| {
@@ -298,6 +300,7 @@ test "a provider model spends the owner's key for this machine or an --api-key c
         try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
         var conn: Conn = undefined;
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = case.peer } }, io);
+        conn.forwarded = case.forwarded;
         defer conn.close();
         defer _ = std.c.close(sv[1]);
         try handleProviderProxy(a, &conn, prov, "/v1/chat/completions", "{\"model\":\"gpt@cloud\"}", null, "gpt@cloud");
