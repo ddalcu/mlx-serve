@@ -147,6 +147,12 @@ upload = [s for s in job["steps"]
 check(any("pull_request" in str(s.get("if", "")) for s in upload),
       "artifact upload covers pull_request")
 
+# The plugin-kit end-to-end step runs `zig build kit` unstamped, which leaves a second tarball under another
+# version in zig-out/kit: assets name this run's kit, never a glob.
+for where, listed in (("the release", rel_with.get("files", "")), ("the artifact upload", upload[0]["with"]["path"])):
+    check("zig-out/kit/mlx-serve-plugin-kit-${{ steps.version.outputs.version }}.tar.gz" in str(listed),
+          f"{where} attaches only the kit stamped with this version")
+
 # ── Version consistency: the app bundle can never advertise a version other
 # than the release it came from. ───────────────────────────────────────────
 # The .app's version came from the COMMITTED app/Info.plist while the tag and

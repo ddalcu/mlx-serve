@@ -599,7 +599,7 @@ jobs:
           files: |
             mlx-serve-bin-macos-arm64.tar.gz
             MLX-Serve.dmg
-            zig-out/kit/mlx-serve-plugin-kit-*.tar.gz
+            zig-out/kit/mlx-serve-plugin-kit-${{ steps.version.outputs.version }}.tar.gz
 
       - name: Upload PR / dry-run artifacts
         if: ${{ inputs.dry_run || github.event_name == 'pull_request' }}
@@ -611,7 +611,7 @@ jobs:
           path: |
             mlx-serve-bin-macos-arm64.tar.gz
             MLX-Serve.dmg
-            zig-out/kit/mlx-serve-plugin-kit-*.tar.gz
+            zig-out/kit/mlx-serve-plugin-kit-${{ steps.version.outputs.version }}.tar.gz
           retention-days: 7
 
   # The Linux/CUDA tarballs are the ones linux.yml already built for this commit
