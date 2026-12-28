@@ -13,7 +13,7 @@ const std = @import("std");
 /// build-time pins (Homebrew mlx-c, the
 /// fetch-llama.sh `LLAMA_TAG`, the compiled GGUF file-format version).
 pub const Info = struct {
-    /// mlx-serve app version (`build_options.version`).
+    /// Keep the release first for the app's plugin kit lookup, followed by any source label and the build mode.
     app: []const u8,
     /// MLX core, from `mlx_version()` at runtime.
     mlx: []const u8,
