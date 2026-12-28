@@ -198,11 +198,16 @@ pub const Device = struct {
     gen: u32 = 0, // Apple GPU generation (17 = M5); 0 off Apple or unknown
     phone: bool = false,
     dies: u8 = 1, // 2 on a dual-die GPU (the Ultra: the arch ends in `d`)
+    apple_suffix: u8 = 0,
     nax: bool = false, // `naxAvailable()`
     os: [2]u16 = .{ 0, 0 }, // Darwin product version, major.minor (iOS's on a phone); 0.0 off Darwin
     ram_bytes: u64 = 0, // 0 = unknown, never "tiny"
     gpu_cores: u32 = 0, // 0 = unknown
     cuda_cc: [2]u8 = .{ 0, 0 }, // compute capability; 0.0 off CUDA
+
+    pub fn isG16s(self: Device) bool {
+        return self.gen == 16 and self.apple_suffix == 's' and !self.phone and !self.nax;
+    }
 
     pub fn osAtLeast(self: Device, major: u16, minor: u16) bool {
         return self.os[0] > major or (self.os[0] == major and self.os[1] >= minor);
@@ -229,6 +234,7 @@ pub fn deviceFrom(p: Probes) Device {
         .gen = g.gen,
         .phone = g.phone,
         .dies = if (g.gen > 0 and last == 'd') 2 else 1,
+        .apple_suffix = if (g.gen > 0 and std.ascii.isAlphabetic(last)) last else 0,
         .nax = p.nax,
         .os = .{ major, if (major == 0) 0 else minor },
         .ram_bytes = p.ram_bytes,
@@ -355,6 +361,10 @@ test "deviceFrom: generation, dies, phone and the OS version from the probes" {
 
     try testing.expectEqual(@as(u8, 2), deviceFrom(.{ .arch = "APPLEGPU_G17D", .os_ver = "" }).dies);
     try testing.expectEqual(@as(u8, 1), deviceFrom(.{ .arch = "applegpu_g17s", .os_ver = "" }).dies);
+    try testing.expect(deviceFrom(.{ .arch = "AppleGPU_G16S", .os_ver = "" }).isG16s());
+    for ([_][]const u8{ "g16", "g16g", "g16p", "g16c", "g17s", "g15s", "air64_v27" }) |arch|
+        try testing.expect(!deviceFrom(.{ .arch = arch, .os_ver = "" }).isG16s());
+    try testing.expect(!deviceFrom(.{ .arch = "g16s", .os_ver = "", .nax = true }).isG16s());
     try testing.expectEqual(@as(u8, 1), deviceFrom(.{ .arch = "metal_d", .os_ver = "" }).dies); // no GPU generation, no Ultra
     try testing.expect(deviceFrom(.{ .arch = "applegpu_g18p", .os_ver = "" }).phone);
     const vm = deviceFrom(.{ .arch = "air64_v27", .os_ver = "26.2" });
