@@ -119,10 +119,10 @@ pub fn parseConfigs(alloc: std.mem.Allocator, body: []const u8, lookup: EnvLooku
         const caching = o.get("prompt_caching") orelse std.json.Value.null;
         var key: ?[]u8 = null;
         if (o.get("api_key_env")) |ev| if (ev == .string and ev.string.len > 0) {
-            if (lookup(ev.string)) |v| key = try alloc.dupe(u8, v);
+            if (lookup(ev.string)) |v| key = try alloc.dupe(u8, std.mem.trim(u8, v, "\r\n"));
         };
         if (key == null) if (o.get("api_key")) |kv| if (kv == .string and kv.string.len > 0) {
-            key = try alloc.dupe(u8, kv.string);
+            key = try alloc.dupe(u8, std.mem.trim(u8, kv.string, "\r\n"));
         };
         errdefer if (key) |k| alloc.free(k);
         var models: std.ArrayList([]u8) = .empty;
@@ -1252,6 +1252,15 @@ test "providers: proxyChat on a dead port is ProviderConnectionRefused with noth
     defer sink.buf.deinit(a);
     try t.expectError(error.ProviderConnectionRefused, proxyChat(a, io, up, "{}", &sink));
     try t.expectEqual(@as(usize, 0), sink.buf.items.len);
+}
+
+test "providers: a key keeps no trailing line break" {
+    const a = t.allocator;
+    const configs = try parseConfigs(a,
+        \\[{"name":"cloud","url":"https://example.org","api_key":"sk-1\r\n"}]
+    , fakeEnv);
+    defer freeConfigs(a, configs);
+    try t.expectEqualStrings("sk-1", configs[0].api_key.?);
 }
 
 test "providers: unknown protocols are never routed as OpenAI" {
