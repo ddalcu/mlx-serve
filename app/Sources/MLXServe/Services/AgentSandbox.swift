@@ -851,8 +851,10 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     func runForeground(command: String, workingDirectory: String?, timeout: Double) async throws -> String {
         let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
         let hostCwd = workingDirectory ?? Self.fallbackSharedRoot()
+        let hook = CancelHook()
 
-        return try await withCheckedThrowingContinuation { cont in
+        return try await withTaskCancellationHandler {
+          try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 self.pinGuestUse()
                 defer { self.unpinGuestUse() }
@@ -864,7 +866,9 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                                                          hostPath: workingDirectory ?? hostCwd,
                                                          defaultRoot: root)
                     let wrapped = Self.wrap(command: command, guestCwd: gp.path)
-                    let r = try g.exec(wrapped, timeout: timeout)
+                    // Booting can take long enough for the turn to be stopped first.
+                    if hook.isCancelled { throw CancellationError() }
+                    let r = try g.exec(wrapped, timeout: timeout, cancel: hook)
                     // hvc1 is a tty → tools emit ANSI color + progress animations;
                     // strip them so the terminal AND the agent see clean text.
                     let cleaned = TerminalOutput.sanitize(r.output)
@@ -886,6 +890,9 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                     cont.resume(throwing: error)
                 }
             }
+          }
+        } onCancel: {
+            hook.cancel()
         }
     }
 

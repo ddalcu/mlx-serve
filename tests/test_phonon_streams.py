@@ -42,18 +42,18 @@ def main():
             start = perf_counter()
             runs = list(pool.map(lambda i: speak(port, i), range(4)))
             print(port, "first and last PCM (ms)", [(round((a-start)*1000),round((b-start)*1000)) for a,b,_ in runs], flush=True)
-            assert [r[2] for r in runs] == serial, "interleaving changed PCM"
+            assert [r[2] for r in runs] == serial, "speaking together changed PCM"
 
             # All twelve callers should get a first frame before any finish.
             start = perf_counter()
             wave = list(pool.map(lambda i: speak(port, i % 4), range(12)))
             print(port, "twelve streams first and last PCM (ms)",
                   [(round((a-start)*1000), round((b-start)*1000)) for a, b, _ in wave], flush=True)
-            assert [r[2] for r in wave] == serial * 3, "twelve-way interleaving changed PCM"
+            assert [r[2] for r in wave] == serial * 3, "twelve speakers at once changed PCM"
             if port == args.port:
                 assert max(r[0] for r in wave) < min(r[1] for r in wave), "a caller waited for a whole sentence"
 
-            # Reuse a freed slot while the longest of four streams is still talking.
+            # A fifth speaker starts while the longest of four is still talking.
             long = pool.submit(speak, port, 0, repeat=8)
             short = list(pool.map(lambda i: speak(port, i), range(1, 4)))
             assert [r[2] for r in short] == serial[1:]
@@ -66,8 +66,8 @@ def main():
             if port == args.baseline_port:
                 reference_long = speech
             if port == args.port:
-                assert first < end, "a freed PCM slot stayed idle until the last speaker finished"
-                # Buffered synthesis runs without GPU lookahead, including at text chunk boundaries.
+                assert first < end, "a new speaker waited for the last one to finish"
+                # Buffered speech is the same samples, text chunk boundaries included.
                 assert speech == speak(port, 0, repeat=8, stream=False)[2], "streaming changed long PCM"
                 if args.baseline_port is not None:
                     assert speech == reference_long

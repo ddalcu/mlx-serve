@@ -246,9 +246,9 @@ test "a request that is over gives back its own memory promise and no other" {
             return .{ 10 * GB, 25 * GB };
         }
     };
-    const numbers_before = scheduler_mod.prefill_admission_numbers;
-    defer scheduler_mod.prefill_admission_numbers = numbers_before;
-    scheduler_mod.prefill_admission_numbers = &Bill.numbers;
+    const numbers_before = scheduler_mod.globals().prefill_admission_numbers;
+    defer scheduler_mod.globals().prefill_admission_numbers = numbers_before;
+    scheduler_mod.globals().prefill_admission_numbers = &Bill.numbers;
     const How = enum { ended, client_left, cleaned_late };
     for ([_]How{ .ended, .client_left, .cleaned_late }) |how| {
         var t: TwoModels = .{};

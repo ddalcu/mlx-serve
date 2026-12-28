@@ -387,16 +387,18 @@ final class ProcessRegistry: ObservableObject {
             return
         }
 
-        let leaderPid = proc.processIdentifier
-        // Snapshot the subtree before any signal perturbs it.
-        let tree = leaderPid > 0 ? [leaderPid] + Self.descendantPids(of: leaderPid) : []
-
         detachCapture(proc)
         proc.terminationHandler = nil   // status is now ours; don't let the trailing callback flip it
         objectWillChange.send()
         p.status = .killed
+        Self.terminateTree(leader: proc.processIdentifier)
+    }
 
-        guard !tree.isEmpty else { return }
+    /// SIGTERM `leader` and everything under it, SIGKILL what is left after a grace.
+    nonisolated static func terminateTree(leader: Int32) {
+        guard leader > 0 else { return }
+        // Snapshot the subtree before any signal perturbs it.
+        let tree = [leader] + descendantPids(of: leader)
         for pid in tree { Darwin.kill(pid, SIGTERM) }
         DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
             for pid in tree where Darwin.kill(pid, 0) == 0 { Darwin.kill(pid, SIGKILL) }

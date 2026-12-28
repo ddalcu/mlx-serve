@@ -6,12 +6,14 @@ enum ToolError: LocalizedError {
     case missingParameter(String)
     case executionFailed(String)
     case unsupportedTool(String)
+    case timedOut(String)
 
     var errorDescription: String? {
         switch self {
         case .missingParameter(let p): "Missing parameter: \(p)"
         case .executionFailed(let msg): msg
         case .unsupportedTool(let t): "Unsupported tool: \(t)"
+        case .timedOut(let msg): msg
         }
     }
 }
@@ -298,14 +300,16 @@ struct ShellHandler: ToolHandler {
 
     /// Foreground execution with the timeout backstop. A command still alive at
     /// the timeout is adopted by the registry (never killed) when one is present;
-    /// with no registry it's killed and reported — today's behavior.
+    /// with no registry it's killed and reported. Cancelling the turn kills it.
     private func runForeground(command: String, cwd: String, workingDirectory: String?) async throws -> String {
         let timeout = timeoutSeconds
         let registry = self.registry
         let sessionId = self.sessionId
         let handleBox = self.handleBox
+        let hook = CancelHook()
 
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+        return try await withTaskCancellationHandler {
+          try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 let process = ProcessRegistry.makeProcess(command: command, workingDirectory: workingDirectory)
                 let outPipe = process.standardOutput as! Pipe
@@ -349,6 +353,7 @@ struct ShellHandler: ToolHandler {
                 process.terminationHandler = { _ in exitSem.signal() }
 
                 do {
+                    if hook.isCancelled { throw CancellationError() }
                     try process.run()
                 } catch {
                     outPipe.fileHandleForReading.readabilityHandler = nil
@@ -359,6 +364,7 @@ struct ShellHandler: ToolHandler {
                     return
                 }
                 let pid = process.processIdentifier
+                hook.arm { if process.isRunning { ProcessRegistry.terminateTree(leader: pid) } }
 
                 // Single-resume guard: the adopt branch resumes from a hopped
                 // MainActor task, so a near-simultaneous real exit must not
@@ -377,7 +383,7 @@ struct ShellHandler: ToolHandler {
                     errPipe.fileHandleForReading.readabilityHandler = nil
                     finishOut()
                     finishErr()
-                    if let registry {
+                    if let registry, !hook.isCancelled {
                         let prior = cap.combined()
                         Task { @MainActor in
                             let managed = registry.adopt(process: process, command: command,
@@ -408,6 +414,9 @@ struct ShellHandler: ToolHandler {
                 finish(ShellMessages.completed(cwd: cwd, body: cap.foregroundBody(),
                                                exitCode: process.terminationStatus))
             }
+          }
+        } onCancel: {
+            hook.cancel()
         }
     }
 }
@@ -818,16 +827,8 @@ private func withBrowserToolTimeout<T: Sendable>(
     _ description: String,
     _ body: @escaping @Sendable () async throws -> T
 ) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
-        group.addTask { try await body() }
-        group.addTask {
-            try await Task.sleep(nanoseconds: browserToolTimeoutSeconds * 1_000_000_000)
-            throw ToolError.executionFailed("\(description) timed out after \(browserToolTimeoutSeconds)s")
-        }
-        let result = try await group.next()!
-        group.cancelAll()
-        return result
-    }
+    try await firstResult(within: Double(browserToolTimeoutSeconds),
+                          orTimeout: "\(description) timed out after \(browserToolTimeoutSeconds)s", of: body)
 }
 
 // MARK: - Web Search (DuckDuckGo)
@@ -1001,16 +1002,50 @@ func resolveAndConfine(_ path: String, workingDirectory: String?, readableRoots:
         resolved = (wd as NSString).appendingPathComponent(path)
     }
 
-    // Normalize to resolve ".." and symlinks for accurate prefix check
+    // `standardizingPath` folds ".." textually and leaves symlinks alone, so the
+    // check compares where the two really are.
     let normalizedResolved = (resolved as NSString).standardizingPath
     let normalizedWd = (wd as NSString).standardizingPath
+    let real = followingSymlinks(normalizedResolved)
 
-    let within = { (root: String) in normalizedResolved == root || normalizedResolved.hasPrefix(root + "/") }
-    guard within(normalizedWd) || readableRoots.contains(where: { within(($0 as NSString).standardizingPath) }) else {
-        throw ToolError.executionFailed("Access denied: path '\(path)' resolves to '\(normalizedResolved)' which is outside the workspace '\(normalizedWd)'")
+    let within = { (path: String?, root: String?) in
+        guard let path, let root else { return false }
+        return path == root || path.hasPrefix(root + "/")
+    }
+    // A readable root also covers its own links: the user put them there (a linked skill folder).
+    guard within(real, followingSymlinks(normalizedWd))
+            || readableRoots.contains(where: { within(normalizedResolved, ($0 as NSString).standardizingPath) }) else {
+        throw ToolError.executionFailed("Access denied: path '\(path)' resolves to '\(real ?? normalizedResolved)' which is outside the workspace '\(normalizedWd)'")
     }
 
     return normalizedResolved
+}
+
+/// The absolute `path` with every symlink followed, including one whose target does
+/// not exist yet (a write would create it there). nil past the kernel's own link
+/// limit. `realpath` cannot answer for a file about to be created.
+private func followingSymlinks(_ path: String) -> String? {
+    var done = "/"
+    var pending = (path as NSString).pathComponents.filter { $0 != "/" }
+    var followed = 0
+    while !pending.isEmpty {
+        let next = pending.removeFirst()
+        if next == "." { continue }
+        if next == ".." {
+            done = (done as NSString).deletingLastPathComponent
+            continue
+        }
+        let candidate = (done as NSString).appendingPathComponent(next)
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate) else {
+            done = candidate
+            continue
+        }
+        followed += 1
+        if followed > MAXSYMLINKS { return nil }
+        if target.hasPrefix("/") { done = "/" }
+        pending.insert(contentsOf: (target as NSString).pathComponents.filter { $0 != "/" }, at: 0)
+    }
+    return done
 }
 
 // MARK: - Executor

@@ -31,7 +31,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
     // bill is per-BACKEND: a staged-residency model (minimax_h3 frees its text
     // encoder before the DiT loads) is billed its true peak, not the sum of
     // every safetensors in the dir, which refused loads that would have worked.
-    if (!scheduler_mod.skip_mem_preflight) {
+    if (!scheduler_mod.globals().skip_mem_preflight) {
         // The stub config's model_type is a MODALITY static ("AudioVideo" for
         // every video backend — the per-modality-vs-per-backend class), so the
         // per-BACKEND residency estimate must re-peek the dir's actual type,

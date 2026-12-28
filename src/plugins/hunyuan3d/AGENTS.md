@@ -44,4 +44,3 @@ SD2's VAE, DINOv2-giant, the 2.5D dual UNet over six fixed views, bake to an atl
 - No tiny paint pack: the 2.5D UNet hardcodes SD2's geometry (320..1280 channels, 77 x 1024 text), so `texture: true`
   is covered by its block goldens and the env-gated oracles, not by a job on a pack.
 - A sibling paint folder is outside the pack, so its ~4.6 GB are not in the load bill (as before).
-- `steps: 1` passes the field check and fails in `buildSigmas` (needs 2), as before.

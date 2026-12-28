@@ -181,6 +181,11 @@ encoded and wrote its result to nothing. Cause: the peer was probed only at the 
 peer before the job starts and again after `step`, before `encode`. Guard: `plugin arm: a job whose client left
 never runs from the queue…`, `tests/test_media_cancel_queued.sh`.
 
+### A decode loop that never polled
+Defect: a media job whose client left during its decode ran every remaining window, stage or block (Stable Audio 3,
+Kokoro's text windows, the sparse mesh decoder, LTX's two VAEs); the check after `step` only spared the encode. Fix:
+each loop calls `Progress.boundary` like the denoise loops. Guard: `…a client that left stops…` in those plugins.
+
 ### The streaming think gate was O(buffer) per token
 Defect: four full-buffer scans per token over an unclosed thought (48 µs/token at 113 KB, growing). Fix: `ThinkScan`
 keeps a cursor: every marker holds exactly one `<`, so only the last `<` can straddle the boundary; the close tag is

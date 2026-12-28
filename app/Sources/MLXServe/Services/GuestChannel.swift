@@ -174,16 +174,20 @@ enum GuestExec {
 
     /// Run one request to completion. Blocking — call off the main thread.
     ///
-    /// On timeout the stream is closed, which is how cancellation is expressed:
-    /// the agent's `poll` sees the hangup and kills the child. There is no
-    /// separate cancel message to get out of sync.
+    /// On timeout or `cancel` the stream is closed, which is how cancellation is
+    /// expressed: the agent's `poll` sees the hangup and kills the child. There is
+    /// no separate cancel message to get out of sync.
     static func run(
         stream: GuestByteStream,
         request: GuestProtocol.Request,
         timeout: TimeInterval = 120,
-        streaming: Streams = Streams()
+        streaming: Streams = Streams(),
+        cancel: CancelHook? = nil
     ) throws -> Result {
         try stream.write(GuestProtocol.frame(.request, request.encode()))
+        // `close` is the one call a stream takes from another thread.
+        nonisolated(unsafe) let hangUp = stream
+        cancel?.arm { hangUp.close() }
 
         var reader = GuestFrameReader()
         var stdout = Data(), stderr = Data()

@@ -1,8 +1,9 @@
 # moss_image — MOSS-Image (OpenMOSS-Team/MOSS-Image-SFT / -Base, Apache-2.0)
 
 Text to image: Qwen3.5-9B encoder (final hidden state, no head), 5B single-stream DiT (dim 3072, 24 heads, 42
-layers), FLUX.2's small VAE decoder in f32. Port of the release's `pipeline_moss_image.py`; detail in
-`docs/reference.md` "MOSS-Image".
+layers), FLUX.2's small VAE decoder in f32. Port of the release's `pipeline_moss_image.py`. A prompt is
+prose, a tag list or a layout JSON (`summary` + `items` with `abs_centralized` `yxyx` boxes); the app's Enhance writes
+that JSON (`MossLayout`, a port of the authors' `compile_prompt.py`).
 
 ## Files
 

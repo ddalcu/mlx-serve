@@ -385,14 +385,14 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 }
 
 /// One slot's caches for this forward: the engine's own (its `cache_ops.Slot`) or the model's.
-const SlotCaches = struct { kv: *KVCache, ssm: []SSMCacheEntry, packed_reads: bool = false, own: ?*OwnSlot = null };
+const SlotCaches = struct { kv: *KVCache, ssm: []SSMCacheEntry, packed_reads: bool = false, own: ?*OwnSlot = null, cp_sink: ?*const engine_cache_ops.CheckpointSink = null };
 
 fn slotCaches(m: *Model, f: *const abi.Forward, i: usize) !SlotCaches {
     const pos: u64 = if (f.positions.len > i) f.positions.slice()[i] else 0;
     if (f.cache_ops != null and f.cache_ops.?.sdkSlots() and f.caches.len > i) {
         const s: *engine_cache_ops.Slot = @ptrCast(@alignCast(f.caches.slice()[i].?));
         if (s.ssm.len != m.cfg.num_hidden_layers) return error.SlotWithoutSsmEntries;
-        return .{ .kv = s.kv, .ssm = s.ssm, .packed_reads = s.packed_reads };
+        return .{ .kv = s.kv, .ssm = s.ssm, .packed_reads = s.packed_reads, .cp_sink = s.checkpoints };
     }
     const id: u32 = if (f.slots.len > i) f.slots.slice()[i] else @intCast(i);
     const o = try m.ownSlot(id, pos);
@@ -444,6 +444,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     m.split.follow(batched_decode);
     const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out, axes);
     r catch |e| {
+        if (e == error.Cancelled) return Verdict.named(.failed, "Cancelled");
         if (e == error.ReleaseRequired) return Verdict.refuse(.unsupported, "qwen4_exp: release the slot after an axis-table prefill");
         const last = err_name.last();
         const cause = if (e == error.EngineFailed and last.len > 0) last else @errorName(e);
@@ -552,10 +553,27 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const
     const saved_dflash_bound = m.trunk.config.dflash_bound;
     m.trunk.config.dflash_bound = f.row_exact;
     defer m.trunk.config.dflash_bound = saved_dflash_bound;
-    const res = m.trunk.forwardQwen4With(&ctx, ids) catch |e| {
-        ple.discardDeferredPle(&m.trunk, &ctx);
-        return e;
-    };
+    ctx.cancel_flag = f.cancelFlag();
+    defer ctx.cancel_flag = null;
+    const progress_ptr: ?*std.atomic.Value(u64) = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(@FieldType(abi.Forward, "progress")))
+        (if (f.progress) |p| @ptrCast(p) else null)
+    else
+        null;
+    const spans: []const u64 = if (f.size >= @offsetOf(abi.Forward, "prompt_spans") + @sizeOf(abi.Span(u64))) f.prompt_spans.slice() else &.{};
+    const cp_pos: []const u64 = if (f.size >= @offsetOf(abi.Forward, "ssm_checkpoints") + @sizeOf(abi.Span(u64))) f.ssm_checkpoints.slice() else &.{};
+    const multi_chunk = spans.len > 2 or (spans.len == 2 and spans[0] + 1 < spans[1]);
+    // Honor planned checkpoints on a two-span prompt even when the tail is one token (`[len-1, len]`).
+    const layer_major_ok = f.mode == .prefill and m.experts != null and f.media.ctx == null and axes == null and ctx.mrope_pos == null and cap_ids.len == 0 and f.logits != .all_rows and (multi_chunk or (spans.len >= 2 and cp_pos.len > 0));
+    const res = if (layer_major_ok)
+        m.trunk.forwardQwen4LayerMajor(&ctx, ids, spans, progress_ptr, cp_pos, sc.cp_sink) catch |e| {
+            ple.discardDeferredPle(&m.trunk, &ctx);
+            return e;
+        }
+    else
+        m.trunk.forwardQwen4With(&ctx, ids) catch |e| {
+            ple.discardDeferredPle(&m.trunk, &ctx);
+            return e;
+        };
     defer _ = mlx.mlx_array_free(res);
     if (sc.own) |o| o.pos = offset;
     if (ctx.ple_pending) |p| out.owed = if (p.gpu) .history else .input;

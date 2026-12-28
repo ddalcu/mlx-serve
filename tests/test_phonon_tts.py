@@ -87,7 +87,7 @@ def main():
         list(reference(args.text))
         list(raw(args.text))
         want = measure("Gradium CPU f32 (4 threads)", reference(args.text))
-        got = measure("MLX over HTTP", raw(args.text))
+        got = measure("mlx-serve over HTTP", raw(args.text))
         n = min(len(want), len(got))
         a, b = want[:n].astype(float), got[:n] / 32767.0
         print(f"waveform cosine {similarity(a,b):.6f}  spectrum cosine {similarity(spectrum(a),spectrum(b)):.6f}")

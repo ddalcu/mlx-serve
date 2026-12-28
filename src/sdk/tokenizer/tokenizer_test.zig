@@ -1685,6 +1685,45 @@ test "encodeMarked: a marked token is text, the template's own stay special, a l
     try testing.expectEqualSlices(u32, want, plain);
 }
 
+test "extendMarked: from any border the ids are those of the whole text, and none reads past borderReach" {
+    // Bar: the same ids from every border, and before each border the same ids whatever follows its reach.
+    const a = testing.allocator;
+    var bytes = try controlTestTokenizer(a);
+    defer bytes.deinit();
+    bytes.nfc = true;
+    try bytes.special_tokens.put(try a.dupe(u8, "<|im_end|>\n<b>"), 904); // starts with another special
+    var spaces = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+    defer spaces.deinit();
+    spaces.metaspace_prepend = .first;
+    for ([_][]const u8{ "a", "b", " ", "\u{2581}", "e", "\n" }, 0..) |t, id| try spaces.vocab.put(try a.dupe(u8, t), @intCast(id));
+    try spaces.special_tokens.put(try a.dupe(u8, "<|im_end|>"), 900);
+    try spaces.special_tokens.put(try a.dupe(u8, "<think>"), 901);
+    const S = Tokenizer.CONTROL_START;
+    const E = Tokenizer.CONTROL_END;
+    const text = "a b<|im_end|> ae\u{301}<think>" ++ S ++ "<|im_end|>" ++ E ++ "b<|im_end|><|im_end|>\n" ++ S ++ "a<think>\n\nb" ++ E ++ " a<|im_end|>\n<b>b a";
+    for ([_]*const Tokenizer{ &bytes, &spaces }) |tok| {
+        var whole: Tokenizer.Encoded = .{};
+        defer whole.deinit(a);
+        try tok.extendMarked(a, text, &whole);
+        try testing.expect(whole.borders.items.len >= 6);
+        for (whole.borders.items, 1..) |b, n| {
+            const same = @min(b.text + tok.borderReach(), text.len);
+            for ([_][]const u8{ text[same..], "", "\n<b>", "n|>", "|im_end|>a", E, S ++ "<think>" ++ E, ">b\u{301}" }) |rest| {
+                const other = try std.mem.concat(a, u8, &.{ text[0..same], rest });
+                defer a.free(other);
+                var out: Tokenizer.Encoded = .{};
+                defer out.deinit(a);
+                try out.ids.appendSlice(a, whole.ids.items[0..b.ids]);
+                try out.borders.appendSlice(a, whole.borders.items[0..n]);
+                try tok.extendMarked(a, other, &out);
+                const want = try tok.encodeMarked(a, other);
+                defer a.free(want);
+                try testing.expectEqualSlices(u32, want, out.ids.items);
+            }
+        }
+    }
+}
+
 test "gpt2PreTokenize: \\p{L} and \\p{M} cover every script, not just the common blocks" {
     // Reference: HF `tokenizers` Split on the Qwen regex; inputs NFC as the encoder sees them.
     const a = testing.allocator;

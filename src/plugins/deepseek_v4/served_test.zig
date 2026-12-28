@@ -1760,11 +1760,11 @@ test "deepseek_v41 served: a prefill that fails after admission gives its memory
             return false;
         }
     };
-    const old_numbers = scheduler.prefill_admission_numbers;
-    defer scheduler.prefill_admission_numbers = old_numbers;
+    const old_numbers = scheduler.globals().prefill_admission_numbers;
+    defer scheduler.globals().prefill_admission_numbers = old_numbers;
     const old_fits = scheduler.prefill_admission_fits;
     defer scheduler.prefill_admission_fits = old_fits;
-    scheduler.prefill_admission_numbers = &Bill.numbers;
+    scheduler.globals().prefill_admission_numbers = &Bill.numbers;
     scheduler.prefill_admission_fits = &Bill.refuse;
     const s = try h.newSlot(&.{ 3, 17, 42, 9, 7, 25, 1, 60 });
     defer s.deinit();
@@ -1789,9 +1789,9 @@ test "deepseek_v41 served: an ablated slot's admission promise carries its write
             return .{ 1 << 30, 1 << 40 };
         }
     };
-    const old_numbers = scheduler.prefill_admission_numbers;
-    defer scheduler.prefill_admission_numbers = old_numbers;
-    scheduler.prefill_admission_numbers = &Bill.numbers;
+    const old_numbers = scheduler.globals().prefill_admission_numbers;
+    defer scheduler.globals().prefill_admission_numbers = old_numbers;
+    scheduler.globals().prefill_admission_numbers = &Bill.numbers;
     const pending = @import("../../engines/mlx/admission/pending.zig");
     const s = try h.newSlot(&.{ 3, 17, 42, 9 });
     defer s.deinit();

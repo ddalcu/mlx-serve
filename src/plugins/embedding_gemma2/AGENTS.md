@@ -13,21 +13,20 @@ Owns `embedding_gemma2` (the release's layout): the Gemma 4 text trunk trained a
   `sm_120`/`sm_121`, 24-layer geometry, dense bf16). If `warmKernels` fails at load, the encoder falls back to MLX.
   Fused norms start at `min_norm_rows` (8192 padded rows).
 - `proof_test.zig`: 4-bit and bf16 packs through a served shell, one sequence / padded batch / image rows / head /
-  vectors bit-equal to tapes recorded from the legacy path (`fixtures/`).
-- `generate.zig`: the transformers-reference tests (tiny checkpoint, towers) on the served model. The legacy forward
-  is deleted: a pack the plugin declines is refused by name.
+  vectors bit-equal to frozen tapes (`fixtures/`).
+- `generate.zig`: the transformers-reference tests (tiny checkpoint, towers) on the served model.
 
 ## Facts the table declares
 - `caps.embed` (prefill only), `images` + `video` with a `vision_config`, no prefix cache, no KV, `has_projection`.
 
-## Rules (moved from root AGENTS.md)
+## Rules
 - The window is the INCLUSIVE radius of a symmetric band (`band = sliding_window + 1` keys exclusive).
 - Per-layer inputs read the MERGED embeddings: media rows splice before `ple.per_layer_model_projection`.
 
 ## Known issues
 - Audio is not served (as the engine).
 
-## The row from the root architecture table
+## Model facts
 
 EmbeddingGemma 2: Gemma 4 trunk trained bidirectional projection-only PLE, INCLUSIVE band, head in the dense0 slot;
 images (Gemma 4 SigLIP tower, budgeted size) and video FRAMES ride `messages` on `/v1/embeddings`; no audio.

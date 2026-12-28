@@ -103,7 +103,7 @@ extension ToolsToggleLiveTests {
             ["tool": "cwd", "args": ["path": outside]],
             ["tool": "readFile", "args": ["path": "secret.txt"]],
         ], config: { QuickLauncherLogic.turnConfig(resolved: $0) },
-           approval: { QuickLauncherLogic.isToolApproved($0.name) })
+           approval: { QuickLauncherLogic.isToolApproved($0.name, arguments: $0.arguments) })
         XCTAssertEqual(out.count, 3)
         XCTAssertFalse(out.joined().contains(Self.marker), "\(out)")
     }

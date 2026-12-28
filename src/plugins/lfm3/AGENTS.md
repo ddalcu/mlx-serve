@@ -27,7 +27,7 @@ Live: `tests/test_lfm3.sh`.
   recurrent entry per layer (bf16). Tool dialect `qwen_xml`, `<think>` tags, thinking ON by default only without a
   speech encoder (the text and VL cards).
 - Weight prefix `language_model.model` (mlx-vlm's layout); the load also probes `model.language_model`, `model`.
-- The legacy parse has no lfm3 arm: the engine config is the plugin's facts (`adapted`).
+- The engine's config parse has no lfm3 arm: the engine config is the plugin's facts (`adapted`).
 - VL and Omni: `caps.images` + `caps.video`; vision start/end ids default to the tokenizer's (Omni names none).
 - Audio and Omni: `caps.audio` (encoder from lfm3_audio's `encoder` + `lfm` or Omni's `audio_encoder_config` +
   `text_config`), and `Parsed.speech` + `placeholder_ids.speech` (`<|audio_out|>`) only beside a codec.

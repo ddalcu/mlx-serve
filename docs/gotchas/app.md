@@ -65,7 +65,7 @@ side-by-side real Buttons, no gesture on the container.
 
 ### A legacy `.alert(item:)` on an ancestor shadows a descendant's alert
 Defect: the close confirmation never appeared though its binding was set. Cause: legacy alerts on an ancestor swallow
-a descendant's. Fix: one presentation path per window. Guard: `testSandboxWindowHasExactlyOneAlertPresentationPath`.
+a descendant's. Fix: one presentation path per window.
 
 ## Engines, tasks, voice
 
@@ -464,15 +464,6 @@ encoder returned no decoder configuration." Cause: `encode-video.ts` configured 
 when it drops every frame, no chunk carries the `decoderConfig`. Fix: the default `quality` mode, which drops none.
 Guard: `openShotEncoder` "keeps every frame…" in `app-web/test/shot-encoder.test.ts`.
 
-## Burned-in captions came out white, or a fifth too bright (2026-11-19)
-
-Defect: the Templates captioner returned a solid white video for a 256x448 test clip, and on a real 544x960 H3 clip
-every frame came out about 19% brighter than the source. Cause: `AVVideoCompositionCoreAnimationTool` renders
-canvases of 320x576 and below as white, and composites an untagged clip in a different colour space (tagging the
-composition Rec. 709 did not change it). Fix: `CaptionBurner` composites the caption images per frame in
-`videoComposition(with:applyingCIFiltersWithHandler:)`, which keeps the source's colours at every size. Guard:
-`CaptionBurnerTests.testBurnDrawsTheCaptionAndKeepsTheAudio` measures the frame outside the caption against the source.
-
 ## The sandbox guest lost files whose names differ only in case (#1409)
 
 Hermes failed to install in the Agent Sandbox: `Too many levels of symbolic links` on
@@ -497,3 +488,14 @@ window had shown; Return on a failed terminal row retried another row. Cause: th
 `.keyboardShortcut` button keeps the action it was last enabled with, and an `NSEvent` monitor added in `onAppear`
 keeps that `self`, so both held an old `sessionId`. Fix: `.id` the button by its input and register the monitor again
 on each switch. Guards: `AgentApprovalLiveTests` (opt-in, needs a real window).
+
+## Reply text and file bodies went missing from a stream
+Defect: parts of a reply, or of a tool call's arguments, were silently missing. Cause: `bytes.lines` also splits on
+U+2028, U+2029 and U+0085, which the server's JSON carries raw, so a `data:` line broke in two and neither half
+parsed. Fix: `bytes.sseLines` ends a line at LF or CRLF only. Guard: `SSELinesTests`.
+
+## A stuck web page hung the agent turn past its timeouts, and Stop
+Defect: a page that never answered hung the turn; the 25 s and 30 s timeouts never fired and Stop did nothing. Cause:
+each raced a continuation child against a timer in a task group, and a group returns only once every child has. Fix:
+`firstResult(within:orTimeout:of:)` returns on the first of the result, the deadline and a cancel. Guard:
+`BrowserPublishedStateTests.testStopReturnsFromAPageThatNeverAnswers`.

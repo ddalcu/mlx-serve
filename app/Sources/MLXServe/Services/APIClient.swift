@@ -456,7 +456,7 @@ class APIClient {
                         }
                         throw APIError.fromHTTP(code: code, body: raw)
                     }
-                    for try await line in bytes.lines {
+                    for try await line in bytes.sseLines {
                         guard line.hasPrefix("data: ") else { continue }
                         let payload = String(line.dropFirst(6))
                         if let d = payload.data(using: .utf8),
@@ -883,7 +883,7 @@ class APIClient {
             return
         }
 
-        try await Self.consumeChatLines(bytes.lines, streamStart: streamStart, continuation: continuation)
+        try await Self.consumeChatLines(bytes.sseLines, streamStart: streamStart, continuation: continuation)
     }
 
     static func consumeChatLines<Lines: AsyncSequence>(
@@ -1272,4 +1272,35 @@ class APIClient {
             try? line.write(toFile: path, atomically: true, encoding: .utf8)
         }
     }
+}
+
+// MARK: - SSE framing
+
+/// A byte stream's lines, ended by LF or CRLF only. `bytes.lines` also ends one at U+2028,
+/// U+2029 and U+0085, which the server's JSON carries raw, and the split `data:` line was dropped.
+struct SSELines<Bytes: AsyncSequence>: AsyncSequence where Bytes.Element == UInt8 {
+    typealias Element = String
+    let bytes: Bytes
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        var bytes: Bytes.AsyncIterator
+
+        mutating func next() async throws -> String? {
+            var line: [UInt8] = []
+            while let byte = try await bytes.next() {
+                if byte == UInt8(ascii: "\n") {
+                    if line.last == UInt8(ascii: "\r") { line.removeLast() }
+                    return String(decoding: line, as: UTF8.self)
+                }
+                line.append(byte)
+            }
+            return line.isEmpty ? nil : String(decoding: line, as: UTF8.self)
+        }
+    }
+
+    func makeAsyncIterator() -> AsyncIterator { AsyncIterator(bytes: bytes.makeAsyncIterator()) }
+}
+
+extension AsyncSequence where Element == UInt8 {
+    var sseLines: SSELines<Self> { SSELines(bytes: self) }
 }

@@ -70,7 +70,7 @@ test {
     _ = @import("plugins/deepseek_v41/vision.zig");
     _ = @import("plugins/qwen3_5/minicpm_vision.zig");
     _ = @import("plugins/qwen3_5/minicpm_canvas.zig");
-    _ = @import("plugins/qwen3_asr/audio_tower.zig");
+    _ = @import("plugins/qwen3_asr/audio_tower_test.zig");
     _ = @import("plugins/qwen3_asr/forced_align.zig");
     _ = @import("plugins/glm5_next/glm5_next.zig");
     _ = @import("plugins/glm5_next/dsa_nax.zig");

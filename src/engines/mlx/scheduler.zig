@@ -184,16 +184,28 @@ test {
     _ = @import("runtime/preflight.zig");
 }
 
-/// Set by `server.installPrefillAdmission`: does a request of this shape fit in GPU memory
-/// right now? Null (unit tests, no HTTP server) disables evict-to-admit. The trailing warm
-/// arguments are the restored rows, their capacity, and whether the restore checked the
-/// entry out (the only restore whose rows the request will not allocate).
-/// {needed, available} of the same cold bill, for the sibling ledger.
-pub var prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool) [2]u64 = null;
+/// The scheduler's state that code in other compile units reads too (`Shared`): the cluster worker and a plugin that
+/// loads a trunk of its own run the same load and memory checks.
+pub const Globals = struct {
+    /// {needed, available} bytes of a request's cold bill, for the sibling ledger. Null = nothing is billed (unit tests).
+    prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool) [2]u64 = null,
+    /// `--skip-mem-preflight`: no load, at startup or later, is refused by the memory preflight.
+    skip_mem_preflight: bool = false,
+    /// `--no-vision`: no load, at startup or later, brings up a vision tower.
+    no_vision: bool = false,
+};
+pub const globals_shared = @import("../../sdk/util/shared.zig").Shared(Globals, "scheduler_globals", .{}, @This());
+pub inline fn globals() *Globals {
+    return globals_shared.get();
+}
 
 /// Bytes the bill `prefill_admission_fits` decides on lacks.
 pub var prefill_admission_short: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) u64 = null;
 
+/// Set by `installSchedulerHooks`: does a request of this shape fit in GPU memory
+/// right now? Null (unit tests, no HTTP server) disables evict-to-admit. The trailing warm
+/// arguments are the restored rows, their capacity, and whether the restore checked the
+/// entry out (the only restore whose rows the request will not allocate).
 pub var prefill_admission_fits: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, u64, u64, bool, bool) bool = null;
 
 /// The prefill width this request should run at, chosen against live post-eviction memory
@@ -1392,28 +1404,6 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     const t = slot.model.transformer orelse return .arch;
     return if (t.supportsBatchedGdnDecode()) .ok else .arch;
 }
-
-/// Pure: would loading `weights_bytes` of model with `avail_bytes` free RAM risk
-/// a Metal OOM? Requires the weights plus ~1/12 (≈8%) + 0.25 GB headroom for the
-/// warmup KV cache + compute buffers. Deliberately lean: `avail_bytes` (active +
-/// wired + compressed subtracted) under-counts what macOS reclaims from file
-/// cache the moment MLX allocates, so a fat headroom wrongly refuses loads that
-/// fit. The guard's real job is the gross case (restart a 42 GB model into 44 GB
-/// free → hard process-killing OOM), which this still catches. Returns false
-/// (allow the load) when either figure is 0 — a failed memory query must never
-/// block a load.
-/// Set by `--skip-mem-preflight` (main.zig) to bypass the model-load memory
-/// pre-flight below. A module global, not a `LoadParams` field, so it applies
-/// uniformly to startup loads AND later hot-loads — matching the env var
-/// (`MLX_SERVE_SKIP_MEM_PREFLIGHT`) it replaced.
-pub var skip_mem_preflight: bool = false;
-
-/// Process-wide vision opt-out (`--no-vision` / the iPhone app, which has no
-/// image-input UI yet). A module global for the same reason as
-/// `skip_mem_preflight`: it must apply to on-demand /v1/load-model cold loads
-/// too, not just the startup `LoadParams` — the cold-load path used to
-/// hardcode `load_vision = config.has_vision` and silently ignore the flag.
-pub var no_vision_global: bool = false;
 
 /// Chat interleaves with a running media job (GenYield) except on CUDA: there a decode that ran
 /// inside one image job left state the next job's first step faulted on once that chat model

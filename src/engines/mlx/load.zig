@@ -138,7 +138,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     defer if (in_dir_drafter) |p| sch.allocator.free(p);
     makeRoomInRam(sch, params.entry.id, model_bytes);
     const live_before = mlxActiveBytes();
-    if (!scheduler_mod.skip_mem_preflight) {
+    if (!scheduler_mod.globals().skip_mem_preflight) {
         const gb = 1024.0 * 1024.0 * 1024.0;
         const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
         const drafter_bytes: u64 = if (sidecar.len == 0 or dflash_mod.probeIsDspine2(sch.io, sch.allocator, sidecar)) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
@@ -1090,7 +1090,7 @@ fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
     if (params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
     if (@import("runtime/preflight.zig").accelOverCap(sch.io, params.config, billed, sch.registry.max_resident_mem))
         return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
-    if (scheduler_mod.skip_mem_preflight) return billed;
+    if (scheduler_mod.globals().skip_mem_preflight) return billed;
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
     const with = billed + mtp_bytes + coarse_bytes;
     if (!memInsufficientForLoad(with, availForLoad(sch.registry, sch.io, with))) return billed;
