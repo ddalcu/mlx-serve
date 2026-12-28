@@ -220,6 +220,8 @@ pub const Launch = struct {
     prefix_cache_mem_bytes: u64 = PREFIX_CACHE_MEM_DEFAULT,
     prefix_cache_mem_explicit: bool = false,
     prefix_cache_disk_bytes: u64 = 0,
+    prefix_cache_valkey: []const u8 = "",
+    prefix_cache_valkey_namespace: []const u8 = "",
     ssm_checkpoint_stride: u32 = 256,
     ssm_checkpoint_max: u32 = 16,
     /// `--ane`: serve dense qwen3_5, Qwen3, and muse_glimmer MLX packs on the Neural Engine.

@@ -119,6 +119,8 @@ pub const LoadParams = struct {
     /// 0 disables persistence. Attached per model at load for pure-attention
     /// archs; entries live under `~/.mlx-serve/kv-cache/<fingerprint>`.
     prefix_cache_disk_bytes: u64 = 0,
+    prefix_cache_valkey: []const u8 = "",
+    prefix_cache_valkey_namespace: []const u8 = "",
     /// Phase 1 (perf-plan): SSM/conv state snapshot stride during prefill.
     /// 0 = disabled (hybrid models bypass the hot prefix cache). Non-zero
     /// enables hybrid in `HotPrefixCache.shouldUse` and triggers per-stride

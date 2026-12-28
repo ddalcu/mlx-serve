@@ -298,6 +298,17 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         const boundary = slot.module_boundary orelse commitModuleBoundary(slot, slot.full_prompt, gen.ctx.plugin_slot, binding, hc) orelse return;
         if (binding.peer == null) commitModuleDecodeEnd(sch, slot, gen, binding, hc, boundary.seq);
         publishHotCacheResidency(sch);
+        if (binding.peer == null and boundary.entry_id != 0) {
+            if (sch.valkey_tier) |vt| {
+                for (hc.entries.items) |*e| {
+                    if (e.id == boundary.entry_id) {
+                        const n = @min(if (e.module) |m| m.n else e.tokens.len, slot.full_prompt.len);
+                        vt.onSlotCommitted(sch, slot, slot.full_prompt[0..n]);
+                        break;
+                    }
+                }
+            }
+        }
         return;
     };
     const gen_ptr = if (slot.legacy_gen) |*g| g else {
@@ -434,9 +445,12 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     };
     hc.tagSession(total_tokens, slot.session);
     publishHotCacheResidency(sch);
-    // The decline paths already log their reason inside the cache; a silent
-    // `_ =` here is fine — this caller has no commit-shaped log to lie about.
-    _ = finish_st;
+    switch (finish_st) {
+        .ok => |kept| if (sch.valkey_tier) |vt| {
+            vt.onSlotCommitted(sch, slot, total_tokens[0..@min(kept, total_tokens.len)]);
+        },
+        else => {},
+    }
 }
 
 /// Logical committed length for a cancelled-prefill commit: the tokens
@@ -559,6 +573,7 @@ pub fn cacheScheduler(a: std.mem.Allocator) Scheduler {
     sch.allocator = a;
     sch.io = testing.io;
     sch.hot_prefix_cache = null;
+    sch.valkey_tier = null;
     sch.metrics = null;
     sch.digest_mu = .init;
     sch.hot_cache_digests = &.{};

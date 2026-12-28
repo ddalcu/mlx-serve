@@ -241,7 +241,7 @@ fn publishHotCacheDigests(sch: *Scheduler) void {
         c.hc.markOwed();
         const leaves = c.hc.leavingBytes(true);
         residency +|= leaves;
-        const own = c.hc.digestsAlloc(sch.allocator) catch return;
+        const own = c.hc.digestsAlloc(sch.allocator, sch.valkey_tier != null) catch return;
         defer sch.allocator.free(own);
         const model: u64 = if (c.model) |m| @intFromPtr(m.config) else 0;
         for (own) |*d| d.fingerprint ^= model; // equal prompts of two models stay apart
@@ -400,7 +400,8 @@ pub fn flushOwedDiskSlices(sch: *Scheduler) prefix_cache_mod.FlushResult {
 
 /// Staged CPU bytes share the unified-memory ceiling with every resident binding's tensors.
 pub fn stagedHostBytes(sch: *Scheduler) u64 {
-    var bytes: u64 = http_server.cacheTransferReservedBytes();
+    const remote_staged: u64 = if (sch.valkey_tier) |vt| vt.stagedBytes() else 0;
+    var bytes: u64 = http_server.cacheTransferReservedBytes() +| remote_staged;
     sch.registry.mutex.lockUncancelable(sch.io);
     defer sch.registry.mutex.unlock(sch.io);
     var it = sch.registry.entries.valueIterator();
@@ -564,6 +565,7 @@ test "staged host bytes include every ready model writer regardless of the curre
     sch.registry = reg;
     sch.io = testing.io;
     sch.hot_prefix_cache = b.prefix_cache;
+    sch.valkey_tier = null;
     try testing.expectEqual(@as(u64, 9), stagedHostBytes(&sch));
     a.state = .unloaded;
     try testing.expectEqual(@as(u64, 6), stagedHostBytes(&sch));
@@ -576,6 +578,7 @@ test "staged host bytes include inbound and outbound cache transfer reservations
     var sch: Scheduler = undefined;
     sch.registry = reg;
     sch.io = testing.io;
+    sch.valkey_tier = null;
 
     try testing.expect(http_server.reserveCacheImportBytes(11));
     defer http_server.releaseCacheImportBytes(11);
@@ -627,6 +630,7 @@ test "idle flush reports busy while submitted module files await their writer" {
     var sch: Scheduler = undefined;
     sch.registry = reg;
     sch.io = testing.io;
+    sch.valkey_tier = null;
     try testing.expectEqual(.busy, flushOwedDiskSlices(&sch));
     try testing.expectEqual(.busy, flushOwedDiskSlices(&sch));
     try testing.expectEqual(disk.module_record.State.submitted, d.moduleState(id).?);
@@ -846,6 +850,7 @@ test "hot-cache view: a revise that follows an unload raises a budget but never 
     sch.allocator = testing.allocator;
     sch.current_model = null;
     sch.hot_prefix_cache = null;
+    sch.valkey_tier = null;
     sch.prefix_cache_mem_resolver = budget200Mb;
     sch.prefix_cache_mem_bytes = 0;
     sch.metrics = null;
@@ -893,6 +898,7 @@ test "a squeezed hot cache takes its room back from an idle media model, never a
     sch.allocator = testing.allocator;
     sch.current_model = null;
     sch.hot_prefix_cache = hc;
+    sch.valkey_tier = null;
     sch.prefix_cache_mem_resolver = budget200Mb;
     sch.prefix_cache_mem_bytes = 0;
     sch.metrics = null;
@@ -968,6 +974,7 @@ test "module live residency is counted once per model and cannot be credited as 
     sch.allocator = testing.allocator;
     sch.metrics = null;
     sch.hot_prefix_cache = null;
+    sch.valkey_tier = null;
     sch.hot_cache_digests = &.{};
     sch.digest_mu = .init;
     sch.queue_mu = .init;
@@ -1013,6 +1020,7 @@ fn initPressureTestScheduler(sch: *Scheduler, reg: *ModelRegistry) void {
     sch.allocator = testing.allocator;
     sch.current_model = null;
     sch.hot_prefix_cache = null;
+    sch.valkey_tier = null;
     sch.prefix_cache_mem_resolver = budget200Mb;
     sch.prefix_cache_mem_bytes = 0;
     sch.memory_pressure = memoryPressureGauge();

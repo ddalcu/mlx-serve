@@ -391,6 +391,7 @@ const Requests = struct {
         @import("../../engines/mlx/cache/budget.zig").emptyQueues(&h.sch);
         h.sch.decode_tick = null;
         h.sch.hot_prefix_cache = h.entry.prefix_cache;
+        h.sch.valkey_tier = null;
         h.sch.digest_mu = .init;
         h.sch.hot_cache_digests = &.{};
         h.sch.digest_residency = 0;
