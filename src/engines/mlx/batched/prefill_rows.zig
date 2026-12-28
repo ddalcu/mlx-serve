@@ -189,8 +189,12 @@ pub const Group = struct {
         if (g.n < 2) return;
         g.joint() catch |e| {
             g.failed = e;
-            for (g.rows[0..g.n]) |*row| row.deinit();
         };
+        // A failed launch can both return an error and leave the latch set for the next tick.
+        if (mlx.errorPending()) mlx.checkError() catch |e| {
+            g.failed = e;
+        };
+        if (g.failed != null) for (g.rows[0..g.n]) |*row| row.deinit();
     }
 
     fn joint(g: *Group) !void {
@@ -213,6 +217,7 @@ pub const Group = struct {
                 };
             }
             try mlx.check(mlx.mlx_eval(vec));
+            if (mlx.errorPending()) try mlx.checkError();
         }
         for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| if (row.ctx.ssm_entries) |entries| {
             row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, entries, pos, g.xfm.s);
@@ -437,4 +442,22 @@ test "Row.take: spans in order, captures filled, a wrong width refused, the ctx 
     _ = mlx.mlx_array_free(l1);
     try testing.expect(ctx.prefilled == null);
     try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, a2));
+}
+
+test "a failed prefill group owns its latched error across the next decode" {
+    const dummy = struct {
+        fn rest(_: *anyopaque) void {}
+    };
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+    xfm.config = .{};
+    var ctx: ForwardCtx = undefined;
+    var g: Group = .{ .xfm = &xfm, .members = &.{}, .rest_ctx = &ctx, .rest = dummy.rest, .n = 2 };
+    defer g.deinit();
+    for (g.rows[0..g.n]) |*row| row.* = .{ .ctx = &ctx, .allocator = testing.allocator, .chunk = &.{}, .tail = &.{}, .cp_pos = null };
+    defer mlx.resetFaultChunkForTest();
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory.");
+    g.flush();
+    try testing.expectEqual(error.OutOfMemory, g.failed.?);
+    try mlx.checkErrorDecode();
 }
