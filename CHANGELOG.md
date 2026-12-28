@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A warm-up that a busy server cut short runs again at the next load**, instead of never.
+
 ## v27.1.1 — Splash, voices and a safer server
 
 ### Highlights
