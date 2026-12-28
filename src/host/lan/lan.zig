@@ -1265,15 +1265,19 @@ fn getPeer(alloc: std.mem.Allocator, ip4: [4]u8, port: u16, extra: []const u8) !
 /// (the caller can still send a clean 502); any later failure just ends the
 /// stream — the client sees a closed socket, the peer sees a disconnect and
 /// cancels its slot.
-pub fn tunnel(remote: Remote, method: []const u8, raw_path: []const u8, body: []const u8, key: ?[]const u8, conn: anytype) error{PeerUnreachable}!void {
+pub fn tunnel(remote: Remote, method: []const u8, raw_path: []const u8, content_type: []const u8, body: []const u8, key: ?[]const u8, conn: anytype) error{PeerUnreachable}!void {
     if (comptime @import("builtin").os.tag == .windows) return error.PeerUnreachable; // LAN is off on Windows
     const fd = connectTimeout(remote.ip4, remote.port, 3000) catch return error.PeerUnreachable;
     defer _ = std.c.close(fd);
+    // The client's own type carries a multipart body's boundary; a control byte would end our header.
+    const ctype = for (content_type) |c| {
+        if (c < 0x20 or c == 0x7f) break "application/json";
+    } else if (content_type.len == 0) "application/json" else content_type;
     var head_buf: [2048]u8 = undefined;
     const head = std.fmt.bufPrint(
         &head_buf,
-        "{s} {s} HTTP/1.1\r\nHost: {d}.{d}.{d}.{d}:{d}\r\nContent-Type: application/json\r\nAccept: */*\r\nConnection: close\r\nX-MLX-LAN: 1\r\n{f}Content-Length: {d}\r\n\r\n",
-        .{ method, raw_path, remote.ip4[0], remote.ip4[1], remote.ip4[2], remote.ip4[3], remote.port, AuthLine{ .key = key }, body.len },
+        "{s} {s} HTTP/1.1\r\nHost: {d}.{d}.{d}.{d}:{d}\r\nContent-Type: {s}\r\nAccept: */*\r\nConnection: close\r\nX-MLX-LAN: 1\r\n{f}Content-Length: {d}\r\n\r\n",
+        .{ method, raw_path, remote.ip4[0], remote.ip4[1], remote.ip4[2], remote.ip4[3], remote.port, ctype, AuthLine{ .key = key }, body.len },
     ) catch return error.PeerUnreachable;
     writeAllFd(fd, head) catch return error.PeerUnreachable;
     writeAllFd(fd, body) catch return error.PeerUnreachable;
@@ -1688,7 +1692,7 @@ test "lan: tunnel forwards the rewritten request and pumps a chunked streaming r
 
     var sink = TestSink{ .alloc = a };
     defer sink.buf.deinit(a);
-    try tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/v1/chat/completions", rewritten, "s3cret", &sink);
+    try tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/v1/chat/completions", "application/json", rewritten, "s3cret", &sink);
 
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "HTTP/1.1 200 OK") != null);
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "data: ok") != null);
@@ -1729,7 +1733,7 @@ test "lan: tunnel marks conn length_framed when peer reply has Content-Length" {
 
     var sink = TestSink{ .alloc = a };
     defer sink.buf.deinit(a);
-    try tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/api/chat", "{\"model\":\"m\",\"stream\":false}", null, &sink);
+    try tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/api/chat", "application/json", "{\"model\":\"m\",\"stream\":false}", null, &sink);
     try t.expect(sink.length_framed);
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "{\"done\":true}") != null);
 }
@@ -1742,7 +1746,7 @@ test "lan: tunnel to a dead peer fails before writing anything to the client" {
 
     var sink = TestSink{ .alloc = a };
     defer sink.buf.deinit(a);
-    try t.expectError(error.PeerUnreachable, tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/v1/messages", "{}", null, &sink));
+    try t.expectError(error.PeerUnreachable, tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/v1/messages", "application/json", "{}", null, &sink));
     try t.expectEqual(@as(usize, 0), sink.buf.items.len);
 }
 

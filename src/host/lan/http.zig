@@ -126,7 +126,7 @@ const LAN_PEER_WAIT_MS: i64 = 15_000;
 /// `full_id` is canonical (`\/` collapsed) and `raw_model` the body's value as written: Swift/PHP
 /// clients send `ddalcu\/gemma…@peer`, the peer table stores `ddalcu/gemma…`, and the canonical
 /// bare id replaces the raw bytes, or the peer's own scanner would miss it and serve its default.
-pub fn handleLanProxy(allocator: std.mem.Allocator, stream: *Conn, l: *lan_mod.Lan, method: []const u8, raw_path: []const u8, body: []const u8, raw_model: ?[]const u8, full_id: []const u8) !void {
+pub fn handleLanProxy(allocator: std.mem.Allocator, stream: *Conn, l: *lan_mod.Lan, method: []const u8, raw_path: []const u8, headers: []const u8, body: []const u8, raw_model: ?[]const u8, full_id: []const u8) !void {
     const rid = lan_mod.splitRemoteId(full_id).?;
     if (!l.discover) {
         try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "This id names a LAN peer's model, but LAN discovery is off on this server — start it with --lan-discover (app: Settings > LAN Sharing > Use models shared by other Macs)", 404);
@@ -159,7 +159,8 @@ pub fn handleLanProxy(allocator: std.mem.Allocator, stream: *Conn, l: *lan_mod.L
     const key = if (spend) l.peerKey(allocator, rid.peer) else null;
     defer if (key) |k| allocator.free(k);
     log.info("[lan] proxy {s} {s} -> \"{s}\" @ {d}.{d}.{d}.{d}:{d}\n", .{ method, logSafePath(raw_path), rid.peer, remote.ip4[0], remote.ip4[1], remote.ip4[2], remote.ip4[3], remote.port });
-    lan_mod.tunnel(remote, method, raw_path, rewritten, key, stream) catch {
+    const content_type = findHeaderValueCI(headers, "content-type") orelse "";
+    lan_mod.tunnel(remote, method, raw_path, content_type, rewritten, key, stream) catch {
         try sendErrorResponse(allocator, stream, "502 Bad Gateway", "lan_peer_unreachable", "LAN peer did not accept the connection", 502);
     };
 }
@@ -311,7 +312,7 @@ const RecordingPeer = struct {
 };
 
 /// What a peer holding saved key `s3cret` receives when a client at `client_ip` asks for its model.
-fn proxiedRequest(client_ip: [4]u8, out: []u8) ![]const u8 {
+fn proxiedRequest(client_ip: [4]u8, headers: []const u8, out: []u8) ![]const u8 {
     const a = std.testing.allocator;
     var peer = try RecordingPeer.listen();
     defer _ = std.c.close(peer.listener);
@@ -343,7 +344,7 @@ fn proxiedRequest(client_ip: [4]u8, out: []u8) ![]const u8 {
     const th = try std.Thread.spawn(.{}, RecordingPeer.serve, .{&peer});
     const body = "{\"model\":\"gemma@Studio\",\"prompt\":\"END\"}";
     const raw = body[10 .. 10 + "gemma@Studio".len];
-    handleLanProxy(a, &conn, &l, "POST", "/v1/completions", body, raw, "gemma@Studio") catch |err| {
+    handleLanProxy(a, &conn, &l, "POST", "/v1/completions", headers, body, raw, "gemma@Studio") catch |err| {
         th.join();
         return err;
     };
@@ -359,17 +360,27 @@ test "lan proxy: a saved peer key is never spent for a keyless client on the net
     const lan_client = [4]u8{ 192, 168, 1, 50 };
 
     http_server.g_api_key = null;
-    const keyless = try proxiedRequest(lan_client, &buf);
+    const keyless = try proxiedRequest(lan_client, "", &buf);
     try std.testing.expect(std.mem.indexOf(u8, keyless, "POST /v1/completions") != null);
     try std.testing.expect(std.mem.indexOf(u8, keyless, "s3cret") == null);
 
-    const local = try proxiedRequest(.{ 127, 0, 0, 1 }, &buf);
+    const local = try proxiedRequest(.{ 127, 0, 0, 1 }, "", &buf);
     try std.testing.expect(std.mem.indexOf(u8, local, "Authorization: Bearer s3cret") != null);
 
     // With --api-key set, a network client only gets this far by presenting it.
     http_server.g_api_key = "serving";
-    const keyed = try proxiedRequest(lan_client, &buf);
+    const keyed = try proxiedRequest(lan_client, "", &buf);
     try std.testing.expect(std.mem.indexOf(u8, keyed, "Authorization: Bearer s3cret") != null);
+}
+
+test "lan proxy: the client's Content-Type, boundary and all, reaches the peer" {
+    var buf: [4096]u8 = undefined;
+    const sent = try proxiedRequest(.{ 127, 0, 0, 1 }, "Content-Type: multipart/form-data; boundary=XyZ\r\n", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "\r\nContent-Type: multipart/form-data; boundary=XyZ\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sent, "application/json") == null);
+    // A bare line feed cannot smuggle a header into the peer's request.
+    const hostile = try proxiedRequest(.{ 127, 0, 0, 1 }, "Content-Type: text/plain\nX-Injected: 1\r\n", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, hostile, "X-Injected") == null);
 }
 
 test "lan: a keyed sharer's discovery refusal proves the key, and the peer's saved key then lists its models" {

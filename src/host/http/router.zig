@@ -534,7 +534,7 @@ pub fn handleConnection(
         !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
         if (try refuseProxiedAblation(allocator, stream, request_body)) return;
-        try handleLanProxy(allocator, stream, http_server.g_lan.?, method, raw_path, request_body, body_model, requested_model_id);
+        try handleLanProxy(allocator, stream, http_server.g_lan.?, method, raw_path, request[0..header_end_pos], request_body, body_model, requested_model_id);
         return;
     }
     const text_gen = isTextGenRoute(method, path);

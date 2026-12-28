@@ -257,7 +257,7 @@ test "the default-level log lines never carry the API key either" {
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
     defer conn.close();
     defer _ = std.c.close(sv[1]);
-    try handleLanProxy(a, &conn, &l, "POST", "/v1/chat/completions?key=s3cret", "{\"model\":\"gemma@studio\"}", null, "gemma@studio");
+    try handleLanProxy(a, &conn, &l, "POST", "/v1/chat/completions?key=s3cret", "", "{\"model\":\"gemma@studio\"}", null, "gemma@studio");
 
     const logged = try tmp.dir.readFileAlloc(std.Io.Threaded.global_single_threaded.io(), "s.log", a, .limited(1 << 20));
     defer a.free(logged);
