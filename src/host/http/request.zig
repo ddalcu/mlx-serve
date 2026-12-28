@@ -109,8 +109,30 @@ pub fn jsonNestingDepth(body: []const u8) usize {
     return max;
 }
 
+/// Where the value of `field` starts in a JSON object body. Only the object's own keys count: a
+/// nested key or an array element of that name is someone else's.
+pub fn topLevelValueStart(body: []const u8, field: []const u8) ?usize {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        switch (body[i]) {
+            '"' => {
+                const start = i + 1;
+                i = jsonStringEnd(body, start);
+                if (depth != 1 or i >= body.len or !std.mem.eql(u8, body[start..i], field)) continue;
+                const colon = std.mem.indexOfNonePos(u8, body, i + 1, " \t\r\n") orelse return null;
+                if (body[colon] == ':') return std.mem.indexOfNonePos(u8, body, colon + 1, " \t\r\n");
+            },
+            '[', '{' => depth += 1,
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// The closing quote, or body.len for an unterminated string.
-fn jsonStringEnd(body: []const u8, start: usize) usize {
+pub fn jsonStringEnd(body: []const u8, start: usize) usize {
     const width = 16;
     const quotes: @Vector(width, u8) = @splat('"');
     const escapes: @Vector(width, u8) = @splat('\\');

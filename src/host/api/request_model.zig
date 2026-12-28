@@ -6,55 +6,22 @@ const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
 const glp = @import("../../sdk/weights/glp.zig");
 const multipart = @import("../http/multipart.zig");
+const topLevelValueStart = @import("../http/request.zig").topLevelValueStart;
+const jsonStringEnd = @import("../http/request.zig").jsonStringEnd;
 const model_settings_mod = @import("../registry/model_settings.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
 const testing = std.testing;
 
 const ollamaResolveRegistryId = @import("ollama_routes.zig").ollamaResolveRegistryId;
 
-/// Plan 05 — extract the `"model":"..."` value from a JSON request body
-/// without doing a full parse. Returns a borrowed slice into `body` (valid
-/// until the body buffer is freed) or null if the field is missing or
-/// malformed. Used by `handleConnection` to route each POST to the right
-/// LoadedModel before invoking the handler.
-///
-/// Cheap (single linear scan, ~tens of nanoseconds for typical bodies);
-/// the per-handler full JSON parse runs immediately after and rejects any
-/// truly malformed body, so robustness here is fine.
+/// The body's own `"model"` string, without a full parse: a borrowed slice into `body` (the
+/// proxies splice over it), or null when it is missing or not a string. `handleConnection` routes
+/// each POST on it; the handler's full parse rejects malformed bodies.
 pub fn parseModelFromBody(body: []const u8) ?[]const u8 {
-    var idx: usize = 0;
-    while (idx < body.len) {
-        const key_start = std.mem.indexOfPos(u8, body, idx, "\"model\"") orelse return null;
-        // Must be JSON object key: preceded by `{` or `,` (skipping whitespace).
-        var prev = key_start;
-        while (prev > 0) {
-            prev -= 1;
-            const c = body[prev];
-            if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
-            if (c == '{' or c == ',') break;
-            // Not a top-level key — keep searching after this match.
-            idx = key_start + 1;
-            return parseModelFromBody(body[idx..]);
-        }
-        // Skip past the key + the colon.
-        var pos = key_start + "\"model\"".len;
-        while (pos < body.len and (body[pos] == ' ' or body[pos] == '\t')) pos += 1;
-        if (pos >= body.len or body[pos] != ':') return null;
-        pos += 1;
-        while (pos < body.len and (body[pos] == ' ' or body[pos] == '\t' or body[pos] == '\n' or body[pos] == '\r')) pos += 1;
-        if (pos >= body.len) return null;
-        // Accept "string" only — null/numbers/etc fall back to default.
-        if (body[pos] != '"') return null;
-        pos += 1;
-        const val_start = pos;
-        while (pos < body.len and body[pos] != '"') {
-            if (body[pos] == '\\' and pos + 1 < body.len) pos += 1; // skip escape
-            pos += 1;
-        }
-        if (pos >= body.len) return null;
-        return body[val_start..pos];
-    }
-    return null;
+    const start = topLevelValueStart(body, "model") orelse return null;
+    if (body[start] != '"') return null;
+    const end = jsonStringEnd(body, start + 1);
+    return if (end < body.len) body[start + 1 .. end] else null;
 }
 
 pub const RequestModel = union(enum) {
@@ -372,4 +339,14 @@ test "queryModel: GET /props?model=<id> routes to that model, percent-decoded" {
     try testing.expectEqualStrings("mlx-community/Qwen3.5-0.8B", queryModel(&buf, "/props?x=1&model=mlx-community%2FQwen3.5-0.8B").?);
     try testing.expect(queryModel(&buf, "/props") == null);
     try testing.expect(queryModel(&buf, "/props?models=a") == null);
+}
+
+test "parseModelFromBody reads the top-level model, not a nested key or an array value of that name" {
+    const body =
+        \\{"messages":[{"role":"assistant","content":[{"type":"tool_use","input":{"model":"opus"}}]}],
+        \\ "tools":[{"input_schema":{"required":["path","model"]}}],"model":"qwen"}
+    ;
+    try testing.expectEqualStrings("qwen", parseModelFromBody(body) orelse "");
+    try testing.expectEqualStrings("qwen", parseModelFromBody("{\"stop\":[\"x\",\"model\"],\"model\":\"qwen\"}") orelse "");
+    try testing.expect(parseModelFromBody("{\"metadata\":{\"model\":\"opus\"}}") == null);
 }
