@@ -62,7 +62,8 @@ const DeviceState = struct {
 
 pub const process = @import("../../sdk/util/shared.zig").Shared(DeviceState, "splash_engine", .{}, @This());
 
-/// Resolves the staged `splash` binary when both `splash` and `splash.metallib` live beside it.
+/// Resolves the staged `splash` binary when both `splash` and `splash.metallib` live beside it. Only places
+/// relative to this executable are searched: a working directory is not ours to run programs from.
 /// Caller frees returned slice.
 pub fn findBinary(io: std.Io, allocator: std.mem.Allocator) ?[]u8 {
     if (comptime builtin.os.tag != .macos) return null;
@@ -79,12 +80,6 @@ pub fn findBinary(io: std.Io, allocator: std.mem.Allocator) ?[]u8 {
             if (isValidBinary(io, allocator, p)) return p;
             allocator.free(p);
         }
-    } else |_| {}
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (std.Io.Dir.cwd().realPathFile(io, "lib/splash/splash", &cwd_buf)) |n| {
-        const p = allocator.dupe(u8, cwd_buf[0..n]) catch return null;
-        if (isValidBinary(io, allocator, p)) return p;
-        allocator.free(p);
     } else |_| {}
     return null;
 }
@@ -811,6 +806,26 @@ test "families: visionGeometry and prepareVisionImage match Splash smart_resize,
     defer testing.allocator.free(prep.pixels);
     try testing.expectEqual(@as(usize, 256 * 256 * 3), prep.pixels.len);
     try testing.expect(prep.digest_lo != 0 or prep.digest_hi != 0);
+}
+
+test "families: a splash planted under the working directory is never the binary" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "lib/splash");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/splash/splash", .data = "#!/bin/sh\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/splash/splash.metallib", .data = "x" });
+
+    var home: [std.fs.max_path_bytes]u8 = undefined;
+    home[try std.Io.Dir.cwd().realPathFile(io, ".", &home)] = 0;
+    var planted: [std.fs.max_path_bytes]u8 = undefined;
+    planted[try tmp.dir.realPath(io, &planted)] = 0;
+    try testing.expectEqual(@as(c_int, 0), std.c.chdir(@ptrCast(&planted)));
+    defer _ = std.c.chdir(@ptrCast(&home));
+    const found = findBinary(io, testing.allocator);
+    defer if (found) |p| testing.allocator.free(p);
+    try testing.expectEqual(@as(?[]u8, null), found);
 }
 
 test "families: available works even when called with global_single_threaded Io" {
