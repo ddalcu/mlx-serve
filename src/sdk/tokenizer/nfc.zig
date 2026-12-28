@@ -45,8 +45,9 @@ pub fn normalize(a: std.mem.Allocator, s: []const u8) !?[]u8 {
     return try out.toOwnedSlice(a);
 }
 
-/// A run can change only at a decomposition that won't recompose, a combining mark, or a composition's
-/// second character (including Hangul V and T). One bit per 16 code points; a hit just takes the full path.
+/// False only for a run no rule can touch: no decomposition that won't recompose, combining mark or composition's
+/// second character (Hangul V and T too). A composite that starts with a second is caught by sharing its block with
+/// one, which the every-scalar test holds. One bit per 16 code points; a hit just takes the full path.
 fn mayChange(view: std.unicode.Utf8View) bool {
     const blocks = comptime blk: {
         @setEvalBranchQuota(100_000);
@@ -207,7 +208,8 @@ test "nfc: composes, reorders marks, splits precomposed + mark, keeps exclusions
         .{ "\u{212B}", "\u{C5}" }, // singleton decomposition
         .{ "\u{958}", "\u{915}\u{93C}" }, // composition exclusion stays split
         .{ "か\u{3099}", "が" },
-        .{ "\u{9C7}\u{9BE}", "\u{9CB}" }, // both have combining class zero
+        .{ "\u{16D67}\u{16D67}", "\u{16D68}" }, // both have combining class zero
+        .{ "\u{5D0}\u{5B1}\u{5B0}", "\u{5D0}\u{5B0}\u{5B1}" }, // marks that compose with nothing still reorder
         .{ "\u{1112}\u{1161}\u{11AB}", "한" },
         .{ "하\u{11AB}", "한" },
         .{ "\u{301}e", "\u{301}e" }, // a leading mark does not compose
@@ -222,6 +224,29 @@ test "nfc: composes, reorders marks, splits precomposed + mark, keeps exclusions
 test "nfc: stable runs need no scratch allocation" {
     for ([_][]const u8{ "déjà vu", "plain ascii", "한국어", "中文", "a→b", "\u{201C}a\u{201D} \u{2014} b\u{2019}s", "\xff\xfe" }) |s|
         try std.testing.expect((try normalize(std.testing.failing_allocator, s)) == null);
+}
+
+// What the check passes must be NFC alone and start with nothing that joins or reorders with the text before it.
+test "nfc: every scalar the quick check passes is stable beside any other" {
+    const a = std.testing.allocator;
+    var seconds = std.StaticBitSet(0x110000).empty;
+    for (table.comp) |c| seconds.set(c[1]);
+    for (V_BASE..V_BASE + V_COUNT) |cp| seconds.set(cp);
+    for (T_BASE + 1..T_BASE + T_COUNT) |cp| seconds.set(cp);
+    var cps: std.ArrayList(u21) = .empty;
+    defer cps.deinit(a);
+    for (0..0x110000) |i| {
+        if (i >= 0xD800 and i < 0xE000) continue;
+        const cp: u21 = @intCast(i);
+        var buf: [4]u8 = undefined;
+        const len = try std.unicode.utf8Encode(cp, &buf);
+        if (mayChange(std.unicode.Utf8View.initUnchecked(buf[0..len]))) continue;
+        cps.clearRetainingCapacity();
+        try decompose(a, &cps, cp);
+        try std.testing.expect(class(cps.items[0]) == 0 and !seconds.isSet(cps.items[0]));
+        reorder(cps.items);
+        try std.testing.expectEqualSlices(u21, &.{cp}, cps.items[0..compose(cps.items)]);
+    }
 }
 
 test "nfc: no composition takes an ASCII second, and ASCII has class 0 and no decomposition" {
