@@ -1459,3 +1459,23 @@ test "maxLength counts characters and never cuts one" {
     try testing.expect(mask.contains('"'));
     for ("x\\\x97\xe6") |b| try testing.expect(!mask.contains(b));
 }
+
+test "an object that declares no properties accepts any keys" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"meta":{"type":"object"},"none":{"type":"object","additionalProperties":false},"empty":{"type":"object","properties":{}}},"required":["meta","none","empty"]}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{\"meta\":{\"a\":1},\"none\":{");
+    try testing.expectError(error.GrammarRejected, feed(&g, "\"a\""));
+    var declared_empty = try Grammar.init(testing.allocator, &schema);
+    defer declared_empty.deinit();
+    // `"properties":{}` says there are none.
+    try feed(&declared_empty, "{\"meta\":{},\"none\":{},\"empty\":{");
+    try testing.expectError(error.GrammarRejected, feed(&declared_empty, "\"a\""));
+    var closed = try Grammar.init(testing.allocator, &schema);
+    defer closed.deinit();
+    // The object that declares properties stays strict.
+    try testing.expectError(error.GrammarRejected, feed(&closed, "{\"other\""));
+}

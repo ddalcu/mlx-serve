@@ -13,7 +13,8 @@
 //!   * $ref to a local JSON pointer (`#`, `#/$defs/Name`, `#/definitions/Name`),
 //!     recursive refs included; any other ref stays `any`
 //!
-//! Strict OpenAI mode: when `additionalProperties` is unspecified, defaults to `false`.
+//! Strict OpenAI mode: when `additionalProperties` is unspecified, it defaults to `false`, except
+//! for an object with no `properties` at all, which takes any.
 //!
 //! A `Schema` owns an arena allocator; freeing the schema frees every node, string
 //! and property name in one shot.
@@ -272,18 +273,18 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
             .arr_max_items = readU32(obj, "maxItems"),
         };
     } else if (std.mem.eql(u8, t, "object")) {
-        // additionalProperties defaults to `false` (OpenAI strict semantics).
-        var additional: bool = false;
-        if (obj.get("additionalProperties")) |ap| {
-            if (ap == .bool) additional = ap.bool
-            // `additionalProperties: <schema>` would constrain extra keys; we don't
-            // model that yet, so treat any non-bool form as "allow any extra".
-            else additional = true;
-        }
         const props = if (obj.get("properties")) |pv|
             try parseProperties(ctx, pv, obj.get("required"))
         else
             &[_]Property{};
+        // additionalProperties defaults to `false` (OpenAI strict semantics). A bare
+        // `{"type":"object"}` is the exception: closed, it could only ever be `{}`.
+        var additional = obj.get("properties") == null;
+        if (obj.get("additionalProperties")) |ap| {
+            // `additionalProperties: <schema>` would constrain extra keys; we don't
+            // model that yet, so treat any non-bool form as "allow any extra".
+            additional = ap != .bool or ap.bool;
+        }
         node.* = .{
             .kind = .object,
             .obj_properties = props,
@@ -465,7 +466,7 @@ test "parse simple object schema with required" {
 }
 
 test "additionalProperties defaults to false (OpenAI strict)" {
-    var s = try parseStr(testing.allocator, "{\"type\":\"object\"}");
+    var s = try parseStr(testing.allocator, "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}");
     defer s.deinit();
     try testing.expect(!s.root.obj_additional);
 }
