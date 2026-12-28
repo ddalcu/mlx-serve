@@ -190,11 +190,13 @@ pub const Group = struct {
         g.joint() catch |e| {
             g.failed = e;
         };
-        // A failed launch can both return an error and leave the latch set for the next tick.
+        if (g.failed == null and !mlx.errorPending()) return;
+        // Later command buffers can still fail. Consume the group's latch before another slot decodes.
+        if (!mlx.noGpuBackend()) mlx.drainGpu();
         if (mlx.errorPending()) mlx.checkError() catch |e| {
             g.failed = e;
         };
-        if (g.failed != null) for (g.rows[0..g.n]) |*row| row.deinit();
+        for (g.rows[0..g.n]) |*row| row.deinit();
     }
 
     fn joint(g: *Group) !void {
@@ -217,7 +219,7 @@ pub const Group = struct {
                 };
             }
             try mlx.check(mlx.mlx_eval(vec));
-            if (mlx.errorPending()) try mlx.checkError();
+            if (mlx.errorPending()) return error.MlxError;
         }
         for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| if (row.ctx.ssm_entries) |entries| {
             row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, entries, pos, g.xfm.s);
@@ -444,20 +446,48 @@ test "Row.take: spans in order, captures filled, a wrong width refused, the ctx 
     try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, a2));
 }
 
-test "a failed prefill group owns its latched error across the next decode" {
-    const dummy = struct {
+test "a failed prefill group consumes its latch before tails and the next decode" {
+    const proof = @import("../plugin/proof.zig");
+    const llama = @import("../../../plugins/llama/plugin.zig");
+    const Fault = struct {
+        var calls: usize = 0;
+        var refuse: bool = false;
         fn rest(_: *anyopaque) void {}
+        fn forward(m: *anyopaque, fs: [*]const abi.Forward, out: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            calls += 1;
+            for (fs[0..n], 0..) |*f, i| {
+                const v = llama.table.forward(m, f, &out[i]);
+                if (!v.isOk()) return v;
+            }
+            mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory.");
+            return if (refuse) abi.Verdict.refuse(.failed, "group failed") else abi.Verdict.ok;
+        }
     };
-    var xfm: Transformer = undefined;
-    xfm.plugin = null;
-    xfm.config = .{};
-    var ctx: ForwardCtx = undefined;
-    var g: Group = .{ .xfm = &xfm, .members = &.{}, .rest_ctx = &ctx, .rest = dummy.rest, .n = 2 };
-    defer g.deinit();
-    for (g.rows[0..g.n]) |*row| row.* = .{ .ctx = &ctx, .allocator = testing.allocator, .chunk = &.{}, .tail = &.{}, .cp_pos = null };
-    defer mlx.resetFaultChunkForTest();
-    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory.");
-    g.flush();
-    try testing.expectEqual(error.OutOfMemory, g.failed.?);
-    try mlx.checkErrorDecode();
+    var served: proof.Served = undefined;
+    try served.open(.{}, 0x5c4e);
+    defer served.close();
+    var table = served.xfm.plugin.?.table.*;
+    table.forward_group = &Fault.forward;
+    served.xfm.plugin.?.table = &table;
+    served.xfm.config.plugin.?.table = &table;
+    served.xfm.config.plugin.?.parsed.caps.batches_prefill = true;
+    for ([_]bool{ false, true }) |refuse| {
+        var slots: [2]proof.Slot = undefined;
+        var g: Group = .{ .xfm = &served.xfm, .members = &.{}, .rest_ctx = &slots, .rest = Fault.rest };
+        defer for (slots[0..g.n]) |*slot| slot.deinit();
+        defer g.deinit();
+        for (&slots) |*slot| {
+            try slot.init(served.layers);
+            slot.ctx.prefill = true;
+            g.rows[g.n] = .{ .ctx = &slot.ctx, .allocator = testing.allocator, .chunk = &.{ 1, 2 }, .tail = &.{3}, .cp_pos = null };
+            g.n += 1;
+        }
+        defer mlx.resetFaultChunkForTest();
+        Fault.calls = 0;
+        Fault.refuse = refuse;
+        g.flush();
+        try testing.expectEqual(1, Fault.calls);
+        try testing.expectEqual(@as(?anyerror, error.OutOfMemory), g.failed);
+        try mlx.checkErrorDecode();
+    }
 }
