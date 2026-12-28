@@ -18,7 +18,6 @@ const isRoute = @import("server_root").http_routes.isRoute;
 const resolveRequestModelId = @import("../api/request_model.zig").resolveRequestModelId;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const logSafePath = @import("../http/respond.zig").logSafePath;
-const peerIsLoopback = @import("../http/auth.zig").peerIsLoopback;
 const peerIsThisMachine = @import("../http/auth.zig").peerIsThisMachine;
 const findHeaderValueCI = @import("../http/auth.zig").findHeaderValueCI;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
@@ -29,7 +28,7 @@ const jsonEscape = @import("../api/format.zig").jsonEscape;
 /// client is not local.
 pub fn lanGateApplies(stream: *const Conn) bool {
     const l = http_server.g_lan orelse return false;
-    return l.sharing() and http_server.g_api_key == null and !peerIsLoopback(stream);
+    return l.sharing() and http_server.g_api_key == null and !peerIsThisMachine(stream);
 }
 
 /// True when this request arrived through another mlx-serve's LAN tunnel
@@ -214,6 +213,28 @@ pub fn handleProvidersReload(allocator: std.mem.Allocator, stream: *Conn) !void 
 }
 
 // ── tests ──
+
+test "lanGateApplies: a client behind a same-host proxy is gated like any remote one" {
+    const a = std.testing.allocator;
+    var l = lan_mod.Lan{ .alloc = a, .port = 0, .discover = false, .peers = .init(a), .known = .init(a), .share = try lan_mod.SharedSet.parse(a, "m") };
+    defer {
+        l.share.?.deinit(a);
+        l.peers.deinit();
+        l.known.deinit();
+    }
+    const prev = .{ http_server.g_lan, http_server.g_api_key };
+    defer {
+        http_server.g_lan = prev[0];
+        http_server.g_api_key = prev[1];
+    }
+    http_server.g_lan = &l;
+    http_server.g_api_key = null;
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+    try std.testing.expect(!lanGateApplies(&conn));
+    conn.forwarded = true;
+    try std.testing.expect(lanGateApplies(&conn));
+}
 
 test "lanShareDenial: shared inference surface only, resolved like dispatch" {
     const a = std.testing.allocator;

@@ -62,7 +62,7 @@ pub fn peerIsThisMachine(conn: *const Conn) bool {
 pub fn sessionTagAllowed(conn: *const Conn) bool {
     return switch (http_server.g_cache_transfer) {
         .disabled => false,
-        .loopback => peerIsLoopback(conn),
+        .loopback => peerIsThisMachine(conn),
         .key => !@import("../lan/http.zig").lanGateApplies(conn),
     };
 }
@@ -517,6 +517,17 @@ test "the login form's key comes back as a cookie that authorizes the page and i
     try std.testing.expect(apiKeyAuthorized("Cookie: theme=dark; " ++ KEY_COOKIE ++ "=a%2Bb%2Fc%3D\r\n", "/v1/models"));
     try std.testing.expect(!apiKeyAuthorized("Cookie: " ++ KEY_COOKIE ++ "=a%2Bb\r\n", "/v1/models"));
     try std.testing.expect(!apiKeyAuthorized("Cookie: x" ++ KEY_COOKIE ++ "=a%2Bb%2Fc%3D\r\n", "/"));
+}
+
+test "sessionTagAllowed: loopback cache transfer does not extend to a client behind a same-host proxy" {
+    const prev = http_server.g_cache_transfer;
+    defer http_server.g_cache_transfer = prev;
+    http_server.g_cache_transfer = .loopback;
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+    try std.testing.expect(sessionTagAllowed(&conn));
+    conn.forwarded = true;
+    try std.testing.expect(!sessionTagAllowed(&conn));
 }
 
 test "ipIsLoopback exempts local addresses only" {

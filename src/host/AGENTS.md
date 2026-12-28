@@ -60,7 +60,7 @@ Request parsing + media:
   `<repo>/Q6_K_XL/…-00001-of-N.gguf`, how the app and `pull` save a split quant): `list`, discovery, `--model` and
   `peekByPath` read the same rule, and only below an org folder, or a folder of split repos turns into one model.
 - **A dispatch field must be readable from every body SHAPE** (`parseModelFromRequest(body, content_type)`); header parameter lookups key at a boundary (`name=` vs `filename=`); binary bodies are not logged (`bodyIsText`); request ints clamp (`parseRequestSeed`, `clampJsonI32`).
-- **A client-supplied PATH is proven on OUR side of the mlx boundary** (`lora.loadFile` stat → 400) and accepted only from LOOPBACK (`parseLoraFields(…, local)` → 403, #540: missing vs not-a-LoRA is a host-file oracle). `/v1/images/edits` forwards the LoRA fields (#268).
+- **A client-supplied PATH is proven on OUR side of the mlx boundary** (`lora.loadFile` stat → 400) and accepted only from this machine (`parseLoraFields(…, local)` → 403, #540: missing vs not-a-LoRA is a host-file oracle). `/v1/images/edits` forwards the LoRA fields (#268).
 - **Hand-written error text is not JSON**: escape at the SINK (`jsonEscapeMessage`), truncate on a UTF-8 boundary. NO model-byte string is guaranteed UTF-8 — sanitizing lives INSIDE every escaper (`chat.utf8Next`); logprobs `bytes` keeps exact bytes.
 - **A list of owned buffers is freed in ONE place**: a per-item `defer free` in a send loop plus the handler's defer over the same list double-freed when a send failed (client gone mid-flush; `flush_text` on chat + messages).
 - **A body is exactly its `Content-Length`, read within `REQUEST_READ_LIMIT_MS` of silence** (`readRequest`, `awaitReadable`: a socket timeout panics std's reader; extra head bytes overran the heap, a 2^64 length wrapped) and nests at most `MAX_JSON_DEPTH` (recursive schema walkers overflowed a thread stack); zero prompt tokens are refused at `Scheduler.submit`; a client string spliced raw into a template is vetted first (`echoModelName`).
@@ -81,7 +81,7 @@ Sampling + logprobs + streams:
 
 Who may call:
 - **Browser pages pass `auth.admitBrowser`** (`--allow-origins`); no response head writes `Access-Control-Allow-Origin`: `Conn` adds it to whatever head goes out, relayed ones too.
-- **Owner-only acts test `peerIsThisMachine`, not `peerIsLoopback`** (key exemption, provider keys, loopback cache transfer): a same-host reverse proxy connects from loopback.
+- **Owner-only acts test `peerIsThisMachine`, not `peerIsLoopback`** (key exemption, `/launch`, the `--lan-share` gate, host LoRA paths, provider and peer keys, loopback cache transfer, `X-MLX-Priority`): a same-host reverse proxy connects from loopback.
 - **A secret for curl goes through `curl_auth.AuthHeader`**, never argv: every local user reads the process table.
 - **No `SO_SNDTIMEO` or `O_NONBLOCK` under a `std` socket writer**: it panics on `EAGAIN`. Accepted sockets send through `Conn.drain`.
 

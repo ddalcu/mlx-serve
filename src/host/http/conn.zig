@@ -18,7 +18,7 @@ const sendResponseFramed = @import("respond.zig").sendResponseFramed;
 const SSE_ALLOW_HEADERS_DEFAULT = @import("respond.zig").SSE_ALLOW_HEADERS_DEFAULT;
 const sendSseHeaders = @import("respond.zig").sendSseHeaders;
 const findHeaderValue = @import("request.zig").findHeaderValue;
-const peerIsLoopback = @import("auth.zig").peerIsLoopback;
+const peerIsThisMachine = @import("auth.zig").peerIsThisMachine;
 const AblationRequest = @import("../../sdk/request/ablation.zig").Request;
 const readRequestOver = @import("request.zig").readRequestOver;
 
@@ -217,7 +217,7 @@ pub const Conn = struct {
 
     pub fn noteRequestHeadersAt(c: *Conn, headers: []const u8, head_read_ms: i64) void {
         c.client = instr.Client.fromUserAgent(findHeaderValue(headers, "user-agent"));
-        c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsLoopback(c) else false;
+        c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsThisMachine(c) else false;
         c.clearAblation();
         c.ablation_key = findHeaderValue(headers, "x-ablation-key");
         c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
@@ -764,6 +764,10 @@ test "Conn: X-MLX-Priority: high from this machine marks its own request only" {
     try testing.expect(!conn.priority);
     conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
     conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expect(!conn.priority);
+    // A client behind a proxy on this machine is somewhere else.
+    conn.forwarded = true;
+    conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
     try testing.expect(!conn.priority);
     // From another machine the header is a normal request, the trust a LoRA path needs.
     const remote: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 9 }, .port = 4242 } };
