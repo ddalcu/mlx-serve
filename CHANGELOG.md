@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Closing the client now stops more media jobs during decoding** (Stable Audio 3, long Kokoro inputs, TRELLIS.2 and Pixal3D meshes, LTX video), instead of running them to the end.
+
 - **Tool schemas with very small or very large number bounds reach the model intact** on `/v1/responses` and `/v1/messages` (they were turned into 0).
 
 - **Qwen3 on the Neural Engine (`--ane`) answers correctly again**: it produced repeated or blank text at every context size.
