@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Read-only tasks and the Quick Launcher no longer click or run scripts in the built-in browser without asking**, and the browser refuses `javascript:` links.
+- **The Telegram bot now locks only to the chat that sends the pairing code** shown in Settings → Messaging. Bots that already have an owner are unaffected.
+- **The agent's file tools no longer follow symbolic links out of the working folder.**
+- **Edited replies, chosen reply versions, toolbar toggles and folder picks are saved right away.**
+- **Stop now ends the running shell command**, on the Mac and in the sandbox.
+- **A stuck web page no longer hangs the agent**: browser timeouts and Stop work.
+- **Replies and tool arguments with Unicode line separators are no longer partly lost.**
+- **Cancelling while the server is starting no longer spins the app.**
+
 - **Closing the client now stops more media jobs during decoding** (Stable Audio 3, long Kokoro inputs, TRELLIS.2 and Pixal3D meshes, LTX video), instead of running them to the end.
 
 - **Tool schemas with very small or very large number bounds reach the model intact** on `/v1/responses` and `/v1/messages` (they were turned into 0).
