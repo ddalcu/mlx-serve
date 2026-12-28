@@ -476,6 +476,19 @@ final class ServerOptionsTests: XCTestCase {
         XCTAssertTrue(ServerOptions().serverLaunchEquals(keyless), "strict without a key changes no launch")
     }
 
+    func testAllowedOriginsArePassedOnlyWhenSetAndPersist() throws {
+        var o = ServerOptions()
+        o.allowOrigins = "  "
+        XCTAssertFalse(o.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--allow-origins"))
+        o.allowOrigins = " app://obsidian.md, https://a.example "
+        let args = o.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        let value = args.firstIndex(of: "--allow-origins").map { args[$0 + 1] }
+        XCTAssertEqual(value, "app://obsidian.md, https://a.example")
+        XCTAssertFalse(ServerOptions().serverLaunchEquals(o), "a new list needs a restart")
+        let stored = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(o))
+        XCTAssertEqual(stored.allowOrigins, o.allowOrigins)
+    }
+
     func testServerLaunchEqualsCoversNewFields() {
         var a = ServerOptions()
         var b = ServerOptions()

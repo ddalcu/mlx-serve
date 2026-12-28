@@ -74,6 +74,8 @@ struct ServerOptions: Codable, Equatable {
     var apiKeyStrictActive: Bool {
         apiKeyStrict && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+    /// `--allow-origins`: web pages outside this Mac that may call the server from a browser.
+    var allowOrigins: String = ""
     /// Tool-call argument auto-correct (`--no-tool-autocorrect` disables). When
     /// true (default, mirrors the server's `g_tool_autocorrect`), parsed
     /// tool-call arguments are coerced to the types the tool schema declares
@@ -610,6 +612,7 @@ struct ServerOptions: Codable, Equatable {
         enableMetrics == other.enableMetrics &&
         apiKey == other.apiKey &&
         apiKeyStrictActive == other.apiKeyStrictActive &&
+        allowOrigins == other.allowOrigins &&
         toolAutocorrect == other.toolAutocorrect &&
         lanShareEnabled == other.lanShareEnabled &&
         lanShareAll == other.lanShareAll &&
@@ -779,6 +782,10 @@ struct ServerOptions: Codable, Equatable {
         if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             args += ["--api-key-env", AgentConfigs.keyEnv]
             if apiKeyStrict { args += ["--api-key-strict"] }
+        }
+        let origins = allowOrigins.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !origins.isEmpty {
+            args += ["--allow-origins", origins]
         }
         // Emit ONLY when disabled — the server default is on, so a default launch
         // stays flag-free (guarded by testDefaultLaunchOmitsAllMatchDefaultFlags).
@@ -1060,6 +1067,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enableMetrics) { enableMetrics = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .apiKey) { apiKey = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .apiKeyStrict) { apiKeyStrict = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .allowOrigins) { allowOrigins = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .toolAutocorrect) { toolAutocorrect = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePLD) { enablePLD = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .pldDraftLen) { pldDraftLen = v }
@@ -1287,6 +1295,10 @@ extension ServerOptions {
         "apiKeyStrict": .init(
             title: "Require the key on this Mac too",
             explainer: "Apps on this Mac must send the key as well; this app and the coding agents it launches send it for you.",
+            needsRestart: true),
+        "allowOrigins": .init(
+            title: "Allowed web origins",
+            explainer: "Other web pages and apps that may call this server from a browser, comma-separated, like app://obsidian.md; pages on this Mac always can.",
             needsRestart: true),
         "lanShareEnabled": .init(
             title: "Share my models on this network",
