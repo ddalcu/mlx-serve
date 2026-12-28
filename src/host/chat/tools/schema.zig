@@ -7,6 +7,7 @@ const testing = std.testing;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const looseRepairContainer = @import("json_repair.zig").looseRepairContainer;
+const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 
 /// Locate a tool's `properties` map in an OpenAI-shaped tools array. Accepts
 /// both the wrapped (`{"type":"function","function":{…}}`) and flat forms.
@@ -79,6 +80,31 @@ fn unionJsonType(prop: std.json.ObjectMap) ?[]const u8 {
         } else agreed = bt;
     }
     return agreed;
+}
+
+/// Whether a property admits JSON null: in its type, in a union branch, or by OpenAPI's `nullable`.
+fn allowsNull(prop: std.json.Value) bool {
+    if (prop != .object) return false;
+    if (prop.object.get("nullable")) |n| if (n == .bool and n.bool) return true;
+    if (prop.object.get("type")) |t| switch (t) {
+        .string => |s| return std.mem.eql(u8, s, "null"),
+        .array => |arr| {
+            for (arr.items) |item| if (item == .string and std.mem.eql(u8, item.string, "null")) return true;
+            return false;
+        },
+        else => return false,
+    };
+    const branches = prop.object.get("oneOf") orelse prop.object.get("anyOf") orelse return false;
+    if (branches != .array) return false;
+    for (branches.array.items) |b| if (allowsNull(b)) return true;
+    return false;
+}
+
+fn isRequired(params: std.json.ObjectMap, name: []const u8) bool {
+    const required = params.get("required") orelse return false;
+    if (required != .array) return false;
+    for (required.array.items) |r| if (r == .string and std.mem.eql(u8, r.string, name)) return true;
+    return false;
 }
 
 /// Tolerant boolean spelling — the union of what weak models actually emit:
@@ -332,6 +358,7 @@ pub fn coerceToolArgsToSchema(
     if (tools.value != .array) return;
 
     for (calls) |*call| {
+        const params = toolParametersFor(tools.value, call.name) orelse continue;
         const props = toolPropertiesFor(tools.value, call.name) orelse continue;
 
         // Numbers stay as their source text: a string param spelled `0.30` must not come back as `0.3`.
@@ -352,7 +379,12 @@ pub fn coerceToolArgsToSchema(
         while (it.next()) |entry| {
             const prop = props.get(entry.key_ptr.*) orelse continue;
             const want = declaredJsonType(prop) orelse continue;
-            const new_val = try coerceValueToType(allocator, entry.value_ptr.*, want, &docs) orelse continue;
+            // A tag format types `null` by its spelling; a required string that admits none meant the word.
+            const new_val: std.json.Value = if (entry.value_ptr.* == .null and std.mem.eql(u8, want, "string") and
+                isRequired(params, entry.key_ptr.*) and !allowsNull(prop))
+                .{ .string = "null" }
+            else
+                try coerceValueToType(allocator, entry.value_ptr.*, want, &docs) orelse continue;
             entry.value_ptr.* = new_val;
             changed = true;
         }
@@ -1494,4 +1526,30 @@ test "coerceToolArgsToSchema: a STRING param spelled like a number keeps its exa
     try testing.expectEqualStrings("0.30", parsed.value.object.get("old_string").?.string);
     try testing.expectEqualStrings("1e3", parsed.value.object.get("new_string").?.string);
     try testing.expectEqual(true, parsed.value.object.get("replace_all").?.bool);
+}
+
+test "coerceToolArgsToSchema: a required string spelled null stays a string" {
+    const allocator = testing.allocator;
+    const raw = "<tool_call>\n<function=Edit>\n<parameter=file_path>\na.js\n</parameter>\n" ++
+        "<parameter=old_string>\nx\n</parameter>\n<parameter=new_string>\nnull\n</parameter>\n" ++
+        "</function>\n</tool_call>";
+    const nullable =
+        \\[{"type":"function","function":{"name":"Edit","parameters":{"type":"object","properties":{"new_string":{"type":["string","null"]}},"required":["new_string"]}}}]
+    ;
+    const optional =
+        \\[{"type":"function","function":{"name":"Edit","parameters":{"type":"object","properties":{"new_string":{"type":"string"}}}}}]
+    ;
+    for ([_]struct { tools: []const u8, is_string: bool }{
+        .{ .tools = edit_tools_json_test, .is_string = true },
+        .{ .tools = nullable, .is_string = false },
+        .{ .tools = optional, .is_string = false },
+    }) |case| {
+        const calls = (try parseToolCalls(allocator, raw)).?;
+        defer freeParsedCalls(calls);
+        try coerceToolArgsToSchema(allocator, calls, case.tools);
+        const parsed = try parseArgsObj(allocator, calls[0].arguments);
+        defer parsed.deinit();
+        const v = parsed.value.object.get("new_string").?;
+        if (case.is_string) try testing.expectEqualStrings("null", v.string) else try testing.expect(v == .null);
+    }
 }
