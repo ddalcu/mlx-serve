@@ -290,6 +290,24 @@ test "qsa_ssd_offload (GPU): dense multi-layer packing, 3-gen SsdPrefix, 0-ULP p
     try testing.expectEqual(@as(usize, 256), low_disk.entries[0].offset);
     try testing.expectEqual(keys_before, low_disk.entries[0].keys.ctx);
 
+    // A non-BF16 layer past the threshold is refused by name, never left to grow in RAM.
+    var half = try KVCache.init(ta, 1);
+    defer half.deinit();
+    half.ssd_offload_enabled = true;
+    const sh_half = [_]c_int{ 1, 2, 256, 256 };
+    const raw_half = try ta.alloc(u16, 2 * 256 * 256);
+    defer ta.free(raw_half);
+    @memset(raw_half, 0);
+    const kv_half = mlx.mlx_array_new_data(raw_half.ptr, &sh_half, 4, .float16);
+    defer _ = mlx.mlx_array_free(kv_half);
+    var half_view = try half.update(0, kv_half, kv_half, s, 0);
+    half_view.deinit();
+    try testing.expect(offload.willSpillLayer(&half, 0, 4));
+    try testing.expectError(
+        error.SsdOffloadUnsupportedDtype,
+        offload.maybeSpillLayer(&half, 0, 4, s, null),
+    );
+
     // Verify empty file (`file_end == 0`) never creates a new SsdPrefix generation or flattens.
     var empty_gen = try KVCache.init(ta, 2);
     defer empty_gen.deinit();

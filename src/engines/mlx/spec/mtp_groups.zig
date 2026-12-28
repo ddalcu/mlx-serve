@@ -586,7 +586,7 @@ pub fn mtpCrowdThresholdFor(slot: *const Slot) usize {
 fn filterMtpVerifySpillFloor(
     states: []generate_mod.Generator.MtpRoundState,
     live: []*Slot,
-    gens: ?[]*generate_mod.Generator,
+    gens: []*generate_mod.Generator,
     floor_bytes: u64,
 ) usize {
     var width: usize = 0;
@@ -594,15 +594,14 @@ fn filterMtpVerifySpillFloor(
     var reserved: u64 = 0;
     var kept: usize = 0;
     for (0..states.len) |i| {
-        const extra: usize = if (states.len > 1) width else states[i].verify_len;
-        if (!filterSlotSpillFloor(live[i], extra, &reserved, floor_bytes)) {
+        if (!filterSlotSpillFloor(live[i], width, &reserved, floor_bytes)) {
             states[i].deinit(live[i].allocator);
             continue;
         }
         if (kept != i) {
             states[kept] = states[i];
             live[kept] = live[i];
-            if (gens) |g| g[kept] = g[i];
+            gens[kept] = gens[i];
         }
         kept += 1;
     }
@@ -1032,13 +1031,6 @@ fn runBatchedMtpTickInner(sch: *Scheduler, group: []*Slot) !void {
             n += 1;
         }
     }
-    if (n == 0) return;
-    n = filterMtpVerifySpillFloor(
-        states[0..n],
-        live[0..n],
-        null,
-        qsa_ssd_offload.MIN_FREE_DISK_BYTES,
-    );
     if (n == 0) return;
 
     var results: [MAX_BATCH_GROUP]?Generator.DrafterStepResult = @splat(null);

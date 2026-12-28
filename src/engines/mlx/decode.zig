@@ -362,6 +362,7 @@ fn runSingleDecodeTickWith(
         error.SsdOffloadOpenFailed,
         error.SsdOffloadReadFailed,
         error.SsdOffloadWriteFailed,
+        error.SsdOffloadUnsupportedDtype,
         => {
             log.err(
                 "[kv-offload-ssd] spill I/O failed ({s}); failing this request only\n",
@@ -585,7 +586,7 @@ fn expectSoloMtpRoundFailure(latched: ?[:0]const u8, want: []const u8) !void {
     try testing.expectEqual(@as(u64, 0), sch.inflight_generated_tokens.load(.monotonic));
 }
 
-test "runSingleDecodeTick isolates all four SSD offload errors to their own slot" {
+test "runSingleDecodeTick isolates each SSD offload error to its own slot" {
     var stale: [512]u8 = undefined;
     _ = mlx.takeError(&stale);
     const errs = [_]anyerror{
@@ -593,6 +594,7 @@ test "runSingleDecodeTick isolates all four SSD offload errors to their own slot
         error.SsdOffloadOpenFailed,
         error.SsdOffloadReadFailed,
         error.SsdOffloadWriteFailed,
+        error.SsdOffloadUnsupportedDtype,
     };
     inline for (errs) |want_err| {
         const Fail = struct {

@@ -18,7 +18,6 @@ const MAX_PREFIX_CHAIN: u32 = 16;
 pub const MIN_FREE_DISK_BYTES = io.MIN_FREE_DISK_BYTES;
 pub const willSpillLayer = ssd_ops.willSpillLayer;
 pub const pendingSpillBytes = ssd_ops.pendingSpillBytes;
-pub const hasSpillDiskRoom = ssd_ops.hasSpillDiskRoom;
 pub const hasSpillDiskRoomWithFloor = ssd_ops.hasSpillDiskRoomWithFloor;
 pub const maybeSpillLayer = ssd_ops.maybeSpillLayer;
 pub const maybeSpillLayerWithFloor = ssd_ops.maybeSpillLayerWithFloor;

@@ -257,7 +257,6 @@ fn planLayerSpill(
     layer: usize,
     ratio: u32,
     extra_tokens: usize,
-    comptime check_dtype: bool,
 ) !?SpillPlan {
     if (!cache.ssd_offload_enabled or cache.config.scheme != .off or ratio == 0 or
         layer >= cache.entries.len) return null;
@@ -269,9 +268,8 @@ fn planLayerSpill(
     const resident = (e.offset - e.base) +| extra_tokens;
     if (resident < tail + min_s) return null;
     if (e.keys.ctx == null or e.values.ctx == null) return null;
-    if (mlx.mlx_array_dtype(e.keys) != .bfloat16 or mlx.mlx_array_dtype(e.values) != .bfloat16) {
-        return if (check_dtype) error.SsdOffloadUnsupportedDtype else null;
-    }
+    if (mlx.mlx_array_dtype(e.keys) != .bfloat16 or
+        mlx.mlx_array_dtype(e.values) != .bfloat16) return error.SsdOffloadUnsupportedDtype;
     const ksh = mlx.getShape(e.keys);
     const vsh = mlx.getShape(e.values);
     if (ksh.len != 4 or vsh.len != 4 or ksh[0] != 1 or vsh[0] != 1 or
@@ -300,9 +298,11 @@ fn planLayerSpill(
     };
 }
 
-/// Returns true when `layer` of `cache` exceeds `tail_window + spill_min` and can spill.
+/// Returns true when `layer` of `cache` exceeds `tail_window + spill_min` and can spill. A
+/// non-BF16 layer answers true so the spill refuses it by name instead of growing in RAM.
 pub fn willSpillLayer(cache: *const KVCache, layer: u32, ratio: u32) bool {
-    return (planLayerSpill(cache, layer, ratio, 0, false) catch unreachable) != null;
+    const plan = planLayerSpill(cache, layer, ratio, 0) catch return true;
+    return plan != null;
 }
 
 /// Returns total aligned spill bytes across all layers of `cache` once `extra_tokens` are appended.
@@ -310,7 +310,7 @@ pub fn pendingSpillBytes(cache: *const KVCache, ratio: u32, extra_tokens: usize)
     if (!cache.ssd_offload_enabled or cache.config.scheme != .off or ratio == 0) return 0;
     var total: u64 = 0;
     for (0..cache.entries.len) |layer| {
-        if (planLayerSpill(cache, layer, ratio, extra_tokens, false) catch unreachable) |p| {
+        if (planLayerSpill(cache, layer, ratio, extra_tokens) catch null) |p| {
             total +|= p.spill_bytes;
         }
     }
@@ -336,11 +336,6 @@ pub fn hasSpillDiskRoomWithFloor(cache: *const KVCache, need_bytes: u64, floor_b
     return io.freeSpaceSufficient(availDiskForCache(cache), need_bytes, floor_bytes);
 }
 
-/// Returns true iff the spill volume can absorb `need_bytes` above `MIN_FREE_DISK_BYTES`.
-pub fn hasSpillDiskRoom(cache: *const KVCache, need_bytes: u64) bool {
-    return hasSpillDiskRoomWithFloor(cache, need_bytes, io.MIN_FREE_DISK_BYTES);
-}
-
 /// Spills `layer` if eligible, optionally piggybacking evaluation of `sync_out`.
 pub fn maybeSpillLayer(
     cache: *KVCache,
@@ -361,7 +356,7 @@ pub fn maybeSpillLayerWithFloor(
     sync_out: ?mlx.mlx_array,
     floor_bytes: u64,
 ) !bool {
-    const plan = (try planLayerSpill(cache, layer, ratio, 0, true)) orelse return false;
+    const plan = (try planLayerSpill(cache, layer, ratio, 0)) orelse return false;
     const cfg = offload.cli();
     const entry = &cache.entries[layer];
     const resident = plan.resident;
