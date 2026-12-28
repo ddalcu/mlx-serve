@@ -126,6 +126,7 @@ A size flag (`N{KB,MB,GB}`) counts in powers of 1024: a bare `N` is GB, `NB` is 
 | `--metrics` | off | Prometheus `/metrics` + live dashboard panel on `/` |
 | `--strict-model-ids` | off | A `model` this server does not serve is a 404 `model_not_found` (Anthropic `not_found_error` on `/v1/messages`, Ollama `{"error"}` on `/api/`) instead of the default model's answer; an omitted `model`, `"mlx-serve"` and Model Settings aliases still mean the default |
 | `--api-key KEY` | none | Require a key for non-localhost requests (localhost stays open); it does not open the port, `--host` does |
+| `--allow-origins <origin,...\|*>` | local pages | Web pages that may call the server from a browser, besides pages on this machine and pages the server serves under an IP address or local name, e.g. `https://chat.example.com,app://obsidian.md`. `null` allows `file://` pages, `*` any page. Other clients are unaffected |
 | `--lan-share <all\|id,...>` | off | Share the listed models (or all) with your local network over Bonjour — only inference is exposed, model management stays host-local. Binds `0.0.0.0` unless `--host` says otherwise |
 | `--lan-discover` | off | Discover models other Macs share: they appear in `/v1/models` as `model@peer` and requests proxy to that Mac |
 | `--lan-name NAME` | hostname | The Bonjour name other Macs see |

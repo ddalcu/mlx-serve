@@ -68,6 +68,7 @@ const logSafePath = @import("respond.zig").logSafePath;
 const logSafeBody = @import("respond.zig").logSafeBody;
 const findHeaderValue = @import("request.zig").findHeaderValue;
 const apiKeyGateApplies = @import("auth.zig").apiKeyGateApplies;
+const admitBrowser = @import("auth.zig").admitBrowser;
 const peerIsLoopback = @import("auth.zig").peerIsLoopback;
 const checkCacheTransferAuth = @import("auth.zig").checkCacheTransferAuth;
 const sendCacheTransferDenial = @import("auth.zig").sendCacheTransferDenial;
@@ -230,7 +231,8 @@ pub fn handleConnection(
     };
     var head: RequestHead = .{};
     if (!try readHead(stream, &head, REQUEST_READ_LIMIT_MS)) return;
-    if (try refusedBeforeBody(stream, &head)) return drainBody(stream, &head, REQUEST_READ_LIMIT_MS);
+    if (!try admitBrowser(allocator, stream, head.bytes()) or try refusedBeforeBody(stream, &head))
+        return drainBody(stream, &head, REQUEST_READ_LIMIT_MS);
     const raw = (try readBody(allocator, stream, &head, REQUEST_READ_LIMIT_MS)) orelse return;
     defer raw.deinit(allocator);
     // The request's ablation key points into `raw.buf`.
@@ -1946,4 +1948,76 @@ test {
     _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
     _ = @import("../../plugins/qwen4_exp/bill.zig");
     _ = @import("../media/qwen_mrope.zig");
+}
+
+test "a browser page reaches the server only from this machine, from the server itself, or from a listed origin" {
+    const a = std.testing.allocator;
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const prev = .{ http_server.global_registry, http_server.g_allow_origins };
+    http_server.global_registry = reg;
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.g_allow_origins = prev[1];
+    }
+    const Case = struct {
+        head: []const u8,
+        line: []const u8 = "GET /health",
+        status: []const u8 = "200",
+        /// The origin the reply lets read it; null when it names none.
+        echo: ?[]const u8 = null,
+        allow: []const u8 = "",
+    };
+    const mozilla = "User-Agent: Mozilla/5.0\r\n";
+    const cases = [_]Case{
+        // Another site.
+        .{ .head = "Host: localhost:11234\r\nOrigin: https://evil.example\r\n", .status = "403" },
+        // Not a browser: no Origin, whatever the Host.
+        .{ .head = "Host: box.tail1.example:11234\r\nUser-Agent: curl/8\r\n" },
+        .{ .head = "Host: localhost:11234\r\nOrigin: null\r\n", .status = "403" },
+        .{ .head = "Host: localhost:11234\r\nOrigin: https://evil.example\r\n", .line = "OPTIONS /v1/chat/completions", .status = "403" },
+        .{ .head = "Host: localhost:11234\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: test\r\n", .line = "GET /v1/responses", .status = "403" },
+        // A public name rebound to this machine: "same-origin" to the browser.
+        .{ .head = "Host: evil.example:11234\r\nOrigin: http://evil.example:11234\r\n", .status = "403" },
+        .{ .head = "Host: evil.example:11234\r\n" ++ mozilla, .status = "403" },
+        // Names that only look local.
+        .{ .head = "Host: 127.0.0.1:11234\r\nOrigin: http://localhost.evil.example\r\n", .status = "403" },
+        .{ .head = "Host: 127.0.0.1.evil.example\r\nOrigin: http://127.0.0.1.evil.example\r\n", .status = "403" },
+        // Local pages.
+        .{ .head = "Host: 127.0.0.1:11234\r\nOrigin: http://localhost:3000\r\n", .echo = "http://localhost:3000" },
+        .{ .head = "Host: 127.0.0.1:11234\r\nOrigin: tauri://localhost\r\n", .line = "OPTIONS /v1/chat/completions", .status = "204", .echo = "tauri://localhost" },
+        .{ .head = "Host: 192.168.1.5:11234\r\nOrigin: http://192.168.1.5:11234\r\n" ++ mozilla, .echo = "http://192.168.1.5:11234" },
+        .{ .head = "Host: studio.local:11234\r\nOrigin: http://studio.local:11234\r\n", .echo = "http://studio.local:11234" },
+        .{ .head = "Host: [fe80::1]:11234\r\n" ++ mozilla },
+        // --allow-origins.
+        .{ .head = "Host: localhost:11234\r\nOrigin: https://app.example\r\n", .allow = "app://x, https://app.example/", .echo = "https://app.example" },
+        .{ .head = "Host: llm.example\r\nOrigin: https://llm.example\r\n", .allow = "https://llm.example", .echo = "https://llm.example" },
+        .{ .head = "Host: llm.example\r\n" ++ mozilla, .allow = "https://llm.example" },
+        .{ .head = "Host: localhost:11234\r\nOrigin: null\r\n", .allow = "*", .echo = "null" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s} {s}\n", .{ case.line, case.head });
+        http_server.g_allow_origins = case.allow;
+        var request: [512]u8 = undefined;
+        var c: QueueClient = .{};
+        try c.open(try std.fmt.bufPrint(&request, "{s} HTTP/1.1\r\n{s}\r\n", .{ case.line, case.head }));
+        defer _ = std.c.close(c.peer);
+        _ = std.c.shutdown(c.peer, 1);
+        c.run();
+        var buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        while (len < buf.len) {
+            const n = std.c.recv(c.peer, buf[len..].ptr, buf.len - len, 0);
+            if (n <= 0) break;
+            len += @intCast(n);
+        }
+        const head = buf[0 .. std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") orelse len];
+        var status: [16]u8 = undefined;
+        try std.testing.expect(std.mem.startsWith(u8, head, try std.fmt.bufPrint(&status, "HTTP/1.1 {s} ", .{case.status})));
+        if (case.echo) |origin| {
+            var line: [128]u8 = undefined;
+            try std.testing.expect(std.mem.indexOf(u8, head, try std.fmt.bufPrint(&line, "\r\nAccess-Control-Allow-Origin: {s}\r\nVary: Origin", .{origin})) != null);
+            try std.testing.expectEqual(1, std.mem.count(u8, head, "Access-Control-Allow-Origin"));
+        } else try std.testing.expect(std.mem.indexOf(u8, head, "Access-Control-Allow-Origin") == null);
+    }
 }

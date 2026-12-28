@@ -164,6 +164,94 @@ pub fn sendCacheTransferDenial(
     }
 }
 
+/// What a request's `Origin` asks for. Only a browser sends one (every cross-origin request, POST
+/// and WebSocket upgrade), so a client without it is served as before.
+pub const BrowserVerdict = union(enum) {
+    /// No `Origin` to answer.
+    none,
+    /// The origin that may read the reply.
+    allowed: []const u8,
+    refused,
+};
+
+/// A browser may call from a page on this machine, a page this server served under a local name,
+/// or an origin in `allow` (`--allow-origins`).
+pub fn browserVerdict(allow: []const u8, raw_headers: []const u8) BrowserVerdict {
+    const host = findHeaderValueCI(raw_headers, "host") orelse "";
+    const origin = findHeaderValueCI(raw_headers, "origin");
+    var any = false;
+    var listed = false;
+    var host_listed = false;
+    var it = std.mem.tokenizeAny(u8, allow, ", ");
+    while (it.next()) |raw| {
+        const entry = std.mem.trimEnd(u8, raw, "/");
+        any = any or std.mem.eql(u8, entry, "*");
+        if (origin) |o| listed = listed or std.ascii.eqlIgnoreCase(o, entry);
+        if (originAuthority(entry)) |a| host_listed = host_listed or std.ascii.eqlIgnoreCase(a, host);
+    }
+    // A public DNS name can be rebound to this machine, so it is not "our own page" unless listed.
+    const own_name = host_listed or isLocalName(host);
+    const o = origin orelse {
+        // A browser's same-origin GET carries no Origin: a rebound name shows only in Host.
+        const agent = findHeaderValueCI(raw_headers, "user-agent") orelse "";
+        return if (any or own_name or !std.mem.startsWith(u8, agent, "Mozilla/")) .none else .refused;
+    };
+    // It is echoed into a response header.
+    if (std.mem.indexOfAny(u8, o, "\r\n") != null) return .refused;
+    if (any or listed) return .{ .allowed = o };
+    const authority = originAuthority(o) orelse return .refused;
+    if (isLoopbackName(authority) or (own_name and std.ascii.eqlIgnoreCase(authority, host))) return .{ .allowed = o };
+    return .refused;
+}
+
+/// `host[:port]` of `scheme://host[:port]`.
+fn originAuthority(origin: []const u8) ?[]const u8 {
+    const at = std.mem.indexOf(u8, origin, "://") orelse return null;
+    return origin[at + 3 ..];
+}
+
+/// The host of `host[:port]`: an IPv6 address keeps its brackets, a trailing dot is dropped.
+fn hostName(authority: []const u8) []const u8 {
+    const end = if (std.mem.startsWith(u8, authority, "["))
+        (std.mem.indexOfScalar(u8, authority, ']') orelse return authority) + 1
+    else
+        std.mem.indexOfScalar(u8, authority, ':') orelse authority.len;
+    return std.mem.trimEnd(u8, authority[0..end], ".");
+}
+
+fn isLoopbackName(authority: []const u8) bool {
+    const name = hostName(authority);
+    if (std.ascii.eqlIgnoreCase(name, "localhost") or std.ascii.endsWithIgnoreCase(name, ".localhost") or std.mem.eql(u8, name, "[::1]")) return true;
+    const v4 = std.Io.net.Ip4Address.parse(name, 0) catch return false;
+    return v4.bytes[0] == 127;
+}
+
+/// A host no public DNS zone can point at us: an address, a single label (or no `Host` at all,
+/// which no browser does), or a private-use suffix.
+fn isLocalName(authority: []const u8) bool {
+    const name = hostName(authority);
+    if (std.mem.startsWith(u8, name, "[") or std.mem.indexOfScalar(u8, name, '.') == null) return true;
+    for ([_][]const u8{ ".local", ".localhost", ".lan", ".localdomain", ".home.arpa", ".internal" }) |suffix|
+        if (std.ascii.endsWithIgnoreCase(name, suffix)) return true;
+    _ = std.Io.net.Ip4Address.parse(name, 0) catch return false;
+    return true;
+}
+
+/// The browser gate on a request head. False when the page is refused (the 403 is sent).
+pub fn admitBrowser(allocator: std.mem.Allocator, stream: *Conn, raw_headers: []const u8) !bool {
+    switch (browserVerdict(http_server.g_allow_origins, raw_headers)) {
+        .none => return true,
+        .allowed => |origin| if (stream.allowOrigin(origin)) return true,
+        .refused => {},
+    }
+    log.warn("[http] 403 browser page refused (Origin {s}, Host {s}); --allow-origins lists other origins\n", .{
+        findHeaderValueCI(raw_headers, "origin") orelse "none",
+        findHeaderValueCI(raw_headers, "host") orelse "none",
+    });
+    try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "This server does not answer this web page; start it with --allow-origins <origin>", 403);
+    return false;
+}
+
 /// Case-insensitive HTTP header lookup in the raw header block. `name_lower`
 /// must be lowercase (e.g. "authorization"). Returns the trimmed value, or null.
 pub fn findHeaderValueCI(headers: []const u8, name_lower: []const u8) ?[]const u8 {
@@ -336,7 +424,7 @@ pub fn sendUnauthorized(stream: *Conn) !void {
         return;
     }
     var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nWWW-Authenticate: Basic realm=\"mlx-serve\"\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: " ++ UNAUTHORIZED_ALLOW_HEADERS ++ "\r\n\r\n", .{body.len}) catch return error.Overflow;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nWWW-Authenticate: Basic realm=\"mlx-serve\"\r\nConnection: close\r\nAccess-Control-Allow-Headers: " ++ UNAUTHORIZED_ALLOW_HEADERS ++ "\r\n\r\n", .{body.len}) catch return error.Overflow;
     try stream.writeAll(hdr);
     stream.length_framed = true;
     try stream.writeAll(body);

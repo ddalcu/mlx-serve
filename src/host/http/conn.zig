@@ -91,6 +91,9 @@ pub const Conn = struct {
     ablation: ?AblationRequest = null,
     ablation_header: [192]u8 = undefined,
     ablation_header_len: usize = 0,
+    /// The CORS lines owed to the next response head, for a browser page whose `Origin` is allowed.
+    cors: [320]u8 = undefined,
+    cors_len: usize = 0,
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
@@ -125,6 +128,7 @@ pub const Conn = struct {
         c.io = io;
         c.client = .other;
         c.priority = false;
+        c.cors_len = 0;
         c.clearAblation();
         tuneSocket(stream.socket.handle);
         c.write_state = stream.writer(io, &c.write_buf);
@@ -239,15 +243,44 @@ pub const Conn = struct {
     pub fn writeAll(c: *Conn, data: []const u8) !void {
         c.heartbeat.noteWrite(nowMsMonotonic(c.io));
         if (c.ollama_sink) |s| return s.feed(data);
-        if (c.hold) return c.sendOrHold(data);
-        try c.sendHeld();
-        try c.writer().writeAll(data);
-        try c.writer().flush();
+        try c.send(data);
+        if (!c.hold) try c.writer().flush();
     }
 
     pub fn writeAllNoFlush(c: *Conn, data: []const u8) !void {
         c.heartbeat.noteWrite(nowMsMonotonic(c.io));
         if (c.ollama_sink) |s| return s.feed(data);
+        try c.send(data);
+    }
+
+    /// `origin` may read this request's response. False when it is too long to echo.
+    pub fn allowOrigin(c: *Conn, origin: []const u8) bool {
+        const lines = std.fmt.bufPrint(&c.cors, "Access-Control-Allow-Origin: {s}\r\nVary: Origin\r\n", .{origin}) catch return false;
+        c.cors_len = lines.len;
+        return true;
+    }
+
+    /// `data` to the socket, past the Ollama sink: what the sink translates comes out here.
+    pub fn send(c: *Conn, data: []const u8) !void {
+        try c.put(try c.sendCorsLines(data));
+    }
+
+    /// Puts the owed CORS lines behind the response head's status line and returns what of `data`
+    /// is left to send. Here, so relayed peer and provider heads get them too; a head that already
+    /// names an origin stays as it is (two would make the browser drop the reply).
+    fn sendCorsLines(c: *Conn, data: []const u8) ![]const u8 {
+        if (c.cors_len == 0 or !std.mem.startsWith(u8, data, "HTTP/1.1 ") or std.mem.startsWith(u8, data, "HTTP/1.1 100 ")) return data;
+        const lines = c.cors[0..c.cors_len];
+        const eol = (std.mem.indexOf(u8, data, "\r\n") orelse return data) + 2;
+        c.cors_len = 0;
+        const head = data[0 .. std.mem.indexOf(u8, data, "\r\n\r\n") orelse data.len];
+        if (std.ascii.findIgnoreCase(head, "\r\nAccess-Control-Allow-Origin:") != null) return data;
+        try c.put(data[0..eol]);
+        try c.put(lines);
+        return data[eol..];
+    }
+
+    fn put(c: *Conn, data: []const u8) !void {
         if (c.hold) return c.sendOrHold(data);
         try c.sendHeld();
         try c.writer().writeAll(data);
@@ -747,4 +780,33 @@ test "Conn.init enables TCP_NODELAY (and SO_NOSIGPIPE on Darwin) on accepted TCP
         try testing.expectEqual(@as(c_int, 0), std.c.getsockopt(conn.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, &nosigpipe, &opt_len));
         try testing.expect(nosigpipe != 0);
     }
+}
+
+test "Conn.allowOrigin: the CORS lines go on the final head once, and not beside a relayed one" {
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    defer conn.stream.close(testing.io);
+    try testing.expect(conn.allowOrigin("http://localhost:3000"));
+    try conn.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
+    try conn.writeAll("HTTP/1.1 200 OK\r\nA: b\r\n\r\n");
+    try conn.writeAll("HTTP/1.1 in a body\r\n");
+    try testing.expect(conn.allowOrigin("http://localhost:3000"));
+    try conn.writeAll("HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
+    try testing.expect(!conn.allowOrigin(&@as([400]u8, @splat('x'))));
+
+    const want = "HTTP/1.1 100 Continue\r\n\r\n" ++
+        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\nVary: Origin\r\nA: b\r\n\r\n" ++
+        "HTTP/1.1 in a body\r\n" ++
+        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    var buf: [1024]u8 = undefined;
+    var len: usize = 0;
+    while (len < want.len) {
+        const n = std.c.recv(sv[1], buf[len..].ptr, buf.len - len, std.posix.MSG.DONTWAIT);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    try testing.expectEqualStrings(want, buf[0..len]);
 }

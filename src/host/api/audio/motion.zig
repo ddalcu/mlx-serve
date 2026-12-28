@@ -165,7 +165,7 @@ pub fn handle(a: std.mem.Allocator, stream: *Conn, raw_path: []const u8, body: [
     var head: [512]u8 = undefined;
     const header = try std.fmt.bufPrint(&head, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {d}\r\n" ++
         "X-Motion-Start: {d}\r\nX-Motion-Frames: {d}\r\nX-Motion-Fps: {d}\r\nConnection: close\r\n" ++
-        "Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Motion-Start, X-Motion-Frames, X-Motion-Fps\r\n\r\n", .{ result.len - 12, start, frames, fps });
+        "Access-Control-Expose-Headers: X-Motion-Start, X-Motion-Frames, X-Motion-Fps\r\n\r\n", .{ result.len - 12, start, frames, fps });
     try stream.writeAllNoFlush(header);
     stream.length_framed = true;
     try stream.writeAll(result[12..]);

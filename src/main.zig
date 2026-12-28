@@ -602,6 +602,13 @@ fn printUsage(io: std.Io) void {
         \\                        after trimming whitespace; a bad file stops
         \\                        the launch. Give one of --api-key,
         \\                        --api-key-env, --api-key-file.
+        \\  --allow-origins <origin,...|*>
+        \\                      Let web pages from these origins call the server
+        \\                      (e.g. https://chat.example.com,app://obsidian.md).
+        \\                      A browser is otherwise answered only for pages on
+        \\                      this machine and pages the server serves under an
+        \\                      IP address or a local name. "*" answers any page.
+        \\                      Clients that are not browsers are unaffected.
         \\  --lan-share <all|id,...>
         \\                      Share models with the local network: advertise
         \\                        this server over Bonjour and let LAN clients
@@ -1096,6 +1103,10 @@ pub fn main(init: std.process.Init) !void {
             if (args[i].len > 0) server_mod.g_api_key = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-strict")) {
             server_mod.g_api_key_strict = true;
+        } else if (std.mem.eql(u8, args[i], "--allow-origins") and i + 1 < args.len) {
+            i += 1;
+            // Borrowed from argv, like --api-key.
+            server_mod.g_allow_origins = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-env") and i + 1 < args.len) {
             i += 1;
             api_key_env_given = true;

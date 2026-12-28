@@ -33,11 +33,10 @@ const handleChatCompletions = routes.chat_completions_api.handleChatCompletions;
 const handleCompletions = routes.completions_api.handleCompletions;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 
-/// Sink output path: writes translated bytes DIRECTLY through the Conn's
-/// writer interface, bypassing the `ollama_sink` hook in writeAll.
+/// Sink output path: the translated bytes, past the `ollama_sink` hook in writeAll.
 fn ollamaSinkOut(impl: *anyopaque, data: []const u8) anyerror!void {
     const c: *Conn = @ptrCast(@alignCast(impl));
-    try c.writer().writeAll(data);
+    try c.send(data);
     try c.writer().flush();
 }
 
@@ -327,7 +326,6 @@ const OllamaPullSink = struct {
                 "Content-Type: application/x-ndjson\r\n" ++
                 "Cache-Control: no-cache\r\n" ++
                 "Connection: close\r\n" ++
-                "Access-Control-Allow-Origin: *\r\n" ++
                 "\r\n");
         }
         var out: std.Io.Writer.Allocating = .init(self.allocator);
@@ -599,4 +597,18 @@ test "quantizationJson: a declared width is N-bit, an undeclared one is null" {
     var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("\"8-bit\"", quantizationJson(&buf, 8));
     try testing.expectEqualStrings("null", quantizationJson(&buf, 0));
+}
+
+test "the Ollama translator's reply head carries an allowed origin's CORS lines" {
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    defer conn.stream.close(std.testing.io);
+    try std.testing.expect(conn.allowOrigin("http://localhost:3000"));
+    try ollamaSinkOut(&conn, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n");
+    var buf: [256]u8 = undefined;
+    const n = std.c.recv(sv[1], &buf, buf.len, 0);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..@intCast(@max(n, 0))], "\r\nAccess-Control-Allow-Origin: http://localhost:3000\r\n") != null);
 }

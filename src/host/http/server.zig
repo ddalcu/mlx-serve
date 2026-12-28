@@ -68,6 +68,8 @@ pub var g_api_key: ?[]const u8 = null;
 /// any browser page via a simple no-preflight POST) a key holder. No effect
 /// unless `--api-key` is set.
 pub var g_api_key_strict: bool = false;
+/// `--allow-origins`: comma-separated browser origins allowed beside local pages; `*` allows any.
+pub var g_allow_origins: []const u8 = "";
 
 /// `--strict-model-ids`: a `model` that names nothing registered is a 404 instead of the default model's answer.
 pub var g_strict_model_ids: bool = false;
