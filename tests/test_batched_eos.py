@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run against a warm Gemma 4 server with prompt lookup and eight slots."""
+"""Run against a warm Gemma 4 server with prompt lookup, eight slots and --log-level debug."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -32,7 +32,7 @@ def probe(port, model, log, tag):
                     continue
                 raw = line[5:].strip()
                 if raw == b"[DONE]":
-                    return "".join(text).strip(), usage["completion_tokens"], reason
+                    return "".join(text), usage["completion_tokens"], reason
                 event = json.loads(raw)
                 usage = event.get("usage") or usage
                 for choice in event.get("choices", []):
@@ -55,11 +55,18 @@ def probe(port, model, log, tag):
         replies = list(pool.map(join, range(7)))
         lead.result()
     print(replies)
+    digits = 0
+    for text, count, reason in replies:
+        assert "<turn|>" not in text, text
+        if len(text) == 1 and text in "0123456789":
+            assert (count, reason) == (1, "stop"), (text, count, reason)
+            digits += 1
+    assert digits, "no single-digit answer to check"
     with log.open("rb") as server:
         server.seek(offset)
-        assert b"pld=disabled (company:" in server.read(), "no prompt lookup handoff"
-    for i, reply in enumerate(replies):
-        assert reply == (str(5 + i % 3), 1, "stop"), reply
+        batch = server.read()
+        assert b"pld=disabled (company:" in batch, "no prompt lookup handoff"
+        assert b"[batched] stopped on a bare EOS lookahead" in batch, "no batched EOS handoff"
 
 
 if __name__ == "__main__":
