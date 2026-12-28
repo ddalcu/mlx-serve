@@ -34,6 +34,25 @@ pub const Info = struct {
     head_count_kv: u32 = 0,
     key_length: u32 = 0,
     key_length_swa: u32 = 0,
+    /// `attention.head_count_kv` when it is per layer (`head_count_kv` is 0 then).
+    head_count_kv_layers: []const u32 = &.{},
+    /// `attention.sliding_window_pattern`: 1 marks a sliding layer, `key_length_swa` wide.
+    swa_layers: []const u32 = &.{},
+    /// `attention.shared_kv_layers`: the last layers read an earlier layer's KV and hold none.
+    shared_kv_layers: u32 = 0,
+
+    /// Values one cell holds on one side (K or V), over the layers llama.cpp allocates a KV for.
+    pub fn kvValuesPerCell(self: *const Info) u64 {
+        const full: u64 = if (self.key_length > 0) self.key_length else self.headDim();
+        const scalar_heads = if (self.head_count_kv > 0) self.head_count_kv else self.head_count;
+        var values: u64 = 0;
+        for (0..@min(self.block_count -| self.shared_kv_layers, MAX_LAYERS)) |il| {
+            const heads = if (self.head_count_kv_layers.len == 0) scalar_heads else if (il < self.head_count_kv_layers.len) self.head_count_kv_layers[il] else 0;
+            const sliding = il < self.swa_layers.len and self.swa_layers[il] != 0;
+            values +|= @as(u64, heads) *| if (sliding and self.key_length_swa > 0) self.key_length_swa else full;
+        }
+        return values;
+    }
 
     /// The head width as llama.cpp derives it: `key_length` (0 when the sliding layers' differs), else
     /// `embedding_length / head_count`.
@@ -44,6 +63,8 @@ pub const Info = struct {
 
     pub fn deinit(self: *Info, allocator: std.mem.Allocator) void {
         if (self.architecture) |a| allocator.free(a);
+        allocator.free(self.head_count_kv_layers);
+        allocator.free(self.swa_layers);
         self.* = .{};
     }
 };
@@ -77,6 +98,7 @@ const TY_F64: u32 = 12;
 // separate path that doesn't materialize anything.
 const MAX_KEY_LEN: u64 = 1024;
 const MAX_STR_VALUE_LEN: u64 = 16 * 1024 * 1024;
+const MAX_LAYERS = 4096;
 
 /// The `<arch>.` scalars `Info` keeps: field, key after the arch.
 const arch_scalars = .{
@@ -87,6 +109,7 @@ const arch_scalars = .{
     .{ "head_count_kv", "attention.head_count_kv" },
     .{ "key_length", "attention.key_length" },
     .{ "key_length_swa", "attention.key_length_swa" },
+    .{ "shared_kv_layers", "attention.shared_kv_layers" },
 };
 
 /// `<arch>.<suffix>`, never a sub-namespace's (`<arch>.vision.<suffix>`).
@@ -120,6 +143,9 @@ pub fn parseInfo(allocator: std.mem.Allocator, reader: *std.Io.Reader) Error!Inf
         inline for (arch_scalars) |f| {
             if (isArchKey(key_buf, f[1])) scalar = &@field(info, f[0]);
         }
+        var layers: ?*[]const u32 = null;
+        if (isArchKey(key_buf, "attention.head_count_kv")) layers = &info.head_count_kv_layers;
+        if (isArchKey(key_buf, "attention.sliding_window_pattern")) layers = &info.swa_layers;
 
         const value_type = takeIntT(reader, u32) catch return error.Truncated;
 
@@ -134,6 +160,10 @@ pub fn parseInfo(allocator: std.mem.Allocator, reader: *std.Io.Reader) Error!Inf
             info.split_count = @intFromFloat(std.math.clamp(try takeNumeric(reader, value_type), 1, std.math.maxInt(u32)));
         } else if (scalar != null and isNumeric(value_type)) {
             scalar.?.* = @intFromFloat(std.math.clamp(try takeNumeric(reader, value_type), 0, std.math.maxInt(u32)));
+        } else if (layers != null and value_type == TY_ARRAY) {
+            const per_layer = try takeLayers(allocator, reader);
+            allocator.free(layers.?.*);
+            layers.?.* = per_layer;
         } else {
             try skipValue(reader, value_type);
         }
@@ -221,6 +251,20 @@ fn takeNumeric(r: *std.Io.Reader, ty: u32) Error!f64 {
     };
 }
 
+/// A per-layer array of numbers or bools.
+fn takeLayers(allocator: std.mem.Allocator, r: *std.Io.Reader) Error![]u32 {
+    const inner = takeIntT(r, u32) catch return error.Truncated;
+    const count = takeIntT(r, u64) catch return error.Truncated;
+    if (count > MAX_LAYERS) return error.Truncated;
+    const out = try allocator.alloc(u32, @intCast(count));
+    errdefer allocator.free(out);
+    for (out) |*v| v.* = if (inner == TY_BOOL)
+        takeIntT(r, u8) catch return error.Truncated
+    else
+        @intFromFloat(std.math.clamp(try takeNumeric(r, inner), 0, std.math.maxInt(u32)));
+    return out;
+}
+
 fn skipValue(r: *std.Io.Reader, ty: u32) Error!void {
     if (fixedTypeSize(ty)) |n| {
         r.discardAll64(n) catch return error.Truncated;
@@ -276,6 +320,7 @@ pub const Value = union(enum) {
     u64_v: u64,
     str_array: []const []const u8,
     u32_array: []const u32,
+    bool_array: []const bool,
 };
 
 pub const KV = struct { key: []const u8, value: Value };
@@ -338,6 +383,12 @@ pub fn buildHeaderWithTensors(allocator: std.mem.Allocator, kvs: []const KV, ten
                 try appendU32(&buf, allocator, TY_U32);
                 try appendU64(&buf, allocator, arr.len);
                 for (arr) |v| try appendU32(&buf, allocator, v);
+            },
+            .bool_array => |arr| {
+                try appendU32(&buf, allocator, TY_ARRAY);
+                try appendU32(&buf, allocator, TY_BOOL);
+                try appendU64(&buf, allocator, arr.len);
+                for (arr) |v| try buf.append(allocator, @intFromBool(v));
             },
         }
     }

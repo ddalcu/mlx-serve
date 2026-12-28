@@ -1878,7 +1878,7 @@ pub fn mlxErrorIsGpuTimeout(msg: []const u8) bool {
 pub fn drainGpu() void {
     const s = gpuStream();
     defer _ = mlx_stream_free(s);
-    _ = mlx_synchronize(s);
+    check(mlx_synchronize(s)) catch {};
 }
 
 /// True when an error is latched and `pred` holds for its message; the latch stays.
@@ -1887,6 +1887,12 @@ pub fn latchedErrorIs(comptime pred: fn ([]const u8) bool) bool {
     lockErrBuf();
     defer unlockErrBuf();
     return pred(latch().mlx_error_buf[0..latch().mlx_error_len]);
+}
+
+/// Whether the latched failure clears up by itself (memory pressure, the GPU watchdog, a lost context):
+/// it says nothing about the data the call was reading.
+pub fn latchedErrorIsPassing() bool {
+    return gpuContextLost() or latchedErrorIs(mlxErrorIsMemory) or latchedErrorIs(mlxErrorIsGpuTimeout);
 }
 
 /// True once the latch has seen a sticky CUDA error: requests are refused, /health says so.

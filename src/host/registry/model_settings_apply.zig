@@ -15,7 +15,7 @@ const testing = std.testing;
 pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *model_settings.Override, mtp_flag: bool) void {
     config.settings_key = settingsKey(o.*);
     config.ctx_override = o.ctx_size orelse 0;
-    config.kv_quant_override = o.kv_quant;
+    config.kv_quant_override = if (o.kv_quant) |q| q.servable("model-settings.json kv_quant") else null;
     config.mtp_override = o.mtp orelse if (mtp_flag) null else false;
     config.mtp_acceptance_override = o.mtp_acceptance;
     config.mtp_greedy_tail_override = o.mtp_greedy_tail;
@@ -68,4 +68,13 @@ test "applyModelSettings: a model's cache size reaches the config its load sizes
     var o = model_settings.Override{ .prefix_cache_mem = 24 << 30 };
     applyModelSettings(&cfg, &cc, &o, true);
     try testing.expectEqual(24 << 30, cfg.prefix_cache_mem_override);
+}
+
+test "applyModelSettings: a saved sym8gs16 reaches the load only where its Metal kernels run" {
+    var cc = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    var cfg = ModelConfig{};
+    var o = model_settings.Override{ .kv_quant = .symI8() };
+    applyModelSettings(&cfg, &cc, &o, true);
+    const metal = @import("../../mlx/ffi.zig").metalKernelsAvailable();
+    try testing.expectEqual(metal, cfg.kv_quant_override != null);
 }

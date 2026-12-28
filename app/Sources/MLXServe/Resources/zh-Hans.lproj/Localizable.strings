@@ -2592,6 +2592,8 @@
 "Lower plays it safe, higher takes more chances. Default 1." = "越低越稳妥，越高越大胆。默认 1。";
 "Require the key on this Mac too" = "这台 Mac 也需要密钥";
 "Apps on this Mac must send the key as well; this app and the coding agents it launches send it for you." = "这台 Mac 上的应用也必须提供密钥；本应用及其启动的编程智能体会自动提供。";
+"Allowed web origins" = "允许的网页来源";
+"Other web pages and apps that may call this server from a browser, comma-separated, like app://obsidian.md; pages on this Mac always can." = "可以从浏览器调用此服务器的其他网页和应用，用逗号分隔，例如 app://obsidian.md；这台 Mac 上的页面始终可以。";
 "%@ can't send this server's API key; turn off \"Require the key on this Mac too\" and restart the server" = "%@ 无法提供此服务器的 API 密钥；请关闭“这台 Mac 也需要密钥”并重启服务器";
 "The edit keeps the picture's shape at about 1 megapixel." = "编辑结果保持原图的宽高比，约 100 万像素。";
 "%@ is not loaded yet. Your next message loads it first." = "%@ 尚未加载。你的下一条消息会先加载它。";

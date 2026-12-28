@@ -34,7 +34,7 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
     }
 
     var hdr_buf: [768]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: " ++ SSE_ALLOW_HEADERS_DEFAULT ++ "\r\nAccess-Control-Expose-Headers: X-Ablation\r\n{s}{s}\r\n", .{
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: " ++ SSE_ALLOW_HEADERS_DEFAULT ++ "\r\nAccess-Control-Expose-Headers: X-Ablation\r\n{s}{s}\r\n", .{
         status,
         content_type,
         body.len,
@@ -107,7 +107,6 @@ pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8
         "Content-Type: text/event-stream\r\n" ++
         "Cache-Control: no-cache\r\n" ++
         "Connection: close\r\n" ++
-        "Access-Control-Allow-Origin: *\r\n" ++
         "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n" ++
         "Access-Control-Allow-Headers: ");
     try stream.writeAllNoFlush(allow_headers);

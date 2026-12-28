@@ -325,5 +325,11 @@ run_seed_case "chat string at maxLength" 30 \
     "Quote a famous line about Kyoto, keeping its double quotes." \
     'set(o) == {"quote"} and isinstance(o["quote"], str) and len(o["quote"]) <= schema["properties"]["quote"]["maxLength"]'
 
+echo "--- Case J: /v1/chat/completions + numeric enum with shared prefixes ---"
+run_seed_case "chat numeric enum prefixes" 1 \
+    '{"type":"object","additionalProperties":false,"required":["values"],"properties":{"values":{"type":"array","items":{"enum":[1,10,100]},"minItems":3,"maxItems":3}}}' \
+    'Copy this JSON exactly: {"values":[1,10,100]}' \
+    'o == {"values": [1, 10, 100]}'
+
 echo "=== Result: $PASS/$TOTAL passed ==="
 [ "$FAIL" -eq 0 ]

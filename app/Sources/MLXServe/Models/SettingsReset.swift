@@ -54,6 +54,7 @@ enum SettingsReset {
                 f("enableMetrics") { $0.enableMetrics = $1.enableMetrics },
                 f("apiKey") { $0.apiKey = $1.apiKey },
                 f("apiKeyStrict") { $0.apiKeyStrict = $1.apiKeyStrict },
+                f("allowOrigins") { $0.allowOrigins = $1.allowOrigins },
                 f("toolAutocorrect") { $0.toolAutocorrect = $1.toolAutocorrect },
                 f("quitKeepsRunning") { $0.quitKeepsRunning = $1.quitKeepsRunning },
                 f("restartOnCrash") { $0.restartOnCrash = $1.restartOnCrash },

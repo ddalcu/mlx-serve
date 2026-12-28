@@ -206,6 +206,14 @@ pub fn nextPld(
         }
     }
 
+    // A forced commit (a tool call's name window) leaves its last token in the cache with the successor's logits
+    // pending: drain to the entry invariant below, or this round forwards that token twice.
+    if (self.has_pending_logits) switch (try self.drainPipelineForSpec(allocator)) {
+        .drained => |t| return PldStepResult{ .tokens = try allocator.dupe(u32, &.{t}), .accepted_tokens = 0, .used_lookup = false },
+        .stopped => return null,
+        .already_clean, .stay_disabled => unreachable, // pending logits always drain
+    };
+
     if (try self.checkStop()) return null; // t1 is this block's first emit: stop before drafting
 
     const xfm = self.xfm;
@@ -671,6 +679,80 @@ test "pld greedy verify stops at a tool-call opener and leaves it pending" {
     const got = matchGreedyVerifyIds(&ids, draft[0 .. gen.toolOpenerCut(&draft) orelse draft.len], 0, 100);
     try t.expectEqual(@as(u32, 1), got.accepted);
     try t.expectEqual(@as(u32, 7), got.next_token);
+}
+
+test "nextPld: a round after a forced commit publishes the pending token and never forwards it again" {
+    // Bar: a name window's release leaves its last token in the cache; a round that drafts from it feeds it twice.
+    const t = std.testing;
+    const plugin_cfg = @import("../plugin/config.zig");
+    const clock = @import("../../../sdk/testing/clock.zig");
+    const io_util = @import("../../../sdk/util/io_util.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    // `forward` is undefined: a round that runs the model here crashes the test.
+    const table: plugin_abi.ModelTable = .{
+        .name = .of("pld_fake"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = undefined,
+        .weights = undefined,
+        .spec = null,
+    };
+    var binding = plugin_cfg.Binding{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = undefined };
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.s = s;
+    xfm.plugin = &bound;
+    xfm.config = .{ .plugin = &binding };
+    xfm.ssm_entries = null;
+    xfm.moe_seq_offset = 0;
+    xfm.vision_embeddings = null;
+
+    const eos = [_]u32{2};
+    const logits_shape = [_]c_int{ 1, 1, 4 };
+    var logits_buf = [_]f32{ 0, 0, 1, 0 };
+    var gen: Generator = undefined;
+    gen.penalty_counts = .{};
+    gen.xfm = &xfm;
+    gen.ctx = xfm.defaultCtx();
+    gen.done = false;
+    gen.pld_enabled = true;
+    gen.spec_disabled_runtime = false;
+    gen.prompt_ids_owned = &.{};
+    gen.recall = null;
+    gen.sampling = .{ .temperature = 0 };
+    gen.logprobs_n = 0;
+    gen.step = 1;
+    gen.max_tokens = 10;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    var clk = clock.Frozen.init(t.io);
+    gen.timer = io_util.Stopwatch.init(clk.io());
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(t.allocator);
+    gen.eos_token_ids = &eos;
+    gen.consecutive_pad = 0;
+    // `commitForcedTokens`'s exit: token 3 is in the cache, unpublished, with its successor's logits pending.
+    gen.next_token_id = 3;
+    gen.has_pending_token = false;
+    gen.has_pending_logits = true;
+    gen.pending_logits = mlx.mlx_array_new_data(&logits_buf, &logits_shape, 3, .float32);
+    defer if (gen.has_pending_logits) {
+        _ = mlx.mlx_array_free(gen.pending_logits);
+    };
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+
+    const r = (try nextPld(&gen, t.allocator, 4, 2)).?;
+    defer t.allocator.free(r.tokens);
+    try t.expectEqualSlices(u32, &.{3}, r.tokens);
+    try t.expectEqual(@as(u32, 2), gen.next_token_id);
+    try t.expect(!gen.has_pending_logits and !gen.has_pending_token and !gen.done);
 }
 
 test "pld collective greedy verify matches per-row argmax acceptance and correction token" {

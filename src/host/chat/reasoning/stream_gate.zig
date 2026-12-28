@@ -54,6 +54,7 @@ const MUSE_MSG_TAG = @import("muse.zig").MUSE_MSG_TAG;
 const MUSE_EOM_TAG = @import("muse.zig").MUSE_EOM_TAG;
 const MUSE_EOT_TAG = @import("muse.zig").MUSE_EOT_TAG;
 const parseToolCalls = @import("../tools/parse.zig").parseToolCalls;
+const trimLeakedToolMarkup = @import("../tools/markup_trim.zig").trimLeakedToolMarkup;
 const classifyHermesOpener = @import("../tools/hermes.zig").classifyHermesOpener;
 const inklingIsNameChar = @import("../tools/inkling.zig").inklingIsNameChar;
 const miniCpm5AttrValue = @import("../tools/minicpm5.zig").miniCpm5AttrValue;
@@ -317,6 +318,8 @@ pub const ToolScan = struct {
     unsettled: bool = false,
     /// Bytes examined by the last call; test-visible.
     last_scan_span: usize = 0,
+    /// Bytes `namesOnly` last said yes to; 0 before that.
+    named_upto: usize = 0,
 
     const settling = [_][]const u8{ "<|tool_call", INKLING_INVOKE_TAG, "<｜DSML｜", "</｜DSML｜", CTRL_TOOL_OPEN, CTRL_TOOL_CLOSE, MISTRAL_TOOL_OPEN, "<atem:", FUNCTION_CALLS_TAG };
     const changing = [_][]const u8{ MUSE_START_TAG, HARMONY_CHANNEL_TAG, INKLING_END_TAG, INKLING_MODEL_TAG, INKLING_TEXT_TAG, "<function" };
@@ -347,6 +350,18 @@ pub const ToolScan = struct {
         if (self.unsettled) return streamShouldBufferForTools(buf);
         return museBareHeaderHoldsForTools(buf) or std.mem.endsWith(u8, buf, BARE_INVOKE.invoke) or
             invokeTailHoldsForTools(buf) or tailHoldsForTools(buf);
+    }
+
+    /// True when the hold is only for a tag a sentence names: no call is in `buf` and its tail is not
+    /// growing into one. Asked after `holds`.
+    pub fn namesOnly(self: *ToolScan, buf: []const u8) bool {
+        // Only an arriving marker can change a yes, and each one spells `<` or `[`: prose after the
+        // last check skips the rescan a long thought would otherwise pay on every token.
+        if (self.named_upto > 0 and std.mem.indexOfAnyPos(u8, buf, self.named_upto -| overlap, "<[") == null) return true;
+        if (trimLeakedToolMarkup(buf).len != buf.len or tailHoldsForTools(buf) or
+            functionOpenerHoldsForTools(buf) or invokeOpenerHoldsForTools(buf)) return false;
+        self.named_upto = buf.len;
+        return true;
     }
 
     /// Judges the marker, if any, at the head of `at` (which starts with `<`).
@@ -716,7 +731,11 @@ pub fn streamThinkGateScan(
             std.mem.startsWith(u8, CTRL_THINK_OPEN, buf) or
             std.mem.startsWith(u8, MISTRAL_THINK_OPEN, buf) or
             isPartialSuffixedTag(buf, "<think"));
-    const has_thinking = ((enable_thinking or prompt_opened_think) and !think_closed) or
+    // Gemma's prompt never opens a thought: the model opens one or answers, so past a blank lead the
+    // request flag holds nothing. Other families keep holding: their templates open the block, and
+    // one the prompt-tail check misses would stream its reasoning as the answer.
+    const flag_holds = enable_thinking and (dialect != .gemma or std.mem.indexOfNone(u8, buf, " \t\r\n") == null);
+    const has_thinking = (!think_closed and (prompt_opened_think or flag_holds)) or
         (allow_gemma and (scan.last_channel_thought != null or (std.mem.startsWith(u8, buf, "<|channel>") and buf.len < 18))) or
         (allow_think and if (bare_off)
             (!think_closed and (thinkOpenTagLenAt(buf) != null or pos0_partial_think))

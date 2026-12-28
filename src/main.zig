@@ -60,6 +60,7 @@ const ane_mod = @import("sdk/ane/offload.zig");
 const ple_gpu = @import("plugins/qwen4_exp/ple_gpu.zig");
 
 pub const VERSION: []const u8 = build_options.version;
+const display_version = @import("cli_version").value;
 
 // ggml runtime version (llama.cpp), linked into the macOS exe. Referenced only
 // by the `--version` report, which runs before any engine init.
@@ -383,7 +384,7 @@ fn printUsage(io: std.Io) void {
         \\                        8192 past 128K on QSA models; pass 0 to force full).
         \\  --kv-quant <mode>   KV-cache quantization scheme:
         \\                        off (default), 4, 8     — affine group quant (gs=64).
-        \\                        sym8gs16 (sym8, sym_i8) — symmetric INT8 (gs=16, fp16 scales).
+        \\                        sym8gs16 (sym8, sym_i8) — symmetric INT8 (gs=16, fp16 scales), Metal only.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
         \\  --ablation-profiles <dir> --ablation-key-file <path>
@@ -585,7 +586,9 @@ fn printUsage(io: std.Io) void {
         \\                        Anthropic/Ollama APIs + index page + metrics).
         \\                        Accepts Authorization: Bearer, x-api-key, HTTP
         \\                        Basic (key = password), or ?api_key=. /health
-        \\                        stays open. Unset = no auth (default).
+        \\                        stays open. Loopback needs no key, unless a
+        \\                        forwarding header (X-Forwarded-For, ...) shows
+        \\                        a proxy. Unset = no auth (default).
         \\  --api-key-strict    Require the key from loopback too (localhost is
         \\                        exempt by default). For embedders that want
         \\                        "only the key holder drives inference" on a
@@ -602,6 +605,13 @@ fn printUsage(io: std.Io) void {
         \\                        after trimming whitespace; a bad file stops
         \\                        the launch. Give one of --api-key,
         \\                        --api-key-env, --api-key-file.
+        \\  --allow-origins <origin,...|*>
+        \\                      Let web pages from these origins call the server
+        \\                      (e.g. https://chat.example.com,app://obsidian.md).
+        \\                      A browser is otherwise answered only for pages on
+        \\                      this machine and pages the server serves under an
+        \\                      IP address or a local name. "*" answers any page.
+        \\                      Clients that are not browsers are unaffected.
         \\  --lan-share <all|id,...>
         \\                      Share models with the local network: advertise
         \\                        this server over Bonjour and let LAN clients
@@ -906,7 +916,7 @@ pub fn main(init: std.process.Init) !void {
             _ = mlx.mlx_version(&mlx_ver);
             const info = version_mod.Info{
                 // The build mode rides the app line: the bench scripts refuse a Debug binary by it.
-                .app = VERSION ++ " (" ++ @tagName(@import("builtin").mode) ++ ")",
+                .app = display_version ++ " (" ++ @tagName(@import("builtin").mode) ++ ")",
                 .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
                 .mlx_c = build_options.mlx_c_version,
                 .nax = @import("mlx/device.zig").naxStatus(),
@@ -1096,6 +1106,10 @@ pub fn main(init: std.process.Init) !void {
             if (args[i].len > 0) server_mod.g_api_key = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-strict")) {
             server_mod.g_api_key_strict = true;
+        } else if (std.mem.eql(u8, args[i], "--allow-origins") and i + 1 < args.len) {
+            i += 1;
+            // Borrowed from argv, like --api-key.
+            server_mod.g_allow_origins = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-env") and i + 1 < args.len) {
             i += 1;
             api_key_env_given = true;
@@ -1430,7 +1444,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--kv-quant") and i + 1 < args.len) {
             i += 1;
             if (KVQuantConfig.fromString(args[i])) |cfg| {
-                kv_quant_config = cfg;
+                kv_quant_config = cfg.servable("--kv-quant") orelse std.process.exit(1);
             } else {
                 log.err("--kv-quant: expected one of {{off, 4, 8, sym8gs16}}; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
@@ -1802,7 +1816,7 @@ pub fn main(init: std.process.Init) !void {
     var ver = mlx.mlx_string_new();
     defer _ = mlx.mlx_string_free(ver);
     try mlx.check(mlx.mlx_version(&ver));
-    log.info("mlx-serve {s} (MLX {s})\n", .{ VERSION, mlx.mlx_string_data(ver) });
+    log.info("mlx-serve {s} (MLX {s})\n", .{ display_version, mlx.mlx_string_data(ver) });
 
     // Echo the resolved arguments — makes drafter/target mismatches obvious
     // from the log without having to scroll through the whole launch line in
@@ -2136,7 +2150,7 @@ fn runGenServe(
     pld: server_mod.PldDefaults,
     spec: SpecLoadFlags,
 ) !void {
-    log.info("mlx-serve {s} (native {s} engine)\n", .{ VERSION, @tagName(modality) });
+    log.info("mlx-serve {s} (native {s} engine)\n", .{ display_version, @tagName(modality) });
     log.info("[args] model: {s}\n", .{model_dir});
     log.info("[args] serve: {s}:{d}\n", .{ host, port });
 
@@ -2271,7 +2285,7 @@ fn runHeadlessServe(
     pld: server_mod.PldDefaults,
     spec: SpecLoadFlags,
 ) !void {
-    log.info("mlx-serve {s} (headless — models load on demand)\n", .{VERSION});
+    log.info("mlx-serve {s} (headless — models load on demand)\n", .{display_version});
     log.info("[args] serve: {s}:{d}\n", .{ host, port });
 
     var stub = try gen_mod.buildStubCpuState(allocator, .image);
@@ -2404,7 +2418,7 @@ fn runGgufServe(
     defer allocator.free(gguf_path);
     const model_ctx = settings.ctx_size orelse ctx_size;
 
-    log.info("mlx-serve {s} (llama.cpp engine, GGUF backend)\n", .{VERSION});
+    log.info("mlx-serve {s} (llama.cpp engine, GGUF backend)\n", .{display_version});
     log.info("[args] model: {s}\n", .{gguf_path});
     log.info("[args] serve: {s}:{d}, ctx-size={d}\n", .{ host, port, model_ctx });
 

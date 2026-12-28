@@ -1890,7 +1890,7 @@ test "KVCache: two-segment shared-prefix update, truncate, snapshot, trimmedCopy
 }
 
 test "KVCache sym_i8 (gs=16): 4-buffer lifecycle, dtype preservation, snapshot/COW, compactRows, batched append, and lazy DenseKVView.dense" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const cfg = KVQuantConfig.symI8();
 

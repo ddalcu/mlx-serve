@@ -2311,6 +2311,17 @@ private struct ServerSectionContent: View {
                     .disabled(appState.serverOptions.apiKey.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
+        if let m = meta["allowOrigins"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.allowOrigins)
+            ) {
+                TextField("", text: $appState.serverOptions.allowOrigins, prompt: Text("none"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 180).font(.app(.body))
+            }
+        }
         if let m = meta["toolAutocorrect"] {
             SettingsRow(
                 title: m.title,

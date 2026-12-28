@@ -109,8 +109,30 @@ pub fn jsonNestingDepth(body: []const u8) usize {
     return max;
 }
 
+/// Where the value of `field` starts in a JSON object body. Only the object's own keys count: a
+/// nested key or an array element of that name is someone else's.
+pub fn topLevelValueStart(body: []const u8, field: []const u8) ?usize {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        switch (body[i]) {
+            '"' => {
+                const start = i + 1;
+                i = jsonStringEnd(body, start);
+                if (depth != 1 or i >= body.len or !std.mem.eql(u8, body[start..i], field)) continue;
+                const colon = std.mem.indexOfNonePos(u8, body, i + 1, " \t\r\n") orelse return null;
+                if (body[colon] == ':') return std.mem.indexOfNonePos(u8, body, colon + 1, " \t\r\n");
+            },
+            '[', '{' => depth += 1,
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// The closing quote, or body.len for an unterminated string.
-fn jsonStringEnd(body: []const u8, start: usize) usize {
+pub fn jsonStringEnd(body: []const u8, start: usize) usize {
     const width = 16;
     const quotes: @Vector(width, u8) = @splat('"');
     const escapes: @Vector(width, u8) = @splat('\\');
@@ -166,6 +188,16 @@ fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64)
     var head: RequestHead = .{};
     if (!try readHead(stream, &head, limit_ms)) return null;
     return readBody(allocator, stream, &head, limit_ms);
+}
+
+/// A body must average this after its first `limit_ms`: a sender that only beats the gap limit
+/// would hold its thread and buffer for weeks. 16 KiB/s is below any link that carries a request.
+const MIN_BODY_BYTES_PER_MS = 16;
+
+/// How long to wait for more of a body: the gap limit, cut short by the rate floor.
+fn bodyWaitMs(stream: *Conn, started_ms: i64, received: usize, limit_ms: i64) i64 {
+    const rate_deadline = started_ms + limit_ms + @as(i64, @intCast(received / MIN_BODY_BYTES_PER_MS));
+    return @min(limit_ms, rate_deadline - nowMsMonotonic(stream.io));
 }
 
 /// False when no complete head arrived in time.
@@ -274,8 +306,9 @@ pub fn readBody(allocator: std.mem.Allocator, stream: *Conn, head: *RequestHead,
     errdefer allocator.free(buf);
     var total_read = @min(head.len, total_size);
     @memcpy(buf[0..total_read], head.buf[0..total_read]);
+    const started_ms = nowMsMonotonic(stream.io);
     while (total_read < total_size) {
-        if (!stream.awaitReadable(limit_ms)) {
+        if (!stream.awaitReadable(bodyWaitMs(stream, started_ms, total_read, limit_ms))) {
             allocator.free(buf);
             return null;
         }
@@ -324,7 +357,10 @@ pub fn cacheImportPeakFits(io: std.Io, peak: u64, already_reserved: u64, request
 pub fn drainBody(stream: *Conn, head: *const RequestHead, limit_ms: i64) void {
     var scratch: [16 * 1024]u8 = undefined;
     var left = @min(head.totalSize(), max_request_bytes) -| head.len;
-    while (left > 0 and stream.awaitReadable(limit_ms)) {
+    // A total, not a gap or a rate: a refused request is owed nothing for sending more.
+    const deadline = nowMsMonotonic(stream.io) + limit_ms;
+    // The clock is tested here too: buffered bytes make `awaitReadable` true at any time.
+    while (left > 0 and nowMsMonotonic(stream.io) < deadline and stream.awaitReadable(deadline - nowMsMonotonic(stream.io))) {
         const n = stream.read(scratch[0..@min(left, scratch.len)]) catch break;
         if (n == 0) break;
         left -= n;
@@ -451,6 +487,36 @@ test "readRequest: a client that stalls its head or body, or drips its head, is 
     try testing.expect(try readerGivesUp(head, 200, 0));
     try testing.expect(try readerGivesUp(head, 300, 50));
     try testing.expect(try readerGivesUp(head ++ "Content-Length: 100\r\n\r\n{}", 200, 0));
+    // A body dripped just inside the gap limit: the rate floor ends it.
+    try testing.expect(try readerGivesUp(head ++ "Content-Length: 100000\r\n\r\n{}", 300, 50));
+}
+
+test "drainBody: a refused request is read for a fixed time, however fast its body keeps coming" {
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    defer conn.close();
+    defer _ = std.c.close(sv[1]);
+    const head: RequestHead = .{ .content_length = max_request_bytes };
+    var done = std.atomic.Value(bool).init(false);
+    const drainer = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn, h: *const RequestHead, d: *std.atomic.Value(bool)) void {
+            drainBody(c, h, 200);
+            d.store(true, .release);
+        }
+    }.run, .{ &conn, &head, &done });
+    // 400 KB/s, far above the rate floor.
+    const chunk: [4096]u8 = @splat('x');
+    var waited: u64 = 0;
+    while (!done.load(.acquire) and waited < 2000) : (waited += 10) {
+        std.Io.sleep(testing.io, .fromMilliseconds(10), .real) catch {};
+        _ = std.c.send(sv[1], &chunk, chunk.len, std.c.MSG.DONTWAIT);
+    }
+    const gave_up = done.load(.acquire);
+    _ = std.c.shutdown(sv[1], 1); // ends a drain that is still reading
+    drainer.join();
+    try testing.expect(gave_up);
 }
 
 test "readRequest: bytes past Content-Length are dropped, a short body is no request, a wrapping Content-Length is a 413" {

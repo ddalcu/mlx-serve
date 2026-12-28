@@ -68,6 +68,8 @@ pub var g_api_key: ?[]const u8 = null;
 /// any browser page via a simple no-preflight POST) a key holder. No effect
 /// unless `--api-key` is set.
 pub var g_api_key_strict: bool = false;
+/// `--allow-origins`: comma-separated browser origins allowed beside local pages; `*` allows any.
+pub var g_allow_origins: []const u8 = "";
 
 /// `--strict-model-ids`: a `model` that names nothing registered is a 404 instead of the default model's answer.
 pub var g_strict_model_ids: bool = false;
@@ -152,7 +154,7 @@ pub const applyMlxCacheLimit = @import("../../mlx/state.zig").applyMlxCacheLimit
 pub const applyMlxInt8Pin = @import("../../mlx/state.zig").applyMlxInt8Pin;
 pub const staticGpuMemoryCeiling = @import("../registry/memory_ceiling.zig").staticGpuMemoryCeiling;
 pub const applyGpuCeilingEnv = @import("../registry/memory_ceiling.zig").applyGpuCeilingEnv;
-pub const peerIsLoopback = @import("auth.zig").peerIsLoopback;
+pub const peerIsThisMachine = @import("auth.zig").peerIsThisMachine;
 pub const visionPreprocFromConfig = @import("../media/prepare.zig").visionPreprocFromConfig;
 pub const parseImageUrlContent = @import("../media/request_media.zig").parseImageUrlContent;
 pub const decodeImageToPixels = @import("../media/decode.zig").decodeImageToPixels;
@@ -405,6 +407,55 @@ pub var embedding_max_length: u32 = 0;
 /// `cfg` carries all process-wide defaults (context size, timeouts, PLD
 /// defaults, reasoning budget). It's copied into the module-level
 /// `server_config` before the listen loop starts.
+/// Connections served at once, each on its own thread; past this a client is told to come back.
+pub const MAX_CONNECTIONS = 512;
+
+/// macOS starts a process with 256 descriptors, fewer than `MAX_CONNECTIONS` sockets beside the
+/// model's files.
+fn raiseFileLimit() void {
+    if (builtin.os.tag == .windows) return;
+    var limit = std.posix.getrlimit(.NOFILE) catch return;
+    const want = @min(limit.max, 4096);
+    if (limit.cur >= want) return;
+    limit.cur = want;
+    std.posix.setrlimit(.NOFILE, limit) catch |err| log.warn("could not raise the open-file limit: {}\n", .{err});
+}
+
+/// Hands an accepted connection to its own thread. mlx ops live on the scheduler's inference thread,
+/// so that thread only parses HTTP, submits the prompt and writes the tokens, and one request's I/O
+/// overlaps another's generation.
+fn startConnection(allocator: std.mem.Allocator, io: std.Io, accepted_stream: std.Io.net.Stream) void {
+    if (active_conn_threads.load(.acquire) >= MAX_CONNECTIONS) {
+        var conn: Conn = undefined;
+        conn.init(accepted_stream, io);
+        defer conn.stream.close(io);
+        conn.retry_after = true;
+        @import("errors.zig").sendErrorResponse(allocator, &conn, "503 Service Unavailable", "server_overloaded", "Too many connections; retry shortly", 503) catch {};
+        return;
+    }
+    const args = allocator.create(ConnThreadArgs) catch |err| {
+        log.err("conn thread args alloc failed: {}\n", .{err});
+        accepted_stream.close(io);
+        return;
+    };
+    args.* = .{
+        .allocator = allocator,
+        .accepted_stream = accepted_stream,
+        .io = io,
+    };
+    // Count the thread before spawning so the shutdown drain can't miss a
+    // thread that's about to start; the thread decrements on return.
+    _ = active_conn_threads.fetchAdd(1, .acq_rel);
+    const conn_thread = std.Thread.spawn(.{}, handleConnectionThread, .{args}) catch |err| {
+        log.err("spawn conn thread failed: {}\n", .{err});
+        _ = active_conn_threads.fetchSub(1, .acq_rel);
+        accepted_stream.close(io);
+        allocator.destroy(args);
+        return;
+    };
+    conn_thread.detach();
+}
+
 pub fn serve(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -428,6 +479,7 @@ pub fn serve(
     //    Transformer/vision/drafter load, JIT compile, and warmup before
     //    `Scheduler.init` returns. From this point on, mlx ops are bound
     //    to the inference thread's GPU stream.
+    raiseFileLimit();
     // Bound before the startup load, which can take minutes (a first Neural Engine compile):
     // until it ends, `StartupResponder` answers in place of the accept loop below.
     const ip_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = parseIp4(host) orelse return error.InvalidHost, .port = port } };
@@ -683,34 +735,7 @@ pub fn serve(
             continue;
         };
 
-        // When the scheduler is engaged AND the model is pure-attention,
-        // Spawn a per-connection thread so HTTP I/O for one request can
-        // overlap with another request's generation. mlx ops (forward
-        // passes, eval, etc.) live exclusively on the scheduler's inference
-        // thread, so the connection thread NEVER touches `xfm.s` directly —
-        // it parses HTTP, encodes the prompt, calls `scheduler.submit`,
-        // reads tokens via `slot.waitNext`, and writes the response.
-        const args = allocator.create(ConnThreadArgs) catch |err| {
-            log.err("conn thread args alloc failed: {}\n", .{err});
-            accepted_stream.close(io);
-            continue;
-        };
-        args.* = .{
-            .allocator = allocator,
-            .accepted_stream = accepted_stream,
-            .io = io,
-        };
-        // Count the thread before spawning so the shutdown drain can't miss a
-        // thread that's about to start; the thread decrements on return.
-        _ = active_conn_threads.fetchAdd(1, .acq_rel);
-        const conn_thread = std.Thread.spawn(.{}, handleConnectionThread, .{args}) catch |err| {
-            log.err("spawn conn thread failed: {}\n", .{err});
-            _ = active_conn_threads.fetchSub(1, .acq_rel);
-            accepted_stream.close(io);
-            allocator.destroy(args);
-            continue;
-        };
-        conn_thread.detach();
+        startConnection(allocator, io, accepted_stream);
     }
 
     // Shutdown ordering (prevents a SIGSEGV in Scheduler.complete): the accept
@@ -1007,4 +1032,35 @@ test "model queue: a drain timeout waits for the inference loop's persistence st
     try testing.expect(sch.shutdown.load(.acquire));
     try testing.expect(sch.inference_done.load(.acquire));
     try testing.expectEqual(1, active_conn_threads.load(.acquire));
+}
+
+test "past the connection cap a client is told to retry instead of getting a thread" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    active_conn_threads.store(MAX_CONNECTIONS, .release);
+    defer active_conn_threads.store(0, .release);
+    startConnection(testing.allocator, testing.io, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } });
+    _ = std.c.shutdown(sv[1], 1);
+    var buf: [1024]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.recv(sv[1], buf[len..].ptr, buf.len - len, 0);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    try testing.expect(std.mem.startsWith(u8, buf[0..len], "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, buf[0..len], "\r\nRetry-After: ") != null);
+    try testing.expect(std.mem.indexOf(u8, buf[0..len], "Too many connections") != null);
+    try testing.expectEqual(MAX_CONNECTIONS, active_conn_threads.load(.acquire));
+}
+
+test "a server started with macOS's 256 descriptors raises its limit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const saved = try std.posix.getrlimit(.NOFILE);
+    defer std.posix.setrlimit(.NOFILE, saved) catch {};
+    try std.posix.setrlimit(.NOFILE, .{ .cur = 256, .max = saved.max });
+    raiseFileLimit();
+    try testing.expectEqual(@min(saved.max, 4096), (try std.posix.getrlimit(.NOFILE)).cur);
 }

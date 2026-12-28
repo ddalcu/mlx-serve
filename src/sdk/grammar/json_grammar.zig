@@ -84,7 +84,10 @@ fn isWs(b: u8) bool {
 const StringPhase = enum { content, after_backslash, unicode_hex };
 
 const StringState = struct {
-    byte_count: u32 = 0,
+    /// Characters typed: the unit `minLength`/`maxLength` count.
+    chars: u32 = 0,
+    /// Continuation bytes the character being typed still needs.
+    pending: u2 = 0,
     phase: StringPhase = .content,
     hex_remaining: u3 = 0,
 };
@@ -143,6 +146,7 @@ const EnumState = struct {
     lo: u32,
     hi: u32,
     byte_count: u32,
+    can_end: bool = false,
 };
 
 const KeywordState = struct {
@@ -204,14 +208,21 @@ pub const Grammar = struct {
         return self.dead;
     }
 
-    /// True once the root value has been fully parsed. (Trailing whitespace allowed.)
+    /// True when the root value can end at this byte.
     pub fn isComplete(self: *const Grammar) bool {
-        return self.stack.items.len == 1 and self.stack.items[0].sub == .accepted;
+        if (self.stack.items.len != 1) return false;
+        return switch (self.topConst().sub) {
+            .accepted => true,
+            .in_number => |n| numberCanEnd(n.phase),
+            .in_enum => |e| e.can_end,
+            else => false,
+        };
     }
 
-    /// Bytes still admissible in the string body the next byte lands in
+    /// Characters still admissible in the string body the next byte lands in
     /// (content phase, no escape in flight): `maxLength` minus what was typed,
-    /// or `maxInt` when unbounded. Null in every other state.
+    /// or `maxInt` when unbounded. Null in every other state, and while the last
+    /// character `maxLength` admits is still arriving.
     pub fn stringBodyRoom(self: *const Grammar) ?u32 {
         if (self.dead) return null;
         const frame = self.topConst();
@@ -221,7 +232,8 @@ pub const Grammar = struct {
         };
         if (s.phase != .content) return null;
         const max = frame.schema.str_max_len orelse return std.math.maxInt(u32);
-        return max -| s.byte_count;
+        if (s.pending > 0 and s.chars >= max) return null;
+        return max -| s.chars;
     }
 
     /// Bitset of bytes that would be accepted by the grammar in its current state.
@@ -463,30 +475,39 @@ fn stepString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
 
     switch (s.phase) {
         .content => {
+            const full = if (schema.str_max_len) |max| s.chars >= max else false;
             if (byte == '"') {
-                if (schema.str_min_len) |min| if (s.byte_count < min) return .reject;
+                // At maxLength the character in flight finishes before the string closes.
+                if (full and s.pending > 0) return .reject;
+                if (schema.str_min_len) |min| if (s.chars < min) return .reject;
                 try popAccepted(g);
                 return .consumed;
             }
             if (byte == '\\') {
                 // Every escape adds one to the length: at maxLength none can
                 // finish and the mask would come back empty. `"` is the way out.
-                if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
+                if (full) return .reject;
                 s.phase = .after_backslash;
                 g.top().sub = .{ .in_string = s };
                 return .consumed;
             }
             if (byte < 0x20) return .reject;
-            if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
-            s.byte_count += 1;
+            const continuation = byte & 0xC0 == 0x80;
+            if (full and !(continuation and s.pending > 0)) return .reject;
+            if (continuation) {
+                s.pending -|= 1;
+            } else {
+                s.chars += 1;
+                s.pending = @intCast((std.unicode.utf8ByteSequenceLength(byte) catch 1) - 1);
+            }
             g.top().sub = .{ .in_string = s };
             return .consumed;
         },
         .after_backslash => {
             switch (byte) {
                 '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {
-                    if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
-                    s.byte_count += 1;
+                    if (schema.str_max_len) |max| if (s.chars >= max) return .reject;
+                    s.chars += 1;
                     s.phase = .content;
                     g.top().sub = .{ .in_string = s };
                     return .consumed;
@@ -505,8 +526,8 @@ fn stepString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             if (!ok) return .reject;
             s.hex_remaining -= 1;
             if (s.hex_remaining == 0) {
-                if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
-                s.byte_count += 1;
+                if (schema.str_max_len) |max| if (s.chars >= max) return .reject;
+                s.chars += 1;
                 s.phase = .content;
             }
             g.top().sub = .{ .in_string = s };
@@ -589,12 +610,15 @@ fn stepNumber(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     return .consumed;
 }
 
+fn numberCanEnd(phase: NumberPhase) bool {
+    return switch (phase) {
+        .leading_zero, .int_digits, .frac_digits, .exp_digits => true,
+        .after_minus, .after_dot, .after_exp, .after_exp_sign => false,
+    };
+}
+
 fn numberEndAndReplay(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
-    const phase = g.top().sub.in_number.phase;
-    switch (phase) {
-        .after_minus, .after_dot, .after_exp, .after_exp_sign => return .reject,
-        else => {},
-    }
+    if (!numberCanEnd(g.top().sub.in_number.phase)) return .reject;
     try popAccepted(g);
     return .{ .replay = byte };
 }
@@ -621,12 +645,25 @@ fn narrowEnum(g: *Grammar, e: EnumState, byte: u8) std.mem.Allocator.Error!StepR
     const values = g.top().schema.enum_values;
     const next: NextByte = .{ .at = e.byte_count, .byte = byte };
     const run = std.sort.equalRange(schema_mod.EnumValue, values[e.lo..e.hi], next, NextByte.order);
-    if (run[0] == run[1]) return .reject;
+    if (run[0] == run[1]) {
+        if (!e.can_end) return .reject;
+        try popAccepted(g);
+        return .{ .replay = byte };
+    }
     const lo = e.lo + @as(u32, @intCast(run[0]));
+    const hi = e.lo + @as(u32, @intCast(run[1]));
     const byte_count = e.byte_count + 1;
-    g.top().sub = .{ .in_enum = .{ .lo = lo, .hi = e.lo + @as(u32, @intCast(run[1])), .byte_count = byte_count } };
-    // A value typed in full heads the run.
-    if (values[lo].json.len == byte_count) try popAccepted(g);
+    // An exact match sorts before its extensions (1 before 10).
+    if (values[hi - 1].json.len == byte_count) {
+        try popAccepted(g);
+    } else {
+        g.top().sub = .{ .in_enum = .{
+            .lo = lo,
+            .hi = hi,
+            .byte_count = byte_count,
+            .can_end = values[lo].json.len == byte_count,
+        } };
+    }
     return .consumed;
 }
 
@@ -919,6 +956,58 @@ test "grammar enforces enum values" {
     }
 }
 
+test "numeric enum allows both a complete value and its extensions" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"array","items":{"enum":[100,1,10]}}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    try feed(&g, "[1");
+    const mask = try g.allowedBytes();
+    try testing.expect(mask.contains('0'));
+    try testing.expect(mask.contains(','));
+    try testing.expect(mask.contains(']'));
+    try testing.expect(!mask.contains('2'));
+    try feed(&g, ",10 ,100,1]");
+    try testing.expect(g.isComplete());
+}
+
+test "root numeric enum can stop at a prefix or continue" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"enum":[1,123]}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    try feed(&g, "1");
+    try testing.expect(g.isComplete());
+    try feed(&g, "2");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "3");
+    try testing.expect(g.isComplete());
+}
+
+test "root number is complete after a digit" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"number"}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    try feed(&g, "-");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "1");
+    try testing.expect(g.isComplete());
+    try feed(&g, ".");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "5");
+    try testing.expect(g.isComplete());
+}
+
 test "grammar accepts array of integers" {
     var schema = try parseSchema(testing.allocator,
         \\{"type":"array","items":{"type":"integer"}}
@@ -988,7 +1077,7 @@ test "grammar respects minLength and maxLength" {
 
 test "a string at maxLength admits its closing quote and no escape" {
     // A `\` at maxLength opens an escape no character can finish, so the mask
-    // comes back empty. maxLength counts raw bytes and whole escapes, one each.
+    // comes back empty. maxLength counts characters, a whole escape being one.
     const max3 =
         \\{"type":"string","maxLength":3}
     ;
@@ -999,7 +1088,7 @@ test "a string at maxLength admits its closing quote and no escape" {
         .{ .schema = max3, .prefix = "\"abc", .byte = '\\', .ok = false },
         .{ .schema = max3, .prefix = "\"abc", .byte = '"', .ok = true },
         .{ .schema = max3, .prefix = "\"ab\\u00e9", .byte = '\\', .ok = false },
-        .{ .schema = max3, .prefix = "\"a\xc3\xa9", .byte = '\\', .ok = false },
+        .{ .schema = max3, .prefix = "\"ab\xc3\xa9", .byte = '\\', .ok = false },
         // One unit short, an escape still finishes.
         .{ .schema = max3, .prefix = "\"ab", .byte = '\\', .ok = true },
         .{ .schema = max3, .prefix = "\"ab\\", .byte = 'n', .ok = true },
@@ -1347,4 +1436,46 @@ test "a value whose schema names no type accepts any object" {
     defer g.deinit();
     try feed(&g, "{\"meta\":{\"k\":[1,{\"x\":null}]}}");
     try testing.expect(g.isComplete());
+}
+
+test "maxLength counts characters and never cuts one" {
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":3}");
+    defer schema.deinit();
+    {
+        var g = try Grammar.init(testing.allocator, &schema);
+        defer g.deinit();
+        try feed(&g, "\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\"");
+        try testing.expect(g.isComplete());
+    }
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "\"ab\xe6");
+    // Inside the third character only the bytes that finish it are left.
+    var mask = try g.allowedBytes();
+    try testing.expect(mask.contains(0x97));
+    for ("\"\\cx\xe6") |b| try testing.expect(!mask.contains(b));
+    try feed(&g, "\x97\xa5");
+    mask = try g.allowedBytes();
+    try testing.expect(mask.contains('"'));
+    for ("x\\\x97\xe6") |b| try testing.expect(!mask.contains(b));
+}
+
+test "an object that declares no properties accepts any keys" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"meta":{"type":"object"},"none":{"type":"object","additionalProperties":false},"empty":{"type":"object","properties":{}}},"required":["meta","none","empty"]}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{\"meta\":{\"a\":1},\"none\":{");
+    try testing.expectError(error.GrammarRejected, feed(&g, "\"a\""));
+    var declared_empty = try Grammar.init(testing.allocator, &schema);
+    defer declared_empty.deinit();
+    // `"properties":{}` says there are none.
+    try feed(&declared_empty, "{\"meta\":{},\"none\":{},\"empty\":{");
+    try testing.expectError(error.GrammarRejected, feed(&declared_empty, "\"a\""));
+    var closed = try Grammar.init(testing.allocator, &schema);
+    defer closed.deinit();
+    // The object that declares properties stays strict.
+    try testing.expectError(error.GrammarRejected, feed(&closed, "{\"other\""));
 }

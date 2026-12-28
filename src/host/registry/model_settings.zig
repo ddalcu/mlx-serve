@@ -575,6 +575,11 @@ pub const Cache = struct {
         return if (v == .null) .none else AblationSetting.fromJson(v);
     }
 
+    /// `parses`, for a caller holding another lock.
+    pub fn version(self: *const Cache) u32 {
+        return @atomicLoad(u32, &self.parses, .acquire);
+    }
+
     /// Re-read the file if it changed; lookups call it, and a caller that must
     /// not do I/O later (under another lock) can call it first.
     pub fn refreshNow(self: *Cache, io: std.Io) void {
@@ -604,7 +609,7 @@ pub const Cache = struct {
         self.unreadable = false;
         if (!changed) return;
         self.stamp = stamp;
-        self.parses +%= 1;
+        _ = @atomicRmw(u32, &self.parses, .Add, 1, .release);
         self.settings.deinit();
         self.settings = next;
         self.has_request_limits.store(self.settings.hasRequestLimits(), .release);

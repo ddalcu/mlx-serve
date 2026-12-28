@@ -47,10 +47,83 @@ pub fn readLlamaTag(b: *std.Build) ?[]const u8 {
     return if (trimmed.len == 0) null else b.dupe(trimmed);
 }
 
-/// `CFBundleShortVersionString` out of the checked-in app/Info.plist — the one
-/// place the current CalVer is committed (app/build.sh stamps it on every real
-/// build). Read at configure time so a plain `zig build` reports the same
-/// version the last shipped build did, instead of a made-up literal.
+/// Benchmarks need to distinguish commits between releases. Keep the revision in the
+/// CLI and startup logs so API clients and plugin kit filenames retain the release number.
+pub const Version = struct {
+    release: []const u8,
+    // Null for a stamped build, empty for source without Git metadata.
+    revision: ?[]const u8 = null,
+
+    pub fn resolve(b: *std.Build) Version {
+        if (b.option([]const u8, "version", "Version string")) |v| return .{ .release = v };
+
+        // Git tags, HEAD and tracked edits can change between incremental builds.
+        b.graph.poisonCache();
+        const fallback = readAppVersion(b) orelse "0.0.0-dev";
+        const root = buildRootHandle(b);
+        // An unpacked source archive can itself be inside someone else's repository.
+        root.access(b.graph.io, ".git", .{}) catch return .{ .release = fallback, .revision = "" };
+
+        // Match scripts/dev-version.sh. Git's * also matches letters and extra dots,
+        // so exclude those tags before Git chooses the nearest release.
+        const opts: std.Build.RunOptions = .{ .cwd = .{ .dir = root }, .stderr_behavior = .ignore };
+        const describe = b.runFallible(&.{
+            "git",       "describe",
+            "--tags",    "--long",
+            "--always",  "--abbrev=12",
+            "--match",   "v[0-9]*.[0-9]*.[0-9]*",
+            "--exclude", "v*[!0-9.]*",
+            "--exclude", "*.*.*.*",
+        }, opts);
+        const label = switch (describe) {
+            .success => |out| std.mem.trim(u8, out, " \t\r\n"),
+            else => return .{ .release = fallback, .revision = "" },
+        };
+
+        // build-mlx.sh patches the pinned submodules in place. A different pin still counts as an edit.
+        const diff = b.runFallible(&.{ "git", "diff", "--quiet", "--ignore-submodules=dirty", "HEAD", "--" }, opts);
+        const state: []const u8 = switch (diff) {
+            .success => "",
+            .bad_exit_code => |code| if (code == 1) "-dirty" else "-unknown",
+            else => "-unknown",
+        };
+
+        return fromGitDescription(b.fmt("{s}{s}", .{ label, state }), fallback);
+    }
+
+    // --long gives vYY.M.N-<distance>-g<sha> even at a tag. Without a tag, --always gives just <sha>.
+    fn fromGitDescription(description: []const u8, fallback: []const u8) Version {
+        const tag_and_distance, const revision = std.mem.cut(u8, description, "-g") orelse
+            return .{ .release = fallback, .revision = description };
+        return .{ .release = std.mem.sliceTo(tag_and_distance[1..], '-'), .revision = revision };
+    }
+
+    pub fn addDisplay(self: Version, b: *std.Build, exe: *std.Build.Module) void {
+        const opts = b.addOptions();
+        opts.addOption([]const u8, "value", self.display(b));
+        exe.addOptions("cli_version", opts);
+    }
+
+    pub fn display(self: Version, b: *std.Build) []const u8 {
+        const rev = self.revision orelse return self.release;
+        if (rev.len == 0) return b.fmt("{s} (source)", .{self.release});
+        return b.fmt("{s} (source {s})", .{ self.release, rev });
+    }
+};
+
+/// Only the host prints the source revision. Keep it out of the engine and plugin object cache keys.
+pub fn copyUnitImports(unit: *std.Build.Module, exe: *std.Build.Module, root: []const u8) void {
+    var it = exe.import_table.iterator();
+    while (it.next()) |e| {
+        const name = e.key_ptr.*;
+        if (std.mem.eql(u8, name, "cli_version") and !std.mem.eql(u8, root, "src/host_unit.zig")) continue;
+        unit.addImport(name, if (e.value_ptr.* == exe) unit else e.value_ptr.*);
+    }
+}
+
+/// The checked-in app/Info.plist supplies CFBundleShortVersionString as a fallback
+/// when Git cannot identify a release tag. Packaging stamps only the bundle copy,
+/// so the checked-in version can lag behind the latest release.
 pub fn readAppVersion(b: *std.Build) ?[]const u8 {
     const bytes = buildRootHandle(b).readFileAlloc(
         b.graph.io,
@@ -327,4 +400,14 @@ test "ReleaseFast test binaries strip by default and respect explicit symbols" {
     try std.testing.expectEqual(true, testStrip(.fast, null).?);
     try std.testing.expectEqual(false, testStrip(.fast, false).?);
     try std.testing.expectEqual(null, testStrip(.safe, null));
+}
+
+test "build config: source revisions stay out of the release used by the API and plugin kit" {
+    const tagged = Version.fromGitDescription("v26.12.6-12-g123456abcdef-dirty", "26.11.4");
+    try std.testing.expectEqualStrings("26.12.6", tagged.release);
+    try std.testing.expectEqualStrings("123456abcdef-dirty", tagged.revision.?);
+
+    const untagged = Version.fromGitDescription("123456abcdef", "26.11.4");
+    try std.testing.expectEqualStrings("26.11.4", untagged.release);
+    try std.testing.expectEqualStrings("123456abcdef", untagged.revision.?);
 }

@@ -31,6 +31,8 @@ const testing = @import("../../engines/mlx/kv/cache.zig").testing;
 const glp = @import("glp.zig");
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const CheckpointSink = @import("../../sdk/kv/cache_ops.zig").CheckpointSink;
+const MoeMlpWeights = @import("../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
+const routed_weights = @import("../../sdk/weights/routed.zig");
 const SSMCacheEntrySnapshot = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntrySnapshot;
 const ssmSnapshotDeinit = @import("../../engines/mlx/ssm/entry.zig").ssmSnapshotDeinit;
 const snapshotSsmLayer = @import("../../engines/mlx/ssm/checkpoint.zig").snapshotSsmLayer;
@@ -827,6 +829,19 @@ const LayerPassOpts = struct {
     pre2_inj: []mlx.mlx_array,
 };
 
+/// Reads experts `0..min(max_call_experts, num_experts)` of a streamed layer ahead of its attention. Returns the source
+/// when a read was queued, for the caller to settle on an early error.
+fn prefetchGroup0(self: *const Trunk, mw: *const MoeMlpWeights, num_experts: usize) !?routed_weights.Routed {
+    const sm = (try self.streamedMoeOf(mw)) orelse return null;
+    const st = sm.streamed orelse return null;
+    const pf = st.routed.prefetch_fn orelse return null;
+    const k0: usize = @min(routed_weights.max_call_experts, num_experts);
+    var g0: [routed_weights.max_call_experts]u16 = undefined;
+    for (0..k0) |ei| g0[ei] = @intCast(ei);
+    try pf(st.routed.ctx, st.layer, g0[0..k0]).get();
+    return st.routed;
+}
+
 /// Single shared layer loop for both chunked (`nc == 1`) and layer-major multi-chunk (`nc >= 1`) forwards.
 /// Stateful ops (`PLE`, `GDN`, `QSA`) execute sequentially per chunk; the stateless MLP runs once per layer across
 /// all chunks concatenated so streamed experts are read from SSD once per super-chunk.
@@ -854,6 +869,13 @@ fn runQwen4LayerPass(
         const li: u32 = @intCast(layer_idx);
         const lw = &ml[layer_idx];
         const entry = &opts.entries[layer_idx];
+
+        // Overlap group 0's SSD reads with PLE/GDN/QSA.
+        var prefetched_routed: ?routed_weights.Routed = null;
+        errdefer if (prefetched_routed) |sr| sr.settle() catch {};
+        if (opts.super_len >= LAYER_MAJOR_PREFETCH_MIN_TOKS and lw.mlp == .moe) {
+            prefetched_routed = try prefetchGroup0(self, &lw.mlp.moe, cfg.num_experts);
+        }
 
         for (0..nc) |ci| {
             const len_c = lens[ci];
@@ -941,6 +963,7 @@ fn runQwen4LayerPass(
         defer _ = mlx.mlx_array_free(all_mlp);
         // Materialize and settle streamed slot reads immediately so the next layer's fetch cannot overwrite lazy views.
         if (multi and self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{all_mlp});
+        prefetched_routed = null;
         if (opts.prof) |pr| try pr.lap(all_mlp, .mlp);
         if (!multi and layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
             Qwen4Trace.set(&tr.mixed_mlp, opts.pre2_mixed[0]);
@@ -1017,6 +1040,9 @@ const LAYER_MAJOR_SUPER_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
 /// Rows fed to `hcReadPending` + `lmHeadProject` for a last-row prompt, matching `kda_hybrid.head_tail_rows` so the
 /// quantized head takes its prompt (`qmm`) kernel rather than single-row `qmv`.
 const LAYER_MAJOR_HEAD_TAIL_ROWS: c_int = 32;
+/// Narrowest super-chunk that reads experts `0..max_call_experts` ahead of attention. Its first fetch (the lowest routed
+/// ids) rarely matches them exactly: the reads are then waited out, and only rows still holding a routed expert are reused.
+const LAYER_MAJOR_PREFETCH_MIN_TOKS: u64 = 4096;
 
 /// Layer-major multi-chunk prefill for streamed MoE prompts: runs each layer across all chunks in a super-chunk
 /// before advancing to the next layer. PLE, GDN, and QSA attention execute sequentially per chunk (preserving exact
