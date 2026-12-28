@@ -719,7 +719,7 @@ pub fn wireOf(link: *const Link) wire.Link {
 }
 
 const WireOps = struct {
-    const vt: wire.Link.VTable = .{ .send_op = sendOp_, .recv_op = recvOp_, .send_now = sendNow_, .recv_now = recvNow_ };
+    const vt: wire.Link.VTable = .{ .send_op = sendOp_, .recv_op = recvOp_, .send_now = sendNow_, .recv_now = recvNow_, .drop = drop_ };
 
     fn of(ctx: *const anyopaque) *const Link {
         return @ptrCast(@alignCast(ctx));
@@ -736,7 +736,20 @@ const WireOps = struct {
     fn recvNow_(ctx: *const anyopaque, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) anyerror!mlx.mlx_array {
         return recvNow(of(ctx), shape, dtype, src);
     }
+    fn drop_(ctx: *const anyopaque) void {
+        log.err("[dist] a step failed halfway: ending the workers that wait in it\n", .{});
+        endByBell(of(ctx));
+    }
 };
+
+/// Ends every worker through its bell: one that waits in a collective reads no message.
+fn endByBell(link: *const Link) void {
+    if (comptime builtin.os.tag == .macos) {
+        for (link.bells) |bell| if (bell.open()) {
+            _ = std.c.shutdown(bell.fd, 2);
+        };
+    }
+}
 
 /// Next rank clockwise in an N-rank ring (`(rank + 1) % size`; equals `1 - rank` for a pair).
 pub fn ringNext(rank: u32, size: u32) u32 {
@@ -1136,11 +1149,7 @@ pub const Peer = struct {
         self.ready = false;
         if (!self.endsByBell()) return;
         log.err("[dist] tensor protocol failed, restart the group\n", .{});
-        if (comptime builtin.os.tag == .macos) {
-            for (self.link.bells) |bell| if (bell.open()) {
-                _ = std.c.shutdown(bell.fd, 2);
-            };
-        }
+        endByBell(&self.link);
     }
 
     /// A pair's worker (rank 1).
@@ -2250,6 +2259,21 @@ fn tpBatchState(body: []const i32, states: usize, k: usize) struct { gen: u64, p
     const e = body[5 * k ..][0..5];
     const ids: [*]const u32 = @ptrCast(body.ptr + at);
     return .{ .gen = joined(e[0], e[1]), .p0 = @intCast(joined(e[2], e[3])), .ids = ids[0..@intCast(e[4])] };
+}
+
+test "dist: dropping a plugin's link ends each worker through its bell" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    var link: Link = .{ .group = undefined, .rank = 0, .size = 2 };
+    link.bells[1] = .{ .fd = sv[0] };
+    const worker: Bell = .{ .fd = sv[1] };
+    try std.testing.expect(!worker.gone());
+    wireOf(&link).drop();
+    try std.testing.expect(worker.gone());
 }
 
 test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its next receive" {

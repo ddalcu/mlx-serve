@@ -2315,7 +2315,7 @@ pub const Model = struct {
     /// only ever set by the profile ladder in `generate`).
     ablate: Ablate,
     /// Set for a job whose steps are split with a cluster worker (`h3_split`).
-    split: ?*const h3_split.RowSplit = null,
+    split: ?*h3_split.RowSplit = null,
     /// A VSA student's tile plan for the current run (`h3_vsa`).
     vsa: ?*const h3_vsa.Plan = null,
 
