@@ -1476,7 +1476,7 @@ extension ServerOptions {
             needsRestart: true),
         "enableSplash": .init(
             title: "Use Splash engine (Metal 4 + DFlash2)",
-            explainer: "Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off to run everything on MLX.",
+            explainer: "Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off and Automatic models use MLX instead.",
             needsRestart: true),
         "mlxGguf": .init(
             title: "Serve GGUF files on MLX (experimental)",

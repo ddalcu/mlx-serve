@@ -731,7 +731,7 @@
 "Serves every other .gguf file. Its own kernels and KV layout, so the MLX rows do not apply." = "运行其余所有 .gguf 文件。使用自己的内核和 KV 布局，MLX 的选项对其无效。";
 "Serve GGUF files on MLX (experimental)" = "在 MLX 上运行 GGUF 文件（实验性）";
 "Use Splash engine (Metal 4 + DFlash2)" = "使用 Splash 引擎（Metal 4 + DFlash2）";
-"Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off to run everything on MLX." = "在运行 macOS 26.4 及以上的 M3 及更新 Mac 上使用 Splash 运行受支持的模型（Qwen4、Qwen3.8、Qwen3.6、Muse Glimmer、Inkling、Flint）。关闭后将全部使用 MLX 运行。";
+"Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off and Automatic models use MLX instead." = "在运行 macOS 26.4 及以上的 M3 及更新 Mac 上使用 Splash 运行受支持的模型（Qwen4、Qwen3.8、Qwen3.6、Muse Glimmer、Inkling、Flint）。关闭后，设为“自动”的模型改用 MLX 运行。";
 "Metal 4 + DFlash2 engine for Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, and Flint on M3+ (macOS 26.4+)." = "面向 M3 及更新芯片（macOS 26.4 及以上）的 Metal 4 + DFlash2 引擎，支持 Qwen4、Qwen3.8、Qwen3.6、Muse Glimmer、Inkling 与 Flint。";
 "Splash (Metal 4)" = "Splash（Metal 4）";
 "GGUF file-format version the engine reads." = "引擎读取的 GGUF 文件格式版本。";

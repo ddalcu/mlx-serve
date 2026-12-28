@@ -2054,7 +2054,7 @@
 "Serves every other .gguf file. Its own kernels and KV layout, so the MLX rows do not apply." = "그 밖의 모든 .gguf 파일을 실행합니다. 자체 커널과 KV 레이아웃을 쓰므로 MLX 항목은 적용되지 않습니다.";
 "Serve GGUF files on MLX (experimental)" = "MLX에서 GGUF 파일 실행(실험적)";
 "Use Splash engine (Metal 4 + DFlash2)" = "Splash 엔진 사용(Metal 4 + DFlash2)";
-"Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off to run everything on MLX." = "macOS 26.4 이상이 설치된 M3 이상 Mac에서 지원 모델(Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint)을 Splash로 실행합니다. 끄면 모든 모델을 MLX로 실행합니다.";
+"Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off and Automatic models use MLX instead." = "macOS 26.4 이상이 설치된 M3 이상 Mac에서 지원 모델(Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint)을 Splash로 실행합니다. 끄면 자동으로 설정된 모델은 대신 MLX를 사용합니다.";
 "Metal 4 + DFlash2 engine for Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, and Flint on M3+ (macOS 26.4+)." = "M3 이상(macOS 26.4 이상)에서 Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint를 실행하는 Metal 4 + DFlash2 엔진입니다.";
 "Splash (Metal 4)" = "Splash (Metal 4)";
 "Open %@ in Decisions" = "의사결정에서 %@ 열기";
