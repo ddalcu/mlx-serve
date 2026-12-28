@@ -6,6 +6,9 @@
 - **Security: your saved provider keys can no longer be spent from the network** on a server without an API key, and secrets no longer appear in the process list.
 - **Behind a reverse proxy on the same machine, clients now need the API key** and get none of the local-only privileges.
 - **Stalled or crawling connections are dropped**, at most 512 are served at once, and the Agent Sandbox reaches the model without exposing it to the network.
+- **Tool calls and streaming with tools are more reliable:** a thought that only mentions a tag like `<tool_call>` no longer stalls the reply, Gemma 4 direct answers stream as they are written, arguments containing `<parameter=` are no longer cut off, and the text `null` stays text.
+- **Structured output** counts `maxLength` in characters, accepts a `pattern` it cannot enforce instead of failing, and lets a bare object hold data.
+- **Responses API:** a turn's text and parallel tool calls replay as one assistant turn, and an empty tool result reaches the model as empty rather than `None`.
 - **Tool calls no longer arrive with empty arguments** on Qwen3.5-style models at default settings (a regression since the last release).
 - **One request that fails while several are being read together no longer breaks the replies already streaming.**
 - **Vulkan (Linux): mixture-of-experts models route with MLX's own ops**, matching the other backends' numbers.
