@@ -386,8 +386,41 @@ test "nemochonk experts: the sorted preference past the runs window is for quant
     try std.testing.expect(!sortPastRuns(8, false, false, true, true));
 }
 
+test "nemochonk router selects by biased score or logit but weights by unbiased sigmoid" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const ops = @import("../../mlx/ops.zig");
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    var sc = Scope.init(std.testing.allocator, s);
+    defer sc.deinit();
+    var gate: [512]f32 = @splat(0);
+    @memset(gate[64..70], 20);
+    var bias: [512]f32 = @splat(0);
+    @memset(bias[32..43], 0.75);
+    const w: weights.MoeWeights = .{
+        .gate_f32_t = try g.fromSlice(f32, &gate, &.{ 1, 512 }),
+        .router_biases = try g.fromSlice(f32, &bias, &.{512}),
+    };
+    const x = try g.fromSlice(f32, &.{1}, &.{ 1, 1 });
+    const scale: f32 = 3.16;
+    var cfg: config.Config = .{ .num_experts = 512, .num_experts_per_tok = 10, .routed_scaling_factor = scale };
+    const nano = try route(&sc, &cfg, &w, x);
+    try ops.expectBitEqual(nano.ids, try g.fromSlice(u32, &.{ 32, 33, 34, 35, 36, 37, 38, 39, 40, 41 }, &.{ 1, 10 }));
+    const equal: [10]f32 = @splat(@as(f32, 0.1) * scale);
+    try ops.expectBitEqual(nano.weights, try g.fromSlice(f32, &equal, &.{ 1, 10 }));
+
+    cfg.router_bias_space = .logit;
+    const flash = try route(&sc, &cfg, &w, x);
+    try ops.expectBitEqual(flash.ids, try g.fromSlice(u32, &.{ 64, 65, 66, 67, 68, 69, 32, 33, 34, 35 }, &.{ 1, 10 }));
+    var mixed: [10]f32 = @splat(scale / 16);
+    @memset(mixed[0..6], scale / 8);
+    try ops.expectBitEqual(flash.weights, try g.fromSlice(f32, &mixed, &.{ 1, 10 }));
+}
+
 test "nemochonk Nano fused router preserves ordered ids and FP32 weights across decode, verify, and 24-user widths" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const saved = router_kernel.moe_router_fused_override;
     defer router_kernel.moe_router_fused_override = saved;
     const s = mlx.gpuStream();
