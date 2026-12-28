@@ -12,6 +12,7 @@ const env = @import("../../env.zig");
 const build_options = @import("build_options");
 const abi = @import("../../abi/engine.zig");
 const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
+const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const log = @import("../../sdk/util/log.zig");
 const book_mod = @import("../own_thread/book.zig");
 const TokenTable = @import("../own_thread/token_table.zig").TokenTable;
@@ -79,7 +80,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             caps: abi.Caps,
             eos: []u32,
             tokens: TokenTable,
-            file_bytes: u64,
+            held_bytes: u64,
             thread: std.Thread = undefined,
             batched_logged: bool = false,
             startup_buf: [96]u8 = undefined,
@@ -142,14 +143,28 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             return @ptrCast(@alignCast(e));
         }
 
-        fn fileBytes(path: []const u8) u64 {
-            const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return 0;
-            return st.size;
+        /// What the engine holds: the GGUF (every shard) and the KV of each sequence's `n_ctx` cells. llama.cpp
+        /// names no KV size, so the header's geometry gives it.
+        fn heldBytes(path: []const u8, n_ctx: u32, s: load.Settings) u64 {
+            const weights = gguf_files.ggufBytes(io, path);
+            var info = engine_pick.readFromFile(io, gpa, path) catch return weights;
+            defer info.deinit(gpa);
+            const head = if (info.key_length > 0) info.key_length else info.headDim();
+            const heads = if (info.head_count_kv > 0) info.head_count_kv else info.head_count;
+            const cells = @as(u64, n_ctx) * std.math.clamp(s.seqs, 1, load.max_seqs);
+            const values = cells *| info.block_count *| heads *| head;
+            // ggml packs 32 values as 34 bytes (Q8_0) or 18 (Q4_0); K and V alike.
+            const one_side = switch (s.kv_quant) {
+                .off => values *| 2,
+                .q8 => values / 32 *| 34,
+                .q4 => values / 32 *| 18,
+            };
+            return weights +| 2 *| one_side;
         }
 
-        /// The GGUF, as the scheduler's preflight bills it: llama.cpp does not expose its KV ahead of a context.
         fn loadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
-            bytes.* = fileBytes(abi.items(u8, o.model_dir));
+            const settings = parseSettings(abi.items(u8, o.settings_json)) catch load.Settings{}; // `open` refuses them
+            bytes.* = heldBytes(abi.items(u8, o.model_dir), if (o.context > 0) o.context else default_context, settings);
             return .{};
         }
 
@@ -198,7 +213,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                 },
                 .eos = try eos.toOwnedSlice(gpa),
                 .tokens = tokens,
-                .file_bytes = fileBytes(path),
+                .held_bytes = heldBytes(path, n_ctx, settings),
             };
             errdefer gpa.free(st.eos);
             st.thread = try std.Thread.spawn(.{}, work, .{st});
@@ -245,10 +260,10 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             state(e).book.status(out);
         }
 
-        /// What props has always shown for llama.cpp: the GGUF (its allocations sit outside MLX, KV unexposed).
+        /// llama.cpp's allocations sit outside MLX: the bill of `heldBytes`.
         fn memory(e: *anyopaque, out: *abi.Memory) callconv(.c) void {
             const st = state(e);
-            out.* = .{ .active = st.file_bytes, .cache = 0, .peak = st.file_bytes };
+            out.* = .{ .active = st.held_bytes, .cache = 0, .peak = st.held_bytes };
         }
 
         fn tokenize(e: *anyopaque, text: abi.Str, specials: bool, out: [*]u32, cap: usize) callconv(.c) usize {
@@ -554,6 +569,39 @@ fn openFake(path: []const u8, settings: []const u8, info: *abi.Info) !*anyopaque
     const o: abi.Open = .{ .model_dir = abi.span(u8, path), .model_type = .{}, .config_json = .{}, .context = 0, .max_concurrent = 8, .memory_budget = 0, .settings_json = abi.span(u8, settings), .options_json = .{}, .host = &host };
     var v: abi.Verdict = .{};
     return Fake.table.open(&o, info, &v) orelse error.Open;
+}
+
+test "llama adapter: the bill and residency are every shard and every sequence's KV" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header = try engine_pick.buildHeader(testing.allocator, &.{
+        .{ .key = "general.architecture", .value = .{ .str = "qwen3" } },
+        .{ .key = "qwen3.block_count", .value = .{ .u32_v = 2 } },
+        .{ .key = "qwen3.embedding_length", .value = .{ .u32_v = 64 } },
+        .{ .key = "qwen3.attention.head_count", .value = .{ .u32_v = 4 } },
+        .{ .key = "qwen3.attention.head_count_kv", .value = .{ .u32_v = 2 } },
+    });
+    defer testing.allocator.free(header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "M-00001-of-00002.gguf", .data = header });
+    try tmp.dir.writeFile(io, .{ .sub_path = "M-00002-of-00002.gguf", .data = "0123456789" });
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = root[0..try tmp.dir.realPath(io, &root)];
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, "{s}/M-00001-of-00002.gguf", .{dir});
+
+    var info: abi.Info = undefined;
+    const e = try openFake(path, "{\"seqs\":2,\"mtp_drafts\":0}", &info);
+    defer Fake.table.close(e);
+    var mem: abi.Memory = .{};
+    Fake.table.memory(e, &mem);
+    // 2 sequences x 8192 cells x 2 blocks x 2 KV heads x 16 wide, K and V at 2 bytes.
+    try testing.expectEqual(header.len + 10 + 2 * 8192 * 2 * 2 * 16 * 2 * 2, mem.active);
+
+    const host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
+    const o: abi.Open = .{ .model_dir = abi.span(u8, path), .model_type = .{}, .config_json = .{}, .context = 4096, .max_concurrent = 1, .memory_budget = 0, .settings_json = abi.span(u8, "{\"seqs\":1,\"kv_quant\":\"q8\"}"), .options_json = .{}, .host = &host };
+    var need: u64 = 0;
+    try testing.expectEqual(abi.Verdict.Code.ok, Fake.table.load_bytes(&o, &need).code);
+    try testing.expectEqual(header.len + 10 + 4096 * 2 * 2 * 16 / 32 * 34 * 2, need);
 }
 
 test "llama adapter: an EOG id ends a request unemitted; a follow-up reuses its sequence's prefix; Info" {
