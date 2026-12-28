@@ -25,7 +25,8 @@ pub fn refusalMessage(buf: []u8) []const u8 {
     const fix = switch (r.kind) {
         .ane => "Use a GPU model for that.",
         .mlx => "Use a GGUF model for that.",
-        .splash => splash_to_mlx,
+        // MLX does not serve logit_bias either.
+        .splash => if (std.mem.eql(u8, r.cap, "logit_bias")) "Use a GGUF model for that." else splash_to_mlx,
         else => "Use an MLX model for that.",
     };
     return std.fmt.bufPrint(buf, "This model runs on {s}, which does not serve {s}. {s}", .{ served_mod.displayName(r.kind), feature(r.cap), fix }) catch
@@ -71,7 +72,6 @@ test "refusalMessage: a Splash model says how to use MLX instead" {
         .{ "grammar", "structured output (response_format, grammars)" },
         .{ "tool_gate", "forced tool calls (tool_choice)" },
         .{ "logprobs", "logprobs" },
-        .{ "logit_bias", "logit_bias" },
         .{ "think_budget", "a reasoning budget" },
         .{ "video", "video input" },
         .{ "audio", "audio input" },
@@ -80,4 +80,7 @@ test "refusalMessage: a Splash model says how to use MLX instead" {
         refused().* = .{ .kind = .splash, .cap = case[0] };
         try testing.expectEqualStrings("This model runs on Splash (Metal 4), which does not serve " ++ case[1] ++ "." ++ fix, refusalMessage(&buf));
     }
+    // MLX does not serve logit_bias either.
+    refused().* = .{ .kind = .splash, .cap = "logit_bias" };
+    try testing.expectEqualStrings("This model runs on Splash (Metal 4), which does not serve logit_bias. Use a GGUF model for that.", refusalMessage(&buf));
 }
