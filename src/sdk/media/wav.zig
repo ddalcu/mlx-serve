@@ -122,9 +122,19 @@ pub const Decoded = struct {
 /// 32-bit IEEE float, including WAVE_FORMAT_EXTENSIBLE — and the `data`
 /// chunk (scanning past extra chunks like `LIST`). Returns interleaved f32.
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
+    return decodeWav(allocator, bytes, false);
+}
+
+/// A recording to be returned to the caller must not silently lose a partial frame or chunk.
+pub fn decodeComplete(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
+    return decodeWav(allocator, bytes, true);
+}
+
+fn decodeWav(allocator: std.mem.Allocator, bytes: []const u8, strict: bool) !Decoded {
     if (bytes.len < 44 or !std.mem.eql(u8, bytes[0..4], "RIFF") or !std.mem.eql(u8, bytes[8..12], "WAVE"))
         return error.BadWav;
 
+    if (strict and std.mem.readInt(u32, bytes[4..8], .little) != bytes.len - 8) return error.BadWav;
     var format: u16 = 0;
     var channels: u16 = 0;
     var sample_rate: u32 = 0;
@@ -136,6 +146,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
         const cid = bytes[pos .. pos + 4];
         const csize: usize = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .little);
         const body_start = pos + 8;
+        if (strict and csize > bytes.len - body_start) return error.BadWav;
         const body_end = @min(body_start + csize, bytes.len);
         if (std.mem.eql(u8, cid, "fmt ") and body_end - body_start >= 16) {
             const f = bytes[body_start..body_end];
@@ -158,6 +169,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
     // Telephony to hi-res: callers resample to the model's rate, so a made-up rate is a made-up allocation.
     if (channels == 0 or sample_rate < 8000 or sample_rate > 384000) return error.BadWav;
 
+    if (strict and (bits < 8 or payload.len % (@as(usize, channels) * (bits / 8)) != 0)) return error.BadWav;
     const pcm: []f32 = switch (format) {
         1 => switch (bits) {
             16 => blk: {
@@ -472,4 +484,16 @@ test "toStereoInterleaved duplicates mono, keeps stereo, drops extra channels" {
     const st3 = try toStereoInterleaved(a, &five_one, 6);
     defer a.free(st3);
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 7, 8 }, st3);
+}
+
+test "driving_audio complete WAV rejects truncated data, split stereo frames and unsupported codecs" {
+    const a = std.testing.allocator;
+    const bytes = try encodePcm16(a, &.{ 0, 1, -1, 0 }, 32000, 2);
+    defer a.free(bytes);
+    try std.testing.expectError(error.BadWav, decodeComplete(a, bytes[0 .. bytes.len - 1]));
+    writeU32LE(bytes[40..44], 6);
+    try std.testing.expectError(error.BadWav, decodeComplete(a, bytes));
+    writeU32LE(bytes[40..44], 8);
+    writeU16LE(bytes[20..22], 7);
+    try std.testing.expectError(error.UnsupportedWavFormat, decodeComplete(a, bytes));
 }

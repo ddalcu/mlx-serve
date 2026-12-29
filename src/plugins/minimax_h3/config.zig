@@ -300,11 +300,20 @@ pub fn billedEncodeLift(video_vae: u64, held: u64, m: *const abi.Machine) u64 {
     return encodeLift(std.math.maxInt(u64), m.ram_total, room, video_vae + held);
 }
 
-/// A request with `init_video` reserves its encode stage too: the video VAE (its file bills the f32 encoder, which
-/// is smaller), one pass, the clip and the billed lift. Any other request reserves the load's peak (0 here); the step
-/// refuses a request that does not fit against live memory, by name (`plan`).
+/// Stereo f32 encoder, six full-rate 64-channel buffers plus the upload and PCM copies.
+pub fn drivingBytes(frames: u32) u64 {
+    return (128 << 20) + @as(u64, h3.temporalShape(frames).audio_t) * 800 * 2 * 64 * 4 * 6;
+}
+
 pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
-    const c = initCanvas(body.slice()) orelse return 0;
+    const c = encodeCanvas(body.slice()) orelse return 0;
+    if (c.driving) {
+        var cfg: [1 << 20]u8 = undefined;
+        var why: abi.Verdict = undefined;
+        const json = dir.readFile("config.json", &cfg, &why) orelse return 0;
+        if (!declaresTask(std.heap.page_allocator, json, "fl2va")) return 0;
+        return billLoad(dir, m) + drivingBytes(c.frames);
+    }
     const held = encodeHeldBytes(c.width, c.height, h3.temporalShape(c.frames).frame_count);
     const vae = dir.fileBytes("video_vae.safetensors");
     return @max(billLoad(dir, m), vae + held + billedEncodeLift(vae, held, m));
@@ -382,15 +391,15 @@ pub fn plan(in: PlanIn) Plan {
     };
 }
 
-const InitCanvas = struct { width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
+const EncodeCanvas = struct { driving: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
 
-/// The canvas of a body that carries `init_video`, read without copying its frames; null without one.
-fn initCanvas(body: []const u8) ?InitCanvas {
+/// Read the requested encode geometry without copying uploaded media.
+fn encodeCanvas(body: []const u8) ?EncodeCanvas {
     var stack: [256]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&stack);
     var sc = std.json.Scanner.initCompleteInput(fba.allocator(), body);
     if ((sc.next() catch return null) != .object_begin) return null;
-    var c: InitCanvas = .{};
+    var c: EncodeCanvas = .{};
     var has_init = false;
     while (true) {
         const key = switch (sc.next() catch return null) {
@@ -406,10 +415,11 @@ fn initCanvas(body: []const u8) ?InitCanvas {
             }
             continue;
         }
+        if (std.mem.eql(u8, key, "driving_audio")) c.driving = (sc.peekNextTokenType() catch return null) != .null;
         if (std.mem.eql(u8, key, "init_video")) has_init = (sc.peekNextTokenType() catch return null) != .null;
         sc.skipValue() catch return null;
     }
-    return if (has_init) c else null;
+    return if (has_init or c.driving) c else null;
 }
 
 test "h3 staged-residency peak bills the BIGGEST stage, never a sum of disjoint ones" {
@@ -792,4 +802,16 @@ test "h3 plan: stock 768x448 REF2VA image+video request bills user refs on singl
     const chained_rows = worstChainRows(768, 448, 124, 0, false, 2, true, &refs, true);
     try std.testing.expectEqual(single_rows + 2426, chained_rows);
     try std.testing.expectEqual(single_held, requestEncodeHeld(768, 448, 124, false, 2, true, &refs));
+}
+
+test "minimax_h3 driving_audio: admission prices the stereo encoder only on FL2VA" {
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"fl2va\"]}" }} };
+    const d = mem.packDir();
+    const small = billRequest(&d, &.{}, .of("{\"driving_audio\":\"AAAA\",\"num_frames\":56}"));
+    const large = billRequest(&d, &.{}, .of("{\"num_frames\":124,\"driving_audio\":\"AAAA\"}"));
+    try std.testing.expect(small >= 2 * 74400 * 64 * 4 and large > small);
+    const avatar: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"refa2v\"]}" }} };
+    const realita = avatar.packDir();
+    try std.testing.expectEqual(0, billRequest(&realita, &.{}, .of("{\"driving_audio\":\"AAAA\"}")));
+    try std.testing.expectEqual(0, billRequest(&d, &.{}, .of("{\"driving_audio\":null}")));
 }

@@ -235,6 +235,58 @@ png += chunk(b"IEND", b"")
 open(sys.argv[1], "wb").write(png)
 PY
 B64=$(base64 < "$IMG" | tr -d '\n')
+# FL2VA driving audio survives a disconnect and retry, including the tail past the last full VAE hop.
+python3 - "$PORT" "$B64" "$LOG" <<'PY'
+import base64, http.client, io, json, pathlib, socket, struct, sys, time, wave
+port, image, path = sys.argv[1:]
+log = pathlib.Path(path)
+pcm = b"".join(struct.pack("<hh", i - 3333, 9000 - i) for i in range(6667))
+buf = io.BytesIO()
+with wave.open(buf, "wb") as wav:
+    wav.setparams((2, 2, 32000, 0, "NONE", ""))
+    wav.writeframes(pcm)
+body = dict(prompt="Two color fields", width=256, height=256, num_frames=5, steps=2, seed=3,
+            first_frame_image=image, last_frame_image=image, fast=False, turbo=False,
+            driving_audio=base64.b64encode(buf.getvalue()).decode())
+
+def post(**extra):
+    c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=900)
+    c.request("POST", "/v1/video/generations", json.dumps({**body, **extra}),
+              {"Content-Type": "application/json", "Connection": "close"})
+    if extra.get("stream"):
+        c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    return c.getresponse()
+
+for extra in [dict(driving_audio="QUJD"), dict(num_frames=22), dict(chain_windows=2),
+              dict(init_video={"frames": [image] * 5}, init_step=1), dict(turbo=True, steps=4)]:
+    with post(**extra) as r:
+        msg = r.read(512)
+        assert r.status == 400 and b"driving_audio" in msg, (extra.keys(), r.status, msg)
+
+def events(r):
+    assert r.status == 200 and r.getheader("Content-Type", "").startswith("text/event-stream")
+    for line in r:
+        if line.startswith(b"data: "):
+            yield json.loads(line[6:])
+
+before = log.stat().st_size
+with post(stream=True) as r:
+    assert any(e.get("stage") == "Generating" and e["step"] == 1 for e in events(r))
+for _ in range(120):
+    if b"job cancelled: the client left" in log.read_bytes()[before:]:
+        break
+    time.sleep(1)
+else:
+    raise AssertionError("H3 ignored the disconnect")
+with post(stream=True) as r:
+    d = next(e for e in events(r) if e["type"] == "complete")
+assert (d["format"], d["frames"], d["width"], d["height"], d["fps"]) == ("rgb8", 5, 256, 256, 24)
+assert len(base64.b64decode(d["data"])) == 5 * 256 * 256 * 3
+assert (d["audio_format"], d["audio_channels"], d["audio_sample_rate"]) == ("pcm_s16le", 2, 32000)
+assert base64.b64decode(d["audio_data"]) == pcm
+print("PASS: FL2VA driving_audio refusals, cancellation and byte-exact stereo retry")
+PY
+[ $? -eq 0 ] || rc=1
 python3 -c "import json,sys;json.dump({'prompt':'a static abstract scene of two solid color fields','num_frames':5,'width':256,'height':256,'steps':12,'seed':3,'fast':False,'first_frame_image':sys.argv[1]}, open('/tmp/test_h3_fl2va_req.json','w'))" "$B64"
 FL=/tmp/test_h3_fl2va.json
 code=$(curl -s --max-time 900 -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
