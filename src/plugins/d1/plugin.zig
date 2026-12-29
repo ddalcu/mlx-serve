@@ -29,7 +29,7 @@ const Backend = struct {
     }
 
     pub fn refusal(req: *const abi.Request, l: decision.Limits, err: anyerror) abi.Verdict {
-        if (err == error.D1TooManyPictureTokens) return req.refuseFmt(.unsupported, "the pictures, state and questions total too many input tokens (MLX_SERVE_LAYA_MAX_INPUT_TOKENS); send fewer or smaller pictures, or less text", "the pictures, state and questions total more than {d} input tokens (MLX_SERVE_LAYA_MAX_INPUT_TOKENS); send fewer or smaller pictures, or less text", .{l.max_input_tokens});
+        if (err == error.D1TooManyPictureTokens) return req.refuseFmt(.unsupported, "the pictures, state and questions total too many input tokens (MLX_SERVE_LAYA_MAX_INPUT_TOKENS); send fewer or smaller pictures, fewer questions or less text", "the pictures, state and questions total more than {d} input tokens (MLX_SERVE_LAYA_MAX_INPUT_TOKENS); send fewer or smaller pictures, fewer questions or less text", .{l.max_input_tokens});
         return decision.refusal(req, l, err, d1.errorMessage);
     }
 };

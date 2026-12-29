@@ -17,7 +17,7 @@
 - **Security:** other websites can no longer use your server, saved provider keys cannot be spent from the network, and unattended agent runs stay inside their working folder. On Linux the server no longer looks for libraries in the folder you start it from.
 - **Qwen4 packs converted with mlx-vlm** that leave the n-gram table unquantized (BF16) now load instead of failing with `EmbeddedPleMissing`.
 - **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, a required call (`tool_choice`) to NemoChonk or Mistral no longer arrives with empty arguments, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
-- **d1-3B decisions read pictures**: `images` on `/v1/decisions` now work on LiquidAI's d1-3B (bf16, fp16 and 8-bit), as they do on d1-2B.
+- **d1-3B decisions read pictures**: `images` on `/v1/decisions` now work on LiquidAI's d1-3B (bf16, fp16 and 8-bit), as they do on d1-2B. On both, a picture over 64 megapixels or thinner than 200:1 is refused, as is a request over 128 megapixels in all.
 - **Requests sent together** no longer fail or break each other's replies.
 - **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
 - **Sushi and engine plugins** count against `--max-resident-mem` too: loading one unloads idle models first instead of running out of GPU memory.
