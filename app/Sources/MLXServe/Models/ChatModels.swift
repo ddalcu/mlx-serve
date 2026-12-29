@@ -1119,6 +1119,9 @@ struct LocalModel: Identifiable, Hashable {
     /// What the running server serves this pack as (its row's `modality`; nil for a language model). An outside
     /// plugin's decision pack names only the trunk it rides in config.json, so the scan alone reads it as chat.
     var servedModality: String? = nil
+    /// The running server lists this pack for embeddings and not chat. Qwen3-Embedding's config.json is a chat
+    /// Qwen3's, so the scan alone cannot tell.
+    var servesOnlyEmbeddings: Bool = false
 
     /// A typed-decision pack: a built-in family by its type, or one the server serves as `decisions`.
     var isDecisionPack: Bool { isDecisionModelType(modelType) || servedModality == "decisions" }
@@ -1176,14 +1179,17 @@ struct LocalModel: Identifiable, Hashable {
     var isChatPickable: Bool {
         guard isUsable else { return false }
         return kind == .base && isSupportedArchitecture && modelType != "bert" && modelType != "embedding_gemma2" && modelType != "qwen3_asr" && modelType != "qwen3_forced_aligner" && !isMediaModelType(modelType)
-            && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil
+            && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil && !servesOnlyEmbeddings
     }
 
     /// `models` with what the server serves each one as, from its rows.
     static func withServedModalities(_ models: [LocalModel], rows: [ModelInfo]) -> [LocalModel] {
         models.map { m in
             var m = m
-            m.servedModality = ModelSettingsApply.row(for: m.path, in: rows)?.modality
+            // By name too: a hub-cache pack's path ends in its commit, its row's id is the repo.
+            let row = ModelSettingsApply.row(for: m.path, name: m.name, in: rows)
+            m.servedModality = row?.modality
+            m.servesOnlyEmbeddings = row?.slotKind == .embedding
             return m
         }
     }

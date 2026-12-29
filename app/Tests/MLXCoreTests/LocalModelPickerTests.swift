@@ -43,4 +43,30 @@ final class LocalModelPickerTests: XCTestCase {
         // is missing/garbled — such a dir can't load, so don't offer it.
         XCTAssertFalse(model("unknown").isChatPickable)
     }
+
+    /// Qwen3-Embedding and chat Qwen3 packs both say `qwen3`, so the server's row is what tells them apart.
+    func testAPackTheServerListsOnlyForEmbeddingsIsNotChatPickable() throws {
+        let commit = "0123456789abcdef0123456789abcdef01234567"
+        for dir in ["/m/%@", "/hub/models--mlx-community--%@/snapshots/\(commit)"] {
+            func marked(_ repo: String, _ capabilities: [String]?) throws -> LocalModel {
+                let pack = LocalModel(
+                    id: repo, name: "mlx-community/\(repo)",
+                    path: String(format: dir, dir.hasPrefix("/m/") ? "mlx-community/\(repo)" : repo),
+                    sizeFormatted: "1 GB", modelType: "qwen3", source: .mlxServe, kind: .base)
+                let rows = capabilities.map {
+                    [APIClient.parseModelInfo(["id": "mlx-community/\(repo)", "capabilities": $0,
+                                               "meta": ["architecture": "qwen3"]])]
+                } ?? []
+                return try XCTUnwrap(LocalModel.withServedModalities([pack], rows: rows).first)
+            }
+            let embedder = try marked("Qwen3-Embedding-0.6B-4bit-DWQ", ["embeddings"])
+            XCTAssertFalse(embedder.isChatPickable, embedder.path)
+            XCTAssertTrue(embedder.isUsable && embedder.isSupportedArchitecture, "My Models still lists it as a working model")
+            XCTAssertNil(ModelRowActions.useKind(for: embedder, rows: []), "no Use button loads it as the chat model")
+
+            XCTAssertTrue(try marked("Qwen3-0.6B-4bit", ["chat", "tool_use", "streaming"]).isChatPickable)
+            XCTAssertTrue(try marked("Qwen3-0.6B-4bit", ["chat", "embeddings"]).isChatPickable, "it chats too")
+            XCTAssertTrue(try marked("Qwen3-0.6B-4bit", nil).isChatPickable, "no row, no verdict")
+        }
+    }
 }
