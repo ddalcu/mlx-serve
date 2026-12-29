@@ -44,29 +44,61 @@ final class LocalModelPickerTests: XCTestCase {
         XCTAssertFalse(model("unknown").isChatPickable)
     }
 
-    /// Qwen3-Embedding and chat Qwen3 packs both say `qwen3`, so the server's row is what tells them apart.
-    func testAPackTheServerListsOnlyForEmbeddingsIsNotChatPickable() throws {
-        let commit = "0123456789abcdef0123456789abcdef01234567"
-        for dir in ["/m/%@", "/hub/models--mlx-community--%@/snapshots/\(commit)"] {
-            func marked(_ repo: String, _ capabilities: [String]?) throws -> LocalModel {
-                let pack = LocalModel(
-                    id: repo, name: "mlx-community/\(repo)",
-                    path: String(format: dir, dir.hasPrefix("/m/") ? "mlx-community/\(repo)" : repo),
-                    sizeFormatted: "1 GB", modelType: "qwen3", source: .mlxServe, kind: .base)
-                let rows = capabilities.map {
-                    [APIClient.parseModelInfo(["id": "mlx-community/\(repo)", "capabilities": $0,
-                                               "meta": ["architecture": "qwen3"]])]
-                } ?? []
-                return try XCTUnwrap(LocalModel.withServedModalities([pack], rows: rows).first)
-            }
-            let embedder = try marked("Qwen3-Embedding-0.6B-4bit-DWQ", ["embeddings"])
-            XCTAssertFalse(embedder.isChatPickable, embedder.path)
-            XCTAssertTrue(embedder.isUsable && embedder.isSupportedArchitecture, "My Models still lists it as a working model")
-            XCTAssertNil(ModelRowActions.useKind(for: embedder, rows: []), "no Use button loads it as the chat model")
-
-            XCTAssertTrue(try marked("Qwen3-0.6B-4bit", ["chat", "tool_use", "streaming"]).isChatPickable)
-            XCTAssertTrue(try marked("Qwen3-0.6B-4bit", ["chat", "embeddings"]).isChatPickable, "it chats too")
-            XCTAssertTrue(try marked("Qwen3-0.6B-4bit", nil).isChatPickable, "no row, no verdict")
+    /// Every pack here says `qwen3` or a chat Gemma type; no server is running to ask.
+    @MainActor
+    func testEmbeddingPacksOnDiskAreNeverOfferedOrAutoSelected() throws {
+        let fm = FileManager.default
+        let root = NSTemporaryDirectory() + "embedders-\(UUID().uuidString)"
+        defer { try? fm.removeItem(atPath: root) }
+        func pack(_ dir: String, config: String = #"{"model_type":"qwen3"}"#, sidecar: Bool = false) throws -> String {
+            let path = "\(root)/\(dir)"
+            try fm.createDirectory(atPath: path + "/1_Pooling", withIntermediateDirectories: true)
+            fm.createFile(atPath: path + "/config.json", contents: Data(config.utf8))
+            fm.createFile(atPath: path + "/model.safetensors", contents: Data(count: Int(DownloadManager.minimumWeightBytes)))
+            if sidecar { fm.createFile(atPath: path + "/1_Pooling/config.json", contents: Data("{}".utf8)) }
+            return path
         }
+        func scan(_ repo: String, config: String = #"{"model_type":"qwen3"}"#, sidecar: Bool = false) throws -> LocalModel {
+            let path = try pack("models/\(repo)", config: config, sidecar: sidecar)
+            return try XCTUnwrap(DownloadManager.makeLocalModels(atDir: path, displayName: repo, idKey: repo, source: .mlxServe).first)
+        }
+        let commit = "0123456789abcdef0123456789abcdef01234567"
+        for repo in ["Qwen3-Embedding-4B-4bit-DWQ", "Qwen3-4B-4bit"] {
+            _ = try pack("hub/models--mlx-community--\(repo)/snapshots/\(commit)")
+            try fm.createDirectory(atPath: "\(root)/hub/models--mlx-community--\(repo)/refs", withIntermediateDirectories: true)
+            fm.createFile(atPath: "\(root)/hub/models--mlx-community--\(repo)/refs/main", contents: Data(commit.utf8))
+        }
+        let hub = DownloadManager.discoverHuggingFaceModels(in: root + "/hub")
+        XCTAssertEqual(hub.count, 2)
+        let embedders = try [
+            scan("mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ"),
+            scan("acme/renamed", sidecar: true),
+            scan("acme/declared", config: #"{"model_type":"qwen3","pooling_mode":"last_token"}"#),
+            scan("mlx-community/embeddinggemma-300m-4bit", config: #"{"model_type":"gemma3_text","use_bidirectional_attention":true}"#),
+        ] + hub.filter { $0.name.contains("Embedding") }
+        let chats = try [
+            scan("mlx-community/Qwen3-0.6B-4bit"),
+            scan("embedding-lab/Qwen3-8B-4bit"),
+            scan("acme/Llama-embedding-notes", config: #"{"model_type":"llama"}"#),
+        ] + hub.filter { !$0.name.contains("Embedding") }
+
+        for m in embedders {
+            XCTAssertFalse(m.isChatPickable, m.path)
+            XCTAssertTrue(m.isUsable && m.isSupportedArchitecture, "My Models still lists \(m.name) as a working model")
+            XCTAssertNil(ModelRowActions.useKind(for: m, rows: []), m.name)
+        }
+        for m in chats { XCTAssertTrue(m.isChatPickable, m.path) }
+
+        _ = NSApplication.shared
+        let saved = UserDefaults.standard.string(forKey: "selectedModelPath")
+        defer { UserDefaults.standard.set(saved, forKey: "selectedModelPath") }
+        let app = AppState(startServerAtLaunch: false)
+        app.selectedModelPath = embedders[0].path
+        app.localModels = embedders + chats
+        app.repairModelSelection()
+        XCTAssertEqual(app.selectedModelPath, chats[0].path)
+        app.localModels = embedders
+        app.repairModelSelection()
+        XCTAssertEqual(app.selectedModelPath, "")
     }
 }
