@@ -29,6 +29,7 @@ const Backend = struct {
     }
 
     pub fn refusal(req: *const abi.Request, l: decision.Limits, err: anyerror) abi.Verdict {
+        if (err == error.D1TooManyPictureTokens) return req.refuseFmt(.unsupported, "the pictures, state and questions total too many input tokens (MLX_SERVE_LAYA_MAX_INPUT_TOKENS); send fewer or smaller pictures, or less text", "the pictures, state and questions total more than {d} input tokens (MLX_SERVE_LAYA_MAX_INPUT_TOKENS); send fewer or smaller pictures, or less text", .{l.max_input_tokens});
         return decision.refusal(req, l, err, d1.errorMessage);
     }
 };
@@ -230,12 +231,67 @@ test "d1 plugin: a D1-3B pack reads pictures in the state its questions share" {
     try testing.expectEqual(black.tokens() + 10, spelled.tokens());
 }
 
+/// The tower's rows for `images`, as f32.
+fn towerRows(a: std.mem.Allocator, e: *d1.Engine, images: []const d1.Image) ![]const f32 {
+    const mlx = @import("../../mlx/ffi.zig");
+    const enc = try e.tower.?.encode(testing.allocator, images);
+    defer _ = mlx.mlx_array_free(enc);
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, enc, .float32, e.trunk.s));
+    try mlx.check(mlx.mlx_array_eval(f));
+    return a.dupe(f32, mlx.mlx_array_data_float32(f).?[0..mlx.mlx_array_size(f)]);
+}
+
+// Bar: ten tiles of ten greys come out as those greys' own rows, left to right then down, before the thumbnail.
+test "d1 plugin: a tiled picture's rows run left to right, then down" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.openFixture(a, try visionFixture(a));
+    defer pack.close();
+    const dir = try a.alloc(u8, std.fs.max_path_bytes);
+    const eng = try d1.Engine.load(testing.io, testing.allocator, dir[0..try pack.tmp.dir.realPath(testing.io, dir)], pack.stream);
+    defer eng.deinit();
+    // 64-pixel tiles of four rows each, so a 320x128 picture is cut as it stands.
+    const c = &eng.tower.?.config;
+    c.lv_tile_size = 64;
+    c.lv_min_image_tokens = 4;
+    c.lv_max_image_tokens = 4;
+    const picture: d1.Image = .{ .rgb = try a.alloc(u8, 320 * 128 * 3), .w = 320, .h = 128 };
+    for (0..128) |y| for (0..320) |x| @memset(picture.rgb[(y * 320 + x) * 3 ..][0..3], @intCast(25 * (y / 64 * 5 + x / 64)));
+    const got = try towerRows(a, eng, &.{picture});
+    for (0..10) |i| {
+        const tile: d1.Image = .{ .rgb = try a.alloc(u8, 64 * 64 * 3), .w = 64, .h = 64 };
+        @memset(tile.rgb, @intCast(25 * i));
+        const want = try towerRows(a, eng, &.{tile});
+        try testing.expectEqual(@as(usize, 4 * H), want.len);
+        try testing.expectEqualSlices(f32, want, got[i * want.len ..][0..want.len]);
+    }
+}
+
+// Bar: past the token limit, a request with pictures is told about its pictures.
+test "d1 plugin: a token-limit refusal names the pictures only when there are some" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.openFixture(a, try visionFixture(a));
+    defer pack.close();
+    const long = try a.alloc(u8, 33000);
+    @memset(long, 'x');
+    const state = try std.fmt.allocPrint(a, "\"{s}\"", .{long});
+    for ([_][]const u8{ &.{0}, &.{} }) |images| {
+        const why = (try pack.run(try pictureBody(a, state, &.{"tone"}, images, 256))).refused.why.slice();
+        try testing.expect(std.mem.indexOf(u8, why, "input tokens") != null);
+        try testing.expectEqual(images.len > 0, std.mem.indexOf(u8, why, "smaller pictures") != null);
+    }
+}
+
 // Bar: the rows of several pictures are each picture's own, in request order.
 test "d1 plugin: two pictures' rows follow the order they were sent in" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const mlx = @import("../../mlx/ffi.zig");
     var pack = try MediaPack.openFixture(a, try visionFixture(a));
     defer pack.close();
     const dir = try a.alloc(u8, std.fs.max_path_bytes);
@@ -246,20 +302,9 @@ test "d1 plugin: two pictures' rows follow the order they were sent in" {
         im.* = .{ .rgb = try a.alloc(u8, 256 * 256 * 3), .w = 256, .h = 256 };
         @memset(im.rgb, grey);
     }
-    const rows = struct {
-        fn of(ar: std.mem.Allocator, e: *d1.Engine, ims: []const d1.Image) ![]const f32 {
-            const enc = try e.tower.?.encode(testing.allocator, ims);
-            defer _ = mlx.mlx_array_free(enc);
-            var f = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(f);
-            try mlx.check(mlx.mlx_astype(&f, enc, .float32, e.trunk.s));
-            try mlx.check(mlx.mlx_array_eval(f));
-            return ar.dupe(f32, mlx.mlx_array_data_float32(f).?[0..mlx.mlx_array_size(f)]);
-        }
-    }.of;
-    const black = try rows(a, eng, images[0..1]);
-    const white = try rows(a, eng, images[1..]);
-    const both = try rows(a, eng, &images);
+    const black = try towerRows(a, eng, images[0..1]);
+    const white = try towerRows(a, eng, images[1..]);
+    const both = try towerRows(a, eng, &images);
     try testing.expect(!std.mem.eql(f32, black, white));
     try testing.expectEqualSlices(f32, black, both[0..black.len]);
     try testing.expectEqualSlices(f32, white, both[black.len..]);

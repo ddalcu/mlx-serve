@@ -18,7 +18,8 @@ d1-2B / d1-Omni-2B (MLX packs in mlx-vlm's layout, an LFM3 trunk, `d1_attention:
 `{"state", "questions": {id: {"type", "instructions", "criteria"}}}` (`sdk/decision/job.zig`); noul, choice, score on
 both; d1-2B adds `"multiple": true` on a choice and `number` with a `range` (estimate). `text`, `date`, `box(es)`, a
 number read without a range and `audio`/`video(s)` are refused by name. Both take up to 16 `images` (base64 or data
-URIs); a pack whose weights hold no tower refuses them.
+URIs); a pack whose weights hold no tower refuses them. Their headers are checked before any pixel is decoded
+(200:1, 64 MP each, 128 MP a request); LiquidAI's reference has no such bound.
 
 ## Rules
 - D1-3B: the state runs once (`dtrunk.scoreBranches`); each question from its snapshot, read at the LM head.

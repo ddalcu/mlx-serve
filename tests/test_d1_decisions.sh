@@ -106,7 +106,7 @@ echo "$PAR" | sed 's/^/    /'
 check "every answer matches the card's package" "$PAR_EXIT" "0"
 check "the decision engine is the D1 one" "$(grep -c '\[decision\] d1 engine ready' "$LOG")" "1"
 
-# The card's own package reads these two pictures at 0.99 for the right colour, 231 tokens each.
+# The text is the same for both, so only the pixels can pick the colour; the token count is the card's own package's.
 cat > "$TMP/pictures.py" <<'PYEOF'
 import base64, json, struct, sys, urllib.request, zlib
 

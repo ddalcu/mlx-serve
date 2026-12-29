@@ -19,6 +19,7 @@ const set = @import("set.zig");
 const pictures = @import("pictures.zig");
 const abi = @import("../../abi/plugin.zig");
 const image_pixels = @import("../../sdk/media/image_pixels.zig");
+const tooThin = @import("../../sdk/vision/qwen_vision.zig").tooThin;
 const weights_load = @import("../../sdk/weights/load.zig");
 const testing = std.testing;
 
@@ -91,6 +92,19 @@ pub const Image = struct {
 
 /// The most pictures one request carries.
 const MAX_IMAGES = 16;
+/// Bounds on what a small file may decode to, one picture (every 64 MP camera's photo passes) and a whole request.
+const MAX_IMAGE_PIXELS = 64 << 20;
+const MAX_REQUEST_PIXELS = 2 * MAX_IMAGE_PIXELS;
+
+/// Checks an encoded picture's header before its pixels are decoded; `total` runs over the request's pictures.
+fn checkSize(encoded: []const u8, total: *u64) !void {
+    const size = image_pixels.nativeSize(encoded) orelse return error.D1BadImages;
+    if (tooThin(size.h, size.w)) return error.D1ImageTooThin;
+    const px = @as(u64, size.w) * size.h;
+    if (px > MAX_IMAGE_PIXELS) return error.D1ImageTooLarge;
+    total.* += px;
+    if (total.* > MAX_REQUEST_PIXELS) return error.D1ImagesTooLarge;
+}
 
 /// A request's `images` (data URIs or bare base64), decoded; `vision`: the pack reads pictures.
 pub fn decodeImages(a: std.mem.Allocator, value: ?std.json.Value, vision: bool) ![]Image {
@@ -100,6 +114,7 @@ pub fn decodeImages(a: std.mem.Allocator, value: ?std.json.Value, vision: bool) 
     if (v.array.items.len != 0 and !vision) return error.D1TextOnly;
     const out = try a.alloc(Image, v.array.items.len);
     var done: usize = 0;
+    var total: u64 = 0;
     errdefer {
         for (out[0..done]) |im| a.free(im.rgb);
         a.free(out);
@@ -113,6 +128,7 @@ pub fn decodeImages(a: std.mem.Allocator, value: ?std.json.Value, vision: bool) 
         const bytes = try a.alloc(u8, dec.calcSizeForSlice(b64) catch return error.D1BadImages);
         defer a.free(bytes);
         dec.decode(bytes, b64) catch return error.D1BadImages;
+        try checkSize(bytes, &total);
         const rgba = image_pixels.decodeRgba(a, bytes) orelse return error.D1BadImages;
         defer rgba.deinit(a);
         const n = @as(usize, rgba.w) * rgba.h;
@@ -122,6 +138,11 @@ pub fn decodeImages(a: std.mem.Allocator, value: ?std.json.Value, vision: bool) 
         done += 1;
     }
     return out;
+}
+
+/// With pictures, splitting the questions may not be enough, so that refusal is worded apart.
+fn tooManyTokens(images: []const Image) error{ D1TooManyPictureTokens, TooManyInputTokens } {
+    return if (images.len > 0) error.D1TooManyPictureTokens else error.TooManyInputTokens;
 }
 
 pub fn freeImages(a: std.mem.Allocator, images: []Image) void {
@@ -895,7 +916,7 @@ pub const Engine = struct {
             sfx.* = try self.tok.encode(a, text);
             encoded += 1;
             input_tokens += sfx.len;
-            if (input_tokens > max_input_tokens) return error.TooManyInputTokens;
+            if (input_tokens > max_input_tokens) return tooManyTokens(images);
         }
         const media: A = if (images.len == 0) .{ .ctx = null } else try self.tower.?.encode(a, images);
         defer if (media.ctx != null) free(media);
@@ -996,7 +1017,7 @@ pub const Engine = struct {
                 }
             }
             input_tokens += ids.items.len;
-            if (input_tokens > max_input_tokens) return error.TooManyInputTokens;
+            if (input_tokens > max_input_tokens) return tooManyTokens(images);
 
             const h = try set.forwardRow(ar, &self.trunk, ids.items, groups.items, media);
             defer free(h);
@@ -1173,6 +1194,9 @@ const TokVocab = struct {
 pub fn errorMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.D1BadImages => "\"images\" must be an array of up to 16 base64 or data-URI pictures (PNG, JPEG, GIF, BMP)",
+        error.D1ImageTooThin => "a picture is more than 200 times longer than it is wide",
+        error.D1ImageTooLarge => "a picture is over 64 megapixels; send it smaller",
+        error.D1ImagesTooLarge => "the request's pictures total over 128 megapixels; send fewer or smaller ones",
         error.D1TextOnly => "this d1 pack has no vision tower: it reads text only",
         error.D1NoVideoAudio => "d1 does not read video or audio yet",
         error.D1ImageUrlUnsupported => "an image URL is not fetched; send the picture as base64 or a data URI",
@@ -1467,6 +1491,43 @@ test "d1 variant: D1-3B is the defaults; an LFM3 d1 reads set attention or is re
 test {
     _ = set;
     _ = pictures;
+}
+
+/// A PNG up to its first, empty IDAT, `depth` bits of grey a pixel: what a size check may read.
+fn pngHeader(w: u32, h: u32, depth: u8) [41]u8 {
+    var out: [41]u8 = @splat(0);
+    @memcpy(out[0..16], "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR");
+    std.mem.writeInt(u32, out[16..20], w, .big);
+    std.mem.writeInt(u32, out[20..24], h, .big);
+    out[24] = depth;
+    @memcpy(out[37..41], "IDAT");
+    return out;
+}
+
+// Bar: a header alone decides, so a refusal by size comes before any pixel is decoded; camera photos pass.
+test "d1 images: a thin or oversized picture is refused from its header, one by one and in total" {
+    const a = testing.allocator;
+    const enc = std.base64.standard.Encoder;
+    for ([_]struct { w: u32, h: u32, depth: u8, err: anyerror }{
+        .{ .w = 1, .h = 1 << 24, .depth = 8, .err = error.D1ImageTooThin },
+        .{ .w = 1 << 24, .h = 1, .depth = 8, .err = error.D1ImageTooThin },
+        .{ .w = 16000, .h = 16000, .depth = 1, .err = error.D1ImageTooLarge },
+        // Past the size check, these fail for having no pixels.
+        .{ .w = 9248, .h = 6936, .depth = 8, .err = error.D1BadImages },
+        .{ .w = 200, .h = 1, .depth = 8, .err = error.D1BadImages },
+    }) |c| {
+        const head = pngHeader(c.w, c.h, c.depth);
+        var b64: [enc.calcSize(head.len)]u8 = undefined;
+        var arr: std.json.Value = .{ .array = .init(a) };
+        defer arr.array.deinit();
+        try arr.array.append(.{ .string = enc.encode(&b64, &head) });
+        try testing.expectError(c.err, decodeImages(a, arr, true));
+    }
+    var total: u64 = 0;
+    const photo = pngHeader(8064, 6048, 8);
+    try checkSize(&photo, &total);
+    try checkSize(&photo, &total);
+    try testing.expectError(error.D1ImagesTooLarge, checkSize(&photo, &total));
 }
 
 test "d1 images: a PNG data URI decodes to its RGB; a pack with no tower and junk are refused by name" {
