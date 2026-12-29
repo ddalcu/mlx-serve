@@ -65,6 +65,7 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_DSV41_ENGRAM_LRU_MB", .same },
     .{ "MLX_SERVE_KEYED_SAMPLING", .same },
     .{ "MLX_SERVE_KEEP_AWAKE", .same },
+    .{ "MLX_SERVE_MXFP4_PROMPT_TILES", .same },
     .{ "MLX_SERVE_NATIVE_GROUPS", .same },
     .{ "MLX_SERVE_PREFIX_CACHE_ARC", .same },
     .{ "MLX_SERVE_PREFIX_CACHE_PRESSURE", .same },
@@ -112,6 +113,10 @@ test "dsv41 numerics: the key follows each lever and the load modes it is given,
     const unset_tp = env.override(.DSV41_TP_SUM, null);
     defer unset_tp.restore();
     const base = key(.off, .none, 0);
+
+    const tiles = env.override(.MLX_SERVE_MXFP4_PROMPT_TILES, "0");
+    try testing.expectEqual(base, key(.off, .none, 0));
+    tiles.restore();
 
     const flash_text = env.override(.MLX_SERVE_DSV41_FLASH_ATTN, "1");
     try testing.expectEqual(base, key(.off, .none, 0));
