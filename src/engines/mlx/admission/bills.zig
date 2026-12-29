@@ -167,8 +167,47 @@ fn slotFixedKvBytesUpTo(config: *const model_mod.ModelConfig, kv_bits: u64, chun
     return config.qsaRingBytes() +| kvBytesPerTokenAtBits(config.slidingRowBytes(), kv_bits) *| ring_rows;
 }
 
+/// Tokens a prompt's answer may add before the marks along it cost the entry its place in the budget.
+const MARKED_ANSWER_ROOM: u64 = 32_768;
+
+/// How many marks the hot cache's budget has room for beside a prompt of `seq` tokens, its rings and an answer, where the
+/// host of a tensor group keeps a plugin's caches (`HostPrefix.plan`). An entry over the budget is not kept at all.
+pub fn markRoom(config: *const model_mod.ModelConfig, kv_bits: u64, seq: u64) u64 {
+    const one = markBytes(config, kv_bits);
+    if (one == 0) return std.math.maxInt(u64);
+    const kept = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) *| (seq +| MARKED_ANSWER_ROOM) +| slotFixedKvBytes(config, kv_bits, config.pinned_prefill_chunk);
+    // Nothing without a cache, which keeps no prompt.
+    return (resolvedPrefixCacheMem() -| kept) / one;
+}
+
+/// What the marks of a prompt of `seq` tokens take, one of them where another prompt parts, past those along its first
+/// restored tokens, which that start has already. The next after it may stand anywhere, which is one more.
+pub fn promptMarkBytes(config: *const model_mod.ModelConfig, kv_bits: u64, warm: WarmPrefix, seq: u64) u64 {
+    if (!warm.marks) return 0;
+    const held = warm.matched_tokens;
+    const there: u64 = if (held < sliding_ring.mark_spacing) 0 else sliding_ring.marks(@intCast(@min(held, seq))) -| 1;
+    return markBytes(config, kv_bits) *| @min(sliding_ring.marks(@intCast(seq)) + 1 -| there, markRoom(config, kv_bits, seq));
+}
+
+/// What one takes: each ring's window and its slack. 0 where the host leaves none, as on one Mac.
+pub fn markBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
+    const b = config.plugin orelse return 0;
+    if (config.dist_shard == null or b.parsed.cache.sliding_ring == 0 or !plugin_config.hostKeepsPrompts(b)) return 0;
+    const layout = b.table.cache.layout orelse return 0;
+    var buf: [128]@import("../../../abi/plugin.zig").LayerCache = undefined;
+    var dense: u64 = 0;
+    for (buf[0..layout(&b.parsed, null, &buf, buf.len)]) |l| switch (l.kind) {
+        .sliding => dense += @as(u64, sliding_ring.tailRows(l.window)) * l.kv_heads * (@as(u64, l.k_dim) + l.v_dim) * 2,
+        // A recurrent state is not cut.
+        .linear, .conv, .ssm => return 0,
+        .none, .full => {},
+    };
+    return kvBytesPerTokenAtBits(dense, kv_bits);
+}
+
 const sdk_bill = @import("../../../sdk/bill/prefill.zig");
 const sliding_ring = @import("../../../sdk/config/sliding_ring.zig");
+const plugin_config = @import("../plugin/config.zig");
 pub const kvBytesPerTokenAtBits = sdk_bill.kvBytesPerTokenAtBits;
 pub const kvBytesPerTokenForConfig = sdk_bill.kvBytesPerTokenForConfig;
 pub const billedKvBits = sdk_bill.billedKvBits;
@@ -197,6 +236,8 @@ pub const WarmPrefix = struct {
     /// is copied whole by the first append, so crediting it is an under-bill.
     will_donate: bool = false,
     mtp_on: bool = false,
+    /// False for a prompt with media, which a tensor group does not save.
+    marks: bool = true,
 
     /// Rows of KV this request will not allocate: the rows the restored buffer already holds.
     /// Capacity is a ceiling on the credit, never a switch: a growing chain outruns its capacity

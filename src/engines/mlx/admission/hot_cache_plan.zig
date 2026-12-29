@@ -31,6 +31,8 @@ const glm5TestConfig = @import("bills_test.zig").glm5TestConfig;
 const ctxSizingCacheReserve = @import("context.zig").ctxSizingCacheReserve;
 const slotFixedKvBytes = @import("bills.zig").slotFixedKvBytes;
 const kvBytesPerTokenAtBits = @import("bills.zig").kvBytesPerTokenAtBits;
+const markBytes = @import("bills.zig").markBytes;
+const sliding_ring = @import("../../../sdk/config/sliding_ring.zig");
 const statePerTokenBilled = @import("bills.zig").statePerTokenBilled;
 const retainedSsmCheckpointBytes = @import("bills.zig").retainedSsmCheckpointBytes;
 const sessionBytesPerToken = @import("bills.zig").sessionBytesPerToken;
@@ -44,10 +46,10 @@ const PREFIX_CACHE_MEM_DEFAULT = http_server.PREFIX_CACHE_MEM_DEFAULT;
 /// 2 GB. Below one session the cache keeps only a prefix of the longest conversations, the
 /// ones whose reuse saves the most prefill. Any other ask (an operator's, an embedder's) stands.
 /// Bytes one cached session at `ctx_tokens` holds: its KV and state, plus the SSM checkpoints
-/// a cold prefill of that length retains, which the commit path bills to the entry.
+/// a cold prefill of that length retains, and a host's marks, which the commit path bills to the entry.
 pub fn oneSessionEntryBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ctx_tokens: u64, chunk: u64) u64 {
     return sessionBytesPerToken(config, kv_bits) *| ctx_tokens +| slotFixedKvBytes(config, kv_bits, chunk) +|
-        retainedSsmCheckpointBytes(config, ctx_tokens, 0, chunk);
+        retainedSsmCheckpointBytes(config, ctx_tokens, 0, chunk) +| markBytes(config, kv_bits) *| (sliding_ring.marks(@intCast(ctx_tokens)) + 1);
 }
 
 pub fn defaultPrefixCacheAsk(requested: u64, explicit: bool, session_kv: u64) u64 {

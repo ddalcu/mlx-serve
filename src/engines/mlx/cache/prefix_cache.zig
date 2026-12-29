@@ -2311,6 +2311,15 @@ pub const HotPrefixCache = struct {
         return self.entries.items[i].kv_bytes;
     }
 
+    /// Whether the restored entry stays for its own conversation, and the request copies what it shares with it
+    /// (`HostPrefix.splits`).
+    pub fn restoredModuleSplits(self: *const HotPrefixCache, binding: ModuleBinding, n: usize) bool {
+        // A module's own snapshot is not the host's to read.
+        if ((binding.xfm.plugin orelse return false).host_prefix == null) return false;
+        const i = self.movableRestoredModule(binding, n) orelse return false;
+        return HostPrefix.splits(self.entries.items[i].module.?.snapshot, n);
+    }
+
     /// Drops the entry `restoredModuleCapacity` named, so the slot's appends write in place; false when none.
     pub fn moveRestoredModule(self: *HotPrefixCache, binding: ModuleBinding, n: usize) bool {
         const i = self.movableRestoredModule(binding, n) orelse return false;

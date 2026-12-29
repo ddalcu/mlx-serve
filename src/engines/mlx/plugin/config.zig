@@ -363,6 +363,13 @@ pub fn tableDist(table: *const abi.ModelTable) ?*const abi.DistHooks {
     return d;
 }
 
+/// Whether the host can keep a tensor group's prompts of this model itself (`HostPrefix`): the caches are its own, and
+/// every rank of the group runs the model.
+pub fn hostKeepsPrompts(b: *const Binding) bool {
+    const caps = b.parsed.caps;
+    return b.table.cache.aux == null and tableDist(b.table) != null and caps.prefix_cache and !caps.owns_decode_state and !caps.streamed_weights;
+}
+
 /// Whether `config` is served by a plugin that declares `ModelTable.dist` and supports `hosts`-way tensor sharding.
 pub fn supportsTensor(config: *const ModelConfig, hosts: u32) bool {
     const b = config.plugin orelse return false;

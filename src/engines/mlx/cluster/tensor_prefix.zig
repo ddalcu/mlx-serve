@@ -7,6 +7,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const driver = @import("../plugin/driver.zig");
 const Transformer = @import("../transformer.zig").Transformer;
 const dist = @import("distributed.zig");
+const HostPrefix = @import("../plugin/host_prefix.zig");
 
 pub const Op = enum(i32) {
     begin,
@@ -63,9 +64,16 @@ fn exchange(peer: *dist.Peer, m: wire.Msg, prompt: ?mlx.mlx_array) !?u64 {
     return if (accepted) largest else null;
 }
 
-pub fn begin(peer: *dist.Peer, gen: u32, ids: []const u32, pos: usize, capture: bool) !bool {
-    if (pos >= ids.len or ids.len > std.math.maxInt(i32)) return error.DistBadMessage;
-    var m = request(.begin, gen, 0, pos, 0);
+/// A mark is left in the part of a prompt that is read, and only where its state is to be saved.
+fn branches(at: u64, pos: usize, len: usize, capture: bool) bool {
+    return at == 0 or (capture and at > pos and at < len);
+}
+
+/// `branch`: where another saved prompt parts from this one, 0 for nowhere. `marks`: the most it may hold
+/// (`HostPrefix.plan`).
+pub fn begin(peer: *dist.Peer, gen: u32, ids: []const u32, pos: usize, capture: bool, branch: usize, marks: usize) !bool {
+    if (pos >= ids.len or ids.len > std.math.maxInt(i32) or !branches(branch, pos, ids.len, capture) or marks > HostPrefix.max_marks) return error.DistBadMessage;
+    var m = request(.begin, gen, word(@intCast(branch), @intCast(marks)), pos, 0);
     m[5] = @intCast(ids.len);
     m[6] = @intFromBool(capture);
     const a = mlx.mlx_array_new_data(ids.ptr, &.{m[5]}, 1, .int32);
@@ -183,13 +191,14 @@ pub const Worker = struct {
         defer mlx.dropLatchedErrorUnless(had_error);
         switch (op) {
             .begin => {
-                if (m[5] != ids.len or n >= ids.len or (m[6] != 0 and m[6] != 1)) return error.DistBadMessage;
+                if (m[5] != ids.len or n >= ids.len or (m[6] != 0 and m[6] != 1) or m[2] < 0 or m[3] < 0 or m[3] > HostPrefix.max_marks or !branches(@intCast(m[2]), n, ids.len, m[6] == 1)) return error.DistBadMessage;
                 const st = try live.state(gen, 0);
                 if (n != 0 and st.pos != n) return error.DistBadMessage;
                 try st.prompt.resize(live.allocator, ids.len);
                 for (st.prompt.items, ids) |*t, v| t.* = std.math.cast(u32, v) orelse return error.DistBadMessage;
                 if (w.xfm.plugin.?.host_prefix) |h| try h.bind(gen, st.slot());
                 const v = driver.auxBeginPrompt(w.xfm, gen, st.prompt.items, null, n, m[6] == 1);
+                if (v.isOk()) if (w.xfm.plugin.?.host_prefix) |h| h.plan(gen, @intCast(m[2]), @intCast(m[3]));
                 if (v.isOk() and !mlx.errorPending()) st.pos = n else ack[7] = 1;
             },
             .extend => {

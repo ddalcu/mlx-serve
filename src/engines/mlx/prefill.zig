@@ -50,6 +50,7 @@ const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
 const finish_mod = @import("finish.zig");
 const scheduler_mod = @import("scheduler.zig");
 const billedKvBits = @import("admission/bills.zig").billedKvBits;
+const markRoom = @import("admission/bills.zig").markRoom;
 const intree = @import("plugin/intree.zig");
 
 /// Hands the plugin `prompt`, the slot's prompt or a start of it, of which its state holds the first `n` tokens.
@@ -64,12 +65,27 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, promp
         log.err("[hot-cache] module prompt setup failed: {s}\n", .{v.why.slice()});
         return if (v.code == .unsupported) error.PluginForwardUnsupported else error.PluginForwardFailed;
     }
+    const branch = if (capture) branchOf(slot, binding, prompt, n) else 0;
+    var marks: usize = 0;
+    if (binding.xfm.plugin.?.host_prefix) |h| {
+        if (capture) marks = @intCast(@min(markRoom(&binding.xfm.config, billedKvBits(slot.cache.config), prompt.len), HostPrefix.max_marks));
+        h.plan(id, branch, marks);
+    }
     if (binding.peer) |p| {
-        if (mlx.errorPending() or !try tensor_prefix.begin(p, id, prompt, n, capture))
+        if (mlx.errorPending() or !try tensor_prefix.begin(p, id, prompt, n, capture, branch, marks))
             return error.PluginForwardFailed;
     }
     slot.cache.step = n;
     slot.moe_seq_offset = n;
+}
+
+/// Where `prompt`, of which the slot holds the first `n` tokens, parts from the saved one it shares the most with, for the
+/// host to leave a mark there: the next prompt with that start then reads none of it again. 0 where that saves too little.
+fn branchOf(slot: *const Slot, binding: prefix_cache_mod.ModuleBinding, prompt: []const u32, n: usize) usize {
+    if (binding.xfm.plugin.?.host_prefix == null) return 0;
+    const hc = slot.prefix_cache orelse return 0;
+    const shared = hc.sharedModuleStart(binding, prompt, slot.has_tools, slot.cache.config);
+    return if (shared >= n + SHARED_GRID and shared < HostPrefix.target(prompt.len)) shared else 0;
 }
 
 /// Even a cache bypass must reset every rank's live prompt, including a retry on the same slot.
@@ -657,10 +673,11 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 }
             };
             // The host's rows, long ones: the first append would copy them on every rank, where rank zero only knows its
-            // own room, and the copy itself takes as long as reading a few hundred tokens.
+            // own room, and the copy itself takes as long as reading a few hundred tokens. One that parts early from
+            // the saved prompt does copy what they share, billed as any shared restore: the other conversation goes on.
             if (hot_matched > 0 and moved_capacity == 0) if (module_binding) |binding| if (binding.xfm.plugin.?.host_prefix != null) {
                 const hc = slot.prefix_cache.?;
-                if (hc.restoredModuleBytes(binding, hot_matched) >= HostPrefix.MOVE_BYTES) {
+                if (hc.restoredModuleBytes(binding, hot_matched) >= HostPrefix.MOVE_BYTES and !hc.restoredModuleSplits(binding, hot_matched)) {
                     if (hc.restoredModuleHeld(binding, hot_matched)) {
                         // The request that saved it was answered, and holds the buffers until the loop frees it.
                         try beginModulePrompt(slot, binding, slot.full_prompt, 0);
@@ -697,18 +714,24 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 publishHotCacheResidency(sch);
                 evicted_live_bytes += report.bytes;
                 fits = report.admitted;
+                // The request that saved it was answered, and holds the buffers until the loop frees it.
+                if (!fits and hot_matched > 0) if (module_binding) |binding| if (binding.xfm.plugin.?.host_prefix != null and slot.prefix_cache.?.restoredModuleHeld(binding, hot_matched)) {
+                    try beginModulePrompt(slot, binding, slot.full_prompt, 0);
+                    return error.PrefillHeldForMemory;
+                };
                 // A shared module restore is billed a whole second copy; taking its entry over moves it instead.
                 // Billed before the entry goes (the pass above left nothing else to evict): while the slot shares
                 // it, dropping it frees nothing.
                 if (!fits and hot_matched > 0) if (module_binding) |binding| if (slot.prefix_cache.?.restoredModuleCapacity(binding, hot_matched)) |cap| if (cap >= slot.full_prompt.len or binding.xfm.plugin.?.host_prefix != null) {
                     // The host's own rows grow a layer at a time; a plugin's state only where it has the room already.
-                    probe.warm_capacity = cap;
+                    // Those restored to be copied (`HostPrefix.splits`) still are, on every rank.
+                    probe.warm_capacity = if (slot.prefix_cache.?.restoredModuleSplits(binding, hot_matched)) hot_matched else cap;
                     probe.warm_will_donate = true;
                     fits = Probe.makeRoom(&probe);
                     if (fits) fits = slot.prefix_cache.?.moveRestoredModule(binding, hot_matched);
                     if (fits) {
                         log.info("[hot-cache] module restore of {d} tokens took its entry over for admission (capacity {d})\n", .{ hot_matched, cap });
-                        moved_capacity = cap;
+                        moved_capacity = probe.warm_capacity;
                         publishHotCacheResidency(sch);
                     }
                 };

@@ -2576,13 +2576,8 @@ fn tensorAux(xfm: *const Transformer) bool {
     return b.hooks.enabled(b.model);
 }
 
-/// Whether the host can keep this tensor rank's prompts itself: the caches are its own, and every rank of the group runs
-/// the model.
 fn hostPrefixServes(xfm: *const Transformer) bool {
-    const plugin = xfm.config.plugin orelse return false;
-    const caps = plugin.parsed.caps;
-    return plugin.table.cache.aux == null and plugin_config.tableDist(plugin.table) != null and caps.prefix_cache and
-        !caps.owns_decode_state and !caps.streamed_weights;
+    return plugin_config.hostKeepsPrompts(xfm.config.plugin orelse return false);
 }
 
 /// Names the caches of `ctx`'s slot to the host's prompt states; nothing for a module that keeps its own.
@@ -3278,6 +3273,7 @@ const PrefixRanks = struct {
         for (&r.bounds, &r.xs, &r.models) |*b, *x, *m| {
             b.* = .{ .table = &r.table, .model = m };
             x.plugin = b;
+            x.config = .{};
         }
         r.loaded.transformer = &r.xs[0];
         r.bounds[0].dist_peer = &r.peer;
@@ -3463,6 +3459,8 @@ const HostRanks = struct {
     kv: KVCache = undefined,
     slot: PrefixRanks.Slot = undefined,
     recurrent: bool,
+    /// Tokens a prompt's step reads where the layer has a window.
+    wide: usize = ring,
 
     fn init(h: *HostRanks, slots: u32) !void {
         const a = std.testing.allocator;
@@ -3510,7 +3508,7 @@ const HostRanks = struct {
         const last = @max(restored, prompt.len - @min(prompt.len, @as(usize, if (h.recurrent) 31 else 1)));
         var pos = restored;
         while (pos < last) {
-            const end = @min(last, pos + if (h.models[0].window > 0) @as(usize, ring) else 2048);
+            const end = @min(last, pos + if (h.models[0].window > 0) h.wide else 2048);
             try h.step(pos, prompt[pos..end]);
             pos = end;
         }
@@ -3966,6 +3964,38 @@ test "tensor prefix cuts a host model's saved prompt as far as its ring still ho
     }
 }
 
+/// Rows of a full layer and a ring that say which token they are of, and what a cache holds of them.
+const Rows = struct {
+    const t = std.testing;
+    const window = 8;
+    const ring = 64;
+
+    fn append(kv: *KVCache, from: usize, n: usize) !void {
+        return appendAs(kv, from, n, 0);
+    }
+    /// Another text's rows, `other` more than its own.
+    fn appendAs(kv: *KVCache, from: usize, n: usize, other: usize) !void {
+        var v: [512]f32 = undefined;
+        for (v[0..n], from + other..) |*x, i| x.* = @floatFromInt(i);
+        const k = mlx.mlx_array_new_data(&v, &.{ 1, 1, @intCast(n), 1 }, 4, .float32);
+        defer _ = mlx.mlx_array_free(k);
+        _ = try kv.update(0, k, k, mlx.gpuStream(), 0);
+        _ = try kv.updateSliding(1, k, k, mlx.gpuStream(), window, window, ring);
+        kv.step = from + n;
+        for (kv.entries) |e| for ([_]mlx.mlx_array{ e.keys, e.values }) |x| try mlx.check(mlx.mlx_array_eval(x));
+    }
+    fn at(kv: *const KVCache, layer: usize) !usize {
+        return @intFromPtr(mlx.mlx_array_data_float32(kv.entries[layer].keys) orelse return error.NoData);
+    }
+    /// The last `n` rows `layer` holds before `end`.
+    fn expect(kv: *const KVCache, layer: usize, end: usize, n: usize) !void {
+        const e = kv.entries[layer];
+        try t.expectEqual(end, e.offset);
+        const held = mlx.mlx_array_data_float32(e.keys).?;
+        for (end - n..end) |i| try t.expectEqual(@as(f32, @floatFromInt(i)), held[i - e.base]);
+    }
+};
+
 // Bar: a prompt whose ring is held for the next turn leaves the full layer's rows to the live request alone, so its
 // answer is written in place, and the saved prompt gives back both as they stood at the prompt's end.
 test "tensor prefix holds a prompt's rings alone while its answer is written" {
@@ -3974,28 +4004,6 @@ test "tensor prefix holds a prompt's rings alone while its answer is written" {
     const s = mlx.gpuStream();
     const window = 8;
     const ring = 64;
-    const Rows = struct {
-        fn append(kv: *KVCache, from: usize, n: usize) !void {
-            var v: [512]f32 = undefined;
-            for (v[0..n], from..) |*x, i| x.* = @floatFromInt(i);
-            const k = mlx.mlx_array_new_data(&v, &.{ 1, 1, @intCast(n), 1 }, 4, .float32);
-            defer _ = mlx.mlx_array_free(k);
-            _ = try kv.update(0, k, k, mlx.gpuStream(), 0);
-            _ = try kv.updateSliding(1, k, k, mlx.gpuStream(), window, window, ring);
-            kv.step = from + n;
-            for (kv.entries) |e| for ([_]mlx.mlx_array{ e.keys, e.values }) |x| try mlx.check(mlx.mlx_array_eval(x));
-        }
-        fn at(kv: *const KVCache, layer: usize) !usize {
-            return @intFromPtr(mlx.mlx_array_data_float32(kv.entries[layer].keys) orelse return error.NoData);
-        }
-        /// The last `n` rows `layer` holds before `end`.
-        fn expect(kv: *const KVCache, layer: usize, end: usize, n: usize) !void {
-            const e = kv.entries[layer];
-            try t.expectEqual(end, e.offset);
-            const held = mlx.mlx_array_data_float32(e.keys).?;
-            for (end - n..end) |i| try t.expectEqual(@as(f32, @floatFromInt(i)), held[i - e.base]);
-        }
-    };
     var kv = try KVCache.init(a, 2);
     defer kv.deinit();
     var h: HostPrefix = .{ .allocator = a, .s = s };
@@ -4067,6 +4075,231 @@ test "tensor prefix holds a prompt's rings alone while its answer is written" {
         try Rows.expect(&next, 1, c[1], window);
     }
     try t.expect(!HostPrefix.hooks.restore_at(&h, 1, both, 700).isOk());
+}
+
+// Bar: a prompt is cut back to a mark, to the slack before one, and no further than the next one below; the rows are those
+// of a prompt read up to there. The prompt it was cut from keeps its own, and what goes on from the cut takes the marks up
+// to it along.
+test "tensor prefix cuts a host model's saved prompt at the marks along it" {
+    const t = std.testing;
+    const a = t.allocator;
+    const window = Rows.window;
+    var kvs: [3]KVCache = undefined;
+    for (&kvs) |*kv| kv.* = try KVCache.init(a, 2);
+    defer for (&kvs) |*kv| kv.deinit();
+    var h: HostPrefix = .{ .allocator = a, .s = mlx.gpuStream(), .spacing = 100, .move_bytes = 1 };
+    defer h.deinit();
+    var ids: [1500]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    const Turn = struct {
+        fn read(host: *HostPrefix, slot: u32, kv: *KVCache, prompt: []const u32, from: usize, branch: usize, other: usize) !void {
+            try t.expect(HostPrefix.hooks.begin_prompt(host, slot, .of(prompt), .{}, from, true).isOk());
+            host.plan(slot, branch, HostPrefix.max_marks);
+            const at: cache_ops.Slot = .{ .kv = kv };
+            var pos = from;
+            while (pos < prompt.len) : (pos = kv.step) {
+                host.reach(slot, &at, pos);
+                try Rows.appendAs(kv, pos, @min(Rows.ring, if (pos + 1 == prompt.len) 1 else prompt.len - 1 - pos), other);
+            }
+        }
+        fn marks(host: *HostPrefix, slot: u32, want: []const usize) !void {
+            const held = host.live.get(slot).?.marks.items;
+            try t.expectEqual(want.len, held.len);
+            for (held, want) |m, n| {
+                try t.expectEqual(n, m.n);
+                try t.expect(!m.end);
+            }
+        }
+        fn save(host: *HostPrefix, slot: u32) !abi.Handle {
+            var snap: abi.Handle = null;
+            try t.expect(HostPrefix.hooks.snapshot(host, slot, &snap).isOk());
+            try t.expect(snap != null);
+            return snap;
+        }
+    };
+    try h.bind(0, .{ .kv = &kvs[0] });
+    try Turn.read(&h, 0, &kvs[0], ids[0..1000], 0, 0, 0);
+    // An eighth of the prompt apart once that is more than the spacing.
+    try Turn.marks(&h, 0, &.{ 100, 200, 300, 400, 500, 600, 700, 800, 900 });
+    for (1000..1500) |i| try Rows.append(&kvs[0], i, 1);
+    try t.expect(h.extend(0, &ids));
+    const first = try Turn.save(&h, 0);
+    defer HostPrefix.hooks.free(&h, first);
+    h.release(0);
+    // At a mark, within its slack, below that, and past the prompt's end.
+    for ([_][2]usize{ .{ 1500, 1500 }, .{ 1100, 999 }, .{ 700, 700 }, .{ 690, 690 }, .{ 640, 600 }, .{ 100, 100 }, .{ 60, 60 } }) |c| {
+        try t.expectEqual(c[1], HostPrefix.reaches(first, c[0]));
+        try h.bind(1, .{ .kv = &kvs[1] });
+        if (c[0] != c[1]) try t.expect(!HostPrefix.hooks.restore_at(&h, 1, first, c[0]).isOk());
+        try t.expect(HostPrefix.hooks.restore_at(&h, 1, first, c[1]).isOk());
+        try Rows.expect(&kvs[1], 0, c[1], c[1]);
+        try Rows.expect(&kvs[1], 1, c[1], window);
+    }
+    try t.expectEqual(0, HostPrefix.reaches(first, 30));
+    // Every mark's rows are in the bill, each a copy no larger than a tail.
+    {
+        var held: u64 = 0;
+        const snap: *const HostPrefix.Snapshot = @ptrCast(@alignCast(first.?));
+        for (snap.marks) |m| {
+            if (!m.end) try t.expect(m.kv.bytes() <= @import("../../../sdk/config/sliding_ring.zig").tailRows(window) * 2 * 4);
+            held += m.kv.bytes();
+        }
+        try t.expectEqual(held + snap.kv.bytes(), HostPrefix.hooks.bytes(&h, first));
+        try t.expectEqual(10, snap.marks.len);
+    }
+
+    // Another conversation parts from it at 640: it starts at 600, copies what it keeps into a buffer of that size, and
+    // leaves a mark where they part.
+    try t.expect(HostPrefix.splits(first, 600) and HostPrefix.splits(first, 960));
+    // Its own next turn parts at the prompt's end, a little before it where the template writes that anew, or later.
+    for ([_]usize{ 985, 999, 1100 }) |at| try t.expect(!HostPrefix.splits(first, at));
+    try h.bind(1, .{ .kv = &kvs[1] });
+    try t.expect(HostPrefix.hooks.restore_at(&h, 1, first, 600).isOk());
+    const shared = try Rows.at(&kvs[1], 0);
+    try Turn.read(&h, 1, &kvs[1], ids[0..1200], 600, 640, 5000);
+    try Turn.marks(&h, 1, &.{ 100, 200, 300, 400, 500, 600, 640, 740, 840, 945, 1063 });
+    try t.expect(shared != try Rows.at(&kvs[1], 0));
+    try t.expect(KVCache.bufferCapacity(kvs[1].entries[0].keys) < 1500);
+    const second = try Turn.save(&h, 1);
+    defer HostPrefix.hooks.free(&h, second);
+    try t.expectEqual(1176, HostPrefix.reaches(second, 1300));
+    try t.expectEqual(640, HostPrefix.reaches(second, 660));
+    // The first one is as it was.
+    try h.bind(2, .{ .kv = &kvs[2] });
+    try t.expect(HostPrefix.hooks.restore_at(&h, 2, first, 1500).isOk());
+    try Rows.expect(&kvs[2], 0, 1500, 1500);
+    try Rows.expect(&kvs[2], 1, 1500, window);
+    // One that parts from it late copies no more of its buffer than it keeps.
+    const late = HostPrefix.reaches(first, 960);
+    try t.expect(late >= 900 and HostPrefix.splits(first, late));
+    try t.expect(HostPrefix.hooks.restore_at(&h, 2, first, late).isOk());
+    try Rows.appendAs(&kvs[2], late, 1, 5000);
+    try t.expect(KVCache.bufferCapacity(kvs[2].entries[0].keys) < 1500);
+    // A restore in the slack of a mark leaves the window and less, too little for a mark that is due there: it comes 32
+    // tokens later, and the one where the prompt parts from another is not lost.
+    h.spacing = 40;
+    try t.expect(HostPrefix.hooks.restore_at(&h, 2, first, 270).isOk());
+    try Turn.read(&h, 2, &kvs[2], ids[0..380], 270, 330, 0);
+    try Turn.marks(&h, 2, &.{ 100, 200, 302, 330, 371 });
+    h.spacing = 100;
+    try t.expect(HostPrefix.hooks.restore_at(&h, 2, first, 1500).isOk());
+    try Rows.expect(&kvs[2], 0, 1500, 1500);
+    // Its next turn has the marks, without the larger one at the prompt's end.
+    try Turn.marks(&h, 2, &.{ 100, 200, 300, 400, 500, 600, 700, 800, 900 });
+    // A prompt whose ring still holds all its rows is left to its own conversation too.
+    try h.bind(1, .{ .kv = &kvs[1] });
+    try Turn.read(&h, 1, &kvs[1], ids[0..60], 0, 0, 0);
+    const short = try Turn.save(&h, 1);
+    defer HostPrefix.hooks.free(&h, short);
+    try t.expect(HostPrefix.splits(short, 10));
+    // A model without rings has its long prompts moved, wherever a request parts from one.
+    var full = try KVCache.init(a, 1);
+    defer full.deinit();
+    const ones: [1500]f32 = @splat(1);
+    const row = mlx.mlx_array_new_data(&ones, &.{ 1, 1, 1500, 1 }, 4, .float32);
+    defer _ = mlx.mlx_array_free(row);
+    try h.bind(3, .{ .kv = &full });
+    try t.expect(HostPrefix.hooks.begin_prompt(&h, 3, .of(&ids), .{}, 0, true).isOk());
+    _ = try full.update(0, row, row, mlx.gpuStream(), 0);
+    full.step = 1500;
+    h.reach(3, &.{ .kv = &full }, 1499);
+    const flat = try Turn.save(&h, 3);
+    defer HostPrefix.hooks.free(&h, flat);
+    try t.expect(!HostPrefix.splits(flat, 600));
+    // A prompt that starts over has none.
+    try t.expect(HostPrefix.hooks.begin_prompt(&h, 2, .of(&ids), .{}, 0, true).isOk());
+    try Turn.marks(&h, 2, &.{});
+}
+
+// Bar: an answered prompt stands in for the prompt alone only where it restores to every place that one does, not to its two
+// ends.
+test "tensor prefix keeps a prompt beside its answer where marks alone reach back to it" {
+    const t = std.testing;
+    var h: HostPrefix = .{ .allocator = t.allocator, .s = mlx.gpuStream(), .spacing = 10_000 };
+    defer h.deinit();
+    var ids: [900]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    const prompt = ids[0..400];
+    var floor: usize = 0;
+    var end: usize = 0;
+    for ([_]bool{ false, true, true }, [_]bool{ true, true, false }) |marked, early| {
+        var kv = try KVCache.init(t.allocator, 2);
+        defer kv.deinit();
+        try h.bind(0, .{ .kv = &kv });
+        defer h.release(0);
+        h.spacing = if (marked) end - floor else 10_000;
+        try t.expect(HostPrefix.hooks.begin_prompt(&h, 0, .of(prompt), .{}, 0, true).isOk());
+        h.plan(0, floor, HostPrefix.max_marks);
+        var pos: usize = 0;
+        while (pos < prompt.len) : (pos = kv.step) {
+            h.reach(0, &.{ .kv = &kv }, pos);
+            try Rows.append(&kv, pos, @min(Rows.ring, if (pos == 399) 1 else 399 - pos));
+        }
+        var alone: abi.Handle = null;
+        defer if (alone != null) HostPrefix.hooks.free(&h, alone);
+        if (early) {
+            try t.expect(HostPrefix.hooks.snapshot(&h, 0, &alone).isOk());
+            const snap: *const HostPrefix.Snapshot = @ptrCast(@alignCast(alone.?));
+            floor = snap.kv.ringFloor();
+            end = snap.ids.len;
+            try t.expect(floor > 0 and floor < end);
+        }
+        while (kv.step < ids.len) try Rows.append(&kv, kv.step, @min(50, ids.len - kv.step));
+        try t.expect(h.extend(0, &ids));
+        var whole: abi.Handle = null;
+        try t.expect(HostPrefix.hooks.snapshot(&h, 0, &whole).isOk());
+        defer HostPrefix.hooks.free(&h, whole);
+        if (marked) for ([_]usize{ floor, end }) |at| try t.expectEqual(at, HostPrefix.reaches(whole, at));
+        if (early) try t.expect(!HostPrefix.covers(whole, alone));
+        // With the rings of the prompt's end in it, it reaches all of them.
+        if (!early) for (floor..end + 1) |at| try t.expectEqual(at, HostPrefix.reaches(whole, at));
+    }
+}
+
+// Bar: the ranks of a group leave the same marks. A second conversation starts at the last one before it parts from the
+// first, a third exactly where they part, and each answers as a cold read does; the first is still there for its own.
+test "tensor prefix starts another conversation at a mark of the first one's prompt, on every rank" {
+    const t = std.testing;
+    var talks: [3][2500]u32 = undefined;
+    for (&talks, 0..) |*talk, k| for (talk, 0..) |*id, i| {
+        id.* = @intCast(3 + i * 5 % 97 + if (i < 1500) 0 else 100 * k);
+    };
+    // Steps shorter than the ring, and one that leaves several marks at once.
+    for ([_]u32{ 0, 2 }) |slots| for ([_]usize{ HostRanks.ring, 1900 }) |wide| {
+        // The third ends three tokens after they part: its answer is read off the rows of the mark.
+        const texts = [_][]const u32{ &talks[0], &talks[1], talks[2][0..1503] };
+        var cold: [3][3]f32 = undefined;
+        for ([_]bool{ false, true }) |warm| {
+            var h: HostRanks = .{ .recurrent = false, .wide = wide };
+            for (&h.models) |*m| m.window = 8;
+            try h.init(slots);
+            defer h.deinit();
+            for (&h.hosts) |*p| p.spacing = 600;
+            var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 8);
+            defer hc.deinit();
+            const binding = PrefixRanks.prefix_cache.ModuleBinding.init(&h.r.xs[0]).?;
+            for (texts, &cold, [_]usize{ 0, 1200, 1500 }, [_][]const usize{ &.{ 600, 1200, 1800, 2400 }, &.{ 600, 1200, 1500, 2100 }, &.{ 600, 1200, 1500 } }) |talk, *answer, at, marks| {
+                try t.expectEqual(if (warm) at else 0, try h.open(talk, &hc));
+                try t.expectEqual(warm and at != 0, hc.restoredModuleSplits(binding, at));
+                try h.rest(if (warm) at else 0);
+                if (warm) try t.expectEqual(answer.*, h.answers()) else answer.* = h.answers();
+                if (warm) for (&h.hosts) |*p| {
+                    const held = p.live.get(h.slot.ctx.plugin_slot).?.marks.items;
+                    try t.expectEqual(marks.len, held.len);
+                    for (held, marks) |m, n| try t.expectEqual(n, m.n);
+                };
+                if (warm) try t.expect(try h.r.commit(&h.slot));
+                settle.release(&h.r.xs[0], &h.slot.ctx);
+            }
+            if (!warm) continue;
+            try t.expectEqual(3, hc.entries.items.len);
+            // Up to its last token, which has a step of its own.
+            const again = try h.read(&talks[0], &hc);
+            try t.expect(again >= 2464 and again < 2500);
+            try t.expectEqual(cold[0], h.answers());
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+        }
+    };
 }
 
 // Bar: the turn after an answer starts behind it on every rank, one that leaves the answer starts where it does or at
@@ -4239,7 +4472,12 @@ test "tensor prefix mirrors whole boundaries, drains refusals and rejects a wron
     try r.init(0);
     defer r.deinit();
     const workers = r.models[1..];
-    try t.expect(try prefix.begin(&r.peer, 1, &PrefixRanks.ids, 0, true));
+    // A mark behind what is restored, past the prompt, or in one that is not saved.
+    const len = PrefixRanks.ids.len;
+    for ([_]struct { usize, bool, usize }{ .{ 2, true, 1 }, .{ 2, true, 2 }, .{ 0, true, len }, .{ 0, false, 1 } }) |c|
+        try t.expectError(error.DistBadMessage, prefix.begin(&r.peer, 1, &PrefixRanks.ids, c[0], c[1], c[2], 0));
+    try t.expectError(error.DistBadMessage, prefix.begin(&r.peer, 1, &PrefixRanks.ids, 0, true, 0, HostPrefix.max_marks + 1));
+    try t.expect(try prefix.begin(&r.peer, 1, &PrefixRanks.ids, 0, true, 0, 0));
     try r.step(&.{1}, &.{0}, &PrefixRanks.ids);
     var bytes: u64 = 256;
     workers[0].key = 70;
@@ -4261,7 +4499,7 @@ test "tensor prefix mirrors whole boundaries, drains refusals and rejects a wron
     const id = (try prefix.store(&r.peer, 1, 3, 71, &bytes)).?;
     try t.expectEqual(8192, bytes);
     try t.expect(prefix.restore(&r.peer, 2, id, 3));
-    try t.expect(try prefix.begin(&r.peer, 2, &PrefixRanks.ids, 3, true));
+    try t.expect(try prefix.begin(&r.peer, 2, &PrefixRanks.ids, 3, true, 0, 0));
     for (&r.live, workers) |*w, *f| {
         try t.expect(w.states.count() == 1 and w.states.get(2).?.pos == 3 and f.slot == 2);
         f.captured = true;
@@ -4276,7 +4514,7 @@ test "tensor prefix mirrors whole boundaries, drains refusals and rejects a wron
     workers[0].fail_restore = true;
     try t.expect(!prefix.restore(&r.peer, 3, id, 3));
     for (workers) |f| try t.expectEqual(2, f.restores);
-    try t.expect(try prefix.begin(&r.peer, 3, &PrefixRanks.ids, 0, true));
+    try t.expect(try prefix.begin(&r.peer, 3, &PrefixRanks.ids, 0, true, 0, 0));
     try r.expectAt(3, 0);
     r.corrupt = true;
     try t.expect(!prefix.restore(&r.peer, 3, id, 3));
