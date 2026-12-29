@@ -82,6 +82,56 @@ struct ContextCompactionTests {
         }
     }
 
+    @Test func testAutoSummarizeSettingDecidesWhetherANearLimitChatIsSummarized() async throws {
+        guard NSHomeDirectory().contains("mlx-compaction-test-home") else { return }
+        _ = NSApplication.shared
+        let state = AppState(startServerAtLaunch: false)
+        #expect(state.serverOptions.autoSummarizeChats, "on by default")
+        defer { state.serverOptions.autoSummarizeChats = true }
+        let long = (0..<30).map { ChatMessage(role: $0 % 2 == 0 ? .user : .assistant, content: "fact \($0)") }
+        let plan = try #require(ContextCompaction.plan(long))
+        let earlier = ContextCompaction.checkpoint(summary: "earlier summary", source: long, boundary: plan.boundary)
+        let more = (30..<44).map { ChatMessage(role: $0 % 2 == 0 ? .user : .assistant, content: "fact \($0)") }
+        for on in [true, false] {
+            state.serverOptions.autoSummarizeChats = on
+            for source in [long, long + [earlier] + more] {
+                var session = ChatSession(title: "setting")
+                session.messages = source
+                state.chatSessions.append(session)
+                let api = CountingStub()
+                api.count = 30000
+                api.summaryEvents = [.content("new summary"), .done]
+                var summaries = 0
+                api.onSummary = { summaries += 1 }
+                let sent = try await state.chatEngine.prepareCompactedContext(api: api, sessionId: session.id,
+                    config: .init(agentMode: false, mcpMode: false, enableThinking: false, voiceStyle: false,
+                                  workingDirectory: nil, tools: [], maxTokens: 256),
+                    context: 32768, tools: String(repeating: "x", count: 90000)) {
+                        ChatTurnEngine.buildPlainHistory(messages: $0)
+                    }
+                let hadSummary = source.contains { $0.contextCheckpoint != nil }
+                let text = sent.compactMap { $0["content"] as? String }
+                #expect((summaries > 0) == on)
+                #expect((state.chatSessions.last?.messages != source) == on)
+                #expect(text.first?.contains("new summary") == on)
+                if !on {
+                    #expect(text.first?.contains("earlier summary") == hadSummary)
+                    #expect(hadSummary || text == source.map(\.content))
+                }
+            }
+        }
+    }
+
+    @Test func testUntrimmedAgentHistoryKeepsWhatTheBudgetWouldDrop() {
+        let source = (0..<40).map {
+            ChatMessage(role: $0 % 2 == 0 ? .user : .assistant, content: "fact \($0) " + String(repeating: "word ", count: 90))
+        }
+        let trimmed = AgentEngine.buildAgentHistory(messages: source, contextLength: 4096, maxTokens: 1024)
+        let whole = AgentEngine.buildAgentHistory(messages: source, contextLength: 4096, maxTokens: 1024, trimToFit: false)
+        #expect(trimmed.count < source.count)
+        #expect(whole.count == source.count)
+    }
+
     @Test func testCompactionCannotSendEditedOrCancelledHistory() async throws {
         guard NSHomeDirectory().contains("mlx-compaction-test-home") else { return }
         _ = NSApplication.shared

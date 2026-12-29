@@ -686,6 +686,7 @@ extension ServerOptionsTests {
         o.toolsOnlyWhenAsked = true
         o.quitKeepsRunning = true
         o.restartOnCrash = true
+        o.autoSummarizeChats = false
 
         XCTAssertNotEqual(o, ServerOptions(), "sanity: every field moved off its default")
         let decoded = try JSONDecoder().decode(ServerOptions.self, from: try JSONEncoder().encode(o))

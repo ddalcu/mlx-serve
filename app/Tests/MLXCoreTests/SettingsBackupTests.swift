@@ -20,6 +20,7 @@ final class SettingsBackupTests: XCTestCase {
         source.voiceSilenceTimeout = 2.5
         source.voiceClonePath = "/Users/private-user/clip"
         source.decodeAttnQuantChoice = nil
+        source.autoSummarizeChats = false
         prefs.set(true, forKey: InterfacePrefKey.compactMode)
         prefs.set(true, forKey: InterfacePrefKey.terminalClipboard)
         let rules = GenerationDefaults(rules: ["top_k": .init(value: .number(32), ignoreClient: true)])
@@ -36,6 +37,7 @@ final class SettingsBackupTests: XCTestCase {
         XCTAssertEqual(restored.voiceSilenceTimeout, 2.5)
         XCTAssertEqual(restored.maxConcurrent, 7)
         XCTAssertNil(restored.decodeAttnQuantChoice)
+        XCTAssertFalse(restored.autoSummarizeChats)
         XCTAssertTrue(prefs.bool(forKey: InterfacePrefKey.compactMode))
         let rules = try GenerationDefaultsFile.load(path: file.path)
         XCTAssertEqual(rules.rules["top_k"], .init(value: .number(32), ignoreClient: true))
@@ -100,6 +102,7 @@ final class SettingsBackupTests: XCTestCase {
         local.sandbox.enabled = true
         local.host = "127.0.0.1"
         local.maxConcurrent = 7
+        local.autoSummarizeChats = false
         local.voiceSilenceTimeout = 2.5
         prefs.set(false, forKey: InterfacePrefKey.terminalClipboard)
         let input = try SettingsBackup.read(JSONSerialization.data(withJSONObject: json))

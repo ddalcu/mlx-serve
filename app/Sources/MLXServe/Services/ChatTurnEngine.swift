@@ -734,6 +734,11 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             try Task.checkCancellation()
             guard let current = session(sessionId) else { throw CancellationError() }
             let source = current.messages
+            // Off: the chat goes out whole, and one that no longer fits gets the server's refusal with its counts.
+            guard appState.serverOptions.autoSummarizeChats else {
+                contextMeasurements.removeValue(forKey: sessionId)
+                return ContextCompaction.appendingSummary(to: buildMessages(source), source: source)
+            }
             let raw = ContextCompaction.transcript(source)
             let sourceDigest = ContextCompaction.fingerprint(raw)
             func checkedSessionIndex() throws -> Int {
@@ -1138,6 +1143,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 modelContextLength: server.chatModelInfo?.contextLength
             )
             let useServerPreprocess = wantsServerImagePreprocess
+            // With summaries off a local chat overflows visibly instead of losing its oldest messages.
+            let trimToFit = appState.serverOptions.autoSummarizeChats || !server.chatIsLocal
             let buildHistory: ([ChatMessage]) -> [[String: Any]] = { source in
                 AgentEngine.buildAgentHistory(
                     messages: source,
@@ -1147,7 +1154,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         Self.buildMultimodalContent(text: text, images: msg.images ?? [], videos: msg.videos ?? [],
                                                     audio: msg.audio ?? [], serverPreprocess: useServerPreprocess)
                     },
-                    historyImages: useServerPreprocess
+                    historyImages: useServerPreprocess,
+                    trimToFit: trimToFit
                 )
             }
             let history = buildHistory(session(sessionId)?.messages ?? [])

@@ -2259,6 +2259,14 @@ private struct ServerSectionContent: View {
         }
         PortRow()
         ContextSizeRow()
+        SettingsRow(
+            title: "Summarize long chats automatically",
+            explainer: "Near the context limit, replaces older messages with a summary. Off never summarizes: once a chat no longer fits, you get an error instead of a reply."
+        ) {
+            Toggle("", isOn: $appState.serverOptions.autoSummarizeChats)
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
+        }
         if let m = meta["noVision"] {
             SettingsRow(
                 title: m.title,
