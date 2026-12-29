@@ -15,6 +15,13 @@ final class VoiceCloneModelResolutionTests: XCTestCase {
     private let configured = AudioModelPreset.qwen3TTS06B8bit
     private let other = AudioModelPreset.qwen3TTS17B8bit
 
+    func testDrama3CannotCloneInLiveModeWithoutATranscript() {
+        let local = AudioModelPreset.drama3_4bit.asCustom(id: "mine")
+        XCTAssertNil(VoiceCloneMenuModel.resolvedCloneModel(configured: .drama3_4bit, customs: [local]) {
+            $0.requiresReferenceTranscript
+        })
+    }
+
     func testTheConfiguredModelWinsWhenItIsDownloaded() {
         let picked = VoiceCloneMenuModel.resolvedCloneModel(configured: configured,
                                                             isDownloaded: { _ in true })

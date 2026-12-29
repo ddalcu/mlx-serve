@@ -235,6 +235,7 @@ struct AudioGenSettings: Codable, Equatable {
     /// the attached reference clip (live 2026-08-22).
     var text: String = ""
     var refAudioPath: String? = nil
+    var refText: String = ""
 
     private static let storageKey = "audioGenSettings"
 
@@ -274,6 +275,7 @@ extension AudioGenSettings {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .keepResident) { keepResident = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .text) { text = v }
         refAudioPath = try c.decodeIfPresent(String.self, forKey: .refAudioPath)
+        refText = try c.decodeIfPresent(String.self, forKey: .refText) ?? ""
     }
 }
 

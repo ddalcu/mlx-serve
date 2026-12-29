@@ -154,6 +154,7 @@ struct VoiceGenView: View {
     /// Selected network model's routing id (`<model>@<peer>`); nil = local.
     @State private var lanModel: String? = nil
     @State private var refAudioURL: URL? = nil
+    @State private var refText = ""
 
     @State private var refError: String? = nil
     /// True while a drag carrying a file hovers the reference-voice section —
@@ -471,6 +472,11 @@ struct VoiceGenView: View {
                         }
                     }
                 }
+                if model.requiresReferenceTranscript {
+                    TextField("Reference transcript (required)", text: $refText, axis: .vertical)
+                        .lineLimit(1...4)
+                        .textFieldStyle(.roundedBorder)
+                }
             } else if recorder.isRecording {
                 MediaDropWellFilled(isTargeted: isDropTargeted) {
                     HStack(spacing: 10) {
@@ -539,7 +545,9 @@ struct VoiceGenView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: [.command])
-                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isModelReady)
+                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isModelReady ||
+                          (model.requiresReferenceTranscript && refAudioURL != nil &&
+                           refText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             }
         }
     }
@@ -644,6 +652,7 @@ struct VoiceGenView: View {
         refError = nil
         do {
             refAudioURL = try AudioReference.normalizedReferenceWav(fromFile: url)
+            refText = ""
         } catch {
             refError = error.localizedDescription
         }
@@ -669,6 +678,7 @@ struct VoiceGenView: View {
         }
         do {
             refAudioURL = try AudioReference.normalizedReferenceWav(fromRecordedPCM: data)
+            refText = ""
         } catch {
             refError = error.localizedDescription
         }
@@ -677,6 +687,7 @@ struct VoiceGenView: View {
     private func clearReference() {
         if let url = refAudioURL { try? FileManager.default.removeItem(at: url) }
         refAudioURL = nil
+        refText = ""
     }
 
     // MARK: - Sticky settings
@@ -689,6 +700,7 @@ struct VoiceGenView: View {
         text = s.text
         // The clip is a temp transcode; only restore it while it still exists.
         refAudioURL = s.refAudioPath.flatMap { FileManager.default.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil }
+        refText = refAudioURL == nil ? "" : s.refText
     }
 
     /// Every sticky field (knobs AND the typed draft) as one `Equatable`
@@ -699,6 +711,7 @@ struct VoiceGenView: View {
         s.keepResident = keepResident
         s.text = text
         s.refAudioPath = refAudioURL?.path
+        s.refText = refText
         return s
     }
 
@@ -716,6 +729,7 @@ struct VoiceGenView: View {
             text: text,
             voice: selectedVoice,
             refAudioPath: clones ? refAudioURL?.path : nil,
+            refText: model.requiresReferenceTranscript ? refText : "",
             keepResident: keepResident,
             lanModelId: lanModel
         )

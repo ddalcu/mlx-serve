@@ -17,6 +17,50 @@ final class CustomMediaModelsTests: XCTestCase {
                   lanPeer: lan, modality: modality)
     }
 
+    func testDrama3CustomPackUsesItsOwnSizeForMemoryWarnings() throws {
+        let custom = info("local/narrator", arch: "fish_drama3", caps: ["audio"], bytesOnDisk: 72_400_000_000)
+        let preset = try XCTUnwrap(CustomMediaModels.audioPreset(for: custom.name, from: [custom]))
+        XCTAssertEqual(preset.approxDownloadGB, 72.4, accuracy: 0.1)
+        XCTAssertGreaterThan(preset.approxRAMGB, 72)
+        XCTAssertTrue(preset.requiresReferenceTranscript)
+    }
+
+    func testDrama3DiscoveryAndRequiredFiles() throws {
+        let arch = "fish_drama3"
+        XCTAssertEqual(MediaModality(modelType: arch), .voice)
+        XCTAssertTrue(discoverableMediaModelType(arch))
+        XCTAssertEqual(DownloadManager.requiredMediaMarker(modelType: arch), "codec.safetensors")
+        let prefix = "mlx-community/fish-audio-drama-3-"
+        let local = "zealerx/drama-3-mlx-4bit"
+        let models = [local, prefix + "4bit", prefix + "bf16"].map {
+            info($0, arch: arch, caps: ["audio"], modality: "speech")
+        }
+        let presets = CustomMediaModels.audioPresets(from: models)
+        XCTAssertEqual(presets.map(\.repo), [local])
+        var settings = AudioGenSettings()
+        settings.modelId = local
+        XCTAssertTrue(settings.resolvedModel(models: models).requiresReferenceTranscript)
+        settings.modelId = "lan:\(local)@studio"
+        let peer = info("\(local)@studio", arch: arch, caps: ["audio"], lan: "studio", modality: "speech")
+        XCTAssertTrue(settings.resolvedModel(models: [peer]).requiresReferenceTranscript)
+        for (repo, count) in [(prefix + "4bit", 6), (prefix + "bf16", 16), (local, 6)] {
+            let preset = try XCTUnwrap((AudioModelPreset.allIncludingVoiceOnly + presets).first { $0.repo == repo })
+            XCTAssertTrue(VoiceGenInputs.showsReference(preset))
+            let markers = preset.bundle.components[0].readyMarkers
+            let files = ["config.json", "tokenizer.json", "codec.safetensors"] +
+                (1...count).map { String(format: "model-%05d.safetensors", $0) }
+            let tree = files.map { HFSearchService.TreeFileEntry(path: $0, size: 10) }
+            let entries = files.map { ["path": $0, "type": "file"] }
+            let downloads = DownloadManager.selectNeededFiles(from: entries, selection: preset.bundle.components[0].selection)
+            XCTAssertEqual(downloads.map { $0.0 }, files)
+            XCTAssertTrue(HFSearchService.mediaStructureSatisfied(markers: markers, files: tree))
+            for missing in ["config.json", "codec.safetensors", "tokenizer.json", "model-00001.safetensors"] {
+                XCTAssertFalse(HFSearchService.mediaStructureSatisfied(markers: markers, files: tree.filter { $0.path != missing }))
+            }
+            XCTAssertFalse(HFSearchService.mediaStructureSatisfied(markers: markers, files: Array(tree.dropLast())))
+        }
+    }
+
     func testLocalPhononPacksAppearOnceAndRestoreTheirOwnBundle() throws {
         let ids = ["gradium/phonon-40m-en", "gradium/phonon-40m-multilingual"]
         let models = (ids + [AudioModelPreset.phonon31M.repo]).map {

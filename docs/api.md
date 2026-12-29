@@ -171,7 +171,7 @@ Without the draft the model runs on MLX. When Splash would fit this Mac's memory
 - `POST /v1/decisions` — typed decisions (d1, Clef): `{"model", "state": <string|object>, "questions": {id: {"type": "choice"|"score"|"noul", "instructions", "criteria"}}}` returns `answers` (`choice`+`confidence`+`probabilities`, `score`+`confidence`+`legend`+`probabilities`, or `noul`). An object state is serialized like Python's `json.dumps`. Limits: 64 questions (`MLX_SERVE_LAYA_MAX_QUESTIONS`), 32768 input tokens (`MLX_SERVE_LAYA_MAX_INPUT_TOKENS`), 4 MB body. A d1-2B pack also takes up to 16 `images` (base64 or data URLs); `audio` and `video` are a 400, as are images on D1-3B; `choice` criteria is an object or a list of labels, up to 255 options. d1-2B and d1-Omni-2B also take `"multiple": true` on a choice (answers `choices` and each option's P(yes) in `probabilities`) and `{"type": "number", "range": [low, high], "step"?, "unit"?}` (answers `number`, the median, and `interval`, the central 80%); `text`, `date`, `box` and a `number` without a `range` are a 400. A Clef pack also takes up to 16 `images` (base64 or data URLs).
   - Clef’s `max_length` budgets the entire input, including the prompt, images and schema. The default and maximum are 16,384 tokens, reduced by any lower server or backbone limit. Values outside the integer range from 1 to that maximum return HTTP 400. By default Clef cuts the end of the state to fit and reports the number of dropped tokens in `usage.truncated_tokens` only when it cuts. Set `"truncate": false` to get HTTP 400 instead. If the fixed content alone exceeds the budget, Clef always returns HTTP 400.
 - `POST /v1/images/generations`, `POST /v1/images/edits` — image generation and instruction edits; the edits endpoint speaks the OpenAI SDK's multipart shape (`client.images.edit`), including repeated `image[]` for multi-reference. Opt-in `"preview": true` on `/v1/images/generations` with `"stream": true` attaches a Latent2RGB JPEG (`preview_max_side`, default 256, `0` = latent native) to each denoise `progress` event (MiniMax-H3-Image, FLUX.2, MOSS-Image, Krea, Qwen-Image, Ming-Image; not Mage-Flow)
-- `POST /v1/audio/speech` — Qwen3-TTS (Base: `ref_audio` clones a voice, with `ref_text` its delivery too; CustomVoice: `voice` names a built-in speaker, `instructions` style it; VoiceDesign: `instructions` describe the voice; `seed`), Kokoro (`voice` picks or blends one of 54), [Phonon](#phonon-speech) (streaming PCM), [Supertonic](#supertonic-speech) or Ming-3.0-tts (below), WAV by default; on Qwen3-TTS and Kokoro `response_format: "pcm"` answers the same samples with no header (`audio/pcm`, not with `stream`), and an LFM3 speech model streams like [Phonon](#phonon-speech)
+- `POST /v1/audio/speech` — Qwen3-TTS (Base: `ref_audio` clones a voice, with `ref_text` its delivery too; CustomVoice: `voice` names a built-in speaker, `instructions` style it; VoiceDesign: `instructions` describe the voice; `seed`), Kokoro (`voice` picks or blends one of 54), [Fish Audio Drama 3](#fish-audio-drama-3) (multi-speaker, streaming and cloning), [Phonon](#phonon-speech) (streaming PCM), [Supertonic](#supertonic-speech) or Ming-3.0-tts (below), WAV by default; on Qwen3-TTS and Kokoro `response_format: "pcm"` answers the same samples with no header (`audio/pcm`, not with `stream`), and an LFM3 speech model streams like [Phonon](#phonon-speech)
 - [Live microphone and interruption events](#live-conversation) via WebSocket at `/v1/audio/conversation`
 - `POST /v1/audio/transcriptions` — speech to text with Qwen3-ASR (mlx-community's `Qwen3-ASR-0.6B`/`1.7B` packs), the OpenAI SDK's multipart form (`client.audio.transcriptions.create`): a WAV `file` (any rate and channel count; one past 20 minutes is transcribed in pieces cut where it is quietest), optional `language` (ISO code or name; omitted, the model detects it), `prompt` (context such as names to spell), `temperature`, `response_format` `json`, `text`, `verbose_json`, `srt`, `vtt` or `diarized_json`, and `timestamp_granularities[]` (`word` adds `words`). Times come from Qwen3-ForcedAligner (`mlx-community/Qwen3-ForcedAligner-0.6B-8bit`, listed with the `alignment` capability and loaded when a request asks for times): `verbose_json` segments end at sentences and pauses, every word carries `start`/`end`, `srt`/`vtt` are those segments, and a clip past 180 s is cut where it is quietest and each piece transcribed and timed, as the official toolkit does. It times Chinese, Cantonese, English, German, Spanish, French, Italian, Portuguese, Russian, Korean and Japanese; another language, or no aligner on disk, gives one segment over the clip (`srt`/`vtt` without an aligner are a named 400). `diarized_json` is OpenAI's speaker-labelled shape (`segments` with `speaker` "A", "B", … in the order they first speak) from Nemotron 3 Diarization (`mlx-community/Nemotron-3-Diarization-8bit`, up to eight speakers, listed with the `diarization` capability), run once over the whole clip; a segment also closes where the speaker changes. Without the diarizer on disk it is a named 400; `known_speaker_names[]` is too. With Nemotron 3.5 Transcribe loaded none of this needs a companion: it times every word with its own CTC head (NVIDIA's banded aligner; a pack converted without the head, like mlx-audio's, answers `verbose_json` untimed and `srt`/`vtt` with a named 400), `diarized_json` asks it for the card's speaker-tagged transcript and names each word's speaker from its own speaker model, and it drafts with its MTP head. No `stream`; other audio formats are named 400s
   - With `timestamp_granularities[]=word`, `diarized_json` includes a top-level `words` array only for models that score words (currently Nemotron 3.5 Transcribe with a CTC head). Qwen3-ASR omits this array.
@@ -241,6 +241,32 @@ The Stella model itself is not published; this is the serving code only.
 | `cfg`, `steps` | Guidance 0 to 10 (default 2) and sampler steps 1 to 32 (default 6) |
 | `temperature` | How lively the face is, 0 to 10 (default the model's own) |
 | `affect` | Six comma-separated values |
+
+### Fish Audio Drama 3
+
+`POST /v1/audio/speech` accepts mlx-audio `fish_drama3` packs such as [4-bit](https://huggingface.co/mlx-community/fish-audio-drama-3-4bit),
+[bf16](https://huggingface.co/mlx-community/fish-audio-drama-3-bf16) and [zealerx 4-bit](https://huggingface.co/zealerx/drama-3-mlx-4bit).
+Keep the model shards, `config.json`, `tokenizer.json` and `codec.safetensors` together. Convert the original
+`fish_omni` FP8 export with mlx-audio's `fish_drama3.convert` first. Review the [Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE)
+before use, especially for hosted services. Use voices you have permission to reproduce.
+
+```sh
+curl http://localhost:8080/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"model":"mlx-community/fish-audio-drama-3-4bit","input":"<|speaker:0|> Ready? <|speaker:1|> [laughs] Almost.","seed":3}' \
+  -o dialogue.wav
+```
+
+- `input` (or `text`) accepts speaker tags from `<|speaker:0|>` to `<|speaker:15|>` and inline cues such as `[whispers]`.
+  Untagged text uses speaker 0. Leave `voice` at `default` and `speed` at 1.
+- For one voice, send `ref_audio` (base64 WAV) and `ref_text` (its transcript) together. For several, send
+  `"references":[{"audio":"<base64 WAV>","text":"<|speaker:0|> Good morning."},{"audio":"<base64 WAV>","text":"<|speaker:1|> Hello."}]`
+  instead. Each clip can be up to 30 s, with 16 clips and 120 s total. A transcript can be up to 4096 bytes.
+- WAV is mono 44.1 kHz. `response_format:"pcm"` returns raw little-endian 24 kHz mono PCM16. With `stream:true`, PCM is chunked
+  and WAV uses SSE with 24 kHz PCM16 `audio` events followed by a `complete` event containing the 44.1 kHz WAV.
+- `seed` defaults to 0, `temperature` to 1 (0–2), `top_p` to 0.9 (above 0 through 1) and `top_k` to 4097 (1–4097).
+  `max_frames` caps each chunk at 1–1024 frames, default 1024. A frame lasts 2048 samples. Long scripts split automatically
+  and carry the first and most recent completed chunks as history. Limits are 50,000 input bytes, 256 chunks and 16,384
+  prompt rows per chunk including references and history.
 
 ### Phonon speech
 

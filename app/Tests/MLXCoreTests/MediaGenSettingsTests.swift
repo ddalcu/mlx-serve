@@ -76,6 +76,8 @@ final class MediaGenSettingsTests: XCTestCase {
         s.modelId = "mlx-audio/qwen3-tts-1.7b-base"
         s.keepResident = true
         s.text = "round-trip me"
+        s.refAudioPath = "clip.wav"
+        s.refText = "A reference transcript."
         let decoded = try JSONDecoder().decode(AudioGenSettings.self, from: try JSONEncoder().encode(s))
         XCTAssertEqual(decoded, s)
     }

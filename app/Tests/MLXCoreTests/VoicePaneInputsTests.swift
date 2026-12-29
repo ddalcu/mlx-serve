@@ -11,6 +11,12 @@ final class VoicePaneInputsTests: XCTestCase {
         AudioGenRequest(model: model, text: "hello", refAudioPath: path)
     }
 
+    func testDrama3FrameRateDeterminesGeneratedDuration() {
+        let model = AudioModelPreset.drama3_4bit.asCustom(id: "mine")
+        XCTAssertEqual(model.generatedSeconds(frames: 100), 204800.0 / 44100, accuracy: 1e-6)
+        XCTAssertEqual(AudioModelPreset.qwen3TTS06B.generatedSeconds(frames: 100), 8)
+    }
+
     func testACloningModelSendsTheClip() {
         let req = request(.qwen3TTS06B8bit, path: "/tmp/voice.wav")
         XCTAssertEqual(AudioGenRequest.clonableReference(req), "/tmp/voice.wav")

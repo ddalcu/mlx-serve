@@ -1,0 +1,20 @@
+# Fish Audio Drama 3
+
+Owns `fish_drama3` MLX speech packs with a Qwen3.5-MoE backbone, a temporal codebook tower and `codec.safetensors`. The upstream `fish_omni` FP8 layout needs conversion. Local reference pack: `zealerx/drama-3-mlx-4bit`.
+
+- Tokenize each reference-bracket-v1 segment separately. The semantic token already selects codebook zero. Mix book one into the backbone and add books two through nine at tower entry. Prompt row i predicts row i+1, including across prefill windows.
+- Keep DAC state across chunks but never across requests. The model can emit a final semantic zero before EOS. Hold that frame until the next token so it cannot reach live PCM as a click.
+
+## Parity
+
+Set `DRAMA3_MODEL` to a local pack, `DRAMA3_FIXTURE` to a scratch .safetensors path and `DRAMA3_CODEC_FIXTURE` to a scratch directory. With mlx-audio 0.6.5 in the oracle environment:
+
+```sh
+python tests/dump_fish_drama3.py "$DRAMA3_MODEL" "$DRAMA3_FIXTURE"
+python tests/dump_drama3_codec.py "$DRAMA3_MODEL" "$DRAMA3_CODEC_FIXTURE"
+zig build test -Dtest-filter=fish_drama3
+zig build -Doptimize=ReleaseFast -Dunits=true
+bash tests/test_fish_drama3.sh
+```
+
+Compare teacher-forced logits per head and codec output on identical inputs. Random draws are local to a request and do not reproduce Python's random stream.

@@ -801,6 +801,21 @@ extension AudioModelPreset {
                     readyMarkers: ["config.json", "model.safetensors", "tokenizer.json", "default-voice.safetensors"]
                 )], sizeEstimateGB: approxDownloadGB
             )
+        case .drama3:
+            // The converter writes numbered shards without an index. Community conversions can split differently.
+            let count = switch repo {
+            case Self.drama3.repo: 16
+            case Self.drama3_4bit.repo, "zealerx/drama-3-mlx-4bit": 6
+            default: 1
+            }
+            let shards = (1...count).map { String(format: "model-%05d.safetensors", $0) }
+            return MediaBundle(
+                id: "drama3:\(repo)", displayName: name,
+                components: [MediaComponent(
+                    repo: repo, selection: FileSelection(),
+                    readyMarkers: ["config.json", "tokenizer.json", "codec.safetensors"] + shards
+                )], sizeEstimateGB: approxDownloadGB
+            )
         case .ming: return .ming(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .kokoro: return .kokoro(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .qwen3: return .tts(repo: repo, displayName: name, sizeGB: approxDownloadGB)

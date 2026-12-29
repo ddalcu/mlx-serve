@@ -336,6 +336,17 @@ MIT License
 ================================================================================
 
 --------------------------------------------------------------------------------
+mlx-audio 0.6.5
+https://github.com/Neywa-Labs/mlx-audio
+Copyright (c) 2024 Prince Canuma
+Licensed under the MIT License (the permission and warranty terms in LICENSE).
+
+The fish_drama3 speech plugin ports the frame prompt, generation, temporal
+codebook tower and Fish S1 DAC from mlx-audio. Model weights are downloaded
+separately and subject to the Fish Audio Community License.
+https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE
+
+--------------------------------------------------------------------------------
 Svelte 5.57.2
 https://github.com/sveltejs/svelte/tree/svelte@5.57.2
 Copyright (c) 2016-2025 Svelte Contributors
