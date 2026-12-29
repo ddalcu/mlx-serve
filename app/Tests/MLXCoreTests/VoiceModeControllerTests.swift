@@ -33,7 +33,7 @@ final class VoiceModeControllerTests: XCTestCase {
         func preflight() async -> VoicePreflight.Snapshot {
             preflightSnapshot ?? VoicePreflight.Snapshot(micAuthorized: authorized, asrReady: true)
         }
-        func start() throws { startCount += 1; events.append("start") }
+        func start() { startCount += 1; events.append("start") }
         func stop() { stopCount += 1; events.append("stop") }
         /// The audio of the utterance being finalized (native voice sends it).
         var utterancePCM: [Float] = []

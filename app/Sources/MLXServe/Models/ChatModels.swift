@@ -222,6 +222,12 @@ struct ChatImage: Identifiable, Codable, Equatable {
 
 enum ThinkingDuration {
 
+    /// While it runs: the reply's token count so far. Shown from the second
+    /// token, so there is no singular to spell.
+    static func liveLabel(tokens: Int) -> String {
+        tokens > 1 ? L10n.format("Thinking · %lld tokens", tokens) : L10n.text("Thinking")
+    }
+
     /// "Thinking" until measured, then "Thinking took 2 minutes 7 seconds".
     static func label(seconds: Double?) -> String {
         guard let seconds, seconds >= 1 else { return "Thinking" }
@@ -437,7 +443,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     }
 }
 
-struct ModelInfo {
+struct ModelInfo: Equatable {
     // This request alias shares the same weights and takes no extra resident model slot.
     var glpID: String? = nil
     var name: String

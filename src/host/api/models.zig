@@ -836,8 +836,7 @@ pub fn loadProgressBody(allocator: std.mem.Allocator, io: std.Io, registry: *Mod
     return buf.toOwnedSlice(allocator);
 }
 
-/// `POST /v1/models/rescan`: re-walk the boot roots and register stubs for
-/// new dirs, clearing failed loads (`ModelRegistry.rescan`). Answers `{"added":N}`.
+/// `POST /v1/models/rescan`: refresh the discovered stubs. Answers `{"added":N}`.
 pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
     const registry = http_server.global_registry orelse {
         try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Registry not ready", 503);

@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- **A warm-up that a busy server cut short runs again at the next load**, instead of never.
-
 ## v27.1.1 — Splash, voices and a safer server
 
 ### Highlights
@@ -25,6 +21,7 @@
 - **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
 - **Sushi and engine plugins** count against `--max-resident-mem` too: loading one unloads idle models first instead of running out of GPU memory.
 - **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
+- **The app** counts tokens while a model thinks, and voice mode, the Models list and long replies hold up the window less.
 - **Plugins** built for an earlier release are offered a rebuild after the update instead of showing a loader error.
 - **Downloads** no longer leave corrupt or half-installed models, and cancelling one keeps the models you already had.
 - **NVIDIA and Linux:** faster music generation (lossy MXFP8 by default on RTX 50 cards; `--no-w8a8` turns it off), no VRAM lost to a host-RAM reserve, compiled kernels survive a reboot, and long prompts no longer fail with `--kv-quant 4` or `8`.
@@ -32,6 +29,8 @@
 - **Every model Sushi supports now runs on it without an update here**: the server asks the bundled Sushi engine which packs it serves instead of keeping its own list, which adds Mistral 5 (NemoChonk) STQ packs. Packs MLX already serves stay on MLX.
 - **New recommended models for every Mac**, the same list on the welcome screen, the first-run card and the Recommended tab: Qwen4 (Sushi) from 24 GB, Mistral 5 Nano from 36 GB and DeepSeek-V4.1-Flash on 256 and 512 GB. A model that does not fit your Mac is no longer suggested first.
 - **Sushi packs** now download with their optional looped-reasoning adapter.
+- **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
+- **A warm-up that a busy server cut short runs again at the next load**, instead of never.
 
 ### Before you upgrade
 

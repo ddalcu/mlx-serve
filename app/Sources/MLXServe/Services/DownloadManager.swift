@@ -786,6 +786,10 @@ class DownloadManager: ObservableObject {
     /// at least one non-trivial .gguf" — they ship a single artifact, not the
     /// MLX safetensors tree.
     func isReady(_ repoId: String) -> Bool {
+        remembered(repoId) { readyOnDisk(repoId) }
+    }
+
+    private func readyOnDisk(_ repoId: String) -> Bool {
         guard let modelDir = existingModelDir(for: repoId) else { return false }
         let fm = FileManager.default
 
@@ -1530,9 +1534,14 @@ class DownloadManager: ObservableObject {
     private static let readyCacheSeconds: TimeInterval = 3
 
     func componentReady(_ comp: MediaComponent) -> Bool {
-        let key = comp.repo + "|" + comp.readyMarkers.joined(separator: ",")
+        remembered(comp.repo + "|" + comp.readyMarkers.joined(separator: ",")) {
+            Self.componentReady(comp, roots: readRoots)
+        }
+    }
+
+    private func remembered(_ key: String, _ read: () -> Bool) -> Bool {
         if let hit = readyCache[key], Date().timeIntervalSince(hit.at) < Self.readyCacheSeconds { return hit.ready }
-        let ready = Self.componentReady(comp, roots: readRoots)
+        let ready = read()
         readyCache[key] = (ready, Date())
         return ready
     }
@@ -1834,6 +1843,7 @@ class DownloadManager: ObservableObject {
     /// LM Studio's tree or a custom folder, not just `~/.mlx-serve/models`).
     @discardableResult
     func removeGgufQuant(at path: String) -> Bool {
+        readyCache.removeAll()
         var roots = [modelsDir]
         if let lms = lmStudioRoot { roots.append(lms) }
         if let custom = resolvedCustomRoot() { roots.append(custom) }

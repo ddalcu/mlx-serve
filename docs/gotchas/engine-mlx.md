@@ -1648,7 +1648,8 @@ the model is ready first and serves a short plan when the server is idle (a forw
 chat, a long prompt, that prompt with other endings), each request admitted alone so a real one never decodes
 beside it, the model never held so it stays evictable (an unload drops the warm-up first); `--warmup-full` serves
 that and a ladder of prompt sizes before ready, which a benchmark needs. A marker per plan beside Metal's cache,
-keyed on the build, the OS build and the pack, makes every later load owe nothing. macOS only. Guards:
+keyed on the build, the OS build and the pack, makes every later load owe nothing; a warm-up that gave way to
+requests writes none, so the next load serves it again. macOS only. Guards:
 `tests/test_first_request_compiles.sh` (a copy of the binary under another bundle id starts with an empty cache),
 `owed`, `nextStep`, `forget`, `an idle warm-up waits beside a real request without holding its model`.
 

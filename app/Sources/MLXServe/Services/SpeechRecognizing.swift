@@ -21,8 +21,8 @@ protocol SpeechRecognizing: AnyObject {
     /// What voice needs, read before opening the mic (prompting for the mic if undecided). A protocol requirement so
     /// the concrete recognizer's override is dynamically dispatched; fakes fall back to the extension default.
     func preflight() async -> VoicePreflight.Snapshot
-    /// Open the mic and begin listening. Throws if the engine can't start.
-    func start() throws
+    /// Open the mic and begin listening. A mic that cannot open is reported through `onError`, maybe after this returns.
+    func start()
     /// Stop the mic; a transcription still in flight is dropped.
     func stop()
     /// The audio of the utterance `onFinalTranscript` just finalized, 16 kHz mono (native voice sends it).
@@ -47,7 +47,10 @@ func makeSpeechRecognizer() -> any SpeechRecognizing {
 /// utterance.
 @MainActor
 final class ServerSpeechRecognizer: SpeechRecognizing {
-    let engine = AVAudioEngine()
+    /// Opening and closing the mic block for tenths of a second: `engine` and `tapped` are used on `audio` only, in order.
+    private let audio = DispatchQueue(label: "mlx-serve.microphone", qos: .userInitiated)
+    private let engine = AVAudioEngine()
+    nonisolated(unsafe) private var tapped = false
 
     private(set) var level: Float = 0
     private(set) var utterancePCM: [Float] = []
@@ -80,8 +83,8 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
     private var utterance = UtteranceAudio()
     /// An utterance is with the speech model; the mic's VAD waits for its words.
     private var transcribing = false
-    /// Bumped by `stop()`: a transcript arriving after it belongs to a session that is gone.
-    private var generation = 0
+    /// Bumped by `stop()`: a transcript, sound or mic error arriving after it belongs to a session that is gone.
+    private(set) var generation = 0
 
     init(transcribe: (@MainActor ([Float]) async -> String?)? = nil, ready: (@MainActor () -> Bool)? = nil) {
         self.transcribe = transcribe ?? { await VoiceASR.transcribe($0) }
@@ -95,34 +98,23 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
                                 asrReady: VoicePreflight.asrReady(wantsWords: wantsWords?() ?? true, onDisk: ready()))
     }
 
-    func start() throws {
+    /// Returns before the mic is open; a mic that cannot open is reported through `onError`.
+    func start() {
         // Idempotent: `AVAudioEngine` raises (and aborts the app) if a second tap is installed on a bus that already
         // has one, so a stray double-`start()` must never reach `installTap` with the old tap in place.
         stop()
 
-        let input = engine.inputNode
-        let format = input.inputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            throw NSError(domain: "SpeechRecognizer", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "No usable audio input device."])
-        }
-
-        speaking = false
         lastVoiceAt = Date()
         ambient = AmbientFloor()
         utterance = UtteranceAudio()
 
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            guard let self else { return }
-            let rms = Self.rms(of: buffer)
-            let heard = Self.mono16k(buffer)
-            let seconds = Double(buffer.frameLength) / buffer.format.sampleRate
-            DispatchQueue.main.async {
-                self.noteAudio(heard, rms: rms, seconds: seconds, at: Date())
+        let gen = generation
+        audio.async {
+            do { try self.openMic(gen) } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async { self.micFailed(message, generation: gen) }
             }
         }
-        engine.prepare()
-        try engine.start()
 
         silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkSilence(at: Date()) }
@@ -133,10 +125,45 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
         generation += 1
         transcribing = false
         silenceTimer?.invalidate(); silenceTimer = nil
-        engine.inputNode.removeTap(onBus: 0)
-        if engine.isRunning { engine.stop() }
         speaking = false
         level = 0
+        audio.async { self.closeMic() }
+    }
+
+    nonisolated private func openMic(_ gen: Int) throws {
+        let input = engine.inputNode
+        let format = input.inputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw NSError(domain: "SpeechRecognizer", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "No usable audio input device."])
+        }
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+            guard let self else { return }
+            let rms = Self.rms(of: buffer)
+            let heard = Self.mono16k(buffer)
+            let seconds = Double(buffer.frameLength) / buffer.format.sampleRate
+            DispatchQueue.main.async {
+                guard gen == self.generation else { return }
+                self.noteAudio(heard, rms: rms, seconds: seconds, at: Date())
+            }
+        }
+        tapped = true
+        engine.prepare()
+        try engine.start()
+    }
+
+    /// Asking an unused engine for its input node builds the audio unit, so a mic that never opened is left alone.
+    nonisolated private func closeMic() {
+        guard tapped else { return }
+        tapped = false
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+    }
+
+    func micFailed(_ message: String, generation gen: Int) {
+        guard gen == generation else { return }
+        stop()
+        onError?(message)
     }
 
     // MARK: VAD + endpointing (main actor)
@@ -185,14 +212,14 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
         }
     }
 
-    static func mono16k(_ buffer: AVAudioPCMBuffer) -> [Float] {
+    nonisolated static func mono16k(_ buffer: AVAudioPCMBuffer) -> [Float] {
         guard let ch = buffer.floatChannelData, buffer.frameLength > 0 else { return [] }
         let n = Int(buffer.frameLength)
         let channels = (0..<Int(buffer.format.channelCount)).map { Array(UnsafeBufferPointer(start: ch[$0], count: n)) }
         return UtteranceAudio.downmix16k(channels: channels, sampleRate: buffer.format.sampleRate)
     }
 
-    static func rms(of buffer: AVAudioPCMBuffer) -> Float {
+    nonisolated static func rms(of buffer: AVAudioPCMBuffer) -> Float {
         guard let ch = buffer.floatChannelData, buffer.frameLength > 0 else { return 0 }
         let n = Int(buffer.frameLength)
         var sum: Float = 0
