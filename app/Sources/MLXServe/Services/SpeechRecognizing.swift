@@ -21,8 +21,8 @@ protocol SpeechRecognizing: AnyObject {
     /// What voice needs, read before opening the mic (prompting for the mic if undecided). A protocol requirement so
     /// the concrete recognizer's override is dynamically dispatched; fakes fall back to the extension default.
     func preflight() async -> VoicePreflight.Snapshot
-    /// Open the mic and begin listening. Throws if the engine can't start.
-    func start() throws
+    /// Open the mic and begin listening. A mic that cannot open is reported through `onError`, maybe after this returns.
+    func start()
     /// Stop the mic; a transcription still in flight is dropped.
     func stop()
     /// The audio of the utterance `onFinalTranscript` just finalized, 16 kHz mono (native voice sends it).
