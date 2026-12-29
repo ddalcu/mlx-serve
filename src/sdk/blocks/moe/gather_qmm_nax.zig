@@ -327,8 +327,14 @@ fn launchWithTiles(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     return applyOne(try kernel(false), &inputs, cfg, s);
 }
 
+fn canaryCounts(key: CanaryKey) [8]u32 {
+    // Keep 340 rows, with a full tile and a tail even for the 160-row MXFP4 plan.
+    if (key.mx and key.plan.bm == 160) return .{ 38, 0, 5, 33, 64, 17, 172, 11 };
+    return .{ 70, 0, 5, 33, 64, 17, 140, 11 };
+}
+
 fn canary(key: CanaryKey, s: mlx.mlx_stream) !bool {
-    const counts = [_]u32{ 70, 0, 5, 33, 64, 17, 140, 11 };
+    const counts = canaryCounts(key);
     const rows: c_int = 340;
     const n: c_int = if (key.align_n) 128 else 96;
     const k: c_int = if (key.align_k) 256 else if (key.plan.bk == 128) 320 else 160;
@@ -514,7 +520,7 @@ fn canaryMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream)
     var x = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ tokens, 1, k }, 3, .bfloat16, 0, 0.5, random_key, s));
-    const counts = [_]u32{ 70, 0, 5, 33, 64, 17, 140, 11 };
+    const counts = canaryCounts(key);
     var ids_data: [rows]u32 = undefined;
     var map_data: [rows]u32 = undefined;
     var wt_data: [rows]f32 = undefined;
@@ -1342,18 +1348,21 @@ fn expectBitEqualNan(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !voi
 test "segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e8m0 scale code (NaNs, subnormals, 2^-127..2^127), NaN rows, the clamp on NaN" {
     try requireNax();
     errdefer dropOwnLatch();
+    const saved = env.override(.MLX_SERVE_MXFP4_PROMPT_TILES, null);
+    defer saved.restore();
+    const ultra: device_mod.Device = .{ .gen = 17, .dies = 2, .nax = true };
     const s = mlx.gpuStream();
     const experts: c_int = 8;
     const n: c_int = 64;
     const k: c_int = 512;
-    const tokens: c_int = 96;
+    const tokens: c_int = 104;
     const rows = tokens * 4;
     const alloc = std.testing.allocator;
     const ids_data = try alloc.alloc(u32, @intCast(rows));
     defer alloc.free(ids_data);
-    // Exercise both sides of the 16-row fragment and 64-row tile boundaries.
+    // Exercise both sides of the 16-row and 64-row boundaries and a full 160-row tile plus a tail.
     var offset: usize = 0;
-    for ([_]usize{ 1, 15, 16, 17, 63, 64, 65, 143 }, 0..) |count, expert| {
+    for ([_]usize{ 1, 15, 16, 17, 63, 64, 65, 175 }, 0..) |count, expert| {
         @memset(ids_data[offset..][0..count], @intCast(expert));
         offset += count;
     }
@@ -1412,13 +1421,17 @@ test "segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e
             defer _ = mlx.mlx_array_free(ref);
             try expectBitEqualNan(ref, got, s);
             if (group == 32) {
-                const regs: Plan = .{ .sched = .db, .bm = 64, .bk = 64, .gx = 4, .pad = 0, .mx_regs = true };
-                const down = try launch(x_rep, b[0], b[1], none, ids, 4, group, true, regs, s);
-                defer _ = mlx.mlx_array_free(down);
-                try expectBitEqualNan(ref, down, s);
-                const gu = try launchMapped(x, row_map, b[0], b[1], none, ids, null, 4, group, true, regs, s);
-                defer _ = mlx.mlx_array_free(gu);
-                try expectBitEqualNan(ref, gu, s);
+                for ([_]c_int{ 128, 2047, 3840, 6144, 8191 }) |width| {
+                    const p = mxPromptPlan(6 * width, 384, 5120, 4608, true, ultra);
+                    if (p.mx_regs) {
+                        const down = try launch(x_rep, b[0], b[1], none, ids, 4, group, true, p, s);
+                        defer _ = mlx.mlx_array_free(down);
+                        try expectBitEqualNan(ref, down, s);
+                    }
+                    const gu = try launchMapped(x, row_map, b[0], b[1], none, ids, null, 4, group, true, p, s);
+                    defer _ = mlx.mlx_array_free(gu);
+                    try expectBitEqualNan(ref, gu, s);
+                }
             }
         }
         // The paired kernel, clamped at 1 after per-expert scales (one NaN among them would be refused at load, so
