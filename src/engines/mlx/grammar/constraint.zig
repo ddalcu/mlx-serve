@@ -148,6 +148,7 @@ pub fn commitForcedConstraintToken(self: *Generator, allocator: std.mem.Allocato
         // transition so the drained sequence cannot re-trigger recovery.
         constraint.pstate.recovering = false;
         constraint.pstate.phase = .json_body;
+        constraint.grammar.allowLeadingSeparator();
         constraint.pending_span = .{ .token_index = @intCast(self.generated_ids.items.len), .byte_offset = 0 };
         self.loop_guard_start = self.generated_ids.items.len;
     }

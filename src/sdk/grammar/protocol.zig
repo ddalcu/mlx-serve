@@ -436,7 +436,6 @@ pub const State = struct {
     pub fn initChoice() State {
         return .{ .phase = .choice };
     }
-
 };
 
 // ── Choice-phase opener predicates ───────────────────────────────────────────
@@ -749,6 +748,7 @@ fn acceptsSuffix(grammar: *json_grammar.Grammar, suffix: []const u8) !bool {
     const snap = try grammar.snapshot();
     defer grammar.discardSnapshot(snap);
     defer grammar.restoreFrom(snap) catch unreachable; // original stack capacity is retained
+    grammar.allowLeadingSeparator();
     for (suffix) |c| if (!try grammar.acceptByteFast(c)) return false;
     return true;
 }
@@ -1860,4 +1860,35 @@ test "Gemma prompt can end immediately after the thought channel name" {
     p.configureChannels();
     try testing.expect(p.startFromPrompt("<|turn>model\n<|channel>thought"));
     try testing.expectEqual(Phase.reasoning, p.startState().phase);
+}
+
+test "reasoning close admits a bounded separator before JSON" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"],"additionalProperties":false}
+    );
+    defer schema.deinit();
+    var grammar = try json_grammar.Grammar.init(testing.allocator, &schema);
+    defer grammar.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const words = try arena.allocator().dupe(?[]const u8, &.{
+        "</think>\n\n{\"x\":1}",                               "</think>\n{\"x\":\"invalid\"}",
+        "</think>\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n{\"x\":1}", "</think>\n",
+    });
+    var tb = try token_mask.TokenBytes.init(arena, words, null);
+    defer tb.deinit();
+    var proto = makeProtocol(null, BARE_THINK_CLOSER, &.{});
+    proto.closer_atomic = null;
+    proto.closer_span_candidates = &.{ 0, 1, 2, 3 };
+    var state = State.initPromptOpened();
+    var mask: [4]bool = undefined;
+    _ = try applyReasoningMask(&proto, &state, &grammar, &tb, &mask);
+    try testing.expectEqual([4]bool{ true, false, false, true }, mask);
+    try testing.expect(!(try grammar.allowedBytes()).contains('\n'));
+
+    const separator = observeProtocolToken(&proto, &state, 3, words[3]).?;
+    try testing.expectEqual(Phase.json_body, state.phase);
+    grammar.allowLeadingSeparator();
+    for (separator) |byte| try testing.expect(try grammar.acceptByte(byte));
+    for ("\n{\"x\":1}") |byte| try testing.expect(try grammar.acceptByte(byte));
+    try testing.expect(grammar.isComplete());
 }

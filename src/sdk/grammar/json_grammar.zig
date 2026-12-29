@@ -177,6 +177,7 @@ pub const Grammar = struct {
     /// Set true once all configurations have rejected and recovery is impossible.
     dead: bool = false,
     ws_run: u16 = 0,
+    leading_separator: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, schema: *const Schema) std.mem.Allocator.Error!Grammar {
         var g: Grammar = .{
@@ -186,6 +187,11 @@ pub const Grammar = struct {
         };
         try g.stack.append(gpa, .{ .schema = schema.root, .sub = .expect_value });
         return g;
+    }
+
+    /// A canonical reasoning boundary can precede the root with JSON whitespace.
+    pub fn allowLeadingSeparator(self: *Grammar) void {
+        self.leading_separator = true;
     }
 
     pub fn deinit(self: *Grammar) void {
@@ -292,13 +298,14 @@ pub const Grammar = struct {
         seen: []u64, // owned
         dead: bool,
         ws_run: u16,
+        leading_separator: bool,
     };
 
     pub fn snapshot(self: *const Grammar) std.mem.Allocator.Error!Snapshot {
         const stack = try self.gpa.dupe(Frame, self.stack.items);
         errdefer self.gpa.free(stack);
         const seen = try self.gpa.dupe(u64, self.seen.items);
-        return .{ .stack = stack, .seen = seen, .dead = self.dead, .ws_run = self.ws_run };
+        return .{ .stack = stack, .seen = seen, .dead = self.dead, .ws_run = self.ws_run, .leading_separator = self.leading_separator };
     }
 
     pub fn restoreFrom(self: *Grammar, snap: Snapshot) std.mem.Allocator.Error!void {
@@ -308,6 +315,7 @@ pub const Grammar = struct {
         try self.seen.appendSlice(self.gpa, snap.seen);
         self.dead = snap.dead;
         self.ws_run = snap.ws_run;
+        self.leading_separator = snap.leading_separator;
     }
 
     pub fn discardSnapshot(self: *const Grammar, snap: Snapshot) void {
@@ -356,7 +364,7 @@ fn advanceOneInner(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     const before_root = g.stack.items.len == 1 and g.topConst().sub == .expect_value;
 
     // Free whitespace handling for between-token positions.
-    if (isWs(byte) and !before_root and canAcceptFreeWhitespace(g.topConst())) {
+    if (isWs(byte) and (!before_root or g.leading_separator) and canAcceptFreeWhitespace(g.topConst())) {
         return freeWhitespace(g);
     }
 
