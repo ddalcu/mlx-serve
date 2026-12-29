@@ -44,7 +44,7 @@ final class LocalModelPickerTests: XCTestCase {
         XCTAssertFalse(model("unknown").isChatPickable)
     }
 
-    /// Every pack here says `qwen3` or a chat Gemma type; no server is running to ask.
+    /// Every pack here names a chat `model_type`, and no server is running to ask.
     @MainActor
     func testEmbeddingPacksOnDiskAreNeverOfferedOrAutoSelected() throws {
         let fm = FileManager.default
@@ -75,11 +75,13 @@ final class LocalModelPickerTests: XCTestCase {
             scan("acme/renamed", sidecar: true),
             scan("acme/declared", config: #"{"model_type":"qwen3","pooling_mode":"last_token"}"#),
             scan("mlx-community/embeddinggemma-300m-4bit", config: #"{"model_type":"gemma3_text","use_bidirectional_attention":true}"#),
+            scan("acme/null-inside", config: #"{"model_type":"gemma3_text","text_config":{"use_bidirectional_attention":null},"use_bidirectional_attention":true}"#),
         ] + hub.filter { $0.name.contains("Embedding") }
         let chats = try [
             scan("mlx-community/Qwen3-0.6B-4bit"),
             scan("embedding-lab/Qwen3-8B-4bit"),
             scan("acme/Llama-embedding-notes", config: #"{"model_type":"llama"}"#),
+            scan("acme/number-not-bool", config: #"{"model_type":"gemma3_text","use_bidirectional_attention":1}"#),
         ] + hub.filter { !$0.name.contains("Embedding") }
 
         for m in embedders {

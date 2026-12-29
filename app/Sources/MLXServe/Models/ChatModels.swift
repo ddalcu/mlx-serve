@@ -1125,7 +1125,8 @@ struct LocalModel: Identifiable, Hashable {
     /// What the running server serves this pack as (its row's `modality`; nil for a language model). An outside
     /// plugin's decision pack names only the trunk it rides in config.json, so the scan alone reads it as chat.
     var servedModality: String? = nil
-    /// Serves `/v1/embeddings` and no chat (`DownloadManager.servesEmbeddings`).
+    /// Serves `/v1/embeddings` and no chat (`DownloadManager.servesEmbeddings`). Not set for `bert` and
+    /// `embedding_gemma2`, which `isChatPickable` excludes by type instead.
     var servesEmbeddings: Bool = false
 
     /// A typed-decision pack: a built-in family by its type, or one the server serves as `decisions`.

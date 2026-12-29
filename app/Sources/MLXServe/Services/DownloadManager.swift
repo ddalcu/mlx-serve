@@ -2346,7 +2346,8 @@ class DownloadManager: ObservableObject {
     }
 
     /// The server's own rule for an embedding pack, readable while it is stopped: the config, the pooling sidecar, then
-    /// the name, all a Qwen3-Embedding DWQ pack has. Twin of `servesEmbeddings` in `src/host/registry/stub_cache.zig`.
+    /// the name, all a Qwen3-Embedding DWQ pack has. Twin of `servesEmbeddings` in `src/host/registry/stub_cache.zig`,
+    /// less `bert` and `embedding_gemma2`, which `isChatPickable` excludes by type instead.
     nonisolated static func servesEmbeddings(_ meta: ConfigMetadata, name: String, dir: String) -> Bool {
         meta.declaresEmbeddings
             || FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent("1_Pooling/config.json"))
@@ -2373,7 +2374,8 @@ class DownloadManager: ObservableObject {
         meta.isStq = isSushiPack(atPath: configPath)
         let bidirectional = "use_bidirectional_attention"
         meta.declaresEmbeddings = cfg["pooling_mode"] is String
-            || ((cfg["text_config"] as? [String: Any])?[bidirectional] ?? cfg[bidirectional]) as? Bool == true
+            || [(cfg["text_config"] as? [String: Any])?[bidirectional], cfg[bidirectional]].compactMap { $0 as? NSNumber }
+                .first { CFGetTypeID($0) == CFBooleanGetTypeID() }?.boolValue == true
         if let mt = cfg["model_type"] as? String {
             meta.modelType = mt
             meta.lacksMediaMarkers = !mediaMarkersHold(modelType: mt, config: cfg)
