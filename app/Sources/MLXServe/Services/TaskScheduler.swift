@@ -466,7 +466,7 @@ final class TaskScheduler: ObservableObject {
 
         saveTranscript(taskId: task.id, runId: run.id, messages: messages)
         appState.chatSessions.removeAll { $0.id == sessionId }
-        run.status = messages.isEmpty ? .failed : .completed
+        run.status = Self.finishedStatus(messages)
         run.finishedAt = Date()
         run.summary = Self.lastAssistantText(messages) ?? (run.status == .failed ? "Run produced no output." : nil)
         finalize(run, taskId: task.id)
@@ -595,11 +595,18 @@ final class TaskScheduler: ObservableObject {
         return nil
     }
 
-    /// Latest non-empty assistant message, in FULL — the task's actual result.
+    /// A run that ends on an error row did not do its task.
+    nonisolated static func finishedStatus(_ messages: [ChatMessage]) -> RunStatus {
+        messages.isEmpty || messages.last?.errorNotice != nil ? .failed : .completed
+    }
+
+    /// Latest non-empty assistant message, in FULL — the task's actual result,
+    /// or the error's text when the run ended on one.
     /// Used where the whole answer matters (e.g. relaying to Telegram, which
     /// chunks long replies itself). The `prefix(280)` cap in `lastAssistantText`
     /// is purely for the one-line timeline row, so never reuse it here.
     nonisolated static func fullLastAssistantText(_ messages: [ChatMessage]) -> String? {
+        if let notice = messages.last?.errorNotice { return L10n.text(notice.detail) }
         for msg in messages.reversed() where msg.role == .assistant {
             let trimmed = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }

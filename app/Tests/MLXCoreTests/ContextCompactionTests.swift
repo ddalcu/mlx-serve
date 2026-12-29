@@ -122,14 +122,27 @@ struct ContextCompactionTests {
         }
     }
 
-    @Test func testUntrimmedAgentHistoryKeepsWhatTheBudgetWouldDrop() {
+    @Test func testUnsummarizedKeepsEveryMessageAndAnEarlierSummary() throws {
+        let long = (0..<30).map { ChatMessage(role: $0 % 2 == 0 ? .user : .assistant, content: "fact \($0)") }
+        let build = { ChatTurnEngine.buildPlainHistory(messages: $0) }
+        #expect(ContextCompaction.unsummarized(long, autoSummarize: true, buildMessages: build) == nil)
+        let whole = try #require(ContextCompaction.unsummarized(long, autoSummarize: false, buildMessages: build))
+        #expect(whole.compactMap { $0["content"] as? String } == long.map(\.content))
+
+        let plan = try #require(ContextCompaction.plan(long))
+        let earlier = ContextCompaction.checkpoint(summary: "earlier summary", source: long, boundary: plan.boundary)
+        let reused = try #require(ContextCompaction.unsummarized(long + [earlier], autoSummarize: false, buildMessages: build))
+        #expect((reused.first?["content"] as? String)?.contains("earlier summary") == true)
+    }
+
+    @Test(arguments: [(true, true), (true, false), (false, true), (false, false)])
+    func testAgentHistoryKeepsEveryMessageOnlyForALocalChatWithSummariesOff(autoSummarize: Bool, chatIsLocal: Bool) {
         let source = (0..<40).map {
             ChatMessage(role: $0 % 2 == 0 ? .user : .assistant, content: "fact \($0) " + String(repeating: "word ", count: 90))
         }
-        let trimmed = AgentEngine.buildAgentHistory(messages: source, contextLength: 4096, maxTokens: 1024)
-        let whole = AgentEngine.buildAgentHistory(messages: source, contextLength: 4096, maxTokens: 1024, trimToFit: false)
-        #expect(trimmed.count < source.count)
-        #expect(whole.count == source.count)
+        let sent = ChatTurnEngine.agentHistory(source, contextLength: 4096, maxTokens: 1024, serverPreprocess: true,
+                                               autoSummarize: autoSummarize, chatIsLocal: chatIsLocal)
+        #expect((sent.count == source.count) == (!autoSummarize && chatIsLocal))
     }
 
     @Test func testCompactionCannotSendEditedOrCancelledHistory() async throws {

@@ -47,6 +47,20 @@ final class TaskSchedulerHelpersTests: XCTestCase {
         XCTAssertNil(TaskScheduler.lastAssistantText([ChatMessage(role: .user, content: "hi")]))
     }
 
+    // MARK: - A run that ends on an error
+
+    func testRunEndingInAnErrorFailsWithItsText() {
+        var error = ChatMessage(role: .assistant, content: "")
+        error.errorNotice = ChatErrorNotice(kind: .contextOverflow, message: "raw", neededTokens: 47909, contextLength: 32768)
+        let worked = [ChatMessage(role: .user, content: "go"), ChatMessage(role: .assistant, content: "step one")]
+        XCTAssertEqual(TaskScheduler.finishedStatus(worked + [error]), .failed)
+        XCTAssertEqual(TaskScheduler.lastAssistantText(worked + [error]), error.errorNotice?.detail)
+        XCTAssertEqual(TaskScheduler.finishedStatus([]), .failed)
+        // An error the run got past is not its outcome.
+        XCTAssertEqual(TaskScheduler.finishedStatus([error] + worked), .completed)
+        XCTAssertEqual(TaskScheduler.lastAssistantText([error] + worked), "step one")
+    }
+
     // MARK: - Full vs. capped result text
 
     func testFullLastAssistantTextIsNotTruncatedButTimelineRowIs() {

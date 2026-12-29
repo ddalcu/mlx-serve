@@ -9,8 +9,8 @@ import SwiftUI
 struct ChatErrorCard: View {
     let notice: ChatErrorNotice
     /// Opens Settings at the context-size control. Passed in rather than reached
-    /// for so the card stays renderable outside the chat window.
-    let onIncreaseContext: () -> Void
+    /// for so the card stays renderable outside the chat window. nil: no button.
+    let onIncreaseContext: (() -> Void)?
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -29,7 +29,7 @@ struct ChatErrorCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
 
-                if notice.offersContextAction {
+                if notice.offersContextAction, let onIncreaseContext {
                     Button(action: onIncreaseContext) {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.up.forward.square")
