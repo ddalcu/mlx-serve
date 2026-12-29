@@ -1409,7 +1409,7 @@ test "--strict-model-ids answers 404 in each API's error shape and fallback obey
             try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
             var conn: Conn = undefined;
             Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
-            const body = "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"prompt\":\"hi\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            const body = "{\"model\":\"gpt-4o\",\"stream\":true,\"max_tokens\":1,\"prompt\":\"hi\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
             var req_buf: [512]u8 = undefined;
             const req = try std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ route, body.len, body });
             _ = std.c.send(sv[1], req.ptr, req.len, 0);
@@ -1461,10 +1461,17 @@ test "--strict-model-ids answers 404 in each API's error shape and fallback obey
     defer model_queue.Test.restore(saved);
     defer model_queue.deinit(a);
     (try model_queue.Test.queue("m")).counts.in_flight = 1;
-    for ([_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/audio/transcriptions", "/v1/decisions", "/v1/embeddings" }) |route| {
+    for ([_][]const u8{
+        "/v1/chat/completions",        "/v1/completions",  "/v1/audio/transcriptions",
+        "/v1/decisions",               "/v1/embeddings",   "/v1/images/generations",
+        "/v1/images/edits",            "/v1/audio/speech", "/v1/audio/music-generations",
+        "/v1/audio/sound-generations", "/v1/audio/motion", "/v1/video/generations",
+        "/v1/3d/generations",
+    }) |route| {
         const out = try ask.reply(route, &resp);
         try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 429 Too Many Requests\r\n"));
         try std.testing.expect(std.mem.indexOf(u8, out, "\r\nRetry-After: 1\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\r\nContent-Type: application/json\r\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "\"type\":\"rate_limit_error\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "queue_full") != null);
     }
@@ -1482,7 +1489,7 @@ test "--strict-model-ids answers 404 in each API's error shape and fallback obey
         \\{"/nonexistent/strict-model":{"max_concurrent":1,"queue":1,"queue_timeout_s":1}}
     );
     defer model_queue.Test.restore(full);
-    const expired = try ask.reply("/v1/embeddings", &resp);
+    const expired = try ask.reply("/v1/images/generations", &resp);
     try std.testing.expect(std.mem.startsWith(u8, expired, "HTTP/1.1 429 "));
     try std.testing.expect(std.mem.indexOf(u8, expired, "\r\nRetry-After: 1\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, expired, "queue_timeout") != null);
