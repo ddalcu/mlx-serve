@@ -199,24 +199,47 @@ fn finished(s: *Served, slot: *Slot, ev: *const abi.Event) void {
 
 /// The speculative summary each engine has always logged at a request's end.
 fn logSpec(kind: Kind, st: *const abi.Stats) void {
-    if (st.rounds == 0) return;
-    switch (kind) {
-        .llama => log.info("  [spec-stats] mode=llama-mtp attempts={d} accepts={d} drafted={d} per_draft_pct={d:.1}%\n", .{
-            st.rounds, st.accepted, st.drafted, 100.0 * @as(f64, @floatFromInt(st.accepted)) / @as(f64, @floatFromInt(@max(st.drafted, 1))),
+    var buf: [256]u8 = undefined;
+    if (specLine(&buf, kind, st)) |line| log.info("{s}", .{line});
+}
+
+/// Null for a request that ran no speculative round, or on an engine that logs its own.
+fn specLine(buf: []u8, kind: Kind, st: *const abi.Stats) ?[]const u8 {
+    if (st.rounds == 0) return null;
+    const drafted: f64 = @floatFromInt(@max(st.drafted, 1));
+    const pct = 100.0 * @as(f64, @floatFromInt(st.accepted)) / drafted;
+    return switch (kind) {
+        .llama, .splash, .sushi => std.fmt.bufPrint(buf, "  [spec-stats] mode={s}{s} attempts={d} accepts={d} drafted={d} per_draft_pct={d:.1}%\n", .{
+            switch (kind) {
+                .llama => "llama-mtp",
+                .splash => "splash-dflash",
+                else => "sushi-",
+            },
+            if (kind == .sushi) abi.items(u8, st.spec_mode) else "",
+            st.rounds,
+            st.accepted,
+            st.drafted,
+            pct,
         }),
-        .ane => log.info("[ane] spec: {d} cycles, {d}% of drafts accepted, {d:.2} tokens per call\n", .{
+        .ane => std.fmt.bufPrint(buf, "[ane] spec: {d} cycles, {d}% of drafts accepted, {d:.2} tokens per call\n", .{
             st.rounds, 100 * st.accepted / @max(st.drafted, 1), @as(f64, @floatFromInt(st.accepted + st.rounds)) / @as(f64, @floatFromInt(st.rounds)),
         }),
-        .splash => log.info("  [spec-stats] mode=splash-dflash attempts={d} accepts={d} drafted={d} per_draft_pct={d:.1}%\n", .{
-            st.rounds, st.accepted, st.drafted, 100.0 * @as(f64, @floatFromInt(st.accepted)) / @as(f64, @floatFromInt(@max(st.drafted, 1))),
-        }),
-        .mlx, .sushi, .plugin => {},
-    }
+        .mlx, .plugin => return null,
+    } catch null;
 }
 
 // ── tests ──
 
 const testing = std.testing;
+
+test "specLine: a Sushi request logs its drafts under the arm Sushi names" {
+    var buf: [256]u8 = undefined;
+    const st: abi.Stats = .{ .rounds = 40, .drafted = 160, .accepted = 120, .spec_mode = .of("dspark") };
+    try testing.expectEqualStrings("  [spec-stats] mode=sushi-dspark attempts=40 accepts=120 drafted=160 per_draft_pct=75.0%\n", specLine(&buf, .sushi, &st).?);
+    try testing.expect(specLine(&buf, .sushi, &.{}) == null);
+    try testing.expect(specLine(&buf, .mlx, &st) == null);
+    try testing.expectEqualStrings("  [spec-stats] mode=llama-mtp attempts=40 accepts=120 drafted=160 per_draft_pct=75.0%\n", specLine(&buf, .llama, &st).?);
+}
 
 test "missingCap: plain sampling is served; a grammar, a penalty, a logit bias, logprobs, a forced tool call, prompt logprobs or media names its cap" {
     const plain: request_mod.SamplingParams = .{ .temperature = 0.7, .top_p = 0.9, .top_k = 20 };
