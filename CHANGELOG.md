@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
-
 ## v27.1.1 — Splash, voices and a safer server
 
 ### Highlights
@@ -33,6 +29,8 @@
 - **Every model Sushi supports now runs on it without an update here**: the server asks the bundled Sushi engine which packs it serves instead of keeping its own list, which adds Mistral 5 (NemoChonk) STQ packs. Packs MLX already serves stay on MLX.
 - **New recommended models for every Mac**, the same list on the welcome screen, the first-run card and the Recommended tab: Qwen4 (Sushi) from 24 GB, Mistral 5 Nano from 36 GB and DeepSeek-V4.1-Flash on 256 and 512 GB. A model that does not fit your Mac is no longer suggested first.
 - **Sushi packs** now download with their optional looped-reasoning adapter.
+- **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
+- **A warm-up that a busy server cut short runs again at the next load**, instead of never.
 
 ### Before you upgrade
 
