@@ -204,24 +204,30 @@ pub fn publishHotCacheResidency(sch: *Scheduler) void {
 /// Caller must not hold `registry.mutex`.
 fn publishCachedSessions(sch: *Scheduler) void {
     var rows: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined;
+    var used: [metrics_mod.MAX_SESSIONS]i64 = undefined;
     var n: usize = 0;
+    var total: usize = 0;
     {
         sch.registry.mutex.lockUncancelable(sch.io);
         defer sch.registry.mutex.unlock(sch.io);
         var it = sch.registry.entries.valueIterator();
-        outer: while (it.next()) |entry_ptr| {
+        while (it.next()) |entry_ptr| {
             const entry = entry_ptr.*;
             if (entry.state != .ready) continue;
             const hc = if (entry.prefix_cache) |h| h else continue;
+            total += hc.entries.items.len;
             for (hc.entries.items) |*e| {
-                if (n == rows.len) break :outer;
+                // The list has fewer rows than a cache may have entries: the last used ones get them.
+                const i = if (n < rows.len) n else std.mem.indexOfMin(i64, &used);
+                if (n < rows.len) n += 1 else if (e.touched_ms <= used[i]) continue;
                 const len: u32 = @intCast(@min(e.tokens.len, std.math.maxInt(u32)));
-                rows[n] = .init(entry.id, .cached, len, len, 0, e.kv_bytes);
-                rows[n].entry_id = e.id;
-                n += 1;
+                rows[i] = .init(entry.id, .cached, len, len, 0, e.kv_bytes);
+                rows[i].entry_id = e.id;
+                used[i] = e.touched_ms;
             }
         }
     }
+    sch.hot_cache_entries.store(total, .monotonic);
     sch.digest_mu.lockUncancelable(sch.io);
     defer sch.digest_mu.unlock(sch.io);
     @memcpy(sch.cached_sessions[0..n], rows[0..n]);
@@ -1402,4 +1408,25 @@ test "prefix_cache_mem: a loaded model follows the settings file, and a file tha
     try testing.expectEqual(2 * GB, try follow.edit("{\"/m/m\": {}}", 5_000));
     try testing.expectEqual(300 * GB, fx.hc.squeezed_from);
     try testing.expectEqual(32, fx.hc.max_entries);
+}
+
+test "the session list has the cached prompts used last, whatever their model and place, and names how many there are" {
+    var t: TwoModels = .{};
+    try t.init(0);
+    defer t.deinit();
+    const held = metrics_mod.MAX_SESSIONS + 8;
+    for (t.model) |m| m.prefix_cache.?.max_entries = held;
+    for (0..held) |i| try t.save(i % 2, @intCast(1000 * (i + 1)), 1, @intCast(60_000 * (i * 7 % held)));
+    var m = metrics_mod.Metrics.init();
+    t.sch.metrics = &m;
+    publishHotCacheResidency(&t.sch);
+    try testing.expectEqual(held, t.sch.hot_cache_entries.load(.monotonic));
+    try testing.expectEqual(metrics_mod.MAX_SESSIONS, t.sch.cached_session_count);
+    const oldest_listed = crt.monotonicMs() - 60_000 * metrics_mod.MAX_SESSIONS;
+    for (t.model) |model| for (model.prefix_cache.?.entries.items) |*e| {
+        const listed = for (t.sch.cached_sessions[0..t.sch.cached_session_count]) |*s| {
+            if (s.entry_id == e.id and std.mem.eql(u8, s.model(), model.id)) break true;
+        } else false;
+        try testing.expectEqual(e.touched_ms > oldest_listed, listed);
+    };
 }
