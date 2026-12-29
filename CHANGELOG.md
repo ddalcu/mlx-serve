@@ -21,6 +21,7 @@
 - **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
 - **Sushi and engine plugins** count against `--max-resident-mem` too: loading one unloads idle models first instead of running out of GPU memory.
 - **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
+- **Chat model pickers no longer offer Qwen3-Embedding** and other MLX embedding packs, whether or not the server is running; they stay in My Models (#983).
 - **The app** counts tokens while a model thinks, and voice mode, the Models list and long replies hold up the window less.
 - **Plugins** built for an earlier release are offered a rebuild after the update instead of showing a loader error.
 - **Downloads** no longer leave corrupt or half-installed models, and cancelling one keeps the models you already had.
