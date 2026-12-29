@@ -797,16 +797,14 @@ pub const Engine = struct {
         loaded = true;
         self.head = try self.trunk.weight(.head);
         if (!variant.set and variant.vision) {
-            const text = try std.json.Stringify.valueAlloc(allocator, cfg.value, .{});
-            defer allocator.free(text);
-            self.tower = try pictures.Tower.load(io, allocator, dir, text);
+            self.tower = try pictures.Tower.load(io, allocator, dir, cfg.value.object);
             self.variant.vision = self.tower != null;
         }
         return self;
     }
 
     pub fn deinit(self: *Engine) void {
-        if (self.tower) |*t| t.deinit(self.allocator);
+        if (self.tower) |*t| t.deinit();
         self.trunk.close(true);
         self.tok.deinit();
         self.calibration.deinit();

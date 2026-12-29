@@ -14,13 +14,66 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
-const model_mod = @import("../../sdk/config/model.zig");
-const ModelConfig = model_mod.ModelConfig;
-const Weights = model_mod.Weights;
+const json = @import("../../sdk/config/json.zig");
+const weights_load = @import("../../sdk/weights/load.zig");
+const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
+const Weights = weights_load.Weights;
 const qwen_vision = @import("../../sdk/vision/qwen_vision.zig");
 const log = @import("../../sdk/util/log.zig");
 
 pub const Resized = qwen_vision.Resized;
+
+/// What the tower and its preprocessing read of a config.json, under `ModelConfig`'s names, for a caller outside the
+/// engine (d1). An absent key keeps the reference's default.
+pub const Geometry = struct {
+    hidden_size: u32,
+    quant_mode: QuantMode = .affine,
+    vision_hidden_size: u32 = 1152,
+    vision_intermediate_size: u32 = 4304,
+    vision_num_layers: u32 = 27,
+    vision_num_heads: u32 = 16,
+    vision_patch_size: u32 = 16,
+    lv_pos_side: u32 = 16,
+    lv_downsample: u32 = 2,
+    lv_projector_hidden: u32,
+    lv_ln_eps: f32 = 1e-6,
+    lv_min_image_tokens: u32 = 64,
+    lv_max_image_tokens: u32 = 256,
+    lv_tile_size: u32 = 512,
+    lv_min_tiles: u32 = 2,
+    lv_max_tiles: u32 = 10,
+    lv_split_images: bool = true,
+    lv_use_thumbnail: bool = true,
+    lv_pixels_tolerance: f64 = 2.0,
+
+    pub fn parse(root: json.Object) !Geometry {
+        const vc = json.object(json.field(root, "vision_config")) orelse return error.InvalidConfigField;
+        const tc = json.object(json.field(root, "text_config")) orelse root;
+        const hidden = json.int(json.field(tc, "hidden_size")) orelse return error.InvalidConfigField;
+        var g: Geometry = .{ .hidden_size = hidden, .lv_projector_hidden = hidden };
+        inline for (.{
+            .{ vc, "hidden_size", "vision_hidden_size" },              .{ vc, "intermediate_size", "vision_intermediate_size" },
+            .{ vc, "num_hidden_layers", "vision_num_layers" },         .{ vc, "num_attention_heads", "vision_num_heads" },
+            .{ vc, "patch_size", "vision_patch_size" },                .{ root, "downsample_factor", "lv_downsample" },
+            .{ root, "projector_hidden_size", "lv_projector_hidden" }, .{ root, "min_image_tokens", "lv_min_image_tokens" },
+            .{ root, "max_image_tokens", "lv_max_image_tokens" },      .{ root, "tile_size", "lv_tile_size" },
+            .{ root, "min_tiles", "lv_min_tiles" },                    .{ root, "max_tiles", "lv_max_tiles" },
+        }) |k| if (json.field(k[0], k[1])) |v| {
+            const n = json.int(v) orelse return error.InvalidConfigField;
+            if (n == 0 or n > 1 << 16) return error.InvalidConfigField;
+            @field(g, k[2]) = n;
+        };
+        if (json.int(json.field(vc, "num_patches"))) |n| g.lv_pos_side = std.math.sqrt(n);
+        if (json.float(json.field(vc, "layer_norm_eps"))) |v| g.lv_ln_eps = @floatCast(v);
+        if (json.float(json.field(root, "max_pixels_tolerance"))) |v| g.lv_pixels_tolerance = v;
+        if (json.boolean(json.field(root, "do_image_splitting"))) |v| g.lv_split_images = v;
+        if (json.boolean(json.field(root, "use_thumbnail"))) |v| g.lv_use_thumbnail = v;
+        const block = @as(u64, g.vision_patch_size) * g.lv_downsample;
+        if (block > 1024 or g.lv_tile_size > 4096 or g.lv_tile_size % block != 0 or g.lv_max_tiles > 64 or g.lv_min_tiles > g.lv_max_tiles or
+            g.vision_hidden_size % g.vision_num_heads != 0 or g.lv_max_image_tokens > 1 << 14 or g.lv_min_image_tokens > g.lv_max_image_tokens) return error.InvalidConfigField;
+        return g;
+    }
+};
 
 /// A tile grid: `cols` x `rows` tiles of `tile_size` pixels each.
 pub const TileGrid = struct { cols: u32, rows: u32 };
@@ -224,7 +277,8 @@ pub const Lfm2Vision = struct {
     proj1: Lin,
     proj2: Lin,
 
-    pub fn init(allocator: std.mem.Allocator, config: ModelConfig, weights: *const Weights) !Lfm2Vision {
+    /// `config`: the engine's `ModelConfig` or a `Geometry`.
+    pub fn init(allocator: std.mem.Allocator, config: anytype, weights: *const Weights) !Lfm2Vision {
         const s = mlx.gpuStream();
         // LiquidAI's MLX packs ship the tower bare (`vision_tower.…`); the HF
         // original nests it under `model.vision_tower.vision_model.` and puts
@@ -714,10 +768,16 @@ test "lfm2 vision live: tower parity vs the executed reference" {
     if (model_dir.len == 0 or fix_path.len == 0) return error.SkipZigTest;
     const a = testing.allocator;
 
-    const config = try model_mod.parseConfig(std.testing.io, a, model_dir);
-    var weights = try model_mod.loadWeightsWithVision(std.testing.io, a, model_dir);
+    var dir = try std.Io.Dir.openDirAbsolute(std.testing.io, model_dir, .{});
+    defer dir.close(std.testing.io);
+    const bytes = try dir.readFileAlloc(std.testing.io, "config.json", a, .limited(1 << 20));
+    defer a.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const config = try Geometry.parse(parsed.value.object);
+    var weights = try weights_load.loadWeightsOpt(std.testing.io, a, model_dir, .{ .vision = true });
     defer weights.deinit();
-    var fx = try model_mod.loadWeightsSingleFile(a, fix_path);
+    var fx = try weights_load.loadWeightsSingleFile(a, fix_path);
     defer fx.deinit();
 
     var lv = try Lfm2Vision.init(a, config, &weights);
@@ -821,6 +881,28 @@ fn sumSq(a_arr: mlx.mlx_array, b_arr: mlx.mlx_array, s: mlx.mlx_stream) !f32 {
 // ── Tests ──
 
 const testing = std.testing;
+
+test "Geometry reads a config's own keys and refuses one the tiler cannot cut" {
+    const a = testing.allocator;
+    const cases = [_]struct { extra: []const u8, ok: bool }{
+        .{ .extra = "", .ok = true },
+        .{ .extra = ",\"tile_size\":500", .ok = false },
+        .{ .extra = ",\"downsample_factor\":0", .ok = false },
+        .{ .extra = ",\"max_tiles\":-1", .ok = false },
+    };
+    for (cases) |c| {
+        const text = try std.mem.concat(a, u8, &.{ "{\"text_config\":{\"hidden_size\":64},\"min_tiles\":3,\"vision_config\":{\"num_patches\":64,\"num_hidden_layers\":2}", c.extra, "}" });
+        defer a.free(text);
+        const v = try std.json.parseFromSlice(std.json.Value, a, text, .{});
+        defer v.deinit();
+        if (!c.ok) {
+            try testing.expectError(error.InvalidConfigField, Geometry.parse(v.value.object));
+            continue;
+        }
+        const g = try Geometry.parse(v.value.object);
+        try testing.expectEqual([5]u32{ 64, 64, 3, 8, 2 }, .{ g.hidden_size, g.lv_projector_hidden, g.lv_min_tiles, g.lv_pos_side, g.vision_num_layers });
+    }
+}
 
 test "smartResize matches the reference token-budget table" {
     // Values from `Lfm2VlImageProcessor.smart_resize` (transformers 5.15) at the

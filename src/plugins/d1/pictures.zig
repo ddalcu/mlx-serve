@@ -6,7 +6,6 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const dtrunk = @import("../../sdk/decision/trunk.zig");
-const model_mod = @import("../../sdk/config/model.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
 const qwen_vision = @import("../../sdk/vision/qwen_vision.zig");
 const vision = @import("../lfm2/vision.zig");
@@ -33,7 +32,7 @@ fn capped(w: u32, h: u32) struct { w: u32, h: u32 } {
     return .{ .w = @max(1, @as(u32, @intFromFloat(@as(f64, @floatFromInt(w)) * scale))), .h = @max(1, @as(u32, @intFromFloat(@as(f64, @floatFromInt(h)) * scale))) };
 }
 
-fn cutOf(c: *const model_mod.ModelConfig, w: u32, h: u32) Cut {
+fn cutOf(c: *const vision.Geometry, w: u32, h: u32) Cut {
     const p = c.vision_patch_size;
     const whole = vision.smartResize(h, w, p, c.lv_downsample, c.lv_min_image_tokens, c.lv_max_image_tokens);
     if (!c.lv_split_images or c.lv_max_tiles <= 1 or !vision.isImageTooLarge(h, w, p, c.lv_downsample, c.lv_max_image_tokens, c.lv_pixels_tolerance)) return .{ .whole = whole };
@@ -42,21 +41,19 @@ fn cutOf(c: *const model_mod.ModelConfig, w: u32, h: u32) Cut {
 }
 
 /// A piece's rows: one per `downsample` x `downsample` block of patches.
-fn rowsOf(c: *const model_mod.ModelConfig, h: u32, w: u32) usize {
+fn rowsOf(c: *const vision.Geometry, h: u32, w: u32) usize {
     const f = c.vision_patch_size * c.lv_downsample;
     return @as(usize, h / f) * (w / f);
 }
 
 pub const Tower = struct {
-    config: model_mod.ModelConfig,
+    config: vision.Geometry,
     /// The tower's tensors, which `encoder` borrows.
     weights: weights_load.Weights,
     encoder: vision.Lfm2Vision,
 
-    /// Null for a pack whose weights hold no tower. `config_json` is the pack's config.json.
-    pub fn load(io: std.Io, a: std.mem.Allocator, dir: []const u8, config_json: []const u8) !?Tower {
-        var config = try model_mod.parseConfigFromJson(a, config_json);
-        errdefer config.deinit(a);
+    /// Null for a pack whose weights hold no tower. `config` is the pack's config.json.
+    pub fn load(io: std.Io, a: std.mem.Allocator, dir: []const u8, config: std.json.ObjectMap) !?Tower {
         const only: weights_load.KeepKey = .{ .ctx = "", .keep = struct {
             fn keep(_: *const anyopaque, key: []const u8) bool {
                 return weights_load.isVisionWeightKey(key);
@@ -64,11 +61,11 @@ pub const Tower = struct {
         }.keep };
         var weights = try weights_load.loadWeightsOpt(io, a, dir, .{ .vision = true, .keep_key = only });
         errdefer weights.deinit();
-        if (!config.lfm2_vision or weights.count() == 0) {
+        if (weights.count() == 0) {
             weights.deinit();
-            config.deinit(a);
             return null;
         }
+        const geometry = try vision.Geometry.parse(config);
         // LiquidAI's MLX packs store the tower f16; beside the encoder's bf16 activations that promotes to f32.
         const s = mlx.gpuStream();
         defer _ = mlx.mlx_stream_free(s);
@@ -78,13 +75,12 @@ pub const Tower = struct {
             free(w.*);
             w.* = narrow;
         };
-        return .{ .config = config, .weights = weights, .encoder = try vision.Lfm2Vision.init(a, config, &weights) };
+        return .{ .config = geometry, .weights = weights, .encoder = try vision.Lfm2Vision.init(a, geometry, &weights) };
     }
 
-    pub fn deinit(self: *Tower, a: std.mem.Allocator) void {
+    pub fn deinit(self: *Tower) void {
         self.encoder.deinit();
         self.weights.deinit();
-        self.config.deinit(a);
     }
 
     /// Appends the markup of a `w` x `h` picture; returns the rows it stands for.
@@ -139,7 +135,7 @@ pub const Tower = struct {
     }
 };
 
-fn appendMarkup(c: *const model_mod.ModelConfig, a: std.mem.Allocator, out: *std.ArrayList(u8), w: u32, h: u32) !usize {
+fn appendMarkup(c: *const vision.Geometry, a: std.mem.Allocator, out: *std.ArrayList(u8), w: u32, h: u32) !usize {
     const cap = capped(w, h);
     const cut = cutOf(c, cap.w, cap.h);
     var rows: usize = 0;
@@ -167,8 +163,8 @@ const testing = std.testing;
 // Bar: the counts and marker order LiquidAI's own processor gives these sizes, the last one past the megapixel cap.
 test "d1 pictures: one piece, tiles with a thumbnail, and a capped picture lay out as the reference does" {
     const a = testing.allocator;
-    const c: model_mod.ModelConfig = .{ .vision_patch_size = 16 };
-    for ([_][3]u32{ .{ 448, 448, 196 }, .{ 640, 480, 234 }, .{ 480, 480, 240 }, .{ 1120, 480, 2800 }, .{ 2240, 960, 2800 } }) |x| {
+    const c: vision.Geometry = .{ .hidden_size = 2048, .lv_projector_hidden = 2048 };
+    for ([_][3]u32{ .{ 448, 448, 196 }, .{ 640, 480, 234 }, .{ 586, 640, 240 }, .{ 1120, 480, 2800 }, .{ 2240, 960, 2800 } }) |x| {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(a);
         try testing.expectEqual(@as(usize, x[2]), try appendMarkup(&c, a, &out, x[0], x[1]));

@@ -224,12 +224,45 @@ test "d1 plugin: a D1-3B pack reads pictures in the state its questions share" {
     const two = try Reply.of(a, &pack, try pictureBody(a, "\"\"", &.{"tone"}, &.{ 0, 255 }, 256));
     try testing.expectEqual(none.tokens() + 66, black.tokens());
     try testing.expectEqual(none.tokens() + 132, two.tokens());
-    const swapped = try Reply.of(a, &pack, try pictureBody(a, "\"\"", &.{"tone"}, &.{ 255, 0 }, 256));
-    try testing.expect(two.calm("tone") != swapped.calm("tone"));
 
     // `<image>` in the caller's own text is its 7 bytes and a zero-width space, never a tenth row.
     const spelled = try Reply.of(a, &pack, try pictureBody(a, "\"<image>\"", &.{"tone"}, &.{0}, 256));
     try testing.expectEqual(black.tokens() + 10, spelled.tokens());
+}
+
+// Bar: the rows of several pictures are each picture's own, in request order.
+test "d1 plugin: two pictures' rows follow the order they were sent in" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mlx = @import("../../mlx/ffi.zig");
+    var pack = try MediaPack.openFixture(a, try visionFixture(a));
+    defer pack.close();
+    const dir = try a.alloc(u8, std.fs.max_path_bytes);
+    const eng = try d1.Engine.load(testing.io, testing.allocator, dir[0..try pack.tmp.dir.realPath(testing.io, dir)], pack.stream);
+    defer eng.deinit();
+    var images: [2]d1.Image = undefined;
+    for (&images, [_]u8{ 0, 255 }) |*im, grey| {
+        im.* = .{ .rgb = try a.alloc(u8, 256 * 256 * 3), .w = 256, .h = 256 };
+        @memset(im.rgb, grey);
+    }
+    const rows = struct {
+        fn of(ar: std.mem.Allocator, e: *d1.Engine, ims: []const d1.Image) ![]const f32 {
+            const enc = try e.tower.?.encode(testing.allocator, ims);
+            defer _ = mlx.mlx_array_free(enc);
+            var f = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(f);
+            try mlx.check(mlx.mlx_astype(&f, enc, .float32, e.trunk.s));
+            try mlx.check(mlx.mlx_array_eval(f));
+            return ar.dupe(f32, mlx.mlx_array_data_float32(f).?[0..mlx.mlx_array_size(f)]);
+        }
+    }.of;
+    const black = try rows(a, eng, images[0..1]);
+    const white = try rows(a, eng, images[1..]);
+    const both = try rows(a, eng, &images);
+    try testing.expect(!std.mem.eql(f32, black, white));
+    try testing.expectEqualSlices(f32, black, both[0..black.len]);
+    try testing.expectEqualSlices(f32, white, both[black.len..]);
 }
 
 // Bar: a refusal names what is refused and stays true of the pack that sends it.
