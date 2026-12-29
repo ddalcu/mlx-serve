@@ -15,7 +15,7 @@ const testing = std.testing;
 pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *model_settings.Override, mtp_flag: bool) void {
     config.settings_key = settingsKey(o.*);
     config.ctx_override = o.ctx_size orelse 0;
-    config.kv_quant_override = o.kv_quant;
+    config.kv_quant_override = if (o.kv_quant) |q| q.servable("model-settings.json kv_quant") else null;
     config.mtp_override = o.mtp orelse if (mtp_flag) null else false;
     config.mtp_acceptance_override = o.mtp_acceptance;
     config.mtp_greedy_tail_override = o.mtp_greedy_tail;
@@ -23,7 +23,9 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     config.qwen4_w8a8_override = o.qwen4_w8a8;
     config.lm_head_mxfp8_override = o.lm_head_mxfp8;
     config.ane_override = o.aneChoice();
+    config.splash_override = o.splashChoice();
     config.stream_experts_override = o.stream_experts;
+    config.prefix_cache_mem_override = o.prefix_cache_mem;
     config.drafter_override = o.drafter;
     o.drafter = null;
     chat_config.chat_template_kwargs = o.chat_template_kwargs;
@@ -31,10 +33,12 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
 }
 
 /// The model's whole settings entry as one hash: every field, so a setting added later joins the load key.
-/// `keep_resident` is left out: the load never reads it, so pinning a model re-decides nothing.
+/// `keep_resident` and `prefix_cache_mem` are left out: they apply to a loaded model too, and the served context is
+/// decided without them.
 pub fn settingsKey(o: model_settings.Override) u64 {
     var keyed = o;
     keyed.keep_resident = null;
+    keyed.prefix_cache_mem = null;
     var h = std.hash.Wyhash.init(0);
     @import("served_context.zig").hashAll(&h, keyed);
     return h.final();
@@ -57,4 +61,21 @@ test "applyModelSettings: model MTP setting outranks the launch default" {
         applyModelSettings(&cfg, &cc, &o, c.flag);
         try testing.expectEqual(c.want, cfg.mtp_override);
     }
+}
+
+test "applyModelSettings: a model's cache size reaches the config its load sizes the cache from" {
+    var cc = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    var cfg = ModelConfig{};
+    var o = model_settings.Override{ .prefix_cache_mem = 24 << 30 };
+    applyModelSettings(&cfg, &cc, &o, true);
+    try testing.expectEqual(24 << 30, cfg.prefix_cache_mem_override);
+}
+
+test "applyModelSettings: a saved sym8gs16 reaches the load only where its Metal kernels run" {
+    var cc = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    var cfg = ModelConfig{};
+    var o = model_settings.Override{ .kv_quant = .symI8() };
+    applyModelSettings(&cfg, &cc, &o, true);
+    const metal = @import("../../mlx/ffi.zig").metalKernelsAvailable();
+    try testing.expectEqual(metal, cfg.kv_quant_override != null);
 }

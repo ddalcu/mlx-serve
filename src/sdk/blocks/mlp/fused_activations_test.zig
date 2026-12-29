@@ -23,6 +23,7 @@ const qmatmulBits = @import("../linear/qmatmul.zig").qmatmulBits;
 const Transformer = @import("../../../engines/mlx/transformer.zig").Transformer;
 
 test "fused SwiGLU is bit-identical to the sigmoid+multiply+multiply chain" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     // The reason this kernel exists instead of extending mlx_compile to the
     // silu arm: the compiled fusion is NOT bit-identical (greedy diverged at
     // token ~55 on Laguna XS). Assert what the compiled path could not.
@@ -88,6 +89,7 @@ test "fused SwiGLU is bit-identical to the sigmoid+multiply+multiply chain" {
 }
 
 test "fused SwiGLU config cache keys on the SHAPE, not the element count (Laguna restore crash)" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     // A 16-token hot-cache-restore suffix prefill on Laguna
     // XS killed the server with "[matmul] (1,16,512) vs (8192,2048)". A MoE
     // layer's SwiGLU at 16 tokens is (1,16,512) = 8192 elements — the SAME
@@ -124,6 +126,7 @@ test "fused SwiGLU config cache keys on the SHAPE, not the element count (Laguna
 test "fused GELU-erf gate is bit-identical to the op chain over the whole 16-bit domain" {
     // Bar: every bf16/f16 gate pattern times a handful of up values, byte for
     // byte against geluErfChain + mlx_multiply.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     fused_activations.swiglu_fused_override = true;
@@ -188,6 +191,7 @@ test "fused clamped swiglu is bit-identical to the clampedSwiGLU chain" {
 }
 
 test "joined swiglu is bit-identical to fusedSwiGLU over the two halves" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5316);
     const rnd = prng.random();
@@ -209,6 +213,7 @@ test "joined swiglu is bit-identical to fusedSwiGLU over the two halves" {
 }
 
 test "joined swiglu is bit-identical to the slice + sigmoid + multiply chain on this backend" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     // The bar for the CUDA arm: `fusedSwiGLU` (the other test's reference) is Metal-only, so compare
     // against the ops the unfused path issues, which is what the kernel has to reproduce bit for bit.
     const s = mlx.gpuStream();
@@ -255,6 +260,7 @@ test "joined swiglu is bit-identical to the slice + sigmoid + multiply chain on 
 test "fused GELU-tanh gate is bit-identical to the current GELU path times up" {
     // The table is built from `Transformer.gelu` itself, so the bar is the
     // multiply: table[x] * up over every bf16 x and a few up values.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     fused_activations.swiglu_fused_override = true;
@@ -301,6 +307,7 @@ test "fused GELU-tanh gate is bit-identical to the current GELU path times up" {
 }
 
 test "fused SwiGLU matches the chain on EVERY finite bf16 gate value" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
     // Random sampling said bit-identical while the live model diverged at
     // token ~55, so the sigmoid is swept exhaustively instead: all 65536 bf16
     // bit patterns, which is the whole domain of the activation.
@@ -464,4 +471,101 @@ test "the SwiGLU sigmoid table is MLX's sigmoid on the device that asks for it" 
         try mlx.check(mlx.mlx_array_item_bool(&same, eq));
         try testing.expect(same);
     };
+}
+
+test "the GELU tables are the op chain on the device that asks for it" {
+    // Keyed on dtype alone, whichever stream asked first pinned the table for
+    // both devices: a Metal kernel then read a buffer the CPU stream built (or
+    // the other device's rounding).
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+    if (!mlx.streamOnGpuDevice(gpu)) return error.SkipZigTest;
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var tables: [2]mlx.mlx_array = undefined;
+        var i: usize = 0;
+        for ([_]mlx.mlx_stream{ cpu, gpu, cpu }) |s| {
+            const one = try scalarOf(1.0, dt, s);
+            defer _ = mlx.mlx_array_free(one);
+            const half = try scalarOf(0.5, dt, s);
+            defer _ = mlx.mlx_array_free(half);
+            const table = try fused_activations.geluErfTable(s, dt, one, half);
+            const vals = try all16BitPatterns(s, dt, testing.allocator);
+            defer _ = mlx.mlx_array_free(vals);
+            const want = try geluErfChain(vals, one, half, s);
+            defer _ = mlx.mlx_array_free(want);
+            try mlx.check(mlx.mlx_array_eval(want));
+            var g = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(g);
+            try mlx.check(mlx.mlx_view(&g, table, .uint16, cpu));
+            var w = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(w);
+            try mlx.check(mlx.mlx_view(&w, want, .uint16, cpu));
+            var eq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(eq);
+            try mlx.check(mlx.mlx_array_equal(&eq, g, w, false, cpu));
+            var same = false;
+            try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+            try testing.expect(same);
+            if (i == 2) {
+                // The second CPU ask reuses its own cell, never the GPU's.
+                try testing.expect(table.ctx == tables[0].ctx);
+            } else tables[i] = table;
+            i += 1;
+        }
+        // A table cached on one device never serves the other.
+        try testing.expect(tables[0].ctx != tables[1].ctx);
+    }
+    // The Transformer-built gelu_tanh table keys the same way, off `self.s`.
+    var tanh_tables: [2]mlx.mlx_array = undefined;
+    for ([_]mlx.mlx_stream{ cpu, gpu }, 0..) |s, i| {
+        var xfm: Transformer = undefined;
+        xfm.s = s;
+        xfm.compiled_gelu = null;
+        xfm.three = bf16Scalar(3.0, s);
+        defer _ = mlx.mlx_array_free(xfm.three.?);
+        xfm.gelu_inner = bf16Scalar(0.044715, s);
+        defer _ = mlx.mlx_array_free(xfm.gelu_inner.?);
+        xfm.gelu_coeff = bf16Scalar(0.7978845608028654, s);
+        defer _ = mlx.mlx_array_free(xfm.gelu_coeff.?);
+        xfm.one = bf16Scalar(1.0, s);
+        defer _ = mlx.mlx_array_free(xfm.one);
+        xfm.half = bf16Scalar(0.5, s);
+        defer _ = mlx.mlx_array_free(xfm.half);
+        tanh_tables[i] = (try xfm.geluTanhTable(.bfloat16)).?;
+    }
+    try testing.expect(tanh_tables[0].ctx != tanh_tables[1].ctx);
+}
+
+test "swiglu_cuda: both joined layouts match the MLX chain for every finite bf16 and f16 gate" {
+    const ops = @import("../../../mlx/ops.zig");
+    const bf16BitEqual = @import("../../testing/parity.zig").bf16BitEqual;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(0x7301);
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var g = ops.Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const patterns = try g.adopt(try all16BitPatterns(s, dt, testing.allocator));
+        const inf: c_int = if (dt == .bfloat16) 0x7f80 else 0x7c00;
+        const gate = try g.sliceAxis(try g.reshape(patterns, &.{ 2, 0x8000 }), 1, 0, inf);
+        const up = try g.adopt(try gdnParityRand(prng.random(), ops.shape(gate), 0.5, dt, s));
+        const want = try g.mul(try g.mul(gate, try g.sigmoid(gate)), up);
+        const shape = [_]c_int{ -1, 8 };
+        const pairs = try g.concat(&.{ try g.reshape(gate, &shape), try g.reshape(up, &shape) }, 1);
+        const flat = try g.reshape(pairs, &.{-1});
+        const shifted = try g.sliceAxis(try g.padAxis(flat, 0, 1, 0), 0, 1, 4 * inf + 1);
+        const halves = try g.concat(&.{ gate, up }, 1);
+        for ([_]ops.Array{ flat, shifted }) |buf| {
+            const both = try g.reshape(buf, &.{ 2, 2 * inf });
+            const a = (try swigluJoined(s, halves)) orelse return error.SwigluJoinedDeclined;
+            defer _ = mlx.mlx_array_free(a);
+            const b = (try fused_activations.swigluJoinedLayout(s, both, .interleave8)) orelse return error.SwigluJoinedDeclined;
+            defer _ = mlx.mlx_array_free(b);
+            try testing.expect(try bf16BitEqual(a, want, s));
+            try testing.expect(try bf16BitEqual(b, want, s));
+        }
+    }
 }

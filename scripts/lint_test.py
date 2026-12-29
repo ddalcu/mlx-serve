@@ -171,6 +171,28 @@ class PinsForksRatchets(unittest.TestCase):
         self.assertEqual(lint.failed_rules(lint.run({"src/host/x.zig": "const a = 1;\n"}, "", [])), [])
 
 
+class InstructionFiles(unittest.TestCase):
+    def docs(self, docs):
+        return {r: len(v) for r, v in lint.run({}, "", [], docs)["viol"].items() if v}
+
+    def test_doc_over_cap(self):
+        self.assertEqual(self.docs({"app/CLAUDE.md": "x" * lint.DOC_CAP}), {})
+        self.assertEqual(self.docs({"app/CLAUDE.md": "é" * (lint.DOC_CAP // 2 + 1)}), {"doc-over-cap": 1})
+
+    def test_doc_rule_length(self):
+        long = "- " + "word " * 80
+        self.assertEqual(self.docs({"AGENTS.md": f"# T\n\n- short\n{long}\n- short\n"}), {"doc-rule-length": 1})
+        # A wrapped rule counts whole; the paragraph or heading after it does not.
+        wrapped = "- " + "word " * 40 + "\n  " + "word " * 40
+        self.assertEqual(self.docs({"AGENTS.md": wrapped}), {"doc-rule-length": 1})
+        self.assertEqual(self.docs({"AGENTS.md": "- short\n\n" + "word " * 100 + "\n"}), {})
+
+    def test_finds_the_auto_loaded_files(self):
+        docs = lint.instruction_files()
+        for p in ("AGENTS.md", "app/CLAUDE.md", "src/engines/mlx/AGENTS.md"):
+            self.assertIn(p, docs)
+
+
 class UnitGlobals(unittest.TestCase):
     def test_threadlocals_are_unit_state(self):
         nm = "\n".join([

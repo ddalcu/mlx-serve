@@ -80,6 +80,8 @@ pub const LoadParams = struct {
     ane_prefill: bool = false,
     /// `--ane`: serve the qwen3_5 dense packs on the Neural Engine (a model's `ane` setting wins).
     ane: bool = false,
+    /// Splash Metal 4 engine default (`--no-splash` sets false; a model's `engine` setting wins).
+    splash: bool = true,
     /// Engines on one load of each Neural Engine model (`--ane-slots`): that many requests run at once.
     ane_slots: u32 = 1,
     /// The Neural Engine build compiles fixed-shape tiles against the server's prefill-chunk pin, and gates on
@@ -119,6 +121,8 @@ pub const LoadParams = struct {
     /// 0 disables persistence. Attached per model at load for pure-attention
     /// archs; entries live under `~/.mlx-serve/kv-cache/<fingerprint>`.
     prefix_cache_disk_bytes: u64 = 0,
+    prefix_cache_valkey: []const u8 = "",
+    prefix_cache_valkey_namespace: []const u8 = "",
     /// Phase 1 (perf-plan): SSM/conv state snapshot stride during prefill.
     /// 0 = disabled (hybrid models bypass the hot prefix cache). Non-zero
     /// enables hybrid in `HotPrefixCache.shouldUse` and triggers per-stride
@@ -230,8 +234,15 @@ pub const SubmitParams = struct {
     vision_embeddings: ?mlx.mlx_array = null,
     /// Media items in the prompt, for the prefix-cache key. Borrowed; the slot copies it.
     media: []const MediaSpan = &.{},
+    /// Decoded media items for an `abi.Engine` beside MLX (`abi.Request.media`).
+    /// Borrowed across the synchronous `submit` call; the engine copies what it keeps.
+    engine_media: []const abi.Media = &.{},
     /// Workload key for hot-cache eviction (`server.requestCacheKey`, 0 = anonymous).
     cache_key: u64 = 0,
+    /// The request's `X-Cache-Group` (`Conn.cache_group`): a client-chosen salt folded into the
+    /// slot's cache variant, so prefix-cache entries stored under one group never restore into
+    /// another (RL rollouts pin it to their policy epoch + rollout group). 0 = the shared namespace.
+    cache_group: u64 = 0,
     /// Optional `X-Session-Key` tag (0 = none): tags the module entries the request commits.
     session: u64 = 0,
     /// A prefix cache of the request's own, in place of the model's (a warm request leaves the model's untouched).
@@ -279,6 +290,8 @@ pub const SubmitParams = struct {
 pub const PromiseLedger = struct {
     base_active: u64 = 0,
     promised: u64 = 0,
+    /// Raised when the ledger starts over: a promise of an earlier one is not in it any more.
+    epoch: u32 = 0,
 
     pub fn outstanding(self: PromiseLedger, active_now: u64) u64 {
         return self.promised -| (active_now -| self.base_active);

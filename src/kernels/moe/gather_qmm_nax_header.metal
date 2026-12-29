@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
 // Copyright © 2025 Apple Inc. Adapted from MLX steel/gemm/nax.h.
+#ifndef MLXSERVE_TILE_SCAN_ONLY
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #define STEEL_CONST static constant constexpr const
 #define STEEL_PRAGMA_UNROLL _Pragma("clang loop unroll(full)")
@@ -791,6 +792,7 @@ METAL_FUNC bool tile_of(
 }
 
 } // namespace omlx_gqmm
+#endif
 
 using namespace metal;
 

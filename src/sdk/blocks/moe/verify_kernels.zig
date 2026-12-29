@@ -96,9 +96,9 @@ pub fn moePrefillExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: m
     if (scores.ctx == null) return null;
     const ss = mlx.getShape(scores);
     if (ss.len != 3) return null;
-    // Verify widths (B==1, S<=32) keep verifyExpertReduce's own gates; NAX batched decode (B>8, S==1) rides this arm too.
-    const batched_decode = ss[1] == 1 and ss[0] > 8 and naxAvailable();
-    if (!batched_decode and ss[0] * ss[1] <= 32) return null;
+    // Verify widths (B==1, S<=32) keep verifyExpertReduce's own gates; NAX batched decode and verify ride this arm too.
+    const batched_nax = (ss[1] == 1 or ss[0] >= 2) and ss[0] * ss[1] > 8 and naxAvailable();
+    if (!batched_nax and ss[0] * ss[1] <= 32) return null;
     if (mlx.cudaAvailable()) return @import("moe_prefill_cuda.zig").weightedSum(s, down, inverse, scores);
     return expertReduceApply(s, down, inverse, scores, &prefill_expert_reduce_cfgs);
 }

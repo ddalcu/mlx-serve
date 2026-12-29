@@ -84,7 +84,10 @@ fn isWs(b: u8) bool {
 const StringPhase = enum { content, after_backslash, unicode_hex };
 
 const StringState = struct {
-    byte_count: u32 = 0,
+    /// Characters typed: the unit `minLength`/`maxLength` count.
+    chars: u32 = 0,
+    /// Continuation bytes the character being typed still needs.
+    pending: u2 = 0,
     phase: StringPhase = .content,
     hex_remaining: u3 = 0,
 };
@@ -115,8 +118,10 @@ const ObjectPhase = enum {
 
 const ObjectState = struct {
     phase: ObjectPhase,
-    /// Bitset of property indices already seen (max 64 properties).
+    /// Properties already named: the first 64 here, the rest in `Grammar.seen` from `seen_at`.
     seen: u64 = 0,
+    seen_at: u32,
+    seen_count: u32 = 0,
     /// Buffered key being typed.
     key_buf: [256]u8 = undefined,
     key_len: u32 = 0,
@@ -137,9 +142,11 @@ const ArrayState = struct {
 };
 
 const EnumState = struct {
-    /// Bitset of enum_values still alive after the prefix typed so far (max 64).
-    alive: u64,
-    byte_count: u32 = 0,
+    /// The run `[lo, hi)` of the sorted `enum_values` that starts with the bytes typed.
+    lo: u32,
+    hi: u32,
+    byte_count: u32,
+    can_end: bool = false,
 };
 
 const KeywordState = struct {
@@ -173,6 +180,9 @@ pub const Grammar = struct {
     gpa: std.mem.Allocator,
     schema: *const Schema,
     stack: std.ArrayListUnmanaged(Frame),
+    /// Seen-property bits past the first 64 of each open object, innermost last.
+    /// Empty for smaller schemas, so their snapshots allocate nothing extra.
+    seen: std.ArrayListUnmanaged(u64) = .empty,
     /// Set true once all configurations have rejected and recovery is impossible.
     dead: bool = false,
     ws_run: u16 = 0,
@@ -191,20 +201,28 @@ pub const Grammar = struct {
 
     pub fn deinit(self: *Grammar) void {
         self.stack.deinit(self.gpa);
+        self.seen.deinit(self.gpa);
     }
 
     pub fn isDead(self: *const Grammar) bool {
         return self.dead;
     }
 
-    /// True once the root value has been fully parsed. (Trailing whitespace allowed.)
+    /// True when the root value can end at this byte.
     pub fn isComplete(self: *const Grammar) bool {
-        return self.stack.items.len == 1 and self.stack.items[0].sub == .accepted;
+        if (self.stack.items.len != 1) return false;
+        return switch (self.topConst().sub) {
+            .accepted => true,
+            .in_number => |n| numberCanEnd(n.phase),
+            .in_enum => |e| e.can_end,
+            else => false,
+        };
     }
 
-    /// Bytes still admissible in the string body the next byte lands in
+    /// Characters still admissible in the string body the next byte lands in
     /// (content phase, no escape in flight): `maxLength` minus what was typed,
-    /// or `maxInt` when unbounded. Null in every other state.
+    /// or `maxInt` when unbounded. Null in every other state, and while the last
+    /// character `maxLength` admits is still arriving.
     pub fn stringBodyRoom(self: *const Grammar) ?u32 {
         if (self.dead) return null;
         const frame = self.topConst();
@@ -214,7 +232,8 @@ pub const Grammar = struct {
         };
         if (s.phase != .content) return null;
         const max = frame.schema.str_max_len orelse return std.math.maxInt(u32);
-        return max -| s.byte_count;
+        if (s.pending > 0 and s.chars >= max) return null;
+        return max -| s.chars;
     }
 
     /// Bitset of bytes that would be accepted by the grammar in its current state.
@@ -276,29 +295,35 @@ pub const Grammar = struct {
     }
 
     // ── Snapshot / restore ────────────────────────────────────────────────────
-    // A snapshot is a deep copy of the stack. We use it for both speculative
+    // A snapshot is a deep copy of the state. We use it for both speculative
     // byte trials (in allowedBytes) and for token-mask probes by external callers.
 
     pub const Snapshot = struct {
         stack: []Frame, // owned
+        seen: []u64, // owned
         dead: bool,
         ws_run: u16,
     };
 
     pub fn snapshot(self: *const Grammar) std.mem.Allocator.Error!Snapshot {
-        const copy = try self.gpa.dupe(Frame, self.stack.items);
-        return .{ .stack = copy, .dead = self.dead, .ws_run = self.ws_run };
+        const stack = try self.gpa.dupe(Frame, self.stack.items);
+        errdefer self.gpa.free(stack);
+        const seen = try self.gpa.dupe(u64, self.seen.items);
+        return .{ .stack = stack, .seen = seen, .dead = self.dead, .ws_run = self.ws_run };
     }
 
     pub fn restoreFrom(self: *Grammar, snap: Snapshot) std.mem.Allocator.Error!void {
         self.stack.clearRetainingCapacity();
         try self.stack.appendSlice(self.gpa, snap.stack);
+        self.seen.clearRetainingCapacity();
+        try self.seen.appendSlice(self.gpa, snap.seen);
         self.dead = snap.dead;
         self.ws_run = snap.ws_run;
     }
 
     pub fn discardSnapshot(self: *const Grammar, snap: Snapshot) void {
         self.gpa.free(snap.stack);
+        self.gpa.free(snap.seen);
     }
 
     fn top(self: *Grammar) *Frame {
@@ -358,7 +383,7 @@ fn advanceOneInner(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         .in_number => try stepNumber(g, byte),
         .in_object => try stepObject(g, byte),
         .in_array => try stepArray(g, byte),
-        .in_enum => try stepEnum(g, byte),
+        .in_enum => |e| try narrowEnum(g, e, byte),
         .in_keyword => try stepKeyword(g, byte),
         .accepted => .reject,
     };
@@ -394,7 +419,7 @@ fn stepExpectValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         .string => startString(g, byte),
         .array => startArray(g, byte),
         .object => startObject(g, byte),
-        .enum_ => startEnum(g, byte),
+        .enum_ => try startEnum(g, byte),
         .any, .any_of => blk: {
             // Relaxed: accept any valid JSON value here. A parsed `any` node
             // allows no extra keys, so swap in the free-form one and re-dispatch.
@@ -450,30 +475,39 @@ fn stepString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
 
     switch (s.phase) {
         .content => {
+            const full = if (schema.str_max_len) |max| s.chars >= max else false;
             if (byte == '"') {
-                if (schema.str_min_len) |min| if (s.byte_count < min) return .reject;
+                // At maxLength the character in flight finishes before the string closes.
+                if (full and s.pending > 0) return .reject;
+                if (schema.str_min_len) |min| if (s.chars < min) return .reject;
                 try popAccepted(g);
                 return .consumed;
             }
             if (byte == '\\') {
                 // Every escape adds one to the length: at maxLength none can
                 // finish and the mask would come back empty. `"` is the way out.
-                if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
+                if (full) return .reject;
                 s.phase = .after_backslash;
                 g.top().sub = .{ .in_string = s };
                 return .consumed;
             }
             if (byte < 0x20) return .reject;
-            if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
-            s.byte_count += 1;
+            const continuation = byte & 0xC0 == 0x80;
+            if (full and !(continuation and s.pending > 0)) return .reject;
+            if (continuation) {
+                s.pending -|= 1;
+            } else {
+                s.chars += 1;
+                s.pending = @intCast((std.unicode.utf8ByteSequenceLength(byte) catch 1) - 1);
+            }
             g.top().sub = .{ .in_string = s };
             return .consumed;
         },
         .after_backslash => {
             switch (byte) {
                 '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {
-                    if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
-                    s.byte_count += 1;
+                    if (schema.str_max_len) |max| if (s.chars >= max) return .reject;
+                    s.chars += 1;
                     s.phase = .content;
                     g.top().sub = .{ .in_string = s };
                     return .consumed;
@@ -492,8 +526,8 @@ fn stepString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             if (!ok) return .reject;
             s.hex_remaining -= 1;
             if (s.hex_remaining == 0) {
-                if (schema.str_max_len) |max| if (s.byte_count >= max) return .reject;
-                s.byte_count += 1;
+                if (schema.str_max_len) |max| if (s.chars >= max) return .reject;
+                s.chars += 1;
                 s.phase = .content;
             }
             g.top().sub = .{ .in_string = s };
@@ -576,72 +610,92 @@ fn stepNumber(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     return .consumed;
 }
 
+fn numberCanEnd(phase: NumberPhase) bool {
+    return switch (phase) {
+        .leading_zero, .int_digits, .frac_digits, .exp_digits => true,
+        .after_minus, .after_dot, .after_exp, .after_exp_sign => false,
+    };
+}
+
 fn numberEndAndReplay(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
-    const phase = g.top().sub.in_number.phase;
-    switch (phase) {
-        .after_minus, .after_dot, .after_exp, .after_exp_sign => return .reject,
-        else => {},
-    }
+    if (!numberCanEnd(g.top().sub.in_number.phase)) return .reject;
     try popAccepted(g);
     return .{ .replay = byte };
 }
 
 // ── enum ──────────────────────────────────────────────────────────────────────
 
-fn startEnum(g: *Grammar, byte: u8) StepResult {
-    const schema = g.top().schema;
-    var alive: u64 = 0;
-    var i: u32 = 0;
-    while (i < 64 and i < schema.enum_values.len) : (i += 1) {
-        const ev = schema.enum_values[i].json;
-        if (ev.len > 0 and ev[0] == byte) alive |= (@as(u64, 1) << @intCast(i));
-    }
-    if (alive == 0) return .reject;
-    g.top().sub = .{ .in_enum = .{ .alive = alive, .byte_count = 1 } };
-    maybeCompleteEnum(g) catch unreachable;
-    return .consumed;
+fn startEnum(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+    const all: u32 = @intCast(g.top().schema.enum_values.len);
+    return narrowEnum(g, .{ .lo = 0, .hi = all, .byte_count = 0 }, byte);
 }
 
-fn stepEnum(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
-    var e = g.top().sub.in_enum;
-    const schema = g.top().schema;
-    var new_alive: u64 = 0;
-    var i: u32 = 0;
-    while (i < 64 and i < schema.enum_values.len) : (i += 1) {
-        if ((e.alive >> @intCast(i)) & 1 == 0) continue;
-        const ev = schema.enum_values[i].json;
-        if (ev.len > e.byte_count and ev[e.byte_count] == byte) {
-            new_alive |= (@as(u64, 1) << @intCast(i));
-        }
-    }
-    if (new_alive == 0) return .reject;
-    e.alive = new_alive;
-    e.byte_count += 1;
-    g.top().sub = .{ .in_enum = e };
-    try maybeCompleteEnum(g);
-    return .consumed;
-}
+/// Where the next byte sorts against a value's; a value that ended sorts first.
+const NextByte = struct {
+    at: u32,
+    byte: u8,
 
-fn maybeCompleteEnum(g: *Grammar) std.mem.Allocator.Error!void {
-    if (g.top().sub != .in_enum) return;
-    const e = g.top().sub.in_enum;
-    const schema = g.top().schema;
-    var i: u32 = 0;
-    while (i < 64 and i < schema.enum_values.len) : (i += 1) {
-        if ((e.alive >> @intCast(i)) & 1 == 0) continue;
-        if (schema.enum_values[i].json.len == e.byte_count) {
-            try popAccepted(g);
-            return;
-        }
+    fn order(self: NextByte, value: schema_mod.EnumValue) std.math.Order {
+        const theirs: i16 = if (value.json.len > self.at) value.json[self.at] else -1;
+        return std.math.order(@as(i16, self.byte), theirs);
     }
+};
+
+fn narrowEnum(g: *Grammar, e: EnumState, byte: u8) std.mem.Allocator.Error!StepResult {
+    const values = g.top().schema.enum_values;
+    const next: NextByte = .{ .at = e.byte_count, .byte = byte };
+    const run = std.sort.equalRange(schema_mod.EnumValue, values[e.lo..e.hi], next, NextByte.order);
+    if (run[0] == run[1]) {
+        if (!e.can_end) return .reject;
+        try popAccepted(g);
+        return .{ .replay = byte };
+    }
+    const lo = e.lo + @as(u32, @intCast(run[0]));
+    const hi = e.lo + @as(u32, @intCast(run[1]));
+    const byte_count = e.byte_count + 1;
+    // An exact match sorts before its extensions (1 before 10).
+    if (values[hi - 1].json.len == byte_count) {
+        try popAccepted(g);
+    } else {
+        g.top().sub = .{ .in_enum = .{
+            .lo = lo,
+            .hi = hi,
+            .byte_count = byte_count,
+            .can_end = values[lo].json.len == byte_count,
+        } };
+    }
+    return .consumed;
 }
 
 // ── object ────────────────────────────────────────────────────────────────────
 
-fn startObject(g: *Grammar, byte: u8) StepResult {
+fn startObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     if (byte != '{') return .reject;
-    g.top().sub = .{ .in_object = .{ .phase = .expect_first_key_or_close } };
+    const seen_at: u32 = @intCast(g.seen.items.len);
+    try g.seen.appendNTimes(g.gpa, 0, (g.top().schema.obj_properties.len -| 1) / 64);
+    g.top().sub = .{ .in_object = .{ .phase = .expect_first_key_or_close, .seen_at = seen_at } };
     return .consumed;
+}
+
+fn closeObject(g: *Grammar, o: ObjectState) std.mem.Allocator.Error!StepResult {
+    if (!requiredAllSeen(g.top().schema, seenOf(g, o))) return .reject;
+    g.seen.shrinkRetainingCapacity(o.seen_at);
+    try popAccepted(g);
+    return .consumed;
+}
+
+const Seen = struct {
+    head: u64,
+    rest: []const u64,
+
+    fn has(self: Seen, i: usize) bool {
+        const word = if (i < 64) self.head else self.rest[i / 64 - 1];
+        return (word >> @intCast(i % 64)) & 1 != 0;
+    }
+};
+
+fn seenOf(g: *const Grammar, o: ObjectState) Seen {
+    return .{ .head = o.seen, .rest = g.seen.items[o.seen_at..] };
 }
 
 fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
@@ -650,11 +704,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
 
     switch (o.phase) {
         .expect_first_key_or_close, .expect_key => |phase| {
-            if (phase == .expect_first_key_or_close and byte == '}') {
-                if (!requiredAllSeen(schema, o.seen)) return .reject;
-                try popAccepted(g);
-                return .consumed;
-            }
+            if (phase == .expect_first_key_or_close and byte == '}') return closeObject(g, o);
             if (byte != '"') return .reject;
             o.phase = .in_key;
             o.key_len = 0;
@@ -663,7 +713,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         },
         .in_key => {
             if (byte == '"') {
-                const matched = matchPropertyName(schema, o.key_buf[0..o.key_len], o.seen);
+                const matched = matchPropertyName(schema, o.key_buf[0..o.key_len], seenOf(g, o));
                 if (matched.matched_index == null and !schema.obj_additional) return .reject;
                 o.current_prop = matched.matched_index;
                 o.phase = .after_key;
@@ -673,7 +723,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             if (byte < 0x20) return .reject;
             // Any byte may extend the key if (a) it could match an unseen property's
             // next char OR (b) additionalProperties is allowed (free-form key).
-            const matches_property = keyByteMatchesProperty(schema, o.key_buf[0..o.key_len], o.seen, byte);
+            const matches_property = keyByteMatchesProperty(schema, o.key_buf[0..o.key_len], seenOf(g, o), byte);
             if (!matches_property and !schema.obj_additional) return .reject;
             if (o.key_len >= o.key_buf.len) return .reject;
             o.key_buf[o.key_len] = byte;
@@ -693,7 +743,9 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             else
                 anyNode();
             if (o.current_prop) |idx| {
-                o.seen |= (@as(u64, 1) << @intCast(idx));
+                const word = if (idx < 64) &o.seen else &g.seen.items[o.seen_at + idx / 64 - 1];
+                word.* |= @as(u64, 1) << @intCast(idx % 64);
+                o.seen_count += 1;
             }
             o.phase = .after_value;
             g.top().sub = .{ .in_object = o };
@@ -707,48 +759,32 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
                 // expect_key state it leads to has no legal byte at all — an
                 // empty mask, which the sampler cannot express. Reject here so
                 // `}` stays the only way out.
-                if (!schema.obj_additional and allPropertiesSeen(schema, o.seen)) return .reject;
+                if (!schema.obj_additional and o.seen_count == schema.obj_properties.len) return .reject;
                 o.phase = .expect_key;
                 g.top().sub = .{ .in_object = o };
                 return .consumed;
             }
-            if (byte == '}') {
-                if (!requiredAllSeen(schema, o.seen)) return .reject;
-                try popAccepted(g);
-                return .consumed;
-            }
+            if (byte == '}') return closeObject(g, o);
             return .reject;
         },
     }
-}
-
-/// Every declared property already used. With `additionalProperties:false`
-/// this is the point where no further key can be opened. Bitmask compare, not
-/// a loop: `stepObject` runs once per candidate TOKEN per generated token
-/// inside `buildMask`, so anything here is on the mask-build hot path.
-fn allPropertiesSeen(schema: *const Node, seen: u64) bool {
-    const n = @min(schema.obj_properties.len, 64);
-    const all: u64 = if (n == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1;
-    return (seen & all) == all;
 }
 
 const PropertyMatchResult = struct {
     matched_index: ?u32,
 };
 
-fn matchPropertyName(schema: *const Node, name: []const u8, seen: u64) PropertyMatchResult {
+fn matchPropertyName(schema: *const Node, name: []const u8, seen: Seen) PropertyMatchResult {
     for (schema.obj_properties, 0..) |p, i| {
-        if (i >= 64) break;
-        if (((seen >> @intCast(i)) & 1) != 0) continue;
+        if (seen.has(i)) continue;
         if (std.mem.eql(u8, p.name, name)) return .{ .matched_index = @intCast(i) };
     }
     return .{ .matched_index = null };
 }
 
-fn keyByteMatchesProperty(schema: *const Node, prefix: []const u8, seen: u64, byte: u8) bool {
+fn keyByteMatchesProperty(schema: *const Node, prefix: []const u8, seen: Seen, byte: u8) bool {
     for (schema.obj_properties, 0..) |p, i| {
-        if (i >= 64) break;
-        if (((seen >> @intCast(i)) & 1) != 0) continue;
+        if (seen.has(i)) continue;
         if (p.name.len <= prefix.len) continue;
         if (!std.mem.startsWith(u8, p.name, prefix)) continue;
         if (p.name[prefix.len] == byte) return true;
@@ -756,11 +792,9 @@ fn keyByteMatchesProperty(schema: *const Node, prefix: []const u8, seen: u64, by
     return false;
 }
 
-fn requiredAllSeen(schema: *const Node, seen: u64) bool {
+fn requiredAllSeen(schema: *const Node, seen: Seen) bool {
     for (schema.obj_properties, 0..) |p, i| {
-        if (i >= 64) break;
-        if (!p.required) continue;
-        if (((seen >> @intCast(i)) & 1) == 0) return false;
+        if (p.required and !seen.has(i)) return false;
     }
     return true;
 }
@@ -922,6 +956,58 @@ test "grammar enforces enum values" {
     }
 }
 
+test "numeric enum allows both a complete value and its extensions" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"array","items":{"enum":[100,1,10]}}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    try feed(&g, "[1");
+    const mask = try g.allowedBytes();
+    try testing.expect(mask.contains('0'));
+    try testing.expect(mask.contains(','));
+    try testing.expect(mask.contains(']'));
+    try testing.expect(!mask.contains('2'));
+    try feed(&g, ",10 ,100,1]");
+    try testing.expect(g.isComplete());
+}
+
+test "root numeric enum can stop at a prefix or continue" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"enum":[1,123]}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    try feed(&g, "1");
+    try testing.expect(g.isComplete());
+    try feed(&g, "2");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "3");
+    try testing.expect(g.isComplete());
+}
+
+test "root number is complete after a digit" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"number"}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+
+    try feed(&g, "-");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "1");
+    try testing.expect(g.isComplete());
+    try feed(&g, ".");
+    try testing.expect(!g.isComplete());
+    try feed(&g, "5");
+    try testing.expect(g.isComplete());
+}
+
 test "grammar accepts array of integers" {
     var schema = try parseSchema(testing.allocator,
         \\{"type":"array","items":{"type":"integer"}}
@@ -991,7 +1077,7 @@ test "grammar respects minLength and maxLength" {
 
 test "a string at maxLength admits its closing quote and no escape" {
     // A `\` at maxLength opens an escape no character can finish, so the mask
-    // comes back empty. maxLength counts raw bytes and whole escapes, one each.
+    // comes back empty. maxLength counts characters, a whole escape being one.
     const max3 =
         \\{"type":"string","maxLength":3}
     ;
@@ -1002,7 +1088,7 @@ test "a string at maxLength admits its closing quote and no escape" {
         .{ .schema = max3, .prefix = "\"abc", .byte = '\\', .ok = false },
         .{ .schema = max3, .prefix = "\"abc", .byte = '"', .ok = true },
         .{ .schema = max3, .prefix = "\"ab\\u00e9", .byte = '\\', .ok = false },
-        .{ .schema = max3, .prefix = "\"a\xc3\xa9", .byte = '\\', .ok = false },
+        .{ .schema = max3, .prefix = "\"ab\xc3\xa9", .byte = '\\', .ok = false },
         // One unit short, an escape still finishes.
         .{ .schema = max3, .prefix = "\"ab", .byte = '\\', .ok = true },
         .{ .schema = max3, .prefix = "\"ab\\", .byte = 'n', .ok = true },
@@ -1297,6 +1383,49 @@ test "grammar enforces a recursive $ref at every depth" {
     try testing.expectError(error.GrammarRejected, feed(&bad, "{\"name\":\"a\",\"children\":[{\"x"));
 }
 
+test "every value of an enum past 64 entries can be generated" {
+    const a = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    try src.appendSlice(a, "{\"enum\":[");
+    for (0..200) |i| try src.print(a, "{s}\"v{d}\"", .{ if (i > 0) "," else "", i });
+    try src.appendSlice(a, "]}");
+    var schema = try parseSchema(a, src.items);
+    defer schema.deinit();
+
+    var buf: [8]u8 = undefined;
+    for (0..200) |i| {
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+        try feed(&g, try std.fmt.bufPrint(&buf, "\"v{d}\"", .{i}));
+        try testing.expect(g.isComplete());
+    }
+    var g = try Grammar.init(a, &schema);
+    defer g.deinit();
+    try testing.expectError(error.GrammarRejected, feed(&g, "\"v200\""));
+}
+
+test "properties past the 64th are generated, named once and required, per nested object" {
+    const a = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    try src.appendSlice(a, "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"p199\"],\"properties\":{\"p000\":{\"$ref\":\"#\"}");
+    for (1..200) |i| try src.print(a, ",\"p{d:0>3}\":{{\"type\":\"integer\"}}", .{i});
+    try src.appendSlice(a, "}}");
+    var schema = try parseSchema(a, src.items);
+    defer schema.deinit();
+
+    var g = try Grammar.init(a, &schema);
+    defer g.deinit();
+    // The nested object names p100 and p199 afresh.
+    try feed(&g, "{\"p100\":1,\"p000\":{\"p100\":2,\"p199\":3}");
+    try testing.expect(!try g.acceptByte('}')); // the outer p199 is required and unseen
+    try feed(&g, ",\"p10");
+    try testing.expectError(error.GrammarRejected, feed(&g, "0")); // the outer p100 is taken
+    try feed(&g, "1\":4,\"p199\":5}");
+    try testing.expect(g.isComplete());
+}
+
 test "a value whose schema names no type accepts any object" {
     var schema = try parseSchema(testing.allocator,
         \\{"type":"object","required":["meta"],"properties":{"meta":{"description":"free-form"}}}
@@ -1307,4 +1436,46 @@ test "a value whose schema names no type accepts any object" {
     defer g.deinit();
     try feed(&g, "{\"meta\":{\"k\":[1,{\"x\":null}]}}");
     try testing.expect(g.isComplete());
+}
+
+test "maxLength counts characters and never cuts one" {
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":3}");
+    defer schema.deinit();
+    {
+        var g = try Grammar.init(testing.allocator, &schema);
+        defer g.deinit();
+        try feed(&g, "\"\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\"");
+        try testing.expect(g.isComplete());
+    }
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "\"ab\xe6");
+    // Inside the third character only the bytes that finish it are left.
+    var mask = try g.allowedBytes();
+    try testing.expect(mask.contains(0x97));
+    for ("\"\\cx\xe6") |b| try testing.expect(!mask.contains(b));
+    try feed(&g, "\x97\xa5");
+    mask = try g.allowedBytes();
+    try testing.expect(mask.contains('"'));
+    for ("x\\\x97\xe6") |b| try testing.expect(!mask.contains(b));
+}
+
+test "an object that declares no properties accepts any keys" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"meta":{"type":"object"},"none":{"type":"object","additionalProperties":false},"empty":{"type":"object","properties":{}}},"required":["meta","none","empty"]}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{\"meta\":{\"a\":1},\"none\":{");
+    try testing.expectError(error.GrammarRejected, feed(&g, "\"a\""));
+    var declared_empty = try Grammar.init(testing.allocator, &schema);
+    defer declared_empty.deinit();
+    // `"properties":{}` says there are none.
+    try feed(&declared_empty, "{\"meta\":{},\"none\":{},\"empty\":{");
+    try testing.expectError(error.GrammarRejected, feed(&declared_empty, "\"a\""));
+    var closed = try Grammar.init(testing.allocator, &schema);
+    defer closed.deinit();
+    // The object that declares properties stays strict.
+    try testing.expectError(error.GrammarRejected, feed(&closed, "{\"other\""));
 }

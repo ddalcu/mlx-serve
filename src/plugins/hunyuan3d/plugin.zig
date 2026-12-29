@@ -360,7 +360,7 @@ test "hunyuan3d: a job whose GPU stage latched a failure is refused by class, ne
 }
 
 test "hunyuan3d: an SDF chunk whose eval fails is an error, never an unevaluated array for the host to read" {
-    if (mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -428,7 +428,7 @@ test "hunyuan3d: the tiny pack's latent and SDF grid are bit-equal to its golden
     const side: c_int = @intCast(c.dino_image_size);
     const parr = mlx.mlx_array_new_data(pixels.ptr, &[_]c_int{ 1, 3, side, side }, 4, .float32);
     defer _ = mlx.mlx_array_free(parr);
-    const cond = try e.m.dino.encode(parr);
+    const cond = try e.m.dino.encodeNchw(e.m.s, parr);
     defer _ = mlx.mlx_array_free(cond);
     const latent = try hy3d.denoise(&e.m.dit, gpa, cond, 3, 5, 3, null, null);
     defer _ = mlx.mlx_array_free(latent);

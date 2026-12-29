@@ -33,6 +33,16 @@ test "quant formats: the tables follow block.builtins, each with its own claims 
     try testing.expectEqual(@as(?*const abi.QuantTable, null), try claimant("{\"quant_method\":\"bitsandbytes\"}", "{}"));
 }
 
+test "quant formats: packed INT4 loads as affine triples, and a drafter sidecar (no repack) refuses it" {
+    const packed_int4 = "{\"quant_method\":\"fractional_q4\",\"format\":\"packed\",\"bits\":4,\"group_size\":256}";
+    try testing.expectEqual(&native.affine, (try claimant(packed_int4, "{}")).?);
+    const config = "{\"quantization_config\":" ++ packed_int4 ++ "}";
+    try testing.expectEqual(@as(?block.Refusal, null), try block.refusal(testing.allocator, config, &.{}, &block.builtins, null));
+    const drafter = (try block.refusal(testing.allocator, config, &.{}, block.affine_builtins, null)).?;
+    defer testing.allocator.free(drafter.name);
+    try testing.expectEqualStrings("fractional_q4", drafter.name);
+}
+
 /// A built-in format as the conformance suite reads a quant plugin.
 fn Builtin(comptime i: usize, comptime block_json: []const u8, comptime config_json: []const u8) type {
     return struct {
@@ -61,4 +71,5 @@ test {
     _ = @import("../weights/resident.zig");
     _ = @import("../weights/streamed.zig");
     _ = @import("fp8_block128.zig");
+    _ = @import("fractional_q4.zig");
 }

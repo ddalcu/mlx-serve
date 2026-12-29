@@ -15,13 +15,14 @@ REF2VA (references), FastH3 Omni (REF2VA's 8-step PDD student with trained VSA s
 - `geometry.zig`: MLX-free geometry and arithmetic shared by the bills and the forward (frame ladder, configs, speed).
 - `h3.zig`: encoders, DiT, sampler, PDD, residency, `generate`. `vae.zig` / `audio.zig` / `vision.zig`: the VAEs and
   the vision presentation. `vsa.zig`: VSA. `glue.zig`: fused glue kernels. `cluster.zig`: the Thunderbolt step split.
-- `contract.zig`: kernel contract registrations (qkv_prep, swiglu, VSA pool/assemble/simdgroup/NAX).
+- `realita_plan.zig`, `realita_cache.zig`, `realita_rope.zig`: SenseNova-Realita's chunk schedule, history and rotary positions.
+- `contract.zig`: kernel contract registrations (qkv_prep, swiglu, VSA, Realita RoPE and SnakeBeta).
 
 ## Request contract
-`prompt`, `width`/`height` (multiples of 32), `num_frames` (snapped UP to 17k+5, said so in the log), `steps` ([1,100];
+`prompt`, `width`/`height` (multiples of 32; default the trained 1344x768, an axis fills from it alone), `num_frames` (snapped UP to 17k+5, said so in the log), `steps` ([1,100];
 a student runs exactly its own), `seed`, `turbo` (needs `turbo_lora.safetensors`, >= 4 steps), `fast` (default on),
-`chain_windows` 1-6 (FL2VA only; `num_frames` per window), `first_frame_image` / `last_frame_image`, `ref_images` /
-`ref_videos` (`{frames, audio}`) / `ref_audios` + `ref_image_size` (REF2VA only), `lora_paths`/`lora_scales`.
+`chain_windows` 1-6 (FL2VA keyframes or REF2VA/FastH3-Omni tail continuation; `num_frames` per window), `first_frame_image` / `last_frame_image`, `ref_images` /
+`ref_videos` (`{frames, audio}`) / `ref_audios` + `ref_image_size` (REF2VA only; chained windows reserve 1 `ref_videos` / combined ref slot), `lora_paths`/`lora_scales`.
 A two-time pack samples only its trained step counts (`two_time.sigma_grids`), default `default_steps`; no `turbo`.
 `init_video` (`{frames, audio}`, frames exactly `width`x`height` and the snapped count) + `init_step` k in [1, steps-1]:
 the target starts at `(1-σ_k)·x0 + σ_k·noise` (audio at its own clock's σ) and steps k..steps-1 run; PDD and chains refuse.
@@ -36,8 +37,11 @@ client that wants it bit-for-bit muxes it back over the output.
 - A request is billed on its OWN sequence (`requestRows` x `ROW_BYTES` + the fast recipe's attention cache): it prices
   the resident plan, and the staged plan's DiT stage is refused by name before any stage loads (Metal OOM is
   uncatchable). Live RAM comes from `Request.machine`.
-- A resident DiT skips the AdaLN precompute and keeps its adapters in the cache (`h3.Resident`): precompute frees the
-  modulation weights for ONE schedule. Residency is all-or-nothing; another load releases it before refusing.
+- A resident DiT keeps its adapters in the cache (a LoRA stack's refs point into the stack that bound them) and its
+  modulation weights (MiniMax-H3-Image's one schedule does not need them). Realita projects its four-step reference
+  schedule at its original width, then the additional clocks, before releasing those weights.
+- A Realita clean history pass excludes the motion prompt. Cache rotated keys only while their temporal positions remain fixed.
+- Check the vision tower in both portrait-size orders. MLX caches configuration defaults, including ones derived from a grid.
 - Two reuse levers never stack: a forward after a step-cache skip recomputes attention (`attnBroadcastRefresh`).
 - The converted layouts BAKE OUT per-head interleaves; a sparse-attention pattern cannot be tuned into correctness.
 - A two-time DiT keys modulation rows by the PAIR (t, r): at step 0 video and audio share t = 0 but aim at different r.
@@ -52,7 +56,7 @@ client that wants it bit-for-bit muxes it back over the output.
 - Oracles: `tests/dump_minimax_h3_fixtures.py` (toy DiT block, layout, vision) in `h3.zig` tests.
   `tests/dump_minimax_h3_flash_fixture.py`: one Flash DiT forward vs stable-diffusion.cpp (`minimax h3 flash parity`).
 
-## The row from the root architecture table
+## Model facts
 
 MiniMax-H3 text-to-audio-video: joint denoise, 17k+5 frame ladder, 24 fps, two partitions (fl2va/ref2va — `tasks` is
 the ONLY discriminator), Turbo LoRA, chained windows, fast recipe default-on. FastH3 Omni = REF2VA's 8-step PDD

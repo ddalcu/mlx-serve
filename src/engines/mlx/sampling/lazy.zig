@@ -245,6 +245,16 @@ pub fn sampleRowsHomogeneous(params: []const SamplingParams) bool {
     return true;
 }
 
+/// A penalized row arrives float32 beside a model-dtype row; one stacked graph would need a cast that moves the
+/// plain row off its solo bits, so mixed dtypes take the per-row arm, whose concat joins ids, not logits.
+fn sampleRowsSameDtype(row_logits: []const mlx.mlx_array) bool {
+    const d0 = mlx.mlx_array_dtype(row_logits[0]);
+    for (row_logits[1..]) |r| {
+        if (mlx.mlx_array_dtype(r) != d0) return false;
+    }
+    return true;
+}
+
 fn sampleRowsAllGreedy(params: []const SamplingParams) bool {
     for (params) |p| {
         if (p.temperature >= 0.01) return false;
@@ -321,7 +331,7 @@ pub fn sampleRowsAnySeed(params: []const SamplingParams) bool {
 fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     const n: c_int = @intCast(row_logits.len);
     const all_greedy = sampleRowsAllGreedy(params);
-    if (row_logits.len == 1 or !sampleRowsHomogeneous(params) or (sampleRowsAnySeed(params) and !all_greedy)) {
+    if (row_logits.len == 1 or !sampleRowsHomogeneous(params) or !sampleRowsSameDtype(row_logits) or (sampleRowsAnySeed(params) and !all_greedy)) {
         return sampleRowsLazyConcat(row_logits, params, s);
     }
     const stacked = try concatLogitRows(row_logits, s);
@@ -713,4 +723,69 @@ test "sampleRows: seeded greedy rows match unseeded greedy argmax" {
     try sampleRows(&out_unseeded, &rows, &unseeded, s);
     try testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, &out_seeded);
     try testing.expectEqualSlices(i32, &out_unseeded, &out_seeded);
+}
+
+test "sampleRows: a penalized float32 row beside a bf16 row draws each row's solo token" {
+    // The batched decode tick hands sampleRows a penalized row (float32 once presence/frequency apply) beside a
+    // plain model-dtype row. Each must draw what its solo draw does, in one sampling eval.
+    const applyPenaltiesCounted = @import("filters.zig").applyPenaltiesCounted;
+    const PenaltyCounts = @import("filters.zig").PenaltyCounts;
+    const s = mlx.gpuStream();
+    // Row 0's argmax (id 1) loses to id 2 once id 1 is seen under presence_penalty 1.0.
+    const data = [_]f32{
+        0.125, 5.0, 4.5, 0.25,
+        0.5,   0.5, 0.5, 9.0,
+    };
+    const row_shape = [_]c_int{ 1, 1, 4 };
+    const f0 = mlx.mlx_array_new_data(&data[0], &row_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(f0);
+    const f1 = mlx.mlx_array_new_data(&data[4], &row_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(f1);
+    var r0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r0);
+    try mlx.check(mlx.mlx_astype(&r0, f0, .bfloat16, s));
+    var r1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r1);
+    try mlx.check(mlx.mlx_astype(&r1, f1, .bfloat16, s));
+
+    const greedy = SamplingParams{ .temperature = 0.0 };
+    for ([_]SamplingParams{
+        .{ .temperature = 0.0, .presence_penalty = 1.0 },
+        .{ .temperature = 0.0, .frequency_penalty = 1.0 },
+    }) |pen_params| {
+        var pc: PenaltyCounts = .{};
+        defer pc.deinit();
+        const seen = [_]u32{1};
+        var pen = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pen);
+        try applyPenaltiesCounted(&pen, r0, &seen, pen_params, &pc, s);
+        try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(pen));
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(r1));
+
+        const solo0 = try evalLazyToken(sampleTokenLazy(pen, pen_params, s));
+        const solo1 = try evalLazyToken(sampleTokenLazy(r1, greedy, s));
+        try testing.expectEqual(@as(u32, 2), solo0);
+        try testing.expectEqual(@as(u32, 3), solo1);
+
+        // Same filters, so only the dtype keeps these rows off the stacked graph.
+        try testing.expect(sampleRowsHomogeneous(&[_]SamplingParams{ pen_params, greedy }));
+        try testing.expect(!sampleRowsSameDtype(&[_]mlx.mlx_array{ pen, r1 }));
+
+        sample_rows_evals = 0;
+        var ids: [2]i32 = undefined;
+        var params = [_]SamplingParams{ pen_params, greedy };
+        const rows = [_]mlx.mlx_array{ pen, r1 };
+        try sampleRows(&ids, &rows, &params, s);
+        try testing.expectEqual(@as(u64, 1), sample_rows_evals);
+        try testing.expectEqual(@as(i32, @intCast(solo0)), ids[0]);
+        try testing.expectEqual(@as(i32, @intCast(solo1)), ids[1]);
+
+        // Penalized row second: the order of the rows does not matter.
+        var ids_rev: [2]i32 = undefined;
+        var params_rev = [_]SamplingParams{ greedy, pen_params };
+        const rows_rev = [_]mlx.mlx_array{ r1, pen };
+        try sampleRows(&ids_rev, &rows_rev, &params_rev, s);
+        try testing.expectEqual(@as(i32, @intCast(solo1)), ids_rev[0]);
+        try testing.expectEqual(@as(i32, @intCast(solo0)), ids_rev[1]);
+    }
 }

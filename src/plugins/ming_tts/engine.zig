@@ -6,6 +6,7 @@ const mlx = @import("../../mlx/ffi.zig");
 pub const model = @import("model.zig");
 pub const text = @import("text.zig");
 pub const audio = @import("audio.zig");
+const wav = @import("../../sdk/media/wav.zig");
 pub const campplus = @import("campplus.zig");
 const config = @import("config.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -216,11 +217,11 @@ pub const Engine = struct {
             if (e.normalize_prompt) _ = audio.normalizePrompt(loaded.pcm, loaded.sample_rate);
             if (req.use_spk_emb) {
                 if (e.speaker == null) return error.NoSpeakerEncoder;
-                const w16 = try audio.resample(a, loaded.pcm, loaded.sample_rate, 16000);
+                const w16 = try wav.resampleSinc(a, loaded.pcm, loaded.sample_rate, 16000);
                 defer a.free(w16);
                 spk = try e.speakerEmbed(w16);
             }
-            const w44 = try audio.resample(a, loaded.pcm, loaded.sample_rate, SAMPLE_RATE);
+            const w44 = try wav.resampleSinc(a, loaded.pcm, loaded.sample_rate, SAMPLE_RATE);
             defer a.free(w44);
             prompt_latent = try e.encodePromptLatent(w44);
         }
@@ -260,7 +261,7 @@ pub const Engine = struct {
             if (e.soft_limit) audio.softLimit(trimmed);
             if (reuse_first and i == 0) {
                 // VOICE_DESIGN/FREEFORM: later fragments clone the first one's voice.
-                const w16 = try audio.resample(a, trimmed, SAMPLE_RATE, 16000);
+                const w16 = try wav.resampleSinc(a, trimmed, SAMPLE_RATE, 16000);
                 defer a.free(w16);
                 if (spk) |x| a.free(x);
                 spk = null;

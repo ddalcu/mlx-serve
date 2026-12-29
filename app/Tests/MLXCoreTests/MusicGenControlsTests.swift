@@ -197,6 +197,18 @@ final class AudioPaneGapTests: XCTestCase {
         // The raw modality still matches both; only "speech" discriminates.
         XCTAssertTrue(music.lanAdvertises("audio"))
         XCTAssertTrue(tts.lanAdvertises("audio"))
+
+        // With explicit `modality`, speech and sound peers are distinguished cleanly.
+        let customSpeech = APIClient.parseModelInfo([
+            "id": "ext-tts@studio", "lan_peer": "studio",
+            "capabilities": ["audio"], "modality": "speech",
+        ])
+        let soundPeer = APIClient.parseModelInfo([
+            "id": "stable-audio@studio", "lan_peer": "studio",
+            "capabilities": ["audio", "sound"], "modality": "sound",
+        ])
+        XCTAssertTrue(customSpeech.lanAdvertises("speech"))
+        XCTAssertFalse(soundPeer.lanAdvertises("speech"))
     }
 
     func testASpeechCapabilityIsStillLocalOnlyForNonPeers() {

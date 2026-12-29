@@ -20,12 +20,23 @@ const indexOfThinkCloseTag = @import("../reasoning/think_tags.zig").indexOfThink
 ///     (OpenAI shape): required ⊆ keys AND keys ⊆ properties;
 ///   • zero or multiple matching tools → null (ambiguity never guesses).
 pub fn inferBareJsonToolCalls(allocator: std.mem.Allocator, text: []const u8, tools_json: []const u8) !?[]ParsedToolCall {
-    // Strip a leading think block, mirroring parseToolCalls.
+    return inferBareJsonToolCallsInner(allocator, text, tools_json, true);
+}
+
+/// Same inference on post-think content whose reasoning block was already removed.
+pub fn inferBareJsonToolCallsFromContent(allocator: std.mem.Allocator, text: []const u8, tools_json: []const u8) !?[]ParsedToolCall {
+    return inferBareJsonToolCallsInner(allocator, text, tools_json, false);
+}
+
+fn inferBareJsonToolCallsInner(allocator: std.mem.Allocator, text: []const u8, tools_json: []const u8, strip_think: bool) !?[]ParsedToolCall {
+    // Strip a leading think block, mirroring parseToolCalls, only when caller passed raw text.
     var effective_text = text;
-    if (std.mem.indexOf(u8, text, "<channel|>")) |end| {
-        effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
-    } else if (indexOfThinkCloseTag(text, 0)) |close| {
-        effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+    if (strip_think) {
+        if (std.mem.indexOf(u8, text, "<channel|>")) |end| {
+            effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
+        } else if (indexOfThinkCloseTag(text, 0)) |close| {
+            effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+        }
     }
     var trimmed = std.mem.trimStart(u8, effective_text, "\n \t");
     // Skip one opening markdown fence line (``` or ```json etc.).

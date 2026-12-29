@@ -42,7 +42,7 @@ struct ModelBrowserPane: View {
     var body: some View {
         VStack(spacing: 0) {
             ModelBrowserSectionBar(section: $section, badges: badges,
-                                   isDownloading: !activeDownloads.isEmpty)
+                                   isDownloading: activeDownloads.contains { $0.state.status == .downloading })
             Divider()
             detail
         }
@@ -72,7 +72,7 @@ struct ModelBrowserPane: View {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 if Task.isCancelled { break }
-                appState.refreshModels()
+                await appState.refreshModelsAndWait()
             }
         }
     }
@@ -254,6 +254,8 @@ private struct RecommendedModelTable: View {
                    picks: RecommendedModelPick.liquidCatalog),
             Family(id: "qwen", title: "Qwen", systemImage: "q.circle", tint: .teal,
                    picks: RecommendedModelPick.qwenCatalog),
+            Family(id: "muse", title: "Muse", systemImage: "sparkle", tint: .blue,
+                   picks: RecommendedModelPick.museCatalog),
             Family(id: "inkling", title: "Inkling", systemImage: "eye.circle", tint: .indigo,
                    picks: RecommendedModelPick.inklingCatalog),
             Family(id: "largest", title: "Largest models", systemImage: "memorychip", tint: .red,
@@ -628,9 +630,20 @@ private struct DiscoverPane: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                    TextField("Search models...", text: $searchService.searchQuery)
+                    TextField("Search models, org/repo, or HF URL...", text: $searchService.searchQuery)
                         .textFieldStyle(.plain)
                         .onSubmit { Task { await searchService.search() } }.font(.app(.body))
+                    if !searchService.searchQuery.isEmpty {
+                        Button {
+                            searchService.searchQuery = ""
+                            Task { await searchService.search() }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .font(.app(.body))
+                    }
                 }
                 .padding(8)
                 .background(.quaternary.opacity(0.5))
@@ -712,6 +725,11 @@ private struct DiscoverPane: View {
                 Text(L10n.format("Showing %lld models", Int64(searchService.models.count)))
                     .font(.app(.caption))
                     .foregroundStyle(.secondary)
+                if searchService.isDirectLookup {
+                    Text(L10n.text("· Direct repository lookup (tag filter bypassed)"))
+                        .font(.app(.caption))
+                        .foregroundStyle(.secondary)
+                }
                 if onDiskCount > 0 {
                     Text(L10n.format("· %lld on disk", Int64(onDiskCount)))
                         .font(.app(.caption))
@@ -753,14 +771,24 @@ private struct MyModelsPane: View {
     @State private var paneWidth: CGFloat = 0
     @State private var sweepItems: [(model: LocalModel, check: UpdateCheck)] = []
     @State private var showSweepAlert = false
-
-    private var groups: [LocalModelGroup] {
-        ModelBrowserUse.groupedBySource(appState.localModels, filter: filter)
-    }
-
-    private var total: Int { groups.reduce(0) { $0 + $1.models.count } }
+    /// Cached per-model settings and grouped rows so download progress ticks don't
+    /// re-read `model-settings.json` per row or re-group all 128 models every 250 ms.
+    @State private var settingsFile = ModelSettingsFile()
+    @State private var sort: LocalModelSort = .nameAsc
+    @State private var groups: [LocalModelGroup] = []
+    @State private var stripes: [[Bool]] = []
+    @State private var total: Int = 0
 
     private var showsSettings: Bool { ModelBrowserMetrics.showsLocalSettings(forDetailWidth: paneWidth) }
+
+    /// `models` comes from the publisher, which fires before `appState` holds them.
+    private func rebuildGroups(_ models: [LocalModel]? = nil) {
+        settingsFile = ModelSettingsFile.load()
+        let g = ModelBrowserUse.groupedBySource(models ?? appState.localModels, filter: filter, sort: sort)
+        groups = g
+        stripes = ModelBrowserMetrics.stripedRows(groupSizes: g.map { $0.models.count })
+        total = g.reduce(0) { $0 + $1.models.count }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -783,14 +811,36 @@ private struct MyModelsPane: View {
             Divider()
 
             HStack(spacing: 8) {
-                Text("Model")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button { sort.toggleModel() } label: {
+                    HStack(spacing: 4) {
+                        Text("Model")
+                        if sort.isName {
+                            Image(systemName: sort.ascending ? "chevron.up" : "chevron.down")
+                                .font(.app(.caption2).weight(.semibold))
+                        }
+                    }
+                    .foregroundStyle(sort.isName ? .primary : .secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 if showsSettings {
                     Text("Settings")
                         .frame(width: ModelBrowserMetrics.localSettingsWidth, alignment: .leading)
                 }
-                Text("Size on Disk")
-                    .frame(width: ModelBrowserMetrics.localSizeWidth, alignment: .trailing)
+                Button { sort.toggleSize() } label: {
+                    HStack(spacing: 4) {
+                        if sort.isSize {
+                            Image(systemName: sort.ascending ? "chevron.up" : "chevron.down")
+                                .font(.app(.caption2).weight(.semibold))
+                        }
+                        Text("Size on Disk")
+                    }
+                    .foregroundStyle(sort.isSize ? .primary : .secondary)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .frame(width: ModelBrowserMetrics.localSizeWidth, alignment: .trailing)
                 Text("")
                     .frame(width: ModelBrowserMetrics.localActionsWidth)
             }
@@ -804,15 +854,17 @@ private struct MyModelsPane: View {
 
             ScrollView {
                 LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    let stripes = ModelBrowserMetrics.stripedRows(groupSizes: groups.map { $0.models.count })
                     ForEach(Array(groups.enumerated()), id: \.element.id) { groupIndex, group in
                         Section {
                             ForEach(Array(group.models.enumerated()), id: \.element.id) { index, model in
+                                let rowStriped = groupIndex < stripes.count && index < stripes[groupIndex].count && stripes[groupIndex][index]
                                 VStack(spacing: 0) {
-                                    LocalModelRow(model: model, showsSettings: showsSettings)
+                                    LocalModelRow(model: model, showsSettings: showsSettings,
+                                                  settingsOverride: settingsFile.override(for: model.path),
+                                                  onSettingsChanged: { settingsFile = ModelSettingsFile.load() })
                                     Divider().padding(.horizontal, 12)
                                 }
-                                .background(stripes[groupIndex][index]
+                                .background(rowStriped
                                     ? AnyShapeStyle(.quaternary.opacity(ModelBrowserMetrics.stripeOpacity))
                                     : AnyShapeStyle(.clear))
                             }
@@ -899,8 +951,12 @@ private struct MyModelsPane: View {
         )
         .navigationTitle("My Models")
         .onAppear {
+            rebuildGroups()
             updateDiskSpace()
         }
+        .onChange(of: filter) { _, _ in rebuildGroups() }
+        .onChange(of: sort) { _, _ in rebuildGroups() }
+        .onReceive(appState.$localModels.dropFirst()) { rebuildGroups($0) }
         .onChange(of: appState.localModels.count) { _, _ in
             updateDiskSpace()
         }
@@ -1966,7 +2022,17 @@ private struct OverrideBadgeChip: View {
     let badge: OverrideBadge
 
     private var tint: Color {
-        badge.lossy ? .orange : (badge.gem == nil ? .secondary : .green)
+        if badge.lossy { return .orange }
+        if badge.gem != nil { return .green }
+        if badge.kind == .engine {
+            switch ModelInfo.engineBadgeTone(for: badge.text) {
+            case .purple: return .purple
+            case .cyan: return .cyan
+            case .orange: return .orange
+            case .neutral: return .secondary
+            }
+        }
+        return .secondary
     }
 
     var body: some View {
@@ -2011,6 +2077,8 @@ private struct OverrideBadgeStrip: View {
 private struct LocalModelRow: View {
     let model: LocalModel
     let showsSettings: Bool
+    let settingsOverride: ModelOverride?
+    let onSettingsChanged: () -> Void
     @EnvironmentObject var downloads: DownloadManager
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var server: ServerManager
@@ -2048,7 +2116,7 @@ private struct LocalModelRow: View {
     /// `activateFileViewerSelecting` selects either — which is the behaviour
     /// you want: a quant row reveals its own file, not its repo folder.
     private func refreshOverrides() {
-        let o = ModelSettingsFile.load().override(for: model.path)
+        let o = settingsOverride
         hasOverrides = o?.hasSettings ?? false
         guard model.isChatPickable else { return settingBadges = [] }
         let override = o ?? ModelOverride()
@@ -2058,7 +2126,8 @@ private struct LocalModelRow: View {
         let live = ModelSettingsApply.row(for: model.path, in: server.allModels)
         settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType, engines: live?.engines,
                                                    socket: socket, qwen4: model.supportsQwen4Prefill && AnePrefillAdvice.liveIsM5Family,
-                                                   loadedPrefill: live?.qwen4Prefill)
+                                                   loadedPrefill: live?.qwen4Prefill,
+                                                   loadedEngine: live?.loaded == true ? live?.engineName : nil)
     }
 
     private func revealInFinder() {
@@ -2070,7 +2139,7 @@ private struct LocalModelRow: View {
         if let check = downloads.updateChecks[model.id] { return check }
         guard let update = downloads.packUpdates[model.name] else { return nil }
         let drafter = downloads.packListings[model.name]?.keys.contains { $0.hasPrefix(DrafterGems.packFolder + "/") } ?? false
-        let off = ModelSettingsFile.load().override(for: model.path)?.drafter == "off"
+        let off = settingsOverride?.drafter == "off"
         return UpdateCheck(result: .update(update), repo: model.name, dir: model.path, selection: .chat(drafter: drafter && !off))
     }
 
@@ -2081,6 +2150,14 @@ private struct LocalModelRow: View {
     private func performDelete() {
         downloads.deleteModel(model, unlocked: unlocked)
         appState.refreshModels()
+    }
+
+    private var liveTransfer: (repoId: String, state: DownloadManager.DownloadState)? {
+        ModelRowActions.transfer(for: model, in: downloads.downloads)
+    }
+
+    private var isActivelyDownloading: Bool {
+        model.isDownloading || liveTransfer != nil
     }
 
     private var rowInfo: some View {
@@ -2099,7 +2176,7 @@ private struct LocalModelRow: View {
                 // A folder that cannot load says so on the row itself. The
                 // alternative — hiding it — is how two junk folders sat in
                 // this library unnoticed while the server registered both.
-                if let defect = model.defect {
+                if !isActivelyDownloading, let defect = model.defect {
                     Text(L10n.text(defect.label))
                         .font(.app(.caption2).weight(.medium))
                         .foregroundStyle(.orange)
@@ -2129,7 +2206,10 @@ private struct LocalModelRow: View {
             HStack(spacing: 6) {
                 // For a broken folder the architecture summary is noise —
                 // what it IS matters less than why it cannot load.
-                Text(L10n.text(model.defect?.explanation ?? model.metadataSummary))
+                let caption = isActivelyDownloading
+                    ? (liveTransfer?.state.statusText.isEmpty == false ? liveTransfer!.state.statusText : model.metadataSummary)
+                    : (model.defect?.explanation ?? model.metadataSummary)
+                Text(L10n.text(caption))
                     .font(.app(.caption2))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -2241,19 +2321,25 @@ private struct LocalModelRow: View {
                     .font(.app(.callout))
                     .help(hasOverrides ? "Model settings (this model has its own context / KV settings)" : "Model settings")
                 }
-                if model.isDownloading {
+                if isActivelyDownloading {
                     // The trash's slot: deleting files under a live transfer
                     // breaks it, so the row offers the transfer's own Cancel.
-                    if let live = ModelRowActions.transfer(for: model, in: downloads.downloads) {
-                        ProgressView(value: max(0, min(1, live.state.progress)))
-                            .progressViewStyle(.linear)
-                            .frame(width: 60)
-                            .help(live.state.statusText)
-                        Text(verbatim: live.state.percentFormatted)
-                            .font(.app(.caption).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                    if let live = liveTransfer {
+                        if live.state.progress > 0 {
+                            ProgressView(value: max(0, min(1, live.state.progress)))
+                                .progressViewStyle(.linear)
+                                .frame(width: 60)
+                                .help(live.state.statusText)
+                            Text(verbatim: live.state.percentFormatted)
+                                .font(.app(.caption).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        } else {
+                            ProgressView()
+                                .controlSize(.small)
+                                .help(live.state.statusText)
+                        }
                         TransferControls(paused: false,
                                          onPause: { downloads.pause(live.repoId) },
                                          onResume: {},
@@ -2262,7 +2348,7 @@ private struct LocalModelRow: View {
                     } else {
                         ProgressView().controlSize(.small)
                     }
-                } else if ModelRowActions.showsResume(model) {
+                } else if ModelRowActions.showsResume(model, downloads: downloads.downloads) {
                     Button { downloads.resume(model) { appState.refreshModels() } } label: {
                         Image(systemName: "arrow.clockwise.circle")
                             .foregroundStyle(.tint)
@@ -2343,9 +2429,12 @@ private struct LocalModelRow: View {
             }
         }
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
-        .sheet(item: $settings, onDismiss: refreshOverrides) { ModelSettingsSheet(request: $0).environmentObject(appState).environmentObject(server).environmentObject(downloads) }
+        .sheet(item: $settings, onDismiss: { onSettingsChanged(); refreshOverrides() }) { ModelSettingsSheet(request: $0).environmentObject(appState).environmentObject(server).environmentObject(downloads) }
         .onAppear(perform: refreshOverrides)
+        .onChange(of: settingsOverride) { _, _ in refreshOverrides() }
         .onChange(of: ModelSettingsApply.row(for: model.path, in: server.allModels)?.qwen4Prefill) { refreshOverrides() }
+        .onChange(of: ModelSettingsApply.row(for: model.path, in: server.allModels)?.engineName) { refreshOverrides() }
+        .onChange(of: ModelSettingsApply.row(for: model.path, in: server.allModels)?.loaded) { refreshOverrides() }
         .contextMenu {
             if model.isChatPickable, useState == .idle {
                 Button {
@@ -2379,7 +2468,7 @@ private struct LocalModelRow: View {
                     .font(.app(.body)) }
                 Button { downloads.cancel(live.repoId) } label: { Text("Cancel Download")
                     .font(.app(.body)) }
-            } else if ModelRowActions.showsResume(model) {
+            } else if ModelRowActions.showsResume(model, downloads: downloads.downloads) {
                 Button { downloads.resume(model) { appState.refreshModels() } } label: { Text("Resume Download")
                     .font(.app(.body)) }
                 Button(role: .destructive) { confirmDelete = true } label: { Text("Delete\u{2026}")

@@ -36,7 +36,7 @@ mlx-serve pull gemma4:26b     # 只下载，支持断点续传
 mlx-serve serve               # 对外提供你下载过的全部模型，按需加载
 ```
 
-服务器监听 `http://localhost:11234`。任何 OpenAI、Anthropic 或 Ollama 客户端都能直接连上；在浏览器里打开这个地址，就是内置的网页控制台。
+服务器监听 `http://localhost:11234`。任何 OpenAI、Anthropic 或 Ollama 客户端都能直接连上；在浏览器里打开这个地址，就是内置的网页控制台。服务器只接受本机连接：要让其它设备或容器访问，请用 `--host 0.0.0.0` 启动（应用内：设置 ▸ 服务器 ▸ 主机）。
 
 ### iPhone
 
@@ -61,12 +61,15 @@ mlx-serve serve               # 对外提供你下载过的全部模型，按需
 
 | 内存 | 推荐模型 |
 |---|---|
-| 16 GB | Gemma 4 E4B |
-| 18–24 GB | Gemma 4 12B |
-| 32 GB | Qwen 3.8 27B |
-| 36 GB | Qwen 3.8 27B 6-bit |
-| 48–64 GB | Qwen 3.8 27B 8-bit |
-| 96 GB 及以上 | Qwen3.8-Flash-Next（125B，每个 token 约激活 6B） |
+| 8 GB | LFM3 1.7B |
+| 16 GB | Bonsai 2 27B |
+| 24 GB | Qwen4 35B-A3B（Sushi STQ） |
+| 32 GB | Muse Glimmer 1.5 30B（INT4） |
+| 36–48 GB | Mistral 5 Nano（Sushi STQ），或 Muse Glimmer 1.5 30B（INT4） |
+| 64 GB | Qwen4 35B-A3B 8-bit |
+| 96–192 GB | Mistral 5 Nano（MXFP4 + 8-bit） |
+| 256 GB | DeepSeek-V4.1-Flash（Sushi STQ） |
+| 512 GB | DeepSeek-V4.1-Flash 无损版 |
 | 128 GB | 另加 GLM-5.3-Flash 与 DeepSeek-V4.1-Flash，从 SSD 流式读取 |
 | 256 GB | 另加 GLM-5.3（744B），从 SSD 流式读取 |
 
@@ -120,7 +123,7 @@ git clone --recurse-submodules https://github.com/ddalcu/mlx-serve && cd mlx-ser
 
 ## 致谢
 
-mlx-serve 构建于 [MLX](https://github.com/ml-explore/mlx)、[mlx-c](https://github.com/ml-explore/mlx-c)、[mlx-lm](https://github.com/ml-explore/mlx-lm)、[llama.cpp](https://github.com/ggerganov/llama.cpp)、[antirez/ds4](https://github.com/antirez/ds4)、[mlx-stream](https://github.com/davidtai/mlx-stream)、[Sushi](https://github.com/beamivalice/sushi)、[nlohmann/json](https://github.com/nlohmann/json)、[stb_image](https://github.com/nothings/stb)、[libwebp](https://chromium.googlesource.com/webm/libwebp)、[Hugging Face tokenizers](https://github.com/huggingface/tokenizers) 与 [Zig](https://ziglang.org) 之上。它运行的是各位作者公开发布的开源模型，应用里还用到了 [Anthropic](https://github.com/anthropics/swift-sdk) 与 [MCP](https://github.com/modelcontextprotocol/swift-sdk) 的 Swift SDK。
+mlx-serve 构建于 [MLX](https://github.com/ml-explore/mlx)、[mlx-c](https://github.com/ml-explore/mlx-c)、[mlx-lm](https://github.com/ml-explore/mlx-lm)、[llama.cpp](https://github.com/ggerganov/llama.cpp)、[antirez/ds4](https://github.com/antirez/ds4)、[mlx-stream](https://github.com/davidtai/mlx-stream)、[Sushi](https://github.com/beamivalice/sushi)、[nlohmann/json](https://github.com/nlohmann/json)、[stb_image](https://github.com/nothings/stb)、[Hugging Face tokenizers](https://github.com/huggingface/tokenizers) 与 [Zig](https://ziglang.org) 之上。它运行的是各位作者公开发布的开源模型，应用里还用到了 [Anthropic](https://github.com/anthropics/swift-sdk) 与 [MCP](https://github.com/modelcontextprotocol/swift-sdk) 的 Swift SDK。
 
 引擎里一些最快的 Metal 路径最初出自别人之手，源码在每一处都注明了出处：
 

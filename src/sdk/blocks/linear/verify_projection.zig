@@ -59,8 +59,7 @@ pub fn sharedGateRowsEligible(widths: []const c_int) bool {
 pub const VerifyKernel = enum { dense_tiles, hc_rows, route_pack };
 
 pub fn mtpHeadRowsFit(widths: []const c_int, hc: u32) bool {
-    if (widths.len == 0 or widths.len > 8 or hc == 0) return false;
-    if (@as(u64, hc) * widths.len > 16) return false;
+    if (widths.len == 0 or widths.len > MAX_BATCH_ROWS or hc == 0) return false;
     for (widths) |width| if (width != 1) return false;
     return true;
 }

@@ -118,6 +118,12 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-sorted-gather-experts.patch"
   fi
+  echo "== patch mlx: CUDA dense mat-vec rows (2..8 rows of x share one weight read)"
+  if grep -q "sm_120" "$MLX_SOURCE/mlx/backend/cuda/quantized/qmm/qmm.h"; then
+    echo "   dense rows: already applied"
+  else
+    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-row-dot-rows.patch"
+  fi
   echo "== patch mlx: CUDA graphs switch at runtime (mlx_cuda_set_graphs)"
   if grep -q 'mlx_cuda_set_graphs' "$MLX_SOURCE/mlx/backend/cuda/device.cpp"; then
     echo "   graphs switch: already applied"

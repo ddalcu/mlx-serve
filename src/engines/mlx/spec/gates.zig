@@ -68,9 +68,11 @@ pub const DFLASH_THINKING_GATE_MIN_ACCEPTED_PER_ROUND: f32 = 1.0;
 pub const DFLASH_MOE_GATE_MIN_ACCEPTED_PER_ROUND: f32 = 1.8;
 
 /// The round policy (`dflash_policy.zig`) drives DFlash where the model declares it (`Caps.dflash_policy`); every
-/// other model keeps the fixed block until it is A/B'd on its own.
-pub fn dflashPolicyFor(config: *const model_mod.ModelConfig) bool {
-    return config.caps().dflash_policy;
+/// other model keeps the fixed block until it is A/B'd on its own. A whole-block target was A/B'd with a DFlash2
+/// assistant, so its v1 block drafter keeps the fixed block.
+pub fn dflashPolicyFor(config: *const model_mod.ModelConfig, dflash2: bool) bool {
+    const caps = config.caps();
+    return caps.dflash_policy and (dflash2 or !caps.dflash_whole_block);
 }
 
 pub fn dflashGateShouldDisable(attempted: u64, accepted: u64, min_avg: f32) bool {
@@ -129,13 +131,30 @@ pub fn specShouldReenable(committed: []const u32, generated_len: usize) bool {
     return frac >= SPEC_REENABLE_MIN_FRACTION;
 }
 
-/// Decode plain in the batched group. Sticky for DFlash (plain rounds do not extend the
-/// assistant context); PLD's periodic re-enable check resumes once the slot is solo.
+/// Decode plain in the batched group. Lifts for DFlash once the slot stops yielding —
+/// `specYieldTick` calls `rearmDflashAfterCompany` (plain rounds never extend the assistant
+/// context, so it re-seeds a fresh window) — and for DSpark (`rearmDsparkAfterCompany`); PLD's
+/// periodic re-enable check resumes on the serial path.
 pub fn yieldSpecToCompany(self: *Generator, mode: []const u8) void {
     if (self.spec_disabled_runtime) return;
     log.info("  {s}=disabled (company: decoding plain in the batched group)\n", .{mode});
     self.spec_disabled_runtime = true;
     self.spec_disable_reason = .company;
+}
+
+/// Back from the batched group after a `.company` yield. A batched plain tick leaves no pipeline; what a serial one left,
+/// the next tick drains (`nextDspark`). DeepSeek-V4.1's stages followed the plain steps and draft on. Inkling 2's drafter
+/// did not: its first round drafts nothing and its context starts anew. The text is exact either way. The policy's
+/// tick-to-tick watches start over: the overlap is no sample of theirs.
+pub fn rearmDsparkAfterCompany(self: *Generator) void {
+    std.debug.assert(self.spec_disabled_runtime and self.spec_disable_reason == .company);
+    self.spec_disabled_runtime = false;
+    self.spec_disable_reason = .none;
+    if (self.dspark_pol) |*pol| {
+        pol.plain_watch = null;
+        pol.timing_watch = null;
+    }
+    log.info("  dspark=re-armed (the company it decoded plain with has left)\n", .{});
 }
 
 /// DFlash runtime economics gate. Sticky within the request: once a
@@ -196,6 +215,15 @@ pub fn dflashRetireMtpStandby(self: *Generator, allocator: std.mem.Allocator) !v
 
 // ── tests ──
 
+
+test "Generator.dflashPolicyFor: a whole-block target runs the round policy only with a DFlash2 assistant" {
+    var cfg: model_mod.ModelConfig = .{};
+    try testing.expect(!dflashPolicyFor(&cfg, true));
+    cfg.legacy.caps.dflash_policy = true;
+    try testing.expect(dflashPolicyFor(&cfg, false) and dflashPolicyFor(&cfg, true));
+    cfg.legacy.caps.dflash_whole_block = true;
+    try testing.expect(!dflashPolicyFor(&cfg, false) and dflashPolicyFor(&cfg, true));
+}
 
 test "Generator.runtimeGateShouldDisable below warmup never trips" {
     // Even with zero accepts, before the warmup count we trust the prompt-time

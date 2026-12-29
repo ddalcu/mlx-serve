@@ -12,8 +12,9 @@ pub const MAX_RGB_BYTES: u64 = 768 * 1024 * 1024;
 pub const TOO_LARGE_FMT = "{d} frames at {d}x{d} is {d} MB of raw RGB; one response carries at most {d} MB — fewer frames or windows, or a smaller canvas";
 pub const TOO_LARGE = "video too large for one response";
 
+/// Saturates: all three come straight from the request.
 pub fn rgbBytes(frames: u32, width: u32, height: u32) u64 {
-    return @as(u64, frames) * @as(u64, width) * @as(u64, height) * 3;
+    return @as(u64, frames) *| width *| height *| 3;
 }
 
 pub const Audio = struct { sample_rate: u32, channels: u32, pcm16: []const u8 };
@@ -62,6 +63,11 @@ test "video out: the members carry the frames, then the soundtrack, base64" {
     defer testing.allocator.free(m);
     try testing.expectEqualStrings("\"frames\":1,\"height\":1,\"width\":1,\"fps\":24,\"format\":\"rgb8\",\"data\":\"AQID\",\"audio_sample_rate\":32000,\"audio_channels\":2,\"audio_format\":\"pcm_s16le\",\"audio_data\":\"AAA=\"", m);
     try testing.expect(rgbBytes(701, 1056, 864) > MAX_RGB_BYTES);
+}
+
+test "video out: a size past u64 reads as past the cap, not as a wrapped small one" {
+    try testing.expect(rgbBytes(4, 1 << 31, 1 << 31) > MAX_RGB_BYTES);
+    try testing.expect(rgbBytes(std.math.maxInt(u32), std.math.maxInt(u32), std.math.maxInt(u32)) > MAX_RGB_BYTES);
 }
 
 test "pcm16le converts, clamps, and is little-endian" {

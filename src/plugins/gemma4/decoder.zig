@@ -194,9 +194,12 @@ pub fn forward(w: *const Weights, shared: *const bases.Shared, g: *Graph, ids: A
     var memo: bases.block.Memo = .{ .g = g };
     c.memo = &memo;
     var h = try run.splice(g, try Embed.forward(&w.embed, &c, ids), ids);
-    // Per-layer inputs read the text tokens only: an image position's id is 0 (the reference's `text_mask`).
-    const img = run.placeholders.image;
-    const ple_ids = if (run.media.ctx != null and img > 0) try g.where(try g.equal(ids, try g.scalar(@floatFromInt(img), .int32)), try g.scalar(0, .int32), ids) else ids;
+    // Per-layer inputs read the text tokens only: a media position's id is pad, 0 (the reference's `multimodal_mask`).
+    const media = run.placeholders;
+    var ple_ids = ids;
+    if (run.media.ctx != null) for ([_]u32{ media.image, media.video, media.audio }) |id| {
+        if (id > 0) ple_ids = try g.where(try g.equal(ids, try g.scalar(@floatFromInt(id), .int32)), try g.scalar(0, .int32), ple_ids);
+    };
     const ple_input: Array = if (w.ple_dim > 0) try pleInput(w, &c, ple_ids, h) else .{};
 
     var carried: ?Array = null;

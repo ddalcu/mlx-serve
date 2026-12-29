@@ -11,6 +11,10 @@ struct ModelPaletteSheet: View {
     @EnvironmentObject var server: ServerManager
     @EnvironmentObject var downloads: DownloadManager
 
+    /// Optional callback so the host (`ChatModelPill`) can close the popover and
+    /// present `ModelSettingsSheet` cleanly over the chat window.
+    var onOpenSettings: ((ModelSettingsRequest) -> Void)? = nil
+
     @State private var query = ""
     /// Index into the FILTERED rows. Read through `ModelPalette.clamped`, never
     /// raw: typing shrinks the list under it.
@@ -19,30 +23,33 @@ struct ModelPaletteSheet: View {
     /// mouse moves `selection` alone: scrolling under the pointer would move
     /// the hover onto another row, and that one would scroll again.
     @State private var revealed: String?
+    /// Cached palette rows, filtered matches, grouped sections, and settings file
+    /// so pointer hover only flips the two affected rows instead of rebuilding
+    /// 100+ rows on every mouse move.
+    @State private var allRows: [ModelPaletteRow] = []
+    @State private var matches: [ModelPaletteRow] = []
+    @State private var groupedSections: [ModelPaletteSection] = []
+    @State private var settingsFile = ModelSettingsFile()
+    @State private var fallbackSettings: ModelSettingsRequest?
     @FocusState private var searchFocused: Bool
-
-    private var rows: [ModelPaletteRow] {
-        ModelPalette.rows(local: appState.localModels,
-                          lan: server.lanModels(capability: "chat"))
-    }
-
-    private var matches: [ModelPaletteRow] { ModelPalette.filtered(rows, query: query) }
 
     /// The row the chat is on right now, so it opens on the model already
     /// answering and ⌘L + Return is a no-op.
     private var currentTag: String {
-        ChatModelSelection.tag(localPath: appState.selectedModelPath,
-                               lanChatModelId: server.lanChatModelId)
+        appState.chatModelTag
     }
 
     var body: some View {
+        let clampedSelection = ModelPalette.clamped(selection, count: matches.count)
+        let activeTag = currentTag
+        let customRoot = downloads.customRoot
         VStack(spacing: 0) {
             searchField
             Divider()
             if matches.isEmpty {
                 emptyState
             } else {
-                list
+                list(clampedSelection: clampedSelection, activeTag: activeTag, customRoot: customRoot)
             }
             Divider()
             footer
@@ -52,7 +59,15 @@ struct ModelPaletteSheet: View {
         // message, it does not gate it — so SwiftUI's own dismissal is the
         // right behaviour and nothing intercepts the binding.
         .onExitCommand { close() }
+        .sheet(item: $fallbackSettings, onDismiss: { settingsFile = ModelSettingsFile.load() }) { req in
+            ModelSettingsSheet(request: req)
+                .environmentObject(appState)
+                .environmentObject(server)
+                .environmentObject(downloads)
+        }
         .onAppear {
+            settingsFile = ModelSettingsFile.load()
+            rebuildRows()
             select(ModelPalette.selection(in: matches, current: currentTag))
             // Async so the focus lands after the sheet becomes key — the same
             // turn the quick launcher's field needs.
@@ -62,11 +77,14 @@ struct ModelPaletteSheet: View {
             appState.refreshModels()
         }
         .onChange(of: query) { _, _ in
+            rebuildMatches()
             // A new filter re-aims at the current model when it survived the
             // narrowing, and at the top row otherwise — never at whatever
             // index the old list happened to be on.
             select(ModelPalette.selection(in: matches, current: currentTag))
         }
+        .onReceive(appState.$localModels.dropFirst()) { rebuildRows(local: $0) }
+        .onReceive(server.$allModels.dropFirst()) { rebuildRows(served: $0) }
     }
 
     // MARK: - Pieces
@@ -87,20 +105,34 @@ struct ModelPaletteSheet: View {
         .padding(.vertical, 14)
     }
 
-    private var list: some View {
+    private func list(clampedSelection: Int?, activeTag: String, customRoot: String?) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    ForEach(sections, id: \.self) { section in
+                    ForEach(groupedSections) { group in
                         Section {
                             // Identity is the row's tag ONLY: an index `.id` here
                             // makes the lazy stack draw the row it cached for that
                             // index before the filter changed.
-                            ForEach(indexedRows(in: section), id: \.row.id) { entry in
-                                rowView(entry.row, index: entry.index)
+                            ForEach(group.entries) { entry in
+                                let path = entry.row.localPath
+                                let hasOverrides = path.map { settingsFile.hasSettings(for: $0) } ?? false
+                                ModelPaletteRowView(
+                                    index: entry.index,
+                                    row: entry.row,
+                                    isCurrent: entry.row.tag == activeTag,
+                                    isSelected: clampedSelection == entry.index,
+                                    hasOverrides: hasOverrides,
+                                    onPick: { pick(entry.row) },
+                                    onHoverEnter: { if selection != entry.index { selection = entry.index } },
+                                    onOpenSettings: path.map { p in
+                                        { openSettings(path: p, title: entry.row.title) }
+                                    }
+                                )
+                                .equatable()
                             }
                         } header: {
-                            Text(ModelPalette.heading(section, customFolder: downloads.customRoot))
+                            Text(ModelPalette.heading(group.section, customFolder: customRoot))
                                 .font(.app(.caption).weight(.semibold))
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -119,56 +151,14 @@ struct ModelPaletteSheet: View {
         }
     }
 
-    private func rowView(_ row: ModelPaletteRow, index: Int) -> some View {
-        let selected = ModelPalette.clamped(selection, count: matches.count) == index
-        return Button { pick(row) } label: {
-            HStack(spacing: 10) {
-                // The checkmark says which model is answering NOW; the
-                // highlight says which one Return would load. Two different
-                // facts, so they are two different marks.
-                Image(systemName: row.tag == currentTag ? "checkmark" : "cpu")
-                    .font(.app(.callout, weight: .medium))
-                    .foregroundStyle(row.tag == currentTag ? Color.accentColor : .secondary)
-                    .frame(width: 16)
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        if !row.author.isEmpty {
-                            Text(row.author)
-                                .font(.app(.caption))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Text(L10n.text(row.title))
-                            .font(.app(.callout).weight(.medium))
-                            .lineLimit(1)
-                    }
-                    if !row.detail.isEmpty {
-                        Text(L10n.text(row.detail))
-                            .font(.app(.caption))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 7)
-            .contentShape(Rectangle())
-            .background(selected ? Color.accentColor.opacity(0.18) : Color.clear)
-        }
-        .buttonStyle(.plain)
-        // The highlight follows the mouse, so Return picks what it points at.
-        .onHover { if $0 { selection = index } }
-    }
-
     private var emptyState: some View {
         VStack(spacing: 10) {
             Spacer()
-            Text(L10n.text(rows.isEmpty ? "No chat models on this Mac" : "No models match “\(query)”"))
+            Text(L10n.text(allRows.isEmpty ? "No chat models on this Mac" : "No models match “\(query)”"))
                 .foregroundStyle(.secondary)
             // With nothing to pick, the one useful thing is the way to get a
             // model — the same door the pill's last row opens.
-            if rows.isEmpty {
+            if allRows.isEmpty {
                 Button {
                     close()
                     appState.showModels()
@@ -199,22 +189,19 @@ struct ModelPaletteSheet: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - Sections
+    // MARK: - Cache
 
-    /// Section headings in row order, deduped — the row list is already in the
-    /// order the palette decided, so this must not sort.
-    private var sections: [String] {
-        var seen = Set<String>()
-        return matches.compactMap { seen.insert($0.section).inserted ? $0.section : nil }
+    /// A publisher passes what changed: it fires before its object holds the new value.
+    private func rebuildRows(local: [LocalModel]? = nil, served: [ModelInfo]? = nil) {
+        let served = served ?? server.allModels
+        // `rows` itself keeps only the LAN peers that advertise chat.
+        allRows = ModelPalette.rows(local: local ?? appState.localModels, lan: served, served: served)
+        rebuildMatches()
     }
 
-    /// Rows of one section, carrying their index into the FLAT filtered list —
-    /// which is what the arrow keys move over, so a per-section index would
-    /// highlight the wrong row the moment there are two groups.
-    private func indexedRows(in section: String) -> [(index: Int, row: ModelPaletteRow)] {
-        matches.enumerated()
-            .filter { $0.element.section == section }
-            .map { (index: $0.offset, row: $0.element) }
+    private func rebuildMatches() {
+        matches = ModelPalette.filtered(allRows, query: query)
+        groupedSections = ModelPalette.grouped(matches)
     }
 
     // MARK: - Actions
@@ -246,5 +233,99 @@ struct ModelPaletteSheet: View {
         close()
     }
 
+    private func openSettings(path: String, title: String) {
+        let req = ModelSettingsRequest(path: path, title: title)
+        if let onOpenSettings {
+            onOpenSettings(req)
+        } else {
+            fallbackSettings = req
+        }
+    }
+
     private func close() { appState.modelPalettePresented = false }
+}
+
+/// Equatable leaf row so moving the pointer only redraws the old and new
+/// highlighted rows instead of re-diffing the whole palette.
+struct ModelPaletteRowView: View, Equatable {
+    /// Position in the filtered list: what hovering selects.
+    let index: Int
+    let row: ModelPaletteRow
+    let isCurrent: Bool
+    let isSelected: Bool
+    let hasOverrides: Bool
+    let onPick: () -> Void
+    let onHoverEnter: () -> Void
+    let onOpenSettings: (() -> Void)?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.index == rhs.index
+            && lhs.row == rhs.row
+            && lhs.isCurrent == rhs.isCurrent
+            && lhs.isSelected == rhs.isSelected
+            && lhs.hasOverrides == rhs.hasOverrides
+            && (lhs.onOpenSettings == nil) == (rhs.onOpenSettings == nil)
+    }
+
+    var body: some View {
+        // The insets are inside the buttons, so the whole row takes clicks.
+        HStack(spacing: 0) {
+            Button(action: onPick) {
+                HStack(spacing: 10) {
+                    // The checkmark says which model is answering NOW; the
+                    // highlight says which one Return would load. Two different
+                    // facts, so they are two different marks.
+                    Image(systemName: isCurrent ? "checkmark" : "cpu")
+                        .font(.app(.callout, weight: .medium))
+                        .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
+                        .frame(width: 16)
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            if !row.author.isEmpty {
+                                Text(row.author)
+                                    .font(.app(.caption))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Text(L10n.text(row.title))
+                                .font(.app(.callout).weight(.medium))
+                                .lineLimit(1)
+                        }
+                        if !row.detail.isEmpty {
+                            Text(L10n.text(row.detail))
+                                .font(.app(.caption))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, onOpenSettings == nil ? 16 : 8)
+                .padding(.vertical, 7)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let onOpenSettings {
+                Button(action: onOpenSettings) {
+                    Image(systemName: "slider.horizontal.3")
+                        .foregroundStyle(hasOverrides ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                        .padding(4)
+                        .padding(.trailing, 12)
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .font(.app(.callout))
+                .help(hasOverrides ? "Model settings (this model has its own context / KV settings)" : "Model settings")
+            }
+        }
+        // The settings button fills the row's height, no more.
+        .fixedSize(horizontal: false, vertical: true)
+        .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+        .contentShape(Rectangle())
+        // The highlight follows the mouse, so Return picks what it points at.
+        .onHover { if $0 { onHoverEnter() } }
+    }
 }

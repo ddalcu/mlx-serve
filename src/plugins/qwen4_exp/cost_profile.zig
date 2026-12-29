@@ -105,6 +105,13 @@ test "Qwen4 mixed MTP profile requires its measured geometry and packs" {
         if (packs and rerank and nax) continue;
         try testing.expectEqual(MtpCostProfile.generic, qwen4MixedCostProfileForFingerprint(.{}, packs, rerank, nax));
     };
+    // sym8gs16 maps to kv_bits=0, kv_group=16 in `qwen4G17CostProfileForKv`, so it never rides the affine8/gs64 surface.
+    const sym8_cfg = kv_quant.KVQuantConfig.symI8();
+    const sym8_geom = Qwen4MixedGeometry{
+        .kv_bits = if (sym8_cfg.scheme == .affine) sym8_cfg.bits else 0,
+        .kv_group = sym8_cfg.group_size,
+    };
+    try testing.expectEqual(MtpCostProfile.generic, qwen4MixedCostProfileForFingerprint(sym8_geom, true, true, true));
 }
 
 test "Qwen4 mixed MTP profile validates the live checkpoint (QWEN4_TEST_MODEL)" {

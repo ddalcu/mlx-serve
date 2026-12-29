@@ -3,10 +3,9 @@
 const std = @import("std");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const request_mod = @import("../../sdk/request/request.zig");
+const json_text = @import("../../sdk/util/json_text.zig");
 const Stream = @import("../engines/stream.zig").Stream;
 const Tokenizer = tokenizer_mod.Tokenizer;
-
-const jsonEscape = @import("format.zig").jsonEscape;
 
 /// Streaming-side logprobs accumulator.
 ///
@@ -29,10 +28,8 @@ pub const StreamLogprobs = struct {
     /// How many entries have already ridden a chunk.
     emitted: usize = 0,
     ids: std.ArrayList(u32) = .empty,
-    /// Decoded byte length of each noted token, so a byte offset in the
-    /// generated text converts to a token index WITHOUT re-decoding and without
-    /// depending on how far entry publication has lagged behind `ids`.
-    lens: std.ArrayList(usize) = .empty,
+    /// Cumulative decoded bytes after each noted token, including duplicate ends for empty tokens.
+    ends: std.ArrayList(usize) = .empty,
     /// Total decoded bytes noted so far — the generation's length.
     bytes_noted: usize = 0,
     /// Decoded bytes the stream has SENT: a stop-string hold keeps a token's
@@ -42,6 +39,8 @@ pub const StreamLogprobs = struct {
     bytes_sent: usize = 0,
     carry: usize = 0,
     entries: std.ArrayList(request_mod.LogprobResult) = .empty,
+    /// Scratch a token decodes into for its length; capacity survives across notes.
+    scratch: std.ArrayList(u8) = .empty,
     /// The last rendered JSON, owned here and freed on the next drain — the
     /// caller passes it straight into a chunk and never sees the lifetime.
     rendered: ?[]const u8 = null,
@@ -54,8 +53,9 @@ pub const StreamLogprobs = struct {
     pub fn deinit(self: *StreamLogprobs) void {
         if (self.rendered) |r| self.allocator.free(r);
         self.ids.deinit(self.allocator);
-        self.lens.deinit(self.allocator);
+        self.ends.deinit(self.allocator);
         self.entries.deinit(self.allocator);
+        self.scratch.deinit(self.allocator);
     }
 
     /// Record the id of a token the loop just consumed. The id is what renders
@@ -63,10 +63,11 @@ pub const StreamLogprobs = struct {
     pub fn note(self: *StreamLogprobs, id: u32) !void {
         if (!self.enabled) return;
         try self.ids.append(self.allocator, id);
-        const text = self.tok.decode(self.allocator, &[_]u32{id}, false) catch "";
-        defer if (text.len > 0) self.allocator.free(text);
-        try self.lens.append(self.allocator, text.len);
-        self.bytes_noted += text.len;
+        self.scratch.clearRetainingCapacity();
+        self.tok.decodeAppend(self.allocator, id, &self.scratch) catch self.scratch.clearRetainingCapacity();
+        const end = self.bytes_noted + self.scratch.items.len;
+        try self.ends.append(self.allocator, end);
+        self.bytes_noted = end;
     }
 
     pub fn sent(self: *StreamLogprobs, n: usize, carry: usize) void {
@@ -82,7 +83,7 @@ pub const StreamLogprobs = struct {
     /// gate's buffer (always a suffix of the generation, since it is only ever
     /// cleared wholesale) and `content` the part of it that survives.
     ///
-    /// Indexes `ids`/`lens`, which are complete, rather than the pending
+    /// Indexes `ids`/`ends`, which are complete, rather than the pending
     /// window — a token whose logprob has not been published yet still has a
     /// length, so a lagging publisher cannot skew the boundary.
     pub fn skipToContent(self: *StreamLogprobs, tail: []const u8, content: []const u8) void {
@@ -93,20 +94,16 @@ pub const StreamLogprobs = struct {
             cptr - base
         else
             std.mem.indexOf(u8, tail, content) orelse return;
-        if (self.bytes_noted < tail.len) return;
-        const abs = self.bytes_noted - tail.len + off_in_tail;
+        self.skipToOffset(tail.len, off_in_tail);
+    }
 
-        var off: usize = 0;
-        for (self.lens.items, 0..) |len, i| {
-            // A token straddling the boundary put bytes into content, so it is
-            // the first content token rather than the last reasoning one.
-            if (off + len > abs) {
-                if (i > self.emitted) self.emitted = i;
-                return;
-            }
-            off += len;
-        }
-        self.emitted = self.ids.items.len;
+    pub fn skipToOffset(self: *StreamLogprobs, tail_len: usize, off_in_tail: usize) void {
+        if (!self.enabled) return;
+        if (self.bytes_noted < tail_len) return;
+        const abs = self.bytes_noted - tail_len + off_in_tail;
+
+        // A token straddling the boundary put bytes into content and stays.
+        self.emitted = @max(self.emitted, sentTokens(self.ends.items, abs));
     }
 
     /// Retire every pending entry unshipped — the turn produced no content, so
@@ -129,7 +126,7 @@ pub const StreamLogprobs = struct {
         // An id with no entry yet (or the reverse) is a partially published
         // token — hold it for the next chunk rather than shipping a half pair;
         // so is one whose bytes a stop-string hold has not released.
-        const avail = @min(@min(self.ids.items.len, self.entries.items.len), sentTokens(self.lens.items, self.bytes_sent + self.carry));
+        const avail = @min(@min(self.ids.items.len, self.entries.items.len), sentTokens(self.ends.items, self.bytes_sent + self.carry));
         if (avail <= self.emitted) return null;
         const ids = self.ids.items[self.emitted..avail];
         const lps = self.entries.items[self.emitted..avail];
@@ -143,14 +140,14 @@ pub const StreamLogprobs = struct {
     }
 };
 
-/// How many leading tokens of `lens` are wholly inside the first `bytes_sent` bytes.
-fn sentTokens(lens: []const usize, bytes_sent: usize) usize {
-    var acc: usize = 0;
-    for (lens, 0..) |len, i| {
-        if (acc + len > bytes_sent) return i;
-        acc += len;
-    }
-    return lens.len;
+/// Upper bound counts equal ends too, so empty tokens at the boundary still ship.
+fn sentTokens(ends: []const usize, bytes_sent: usize) usize {
+    if (ends.len == 0 or ends[ends.len - 1] <= bytes_sent) return ends.len;
+    return std.sort.upperBound(usize, ends, bytes_sent, struct {
+        fn order(limit: usize, end: usize) std.math.Order {
+            return std.math.order(limit, end);
+        }
+    }.order);
 }
 
 /// A logprob as a JSON number: JSON has no NaN or infinity, so NaN is `null` and -inf OpenAI's -9999.
@@ -159,88 +156,71 @@ fn jsonLogprob(num: *[48]u8, v: f32) []const u8 {
     return std.fmt.bufPrint(num, "{d:.6}", .{@max(v, -9999)}) catch unreachable;
 }
 
-/// Build logprobs JSON for a single token (for both streaming and non-streaming).
-/// Returns a string like: {"token":"hello","logprob":-1.23,"bytes":[104,101],"top_logprobs":[...]}
-fn formatTokenLogprob(
+/// Append logprobs JSON for a single token (for both streaming and non-streaming).
+/// Emits a string like: {"token":"hello","logprob":-1.23,"bytes":[104,101],"top_logprobs":[...]}
+/// `scratch` holds the decoded token; it is cleared before every decode.
+fn appendTokenLogprob(
     allocator: std.mem.Allocator,
     tok: *const Tokenizer,
     token_id: u32,
     logprob: f32,
     top_logprobs: []const request_mod.TokenLogprob,
-) ![]const u8 {
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-
-    const strip = tok.tok_type == .sentencepiece_bpe;
-    const token_text = try tok.decode(allocator, &[_]u32{token_id}, strip and false);
-    defer allocator.free(token_text);
-
-    const escaped_token = try jsonEscape(allocator, token_text);
-    defer allocator.free(escaped_token);
-
-    // Build bytes array
-    var bytes_buf = std.ArrayList(u8).empty;
-    defer bytes_buf.deinit(allocator);
-    try bytes_buf.appendSlice(allocator, "[");
-    for (token_text, 0..) |b, i| {
-        if (i > 0) try bytes_buf.appendSlice(allocator, ",");
-        const num = try std.fmt.allocPrint(allocator, "{d}", .{b});
-        defer allocator.free(num);
-        try bytes_buf.appendSlice(allocator, num);
-    }
-    try bytes_buf.appendSlice(allocator, "]");
-
-    // Build top_logprobs array
-    var top_buf = std.ArrayList(u8).empty;
-    defer top_buf.deinit(allocator);
-    try top_buf.appendSlice(allocator, "[");
-    for (top_logprobs, 0..) |tlp, i| {
-        if (i > 0) try top_buf.appendSlice(allocator, ",");
-
-        const tlp_text = try tok.decode(allocator, &[_]u32{tlp.token_id}, strip and false);
-        defer allocator.free(tlp_text);
-        const escaped_tlp = try jsonEscape(allocator, tlp_text);
-        defer allocator.free(escaped_tlp);
-
-        // Bytes for this token
-        var tlp_bytes = std.ArrayList(u8).empty;
-        defer tlp_bytes.deinit(allocator);
-        try tlp_bytes.appendSlice(allocator, "[");
-        for (tlp_text, 0..) |b, j| {
-            if (j > 0) try tlp_bytes.appendSlice(allocator, ",");
-            const num = try std.fmt.allocPrint(allocator, "{d}", .{b});
-            defer allocator.free(num);
-            try tlp_bytes.appendSlice(allocator, num);
-        }
-        try tlp_bytes.appendSlice(allocator, "]");
-
-        var num: [48]u8 = undefined;
-        const entry = try std.fmt.allocPrint(allocator,
-            \\{{"token":{s},"logprob":{s},"bytes":{s}}}
-        , .{ escaped_tlp, jsonLogprob(&num, tlp.logprob), tlp_bytes.items });
-        defer allocator.free(entry);
-        try top_buf.appendSlice(allocator, entry);
-    }
-    try top_buf.appendSlice(allocator, "]");
-
+    out: *std.ArrayList(u8),
+    scratch: *std.ArrayList(u8),
+) !void {
     var num: [48]u8 = undefined;
-    const result = try std.fmt.allocPrint(allocator,
-        \\{{"token":{s},"logprob":{s},"bytes":{s},"top_logprobs":{s}}}
-    , .{ escaped_token, jsonLogprob(&num, logprob), bytes_buf.items, top_buf.items });
+    try out.appendSlice(allocator, "{\"token\":");
+    try appendDecodedToken(allocator, tok, token_id, out, scratch);
+    try out.appendSlice(allocator, ",\"logprob\":");
+    try out.appendSlice(allocator, jsonLogprob(&num, logprob));
+    try out.appendSlice(allocator, ",\"bytes\":");
+    try appendByteList(allocator, out, scratch.items);
+    try out.appendSlice(allocator, ",\"top_logprobs\":[");
+    for (top_logprobs, 0..) |tlp, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try out.appendSlice(allocator, "{\"token\":");
+        try appendDecodedToken(allocator, tok, tlp.token_id, out, scratch);
+        try out.appendSlice(allocator, ",\"logprob\":");
+        try out.appendSlice(allocator, jsonLogprob(&num, tlp.logprob));
+        try out.appendSlice(allocator, ",\"bytes\":");
+        try appendByteList(allocator, out, scratch.items);
+        try out.append(allocator, '}');
+    }
+    try out.appendSlice(allocator, "]}");
+}
 
-    return result;
+/// Decode `token_id` into `scratch` and append it to `out` as a JSON string.
+fn appendDecodedToken(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    token_id: u32,
+    out: *std.ArrayList(u8),
+    scratch: *std.ArrayList(u8),
+) !void {
+    scratch.clearRetainingCapacity();
+    try tok.decodeAppend(allocator, token_id, scratch);
+    try json_text.appendJsonString(allocator, out, scratch.items);
+}
+
+/// Append `[b1,b2,...]` — the token's exact decoded bytes.
+fn appendByteList(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    try out.append(allocator, '[');
+    var num: [4]u8 = undefined;
+    for (bytes, 0..) |b, i| {
+        if (i > 0) try out.append(allocator, ',');
+        const s = std.fmt.bufPrint(&num, "{d}", .{b}) catch unreachable;
+        try out.appendSlice(allocator, s);
+    }
+    try out.append(allocator, ']');
 }
 
 /// A token as the legacy shape spells it: a fragment that is not whole UTF-8 is `bytes:\xNN...` (OpenAI's form), as
 /// U+FFFD for each would repeat a `top_logprobs` key and drop all but one alternative.
-fn legacyToken(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
-    if (std.unicode.utf8ValidateSlice(text)) return jsonEscape(allocator, text);
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
+fn appendLegacyToken(allocator: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    if (std.unicode.utf8ValidateSlice(text)) return json_text.appendJsonString(allocator, out, text);
     try out.appendSlice(allocator, "\"bytes:");
     for (text) |b| try out.print(allocator, "\\\\x{x:0>2}", .{b});
     try out.append(allocator, '"');
-    return out.toOwnedSlice(allocator);
 }
 
 /// Build the LEGACY `/v1/completions` logprobs object — a different shape from
@@ -268,6 +248,8 @@ pub fn formatCompletionsLogprobs(
     defer tops.deinit(allocator);
     var offs = std.ArrayList(u8).empty;
     defer offs.deinit(allocator);
+    var scratch = std.ArrayList(u8).empty;
+    defer scratch.deinit(allocator);
     try toks.appendSlice(allocator, "[");
     try lps.appendSlice(allocator, "[");
     try tops.appendSlice(allocator, "[");
@@ -283,15 +265,13 @@ pub fn formatCompletionsLogprobs(
             try tops.appendSlice(allocator, ",");
             try offs.appendSlice(allocator, ",");
         }
-        const text = try tok.decode(allocator, &[_]u32{token_ids[i]}, false);
-        defer allocator.free(text);
-        const esc = try legacyToken(allocator, text);
-        defer allocator.free(esc);
-        try toks.appendSlice(allocator, esc);
+        scratch.clearRetainingCapacity();
+        try tok.decodeAppend(allocator, token_ids[i], &scratch);
+        try appendLegacyToken(allocator, &toks, scratch.items);
 
         var num: [48]u8 = undefined;
         try offs.appendSlice(allocator, try std.fmt.bufPrint(&num, "{d}", .{offset}));
-        offset += text.len;
+        offset += scratch.items.len;
         if (i < lead) {
             try lps.appendSlice(allocator, "null");
             try tops.appendSlice(allocator, "null");
@@ -303,11 +283,9 @@ pub fn formatCompletionsLogprobs(
         try tops.appendSlice(allocator, "{");
         for (lp.top_logprobs, 0..) |t, j| {
             if (j > 0) try tops.appendSlice(allocator, ",");
-            const ttext = try tok.decode(allocator, &[_]u32{t.token_id}, false);
-            defer allocator.free(ttext);
-            const tesc = try legacyToken(allocator, ttext);
-            defer allocator.free(tesc);
-            try tops.appendSlice(allocator, tesc);
+            scratch.clearRetainingCapacity();
+            try tok.decodeAppend(allocator, t.token_id, &scratch);
+            try appendLegacyToken(allocator, &tops, scratch.items);
             try tops.appendSlice(allocator, ":");
             try tops.appendSlice(allocator, jsonLogprob(&num, t.logprob));
         }
@@ -325,7 +303,7 @@ pub fn formatCompletionsLogprobs(
 }
 
 /// The half-open token range whose decoded text lands inside `content`.
-const ContentTokenRange = struct { start: usize, end: usize };
+pub const ContentTokenRange = struct { start: usize, end: usize };
 
 /// Which of the generated tokens survive into `message.content`.
 ///
@@ -358,15 +336,17 @@ pub fn contentTokenRange(
         std.mem.indexOf(u8, full_text, content) orelse return all;
     const end_off = start_off + content.len;
 
+    var scratch = std.ArrayList(u8).empty;
+    defer scratch.deinit(allocator);
     var start: ?usize = null;
     var off: usize = 0;
     for (token_ids, 0..) |id, i| {
         if (off >= end_off) return .{ .start = start orelse i, .end = i };
-        const text = tok.decode(allocator, &[_]u32{id}, false) catch return all;
-        defer allocator.free(text);
+        scratch.clearRetainingCapacity();
+        tok.decodeAppend(allocator, id, &scratch) catch return all;
         // A token straddling the boundary belongs to content: it put bytes there.
-        if (start == null and off + text.len > start_off) start = i;
-        off += text.len;
+        if (start == null and off + scratch.items.len > start_off) start = i;
+        off += scratch.items.len;
     }
     return .{ .start = start orelse token_ids.len, .end = token_ids.len };
 }
@@ -380,14 +360,14 @@ pub fn formatLogprobsObject(
 ) ![]const u8 {
     var content_buf = std.ArrayList(u8).empty;
     defer content_buf.deinit(allocator);
+    var scratch = std.ArrayList(u8).empty;
+    defer scratch.deinit(allocator);
 
     try content_buf.appendSlice(allocator, "[");
     const count = @min(token_ids.len, logprobs.len);
     for (0..count) |i| {
         if (i > 0) try content_buf.appendSlice(allocator, ",");
-        const entry = try formatTokenLogprob(allocator, tok, token_ids[i], logprobs[i].token_logprob, logprobs[i].top_logprobs);
-        defer allocator.free(entry);
-        try content_buf.appendSlice(allocator, entry);
+        try appendTokenLogprob(allocator, tok, token_ids[i], logprobs[i].token_logprob, logprobs[i].top_logprobs, &content_buf, &scratch);
     }
     try content_buf.appendSlice(allocator, "]");
 
@@ -396,14 +376,45 @@ pub fn formatLogprobsObject(
 
 // ── tests ──
 
+fn tokenLogprobJson(allocator: std.mem.Allocator, tok: *const Tokenizer, id: u32, lp: f32, tops: []const request_mod.TokenLogprob) ![]const u8 {
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+    var scratch = std.ArrayList(u8).empty;
+    defer scratch.deinit(allocator);
+    try appendTokenLogprob(allocator, tok, id, lp, tops, &buf, &scratch);
+    return buf.toOwnedSlice(allocator);
+}
+
 test "stream logprobs: a token whose bytes a stop hold keeps back waits for its chunk" {
-    const lens = [_]usize{ 2, 3, 0, 4 };
-    try std.testing.expectEqual(@as(usize, 0), sentTokens(&lens, 1));
-    try std.testing.expectEqual(@as(usize, 1), sentTokens(&lens, 2));
-    try std.testing.expectEqual(@as(usize, 1), sentTokens(&lens, 4));
-    try std.testing.expectEqual(@as(usize, 3), sentTokens(&lens, 5));
-    try std.testing.expectEqual(@as(usize, 4), sentTokens(&lens, 9));
-    try std.testing.expectEqual(@as(usize, 4), sentTokens(&lens, 50));
+    const ends = [_]usize{ 2, 5, 5, 9 };
+    try std.testing.expectEqual(@as(usize, 0), sentTokens(&ends, 1));
+    try std.testing.expectEqual(@as(usize, 1), sentTokens(&ends, 2));
+    try std.testing.expectEqual(@as(usize, 1), sentTokens(&ends, 4));
+    try std.testing.expectEqual(@as(usize, 3), sentTokens(&ends, 5));
+    try std.testing.expectEqual(@as(usize, 4), sentTokens(&ends, 9));
+    try std.testing.expectEqual(@as(usize, 4), sentTokens(&ends, 50));
+}
+
+test "stream logprobs: cumulative ends match a length scan with a moving byte boundary" {
+    const lens = [_]usize{ 0, 0, 2, 5, 0, 4, 1, 0, 0, 3 };
+    var ends: [lens.len]usize = undefined;
+    var total: usize = 0;
+    for (lens, &ends) |len, *end| {
+        total += len;
+        end.* = total;
+    }
+    for ([_]usize{ 0, 6, 12, 7, 14, 2, 100 }) |limit| {
+        for (0..ends.len + 1) |n| {
+            var count: usize = 0;
+            var offset: usize = 0;
+            for (lens[0..n]) |len| {
+                if (offset + len > limit) break;
+                offset += len;
+                count += 1;
+            }
+            try std.testing.expectEqual(count, sentTokens(ends[0..n], limit));
+        }
+    }
 }
 
 test "formatCompletionsLogprobs: an echoed prompt's first token carries null, the rest shift by one" {
@@ -495,7 +506,7 @@ test "logprobs: a non-finite value is valid JSON (NaN null, -inf -9999) in both 
     defer a.deinit();
     try std.testing.expect(a.value.object.get("token_logprobs").?.array.items[0] == .null);
     try std.testing.expectEqual(@as(f64, -9999), a.value.object.get("top_logprobs").?.array.items[0].object.get("b").?.float);
-    const chat = try formatTokenLogprob(allocator, &tok, 1, std.math.nan(f32), &top);
+    const chat = try tokenLogprobJson(allocator, &tok, 1, std.math.nan(f32), &top);
     defer allocator.free(chat);
     const b = try std.json.parseFromSlice(std.json.Value, allocator, chat, .{});
     defer b.deinit();
@@ -608,7 +619,7 @@ test "logprobs token strings are valid UTF-8 — a split multi-byte token can't 
     const token_ids = [_]u32{1};
 
     // Chat shape.
-    const chat_json = try formatTokenLogprob(allocator, &tok, 2, -9.0, &t0);
+    const chat_json = try tokenLogprobJson(allocator, &tok, 2, -9.0, &t0);
     defer allocator.free(chat_json);
     try std.testing.expect(std.unicode.utf8ValidateSlice(chat_json));
     const chat_parsed = try std.json.parseFromSlice(std.json.Value, allocator, chat_json, .{});
@@ -644,7 +655,7 @@ test "logprobs token strings are valid UTF-8 — a split multi-byte token can't 
 
     // Valid UTF-8 is untouched, including multi-byte that arrives whole.
     try tok.id_to_token.put(5, "é€");
-    const clean = try formatTokenLogprob(allocator, &tok, 5, -1.0, &[_]request_mod.TokenLogprob{});
+    const clean = try tokenLogprobJson(allocator, &tok, 5, -1.0, &[_]request_mod.TokenLogprob{});
     defer allocator.free(clean);
     const clean_parsed = try std.json.parseFromSlice(std.json.Value, allocator, clean, .{});
     defer clean_parsed.deinit();
@@ -700,4 +711,54 @@ test "contentTokenRange: logprobs cover the CONTENT, not the reasoning we stripp
     // A token straddling the boundary belongs to content — it put bytes there.
     const mid = contentTokenRange(allocator, &tok, &token_ids, full, full[("<think>\nBecause.\n</thi").len..]);
     try std.testing.expectEqual(@as(usize, 2), mid.start);
+}
+
+test "logprobs formatters do no per-token or per-byte heap work" {
+    // Allocator calls are bounded by buffer growth, not by token count.
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = counting.allocator();
+
+    var tok = Tokenizer.initEmptyForTests(std.testing.allocator, .byte_level_bpe);
+    defer tok.vocab.deinit();
+    defer tok.id_to_token.deinit();
+    defer tok.merge_ranks.deinit();
+    defer tok.special_tokens.deinit();
+    defer tok.unicode_to_byte.deinit();
+    var words: [16][]const u8 = undefined;
+    for (&words, 0..) |*w, id| w.* = try std.fmt.allocPrint(std.testing.allocator, "w{d}", .{id});
+    defer for (words) |w| std.testing.allocator.free(w);
+    for (words, 0..) |w, id| try tok.id_to_token.put(@intCast(id), w);
+
+    var ids: [64]u32 = undefined;
+    var top: [8]request_mod.TokenLogprob = undefined;
+    for (&top, 0..) |*t, j| t.* = .{ .token_id = @intCast(j + 1), .logprob = -@as(f32, @floatFromInt(j)) };
+    var lps: [64]request_mod.LogprobResult = undefined;
+    for (&ids, &lps, 0..) |*id, *lp, i| {
+        id.* = @intCast(i % 16);
+        lp.* = .{ .token_logprob = -0.5, .top_logprobs = &top };
+    }
+
+    counting.allocations = 0;
+    const chat = try formatLogprobsObject(allocator, &tok, &ids, &lps);
+    defer allocator.free(chat);
+    try std.testing.expect(counting.allocations <= 30);
+
+    counting.allocations = 0;
+    var tbase: usize = 0;
+    const legacy = try formatCompletionsLogprobs(allocator, &tok, &ids, &lps, false, &tbase);
+    defer allocator.free(legacy);
+    try std.testing.expect(counting.allocations <= 30);
+
+    // `note` pays one scratch decode per token and nothing else.
+    counting.allocations = 0;
+    var sl = StreamLogprobs{ .allocator = allocator, .tok = &tok, .stream = null, .enabled = true };
+    defer sl.deinit();
+    for (ids) |id| try sl.note(id);
+    try std.testing.expect(counting.allocations <= 16);
+    try std.testing.expectEqual(@as(usize, 64), sl.ids.items.len);
+    var end: usize = 0;
+    for (sl.ends.items, ids) |actual, id| {
+        end += words[id].len;
+        try std.testing.expectEqual(end, actual);
+    }
 }

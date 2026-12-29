@@ -4,8 +4,14 @@ import AppKit
 @MainActor
 class DownloadManager: ObservableObject {
     @Published var downloads: [String: DownloadState] = [:] {
-        // Any download event can change what is on disk.
-        didSet { readyCache.removeAll() }
+        // Keep readyCache across 250 ms byte-progress ticks while transfers stay `.downloading`,
+        // but still clear on any status transition, addition, removal, or explicit reset (`downloads = [:]`).
+        didSet {
+            let isProgressTick = !downloads.isEmpty
+                && oldValue.count == downloads.count
+                && oldValue.allSatisfy { downloads[$0.key]?.status == .downloading && $0.value.status == .downloading }
+            if !isProgressTick { readyCache.removeAll() }
+        }
     }
     /// New files per checked pack, keyed by repo (`PackUpdateCheck`).
     @Published var packUpdates: [String: PackUpdate] = [:]
@@ -19,18 +25,8 @@ class DownloadManager: ObservableObject {
     /// In-flight `download`/`downloadGguf` tasks keyed by repoId, so the
     /// Cancel button can interrupt them. Removed in the wrapper's `defer`.
     private var activeTasks: [String: Task<Void, Never>] = [:]
-    /// The shard paths a repo's in-flight GGUF transfer is fetching (one entry
-    /// for a single-file quant, many for a sharded one), so a cancel can be
-    /// scoped to that one quant instead of the whole folder (which may already
-    /// hold quants downloaded earlier). The first entry is the primary shard.
-    private var activeGgufShards: [String: [String]] = [:]
-    /// The destination repoId an in-flight MLX-variant transfer is writing to
-    /// (`<org>/<repo>-4bit`), keyed by the SOURCE repo the progress row belongs
-    /// to. Same reason as `activeGgufShards`: a cancel must take down the one
-    /// variant being fetched, never the sibling quants already on disk.
-    private var activeVariantDest: [String: String] = [:]
 
-    struct DownloadState {
+    struct DownloadState: Equatable {
         /// Fraction of the WHOLE transfer: bytes banked across every file
         /// divided by the repo's total. There is deliberately no per-file
         /// fraction to render — every bar in the app drew one, so a repo of
@@ -45,6 +41,11 @@ class DownloadManager: ObservableObject {
         var fileIndex: Int = 0
         var fileCount: Int = 0
         var bytesPerSecond: Double = 0
+        /// Actual destination directory the transfer is writing into (may differ from `newLayoutDir`
+        /// when `destDirOverride` or `destRepoId` is used).
+        var destDir: String? = nil
+        /// A GGUF transfer's own files, relative to `destDir`: its folder is a shelf of other quants. Nil otherwise.
+        var files: [String]? = nil
 
         enum Status: Equatable {
             case idle, downloading, paused, completed, failed
@@ -62,6 +63,14 @@ class DownloadManager: ObservableObject {
         var percentFormatted: String {
             String(format: "%.0f%%", progress * 100)
         }
+    }
+
+    /// Mutate one `DownloadState` in a single `@Published` dictionary write so multi-field
+    /// updates emit one SwiftUI invalidation instead of N.
+    private func updateDownload(_ repoId: String, _ mutate: (inout DownloadState) -> Void) {
+        guard var state = downloads[repoId] else { return }
+        mutate(&state)
+        if state != downloads[repoId] { downloads[repoId] = state }
     }
 
     /// Where new downloads land. `~/.mlx-serve/models` unless the user has
@@ -290,10 +299,13 @@ class DownloadManager: ObservableObject {
                 guard !path.contains("/") || path.hasPrefix("mtp/") || path.hasPrefix(DrafterGems.packFolder + "/")
                     || path.hasPrefix("engram/") || path.hasPrefix("tensors/") || path == "optiq/mtp.safetensors"
                     || path.hasPrefix("audio_tokenizer/")   // a model that speaks: its speech codec (LFM3-Audio, Omni)
+                    || path.hasPrefix("loop/")   // a Sushi pack's looped-reasoning adapter
                     || indexedShards.contains(path) else { return nil }
             }
             let ext = (path as NSString).pathExtension.lowercased()
-            guard neededExtensions.contains(ext) || (path as NSString).lastPathComponent == "chat_template.jinja" else { return nil }
+            // `.mistral5-stq` marks a Sushi Mistral 5 pack (same exception as `cli.shouldDownload`).
+            guard neededExtensions.contains(ext) || (path as NSString).lastPathComponent == "chat_template.jinja"
+                    || path == ".mistral5-stq" else { return nil }
             if Self.isTorchShadowWeight(path) { return nil }
             // Per-bundle junk filter.
             if selection.excludeSubstrings.contains(where: { path.contains($0) }) { return nil }
@@ -377,6 +389,7 @@ class DownloadManager: ObservableObject {
         case "trellis2": return "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16.safetensors"
         case "pixal3d": return "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors"
         case "idol": return "vae/model.safetensors"
+        case "flito": return "generator.safetensors"
         default: return nil
         }
     }
@@ -409,11 +422,15 @@ class DownloadManager: ObservableObject {
 
     /// Mistral's own release of NemoChonk (`params.json` + `consolidated-*.safetensors`, no config.json): a
     /// `hybrid_layer_pattern` beside a `gdp` block. Twin of `modelTypeFromObject` in `src/sdk/plugin.zig`.
-    nonisolated static func isMistralLarge5Params(atPath path: String) -> Bool {
-        guard let data = FileManager.default.contents(atPath: path),
-              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+    nonisolated static func isMistralLarge5Params(data: Data) -> Bool {
+        guard let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let pattern = cfg["hybrid_layer_pattern"] as? String, !pattern.isEmpty else { return false }
         return cfg["gdp"] is [String: Any]
+    }
+
+    nonisolated static func isMistralLarge5Params(atPath path: String) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path) else { return false }
+        return isMistralLarge5Params(data: data)
     }
 
     /// A d1 decision checkpoint (D1-3B, d1-2B, d1-Omni-2B): its config's `auto_map` names one of the cards' own
@@ -784,12 +801,18 @@ class DownloadManager: ObservableObject {
             // through to the safetensors gate (which also fails) → false.
         }
 
-        // Must have config.json
-        guard fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("config.json")) else { return false }
+        // Native Mistral models specify their architecture in params.json.
+        let hasConfig = fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("config.json"))
+            || Self.markerModelType(inDir: modelDir) != nil
+        guard hasConfig else { return false }
 
-        // Must have tokenizer (tokenizer.json or tokenizer.model)
-        let hasTokenizer = fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("tokenizer.json"))
-            || fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("tokenizer.model"))
+        // Qwen4's tiktoken tokenizer also needs the rules and special tokens in tokenizer_config.json.
+        let hasFile = { (name: String) in
+            fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent(name))
+        }
+        let hasTokenizer = hasFile("tokenizer.json") || hasFile("tokenizer.model")
+            || hasFile("tekken.json")
+            || (hasFile("tiktoken.model") && hasFile("tokenizer_config.json"))
         guard hasTokenizer else { return false }
 
         guard let entries = try? fm.contentsOfDirectory(atPath: modelDir) else { return false }
@@ -798,9 +821,10 @@ class DownloadManager: ObservableObject {
         // Must have at least one safetensors file
         guard !safetensors.isEmpty else { return false }
 
-        // If sharded (model.safetensors.index.json exists), check all shards are present
-        let indexPath = (modelDir as NSString).appendingPathComponent("model.safetensors.index.json")
-        if fm.fileExists(atPath: indexPath) {
+        let indexPath = ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+            .map { (modelDir as NSString).appendingPathComponent($0) }
+            .first { fm.fileExists(atPath: $0) }
+        if let indexPath {
             if let data = fm.contents(atPath: indexPath),
                let index = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let weightMap = index["weight_map"] as? [String: String] {
@@ -843,7 +867,7 @@ class DownloadManager: ObservableObject {
         // model to every resolver (live 2026-08-08).
         let destDir = destDirOverride ?? newLayoutDir(for: destRepoId ?? repoId)
 
-        downloads[repoId] = DownloadState(status: .downloading, statusText: "Fetching file list...")
+        downloads[repoId] = DownloadState(status: .downloading, statusText: "Fetching file list...", destDir: destDir)
 
         do {
             // `?recursive=true` so the listing includes nested sidecars — most
@@ -861,8 +885,10 @@ class DownloadManager: ObservableObject {
             // flags the folder "Missing shards" for any it names that is absent.
             // Unreadable = the old allowlist alone.
             var indexed: Set<String> = []
-            if files.contains(where: { ($0["path"] as? String) == "model.safetensors.index.json" }),
-               let indexURL = Self.hubURL("/\(repoId)/resolve/main/model.safetensors.index.json"),
+            let indexFile: String? = ["model.safetensors.index.json", "consolidated.safetensors.index.json"]
+                .first { name in files.contains { ($0["path"] as? String) == name } }
+            if let indexFile,
+               let indexURL = Self.hubURL("/\(repoId)/resolve/main/\(indexFile)"),
                let (indexData, _) = try? await DownloadSession.shared.data(for: Self.hfApiRequest(indexURL)) {
                 indexed = Self.indexedShardNames(fromIndexData: indexData) ?? []
             }
@@ -911,19 +937,24 @@ class DownloadManager: ObservableObject {
                    let existingSize = attrs[.size] as? Int64,
                    existingSize == fileSize && fileSize > 0 {
                     downloadedSize += fileSize
-                    downloads[repoId]?.progress = totalSize > 0 ? Double(downloadedSize) / Double(totalSize) : 0
-                    downloads[repoId]?.statusText = "Skipped \(filePath) (exists)"
-                    downloads[repoId]?.fileIndex = idx + 1
-                    downloads[repoId]?.fileCount = neededFiles.count
+                    let progress = totalSize > 0 ? Double(downloadedSize) / Double(totalSize) : 0
+                    updateDownload(repoId) {
+                        $0.progress = progress
+                        $0.statusText = "Skipped \(filePath) (exists)"
+                        $0.fileIndex = idx + 1
+                        $0.fileCount = neededFiles.count
+                    }
                     continue
                 }
 
                 let sizeStr = formatBytes(fileSize)
-                downloads[repoId]?.currentFile = (filePath as NSString).lastPathComponent
-                downloads[repoId]?.fileIndex = idx + 1
-                downloads[repoId]?.fileCount = neededFiles.count
-                downloads[repoId]?.bytesPerSecond = 0
-                downloads[repoId]?.statusText = "\(filePath) (\(sizeStr))"
+                updateDownload(repoId) {
+                    $0.currentFile = (filePath as NSString).lastPathComponent
+                    $0.fileIndex = idx + 1
+                    $0.fileCount = neededFiles.count
+                    $0.bytesPerSecond = 0
+                    $0.statusText = "\(filePath) (\(sizeStr))"
+                }
 
                 let fileURL = Self.hubURL("/\(repoId)/resolve/main/\(filePath)")!
                 let maxRetries = 20
@@ -981,6 +1012,7 @@ class DownloadManager: ObservableObject {
 
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete",
                                                fileIndex: neededFiles.count, fileCount: neededFiles.count)
+            bundleFetches[repoId] = nil
         } catch {
             // User-cancelled? Skip the .failed row + alert — `start()`'s
             // wrapper will drop the entry and remove partials.
@@ -1030,7 +1062,7 @@ class DownloadManager: ObservableObject {
     /// What a repo's last transfer was started for, so Resume or Retry on its row asks for the same files: a
     /// GGUF repo's quant, an MLX shelf's variant, a bundle's component selection. The whole-repo request finds
     /// nothing in a shelf.
-    enum TransferRequest { case repo, gguf(GgufQuant), mlxVariant(MlxVariant), bundle(MediaBundle), update(UpdateCheck) }
+    enum TransferRequest { case repo, gguf(GgufQuant), mlxVariant(MlxVariant), bundle(MediaBundle), update(UpdateCheck), resume(LocalModel) }
     private var lastRequest: [String: TransferRequest] = [:]
 
     /// Keys (repo or bundle id) whose task is being stopped by `pause`: its cancel cleanup keeps the files.
@@ -1049,9 +1081,11 @@ class DownloadManager: ObservableObject {
     private func endPaused(_ key: String, repos: [String]) -> Bool {
         guard pausing.remove(key) != nil else { return false }
         for repo in repos where downloads[repo]?.status == .downloading {
-            downloads[repo]?.status = .paused
-            downloads[repo]?.bytesPerSecond = 0
-            downloads[repo]?.statusText = "Paused"
+            updateDownload(repo) {
+                $0.status = .paused
+                $0.bytesPerSecond = 0
+                $0.statusText = "Paused"
+            }
         }
         return true
     }
@@ -1064,6 +1098,7 @@ class DownloadManager: ObservableObject {
         case .mlxVariant(let variant): startMlxVariant(repoId: repoId, variant: variant, onFinish: onFinish)
         case .bundle(let bundle): startBundle(bundle, onFinish: onFinish)
         case .update(let check): startUpdate(check, onFinish: onFinish)
+        case .resume(let model): resume(model, onFinish: onFinish)
         case .repo, nil: start(repoId: repoId, onFinish: onFinish)
         }
     }
@@ -1277,6 +1312,40 @@ class DownloadManager: ObservableObject {
         activeTasks[repoId] = task
     }
 
+    /// Finish an unfinished download from its My Models row, after a relaunch too: the folder's marker (or
+    /// its name) says which repo and files it is, and only what is missing or partial is fetched into it.
+    func resume(_ m: LocalModel, onFinish: @escaping @MainActor () -> Void) {
+        let base = m.quantFile == nil ? m.path : (m.path as NSString).deletingLastPathComponent
+        let marker = PackSource.read(dir: base) ?? PackSource.read(dir: (base as NSString).deletingLastPathComponent)
+        let repo = marker?.repo ?? ModelCard.repoId(localName: m.name) ?? m.name
+        guard activeTasks[repo] == nil, downloads[repo]?.status != .downloading else { return }
+        // Show immediate feedback on the row and Downloads tab while Hugging Face answers the tree listing.
+        downloads[repo] = DownloadState(status: .downloading, statusText: "Resuming…", destDir: base,
+                                        files: m.quantFile.map { [$0] })
+        lastRequest[repo] = .resume(m)
+        // A task from the start, so Pause and Cancel reach the listing too.
+        activeTasks[repo] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let drafterOff = ModelSettingsFile.load().override(for: m.path)?.drafter == "off"
+            let check = await self.checkForUpdate(m, drafterOff: drafterOff)
+            self.activeTasks.removeValue(forKey: repo)
+            if Task.isCancelled {
+                if !self.endPaused(repo, repos: [repo]) { self.downloads.removeValue(forKey: repo) }
+                return onFinish()
+            }
+            let why: String
+            switch check.result {
+            case .update: return self.startUpdate(check, onFinish: onFinish)
+            case .skipped(let reason): why = "Cannot resume: \(reason)."
+            case .failed: why = "Could not reach Hugging Face."
+            case .upToDate, .localCopy: why = "Nothing to resume: Hugging Face has no missing files for this folder."
+            }
+            self.downloads.removeValue(forKey: repo)
+            self.presentFailureAlert(repoId: repo, message: why)
+            onFinish()
+        }
+    }
+
     /// Apply a checked update in place: fetch only the missing and changed
     /// files into the model's own dir. A cancel keeps the model and drops only partials.
     func startUpdate(_ check: UpdateCheck, onFinish: @escaping @MainActor () -> Void) {
@@ -1288,7 +1357,14 @@ class DownloadManager: ObservableObject {
             switch check.selection {
             case .gguf:
                 let files = PackUpdateCheck.wanted(await self.fetchListing(repoId: repo) ?? [], selection: check.selection).map(\.0)
-                if !files.isEmpty { await self.downloadGguf(repoId: repo, files: files, destDirOverride: dir) }
+                if !files.isEmpty {
+                    await self.downloadGguf(repoId: repo, files: files, destDirOverride: dir)
+                } else if !Task.isCancelled {
+                    // Nothing to fetch with: the row must not stay "downloading".
+                    let why = "Could not reach Hugging Face."
+                    self.downloads[repo] = DownloadState(status: .failed, error: why)
+                    self.presentFailureAlert(repoId: repo, message: why)
+                }
             default:
                 for sel in Self.fileSelections(check.selection) {
                     await self.download(repoId: repo, selection: sel, destDirOverride: dir)
@@ -1296,8 +1372,7 @@ class DownloadManager: ObservableObject {
                 }
             }
             if Task.isCancelled, !self.endPaused(repo, repos: [repo]) {
-                self.downloads.removeValue(forKey: repo)
-                Self.removePartials(under: dir)
+                Self.removePartials(self.downloads.removeValue(forKey: repo)?.files, under: dir)
             }
             self.activeTasks.removeValue(forKey: repo)
             onFinish()
@@ -1324,13 +1399,15 @@ class DownloadManager: ObservableObject {
         }
     }
 
-    private static func removePartials(under dir: String) {
+    /// Drop a stopped transfer's partials: those of its own `files` when it names them (a GGUF folder holds
+    /// other quants' progress too), else every one under `dir`.
+    private static func removePartials(_ files: [String]? = nil, under dir: String) {
         let fm = FileManager.default
-        guard let en = fm.enumerator(atPath: dir) else { return }
-        while let f = en.nextObject() as? String {
-            if f.hasSuffix(".partial") || f.hasSuffix(".partial.parts") {
-                try? fm.removeItem(atPath: (dir as NSString).appendingPathComponent(f))
-            }
+        let names = files?.flatMap { [$0 + ".partial", $0 + ".partial.parts"] }
+            ?? (fm.enumerator(atPath: dir)?.allObjects as? [String] ?? [])
+                .filter { $0.hasSuffix(".partial") || $0.hasSuffix(".partial.parts") }
+        for name in names {
+            try? fm.removeItem(atPath: (dir as NSString).appendingPathComponent(name))
         }
     }
 
@@ -1386,6 +1463,10 @@ class DownloadManager: ObservableObject {
     /// as the chat model arriving (`ChatModelPill.chatDownload`).
     private(set) var mediaBundleRepos: Set<String> = []
 
+    /// Component repos a bundle started fetching and nothing has completed since,
+    /// each with whether the bundle created the folder. A bundle cancel touches only these.
+    private var bundleFetches: [String: Bool] = [:]
+
     /// Download a bundle's components sequentially (skipping any already on
     /// disk). `onFinish` runs once after the last component settles. Stops the
     /// bundle if a component fails.
@@ -1400,22 +1481,41 @@ class DownloadManager: ObservableObject {
             for comp in bundle.components {
                 if Task.isCancelled { break }
                 if self.componentReady(comp) { continue }
+                if self.bundleFetches[comp.repo] == nil {
+                    self.bundleFetches[comp.repo] = !FileManager.default.fileExists(atPath: self.newLayoutDir(for: comp.repo))
+                }
                 await self.download(repoId: comp.repo, selection: comp.selection)
                 if Task.isCancelled { break }
                 if self.downloads[comp.repo]?.status == .failed { break }
             }
-            _ = self.endPaused(bundle.id, repos: bundle.components.map(\.repo))
+            if !self.endPaused(bundle.id, repos: bundle.components.map(\.repo)), Task.isCancelled {
+                self.discardUnfinished(bundle)
+            }
             self.activeTasks.removeValue(forKey: bundle.id)
             onFinish()
         }
         activeTasks[bundle.id] = task
     }
 
-    /// Cancel a bundle download and every component's in-flight transfer.
+    /// Cancel a bundle download. A live task cleans up once it has stopped writing.
     func cancelBundle(_ bundle: MediaBundle) {
-        activeTasks[bundle.id]?.cancel()
-        activeTasks.removeValue(forKey: bundle.id)
-        for comp in bundle.components { cancel(comp.repo) }
+        guard let task = activeTasks[bundle.id] else { return discardUnfinished(bundle) }
+        task.cancel()
+    }
+
+    /// A component already on disk is an installed model and stays. Of what the bundle was
+    /// fetching, a folder it created goes whole; one that held files loses only the partials.
+    private func discardUnfinished(_ bundle: MediaBundle) {
+        for comp in bundle.components where activeTasks[comp.repo] == nil {
+            guard let created = bundleFetches.removeValue(forKey: comp.repo) else { continue }
+            downloads.removeValue(forKey: comp.repo)
+            let dir = newLayoutDir(for: comp.repo)
+            if created {
+                Self.removeModelFiles(at: dir, roots: [modelsDir])
+            } else {
+                Self.removePartials(under: dir)
+            }
+        }
     }
 
     /// True when every component of the bundle is present + complete on disk.
@@ -1451,7 +1551,11 @@ class DownloadManager: ObservableObject {
         guard let dir = existingModelDir(rootDir: modelsRoot, repoId: comp.repo) else { return false }
         let fm = FileManager.default
         for marker in comp.readyMarkers {
-            guard fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) else { return false }
+            if fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) { continue }
+            // Phonon packs with a speaker table store their voices in the model itself.
+            guard marker == "default-voice.safetensors",
+                  let config = try? PhononVoiceCatalog.Config.read(URL(fileURLWithPath: dir)),
+                  !config.builtIn.isEmpty else { return false }
         }
         // A pack that names its weight index as a marker is ready only
         // with every shard the index declares; its head alone is a .safetensors.
@@ -1494,16 +1598,10 @@ class DownloadManager: ObservableObject {
     func startGguf(repoId: String, quant: GgufQuant, onFinish: @escaping @MainActor () -> Void) {
         lastRequest[repoId] = .gguf(quant)
         activeTasks[repoId]?.cancel()
-        // Scope cancellation to this quant up front; the task augments the list
-        // with the MTP dependency once it's resolved from the repo tree.
-        activeGgufShards[repoId] = quant.allFiles
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            let files = quant.allFiles
-            self.activeGgufShards[repoId] = files
-            await self.downloadGguf(repoId: repoId, files: files)
-            self.finalizeIfCancelledGguf(repoId: repoId, shards: files)
-            self.activeGgufShards.removeValue(forKey: repoId)
+            await self.downloadGguf(repoId: repoId, files: quant.allFiles)
+            self.finalizeIfCancelledGguf(repoId: repoId, shards: quant.allFiles)
             self.activeTasks.removeValue(forKey: repoId)
             onFinish()
         }
@@ -1524,12 +1622,10 @@ class DownloadManager: ObservableObject {
         lastRequest[repoId] = .mlxVariant(variant)
         activeTasks[repoId]?.cancel()
         let dest = MlxVariantScan.localRepoId(repoId: repoId, folder: variant.folder)
-        activeVariantDest[repoId] = dest
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.download(repoId: repoId, selection: .mlxVariant(variant.folder), destRepoId: dest)
             self.finalizeIfCancelledVariant(repoId: repoId, dest: dest)
-            self.activeVariantDest.removeValue(forKey: repoId)
             self.activeTasks.removeValue(forKey: repoId)
             onFinish()
         }
@@ -1555,9 +1651,8 @@ class DownloadManager: ObservableObject {
     }
 
     /// Post-await cleanup for `startGguf`. Removes only the cancelled quant's
-    /// shards (via `removeGgufQuant` on the primary, which for a sharded quant
-    /// takes the whole subfolder), taking the repo folder down only when nothing
-    /// servable is left — never a sibling quant.
+    /// shards (`removeGgufQuant` on the primary), taking the repo folder down only
+    /// when nothing servable is left — never a sibling quant.
     private func finalizeIfCancelledGguf(repoId: String, shards: [String]) {
         guard Task.isCancelled, !endPaused(repoId, repos: [repoId]) else { return }
         downloads.removeValue(forKey: repoId)
@@ -1578,23 +1673,26 @@ class DownloadManager: ObservableObject {
     /// the branch here covers the no-live-task case (already finished, or cancel
     /// fired before start).
     func cancel(_ repoId: String) {
+        // A bundle component has no task of its own: its row cancels the bundle.
+        if activeTasks[repoId] == nil, bundleFetches[repoId] != nil, case .bundle(let bundle) = lastRequest[repoId] {
+            return cancelBundle(bundle)
+        }
         activeTasks[repoId]?.cancel()
         if activeTasks[repoId] == nil {
-            downloads.removeValue(forKey: repoId)
-            // A GGUF folder can hold quants from earlier downloads — those are
-            // finished models, not this transfer's remnants, so the whole-folder
-            // wipe must not run over them.
-            if let dest = activeVariantDest[repoId] {
-                // Same scoping as GGUF: the repo is a shelf, so wipe the one
-                // variant's dir rather than anything under the repo's name.
+            let state = downloads.removeValue(forKey: repoId)
+            switch lastRequest[repoId] {
+            // A paused resume or update fills a model's own folder, which is never wiped.
+            case .resume: return
+            case .update(let check): return Self.removePartials(state?.files, under: check.dir)
+            // A repo folder is a shelf: only what this quant or variant was writing goes.
+            case .gguf(let quant): return Self.removePartials(quant.allFiles, under: newLayoutDir(for: repoId))
+            case .mlxVariant(let variant):
+                let dest = MlxVariantScan.localRepoId(repoId: repoId, folder: variant.folder)
                 Self.removeModelFiles(at: newLayoutDir(for: dest), roots: [modelsDir])
-                activeVariantDest.removeValue(forKey: repoId)
-            } else if let shards = activeGgufShards[repoId], let primary = shards.first {
-                // Destination-scoped, like `finalizeIfCancelledGguf`.
-                let dir = Self.existingModelDir(rootDir: modelsDir, repoId: repoId) ?? newLayoutDir(for: repoId)
-                removeGgufQuant(at: (dir as NSString).appendingPathComponent(primary))
-                activeGgufShards.removeValue(forKey: repoId)
-            } else if Self.downloadedGgufPaths(rootDir: modelsDir, repoId: repoId).isEmpty {
+                return
+            default: break
+            }
+            if Self.downloadedGgufPaths(rootDir: modelsDir, repoId: repoId).isEmpty {
                 wipeDownloadDir(repoId)
             }
         }
@@ -1667,8 +1765,8 @@ class DownloadManager: ObservableObject {
     /// author dir is pruned, never climbing past a scan root.
     ///
     /// `path` is the quant's PRIMARY file: a single-file quant's `.gguf`, or a
-    /// sharded quant's `-00001-of-…` shard. For a sharded quant the whole quant
-    /// subfolder (every shard) goes, then the repo folder if that emptied it.
+    /// sharded quant's `-00001-of-…` shard. For a sharded quant every file of that
+    /// split set goes, partials included, and its folder only if that left nothing.
     /// Returns true when `path` is gone.
     ///
     /// A quant that never COMMITTED exists only as `<path>.partial` (plus its
@@ -1681,19 +1779,41 @@ class DownloadManager: ObservableObject {
     nonisolated static func removeGgufQuant(at path: String, roots: [String]) -> Bool {
         let fm = FileManager.default
 
-        // Sharded quant: `path` is a `-NNNNN-of-MMMMM` shard whose siblings live
-        // in the SAME per-quant subfolder. Remove the subfolder outright, then
-        // prune the repo folder (and its author dir) if no servable quant is
-        // left. Distinct from the single-file arm, whose containing dir IS the
-        // repo folder holding sibling quants.
+        // A folder goes with its last quant, unless it is still a model
+        // or holds another quant's unfinished download.
+        func isSpent(_ dir: String) -> Bool {
+            ggufQuantPaths(inDir: dir).isEmpty
+                && !fm.fileExists(atPath: (dir as NSString).appendingPathComponent("config.json"))
+                && fm.enumerator(atPath: dir)?.contains(where: { ($0 as? String)?.hasSuffix(".partial") == true }) != true
+        }
+        func pruneRepo(_ dir: String) {
+            if isSpent(dir) { removeModelFiles(at: dir, roots: roots) }
+        }
+
+        // Sharded quant: its shards can share a folder with other quants, or lie
+        // in the repo folder itself, so only the files of this split set go.
         if GgufQuant.shardCount(forName: path) != nil {
-            let quantDir = (path as NSString).deletingLastPathComponent
-            try? fm.removeItem(atPath: quantDir)
-            let repoDir = (quantDir as NSString).deletingLastPathComponent
-            if ggufQuantPaths(inDir: repoDir).isEmpty,
-               !fm.fileExists(atPath: (repoDir as NSString).appendingPathComponent("config.json")) {
-                removeModelFiles(at: repoDir, roots: roots)
+            let shardDir = (path as NSString).deletingLastPathComponent
+            let set = GgufQuant.shardGroupKey((path as NSString).lastPathComponent)
+            for name in (try? fm.contentsOfDirectory(atPath: shardDir)) ?? [] {
+                var file = name
+                for suffix in [".parts", ".partial"] where file.hasSuffix(suffix) { file.removeLast(suffix.count) }
+                guard GgufQuant.shardCount(forName: file) != nil, GgufQuant.shardGroupKey(file) == set else { continue }
+                try? fm.removeItem(atPath: (shardDir as NSString).appendingPathComponent(name))
             }
+            guard isSpent(shardDir) else { return !fm.fileExists(atPath: path) }
+            // The repo above a per-quant folder goes too. A parent holding other folders
+            // is an author's, and nothing above a scan root is ours.
+            let parent = (shardDir as NSString).deletingLastPathComponent
+            let isRoot = roots.contains { ($0 as NSString).standardizingPath == (shardDir as NSString).standardizingPath }
+            let hasSiblingFolder = (try? fm.contentsOfDirectory(atPath: parent))?.contains { name in
+                var isDir: ObjCBool = false
+                return name != (shardDir as NSString).lastPathComponent && !name.hasPrefix(".")
+                    && fm.fileExists(atPath: (parent as NSString).appendingPathComponent(name), isDirectory: &isDir)
+                    && isDir.boolValue
+            } ?? true
+            if !isRoot, !hasSiblingFolder { pruneRepo(parent) }
+            pruneRepo(shardDir)
             return !fm.fileExists(atPath: path)
         }
 
@@ -1706,11 +1826,7 @@ class DownloadManager: ObservableObject {
         // are no longer there.
         ChunkedResumeState.remove(forPartial: partial)
 
-        let dir = (path as NSString).deletingLastPathComponent
-        if ggufQuantPaths(inDir: dir).isEmpty,
-           !fm.fileExists(atPath: (dir as NSString).appendingPathComponent("config.json")) {
-            removeModelFiles(at: dir, roots: roots)
-        }
+        pruneRepo((path as NSString).deletingLastPathComponent)
         return !fm.fileExists(atPath: path)
     }
 
@@ -1733,7 +1849,8 @@ class DownloadManager: ObservableObject {
     func downloadGguf(repoId: String, files shards: [String], destDirOverride: String? = nil) async {
         let destDir = destDirOverride ?? newLayoutDir(for: repoId)
         let primaryName = ((shards.first ?? "") as NSString).lastPathComponent
-        downloads[repoId] = DownloadState(status: .downloading, statusText: "Fetching \(primaryName)...")
+        downloads[repoId] = DownloadState(status: .downloading, statusText: "Fetching \(primaryName)...",
+                                          destDir: destDir, files: shards)
 
         do {
             try FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
@@ -1897,9 +2014,12 @@ class DownloadManager: ObservableObject {
             // `fileBytesTotal` includes bytes resumed from a previous run, so
             // this is the whole transfer's position, not this session's.
             let overallDownloaded = baseDownloaded + fileBytesTotal
+            let progress = totalSize > 0 ? Double(overallDownloaded) / Double(totalSize) : 0
             Task { @MainActor [weak self] in
-                self?.downloads[repoId]?.bytesPerSecond = speed
-                self?.downloads[repoId]?.progress = totalSize > 0 ? Double(overallDownloaded) / Double(totalSize) : 0
+                self?.updateDownload(repoId) {
+                    $0.bytesPerSecond = speed
+                    $0.progress = progress
+                }
             }
         }
         try await downloader.run()
@@ -1943,9 +2063,68 @@ class DownloadManager: ObservableObject {
     /// downloaded two of.
     ///
     /// `nonisolated` + static so it's testable against a temp dir.
+    private struct DirScanKey: Hashable {
+        let resolved: String
+        let displayName: String
+        let idKey: String
+        let source: LocalModelSource
+    }
+
+    /// The folder and each immediate child. A file growing in place, or one landing in a subfolder, moves
+    /// neither the folder's mtime nor its entry count.
+    private struct FileStamp: Equatable {
+        let name: String
+        let modified: Date?
+        let size: UInt64?
+
+        init(dir: String, name: String) {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: (dir as NSString).appendingPathComponent(name))
+            self.name = name
+            modified = attrs?[.modificationDate] as? Date
+            size = attrs?[.size] as? UInt64
+        }
+    }
+
+    private final class DirScanCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [DirScanKey: (stamp: [FileStamp], models: [LocalModel])] = [:]
+
+        func get(_ key: DirScanKey, stamp: [FileStamp]) -> [LocalModel]? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let hit = entries[key], hit.stamp == stamp else { return nil }
+            return hit.models
+        }
+
+        func set(_ key: DirScanKey, stamp: [FileStamp], models: [LocalModel]) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries.count > 1024 { entries.removeAll(keepingCapacity: true) }
+            entries[key] = (stamp, models)
+        }
+    }
+
+    private nonisolated static let dirScanCache = DirScanCache()
+
     nonisolated static func makeLocalModels(atDir dirPath: String, displayName: String, idKey: String, source: LocalModelSource) -> [LocalModel] {
         let resolved = (dirPath as NSString).resolvingSymlinksInPath
         let entries = (try? FileManager.default.contentsOfDirectory(atPath: resolved)) ?? []
+        let hasPartial = entries.contains { $0.hasSuffix(".partial") || $0.hasSuffix(".incomplete") }
+        let cacheKey = DirScanKey(resolved: resolved, displayName: displayName, idKey: idKey, source: source)
+        let stamp = hasPartial ? nil : ([""] + entries.sorted()).map { FileStamp(dir: resolved, name: $0) }
+        if let stamp, let cached = dirScanCache.get(cacheKey, stamp: stamp) {
+            return cached
+        }
+        let result = scanLocalModelsUncached(resolved: resolved, entries: entries,
+                                             displayName: displayName, idKey: idKey, source: source)
+        if let stamp { dirScanCache.set(cacheKey, stamp: stamp, models: result) }
+        return result
+    }
+
+    private nonisolated static func scanLocalModelsUncached(
+        resolved: String, entries: [String],
+        displayName: String, idKey: String, source: LocalModelSource
+    ) -> [LocalModel] {
 
         // GGUF: one entry per servable quant (SHARD GROUP), sorted so the order
         // is stable across filesystems. `ggufQuantPaths` walks subfolders (so a
@@ -2010,6 +2189,10 @@ class DownloadManager: ObservableObject {
         if let marked {
             meta.modelType = marked
             meta.lacksMediaMarkers = false
+            // A Mistral 5 pack has no config.json: Sushi's block is in its params.json.
+            if marked == "mistral_large5" {
+                meta.isStq = isSushiPack(atPath: (resolved as NSString).appendingPathComponent("params.json"))
+            }
         }
         let modelType = meta.modelType
 
@@ -2150,6 +2333,15 @@ class DownloadManager: ObservableObject {
         var isStq = false
     }
 
+    /// Whether the config at `path` is one Sushi's converter wrote: STQ experts, or a `sushi_*` block.
+    /// Twin of `marked` in `src/host/engines/sushi.zig`.
+    nonisolated static func isSushiPack(atPath path: String) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path),
+              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return (cfg["expert_quant"] as? [String: Any])?["format"] as? String == "stq"
+            || cfg.keys.contains { $0.hasPrefix("sushi_") }
+    }
+
     /// Parse the subset of `config.json` the Downloaded tab surfaces. `nonisolated`
     /// + static so it's unit-testable against a temp config without a real model.
     /// Tolerant of missing keys — every field is optional and defaults sensibly.
@@ -2158,7 +2350,7 @@ class DownloadManager: ObservableObject {
         guard let data = FileManager.default.contents(atPath: configPath),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return meta }
         meta.supportsQwen4Prefill = Qwen4Prefill.supports(cfg)
-        meta.isStq = (cfg["expert_quant"] as? [String: Any])?["format"] as? String == "stq"
+        meta.isStq = isSushiPack(atPath: configPath)
         if let mt = cfg["model_type"] as? String {
             meta.modelType = mt
             meta.lacksMediaMarkers = !mediaMarkersHold(modelType: mt, config: cfg)
@@ -2214,7 +2406,7 @@ class DownloadManager: ObservableObject {
             toolRoots: ToolModelRoots.detected(lmStudioRoot: lmStudioRoot).orderedWithSource
                 .map { LocalScanInputs.ToolRoot(path: $0.path, source: $0.source) },
             inFlightDirs: Set(downloads.filter { $0.value.status == .downloading }
-                .map { (newLayoutDir(for: $0.key) as NSString).standardizingPath })
+                .map { (($0.value.destDir ?? newLayoutDir(for: $0.key)) as NSString).standardizingPath })
         )
     }
 
@@ -2517,7 +2709,8 @@ class DownloadManager: ObservableObject {
         // LocalModel id carries).
         let afterSource = model.id.split(separator: ":", maxSplits: 1).last.map(String.init) ?? model.id
         let cleanId = afterSource.split(separator: "#", maxSplits: 1).first.map(String.init) ?? afterSource
-        downloads.removeValue(forKey: cleanId)
+        // A running transfer keeps its row: it is writing something else (another quant, another copy).
+        if downloads[cleanId]?.status != .downloading { downloads.removeValue(forKey: cleanId) }
     }
 
     private func removeFromDisk(repoId: String) {
@@ -2640,9 +2833,14 @@ class DownloadManager: ObservableObject {
     /// A GET against the HF API on the shared session, carrying the token when
     /// we have one. Every listing call goes through here so a gated repo fails
     /// the same way everywhere.
-    nonisolated static func hfApiRequest(_ url: URL) -> URLRequest {
+    nonisolated static func hfApiRequest(
+        _ url: URL,
+        environment: [String: String] = LoginShellEnv.huggingFaceEnvironment()
+    ) -> URLRequest {
         var request = URLRequest(url: url)
-        for (key, value) in hfHeaders(for: url) { request.setValue(value, forHTTPHeaderField: key) }
+        for (key, value) in hfHeaders(for: url, environment: environment) {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
         return request
     }
 

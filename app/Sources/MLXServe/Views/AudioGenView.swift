@@ -98,6 +98,22 @@ struct AudioHistoryShelf: View {
     }
 }
 
+struct KokoroVoicePicker: View {
+    @Binding var selection: String
+
+    var body: some View {
+        Picker("Voice", selection: $selection) {
+            ForEach(KokoroVoiceCatalog.grouped(), id: \.language) { group in
+                Section(L10n.text(group.language)) {
+                    ForEach(group.voices, id: \.self) { voice in
+                        Text(KokoroVoiceCatalog.displayName(for: voice)).font(.app(.body)).tag(voice)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Which of the Voice pane's inputs the chosen model actually takes.
 enum VoiceGenInputs {
     /// A model that speaks in its own built-in voices takes no `ref_audio`
@@ -105,6 +121,14 @@ enum VoiceGenInputs {
     /// asking for a clip nothing would read.
     static func showsReference(_ model: AudioModelPreset) -> Bool {
         model.supportsCloning
+    }
+
+    /// True when the selected model can generate right now: a LAN pick, a
+    /// downloaded bundle on disk, or a local model discovered by `/v1/models`
+    /// (including external plugins with custom directory layouts).
+    static func isReady(model: AudioModelPreset, lanModel: String?,
+                        bundleReady: Bool, serverModels: [ModelInfo]) -> Bool {
+        lanModel != nil || bundleReady || ServerManager.hasLocalModel(model.id, in: serverModels)
     }
 }
 
@@ -123,13 +147,13 @@ struct VoiceGenView: View {
 
     @State private var text: String = ""
     @State private var model: AudioModelPreset = .qwen3TTS06B8bit
+    @AppStorage("audioGenKokoroVoice") private var kokoroVoice = "af_heart"
+    @AppStorage("audioGenPhononVoice") private var phononVoice = ""
+    @State private var phononGroups: [PhononVoiceCatalog.Group] = []
+    @State private var phononError: String?
     /// Selected network model's routing id (`<model>@<peer>`); nil = local.
     @State private var lanModel: String? = nil
     @State private var refAudioURL: URL? = nil
-    @State private var refText: String = ""
-    @State private var speed: Double = 1.0
-    @State private var temperature: Double = 0.7
-    @State private var showAdvanced: Bool = false
 
     @State private var refError: String? = nil
     /// True while a drag carrying a file hovers the reference-voice section —
@@ -172,6 +196,16 @@ struct VoiceGenView: View {
         .onDisappear { stopDictation() }
         .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
+        .onChange(of: server.allModels.map(\.name)) { _, _ in
+            let s = AudioGenSettings.load()
+            guard lanModel == nil, model.id != s.modelId else { return }
+            let resolved = s.resolvedModel(models: server.allModels)
+            if resolved.id != model.id {
+                hydrating = true
+                model = resolved
+                DispatchQueue.main.async { hydrating = false }
+            }
+        }
         .onChange(of: service.phase) { _, phase in
             // A new generation stops whatever is still playing.
             if case .running = phase { stopPlayback() }
@@ -179,8 +213,45 @@ struct VoiceGenView: View {
         }
     }
 
+    private var selectedVoice: String? {
+        if model.backend == .kokoro { return kokoroVoice }
+        guard model.backend == .phonon, lanModel == nil,
+              phononGroups.contains(where: { $0.voices.contains { $0.id == phononVoice } }) else { return nil }
+        return phononVoice
+    }
+
+    @ViewBuilder private var phononVoicePicker: some View {
+        Picker("Voice", selection: Binding(get: { selectedVoice ?? "" }, set: { phononVoice = $0 })) {
+            Text("Default").tag("")
+            ForEach(phononGroups) { group in
+                Section(group.title) {
+                    ForEach(group.voices) { voice in
+                        Text(voice.name).tag(voice.id)
+                    }
+                }
+            }
+        }
+        .task(id: model.repo) {
+            phononGroups = []
+            phononError = nil
+            guard let path = ServerManager.resolveModelDir(repo: model.repo) else { return }
+            do {
+                let groups = try await PhononVoiceCatalog.groups(in: URL(fileURLWithPath: path))
+                if !Task.isCancelled { phononGroups = groups }
+            } catch {
+                if !Task.isCancelled { phononError = error.localizedDescription }
+            }
+        }
+        if let phononError {
+            Text(phononError).font(.app(.caption)).foregroundStyle(.secondary)
+        } else if !phononGroups.isEmpty && phononGroups.first?.id != "built-in" {
+            Text("Additional voices download on first use (~250 KB each).")
+                .font(.app(.caption)).foregroundStyle(.secondary)
+        }
+    }
+
     private func play(_ path: String) {
-        clipPlayer.play(path)
+        clipPlayer.play(path, once: true)
     }
 
     private func stopPlayback() {
@@ -195,9 +266,12 @@ struct VoiceGenView: View {
                 // it wants — so it is read before the inputs it governs.
                 VStack(alignment: .leading, spacing: 14) {
                     modelSection
+                    if model.backend == .kokoro { KokoroVoicePicker(selection: $kokoroVoice) }
+                    if model.backend == .phonon, lanModel == nil, downloads.bundleReady(model.bundle) {
+                        phononVoicePicker
+                    }
                     textSection
                     if VoiceGenInputs.showsReference(model) { referenceSection }
-                    advancedSection
                     // Generate stands apart from the settings it acts on.
                     actionRow.padding(.top, 14)
                 }
@@ -321,6 +395,14 @@ struct VoiceGenView: View {
         dictating = false
     }
 
+    private var isModelReady: Bool {
+        VoiceGenInputs.isReady(
+            model: model,
+            lanModel: lanModel,
+            bundleReady: downloads.bundleReady(model.bundle),
+            serverModels: server.allModels)
+    }
+
     /// Best-per-capability up front, everything else behind "Other Models", and
     /// the Download button ON the model — see `MediaModelChooser`. The transfer
     /// bar and residency both belong to the model, not to the output, so they
@@ -328,7 +410,7 @@ struct VoiceGenView: View {
     private var modelSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             modelChooser
-            if lanModel == nil && !downloads.bundleReady(model.bundle) {
+            if !isModelReady {
                 BundleDownloadBar(bundle: model.bundle, showsStartButton: false)
             }
         }
@@ -351,7 +433,7 @@ struct VoiceGenView: View {
 
     private var modelChooser: some View {
         MediaModelChooser.pane(
-            all: AudioModelPreset.all,
+            all: AudioModelPreset.allIncludingVoiceOnly,
             onThisMac: CustomMediaModels.audioPresets(from: server.allModels),
             // "speech", not "audio": see ModelInfo.lanAdvertises — a peer's
             // music model advertises "audio" too.
@@ -385,19 +467,12 @@ struct VoiceGenView: View {
                                 Button { clipPlayer.stop() } label: { Image(systemName: "stop.circle.fill") }
                                     .buttonStyle(.borderless).help("Stop preview")
                             } else {
-                                Button { playReference(url) } label: { Image(systemName: "play.circle") }
+                                Button { play(url.path) } label: { Image(systemName: "play.circle") }
                                     .buttonStyle(.borderless).help("Preview reference")
                             }
                             Button { clearReference() } label: { Image(systemName: "xmark.circle.fill") }
                                 .buttonStyle(.borderless).foregroundStyle(.secondary).help("Clear reference")
                         }
-                        // In the well with the clip it describes, not under it.
-                        Text("Transcript of reference (optional)").font(.app(.rowTitle))
-                            .padding(.top, 6)
-                        TextField("", text: $refText,
-                                  prompt: Text("Optional — the reference audio alone clones the voice"))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.app(.caption))
                     }
                 }
             } else if recorder.isRecording {
@@ -455,23 +530,6 @@ struct VoiceGenView: View {
         }
     }
 
-    private var advancedSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            FoldingSectionHeader(title: "Advanced options", isExpanded: $showAdvanced)
-            if showAdvanced {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Speed (\(String(format: "%.2fx", speed)))").font(.app(.caption))
-                    Slider(value: $speed, in: 0.5...2.0, step: 0.05)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Temperature (\(String(format: "%.2f", temperature)))").font(.app(.caption))
-                    Slider(value: $temperature, in: 0.1...1.5, step: 0.05)
-                    Text("Higher = more expressive and varied.").font(.app(.caption2)).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
     private var actionRow: some View {
         HStack {
             if service.isRunning {
@@ -485,7 +543,7 @@ struct VoiceGenView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: [.command])
-                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (lanModel == nil && !downloads.bundleReady(model.bundle)))
+                .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isModelReady)
             }
         }
     }
@@ -497,7 +555,7 @@ struct VoiceGenView: View {
                 switch service.phase {
                 case .idle:
                     ContentUnavailableView("No audio yet", systemImage: "waveform",
-                                           description: Text("Enter text, add a reference voice, and press Generate.").font(.app(.body)))
+                                           description: Text("Enter text and press Generate.").font(.app(.body)))
                 case .running(let step, let total, let message):
                     VStack(spacing: 12) {
                         LoadingModelsRow()
@@ -538,7 +596,7 @@ struct VoiceGenView: View {
                 .symbolEffect(.variableColor.iterative.dimInactiveLayers.reversing,
                               options: .repeat(.continuous), isActive: playing)
             Button {
-                playing ? clipPlayer.stop() : clipPlayer.play(path)
+                playing ? stopPlayback() : play(path)
             } label: {
                 Label(playing ? "Stop" : "Play", systemImage: playing ? "stop.fill" : "play.fill").font(.app(.body))
             }
@@ -623,11 +681,6 @@ struct VoiceGenView: View {
     private func clearReference() {
         if let url = refAudioURL { try? FileManager.default.removeItem(at: url) }
         refAudioURL = nil
-        refText = ""
-    }
-
-    private func playReference(_ url: URL) {
-        clipPlayer.play(url.path)
     }
 
     // MARK: - Sticky settings
@@ -636,11 +689,8 @@ struct VoiceGenView: View {
         let s = AudioGenSettings.load()
         model = s.resolvedModel(models: server.allModels)
         lanModel = LanPick.lanId(s.modelId)
-        speed = s.speed
-        temperature = s.temperature
         keepResident = s.keepResident
         text = s.text
-        refText = s.refText
         // The clip is a temp transcode; only restore it while it still exists.
         refAudioURL = s.refAudioPath.flatMap { FileManager.default.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil }
     }
@@ -650,11 +700,8 @@ struct VoiceGenView: View {
     private var stickySnapshot: AudioGenSettings {
         var s = AudioGenSettings()
         s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
-        s.speed = speed
-        s.temperature = temperature
         s.keepResident = keepResident
         s.text = text
-        s.refText = refText
         s.refAudioPath = refAudioURL?.path
         return s
     }
@@ -671,10 +718,8 @@ struct VoiceGenView: View {
         let req = AudioGenRequest(
             model: model,
             text: text,
+            voice: selectedVoice,
             refAudioPath: clones ? refAudioURL?.path : nil,
-            refText: clones ? refText : "",
-            speed: speed,
-            temperature: temperature,
             keepResident: keepResident,
             lanModelId: lanModel
         )

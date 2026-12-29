@@ -55,9 +55,11 @@ Two families share this endpoint (also available as `POST /v1/systemone`):
 - `instructions`: the question, in plain words. d1 requires it; Clef accepts a
   question without it, but always send it.
 - Clef accepts `images`, an array of base64 strings or image data URLs (up to
-  16). Remote image URLs, videos and `media_kwargs` are rejected. Its context
-  limit is 16,384 tokens: the state is truncated by default, preserving the
-  schema. Set `truncate: false` to reject an oversized state instead.
+  16). Remote image URLs, videos and `media_kwargs` are rejected. Clef allows
+  16,384 tokens for the full input unless the server or model limit is lower.
+  Set `max_length` to a positive integer to reduce this budget. Clef drops only
+  the end of the state and reports dropped tokens in `usage.truncated_tokens` when it does.
+  Set `truncate: false` to reject an oversized state instead.
 
 ## Response
 

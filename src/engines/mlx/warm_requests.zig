@@ -23,6 +23,7 @@ const Slot = @import("slot.zig").Slot;
 const chatPass = scheduler_mod.step.chatPass;
 const drainSideQueues = scheduler_mod.loop.drainSideQueues;
 const startup_work = @import("../../sdk/util/startup_work.zig");
+const load_requests = @import("runtime/load_requests.zig");
 
 /// A prompt of `len` synthetic ids and `gen` tokens generated from it. The ids are the start of sequence `base`,
 /// but for the last `own`: a request with some lands on what the one before it left in the cache, and forks.
@@ -463,8 +464,11 @@ fn start(sch: *Scheduler, w: *Idle) void {
             // Best effort: a width that fails compiles in the round that first verifies it, and must fail no request.
             const had_error = mlx.errorPending();
             if (w.entry.transformer) |xfm| xfm.sweepWidth(width) catch {};
+            if (!had_error and mlx.errorPending()) mlx.drainGpu();
+            const abort = load_requests.latchedLoadAbort(had_error) != null;
             mlx.dropLatchedErrorUnless(had_error);
             w.spent_ns += sw.read();
+            if (abort) return end(sch, w, false);
             w.step += 1;
         },
         .request => |i| {
@@ -823,4 +827,95 @@ test "stop: a warm-up still owed at shutdown is dropped unmarked" {
     stop(&f.sch);
     f.sch.warm_queue = .empty;
     try testing.expect(!served(f.marker));
+}
+
+// Bar: an idle sweep stops unmarked on GPU timeout, OOM, or context loss and drops its latch; non-fatal declines continue.
+test "an idle sweep aborts unmarked on GPU timeout, OOM, or context loss and clears its latch" {
+    const abi = @import("../../abi/plugin.zig");
+    const KVCache = @import("kv/cache.zig").KVCache;
+    const Transformer = @import("transformer.zig").Transformer;
+    const plugin_config = @import("plugin/config.zig");
+
+    var err_buf: [512]u8 = undefined;
+    defer _ = mlx.takeError(&err_buf);
+    defer mlx.resetGpuContextLostForTest();
+    _ = mlx.takeError(&err_buf);
+
+    const State = struct {
+        msg: ?[:0]const u8 = null,
+        fn forward(mp: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const st: *@This() = @ptrCast(@alignCast(mp));
+            if (st.msg) |m| mlx.latchErrorForTest(m);
+            return abi.Verdict.refuse(.failed, "injected sweep fault");
+        }
+    };
+    const table: abi.ModelTable = .{
+        .name = .of("warm_sweep_test"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = &State.forward,
+        .cache = undefined,
+        .weights = undefined,
+    };
+    var binding: plugin_config.Binding = .{ .table = &table };
+    var xfm: Transformer = undefined;
+    xfm.allocator = testing.allocator;
+    xfm.config = .{ .num_hidden_layers = 1, .hidden_size = 4, .plugin = &binding };
+    xfm.cache = try KVCache.init(testing.allocator, 1);
+    defer xfm.cache.deinit();
+    xfm.s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(xfm.s);
+    xfm.ssm_entries = null;
+    xfm.ssm_group = .{};
+    xfm.moe_seq_offset = 0;
+    xfm.capture_hidden = null;
+    xfm.vision_embeddings = null;
+    xfm.ane_prefill = null;
+    xfm.embedding_mode = false;
+    xfm.batched_kv_append_override = null;
+    var state: State = .{};
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = &state };
+    xfm.plugin = &bound;
+
+    const base = startup_work.pending();
+    var f: IdleFixture = .{ .tmp = undefined, .reg = undefined };
+    try f.init();
+    defer f.deinit();
+    f.entry.transformer = &xfm;
+    defer f.entry.transformer = null;
+
+    for ([_][:0]const u8{
+        "[METAL] Command buffer execution failed: Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout). at transforms.cpp:73",
+        "[METAL] Command buffer execution failed: Insufficient Memory. at transforms.cpp:73",
+        "[METAL] Command buffer execution failed: Ignored (for causing prior/excessive GPU errors) (00000004:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored). at array.cpp:352",
+    }) |msg| {
+        stop(&f.sch);
+        f.sch.warm_queue = .empty;
+        mlx.resetGpuContextLostForTest();
+        _ = mlx.takeError(&err_buf);
+        owe(&f.sch, f.entry, f.marker, 2, false);
+        state.msg = msg;
+        tick(&f.sch);
+        try testing.expectEqual(@as(usize, 0), f.sch.warm_queue.items.len);
+        try testing.expect(!served(f.marker));
+        try testing.expectEqual(base, startup_work.pending());
+        try testing.expect(!mlx.errorPending());
+    }
+
+    // Non-MLX decline and non-fatal MLX errors clear their latch and keep advancing.
+    mlx.resetGpuContextLostForTest();
+    owe(&f.sch, f.entry, f.marker, 2, false);
+    state.msg = null;
+    tick(&f.sch);
+    try testing.expectEqual(@as(usize, 1), f.sch.warm_queue.items.len);
+    try testing.expectEqual(@as(u32, 1), f.sch.warm_queue.items[0].step);
+    state.msg = "[matmul] Last dimension of first input must match.";
+    tick(&f.sch);
+    try testing.expectEqual(@as(usize, 1), f.sch.warm_queue.items.len);
+    try testing.expectEqual(@as(u32, 2), f.sch.warm_queue.items[0].step);
+    try testing.expect(!mlx.errorPending());
 }

@@ -8,6 +8,8 @@ const device T* xt = x + size_t(tok) * K;
 constexpr int KW2 = K / 16;
 constexpr int KG = K / GS;
 const bool sh = int(e) >= TOPK;
+// Shared rows read their own quant: a fold may bind banks stored wider than the routed ones.
+constexpr int SKG = K / SGS;
 const size_t row = sh ? size_t(int(e) - TOPK) * N + row0 : size_t(inds[size_t(tok) * TOPK + e]) * N + row0;
 const device uint32_t* gw = sh ? sg_q : wg_q;
 const device uint32_t* uw = sh ? su_q : wu_q;
@@ -25,10 +27,10 @@ for (int k = 0; k < K; k += 512) {
     for (int i = 0; i < 16; ++i) { xr[i] = float(xt[kk + i]); xs += xr[i]; }
     const int gi = kk / GS;
     for (int r = 0; r < ROWS; ++r) {
-      const size_t sg = (row + r) * KG + gi;
+      const size_t sg = (row + r) * (sh ? SKG : KG) + (sh ? kk / SGS : gi);
       const size_t c = (row + r) * KW2 + kk / 16;
-      const float dg = mlxserve_aff_dot16<BITS>(gw, c, xr);
-      const float du = mlxserve_aff_dot16<BITS>(uw, c, xr);
+      const float dg = sh ? mlxserve_aff_dot16<SBITS>(gw, c, xr) : mlxserve_aff_dot16<BITS>(gw, c, xr);
+      const float du = sh ? mlxserve_aff_dot16<SBITS>(uw, c, xr) : mlxserve_aff_dot16<BITS>(uw, c, xr);
       ag[r] += float(gsc[sg]) * dg + float(gbi[sg]) * xs;
       au[r] += float(usc[sg]) * du + float(ubi[sg]) * xs;
     }

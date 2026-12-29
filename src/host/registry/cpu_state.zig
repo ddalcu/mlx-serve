@@ -128,7 +128,15 @@ pub fn buildGgufStubCpuState(allocator: std.mem.Allocator, engine: gguf_meta.Eng
         .llama => ModelConfig{
             .model_type = "gguf",
             .weight_prefix = "model",
-            .head_dim = 128,
+            .vocab_size = 0,
+            .hidden_size = 0,
+            .intermediate_size = 0,
+            .num_hidden_layers = 0,
+            .num_attention_heads = 0,
+            .num_key_value_heads = 0,
+            .head_dim = 0,
+            .quant_bits = 0,
+            .quant_group_size = 0,
             .max_position_embeddings = ctx_size,
             .is_encoder_only = false,
         },
@@ -166,11 +174,20 @@ pub fn buildGgufStubCpuState(allocator: std.mem.Allocator, engine: gguf_meta.Eng
     return .{ .config = config, .tok = tok, .chat_config = cc };
 }
 
-test "buildGgufStubCpuState: the stub names its model_type and carries the context asked for" {
+test "buildGgufStubCpuState: the stub names its model_type and leaves unknown geometry zero" {
     const a = std.testing.allocator;
     var s = try buildGgufStubCpuState(a, .llama, 0);
     defer freeCpuState(a, &s);
     try std.testing.expectEqualStrings("gguf", s.config.model_type);
+    try std.testing.expectEqual(@as(u32, 0), s.config.vocab_size);
+    try std.testing.expectEqual(@as(u32, 0), s.config.hidden_size);
+    try std.testing.expectEqual(@as(u32, 0), s.config.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 0), s.config.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 0), s.config.num_attention_heads);
+    try std.testing.expectEqual(@as(u32, 0), s.config.num_key_value_heads);
+    try std.testing.expectEqual(@as(u32, 0), s.config.head_dim);
+    try std.testing.expectEqual(@as(u32, 0), s.config.quant_bits);
+    try std.testing.expectEqual(@as(u32, 0), s.config.quant_group_size);
     try std.testing.expectEqual(@as(u32, 0), s.config.max_position_embeddings);
     try std.testing.expect(s.gguf == null); // the route is attached by preloadGgufCpuState
     try std.testing.expectEqual(@as(usize, 0), s.chat_config.chat_template.len);

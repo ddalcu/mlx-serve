@@ -22,8 +22,9 @@ bad()  { echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
 [ -x ./zig-out/bin/mlx-serve ] || { echo "FAIL: build with -Doptimize=ReleaseFast first"; exit 1; }
 
 LOG=$(mktemp -t mlxerr.XXXXXX).log
+# Background warmup can consume the one-shot fault before the HTTP request.
 # Chunk 2, not 1, so real forward work precedes the fault.
-MLX_SERVE_DIAG=mlx-fault-chunk=2 ./zig-out/bin/mlx-serve serve --model "$MODEL" \
+MLX_SERVE_DIAG=mlx-fault-chunk=2 ./zig-out/bin/mlx-serve serve --no-warmup-eager --model "$MODEL" \
   --host 127.0.0.1 --port "$PORT" --log-level info > "$LOG" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
@@ -70,7 +71,7 @@ kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
 # The decode checkpoint: a decode-time failure used to finish 200 and become the next request's 503.
 echo "[4] an MLX error during DECODE fails that request, not the next one"
 LOG2=$(mktemp -t mlxerr2.XXXXXX).log
-MLX_SERVE_DIAG=mlx-fault-step=2 ./zig-out/bin/mlx-serve serve --model "$MODEL" \
+MLX_SERVE_DIAG=mlx-fault-step=2 ./zig-out/bin/mlx-serve serve --no-warmup-eager --model "$MODEL" \
   --host 127.0.0.1 --port "$PORT" --log-level info > "$LOG2" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
@@ -94,7 +95,7 @@ fi
 echo "[6] a decode-time MLX error on a STREAMING request sends the mapped SSE error"
 kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
 LOG3=$(mktemp -t mlxerr3.XXXXXX).log
-MLX_SERVE_DIAG=mlx-fault-step=2 ./zig-out/bin/mlx-serve serve --model "$MODEL" \
+MLX_SERVE_DIAG=mlx-fault-step=2 ./zig-out/bin/mlx-serve serve --no-warmup-eager --model "$MODEL" \
   --host 127.0.0.1 --port "$PORT" --log-level info > "$LOG3" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
@@ -153,7 +154,7 @@ fi
 echo "[7] a lost GPU context: every request is a named 503, /health says so, the process stays up"
 kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
 LOG7=$(mktemp -t mlxerr7.XXXXXX).log
-MLX_SERVE_DIAG=mlx-fault-step=2,mlx-fault-kind=cuda_lost ./zig-out/bin/mlx-serve serve --model "$MODEL" \
+MLX_SERVE_DIAG=mlx-fault-step=2,mlx-fault-kind=cuda_lost ./zig-out/bin/mlx-serve serve --no-warmup-eager --model "$MODEL" \
   --host 127.0.0.1 --port "$PORT" --log-level info > "$LOG7" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
@@ -174,5 +175,26 @@ N=$(grep -c 'GPU context lost' "$LOG7")
 [ "$N" = "1" ] && ok "the loss is logged once" || bad "the loss is logged $N times"
 
 kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
+
+echo "[8] Ollama returns the decode error, not a successful stop"
+for stream in true false; do
+  MLX_SERVE_DIAG=mlx-fault-step=5 ./zig-out/bin/mlx-serve serve --no-warmup-eager --model "$MODEL" \
+    --host 127.0.0.1 --port "$PORT" --log-level info > "$LOG.ollama" 2>&1 &
+  SRV=$!
+  srv_wait_health "$BASE" 120 1 "$SRV" || true
+  CODE=$(curl -sS -m 300 -o "$LOG.ndjson" -w '%{http_code}' -H 'content-type: application/json' \
+    -d '{"model":"mlx-serve","raw":true,"prompt":"Once upon a time in a distant land","stream":'"$stream"',"options":{"num_predict":32,"temperature":0}}' \
+    "$BASE/api/generate")
+  python3 - "$LOG.ndjson" "$stream" "$CODE" <<'PY' && ok "Ollama stream=$stream" || bad "Ollama stream=$stream: $(tail -c 300 "$LOG.ndjson")"
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1])]
+if sys.argv[2] == "true":
+    assert sys.argv[3] == "200" and len(rows) > 1 and all(row["done"] is False for row in rows[:-1])
+else:
+    assert sys.argv[3] == "503" and len(rows) == 1
+assert "ran out of GPU memory" in rows[-1]["error"]
+PY
+  kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
+done
 echo "---- $PASS passed, $FAIL failed ----"
 [ "$FAIL" -eq 0 ]

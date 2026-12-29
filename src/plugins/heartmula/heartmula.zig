@@ -22,6 +22,8 @@ const embedding = @import("../../sdk/blocks/embedding.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
 const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const qmv_cuda = @import("../../sdk/blocks/qmm/qmv_cuda.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
 const device = @import("../../mlx/device.zig");
 const rope_scaled = @import("../../sdk/blocks/rope/scaled.zig");
 const lower_table = @import("lower_table.zig");
@@ -58,6 +60,10 @@ const HOP_SAMPLES: usize = 1228800;
 const OVLP_SAMPLES: usize = WIN_SAMPLES - HOP_SAMPLES;
 /// Frames between host reads of the codes (the EOS check); the frames between ride the GPU unsynced.
 const EOS_POLL: usize = 8;
+/// Frames left in flight while the older ones are read: a read of the newest frame drained the GPU's queue
+/// every EOS_POLL frames (0.5 s of a 60 s song on an RTX 5060 Ti). A song can run this many frames past its
+/// EOS before the host sees it; those frames are dropped, so the codes kept are the same.
+const POLL_LAG: usize = EOS_POLL;
 
 // ════════════════════════════════════════════════════════════════════════
 // Config
@@ -339,7 +345,8 @@ fn project(parent: *Graph, l: *const Linear, x: A) !A {
     var g = parent.scope();
     defer g.deinit();
     const y = if (l.scales) |sca|
-        try g.qmm(x, l.w, sca, l.biases, @intCast(l.group_size), @intCast(l.bits))
+        // The CFG batch is 2 rows: on CUDA the rows kernel reads each weight once where stock qmm tiles.
+        if (try qmv_cuda.qmm(x, l.w, sca, l.biases, l.bits, l.group_size, g.s)) |r| try g.adopt(r) else try g.qmm(x, l.w, sca, l.biases, @intCast(l.group_size), @intCast(l.bits))
     else
         try g.matmul(x, try g.transpose(l.w, &.{ 1, 0 }));
     return parent.keep(if (l.bias) |b| try g.add(y, b) else y);
@@ -538,9 +545,12 @@ const Block = struct {
     gu: Linear,
     down: Linear,
     w8: [4]?w8a8.Weight = @splat(null),
+    /// MXFP8 copies of qkv, o, gu, down for the CUDA `--w8a8` route; the dense weights are not kept.
+    mx: [4]?mxfp8.Weight = @splat(null),
 
     fn deinit(self: *Block) void {
         for (&self.w8) |*q| if (q.*) |*x| x.deinit();
+        for (&self.mx) |*q| if (q.*) |*x| x.deinit();
     }
 
     /// Reads block `i` of `base`'s stack from `w` and releases the originals it joined or converted.
@@ -570,6 +580,12 @@ const Block = struct {
             self.w8[2] = try w8a8.Weight.interleave(&part[3], &part[4], g.s);
             self.w8[3] = try w8a8.Weight.fromDense(d[6], g.s);
             for ([_]*Linear{ &self.qkv, &self.o, &self.gu, &self.down }, &self.w8) |l, *q| l.* = .{ .w = .{ .ctx = null }, .w8 = &q.*.? };
+        } else if (mxfp8.enabled() and mx8Fits(d)) {
+            self.mx[0] = try mx8Join(d[0..3], g.s);
+            self.mx[1] = try mxfp8.Weight.fromDense(d[3], g.s);
+            self.mx[2] = try mx8Join(d[4..6], g.s);
+            self.mx[3] = try mxfp8.Weight.fromDense(d[6], g.s);
+            for ([_]*Linear{ &self.qkv, &self.o, &self.gu, &self.down }) |l| l.* = .{ .w = .{ .ctx = null } };
         } else {
             self.qkv = .{ .w = try joinRows(g, d[0..3]) };
             self.gu = .{ .w = try joinRows(g, d[4..6]) };
@@ -580,6 +596,24 @@ const Block = struct {
         inline for (names) |n| w.remove(try std.fmt.bufPrint(&buf, e ++ n ++ ".weight", .{i}));
     }
 };
+
+fn mx8Fits(d: anytype) bool {
+    for (d) |x| {
+        const sh = ops.shape(x);
+        if (!mxfp8.eligible(@intCast(sh[0]), @intCast(sh[1]))) return false;
+    }
+    return true;
+}
+
+/// `parts` stacked along their rows, straight into an MXFP8 weight (the joined bf16 is transient).
+fn mx8Join(parts: []const A, s: S) !mxfp8.Weight {
+    const vec = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+    return mxfp8.Weight.fromDense(cat, s);
+}
 
 /// `parts` stacked along their rows into one evaluated matrix.
 fn joinRows(g: *Graph, parts: []const A) !A {
@@ -674,6 +708,7 @@ const Codec = struct {
             errdefer freeBlocks(a, blocks, loaded);
             for (blocks, 0..) |*b, i| {
                 b.w8 = @splat(null);
+                b.mx = @splat(null);
                 try b.load(g, w, bp, i, dt);
                 loaded += 1;
             }
@@ -769,24 +804,25 @@ const Codec = struct {
         var g = parent.scope();
         defer g.deinit();
         const d = st.heads * st.hd;
-        const y = try project(&g, &b.qkv, n);
+        const y = if (b.mx[0]) |*m| try g.adopt(try mxfp8.forward(n, m, g.s)) else try project(&g, &b.qkv, n);
         const q = try rope(&g, try g.splitHeads(try g.sliceAxis(y, 2, 0, d), st.heads, st.hd), st.hd);
         const k = try rope(&g, try g.splitHeads(try g.sliceAxis(y, 2, d, 2 * d), st.heads, st.hd), st.hd);
         const v = try g.splitHeads(try g.sliceAxis(y, 2, 2 * d, 3 * d), st.heads, st.hd);
         const o = try g.sdpa(q, k, v, 1.0 / @sqrt(@as(f32, @floatFromInt(st.hd))), .none);
-        return parent.keep(try project(&g, &b.o, try g.mergeHeads(o)));
+        const merged = try g.mergeHeads(o);
+        return parent.keep(if (b.mx[1]) |*m| try g.adopt(try mxfp8.forward(merged, m, g.s)) else try project(&g, &b.o, merged));
     }
 
     fn mlp(parent: *Graph, b: *const Block, n: A) !A {
         var g = parent.scope();
         defer g.deinit();
         const act = if (b.gu.w8) |q| try g.adopt(try w8a8.forwardSwiglu(n, q, g.s)) else blk: {
-            const both = try project(&g, &b.gu, n);
+            const both = if (b.mx[2]) |*m| try g.adopt(try mxfp8.forward(n, m, g.s)) else try project(&g, &b.gu, n);
             if (try fused_act.swigluJoined(g.s, both)) |y| break :blk try g.adopt(y);
             const f = @divExact(ops.shape(both)[2], 2);
             break :blk try g.mul(try g.silu(try g.sliceAxis(both, 2, 0, f)), try g.sliceAxis(both, 2, f, 2 * f));
         };
-        return parent.keep(try project(&g, &b.down, act));
+        return parent.keep(if (b.mx[3]) |*m| try g.adopt(try mxfp8.forward(act, m, g.s)) else try project(&g, &b.down, act));
     }
 
     /// One stack's blocks over rows [S, D], then the final modulated LayerNorm. The residual stream stays [S, D]
@@ -1189,8 +1225,10 @@ pub const Engine = struct {
             g.drop(h);
             h = next;
             try pending.append(a, codes);
-            if (pending.items.len == EOS_POLL or i + 1 == max_frames) {
-                for (pending.items) |pc| {
+            const last = i + 1 == max_frames;
+            if (pending.items.len == EOS_POLL + POLL_LAG or last) {
+                const n = if (last) pending.items.len else EOS_POLL;
+                for (pending.items[0..n]) |pc| {
                     const host = try readCodes(pc);
                     // the prompt's frame is never checked (the reference appends it unconditionally)
                     if (out.items.len > 0 and endsSong(host, self.cfg.audio_eos_id)) {
@@ -1199,8 +1237,10 @@ pub const Engine = struct {
                     }
                     try out.append(a, host);
                 }
-                for (pending.items) |pc| g.drop(pc);
-                pending.clearRetainingCapacity();
+                const used = if (done) pending.items.len else n;
+                for (pending.items[0..used]) |pc| g.drop(pc);
+                std.mem.copyForwards(A, pending.items[0 .. pending.items.len - used], pending.items[used..]);
+                pending.shrinkRetainingCapacity(pending.items.len - used);
             }
         }
         if (progress) |pr| pr.emit("song", @intCast(out.items.len * FRAME_MS / 1000), 0);

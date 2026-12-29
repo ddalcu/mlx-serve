@@ -38,6 +38,7 @@ struct BenchmarkView: View {
     @AppStorage("benchmarkNote") private var note = ""
     /// The model to benchmark, by path. Empty = follow the tray's selection.
     @State private var pickedModelPath = ""
+    @State private var pickedGLP: GLPVariant?
     @State private var loadingModel = false
     @State private var modelSettings: ModelSettingsRequest?
     @State private var confirmingClear = false
@@ -113,6 +114,9 @@ struct BenchmarkView: View {
         // the card sat on "Reading settings…" against a running server.
         .task(id: settingsRefreshKey) { await refreshSettings() }
         // Load on pick so the settings card shows what a run will measure.
+        .onChange(of: pickedModel?.glpVariant(in: server.allModels)) { _, available in
+            if available != pickedGLP { pickedGLP = nil }
+        }
         .onChange(of: pickedModelPath) { old, new in
             guard !old.isEmpty, !new.isEmpty, !isRunning else { return }
             Task { await loadPick() }
@@ -165,6 +169,21 @@ struct BenchmarkView: View {
     private var contextLength: Int? { server.residentChatModel?.contextLength }
 
     private var pickableModels: [LocalModel] { appState.localModels.filter { $0.isChatPickable } }
+
+    private var modelSelection: Binding<String> {
+        Binding(get: { pickedGLP?.tag ?? pickedModelPath }, set: { tag in
+            switch ChatModelSelection.action(for: tag) {
+            case .selectLocal(let path):
+                pickedGLP = nil
+                pickedModelPath = path
+            case .selectGLP(let path):
+                guard let variant = pickableModels.first(where: { $0.path == path })?.glpVariant(in: server.allModels) else { return }
+                pickedGLP = variant
+                pickedModelPath = path
+            case .selectLan: break
+            }
+        })
+    }
 
     private var pickedModel: LocalModel? {
         pickableModels.first { $0.path == pickedModelPath }
@@ -224,9 +243,12 @@ struct BenchmarkView: View {
                     } else {
                         HStack(spacing: 6) {
                             if loadingModel { ProgressView().controlSize(.small) }
-                            Picker("Model", selection: $pickedModelPath) {
+                            Picker("Model", selection: modelSelection) {
                                 ForEach(pickableModels) { model in
                                     Text(model.name).font(.app(.body)).tag(model.path)
+                                    if let variant = model.glpVariant(in: server.allModels) {
+                                        Text(verbatim: model.name + "+glp").font(.app(.body)).tag(variant.tag)
+                                    }
                                 }
                             }
                             .labelsHidden()
@@ -727,6 +749,7 @@ struct BenchmarkView: View {
         lastResults = []
         defer { isRunning = false }
 
+        let variant = pickedGLP
         guard let resident = await loadPickedModel() else {
             runError = L10n.text("The model could not be loaded. Check the server log.")
             return
@@ -736,7 +759,16 @@ struct BenchmarkView: View {
                                    ContextSizeDisplay.formatTokens(have), ContextSizeDisplay.formatTokens(need))
             return
         }
-        let model = resident.name
+        let model: String
+        if let variant {
+            guard let id = variant.benchmarkID(resident: resident) else {
+                runError = L10n.text("GLP steering is no longer available for this model.")
+                return
+            }
+            model = id
+        } else {
+            model = resident.name
+        }
         await refreshSettings()
 
         let results = await runner.run(ladder: ladder, modelId: model, port: server.port,

@@ -1,28 +1,17 @@
-//! Configure-time facts every graph reads: the version stamps and engine pins checked into the tree, the macOS SDK and
-//! webp the macOS graph links, and the checks that a staged dependency is there before anything compiles.
+//! Configure-time facts every graph reads: the version stamps and engine pins checked into the tree, the macOS SDK the
+//! macOS graph links, and the checks that a staged dependency is there before anything compiles.
 
 const std = @import("std");
 
-/// Where the macOS graph finds the SDK's frameworks and webp.
+/// Where the macOS graph finds the SDK's frameworks.
 pub const Host = struct {
     /// The macOS SDK's frameworks dir: setting any non-default target field disables Zig's native SDK detection.
     frameworks: ?[]const u8,
-    /// `-Dwebp-prefix`: a copy of webp's include/ and lib/ (a box without Homebrew), else null.
-    webp_prefix: ?[]const u8,
-    /// webp's prefix: the copy, else Homebrew's.
-    brew_prefix: []const u8,
 
-    /// Resolves the SDK and webp, and on a macOS target checks webp's version and the staged mlx before any step runs.
+    /// Resolves the SDK, and on a macOS target checks the staged mlx before any step runs.
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget) Host {
-        const frameworks = macosFrameworks(b, target);
-        // Unset: Homebrew's prefix, its version read from `brew`. Set: a directory holding a copy of the formula's
-        // include/ and lib/, its version read from the copy's lib/pkgconfig.
-        const webp_prefix = b.option([]const u8, "webp-prefix", "Directory holding a copy of webp's include/ and lib/ (unset: Homebrew)");
-        if (target.result.os.tag == .macos) {
-            if (webp_prefix) |dir| verifyCopiedDeps(b, dir) else verifyBrewDeps(b);
-            verifyMlxStage(b);
-        }
-        return .{ .frameworks = frameworks, .webp_prefix = webp_prefix, .brew_prefix = webp_prefix orelse "/opt/homebrew" };
+        if (target.result.os.tag == .macos) verifyMlxStage(b);
+        return .{ .frameworks = macosFrameworks(b, target) };
     }
 };
 
@@ -58,10 +47,83 @@ pub fn readLlamaTag(b: *std.Build) ?[]const u8 {
     return if (trimmed.len == 0) null else b.dupe(trimmed);
 }
 
-/// `CFBundleShortVersionString` out of the checked-in app/Info.plist — the one
-/// place the current CalVer is committed (app/build.sh stamps it on every real
-/// build). Read at configure time so a plain `zig build` reports the same
-/// version the last shipped build did, instead of a made-up literal.
+/// Benchmarks need to distinguish commits between releases. Keep the revision in the
+/// CLI and startup logs so API clients and plugin kit filenames retain the release number.
+pub const Version = struct {
+    release: []const u8,
+    // Null for a stamped build, empty for source without Git metadata.
+    revision: ?[]const u8 = null,
+
+    pub fn resolve(b: *std.Build) Version {
+        if (b.option([]const u8, "version", "Version string")) |v| return .{ .release = v };
+
+        // Git tags, HEAD and tracked edits can change between incremental builds.
+        b.graph.poisonCache();
+        const fallback = readAppVersion(b) orelse "0.0.0-dev";
+        const root = buildRootHandle(b);
+        // An unpacked source archive can itself be inside someone else's repository.
+        root.access(b.graph.io, ".git", .{}) catch return .{ .release = fallback, .revision = "" };
+
+        // Match scripts/dev-version.sh. Git's * also matches letters and extra dots,
+        // so exclude those tags before Git chooses the nearest release.
+        const opts: std.Build.RunOptions = .{ .cwd = .{ .dir = root }, .stderr_behavior = .ignore };
+        const describe = b.runFallible(&.{
+            "git",       "describe",
+            "--tags",    "--long",
+            "--always",  "--abbrev=12",
+            "--match",   "v[0-9]*.[0-9]*.[0-9]*",
+            "--exclude", "v*[!0-9.]*",
+            "--exclude", "*.*.*.*",
+        }, opts);
+        const label = switch (describe) {
+            .success => |out| std.mem.trim(u8, out, " \t\r\n"),
+            else => return .{ .release = fallback, .revision = "" },
+        };
+
+        // build-mlx.sh patches the pinned submodules in place. A different pin still counts as an edit.
+        const diff = b.runFallible(&.{ "git", "diff", "--quiet", "--ignore-submodules=dirty", "HEAD", "--" }, opts);
+        const state: []const u8 = switch (diff) {
+            .success => "",
+            .bad_exit_code => |code| if (code == 1) "-dirty" else "-unknown",
+            else => "-unknown",
+        };
+
+        return fromGitDescription(b.fmt("{s}{s}", .{ label, state }), fallback);
+    }
+
+    // --long gives vYY.M.N-<distance>-g<sha> even at a tag. Without a tag, --always gives just <sha>.
+    fn fromGitDescription(description: []const u8, fallback: []const u8) Version {
+        const tag_and_distance, const revision = std.mem.cut(u8, description, "-g") orelse
+            return .{ .release = fallback, .revision = description };
+        return .{ .release = std.mem.sliceTo(tag_and_distance[1..], '-'), .revision = revision };
+    }
+
+    pub fn addDisplay(self: Version, b: *std.Build, exe: *std.Build.Module) void {
+        const opts = b.addOptions();
+        opts.addOption([]const u8, "value", self.display(b));
+        exe.addOptions("cli_version", opts);
+    }
+
+    pub fn display(self: Version, b: *std.Build) []const u8 {
+        const rev = self.revision orelse return self.release;
+        if (rev.len == 0) return b.fmt("{s} (source)", .{self.release});
+        return b.fmt("{s} (source {s})", .{ self.release, rev });
+    }
+};
+
+/// Only the host prints the source revision. Keep it out of the engine and plugin object cache keys.
+pub fn copyUnitImports(unit: *std.Build.Module, exe: *std.Build.Module, root: []const u8) void {
+    var it = exe.import_table.iterator();
+    while (it.next()) |e| {
+        const name = e.key_ptr.*;
+        if (std.mem.eql(u8, name, "cli_version") and !std.mem.eql(u8, root, "src/host_unit.zig")) continue;
+        unit.addImport(name, if (e.value_ptr.* == exe) unit else e.value_ptr.*);
+    }
+}
+
+/// The checked-in app/Info.plist supplies CFBundleShortVersionString as a fallback
+/// when Git cannot identify a release tag. Packaging stamps only the bundle copy,
+/// so the checked-in version can lag behind the latest release.
 pub fn readAppVersion(b: *std.Build) ?[]const u8 {
     const bytes = buildRootHandle(b).readFileAlloc(
         b.graph.io,
@@ -169,7 +231,7 @@ fn wireId(marks: [][]const u8) !i32 {
 }
 
 /// Configure-time check that scripts/build-mlx.sh has staged the pinned
-/// mlx/mlx-c build. Mirrors verifyBrewDeps: fail loudly with the fix, never
+/// mlx/mlx-c build. Fail loudly with the fix, never
 /// let the linker produce a confusing -lmlxc error (or silently pick up a
 /// leftover brew copy from /opt/homebrew/lib).
 fn verifyMlxStage(b: *std.Build) void {
@@ -269,85 +331,6 @@ fn staleStageInput(stamp: []const u8, inputs: []const StageInput) ?struct { inpu
     return null;
 }
 
-/// A Homebrew formula the macOS graph links: its name, the pkg-config file and header a copied prefix must hold, and
-/// the version floor.
-const BrewDep = struct { name: []const u8, pc: []const u8, header: []const u8, min: std.SemanticVersion };
-
-const required_brew_deps = [_]BrewDep{
-    // mlx + mlx-c are NOT brew deps anymore: they are pinned submodules built
-    // by scripts/build-mlx.sh (see addMlxLib) so the NAX kernels ship enabled.
-    .{ .name = "webp", .pc = "libwebp", .header = "webp/decode.h", .min = .{ .major = 1, .minor = 6, .patch = 0 } },
-};
-
-/// `-Dwebp-prefix=<dir>`: the copy must hold each dependency's header and its pkg-config file, whose `Version:` line
-/// meets the same floor the Homebrew check applies.
-fn verifyCopiedDeps(b: *std.Build, dir: []const u8) void {
-    for (required_brew_deps) |dep| {
-        const header = b.fmt("{s}/include/{s}", .{ dir, dep.header });
-        std.Io.Dir.cwd().access(b.graph.io, header, .{}) catch {
-            std.debug.print("\n[mlx-serve] -Dwebp-prefix={s}: {s} not found\n\n", .{ dir, header });
-            std.process.exit(1);
-        };
-        const pc_path = b.fmt("{s}/lib/pkgconfig/{s}.pc", .{ dir, dep.pc });
-        const pc = std.Io.Dir.cwd().readFileAlloc(b.graph.io, pc_path, b.allocator, .limited(16 * 1024)) catch {
-            std.debug.print("\n[mlx-serve] -Dwebp-prefix={s}: {s} not found (the copy must include lib/pkgconfig)\n\n", .{ dir, pc_path });
-            std.process.exit(1);
-        };
-        var ver_str: ?[]const u8 = null;
-        var lines = std.mem.splitScalar(u8, pc, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "Version:")) ver_str = std.mem.trim(u8, line["Version:".len..], " \t\r");
-        }
-        const have = std.SemanticVersion.parse(ver_str orelse "") catch {
-            std.debug.print("[mlx-serve] cannot read '{s}' version from {s}\n", .{ dep.name, pc_path });
-            std.process.exit(1);
-        };
-        if (have.order(dep.min) == .lt) {
-            std.debug.print(
-                "\n[mlx-serve] -Dwebp-prefix={s}: '{s}' is {d}.{d}.{d}; need >= {d}.{d}.{d}\n\n",
-                .{ dir, dep.name, have.major, have.minor, have.patch, dep.min.major, dep.min.minor, dep.min.patch },
-            );
-            std.process.exit(1);
-        }
-    }
-}
-
-fn verifyBrewDeps(b: *std.Build) void {
-    for (required_brew_deps) |dep| {
-        var code: u8 = undefined;
-        const stdout = b.runAllowFail(
-            &.{ "brew", "list", "--versions", dep.name },
-            &code,
-            .inherit,
-        ) catch {
-            std.debug.print(
-                "\n[mlx-serve] missing Homebrew dependency '{s}' (>= {d}.{d}.{d}). Install with: brew install webp\n\n",
-                .{ dep.name, dep.min.major, dep.min.minor, dep.min.patch },
-            );
-            std.process.exit(1);
-        };
-        const trimmed = std.mem.trim(u8, stdout, " \n\r\t");
-        const space = std.mem.indexOfScalar(u8, trimmed, ' ') orelse {
-            std.debug.print("[mlx-serve] cannot parse `brew list --versions {s}` output: {s}\n", .{ dep.name, trimmed });
-            std.process.exit(1);
-        };
-        var ver_str = trimmed[space + 1 ..];
-        // Strip Homebrew revision suffix (e.g., "0.6.0_2" -> "0.6.0").
-        if (std.mem.indexOfScalar(u8, ver_str, '_')) |us| ver_str = ver_str[0..us];
-        const have = std.SemanticVersion.parse(ver_str) catch {
-            std.debug.print("[mlx-serve] cannot parse '{s}' version '{s}'\n", .{ dep.name, ver_str });
-            std.process.exit(1);
-        };
-        if (have.order(dep.min) == .lt) {
-            std.debug.print(
-                "\n[mlx-serve] Homebrew '{s}' is {d}.{d}.{d}; need >= {d}.{d}.{d}. Run: brew upgrade {s}\n\n",
-                .{ dep.name, have.major, have.minor, have.patch, dep.min.major, dep.min.minor, dep.min.patch, dep.name },
-            );
-            std.process.exit(1);
-        }
-    }
-}
-
 test "build config: wire identity hashes the sorted marks with one newline between names" {
     var marks = [_][]const u8{ "step-2", "alpha" };
     const one = try wireId(marks[0..1]);
@@ -417,4 +400,14 @@ test "ReleaseFast test binaries strip by default and respect explicit symbols" {
     try std.testing.expectEqual(true, testStrip(.fast, null).?);
     try std.testing.expectEqual(false, testStrip(.fast, false).?);
     try std.testing.expectEqual(null, testStrip(.safe, null));
+}
+
+test "build config: source revisions stay out of the release used by the API and plugin kit" {
+    const tagged = Version.fromGitDescription("v26.12.6-12-g123456abcdef-dirty", "26.11.4");
+    try std.testing.expectEqualStrings("26.12.6", tagged.release);
+    try std.testing.expectEqualStrings("123456abcdef-dirty", tagged.revision.?);
+
+    const untagged = Version.fromGitDescription("123456abcdef", "26.11.4");
+    try std.testing.expectEqualStrings("26.11.4", untagged.release);
+    try std.testing.expectEqualStrings("123456abcdef", untagged.revision.?);
 }

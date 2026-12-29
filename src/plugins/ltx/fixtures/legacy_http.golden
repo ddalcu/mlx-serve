@@ -1,27 +1,24 @@
-== video 0 147664 34c59af57649a361f40956a672e0fde622187937616955879df7b4e36205605b
-== video 1 147957 5de89fc048f201a557b785d4c8c57934712e7e180a663dfc4ccb8a1248ddfe0b
-== video 2 165 2d1c9bed6f376354526f6ec31082ef8b72efc2832cd9bdc6ce7a7da3cf17fbd5
+== video 0 147632 afbdb676a44585effde9d22a22def7ee86c995f96436747a0c79f1a326dc6c5f
+== video 1 147925 26ee9faf79065e4aa06f874ec0cdfb6d88a361664ecf02093b768549fe7d38f4
+== video 2 133 cb755581a65b1f4ca25b7dd142856d1971f3e0706dba948fd32060679fdc1e31
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 40
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"missing 'prompt'"}}
-== video 3 256 7de5169f80c718ba0210251eeaeb84dccbbfbdf5fdd74271ee6517901897c3c6
+== video 3 224 1c09fbe11cec27018fe39325acfb58520fc98686d005da4a525d5c3ed360bbb6
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 130
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"two-stage pipelines require vae_encoder.safetensors (latent statistics) — download it into the model dir"}}
-== video 4 277 d7276bce78684ad5e3d538950dbb0be48ee7a4f85bd99b7ca2ad202af1b228ff
+== video 4 245 ef762422bcf92646af3cdb507f3cf91bd110afa32ad7331f97bfbc4e0d0b07e4
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 151
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"'decoder':\"diffusion\" requires vae_diffusion_decoder.safetensors — the 8-bit LTX-2.5 pack ships it, the 4-bit pack does not"}}
 == row 685 ab485a0e5e3580b8777b168d721bf51845c4d59b5bf683d540100f6662a906a4

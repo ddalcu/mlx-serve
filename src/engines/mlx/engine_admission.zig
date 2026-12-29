@@ -41,6 +41,7 @@ fn admit(model: *const anyopaque, keep: abi.Str, prompt: abi.Span(u32), max_toke
     const kv: ?KVQuantConfig = switch (kv_bits) {
         abi.kv_configured => null,
         0 => .dense,
+        9 => KVQuantConfig.symI8(),
         else => .affine(kv_bits),
     };
     return admit_mod.admitPrompt(config(model), abi.items(u8, keep), abi.items(u32, prompt), max_tokens, kv, mtp, media_bytes, out);

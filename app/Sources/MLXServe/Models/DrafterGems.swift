@@ -38,6 +38,8 @@ enum DrafterGems {
     static let qwen38DFlash2Repo = "z-lab/Qwen3.8-27B-DFlash2"
     static let glmDFlash2Repo = "incoai/GLM-5.3-Flash-DFlash2"
     static let museAssistantRepo = "meta-models/Muse-Glimmer-30B-assistant"
+    /// Meta's DFlash2 assistant for the 1.5 trunk; the 1.0 assistant above drafts the 1.0 trunk.
+    static let muse15AssistantRepo = "meta-models/Muse-Glimmer-1.5-30B-assistant"
     /// Separate-repo DSpark drafters, by the base-name prefix of the model they draft for.
     static let dsparkRepos: [String: (repo: String, sizeGB: Double)] = [
         "lfm2.5-2.6b": ("LiquidAI/LFM2.5-2.6B-DSpark", 0.66),
@@ -69,6 +71,8 @@ enum DrafterGems {
             out.append(DrafterGem(kind: .packDrafter, repo: repoId, subfolder: packDrafterFolder, sizeGB: packGB))
         } else if base.contains("glm-5.3-flash") {
             out.append(DrafterGem(kind: .dflash2, repo: glmDFlash2Repo, subfolder: nil, sizeGB: 2.34))
+        } else if base.contains("muse-glimmer-1.5") {
+            out.append(DrafterGem(kind: .museAssistant, repo: muse15AssistantRepo, subfolder: nil, sizeGB: 5.54))
         } else if base.contains("muse-glimmer") {
             out.append(DrafterGem(kind: .museAssistant, repo: museAssistantRepo, subfolder: nil, sizeGB: 5.11))
         } else if let gem = dsparkRepos.first(where: { base.hasPrefix($0.key) })?.value {

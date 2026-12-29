@@ -52,4 +52,11 @@ final class GlpControlTests: XCTestCase {
         XCTAssertEqual(ModelSettingsApply.glpBrowseURL.absoluteString,
                        "https://huggingface.co/models?library=gguf&sort=created&search=glp")
     }
+
+    func testChangingAnUnloadedVectorRefreshesThePickerWithoutLoadingWeights() {
+        XCTAssertEqual(ModelSettingsApply.plan(serverRunning: true, loaded: false, isStartupModel: false,
+                                               glpChanged: true), .refresh)
+        XCTAssertEqual(ModelSettingsApply.plan(serverRunning: false, loaded: false, isStartupModel: false,
+                                               glpChanged: true), .saveOnly)
+    }
 }

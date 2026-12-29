@@ -8,17 +8,17 @@ dense trunk (`plugins/qwen3`) parsed from `thinker_config.text_config`, the quan
 - The audio tower (`audio_tower.zig`), the transcription flow and the aligner (`forced_align.zig`) stay the engine's.
   They read the trunk through the shell. The aligner reads hidden rows (`skip_lm_head`) and the head that
   `trunk_weight` lends the shell (`lmHeadForDraft`).
-- Proof (`proof_test.zig`): served through the driver vs the legacy shell, 4-bit: audio rows spliced across a chunk
+- Proof (`proof_test.zig`): served through the driver, 4-bit: audio rows spliced across a chunk
   boundary, the aligner's hidden-row + head read.
 - Parse declines a thinker trunk other than qwen3 and everything the qwen3 parse declines.
 
-## Rules (from root AGENTS.md)
+## Rules
 - A placeholder id the splice mask does not name never reaches the prompt; an id of 0 is UNSET, never token 0
   (audio-only Qwen3-ASR heard silence).
 - The aligner shares the root `model_type`; the thinker's `qwen3_forced_aligner` is the tell (capability
   `alignment`, loaded when a request asks for times, never a route of its own).
 
-## The row from the root architecture table
+## Model facts
 
 Qwen3-ASR (mlx-audio layout, `thinker_config` nesting): a plain `qwen3` trunk + audio tower whose rows splice at
 `<|audio_pad|>`; serves `/v1/audio/transcriptions` only (no chat template, not chat-pickable). Its forced aligner

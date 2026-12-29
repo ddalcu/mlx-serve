@@ -6,6 +6,7 @@ const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const bases_run = @import("../../sdk/bases/run.zig");
 const host = @import("../../sdk/bases/kda_hybrid/host.zig");
 const fwd = @import("table_forward.zig");
 const head = @import("head.zig");
@@ -86,7 +87,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         if (f.rows != 1 or f.tokens.len != f.caches.len or f.positions.len != f.caches.len) return Verdict.refuse(.unsupported, "glm5_next: batched rows take one host token per slot");
         if (f.capture_layers.len > 0 or f.media.ctx != null) return Verdict.refuse(.unsupported, "glm5_next: no captures or media on batched rows");
         batched(m, ops, f, out) catch |e| {
-            host.clear(out, 0);
+            bases_run.clearForwardOut(out, 0);
             return Verdict.named(.failed, @errorName(e));
         };
         return host.settleBank(m, f, out);

@@ -21,6 +21,7 @@ pub const BatchVerdict = @import("../../../host/gpu_thread/scheduler.zig").Batch
 /// Does the loaded model's config batch at all? The arch half of `batchVerdict`,
 /// shared with `/props`, `/v1/models` and the serve-mode startup line.
 pub fn configBatchesDecode(cfg: *const model_mod.ModelConfig) bool {
+    if (cfg.dist_tensor_slots) |limit| return limit > 1;
     return modelBatchable(cfg) or cfg.supportsBatchedGdnDecode();
 }
 
@@ -115,7 +116,7 @@ pub fn groupPadsKv(slot: *const Slot) bool {
 pub fn groupAttendsPerSlot(slot: *const Slot) bool {
     const cfg = slot.model.config orelse return true;
     if (!cfg.longCtxGated()) return true;
-    return device.naxAvailable() and slot.cache.config.scheme != .affine and transformer_mod.qsaBatchedGatherOn(1);
+    return device.naxAvailable() and !slot.cache.config.isQuant() and transformer_mod.qsaBatchedGatherOn(1);
 }
 
 /// The padding waste the whole group would pay; reported by the cap's log.
@@ -140,7 +141,7 @@ pub fn batchKvLenOfWith(cache: *const KVCache, cfg: ?*const model_mod.ModelConfi
     const c = cfg orelse return raw;
     if (!c.longCtxGated()) return raw;
     const gather_on = transformer_mod.qsaBatchedGatherOn(seq_len);
-    const is_quant = cache.config.scheme == .affine;
+    const is_quant = cache.config.isQuant();
     const min_kv: u32 = if (seq_len <= 1 and !is_quant and gather_on and device.naxAvailable())
         0
     else
@@ -185,7 +186,7 @@ pub fn modelBatchable(cfg: *const model_mod.ModelConfig) bool {
 /// admission bills the pack at 0, so a second slot's KV and transients would sit outside them.
 fn modelExclusiveDecode(model: *const model_registry_mod.LoadedModel) bool {
     const t = model.transformer orelse return false;
-    if (t.plugin) |b| if (b.dist_peer != null) return true;
+    if (t.plugin) |b| if (b.dist_peer) |p| return p.mode != .tensor or p.tensor_slots <= 1;
     if (t.config.plugin) |p| {
         if (p.parsed.caps.streamed_weights) return true;
         if (p.parsed.caps.slot_state) return false;
@@ -207,10 +208,9 @@ pub fn headExclusiveFor(
     return !head_released;
 }
 
-/// Per-SLOT exclusivity: the model's own bit, OR a slot that will drive a
-/// module-owned MTP head (qwen4: `Qwen4Mtp.cache` is one per model). Plain
-/// slots on the same model keep interleaving/batching beside it; two MTP
-/// slots serialize, until one of them releases the head.
+/// Per-SLOT exclusivity: the model's own bit, OR a slot that drives a
+/// module-owned MTP head (`head.moduleOwned()`); per-request heads (including
+/// Qwen4's `Qwen4MtpState`) batch freely across concurrent MTP slots.
 pub fn slotExclusiveDecode(slot: *const Slot) bool {
     const head = slot.model.mtp;
     return headExclusiveFor(
@@ -767,7 +767,7 @@ test "--no-batched-decode holds a plain slot single-flight, on and off the flag"
     try testing.expectEqual(@as(usize, 0), @import("../admission/pending.zig").admitPendingTick(&cand, &live, &out));
 }
 
-test "a pipeline rank-0 plugin stays exclusive via modelExclusiveDecode even with slot_state" {
+test "dist: tensor batch admission and startup require opt-in and pipelines stay exclusive" {
     const abi = @import("../../../abi/plugin.zig");
     const plugin_driver = @import("../plugin/driver.zig");
     var table: abi.ModelTable = undefined;
@@ -796,13 +796,38 @@ test "a pipeline rank-0 plugin stays exclusive via modelExclusiveDecode even wit
     try testing.expect(!xfm.ownsModuleDecodeState());
     try testing.expect(!slotExclusiveDecode(slot));
 
-    bound.dist_peer = @ptrFromInt(0x1000);
+    const dist = @import("../cluster/distributed.zig");
+    var peer: dist.Peer = .{ .link = undefined, .mode = .pipeline, .model = "test", .split = null };
+    bound.dist_peer = &peer;
     try testing.expect(xfm.ownsModuleDecodeState());
     try testing.expect(slotExclusiveDecode(slot));
 
     // Pipeline exclusivity must win even if a plugin declares `slot_state = true`.
-    binding.parsed.caps.slot_state = true;
+    binding.parsed.caps = .{ .slot_state = true, .batches_decode = true };
     try testing.expect(slotExclusiveDecode(slot));
+
+    peer.mode = .tensor;
+    lm.config = &xfm.config;
+    const pending = @import("../admission/pending.zig");
+    for ([_]bool{ false, true }) |enabled| {
+        binding.parsed.caps.tensor_batched = enabled;
+        peer.tensor_slots = dist.tensorSlots(binding.parsed.caps, 3);
+        xfm.config.dist_tensor_slots = peer.tensor_slots;
+        try testing.expectEqual(enabled, configBatchesDecode(&xfm.config));
+        const cand: [3]pending.AdmitCand = @splat(.{ .model = 1, .exclusive = slotSingleFlight(false, slot) });
+        var out: [3]usize = undefined;
+        try testing.expectEqual(if (enabled) @as(usize, 3) else 1, pending.admitPendingTick(&cand, &.{}, &out));
+        try testing.expect(slotSingleFlight(true, slot));
+    }
+    var sch: Scheduler = undefined;
+    bound.tensor_live = 3;
+    try testing.expect(pending.slotHoldsForMemory(&sch, slot));
+    binding.parsed.caps.verify_truncates = true;
+    var native: abi.NativeDrafter = undefined;
+    table.spec = &.{ .native_drafter = &native };
+    try testing.expect(xfm.moduleSpecWiring() and plugin_driver.nativeDrafter(xfm) == null);
+    peer.tensor_slots = dist.tensorSlots(binding.parsed.caps, 1);
+    try testing.expect(peer.tensor_slots == 1 and slotExclusiveDecode(slot));
 }
 
 test "NAX dense qwen4 S=1 bills sparse budget across the 8K boundary without pad-waste splits" {

@@ -90,9 +90,9 @@ private struct LoadRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(verbatim: label).foregroundStyle(.secondary).frame(width: 28, alignment: .leading)
+            Text(verbatim: label).foregroundStyle(.secondary).frame(width: InterfaceTextScale.shared.width(28), alignment: .leading)
             LoadBar(fraction: SystemLoad.fraction(percent), tint: Self.tint(SystemLoad.level(percent)), height: 5)
-            Text(verbatim: value).monospacedDigit().frame(width: valueWidth, alignment: .trailing)
+            Text(verbatim: value).monospacedDigit().frame(width: InterfaceTextScale.shared.width(valueWidth), alignment: .trailing)
         }
     }
 
@@ -114,7 +114,7 @@ private struct SandboxRow: View {
         HStack(spacing: 4) {
             LoadRow(label: "VM", percent: sandbox.guestMemory?.percent ?? 0, value: value, valueWidth: 52)
                 .help(L10n.text("Agent Sandbox: the RAM its virtual machine is using."))
-            control.frame(width: 14)
+            control.frame(width: InterfaceTextScale.shared.width(14))
         }
     }
 

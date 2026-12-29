@@ -44,7 +44,7 @@ fn Format(comptime mx: bool) type {
         pub const scatter = true;
         /// mlx-lm's mixed recipes give a pack at most two expert geometries (a layer at the higher width).
         pub const per_geometry_transients = true;
-        /// Read by the lookahead selector only, which a scatter bank never installs.
+        /// Used by the scatter lookahead selector when rows < n_experts.
         pub const routed_top_k = 8;
         pub const mlxDtype = dtypeOf;
         pub const BankArrays = Arrays;
@@ -61,6 +61,9 @@ fn Format(comptime mx: bool) type {
             logical_bytes: u64,
             parts: [][n_components]Records.Part,
             prefix: []const u8,
+            /// True for affine scale/bias components stored as F16 on disk; converted in-place to BF16 on read miss.
+            disk_f16: [n_components]bool = @splat(false),
+            any_disk_f16: bool = false,
         };
 
         pub fn bankArraysOf(a: [n_components]mlx.mlx_array) Arrays {
@@ -130,9 +133,15 @@ fn Format(comptime mx: bool) type {
                 return b.layers[layer].parts[e];
             }
 
+            /// Transient windows allocated for this pack: 2 when the caller opts into double-buffering on a
+            /// multi-group pack (`n_experts > max_route_ids`), else 1. Independent of `rows` so billing stays linear.
+            fn prefetchDepth(n_experts: u32, double_buffer: bool) u8 {
+                return if (double_buffer and n_experts > S.max_route_ids) 2 else 1;
+            }
+
             /// The slot rows a stream over the bank holds with `rows` per layer: every layer's rows and the transient
             /// scratch at each geometry.
-            pub fn slotBytes(b: *const Bank, rows: u32) u64 {
+            pub fn slotBytes(b: *const Bank, rows: u32, double_buffer: bool) u64 {
                 var n: u64 = 0;
                 var geoms: [S.max_geoms]?*const Layer = @splat(null);
                 for (b.layers) |*l| {
@@ -145,12 +154,18 @@ fn Format(comptime mx: bool) type {
                         }
                     }
                 }
+                const depth: u64 = prefetchDepth(b.n_experts, double_buffer);
                 for (geoms) |g| if (g) |x| {
-                    n += @as(u64, S.max_route_ids) * x.logical_bytes;
+                    n += depth * @as(u64, S.max_route_ids) * x.logical_bytes;
                 };
                 return n;
             }
         };
+
+        /// Top-K plus two runner-ups so near-tie predictions still fill the lookahead budget when top-K are resident.
+        const lookahead_top_k: u32 = routed_top_k + 2;
+        /// `Pool.demandFirst` mode 2: demand workers help read untaken scatter parts of claimed records instead of blocking.
+        const demand_first_cooperative: u32 = 2;
 
         /// The stream over a pack's routed experts: a layer call's distinct experts (at most `S.max_route_ids`) made
         /// resident in slot rows, each routed pair's bank and row; in the decode phase from the start, as the
@@ -162,11 +177,16 @@ fn Format(comptime mx: bool) type {
             rows: []u32,
             kind: [max_call_ids]u8 = undefined,
             row: [max_call_ids]u32 = undefined,
+            cur: ?*S.Route = null,
+            pending: ?*S.Route = null,
+            pending_layer: u32 = 0,
+            pending_n: usize = 0,
+            pending_ids: [S.max_route_ids]u16 = undefined,
 
             /// The stream over `bank` (closed with the source, or here when the open fails) with `rows` slot rows per
             /// layer (null: every expert), slot arrays on `s`. Takes the process's one expert reader (refused by name
             /// while another holds it).
-            fn open(a: std.mem.Allocator, bank: Bank, s: mlx.mlx_stream, rows: ?u32) !*Source {
+            fn open(a: std.mem.Allocator, bank: Bank, s: mlx.mlx_stream, rows: ?u32, enable_lookahead: bool, double_buffer: bool) !*Source {
                 var b = bank;
                 errdefer b.deinit();
                 try expert.takeReader();
@@ -178,20 +198,32 @@ fn Format(comptime mx: bool) type {
                 self.* = .{ .a = a, .bank = b, .stream = undefined, .rows = try a.alloc(u32, b.layers.len) };
                 errdefer a.free(self.rows);
                 @memset(self.rows, per_layer);
+                const use_lookahead = enable_lookahead and b.layers.len >= 2 and per_layer < b.n_experts and b.n_experts >= F.routed_top_k;
+                // Reuses `S.Lookahead` defaults (tau=inf, budget=2, chunks=4, idle_busy=0); scatter parts disable contiguous preread.
+                const la_opt: ?S.Lookahead = if (use_lookahead) .{
+                    .k = @min(b.n_experts, lookahead_top_k),
+                    .preread = false,
+                } else null;
+                const depth = Bank.prefetchDepth(b.n_experts, double_buffer);
                 self.stream = try S.Stream.init(a, &self.bank, .{
                     .rows = self.rows,
-                    .transient_rows = S.max_route_ids,
+                    .transient_rows = @as(u32, depth) * S.max_route_ids,
+                    .wide_depth = depth,
+                    .decode_wide_depth = depth,
                     .records_per_part = 2,
                     .pool = .{ .workers = 4, .tickets = 512 },
                     .staging_from_bank = true,
+                    .lookahead = la_opt,
                     .slot_memory = .{ .mlx = s },
                 });
                 errdefer self.stream.deinit();
                 try self.stream.grow(self.rows);
+                if (use_lookahead) self.stream.demandFirst(demand_first_cooperative);
                 return self;
             }
 
             pub fn deinit(self: *Source) void {
+                self.settle() catch {};
                 self.stream.deinit();
                 self.bank.deinit();
                 self.a.free(self.rows);
@@ -199,11 +231,66 @@ fn Format(comptime mx: bool) type {
                 expert.giveReader();
             }
 
-            /// Routed layer `layer`'s pairs `ids` (the router's flat order) made resident, their reads waited on the
-            /// host. The previous call's slots are released first (`ids` came from an eval that consumed them).
-            pub fn fetch(self: *Source, layer: u32, ids: []const u16) !Fetched {
-                if (ids.len > max_call_ids) return error.StreamedCallTooWide;
+            fn releaseCur(self: *Source) !void {
+                if (self.cur) |c| {
+                    self.stream.release(c);
+                    self.cur = null;
+                }
                 try self.stream.flush();
+            }
+
+            fn waitAndConvert(self: *Source, layer: u32, r: *S.Route) !void {
+                for (0..r.n_parts) |part| {
+                    try self.stream.waitGu(r, @intCast(part));
+                    try self.stream.waitDown(r, @intCast(part));
+                }
+                if (comptime !mx) {
+                    const lm = &self.bank.layers[layer];
+                    if (lm.any_disk_f16) {
+                        for (r.plan.loads[0..r.plan.n_loads], 0..) |ld, li| {
+                            if (!r.reads[li]) continue;
+                            for (0..n_components) |c| {
+                                if (!lm.disk_f16[c]) continue;
+                                const bytes = self.stream.slotRow(layer, ld.slot, @fromBackingInt(@intCast(c)));
+                                convertF16ToBf16InPlace(bytes[0..@intCast(lm.segments[c].length)]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            fn cancelPending(self: *Source) !void {
+                const p = self.pending orelse return;
+                const layer = self.pending_layer;
+                self.pending = null;
+                self.pending_n = 0;
+                defer {
+                    self.stream.release(p);
+                    self.stream.flush() catch {};
+                }
+                try self.waitAndConvert(layer, p);
+            }
+
+            /// Issue async SSD reads for `layer`'s next distinct expert group into the spare transient window
+            /// while the currently fetched group (`self.cur`) stays pinned for GPU execution.
+            pub fn prefetch(self: *Source, layer: u32, ids: []const u16) !void {
+                if (ids.len == 0 or ids.len > S.max_route_ids) return;
+                for (ids) |e| if (e >= self.bank.n_experts) return error.StreamedExpertId;
+                try self.cancelPending();
+                const r = try self.stream.routeHeld(layer, ids);
+                self.pending = r;
+                self.pending_layer = layer;
+                self.pending_n = ids.len;
+                @memcpy(self.pending_ids[0..ids.len], ids);
+            }
+
+            /// Routed layer `layer`'s pairs `ids` (the router's flat order) made resident, their reads waited on the
+            /// host. The previous call's slots are released first (`ids` came from an eval that consumed them). `scores`
+            /// carries optional next-layer router logits (`rows x n_experts` f32) to prefetch predicted non-resident
+            /// experts while GPU runs.
+            pub fn fetch(self: *Source, layer: u32, ids: []const u16, scores: []const f32) !Fetched {
+                if (ids.len > max_call_ids) return error.StreamedCallTooWide;
+                try self.releaseCur();
                 var distinct: [S.max_route_ids]u16 = undefined;
                 var at: [1 << 16]u8 = undefined;
                 var n: usize = 0;
@@ -214,19 +301,30 @@ fn Format(comptime mx: bool) type {
                     distinct[n] = e;
                     n += 1;
                 }
-                const r = try self.stream.route(layer, distinct[0..n], &.{});
+                const r = if (scores.len == 0 and self.pending != null and self.pending_layer == layer and std.mem.eql(u16, self.pending_ids[0..self.pending_n], distinct[0..n])) blk: {
+                    const p = self.pending.?;
+                    self.pending = null;
+                    self.pending_n = 0;
+                    break :blk p;
+                } else blk: {
+                    try self.cancelPending();
+                    break :blk try self.stream.route(layer, distinct[0..n], scores);
+                };
+                errdefer self.stream.release(r);
                 var refs: [S.max_route_ids]expert.SlotRef = undefined;
                 const rf = self.stream.refsOf(r, &refs);
-                for (0..r.n_parts) |p| {
-                    try self.stream.waitGu(r, @intCast(p));
-                    try self.stream.waitDown(r, @intCast(p));
-                }
+                try self.waitAndConvert(layer, r);
                 for (distinct[0..n], 0..) |e, i| at[e] = @intCast(i);
                 for (ids, 0..) |e, i| {
-                    self.kind[i] = @intFromEnum(rf[at[e]].bank);
+                    self.kind[i] = @backingInt(rf[at[e]].bank);
                     self.row[i] = rf[at[e]].row;
                 }
-                self.stream.release(r);
+                // Keep every depth-2 route live until the next fetch/settle so a subsequent `prefetch` protects its slots.
+                if (self.stream.wide_depth >= 2) {
+                    self.cur = r;
+                } else {
+                    self.stream.release(r);
+                }
                 var banks: [3]?Arrays = @splat(null);
                 for ([_]expert.BankKind{ .base, .ext, .transient }, &banks) |k, *bk| bk.* = self.stream.bankArrays(layer, k);
                 return .{ .kind = self.kind[0..ids.len], .row = self.row[0..ids.len], .banks = banks };
@@ -234,7 +332,12 @@ fn Format(comptime mx: bool) type {
 
             /// After the eval that consumed the last call's slots.
             pub fn settle(self: *Source) !void {
-                try self.stream.flush();
+                const cancel_err: ?anyerror = blk: {
+                    self.cancelPending() catch |e| break :blk e;
+                    break :blk null;
+                };
+                try self.releaseCur();
+                if (cancel_err) |e| return e;
             }
 
             pub fn stats(self: *Source) expert.Stats {
@@ -268,10 +371,10 @@ pub const AnySource = union(enum) {
     mxfp4: *Mxfp4.Source,
 
     /// The pack in `dir` with `rows` slot rows per layer (null: every expert), slot arrays on `s`.
-    pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32) !AnySource {
+    pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, enable_lookahead: bool, double_buffer: bool) !AnySource {
         return switch (try AnyBank.open(a, dir)) {
-            .affine => |b| .{ .affine = try Affine.Source.open(a, b, s, rows) },
-            .mxfp4 => |b| .{ .mxfp4 = try Mxfp4.Source.open(a, b, s, rows) },
+            .affine => |b| .{ .affine = try Affine.Source.open(a, b, s, rows, enable_lookahead, double_buffer) },
+            .mxfp4 => |b| .{ .mxfp4 = try Mxfp4.Source.open(a, b, s, rows, enable_lookahead, double_buffer) },
         };
     }
 
@@ -313,7 +416,10 @@ const Scan = struct {
         for (names) |name| {
             const path = try std.fmt.allocPrintSentinel(ar, "{s}/{s}", .{ dir, name }, 0);
             const fd = io.openUncachedFollowing(path, null) catch return error.StreamedPackShard;
-            try fds.append(ar, fd);
+            fds.append(ar, fd) catch |e| {
+                fd.close();
+                return e;
+            };
             expert_bytes += try scanShard(ar, fd, @intCast(fds.items.len - 1), &found);
         }
         if (found.count() == 0) return error.StreamedPackNoExperts;
@@ -369,18 +475,48 @@ const Found = struct {
             };
             for (0..n_experts) |e| {
                 const t = (if (stacked) f.stacked[key] else f.per.get(e * name_parts + key)) orelse return error.StreamedPackParts;
-                if (!std.mem.eql(u8, t.dtype, @tagName(dt))) return error.StreamedPackDtype;
+                const is_f16 = !mx and part != 0 and std.mem.eql(u8, t.dtype, "F16");
+                const dtype_ok = std.mem.eql(u8, t.dtype, @tagName(dt)) or is_f16;
+                if (!dtype_ok) return error.StreamedPackDtype;
+                if (stacked and (t.shape.len != 3 or t.shape[0] != n_experts)) return error.StreamedPackShape;
                 const sh = if (stacked) t.shape[1..] else t.shape;
-                if (sh.len != 2 or (stacked and (t.shape.len != 3 or t.shape[0] != n_experts))) return error.StreamedPackShape;
+                if (sh.len != 2) return error.StreamedPackShape;
                 // A downloaded header's dims: the slot arrays take them as `c_int`, and their product must not wrap.
-                if (sh[0] > std.math.maxInt(c_int) or sh[1] > std.math.maxInt(c_int)) return error.StreamedPackShape;
+                if (sh[0] == 0 or sh[1] == 0 or sh[0] > std.math.maxInt(c_int) or sh[1] > std.math.maxInt(c_int)) return error.StreamedPackShape;
                 const one = std.math.mul(u64, sh[0] * sh[1], elem) catch return error.StreamedPackShape;
                 if (t.len != (std.math.mul(u64, one, if (stacked) n_experts else 1) catch return error.StreamedPackShape)) return error.StreamedPackShape;
                 if (e == 0) {
                     l.segments[c] = .{ .dtype = dt, .shape = .{ sh[0], sh[1] }, .offset = l.logical_bytes, .length = one };
                     l.logical_bytes += one;
-                } else if (!std.mem.eql(u64, &l.segments[c].shape, sh)) return error.StreamedPackShape;
+                    l.disk_f16[c] = is_f16;
+                    if (is_f16) l.any_disk_f16 = true;
+                } else {
+                    if (!std.mem.eql(u64, &l.segments[c].shape, sh)) return error.StreamedPackShape;
+                    if (l.disk_f16[c] != is_f16) return error.StreamedPackDtype;
+                }
                 l.parts[e][c] = .{ .fd = fds[t.file], .offset = t.start + if (stacked) e * one else 0 };
+            }
+        }
+        if (comptime !mx) {
+            // Validate affine weight/scale/bias geometry jointly against `(inter, hidden)` so preflight bill and open agree.
+            const inter = l.segments[0].shape[0];
+            const hidden = l.segments[6].shape[0];
+            if (l.segments[3].shape[0] != inter) return error.StreamedPackShape;
+            for (0..3) |p| {
+                const ws = l.segments[p * 3].shape;
+                const ss = l.segments[p * 3 + 1].shape;
+                const bs = l.segments[p * 3 + 2].shape;
+                if (ss[0] != ws[0] or bs[0] != ws[0] or bs[1] != ss[1]) return error.StreamedPackShape;
+                const in_dim = if (p == 2) inter else hidden;
+                if (in_dim % ss[1] != 0) return error.StreamedPackShape;
+                const gs = in_dim / ss[1];
+                if (gs != 32 and gs != 64 and gs != 128) return error.StreamedPackShape;
+                const w_bits = std.math.mul(u64, ws[1], 32) catch return error.StreamedPackShape;
+                if (w_bits % in_dim != 0) return error.StreamedPackShape;
+                switch (w_bits / in_dim) {
+                    2, 3, 4, 5, 6, 8 => {},
+                    else => return error.StreamedPackShape,
+                }
             }
         }
         return l;
@@ -486,9 +622,66 @@ pub const max_call_ids: usize = 1 << 14;
 /// the next `fetch`.
 pub const Fetched = struct { kind: []const u8, row: []const u32, banks: [3]?Arrays };
 
+/// In-place IEEE-754 round-to-nearest-even conversion of F16 scale/bias bytes to BF16 (matches `narrowsLoadedF16`).
+fn convertF16ToBf16InPlace(bytes: []u8) void {
+    const words: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
+    for (words) |*w| {
+        const f: f32 = @floatCast(@as(f16, @bitCast(w.*)));
+        const bits: u32 = @bitCast(f);
+        const exp = bits & 0x7f800000;
+        const rounded: u32 = if (exp == 0x7f800000 and (bits & 0x007fffff) != 0)
+            bits | 0x00400000
+        else
+            bits +% (0x7fff +% ((bits >> 16) & 1));
+        w.* = @truncate(rounded >> 16);
+    }
+}
+
 // ── tests ──
 
 const testing = std.testing;
+
+test "mlx pack: convertF16ToBf16InPlace round-to-nearest-even matches IEEE bf16" {
+    // Bar: IEEE-754 round-to-nearest-even from F16 to BF16 across ties, carries, subnormals, infinities and NaNs.
+    var raw = [_]u16{
+        @bitCast(@as(f16, 0.0)),
+        @bitCast(@as(f16, -0.0)),
+        @bitCast(@as(f16, 1.0)),
+        @bitCast(@as(f16, -2.5)),
+        @bitCast(@as(f16, 0.00390625)),
+        @bitCast(@as(f16, std.math.inf(f16))),
+        0x3c03, // 1 + 3/1024  (< half)  -> round down to 0x3f80
+        0x3c04, // 1 + 4/1024  (tie, even lsb) -> 0x3f80
+        0x3c05, // 1 + 5/1024  (> half)  -> round up to 0x3f81
+        0x3c0c, // 1 + 12/1024 (tie, odd lsb)  -> round to even 0x3f82
+        0xbc04, // -1 - 4/1024 (neg tie, even) -> 0xbf80
+        0xbc0c, // -1 - 12/1024 (neg tie, odd) -> 0xbf82
+        0x3ffc, // mantissa carry into exponent -> 2.0 (0x4000)
+        0x7bff, // max finite f16 (65504) -> 65536.0 (0x4780)
+        0x0001, // smallest f16 subnormal (2^-24) -> exact bf16 0x3380
+        0x7e00, // quiet NaN -> stays quiet NaN
+        0x7c01, // signaling NaN -> quieted NaN
+    };
+    convertF16ToBf16InPlace(std.mem.sliceAsBytes(&raw));
+    try testing.expectEqual(@as(u16, 0x0000), raw[0]);
+    try testing.expectEqual(@as(u16, 0x8000), raw[1]);
+    try testing.expectEqual(@as(u16, 0x3f80), raw[2]);
+    try testing.expectEqual(@as(u16, 0xc020), raw[3]);
+    try testing.expectEqual(@as(u16, 0x3b80), raw[4]);
+    try testing.expectEqual(@as(u16, 0x7f80), raw[5]);
+    try testing.expectEqual(@as(u16, 0x3f80), raw[6]);
+    try testing.expectEqual(@as(u16, 0x3f80), raw[7]);
+    try testing.expectEqual(@as(u16, 0x3f81), raw[8]);
+    try testing.expectEqual(@as(u16, 0x3f82), raw[9]);
+    try testing.expectEqual(@as(u16, 0xbf80), raw[10]);
+    try testing.expectEqual(@as(u16, 0xbf82), raw[11]);
+    try testing.expectEqual(@as(u16, 0x4000), raw[12]);
+    try testing.expectEqual(@as(u16, 0x4780), raw[13]);
+    try testing.expectEqual(@as(u16, 0x3380), raw[14]);
+    try testing.expectEqual(@as(u16, 0x7fc0), raw[15] & 0x7fc0);
+    try testing.expectEqual(@as(u16, 0x7fc0), raw[16] & 0x7fc0);
+    try testing.expect((raw[16] & 0x007f) != 0);
+}
 
 test "mlx pack: a header whose expert dims pass c_int or whose bytes wrap u64 is refused by name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

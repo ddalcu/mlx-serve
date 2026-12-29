@@ -32,7 +32,7 @@ mlx-serve --serve --model-dir ~/.mlx-serve/models
 mlx-serve --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --serve
 ```
 
-`mlx-serve --help` 列出全部参数。默认值是 `--host 0.0.0.0 --port 11234`。
+`mlx-serve --help` 列出全部参数。默认值是 `--host 127.0.0.1 --port 11234`：服务器只接受本机连接；要让其它设备和容器连接，请加 `--host 0.0.0.0`。
 
 ## 一次性运行，无需服务器
 
@@ -42,11 +42,13 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 
 ## CLI 选项
 
+容量参数（`N{KB,MB,GB}`）按 1024 进制计：不带单位的 `N` 为 GB，`NB` 为字节。
+
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--model PATH` | 必填 | 模型目录或 `.gguf` 文件的路径 |
 | `--serve` | 关闭 | 启动 HTTP 服务器 |
-| `--host ADDR` | `0.0.0.0` | 绑定地址：IPv4 地址或 `localhost`（`0.0.0.0` 为所有网络接口，`127.0.0.1` 仅限本机） |
+| `--host ADDR` | `127.0.0.1` | 绑定地址：IPv4 地址或 `localhost`。默认只接受本机连接；`0.0.0.0` 监听所有网络接口（在不受信任的网络上请同时设置 `--api-key`） |
 | `--port N` | `11234` | HTTP 服务器端口 |
 | `--prompt TEXT` | `"Hello"` | 交互模式的提示词 |
 | `--max-tokens N` | `100` | 最多生成多少 Token |
@@ -79,10 +81,12 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--prefix-cache-entries N` | 自动 | 共享前缀 KV cache 的条目上限 |
 | `--prefix-cache-mem N{KB,MB,GB}` | `2 GB` | 共享前缀 KV cache 的内存上限 |
 | `--prefix-cache-disk N{MB,GB}` | 关闭 | SSD 层级：前缀能跨重启存活（11K Token 的重启 TTFT 从 5.9 s 降到 0.7 s） |
+| `--no-splash` | Splash 开启 | 让 MLX 模型留在 MLX 上。默认情况下，在 M3 及更新机型且 macOS 26.4+ 上，受支持且磁盘上有 DFlash2 草稿模型的模型运行在 [Splash](api.md#splash-与-mlx) 上 |
 | `--metrics` | 关闭 | Prometheus `/metrics` + `/` 上的实时仪表盘面板 |
-| `--api-key KEY` | 无 | 要求非 localhost 请求携带令牌（localhost 保持开放） |
+| `--api-key KEY` | 无 | 要求非 localhost 请求携带令牌（localhost 保持开放）；它不会开放端口，开放端口用 `--host` |
 | `--api-key-file PATH` | 无 | 从文件读取密钥（适合 root/系统守护进程，密钥不出现在 argv 或环境变量中）：文件必须是服务器用户拥有的普通文件，权限 0600，去除首尾空白后非空且不超过 4095 字节；文件不合格则启动失败。`--api-key`、`--api-key-env`、`--api-key-file` 只能给一个 |
-| `--lan-share <all\|id,...>` | 关闭 | 通过 Bonjour 把列出的模型（或全部）共享到局域网 —— 只暴露推理，模型管理仍留在主机本地 |
+| `--allow-origins <origin,...\|*>` | 本机页面 | 除本机页面和服务器用 IP 地址或本地名称提供的页面外，还有哪些网页可以从浏览器调用服务器；`null` 允许 `file://` 页面 |
+| `--lan-share <all\|id,...>` | 关闭 | 通过 Bonjour 把列出的模型（或全部）共享到局域网 —— 只暴露推理，模型管理仍留在主机本地。除非 `--host` 另有指定，会绑定 `0.0.0.0` |
 | `--lan-discover` | 关闭 | 发现其它 Mac 共享的模型：它们在 `/v1/models` 中以 `model@peer` 出现，请求会代理到那台 Mac |
 | `--lan-name NAME` | 主机名 | 其它 Mac 看到的 Bonjour 名称 |
 | `--model-dir PATH` | 无 | 发现并对外提供某个文件夹里的所有模型（LRU 常驻集）。可重复使用 —— 多个文件夹合并，先出现者优先 |

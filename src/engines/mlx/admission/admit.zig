@@ -16,6 +16,7 @@ const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.z
 const explicitPrefillChunk = @import("prefill_chunk.zig").explicitPrefillChunk;
 const qsaScoreFusedOffGuard = @import("bills_test.zig").qsaScoreFusedOffGuard;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
+const billedKvBits = @import("bills.zig").billedKvBits;
 const prefillNeededAtChunk = @import("prefill_chunk.zig").prefillNeededAtChunk;
 const perRequestPrefillChunkEnabled = @import("prefill_chunk.zig").perRequestPrefillChunkEnabled;
 const chooseRequestPrefillChunk = @import("prefill_chunk.zig").chooseRequestPrefillChunk;
@@ -43,7 +44,7 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const seq: u64 = @intCast(prompt_len);
 
     const kv_cfg: transformer_mod.KVQuantConfig = kv_override orelse configuredKvQuantFor(config);
-    const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
+    const kv_bits: u64 = billedKvBits(kv_cfg);
     // Available = the lesser of Metal's static working-set max and what is physically reachable
     // now (#64). Read before the width is chosen: on a per-request arch the width is a function of it.
     const active_mem = system.memoryNow().active;
@@ -73,20 +74,10 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const needed: u64 = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, chunk, warm);
     // Published number, never the pointer: `hot_prefix_cache` is inference-thread state, freed
     // on every model switch. Stale by at most one entry, which is all a hint has to be.
-    const evictable: u64 = if (http_server.launch().global_scheduler) |sch|
-        sch.resident_hot_cache_bytes.load(.monotonic)
-    else
-        0;
     // Prompt-aware when the caller has the ids: an entry this prompt could not restore from is
     // genuinely evictable. Still a published snapshot, never the cache pointer.
-    const reclaimable: u64 = if (http_server.launch().global_scheduler) |sch|
-        if (prompt_tokens) |toks|
-            scheduler_mod.reclaimableHotCacheBytesFor(sch, toks)
-        else
-            sch.reclaimable_hot_cache_bytes.load(.monotonic)
-    else
-        0;
-    return .{ .needed = needed, .available = available, .evictable = evictable, .reclaimable = reclaimable, .chunk = chunk };
+    const room = scheduler_mod.hotCacheRoomFor(http_server.launch().global_scheduler, config, prompt_tokens);
+    return .{ .needed = needed, .available = available, .evictable = room.resident, .reclaimable = room.reclaimable, .chunk = chunk };
 }
 
 /// Bytes of the resident hot cache this prompt pins: residency less what an eviction can prove
@@ -174,6 +165,12 @@ pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: u
     return .{ bill.needed, bill.available };
 }
 
+/// Bytes the bill of `prefillFitsNow` lacks.
+pub fn prefillShortNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool) u64 {
+    const bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_cfg, null, .{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp });
+    return bill.needed -| bill.available;
+}
+
 /// The inference thread's refusal, quoting the numbers it compared; returns {needed, available} for the client.
 pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool) [2]u64 {
     // The same warm inputs the probe was refused on, the checkout decision included.
@@ -204,7 +201,8 @@ pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, prompt_len: usize
 /// The scheduler's admission and prefill-width hooks, live while the server runs (`on`); unit tests leave them null.
 pub fn installSchedulerHooks(on: bool) void {
     scheduler_mod.prefill_admission_fits = if (on) &prefillFitsNow else null;
-    scheduler_mod.prefill_admission_numbers = if (on) &prefillBillNumbersNow else null;
+    scheduler_mod.prefill_admission_short = if (on) &prefillShortNow else null;
+    scheduler_mod.globals().prefill_admission_numbers = if (on) &prefillBillNumbersNow else null;
     scheduler_mod.prefill_request_chunk = if (on) &requestPrefillChunkNow else null;
     // The published budget is per model; retire it whenever the scheduler drops the cache.
     scheduler_mod.hot_cache_budget_invalidate = if (on) &clearResolvedPrefixCacheMem else null;
@@ -258,7 +256,7 @@ pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, promp
             enable_mtp: bool,
             media_bytes: u64,
             fn fits(r: *@This()) bool {
-                return r.bill.fits();
+                return r.bill.fitsAfterEviction();
             }
             fn unloadOne(r: *@This()) bool {
                 const id = scheduler_mod.idleModelToUnload(r.sch, r.keep) orelse return false;
@@ -397,8 +395,39 @@ test "the ceiling, the headroom, the bill and the load figure read the one plant
     try t.expectEqual(53 * GB, @import("prefill_chunk.zig").prefillHeadroomNow(&cfg, 0));
     try t.expectEqual(53 * GB, prefillAdmissionBill(&cfg, 1024, 64, null, null, .{}).available);
     try t.expectEqual(7 * GB, @import("../runtime/preflight.zig").mlxActiveBytes());
-    try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()) -| 7 * GB, @import("../../../sdk/media/job.zig").gpuHeadroom());
+    if (!mlx.noGpuBackend()) try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()) -| 7 * GB, @import("../../../sdk/media/job.zig").gpuHeadroom());
     try t.expectEqual(40 * GB, system.getLoadAvailableMemBytes());
+
+    // A warm persistent SSM pool is reclaimable MLX cache already counted in `active + pool`;
+    // it must not be subtracted again from the admission ceiling on a tight 36 GB Mac.
+    const pool = @import("../../../mlx/pool.zig");
+    var orig_cap: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&orig_cap, 0);
+    var tmp: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&tmp, orig_cap);
+    defer {
+        _ = pool.setPersistentRaise(0);
+        var r: usize = 0;
+        _ = mlx.mlx_set_cache_limit(&r, orig_cap);
+    }
+    memory_ceiling.overrides().* = .{
+        .static_ceiling = 27 * GB,
+        .device_working_set = 27 * GB,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 4 * GB, .request = 4 * GB },
+        .mlx = .{ .active = 21 * GB, .pool = 6 * GB },
+        .load_available = 10 * GB,
+    };
+    _ = mlx.mlx_set_cache_limit(&tmp, 2 * GB);
+    try t.expect(pool.setPersistentRaise(9 * GB));
+    try t.expectEqual(27 * GB, currentGpuMemoryCeiling(&cfg, 21 * GB));
+    try t.expectEqual(6 * GB, @import("prefill_chunk.zig").prefillHeadroomNow(&cfg, 0));
+    const tiny = prefillAdmissionBill(&cfg, 10, 16, null, null, .{});
+    try t.expectEqual(6 * GB, tiny.available);
+    try t.expect(tiny.fits());
+    try t.expect(prefillAdmissionBill(&cfg, 512, 256, null, null, .{}).fits());
+    _ = pool.setPersistentRaise(0);
+    try t.expectEqual(6 * GB, prefillAdmissionBill(&cfg, 10, 16, null, null, .{}).available);
 }
 
 test "pinnedResidentBytes names the entry a restore would share, and only that" {

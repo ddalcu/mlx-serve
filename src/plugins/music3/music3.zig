@@ -2223,7 +2223,7 @@ pub const Engine = struct {
         errdefer allocator.destroy(self);
         self.allocator = allocator;
         self.io = io;
-        self.s = mlx.mlx_default_gpu_stream_new();
+        self.s = mlx.gpuStream();
         var cfg_buf: [64 * 1024]u8 = undefined;
         self.cfg = try parseCfg(allocator, try config_fields.read(io, &cfg_buf, model_dir, "config.json"));
 
@@ -3691,21 +3691,21 @@ fn vocoderAgreement(half: bool, alpha_floor: f32) !w8a8.Agreement {
 }
 
 test "music3 vocoder: the fused Snake + polyphase path matches the unfused one" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const g = try vocoderAgreement(false, 0.5);
     try testing.expect(g.cos > 0.99999);
     try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 1e-3);
 }
 
 test "music3 vocoder: f16 convs stay within their bar of the f32 vocoder" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const g = try vocoderAgreement(true, 0.5);
     try testing.expect(g.cos > 0.999);
     try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 0.01);
 }
 
 test "music3 vocoder: alphas that are not positive keep the exact Snake" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const g = try vocoderAgreement(false, -0.5);
     try testing.expect(g.cos > 0.99999);
     try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 1e-3);

@@ -35,7 +35,7 @@ enum SettingsReset {
         // each of its rows (appearance/accent/text size/compact/shortcut)
         // carries its own control default or Reset (the shortcut row's).
         // Providers live in providers.json, edited row by row in their own pane.
-        case .updates, .about, .interface, .providers:
+        case .updates, .about, .interface, .providers, .backup:
             return []
 
         // The model folder rows inside Server live in `ModelRoots` (UserDefaults), not in
@@ -54,6 +54,7 @@ enum SettingsReset {
                 f("enableMetrics") { $0.enableMetrics = $1.enableMetrics },
                 f("apiKey") { $0.apiKey = $1.apiKey },
                 f("apiKeyStrict") { $0.apiKeyStrict = $1.apiKeyStrict },
+                f("allowOrigins") { $0.allowOrigins = $1.allowOrigins },
                 f("toolAutocorrect") { $0.toolAutocorrect = $1.toolAutocorrect },
                 f("quitKeepsRunning") { $0.quitKeepsRunning = $1.quitKeepsRunning },
                 f("restartOnCrash") { $0.restartOnCrash = $1.restartOnCrash },
@@ -81,6 +82,9 @@ enum SettingsReset {
                 f("enableMTP") { $0.enableMTP = $1.enableMTP },
                 f("mtpDepth") { $0.mtpDepth = $1.mtpDepth },
                 f("enableDSpark") { $0.enableDSpark = $1.enableDSpark },
+                f("enableRecall") { $0.enableRecall = $1.enableRecall },
+                f("recallGiB") { $0.recallGiB = $1.recallGiB },
+                f("recallShared") { $0.recallShared = $1.recallShared },
             ]
 
         case .memory:
@@ -103,6 +107,7 @@ enum SettingsReset {
                 f("tokenizeCacheEntries") { $0.tokenizeCacheEntries = $1.tokenizeCacheEntries },
                 f("prefillChunk") { $0.prefillChunk = $1.prefillChunk },
                 f("maxConcurrent") { $0.maxConcurrent = $1.maxConcurrent },
+                f("batchedDecode") { $0.batchedDecode = $1.batchedDecode },
                 f("decodeAttnQuantChoice") { $0.decodeAttnQuantChoice = $1.decodeAttnQuantChoice },
                 f("enablePrefixCacheDisk") { $0.enablePrefixCacheDisk = $1.enablePrefixCacheDisk },
                 f("prefixCacheDisk") { $0.prefixCacheDisk = $1.prefixCacheDisk },
@@ -120,6 +125,7 @@ enum SettingsReset {
 
         case .engines:
             return [
+                f("enableSplash") { $0.enableSplash = $1.enableSplash },
                 f("mlxGguf") { $0.mlxGguf = $1.mlxGguf },
                 f("llamaKvQuant") { $0.llamaKvQuant = $1.llamaKvQuant },
                 f("llamaCacheEntries") { $0.llamaCacheEntries = $1.llamaCacheEntries },
@@ -150,11 +156,15 @@ enum SettingsReset {
                 f("voiceClonePath") { $0.voiceClonePath = $1.voiceClonePath },
                 f("voiceCloneEnabled") { $0.voiceCloneEnabled = $1.voiceCloneEnabled },
                 f("voiceCloneLabel") { $0.voiceCloneLabel = $1.voiceCloneLabel },
+                f("customVoice") { $0.customVoice = $1.customVoice },
                 f("voiceEngine") { $0.voiceEngine = $1.voiceEngine },
                 f("kokoroVoice") { $0.kokoroVoice = $1.kokoroVoice },
                 f("lfm3Voice") { $0.lfm3Voice = $1.lfm3Voice },
                 f("wakePhrase") { $0.wakePhrase = $1.wakePhrase },
+                f("voiceSilenceTimeout") { $0.voiceSilenceTimeout = $1.voiceSilenceTimeout },
+                f("thinkingSound") { $0.thinkingSound = $1.thinkingSound },
                 f("transcribeEngine") { $0.transcribeEngine = $1.transcribeEngine },
+                f("dictation") { $0.dictation = $1.dictation },
                 f("transcriptNotesModel") { $0.transcriptNotesModel = $1.transcriptNotesModel },
                 f("transcriptAutoStopMinutes") { $0.transcriptAutoStopMinutes = $1.transcriptAutoStopMinutes },
                 f("transcriptAutoStartCamera") { $0.transcriptAutoStartCamera = $1.transcriptAutoStartCamera },

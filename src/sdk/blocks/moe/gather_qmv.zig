@@ -525,6 +525,7 @@ test "fused gate+up+SwiGLU expert kernel is bit-identical to the split gatherQmv
     // Fusing them may not change a single rounding: each accumulator is still
     // rounded to T before the activation, and the activation is still the
     // table. Covers both dequant arithmetics and both live top-K widths.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x6A7E0FF5);
@@ -633,15 +634,30 @@ test "fused gate+up+SwiGLU expert kernel is bit-identical to the split gatherQmv
 }
 
 test "moe decode: the CUDA fused arm takes fp banks with plain SiLU, and declines what it does not apply" {
-    try std.testing.expectEqual(@as(?@import("moe_cuda.zig").Format, .nvfp4), moeCudaFormat(1, .nvfp4, .nvfp4, .nvfp4, true, false, false, false));
-    try std.testing.expectEqual(@as(?@import("moe_cuda.zig").Format, .mxfp8), moeCudaFormat(8, .mxfp8, .mxfp8, .mxfp8, true, false, false, false));
-    try std.testing.expect(moeCudaFormat(17, .nvfp4, .nvfp4, .nvfp4, true, false, false, false) == null);
-    try std.testing.expect(moeCudaFormat(1, .affine, .affine, .affine, true, false, false, false) == null);
-    try std.testing.expect(moeCudaFormat(1, .nvfp4, .nvfp4, .mxfp8, true, false, false, false) == null);
-    try std.testing.expect(moeCudaFormat(1, .nvfp4, .nvfp4, .nvfp4, false, false, false, false) == null);
-    try std.testing.expect(moeCudaFormat(1, .nvfp4, .nvfp4, .nvfp4, true, true, false, false) == null);
-    try std.testing.expect(moeCudaFormat(1, .nvfp4, .nvfp4, .nvfp4, true, false, true, false) == null);
-    try std.testing.expect(moeCudaFormat(1, .nvfp4, .nvfp4, .nvfp4, true, false, false, true) == null);
+    const Q = @import("../../quant/params.zig").QuantParams;
+    const nv = Q{ .mode = .nvfp4, .bits = 4, .group_size = 16 };
+    const mx = Q{ .mode = .mxfp8, .bits = 8, .group_size = 32 };
+    const a = Q{ .bits = 4, .group_size = 64 };
+    try testing.expect(moeCudaFormat(1, nv, nv, nv, true, false, false, false) == .nvfp4);
+    try testing.expect(moeCudaFormat(8, mx, mx, mx, true, false, false, false) == .mxfp8);
+    try testing.expect(moeCudaFormat(17, nv, nv, nv, true, false, false, false) == null);
+    try testing.expect(moeCudaFormat(1, nv, nv, mx, true, false, false, false) == null);
+    try testing.expect(moeCudaFormat(1, nv, nv, nv, false, false, false, false) == null);
+    try testing.expect(moeCudaFormat(1, nv, nv, nv, true, true, false, false) == null);
+    try testing.expect(moeCudaFormat(1, nv, nv, nv, true, false, true, false) == null);
+    try testing.expect(moeCudaFormat(1, nv, nv, nv, true, false, false, true) == null);
+    for ([_]u32{ 32, 64, 128 }) |group| {
+        const q = Q{ .bits = 4, .group_size = group };
+        try testing.expect(moeCudaFormat(16, a, q, a, true, false, false, false) == .affine4);
+    }
+    for ([_]u32{ 2, 3, 5, 6, 8 }) |bits| {
+        const q = Q{ .bits = bits, .group_size = 64 };
+        try testing.expect(moeCudaFormat(1, a, a, q, true, false, false, false) == null);
+    }
+    try testing.expect(moeCudaFormat(1, .{ .bits = 4, .group_size = 16 }, a, a, true, false, false, false) == null);
+    try testing.expect(moeCudaFormat(1, a, a, nv, true, false, false, false) == null);
+    const gguf = Q{ .mode = .gguf, .bits = 4, .group_size = 32 };
+    try testing.expect(moeCudaFormat(1, gguf, gguf, gguf, true, false, false, false) == null);
 }
 
 /// Max |a - ref| as f32, for the gatherQmv no-worse-than-reference parity tests.
@@ -670,7 +686,7 @@ test "gatherQmv is no worse than stock gather_qmm vs fp32 dequant ground truth" 
     // bf16 in different orders, so exact agreement is not a real invariant).
     // Covers BOTH input layouts: the shared-x gate/up projection and the
     // per-expert-x down projection.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x9E3779B9);
@@ -810,7 +826,7 @@ test "gatherQmv nvfp4 is no worse than stock gather_qmm vs fp32 dequant ground t
     //
     // NVFP4 is bits=4 / group_size=16 by definition: packed-u32 e2m1 weights,
     // uint8 e4m3 scales, NO biases.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5BD1E995);

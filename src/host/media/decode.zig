@@ -18,8 +18,10 @@ const visionPreprocFromConfig = @import("prepare.zig").visionPreprocFromConfig;
 const videoPreprocFromConfig = @import("prepare.zig").videoPreprocFromConfig;
 const logVisionPixelClamp = @import("prepare.zig").logVisionPixelClamp;
 const RequestMedia = @import("request_media.zig").RequestMedia;
+const MediaBudget = @import("request_media.zig").MediaBudget;
 const decodeRadioVideo = @import("../../plugins/nemotron_h/media.zig").decodeRadioVideo;
 const solidPngUrl = @import("request_media.zig").solidPngUrl;
+const appendImageUrlContent = @import("request_media.zig").appendImageUrlContent;
 const eg2ProcessorConfig = @import("prepare.zig").eg2ProcessorConfig;
 
 /// Resize `src` onto a `canvas_h` x `canvas_w` normalized CHW buffer, owned by
@@ -40,7 +42,7 @@ pub fn resampleFilterFor(vp: chat_mod.VisionPreproc) qwen_vision.Filter {
 }
 
 /// A decoded source image as packed RGB8, owned by `allocator`. One owner and
-/// one free path — stb and libwebp buffers are copied out and released here, so
+/// one free path — stb and WebP buffers are copied out and released here, so
 /// callers that need the pixels for more than one pass (LFM2-VL's tiles) do not
 /// juggle three different deallocators.
 pub const DecodedRgb = struct {
@@ -60,14 +62,14 @@ pub fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8, composi
     var w: c_int = 0;
     var h: c_int = 0;
     var channels: c_int = 0;
-    // stb first (JPEG/PNG/GIF first frame/BMP), then libwebp, both as RGBA so transparency is read one way.
+    // stb first (JPEG/PNG/GIF first frame/BMP), then WebP, both as RGBA so transparency is read one way.
     if (stb.stbi_load_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels, 4)) |rgba| {
         defer stb.stbi_image_free(rgba);
         return fromRgba(allocator, rgba[0 .. @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4], @intCast(w), @intCast(h), composite_alpha);
     }
-    const decoded = webp.WebPDecodeRGBA(encoded.ptr, encoded.len, &w, &h) orelse return null;
-    defer webp.WebPFree(decoded);
-    return fromRgba(allocator, decoded[0 .. @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4], @intCast(w), @intCast(h), composite_alpha);
+    const decoded = webp.decodeRgbaAlloc(allocator, encoded) catch return null;
+    defer allocator.free(decoded.rgba);
+    return fromRgba(allocator, decoded.rgba, decoded.width, decoded.height, composite_alpha);
 }
 
 const media_lanes = 16;
@@ -250,7 +252,7 @@ pub fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp
         const rs = switch (vp.mode) {
             .muse => muse_vision.smartResize(src_h, src_w, factor, if (vp.max_tokens > 0) vp.max_tokens else model_mod.MUSE_MAX_IMAGE_TOKENS),
             .lfm2 => lfm2_vision.smartResize(src_h, src_w, vp.patch, vp.merge, vp.min_tokens, vp.max_tokens),
-            else => qwen_vision.smartResizeImage(src_h, src_w, factor, min_pixels, max_pixels),
+            else => if (qwen_vision.tooThin(src_h, src_w)) return null else qwen_vision.smartResizeImage(src_h, src_w, factor, min_pixels, max_pixels),
         };
         const rh = rs.h;
         const rw = rs.w;
@@ -316,6 +318,10 @@ pub fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp
     return .{ .pixels = out_buf, .width = target, .height = target };
 }
 
+/// Qwen3-VL's video processor takes at most this many frames, and a tower upscales even a tiny one, so bytes alone
+/// do not bound a clip.
+const MAX_VIDEO_FRAMES = 768;
+
 /// One frame of a client's `frames` array: a base64 image data URL.
 pub fn decodeFrameUrl(allocator: std.mem.Allocator, url: []const u8, composite_alpha: bool) ?DecodedRgb {
     const sep = std.mem.indexOf(u8, url, ";base64,") orelse return null;
@@ -331,7 +337,7 @@ pub fn decodeFrameUrl(allocator: std.mem.Allocator, url: []const u8, composite_a
 /// that keeps the first and last, each fitted to the frame budget at the size the first kept frame decides
 /// (a clip is one tensor in the reference). `grid_t` is the frame count and `pixels` the frames' float32 CHW
 /// back to back. Null when any kept frame is not a decodable image.
-fn decodeBudgetVideo(allocator: std.mem.Allocator, frame_urls: []const []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.VideoData {
+fn decodeBudgetVideo(allocator: std.mem.Allocator, frame_urls: []const []const u8, vp: chat_mod.VisionPreproc, budget: *MediaBudget) ?chat_mod.VideoData {
     if (frame_urls.len == 0 or vp.max_frames == 0) return null;
     const kept = @min(frame_urls.len, vp.max_frames);
     var bytes: []u8 = &.{};
@@ -345,6 +351,7 @@ fn decodeBudgetVideo(allocator: std.mem.Allocator, frame_urls: []const []const u
         if (k == 0) {
             size = qwen_vision.budgetSize(rgb.h, rgb.w, vp.patch, vp.merge, vp.max_tokens) orelse return null;
             frame_bytes = 3 * @as(usize, size.h) * size.w * @sizeOf(f32);
+            if (!budget.take(kept * frame_bytes)) return null;
             bytes = allocator.alloc(u8, kept * frame_bytes) catch return null;
         }
         const frame = qwen_vision.resizeToUnitChw(allocator, rgb.rgb, rgb.h, rgb.w, size.h, size.w) catch return null;
@@ -366,89 +373,71 @@ fn decodeBudgetVideo(allocator: std.mem.Allocator, frame_urls: []const []const u
 /// must be identical across frames), then grouped into `vp.tps`-sized temporal-
 /// patch groups — the last group pads by repeating its final frame, matching
 /// HF's video processor. Qwen's clips; EmbeddingGemma 2's (`.gemma_budget`) are `decodeBudgetVideo`'s.
-fn decodeVideoUrlContent(allocator: std.mem.Allocator, frame_urls: []const []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.VideoData {
-    if (vp.mode == .gemma_budget) return decodeBudgetVideo(allocator, frame_urls, vp);
-    if (vp.mode == .radio) return decodeRadioVideo(allocator, frame_urls);
-    if (vp.mode == .plugin_rgb) return decodePluginVideo(allocator, frame_urls);
+fn decodeVideoUrlContent(allocator: std.mem.Allocator, frame_urls: []const []const u8, vp: chat_mod.VisionPreproc, budget: *MediaBudget) ?chat_mod.VideoData {
+    if (vp.mode == .gemma_budget) return decodeBudgetVideo(allocator, frame_urls, vp, budget);
+    if (vp.mode == .radio) return decodeRadioVideo(allocator, frame_urls, budget);
+    if (vp.mode == .plugin_rgb) return decodePluginVideo(allocator, frame_urls, budget);
     if (vp.mode != .qwen or frame_urls.len == 0) return null;
     const factor = std.math.mul(u32, vp.patch, vp.merge) catch return null;
     if (factor == 0 or vp.tps == 0 or vp.tps > 8) return null;
 
-    // Decode every frame to RGB8 first — frame 0's natural size decides the
-    // resize target every later frame must also resize to.
-    var decoded = std.ArrayList(DecodedRgb).empty;
+    const bounds = qwen_vision.effectivePixelBounds(vp.min_pixels, vp.max_pixels);
+    if (bounds.clamped) logVisionPixelClamp(vp.max_pixels);
+    const C: u32 = 3;
+    const grid_t: usize = (frame_urls.len + vp.tps - 1) / vp.tps;
+    var rh: u32 = 0;
+    var rw: u32 = 0;
+    var group_values: usize = 0;
+    var pv_bytes: []u8 = &.{};
+    var pv_f32: []f32 = &.{};
+    // Only the frames of one temporal patch are alive at a time.
+    var group: [8][]f32 = undefined;
+    var allocated: usize = 0;
+    var done = false;
     defer {
-        for (decoded.items) |d| d.deinit(allocator);
-        decoded.deinit(allocator);
+        for (group[0..allocated]) |f| allocator.free(f);
+        if (!done and pv_bytes.len > 0) allocator.free(pv_bytes);
     }
-    for (frame_urls) |url| {
+    for (frame_urls, 0..) |url, k| {
         const rgb = decodeFrameUrl(allocator, url, true) orelse return null;
-        decoded.append(allocator, rgb) catch {
-            rgb.deinit(allocator);
-            return null;
-        };
+        defer rgb.deinit(allocator);
+        // Frame 0's natural size decides every frame's resize target.
+        if (k == 0) {
+            if (qwen_vision.tooThin(rgb.h, rgb.w)) {
+                budget.refusal = "a video frame is more than 200 times longer than it is wide";
+                return null;
+            }
+            const rs = qwen_vision.smartResizeImage(rgb.h, rgb.w, factor, bounds.min, bounds.max);
+            rh = rs.h;
+            rw = rs.w;
+            group_values = @as(usize, rh / vp.patch) * (rw / vp.patch) * C * vp.tps * vp.patch * vp.patch;
+            if (!budget.take(grid_t * group_values * 4)) return null;
+            pv_bytes = allocator.alloc(u8, grid_t * group_values * 4) catch return null;
+            pv_f32 = @as([*]f32, @ptrCast(@alignCast(pv_bytes.ptr)))[0 .. grid_t * group_values];
+            while (allocated < vp.tps) : (allocated += 1) group[allocated] = allocator.alloc(f32, @as(usize, C) * rh * rw) catch return null;
+        }
+        const slot = k % vp.tps;
+        const source_len: usize = @as(usize, rgb.h) * rgb.w * C;
+        qwen_vision.resizeRgbNormalizedChw(allocator, group[slot], rgb.rgb[0..source_len], rgb.h, rgb.w, rh, rw, resampleFilterFor(vp)) catch return null;
+        if (slot + 1 < vp.tps and k + 1 < frame_urls.len) continue;
+        // The last group pads by repeating its final frame.
+        var frames: [8][]const f32 = undefined;
+        for (0..vp.tps) |i| frames[i] = group[@min(i, slot)];
+        qwen_vision.buildPixelValuesVideo(pv_f32[k / vp.tps * group_values ..][0..group_values], frames[0..vp.tps], C, rh, rw, vp.patch, vp.merge);
     }
 
-    const bounds = qwen_vision.effectivePixelBounds(vp.min_pixels, vp.max_pixels);
-    const min_pixels = bounds.min;
-    const max_pixels = bounds.max;
-    if (bounds.clamped) logVisionPixelClamp(vp.max_pixels);
-    const first = decoded.items[0];
-    const rs = qwen_vision.smartResizeImage(first.h, first.w, factor, min_pixels, max_pixels);
-    const rh = rs.h;
-    const rw = rs.w;
-    const C: u32 = 3;
     const gh = rh / vp.patch;
     const gw = rw / vp.patch;
-    const n_per_group: usize = @as(usize, gh) * gw;
-    const feat: usize = @as(usize, C) * vp.tps * vp.patch * vp.patch;
-
-    // Resize every frame to the shared (rh, rw) target.
-    var frames_chw = std.ArrayList([]f32).empty;
-    defer {
-        for (frames_chw.items) |f| allocator.free(f);
-        frames_chw.deinit(allocator);
-    }
-    for (decoded.items) |d| {
-        const source_len: usize = @as(usize, d.h) * d.w * C;
-        const chw = allocator.alloc(f32, @as(usize, C) * rh * rw) catch return null;
-        qwen_vision.resizeRgbNormalizedChw(allocator, chw, d.rgb[0..source_len], d.h, d.w, rh, rw, resampleFilterFor(vp)) catch {
-            allocator.free(chw);
-            return null;
-        };
-        frames_chw.append(allocator, chw) catch {
-            allocator.free(chw);
-            return null;
-        };
-    }
-
-    // Group into tps-sized temporal patches, padding the last group by
-    // repeating its final frame.
-    const grid_t: usize = (frames_chw.items.len + vp.tps - 1) / vp.tps;
-    const pv_bytes = allocator.alloc(u8, grid_t * n_per_group * feat * 4) catch return null;
-    const pv_f32 = @as([*]f32, @ptrCast(@alignCast(pv_bytes.ptr)))[0 .. grid_t * n_per_group * feat];
-
-    var group_frames: [8][]const f32 = undefined;
-    var g: usize = 0;
-    while (g < grid_t) : (g += 1) {
-        var k: usize = 0;
-        while (k < vp.tps) : (k += 1) {
-            const idx = @min(g * vp.tps + k, frames_chw.items.len - 1);
-            group_frames[k] = frames_chw.items[idx];
-        }
-        const out_slice = pv_f32[g * n_per_group * feat ..][0 .. n_per_group * feat];
-        qwen_vision.buildPixelValuesVideo(out_slice, group_frames[0..vp.tps], C, rh, rw, vp.patch, vp.merge);
-    }
-
     log.info("  Decoded {d} frames → qwen video grid_t={d} grid {d}x{d} ({d} tokens, resized {d}x{d})\n", .{
-        frame_urls.len, grid_t, gh, gw, grid_t * n_per_group / (@as(usize, vp.merge) * vp.merge), rw, rh,
+        frame_urls.len, grid_t, gh, gw, grid_t * gh * gw / (@as(usize, vp.merge) * vp.merge), rw, rh,
     });
+    done = true;
     return .{ .pixels = pv_bytes, .grid_t = @intCast(grid_t), .grid_h = gh, .grid_w = gw };
 }
 
 /// A plugin tower's clip: every frame decoded to RGB8 back to back, all at the first frame's size (the plugin
 /// resizes; frames of a clip share one size). Null for an undecodable frame or one of another size.
-fn decodePluginVideo(allocator: std.mem.Allocator, frame_urls: []const []const u8) ?chat_mod.VideoData {
+fn decodePluginVideo(allocator: std.mem.Allocator, frame_urls: []const []const u8, budget: *MediaBudget) ?chat_mod.VideoData {
     if (frame_urls.len == 0) return null;
     var bytes: []u8 = &.{};
     var w: u32 = 0;
@@ -461,6 +450,7 @@ fn decodePluginVideo(allocator: std.mem.Allocator, frame_urls: []const []const u
         if (k == 0) {
             w = rgb.w;
             h = rgb.h;
+            if (!budget.take(frame_urls.len * rgb.rgb.len)) return null;
             bytes = allocator.alloc(u8, frame_urls.len * rgb.rgb.len) catch return null;
         }
         if (rgb.w != w or rgb.h != h) return null;
@@ -477,8 +467,15 @@ pub fn appendVideoUrlContent(
     list: *std.ArrayList(chat_mod.VideoData),
     frame_urls: []const []const u8,
     vp: chat_mod.VisionPreproc,
+    budget: *MediaBudget,
 ) void {
-    if (decodeVideoUrlContent(allocator, frame_urls, vp)) |vid| {
+    if (budget.refusal != null) return;
+    // `.gemma_budget` keeps an even spread of its own cap instead.
+    if (vp.mode != .gemma_budget and frame_urls.len > MAX_VIDEO_FRAMES) {
+        budget.refusal = std.fmt.comptimePrint("a video takes at most {d} frames: sample fewer", .{MAX_VIDEO_FRAMES});
+        return;
+    }
+    if (decodeVideoUrlContent(allocator, frame_urls, vp, budget)) |vid| {
         list.append(allocator, vid) catch allocator.free(vid.pixels);
     }
 }
@@ -499,6 +496,37 @@ test "decodeRgbOwned reads a GIF's first frame and a BMP, the formats the Anthro
         try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255 }, d.rgb);
     }
     try std.testing.expect(decodeRgbOwned(std.testing.allocator, "II*\x00not a tiff we read", true) == null);
+}
+
+test "decode: a header asking for more than 64 MP of pixels is refused before they are allocated" {
+    // 54 bytes: a BMP header alone, one pixel row past 8192 x 8192. stb reads the missing pixels as zeros.
+    var bmp: [54]u8 = @splat(0);
+    bmp[0..2].* = "BM".*;
+    std.mem.writeInt(u32, bmp[10..14], 54, .little); // pixel data offset
+    std.mem.writeInt(u32, bmp[14..18], 40, .little); // BITMAPINFOHEADER
+    std.mem.writeInt(u32, bmp[18..22], 8193, .little);
+    std.mem.writeInt(u32, bmp[22..26], 8192, .little);
+    std.mem.writeInt(u16, bmp[26..28], 1, .little); // planes
+    std.mem.writeInt(u16, bmp[28..30], 24, .little); // bits per pixel
+    try testing.expect(decodeRgbOwned(testing.allocator, &bmp, true) == null);
+}
+
+test "decode: a top-down BMP (negative height) decodes, its first row on top" {
+    // 2 x 2 at 24 bits: each row is two BGR pixels and 2 bytes of padding.
+    var bmp: [54 + 16]u8 = @splat(0);
+    bmp[0..2].* = "BM".*;
+    std.mem.writeInt(u32, bmp[10..14], 54, .little);
+    std.mem.writeInt(u32, bmp[14..18], 40, .little);
+    std.mem.writeInt(i32, bmp[18..22], 2, .little);
+    std.mem.writeInt(i32, bmp[22..26], -2, .little);
+    std.mem.writeInt(u16, bmp[26..28], 1, .little);
+    std.mem.writeInt(u16, bmp[28..30], 24, .little);
+    bmp[54..57].* = .{ 0, 0, 255 }; // red
+    const img = decodeRgbOwned(testing.allocator, &bmp, true) orelse return error.BadImage;
+    defer img.deinit(testing.allocator);
+    try testing.expectEqualSlices(u8, &.{ 255, 0, 0 }, img.rgb[0..3]);
+    const size = @import("../../sdk/media/image_pixels.zig").nativeSize(&bmp) orelse return error.BadImage;
+    try testing.expectEqual(@as(u32, 2), size.h);
 }
 
 test "clef: transparent image RGB follows the checkpoint processor" {
@@ -614,7 +642,7 @@ test "EmbeddingGemma 2 video: client frames become one clip, cut to the cap with
     var media = RequestMedia.init(a);
     defer media.deinit();
     const cut = try media.openVideos();
-    appendVideoUrlContent(a, media.videos(cut), &frames, vp);
+    appendVideoUrlContent(a, media.videos(cut), &frames, vp, &media.budget);
     const vid = (media.videosSlice(cut) orelse return error.Undecoded)[0];
     try testing.expectEqual(@as(u32, 4), vid.grid_t);
     try testing.expectEqual(@as(u32, 288 / 16), vid.grid_h);
@@ -629,12 +657,91 @@ test "EmbeddingGemma 2 video: client frames become one clip, cut to the cap with
 
     // Fewer frames than the cap are all kept; a frame that is not an image fails the clip, never silently thins it.
     const few = try media.openVideos();
-    appendVideoUrlContent(a, media.videos(few), frames[0..3], vp);
+    appendVideoUrlContent(a, media.videos(few), frames[0..3], vp, &media.budget);
     try testing.expectEqual(@as(u32, 3), (media.videosSlice(few) orelse return error.Undecoded)[0].grid_t);
     const bad = try media.openVideos();
     const broken = [_][]const u8{ frames[0], "data:image/png;base64,AAAA" };
-    appendVideoUrlContent(a, media.videos(bad), &broken, vp);
+    appendVideoUrlContent(a, media.videos(bad), &broken, vp, &media.budget);
     try testing.expect(media.videosSlice(bad) == null);
+}
+
+// The reference processor refuses a picture past 200:1: the min-pixel upscale of a thinner one outgrows any pixel cap.
+test "decode: a picture past 200 to 1 is refused, one at 200 to 1 is not" {
+    const a = testing.allocator;
+    const vp: chat_mod.VisionPreproc = .{ .mode = .qwen };
+    const at = try solidPngUrl(a, 200, 1, .{ 9, 9, 9, 255 });
+    defer a.free(at);
+    const past = try solidPngUrl(a, 1, 201, .{ 9, 9, 9, 255 });
+    defer a.free(past);
+    var media = RequestMedia.init(a);
+    defer media.deinit();
+    const images = try media.openImages();
+    try testing.expect(appendImageUrlContent(a, media.images(images), at, vp, &media.budget));
+    try testing.expect(!appendImageUrlContent(a, media.images(images), past, vp, &media.budget));
+    const video = try media.openVideos();
+    appendVideoUrlContent(a, media.videos(video), &.{past}, vp, &media.budget);
+    try testing.expect(media.videosSlice(video) == null);
+    try testing.expect(media.budget.refusal != null);
+}
+
+// A clip takes at most 768 frames (Qwen3-VL's own cap): a tower upscales even a tiny frame.
+test "decode: a clip past 768 frames is refused, one of 768 is not" {
+    const a = testing.allocator;
+    const url = try solidPngUrl(a, 2, 2, .{ 1, 2, 3, 255 });
+    defer a.free(url);
+    const frames = try a.alloc([]const u8, 769);
+    defer a.free(frames);
+    @memset(frames, url);
+    var media = RequestMedia.init(a);
+    defer media.deinit();
+    const slot = try media.openVideos();
+    appendVideoUrlContent(a, media.videos(slot), frames, .{ .mode = .plugin_rgb }, &media.budget);
+    try testing.expect(media.videosSlice(slot) == null);
+    try testing.expect(std.mem.indexOf(u8, media.budget.refusal.?, "768 frames") != null);
+    media.budget = .init();
+    appendVideoUrlContent(a, media.videos(slot), frames[0..768], .{ .mode = .plugin_rgb }, &media.budget);
+    try testing.expectEqual(@as(u32, 768), (media.videosSlice(slot) orelse return error.Undecoded)[0].grid_t);
+}
+
+// A Qwen clip is decoded one temporal patch at a time: host memory is the result plus that patch.
+test "decode: a Qwen clip does not hold every decoded frame" {
+    var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
+    defer std.debug.assert(limited.deinit() == .ok);
+    const a = limited.allocator();
+    const url = try solidPngUrl(testing.allocator, 256, 256, .{ 40, 50, 60, 255 });
+    defer testing.allocator.free(url);
+    const frames: [32][]const u8 = @splat(url);
+    // The result is 16 groups of 1.5 MiB; all 32 frames held as RGB and f32 would add 31 MiB.
+    limited.requested_memory_limit = 36 << 20;
+    var list: std.ArrayList(chat_mod.VideoData) = .empty;
+    defer {
+        for (list.items) |v| a.free(v.pixels);
+        list.deinit(a);
+    }
+    var budget: MediaBudget = .init();
+    appendVideoUrlContent(a, &list, &frames, .{ .mode = .qwen }, &budget);
+    try testing.expectEqual(@as(usize, 1), list.items.len);
+    try testing.expectEqual(@as(u32, 16), list.items[0].grid_t);
+}
+
+// Images and clips past the request's budget are refused by name, a clip before its second frame is decoded.
+test "decode: media past the request's budget is refused" {
+    const a = testing.allocator;
+    const url = try solidPngUrl(a, 64, 64, .{ 1, 2, 3, 255 });
+    defer a.free(url);
+    const vp: chat_mod.VisionPreproc = .{ .mode = .plugin_rgb };
+    var media = RequestMedia.init(a);
+    defer media.deinit();
+    media.budget.left = 20_000; // one 64x64 RGB picture, not two
+    const images = try media.openImages();
+    try testing.expect(appendImageUrlContent(a, media.images(images), url, vp, &media.budget));
+    try testing.expect(!appendImageUrlContent(a, media.images(images), url, vp, &media.budget));
+    try testing.expectEqualStrings(MediaBudget.OVER, media.budget.refusal.?);
+    try testing.expectEqual(@as(usize, 1), media.imagesSlice(images).?.len);
+    var clip: MediaBudget = .{ .left = 20_000 };
+    const video = try media.openVideos();
+    appendVideoUrlContent(a, media.videos(video), &.{ url, "data:image/png;base64,AAAA" }, vp, &clip);
+    try testing.expectEqualStrings(MediaBudget.OVER, clip.refusal.?);
 }
 
 test "radio video frames share frame 0's patch grid" {
@@ -647,14 +754,15 @@ test "radio video frames share frame 0's patch grid" {
     const url = try solidPngUrl(a, 32, 24, .{ 10, 20, 30, 255 });
     defer a.free(url);
     const frames = [_][]const u8{ url, url };
-    const vid = decodeVideoUrlContent(a, &frames, vp) orelse return error.Undecoded;
+    var budget: MediaBudget = .init();
+    const vid = decodeVideoUrlContent(a, &frames, vp, &budget) orelse return error.Undecoded;
     defer a.free(vid.pixels);
     try testing.expectEqual(@as(u32, 2), vid.grid_t);
     try testing.expectEqual(@as(u32, 576), vid.grid_w);
     try testing.expectEqual(@as(u32, 448), vid.grid_h);
     try testing.expectEqual(@as(usize, 2 * 3 * 576 * 448 * 4), vid.pixels.len);
     const broken = [_][]const u8{ url, "data:image/png;base64,AAAA" };
-    try testing.expect(decodeVideoUrlContent(a, &broken, vp) == null);
+    try testing.expect(decodeVideoUrlContent(a, &broken, vp, &budget) == null);
 }
 
 test "rgbaToRgb and div255 match scalar across 0..65025, edge lengths, and per-lane non-opaque" {

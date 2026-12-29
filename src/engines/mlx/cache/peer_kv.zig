@@ -25,8 +25,18 @@ const Header = struct {
     const Checkpoint = struct { pos: usize, ssm: []const [2]bool };
 };
 
-const kv_fields = [_][]const u8{ "k", "v", "ks", "kb", "vs", "vb" };
+const kv_fields_dense = [_][]const u8{ "k", "v" };
+const kv_fields_sym8 = [_][]const u8{ "k", "v", "ks", "vs" };
+const kv_fields_affine = [_][]const u8{ "k", "v", "ks", "kb", "vs", "vb" };
 const ssm_fields = [_][]const u8{ "conv", "state" };
+
+fn kvFieldsFor(scheme: kv_quant.Scheme) []const []const u8 {
+    return switch (scheme) {
+        .off => &kv_fields_dense,
+        .sym_i8 => &kv_fields_sym8,
+        .affine => &kv_fields_affine,
+    };
+}
 
 pub const Encoded = struct {
     arena: std.heap.ArenaAllocator,
@@ -81,8 +91,13 @@ pub fn encode(allocator: std.mem.Allocator, m: prefix_cache_mod.HotPrefixCache.K
     for (snap.entries, kv_meta, 0..) |e, *meta, i| {
         meta.* = .{ @intFromBool(e.initialized), e.offset, e.base, e.keep, e.window };
         if (!e.initialized) continue;
-        const parts = [_]mlx.mlx_array{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases };
-        for (parts[0..if (snap.config.scheme != .off) 6 else 2], kv_fields[0..if (snap.config.scheme != .off) 6 else 2]) |arr, field| {
+        const fields = kvFieldsFor(snap.config.scheme);
+        const parts = switch (snap.config.scheme) {
+            .off => [_]mlx.mlx_array{ e.keys, e.values, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null }, .{ .ctx = null } },
+            .sym_i8 => [_]mlx.mlx_array{ e.keys, e.values, e.keys_scales, e.values_scales, .{ .ctx = null }, .{ .ctx = null } },
+            .affine => [_]mlx.mlx_array{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases },
+        };
+        for (parts[0..fields.len], fields) |arr, field| {
             try add(a, &names, &arrays, try std.fmt.allocPrint(a, "kv.{d}.{s}", .{ i, field }), arr, s);
         }
     }
@@ -172,9 +187,30 @@ pub fn decode(allocator: std.mem.Allocator, env: *const peer_wire.DecodedEnvelop
         e.keep = @intCast(meta[3]);
         e.window = @intCast(meta[4]);
         if (!init) continue;
-        const slots = [_]*mlx.mlx_array{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases };
-        for (slots[0..if (env.quant_config.scheme != .off) 6 else 2], kv_fields[0..if (env.quant_config.scheme != .off) 6 else 2]) |slot, field| {
+        const fields = kvFieldsFor(env.quant_config.scheme);
+        const slots = switch (env.quant_config.scheme) {
+            .off => [_]*mlx.mlx_array{ &e.keys, &e.values, &e.keys_scales, &e.values_scales, &e.keys_biases, &e.values_biases },
+            .sym_i8 => [_]*mlx.mlx_array{ &e.keys, &e.values, &e.keys_scales, &e.values_scales, &e.keys_biases, &e.values_biases },
+            .affine => [_]*mlx.mlx_array{ &e.keys, &e.values, &e.keys_scales, &e.keys_biases, &e.values_scales, &e.values_biases },
+        };
+        for (slots[0..fields.len], fields) |slot, field| {
             slot.* = try Take(env, used, try std.fmt.bufPrint(&name_buf, "kv.{d}.{s}", .{ i, field }), offset - base);
+        }
+        if (env.quant_config.scheme == .sym_i8) {
+            if (mlx.mlx_array_dtype(e.keys) != .uint32 or mlx.mlx_array_dtype(e.values) != .uint32 or
+                mlx.mlx_array_dtype(e.keys_scales) != .float16 or mlx.mlx_array_dtype(e.values_scales) != .float16)
+            {
+                return error.BadEnvelope;
+            }
+            const gs: c_int = @intCast(env.quant_config.group_size);
+            const k_dim = kv_quant.unpackedDim(mlx.getShape(e.keys)[3], 8);
+            const v_dim = kv_quant.unpackedDim(mlx.getShape(e.values)[3], 8);
+            if (k_dim <= 0 or v_dim <= 0 or @rem(k_dim, gs) != 0 or @rem(v_dim, gs) != 0 or
+                mlx.getShape(e.keys_scales)[3] != @divExact(k_dim, gs) or
+                mlx.getShape(e.values_scales)[3] != @divExact(v_dim, gs))
+            {
+                return error.BadEnvelope;
+            }
         }
     }
     cache.step = h.step;

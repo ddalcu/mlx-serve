@@ -26,7 +26,6 @@ const discovery = @import("../registry/discovery.zig");
 const plugin_served = @import("plugin/served.zig");
 const plugin_engine = @import("plugin/engine.zig");
 const stb = @import("stb");
-const webp = @import("webp");
 
 const Conn = server_mod.Conn;
 
@@ -527,6 +526,26 @@ pub const MUSIC_ROUTE_HINT = "loaded audio model is a music generator; POST /v1/
 pub const TTS_ROUTE_HINT = "loaded audio model is a TTS voice; POST /v1/audio/speech";
 pub const SOUND_ROUTE_HINT = "loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations";
 
+/// A raw PCM stream's head; its chunks follow, and the zero chunk only when the audio is complete.
+pub const PCM_STREAM_HEAD = "HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+
+/// Streamed speech, 16-bit mono: an SSE `audio` event, or one chunk of a raw PCM body.
+pub fn sendAudioFrame(allocator: std.mem.Allocator, conn: *Conn, want_sse: bool, sample_rate: u32, pcm: []const u8) !void {
+    if (want_sse) {
+        const encoder = std.base64.standard.Encoder;
+        const data = try allocator.alloc(u8, encoder.calcSize(pcm.len));
+        defer allocator.free(data);
+        var head: [96]u8 = undefined;
+        try conn.writeAllNoFlush(try std.fmt.bufPrint(&head, "data: {{\"type\":\"audio\",\"format\":\"pcm16\",\"sample_rate\":{d},\"data\":\"", .{sample_rate}));
+        try conn.writeAllNoFlush(encoder.encode(data, pcm));
+        return conn.writeAll("\"}\n\n");
+    }
+    var size: [24]u8 = undefined;
+    try conn.writeAllNoFlush(try std.fmt.bufPrint(&size, "{x}\r\n", .{pcm.len}));
+    try conn.writeAllNoFlush(pcm);
+    try conn.writeAll("\r\n");
+}
+
 /// `extra` is a JSON fragment (`,"key":value`) spliced into the streaming `complete` event.
 pub fn sendWavWith(allocator: std.mem.Allocator, conn: *Conn, wav: []const u8, want_stream: bool, extra: []const u8) !void {
     if (want_stream) {
@@ -687,10 +706,15 @@ fn sumSafetensorsIn(io: std.Io, dir: std.Io.Dir) u64 {
 
 const h3_bill = @import("../../plugins/minimax_h3/config.zig");
 
-/// Frees every H3 engine's resident cache; returns the bytes released. For a load that would
-/// otherwise be refused for memory.
-pub fn releaseMediaResidency() u64 {
-    return minimax_h3.releaseAllResidents();
+/// Frees every H3 engine's resident cache but the one of the plugin handle `keep`; returns the bytes released.
+/// For work that would otherwise be refused for memory.
+pub fn releaseMediaResidency(keep: ?*const anyopaque) u64 {
+    return minimax_h3.releaseAllResidents(keep);
+}
+
+/// What the H3 engine at `handle` keeps loaded now; null for any other plugin.
+pub fn residentSetBytes(handle: *const anyopaque) ?u64 {
+    return minimax_h3.residentBytes(handle);
 }
 
 /// The generation peak a media load preflight bills: the media plugin's load bill, else the pack's safetensors —
@@ -732,7 +756,7 @@ fn sendJsonPieces(conn: *Conn, allocator: std.mem.Allocator, pieces: []const []c
     var num: [20]u8 = undefined;
     const ns = std.fmt.bufPrint(&num, "{d}", .{len}) catch unreachable;
     try hdr.appendSlice(allocator, ns);
-    try hdr.appendSlice(allocator, "\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
+    try hdr.appendSlice(allocator, "\r\nConnection: close\r\n\r\n");
     try conn.writeAllNoFlush(hdr.items);
     conn.length_framed = true;
     for (pieces[0 .. pieces.len - 1]) |p| try conn.writeAllNoFlush(p);
@@ -748,7 +772,7 @@ fn sendBytes(conn: *Conn, allocator: std.mem.Allocator, content_type: []const u8
     var num: [20]u8 = undefined;
     const ns = std.fmt.bufPrint(&num, "{d}", .{payload.len}) catch unreachable;
     try hdr.appendSlice(allocator, ns);
-    try hdr.appendSlice(allocator, "\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
+    try hdr.appendSlice(allocator, "\r\nConnection: close\r\n\r\n");
     try conn.writeAllNoFlush(hdr.items);
     conn.length_framed = true;
     try conn.writeAll(payload);
@@ -773,8 +797,10 @@ pub fn sendTypedError(conn: *Conn, code: u16, err_type: ?[]const u8, msg: []cons
         std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"{s}\",\"type\":\"{s}\"}}}}", .{ esc, t }) catch return
     else
         std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"{s}\"}}}}", .{esc}) catch return;
+    // Short of memory now is worth a retry, as a full admission queue is; a 400 too_large never is.
+    if (code == 503 and err_type != null and std.mem.eql(u8, err_type.?, "out_of_memory")) conn.retry_after = true;
     var hdr: [256]u8 = undefined;
-    const head = std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} Error\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", .{ code, body.len }) catch return;
+    const head = std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} Error\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n{s}\r\n", .{ code, body.len, if (conn.retry_after) "Retry-After: 1\r\n" else "" }) catch return;
     try conn.writeAllNoFlush(head);
     conn.length_framed = true;
     try conn.writeAll(body);
@@ -1486,7 +1512,7 @@ test "parseSize parses WxH and rejects garbage" {
 }
 
 test "Modality.modelType round-trips through modalityFromType" {
-    for ([_]Modality{ .image, .audio, .video, .mesh, .decision, .diarization }) |m| {
+    for ([_]Modality{ .image, .audio, .video, .mesh, .decision, .diarization, .motion }) |m| {
         try testing.expectEqual(m, modalityFromType(m.modelType()).?);
     }
 }
@@ -1596,7 +1622,7 @@ test "fitRefDims preserves aspect, caps at ~1MP, rounds to multiples of 32, neve
 
 test "decodeImageToBCHW covers with a center crop instead of stretching" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // 100x50 source: black | white(center 50 cols) | black. Covering a 50x50
     // target must sample ONLY the centered square window → all white.

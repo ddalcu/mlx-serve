@@ -18,7 +18,9 @@ extension AppState {
         switch serverOptions.voiceEngine {
         case .system: return .system(voice.selectedVoiceId ?? "")
         case .kokoro: return .kokoro(serverOptions.kokoroVoice)
+        case .phonon: return .phonon
         case .clone:  return .clone(serverOptions.voiceClonePath)
+        case .customTTS: return .customTTS(serverOptions.customVoice)
         case .lfm3:   return .lfm3(serverOptions.lfm3Voice)
         }
     }

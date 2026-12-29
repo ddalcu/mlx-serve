@@ -46,6 +46,7 @@ let supportedModelTypes: Set<String> = [
     "llama", "mistral", "mistral_large5", "nemochonk", // Mistral 5 / NemoChonk (Mistral release / mlx-lm layout)
     "lfm2", "lfm2_vl", "lfm2-vl", "lfm2_moe", // Liquid LFM2.5; the VL tag adds a SigLIP2-NaFlex tower
     "lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni", // Liquid LFM3: text, VL, speech in + out, all of it
+    "dory2",
     "nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni",
     "nemo_speechlm", "nemotron_transcribe", // NVIDIA Nemotron 3.5 Transcribe (speech in, Nemotron-H trunk); mlx-audio names it the second
     "laguna", // poolside Laguna S 2.1 (117.6B-A8.5B MoE coder)
@@ -94,7 +95,7 @@ private let mediaModelTypePrefixes: [String] = ["flux2", "krea", "mage_flow", "q
 private let mediaModelTypeExactValues: Set<String> = [
     "qwen3_tts", "dense", "AudioVideo", "acestep", "acemusic", "minimax_h3", "minimax_h3_image", "minimax_music3", "kokoro",
     "mageflow", "stable_audio3", "clef", "d1", "yue2", "heartmula", "nemotron_diarization", "trellis2", "pixal3d",
-    "idol", "bailingmm_moe_v2_lite",
+    "idol", "flito", "bailingmm_moe_v2_lite", "gradium_phonon_tts", "supertonic", "stella_gnm_motion",
 ]
 
 /// `dense` is a generic `model_type`: the server's ming_tts claims it only beside `ditar_config` and
@@ -132,7 +133,7 @@ func isDecisionModelType(_ modelType: String) -> Bool {
 /// pane's Audio section via `AudioModelPreset.allIncludingVoiceOnly`, so this
 /// hides nothing the user needs; it only keeps the Discover door shut.
 func discoverableMediaModelType(_ modelType: String) -> Bool {
-    modelType != "kokoro" && isMediaModelType(modelType)
+    !["kokoro", "supertonic"].contains(modelType) && isMediaModelType(modelType)
 }
 
 /// Which create pane a media checkpoint belongs to.
@@ -172,9 +173,9 @@ enum MediaModality: CaseIterable {
             || modelType.hasPrefix("mage_flow") || modelType == "mageflow"
             || modelType.hasPrefix("qwen_image") || modelType == "moss_image" || modelType == "minimax_h3_image"
             || modelType == "bailingmm_moe_v2_lite" { self = .image; return }
-        if modelType.hasPrefix("hunyuan3d") || modelType == "trellis2" || modelType == "pixal3d" || modelType == "idol" { self = .mesh; return }
+        if modelType.hasPrefix("hunyuan3d") || modelType == "trellis2" || modelType == "pixal3d" || modelType == "idol" || modelType == "flito" { self = .mesh; return }
         switch modelType {
-        case "qwen3_tts", "kokoro", "dense": self = .voice
+        case "qwen3_tts", "kokoro", "dense", "gradium_phonon_tts", "supertonic": self = .voice
         case "acestep", "acemusic", "minimax_music3", "yue2", "heartmula": self = .music
         case "stable_audio3": self = .sound
         case "AudioVideo", "minimax_h3": self = .video
@@ -285,6 +286,9 @@ struct HFModel: Identifiable, Codable {
     /// which a subfoldered repo doesn't have, so the fetch always happens).
     var mlxVariants: [MlxVariant] = []
 
+    /// Check the file list because some repositories lack the gguf tag.
+    var hasGgufFiles: Bool = false
+
     enum CodingKeys: String, CodingKey {
         case id, downloads, likes, lastModified, tags, safetensors, config
         case pipelineTag = "pipeline_tag"
@@ -334,6 +338,7 @@ struct HFModel: Identifiable, Codable {
     /// negative that hid legit downloads.
     var isSupportedArchitecture: Bool {
         if isGgufRepo || isServedMediaRepo { return true }
+        if let mt = config?.modelType, supportedModelTypes.contains(mt) { return true }
         guard let tags, !tags.isEmpty else { return true }
         // HF tags every repo with its config.json model_type, so a served
         // model_type counts verbatim, no family prefix needed.
@@ -343,13 +348,9 @@ struct HFModel: Identifiable, Codable {
         }
     }
 
-    /// True when this repo ships GGUF artifacts (HF tags it `gguf`). These download
-    /// via the single-file GGUF path — the user picks a quant from the repo's
-    /// `.gguf` list — and the server serves them through the embedded llama.cpp
-    /// engine. Distinct from MLX/safetensors repos,
-    /// which download the whole weight tree.
+    /// Download only the selected quantization for GGUF and all weights for other formats.
     var isGgufRepo: Bool {
-        (tags ?? []).contains { $0.lowercased() == "gguf" }
+        hasGgufFiles || (tags ?? []).contains { $0.lowercased() == "gguf" }
     }
 
     /// True when this repo ships one complete MLX model PER SUBFOLDER — a shelf

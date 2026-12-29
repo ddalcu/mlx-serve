@@ -5,22 +5,21 @@ the attention-MoE family's shared parse and load: `flint` reuses them from its o
 `ubench_test.zig` is an env-gated GEMV bench.
 
 - Forward: `Decoder(TableEmbed, RmsNorm, DecodeCopies(LagunaAttention(.softplus_gate)), family.Mlp, AddNorm, LmHead)`.
-  `Mlp` is a dense `GatedMlp` on `mlp_only_layers` (found by `mlp.switch_mlp.gate_proj.weight` presence, as the
-  legacy) or the routed experts (`Moe`: sigmoid + selection bias, renormed per `norm_topk_prob`,
-  `moe_routed_scaling_factor`, an ungated shared expert). Serial: the table refuses batched rows, as the legacy never
-  batches Laguna.
+  `Mlp` is a dense `GatedMlp` on `mlp_only_layers` (found by `mlp.switch_mlp.gate_proj.weight` presence) or the routed
+  experts (`Moe`: sigmoid + selection bias, renormed per `norm_topk_prob`, `moe_routed_scaling_factor`, an ungated
+  shared expert). Serial: the table refuses batched rows.
 - Parse: per-layer heads, YaRN on full layers with the mscale COMPUTED (0.1·ln(factor)+1, never the config's
   `attention_factor`; XS ships 1.0), the context the YaRN window resolves. `gating` may be a bool. Read as the
   engine reads them: a `text_config` nesting, a flat `rope_parameters` of type default (flint-int4), an empty
   `vision_config`, `pooling_mode`, a missing `vocab_size`/`moe_intermediate_size` (widths off the
-  tensors). Declined (`proof_test.zig` lists every shape, with what the legacy reading did): router logit
+  tensors). Declined (`proof_test.zig` lists every shape): router logit
   softcapping, non-per-head gating, no `layer_types`/`sliding_window`/`head_dim` (Laguna: no `rope_parameters`),
-  feature keys the legacy dropped (`rope_scaling`, `expert_quant`, KV sharing, `global_head_dim`, `swiglu_limit`,
+  feature keys nothing reads (`rope_scaling`, `expert_quant`, KV sharing, `global_head_dim`, `swiglu_limit`,
   `attention_k_eq_v`), a full-layer rope type but default (YaRN on Laguna), YaRN without
   `original_max_position_embeddings`, a malformed value.
 - Proof against a released config: `poolside/Laguna-XS-2.1-NVFP4-mlx` and `RecursiveSI/flint-int4`
   (`engines/mlx/plugin/fixtures/mlx_lm/`) at the proof geometry
-  (`both.atGeometry`) replay tapes recorded live against the legacy forward; the XS YaRN `beta_fast` 64 fails it.
+  (`both.atGeometry`) replay frozen tapes; the XS YaRN `beta_fast` 64 fails it.
 - Sliding layers keep a ring of window + 2048 rows (`CacheFacts.sliding_ring`, the family's parse: flint too).
 - Load: router `mlp.gate` or HF-native `mlp.gate.proj` (probe); a missing selection bias is zeros (the reference
   zero-inits it). Decode-attn-quant side copies built at load and read at solo one-row steps through
@@ -29,19 +28,14 @@ the attention-MoE family's shared parse and load: `flint` reuses them from its o
   `forwardMoeWith` over steps crossing the window (prefill, decode, verify, captures) and greedy decode. Mutations:
   route scale 1, no mscale.
 - Drafters: `SpecHooks.trunk_weight` (the bare table and head) + `caps.dflash_capture`, so a pack with an in-dir
-  DFlash sidecar binds the plugin (the legacy served it); the drafted stream replays one recorded from the legacy
-  forward, whose embedding rows and draft head matched bit for bit.
+  DFlash sidecar binds the plugin.
 
 ## Served
 
-In `served.zig`, on the legacy parse's `ModelConfig`, whose sliding and MoE fields size and bill the cache. The
-legacy forward is deleted with flint's (`served.legacy_removed`: a pack the plugin declines is refused
-by name): `lagunaAttnWith`, the laguna arms of `forward/layered.zig` and `load/layers_layered.zig`, the laguna
-batching line, the `proj_bench` rung that called it, and its bases proofs (these plugins cover them). Proofs replay
-tapes recorded from it (`fixtures/*.tape`, `engines/mlx/plugin/tape.zig`). Not ported: the opt-in fused QKV, which
-never won.
+On the engine parse's `ModelConfig`, whose sliding and MoE fields size and bill the cache. Proofs replay frozen tapes
+(`fixtures/*.tape`, `engines/mlx/plugin/tape.zig`). A fused QKV was tried and never won.
 
-## Rules moved from the root AGENTS.md
+## Rules
 
 - Supported-architectures row: nvfp4 experts, softplus attn out gate, YaRN + sliding, sigmoid routing, UNGATED shared
   expert. Serial.

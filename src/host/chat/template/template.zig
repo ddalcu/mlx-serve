@@ -162,6 +162,9 @@ pub const Input = struct {
     usage: ?*Usage = null,
     /// When set, `strftime_now` formats this UTC Unix timestamp instead of the local wall clock.
     now_unix: ?i64 = null,
+    /// A caller's compiled parse of `template` (a model's config compiles it once at load):
+    /// the render reads this tree and never opens `template` at all.
+    compiled: ?*const Template = null,
 };
 
 /// The work a render took, in the units of its limits.
@@ -177,19 +180,21 @@ pub const Usage = struct {
 /// The largest template text the engine reads.
 pub const max_template_len = 4 << 20;
 
-/// The rendered prompt, allocated in `arena` with everything the render built: the template is parsed for this
-/// render alone, inside its memory budget. Nothing is freed or moved before the caller frees `arena` (an arena: the
-/// render leaks into any other allocator).
+/// The rendered prompt, allocated in `arena` with everything the render built: without `in.compiled` the
+/// template is parsed for this render alone, inside its memory budget; with it, the render reads the given
+/// tree. Nothing is freed or moved before the caller frees `arena` (an arena: the render leaks into any
+/// other allocator).
 pub fn renderJson(arena: std.mem.Allocator, in: Input, diag: *Diagnostic) Error![]const u8 {
     @setRuntimeSafety(true);
     const json = JsonContext{ .messages = in.messages_json, .tools = in.tools_json, .extra = in.extra_json };
-    return (try renderTree(arena, null, .{
+    const tree: ?Tree = if (in.compiled) |t| .{ .src = t.src, .body = t.body } else null;
+    return (try renderTree(arena, tree, .{
         .context = json.context(),
         .add_generation_prompt = in.add_generation_prompt,
         .limits = in.limits,
         .usage = in.usage,
         .now_unix = in.now_unix,
-    }, diag, in.template)).bytes;
+    }, diag, if (tree == null) in.template else null)).bytes;
 }
 
 const Tree = struct { src: []const u8, body: []const ast.Node };
@@ -338,6 +343,20 @@ test "template: a template compiled once renders on many threads at once, each a
     for (&threads, &oks, 0..) |*t, *ok, i| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &compiled, &jsons[i % jsons.len], ok });
     for (threads) |t| t.join();
     for (oks) |ok| try testing.expect(ok);
+}
+
+test "template: renderJson with a caller's compiled tree never opens the source" {
+    var diag = Diagnostic{};
+    var tpl = try Template.compile(testing.allocator, "{% for m in messages %}[{{ m.role }}] {{ m.content }}\n{% endfor %}", &diag);
+    defer tpl.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const in: Input = .{ .template = "{{ {% not a template", .compiled = &tpl, .messages_json = "[{\"role\":\"user\",\"content\":\"hi\"}]", .tools_json = null, .extra_json = "{}", .add_generation_prompt = false };
+    const first = try renderJson(arena, in, &diag);
+    const second = try renderJson(arena, in, &diag);
+    try testing.expectEqualStrings("[user] hi\n", first);
+    try testing.expectEqualStrings(first, second);
 }
 
 test "template: a template that does not compile fails at compile, with its place" {

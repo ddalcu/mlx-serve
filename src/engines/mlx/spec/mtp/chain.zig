@@ -343,7 +343,7 @@ pub fn mtpLookupDrafts(self: *Generator, allocator: std.mem.Allocator, plan: Mtp
     const idx = try self.mtpLookupIndex(allocator);
     const remaining: u32 = @intCast(self.max_tokens -| self.completion_tokens -| 1);
     const lookup_cap = depth_bounds.lookupCap(mtp_lookup.MAX_DRAFT_STRONG, depth_bounds.active);
-    const got = idx.match(t1, lookup_cap);
+    const got = idx.copyAfter(t1, lookup_cap, mtp_lookup.MIN_SUFFIX);
     return mtp_lookup.gate(got, remaining, self.mtp_lookup_ema, self.mtp_round_ema, plan.m_lo, self.mtp_lookup_streak, self.mtpLookupCosts(plan.m_lo));
 }
 
@@ -351,7 +351,7 @@ pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpR
     const k = try self.mtpLookupDrafts(allocator, plan, t1);
     const lookup_cap = depth_bounds.lookupCap(mtp_lookup.MAX_DRAFT_STRONG, depth_bounds.active);
     if (k == 0 or k < depth_bounds.floorFor(depth_bounds.active, lookup_cap)) return null;
-    const got = (try self.mtpLookupIndex(allocator)).match(t1, lookup_cap);
+    const got = (try self.mtpLookupIndex(allocator)).copyAfter(t1, lookup_cap, mtp_lookup.MIN_SUFFIX);
     const Once = struct {
         var logged = false;
     };

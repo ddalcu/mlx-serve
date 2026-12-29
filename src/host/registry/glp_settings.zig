@@ -47,8 +47,8 @@ test "savedArm: a model's saved vector arms its load at the saved alpha; none ar
     const dir = try a.dupe(u8, root[0..try tmp.dir.realPath(io, &root)]);
     try tmp.dir.writeFile(io, .{ .sub_path = "v.gguf", .data = try glp_file.vector(a, "v", &.{ 1, 2 }, 4, 1) });
     try tmp.dir.createDirPath(io, ".mlx-serve");
-    env.set(.HOME, (try a.dupeSentinel(u8, dir, 0)).ptr);
-    defer env.unset(.HOME);
+    const saved = env.override(.HOME, (try a.dupeSentinel(u8, dir, 0)).ptr);
+    defer saved.restore();
     const file = ".mlx-serve/model-settings.json";
     try tmp.dir.writeFile(io, .{ .sub_path = file, .data = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"glp\":{{\"path\":\"{s}/v.gguf\",\"alpha\":1.5}}}}}}", .{ dir, dir }) });
     const armed = (try savedArm(dir, io, a)).?;

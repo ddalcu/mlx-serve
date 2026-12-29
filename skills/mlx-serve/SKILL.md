@@ -18,6 +18,7 @@ Ollama compatible chat, plus native endpoints for images, speech, music, sound e
 - CORS is open (`Access-Control-Allow-Origin: *`): a browser game can call it
   directly.
 - Up? `curl -s "$MLX_SERVE_URL/health"`
+- Machine-readable API spec: `GET /openapi.json` (OpenAPI 3.1.0, generated from the server's route table).
 
 ## Pick models from `/v1/models`, never guess ids
 
@@ -38,6 +39,7 @@ Each row has `id` (like `org/name`), `capabilities`, `state` (`ready`,
 | `music` | `POST /v1/audio/music-generations` | media.md |
 | `sound` | `POST /v1/audio/sound-generations` (sound effects) | media.md |
 | `transcription` | `POST /v1/audio/transcriptions` (speech to text, word times, subtitles) | media.md |
+| `transcription`, live microphone | WebSocket `/v1/audio/conversation` | media.md |
 | `video` | `POST /v1/video/generations` | media.md |
 | `3d` | `POST /v1/3d/generations` | media.md |
 | `decisions` | `POST /v1/decisions`, `POST /v1/systemone` | decisions.md |

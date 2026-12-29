@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const qvis = @import("../../sdk/vision/qwen_vision.zig");
+const image_pixels = @import("../../sdk/media/image_pixels.zig");
 
 pub const IMAGE_SIZE: u32 = 1024;
 /// How much room the square crop leaves around the subject, per `mode`.
@@ -56,11 +57,7 @@ pub fn resize(a: std.mem.Allocator, src: []const u8, w: u32, h: u32, nw: u32, nh
 }
 
 /// Whether any pixel is not fully opaque (`has_real_alpha`).
-pub fn hasRealAlpha(rgba: []const u8) bool {
-    var i: usize = 3;
-    while (i < rgba.len) : (i += 4) if (rgba[i] < 255) return true;
-    return false;
-}
+pub const hasRealAlpha = image_pixels.hasRealAlpha;
 
 /// The input resized so its short side is `size` (1024 as released).
 pub fn toShortSide(a: std.mem.Allocator, src: []const u8, w: u32, h: u32, size: u32) !Rgba {

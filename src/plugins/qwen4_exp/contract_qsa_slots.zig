@@ -49,13 +49,14 @@ pub const RingSlots = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &ring_launch,
     arena: std.heap.ArenaAllocator,
+    seq_len: usize = 1,
     shape: Shape = undefined,
     k_new: []f64 = &.{},
     rings: []f64 = &.{},
     args: [1 + batched_slots.QSA_RING_SLOTS_MAX]mlx.mlx_array = undefined,
 
-    fn init(a: std.mem.Allocator) RingSlots {
-        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    fn initSeq(a: std.mem.Allocator, seq_len: usize) RingSlots {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .seq_len = seq_len };
     }
 
     pub fn deinit(self: *RingSlots) void {
@@ -63,12 +64,14 @@ pub const RingSlots = struct {
         self.arena.deinit();
     }
 
-    pub fn geometry(_: *const RingSlots, shape: Shape) ?metal.Geometry {
+    pub fn geometry(self: *const RingSlots, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.rows > batched_slots.QSA_RING_SLOTS_MAX) return null;
         if (shape.n != RING or shape.k != D) return null;
+        if (self.seq_len < 1 or self.seq_len > batched_slots.QSA_RING_SLOTS_MAX_S or self.seq_len >= RING) return null;
         const k_c: c_int = @intCast(shape.rows);
         var g = metal.Geometry{ .grid = .{ 256, 1, k_c }, .tg = .{ 256, 1, 1 } };
         g.out(&.{ k_c, QSA_RING_ROWS, D }, .bfloat16);
+        g.int("S", @as(c_int, @intCast(self.seq_len)));
         return g;
     }
 
@@ -78,23 +81,24 @@ pub const RingSlots = struct {
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
         const k = shape.rows;
-        self.k_new = try a.alloc(f64, k * D);
+        const sl = self.seq_len;
+        self.k_new = try a.alloc(f64, k * sl * D);
         self.rings = try a.alloc(f64, k * RING * D);
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         for (self.k_new) |*v| v.* = host.rt(.bfloat16, rng.floatNorm(f64));
         for (self.rings) |*v| v.* = host.rt(.bfloat16, rng.floatNorm(f64));
         if (fill == .nonfinite) {
-            self.rings[1 * D + 3] = std.math.nan(f64);
+            self.rings[sl * D + 3] = std.math.nan(f64);
             self.k_new[7] = std.math.inf(f64);
             self.rings[(RING - 1) * D + 11] = -std.math.inf(f64);
             if (k > 1) {
-                self.rings[(1 * RING + 2) * D + 5] = std.math.nan(f64);
-                self.k_new[1 * D + 9] = -std.math.inf(f64);
+                self.rings[(1 * RING + sl) * D + 5] = std.math.nan(f64);
+                self.k_new[(1 * sl + sl - 1) * D + 9] = -std.math.inf(f64);
             }
         }
         self.rig.reset();
-        self.args[0] = try self.rig.input(.bfloat16, &.{ @intCast(k), 1, D }, self.k_new);
+        self.args[0] = try self.rig.input(.bfloat16, &.{ @intCast(k), @intCast(sl), D }, self.k_new);
         for (0..k) |j| {
             self.args[1 + j] = try self.rig.input(.bfloat16, &.{ 1, QSA_RING_ROWS, D }, self.rings[j * RING * D ..][0 .. RING * D]);
         }
@@ -113,12 +117,13 @@ pub const RingSlots = struct {
     }
 
     pub fn reference(self: *const RingSlots, want: []f64, mag: []f64) !void {
+        const sl = self.seq_len;
         for (0..self.shape.rows) |bb| {
             for (0..RING) |r| {
-                const src = if (r < RING - 1)
-                    self.rings[(bb * RING + r + 1) * D ..][0..D]
+                const src = if (r < RING - sl)
+                    self.rings[(bb * RING + r + sl) * D ..][0..D]
                 else
-                    self.k_new[bb * D ..][0..D];
+                    self.k_new[(bb * sl + (r - (RING - sl))) * D ..][0..D];
                 for (0..D) |d| {
                     const idx = (bb * RING + r) * D + d;
                     want[idx] = src[d];
@@ -131,6 +136,7 @@ pub const RingSlots = struct {
     pub fn replaced(self: *RingSlots) ![]const u8 {
         const s = self.rig.stream();
         const k = self.shape.rows;
+        const sl_c: c_int = @intCast(self.seq_len);
         const strides3 = [_]c_int{ 1, 1, 1 };
         var rows: [batched_slots.QSA_RING_SLOTS_MAX]mlx.mlx_array = undefined;
         var built: usize = 0;
@@ -141,10 +147,10 @@ pub const RingSlots = struct {
             const j_c: c_int = @intCast(j);
             var old_tail = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(old_tail);
-            try mlx.check(mlx.mlx_slice(&old_tail, self.args[1 + j], &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, QSA_RING_ROWS, D }, 3, &strides3, 3, s));
+            try mlx.check(mlx.mlx_slice(&old_tail, self.args[1 + j], &[_]c_int{ 0, sl_c, 0 }, 3, &[_]c_int{ 1, QSA_RING_ROWS, D }, 3, &strides3, 3, s));
             var k_j = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(k_j);
-            try mlx.check(mlx.mlx_slice(&k_j, self.args[0], &[_]c_int{ j_c, 0, 0 }, 3, &[_]c_int{ j_c + 1, 1, D }, 3, &strides3, 3, s));
+            try mlx.check(mlx.mlx_slice(&k_j, self.args[0], &[_]c_int{ j_c, 0, 0 }, 3, &[_]c_int{ j_c + 1, sl_c, D }, 3, &strides3, 3, s));
             const parts = [_]mlx.mlx_array{ old_tail, k_j };
             const vec = mlx.mlx_vector_array_new_data(&parts, 2);
             defer _ = mlx.mlx_vector_array_free(vec);
@@ -171,13 +177,14 @@ pub const ScoreSlots = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &score_launch,
     arena: std.heap.ArenaAllocator,
+    seq_len: usize = 1,
     shape: Shape = undefined,
     q: []f64 = &.{},
     pools: []f64 = &.{},
     args: [2 + batched_slots.QSA_SCORE_SLOTS_MAX]mlx.mlx_array = undefined,
 
-    fn init(a: std.mem.Allocator) ScoreSlots {
-        return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
+    fn initSeq(a: std.mem.Allocator, seq_len: usize) ScoreSlots {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .seq_len = seq_len };
     }
 
     pub fn deinit(self: *ScoreSlots) void {
@@ -185,19 +192,22 @@ pub const ScoreSlots = struct {
         self.arena.deinit();
     }
 
-    pub fn geometry(_: *const ScoreSlots, shape: Shape) ?metal.Geometry {
+    pub fn geometry(self: *const ScoreSlots, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.rows > batched_slots.QSA_SCORE_SLOTS_MAX) return null;
         if (shape.n < 1 or shape.k != D) return null;
+        if (self.seq_len < 1 or self.seq_len > batched_slots.QSA_SCORE_SLOTS_MAX_S) return null;
         const k_c: c_int = @intCast(shape.rows);
+        const s_c: c_int = @intCast(self.seq_len);
         const nb: c_int = @intCast(shape.n);
         const nsg = batched_slots.QSA_SCORE_SLOTS_NSG;
         const bps = batched_slots.QSA_SCORE_SLOTS_BPS;
         const bptg = nsg * 2 * bps;
         const ntg = @divTrunc(nb + bptg - 1, bptg);
         var g = metal.Geometry{ .grid = .{ ntg * nsg * 32, 1, k_c }, .tg = .{ nsg * 32, 1, 1 } };
-        g.out(&.{ 1, k_c, nb }, .float32);
+        g.out(&.{ 1, k_c * s_c, nb }, .float32);
         g.int("NSG", nsg);
         g.int("BPS", bps);
+        g.int("SVAL", s_c);
         return g;
     }
 
@@ -207,31 +217,39 @@ pub const ScoreSlots = struct {
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
         const k = shape.rows;
+        const sl = self.seq_len;
         const nb = shape.n;
-        self.q = try a.alloc(f64, k * HEADS * D);
+        self.q = try a.alloc(f64, k * HEADS * sl * D);
         self.pools = try a.alloc(f64, k * nb * D);
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         if (fill == .stress) {
             host.mirroredWide(rng, self.q, D);
+            for (0..self.q.len / D) |r| {
+                const row = self.q[r * D ..][0..D];
+                // Keep every head dot strictly positive (sum = +2.0) with sub-ULP-of-fp16
+                // terms (`0.0625` against `big >= 2048`) so ReLU never masks fp16/bf16 loss.
+                @memset(row[32..64], 0.0625);
+                @memset(row[96..128], 0.0);
+            }
             @memset(self.pools, 1);
         } else {
             for (self.q) |*v| v.* = host.rt(.bfloat16, rng.floatNorm(f64));
             for (self.pools) |*v| v.* = host.rt(.bfloat16, rng.floatNorm(f64));
         }
         if (fill == .nonfinite) {
-            self.q[0 * D + 3] = std.math.nan(f64);
-            self.q[1 * D + 9] = std.math.inf(f64);
+            self.q[((0 * HEADS + 0) * sl + 0) * D + 3] = std.math.nan(f64);
+            self.q[((0 * HEADS + 1) * sl + (sl - 1)) * D + 9] = std.math.inf(f64);
             if (nb > 2) self.pools[2 * D + 5] = -std.math.inf(f64);
             if (k > 1) {
-                self.q[(1 * HEADS + 0) * D + 1] = std.math.inf(f64);
-                self.q[(1 * HEADS + 0) * D + 2] = -std.math.inf(f64);
+                self.q[((1 * HEADS + 0) * sl + 0) * D + 1] = std.math.inf(f64);
+                self.q[((1 * HEADS + 0) * sl + 0) * D + 2] = -std.math.inf(f64);
                 self.pools[(1 * nb + 0) * D + 1] = 1.0;
                 self.pools[(1 * nb + 0) * D + 2] = 1.0;
             }
         }
         self.rig.reset();
-        self.args[0] = try self.rig.input(.bfloat16, &.{ @intCast(k), HEADS, 1, D }, self.q);
+        self.args[0] = try self.rig.input(.bfloat16, &.{ @intCast(k), HEADS, @intCast(sl), D }, self.q);
         var meta_f64: [1 + batched_slots.QSA_SCORE_SLOTS_MAX]f64 = undefined;
         meta_f64[0] = @floatFromInt(nb);
         for (0..k) |j| meta_f64[1 + j] = @floatFromInt(nb);
@@ -250,27 +268,30 @@ pub const ScoreSlots = struct {
     }
 
     pub fn count(self: *const ScoreSlots) usize {
-        return self.shape.rows * self.shape.n;
+        return self.shape.rows * self.seq_len * self.shape.n;
     }
 
     fn outputs(self: *const ScoreSlots, acc: ?spec.Accum, order: spec.Order, want: []f64, mag: []f64) void {
         var t: [D]f64 = undefined;
         const nb = self.shape.n;
+        const sl = self.seq_len;
         for (0..self.shape.rows) |bb| {
-            for (0..nb) |n| {
-                var v: f64 = 0;
-                var m: f64 = 0;
-                const prow = self.pools[(bb * nb + n) * D ..][0..D];
-                for (0..HEADS) |h| {
-                    const qrow = self.q[(bb * HEADS + h) * D ..][0..D];
-                    for (&t, qrow, prow) |*x, a, b| x.* = a * b;
-                    const d = if (acc) |ac| spec.sumIn(ac, order, &t) else host.sum(&t);
-                    const relu = if (std.math.isNan(d)) d else @max(d, 0);
-                    v = if (acc) |ac| spec.sumIn(ac, .sequential, &.{ v, relu }) else v + relu;
-                    m += host.sumAbs(&t);
+            for (0..sl) |r| {
+                for (0..nb) |n| {
+                    var v: f64 = 0;
+                    var m: f64 = 0;
+                    const prow = self.pools[(bb * nb + n) * D ..][0..D];
+                    for (0..HEADS) |h| {
+                        const qrow = self.q[((bb * HEADS + h) * sl + r) * D ..][0..D];
+                        for (&t, qrow, prow) |*x, a, b| x.* = a * b;
+                        const d = if (acc) |ac| spec.sumIn(ac, order, &t) else host.sum(&t);
+                        const relu = if (std.math.isNan(d)) d else @max(d, 0);
+                        v = if (acc) |ac| spec.sumIn(ac, .sequential, &.{ v, relu }) else v + relu;
+                        m += host.sumAbs(&t);
+                    }
+                    want[(bb * sl + r) * nb + n] = v;
+                    mag[(bb * sl + r) * nb + n] = m;
                 }
-                want[bb * nb + n] = v;
-                mag[bb * nb + n] = m;
             }
         }
     }
@@ -290,41 +311,59 @@ pub const ScoreSlots = struct {
         const nb: c_int = @intCast(self.shape.n);
         var nbs: [batched_slots.QSA_SCORE_SLOTS_MAX]c_int = undefined;
         for (0..k) |j| nbs[j] = nb;
-        const out = (try batched_slots.qsaScoreSlots(self.rig.stream(), self.args[0], self.args[2 .. 2 + k], nbs[0..k], nb)) orelse return error.ScoreSlotsDeclined;
+        const out = (try batched_slots.qsaScoreSlots(self.rig.stream(), self.args[0], self.args[2 .. 2 + k], nbs[0..k], nb, @intCast(self.seq_len))) orelse return error.ScoreSlotsDeclined;
         defer _ = mlx.mlx_array_free(out);
         return self.rig.bytesOf(&.{out});
     }
 };
 
 pub fn register(set: *kc.Set) !void {
-    try set.add(RingSlots, .init(set.a), .{
-        .name = "qsa_ring_slots bf16 (batched 32-row key ring shift, up to 24 slots)",
-        .accum = .none,
-        .depth = none,
-        .out = .bf16,
-        .replaces = "per-slot slice(aux_state, 1..32) -> concatenate(k_raw)",
-        .tiles = .{ .{ .size = 24, .step = 1, .min = 1 }, .{}, .{} },
-        .served = &.{
-            .{ .rows = 1, .n = RING, .k = D },
-            .{ .rows = 2, .n = RING, .k = D },
-            .{ .rows = 12, .n = RING, .k = D },
-            .{ .rows = 24, .n = RING, .k = D },
-        },
-    }, null);
-    try set.add(ScoreSlots, .init(set.a), .{
-        .name = "qsa_score_slots f32 (batched pure-SIMD 4-head relu sum, up to 12 slots)",
-        .accum = .f32,
-        .depth = scoreDepth,
-        .out = .f32,
-        .tiles = .{ .{ .size = 12, .step = 1, .min = 1 }, .{ .size = 64, .step = 1, .min = 1 }, .{} },
-        .served = &.{
-            .{ .rows = 1, .n = 513, .k = D },
-            .{ .rows = 2, .n = 2048, .k = D },
-            .{ .rows = 8, .n = 4096, .k = D },
-            .{ .rows = 12, .n = 8192, .k = D },
-            .{ .rows = 4, .n = 28672, .k = D },
-        },
-    }, null);
+    inline for (.{ 1, 2, 4 }) |sl| {
+        try set.add(RingSlots, .initSeq(set.a, sl), .{
+            .name = std.fmt.comptimePrint("qsa_ring_slots bf16 (S={d}, batched 32-row key ring shift, up to 24 slots)", .{sl}),
+            .accum = .none,
+            .depth = none,
+            .out = .bf16,
+            .replaces = "per-slot slice(aux_state, S..32) -> concatenate(k_raw)",
+            .tiles = .{ .{ .size = 24, .step = 1, .min = 1 }, .{}, .{} },
+            .served = if (sl == 1)
+                &.{
+                    .{ .rows = 1, .n = RING, .k = D },
+                    .{ .rows = 2, .n = RING, .k = D },
+                    .{ .rows = 12, .n = RING, .k = D },
+                    .{ .rows = 24, .n = RING, .k = D },
+                }
+            else
+                &.{
+                    .{ .rows = 2, .n = RING, .k = D },
+                    .{ .rows = 12, .n = RING, .k = D },
+                    .{ .rows = 24, .n = RING, .k = D },
+                },
+        }, null);
+    }
+    inline for (.{ 1, 2, 4 }) |sl| {
+        try set.add(ScoreSlots, .initSeq(set.a, sl), .{
+            .name = std.fmt.comptimePrint("qsa_score_slots f32 (S={d}, batched pure-SIMD 4-head relu sum, up to 12 slots)", .{sl}),
+            .accum = .f32,
+            .depth = scoreDepth,
+            .out = .f32,
+            .tiles = .{ .{ .size = 12, .step = 1, .min = 1 }, .{ .size = 64, .step = 1, .min = 1 }, .{} },
+            .served = if (sl == 1)
+                &.{
+                    .{ .rows = 1, .n = 513, .k = D },
+                    .{ .rows = 2, .n = 2048, .k = D },
+                    .{ .rows = 8, .n = 4096, .k = D },
+                    .{ .rows = 12, .n = 8192, .k = D },
+                    .{ .rows = 4, .n = 28672, .k = D },
+                }
+            else
+                &.{
+                    .{ .rows = 2, .n = 513, .k = D },
+                    .{ .rows = 8, .n = 4096, .k = D },
+                    .{ .rows = 12, .n = 8192, .k = D },
+                },
+        }, null);
+    }
 }
 
 // ── tests ──
@@ -332,26 +371,28 @@ pub fn register(set: *kc.Set) !void {
 test "kernel contract qwen4_exp: qsa_ring_slots and qsa_score_slots declared launches match wrappers" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    {
-        var k = RingSlots.init(a);
-        defer k.deinit();
-        for ([_]Shape{ .{ .rows = 2, .n = RING, .k = D }, .{ .rows = 24, .n = RING, .k = D } }) |shape| {
-            try std.testing.expect(try k.prepare(shape, .random, 11));
-            try k.run();
-            const ours = try a.dupe(u8, k.rig.outputBytes());
-            defer a.free(ours);
-            try std.testing.expectEqualSlices(u8, try k.wrapper(), ours);
+    for ([_]usize{ 1, 2, 4 }) |sl| {
+        {
+            var k = RingSlots.initSeq(a, sl);
+            defer k.deinit();
+            for ([_]Shape{ .{ .rows = 2, .n = RING, .k = D }, .{ .rows = 24, .n = RING, .k = D } }) |shape| {
+                try std.testing.expect(try k.prepare(shape, .random, 11 + sl));
+                try k.run();
+                const ours = try a.dupe(u8, k.rig.outputBytes());
+                defer a.free(ours);
+                try std.testing.expectEqualSlices(u8, try k.wrapper(), ours);
+            }
         }
-    }
-    {
-        var k = ScoreSlots.init(a);
-        defer k.deinit();
-        for ([_]Shape{ .{ .rows = 2, .n = 513, .k = D }, .{ .rows = 12, .n = 2048, .k = D } }) |shape| {
-            try std.testing.expect(try k.prepare(shape, .random, 13));
-            try k.run();
-            const ours = try a.dupe(u8, k.rig.outputBytes());
-            defer a.free(ours);
-            try std.testing.expectEqualSlices(u8, try k.wrapper(), ours);
+        {
+            var k = ScoreSlots.initSeq(a, sl);
+            defer k.deinit();
+            for ([_]Shape{ .{ .rows = 2, .n = 513, .k = D }, .{ .rows = 12, .n = 2048, .k = D } }) |shape| {
+                try std.testing.expect(try k.prepare(shape, .random, 13 + sl));
+                try k.run();
+                const ours = try a.dupe(u8, k.rig.outputBytes());
+                defer a.free(ours);
+                try std.testing.expectEqualSlices(u8, try k.wrapper(), ours);
+            }
         }
     }
 }

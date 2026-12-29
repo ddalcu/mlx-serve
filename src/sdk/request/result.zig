@@ -40,6 +40,13 @@ pub const GenerationResult = struct {
     audio_samples: ?[]f32 = null,
     audio_codes: ?[]u32 = null,
     sample_rate: u32 = 0,
+    /// Leading count of `token_ids` decoded into `text` (differs after a loop cut; null = all).
+    emitted_tokens: ?usize = null,
+
+    pub fn emittedIds(self: GenerationResult) []const u32 {
+        const n = self.emitted_tokens orelse self.token_ids.len;
+        return self.token_ids[0..@min(n, self.token_ids.len)];
+    }
 };
 
 /// Throughput in tokens/sec. Returns 0 when no time elapsed so unmeasured paths

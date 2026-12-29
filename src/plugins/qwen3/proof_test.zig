@@ -105,6 +105,11 @@ const Both = struct {
     sides: [1]*Transformer = undefined,
 
     fn open(b: *Both, g: Geo, comptime seed: u64) !void {
+        b.oracle = try served_test.oracle("qwen3", std.fmt.comptimePrint("both-{x}", .{seed}));
+        try b.openPack(g, seed);
+    }
+
+    fn openPack(b: *Both, g: Geo, comptime seed: u64) !void {
         const a = testing.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         var p = fixture.Pack.init(seed);
@@ -112,7 +117,8 @@ const Both = struct {
         try writePack(&p, g);
         const json = try configJson(a, g);
         defer a.free(json);
-        b.* = .{ .tmp = testing.tmpDir(.{}), .dir = &.{}, .cfg = undefined, .xfm = undefined, .layers = g.layers, .oracle = try served_test.oracle("qwen3", std.fmt.comptimePrint("both-{x}", .{seed})) };
+        b.tmp = testing.tmpDir(.{});
+        b.layers = g.layers;
         errdefer b.tmp.cleanup();
         const prefix = if (g.named_embedding_dir) "my-embedding-tests/" else "";
         if (g.named_embedding_dir) try b.tmp.dir.createDirPath(io, "my-embedding-tests");
@@ -423,12 +429,12 @@ test "qwen3 plugin: an embedding request leaves no KV or pooled buffers behind" 
 
 test "qwen3 plugin: missing untied chat head fails without double cleanup" {
     var b: Both = undefined;
-    try testing.expectError(error.MissingWeight, b.open(.{ .head_dim = 256, .omit_head = true }, 0x3e02));
+    try testing.expectError(error.MissingWeight, b.openPack(.{ .head_dim = 256, .omit_head = true }, 0x3e02));
 }
 
 test "qwen3 plugin: a misleading embedding folder does not permit a missing chat head" {
     var b: Both = undefined;
-    try testing.expectError(error.MissingWeight, b.open(.{ .head_dim = 256, .omit_head = true, .named_embedding_dir = true }, 0x3e02));
+    try testing.expectError(error.MissingWeight, b.openPack(.{ .head_dim = 256, .omit_head = true, .named_embedding_dir = true }, 0x3e02));
 }
 
 test "qwen3 plugin: a pooling sidecar permits a headless embedding pack" {
@@ -558,4 +564,29 @@ test "qwen3 plugin: a qwen3_moe pack through the driver (legacy ModelConfig) equ
     try p.open(&qwen3.table, &pk, json, try served.oracle("qwen3", "served-3e03"));
     defer p.close();
     try served.expectSolo(&p);
+}
+
+test "qwen3_cuda: only headless untied BF16 embedding packs join gate and up" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const cuda12 = mlx.cudaAvailable() and mlx.cudaComputeCapability(.major) == 12;
+    for ([_]Geo{
+        .{ .pooling_sidecar = true, .omit_head = true },
+        .{ .last_token_pooling = true, .omit_head = true },
+        .{ .pooling_sidecar = true, .tied = true },
+        .{ .pooling_sidecar = true },
+        .{},
+    }) |geo| {
+        var b: Both = undefined;
+        try b.openPack(geo, 0x3e04);
+        defer b.close();
+        const m: *const qwen3.Loaded = @ptrCast(@alignCast(b.xfm.plugin.?.model));
+        for (m.body.dense.layers) |*layer| {
+            const mlp = &layer.mlp;
+            const joined = cuda12 and geo.omit_head;
+            try testing.expectEqual(joined, mlp.gu.built());
+            try testing.expectEqual(joined, mlp.gate.w.ctx == null);
+            try testing.expectEqual(joined, mlp.up.w.ctx == null);
+            try testing.expect(!layer.mixer.qkv.built());
+        }
+    }
 }

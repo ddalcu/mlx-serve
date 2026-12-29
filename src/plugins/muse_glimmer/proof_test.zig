@@ -8,6 +8,7 @@ const plugin = @import("plugin.zig");
 const both = @import("../../engines/mlx/plugin/both.zig");
 const plugin_config = @import("../../engines/mlx/plugin/config.zig");
 const driver = @import("../../engines/mlx/plugin/driver.zig");
+const sliding_ring = @import("../../sdk/config/sliding_ring.zig");
 const model = @import("../../sdk/config/model.zig");
 const fixture = @import("../../sdk/bases/proof/fixture.zig");
 const ops = @import("../../mlx/ops.zig");
@@ -122,6 +123,19 @@ test "muse_glimmer plugin: a bf16 muse_glimmer_text pack is bit-equal to the leg
 }
 
 // ── a DFlash drafter (the `-assistant` sidecar) on the served trunk ──
+
+test "muse_glimmer plugin: sliding layers keep the declared ring, full layers the whole buffer" {
+    var p = fixture.Pack.init(0x5d1e);
+    defer p.deinit();
+    try writePack(&p, "model.language_model", true);
+    var b = try both.Both.openAs(&plugin.table, &p, configJson(true, true), false, .none);
+    defer b.close();
+    const m: *plugin.Loaded = @ptrCast(@alignCast(b.xfm.plugin.?.model));
+    for (m.base.weights.layers) |l| {
+        const w = l.mixer.inner.window;
+        try testing.expectEqual(if (w > 0) sliding_ring.rows(w) else 0, l.mixer.inner.ring);
+    }
+}
 
 test "muse_glimmer plugin: a DFlash drafter reads the bare table and head and emits the legacy stream" {
     const a = testing.allocator;

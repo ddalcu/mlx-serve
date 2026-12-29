@@ -72,7 +72,7 @@ struct QuickLauncherView: View {
     }
 
     private func noticeRow(_ message: String) -> some View {
-        Label(message, systemImage: "exclamationmark.triangle.fill")
+        Label(L10n.text(message), systemImage: "exclamationmark.triangle.fill")
             .font(.app(.caption))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 20)
@@ -152,7 +152,7 @@ struct QuickLauncherTrayRow: View {
             subtitle: L10n.format("%@ — ask from anywhere", QuickLauncherHotKey.display),
             isOn: appState.quickLauncherEnabled
         ) {
-            Toggle("", isOn: $appState.quickLauncherEnabled)
+            Toggle("", isOn: Binding(get: { appState.quickLauncherEnabled }, set: { appState.setQuickLauncherEnabled($0) }))
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small).font(.app(.body))

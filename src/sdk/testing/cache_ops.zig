@@ -319,3 +319,26 @@ test "bases cache ops: the plain test cache passes its own conformance checks" {
     defer c2.deinit();
     try expectConforms(&ops, c1.handle(), c2.handle());
 }
+
+test "bases cache ops: the engine's widest batch reads its state rows" {
+    const n = @import("../bases/run.zig").MAX_BATCH_ROWS;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const as: abi.Stream = .{ .ctx = s.ctx };
+    var caches: [n]TestCache = undefined;
+    var hs: [n]abi.Handle = undefined;
+    var made: usize = 0;
+    defer for (caches[0..made]) |*c| c.deinit();
+    for (&caches, &hs) |*c, *h| {
+        c.* = try TestCache.init(testing.allocator, LAYERS);
+        made += 1;
+        h.* = c.handle();
+    }
+    const stacked = try iota(s, 0, &.{ n, 3, 4 });
+    defer _ = mlx.mlx_array_free(stacked);
+    try testing.expect(ops.set_state_rows(&hs, n, 0, .conv, ab(stacked), as).isOk());
+    const back = ops.state_rows(&hs, n, 0, .conv, as);
+    try testing.expect(back.ctx != null);
+    defer _ = mlx.mlx_array_free(mx(back));
+    try expectSame(s, back, stacked);
+}

@@ -175,6 +175,8 @@ pub fn computeQuantParams(model: QuantParams, w: mlx.mlx_array, sc: mlx.mlx_arra
             }
             return model;
         }
+        // An fp tensor in an affine model (oQ packs keep MXFP4 experts beside an affine trunk): its geometry names it.
+        if (in_dim) |in| if (quantParamsFromGeometry(w, sc, false, in)) |qp| return qp;
         const gs: u32 = if (w_cols > 0 and s_cols > 0) (w_cols * 32) / (s_cols * 8) else 32;
         return .{ .bits = 8, .group_size = gs, .mode = .mxfp8 };
     }
@@ -403,6 +405,34 @@ test "computeQuantParams resolves an fp override INSIDE the fp family (mxfp8 emb
     try testing.expectEqual(@as(u32, 16), qp_nohint_nv.group_size);
     const qp_nohint_odd = computeQuantParams(cfg, wl, s_odd, null);
     try testing.expectEqual(QuantMode.mxfp4, qp_nohint_odd.mode);
+}
+
+test "computeQuantParams resolves an MXFP4 expert bank inside an affine model, and MXFP8 as before" {
+    // mlx-community's NemoChonk oQ4e: model-wide affine 4-bit g64, `switch_mlp` banks MXFP4 g32 over a 1536 latent.
+    const s = mlx.gpuStream();
+    const cfg: QuantParams = .{ .bits = 4, .group_size = 64, .mode = .affine };
+    const mk = struct {
+        fn arr(shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
+            var a = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&a, shape.ptr, shape.len, dt, st));
+            return a;
+        }
+    };
+    const w4 = try mk.arr(&.{ 2, 64, 192 }, .uint32, s);
+    defer _ = mlx.mlx_array_free(w4);
+    const s4 = try mk.arr(&.{ 2, 64, 48 }, .uint8, s);
+    defer _ = mlx.mlx_array_free(s4);
+    const qp4 = computeQuantParams(cfg, w4, s4, 1536);
+    try testing.expectEqual(QuantMode.mxfp4, qp4.mode);
+    try testing.expectEqual(@as(u32, 4), qp4.bits);
+    try testing.expectEqual(@as(u32, 32), qp4.group_size);
+
+    const w8 = try mk.arr(&.{ 64, 384 }, .uint32, s);
+    defer _ = mlx.mlx_array_free(w8);
+    const qp8 = computeQuantParams(cfg, w8, s4, 1536);
+    try testing.expectEqual(QuantMode.mxfp8, qp8.mode);
+    try testing.expectEqual(@as(u32, 8), qp8.bits);
+    try testing.expectEqual(@as(u32, 32), qp8.group_size);
 }
 
 test "computeQuantParams resolves mixed nvfp4 + affine-override weights" {

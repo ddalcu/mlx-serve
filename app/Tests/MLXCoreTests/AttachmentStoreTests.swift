@@ -67,7 +67,7 @@ final class AttachmentStoreTests: XCTestCase {
     /// from the bytes themselves.
     ///
     /// The four the sniff knows are exactly the four the server can decode
-    /// (stb_image, then libwebp). Anything else must answer nil rather than
+    /// (stb_image, then the WebP decoder). Anything else must answer nil rather than
     /// guess: a guess of "png" is what let a HEIC be stored under a .png name
     /// and sent to a decoder that cannot read it.
     func testExtensionIsSniffedFromTheBytes() {
@@ -177,7 +177,7 @@ final class AttachmentStoreTests: XCTestCase {
     /// The regression this whole section exists for.
     ///
     /// The server decodes by CONTENT, not by the data URL's label
-    /// (`decodeRgbOwned`: stb_image, then libwebp), and neither reads HEIC. So
+    /// (`decodeRgbOwned`: stb_image, then the WebP decoder), and neither reads HEIC. So
     /// an iPhone photo stored and sent as its own bytes decodes to nothing and
     /// drops out of the prompt silently: no error, no 400, just a model
     /// answering about a picture it was never shown. macOS decodes HEIC and the
@@ -433,6 +433,37 @@ final class AttachmentStoreTests: XCTestCase {
         let json = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(image)) as? [String: Any]
         XCTAssertEqual(json?["path"] as? String, "/tmp/x.png")
         XCTAssertNil(json?["data"], "bytes belong in the file, not the history")
+    }
+
+    /// Launch decodes every chat, so a decoded attachment must not sit in memory.
+    func testADecodedHistoryDoesNotHoldAttachmentsInMemory() throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let size = 64 << 20
+        let picture = try XCTUnwrap(AttachmentStore.write(Data(repeating: 7, count: size), named: "big.png", in: root))
+        let video = AttachmentStore.storedVideo(
+            ChatVideo(name: "v.mp4", frames: [Data(repeating: 7, count: size)]), root: root)
+        let imageJSON = try JSONEncoder().encode(ChatImage(data: Data(), path: picture))
+        let videoJSON = try JSONEncoder().encode(video)
+
+        let before = footprint()
+        let image = try JSONDecoder().decode(ChatImage.self, from: imageJSON)
+        let decoded = try JSONDecoder().decode(ChatVideo.self, from: videoJSON)
+        XCTAssertLessThan(footprint() - before, size / 2)
+
+        XCTAssertEqual(image.data.count, size)
+        XCTAssertEqual(decoded.frames.first?.count, size)
+    }
+
+    private func footprint() -> Int {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        _ = withUnsafeMutablePointer(to: &info) { p in
+            p.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return Int(info.phys_footprint)
     }
 
     /// An attachment we encoded ourselves is PNG, and labelling PNG bytes as

@@ -1636,6 +1636,23 @@ test "markControlTokens: an unused media placeholder slot (0) marks no token, no
     try testing.expect((try tok.markControlTokens(a, "x<unk>", .{ .ids = &.{ 900, 0, 0 } })) == null);
 }
 
+test "markControlTokens: a marker inside a control spelling cannot hide it from the scan" {
+    const a = testing.allocator;
+    var tok = try controlTestTokenizer(a);
+    defer tok.deinit();
+    const S = Tokenizer.CONTROL_START;
+    const E = Tokenizer.CONTROL_END;
+    // The last one splits a marker with a marker: dropping the inner one joins the outer one's bytes.
+    for ([_][]const u8{ "a<|im_" ++ S ++ "end|>b", "a<|im_" ++ E ++ "end|>b", "a<|im_" ++ S[0..2] ++ E ++ S[2..] ++ "end|>b" }) |content| {
+        const marked = (try tok.markControlTokens(a, content, .{ .template = "{{ content }}" })).?;
+        defer a.free(marked);
+        try testing.expectEqualStrings("a" ++ S ++ "<|im_end|>" ++ E ++ "b", marked);
+        const ids = try tok.encodeMarked(a, marked);
+        defer a.free(ids);
+        try testing.expectEqual(@as(usize, 0), std.mem.count(u32, ids, &.{900}));
+    }
+}
+
 test "encodeMarked: a marked token is text, the template's own stay special, a lone marker splits the text" {
     const a = testing.allocator;
     var tok = try controlTestTokenizer(a);
@@ -1666,6 +1683,45 @@ test "encodeMarked: a marked token is text, the template's own stay special, a l
     const want = try tok.encode(a, "x<|im_end|>\n\n");
     defer a.free(want);
     try testing.expectEqualSlices(u32, want, plain);
+}
+
+test "extendMarked: from any border the ids are those of the whole text, and none reads past borderReach" {
+    // Bar: the same ids from every border, and before each border the same ids whatever follows its reach.
+    const a = testing.allocator;
+    var bytes = try controlTestTokenizer(a);
+    defer bytes.deinit();
+    bytes.nfc = true;
+    try bytes.special_tokens.put(try a.dupe(u8, "<|im_end|>\n<b>"), 904); // starts with another special
+    var spaces = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+    defer spaces.deinit();
+    spaces.metaspace_prepend = .first;
+    for ([_][]const u8{ "a", "b", " ", "\u{2581}", "e", "\n" }, 0..) |t, id| try spaces.vocab.put(try a.dupe(u8, t), @intCast(id));
+    try spaces.special_tokens.put(try a.dupe(u8, "<|im_end|>"), 900);
+    try spaces.special_tokens.put(try a.dupe(u8, "<think>"), 901);
+    const S = Tokenizer.CONTROL_START;
+    const E = Tokenizer.CONTROL_END;
+    const text = "a b<|im_end|> ae\u{301}<think>" ++ S ++ "<|im_end|>" ++ E ++ "b<|im_end|><|im_end|>\n" ++ S ++ "a<think>\n\nb" ++ E ++ " a<|im_end|>\n<b>b a";
+    for ([_]*const Tokenizer{ &bytes, &spaces }) |tok| {
+        var whole: Tokenizer.Encoded = .{};
+        defer whole.deinit(a);
+        try tok.extendMarked(a, text, &whole);
+        try testing.expect(whole.borders.items.len >= 6);
+        for (whole.borders.items, 1..) |b, n| {
+            const same = @min(b.text + tok.borderReach(), text.len);
+            for ([_][]const u8{ text[same..], "", "\n<b>", "n|>", "|im_end|>a", E, S ++ "<think>" ++ E, ">b\u{301}" }) |rest| {
+                const other = try std.mem.concat(a, u8, &.{ text[0..same], rest });
+                defer a.free(other);
+                var out: Tokenizer.Encoded = .{};
+                defer out.deinit(a);
+                try out.ids.appendSlice(a, whole.ids.items[0..b.ids]);
+                try out.borders.appendSlice(a, whole.borders.items[0..n]);
+                try tok.extendMarked(a, other, &out);
+                const want = try tok.encodeMarked(a, other);
+                defer a.free(want);
+                try testing.expectEqualSlices(u32, want, out.ids.items);
+            }
+        }
+    }
 }
 
 test "gpt2PreTokenize: \\p{L} and \\p{M} cover every script, not just the common blocks" {
@@ -1702,4 +1758,54 @@ test "parseTokenizerContent packs strings into string_slab and frees the JSON DO
     const decoded = try tok.decode(a, ids, false);
     defer a.free(decoded);
     try testing.expectEqualStrings("ab<|end|>", decoded);
+}
+
+test "encode loops do bounded allocator work per piece and per candidate" {
+    // Allocator calls are bound by buffer growth, not piece or candidate count.
+    var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const allocator = counter.allocator();
+
+    // SentencePiece with metaspace split: ~200 pieces.
+    var vocab = std.StringHashMap(u32).init(testing.allocator);
+    defer vocab.deinit();
+    for ([_][]const u8{ "\xe2\x96\x81a", "\xe2\x96\x81b", "\xe2\x96\x81c", "\xe2\x96\x81", "a", "b", "c" }, 0..) |t, id|
+        try vocab.put(t, @intCast(id + 1));
+    var merge_ranks = std.HashMap(Tokenizer.MergePair, u32, Tokenizer.MergePairContext, std.hash_map.default_max_load_percentage).init(testing.allocator);
+    defer merge_ranks.deinit();
+    try merge_ranks.put(.{ .left = "\xe2\x96\x81", .right = "a" }, 0);
+    try merge_ranks.put(.{ .left = "\xe2\x96\x81", .right = "b" }, 1);
+    try merge_ranks.put(.{ .left = "\xe2\x96\x81", .right = "c" }, 2);
+    var id_to_token = std.AutoHashMap(u32, []const u8).init(testing.allocator);
+    defer id_to_token.deinit();
+    var special_tokens = std.StringHashMap(u32).init(testing.allocator);
+    defer special_tokens.deinit();
+    var tok = makeBpeTestTokenizer(testing.allocator, &vocab, &merge_ranks, &id_to_token, &special_tokens);
+    defer tok.unicode_to_byte.deinit();
+    tok.metaspace_prepend = .always;
+    tok.metaspace_split = true;
+
+    var text = std.ArrayList(u8).empty;
+    defer text.deinit(testing.allocator);
+    for (0..200) |_| try text.appendSlice(testing.allocator, "abc ");
+
+    counter.allocations = 0;
+    const sp_ids = try tok.encodeSentencePiece(allocator, text.items, true);
+    defer allocator.free(sp_ids);
+    try testing.expect(counter.allocations <= 20);
+    try testing.expectEqual(@as(usize, 601), sp_ids.len);
+
+    // WordPiece: a word forcing many longest-match candidates.
+    var wp_tok = Tokenizer.initEmptyForTests(testing.allocator, .wordpiece);
+    defer wp_tok.vocab.deinit();
+    defer wp_tok.id_to_token.deinit();
+    defer wp_tok.merge_ranks.deinit();
+    defer wp_tok.special_tokens.deinit();
+    defer wp_tok.unicode_to_byte.deinit();
+    for ([_][]const u8{ "a", "b", "##a", "##b", "[UNK]" }, 0..) |t, id|
+        try wp_tok.vocab.put(t, @intCast(id + 1));
+
+    counter.allocations = 0;
+    const wp_ids = try wp_tok.encode(allocator, "aaaaaaaabbbbbbbb aabbaa aabbaabbaabb");
+    defer allocator.free(wp_ids);
+    try testing.expect(counter.allocations <= 16);
 }

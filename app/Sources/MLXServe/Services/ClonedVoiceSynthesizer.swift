@@ -19,19 +19,20 @@ import AVFoundation
 @MainActor
 /// Which neural voice an utterance should use, or nil for the system voice.
 ///
-/// The two arms are DIFFERENT BACKENDS with disjoint controls, which is why
-/// this is a sum type and not a pair of optional strings: Qwen3-TTS clones from
-/// a clip and has no voice list, Kokoro names a built-in voice (or a
-/// comma-separated blend) and cannot clone. Sending the wrong field is a named
-/// 400 server-side.
+/// Each backend accepts a different set of voice controls. A Phonon 31M
+/// request uses the checkpoint's default English speaker.
 enum NeuralVoice: Equatable, Sendable {
     case clone(clipPath: String)
     case kokoro(voice: String)
+    case phonon
     case lfm3(voice: String)
+    case customTTS(CustomVoice)
 
     /// The voice id, blend or clip path, as a picker names it.
     var id: String {
         switch self {
+        case .customTTS(let config): return config.model
+        case .phonon: return "default"
         case .clone(let path): return path
         case .kokoro(let v), .lfm3(let v): return v
         }
@@ -51,6 +52,8 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
     private let systemVoice: () -> String?
     private let synthesizeClone: CloneSynth
     private let playClone: ClonePlay
+    private var streamPhonon: ((String) async -> Bool)?
+    private var playTask: Task<Void, Never>?
     /// Silence the in-flight clone clip immediately (barge-in).
     private let stopClonePlayback: () -> Void
     /// Release the resident TTS model (voice mode closed). nil in tests.
@@ -59,10 +62,10 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
     private let prewarmClone: ((NeuralVoice) async -> Void)?
 
     /// Sentences awaiting clone synthesis (pipeline stage 1).
-    private var texts: [String] = []
+    private var texts: [(String, NeuralVoice)] = []
     /// Synthesized audio — or the fallback text of a failed synthesis —
     /// awaiting playback in submit order (pipeline stage 2).
-    private enum Utterance { case clone(Data), fallback(String) }
+    private enum Utterance { case clone(Data), stream(String), fallback(String) }
     private var playQueue: [Utterance] = []
     private var synthPumping = false
     private var playPumping = false
@@ -110,6 +113,7 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
     convenience init(server: ServerManager) {
         let tts = VoiceCloneTTS(server: server)
         let player = VoiceClonePlayer()
+        let pcm = SpeechPCMPlayer()
         self.init(
             system: SystemSpeechSynthesizer(),
             voice: {
@@ -121,10 +125,25 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
             systemVoice: { ActiveAgentVoice.systemVoiceIdentifier(agent: ActiveAgentVoice.current) },
             synthesizeClone: { text, sel in await tts.synthesize(text: text, voice: sel) },
             playClone: { data in await player.play(data) },
-            stopClonePlayback: { player.stop() },
+            stopClonePlayback: { player.stop(); pcm.stop() },
             unloadClone: { await tts.unload() },
             prewarmClone: { sel in await tts.prewarm(voice: sel) }
         )
+        streamPhonon = { text in
+            var started = false
+            let wav = await tts.synthesize(text: text, voice: .phonon) { frame in
+                if pcm.enqueue(frame) { started = true }
+            }
+            guard !Task.isCancelled else { return true }
+            if started {
+                await pcm.drain()
+            } else if let wav {
+                await player.play(wav)
+            } else {
+                return false
+            }
+            return true
+        }
     }
 
     /// Voice mode opened: pre-embed the clone reference clip so the FIRST
@@ -149,14 +168,16 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
             system.enqueue(trimmed)
             return
         }
-        texts.append(trimmed)
-        pumpSynth(voice: sel)
+        texts.append((trimmed, sel))
+        pumpSynth()
     }
 
     func stop() {
         generation += 1
         texts.removeAll()
         playQueue.removeAll()
+        playTask?.cancel()
+        playTask = nil
         synthPumping = false
         playPumping = false
         system.stop()
@@ -177,13 +198,18 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
 
     /// Stage 1: synthesize queued sentences in order, handing each result to
     /// the play queue as soon as it's ready (playback overlaps synthesis).
-    private func pumpSynth(voice sel: NeuralVoice) {
+    private func pumpSynth() {
         guard !synthPumping else { return }
         synthPumping = true
         let gen = generation
         Task { [weak self] in
             while let self, self.generation == gen, !self.texts.isEmpty {
-                let text = self.texts.removeFirst()
+                let (text, sel) = self.texts.removeFirst()
+                if sel == .phonon, self.streamPhonon != nil {
+                    self.playQueue.append(.stream(text))
+                    self.pumpPlay()
+                    continue
+                }
                 let audio = await self.synthesizeClone(text, sel)
                 guard self.generation == gen else { return }
                 self.playQueue.append(audio.map { .clone($0) } ?? .fallback(text))
@@ -201,9 +227,12 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
         guard !playPumping else { return }
         playPumping = true
         let gen = generation
-        Task { [weak self] in
+        playTask = Task { [weak self] in
             while let self, self.generation == gen, !self.playQueue.isEmpty {
                 switch self.playQueue.removeFirst() {
+                case .stream(let text):
+                    let played = await self.streamPhonon?(text)
+                    if self.generation == gen, played != true { await self.speakViaSystem(text) }
                 case .clone(let audio):
                     await self.playClone(audio)
                 case .fallback(let text):
@@ -289,7 +318,14 @@ final class VoiceCloneTTS {
 
     init(server: ServerManager) { self.server = server }
 
-    func synthesize(text: String, voice sel: NeuralVoice) async -> Data? {
+    private func resolvedCloneDir() -> String? {
+        VoiceCloneMenuModel.resolvedCloneModel(models: server.allModels).flatMap { preset in
+            ServerManager.resolveModelDir(repo: preset.repo)
+                ?? (server.hasLocalModel(preset.id) ? preset.repo : nil)
+        }
+    }
+
+    func synthesize(text: String, voice sel: NeuralVoice, onPCM: ((Data) -> Void)? = nil) async -> Data? {
         api.host = server.api.host
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -300,8 +336,11 @@ final class VoiceCloneTTS {
         // only the 1.7B variants used to resolve nothing and fall back silently to
         // the system voice.
         let dir: String? = switch sel {
+        case .phonon: ServerManager.resolveModelDir(repo: AudioModelPreset.phonon31M.repo)
         case .kokoro: ServerManager.resolveModelDir(repo: AudioModelPreset.kokoro82M.repo)
-        case .clone: VoiceCloneMenuModel.resolvedCloneModel().flatMap { ServerManager.resolveModelDir(repo: $0.repo) }
+        case .clone: resolvedCloneDir()
+        case .customTTS(let config):
+            server.resolveModelDir(config.model) ?? (server.hasLocalModel(config.model) ? config.model : nil)
         case .lfm3: LFM3Voice.modelPath(app: VoiceASR.app)
         }
         guard let dir else { return nil }
@@ -315,7 +354,12 @@ final class VoiceCloneTTS {
             let json = VoiceCloneTTS.requestBody(model: loadedModelId ?? dir, text: trimmed, voice: sel)
             var wav: Data?
             for try await ev in api.streamGeneration(port: port, path: "/v1/audio/speech", json: json) {
-                if ev["type"] as? String == "complete", let b64 = ev["data"] as? String {
+                if Task.isCancelled { return nil }
+                if let onPCM, ev["type"] as? String == "audio", ev["format"] as? String == "pcm16",
+                   ev["sample_rate"] as? Int == 24000, let b64 = ev["data"] as? String,
+                   let data = Data(base64Encoded: b64) {
+                    onPCM(data)
+                } else if ev["type"] as? String == "complete", let b64 = ev["data"] as? String {
                     wav = Data(base64Encoded: b64)
                 }
             }
@@ -335,8 +379,14 @@ final class VoiceCloneTTS {
     static func requestBody(model: String, text: String, voice sel: NeuralVoice) -> [String: Any] {
         var json: [String: Any] = ["model": model, "input": text]
         switch sel {
-        case .kokoro(let v), .lfm3(let v):
-            json["voice"] = v
+        case .customTTS(let config):
+            for (key, raw) in [("voice", config.voice), ("instructions", config.instructions), ("language", config.language)] {
+                let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { json[key] = value }
+            }
+            if let seed = config.seed { json["seed"] = seed }
+        case .kokoro, .lfm3, .phonon:
+            json["voice"] = sel.id
         case .clone(let clip):
             if let data = try? Data(contentsOf: URL(fileURLWithPath: clip)) {
                 json["ref_audio"] = data.base64EncodedString()
@@ -360,8 +410,7 @@ final class VoiceCloneTTS {
     /// sentence's synthesis starts from a cache hit. Best-effort.
     func prewarm(voice sel: NeuralVoice) async {
         guard case .clone = sel else { return }
-        let preset: AudioModelPreset? = VoiceCloneMenuModel.resolvedCloneModel()
-        guard let preset, let dir = ServerManager.resolveModelDir(repo: preset.repo) else { return }
+        guard let dir = resolvedCloneDir() else { return }
         do {
             let port = try await server.ensureRunning(forGenModelDir: dir)
             if loadedModelId == nil || loadedDir != dir {
@@ -392,8 +441,71 @@ final class VoiceCloneTTS {
     }
 }
 
-/// Plays one WAV clip to completion (serial playback — voice mode speaks one
-/// sentence at a time). Bridges `AVAudioPlayerDelegate` to `async`.
+/// Schedule frames on one continuous timeline. An interrupted utterance's
+/// playback callbacks cannot finish the next utterance.
+@MainActor
+private final class SpeechPCMPlayer {
+    private let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
+    private var engine: AVAudioEngine?
+    private var node: AVAudioPlayerNode?
+    private var queued = 0
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func enqueue(_ data: Data) -> Bool {
+        guard !Task.isCancelled, !data.isEmpty, data.count.isMultiple(of: 2),
+              let count = AVAudioFrameCount(exactly: data.count / 2),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count),
+              let samples = buffer.floatChannelData?[0] else { return false }
+        buffer.frameLength = count
+        data.withUnsafeBytes { raw in
+            for i in 0..<Int(count) {
+                samples[i] = Float(raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)) / 32768
+            }
+        }
+        if node == nil {
+            let graph = AVAudioEngine()
+            let player = AVAudioPlayerNode()
+            graph.attach(player)
+            graph.connect(player, to: graph.mainMixerNode, format: format)
+            do { try graph.start() } catch { return false }
+            engine = graph
+            node = player
+        }
+        guard let node else { return false }
+        queued += 1
+        node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self, weak node] _ in
+            Task { @MainActor in
+                guard let self, let node, node === self.node else { return }
+                self.queued -= 1
+                if self.queued == 0 { self.finish() }
+            }
+        }
+        if !node.isPlaying { node.play() }
+        return true
+    }
+
+    func drain() async {
+        if queued > 0 { await withCheckedContinuation { waiter = $0 } }
+        if !Task.isCancelled { stop() }
+    }
+
+    func stop() {
+        let old = node
+        node = nil
+        old?.stop()
+        engine?.stop()
+        engine = nil
+        queued = 0
+        finish()
+    }
+
+    private func finish() {
+        waiter?.resume()
+        waiter = nil
+    }
+}
+
+/// Bridges WAV playback through AVAudioPlayerDelegate to async.
 final class VoiceClonePlayer: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
     private var continuation: CheckedContinuation<Void, Never>?

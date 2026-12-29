@@ -1,6 +1,7 @@
 //! Cloudflare Clef joint schema decisions, matching the mlx-community MLX packs.
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const log = @import("../../sdk/util/log.zig");
 const djson = @import("../../sdk/decision/json.zig");
 const dtrunk = @import("../../sdk/decision/trunk.zig");
 const model = @import("../../sdk/config/model.zig");
@@ -24,6 +25,7 @@ const free = dtrunk.free;
 const V = std.json.Value;
 const Allocator = std.mem.Allocator;
 
+// The Clef and Clef-Flash joint heads were trained at 16k despite the backbone's longer context.
 pub const MAX_LENGTH = 16384;
 const MAX_OPTIONS = 255;
 const MAX_RENDER_BYTES = 1 << 20;
@@ -221,6 +223,7 @@ const EncodedQuestion = struct { instruction: Span, options: []Span };
 const Encoded = struct {
     ids: []u32,
     questions: []EncodedQuestion,
+    truncated_tokens: usize,
     fn deinit(self: *Encoded, a: Allocator) void {
         a.free(self.ids);
         for (self.questions) |q| a.free(q.options);
@@ -278,8 +281,12 @@ fn encode(a: Allocator, tok: *const tokenizer.Tokenizer, state: V, qs: []const Q
     defer a.free(state_text);
     const state_ids = try tok.encode(a, state_text);
     defer a.free(state_ids);
-    if (!truncate and fixed + state_ids.len > max_length) return error.TooManyInputTokens;
-    try ids.appendSlice(a, state_ids[0..@min(state_ids.len, max_length - fixed)]);
+    const kept = @min(state_ids.len, max_length - fixed);
+    if (kept < state_ids.len) {
+        if (!truncate) return error.TooManyInputTokens;
+        log.warn("[clef] truncated state tokens kept={d} total={d} input limit={d}\n", .{ kept, state_ids.len, max_length });
+    }
+    try ids.appendSlice(a, state_ids[0..kept]);
     const offset = ids.items.len;
     for (questions.items) |*q| {
         q.instruction.start += offset;
@@ -296,7 +303,7 @@ fn encode(a: Allocator, tok: *const tokenizer.Tokenizer, state: V, qs: []const Q
         for (owned_q) |q| a.free(q.options);
         a.free(owned_q);
     }
-    return .{ .ids = try ids.toOwnedSlice(a), .questions = owned_q };
+    return .{ .ids = try ids.toOwnedSlice(a), .questions = owned_q, .truncated_tokens = state_ids.len - kept };
 }
 
 fn appendAnswers(a: Allocator, out: *std.ArrayList(u8), qs: []const Question, probabilities: []const []const f64) !void {
@@ -697,13 +704,13 @@ pub const Engine = struct {
         return images.toOwnedSlice(a);
     }
 
-    fn mediaTokens(self: *const Engine, a: Allocator, images: []const chat.ImageData) ![]u32 {
+    fn mediaTokens(self: *const Engine, a: Allocator, images: []const chat.ImageData, max_length: usize) ![]u32 {
         var out: std.ArrayList(u32) = .empty;
         errdefer out.deinit(a);
         const c = self.config;
         for (images) |im| {
             const n = @as(usize, im.grid_h) * im.grid_w / (@as(usize, c.qv_merge) * c.qv_merge);
-            if (n == 0 or n > MAX_LENGTH or out.items.len + n + 2 > MAX_LENGTH) return error.TooManyInputTokens;
+            if (n == 0 or out.items.len + n + 2 > max_length) return error.TooManyInputTokens;
             try out.append(a, c.vision_start_token_id);
             try out.appendNTimes(a, c.image_token_id, n);
             try out.append(a, c.vision_end_token_id);
@@ -893,10 +900,10 @@ pub const Engine = struct {
         return probs.toOwnedSlice(a);
     }
 
-    pub fn predict(self: *Engine, a: Allocator, model_id: []const u8, state: V, questions: *const Questions, max_input_tokens: usize, truncate: bool, images: []const chat.ImageData) ![]u8 {
-        const media_ids = try self.mediaTokens(a, images);
+    pub fn predict(self: *Engine, a: Allocator, model_id: []const u8, state: V, questions: *const Questions, max_length: usize, truncate: bool, images: []const chat.ImageData) ![]u8 {
+        const media_ids = try self.mediaTokens(a, images, max_length);
         defer a.free(media_ids);
-        var enc = try encode(a, &self.tok, state, questions.qs, media_ids, @min(MAX_LENGTH, max_input_tokens), truncate);
+        var enc = try encode(a, &self.tok, state, questions.qs, media_ids, max_length, truncate);
         defer enc.deinit(a);
         const probs = try self.score(a, &enc, questions.qs, images);
         defer {
@@ -909,7 +916,9 @@ pub const Engine = struct {
         try djson.wireString(a, &out, model_id);
         try out.appendSlice(a, ",\"answers\":");
         try appendAnswers(a, &out, questions.qs, probs);
-        try out.print(a, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0}}}}", .{enc.ids.len});
+        try out.print(a, ",\"usage\":{{\"input_tokens\":{d},\"output_tokens\":0", .{enc.ids.len});
+        if (enc.truncated_tokens != 0) try out.print(a, ",\"truncated_tokens\":{d}", .{enc.truncated_tokens});
+        try out.appendSlice(a, "}}");
         return out.toOwnedSlice(a);
     }
 };

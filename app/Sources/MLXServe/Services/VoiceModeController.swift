@@ -59,6 +59,13 @@ final class VoiceModeController: ObservableObject {
     /// stored property so tests can set it directly.
     var wakePhrase: String = WakeWord.defaultPhrase
 
+    /// Follows Settings ▸ Voice ▸ Thinking sound live; stops or resumes the cue immediately mid-turn.
+    var thinkingSoundEnabled: Bool = true {
+        didSet {
+            if thinkingSoundEnabled != oldValue { updateLoadingTone() }
+        }
+    }
+
     /// Seconds of continued listening after the assistant answers (or after a
     /// bare wake phrase) during which a follow-up needs no wake word — roughly
     /// Google Assistant's "continued conversation" window (Alexa's follow-up
@@ -191,6 +198,20 @@ final class VoiceModeController: ObservableObject {
                   synthesizer: ClonedVoiceSynthesizer(server: server), chatMode: chatMode)
     }
 
+    func bindVoiceSettings(_ options: Published<ServerOptions>.Publisher) {
+        options
+            .map(\.voiceSilenceTimeout)
+            .removeDuplicates()
+            .sink { [weak self] in self?.recognizer.silenceTimeout = $0 }
+            .store(in: &cancellables)
+
+        options
+            .map(\.thinkingSound)
+            .removeDuplicates()
+            .sink { [weak self] in self?.thinkingSoundEnabled = $0 }
+            .store(in: &cancellables)
+    }
+
     /// Wire the controller to the app: use its `ChatTurnEngine` as the runner and
     /// subscribe to the active session so streamed answers are spoken with no
     /// window open. Idempotent — safe to call once from `AppState`.
@@ -290,6 +311,8 @@ final class VoiceModeController: ObservableObject {
             .removeDuplicates()
             .sink { [weak self] in self?.wakePhrase = $0 }
             .store(in: &cancellables)
+
+        bindVoiceSettings(appState.$serverOptions)
 
         // Feed the active session's trailing assistant message into the
         // synthesizer whenever the conversation changes OR generation flips.
@@ -788,7 +811,7 @@ final class VoiceModeController: ObservableObject {
     /// content / a tool call. Silent while the synthesizer is actually speaking,
     /// while listening, and when idle.
     private func updateLoadingTone() {
-        let busy = state == .thinking || (state == .speaking && !synthesizer.isSpeaking)
+        let busy = thinkingSoundEnabled && (state == .thinking || (state == .speaking && !synthesizer.isSpeaking))
         if busy { loadingCue.start() } else { loadingCue.stop() }
     }
 }

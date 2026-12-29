@@ -389,11 +389,13 @@ test "mlx check fault injection: the ownership shape releases its array on every
     try testing.expect(caught >= 1);
 }
 
-/// An in-memory file whose tensor reads (`read_at_offset`, what a lazy `Load` calls) take `delay_s`.
-const SlowReader = struct {
+/// An in-memory file whose tensor reads (`read_at_offset`, what a lazy `Load` calls) take `delay_ms`.
+pub const SlowReader = struct {
     bytes: []const u8,
     pos: usize = 0,
-    delay_s: isize,
+    delay_ms: u32,
+    start_us: std.atomic.Value(i64) = .init(0),
+    end_us: std.atomic.Value(i64) = .init(0),
 
     fn of(ctx: ?*anyopaque) *SlowReader {
         return @ptrCast(@alignCast(ctx.?));
@@ -422,9 +424,11 @@ const SlowReader = struct {
     }
     fn readAt(ctx: ?*anyopaque, data: [*]u8, n: usize, off: usize) callconv(.c) usize {
         const r = of(ctx);
-        const ts: std.c.timespec = .{ .sec = r.delay_s, .nsec = 0 };
-        _ = std.c.nanosleep(&ts, null);
+        const now = @import("../sdk/util/io_util.zig").nowUsMonotonic;
+        r.start_us.store(now(testing.io), .release);
+        @import("../sdk/util/crt.zig").sleepMs(r.delay_ms);
         @memcpy(data[0..n], r.bytes[off..][0..n]);
+        r.end_us.store(now(testing.io), .release);
         return n;
     }
     fn write(_: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) usize {
@@ -435,7 +439,7 @@ const SlowReader = struct {
     }
     fn free(_: ?*anyopaque) callconv(.c) void {}
 
-    const vtable: mlx.mlx_io_vtable = .{ .is_open = yes, .good = yes, .tell = tell, .seek = seek, .read = read, .read_at_offset = readAt, .write = write, .label = label, .free = free };
+    pub const vtable: mlx.mlx_io_vtable = .{ .is_open = yes, .good = yes, .tell = tell, .seek = seek, .read = read, .read_at_offset = readAt, .write = write, .label = label, .free = free };
 };
 
 test "a GPU op on a tensor read slower than Metal's ~5 s watchdog waits for the read on the host" {
@@ -464,7 +468,7 @@ test "a GPU op on a tensor read slower than Metal's ~5 s watchdog waits for the 
     }
     const bytes = try tmp.dir.readFileAlloc(io, "w.safetensors", testing.allocator, .unlimited);
     defer testing.allocator.free(bytes);
-    var slow: SlowReader = .{ .bytes = bytes, .delay_s = 6 };
+    var slow: SlowReader = .{ .bytes = bytes, .delay_ms = 6000 };
     const reader = mlx.mlx_io_reader_new(&slow, SlowReader.vtable);
     defer _ = mlx.mlx_io_reader_free(reader);
 

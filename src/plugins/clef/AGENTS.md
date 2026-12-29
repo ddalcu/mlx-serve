@@ -12,8 +12,10 @@ schema decided jointly.
 
 ## Request contract
 `{"state", "questions": {id: {"type": choice|score|noul, "instructions", "criteria"}}}` (`sdk/decision/job.zig`) plus `truncate` (bool, default true; checked before the rest) and `images` (up to 16
-base64 images or data URLs; remote URLs, `videos` and `media_kwargs` are refused by name). The context is
-`min(16384, max_input_tokens)`; past it the refusal names the limit.
+base64 images or data URLs; remote URLs, `videos` and `media_kwargs` are refused by name).
+`max_length` covers the full input. Its default and ceiling are the joint head's 16,384 tokens, reduced by a lower
+server limit or a shorter `max_position_embeddings`.
+Only the state tail may be dropped. A cut adds `usage.truncated_tokens` and one warning. Refusals name the effective limit.
 
 ## Rules
 - Only a dense qwen3_5 trunk (no MoE, no Hadamard pack) is served; anything else is refused by name.

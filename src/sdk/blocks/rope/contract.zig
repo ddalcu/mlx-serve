@@ -81,6 +81,7 @@ const QkRope = struct {
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     offset: c_int = 0,
+    offsets: []i32 = &.{},
     q: []f64 = &.{},
     k: []f64 = &.{},
     v: []f64 = &.{},
@@ -104,22 +105,26 @@ const QkRope = struct {
         return if (self.cfg.wide) self.cfg.hd else 128;
     }
 
-    /// (q heads, k heads, v heads, positions) at `shape`.
-    fn dims(self: *const QkRope, shape: Shape) [4]usize {
+    const Dims = struct { hq: usize, hk: usize, hv: usize, seq: usize, batch: usize };
+
+    /// (q heads, k heads, v heads, positions, batch) at `shape`.
+    fn dims(self: *const QkRope, shape: Shape) Dims {
         const c = self.cfg;
-        if (c.wide) return .{ c.hq, c.hk, c.hv, shape.rows };
-        return .{ shape.rows, c.hk, 0, 1 };
+        if (c.wide) return .{ .hq = c.hq, .hk = c.hk, .hv = c.hv, .seq = shape.rows, .batch = shape.n };
+        return .{ .hq = shape.rows, .hk = c.hk, .hv = 0, .seq = 1, .batch = 1 };
     }
 
     pub fn geometry(self: *const QkRope, shape: Shape) ?metal.Geometry {
         const c = self.cfg;
         const d = self.dims(shape);
-        const hq: c_int = @intCast(d[0]);
-        const hk: c_int = @intCast(d[1]);
-        const hv: c_int = @intCast(d[2]);
-        const s: c_int = @intCast(d[3]);
-        if (d[0] == 0) return null;
+        const hq: c_int = @intCast(d.hq);
+        const hk: c_int = @intCast(d.hk);
+        const hv: c_int = @intCast(d.hv);
+        const s: c_int = @intCast(d.seq);
+        const b: c_int = @intCast(d.batch);
+        if (d.hq == 0 or d.batch == 0) return null;
         if (!c.wide) {
+            if (d.batch != 1) return null;
             var g = metal.Geometry{ .grid = .{ (hq + hk) * 32, 1, 1 }, .tg = .{ 32, 1, 1 } };
             g.out(&.{ 1, hq, 1, 128 }, c.dt);
             g.out(&.{ 1, hk, 1, 128 }, c.dt);
@@ -131,12 +136,15 @@ const QkRope = struct {
         }
         if (s < 1 or s > 32) return null;
         const n: c_int = @intCast(c.hd);
-        const lanes: c_int = @divExact(n, 4);
-        var g = metal.Geometry{ .grid = .{ (hq + hk + hv) * s * lanes, 1, 1 }, .tg = .{ lanes, 1, 1 } };
-        g.out(&.{ 1, hq, s, n }, c.dt);
-        g.out(&.{ 1, hk, s, n }, c.dt);
         if (n == 256) {
-            g.out(&.{ 1, @max(hv, 1), if (hv > 0) s else 1, 256 }, c.dt);
+            if (d.batch > qk.MAX_BATCH_ROWS) return null;
+        } else if (d.batch != 1) return null;
+        const lanes: c_int = @divExact(n, 4);
+        var g = metal.Geometry{ .grid = .{ (hq + hk + hv) * s * lanes, b, 1 }, .tg = .{ lanes, 1, 1 } };
+        g.out(&.{ b, hq, s, n }, c.dt);
+        g.out(&.{ b, hk, s, n }, c.dt);
+        if (n == 256) {
+            g.out(&.{ if (hv > 0) b else 1, @max(hv, 1), if (hv > 0) s else 1, 256 }, c.dt);
             if (hv == 0) g.unread = 0b100;
         }
         g.dtype("T", c.dt);
@@ -160,16 +168,18 @@ const QkRope = struct {
         const d = self.dims(shape);
         const n = self.hd();
         const dt = c.dt;
-        self.offset = if (fill == .stress) 0 else OFFSET;
+        self.offsets = try a.alloc(i32, d.batch);
+        for (self.offsets, 0..) |*o, bi| o.* = if (fill == .stress) 0 else OFFSET + @as(i32, @intCast(bi)) * 137;
+        self.offset = self.offsets[0];
         if (fill == .stress) {
             // Gate 4: integer rows whose squares sum past fp16's range, unit weights, the identity rotation.
-            self.q = try host.ints(a, rng, d[0] * d[3] * n, -64, 64);
-            self.k = try host.ints(a, rng, d[1] * d[3] * n, -64, 64);
-            self.v = try host.ints(a, rng, @max(d[2], 1) * d[3] * n, -64, 64);
+            self.q = try host.ints(a, rng, d.batch * d.hq * d.seq * n, -64, 64);
+            self.k = try host.ints(a, rng, d.batch * d.hk * d.seq * n, -64, 64);
+            self.v = try host.ints(a, rng, d.batch * @max(d.hv, 1) * d.seq * n, -64, 64);
         } else {
-            self.q = try host.uniform(a, rng, d[0] * d[3] * n, -3, 3, dt);
-            self.k = try host.uniform(a, rng, d[1] * d[3] * n, -3, 3, dt);
-            self.v = try host.uniform(a, rng, @max(d[2], 1) * d[3] * n, -3, 3, dt);
+            self.q = try host.uniform(a, rng, d.batch * d.hq * d.seq * n, -3, 3, dt);
+            self.k = try host.uniform(a, rng, d.batch * d.hk * d.seq * n, -3, 3, dt);
+            self.v = try host.uniform(a, rng, d.batch * @max(d.hv, 1) * d.seq * n, -3, 3, dt);
         }
         self.qw = try host.uniform(a, rng, n, 0.5, 1.5, dt);
         self.kw = try host.uniform(a, rng, n, 0.5, 1.5, dt);
@@ -177,13 +187,19 @@ const QkRope = struct {
         self.ms = try host.uniform(a, rng, n, 0.9, 1.2, dt);
         if (fill == .stress) for ([_][]f64{ self.qw, self.kw, self.ms }) |t| @memset(t, 1);
         if (fill == .nonfinite) {
-            host.plant(self.q, d[0] * d[3], n);
+            host.plant(self.q, d.batch * d.hq * d.seq, n);
             self.k[self.k.len / 2] = std.math.nan(f64);
         }
         self.rig.reset();
         // The angle table comes from the stock rope kernel, as the wrapper's callers build it.
         if (c.rd > 0) {
-            const rows = try qk.ropeAngleRows(self.rig.stream(), @intCast(c.rd), .{ .value = BASE, .has_value = true }, .{ .ctx = null }, self.offset, @intCast(d[3]), self.rig.a, 1.0, 1.0);
+            const rows = if (d.batch == 1)
+                try qk.ropeAngleRows(self.rig.stream(), @intCast(c.rd), .{ .value = BASE, .has_value = true }, .{ .ctx = null }, self.offset, @intCast(d.seq), self.rig.a, 1.0, 1.0)
+            else blk: {
+                const offs_arr = mlx.mlx_array_new_data(self.offsets.ptr, &[_]c_int{@intCast(d.batch)}, 1, .int32);
+                defer _ = mlx.mlx_array_free(offs_arr);
+                break :blk try qk.ropeAngleRowsDyn(self.rig.stream(), @intCast(c.rd), .{ .value = BASE, .has_value = true }, .{ .ctx = null }, offs_arr, @intCast(d.batch), @intCast(d.seq), self.rig.a, 1.0);
+            };
             defer _ = mlx.mlx_array_free(rows);
             self.angles = try host.read(a, rows, self.rig.stream());
         } else self.angles = try host.uniform(a, rng, 8, 0, 0, .float32);
@@ -200,8 +216,8 @@ const QkRope = struct {
         const ang = try rig.input(.float32, &.{@intCast(self.angles.len)}, self.angles);
         const eps = try rig.scalar(EPS);
         if (!c.wide) {
-            const q = try rig.input(dt, &.{ 1, 1, @intCast(d[0] * 128) }, self.q);
-            const k = try rig.input(dt, &.{ 1, 1, @intCast(d[1] * 128) }, self.k);
+            const q = try rig.input(dt, &.{ 1, 1, @intCast(d.hq * 128) }, self.q);
+            const k = try rig.input(dt, &.{ 1, 1, @intCast(d.hk * 128) }, self.k);
             const qw = try rig.input(dt, &.{n}, self.qw);
             const kw = try rig.input(dt, &.{n}, self.kw);
             // The unscaled arm binds the q norm weight in the mscale slot, as the wrapper does.
@@ -209,9 +225,10 @@ const QkRope = struct {
             self.args[0..7].* = .{ q, k, qw, kw, ang, ms, eps };
             return;
         }
-        const s: c_int = @intCast(d[3]);
-        const q = try rig.input(dt, &.{ 1, s, @intCast(d[0]), n }, self.q);
-        const k = try rig.input(dt, &.{ 1, s, @intCast(d[1]), n }, self.k);
+        const b: c_int = @intCast(d.batch);
+        const s: c_int = @intCast(d.seq);
+        const q = try rig.input(dt, &.{ b, s, @intCast(d.hq), n }, self.q);
+        const k = try rig.input(dt, &.{ b, s, @intCast(d.hk), n }, self.k);
         if (c.hd == 128) {
             const qw = try rig.input(dt, &.{n}, self.qw);
             const kw = try rig.input(dt, &.{n}, self.kw);
@@ -220,10 +237,10 @@ const QkRope = struct {
             self.args[0..7].* = .{ q, k, qw, kw, ang, ms, eps };
             return;
         }
-        const v = if (d[2] > 0) try rig.input(dt, &.{ 1, s, @intCast(d[2]), n }, self.v) else k;
+        const v = if (d.hv > 0) try rig.input(dt, &.{ b, s, @intCast(d.hv), n }, self.v) else k;
         const qw = if (c.norm) try rig.input(dt, &.{n}, self.qw) else q;
         const kw = if (c.norm) try rig.input(dt, &.{n}, self.kw) else k;
-        const vw = if (d[2] > 0) try rig.input(dt, &.{n}, self.vw) else k;
+        const vw = if (d.hv > 0) try rig.input(dt, &.{n}, self.vw) else k;
         self.args = .{ q, k, v, qw, kw, vw, ang, eps };
     }
 
@@ -237,10 +254,10 @@ const QkRope = struct {
 
     pub fn count(self: *const QkRope) usize {
         const d = self.dims(self.shape);
-        return (d[0] + d[1] + d[2]) * d[3] * self.hd();
+        return d.batch * (d.hq + d.hk + d.hv) * d.seq * self.hd();
     }
 
-    /// Every output row (q heads, then k, then v; head-major, positions inside), float64 with the sum of squares
+    /// Every output row (q, then k, then v; batch-major, heads, positions inside), float64 with the sum of squares
     /// run in `acc` (null: float64) in `order`.
     fn outputsIn(self: *const QkRope, want: []f64, mag: ?[]f64, acc: ?spec.Accum, order: spec.Order) !void {
         const c = self.cfg;
@@ -252,35 +269,51 @@ const QkRope = struct {
         const nrm = try self.rig.a.alloc(f64, n);
         defer self.rig.a.free(nrm);
         var at: usize = 0;
-        for (0..3) |which| for (0..d[which]) |h| for (0..d[3]) |p| {
-            const src = switch (which) {
-                0 => self.q[(p * d[0] + h) * n ..][0..n],
-                1 => self.k[(p * d[1] + h) * n ..][0..n],
-                else => self.v[(p * d[2] + h) * n ..][0..n],
+        const heads_of = [3]usize{ d.hq, d.hk, d.hv };
+        for (0..3) |which| {
+            const nh = heads_of[which];
+            for (0..d.batch) |b| for (0..nh) |h| for (0..d.seq) |p| {
+                const src = switch (which) {
+                    0 => self.q[((b * d.seq + p) * d.hq + h) * n ..][0..n],
+                    1 => self.k[((b * d.seq + p) * d.hk + h) * n ..][0..n],
+                    else => self.v[((b * d.seq + p) * d.hv + h) * n ..][0..n],
+                };
+                const w = switch (which) {
+                    0 => self.qw,
+                    1 => self.kw,
+                    else => self.vw,
+                };
+                for (sq, src) |*o, x| o.* = x * x;
+                const ss = if (acc) |ac| spec.sumIn(ac, order, sq) else host.sum(sq);
+                const inv = 1 / @sqrt(ss / @as(f64, @floatFromInt(n)) + EPS);
+                for (nrm, src, w) |*o, x, wi| o.* = if (c.norm or which == 2) wi * x * inv else x;
+                const out = want[at..][0..n];
+                const row = self.angles[(b * d.seq + p) * c.rd ..];
+                for (out, 0..) |*o, j| {
+                    var cond_mag: f64 = undefined;
+                    if (which == 2 or j >= c.rd) {
+                        o.* = nrm[j];
+                        cond_mag = @abs(nrm[j]);
+                    } else if (j < half) {
+                        const t0 = nrm[j] * row[j];
+                        const t1 = nrm[j + half] * row[half + j];
+                        o.* = t0 - t1;
+                        cond_mag = @abs(t0) + @abs(t1);
+                    } else {
+                        const t0 = nrm[j - half] * row[j];
+                        const t1 = nrm[j] * row[j - half];
+                        o.* = t0 + t1;
+                        cond_mag = @abs(t0) + @abs(t1);
+                    }
+                    if (c.scaled) {
+                        o.* *= self.ms[j];
+                        cond_mag *= @abs(self.ms[j]);
+                    }
+                    if (mag) |m| m[at + j] = @max(@abs(o.*), cond_mag);
+                }
+                at += n;
             };
-            const w = switch (which) {
-                0 => self.qw,
-                1 => self.kw,
-                else => self.vw,
-            };
-            for (sq, src) |*o, x| o.* = x * x;
-            const ss = if (acc) |ac| spec.sumIn(ac, order, sq) else host.sum(sq);
-            const inv = 1 / @sqrt(ss / @as(f64, @floatFromInt(n)) + EPS);
-            for (nrm, src, w) |*o, x, wi| o.* = if (c.norm or which == 2) wi * x * inv else x;
-            const out = want[at..][0..n];
-            const row = self.angles[p * c.rd ..];
-            for (out, 0..) |*o, j| {
-                o.* = if (which == 2 or j >= c.rd) nrm[j] else if (j < half)
-                    nrm[j] * row[j] - nrm[j + half] * row[half + j]
-                else
-                    nrm[j - half] * row[j] + nrm[j] * row[j - half];
-                if (c.scaled) o.* *= self.ms[j];
-            }
-            if (mag) |m| for (m[at..][0..n], out) |*o, y| {
-                o.* = @abs(y);
-            };
-            at += n;
-        };
+        }
     }
 
     pub fn reference(self: *const QkRope, want: []f64, mag: []f64) !void {
@@ -299,15 +332,20 @@ const QkRope = struct {
         const d = self.dims(self.shape);
         const x = self.args;
         const n: c_int = @intCast(self.hd());
+        const heads_of = [3]usize{ d.hq, d.hk, d.hv };
+        const offs: ?ops.Array = if (d.batch > 1) try g.fromSlice(i32, self.offsets, &.{@intCast(d.batch)}) else null;
         var outs: [3]mlx.mlx_array = undefined;
-        const parts: usize = if (d[2] > 0) 3 else 2;
+        const parts: usize = if (d.hv > 0) 3 else 2;
         for (0..parts) |which| {
-            const nh: c_int = @intCast(d[which]);
+            const nh: c_int = @intCast(heads_of[which]);
             const src = if (c.wide) x[which] else try g.reshape(x[which], &.{ 1, 1, nh, n });
             const w = if (c.wide and c.hd == 256) x[3 + which] else x[2 + which];
             const normed = if (c.norm or which == 2) try g.rmsNorm(src, w, EPS) else src;
             const t = try g.transpose(normed, &.{ 0, 2, 1, 3 });
-            const roped = if (which == 2 or c.rd == 0) t else try g.rope(t, @intCast(c.rd), BASE, self.offset);
+            const roped = if (which == 2 or c.rd == 0) t else if (offs) |o|
+                try g.ropeEach(t, @intCast(c.rd), BASE, o)
+            else
+                try g.rope(t, @intCast(c.rd), BASE, self.offset);
             outs[which] = if (c.scaled) try g.mul(roped, x[5]) else roped;
         }
         return self.rig.bytesOf(outs[0..parts]);
@@ -321,21 +359,21 @@ const QkRope = struct {
         const s = self.rig.stream();
         const none = mlx.mlx_array{ .ctx = null };
         if (!c.wide) {
-            const got = (try qk.fusedQkNormRope(s, x[0], x[1], x[2], x[3], x[4], if (c.scaled) x[5] else null, x[6], @intCast(d[0]), @intCast(d[1]), @intCast(c.rd))) orelse return error.Declined;
+            const got = (try qk.fusedQkNormRope(s, x[0], x[1], x[2], x[3], x[4], if (c.scaled) x[5] else null, x[6], @intCast(d.hq), @intCast(d.hk), @intCast(c.rd))) orelse return error.Declined;
             defer for (got) |o| {
                 _ = mlx.mlx_array_free(o);
             };
             return self.rig.bytesOf(&got);
         }
         if (c.hd == 128) {
-            const got = (try qk.fusedQkNormRope128Wide(s, x[0], x[1], x[2], x[3], x[4], if (c.scaled) x[5] else null, x[6], @intCast(d[0]), @intCast(d[1]), @intCast(d[3]), @intCast(c.rd))) orelse return error.Declined;
+            const got = (try qk.fusedQkNormRope128Wide(s, x[0], x[1], x[2], x[3], x[4], if (c.scaled) x[5] else null, x[6], @intCast(d.hq), @intCast(d.hk), @intCast(d.seq), @intCast(c.rd))) orelse return error.Declined;
             defer for (got) |o| {
                 _ = mlx.mlx_array_free(o);
             };
             return self.rig.bytesOf(&got);
         }
-        const with_v = d[2] > 0;
-        const got = (try qk.fusedQkNormRope256(s, x[0], x[1], if (with_v) x[2] else none, if (c.norm) x[3] else none, if (c.norm) x[4] else none, if (with_v) x[5] else none, x[6], x[7], @intCast(d[0]), @intCast(d[1]), @intCast(d[3]), @intCast(c.rd))) orelse return error.Declined;
+        const with_v = d.hv > 0;
+        const got = (try qk.fusedQkNormRope256(s, x[0], x[1], if (with_v) x[2] else none, if (c.norm) x[3] else none, if (c.norm) x[4] else none, if (with_v) x[5] else none, x[6], x[7], @intCast(d.hq), @intCast(d.hk), @intCast(d.seq), @intCast(c.rd))) orelse return error.Declined;
         defer for (got) |o| if (o.ctx != null) {
             _ = mlx.mlx_array_free(o);
         };
@@ -382,6 +420,14 @@ fn positions(comptime list: []const usize) []const Shape {
     return &final;
 }
 
+/// hd 256 batched: `{ batch, seq }` pairs mapped to `{ rows = seq, n = batch, k = 256 }`.
+fn batched256(comptime list: []const [2]usize) []const Shape {
+    comptime var out: [list.len]Shape = undefined;
+    inline for (list, 0..) |bs, i| out[i] = .{ .rows = bs[1], .n = bs[0], .k = 256 };
+    const final = out;
+    return &final;
+}
+
 /// hd 128 multi-row: rows = positions.
 fn positions128(comptime list: []const usize) []const Shape {
     comptime var out: [list.len]Shape = undefined;
@@ -408,6 +454,7 @@ const registrations = .{
     .{ "qk_norm_rope bf16 (rd 128)", sliding_rd128, heads(&.{ 8, 32 }), launch128(832) },
     .{ "qk_norm_rope bf16 (rd 0, NoPE)", nope_rd0, heads(&.{ 32, 4 }), launch128(1024) },
     .{ "qk_norm_rope_256 bf16 (24q/4kv, rd 64)", qwen35_bf16, positions(&.{ 1, 3, 8, 16, 32 }), launch256(1024) },
+    .{ "qk_norm_rope_256 bf16 batched (24q/4kv, rd 64)", qwen35_bf16, batched256(&.{ .{ 16, 1 }, .{ 4, 2 } }), launch256(1024) },
     .{ "qk_norm_rope_256 f16 (24q/4kv, rd 64)", qwen35_f16, positions(&.{ 1, 9, 32 }), launch256(1024) },
     .{ "qk_norm_rope_256 bf16 (8q/2kv + v, rd 256)", gemma_v_rd256, positions(&.{1}), launch256(1024) },
     .{ "qk_norm_rope_256 bf16 (8q/2kv + v, rd 64)", gemma_v_rd64, positions(&.{1}), launch256(1024) },
@@ -589,5 +636,32 @@ test "kernel contract rope: each declared launch is the shipped wrapper's, byte 
         const theirs = try t.wrapper();
         if (!std.mem.eql(u8, ours, theirs)) std.debug.print("{s}: the declared launch differs from the wrapper's\n", .{k.spec.name});
         try std.testing.expectEqualSlices(u8, theirs, ours);
+    }
+}
+
+test "kernel contract rope: qk_norm_rope_256 batched grid.y matches float64 reference and composed chain" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    qk.qk_fused_override = true;
+    defer qk.qk_fused_override = null;
+    const launch = launch256(1024);
+    const shapes = batched256(&.{ .{ 16, 1 }, .{ 4, 2 } });
+    const sp = qkSpec("qk_norm_rope_256 bf16 batched (24q/4kv, rd 64)", qwen35_bf16, shapes);
+    var t = QkRope.init(a, &launch, qwen35_bf16);
+    defer t.deinit();
+    for (shapes, 0..) |shape, si| {
+        try std.testing.expect(try t.prepare(shape, .random, 0xB256 + @as(u64, @intCast(si))));
+        try t.run();
+        const out = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(out);
+        try std.testing.expectEqualSlices(u8, try t.replaced(), out);
+        try std.testing.expectEqualSlices(u8, try t.wrapper(), out);
+    }
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try set.add(QkRope, QkRope.init(a, &launch, qwen35_bf16), sp, null);
+    for ([_]kc.gates.Gate{ .nonfinite, .repeat, .shapes, .sums }) |gate| {
+        const v = try kc.gates.one(a, gate, set.kernels.items[0], 0xB256);
+        try std.testing.expectEqual(kc.gates.Verdict.pass, v);
     }
 }

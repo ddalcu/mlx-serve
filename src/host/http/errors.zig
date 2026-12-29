@@ -11,6 +11,7 @@ const err_name = @import("../../sdk/util/err_name.zig");
 const instr = @import("../metrics/metrics.zig");
 const testing = std.testing;
 const http_server = @import("server.zig");
+const topLevelValueStart = @import("request.zig").topLevelValueStart;
 
 const Conn = @import("conn.zig").Conn;
 const AdmissionBill = @import("../../abi/engine.zig").Bill;
@@ -274,52 +275,26 @@ pub fn sendGenerationError(allocator: std.mem.Allocator, stream: *Conn, err: any
 /// Extract a top-level JSON field's raw value from a JSON object body.
 /// Returns the raw substring for the field value (e.g., the array or object).
 pub fn extractJsonField(body: []const u8, field: []const u8) ?[]const u8 {
-    var level: usize = 0;
-    var pos: usize = 0;
-    while (pos < body.len) : (pos += 1) {
-        switch (body[pos]) {
-            '{', '[' => level += 1,
-            '}', ']' => level -|= 1,
-            else => {},
-        }
-        if (body[pos] != '"') continue;
-        const key_start = pos + 1;
-        var key_end = key_start;
-        while (key_end < body.len and body[key_end] != '"') : (key_end += 1) {
-            if (body[key_end] == '\\') key_end += 1;
-        }
-        if (key_end >= body.len) return null;
-        pos = key_end;
-        if (level != 1 or !std.mem.eql(u8, body[key_start..key_end], field)) continue;
+    const start = topLevelValueStart(body, field) orelse return null;
 
-        var i = key_end + 1;
-        while (i < body.len and (body[i] == ' ' or body[i] == '\n' or body[i] == '\r' or body[i] == '\t')) i += 1;
-        if (i >= body.len or body[i] != ':') continue;
-        i += 1;
-        while (i < body.len and (body[i] == ' ' or body[i] == '\n' or body[i] == '\r' or body[i] == '\t')) i += 1;
-        if (i >= body.len) return null;
-
-        // Now extract the value - find matching bracket/brace
-        const start = i;
-        const open = body[start];
-        const close: u8 = if (open == '[') ']' else if (open == '{') '}' else return null;
-        var depth: usize = 1;
-        var j = start + 1;
-        var in_string = false;
-        while (j < body.len and depth > 0) {
-            if (body[j] == '\\' and in_string) {
-                j += 1; // skip escaped char
-            } else if (body[j] == '"') {
-                in_string = !in_string;
-            } else if (!in_string) {
-                if (body[j] == open) depth += 1;
-                if (body[j] == close) depth -= 1;
-            }
-            j += 1;
+    // Find the matching bracket/brace.
+    const open = body[start];
+    const close: u8 = if (open == '[') ']' else if (open == '{') '}' else return null;
+    var depth: usize = 1;
+    var j = start + 1;
+    var in_string = false;
+    while (j < body.len and depth > 0) {
+        if (body[j] == '\\' and in_string) {
+            j += 1; // skip escaped char
+        } else if (body[j] == '"') {
+            in_string = !in_string;
+        } else if (!in_string) {
+            if (body[j] == open) depth += 1;
+            if (body[j] == close) depth -= 1;
         }
-        if (depth == 0) return body[start..j];
-        return null;
+        j += 1;
     }
+    if (depth == 0) return body[start..j];
     return null;
 }
 
@@ -376,12 +351,17 @@ pub fn sendEnsureLoadedError(allocator: std.mem.Allocator, stream: *Conn, sched:
         error.NotLoaded => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "model_not_loaded", "Requested model is not currently loaded", 503),
         error.NoDefaultModel => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "no_model", "No default model configured", 503),
         error.NotEnoughMemory => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "out_of_memory", not_enough_memory_message, 503),
-        error.InsufficientMemory => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "out_of_memory", insufficient_free_memory_message, 503),
+        // Free memory comes back as other work ends; the resident-cap refusal above can be permanent, so it gets no retry hint.
+        error.InsufficientMemory => {
+            stream.retry_after = true;
+            try sendErrorResponse(allocator, stream, "503 Service Unavailable", "out_of_memory", insufficient_free_memory_message, 503);
+        },
         error.LoadFailed => try sendLoadFailedResponse(allocator, stream, sched, id),
         error.Shutdown => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "shutting_down", "Server is shutting down", 503),
         error.DistWorkerNotJoined => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "worker_not_joined", "This model is served with a second Mac that has not joined: start `mlx-serve worker` there, then retry", 503),
         error.GpuContextLost => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "gpu_context_lost", gpu_context_lost_message, 503),
         error.GpuTimeout => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "gpu_timeout", gpu_timeout_load_message, 503),
+        error.UnsupportedQuantMode, error.UnsupportedQuantBits => try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Model has an unsupported quantization format", 400),
         // Other errors (CPU-side preload failures like FileNotFound on a
         // missing tokenizer.json, JSON parse errors on a malformed
         // config.json, etc.) bubble out of `preloadCpuState`. Surface a
@@ -814,4 +794,32 @@ test "a wrong-model 400 after an unknown-id fallback names the id, not the defau
     // An id too long for the buffer still gets the default's own message rather than none.
     const long: [1024]u8 = @splat('x');
     try t.expectEqualStrings(own, wrongModelMessage(&buf, &long, own));
+}
+
+test "sendEnsureLoadedError returns HTTP 400 for unsupported quant errors across unit boundary" {
+    const a = testing.allocator;
+    for ([_]anyerror{
+        error.UnsupportedQuantMode,
+        error.UnsupportedQuantBits,
+        err_name.toError("UnsupportedQuantMode"),
+        err_name.toError("UnsupportedQuantBits"),
+    }) |err| {
+        var sv: [2]std.posix.socket_t = undefined;
+        try testing.expectEqual(@as(c_int, 0), std.c.socketpair(1, 1, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        try sendEnsureLoadedError(a, &conn, undefined, "test-model", err);
+        conn.close();
+        var buf: [1024]u8 = undefined;
+        var total: usize = 0;
+        while (total < buf.len) {
+            const n = std.c.read(sv[1], buf[total..].ptr, buf.len - total);
+            if (n <= 0) break;
+            total += @intCast(n);
+        }
+        const resp = buf[0..total];
+        try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request\r\n"));
+        try testing.expect(std.mem.indexOf(u8, resp, "\"invalid_request_error\"") != null);
+    }
 }

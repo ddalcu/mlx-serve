@@ -8,6 +8,7 @@ import AVFoundation
 @MainActor
 protocol SpeechRecognizing: AnyObject {
     var level: Float { get }
+    var silenceTimeout: TimeInterval { get set }
 
     var onSpeechStarted: (() -> Void)? { get set }
     var onFinalTranscript: ((String) -> Void)? { get set }
@@ -61,7 +62,7 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
     /// value scaled above the tracked ambient level, so fan/AC noise reads as silence.
     var voiceThreshold: Float = VoiceActivity.minSpeechThreshold
     /// Silence this long after speech ends an utterance.
-    var silenceTimeout: TimeInterval = 1.1
+    var silenceTimeout = ServerOptions.defaultVoiceSilenceTimeout
     /// The longest utterance: past it the turn ends even mid-speech.
     var maxUtterance: TimeInterval = 30
     /// With no words asked for, an utterance needs this much speech-level audio to be a turn: a cough or a door is
@@ -117,15 +118,14 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
             let heard = Self.mono16k(buffer)
             let seconds = Double(buffer.frameLength) / buffer.format.sampleRate
             DispatchQueue.main.async {
-                self.utterance.append(heard)
-                self.noteAudio(rms: rms, seconds: seconds)
+                self.noteAudio(heard, rms: rms, seconds: seconds, at: Date())
             }
         }
         engine.prepare()
         try engine.start()
 
         silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.checkSilence() }
+            Task { @MainActor in self?.checkSilence(at: Date()) }
         }
     }
 
@@ -141,11 +141,12 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
 
     // MARK: VAD + endpointing (main actor)
 
-    private func noteAudio(rms: Float, seconds: TimeInterval) {
+    func noteAudio(_ pcm: [Float], rms: Float, seconds: TimeInterval, at now: Date) {
+        utterance.append(pcm)
         level = min(1, rms * 6)
         let floor = ambient.ingest(rms)
         guard !transcribing, rms > VoiceActivity.speechThreshold(floor: floor, minThreshold: voiceThreshold) else { return }
-        lastVoiceAt = Date()
+        lastVoiceAt = now
         if !speaking {
             speaking = true
             speechStartedAt = lastVoiceAt
@@ -156,9 +157,8 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
         voicedSeconds += seconds
     }
 
-    private func checkSilence() {
+    func checkSilence(at now: Date) {
         guard speaking else { return }
-        let now = Date()
         guard VoiceActivity.shouldFinalize(silenceElapsed: now.timeIntervalSince(lastVoiceAt), silenceTimeout: silenceTimeout,
                                            speechElapsed: now.timeIntervalSince(speechStartedAt), maxUtterance: maxUtterance)
         else { return }

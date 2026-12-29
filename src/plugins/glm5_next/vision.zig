@@ -21,6 +21,7 @@ const qwen_vision = @import("../../sdk/vision/qwen_vision.zig");
 const activations = @import("../../sdk/blocks/mlp/activations.zig");
 const fused_activations = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const params_mod = @import("../../sdk/quant/params.zig");
+const outside = @import("../../sdk/quant/outside.zig");
 const log = @import("../../sdk/util/log.zig");
 
 /// OPENAI_CLIP_MEAN / OPENAI_CLIP_STD, the processor's normalization.
@@ -137,13 +138,14 @@ pub fn preprocess(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src
     return .{ .bytes = bytes, .h = g.h, .w = g.w, .grid_h = gh, .grid_w = gw };
 }
 
-/// A linear: dense `w [out, in]`, or quantized with its params solved from geometry.
+/// A linear: dense `w [out, in]`, MLX quantized, or an outside quant weight.
 pub const Lin = struct {
-    w: mlx.mlx_array,
+    w: mlx.mlx_array = .{ .ctx = null },
     scales: mlx.mlx_array = .{ .ctx = null },
     biases: mlx.mlx_array = .{ .ctx = null },
     bias: mlx.mlx_array = .{ .ctx = null },
     qp: ?params_mod.QuantParams = null,
+    ext: ?outside.Weight = null,
 };
 
 const Block = struct {
@@ -448,19 +450,28 @@ pub const GlmVision = struct {
     }
 };
 
-/// A dense or quantized `x @ w.T`, plus the bias when the linear has one.
+/// A dense, MLX-quantized, or outside-quant `x @ w.T`, plus the bias when the linear has one.
 pub fn linear(x: mlx.mlx_array, l: Lin, s: mlx.mlx_stream) !mlx.mlx_array {
-    var out = mlx.mlx_array_new();
-    if (l.qp) |qp| {
-        try mlx.check(mlx.mlx_quantized_matmul(&out, x, l.w, l.scales, l.biases, true, mlx.mlx_optional_int.some(@intCast(qp.group_size)), mlx.mlx_optional_int.some(@intCast(qp.bits)), qp.mode.cstr(), s));
-    } else {
+    var out = if (l.ext) |ext|
+        try ext.matmul(x, s)
+    else if (l.qp) |qp| blk: {
+        var q = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(q);
+        try mlx.check(mlx.mlx_quantized_matmul(&q, x, l.w, l.scales, l.biases, true, mlx.mlx_optional_int.some(@intCast(qp.group_size)), mlx.mlx_optional_int.some(@intCast(qp.bits)), qp.mode.cstr(), s));
+        break :blk q;
+    } else blk: {
+        var d = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(d);
         var wt = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wt);
         try mlx.check(mlx.mlx_transpose(&wt, l.w, s));
-        try mlx.check(mlx.mlx_matmul(&out, x, wt, s));
-    }
+        try mlx.check(mlx.mlx_matmul(&d, x, wt, s));
+        break :blk d;
+    };
+    errdefer _ = mlx.mlx_array_free(out);
     if (l.bias.ctx != null) {
         var biased = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(biased);
         try mlx.check(mlx.mlx_add(&biased, out, l.bias, s));
         replace(&out, biased);
     }
@@ -525,6 +536,13 @@ pub fn replace(dst: *mlx.mlx_array, next: mlx.mlx_array) void {
 }
 
 pub fn appendLin(allocator: std.mem.Allocator, list: *std.ArrayList(mlx.mlx_array), l: Lin) !void {
+    if (l.ext) |ext| {
+        for (ext.arrays()) |a| {
+            if (a.ctx != null) try list.append(allocator, a);
+        }
+        if (l.bias.ctx != null) try list.append(allocator, l.bias);
+        return;
+    }
     for ([_]mlx.mlx_array{ l.w, l.scales, l.biases, l.bias }) |a| {
         if (a.ctx != null) try list.append(allocator, a);
     }

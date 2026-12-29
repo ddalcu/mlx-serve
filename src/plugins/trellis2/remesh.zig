@@ -13,7 +13,7 @@
 const std = @import("std");
 const mc = @import("../../sdk/mesh/marching_cubes.zig");
 const tmesh = @import("mesh.zig");
-const sparse = @import("sparse.zig");
+const sparse = @import("../../sdk/mesh/sparse.zig");
 
 const TriMesh = tmesh.TriMesh;
 

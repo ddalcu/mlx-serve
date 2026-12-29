@@ -64,6 +64,20 @@ final class GuestFrameReaderTests: XCTestCase {
 
 final class FileDescriptorStreamTests: XCTestCase {
 
+    /// Stop reaches the guest: hanging up is what makes the agent kill the child.
+    func testCancellingAnExecHangsUpOnTheGuest() throws {
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        defer { Darwin.close(fds[1]) }
+        let hook = CancelHook()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { hook.cancel() }
+        let start = Date()
+        let result = try GuestExec.run(stream: FileDescriptorStream(fd: fds[0]),
+                                       request: .init(command: "sleep 60"), timeout: 5, cancel: hook)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+        XCTAssertFalse(result.timedOut)
+    }
+
     /// `close()` must WAKE a reader blocked on another thread — the MCP
     /// bridge's pump reads with no deadline, so `terminate()` hanging up the
     /// stream is the only thing that can ever stop it. A literal `close(2)`

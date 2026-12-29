@@ -285,6 +285,12 @@ final class ServerLogBufferTests: XCTestCase {
         XCTAssertTrue(msg.localizedCaseInsensitiveContains("GPU memory"), "got: \(msg)")
     }
 
+    func testPreviewLineIsRecognizedPastTheLogPrefix() {
+        XCTAssertTrue(ServerManager.isRequestPreviewLine(#"12:03:04.567 DEBUG #12   > "panic""#))
+        XCTAssertTrue(ServerManager.isRequestPreviewLine(#"12:03:04.567 DEBUG   > "panic""#))
+        XCTAssertFalse(ServerManager.isRequestPreviewLine("12:03:04.567 ERROR #12 panic"))
+    }
+
     func testSummarizeCrashFallbackLastLineSkipsPreviews() {
         let log = """
         boot line

@@ -38,6 +38,22 @@ fn pluginOf(table: *const anyopaque) ?loader.Plugin {
     return null;
 }
 
+/// `parts` in one number, never 0.
+pub fn word(parts: []const []const u8) i32 {
+    var crc = std.hash.Crc32.init();
+    for (parts) |x| {
+        crc.update(x);
+        crc.update(&.{0});
+    }
+    return @bitCast(@as(u32, @max(1, crc.final())));
+}
+
+/// The outside plugin whose table is `table`, by name and version, for the ranks of a group to compare; 0 for a model of
+/// the server's own.
+pub fn pluginWord(table: *const anyopaque) i32 {
+    return if (pluginOf(table)) |p| word(&.{ p.name(), p.version() }) else 0;
+}
+
 /// The key for `config`'s pack at `dir` (whose folder is `root`), in `a`.
 pub fn hostKey(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, config: *const ModelConfig, dir: *const common.PackDir) ![]u8 {
     var parts: [4]std.Io.Writer.Allocating = .{ .init(a), .init(a), .init(a), .init(a) };

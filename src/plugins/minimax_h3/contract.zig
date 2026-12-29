@@ -78,9 +78,7 @@ const Swiglu = struct {
         for (0..self.shape.rows) |r| for (0..f) |i| {
             const g = self.y[r * 2 * f + i];
             const u = self.y[r * 2 * f + f + i];
-            const y = 1 / (1 + @exp(@abs(g)));
-            const sg = spec.roundTo(e, if (g < 0) y else 1 - y);
-            const out = spec.roundTo(e, g * sg) * u;
+            const out = host.mlxSilu(e, g) * u;
             want[r * f + i] = out;
             mag[r * f + i] = @abs(out);
         };
@@ -105,12 +103,13 @@ const qkv_bf16: metal.Launch = .{ .name = "msv_h3_qkv_prep", .inputs = &.{ "QKV"
 const HD = 128;
 const QK_EPS: f32 = 1e-5;
 
-/// qkv [S, 3*H*128] -> q, k, v [1, H, S, 128]: `rows` is S, `n` the heads, `k` the head width (the norm's sum).
+/// qkv [S, 3*H*D] -> q, k, v [1, H, S, D]: `rows` is S, `n` the heads, `k` the head width (the norm's sum).
 const QkvPrep = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     dt: mlx.mlx_dtype,
     half: usize,
+    streaming: bool = false,
     shape: Shape = undefined,
     arena: std.heap.ArenaAllocator,
     qkv: []f64 = &.{},
@@ -130,14 +129,16 @@ const QkvPrep = struct {
     }
 
     pub fn geometry(self: *const QkvPrep, shape: Shape) ?metal.Geometry {
-        if (shape.k != HD or shape.n == 0 or self.half % 4 != 0 or 2 * self.half > HD) return null;
+        if (shape.k != (if (self.half == 24) @as(usize, 64) else HD) or shape.n == 0 or self.half % 4 != 0 or 2 * self.half > shape.k) return null;
         const h: c_int = @intCast(shape.n);
         const seq: c_int = @intCast(shape.rows);
         var g = metal.Geometry{ .grid = .{ 32 * 3 * h, seq, 1 }, .tg = .{ 32, 1, 1 } };
-        for (0..3) |_| g.out(&.{ 1, h, seq, HD }, self.dt);
+        for (0..3) |_| g.out(&.{ 1, h, seq, @intCast(shape.k) }, self.dt);
         g.dtype("T", self.dt);
         g.int("H", h);
         g.int("HALF", self.half);
+        g.flag("STREAMING", self.streaming);
+        g.flag("VAE", shape.k == 64);
         return g;
     }
 
@@ -149,10 +150,14 @@ const QkvPrep = struct {
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
         const e = host.elemOf(self.dt);
-        const width = 3 * shape.n * HD;
+        const width = 3 * shape.n * shape.k;
         self.qkv = try host.uniform(a, rng, shape.rows * width, -3, 3, self.dt);
-        self.qw = try host.uniform(a, rng, HD, 0.5, 1.5, self.dt);
-        self.kw = try host.uniform(a, rng, HD, 0.5, 1.5, self.dt);
+        self.qw = try host.uniform(a, rng, shape.k, 0.5, 1.5, self.dt);
+        self.kw = try host.uniform(a, rng, shape.k, 0.5, 1.5, self.dt);
+        if (shape.k == 64) {
+            @memset(self.qw, 1);
+            @memset(self.kw, 1);
+        }
         self.cos = try a.alloc(f64, shape.rows * self.half);
         self.sin = try a.alloc(f64, shape.rows * self.half);
         for (self.cos, self.sin) |*c, *s| {
@@ -179,8 +184,8 @@ const QkvPrep = struct {
         const hf: c_int = @intCast(self.half);
         self.args = .{
             try rig.input(self.dt, &.{ seq, @intCast(width) }, self.qkv),
-            try rig.input(self.dt, &.{HD}, self.qw),
-            try rig.input(self.dt, &.{HD}, self.kw),
+            try rig.input(self.dt, &.{@intCast(shape.k)}, self.qw),
+            try rig.input(self.dt, &.{@intCast(shape.k)}, self.kw),
             try rig.input(self.dt, &.{ seq, hf }, self.cos),
             try rig.input(self.dt, &.{ seq, hf }, self.sin),
             try rig.scalar(QK_EPS),
@@ -193,7 +198,7 @@ const QkvPrep = struct {
     }
 
     pub fn count(self: *const QkvPrep) usize {
-        return 3 * self.shape.rows * self.shape.n * HD;
+        return 3 * self.shape.rows * self.shape.n * self.shape.k;
     }
 
     /// Every output, the norm's sum of squares run in `acc` and `order` (null: float64).
@@ -202,35 +207,37 @@ const QkvPrep = struct {
         const seq = self.shape.rows;
         const heads = self.shape.n;
         const half = self.half;
+        const hd = self.shape.k;
         var sq: [HD]f64 = undefined;
         var nrm: [HD]f64 = undefined;
         for (0..seq) |r| for (0..3) |which| for (0..heads) |h| {
-            const src = self.qkv[r * 3 * heads * HD + (which * heads + h) * HD ..][0..HD];
-            const out = want[((which * heads + h) * seq + r) * HD ..][0..HD];
+            const slot = if (hd == 64) h * 3 + which else which * heads + h;
+            const src = self.qkv[r * 3 * heads * hd + slot * hd ..][0..hd];
+            const out = want[((which * heads + h) * seq + r) * hd ..][0..hd];
             if (which == 2) {
                 @memcpy(out, src);
-                if (mag) |m| @memcpy(m[((which * heads + h) * seq + r) * HD ..][0..HD], src);
+                if (mag) |m| @memcpy(m[((which * heads + h) * seq + r) * hd ..][0..hd], src);
                 continue;
             }
-            for (&sq, src) |*q, x| q.* = x * x;
-            const ss = if (acc) |ac| spec.sumIn(ac, order, &sq) else blk: {
+            for (sq[0..hd], src) |*q, x| q.* = x * x;
+            const ss = if (acc) |ac| spec.sumIn(ac, order, sq[0..hd]) else blk: {
                 var t: f64 = 0;
-                for (sq) |q| t += q;
+                for (sq[0..hd]) |q| t += q;
                 break :blk t;
             };
-            const inv = 1 / @sqrt(ss / HD + QK_EPS);
+            const inv = 1 / @sqrt(ss / @as(f64, @floatFromInt(hd)) + QK_EPS);
             const w = if (which == 0) self.qw else self.kw;
-            for (&nrm, src, w) |*n, x, wi| n.* = spec.roundTo(e, wi * spec.roundTo(e, x * inv));
+            for (nrm[0..hd], src, w) |*n, x, wi| n.* = spec.roundTo(e, wi * spec.roundTo(e, x * inv));
             const tab = r * half;
             for (out, 0..) |*o, j| {
-                o.* = if (j < half)
+                o.* = if (self.streaming and which == 1) nrm[j] else if (j < half)
                     spec.roundTo(e, nrm[j] * self.cos[tab + j]) - spec.roundTo(e, nrm[j + half] * self.sin[tab + j])
                 else if (j < 2 * half)
                     spec.roundTo(e, nrm[j - half] * self.sin[tab + j - half]) + spec.roundTo(e, nrm[j] * self.cos[tab + j - half])
                 else
                     nrm[j];
             }
-            if (mag) |m| for (m[((which * heads + h) * seq + r) * HD ..][0..HD], 0..) |*mo, j| {
+            if (mag) |m| for (m[((which * heads + h) * seq + r) * hd ..][0..hd], 0..) |*mo, j| {
                 mo.* = if (j < 2 * half) @abs(nrm[j % half]) + @abs(nrm[j % half + half]) else @abs(nrm[j]);
             };
         };
@@ -256,9 +263,13 @@ const QkvPrep = struct {
         const cos = try g.reshape(x[3], &.{ 1, seq, 1, hf });
         const sin = try g.reshape(x[4], &.{ 1, seq, 1, hf });
         var outs: [3]mlx.mlx_array = undefined;
+        const hd: c_int = @intCast(self.shape.k);
+        const combined = if (hd == 64) try g.reshape(x[0], &.{ 1, seq, h, 3 * hd }) else try g.reshape(x[0], &.{ 1, seq, 3 * h, hd });
         for (&outs, 0..) |*o, i| {
-            const part = try g.reshape(try g.sliceAxis(x[0], 1, @intCast(i * self.shape.n * HD), @intCast((i + 1) * self.shape.n * HD)), &.{ 1, seq, h, HD });
-            const ready = if (i == 2) part else try g.adopt(try h3.applyRopePub(try g.rmsNorm(part, x[1 + i], QK_EPS), .{ .cos = cos, .sin = sin }, hf, HD, s));
+            const idx: c_int = @intCast(i);
+            const part = if (hd == 64) try g.contiguous(try g.sliceAxis(combined, 3, idx * hd, (idx + 1) * hd)) else try g.sliceAxis(combined, 2, idx * h, (idx + 1) * h);
+            const normed = if (i == 2) part else try g.rmsNorm(part, if (hd == 64) .{} else x[1 + i], QK_EPS);
+            const ready = if (i == 2 or (i == 1 and self.streaming)) normed else try g.adopt(try h3.applyRopePub(normed, .{ .cos = cos, .sin = sin }, hf, hd, s));
             o.* = try g.contiguous(try g.transpose(ready, &.{ 0, 2, 1, 3 }));
         }
         return self.rig.bytesOf(&outs);
@@ -267,7 +278,8 @@ const QkvPrep = struct {
     /// The shipped wrapper on the same inputs.
     fn wrapper(self: *QkvPrep) ![]const u8 {
         const x = self.args;
-        const got = (try glue.qkvPrep(x[0], x[1], x[2], x[3], x[4], QK_EPS, @intCast(self.shape.n), @intCast(self.half), self.rig.stream())) orelse return error.Declined;
+        const mode: glue.QkvMode = if (self.shape.k == 64) .vae else if (self.streaming) .streaming else .dit;
+        const got = (try glue.qkvPrep(mode, x[0], x[1], x[2], x[3], x[4], QK_EPS, @intCast(self.shape.n), @intCast(self.half), self.rig.stream())) orelse return error.Declined;
         defer for ([_]mlx.mlx_array{ got.q, got.k, got.v }) |o| {
             _ = mlx.mlx_array_free(o);
         };
@@ -368,7 +380,7 @@ const VsaPool = struct {
             .nonfinite => {
                 // NaN, +Inf, -Inf in valid rows of tiles 1-3 (column 5); both infinities in tile 4's column 9.
                 const put = [_]struct { t: usize, r: usize, c: usize, v: f64 }{
-                    .{ .t = 1, .r = 3, .c = 5, .v = std.math.nan(f64) },     .{ .t = 2, .r = 0, .c = 5, .v = std.math.inf(f64) },
+                    .{ .t = 1, .r = 3, .c = 5, .v = std.math.nan(f64) },    .{ .t = 2, .r = 0, .c = 5, .v = std.math.inf(f64) },
                     .{ .t = 3, .r = 127, .c = 5, .v = -std.math.inf(f64) }, .{ .t = 4, .r = 1, .c = 9, .v = std.math.inf(f64) },
                     .{ .t = 4, .r = 2, .c = 9, .v = -std.math.inf(f64) },
                 };
@@ -795,31 +807,55 @@ fn sumF64(t: []const f64) f64 {
 
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
+    try set.add(Snake, .{ .rig = metal.Rig.init(a) }, .{
+        .name = "h3 anti-aliased SnakeBeta f32",
+        .accum = .f32,
+        .depth = Snake.depth,
+        .ops = 9,
+        .out = .f32,
+        .replaces = "replicate pad, transposed convolution, SnakeBeta, strided convolution",
+        .tiles = .{ .{ .size = 32 }, .{ .size = 8, .step = 8, .min = 8 }, .{} },
+        .served = &.{ .{ .rows = 65, .n = 8, .k = 2 }, .{ .rows = 5, .n = 512, .k = 1 } },
+        .sums = .{ .exact = false },
+    }, null);
+    try set.add(RealitaRope, .{ .rig = metal.Rig.init(a) }, .{
+        .name = "h3 realita rope bf16",
+        .accum = .none,
+        .depth = noDepth,
+        .ops = 1,
+        .mids = 2,
+        .out = .bf16,
+        .replaces = "split-half rotary and tail concatenation",
+        .tiles = .{ .{ .size = 4 }, .{}, .{} },
+        .served = &.{ .{ .rows = 778, .n = 56, .k = HD }, .{ .rows = 17, .n = 3, .k = HD } },
+    }, null);
     try set.add(Swiglu, .init(a, &swiglu_bf16, .bfloat16), .{
         .name = "h3 swiglu bf16",
         .accum = .none,
         .depth = noDepth,
-        // The sigmoid's f32 exp, add and divide, then its rounding to T and the gate product's.
-        .ops = 3,
-        .mids = 2,
         .out = .bf16,
         .replaces = "slice -> sigmoid -> multiply -> multiply",
         .tiles = .{ .{}, .{}, .{ .size = 4, .step = 4, .min = 4 } },
         .served = &.{ .{ .rows = 64, .n = 1, .k = 14336 }, .{ .rows = 7, .n = 1, .k = 14336 } },
     }, null);
-    try set.add(QkvPrep, .init(a, &qkv_bf16, .bfloat16, 48), .{
-        .name = "h3 qkv_prep bf16 (rotary 96 of 128)",
-        .accum = .f32,
-        .depth = headWidth,
-        // f32 roundings after the sum: the mean, + eps, rsqrt, the product with the row.
-        .ops = 4,
-        // T(x * inv), w * that, the rotation's two products.
-        .mids = 4,
-        .out = .bf16,
-        .replaces = "split -> rms_norm -> rope (slice, multiply, subtract, add, concat) -> transpose -> contiguous",
-        .served = &.{ .{ .rows = 64, .n = 56, .k = HD }, .{ .rows = 9, .n = 4, .k = HD } },
-        .sums = .{ .f16 = 0, .bf16 = 0, .why = "positive squares: a pairwise sum stays near the output's rounding" },
-    }, null);
+    inline for (.{ glue.QkvMode.dit, glue.QkvMode.streaming, glue.QkvMode.vae }) |mode| {
+        const vae = mode == .vae;
+        var q = QkvPrep.init(a, &qkv_bf16, .bfloat16, if (vae) 24 else 48);
+        q.streaming = mode == .streaming;
+        try set.add(QkvPrep, q, .{
+            .name = if (vae) "h3 decoder qkv_prep bf16 (rotary 48 of 64)" else if (q.streaming) "h3 realita qkv_prep bf16 (rotary Q only)" else "h3 qkv_prep bf16 (rotary 96 of 128)",
+            .accum = .f32,
+            .depth = headWidth,
+            // f32 roundings after the sum: the mean, + eps, rsqrt, the product with the row.
+            .ops = 4,
+            // T(x * inv), w * that, the rotation's two products.
+            .mids = 4,
+            .out = .bf16,
+            .replaces = "split -> rms_norm -> rope (slice, multiply, subtract, add, concat) -> transpose -> contiguous",
+            .served = if (vae) &.{ .{ .rows = 64, .n = 32, .k = 64 }, .{ .rows = 9, .n = 3, .k = 64 } } else &.{ .{ .rows = 64, .n = 56, .k = HD }, .{ .rows = 9, .n = 4, .k = HD } },
+            .sums = .{ .f16 = 0, .bf16 = 0, .why = "positive squares: a pairwise sum stays near the output's rounding" },
+        }, null);
+    }
     try set.add(VsaPool, .init(a, &pool_bf16, .bfloat16), .{
         .name = "h3 vsa_pool bf16",
         .accum = .f32,
@@ -860,16 +896,33 @@ pub fn register(set: *kc.Set) !void {
 
 // ── tests ──
 
-test "kernel contract h3: each declared launch is the shipped wrapper's, byte for byte" {
+test "kernel contract h3 realita decoder interleaves qkv per 64-wide head without norm weights" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var q = QkvPrep.init(a, &qkv_bf16, .bfloat16, 48);
+    var q = QkvPrep.init(a, &qkv_bf16, .bfloat16, 24);
     defer q.deinit();
-    try std.testing.expect(try q.prepare(.{ .rows = 9, .n = 4, .k = HD }, .random, 3));
+    try std.testing.expect(try q.prepare(.{ .rows = 31, .n = 32, .k = 64 }, .random, 19));
     try q.run();
     const ours = try a.dupe(u8, q.rig.outputBytes());
     defer a.free(ours);
     try std.testing.expectEqualSlices(u8, try q.wrapper(), ours);
+    try std.testing.expectEqualSlices(u8, try q.replaced(), ours);
+}
+
+test "kernel contract h3: each declared launch is the shipped wrapper's, byte for byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |streaming| {
+        var q = QkvPrep.init(a, &qkv_bf16, .bfloat16, 48);
+        defer q.deinit();
+        q.streaming = streaming;
+        try std.testing.expect(try q.prepare(.{ .rows = 9, .n = 4, .k = HD }, .random, 3));
+        try q.run();
+        const ours = try a.dupe(u8, q.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try q.wrapper(), ours);
+        try std.testing.expectEqualSlices(u8, try q.replaced(), ours);
+    }
 
     var sw = Swiglu.init(a, &swiglu_bf16, .bfloat16);
     defer sw.deinit();
@@ -960,4 +1013,219 @@ test "kernel contract h3: the VSA launches are the shipped wrappers', byte for b
     const asm_ours = try a.dupe(u8, rig.outputBytes());
     defer a.free(asm_ours);
     try std.testing.expectEqualSlices(u8, try rig.bytesOf(&.{try vsa.assembleKernel(&sc, &plan, dense, video, comp, gate)}), asm_ours);
+}
+
+const snake_launch: metal.Launch = .{ .name = "msv_h3_snake", .inputs = &.{ "x", "alpha", "beta", "up", "down" }, .outputs = &.{"y"}, .source = glue.SNAKE_SOURCE, .tg_bytes = 37 * 8 * 8, .m1 = 928, .m2 = 928 };
+
+const Snake = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &snake_launch,
+    shape: Shape = undefined,
+    args: [5]mlx.mlx_array = undefined,
+    data: []f64 = &.{},
+
+    pub fn deinit(self: *Snake) void {
+        self.rig.a.free(self.data);
+        self.rig.deinit();
+    }
+
+    fn depth(_: Shape) usize {
+        return 6 + 12;
+    }
+
+    pub fn geometry(_: *const Snake, shape: Shape) ?metal.Geometry {
+        if (shape.n % 8 != 0) return null;
+        const rows: c_int = @intCast(shape.rows);
+        const c: c_int = @intCast(shape.n);
+        const batch: c_int = @intCast(shape.k);
+        var g = metal.Geometry{ .grid = .{ @divTrunc(rows + 31, 32) * 256, @divExact(c, 8), batch }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ batch, rows, c }, .float32);
+        return g;
+    }
+
+    pub fn prepare(self: *Snake, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        self.rig.reset();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const c = shape.n;
+        self.rig.a.free(self.data);
+        self.data = &.{};
+        self.data = try host.uniform(self.rig.a, prng.random(), self.count() + 2 * c + 24, -0.5, 0.5, .float32);
+        if (fill == .nonfinite) host.plant(self.data, shape.rows, c);
+        if (fill == .stress) {
+            // The taps sum to unity. Half-precision drops the low bit in either phase.
+            @memset(self.data[0..self.count()], 1.0 + 0x1p-11);
+            @memset(self.data[self.count()..], 0);
+            const filters = self.data[self.count() + 2 * c ..];
+            @memset(filters[0..8], 0.125);
+            @memset(filters[12..16], 0.25);
+        }
+        self.args[0] = try self.rig.input(.float32, &.{ @intCast(shape.k), @intCast(shape.rows), @intCast(c) }, self.data[0..self.count()]);
+        const weights = self.data[self.count()..];
+        for (0..2) |i| {
+            self.args[1 + i] = try self.rig.input(.float32, &.{@intCast(c)}, weights[i * c ..][0..c]);
+            self.args[3 + i] = try self.rig.input(.float32, &.{ 1, 1, 12 }, weights[2 * c + i * 12 ..][0..12]);
+        }
+        return true;
+    }
+
+    pub fn run(self: *Snake) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Snake) usize {
+        return self.shape.k * self.shape.rows * self.shape.n;
+    }
+
+    // Evaluate the original padded convolutions directly, including the 15-sample crop.
+    fn evaluate(self: *const Snake, acc: spec.Accum, order: spec.Order, out: []f64, mag: ?[]f64) void {
+        const l = self.shape.rows;
+        const c = self.shape.n;
+        const w = self.data[self.count()..];
+        for (out, 0..) |*dst, idx| {
+            const ch = idx % c;
+            const t = idx / c % l;
+            const start = idx - t * c;
+            const a = @exp(w[ch]);
+            const inv = 1 / (@exp(w[c + ch]) + 1e-9);
+            var terms: [12]f64 = undefined;
+            var scale: f64 = 0;
+            for (&terms, 0..) |*term, j| {
+                const u = @min((2 * t + j) -| 5, 2 * l - 1) + 15;
+                var up: [6]f64 = undefined;
+                var amplitude: f64 = 0;
+                for (&up, 0..) |*part, p| {
+                    const i = 2 * p + u % 2;
+                    const pos = @min((u - i) / 2 -| 5, l - 1);
+                    part.* = self.data[start + pos * c] * w[2 * c + i];
+                    amplitude += 2 * @abs(part.*);
+                }
+                const x = 2 * spec.sumIn(acc, order, &up);
+                const sn = @sin(x * a);
+                const k = w[2 * c + 12 + j];
+                term.* = k * (x + sn * sn * inv);
+                scale += @abs(k) * (amplitude * (1 + a * inv) + inv);
+            }
+            dst.* = spec.sumIn(acc, order, &terms);
+            if (mag) |m| m[idx] = scale;
+        }
+    }
+
+    pub fn reference(self: *const Snake, want: []f64, mag: []f64) !void {
+        self.evaluate(.none, .sequential, want, mag);
+    }
+
+    pub fn simulate(self: *const Snake, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        self.evaluate(acc, order, out, null);
+    }
+
+    pub fn replaced(self: *Snake) ![]const u8 {
+        const x, const alpha, const beta, const up, const down = self.args;
+        const out = try @import("../ltx/audio.zig").antiAliasSnakeBeta(x, alpha, beta, up, down, self.rig.stream());
+        defer _ = mlx.mlx_array_free(out);
+        return self.rig.bytesOf(&.{out});
+    }
+};
+
+test "kernel contract h3 anti-aliased SnakeBeta matches stereo wrapper and both filter edges" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var ctx = Snake{ .rig = metal.Rig.init(std.testing.allocator) };
+    defer ctx.deinit();
+    try std.testing.expect(try ctx.prepare(.{ .rows = 571, .n = 16, .k = 2 }, .random, 5));
+    try ctx.run();
+    const ref = try std.testing.allocator.dupe(u8, ctx.rig.outputBytes());
+    defer std.testing.allocator.free(ref);
+    const x, const alpha, const beta, const up, const down = ctx.args;
+    const arr = try glue.snake(x, alpha, beta, up, down, ctx.rig.stream()) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(arr);
+    try std.testing.expectEqualSlices(u8, ref, try ctx.rig.bytesOf(&.{arr}));
+    try std.testing.expectEqualSlices(u8, ref, try ctx.replaced());
+}
+
+const realita_rope = @import("realita_rope.zig");
+
+const rope_launch: metal.Launch = .{ .name = "msv_realita_rope", .inputs = &.{ "X", "COS", "SIN" }, .outputs = &.{"OUT"}, .source = realita_rope.source, .tg_bytes = 0, .m1 = 928, .m2 = 928 };
+
+const RealitaRope = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &rope_launch,
+    shape: Shape = undefined,
+    args: [3]mlx.mlx_array = undefined,
+    data: []f64 = &.{},
+
+    pub fn deinit(self: *RealitaRope) void {
+        self.rig.a.free(self.data);
+        self.rig.deinit();
+    }
+
+    pub fn geometry(_: *const RealitaRope, shape: Shape) ?metal.Geometry {
+        if (shape.k != HD) return null;
+        const rows: c_int = @intCast(shape.rows);
+        const heads: c_int = @intCast(shape.n);
+        var g = metal.Geometry{ .grid = .{ 32, rows, heads }, .tg = .{ 32, 4, 1 } };
+        g.out(&.{ 1, heads, rows, HD }, .bfloat16);
+        return g;
+    }
+
+    pub fn prepare(self: *RealitaRope, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        self.rig.reset();
+        var prng = std.Random.DefaultPrng.init(seed);
+        self.rig.a.free(self.data);
+        self.data = &.{};
+        self.data = try host.uniform(self.rig.a, prng.random(), self.count() + 96 * shape.rows, -1, 1, .bfloat16);
+        if (fill == .nonfinite) host.plant(self.data, shape.rows * shape.n, HD);
+        const rows: c_int = @intCast(shape.rows);
+        self.args[0] = try self.rig.input(.bfloat16, &.{ 1, @intCast(shape.n), rows, HD }, self.data[0..self.count()]);
+        for (self.args[1..], 0..) |*arg, i| arg.* = try self.rig.input(.bfloat16, &.{ 1, 1, rows, 48 }, self.data[self.count() + 48 * shape.rows * i ..][0 .. 48 * shape.rows]);
+        return true;
+    }
+
+    pub fn run(self: *RealitaRope) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const RealitaRope) usize {
+        return self.shape.n * self.shape.rows * HD;
+    }
+
+    pub fn reference(self: *const RealitaRope, want: []f64, mag: []f64) !void {
+        const cos = self.data[self.count()..];
+        const sin = cos[48 * self.shape.rows ..];
+        for (0..self.count()) |i| {
+            const d = i % HD;
+            const j = (i / HD % self.shape.rows) * 48 + d % 48;
+            if (d >= 96) {
+                want[i] = self.data[i];
+                mag[i] = @abs(want[i]);
+            } else {
+                const a = host.rt(.bfloat16, self.data[i] * cos[j]);
+                const b = host.rt(.bfloat16, self.data[if (d < 48) i + 48 else i - 48] * sin[j]);
+                want[i] = if (d < 48) a - b else a + b;
+                mag[i] = @abs(a) + @abs(b);
+            }
+        }
+    }
+
+    pub fn replaced(self: *RealitaRope) ![]const u8 {
+        const out = try h3.applyRopePub(self.args[0], .{ .cos = self.args[1], .sin = self.args[2] }, 48, HD, self.rig.stream());
+        defer _ = mlx.mlx_array_free(out);
+        return self.rig.bytesOf(&.{out});
+    }
+};
+
+test "kernel contract h3 realita rope matches wrapper and split-half chain" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var ctx = RealitaRope{ .rig = metal.Rig.init(std.testing.allocator) };
+    defer ctx.deinit();
+    try std.testing.expect(try ctx.prepare(.{ .rows = 67, .n = 3, .k = HD }, .random, 5));
+    try ctx.run();
+    const ref = try std.testing.allocator.dupe(u8, ctx.rig.outputBytes());
+    defer std.testing.allocator.free(ref);
+    const arr = try realita_rope.rotate(ctx.args[0], ctx.args[1], ctx.args[2], ctx.rig.stream()) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(arr);
+    try std.testing.expectEqualSlices(u8, ref, try ctx.rig.bytesOf(&.{arr}));
+    try std.testing.expectEqualSlices(u8, ref, try ctx.replaced());
 }

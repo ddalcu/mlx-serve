@@ -127,15 +127,15 @@ fn writeLayer(p: *Pack, comptime L: []const u8, li: usize, full: bool, with_ple:
         try p.proj(L ++ ".mlp.down_proj", .{li}, &.{}, hidden, dense_inter, 0.1);
         return;
     }
-    try p.t.rand(L ++ ".mlp.gate.weight", .{li}, &.{ experts, hidden }, .BF16, 0.1);
+    try p.t.rand(L ++ ".mlp.gate.weight", .{li}, &.{ opts.experts.router, hidden }, .BF16, 0.1);
     try p.t.rand(L ++ ".mlp.shared_expert_gate.weight", .{li}, &.{ 1, hidden }, .BF16, 0.1);
     const w = opts.expert_width;
     try p.proj(L ++ ".mlp.shared_expert.gate_proj", .{li}, &.{}, w, hidden, 0.1);
     try p.proj(L ++ ".mlp.shared_expert.up_proj", .{li}, &.{}, w, hidden, 0.1);
     try p.proj(L ++ ".mlp.shared_expert.down_proj", .{li}, &.{}, hidden, w, 0.1);
-    try p.proj(L ++ ".mlp.switch_mlp.gate_proj", .{li}, &.{experts}, w, hidden, 0.1);
-    try p.proj(L ++ ".mlp.switch_mlp.up_proj", .{li}, &.{experts}, w, hidden, 0.1);
-    try p.proj(L ++ ".mlp.switch_mlp.down_proj", .{li}, &.{experts}, hidden, w, 0.1);
+    try p.proj(L ++ ".mlp.switch_mlp.gate_proj", .{li}, &.{opts.experts.bank}, w, hidden, 0.1);
+    try p.proj(L ++ ".mlp.switch_mlp.up_proj", .{li}, &.{opts.experts.bank}, w, hidden, 0.1);
+    try p.proj(L ++ ".mlp.switch_mlp.down_proj", .{li}, &.{opts.experts.bank}, hidden, w, 0.1);
     if (opts.expert_scale) |v| try p.t.fill(L ++ ".mlp.switch_mlp.expert_scale", .{li}, &.{experts}, .BF16, v);
     if (opts.gate_expert_scale) |v| try p.t.fill(L ++ ".mlp.switch_mlp.gate_proj.expert_scale", .{li}, &.{experts}, .BF16, v);
     if (with_ple) {
@@ -173,7 +173,12 @@ pub const Opts = struct {
     /// Every routed and shared expert's intermediate width: 128 splits across a pair of tensor ranks in whole
     /// quantization groups (`shardUneven`).
     expert_width: usize = inter,
+    /// Router and expert-bank rows of the trunk's last layer and of the MTP head's; `num_experts` stays 4.
+    experts: ExpertRows = .{},
+    mtp_experts: ExpertRows = .{},
 };
+
+pub const ExpertRows = struct { router: usize = experts, bank: usize = experts };
 
 fn writeMtpHead(p: *Pack, comptime M: []const u8, opts: Opts) !void {
     const prev_q = p.q;
@@ -184,7 +189,9 @@ fn writeMtpHead(p: *Pack, comptime M: []const u8, opts: Opts) !void {
     try p.t.fill(M ++ ".pre_fc_norm_embedding.weight", .{}, &.{hidden}, .BF16, 1.0);
     try p.t.fill(M ++ ".pre_fc_norm_hidden.weight", .{}, &.{hc * hidden}, .BF16, 1.0);
     try p.hcBlock(M ++ ".hyper_connection_mixer", .{}, false);
-    try writeLayer(p, M ++ ".layers.{d}", 0, true, false, opts);
+    var head_opts = opts;
+    head_opts.experts = opts.mtp_experts;
+    try writeLayer(p, M ++ ".layers.{d}", 0, true, false, head_opts);
 }
 
 /// The image placeholder of a `vision` pack.
@@ -200,7 +207,9 @@ pub fn filesWith(a: std.mem.Allocator, seed: u64, precision: Precision, opts: Op
         try p.t.values("language_model.lm_head.weight", .{}, &.{ vocab, hidden }, .BF16, &head);
     } else try p.proj("language_model.lm_head", .{}, &.{}, vocab, hidden, 0.1);
     try p.hcBlock("language_model.model.hyper_connection_mixer", .{}, false);
-    for (0..layers) |li| try writeLayer(&p, "language_model.model.layers.{d}", li, li % 2 == 1, li == 2 and !opts.dense, opts);
+    var lower = opts;
+    lower.experts = .{};
+    for (0..layers) |li| try writeLayer(&p, "language_model.model.layers.{d}", li, li % 2 == 1, li == 2 and !opts.dense, if (li + 1 == layers) opts else lower);
     if (opts.nested_mtp) {
         try writeMtpHead(&p, "language_model.model.mtp", opts);
     } else {

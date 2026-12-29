@@ -830,6 +830,8 @@ const ZH: Record<string, string> = {
     "OpenAI 模型列表（id、能力、上下文长度）—— 本控制台的模型选择器",
   "OpenAI-compatible image editing · multipart form · one or more reference images + an instruction":
     "兼容 OpenAI 的图像编辑 · multipart 表单 · 一张或多张参考图 + 一条指令",
+  "OpenAPI 3.1.0 specification generated from the server's route table":
+    "从服务器路由表生成的 OpenAPI 3.1.0 规范",
   "Opt in to browser speech recognition. Your browser may send microphone audio to its speech service; recognition may need the internet. Replies are synthesized by the selected mlx-serve server. The microphone pauses while replies play.":
     "选择启用浏览器语音识别。浏览器可能会将麦克风音频发送到其语音服务；识别可能需要联网。回复由所选 mlx-serve 服务器合成。播放回复时麦克风会暂停。",
   Optional: "可选",
@@ -1070,6 +1072,8 @@ const ZH: Record<string, string> = {
   Speed: "速度",
   "Speed (×)": "速度（×）",
   Square: "方形",
+  "Stella GNM · speech → face and head motion · raw f32 in and out":
+    "Stella GNM · 语音 → 面部与头部动作 · 原始 f32 进出",
   "Stable Audio 3 text-to-audio · sound effects · 44.1 kHz stereo WAV":
     "Stable Audio 3 文生音频 · 音效 · 44.1 kHz 立体声 WAV",
   "Stadium rock": "体育场摇滚",
@@ -1237,6 +1241,7 @@ const ZH: Record<string, string> = {
   "Waiting…": "等待中…",
   "WebM encoder returned no data.": "WebM 编码器未返回数据。",
   "WebM recording failed.": "WebM 录制失败。",
+  "Live microphone · speech boundaries, interruptions and streaming transcripts": "实时麦克风 · 语音边界检测、打断和流式转写",
   "WebSocket transport · per-connection store-false cache · sequential turns":
     "WebSocket 传输 · 每连接 store=false 缓存 · 顺序轮次",
   "What makes it, the material, the space…": "声源、材质、空间…",

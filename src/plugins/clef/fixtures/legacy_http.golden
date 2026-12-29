@@ -1,49 +1,43 @@
-== decision 0 343 1ec3003b7872168ea8f2ead8005b4f372133aa7790fa5853cb90e4023eff4bf0
+== decision 0 311 fd76e6adf7a5ec55ac3061437cefe663037037737eee5eb0b914ba3df8141ca3
 HTTP/1.1 200 OK
 Content-Type: application/json
 Content-Length: 220
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"model":"m","answers":{"refund":{"type":"noul","noul":0.5088},"tone":{"type":"choice","choice":"angry","confidence":0.5448,"probabilities":{"calm":0.4552,"angry":0.5448}}},"usage":{"input_tokens":674,"output_tokens":0}}
-== decision 1 175 4cd22d6c912f17fd442ac95f9650751fbb9db9c77ea737e8301eeaf09be7dba8
+== decision 1 143 95c346d8a2bf2f4daebb9da742fbe8747e03ecfd5bede267b27ec06f5b4ea37d
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 50
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"truncate must be a boolean"}}
-== decision 2 179 94ca910d610bd97049e9e19576ed029d5efcb97599afbb32272ded83d52e1bc5
+== decision 2 147 b4c8f0886482945f56910eda394e915824acbbe9a744c7cdca72dbeb05f8fee5
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 54
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"request body is not valid JSON"}}
-== decision 3 183 cc9c9987aef7199c0ed2c87f3089ba3ff6127435cde8d03d68be4492014a6c45
+== decision 3 151 1b5c3e069ace07efb899491bc57391b84170c268413c2ce3f8ff7796d7182fea
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 58
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"request body must be a JSON object"}}
-== decision 4 164 e6c37f0e16fbd5ab2f0246890c1fcdf47201502d597ed29a81f4186e48f3a0a0
+== decision 4 132 d4e5a5e26cfd0a53bb52af99de61922aa3d4b981211a24fb4e070cee19305371
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 39
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"missing 'state'"}}
-== decision 5 193 fc7841e0174c5ad05e0ad116f5116328f3632fd033dac35a7a967905ccb95cf2
+== decision 5 161 bc6cab81aef6c62ff997f01ad0e8d77f39acda99a2ff075ed4eb0c449815bd9b
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 68
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"question type must be noul, choice, or score"}}
 == row 687 937e8c58ad1555061757b36b6206d1e2798988757129680fb8d45d46af626bcd

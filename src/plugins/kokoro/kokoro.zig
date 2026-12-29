@@ -39,6 +39,7 @@ const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const istft_head = @import("../../sdk/media/istft.zig");
+const Progress = @import("../../sdk/media/progress.zig").Progress;
 
 const S = mlx.mlx_stream;
 
@@ -2154,7 +2155,7 @@ pub const Engine = struct {
     }
 
     /// Text → 24 kHz mono WAV bytes (caller frees).
-    pub fn synthesizeWav(self: *Engine, text: []const u8, voice: []const u8, speed: f32, seed: u64) ![]u8 {
+    pub fn synthesizeWav(self: *Engine, text: []const u8, voice: []const u8, speed: f32, seed: u64, progress: ?Progress) ![]u8 {
         const a = self.allocator;
         const phonemes = try self.phonemizer.phonemize(a, text);
         defer a.free(phonemes);
@@ -2166,6 +2167,7 @@ pub const Engine = struct {
         defer samples.deinit(a);
         var rest = phonemes;
         while (rest.len > 0) {
+            if (progress) |p| if (p.boundary()) return error.Cancelled;
             const cut = phonemeWindow(rest, self.model.cfg.bert_max_pos - 2);
             const piece: ?[]f32 = if (!hasSpeakable(rest[0..cut])) null else self.model.synthesize(rest[0..cut], voice, speed, seed) catch |err| switch (err) {
                 error.EmptyKokoroInput => null, // a window of marks and spaces only

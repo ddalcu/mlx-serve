@@ -313,6 +313,18 @@ test "dsv41 io: speculative slots and chunks follow the lane's sizes" {
     try testing.expectEqual(@as(u64, 13_352_960), chunkBytes(1, 13_315_584, 16384));
     try testing.expectEqual(@as(u64, 49_152), slotBytes(2880, 16384));
     try testing.expectEqual(@as(u64, 16_384), chunkBytes(4, 2880, 16384));
+    // Bar: poolBytes accounts for both speculative staging slots and per-thread spec_bounce buffers.
+    const base_opt: io.Options = .{ .workers = 4, .staging_bytes = 2 << 20, .tickets = 256 };
+    const spec_opt: io.Options = .{ .workers = 4, .staging_bytes = 2 << 20, .tickets = 256, .spec = .{
+        .threads = 2,
+        .slots = 4,
+        .record_bytes = 1_800_000,
+        .chunk_bytes = chunkBytes(4, 1_800_000, 16384),
+    } };
+    try testing.expectEqual(
+        io.poolBytes(base_opt, 16384) + 4 * slotBytes(1_800_000, 16384) + 2 * (2 << 20),
+        io.poolBytes(spec_opt, 16384),
+    );
 }
 
 // Speculative class. One record = a gate/up range then a down range, back to back.
@@ -1726,4 +1738,133 @@ test "dsv41 io: unaligned speculative record exceeding slot_bytes is never marke
     try testing.expectEqual(@as(i32, 512), c.q3ld_max_gates());
     try testing.expectEqual(@as(i32, 768), c.q3ld_max_gate_tickets());
     try testing.expectEqual(@as(i32, 2026120401), c.q3ld_abi());
+}
+
+test "io scatter spec: landed multi-shard record serves demand with zero preadv and bit-exact bytes" {
+    // Bar: scatter speculative read lands all 9 parts across 2 files; demand claims & adopts both ranges with 0 preadv.
+    const page = std.heap.pageSize();
+    var f0 = try PatternFile.initSeeded(16 * page + 77, 11);
+    defer f0.deinit();
+    var f1 = try PatternFile.initSeeded(12 * page + 19, 12);
+    defer f1.deinit();
+    const files = [2]*const PatternFile{ &f0, &f1 };
+    const lens = [n_components]u64{ page + 3, 17, 4099, 1, 777, 2 * page + 5, 1000, page - 1, 33 };
+    var total_rec: u64 = 0;
+    for (lens) |l| total_rec += l;
+    var d = try Dests.init(2, &lens);
+    defer testing.allocator.free(d.buf);
+    var pool = try Pool.start(testing.allocator, .{
+        .workers = 2,
+        .staging_bytes = 4 * page,
+        .tickets = 64,
+        .spec = .{ .threads = 1, .slots = 4, .record_bytes = total_rec, .chunk_bytes = page, .idle_busy = 0 },
+    });
+    defer pool.stop();
+    pool.demandFirst(2);
+    var parts: [2][n_components]R96.Part = undefined;
+    for (&parts, 0..) |*rec, i| for (rec, 0..) |*p, k| {
+        const f = files[(i + k) % 2];
+        p.* = .{ .fd = f.ufd, .offset = (i * 977 + k * 1301) % (f.image.len - lens[k]) };
+    };
+    try testing.expectEqual(@as(u32, 2), try R96.specStepScatter(0, &parts, &lens));
+    try waitFor(@as(i64, @intCast(parts[0][0].offset)), specSettledAt);
+    try waitFor(@as(i64, @intCast(parts[1][0].offset)), specSettledAt);
+    try testing.expectEqual(@as(i64, 2), pool.counter(.landed));
+
+    const first = try R96.submitScatter(pool, &parts, d.rows[0..2], &lens);
+    try pool.wait(first, 4, 10 * std.time.ns_per_s);
+    for (0..2) |i| {
+        for (0..n_components) |k| {
+            const f = files[(i + k) % 2];
+            try testing.expectEqualSlices(u8, f.image[parts[i][k].offset..][0..lens[k]], d.part(i, k, &lens));
+        }
+        const r_gu = pool.result(first + @as(u32, @intCast(i)));
+        const r_dn = pool.result(first + @as(u32, @intCast(2 + i)));
+        try testing.expectEqual(Status.ok, r_gu.status);
+        try testing.expectEqual(Status.ok, r_dn.status);
+        try testing.expectEqual(@as(i64, 0), r_gu.preadv_calls);
+        try testing.expectEqual(@as(i64, 0), r_dn.preadv_calls);
+    }
+    try testing.expectEqual(@as(i64, 2), pool.counter(.claimed));
+    try testing.expectEqual(@as(i64, 4), pool.counter(.adopt_ranges));
+}
+
+fn specInflightAt(base: i64) bool {
+    var slots: [max_spec]SpecSlot = undefined;
+    for (specSlots(&slots)) |s| if (s.base == base and s.state == 2) return true;
+    return false;
+}
+
+test "io scatter spec: mode 2 helps slowed in-flight claim, EIO falls back, bad bounds refused" {
+    // Bar: mode 2 demand workers finish untaken scatter parts while component 0 is slowed; EIO falls back; bad bounds fail.
+    const page = std.heap.pageSize();
+    var f0 = try PatternFile.initSeeded(20 * page, 21);
+    defer f0.deinit();
+    var f1 = try PatternFile.initSeeded(20 * page, 22);
+    defer f1.deinit();
+    const files = [2]*const PatternFile{ &f0, &f1 };
+    const lens = [n_components]u64{ 512, 64, 64, 512, 64, 64, 512, 64, 64 };
+    var total_rec: u64 = 0;
+    for (lens) |l| total_rec += l;
+    var dh = try Dests.init(1, &lens);
+    defer testing.allocator.free(dh.buf);
+    var d = try Dests.init(1, &lens);
+    defer testing.allocator.free(d.buf);
+    var pool = try Pool.start(testing.allocator, .{
+        .workers = 2,
+        .staging_bytes = 2 * page,
+        .tickets = 64,
+        .spec = .{ .threads = 1, .slots = 4, .record_bytes = total_rec, .chunk_bytes = page, .idle_busy = 0 },
+    });
+    defer pool.stop();
+    defer clearFaults();
+    pool.demandFirst(2);
+
+    // Part 1: slow component 0 (code 5 sleep 80 ms) so demand claims the record in flight and helps untaken parts.
+    var help_parts: [1][n_components]R96.Part = undefined;
+    for (&help_parts[0], 0..) |*p, k| {
+        p.* = .{ .fd = files[k % 2].ufd, .offset = (k + 3) * page + 64 };
+    }
+    injectFault(3 * page, 5, 80 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u32, 1), try R96.specStepScatter(0, &help_parts, &lens));
+    try waitFor(@as(i64, @intCast(help_parts[0][0].offset)), specInflightAt);
+    const th = try R96.submitScatter(pool, &help_parts, dh.rows[0..1], &lens);
+    try pool.wait(th, 2, 10 * std.time.ns_per_s);
+    try testing.expectEqual(Status.ok, pool.result(th).status);
+    try testing.expectEqual(Status.ok, pool.result(th + 1).status);
+    for (0..n_components) |k| {
+        const f = files[k % 2];
+        try testing.expectEqualSlices(u8, f.image[help_parts[0][k].offset..][0..lens[k]], dh.part(0, k, &lens));
+    }
+    var df: [io.df_n]i64 = @splat(0);
+    _ = c.q3ld_df_stats(&df, io.df_n);
+    try testing.expect(pool.counter(.claimed_inflight) >= 1);
+    try testing.expect(df[3] >= 1);
+    try pool.quiesce(5 * std.time.ns_per_s);
+    clearFaults();
+
+    // Part 2: speculative EIO on component 0 fails the spec record; demand falls back to run_range_scatter and succeeds.
+    var bad_parts: [1][n_components]R96.Part = undefined;
+    for (&bad_parts[0], 0..) |*p, k| {
+        p.* = .{ .fd = files[k % 2].ufd, .offset = (k + 1) * page + 128 };
+    }
+    injectFault(page, 2, 0);
+    try testing.expectEqual(@as(u32, 1), try R96.specStepScatter(1, &bad_parts, &lens));
+    try waitFor(@as(i64, @intCast(bad_parts[0][0].offset)), specSettledAt);
+    try testing.expectEqual(@as(i64, 1), pool.counter(.failed));
+    const t0 = try R96.submitScatter(pool, &bad_parts, d.rows[0..1], &lens);
+    try pool.wait(t0, 2, 10 * std.time.ns_per_s);
+    try testing.expectEqual(Status.ok, pool.result(t0).status);
+    try testing.expectEqual(Status.ok, pool.result(t0 + 1).status);
+    for (0..n_components) |k| {
+        const f = files[k % 2];
+        try testing.expectEqualSlices(u8, f.image[bad_parts[0][k].offset..][0..lens[k]], d.part(0, k, &lens));
+    }
+
+    // Part 3: component past file extent and overflowing length sum are refused before queueing.
+    var oob = bad_parts;
+    oob[0][0].offset = f0.image.len;
+    try testing.expectError(error.SpecRefused, R96.specStepScatter(2, &oob, &lens));
+    const huge_lens = [n_components]u64{ std.math.maxInt(i64) - 10, 100, 1, 1, 1, 1, 1, 1, 1 };
+    try testing.expectError(error.SpecRefused, R96.specStepScatter(2, &bad_parts, &huge_lens));
 }

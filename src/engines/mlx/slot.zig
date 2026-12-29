@@ -1,6 +1,7 @@
 //! A request slot: per-request state the inference thread drives and the connection thread drains.
 
 const std = @import("std");
+const log = @import("../../sdk/util/log.zig");
 const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
@@ -25,6 +26,7 @@ const DflashModel = dflash_mod.DflashModel;
 
 const SubmitParams = @import("scheduler/params.zig").SubmitParams;
 const assistantSidecarEnabledForRequest = @import("spec/wiring.zig").assistantSidecarEnabledForRequest;
+const ablation_req = @import("../../sdk/request/ablation.zig");
 
 pub const SlotState = enum { pending_prefill, decoding, finished, errored };
 
@@ -79,8 +81,13 @@ pub const Slot = struct {
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
+    /// The module prompt boundary this request committed when its prompt was read (`commit.commitPromptBoundary`).
+    module_boundary: ?prefix_cache_mod.ModuleBoundary = null,
+    /// The start of its prompt this request saved for others that share it (`prefill.readSharedStart`).
+    module_start: ?prefix_cache_mod.ModuleBoundary = null,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
-    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.
+    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written. A `shared` ablation
+    /// adds nothing to it (`ablation.cacheVariant`).
     cache_variant: u64 = 0,
     /// Set while the slot is prefilled at another prefill's chunk boundary: the most uncached tokens it
     /// may forward there. A restore that covers less than the pre-filter peeked hands the request back.
@@ -139,6 +146,7 @@ pub const Slot = struct {
     /// Since the first memory hold: past `HELD_DRAIN_AFTER_NS` nothing new prefills behind the slot.
     held_sw: ?@import("../../sdk/util/io_util.zig").Stopwatch = null,
     memory_promised: u64 = 0,
+    promise_epoch: u32 = 0,
     /// This tick decodes plain (batched) although the slot's MTP head is armed: the
     /// batched forward captures its hidden so the next solo tick can resume speculating.
     mtp_plain_tick: bool = false,
@@ -185,6 +193,8 @@ pub const Slot = struct {
     /// Generated tokens the loop guard has already seen.
     loop_guard_seen: usize = 0,
     cancelled: std.atomic.Value(bool),
+    /// Set before `cancelled` when the reply already ends at a stop string: the request counts as completed.
+    stop_matched: std.atomic.Value(bool) = .init(false),
     /// Inference thread only: the request's outcome has been counted in `Metrics`.
     metrics_recorded: bool = false,
     /// A kernel warm-up the server serves itself (`warm_requests`): its stats are no client's, so they stay out of the log.
@@ -328,7 +338,8 @@ pub const Slot = struct {
             .cache_key = params.cache_key,
             .session = params.session,
             .client = params.client,
-            .request_id = metrics_mod.nextRequestId(),
+            // The submitting connection's id, so log lines and the dashboard agree.
+            .request_id = if (log.requestId() != 0) log.requestId() else metrics_mod.nextRequestId(),
             .mrope_pos = params.mrope_pos,
             .mrope_total = params.mrope_total,
             .mrope_delta = params.mrope_delta,
@@ -399,9 +410,13 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = (if (params.ablation) |a| a.key else params.adapter_id) ^ (if (params.glp) glp.cache_variant else 0),
+            .cache_variant = ablation_req.cacheVariant(params),
             .priority = params.priority,
         };
+
+        // A module cache keys its variant on its entries; the server's own KV keys it in the config its rows carry.
+        const module = if (params.model.transformer) |xfm| prefix_cache_mod.ModuleBinding.init(xfm) != null else false;
+        if (!module) slot.cache.config.variant = slot.cache_variant;
 
         // ForwardCtx points at fields owned by `slot` — must outlive the
         // Generator. The slot is heap-allocated so addresses are stable
@@ -466,6 +481,18 @@ pub const Slot = struct {
         self.prompt_logprobs_buf.deinit(self.allocator);
         self.out_buf.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    pub fn tensorPrefixEligible(self: *const Slot) bool {
+        return !self.skip_prefix_cache and self.full_prompt.len > 1 and self.cache_variant == 0 and
+            self.media.len == 0 and self.vision_embeddings == null and self.mrope_pos == null;
+    }
+
+    /// What this request will ask its prefix cache for once it runs; null when it will not look there.
+    pub fn cacheLookup(self: *const Slot) ?prefix_cache_mod.HotPrefixCache.Lookup {
+        if (self.prefix_cache == null or self.skip_prefix_cache or self.cancelled.load(.acquire)) return null;
+        const binding = if (self.model.transformer) |xfm| prefix_cache_mod.ModuleBinding.forVariant(xfm, self.cache_variant) else null;
+        return .{ .ids = self.full_prompt, .binding = binding, .has_tools = self.has_tools, .media = self.media, .media_rows = self.vision_embeddings, .quant_config = self.cache.config, .hybrid = self.ssm_entries != null };
     }
 
     /// Inference thread: the echo sink, emptied first, since a retried prefill starts over.
@@ -798,4 +825,43 @@ test "a +glp request keys its own prefix-cache variant and asks its forwards to 
     defer steered.deinit();
     try testing.expect(!plain.ctx.glp and plain.cache_variant == 0);
     try testing.expect(steered.ctx.glp and steered.cache_variant != 0);
+}
+
+test "a request's X-Cache-Group salts its prefix-cache variant; two groups never share entries" {
+    const testing = std.testing;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const plain = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer plain.deinit();
+    params.cache_group = 77;
+    const grouped = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer grouped.deinit();
+    params.cache_group = 78;
+    const other = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer other.deinit();
+    try testing.expect(plain.cache_variant == 0);
+    try testing.expectEqual(@as(u64, 77), grouped.cache_variant);
+    try testing.expectEqual(@as(u64, 78), other.cache_variant);
+    // The group composes with the adapter/variant salts instead of replacing them.
+    params.cache_group = 77;
+    params.adapter_id = 9;
+    const grouped_adapter = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer grouped_adapter.deinit();
+    try testing.expectEqual(@as(u64, 9) ^ 77, grouped_adapter.cache_variant);
+    // An ablation keys its own entries, inside the group and `+glp`.
+    params.glp = true;
+    params.ablation = .{ .direction = &.{ 1, 0 }, .strength = 1, .key = 5 };
+    const ablated = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer ablated.deinit();
+    try testing.expectEqual(@as(u64, 5) ^ 77 ^ glp.cache_variant, ablated.cache_variant);
+    // A shared one takes the entries of its adapter, group and `+glp`.
+    params.ablation.?.prefix = .shared;
+    const shared = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer shared.deinit();
+    try testing.expectEqual(@as(u64, 9) ^ 77 ^ glp.cache_variant, shared.cache_variant);
 }

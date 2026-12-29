@@ -41,6 +41,7 @@ final class ChatModelSelectionTests: XCTestCase {
             switch ChatModelSelection.action(for: tag) {
             case .selectLan(let id): XCTAssertEqual(id, lan)
             case .selectLocal(let p): XCTAssertEqual(p, path)
+            case .selectGLP: XCTFail("Unexpected steering")
             }
         }
     }

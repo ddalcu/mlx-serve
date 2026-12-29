@@ -87,8 +87,8 @@ check("-pre-release" in str(version_step.get("run", "")),
 rel_with = steps.get("Create Release", {}).get("with", {})
 check(rel_with.get("draft") in (True, "true"),
       "the release is still created as a draft")
-check("prerelease" not in rel_with,
-      "the workflow never sets the prerelease flag itself (manual, by design)")
+check("contains(steps.version.outputs.tag, '-pre-release.')" in str(rel_with.get("prerelease", "")),
+      "a -pre-release tag is flagged as a pre-release (homebrew.yml skips those), and only such a tag")
 
 # The Linux tarballs are linux.yml's build of the same commit, attached to the
 # draft: never rebuilt here, never on a PR or a dry run.
@@ -146,6 +146,12 @@ upload = [s for s in job["steps"]
           if s.get("uses", "").startswith("actions/upload-artifact")]
 check(any("pull_request" in str(s.get("if", "")) for s in upload),
       "artifact upload covers pull_request")
+
+# The plugin-kit end-to-end step runs `zig build kit` unstamped, which leaves a second tarball under another
+# version in zig-out/kit: assets name this run's kit, never a glob.
+for where, listed in (("the release", rel_with.get("files", "")), ("the artifact upload", upload[0]["with"]["path"])):
+    check("zig-out/kit/mlx-serve-plugin-kit-${{ steps.version.outputs.version }}.tar.gz" in str(listed),
+          f"{where} attaches only the kit stamped with this version")
 
 # ── Version consistency: the app bundle can never advertise a version other
 # than the release it came from. ───────────────────────────────────────────
@@ -438,6 +444,9 @@ for f in ("Formula/mlx-serve.rb", "Casks/mlx-serve.rb"):
 formula = open("Formula/mlx-serve.rb").read()
 check(re.search(r'"@rpath/libmlx\.dylib",\s*"#\{libexec\}/libmlx\.dylib",\s*"#\{bin\}/mlx-serve"', formula),
       "formula repoints the binary's @rpath/libmlx.dylib into libexec")
+# Sushi's dylib is dlopened as @rpath/libsushi_engine.dylib, which no -change can repoint.
+check(re.search(r'"-add_rpath",\s*libexec\.to_s,\s*"#\{bin\}/mlx-serve"', formula),
+      "formula gives the binary an rpath to libexec for the dylibs it dlopens")
 
 # ── Only a pull request may build below ReleaseFast: linux-assets and windows-assets attach what the push and
 # dispatch runs built.

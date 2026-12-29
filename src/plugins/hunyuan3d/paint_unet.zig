@@ -1590,7 +1590,7 @@ test "hy3d-paint-unet: cache index + level maps (residual/attention order)" {
 
 test "hy3d-paint-unet: GeGLU applies the activation to the SECOND half (gate)" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     // ff.net.0.proj as identity [8,4] (value rows first, gate rows second) so the
     // FF's chunk splits a known [val | gate] vector; ff.net.2 as identity [4,4].
     const C: c_int = 4;
@@ -1661,7 +1661,7 @@ test "hy3d-paint-unet: RA splits per-head value output before merging heads" {
     // oracle or this test catches it). heads=2, C=128, L_ref=1 (softmax≡1 → the RA
     // output equals the split value), n_pbr=2, n_views=1, l=1.
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     var eye: [128 * 128]f32 = @splat(0);
     var two_eye: [128 * 128]f32 = @splat(0);
     for (0..128) |i| {

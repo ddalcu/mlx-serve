@@ -177,7 +177,7 @@ check "needle B" "$(echo "$tb" | grep -c 'OTTER-31')" "1"
 check "batched decode engaged again past the budget" "$(python3 -c "print(1 if $(grep -c 'gdn batched decode engaged' "$LOG") > $nb0 else 0)")" "1"
 check "A == serial (tie-aware)" "$(same_or_tie "$la9" "$ta")" "1"
 check "B == serial (tie-aware)" "$(same_or_tie "$lb9" "$tb")" "1"
-echo "[10] an MTP slot stays exclusive while a plain slot decodes beside it"
+echo "[10] an MTP slot and a plain slot decode concurrently"
 nm0=$(grep -c 'spec-stats\] mode=mtp' "$LOG")
 pm='{"messages":[{"role":"user","content":"List ten European capitals with one fact each."}],"max_tokens":200,"temperature":0,"enable_thinking":false,"enable_mtp":true}'
 pp='{"messages":[{"role":"user","content":"Describe the water cycle in five sentences."}],"max_tokens":200,"temperature":0,"enable_thinking":false,"enable_mtp":false}'
@@ -193,7 +193,7 @@ echo "  mtp: $(echo "$tm" | tr '\n' ' ' | cut -c1-60)  plain: $(echo "$tp" | tr 
 check "exactly one more mtp engagement" "$(python3 -c "print($(grep -c 'spec-stats\] mode=mtp' "$LOG") - $nm0)")" "1"
 check "mtp answer == serial (tie-aware)" "$(same_or_tie "$pm" "$tm")" "1"
 check "plain answer == serial (tie-aware)" "$(same_or_tie "$pp" "$tp")" "1"
-# The head is module-owned; anything that hands it between slots risks `QsaHistoryGap`.
+# Each MTP slot owns its own `Qwen4MtpState`; history must stay isolated without `QsaHistoryGap`.
 check "no QSA history gap anywhere in the run" "$(grep -c 'QsaHistoryGap' "$LOG")" "0"
 # If the adaptive switch fired, the release is a one-shot per request.
 n_rel=$(grep -c 'sticky-serial: module head released' "$LOG")

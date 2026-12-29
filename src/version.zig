@@ -13,7 +13,7 @@ const std = @import("std");
 /// build-time pins (Homebrew mlx-c, the
 /// fetch-llama.sh `LLAMA_TAG`, the compiled GGUF file-format version).
 pub const Info = struct {
-    /// mlx-serve app version (`build_options.version`).
+    /// Keep the release first for the app's plugin kit lookup, followed by any source label and the build mode.
     app: []const u8,
     /// MLX core, from `mlx_version()` at runtime.
     mlx: []const u8,
@@ -31,6 +31,8 @@ pub const Info = struct {
     llama_tag: []const u8,
     /// GGUF file-format version (compiled `GGUF_VERSION`).
     gguf_format: []const u8,
+    /// Bundled Splash engine status (`"on (...)"` / `"off (...)"`), empty when not staged.
+    splash: []const u8 = "",
 };
 
 /// Render one `name value` line per component in a stable order. Machine-
@@ -50,6 +52,7 @@ pub fn writeReport(w: *std.Io.Writer, info: Info) !void {
     }
     try w.print("llama.cpp {s}\n", .{val(info.llama_tag)});
     try w.print("gguf {s}\n", .{val(info.gguf_format)});
+    if (info.splash.len > 0) try w.print("splash {s}\n", .{info.splash});
 }
 
 /// Allocate the report as a string (test/caller convenience).
@@ -88,6 +91,22 @@ test "version: report renders one name-value line per component" {
         \\gguf 3
         \\
     , s);
+}
+
+test "version: a staged Splash has its own line" {
+    const s = try report(std.testing.allocator, .{
+        .app = "26.7.9",
+        .mlx = "0.32.0",
+        .mlx_c = "", // build.sh couldn't resolve it (dev build)
+        .nax = "",
+        .ggml = "0.16.0",
+        .ggml_commit = "",
+        .llama_tag = "b9999",
+        .gguf_format = "3",
+        .splash = "on (1.9.2, Metal 4 + DFlash2)",
+    });
+    defer std.testing.allocator.free(s);
+    try std.testing.expect(std.mem.indexOf(u8, s, "splash on (1.9.2, Metal 4 + DFlash2)\n") != null);
 }
 
 test "version: empty ggml commit drops the parenthetical; blank pins read as unknown" {

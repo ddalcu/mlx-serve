@@ -4,7 +4,9 @@
 //! folds the 1 into its modulation rows once per step: that is x·scale + shift, a plain FMA.
 
 const std = @import("std");
+const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
+const scope_mod = @import("../../../mlx/scope.zig");
 
 const Graph = ops.Graph;
 const Array = ops.Array;
@@ -16,12 +18,19 @@ pub fn modulate(parent: *Graph, x: Array, scale: Array, shift: Array, one_dt: Dt
     return parent.keep(try g.add(try g.mul(x, try g.add(scale, try g.scalar(1.0, one_dt))), shift));
 }
 
+/// Scope variant: `x * (1 + scale) + shift`, the 1 in `x`'s dtype, casting `scale`/`shift` to `x`'s dtype.
+pub fn modulateScope(sc: *scope_mod.Scope, x: Array, scale: Array, shift: Array) !Array {
+    const dt = mlx.mlx_array_dtype(x);
+    const one = try sc.scalarLike(x, 1);
+    const sc_cast = if (mlx.mlx_array_dtype(scale) == dt) scale else try sc.astype(scale, dt);
+    const sh_cast = if (mlx.mlx_array_dtype(shift) == dt) shift else try sc.astype(shift, dt);
+    return sc.add(try sc.mul(x, try sc.add(sc_cast, one)), sh_cast);
+}
+
 // ── tests ──
 
 const testing = std.testing;
-const mlx = @import("../../../mlx/ffi.zig");
 const kit = @import("testkit.zig");
-const scope_mod = @import("../../../mlx/scope.zig");
 const S = kit.S;
 const A = kit.A;
 const mulA = kit.mulA;
@@ -111,4 +120,18 @@ test "media blocks: modulate is bit-equal to the FLUX.2/Krea/LTX, mage_flow and 
             try kit.own(&g, try mageModulate4d(img, sh1, sc1, s)),
         );
     }
+}
+
+test "media blocks: modulateScope matches x * (1 + scale) + shift with asymmetric args" {
+    const s = kit.cpu();
+    var sc = scope_mod.Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    const x = try sc.fromF32(&.{ 2.0, -3.0 }, &.{ 1, 2 });
+    const scale = try sc.fromF32(&.{ 0.5, 1.0 }, &.{ 1, 2 });
+    const shift = try sc.fromF32(&.{ 10.0, -5.0 }, &.{ 1, 2 });
+    const y = try modulateScope(&sc, x, scale, shift);
+    try mlx.check(mlx.mlx_array_eval(y));
+    const d = mlx.mlx_array_data_float32(y) orelse return error.NoData;
+    try testing.expectApproxEqAbs(@as(f32, 13.0), d[0], 1e-6); // 2 * (1 + 0.5) + 10
+    try testing.expectApproxEqAbs(@as(f32, -11.0), d[1], 1e-6); // -3 * (1 + 1.0) - 5
 }

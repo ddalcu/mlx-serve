@@ -165,12 +165,17 @@ pub fn stampId(buf: *[16]u8, stamp: []const u8) []const u8 {
 }
 
 /// Export MLX_PTX_CACHE_DIR (see ptxCacheDir) for the staged MLX build's stamp before MLX
-/// compiles its first kernel, unless set.
+/// compiles its first kernel, unless set: under ~/.mlx-serve/cache on Linux, else the temp dir.
 pub fn exportPtxCacheDir(stamp: []const u8) void {
     if (comptime builtin.os.tag != .linux and builtin.os.tag != .windows) return;
     if (env.get(.MLX_PTX_CACHE_DIR) != null) return;
     const tmp_env = if (comptime builtin.os.tag == .windows) env.get(.TEMP) else env.get(.TMPDIR);
-    const tmp = if (tmp_env) |t| std.mem.span(t) else "/tmp";
+    var tmp: []const u8 = if (tmp_env) |t| std.mem.span(t) else "/tmp";
+    // Linux distros mount /tmp as tmpfs, so a cache there recompiles every kernel after a reboot.
+    var root_buf: [4096]u8 = undefined;
+    if (comptime builtin.os.tag == .linux) if (env.get(.HOME)) |h| {
+        tmp = std.fmt.bufPrint(&root_buf, "{s}/.mlx-serve/cache", .{std.mem.span(h)}) catch tmp;
+    };
     var id_buf: [16]u8 = undefined;
     var buf: [4096]u8 = undefined;
     if (ptxCacheDir(&buf, tmp, stampId(&id_buf, stamp))) |dir| env.set(.MLX_PTX_CACHE_DIR, dir.ptr);
@@ -201,6 +206,12 @@ pub fn weightsInGpuPool() bool {
 
 pub fn weightLoadOnGpu(cuda: bool, limited_um: bool, integrated: bool) bool {
     return cuda and (limited_um or integrated);
+}
+
+/// Whether loaded weights page out to host RAM, so a memory bill counts them apart from the GPU's buffers.
+/// Only CUDA managed memory pages; the GPU's own pool does not.
+pub fn weightsPage() bool {
+    return cudaAvailable() and !weightsInGpuPool();
 }
 
 var cuda_integrated_cache: ?bool = null;
@@ -257,25 +268,25 @@ pub fn prefillKeepsCudaGraphs() bool {
     return !cudaIntegrated();
 }
 
-var cuda_graphs_on = true;
-var cuda_graphs_fn: ?*const fn (bool) callconv(.c) void = null;
-var cuda_graphs_looked = false;
+const CudaGraphs = struct { on: bool = true, looked: bool = false, set: ?*const fn (bool) callconv(.c) void = null };
+pub const cuda_graphs_shared = @import("../sdk/util/shared.zig").Shared(CudaGraphs, "mlx_cuda_graphs", .{}, @This());
 
 /// Turns MLX's CUDA graphs on or off (`mlx_cuda_set_graphs` in the patched libmlx; a libmlx
 /// without it keeps them on) and returns the previous state. Inference thread only.
 pub fn setCudaGraphs(on: bool) bool {
-    const was = cuda_graphs_on;
+    const st = cuda_graphs_shared.get();
+    const was = st.on;
     if (comptime builtin.os.tag != .linux) return was;
     if (on == was) return was;
-    if (!cuda_graphs_looked) {
-        cuda_graphs_looked = true;
+    if (!st.looked) {
+        st.looked = true;
         if (std.c.dlopen(null, .{ .LAZY = true })) |self| {
-            if (std.c.dlsym(self, "mlx_cuda_set_graphs")) |f| cuda_graphs_fn = @ptrCast(@alignCast(f));
+            if (std.c.dlsym(self, "mlx_cuda_set_graphs")) |f| st.set = @ptrCast(@alignCast(f));
         }
     }
-    const f = cuda_graphs_fn orelse return was;
+    const f = st.set orelse return was;
     f(on);
-    cuda_graphs_on = on;
+    st.on = on;
     return was;
 }
 
@@ -562,6 +573,9 @@ pub extern "c" fn mlx_dequantize(res: *mlx_array, w: mlx_array, scales: mlx_arra
 // Used by the KV cache quantization path; see src/engines/mlx/cache/kv_quant.zig.
 pub extern "c" fn mlx_quantize(res: *mlx_vector_array, w: mlx_array, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale: mlx_array, s: mlx_stream) c_int;
 
+// Both operands quantized (x per call): the CUDA MXFP8 route, `sdk/blocks/linear/mxfp8_cuda.zig`.
+pub extern "c" fn mlx_qqmm(res: *mlx_array, x: mlx_array, w: mlx_array, w_scales: mlx_array, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale_x: mlx_array, global_scale_w: mlx_array, s: mlx_stream) c_int;
+
 // Additional ops for MoE / GatedDeltaNet
 pub extern "c" fn mlx_sigmoid(res: *mlx_array, a: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_sum_axis(res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) c_int;
@@ -686,6 +700,7 @@ pub extern "c" fn mlx_async_eval(outputs: mlx_vector_array) c_int;
 
 // ── Memory management ──
 pub extern "c" fn mlx_clear_cache() c_int;
+pub extern "c" fn mlx_get_memory_limit(res: *usize) c_int;
 pub extern "c" fn mlx_set_memory_limit(res: *usize, limit: usize) c_int;
 pub extern "c" fn mlx_set_cache_limit(res: *usize, limit: usize) c_int;
 pub extern "c" fn mlx_set_wired_limit(res: *usize, limit: usize) c_int;
@@ -1513,7 +1528,7 @@ test "custom Metal kernels run on the Metal backend only" {
 }
 
 test "two Metal kernels under one name with different texts each run their own text" {
-    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    if (!metalKernelsAvailable() or noGpuBackend() or virtualGpu()) return error.SkipZigTest;
     const s = gpuStream();
     const ins = [_][*:0]const u8{"x"};
     const outs = [_][*:0]const u8{"y"};
@@ -1863,7 +1878,7 @@ pub fn mlxErrorIsGpuTimeout(msg: []const u8) bool {
 pub fn drainGpu() void {
     const s = gpuStream();
     defer _ = mlx_stream_free(s);
-    _ = mlx_synchronize(s);
+    check(mlx_synchronize(s)) catch {};
 }
 
 /// True when an error is latched and `pred` holds for its message; the latch stays.
@@ -1872,6 +1887,12 @@ pub fn latchedErrorIs(comptime pred: fn ([]const u8) bool) bool {
     lockErrBuf();
     defer unlockErrBuf();
     return pred(latch().mlx_error_buf[0..latch().mlx_error_len]);
+}
+
+/// Whether the latched failure clears up by itself (memory pressure, the GPU watchdog, a lost context):
+/// it says nothing about the data the call was reading.
+pub fn latchedErrorIsPassing() bool {
+    return gpuContextLost() or latchedErrorIs(mlxErrorIsMemory) or latchedErrorIs(mlxErrorIsGpuTimeout);
 }
 
 /// True once the latch has seen a sticky CUDA error: requests are refused, /health says so.

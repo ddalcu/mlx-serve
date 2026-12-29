@@ -14,7 +14,14 @@ const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
 const served = @import("../engines/served.zig");
 const loader = @import("../plugins/loader.zig");
 
-pub const Row = struct { key: u64, record: owner.ServedContext, fingerprint: u64 = 0 };
+pub const Row = struct {
+    key: u64,
+    record: owner.ServedContext,
+    fingerprint: u64 = 0,
+    /// The predicted engine takes a JSON schema and a forced tool call (llama.cpp, the Neural Engine and Splash
+    /// do not).
+    structured: bool = true,
+};
 
 /// What a row shows: the entry's own record when a load decided it under the same key, else the prediction.
 pub fn shown(remembered: *const owner.ServedContext, row: Row) owner.ServedContext {
@@ -32,6 +39,7 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
         .key = owner.keyOf(path, settingsKey(ov.*), launch),
     };
     const asked = owner.decide(in).manualTokens();
+    var structured = true;
     if (loader.engineFor(std.fs.path.basename(path))) |p| {
         const t: *const abi.Engine = @ptrCast(@alignCast(p.manifest.table));
         in.runtime = .outside;
@@ -46,22 +54,32 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
         defer info.deinit(a);
         in.model_max = info.context_length;
         in.runtime = .llama;
+        structured = false;
         in.runtime_limit = if (served.table(.llama)) |t| engineAnswer(t, file, owner.decide(in).manualTokens()) else null;
     } else {
         const sm = stub_cache.stubMeta(io, a, path);
         if (!sm.found) return null;
         in.model_max = if (sm.served_pack) sm.context_cap else sm.max_position_embeddings;
         const ane = served.table(.ane).?;
+        const splash = served.table(.splash).?;
+        const launch_cfg = @import("../http/server.zig").launch();
         var v: abi.Verdict = .{};
-        if ((ov.aneChoice() orelse @import("../http/server.zig").launch().ane) and ane.probe(abi.span(u8, path), .{}, &v)) {
+        const pick = served.splashPick(io, a, path, "", served.launchSplashAsk(path, ov));
+        if (pick == .takes) {
+            a.free(pick.takes.draft);
+            in.runtime = .outside;
+            in.runtime_limit = engineAnswer(splash, path, owner.decide(in).manualTokens());
+            structured = false;
+        } else if ((ov.aneChoice() orelse launch_cfg.ane) and ane.probe(abi.span(u8, path), .{}, &v)) {
             in.runtime = .ane;
             in.runtime_limit = engineAnswer(ane, path, owner.decide(in).manualTokens());
+            structured = false;
         } else if (sm.streamed or (sm.experts_stream and ov.stream_experts != null)) {
             in.runtime = .mlx_bank;
             in.runtime_limit = null;
         }
     }
-    return .{ .key = in.key, .record = owner.decide(in) };
+    return .{ .key = in.key, .record = owner.decide(in), .structured = structured };
 }
 
 /// What engine table `t` says it would open at `dir` for the asked context; null = it answers only once open.

@@ -1,0 +1,67 @@
+import XCTest
+@testable import MLXCore
+
+/// `DownloadManager.isReady`: the gate between a Download button and "Use" in Recommended / Discover.
+@MainActor
+final class DownloadManagerReadyTests: XCTestCase {
+    private var tempRoot: String!
+    private let repoId = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
+
+    override func setUpWithError() throws {
+        tempRoot = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("mlx-serve-ready-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: tempRoot, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(atPath: tempRoot)
+    }
+
+    /// A complete 1-shard checkpoint: config.json, a valid shard index, its
+    /// shard, plus the extra tokenizer files under test.
+    private func writePack(extraFiles: [String]) throws {
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("config.json")))
+        try Data("{\"weight_map\":{\"w\":\"model-00001-of-00001.safetensors\"}}".utf8).write(
+            to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("model.safetensors.index.json")))
+        try Data(repeating: 1, count: 32).write(
+            to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("model-00001-of-00001.safetensors")))
+        for name in extraFiles {
+            try Data("{}".utf8).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
+        }
+    }
+
+    func testQwen4TiktokenPackIsReady() throws {
+        try writePack(extraFiles: ["tiktoken.model", "tokenizer_config.json"])
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        XCTAssertTrue(manager.isReady(repoId),
+                      "a Qwen4 pack with tiktoken.model + tokenizer_config.json is downloaded")
+    }
+
+    func testTiktokenModelWithoutTokenizerConfigIsNotReady() throws {
+        try writePack(extraFiles: ["tiktoken.model"])
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        XCTAssertFalse(manager.isReady(repoId),
+                       "the server's tiktoken loader needs tokenizer_config.json for its split regex and specials")
+    }
+
+    func testHuggingFaceTokenizerJSONIsStillReady() throws {
+        try writePack(extraFiles: ["tokenizer.json"])
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        XCTAssertTrue(manager.isReady(repoId))
+    }
+
+    func testSentencePieceTokenizerModelIsStillReady() throws {
+        try writePack(extraFiles: ["tokenizer.model"])
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        XCTAssertTrue(manager.isReady(repoId))
+    }
+
+    func testPackWithoutAnyTokenizerIsNotReady() throws {
+        try writePack(extraFiles: [])
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        XCTAssertFalse(manager.isReady(repoId))
+    }
+}

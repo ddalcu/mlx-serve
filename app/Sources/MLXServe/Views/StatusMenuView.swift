@@ -299,7 +299,11 @@ struct StatusMenuView: View {
         if !models.isEmpty {
             Section(L10n.text(title)) {
                 ForEach(models) { model in
-                    Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
+                    let label = modelPickerLabel(model, dupNames: dupNames)
+                    Text(L10n.text(label)).font(.app(.body)).tag(model.path)
+                    if let variant = model.glpVariant(in: server.allModels) {
+                        Text(verbatim: label + "+glp").font(.app(.body)).tag(variant.tag)
+                    }
                 }
             }
         }
@@ -564,9 +568,7 @@ struct StatusMenuView: View {
 
     // MARK: - Footer
 
-    /// Chat, Benchmark, Claude Code & Quit — the panel's exits, on their own bar so
-    /// they read as chrome rather than as one more section. Same tiles as the
-    /// Media Generation row: one shape for everything you can open from here.
+    /// The footer shares the Media Generation tiles for Chat, Benchmark, Code and Quit.
     private var footer: some View {
         VStack(spacing: 0) {
             Divider()
@@ -586,11 +588,7 @@ struct StatusMenuView: View {
                 // the one-click launcher.
                 if BuildFeatures.current.cliLauncher {
                     CLILauncherButton(
-                        baseURL: server.baseURL,
-                        servedModelId: server.chatModelId ?? "mlx-serve",
-                        serverContextLength: server.chatModelInfo?.contextLength,
-                        models: server.allModels,
-                        isEnabled: server.status == .running,
+                        serverRunning: server.status == .running,
                         openSandboxAgent: { appState.startTerminal(agentId: $0) },
                         openHostCLI: { appState.startTerminal(hostCLI: $0) }
                     )
@@ -638,8 +636,7 @@ struct StatusMenuView: View {
     /// LAN selection.
     private var trayModelSelection: Binding<String> {
         Binding(
-            get: { ChatModelSelection.tag(localPath: appState.selectedModelPath,
-                                          lanChatModelId: server.lanChatModelId) },
+            get: { appState.chatModelTag },
             // Applying a pick is `AppState.applyChatModelPick` — one method,
             // shared with the chat window's pill and the ⌘L palette.
             set: { picked in appState.applyChatModelPick(picked) }
@@ -725,13 +722,18 @@ struct StatusMenuView: View {
                         .background(.quaternary)
                         .clipShape(Capsule())
                 }
-                let ane = info.engineBadge == "ANE"
+                let engineTint: Color = switch info.engineBadgeTone {
+                case .purple: .purple
+                case .cyan: .cyan
+                case .orange: .orange
+                case .neutral: .secondary
+                }
                 Text(verbatim: info.engineBadge)
                     .font(.app(.caption2).weight(.semibold))
-                    .foregroundStyle(ane ? Color.purple : Color.secondary)
+                    .foregroundStyle(engineTint)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(ane ? Color.purple.opacity(0.15) : Color.secondary.opacity(0.15))
+                    .background(engineTint.opacity(0.15))
                     .clipShape(Capsule())
                     .help("Engine serving this model")
                 if let kv = info.kvBadge {
@@ -741,7 +743,7 @@ struct StatusMenuView: View {
                         .padding(.vertical, 1)
                         .background(.quaternary)
                         .clipShape(Capsule())
-                        .help("KV cache stored at \(info.kvQuant)-bit")
+                        .help("KV cache stored at \(kv.dropFirst(2))-bit")
                 }
                 // Speculative-decoding speedup badge (DFlash family / MTP / drafter).
                 if let badge = info.specDecodeBadge {
@@ -1062,54 +1064,6 @@ struct EndpointsSection: View {
     }
 }
 
-/// Show folder picker and launch Claude Code in the selected directory.
-/// `@MainActor` because a modal panel can only run on the main thread — it was
-/// already relying on that implicitly; presenting it through `AppActivation`
-/// (which touches `NSApp`) just makes the requirement explicit.
-@MainActor
-func launchClaudeCodeWithPicker(baseURL: String, serverBudget: AgentBudget.Budget? = nil) {
-    let panel = OpenPanel.make()
-    panel.canChooseDirectories = true
-    panel.canChooseFiles = false
-    panel.allowsMultipleSelection = false
-    panel.canCreateDirectories = true
-    panel.prompt = "Open"
-    panel.message = "Select or create a working directory"
-    let defaultWS = NSString(string: "~/.mlx-serve/workspace").expandingTildeInPath
-    try? FileManager.default.createDirectory(atPath: defaultWS, withIntermediateDirectories: true)
-    panel.directoryURL = URL(fileURLWithPath: defaultWS)
-    guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
-    launchClaudeCode(baseURL: baseURL, workingDirectory: url.path,
-                     serverBudget: serverBudget)
-}
-
-/// Launch Claude Code CLI configured to use the local mlx-serve server.
-/// Shares `AgentConfigs.claudeCodeExports` with the CLI-launcher dropdown — the
-/// env block must not drift between the two entry points.
-func launchClaudeCode(baseURL: String, workingDirectory: String? = nil,
-                      serverBudget: AgentBudget.Budget? = nil) {
-    let budget = serverBudget ?? AgentBudget.fallback
-    warnIfSmallContext(agentId: "claude", budget: budget)
-    let scriptContent = claudeCodeScript(baseURL: baseURL, workingDirectory: workingDirectory,
-                                         budget: budget, apiKey: APIClient.agentKey)
-    let path = NSTemporaryDirectory() + "mlx-claude-code.command"
-    try? scriptContent.write(toFile: path, atomically: true, encoding: .utf8)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
-    NSWorkspace.shared.open(URL(fileURLWithPath: path))
-}
-
-func claudeCodeScript(baseURL: String, workingDirectory: String?, budget: AgentBudget.Budget,
-                      apiKey: String) -> String {
-    let model = "mlx-serve"
-    let cdLine = workingDirectory.map { "cd '\($0)'" } ?? ""
-    return """
-    #!/bin/zsh -l
-    \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget, apiKey: apiKey))
-    \(cdLine)
-    claude --dangerously-skip-permissions --model \(model)
-    """
-}
-
 /// Full-window terminal-style view of the live server stderr buffer.
 struct ServerLogWindowView: View {
     @EnvironmentObject var server: ServerManager
@@ -1265,7 +1219,7 @@ struct TerminalLogTextView: NSViewRepresentable {
     let text: String
     let autoScroll: Bool
 
-    private static let textFont = AppType.monospaced(.callout)
+    static var textFont: NSFont { AppType.monospaced(.callout) }
     private static let textColor = NSColor(red: 0.86, green: 0.95, blue: 0.88, alpha: 1.0)
     private static let bg = NSColor.black
 

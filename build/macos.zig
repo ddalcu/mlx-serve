@@ -25,16 +25,10 @@ pub const Graph = struct {
     test_contracts_mod: *std.Build.Module,
 
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, units: bool) Graph {
-        // App version. Release builds pass it explicitly (app/build.sh computes the
-        // next CalVer from the GitHub releases and stamps it into app/Info.plist;
-        // the release workflow passes the tag). A plain `zig build` used to fall
-        // back to a literal "0.1.0-dev", which then showed up as the version in
-        // `--version` AND on the console page — so a dev build reported a version
-        // that exists nowhere. Default to the checked-in Info.plist stamp instead:
-        // one source of truth, already in the repo, and the same string the last
-        // real build shipped. Same pattern as the engine pins below.
-        const version = b.option([]const u8, "version", "Version string") orelse config.readAppVersion(b) orelse "0.0.0-dev";
-
+        // app/build.sh and release.yml pass -Dversion to keep the server and app bundle in sync.
+        // Direct Zig builds use the nearest reachable release tag, like scripts/dev-version.sh,
+        // so the app can find the matching plugin kit from the server's version.
+        const version = config.Version.resolve(b);
         const mas = b.option(bool, "mas", "MAS build (no curl/model-pull subprocess)") orelse false;
 
         // Engine-version pins surfaced by `mlx-serve --version` (the macOS app spawns
@@ -51,7 +45,7 @@ pub const Graph = struct {
         const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
         const slow_tests = b.option(bool, "slow-tests", "Also run the slow corpus-replay and benchmark tests") orelse false;
         const opt_inputs: BuildOptionInputs = .{
-            .version = version,
+            .version = version.release,
             .mas = mas,
             .mlx_c_version = mlx_c_version,
             .llama_tag = llama_tag,
@@ -77,6 +71,7 @@ pub const Graph = struct {
             .c_modules = .init(b, target, optimize),
         };
         const exe_mod = shared.engineModule(b, target, optimize, host, "src/single.zig", .{});
+        version.addDisplay(b, exe_mod);
         const test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig", .{});
         const test_core_mod = shared.engineModule(b, target, optimize, host, "src/tests_core.zig", .{ .mesh = false });
         const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .llama = false, .mesh = false });
@@ -90,7 +85,7 @@ pub const Graph = struct {
             .target = target,
             .optimize = optimize,
             .host = host,
-            .version = version,
+            .version = version.release,
             .units = units,
             .exe_mod = exe_mod,
             .check = b.step("check", "Type-check everything, emitting no binary"),
@@ -196,16 +191,9 @@ const Shared = struct {
         // enabled (the Homebrew bottle ships without them). MUST come before the
         // /opt/homebrew lib path so a leftover brew mlx-c can never win the link.
         libs.addMlxLib(b, mod);
-        // webp include/lib paths (homebrew)
-        mod.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{host.brew_prefix}) });
-        mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{host.brew_prefix}) });
-        mod.linkSystemLibrary("webp", .{});
-        // A copied prefix's dylibs carry @rpath install names (Homebrew's carry its absolute path): the artifact finds
-        // them in the copy at run time, the bundle in its own lib/.
-        if (host.webp_prefix) |dir| mod.addRPath(.{ .cwd_relative = b.fmt("{s}/lib", .{dir}) });
 
         if (host.frameworks) |fw_path| mod.addFrameworkPath(.{ .cwd_relative = fw_path });
-        for ([_][]const u8{ "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface" }) |f| mod.linkFramework(f, .{});
+        for ([_][]const u8{ "Accelerate", "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface" }) |f| mod.linkFramework(f, .{});
         return mod;
     }
 };
@@ -280,8 +268,7 @@ const Units = struct {
 fn unitModule(g: *const Graph, includes: []const std.Build.Module.IncludeDir, root: []const u8) *std.Build.Module {
     const b = g.b;
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = g.target, .optimize = g.optimize, .link_libcpp = true, .strip = g.exe_mod.strip });
-    var it = g.exe_mod.import_table.iterator();
-    while (it.next()) |e| m.addImport(e.key_ptr.*, if (e.value_ptr.* == g.exe_mod) m else e.value_ptr.*);
+    config.copyUnitImports(m, g.exe_mod, root);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     libs.addMlxLib(b, m);
     return m;
@@ -429,6 +416,7 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
 
     plugins.addTests(b, host_step);
     config.addTests(b, host_step);
+    libs.addWebpTests(b, g.target, g.optimize, host_step, test_filter);
     host_step.dependOn(&b.top_level_steps.get("lint-test").?.step);
     host_step.dependOn(&b.top_level_steps.get("unit-closure").?.step);
     return .{ .step = test_step, .host_step = host_step, .runs = test_runs };
@@ -489,6 +477,7 @@ fn mediaTestFilters(b: *std.Build, pure_media: []const []const u8) []const []con
         "sdk.media.",
         "sdk.mesh.",
         "sdk.decision.",
+        "sdk.vision.dinov2.",
         "sdk.vision.dinov3.",
         "sdk.bases.dit.",
         "sdk.blocks.dit.linear.",
@@ -520,6 +509,8 @@ fn coreTestFilters() []const []const u8 {
         "kit_header.",
         "sdk.config.",
         "sdk.dylib.",
+        "sdk.host_process.",
+        "test_process.",
         "sdk.quant.mxfp8.",
         "sdk.tokenizer.",
         "sdk.grammar.",
