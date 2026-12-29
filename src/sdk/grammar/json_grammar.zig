@@ -17,7 +17,7 @@
 //! Enforced strictly:
 //!   * JSON syntax (RFC 8259), including \uXXXX escapes and control-char rejection
 //!   * `type`: object/array/string/number/integer/boolean/null
-//!   * `properties` + `required` + `additionalProperties: false`
+//!   * `properties` + `required` + `additionalProperties: false` + closed-object cardinality
 //!   * `items` (homogeneous arrays)
 //!   * `enum` / `const` (prefix-matched against canonical JSON encoding)
 //!   * `minItems` / `maxItems`
@@ -122,6 +122,7 @@ const ObjectState = struct {
     seen: u64 = 0,
     seen_at: u32,
     seen_count: u32 = 0,
+    required_left: u32,
     /// Buffered key being typed.
     key_buf: [256]u8 = undefined,
     key_len: u32 = 0,
@@ -673,12 +674,16 @@ fn startObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     if (byte != '{') return .reject;
     const seen_at: u32 = @intCast(g.seen.items.len);
     try g.seen.appendNTimes(g.gpa, 0, (g.top().schema.obj_properties.len -| 1) / 64);
-    g.top().sub = .{ .in_object = .{ .phase = .expect_first_key_or_close, .seen_at = seen_at } };
+    g.top().sub = .{ .in_object = .{
+        .phase = .expect_first_key_or_close,
+        .seen_at = seen_at,
+        .required_left = g.top().schema.obj_required_count,
+    } };
     return .consumed;
 }
 
 fn closeObject(g: *Grammar, o: ObjectState) std.mem.Allocator.Error!StepResult {
-    if (!requiredAllSeen(g.top().schema, seenOf(g, o))) return .reject;
+    if (o.required_left != 0 or o.seen_count < g.top().schema.obj_min_properties) return .reject;
     g.seen.shrinkRetainingCapacity(o.seen_at);
     try popAccepted(g);
     return .consumed;
@@ -702,10 +707,14 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     var o = g.top().sub.in_object;
     const schema = g.top().schema;
 
+    const required_only = o.required_left == schema.obj_max_properties - o.seen_count;
+    const can_add_key = schema.obj_additional or
+        (o.seen_count < schema.obj_properties.len and o.seen_count < schema.obj_max_properties);
+
     switch (o.phase) {
         .expect_first_key_or_close, .expect_key => |phase| {
             if (phase == .expect_first_key_or_close and byte == '}') return closeObject(g, o);
-            if (byte != '"') return .reject;
+            if (byte != '"' or !can_add_key) return .reject;
             o.phase = .in_key;
             o.key_len = 0;
             g.top().sub = .{ .in_object = o };
@@ -713,7 +722,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         },
         .in_key => {
             if (byte == '"') {
-                const matched = matchPropertyName(schema, o.key_buf[0..o.key_len], seenOf(g, o));
+                const matched = matchPropertyName(schema, o.key_buf[0..o.key_len], seenOf(g, o), required_only);
                 if (matched.matched_index == null and !schema.obj_additional) return .reject;
                 o.current_prop = matched.matched_index;
                 o.phase = .after_key;
@@ -723,7 +732,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             if (byte < 0x20) return .reject;
             // Any byte may extend the key if (a) it could match an unseen property's
             // next char OR (b) additionalProperties is allowed (free-form key).
-            const matches_property = keyByteMatchesProperty(schema, o.key_buf[0..o.key_len], seenOf(g, o), byte);
+            const matches_property = keyByteMatchesProperty(schema, o.key_buf[0..o.key_len], seenOf(g, o), required_only, byte);
             if (!matches_property and !schema.obj_additional) return .reject;
             if (o.key_len >= o.key_buf.len) return .reject;
             o.key_buf[o.key_len] = byte;
@@ -746,6 +755,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
                 const word = if (idx < 64) &o.seen else &g.seen.items[o.seen_at + idx / 64 - 1];
                 word.* |= @as(u64, 1) << @intCast(idx % 64);
                 o.seen_count += 1;
+                o.required_left -= @intFromBool(schema.obj_properties[idx].required);
             }
             o.phase = .after_value;
             g.top().sub = .{ .in_object = o };
@@ -754,12 +764,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         },
         .after_value => {
             if (byte == ',') {
-                // A comma promises another key. With additionalProperties off
-                // and every declared property seen there is none, and the
-                // expect_key state it leads to has no legal byte at all — an
-                // empty mask, which the sampler cannot express. Reject here so
-                // `}` stays the only way out.
-                if (!schema.obj_additional and o.seen_count == schema.obj_properties.len) return .reject;
+                if (!can_add_key) return .reject;
                 o.phase = .expect_key;
                 g.top().sub = .{ .in_object = o };
                 return .consumed;
@@ -774,29 +779,22 @@ const PropertyMatchResult = struct {
     matched_index: ?u32,
 };
 
-fn matchPropertyName(schema: *const Node, name: []const u8, seen: Seen) PropertyMatchResult {
+fn matchPropertyName(schema: *const Node, name: []const u8, seen: Seen, required_only: bool) PropertyMatchResult {
     for (schema.obj_properties, 0..) |p, i| {
-        if (seen.has(i)) continue;
+        if (seen.has(i) or (required_only and !p.required)) continue;
         if (std.mem.eql(u8, p.name, name)) return .{ .matched_index = @intCast(i) };
     }
     return .{ .matched_index = null };
 }
 
-fn keyByteMatchesProperty(schema: *const Node, prefix: []const u8, seen: Seen, byte: u8) bool {
+fn keyByteMatchesProperty(schema: *const Node, prefix: []const u8, seen: Seen, required_only: bool, byte: u8) bool {
     for (schema.obj_properties, 0..) |p, i| {
-        if (seen.has(i)) continue;
+        if (seen.has(i) or (required_only and !p.required)) continue;
         if (p.name.len <= prefix.len) continue;
         if (!std.mem.startsWith(u8, p.name, prefix)) continue;
         if (p.name[prefix.len] == byte) return true;
     }
     return false;
-}
-
-fn requiredAllSeen(schema: *const Node, seen: Seen) bool {
-    for (schema.obj_properties, 0..) |p, i| {
-        if (p.required and !seen.has(i)) return false;
-    }
-    return true;
 }
 
 // ── array ─────────────────────────────────────────────────────────────────────
@@ -1478,4 +1476,47 @@ test "an object that declares no properties accepts any keys" {
     defer closed.deinit();
     // The object that declares properties stays strict.
     try testing.expectError(error.GrammarRejected, feed(&closed, "{\"other\""));
+}
+
+test "bounded closed objects reserve the last key for required properties" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"boolean"}},"required":["b"],"minProperties":1,"maxProperties":1,"additionalProperties":false}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{\"");
+    const mask = try g.allowedBytes();
+    try testing.expect(!mask.contains('a'));
+    try testing.expect(mask.contains('b'));
+    try feed(&g, "b\":true");
+    try testing.expect(!(try g.allowedBytes()).contains(','));
+    try feed(&g, "}");
+    try testing.expect(g.isComplete());
+}
+
+test "closed object with a lower bound cannot close early" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"boolean"}},"minProperties":2,"additionalProperties":false}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{\"a\":true");
+    try testing.expect(!(try g.allowedBytes()).contains('}'));
+    try feed(&g, ",\"b\":false}");
+    try testing.expect(g.isComplete());
+}
+
+test "closed empty object cannot start a key" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","additionalProperties":false}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{");
+    try testing.expect(!(try g.allowedBytes()).contains('"'));
+    try feed(&g, "}");
+    try testing.expect(g.isComplete());
 }

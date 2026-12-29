@@ -2,7 +2,7 @@
 //!
 //! Supports the "common" subset:
 //!   * type (single string or array, incl. null/integer/number/string/boolean/object/array)
-//!   * properties / required / additionalProperties
+//!   * properties / required / additionalProperties, and minProperties / maxProperties for closed objects
 //!   * items (homogeneous array)
 //!   * anyOf / oneOf (treated identically for grammar purposes)
 //!   * enum / const (treated as a 1-element enum)
@@ -61,6 +61,9 @@ pub const Node = struct {
     // object
     obj_properties: []const Property = &.{}, // sorted alphabetically by name
     obj_additional: bool = false,
+    obj_min_properties: u32 = 0,
+    obj_max_properties: u32 = std.math.maxInt(u32),
+    obj_required_count: u32 = 0,
 
     // enum / const
     enum_values: []const EnumValue = &.{}, // sorted by `json`
@@ -285,10 +288,18 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
             // model that yet, so treat any non-bool form as "allow any extra".
             additional = ap != .bool or ap.bool;
         }
+        var required_count: u32 = 0;
+        for (props) |prop| required_count += @intFromBool(prop.required);
+        const min = if (additional) 0 else (try propertyBound(obj, "minProperties")) orelse 0;
+        const max = if (additional) std.math.maxInt(u32) else (try propertyBound(obj, "maxProperties")) orelse std.math.maxInt(u32);
+        if (min > max or min > props.len or required_count > max) return error.InvalidSchema;
         node.* = .{
             .kind = .object,
             .obj_properties = props,
             .obj_additional = additional,
+            .obj_min_properties = min,
+            .obj_max_properties = max,
+            .obj_required_count = required_count,
         };
     } else {
         return error.UnsupportedConstruct;
@@ -422,6 +433,15 @@ fn writeJsonString(arena: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), s
         }
     }
     try buf.append(arena, '"');
+}
+
+fn propertyBound(obj: std.json.ObjectMap, key: []const u8) ParseError!?u32 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |i| std.math.cast(u32, i) orelse error.InvalidSchema,
+        .float => |f| if (f >= 0 and f <= std.math.maxInt(u32) and @trunc(f) == f) @intFromFloat(f) else error.InvalidSchema,
+        else => error.InvalidSchema,
+    };
 }
 
 fn readU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {
@@ -629,7 +649,6 @@ test "$ref resolves through $defs and definitions; a recursive ref points back a
     try testing.expectEqual(Kind.integer, props[1].schema.kind);
     try testing.expectEqual(Kind.any, props[2].schema.kind);
     try testing.expectEqual(s.root, props[3].schema);
-
 }
 
 test "a $ref pointer reads ~0 and ~1 and keeps any other ~ literally" {
