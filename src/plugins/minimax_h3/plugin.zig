@@ -1728,9 +1728,12 @@ test "minimax_h3 driving_audio: FL2VA validates before encoding and releases bot
     const frames = try testFrames(a, 1, 32, 32);
     const body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"width\":32,\"height\":32,\"num_frames\":5,\"first_frame_image\":{s},\"last_frame_image\":{s},\"driving_audio\":\"{s}\"}}", .{ frames[1 .. frames.len - 1], frames[1 .. frames.len - 1], try testWav(a, 6667) });
     try pack.expectLeaves(body, &.{}, "Encoding audio", 0);
-    for ([_][]const u8{ "!!!!", "QUJD", try testWav(a, 0), try testWav(a, 7468) }) |input| {
-        const bad_body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"num_frames\":5,\"driving_audio\":\"{s}\"}}", .{input});
-        try testing.expect(std.mem.startsWith(u8, (try pack.run(bad_body)).refused.why.slice(), "'driving_audio'"));
+    inline for (.{
+        .{ "!!!!", "WAV" }, .{ "QUJD", "WAV" }, .{ try testWav(a, 0), "WAV" }, .{ try testWav(a, 7468), "duration" },
+    }) |case| {
+        const bad_body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"num_frames\":5,\"first_frame_image\":{s},\"driving_audio\":\"{s}\"}}", .{ frames[1 .. frames.len - 1], case[0] });
+        const reason = (try pack.run(bad_body)).refused.why.slice();
+        try testing.expect(std.mem.startsWith(u8, reason, "'driving_audio'") and std.mem.indexOf(u8, reason, case[1]) != null);
     }
     for ([_][]const u8{ "\"chain_windows\":2", "\"init_step\":1", "\"turbo\":true" }) |extra| {
         const bad_body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"driving_audio\":\"AAAA\",{s}}}", .{extra});
