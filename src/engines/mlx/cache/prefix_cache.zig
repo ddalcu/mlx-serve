@@ -3364,6 +3364,8 @@ pub const HotPrefixCache = struct {
         const p: *const NextPrompt = @ptrCast(@alignCast(ctx));
         const self = p.hc;
         if (self.max_kv_bytes > 0 and bytes > self.max_kv_bytes) return false;
+        // A prompt read again is kept already.
+        for (self.entries.items) |*e| if (e.tokens.len == p.ids.len and moduleRungOf(e, p.binding, p.ids, &.{}, p.has_tools, p.quant_config) and e.module.?.tail_from == 0) return false;
         const held = self.entries.items.len;
         self.dropSupersededTails(p.binding, p.ids, p.has_tools, p.quant_config, p.session, 0, 0);
         if (self.entries.items.len < held) return true;
