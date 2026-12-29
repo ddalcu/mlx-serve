@@ -449,6 +449,7 @@ pub const EngramLayer = struct {
 };
 
 pub const DsparkW = struct {
+    proposal_head: ?Lin = null,
     main_proj: Lin,
     main_norm: A,
     norm: A, // the last stage's
@@ -1160,6 +1161,13 @@ fn requantTrunk(m: *Dsv41Model, w: *Weights, l: Lin) !Lin {
 
 /// A dense or MXFP8 weight as affine, releasing its original arrays after evaluation.
 fn quantizeLin(m: *Dsv41Model, w: *Weights, l: Lin, bits: u32, gs: u32) !Lin {
+    const q = try quantizedCopy(m, l, bits, gs);
+    release(m, w, l.w);
+    release(m, w, l.s);
+    return q;
+}
+
+fn quantizedCopy(m: *Dsv41Model, l: Lin, bits: u32, gs: u32) !Lin {
     var qv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(qv);
     var sc = Scope.init(m.gpa, m.s);
@@ -1173,8 +1181,6 @@ fn quantizeLin(m: *Dsv41Model, w: *Weights, l: Lin, bits: u32, gs: u32) !Lin {
         a.* = try m.own(o);
     }
     try evalAll(&t);
-    release(m, w, l.w);
-    release(m, w, l.s);
     return .{ .w = t[0], .s = t[1], .b = t[2], .qp = .{ .bits = bits, .group_size = gs } };
 }
 
@@ -2267,6 +2273,15 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         if (opts.tp) |t| log.info("deepseek_v41: tensor rank {d} of {d}: DSpark {s}\n", .{ t.rank, t.size, if (m.draft_shard) "stages and Markov head split, every rank drafts" else "drafts on rank 0 alone" });
         if (env.get(.DSPARK_PROFILE) != null) m.ds_prof = .{};
         m.ds_block = cfg.dsv4_dspark_block_size;
+        if (proposalBytes(cfg, opts.head_8bit) > 0 and opts.tp == null and opts.pair == null and
+            !opts.streamed_experts and opts.quant == null and mlx.streamIsGpu(s) and !mlx.virtualGpu() and
+            m.head.ext == null and m.head.s.ctx == null and m.head.w.ctx != null and mlx.mlx_array_dtype(m.head.w) == .bfloat16)
+        {
+            m.dspark.?.proposal_head = try quantizedCopy(m, m.head, 4, 64);
+            log.info("[dspark] 4-bit draft head ready, dense target retained\n", .{});
+        } else if (env.on(.MLX_SERVE_DSV41_SAMPLED_DRAFT)) {
+            log.warn("[dspark] sampled drafts inactive, require a single GPU and resident dense BF16 head (MLX_SERVE_DSV41_HEAD8=0)\n", .{});
+        }
     }
     if (!worker) if (opts.pack_dir) |dir| try initEngram(m, w, dir);
     if (m.trunk_bits != 0) log.info("[dsv41] load-time trunk requant: affine {d}-bit g64 ({d} linears)\n", .{ m.trunk_bits, m.trunk_requantized });
@@ -2450,7 +2465,11 @@ pub fn packShipsStages(io: std.Io, dir_path: []const u8) bool {
 /// drops (the vision tower on a text load; the DSpark stages when they do not load; a tensor's copy in a shard the
 /// index does not name for it).
 pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !u64 {
-    var total = shards -| try droppedBytes(gpa, dir, dsparkWanted(cfg, null, mtp), cfg.has_vision);
+    const dspark = dsparkWanted(cfg, null, mtp);
+    // Device and split are chosen after preflight. Reserve for a solo load when the pack can supply the head.
+    var extra = if (dspark) proposalBytes(cfg, head8Wanted()) else 0;
+    var total = shards -| try droppedBytes(gpa, dir, dspark, cfg.has_vision, &extra);
+    total +|= extra;
     for (cfg.dsv41_engram_layers[0..cfg.dsv41_n_engram_layers], 0..) |l, k| {
         var t = try engram.Table.open(gpa, dir, k, l, cfg.dsv41_engram_rows[k], cfg.dsv41_engram_head_dim);
         defer t.close();
@@ -2461,7 +2480,14 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     return total;
 }
 
-fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8, dspark: bool, vision: bool) !u64 {
+fn proposalBytes(cfg: *const Config, head_8bit: bool) u64 {
+    if (!env.on(.MLX_SERVE_DSV41_SAMPLED_DRAFT) or head_8bit or cfg.dsv41_streamed or cfg.quant_mode == .gguf or
+        cfg.dsparkStages() == 0 or cfg.dsv4_dspark_block_size > 16 or cfg.hidden_size % 64 != 0) return 0;
+    // Each group stores 64 nibbles and a BF16 scale and bias.
+    return @as(u64, cfg.vocab_size) *| (cfg.hidden_size / 64) *| 36;
+}
+
+fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8, dspark: bool, vision: bool, proposal: *u64) !u64 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2473,6 +2499,8 @@ fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8, dspark: bool, visi
     const idx = std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}) catch return 0;
     const wm = (if (idx == .object) idx.object.get("weight_map") else null) orelse return 0;
     if (wm != .object) return 0;
+    if (proposal.* > 0 and !wm.object.contains("mtp.0.main_proj.weight") and
+        !wm.object.contains(weights_load.dsv41_text_prefix ++ "mtp.0.main_proj.weight")) proposal.* = 0;
     var files: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (wm.object.values()) |v| if (v == .string) try files.put(a, v.string, {});
     var total: u64 = 0;
@@ -2493,6 +2521,10 @@ fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8, dspark: bool, visi
             const bare = if (std.mem.startsWith(u8, key, weights_load.dsv41_text_prefix)) key[weights_load.dsv41_text_prefix.len..] else key;
             const owner = wm.object.get(key);
             const foreign = owner != null and owner.? == .string and !std.mem.eql(u8, owner.?.string, name);
+            if (proposal.* > 0 and !foreign and std.mem.eql(u8, bare, "head.weight") and e.value_ptr.* == .object) {
+                const dtype = e.value_ptr.object.get("dtype") orelse continue;
+                if (dtype != .string or !std.mem.eql(u8, dtype.string, "BF16")) proposal.* = 0;
+            }
             if (!foreign and (vision or !weights_load.dsv41VisionKey(bare)) and (dspark or !std.mem.startsWith(u8, bare, "mtp."))) continue;
             const off = (if (e.value_ptr.* == .object) e.value_ptr.object.get("data_offsets") else null) orelse continue;
             if (off != .array or off.array.items.len != 2 or off.array.items[0] != .integer or off.array.items[1] != .integer) continue;
@@ -8237,7 +8269,7 @@ pub fn dsparkDraftLaunch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1:
     const t0 = monoUs();
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const g = try draftGraph(&sc, m, st, t1, false);
+    const g = try draftGraph(&sc, m, st, t1, false, null);
     var out: DraftAhead = .{ .t1 = t1, .n = st.n, .gen = m.state_gen, .want_conf = g.want_conf };
     errdefer out.deinit();
     for (&out.ev, g.ev) |*slot, x| hold(slot, x);
@@ -8268,15 +8300,40 @@ fn draftRows(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, keep_l
     }
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const g = try draftGraph(&sc, m, st, t1, keep_logits);
+    const g = try draftGraph(&sc, m, st, t1, keep_logits, null);
     var ev = g.ev;
     try evalAll(&ev);
     return draftRead(&sc, m, gpa, t1, &ev, g.want_conf, keep_logits);
 }
-/// `draftRows`' graph (its arrays `sc`'s): the ids, the confidences (the ids again without them) and the rows `keep_logits`
-/// reads (the ids again otherwise).
+
+const Proposal = struct { temperature: f32, seed: u64 };
+
+/// The caller owns the proposal probabilities [block, vocab]. Only ids and confidence come back to the host.
+pub fn sampledDraft(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u32, temperature: f32, seed: u64, law: *A) !DsparkDraft {
+    if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
+    const t0 = monoUs();
+    defer m.ds_draft_ns = @intCast((monoUs() - t0) * 1000);
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var g = try draftGraph(&sc, m, st, t1, false, .{ .temperature = temperature, .seed = seed });
+    try evalAll(&g.ev);
+    const d = try draftRead(&sc, m, gpa, t1, &g.ev, g.want_conf, false);
+    law.* = sc.out(g.ev[2]);
+    return d;
+}
+
+fn drawProposal(sc: *Scope, row: A, p: Proposal, k: usize) !struct { token: A, probs: A } {
+    const scores = try sc.mul(row, try sc.f(1 / p.temperature));
+    var key = mlx.mlx_array_new();
+    _ = try sc.res(mlx.mlx_random_key(&key, p.seed +% k), &key);
+    var drawn = mlx.mlx_array_new();
+    const token = try sc.res(mlx.mlx_random_categorical(&drawn, scores, -1, key, sc.s), &drawn);
+    return .{ .token = try sc.astype(token, .int32), .probs = try sc.softmax(scores, -1) };
+}
+
+/// Outputs are ids, confidence and either proposal probabilities or the logits requested by `draftRows`.
 const DraftGraph = struct { ev: [3]A, want_conf: bool };
-fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool) !DraftGraph {
+fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool, proposal: ?Proposal) !DraftGraph {
     engramEarly(m, st, t1);
     // The draft runs under its state's ablation (`abl.ablate`), the caller's put back at its exit.
     const ablation_was = m.ablation;
@@ -8301,12 +8358,13 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
             try asyncEvalAll(&.{ x, pre });
     }
     const hout = try hcCollapse(sc, x, pre);
-    const logits = try sc.astype(try m.head.apply(sc, try sc.rms(hout, ds.norm, c.rms_norm_eps)), .float32);
+    const head = if (proposal != null) &ds.proposal_head.? else &m.head;
+    const logits = try sc.astype(try head.apply(sc, try sc.rms(hout, ds.norm, c.rms_norm_eps)), .float32);
     var cur = try sc.ints(ids[0..1], &.{1});
     const want_conf = m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
     // The fused chain (`markov.chain`: the op chain's bytes in B + 1 launches), null for a draft it does not take (the op
     // chain below).
-    const fused: ?markov.Out = try markov.chain(sc.s, .{ .logits = logits, .hout = hout, .t1 = cur, .emb = ds.markov_embed, .mh = ds.markov_head, .cw = ds.conf, .want_conf = want_conf, .keep = keep_logits, .pin = ds.markov_pin });
+    const fused: ?markov.Out = if (proposal != null) null else try markov.chain(sc.s, .{ .logits = logits, .hout = hout, .t1 = cur, .emb = ds.markov_embed, .mh = ds.markov_head, .cw = ds.conf, .want_conf = want_conf, .keep = keep_logits, .pin = ds.markov_pin });
     if (fused) |f| {
         _ = try sc.keep(f.toks);
         if (f.conf) |fc| _ = try sc.keep(fc);
@@ -8321,9 +8379,15 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
         const me = try sc.astype(e, .float32);
         const bias = try sc.astype(try sc.matmul(try sc.astype(e, m.act), try sc.t2(ds.markov_head)), .float32);
         const row = try sc.add(try sc.slice(logits, 0, k, k + 1), bias);
-        rows_k[k] = row;
         if (want_conf) confs[k] = try sc.matmul(try sc.concat(&.{ try sc.astype(try sc.slice(hout, 0, k, k + 1), .float32), me }, -1), try sc.t2(ds.conf));
-        cur = try sc.astype(try sc.argmax(row, -1), .int32);
+        if (proposal) |p| {
+            const draw = try drawProposal(sc, row, p, k);
+            rows_k[k] = draw.probs;
+            cur = draw.token;
+        } else {
+            rows_k[k] = row;
+            cur = try sc.astype(try sc.argmax(row, -1), .int32);
+        }
         toks[k] = cur;
     };
     const all = if (ops) try sc.concat(toks[0..B], 0) else fused.?.toks;
@@ -8334,7 +8398,7 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
         const me = try sc.astype(try sc.take(ds.markov_embed, if (k == 0) cur else try sc.slice(all, 0, k - 1, k), 0), .float32);
         confs[k] = try sc.matmul(try sc.concat(&.{ try sc.astype(try sc.slice(hout, 0, k, k + 1), .float32), me }, -1), try sc.t2(ds.conf));
     };
-    const rows_all = if (!keep_logits) all else if (ops) try sc.concat(rows_k[0..B], 0) else fused.?.rows.?;
+    const rows_all = if (!keep_logits and proposal == null) all else if (ops) try sc.concat(rows_k[0..B], 0) else fused.?.rows.?;
     const ev = [_]A{ all, if (!want_conf) all else if (conf_ops) try sc.concat(confs[0..B], 0) else fused.?.conf.?, rows_all };
     return .{ .ev = ev, .want_conf = want_conf };
 }
@@ -8576,6 +8640,78 @@ fn stageFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A) 
 fn stageBlock(sc: *Scope, m: *Dsv41Model, states: []const *State, li: usize, x: A, pre: *A, B: usize) !A {
     if (states.len == 1) if (try stageFused(sc, m, states[0], li, x, pre)) |y| return y;
     return stageComposed(sc, m, states, li, x, pre, B);
+}
+
+test "sampled DSpark: budget the extra affine head only when the dense target and DSpark are enabled" {
+    var cfg: Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .hidden_size = 5120, .vocab_size = 129280, .dsv4_dspark_block_size = 5, .dsv4_n_compress_ratios = 11 };
+    const enabled = env.override(.MLX_SERVE_DSV41_SAMPLED_DRAFT, "yes");
+    defer enabled.restore();
+    const head8 = env.override(.MLX_SERVE_DSV41_HEAD8, "0");
+    defer head8.restore();
+    const ds = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer ds.restore();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(path);
+    try testing.expectEqual(@as(u64, 372326400), try residentDiskBytes(testing.allocator, path, &cfg, true, 0));
+    try testing.expectEqual(@as(u64, 0), try residentDiskBytes(testing.allocator, path, &cfg, false, 0));
+    cfg.dsv41_streamed = true;
+    try testing.expectEqual(@as(u64, 0), try residentDiskBytes(testing.allocator, path, &cfg, true, 0));
+    cfg.dsv41_streamed = false;
+    try testing.expectEqual(@as(u64, 0), proposalBytes(&cfg, true));
+    const hdr = "{\"head.weight\":{\"dtype\":\"U32\"}}";
+    var buf: [8 + hdr.len]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+    @memcpy(buf[8..], hdr);
+    try dir.dir.writeFile(testing.io, .{ .sub_path = "s", .data = &buf });
+    try dir.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"head.weight\":\"s\",\"mtp.0.main_proj.weight\":\"s\"}}" });
+    try testing.expectEqual(@as(u64, 0), try residentDiskBytes(testing.allocator, path, &cfg, true, 0));
+}
+
+test "sampled DSpark: the verifier gets the law of the temperature-scaled draw" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const data = [_]f32{ @log(@as(f32, 3)) * 0.64, 0, -std.math.inf(f32) };
+    const row = try sc.keep(mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 3 }, 2, .float32));
+    var seen = [_]bool{ false, false };
+    for (0..32) |k| {
+        const draw = try drawProposal(&sc, row, .{ .temperature = 0.64, .seed = 37 }, k);
+        try evalAll(&.{ draw.token, draw.probs });
+        const id = mlx.mlx_array_data_int32(draw.token).?[0];
+        try testing.expect(id == 0 or id == 1);
+        seen[@intCast(id)] = true;
+        const q = mlx.mlx_array_data_float32(draw.probs).?;
+        try testing.expectApproxEqAbs(@as(f32, 0.75), q[0], 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0.25), q[1], 1e-5);
+        try testing.expectEqual(@as(f32, 0), q[2]);
+    }
+    try testing.expect(seen[0] and seen[1]);
+}
+
+test "sampled DSpark: changing the first draw cannot change the first confidence or the first proposal law" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const fixture = @import("decode/fixture.zig");
+    const fx = try fixture.Fixture.initDraft(testing.allocator, .{ .affine = true, .experts = 4, .vocab = 512, .ctx = 7 });
+    defer fx.deinit();
+    const m = fx.m;
+    m.ds_want_conf = true;
+    m.dspark.?.proposal_head = try quantizedCopy(m, m.head, 4, 64);
+    var qa = none;
+    defer _ = mlx.mlx_array_free(qa);
+    var qb = none;
+    defer _ = mlx.mlx_array_free(qb);
+    var a = try sampledDraft(m, fx.gpa, fx.state(), 42, 4, 17, &qa);
+    defer a.deinit(fx.gpa);
+    var b = try sampledDraft(m, fx.gpa, fx.state(), 42, 4, 81, &qb);
+    defer b.deinit(fx.gpa);
+    try testing.expect(a.ids[1] != b.ids[1]);
+    try testing.expectEqual(a.confidence[0], b.confidence[0]);
+    const x = mlx.mlx_array_data_float32(qa).?;
+    const y = mlx.mlx_array_data_float32(qb).?;
+    try testing.expectEqualSlices(f32, x[0..m.vocab], y[0..m.vocab]);
+    try testing.expect(!std.mem.eql(f32, x[m.vocab..][0..m.vocab], y[m.vocab..][0..m.vocab]));
 }
 
 test "dsv41 dec embedding: resident bf16 verifies start with the gathered bytes ready" {
@@ -12559,7 +12695,8 @@ test "dsv41 bill: a tensor's copy in a shard the index does not name for it is n
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"language_model.x\":\"b.safetensors\",\"language_model.y\":\"a.safetensors\"}}" });
     var pbuf: [1024]u8 = undefined;
     const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
-    try testing.expectEqual(@as(u64, 16), try droppedBytes(testing.allocator, dir, true, false));
+    var proposal: u64 = 0;
+    try testing.expectEqual(@as(u64, 16), try droppedBytes(testing.allocator, dir, true, false, &proposal));
 }
 
 test "dsv41 rows: growth keeps every appended row" {

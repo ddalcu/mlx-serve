@@ -11,6 +11,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--url", required=True)
 parser.add_argument("--log", required=True, type=Path)
 parser.add_argument("--expect-enabled", required=True, choices=("0", "1"))
+parser.add_argument("--expect-sampled", choices=("0", "1"),
+                    help="check sampled DSpark on an unseeded request and the seeded, greedy and opt-out paths")
 parser.add_argument("--model")
 args = parser.parse_args()
 base = args.url.rstrip("/")
@@ -77,4 +79,22 @@ for path, body in bodies.items():
             else:
                 assert after == before, (path, stream, flag, "opt-out drafted")
             print(f"PASS: {path} stream={stream} enable_mtp={flag}")
+if args.expect_sampled is not None:
+    marker = "[dspark] sampled Markov proposals"
+    for temp, seed, mtp_on in ((0.8, None, True), (0.8, 41, True), (0.0, None, True), (0.8, None, False)):
+        request = dict(model=model, max_tokens=64, temperature=temp, top_p=0.95,
+                       messages=[{"role": "user", "content": "Explain how a beam bridge carries traffic."}],
+                       enable_mtp=mtp_on, enable_pld=False, enable_thinking=False)
+        if seed is not None:
+            request["seed"] = seed
+        before = args.log.read_text().count(marker)
+        req = urllib.request.Request(base + "/v1/chat/completions", json.dumps(request).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=900) as response:
+            payload = json.load(response)
+        assert payload["choices"][0]["finish_reason"] in ("stop", "length"), payload
+        assert 0 < payload["usage"]["completion_tokens"] <= 64, payload
+        expected = args.expect_sampled == "1" and enabled and mtp_on and temp > 0 and seed is None
+        assert (args.log.read_text().count(marker) > before) == expected, (temp, seed, mtp_on, expected)
+        print(f"PASS: sampled={expected} temperature={temp} seed={seed} enable_mtp={mtp_on}")
 print("PASS: speculation metadata and all API controls")
