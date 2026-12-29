@@ -165,7 +165,7 @@ pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: u
     return .{ bill.needed, bill.available };
 }
 
-/// What the cold bill still stands for once the prompt is read: the same bill at a pass of one row.
+/// The cold bill without the prompt's pass: the same bill at a pass of one row.
 pub fn prefillKept(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: transformer_mod.KVQuantConfig, enable_mtp: bool) u64 {
     return prefillNeededAtChunk(config, prompt_len, max_tokens, billedKvBits(kv_cfg), 1, .{ .mtp_on = enable_mtp });
 }

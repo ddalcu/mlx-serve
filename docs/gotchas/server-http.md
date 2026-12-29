@@ -679,7 +679,9 @@ Defect: four 64K requests on a 27B were all admitted against the same 19.9 GB; o
 panic. Then restored 32K prompts still overran: a restored prefix shares cached buffers until its first append, so
 active memory does not move at admit. Fix: the inference thread re-bills before each prefill (`slotHoldsForMemory`;
 with company it waits in `pending`, alone it proceeds); `PromiseLedger` counts what admitted requests were promised
-and have not allocated; `osReserveBytes` stays out of the plan; DFlash context K/V is billed per row. Guard:
+and have not allocated; `osReserveBytes` stays out of the plan; DFlash context K/V is billed per row. A promise loses
+the prompt's pass once the step after the prompt has run (it copies the shared prefix), the rest at 64 tokens
+(`settlePromise`); a prompt still being read keeps its bill at its chunk boundaries, whatever else grew. Guard:
 `tests/test_memory_pressure_4way.sh`.
 
 ### A chunk boundary is the only yield point, so the chunk is the stall

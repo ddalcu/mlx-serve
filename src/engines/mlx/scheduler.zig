@@ -200,7 +200,7 @@ pub inline fn globals() *Globals {
     return globals_shared.get();
 }
 
-/// The part of `prefill_admission_numbers`' bill a request still needs once its prompt is read. Null keeps the whole bill.
+/// `prefill_admission_numbers`' bill without the prompt's pass. Null keeps the whole bill.
 pub var prefill_admission_kept: ?*const fn (*const model_mod.ModelConfig, usize, u32, transformer_mod.KVQuantConfig, bool) u64 = null;
 
 /// Bytes the bill `prefill_admission_fits` decides on lacks.

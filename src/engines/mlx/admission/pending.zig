@@ -9,6 +9,9 @@ const testing = std.testing;
 const holdsForMemory = @import("../batching/verdict.zig").holdsForMemory;
 const admissionFits = @import("../batching/verdict.zig").admissionFits;
 const liveDecodingCount = @import("../batching/verdict.zig").liveDecodingCount;
+const promiseMaterialized = @import("../scheduler/params.zig").promiseMaterialized;
+const SIBLING_MARGIN_BYTES = @import("../scheduler/params.zig").SIBLING_MARGIN_BYTES;
+const slotStateBytes = @import("../step.zig").slotStateBytes;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const scheduler_mod = @import("../scheduler.zig");
@@ -30,10 +33,14 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     const bill = numbers_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
     const need = bill[0] +| ablation_req.billBytes(slot.ctx.ablation);
     const active_now = system.memoryNow().active;
-    const fits = admissionFits(need, bill[1], sch.promise_ledger.outstanding(active_now), sch.gen_reserve_bytes, live);
+    // The ledger takes any growth for a promise kept. The prompt this boundary is in still needs its bill less its rows.
+    var owed = sch.promise_ledger.outstanding(active_now);
+    if (sch.boundary_outer) |outer| owed = @max(owed, outer.memory_promised -| slotStateBytes(outer));
+    const fits = admissionFits(need, bill[1], owed, sch.gen_reserve_bytes, live);
     if (!holdsForMemory(fits, live > 0 or sch.gen_reserve_bytes > 0)) {
         if (slot.memory_promised == 0) {
             slot.memory_promised = need;
+            slot.pass_promised = if (scheduler_mod.prefill_admission_kept) |kept| bill[0] -| kept(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp) else 0;
             slot.promise_epoch = sch.promise_ledger.epoch;
             sch.promise_ledger.admit(need, active_now);
         }
@@ -46,24 +53,22 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     return true;
 }
 
+/// Gives back what a decoding `slot`'s promise no longer stands for. The step after the prompt still copies the rows a
+/// saved prompt shares, so the pass's part goes once that step has run, the rest at `promiseMaterialized`.
+pub fn settlePromise(sch: *Scheduler, slot: *Slot) void {
+    const tokens = if (slot.legacy_gen) |*g| g.completion_tokens else return;
+    if (promiseMaterialized(tokens)) return releasePromise(sch, slot);
+    if (tokens > 1) giveBack(sch, slot, slot.pass_promised);
+}
+
 pub fn releasePromise(sch: *Scheduler, slot: *Slot) void {
-    keepPromised(sch, slot, 0);
+    giveBack(sch, slot, slot.memory_promised);
 }
 
-/// `slot`'s prompt is read: its pass's working set is free again, and prompts are read one after another. Only what the
-/// request holds and grows into stays promised.
-pub fn releasePass(sch: *Scheduler, slot: *Slot) void {
-    const cfg = slot.model.config orelse return;
-    const kept_fn = scheduler_mod.prefill_admission_kept orelse return;
-    const kept = kept_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
-    keepPromised(sch, slot, kept +| ablation_req.billBytes(slot.ctx.ablation));
-}
-
-/// Lowers `slot`'s promise to `kept` bytes; never raises it.
-fn keepPromised(sch: *Scheduler, slot: *Slot, kept: u64) void {
-    const back = slot.memory_promised -| kept;
-    if (slot.promise_epoch == sch.promise_ledger.epoch) sch.promise_ledger.release(back);
-    slot.memory_promised -= back;
+fn giveBack(sch: *Scheduler, slot: *Slot, bytes: u64) void {
+    if (slot.promise_epoch == sch.promise_ledger.epoch) sch.promise_ledger.release(bytes);
+    slot.memory_promised -= bytes;
+    slot.pass_promised = 0;
 }
 
 /// One pending-drain candidate (or live decoding slot), reduced to what
@@ -199,4 +204,37 @@ test "admitPendingTick: non-exclusive concurrency and queue order preserved" {
         try testing.expectEqual(@as(usize, 0), small[0]);
         try testing.expectEqual(@as(usize, 1), small[1]);
     }
+}
+
+test "the prompt whose chunk boundary admits keeps its bill, whatever else grew since" {
+    const TwoModels = @import("../cache/budget.zig").TwoModels;
+    const admit = @import("admit.zig");
+    admit.installSchedulerHooks(true);
+    defer admit.installSchedulerHooks(false);
+    var t: TwoModels = .{};
+    try t.init(0);
+    defer t.deinit();
+    var xfm = try @import("../modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], @import("../../../mlx/ffi.zig").mlx_default_cpu_stream_new());
+    defer xfm.deinit();
+    t.model[0].transformer = &xfm;
+    defer t.model[0].transformer = null;
+    const ids = TwoModels.prompt(4096, 1);
+    const outer = try t.request(0, &ids);
+    defer outer.deinit();
+    const guest = try t.request(0, &ids);
+    defer guest.deinit();
+    t.leaveFree(1 << 40);
+    try testing.expect(!slotHoldsForMemory(&t.sch, outer));
+    t.sch.boundary_outer = outer;
+    // The hot cache grew by a whole bill, and what is left misses two bills by a MiB.
+    const bill = outer.memory_promised;
+    const over = system.memoryOverrides();
+    over.mlx = .{ .active = system.memoryNow().active + bill, .pool = 0 };
+    over.static_ceiling = over.mlx.?.active + 2 * bill + SIBLING_MARGIN_BYTES - TwoModels.MIB;
+    try testing.expect(slotHoldsForMemory(&t.sch, guest));
+    // Rows it holds are allocated already.
+    const kv = &outer.cache.entries[0];
+    for ([_]*@TypeOf(kv.keys){ &kv.keys, &kv.values }) |x| try TwoModels.ones(x, &.{ 1, 1, 512, 1024 }, .bfloat16);
+    kv.initialized = true;
+    try testing.expect(!slotHoldsForMemory(&t.sch, guest));
 }

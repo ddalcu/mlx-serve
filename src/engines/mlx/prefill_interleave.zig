@@ -15,6 +15,7 @@ const testing = std.testing;
 const media_runner = @import("runtime/media_runner.zig");
 const slotSingleFlight = @import("batching/verdict.zig").slotSingleFlight;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
+const settlePromise = @import("admission/pending.zig").settlePromise;
 const Scheduler = @import("../../host/gpu_thread/scheduler.zig").Scheduler;
 const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
 const Slot = @import("slot.zig").Slot;
@@ -657,6 +658,7 @@ pub fn interleaveDecodeTick(sch: *Scheduler) u64 {
     const tick_ns = sw.read();
     for (buf[0..n]) |s| {
         if (!s.finished) s.decode_ns +|= tick_ns;
+        settlePromise(sch, s);
     }
     return tick_ns;
 }
