@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
+
 ## v27.1.1 — Splash, voices and a safer server
 
 ### Highlights
