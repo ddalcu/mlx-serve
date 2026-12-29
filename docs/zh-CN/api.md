@@ -76,7 +76,7 @@ curl http://localhost:11234/v1/responses \
 - `GET /metrics`、`GET /metrics.json` —— Prometheus + JSON（需要 `--metrics`）
 - `GET /v1/responses/{id}`、`DELETE /v1/responses/{id}` —— 获取 / 删除已存储的响应
 
-每个媒体端点都接受 `"stream": true`，以获得以 base64 `complete` 载荷收尾的 SSE 进度。图像和视频流还接受 `"preview": true`，在每个去噪步骤给出一张廉价的 JPEG（默认关闭；cached-velocity 的 H3 视频步骤不带预览，Mage-Flow 图像模型没有 Latent2RGB 映射表）。媒体 LoRA 在各处都只用一套文法：`lora_paths` + `lora_scales`，最多 8 个，依次叠加。这些路径是服务器磁盘上的文件，所以只有服务器本机上的客户端可以发送；来自其他客户端（局域网共享、`--api-key`）的请求一旦带上它们就返回 403。
+每个媒体端点都接受 `"stream": true`，以获得以 base64 `complete` 载荷收尾的 SSE 进度。图像和视频流还接受 `"preview": true`，在每个去噪步骤给出一张廉价的 JPEG（默认关闭；cached-velocity 的 H3 视频步骤不带预览，Mage-Flow 图像模型没有 Latent2RGB 映射表）。媒体 LoRA 在各处都只用一套文法：`lora_paths` + `lora_scales`，最多 8 个，依次叠加。在 Krea 2、Qwen-Image、FLUX.2 和 MOSS-Image 上，`lora_start_steps`（每个适配器一个步骤编号，默认全为 0）让适配器从该去噪步骤起才生效：`"lora_start_steps": [1]` 把决定构图的第一步留给基础模型。其他模型收到该字段会返回 400。这些路径是服务器磁盘上的文件，所以只有服务器本机上的客户端可以发送；来自其他客户端（局域网共享、`--api-key`）的请求一旦带上它们就返回 403。
 
 ### Qwen3-TTS 音色克隆
 

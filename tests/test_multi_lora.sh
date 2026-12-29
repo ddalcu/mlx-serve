@@ -235,6 +235,21 @@ run_matrix() { # <label> <endpoint> <model> <module> <out> <in> <extra-json> [le
   if [ "$code" = "400" ]; then ok "$label" "relative path is a 400"
   else bad "$label" "relative path returned $code (want 400)"; fi
 
+  # [12] an image adapter from step 0 is the plain one, from step 1 neither it nor the baseline; video refuses.
+  code=$(post "$ep" "$TMP/$label.start.json" "$base,\"lora_paths\":[\"$A\"],\"lora_start_steps\":[1]}")
+  if [ "$ep" = v1/video/generations ]; then
+    if [ "$code" = "400" ]; then ok "$label" "lora_start_steps is a 400 on video"
+    else bad "$label" "lora_start_steps returned $code on video (want 400)"; fi
+  else
+    local zero; zero=$(post "$ep" "$TMP/$label.start0.json" "$base,\"lora_paths\":[\"$A\"],\"lora_start_steps\":[0]}")
+    if [ "$code$zero" = "200200" ] && cmp -s "$TMP/$label.one.json" "$TMP/$label.start0.json" \
+       && ! cmp -s "$TMP/$label.one.json" "$TMP/$label.start.json" && ! cmp -s "$TMP/$label.plain.json" "$TMP/$label.start.json"; then
+      ok "$label" "lora_start_steps delays the adapter"
+    else
+      bad "$label" "lora_start_steps did not delay the adapter (http $zero, $code)"
+    fi
+  fi
+
   unload "$model"
 }
 
