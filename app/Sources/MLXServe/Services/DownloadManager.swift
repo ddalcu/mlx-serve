@@ -786,6 +786,10 @@ class DownloadManager: ObservableObject {
     /// at least one non-trivial .gguf" — they ship a single artifact, not the
     /// MLX safetensors tree.
     func isReady(_ repoId: String) -> Bool {
+        remembered(repoId) { readyOnDisk(repoId) }
+    }
+
+    private func readyOnDisk(_ repoId: String) -> Bool {
         guard let modelDir = existingModelDir(for: repoId) else { return false }
         let fm = FileManager.default
 
@@ -1530,9 +1534,14 @@ class DownloadManager: ObservableObject {
     private static let readyCacheSeconds: TimeInterval = 3
 
     func componentReady(_ comp: MediaComponent) -> Bool {
-        let key = comp.repo + "|" + comp.readyMarkers.joined(separator: ",")
+        remembered(comp.repo + "|" + comp.readyMarkers.joined(separator: ",")) {
+            Self.componentReady(comp, roots: readRoots)
+        }
+    }
+
+    private func remembered(_ key: String, _ read: () -> Bool) -> Bool {
         if let hit = readyCache[key], Date().timeIntervalSince(hit.at) < Self.readyCacheSeconds { return hit.ready }
-        let ready = Self.componentReady(comp, roots: readRoots)
+        let ready = read()
         readyCache[key] = (ready, Date())
         return ready
     }
@@ -1834,6 +1843,7 @@ class DownloadManager: ObservableObject {
     /// LM Studio's tree or a custom folder, not just `~/.mlx-serve/models`).
     @discardableResult
     func removeGgufQuant(at path: String) -> Bool {
+        readyCache.removeAll()
         var roots = [modelsDir]
         if let lms = lmStudioRoot { roots.append(lms) }
         if let custom = resolvedCustomRoot() { roots.append(custom) }
@@ -2222,7 +2232,8 @@ class DownloadManager: ObservableObject {
             hasMtpHead: dirHasMtpHead(atDir: resolved),
             sizeBytes: Int64(size),
             defect: defect,
-            lacksMediaMarkers: meta.lacksMediaMarkers
+            lacksMediaMarkers: meta.lacksMediaMarkers,
+            servesEmbeddings: servesEmbeddings(meta, name: displayName, dir: resolved)
         )]
     }
 
@@ -2331,6 +2342,16 @@ class DownloadManager: ObservableObject {
         var activeExperts: Int? = nil
         var supportsQwen4Prefill = false
         var isStq = false
+        var declaresEmbeddings = false
+    }
+
+    /// The server's own rule for an embedding pack, readable while it is stopped: the config, the pooling sidecar, then
+    /// the name, all a Qwen3-Embedding DWQ pack has. Twin of `servesEmbeddings` in `src/host/registry/stub_cache.zig`,
+    /// less `bert` and `embedding_gemma2`, which `isChatPickable` excludes by type instead.
+    nonisolated static func servesEmbeddings(_ meta: ConfigMetadata, name: String, dir: String) -> Bool {
+        meta.declaresEmbeddings
+            || FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent("1_Pooling/config.json"))
+            || (meta.modelType.hasPrefix("qwen3") && (name as NSString).lastPathComponent.lowercased().contains("embedding"))
     }
 
     /// Whether the config at `path` is one Sushi's converter wrote: STQ experts, or a `sushi_*` block.
@@ -2351,6 +2372,10 @@ class DownloadManager: ObservableObject {
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return meta }
         meta.supportsQwen4Prefill = Qwen4Prefill.supports(cfg)
         meta.isStq = isSushiPack(atPath: configPath)
+        let bidirectional = "use_bidirectional_attention"
+        meta.declaresEmbeddings = cfg["pooling_mode"] is String
+            || [(cfg["text_config"] as? [String: Any])?[bidirectional], cfg[bidirectional]].compactMap { $0 as? NSNumber }
+                .first { CFGetTypeID($0) == CFBooleanGetTypeID() }?.boolValue == true
         if let mt = cfg["model_type"] as? String {
             meta.modelType = mt
             meta.lacksMediaMarkers = !mediaMarkersHold(modelType: mt, config: cfg)
