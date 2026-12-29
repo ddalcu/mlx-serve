@@ -3379,6 +3379,8 @@ pub const TensorWorker = struct {
         pos: usize = 0,
         /// What a snapshot of this generation has to match (`tensor_prefix`).
         prompt: std.ArrayList(u32) = .empty,
+        /// The tokens of `prompt` its saved state holds.
+        capture_at: usize = 0,
 
         pub fn slot(st: *State) cache_ops.Slot {
             return .{ .kv = &st.kv, .ssm = st.ssm };

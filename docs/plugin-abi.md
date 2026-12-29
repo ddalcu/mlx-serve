@@ -900,6 +900,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `import_arrays` | `*const fn (m: *anyopaque, ids: Span(u32), header: Str, arrays: Span(AuxTensor), out: *Handle) callconv(.c) Verdict` |  | Borrows all inputs; validates every name/shape/dtype before allocating destination state. Success returns an evaluated, independent snapshot with growth headroom; failure frees partial state and leaves out null. |
 | `import_plan_details` | `?*const fn (m: *anyopaque, header: Str, out: *AuxImportPlan) callconv(.c) Verdict` | `null` |  |
 | `settings_key` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | A hash of this loaded instance's settings that change the bytes it caches, beyond the engine's own (a numerics lever, the arm the load chose). Hosts refuse a peer's entry when it differs; null contributes nothing. |
+| `begin_prompt_at` | `?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array, restored_at: u64, capture_at: u64) callconv(.c) Verdict` | `null` | `begin_prompt` with the capture armed at `capture_at`, which is at least 1 and from `restored_at` to `prompt.len - 1`: the state of that many tokens, also where one forward runs past them. Asked on a tensor group, which restores a snapshot only whole, so that a prompt which repeats all but another's last tokens finds one. Null: captures at `prompt.len - 1` alone. |
 
 ### `CacheHooks` (extern struct)
 

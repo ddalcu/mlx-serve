@@ -2641,6 +2641,26 @@ pub fn auxBeginPrompt(xfm: *const Transformer, slot: u32, prompt: []const u32, m
     return b.hooks.begin_prompt(b.model, slot, .of(prompt), .{ .ctx = if (media) |m| m.ctx else null }, restored_at, capture);
 }
 
+fn beginPromptAt(b: AuxBinding) @FieldType(abi.AuxHooks, "begin_prompt_at") {
+    const end = @offsetOf(abi.AuxHooks, "begin_prompt_at") + @sizeOf(@FieldType(abi.AuxHooks, "begin_prompt_at"));
+    return if (b.hooks.size >= end) b.hooks.begin_prompt_at else null;
+}
+
+/// Whether the plugin captures a prompt's state at a place the host names (`AuxHooks.begin_prompt_at`).
+pub fn auxCapturesAt(xfm: *const Transformer) bool {
+    return beginPromptAt(auxBinding(xfm) orelse return false) != null;
+}
+
+/// `auxBeginPrompt` with the state captured at `capture_at` tokens, null for no capture. Before the prompt's last token
+/// only where `auxCapturesAt`.
+pub fn auxBeginPromptAt(xfm: *const Transformer, slot: u32, prompt: []const u32, media: ?Array, restored_at: u64, capture_at: ?u64) abi.Verdict {
+    const at = capture_at orelse return auxBeginPrompt(xfm, slot, prompt, media, restored_at, false);
+    if (at + 1 == prompt.len) return auxBeginPrompt(xfm, slot, prompt, media, restored_at, true);
+    const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
+    const f = beginPromptAt(b) orelse return abi.Verdict.refuse(.unsupported, "the plugin captures a prompt only before its last token");
+    return f(b.model, slot, .of(prompt), .{ .ctx = if (media) |m| m.ctx else null }, restored_at, at);
+}
+
 pub fn auxImportPlan(xfm: *const Transformer, header: []const u8, out_peak_bytes: *u64) abi.Verdict {
     out_peak_bytes.* = 0;
     const b = auxBinding(xfm) orelse return abi.Verdict.refuse(.unsupported, "model auxiliary hooks are unavailable or too short");
@@ -4035,7 +4055,7 @@ test "tensor prefix mirrors whole boundaries, drains refusals and rejects a wron
     try r.init(0);
     defer r.deinit();
     const workers = r.models[1..];
-    try t.expect(try prefix.begin(&r.peer, 1, &PrefixRanks.ids, 0, true));
+    try t.expect(try prefix.begin(&r.peer, 1, &PrefixRanks.ids, 0, PrefixRanks.ids.len - 1));
     try r.step(&.{1}, &.{0}, &PrefixRanks.ids);
     var bytes: u64 = 256;
     workers[0].key = 70;
@@ -4057,7 +4077,7 @@ test "tensor prefix mirrors whole boundaries, drains refusals and rejects a wron
     const id = (try prefix.store(&r.peer, 1, 3, 71, &bytes)).?;
     try t.expectEqual(8192, bytes);
     try t.expect(prefix.restore(&r.peer, 2, id, 3));
-    try t.expect(try prefix.begin(&r.peer, 2, &PrefixRanks.ids, 3, true));
+    try t.expect(try prefix.begin(&r.peer, 2, &PrefixRanks.ids, 3, PrefixRanks.ids.len - 1));
     for (&r.live, workers) |*w, *f| {
         try t.expect(w.states.count() == 1 and w.states.get(2).?.pos == 3 and f.slot == 2);
         f.captured = true;
@@ -4072,7 +4092,7 @@ test "tensor prefix mirrors whole boundaries, drains refusals and rejects a wron
     workers[0].fail_restore = true;
     try t.expect(!prefix.restore(&r.peer, 3, id, 3));
     for (workers) |f| try t.expectEqual(2, f.restores);
-    try t.expect(try prefix.begin(&r.peer, 3, &PrefixRanks.ids, 0, true));
+    try t.expect(try prefix.begin(&r.peer, 3, &PrefixRanks.ids, 0, PrefixRanks.ids.len - 1));
     try r.expectAt(3, 0);
     r.corrupt = true;
     try t.expect(!prefix.restore(&r.peer, 3, id, 3));

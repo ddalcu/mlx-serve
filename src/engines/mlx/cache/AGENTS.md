@@ -27,6 +27,7 @@ One bullet is one rule, at most 360 characters. Stories: `docs/gotchas/engine-ml
 ## Commit
 
 - **A committed turn also snapshots where decode stopped** (`appendDecodeEndCheckpoint`, `commitModuleDecodeEnd`), so the next round resumes after the generated tail. Guards: `tests/test_cache_reuses_generated_tokens.sh`, `tests/test_decode_end_media_reuse.sh`.
+- **On a group a plugin with `begin_prompt_at` saves a prompt before the reply's head** (`saveAt`): a request that adds a message shares no more. Such a request is not saved itself, else it pushes out the turn it goes on from. Guard: `a request that asks something beside a conversation`.
 - **A module slot commits its prompt once it is read** (`commitPromptBoundary`), and a cancelled one as far as it got (`commitCancelledModule`); an all-pad answer leaves both tiers (`settleSlotCache`). Tool calls and pad-only answers invalidate KV, in RAM and on disk.
 - **An oversized candidate is trimmed to the longest restorable prefix** (`trimLenForBudget`; `trimmedCopy` is a real copy). Commit owns `ssm_cps` on EVERY outcome, and a decline is observable (`CommitStatus`, `TrimDecline`).
 - **Checkpoint retention thins the interior and keeps the newest quarter dense** (`spanPreservingDropIndex`). A sliding-ring entry first drops the checkpoints its ring cannot restore (`mergeCheckpointLists`), and keeps the window at its prompt's end (`Entry.ring_tail`).

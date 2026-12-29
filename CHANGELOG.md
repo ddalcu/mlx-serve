@@ -32,6 +32,7 @@
 - **Sushi packs** now download with their optional looped-reasoning adapter.
 - **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
 - **A warm-up that a busy server cut short runs again at the next load**, instead of never.
+- **What Claude Code asks beside a subagent's chat** (its progress line) goes on from the chat's newest prompt on several Macs, and takes no place in the prompt cache, with an outside plugin that saves its own state where the server asks.
 
 ### Before you upgrade
 
