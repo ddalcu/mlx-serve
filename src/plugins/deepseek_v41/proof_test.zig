@@ -174,6 +174,50 @@ test "deepseek_v41 plugin: a one-slot batch is the slot's own decode step, bit f
     }
 }
 
+test "deepseek_v41 plugin: a group wider than one kernel launch decodes, row for row as its windows do" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60, 11, 2, 90, 5 };
+    const n = dsv41.region_rows + 2;
+    var slots: [n]u32 = undefined;
+    var toks: [n]u32 = undefined;
+    var pos: [n]u32 = undefined;
+    for (&slots, &toks, &pos, 0..) |*s, *t, *p, i| {
+        s.* = @intCast(i + 1);
+        t.* = @intCast(20 + i);
+        p.* = @intCast(3 + i % 8);
+    }
+    var ts: [2]*Twin = undefined;
+    for (&ts) |*t| t.* = try Twin.open(files, "");
+    defer for (ts) |t| t.close();
+    for (ts) |t| for (slots, pos) |s, p| testing.allocator.free(try slotForward(t, .prefill, &.{s}, prompt[0..p], &.{0}));
+
+    const w = dsv41.region_rows;
+    const got = try slotForward(ts[0], .batched_rows, &slots, &toks, &pos);
+    defer testing.allocator.free(got);
+    const head = try slotForward(ts[1], .batched_rows, slots[0..w], toks[0..w], pos[0..w]);
+    defer testing.allocator.free(head);
+    const tail = try slotForward(ts[1], .batched_rows, slots[w..], toks[w..], pos[w..]);
+    defer testing.allocator.free(tail);
+    try testing.expectEqualSlices(f32, head, got[0..head.len]);
+    try testing.expectEqualSlices(f32, tail, got[head.len..]);
+
+    // A slot restarting at 0 sends the whole group through one decode step a slot.
+    for (&pos) |*p| p.* += 1;
+    pos[n - 1] = 0;
+    const each = try slotForward(ts[0], .batched_rows, &slots, &toks, &pos);
+    defer testing.allocator.free(each);
+    const V = each.len / n;
+    for (slots, toks, pos, 0..) |s, t, p, i| {
+        const one = try slotForward(ts[1], .batched_rows, &.{s}, &.{t}, &.{p});
+        defer testing.allocator.free(one);
+        try testing.expectEqualSlices(f32, one, each[i * V ..][0..V]);
+    }
+}
+
 test "deepseek_v41 aux: overlapping captures survive either release order and restore independently" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -250,6 +294,37 @@ test "deepseek_v41 aux: overlapping captures survive either release order and re
             v41.table.release_slot.?(t.m, 4);
         }
     }
+}
+
+test "deepseek_v41 aux: a cut of a long snapshot holds buffers sized for its own rows" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var long: [512]u32 = undefined;
+    for (&long, 0..) |*x, i| x.* = @intCast(3 + (i * 37 + i * i) % 90);
+    const wide = try WideTwin.open(try fixture.v41Files(arena.allocator(), 7));
+    defer wide.close();
+    const t = wide.t;
+    const aux = v41.table.cache.aux orelse return error.MissingAuxHooks;
+    try testing.expect(aux.begin_prompt(t.m, 1, .of(&long), .{}, 0, true).isOk());
+    var lo: usize = 0;
+    while (lo < long.len) : (lo += 64) testing.allocator.free(try slotForward(t, .prefill, &.{1}, long[lo..][0..64], &.{@intCast(lo)}));
+    var sn: abi.Handle = null;
+    try testing.expect(aux.snapshot(t.m, 1, &sn).isOk());
+    defer aux.free(t.m, sn);
+    var cut: abi.Handle = null;
+    try testing.expect(aux.slice(t.m, sn, 24, &cut).isOk());
+    defer aux.free(t.m, cut);
+    const src: *const dsv41.Snap = @ptrCast(@alignCast(sn.?));
+    const short: *const dsv41.Snap = @ptrCast(@alignCast(cut.?));
+    var longer: usize = 0;
+    for (short.layers, src.layers) |cl, sl| inline for (.{ "comp", "idx_k" }) |f| if (@field(cl, f)) |rows| {
+        const donor = @field(sl, f).?;
+        try testing.expect(rows.cap <= 64);
+        try expectRowsEqual(rows.buf, donor.buf, 0, rows.used, rows.used);
+        if (donor.cap > 64) longer += 1;
+    };
+    try testing.expect(longer > 0);
 }
 
 test "deepseek_v41 aux: a snapshot sliced short of its end restores there by replaying its window" {

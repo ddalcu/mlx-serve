@@ -96,16 +96,21 @@ pub const Body = struct {
     }
 };
 
-/// What the GPU can still take: Metal's working set less live MLX memory.
+/// What the GPU can still take: Metal's working set less live MLX memory; without a GPU no limit is known.
 pub fn gpuHeadroom() u64 {
+    if (mlx.noGpuBackend()) return std.math.maxInt(u64);
     return mlx.maxRecommendedWorkingSet() -| system.memoryNow().active;
 }
 
 /// A failed job: `busy` when it ran out of memory (the machine's capacity, as chat's 503), else `failed`.
 pub fn failure(err: anyerror, comptime what: []const u8) Verdict {
-    const oom = err == error.OutOfMemory or mlx.gpuContextLost() or
-        if (mlx.peekErrorName()) |n| std.mem.eql(u8, n, "OutOfMemory") else false;
-    return Verdict.refuse(if (oom) .busy else .failed, what);
+    const oom = mlx.gpuContextLost() or if (mlx.peekErrorName()) |n| std.mem.eql(u8, n, "OutOfMemory") else false;
+    return failureBeside(if (oom) error.OutOfMemory else err, what);
+}
+
+/// `failure` for a job beside the inference thread: MLX's error latch is process-wide, so what it holds is another job's.
+pub fn failureBeside(err: anyerror, comptime what: []const u8) Verdict {
+    return Verdict.refuse(if (err == error.OutOfMemory) .busy else .failed, what);
 }
 
 pub const client_left = Verdict.refuse(.failed, "the client left");
@@ -140,13 +145,10 @@ pub fn base64Decode(a: std.mem.Allocator, text: []const u8) ![]u8 {
 /// (alpha kept), anything else exactly as sent. Caller frees.
 pub fn imageUpload(a: std.mem.Allocator, text: []const u8) ![]u8 {
     const bytes = try base64Decode(a, text);
-    var w: c_int = 0;
-    var h: c_int = 0;
-    const rgba = webp.WebPDecodeRGBA(bytes.ptr, bytes.len, &w, &h) orelse return bytes;
-    defer webp.WebPFree(rgba);
+    const img = webp.decodeRgbaAlloc(a, bytes) catch return bytes;
+    defer a.free(img.rgba);
     defer a.free(bytes);
-    const n = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
-    return png.encodeRgba(a, rgba[0..n], @intCast(w), @intCast(h));
+    return png.encodeRgba(a, img.rgba, img.width, img.height);
 }
 
 // ── tests ──
@@ -171,6 +173,16 @@ test "plugin job: whole reads a non-negative integer, refuses any other value, a
     try testing.expectEqual(@as(?u64, 4), try b.whole("a"));
     try testing.expectEqual(@as(?u64, null), try b.whole("e"));
     for ([_][]const u8{ "b", "c", "d" }) |k| try testing.expectError(error.NotWhole, b.whole(k));
+}
+
+test "plugin job: a latched MLX out-of-memory fails the inference thread's job as busy, never one beside it" {
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale);
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory. at array.cpp:352");
+    defer _ = mlx.takeError(&stale);
+    try testing.expectEqual(Verdict.Code.busy, failure(error.MlxFailure, "x").code);
+    try testing.expectEqual(Verdict.Code.failed, failureBeside(error.MlxFailure, "x").code);
+    try testing.expectEqual(Verdict.Code.busy, failureBeside(error.OutOfMemory, "x").code);
 }
 
 test "instrumental is a request-level rule: the flag and real lyrics are a conflict, not a race" {

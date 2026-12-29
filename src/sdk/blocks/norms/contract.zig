@@ -1,5 +1,7 @@
 //! The norms area's kernel contract: add_norm's three arms (plain, MoE combine, adaLN gate + modulation) and the
 //! residual-norm seam, each bit-equal to the MLX op chain it replaces. Listed in `kernel_contract/registry.zig`.
+//! CUDA twins (`group_norm_stats.cu`, `group_norm_silu.cu`): gate 5 only, there is no rig for the others;
+//! `group_norm.zig`'s test holds them to the op chain on CUDA.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -735,6 +737,8 @@ fn noDepth(_: Shape) usize {
 
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
+    try kc.limits.checkCudaAll(a, .{ .name = gn.stats_cuda.name, .threads = 256 }, 2 * 256 * @sizeOf(f32));
+    try kc.limits.checkCudaAll(a, .{ .name = gn.silu_cuda.name, .threads = 256 }, 0);
     try set.add(Gn, .init(a, .stats), .{
         .name = "group_norm_stats bf16 (32 groups: per-chunk sums about the pivot)",
         .accum = .f32,

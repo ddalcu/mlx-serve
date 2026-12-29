@@ -174,6 +174,9 @@ final class Model3DGenService: ObservableObject {
                 body["clearcoat"] = request.finish.clearcoat
             }
             return body
+        case .flito:
+            // One-step model: nothing to tune. The server refuses fields it does not read.
+            return ["model": modelName, "image": imageB64, "seed": seed, "geometry": "splat"]
         case .idol:
             return [
                 "model": modelName,

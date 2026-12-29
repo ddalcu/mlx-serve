@@ -632,7 +632,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     }
 
     // Optional MTP (Multi-Token Prediction) speculative decoding head (`mtp` or HF `mtp_config`).
-    const mtp_obj: ?std.json.ObjectMap = optObj(root, "mtp") orelse optObj(cfg, "mtp") orelse optObj(root, "mtp_config");
+    const mtp_obj: ?std.json.ObjectMap = optObj(cfg, "mtp") orelse optObj(cfg, "mtp_config") orelse optObj(root, "mtp") orelse optObj(root, "mtp_config");
     if (mtp_obj) |mo| {
         var mc: MtpConfig = .{
             .dsa_topk = c.dsa_topk,
@@ -674,8 +674,16 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .batch_pads_kv = false,
             .moe = has_moe,
             .prefix_cache = true,
+            .dflash_capture = true,
+            .dflash_policy = true,
+            .dflash_flat_verify = true,
             .images = c.vision != null,
+            .tensor_media = c.vision != null,
             .prompt_last_row = true,
+            // Prompt lookup asks the first layer for its states. Without them it replays from before the verify, which
+            // a worker cannot follow.
+            .tensor_follows_verify = c.blocks[0].mixer == .gdp,
+            .tensor_drafts = c.blocks[0].mixer == .gdp,
         },
         .placeholder_ids = .{
             .image = if (c.vision) |v| v.image_token_id else 0,
@@ -763,6 +771,34 @@ pub fn of(p: *const abi.Parsed) *const Config {
     return @ptrCast(@alignCast(p.private.?));
 }
 
+pub fn checkTensor(c: *const Config, size: u32) !void {
+    if (size < 2 or size > 8) return error.DistBadWorldSize;
+    if (c.tie_word_embeddings) return error.DistTiedHeadUnsupported;
+    if (c.quant.bits != 0) return error.DistQuantUnsupported;
+    if (c.vocab_size % size != 0) return error.DistShardUneven;
+    for (c.blocks[0..c.num_blocks]) |block| {
+        if (block.mixer == .dsa and c.num_key_value_heads != 1) return error.DistNeedsMqa;
+        const heads = if (block.mixer == .gdp) c.gdp_num_heads else c.num_attention_heads;
+        if (heads % size != 0) return error.DistShardUneven;
+        const width = switch (block.ffn) {
+            .none => continue,
+            .dense => c.intermediate_size,
+            .moe => c.moe_intermediate_size,
+        };
+        if (width % size != 0) return error.DistShardUneven;
+    }
+}
+
+/// A tensor rank loads its part of the MTP head. The host clears the layout where the group runs no head steps.
+pub fn rankHead(p: *const abi.Parsed) bool {
+    return p.caps.tensor_drafts and p.spec.mtp_layout != .none;
+}
+
+pub fn supportsTensor(p: *const abi.Parsed, size: u32) callconv(.c) bool {
+    checkTensor(of(p), size) catch return false;
+    return true;
+}
+
 /// Per-block cache layout: GDP layers keep recurrent state (`.linear`); DSA layers cache `[K, k_idx]` in `k`
 /// (`k_dim = head_dim + index_head_dim` when `.full`, else `head_dim`) and `V` in `v` (`v_dim = head_dim`), NoPE.
 pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
@@ -819,6 +855,20 @@ test "nemochonk config: sizes past what the forward can cast to c_int are refuse
     }
 }
 
+test "nemochonk config: a tensor group follows a verify only where the first layer files its states" {
+    const raw = @embedFile("../../fixtures/model-configs/nemochonk.json");
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(raw, false, &p).isOk());
+    try testing.expect(p.caps.tensor_follows_verify);
+    const pattern = try std.mem.replaceOwned(u8, testing.allocator, raw, "\"M-M-M*EM", "\"*-M-M*EM");
+    defer testing.allocator.free(pattern);
+    const dsa_first = try std.mem.replaceOwned(u8, testing.allocator, pattern, "\"sharing\": \"off,", "\"sharing\": \"full,");
+    defer testing.allocator.free(dsa_first);
+    p = .{};
+    try testing.expect(parseJson(dsa_first, false, &p).isOk());
+    try testing.expect(of(&p).blocks[0].mixer == .dsa and !p.caps.tensor_follows_verify);
+}
+
 test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers into 40 blocks" {
     const raw = @embedFile("../../fixtures/model-configs/nemochonk.json");
     const mem: fixture.MemDir = .{ .files = &.{.{ .name = "params.json", .bytes = raw }} };
@@ -848,7 +898,7 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(abi.EffortVocab.mistral, p.chat.effort_vocab);
     try testing.expectEqual(@as(f32, 0.005), p.shell.gen.min_p);
 
-    try testing.expect(p.caps.images);
+    try testing.expect(p.caps.images and p.caps.tensor_media);
     try testing.expect(p.caps.prompt_last_row);
     try testing.expectEqual(@as(u32, 10), p.placeholder_ids.image);
     const v = c.vision.?;
@@ -888,18 +938,31 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(@as(u32, 256), lay[3].v_dim);
 }
 
+const flash_ok =
+    \\{"model_type":"pixtral","text_config":{"model_type":"mistral_large5","hidden_size":5632,"intermediate_size":22528,
+    \\"vocab_size":262144,"num_attention_heads":32,"num_key_value_heads":1,"head_dim":256,"rms_norm_eps":1e-5,
+    \\"max_position_embeddings":1048576,"residual_in_fp32":true,"head_dtype":"float32","num_residual_streams":3,
+    \\"wide_residual_max_forget":0.1,"activation_tanh_clamp_scale":16.0,"hybrid_layer_pattern":"M-M*E*E",
+    \\"linear_num_key_heads":40,"linear_num_value_heads":40,"linear_key_head_dim":128,"linear_value_head_dim":64,
+    \\"linear_conv_kernel_dim":4,"linear_num_householder":3,"linear_decay_lower_bound":-20.0,
+    \\"index_topk":2048,"index_n_heads":8,"index_head_dim":128,"indexer_norm_eps":1e-6,"index_topk_pattern":"DDFS",
+    \\"n_routed_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":7168,"moe_latent_size":1536,
+    \\"n_shared_experts":1,"routed_scaling_factor":3.16,"router_bias_space":"logit","use_load_balancing_bias":true}}
+;
+
+test "nemochonk config: an oQ pack's mtp_config inside text_config declares its head" {
+    const with_head = try std.mem.replaceOwned(u8, testing.allocator, flash_ok, "\"use_load_balancing_bias\":true}}", "\"use_load_balancing_bias\":true," ++
+        "\"mtp_config\":{\"n_layers\":1,\"depth\":3,\"norm_strategy\":\"megatron\",\"is_moe\":true,\"dsa\":{\"topk\":2048,\"n_heads\":8,\"head_dim\":128}}}}");
+    defer testing.allocator.free(with_head);
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(with_head, true, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expect(of(&p).mtp != null);
+    try testing.expectEqual(abi.MtpLayout.in_checkpoint, p.spec.mtp_layout);
+    try testing.expectEqual(@as(u8, 3), p.spec.mtp_default_depth);
+}
+
 test "nemochonk config: Flash 422B-A24B options (residual_in_fp32, logit bias space, decay_lower_bound) and HF pixtral wrapper" {
-    const flash_ok =
-        \\{"model_type":"pixtral","text_config":{"model_type":"mistral_large5","hidden_size":5632,"intermediate_size":22528,
-        \\"vocab_size":262144,"num_attention_heads":32,"num_key_value_heads":1,"head_dim":256,"rms_norm_eps":1e-5,
-        \\"max_position_embeddings":1048576,"residual_in_fp32":true,"head_dtype":"float32","num_residual_streams":3,
-        \\"wide_residual_max_forget":0.1,"activation_tanh_clamp_scale":16.0,"hybrid_layer_pattern":"M-M*E*E",
-        \\"linear_num_key_heads":40,"linear_num_value_heads":40,"linear_key_head_dim":128,"linear_value_head_dim":64,
-        \\"linear_conv_kernel_dim":4,"linear_num_householder":3,"linear_decay_lower_bound":-20.0,
-        \\"index_topk":2048,"index_n_heads":8,"index_head_dim":128,"indexer_norm_eps":1e-6,"index_topk_pattern":"DDFS",
-        \\"n_routed_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":7168,"moe_latent_size":1536,
-        \\"n_shared_experts":1,"routed_scaling_factor":3.16,"router_bias_space":"logit","use_load_balancing_bias":true}}
-    ;
     const mem: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = flash_ok }} };
     const dir = mem.packDir();
     try testing.expectEqual(abi.Claim.by_marker, claims(.of("pixtral"), .of(flash_ok), &dir));
@@ -908,7 +971,7 @@ test "nemochonk config: Flash 422B-A24B options (residual_in_fp32, logit bias sp
     try testing.expect(parseJson(flash_ok, true, &p).isOk());
     defer freeParsed(&p);
     const c = of(&p);
-    try testing.expect(!p.caps.images);
+    try testing.expect(!p.caps.images and !p.caps.tensor_media);
     try testing.expect(c.vision == null);
     try testing.expect(c.mtp == null);
     try testing.expectEqual(abi.MtpLayout.none, p.spec.mtp_layout);

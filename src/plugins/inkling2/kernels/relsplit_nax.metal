@@ -195,23 +195,19 @@ if (kbeg < c_end) {
             qk.run(Qc, ks, Sc);
         }
 
-        const bool plain = WINDOW == 0 && full && (ki + BK - 1 <= (S - L) - R);
+        // No branch for tiles past distance R (the mask below already holds there, bias 0): macOS 27.3's compiler
+        // miscompiles the quantized global read with one, columns 16..31 of every head wrong.
         float mx_[2] = {m[0], m[1]}, f[2], sum[2] = {0.0f, 0.0f};
 #pragma clang loop unroll(full)
         for (int i = 0; i < BK / 2; i++) {
             const int h = (i / 4) % 2;
-            const bool okr = h ? okb : oka;
+            const int col = ki + (i / 8) * 16 + fn + i % 4;
+            const int dist = (h ? dgb : dga) - col;
+            const bool ok = (h ? okb : oka) && col < c_end && dist >= 0 && (WINDOW == 0 || dist < WINDOW);
             float e = -INFINITY;
-            if (plain) {
-                if (okr) e = Sc[i] * sc * tau[h];
-            } else {
-                const int col = ki + (i / 8) * 16 + fn + i % 4;
-                const int dist = (h ? dgb : dga) - col;
-                const bool ok = okr && col < c_end && dist >= 0 && (WINDOW == 0 || dist < WINDOW);
-                if (ok) {
-                    const float b = dist < R ? float((h ? biasb : biasa)[dist]) * LOG2E : 0.0f;
-                    e = (Sc[i] * sc + b) * tau[h];
-                }
+            if (ok) {
+                const float b = dist < R ? float((h ? biasb : biasa)[dist]) * LOG2E : 0.0f;
+                e = (Sc[i] * sc + b) * tau[h];
             }
             Sc[i] = e;
             mx_[h] = metal::max(mx_[h], e);

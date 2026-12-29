@@ -345,6 +345,7 @@ fn exportWireModuleOnce(
     defer mlx.dropLatchedErrorUnless(had_error);
 
     const xfm = lm.transformer orelse return .unsupported_model;
+    if (plugin_driver.tensorPeer(xfm) != null) return .unsupported_model;
     const cfg = lm.config orelse return .unsupported_model;
     const hc = lm.prefix_cache orelse return .unsupported_model;
     const kv_owned = engineOwnsCache(cfg, xfm);
@@ -356,7 +357,7 @@ fn exportWireModuleOnce(
     };
     const quant_config = kv_quant_override orelse cfg.kv_quant_override orelse sch.kv_quant_config;
     if (kv_owned) {
-        // The KV cache keys no variant, and a session names its newest entry, sent alone (no decode-end tail).
+        // A KV envelope names no variant, and a session names its newest entry, sent alone (no decode-end tail).
         if (variant != 0 or pick == .tail) return .not_found;
         const hybrid = cfg.needsSsmEntries();
         const m = (if (session != 0) hc.kvSessionMatch(session, quant_config, hybrid) else hc.kvExportMatch(prompt_ids, has_tools, quant_config, hybrid, 1)) orelse return .not_found;
@@ -662,6 +663,7 @@ fn importEnvelope(
     defer mlx.dropLatchedErrorUnless(had_error);
 
     const xfm = lm.transformer orelse return refuseUnsupportedModel();
+    if (plugin_driver.tensorPeer(xfm) != null) return refuseUnsupportedModel();
     const cfg = lm.config orelse return refuseUnsupportedModel();
     const hc = lm.prefix_cache orelse return refuseUnsupportedModel();
     const kv_owned = engineOwnsCache(cfg, xfm);
@@ -698,7 +700,7 @@ fn importEnvelope(
         .import_ms = 0,
         .commit_ms = 0,
     };
-    // A KV entry is text only, keys no variant, and never rides a bundle.
+    // A KV entry is text only, names no variant on the wire, and never rides a bundle.
     if ((member == .boundary and env.session == 0) or (member == .tail and !member.tail.matches(env)) or
         (kv_owned and (member != .single or env.variant != 0 or env.media.len != 0)))
     {
@@ -1201,6 +1203,7 @@ const PeerBundleTest = struct {
             self.sch.registry = self.reg;
             self.sch.kv_quant_config = kv_quant.KVQuantConfig.dense;
             self.sch.hot_prefix_cache = &self.hc;
+            self.sch.valkey_tier = null;
             self.sch.resident_hot_cache_bytes = .init(0);
             self.sch.reclaimable_hot_cache_bytes = .init(0);
             self.sch.hot_cache_parked_bytes = .init(0);
@@ -1210,6 +1213,7 @@ const PeerBundleTest = struct {
             self.sch.digest_mu = .init;
             self.sch.hot_cache_digests = &.{};
             self.sch.digest_residency = 0;
+            @import("budget.zig").emptyQueues(&self.sch);
             self.sch.metrics = null;
             self.lm = try alloc.create(LoadedModel);
             self.lm.* = undefined;

@@ -13,10 +13,10 @@ final class WelcomeRecommendationTests: XCTestCase {
         SystemMemoryInfo(totalBytes: UInt64(gb * Double(gib)), usableBytes: UInt64((usable ?? gb * 3 / 4) * Double(gib)))
     }
 
-    func testRecommendsGemma12BForA24GBMac() {
+    func testRecommendsQwen4ForA24GBMac() {
         let r = WelcomeRecommendation.forMemory(mem(24))
         XCTAssertEqual(r.memoryText, "24 GB")
-        XCTAssertEqual(r.pick.id, "gemma-4-12b", "24 GB is the 16–32 GB tier → Gemma 4 12B")
+        XCTAssertEqual(r.pick.id, "qwen4-35b-a3b-stq", "24 GB is the 16–32 GB band → Qwen4 STQ")
         XCTAssertTrue(r.rationale.contains("24 GB"), "the rationale names the machine's RAM")
     }
 
@@ -42,10 +42,10 @@ final class WelcomeRecommendationTests: XCTestCase {
     }
 
     func testBoundaryTiersFollowStarterPick() {
-        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(8)).pick.id, "gemma-4-e4b")
-        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(16)).pick.id, "gemma-4-e4b")
-        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(96, usable: 96 * 0.84)).pick.id, "qwen38-flash-next")
-        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(32)).pick.id, "qwen38-27b")
-        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(64)).pick.id, "qwen38-27b-8bit")
+        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(8)).pick.id, "lfm3-1.7b")
+        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(16)).pick.id, "bonsai2-27b")
+        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(96, usable: 96 * 0.84)).pick.id, "nemochonk-nano-mxfp4")
+        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(32)).pick.id, "muse-glimmer-int4")
+        XCTAssertEqual(WelcomeRecommendation.forMemory(mem(64)).pick.id, "qwen4-35b-a3b-8bit")
     }
 }

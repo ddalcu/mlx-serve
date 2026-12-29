@@ -14,6 +14,7 @@ const crt = @import("../../sdk/util/crt.zig");
 const os_mutex = @import("../../sdk/util/os_mutex.zig");
 const log = @import("../../sdk/util/log.zig");
 const lan = @import("../lan/lan.zig");
+const curl_auth = @import("../curl_auth.zig");
 const agent_budget = @import("../launch/budget.zig");
 
 pub const Model = lan.PeerModel;
@@ -654,9 +655,9 @@ fn curlProbe(alloc: std.mem.Allocator, io: std.Io, cfg: Config, down: ?*Down) Pr
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(alloc);
     argv.appendSlice(alloc, &.{ "curl", "-s", "-S", "--max-time", std.fmt.comptimePrint("{d}", .{CURL_MAX_TIME_PROBE_S}), "-w", "\n%{http_code}" }) catch return null;
-    const auth = authHeader(alloc, cfg.api_key) catch return null;
-    defer if (auth) |a| alloc.free(a);
-    if (auth) |a| argv.appendSlice(alloc, &.{ "-H", a }) catch return null;
+    const auth: ?curl_auth.AuthHeader = if (cfg.api_key) |k| curl_auth.AuthHeader.init(alloc, k) catch return null else null;
+    defer if (auth) |a| a.deinit(alloc);
+    if (auth) |a| argv.appendSlice(alloc, &.{ "-H", a.arg }) catch return null;
     argv.append(alloc, url) catch return null;
     const result = std.process.run(alloc, io, .{ .argv = argv.items, .stdout_limit = .limited(8 << 20), .stderr_limit = .limited(64 << 10) }) catch return null;
     defer alloc.free(result.stderr);
@@ -690,11 +691,6 @@ pub fn splitStatusTrailer(stdout: []const u8) ?struct { status: u16, body_len: u
     return .{ .status = status, .body_len = nl };
 }
 
-fn authHeader(alloc: std.mem.Allocator, key: ?[]const u8) !?[]u8 {
-    const k = key orelse return null;
-    return try std.fmt.allocPrint(alloc, "Authorization: Bearer {s}", .{k});
-}
-
 const CURL_MAX_TIME_CHAT_S = 900;
 
 /// POST the (model-rewritten) body to `<url>/chat/completions` and pump the
@@ -714,9 +710,9 @@ pub fn proxyChat(alloc: std.mem.Allocator, io: std.Io, up: Upstream, body: []con
         "-H",         "Expect:",
         "--data-binary", "@-",
     }) catch return error.ProviderUnreachable;
-    const auth = authHeader(alloc, up.api_key) catch return error.ProviderUnreachable;
-    defer if (auth) |a| alloc.free(a);
-    if (auth) |a| argv.appendSlice(alloc, &.{ "-H", a }) catch return error.ProviderUnreachable;
+    const auth: ?curl_auth.AuthHeader = if (up.api_key) |k| curl_auth.AuthHeader.init(alloc, k) catch return error.ProviderUnreachable else null;
+    defer if (auth) |a| a.deinit(alloc);
+    if (auth) |a| argv.appendSlice(alloc, &.{ "-H", a.arg }) catch return error.ProviderUnreachable;
     argv.append(alloc, url) catch return error.ProviderUnreachable;
 
     var child = std.process.spawn(io, .{ .argv = argv.items, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore }) catch return error.ProviderUnreachable;
@@ -760,7 +756,7 @@ pub fn proxyChat(alloc: std.mem.Allocator, io: std.Io, up: Upstream, body: []con
 
 /// Blocking read with a 1 s client-disconnect probe, so an abandoned chat
 /// tears curl down instead of paying the provider for the whole answer.
-fn pollRead(out: std.Io.File, buf: []u8, conn: anytype) !usize {
+pub fn pollRead(out: std.Io.File, buf: []u8, conn: anytype) !usize {
     if (comptime @import("builtin").os.tag == .windows) {
         const client = struct {
             fn gone(c: @TypeOf(conn)) bool {
@@ -1099,6 +1095,30 @@ test "providers: proxyChat relays status + content-type, streams the decoded bod
             "data: {\"a\":1}\n\ndata: [DONE]\n\n",
         sink.buf.items,
     );
+}
+
+test "providers: the key reaches the provider without appearing in any process's argv" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = t.allocator;
+    var upstream: curl_auth.TestUpstream = .{
+        .token = "sk-argv-probe-41d7",
+        .reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",
+        .count = 2,
+    };
+    try upstream.start();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{upstream.port});
+    var up = Upstream{ .url = url, .api_key = try a.dupe(u8, upstream.token), .bare = try a.dupe(u8, "gpt") };
+    defer up.deinit(a);
+    var sink = TestSink{ .alloc = a };
+    defer sink.buf.deinit(a);
+    try proxyChat(a, t.io, up, "{}", &sink);
+    var name = "cloud".*;
+    const answer = curlProbe(a, t.io, .{ .name = &name, .url = url, .api_key = up.api_key, .models = &.{} }, null);
+    upstream.join();
+    if (answer) |got| a.free(got.body);
+    try t.expectEqual(2, upstream.authorized);
+    try t.expectEqual(2, upstream.seen);
+    try t.expectEqual(0, upstream.listed);
 }
 
 test "providers: proxyChat on a dead port is ProviderUnreachable with nothing written" {

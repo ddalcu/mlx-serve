@@ -56,6 +56,11 @@ Usage:
         --tokenizer ~/claude-tmp/h3-build/src_orig/REF2VA/processor \
         --out ~/.mlx-serve/models/ddalcu/MiniMax-H3-REF2VA-MLX-Serve-8bit
 
+    # Realita: put MiniMaxAI/MiniMax-H3 LICENSE in the snapshot root, or use
+    # --reuse-from <converted H3 pack> with only transformer_realita/ downloaded.
+    uv run --with mlx tests/convert_minimax_h3_weights.py --partition realita \
+        --src <sensenova/SenseNova-Realita-V1.0 snapshot> --out <pack>
+
     # FastH3 Omni: FastVideo's 8-step PDD student of the REF2VA DiT, read from
     # its diffusers release; everything else is cloned from an H3 pack
     uv run --with mlx tests/convert_minimax_h3_weights.py --partition omni \
@@ -157,16 +162,77 @@ def comfy_name(name):
             .replace(".ff.net.0.proj.", ".mlp.fc1."))
 
 
-def fastvideo_dit(dit_dir):
+def load_shards(directory):
+    paths = sorted(glob.glob(os.path.join(directory, "*.safetensors")))
+    for index in glob.glob(os.path.join(directory, "*.safetensors.index.json")):
+        with open(index) as f:
+            expected = set(json.load(f)["weight_map"].values())
+        actual = {os.path.basename(path) for path in paths}
+        if actual != expected:
+            raise SystemExit(f"unexpected or missing shards in {directory}: {sorted(expected ^ actual)}")
+    if not paths:
+        raise SystemExit(f"no safetensors in {directory}")
+    tensors = {}
+    for path in paths:
+        shard = mx.load(path)
+        if tensors.keys() & shard.keys():
+            raise SystemExit(f"duplicate tensors in {path}")
+        tensors.update(shard)
+    return tensors
+
+
+def realita_text_encoder(directory):
+    # Realita reads hidden_states[50], before the final norm, exactly where H3 stops.
+    out = {}
+    for key, tensor in load_shards(directory).items():
+        name = key.replace("model.visual.", "visual.").replace("model.language_model.", "model.")
+        if name in ("lm_head.weight", "model.norm.weight"):
+            continue
+        if name.startswith("model.layers.") and int(name.split(".")[2]) >= CONFIG["text_encoder"]["layers"]:
+            continue
+        out[name] = tensor
+    return out
+
+
+def realita_vae(directory, audio):
+    with open(os.path.join(directory, "config.json")) as f:
+        cfg = json.load(f)
+    src = load_shards(directory)
+    out = {name: mx.array(cfg[name], dtype=mx.float32) for name in ("latents_mean", "latents_std")}
+    for k, v in src.items():
+        if audio:
+            if k.endswith(".weight_g"):
+                continue
+            if k.endswith(".weight_v"):
+                k = k[:-2]
+                v = v * (src[k + "_g"] / mx.sqrt(mx.sum(v * v, axis=tuple(range(1, v.ndim)), keepdims=True)))
+        else:
+            k = (k.replace("decoder.proj_in.", "decoder.x_embedder.").replace(".attn.to_out.0.", ".attn.to_out.")
+                 .replace("encoder.down_blocks.", "encoder.down.").replace(".resnets.", ".block.")
+                 .replace(".downsamplers.0.", ".downsample.").replace(".conv_shortcut.", ".nin_shortcut.")
+                 .replace(".ff.net.0.proj.", ".ff.w1.").replace(".ff.net.2.", ".ff.w2."))
+            if ".attn.to_k." in k or ".attn.to_v." in k:
+                continue
+            if ".attn.to_q." in k:
+                # The video decoder interleaves QKV per head, unlike the DiT.
+                heads = cfg["decoder_num_attention_heads"]
+                qkv = [src[k.replace(".to_q.", f".to_{p}.")].reshape(heads, -1) for p in "qkv"]
+                v = mx.concatenate(qkv, axis=1).reshape(-1, *v.shape[1:])
+                k = k.replace(".to_q.", ".to_qkv.")
+            if ".ff.w1." in k:
+                v = mx.concatenate(mx.split(v, 2)[::-1])
+        out[k] = v
+    return out
+
+
+def fastvideo_dit(dit_dir, *, realita=False):
     """A FastVideo diffusers DiT as the lazy Comfy-named tensors this engine
     reads: Q/K/V fused in that order, SwiGLU halves swapped from (value, gate)
     to (gate, value) and RoPE inverse frequencies generated. Every other tensor
     is consumed, the PDD head banks and the VSA `to_gate_compress` projections
     included."""
     cfg = json.load(open(os.path.join(dit_dir, "config.json")))
-    src = {}
-    for shard in sorted(glob.glob(os.path.join(dit_dir, "*.safetensors"))):
-        src.update(mx.load(shard))
+    src = load_shards(dit_dir)
     out = {}
     for k in sorted(src):
         if ".attn.to_k." in k or ".attn.to_v." in k:
@@ -181,8 +247,8 @@ def fastvideo_dit(dit_dir):
             out[comfy_name(k)] = src[k]
     gates = sum(".to_gate_compress." in k for k in src)
     fused_away = 2 * (cfg["num_layers"] + cfg["num_refiner_layers"])  # to_k, to_v
-    if gates != cfg["num_layers"] or len(src) != len(out) + fused_away:
-        raise SystemExit(f"unexpected FastVideo DiT key set ({len(src)} source, {len(out)} mapped)")
+    if gates != (0 if realita else cfg["num_layers"]) or len(src) != len(out) + fused_away:
+        raise SystemExit(f"unexpected diffusers DiT key set ({len(src)} source, {len(out)} mapped)")
     half = cfg["rope_freq_dim"]
     out["rope.inv_freq"] = 1.0 / (cfg["rope_theta"] ** (mx.arange(0, 2 * half, 2, dtype=mx.float32) / (2 * half)))
     return out
@@ -330,6 +396,15 @@ PARTITIONS = {
         "title": "MiniMax-H3 REF2VA",
         "blurb": ("Text-to-audio-video conditioned on reference images, videos "
                   "and audio, for character / style / scene continuity."),
+    },
+    "realita": {
+        "dit_file": "transformer_realita",
+        "tasks": ["refa2v", "ref2va", "refa2va"],
+        "upstream": "sensenova/SenseNova-Realita-V1.0",
+        "base_model": "sensenova/SenseNova-Realita-V1.0",
+        "title": "SenseNova-Realita V1.0",
+        "blurb": "Four-step portrait animation with native speech, a reference voice or a driving soundtrack.",
+        "tags": "- image-text-to-video",
     },
     "omni": {
         "dit_file": "transformer_ref",
@@ -583,16 +658,23 @@ Modified by: mlx-serve (https://github.com/ddalcu/mlx-serve)
 
 What changed:
 
-{quantized}* `video_vae.safetensors` and `audio_vae.safetensors` are byte-for-byte copies
+{quantized}{components}{extra}* `config.json` is new, written by mlx-serve's converter to describe the
+  layout above. It is not from the original release.
+
+No weights were retrained or distilled by the converter.
+"""
+
+COMPONENTS = """* `video_vae.safetensors` and `audio_vae.safetensors` are byte-for-byte copies
   of the originals, unmodified.
 * The tokenizer files are byte-for-byte copies from `MiniMaxAI/MiniMax-H3`
   (`FL2VA/processor/`), relocated into this directory so the model is
   self-contained.
-{extra}* `config.json` is new, written by mlx-serve's converter to describe the
-  layout above. It is not from the original release.
+"""
 
-No weights were retrained, distilled, pruned or otherwise altered beyond the
-numeric quantization described above.
+REALITA_COMPONENTS = """* The DiT uses H3 tensor names, fused QKV and reordered SwiGLU halves.
+* The text encoder retains the vision tower and layers 0–49 through the requested hidden state.
+* The VAEs use the H3 layout with latent statistics and folded audio weight norms.
+* The tokenizer is copied unchanged.
 """
 
 README = """---
@@ -612,11 +694,16 @@ tags:
 
 {bits}-bit affine (group size 64) conversion of {upstream} for
 [mlx-serve](https://github.com/ddalcu/mlx-serve), running natively on Apple
-Silicon. The DiT denoises video and stereo audio jointly in one packed sequence.
+Silicon.
 
 {blurb}
 
-Self-contained: weights, both VAEs and the tokenizer in one directory. Upstream
+{description}
+
+{license}
+"""
+
+DESCRIPTION = """Self-contained: weights, both VAEs and the tokenizer in one directory. Upstream
 splits these across `Comfy-Org/MiniMax-H3` (weights, no tokenizer) and
 `MiniMaxAI/MiniMax-H3` (tokenizer).
 
@@ -631,9 +718,9 @@ compute-bound at roughly 192,000 FLOPs per weight byte.
 
 These are MODIFIED files. The transformer and text encoder are quantized to
 {bits}-bit; see MODIFICATIONS.md for the full list. The VAEs and tokenizer are
-unmodified copies.
+unmodified copies."""
 
-## License
+VIDEO_LICENSE = """## License
 
 Powered by MiniMax H3. Licensed under the MiniMax H3 Community License
 Agreement -- see LICENSE and NOTICE, both included here.
@@ -683,6 +770,11 @@ def main():
                 # APFS copy-on-write clone: instant, no space; a real copy elsewhere.
                 if subprocess.run(["cp", "-c", os.path.join(reuse, fn), os.path.join(out, fn)]).returncode != 0:
                     shutil.copyfile(os.path.join(reuse, fn), os.path.join(out, fn))
+    realita = args.partition == "realita"
+    if realita:
+        CONFIG["sigma_shift_scales"]["video"] = 5.0
+    if realita and not args.reuse_from:
+        args.tokenizer = args.tokenizer or os.path.join(src, "processor")
     if not (args.tokenizer or args.reuse_from):
         raise SystemExit("--tokenizer or --reuse-from is required")
     if args.partition == "omni":
@@ -707,10 +799,10 @@ def main():
         CONFIG["lowrank_ranks"] = flash.ranks
 
     jobs = [
-        ("transformer", src if flash else os.path.join(src, part["dit_file"]) if args.partition == "omni"
+        ("transformer", src if flash else os.path.join(src, part["dit_file"]) if args.partition in ("omni", "realita")
          else f"{src}/diffusion_models/{part['dit_file']}",
          f"{out}/transformer.safetensors"),
-        ("text_encoder", f"{src}/text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors",
+        ("text_encoder", f"{src}/text_encoder" if realita else f"{src}/text_encoders/qwen3vl_32b_minimax_h3_bf16.safetensors",
          f"{out}/text_encoder.safetensors"),
     ]
     total = 0.0
@@ -725,7 +817,13 @@ def main():
         if not os.path.exists(s):
             raise SystemExit(f"missing source: {s}")
         print(f"[{label}] {s} -> {d}", flush=True)
-        total += convert_file(s, d, label, flash if label == "transformer" else None)
+        tensors = flash if label == "transformer" else None
+        if realita:
+            if label == "transformer":
+                tensors = fastvideo_dit(s, realita=True)
+            else:
+                tensors = realita_text_encoder(s)
+        total += convert_file(s, d, label, tensors)
 
     # VAEs are copied verbatim: 5.8 GB combined, and the visual decoder is the
     # component whose output IS the image — not where to spend quality.
@@ -735,6 +833,10 @@ def main():
     ):
         if os.path.exists(d):
             print(f"[{label}] exists, skipping", flush=True)
+        elif realita:
+            directory = os.path.join(src, "vae" if label == "video_vae" else label)
+            mx.save_safetensors(d, realita_vae(directory, label == "audio_vae"),
+                                metadata={"modification": "converted to mlx-serve H3 layout"})
         else:
             print(f"[{label}] copying", flush=True)
             shutil.copyfile(s, d)
@@ -745,7 +847,7 @@ def main():
         p = os.path.join(tok, fn)
         if os.path.exists(p):
             shutil.copyfile(p, os.path.join(out, fn))
-    lic_src = os.path.join(tok, "LICENSE")
+    lic_src = os.path.join(src if realita and not args.reuse_from else tok, "LICENSE")
     if not os.path.exists(lic_src):
         lic_src = os.path.normpath(os.path.join(os.path.dirname(tok.rstrip("/")), "..", "LICENSE"))
     if not os.path.exists(lic_src):
@@ -763,6 +865,9 @@ def main():
         f.write(NOTICE)
     def fill(t):
         return (t.replace("{quantized}", part.get("quantized", QUANTIZED))
+                 .replace("{components}", REALITA_COMPONENTS if realita else COMPONENTS)
+                 .replace("{description}", "See MODIFICATIONS.md for conversion details." if realita else DESCRIPTION)
+                 .replace("{license}", VIDEO_LICENSE)
                  .replace("{bits}", str(BITS))
                  .replace("{extra}", part.get("extra", ""))
 

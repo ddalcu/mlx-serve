@@ -63,6 +63,9 @@ final class PluginCatalogTests: XCTestCase {
     func testTheKitComesFromTheRunningReleasesAssets() {
         XCTAssertEqual(PluginCatalog.kitURL(version: "26.11.2")?.absoluteString,
                        "https://github.com/ddalcu/mlx-serve/releases/download/v26.11.2/mlx-serve-plugin-kit-26.11.2.tar.gz")
+        XCTAssertEqual(PluginCatalog.kitURL(version: "27.1.1-pre-release.1")?.absoluteString,
+                       "https://github.com/ddalcu/mlx-serve/releases/download/v27.1.1-pre-release.1/mlx-serve-plugin-kit-27.1.1-pre-release.1.tar.gz",
+                       "a pre-release carries its own kit")
         XCTAssertNil(PluginCatalog.kitURL(version: "26.11.2-dev"), "a version no release can carry asks for nothing")
     }
 

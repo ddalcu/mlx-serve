@@ -3,6 +3,7 @@
 const std = @import("std");
 const sdk_cache = @import("../../../sdk/kv/cache.zig");
 const mlx = @import("../../../mlx/ffi.zig");
+const expectBitEqual = @import("../../../mlx/ops.zig").expectBitEqual;
 const kv_quant = @import("../cache/kv_quant.zig");
 const KVQuantConfig = @import("../cache/kv_quant.zig").KVQuantConfig;
 const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
@@ -451,6 +452,48 @@ test "KVCache updateAffine returns quant triples so fused attention can engage" 
     try testing.expect(dv.v_triple_q.ctx != null);
     try testing.expectEqual(@as(u8, 8), dv.bits);
     try testing.expectEqual(@as(u32, 64), dv.group_size);
+}
+
+test "KVCache affine view: a mostly full buffer is dequantized whole, and every view keeps its rows' bytes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const Case = struct { bits: u8, heads: c_int, rows: c_int, max_seq: u32 = 0, whole: bool };
+    // The buffer holds 256 rows: 200 fill it past two thirds, 100 do not; one head's view is contiguous already.
+    for ([_]Case{
+        .{ .bits = 8, .heads = 4, .rows = 200, .whole = true },
+        .{ .bits = 4, .heads = 4, .rows = 200, .whole = true },
+        .{ .bits = 8, .heads = 4, .rows = 100, .whole = false },
+        .{ .bits = 8, .heads = 1, .rows = 200, .whole = false },
+        .{ .bits = 8, .heads = 4, .rows = 200, .max_seq = 180, .whole = false },
+    }) |c| {
+        var cache = try KVCache.initWithConfig(testing.allocator, 1, kv_quant.KVQuantConfig.affine(c.bits));
+        defer cache.deinit();
+        const widths = [2]c_int{ 64, 128 };
+        var kv: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+        defer for (kv) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (&kv, widths) |*a, w| try mlx.check(mlx.mlx_random_normal(a, &[_]c_int{ 1, c.heads, c.rows, w }, 4, .bfloat16, 0, 1, .{ .ctx = null }, s));
+        var updated = try cache.update(0, kv[0], kv[1], s, c.max_seq);
+        defer updated.deinit();
+        var read = try cache.denseView(0, s);
+        defer read.deinit();
+        const e = &cache.entries[0];
+        try testing.expectEqual(@as(usize, 256), KVCache.bufferCapacity(e.keys));
+        const want = [2]mlx.mlx_array{
+            try kv_quant.dequantizeAffine(s, e.key_view, e.key_scales_view, e.key_biases_view, 64, c.bits),
+            try kv_quant.dequantizeAffine(s, e.value_view, e.value_scales_view, e.value_biases_view, 64, c.bits),
+        };
+        defer for (want) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        for ([_]mlx.mlx_array{ updated.k, updated.v, read.k, read.v }, 0..) |got, i| {
+            try mlx.check(mlx.mlx_array_eval(got));
+            try expectBitEqual(got, want[i % 2]);
+            const rows: usize = if (c.whole) 256 else @intCast(mlx.getShape(got)[2]);
+            if (c.heads > 1) try testing.expectEqual(rows * @as(usize, @intCast(widths[i % 2])), mlx.mlx_array_strides(got)[1]);
+        }
+    }
 }
 
 test "KVCache affine quant hands attention the dtype it was fed" {
@@ -1844,4 +1887,119 @@ test "KVCache: two-segment shared-prefix update, truncate, snapshot, trimmedCopy
     try split.truncate(0, s);
     try testing.expect(!split.entries[0].initialized);
     try testing.expectEqual(@as(usize, 0), split.entries[0].prefix_len);
+}
+
+test "KVCache sym_i8 (gs=16): 4-buffer lifecycle, dtype preservation, snapshot/COW, compactRows, batched append, and lazy DenseKVView.dense" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const cfg = KVQuantConfig.symI8();
+
+    // 1. Update + 4-buffer invariant + asymmetric K/V (192/128) + dtype preservation.
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+        defer cache.deinit();
+
+        const k_sh = [_]c_int{ 1, 2, 4, 192 };
+        const v_sh = [_]c_int{ 1, 2, 4, 128 };
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        var v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v);
+        try mlx.check(mlx.mlx_ones(&k, &k_sh, 4, dt, s));
+        try mlx.check(mlx.mlx_ones(&v, &v_sh, 4, dt, s));
+
+        var dv = try cache.update(0, k, v, s, 0);
+        defer dv.deinit();
+        try testing.expect(dv.isSym8());
+        try testing.expect(dv.isQuant());
+        try testing.expect(!dv.has_quant_triple);
+        try testing.expect(dv.k_triple_biases.ctx == null);
+        try testing.expect(dv.v_triple_biases.ctx == null);
+        try testing.expectEqual(@as(u8, 8), dv.bits);
+        try testing.expectEqual(@as(u32, 16), dv.group_size);
+        try testing.expectEqual(dt, dv.dense_dtype);
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(dv.k));
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(dv.v));
+        try testing.expectEqual(@as(c_int, 48), mlx.getShape(dv.k_triple_q)[3]);
+        try testing.expectEqual(@as(c_int, 12), mlx.getShape(dv.k_triple_scales)[3]);
+        try testing.expectEqual(@as(c_int, 32), mlx.getShape(dv.v_triple_q)[3]);
+        try testing.expectEqual(@as(c_int, 8), mlx.getShape(dv.v_triple_scales)[3]);
+        try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(dv.k_triple_q));
+        try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(dv.k_triple_scales));
+        try testing.expect(cache.entries[0].keys_biases.ctx == null);
+        try testing.expect(cache.entries[0].values_biases.ctx == null);
+        try testing.expect(cache.residentBytes() > 0);
+        cache.evalState();
+
+        // Deferred DenseKVView.dense(s) path materializes lazily on demand.
+        var deferred: DenseKVView = .{
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .owned = false,
+            .k_triple_q = dv.k_triple_q,
+            .k_triple_scales = dv.k_triple_scales,
+            .v_triple_q = dv.v_triple_q,
+            .v_triple_scales = dv.v_triple_scales,
+            .scheme = .sym_i8,
+            .dense_dtype = dt,
+            .bits = 8,
+            .group_size = 16,
+        };
+        defer deferred.deinit();
+        const mat = try deferred.dense(s);
+        try testing.expect(deferred.owned);
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(mat.k));
+        try testing.expectEqual(dt, mlx.mlx_array_dtype(mat.v));
+        try mlx.check(mlx.mlx_array_eval(mat.k));
+        try mlx.check(mlx.mlx_array_eval(mat.v));
+    }
+
+    // 2. Snapshot / restore / COW / trimmedCopy / compactRows / truncate / appendBatched.
+    var cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer cache.deinit();
+    const k0 = try kvAppendPacked(1, 14, 0x1111, s);
+    defer _ = mlx.mlx_array_free(k0);
+    const v0 = try kvAppendPacked(1, 14, 0x2222, s);
+    defer _ = mlx.mlx_array_free(v0);
+    {
+        var dv = try cache.update(0, k0, v0, s, 0);
+        dv.deinit();
+    }
+    var snap = try cache.snapshot();
+    defer snap.deinit();
+    try testing.expect(snap.bytes() > 0);
+    try testing.expect(snap.entries[0].keys_biases.ctx == null);
+
+    var trimmed = try snap.trimmedCopy(6, s);
+    defer trimmed.deinit();
+    try testing.expectEqual(@as(usize, 6), trimmed.entries[0].offset);
+    try testing.expectEqual(@as(c_int, 6), mlx.getShape(trimmed.entries[0].keys_scales)[2]);
+    try testing.expect(trimmed.entries[0].keys_biases.ctx == null);
+
+    var restored = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer restored.deinit();
+    try restored.restore(&snap);
+    try restored.compactRows(6, &.{ 2, 5 }, s);
+    try restored.truncate(9, s);
+    try testing.expectEqual(@as(usize, 9), restored.entries[0].offset);
+    try testing.expect(restored.entries[0].keys_biases.ctx == null);
+
+    // Batched append across 2 slots matches per-slot update.
+    var b0 = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer b0.deinit();
+    var b1 = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer b1.deinit();
+    const sk = try kvAppendPacked(2, 1, 0x3333, s);
+    defer _ = mlx.mlx_array_free(sk);
+    const sv = try kvAppendPacked(2, 1, 0x4444, s);
+    defer _ = mlx.mlx_array_free(sv);
+    try KVCache.appendBatched(sk, sv, &.{ &b0, &b1 }, 0, s, 0, cfg);
+    try testing.expectEqual(@as(usize, 1), b0.entries[0].offset);
+    try testing.expectEqual(@as(usize, 1), b1.entries[0].offset);
+    try testing.expect(b0.entries[0].keys_biases.ctx == null);
+    var b0v = try b0.denseView(0, s);
+    defer b0v.deinit();
+    try testing.expect(b0v.isSym8());
+    try mlx.check(mlx.mlx_array_eval(b0v.k));
+    try mlx.check(mlx.mlx_array_eval(b0v.v));
 }

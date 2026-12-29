@@ -43,7 +43,7 @@ const Engine = struct {
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     const io = std.Io.Threaded.global_single_threaded.io();
     const staged = config.staged(ctx.dir, ctx.machine orelse &abi.Machine{});
-    const m = qi.Engine.loadOn(io, gpa, ctx.model_dir.slice(), staged, .{ .ctx = ctx.stream.ctx }) catch |err| {
+    const m = qi.Engine.loadOn(io, gpa, ctx.model_dir.slice(), staged, .{ .ctx = ctx.stream.ctx }, config.fp8(ctx.dir, ctx.machine orelse &.{})) catch |err| {
         out.* = job.failure(err, "qwen_image: the pack does not load");
         return null;
     };

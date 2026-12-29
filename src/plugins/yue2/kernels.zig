@@ -264,7 +264,7 @@ const testing = std.testing;
 const ops = @import("../../mlx/ops.zig");
 
 test "yue2 qkvRope: batched offsets (B=2, L=1) and canvas (B=1, L=37, offset=500) match MLX rmsNorm + rope" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var g = ops.Graph.init(testing.allocator, s);

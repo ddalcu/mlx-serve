@@ -221,7 +221,7 @@ struct GgufQuant: Identifiable, Equatable, Hashable {
     /// The key that folds a split quant's shards together: the path with its
     /// `-NNNNN-of-MMMMM.gguf` suffix stripped. A non-split path keys on itself,
     /// so each single-file quant is its own group.
-    private static func shardGroupKey(_ path: String) -> String {
+    static func shardGroupKey(_ path: String) -> String {
         if let r = path.range(of: "-[0-9]+-of-[0-9]+\\.gguf$", options: [.regularExpression, .caseInsensitive]) {
             return String(path[path.startIndex..<r.lowerBound])
         }

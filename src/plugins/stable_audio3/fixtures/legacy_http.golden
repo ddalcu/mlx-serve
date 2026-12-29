@@ -1,83 +1,73 @@
-== speech 0 231 33fef3e31d6b087c3ce5d72585594c04009c8b171b6bb783ea51d6dbdfa9485b
+== speech 0 199 04e3a9046719d69454b8e22ec74f7a78d97387cd307a0aceb5eaf6752083acd6
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 105
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations"}}
-== speech 1 231 33fef3e31d6b087c3ce5d72585594c04009c8b171b6bb783ea51d6dbdfa9485b
+== speech 1 199 04e3a9046719d69454b8e22ec74f7a78d97387cd307a0aceb5eaf6752083acd6
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 105
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations"}}
-== speech 2 231 33fef3e31d6b087c3ce5d72585594c04009c8b171b6bb783ea51d6dbdfa9485b
+== speech 2 199 04e3a9046719d69454b8e22ec74f7a78d97387cd307a0aceb5eaf6752083acd6
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 105
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations"}}
-== speech 3 231 33fef3e31d6b087c3ce5d72585594c04009c8b171b6bb783ea51d6dbdfa9485b
+== speech 3 199 04e3a9046719d69454b8e22ec74f7a78d97387cd307a0aceb5eaf6752083acd6
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 105
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations"}}
-== music 0 231 33fef3e31d6b087c3ce5d72585594c04009c8b171b6bb783ea51d6dbdfa9485b
+== music 0 199 04e3a9046719d69454b8e22ec74f7a78d97387cd307a0aceb5eaf6752083acd6
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 105
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations"}}
-== music 1 231 33fef3e31d6b087c3ce5d72585594c04009c8b171b6bb783ea51d6dbdfa9485b
+== music 1 199 04e3a9046719d69454b8e22ec74f7a78d97387cd307a0aceb5eaf6752083acd6
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 105
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations"}}
-== music 2 231 33fef3e31d6b087c3ce5d72585594c04009c8b171b6bb783ea51d6dbdfa9485b
+== music 2 199 04e3a9046719d69454b8e22ec74f7a78d97387cd307a0aceb5eaf6752083acd6
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 105
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations"}}
-== music 3 231 33fef3e31d6b087c3ce5d72585594c04009c8b171b6bb783ea51d6dbdfa9485b
+== music 3 199 04e3a9046719d69454b8e22ec74f7a78d97387cd307a0aceb5eaf6752083acd6
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 105
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a text-to-audio generator; POST /v1/audio/sound-generations"}}
-== sound 0 176563 56494909e50e0b4ae7e53c4d4dd833fe97cee91ba55d4584068181da304d6418
-== sound 1 235757 c40859ef916a6fd96d5a4603b998068886f43eb18130b08e7c834f90d439667f
-== sound 2 185 1c46ed016e032d1e7a2b51d149ee1c5b39fbb402b5b02c8aabc7aeec30f125ae
+== sound 0 176531 c991bdab370a2ea5376d65872036a2f667f34046b8c5a61c1324374d96303237
+== sound 1 235725 2f2d1c4a539e1b227b1cf12e6e9840edd44ea9285140beefec8ec5d179feb958
+== sound 2 153 91d7f6b539d4c267c3c04f0774f76b4becffca40ade8f18ff0a138c21955307f
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 60
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"'steps' must be an integer in [1,50]"}}
-== sound 3 194 f63e1f9c78342acf6db27fb8d351d31729399d404f39b9a7090f5455ddc08411
+== sound 3 162 7e096a1d9fc4e8ec35a845266d0929d97f4b2b64fa01d36a7a07706eda198f67
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 69
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"missing 'prompt' (a description of the sound)"}}
 == row 696 d97ed0afba45b61a37bb9c84a05d8567dbefc90519c0715960be1dc1682ac23d

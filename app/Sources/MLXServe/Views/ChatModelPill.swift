@@ -18,6 +18,7 @@ struct ChatModelPill: View {
     var compact: Bool = false
 
     @EnvironmentObject private var downloads: DownloadManager
+    @State private var settingsRequest: ModelSettingsRequest?
 
     /// Hard cap on the name's width. The pill's size is what keeps it safe in
     /// the toolbar, so this is a contract, not a nicety.
@@ -138,6 +139,9 @@ struct ChatModelPill: View {
                         .frame(maxWidth: compact ? Self.compactNameWidth : Self.maxNameWidth,
                                alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
+                    if server.lanChatModelId == nil, server.chatGLP != nil {
+                        Text(verbatim: "+glp").font(.app(.caption, weight: .semibold))
+                    }
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.app(.caption2, weight: .semibold))
                         .foregroundStyle(.secondary)
@@ -194,7 +198,16 @@ struct ChatModelPill: View {
         .fixedSize()
         // The palette's ONE presentation (⌘L lands here too): a popover, so a click outside closes it.
         .popover(isPresented: $appState.modelPalettePresented) {
-            ModelPaletteSheet()
+            ModelPaletteSheet(onOpenSettings: { req in
+                appState.modelPalettePresented = false
+                settingsRequest = req
+            })
+                .environmentObject(appState)
+                .environmentObject(server)
+                .environmentObject(downloads)
+        }
+        .sheet(item: $settingsRequest) { req in
+            ModelSettingsSheet(request: req)
                 .environmentObject(appState)
                 .environmentObject(server)
                 .environmentObject(downloads)

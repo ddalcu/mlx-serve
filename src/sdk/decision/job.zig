@@ -79,7 +79,7 @@ pub fn refusal(req: *const abi.Request, l: Limits, err: anyerror, comptime error
 /// A decision plugin answering one request at a time. `B` is the backend:
 /// `Engine` (`load(io, a, dir, s)`, `deinit`, `parseQuestions`), `Questions`, `Extra` with `prepare(e, a, body)` /
 /// `freeExtra(a, extra)` (what a request carries beside its questions), `predict(e, a, model_id, body, qs, extra,
-/// max_input_tokens)`, `refusal(req, limits, err)`, and `pre` for `parse`.
+/// &limits)`, `refusal(req, limits, err)`, and `pre` for `parse`. A refusal sees the limits used by that prediction.
 pub fn Single(comptime name: []const u8, comptime B: type) type {
     return struct {
         const gpa = std.heap.c_allocator;
@@ -132,7 +132,8 @@ pub fn Single(comptime name: []const u8, comptime B: type) type {
             defer qs.deinit(gpa);
             const p = job.progressOf(progress);
             if (p.boundary()) return job.client_left;
-            const out = B.predict(self.e, gpa, r.model_id.slice(), &body, &qs, extra, self.limits.max_input_tokens) catch |err| return B.refusal(r, self.limits, err);
+            var limits = self.limits;
+            const out = B.predict(self.e, gpa, r.model_id.slice(), &body, &qs, extra, &limits) catch |err| return B.refusal(r, limits, err);
             p.emit("decide", 1, 1);
             gpa.free(self.answer);
             self.answer = out;

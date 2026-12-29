@@ -22,6 +22,7 @@ const model_mod = @import("../../sdk/config/model.zig");
 const transformer_mod = @import("../../engines/mlx/transformer.zig");
 const cache_mod = @import("../../engines/mlx/kv/cache.zig");
 const params_mod = @import("../../sdk/quant/params.zig");
+const quant_block = @import("../../sdk/quant/block.zig");
 
 const Weights = model_mod.Weights;
 const ModelConfig = model_mod.ModelConfig;
@@ -409,6 +410,11 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
     if (!is_supported_drafter) {
         log.err("[drafter] unsupported drafter model_type='{s}' (expected one of: gemma4_assistant, gemma4_unified_assistant)\n", .{model_type});
         return error.UnsupportedDrafterArch;
+    }
+    if (try quant_block.refusal(allocator, content, &.{}, quant_block.affine_builtins, null)) |r| {
+        defer allocator.free(r.name);
+        log.err("[drafter] unsupported drafter quantization '{s}': Gemma 4 assistant drafters load dense or affine quantization only\n", .{r.name});
+        return error.UnsupportedDrafterQuant;
     }
 
     const backbone = if (root.get("backbone_hidden_size")) |v| @as(u32, @intCast(v.integer)) else 0;
@@ -979,7 +985,7 @@ fn buildSwaMask(
     s: mlx.mlx_stream,
 ) !?mlx.mlx_array {
     // Skip when KV fits entirely inside the bidirectional window for the query.
-    if (kv_len <= window and query_offset + 1 <= kv_len + window) return null;
+    if (kv_len <= window and query_offset < window) return null;
 
     // q_idx = query_offset (scalar); k_idx = arange(kv_len)
     var k_idx = mlx.mlx_array_new();
@@ -1150,10 +1156,12 @@ fn layerForward(
     defer if (mask_owned) |m| {
         _ = mlx.mlx_array_free(m);
     };
+    // The view's row 0 is not position 0 behind a sliding ring or a window-sized read span.
+    const query_row = rope_offset - (@as(c_int, @intCast(tgt_entry.offset)) - kv_len);
     mask_owned = if (layer.layer_type == .sliding_attention)
-        try buildSwaMask(rope_offset, kv_len, @intCast(self.config.sliding_window), s)
+        try buildSwaMask(query_row, kv_len, @intCast(self.config.sliding_window), s)
     else
-        try buildFullMask(rope_offset, kv_len, s);
+        try buildFullMask(query_row, kv_len, s);
 
     // SDPA
     const scale: f32 = 1.0; // Gemma 4 uses scale=1.0 (q_norm absorbs it)
@@ -1877,4 +1885,26 @@ test "recommendedBlockSize per-target table (Gemma 4 family)" {
     c_other.model_type = "qwen3";
     c_other.num_hidden_layers = 60;
     try testing.expectEqual(DEFAULT_BLOCK_SIZE, recommendedBlockSize(&c_other));
+}
+
+test "drafter: unsupported quant blocks are refused at config parse" {
+    const a = testing.allocator;
+    const base =
+        \\{"model_type":"gemma4_assistant","backbone_hidden_size":2560,
+        \\"text_config":{"hidden_size":256,"num_hidden_layers":1,"num_attention_heads":4,
+        \\"head_dim":64,"vocab_size":1024,"rms_norm_eps":1e-6,"layer_types":["full_attention"]}}
+    ;
+    const prefix = base[0 .. base.len - 1];
+    inline for (.{
+        ",\"quantization_config\":{\"quant_method\":\"modelopt_fp4\"}}",
+        ",\"quantization\":{\"bits\":4,\"group_size\":16,\"mode\":\"nvfp4\"}}",
+    }) |suffix| {
+        const raw = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix, suffix });
+        defer a.free(raw);
+        try testing.expectError(error.UnsupportedDrafterQuant, parseConfigFromJson(a, raw));
+    }
+    const ok = try std.fmt.allocPrint(a, "{s},\"quantization\":{{\"bits\":4,\"group_size\":64,\"mode\":\"affine\"}}}}", .{prefix});
+    defer a.free(ok);
+    var cfg = try parseConfigFromJson(a, ok);
+    defer cfg.deinit(a);
 }

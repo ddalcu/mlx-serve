@@ -1,8 +1,10 @@
-//! A streamed spoken reply on `/v1/chat/completions`: OpenAI's `delta.audio`, the text as `transcript` deltas (the
-//! frame slots and mode markers are not text) and the speech as 16-bit PCM `data` deltas as the codec makes it final.
+//! Speech streamed as the codec makes it final. A spoken reply on `/v1/chat/completions` goes out as OpenAI's
+//! `delta.audio` (the text as `transcript` deltas: frame slots and mode markers are not text), `/v1/audio/speech` as
+//! `Live` sends it.
 
 const auth = @import("../http/auth.zig");
 const std = @import("std");
+const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const request_mod = @import("../../sdk/request/request.zig");
@@ -19,6 +21,8 @@ const format = @import("format.zig");
 const respond = @import("../http/respond.zig");
 const sendSSEUsageChunk = @import("../http/sse.zig").sendSSEUsageChunk;
 const sendStreamKeepalive = @import("../http/sse.zig").sendStreamKeepalive;
+const sse_headers = @import("../media_jobs/sse.zig").headers;
+const gen = @import("../media_jobs/gen.zig");
 const slotFailure = @import("../http/errors.zig").slotFailure;
 const decodeTokens = @import("tokenize.zig").decodeTokens;
 const pipeline = @import("../chat/tools/pipeline.zig");
@@ -41,6 +45,7 @@ pub fn handle(
     allow_parallel_tools: bool,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     cache_key: u64,
     mrope: MropeData,
     tokenize_ns: u64,
@@ -76,7 +81,9 @@ pub fn handle(
         .kv_attn_fused = false,
         .vision_embeddings = vision_embeddings,
         .media = media,
+        .engine_media = engine_media,
         .cache_key = cache_key,
+        .cache_group = stream.cache_group,
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,
@@ -190,14 +197,45 @@ fn sendTranscript(a: std.mem.Allocator, stream: *Conn, id: i64, audio_id: speech
     return end;
 }
 
+/// A copy of the samples the codec made final past `sent`.
+fn freshSamples(a: std.mem.Allocator, s: anytype, sent: usize) ![]f32 {
+    s.out_mu.lockUncancelable(s.io);
+    defer s.out_mu.unlock(s.io);
+    return a.dupe(f32, s.audio_samples.items[@min(sent, s.audio_samples.items.len)..]);
+}
+
+/// `/v1/audio/speech` with `stream`: SSE `audio` events, or a raw chunked PCM body. The head goes out with the first
+/// samples, so a request that fails before them is still a plain HTTP error.
+pub const Live = struct {
+    conn: *Conn,
+    sse: bool,
+    sent: usize = 0,
+    began: bool = false,
+
+    pub fn begin(l: *Live) !void {
+        if (l.began) return;
+        l.began = true;
+        if (l.sse) {
+            try l.conn.writeAll(sse_headers);
+            l.conn.sse_headers_sent = true;
+        } else try l.conn.writeAll(gen.PCM_STREAM_HEAD);
+    }
+
+    pub fn send(l: *Live, a: std.mem.Allocator, s: anytype) !void {
+        const fresh = try freshSamples(a, s, l.sent);
+        defer a.free(fresh);
+        if (fresh.len == 0) return;
+        const pcm = try speech_api.pcm16(a, fresh);
+        defer a.free(pcm);
+        try l.begin();
+        try gen.sendAudioFrame(a, l.conn, l.sse, s.sample_rate, pcm);
+        l.sent += fresh.len;
+    }
+};
+
 /// The samples the codec made final past `sent`, as one base64 16-bit PCM delta.
 fn sendAudio(a: std.mem.Allocator, stream: *Conn, s: anytype, id: i64, audio_id: speech_api.Id, created: i64, model: []const u8, sent: usize) !usize {
-    s.out_mu.lockUncancelable(s.io);
-    const fresh = a.dupe(f32, s.audio_samples.items[@min(sent, s.audio_samples.items.len)..]) catch |e| {
-        s.out_mu.unlock(s.io);
-        return e;
-    };
-    s.out_mu.unlock(s.io);
+    const fresh = try freshSamples(a, s, sent);
     defer a.free(fresh);
     if (fresh.len == 0) return sent;
     const data = try speech_api.encode(a, fresh, 0, .pcm16);

@@ -8,7 +8,7 @@ You only need this if you're hacking on mlx-serve. To just use it, grab [the app
 
 - macOS 26.2+ with Apple Silicon (M1/M2/M3/M4/M5) — the bundled MLX is built at deployment target 26.2 so the M5 neural-accelerator (NAX) kernels ship enabled
 - Xcode 26.2+ with the Metal Toolchain component — mlx + mlx-c are pinned submodules compiled by `scripts/build-mlx.sh`, not brew packages, so the NAX kernels the brew bottle silently omits are included. Xcode 26 ships the Metal compiler as a separate download, so if `xcrun -sdk macosx metal --version` fails, run `xcodebuild -downloadComponent MetalToolchain` first
-- cmake and libwebp: `brew bundle install --file=Brewfile` from the repo root. cmake builds the mlx submodules, webp decodes images in the vision pipeline (`webp >= 1.6.0`, checked at build time)
+- cmake: `brew bundle install --file=Brewfile` from the repo root. cmake builds the mlx submodules
 - [Zig 0.17](https://ziglang.org/download/) — staged automatically by `./scripts/fetch-zig.sh` into `.zig-toolchain/`
 
 ## App + server
@@ -34,6 +34,14 @@ export PATH="$PWD/.zig-toolchain:$PATH"
 zig build -Doptimize=ReleaseFast                     # always ReleaseFast; Debug is 2-4x slower
 ```
 
+To identify a benchmark build, save the first line of `./zig-out/bin/mlx-serve --version` or the server startup log.
+For example, a source build can print `mlx-serve 26.12.6 (source 4f67fcb94eb7) (fast)` while `/props` reports
+`server_version` as `26.12.6`. The revision gets `-dirty` for tracked edits or `-unknown` if Git cannot check for edits.
+
+A direct Zig build uses the nearest reachable release tag (`vYY.M.N`). A shallow checkout without a reachable
+tag falls back to `app/Info.plist`, which can lag behind the latest release. A source archive without Git metadata
+shows `(source)`. An explicit `-Dversion=<version>` takes precedence and omits the source label.
+
 ### Incremental builds on macOS
 
 Run `zig build check` for a type check of the server and tests without LLVM code generation.
@@ -48,13 +56,13 @@ Use `-Dunits=false` to compare with a single compilation unit.
 
 ## Linux and Windows (NVIDIA)
 
-Every release attaches `mlx-serve-linux-x64-cuda13.tar.gz` (RTX 20 to 50 series) and `mlx-serve-linux-arm64-cuda13.tar.gz` (GH200, Jetson Thor, DGX Spark). They need an NVIDIA driver 580 or newer, the CUDA 13 toolkit, cuDNN 9, OpenBLAS/LAPACKE, libwebp and the Avahi dns_sd compat library. Unpack into an empty folder (the tarball has no top-level directory) and run `zig-out/bin/mlx-serve`; it finds its libraries next to itself.
+Every release attaches `mlx-serve-linux-x64-cuda13.tar.gz` (RTX 20 to 50 series) and `mlx-serve-linux-arm64-cuda13.tar.gz` (GH200, Jetson Thor, DGX Spark). They need an NVIDIA driver 580 or newer, the CUDA 13 toolkit, cuDNN 9, OpenBLAS/LAPACKE and the Avahi dns_sd compat library. Unpack into an empty folder (the tarball has no top-level directory) and run `zig-out/bin/mlx-serve`; it finds its libraries next to itself.
 
 To build on Linux, run `./scripts/build-linux.sh` from a fresh checkout. On Windows, `powershell -File scripts\build-windows.ps1` builds `mlx-serve.exe` into `dist\mlx-serve-windows-x64.zip`; it needs the Visual Studio 2022 C++ tools, CMake, Ninja, Git, the CUDA 13.0 toolkit and cuDNN 9, and running it needs an NVIDIA driver with CUDA 13 and cuDNN 9. Kernels, per-device defaults and memory: [CUDA.md](CUDA.md).
 
 ## Hermetic tests (Linux too)
 
-The per-step preview encoder (`src/sdk/media/preview.zig` + `src/sdk/media/jpeg.zig` + `src/sdk/media/latent_rgb.zig`) links no MLX and no Homebrew webp, so any machine, a Linux Cloud Agent included, can build and run it with no GPU:
+The per-step preview encoder (`src/sdk/media/preview.zig` + `src/sdk/media/jpeg.zig` + `src/sdk/media/latent_rgb.zig`) links no MLX, so any machine, a Linux Cloud Agent included, can build and run it with no GPU:
 
 ```bash
 ./scripts/fetch-zig.sh

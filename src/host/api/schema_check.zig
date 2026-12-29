@@ -7,7 +7,6 @@ const json_schema = @import("../../sdk/grammar/json_schema.zig");
 pub fn grammarSchemaError(allocator: std.mem.Allocator, schema: std.json.Value) ?[]const u8 {
     var parsed = json_schema.parse(allocator, schema) catch |err| return switch (err) {
         error.UnsupportedConstruct => "JSON schema cannot be enforced (UnsupportedConstruct): an unknown type, tuple items or another construct the grammar does not support",
-        error.InvalidPattern => "JSON schema cannot be enforced (InvalidPattern): a pattern the grammar's regex engine does not compile",
         error.InvalidSchema => "JSON schema is invalid (InvalidSchema)",
         error.OutOfMemory => null,
     };
@@ -24,7 +23,7 @@ fn check(src: []const u8) !?[]const u8 {
 test "schema check: schemas the grammar rejects get a named message, valid ones pass" {
     try std.testing.expect((try check("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"strng\"}},\"required\":[\"a\"]}")) != null);
     try std.testing.expect((try check("{\"type\":\"array\",\"items\":[{\"type\":\"string\"},{\"type\":\"integer\"}]}")) != null);
-    try std.testing.expect((try check("{\"type\":\"string\",\"pattern\":\"(?<=x)y\"}")) != null);
+    try std.testing.expect((try check("{\"type\":\"string\",\"pattern\":\"(?<=x)y\"}")) == null);
     try std.testing.expect((try check("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":\"a\"}")) != null);
     try std.testing.expect((try check("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"]}")) == null);
 }

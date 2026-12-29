@@ -28,6 +28,10 @@ zig-out/
 /lib/sushi/
 /lib/sushi
 
+# Splash's native engine binary + metallibs, staged by scripts/stage-splash.sh (not vendored)
+/lib/splash/
+/lib/splash
+
 # mlx + mlx-c, built from the pinned submodules by scripts/build-mlx.sh
 # (lib/mlx-src + lib/mlxc-src are the vendored sources; these are outputs)
 /lib/mlx/

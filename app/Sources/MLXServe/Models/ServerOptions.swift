@@ -12,26 +12,38 @@ enum VoiceEngine: String, Codable, CaseIterable, Sendable {
     case clone
     /// Kokoro-82M with a built-in or blended voice.
     case kokoro
+    case phonon
     /// LFM3-Audio / Omni's own voices (19 languages, female and male).
     case lfm3
+    case customTTS = "custom"
 
     /// What Settings and an agent's voice menu offer. `.system` stays for saved agents and as the fallback that keeps
     /// a failed synthesis from going silent; a saved global `.system` reads as Kokoro.
-    static let selectable: [VoiceEngine] = [.clone, .kokoro, .lfm3]
+    static let selectable: [VoiceEngine] = [.clone, .kokoro, .lfm3, .phonon, .customTTS]
 
     var label: String {
         switch self {
         case .system: return "System voice"
         case .clone: return "My cloned voice"
         case .kokoro: return "Kokoro (fast, built-in voices)"
+        case .phonon: return "Phonon (English)"
+        case .customTTS: return "Custom TTS"
         case .lfm3: return "LFM3 (19 languages)"
         }
     }
 }
 
+struct CustomVoice: Codable, Equatable, Hashable, Sendable {
+    var model: String
+    var voice = ""
+    var instructions = ""
+    var language = ""
+    var seed: UInt64?
+}
+
 struct ServerOptions: Codable, Equatable {
     // MARK: Server-launch flags (require restart)
-    var host: String = "0.0.0.0"
+    var host: String = "127.0.0.1"
     var port: UInt16 = 11234
     var ctxSize: Int = 0                // 0 = Auto (memory-bounded safe ceiling, capped at model max)
     var noVision: Bool = false
@@ -62,6 +74,8 @@ struct ServerOptions: Codable, Equatable {
     var apiKeyStrictActive: Bool {
         apiKeyStrict && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+    /// `--allow-origins`: web pages outside this Mac that may call the server from a browser.
+    var allowOrigins: String = ""
     /// Tool-call argument auto-correct (`--no-tool-autocorrect` disables). When
     /// true (default, mirrors the server's `g_tool_autocorrect`), parsed
     /// tool-call arguments are coerced to the types the tool schema declares
@@ -106,7 +120,9 @@ struct ServerOptions: Codable, Equatable {
     // Speculative decoding (server-launch flags)
     var enablePLD: Bool = true          // --pld is default-on now (CLI flips with --no-pld)
     var pldDraftLen: Int = 5
+    static let pldDraftLenRange = 1...16
     var pldKeyLen: Int = 3
+    static let pldKeyLenRange = 1...8
 
     /// Native multi-token prediction (Qwen 3.5/3.6 checkpoints that ship a
     /// trained `mtp/` sidecar head). Default ON, mirroring the server — the head
@@ -117,6 +133,7 @@ struct ServerOptions: Codable, Equatable {
     /// flag so the server tunes depth from measured acceptance. An explicit
     /// value emits `--mtp-max-depth`; the planner may choose a lower depth.
     var mtpDepth: Int = 0
+    static let mtpDepthRange = 1...6
     /// Decode attention requant, TRI-STATE: nil = the server's own default
     /// (laguna-class dense attention requants ON, DeepSeek-V4's comp_in
     /// requant stays dense — its characterization found answer movement, so
@@ -133,6 +150,22 @@ struct ServerOptions: Codable, Equatable {
     /// fit-gate still applies and disables with a log when the box can't hold
     /// trunk + stages + headroom). Off, matching the server default.
     var enableDSpark: Bool = false
+    /// `--recall`: persistent token-id record for cross-request speculative drafting.
+    var enableRecall: Bool = false
+    static let defaultRecallGiB: Double = 0.0625
+    static let recallGiBPresets: [Double] = [0.0625, 0.125, 0.25, 0.5, 1, 2, 4, 8]
+    static func isValidRecallGiB(_ gib: Double) -> Bool {
+        gib.isFinite && (0.001...65_536).contains(gib)
+    }
+    var recallGiB: Double = ServerOptions.defaultRecallGiB
+    /// `--recall-shared`: allow non-loopback and API-key clients to read and write the record.
+    var recallShared: Bool = false
+    var effectiveRecallGiB: Double {
+        (enableRecall && Self.isValidRecallGiB(recallGiB)) ? recallGiB : Self.defaultRecallGiB
+    }
+    var recallSharedActive: Bool {
+        enableRecall && recallShared
+    }
     /// `--ane-prefill`. Neural Engine prefill offload: part of every long
     /// prompt's prefill (dense MLP rows + GatedDeltaNet input projections on
     /// Qwen 3.5-family models) runs on the ANE in parallel with the GPU.
@@ -163,11 +196,14 @@ struct ServerOptions: Codable, Equatable {
     /// `--ane-slots`: requests each Neural Engine model runs at once. Slots share the weights and
     /// the engines, so they split one stream's speed; each adds its own KV and state.
     var aneSlots: Int = 1
+    static let aneSlotsRange = 1...4
 
     // Performance (server-launch flags)
     /// Sizes the queue and limits admission during prefill. Decode batches independently.
     var maxConcurrent: Int = 1
     static let concurrentRequestRange = 1...64
+    /// `--no-batched-decode` when false: decode one request at a time per model.
+    var batchedDecode: Bool = true
     /// KV-cache quantization scheme. `off` = dense bf16. `int4` / `int8` apply
     /// affine quant.
     var kvQuant: KVQuant = .off
@@ -212,6 +248,7 @@ struct ServerOptions: Codable, Equatable {
     /// oldest gets evicted. Set to 1 to keep exactly one model loaded at a
     /// time — every switch unloads the previous model first.
     var maxResidentModels: Int = 3
+    static let maxResidentModelsRange = 1...8
     /// Idle-eviction window (`--idle-evict-secs`), in seconds. 0 = off, the
     /// server's own default. The registry unloads a model that has served
     /// nothing for this long; the next request pays a cold load. Seconds off a
@@ -229,6 +266,9 @@ struct ServerOptions: Codable, Equatable {
     var osReserveGiB: Int? = nil
 
     // MARK: Engines
+    /// Splash Metal 4 + DFlash2 engine on M3+ / macOS 26.4+. Default ON, mirroring
+    /// main.zig (`launch().splash = true`); emits `--no-splash` only when turned off.
+    var enableSplash: Bool = true
     /// `--mlx-gguf`. EXPERIMENTAL: lib/mlx-serve-gguf claims the `.gguf` files
     /// it can serve on MLX itself; the rest still go to llama.cpp. Off,
     /// mirroring main.zig `mlx_gguf_enabled = false`.
@@ -247,20 +287,25 @@ struct ServerOptions: Codable, Equatable {
     /// `toCLIArgs` omits the flag at this value, so a mismatch would silently
     /// run the server's default instead.
     var llamaCacheEntries: Int = 4
+    static let llamaCacheEntriesRange = 1...8
     /// Draft tokens per MTP round for a GGUF with an MTP head (its own, or an
     /// `mtp-*.gguf` beside it); 0 = off. Default 2 mirrors `LlamaSettings.mtp_drafts`.
     var llamaMtpDrafts: Int = 2
+    static let llamaMtpDraftsRange = 0...8
     /// llama.cpp prefill batch in tokens; 0 = libllama's default (512).
     var llamaUbatch: Int = 0
+    static let llamaUbatchPresets = [1024, 2048, 4096]
 
     // MARK: All engines
     /// Per-LoadedModel LRU cache of chat-template render + tokenize
     /// results. Applies to MLX and llama.cpp — same handler
     /// boundary on every path. 0 disables.
     var tokenizeCacheEntries: Int = 4
+    static let tokenizeCacheEntriesRange = 0...32
     /// `--prefill-chunk` (MLX): the widest prefill chunk in tokens, a ceiling the
     /// model's own cap still applies below. 0 = the server sizes it for this Mac (flag absent).
     var prefillChunk: Int = 0
+    static let prefillChunkPresets = [1024, 2048, 4096, 8192, 16384, 32768]
 
     // MARK: Per-request defaults (apply immediately, no restart)
     // 16384, not 4096: a thinking trace + agentic/code answer routinely blew
@@ -346,6 +391,7 @@ struct ServerOptions: Codable, Equatable {
     /// wrong one is a named 400 server-side, so the engine choice decides which
     /// field is sent rather than both being attempted.
     var voiceEngine: VoiceEngine = .kokoro
+    var customVoice = CustomVoice(model: "")
     /// Which Kokoro voice to speak with. A comma-separated list BLENDS voices
     /// (`"af_bella,af_sky"`) — the reference's own convention, passed through
     /// verbatim.
@@ -357,6 +403,11 @@ struct ServerOptions: Codable, Equatable {
     /// `WakeWord.normalizePhrase` (blank → default). App-side like the other
     /// voice fields — never a server-launch flag.
     var wakePhrase: String = WakeWord.defaultPhrase
+    /// Plays the soft loading cue while voice mode waits on the model or a tool call (app-side, live).
+    var thinkingSound: Bool = true
+    static let voiceSilenceRange = 0.5...5.0
+    static let defaultVoiceSilenceTimeout: TimeInterval = 1.1
+    var voiceSilenceTimeout = Self.defaultVoiceSilenceTimeout
 
     // MARK: Transcribe (app-level, like the voice fields: never a launch flag)
     /// The chat model that writes a tray transcript's notes: a model path, ""
@@ -366,6 +417,7 @@ struct ServerOptions: Codable, Equatable {
     /// What turns speech into words: the Qwen3-ASR pack with its aligner and diarizer, or Nemotron 3.5 Transcribe
     /// alone (it times and tells speakers apart itself, and writes the notes).
     var transcribeEngine: TranscribeEngine = .combo
+    var dictation = DictationOptions()
     enum TranscribeEngine: String, Codable, CaseIterable, Identifiable {
         case combo, nemotron
         var id: String { rawValue }
@@ -407,6 +459,7 @@ struct ServerOptions: Codable, Equatable {
         case off
         case int4 = "4"
         case int8 = "8"
+        case sym8 = "sym8gs16"
         var id: String { rawValue }
         /// CLI flag value (`--kv-quant <x>`); same string the server parses.
         var cliValue: String { rawValue }
@@ -415,6 +468,7 @@ struct ServerOptions: Codable, Equatable {
             case .off:    return "Off (dense bf16)"
             case .int4:   return "4-bit (≈4× smaller KV)"
             case .int8:   return "8-bit (≈2× smaller KV)"
+            case .sym8:   return "8-bit symmetric (≈2× smaller KV)"
             }
         }
     }
@@ -479,8 +533,8 @@ struct ServerOptions: Codable, Equatable {
         /// The agent (persona) the bot answers as; nil = none, i.e. the app's own
         /// settings and the three flags above verbatim.
         var agentId: UUID?
-        /// Telegram chat IDs allowed to use the bot. Empty = adopt the first
-        /// chat that messages (TOFU); the bridge appends the adopted id here.
+        /// Telegram chat IDs allowed to use the bot. Empty = adopt the chat that
+        /// sends the app's pairing code; the bridge appends its id here.
         var allowedChatIds: [Int64] = []
 
         /// True when the config is actually runnable (enabled + a non-blank token).
@@ -496,10 +550,10 @@ struct ServerOptions: Codable, Equatable {
 
         /// Access decision for an incoming chat id. Pure — drives the bridge's
         /// gate and is unit-tested without any network.
-        func access(forChatId chatId: Int64) -> TelegramAccess {
+        func access(forChatId chatId: Int64, text: String, pairingCode: String) -> TelegramAccess {
             if allowedChatIds.contains(chatId) { return .allowed }
-            if allowedChatIds.isEmpty { return .adopt }
-            return .rejected
+            guard allowedChatIds.isEmpty else { return .rejected }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines) == pairingCode ? .adopt : .unpaired
         }
     }
 
@@ -507,8 +561,10 @@ struct ServerOptions: Codable, Equatable {
     enum TelegramAccess: Equatable {
         /// Chat is on the allow-list — answer it.
         case allowed
-        /// No allow-list yet — adopt this chat (add to `allowedChatIds`) then answer.
+        /// No allow-list yet and the chat sent the pairing code — add it to `allowedChatIds`.
         case adopt
+        /// No allow-list yet and no code — anyone can find a bot, so ask for it.
+        case unpaired
         /// An allow-list exists and this chat isn't on it — refuse.
         case rejected
     }
@@ -559,6 +615,7 @@ struct ServerOptions: Codable, Equatable {
         enableMetrics == other.enableMetrics &&
         apiKey == other.apiKey &&
         apiKeyStrictActive == other.apiKeyStrictActive &&
+        allowOrigins == other.allowOrigins &&
         toolAutocorrect == other.toolAutocorrect &&
         lanShareEnabled == other.lanShareEnabled &&
         lanShareAll == other.lanShareAll &&
@@ -572,6 +629,9 @@ struct ServerOptions: Codable, Equatable {
         enableMTP == other.enableMTP &&
         mtpDepth == other.mtpDepth &&
         enableDSpark == other.enableDSpark &&
+        enableRecall == other.enableRecall &&
+        effectiveRecallGiB == other.effectiveRecallGiB &&
+        recallSharedActive == other.recallSharedActive &&
         anePrefill == other.anePrefill &&
         aneImage == other.aneImage &&
         aneVideo == other.aneVideo &&
@@ -579,6 +639,7 @@ struct ServerOptions: Codable, Equatable {
         w8a8 == other.w8a8 &&
         aneSlots == other.aneSlots &&
         maxConcurrent == other.maxConcurrent &&
+        batchedDecode == other.batchedDecode &&
         kvQuant == other.kvQuant &&
         hotPrefixCacheEnabled == other.hotPrefixCacheEnabled &&
         prefixCacheEntries == other.prefixCacheEntries &&
@@ -595,6 +656,7 @@ struct ServerOptions: Codable, Equatable {
         llamaCacheEntries == other.llamaCacheEntries &&
         llamaMtpDrafts == other.llamaMtpDrafts &&
         llamaUbatch == other.llamaUbatch &&
+        enableSplash == other.enableSplash &&
         mlxGguf == other.mlxGguf &&
         tokenizeCacheEntries == other.tokenizeCacheEntries &&
         prefillChunk == other.prefillChunk
@@ -643,6 +705,31 @@ struct ServerOptions: Codable, Equatable {
         return "\(secs / 3600) hr"
     }
 
+    static func recallGiBChoices(including current: Double) -> [Double] {
+        guard isValidRecallGiB(current), !recallGiBPresets.contains(current) else {
+            return recallGiBPresets
+        }
+        return (recallGiBPresets + [current]).sorted()
+    }
+
+    static func recallGiBLabel(_ gib: Double) -> String {
+        if gib < 1, let wholeMiB = Int(exactly: gib * 1024) {
+            return "\(wholeMiB) MB"
+        }
+        if let wholeGiB = Int(exactly: gib) {
+            return "\(wholeGiB) GB"
+        }
+        return "\(recallGiBArg(gib)) GB"
+    }
+
+    static func recallGiBArg(_ gib: Double) -> String {
+        if let wholeGiB = Int(exactly: gib) { return "\(wholeGiB)" }
+        var s = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), gib)
+        while s.hasSuffix("0") { s.removeLast() }
+        if s.hasSuffix(".") { s.removeLast() }
+        return s
+    }
+
     static func ramCappedPrefixCacheEntries(_ requested: Int, physicalMemoryBytes: UInt64) -> Int {
         let requested = max(requested, 1)
         let gib = physicalMemoryBytes / 1_073_741_824
@@ -672,13 +759,10 @@ struct ServerOptions: Codable, Equatable {
     /// the FIRST folder's copy of a repeated model id.
     func toCLIArgs(modelDirs: [String],
                    physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> [String] {
-        // The host field is free text in Settings — a cleared field must not
-        // launch `--host ""` (the server would fail to bind).
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         var args: [String] = [
             "--serve",
             "--port", "\(port)",
-            "--host", trimmedHost.isEmpty ? "0.0.0.0" : trimmedHost,
+            "--host", bindHost,
             "--log-level", logLevel.rawValue,
         ]
         // File logging is ON by default server-side — emit only the opt-out.
@@ -702,6 +786,10 @@ struct ServerOptions: Codable, Equatable {
         if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             args += ["--api-key-env", AgentConfigs.keyEnv]
             if apiKeyStrict { args += ["--api-key-strict"] }
+        }
+        let origins = allowOrigins.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !origins.isEmpty {
+            args += ["--allow-origins", origins]
         }
         // Emit ONLY when disabled — the server default is on, so a default launch
         // stays flag-free (guarded by testDefaultLaunchOmitsAllMatchDefaultFlags).
@@ -744,6 +832,16 @@ struct ServerOptions: Codable, Equatable {
         if enableDSpark {
             args += ["--dspark"]
         }
+        // All --recall-* flags imply --recall server-side, so emit them only while enabled.
+        if enableRecall {
+            args += ["--recall"]
+            if effectiveRecallGiB != Self.defaultRecallGiB {
+                args += ["--recall-gib", Self.recallGiBArg(effectiveRecallGiB)]
+            }
+            if recallShared {
+                args += ["--recall-shared"]
+            }
+        }
         // ANE prefill offload: server default is OFF (opt-in — the int8 ANE
         // copy is ~11 GB on a 27B under the channel split), so only ON emits.
         if anePrefill {
@@ -766,6 +864,9 @@ struct ServerOptions: Codable, Equatable {
         // readable in log lines and `ps`. Server defaults are 1 / off / auto.
         if maxConcurrent > 1 {
             args += ["--max-concurrent", "\(maxConcurrent)"]
+        }
+        if !batchedDecode {
+            args += ["--no-batched-decode"]
         }
         if kvQuant != .off {
             args += ["--kv-quant", kvQuant.cliValue]
@@ -842,10 +943,37 @@ struct ServerOptions: Codable, Equatable {
         if let gib = osReserveGiB {
             args += ["--os-reserve-gib", "\(gib)"]
         }
+        if !enableSplash {
+            args += ["--no-splash"]
+        }
         if mlxGguf {
             args += ["--mlx-gguf"]
         }
         return args
+    }
+
+    /// Whether `host` (trimmed; empty is the default) listens on this Mac only.
+    static func isThisMacOnly(_ host: String) -> Bool {
+        host.isEmpty || host == "localhost" || host.hasPrefix("127.")
+    }
+
+    /// The address the server binds. A this-Mac Host widens to every interface while models are shared.
+    var bindHost: String {
+        // Free text in Settings: a cleared field must not launch `--host ""`.
+        let typed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isThisMacOnly(typed) else { return typed }
+        if lanShareEnabled && (lanShareAll || lanSharedModels.contains { !$0.isEmpty }) { return "0.0.0.0" }
+        return typed.isEmpty ? "127.0.0.1" : typed
+    }
+
+    private static let hostMigratedKey = "hostThisMacDefaultMigrated"
+
+    /// Every launch saved the old default "0.0.0.0" as if chosen, so it moves to this Mac once.
+    /// A "0.0.0.0" set after that is the user's.
+    mutating func migrateLegacyHostDefault(_ defaults: UserDefaults = .standard) {
+        guard !defaults.bool(forKey: Self.hostMigratedKey) else { return }
+        defaults.set(true, forKey: Self.hostMigratedKey)
+        if host.trimmingCharacters(in: .whitespacesAndNewlines) == "0.0.0.0" { host = "127.0.0.1" }
     }
 
     private static let prefixCacheMemMigratedKey = "prefixCacheMemAutoMigrated"
@@ -946,6 +1074,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enableMetrics) { enableMetrics = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .apiKey) { apiKey = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .apiKeyStrict) { apiKeyStrict = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .allowOrigins) { allowOrigins = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .toolAutocorrect) { toolAutocorrect = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePLD) { enablePLD = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .pldDraftLen) { pldDraftLen = v }
@@ -977,6 +1106,9 @@ extension ServerOptions {
         }
         if let v = try c.decodeIfPresent(Int.self, forKey: .mtpDepth) { mtpDepth = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enableDSpark) { enableDSpark = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .enableRecall) { enableRecall = v }
+        if let v = try c.decodeIfPresent(Double.self, forKey: .recallGiB), Self.isValidRecallGiB(v) { recallGiB = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .recallShared) { recallShared = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .anePrefill) { anePrefill = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .aneImage) { aneImage = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .aneVideo) { aneVideo = v }
@@ -984,6 +1116,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .w8a8) { w8a8 = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .aneSlots) { aneSlots = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .maxConcurrent) { maxConcurrent = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .batchedDecode) { batchedDecode = v }
         if let v = try c.decodeIfPresent(KVQuant.self, forKey: .kvQuant) { kvQuant = v }
         let storedPrefixEntries = try c.decodeIfPresent(Int.self, forKey: .prefixCacheEntries)
         if let v = try c.decodeIfPresent(Bool.self, forKey: .hotPrefixCacheEnabled) {
@@ -1016,6 +1149,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaCacheEntries) { llamaCacheEntries = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaMtpDrafts) { llamaMtpDrafts = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaUbatch) { llamaUbatch = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .enableSplash) { enableSplash = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .mlxGguf) { mlxGguf = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .tokenizeCacheEntries) { tokenizeCacheEntries = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .prefillChunk) { prefillChunk = v }
@@ -1045,10 +1179,16 @@ extension ServerOptions {
             // stranding them on `.system` with a clip they already recorded.
             voiceEngine = (legacy && !voiceClonePath.isEmpty) ? .clone : .kokoro
         }
+        if let v = try? c.decode(CustomVoice.self, forKey: .customVoice) { customVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .kokoroVoice) { kokoroVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .lfm3Voice) { lfm3Voice = v }
+        if let v = try c.decodeIfPresent(Double.self, forKey: .voiceSilenceTimeout) {
+            voiceSilenceTimeout = min(Self.voiceSilenceRange.upperBound, max(Self.voiceSilenceRange.lowerBound, v))
+        }
         if let v = try c.decodeIfPresent(String.self, forKey: .wakePhrase) { wakePhrase = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .thinkingSound) { thinkingSound = v }
         if let v = try c.decodeIfPresent(TranscribeEngine.self, forKey: .transcribeEngine) { transcribeEngine = v }
+        if let v = try c.decodeIfPresent(DictationOptions.self, forKey: .dictation) { dictation = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .transcriptNotesModel) { transcriptNotesModel = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .transcriptAutoStopMinutes) { transcriptAutoStopMinutes = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .transcriptAutoStartCamera) { transcriptAutoStartCamera = v }
@@ -1164,6 +1304,10 @@ extension ServerOptions {
             title: "Require the key on this Mac too",
             explainer: "Apps on this Mac must send the key as well; this app and the coding agents it launches send it for you.",
             needsRestart: true),
+        "allowOrigins": .init(
+            title: "Allowed web origins",
+            explainer: "Other web pages and apps that may call this server from a browser, comma-separated, like app://obsidian.md; pages on this Mac always can.",
+            needsRestart: true),
         "lanShareEnabled": .init(
             title: "Share my models on this network",
             explainer: "Let other Macs on your network use the models you share.",
@@ -1216,6 +1360,19 @@ extension ServerOptions {
             title: "DSpark draft stages (DeepSeek‑V4)",
             explainer: "Faster DeepSeek-V4 replies for about 11 GB of extra memory.",
             needsRestart: true),
+        "enableRecall": .init(
+            title: "Enable Recall",
+            explainer: "Speeds up repeated prompts, code and regenerations across conversations from a saved token record, with identical output.",
+            needsRestart: true,
+            cost: "Disk: saves every prompt and reply as token IDs in ~/.cache/mlx-serve/recall, up to the size below per tokenizer."),
+        "recallGiB": .init(
+            title: "Recall disk size",
+            explainer: "The most disk space each tokenizer's record may use; the oldest tokens are removed first.",
+            needsRestart: true),
+        "recallShared": .init(
+            title: "Share Recall with network clients",
+            explainer: "Let requests from other devices or with an API key use the record too; leave off on shared Macs so other clients can't tell by speed whether text was seen before.",
+            needsRestart: true),
         "anePrefill": .init(
             title: "Neural Engine prefill boost",
             explainer: "Read long prompts faster with the Neural Engine (little gain on M5 Macs); the server declines if this Mac can't fit it.",
@@ -1259,6 +1416,10 @@ extension ServerOptions {
         "maxConcurrent": .init(
             title: "Concurrent requests",
             explainer: "Larger values let more requests queue and more short prompts start during a long prompt. Even at 1, replies can be generated together.",
+            needsRestart: true),
+        "batchedDecode": .init(
+            title: "Batched decode",
+            explainer: "Generate replies for simultaneous requests together; turn off to answer one at a time for deterministic greedy output and full single-request speculative speed.",
             needsRestart: true),
         "decodeAttnQuant": .init(
             title: "Fast decode for bf16-attention models (recommended)",
@@ -1312,6 +1473,10 @@ extension ServerOptions {
         "skipMemPreflight": .init(
             title: "Skip memory pre-flight check",
             explainer: "Load models even when memory looks too low, which can crash the server.",
+            needsRestart: true),
+        "enableSplash": .init(
+            title: "Use Splash engine (Metal 4 + DFlash2)",
+            explainer: "Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off and Automatic models use MLX instead.",
             needsRestart: true),
         "mlxGguf": .init(
             title: "Serve GGUF files on MLX (experimental)",

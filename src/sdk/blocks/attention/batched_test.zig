@@ -204,7 +204,7 @@ fn buildAffineTailViews(
 }
 
 test "batched descriptor quantized attention: affine 4-bit and 8-bit KV matches serial SDPA on skewed lengths" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
     const s = mlx.gpuStream();
     const saved_gen = device.device_gen_override;
@@ -259,7 +259,7 @@ test "batched descriptor quantized attention: affine 4-bit and 8-bit KV matches 
 }
 
 test "batched descriptor quantized attention: multi-chunk c=2,4,8,12,16 matches serial SDPA and shared perSlot helpers" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
     const s = mlx.gpuStream();
     const saved_gen = device.device_gen_override;
@@ -319,7 +319,7 @@ test "batched descriptor quantized attention: multi-chunk c=2,4,8,12,16 matches 
 }
 
 test "batched descriptor quantized attention: gated to M5 Max and Ultra (declines gen 15, 16, 18, phone, and applegpu_g17g)" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
     const s = mlx.gpuStream();
     const saved_gen = device.device_gen_override;

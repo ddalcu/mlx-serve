@@ -205,6 +205,9 @@ jobs:
       - name: Fetch Sushi's engine dylib (STQ packs)
         run: bash scripts/fetch-sushi.sh
 
+      - name: Stage Splash's native engine
+        run: bash scripts/stage-splash.sh
+
       # Same key as ci.yml, so a tag build restores what main's CI already compiled.
       - name: Cache Zig build artifacts
         uses: actions/cache@v4
@@ -318,18 +321,19 @@ jobs:
           cp lib/mlx/lib/*.dylib "$STAGING/lib/"
           cp lib/mlx/lib/mlx.metallib "$STAGING/lib/"
 
-          # WebP libraries for vision pipeline
-          WEBP_LIB="$(brew --prefix webp)/lib"
-          [ -f "$WEBP_LIB/libwebp.dylib" ] && cp "$WEBP_LIB/libwebp.dylib" "$STAGING/lib/"
-          [ -f "$WEBP_LIB/libsharpyuv.dylib" ] && cp "$WEBP_LIB/libsharpyuv.dylib" "$STAGING/lib/"
-
           # libllama (llama.cpp GGUF engine) — single self-contained dylib staged
           # by scripts/fetch-llama.sh, install-name @rpath/libllama.dylib.
           [ -f "lib/llama/lib/libllama.dylib" ] && cp "lib/llama/lib/libllama.dylib" "$STAGING/lib/"
 
           # Sushi's engine (scripts/fetch-sushi.sh), dlopened as @rpath/libsushi_engine.dylib for STQ packs; the
-          # binary's @executable_path/lib rpath finds it here, and it finds sushi.metallib and libwebp beside it.
+          # binary's @executable_path/lib rpath finds it here, and it finds sushi.metallib beside it.
           cp lib/sushi/libsushi_engine.dylib lib/sushi/sushi.metallib "$STAGING/lib/"
+
+          # Splash's native engine (scripts/stage-splash.sh), spawned by mlx-serve. It loads its metallibs from
+          # its own folder. Signed below; the license and notices travel with the binary.
+          cp lib/splash/splash lib/splash/*.metallib lib/splash/splash.version "$STAGING/lib/"
+          cp lib/splash/LICENSE "$STAGING/SPLASH-LICENSE"
+          cp lib/splash/THIRD_PARTY_NOTICES "$STAGING/SPLASH-THIRD_PARTY_NOTICES"
 
           install_name_tool -change \
             @rpath/libmlxc.dylib \
@@ -350,19 +354,7 @@ jobs:
           # future @rpath sibling deps) resolves to the same lib/ dir we just populated.
           install_name_tool -add_rpath @loader_path "$STAGING/lib/libmlx.dylib" 2>/dev/null || true
 
-          # Fix webp rpaths
-          if [ -f "$STAGING/lib/libwebp.dylib" ]; then
-            install_name_tool -change \
-              "$(otool -L "$STAGING/mlx-serve" | grep libwebp | awk '{print $1}')" \
-              @executable_path/lib/libwebp.dylib \
-              "$STAGING/mlx-serve" 2>/dev/null || true
-            install_name_tool -change \
-              "$(otool -L "$STAGING/lib/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-              @loader_path/libsharpyuv.dylib \
-              "$STAGING/lib/libwebp.dylib" 2>/dev/null || true
-          fi
-
-          for lib in "$STAGING/lib/"*.dylib; do
+          for lib in "$STAGING/lib/"*.dylib "$STAGING/lib/splash"; do
             [ -f "$lib" ] && codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$lib"
           done
           # Outside plugins are compiled on the user's Mac (ad-hoc signed): library validation would refuse them.
@@ -450,11 +442,6 @@ jobs:
           cp lib/mlx/lib/*.dylib "$CONTENTS/Frameworks/"
           cp lib/mlx/lib/mlx.metallib "$CONTENTS/Frameworks/"
 
-          # WebP libraries for vision pipeline
-          WEBP_LIB="$(brew --prefix webp)/lib"
-          [ -f "$WEBP_LIB/libwebp.dylib" ] && cp "$WEBP_LIB/libwebp.dylib" "$CONTENTS/Frameworks/"
-          [ -f "$WEBP_LIB/libsharpyuv.dylib" ] && cp "$WEBP_LIB/libsharpyuv.dylib" "$CONTENTS/Frameworks/"
-
           # libllama (llama.cpp GGUF engine) — single self-contained dylib staged
           # by scripts/fetch-llama.sh, install-name @rpath/libllama.dylib.
           [ -f "lib/llama/lib/libllama.dylib" ] && cp "lib/llama/lib/libllama.dylib" "$CONTENTS/Frameworks/"
@@ -462,6 +449,11 @@ jobs:
           # Sushi's engine (scripts/fetch-sushi.sh), dlopened for STQ packs; signed with the Frameworks below.
           # Mirrors app/build.sh.
           cp lib/sushi/libsushi_engine.dylib lib/sushi/sushi.metallib "$CONTENTS/Frameworks/"
+
+          # Splash's native engine, spawned by mlx-serve; signed with the Frameworks below. Mirrors app/build.sh.
+          cp lib/splash/splash lib/splash/*.metallib "$CONTENTS/Frameworks/"
+          mkdir -p "$CONTENTS/Resources/splash"
+          cp lib/splash/splash.version lib/splash/LICENSE lib/splash/THIRD_PARTY_NOTICES "$CONTENTS/Resources/splash/"
 
           # YbridOpus + YbridOgg dynamic frameworks (libopus/libogg) pulled by the
           # SwiftOGG SPM dep — VoicePreprocessor uses them to decode Telegram
@@ -503,18 +495,6 @@ jobs:
           # @rpath sibling deps mlx introduces) resolves to the bundled Frameworks dir.
           install_name_tool -add_rpath @loader_path "$CONTENTS/Frameworks/libmlx.dylib" 2>/dev/null || true
 
-          # Fix webp rpaths
-          if [ -f "$CONTENTS/Frameworks/libwebp.dylib" ]; then
-            install_name_tool -change \
-              "$(otool -L "$CONTENTS/MacOS/mlx-serve" | grep libwebp | awk '{print $1}')" \
-              "@executable_path/../Frameworks/libwebp.dylib" \
-              "$CONTENTS/MacOS/mlx-serve" 2>/dev/null || true
-            install_name_tool -change \
-              "$(otool -L "$CONTENTS/Frameworks/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-              "@loader_path/libsharpyuv.dylib" \
-              "$CONTENTS/Frameworks/libwebp.dylib" 2>/dev/null || true
-          fi
-
           # MLXCore loads the Ybrid frameworks via @rpath/Ybrid*.framework; point
           # @rpath at the bundled Frameworks dir (SwiftPM's dev rpath into
           # .build/artifacts doesn't survive packaging, so without this the app
@@ -523,7 +503,7 @@ jobs:
 
           # Sign inside-out
           chmod -R u+w "$APP"
-          for fw in "$CONTENTS/Frameworks/"*.metallib "$CONTENTS/Frameworks/"*.dylib; do
+          for fw in "$CONTENTS/Frameworks/"*.metallib "$CONTENTS/Frameworks/"*.dylib "$CONTENTS/Frameworks/splash"; do
             [ -f "$fw" ] && codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$fw"
           done
           # Embedded .framework bundles (YbridOpus/YbridOgg) — re-sign over the
@@ -614,10 +594,12 @@ jobs:
           name: mlx-serve v${{ steps.version.outputs.version }}
           body: ${{ steps.changelog.outputs.notes }}
           draft: true
+          # A preview tag stays a pre-release: homebrew.yml never serves it.
+          prerelease: ${{ contains(steps.version.outputs.tag, '-pre-release.') }}
           files: |
             mlx-serve-bin-macos-arm64.tar.gz
             MLX-Serve.dmg
-            zig-out/kit/mlx-serve-plugin-kit-*.tar.gz
+            zig-out/kit/mlx-serve-plugin-kit-${{ steps.version.outputs.version }}.tar.gz
 
       - name: Upload PR / dry-run artifacts
         if: ${{ inputs.dry_run || github.event_name == 'pull_request' }}
@@ -629,7 +611,7 @@ jobs:
           path: |
             mlx-serve-bin-macos-arm64.tar.gz
             MLX-Serve.dmg
-            zig-out/kit/mlx-serve-plugin-kit-*.tar.gz
+            zig-out/kit/mlx-serve-plugin-kit-${{ steps.version.outputs.version }}.tar.gz
           retention-days: 7
 
   # The Linux/CUDA tarballs are the ones linux.yml already built for this commit

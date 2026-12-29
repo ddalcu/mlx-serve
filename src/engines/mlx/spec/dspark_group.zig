@@ -11,6 +11,7 @@ const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const dflash_policy = @import("dflash/policy.zig");
 const intree = @import("../plugin/intree.zig");
 const modules = @import("../modules/call.zig");
+const mtp_lookup = @import("mtp_lookup.zig");
 const dspark = @import("dspark.zig");
 const Generator = @import("../generate/generator.zig").Generator;
 const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
@@ -23,7 +24,7 @@ const finishSlot = scheduler_mod.finish.finishSlot;
 const runSingleDecodeTick = scheduler_mod.decode.runSingleDecodeTick;
 const loopGuardTick = scheduler_mod.loop_stop.loopGuardTick;
 const publishSpeculativeBlock = @import("wiring.zig").publishSpeculativeBlock;
-const slotSpecMode = @import("wiring.zig").slotSpecMode;
+const slotDraftsDspark = @import("wiring.zig").slotDraftsDspark;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
 const dsparkCopyLen = @import("verify.zig").dsparkCopyLen;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
@@ -50,10 +51,10 @@ pub fn exactSolo(xfm: *const Transformer) bool {
     return dsv41_mod.exactSolo(m);
 }
 
-/// Whether `slot` ticks DSpark rounds on a groupable model.
+/// Whether `slot` ticks DSpark rounds on a groupable model, or would without its company (`slotDraftsDspark`).
 pub fn slotGroupable(slot: *const Slot) bool {
     const gen = if (slot.legacy_gen) |*g| g else return false;
-    if (gen.spec_disabled_runtime or slotSpecMode(slot, gen) != .dspark) return false;
+    if (!slotDraftsDspark(slot, gen)) return false;
     return groupable(slot.model.transformer orelse return false);
 }
 
@@ -176,7 +177,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         const t1 = gen.next_token_id;
         caps[k] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
         const idx = try gen.mtpLookupIndex(allocs[k]);
-        const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
+        const found = idx.copyAfter(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)), mtp_lookup.STRONG_SUFFIX);
         const copy = dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
         // A group with no row to spare verifies no stage draft: it drafts none.
         eligible[k] = copy == 0 and n < dflash_policy.MAX_GROUP_ROWS;
@@ -352,11 +353,11 @@ fn groupAcceptAndCap(
         } else if (gen.dspark_stochastic) {
             const rows_l = try rowsOf(logits, off, ch.len, vocab, s);
             defer _ = mlx.mlx_array_free(rows_l);
-            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.eos_token_ids);
+            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.dsparkStops());
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         } else {
-            const v = greedySlotVerdict(ch, best[off..], caps[k], gen.eos_token_ids);
+            const v = greedySlotVerdict(ch, best[off..], caps[k], gen.dsparkStops());
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         }
@@ -393,6 +394,7 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
     g0.penalty_counts = .{};
     g0.xfm = &xfm;
     g0.eos_token_ids = &eos;
+    g0.dspark_stops = null;
     g0.dspark_stochastic = true;
     g0.dspark_typical = null;
     g0.dspark_typical_rounds = 0;
@@ -403,6 +405,7 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
     g1.penalty_counts = .{};
     g1.xfm = &xfm;
     g1.eos_token_ids = &eos;
+    g1.dspark_stops = null;
     g1.dspark_stochastic = false;
     g1.dspark_typical = null;
     g1.sampling = .{ .temperature = 0 };
@@ -483,6 +486,7 @@ test "dspark_group: enter() drain on pending EOS records forwarded_stop_len=1" {
     gen.timer = io_util.Stopwatch.init(clk.io());
     gen.generated_ids = .empty;
     gen.eos_token_ids = &eos;
+    gen.dspark_stops = null;
     gen.consecutive_pad = 0;
     gen.has_pending_token = true;
     gen.pending_token = mlx.mlx_array_new_data(&tok_i32, &shape, 1, .int32);

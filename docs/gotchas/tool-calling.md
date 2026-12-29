@@ -57,6 +57,12 @@ Qwen-derived template outside the pinned revisions lost reuse every tool round w
 `mid-system:` tests, the corpus late-note invariant, `tests/test_mid_system_cache.sh`,
 `tests/test_late_system_fold_warning.sh`.
 
+### Late system messages on raw Mistral 5 packs were folded to the front
+Defect: every late system note re-read the whole conversation on a pack that uses our `MISTRAL_V15_CHAT_TEMPLATE`.
+Cause: the template rendered a system turn only at index 0, so the probe saw later ones dropped and folded them.
+Fix: the template renders them in place, as a system turn after a user or system turn (mistral-common's order rule) and
+as a user turn after a tool result or an assistant turn. Guard: `MISTRAL_V15_CHAT_TEMPLATE: a late system note stays`.
+
 ### A transcribed template's whitespace is a token-level contract (DeepSeek-V4)
 Defect: our transcription of the DSV4 encoder emitted `<bos>## Tools` where the model was trained on `<bos>\n\n##
 Tools` for every no-system tools request. Cause: the separator was conditional on a system turn; the reference renders
@@ -252,6 +258,13 @@ retried the same 16K-token write. Cause: the raw-JSON fallback accepts any objec
 calls are `.inferred` and `filterInferredBySchema` drops undeclared names (ungated: it corrects our heuristic);
 explicit tag calls are never filtered. Guard: the chokepoint tests and corpus "Hallucinated raw-JSON tool calls".
 
+### A JSON example inside a sentence is not a call
+Defect: "you would send {"name":"read_file",…}" in a normal answer ran `read_file` after the prose had streamed.
+Cause: the raw-JSON fallback took the first object anywhere in the text, and the declared-name filter cannot tell an
+example of a real tool from a call. Fix: `midSentence`: an object after a space or a quote on its line is an example;
+"prose, then a fenced call" (Gemma 3) and marker-glued calls stay. A fenced example is byte-identical to a call and
+still runs. Guard: the chokepoint test and corpus "a call spelled inside a sentence".
+
 ### The parse layer's hard invariants, pinned by real traffic
 Defect: an 8-hour agent soak found five more weak-model parse bugs: a malformed `<parameter=limit=1` spilled a name
 across lines, a repeated parameter made a duplicate key (std.json rejects it), a bare `<function=` with the wrapper
@@ -290,6 +303,14 @@ the model its own malformed markup; a marker split across tokens and a mangled o
 `trimLeakedToolMarkup` cuts at the first wrapper opener, once, in the split wrapper; the end-of-stream flush
 concatenates before cutting; `/v1/messages` non-stream cuts at emission because it parses the split text. Guard: three
 capture corpus entries + the reasoning-side markup invariant.
+
+### A reply that named the tool tag stopped at it
+Defect: with tools, Qwen4 asked about `<tool_call>` answered `The raw` and `stop`, no call (#2136); "<tool_call> and
+</tool_call>" parsed as a call named `and`. Cause: trim and parser took the tag whatever followed. Fix, shared by both
+(`namedInSentence`): a closed `<tool_call>`, `<|tool_call>` or `[TOOL_CALLS]` whose own line goes on with prose is text;
+a new line, a tag, JSON or a glued name still opens a call. The first byte past the blanks decides: `ReasoningScan`
+reuses splits and needs the verdict to flip at most once. Guard: the mention/call unit test, the gated-stream test,
+corpus "prose naming the tool_call tag".
 
 ### No `tools` = raw text on both paths
 Defect: LFM2.5 answering in its own call format with no `tools` field returned `content: ""` non-streamed but raw text
@@ -409,3 +430,32 @@ Defect: a wrapper-less Hermes `<function=NAME>` call flushed past `<function` ev
 Cause: `functionOpenerHoldsForTools` skipped non-whitespace after `<function`, `trimLeakedToolMarkup` omitted bare `<function=`, `ThinkScan`/`streamThinkGate2` tracked open/close booleans without ordering, and the three stream loops left `skipped_think_open` set across closes and gated `modelThinkOpener`/`channel_armed` on `!content_started`.
 Fix: hold named/unresolved `<function=NAME>` in `functionOpenerHoldsForTools` (and cut bare `<function=` with `<parameter=`/`</function>` in `bareHermesMarkupCut`), track latest channel open vs close positions in `ThinkScan`/`streamThinkGate2`, strip interior `<|channel>thought` in `normalizeEmbeddedThinkBlocks` + `nextCleanReasoningChunk`/`nextUnstreamedCleanReasoning`, reset `skipped_think_open` on close, and classify post-close channel tails uniformly with `classifyCloseChannelAfter`.
 Guard: `bare Hermes <function=`, `re-opened <|channel>thought`, and `partialThinkCloseSuffixLen` unit tests plus corpus prefix-replay and stream-parity tests (`format_corpus_test.zig`).
+
+### Token-id erasure and cross-family splitters corrupted prose quoting tags
+Defect: Qwen4 turns quoting `` `</think>` `` inside reasoning closed thinking early, spilled thought text into `content`,
+interleaved/re-emitted `reasoning_content` at stream end, or dropped tool calls; `thinking=false` transcriptions
+containing literal `<think>`, `</think>`, or Harmony `<|channel|>final<|message|>` truncated content. Cause: streaming
+discarded `token_id` before scanning UTF-8 for `</think>` and re-ran `normalizeEmbeddedThinkBlocks` + `splitThinkBlock`
+over post-split buffers, while `splitThinkBlockKeepingMarkup` ran every family's splitter unconditionally with
+`thinking=true`. Fix: scope splitters, normalizers, stop streams, and stream gates by `?protocol.Kind`
+(`dialectForTemplate` / `modelSplitDialect`), require a pos-0 opener for `.bare_think` when `thinking=false` and the
+prompt did not open a block, route atomic `.bare_think` models by `opener`/`closer` token ID through the unified
+`ReasoningGate` (used by all three streaming handlers and replayed over `emittedIds()` in `splitNonStreamResponse`),
+and parse post-think tool calls through `parseToolCallsFromContent`. Guard: `ReasoningGate`, `splitThinkBlockFor`,
+`resolveAtomicThink and splitNonStreamResponse`, `parseToolCallsFromContent`, and the corpus `bare_think thinking=false
+and atomic routing` tests.
+
+### A call opened in the XML dialect named an API from the tool's description
+Defect: Qwen4-35B-A3B, given one `execute` tool whose description documents `app.service.inspect` and similar, wrote
+`<function=app.service.inspect>` in 12 of 20 chat runs (#1708); the parser shipped the undeclared name.
+Cause: nothing held the name to the request's tools; the opener is an atomic token, so sampling was free from there on.
+Fix: `NameWindow` (a byte trie of `\n<function=NAME>` over the declared tools) opens on the atomic `<tool_call>` and
+masks one token per tick (`toolNameTick`) until `>`; every spec accept site cuts its round at the opener
+(`toolOpenerCut`, `walkTree`, DSpark's `dsparkStops`). The window's forwards keep the drafter in step: DFlash parks
+their taps, a draft model takes the last row's hidden, an image request's M-RoPE MTP head (which cannot re-seed)
+appends the rows to its history (`mtpJoinHistory`); the release drains back to spec. A text request's MTP head
+re-seeds (`mtpResumeAfterForced`). The MTP planner's drain skips the per-row guards, so it yields while a window
+holds (`NameWindow.holds`). A turn that never opens a call reads only host-held ids. Guard: `NameWindow` tests,
+`toolNameTick`, `mtpRoundBoundary`, `walkTree`, PLD cut, the `forced span` and DSpark stop/drain tests.
+PLD keeps running after the release, so its round drains the pending state first (`nextPld`): drafting from the
+window's last token forwarded it twice and every PLD tool call came out with `{}` arguments.

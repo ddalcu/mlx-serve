@@ -14,6 +14,7 @@ const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const host = @import("../../sdk/testing/kernel_contract/host.zig");
 const sparse = @import("qsa/sparse_attn.zig");
 const gather = @import("qsa/gather.zig");
+const qsa_decode = @import("../../sdk/blocks/attention/sparse_block/decode.zig");
 const DenseKVView = @import("../../sdk/blocks/attention/kv_view.zig").DenseKVView;
 
 const spec = kc.spec;
@@ -46,14 +47,21 @@ fn lanes(x: []const f64, i: usize) V8 {
     return x[8 * i ..][0..8].*;
 }
 
-/// The cache: bf16, or the affine scheme at 8 or 4 bits (group 64).
-const Kv = enum { dense, q8, q4 };
+/// The cache: bf16, affine at 8 or 4 bits (group 64), or symmetric int8 (group 16, fp16 scales).
+const Kv = enum { dense, q8, q4, sym8 };
 
 fn bitsOf(kv: Kv) u32 {
     return switch (kv) {
         .dense => 16,
-        .q8 => 8,
+        .q8, .sym8 => 8,
         .q4 => 4,
+    };
+}
+
+fn gsOf(kv: Kv) usize {
+    return switch (kv) {
+        .sym8 => 16,
+        else => GS,
     };
 }
 
@@ -98,6 +106,7 @@ const dsplit_2seg_launch: metal.Launch = .{
 const split_launches = [_]metal.Launch{
     .{ .name = "msv_attn_qsa256_dsplit", .inputs = &.{ "q", "scl", "blocks", "kq", "vq" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_D_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
     .{ .name = "msv_attn_qsa256_qsplit", .inputs = &.{ "q", "scl", "blocks", "kq", "ksc", "kbi", "vq", "vsc", "vbi" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_Q_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "msv_attn_qsa256_sym8_split", .inputs = &.{ "q", "scl", "blocks", "kq", "ksc", "vq", "vsc" }, .outputs = &.{ "pacc", "pml" }, .source = sparse.QSA_ATTN_SYM8_SOURCE, .header = gather.ATTN_QSA256_KERNEL_HEADER, .contiguous = false, .tg_bytes = split_tg, .m1 = 1024, .m2 = 1024 },
 };
 
 const slots_launch: metal.Launch = .{
@@ -105,6 +114,18 @@ const slots_launch: metal.Launch = .{
     .inputs = &(.{ "q", "scl", "blocks" } ++ slotNames() ++ .{"meta"}),
     .outputs = &.{ "pacc", "pml" },
     .source = sparse.QSA_ATTN_SLOTS_SOURCE,
+    .header = gather.ATTN_QSA256_KERNEL_HEADER,
+    .contiguous = false,
+    .tg_bytes = split_tg,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const sym8_slots_launch: metal.Launch = .{
+    .name = "msv_attn_qsa256_sym8_slots",
+    .inputs = &(.{ "q", "scl", "blocks" } ++ sym8SlotNames() ++ .{"meta"}),
+    .outputs = &.{ "pacc", "pml" },
+    .source = sparse.QSA_ATTN_SYM8_SLOTS_SOURCE,
     .header = gather.ATTN_QSA256_KERNEL_HEADER,
     .contiguous = false,
     .tg_bytes = split_tg,
@@ -124,10 +145,41 @@ const dslots_launch: metal.Launch = .{
     .m2 = 1024,
 };
 
+const dec_sym8_parts_launch: metal.Launch = .{
+    .name = "msv_qsa_dec_parts_sym8",
+    .inputs = &.{ "q", "scl", "blocks", "kq", "ksc", "vq", "vsc", "place" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = sparse.QSA_DECODE_SYM8_PARTS_SOURCE,
+    .header = sparse.QSA_DECODE_SYM8_HEADER,
+    .contiguous = false,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const dec_sym8_merge_launch: metal.Launch = .{
+    .name = "msv_qsa_dec_merge_sym8",
+    .inputs = &.{ "pacc", "pml" },
+    .outputs = &.{"out"},
+    .source = qsa_decode.MERGE_SOURCE,
+    .header = sparse.QSA_DECODE_SYM8_HEADER,
+    .contiguous = false,
+    .tg_bytes = 0,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
 /// Each slot's six cache arrays, slot-major.
 fn slotNames() [24][*:0]const u8 {
     var nm: [24][*:0]const u8 = undefined;
     for (0..24) |i| nm[i] = std.fmt.comptimePrint("{s}{d}", .{ ([_][]const u8{ "kq", "ksc", "kbi", "vq", "vsc", "vbi" })[i % 6], i / 6 });
+    return nm;
+}
+
+/// Each sym8 slot's four cache arrays, slot-major.
+fn sym8SlotNames() [4 * sparse.QSA_ATTN_SYM8_SLOTS_MAX][*:0]const u8 {
+    var nm: [4 * sparse.QSA_ATTN_SYM8_SLOTS_MAX][*:0]const u8 = undefined;
+    for (0..4 * sparse.QSA_ATTN_SYM8_SLOTS_MAX) |i| nm[i] = std.fmt.comptimePrint("{s}{d}", .{ ([_][]const u8{ "kq", "ksc", "vq", "vsc" })[i % 4], i / 4 });
     return nm;
 }
 
@@ -176,7 +228,12 @@ const Split = struct {
     msg: [256]u8 = undefined,
 
     fn init(a: std.mem.Allocator, kv: Kv) Split {
-        return .{ .rig = metal.Rig.init(a), .launch = &split_launches[@intFromBool(kv != .dense)], .kv = kv, .arena = .init(a) };
+        const idx: usize = switch (kv) {
+            .dense => 0,
+            .q8, .q4 => 1,
+            .sym8 => 2,
+        };
+        return .{ .rig = metal.Rig.init(a), .launch = &split_launches[idx], .kv = kv, .arena = .init(a) };
     }
 
     fn initNax(a: std.mem.Allocator) Split {
@@ -234,7 +291,9 @@ const Split = struct {
         g.int("NSG", NSG);
         g.int("BK", @as(c_int, BK));
         g.int("RATIO", RATIO);
-        if (self.kv != .dense) {
+        if (self.kv == .sym8) {
+            g.int("GS", @as(c_int, @intCast(gsOf(self.kv))));
+        } else if (self.kv != .dense) {
             g.int("BITS", bitsOf(self.kv));
             g.int("GS", GS);
         }
@@ -255,6 +314,18 @@ const Split = struct {
             for (c.vals) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
             return;
         }
+        if (self.kv == .sym8) {
+            const gs = gsOf(self.kv);
+            c.codes = try a.alloc(u8, n);
+            c.scales = try a.alloc(f64, n / gs);
+            c.biases = &.{};
+            for (c.codes) |*x| {
+                const v: i8 = @intCast(rng.intRangeAtMost(i32, -127, 127));
+                x.* = @bitCast(v);
+            }
+            for (c.scales) |*sc| sc.* = host.rt(.float16, 0.004 + 0.016 * rng.float(f64));
+            return;
+        }
         const top: f64 = @floatFromInt((@as(u32, 1) << @intCast(bitsOf(self.kv))) - 1);
         c.codes = try a.alloc(u8, n);
         c.scales = try a.alloc(f64, n / GS);
@@ -266,9 +337,20 @@ const Split = struct {
         }
     }
 
-    /// The kernel's dequant: code x scale (exact in f32) plus the bias in f32, stored as bf16.
-    fn dequant(c: *Cache) void {
+    /// The kernel's dequant: bf16(int8 * sanitized fp16 scale) for sym8, or bf16(code * scale + bias) for affine.
+    fn dequant(self: *const Split, c: *Cache) void {
         if (c.codes.len == 0) return;
+        if (self.kv == .sym8) {
+            const gs = gsOf(self.kv);
+            for (c.vals, c.codes, 0..) |*x, q, i| {
+                const raw_sc = c.scales[i / gs];
+                const sc: f64 = if (std.math.isFinite(raw_sc)) raw_sc else 0.0;
+                const q_i8: i8 = @bitCast(q);
+                const f: f32 = @floatCast(@as(f64, @floatFromInt(q_i8)) * sc);
+                x.* = host.rt(.bfloat16, f);
+            }
+            return;
+        }
         for (c.vals, c.codes, 0..) |*x, q, i| {
             const f: f32 = @floatCast(@as(f64, @floatFromInt(q)) * c.scales[i / GS] + c.biases[i / GS]);
             x.* = host.rt(.bfloat16, f);
@@ -344,13 +426,17 @@ const Split = struct {
             if (self.kv == .dense) {
                 self.k.vals[kat] = std.math.inf(f64);
                 self.v.vals[vat] = -std.math.inf(f64);
+            } else if (self.kv == .sym8) {
+                const gs = gsOf(self.kv);
+                self.k.scales[kat / gs] = std.math.nan(f64);
+                self.v.scales[vat / gs] = std.math.inf(f64);
             } else {
                 self.k.scales[kat / GS] = std.math.nan(f64);
                 self.v.biases[vat / GS] = std.math.inf(f64);
             }
         }
-        dequant(&self.k);
-        dequant(&self.v);
+        self.dequant(&self.k);
+        self.dequant(&self.v);
         self.t = try a.alloc(f64, HQ * total);
         self.dt = try a.alloc(f64, HQ * total);
         const c = @as(f64, SCALE) * LOG2E;
@@ -375,6 +461,32 @@ const Split = struct {
     fn stressV(self: *Split, rng: std.Random) !void {
         const tiles = @min(2048, self.cap()) / BK;
         const half = BK / 2;
+        if (self.kv == .sym8) {
+            const gs = gsOf(self.kv);
+            for (0..HK) |g| {
+                const row0 = g * self.cap();
+                for (0..self.cap()) |r| {
+                    const big = r < tiles * BK and r % BK < half;
+                    const neg = r < tiles * BK and !big;
+                    const off: i8 = if (neg and (r % BK - half) % 5 == 0) 1 else 0;
+                    const sc: f64 = if (big or neg) 128.0 else 1.0;
+                    for (0..BD / gs) |grp| self.v.scales[(row0 + r) * (BD / gs) + grp] = sc;
+                    for (0..BD) |d| {
+                        const i = (row0 + r) * BD + d;
+                        if (neg) {
+                            const prev: i8 = @bitCast(self.v.codes[i - half * BD]);
+                            self.v.codes[i] = @bitCast(-prev + off);
+                        } else if (big) {
+                            const c: i8 = @intCast(100 + rng.uintLessThan(u32, 27));
+                            self.v.codes[i] = @bitCast(c);
+                        } else {
+                            self.v.codes[i] = @bitCast(@as(i8, 3));
+                        }
+                    }
+                }
+            }
+            return;
+        }
         const bits = bitsOf(self.kv);
         // A big value is 64 (128 + c) (8-bit codes c < 128) or 512 (16 + c) (4-bit): eight of them overflow fp16.
         const step: f64 = if (bits == 4) 512 else 64;
@@ -448,6 +560,17 @@ const Split = struct {
                 full[n] = try rig.input(.bfloat16, &.{ 1, HK, capc, BD }, c.vals);
                 width[n] = BD;
                 n += 1;
+                continue;
+            }
+            if (self.kv == .sym8) {
+                const gs = gsOf(self.kv);
+                const wpr: c_int = BD / 4;
+                const sc_w: c_int = @intCast(BD / gs);
+                const words = try host.packAffine(self.arena.allocator(), c.codes, HK * self.cap(), BD, 8);
+                full[n] = try rig.input(.uint32, &.{ 1, HK, capc, wpr }, words);
+                full[n + 1] = try rig.input(.float16, &.{ 1, HK, capc, sc_w }, c.scales);
+                width[n..][0..2].* = .{ wpr, sc_w };
+                n += 2;
                 continue;
             }
             const bits = bitsOf(self.kv);
@@ -659,7 +782,21 @@ const Split = struct {
             .tail_v = self.args[4],
             .has_split_prefix = true,
         } else .{ .k = self.args[3], .v = self.args[4], .owned = false };
-        if (self.kv != .dense) view = .{
+        if (self.kv == .sym8) {
+            view = .{
+                .k = .{ .ctx = null },
+                .v = .{ .ctx = null },
+                .owned = false,
+                .scheme = .sym_i8,
+                .k_triple_q = self.args[3],
+                .k_triple_scales = self.args[4],
+                .v_triple_q = self.args[5],
+                .v_triple_scales = self.args[6],
+                .bits = 8,
+                .group_size = 16,
+                .kv_cap = @intCast(self.cap()),
+            };
+        } else if (self.kv != .dense) view = .{
             .k = .{ .ctx = null },
             .v = .{ .ctx = null },
             .owned = false,
@@ -680,13 +817,14 @@ const Split = struct {
     }
 };
 
-/// The batched decode step's split pass: 2..4 affine or 2..12 dense bf16 slots of one token, each over its
-/// own cache (rows = width, n = slot 0's kv, each later slot 37 keys longer, k = slots). Each slot is held
-/// to `Split`'s check on its share of the outputs.
+/// The batched decode/verify step's split pass: 2..4 affine or 2..12 dense bf16 slots of `q_len` tokens, each over
+/// its own cache (rows = width, n = slot 0's kv, each later slot 37 keys longer, k = slots). Each slot is held to
+/// `Split`'s check on its share of the outputs.
 const Slots = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     kv: Kv,
+    q_len: usize = 1,
     shape: Shape = undefined,
     slot: [sparse.QSA_ATTN_DSLOTS_MAX]Split,
     args: [28]mlx.mlx_array = undefined,
@@ -694,11 +832,16 @@ const Slots = struct {
     bytes: std.ArrayList(u8) = .empty,
     msg: [300]u8 = undefined,
 
-    fn init(a: std.mem.Allocator, kv: Kv) Slots {
+    fn initSeq(a: std.mem.Allocator, kv: Kv, q_len: usize) Slots {
         var s: Slots = .{
             .rig = metal.Rig.init(a),
-            .launch = if (kv == .dense) &dslots_launch else &slots_launch,
+            .launch = switch (kv) {
+                .dense => &dslots_launch,
+                .sym8 => &sym8_slots_launch,
+                .q8, .q4 => &slots_launch,
+            },
             .kv = kv,
+            .q_len = q_len,
             .slot = undefined,
         };
         for (&s.slot) |*x| x.* = Split.init(a, kv);
@@ -706,11 +849,19 @@ const Slots = struct {
     }
 
     fn maxSlots(self: *const Slots) usize {
-        return if (self.kv == .dense) sparse.QSA_ATTN_DSLOTS_MAX else 4;
+        return switch (self.kv) {
+            .dense => sparse.QSA_ATTN_DSLOTS_MAX,
+            .sym8 => sparse.QSA_ATTN_SYM8_SLOTS_MAX,
+            .q8, .q4 => 4,
+        };
     }
 
     fn perSlot(self: *const Slots) usize {
-        return if (self.kv == .dense) 2 else 6;
+        return switch (self.kv) {
+            .dense => 2,
+            .sym8 => 4,
+            .q8, .q4 => 6,
+        };
     }
 
     pub fn deinit(self: *Slots) void {
@@ -723,22 +874,25 @@ const Slots = struct {
         self.rig.deinit();
     }
 
-    fn slotShape(shape: Shape, i: usize) Shape {
-        return .{ .rows = 1, .n = shape.n + 37 * i, .k = shape.rows };
+    fn slotShape(self: *const Slots, shape: Shape, i: usize) Shape {
+        return .{ .rows = self.q_len, .n = shape.n + 37 * i, .k = shape.rows };
     }
 
     pub fn geometry(self: *const Slots, shape: Shape) ?metal.Geometry {
         // The block lists bind as one array: under 8 elements MLX would pass it by value.
-        if (shape.k < 2 or shape.k > self.maxSlots() or shape.rows < 1 or shape.rows * shape.k < 8 or shape.n < 1) return null;
+        if (shape.k < 2 or shape.k > self.maxSlots() or shape.rows < 1 or self.q_len < 1 or self.q_len > 15 or self.q_len * shape.rows * shape.k < 8 or shape.n < self.q_len) return null;
         const n: c_int = @intCast(shape.k);
-        var g = metal.Geometry{ .grid = .{ 32, HK * NSG, n * @as(c_int, NS) }, .tg = .{ 32, NSG, 1 } };
-        g.out(&.{ n * HQ, 1, @as(c_int, NS), BD }, .float32);
-        g.out(&.{ n * HQ, 1, @as(c_int, NS), 2 }, .float32);
+        const ql: c_int = @intCast(self.q_len);
+        var g = metal.Geometry{ .grid = .{ ql * 32, HK * NSG, n * @as(c_int, NS) }, .tg = .{ 32, NSG, 1 } };
+        g.out(&.{ n * HQ, ql, @as(c_int, NS), BD }, .float32);
+        g.out(&.{ n * HQ, ql, @as(c_int, NS), 2 }, .float32);
         g.dtype("T", .bfloat16);
         g.int("NSG", NSG);
         g.int("BK", @as(c_int, BK));
         g.int("RATIO", RATIO);
-        if (self.kv != .dense) {
+        if (self.kv == .sym8) {
+            g.int("GS", @as(c_int, @intCast(gsOf(self.kv))));
+        } else if (self.kv != .dense) {
             g.int("BITS", bitsOf(self.kv));
             g.int("GS", GS);
         }
@@ -746,37 +900,40 @@ const Slots = struct {
         return g;
     }
 
-    /// Each slot filled as `Split` fills one token; q and the block lists bound stacked, each slot's cache arrays
-    /// after them (an absent slot repeats slot 0's), then `meta`: Hq, Hk, the width, each slot's kv and capacity.
+    /// Each slot filled as `Split` fills `q_len` tokens; q and the block lists bound stacked, each slot's cache
+    /// arrays after them (an absent slot repeats slot 0's), then `meta`: Hq, Hk, KB, qL, each slot's kv and capacity.
     pub fn prepare(self: *Slots, shape: Shape, fill: spec.Fill, seed: u64) !bool {
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         const a = self.rig.a;
         const n = shape.k;
+        const ql = self.q_len;
         const ps = self.perSlot();
-        for (self.slot[0..n], 0..) |*x, i| try x.fillHost(slotShape(shape, i), fill, seed +% i);
+        const q_per_slot = HQ * ql * BD;
+        const blk_per_slot = ql * shape.rows;
+        for (self.slot[0..n], 0..) |*x, i| try x.fillHost(self.slotShape(shape, i), fill, seed +% i);
         self.rig.reset();
         for (&self.views) |*x| if (x.ctx != null) {
             _ = mlx.mlx_array_free(x.*);
             x.* = .{ .ctx = null };
         };
-        const q = try a.alloc(f64, n * HQ * BD);
+        const q = try a.alloc(f64, n * q_per_slot);
         defer a.free(q);
-        const blocks = try a.alloc(f64, n * shape.rows);
+        const blocks = try a.alloc(f64, n * blk_per_slot);
         defer a.free(blocks);
-        var meta_buf: [3 + 2 * sparse.QSA_ATTN_DSLOTS_MAX]f64 = @splat(0);
-        const meta = meta_buf[0 .. if (self.kv == .dense) meta_buf.len else 11];
-        meta[0..3].* = .{ HQ, HK, @floatFromInt(shape.rows) };
+        var meta_buf: [4 + 2 * sparse.QSA_ATTN_DSLOTS_MAX]f64 = @splat(0);
+        const meta = meta_buf[0 .. 4 + 2 * self.maxSlots()];
+        meta[0..4].* = .{ HQ, HK, @floatFromInt(shape.rows), @floatFromInt(ql) };
         for (self.slot[0..n], 0..) |*x, i| {
-            @memcpy(q[i * HQ * BD ..][0 .. HQ * BD], x.q);
-            @memcpy(blocks[i * shape.rows ..][0..shape.rows], x.blocks);
+            @memcpy(q[i * q_per_slot ..][0..q_per_slot], x.q);
+            @memcpy(blocks[i * blk_per_slot ..][0..blk_per_slot], x.blocks);
             _ = try x.bindCaches(&self.rig, self.views[ps * i ..][0..ps], self.args[3 + ps * i ..][0..ps]);
-            meta[3 + 2 * i ..][0..2].* = .{ @floatFromInt(x.shape.n), @floatFromInt(x.cap()) };
+            meta[4 + 2 * i ..][0..2].* = .{ @floatFromInt(x.shape.n), @floatFromInt(x.cap()) };
         }
         for (n..self.maxSlots()) |i| @memcpy(self.args[3 + ps * i ..][0..ps], self.args[3 .. 3 + ps]);
-        self.args[0] = try self.rig.input(.bfloat16, &.{ @intCast(n), HQ, 1, BD }, q);
+        self.args[0] = try self.rig.input(.bfloat16, &.{ @intCast(n), HQ, @intCast(ql), BD }, q);
         self.args[1] = try self.rig.input(.float32, &.{1}, &.{SCALE});
-        self.args[2] = try self.rig.input(.int32, &.{ @intCast(n), 1, @intCast(shape.rows) }, blocks);
+        self.args[2] = try self.rig.input(.int32, &.{ @intCast(n), @intCast(ql), @intCast(shape.rows) }, blocks);
         self.args[27] = try self.rig.input(.int32, &.{@intCast(meta.len)}, meta);
         return true;
     }
@@ -785,8 +942,8 @@ const Slots = struct {
         try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
     }
 
-    fn per(_: *const Slots) [2]usize {
-        return .{ HQ * NS * BD, HQ * NS * 2 };
+    fn per(self: *const Slots) [2]usize {
+        return .{ HQ * self.q_len * NS * BD, HQ * self.q_len * NS * 2 };
     }
 
     pub fn count(self: *const Slots) usize {
@@ -840,8 +997,9 @@ const Slots = struct {
         try mlx.check(mlx.mlx_array_set(&pa, self.rig.output(0)));
         try mlx.check(mlx.mlx_array_set(&pm, self.rig.output(1)));
         const n: c_int = @intCast(self.shape.k);
-        var g = metal.Geometry{ .grid = .{ BD, 1, n * HQ }, .tg = .{ BD, 1, 1 } };
-        g.out(&.{ n, HQ, 1, BD }, .bfloat16);
+        const ql: c_int = @intCast(self.q_len);
+        var g = metal.Geometry{ .grid = .{ BD, ql, n * HQ }, .tg = .{ BD, 1, 1 } };
+        g.out(&.{ n, HQ, ql, BD }, .bfloat16);
         g.dtype("T", .bfloat16);
         try self.rig.launch(&merge_launch, g, &.{ pa, pm });
         const ours = try a.dupe(u8, self.rig.outputBytes());
@@ -856,6 +1014,9 @@ const Slots = struct {
             if (self.kv == .dense) {
                 const t = self.args[3 + 2 * i ..][0..2];
                 views[i] = .{ .k = t[0], .v = t[1], .owned = false, .kv_cap = @intCast(x.cap()) };
+            } else if (self.kv == .sym8) {
+                const t = self.args[3 + 4 * i ..][0..4];
+                views[i] = .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .scheme = .sym_i8, .k_triple_q = t[0], .k_triple_scales = t[1], .v_triple_q = t[2], .v_triple_scales = t[3], .bits = 8, .group_size = 16, .kv_cap = @intCast(x.cap()) };
             } else {
                 const t = self.args[3 + 6 * i ..][0..6];
                 views[i] = .{ .k = .{ .ctx = null }, .v = .{ .ctx = null }, .owned = false, .k_triple_q = t[0], .k_triple_scales = t[1], .k_triple_biases = t[2], .v_triple_q = t[3], .v_triple_scales = t[4], .v_triple_biases = t[5], .has_quant_triple = true, .bits = @intCast(bitsOf(self.kv)), .group_size = GS, .kv_cap = @intCast(x.cap()) };
@@ -863,7 +1024,7 @@ const Slots = struct {
             blocks[i] = mlx.mlx_array_new();
             const k: c_int = @intCast(self.shape.rows);
             const ii: c_int = @intCast(i);
-            try mlx.check(mlx.mlx_slice(&blocks[i], self.args[2], &[_]c_int{ ii, 0, 0 }, 3, &[_]c_int{ ii + 1, 1, k }, 3, &[_]c_int{ 1, 1, 1 }, 3, st));
+            try mlx.check(mlx.mlx_slice(&blocks[i], self.args[2], &[_]c_int{ ii, 0, 0 }, 3, &[_]c_int{ ii + 1, ql, k }, 3, &[_]c_int{ 1, 1, 1 }, 3, st));
         }
         const y = (try sparse.qsaSparseAttnFloor(st, self.args[0], views[0..self.shape.k], blocks[0..self.shape.k], RATIO, SCALE, 1)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
@@ -1047,6 +1208,427 @@ const nax_split_served: []const Shape = &.{
     .{ .rows = 3, .n = 128, .k = 512 },  // short cache: exercises empty splits (-INFINITY, 0)
 };
 
+const DEC_HQ: usize = 16;
+const DEC_GQA: usize = DEC_HQ / HK;
+const DEC_CH: usize = @intCast(sparse.QSA_DECODE_SYM8_CH);
+const DEC_EMPTY_M: f64 = @as(f64, @as(f32, -3.0e38));
+
+/// Direct solo `S=1` QSA decode split pass over `sym8gs16` KV (`msv_qsa_dec_parts_sym8`, `PLACED=0/1`).
+const DecSym8 = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch = &dec_sym8_parts_launch,
+    placed: bool,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    live_end: usize = 0,
+    dead_end: usize = 0,
+    q: []f64 = &.{},
+    k_vals: []f64 = &.{},
+    v_vals: []f64 = &.{},
+    blocks: []f64 = &.{},
+    args: [8]mlx.mlx_array = undefined,
+    views: [4]mlx.mlx_array = @splat(.{ .ctx = null }),
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, placed: bool) DecSym8 {
+        return .{ .rig = metal.Rig.init(a), .placed = placed, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *DecSym8) void {
+        self.dropViews();
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    fn dropViews(self: *DecSym8) void {
+        for (&self.views) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = .{ .ctx = null };
+        };
+    }
+
+    fn cap(self: *const DecSym8) usize {
+        return self.shape.n + SPARE;
+    }
+
+    fn splitCount(self: *const DecSym8) usize {
+        const kb: c_int = @intCast(self.shape.k);
+        if (self.placed) return @intCast(qsa_decode.placedSplits(kb, RATIO, 8));
+        return @intCast(@divTrunc(kb * RATIO + RATIO - 1 + sparse.QSA_DECODE_SYM8_CH - 1, sparse.QSA_DECODE_SYM8_CH));
+    }
+
+    fn visibleLen(self: *const DecSym8) usize {
+        const le = if (self.placed) self.live_end else self.shape.n;
+        const nb = le / RATIO;
+        return @min(nb, self.shape.k) * RATIO + (self.shape.n - nb * RATIO);
+    }
+
+    fn isDead(self: *const DecSym8, j: usize) bool {
+        if (!self.placed) return false;
+        const nb = self.live_end / RATIO;
+        const sel_len = @min(nb, self.shape.k) * RATIO;
+        if (j < sel_len) return false;
+        const tpos = nb * RATIO + (j - sel_len);
+        return tpos >= self.live_end and tpos < self.dead_end;
+    }
+
+    fn rowPos(self: *const DecSym8, j: usize) usize {
+        const le = if (self.placed) self.live_end else self.shape.n;
+        const nb = le / RATIO;
+        const sel_len = @min(nb, self.shape.k) * RATIO;
+        if (j < sel_len) return @as(usize, @intFromFloat(self.blocks[j / RATIO])) * RATIO + (j % RATIO);
+        return nb * RATIO + (j - sel_len);
+    }
+
+    pub fn geometry(self: *const DecSym8, shape: Shape) ?metal.Geometry {
+        if (shape.rows < 1 or shape.rows > 8 or shape.k < 8 or shape.n < 16) return null;
+        const kb: c_int = @intCast(shape.k);
+        const ns: c_int = if (self.placed) qsa_decode.placedSplits(kb, RATIO, 8) else @divTrunc(kb * RATIO + RATIO - 1 + sparse.QSA_DECODE_SYM8_CH - 1, sparse.QSA_DECODE_SYM8_CH);
+        var g = metal.Geometry{ .grid = .{ ns * @as(c_int, DEC_GQA) * 32, HK, 1 }, .tg = .{ @as(c_int, DEC_GQA) * 32, 1, 1 } };
+        g.out(&.{ DEC_HQ, ns, BD }, .float32);
+        g.out(&.{ DEC_HQ, ns, 2 }, .float32);
+        g.dtype("T", .bfloat16);
+        g.int("GQA", @as(c_int, DEC_GQA));
+        g.int("KB", kb);
+        g.int("RATIO", RATIO);
+        g.int("CH", sparse.QSA_DECODE_SYM8_CH);
+        g.int("NS", ns);
+        g.int("PLACED", @intFromBool(self.placed));
+        return g;
+    }
+
+    pub fn prepare(self: *DecSym8, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        self.dead_end = if (self.placed) shape.n - 3 else shape.n;
+        self.live_end = if (self.placed) self.dead_end - 5 else shape.n;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+
+        const n_kv = HK * self.cap() * BD;
+        self.q = try a.alloc(f64, DEC_HQ * BD);
+        for (self.q) |*x| x.* = host.rt(.bfloat16, rng.floatNorm(f64));
+        const k_codes = try a.alloc(u8, n_kv);
+        const v_codes = try a.alloc(u8, n_kv);
+        const k_scales = try a.alloc(f64, n_kv / 16);
+        const v_scales = try a.alloc(f64, n_kv / 16);
+        for ([_][]u8{ k_codes, v_codes }) |cs| for (cs) |*c| {
+            const v: i8 = @intCast(rng.intRangeAtMost(i32, -127, 127));
+            c.* = @bitCast(v);
+        };
+        for ([_][]f64{ k_scales, v_scales }) |scs| for (scs) |*sc| {
+            sc.* = host.rt(.float16, 0.004 + 0.016 * rng.float(f64));
+        };
+
+        const le = if (self.placed) self.live_end else shape.n;
+        const complete = le / RATIO;
+        const picks = @min(complete, shape.k);
+        self.blocks = try a.alloc(f64, shape.k);
+        @memset(self.blocks, SENTINEL);
+        const pool = try a.alloc(usize, complete);
+        for (pool, 0..) |*b, i| b.* = i;
+        if (fill != .stress) rng.shuffle(usize, pool);
+        for (self.blocks[0..picks], pool[0..picks]) |*b, p| b.* = @floatFromInt(p);
+        std.mem.sort(f64, self.blocks[0..picks], {}, std.sort.asc(f64));
+
+        if (fill == .stress) {
+            @memset(self.q, 0);
+            const tiles = @min(2048, self.cap()) / DEC_CH;
+            const half = DEC_CH / 2;
+            for (0..HK) |g| for (0..self.cap()) |r| {
+                const big = r < tiles * DEC_CH and r % DEC_CH < half;
+                const neg = r < tiles * DEC_CH and !big;
+                const off: i8 = if (neg and (r % DEC_CH - half) % 5 == 0) 1 else 0;
+                const sc: f64 = if (big or neg) 128.0 else 1.0;
+                for (0..BD / 16) |grp| v_scales[(g * self.cap() + r) * (BD / 16) + grp] = sc;
+                for (0..BD) |d| {
+                    const idx = (g * self.cap() + r) * BD + d;
+                    if (neg) {
+                        const prev: i8 = @bitCast(v_codes[idx - half * BD]);
+                        v_codes[idx] = @bitCast(-prev + off);
+                    } else if (big) {
+                        const c: i8 = @intCast(100 + rng.uintLessThan(u32, 27));
+                        v_codes[idx] = @bitCast(c);
+                    } else {
+                        v_codes[idx] = @bitCast(@as(i8, 3));
+                    }
+                }
+            };
+        }
+        if (fill == .nonfinite) {
+            self.q[3] = std.math.nan(f64);
+            const p0 = self.rowPos(0);
+            k_scales[((1 * self.cap() + p0) * BD + 7) / 16] = std.math.nan(f64);
+            v_scales[((0 * self.cap() + p0) * BD + 11) / 16] = std.math.inf(f64);
+        }
+
+        // `qsa_decode_parts_sym8` unpacks `float(int8) * float(sanitized_half_scale)` in f32 (no bf16 round).
+        self.k_vals = try a.alloc(f64, n_kv);
+        self.v_vals = try a.alloc(f64, n_kv);
+        for ([_][3]usize{ .{ 0, 0, 0 }, .{ 1, 1, 1 } }) |tag| {
+            const vals = if (tag[0] == 0) self.k_vals else self.v_vals;
+            const codes = if (tag[0] == 0) k_codes else v_codes;
+            const scales = if (tag[0] == 0) k_scales else v_scales;
+            for (vals, codes, 0..) |*dst, q, i| {
+                const raw_sc = scales[i / 16];
+                const sc: f64 = if (std.math.isFinite(raw_sc)) raw_sc else 0.0;
+                const q_i8: i8 = @bitCast(q);
+                const f: f32 = @floatCast(@as(f64, @floatFromInt(q_i8)) * sc);
+                dst.* = f;
+            }
+        }
+
+        self.rig.reset();
+        self.dropViews();
+        const st = self.rig.stream();
+        const capc: c_int = @intCast(self.cap());
+        const kvn: c_int = @intCast(shape.n);
+        const k_words = try host.packAffine(a, k_codes, HK * self.cap(), BD, 8);
+        const v_words = try host.packAffine(a, v_codes, HK * self.cap(), BD, 8);
+        const full = [4]mlx.mlx_array{
+            try self.rig.input(.uint32, &.{ 1, HK, capc, BD / 4 }, k_words),
+            try self.rig.input(.float16, &.{ 1, HK, capc, BD / 16 }, k_scales),
+            try self.rig.input(.uint32, &.{ 1, HK, capc, BD / 4 }, v_words),
+            try self.rig.input(.float16, &.{ 1, HK, capc, BD / 16 }, v_scales),
+        };
+        const widths = [4]c_int{ BD / 4, BD / 16, BD / 4, BD / 16 };
+        for (full, widths, &self.views) |f, w, *view| {
+            view.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(view, f, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, kvn, w }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+        }
+        const place_vals = [2]f64{
+            if (self.placed) @floatFromInt(self.live_end) else 0,
+            if (self.placed) @floatFromInt(self.dead_end) else 0,
+        };
+        self.args = .{
+            try self.rig.input(.bfloat16, &.{ 1, DEC_HQ, 1, BD }, self.q),
+            try self.rig.input(.float32, &.{1}, &.{SCALE}),
+            try self.rig.input(.int32, &.{ 1, 1, @intCast(shape.k) }, self.blocks),
+            self.views[0],
+            self.views[1],
+            self.views[2],
+            self.views[3],
+            try self.rig.input(.int32, &.{2}, &place_vals),
+        };
+        return true;
+    }
+
+    pub fn run(self: *DecSym8) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const DecSym8) usize {
+        return DEC_HQ * self.splitCount() * (BD + 2);
+    }
+
+    fn score(self: *const DecSym8, h: usize, j: usize) [2]f64 {
+        const g = h / DEC_GQA;
+        const pos = self.rowPos(j);
+        const qr = self.q[h * BD ..][0..BD];
+        const kr = self.k_vals[(g * self.cap() + pos) * BD ..][0..BD];
+        var d: V8 = @splat(0);
+        var m: V8 = @splat(0);
+        for (0..BD / 8) |i| {
+            const x = lanes(qr, i) * lanes(kr, i);
+            d += x;
+            m += @abs(x);
+        }
+        const c = @as(f64, SCALE) * LOG2E;
+        return .{ @reduce(.Add, d) * c, spec.gamma(SCORE_DEPTH, U) * @reduce(.Add, m) * c };
+    }
+
+    fn vrow(self: *const DecSym8, h: usize, j: usize) []const f64 {
+        const g = h / DEC_GQA;
+        return self.v_vals[(g * self.cap() + self.rowPos(j)) * BD ..][0..BD];
+    }
+
+    fn exact(self: *DecSym8, acc: ?spec.Accum, order: spec.Order, out: []f64) !void {
+        const ns = self.splitCount();
+        const n_acc = DEC_HQ * ns * BD;
+        const L = self.visibleLen();
+        var live_js: [DEC_CH]usize = undefined;
+        var p: [DEC_CH]f64 = undefined;
+        var t: [DEC_CH]f64 = undefined;
+        for (0..DEC_HQ) |h| for (0..ns) |s| {
+            const row = h * ns + s;
+            const lo = s * DEC_CH;
+            const hi = @min(lo + DEC_CH, L);
+            var terms: usize = 0;
+            if (lo < hi) {
+                for (lo..hi) |j| if (!self.isDead(j)) {
+                    live_js[terms] = j;
+                    terms += 1;
+                };
+            }
+            if (terms == 0) {
+                @memset(out[row * BD ..][0..BD], 0);
+                out[n_acc + 2 * row] = DEC_EMPTY_M;
+                out[n_acc + 2 * row + 1] = 0;
+                continue;
+            }
+            var m: f64 = -std.math.inf(f64);
+            for (live_js[0..terms], 0..) |j, i| {
+                t[i] = self.score(h, j)[0];
+                m = if (std.math.isNan(t[i]) or std.math.isNan(m)) std.math.nan(f64) else @max(m, t[i]);
+            }
+            for (p[0..terms], t[0..terms]) |*w, x| w.* = std.math.exp2(x - m);
+            for (0..BD) |d| {
+                for (t[0..terms], p[0..terms], live_js[0..terms]) |*x, w, j| x.* = w * self.vrow(h, j)[d];
+                out[row * BD + d] = if (acc) |ac| spec.sumIn(ac, order, t[0..terms]) else host.sum(t[0..terms]);
+            }
+            out[n_acc + 2 * row] = m;
+            out[n_acc + 2 * row + 1] = if (acc) |ac| spec.sumIn(ac, order, p[0..terms]) else host.sum(p[0..terms]);
+        };
+    }
+
+    pub fn reference(self: *DecSym8, want: []f64, mag: []f64) !void {
+        @memset(mag, 0);
+        try self.exact(null, .sequential, want);
+    }
+
+    pub fn simulate(self: *DecSym8, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        try self.exact(acc, order, out);
+    }
+
+    pub fn check(self: *DecSym8, at: spec.Gate) !?[]const u8 {
+        const ns = self.splitCount();
+        const out = self.rig.outputBytes();
+        const n_acc = DEC_HQ * ns * BD;
+        const L = self.visibleLen();
+        var got: [BD + 2]f64 = undefined;
+        var want: [BD + 2]f64 = undefined;
+        var allow: [BD + 2]f64 = undefined;
+        var sc: [DEC_CH][2]f64 = undefined;
+        var live_js: [DEC_CH]usize = undefined;
+        var planted: usize = 0;
+        for (0..DEC_HQ) |h| for (0..ns) |s| {
+            const row = h * ns + s;
+            for (0..BD) |d| got[d] = spec.read(.f32, out, row * BD + d);
+            got[BD] = spec.read(.f32, out, n_acc + 2 * row);
+            got[BD + 1] = spec.read(.f32, out, n_acc + 2 * row + 1);
+            const lo = s * DEC_CH;
+            const hi = @min(lo + DEC_CH, L);
+            var terms: usize = 0;
+            if (lo < hi) {
+                for (lo..hi) |j| if (!self.isDead(j)) {
+                    live_js[terms] = j;
+                    terms += 1;
+                };
+            }
+            if (terms == 0) {
+                @memset(&want, 0);
+                want[BD] = DEC_EMPTY_M;
+                @memset(&allow, 0);
+            } else {
+                var hi_s: f64 = -std.math.inf(f64);
+                var lo_s: f64 = std.math.inf(f64);
+                var dmax: f64 = 0;
+                var nan = false;
+                for (live_js[0..terms], 0..) |j, i| {
+                    sc[i] = self.score(h, j);
+                    if (std.math.isNan(sc[i][0])) nan = true else {
+                        hi_s = @max(hi_s, sc[i][0]);
+                        lo_s = @min(lo_s, sc[i][0]);
+                    }
+                    dmax = @max(dmax, sc[i][1]);
+                }
+                want[BD] = if (nan) std.math.nan(f64) else hi_s;
+                allow[BD] = dmax;
+                const mk = got[BD];
+                const tiles: f64 = @floatFromInt((terms + 7) / 8);
+                const eta = std.math.exp2(2 * U * (hi_s - lo_s + 2 * dmax)) * std.math.pow(f64, 1 + EXP2_ERR, tiles + 1) * std.math.pow(f64, 1 + U, tiles) - 1;
+                const g = spec.gamma(@as(f64, @floatFromInt(terms)) + 2 * tiles + 2, U);
+                var acc: [BD / 8]V8 = @splat(@splat(0));
+                var err: [BD / 8]V8 = @splat(@splat(0));
+                var mag: [BD / 8]V8 = @splat(@splat(0));
+                var vmx: [BD / 8]V8 = @splat(@splat(0));
+                var l: f64 = 0;
+                var le: f64 = 0;
+                for (0..terms) |i| {
+                    const p = std.math.exp2(sc[i][0] - mk);
+                    const delta = std.math.exp2(sc[i][1]) * (1 + eta) - 1;
+                    l += p;
+                    le += p * delta;
+                    const v = self.vrow(h, live_js[i]);
+                    const pv: V8 = @splat(p);
+                    const pd: V8 = @splat(p * delta);
+                    for (&acc, &err, &mag, &vmx, 0..) |*y, *ye, *ym, *ymx, k| {
+                        const x8 = lanes(v, k);
+                        y.* += pv * x8;
+                        ye.* += pd * @abs(x8);
+                        ym.* += pv * @abs(x8);
+                        ymx.* = @max(ymx.*, @abs(x8));
+                    }
+                }
+                const flushed = 0x1p-126 * @as(f64, @floatFromInt(terms));
+                for (acc, err, mag, vmx, 0..) |y, ye, ym, ymx, k| {
+                    want[8 * k ..][0..8].* = y;
+                    allow[8 * k ..][0..8].* = ye + @as(V8, @splat(g)) * (ym + ye) + @as(V8, @splat(flushed)) * ymx + @as(V8, @splat(0x1p-149));
+                }
+                want[BD + 1] = l;
+                allow[BD + 1] = le + g * (l + le) + flushed + 0x1p-149;
+            }
+            for (want) |x| {
+                if (spec.classOf(x) != .finite) planted += 1;
+            }
+            var why: [200]u8 = undefined;
+            if (host.within(&why, if (at == .nonfinite) .repeat else at, &got, &want, &allow)) |w| {
+                return std.fmt.bufPrint(&self.msg, "head {d} split {d}: {s}", .{ h, s, w }) catch &self.msg;
+            }
+        };
+        if (at == .nonfinite and planted == 0) return "the planted values leave every output finite: no proof";
+        return null;
+    }
+
+    fn chained(self: *DecSym8) ![2][]const u8 {
+        const a = self.rig.a;
+        try self.run();
+        var pa = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pa);
+        var pm = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pm);
+        try mlx.check(mlx.mlx_array_set(&pa, self.rig.output(0)));
+        try mlx.check(mlx.mlx_array_set(&pm, self.rig.output(1)));
+        const ns: c_int = @intCast(self.splitCount());
+        var mg = metal.Geometry{ .grid = .{ BD * @as(c_int, DEC_HQ), 1, 1 }, .tg = .{ BD, 1, 1 } };
+        mg.out(&.{ 1, DEC_HQ, 1, BD }, .bfloat16);
+        mg.dtype("T", .bfloat16);
+        mg.int("NS", ns);
+        try self.rig.launch(&dec_sym8_merge_launch, mg, &.{ pa, pm });
+        const ours = try a.dupe(u8, self.rig.outputBytes());
+        errdefer a.free(ours);
+        const view = DenseKVView{
+            .k = .{ .ctx = null },
+            .v = .{ .ctx = null },
+            .owned = false,
+            .scheme = .sym_i8,
+            .k_triple_q = self.args[3],
+            .k_triple_scales = self.args[4],
+            .v_triple_q = self.args[5],
+            .v_triple_scales = self.args[6],
+            .bits = 8,
+            .group_size = 16,
+            .kv_cap = @intCast(self.cap()),
+        };
+        var le_arr = mlx.mlx_array_new();
+        defer if (le_arr.ctx != null) {
+            _ = mlx.mlx_array_free(le_arr);
+        };
+        const le_opt: ?mlx.mlx_array = if (self.placed) blk: {
+            const le_val = [_]i32{@intCast(self.live_end)};
+            le_arr = mlx.mlx_array_new_data(&le_val, &[_]c_int{1}, 1, .int32);
+            break :blk le_arr;
+        } else null;
+        const y = (try sparse.qsaDecodeSym8(self.rig.stream(), self.args[0], &view, self.args[2], RATIO, SCALE, le_opt, @intCast(self.dead_end), if (self.placed) 8 else 0)) orelse return error.Declined;
+        defer _ = mlx.mlx_array_free(y);
+        return .{ ours, try self.rig.bytesOf(&.{y}) };
+    }
+};
+
+const dec_sym8_served: []const Shape = &.{ .{ .rows = 1, .n = 2100, .k = 512 }, .{ .rows = 1, .n = 4100, .k = 512 }, .{ .rows = 1, .n = 300, .k = 64 } };
+
 pub fn register(set: *kc.Set) !void {
     try set.add(Split, .initNax(set.a), .{
         .name = "qsa_nax_split bf16 cache (verify widths, NAX split-K)",
@@ -1074,12 +1656,13 @@ pub fn register(set: *kc.Set) !void {
         .served = served,
         .known = nan_split,
     }, null);
-    inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
+    inline for (.{ Kv.dense, Kv.q8, Kv.q4, Kv.sym8 }) |kv| {
         try set.add(Split, .init(set.a, kv), .{
             .name = "qsa_attn split " ++ switch (kv) {
                 .dense => "bf16 cache",
                 .q8 => "8-bit cache (g64)",
                 .q4 => "4-bit cache (g64)",
+                .sym8 => "sym8gs16 cache (g16)",
             } ++ " (verify widths, 16 splits)",
             .accum = .f32,
             .depth = noDepth,
@@ -1088,21 +1671,43 @@ pub fn register(set: *kc.Set) !void {
             .known = nan_split,
         }, null);
     }
-    inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
-        try set.add(Slots, .init(set.a, kv), .{
-            .name = "qsa_attn split slots " ++ switch (kv) {
-                .dense => "bf16 cache (batched decode, 16 splits)",
-                .q8 => "8-bit cache (g64) (batched decode, 16 splits)",
-                .q4 => "4-bit cache (g64) (batched decode, 16 splits)",
-            },
+    inline for (.{ Kv.dense, Kv.q8, Kv.q4, Kv.sym8 }) |kv| {
+        inline for (.{ 1, 2, 4 }) |ql| {
+            try set.add(Slots, .initSeq(set.a, kv, ql), .{
+                .name = "qsa_attn split slots " ++ switch (kv) {
+                    .dense => "bf16 cache",
+                    .q8 => "8-bit cache (g64)",
+                    .q4 => "4-bit cache (g64)",
+                    .sym8 => "sym8gs16 cache (g16)",
+                } ++ std.fmt.comptimePrint(" (S={d}, 16 splits)", .{ql}),
+                .accum = .f32,
+                .depth = noDepth,
+                .out = .f32,
+                .served = switch (kv) {
+                    .dense => if (ql == 1)
+                        &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 12 } }
+                    else
+                        &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 2052, .k = 4 } },
+                    .sym8 => if (ql == 1)
+                        &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 6 } }
+                    else
+                        &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 2052, .k = 4 } },
+                    .q8, .q4 => if (ql == 1)
+                        &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 3 }, .{ .rows = 512, .n = 2052, .k = 4 } }
+                    else
+                        &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 2052, .k = 4 } },
+                },
+                .known = nan_split,
+            }, null);
+        }
+    }
+    inline for (.{ false, true }) |placed| {
+        try set.add(DecSym8, .init(set.a, placed), .{
+            .name = if (placed) "qsa_decode_parts sym8gs16 placed (one token, 16 heads, dead tail)" else "qsa_decode_parts sym8gs16 (one token, 16 heads)",
             .accum = .f32,
             .depth = noDepth,
             .out = .f32,
-            // Two to twelve dense slots or two to four affine slots of one token, just past the budget and deep in a long cache.
-            .served = if (kv == .dense)
-                &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 12 } }
-            else
-                &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 3 }, .{ .rows = 512, .n = 2052, .k = 4 } },
+            .served = dec_sym8_served,
             .known = nan_split,
         }, null);
     }
@@ -1126,7 +1731,7 @@ test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cac
         const prev_nax = gather.qsa_nax_override;
         gather.qsa_nax_override = false;
         defer gather.qsa_nax_override = prev_nax;
-        inline for (.{ Kv.dense, Kv.q8, Kv.q4 }) |kv| {
+        inline for (.{ Kv.dense, Kv.q8, Kv.q4, Kv.sym8 }) |kv| {
             var p = Split.init(a, kv);
             defer p.deinit();
             for (served) |shape| {
@@ -1195,42 +1800,73 @@ test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cac
         }
     }
     inline for (.{ Kv.q8, Kv.q4 }) |kv| {
-        var p = Slots.init(a, kv);
+        for ([_]usize{ 1, 2, 4 }) |ql| {
+            var p = Slots.initSeq(a, kv, ql);
+            defer p.deinit();
+            for ([_]usize{ 2, 4 }) |n| {
+                try std.testing.expect(try p.prepare(.{ .rows = 512, .n = 2100, .k = n }, .random, n + ql * 17));
+                const got = try p.chained();
+                defer a.free(got[0]);
+                try std.testing.expectEqualSlices(u8, got[1], got[0]);
+            }
+        }
+    }
+    for ([_]usize{ 1, 2, 4 }) |ql| {
+        var p = Slots.initSeq(a, .sym8, ql);
         defer p.deinit();
-        for ([_]usize{ 2, 4 }) |n| {
-            try std.testing.expect(try p.prepare(.{ .rows = 512, .n = 2100, .k = n }, .random, n));
+        const ns: []const usize = if (ql == 1) &[_]usize{ 2, 4, 6 } else &[_]usize{ 2, 4 };
+        for (ns) |n| {
+            try std.testing.expect(try p.prepare(.{ .rows = 512, .n = 2100, .k = n }, .random, n + ql * 19));
             const got = try p.chained();
+            defer a.free(got[0]);
+            try std.testing.expectEqualSlices(u8, got[1], got[0]);
+        }
+    }
+    inline for (.{ false, true }) |placed| {
+        var d = DecSym8.init(a, placed);
+        defer d.deinit();
+        for (dec_sym8_served) |shape| {
+            try std.testing.expect(try d.prepare(shape, .random, shape.n + @intFromBool(placed)));
+            const got = try d.chained();
             defer a.free(got[0]);
             try std.testing.expectEqualSlices(u8, got[1], got[0]);
         }
     }
     if (device.naxAvailable()) {
-        var p = Slots.init(a, .dense);
-        defer p.deinit();
-        for ([_]usize{ 2, 4, 12 }) |n| {
-            try std.testing.expect(try p.prepare(.{ .rows = 512, .n = 2100, .k = n }, .random, n));
-            const got = try p.chained();
-            defer a.free(got[0]);
-            try std.testing.expectEqualSlices(u8, got[1], got[0]);
+        for ([_]usize{ 1, 2, 4 }) |ql| {
+            var p = Slots.initSeq(a, .dense, ql);
+            defer p.deinit();
+            const ns: []const usize = if (ql == 1) &[_]usize{ 2, 4, 12 } else &[_]usize{ 2, 4 };
+            for (ns) |n| {
+                try std.testing.expect(try p.prepare(.{ .rows = 512, .n = 2100, .k = n }, .random, n + ql * 23));
+                const got = try p.chained();
+                defer a.free(got[0]);
+                try std.testing.expectEqualSlices(u8, got[1], got[0]);
+            }
         }
     }
 }
 
 test "kernel contract qwen4_exp: qsa_attn dense slots passes gates 1-4" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();
-    try set.add(Slots, .init(a, .dense), .{
-        .name = "qsa_attn split slots bf16 cache (batched decode, 16 splits)",
-        .accum = .f32,
-        .depth = noDepth,
-        .out = .f32,
-        .served = &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 12 } },
-        .known = nan_split,
-    }, null);
+    inline for (.{ 1, 2, 4 }) |ql| {
+        try set.add(Slots, .initSeq(a, .dense, ql), .{
+            .name = std.fmt.comptimePrint("qsa_attn split slots bf16 cache (S={d}, 16 splits)", .{ql}),
+            .accum = .f32,
+            .depth = noDepth,
+            .out = .f32,
+            .served = if (ql == 1)
+                &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 9000, .k = 4 }, .{ .rows = 512, .n = 2052, .k = 12 } }
+            else
+                &.{ .{ .rows = 512, .n = 2100, .k = 2 }, .{ .rows = 512, .n = 2052, .k = 4 } },
+            .known = nan_split,
+        }, null);
+    }
     var t: kc.gates.Tally = .{};
     try kc.gates.runAll(a, set.kernels.items, 0xc0de, &t);
-    try std.testing.expectEqual(@as(usize, 1), t.passed);
+    try std.testing.expectEqual(@as(usize, 3), t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 }

@@ -64,10 +64,9 @@ fn harmonySegmentAt(text: []const u8, seg_start: usize, seg_end: usize) ?Harmony
 
 /// gpt_oss channel split. Claims the text only when `<|channel|>` is present.
 /// First segment of each destination wins. A tool segment's body rides out as
-/// content ONLY when there is no final segment, so the KeepingMarkup callers
-/// can still see the call and the trim wrapper cuts it from display — the same
-/// contract muse's splitter honours.
-pub fn splitHarmonyChannels(text: []const u8) ?ThinkSplit {
+/// content ONLY when `keep_tool_body` is true and there is no final segment;
+/// visible splits pass `false` so raw JSON call arguments never echo as prose.
+fn splitHarmonyChannelsOpts(text: []const u8, keep_tool_body: bool) ?ThinkSplit {
     if (std.mem.indexOf(u8, text, HARMONY_CHANNEL_TAG) == null) return null;
     var reasoning: ?[]const u8 = null;
     var content: ?[]const u8 = null;
@@ -99,8 +98,18 @@ pub fn splitHarmonyChannels(text: []const u8) ?ThinkSplit {
     if (!routed) return null;
     return .{
         .reasoning_content = reasoning,
-        .content = content orelse (tool_body orelse ""),
+        .content = content orelse (if (keep_tool_body) (tool_body orelse "") else ""),
     };
+}
+
+pub fn splitHarmonyChannels(text: []const u8) ?ThinkSplit {
+    return splitHarmonyChannelsOpts(text, true);
+}
+
+/// Visible-content Harmony split: omits `to=functions.*` tool-call bodies so
+/// raw JSON arguments never leak into client-rendered prose or tool preambles.
+pub fn splitHarmonyChannelsVisible(text: []const u8) ?ThinkSplit {
+    return splitHarmonyChannelsOpts(text, false);
 }
 
 /// What a harmony segment header at the START of a streaming buffer means.
@@ -299,6 +308,10 @@ test "splitHarmonyChannels: commentary to=functions.X is a TOOL body, never cont
     const split = splitHarmonyChannels(text).?;
     try std.testing.expectEqualStrings("Need weather.", split.reasoning_content.?);
     try std.testing.expectEqualStrings("{\"location\":\"SF\"}", split.content);
+    // Visible split drops the recipient tool body so raw JSON arguments never echo as prose.
+    const vis = splitHarmonyChannelsVisible(text).?;
+    try std.testing.expectEqualStrings("Need weather.", vis.reasoning_content.?);
+    try std.testing.expectEqualStrings("", vis.content);
 }
 
 test "splitHarmonyChannels: recipient may sit AFTER the channel name" {

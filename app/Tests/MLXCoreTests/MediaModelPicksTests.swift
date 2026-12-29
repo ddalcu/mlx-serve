@@ -130,7 +130,7 @@ final class MediaModelPicksTests: XCTestCase {
                                      memory: SystemMemoryInfo(totalBytes: 64 * gb, usableBytes: 64 * gb),
                                      capabilityOf: \.capabilityLabel).count, 1)
         // 3D: meshes are one job and Gaussian splats another.
-        let meshes = Model3DModelPreset.all.filter { $0.family != .idol }
+        let meshes = Model3DModelPreset.all.filter { !$0.family.makesSplats }
         XCTAssertEqual(
             MediaModelPicks.featured(meshes,
                                      memory: SystemMemoryInfo(totalBytes: 64 * gb, usableBytes: 64 * gb),
@@ -143,10 +143,12 @@ final class MediaModelPicksTests: XCTestCase {
     func testThe3DCatalogueLeadsWithIdolThenTheBestMeshModel() {
         let big = MediaModelPicks.featured(Model3DModelPreset.all, memory: SystemMemoryInfo(totalBytes: 64 * gb, usableBytes: 64 * gb),
                                            capabilityOf: \.capabilityLabel)
-        XCTAssertEqual(big.map(\.preset.id), [Model3DModelPreset.idol_8bit.id, Model3DModelPreset.trellis2_8bit.id])
+        XCTAssertEqual(big.map(\.preset.id), [Model3DModelPreset.idol_8bit.id, Model3DModelPreset.trellis2_8bit.id,
+                                          Model3DModelPreset.flito_fp16.id])
         let small = MediaModelPicks.featured(Model3DModelPreset.all, memory: SystemMemoryInfo(totalBytes: 16 * gb, usableBytes: 16 * gb),
                                              capabilityOf: \.capabilityLabel)
-        XCTAssertEqual(small.map(\.preset.id), [Model3DModelPreset.idol_8bit.id, Model3DModelPreset.hunyuan3d21_8bit.id])
+        XCTAssertEqual(small.map(\.preset.id), [Model3DModelPreset.idol_8bit.id, Model3DModelPreset.hunyuan3d21_8bit.id,
+                                            Model3DModelPreset.flito_fp16.id])
         XCTAssertEqual(MediaModelPicks.others(Model3DModelPreset.all, featured: big).map(\.id),
                        [Model3DModelPreset.hunyuan3d21_8bit.id, Model3DModelPreset.pixal3d_8bit.id])
     }
@@ -155,7 +157,7 @@ final class MediaModelPicksTests: XCTestCase {
     func testIdolIsFeaturedForItsOwnJobBesideTheBestMeshModel() {
         let picks = MediaModelPicks.featured(Model3DModelPreset.all, memory: SystemMemoryInfo(totalBytes: 64 * gb, usableBytes: 64 * gb),
                                              capabilityOf: \.capabilityLabel)
-        XCTAssertEqual(picks.count, 2)
-        XCTAssertNotEqual(picks[0].capability, picks[1].capability)
+        XCTAssertEqual(picks.count, 3)
+        XCTAssertEqual(Set(picks.map(\.capability)).count, 3)
     }
 }

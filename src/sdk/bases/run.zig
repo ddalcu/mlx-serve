@@ -191,6 +191,18 @@ pub fn declares(comptime Base: type, mode: abi.Mode) bool {
     return abi.declaresMode(.{ .batches_decode = Base.batches_decode }, mode);
 }
 
+/// Frees what a failed forward left in `out`.
+pub fn clearForwardOut(out: *abi.ForwardOut, captured: usize) void {
+    for ([_]*abi.Array{ &out.logits, &out.hidden }) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = a.ctx });
+        a.* = .{};
+    };
+    if (out.captured) |c| for (c[0..captured]) |*a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(.{ .ctx = a.ctx });
+        a.* = .{};
+    };
+}
+
 /// `ModelTable.forward` over a model of `Base`: checks the mode and the shapes, runs the forward in its own graph and
 /// hands every result out as a new reference.
 pub fn tableForward(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {

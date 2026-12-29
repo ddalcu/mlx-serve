@@ -4,6 +4,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const Constraint = @import("../grammar/constraint.zig").Constraint;
 const ThinkBound = @import("forced.zig").ThinkBound;
 const ToolForce = @import("forced.zig").ToolForce;
+const NameWindow = @import("name_window.zig").NameWindow;
 const Bias = @import("../../abi/engine.zig").Bias;
 
 /// Sampling parameters for token generation.
@@ -32,6 +33,8 @@ pub const SamplingParams = struct {
     think_bound: ?*ThinkBound = null,
     /// Forced tool-call opener (`ToolForce`), owned like `think_bound`.
     tool_force: ?*ToolForce = null,
+    /// The declared-name trie a tool call's name is held to (`NameWindow`), owned like `think_bound`.
+    tool_window: ?*NameWindow = null,
     /// Reserved-token suppression mask: `[vocab]` bool, true = the sampler
     /// must never draw this id (reserved specials like `<|fim_hole|>`, which
     /// a degenerate distribution can rank top-5 at a collapsed position — a

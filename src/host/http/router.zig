@@ -11,6 +11,7 @@ const lan_mod = @import("../lan/lan.zig");
 const multipart = @import("multipart.zig");
 const ws_mod = @import("ws.zig");
 const http_server = @import("server.zig");
+const model_queue = @import("model_queue.zig");
 const request_model = @import("../api/request_model.zig");
 
 const Conn = @import("conn.zig").Conn;
@@ -41,11 +42,14 @@ const handleModelsRescan = @import("../api/models.zig").handleModelsRescan;
 const handleLoadModelStrict = @import("../api/models.zig").handleLoadModelStrict;
 const handleTranscriptions = @import("../api/audio.zig").handleTranscriptions;
 const handleSpeech = @import("../api/audio.zig").handleSpeech;
+const motion_api = @import("../api/audio/motion.zig");
 const handleGen = @import("../media_jobs/http.zig").handleGen;
 const handleUnloadModelStrict = @import("../api/models.zig").handleUnloadModelStrict;
 const handleProps = @import("../api/props.zig").handleProps;
 const handlePropsNoModel = @import("../api/props.zig").handlePropsNoModel;
 const handleStatusPage = @import("../api/props.zig").handleStatusPage;
+const route_table = @import("routes.zig");
+const openapi_api = @import("../api/openapi.zig");
 const handleEmbeddings = @import("../api/embeddings.zig").handleEmbeddings;
 const handleTokenize = @import("../api/tokenize.zig").handleTokenize;
 const handleDetokenize = @import("../api/tokenize.zig").handleDetokenize;
@@ -64,13 +68,16 @@ const logSafePath = @import("respond.zig").logSafePath;
 const logSafeBody = @import("respond.zig").logSafeBody;
 const findHeaderValue = @import("request.zig").findHeaderValue;
 const apiKeyGateApplies = @import("auth.zig").apiKeyGateApplies;
-const peerIsLoopback = @import("auth.zig").peerIsLoopback;
+const admitBrowser = @import("auth.zig").admitBrowser;
+const isForwarded = @import("auth.zig").isForwarded;
+const peerIsThisMachine = @import("auth.zig").peerIsThisMachine;
 const checkCacheTransferAuth = @import("auth.zig").checkCacheTransferAuth;
 const sendCacheTransferDenial = @import("auth.zig").sendCacheTransferDenial;
 const lanGateApplies = @import("../lan/http.zig").lanGateApplies;
 const isTunneledRequest = @import("../lan/http.zig").isTunneledRequest;
 const lanShareDenial = @import("../lan/http.zig").lanShareDenial;
 const handleLanProxy = @import("../lan/http.zig").handleLanProxy;
+const sendLanProofRefusal = @import("../lan/http.zig").sendLanProofRefusal;
 const handleProviderProxy = @import("../lan/http.zig").handleProviderProxy;
 const handleProvidersReload = @import("../lan/http.zig").handleProvidersReload;
 const queryParamValue = @import("auth.zig").queryParamValue;
@@ -95,59 +102,12 @@ const handleResponsesCompact = responses.handleResponsesCompact;
 const handleResponses = responses.handleResponses;
 const handleResponsesWebSocket = @import("../api/responses/ws.zig").handleResponsesWebSocket;
 
-/// Every path `handleConnection` dispatches. Kept beside the chain rather than
-/// derived from it because one question has to be answerable BEFORE a model is
-/// resolved: does this endpoint exist at all?
-///
-/// Resolution runs ahead of dispatch, so without this an unknown path on a
-/// server with no default model returned 503 "No default model configured"
-/// instead of 404 — and a path's existence has nothing to do with model state.
+/// Every path `handleConnection` dispatches, derived from the single route table
+/// (`routes.zig`) shared with `/openapi.json` and `app-web`.
+/// Kept above dispatch because existence must be answerable BEFORE model resolution:
+/// an unknown path on a server with no default model returns 404, not 503.
 /// Every dispatch compare goes through `isRoute`, which refuses to compile a path missing here.
-const ROUTE_PATHS = [_][]const u8{
-    "/",
-    "/api/chat",
-    "/api/embed",
-    "/api/embeddings",
-    "/api/generate",
-    "/api/ps",
-    "/api/pull",
-    "/api/show",
-    "/api/tags",
-    "/api/version",
-    "/detokenize",
-    "/health",
-    "/launch",
-    "/metrics",
-    "/metrics.json",
-    "/props",
-    "/tokenize",
-    "/v1/3d/generations",
-    "/v1/audio/music-generations",
-    "/v1/audio/sound-generations",
-    "/v1/audio/speech",
-    "/v1/audio/transcriptions",
-    "/v1/cache/export",
-    "/v1/cache/import",
-    "/v1/chat/completions",
-    "/v1/completions",
-    "/v1/decisions",
-    "/v1/systemone",
-    "/v1/embeddings",
-    "/v1/images/edits",
-    "/v1/images/generations",
-    "/v1/load-model",
-    "/v1/load-progress",
-    "/v1/messages",
-    "/v1/models",
-    "/v1/models/rescan",
-    "/v1/providers",
-    "/v1/providers/reload",
-    "/v1/recall",
-    "/v1/responses",
-    "/v1/responses/compact",
-    "/v1/unload-model",
-    "/v1/video/generations",
-};
+const ROUTE_PATHS = route_table.ROUTE_PATHS;
 
 /// Is `path` an endpoint this server serves at all (any method)?
 fn routeExists(path: []const u8) bool {
@@ -208,13 +168,14 @@ pub fn payloadTooLargeMessage(buf: []u8, got: usize, cap: usize) []const u8 {
 }
 
 fn keyGateCovers(stream: *const Conn, method: []const u8, path: []const u8) bool {
-    return apiKeyGateApplies(http_server.g_api_key != null, http_server.g_api_key_strict, peerIsLoopback(stream)) and
+    return apiKeyGateApplies(http_server.g_api_key != null, http_server.g_api_key_strict, peerIsThisMachine(stream)) and
         !std.mem.eql(u8, method, "OPTIONS") and
         !(std.mem.eql(u8, method, "GET") and isRoute(path, "/health"));
 }
 
 fn sendKeyRefusal(stream: *Conn, method: []const u8, path: []const u8, raw_headers: []const u8, raw_path: []const u8) !void {
     log.debug("{s} {s} -> 401 (missing/invalid API key)\n", .{ method, path });
+    if (try sendLanProofRefusal(stream, raw_headers)) return;
     if (wantsLoginPage(method, path, raw_headers))
         try sendResponse(stream, "401 Unauthorized", "text/html; charset=utf-8", loginPage(raw_headers, raw_path))
     else
@@ -223,6 +184,11 @@ fn sendKeyRefusal(stream: *Conn, method: []const u8, path: []const u8, raw_heade
 
 /// The login form's POST carries a key of at most 512 encoded bytes.
 const LOGIN_FORM_MAX_BYTES = 4096;
+
+/// Routes whose body is raw bytes: nothing in it is JSON to measure or to read a `model` from.
+fn isBinaryBodyRoute(path: []const u8) bool {
+    return isRoute(path, "/v1/cache/import") or isRoute(path, "/v1/audio/motion");
+}
 
 fn isCacheRoute(path: []const u8) bool {
     return isRoute(path, "/v1/cache/export") or isRoute(path, "/v1/cache/import");
@@ -266,7 +232,9 @@ pub fn handleConnection(
     };
     var head: RequestHead = .{};
     if (!try readHead(stream, &head, REQUEST_READ_LIMIT_MS)) return;
-    if (try refusedBeforeBody(stream, &head)) return drainBody(stream, &head, REQUEST_READ_LIMIT_MS);
+    stream.forwarded = isForwarded(head.bytes());
+    if (!try admitBrowser(allocator, stream, head.bytes()) or try refusedBeforeBody(stream, &head))
+        return drainBody(stream, &head, REQUEST_READ_LIMIT_MS);
     const raw = (try readBody(allocator, stream, &head, REQUEST_READ_LIMIT_MS)) orelse return;
     defer raw.deinit(allocator);
     // The request's ablation key points into `raw.buf`.
@@ -287,8 +255,11 @@ pub fn handleConnection(
     // carries its model in a multipart FIELD, which only the content-type's
     // boundary lets us find (`parseModelFromRequest`).
     const request_content_type = findHeaderValue(request[0..header_end_pos], "content-type") orelse "";
+    const polling = @import("respond.zig").isPollingRoute(method, path);
+    const scope = log.beginRequest(if (polling) 0 else log.nextRequestId(), polling);
+    defer log.endRequest(scope);
     logHttpRequest(method, logSafePath(raw_path), logSafeBody(method, path, request_content_type, request_body));
-    if (!isRoute(path, "/v1/cache/import") and multipart.boundaryFromContentType(request_content_type) == null and jsonNestingDepth(request_body) > MAX_JSON_DEPTH) {
+    if (!isBinaryBodyRoute(path) and multipart.boundaryFromContentType(request_content_type) == null and jsonNestingDepth(request_body) > MAX_JSON_DEPTH) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request JSON nests deeper than 4096 levels", 400);
         return;
     }
@@ -338,13 +309,22 @@ pub fn handleConnection(
         }
     }
 
+    // The requested model is read once, so the LAN gate judges exactly what dispatch runs. It comes from the RAW body,
+    // where Swift writes `org/repo` as `org\/repo`: unescaped here for every consumer below.
+    var model_id_buf: [512]u8 = undefined;
+    var query_model_buf: [512]u8 = undefined;
+    // The proxies splice over the value as written, so they also get the raw slice.
+    const body_model = if (isBinaryBodyRoute(path)) null else parseModelFromRequest(request_body, request_content_type);
+    const query_model = if (body_model == null) queryModel(&query_model_buf, raw_path) else null;
+    var requested_model_id = lan_mod.unescapeJsonSlashes(&model_id_buf, body_model orelse query_model orelse "");
+
     // ── LAN sharing gate. With sharing ON and no --api-key set, a non-loopback
     //    client gets exactly the shared inference surface: allowlisted routes
     //    (lan.routeClass) on shared models only. With a key set, unauthorized
     //    non-loopback requests already died above and key-holders keep full
     //    access — so this gate only exists in keyless mode.
     if (!cache_internal and lanGateApplies(stream)) {
-        if (lanShareDenial(http_server.g_lan.?, registry, method, path, request_body, request_content_type, isTunneledRequest(request[0..header_end_pos]))) |denial| {
+        if (lanShareDenial(http_server.g_lan.?, registry, method, path, requested_model_id, isTunneledRequest(request[0..header_end_pos]))) |denial| {
             log.debug("{s} {s} -> 403 (lan: {s})\n", .{ method, path, denial });
             try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", denial, 403);
             return;
@@ -358,14 +338,18 @@ pub fn handleConnection(
     //    of the Responses API are pure registry/store reads — no model
     //    needed.
     if (std.mem.eql(u8, method, "HEAD") and isRoute(path, "/")) {
-        log.debug("HEAD / -> 200\n", .{});
         try sendResponse(stream, "200 OK", "text/plain", "");
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/health")) {
         const reply = healthReply(mlx.gpuContextLost(), startup_work.pending());
-        log.debug("GET  /health -> {s}\n", .{reply.status});
         try sendResponse(stream, reply.status, "application/json", reply.body);
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and isRoute(path, "/openapi.json")) {
+        const body = try openapi_api.renderJson(allocator);
+        defer allocator.free(body);
+        try sendResponseQuiet(stream, "200 OK", "application/json", body);
         return;
     }
     // The console. It belongs here, above resolution, for the same reason
@@ -376,7 +360,6 @@ pub fn handleConnection(
     // root — the first page a person opens. Everything it renders from
     // the model it now fetches from /v1/models + /props client-side.
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/")) {
-        log.debug("GET  / -> 200 (console)\n", .{});
         try handleStatusPage(stream);
         return;
     }
@@ -387,6 +370,7 @@ pub fn handleConnection(
             var out: std.Io.Writer.Allocating = .init(allocator);
             defer out.deinit();
             try instr.renderPrometheus(m, &out.writer);
+            try model_queue.renderPrometheus(stream.io, &out.writer);
             // Quiet: don't dump the ~3 KB scrape body every 2 s at debug level.
             try sendResponseQuiet(stream, "200 OK", "text/plain; version=0.0.4; charset=utf-8", out.written());
         } else {
@@ -411,12 +395,10 @@ pub fn handleConnection(
         return;
     }
     if (std.mem.eql(u8, method, "OPTIONS")) {
-        log.debug("OPTIONS {s} -> 204\n", .{path});
         try sendResponse(stream, "204 No Content", "text/plain", "");
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/models")) {
-        log.debug("GET  /v1/models -> 200\n", .{});
         // A keyless LAN peer sees only shared models and never the remote
         // stubs (a mirrored entry would invite multi-hop loops). Peer
         // discovery fetches self-identify with the X-MLX-LAN marker and get
@@ -452,7 +434,6 @@ pub fn handleConnection(
         // Phase E: explicit cold-load. Keep strict semantics — unknown ids
         // get a 404 here even though the main dispatch path below falls
         // back to default for SDK compatibility.
-        log.debug("POST /v1/load-model -> 200\n", .{});
         try handleLoadModelStrict(allocator, stream, request_body);
         return;
     }
@@ -469,7 +450,6 @@ pub fn handleConnection(
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/unload-model")) {
         // Free a model's resident GPU state (the app's load→generate→unload
         // default). The stub stays registered so it can reload. Idempotent.
-        log.debug("POST /v1/unload-model -> 200\n", .{});
         try handleUnloadModelStrict(allocator, stream, request_body);
         return;
     }
@@ -532,22 +512,6 @@ pub fn handleConnection(
     // names like "gpt-4" or "claude-opus-4-x" expecting the local server to
     // just respond with whatever it has loaded; the multi-model registry's
     // strict-id semantics are opt-in by sending an id we registered.
-    // Swift's JSON writers escape '/' as '\\/' (Foundation does this
-    // unconditionally, both JSONSerialization and JSONEncoder). That is legal
-    // JSON, but the id is read out of the RAW body, so an HF-style `org/repo`
-    // id arrived as `Runpod\\/FLUX.2-…`, matched nothing in the registry, and
-    // silently fell through to the default model — a 400 "does not support
-    // this media modality" on the gen endpoints, and a wrong-model answer on
-    // chat (live from the iPhone app). Canonicalise once, here,
-    // so every consumer below (proxy, peek, ensureLoaded) sees the real id.
-    var model_id_buf: [512]u8 = undefined;
-    var query_model_buf: [512]u8 = undefined;
-    // The proxies splice over the value as written, so they also get the raw slice.
-    const body_model = if (isRoute(path, "/v1/cache/import")) null else parseModelFromRequest(request_body, request_content_type);
-    var requested_model_id = lan_mod.unescapeJsonSlashes(
-        &model_id_buf,
-        body_model orelse queryModel(&query_model_buf, raw_path) orelse "",
-    );
     // ── LAN-discovered remote model (`<id>@<peer>`) → proxy the request to
     //    its host byte-for-byte, model field rewritten to the bare id.
     //    Any DIRECT client may initiate the hop (loopback app, the
@@ -574,16 +538,10 @@ pub fn handleConnection(
         !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
         if (try refuseProxiedAblation(allocator, stream, request_body)) return;
-        try handleLanProxy(allocator, stream, http_server.g_lan.?, method, raw_path, request_body, body_model, requested_model_id);
+        try handleLanProxy(allocator, stream, http_server.g_lan.?, method, raw_path, request[0..header_end_pos], request_body, body_model, requested_model_id);
         return;
     }
-    // Counted from here to the response's end: a burst's requests decide their spec mode before any reaches the
-    // engine, so the engine's own count misses them (`request_options.requestHasCompany`).
     const text_gen = isTextGenRoute(method, path);
-    if (text_gen) _ = request_options.text_gen_live.fetchAdd(1, .monotonic);
-    defer if (text_gen) {
-        _ = request_options.text_gen_live.fetchSub(1, .monotonic);
-    };
     // A `+glp` id names its base model, steered; every submit surface reads the flag off the conn.
     stream.glp = false;
     if (request_model.glpBase(requested_model_id, path)) |base| {
@@ -607,10 +565,18 @@ pub fn handleConnection(
                 try sendUnknownModel(allocator, stream, path);
                 return;
             }
-            if (routeExists(path) and registry.default_id.len > 0) noteModelFallback(method, path, requested_model_id, registry.default_id);
             if (requested_model_id.len > 0) stream.fallback_from = requested_model_id;
             requested_model_id = "";
         },
+    }
+    // A headless server can promote a different default while a request waits, or between turns.
+    if (requested_model_id.len == 0 or std.mem.eql(u8, requested_model_id, "mlx-serve")) {
+        registry.mutex.lockUncancelable(stream.io);
+        requested_model_id = registry.default_id;
+        registry.mutex.unlock(stream.io);
+        if (stream.fallback_from) |from| {
+            if (routeExists(path) and requested_model_id.len > 0) noteModelFallback(method, path, from, requested_model_id);
+        }
     }
     if (stream.glp and !glpServed(registry, stream.io, requested_model_id)) {
         try sendBadRequest(allocator, stream, path, "No GLP vector for this model: enable one in its Model Settings (GET /v1/models lists the +glp variants)");
@@ -674,6 +640,38 @@ pub fn handleConnection(
             return;
         }
     }
+    if (isRoute(path, "/v1/audio/conversation")) {
+        if (!std.mem.eql(u8, method, "GET") or !ws_mod.isUpgrade(request[0..header_end_pos]))
+            return sendBadRequest(allocator, stream, path, "Use a WebSocket upgrade for live microphone audio");
+        if (stream.fallback_from != null or query_model == null or requested_model_id.len == 0)
+            return sendBadRequest(allocator, stream, path, "Specify a registered recognition model with ?model=");
+        if (http_server.shutdown_requested.load(.acquire))
+            return sendAdmissionError(allocator, stream, path, 503, "server_shutting_down", "The server is shutting down.");
+        const lang = if (queryParamValue(raw_path, "language")) |code| @import("../api/audio/transcription.zig").languageName(code) orelse
+            return sendBadRequest(allocator, stream, path, "Unsupported recognition language") else null;
+        var motion_buf: [512]u8 = undefined;
+        const motion_model = request_model.queryDecoded(&motion_buf, raw_path, "motion_model");
+        return @import("../api/audio/conversation.zig").handle(stream, request[0..header_end_pos], scheduler, requested_model_id, lang, motion_model);
+    }
+    const status_read = isStatusRoute(method, path);
+    if (!status_read and requested_model_id.len == 0)
+        return sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, error.NoDefaultModel);
+    if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses") and ws_mod.isUpgrade(request[0..header_end_pos])) {
+        if (http_server.shutdown_requested.load(.acquire))
+            return sendAdmissionError(allocator, stream, path, 503, "server_shutting_down", "The server is shutting down.");
+        return handleResponsesWebSocket(allocator, stream, request[0..header_end_pos], scheduler, requested_model_id);
+    }
+    if (!status_read) request_model.g_model_aliases.refreshNow(stream.io);
+    const limited = !status_read and request_model.g_model_aliases.has_request_limits.load(.acquire);
+    const permit: model_queue.Permit = if (status_read) .{} else switch (try model_queue.admit(allocator, stream, requested_model_id, text_gen)) {
+        .admitted => |slot| slot,
+        .cancelled => return,
+        .refused => |e| {
+            defer allocator.free(e.message);
+            return sendAdmissionError(allocator, stream, path, e.code, e.reason, e.message);
+        },
+    };
+    defer permit.finish(stream);
     const lm = scheduler.ensureLoaded(requested_model_id) catch |err| {
         // Headless gen-only boot (media models resident, no default chat
         // model): /props keeps answering with the live memory counters —
@@ -686,8 +684,10 @@ pub fn handleConnection(
         return;
     };
     // A status read must not look like use — see `isStatusRoute`.
-    const status_read = isStatusRoute(method, path);
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
+    // Even a literal id of "mlx-serve" is resolved as the current default by ensureLoaded.
+    if (limited and !std.mem.eql(u8, requested_model_id, lm.id))
+        return sendAdmissionError(allocator, stream, path, 503, "default_model_changed", "The default model changed. Retry the request.");
 
     // ── Phase C: handlers take `lm` directly and extract their own
     //    locals. handleConnection only needs one decision for every
@@ -697,21 +697,7 @@ pub fn handleConnection(
     //    textGenRejectReason).
     const text_gen_reject: ?[]const u8 = textGenRejectReason(textGenTargetOf(lm));
 
-    // ── WebSocket upgrade for /v1/responses ──
-    // Detect Upgrade: websocket BEFORE the regular route dispatch so the
-    // GET method (used for the upgrade handshake) doesn't fall through to
-    // the 404 branch.
-    if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses") and ws_mod.isUpgrade(request[0..header_end_pos])) {
-        if (text_gen_reject) |reason| {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-            return;
-        }
-        try handleResponsesWebSocket(allocator, stream, request[0..header_end_pos], lm);
-        return;
-    }
-
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
-        log.debug("GET  /props -> 200\n", .{});
         try handleProps(allocator, stream, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/completions")) {
         if (text_gen_reject) |reason| {
@@ -798,6 +784,8 @@ pub fn handleConnection(
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const ct = findHeaderValue(request[0..header_end], "content-type") orelse "";
         try handleTranscriptions(allocator, stream, request[header_end + 4 .. total_read], ct, lm);
+    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/motion")) {
+        try motion_api.handle(allocator, stream, raw_path, request_body, scheduler, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/speech")) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
@@ -880,8 +868,8 @@ fn isTextGenRoute(method: []const u8, path: []const u8) bool {
         for (routes) |r| if (std.mem.eql(u8, path, r)) return true;
         return false;
     }
-    // WebSocket upgrade handshake for /v1/responses.
-    return std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses");
+    // WebSocket upgrades that submit text generation or transcription work.
+    return std.mem.eql(u8, method, "GET") and (isRoute(path, "/v1/responses") or isRoute(path, "/v1/audio/conversation"));
 }
 
 /// Is the model `id` names (the default for "") resident right now?
@@ -957,6 +945,17 @@ fn glpServed(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
     return request_model.glpOffered(io, &request_model.g_model_aliases, registry.peekLocked(id) orelse return false);
 }
 
+fn sendAdmissionError(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, code: u32, reason: []const u8, message: []const u8) !void {
+    stream.retry_after = true;
+    const busy = code == 429;
+    const status = if (busy) "429 Too Many Requests" else "503 Service Unavailable";
+    if (isRoute(path, "/v1/messages"))
+        return anthropic_api.sendAnthropicErrorWithReason(allocator, stream, if (busy) "rate_limit_error" else "api_error", message, code, reason);
+    if (std.mem.startsWith(u8, path, "/api/"))
+        return sendOllamaError(allocator, stream, status, message);
+    return @import("errors.zig").sendErrorResponseWithReason(allocator, stream, status, if (busy) "rate_limit_error" else "server_error", message, code, reason);
+}
+
 /// `--strict-model-ids`: the 404 in the calling API's own error shape, so its SDK raises its not-found error.
 fn sendUnknownModel(allocator: std.mem.Allocator, stream: *Conn, path: []const u8) !void {
     const msg = "Unknown model id; GET /v1/models lists the models this server serves";
@@ -1019,9 +1018,8 @@ test "routeExists answers endpoint existence without consulting the model" {
 }
 
 test "the index page documents every endpoint the server serves (drift guard)" {
-    // The API reference is static data in app-web (`apiReference`); a route
-    // added here and not there is missing from the built page. The finer check
-    // (exact rows, both directions) is app-web's own test, which CI does not run.
+    // The API reference in app-web is generated from `src/host/http/routes.zig`;
+    // a route added there without rebuilding `src/html/index.html` fails here.
     const page = @embedFile("../../html/index.html");
     for (ROUTE_PATHS) |p| {
         // "/" is the page itself — trivially present and not worth documenting
@@ -1058,6 +1056,7 @@ test "isTextGenRoute covers exactly the guarded surfaces" {
     try std.testing.expect(isTextGenRoute("GET", "/v1/responses")); // WS upgrade
     // Transcription decodes text on the LM trunk: a media model is refused before it loads.
     try std.testing.expect(isTextGenRoute("POST", "/v1/audio/transcriptions"));
+    try std.testing.expect(isTextGenRoute("GET", "/v1/audio/conversation"));
     // Media + embedding routes must NOT be gated — they serve these models.
     try std.testing.expect(!isTextGenRoute("POST", "/v1/images/generations"));
     try std.testing.expect(!isTextGenRoute("POST", "/v1/audio/speech"));
@@ -1200,6 +1199,59 @@ test "an unauthenticated POST under --api-key-strict is refused before its body 
     try std.testing.expect(std.mem.startsWith(u8, form, "HTTP/1.1 401"));
 }
 
+test "the LAN share gate judges the model dispatch runs, ?model= included" {
+    const a = std.testing.allocator;
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 3, 0, null);
+    defer reg.deinit();
+    _ = try reg.registerStub("open", "/m/open", 1);
+    _ = try reg.registerStub("private", "/m/private", 1);
+    try reg.setDefault("open");
+    var l = lan_mod.Lan{ .alloc = a, .port = 0, .discover = false, .peers = .init(a), .known = .init(a), .share = try lan_mod.SharedSet.parse(a, "open") };
+    defer {
+        l.share.?.deinit(a);
+        l.peers.deinit();
+        l.known.deinit();
+    }
+    // Every request here is answered before the scheduler is used.
+    var sch: @import("../gpu_thread/scheduler.zig").Scheduler = undefined;
+    const prev = .{ http_server.global_registry, http_server.launch().global_scheduler, http_server.g_lan, http_server.g_api_key };
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.launch().global_scheduler = prev[1];
+        http_server.g_lan = prev[2];
+        http_server.g_api_key = prev[3];
+    }
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = &sch;
+    http_server.g_lan = &l;
+    http_server.g_api_key = null;
+
+    // `{}` earns a 400 from dispatch without loading anything: a 400 means the gate let it through.
+    const json = "application/json";
+    const Case = struct { target: []const u8, content_type: []const u8 = json, body: []const u8 = "{}", status: []const u8 };
+    for ([_]Case{
+        .{ .target = "/v1/chat/completions?model=private", .status = "HTTP/1.1 403" },
+        .{ .target = "/v1/chat/completions?model=open", .status = "HTTP/1.1 400" },
+        .{ .target = "/v1/chat/completions", .status = "HTTP/1.1 400" },
+        .{ .target = "/v1/images/edits", .content_type = "multipart/form-data; boundary=B", .body = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nprivate\r\n--B--\r\n", .status = "HTTP/1.1 403" },
+    }) |case| {
+        var req_buf: [512]u8 = undefined;
+        const req = try std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n\r\n{s}", .{ case.target, case.content_type, case.body.len, case.body });
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .{ .bytes = .{ 192, 168, 1, 5 }, .port = 0 } } } }, std.testing.io);
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+        _ = std.c.send(sv[1], req.ptr, req.len, 0);
+        try handleConnection(a, &conn);
+        try conn.flush();
+        var buf: [2048]u8 = undefined;
+        const n: usize = @intCast(@max(std.c.recv(sv[1], &buf, buf.len, std.c.MSG.DONTWAIT), 0));
+        try std.testing.expectEqualStrings(case.status, buf[0..@min(n, case.status.len)]);
+    }
+}
+
 test "cache transfer routes accept bodies above 512 MiB under the 4 GiB ceiling" {
     const body_size: usize = 768 * 1024 * 1024;
     try std.testing.expect(body_size <= max_cache_export_bytes);
@@ -1312,7 +1364,7 @@ test "POST /tokenize on an evicted model reloads via ensureLoaded before touchin
     try std.testing.expect(std.mem.indexOf(u8, out, "model_load_failed") != null);
 }
 
-test "--strict-model-ids answers an unknown model id 404 in each API's error shape" {
+test "--strict-model-ids answers 404 in each API's error shape and fallback obeys the default model queue" {
     const mlx_engine = @import("../engines/mlx.zig");
     const cpu_state = @import("../registry/cpu_state.zig");
     const a = std.testing.allocator;
@@ -1357,7 +1409,7 @@ test "--strict-model-ids answers an unknown model id 404 in each API's error sha
             try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
             var conn: Conn = undefined;
             Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
-            const body = "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            const body = "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"prompt\":\"hi\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
             var req_buf: [512]u8 = undefined;
             const req = try std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ route, body.len, body });
             _ = std.c.send(sv[1], req.ptr, req.len, 0);
@@ -1401,6 +1453,307 @@ test "--strict-model-ids answers an unknown model id 404 in each API's error sha
     const fallback = try ask.reply("/v1/chat/completions", &resp);
     try std.testing.expect(std.mem.indexOf(u8, fallback, "model_load_failed") != null);
     try std.testing.expectEqual(@as(u64, 1), metrics.model_fallback_total.load());
+
+    // Refuse at the HTTP boundary even when the model would fail to load.
+    const saved = try model_queue.Test.install(
+        \\{"/nonexistent/strict-model":{"max_concurrent":1,"queue":0}}
+    );
+    defer model_queue.Test.restore(saved);
+    defer model_queue.deinit(a);
+    (try model_queue.Test.queue("m")).counts.in_flight = 1;
+    for ([_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/audio/transcriptions", "/v1/decisions", "/v1/embeddings" }) |route| {
+        const out = try ask.reply(route, &resp);
+        try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 429 Too Many Requests\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, out, "\r\nRetry-After: 1\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"type\":\"rate_limit_error\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "queue_full") != null);
+    }
+    const shapes = [_][2][]const u8{
+        .{ "/v1/messages", "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"" },
+        .{ "/api/chat", "{\"error\":\"Model m" },
+    };
+    for (shapes) |shape| {
+        const out = try ask.reply(shape[0], &resp);
+        try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 429 "));
+        try std.testing.expect(std.mem.indexOf(u8, out, "\r\nRetry-After: 1\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, shape[1]) != null);
+    }
+    const full = try model_queue.Test.install(
+        \\{"/nonexistent/strict-model":{"max_concurrent":1,"queue":1,"queue_timeout_s":1}}
+    );
+    defer model_queue.Test.restore(full);
+    const expired = try ask.reply("/v1/embeddings", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, expired, "HTTP/1.1 429 "));
+    try std.testing.expect(std.mem.indexOf(u8, expired, "\r\nRetry-After: 1\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, expired, "queue_timeout") != null);
+}
+
+test "a load refused for free memory asks for a retry like the admission queue; the resident cap and other load errors do not" {
+    const cases = [_]struct { err: anyerror, retry: bool }{
+        .{ .err = error.NotEnoughMemory, .retry = false },
+        .{ .err = error.InsufficientMemory, .retry = true },
+        .{ .err = error.GpuContextLost, .retry = false },
+        .{ .err = error.NotLoaded, .retry = false },
+    };
+    for (cases) |c| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+        // Only the LoadFailed arm reads the scheduler.
+        try sendEnsureLoadedError(std.testing.allocator, &conn, undefined, "m", c.err);
+        conn.close();
+        var buf: [2048]u8 = undefined;
+        var total: usize = 0;
+        while (total < buf.len) {
+            const n = std.c.recv(sv[1], buf[total..].ptr, buf.len - total, 0);
+            if (n <= 0) break;
+            total += @intCast(n);
+        }
+        const out = buf[0..total];
+        try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 503 "));
+        try std.testing.expectEqual(c.retry, std.mem.indexOf(u8, out, "\r\nRetry-After: 1\r\n") != null);
+    }
+}
+
+const QueueClient = struct {
+    conn: Conn = undefined,
+    peer: std.posix.fd_t = undefined,
+
+    const msg = "{\"type\":\"response.create\",\"previous_response_id\":\"missing\"}";
+    const turn = &[_]u8{ 0x81, 0x80 | msg.len, 0, 0, 0, 0 } ++ msg;
+
+    fn upgrade(self: *@This(), comptime query: []const u8) !std.Thread {
+        try self.open("GET /v1/responses" ++ query ++ " HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: test\r\n\r\n");
+        return std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn open(self: *@This(), request: []const u8) !void {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        self.conn.init(.{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+        self.peer = sv[1];
+        try self.send(request);
+    }
+
+    fn send(self: *@This(), data: []const u8) !void {
+        try std.testing.expect(std.c.send(self.peer, data.ptr, data.len, 0) == data.len);
+    }
+
+    fn run(self: *@This()) void {
+        defer self.conn.stream.close(std.testing.io);
+        handleConnection(std.testing.allocator, &self.conn) catch {};
+    }
+
+    fn expectReply(self: *@This(), needles: []const []const u8) !void {
+        var buf: [1024]u8 = undefined;
+        var used: usize = 0;
+        for (needles) |needle| {
+            while (std.mem.indexOf(u8, buf[0..used], needle) == null) {
+                if (!try http_server.socketReadable(self.peer, 2000)) return error.MissingReply;
+                const n = std.c.recv(self.peer, buf[used..].ptr, buf.len - used, 0);
+                if (n <= 0) return error.MissingReply;
+                used += @intCast(n);
+            }
+        }
+    }
+};
+
+fn checkQueueRoute(comptime wait: bool, comptime check: anytype) !void {
+    const a = std.testing.allocator;
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/nonexistent/m", 1);
+    try reg.setDefault("m");
+    // A ready engine is asked whether it is alive: it needs a table.
+    var engine: @import("../engines/served.zig").Served = undefined;
+    engine.table = &@import("../../testing/fake_engine.zig").own_thread;
+    entry.engine = &engine;
+    entry.state = .ready;
+    defer entry.engine = null;
+    var sch: @import("../gpu_thread/scheduler.zig").Scheduler = undefined;
+    sch.registry = reg;
+    const prev = .{ http_server.global_registry, http_server.launch().global_scheduler };
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = &sch;
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.launch().global_scheduler = prev[1];
+    }
+    const saved = try model_queue.Test.install(if (wait)
+        \\{"/nonexistent/m":{"max_concurrent":1,"queue_timeout_s":5},"/other":{"max_concurrent":1,"queue_timeout_s":5}}
+    else
+        \\{"/nonexistent/m":{"max_concurrent":1,"queue":0}}
+    );
+    defer model_queue.Test.restore(saved);
+    defer model_queue.deinit(a);
+    try check(try model_queue.Test.queue("m"));
+}
+
+test "model queue: waiting chat is not company and receives 503 on shutdown" {
+    try checkQueueRoute(true, struct {
+        fn check(q: *model_queue.Queue) !void {
+            var c: QueueClient = .{};
+            try c.open("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+            defer _ = std.c.close(c.peer);
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            defer q.release(std.testing.io);
+            defer http_server.shutdown_requested.store(false, .release);
+            const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
+            defer t.join();
+            try model_queue.Test.waitForDepth(q, 1);
+            const live = request_options.text_gen_live.load(.monotonic);
+            http_server.shutdown_requested.store(true, .release);
+            try std.testing.expectEqual(0, live);
+            try c.expectReply(&.{ "HTTP/1.1 503 ", "Retry-After: 1", "server_shutting_down" });
+        }
+    }.check);
+}
+
+test "model queue: +glp waits for its base model's slot" {
+    try checkQueueRoute(true, struct {
+        fn check(q: *model_queue.Queue) !void {
+            const glp = @import("../../sdk/weights/glp.zig");
+            var vector: glp.Vector = .{ .width = 1, .layers = &.{1}, .directions = &.{1}, .alpha_default = 1, .name = "test" };
+            glp.setLaunch("/nonexistent/m", .{ .vector = &vector, .alpha = 1 });
+            defer glp.setLaunch("", null);
+
+            var c: QueueClient = .{};
+            const body =
+                \\{"model":"m+glp","messages":[{"role":"user","content":"Hi"}]}
+            ;
+            try c.open(std.fmt.comptimePrint("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            defer q.release(std.testing.io);
+            const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            try model_queue.Test.waitForDepth(q, 1);
+            try std.testing.expect(c.conn.glp);
+        }
+    }.check);
+}
+
+test "model queue: a default named mlx-serve cannot send a queued request to a newly promoted model" {
+    try checkQueueRoute(true, struct {
+        fn check(_: *model_queue.Queue) !void {
+            const reg = http_server.global_registry.?;
+            _ = try reg.registerStub("mlx-serve", "/other", 1);
+            try reg.setDefault("mlx-serve");
+            const q = try model_queue.Test.queue("mlx-serve");
+            var c: QueueClient = .{};
+            try c.open("GET /tokenize HTTP/1.1\r\n\r\n");
+            defer _ = std.c.close(c.peer);
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
+            defer t.join();
+            try model_queue.Test.waitForDepth(q, 1);
+            try reg.setDefault("m");
+            q.release(std.testing.io);
+            try c.expectReply(&.{ "HTTP/1.1 503 ", "default_model_changed" });
+        }
+    }.check);
+}
+
+test "model queue: idle WebSocket is free and a busy turn gets a WebSocket error" {
+    try checkQueueRoute(false, struct {
+        fn check(q: *model_queue.Queue) !void {
+            defer @import("../api/responses/store.zig").deinitGlobalResponseStore();
+            var c: QueueClient = .{};
+            const t = try c.upgrade("?model=m");
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            try c.expectReply(&.{"\r\n\r\n"});
+            try std.testing.expectEqual(0, request_options.text_gen_live.load(.monotonic));
+            const entry = http_server.global_registry.?.peek("m").?;
+            try std.testing.expectEqual(0, entry.refcount.load(.acquire));
+            try c.send(QueueClient.turn);
+            try c.expectReply(&.{"\"status\":404"});
+            try c.send("\x89\x80\x00\x00\x00\x00");
+            try c.expectReply(&.{"\x8a\x00"});
+            try std.testing.expectEqual(0, entry.refcount.load(.acquire));
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            defer q.release(std.testing.io);
+            try c.send(QueueClient.turn);
+            try c.expectReply(&.{"\"status\":429"});
+        }
+    }.check);
+}
+
+test "model queue: a WebSocket snapshots the default even while it is evicting" {
+    try checkQueueRoute(true, struct {
+        fn check(q: *model_queue.Queue) !void {
+            defer @import("../api/responses/store.zig").deinitGlobalResponseStore();
+            const reg = http_server.global_registry.?;
+            const original = reg.peek("m").?;
+            const other = try reg.registerStub("other", "/other", 1);
+            other.state = .ready;
+            reg.mutex.lockUncancelable(reg.io);
+            reg.markEvictingLocked(original);
+            reg.mutex.unlock(reg.io);
+            var c: QueueClient = .{};
+            const t = try c.upgrade("");
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            {
+                defer {
+                    reg.mutex.lockUncancelable(reg.io);
+                    reg.unmarkEvictingLocked(original);
+                    reg.mutex.unlock(reg.io);
+                }
+                try c.expectReply(&.{ "HTTP/1.1 101", "\r\n\r\n" });
+                try reg.setDefault("other");
+                try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+                defer q.release(reg.io);
+                try c.send(QueueClient.turn);
+                try model_queue.Test.waitForDepth(q, 1);
+            }
+            try c.expectReply(&.{"\"status\":404"});
+        }
+    }.check);
+}
+
+test "model queue: a queued WebSocket answers Ping and unlinks on Close before the active request finishes" {
+    try checkQueueRoute(true, struct {
+        fn check(q: *model_queue.Queue) !void {
+            var c: QueueClient = .{};
+            const t = try c.upgrade("?model=m");
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            try c.expectReply(&.{"\r\n\r\n"});
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            defer q.release(std.testing.io);
+            try c.send(QueueClient.turn ++ "\x89\x82\x01\x02\x03\x04ni");
+            try model_queue.Test.waitForDepth(q, 1);
+            try c.expectReply(&.{"\x8a\x02ok"});
+            try c.send("\x88\x80\x00\x00\x00\x00");
+            try c.expectReply(&.{"\x88"});
+            try model_queue.Test.waitForDepth(q, 0);
+            try std.testing.expectEqual(0, request_options.text_gen_live.load(.monotonic));
+        }
+    }.check);
+}
+
+test "model queue: SIGTERM interrupts a partial WebSocket frame and refuses upgrades" {
+    try checkQueueRoute(true, struct {
+        fn check(_: *model_queue.Queue) !void {
+            defer http_server.shutdown_requested.store(false, .release);
+            var c: QueueClient = .{};
+            const t = try c.upgrade("");
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            try c.expectReply(&.{"\r\n\r\n"});
+            try c.send("\x81");
+            http_server.shutdown_requested.store(true, .release);
+            try c.expectReply(&.{"\x88\x02\x03\xe9"});
+            var late: QueueClient = .{};
+            const next = try late.upgrade("");
+            defer next.join();
+            defer _ = std.c.close(late.peer);
+            try late.expectReply(&.{ "HTTP/1.1 503", "server_shutting_down" });
+        }
+    }.check);
 }
 
 test "POST /v1/unload-model with if_idle refuses busy or loading models with 409 and unloads idle models" {
@@ -1548,6 +1901,7 @@ test {
     _ = @import("../api/anthropic.zig");
     _ = @import("../api/anthropic_stream.zig");
     _ = @import("../api/audio.zig");
+    _ = @import("../api/audio/activity.zig");
     _ = @import("../api/chat_completions.zig");
     _ = @import("../api/cache_transfer.zig");
     _ = @import("../api/cache_rdma.zig");
@@ -1598,4 +1952,114 @@ test {
     _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
     _ = @import("../../plugins/qwen4_exp/bill.zig");
     _ = @import("../media/qwen_mrope.zig");
+}
+
+/// One request from a loopback peer through `handleConnection`: the reply's head.
+fn replyHead(request: []const u8, buf: []u8) ![]const u8 {
+    var c: QueueClient = .{};
+    try c.open(request);
+    defer _ = std.c.close(c.peer);
+    _ = std.c.shutdown(c.peer, 1);
+    c.run();
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.recv(c.peer, buf[len..].ptr, buf.len - len, 0);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    return buf[0 .. std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") orelse len];
+}
+
+test "a browser page reaches the server only from this machine, from the server itself, or from a listed origin" {
+    const a = std.testing.allocator;
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const prev = .{ http_server.global_registry, http_server.g_allow_origins };
+    http_server.global_registry = reg;
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.g_allow_origins = prev[1];
+    }
+    const Case = struct {
+        head: []const u8,
+        line: []const u8 = "GET /health",
+        status: []const u8 = "200",
+        /// The origin the reply lets read it; null when it names none.
+        echo: ?[]const u8 = null,
+        allow: []const u8 = "",
+    };
+    const mozilla = "User-Agent: Mozilla/5.0\r\n";
+    const cases = [_]Case{
+        // Another site.
+        .{ .head = "Host: localhost:11234\r\nOrigin: https://evil.example\r\n", .status = "403" },
+        // Not a browser: no Origin, whatever the Host.
+        .{ .head = "Host: box.tail1.example:11234\r\nUser-Agent: curl/8\r\n" },
+        .{ .head = "Host: localhost:11234\r\nOrigin: null\r\n", .status = "403" },
+        .{ .head = "Host: localhost:11234\r\nOrigin: https://evil.example\r\n", .line = "OPTIONS /v1/chat/completions", .status = "403" },
+        .{ .head = "Host: localhost:11234\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: test\r\n", .line = "GET /v1/responses", .status = "403" },
+        // A public name rebound to this machine: "same-origin" to the browser.
+        .{ .head = "Host: evil.example:11234\r\nOrigin: http://evil.example:11234\r\n", .status = "403" },
+        .{ .head = "Host: evil.example:11234\r\n" ++ mozilla, .status = "403" },
+        // Names that only look local.
+        .{ .head = "Host: 127.0.0.1:11234\r\nOrigin: http://localhost.evil.example\r\n", .status = "403" },
+        .{ .head = "Host: 127.0.0.1.evil.example\r\nOrigin: http://127.0.0.1.evil.example\r\n", .status = "403" },
+        // Local pages.
+        .{ .head = "Host: 127.0.0.1:11234\r\nOrigin: http://localhost:3000\r\n", .echo = "http://localhost:3000" },
+        .{ .head = "Host: 127.0.0.1:11234\r\nOrigin: tauri://localhost\r\n", .line = "OPTIONS /v1/chat/completions", .status = "204", .echo = "tauri://localhost" },
+        .{ .head = "Host: 192.168.1.5:11234\r\nOrigin: http://192.168.1.5:11234\r\n" ++ mozilla, .echo = "http://192.168.1.5:11234" },
+        .{ .head = "Host: studio.local:11234\r\nOrigin: http://studio.local:11234\r\n", .echo = "http://studio.local:11234" },
+        .{ .head = "Host: [fe80::1]:11234\r\n" ++ mozilla },
+        // --allow-origins.
+        .{ .head = "Host: localhost:11234\r\nOrigin: https://app.example\r\n", .allow = "app://x, https://app.example/", .echo = "https://app.example" },
+        .{ .head = "Host: llm.example\r\nOrigin: https://llm.example\r\n", .allow = "https://llm.example", .echo = "https://llm.example" },
+        .{ .head = "Host: llm.example\r\n" ++ mozilla, .allow = "https://llm.example" },
+        .{ .head = "Host: localhost:11234\r\nOrigin: null\r\n", .allow = "*", .echo = "null" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s} {s}\n", .{ case.line, case.head });
+        http_server.g_allow_origins = case.allow;
+        var request: [512]u8 = undefined;
+        var buf: [4096]u8 = undefined;
+        const head = try replyHead(try std.fmt.bufPrint(&request, "{s} HTTP/1.1\r\n{s}\r\n", .{ case.line, case.head }), &buf);
+        var status: [16]u8 = undefined;
+        try std.testing.expect(std.mem.startsWith(u8, head, try std.fmt.bufPrint(&status, "HTTP/1.1 {s} ", .{case.status})));
+        if (case.echo) |origin| {
+            var line: [128]u8 = undefined;
+            try std.testing.expect(std.mem.indexOf(u8, head, try std.fmt.bufPrint(&line, "\r\nAccess-Control-Allow-Origin: {s}\r\nVary: Origin", .{origin})) != null);
+            try std.testing.expectEqual(1, std.mem.count(u8, head, "Access-Control-Allow-Origin"));
+        } else try std.testing.expect(std.mem.indexOf(u8, head, "Access-Control-Allow-Origin") == null);
+    }
+}
+
+test "behind a reverse proxy on this machine a client is not local: --api-key is asked for" {
+    const a = std.testing.allocator;
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const prev = .{ http_server.global_registry, http_server.g_api_key, http_server.g_cache_transfer };
+    http_server.global_registry = reg;
+    http_server.g_api_key = "s3cret";
+    http_server.g_cache_transfer = .loopback;
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.g_api_key = prev[1];
+        http_server.g_cache_transfer = prev[2];
+    }
+    const Case = struct { head: []const u8, line: []const u8 = "GET /v1/models", status: []const u8 };
+    const proxied = "X-Forwarded-For: 203.0.113.7\r\n";
+    for ([_]Case{
+        .{ .head = "", .status = "200" },
+        .{ .head = proxied, .status = "401" },
+        .{ .head = "Forwarded: for=203.0.113.7\r\n", .status = "401" },
+        .{ .head = "CF-Connecting-IP: 203.0.113.7\r\n", .status = "401" },
+        .{ .head = "X-Real-IP: 203.0.113.7\r\n", .status = "401" },
+        .{ .head = proxied ++ "Authorization: Bearer s3cret\r\n", .status = "200" },
+        .{ .head = proxied ++ "Content-Length: 0\r\n", .line = "POST /v1/cache/export", .status = "403" },
+    }) |case| {
+        errdefer std.debug.print("case: {s} {s}\n", .{ case.line, case.head });
+        var request: [256]u8 = undefined;
+        var buf: [4096]u8 = undefined;
+        const head = try replyHead(try std.fmt.bufPrint(&request, "{s} HTTP/1.1\r\n{s}\r\n", .{ case.line, case.head }), &buf);
+        var status: [16]u8 = undefined;
+        try std.testing.expect(std.mem.startsWith(u8, head, try std.fmt.bufPrint(&status, "HTTP/1.1 {s} ", .{case.status})));
+    }
 }

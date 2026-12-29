@@ -237,7 +237,7 @@ test "qkv decode kernel parity: multi-block split-KV merge (T_k > BLOCK)" {
 }
 
 test "qkv decode simdgroup-matrix kernel: two head tiles, 8-bit dims across words, ragged spans; block kernel when off" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     // Dispatch leaves the kernel to the block kernel on NAX; forced off, it is checked on every GPU.
     const nax = @import("../linear/verify_qmm_nax.zig");
     const saved = nax.vqmm_nax_probe_override;
@@ -256,7 +256,7 @@ test "qkv decode simdgroup-matrix kernel: two head tiles, 8-bit dims across word
 }
 
 test "qkv decode simdgroup-matrix kernel: a NAX GPU keeps the block kernel at 4K keys" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const nax = @import("../linear/verify_qmm_nax.zig");
     // Both arms forced, so the test means the same on an M4 and an M5.
     const saved = nax.vqmm_nax_probe_override;
@@ -272,7 +272,7 @@ test "qkv decode simdgroup-matrix kernel: a NAX GPU keeps the block kernel at 4K
 }
 
 test "qkv decode simdgroup-matrix kernel: a NAX GPU serves the read under a bias a head and sinks on it" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const nax = @import("../linear/verify_qmm_nax.zig");
     // Bar: on a NAX tile Inkling's read takes the kernel; the plain read keeps the block kernel (the test above).
     const saved = nax.vqmm_nax_probe_override;
@@ -645,6 +645,30 @@ test "qkv decode kernel declines non-decode widths and missing triples" {
     try mlx.check(mlx.mlx_ones(&q2, &shape, 4, .bfloat16, s));
     // No triple → decline regardless of shape.
     try testing.expectEqual(@as(?mlx.mlx_array, null), try qkvAttnDecodeKernel(s, q2, &view, 1.0, "", .{ .ctx = null }));
+}
+
+test "qkv packed-KV kernels decline where MLX runs no Metal kernel (CUDA, Vulkan): a long quantized read stays dense" {
+    if (mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var cache = try KVCache.initWithConfig(testing.allocator, 1, kv_quant.KVQuantConfig.affine(8));
+    defer cache.deinit();
+    const kv_shape = [_]c_int{ 1, 2, KV_ATTN_FUSED_MIN_TK, 64 };
+    var kv = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(kv);
+    try mlx.check(mlx.mlx_ones(&kv, &kv_shape, 4, .bfloat16, s));
+    var dv = try cache.update(0, kv, kv, s, 0);
+    defer dv.deinit();
+    for ([_]c_int{ 1, 4 }) |t_q| {
+        const q_shape = [_]c_int{ 1, 8, t_q, 64 };
+        var q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q);
+        try mlx.check(mlx.mlx_ones(&q, &q_shape, 4, .bfloat16, s));
+        const out = if (t_q == 1)
+            try qkvAttnDecodeKernel(s, q, &dv, 0.125, "", .{ .ctx = null })
+        else
+            try qkvAttnVerifyKernel(s, q, &dv, 0.125, "causal");
+        try testing.expectEqual(@as(?mlx.mlx_array, null), out);
+    }
 }
 
 test "qkv packed-attention surface µbench (diag kvq-ubench)" {

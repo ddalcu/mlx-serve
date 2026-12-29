@@ -1,0 +1,18 @@
+diff --git a/mlx/backend/metal/scaled_dot_product_attention.cpp b/mlx/backend/metal/scaled_dot_product_attention.cpp
+--- a/mlx/backend/metal/scaled_dot_product_attention.cpp
++++ b/mlx/backend/metal/scaled_dot_product_attention.cpp
+@@ -474,7 +474,12 @@
+-  bool pad_default = qL >= 512 && kL >= 512 && !do_causal_ && !mask && !sinks;
++  auto should_pad = [&]() {
++    // config::get caches its default, but the grid changes between requests.
++    int mode = config::get("MLX_SDPA_PAD_HEAD_DIM", -1);
++    return mode == -1 ? qL >= 512 && kL >= 512 && !do_causal_ && !mask && !sinks
++                      : mode == 1;
++  };
+   if ((D == 72 || D == 80) && lse == nullptr && metal::is_nax_available() &&
+       (q.dtype() == float16 || q.dtype() == bfloat16) &&
+-      config::get("MLX_SDPA_PAD_HEAD_DIM", pad_default ? 1 : 0) == 1) {
++      should_pad()) {
+     constexpr int pad_to = 96;
+     auto& enc = metal::get_command_encoder(s);
+     array zero = array(0, q.dtype());

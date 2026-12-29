@@ -133,7 +133,9 @@ fn expectServed(comptime P: type, files: []const sdk.fixture.File, tape: []const
     // V4.1 batches its slots (`Caps.slot_state`).
     const sx = &p.xfm;
     try testing.expect(sx.ownsModuleDecodeState() and sx.moduleSpecWiring() and !sx.moduleStateSpecRollback() and !sx.supportsLayerCapture());
-    try testing.expectEqual(p.cfg.plugin.?.parsed.caps.slot_state, prefix_cache.HotPrefixCache.shouldUseInstance(&p.cfg, true, sx));
+    // Both carry an auxiliary snapshot table now, so the hot cache engages for
+    // either; only V4.1 batches its slots.
+    try testing.expect(prefix_cache.HotPrefixCache.shouldUseInstance(&p.cfg, true, sx));
     try testing.expectEqual(p.cfg.plugin.?.parsed.caps.slot_state, verdict.modelBatchable(&p.cfg));
     try testing.expectEqual(@as(usize, 0), sx.dsparkStages());
     // The hatch hands engine code the plugin's own module.
@@ -221,6 +223,52 @@ test "deepseek_v41 served: disk-disabled requests retain alternating RAM convers
         try testing.expectEqual(@as(usize, @min(i + 1, 2)), h.entry.prefix_cache.?.entries.items.len);
         // A separately initialized cold slot must choose the same first token.
         const warm_token = s.legacy_gen.?.next_token_id;
+        const cold = try h.newSlot(prompt);
+        defer cold.deinit();
+        cold.skip_prefix_cache = true;
+        try prefill_request.runPrefill(&h.sch, cold);
+        try testing.expectEqual(@as(u32, 0), cold.cached_tokens);
+        try testing.expectEqual(warm_token, cold.legacy_gen.?.next_token_id);
+        const cold_logits = try g.adopt(try p.xfm.forwardWith(&cold.legacy_gen.?.ctx, probe));
+        try testing.expect(try sameValues(&g, warm_logits, cold_logits));
+        finish_request.releasePluginSlot(cold);
+    }
+}
+
+test "deepseek_v4 served: the auxiliary table restores a repeated prompt serially (#1845)" {
+    // V4 is single-flight (no slot_state), but the auxiliary snapshot table is
+    // what the hot prefix cache needs: each finished request commits its armed
+    // boundary and the next identical prompt restores there instead of
+    // prefilling cold — the issue #1845 "disabled by scheduler" path.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("plugin.zig").table, try fixture.v4Files(arena.allocator(), 11), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    try testing.expect(h.entry.prefix_cache.?.disk == null);
+    const a = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
+    const b = [_]u32{ 5, 8, 13, 21, 34, 55, 6, 4 };
+    for ([_][]const u32{ &a, &b, &a, &b, &a, &b }, 0..) |prompt, i| {
+        var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+        defer g.deinit();
+        const s = try h.prefill(prompt);
+        defer s.deinit();
+        try testing.expectEqual(@as(u32, if (i < 2) 0 else 7), s.cached_tokens);
+        try testing.expectEqual(@as(usize, prompt.len), s.cache.step);
+        const probe = try g.fromSlice(i32, &.{44}, &.{ 1, 1 });
+        const warm_logits = try g.adopt(try p.xfm.forwardWith(&s.legacy_gen.?.ctx, probe));
+        try ops.eval(warm_logits);
+        const warm_token = s.legacy_gen.?.next_token_id;
+        finish_request.finishSlot(&h.sch, s, "length");
+        finish_request.releasePluginSlot(s);
+        try testing.expectEqual(@as(u32, 0), s.ctx.plugin_slot);
+        try testing.expectEqual(@as(u32, 0), s.legacy_gen.?.ctx.plugin_slot);
+        try testing.expectEqual(@as(u64, 0), driver.stateBytes(&p.xfm));
+        try testing.expectEqual(@as(usize, @min(i + 1, 2)), h.entry.prefix_cache.?.entries.items.len);
+        // A separately initialized cold slot must choose the same first token.
         const cold = try h.newSlot(prompt);
         defer cold.deinit();
         cold.skip_prefix_cache = true;
@@ -328,8 +376,11 @@ const Requests = struct {
         h.sch.queue_mu = .init;
         h.sch.decoding = .empty;
         h.sch.pending = .empty;
+        h.sch.prefilling_from = 0;
+        h.sch.n_prefilling = 0;
         h.sch.cleanup_queue = .empty;
         h.sch.offloaded = .empty;
+        h.sch.gen_queue = .empty;
         h.sch.vision_queue = .empty;
         h.sch.embed_queue = .empty;
         h.sch.cache_export_queue = .empty;
@@ -337,14 +388,22 @@ const Requests = struct {
         h.sch.max_concurrent = 4;
         h.sch.boundary_depth = 0;
         h.sch.boundary_outer = null;
+        @import("../../engines/mlx/cache/budget.zig").emptyQueues(&h.sch);
         h.sch.decode_tick = null;
         h.sch.hot_prefix_cache = h.entry.prefix_cache;
+        h.sch.valkey_tier = null;
         h.sch.digest_mu = .init;
         h.sch.hot_cache_digests = &.{};
         h.sch.digest_residency = 0;
         h.sch.resident_hot_cache_bytes = .init(0);
         h.sch.reclaimable_hot_cache_bytes = .init(0);
         h.sch.resident_live_kv_bytes = .init(0);
+        h.sch.shutdown = .init(false);
+        h.sch.budget_revise_sw = null;
+        h.sch.no_batched_decode = false;
+        h.sch.force_batched = false;
+        h.sch.gen_reserve_bytes = 0;
+        h.sch.inflight_generated_tokens = .init(0);
         return h;
     }
 
@@ -882,6 +941,56 @@ test "deepseek_v41 served: a prefill cancelled past the commit floor is committe
     finish_request.releasePluginSlot(s);
 }
 
+/// A dense pack and its requests, for whole passes of the scheduler.
+fn expectLlamaPass(comptime check: fn (*Requests) anyerror!void) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const llama = @import("../llama/plugin.zig");
+    const p = try Served.open(&llama.table, (try llama.conformanceFixture(arena.allocator())).files, "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    defer h.sch.decoding.deinit(testing.allocator);
+    defer h.sch.pending.deinit(testing.allocator);
+    try check(h);
+}
+
+test "llama served: a decode cancelled between ticks leaves its prompt and answer in the cache" {
+    try expectLlamaPass(struct {
+        fn check(h: *Requests) !void {
+            const step = @import("../../engines/mlx/step.zig");
+            const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
+            const s = try h.newSlot(&prompt);
+            defer s.deinit();
+            try testing.expectEqual(.decoding, step.prefillAdmitted(&h.sch, s));
+            s.cancel();
+            _ = step.chatPass(&h.sch, .yield);
+            const entries = h.entry.prefix_cache.?.entries.items;
+            try testing.expectEqual(@as(usize, 1), entries.len);
+            try testing.expectEqualSlices(u32, &prompt, entries[0].tokens[0..prompt.len]);
+        }
+    }.check);
+}
+
+test "llama served: a pass admits nothing newer than a request held beyond the bound" {
+    try expectLlamaPass(struct {
+        fn check(h: *Requests) !void {
+            const held = try h.newSlot(&.{ 3, 17, 42, 9, 7, 25, 1, 60 });
+            defer held.deinit();
+            const newer = try h.newSlot(&.{ 5, 8 });
+            defer newer.deinit();
+            held.held_sw = @import("../../sdk/util/io_util.zig").Stopwatch.init(h.sch.io);
+            held.held_sw.?.started_at.nanoseconds -= 60 * std.time.ns_per_s;
+            try h.sch.pending.appendSlice(testing.allocator, &.{ held, newer });
+            _ = @import("../../engines/mlx/step.zig").chatPass(&h.sch, .yield);
+            try testing.expectEqual(@as(usize, 1), h.sch.pending.items.len);
+            try testing.expect(h.sch.pending.items[0] == newer);
+            try testing.expect(held.completion_tokens > 0);
+        }
+    }.check);
+}
+
 test "deepseek_v41 served: a request that ends inside a decode tick is charged that tick's decode time" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -911,6 +1020,114 @@ test "deepseek_v41 served: a request that ends inside a decode tick is charged t
     const charged = m.decode_time_ns.sum.load(.monotonic);
     try testing.expect(charged > before_last);
     try testing.expect(charged <= total);
+}
+
+/// Byte forms for a few of the V4.1 fixture's 96 ids: every character of either answer of `answer_schema` and pieces of
+/// several lengths, so any prefix can go on; id 1 is the stop.
+fn answerBytes() [96]?[]const u8 {
+    var bytes: [96]?[]const u8 = @splat(null);
+    for ([_]struct { u32, []const u8 }{ .{ 10, "{\"a\":\"" }, .{ 11, "{" }, .{ 12, "\"a\"" }, .{ 13, ":" }, .{ 14, "\"" }, .{ 15, "yes" }, .{ 16, "no" }, .{ 17, "\"}" }, .{ 18, "}" }, .{ 19, "y" }, .{ 20, "es" }, .{ 21, "a" }, .{ 22, "e" }, .{ 23, "s" }, .{ 24, "n" }, .{ 25, "o" } }) |e| bytes[e[0]] = e[1];
+    return bytes;
+}
+
+const answer_schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"yes\",\"no\"]}},\"required\":[\"a\"],\"additionalProperties\":false}";
+
+/// The json-schema requests `prompts` (max tokens `caps`), each decoding alone or all together; their tokens into
+/// `out` (caller frees), and the widest batched group a tick ran.
+fn schemaRequests(h: *Requests, m: *metrics_mod.Metrics, prompts: []const []const u32, caps: []const u32, together: bool, out: [][]u32) !u64 {
+    const a = testing.allocator;
+    const SchemaConstraint = @import("../../sdk/grammar/constraint.zig").SchemaConstraint;
+    const bytes = answerBytes();
+    var tb = try @import("../../sdk/grammar/token_mask.zig").TokenBytes.init(.init(a), &bytes, 1);
+    defer tb.deinit();
+    var schema = try std.json.parseFromSlice(std.json.Value, a, answer_schema, .{});
+    defer schema.deinit();
+    // A reasoning-capable model with thinking off: the protocol starts in the JSON body, so the payload span is armed at
+    // token 0 and the response cuts the content by it (the server's `deferWithProtocol`).
+    const proto: @import("../../sdk/grammar/protocol.zig").Protocol = .{ .kind = .bare_think, .initial_phase = .json_body };
+    var scs: [4]SchemaConstraint = undefined;
+    var slots: [4]*RequestSlot = undefined;
+    var made: usize = 0;
+    defer for (slots[0..made], scs[0..made]) |sl, *sc| {
+        sl.deinit();
+        sc.deinit();
+    };
+    var widest: u64 = 0;
+    var start: usize = 0;
+    while (start < prompts.len) {
+        const end = if (together) prompts.len else start + 1;
+        for (start..end) |i| {
+            try scs[i].initFromValue(a, schema.value, &tb);
+            scs[i].deferWithProtocol(&proto);
+            slots[i] = RequestSlot.init(a, h.sch.io, h.entry.config.?, .{
+                .model = h.entry,
+                .prompt_ids = prompts[i],
+                .sampling = .{ .temperature = 0, .constraint = &scs[i].constraint },
+                .eos_token_ids = &.{1},
+                .max_tokens = caps[i],
+            }, KVQuantConfig.dense) catch |e| {
+                scs[i].deinit();
+                return e;
+            };
+            made = i + 1;
+            try testing.expectEqual(.decoding, @import("../../engines/mlx/step.zig").prefillAdmitted(&h.sch, slots[i]));
+        }
+        for (0..64) |_| {
+            if (for (slots[start..end]) |sl| {
+                if (!sl.finished) break false;
+            } else true) break;
+            _ = @import("../../engines/mlx/prefill_interleave.zig").interleaveDecodeTick(&h.sch);
+            widest = @max(widest, m.batched_group_size.load());
+        }
+        for (slots[start..end], start..) |sl, i| {
+            try testing.expect(sl.finished and sl.error_code == null);
+            // The payload starts at the first token: without it the response cuts the content to nothing.
+            const span = sl.constraintPayloadStart() orelse return error.TestExpectedPayloadStart;
+            try testing.expectEqual(@as(u32, 0), span.token_index);
+            out[i] = try a.dupe(u32, sl.out_buf.items);
+        }
+        // Finished slots leave the decoding list before they are freed.
+        h.sch.decoding.clearRetainingCapacity();
+        start = end;
+    }
+    return widest;
+}
+
+test "deepseek_v41 served: json-schema requests decode batched together, each to its schema and token for token as alone" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    var m = metrics_mod.Metrics.init();
+    h.sch.metrics = &m;
+    h.sch.force_batched = false;
+    h.sch.inflight_generated_tokens = .init(0);
+    defer h.sch.decoding.deinit(testing.allocator);
+    const prompts = [_][]const u32{ &.{ 3, 17, 42, 9, 7, 25, 1, 60 }, &.{ 5, 8, 13, 21, 34, 55, 89, 4 }, &.{ 2, 4, 6, 8, 10, 12, 14, 16 } };
+    // The first two stop early, so the last leaves the batch and finishes on the serial step.
+    const caps = [_]u32{ 2, 3, 16 };
+    var alone: [3][]u32 = undefined;
+    _ = try schemaRequests(h, &m, &prompts, &caps, false, &alone);
+    defer for (alone) |o| testing.allocator.free(o);
+    const grammar_serial = verdict.BatchVerdict.grammar;
+    const serial_before = m.decode_serial_total[@backingInt(grammar_serial)].load();
+    var together: [3][]u32 = undefined;
+    const widest = try schemaRequests(h, &m, &prompts, &caps, true, &together);
+    defer for (together) |o| testing.allocator.free(o);
+    try testing.expect(widest >= 2);
+    try testing.expectEqual(serial_before, m.decode_serial_total[@backingInt(grammar_serial)].load());
+    const bytes = answerBytes();
+    for (alone, together, caps) |a, t, cap| {
+        try testing.expectEqualSlices(u32, a, t);
+        if (cap < 16) continue;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(testing.allocator);
+        for (t) |id| try text.appendSlice(testing.allocator, bytes[id].?);
+        try testing.expect(std.mem.eql(u8, text.items, "{\"a\":\"yes\"}") or std.mem.eql(u8, text.items, "{\"a\":\"no\"}"));
+    }
 }
 
 test "deepseek_v41 served: restored state is discarded once when only cold prefill fits" {
@@ -959,7 +1176,9 @@ test "deepseek_v41 served: restored state is discarded once when only cold prefi
     try testing.expect(std.mem.indexOf(u8, text, "dropped for admission; prefilling 8 tokens cold") != null);
     try testing.expectEqual(@as(u32, 0), next.cached_tokens);
     try testing.expectEqual(@as(usize, prompt.len), next.cache.step);
-    try testing.expect(Guard.calls <= 7);
+    // Billing the move is one more ask before the cold one.
+    try testing.expect(std.mem.indexOf(u8, text, "took its entry over") == null);
+    try testing.expect(Guard.calls <= 8);
     try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entries.items.len);
     commit_request.commitSlotIfApplicable(&h.sch, next);
     finish_request.releasePluginSlot(next);
@@ -968,9 +1187,96 @@ test "deepseek_v41 served: restored state is discarded once when only cold prefi
     const refused = try h.newSlot(&prompt);
     defer refused.deinit();
     try testing.expectError(error.PrefillDoesNotFit, prefill_request.runPrefill(&h.sch, refused));
-    try testing.expect(Guard.calls <= 6);
+    try testing.expect(Guard.calls <= 7);
     try testing.expectEqual(@as(usize, 0), refused.cache.step);
     finish_request.releasePluginSlot(refused);
+}
+
+test "deepseek_v41 served: a restore that fits only by taking its entry over is served warm" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
+    const first = try h.prefill(&prompt);
+    defer first.deinit();
+    commit_request.commitSlotIfApplicable(&h.sch, first);
+    finish_request.releasePluginSlot(first);
+    const cold_step = first.cache.step;
+    const Guard = struct {
+        /// Admits only a warm bill whose rows the slot owns and whose prompt fits the buffers they hold.
+        fn fits(_: *const model.ModelConfig, seq: usize, _: u32, _: KVQuantConfig, n: u64, cap: u64, donate: bool, _: bool) bool {
+            return n > 0 and donate and seq <= cap;
+        }
+    };
+    const old = scheduler.prefill_admission_fits;
+    defer scheduler.prefill_admission_fits = old;
+    scheduler.prefill_admission_fits = &Guard.fits;
+    const next = try h.prefill(&prompt);
+    defer next.deinit();
+    try testing.expectEqual(@as(u32, prompt.len - 1), next.cached_tokens);
+    try testing.expectEqual(cold_step, next.cache.step);
+    // The entry it moved is gone, so its bytes are billed once, to the slot.
+    try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entries.items.len);
+    try testing.expectEqual(@as(u64, 0), h.entry.prefix_cache.?.current_kv_bytes);
+    commit_request.commitSlotIfApplicable(&h.sch, next);
+    finish_request.releasePluginSlot(next);
+}
+
+test "deepseek_v41 served: a disk restore refused for admission never takes another request's entry over" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    try h.attachDisk(p);
+    const prompt = diskPrompt();
+    _ = try h.seedDisk(&prompt);
+    const hc = h.entry.prefix_cache.?;
+    // Another conversation of the same length, written to disk and still in RAM.
+    var other: [513]u32 = undefined;
+    for (&other, 0..) |*id, i| id.* = @intCast(5 + i % 70);
+    // Extended by a few rows from a shorter turn, so its buffers hold room past the prompt.
+    for ([_][]const u32{ other[0..505], &other }) |turn| {
+        const seed = try h.prefill(turn);
+        defer seed.deinit();
+        commit_request.commitSlotIfApplicable(&h.sch, seed);
+        finish_request.releasePluginSlot(seed);
+        try h.finishDisk();
+    }
+    // A RAM restore of it that never commits leaves its restore marker behind.
+    const visit = try h.prefill(&other);
+    defer visit.deinit();
+    try testing.expectEqual(@as(u32, 512), visit.cached_tokens);
+    finish_request.releasePluginSlot(visit);
+    try testing.expect(hc.restoredModuleCapacity(prefix_cache.ModuleBinding.init(&p.xfm).?, 512) != null);
+    const Guard = struct {
+        /// Refuses only a shared warm bill, as the reported turn's was.
+        fn fits(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, n: u64, _: u64, donate: bool, _: bool) bool {
+            return n == 0 or donate;
+        }
+    };
+    const old = scheduler.prefill_admission_fits;
+    defer scheduler.prefill_admission_fits = old;
+    scheduler.prefill_admission_fits = &Guard.fits;
+    var root_buf: [512]u8 = undefined;
+    var log_buf: [600]u8 = undefined;
+    const root = root_buf[0..try p.tmp.dir.realPath(h.sch.io, &root_buf)];
+    try log.openFile(try std.fmt.bufPrint(&log_buf, "{s}/move.log", .{root}), 0);
+    defer log.closeFile();
+    const next = try h.prefill(&prompt);
+    defer next.deinit();
+    const text = try p.tmp.dir.readFileAlloc(testing.io, "move.log", testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "source=disk") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "took its entry over") == null);
+    try testing.expectEqual(@as(u32, 0), next.cached_tokens);
+    finish_request.releasePluginSlot(next);
 }
 
 test "deepseek_v41 served: two models retain separate histories even with a foreign current-cache view" {
@@ -1044,10 +1350,13 @@ test "deepseek_v41 served: an excluded instance keeps legacy resume through requ
     h.entry.prefix_cache = null;
     h.sch.hot_prefix_cache = null;
     const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
-    for (0..2) |i| {
-        const s = try h.prefill(&prompt);
+    // Under a cache variant a request neither resumes the plain state nor leaves one for the plain request after it.
+    for ([_]u64{ 0, 0, 77, 0 }, [_]u32{ 0, 7, 0, 0 }) |variant, resumed| {
+        const s = try h.newSlot(&prompt);
         defer s.deinit();
-        try testing.expectEqual(@as(u32, if (i == 0) 0 else 7), s.cached_tokens);
+        s.cache_variant = variant;
+        try prefill_request.runPrefill(&h.sch, s);
+        try testing.expectEqual(resumed, s.cached_tokens);
         finish_request.releasePluginSlot(s);
     }
 }
@@ -1452,11 +1761,11 @@ test "deepseek_v41 served: a prefill that fails after admission gives its memory
             return false;
         }
     };
-    const old_numbers = scheduler.prefill_admission_numbers;
-    defer scheduler.prefill_admission_numbers = old_numbers;
+    const old_numbers = scheduler.globals().prefill_admission_numbers;
+    defer scheduler.globals().prefill_admission_numbers = old_numbers;
     const old_fits = scheduler.prefill_admission_fits;
     defer scheduler.prefill_admission_fits = old_fits;
-    scheduler.prefill_admission_numbers = &Bill.numbers;
+    scheduler.globals().prefill_admission_numbers = &Bill.numbers;
     scheduler.prefill_admission_fits = &Bill.refuse;
     const s = try h.newSlot(&.{ 3, 17, 42, 9, 7, 25, 1, 60 });
     defer s.deinit();
@@ -1464,4 +1773,32 @@ test "deepseek_v41 served: a prefill that fails after admission gives its memory
     try testing.expectEqual(@as(u64, 0), h.sch.promise_ledger.promised);
     try testing.expectEqual(@as(u64, 0), s.memory_promised);
     finish_request.releasePluginSlot(s);
+}
+
+test "deepseek_v41 served: an ablated slot's admission promise carries its write and read tables" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    h.sch.promise_ledger = .{};
+    h.sch.gen_reserve_bytes = 0;
+    const Bill = struct {
+        fn numbers(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, _: bool) [2]u64 {
+            return .{ 1 << 30, 1 << 40 };
+        }
+    };
+    const old_numbers = scheduler.globals().prefill_admission_numbers;
+    defer scheduler.globals().prefill_admission_numbers = old_numbers;
+    scheduler.globals().prefill_admission_numbers = &Bill.numbers;
+    const pending = @import("../../engines/mlx/admission/pending.zig");
+    const s = try h.newSlot(&.{ 3, 17, 42, 9 });
+    defer s.deinit();
+    const rows: [3 * 64]f32 = @splat(0.125);
+    s.ctx.ablation = .{ .direction = &rows, .strength = 1, .key = 5, .rows = 3, .read = &rows };
+    try testing.expect(!pending.slotHoldsForMemory(&h.sch, s));
+    try testing.expectEqual(@as(u64, (1 << 30) + 2 * 2 * rows.len * @sizeOf(f32)), s.memory_promised);
+    pending.releasePromise(&h.sch, s);
 }

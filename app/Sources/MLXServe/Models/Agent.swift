@@ -209,22 +209,28 @@ enum AgentVoice: Codable, Equatable, Hashable, Sendable {
     case system(String)
     /// Kokoro voice name, or a comma-separated blend ("af_bella,af_sky").
     case kokoro(String)
+    case phonon
     /// Qwen3-TTS voice clone; the reference clip's path.
     case clone(String)
     /// An LFM3 voice id (`<language>-<female|male>`).
     case lfm3(String)
+    case customTTS(CustomVoice)
 
     var engine: VoiceEngine {
         switch self {
         case .system: return .system
         case .kokoro: return .kokoro
+        case .phonon: return .phonon
         case .clone: return .clone
+        case .customTTS: return .customTTS
         case .lfm3: return .lfm3
         }
     }
 
     var value: String {
         switch self {
+        case .customTTS(let config): return config.model
+        case .phonon: return "default"
         case .system(let v), .kokoro(let v), .clone(let v), .lfm3(let v): return v
         }
     }
@@ -233,23 +239,33 @@ enum AgentVoice: Codable, Equatable, Hashable, Sendable {
         switch engine {
         case .system: self = .system(value)
         case .kokoro: self = .kokoro(value)
+        case .phonon: self = .phonon
         case .clone: self = .clone(value)
+        case .customTTS: self = .customTTS(CustomVoice(model: value))
         case .lfm3: self = .lfm3(value)
         }
     }
 
-    private enum CodingKeys: String, CodingKey { case engine, value }
+    private enum CodingKeys: String, CodingKey { case engine, value, custom }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let engine = try c.decode(VoiceEngine.self, forKey: .engine)
+        if engine == .customTTS, let config = try c.decodeIfPresent(CustomVoice.self, forKey: .custom) {
+            self = .customTTS(config)
+            return
+        }
         self.init(engine: engine, value: try c.decodeIfPresent(String.self, forKey: .value) ?? "")
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(engine, forKey: .engine)
-        try c.encode(value, forKey: .value)
+        if case .customTTS(let config) = self {
+            try c.encode(config, forKey: .custom)
+        } else {
+            try c.encode(value, forKey: .value)
+        }
     }
 }
 

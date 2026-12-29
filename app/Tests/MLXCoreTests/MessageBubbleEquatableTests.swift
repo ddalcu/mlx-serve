@@ -18,6 +18,12 @@ final class MessageBubbleEquatableTests: XCTestCase {
         XCTAssertNotEqual(MessageBubble(message: message), MessageBubble(message: grown))
     }
 
+    /// Else the row skips its body and the live count freezes on screen.
+    func testAMovedTokenCountIsNotEqual() {
+        XCTAssertNotEqual(MessageBubble(message: message, liveTokens: 1),
+                          MessageBubble(message: message, liveTokens: 2))
+    }
+
     func testGainingOrLosingAnActionIsNotEqual() {
         XCTAssertNotEqual(MessageBubble(message: message, onRegenerate: {}),
                           MessageBubble(message: message))

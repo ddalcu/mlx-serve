@@ -35,6 +35,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         // Every pass that writes the residual stream ablates under its state's direction, the DSpark rounds included
         // (plugin.zig, ablation.zig); a model split across two Macs refuses an ablated forward by name.
         out.caps.ablation = true;
+        out.caps.ablation_layers = true;
         // GLP v3 (`hc_fold_pre_engram` + `o_proj` companion) steers every forward pass (`glp.zig`).
         out.caps.glp = true;
     }

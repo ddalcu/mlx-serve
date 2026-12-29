@@ -6,14 +6,28 @@ uint sg = simdgroup_index_in_threadgroup;
 uint hv = threadgroup_position_in_grid.x;
 uint hk = hv / GRP;
 uint batch_idx = threadgroup_position_in_grid.y;
+#ifdef MSV_GDN_ROWMAP
+uint sr = (uint)row_map[batch_idx];
+uint SB = (uint)state_in_shape[0];
+#else
+uint sr = batch_idx;
+uint SB = threadgroups_per_grid.y;
+#endif
 const device T* qkv_b = qkv + (size_t)batch_idx * QSTRIDE;
 const device T* z_b = z + (size_t)batch_idx * ZSTRIDE + ZOFF;
 const device T* a_b = a_in + (size_t)batch_idx * ASTRIDE + AOFF;
 const device T* b_b = b_in + (size_t)batch_idx * BSTRIDE + BOFF;
-const device T* cs_b = conv_state + (size_t)batch_idx * 3 * C;
-device T* co_b = conv_out + (size_t)batch_idx * 3 * C;
-const device StT* si_b = state_in + (size_t)batch_idx * HV * DV * DK;
-device StT* so_b = state_out + (size_t)batch_idx * HV * DV * DK;
+const device T* cs_b = conv_state + (size_t)sr * 3 * C;
+device T* co_b = conv_out + (size_t)sr * 3 * C;
+#ifdef MSV_GDN_ROLLBACK
+int ridx = rollback_idx[sr];
+const device StT* si_b = ridx >= 0
+    ? (prev_state_seq + ((size_t)ridx * SB + sr) * (size_t)(HV * DV * DK))
+    : (state_in + (size_t)sr * (size_t)(HV * DV * DK));
+#else
+const device StT* si_b = state_in + (size_t)sr * (size_t)(HV * DV * DK);
+#endif
+device StT* so_b = state_out + (size_t)sr * HV * DV * DK;
 device T* gated_b = gated + (size_t)batch_idx * HV * DV;
 threadgroup float qs[DK], ks[DK], vs[DV], ys[DV];
 threadgroup float gb[2];

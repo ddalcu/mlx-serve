@@ -90,6 +90,17 @@ final class Model3DGenServiceTests: XCTestCase {
         XCTAssertEqual(render["num_gaussians"] as? Int, 262_144)
     }
 
+    func testFLiToRequestAsksForASplatAndSendsNothingTheServerRefuses() {
+        let req = Model3DGenRequest(model: .flito_fp16, photoPath: "/tmp/boot.jpg")
+        let json = Model3DGenService.requestJson(for: req, modelName: "FLiTo", imageB64: "QUJD", seed: 5)
+        XCTAssertEqual(Set(json.keys), ["model", "image", "seed", "geometry"])
+        XCTAssertEqual(json["geometry"] as? String, "splat")
+        XCTAssertTrue(Model3DFamily.flito.sendsRawPhoto)
+        XCTAssertTrue(Model3DFamily.flito.makesSplats)
+        XCTAssertFalse(Model3DFamily.flito.hasCascadeControls)
+        XCTAssertFalse(Model3DFamily.flito.hasPaintStage)
+    }
+
     func testPixal3DRequestSharesTheCascadeFieldsAndKeepsTheAlpha() {
         var req = Model3DGenRequest(model: .pixal3d_8bit, photoPath: "/tmp/car.png")
         req.trellisResolution = 1536

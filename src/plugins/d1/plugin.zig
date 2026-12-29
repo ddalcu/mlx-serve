@@ -24,8 +24,8 @@ const Backend = struct {
         d1.freeImages(a, x);
     }
 
-    pub fn predict(e: *Engine, a: std.mem.Allocator, model_id: []const u8, body: *const decision.Body, qs: *const d1.Questions, x: Extra, max_input_tokens: usize) ![]u8 {
-        return e.predict(a, model_id, body.state, qs, x, max_input_tokens);
+    pub fn predict(e: *Engine, a: std.mem.Allocator, model_id: []const u8, body: *const decision.Body, qs: *const d1.Questions, x: Extra, limits: *const decision.Limits) ![]u8 {
+        return e.predict(a, model_id, body.state, qs, x, limits.max_input_tokens);
     }
 
     pub fn refusal(req: *const abi.Request, l: decision.Limits, err: anyerror) abi.Verdict {

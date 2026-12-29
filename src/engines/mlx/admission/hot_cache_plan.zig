@@ -321,8 +321,11 @@ fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, ac
 }
 
 /// `revise` marks a post-load re-clamp (#364): the cache's own resident bytes come off the
-/// machine read so it never bills itself, and the budget lines stay quiet.
-pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, revise: scheduler_mod.BudgetRevise, idle_out: *u64) u64 {
+/// machine read so it never bills itself, and the budget lines stay quiet. The model's `prefix_cache_mem` setting
+/// outranks `launched`, the launch flag's ask.
+pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, launched: u64, revise: scheduler_mod.BudgetRevise, idle_out: *u64) u64 {
+    const requested = config.prefix_cache_mem_override orelse launched;
+    const explicit = config.prefix_cache_mem_override != null or http_server.launch().prefix_cache_mem_explicit;
     // RAM-first default: no idle allowance. Written first so every early return carries it.
     idle_out.* = 0;
     var active_mem: usize = @intCast(system.memoryNow().active);
@@ -336,9 +339,9 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
         // `statePerTokenBilled` is 0 off qwen4_exp and a plugin that bills its own state.
         const ctx_kv: u64 = (kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(config)) *|
             getEffectiveContextLength(config) +| slotFixedKvBytes(config, kv_bits, chunk);
-        const explicit = http_server.launch().prefix_cache_mem_explicit;
         const ask = ungatedHotCacheAsk(config, requested, explicit, kv_bits, getEffectiveContextLength(config), chunk);
-        const idle_ceiling = if (explicit) staticGpuMemoryCeiling() else idleCacheGpuMemoryCeiling(config, active_mem);
+        // The free figure misses the cache's own bytes on a re-clamp, so the footprint beside it must count them.
+        const idle_ceiling = if (explicit) staticGpuMemoryCeiling() else idleCacheGpuMemoryCeiling(config, active_mem +| revise.exclude_bytes);
         const transient = prefillTransientReserve(config, kv_bits, chunk);
         // An auto context was sized beside a cache share (`computeMemoryContext`): the cache keeps that share of what
         // nobody holds, though the context's KV, not yet allocated, takes every byte past it.
@@ -374,7 +377,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     const pinned: u32 = pinPrefillChunk(config);
     // Not `getEffectiveContextLength`: still a placeholder on an auto boot.
     const ctx_tokens = ramFirstContextForLoad(config, kv_bits, active_mem, pinned);
-    const ask = defaultPrefixCacheAsk(requested, http_server.launch().prefix_cache_mem_explicit, oneSessionEntryBytes(config, kv_bits, ctx_tokens, pinned));
+    const ask = defaultPrefixCacheAsk(requested, explicit, oneSessionEntryBytes(config, kv_bits, ctx_tokens, pinned));
     // Static ceiling, not the live one: the budget must be reproducible boot to boot.
     const plan = planHotCache(
         config,
@@ -701,6 +704,39 @@ test "an auto context leaves its hot cache the share it was sized beside" {
     try t.expect(prefixCacheMemForLoad(&cfg, PREFIX_CACHE_MEM_DEFAULT, .{ .quiet = true }, &idle) < GB);
 }
 
+test "a re-clamp gives a filled default cache the budget its load gave it" {
+    // Bar: Gemma 4 E4B (4.8 GB) on a 16 GB Mac: 1 GB of saved prompts moves from free to active and changes nothing else.
+    const t = std.testing;
+    const overrides = @import("../../../host/registry/memory_ceiling.zig").overrides();
+    const GB: u64 = 1 << 30;
+    var cfg = try @import("../plugin/both.zig").servedUnderOverrides(@embedFile("../../../fixtures/model-configs/gemma-4-e4b-it-4bit.json"));
+    defer cfg.deinit(t.allocator);
+    const saved = overrides.*;
+    defer overrides.* = saved;
+    const os_reserve = system.osReserveOverride().*;
+    defer system.osReserveOverride().* = os_reserve;
+    defer clearResolvedPrefixCacheMem();
+    system.osReserveOverride().* = 2 * GB;
+    overrides.static_ceiling = 11 * GB;
+    overrides.device_working_set = 11 * GB;
+
+    var idle: u64 = 0;
+    overrides.mlx = .{ .active = 5 * GB, .pool = 0 };
+    overrides.machine_free = .{ .idle = 4 * GB, .request = 6 * GB };
+    const at_load = prefixCacheMemForLoad(&cfg, PREFIX_CACHE_MEM_DEFAULT, .{ .quiet = true }, &idle);
+    try t.expect(at_load > GB and at_load < 2 * GB);
+    overrides.mlx = .{ .active = 6 * GB, .pool = 0 };
+    overrides.machine_free = .{ .idle = 3 * GB, .request = 5 * GB };
+    try t.expectEqual(at_load, prefixCacheMemForLoad(&cfg, PREFIX_CACHE_MEM_DEFAULT, .{ .quiet = true, .exclude_bytes = GB }, &idle));
+    // Another program that takes 1 GB still lowers it, and so does a working-set limit that leaves as little.
+    overrides.machine_free = .{ .idle = 2 * GB, .request = 4 * GB };
+    const crowded = prefixCacheMemForLoad(&cfg, PREFIX_CACHE_MEM_DEFAULT, .{ .quiet = true, .exclude_bytes = GB }, &idle);
+    try t.expect(crowded < at_load);
+    overrides.machine_free = .{ .idle = 3 * GB, .request = 5 * GB };
+    overrides.device_working_set = 8 * GB;
+    try t.expectEqual(crowded, prefixCacheMemForLoad(&cfg, PREFIX_CACHE_MEM_DEFAULT, .{ .quiet = true, .exclude_bytes = GB }, &idle));
+}
+
 test "explicit --prefix-cache-mem on ungated arch clamps against static ceiling, not transient idle RAM" {
     // Bar: an explicit --prefix-cache-mem keeps its budget across low live idle readings (matching longCtxGated),
     // while still clamping safely below staticGpuMemoryCeiling - (active + ctx_kv + transient).
@@ -737,6 +773,12 @@ test "explicit --prefix-cache-mem on ungated arch clamps against static ceiling,
     // Implicit ask still follows idleCacheGpuMemoryCeiling (clamped when idle RAM is low).
     http_server.launch().prefix_cache_mem_explicit = false;
     try t.expect(prefixCacheMemForLoad(&cfg, 2 * GB, .{ .quiet = true }, &idle) < GB);
+
+    // A model's `prefix_cache_mem` is explicit without the flag, and outranks its number.
+    // Above what an implicit ask gets here, and below the headroom on every machine.
+    cfg.prefix_cache_mem_override = 3 * GB / 2;
+    try t.expectEqual(3 * GB / 2, prefixCacheMemForLoad(&cfg, 2 * GB, .{ .quiet = true }, &idle));
+    cfg.prefix_cache_mem_override = null;
 
     // Explicit --prefix-cache-mem 2GB survives low live idle RAM under a 25 GB static ceiling.
     http_server.launch().prefix_cache_mem_explicit = true;

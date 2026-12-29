@@ -152,7 +152,7 @@ enum AttachmentStore {
     /// read.
     ///
     /// These four are exactly what `decodeRgbOwned` handles: stb_image for
-    /// PNG/JPEG/GIF, then libwebp. There is no HEIC decoder anywhere in the
+    /// PNG/JPEG/GIF, then the WebP decoder. There is no HEIC decoder anywhere in the
     /// server and there is not going to be one.
     ///
     /// Answering nil rather than guessing is load-bearing twice over. The
@@ -189,6 +189,12 @@ enum AttachmentStore {
         } catch {
             return nil
         }
+    }
+
+    /// Mapped, not read, so a loaded history holds no attachment in memory until
+    /// something looks at it. Safe because `write` replaces a file, never edits one.
+    static func read(_ path: String) -> Data? {
+        try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe)
     }
 
     /// Whether a stored path really is one of ours.
@@ -280,6 +286,6 @@ enum AttachmentStore {
     static func videoFrames(at folder: String) -> [Data] {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
         return names.filter { $0.hasPrefix("frame_") }.sorted()
-            .compactMap { FileManager.default.contents(atPath: (folder as NSString).appendingPathComponent($0)) }
+            .compactMap { read((folder as NSString).appendingPathComponent($0)) }
     }
 }

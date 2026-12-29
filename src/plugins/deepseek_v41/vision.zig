@@ -25,6 +25,7 @@ const glm_vision = @import("../glm5_next/vision.zig");
 const params = @import("../../sdk/quant/params.zig");
 const log = @import("../../sdk/util/log.zig");
 
+const outside = @import("../../sdk/quant/outside.zig");
 const Lin = glm_vision.Lin;
 const linear = glm_vision.linear;
 const replace = glm_vision.replace;
@@ -193,13 +194,18 @@ pub const Dsv41Vision = struct {
     image_start: mlx.mlx_array,
     image_end: mlx.mlx_array,
     image_newline: mlx.mlx_array,
+    external: []outside.Weight = &.{},
 
     pub fn init(allocator: std.mem.Allocator, config: anytype, weights: *const Weights) !Dsv41Vision {
-        const ctx = NameCtx{ .weights = weights };
-        if (ctx.get("vision.patch_embed.proj.weight", .{}) == null) {
-            log.warn("MISSING DEEPSEEK VISION WEIGHT: vision.patch_embed.proj.weight\n", .{});
-            return error.MissingVisionWeights;
-        }
+        return initWithQuant(allocator, config, weights, null);
+    }
+
+    pub fn initWithQuant(allocator: std.mem.Allocator, config: anytype, weights: *const Weights, quant: ?*outside.Format) !Dsv41Vision {
+        var owned = std.ArrayList(outside.Weight).empty;
+        defer owned.deinit(allocator);
+        errdefer for (owned.items) |*ext| ext.deinit();
+        const ctx = NameCtx{ .weights = weights, .quant = quant, .owned = &owned, .allocator = allocator };
+        const patch = try ctx.lin("vision.patch_embed.proj", .{}, 3 * config.vision_patch_size * config.vision_patch_size);
         const hidden = config.vision_hidden_size;
         const inter = config.vision_intermediate_size;
         const blocks = try allocator.alloc(Block, config.vision_num_layers);
@@ -210,8 +216,14 @@ pub const Dsv41Vision = struct {
             .wqkv = try ctx.lin("vision.blocks.{d}.attn.wqkv", .{i}, hidden),
             .wo = try ctx.lin("vision.blocks.{d}.attn.wo", .{i}, hidden),
             // The MLX packs carry convert.py's `ffn`; packs in the release's own names keep vision.py's `mlp`.
-            .w1 = ctx.lin("vision.blocks.{d}.ffn.w1", .{i}, hidden) catch try ctx.lin("vision.blocks.{d}.mlp.w1", .{i}, hidden),
-            .w2 = ctx.lin("vision.blocks.{d}.ffn.w2", .{i}, inter) catch try ctx.lin("vision.blocks.{d}.mlp.w2", .{i}, inter),
+            .w1 = ctx.lin("vision.blocks.{d}.ffn.w1", .{i}, hidden) catch |e| switch (e) {
+                error.MissingVisionWeights => try ctx.lin("vision.blocks.{d}.mlp.w1", .{i}, hidden),
+                else => return e,
+            },
+            .w2 = ctx.lin("vision.blocks.{d}.ffn.w2", .{i}, inter) catch |e| switch (e) {
+                error.MissingVisionWeights => try ctx.lin("vision.blocks.{d}.mlp.w2", .{i}, inter),
+                else => return e,
+            },
         };
         var self = Dsv41Vision{
             .s = mlx.gpuStream(),
@@ -222,7 +234,7 @@ pub const Dsv41Vision = struct {
             .ds = config.dv_downsample,
             .out_hidden = config.hidden_size,
             .rope_theta = config.vision_rope_theta,
-            .patch = try ctx.lin("vision.patch_embed.proj", .{}, 3 * config.vision_patch_size * config.vision_patch_size),
+            .patch = patch,
             .blocks = blocks,
             .norm = try ctx.must("vision.norm.weight", .{}),
             .a_w1 = try ctx.lin("aligner.w1", .{}, hidden * config.dv_downsample * config.dv_downsample),
@@ -232,6 +244,11 @@ pub const Dsv41Vision = struct {
             .image_newline = try ctx.must("image_newline", .{}),
         };
         // Resident now, so the load is billed for the tower rather than the first image.
+        self.external = try owned.toOwnedSlice(allocator);
+        errdefer {
+            for (self.external) |*ext| ext.deinit();
+            allocator.free(self.external);
+        }
         try self.evalWeights();
         log.info("Vision encoder: DeepSeek-V4.1 ViT (depth={d}, hidden={d}, heads={d}, patch={d}, downsample={d})\n", .{
             config.vision_num_layers, hidden, self.heads, config.vision_patch_size, self.ds,
@@ -254,6 +271,8 @@ pub const Dsv41Vision = struct {
     }
 
     pub fn deinit(self: *Dsv41Vision) void {
+        for (self.external) |*ext| ext.deinit();
+        self.allocator.free(self.external);
         self.allocator.free(self.blocks);
     }
 
@@ -280,7 +299,7 @@ pub const Dsv41Vision = struct {
         defer _ = mlx.mlx_array_free(rope.cos);
         defer _ = mlx.mlx_array_free(rope.sin);
 
-        var dt = mlx.DtypeTrace.begin("dsv41-vision", x, if (self.blocks.len > 0) self.blocks[0].wqkv.w else null);
+        var dt = mlx.DtypeTrace.begin("dsv41-vision", x, if (self.blocks.len > 0 and self.blocks[0].wqkv.w.ctx != null) self.blocks[0].wqkv.w else null);
         for (self.blocks, 0..) |*b, i| {
             {
                 const normed = try self.rmsNorm(x, b.norm1);
@@ -453,6 +472,9 @@ pub const Dsv41Vision = struct {
 /// Weight lookup by the release's names; handles are BORROWED from the weights map.
 const NameCtx = struct {
     weights: *const Weights,
+    quant: ?*outside.Format = null,
+    owned: *std.ArrayList(outside.Weight),
+    allocator: std.mem.Allocator,
 
     fn get(self: NameCtx, comptime fmt: []const u8, args: anytype) ?mlx.mlx_array {
         var buf: [128]u8 = undefined;
@@ -468,7 +490,21 @@ const NameCtx = struct {
     }
 
     fn lin(self: NameCtx, comptime fmt: []const u8, args: anytype, in_dim: u32) !Lin {
-        var l = Lin{ .w = try self.must(fmt ++ ".weight", args), .bias = self.get(fmt ++ ".bias", args) orelse .{ .ctx = null } };
+        const bias: mlx.mlx_array = self.get(fmt ++ ".bias", args) orelse .{ .ctx = null };
+        const weight = self.get(fmt ++ ".weight", args) orelse blk: {
+            if (self.quant) |quant| {
+                var buf: [128]u8 = undefined;
+                const name = try std.fmt.bufPrint(&buf, fmt, args);
+                if (try quant.tensor(name, in_dim)) |ext| {
+                    var ext_owned = ext;
+                    errdefer ext_owned.deinit();
+                    try self.owned.append(self.allocator, ext_owned);
+                    return .{ .ext = ext, .bias = bias };
+                }
+            }
+            break :blk try self.must(fmt ++ ".weight", args);
+        };
+        var l = Lin{ .w = weight, .bias = bias };
         if (self.get(fmt ++ ".scales", args)) |sc| {
             l.scales = sc;
             l.biases = self.get(fmt ++ ".biases", args) orelse .{ .ctx = null };
@@ -632,4 +668,282 @@ test "dsv41 vision: tower, aligner and span match the reference" {
         }
         try testing.expectEqual(@as(c_int, @intCast(spanTokens(@intCast(ceilDiv(gh, 3)), @intCast(ceilDiv(gw, 3))))), mlx.getShape(whole)[1]);
     }
+}
+
+test "dsv41 vision external: missing dense projection falls back to quant table and releases" {
+    const qa = @import("../../abi/quant.zig");
+    const Fake = struct {
+        var calls: usize = 0;
+        var releases: usize = 0;
+        fn load(_: *const qa.LoadCtx, name: qa.Str, width: u32, out: *qa.Weight) callconv(.c) qa.Verdict {
+            if (!std.mem.eql(u8, name.slice(), "vision.blocks.0.attn.wo") or width != 2)
+                return qa.Verdict.refuse(.failed, "wrong projection");
+            calls += 1;
+            out.* = .{};
+            return .ok;
+        }
+        fn release(_: *qa.Weight) callconv(.c) void {
+            releases += 1;
+        }
+        const table: qa.QuantTable = .{
+            .name = .of("test_vision"),
+            .claims = undefined,
+            .validate = undefined,
+            .bill = undefined,
+            .open = undefined,
+            .close = undefined,
+            .load_tensor = load,
+            .load_bank = undefined,
+            .release = release,
+            .matmul = undefined,
+            .moe = undefined,
+        };
+    };
+    Fake.calls = 0;
+    Fake.releases = 0;
+    var w = Weights.init(testing.allocator);
+    defer w.deinit();
+    var owned = std.ArrayList(outside.Weight).empty;
+    defer owned.deinit(testing.allocator);
+    var f: outside.Format = .{
+        .a = testing.allocator,
+        .t = &Fake.table,
+        .config = undefined,
+        .block = undefined,
+        .source = w.source(),
+        .ctx = undefined,
+    };
+    f.ctx = .{ .block_json = .of("{}"), .source = &f.source };
+    const ctx: NameCtx = .{ .weights = &w, .quant = &f, .owned = &owned, .allocator = testing.allocator };
+    _ = try ctx.lin("vision.blocks.{d}.attn.wo", .{0}, 2);
+    try testing.expectEqual(@as(usize, 1), Fake.calls);
+    try testing.expectEqual(@as(usize, 1), owned.items.len);
+    for (owned.items) |*x| x.deinit();
+    try testing.expectEqual(@as(usize, 1), Fake.releases);
+}
+
+test "dsv41 vision external: outside matmul keeps bias and matches dense path" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const qa = @import("../../abi/quant.zig");
+    const Fake = struct {
+        fn matmul(_: *const qa.Weight, x: qa.Array, stream: qa.Stream, out: *qa.Array) callconv(.c) qa.Verdict {
+            var y = mlx.mlx_array_new();
+            if (mlx.mlx_add(&y, .{ .ctx = x.ctx }, .{ .ctx = x.ctx }, .{ .ctx = stream.ctx }) != 0)
+                return qa.Verdict.refuse(.failed, "add failed");
+            out.* = .{ .ctx = y.ctx };
+            return .ok;
+        }
+        const table: qa.QuantTable = .{
+            .name = .of("test_vision"),
+            .claims = undefined,
+            .validate = undefined,
+            .bill = undefined,
+            .open = undefined,
+            .close = undefined,
+            .load_tensor = undefined,
+            .load_bank = undefined,
+            .release = undefined,
+            .matmul = matmul,
+            .moe = undefined,
+        };
+    };
+    const x = mlx.mlx_array_new_data(&[_]f32{ 1, 3 }, &[_]c_int{ 1, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    const w = mlx.mlx_array_new_data(&[_]f32{ 2, 0, 0, 2 }, &[_]c_int{ 2, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w);
+    const bias = mlx.mlx_array_new_data(&[_]f32{ 5, 7 }, &[_]c_int{2}, 1, .float32);
+    defer _ = mlx.mlx_array_free(bias);
+    const ext = try linear(x, .{ .ext = .{ .t = &Fake.table, .w = .{} }, .bias = bias }, mlx.gpuStream());
+    defer _ = mlx.mlx_array_free(ext);
+    const dense = try linear(x, .{ .w = w, .bias = bias }, mlx.gpuStream());
+    defer _ = mlx.mlx_array_free(dense);
+    try mlx.check(mlx.mlx_array_eval(ext));
+    try mlx.check(mlx.mlx_array_eval(dense));
+    const a = mlx.mlx_array_data_float32(ext) orelse return error.NoData;
+    const b = mlx.mlx_array_data_float32(dense) orelse return error.NoData;
+    try testing.expectEqualSlices(f32, &.{ 7, 13 }, a[0..2]);
+    try testing.expectEqualSlices(f32, a[0..2], b[0..2]);
+}
+
+test "dsv41 vision external: initWithQuant + forward + deinit end-to-end with synthetic quant projections" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const qa = @import("../../abi/quant.zig");
+    const s = mlx.gpuStream();
+
+    // Synthetic 1-layer ViT: hidden=4, heads=1, inter=4, patch=2, ds=1, out_hidden=4.
+    // `patch_embed.proj`, `wqkv`, `wo`, `mlp.w2`, `aligner.w1`, `aligner.w2` are absent
+    // as dense weights and served through the fake QuantTable with non-zero weights.
+    const Fake = struct {
+        var loaded: usize = 0;
+        var released: usize = 0;
+        var matmuls: usize = 0;
+        var fail_ffn_w1: bool = false;
+        fn fill(shape: []const c_int, val: f32) ?mlx.mlx_array {
+            const scalar = mlx.mlx_array_new_float(val);
+            defer _ = mlx.mlx_array_free(scalar);
+            var w = mlx.mlx_array_new();
+            if (mlx.mlx_full(&w, shape.ptr, @intCast(shape.len), scalar, .bfloat16, mlx.gpuStream()) != 0)
+                return null;
+            return w;
+        }
+        fn load(_: *const qa.LoadCtx, name: qa.Str, width: u32, out: *qa.Weight) callconv(.c) qa.Verdict {
+            const k = name.slice();
+            if (fail_ffn_w1 and std.mem.eql(u8, k, "vision.blocks.0.ffn.w1"))
+                return qa.Verdict.refuse(.failed, "corrupt shard");
+            const out_rows: c_int = if (std.mem.eql(u8, k, "vision.patch_embed.proj")) blk: {
+                if (width != 12) return qa.Verdict.refuse(.failed, "unexpected patch width");
+                break :blk 4;
+            } else if (std.mem.eql(u8, k, "vision.blocks.0.attn.wqkv")) blk: {
+                if (width != 4) return qa.Verdict.refuse(.failed, "unexpected wqkv width");
+                break :blk 12;
+            } else if (std.mem.eql(u8, k, "vision.blocks.0.attn.wo") or
+                std.mem.eql(u8, k, "vision.blocks.0.mlp.w2") or
+                std.mem.eql(u8, k, "aligner.w1") or
+                std.mem.eql(u8, k, "aligner.w2")) blk:
+            {
+                if (width != 4) return qa.Verdict.refuse(.failed, "unexpected width");
+                break :blk 4;
+            } else return qa.Verdict.refuse(.failed, "MissingWeight");
+
+            const w = fill(&.{ out_rows, @intCast(width) }, 0.25) orelse
+                return qa.Verdict.refuse(.failed, "full failed");
+            loaded += 1;
+            out.* = .{ .w = .{ .ctx = w.ctx } };
+            return .ok;
+        }
+        fn release(w: *qa.Weight) callconv(.c) void {
+            released += 1;
+            if (w.w.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = w.w.ctx });
+        }
+        fn matmul(w: *const qa.Weight, x: qa.Array, stream: qa.Stream, out: *qa.Array) callconv(.c) qa.Verdict {
+            matmuls += 1;
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            if (mlx.mlx_transpose(&wt, .{ .ctx = w.w.ctx }, .{ .ctx = stream.ctx }) != 0)
+                return qa.Verdict.refuse(.failed, "transpose failed");
+            var y = mlx.mlx_array_new();
+            if (mlx.mlx_matmul(&y, .{ .ctx = x.ctx }, wt, .{ .ctx = stream.ctx }) != 0)
+                return qa.Verdict.refuse(.failed, "matmul failed");
+            out.* = .{ .ctx = y.ctx };
+            return .ok;
+        }
+        const table: qa.QuantTable = .{
+            .name = .of("test_vision_e2e"),
+            .claims = undefined,
+            .validate = undefined,
+            .bill = undefined,
+            .open = undefined,
+            .close = undefined,
+            .load_tensor = load,
+            .load_bank = undefined,
+            .release = release,
+            .matmul = matmul,
+            .moe = undefined,
+        };
+    };
+    Fake.loaded = 0;
+    Fake.released = 0;
+    Fake.matmuls = 0;
+    Fake.fail_ffn_w1 = false;
+
+    var w = Weights.init(testing.allocator);
+    defer w.deinit();
+    const putFull = struct {
+        fn f(map: *Weights, name: []const u8, shape: []const c_int, val: f32, stream: mlx.mlx_stream) !void {
+            const scalar = mlx.mlx_array_new_float(val);
+            defer _ = mlx.mlx_array_free(scalar);
+            var arr = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_full(&arr, shape.ptr, @intCast(shape.len), scalar, .bfloat16, stream));
+            try map.put(name, arr);
+        }
+    }.f;
+    try putFull(&w, "vision.blocks.0.norm1.weight", &.{4}, 1.0, s);
+    try putFull(&w, "vision.blocks.0.norm2.weight", &.{4}, 1.0, s);
+    try putFull(&w, "vision.blocks.0.mlp.w1.weight", &.{ 8, 4 }, 0.25, s);
+    try putFull(&w, "vision.norm.weight", &.{4}, 1.0, s);
+    try putFull(&w, "image_start", &.{ 1, 4 }, 0.5, s);
+    try putFull(&w, "image_end", &.{ 1, 4 }, 0.5, s);
+    try putFull(&w, "image_newline", &.{ 1, 4 }, 0.5, s);
+
+    var fmt: outside.Format = .{
+        .a = testing.allocator,
+        .t = &Fake.table,
+        .config = undefined,
+        .block = undefined,
+        .source = w.source(),
+        .ctx = undefined,
+    };
+    fmt.ctx = .{ .block_json = .of("{}"), .source = &fmt.source };
+
+    const cfg = .{
+        .vision_hidden_size = @as(u32, 4),
+        .vision_intermediate_size = @as(u32, 4),
+        .vision_num_layers = @as(u32, 1),
+        .vision_num_heads = @as(u32, 1),
+        .dv_downsample = @as(u32, 1),
+        .hidden_size = @as(u32, 4),
+        .vision_rope_theta = @as(f32, 10000.0),
+        .vision_patch_size = @as(u32, 2),
+    };
+    {
+        var enc = try Dsv41Vision.initWithQuant(testing.allocator, cfg, &w, &fmt);
+        defer enc.deinit();
+        try testing.expectEqual(@as(usize, 6), Fake.loaded);
+
+        // Verify appendLin collects outside-quant arrays for evalWeights.
+        var eval_list = std.ArrayList(mlx.mlx_array).empty;
+        defer eval_list.deinit(testing.allocator);
+        try glm_vision.appendLin(testing.allocator, &eval_list, enc.patch);
+        try testing.expectEqual(@as(usize, 1), eval_list.items.len);
+
+        const scalar = mlx.mlx_array_new_float(0.5);
+        defer _ = mlx.mlx_array_free(scalar);
+        var patches = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(patches);
+        try mlx.check(mlx.mlx_full(&patches, &[_]c_int{ 4, 12 }, 2, scalar, .bfloat16, s));
+        const out = try enc.forward(patches, 2, 2);
+        defer _ = mlx.mlx_array_free(out);
+        var out_f32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out_f32);
+        try mlx.check(mlx.mlx_astype(&out_f32, out, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(out_f32));
+        try testing.expectEqual(@as(usize, 6), Fake.matmuls);
+        try testing.expectEqualSlices(c_int, &.{ 1, @intCast(spanTokens(2, 2)), 4 }, mlx.getShape(out_f32));
+        const vals = mlx.mlx_array_data_float32(out_f32) orelse return error.NoData;
+        // Token 1 is the first encoded image patch (token 0 is image_start).
+        var img_abs_sum: f32 = 0;
+        for (vals[4..8]) |v| {
+            try testing.expect(std.math.isFinite(v));
+            img_abs_sum += @abs(v);
+        }
+        try testing.expect(img_abs_sum > 0);
+    }
+    try testing.expectEqual(@as(usize, 6), Fake.released);
+
+    // Non-missing quant error on ffn.w1 must propagate rather than fall back to mlp.w1.
+    Fake.loaded = 0;
+    Fake.released = 0;
+    Fake.fail_ffn_w1 = true;
+    try testing.expectError(error.OutsideQuantRefused, Dsv41Vision.initWithQuant(testing.allocator, cfg, &w, &fmt));
+    try testing.expect(Fake.loaded > 0);
+    try testing.expectEqual(Fake.loaded, Fake.released);
+
+    // Every OOM point during initWithQuant (including evalWeights) must clean up without leaks or double-frees.
+    Fake.fail_ffn_w1 = false;
+    var fail_idx: usize = 0;
+    while (true) : (fail_idx += 1) {
+        Fake.loaded = 0;
+        Fake.released = 0;
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_idx });
+        if (Dsv41Vision.initWithQuant(fa.allocator(), cfg, &w, &fmt)) |enc_val| {
+            var enc = enc_val;
+            enc.deinit();
+            try testing.expectEqual(Fake.loaded, Fake.released);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(Fake.loaded, Fake.released);
+        }
+    }
+    try testing.expect(fail_idx > 2);
 }

@@ -680,11 +680,9 @@ test "kit shared state: a dylib whose cell layout the server lacks is refused at
     var lib = try loader.Library.read(testing.io, a, .cwd(), path, .source);
     defer lib.close(testing.io);
     switch (try loader.open(a, path, &lib, @import("mlx_stamp").bytes)) {
-        .refused => |why| {
-            try testing.expect(std.mem.startsWith(u8, why, "does not load: "));
-            try testing.expect(std.mem.indexOf(u8, why, "_mlx_serve_shared_lane_qmm_int8_owners_") != null);
-        },
-        else => return error.ExpectedRefused,
+        // Refused as stale: a rebuild with this release's kit binds the cell.
+        .stale => |why| try testing.expect(std.mem.indexOf(u8, why, "_mlx_serve_shared_lane_qmm_int8_owners_") != null),
+        else => return error.ExpectedStale,
     }
 }
 

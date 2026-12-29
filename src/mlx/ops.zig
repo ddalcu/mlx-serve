@@ -334,6 +334,14 @@ pub fn eval(x: Array) !void {
     try mlx.check(mlx.mlx_array_eval(x));
 }
 
+/// `eval` for a prefill-wide forward (a DiT step, a text encoder): without MLX's CUDA graphs where prefill drops
+/// them too (`prefillKeepsCudaGraphs`). The state is back before the caller hands the stream to a chat turn.
+pub fn evalWide(x: Array) !void {
+    const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
+    defer _ = mlx.setCudaGraphs(graphs_were);
+    try eval(x);
+}
+
 /// One eval over several outputs (they share the work of their common inputs).
 pub fn evalMany(xs: []const Array) !void {
     const v = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);

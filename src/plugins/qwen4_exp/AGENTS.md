@@ -3,23 +3,27 @@
 Owns `qwen4_exp`, `qwen4_exp_text` and Qwen4's `qwen4`, `qwen4_text`, `qwen4_moe`, `qwen4_moe_text` (the same trunk:
 dense Qwen4 has no PLE and a dense MLP, both take transformers' QSA defaults per type): a qwen3_5 GDN+MoE trunk in 4
 hyper-connection streams, n-gram PLE (`ngram_table.bin` or the n-gram rows embedded in the pack's shards), QSA sparse
-attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. Packs, oracle: `docs/reference.md`; fixtures: `fixtures/MANIFEST.md`.
+attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. Pack layouts: `docs/reference.md`
+"Qwen4 packs"; fixtures and oracle: `fixtures/MANIFEST.md`.
 
 - Table: `config.zig` (MLX-free claims + parse; a pack that shipped an unscaled rope also answers `Parsed.scaling` — the `config_overrides` document that YaRNs it and the window it resolves to, so a client offers the extension without knowing this arch)
    `Config` carries `ModelConfig`'s names, `model_config.zig` maps them
   one to one, pinned against `parseConfigLegacy` on both shipped packs), `bill.zig`, `plugin.zig` (load + forward),
   `contract.zig` (kernel contract).
-- SERVED by the driver (`served.zig`); the legacy forward is deleted (`served.legacy_removed`, refused by name). The
-  plugin owns its `Trunk` (`trunk.zig`, `trunk/`, `trunk_load.zig`: weights, config, module state, MTP head), copied
-  from the SDK/engine code it used with `copied_from` headers and cut to qwen4's arms; a layout an arm it dropped
-  would read is refused at load (`trunk_load.unservedLayout`). It adopts the driver's map (`Resident.take`, no second
-  load). Hooks: `forward_settle` (deferred PLE), `release_slot` (`ssmGroupDrop`, QSA marks), `meters` (`[qsa-arms]`);
-  `lm_head_mxfp8` arrives through `LoadCtx.settings_json`. Proofs:
-  `proof_test.zig` and `served_test.zig` replay tapes recorded from the legacy forward (`fixtures/*.tape`, frozen),
-  `oracle_test.zig`; ModelOpt/combined-GDN/ternary arms have their own tests (fixture layouts the tapes lack).
+- SERVED by the driver. The plugin owns its `Trunk` (`trunk.zig`, `trunk/`, `trunk_load.zig`: weights, config, module
+  state, MTP head), copied from the SDK/engine code it used with `copied_from` headers and cut to qwen4's arms; a layout
+  an arm it dropped would read is refused at load (`trunk_load.unservedLayout`). It adopts the driver's map
+  (`Resident.take`, no second load). Hooks: `forward_settle` (deferred PLE), `release_slot` (`ssmGroupDrop`, QSA marks),
+  `meters` (`[qsa-arms]`); `lm_head_mxfp8` arrives through `LoadCtx.settings_json`. Proofs: `proof_test.zig` and
+  `served_test.zig` replay frozen tapes (`fixtures/*.tape`), `oracle_test.zig`; ModelOpt/combined-GDN/ternary arms have
+  their own tests (fixture layouts the tapes lack).
 - `--qwen4-w8a8` and `--qwen4-w8a8=experts` keep the original weights for decode. Bill the copies, honor a declined accelerator and
   keep the two lossy prompt modes in separate SSD and peer-cache namespaces.
-- P8 DEBT, `engines/mlx/plugin/intree.zig` (in-tree only, delete when the ABI carries these): the MTP head, group
+- `--lora` serves an `lm_head` adapter unfused (`trunk.lm_head_lora`): the delta applies at every head
+  site (`lmHeadProject`, the joined vocabulary verify, the draft's row projection), so the MTP draft
+  reads the same adjusted logits. Trunk projections are not targets — an adapter naming one is refused
+  at load (`UnknownAdapterModule`); `--lora-module` is refused as on `qwen3_5`.
+- ABI DEBT, `engines/mlx/plugin/intree.zig` (in-tree only, delete when the ABI carries these): the MTP head, group
   lanes and the grouped verify run on the plugin's `Trunk` through `MtpHeadRef.qwen4`; the cluster worker runs a
   bare `Trunk` and the plugin reads the Thunderbolt plan (`distributed.planFor`). An ABI-clean head needs:
   (1) `ForwardOut.next`, the chained hidden apart from the projected one; (2) a fact that the trunk's hidden is the
@@ -35,17 +39,18 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
 - QSA's generic half is the SDK's block-sparse attention (`sdk/blocks/attention/sparse_block/`: `Blocks`/`Params`,
   score sheet, exact select, masks, decode kernel, float64 reference, its own contract); the indexer (YaRN/M-RoPE,
   pooled keys, hc reads), the key history and checkpoints, the gather and verify arms stay here.
-- Kernel contract: every Metal kernel registered (`contract*.zig` here and in `sparse_block/`); the multi-launch ones
-  (qsa_decode, qsa_select's split pair, qsa_attn) chained against their wrappers. Unregistered: qsa_decode's CUDA pair.
+- Kernel contract: every Metal kernel registered (`contract*.zig` here and in `sparse_block/`, including `sym8gs16`
+  `qsa_nax_sym8`/`attn_qsa256_sym8`, `qsa_decode_parts_sym8`, `qsa_attn_sym8_*`); the multi-launch ones
+  (qsa_decode, qsa_decode_parts_sym8, qsa_select's split pair, qsa_attn) chained against their wrappers. Unregistered: qsa_decode's CUDA pair.
 
-## Rules (from the root AGENTS.md)
+## Rules
 
 - NOT a qwen3_5 pack: hyper-connections, n-gram PLE, QSA around the trunk; HF `hidden_states[i]` is the INPUT of layer
   i. Vision rows splice BEFORE the hc tile. `isLinearLayer` reads only `full_attention_interval`, which a
   `layer_types`-only config (transformers' Qwen4: `indexed_attention`) yields at parse; a non-periodic list is refused.
 - An mlx-vlm pack is unmarked and zero-centered (`1 + w` at runtime): with no external n-gram table (embedded shards, or
   dense Qwen4 with none) the norm convention is read off the indexer norms (`infersQwen4Norms`), never assumed folded.
-- Module state READ-ONLY: text slots batch-decode; only the MTP slot is exclusive (`slotExclusiveDecode`).
+- Module state READ-ONLY: text and MTP slots batch-decode (`mtp_group_solo = false`).
 - The spec "hidden" IS the pre-mixer stream (`[B,L,hc*hidden]`); head row r = (stream r, token r+1) at r+1.
 - A GLP vector (`glp.zig`, `Caps.glp`) steers that same stream: `direction.N` leaves layer N's `[hc*hidden]` output
   stream-major, no layer offset, after the layer's deferred write is folded in (one compiled node). Alpha 0 arms
@@ -57,8 +62,18 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   the score sheet stays ONE NAX kernel at every width (`msv_qsa_score`): decode, verify, prefill pick the same blocks.
 - QSA's visible tail is PER QUERY; scores in f32; `torch.topk` keeps the LOWER index on ties; n-gram eos is the TEXT
   config's (`ngram_eos`). One YaRN mscale on every indexer arm; pooled keys rope with attention's M-RoPE table.
-- Past the budget a solo dense-KV decode row skips mask, gather and SDPA (`sparse_block/decode.zig` `attend`): reduce BEFORE the
-  select (a shuffle in divergent code returns garbage).
+- Past the budget a solo decode row skips mask, gather and SDPA: dense KV via `sparse_block/decode.zig` `attend`, `sym8gs16`
+  KV via `qsaDecodeSym8` (`qsa_decode_parts_sym8.metal`, `PLACED=0/1` for `--mtp-head-kv-quant`, reusing `qsa_decode.MERGE_SOURCE`):
+  reduce BEFORE the select (a shuffle in divergent code returns garbage).
+- `sym8gs16` QSA (`bits=8, gs=16`, 4 buffers `k/v/ks/vs` with fp16 scales, zero biases, `size_t` indexing): verify uses
+  `qsa_attn_sym8_*` (`msv_attn_qsa256_sym8_split`) and batched `S=1..15` packs up to 6 slots (`msv_attn_qsa256_sym8_slots`,
+  30 Metal bufs <= 31), both reusing `qsa_attn_merge.metal`; prefill routes via `qsaPackedGatherServesView` (`kv > 64k`,
+  reuse `<= 4x`, or M5+ NAX `gqa in 9..16`) to `qsa_nax_sym8` (`msv_qsa_nax_sym8`, 8192 B TG SRAM) or non-NAX
+  `attn_qsa256_sym8` (`msv_attn_qsa256_sym8`). The `sym_i8` NAX runtime probe (`QSA_NAX_SYM_I8_PROBE_FLOOR = 2.0e-3`,
+  `Hq=16,24`) latches independently in bits `2..3` of `qsa_nax_probe_shared` without disturbing dense NAX.
+- On CUDA an IQ4_NL table is pinned host memory read by `ple_gather.cu` (`loadCuda`), RAM no gate gets back: auto takes
+  the Metal arm's room test (`chooseCudaArm`), since Linux bills weights and prompts against host RAM; table + 8 GB alone
+  left prompts refused. Guard: `ple gpu CUDA arm gate`.
 - A host read inside the layer loop is a GPU barrier: PLE defers (`ple_defer` + `flushDeferredPle`) and claims its
   spec slot at build time; the GPU arm settles its n-gram history at the NEXT forward.
 - PLE read path is calibrated on the inference thread before and after warming, median of 5 (`calibrateArm`); a cold
@@ -67,7 +82,9 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   streams at 0.999. GDN state + gate in f32 (`MLX_SERVE_GDN_STATE_F32=0` = bf16), its own SSD namespace.
 - Tiny MoE oracles tie everywhere: fixtures dump the reference's own margins; `Qwen4Ties` acquits by those.
 - MTP head state is a `Qwen4MtpState` swapped onto the module (`qwen4MtpActivate` before EVERY head touch); the head
-  projects only the consumed row; its rounds stay solo (`mtpRoundsStaySolo`).
+  projects only the consumed row, and concurrent MTP slots share one batched head + verify pass (`runBatchedMtpHeadTick`).
+- Check tensor splits on whole expert widths, and bind collectives with `dist_shard.size` after `applyShard`: splitting
+  the local widths again leaves rank 0 running alone, silently.
 - A fast path keyed on one pack's quant layout is silent on another's: new pack layout => `tests/qwen4_engagement.sh`.
 - A GGUF (`--mlx-gguf`, arch `qwen4exp`) loads affine-coded blocks as affine g32 (`sdk/quant/gguf/affine.zig`), so these
   kernels serve it (the grouped-verify arms keyed on 4-bit g64 still decline it); the table reads in place; its
@@ -84,4 +101,4 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
 ## Nulls (measured, reverted)
 
 One-expert gather kernels for the shared expert, tail ops folded into down+reduce, the uv hc kernel at one row,
-grouped MTP rounds (#685: win only at 4 streams code), `mlx_depends` ordering of the q projection, top-k inside gate+up.
+`mlx_depends` ordering of the q projection, top-k inside gate+up.

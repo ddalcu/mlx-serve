@@ -58,7 +58,7 @@ const Dit = struct {
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const k = krea.Engine.loadOn(io, gpa, ctx.model_dir.slice(), .{ .ctx = ctx.stream.ctx }) catch |err| {
+    const k = krea.Engine.loadOn(io, gpa, ctx.model_dir.slice(), .{ .ctx = ctx.stream.ctx }, config.fp8(ctx.dir, ctx.machine orelse &.{})) catch |err| {
         out.* = job.failure(err, "krea: the pack does not load");
         return null;
     };

@@ -8,9 +8,9 @@ Owns every `lfm2*` model_type (the engine's prefix rule): `lfm2` (LFM2 / LFM2.5 
   ResidualTail, LmHead)`; `embedding_norm` is the final norm; head = `lm_head` (nested or root), else the embedding.
 - `config.zig`: MLX-free claim + parse (+ `layout`: conv layers keep a window, attention layers full KV).
 - `reader.zig`, `json.zig`: the load's tensor reader and the config reader (shared with the other misc plugins).
-- `proof.zig` (+ `proof_test.zig`): the proof harness (`Twin`, `hostLogits`, the `Gguf` file writer); the lfm2
-  proofs replay tapes recorded against the deleted legacy forward (`fixtures/`).
-- `vision.zig`, `media.zig`: the engine's tower and its rows (legacy, behind media hooks).
+- `proof.zig` (+ `proof_test.zig`): the proof harness (`Twin`, `hostLogits`, the `Gguf` file writer); the lfm2 proofs
+  replay frozen tapes (`fixtures/`).
+- `vision.zig`, `media.zig`: the engine's tower and its rows (behind media hooks).
 
 ## Facts the table declares
 - `trunk_weight` hands drafters the table and head.
@@ -32,7 +32,7 @@ Owns every `lfm2*` model_type (the engine's prefix rule): `lfm2` (LFM2 / LFM2.5 
 - Parse declines (`unsupported`): embedding packs, `quantization_config.quant_method`, `expert_quant`, a dense lfm2_moe pack (the
   engine fails it too), a layer span (the cluster refuses lfm2), more than 128 layers.
 
-## Rules (moved from root AGENTS.md)
+## Rules
 - Hybrid gated conv + attention; `lfm2_moe` = sparse MoE past `num_dense_layers` (sigmoid routing, selection-only
   `expert_bias`, zero when the pack ships none, no shared expert); dense MLP `w1/w3/w2` OR `gate/up/down_proj` (probed).
 - A depthwise conv weight is `[C, K, 1]` (mlx-lm) or `[C, 1, K]` (LiquidAI's bf16 repos): a converter choice, read
@@ -47,28 +47,25 @@ Owns every `lfm2*` model_type (the engine's prefix rule): `lfm2` (LFM2 / LFM2.5 
   antialias, tiling past `max_image_tokens x 2.0` into 512px tiles + thumbnail (`<|img_row_R_col_C|>`).
 
 ## Known issues
-- A dense (bf16) lfm2_moe pack fails on the legacy path: the hybrid loader binds its expert banks untransposed and
-  `gather_mm` refuses them at the first MoE layer. The plugin declines it (nothing to be equal to).
+- A dense (bf16) lfm2_moe pack is declined by name: it has no oracle to be proven against.
 - The tower and its preprocessing (`vision.zig`, `media.zig`) stay the engine's: a served `lfm2_vl` pack's tower loads
   into the engine's map (`driver.loadWith`, both nestings), its rows reach the table as media rows.
 
 ## Served
 
-`lfm2`, `lfm2_moe` and `lfm2_vl` in `served.zig`; the shell runs on the legacy parse's `ModelConfig`. Proof
-(`servedCase`, the VL test): 4-bit, bf16 with torch-layout conv taps and an untied head, lfm2_moe, and LFM2-VL, steps
-past a chunk (logits, the published hidden, every layer's capture), media rows spliced across a chunk boundary, and
-the pipelined greedy decode bit-equal; two `--mlx-gguf` files (`ggufCase`: k-quant, legacy and i-quant blocks, a float
-projection, a tied q6_k table; lfm2_moe's gguf banks and float router), and two real GGUF files through the engine's
-GGUF loader (`ggufFileCase`, `proof.Gguf`), one addressed by the file, one by its folder. The published hidden is
-the residual before the final norm (`hooks.residual_hidden`), as the legacy capture. A D1 decision pack
-(`modeling_d1`) is claimed by d1 and refused on the LM path. The legacy forward and load are deleted
-(`served.legacy_removed`, the engine's init refuses a hybrid config by name); the config parse stays.
+The shell runs on the engine parse's `ModelConfig`. Proof (`servedCase`, the VL test): 4-bit, bf16 with torch-layout
+conv taps and an untied head, lfm2_moe, and LFM2-VL, steps past a chunk (logits, the published hidden, every layer's
+capture), media rows spliced across a chunk boundary, and the pipelined greedy decode bit-equal; two `--mlx-gguf` files
+(`ggufCase`: k-quant, `q4_0`-style and i-quant blocks, a float projection, a tied q6_k table; lfm2_moe's gguf banks and
+float router), and two real GGUF files through the engine's GGUF loader (`ggufFileCase`, `proof.Gguf`), one addressed by
+the file, one by its folder. The published hidden is the residual before the final norm (`hooks.residual_hidden`). A D1
+decision pack (`modeling_d1`) is claimed by d1 and refused on the LM path.
 
 ## Fixtures
 - `conformanceFixture`: conv + attention layer, width 64, f32. Proof packs: `proof_test.zig` (4-bit; bf16 nested +
   torch conv + untied head; lfm2_moe; an LFM2-VL image prompt over two chunks). VL oracle: `tests/test_lfm2_vision.sh`.
 
-## The row from the root architecture table
+## Model facts
 
 Hybrid gated conv + attention; `lfm2_moe` = sparse MoE past `num_dense_layers` (sigmoid routing, selection-only
 `expert_bias`, no shared expert); dense MLP `w1/w3/w2` OR `gate/up/down_proj` (probed); `lfm2_vl` = siglip2 tower +

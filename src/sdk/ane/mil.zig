@@ -412,6 +412,22 @@ pub const Builder = struct {
     pub fn abs(self: *Builder, x: Var) !Var {
         return self.unary("abs", x);
     }
+    pub fn erf(self: *Builder, x: Var) !Var {
+        return self.unary("erf", x);
+    }
+
+    /// 1 / (x + eps).
+    pub fn inverse(self: *Builder, x: Var, eps: f32) !Var {
+        const e = try self.constScalar("fp16", eps);
+        return self.op("inverse", self.shape(x), .fp16, &.{ .{ .k = "epsilon", .v = e }, .{ .k = "x", .v = self.name(x) } }, null);
+    }
+
+    /// x less its mean over `axes`, over its standard deviation; no scale or bias of its own.
+    pub fn layerNorm(self: *Builder, x: Var, axes: []const i32, eps: f32) !Var {
+        const ca = try self.constInts(axes);
+        const e = try self.constScalar("fp16", eps);
+        return self.op("layer_norm", self.shape(x), .fp16, &.{ .{ .k = "axes", .v = ca }, .{ .k = "epsilon", .v = e }, .{ .k = "x", .v = self.name(x) } }, null);
+    }
 
     pub fn log(self: *Builder, x: Var) !Var {
         const e = try self.constScalar("fp16", 0);
@@ -524,6 +540,43 @@ pub const Builder = struct {
         return self.op("identity", self.shape(x), self.dtypes.items[x], &.{.{ .k = "x", .v = self.name(x) }}, try self.names_arena.allocator().dupe(u8, nm));
     }
 
+    pub const Conv2d = struct {
+        /// One value per output channel.
+        bias: ?Var = null,
+        groups: u32 = 1,
+        /// Along both axes.
+        stride: u32 = 1,
+        /// Along the width.
+        dilation: u32 = 1,
+        /// Zeros above, below, left and right.
+        pad: [4]u32 = @splat(0),
+    };
+
+    /// Conv of x [N, C, H, W] with `w` [out, C / groups, kh, kw].
+    pub fn conv2d(self: *Builder, x: Var, w: Var, o: Conv2d) !Var {
+        const xs = self.shape(x);
+        const ws = self.shape(w);
+        std.debug.assert(xs.d[1] == ws.d[1] * o.groups);
+        const h = (xs.d[2] + o.pad[0] + o.pad[1] - ws.d[2]) / o.stride + 1;
+        const wide = (xs.d[3] + o.pad[2] + o.pad[3] - o.dilation * (ws.d[3] - 1) - 1) / o.stride + 1;
+        const cd = try self.constDims(&.{ 1, o.dilation });
+        const cg = try self.constInt(@intCast(o.groups));
+        const cp = try self.constDims(&o.pad);
+        const ct = try self.constString("custom");
+        const cs = try self.constDims(&.{ o.stride, o.stride });
+        const args = [_]Arg{
+            .{ .k = "bias", .v = if (o.bias) |b| self.name(b) else "" },
+            .{ .k = "dilations", .v = cd },
+            .{ .k = "groups", .v = cg },
+            .{ .k = "pad", .v = cp },
+            .{ .k = "pad_type", .v = ct },
+            .{ .k = "strides", .v = cs },
+            .{ .k = "weight", .v = self.name(w) },
+            .{ .k = "x", .v = self.name(x) },
+        };
+        return self.op("conv", Shape.of(&.{ xs.d[0], ws.d[0], h, wide }), .fp16, args[@intFromBool(o.bias == null)..], null);
+    }
+
     /// 1x`kw` conv of x [1, C, 1, W] with `w` (a `weight` value), valid padding.
     pub fn conv(self: *Builder, x: Var, w: Var, groups: u32) !Var {
         const xs = self.shape(x);
@@ -602,6 +655,25 @@ test "builder: shapes follow the ops, and the text names every input, const and 
     try testing.expect(std.mem.indexOf(u8, text, "} -> (y);") != null);
     try testing.expect(std.mem.indexOf(u8, text, "tensor<fp16, [4, 8, 16]> v2 = matmul(") != null);
     try testing.expect(std.mem.endsWith(u8, text, "}\n"));
+}
+
+test "builder: conv2d counts stride, padding and dilation, and takes a bias" {
+    var blob = try Blob.init(testing.allocator, 0);
+    defer blob.deinit();
+    var g = try Builder.init(testing.allocator, &blob);
+    defer g.deinit();
+    const ones: [8 * 4 * 9]f32 = @splat(1);
+    var in: [1]Var = undefined;
+    try g.begin("main", &.{.{ .name = "x", .shape = Shape.of(&.{ 2, 4, 16, 25 }) }}, &in);
+    const b = try g.constant(&.{8}, ones[0..8]);
+    const half = try g.conv2d(in[0], try g.constant(&.{ 8, 4, 3, 3 }, &ones), .{ .bias = b, .stride = 2, .pad = .{ 1, 1, 1, 1 } });
+    try testing.expect(g.shape(half).eql(Shape.of(&.{ 2, 8, 8, 13 })));
+    const same = try g.conv2d(half, try g.constant(&.{ 8, 1, 1, 3 }, ones[0..24]), .{ .groups = 8, .dilation = 4, .pad = .{ 0, 0, 8, 0 } });
+    try testing.expect(g.shape(same).eql(Shape.of(&.{ 2, 8, 8, 13 })));
+    try g.end(&.{same});
+    const text = try g.finish();
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "conv(bias = "));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "conv(dilations = "));
 }
 
 test "builder: an INT8 weight is a per-row shift-scale over blob entries; its conv keeps the rows" {

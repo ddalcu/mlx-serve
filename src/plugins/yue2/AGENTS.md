@@ -29,8 +29,7 @@ refused before any forward.
 - `sdk/blocks/vae/snake.snakeBetaLog` and `sdk/blocks/vae/oobleck` (fused Snake/res+Snake and odd/even polyphase `conv_transpose1d`).
 
 ## Known issues
-- The planned ABC score rides the streamed `complete` event in the legacy path; the media `encode` carries the WAV
-  only (no field for it in the table yet).
+- The media `encode` carries the WAV only: the planned ABC score has no field in the table yet.
 
 ## Fixtures
 - `conformanceFixture`: hidden 64, two layers, 4-bit `lm_head` + AR `q_proj`, byte-level tiktoken, strides [8,8,6,5].

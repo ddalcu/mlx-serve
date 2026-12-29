@@ -31,8 +31,7 @@ fn rowsOf(x: Array) c_int {
     return n;
 }
 
-/// The dense decoder's SwiGLU (`standardMlp`): gate|up joined only on a solo one-row step of a layer whose q|k|v
-/// group was built too (the legacy ties both groups to one flag).
+/// The dense decoder's SwiGLU. The quantized one-row join follows the layer's q|k|v group.
 pub const SwiGlu = struct {
     pub const kind: block.Kind = .mlp;
     pub const supports_batched_rows = true;
@@ -48,7 +47,21 @@ pub const SwiGlu = struct {
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
+        const y = try partial(w, c, x);
+        return if (w.tp_sharded and c.tp.active()) c.tp.allSum(c.g, y) else y;
+    }
+
+    pub fn partial(w: *const Weights, c: *Ctx, x: Array) !Array {
         const g = c.g;
+        if (w.gu.interleave8) {
+            const gemm = @import("../../blocks/linear/gemm_bf16_cuda.zig");
+            const act = try gemm.swiglu(g, x, w.gu.lin.w) orelse blk: {
+                const both = try w.gu.forwardInterleaved(g, x);
+                if (try fused_act.swigluJoinedLayout(g.s, both, .interleave8)) |y| break :blk try g.adopt(y);
+                break :blk try swiglu(g, try w.gu.part(g, both, 0), try w.gu.part(g, both, 1));
+            };
+            return w.down.forward(g, act);
+        }
         const joined = c.mode != .batched_rows and w.rows_joined and w.gu.built() and c.rows * c.slots <= FUSED_ROWS_MAX_M;
         var gate: Array = undefined;
         var up: Array = undefined;
@@ -60,8 +73,7 @@ pub const SwiGlu = struct {
             gate = try w.gate.forward(g, x);
             up = try w.up.forward(g, x);
         }
-        const y = try w.down.forward(g, try swiglu(g, gate, up));
-        return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
+        return w.down.forward(g, try swiglu(g, gate, up));
     }
 };
 

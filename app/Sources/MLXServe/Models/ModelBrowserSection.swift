@@ -160,7 +160,7 @@ enum ModelUseState: Equatable {
 
     /// The local server's row for `path`. A GGUF quant's path is its FILE, in the repo folder the server names
     /// or one sub-folder below it, so its parent then grandparent folder is asked, nearest first.
-    private static func servedRow(for path: String, in rows: [ModelInfo]) -> ModelInfo? {
+    static func servedRow(for path: String, in rows: [ModelInfo]) -> ModelInfo? {
         let local = rows.filter { $0.lanPeer == nil && $0.provider == nil }
         if let row = ModelSettingsApply.row(for: path, in: local) { return row }
         guard path.lowercased().hasSuffix(".gguf") else { return nil }
@@ -275,24 +275,60 @@ enum ModelBrowserUse {
         }
     }
 
-    /// Group by source in `sourceOrder`, applying the name filter first and
-    /// dropping any bucket left empty.
-    static func groupedBySource(_ models: [LocalModel], filter: String) -> [LocalModelGroup] {
+    /// Group by source in `sourceOrder`, applying the name filter first,
+    /// sorting each bucket by `sort`, and dropping any bucket left empty.
+    static func groupedBySource(_ models: [LocalModel], filter: String, sort: LocalModelSort = .nameAsc) -> [LocalModelGroup] {
         let needle = filter.trimmingCharacters(in: .whitespaces)
         let matching = needle.isEmpty
             ? models
             : models.filter { $0.name.localizedCaseInsensitiveContains(needle) }
 
+        func ordered(_ items: [LocalModel]) -> [LocalModel] {
+            switch sort {
+            case .nameAsc:
+                return items.sorted { $0.displayLabel.localizedCaseInsensitiveCompare($1.displayLabel) == .orderedAscending }
+            case .nameDesc:
+                return items.sorted { $0.displayLabel.localizedCaseInsensitiveCompare($1.displayLabel) == .orderedDescending }
+            case .sizeDesc:
+                return items.sorted {
+                    if $0.sizeBytes != $1.sizeBytes { return $0.sizeBytes > $1.sizeBytes }
+                    return $0.displayLabel.localizedCaseInsensitiveCompare($1.displayLabel) == .orderedAscending
+                }
+            case .sizeAsc:
+                return items.sorted {
+                    if $0.sizeBytes != $1.sizeBytes { return $0.sizeBytes < $1.sizeBytes }
+                    return $0.displayLabel.localizedCaseInsensitiveCompare($1.displayLabel) == .orderedAscending
+                }
+            }
+        }
+
         var out = sourceOrder.compactMap { source -> LocalModelGroup? in
             let bucket = matching.filter { $0.source == source && $0.defect == nil }
-            return bucket.isEmpty ? nil : LocalModelGroup(source: source, models: bucket)
+            return bucket.isEmpty ? nil : LocalModelGroup(source: source, models: ordered(bucket))
         }
         // Last: these are not what you came to pick, but they ARE the reason a
         // folder you do not recognise is sitting in your library.
         let broken = matching.filter { $0.defect != nil }
         if let first = broken.first {
-            out.append(LocalModelGroup(source: first.source, models: broken, isDefectGroup: true))
+            out.append(LocalModelGroup(source: first.source, models: ordered(broken), isDefectGroup: true))
         }
         return out
     }
+}
+
+/// Column sort order for My Models (within each source group).
+enum LocalModelSort: Equatable {
+    case nameAsc, nameDesc, sizeDesc, sizeAsc
+
+    mutating func toggleModel() {
+        self = (self == .nameAsc) ? .nameDesc : .nameAsc
+    }
+
+    mutating func toggleSize() {
+        self = (self == .sizeDesc) ? .sizeAsc : .sizeDesc
+    }
+
+    var isName: Bool { self == .nameAsc || self == .nameDesc }
+    var isSize: Bool { self == .sizeDesc || self == .sizeAsc }
+    var ascending: Bool { self == .nameAsc || self == .sizeAsc }
 }

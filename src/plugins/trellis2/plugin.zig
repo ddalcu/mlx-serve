@@ -456,3 +456,13 @@ test "trellis2: the tiny pack's voxels (structure, shape, texture) are bit-equal
     };
     try golden.expect("trellis2_voxels", &arrays);
 }
+
+test "trellis2: a client that left stops the shape decode" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    const in = [_]abi.Str{.of(pack.fx.inputs[0])};
+    try pack.expectLeaves(pack.fx.body, &in, "trellis-shape-decode", 0);
+}

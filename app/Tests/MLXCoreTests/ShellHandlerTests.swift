@@ -102,6 +102,39 @@ final class ShellHandlerTests: XCTestCase {
         XCTAssertTrue(reg.isAlive(handle: handle), "adopted process must still be alive")
     }
 
+    /// Stop means stop: the command must not keep changing files once its turn is
+    /// cancelled, nor be adopted at the timeout and carry on in the background.
+    @MainActor
+    func testCancellingTheTurnKillsTheForegroundCommand() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path) }
+        let reg = ProcessRegistry()
+        defer { reg.killAll() }
+        let handler = ShellHandler(timeoutSeconds: 3, registry: reg, hostShellAllowed: true, sandboxEnabled: { false })
+
+        let turn = Task { try await handler.execute(parameters: ["command": "touch started; sleep 5; touch finished"], workingDirectory: dir.path) }
+        for _ in 0..<200 where !exists("started") { try await Task.sleep(nanoseconds: 50_000_000) }
+        XCTAssertTrue(exists("started"))
+        let cancelled = Date()
+        turn.cancel()
+        _ = try? await turn.value
+        XCTAssertLessThan(Date().timeIntervalSince(cancelled), 2)
+        try await Task.sleep(nanoseconds: 6_000_000_000)
+        XCTAssertFalse(exists("finished"), "the command ran on after Stop")
+        XCTAssertTrue(reg.list(sessionId: nil).isEmpty, "a cancelled command was adopted")
+
+        // A turn already stopped runs nothing.
+        let late = Task { () -> String in
+            while !Task.isCancelled { await Task.yield() }
+            return try await handler.execute(parameters: ["command": "touch late"], workingDirectory: dir.path)
+        }
+        late.cancel()
+        _ = try? await late.value
+        XCTAssertFalse(exists("late"))
+    }
+
     // MARK: - Model-agnostic flag + `&` handling (no prompt-following required)
 
     func testIsTruthyFlag() {

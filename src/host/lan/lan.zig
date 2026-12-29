@@ -290,7 +290,52 @@ extern "c" fn DNSServiceRefDeallocate(ref: DNSServiceRef) void;
 // Runtime: advertiser + browser thread + peer table + proxy tunnel
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub const Remote = struct { ip4: [4]u8, port: u16 };
+pub const Remote = struct {
+    ip4: [4]u8,
+    port: u16,
+    /// This address proved it holds the saved key (`lanProof`): the key may be sent to it.
+    proven: bool = false,
+};
+
+/// What a peer's address showed about its API key: `proven` = it holds the one we saved for its name.
+pub const Auth = enum { none, needs_key, proven };
+
+/// The HMAC key of `lanProof`: the typed key through PBKDF2 (OWASP's rounds for SHA-256), so a proof read
+/// off the network costs that much per guessed key. Kept per key: every refusal and discovery needs it.
+fn proofKey(key: []const u8) [32]u8 {
+    const Entry = struct { of: [32]u8, stretched: [32]u8 };
+    const Cache = struct {
+        var mu: os_mutex.Mutex = .{};
+        var entries: [8]Entry = undefined;
+        var used: usize = 0;
+    };
+    var of: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(key, &of, .{});
+    Cache.mu.lock();
+    defer Cache.mu.unlock();
+    for (Cache.entries[0..@min(Cache.used, Cache.entries.len)]) |e| if (std.mem.eql(u8, &e.of, &of)) return e.stretched;
+    const slot = &Cache.entries[Cache.used % Cache.entries.len];
+    slot.of = of;
+    std.crypto.pwhash.pbkdf2(&slot.stretched, key, "mlx-serve lan proof key", 600_000, std.crypto.auth.hmac.sha2.HmacSha256) catch unreachable; // fixed, valid parameters
+    Cache.used += 1;
+    return slot.stretched;
+}
+
+/// Proof that a keyed server knows the key, sent in its 401 to a discovering peer that asked with
+/// `X-MLX-LAN-Challenge`: the peer sends its saved key only after it, since any host can advertise a
+/// name. The address is the one the peer dialed, so relaying the challenge to the real server gets a
+/// proof for another address.
+pub fn lanProof(key: []const u8, nonce: []const u8, ip4: [4]u8, port: u16) [64]u8 {
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    var h = Hmac.init(&proofKey(key));
+    h.update("mlx-serve lan proof\n");
+    h.update(nonce);
+    h.update(&ip4);
+    h.update(&std.mem.toBytes(std.mem.nativeToBig(u16, port)));
+    var mac: [Hmac.mac_length]u8 = undefined;
+    h.final(&mac);
+    return std.fmt.bytesToHex(mac, .lower);
+}
 
 /// What a peer says about itself in its `/v1/models` "machine" (behind its API key): its OS,
 /// device model id and, when it leads a Thunderbolt pair, that pair's model. Bounded copies.
@@ -350,8 +395,8 @@ fn appendPeerAddress(alloc: std.mem.Allocator, buf: *std.ArrayList(u8), display:
 }
 
 /// Whether a refetched peer shows the app the same thing it did.
-fn samePeerView(old: *const Peer, models: []const PeerModel, needs_key: bool, m: *const PeerMachine) bool {
-    if (old.models.len != models.len or old.needs_key != needs_key or old.machine.joined != m.joined) return false;
+fn samePeerView(old: *const Peer, models: []const PeerModel, auth: Auth, m: *const PeerMachine) bool {
+    if (old.models.len != models.len or (old.auth == .needs_key) != (auth == .needs_key) or old.machine.joined != m.joined) return false;
     for (old.models, models) |a, b| if (!std.mem.eql(u8, a.id, b.id)) return false;
     return std.mem.eql(u8, old.machine.leads.get(), m.leads.get()) and
         std.mem.eql(u8, old.machine.os.get(), m.os.get()) and std.mem.eql(u8, old.machine.model.get(), m.model.get());
@@ -362,8 +407,8 @@ const Peer = struct {
     ip4: [4]u8,
     port: u16,
     models: []PeerModel,
-    /// The peer answered 401: it runs with --api-key and we hold no working key.
-    needs_key: bool = false,
+    /// `.needs_key`: it answered 401 and we hold no key it can prove.
+    auth: Auth = .none,
     machine: PeerMachine = .{},
 
     pub fn deinit(p: *Peer, alloc: std.mem.Allocator) void {
@@ -534,7 +579,7 @@ pub const Lan = struct {
         defer l.mu.unlock();
         const p = l.peers.getPtr(rid.peer) orelse return .peer_unknown;
         for (p.models) |m|
-            if (std.mem.eql(u8, m.id, rid.bare)) return .{ .found = .{ .ip4 = p.ip4, .port = p.port } };
+            if (std.mem.eql(u8, m.id, rid.bare)) return .{ .found = .{ .ip4 = p.ip4, .port = p.port, .proven = p.auth == .proven } };
         return if (p.models.len == 0) .peer_unknown else .model_unlisted;
     }
 
@@ -552,7 +597,7 @@ pub const Lan = struct {
         l.mu.lock();
         defer l.mu.unlock();
         var it = l.peers.valueIterator();
-        while (it.next()) |p| if (p.needs_key) {
+        while (it.next()) |p| if (p.auth == .needs_key) {
             if (buf.items.len > 0) try buf.append(alloc, ',');
             try buf.print(alloc, "\"{s}\"", .{p.display});
         };
@@ -623,7 +668,7 @@ pub const Lan = struct {
         }
     }
 
-    pub fn installPeer(l: *Lan, display: []const u8, ip4: [4]u8, port: u16, models: []PeerModel, needs_key: bool, machine: PeerMachine) void {
+    pub fn installPeer(l: *Lan, display: []const u8, ip4: [4]u8, port: u16, models: []PeerModel, auth: Auth, machine: PeerMachine) void {
         const owned = l.alloc.dupe(u8, display) catch {
             freePeerModels(l.alloc, models);
             return;
@@ -633,11 +678,13 @@ pub const Lan = struct {
         var moved = true;
         if (l.peers.fetchRemove(display)) |kv| {
             var old = kv.value;
-            moved = !samePeerView(&old, models, needs_key, &machine);
+            moved = !samePeerView(&old, models, auth, &machine);
             old.deinit(l.alloc);
         }
         if (moved) _ = l.changes.fetchAdd(1, .monotonic);
-        const p = Peer{ .display = owned, .ip4 = ip4, .port = port, .models = models, .needs_key = needs_key, .machine = machine };
+        // Once a change, not once a refresh.
+        if (moved and auth == .needs_key) log.info("[lan] \"{s}\" needs an API key (lan-keys.json), or did not prove it holds the saved one (an older mlx-serve cannot)\n", .{display});
+        const p = Peer{ .display = owned, .ip4 = ip4, .port = port, .models = models, .auth = auth, .machine = machine };
         l.peers.put(p.display, p) catch {
             var tmp = p;
             tmp.deinit(l.alloc);
@@ -687,10 +734,11 @@ pub const Lan = struct {
         var machine: PeerMachine = .{};
         var reachable = false;
         var needs_key = false;
+        var proven = false;
         const key = l.peerKey(l.alloc, display);
         defer if (key) |k| l.alloc.free(k);
         for (candidates) |cand| {
-            models = fetchPeerModels(l.alloc, cand, res.port, display, &l.token_hex, key, &machine) catch |err| switch (err) {
+            models = fetchPeerModels(l.alloc, cand, res.port, display, &l.token_hex, key, &proven, &machine) catch |err| switch (err) {
                 error.PeerUnreachable => {
                     log.debug("[lan] \"{s}\" unreachable at {d}.{d}.{d}.{d}:{d}\n", .{ display, cand[0], cand[1], cand[2], cand[3], res.port });
                     continue;
@@ -700,7 +748,6 @@ pub const Lan = struct {
                 // service; the real record, if any, re-registers via browse.
                 error.SelfFetch => return .self_ad,
                 error.Unauthorized => blk: {
-                    log.debug("[lan] \"{s}\" needs an API key (lan-keys.json)\n", .{display});
                     needs_key = true;
                     break :blk null;
                 },
@@ -717,7 +764,7 @@ pub const Lan = struct {
         }
         if (!reachable) return .failed;
         const fetched = models orelse {
-            l.installPeer(display, ip4, res.port, &.{}, needs_key, .{});
+            l.installPeer(display, ip4, res.port, &.{}, if (needs_key) .needs_key else .none, .{});
             return .installed;
         };
         const changed = blk: {
@@ -727,7 +774,7 @@ pub const Lan = struct {
             break :blk p.models.len != fetched.len;
         };
         const count = fetched.len;
-        l.installPeer(display, ip4, res.port, fetched, false, machine);
+        l.installPeer(display, ip4, res.port, fetched, if (proven) .proven else .none, machine);
         if (changed)
             log.info("[lan] peer \"{s}\" at {d}.{d}.{d}.{d}:{d} shares {d} models\n", .{ display, ip4[0], ip4[1], ip4[2], ip4[3], res.port, count });
         return .installed;
@@ -1166,41 +1213,69 @@ pub fn headerValueCI(head: []const u8, name_lower: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Discovery fetch: GET the peer's (shared-filtered) /v1/models, with its key
-/// when we hold one; `error.Unauthorized` when a keyed peer refuses us.
+/// Discovery fetch: GET the peer's (shared-filtered) /v1/models. A keyed peer answers 401; our saved
+/// key follows only when that 401 proves the peer holds it (`lanProof`, `proven` set), else
+/// `error.Unauthorized`.
 /// `error.SelfFetch` when the response carries OUR OWN process token
 /// (`X-MLX-LAN-Token`): a stale Bonjour record of a former self — same name
 /// and port, different TXT token, so the resolve-time TXT check can't catch
 /// it — resolves back to this very server, and the loopback-first fetch
 /// would happily install our own models as a "peer" (live test_lan_share
 /// self-mirror after the peer-restart section).
-fn fetchPeerModels(alloc: std.mem.Allocator, ip4: [4]u8, port: u16, peer_display: []const u8, own_token: []const u8, key: ?[]const u8, machine: ?*PeerMachine) ![]PeerModel {
-    // Discovery moves to the next address on any failed dial; only the worker's bell names the kernel's refusal.
-    const fd = connectTimeout(ip4, port, 3000) catch return error.PeerUnreachable;
-    defer _ = std.c.close(fd);
-    const tv = std.c.timeval{ .sec = 5, .usec = 0 };
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-    const req = try std.fmt.allocPrint(alloc, "GET /v1/models HTTP/1.1\r\nHost: mlx-serve\r\nConnection: close\r\nX-MLX-LAN: 1\r\n{f}\r\n", .{AuthLine{ .key = key }});
-    defer alloc.free(req);
-    try writeAllFd(fd, req);
-    var resp: std.ArrayList(u8) = .empty;
-    defer resp.deinit(alloc);
-    var chunk: [16 * 1024]u8 = undefined;
-    while (resp.items.len < 8 * 1024 * 1024) {
-        const n = readFd(fd, &chunk) catch break;
-        if (n == 0) break;
-        try resp.appendSlice(alloc, chunk[0..n]);
+pub fn fetchPeerModels(alloc: std.mem.Allocator, ip4: [4]u8, port: u16, peer_display: []const u8, own_token: []const u8, key: ?[]const u8, proven: *bool, machine: ?*PeerMachine) ![]PeerModel {
+    proven.* = false;
+    var rnd: [16]u8 = undefined;
+    std.c.arc4random_buf(&rnd, rnd.len);
+    const nonce = std.fmt.bytesToHex(rnd, .lower);
+    var challenge_buf: [64]u8 = undefined;
+    const challenge = if (key != null) try std.fmt.bufPrint(&challenge_buf, "X-MLX-LAN-Challenge: {s}\r\n", .{nonce}) else "";
+    var raw = try getPeer(alloc, ip4, port, challenge);
+    defer alloc.free(raw);
+    if (statusIs(raw, " 401")) {
+        const k = key orelse return error.Unauthorized;
+        const head = raw[0 .. std.mem.indexOf(u8, raw, "\r\n\r\n") orelse raw.len];
+        if (!std.mem.eql(u8, headerValueCI(head, "x-mlx-lan-proof") orelse "", &lanProof(k, &nonce, ip4, port))) return error.Unauthorized;
+        const auth = try std.fmt.allocPrint(alloc, "{f}", .{AuthLine{ .key = k }});
+        defer alloc.free(auth);
+        const keyed = try getPeer(alloc, ip4, port, auth);
+        alloc.free(raw);
+        raw = keyed;
+        if (statusIs(raw, " 401")) return error.Unauthorized;
+        proven.* = true;
     }
-    const raw = resp.items;
-    const line_end = std.mem.indexOf(u8, raw, "\r\n") orelse return error.BadPeerJson;
-    if (std.mem.indexOf(u8, raw[0..line_end], " 401") != null) return error.Unauthorized;
-    if (std.mem.indexOf(u8, raw[0..line_end], " 200") == null) return error.BadPeerJson;
+    if (!statusIs(raw, " 200")) return error.BadPeerJson;
     const header_end = std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.BadPeerJson;
     if (headerValueCI(raw[0..header_end], "x-mlx-lan-token")) |tok| {
         if (std.mem.eql(u8, tok, own_token)) return error.SelfFetch;
     }
     if (machine) |m| m.* = PeerMachine.parse(alloc, raw[header_end + 4 ..]);
     return parsePeerModels(alloc, raw[header_end + 4 ..], peer_display);
+}
+
+fn statusIs(response: []const u8, code: []const u8) bool {
+    const line_end = std.mem.indexOf(u8, response, "\r\n") orelse return false;
+    return std.mem.indexOf(u8, response[0..line_end], code) != null;
+}
+
+/// One `GET /v1/models` with `extra` header lines; the whole response, owned.
+fn getPeer(alloc: std.mem.Allocator, ip4: [4]u8, port: u16, extra: []const u8) ![]u8 {
+    // Discovery moves to the next address on any failed dial; only the worker's bell names the kernel's refusal.
+    const fd = connectTimeout(ip4, port, 3000) catch return error.PeerUnreachable;
+    defer _ = std.c.close(fd);
+    const tv = std.c.timeval{ .sec = 5, .usec = 0 };
+    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+    const req = try std.fmt.allocPrint(alloc, "GET /v1/models HTTP/1.1\r\nHost: mlx-serve\r\nConnection: close\r\nX-MLX-LAN: 1\r\n{s}\r\n", .{extra});
+    defer alloc.free(req);
+    try writeAllFd(fd, req);
+    var resp: std.ArrayList(u8) = .empty;
+    errdefer resp.deinit(alloc);
+    var chunk: [16 * 1024]u8 = undefined;
+    while (resp.items.len < 8 * 1024 * 1024) {
+        const n = readFd(fd, &chunk) catch break;
+        if (n == 0) break;
+        try resp.appendSlice(alloc, chunk[0..n]);
+    }
+    return resp.toOwnedSlice(alloc);
 }
 
 /// Proxy one request to `remote` and pump the response back byte-for-byte.
@@ -1211,15 +1286,19 @@ fn fetchPeerModels(alloc: std.mem.Allocator, ip4: [4]u8, port: u16, peer_display
 /// (the caller can still send a clean 502); any later failure just ends the
 /// stream — the client sees a closed socket, the peer sees a disconnect and
 /// cancels its slot.
-pub fn tunnel(remote: Remote, method: []const u8, raw_path: []const u8, body: []const u8, key: ?[]const u8, conn: anytype) error{PeerUnreachable}!void {
+pub fn tunnel(remote: Remote, method: []const u8, raw_path: []const u8, content_type: []const u8, body: []const u8, key: ?[]const u8, conn: anytype) error{PeerUnreachable}!void {
     if (comptime @import("builtin").os.tag == .windows) return error.PeerUnreachable; // LAN is off on Windows
     const fd = connectTimeout(remote.ip4, remote.port, 3000) catch return error.PeerUnreachable;
     defer _ = std.c.close(fd);
+    // The client's own type carries a multipart body's boundary; a control byte would end our header.
+    const ctype = for (content_type) |c| {
+        if (c < 0x20 or c == 0x7f) break "application/json";
+    } else if (content_type.len == 0) "application/json" else content_type;
     var head_buf: [2048]u8 = undefined;
     const head = std.fmt.bufPrint(
         &head_buf,
-        "{s} {s} HTTP/1.1\r\nHost: {d}.{d}.{d}.{d}:{d}\r\nContent-Type: application/json\r\nAccept: */*\r\nConnection: close\r\nX-MLX-LAN: 1\r\n{f}Content-Length: {d}\r\n\r\n",
-        .{ method, raw_path, remote.ip4[0], remote.ip4[1], remote.ip4[2], remote.ip4[3], remote.port, AuthLine{ .key = key }, body.len },
+        "{s} {s} HTTP/1.1\r\nHost: {d}.{d}.{d}.{d}:{d}\r\nContent-Type: {s}\r\nAccept: */*\r\nConnection: close\r\nX-MLX-LAN: 1\r\n{f}Content-Length: {d}\r\n\r\n",
+        .{ method, raw_path, remote.ip4[0], remote.ip4[1], remote.ip4[2], remote.ip4[3], remote.port, ctype, AuthLine{ .key = key }, body.len },
     ) catch return error.PeerUnreachable;
     writeAllFd(fd, head) catch return error.PeerUnreachable;
     writeAllFd(fd, body) catch return error.PeerUnreachable;
@@ -1495,7 +1574,7 @@ test "lan: lookupRemote distinguishes found / unlisted / unknown" {
 
     const models = try a.alloc(PeerModel, 1);
     models[0] = .{ .id = try a.dupe(u8, "gemma"), .entry_json = try a.dupe(u8, "{}") };
-    l.installPeer("studio", .{ 127, 0, 0, 1 }, 1234, models, false, .{});
+    l.installPeer("studio", .{ 127, 0, 0, 1 }, 1234, models, .none, .{});
     try t.expect(l.lookupRemote("gemma@studio") == .found);
     // The peer answered recently and does NOT offer this model — definitive,
     // fail fast (probes/typos must not burn the wait).
@@ -1503,7 +1582,7 @@ test "lan: lookupRemote distinguishes found / unlisted / unknown" {
 
     // A mid-boot empty install (peer reachable, models not served yet)
     // counts as unknown so the wait covers it too.
-    l.installPeer("booting", .{ 127, 0, 0, 1 }, 1235, &.{}, false, .{});
+    l.installPeer("booting", .{ 127, 0, 0, 1 }, 1235, &.{}, .none, .{});
     try t.expect(l.lookupRemote("anything@booting") == .peer_unknown);
 }
 
@@ -1554,8 +1633,8 @@ test "lan: a peer that answered 401 is listed as needing a key" {
         l.peers.deinit();
         l.known.deinit();
     }
-    l.installPeer("open", .{ 127, 0, 0, 1 }, 1, &.{}, false, .{});
-    l.installPeer("locked", .{ 127, 0, 0, 1 }, 2, &.{}, true, .{});
+    l.installPeer("open", .{ 127, 0, 0, 1 }, 1, &.{}, .none, .{});
+    l.installPeer("locked", .{ 127, 0, 0, 1 }, 2, &.{}, .needs_key, .{});
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
     try l.appendPeersNeedingKey(a, &buf);
@@ -1634,7 +1713,7 @@ test "lan: tunnel forwards the rewritten request and pumps a chunked streaming r
 
     var sink = TestSink{ .alloc = a };
     defer sink.buf.deinit(a);
-    try tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/v1/chat/completions", rewritten, "s3cret", &sink);
+    try tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/v1/chat/completions", "application/json", rewritten, "s3cret", &sink);
 
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "HTTP/1.1 200 OK") != null);
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "data: ok") != null);
@@ -1675,7 +1754,7 @@ test "lan: tunnel marks conn length_framed when peer reply has Content-Length" {
 
     var sink = TestSink{ .alloc = a };
     defer sink.buf.deinit(a);
-    try tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/api/chat", "{\"model\":\"m\",\"stream\":false}", null, &sink);
+    try tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/api/chat", "application/json", "{\"model\":\"m\",\"stream\":false}", null, &sink);
     try t.expect(sink.length_framed);
     try t.expect(std.mem.indexOf(u8, sink.buf.items, "{\"done\":true}") != null);
 }
@@ -1688,46 +1767,92 @@ test "lan: tunnel to a dead peer fails before writing anything to the client" {
 
     var sink = TestSink{ .alloc = a };
     defer sink.buf.deinit(a);
-    try t.expectError(error.PeerUnreachable, tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/v1/messages", "{}", null, &sink));
+    try t.expectError(error.PeerUnreachable, tunnel(.{ .ip4 = .{ 127, 0, 0, 1 }, .port = port }, "POST", "/v1/messages", "application/json", "{}", null, &sink));
     try t.expectEqual(@as(usize, 0), sink.buf.items.len);
 }
 
-test "lan: discovery sends the peer's key, and a keyed peer's 401 reads as Unauthorized" {
+/// A keyed peer on a loopback listener: 401 (with a proof for `proof_port`, when asked and set) until
+/// the request carries the key. `saw_key` records that the key ever arrived.
+const KeyedPeer = struct {
+    listener: fd_t,
+    proof_port: ?u16,
+    saw_key: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *KeyedPeer) void {
+        while (!self.stop.load(.acquire)) {
+            var fds = [_]std.posix.pollfd{.{ .fd = self.listener, .events = std.posix.POLL.IN, .revents = 0 }};
+            if ((std.posix.poll(&fds, 20) catch 0) == 0) continue;
+            const c = std.c.accept(self.listener, null, null);
+            if (c < 0) continue;
+            defer _ = std.c.close(c);
+            var req: [4096]u8 = undefined;
+            var got: usize = 0;
+            while (got < req.len) {
+                const n = readFd(c, req[got..]) catch break;
+                if (n == 0) break;
+                got += n;
+                if (std.mem.indexOf(u8, req[0..got], "\r\n\r\n") != null) break;
+            }
+            var out: [512]u8 = undefined;
+            var reply: []const u8 = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{}";
+            if (std.mem.indexOf(u8, req[0..got], "s3cret") != null) {
+                self.saw_key.store(true, .release);
+                reply = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[{\"id\":\"gemma\"}]}";
+            } else if (self.proof_port) |port| {
+                if (headerValueCI(req[0..got], "x-mlx-lan-challenge")) |nonce| {
+                    reply = std.fmt.bufPrint(&out, "HTTP/1.1 401 Unauthorized\r\nX-MLX-LAN-Proof: {s}\r\nConnection: close\r\n\r\n{{}}", .{lanProof("s3cret", nonce, .{ 127, 0, 0, 1 }, port)}) catch return;
+                }
+            }
+            _ = std.c.write(c, reply.ptr, reply.len);
+        }
+    }
+};
+
+// Bar: a proof read off the network costs a PBKDF2 run per guessed key, and two versions agree on it (the known
+// answer is Python's hashlib).
+test "lan: the proof is keyed by the stretched key, not the typed one" {
+    const got = lanProof("s3cret", "0123456789abcdef0123456789abcdef", .{ 192, 168, 1, 20 }, 11234);
+    try t.expectEqualStrings("a7497c4c5eebfbd41bb8418ab90855f9092a73c4092227acf3fddfd78ac1bbcf", &got);
+}
+
+test "lan: the saved key is sent only after the peer proves it holds it for this address" {
     const a = t.allocator;
     var port: u16 = 0;
     const lst = try testListener(&port);
     defer _ = std.c.close(lst);
-
-    const KeyedPeer = struct {
-        fn run(listener: fd_t) void {
-            for (0..2) |_| {
-                const c = std.c.accept(listener, null, null);
-                if (c < 0) return;
-                defer _ = std.c.close(c);
-                var req: [4096]u8 = undefined;
-                var got: usize = 0;
-                while (got < req.len) {
-                    const n = readFd(c, req[got..]) catch return;
-                    if (n == 0) break;
-                    got += n;
-                    if (std.mem.indexOf(u8, req[0..got], "\r\n\r\n") != null) break;
-                }
-                const reply = if (std.mem.indexOf(u8, req[0..got], "\r\nAuthorization: Bearer s3cret\r\n") != null)
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[{\"id\":\"gemma\"}]}"
-                else
-                    "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{}";
-                _ = std.c.write(c, reply.ptr, reply.len);
-            }
+    // No proof (any host advertising the name), a proof for another address (a relay), then the real peer.
+    for ([_]?u16{ null, port +% 1, port }, 0..) |proof_port, i| {
+        var peer = KeyedPeer{ .listener = lst, .proof_port = proof_port };
+        const th = try std.Thread.spawn(.{}, KeyedPeer.run, .{&peer});
+        var proven = false;
+        const result = fetchPeerModels(a, .{ 127, 0, 0, 1 }, port, "Studio", "own-token", "s3cret", &proven, null);
+        peer.stop.store(true, .release);
+        th.join();
+        if (i < 2) {
+            if (result) |models| freePeerModels(a, models) else |_| {}
+            try t.expect(!peer.saw_key.load(.acquire));
+            try t.expectError(error.Unauthorized, result);
+            try t.expect(!proven);
+        } else {
+            const models = try result;
+            defer freePeerModels(a, models);
+            try t.expectEqualStrings("gemma", models[0].id);
+            try t.expect(proven);
         }
-    };
-    const th = try std.Thread.spawn(.{}, KeyedPeer.run, .{lst});
-    defer th.join();
+    }
+}
 
-    try t.expectError(error.Unauthorized, fetchPeerModels(a, .{ 127, 0, 0, 1 }, port, "Studio", "own-token", null, null));
-    const models = try fetchPeerModels(a, .{ 127, 0, 0, 1 }, port, "Studio", "own-token", "s3cret", null);
-    defer freePeerModels(a, models);
-    try t.expectEqual(@as(usize, 1), models.len);
-    try t.expectEqualStrings("gemma", models[0].id);
+test "lan: a keyed peer reads as Unauthorized without a saved key" {
+    var port: u16 = 0;
+    const lst = try testListener(&port);
+    defer _ = std.c.close(lst);
+    var peer = KeyedPeer{ .listener = lst, .proof_port = port };
+    const th = try std.Thread.spawn(.{}, KeyedPeer.run, .{&peer});
+    defer th.join();
+    defer peer.stop.store(true, .release);
+    var proven = false;
+    try t.expectError(error.Unauthorized, fetchPeerModels(t.allocator, .{ 127, 0, 0, 1 }, port, "Studio", "own-token", null, &proven, null));
 }
 
 test "a peer that starts leading a pair moves the change count; a plain refetch does not" {
@@ -1739,11 +1864,11 @@ test "a peer that starts leading a pair moves the change count; a plain refetch 
         l.peers.deinit();
         l.known.deinit();
     }
-    l.installPeer("M4Max", .{ 127, 0, 0, 1 }, 1, &.{}, false, .{});
+    l.installPeer("M4Max", .{ 127, 0, 0, 1 }, 1, &.{}, .none, .{});
     const first = l.changes.load(.monotonic);
-    l.installPeer("M4Max", .{ 127, 0, 0, 1 }, 1, &.{}, false, .{});
+    l.installPeer("M4Max", .{ 127, 0, 0, 1 }, 1, &.{}, .none, .{});
     try std.testing.expectEqual(first, l.changes.load(.monotonic));
-    l.installPeer("M4Max", .{ 127, 0, 0, 1 }, 1, &.{}, false, PeerMachine.parse(a,
+    l.installPeer("M4Max", .{ 127, 0, 0, 1 }, 1, &.{}, .none, PeerMachine.parse(a,
         \\{"machine":{"os":"macos","leads":"Flash","joined":false}}
     ));
     try std.testing.expect(l.changes.load(.monotonic) > first);

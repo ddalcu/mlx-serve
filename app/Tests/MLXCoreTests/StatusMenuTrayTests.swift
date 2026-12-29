@@ -69,3 +69,24 @@ final class StatusMenuTrayTests: XCTestCase {
             """)
     }
 }
+
+/// The tray re-runs on every streamed batch, so its model menu must compare equal until something in it changes.
+final class TrayModelPickerTests: XCTestCase {
+    private let model = LocalModel(id: "org/a", name: "a", path: "/models/org/a", sizeFormatted: "1 GB",
+                                   modelType: "qwen3", source: .mlxServe, kind: .base)
+    private let row = ModelInfo(name: "org/a", quantBits: 4, layers: 1, hiddenSize: 1, vocabSize: 1,
+                                contextLength: 1, modelMaxTokens: 1)
+
+    func testItIsRebuiltOnlyWhenAModelOrThePickChanges() {
+        func picker(_ models: [LocalModel], _ served: [ModelInfo], _ selection: String) -> TrayModelPicker {
+            TrayModelPicker(models: models, served: served, selection: selection, pick: { _ in })
+        }
+        let shown = picker([model], [row], model.path)
+        XCTAssertEqual(shown, picker([model], [row], model.path))
+        XCTAssertNotEqual(shown, picker([model], [row], "lan:org/a@peer"))
+        XCTAssertNotEqual(shown, picker([], [row], model.path))
+        var variant = row
+        variant.glpID = "org/a+glp"
+        XCTAssertNotEqual(shown, picker([model], [variant], model.path), "a new +glp row must appear")
+    }
+}

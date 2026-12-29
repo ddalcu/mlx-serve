@@ -38,6 +38,8 @@ const S = mlx.mlx_stream;
 const A = mlx.mlx_array;
 const MfLinear = mage_flow.MfLinear;
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
+const gemm_fp8 = @import("../../sdk/blocks/linear/gemm_mxfp8_cuda.zig");
 const dit_kernels = @import("../../sdk/blocks/dit/dit_kernels.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const TextEncoder = mage_flow.TextEncoder;
@@ -766,10 +768,13 @@ const Block = struct {
     /// gate/proj interleaved for the SwiGLU epilogue, which REPLACES them (`--w8a8`).
     qkv: ?w8a8.Weight = null,
     gp: ?w8a8.Weight = null,
+    /// gate's rows, then proj's, in one MXFP8 weight; both linears are views of it.
+    gp8: ?mxfp8.Weight = null,
 
     fn deinit(self: *Block) void {
         if (self.qkv) |*q| q.deinit();
         if (self.gp) |*q| q.deinit();
+        if (self.gp8) |*q| q.deinit();
         inline for (.{ &self.q, &self.k, &self.v, &self.o, &self.proj, &self.gate, &self.out }) |l| l.deinit();
         free(self.norm_q);
         free(self.norm_k);
@@ -783,9 +788,12 @@ const StepMod = struct {
     gate1: A,
     scale2: A,
     gate2: A,
+    /// A target-only step's `scale` and `tanh(gate)` of both halves, [hidden]: every token reads this one row.
+    row: ?[4]A = null,
 
     fn deinit(self: *StepMod) void {
         inline for (.{ self.scale1, self.gate1, self.scale2, self.gate2 }) |x| free(x);
+        if (self.row) |r| for (r) |x| free(x);
     }
 };
 
@@ -879,6 +887,14 @@ pub const Dit = struct {
             if (w8a8.w8a8State().enabled) w.dropBlock("transformer_blocks.{d}.", i);
         }
         return self;
+    }
+
+    /// The block linears as MXFP8 copies (`config.fp8`), which replace the loaded ones.
+    pub fn toMxfp8(self: *Dit) !void {
+        for (self.blocks) |*b| {
+            inline for (.{ &b.q, &b.k, &b.v, &b.o, &b.proj, &b.gate, &b.out }) |l| try l.toMxfp8(self.s);
+            if (b.gate.mx8 != null and b.proj.mx8 != null) b.gp8 = try mxfp8.Weight.stack(&b.gate.mx8.?, &b.proj.mx8.?, self.s);
+        }
     }
 
     pub fn deinit(self: *Dit) void {
@@ -1083,6 +1099,15 @@ pub const Dit = struct {
     /// One block: sdk pre-norm adaLN (no-affine LayerNorm, scale-only modulation, tanh gates), the attention arm
     /// the caller's.
     fn block(self: *const Dit, b: *const Block, x: A, mod: *const StepMod, attend: Attend) !A {
+        const rope, const kv, const cached = switch (attend) {
+            .t2i => |t| .{ t.geo, t.cache, t.cached },
+            .edit => |e| .{ e.rope, e.slot, e.cached },
+        };
+        if (cached and b.gp8 != null) {
+            var g = ops.Graph.init(std.heap.c_allocator, self.s);
+            defer g.deinit();
+            if (try blockFp8(&g, self, b, x, mod.row.?, rope, kv.?.*.?)) |y| return g.escape(y);
+        }
         const m: dit_base.Mods = .{ .scale_a = mod.scale1, .gate_a = mod.gate1, .scale_f = mod.scale2, .gate_f = mod.gate2 };
         return graph_call(self.s, BlockHooks.forward, .{ b, x, m, BlockHooks.Ctx{ .dit = self, .attend = attend } });
     }
@@ -1114,7 +1139,7 @@ pub const Dit = struct {
         defer free(temb);
         const temb_act = try silu(temb, s);
         defer free(temb_act);
-        var mod = try self.modRows(temb_act, geo.mod_row);
+        var mod = try self.modRows(temb_act, geo.mod_row, cached);
         defer mod.deinit();
 
         const ih = try self.img_in.forward(img, null, s);
@@ -1156,8 +1181,8 @@ pub const Dit = struct {
     // ── Edit (ti2i) forward ──
 
     /// The step's modulation per token: `mod_row` picks the sampled-t row (image or target tokens) or the t=0 row
-    /// (text, and an edit's condition images).
-    fn modRows(self: *const Dit, temb_act: A, mod_row: A) !StepMod {
+    /// (text, and an edit's condition images). `target_only`: every token reads the sampled-t row.
+    fn modRows(self: *const Dit, temb_act: A, mod_row: A, target_only: bool) !StepMod {
         const s = self.s;
         const H: c_int = @intCast(self.cfg.hidden());
         const mod = try self.modulation.forward(temb_act, null, s);
@@ -1177,7 +1202,20 @@ pub const Dit = struct {
             try mlx.check(mlx.mlx_take_axis(&rows, part, mod_row, 0, s));
             o.* = try reshape(rows, &[_]c_int{ 1, -1, H }, s);
         }
-        return .{ .scale1 = out[0], .gate1 = out[1], .scale2 = out[2], .gate2 = out[3] };
+        var sm: StepMod = .{ .scale1 = out[0], .gate1 = out[1], .scale2 = out[2], .gate2 = out[3] };
+        if (target_only) {
+            var row: [4]A = undefined;
+            for (&row, 0..) |*r, i| {
+                const lo: c_int = @as(c_int, @intCast(i)) * H;
+                const both = try sliceAxis(if (i % 2 == 0) mod else th, 1, lo, lo + H, s);
+                defer free(both);
+                const one = try sliceAxis(both, 0, 0, 1, s);
+                defer free(one);
+                r.* = try reshape(one, &.{H}, s);
+            }
+            sm.row = row;
+        }
+        return sm;
     }
 
     fn editAttention(self: *const Dit, b: *const Block, x: A, geo: *const EditGeometry, rope: *const Geometry, slot: ?*?PrefixKV, cached: bool) !A {
@@ -1230,7 +1268,7 @@ pub const Dit = struct {
         defer free(temb);
         const temb_act = try silu(temb, s);
         defer free(temb_act);
-        var mod = try self.modRows(temb_act, rope.mod_row);
+        var mod = try self.modRows(temb_act, rope.mod_row, cached);
         defer mod.deinit();
 
         const H: c_int = @intCast(self.cfg.hidden());
@@ -1320,6 +1358,27 @@ const BlockHooks = struct {
         return g.adopt(try linForward(&b.out, &b.lora.out, gp, ctx.dit.s));
     }
 };
+
+/// `BlockHooks.forward` of a target-only step in FP8 end to end. Null for a shape off that route and for a linear with
+/// an adapter.
+fn blockFp8(g: *ops.Graph, d: *const Dit, b: *const Block, x: A, row: [4]A, rope: *const Geometry, kv: PrefixKV) !?A {
+    if (d.cfg.head_dim != 128 or d.cfg.eps != DIT_EPS or b.lora.gate.isActive() or b.lora.proj.isActive()) return null;
+    var w: [5]*const mxfp8.Weight = undefined;
+    for (&w, [5]*const MfLinear{ &b.q, &b.k, &b.v, &b.o, &b.out }, [5]*const lora_mod.Slot{ &b.lora.q, &b.lora.k, &b.lora.v, &b.lora.o, &b.lora.out }) |*o, l, slot| {
+        if (l.mx8 == null or slot.isActive()) return null;
+        o.* = &l.mx8.?;
+    }
+    const n: c_int = @intCast(d.cfg.heads);
+    const none = try g.zeros(&.{n * 128}, .float32);
+    return (gemm_fp8.Block{
+        .norms = .{ .layer, .layer },
+        .mods = .{ row[0], none, row[1], row[2], none, row[3] },
+        .w = .{ w[0], w[1], w[2], w[3], &b.gp8.?, w[4] },
+        .heads = .{ n, n },
+        .pos = .{ .qn = try g.astype(b.norm_q, .bfloat16), .kn = try g.astype(b.norm_k, .bfloat16), .cos = rope.cos, .sin = rope.sin, .eps = d.cfg.eps },
+        .prefix = .{ kv.k, kv.v },
+    }).forward(g, x);
+}
 
 /// Block-causal attention over the edit joint sequence, as the reference
 /// segments it: a text run is causal over kv[0..end) (mlx causal carries the
@@ -2063,7 +2122,7 @@ pub const Engine = struct {
     /// `model_index.json` `sample_sigmas` (Turbo's distilled grid), owned.
     sample_sigmas: ?[]f32 = null,
 
-    pub fn loadOn(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, staged: bool, s: S) !*Engine {
+    pub fn loadOn(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, staged: bool, s: S, fp8: bool) !*Engine {
         const dit_cfg = try DitConfig.parse(io, allocator, model_dir);
         const self = try allocator.create(Engine);
         errdefer allocator.destroy(self);
@@ -2097,6 +2156,7 @@ pub const Engine = struct {
 
         self.dit = try Dit.load(io, allocator, self.s, model_dir, self.dit_cfg, COMPUTE);
         errdefer self.dit.deinit();
+        if (fp8) try self.dit.toMxfp8(); // before the evaluation below, which reads the packed weights
         self.vae = try VaeDecoder.load(io, allocator, self.s, model_dir, self.vae_cfg);
         errdefer self.vae.deinit();
         if (!staged) self.te = try TextEncoder.load(io, allocator, self.s, model_dir, COMPUTE);
@@ -2724,7 +2784,7 @@ test "QwenImage convs strip only past the unfold budget" {
 }
 
 test "QwenImage strip conv equals the whole-image conv" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     var key = mlx.mlx_array_new();
     defer free(key);
     try mlx.check(mlx.mlx_random_key(&key, 1));
@@ -2748,7 +2808,7 @@ test "QwenImage strip conv equals the whole-image conv" {
 }
 
 test "QwenImage VAE convs load the same from OIHW and OHWI packs" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     const a = testing.allocator;
     var key = mlx.mlx_array_new();
     defer free(key);
@@ -2987,7 +3047,10 @@ const TinyPrefixModel = struct {
     }
 
     fn init(dtype: mlx.mlx_dtype, s: S) !Dit {
-        const cfg: DitConfig = .{ .layers = 2, .heads = 2, .head_dim = 16, .in_ch = 8, .out_ch = 8, .context = 24, .axes = .{ 4, 6, 6 } };
+        return initAs(.{ .layers = 2, .heads = 2, .head_dim = 16, .in_ch = 8, .out_ch = 8, .context = 24, .axes = .{ 4, 6, 6 } }, dtype, s);
+    }
+
+    fn initAs(cfg: DitConfig, dtype: mlx.mlx_dtype, s: S) !Dit {
         const h = cfg.hidden();
         const blocks = try testing.allocator.alloc(Block, cfg.layers);
         for (blocks, 0..) |*b, i| {
@@ -3024,7 +3087,7 @@ const TinyPrefixModel = struct {
 };
 
 test "QwenImage prefix cache matches full forwards across timesteps and conditioning branches" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 }) |dtype| {
         var dit = try TinyPrefixModel.init(dtype, s);
         defer dit.deinit();
@@ -3078,9 +3141,64 @@ test "QwenImage prefix cache matches full forwards across timesteps and conditio
     }
 }
 
+test "QwenImage: a cached step's CUDA FP8 blocks are no further from bf16 than the FP8 op chain" {
+    const state = w8a8.w8a8State();
+    const prev = state.cuda_fp8;
+    defer state.cuda_fp8 = prev;
+    state.cuda_fp8 = true;
+    if (!mxfp8.enabled() or mlx.cudaComputeCapability(.major) != 12) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var dit = try TinyPrefixModel.initAs(.{ .layers = 2, .heads = 4, .in_ch = 8, .out_ch = 8, .context = 24 }, .bfloat16, s);
+    defer dit.deinit();
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+    for (dit.blocks, 0..) |*b, i| inline for (.{ &b.q, &b.k, &b.v, &b.o, &b.proj, &b.gate, &b.out }, 0..) |l, j| {
+        const sh = mlx.getShape(l.w);
+        const w = try @import("../../sdk/blocks/dit/testkit.zig").randn(&g, &.{ sh[0], sh[1] }, 10 * i + j, .bfloat16, 1.0 / @sqrt(@as(f32, @floatFromInt(sh[0]))));
+        free(l.w);
+        l.w = g.escape(w);
+    };
+    const txt = try w8a8.randn(&.{ 1, 7, 24 }, 40, .bfloat16, s);
+    defer free(txt);
+    const img = try w8a8.randn(&.{ 1, 130, 8 }, 41, .bfloat16, s);
+    defer free(img);
+    var geo = try Geometry.init(testing.allocator, dit.cfg, 7, 10, 13);
+    defer geo.deinit();
+    var cache = try PrefixCache.init(testing.allocator, dit.blocks.len, &geo, s);
+    defer cache.deinit();
+    free(try dit.forwardCached(img, txt, 0.9, &geo, &cache));
+    const temb = try w8a8.randn(&.{ 2, 512 }, 42, .bfloat16, s);
+    defer free(temb);
+    var mod = try dit.modRows(temb, cache.image_geo.mod_row, true);
+    defer mod.deinit();
+    const x = try w8a8.randn(&.{ 1, 130, 512 }, 43, .bfloat16, s);
+    defer free(x);
+    const b = &dit.blocks[0];
+    const at: Attend = .{ .t2i = .{ .geo = &cache.image_geo, .cache = &cache.layers[0], .cached = true } };
+    const want = try dit.block(b, x, &mod, at);
+    defer free(want);
+    try mlx.check(mlx.mlx_array_eval(want));
+    try dit.toMxfp8();
+    const fused = (try blockFp8(&g, &dit, b, x, mod.row.?, &cache.image_geo, cache.layers[0].?)).?;
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, ops.dtype(fused));
+    const served = try dit.block(b, x, &mod, at);
+    defer free(served);
+    try ops.expectBitEqual(served, fused);
+    // Without the joined gate and proj a block is the op chain.
+    b.gp8.?.deinit();
+    b.gp8 = null;
+    const chain = try dit.block(b, x, &mod, at);
+    defer free(chain);
+    const ours = try w8a8.agreement(fused, want, s);
+    const theirs = try w8a8.agreement(chain, want, s);
+    std.debug.print("[qwen-image] FP8 block against bf16: fused cos={d:.7} rms={d:.5}, chain cos={d:.7} rms={d:.5}\n", .{ ours.cos, ours.rms_ratio, theirs.cos, theirs.rms_ratio });
+    try testing.expect(ours.cos < 0.999999 and 1 - ours.cos <= (1 - theirs.cos) * 1.05);
+    try testing.expectApproxEqAbs(theirs.rms_ratio, ours.rms_ratio, 0.002);
+}
+
 test "QwenImage edit prefix cache matches block-causal forwards across steps and reference layouts" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 }) |dtype| {
         var dit = try TinyPrefixModel.init(dtype, s);
         defer dit.deinit();
@@ -3530,7 +3648,7 @@ test "QwenImage edit VAE encode RGBA (env-gated)" {
 // built explicitly — small random data, no pack.
 test "QwenImage edit segment walk equals the dense block-causal mask" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     // [text 3 | ref1 (1 slot, 2x2) | text 2 | ref2 (2 slots, 2x4) | text 4 | target 4 slots, 4x4]
     const mask = [_]i32{ 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1 };
     const shapes = [_][3]u32{ .{ 1, 2, 2 }, .{ 1, 2, 4 }, .{ 1, 4, 4 } };
@@ -3584,7 +3702,7 @@ test "QwenImage edit segment walk equals the dense block-causal mask" {
 // the walk consumes blocks by img_shapes slot counts, never mask runs.
 test "QwenImage edit segment walk: adjacent image blocks stay separate" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     // [text 3 | ref1 (1 slot, 2x2) | ref2 (2 slots, 2x4) | text 4 | target 4 slots, 4x4]
     const mask = [_]i32{ 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1 };
     const shapes = [_][3]u32{ .{ 1, 2, 2 }, .{ 1, 2, 4 }, .{ 1, 4, 4 } };
@@ -3647,7 +3765,7 @@ test "QwenImage edit segment walk: adjacent image blocks stay separate" {
 test "QwenImage load leaves the DiT and VAE resident (env-gated)" {
     const dir = std.mem.span(std.c.getenv("QWEN_IMAGE_E2E_MODEL") orelse return error.SkipZigTest);
     const io = std.Io.Threaded.global_single_threaded.io();
-    const engine = try Engine.loadOn(io, testing.allocator, dir, true, mlx.mlx_default_gpu_stream_new());
+    const engine = try Engine.loadOn(io, testing.allocator, dir, true, mlx.mlx_default_gpu_stream_new(), false);
     defer engine.deinit();
     const last_stage = engine.vae.h.stages[engine.vae.h.stages.len - 1];
     for ([_]A{ engine.dit.img_in.w, engine.dit.blocks[engine.dit.blocks.len - 1].out.w, last_stage.res[0].c1.w }) |w| {
@@ -3675,7 +3793,7 @@ test "QwenImage e2e on a real pack (env-gated)" {
     var prev_cap: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev_cap, 1 << 30);
     defer _ = mlx.mlx_set_cache_limit(&prev_cap, prev_cap);
-    const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new());
+    const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new(), false);
     defer engine.deinit();
     const gb = 1024.0 * 1024.0 * 1024.0;
     var load_peak: usize = 0;
@@ -3780,7 +3898,7 @@ test "QwenImage edit e2e (env-gated)" {
     var prev_cap: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev_cap, 1 << 30);
     defer _ = mlx.mlx_set_cache_limit(&prev_cap, prev_cap);
-    const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new());
+    const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new(), false);
     defer engine.deinit();
     try testing.expect(engine.supportsEdit());
 
@@ -3817,7 +3935,7 @@ test "QwenImage edit e2e CFG (env-gated)" {
     var prev_cap: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev_cap, 1 << 30);
     defer _ = mlx.mlx_set_cache_limit(&prev_cap, prev_cap);
-    const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new());
+    const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new(), false);
     defer engine.deinit();
 
     const refs = try editE2eRefs(a);
@@ -3846,7 +3964,7 @@ test "QwenImage edit e2e transparent keeps alpha (env-gated)" {
     var prev_cap: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev_cap, 1 << 30);
     defer _ = mlx.mlx_set_cache_limit(&prev_cap, prev_cap);
-    const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new());
+    const engine = try Engine.loadOn(io, a, dir, true, mlx.mlx_default_gpu_stream_new(), false);
     defer engine.deinit();
 
     const refs = try editE2eRefs(a);
@@ -3866,7 +3984,7 @@ test "QwenImage edit e2e towerless refuses (env-gated)" {
     var d = std.Io.Dir.openDirAbsolute(io, notower, .{}) catch return error.SkipZigTest;
     d.close(io);
 
-    const engine = try Engine.loadOn(io, a, notower, true, mlx.mlx_default_gpu_stream_new());
+    const engine = try Engine.loadOn(io, a, notower, true, mlx.mlx_default_gpu_stream_new(), false);
     defer engine.deinit();
     try testing.expect(!engine.supportsEdit());
     const refs = try editE2eRefs(a);
@@ -3895,7 +4013,7 @@ test "QwenImage flattened DiT keys load (env-gated)" {
     var d = std.Io.Dir.openDirAbsolute(io, flat, .{}) catch return error.SkipZigTest;
     d.close(io);
 
-    const engine = try Engine.loadOn(io, a, flat, true, mlx.mlx_default_gpu_stream_new());
+    const engine = try Engine.loadOn(io, a, flat, true, mlx.mlx_default_gpu_stream_new(), false);
     defer engine.deinit();
     try testing.expect(engine.supportsEdit());
 }

@@ -16,16 +16,17 @@ const finishSlot = @import("../finish.zig").finishSlot;
 const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
 const loopGuardTick = @import("../loop_stop.zig").loopGuardTick;
 const publishSpeculativeBlock = @import("wiring.zig").publishSpeculativeBlock;
-const slotSpecMode = @import("wiring.zig").slotSpecMode;
+const slotDraftsDspark = @import("wiring.zig").slotDraftsDspark;
 
 /// Slots one group round carries: the plugin keeps a verify open for each.
 pub const MAX_SLOTS: usize = plugin_driver.max_native_group;
 
-/// Whether `slot` ticks rounds of a served drafter that keeps a verify open a slot.
+/// Whether `slot` ticks rounds of a served drafter that keeps a verify open a slot, or would without its company
+/// (`slotDraftsDspark`).
 pub fn slotGroupable(slot: *const Slot) bool {
     if (!env.notOff(.MLX_SERVE_NATIVE_GROUPS)) return false;
     const gen = if (slot.legacy_gen) |*g| g else return false;
-    if (gen.spec_disabled_runtime or slotSpecMode(slot, gen) != .dspark) return false;
+    if (!slotDraftsDspark(slot, gen)) return false;
     return plugin_driver.nativeGroups(slot.model.transformer orelse return false);
 }
 

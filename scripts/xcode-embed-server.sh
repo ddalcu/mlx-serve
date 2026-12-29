@@ -1,7 +1,7 @@
 #!/bin/bash
 # Xcode POST-BUILD phase for project (app/project.yml):
 # populate the built .app with everything Xcode doesn't know about — the Zig
-# mlx-serve helper, the MLX/webp/llama engine dylibs, the Metal shader
+# mlx-serve helper, the MLX/llama engine dylibs, the Metal shader
 # library, the guest kernel/rootfs/agent, the icon — then fix install names
 # and sign the nested pieces. Mirrors app/build.sh phases 3–4 + the MAS
 # signing section — keep the two in sync.
@@ -64,11 +64,6 @@ done
 [ ! -f "$CONTENTS/Frameworks/mlx.metallib" ] && [ -f "/opt/homebrew/lib/mlx.metallib" ] \
     && cp "/opt/homebrew/lib/mlx.metallib" "$CONTENTS/Frameworks/"
 
-WEBP_LIB="$(brew --prefix webp 2>/dev/null || echo "/opt/homebrew/opt/webp")/lib"
-for wlib in libwebp.dylib libsharpyuv.dylib; do
-    [ -f "$WEBP_LIB/$wlib" ] && cp "$WEBP_LIB/$wlib" "$CONTENTS/Frameworks/"
-done
-
 [ -f "$ROOT/lib/llama/lib/libllama.dylib" ] && cp "$ROOT/lib/llama/lib/libllama.dylib" "$CONTENTS/Frameworks/"
 
 # ── Install-name surgery (byte-for-byte the build.sh rules) ──
@@ -86,17 +81,6 @@ install_name_tool -change \
 
 # @loader_path rpath so libmlx's @rpath siblings (libjaccl…) resolve in-bundle.
 install_name_tool -add_rpath @loader_path "$CONTENTS/Frameworks/libmlx.dylib" 2>/dev/null || true
-
-if [ -f "$CONTENTS/Frameworks/libwebp.dylib" ]; then
-    install_name_tool -change \
-        "$(otool -L "$CONTENTS/MacOS/mlx-serve" | grep libwebp | awk '{print $1}')" \
-        "@executable_path/../Frameworks/libwebp.dylib" \
-        "$CONTENTS/MacOS/mlx-serve" 2>/dev/null || true
-    install_name_tool -change \
-        "$(otool -L "$CONTENTS/Frameworks/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-        "@loader_path/libsharpyuv.dylib" \
-        "$CONTENTS/Frameworks/libwebp.dylib" 2>/dev/null || true
-fi
 
 if [ -f "$CONTENTS/Frameworks/libllama.dylib" ]; then
     install_name_tool -change \

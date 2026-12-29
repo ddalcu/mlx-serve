@@ -207,7 +207,7 @@ struct ChatImage: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         path = try c.decodeIfPresent(String.self, forKey: .path)
-        data = path.flatMap { FileManager.default.contents(atPath: $0) } ?? Data()
+        data = path.flatMap(AttachmentStore.read) ?? Data()
     }
 
     /// Sniffed, not assumed: an attachment we encoded ourselves is PNG, and
@@ -221,6 +221,12 @@ struct ChatImage: Identifiable, Codable, Equatable {
 }
 
 enum ThinkingDuration {
+
+    /// While it runs: the reply's token count so far. Shown from the second
+    /// token, so there is no singular to spell.
+    static func liveLabel(tokens: Int) -> String {
+        tokens > 1 ? L10n.format("Thinking · %lld tokens", tokens) : L10n.text("Thinking")
+    }
 
     /// "Thinking" until measured, then "Thinking took 2 minutes 7 seconds".
     static func label(seconds: Double?) -> String {
@@ -437,7 +443,9 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     }
 }
 
-struct ModelInfo {
+struct ModelInfo: Equatable {
+    // This request alias shares the same weights and takes no extra resident model slot.
+    var glpID: String? = nil
     var name: String
     var quantBits: Int
     var layers: Int
@@ -552,13 +560,15 @@ struct ModelInfo {
     /// computes it (`src/host/launch/budget.zig`). nil on a non-chat row or an older server.
     var agentBudget: AgentBudget.Budget? = nil
     /// `modality`: a media row's create pane ("image", "speech", "music", "sound",
-    /// "video", "3d", "decisions", "diarization"); nil for a language model.
+    /// "video", "3d", "decisions", "diarization", "motion"); nil for a language model.
     var modality: String? = nil
     /// `engines`: what can serve this pack ("mlx", "ane", "llama") — the
     /// Model Settings engine picker's choices. Empty on older servers.
     var engines: [String] = []
     /// `stream_experts`: the routed experts Model Settings can stream from SSD; nil when the pack cannot.
     var expertBank: ExpertBank? = nil
+    /// `splash_draft`: the download that would move this pack to Splash; nil when none would.
+    var splashDraft: SplashDraftOffer? = nil
 
     /// Whether this LAN-mirrored entry serves `capability` — the tray
     /// empty-state and the "On Your Network" pickers count through this, not
@@ -577,7 +587,11 @@ struct ModelInfo {
         // voice. Speech is audio-and-not-music; the Music pane's own "music"
         // ask was already exact, because no TTS backend advertises it.
         if capability == "speech" {
-            return capabilities.contains("audio") && !capabilities.contains("music")
+            if let modality { return modality == "speech" }
+            return capabilities.contains("audio")
+                && !capabilities.contains("music")
+                && !capabilities.contains("sound")
+                && !capabilities.contains("chat")
         }
         if capabilities.contains(capability) { return true }
         return capability == "chat" && capabilities.isEmpty
@@ -601,6 +615,7 @@ struct ModelInfo {
         case "mlx-gguf": return .mlxGguf
         case "llama", "gguf": return .llama
         case "sushi": return .sushi
+        case "splash": return .splash
         default: break // pre-field server or unknown future value → infer
         }
         switch architecture {
@@ -632,12 +647,31 @@ struct ModelInfo {
         case .llama: return "GGUF"
         case .mlxGguf: return "MLX GGUF"
         case .sushi: return "Sushi"
+        case .splash: return "Splash"
         }
     }
 
+    /// Accent color category shared by tray and My Models engine chips.
+    enum EngineBadgeTone: Equatable { case neutral, purple, cyan, orange }
+
+    static func engineBadgeTone(for badge: String) -> EngineBadgeTone {
+        switch badge {
+        case "ANE": return .purple
+        case "Splash": return .cyan
+        case "Sushi": return .orange
+        default: return .neutral
+        }
+    }
+
+    var engineBadgeTone: EngineBadgeTone { Self.engineBadgeTone(for: engineBadge) }
+
     /// "KV4" / "KV8" while this model stores a quantized KV cache.
     var kvBadge: String? {
-        kvQuant == "4" || kvQuant == "8" ? "KV\(kvQuant)" : nil
+        switch kvQuant {
+        case "4": "KV4"
+        case "8", "sym8gs16": "KV8"
+        default: nil
+        }
     }
 
     /// Whether this entry can answer a chat request at all. A generator
@@ -704,6 +738,8 @@ enum ServerEngine: String, CaseIterable {
     case mlxGguf
     /// An STQ pack on Sushi's bundled engine: context, template and sampling apply; no MLX knob does.
     case sushi
+    /// Splash's bundled Metal 4 + DFlash2 engine on M3+ / macOS 26.4+.
+    case splash
 
     /// The MLX forward, whatever the weights' container: MLX-only knobs
     /// (spec decode, kv-quant, prefix cache) apply here.
@@ -772,7 +808,7 @@ struct SpecCostInfo: Equatable {
     }
 }
 
-struct MemoryInfo {
+struct MemoryInfo: Equatable {
     var activeBytes: Int64
     var peakBytes: Int64
     /// RAM available for a new allocation — the server's pre-flight number
@@ -1061,7 +1097,7 @@ struct LocalModel: Identifiable, Hashable {
     /// Active MoE experts per token (`num_experts_per_tok`).
     var activeExperts: Int? = nil
     var supportsQwen4Prefill = false
-    /// `expert_quant.format` is "stq": a Sushi pack, served by Sushi's engine.
+    /// A pack Sushi's converter wrote (`DownloadManager.isSushiPack`), served by Sushi's engine.
     var isStq = false
     /// The dir ships an MTP head (`DownloadManager.dirHasMtpHead`).
     var hasMtpHead: Bool = false
@@ -1089,6 +1125,9 @@ struct LocalModel: Identifiable, Hashable {
     /// What the running server serves this pack as (its row's `modality`; nil for a language model). An outside
     /// plugin's decision pack names only the trunk it rides in config.json, so the scan alone reads it as chat.
     var servedModality: String? = nil
+    /// Serves `/v1/embeddings` and no chat (`DownloadManager.servesEmbeddings`). Not set for `bert` and
+    /// `embedding_gemma2`, which `isChatPickable` excludes by type instead.
+    var servesEmbeddings: Bool = false
 
     /// A typed-decision pack: a built-in family by its type, or one the server serves as `decisions`.
     var isDecisionPack: Bool { isDecisionModelType(modelType) || servedModality == "decisions" }
@@ -1146,7 +1185,7 @@ struct LocalModel: Identifiable, Hashable {
     var isChatPickable: Bool {
         guard isUsable else { return false }
         return kind == .base && isSupportedArchitecture && modelType != "bert" && modelType != "embedding_gemma2" && modelType != "qwen3_asr" && modelType != "qwen3_forced_aligner" && !isMediaModelType(modelType)
-            && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil
+            && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil && !servesEmbeddings
     }
 
     /// `models` with what the server serves each one as, from its rows.

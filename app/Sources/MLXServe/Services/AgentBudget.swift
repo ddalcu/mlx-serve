@@ -436,18 +436,28 @@ enum AgentConfigs {
         return args.joined(separator: " ")
     }
 
-    /// Shell snippet that resolves the codex binary: PATH first, then the
-    /// CLI bundled inside the desktop app (codex's rebranded app installs as
-    /// ChatGPT.app or Codex.app — its own launcher checks both names in
-    /// /Applications and ~/Applications, bundle id com.openai.codex — and
-    /// ships the CLI at Contents/Resources/codex). Shared by the DMG launch
-    /// script, the MAS instructions tab, and mirrored by `mlx-serve launch`
-    /// (launch.zig), so a desktop-app-only user gets a working launch.
+    private static let codexAppBundles = [
+        "/Applications/ChatGPT.app",
+        "/Applications/Codex.app",
+        "$HOME/Applications/ChatGPT.app",
+        "$HOME/Applications/Codex.app",
+    ]
+
+    private static let codexBundleRelPaths = [
+        "Contents/Resources/codex-cli/bin/codex",
+        "Contents/Resources/codex",
+    ]
+
+    static let codexFallbackPaths: [String] = codexAppBundles.flatMap { app in
+        codexBundleRelPaths.map { "\(app)/\($0)" }
+    }
+
+    /// Double quotes let the target shell expand $HOME in the same paths the menu probes.
     static let codexBinResolver = """
         CODEX_BIN="$(command -v codex)"
         if [ -z "$CODEX_BIN" ]; then
-          for app in "/Applications/ChatGPT.app" "/Applications/Codex.app" "$HOME/Applications/ChatGPT.app" "$HOME/Applications/Codex.app"; do
-            if [ -x "$app/Contents/Resources/codex" ]; then CODEX_BIN="$app/Contents/Resources/codex"; break; fi
+          for bin in \(codexFallbackPaths.map { "\"\($0)\"" }.joined(separator: " ")); do
+            if [ -x "$bin" ]; then CODEX_BIN="$bin"; break; fi
           done
         fi
         if [ -z "$CODEX_BIN" ]; then echo "codex is not installed: npm install -g @openai/codex, or install the ChatGPT app"; exit 127; fi

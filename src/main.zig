@@ -60,6 +60,7 @@ const ane_mod = @import("sdk/ane/offload.zig");
 const ple_gpu = @import("plugins/qwen4_exp/ple_gpu.zig");
 
 pub const VERSION: []const u8 = build_options.version;
+const display_version = @import("cli_version").value;
 
 // ggml runtime version (llama.cpp), linked into the macOS exe. Referenced only
 // by the `--version` report, which runs before any engine init.
@@ -146,6 +147,10 @@ fn printUsage(io: std.Io) void {
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
         \\                      [--ring] [--soak N | --soak-secs S] [--chain]
+        \\  dist-cut <model_dir> (--in-place | --out <dir>) --rank R --size N [--stages]
+        \\                      --in-place rewrites a copy of the pack.
+        \\                      --out writes one rank's pack to a new or empty
+        \\                      directory outside the source. --stages cuts DSpark too.
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the
@@ -169,9 +174,9 @@ fn printUsage(io: std.Io) void {
         \\                      output) for requests to "<model>+glp"; needs --model
         \\  --glp-alpha <x>     Override the vector's glp.alpha_default (needs --glp)
         \\  --serve             Start HTTP server mode (the default unless --prompt)
-        \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —
-        \\                      open to the local network; a future version will
-        \\                      default to 127.0.0.1)
+        \\  --host <ip>         IPv4 bind address or localhost (default: 127.0.0.1,
+        \\                      this machine only; 0.0.0.0 lets other devices on the
+        \\                      network connect. --lan-share opens it without --host)
         \\  --port <n>          Bind port (default: 11234)
         \\  --ctx-size <n>      Maximum context length (default: model max)
         \\  --config-overrides <json>   JSON object deep-merged into EVERY
@@ -269,6 +274,9 @@ fn printUsage(io: std.Io) void {
         \\  --no-mtp            Disable the Qwen native MTP head (auto-loaded
         \\                        when the model dir ships mtp/weights.safetensors;
         \\                        priority: MTP > drafter > PLD).
+        \\  --no-splash         Disable the Splash Metal 4 + DFlash2 engine on M3+
+        \\                        macOS 26.4+ and serve those models on MLX instead
+        \\                        (a model's `engine` setting still wins).
         \\  --ple-gpu           Qwen3.8-Flash-Next and Qwen4 with n-gram PLE: prefer
         \\                        GPU gather when the table fits the working set.
         \\                        Auto (default) also reserves room in RAM for
@@ -288,7 +296,7 @@ fn printUsage(io: std.Io) void {
         \\                        per token). On by default for quantized Flash Next
         \\                        packs on an integrated NVIDIA GPU (DGX Spark).
         \\                        A model's "lm_head_mxfp8" setting wins.
-        \\  --ane               Serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine
+        \\  --ane               Serve dense qwen3_5, Qwen3, and muse_glimmer MLX packs on the Neural Engine
         \\                        instead of the GPU (a model's "ane" setting in
         \\                        model-settings.json wins). The first load on a
         \\                        Mac builds and compiles its ANE programs (cached).
@@ -307,6 +315,8 @@ fn printUsage(io: std.Io) void {
         \\                        (lossy, faster; 4-bit packs hold more memory, bf16
         \\                        packs half). On by default only on an M5-class
         \\                        GPU with 64 GiB of RAM; --w8a8 opts in below that.
+        \\                        On CUDA (sm_100+) the music DiT linears run MXFP8
+        \\                        on the FP8 tensor cores by default (lossy).
         \\  --qwen4-w8a8        Opt in to lossy int8 x int8 Qwen4-35B prefill on
         \\                       M5-class GPUs. Adds 1.31 GiB for projection copies.
         \\  --qwen4-w8a8=experts  Also convert routed experts (31.43 GiB total extra).
@@ -376,7 +386,8 @@ fn printUsage(io: std.Io) void {
         \\                        for the last <n> (default: 0 = full history, or
         \\                        8192 past 128K on QSA models; pass 0 to force full).
         \\  --kv-quant <mode>   KV-cache quantization scheme:
-        \\                        off (default), 4, 8     — affine group quant.
+        \\                        off (default), 4, 8     — affine group quant (gs=64).
+        \\                        sym8gs16 (sym8, sym_i8) — symmetric INT8 (gs=16, fp16 scales), Metal only.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
         \\  --ablation-profiles <dir> --ablation-key-file <path>
@@ -394,7 +405,7 @@ fn printUsage(io: std.Io) void {
         \\                        the packed cache in place at decode width
         \\                        (spec verify + prefill always read dense);
         \\                        `auto` (default) picks fused from 8K prompt
-        \\                        tokens. Only effective at --kv-quant 4 or 8;
+        \\                        tokens. Only effective when --kv-quant is on;
         \\                        per-request `kv_attn_mode` field overrides.
         \\  --prefill-chunk <n> Max tokens forwarded per prefill chunk
         \\                        (default: 8192). Auto-capped further per model
@@ -420,14 +431,23 @@ fn printUsage(io: std.Io) void {
         \\                        hybrid and sliding-ring models when that is
         \\                        larger).
         \\                      Evicts LRU entries until the budget fits.
-        \\                      Pass 0/off to disable the byte budget.
+        \\                      Pass 0/off to disable the byte budget. A number
+        \\                        without a unit is GB.
+        \\                      A model's "prefix_cache_mem" in
+        \\                        model-settings.json wins, also while it runs.
         \\  --prefix-cache-disk <n>{{KB,MB,GB}}
         \\                      SSD tier for the prefix cache (default: off).
         \\                      Seen prefixes persist under ~/.mlx-serve/kv-cache
         \\                        and are restored across restarts and RAM
         \\                        evictions instead of recomputed. Can use many
         \\                        GB of disk, so it's opt-in; e.g. 10GB. 0/off
-        \\                        disables.
+        \\                        disables. A number without a unit is GB.
+        \\  --prefix-cache-valkey <endpoint>
+        \\                      Remote Valkey/Redis prefix-cache tier (default: off;
+        \\                        host[:port] or valkey://[user:pass@]host[:port][?ttl=s],
+        \\                        or MLX_SERVE_VALKEY_PASSWORD; 0/off disables).
+        \\  --prefix-cache-valkey-namespace <prefix>
+        \\                      Key prefix for --prefix-cache-valkey (default: mlx-serve).
         \\  --recall             Draft from a persistent record of the token ids
         \\                        the server has read and written, so repeated
         \\                        text (a re-sent prompt, a regenerated reply,
@@ -500,7 +520,8 @@ fn printUsage(io: std.Io) void {
         \\  --tokenize-cache-entries <n>
         \\                      Per-model LRU cache of chat-template render +
         \\                        tokenize results (default: 4). Skips re-
-        \\                        rendering identical messages on warm reuse.
+        \\                        rendering identical messages on warm reuse; a
+        \\                        chat that grew tokenizes only its new part.
         \\                        0 disables.
         \\  --llama-cache-entries <n>
         \\                      For GGUF models served via llama.cpp, the
@@ -546,7 +567,8 @@ fn printUsage(io: std.Io) void {
         \\  --max-resident-mem <n>{{KB,MB,GB}}|auto
         \\                      Summed resident-bytes cap across all loaded
         \\                        models. Default 'auto' = the GPU working-set
-        \\                        limit. Pass 0 to disable.
+        \\                        limit. Pass 0 to disable. A number without a
+        \\                        unit is GB.
         \\  --idle-evict-secs <n>
         \\                      Evict .ready entries with refcount==0 if
         \\                        idle for this many seconds. Default: off.
@@ -567,7 +589,9 @@ fn printUsage(io: std.Io) void {
         \\                        Anthropic/Ollama APIs + index page + metrics).
         \\                        Accepts Authorization: Bearer, x-api-key, HTTP
         \\                        Basic (key = password), or ?api_key=. /health
-        \\                        stays open. Unset = no auth (default).
+        \\                        stays open. Loopback needs no key, unless a
+        \\                        forwarding header (X-Forwarded-For, ...) shows
+        \\                        a proxy. Unset = no auth (default).
         \\  --api-key-strict    Require the key from loopback too (localhost is
         \\                        exempt by default). For embedders that want
         \\                        "only the key holder drives inference" on a
@@ -584,6 +608,13 @@ fn printUsage(io: std.Io) void {
         \\                        after trimming whitespace; a bad file stops
         \\                        the launch. Give one of --api-key,
         \\                        --api-key-env, --api-key-file.
+        \\  --allow-origins <origin,...|*>
+        \\                      Let web pages from these origins call the server
+        \\                      (e.g. https://chat.example.com,app://obsidian.md).
+        \\                      A browser is otherwise answered only for pages on
+        \\                      this machine and pages the server serves under an
+        \\                      IP address or a local name. "*" answers any page.
+        \\                      Clients that are not browsers are unaffected.
         \\  --lan-share <all|id,...>
         \\                      Share models with the local network: advertise
         \\                        this server over Bonjour and let LAN clients
@@ -757,6 +788,16 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, cmd, "dist-probe")) {
             if (mlx_engine.api().cluster_probe(io, args[2..]) != null) std.process.exit(1);
             return;
+        } else if (std.mem.eql(u8, cmd, "dist-cut")) {
+            @import("sdk/weights/dist_cut.zig").run(io, allocator, args[2..]) catch |err| {
+                if (err == error.Usage)
+                    log.err("usage: mlx-serve dist-cut <model_dir> (--in-place | --out <dir>) --rank R --size N [--stages] (N >= 2, 0 <= R < N)\n" ++
+                        "--in-place rewrites the given directory. --out requires a new or empty directory outside the source.\n", .{})
+                else
+                    log.err("dist-cut failed: {s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            return;
         } else if (std.mem.eql(u8, cmd, "plugin")) {
             // `plugin check` hands a media plugin the host table, whose model claimant asks the built-ins.
             @import("host/plugins/loader.zig").process.get().builtins = &@import("plugins/registry.zig").entries;
@@ -770,7 +811,7 @@ pub fn main(init: std.process.Init) !void {
             try launch_mod.cmdLaunch(allocator, io, args[2..]);
             return;
         } else {
-            log.err("unknown command '{s}' (expected run, pull, list, launch, serve, plugin, worker, or dist-probe)\n", .{cmd});
+            log.err("unknown command '{s}' (expected run, pull, list, launch, serve, plugin, worker, dist-probe, or dist-cut)\n", .{cmd});
             std.process.exit(1);
         }
     }
@@ -792,8 +833,7 @@ pub fn main(init: std.process.Init) !void {
     var extra_roots: [7][]const u8 = undefined;
     var extra_roots_n: usize = 0;
     var port: u16 = 11234;
-    var host: []const u8 = "0.0.0.0";
-    var host_explicit = false;
+    var host_arg: ?[]const u8 = null;
     // `--log-file <path|off>`. null = default (`~/.mlx-serve/logs/mlx-serve-<port>.log`).
     var log_file_arg: ?[]const u8 = null;
     var serve_mode = false;
@@ -860,6 +900,7 @@ pub fn main(init: std.process.Init) !void {
     var idle_evict_secs: ?u32 = null;
     var metrics_enabled = false;
     @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = @import("sdk/blocks/dit/w8a8.zig").defaultOn(@import("mlx/device.zig").naxAvailable(), ane_mod.totalMemBytes());
+    @import("sdk/blocks/dit/w8a8.zig").w8a8State().cuda_fp8 = true;
     // GGUF engine override: null → auto (--mlx-gguf may claim the file); `--engine llama` forces llama.cpp.
     var engine_override: ?gguf_meta.Engine = null;
     var log_level_explicit = false;
@@ -876,9 +917,10 @@ pub fn main(init: std.process.Init) !void {
             var mlx_ver = mlx.mlx_string_new();
             defer _ = mlx.mlx_string_free(mlx_ver);
             _ = mlx.mlx_version(&mlx_ver);
+            var splash_buf: [128]u8 = undefined;
             const info = version_mod.Info{
                 // The build mode rides the app line: the bench scripts refuse a Debug binary by it.
-                .app = VERSION ++ " (" ++ @tagName(@import("builtin").mode) ++ ")",
+                .app = display_version ++ " (" ++ @tagName(@import("builtin").mode) ++ ")",
                 .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
                 .mlx_c = build_options.mlx_c_version,
                 .nax = @import("mlx/device.zig").naxStatus(),
@@ -886,6 +928,7 @@ pub fn main(init: std.process.Init) !void {
                 .ggml_commit = ggmlEngineCommit(),
                 .llama_tag = build_options.llama_tag,
                 .gguf_format = GGUF_FORMAT_VERSION,
+                .splash = @import("engines/splash/families.zig").versionStatus(io, allocator, &splash_buf),
             };
             var ver_buf: [512]u8 = undefined;
             var ver_w = std.Io.File.stdout().writerStreaming(io, &ver_buf);
@@ -940,10 +983,9 @@ pub fn main(init: std.process.Init) !void {
             port = try std.fmt.parseInt(u16, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
             i += 1;
-            host = args[i];
-            host_explicit = true;
-            if (server_mod.parseIp4(host) == null) {
-                log.err("--host takes an IPv4 address or localhost, got '{s}'\n", .{host});
+            host_arg = args[i];
+            if (server_mod.parseIp4(args[i]) == null) {
+                log.err("--host takes an IPv4 address or localhost, got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             }
         } else if (std.mem.eql(u8, args[i], "--serve")) {
@@ -1069,6 +1111,10 @@ pub fn main(init: std.process.Init) !void {
             if (args[i].len > 0) server_mod.g_api_key = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-strict")) {
             server_mod.g_api_key_strict = true;
+        } else if (std.mem.eql(u8, args[i], "--allow-origins") and i + 1 < args.len) {
+            i += 1;
+            // Borrowed from argv, like --api-key.
+            server_mod.g_allow_origins = args[i];
         } else if (std.mem.eql(u8, args[i], "--api-key-env") and i + 1 < args.len) {
             i += 1;
             api_key_env_given = true;
@@ -1105,6 +1151,8 @@ pub fn main(init: std.process.Init) !void {
             no_plugins = true;
         } else if (std.mem.eql(u8, args[i], "--no-mtp")) {
             enable_mtp = false;
+        } else if (std.mem.eql(u8, args[i], "--no-splash")) {
+            server_mod.launch().splash = false;
         } else if (std.mem.eql(u8, args[i], "--mtp")) {
             // The default now; still accepted so existing launch lines work,
             // and the way to opt in on CUDA.
@@ -1134,6 +1182,7 @@ pub fn main(init: std.process.Init) !void {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = true;
         } else if (std.mem.eql(u8, args[i], "--no-w8a8")) {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = false;
+            @import("sdk/blocks/dit/w8a8.zig").w8a8State().cuda_fp8 = false;
         } else if (std.mem.eql(u8, args[i], "--int8-qk")) {
             @import("sdk/blocks/attention/nax_attention.zig").naxCli().int8_qk_cli = true;
         } else if (std.mem.eql(u8, args[i], "--lm-head-mxfp8")) {
@@ -1226,11 +1275,11 @@ pub fn main(init: std.process.Init) !void {
             server_mod.launch().prefix_cache_capacity = std.fmt.parseInt(u32, args[i], 10) catch 1;
         } else if (std.mem.eql(u8, args[i], "--prefix-cache-mem") and i + 1 < args.len) {
             // Wave 1.B — KV-bytes budget for the hot prefix cache. Accepts
-            // bare numbers (bytes), a suffix of `MB`/`GB`/`KB` (case-
-            // insensitive), or `0`/`off` to disable the byte budget entirely
-            // (count cap from --prefix-cache-entries still applies).
+            // `<n>{KB,MB,GB}` (a bare number is GB), or `0`/`off` to disable
+            // the byte budget entirely (count cap from --prefix-cache-entries
+            // still applies).
             i += 1;
-            server_mod.launch().prefix_cache_mem_bytes = parseSizeArg(args[i]) catch {
+            server_mod.launch().prefix_cache_mem_bytes = cli_mod.parseSizeArg(args[i]) catch {
                 log.err("--prefix-cache-mem: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
@@ -1241,8 +1290,21 @@ pub fn main(init: std.process.Init) !void {
             // and RAM evictions instead of recomputed. Byte budget with the
             // same size grammar as --prefix-cache-mem; `0`/`off` disables.
             i += 1;
-            server_mod.launch().prefix_cache_disk_bytes = parseSizeArg(args[i]) catch {
+            server_mod.launch().prefix_cache_disk_bytes = cli_mod.parseSizeArg(args[i]) catch {
                 log.err("--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--prefix-cache-valkey") and i + 1 < args.len) {
+            i += 1;
+            const parsed = @import("sdk/util/valkey_url.zig").parse(args[i]) catch |err| {
+                log.err("--prefix-cache-valkey: invalid endpoint ({s})\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            server_mod.launch().prefix_cache_valkey = if (parsed != null) args[i] else "";
+        } else if (std.mem.eql(u8, args[i], "--prefix-cache-valkey-namespace") and i + 1 < args.len) {
+            i += 1;
+            server_mod.launch().prefix_cache_valkey_namespace = @import("sdk/util/valkey_url.zig").validateNamespace(args[i]) catch {
+                log.err("--prefix-cache-valkey-namespace: invalid namespace '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--recall")) {
@@ -1359,6 +1421,11 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--model-dir: at most {d} folders (got one more: {s})\n", .{ extra_roots.len + 1, args[i] });
                 std.process.exit(1);
             }
+            const l = server_mod.launch();
+            if (l.model_roots_len < l.model_roots_buf.len) {
+                l.model_roots_buf[l.model_roots_len] = args[i];
+                l.model_roots_len += 1;
+            }
         } else if (std.mem.eql(u8, args[i], "--max-resident-models") and i + 1 < args.len) {
             // Plan 05 Phase D: cap on .ready entries in the registry.
             // ensureLoaded evicts LRU before loading when this would be exceeded.
@@ -1373,7 +1440,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, args[i], "auto")) {
                 max_resident_mem = 0;
             } else {
-                max_resident_mem = parseSizeArg(args[i]) catch {
+                max_resident_mem = cli_mod.parseSizeArg(args[i]) catch {
                     log.err("--max-resident-mem: expected '<n>{{MB,GB,KB}}' or 'auto'; got '{s}'\n", .{args[i]});
                     std.process.exit(1);
                 };
@@ -1388,14 +1455,10 @@ pub fn main(init: std.process.Init) !void {
             idle_evict_secs = if (n > 0) n else null;
         } else if (std.mem.eql(u8, args[i], "--kv-quant") and i + 1 < args.len) {
             i += 1;
-            if (std.mem.eql(u8, args[i], "off") or std.mem.eql(u8, args[i], "0")) {
-                kv_quant_config = KVQuantConfig.dense;
-            } else if (std.mem.eql(u8, args[i], "4")) {
-                kv_quant_config = KVQuantConfig.affine(4);
-            } else if (std.mem.eql(u8, args[i], "8")) {
-                kv_quant_config = KVQuantConfig.affine(8);
+            if (KVQuantConfig.fromString(args[i])) |cfg| {
+                kv_quant_config = cfg.servable("--kv-quant") orelse std.process.exit(1);
             } else {
-                log.err("--kv-quant: expected one of {{off, 4, 8}}; got '{s}'\n", .{args[i]});
+                log.err("--kv-quant: expected one of {{off, 4, 8, sym8gs16}}; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             }
         } else if (std.mem.eql(u8, args[i], "--engine") and i + 1 < args.len) {
@@ -1462,6 +1525,8 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         }
     }
+    const host = server_mod.bindHost(host_arg, server_mod.g_lan_share_spec != null);
+
     // Fail closed: an explicitly requested key file that cannot be loaded
     // stops the launch, it never falls back to an open server. The error
     // names the path and the reason, never the key itself.
@@ -1675,10 +1740,8 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         }
         // Above every serve dispatch (GGUF/headless/media return early below).
-        if (server_mod.shouldWarnOpenBind(host_explicit, server_mod.g_lan_share_spec != null, host)) {
-            log.warn("Listening on {s}:{d} — reachable by every device on the network this machine is on.\n", .{ host, port });
-            log.warn("Restrict to this machine with --host 127.0.0.1 (a future version will make that the default).\n", .{});
-        }
+        if (host_arg == null and server_mod.g_lan_share_spec == null)
+            log.info("Serving this machine only; add --host 0.0.0.0 to let other devices and containers connect.\n", .{});
     }
 
     // `mlx-serve run` on a TTY: chat REPL on a side thread. It polls
@@ -1744,6 +1807,12 @@ pub fn main(init: std.process.Init) !void {
 
     if (mlx_gguf_path == null and isGgufPath(io, model_dir)) {
         const chosen: gguf_meta.Engine = gguf_setting orelse engine_override orelse .llama;
+        // Refused here, where `--model` still names what the launch keyed on: llama.cpp opens the file inside it.
+        const unapplied: ?[]const u8 = if (lora_single != null or lora_module_n > 0) "LoRA adapter" else if (glp_path != null) "GLP vector" else null;
+        if (unapplied) |what| {
+            log.err("{s}: {s} applies no {s}; serve it on MLX (--mlx-gguf) or drop the flag\n", .{ model_dir, engines_served.displayName(engines_served.fromGguf(chosen)), what });
+            std.process.exit(1);
+        }
         if (serve_mode) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
@@ -1759,7 +1828,7 @@ pub fn main(init: std.process.Init) !void {
     var ver = mlx.mlx_string_new();
     defer _ = mlx.mlx_string_free(ver);
     try mlx.check(mlx.mlx_version(&ver));
-    log.info("mlx-serve {s} (MLX {s})\n", .{ VERSION, mlx.mlx_string_data(ver) });
+    log.info("mlx-serve {s} (MLX {s})\n", .{ display_version, mlx.mlx_string_data(ver) });
 
     // Echo the resolved arguments — makes drafter/target mismatches obvious
     // from the log without having to scroll through the whole launch line in
@@ -1787,6 +1856,7 @@ pub fn main(init: std.process.Init) !void {
     switch (kv_quant_config.scheme) {
         .off => log.info("[args] kv-quant: off\n", .{}),
         .affine => log.info("[args] kv-quant: affine {d}-bit (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.group_size }),
+        .sym_i8 => log.info("[args] kv-quant: sym_i8 {d}-bit (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.group_size }),
     }
     log.info("[args] kv-attn-mode: {s}\n", .{@tagName(kv_attn_mode)});
     server_mod.g_ablation = ablation_api.launch(allocator, io, ablation_profiles, ablation_key_file) catch std.process.exit(1);
@@ -2092,7 +2162,7 @@ fn runGenServe(
     pld: server_mod.PldDefaults,
     spec: SpecLoadFlags,
 ) !void {
-    log.info("mlx-serve {s} (native {s} engine)\n", .{ VERSION, @tagName(modality) });
+    log.info("mlx-serve {s} (native {s} engine)\n", .{ display_version, @tagName(modality) });
     log.info("[args] model: {s}\n", .{model_dir});
     log.info("[args] serve: {s}:{d}\n", .{ host, port });
 
@@ -2185,6 +2255,8 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.prefix_cache_mem_bytes = l.prefix_cache_mem_bytes;
     p.prefix_cache_clamp = true;
     p.prefix_cache_disk_bytes = l.prefix_cache_disk_bytes;
+    p.prefix_cache_valkey = l.prefix_cache_valkey;
+    p.prefix_cache_valkey_namespace = l.prefix_cache_valkey_namespace;
     p.ssm_checkpoint_stride = launchSsmCheckpointStride();
     p.ssm_checkpoint_max = l.ssm_checkpoint_max;
     p.tokenize_cache_entries = server_mod.tokenize_cache_entries;
@@ -2194,6 +2266,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.cache_transfer = server_mod.g_cache_transfer.enabled();
     p.ane_prefill = ane_prefill;
     p.ane = server_mod.launch().ane;
+    p.splash = server_mod.launch().splash;
     p.ane_slots = ane_slots;
     p.ane_resolvers = true;
     p.metrics = server_mod.g_metrics;
@@ -2225,7 +2298,7 @@ fn runHeadlessServe(
     pld: server_mod.PldDefaults,
     spec: SpecLoadFlags,
 ) !void {
-    log.info("mlx-serve {s} (headless — models load on demand)\n", .{VERSION});
+    log.info("mlx-serve {s} (headless — models load on demand)\n", .{display_version});
     log.info("[args] serve: {s}:{d}\n", .{ host, port });
 
     var stub = try gen_mod.buildStubCpuState(allocator, .image);
@@ -2358,7 +2431,7 @@ fn runGgufServe(
     defer allocator.free(gguf_path);
     const model_ctx = settings.ctx_size orelse ctx_size;
 
-    log.info("mlx-serve {s} (llama.cpp engine, GGUF backend)\n", .{VERSION});
+    log.info("mlx-serve {s} (llama.cpp engine, GGUF backend)\n", .{display_version});
     log.info("[args] model: {s}\n", .{gguf_path});
     log.info("[args] serve: {s}:{d}, ctx-size={d}\n", .{ host, port, model_ctx });
 
@@ -2500,9 +2573,6 @@ fn runGgufOffline(
     log.info("[{s}] generated {d} tokens (max={d})\n", .{ @tagName(kind), out.generated, max_tokens });
 }
 
-/// Parse a size-style CLI argument: bare integer = bytes, suffix `KB`/`MB`/
-/// `GB` (case-insensitive) multiplies by 1024^N, "0"/"off" = 0. Used by
-/// `--prefix-cache-mem`; returns `error.InvalidSize` on malformed input.
 /// `--config-overrides` takes a JSON OBJECT (every field it names is merged into
 /// config.json). Parsed here purely to fail the launch on a typo; the merge
 /// itself happens per-config in `model.parseConfigFromJson`.
@@ -2511,27 +2581,6 @@ fn configOverridesJsonValid(raw: []const u8) bool {
     defer arena.deinit();
     const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{}) catch return false;
     return v == .object;
-}
-
-fn parseSizeArg(s: []const u8) !u64 {
-    if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return 0;
-    var end: usize = s.len;
-    var mult: u64 = 1;
-    if (std.mem.endsWith(u8, s, "GB") or std.mem.endsWith(u8, s, "gb")) {
-        end -= 2;
-        mult = 1024 * 1024 * 1024;
-    } else if (std.mem.endsWith(u8, s, "MB") or std.mem.endsWith(u8, s, "mb")) {
-        end -= 2;
-        mult = 1024 * 1024;
-    } else if (std.mem.endsWith(u8, s, "KB") or std.mem.endsWith(u8, s, "kb")) {
-        end -= 2;
-        mult = 1024;
-    } else if (std.mem.endsWith(u8, s, "B") or std.mem.endsWith(u8, s, "b")) {
-        end -= 1;
-    }
-    if (end == 0) return error.InvalidSize;
-    const n = std.fmt.parseInt(u64, s[0..end], 10) catch return error.InvalidSize;
-    return n * mult;
 }
 
 // Tests for the GGUF path helpers (`isMmprojGgufBasename`,

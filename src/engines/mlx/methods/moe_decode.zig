@@ -242,13 +242,13 @@ pub fn moeAffine4Decode(self: *Transformer, out: *mlx.mlx_array, expert_x: mlx.m
     try mlx.check(mlx.mlx_reshape(&sc1, norm_scores, &.{k}, 1, self.s));
     const sigtab = try swigluSigTable(self.s, mlx.mlx_array_dtype(expert_x), std.heap.c_allocator);
     const Bank = moe_affine4.Bank;
-    const y = (try moe_affine4.decode(self.s, x1, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, shared, ungated, ind_u, sc1, sigtab, group_size)) orelse return false;
+    const y = (try moe_affine4.decode(self.s, x1, Bank{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bank{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bank{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, mw.bank_views, shared, null, ungated, ind_u, sc1, sigtab, group_size)) orelse return false;
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_reshape(out, y, &.{ xs[0], xs[1], xs[2] }, 3, self.s));
     return true;
 }
 
-/// fp banks at decode on CUDA: `moe_cuda`'s two launches, the weighted sum [B,S,D] into `out`;
+/// Quantized banks at decode on CUDA: `moe_cuda`'s two launches, the weighted sum [B,S,D] into `out`;
 /// false when they decline (the composed chain serves the call).
 pub fn moeCudaDecode(self: *Transformer, out: *mlx.mlx_array, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, mw: *const MoeMlpWeights, fmt: @import("../../../sdk/blocks/moe/moe_cuda.zig").Format) !bool {
     const moe_cuda = @import("../../../sdk/blocks/moe/moe_cuda.zig");
@@ -269,7 +269,18 @@ pub fn moeCudaDecode(self: *Transformer, out: *mlx.mlx_array, expert_x: mlx.mlx_
     defer _ = mlx.mlx_array_free(sc2);
     try mlx.check(mlx.mlx_reshape(&sc2, norm_scores, &.{ rows, k }, 2, self.s));
     const gate_scale: ?mlx.mlx_array = if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null;
-    const y = (try moe_cuda.decode(self.s, x2, .{ .w = mw.switch_gate_w, .s = mw.switch_gate_s }, .{ .w = mw.switch_up_w, .s = mw.switch_up_s }, .{ .w = mw.switch_down_w, .s = mw.switch_down_s }, gate_scale, ind_u, sc2, fmt)) orelse return false;
+    const y = (try moe_cuda.decode(
+        self.s,
+        x2,
+        .{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b },
+        .{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b },
+        .{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b },
+        gate_scale,
+        ind_u,
+        sc2,
+        fmt,
+        null,
+    )) orelse return false;
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_reshape(out, y, &.{ xs[0], xs[1], xs[2] }, 3, self.s));
     return true;

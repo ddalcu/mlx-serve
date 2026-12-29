@@ -38,8 +38,8 @@ pub const Both = struct {
     tape: Tape = .{},
     /// The process's GELU tables before the pack: one built here from the compiled GELU goes at `close`, so the
     /// uncompiled-GELU tests that follow see their own.
-    tables: [2]?Array,
-    declined: [2]bool,
+    tables: [2][2]?Array,
+    declined: [2][2]bool,
 
     pub fn openAs(table: *const abi.ModelTable, p: *fixture.Pack, json: []const u8, from: Oracle) !Both {
         const a = testing.allocator;
@@ -74,11 +74,13 @@ pub const Both = struct {
         b.cfg.deinit(testing.allocator);
         testing.allocator.free(b.dir);
         b.tmp.cleanup();
-        for (&fused_act.gelu_tanh_tables, b.tables) |*t, before| {
-            if (t.*) |now| if (before == null) {
-                _ = mlx.mlx_array_free(now);
-            };
-            t.* = before;
+        for (&fused_act.gelu_tanh_tables, b.tables) |*row, before_row| {
+            for (row, before_row) |*t, before| {
+                if (t.*) |now| if (before == null) {
+                    _ = mlx.mlx_array_free(now);
+                };
+                t.* = before;
+            }
         }
         fused_act.gelu_tanh_declined = b.declined;
     }

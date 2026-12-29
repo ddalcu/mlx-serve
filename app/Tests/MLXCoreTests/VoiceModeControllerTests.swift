@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MLXCore
 
@@ -13,6 +14,7 @@ final class VoiceModeControllerTests: XCTestCase {
 
     final class FakeRecognizer: SpeechRecognizing {
         var level: Float = 0
+        var silenceTimeout: TimeInterval = 1.1
         var onSpeechStarted: (() -> Void)?
         var onFinalTranscript: ((String) -> Void)?
         var onUnrecognizedSpeech: (() -> Void)?
@@ -31,7 +33,7 @@ final class VoiceModeControllerTests: XCTestCase {
         func preflight() async -> VoicePreflight.Snapshot {
             preflightSnapshot ?? VoicePreflight.Snapshot(micAuthorized: authorized, asrReady: true)
         }
-        func start() throws { startCount += 1; events.append("start") }
+        func start() { startCount += 1; events.append("start") }
         func stop() { stopCount += 1; events.append("stop") }
         /// The audio of the utterance being finalized (native voice sends it).
         var utterancePCM: [Float] = []
@@ -862,6 +864,26 @@ final class VoiceModeControllerTests: XCTestCase {
         XCTAssertEqual(c.state, .listening)
     }
 
+    func testVoiceSilenceTimeoutTracksSettingsDuringConversation() {
+        final class Settings {
+            @Published var options = ServerOptions()
+        }
+        let settings = Settings()
+        let rec = ServerSpeechRecognizer()
+        let controller = VoiceModeController(recognizer: rec, synthesizer: FakeSynth(),
+                                             voices: Self.testVoices, loadingCue: FakeCue(), chime: FakeWakeChime())
+        settings.options.voiceSilenceTimeout = 2.5
+        controller.bindVoiceSettings(settings.$options)
+        func endsTurn(after silence: TimeInterval) -> Bool {
+            VoiceActivity.shouldFinalize(silenceElapsed: silence, silenceTimeout: rec.silenceTimeout,
+                                         speechElapsed: 4, maxUtterance: rec.maxUtterance)
+        }
+        XCTAssertFalse(endsTurn(after: 2))
+        XCTAssertTrue(endsTurn(after: 2.5))
+        settings.options.voiceSilenceTimeout = 1.1
+        XCTAssertTrue(endsTurn(after: 1.1))
+    }
+
     // MARK: Loading cue
 
     func testLoadingCuePlaysWhileThinking() async {
@@ -904,6 +926,74 @@ final class VoiceModeControllerTests: XCTestCase {
         XCTAssertFalse(cue.active)
         c.end()
         XCTAssertFalse(cue.active)
+    }
+
+    func testThinkingSoundOffKeepsLoadingCueSilentDuringThinkingAndToolWait() async {
+        let (c, rec, syn, cue) = makeWithCue()
+        c.thinkingSoundEnabled = false
+        _ = await c.begin()
+        rec.onFinalTranscript?("do a thing")
+        XCTAssertEqual(c.state, .thinking)
+        XCTAssertFalse(cue.active)
+        XCTAssertEqual(cue.startCount, 0)
+
+        c.observeAssistant(messageId: "A", content: "On it. Next. ", generating: true)
+        syn.simulateDrain()                     // tool-wait gap while still generating
+        XCTAssertEqual(c.state, .speaking)
+        XCTAssertFalse(cue.active)
+        XCTAssertEqual(cue.startCount, 0)
+    }
+
+    func testThinkingSoundOffNeverBuildsSystemLoadingCueEngine() async {
+        let rec = FakeRecognizer(); let syn = FakeSynth(); let cue = SystemLoadingCue()
+        let c = VoiceModeController(recognizer: rec, synthesizer: syn, voices: Self.testVoices,
+                                    loadingCue: cue, chime: FakeWakeChime())
+        c.requireWakeWord = false
+        c.thinkingSoundEnabled = false
+        _ = await c.begin()
+        rec.onFinalTranscript?("hi")
+        XCTAssertEqual(c.state, .thinking)
+        XCTAssertNil(cue.engine)
+        c.end()
+        XCTAssertNil(cue.engine)
+    }
+
+    func testTogglingThinkingSoundMidTurnStopsAndResumesCueImmediately() async {
+        let (c, rec, syn, cue) = makeWithCue()
+        _ = await c.begin()
+        rec.onFinalTranscript?("hi")
+        XCTAssertTrue(cue.active)
+
+        c.thinkingSoundEnabled = false
+        XCTAssertFalse(cue.active)              // muting mid-thought stops the cue immediately
+
+        c.thinkingSoundEnabled = true
+        XCTAssertTrue(cue.active)               // unmuting mid-thought resumes immediately
+
+        // While TTS is actively speaking, toggling never starts the cue.
+        c.observeAssistant(messageId: "A", content: "On it. Next. ", generating: true)
+        XCTAssertEqual(c.state, .speaking)
+        XCTAssertTrue(syn.isSpeaking)
+        XCTAssertFalse(cue.active)
+        c.thinkingSoundEnabled = false
+        c.thinkingSoundEnabled = true
+        XCTAssertFalse(cue.active)
+
+        // In a mid-turn tool-wait gap (drained, still generating), toggling stops and resumes immediately.
+        syn.simulateDrain()
+        XCTAssertTrue(cue.active)
+        c.thinkingSoundEnabled = false
+        XCTAssertFalse(cue.active)
+        c.thinkingSoundEnabled = true
+        XCTAssertTrue(cue.active)
+
+        c.observeAssistant(messageId: "A", content: "On it. Next. Done. ", generating: false)
+        syn.simulateDrain()
+        XCTAssertEqual(c.state, .listening)
+        XCTAssertFalse(cue.active)
+        c.thinkingSoundEnabled = false
+        c.thinkingSoundEnabled = true
+        XCTAssertFalse(cue.active)              // never starts when not busy
     }
 
     func testSelectingVoiceWhileSpeakingDoesNotPreview() async {

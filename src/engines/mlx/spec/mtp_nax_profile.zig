@@ -354,8 +354,8 @@ pub fn mtpNaxUniformAffineTrunkFrom(config: *const ModelConfig, maybe_layers: ?[
 pub const TrunkFlags = struct { uniform: bool, oqe: bool };
 
 pub fn trunkFlags(config: *const ModelConfig, lm_head_w: mlx.mlx_array, src: TrunkSource) TrunkFlags {
-    const head_shape = mlx.getShape(lm_head_w);
-    const head_n: c_int = if (lm_head_w.ctx != null and head_shape.len == 2) head_shape[0] else 0;
+    const head_shape = if (lm_head_w.ctx != null) mlx.getShape(lm_head_w) else &.{};
+    const head_n: c_int = if (head_shape.len == 2) head_shape[0] else 0;
     if (!mtpNaxCalibratedModelFrom(config, head_n) or config.quant_group_size != 64 or config.quant_mode != .affine) return .{ .uniform = false, .oqe = false };
     const uniform_bits = config.quant_bits == 4 or config.quant_bits == 6 or config.quant_bits == 8;
     return .{

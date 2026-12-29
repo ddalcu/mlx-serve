@@ -323,6 +323,13 @@ typedef struct {
     uint64_t df_taken, df_done;
     int32_t df_live;
     int32_t df_bad;
+    /* SCATTER speculative record: nc > 0 independent file parts packed contiguously in buf (0 = file-record) */
+    int32_t nc;
+    int32_t s_fds[2 * MAX_COMP];
+    int64_t s_sizes[2 * MAX_COMP];
+    int64_t s_offs[2 * MAX_COMP];
+    int64_t s_lens[2 * MAX_COMP];
+    int64_t s_buf_off[2 * MAX_COMP];
 } spec_t;
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -333,6 +340,7 @@ static pthread_cond_t land_cv = PTHREAD_COND_INITIALIZER;   /* a speculative chu
 static pthread_t threads[MAX_WORKERS];
 static pthread_t spec_threads[MAX_SPEC_THREADS];
 static char *staging[MAX_WORKERS];
+static char *spec_bounce[MAX_SPEC_THREADS];
 static int nworkers = 0, running = 0, stopping = 0, busy = 0;
 static int64_t staging_bytes = 0, page_size = 0;
 static int64_t *res = 0, nt = 0, *logbuf = 0, logn = 0, *gauge = 0;
@@ -989,17 +997,77 @@ static int hidx(const spec_t *s) {   /* the counter index of the issuing horizon
     return h - 1;
 }
 
-/* the live record of fd whose [base, base + rec_len) contains [off, off + total), or -1 (caller holds mu) */
-static int spec_containing(int fd, int64_t off, int64_t total) {
+/* Find a live speculative record matching `np` parts: file-record (scatter == 0, np == 1: [offs[0], offs[0] + lens[0])
+ * inside [s->base, s->base + s->len)) or scatter (scatter != 0: GU prefix c0 = 0 or DOWN suffix c0 = s->nc - np when
+ * c0_out != NULL, else exact full-record match np == s->nc). Returns slot index or -1 (caller holds mu). */
+static int spec_match(int scatter, int32_t np, const int32_t *fds, const int64_t *offs, const int64_t *lens, int32_t *c0_out) {
     for (int i = 0; i < nspec; i++) {
         spec_t *s = &spec[i];
-        if (spec_live(s) && s->fd == fd && off >= s->base && off + total <= s->base + s->len) return i;
+        if (!spec_live(s)) continue;
+        if (!scatter) {
+            if (s->nc == 0 && s->fd == fds[0] && offs[0] >= s->base && offs[0] + lens[0] <= s->base + s->len) {
+                if (c0_out) *c0_out = 0;
+                return i;
+            }
+            continue;
+        }
+        if (s->nc <= 0 || np <= 0 || (c0_out ? (np > s->nc) : (np != s->nc))) continue;
+        for (int si = 0; si < 2; si++) {
+            int32_t c0 = si == 0 ? 0 : s->nc - np;
+            if (si == 1 && c0 == 0) break;
+            int ok = 1;
+            for (int32_t d = 0; d < np; d++) {
+                if (s->s_fds[c0 + d] != fds[d] || s->s_offs[c0 + d] != offs[d] || s->s_lens[c0 + d] != lens[d]) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok) { if (c0_out) *c0_out = c0; return i; }
+        }
     }
     return -1;
 }
 
+static int spec_match_range(int fd, const range_t *rg, int32_t *c0_out) {
+    if (rg->scatter) return spec_match(1, rg->ndst, rg->fds, rg->offs, rg->len, c0_out);
+    int64_t total = range_total(rg);
+    return spec_match(0, 1, &fd, &rg->offset, &total, c0_out);
+}
+
+/* Read one speculative piece/chunk (scatter component via run_range_staged, else aligned preadv). No pool lock held.
+ * Sets *done_out (bytes read) and *err_out (1 on error); returns 1 on full success, 0 on error or short EOF. */
+static int read_spec_chunk(int is_scatter, int fd, int64_t file_size, off_t off, int64_t len, char *dst, char *bounce,
+                           int64_t *done_out, int *err_out) {
+    *done_out = 0;
+    *err_out = 0;
+    if (is_scatter) {
+        if (len == 0) return 1;
+        job_t jb = { fd, file_size, -1, 0, 0 };
+        range_t one = { 0 };
+        one.offset = (int64_t)off;
+        one.ndst = 1;
+        one.dst[0] = (uint64_t)(uintptr_t)dst;
+        one.len[0] = len;
+        int64_t o[RES_W] = { 0 };
+        int st = run_range_staged(&jb, &one, bounce, o);
+        *done_out = o[2];
+        if (st != ST_OK) *err_out = 1;
+        return st == ST_OK;
+    }
+    int64_t done = 0;
+    while (done < len) {
+        struct iovec iov = { dst + done, (size_t)(len - done) };
+        ssize_t r = do_preadv(fd, &iov, 1, off + done);
+        if (r < 0) { *err_out = 1; break; }
+        if (r == 0) break;
+        done += r;
+    }
+    *done_out = done;
+    return !*err_out && done == len;
+}
+
 /* ---------------------------------------------------------------- DEMAND FIRST (df1): the pieces (caller holds mu) */
-static int df_npieces(const spec_t *s) { return (int)((s->span + df_piece - 1) / df_piece); }
+static int df_npieces(const spec_t *s) { return s->nc ? s->nc : (int)((s->span + df_piece - 1) / df_piece); }
 static int df_chunk_pieces(void) { const int64_t n = (spec_chunk + df_piece - 1) / df_piece; return n > 0 ? (int)n : 1; }
 static int64_t df_end(const spec_t *s, int p) { const int64_t e = (int64_t)p * df_piece; return e < s->span ? e : s->span; }
 
@@ -1044,7 +1112,10 @@ static void df_landed(spec_t *s, int a, int b, int ok) {
     s->df_live -= 1;
     if (!ok) s->df_bad = 1;
     else s->df_done |= df_mask(a, b);
-    if (!s->df_bad) {
+    if (!s->df_bad && s->nc) {
+        for (int p = a; p < b; p++) s->got += s->s_lens[p];
+        s->landed = s->got;
+    } else if (!s->df_bad) {
         const int n = df_npieces(s);
         int p = (int)(s->got / df_piece);
         while (p < n && ((s->df_done >> p) & 1)) p++;
@@ -1060,8 +1131,8 @@ static void df_landed(spec_t *s, int a, int b, int ok) {
  * failed); with pieces untaken and no reader it waits for a speculative thread (pickable) */
 static void df_end_released(spec_t *s) {
     if (s->state != SP_INFLIGHT || s->running || s->df_live > 0) return;
-    if (!s->df_bad && s->got < s->span) return;
-    if (!s->df_bad && s->landed > 0) {
+    if (!s->df_bad && (s->nc ? (s->df_done & df_mask(0, s->nc)) != df_mask(0, s->nc) : s->got < s->span)) return;
+    if (!s->df_bad && (s->nc || s->landed > 0)) {
         sc[SC_LANDED] += 1;
         df_stats[DF_HELP_LANDS] += 1;
         s->state = SP_LANDED;
@@ -1087,66 +1158,77 @@ static void df_stop(const spec_t *s) {
     df_stats[DF_STOP_BYTES] += left;
 }
 
-/* mode 2: the demand range [off, off + total) of claimed record s reads the first run of its untaken pieces itself:
- * preadv into the record's staging at their offsets, as the speculative thread would (drops mu for the read).  1 when it
- * read (the caller looks again), 0 when none of its pieces was left to take. */
-static int df_help(spec_t *s, int64_t off, int64_t total) {
+/* mode 2: the demand range of claimed record s reads the first run of its untaken pieces (or next untaken scatter part)
+ * directly into s->buf (drops mu for the read).  1 when it read (the caller looks again), 0 when none was left. */
+static int df_help(spec_t *s, const range_t *rg, int32_t c0, int64_t total, char *stage) {
     if (s->df_bad) return 0;
-    const int64_t a = off - s->aligned, b = off + total - s->aligned;
-    int pb = 0;
-    const int pa = df_run(s, (int)(a / df_piece), (int)((b + df_piece - 1) / df_piece), DF_MAX_PIECES, &pb);
-    if (pa < 0) return 0;
+    int pa = -1, pb = 0;
+    int fd = s->fd;
+    int64_t fsz = s->file_size, n = 0;
+    off_t foff = 0;
+    char *dst = 0;
+    if (s->nc) {
+        pa = df_run(s, c0, c0 + rg->ndst, 1, &pb);
+        if (pa < 0) return 0;
+        fd = s->s_fds[pa]; fsz = s->s_sizes[pa]; foff = (off_t)s->s_offs[pa]; n = s->s_lens[pa];
+        dst = s->buf + s->s_buf_off[pa];
+    } else {
+        const int64_t a = rg->offset - s->aligned, b = rg->offset + total - s->aligned;
+        pa = df_run(s, (int)(a / df_piece), (int)((b + df_piece - 1) / df_piece), DF_MAX_PIECES, &pb);
+        if (pa < 0) return 0;
+        const int64_t at = (int64_t)pa * df_piece;
+        n = df_end(s, pb) - at;
+        foff = (off_t)(s->aligned + at);
+        dst = s->buf + at;
+    }
+    const int is_scatter = s->nc != 0;
     s->df_taken |= df_mask(pa, pb);
     s->df_live += 1;
-    const int64_t at = (int64_t)pa * df_piece, n = df_end(s, pb) - at;
-    char *dst = s->buf + at;
-    const int fd = s->fd;
-    const off_t foff = (off_t)(s->aligned + at);
     pthread_mutex_unlock(&mu);
     gauge_enter();
     const int64_t t = q3ld_monotonic_ns();
     int64_t done = 0;
     int err = 0;
-    while (done < n) {
-        struct iovec iov = { dst + done, (size_t)(n - done) };
-        ssize_t r = do_preadv(fd, &iov, 1, foff + done);
-        if (r < 0) { err = 1; break; }
-        if (r == 0) break;
-        done += r;
-    }
+    const int ok = read_spec_chunk(is_scatter, fd, fsz, foff, n, dst, stage, &done, &err);
     const int64_t dt = q3ld_monotonic_ns() - t;
     gauge_exit();
     pthread_mutex_lock(&mu);
     df_stats[DF_HELP_RUNS] += 1;
     df_stats[DF_HELP_BYTES] += done;
     df_stats[DF_HELP_NS] += dt;
-    df_landed(s, pa, pb, !err && done == n);
+    df_landed(s, pa, pb, ok);
     df_end_released(s);
     return 1;
 }
 
 /* ---------------------------------------------------------------- speculative: demand-side adoption */
-/* Serve one demand range from a speculative record.  Returns -1 when no record serves it (the caller reads
- * it the stock way), else the range status (ST_OK, or ST_DEADLINE when the deadline passed while waiting). */
-static int try_adopt(const job_t *job, const range_t *rg, int64_t *out) {
+/* Serve one demand range (file-record or scatter) from a speculative record.  Returns -1 when no record serves it (the
+ * caller reads it the stock way), else the range status (ST_OK, or ST_DEADLINE when the deadline passed while waiting). */
+static int try_adopt(const job_t *job, const range_t *rg, char *stage, int64_t *out) {
     if (!nspec) return -1;
     int64_t total = range_total(rg);
     int64_t t0 = q3ld_monotonic_ns(), waited = 0;
     pthread_mutex_lock(&mu);
     int i;
+    int32_t c0 = 0;
     for (;;) {
-        i = spec_containing(job->fd, rg->offset, total);
+        i = spec_match_range(job->fd, rg, &c0);
         if (i < 0) { pthread_mutex_unlock(&mu); return -1; }
         spec_t *s = &spec[i];
+        if (rg->scatter) {
+            if (s->df_bad) { pthread_mutex_unlock(&mu); return -1; }
+            const uint64_t need_mask = df_mask(c0, c0 + rg->ndst);
+            if ((s->df_done & need_mask) == need_mask && (s->state == SP_LANDED || s->state == SP_INFLIGHT)) break;
+        }
         int64_t need = rg->offset + total - s->base;
-        if (s->landed >= need && (s->state == SP_LANDED || s->state == SP_INFLIGHT)) break;
+        if (!rg->scatter && s->landed >= need && (s->state == SP_LANDED || s->state == SP_INFLIGHT)) break;
         /* DEMAND FIRST mode 2: every piece under the range landed, ahead of the record's landed prefix */
-        if (s->state == SP_INFLIGHT && s->df == 2 && df_covers(s, rg->offset, total)) { df_stats[DF_EARLY_ADOPTS] += 1; break; }
+        if (!rg->scatter && s->state == SP_INFLIGHT && s->df == 2 && df_covers(s, rg->offset, total)) { df_stats[DF_EARLY_ADOPTS] += 1; break; }
         /* adoptable only if it will land: a landed-short record (EOF) or an unclaimed / queued one is not */
         if (s->state != SP_INFLIGHT || !s->claimed) { pthread_mutex_unlock(&mu); return -1; }
         if (!waited) { waited = 1; sc[SC_ADOPT_WAITS] += 1; }
         /* DEMAND FIRST mode 2: the range's untaken pieces read by this worker instead of waited for */
-        if (s->df == 2 && job->deadline < 0 && df_help(s, rg->offset, total)) continue;
+        if (s->df == 2 && job->deadline < 0 && df_help(s, rg, c0, total, stage)) continue;
         if (job->deadline >= 0) {
             int64_t left = job->deadline - q3ld_monotonic_ns();
             if (left <= 0) {
@@ -1172,13 +1254,19 @@ static int try_adopt(const job_t *job, const range_t *rg, int64_t *out) {
     s->claimed = 1;
     s->abandon = 0;
     if (waited) sc[SC_ADOPT_WAIT_NS] += q3ld_monotonic_ns() - t0;
-    EV(5, rg->offset);
-    const char *src = s->buf + (s->base - s->aligned) + (rg->offset - s->base);
+    EV(5, rg->scatter ? rg->offs[0] : rg->offset);
+    int64_t boff[MAX_COMP];
+    if (rg->scatter) {
+        for (int32_t d = 0; d < rg->ndst; d++) boff[d] = s->s_buf_off[c0 + d];
+    } else {
+        int64_t off = (s->base - s->aligned) + (rg->offset - s->base);
+        for (int32_t d = 0; d < rg->ndst; d++) { boff[d] = off; off += rg->len[d]; }
+    }
+    const char *base_buf = s->buf;
     pthread_mutex_unlock(&mu);
     int64_t t_start = q3ld_monotonic_ns();
     for (int32_t d = 0; d < rg->ndst; d++) {
-        if (rg->len[d]) memcpy((char *)(uintptr_t)rg->dst[d], src, (size_t)rg->len[d]);
-        src += rg->len[d];
+        if (rg->len[d]) memcpy((char *)(uintptr_t)rg->dst[d], base_buf + boff[d], (size_t)rg->len[d]);
     }
     pthread_mutex_lock(&mu);
     s->readers -= 1;
@@ -1197,13 +1285,14 @@ static int try_adopt(const job_t *job, const range_t *rg, int64_t *out) {
     return ST_OK;
 }
 
-/* a demand job's ranges claim the records that contain them (caller holds mu) */
+/* a demand job's ranges claim the records (file-record or scatter) that contain them (caller holds mu) */
 static void claim_ranges(int fd, int64_t first, int32_t count) {
     int woke = 0;
     for (int32_t i = 0; i < count; i++) {
         if (pre_of && pre_of[first + i] && !(split_left && split_left[first + i] && !pre_of_b[first + i])) continue;   /* PRE: served by its pre-range (GU SPLIT: both halves by theirs) */
         const range_t *rg = &ranges[first + i];
-        int k = spec_containing(fd, rg->offset, range_total(rg));
+        int32_t c0 = 0;
+        int k = spec_match_range(fd, rg, &c0);
         if (k < 0) continue;
         spec_t *s = &spec[k];
         if (s->state == SP_QUEUED) {
@@ -1411,7 +1500,7 @@ static void *worker(void *arg) {
         } else {
             RANGE_DELAY();
             out[9] = 0;                                /* dq1a: try_adopt's wait where it adopts */
-            status = rg->scatter ? -1 : try_adopt(&job, rg, out);
+            status = try_adopt(&job, rg, stage, out);
             if (status >= 0) how = 1;
             if (status < 0) {
                 gauge_enter();
@@ -1470,7 +1559,7 @@ static int nearer_queued(int prio) {   /* QUEUED records of a nearer horizon cla
 static int pickable(const spec_t *s) {   /* queued, or parked (in flight, unowned; DEMAND FIRST mode 2: a piece left) */
     if (s->state == SP_QUEUED) return 1;
     if (s->state != SP_INFLIGHT || s->running) return 0;
-    return s->df != 2 || df_open(s);
+    return (!s->nc && s->df != 2) || df_open(s);
 }
 
 /* caller holds mu: claimed (parked) first, then the nearest class, then the oldest; -1 if none */
@@ -1544,19 +1633,23 @@ static void *spec_worker(void *arg) {
             SPEC_STARTED();
             s->state = SP_INFLIGHT;
             sc[SC_STARTED] += 1;
-            int64_t want_end = s->base + s->len;                  /* EXL3_LANE_PORT: this record's length */
-            if (want_end > s->file_size) want_end = s->file_size;
-            int64_t aligned_end = (want_end + page_size - 1) / page_size * page_size;
-            s->span = aligned_end - s->aligned;
-            if (s->file_size - s->aligned < s->span) s->span = s->file_size - s->aligned;
-            if (s->span > spec_slot_bytes) {
-                /* Unaligned record + alignment padding exceeds slot_bytes; fail instead of marking truncated bytes SP_LANDED. */
-                s->running = 1;
-                spec_inflight += 1;
-                s->landed = 0;
-                sc[SC_FAILED] += 1;
-                spec_end(s, SP_FAILED);
-                continue;
+            if (s->nc) {
+                s->span = s->len;
+            } else {
+                int64_t want_end = s->base + s->len;                  /* EXL3_LANE_PORT: this record's length */
+                if (want_end > s->file_size) want_end = s->file_size;
+                int64_t aligned_end = (want_end + page_size - 1) / page_size * page_size;
+                s->span = aligned_end - s->aligned;
+                if (s->file_size - s->aligned < s->span) s->span = s->file_size - s->aligned;
+                if (s->span > spec_slot_bytes) {
+                    /* Unaligned record + alignment padding exceeds slot_bytes; fail instead of marking truncated bytes SP_LANDED. */
+                    s->running = 1;
+                    spec_inflight += 1;
+                    s->landed = 0;
+                    sc[SC_FAILED] += 1;
+                    spec_end(s, SP_FAILED);
+                    continue;
+                }
             }
             s->got = 0;
             s->landed = 0;
@@ -1576,14 +1669,14 @@ static void *spec_worker(void *arg) {
                 spec_end(s, SP_FREE);
                 break;
             }
-            if (s->got >= s->span) {
-                if (s->landed > 0) { sc[SC_LANDED] += 1; spec_end(s, SP_LANDED); }
+            if (s->nc ? (!s->df_bad && (s->df_done & df_mask(0, s->nc)) == df_mask(0, s->nc)) : (s->got >= s->span)) {
+                if (s->nc || s->landed > 0) { sc[SC_LANDED] += 1; spec_end(s, SP_LANDED); }
                 else { sc[SC_FAILED] += 1; spec_end(s, SP_FAILED); }
                 break;
             }
-            if (s->df == 2 && !df_open(s)) {
-                /* DEMAND FIRST mode 2: every piece taken, or a reader failed.  No reader left: a reader failed (every
-                 * piece landed would have landed it above).  Else the last reader ends it (df_end_released). */
+            if ((s->nc || s->df == 2) && !df_open(s)) {
+                /* DEMAND FIRST mode 2 / scatter: every piece taken, or a reader failed.  No reader left: a reader
+                 * failed (every piece landed would have landed it above).  Else the last reader ends it. */
                 if (s->df_live == 0) {
                     s->landed = 0;
                     sc[SC_FAILED] += 1;
@@ -1609,7 +1702,7 @@ static void *spec_worker(void *arg) {
             }
             if (!s->claimed && !stopping && !rule_ok(ti)) {
                 sc[SC_PAUSES] += 1;
-                if (s->df && s->got != df_stop_at) { df_stop_at = s->got; df_stop(s); }
+                if (!s->nc && s->df && s->got != df_stop_at) { df_stop_at = s->got; df_stop(s); }
                 pthread_cond_wait(&spec_cv, &mu);
                 continue;
             }
@@ -1626,9 +1719,20 @@ static void *spec_worker(void *arg) {
             }
             EV(s->claimed ? 7 : (ti > 0 ? 8 : 3), s->claimed ? s->base : nq);
             SPEC_HOLD(s);
-            int64_t at, n;
+            int64_t at = 0, n = 0;
             int pa = 0, pb = 0;
-            if (s->df == 2) {
+            int fd = s->fd;
+            int64_t fsz = s->file_size;
+            off_t off = 0;
+            char *dst = 0;
+            if (s->nc) {
+                if ((s->abandon || stopping) && !s->claimed) continue;
+                if (s->df_bad || (pa = df_run(s, 0, s->nc, 1, &pb)) < 0) continue;
+                s->df_taken |= df_mask(pa, pb);
+                s->df_live += 1;
+                fd = s->s_fds[pa]; fsz = s->s_sizes[pa]; off = (off_t)s->s_offs[pa]; n = s->s_lens[pa];
+                dst = s->buf + s->s_buf_off[pa];
+            } else if (s->df == 2) {
                 /* DEMAND FIRST mode 2: the first run of untaken pieces, one piece unclaimed, a chunk's worth claimed (none
                  * left: readers took the rest meanwhile, and the boundary ends or releases it) */
                 if (s->df_bad || (pa = df_run(s, 0, DF_MAX_PIECES, s->claimed ? df_chunk_pieces() : 1, &pb)) < 0) continue;
@@ -1636,15 +1740,18 @@ static void *spec_worker(void *arg) {
                 s->df_live += 1;
                 at = (int64_t)pa * df_piece;
                 n = df_end(s, pb) - at;
+                off = (off_t)(s->aligned + at);
+                dst = s->buf + at;
             } else {
                 at = s->got;
                 n = s->span - s->got;
                 const int64_t step = s->df && !s->claimed ? df_piece : spec_chunk;   /* DEMAND FIRST: unclaimed, in pieces */
                 if (n > step) n = step;
+                off = (off_t)(s->aligned + at);
+                dst = s->buf + at;
             }
-            char *dst = s->buf + at;
-            int fd = s->fd;
-            off_t off = (off_t)(s->aligned + at);
+            const int is_scatter = s->nc != 0;
+            char *bounce = spec_bounce[ti];
             const int dq_uc = !s->claimed;            /* dq1a: an unclaimed chunk (the demand ranges' lookahead flags) */
             if (dq_uc) { spec_reading += 1; spec_chunk_starts += 1; }
             if (s->df && dq_uc) df_stats[DF_PIECES] += 1;
@@ -1652,19 +1759,13 @@ static void *spec_worker(void *arg) {
             SPEC_DELAY();
             int64_t done = 0;
             int err = 0;
-            while (done < n) {
-                struct iovec iov = { dst + done, (size_t)(n - done) };
-                ssize_t r = do_preadv(fd, &iov, 1, off + done);
-                if (r < 0) { err = 1; break; }
-                if (r == 0) break;
-                done += r;
-            }
+            const int ok = read_spec_chunk(is_scatter, fd, fsz, off, n, dst, bounce, &done, &err);
             pthread_mutex_lock(&mu);
             if (dq_uc) spec_reading -= 1;
             sc[SC_SPEC_CHUNKS] += 1;
             sc[SC_SPEC_BYTES] += done;
-            if (s->df == 2) {                                 /* DEMAND FIRST mode 2: the bitmaps; the boundary decides */
-                df_landed(s, pa, pb, !err && done == n);
+            if (is_scatter || s->df == 2) {                   /* DEMAND FIRST mode 2 / scatter: the bitmaps decide */
+                df_landed(s, pa, pb, ok);
                 continue;
             }
             if (err) { s->landed = 0; sc[SC_FAILED] += 1; spec_end(s, SP_FAILED); break; }
@@ -1912,8 +2013,8 @@ int q3ld_submit(int32_t fd, int64_t file_size, int64_t deadline, int32_t n, int3
 }
 
 /* SCATTER: q3ld_submit's 2n range jobs (every gate/up range, then every down range) whose part c of record i is read
- * from fds[i * (ngu + ndown) + c] (file size sizes[...]) at offsets[...].  Never claims a speculative record or binds a
- * pre-range: those are keyed by one file's offsets.  Returns q3ld_submit's codes. */
+ * from fds[i * (ngu + ndown) + c] (file size sizes[...]) at offsets[...].  Claims matching scatter speculative records
+ * when active; never binds contiguous pre-ranges.  Returns q3ld_submit's codes. */
 int q3ld_submit_scatter(int32_t n, int32_t ngu, int32_t ndown, const int32_t *fds, const int64_t *sizes,
                         const int64_t *offsets, const uint64_t *const *rows, const int64_t *lens, int64_t first) {
     if (n < 1 || n > MAX_ITEMS || ngu < 1 || ndown < 1 || ngu > MAX_COMP || ndown > MAX_COMP) return -1;
@@ -1949,6 +2050,7 @@ int q3ld_submit_scatter(int32_t n, int32_t ngu, int32_t ndown, const int32_t *fd
         sub_len[first + i] = i == 0 ? count : 0;
         gate_of[first + i] = 0;
     }
+    if (nspec) claim_ranges(-1, first, count);
     for (int32_t i = 0; i < count; i++) {
         job_t *job = &queue[(qhead + qlen) % qcap];
         job->fd = -1; job->file_size = 0; job->deadline = -1; job->ticket = first + i;
@@ -2021,6 +2123,28 @@ static int settle(int64_t cur) {
     return wake;
 }
 
+/* Claim a free or evictable speculative slot and reset its common fields (caller holds mu). */
+static spec_t *spec_alloc_slot(int64_t cur) {
+    int slot = -1;
+    for (int i = 0; i < nspec; i++) if (spec[i].state == SP_FREE) { slot = i; break; }
+    if (slot < 0) {
+        for (int i = 0; i < nspec; i++) {
+            spec_t *s = &spec[i];
+            if ((s->state == SP_LANDED || s->state == SP_FAILED) && s->readers == 0 && s->df_live == 0 && s->tag < cur
+                && (slot < 0 || s->order < spec[slot].order)) slot = i;
+        }
+    }
+    if (slot < 0) { sc[SC_NOSLOT] += 1; return 0; }
+    spec_t *s = &spec[slot];
+    if (s->state == SP_LANDED && s->adopted == 0) sc[SC_DISCARDED] += 1;
+    s->state = SP_QUEUED;
+    s->claimed = s->abandon = s->running = s->adopted = s->df = s->df_live = s->df_bad = s->nc = 0;
+    s->df_taken = s->df_done = 0;
+    s->span = s->got = s->landed = 0;
+    s->order = spec_order++;
+    return s;
+}
+
 /* issue n records (bases) with tag, class prio, issuing horizon origin (caller holds mu).  Returns queued. */
 static int32_t issue(int32_t fd, int64_t file_size, int64_t cur, int64_t tag, int prio, int origin, int32_t n,
                      const int64_t *bases, int64_t len) {
@@ -2029,7 +2153,7 @@ static int32_t issue(int32_t fd, int64_t file_size, int64_t cur, int64_t tag, in
         int64_t b = bases[k];
         int hit = -1;
         for (int i = 0; i < nspec; i++) {
-            if (spec_live(&spec[i]) && spec[i].fd == fd && spec[i].base == b) { hit = i; break; }
+            if (spec[i].nc == 0 && spec_live(&spec[i]) && spec[i].fd == fd && spec[i].base == b) { hit = i; break; }
         }
         if (hit >= 0) {
             spec_t *s = &spec[hit];
@@ -2039,39 +2163,16 @@ static int32_t issue(int32_t fd, int64_t file_size, int64_t cur, int64_t tag, in
             sc[SC_REFRESHED] += 1;
             continue;
         }
-        int slot = -1;
-        for (int i = 0; i < nspec; i++) {
-            if (spec[i].state == SP_FREE) { slot = i; break; }
-        }
-        if (slot < 0) {
-            for (int i = 0; i < nspec; i++) {
-                spec_t *s = &spec[i];
-                if ((s->state == SP_LANDED || s->state == SP_FAILED) && s->readers == 0 && s->tag < cur
-                    && (slot < 0 || s->order < spec[slot].order)) slot = i;
-            }
-        }
-        if (slot < 0) { sc[SC_NOSLOT] += 1; continue; }
-        spec_t *s = &spec[slot];
-        if (s->state == SP_LANDED && s->adopted == 0) sc[SC_DISCARDED] += 1;
-        s->state = SP_QUEUED;
-        s->claimed = 0;
-        s->abandon = 0;
-        s->running = 0;
+        spec_t *s = spec_alloc_slot(cur);
+        if (!s) continue;
         s->prio = prio;
         s->origin = origin;
         s->fd = fd;
         s->file_size = file_size;
         s->tag = tag;
-        s->order = spec_order++;
         s->base = b;
         s->len = len;                                   /* EXL3_LANE_PORT */
         s->aligned = b / page_size * page_size;
-        s->span = s->got = s->landed = 0;
-        s->adopted = 0;
-        s->df = 0;                                      /* DEMAND FIRST: set at its start */
-        s->df_taken = s->df_done = 0;
-        s->df_live = 0;
-        s->df_bad = 0;
         sc[SC_SUBMITTED] += 1;
         sc[SC_H_SUBMITTED + origin - 1] += 1;
         queued += 1;
@@ -2116,6 +2217,88 @@ int32_t q3ld_spec_step_lens(int32_t fd, int64_t file_size, int64_t cur, int32_t 
     int wake = settle(cur);
     int32_t queued = 0;
     for (int32_t k = 0; k < n; k++) queued += issue(fd, file_size, cur, cur + 1, 0, 1, 1, &bases[k], lens[k]);
+    if (queued || wake) pthread_cond_broadcast(&spec_cv);
+    pthread_mutex_unlock(&mu);
+    return queued;
+}
+
+/* Scatter speculative step: settle unclaimed records with tag <= cur, then queue n scatter records of nc components
+ * each (fds/sizes/offsets[k * nc + c], lens[c]) tagged cur + 1. Returns newly queued count, or -1 on bad args / off. */
+int32_t q3ld_spec_step_scatter(int64_t cur, int32_t n, int32_t nc, const int32_t *fds, const int64_t *sizes,
+                               const int64_t *offsets, const int64_t *lens) {
+    if (n < 0 || n > MAX_SPEC || cur == INT64_MAX || nc < 1 || nc > 2 * MAX_COMP || (n > 0 && (!fds || !sizes || !offsets || !lens))) return -1;
+    pthread_mutex_lock(&mu);
+    if (!running || stopping || !nspec) { pthread_mutex_unlock(&mu); return -1; }
+    int64_t total = 0;
+    int64_t boff[2 * MAX_COMP];
+    if (n > 0) {
+        for (int32_t c = 0; c < nc; c++) {
+            if (lens[c] < 0 || lens[c] > spec_slot_bytes - total) { pthread_mutex_unlock(&mu); return -1; }
+            boff[c] = total;
+            total += lens[c];
+        }
+        if (total <= 0) { pthread_mutex_unlock(&mu); return -1; }
+        for (int32_t k = 0; k < n; k++) {
+            const int64_t *ks = sizes + (size_t)k * (size_t)nc;
+            const int64_t *ko = offsets + (size_t)k * (size_t)nc;
+            for (int32_t c = 0; c < nc; c++) {
+                if (ks[c] < 0 || ko[c] < 0 || ko[c] > ks[c] || lens[c] > ks[c] - ko[c]
+                    || ko[c] + lens[c] > INT64_MAX - page_size) {
+                    pthread_mutex_unlock(&mu);
+                    return -1;
+                }
+            }
+        }
+        if (!spec_bounce[0]) {
+            for (int i = 0; i < nspec_threads; i++) {
+                void *p = 0;
+                if (posix_memalign(&p, (size_t)page_size, (size_t)staging_bytes) != 0) {
+                    for (int j = 0; j < i; j++) { free(spec_bounce[j]); spec_bounce[j] = 0; }
+                    pthread_mutex_unlock(&mu);
+                    return -1;
+                }
+                spec_bounce[i] = (char *)p;
+            }
+        }
+    }
+    int wake = settle(cur);
+    int32_t queued = 0;
+    for (int32_t k = 0; k < n; k++) {
+        const int32_t *kf = fds + k * nc;
+        const int64_t *ks = sizes + k * nc;
+        const int64_t *ko = offsets + k * nc;
+        int hit = spec_match(1, nc, kf, ko, lens, 0);
+        if (hit >= 0) {
+            spec_t *s = &spec[hit];
+            if (s->tag < cur + 1) s->tag = cur + 1;
+            s->prio = 0;
+            s->abandon = 0;
+            sc[SC_REFRESHED] += 1;
+            continue;
+        }
+        spec_t *s = spec_alloc_slot(cur);
+        if (!s) continue;
+        s->prio = 0;
+        s->origin = 1;
+        s->fd = kf[0];
+        s->file_size = ks[0];
+        s->tag = cur + 1;
+        s->base = ko[0];
+        s->len = total;
+        s->aligned = 0;
+        s->span = total;
+        s->nc = nc;
+        for (int32_t c = 0; c < nc; c++) {
+            s->s_fds[c] = kf[c];
+            s->s_sizes[c] = ks[c];
+            s->s_offs[c] = ko[c];
+            s->s_lens[c] = lens[c];
+            s->s_buf_off[c] = boff[c];
+        }
+        sc[SC_SUBMITTED] += 1;
+        sc[SC_H_SUBMITTED] += 1;
+        queued += 1;
+    }
     if (queued || wake) pthread_cond_broadcast(&spec_cv);
     pthread_mutex_unlock(&mu);
     return queued;
@@ -2287,6 +2470,7 @@ int q3ld_stop(void) {
     parts_live = 1;
     run_range = run_range_staged;
     free(ranges); free(queue); free(pre_of); free(sub_len); ranges = 0; queue = 0; pre_of = 0; sub_len = 0;
+    for (int i = 0; i < MAX_SPEC_THREADS; i++) { free(spec_bounce[i]); spec_bounce[i] = 0; }
     free(split_left); free(split_words); free(pre_of_b);
     split_left = 0; split_words = 0; pre_of_b = 0; gu_split = 0;
     demand_first = 0;
@@ -2386,7 +2570,7 @@ static int32_t pre_read_with(int32_t fd, int64_t file_size, int64_t tag, int32_t
     int woke_spec = 0;
     for (int32_t k = 0; k < n; k++) {
         int64_t b = bases[k];
-        int s = nspec ? spec_containing(fd, b, gu_total) : -1;
+        int s = nspec ? spec_match(0, 1, &fd, &b, &gu_total, 0) : -1;
         if (s >= 0) {
             spec_t *r = &spec[s];
             if (r->state != SP_QUEUED) {             /* claim_ranges' claim, made now */

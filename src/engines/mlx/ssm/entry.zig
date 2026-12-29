@@ -12,6 +12,7 @@ const ssmFreeQsaState = @import("../../../plugins/qwen4_exp/qsa/history.zig").ss
 const truncatePooled = @import("../../../plugins/qwen4_exp/qsa/history.zig").truncatePooled;
 const PersistentSsmGroup = @import("group.zig").PersistentSsmGroup;
 const ssmEvalHandles = @import("group.zig").ssmEvalHandles;
+const ssmGroupFlushVerifyRollback = @import("group.zig").ssmGroupFlushVerifyRollback;
 const ssmMaterializeLive = @import("group.zig").ssmMaterializeLive;
 const ssmPatchGroupRow = @import("group.zig").ssmPatchGroupRow;
 
@@ -143,6 +144,7 @@ pub fn ssmSnapshot(src: *const SSMCacheEntry) SSMCacheEntrySnapshot {
     // rely on `try mlx.check(...)`.
     var grouped = false;
     if (src.group) |g| {
+        if (g.hasPendingVerify()) ssmGroupFlushVerifyRollback(mlx.gpuStream(), g) catch {};
         if (g.live and src.group_layer < g.layers.len) {
             const stream = mlx.gpuStream();
             const m = g.layers[src.group_layer];
@@ -252,6 +254,7 @@ pub fn ssmRestore(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot) !void
         dst.qsa_pooled_blocks = if (ps.len >= 2) ps[1] else 0;
     }
     if (dst.group) |g| {
+        if (g.hasPendingVerify()) try ssmGroupFlushVerifyRollback(mlx.gpuStream(), g);
         try ssmPatchGroupRow(
             mlx.gpuStream(),
             g,
@@ -263,6 +266,16 @@ pub fn ssmRestore(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot) !void
             .{ .conv = dst.conv_state.ctx != null, .ssm = dst.ssm_state.ctx != null, .aux = dst.aux_state.ctx != null },
         );
     }
+}
+
+/// True when this entry (or its live persistent group layer during a verify round)
+/// holds per-step SSM capture state for partial-accept rollback.
+pub fn ssmHasSpecCapture(entry: *const SSMCacheEntry) bool {
+    if (entry.spec_state_seq.ctx != null) return true;
+    if (entry.group) |g| {
+        if (g.hasPendingVerify() and entry.group_layer < g.layers.len and g.layers[entry.group_layer].spec_state_seq.ctx != null) return true;
+    }
+    return false;
 }
 
 /// Free the transient PLD spec-decode capture buffers on an SSM entry
@@ -379,6 +392,25 @@ pub fn ssmCommitTreePath(entry: *SSMCacheEntry, path: []const i32, conv_rows: [3
 }
 
 pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
+    // Persistent group verify: defer GDN and PLE array rollbacks into one batched
+    // selection on `ssmGroupFlushVerifyRollback` while updating host PLE tokens now.
+    // Full-attention QSA layers have no group captures and fall through below.
+    if (entry.group) |g| {
+        if (g.hasPendingVerify() and entry.group_layer < g.layers.len) {
+            const m = &g.layers[entry.group_layer];
+            var deferred = false;
+            if (m.spec_ple_input.ctx != null) {
+                if (entry.spec_ple_len >= verify_len) plePrevAfterAccept(entry, accepted, verify_len);
+                g.pending_rollback[entry.group_row] = @intCast(accepted);
+                deferred = true;
+            }
+            if (m.spec_state_seq.ctx != null or m.spec_conv_input.ctx != null) {
+                g.pending_rollback[entry.group_row] = @intCast(accepted);
+                deferred = true;
+            }
+            if (deferred) return;
+        }
+    }
     // qwen4_exp per-request state beside the GDN pair. PLE layer: the conv
     // window + token history slice at 1+accepted (same shape as conv_state
     // below). Attention layer: the QSA raw-key history is positional — keep

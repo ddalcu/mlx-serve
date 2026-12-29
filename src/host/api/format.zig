@@ -6,7 +6,6 @@ const request_mod = @import("../../sdk/request/request.zig");
 const chat_mod = @import("../chat/chat.zig");
 const json_text = @import("../../sdk/util/json_text.zig");
 const log = @import("../../sdk/util/log.zig");
-const responses_mod = @import("responses/model.zig");
 const tokenize_cache_mod = @import("../tokenizer/cache.zig");
 const engine_prompt = @import("../engines/prompt.zig");
 const Served = @import("../engines/served.zig").Served;
@@ -104,18 +103,25 @@ pub fn cachedFormatChat(
     // shipping.
     const engine: ?*const Served = if (lm.engine) |e| (if (e.caps().owns_tokenizer) e else null) else null;
     if (continue_final and engine != null and engine.?.caps().owns_template) return error.ContinuationUnsupported;
-    const ids = if (engine) |e|
-        try engine_prompt.encodeChat(allocator, e, chat_config, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final)
-    else
-        try chat_mod.formatChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
+    var out: Tokenizer.Encoded = .{};
+    defer out.deinit(allocator);
+    var rendered: []const u8 = "";
+    defer allocator.free(rendered);
+    if (engine) |e| {
+        out.ids = .fromOwnedSlice(try engine_prompt.encodeChat(allocator, e, chat_config, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final));
+    } else {
+        rendered = try chat_mod.renderMarkedChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final);
+        if (key_opt != null) try cache_ptr.?.start(io, allocator, rendered, tok.borderReach(), &out);
+        try chat_mod.encodeRenderedChat(allocator, tok, chat_config, rendered, &out);
+    }
     if (cache_ptr) |cache| if (key_opt) |key| {
         // Insert is best-effort; an OOM in the cache shouldn't fail the
         // request — the user already has their tokenized prompt.
-        cache.put(io, key, ids) catch |err| {
+        cache.put(io, key, rendered, &out) catch |err| {
             log.warn("[tokenize-cache] put failed: {s}\n", .{@errorName(err)});
         };
     };
-    return ids;
+    return out.ids.toOwnedSlice(allocator);
 }
 
 /// `formatChatUsage` with `completion_tokens_details.reasoning_tokens` when the reply reasoned; a re-encoded count can
@@ -219,7 +225,7 @@ pub fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
 // ── tests ──
 
 test "EVERY JSON string escaper survives bytes that are not valid UTF-8" {
-    // Class guard over the four escapers (OpenAI/Anthropic, Responses, the prompt
+    // Class guard over the three escapers (OpenAI/Anthropic/Responses, the prompt
     // render, Ollama NDJSON): one passing bytes through loses a whole reply.
     const a = std.testing.allocator;
     const cases = [_][]const u8{
@@ -231,10 +237,6 @@ test "EVERY JSON string escaper survives bytes that are not valid UTF-8" {
         const a1 = try jsonEscape(a, bad);
         defer a.free(a1);
         try std.testing.expect(std.unicode.utf8ValidateSlice(a1));
-
-        const a2 = try responses_mod.jsonEscape(a, bad);
-        defer a.free(a2);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(a2));
 
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(a);
@@ -440,5 +442,42 @@ test "Anthropic usage: output_tokens_details.thinking_tokens is part of output_t
         const details = usage.get("output_tokens_details");
         try testing.expectEqual(@as(?i64, case.want), if (details) |d| d.object.get("thinking_tokens").?.integer else null);
         try testing.expectEqual(@as(i64, 126), usage.get("output_tokens").?.integer);
+    }
+}
+
+test "cachedFormatChat: a chat that grew takes the ids of its start from the cache" {
+    // Bar: an id changed in the kept chat shows in the grown one (it was not encoded again); unchanged, every chat's ids are
+    // `formatChat`'s, also after an edit in the middle and with a BOS the template does not write.
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for (tok.byte_to_unicode, 0..) |cp, byte| {
+        var buf: [4]u8 = undefined;
+        try tok.vocab.put(try a.dupe(u8, buf[0..try std.unicode.utf8Encode(cp, &buf)]), @intCast(byte));
+    }
+    for ([_][]const u8{ "<s>", "<|turn|>", "<|end|>" }, 900..) |t, id| try tok.special_tokens.put(try a.dupe(u8, t), @intCast(id));
+    tok.bos_id = 900;
+    const config = chat_mod.ChatConfig{
+        .chat_template = "{% for m in messages %}<|turn|>{{ m.role }}\n{{ m.content }}<|end|>{% endfor %}<|turn|>assistant\n",
+        .bos_token = null, .eos_token = null, .add_bos_token = true, .allocator = a, .renders_tool_turn = true,
+    };
+    const first = [_]chat_mod.Message{ .{ .role = "system", .content = "Be <|end|> brief." }, .{ .role = "user", .content = "One" } };
+    const grown = first ++ [_]chat_mod.Message{ .{ .role = "assistant", .content = "Two" }, .{ .role = "user", .content = "Three" } };
+    const edited = [_]chat_mod.Message{ first[0], .{ .role = "user", .content = "One more" }, grown[2], grown[3] };
+    for ([_]bool{ false, true }) |mark| {
+        var lm: LoadedModel = undefined;
+        lm.engine = null;
+        lm.tokenize_cache = .init(a, 4);
+        defer lm.tokenize_cache.?.deinit();
+        for ([_][]const chat_mod.Message{ &first, &grown, &edited }, 0..) |chat, k| {
+            const got = try cachedFormatChat(a, io, &lm, &tok, &config, chat, null, null, false, null, false);
+            defer a.free(got);
+            const want = try chat_mod.formatChat(a, &tok, chat, &config, null, null, false, null, false);
+            defer a.free(want);
+            if (mark and k > 0) want[2] = 7777;
+            try testing.expectEqualSlices(u32, want, got);
+            if (mark and k == 0) lm.tokenize_cache.?.entries.items[0].tokens[2] = 7777;
+        }
     }
 }

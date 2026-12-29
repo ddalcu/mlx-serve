@@ -38,7 +38,7 @@ enum HotKeyCapture {
 /// Captures the next key chord typed while it holds first responder — the
 /// AppKit half of `HotKeyRecorderControl`. A plain SwiftUI `.onKeyPress`
 /// can't claim key equivalents or ⎋-to-cancel the way a raw NSView can.
-private final class HotKeyCaptureView: NSView {
+final class HotKeyCaptureView: NSView {
     var onCapture: ((UInt32, UInt32) -> Void)?
     var onCancel: (() -> Void)?
 
@@ -116,13 +116,40 @@ private struct HotKeyCaptureRepresentable: NSViewRepresentable {
 /// Click to arm, press a combo (must include a modifier) to bind it, or ⎋ to
 /// back out unchanged. Pair with `SettingsRow` for the title/explainer.
 struct HotKeyRecorderControl: View {
+    @EnvironmentObject private var app: AppState
+    var dictation: Binding<DictationOptions>? = nil
     /// Applies the stored combo to the live registration; false means the
     /// system refused it (another app already owns the combo).
     let onChange: () -> Bool
 
     @State private var recording = false
-    @State private var display = QuickLauncherHotKey.display
-    @State private var refusedCombo: String? = nil
+    @State private var launcherDisplay = QuickLauncherHotKey.display
+    @State private var refusal: ShortcutChord.Conflict?
+    @State private var system = ShortcutChord.systemShortcuts
+
+    private var current: ShortcutChord { dictation?.wrappedValue.chord ?? .launcher }
+    private var enabled: Bool { dictation?.wrappedValue.enabled ?? app.quickLauncherEnabled }
+    private var other: ShortcutChord? {
+        dictation == nil ? app.activeDictationShortcut : app.activeLauncherShortcut
+    }
+
+    private func message(_ conflict: ShortcutChord.Conflict) -> String {
+        switch conflict {
+        case .otherBinding: return L10n.text(dictation == nil ? "Already assigned to dictation." : "Already assigned to Quick Launcher.")
+        case .system: return L10n.text("macOS uses this shortcut. Check System Settings → Keyboard → Keyboard Shortcuts.")
+        case .unavailable: return L10n.text("Shortcut unavailable. The previous shortcut was kept.")
+        }
+    }
+
+    private var display: String {
+        guard let options = dictation?.wrappedValue else { return launcherDisplay }
+        return HotKeyDisplay.string(keyCode: options.keyCode, carbonModifiers: options.modifiers)
+    }
+    private var isDefault: Bool {
+        guard let options = dictation?.wrappedValue else { return QuickLauncherHotKeyStore.isDefault }
+        let defaults = DictationOptions()
+        return options.keyCode == defaults.keyCode && options.modifiers == defaults.modifiers
+    }
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
@@ -136,49 +163,82 @@ struct HotKeyRecorderControl: View {
                     .frame(width: 1, height: 1)
 
                     Button {
+                        refusal = nil
                         recording = true
                     } label: { Text(L10n.text(recording ? "Press keys… (⎋ to cancel)" : display))
                         .font(.app(.body)) }
                     .frame(minWidth: 140)
                 }
                 Button {
-                    QuickLauncherHotKeyStore.reset()
-                    display = QuickLauncherHotKey.display
-                    refusedCombo = nil
-                    _ = onChange()
+                    let defaults = DictationOptions()
+                    apply(keyCode: dictation == nil ? QuickLauncherHotKey.defaultKeyCode : defaults.keyCode,
+                          carbonModifiers: dictation == nil ? QuickLauncherHotKey.defaultCarbonModifiers : defaults.modifiers,
+                          reset: true)
                 } label: { Text("Reset")
                     .font(.app(.body)) }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
-                .disabled(QuickLauncherHotKeyStore.isDefault)
+                .disabled(isDefault)
             }
-            if let refused = refusedCombo {
-                Text("\(refused) is taken by another app — kept \(display).")
-                    .font(.app(.caption))
-                    .foregroundStyle(.orange)
+            if let issue = refusal ?? (enabled ? current.conflict(other: other, system: system) : nil) {
+                Text(verbatim: message(issue)).font(.app(.caption)).foregroundStyle(.orange)
+            } else if enabled && dictation != nil && !app.systemDictation.registered {
+                Text(L10n.text("Shortcut unavailable")).font(.app(.caption)).foregroundStyle(.orange)
             }
+        }
+        .onChange(of: enabled) { refusal = nil }
+        .onChange(of: other) { refusal = nil }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            system = ShortcutChord.systemShortcuts
         }
     }
 
-    /// `RegisterEventHotKey` refuses a combo another app already owns, and
-    /// silently keeping a refused combo is a launcher that just stops
-    /// summoning — revert to the previous binding and say so in the row.
-    private func apply(keyCode: UInt32, carbonModifiers: UInt32) {
-        let hadOverride = !QuickLauncherHotKeyStore.isDefault
-        let previous = (QuickLauncherHotKeyStore.keyCode, QuickLauncherHotKeyStore.carbonModifiers)
-        QuickLauncherHotKeyStore.set(keyCode: keyCode, carbonModifiers: carbonModifiers)
+    private func apply(keyCode: UInt32, carbonModifiers: UInt32, reset: Bool = false) {
         recording = false
-        if onChange() {
-            refusedCombo = nil
+        system = ShortcutChord.systemShortcuts
+        let candidate = ShortcutChord(code: keyCode, modifiers: carbonModifiers)
+        // The recovery dialog must also reject the other active shortcut.
+        guard candidate != other else {
+            refusal = .otherBinding
+            return
+        }
+        let owner: ShortcutOwner = dictation == nil ? .launcher : .dictation
+        let approved = owner.approval(for: candidate, other: other, system: system, interactive: enabled)
+        refusal = candidate.checkChange(from: current, other: other, enabled: enabled, system: system, approved: approved,
+                                        available: candidate.availableForRegistration)
+        guard refusal == nil else { return }
+        if let dictation {
+            let previous = dictation.wrappedValue
+            var next = previous
+            next.keyCode = keyCode
+            next.modifiers = carbonModifiers
+            dictation.wrappedValue = next
+            if !onChange() {
+                refusal = .unavailable
+                dictation.wrappedValue = previous
+            } else {
+                owner.saveApproval(approved)
+            }
+            return
+        }
+        let hadOverride = !QuickLauncherHotKeyStore.isDefault
+        let previous = current
+        if reset {
+            QuickLauncherHotKeyStore.reset()
         } else {
-            refusedCombo = HotKeyDisplay.string(keyCode: keyCode, carbonModifiers: carbonModifiers)
+            QuickLauncherHotKeyStore.set(keyCode: keyCode, carbonModifiers: carbonModifiers)
+        }
+        if !onChange() {
+            refusal = .unavailable
             if hadOverride {
-                QuickLauncherHotKeyStore.set(keyCode: previous.0, carbonModifiers: previous.1)
+                QuickLauncherHotKeyStore.set(keyCode: previous.code, carbonModifiers: previous.modifiers)
             } else {
                 QuickLauncherHotKeyStore.reset()
             }
             _ = onChange()
+        } else {
+            owner.saveApproval(approved)
         }
-        display = QuickLauncherHotKey.display
+        launcherDisplay = QuickLauncherHotKey.display
     }
 }

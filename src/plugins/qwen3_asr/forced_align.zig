@@ -186,7 +186,7 @@ pub fn fixTimestamps(a: std.mem.Allocator, classes: []const u32, step_ms: f32) !
 }
 
 /// A timed span of the transcript.
-pub const Timed = struct { start_ms: u32, end_ms: u32, start: usize, end: usize };
+pub const Timed = struct { start_ms: u32, end_ms: u32, start: usize, end: usize, confidence: ?f32 = null };
 
 /// The words to report, `ms` holding a start and an end per unit: each unit,
 /// or for Korean each spaced word its units came from.

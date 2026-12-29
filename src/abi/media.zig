@@ -14,7 +14,7 @@ pub const PackDir = common.PackDir;
 
 pub const version: u32 = 1;
 
-pub const Modality = enum(u8) { image, audio, video, mesh, decision, diarization };
+pub const Modality = enum(u8) { image, audio, video, mesh, decision, diarization, motion };
 
 /// The audio routes a pack serves.
 pub const Routes = extern struct {
@@ -43,6 +43,8 @@ pub const MediaCaps = extern struct {
     /// The LoRA key family the pack's adapters are written for; empty = no LoRA.
     lora_arch: Str = .{},
     routes: Routes = .{},
+    /// Can deliver 24 kHz mono PCM16 frames as they are decoded.
+    pcm_stream: bool = false,
 };
 
 /// The machine and launch facts a bill reads (the host fills them; a bill never reaches MLX).
@@ -61,6 +63,13 @@ pub const Machine = extern struct {
     /// Host RAM in bytes, total and what the OS will grant now (free + file-backed + purgeable); 0 = unknown.
     ram_total: u64 = 0,
     ram_available: u64 = 0,
+    /// CUDA with FP8 tensor cores, and `--no-w8a8` not given: a media DiT may load as MXFP8 copies instead. Read it
+    /// through `takesMxfp8`: an older host's `Machine` ends before it.
+    mxfp8: bool = false,
+
+    pub fn takesMxfp8(m: *const Machine) bool {
+        return m.size >= @offsetOf(Machine, "mxfp8") + @sizeOf(bool) and m.mxfp8;
+    }
 };
 
 /// Valid during `load` only.
@@ -92,7 +101,8 @@ pub const Message = extern struct {
 
 /// One job. `inputs` by modality, in body order: image = `image` then each `ref_images` entry, mesh = `image` or each
 /// `images` entry (base64-decoded; a WebP arrives as a PNG of the same pixels), diarization = the clip as f32 mono
-/// PCM at 16 kHz (native byte order); audio, video and decision jobs read their uploads from `body`.
+/// PCM at 16 kHz (native byte order), motion = the speaker's f32 mono PCM then optionally the partner's (`samples` in
+/// `body` is a long clip's length); audio, video and decision jobs read their uploads from `body`.
 pub const Request = extern struct {
     size: u32 = @sizeOf(Request),
     body: Str,
@@ -155,7 +165,23 @@ pub const Progress = extern struct {
     preview_opts: PreviewOpts = .{},
     /// A step's progress with its preview; null (or `preview_opts.enabled` false) = previews are not wanted.
     preview: ?*const fn (ctx: ?*anyopaque, stage: Str, step: u32, total: u32, frame: *const PreviewFrame) callconv(.c) void = null,
+    /// Synchronous, little-endian PCM16. False stops the job. Check size on older hosts.
+    pcm: ?*const fn (ctx: ?*anyopaque, bytes: Str) callconv(.c) bool = null,
 };
+
+/// Each speaker has its own cancellation and completion. The result is
+/// valid only during finish. The plugin sets state to resume the caller
+/// on the next tick. On completion it clears state and calls finish once.
+pub const SpeechJob = extern struct {
+    size: u32 = @sizeOf(SpeechJob),
+    request: *const Request,
+    state: *?*anyopaque,
+    progress: Progress,
+    ctx: *anyopaque,
+    finish: *const fn (*anyopaque, Verdict, Str) callconv(.c) void,
+};
+
+pub const max_speakers = 8;
 
 /// A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps` and the bills never reach MLX.
 pub const MediaTable = extern struct {
@@ -182,7 +208,8 @@ pub const MediaTable = extern struct {
     step: *const fn (e: *anyopaque, req: *const Request, progress: *const Progress) callconv(.c) Verdict,
     /// The last job's result, in memory the plugin owns until its next `step` or `unload`: image = PNG, audio = WAV,
     /// mesh = GLB, video = the response's JSON members (`"frames":…,"data":"…"`, no braces), decision = the response
-    /// JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers].
+    /// JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers], motion = the
+    /// frame rate, the first frame's index and the frame count (u32 little-endian) then f32 [frames][dimensions].
     encode: *const fn (e: *anyopaque, out: *Str) callconv(.c) Verdict,
     /// Several queued jobs in one pass (cross-request merging): `out[i]` is job i's verdict, `results[i]` its result
     /// (as `encode`'s). Null: the host runs `step` and `encode` per job.
@@ -190,6 +217,20 @@ pub const MediaTable = extern struct {
     /// The last job's extra response members (`,"key":value`, valid as `encode`'s result) that a streamed audio
     /// result's `complete` event carries beside the WAV; null or empty = none.
     extras: ?*const fn (e: *anyopaque, out: *Str) callconv(.c) void = null,
+    /// Raw PCM only. Advance one frame on the inference thread. Null state
+    /// starts a stream. Release and clear it at EOS, cancellation or error.
+    pcm_tick: ?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict = null,
+    /// Advance up to max_speakers WAV jobs on one model. Optional tail.
+    speech_batch: ?*const fn (*anyopaque, Span(SpeechJob)) callconv(.c) void = null,
+    /// What this request takes joining a running `speech_batch`, in bytes; 0 = it runs on its own. Asked before
+    /// choosing the frame scheduler: read-only, no MLX calls.
+    speech_join_bytes: ?*const fn (*const anyopaque, body: Str) callconv(.c) u64 = null,
+    /// Runs one job on the calling thread, beside the inference thread, without MLX: no call, no array, no error latch,
+    /// and no file read through it. Any thread, many at once. `finish` is called exactly once, before the return, with
+    /// the verdict and `encode`'s result (empty when the audio went through `progress.pcm`), valid only during that
+    /// call. False = the job needs the inference thread; nothing was started and `finish` was not called.
+    beside: ?*const fn (e: *anyopaque, req: *const Request, progress: *const Progress, ctx: *anyopaque, finish: *const fn (ctx: *anyopaque, v: Verdict, result: Str) callconv(.c) void) callconv(.c) bool = null,
+    pub const min_size = @offsetOf(MediaTable, "pcm_tick");
 };
 
 // ── tests ──
@@ -201,7 +242,7 @@ test "abi media: every struct opens with its size" {
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);
     }
-    inline for (.{ Routes, MediaCaps, Machine, LoadCtx, Lora, Message, Request, PreviewOpts, PreviewFrame, Progress, MediaTable }) |T|
+    inline for (.{ Routes, MediaCaps, Machine, LoadCtx, Lora, Message, Request, PreviewOpts, PreviewFrame, Progress, SpeechJob, MediaTable }) |T|
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
 }
 

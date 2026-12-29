@@ -15,7 +15,7 @@ const SubmitParams = @import("../scheduler/params.zig").SubmitParams;
 
 /// What the request asks that the engine does not declare (`abi.Caps` field name), or null when it serves it.
 pub fn missingCap(s: *const Served, p: SubmitParams) ?[]const u8 {
-    return abi.missing(s.caps(), without(needs(p.sampling, p.logprobs_n, p.prompt_logprobs), ignored(s.kind)));
+    return abi.missing(s.caps(), without(needs(p.sampling, p.logprobs_n, p.prompt_logprobs, p.engine_media), ignored(s.kind)));
 }
 
 /// What a GGUF engine has always accepted and ignored: a grammar (`response_format`). Its request is served
@@ -28,8 +28,19 @@ fn without(a: abi.Caps, b: abi.Caps) abi.Caps {
     return @bitCast(@as(u64, @bitCast(a)) & ~@as(u64, @bitCast(b)));
 }
 
-fn needs(sampling: request_mod.SamplingParams, logprobs_n: u32, prompt_logprobs: bool) abi.Caps {
+fn needs(sampling: request_mod.SamplingParams, logprobs_n: u32, prompt_logprobs: bool, media: []const abi.Media) abi.Caps {
+    var images = false;
+    var video = false;
+    var audio = false;
+    for (media) |m| switch (m.kind) {
+        .image => images = true,
+        .video_frame => video = true,
+        .audio => audio = true,
+    };
     return .{
+        .images = images,
+        .video = video,
+        .audio = audio,
         .penalties = sampling.penalized(),
         .logit_bias = sampling.logit_bias.len > 0,
         .logprobs = logprobs_n > 0,
@@ -42,7 +53,7 @@ fn needs(sampling: request_mod.SamplingParams, logprobs_n: u32, prompt_logprobs:
 
 /// Hands `slot` to its model's engine; the caller holds the scheduler's `queue_mu` and has put the slot on its
 /// `offloaded` list. The slot's `in_pass` is held from here to its `finished` event.
-pub fn submit(slot: *Slot, s: *Served) !void {
+pub fn submit(slot: *Slot, s: *Served, engine_media: []const abi.Media) !void {
     const sp = slot.sampling;
     // An engine that owns its vocabulary owns its stop set; the request's own EOS joins it.
     var eos: std.ArrayList(u32) = .empty;
@@ -56,6 +67,7 @@ pub fn submit(slot: *Slot, s: *Served) !void {
     if (sp.constraint != null and !ask_grammar) log.info("[{s}] response_format ignored: the engine has no grammar sampler\n", .{@tagName(s.kind)});
     const r: abi.Request = .{
         .prompt = abi.span(u32, slot.full_prompt),
+        .media = abi.span(abi.Media, engine_media),
         .max_tokens = slot.max_tokens,
         .sampling = .{
             .temperature = sp.temperature,
@@ -75,6 +87,7 @@ pub fn submit(slot: *Slot, s: *Served) !void {
         .think = if (sp.think_bound != null) &think else null,
         .tool_gate = if (sp.tool_force != null) &tool_gate else null,
         .prompt_logprobs = slot.prompt_logprobs,
+        .salt = slot.cache_variant,
     };
     _ = slot.in_pass.fetchAdd(1, .acq_rel);
     _ = s.gauges.prefilling.fetchAdd(1, .monotonic);
@@ -169,6 +182,9 @@ fn logSpec(kind: Kind, st: *const abi.Stats) void {
         .ane => log.info("[ane] spec: {d} cycles, {d}% of drafts accepted, {d:.2} tokens per call\n", .{
             st.rounds, 100 * st.accepted / @max(st.drafted, 1), @as(f64, @floatFromInt(st.accepted + st.rounds)) / @as(f64, @floatFromInt(st.rounds)),
         }),
+        .splash => log.info("  [spec-stats] mode=splash-dflash attempts={d} accepts={d} drafted={d} per_draft_pct={d:.1}%\n", .{
+            st.rounds, st.accepted, st.drafted, 100.0 * @as(f64, @floatFromInt(st.accepted)) / @as(f64, @floatFromInt(@max(st.drafted, 1))),
+        }),
         .mlx, .sushi, .plugin => {},
     }
 }
@@ -177,18 +193,21 @@ fn logSpec(kind: Kind, st: *const abi.Stats) void {
 
 const testing = std.testing;
 
-test "missingCap: plain sampling is served; a grammar, a penalty, a logit bias, logprobs, a forced tool call or prompt logprobs names its cap" {
+test "missingCap: plain sampling is served; a grammar, a penalty, a logit bias, logprobs, a forced tool call, prompt logprobs or media names its cap" {
     const plain: request_mod.SamplingParams = .{ .temperature = 0.7, .top_p = 0.9, .top_k = 20 };
-    try testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(needs(plain, 0, false))));
-    try testing.expectEqualStrings("penalties", abi.missing(.{}, needs(.{ .repeat_penalty = 1.1 }, 0, false)).?);
-    try testing.expectEqualStrings("grammar", abi.missing(.{}, needs(.{ .constraint = @ptrFromInt(8) }, 0, false)).?);
-    try testing.expectEqualStrings("tool_gate", abi.missing(.{}, needs(.{ .tool_force = @ptrFromInt(8) }, 0, false)).?);
+    try testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(needs(plain, 0, false, &.{}))));
+    try testing.expectEqualStrings("penalties", abi.missing(.{}, needs(.{ .repeat_penalty = 1.1 }, 0, false, &.{})).?);
+    try testing.expectEqualStrings("grammar", abi.missing(.{}, needs(.{ .constraint = @ptrFromInt(8) }, 0, false, &.{})).?);
+    try testing.expectEqualStrings("tool_gate", abi.missing(.{}, needs(.{ .tool_force = @ptrFromInt(8) }, 0, false, &.{})).?);
     const bias = [_]abi.Bias{.{ .token = 3, .bias = -100 }};
-    try testing.expectEqualStrings("logit_bias", abi.missing(.{ .penalties = true, .logprobs = true }, needs(.{ .logit_bias = &bias }, 0, false)).?);
-    try testing.expect(abi.missing(.{ .logit_bias = true }, needs(.{ .logit_bias = &bias }, 0, false)) == null);
-    try testing.expectEqualStrings("logprobs", abi.missing(.{ .penalties = true }, needs(.{}, 5, false)).?);
-    try testing.expectEqualStrings("prompt_logprobs", abi.missing(.{ .logprobs = true }, needs(.{}, 0, true)).?);
-    try testing.expect(abi.missing(.{ .logprobs = true, .penalties = true }, needs(.{ .presence_penalty = 0.5 }, 2, false)) == null);
+    try testing.expectEqualStrings("logit_bias", abi.missing(.{ .penalties = true, .logprobs = true }, needs(.{ .logit_bias = &bias }, 0, false, &.{})).?);
+    try testing.expect(abi.missing(.{ .logit_bias = true }, needs(.{ .logit_bias = &bias }, 0, false, &.{})) == null);
+    try testing.expectEqualStrings("logprobs", abi.missing(.{ .penalties = true }, needs(.{}, 5, false, &.{})).?);
+    try testing.expectEqualStrings("prompt_logprobs", abi.missing(.{ .logprobs = true }, needs(.{}, 0, true, &.{})).?);
+    try testing.expect(abi.missing(.{ .logprobs = true, .penalties = true }, needs(.{ .presence_penalty = 0.5 }, 2, false, &.{})) == null);
+    const img = [_]abi.Media{.{ .kind = .image, .at = 2, .width = 32, .height = 32, .data = .{}, .hash = 1 }};
+    try testing.expectEqualStrings("images", abi.missing(.{}, needs(plain, 0, false, &img)).?);
+    try testing.expect(abi.missing(.{ .images = true }, needs(plain, 0, false, &img)) == null);
 }
 
 test "missingCap: a GGUF engine accepts a grammar and ignores it, as it always has; the Neural Engine refuses it" {
@@ -202,6 +221,32 @@ test "missingCap: a GGUF engine accepts a grammar and ignores it, as it always h
     // Penalties and logprobs are served where declared: no 400 for what 26.10.3 answered.
     s.kind = .llama;
     try testing.expect(missingCap(&s, .{ .prompt_ids = &.{1}, .sampling = .{ .presence_penalty = 0.5, .frequency_penalty = 0.2 }, .eos_token_ids = &.{}, .max_tokens = 1, .logprobs_n = 2, .model = undefined }) == null);
+}
+
+test "submit: the request carries the slot's cache variant as its salt" {
+    const fake = @import("../../../testing/fake_engine.zig");
+    const Seen = struct {
+        var salt: u64 = 0;
+        fn submit(_: *anyopaque, _: u64, r: *const abi.Request, _: abi.Sink) callconv(.c) abi.Verdict {
+            salt = r.salt;
+            return abi.Verdict.refuse(.failed, "recorded");
+        }
+    };
+    var table = fake.own_thread;
+    table.submit = &Seen.submit;
+    var progress: @import("../../../host/registry/load_progress.zig").Progress = .{};
+    var gauges: served_mod.Gauges = .{};
+    var s: Served = .{ .gpa = testing.allocator, .kind = .splash, .table = &table, .handle = undefined, .info = undefined, .host = undefined, .progress = &progress, .gauges = &gauges, .metrics = null };
+    s.info.caps = .{};
+    var lm: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
+    lm.engine = &s;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: @import("../../../sdk/config/model.zig").ModelConfig = .{};
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, .{ .model = &lm, .prompt_ids = &.{ 5, 6 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .cache_group = 77 }, .dense);
+    defer slot.deinit();
+    try testing.expectError(error.EngineBusy, submit(slot, &s, &.{}));
+    try testing.expectEqual(@as(u64, 77), Seen.salt);
 }
 
 test "submit: the engine's events land in the slot from its thread — prefilled, the tokens, then the terminator; the request counts under its model" {
@@ -229,7 +274,7 @@ test "submit: the engine's events land in the slot from its thread — prefilled
     var cfg: ModelConfig = .{};
     const slot = try Slot.init(testing.allocator, testing.io, &cfg, .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 5 }, .dense);
     defer slot.deinit();
-    try submit(slot, &s);
+    try submit(slot, &s, &.{});
     var got: [8]u32 = undefined;
     var n: usize = 0;
     while (true) switch (slot.waitNext()) {

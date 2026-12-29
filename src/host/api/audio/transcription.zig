@@ -148,7 +148,7 @@ pub fn splitPoints(a: std.mem.Allocator, pcm: []const f32, max: usize) ![]usize 
 }
 
 /// A timed span of `Timeline.text`, in seconds, and its speaker.
-pub const Span = struct { start: f64, end: f64, lo: usize, hi: usize, speaker: u8 = 0 };
+pub const Span = struct { start: f64, end: f64, lo: usize, hi: usize, speaker: u8 = 0, confidence: ?f32 = null };
 
 /// Speaker activity at 10 ms over a whole clip: `speakers` probabilities a frame.
 pub const Activity = struct {
@@ -226,7 +226,11 @@ pub const Timeline = struct {
         const ss = segs orelse &.{};
         if (ss.len == 0) return self.segments.append(a, .{ .start = offset, .end = offset + duration, .lo = base, .hi = base + piece.len, .speaker = speaker });
         for (ss) |s| try self.segments.append(a, at(s, base, offset));
-        for (words orelse &.{}) |w| try self.words.append(a, at(w, base, offset));
+        for (words orelse &.{}) |w| {
+            var word = at(w, base, offset);
+            word.confidence = w.confidence;
+            try self.words.append(a, word);
+        }
     }
 
     /// OpenAI's `verbose_json`; `words` when the request asked for them.
@@ -248,23 +252,27 @@ pub const Timeline = struct {
             try out.append(a, '}');
         }
         try out.append(a, ']');
-        if (with_words) {
-            try out.appendSlice(a, ",\"words\":[");
-            for (self.words.items, 0..) |w, i| {
-                if (i > 0) try out.append(a, ',');
-                try out.appendSlice(a, "{\"word\":");
-                try chat.appendJsonString(a, &out, self.text.items[w.lo..w.hi]);
-                try out.print(a, ",\"start\":{d:.3},\"end\":{d:.3}}}", .{ w.start, w.end });
-            }
-            try out.append(a, ']');
-        }
+        if (with_words) try self.appendWords(a, &out);
         try out.append(a, '}');
         return out.toOwnedSlice(a);
     }
 
+    fn appendWords(self: *const Timeline, a: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        try out.appendSlice(a, ",\"words\":[");
+        for (self.words.items, 0..) |w, i| {
+            if (i > 0) try out.append(a, ',');
+            try out.appendSlice(a, "{\"word\":");
+            try chat.appendJsonString(a, out, self.text.items[w.lo..w.hi]);
+            try out.print(a, ",\"start\":{d:.3},\"end\":{d:.3}", .{ w.start, w.end });
+            if (w.confidence) |score| try out.print(a, ",\"confidence\":{d:.3}", .{score});
+            try out.append(a, '}');
+        }
+        try out.append(a, ']');
+    }
+
     /// OpenAI's `diarized_json`: the segments with their speakers, lettered in
     /// the order they first speak.
-    pub fn diarizedJson(self: *const Timeline, a: std.mem.Allocator, duration: f64) ![]u8 {
+    pub fn diarizedJson(self: *const Timeline, a: std.mem.Allocator, duration: f64, with_words: bool) ![]u8 {
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(a);
         try out.print(a, "{{\"task\":\"transcribe\",\"duration\":{d:.3},\"text\":", .{duration});
@@ -282,7 +290,9 @@ pub const Timeline = struct {
             try chat.appendJsonString(a, &out, self.text.items[s.lo..s.hi]);
             try out.print(a, ",\"speaker\":\"{c}\"}}", .{letters[s.speaker]});
         }
-        try out.appendSlice(a, "]}");
+        try out.append(a, ']');
+        if (with_words and self.words.items.len > 0 and self.words.items[0].confidence != null) try self.appendWords(a, &out);
+        try out.append(a, '}');
         return out.toOwnedSlice(a);
     }
 
@@ -557,7 +567,7 @@ test "Timeline renders diarized_json, its speakers lettered in the order they fi
     try tl.add(a, text, "English", 0, 2, &.{}, &segs, 0);
     // A piece without word times is one segment, its main speaker given.
     try tl.add(a, "Ciao", "Italian", 2, 1, null, null, 0);
-    const d = try tl.diarizedJson(a, 3);
+    const d = try tl.diarizedJson(a, 3, false);
     defer a.free(d);
     try testing.expectEqualStrings(
         \\{"task":"transcribe","duration":3.000,"text":"Hi. Hello. Bye. Ciao","segments":[{"type":"transcript.text.segment","id":"seg_001","start":0.000,"end":0.500,"text":"Hi.","speaker":"A"},{"type":"transcript.text.segment","id":"seg_002","start":0.600,"end":1.200,"text":"Hello.","speaker":"B"},{"type":"transcript.text.segment","id":"seg_003","start":1.300,"end":1.700,"text":"Bye.","speaker":"A"},{"type":"transcript.text.segment","id":"seg_004","start":2.000,"end":3.000,"text":"Ciao","speaker":"B"}]}
@@ -589,4 +599,35 @@ test "splitOutput separates the detected language from the transcript" {
     const silent = splitOutput("language None<asr_text>", null);
     try testing.expectEqualStrings("None", silent.language.?);
     try testing.expectEqualStrings("", silent.text);
+}
+
+test "acoustic confidence: timed words in both JSON formats, with the original segment and speaker" {
+    const a = testing.allocator;
+    var tl = Timeline{};
+    defer tl.deinit(a);
+    const words = [_]forced_align.Timed{
+        .{ .start_ms = 0, .end_ms = 320, .start = 0, .end = 3, .confidence = 0.875 },
+        .{ .start_ms = 320, .end_ms = 480, .start = 4, .end = 8, .confidence = 0 },
+    };
+    const segs = [_]forced_align.Segment{.{ .start_ms = 0, .end_ms = 480, .start = 0, .end = 8, .speaker = 3 }};
+    try tl.add(a, "Red fox.", "English", 2, 1, &words, &segs, 0);
+    const suffix =
+        \\,"words":[{"word":"Red","start":2.000,"end":2.320,"confidence":0.875},{"word":"fox.","start":2.320,"end":2.480,"confidence":0.000}]}
+    ;
+    const verbose = try tl.verboseJson(a, 3, true);
+    defer a.free(verbose);
+    try testing.expect(std.mem.endsWith(u8, verbose, suffix));
+    const diarized = try tl.diarizedJson(a, 3, true);
+    defer a.free(diarized);
+    const plain = try tl.diarizedJson(a, 3, false);
+    defer a.free(plain);
+    try testing.expectEqualStrings(
+        \\{"task":"transcribe","duration":3.000,"text":"Red fox.","segments":[{"type":"transcript.text.segment","id":"seg_001","start":2.000,"end":2.480,"text":"Red fox.","speaker":"A"}]}
+    , plain);
+    try testing.expectEqualStrings(plain[0 .. plain.len - 1], diarized[0 .. plain.len - 1]);
+    try testing.expectEqualStrings(suffix, diarized[plain.len - 1 ..]);
+    for (tl.words.items) |*w| w.confidence = null;
+    const unscored = try tl.diarizedJson(a, 3, true);
+    defer a.free(unscored);
+    try testing.expectEqualStrings(plain, unscored);
 }

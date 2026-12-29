@@ -16,6 +16,9 @@
 # one-time log flags and counters a unit keeps for its own lines
 ~(engaged|_logged|logged_|\.logged$|_warned|warned|late_fold_mu$|_once$|once_|\.Once$|announced$|_said$|tried$|_hits$|_calls$|launches$|_dispatches$|_evals$|_graphs$|_seeds$|_appends$|_allocs$|_grows$|_read$|_used(_\w+)?$|unmaps$|syncs$)
 
+# one log line per expert format CUDA's fused decode declines
+~^sdk\.blocks\.moe\.gather_qmv_rows\.declineFormat__func_\d+\.Once\.groups$
+
 # test and diagnostic overrides (never set in a server)
 ~(_override$|override$|_test_force$|disabled_for_test$|standin|qwen4_trace|Qwen4AttnProf|_prof_ns$|dsv4_trace|trace_\w+$|dtype_trace_seen$|_build_failed$|_obj$|decline_bits$|dump_\w+$)
 
@@ -27,6 +30,8 @@ engines.mlx.sampling.lazy.unseeded_draw_ctr
 
 # Named: device probes, load-time counters each unit logs itself, test-only state.
 engines.mlx.diag.profile.dispatch_probe_cached
+engines.mlx.cache.ssd.disk_tier.serialize_eval_count
+engines.mlx.cache.ssd.disk_tier.test_ssm_write_qsa_aux
 engines.mlx.kv.cache.KVCache.kv_cap_buf_grows
 sdk.weights.load.narrow_1d_cached
 sdk.weights.load.narrowed_1d
@@ -37,6 +42,7 @@ mlx.device.device_gen_cache
 mlx.device.nax_avail_cache
 mlx.device.device_cache
 mlx.ffi.cuda_cache
+sdk.blocks.embed_device.cached
 mlx.ffi.cuda_integrated_cache
 mlx.ffi.limited_unified_memory
 mlx.ffi.no_gpu_backend_cache
@@ -83,9 +89,9 @@ sdk.blocks.attention.sdpa.nax_sdpa_avail_cache
 sdk.blocks.attention.sparse_block.decode.zero_place_arr
 sdk.blocks.dit.w8a8.signs_cache
 sdk.blocks.gdn.decode.k1_cache
-sdk.blocks.gdn.decode.k1f_cache
 sdk.blocks.gdn.decode.k1p_cache
 sdk.blocks.gdn.decode.k1s_cache
+sdk.blocks.gdn.decode.k1s_rb_cache
 sdk.blocks.gdn.decode.k1tr_cache
 sdk.blocks.gdn.decode.k2_cache
 sdk.blocks.hc.hc_decode2.env_enabled
@@ -118,6 +124,8 @@ host.registry.memory_ceiling.wired_limit_bytes_cached
 sdk.spec.mtp.mtp.top32_final_cached
 sdk.spec.mtp.mtp.top32_partial_cached
 sdk.blocks.linear.verify_projection.verify_wide_configs
+sdk.blocks.moe.gather_qmm_nax.mm_configs
+sdk.blocks.rope.qk_norm_rope.qk_fused_fires
 # foreign quant layouts an outside plugin registers in its own dylib; a server unit holds an empty copy
 sdk.quant.foreign.registry
 
@@ -128,6 +136,8 @@ plugins.deepseek_v41.spec.markov.conf_seen
 plugins.deepseek_v41.spec.markov.conf_exact
 plugins.deepseek_v41.ablation.tap_tie
 
+# Stella's compile lock: only the plugin's own loads take it
+plugins.stella_gnm_motion.ane.compiling
 # Ming-TTS's fused Metal kernel + compiled activation caches (plugin-private, built once on first use)
 ~^plugins\.ming_tts\.fused\.(enabled_cache|k_\w+)$
 plugins.ming_tts.model.act_cls

@@ -24,50 +24,19 @@ class AppState: ObservableObject {
     private var scannedModels: [LocalModel] = []
 
     private let libraryRefresher = ModelLibraryRefresher()
+    private var repairingSelection = false
     @Published var selectedModelPath: String = "" {
         didSet {
             UserDefaults.standard.set(selectedModelPath, forKey: "selectedModelPath")
-            guard oldValue != selectedModelPath, !selectedModelPath.isEmpty else { return }
+            guard oldValue != selectedModelPath else { return }
+            server.chatGLP = nil
+            // Library refreshes must save the corrected selection without triggering a hot load or restart.
+            guard !repairingSelection, !selectedModelPath.isEmpty else { return }
             // The drafter follows the model: the server reads its `drafter`
             // entry in model-settings.json at every load, hot switch included.
             switch Self.modelSwitchAction(forStatus: server.status, path: selectedModelPath) {
             case .hotSwitch(let id):
-                let mgr = server
-                // Tracked so `useModelAndAwaitReady` can await this exact
-                // switch — hot-switch never moves `server.status` off
-                // `.running` (the process itself never restarts), so
-                // polling status alone can't tell "old model still
-                // resident" from "new model resident".
-                // The pill names this model and spins while the load runs: a
-                // hot switch never moves `server.status` off `.running` and
-                // `chatModelInfo` keeps reporting the OLD model until the new
-                // one is resident, so without this a big checkpoint loads for a
-                // minute under the previous model's name and a green dot.
-                // Generation-tagged: a replaced task keeps running (nothing
-                // cancels it), and an unconditional clear in ITS defer would
-                // wipe the flag while a NEWER switch is still loading — the
-                // spinner vanishes and the pill goes back to the old model,
-                // the exact symptom this flag exists to fix. A path compare
-                // isn't enough (switch A→B→A: the stale A task's path matches
-                // the new flag), so only the LATEST switch's task clears it.
-                modelSwitchGeneration += 1
-                let generation = modelSwitchGeneration
-                loadingModelPath = selectedModelPath
-                pendingModelLoadTask = Task { @MainActor in
-                    defer { if self.modelSwitchGeneration == generation { self.loadingModelPath = nil } }
-                    do {
-                        _ = try await mgr.loadModel(id: id, setDefault: true)
-                    } catch {
-                        // Register-by-path failed (unsupported arch, partial
-                        // download) or the load 503'd (memory) — a full
-                        // restart with only the new model is the net.
-                        // A later switch, or a remote pick since, owns the server now.
-                        guard self.modelSwitchGeneration == generation, mgr.lanChatModelId == nil else { return }
-                        print("[AppState] hot-switch failed (\(error)) — falling back to restart")
-                        mgr.stop()
-                        mgr.start(modelPath: self.selectedModelPath, options: self.serverOptions)
-                    }
-                }
+                hotSwitchRunningServer(to: id)
             case .restart:
                 // A restart moves `server.status`, so `ChatServerStartControl`
                 // already reports it — this flag is only for the switch that
@@ -79,6 +48,38 @@ class AppState: ObservableObject {
             case .leaveStopped:
                 pendingModelLoadTask = nil
                 loadingModelPath = nil
+            }
+        }
+    }
+
+    /// Hot-load `path` into an already-running server as its default chat model,
+    /// falling back to a full restart if `/v1/load-model` fails.
+    private func hotSwitchRunningServer(to path: String) {
+        let mgr = server
+        // Tracked so `useModelAndAwaitReady` can await this exact switch: a
+        // hot-switch never moves `server.status` off `.running` and
+        // `chatModelInfo` keeps reporting the old model until the new one is
+        // resident, so `loadingModelPath` names and spins the pill while it loads.
+        // Generation-tagged because a replaced task keeps running (nothing
+        // cancels it) and an unconditional clear in its defer would wipe the
+        // flag while a newer switch is still loading. A path compare is not
+        // enough (A -> B -> A: the stale A task's path matches the new flag),
+        // so only the latest switch's task clears it or falls back to restart.
+        modelSwitchGeneration += 1
+        let generation = modelSwitchGeneration
+        loadingModelPath = path
+        pendingModelLoadTask = Task { @MainActor in
+            defer { if self.modelSwitchGeneration == generation { self.loadingModelPath = nil } }
+            do {
+                _ = try await mgr.loadModel(id: path, setDefault: true)
+            } catch {
+                // Register-by-path failed or the load 503'd: fall back to a
+                // full restart unless a later switch or remote pick took over.
+                guard self.modelSwitchGeneration == generation, mgr.lanChatModelId == nil,
+                      self.selectedModelPath == path else { return }
+                print("[AppState] hot-switch failed (\(error)) — falling back to restart")
+                mgr.stop()
+                mgr.start(modelPath: self.selectedModelPath, options: self.serverOptions)
             }
         }
     }
@@ -294,6 +295,9 @@ class AppState: ObservableObject {
     @Published var serverOptions: ServerOptions {
         didSet {
             serverOptions.save()
+            if oldValue.dictation != serverOptions.dictation {
+                systemDictation.configure(serverOptions.dictation)
+            }
             clusterWorker.reconcile(serverOptions)
             // Reconcile the Telegram bridge whenever options change (cheap no-op
             // unless the bot token / enabled flag actually moved).
@@ -334,15 +338,33 @@ class AppState: ObservableObject {
     /// `telegramBridge`.
     let updates = UpdateChecker()
 
-    /// ⌃Space Spotlight-style prompt panel (tray toggle under Voice).
-    /// Registration follows the toggle live; also applied once at launch
-    /// (didSet doesn't fire for the init assignment).
-    @Published var quickLauncherEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(quickLauncherEnabled, forKey: "quickLauncherEnabled")
-            quickLauncher.setEnabled(quickLauncherEnabled)
+    @Published private(set) var quickLauncherEnabled = false
+    lazy var shortcutNotice = ShortcutHUD()
+
+    func setQuickLauncherEnabled(_ enabled: Bool, interactive: Bool = true) {
+        guard enabled != quickLauncherEnabled else { return }
+        if enabled {
+            let key = ShortcutChord.launcher
+            let system = ShortcutChord.systemShortcuts
+            let approved = ShortcutOwner.launcher.approval(for: key, other: activeDictationShortcut, system: system, interactive: interactive)
+            let conflict = key.activate(other: activeDictationShortcut, system: system, approved: approved,
+                                        available: key.availableForRegistration) {
+                quickLauncher.setEnabled(true)
+            }
+            // A refusal leaves the saved choice alone, so a launch that loses the chord retries next time.
+            if let conflict {
+                showShortcutConflict(conflict, dictation: false)
+                quickLauncherEnabled = false
+                return
+            }
+            ShortcutOwner.launcher.saveApproval(approved)
+        } else {
+            quickLauncher.setEnabled(false)
         }
+        quickLauncherEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "quickLauncherEnabled")
     }
+
     /// "Open the chat window" for callers that can't reach SwiftUI's
     /// `openWindow`: the quick launcher's "Open in chat" (a non-activating
     /// NSPanel) and the launch path. The menu-bar label observes it — the label
@@ -399,6 +421,11 @@ class AppState: ObservableObject {
         pendingChatOpenTick += 1
     }
 
+    var chatModelTag: String {
+        ChatModelSelection.tag(localPath: server.chatGLP?.tag ?? selectedModelPath,
+                               lanChatModelId: server.lanChatModelId)
+    }
+
     /// Apply a `ChatModelSelection` tag — what picking a model MEANS, in one
     /// place. The tray, the composer's pill and the ⌘L palette all call this:
     /// each had its own copy of "clear the LAN id, then set the path", which is
@@ -406,8 +433,15 @@ class AppState: ObservableObject {
     func applyChatModelPick(_ tag: String) {
         switch ChatModelSelection.action(for: tag) {
         case .selectLan(let id):
+            server.chatGLP = nil
             selectLanModel(id)
+        case .selectGLP(let path):
+            guard let variant = localModels.first(where: { $0.path == path })?.glpVariant(in: server.allModels) else { return }
+            server.lanChatModelId = nil
+            selectedModelPath = path
+            server.chatGLP = variant
         case .selectLocal(let path):
+            server.chatGLP = nil
             // Picking a local model always clears the LAN choice, or the chat
             // keeps being answered by the other Mac.
             server.lanChatModelId = nil
@@ -575,6 +609,7 @@ class AppState: ObservableObject {
 
     /// Owns the global hotkey + floating panel. App-level like the voice
     /// controller so it works with every window closed.
+    lazy var systemDictation = SystemDictation(app: self)
     lazy var quickLauncher = QuickLauncherController(appState: self)
 
     /// The single generation engine shared by the text chat window and the voice
@@ -646,12 +681,12 @@ class AppState: ObservableObject {
             opts.save()
         }
         opts.migrateLegacyPrefixCacheMem()
+        opts.migrateLegacyHostDefault()
         opts.save()
         self.serverOptions = opts
         self.mcpMode = UserDefaults.standard.bool(forKey: "mcpMode")
         self.defaultAgentId = UserDefaults.standard.string(forKey: "defaultAgentId")
             .flatMap(UUID.init(uuidString:))
-        self.quickLauncherEnabled = UserDefaults.standard.bool(forKey: "quickLauncherEnabled")
         clusterWorker.reconcile(opts)
         server.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -665,6 +700,11 @@ class AppState: ObservableObject {
                 self.localModels = marked
                 self.repairModelSelection()
             }
+            .store(in: &cancellables)
+        // A model on MLX only for want of its Splash draft asks once. A turn later: the alert is modal.
+        server.$allModels
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] rows in self?.offerSplashDraft(rows: rows) }
             .store(in: &cancellables)
         // Same forwarding for the agent store: the chat chip and the tray picker
         // observe AppState, not the store, so a newly created or renamed agent
@@ -690,6 +730,20 @@ class AppState: ObservableObject {
             }
         }
         loadChatHistory()
+        // Edits, revision picks, toggles and folder picks write `chatSessions` without saving:
+        // save once any change settles (the store writes only what differs), so a crash keeps it.
+        $chatSessions.dropFirst()
+            .debounce(for: .seconds(1), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.saveChatHistory() }
+            .store(in: &cancellables)
+        // A quit mid-turn ends it as Stop does, and keeps the transcript.
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+                                               object: nil, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.chatEngine.stop()
+                self?.saveChatHistory()
+            }
+        }
         // Start background task scheduling (catch-up + timer arming). Notifications
         // route back here to resume paused runs / deep-link into the Tasks window.
         TaskNotifier.shared.appState = self
@@ -709,12 +763,13 @@ class AppState: ObservableObject {
                                       network: serverOptions.sandbox.network)
 
         // And the quick launcher's global ⌃Space hotkey.
-        if quickLauncherEnabled { quickLauncher.setEnabled(true) }
+        setQuickLauncherEnabled(UserDefaults.standard.bool(forKey: "quickLauncherEnabled"), interactive: false)
 
         // The tray transcript starts with the camera, stops after a silence and
         // picks up a recording left behind, without the tray open.
         TrayTranscript.shared.attach(self)
         VoiceASR.app = self
+        if serverOptions.dictation.enabled { setDictationEnabled(true, interactive: false) }
 
         // The app-level agent's voice, applied once at launch (didSet doesn't
         // fire for the init assignment above). Everything else it owns is
@@ -869,6 +924,14 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Awaited variant for polling loops so a scan slower than the poll interval finishes
+    /// and publishes before the next tick starts.
+    func refreshModelsAndWait() async {
+        await libraryRefresher.refreshAndWait(inputs: downloads.scanInputs()) { [weak self] models in
+            self?.adoptDiscoveredModels(models)
+        }
+    }
+
     private func adoptDiscoveredModels(_ models: [LocalModel]) {
         scannedModels = models
         localModels = LocalModel.withServedModalities(models, rows: server.allModels)
@@ -881,11 +944,14 @@ class AppState: ObservableObject {
     /// invalid. Drafters and media / non-chat models never get auto-picked —
     /// they aren't loadable as the primary chat model (must match the tray
     /// picker's filter, or the selection points at a hidden row).
-    private func repairModelSelection() {
+    func repairModelSelection() {
         let baseModels = localModels.filter { $0.isChatPickable }
         let repaired = reconciledModelSelection(current: selectedModelPath,
                                                 pickablePaths: baseModels.map(\.path))
-        if repaired != selectedModelPath { selectedModelPath = repaired }
+        guard repaired != selectedModelPath else { return }
+        repairingSelection = true
+        defer { repairingSelection = false }
+        selectedModelPath = repaired
     }
 
     // MARK: - Drafter migration
@@ -912,51 +978,175 @@ class AppState: ObservableObject {
     }
 
     /// What `useModelAndAwaitReady` must do once `selectedModelPath`'s
-    /// `didSet` has run, given the server's status BEFORE that assignment.
+    /// `didSet` has run, given the server's state BEFORE that assignment.
     /// Pure so the branch is unit-tested without a real `ServerManager`.
     enum UseModelStartAction: Equatable {
-        /// `didSet` only reacts to `.running`/`.starting` — nothing was
-        /// kicked off, so the caller must start the server itself.
+        /// `didSet` leaves stopped/errored servers alone, so start explicitly.
         case startExplicitly
-        /// `didSet` already kicked off a hot-switch or restart as a
-        /// fire-and-forget task — the caller just waits for it.
+        /// `didSet` skipped because `selectedModelPath` already equalled `targetPath`,
+        /// yet `targetPath` is not resident on the running or headless-booting server.
+        case hotLoad
+        /// `didSet` already kicked off a hot-switch or restart, or `targetPath`
+        /// is already loaded/loading on the server.
         case awaitPendingSwitch
     }
 
-    nonisolated static func useModelStartAction(forStatusBefore status: ServerStatus) -> UseModelStartAction {
+    nonisolated static func useModelStartAction(
+        forStatusBefore status: ServerStatus,
+        selectedBefore: String,
+        targetPath: String,
+        rows: [ModelInfo],
+        launchedModelPath: String,
+        loadingModelPath: String? = nil
+    ) -> UseModelStartAction {
+        let sameLaunched = !launchedModelPath.isEmpty
+            && ServerManager.launchModelPath(launchedModelPath) == ServerManager.launchModelPath(targetPath)
         switch status {
-        case .stopped, .error: return .startExplicitly
-        case .running, .starting: return .awaitPendingSwitch
+        case .stopped, .error:
+            return .startExplicitly
+        case .running:
+            guard !targetPath.isEmpty, selectedBefore == targetPath else { return .awaitPendingSwitch }
+            if loadingModelPath == targetPath { return .awaitPendingSwitch }
+            if let served = ModelUseState.servedRow(for: targetPath, in: rows) {
+                if served.state == "loading" { return .awaitPendingSwitch }
+                return served.loaded ? .awaitPendingSwitch : .hotLoad
+            }
+            return sameLaunched ? .awaitPendingSwitch : .hotLoad
+        case .starting:
+            guard !targetPath.isEmpty, selectedBefore == targetPath else { return .awaitPendingSwitch }
+            if loadingModelPath == targetPath { return .awaitPendingSwitch }
+            return sameLaunched ? .awaitPendingSwitch : .hotLoad
         }
+    }
+
+    /// Re-decision after awaiting a `.starting` boot before issuing a hot-load:
+    /// returns `nil` when the server is no longer running or a newer selection /
+    /// LAN pick took over.
+    nonisolated static func useModelPostBootAction(
+        status: ServerStatus,
+        selectedPath: String,
+        targetPath: String,
+        lanChatModelId: String?,
+        rows: [ModelInfo],
+        launchedModelPath: String,
+        loadingModelPath: String?
+    ) -> UseModelStartAction? {
+        guard status == .running, selectedPath == targetPath, lanChatModelId == nil else { return nil }
+        return useModelStartAction(
+            forStatusBefore: status,
+            selectedBefore: selectedPath,
+            targetPath: targetPath,
+            rows: rows,
+            launchedModelPath: launchedModelPath,
+            loadingModelPath: loadingModelPath
+        )
     }
 
     /// Backs the Model Browser's "Use" button: select `path`, make the server
     /// actually serve it (starting it if stopped, hot-switching/restarting if
-    /// already running — same logic `selectedModelPath`'s `didSet` always
-    /// ran, just now awaitable), and return once it's ready. The caller opens
-    /// the Chat window on `true` — a click should end in a ready-to-chat
-    /// server, not just a selection the user then has to start by hand.
-    /// Returns `false` on failure/timeout (mirrors the existing tray/gen-pane
-    /// "start and wait" error handling — the caller just skips opening chat;
-    /// `server.status` already surfaces the failure elsewhere).
+    /// already running, or hot-loading when already selected but unloaded), and
+    /// return once it's ready. Returns `false` on failure/timeout.
     @MainActor
     @discardableResult
     func useModelAndAwaitReady(atPath path: String) async -> Bool {
+        guard !path.isEmpty else { return false }
         let statusBefore = server.status
-        selectedModelPath = path
-        switch Self.useModelStartAction(forStatusBefore: statusBefore) {
+        let selectedBefore = selectedModelPath
+        var action = Self.useModelStartAction(
+            forStatusBefore: statusBefore,
+            selectedBefore: selectedBefore,
+            targetPath: path,
+            rows: server.allModels,
+            launchedModelPath: server.currentModelPath,
+            loadingModelPath: loadingModelPath
+        )
+        applyChatModelPick(ChatModelSelection.tag(localPath: path, lanChatModelId: nil))
+        if action == .hotLoad, statusBefore == .starting {
+            do { try await server.waitUntilRunning(timeout: 240) }
+            catch { return false }
+            guard let postBoot = Self.useModelPostBootAction(
+                status: server.status,
+                selectedPath: selectedModelPath,
+                targetPath: path,
+                lanChatModelId: server.lanChatModelId,
+                rows: server.allModels,
+                launchedModelPath: server.currentModelPath,
+                loadingModelPath: loadingModelPath
+            ) else { return false }
+            action = postBoot
+        }
+        switch action {
         case .startExplicitly:
             server.start(modelPath: path, options: serverOptions)
+        case .hotLoad:
+            hotSwitchRunningServer(to: path)
+            await pendingModelLoadTask?.value
         case .awaitPendingSwitch:
-            // Wait before checking `waitUntilRunning` below (a no-op if the
-            // hot-switch left status at `.running` the whole time).
             await pendingModelLoadTask?.value
         }
         do {
             try await server.waitUntilRunning(timeout: 240)
-            return true
+            return selectedModelPath == path && server.lanChatModelId == nil
         } catch {
             return false
+        }
+    }
+
+    // MARK: - Splash draft
+
+    /// The question and the download; tests stand in for both.
+    var askForSplashDraft: @MainActor (String, SplashDraftOffer) -> Bool = { SplashDraftOffer.ask(model: $0, offer: $1) }
+    lazy var fetchSplashDraft: @MainActor (DrafterGem, @escaping @MainActor (Bool) -> Void) -> Void = { [unowned self] gem, done in
+        self.downloads.startGem(gem, modelDir: "", onFinish: done)
+    }
+    static let declinedSplashDraftsKey = "declinedSplashDrafts"
+    /// Asked this run, so a row still lacking its draft (downloading, or the download failed) does not ask again.
+    private var askedSplashDrafts: Set<String> = []
+
+    /// "Keep MLX" is remembered per model.
+    func offerSplashDraft(rows: [ModelInfo]) {
+        let declined = Set(UserDefaults.standard.stringArray(forKey: Self.declinedSplashDraftsKey) ?? [])
+        guard let row = SplashDraftOffer.row(toAskAbout: rows, skipping: declined.union(askedSplashDrafts)),
+              let offer = row.splashDraft, !downloads.isFetchingGem(offer.gem) else { return }
+        askedSplashDrafts.insert(row.name)
+        guard askForSplashDraft(row.name, offer) else {
+            UserDefaults.standard.set(declined.union([row.name]).sorted(), forKey: Self.declinedSplashDraftsKey)
+            return
+        }
+        fetchSplashDraft(offer.gem) { [weak self] ok in
+            if ok { Task { await self?.reloadOntoSplash(row.name) } }
+        }
+    }
+
+    /// What a reload onto Splash takes for the model the server calls `name`.
+    func splashReload(_ name: String) -> (plan: ModelSettingsApply.Plan, path: String) {
+        let rows = server.allModels
+        let path = localModels.first { ModelSettingsApply.row(for: $0.path, name: $0.name, in: rows)?.name == name }?.path ?? name
+        return (ModelSettingsApply.plan(serverRunning: server.status == .running,
+                                        loaded: rows.first { $0.name == name }?.loaded ?? false,
+                                        isStartupModel: server.currentModelPath == path), path)
+    }
+
+    /// The server picks an engine at load, so a resident model is loaded again, once no reply is being written.
+    private func reloadOntoSplash(_ name: String) async {
+        for await busy in chatEngine.$isGenerating.values where !busy { break }
+        let (plan, path) = splashReload(name)
+        try? await apply(plan, resident: name, path: path)
+    }
+
+    /// Make a change to what a load reads take effect, as `ModelSettingsApply.plan` decided.
+    func apply(_ plan: ModelSettingsApply.Plan, resident: String, path: String) async throws {
+        switch plan {
+        case .saveOnly:
+            break
+        case .refresh:
+            await server.refreshModels()
+        case .restart:
+            server.stop()
+            server.start(modelPath: selectedModelPath, options: serverOptions)
+        case .reload:
+            try await server.unloadModel(id: resident)
+            _ = try await server.loadModel(id: path, setDefault: path == selectedModelPath)
         }
     }
 

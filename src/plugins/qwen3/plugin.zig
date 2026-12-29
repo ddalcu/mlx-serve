@@ -16,6 +16,7 @@ const streamed = @import("../../sdk/weights/streamed.zig");
 const QuantParams = @import("../../sdk/quant/params.zig").QuantParams;
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
 const ld = @import("load.zig");
+const embedding = @import("embedding.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const scaled = @import("../../sdk/blocks/rope/scaled.zig");
 pub const config = @import("config.zig");
@@ -185,6 +186,7 @@ fn norm(m: *Loaded, r: *ld.Reader, comptime leaf: []const u8, i: usize) !Array {
 
 fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config) !void {
     const d = &m.body.dense;
+    const join_gate_up = embedding.eligible(r, c);
     d.layers = try gpa.alloc(Dense.Layer, c.span.count);
     const freqs = try ropeFreqs(m, c);
     const hidden = c.hidden_size;
@@ -196,11 +198,13 @@ fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config) !void {
         var k = try r.proj(try r.name(&nb, "layers.{d}.self_attn.k_proj", .{i}), hidden);
         var v = try r.proj(try r.name(&nb, "layers.{d}.self_attn.v_proj", .{i}), hidden);
         const o = try r.proj(try r.name(&nb, "layers.{d}.self_attn.o_proj", .{i}), q_rows);
-        var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
-        var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
+        var gate = if (join_gate_up) Linear{} else try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
+        var up = if (join_gate_up) Linear{} else try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
         const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
         const qkv = if (q.s.ctx != null) try ld.join(r, &m.owned, &.{ &q, &k, &v }) else b.linear.Joined{};
-        const gu = if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
+        const gu = if (join_gate_up)
+            try embedding.join(r, &m.owned, i)
+        else if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
         for ([_]Linear{ q, k, v, o, gate, up, down }) |l| try m.owned.linear(l);
         L.* = .{
             .input_norm = try norm(m, r, "input_layernorm.weight", i),

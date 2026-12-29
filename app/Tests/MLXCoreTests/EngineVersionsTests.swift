@@ -34,6 +34,8 @@ final class EngineVersionsTests: XCTestCase {
         XCTAssertFalse(EngineVersions.explainer("nax").isEmpty)
         XCTAssertEqual(EngineVersions.displayLabel("mlx"), "MLX")
         XCTAssertEqual(EngineVersions.displayLabel("gguf"), "GGUF format")
+        XCTAssertEqual(EngineVersions.displayLabel("splash"), "Splash")
+        XCTAssertFalse(EngineVersions.explainer("splash").isEmpty)
         // Unknown names fall back to the raw token, never crash.
         XCTAssertEqual(EngineVersions.displayLabel("future-engine"), "future-engine")
         XCTAssertEqual(EngineVersions.explainer("future-engine"), "")

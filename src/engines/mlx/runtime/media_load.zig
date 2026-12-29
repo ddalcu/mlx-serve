@@ -3,6 +3,7 @@
 const mlx = @import("../../../mlx/ffi.zig");
 const gen_mod = @import("../../../host/media_jobs/gen.zig");
 const log = @import("../../../sdk/util/log.zig");
+const system = @import("../../../sdk/util/system.zig");
 const served = @import("../../../host/media_jobs/plugin/served.zig");
 const plugin_engine = @import("../../../host/media_jobs/plugin/engine.zig");
 
@@ -11,6 +12,7 @@ const Scheduler = @import("../scheduler.zig").Scheduler;
 const mediaBill = @import("preflight.zig").mediaBill;
 const genLoadResidentBytes = @import("preflight.zig").genLoadResidentBytes;
 const availForLoad = @import("preflight.zig").availForLoad;
+const yieldForLoad = @import("../cache/budget.zig").yieldForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
@@ -29,7 +31,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
     // bill is per-BACKEND: a staged-residency model (minimax_h3 frees its text
     // encoder before the DiT loads) is billed its true peak, not the sum of
     // every safetensors in the dir, which refused loads that would have worked.
-    if (!scheduler_mod.skip_mem_preflight) {
+    if (!scheduler_mod.globals().skip_mem_preflight) {
         // The stub config's model_type is a MODALITY static ("AudioVideo" for
         // every video backend — the per-modality-vs-per-backend class), so the
         // per-BACKEND residency estimate must re-peek the dir's actual type,
@@ -39,9 +41,9 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         defer if (peeked) |p| sch.allocator.free(p);
         const backend_type = peeked orelse params.config.model_type;
         const peak = gen_mod.estimatePeakResidentBytes(sch.io, params.model_dir, backend_type);
-        const cuda = mlx.cudaAvailable();
-        const bill = mediaBill(peak, if (cuda) gen_mod.sumSafetensorsAt(sch.io, params.model_dir) else 0, cuda);
-        const avail = availForLoad(sch.io, bill.ram);
+        const page = mlx.weightsPage();
+        const bill = mediaBill(peak, if (page) gen_mod.sumSafetensorsAt(sch.io, params.model_dir) else 0, page);
+        const avail = availForLoad(sch.registry, sch.io, bill.ram);
         const gb = 1024.0 * 1024.0 * 1024.0;
         log.info("[preflight] media peak ~{d:.2} GB (staged residency), available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(peak)) / gb,
@@ -58,6 +60,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         if (bill.gpu > 0) {
             var active: usize = 0;
             _ = mlx.mlx_get_active_memory(&active);
+            if (yieldForLoad(sch, active +| bill.gpu -| mlx.maxRecommendedWorkingSet()) > 0) _ = mlx.mlx_get_active_memory(&active);
             const gpu_free = mlx.maxRecommendedWorkingSet() -| active;
             log.info("[preflight] media working set ~{d:.2} GB on the GPU, {d:.2} GB free\n", .{
                 @as(f64, @floatFromInt(bill.gpu)) / gb,
@@ -82,6 +85,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         log.err("[gen] no media plugin claims the {s} pack at {s}\n", .{ @tagName(modality), params.model_dir });
         return error.UnsupportedMediaPack;
     };
+    const active_before = if (mlx.cudaAvailable()) system.memoryNow().active else 0;
     entry.media_plugin = try plugin_engine.Engine.load(sch.io, sch.allocator, params.model_dir, t, mlx.mlx_default_gpu_stream_new());
 
     // Install stub CPU state (infallible from here).
@@ -121,6 +125,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
     sch.registry.mutex.lockUncancelable(sch.io);
     sch.registry.markReadyLocked(entry, bytes_resident);
     sch.registry.mutex.unlock(sch.io);
+    if (mlx.cudaAvailable()) sch.registry.noteMediaBytes(sch.io, entry, active_before, system.memoryNow().active);
 
     sch.current_model = entry;
     sch.xfm = null;

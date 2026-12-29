@@ -41,6 +41,22 @@ final class ApprovalPolicyTests: XCTestCase {
         }
     }
 
+    // MARK: browse — only looking at a page is read-only
+
+    func testBrowseActionsThatActOnThePageAsk() {
+        for action in ["click", "executeJS"] {
+            for autonomy in [TaskAutonomy.readOnly, .workspace] {
+                guard case .ask = decide("browse", autonomy, args: ["action": action]) else {
+                    return XCTFail("\(autonomy) should ask before browse \(action)")
+                }
+            }
+            XCTAssertEqual(decide("browse", .fullAuto, args: ["action": action]), .allow)
+        }
+        for action in ["navigate", "readText", "readHTML", "extractText", "screenshot", "getInfo", "show"] {
+            XCTAssertEqual(decide("browse", .readOnly, args: ["action": action]), .allow, action)
+        }
+    }
+
     // MARK: workspace — confined writes auto, escapes + shell ask
 
     func testWorkspaceAllowsReads() {

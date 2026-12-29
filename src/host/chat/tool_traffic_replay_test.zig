@@ -106,7 +106,7 @@ test "sharded: tool traffic replay: captured agent traffic survives parse + sche
 
         // Mirror the server exactly: normalize → parse → (bare-JSON inference is
         // schema-dependent and skipped here) → coerce.
-        const normalized = try chat.normalizeEmbeddedThinkBlocks(testing.allocator, raw);
+        const normalized = try chat.normalizeEmbeddedThinkBlocks(testing.allocator, raw, null);
         defer if (normalized) |n| testing.allocator.free(n);
         const text: []const u8 = normalized orelse raw;
 

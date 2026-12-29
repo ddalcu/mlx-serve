@@ -28,9 +28,14 @@ enum AppType {
         (.caption2,    10, 11),
     ]
 
-    /// The point size a step renders at.
+    /// The point size a step renders at, at the user's interface size.
     static func pointSize(for style: Font.TextStyle) -> CGFloat {
-        table.first { $0.style == style }?.pointSize ?? floor
+        scaled(table.first { $0.style == style }?.pointSize ?? floor, by: InterfaceTextScale.shared.size)
+    }
+
+    /// A step at an interface size: whole points, never under `floor`.
+    static func scaled(_ base: CGFloat, by size: InterfaceTextSize) -> CGFloat {
+        max(floor, (base * size.factor).rounded())
     }
 
     /// May the app render text at this size? Whole points, never under `floor`.

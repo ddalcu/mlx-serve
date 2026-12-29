@@ -9,17 +9,17 @@
 //!   * minLength / maxLength
 //!   * minItems / maxItems
 //!   * minimum / maximum / exclusiveMinimum / exclusiveMaximum
-//!   * pattern (regex; see regex.zig)
+//!   * pattern: accepted, never enforced (the model reads it in the prompt)
 //!   * $ref to a local JSON pointer (`#`, `#/$defs/Name`, `#/definitions/Name`),
 //!     recursive refs included; any other ref stays `any`
 //!
-//! Strict OpenAI mode: when `additionalProperties` is unspecified, defaults to `false`.
+//! Strict OpenAI mode: when `additionalProperties` is unspecified, it defaults to `false`, except
+//! for an object with no `properties` at all, which takes any.
 //!
-//! A `Schema` owns an arena allocator; freeing the schema frees every node, string,
-//! property name, and compiled regex in one shot.
+//! A `Schema` owns an arena allocator; freeing the schema frees every node, string
+//! and property name in one shot.
 
 const std = @import("std");
-const regex = @import("../tokenizer/regex.zig");
 
 pub const Kind = enum {
     any,
@@ -46,7 +46,6 @@ pub const Node = struct {
     // string
     str_min_len: ?u32 = null,
     str_max_len: ?u32 = null,
-    str_pattern: ?*const regex.Nfa = null,
 
     // number / integer
     num_min: ?f64 = null,
@@ -64,7 +63,7 @@ pub const Node = struct {
     obj_additional: bool = false,
 
     // enum / const
-    enum_values: []const EnumValue = &.{},
+    enum_values: []const EnumValue = &.{}, // sorted by `json`
 
     // any_of (and one_of)
     any_of_options: []const *const Node = &.{},
@@ -90,7 +89,6 @@ pub const ParseError = error{
     InvalidSchema,
     UnsupportedConstruct,
     OutOfMemory,
-    InvalidPattern,
 };
 
 /// Parse a `std.json.Value` into a `Schema`. The returned schema owns its memory.
@@ -256,16 +254,10 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
             .num_excl_max = readF64(obj, "exclusiveMaximum"),
         };
     } else if (std.mem.eql(u8, t, "string")) {
-        var pattern_nfa: ?*const regex.Nfa = null;
-        if (obj.get("pattern")) |pv| {
-            if (pv != .string) return error.InvalidSchema;
-            pattern_nfa = regex.compile(arena, pv.string) catch return error.InvalidPattern;
-        }
         node.* = .{
             .kind = .string,
             .str_min_len = readU32(obj, "minLength"),
             .str_max_len = readU32(obj, "maxLength"),
-            .str_pattern = pattern_nfa,
         };
     } else if (std.mem.eql(u8, t, "array")) {
         var items_node: ?*const Node = null;
@@ -281,18 +273,18 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
             .arr_max_items = readU32(obj, "maxItems"),
         };
     } else if (std.mem.eql(u8, t, "object")) {
-        // additionalProperties defaults to `false` (OpenAI strict semantics).
-        var additional: bool = false;
-        if (obj.get("additionalProperties")) |ap| {
-            if (ap == .bool) additional = ap.bool
-            // `additionalProperties: <schema>` would constrain extra keys; we don't
-            // model that yet, so treat any non-bool form as "allow any extra".
-            else additional = true;
-        }
         const props = if (obj.get("properties")) |pv|
             try parseProperties(ctx, pv, obj.get("required"))
         else
             &[_]Property{};
+        // additionalProperties defaults to `false` (OpenAI strict semantics). A bare
+        // `{"type":"object"}` is the exception: closed, it could only ever be `{}`.
+        var additional = obj.get("properties") == null;
+        if (obj.get("additionalProperties")) |ap| {
+            // `additionalProperties: <schema>` would constrain extra keys; we don't
+            // model that yet, so treat any non-bool form as "allow any extra".
+            additional = ap != .bool or ap.bool;
+        }
         node.* = .{
             .kind = .object,
             .obj_properties = props,
@@ -346,11 +338,16 @@ fn lessThanProperty(_: void, a: Property, b: Property) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
+fn lessThanEnumValue(_: void, a: EnumValue, b: EnumValue) bool {
+    return std.mem.lessThan(u8, a.json, b.json);
+}
+
 fn makeEnumValues(arena: std.mem.Allocator, items: []const std.json.Value) ParseError![]EnumValue {
     var out = try arena.alloc(EnumValue, items.len);
     for (items, 0..) |v, i| {
         out[i] = .{ .json = try canonicalJson(arena, v) };
     }
+    std.mem.sort(EnumValue, out, {}, lessThanEnumValue);
     return out;
 }
 
@@ -469,7 +466,7 @@ test "parse simple object schema with required" {
 }
 
 test "additionalProperties defaults to false (OpenAI strict)" {
-    var s = try parseStr(testing.allocator, "{\"type\":\"object\"}");
+    var s = try parseStr(testing.allocator, "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}}}");
     defer s.deinit();
     try testing.expect(!s.root.obj_additional);
 }
@@ -507,11 +504,11 @@ test "enum values render to canonical JSON" {
     defer s.deinit();
     try testing.expectEqual(Kind.enum_, s.root.kind);
     try testing.expectEqual(@as(usize, 5), s.root.enum_values.len);
-    try testing.expectEqualStrings("\"text\"", s.root.enum_values[0].json);
-    try testing.expectEqualStrings("\"cruise_cards\"", s.root.enum_values[1].json);
+    try testing.expectEqualStrings("\"cruise_cards\"", s.root.enum_values[0].json);
+    try testing.expectEqualStrings("\"text\"", s.root.enum_values[1].json);
     try testing.expectEqualStrings("42", s.root.enum_values[2].json);
-    try testing.expectEqualStrings("true", s.root.enum_values[3].json);
-    try testing.expectEqualStrings("null", s.root.enum_values[4].json);
+    try testing.expectEqualStrings("null", s.root.enum_values[3].json);
+    try testing.expectEqualStrings("true", s.root.enum_values[4].json);
 }
 
 test "const collapses to single-element enum" {
@@ -653,4 +650,10 @@ test "a $ref chain that never reaches a schema relaxes to any" {
     );
     defer s.deinit();
     try testing.expectEqual(Kind.any, s.root.kind);
+}
+
+test "a pattern the regex engine cannot compile is not a rejection" {
+    var s = try parseStr(testing.allocator, "{\"type\":\"string\",\"pattern\":\"^(?!x).*$\"}");
+    defer s.deinit();
+    try testing.expectEqual(Kind.string, s.root.kind);
 }

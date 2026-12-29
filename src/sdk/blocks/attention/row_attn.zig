@@ -172,6 +172,7 @@ fn slice4(a: mlx.mlx_array, axis: usize, lo: c_int, hi: c_int, s: mlx.mlx_stream
 }
 
 test "row_attn: every window row equals the one-row step at its position, and matches MLX's sdpa" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     // Qwen3.8-27B: 24 query heads over 4 kv heads, head dim 256; a cache
     // buffer longer than the keys, read as a view like the live cache.
@@ -245,6 +246,7 @@ test "row_attn: every window row equals the one-row step at its position, and ma
 }
 
 test "row_attn: a tree node equals the one-row step over its own path's keys" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const H: c_int = 24;
     const HKV: c_int = 4;

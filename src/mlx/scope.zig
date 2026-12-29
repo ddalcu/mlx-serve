@@ -290,6 +290,10 @@ pub const Scope = struct {
         var o = mlx.mlx_array_new();
         return sc.res(mlx.mlx_take_axis(&o, table, ids, axis, sc.s), &o);
     }
+    pub fn takeAlong(sc: *Scope, x: A, ids: A, axis: c_int) !A {
+        var o = mlx.mlx_array_new();
+        return sc.res(mlx.mlx_take_along_axis(&o, x, ids, axis, sc.s), &o);
+    }
     pub fn neg(sc: *Scope, x: A) !A {
         var o = mlx.mlx_array_new();
         return sc.res(mlx.mlx_negative(&o, x, sc.s), &o);

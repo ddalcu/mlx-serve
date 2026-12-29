@@ -20,6 +20,7 @@ const qsaMaskArm = @import("sparse_block/mask.zig").qsaMaskArm;
 // ── fused hd-256 prefill attention parity ──
 
 test "fusedSdpa256Prefill: causal parity vs composed SDPA (GQA, ragged shapes, chunk offset)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     attn256.fused256_override = true;
     defer attn256.fused256_override = null;
@@ -57,6 +58,7 @@ test "fusedSdpa256Prefill: causal parity vs composed SDPA (GQA, ragged shapes, c
 }
 
 test "fusedSdpa256Masked: QSA bool-mask parity vs composed 'array' SDPA (GQA, ragged tiles, kv chunking)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     attn256.fused256_override = true;
     defer attn256.fused256_override = null;
@@ -131,6 +133,7 @@ test "fusedSdpa256Masked: a last-axis slice with an unaligned base declines and 
     try std.testing.expect(try attn256MaxDiff(arm, ref, s) < 0.005);
 
     // An aligned twin keeps the fast path.
+    if (!mlx.metalKernelsAvailable()) return;
     const k_al = try attn256SliceLastDim(k_pad, 0, s);
     defer _ = mlx.mlx_array_free(k_al);
     const v_al = try attn256SliceLastDim(v_pad, 0, s);
@@ -143,6 +146,7 @@ test "fusedSdpa256Masked: a last-axis slice with an unaligned base declines and 
 }
 
 test "fusedSdpa256Prefill: sliding-band parity vs composed 'array' mask (Gemma local layers)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     attn256.fused256_override = true;
     defer attn256.fused256_override = null;
@@ -196,7 +200,7 @@ test "fusedSdpa256Prefill: sliding-band parity vs composed 'array' mask (Gemma l
 test "fusedSinkAttnPrefill: q/k 192, v 128 with sinks matches MLX sdpa (causal and band, with a cache prefix)" {
     // MiMo's attention: K 192 / V 128, GQA 8, a learned sink per head. The
     // reference is MLX's composed sdpa with the same sinks and an explicit mask.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5191);
     const rnd = prng.random();
@@ -285,6 +289,7 @@ test "fusedSdpa256Prefill: declines cleanly outside its envelope" {
 }
 
 test "fusedSdpa256Prefill: both arms FUSED off NAX, causal yields to stock ON NAX" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x4A7E);
     const rnd = prng.random();
@@ -344,6 +349,7 @@ test "fused256KvChunkLen: BK alignment, one-block floor, kl cap, budget-off" {
 }
 
 test "fusedSdpa256Prefill: budgeted kv chunking engages and is exact vs single dispatch" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     attn256.fused256_override = true;
     defer attn256.fused256_override = null;
@@ -394,6 +400,7 @@ test "fusedSdpa256Prefill: budgeted kv chunking engages and is exact vs single d
 }
 
 test "fusedSdpa256Prefill: band arm never chunks (single dispatch under a tiny budget)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     attn256.fused256_override = true;
     defer attn256.fused256_override = null;
@@ -447,6 +454,7 @@ test "fusedSdpa256Prefill: band arm never chunks (single dispatch under a tiny b
 }
 
 test "fusedSdpa256Prefill: causal parity at Qwen 24q/4kv geometry (gqa 6, ragged 64-row tile)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     attn256.fused256_override = true;
     defer attn256.fused256_override = null;

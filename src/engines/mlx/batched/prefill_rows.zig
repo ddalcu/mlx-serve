@@ -21,8 +21,8 @@ const slotUncachedTail = @import("server_root").mlx_scheduler.interleave.slotUnc
 
 /// The most uncached tokens a slot brings to a group: one prefill chunk.
 pub const GROUP_MAX_TAIL: usize = 2048;
-/// The most uncached tokens one joint forward carries across all rows: keeps activation
-/// memory bounded at one prefill chunk while allowing up to `MAX_BATCH_ROWS` suffix rows.
+/// The most uncached tokens one joint forward carries across all rows: keeps activation memory and the live
+/// decoders' stall bounded at about one prefill chunk. A burst past it prefills as successive waves (`tickAdmitCap`).
 pub const GROUP_MAX_TOKENS: usize = 8192;
 /// The fewest rows that forward as one: a pair prefills one by one, so its first row decodes (and warms its MTP head)
 /// while the second prefills, which is worth more than one shared forward.
@@ -155,6 +155,18 @@ pub fn forSlot(slot: *Slot) ?*Group {
     return if (g.member(slot)) g else null;
 }
 
+/// A throwing forward can return before a pending Metal error reaches the latch.
+pub fn drainFailure(first: anyerror) anyerror {
+    if (!mlx.noGpuBackend()) mlx.drainGpu();
+    if (mlx.errorPending()) mlx.checkError() catch |e| {
+        return switch (first) {
+            error.OutOfMemory, error.MlxFailure => first,
+            else => e,
+        };
+    };
+    return first;
+}
+
 pub const Group = struct {
     members: []const *Slot,
     /// Prefills the slots after the one arriving (the scheduler's chain).
@@ -189,8 +201,13 @@ pub const Group = struct {
         if (g.n < 2) return;
         g.joint() catch |e| {
             g.failed = e;
-            for (g.rows[0..g.n]) |*row| row.deinit();
         };
+        if (g.failed != null or mlx.errorPending()) g.discardFailed();
+    }
+
+    fn discardFailed(g: *Group) void {
+        g.failed = drainFailure(g.failed orelse error.MlxError);
+        for (g.rows[0..g.n]) |*row| row.deinit();
     }
 
     fn joint(g: *Group) !void {
@@ -202,20 +219,18 @@ pub const Group = struct {
             const vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(vec);
             for (g.rows[0..g.n]) |*row| {
-                for (row.ctx.cache.entries) |*entry| {
-                    if (!entry.initialized) continue;
-                    _ = mlx.mlx_vector_array_append_value(vec, entry.keys);
-                    _ = mlx.mlx_vector_array_append_value(vec, entry.values);
-                }
+                row.ctx.cache.appendEvalArrays(vec);
                 if (row.cp_pos != null) if (row.ctx.ssm_entries) |entries| for (entries) |*e| {
                     if (e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
                     if (e.ssm_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.ssm_state);
                 };
             }
             try mlx.check(mlx.mlx_eval(vec));
+            try mlx.checkError();
         }
         for (g.rows[0..g.n]) |*row| if (row.cp_pos) |pos| if (row.ctx.ssm_entries) |entries| {
             row.checkpoint = try checkpoint.captureSsmCheckpoint(row.allocator, entries, pos, g.xfm.s);
+            if (mlx.errorPending()) return error.MlxError;
         };
         const tail_tokens = try g.forwardSpans(.tail);
         if (tail_tokens > 0) {
@@ -230,6 +245,7 @@ pub const Group = struct {
                 if (sp.all.ctx != null) _ = mlx.mlx_vector_array_append_value(tvec, sp.all);
             }
             try mlx.check(mlx.mlx_eval(tvec));
+            try mlx.checkError();
         }
         const Once = struct {
             var logged = false;
@@ -393,9 +409,12 @@ test "groupOrder: the first eligible slot's model leads, others keep their order
     try testing.expectEqual(@as(usize, 0), wide[MAX_BATCH_ROWS]);
 
     // Total token budget bounds long-tail groups while letting up to MAX_BATCH_ROWS short suffixes join.
-    var long_tails: [8]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TAIL });
-    var long_ord: [8]usize = undefined;
+    var long_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TAIL });
+    var long_ord: [MAX_BATCH_ROWS]usize = undefined;
     try testing.expectEqual(@as(usize, GROUP_MAX_TOKENS / GROUP_MAX_TAIL), groupOrder(&long_tails, &long_ord));
+    var burst: [16]Fact = @splat(.{ .model = 9, .eligible = true, .tail = 900 });
+    var burst_ord: [16]usize = undefined;
+    try testing.expectEqual(@as(usize, GROUP_MAX_TOKENS / 900), groupOrder(&burst, &burst_ord));
     var short_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = 64 });
     var short_ord: [MAX_BATCH_ROWS]usize = undefined;
     try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&short_tails, &short_ord));
@@ -434,4 +453,152 @@ test "Row.take: spans in order, captures filled, a wrong width refused, the ctx 
     _ = mlx.mlx_array_free(l1);
     try testing.expect(ctx.prefilled == null);
     try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, a2));
+}
+
+test "a failed prefill group consumes its latch before tails and the next decode" {
+    const proof = @import("../plugin/proof.zig");
+    const Fault = struct {
+        var single: @FieldType(abi.ModelTable, "forward") = undefined;
+        var calls: usize = 0;
+        const At = enum { chunk, refuse, snapshot, chunk_eval, tail_eval };
+        const oom = "[METAL] Command buffer execution failed: Insufficient Memory.";
+        var at: At = .chunk;
+        var snapshots: usize = 0;
+        // Only the checkpoint uses the row allocator. Latch between its forward and the next row.
+        fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            snapshots += 1;
+            mlx.latchErrorForTest(oom);
+            return testing.allocator.rawAlloc(len, alignment, ret_addr);
+        }
+        fn rest(_: *anyopaque) void {}
+        fn forward(m: *anyopaque, fs: [*]const abi.Forward, out: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            calls += 1;
+            for (fs[0..n], 0..) |*f, i| {
+                const v = single(m, f, &out[i]);
+                if (!v.isOk()) return v;
+            }
+            if (at == .chunk or at == .refuse) mlx.latchErrorForTest(oom);
+            return if (at == .refuse) abi.Verdict.refuse(.failed, "group failed") else abi.Verdict.ok;
+        }
+    };
+    var served: proof.Served = undefined;
+    try served.open(.{}, 0x5c4e);
+    defer served.close();
+    var table = served.xfm.plugin.?.table.*;
+    Fault.single = table.forward;
+    table.forward_group = &Fault.forward;
+    served.xfm.plugin.?.table = &table;
+    served.xfm.config.plugin.?.table = &table;
+    served.xfm.config.plugin.?.parsed.caps.batches_prefill = true;
+    var vtable = testing.allocator.vtable.*;
+    vtable.alloc = &Fault.alloc;
+    const alloc = std.mem.Allocator{ .ptr = testing.allocator.ptr, .vtable = &vtable };
+    for (std.enums.values(Fault.At)) |at| {
+        var entries: [2]@import("../ssm/entry.zig").SSMCacheEntry = @splat(.{ .conv_state = .{}, .ssm_state = .{}, .initialized = false });
+        var slots: [2]proof.Slot = undefined;
+        var g: Group = .{ .xfm = &served.xfm, .members = &.{}, .rest_ctx = &slots, .rest = Fault.rest };
+        defer for (slots[0..g.n]) |*slot| slot.deinit();
+        defer g.deinit();
+        for (&slots) |*slot| {
+            try slot.init(served.layers);
+            slot.ctx.prefill = true;
+            slot.ctx.ssm_entries = entries[g.n..][0..1];
+            g.rows[g.n] = .{ .ctx = &slot.ctx, .allocator = if (at == .tail_eval) testing.allocator else alloc, .chunk = &.{ 1, 2 }, .tail = &.{3}, .cp_pos = 2 };
+            g.n += 1;
+        }
+        mlx.resetFaultChunkForTest();
+        defer mlx.resetFaultChunkForTest();
+        if (at == .chunk_eval or at == .tail_eval) mlx.fault_chunk.get().at = if (at == .chunk_eval) 1 else 2;
+        Fault.calls = 0;
+        Fault.at = at;
+        Fault.snapshots = 0;
+        g.flush();
+        if (at != .tail_eval) try testing.expectEqual(@as(usize, @intFromBool(at == .snapshot)), Fault.snapshots);
+        try testing.expectEqual(@as(usize, if (at == .tail_eval) 2 else 1), Fault.calls);
+        try testing.expectEqual(@as(?anyerror, error.OutOfMemory), g.failed);
+        try mlx.checkErrorDecode();
+    }
+}
+
+test "prefill rows drain a later callback without replacing the classified failure" {
+    const Stub = struct {
+        fn rest(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    var group = Group{ .members = &.{}, .rest_ctx = &marker, .rest = Stub.rest, .failed = error.OutOfMemory };
+    mlx.resetFaultChunkForTest();
+    defer mlx.resetFaultChunkForTest();
+    mlx.latchErrorForTest("[slice_update] Invalid slice sizes.");
+    group.discardFailed();
+    try testing.expectEqual(@as(?anyerror, error.OutOfMemory), group.failed);
+    try mlx.checkErrorDecode();
+}
+
+test "a batched prefill takes a row whose shared prefix was rewound inside itself" {
+    const proof = @import("../plugin/proof.zig");
+    const Stub = struct {
+        var single: @FieldType(abi.ModelTable, "forward") = undefined;
+        fn rest(_: *anyopaque) void {}
+        fn group(m: *anyopaque, fs: [*]const abi.Forward, out: [*]abi.ForwardOut, n: u32) callconv(.c) abi.Verdict {
+            for (fs[0..n], 0..) |*f, i| {
+                const v = single(m, f, &out[i]);
+                if (!v.isOk()) return v;
+            }
+            return abi.Verdict.ok;
+        }
+    };
+    var served: proof.Served = undefined;
+    try served.open(.{}, 0x5c4e);
+    defer served.close();
+    var table = served.xfm.plugin.?.table.*;
+    Stub.single = table.forward;
+    table.forward_group = &Stub.group;
+    served.xfm.plugin.?.table = &table;
+    served.xfm.config.plugin.?.table = &table;
+    served.xfm.config.plugin.?.parsed.caps.batches_prefill = true;
+    var slots: [2]proof.Slot = undefined;
+    for (&slots) |*slot| try slot.init(served.layers);
+    defer for (&slots) |*slot| slot.deinit();
+    // Slot 1 as a cache hit leaves it: restored, appended to (the prefix freezes), then cut below the freeze.
+    const kv = &slots[1].kv;
+    kv.split_prefix_enabled = true;
+    kv.min_split_prefix = 4;
+    for ([_][]const i32{ &.{ 1, 2, 3, 4, 5, 6 }, &.{7} }) |ids| {
+        const toks = mlx.mlx_array_new_data(@ptrCast(ids.ptr), &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
+        defer _ = mlx.mlx_array_free(toks);
+        _ = mlx.mlx_array_free(try served.xfm.forwardWith(&slots[1].ctx, toks));
+        var snap = try kv.snapshot();
+        defer snap.deinit();
+        try kv.restore(&snap);
+    }
+    try kv.truncate(4, served.xfm.s);
+    try testing.expect(kv.entries[0].prefix_len == 4 and kv.entries[0].keys.ctx == null);
+    var g: Group = .{ .xfm = &served.xfm, .members = &.{}, .rest_ctx = &slots, .rest = Stub.rest };
+    defer g.deinit();
+    // A restored row has no chunk span, so only the cold row's chunk forwards before the group's eval.
+    for (&slots, [_][]const i32{ &.{ 1, 2 }, &.{} }) |*slot, chunk| {
+        slot.ctx.prefill = true;
+        g.rows[g.n] = .{ .ctx = &slot.ctx, .allocator = testing.allocator, .chunk = chunk, .tail = &.{3}, .cp_pos = null };
+        g.n += 1;
+    }
+    g.flush();
+    try testing.expectEqual(@as(?anyerror, null), g.failed);
+    try mlx.checkError();
+}
+
+test "a failed prefill group owns the error reported at GPU synchronization" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const Stub = struct {
+        fn rest(_: *anyopaque) void {}
+    };
+    var marker: u8 = 0;
+    var group = Group{ .members = &.{}, .rest_ctx = &marker, .rest = Stub.rest, .failed = error.MlxError };
+    mlx.resetFaultChunkForTest();
+    defer mlx.resetFaultChunkForTest();
+    mlx.armLatchingFaultWithForTest(1, "[METAL] Command buffer execution failed: Insufficient Memory.");
+    defer mlx.armLatchingFaultForTest(0);
+    group.discardFailed();
+    try testing.expect(mlx.latchingFaultFiredForTest());
+    try testing.expectEqual(@as(?anyerror, error.OutOfMemory), group.failed);
+    try mlx.checkErrorDecode();
 }

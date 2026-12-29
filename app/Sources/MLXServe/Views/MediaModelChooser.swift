@@ -136,7 +136,8 @@ struct MediaModelChooser<P: MediaModelSizing>: View {
             // and never beside Generate. Absent for a LAN pick: the pack is on
             // someone else's Mac.
             if let preset = cur.preset {
-                if isDownloaded(preset) {
+                let onDisk = isDownloaded(preset) || onThisMac.contains { $0.id == preset.id }
+                if onDisk {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                         .help("Downloaded and ready to use")
