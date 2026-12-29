@@ -1843,6 +1843,7 @@ class DownloadManager: ObservableObject {
     /// LM Studio's tree or a custom folder, not just `~/.mlx-serve/models`).
     @discardableResult
     func removeGgufQuant(at path: String) -> Bool {
+        readyCache.removeAll()
         var roots = [modelsDir]
         if let lms = lmStudioRoot { roots.append(lms) }
         if let custom = resolvedCustomRoot() { roots.append(custom) }

@@ -71,7 +71,23 @@ final class DownloadManagerReadyTests: XCTestCase {
         XCTAssertFalse(manager.isReady(repoId))
         try writePack(extraFiles: ["tokenizer.json"])
         XCTAssertFalse(manager.isReady(repoId), "a redraw must not read the disk again")
-        manager.downloads = [:]
-        XCTAssertTrue(manager.isReady(repoId), "a finished download must show at once")
+        manager.downloads[repoId] = DownloadManager.DownloadState(status: .downloading)
+        XCTAssertTrue(manager.isReady(repoId), "a starting download reads again")
+        try FileManager.default.removeItem(atPath: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId))
+        manager.downloads[repoId]?.progress = 0.5
+        XCTAssertTrue(manager.isReady(repoId), "a progress tick keeps the answer")
+        manager.downloads[repoId]?.status = .completed
+        XCTAssertFalse(manager.isReady(repoId), "a finished download must show at once")
+    }
+
+    func testADeletedQuantShowsAtOnce() throws {
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let quant = (dir as NSString).appendingPathComponent("model-Q4_K_M.gguf")
+        try Data(repeating: 1, count: 1_000_000).write(to: URL(fileURLWithPath: quant))
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        XCTAssertTrue(manager.isReady(repoId))
+        XCTAssertTrue(manager.removeGgufQuant(at: quant))
+        XCTAssertFalse(manager.isReady(repoId), "the on-disk count must not keep a deleted quant")
     }
 }
