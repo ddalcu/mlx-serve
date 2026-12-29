@@ -2046,8 +2046,6 @@ pub const GenOpts = struct {
     /// `negative_prompt` (blank = the reference's empty-prompt encode).
     guidance_scale: f32 = 1.0,
     negative_prompt: []const u8 = "",
-    /// Reuse the first step's text K/V.
-    prefix_cache: bool = true,
     /// `lora_start_steps`: which adapters run at each step; null = all, on every step.
     loras: ?*Schedule = null,
 };
@@ -2324,7 +2322,7 @@ pub const Engine = struct {
         const run = n_steps - start;
         {
             // Request-local lifetime also covers cancellation and failed forwards.
-            const use_prefix_cache = run > 1 and opts.prefix_cache;
+            const use_prefix_cache = run > 1;
             var pos_cache: ?PrefixCache = if (use_prefix_cache) try PrefixCache.init(allocator, self.dit.blocks.len, &geo, s) else null;
             defer if (pos_cache) |*c| c.deinit();
             var neg_cache: ?PrefixCache = if (use_prefix_cache and neg_geo != null) try PrefixCache.init(allocator, self.dit.blocks.len, &neg_geo.?, s) else null;

@@ -395,17 +395,20 @@ test "qwen_image: an adapter that joins at a later start drops the text K/V cach
     var pack = try MediaPack(@This()).open(a);
     defer pack.close();
     const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    // Equal sigmas: step 0 fills the caches and moves nothing, so a start at step 1 is the plain adapter's run.
+    e.m.sample_sigmas = try e.m.allocator.dupe(f32, &.{ 0.9, 0.9 });
     const path = try pack.writeAdapter(a, "transformer_blocks.0.attn.to_k", 64);
-    try testing.expect(setLoras(pack.engine, .of(&.{.{ .path = .of(path), .scale = 1 }})).isOk());
-    var out: [2]mlx.mlx_array = undefined;
-    for (&out, [_]bool{ true, false }) |*o, cached| {
-        var sched = e.loras.schedule(&.{1}).?;
-        o.* = try e.m.generateImage(gpa, "a red cat", 256, 256, 3, 3, .{ .guidance_scale = 2.5, .negative_prompt = "blurry", .prefix_cache = cached, .loras = &sched }, null);
+    var out: [3]mlx.mlx_array = undefined;
+    for (&out, [_]?u32{ null, 0, 1 }) |*o, start| {
+        if (start != null) try testing.expect(setLoras(pack.engine, .of(&.{.{ .path = .of(path), .scale = 1 }})).isOk());
+        var sched = if (start) |n| e.loras.schedule(&.{n}) else null;
+        o.* = try e.m.generateImage(gpa, "a red cat", 256, 256, 3, 2, .{ .guidance_scale = 2.5, .negative_prompt = "blurry", .loras = if (sched) |*l| l else null }, null);
     }
     defer for (out) |o| {
         _ = mlx.mlx_array_free(o);
     };
-    const diff = try parity.maxAbsDiffF32(out[0], out[1], pack.stream);
-    errdefer std.debug.print("cached vs uncached: {d}\n", .{diff});
-    try testing.expect(diff < 1e-3);
+    const joined = try parity.maxAbsDiffF32(out[2], out[1], pack.stream);
+    const adapter = try parity.maxAbsDiffF32(out[1], out[0], pack.stream);
+    errdefer std.debug.print("joined vs plain adapter: {d}, adapter vs none: {d}\n", .{ joined, adapter });
+    try testing.expect(joined < 1e-3 and adapter > 1e-2);
 }
