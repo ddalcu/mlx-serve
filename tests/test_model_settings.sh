@@ -51,11 +51,12 @@ JSON
 }
 write_settings 4096 8
 
-HOME="$FAKE_HOME" "$BIN" --serve --model "$MODEL_A" --model-dir "$MODELS_ROOT" --ctx-size 16384 --mtp-greedy-tail --prefix-cache-mem 900MB --port "$PORT" --log-file off >"$LOG" 2>&1 &
-SRV=$!
-UP=0
-srv_wait_health "http://127.0.0.1:$PORT" 240 0.5 "$SRV" && UP=1
-[ "$UP" = "1" ] || { echo "FAIL: server never became healthy"; tail -5 "$LOG"; exit 1; }
+start() { # start <flags...>: a server with a fresh log
+    HOME="$FAKE_HOME" "$BIN" --serve --model "$MODEL_A" --model-dir "$MODELS_ROOT" --port "$PORT" --log-file off "$@" >"$LOG" 2>&1 &
+    SRV=$!
+    srv_wait_health "http://127.0.0.1:$PORT" 240 0.5 "$SRV" || { echo "FAIL: server never became healthy"; tail -5 "$LOG"; exit 1; }
+}
+start --ctx-size 16384 --mtp-greedy-tail --prefix-cache-mem 900MB
 
 row() { # row <model path> <field> — context_length, meta.kv_quant or meta.model_max_tokens of the READY row
     curl -s "http://127.0.0.1:$PORT/v1/models" | python3 -c "
@@ -83,6 +84,17 @@ post() { # post <route> <json>
         -H 'Content-Type: application/json' -d "$2"
 }
 
+CHAT="{\"model\":\"$MODEL_A\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":4}"
+entries_allowed() { # entries_allowed <count> <label>: what the last save's line allows
+    local got
+    for _ in $(seq 1 40); do
+        got="$(grep "\[hot-cache\] resident=" "$LOG" | tail -1 | sed -E 's#.*/([0-9]+) entries.*#\1#')"
+        [ "$got" = "$1" ] && break
+        sleep 0.25
+    done
+    check "$2: $1 entries (got ${got:-no line})" "$([ "$got" = "$1" ] && echo 1 || echo 0)"
+}
+
 # [1] boot load honours the file
 check "[1] boot: context_length 4096 from the file (got $(row "$MODEL_A" ctx))" "$([ "$(row "$MODEL_A" ctx)" = "4096" ] && echo 1 || echo 0)"
 check "[1] boot: meta.kv_quant 8 from the file (got $(row "$MODEL_A" kv))" "$([ "$(row "$MODEL_A" kv)" = "8" ] && echo 1 || echo 0)"
@@ -90,6 +102,8 @@ check "[1] log names the override" "$(grep -q "\[model-settings\] .*ctx=4096 kv=
 check "[1] log names the MTP acceptance mode" "$(grep -q "\[model-settings\] .*accept=typical" "$LOG" && echo 1 || echo 0)"
 check "[1] mtp_greedy_tail:false outranks --mtp-greedy-tail" "$(grep -q "\[mtp\] greedy tail off (model-settings.json)" "$LOG" && echo 1 || echo 0)"
 check "[1] /props greedy_tail false (got $(props_tail "$MODEL_A"))" "$([ "$(props_tail "$MODEL_A")" = "false" ] && echo 1 || echo 0)"
+post chat/completions "$CHAT" >/dev/null
+entries_allowed 512 "[1] a size at launch, no count and no key in the file"
 
 # [2] a second model keeps the globals
 CODE="$(post load-model "{\"model\":\"$MODEL_B\"}")"
@@ -179,7 +193,6 @@ cache_becomes() { # cache_becomes <bytes> <label>
     for _ in $(seq 1 40); do got="$(cache_mem)"; [ "$got" = "$1" ] && break; sleep 0.25; done
     check "[7] $2: budget $1 (got $got)" "$([ "$got" = "$1" ] && echo 1 || echo 0)"
 }
-CHAT="{\"model\":\"$MODEL_A\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":4}"
 printf '{ "%s": { "prefix_cache_mem": "300MB" } }' "$MODEL_A" >"$SETTINGS"
 sleep 1.1 # the file is looked at once a second
 post chat/completions "$CHAT" >/dev/null
@@ -192,11 +205,17 @@ cache_becomes $((1200 << 20)) "a value that is no size"
 check "[7] logged once" "$([ "$(grep -c "prefix_cache_mem not applied" "$LOG")" = "1" ] && echo 1 || echo 0)"
 rm "$SETTINGS"
 cache_becomes $((900 << 20)) "taken back"
-check "[7] a size at launch allows 512 entries" "$(grep -q "\[hot-cache\] resident=.*/512 entries" "$LOG" && echo 1 || echo 0)"
 printf '{ "%s": { "prefix_cache_mem": "0" } }' "$MODEL_A" >"$SETTINGS"
 for _ in $(seq 1 40); do [ "$(cache_mem)" != "$((900 << 20))" ] && break; sleep 0.25; done
 post chat/completions "${CHAT/Hi/Hello}" >/dev/null
-check "[7] without a byte budget the default count holds" "$(grep "\[hot-cache\] resident=" "$LOG" | tail -1 | grep -q "/32 entries" && echo 1 || echo 0)"
+entries_allowed 32 "[7] without a byte budget the default count holds"
+
+# [8] a count given at launch stays beside a size
+kill "$SRV"; wait "$SRV" 2>/dev/null
+rm "$SETTINGS"
+start --prefix-cache-mem 900MB --prefix-cache-entries 8
+post chat/completions "$CHAT" >/dev/null
+entries_allowed 8 "[8] a size and a count at launch"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = "0" ]
