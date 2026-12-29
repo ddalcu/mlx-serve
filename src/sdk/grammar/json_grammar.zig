@@ -23,19 +23,9 @@
 //!   * `minItems` / `maxItems`
 //!   * `minLength` / `maxLength` on strings
 //!   * `$ref` to a local pointer (resolved in json_schema.zig; others relax to any)
-//! Best-effort (relaxed) — accept any valid JSON value, rely on prompt for shape:
-//!   * `anyOf` / `oneOf` — treated as "any JSON value" inside the union
-//!   * `pattern`, `minimum`, `maximum`, `exclusiveMinimum/Maximum` — soft prompt-only
-//!
-//! Why anyOf is relaxed
-//! --------------------
-//! Tagged-union anyOf (e.g., `{type:"text",content}` vs `{type:"cruise_cards",query}`)
-//! requires multi-config parallel parsing or eager discriminator resolution. Either
-//! adds significant complexity and is the most common cause of grammar bugs. We
-//! accept the relaxation: the model still sees the schema in its system prompt and
-//! produces structurally-valid JSON for the union; the grammar guarantees the
-//! surrounding object/array is well-formed and that all *non-anyOf* parts of the
-//! response strictly conform.
+//!   * disjoint value types in `anyOf` / `oneOf`
+//! Best-effort (relaxed) — overlapping unions, enum and nested union branches,
+//! `pattern`, and numeric bounds. These constraints remain in the model prompt.
 
 const std = @import("std");
 const schema_mod = @import("json_schema.zig");
@@ -194,9 +184,7 @@ pub const Grammar = struct {
             .schema = schema,
             .stack = .empty,
         };
-        // anyOf at the root is relaxed to "any JSON" (see header doc).
-        const root = if (schema.root.kind == .any_of) anyNode() else schema.root;
-        try g.stack.append(gpa, .{ .schema = root, .sub = .expect_value });
+        try g.stack.append(gpa, .{ .schema = schema.root, .sub = .expect_value });
         return g;
     }
 
@@ -421,13 +409,63 @@ fn stepExpectValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         .array => startArray(g, byte),
         .object => startObject(g, byte),
         .enum_ => try startEnum(g, byte),
-        .any, .any_of => blk: {
-            // Relaxed: accept any valid JSON value here. A parsed `any` node
-            // allows no extra keys, so swap in the free-form one and re-dispatch.
-            g.top().schema = anyNode();
-            break :blk try startAnyValue(g, byte);
-        },
+        .any => try startFreeValue(g, byte),
+        .any_of => try startUnion(g, schema.any_of_options, byte),
     };
+}
+
+const ValueType = enum(u3) {
+    null_,
+    boolean,
+    number,
+    string,
+    array,
+    object,
+
+    fn fromKind(kind: Kind) ?ValueType {
+        return switch (kind) {
+            .null_ => .null_,
+            .boolean => .boolean,
+            .integer, .number => .number,
+            .string => .string,
+            .array => .array,
+            .object => .object,
+            .any, .enum_, .any_of => null,
+        };
+    }
+
+    fn fromByte(byte: u8) ?ValueType {
+        return switch (byte) {
+            'n' => .null_,
+            't', 'f' => .boolean,
+            '-', '0'...'9' => .number,
+            '"' => .string,
+            '[' => .array,
+            '{' => .object,
+            else => null,
+        };
+    }
+};
+
+fn startUnion(g: *Grammar, options: []const *const Node, byte: u8) std.mem.Allocator.Error!StepResult {
+    const requested = ValueType.fromByte(byte) orelse return .reject;
+    var seen: u8 = 0;
+    var selected: ?*const Node = null;
+    for (options) |option| {
+        const kind = ValueType.fromKind(option.kind) orelse return startFreeValue(g, byte);
+        const bit = @as(u8, 1) << @backingInt(kind);
+        // A shared opener would need parallel grammar states.
+        if (seen & bit != 0) return startFreeValue(g, byte);
+        seen |= bit;
+        if (kind == requested) selected = option;
+    }
+    g.top().schema = selected orelse return .reject;
+    return stepExpectValue(g, byte);
+}
+
+fn startFreeValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
+    g.top().schema = anyNode();
+    return startAnyValue(g, byte);
 }
 
 fn startAnyValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
@@ -1146,9 +1184,9 @@ test "grammar admits free whitespace inside the root value only" {
     try testing.expect(!try g.acceptByte(' '));
 }
 
-test "grammar relaxes anyOf to any-json" {
+test "grammar relaxes overlapping anyOf to any-json" {
     var schema = try parseSchema(testing.allocator,
-        \\{"anyOf":[{"type":"string"},{"type":"object"}]}
+        \\{"anyOf":[{"type":"integer"},{"type":"number"}]}
     );
     defer schema.deinit();
 
@@ -1519,4 +1557,27 @@ test "closed empty object cannot start a key" {
     try testing.expect(!(try g.allowedBytes()).contains('"'));
     try feed(&g, "}");
     try testing.expect(g.isComplete());
+}
+
+test "disjoint union masks types and preserves nested constraints" {
+    for ([_][]const u8{
+        \\{"anyOf":[{"type":"null"},{"type":"object","properties":{"item":{"type":["array","string"],"minItems":1,"minLength":1,"items":{"type":"integer"}}},"required":["item"],"additionalProperties":false}]}
+        ,
+        \\{"oneOf":[{"type":"null"},{"type":"object","properties":{"item":{"type":["array","string"],"minItems":1,"minLength":1,"items":{"type":"integer"}}},"required":["item"],"additionalProperties":false}]}
+        ,
+    }) |raw| {
+        var schema = try parseSchema(testing.allocator, raw);
+        defer schema.deinit();
+        for ([_][]const u8{ "null", "{\"item\":[1]}", "{\"item\":\"x\"}" }) |value| {
+            var g = try Grammar.init(testing.allocator, &schema);
+            defer g.deinit();
+            try feed(&g, value);
+            try testing.expect(g.isComplete());
+        }
+        for ([_][]const u8{ "[]", "{\"item\":[]}", "{\"item\":\"\"}", "{\"item\":[true]}" }) |value| {
+            var g = try Grammar.init(testing.allocator, &schema);
+            defer g.deinit();
+            try testing.expectError(error.GrammarRejected, feed(&g, value));
+        }
+    }
 }
