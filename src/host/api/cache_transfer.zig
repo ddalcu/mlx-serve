@@ -129,7 +129,7 @@ pub fn handleExportRoute(allocator: std.mem.Allocator, stream: *Conn, body: []co
     };
     if (parsed.session_tag) |tag| stream.session_key = tag;
     if (parsed.deadline_ms) |duration| stream.cache_deadline_ms = Conn.absoluteDeadline(head_read_ms, duration);
-    if (parsed.has_messages) return chat_completions.handleChatCompletions(allocator, stream, body, lm, true);
+    if (parsed.has_messages) return chat_completions.handleChatCompletions(allocator, stream, body, lm, .cache_export);
     if (stream.session_key == 0) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Cache export needs `messages` or a `session_key`", 400);
         return;

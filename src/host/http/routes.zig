@@ -84,6 +84,7 @@ pub const ROUTES = [_]Route{
     .{ .method = .post, .path = "/v1/embeddings", .tag = "Embeddings", .description = "Vector embeddings (encoder-only models)", .request_content_type = "application/json" },
     .{ .method = .post, .path = "/v1/decisions", .tag = "Decisions", .description = "d1 and Clef typed decisions · choice / score / noul questions over a JSON state", .request_content_type = "application/json" },
     .{ .method = .post, .path = "/v1/systemone", .tag = "Decisions", .description = "Alias for /v1/decisions", .request_content_type = "application/json" },
+    .{ .method = .post, .path = "/v1/chat/token-count", .tag = "Tokenizer", .description = "Count the rendered text-only chat prompt for a resident local model", .request_content_type = "application/json" },
     .{ .method = .post, .path = "/tokenize", .tag = "Tokenizer", .description = "Tokenize a string", .request_content_type = "application/json" },
     .{ .method = .post, .path = "/detokenize", .tag = "Tokenizer", .description = "Detokenize an id sequence", .request_content_type = "application/json" },
     .{ .method = .post, .path = "/v1/images/generations", .tag = "Media", .description = "FLUX.2, Krea & Mage-Flow text-to-image · img2img + instruction edit · runtime LoRA · base64 PNG", .request_content_type = "application/json", .streams_sse = true },

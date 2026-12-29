@@ -183,6 +183,7 @@ pub const PrefillProgress = struct {
 /// ownership transfers into the slot when non-null (the slot will free on
 /// deinit).
 pub const SubmitParams = struct {
+    idle_only: bool = false,
     prompt_ids: []const u32,
     /// Where the request's events go (`abi.Event`): the host's stream. Null = the slot's own buffer only.
     sink: ?abi.Sink = null,

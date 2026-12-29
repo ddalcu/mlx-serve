@@ -29,6 +29,7 @@ const GgufRoute = @import("../../sdk/quant/gguf/engine_pick.zig").Route;
 /// victim `.evicting` and waited for refcount == 0, so freeing GPU memory
 /// is safe.
 pub const LoadRequest = struct {
+    no_model_eviction: bool = false,
     /// Target entry to populate. Already transitioned to `.loading` by
     /// the conn thread before posting; the inference thread completes the
     /// load and calls `registry.markReadyLocked(entry, bytes)` or

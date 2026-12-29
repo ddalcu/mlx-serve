@@ -369,6 +369,7 @@ pub const Scheduler = struct {
     requests_prefilling: std.atomic.Value(u64),
     /// Counts `pending.len + decoding.len` for back-pressure.
     in_flight: u32,
+    auxiliary_work_active: std.atomic.Value(bool) = .init(false),
     /// Callers blocked in `submit` for queue room or an engine session: waiting requests the pending list
     /// never held, so the queue gauges add them. Guarded by `queue_mu`.
     submit_waiting: u32 = 0,
@@ -423,7 +424,11 @@ pub const Scheduler = struct {
 
     /// The model `id` (empty: the default), loaded and held for the caller until `release`.
     pub fn ensureLoaded(self: *Scheduler, id: []const u8) !*LoadedModel {
-        return mlx_engine.ensureLoaded(self, id);
+        return self.ensureLoadedWithPolicy(id, false);
+    }
+
+    pub fn ensureLoadedWithPolicy(self: *Scheduler, id: []const u8, no_eviction: bool) !*LoadedModel {
+        return mlx_engine.ensureLoaded(self, id, no_eviction);
     }
 
     pub fn release(self: *Scheduler, lm: *LoadedModel) void {

@@ -88,7 +88,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         sch.registry.mutex.lockUncancelable(sch.io);
         _ = sch.registry.tryBeginLoadLocked(params.entry);
         sch.registry.mutex.unlock(sch.io);
-        if (doLoadOnInferenceThread(sch, params)) |_| {
+        if (doLoadOnInferenceThread(sch, params, false)) |_| {
             // A media boot bypasses both the transformer loader and runLoadRequest.
             if (params.entry.media_plugin != null) _ = mlx.applyWiredPolicy();
             log.info("Model ready (loaded on inference thread).\n", .{});
@@ -117,6 +117,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         var gen_batch: [MAX_MERGED_WEIGHT]*GenRequest = undefined;
         var gen_n: usize = 0;
         var unload_req: ?*UnloadRequest = null;
+        sch.auxiliary_work_active.store(true, .release);
         runQueuedLive(sch);
         {
             sch.queue_mu.lockUncancelable(sch.io);
@@ -136,6 +137,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         if (unload_req != null) sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
         if (gen_n > 0) runGenRequests(sch, gen_batch[0..gen_n]);
         warm_requests.tick(sch);
+        sch.auxiliary_work_active.store(false, .release);
         if (chatPass(sch, .main) == .shutdown) break;
     }
     warm_requests.stop(sch);

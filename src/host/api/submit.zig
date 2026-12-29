@@ -83,6 +83,7 @@ pub fn nonStreamingViaScheduler(
     const kv_attn = resolveKvAttnFlags(lm.config.?, kv_attn_explicit, prompt_ids.len, kv_quant_override);
     const running = try mlx_engine.Running.submit(sch, .{
         .model = lm,
+        .idle_only = if (conn) |c| c.idle_only else false,
         .prompt_ids = prompt_ids,
         .full_prompt = full_prompt,
         .cached_tokens = cached_tokens,

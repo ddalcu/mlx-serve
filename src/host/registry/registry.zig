@@ -994,6 +994,22 @@ pub const ModelRegistry = struct {
         return self.entries.get(id) orelse error.UnknownModelId;
     }
 
+    /// Borrow a ready entry without waiting for residency or starting a load.
+    pub fn acquireReady(self: *ModelRegistry, id: []const u8) !*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = try self.resolveEntryLocked(id);
+        if (entry.state != .ready) return error.NotLoaded;
+        _ = entry.refcount.fetchAdd(1, .acq_rel);
+        if (entry.engine) |engine| {
+            if (!engine.alive()) {
+                self.releaseRefLocked(entry);
+                return error.NotLoaded;
+            }
+        }
+        return entry;
+    }
+
     /// Resolve `id` (or the default when `id` is null/empty/"mlx-serve")
     /// to a refcounted `*LoadedModel`. Phase A skeleton: succeeds only on
     /// already-`.ready` entries and waits out `.loading`/`.evicting`

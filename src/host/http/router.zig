@@ -309,6 +309,32 @@ pub fn handleConnection(
         }
     }
 
+    const count_chat = std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/token-count");
+    const resident_header = findHeaderValue(request[0..header_end_pos], "x-mlx-resident-only");
+    const resident_only = count_chat or resident_header != null;
+    if (resident_only and !peerIsThisMachine(stream))
+        return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "Resident-only chat requires a direct loopback connection", 403);
+    if (resident_header) |value| {
+        if (!std.mem.eql(u8, value, "true") or !(count_chat or
+            (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/completions"))))
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Use X-MLX-Resident-Only: true on POST /v1/chat/completions or /v1/chat/token-count", 400);
+    }
+
+    const idle_header = findHeaderValue(request[0..header_end_pos], "x-mlx-idle-only");
+    stream.idle_only = idle_header != null;
+    if (idle_header) |value| {
+        if (resident_header == null or count_chat or !std.mem.eql(u8, value, "true"))
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Use X-MLX-Idle-Only: true with X-MLX-Resident-Only: true on chat completions", 400);
+    }
+
+    const no_eviction = findHeaderValue(request[0..header_end_pos], "x-mlx-no-eviction");
+    if (no_eviction) |value| {
+        if (!peerIsThisMachine(stream))
+            return sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "No-eviction loads require a direct loopback connection", 403);
+        if (!std.mem.eql(u8, value, "true") or !std.mem.eql(u8, method, "POST") or !isRoute(path, "/v1/load-model"))
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Use X-MLX-No-Eviction: true on POST /v1/load-model", 400);
+    }
+
     // The requested model is read once, so the LAN gate judges exactly what dispatch runs. It comes from the RAW body,
     // where Swift writes `org/repo` as `org\/repo`: unescaped here for every consumer below.
     var model_id_buf: [512]u8 = undefined;
@@ -434,7 +460,7 @@ pub fn handleConnection(
         // Phase E: explicit cold-load. Keep strict semantics — unknown ids
         // get a 404 here even though the main dispatch path below falls
         // back to default for SDK compatibility.
-        try handleLoadModelStrict(allocator, stream, request_body);
+        try handleLoadModelStrict(allocator, stream, request_body, no_eviction != null);
         return;
     }
     // Any method: a status route never reaches `ensureLoaded`, whatever its body names.
@@ -523,6 +549,8 @@ pub fn handleConnection(
     // ── Configured provider (`<id>@<provider>`) → proxied to its
     //    /v1/chat/completions with the provider's key. Checked before the LAN
     //    table: a provider is a URL the user typed, a peer is discovered.
+    if (resident_only and lan_mod.splitRemoteId(requested_model_id) != null and registry.peek(requested_model_id) == null)
+        return sendUnknownModel(allocator, stream, path);
     if (cache_internal and lan_mod.splitRemoteId(requested_model_id) != null and registry.peek(requested_model_id) == null) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Cache transfer cannot target a remote proxied model", 400);
         return;
@@ -561,7 +589,7 @@ pub fn handleConnection(
         // Unknown name — fall back to the default model rather than 404, so
         // off-the-shelf SDK clients keep working, unless the operator opted out.
         .unknown_name => {
-            if (http_server.g_strict_model_ids and routeExists(path)) {
+            if (resident_only or (http_server.g_strict_model_ids and routeExists(path))) {
                 try sendUnknownModel(allocator, stream, path);
                 return;
             }
@@ -653,7 +681,7 @@ pub fn handleConnection(
         const motion_model = request_model.queryDecoded(&motion_buf, raw_path, "motion_model");
         return @import("../api/audio/conversation.zig").handle(stream, request[0..header_end_pos], scheduler, requested_model_id, lang, motion_model);
     }
-    const status_read = isStatusRoute(method, path);
+    const status_read = count_chat or isStatusRoute(method, path);
     if (!status_read and requested_model_id.len == 0)
         return sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, error.NoDefaultModel);
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses") and ws_mod.isUpgrade(request[0..header_end_pos])) {
@@ -663,26 +691,35 @@ pub fn handleConnection(
     }
     if (!status_read) request_model.g_model_aliases.refreshNow(stream.io);
     const limited = !status_read and request_model.g_model_aliases.has_request_limits.load(.acquire);
-    const permit: model_queue.Permit = if (status_read) .{} else switch (try model_queue.admit(allocator, stream, requested_model_id, text_gen)) {
+    const permit: model_queue.Permit = if (status_read) .{} else switch (try model_queue.admitWithWait(allocator, stream, requested_model_id, text_gen, !stream.idle_only)) {
         .admitted => |slot| slot,
-        .cancelled => return,
+        .cancelled => {
+            if (stream.idle_only) return sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "The request would wait for a model slot", 409);
+            return;
+        },
         .refused => |e| {
             defer allocator.free(e.message);
             return sendAdmissionError(allocator, stream, path, e.code, e.reason, e.message);
         },
     };
     defer permit.finish(stream);
-    const lm = scheduler.ensureLoaded(requested_model_id) catch |err| {
-        // Headless gen-only boot (media models resident, no default chat
-        // model): /props keeps answering with the live memory counters —
-        // the app's tray polls it, and a 503 here read as "0 MB".
-        if (err == error.NoDefaultModel and std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
-            try handlePropsNoModel(allocator, stream);
-            return;
+    const lm = if (resident_only)
+        registry.acquireReady(requested_model_id) catch |err| switch (err) {
+            error.NotLoaded => return sendErrorResponse(allocator, stream, "409 Conflict", "model_not_resident", "The requested model is not resident", 409),
+            else => return sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, err),
         }
-        try sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, err);
-        return;
-    };
+    else
+        scheduler.ensureLoaded(requested_model_id) catch |err| {
+            // Headless gen-only boot (media models resident, no default chat
+            // model): /props keeps answering with the live memory counters —
+            // the app's tray polls it, and a 503 here read as "0 MB".
+            if (err == error.NoDefaultModel and std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
+                try handlePropsNoModel(allocator, stream);
+                return;
+            }
+            try sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, err);
+            return;
+        };
     // A status read must not look like use — see `isStatusRoute`.
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
     // Even a literal id of "mlx-serve" is resolved as the current default by ensureLoaded.
@@ -699,14 +736,14 @@ pub fn handleConnection(
 
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
         try handleProps(allocator, stream, lm);
-    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/completions")) {
+    } else if (count_chat or (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/completions"))) {
         if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
             return;
         }
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
-        try handleChatCompletions(allocator, stream, body, lm, false);
+        try handleChatCompletions(allocator, stream, body, lm, if (count_chat) .count else .generate);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/cache/export")) {
         if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -1956,6 +1993,11 @@ test {
 
 /// One request from a loopback peer through `handleConnection`: the reply's head.
 fn replyHead(request: []const u8, buf: []u8) ![]const u8 {
+    const raw = try replyBytes(request, buf);
+    return raw[0 .. std.mem.indexOf(u8, raw, "\r\n\r\n") orelse raw.len];
+}
+
+fn replyBytes(request: []const u8, buf: []u8) ![]const u8 {
     var c: QueueClient = .{};
     try c.open(request);
     defer _ = std.c.close(c.peer);
@@ -1967,7 +2009,7 @@ fn replyHead(request: []const u8, buf: []u8) ![]const u8 {
         if (n <= 0) break;
         len += @intCast(n);
     }
-    return buf[0 .. std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") orelse len];
+    return buf[0..len];
 }
 
 test "a browser page reaches the server only from this machine, from the server itself, or from a listed origin" {
@@ -2062,4 +2104,92 @@ test "behind a reverse proxy on this machine a client is not local: --api-key is
         var status: [16]u8 = undefined;
         try std.testing.expect(std.mem.startsWith(u8, head, try std.fmt.bufPrint(&status, "HTTP/1.1 {s} ", .{case.status})));
     }
+}
+
+test "local model admission: resident-only chat refuses an unloaded model before dispatch" {
+    const a = std.testing.allocator;
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const model = try reg.registerStub("fictional", "/nonexistent/fictional", 1);
+    try reg.setDefault(model.id);
+    const prior = .{ http_server.global_registry, http_server.launch().global_scheduler };
+    var sch: @import("../gpu_thread/scheduler.zig").Scheduler = undefined;
+    sch.registry = reg;
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = &sch;
+    defer {
+        http_server.global_registry = prior[0];
+        http_server.launch().global_scheduler = prior[1];
+    }
+    var buf: [1024]u8 = undefined;
+    const head = try replyHead("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-MLX-Resident-Only: true\r\nContent-Length: 15\r\n\r\n{\"messages\":[]}", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 409 "));
+    const counted = try replyHead("POST /v1/chat/token-count HTTP/1.1\r\nHost: localhost\r\nContent-Length: 15\r\n\r\n{\"messages\":[]}", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, counted, "HTTP/1.1 409 "));
+    const unloaded = try replyHead("POST /v1/load-model HTTP/1.1\r\nHost: localhost\r\nX-MLX-No-Eviction: true\r\nContent-Length: 2\r\n\r\n{}", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, unloaded, "HTTP/1.1 400 "));
+    try std.testing.expectEqual(.unloaded, model.state);
+    try std.testing.expectEqual(0, model.refcount.load(.acquire));
+}
+
+test "local model admission: token count includes the fictional chat template" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const cpu = @import("../registry/cpu_state.zig");
+    const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("fictional", "/nonexistent/fictional", null);
+    try reg.setDefault(entry.id);
+
+    var state = try cpu.buildGgufStubCpuState(a, .llama, 128);
+    defer cpu.freeCpuState(a, &state);
+    const tpl = try a.dupe(u8, "left:{{ messages[0].content }}:right");
+    a.free(state.chat_config.chat_template);
+    state.chat_config.chat_template = tpl;
+    for ("lefthorig:") |ch| {
+        if (state.tok.vocab.get(&.{ch}) == null) try state.tok.vocab.put(try a.dupe(u8, &.{ch}), ch);
+    }
+    const served = @import("../engines/served.zig");
+    const fake = @import("../../testing/fake_engine.zig");
+    var gauges: served.Gauges = .{};
+    const engine = try served.Served.openTable(a, .llama, &fake.own_thread, .{ .model_dir = entry.path }, &entry.load_progress, &gauges, null);
+    defer engine.close();
+    entry.engine = engine;
+    entry.config = state.config;
+    entry.tokenizer = state.tok;
+    entry.chat_config = state.chat_config;
+    entry.state = .ready;
+    defer {
+        entry.engine = null;
+        entry.config = null;
+        entry.tokenizer = null;
+        entry.chat_config = null;
+        entry.state = .unloaded;
+    }
+
+    var sch: @import("../gpu_thread/scheduler.zig").Scheduler = undefined;
+    sch.registry = reg;
+    const prior = .{ http_server.global_registry, http_server.launch().global_scheduler };
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = &sch;
+    defer {
+        http_server.global_registry = prior[0];
+        http_server.launch().global_scheduler = prior[1];
+    }
+
+    const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+    var request_buffer: [384]u8 = undefined;
+    const request = try std.fmt.bufPrint(&request_buffer, "POST /v1/chat/token-count HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+    var response_buffer: [1024]u8 = undefined;
+    const response = try replyBytes(request, &response_buffer);
+    if (!std.mem.startsWith(u8, response, "HTTP/1.1 200 ")) {
+        std.debug.print("Token count response: {s}\n", .{response});
+        return error.UnexpectedTokenCountStatus;
+    }
+    const body_start = (std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.MissingReply) + 4;
+    const parsed = try std.json.parseFromSlice(struct { model: []const u8, prompt_tokens: usize, context_tokens: u32 }, a, response[body_start..], .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("fictional", parsed.value.model);
+    try std.testing.expectEqual("left:hello:right".len, parsed.value.prompt_tokens);
+    try std.testing.expectEqual(0, entry.refcount.load(.acquire));
 }
