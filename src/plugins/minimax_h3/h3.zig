@@ -4722,6 +4722,7 @@ fn generateOne(
         });
     }
 
+    const fixed = req.fixed_audio_rows != null;
     if (progress) |p| p.emit("Encoding prompt", 0, req.steps);
 
     // ── 2. presentation: "<Picture i>: " + vision block per keyframe, then the
@@ -4856,6 +4857,12 @@ fn generateOne(
         te_ms,
     });
 
+    // A cold set is credited only after loading the DiT. Don't strand an unbilled encoder.
+    if (fixed and progress != null and progress.?.boundary()) {
+        if (req.resident) |r| if (r.dit == null) r.dropTextEncoder();
+        return error.Cancelled;
+    }
+
     // ── 4. DiT sampling ──
     var layout = try PackedLayout.initFull(allocator, te_len, shape.latent_t, lat_h, lat_w, shape.audio_t, anchors, shape.frame_count, ref_blocks);
     defer layout.deinit();
@@ -4869,7 +4876,6 @@ fn generateOne(
     const vpatch: c_int = @intCast(req.geometry.dit.videoPatchDim());
     var video_x = try randomNormal(&[_]c_int{ n_video_rows, vpatch }, req.seed, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(video_x);
-    const fixed = req.fixed_audio_rows != null;
     var audio_x = if (req.fixed_audio_rows) |rows| try astype(rows, .float32, s) else try randomNormal(&[_]c_int{ n_audio_rows, @intCast(req.geometry.dit.audio_latents_dim) }, req.seed +% 1, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(audio_x);
 

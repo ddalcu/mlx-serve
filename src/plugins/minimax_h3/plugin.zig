@@ -1766,6 +1766,23 @@ test "minimax_h3 driving_audio: fixed rows survive full and cached steps indepen
     defer _ = mlx.mlx_array_free(z);
     const rows = try h3.audioLatentToRows(z, pack.stream);
     defer _ = mlx.mlx_array_free(rows);
+    const Gone = struct {
+        fn report(_: *anyopaque, _: []const u8, _: u32, _: u32) void {}
+        fn cancelled(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    try testing.expectError(error.Cancelled, h3.generate(a, testing.io, paths, .{
+        .geometry = e.geometry,
+        .prompt = "x",
+        .width = 64,
+        .height = 64,
+        .frames = 5,
+        .steps = 4,
+        .fixed_audio_rows = rows,
+        .resident = &e.resident,
+    }, .{ .ctx = e, .cb = Gone.report, .cancelled_cb = Gone.cancelled, .yields = false }, pack.stream));
+    try testing.expect(e.resident.dit == null and e.resident.te == null);
     for ([_]u64{ 1, 2 }) |seed| {
         var res = try h3.generate(a, testing.io, paths, .{
             .geometry = e.geometry,
