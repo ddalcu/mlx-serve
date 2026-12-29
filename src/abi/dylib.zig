@@ -220,6 +220,8 @@ fn noFixture(_: *Fixture) callconv(.c) Verdict {
     return .ok;
 }
 fn noFree(_: *Fixture) callconv(.c) void {}
+/// The `bill` of a table `negotiate` must accept: it refuses a null one, and an undefined field can read as null.
+fn noBill(_: *const model_abi.Parsed, _: *const model_abi.Shape, _: *model_abi.Bill) callconv(.c) void {}
 
 fn quantTable(comptime name: []const u8) quant_abi.QuantTable {
     return .{ .name = .of(name), .claims = undefined, .validate = undefined, .bill = undefined, .open = undefined, .close = undefined, .load_tensor = undefined, .load_bank = undefined, .release = undefined, .matmul = undefined, .moe = undefined };
@@ -312,7 +314,7 @@ test "abi dylib: a model table with a hook table older than the host's is refuse
     const pin = "p";
     var cache: model_abi.CacheHooks = .{};
     var weights: model_abi.WeightHooks = .{};
-    var t: model_abi.ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = &weights };
+    var t: model_abi.ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = noBill, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = &weights };
     const m: Manifest = .{ .name = .of("toy"), .kind = .model, .mlx = .of(pin), .table = &t, .fixture = noFixture, .fixture_free = noFree };
     try testing.expect(negotiate(&m, pin).isOk());
     var speech: model_abi.SpeechHooks = .{ .size = model_abi.SpeechHooks.min_size, .frame = undefined, .frame_rows = undefined, .codec_open = undefined, .codec_push = undefined, .codec_close = undefined, .frames = undefined };
@@ -396,7 +398,7 @@ test "abi dylib: auxiliary tables require the complete tail" {
     };
     var cache: model_abi.CacheHooks = .{ .aux = &aux };
     const weights: model_abi.WeightHooks = .{};
-    const table: model_abi.ModelTable = .{ .name = .of("aux_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = &weights };
+    const table: model_abi.ModelTable = .{ .name = .of("aux_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = noBill, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = &weights };
     const m: Manifest = .{ .name = .of("aux_fixture"), .kind = .model, .mlx = .of("p"), .table = &table, .fixture = noFixture, .fixture_free = noFree };
     try testing.expect(negotiate(&m, "p").isOk());
     for ([_]u32{
