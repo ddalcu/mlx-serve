@@ -143,6 +143,7 @@ pub const Worker = struct {
         return bytes;
     }
 
+    /// The most the answers can give back: one may share buffers with its prompt.
     fn answerBytes(w: *const Worker) u64 {
         var sum: u64 = 0;
         var it = w.held.valueIterator();

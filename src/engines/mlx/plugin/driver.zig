@@ -4287,6 +4287,36 @@ test "tensor prefix a prompt no rank can make room for costs no chat its answer"
     }
 }
 
+test "tensor prefix the next turn of a chat gives up its own answer before another chat's" {
+    const t = std.testing;
+    var r: PrefixRanks = undefined;
+    try r.init(4);
+    defer r.deinit();
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 16);
+    defer hc.deinit();
+    var a: PrefixRanks.Slot = undefined;
+    for (1..3) |chat| {
+        try r.chat(&a, &hc, @intCast(chat));
+        try r.answer(&a);
+        settle.release(&r.xs[0], &a.ctx);
+    }
+    // Two prompts and two answers: the workers are full when the second chat goes on.
+    r.states = 4;
+    const next = r.turn ++ [_]u32{99};
+    r.prompt = &next;
+    try t.expectEqual(r.turn.len, try r.request(&a, &hc));
+    try r.step(&.{a.ctx.plugin_slot}, &.{r.turn.len}, &.{99});
+    _ = try r.keep(&a, @import("../commit.zig").commitPromptBoundary);
+    settle.release(&r.xs[0], &a.ctx);
+    try t.expectEqual(4, hc.entries.items.len);
+    var answers: usize = 0;
+    for (hc.entries.items) |*e| if (e.module.?.tail_from > 0) {
+        answers += 1;
+        try t.expectEqual(4, e.tokens[0]);
+    };
+    try t.expectEqual(1, answers);
+}
+
 test "tensor prefix a prompt that goes on in its own state is no answer" {
     const t = std.testing;
     const prefix = PrefixRanks.prefix;

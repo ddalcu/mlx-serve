@@ -3037,7 +3037,8 @@ pub const HotPrefixCache = struct {
             if (media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
             var key: u64 = 0;
             if (!plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk() or key != prefix_key or mlx.errorPending()) return .declined;
-            const answers: tensor_prefix.Yield = .{ .ctx = self, .more = &yieldTail };
+            var next: NextPrompt = .{ .hc = self, .binding = binding, .ids = ids, .has_tools = has_tools, .quant_config = quant_config, .session = session };
+            const answers: tensor_prefix.Yield = .{ .ctx = &next, .more = &yieldTail };
             mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes, if (tail_from == 0) answers else null) orelse {
                 self.logModuleDecline(ids.len, aux_bytes, "a worker kept no copy; if it had no room, its log says so");
                 return .declined;
@@ -3354,10 +3355,18 @@ pub const HotPrefixCache = struct {
         return true;
     }
 
-    /// A worker has less room than rank zero's budget allows: answers leave before a prompt is declined.
+    /// The prompt `yieldTail` makes room for.
+    const NextPrompt = struct { hc: *HotPrefixCache, binding: ModuleBinding, ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, session: u64 };
+
+    /// A worker has less room than rank zero's budget allows: answers leave before a prompt is declined, first those
+    /// its own commit drops anyway.
     fn yieldTail(ctx: *anyopaque, bytes: u64) bool {
-        const self: *HotPrefixCache = @ptrCast(@alignCast(ctx));
+        const p: *const NextPrompt = @ptrCast(@alignCast(ctx));
+        const self = p.hc;
         if (self.max_kv_bytes > 0 and bytes > self.max_kv_bytes) return false;
+        const held = self.entries.items.len;
+        self.dropSupersededTails(p.binding, p.ids, p.has_tools, p.quant_config, p.session, 0, 0);
+        if (self.entries.items.len < held) return true;
         self.evictCapacityAt(self.oldestTail(null) orelse return false, "for a prompt a worker has no room for", null);
         return true;
     }
