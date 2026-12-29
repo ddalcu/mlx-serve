@@ -64,4 +64,14 @@ final class DownloadManagerReadyTests: XCTestCase {
         let manager = DownloadManager(modelsRoot: tempRoot)
         XCTAssertFalse(manager.isReady(repoId))
     }
+
+    /// Model rows ask from their `body`: the answer is held between redraws, and any download event drops it.
+    func testTheAnswerIsHeldUntilADownloadMoves() throws {
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        XCTAssertFalse(manager.isReady(repoId))
+        try writePack(extraFiles: ["tokenizer.json"])
+        XCTAssertFalse(manager.isReady(repoId), "a redraw must not read the disk again")
+        manager.downloads = [:]
+        XCTAssertTrue(manager.isReady(repoId), "a finished download must show at once")
+    }
 }

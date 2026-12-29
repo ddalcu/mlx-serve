@@ -14,6 +14,13 @@ final class ThinkingDurationTests: XCTestCase {
                        "under a second is not a wait anyone noticed")
     }
 
+    /// A thinking model shows no text, so the count is the only sign of life.
+    func testWhileThinkingItCountsTokens() {
+        XCTAssertEqual(ThinkingDuration.liveLabel(tokens: 0), "Thinking")
+        XCTAssertEqual(ThinkingDuration.liveLabel(tokens: 1), "Thinking")
+        XCTAssertEqual(ThinkingDuration.liveLabel(tokens: 128), "Thinking · 128 tokens")
+    }
+
     func testSecondsReadAsSeconds() {
         XCTAssertEqual(ThinkingDuration.label(seconds: 1), "Thinking took 1 second")
         XCTAssertEqual(ThinkingDuration.label(seconds: 6.4), "Thinking took 6 seconds")
