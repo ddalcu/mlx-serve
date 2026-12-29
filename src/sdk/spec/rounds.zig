@@ -219,8 +219,8 @@ pub const Ladder = struct {
     plain: f32,
     /// A greedy request's, where the model runs it itself (`Timing.own_plain`).
     plain_greedy: ?f32 = null,
-    /// What a plain step costs over `plain` in a round that others share (`of`).
-    beside: f32 = 0,
+    /// A plain step's price while others share the rounds, where that is not `plain` (`of`).
+    plain_shared: ?f32 = null,
     /// A round that verifies drafts it was handed, by their count (0 = none: a plain step run as a round).
     copies: [MAX_ROWS]f32,
     /// A round whose drafter drafts, by the drafts it verifies (0 = it drafted and verified none).
@@ -228,18 +228,14 @@ pub const Ladder = struct {
     /// The most drafts the drafter makes.
     block: u32,
 
-    /// The ladder a request chooses its rounds on.
+    /// The ladder a request chooses its rounds on. The model's own plain step is one request's: beside others the price
+    /// stays the serial pipeline's.
     pub fn of(l: Ladder, sampled: bool) Ladder {
         var out = l;
         if (sampled) return out;
         out.plain = l.plain_greedy orelse return out;
-        out.beside = l.loneRow();
+        out.plain_shared = l.plain;
         return out;
-    }
-
-    /// The ms a pass of one row saves against the line of the wider ones: a round that others share never runs as one row.
-    fn loneRow(l: *const Ladder) f32 {
-        return @max(0, l.copies[1] - (l.copies[4] - l.copies[1]) / 3 - l.copies[0]);
     }
 
     /// The costs a copy round is chosen on: a plain step, then the round by its rows.
@@ -344,14 +340,14 @@ pub const Controller = struct {
     ladder: Ladder,
     acc: Acceptance,
     copy: CopyStats = .{},
-    /// Other requests share its rounds, where a plain step is one more row of theirs.
+    /// Other requests share its rounds.
     shared: bool = false,
 
     pub const Round = struct { kind: Timing.Kind, drafts: u32 = 0 };
 
     fn priced(c: *const Controller, costs: Costs) Costs {
         var out = costs;
-        if (c.shared) out[1] += c.ladder.beside;
+        if (c.shared) out[1] = c.ladder.plain_shared orelse out[1];
         return out;
     }
 
@@ -600,7 +596,7 @@ test "Controller: the width follows what came after the last outcome, not the ou
     try testing.expectEqual(@as(u32, 1), c.drafted(7).rows);
 }
 
-test "Controller: a greedy request weighs drafts against the model's own plain step, a sampled one against the serial pipeline's" {
+test "Controller: a greedy request alone weighs drafts against the model's own plain step, any other against the serial pipeline's" {
     var t: Timing = .{ .block = 1, .own_plain = true };
     while (t.next()) |r| t.took(switch (r.kind) {
         .draft => 14,
@@ -610,26 +606,10 @@ test "Controller: a greedy request weighs drafts against the model's own plain s
     const l = t.ladder().?;
     // A draft that lands every second time: 14 ms / 1.5 tokens = 9.3 ms a token.
     const acc: Acceptance = .{ .prior = 0.5 };
-    const greedy: Controller = .{ .ladder = l.of(false), .acc = acc };
+    var greedy: Controller = .{ .ladder = l.of(false), .acc = acc };
     const sampled: Controller = .{ .ladder = l.of(true), .acc = acc };
     try testing.expectEqual(Timing.Kind.plain, greedy.choose(1, 0, 0).kind);
     try testing.expectEqual(Timing.Kind.draft, sampled.choose(1, 0, 0).kind);
-}
-
-test "Controller: beside others the model's own plain step is no lone row, and a ladder without one is as it was" {
-    var l = testLadder(4.5, 1.3, 3);
-    l.copies[0..5].* = .{ 9.1, 12.5, 13.8, 15, 16.4 };
-    l.drafts[0..6].* = .{ 12.2, 15.6, 16.8, 18.3, 19.7, 20.6 };
-    l.block = 5;
-    try testing.expectApproxEqAbs(@as(f32, 2.1), l.loneRow(), 0.01);
-    l.plain_greedy = 8.4;
-    var c: Controller = .{ .ladder = l.of(false), .acc = .{ .prior = 0.5 } };
-    try testing.expectEqual(@as(u32, 1), c.drafted(5).rows);
-    c.shared = true;
-    try testing.expect(c.drafted(5).rows > 1);
-    c.acc.prior = 0.35;
-    try testing.expectEqual(@as(u32, 1), c.drafted(5).rows);
-    try testing.expectEqual(@as(f32, 0), l.of(true).beside);
-    l.plain_greedy = null;
-    try testing.expectEqual(@as(f32, 0), l.of(false).beside);
+    greedy.shared = true;
+    try testing.expectEqual(Timing.Kind.draft, greedy.choose(1, 0, 0).kind);
 }

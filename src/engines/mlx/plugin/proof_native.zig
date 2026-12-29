@@ -19,7 +19,6 @@ const llama = @import("../../../plugins/llama/plugin.zig");
 const proof = @import("proof.zig");
 const rounds = @import("../../../sdk/spec/rounds.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
-const CaptureLayers = @import("../forward_ctx.zig").CaptureLayers;
 const plain_step = @import("../generate/plain_step.zig");
 const HotPrefixCache = @import("../cache/prefix_cache.zig").HotPrefixCache;
 const Generator = @import("../generate/generator.zig").Generator;
@@ -29,6 +28,7 @@ const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
 const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
 const runDecodeTick = @import("../decode.zig").runDecodeTick;
+const finishSlot = @import("../finish.zig").finishSlot;
 const specYieldTick = @import("../prefill_interleave.zig").specYieldTick;
 const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
@@ -1312,13 +1312,14 @@ test "plugin native drafter: a request with drafts off takes the model's own pla
     cjk[want[3]] = true;
     x.suppress_mask_cjk = mlx.mlx_array_new_data(&cjk, &.{cjk.len}, 1, .bool_);
     const greedy: SamplingParams = .{ .temperature = 0 };
-    const Case = struct { sampling: SamplingParams = greedy, logprobs: u32 = 0, stop: bool = false, think: bool = false, name: bool = false, delta: i32 = 0, runs: u64 = 0 };
+    const Case = struct { sampling: SamplingParams = greedy, logprobs: u32 = 0, stop: bool = false, think: bool = false, name: bool = false, cancel: bool = false, delta: i32 = 0, runs: u64 = 0 };
     for ([_]Case{
         // The first tick publishes what the prompt's pass left, the last token needs no step.
         .{ .runs = 10 },
         .{ .stop = true, .runs = at_stop - 1 },
         .{ .think = true, .runs = 7 },
         .{ .name = true, .runs = 10 },
+        .{ .cancel = true, .runs = 4 },
         .{ .logprobs = 2 },
         .{ .sampling = .{ .temperature = 0, .repeat_penalty = 1.5 } },
         .{ .sampling = .{ .temperature = 0.8, .seed = 7 } },
@@ -1348,17 +1349,20 @@ test "plugin native drafter: a request with drafts off takes the model's own pla
                 gen.ctx.mrope_delta = c.delta;
             } else s.prefix_cache = &kept;
             widest = 1;
-            while (s.state == .decoding) try o.tick(&.{s});
+            var ticks: usize = 0;
+            while (s.state == .decoding) : (ticks += 1) {
+                if (c.cancel and ticks == 5) finishSlot(&o.sch, s, "cancelled") else try o.tick(&.{s});
+            }
             try testing.expect(s.error_code == null);
             n[k] = gen.generated_ids.items.len;
             @memcpy(said[k][0..n[k]], gen.generated_ids.items);
-            try testing.expectEqualStrings(if (c.stop) "stop" else "length", s.finish_reason);
+            try testing.expectEqualStrings(if (c.stop) "stop" else if (c.cancel) "cancelled" else "length", s.finish_reason);
             try testing.expectEqual(n[k], s.completion_tokens);
             try testing.expectEqual(if (k == 1) c.runs else 0, plain_rounds_run);
             try testing.expectEqual(@as(u64, 0), gen.dspark_attempted);
             wide[k] = widest;
             // The next turn goes on from the whole reply; one cut at its limit on the model's own steps, from all but its last.
-            if (c.runs > 0) try testing.expectEqual(k == 1 and !c.stop, gen.unforwarded_tail == 1);
+            if (c.runs > 0) try testing.expectEqual(k == 1 and !c.stop and !c.cancel, gen.unforwarded_tail == 1);
             const held = Off.prompt.len + n[k] - gen.unforwarded_tail;
             const next_turn = try std.mem.concat(testing.allocator, u32, &.{ &Off.prompt, said[k][0..n[k]], &.{ want[at_stop], 9, 9 } });
             defer testing.allocator.free(next_turn);
@@ -1389,8 +1393,7 @@ test "plugin native drafter: a request on the model's own plain steps joins a gr
         for (0..at) |_| try o.tick(&.{s});
         const gen = &s.legacy_gen.?;
         try testing.expect(gen.heldPlain() and plain_step.serves(gen));
-        // A reply sampled once its thinking ends, under a grammar or for a draft model that reads the trunk's layers is not
-        // the model's to pick.
+        // A reply sampled once its thinking ends or under a grammar is not the model's to pick.
         gen.answer_temperature = 0.6;
         try testing.expect(!plain_step.serves(gen));
         // With drafts on, what the request was armed as decides.
@@ -1404,10 +1407,6 @@ test "plugin native drafter: a request on the model's own plain steps joins a gr
         gen.sampling.constraint = @ptrFromInt(8);
         try testing.expect(!plain_step.serves(gen));
         gen.sampling.constraint = null;
-        var taps: CaptureLayers = .{ .ids = &.{}, .out = &.{} };
-        gen.ctx.capture_layers = &taps;
-        try testing.expect(!plain_step.serves(gen));
-        gen.ctx.capture_layers = null;
         const t = try o.start(.{ .temperature = 0 }, 0, eos);
         defer t.deinit();
         const alone = plain_rounds_run;

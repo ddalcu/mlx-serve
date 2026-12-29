@@ -10,7 +10,7 @@ const plugin_settle = @import("../plugin/settle.zig");
 /// cache's position, and hands back its pick alone: a request that asks for more stays on the serial pipeline.
 pub fn serves(gen: *const Generator) bool {
     if (!gen.dflashCanPipeline() or !plugin_driver.nativePlainRounds(gen.xfm)) return false;
-    if (gen.ctx.mrope_pos != null or gen.ctx.capture_layers != null) return false;
+    if (gen.ctx.mrope_pos != null) return false;
     if (gen.dspark_enabled) {
         if (gen.dspark_stochastic) return false;
     } else {

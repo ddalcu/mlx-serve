@@ -1365,7 +1365,7 @@ pub const NativeDrafter = extern struct {
     /// Whether a `step` with `accept_cap` 0 and no `draft_ids` is the model's own plain step, its pick included. The engine
     /// then runs a greedy request's plain steps, between rounds or with drafts off, through `step`, not through `forward`
     /// and its own sampler: the model waits for the GPU once a step and may begin the next one before the host has read the
-    /// pick. A request that needs logits or layer outputs, a token mask of its own or M-RoPE positions keeps `forward`, as
+    /// pick. A request that needs logits, a token mask of its own or M-RoPE positions keeps `forward`, as
     /// does a null or false here. Read it only when `size` reaches it.
     plain_rounds: ?*const fn (m: *anyopaque) callconv(.c) bool = null,
 };
