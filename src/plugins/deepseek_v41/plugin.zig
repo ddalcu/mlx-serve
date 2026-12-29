@@ -870,6 +870,7 @@ const aux_hooks = abi.AuxHooks{
     .free = &auxFree,
     .bytes = &auxBytes,
     .settings_key = &auxSettingsKey,
+    .held_bytes = &auxHeldBytes,
 };
 
 fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
@@ -1029,7 +1030,12 @@ fn auxFree(mp: *anyopaque, handle: abi.Handle) callconv(.c) void {
 
 fn auxBytes(_: *anyopaque, handle: abi.Handle) callconv(.c) u64 {
     const sn = snapOf(handle) orelse return 0;
-    return sn.bytes();
+    return sn.bytes(.whole);
+}
+
+fn auxHeldBytes(_: *anyopaque, handle: abi.Handle) callconv(.c) u64 {
+    const sn = snapOf(handle) orelse return 0;
+    return sn.bytes(.once);
 }
 
 fn auxImportPlan(mp: *anyopaque, header: abi.Str, out: *u64) callconv(.c) Verdict {

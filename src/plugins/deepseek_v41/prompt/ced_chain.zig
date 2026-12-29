@@ -78,7 +78,7 @@ test "dsv41 CED compression preserves both caches across four-span groups" {
         const result = @field(got.layers[20], field).?;
         try std.testing.expectEqual(xs.len * width, result.used);
         const n = result.used * result.width;
-        try d.evalAll(&.{ ref.buf, result.buf });
-        try std.testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(ref.buf).?[0..n], mlx.mlx_array_data_bfloat16(result.buf).?[0..n]);
+        try d.evalAll(&.{ ref.array(), result.array() });
+        try std.testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(ref.array()).?[0..n], mlx.mlx_array_data_bfloat16(result.array()).?[0..n]);
     }
 }

@@ -515,7 +515,7 @@ fn hostF64(x: A) ![]f64 {
 fn keyRows(sc: *dsv41.Scope, ls: *const dsv41.LState, n: usize) !A {
     const rows = ls.idx_k.?;
     var o = mlx.mlx_array_new();
-    return sc.res(mlx.mlx_slice(&o, rows.buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(n), ci(rows.width) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s), &o);
+    return sc.res(mlx.mlx_slice(&o, rows.array(), &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(n), ci(rows.width) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s), &o);
 }
 
 /// The unit roundoff of f32 and the bound on a sum of n terms: gamma_n = n u / (1 - n u).
@@ -722,7 +722,7 @@ fn toF32(sc: *dsv41.Scope, x: A) !A {
 /// Rows [from, to) of an append-only state buffer.
 fn bufRows(sc: *dsv41.Scope, r: dsv41.Rows, from: usize, to: usize) !A {
     var o = mlx.mlx_array_new();
-    return sc.res(mlx.mlx_slice(&o, r.buf, &[_]c_int{ ci(from), 0 }, 2, &[_]c_int{ ci(to), ci(r.width) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s), &o);
+    return sc.res(mlx.mlx_slice(&o, r.array(), &[_]c_int{ ci(from), 0 }, 2, &[_]c_int{ ci(to), ci(r.width) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s), &o);
 }
 
 /// Our pool step of KV source `li` against `compress` on the same state and step: comp rows and pending rows
@@ -1076,7 +1076,7 @@ const PoolBench = struct {
             const comp_used = ls.comp.?.used;
             const idx_used = ls.idx_k.?.used;
             for (0..b.n) |i| try dsv41.compress(sc, m, &m.dec_state.?, b.li, &m.layers[b.li].comp.?, b.x, b.p0 + i * b.rows);
-            const out = [4]A{ ls.comp.?.buf, ls.idx_k.?.buf, ls.pend_kv, ls.pend_gate };
+            const out = [4]A{ ls.comp.?.array(), ls.idx_k.?.array(), ls.pend_kv, ls.pend_gate };
             // Handles the scope frees with it; the state goes back to its start at the next build.
             var held: [4]A = undefined;
             for (&held, out) |*h, o| h.* = if (o.ctx != null) try sc.keep(sc.out(o)) else none;

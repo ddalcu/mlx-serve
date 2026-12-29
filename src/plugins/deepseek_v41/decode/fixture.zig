@@ -1222,8 +1222,8 @@ fn expectSameArray(gpa: std.mem.Allocator, a: A, b: A) !void {
 fn expectSameCaches(gpa: std.mem.Allocator, a: *const dsv41.Dsv41Model, b: *const dsv41.Dsv41Model) !void {
     for (a.dec_state.?.layers, b.dec_state.?.layers) |x, y| {
         try expectSameArray(gpa, x.win.buf, y.win.buf);
-        if (x.comp) |c| try expectSameArray(gpa, c.buf, y.comp.?.buf);
-        if (x.idx_k) |c| try expectSameArray(gpa, c.buf, y.idx_k.?.buf);
+        if (x.comp) |c| try expectSameArray(gpa, c.array(), y.comp.?.array());
+        if (x.idx_k) |c| try expectSameArray(gpa, c.array(), y.idx_k.?.array());
         if (x.pend_kv.ctx != null) try expectSameArray(gpa, x.pend_kv, y.pend_kv);
     }
 }
@@ -1237,8 +1237,8 @@ fn cachesOf(gpa: std.mem.Allocator, m: *const dsv41.Dsv41Model) ![][]f32 {
     }
     for (m.dec_state.?.layers) |ls| {
         try out.append(gpa, try dsv41.hostF32(ls.win.buf));
-        if (ls.comp) |c| try out.append(gpa, try dsv41.hostF32(c.buf));
-        if (ls.idx_k) |c| try out.append(gpa, try dsv41.hostF32(c.buf));
+        if (ls.comp) |c| try out.append(gpa, try dsv41.hostF32(c.array()));
+        if (ls.idx_k) |c| try out.append(gpa, try dsv41.hostF32(c.array()));
         if (ls.pend_kv.ctx != null) try out.append(gpa, try dsv41.hostF32(ls.pend_kv));
     }
     return out.toOwnedSlice(gpa);

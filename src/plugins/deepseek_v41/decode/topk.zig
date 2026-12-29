@@ -1223,7 +1223,7 @@ fn fixtureScores(sc: *Scope, fx: *fixture.Fixture, li: usize, x: A, qr: A, p0: u
     const owner = &fx.state().layers[20].idx_k.?;
     const nb = (p0 + rows) / m.cfg.dsv4_compress_ratios[li];
     var keys = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_slice(&keys, owner.buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(nb), ci(owner.width) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
+    try mlx.check(mlx.mlx_slice(&keys, owner.array(), &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(nb), ci(owner.width) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
     _ = try keep(sc, keys);
     const qm = try iw.wq_b.apply(sc, qr);
     var q3 = mlx.mlx_array_new();
