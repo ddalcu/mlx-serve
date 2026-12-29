@@ -106,10 +106,36 @@ echo "$PAR" | sed 's/^/    /'
 check "every answer matches the card's package" "$PAR_EXIT" "0"
 check "the decision engine is the D1 one" "$(grep -c '\[decision\] d1 engine ready' "$LOG")" "1"
 
+# The card's own package reads these two pictures at 0.99 for the right colour, 231 tokens each.
+cat > "$TMP/pictures.py" <<'PYEOF'
+import base64, json, struct, sys, urllib.request, zlib
+
+port, model = sys.argv[1], sys.argv[2]
+
+def png(rgb, side=448):
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    rows = (b"\0" + bytes(rgb) * side) * side
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+for name, rgb in (("red", (255, 0, 0)), ("blue", (0, 0, 255))):
+    body = {"model": model, "state": "", "images": [base64.b64encode(png(rgb)).decode()], "questions": {"colour": {
+        "type": "choice", "instructions": "What colour fills the image?", "criteria": {"red": "Red", "blue": "Blue"}}}}
+    req = urllib.request.Request(f"http://localhost:{port}/v1/decisions", json.dumps(body).encode(), {"content-type": "application/json"})
+    got = json.load(urllib.request.urlopen(req, timeout=300))
+    a = got["answers"]["colour"]
+    print(name, a["choice"], a["confidence"], got["usage"]["input_tokens"])
+    assert a["choice"] == name and a["confidence"] > 0.95 and got["usage"]["input_tokens"] == 231
+PYEOF
+
+echo "=== pictures ==="
+python3 -I "$TMP/pictures.py" "$PORT" "$MODEL_ID" 2>&1 | sed 's/^/    /'
+check "each picture is read for its own colour" "${PIPESTATUS[0]}" "0"
+
 echo "=== request contract ==="
 DEMO='{"model":"'"$MODEL_ID"'","state":"Refund me now.","questions":{"churn":{"type":"noul","instructions":"Cancel?"}}}'
-expect_code "a picture is refused by name (text-only build)" 400 '{"model":"'"$MODEL_ID"'","state":"x","questions":{"churn":{"type":"noul","instructions":"Cancel?"}},"images":["data:image/png;base64,AAAA"]}'
-grep -q "text-only" "$TMP/err.json" && ok "the 400 names the text-only build" || bad "the 400 names the text-only build"
+expect_code "a picture that does not decode is refused" 400 '{"model":"'"$MODEL_ID"'","state":"x","questions":{"churn":{"type":"noul","instructions":"Cancel?"}},"images":["data:image/png;base64,AAAA"]}'
+expect_code "video is refused" 400 '{"model":"'"$MODEL_ID"'","state":"x","questions":{"churn":{"type":"noul","instructions":"Cancel?"}},"video":"AAAA"}'
+grep -q "video or audio" "$TMP/err.json" && ok "the 400 names video and audio" || bad "the 400 names video and audio"
 expect_code "a one-level score is refused" 400 '{"model":"'"$MODEL_ID"'","state":"x","questions":{"u":{"type":"score","instructions":"x","criteria":["one"]}}}'
 expect_code "an unknown question type is refused" 400 '{"model":"'"$MODEL_ID"'","state":"x","questions":{"u":{"type":"rank","instructions":"x"}}}'
 expect_code "a choice without criteria is refused" 400 '{"model":"'"$MODEL_ID"'","state":"x","questions":{"u":{"type":"choice","instructions":"x"}}}'

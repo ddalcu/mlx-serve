@@ -16,6 +16,7 @@ const fp8_rows = @import("../../sdk/quant/fp8_rows.zig");
 const qmatmulBits = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 const array = @import("../../mlx/array.zig");
 const set = @import("set.zig");
+const pictures = @import("pictures.zig");
 const abi = @import("../../abi/plugin.zig");
 const image_pixels = @import("../../sdk/media/image_pixels.zig");
 const weights_load = @import("../../sdk/weights/load.zig");
@@ -70,7 +71,7 @@ const FALLBACK_POOL: [POOL_LEN][]const u8 = blk: {
 pub const Variant = struct {
     /// `d1_attention: set` (d1-2B): one row per group of questions, read at their slots.
     set: bool = false,
-    /// A d1-2B pack with a `vision_config`: its tower reads pictures.
+    /// A pack with a `vision_config`: its tower reads pictures (D1-3B's only once its weights are found).
     vision: bool = false,
     set_size: u32 = 4,
     /// `d1_codes`: past 26 options, 00.. (1) or AA, AB.. (2).
@@ -91,7 +92,7 @@ pub const Image = struct {
 /// The most pictures one request carries.
 const MAX_IMAGES = 16;
 
-/// A request's `images` (data URIs or bare base64), decoded; `vision`: the pack reads pictures (d1-2B).
+/// A request's `images` (data URIs or bare base64), decoded; `vision`: the pack reads pictures.
 pub fn decodeImages(a: std.mem.Allocator, value: ?std.json.Value, vision: bool) ![]Image {
     const v = value orelse return a.alloc(Image, 0);
     if (v == .null) return a.alloc(Image, 0);
@@ -763,6 +764,8 @@ pub const Engine = struct {
     tok: tokenizer_mod.Tokenizer,
     variant: Variant,
     calibration: set.Calibration = .{},
+    /// D1-3B's vision tower; d1-2B's belongs to its trunk.
+    tower: ?pictures.Tower = null,
 
     /// A dir whose config.json names a d1 `D1Model`: D1-3B's bf16 LFM2.5-VL weights in the card's own layout, or a
     /// d1-2B / d1-Omni-2B pack (LFM3, set attention) in mlx-vlm's layout.
@@ -793,10 +796,17 @@ pub const Engine = struct {
         try self.trunk.load(io, allocator, dir, mlx.gpuStream(), weights);
         loaded = true;
         self.head = try self.trunk.weight(.head);
+        if (!variant.set and variant.vision) {
+            const text = try std.json.Stringify.valueAlloc(allocator, cfg.value, .{});
+            defer allocator.free(text);
+            self.tower = try pictures.Tower.load(io, allocator, dir, text);
+            self.variant.vision = self.tower != null;
+        }
         return self;
     }
 
     pub fn deinit(self: *Engine) void {
+        if (self.tower) |*t| t.deinit(self.allocator);
         self.trunk.close(true);
         self.tok.deinit();
         self.calibration.deinit();
@@ -855,7 +865,7 @@ pub const Engine = struct {
         const input_tokens = if (self.variant.set)
             try self.readSet(a, state, questions.qs, plans, probs, &done, images, max_input_tokens)
         else
-            try self.readBranches(a, state, questions.qs, plans, probs, &done, max_input_tokens);
+            try self.readBranches(a, state, questions.qs, plans, probs, &done, images, max_input_tokens);
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
@@ -867,9 +877,10 @@ pub const Engine = struct {
         return out.toOwnedSlice(a);
     }
 
-    /// D1-3B: the state once, then each question from its snapshot, read at its branch's last row.
-    fn readBranches(self: *Engine, a: std.mem.Allocator, state: std.json.Value, qs: []const Question, plans: []const Plan, probs: [][]f64, done: *usize, max_input_tokens: usize) !usize {
-        const prefix = try prefixText(a, state);
+    /// D1-3B: the pictures and the state once, then each question from their snapshot, read at its branch's last row.
+    fn readBranches(self: *Engine, a: std.mem.Allocator, state: std.json.Value, qs: []const Question, plans: []const Plan, probs: [][]f64, done: *usize, images: []const Image, max_input_tokens: usize) !usize {
+        var media_rows: usize = 0;
+        const prefix = if (images.len == 0) try prefixText(a, state) else try self.picturePrefix(a, state, images, &media_rows);
         defer a.free(prefix);
         const prefix_ids = try self.tok.encode(a, prefix);
         defer a.free(prefix_ids);
@@ -888,12 +899,34 @@ pub const Engine = struct {
             input_tokens += sfx.len;
             if (input_tokens > max_input_tokens) return error.TooManyInputTokens;
         }
+        const media: A = if (images.len == 0) .{ .ctx = null } else try self.tower.?.encode(a, images);
+        defer if (media.ctx != null) free(media);
+        // One row per placeholder, or the splice would misplace them.
+        if (media.ctx != null and (mlx.getShape(media)[1] != media_rows or
+            std.mem.count(u32, prefix_ids, &.{self.trunk.parsed.placeholder_ids.image}) != media_rows)) return error.D1VisionFailed;
         var emit: ReadoutEmit = .{ .eng = self, .a = a, .plans = plans, .probs = probs, .done = done };
         const branches = try a.alloc([]const u32, qs.len);
         defer a.free(branches);
         for (suffixes, branches) |s, *b| b.* = s;
-        try dtrunk.scoreBranches(a, &self.trunk, prefix_ids, branches, &emit, ReadoutEmit.run);
+        try dtrunk.scoreBranches(a, &self.trunk, prefix_ids, media, branches, &emit, ReadoutEmit.run);
         return input_tokens;
+    }
+
+    /// `prefixText` with the pictures' markup at the head of the user turn. A null state is the pictures alone, with no
+    /// header (`prompt.prefix_text`). `rows`: the placeholders the markup holds; the caller's own stay text.
+    fn picturePrefix(self: *Engine, a: std.mem.Allocator, state: std.json.Value, images: []const Image, rows: *usize) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.appendSlice(a, BOS ++ IM_START ++ "user\n");
+        for (images) |im| rows.* += try self.tower.?.markup(a, &out, im.w, im.h);
+        if (state != .null) {
+            const block = try stateBlock(a, state);
+            defer a.free(block);
+            const plain = try std.mem.replaceOwned(u8, a, block, pictures.PLACEHOLDER, "<\u{200b}image>");
+            defer a.free(plain);
+            try out.print(a, "{s}\nQUESTION:\n", .{plain});
+        }
+        return out.toOwnedSlice(a);
     }
 
     /// d1-2B (`SystemOne.run` for one request): the state and up to `set_size` questions a row (`pack_set`), each
@@ -1082,7 +1115,10 @@ fn variantOf(cfg: std.json.ObjectMap) !Variant {
     const map = cfg.get("auto_map") orelse return .{};
     if (map != .object) return .{};
     const cls = map.object.get("AutoModel") orelse return .{};
-    if (cls != .string or std.mem.eql(u8, cls.string, "modeling_d1.D1Model")) return .{};
+    if (cls != .string or std.mem.eql(u8, cls.string, "modeling_d1.D1Model")) {
+        const vc = cfg.get("vision_config") orelse return .{};
+        return .{ .vision = vc == .object };
+    }
     const attention = cfg.get("d1_attention");
     if (attention == null or attention.? != .string or !std.mem.eql(u8, attention.?.string, "set")) return error.D1UnsupportedAttention;
     var v: Variant = .{ .set = true, .vision = cfg.get("vision_config") != null };
@@ -1139,6 +1175,8 @@ const TokVocab = struct {
 pub fn errorMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.D1BadImages => "\"images\" must be an array of up to 16 base64 or data-URI pictures (PNG, JPEG, GIF, BMP)",
+        error.D1TextOnly => "this d1 pack has no vision tower: it reads text only",
+        error.D1NoVideoAudio => "d1 does not read video or audio yet",
         error.D1ImageUrlUnsupported => "an image URL is not fetched; send the picture as base64 or a data URI",
         error.D1VisionFailed => "the vision tower failed on a picture",
         error.D1NoQuestions => "\"questions\" must be a non-empty object",
@@ -1430,9 +1468,10 @@ test "d1 variant: D1-3B is the defaults; an LFM3 d1 reads set attention or is re
 
 test {
     _ = set;
+    _ = pictures;
 }
 
-test "d1 images: a PNG data URI decodes to its RGB; D1-3B and junk are refused by name" {
+test "d1 images: a PNG data URI decodes to its RGB; a pack with no tower and junk are refused by name" {
     const a = testing.allocator;
     const rgb = [_]u8{ 255, 0, 0, 0, 128, 255 };
     const png = try @import("../../sdk/media/png.zig").encodeRgb(a, &rgb, 2, 1);

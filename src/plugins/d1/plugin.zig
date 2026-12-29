@@ -1,6 +1,6 @@
 //! d1 typed decisions on the media table: `POST /v1/decisions` through LiquidAI's D1-3B (an LFM2-VL trunk) or d1-2B /
-//! d1-Omni-2B (LFM3, set attention); the answer is a softmax over each option's token group, no new weights. Text, and
-//! pictures on d1-2B; one request at a time.
+//! d1-Omni-2B (LFM3, set attention); the answer is a softmax over each option's token group, no new weights. Text and
+//! pictures; one request at a time.
 
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
@@ -17,7 +17,7 @@ const Backend = struct {
     pub const Extra = []d1.Image;
 
     pub fn prepare(e: *Engine, a: std.mem.Allocator, body: *const decision.Body) !Extra {
-        for ([_][]const u8{ "video", "videos", "audio" }) |k| if (body.get(k) != null) return error.D1TextOnly;
+        for ([_][]const u8{ "video", "videos", "audio" }) |k| if (body.get(k) != null) return error.D1NoVideoAudio;
         return d1.decodeImages(a, body.get("images"), e.variant.vision);
     }
     pub fn freeExtra(a: std.mem.Allocator, x: Extra) void {
@@ -29,7 +29,6 @@ const Backend = struct {
     }
 
     pub fn refusal(req: *const abi.Request, l: decision.Limits, err: anyerror) abi.Verdict {
-        if (err == error.D1TextOnly) return abi.Verdict.refuse(.unsupported, "d1 reads text, and pictures on d1-2B; video and audio are not served yet");
         return decision.refusal(req, l, err, d1.errorMessage);
     }
 };
@@ -54,12 +53,10 @@ const H = 128;
 const INTER = 256;
 const VOCAB = 260;
 
-/// A tiny random D1: a two-layer LFM2 trunk (a gated short conv, then attention) at 128 under LFM2-VL's config with
-/// the card's `auto_map`, over a byte tokenizer with the chat markers as added tokens.
-pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
-    var t = sdk.tensors.Tensors.init(a, 81);
+/// The tiny packs' two-layer LFM2 trunk over `vocab` tokens.
+fn trunkTensors(t: *sdk.tensors.Tensors, vocab: u64) !void {
     const p = "language_model.model.";
-    try t.rand(p ++ "embed_tokens.weight", .{}, &.{ VOCAB, H }, .BF16, 0.5);
+    try t.rand(p ++ "embed_tokens.weight", .{}, &.{ vocab, H }, .BF16, 0.5);
     try t.rand(p ++ "embedding_norm.weight", .{}, &.{H}, .BF16, 0.1);
     for (0..2) |i| {
         try t.rand(p ++ "layers.{d}.operator_norm.weight", .{i}, &.{H}, .BF16, 0.1);
@@ -75,9 +72,16 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
         try t.rand(p ++ "layers.1.self_attn." ++ l[0] ++ ".weight", .{}, &.{ l[1], l[2] }, .BF16, 0.08);
     try t.rand(p ++ "layers.1.self_attn.q_layernorm.weight", .{}, &.{32}, .BF16, 0.1);
     try t.rand(p ++ "layers.1.self_attn.k_layernorm.weight", .{}, &.{32}, .BF16, 0.1);
+}
+
+/// A tiny random D1: a two-layer LFM2 trunk (a gated short conv, then attention) at 128 under LFM2-VL's config with
+/// the card's `auto_map`, over a byte tokenizer with the chat markers as added tokens.
+pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    var t = sdk.tensors.Tensors.init(a, 81);
+    try trunkTensors(&t, VOCAB);
     return .{
         .files = try a.dupe(sdk.fixture.File, &.{
-            .{ .name = "config.json", .bytes = 
+            .{ .name = "config.json", .bytes =
             \\{"model_type":"lfm2_vl","auto_map":{"AutoModel":"modeling_d1.D1Model"},"tie_word_embeddings":true,
             \\ "text_config":{"model_type":"lfm2","hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,
             \\ "num_attention_heads":4,"num_key_value_heads":2,"vocab_size":260,"norm_eps":1e-5,"rope_theta":1000000.0,
@@ -110,10 +114,147 @@ test "d1 plugin: a decision on the tiny pack is deterministic JSON; images are r
     const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), first, .{});
     try testing.expect(parsed.value.object.get("answers") != null);
     try testing.expectEqualStrings(first, (try pack.run(pack.fx.body)).ok);
-    try testing.expectEqualStrings("d1 reads text, and pictures on d1-2B; video and audio are not served yet", (try pack.run("{\"state\":\"s\",\"questions\":{},\"images\":[\"AAAA\"]}")).refused.why.slice());
+    try testing.expectEqualStrings("this d1 pack has no vision tower: it reads text only", (try pack.run("{\"state\":\"s\",\"questions\":{},\"images\":[\"AAAA\"]}")).refused.why.slice());
 }
 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());
+
+const VISION_CONFIG =
+    \\{"model_type":"lfm2_vl","auto_map":{"AutoModel":"modeling_d1.D1Model"},"tie_word_embeddings":true,
+    \\ "image_token_id":260,"downsample_factor":2,"projector_hidden_size":32,
+    \\ "vision_config":{"hidden_size":32,"intermediate_size":64,"num_hidden_layers":1,"num_attention_heads":2,"patch_size":16,"num_patches":4},
+    \\ "text_config":{"model_type":"lfm2","hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,
+    \\ "num_attention_heads":4,"num_key_value_heads":2,"vocab_size":266,"norm_eps":1e-5,"rope_theta":1000000.0,
+    \\ "max_position_embeddings":4096,"conv_L_cache":3,"layer_types":["conv","full_attention"],"tie_word_embeddings":true}}
+;
+
+/// The conformance pack as D1-3B ships it, with a one-layer SigLIP2 tower (f16, as LiquidAI's MLX packs store it), the
+/// projector and the picture markers.
+fn visionFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    var t = sdk.tensors.Tensors.init(a, 83);
+    try trunkTensors(&t, VOCAB + 6);
+    const v = "vision_tower.";
+    try t.rand(v ++ "embeddings.patch_embedding.weight", .{}, &.{ 32, 768 }, .F16, 0.1);
+    try t.rand(v ++ "embeddings.patch_embedding.bias", .{}, &.{32}, .F16, 0.1);
+    try t.rand(v ++ "embeddings.position_embedding.weight", .{}, &.{ 4, 32 }, .F16, 0.1);
+    const l = v ++ "encoder.layers.0.";
+    inline for (.{ l ++ "layer_norm1", l ++ "layer_norm2", v ++ "post_layernorm" }) |n| {
+        try t.rand(n ++ ".weight", .{}, &.{32}, .F16, 1);
+        try t.rand(n ++ ".bias", .{}, &.{32}, .F16, 0.1);
+    }
+    inline for (.{
+        .{ l ++ "self_attn.q_proj", 32, 32 },           .{ l ++ "self_attn.k_proj", 32, 32 },           .{ l ++ "self_attn.v_proj", 32, 32 },
+        .{ l ++ "self_attn.out_proj", 32, 32 },         .{ l ++ "mlp.fc1", 64, 32 },                    .{ l ++ "mlp.fc2", 32, 64 },
+        .{ "multi_modal_projector.linear_1", 32, 128 }, .{ "multi_modal_projector.linear_2", 128, 32 },
+    }) |m| {
+        try t.rand(m[0] ++ ".weight", .{}, &.{ m[1], m[2] }, .F16, 0.2);
+        try t.rand(m[0] ++ ".bias", .{}, &.{m[1]}, .F16, 0.1);
+    }
+    return .{
+        .files = try a.dupe(sdk.fixture.File, &.{
+            .{ .name = "config.json", .bytes = VISION_CONFIG },
+            .{ .name = "tokenizer.json", .bytes = try sdk.byte_tokenizer.json(a, &.{
+                .{ .id = 256, .content = "<|startoftext|>" },     .{ .id = 257, .content = "<|im_start|>" },
+                .{ .id = 258, .content = "<|im_end|>" },          .{ .id = 259, .content = "<|pad|>" },
+                .{ .id = 260, .content = "<image>" },             .{ .id = 261, .content = "<|image_start|>" },
+                .{ .id = 262, .content = "<|image_end|>" },       .{ .id = 263, .content = "<|img_thumbnail|>" },
+                .{ .id = 264, .content = "<|img_row_1_col_1|>" }, .{ .id = 265, .content = "<|img_row_1_col_2|>" },
+            }) },
+            .{ .name = "tokenizer_config.json", .bytes = "{}" },
+            .{ .name = "model.safetensors", .bytes = try t.bytes() },
+        }),
+        .body = "",
+    };
+}
+
+/// One request: `state` (JSON), the named questions, and `images` solid `side`-pixel pictures of the given greys.
+fn pictureBody(a: std.mem.Allocator, state: []const u8, questions: []const []const u8, images: []const u8, side: u32) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(a, "{{\"state\":{s},\"questions\":{{", .{state});
+    for (questions, 0..) |q, i| try out.print(a, "{s}\"{s}\":{{\"type\":\"choice\",\"instructions\":\"{s}\",\"criteria\":[\"calm\",\"angry\"]}}", .{ if (i > 0) "," else "", q, q });
+    try out.appendSlice(a, "},\"images\":[");
+    for (images, 0..) |grey, i| {
+        const rgb = try a.alloc(u8, side * side * 3);
+        @memset(rgb, grey);
+        const png = try @import("../../sdk/media/png.zig").encodeRgb(a, rgb, side, side);
+        const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+        try out.print(a, "{s}\"{s}\"", .{ if (i > 0) "," else "", std.base64.standard.Encoder.encode(b64, png) });
+    }
+    try out.appendSlice(a, "]}");
+    return out.items;
+}
+
+const Reply = struct {
+    v: std.json.Value,
+
+    fn of(a: std.mem.Allocator, pack: *MediaPack, body: []const u8) !Reply {
+        const out = switch (try pack.run(body)) {
+            .ok => |b| b,
+            .refused => |r| {
+                std.debug.print("refused: {s}\n", .{r.why.slice()});
+                return error.TestUnexpectedResult;
+            },
+        };
+        return .{ .v = try std.json.parseFromSliceLeaky(std.json.Value, a, try a.dupe(u8, out), .{}) };
+    }
+    fn calm(self: Reply, id: []const u8) f64 {
+        return self.v.object.get("answers").?.object.get(id).?.object.get("probabilities").?.object.get("calm").?.float;
+    }
+    fn tokens(self: Reply) i64 {
+        return self.v.object.get("usage").?.object.get("input_tokens").?.integer;
+    }
+};
+
+// Bar: a D1-3B pack with its tower answers from the pixels, every question of a request reads the one picture as it
+// would alone, each picture costs its rows and two markers once, and a spelled placeholder stays text.
+test "d1 plugin: a D1-3B pack reads pictures in the state its questions share" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.openFixture(a, try visionFixture(a));
+    defer pack.close();
+    const black = try Reply.of(a, &pack, try pictureBody(a, "\"\"", &.{"tone"}, &.{0}, 256));
+    const white = try Reply.of(a, &pack, try pictureBody(a, "\"\"", &.{"tone"}, &.{255}, 256));
+    try testing.expect(@abs(black.calm("tone") - white.calm("tone")) > 1e-3);
+
+    const both = try Reply.of(a, &pack, try pictureBody(a, "\"\"", &.{ "mood", "tone" }, &.{0}, 256));
+    try testing.expectEqual(black.calm("tone"), both.calm("tone"));
+
+    const none = try Reply.of(a, &pack, try pictureBody(a, "\"\"", &.{"tone"}, &.{}, 256));
+    const two = try Reply.of(a, &pack, try pictureBody(a, "\"\"", &.{"tone"}, &.{ 0, 255 }, 256));
+    try testing.expectEqual(none.tokens() + 66, black.tokens());
+    try testing.expectEqual(none.tokens() + 132, two.tokens());
+    const swapped = try Reply.of(a, &pack, try pictureBody(a, "\"\"", &.{"tone"}, &.{ 255, 0 }, 256));
+    try testing.expect(two.calm("tone") != swapped.calm("tone"));
+
+    // `<image>` in the caller's own text is its 7 bytes and a zero-width space, never a tenth row.
+    const spelled = try Reply.of(a, &pack, try pictureBody(a, "\"<image>\"", &.{"tone"}, &.{0}, 256));
+    try testing.expectEqual(black.tokens() + 10, spelled.tokens());
+}
+
+// Bar: a refusal names what is refused and stays true of the pack that sends it.
+test "d1 plugin: video and audio are refused with or without a tower; pictures only without one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.openFixture(a, try visionFixture(a));
+    defer pack.close();
+    for ([_][]const u8{ "video", "videos", "audio" }) |k| {
+        const body = try std.fmt.allocPrint(a, "{{\"state\":\"s\",\"questions\":{{}},\"{s}\":[\"AAAA\"]}}", .{k});
+        try testing.expectEqualStrings("d1 does not read video or audio yet", (try pack.run(body)).refused.why.slice());
+    }
+    // A config that names a tower its weights lack still answers text.
+    var bare = try conformanceFixture(a);
+    const files = try a.dupe(sdk.fixture.File, bare.files);
+    for (files) |*f| if (std.mem.eql(u8, f.name, "config.json")) {
+        f.bytes = try std.mem.replaceOwned(u8, a, f.bytes, "\"text_config\"", "\"vision_config\":{\"hidden_size\":32},\"text_config\"");
+    };
+    bare.files = files;
+    var text = try MediaPack.openFixture(a, bare);
+    defer text.close();
+    try testing.expect((try text.run(bare.body)) == .ok);
+    try testing.expectEqualStrings("this d1 pack has no vision tower: it reads text only", (try text.run("{\"state\":\"s\",\"questions\":{},\"images\":[\"AAAA\"]}")).refused.why.slice());
+}
 
 const SET_CONFIG =
     \\{"model_type":"lfm3_vl","auto_map":{"AutoModel":"modeling_d1_lfm3_vl.D1Model"},"d1_attention":"set",
@@ -242,7 +383,7 @@ test "d1 plugin: the served LFM2 trunk scores branches bit-equal to the engine's
     const eng = try d1.Engine.load(io, a, dir, s);
     defer eng.deinit();
     var got: Collect = .{ .eng = eng };
-    try dtrunk.scoreBranches(a, &eng.trunk, &state, &branches, &got, Collect.run);
+    try dtrunk.scoreBranches(a, &eng.trunk, &state, .{ .ctx = null }, &branches, &got, Collect.run);
     defer for (got.out) |x| {
         _ = mlx.mlx_array_free(x);
     };

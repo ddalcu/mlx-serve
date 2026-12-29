@@ -11,36 +11,37 @@ const S = mlx.mlx_stream;
 const none: A = .{ .ctx = null };
 
 /// The state runs once; each branch then runs from a restored snapshot of the state's caches (KV, conv/SSM
-/// entries and position), so no branch sees another. `emit(ctx, i, h)` gets branch i's final-norm hidden
+/// entries and position), so no branch sees another. `media`: rows for the state's placeholder ids, or none. `emit(ctx, i, h)` gets branch i's final-norm hidden
 /// `[1, L, H]`, evaluated; the helper frees it once `emit` returns.
 pub fn scoreBranches(
     a: std.mem.Allocator,
     trunk: *Trunk,
     state_ids: []const u32,
+    media: A,
     branches: []const []const u32,
     ctx: anytype,
     comptime emit: fn (@TypeOf(ctx), usize, A) anyerror!void,
 ) !void {
     var cache = try trunk_mod.Cache.init(a, trunk.parsed.shell.num_hidden_layers);
     defer cache.deinit();
-    const h_state = try forwardIds(trunk, &cache, state_ids);
+    const h_state = try forwardIds(trunk, &cache, state_ids, media);
     free(h_state);
     var snap = try cache.snapshot();
     defer snap.deinit();
     for (branches, 0..) |ids, i| {
         try cache.restore(&snap);
-        const h = try forwardIds(trunk, &cache, ids);
+        const h = try forwardIds(trunk, &cache, ids, none);
         defer free(h);
         try emit(ctx, i, h);
     }
 }
 
 /// The final-norm hidden `[1, L, H]` of `ids` after what `cache` holds, evaluated.
-pub fn forwardIds(trunk: *Trunk, cache: *trunk_mod.Cache, ids: []const u32) !A {
+pub fn forwardIds(trunk: *Trunk, cache: *trunk_mod.Cache, ids: []const u32, media: A) !A {
     const shape = [_]c_int{ 1, @intCast(ids.len) };
     const arr = mlx.mlx_array_new_data(ids.ptr, &shape, 2, .uint32);
     defer free(arr);
-    const h = try trunk.forward(cache, arr, .{});
+    const h = try trunk.forward(cache, arr, .{ .media = media });
     errdefer free(h);
     try mlx.check(mlx.mlx_array_eval(h));
     return h;
