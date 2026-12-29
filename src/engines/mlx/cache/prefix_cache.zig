@@ -14803,8 +14803,7 @@ test "HotPrefixCache module: rows a chat's states share are billed once, to one 
     var bound: plugin_driver.Bound = undefined;
     var xfm: transformer_mod.Transformer = undefined;
     const binding = fake.bind(&bound, &xfm);
-    // Room for the rows once.
-    var cache = HotPrefixCache.initWithMem(testing.allocator, 8, 200);
+    var cache = HotPrefixCache.initWithMem(testing.allocator, 8, 200); // room for the rows once
     defer cache.deinit();
     const ids = [_]u32{ 1, 2, 3, 4, 5, 6 };
     var chat: ModuleFake.Chat = .{ .rows = 100 };
@@ -14818,8 +14817,7 @@ test "HotPrefixCache module: rows a chat's states share are billed once, to one 
         try testing.expectEqual(i, cache.entryCount());
         try testing.expectEqual(100 + 10 * i, cache.current_kv_bytes);
     }
-    // The request's own bill has them now.
-    for ([_]bool{ true, false }, [_]u64{ 30, 130 }) |live, held| {
+    for ([_]bool{ true, false }, [_]u64{ 30, 130 }) |live, held| { // a running request's own bill has them
         chat.live = live;
         cache.rebill();
         try testing.expectEqual(held, cache.current_kv_bytes);
