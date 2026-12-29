@@ -47,8 +47,23 @@ pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
 }
 
 pub fn releasePromise(sch: *Scheduler, slot: *Slot) void {
-    if (slot.promise_epoch == sch.promise_ledger.epoch) sch.promise_ledger.release(slot.memory_promised);
-    slot.memory_promised = 0;
+    keepPromised(sch, slot, 0);
+}
+
+/// `slot`'s prompt is read: its pass's working set is free again, and prompts are read one after another. Only what the
+/// request holds and grows into stays promised.
+pub fn releasePass(sch: *Scheduler, slot: *Slot) void {
+    const cfg = slot.model.config orelse return;
+    const kept_fn = scheduler_mod.prefill_admission_kept orelse return;
+    const kept = kept_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, slot.enable_mtp);
+    keepPromised(sch, slot, kept +| ablation_req.billBytes(slot.ctx.ablation));
+}
+
+/// Lowers `slot`'s promise to `kept` bytes; never raises it.
+fn keepPromised(sch: *Scheduler, slot: *Slot, kept: u64) void {
+    const back = slot.memory_promised -| kept;
+    if (slot.promise_epoch == sch.promise_ledger.epoch) sch.promise_ledger.release(back);
+    slot.memory_promised -= back;
 }
 
 /// One pending-drain candidate (or live decoding slot), reduced to what

@@ -13,6 +13,7 @@ const testing = std.testing;
 
 const slotHoldsForMemory = @import("admission/pending.zig").slotHoldsForMemory;
 const releasePromise = @import("admission/pending.zig").releasePromise;
+const releasePass = @import("admission/pending.zig").releasePass;
 const AdmitCand = @import("admission/pending.zig").AdmitCand;
 const admitPendingTick = @import("admission/pending.zig").admitPendingTick;
 const slotSingleFlight = @import("batching/verdict.zig").slotSingleFlight;
@@ -106,9 +107,13 @@ pub const AdmitOutcome = enum {
 /// publish and move into `decoding`. The caller holds the slot's `in_pass`.
 pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     const outcome = admitAndPrefill(sch, slot);
-    // Only a slot in `decoding` reaches the cull that releases its promise; a requeued one is billed again.
-    if (outcome != .decoding) releasePromise(sch, slot);
+    settlePromise(sch, slot, outcome);
     return outcome;
+}
+
+/// Only a slot in `decoding` reaches the cull that releases its promise; a requeued one is billed again.
+fn settlePromise(sch: *Scheduler, slot: *Slot, outcome: AdmitOutcome) void {
+    if (outcome == .decoding) releasePass(sch, slot) else releasePromise(sch, slot);
 }
 
 fn settlePrefillFailure(slot: *Slot, cause: anyerror) anyerror {
@@ -883,6 +888,57 @@ fn expectLatePrefillError(cause: anyerror) !void {
     try testing.expectEqual(error.OutOfMemory, settlePrefillFailure(&slot, cause));
     try testing.expect(ffi.latchingFaultFiredForTest());
     try ffi.checkErrorDecode();
+}
+
+test "a request whose prompt is read keeps promised only what it still needs" {
+    const TwoModels = @import("cache/budget.zig").TwoModels;
+    const scheduler_mod = @import("scheduler.zig");
+    const GB: u64 = 1 << 30;
+    const Bill = struct {
+        // Two whole bills fit side by side with the margin, a third does not.
+        fn numbers(_: *const @import("../../sdk/config/model.zig").ModelConfig, _: usize, _: u32, _: transformer_mod.KVQuantConfig, _: bool) [2]u64 {
+            return .{ 10 * GB, 25 * GB };
+        }
+        fn kept(_: *const @import("../../sdk/config/model.zig").ModelConfig, _: usize, _: u32, _: transformer_mod.KVQuantConfig, _: bool) u64 {
+            return GB;
+        }
+    };
+    const numbers_before = scheduler_mod.globals().prefill_admission_numbers;
+    defer scheduler_mod.globals().prefill_admission_numbers = numbers_before;
+    const kept_before = scheduler_mod.prefill_admission_kept;
+    defer scheduler_mod.prefill_admission_kept = kept_before;
+    scheduler_mod.globals().prefill_admission_numbers = &Bill.numbers;
+    scheduler_mod.prefill_admission_kept = &Bill.kept;
+    var t: TwoModels = .{};
+    try t.init(0);
+    defer t.deinit();
+    var xfm = try @import("modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], @import("../../mlx/ffi.zig").mlx_default_cpu_stream_new());
+    defer xfm.deinit();
+    t.model[0].transformer = &xfm;
+    defer t.model[0].transformer = null;
+    const sch = &t.sch;
+    sch.allocator = testing.allocator;
+    sch.gen_reserve_bytes = 0;
+    sch.promise_ledger = .{};
+    var slots: [3]*Slot = undefined;
+    for (&slots, [_][]const u32{ &.{1}, &.{2}, &.{3} }) |*s, ids| {
+        s.* = try t.request(0, ids);
+        try sch.pending.append(testing.allocator, s.*); // `deinit` frees what is still in a list
+    }
+    for (slots[0..2]) |s| {
+        try testing.expect(!slotHoldsForMemory(sch, s));
+        _ = sch.pending.orderedRemove(0);
+        try sch.decoding.append(testing.allocator, s);
+    }
+    // Both prompts are still to be read: the third would run beside two passes.
+    try testing.expect(slotHoldsForMemory(sch, slots[2]));
+    for (slots[0..2]) |s| settlePromise(sch, s, .decoding);
+    try testing.expectEqual(2 * GB, sch.promise_ledger.promised);
+    try testing.expect(!slotHoldsForMemory(sch, slots[2]));
+    // One that leaves without decoding gives all of it back, and so does the end of the others.
+    settlePromise(sch, slots[2], .held);
+    for (slots[0..2]) |s| releasePromise(sch, s);
+    try testing.expectEqual(0, sch.promise_ledger.promised);
 }
 
 test "a slot held for memory does not hold back the rest of its batch" {
