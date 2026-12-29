@@ -842,23 +842,11 @@ fn stochasticRoundWithLaw(self: *Generator, allocator: std.mem.Allocator, compti
     var pending = if (draft) |d| try mod.dsparkBeginWith(mdl, allocator, &mdl.dec_state.?, t1, d) else try mod.dsparkBegin(mdl, allocator, &mdl.dec_state.?, t1);
     defer pending.deinit();
     if (mod == dsv41_mod and source == .model and draft != null) pending.phases.draft_ns = mdl.ds_draft_ns;
-    if (law) |q| {
-        const ids = pending.verify[0 .. pending.b + 1];
-        const draw = try stochasticVerdict(self, pending.vl_g, ids, mdl.vocab, accepted_cap, q, .exact);
-        // Leave tool openers and temperature transitions pending so the next draw uses the new rules.
-        const stops = if (@hasDecl(Generator, "dsparkStops")) self.dsparkStops() else self.eos_token_ids;
-        const result = stopPending(draw, ids, stops);
-        pending.lapVerify(mdl);
-        return finishStochasticRound(allocator, mod, mdl, &pending, result);
-    }
-    const drawn = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null, draftRule(self.dspark_typical, source == .context));
+    const drawn = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, law, draftRule(self.dspark_typical, source == .context));
     const verdict = stopPending(drawn, pending.verify[0 .. pending.b + 1], self.dsparkStops());
     pending.lapVerify(mdl);
-    return finishStochasticRound(allocator, mod, mdl, &pending, verdict);
-}
 
-fn finishStochasticRound(allocator: std.mem.Allocator, comptime mod: type, mdl: anytype, pending: anytype, verdict: Verdict) !mod.DsparkRound {
-    const round = try mod.dsparkFinish(mdl, allocator, &mdl.dec_state.?, pending, verdict.accepted, verdict.next_token);
+    const round = try mod.dsparkFinish(mdl, allocator, &mdl.dec_state.?, &pending, verdict.accepted, verdict.next_token);
     mod.dsparkObserve(mdl, round.phases);
     return round;
 }
@@ -1589,69 +1577,6 @@ test "dsparkVerifyDrafts: V4.1 buys the sixth row for both a confident draft and
     try testing.expectEqual(@as(u32, 5), dflash_policy.copyRowsFor(&pol.copy, 20, 5, pol.plain.ms));
 }
 
-test "sampled DSpark: the decision to verify cannot depend on a later draw" {
-    const cal: dflash_policy.Calibration = .{ .head = true };
-    var costs: dflash_policy.Costs = @splat(2);
-    costs[1] = 1;
-    costs[2] = 1.6;
-    costs[3] = 1.61;
-    const conf = [_]f32{ 0, 10, 10 };
-    try testing.expect(dsparkVerifyDrafts(&conf, &cal, &cal, &costs) > 0);
-    try testing.expectEqual(@as(usize, 0), causalDrafts(&conf, &cal, &cal, &costs));
-    try testing.expectEqual(@as(usize, 2), causalDrafts(conf[1..], &cal, &cal, &costs));
-}
-
-test "sampled DSpark: only unseeded exact stochastic requests draw proposals" {
-    var gen: Generator = undefined;
-    gen.sampling = .{ .temperature = 0.8 };
-    gen.dspark_typical = null;
-    gen.dspark_stochastic = true;
-    try testing.expect(sampleStage(&gen));
-    gen.sampling.seed = 41;
-    try testing.expect(!sampleStage(&gen));
-    gen.sampling.seed = null;
-    gen.dspark_typical = .{ .delta = 0.09 };
-    try testing.expect(!sampleStage(&gen));
-    gen.dspark_typical = null;
-    gen.sampling.temperature = 0;
-    try testing.expect(!sampleStage(&gen));
-    gen.sampling.temperature = 0.8;
-    gen.dspark_stochastic = false;
-    try testing.expect(!sampleStage(&gen));
-}
-
-test "sampled DSpark: a truncated draft rejects into the filtered target residual" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const s = mlx.gpuStream();
-    const mask = try @import("../sampling/params.zig").buildSuppressMask(&.{0}, 4, 4, s);
-    defer _ = mlx.mlx_array_free(mask);
-    var xfm: Transformer = undefined;
-    xfm.s = s;
-    xfm.plugin = null;
-    var gen: Generator = undefined;
-    gen.xfm = &xfm;
-    gen.prng = std.Random.DefaultPrng.init(42);
-    gen.sampling = .{ .temperature = 0.8, .top_k = 2, .top_p = 0.95, .suppress_mask = mask };
-    // Row 0 becomes [0, 1/2, 1/2, 0]. A rejected 0 leaves all residual mass on 2.
-    const scores = [_]f32{ 9, 1, 1, -1, 9, -4, -4, 8 };
-    const logits = mlx.mlx_array_new_data(&scores, &[_]c_int{ 2, 4 }, 2, .float32);
-    defer _ = mlx.mlx_array_free(logits);
-    const rows = [_]f32{ 0.5, 0.5, 0, 0, 0, 0, 1, 0 };
-    const law = mlx.mlx_array_new_data(&rows, &[_]c_int{ 2, 4 }, 2, .float32);
-    defer _ = mlx.mlx_array_free(law);
-    const reject = try stochasticVerdict(&gen, logits, &.{ 3, 0 }, 4, 1, law, .exact);
-    try testing.expectEqual(@as(usize, 0), reject.accepted);
-    try testing.expectEqual(@as(u32, 2), reject.next_token);
-    const accept = try stochasticVerdict(&gen, logits, &.{ 3, 1 }, 4, 1, law, .exact);
-    try testing.expectEqual(@as(usize, 1), accept.accepted);
-    try testing.expectEqual(@as(u32, 3), accept.next_token);
-    const single = mlx.mlx_array_new_data(scores[4..].ptr, &[_]c_int{ 1, 4 }, 2, .float32);
-    defer _ = mlx.mlx_array_free(single);
-    const empty = try stochasticVerdict(&gen, single, &.{3}, 4, 0, null, .exact);
-    try testing.expectEqual(@as(u32, 0), empty.accepted);
-    try testing.expectEqual(@as(u32, 3), empty.next_token);
-}
-
 test "dsparkVerifyDrafts: a sure head verifies the block, an unsure one t1 alone, a doubt mid-block cuts there" {
     const G = Generator;
     const costs = verifyCosts(true, 17.6);
@@ -2130,4 +2055,67 @@ test "nextDspark: a round with no policy after a forced commit publishes the pen
     try testing.expectEqualSlices(u32, &.{3}, r.tokens);
     try testing.expectEqual(@as(u32, 2), gen.next_token_id);
     try testing.expect(!gen.has_pending_logits and !gen.has_pending_token and !gen.done);
+}
+
+test "sampled DSpark: the decision to verify cannot depend on a later draw" {
+    const cal: dflash_policy.Calibration = .{ .head = true };
+    var costs: dflash_policy.Costs = @splat(2);
+    costs[1] = 1;
+    costs[2] = 1.6;
+    costs[3] = 1.61;
+    const conf = [_]f32{ 0, 10, 10 };
+    try testing.expect(dsparkVerifyDrafts(&conf, &cal, &cal, &costs) > 0);
+    try testing.expectEqual(@as(usize, 0), causalDrafts(&conf, &cal, &cal, &costs));
+    try testing.expectEqual(@as(usize, 2), causalDrafts(conf[1..], &cal, &cal, &costs));
+}
+
+test "sampled DSpark: only unseeded exact stochastic requests draw proposals" {
+    var gen: Generator = undefined;
+    gen.sampling = .{ .temperature = 0.8 };
+    gen.dspark_typical = null;
+    gen.dspark_stochastic = true;
+    try testing.expect(sampleStage(&gen));
+    gen.sampling.seed = 41;
+    try testing.expect(!sampleStage(&gen));
+    gen.sampling.seed = null;
+    gen.dspark_typical = .{ .delta = 0.09 };
+    try testing.expect(!sampleStage(&gen));
+    gen.dspark_typical = null;
+    gen.sampling.temperature = 0;
+    try testing.expect(!sampleStage(&gen));
+    gen.sampling.temperature = 0.8;
+    gen.dspark_stochastic = false;
+    try testing.expect(!sampleStage(&gen));
+}
+
+test "sampled DSpark: a truncated draft rejects into the filtered target residual" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const mask = try @import("../sampling/params.zig").buildSuppressMask(&.{0}, 4, 4, s);
+    defer _ = mlx.mlx_array_free(mask);
+    var xfm: Transformer = undefined;
+    xfm.s = s;
+    xfm.plugin = null;
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.prng = std.Random.DefaultPrng.init(42);
+    gen.sampling = .{ .temperature = 0.8, .top_k = 2, .top_p = 0.95, .suppress_mask = mask };
+    // Row 0 becomes [0, 1/2, 1/2, 0]. A rejected 0 leaves all residual mass on 2.
+    const scores = [_]f32{ 9, 1, 1, -1, 9, -4, -4, 8 };
+    const logits = mlx.mlx_array_new_data(&scores, &[_]c_int{ 2, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const rows = [_]f32{ 0.5, 0.5, 0, 0, 0, 0, 1, 0 };
+    const law = mlx.mlx_array_new_data(&rows, &[_]c_int{ 2, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(law);
+    const reject = try stochasticVerdict(&gen, logits, &.{ 3, 0 }, 4, 1, law, .exact);
+    try testing.expectEqual(@as(usize, 0), reject.accepted);
+    try testing.expectEqual(@as(u32, 2), reject.next_token);
+    const accept = try stochasticVerdict(&gen, logits, &.{ 3, 1 }, 4, 1, law, .exact);
+    try testing.expectEqual(@as(usize, 1), accept.accepted);
+    try testing.expectEqual(@as(u32, 3), accept.next_token);
+    const single = mlx.mlx_array_new_data(scores[4..].ptr, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(single);
+    const empty = try stochasticVerdict(&gen, single, &.{3}, 4, 0, null, .exact);
+    try testing.expectEqual(@as(u32, 0), empty.accepted);
+    try testing.expectEqual(@as(u32, 3), empty.next_token);
 }
