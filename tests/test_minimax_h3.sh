@@ -241,13 +241,17 @@ import base64, http.client, io, json, pathlib, socket, struct, sys, time, wave
 port, image, path = sys.argv[1:]
 log = pathlib.Path(path)
 pcm = b"".join(struct.pack("<hh", i - 3333, 9000 - i) for i in range(6667))
-buf = io.BytesIO()
-with wave.open(buf, "wb") as wav:
-    wav.setparams((2, 2, 32000, 0, "NONE", ""))
-    wav.writeframes(pcm)
+
+def recording(samples, channels=2, rate=32000):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((channels, 2, rate, 0, "NONE", ""))
+        wav.writeframes(samples)
+    return base64.b64encode(buf.getvalue()).decode()
+
 body = dict(prompt="Two color fields", width=256, height=256, num_frames=5, steps=2, seed=3,
             first_frame_image=image, last_frame_image=image, fast=False, turbo=False,
-            driving_audio=base64.b64encode(buf.getvalue()).decode())
+            driving_audio=recording(pcm))
 
 def post(**extra):
     c = http.client.HTTPConnection("127.0.0.1", int(port), timeout=900)
@@ -285,6 +289,16 @@ assert len(base64.b64decode(d["data"])) == 5 * 256 * 256 * 3
 assert (d["audio_format"], d["audio_channels"], d["audio_sample_rate"]) == ("pcm_s16le", 2, 32000)
 assert base64.b64decode(d["audio_data"]) == pcm
 print("PASS: FL2VA driving_audio refusals, cancellation and byte-exact stereo retry")
+
+# Hold the seed and both pictures fixed. A mux-only implementation would return identical video.
+mono = recording(struct.pack("<h", 8192) * 4800, 1, 24000)
+with post(driving_audio=mono) as r:
+    assert r.status == 200, (r.status, r.read(512))
+    other = json.load(r)
+assert base64.b64decode(other["audio_data"]) == struct.pack("<hh", 8192, 8192) * 6400 + bytes(267 * 4)
+pixels = base64.b64decode(other["data"])
+assert len(pixels) == 5 * 256 * 256 * 3 and pixels != base64.b64decode(d["data"])
+print("PASS: changing only the recording changes RGB and returns padded 24 kHz mono as 32 kHz stereo")
 PY
 [ $? -eq 0 ] || rc=1
 python3 -c "import json,sys;json.dump({'prompt':'a static abstract scene of two solid color fields','num_frames':5,'width':256,'height':256,'steps':12,'seed':3,'fast':False,'first_frame_image':sys.argv[1]}, open('/tmp/test_h3_fl2va_req.json','w'))" "$B64"

@@ -148,10 +148,13 @@ fn decodeWav(allocator: std.mem.Allocator, bytes: []const u8, strict: bool) !Dec
         const body_start = pos + 8;
         if (strict and csize > bytes.len - body_start) return error.BadWav;
         const body_end = @min(body_start + csize, bytes.len);
-        if (std.mem.eql(u8, cid, "fmt ") and body_end - body_start >= 16) {
+        const fmt = std.mem.eql(u8, cid, "fmt ");
+        if (strict and fmt and (channels != 0 or csize < 16)) return error.BadWav;
+        if (fmt and body_end - body_start >= 16) {
             const f = bytes[body_start..body_end];
             format = std.mem.readInt(u16, f[0..2], .little);
             channels = std.mem.readInt(u16, f[2..4], .little);
+            if (strict and channels == 0) return error.BadWav;
             sample_rate = std.mem.readInt(u32, f[4..8], .little);
             bits = std.mem.readInt(u16, f[14..16], .little);
             // WAVE_FORMAT_EXTENSIBLE: the effective codec is the sub-format
@@ -160,11 +163,13 @@ fn decodeWav(allocator: std.mem.Allocator, bytes: []const u8, strict: bool) !Dec
                 format = std.mem.readInt(u16, f[24..26], .little);
             }
         } else if (std.mem.eql(u8, cid, "data")) {
+            if (strict and data != null) return error.BadWav;
             data = bytes[body_start..body_end];
         }
         pos = body_end + (csize & 1); // chunks are word-aligned
     }
 
+    if (strict and pos < bytes.len) return error.BadWav;
     const payload = data orelse return error.NoDataChunk;
     // Telephony to hi-res: callers resample to the model's rate, so a made-up rate is a made-up allocation.
     if (channels == 0 or sample_rate < 8000 or sample_rate > 384000) return error.BadWav;
@@ -496,4 +501,18 @@ test "driving_audio complete WAV rejects truncated data, split stereo frames and
     writeU32LE(bytes[40..44], 8);
     writeU16LE(bytes[20..22], 7);
     try std.testing.expectError(error.UnsupportedWavFormat, decodeComplete(a, bytes));
+}
+
+test "driving_audio complete WAV rejects ambiguous or unfinished chunks" {
+    const a = std.testing.allocator;
+    const wav = try encodePcm16Mono(a, &.{0.5}, 24000);
+    defer a.free(wav);
+    for ([_][]const u8{ wav[36..], wav[12..36], "LIST" }) |tail| {
+        const bytes = try std.mem.concat(a, u8, &.{ wav, tail });
+        defer a.free(bytes);
+        writeU32LE(bytes[4..8], @intCast(bytes.len - 8));
+        try std.testing.expectError(error.BadWav, decodeComplete(a, bytes));
+        const legacy = try decode(a, bytes);
+        defer a.free(legacy.pcm);
+    }
 }
