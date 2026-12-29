@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`--asr-chunk-secs N` sets how long the pieces of a timed transcription are** (1 to 180 s, default 180).
+
 ## v27.1.1 — Splash, voices and a safer server
 
 ### Highlights

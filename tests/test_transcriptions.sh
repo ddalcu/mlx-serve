@@ -352,6 +352,18 @@ print(len(s), 'segments', seen, right)
   [ "$code" = "503" ] || { echo "FAIL: a model-less chat answered $code: an audio model became the default"; exit 1; }
   echo "PASS: neither audio model became the default chat model"
   grep -q "\[mlx\]" "$LOG" && { echo "FAIL: MLX error in the log"; grep "\[mlx\]" "$LOG" | head -3; exit 1; }
+
+  # 6c. --asr-chunk-secs cuts the same 210 s clip into shorter pieces.
+  kill $SRV; wait $SRV 2>/dev/null
+  boot --asr-chunk-secs 60
+  curl -s "$(url $T)" -F file=@"$TMP/long10.wav" -F model="$ID" -F response_format=verbose_json -F 'timestamp_granularities[]=word' | python3 -c "
+import sys,json
+v=json.load(sys.stdin); w=v['words']; d=v['duration']
+assert all(a['start']<=b['start'] for a,b in zip(w,w[1:])), 'words go back in time across a cut'
+assert w[-1]['end']>d-10 and all(x['end']<=d for x in w), (w[-1], d)" || { echo "FAIL: --asr-chunk-secs 60"; exit 1; }
+  n=$(grep -c "  aligned " "$LOG")
+  [ "$n" -eq 4 ] || { echo "FAIL: a 210 s clip at --asr-chunk-secs 60 is $n pieces, not 4"; exit 1; }
+  echo "PASS: --asr-chunk-secs 60 cuts a 210 s clip into four pieces"
   rm "$TMP/models/mlx-community/$(basename "$ALIGNER")"
 fi
 

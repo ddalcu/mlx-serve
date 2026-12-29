@@ -572,6 +572,10 @@ fn printUsage(io: std.Io) void {
         \\  --idle-evict-secs <n>
         \\                      Evict .ready entries with refcount==0 if
         \\                        idle for this many seconds. Default: off.
+        \\  --asr-chunk-secs <n>
+        \\                      Cut a transcription with word times into pieces
+        \\                        of about this many seconds, 1..180 (default:
+        \\                        180).
         \\  --metrics           Enable Prometheus metrics at GET /metrics and a
         \\                        live metrics panel on the index page (opt-in;
         \\                        zero cost when off). Also GET /metrics.json.
@@ -1336,6 +1340,13 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--shutdown-persist-secs: expected whole seconds (0 = off); got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
+        } else if (std.mem.eql(u8, args[i], "--asr-chunk-secs") and i + 1 < args.len) {
+            i += 1;
+            const secs = std.fmt.parseInt(u32, args[i], 10) catch {
+                log.err("--asr-chunk-secs: expected whole seconds (1..{d}); got '{s}'\n", .{ server_mod.ASR_CHUNK_MAX_SECS, args[i] });
+                std.process.exit(1);
+            };
+            server_mod.asr_chunk_secs = std.math.clamp(secs, 1, server_mod.ASR_CHUNK_MAX_SECS);
         } else if (std.mem.eql(u8, args[i], "--tokenize-cache-entries") and i + 1 < args.len) {
             // Iteration 2 (perf-plan Phase 4 #3): caps the per-LoadedModel
             // chat-template tokenize cache. 0 = off (every request re-
