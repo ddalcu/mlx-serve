@@ -206,7 +206,7 @@ fn publishCachedSessions(sch: *Scheduler) void {
     var rows: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined;
     var used: [metrics_mod.MAX_SESSIONS]i64 = undefined;
     var n: usize = 0;
-    var total: usize = 0;
+    var oldest: usize = 0;
     {
         sch.registry.mutex.lockUncancelable(sch.io);
         defer sch.registry.mutex.unlock(sch.io);
@@ -215,19 +215,18 @@ fn publishCachedSessions(sch: *Scheduler) void {
             const entry = entry_ptr.*;
             if (entry.state != .ready) continue;
             const hc = if (entry.prefix_cache) |h| h else continue;
-            total += hc.entries.items.len;
             for (hc.entries.items) |*e| {
                 // The list has fewer rows than a cache may have entries: the last used ones get them.
-                const i = if (n < rows.len) n else std.mem.indexOfMin(i64, &used);
+                const i = if (n < rows.len) n else oldest;
                 if (n < rows.len) n += 1 else if (e.touched_ms <= used[i]) continue;
                 const len: u32 = @intCast(@min(e.tokens.len, std.math.maxInt(u32)));
                 rows[i] = .init(entry.id, .cached, len, len, 0, e.kv_bytes);
                 rows[i].entry_id = e.id;
                 used[i] = e.touched_ms;
+                if (n == rows.len) oldest = std.mem.indexOfMin(i64, &used);
             }
         }
     }
-    sch.hot_cache_entries.store(total, .monotonic);
     sch.digest_mu.lockUncancelable(sch.io);
     defer sch.digest_mu.unlock(sch.io);
     @memcpy(sch.cached_sessions[0..n], rows[0..n]);
@@ -1410,7 +1409,7 @@ test "prefix_cache_mem: a loaded model follows the settings file, and a file tha
     try testing.expectEqual(32, fx.hc.max_entries);
 }
 
-test "the session list has the cached prompts used last, whatever their model and place, and names how many there are" {
+test "the session list has the cached prompts used last, whatever their model and place" {
     var t: TwoModels = .{};
     try t.init(0);
     defer t.deinit();
@@ -1420,7 +1419,6 @@ test "the session list has the cached prompts used last, whatever their model an
     var m = metrics_mod.Metrics.init();
     t.sch.metrics = &m;
     publishHotCacheResidency(&t.sch);
-    try testing.expectEqual(held, t.sch.hot_cache_entries.load(.monotonic));
     try testing.expectEqual(metrics_mod.MAX_SESSIONS, t.sch.cached_session_count);
     const oldest_listed = crt.monotonicMs() - 60_000 * metrics_mod.MAX_SESSIONS;
     for (t.model) |model| for (model.prefix_cache.?.entries.items) |*e| {

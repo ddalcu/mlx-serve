@@ -193,7 +193,6 @@ pub const Metrics = struct {
     // what they were billed.
     weights_live_bytes: Gauge,
     hot_cache_bytes: Gauge,
-    hot_cache_entries: Gauge,
     live_kv_bytes: Gauge,
     hot_cache_parked_bytes: Gauge,
     hot_cache_checked_out_bytes: Gauge,
@@ -255,7 +254,6 @@ pub const Metrics = struct {
             .ngram_warm_bytes = Gauge.init(),
             .weights_live_bytes = Gauge.init(),
             .hot_cache_bytes = Gauge.init(),
-            .hot_cache_entries = Gauge.init(),
             .live_kv_bytes = Gauge.init(),
             .hot_cache_parked_bytes = Gauge.init(),
             .hot_cache_checked_out_bytes = Gauge.init(),
@@ -294,14 +292,13 @@ pub const Metrics = struct {
     }
 
     /// A request refused before it owned a slot (context overflow, memory preflight).
-    pub const MemoryAttribution = struct { active: u64, weights_live: u64, hot_cache: u64, hot_cache_entries: u64, live_kv: u64, parked: u64, checked_out: u64, evicted_billed: u64, evicted_live: u64 };
+    pub const MemoryAttribution = struct { active: u64, weights_live: u64, hot_cache: u64, live_kv: u64, parked: u64, checked_out: u64, evicted_billed: u64, evicted_live: u64 };
 
     /// The owners of `active` and what none of them accounts for. A checked-out entry is billed by the cache AND
     /// as its slot's live KV, so it counts once.
     pub fn setMemoryAttribution(self: *Metrics, a: MemoryAttribution) void {
         self.weights_live_bytes.set(a.weights_live);
         self.hot_cache_bytes.set(a.hot_cache);
-        self.hot_cache_entries.set(a.hot_cache_entries);
         self.live_kv_bytes.set(a.live_kv);
         self.hot_cache_parked_bytes.set(a.parked);
         self.hot_cache_checked_out_bytes.set(a.checked_out);
@@ -481,7 +478,6 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeGauge(w, "mlx_serve:ngram_warm_bytes", "Bytes of the qwen4 n-gram table read so far by the background page-cache warm (0 when off or done with no table resident)", m.ngram_warm_bytes.load());
     try writeGauge(w, "mlx_serve:weights_live_bytes", "MLX bytes the ready models hold as loaded (each load's own measure)", m.weights_live_bytes.load());
     try writeGauge(w, "mlx_serve:hot_cache_bytes", "Bytes the prefix cache bills as resident", m.hot_cache_bytes.load());
-    try writeGauge(w, "mlx_serve:hot_cache_entries", "Prompts the prefix caches of all ready models hold in memory", m.hot_cache_entries.load());
     try writeGauge(w, "mlx_serve:live_kv_bytes", "KV and recurrent state the live requests own", m.live_kv_bytes.load());
     try writeGauge(w, "mlx_serve:hot_cache_parked_bytes", "KV bytes the prefix cache's SSD holders keep until their flush lands (in no other figure)", m.hot_cache_parked_bytes.load());
     try writeGauge(w, "mlx_serve:hot_cache_checked_out_bytes", "Prefix-cache bytes a live request took by move (billed as cache and as live KV)", m.hot_cache_checked_out_bytes.load());
@@ -667,7 +663,6 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
     try w.print(
             "\"weights_live_bytes\":{d}," ++
             "\"hot_cache_bytes\":{d}," ++
-            "\"hot_cache_entries\":{d}," ++
             "\"live_kv_bytes\":{d}," ++
             "\"hot_cache_parked_bytes\":{d}," ++
             "\"hot_cache_checked_out_bytes\":{d}," ++
@@ -680,7 +675,6 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
         .{
             m.weights_live_bytes.load(),
             m.hot_cache_bytes.load(),
-            m.hot_cache_entries.load(),
             m.live_kv_bytes.load(),
             m.hot_cache_parked_bytes.load(),
             m.hot_cache_checked_out_bytes.load(),
@@ -1245,22 +1239,21 @@ test "renderJson output parses as valid JSON via stdlib parser" {
 test "memory attribution: the owners and the unattributed remainder ride both surfaces, and the remainder never goes negative" {
     const testing = std.testing;
     var m = Metrics.init();
-    m.setMemoryAttribution(.{ .active = 100, .weights_live = 60, .hot_cache = 20, .hot_cache_entries = 7, .live_kv = 10, .parked = 4, .checked_out = 5, .evicted_billed = 9, .evicted_live = 3 });
+    m.setMemoryAttribution(.{ .active = 100, .weights_live = 60, .hot_cache = 20, .live_kv = 10, .parked = 4, .checked_out = 5, .evicted_billed = 9, .evicted_live = 3 });
     // The checked-out bytes are in both the cache's bill and the live KV: counted once.
     try testing.expectEqual(@as(u64, 11), m.mlx_unattributed_bytes.load());
     var jbuf: [64 * 1024]u8 = undefined;
     var jw: std.Io.Writer = .fixed(&jbuf);
     try renderJson(&m, &.{}, &jw);
-    for ([_][]const u8{ "\"mlx_unattributed_bytes\":11", "\"hot_cache_entries\":7", "\"hot_cache_parked_bytes\":4", "\"hot_cache_evicted_billed_bytes\":9", "\"hot_cache_evicted_live_bytes\":3", "\"weights_live_bytes\":60" }) |needle|
+    for ([_][]const u8{ "\"mlx_unattributed_bytes\":11", "\"hot_cache_parked_bytes\":4", "\"hot_cache_evicted_billed_bytes\":9", "\"hot_cache_evicted_live_bytes\":3", "\"weights_live_bytes\":60" }) |needle|
         try testing.expect(std.mem.indexOf(u8, jbuf[0..jw.end], needle) != null);
     var pbuf: [64 * 1024]u8 = undefined;
     var pw: std.Io.Writer = .fixed(&pbuf);
     try renderPrometheus(&m, &pw);
     try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:mlx_unattributed_bytes 11") != null);
     try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:hot_cache_checked_out_bytes 5") != null);
-    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:hot_cache_entries 7") != null);
 
-    m.setMemoryAttribution(.{ .active = 50, .weights_live = 60, .hot_cache = 20, .hot_cache_entries = 7, .live_kv = 0, .parked = 0, .checked_out = 0, .evicted_billed = 0, .evicted_live = 0 });
+    m.setMemoryAttribution(.{ .active = 50, .weights_live = 60, .hot_cache = 20, .live_kv = 0, .parked = 0, .checked_out = 0, .evicted_billed = 0, .evicted_live = 0 });
     try testing.expectEqual(@as(u64, 0), m.mlx_unattributed_bytes.load());
     try testing.expectEqual(@as(u64, 30), m.mlx_overbilled_bytes.load());
 }

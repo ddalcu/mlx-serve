@@ -246,8 +246,6 @@ pub const Scheduler = struct {
     /// The hot-cache entries of all ready models that were used last, for `/metrics.json`, under `digest_mu`.
     cached_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
     cached_session_count: usize = 0,
-    /// How many entries those models hold in all.
-    hot_cache_entries: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
 
     /// Hot-cache probes, published with the residency: bytes its two SSD holders keep (in no other figure), bytes
     /// slots hold by checkout (billed above AND as live KV), and what every eviction since load was billed against

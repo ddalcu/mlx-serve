@@ -841,7 +841,6 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
         .active = mlx_active,
         .weights_live = if (global_registry) |reg| reg.residentLiveBytes(sch.io) else 0,
         .hot_cache = sch.resident_hot_cache_bytes.load(.monotonic),
-        .hot_cache_entries = sch.hot_cache_entries.load(.monotonic),
         .live_kv = sch.resident_live_kv_bytes.load(.monotonic),
         .parked = sch.hot_cache_parked_bytes.load(.monotonic),
         .checked_out = sch.hot_cache_checked_out_bytes.load(.monotonic),
