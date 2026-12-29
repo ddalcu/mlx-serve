@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A prompt cache with a chosen size is filled up to that size**: it holds up to 512 prompts instead of 32, unless `--prefix-cache-entries` says otherwise.
+- **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
 
 ## v27.1.1 — Splash, voices and a safer server
 
@@ -23,8 +23,10 @@
 - **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, a required call (`tool_choice`) to NemoChonk or Mistral no longer arrives with empty arguments, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
 - **Requests sent together** no longer fail or break each other's replies.
 - **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
+- **A prompt cache with a chosen size**, on a server started without `--prefix-cache-entries`, holds up to 512 prompts instead of 32. The app always passes a count, so nothing changes there.
 - **Sushi and engine plugins** count against `--max-resident-mem` too: loading one unloads idle models first instead of running out of GPU memory.
 - **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
+- **The app** counts tokens while a model thinks, and voice mode, the Models list and long replies hold up the window less.
 - **Plugins** built for an earlier release are offered a rebuild after the update instead of showing a loader error.
 - **Downloads** no longer leave corrupt or half-installed models, and cancelling one keeps the models you already had.
 - **NVIDIA and Linux:** faster music generation (lossy MXFP8 by default on RTX 50 cards; `--no-w8a8` turns it off), no VRAM lost to a host-RAM reserve, compiled kernels survive a reboot, and long prompts no longer fail with `--kv-quant 4` or `8`.

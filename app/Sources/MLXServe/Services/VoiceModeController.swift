@@ -400,8 +400,8 @@ final class VoiceModeController: ObservableObject {
 
     // MARK: Public lifecycle
 
-    /// Authorize, open the mic and enter the listening state. Returns false if
-    /// permission was denied or the mic couldn't start.
+    /// Authorize, open the mic and enter the listening state. Returns false if the pre-flight
+    /// fails; a mic that then cannot open is reported through the recognizer's `onError`.
     /// `session`: the conversation to talk into (the chat window's tab); nil routes like the tray.
     func begin(session: UUID? = nil) async -> Bool {
         // Non-invasive pre-flight: the mic and the speech model; if one is missing, surface a precise notice in the
@@ -797,8 +797,7 @@ final class VoiceModeController: ObservableObject {
 
     private func startListening() {
         guard !isMuted, !micYielded else { return }
-        do { try recognizer.start() }
-        catch { send(.failed(error.localizedDescription)) }
+        recognizer.start()
     }
 
     private func send(_ event: VoiceTurnEvent) {

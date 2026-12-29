@@ -891,6 +891,7 @@ fn loadAfterUnloadingIdle(comptime T: type, ctx: anytype, load: fn (@TypeOf(ctx)
 fn preloadFailed(self: *Scheduler, entry: *LoadedModel, err: anyerror) anyerror {
     self.registry.mutex.lockUncancelable(self.io);
     defer self.registry.mutex.unlock(self.io);
+    if (self.registry.peekLocked(entry.id) != entry) return error.UnknownModelId;
     if (entry.state == .unloaded and !loads.failureRetries(@errorName(err))) self.registry.markErrorLocked(entry, @errorName(err));
     return switch (err) {
         error.OutOfMemory => error.InsufficientMemory,
@@ -978,6 +979,10 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
 
         // Wait out any concurrent .loading / .evicting state.
         wait_loop: while (true) {
+            if (self.registry.peekLocked(entry.id) != entry) {
+                self.registry.mutex.unlock(self.io);
+                return error.UnknownModelId;
+            }
             switch (entry.state) {
                 .ready => {
                     _ = entry.refcount.fetchAdd(1, .acq_rel);

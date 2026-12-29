@@ -381,12 +381,8 @@ struct VoiceGenView: View {
                 dictationError = msg
                 stopDictation()
             }
-            do {
-                try rec.start()
-                dictating = true
-            } catch {
-                dictationError = error.localizedDescription
-            }
+            rec.start()
+            dictating = true
         }
     }
 
