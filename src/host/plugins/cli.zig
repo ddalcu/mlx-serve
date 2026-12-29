@@ -13,8 +13,10 @@ const on_linux = builtin.os.tag == .linux;
 const log = @import("../../sdk/util/log.zig");
 const common = @import("../../abi/common.zig");
 const model_abi = @import("../../abi/plugin.zig");
+const quant_abi = @import("../../abi/quant.zig");
 const engine_abi = @import("../../abi/engine.zig");
 const sdk_plugin = @import("../../sdk/plugin.zig");
+const json_text = @import("../../sdk/util/json_text.zig");
 const FsPackDir = @import("../registry/pack_dir.zig").FsPackDir;
 
 const Allocator = std.mem.Allocator;
@@ -28,7 +30,7 @@ pub const usage = std.fmt.comptimePrint(
     \\  new      A plugin folder from the kit's example (model, or --media / --quant / --engine). The kit is the
     \\           release's mlx-serve-plugin-kit tarball, extracted to --kit, $MLX_SERVE_KIT or ~/.mlx-serve/kit.
     \\  check    Loads the {[library]s} (a folder: its zig-out/lib/*{[suffix]s}) and runs the conformance suite on its fixture;
-    \\           with --model, also has it claim and parse the pack in <dir> (an engine: probe it), the pack
+    \\           with --model, also has it claim and validate/parse the pack in <dir> (an engine: probe it), the pack
     \\           alone when it has no fixture.
     \\  fixture  Writes the plugin's own tiny pack (its conformance fixture) into <dir>, to serve.
     \\{[install]s}
@@ -98,7 +100,8 @@ pub fn cmdPlugin(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
         }
         if (model) |dir| {
             const what = checkPack(io, a, p, dir) catch |e| return fail("plugin check: {s} on {s}: {s}", .{ p.name(), dir, packError(e) });
-            try out(io, "{s} claims and parses {s}: {s}\n", .{ p.name(), dir, what });
+            const action = if (p.manifest.kind == .quant) "validates" else "parses";
+            try out(io, "{s} claims and {s} {s}: {s}\n", .{ p.name(), action, dir, what });
         }
     } else if (std.mem.eql(u8, cmd, "fixture")) {
         if (args.len != 3) return fail("{s}", .{usage});
@@ -276,7 +279,7 @@ pub fn checkPlugin(io: std.Io, gpa: Allocator, p: loader.Plugin) !void {
     });
 }
 
-/// Whether `p` claims the pack in `dir` and parses it (stub and full): a one-line summary, or why not.
+/// Whether `p` claims the pack in `dir` and parses it (model/media) or validates its quant block: a one-line summary, or why not.
 pub fn checkPack(io: std.Io, a: Allocator, p: loader.Plugin, dir: []const u8) ![]const u8 {
     var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.Io.Dir.cwd().realPathFile(io, dir, &abs_buf) catch return error.NoPack;
@@ -292,6 +295,10 @@ pub fn checkPack(io: std.Io, a: Allocator, p: loader.Plugin, dir: []const u8) ![
             return error.ProbeRefused;
         }
         return "it probes the pack (the engine serves the model folders it names)";
+    }
+    if (p.manifest.kind == .quant) {
+        const t: *const quant_abi.QuantTable = @ptrCast(@alignCast(p.manifest.table));
+        return checkQuantPack(a, t, cfg, &pd);
     }
     const mt = try sdk_plugin.modelTypeOf(a, cfg);
     const e = p.entry();
@@ -314,11 +321,35 @@ pub fn checkPack(io: std.Io, a: Allocator, p: loader.Plugin, dir: []const u8) ![
     unreachable;
 }
 
+/// A quant plugin claims a quantization block, not a model type. Validate that block with the same config JSON the
+/// claim saw; there is no model parse step for this kind of plugin.
+fn checkQuantPack(a: Allocator, t: *const quant_abi.QuantTable, cfg: []const u8, pd: *const common.PackDir) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const root = json_text.parseValue(aa, cfg) catch return error.NotClaimed;
+    if (root != .object) return error.NotClaimed;
+    for ([_][]const u8{ "quantization_config", "quantization" }) |key| {
+        const value = root.object.get(key) orelse continue;
+        const block = try std.json.Stringify.valueAlloc(aa, value, .{});
+        const claim = t.claims(.of(block), .of(cfg));
+        if (claim == .no) continue;
+        const v = t.validate(.of(block), .of(cfg), pd);
+        if (!v.isOk()) {
+            log.err("validate: {s}\n", .{v.why.slice()});
+            return error.ValidateRefused;
+        }
+        return std.fmt.allocPrint(a, "claimed ({t}), validated the quantization block", .{claim});
+    }
+    return error.NotClaimed;
+}
+
 fn packError(e: anyerror) []const u8 {
     return switch (e) {
         error.NoPack => "not a readable folder",
         error.NotClaimed => "it does not claim the pack",
         error.ParseRefused => "it refuses to parse the pack (above)",
+        error.ValidateRefused => "it refuses the quantization block (above)",
         error.ProbeRefused => "its probe refuses the pack (above)",
         else => @errorName(e),
     };
