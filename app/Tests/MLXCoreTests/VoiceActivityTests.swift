@@ -79,6 +79,20 @@ final class VoiceActivityTests: XCTestCase {
         XCTAssertFalse(VoiceActivity.shouldFinalize(silenceElapsed: 0.4, silenceTimeout: 1.1, speechElapsed: 3, maxUtterance: 30))
     }
 
+    /// The mic opens in the background, so its failure can arrive after the user has already left.
+    @MainActor
+    func testAMicErrorIsReportedOnlyToTheSessionThatOpenedIt() {
+        let recognizer = ServerSpeechRecognizer()
+        var errors: [String] = []
+        recognizer.onError = { errors.append($0) }
+        let left = recognizer.generation
+        recognizer.stop()
+        recognizer.micFailed("no device", generation: left)
+        XCTAssertEqual(errors, [])
+        recognizer.micFailed("no device", generation: recognizer.generation)
+        XCTAssertEqual(errors, ["no device"])
+    }
+
     @MainActor
     func testRecognizerKeepsSpeechAcrossPauseUntilConfiguredSilence() {
         let recognizer = ServerSpeechRecognizer()
