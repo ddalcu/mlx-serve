@@ -31,7 +31,10 @@ enum ModelSettingsApply {
     /// The running server's row for the model at `path` (its id is the path's org/repo tail, or `name` when `path`
     /// resolved a symlink whose target folder has another basename).
     static func row(for path: String, name: String? = nil, in models: [ModelInfo]) -> ModelInfo? {
-        models.first { path.hasSuffix("/" + $0.name) || $0.name == path || (name != nil && $0.name == name) }
+        // `NSString` path calls return UTF-16 strings, several times slower to compare.
+        var path = path
+        path.makeContiguousUTF8()
+        return models.first { path.hasSuffix("/" + $0.name) || $0.name == path || (name != nil && $0.name == name) }
     }
 
     /// The engine picker's choices: Automatic ("") and what the server says can
