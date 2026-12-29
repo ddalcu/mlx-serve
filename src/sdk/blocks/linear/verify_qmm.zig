@@ -7,7 +7,10 @@ const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 const macosVersionAtLeast = @import("../../../mlx/device.zig").macosVersionAtLeast;
 const naxArchGeneration = @import("../../../mlx/device.zig").naxArchGeneration;
+const Device = @import("../../../mlx/device.zig").Device;
+const device = @import("../../../mlx/device.zig").device;
 const KernelCfgCache = @import("../../../mlx/kernel_cache.zig").KernelCfgCache;
+const qmvNax = @import("qmatmul.zig").qmvNax;
 const naxMinMForBits = @import("verify_qmm_nax.zig").naxMinMForBits;
 const runVerifyQmmNax = @import("verify_qmm_nax.zig").runVerifyQmmNax;
 const verifyQmmTile = @import("verify_qmm_nax.zig").verifyQmmTile;
@@ -511,6 +514,18 @@ pub fn vqmmLaneForTile(m: c_int, K: c_int, N: c_int, tile: VqmmTile, nax_min_m: 
     return if (N >= 100000) .msg else .splitk;
 }
 
+const STOCK_QMV_NAX_MIN_DIM: c_int = 4096;
+
+fn stockQmvNaxWins(dev: Device, bits: u32, group_size: u32, m: c_int, k: c_int, n: c_int) bool {
+    return dev.gen == 17 and dev.dies == 2 and bits == 4 and group_size == 64 and
+        @min(k, n) >= STOCK_QMV_NAX_MIN_DIM and qmvNax(m, k, n, bits);
+}
+
+pub fn vqmmLaneForQuant(dev: Device, tile: VqmmTile, bits: u32, group_size: u32, m: c_int, k: c_int, n: c_int) VqmmLane {
+    const lane = vqmmLaneForTile(m, k, n, tile, naxMinMForBits(bits));
+    return if (lane == .nax and tile == .nax and stockQmvNaxWins(dev, bits, group_size, m, k, n)) .none else lane;
+}
+
 /// Verify-width qmm dispatch (three lanes; see vqmmLaneFor). Returns the
 /// [.., M, N] product when the shape is eligible — split-K (M 2..7),
 /// msg wide tile (M 2..7 at huge N), or the NAX m16 tile (M 8..16,
@@ -560,7 +575,7 @@ pub fn verifyQmmProjected(
     // values (5/6-bit rows are byte-packed but still exposed as uint32 arrays).
     if (@as(i64, wsh[1]) * 32 != @as(i64, K) * @as(i64, bits)) return null;
     const tile = verifyQmmTile();
-    const lane = vqmmLaneForTile(m, K, N, tile, naxMinMForBits(bits));
+    const lane = vqmmLaneForQuant(device(), tile, bits, group_size, m, K, N);
     // The shader tile is measured at 4-bit only; other widths stay on stock.
     if (lane == .nax and tile == .shader and bits != 4) return null;
     if (bits != 4) switch (lane) {

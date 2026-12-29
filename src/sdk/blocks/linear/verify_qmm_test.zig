@@ -5,6 +5,8 @@ const std = @import("std");
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const testing = std.testing;
+const device_vars = @import("../../../mlx/device.zig");
+const deviceFrom = @import("../../../mlx/device.zig").deviceFrom;
 const gpuArchitecture = @import("../../../mlx/device.zig").gpuArchitecture;
 const macosProductVersion = @import("../../../mlx/device.zig").macosProductVersion;
 const naxArchIsG17 = @import("../../../mlx/device.zig").naxArchIsG17;
@@ -27,6 +29,7 @@ const mixedPlainShapeEnabled = verify_qmm.mixedPlainShapeEnabled;
 const runVerifyQmmMsg = verify_qmm.runVerifyQmmMsg;
 const verifyQmm = verify_qmm.verifyQmm;
 const vqmmLaneFor = verify_qmm.vqmmLaneFor;
+const vqmmLaneForQuant = verify_qmm.vqmmLaneForQuant;
 const vqmmLaneForTile = verify_qmm.vqmmLaneForTile;
 const vqmmScalarEvictIndex = verify_qmm.vqmmScalarEvictIndex;
 const vqmmTileFrom = verify_qmm.vqmmTileFrom;
@@ -455,6 +458,11 @@ test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit
     // race, a register spill, bad indexing) blows kernel-vs-truth far past
     // stock-vs-truth while a rounding-order difference cannot.
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const saved_device = device_vars.device_override;
+    defer device_vars.device_override = saved_device;
+    var single_die = device_vars.device();
+    single_die.dies = 1;
+    device_vars.device_override = single_die;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5EED);
@@ -805,6 +813,90 @@ test "verifyQmm lane table: the M4 shader tile serves M 8..24 in 8-row steps" {
     try testing.expectEqual(@as(c_int, 16), vqmmTileRows(.shader, 9));
     try testing.expectEqual(@as(c_int, 24), vqmmTileRows(.shader, 17));
     try testing.expectEqual(@as(c_int, 16), vqmmTileRows(.nax, 8));
+}
+
+const m5_ultra = deviceFrom(.{ .arch = "applegpu_g17d", .os_ver = "26.2", .nax = true });
+
+test "vqmmLaneForQuant: large 4-bit g64 projections leave the M5 Ultra tile for stock at 8..16 rows only" {
+    const large = [_][2]c_int{
+        .{ 4096, 4096 },   .{ 4096, 6656 },  .{ 6656, 4096 },
+        .{ 6656, 19968 },  .{ 19968, 6656 }, .{ 33280, 6656 },
+        .{ 6656, 202048 }, .{ 5120, 17408 }, .{ 17408, 5120 },
+    };
+    for (large) |p| {
+        const k, const n = p;
+        for (0..26) |mi| {
+            const m: c_int = @intCast(mi);
+            const expected: VqmmLane = if (m < 2 or m > 7) .none else if (n >= 100000) .msg else .splitk;
+            try testing.expectEqual(expected, vqmmLaneForQuant(m5_ultra, .nax, 4, 64, m, k, n));
+        }
+        for ([_]c_int{ 8, 16 }) |m| try testing.expectEqual(VqmmLane.nax, vqmmLaneForTile(m, k, n, .nax, 8));
+    }
+}
+
+test "vqmmLaneForQuant: another device, quant, or a side under 4096 keeps its lane" {
+    const Case = struct { arch: []const u8 = "applegpu_g17d", tile: VqmmTile = .nax, bits: u32 = 4, gs: u32 = 64, k: c_int = 6656, n: c_int = 19968 };
+    const kept = [_]Case{
+        .{ .arch = "applegpu_g17s" },
+        .{ .arch = "applegpu_g17g" },
+        .{ .arch = "applegpu_g18d" },
+        .{ .arch = "applegpu_g16s", .tile = .shader },
+        .{ .arch = "applegpu_g15d", .tile = .off },
+        .{ .gs = 32 },
+        .{ .gs = 128 },
+        .{ .bits = 5 },
+        .{ .bits = 6 },
+        .{ .bits = 8 },
+        .{ .k = 3840 },
+        .{ .n = 4064 },
+        .{ .k = 6656, .n = 1024 },
+        .{ .k = 2560, .n = 10240 },
+        .{ .k = 2560, .n = 248320 },
+        .{ .k = 6144, .n = 2560 },
+        .{ .k = 2048, .n = 512 },
+        .{ .k = 512, .n = 2048 },
+        .{ .k = 2048, .n = 8192, .bits = 8 },
+        .{ .k = 2048, .n = 248320, .bits = 6 },
+        .{ .k = 3072, .n = 18432, .bits = 8 },
+        .{ .k = 6144, .n = 262144, .gs = 128 },
+    };
+    for (kept) |c| {
+        const dev = deviceFrom(.{ .arch = c.arch, .os_ver = "26.2", .nax = c.tile == .nax });
+        for (0..26) |mi| {
+            const m: c_int = @intCast(mi);
+            try testing.expectEqual(vqmmLaneForTile(m, c.k, c.n, c.tile, naxMinMForBits(c.bits)), vqmmLaneForQuant(dev, c.tile, c.bits, c.gs, m, c.k, c.n));
+        }
+    }
+}
+
+test "verifyQmm: the M5 Ultra declines a large 4-bit g64 call at 8 and 16 rows, a single die takes it" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const saved_device = device_vars.device_override;
+    defer device_vars.device_override = saved_device;
+    const s = mlx.gpuStream();
+    const dim: c_int = 4096;
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ dim, dim / 8 }, 2, .uint32, s));
+    var side = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(side);
+    try mlx.check(mlx.mlx_zeros(&side, &[_]c_int{ dim, dim / 64 }, 2, .bfloat16, s));
+    for ([_]c_int{ 8, 16 }) |m| {
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 1, m, dim }, 3, .bfloat16, s));
+        for ([_]u8{ 1, 2 }) |dies| {
+            var dev = m5_ultra;
+            dev.dies = dies;
+            device_vars.device_override = dev;
+            const y = try verifyQmm(s, x, w, side, side, 4, 64);
+            defer if (y) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            try testing.expectEqual(dies == 1, y != null);
+        }
+    }
 }
 
 test "mixedNaxShapeEnabled keeps measured q5/q6/q8 wins and rejects narrow regressions" {
