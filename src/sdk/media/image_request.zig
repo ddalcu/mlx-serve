@@ -28,6 +28,8 @@ pub const Spec = struct {
 pub const Mode = enum { generate, variation, edit };
 
 pub const max_cond_weights = 16;
+/// `lora.MAX_LORAS`, repeated here because `lora.zig` reaches MLX.
+pub const max_loras = 8;
 
 pub const Job = struct {
     prompt: []const u8,
@@ -50,6 +52,21 @@ pub const Job = struct {
     negative_prompt: []const u8 = "",
     ref_resolution: u32 = 1024,
     transparent: bool = false,
+    lora_starts_buf: [max_loras]u32 = undefined,
+    lora_starts_len: usize = 0,
+
+    /// The first step of the whole schedule each adapter runs at; empty when every one runs from the start.
+    pub fn loraStarts(j: *const Job) []const u32 {
+        const starts = j.lora_starts_buf[0..j.lora_starts_len];
+        return if (std.mem.allEqual(u32, starts, 0)) &.{} else starts;
+    }
+
+    /// Refuses an adapter that would never run in a `steps`-step schedule.
+    pub fn loraStartRefusal(j: *const Job, req: *const abi.Request, steps: u32) ?Verdict {
+        for (j.loraStarts()) |n| if (n >= steps)
+            return req.refuseFmt(.unsupported, "a 'lora_start_steps' entry is past the last step", "'lora_start_steps' counts from 0 and this image runs {d} step(s): {d} is past the last one", .{ steps, n });
+        return null;
+    }
 
     pub fn condWeights(j: *const Job) ?[]const f32 {
         return if (j.cond_weights_len == 0) null else j.cond_weights_buf[0..j.cond_weights_len];
@@ -166,6 +183,18 @@ pub fn parse(body: Fields, inputs: []const []const u8, spec: Spec) Parsed {
         if (!spec.ref_resolution) return bad("'ref_resolution' requires a Qwen-Image model");
         j.ref_resolution = @intCast(rr);
     }
+    if (body.get("lora_start_steps")) |v| if (v != .null) {
+        const list = "'lora_start_steps' must be a JSON array of step numbers, 0 or higher";
+        if (v != .array) return bad(list);
+        const paths = body.get("lora_paths") orelse .null;
+        const loras = if (paths == .array) paths.array.items.len else @intFromBool(body.str("lora_path") != null);
+        if (v.array.items.len != loras or loras > max_loras) return bad("'lora_start_steps' needs exactly one entry per 'lora_paths' entry");
+        for (v.array.items, j.lora_starts_buf[0..loras]) |x, *o| {
+            if (x != .integer) return bad(list);
+            o.* = std.math.cast(u32, x.integer) orelse return bad(list);
+        }
+        j.lora_starts_len = loras;
+    };
     return .{ .ok = j };
 }
 
@@ -293,7 +322,7 @@ fn parsed(json: []const u8, inputs: []const []const u8, spec: Spec) !Parsed {
     const p = parse(.{ .obj = b.value.object }, inputs, spec);
     // Strings borrow from the body: only the verdict and scalars are read after it goes.
     return switch (p) {
-        .ok => |j| .{ .ok = .{ .prompt = "", .req_w = j.req_w, .req_h = j.req_h, .size_given = j.size_given, .seed = j.seed, .steps = j.steps, .mode = j.mode, .strength = j.strength, .image = j.image, .refs = j.refs, .cond_gain = j.cond_gain, .cond_weights_buf = j.cond_weights_buf, .cond_weights_len = j.cond_weights_len, .guidance_scale = j.guidance_scale, .ref_resolution = j.ref_resolution, .transparent = j.transparent } },
+        .ok => |j| .{ .ok = .{ .prompt = "", .req_w = j.req_w, .req_h = j.req_h, .size_given = j.size_given, .seed = j.seed, .steps = j.steps, .mode = j.mode, .strength = j.strength, .image = j.image, .refs = j.refs, .cond_gain = j.cond_gain, .cond_weights_buf = j.cond_weights_buf, .cond_weights_len = j.cond_weights_len, .guidance_scale = j.guidance_scale, .ref_resolution = j.ref_resolution, .transparent = j.transparent, .lora_starts_buf = j.lora_starts_buf, .lora_starts_len = j.lora_starts_len } },
         .bad => p,
     };
 }
@@ -339,6 +368,20 @@ test "image request: rebalance, guidance and the Qwen-only fields follow the spe
     try expectBad("{\"prompt\":\"a\",\"transparent\":true}", &.{}, .{}, "'transparent' requires a Qwen-Image model");
     try expectBad("{\"prompt\":\"a\",\"ref_resolution\":512}", &.{}, .{}, "'ref_resolution' requires a Qwen-Image model");
     try testing.expectEqual(@as(u32, 512), (try parsed("{\"prompt\":\"a\",\"ref_resolution\":512}", &.{}, .{ .ref_resolution = true })).ok.ref_resolution);
+}
+
+test "image request: lora_start_steps is one step number per adapter, inside the schedule" {
+    const two = "{\"prompt\":\"a\",\"lora_paths\":[\"/a\",\"/b\"],\"lora_start_steps\":";
+    const j = (try parsed(two ++ "[0,3]}", &.{}, .{})).ok;
+    try testing.expectEqualSlices(u32, &.{ 0, 3 }, j.loraStarts());
+    const req: abi.Request = .{ .body = .{} };
+    try testing.expect(j.loraStartRefusal(&req, 4) == null);
+    try testing.expect(j.loraStartRefusal(&req, 3).?.code == .unsupported);
+    try testing.expectEqualSlices(u32, &.{1}, (try parsed("{\"prompt\":\"a\",\"lora_path\":\"/a\",\"lora_start_steps\":[1]}", &.{}, .{})).ok.loraStarts());
+    inline for (.{ "[0,0]}", "null}" }) |none| try testing.expectEqual(@as(usize, 0), (try parsed(two ++ none, &.{}, .{})).ok.loraStarts().len);
+    inline for (.{ "[1]}", "[1,1,1]}", "[]}" }) |n| try expectBad(two ++ n, &.{}, .{}, "'lora_start_steps' needs exactly one entry per 'lora_paths' entry");
+    try expectBad("{\"prompt\":\"a\",\"lora_start_steps\":[1]}", &.{}, .{}, "'lora_start_steps' needs exactly one entry per 'lora_paths' entry");
+    inline for (.{ "[0,-1]}", "[0,1.5]}", "[0,\"1\"]}", "[0,4294967296]}", "1}" }) |n| try expectBad(two ++ n, &.{}, .{}, "'lora_start_steps' must be a JSON array of step numbers, 0 or higher");
 }
 
 test "image request: the geometry helpers keep the aspect and the grid" {

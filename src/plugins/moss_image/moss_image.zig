@@ -32,6 +32,7 @@ const trunk_mod = @import("../../sdk/bases/trunk.zig");
 const scope_mod = @import("../../mlx/scope.zig");
 const ops = @import("../../mlx/ops.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
+const Schedule = @import("../../sdk/media/lora_set.zig").Schedule;
 const dit_base = @import("../../sdk/bases/dit.zig");
 const rope_blk = @import("../../sdk/blocks/dit/rope.zig");
 const Linear = @import("../../sdk/blocks/dit/linear.zig").Linear;
@@ -858,6 +859,8 @@ const Vae = struct {
 pub const GenOpts = struct {
     guidance_scale: f32 = DEFAULT_GUIDANCE,
     negative_prompt: []const u8 = "",
+    /// `lora_start_steps`: which adapters run at each step; null = all, on every step.
+    loras: ?*Schedule = null,
 };
 
 fn stageMs(io: std.Io, t0: *std.Io.Timestamp) u64 {
@@ -995,6 +998,7 @@ pub const Engine = struct {
         try mlx.check(mlx.mlx_array_set(&lat, init));
         for (0..n_steps) |i| {
             if (progress) |p| if (p.boundary()) return error.Cancelled;
+            if (opts.loras) |l| _ = l.enter(i, &self.dit, Dit.attachLora);
             var m = try self.dit.modulation(sigmas[i] * @as(f32, TRAIN_STEPS));
             defer m.deinit();
             var sc = Scope.init(self.allocator, s);

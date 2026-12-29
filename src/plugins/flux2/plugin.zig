@@ -30,6 +30,7 @@ pub const table = abi.MediaTable{
     .unload = &unload,
     .set_loras = &setLoras,
     .step = &step,
+    .lora_start_steps = true,
     .encode = &encode,
 };
 
@@ -113,6 +114,11 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     var w = image_request.clamp32(j.req_w);
     var h = image_request.clamp32(j.req_h);
 
+    const steps = if (j.steps == 0) config.default_steps else j.steps;
+    if (j.loraStartRefusal(req, steps)) |v| return v;
+    var sched = e.loras.schedule(j.loraStarts());
+    defer if (sched != null) e.loras.reattach(e.dit());
+
     var pix: [config.edit_ref_cap]mlx.mlx_array = undefined;
     var pix_n: usize = 0;
     defer for (pix[0..pix_n]) |p| {
@@ -124,6 +130,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .cond_weights = j.condWeights(),
         .guidance_scale = j.guidance_scale,
         .negative_prompt = j.negative_prompt,
+        .loras = if (sched) |*l| l else null,
     };
     if (opts.cond_weights) |cw| log.info("[image] rebalance: gain={d:.2} weights={d}\n", .{ j.cond_gain, cw.len });
     switch (j.mode) {
@@ -162,7 +169,6 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             opts.edit_images = pix[0..pix_n];
         },
     }
-    const steps = if (j.steps == 0) config.default_steps else j.steps;
     const sp = job.progressOf(progress);
     const img = e.f.generateImage(gpa, j.prompt, w, h, j.seed, steps, opts, sp) catch |err|
         return if (err == error.Cancelled) job.client_left else job.failure(err, "generation failed");
@@ -441,4 +447,12 @@ test "flux2: on CUDA the DiT blocks compute in bf16, within their bar of the f32
     const mixed = try flux.probeForward(a, &e.f.dit, gpu);
     defer _ = mlx.mlx_array_free(mixed);
     try testing.expect((try @import("../../sdk/blocks/dit/w8a8.zig").agreement(mixed, want, cpu)).cos > 0.9999);
+}
+
+test "flux2: an adapter with a start step runs from that step only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLoraStarts(arena.allocator(), "transformer_blocks.0.attn.to_q", 128);
 }

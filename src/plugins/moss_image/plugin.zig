@@ -27,6 +27,7 @@ pub const table = abi.MediaTable{
     .unload = &unload,
     .set_loras = &setLoras,
     .step = &step,
+    .lora_start_steps = true,
     .encode = &encode,
 };
 
@@ -85,6 +86,9 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const w = image_request.clamp16(j.req_w);
     const h = image_request.clamp16(j.req_h);
     const steps = e.m.stepsFor(j.steps);
+    if (j.loraStartRefusal(req, steps)) |v| return v;
+    var sched = e.loras.schedule(j.loraStarts());
+    defer if (sched != null) e.loras.reattach(&e.m.dit);
     const sp = job.progressOf(progress);
     // A canvas past the default the load reserved can run past the working set, and that Metal OOM mid-denoise is
     // uncatchable: refused by name.
@@ -92,7 +96,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const room = job.gpuHeadroom();
     if (need > room) log.info("[image] bill refused: {d}x{d} needs {d} MB, headroom {d} MB\n", .{ w, h, need >> 20, room >> 20 });
     if (image_request.canvasRefusal(req, w, h, need, room)) |v| return v;
-    const img = e.m.generateImage(j.prompt, w, h, j.seed, steps, .{ .guidance_scale = j.guidance_scale, .negative_prompt = j.negative_prompt }, sp) catch |err|
+    const img = e.m.generateImage(j.prompt, w, h, j.seed, steps, .{ .guidance_scale = j.guidance_scale, .negative_prompt = j.negative_prompt, .loras = if (sched) |*l| l else null }, sp) catch |err|
         return if (err == error.Cancelled) job.client_left else job.failure(err, "generation failed");
     defer _ = mlx.mlx_array_free(img);
     // The image is lazy until here: a Metal failure in the denoise surfaces in the encode.
@@ -287,4 +291,12 @@ test "moss_image: live preview emits one JPEG per denoise step when opted in" {
     var pack = try MediaPack(@This()).open(arena.allocator());
     defer pack.close();
     try pack.expectLivePreview(pack.fx.body);
+}
+
+test "moss_image: an adapter with a start step runs from that step only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLoraStarts(arena.allocator(), "layers.0.proj.q", 64);
 }

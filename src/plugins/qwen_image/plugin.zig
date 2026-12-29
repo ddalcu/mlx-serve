@@ -9,6 +9,7 @@ const job = @import("../../sdk/media/job.zig");
 const image_request = @import("../../sdk/media/image_request.zig");
 const image_pixels = @import("../../sdk/media/image_pixels.zig");
 const LoraSet = @import("../../sdk/media/lora_set.zig").LoraSet;
+const Schedule = @import("../../sdk/media/lora_set.zig").Schedule;
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const qi = @import("qwen_image.zig");
@@ -28,6 +29,7 @@ pub const table = abi.MediaTable{
     .unload = &unload,
     .set_loras = &setLoras,
     .step = &step,
+    .lora_start_steps = true,
     .encode = &encode,
 };
 
@@ -97,8 +99,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const w = image_request.clamp16(j.req_w);
     const h = image_request.clamp16(j.req_h);
     const steps = e.m.stepsFor(j.steps);
+    if (j.loraStartRefusal(req, steps)) |v| return v;
+    var sched = e.loras.schedule(j.loraStarts());
+    defer if (sched != null) e.loras.reattach(&e.m.dit);
+    const loras = if (sched) |*l| l else null;
     const sp = job.progressOf(progress);
-    var gen: qi.GenOpts = .{ .guidance_scale = j.guidance_scale, .negative_prompt = j.negative_prompt, .transparent = j.transparent };
+    var gen: qi.GenOpts = .{ .guidance_scale = j.guidance_scale, .negative_prompt = j.negative_prompt, .transparent = j.transparent, .loras = loras };
     const img = switch (j.mode) {
         .generate => blk: {
             if (canvasRefusal(req, w, h)) |v| return v;
@@ -113,7 +119,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             gen.start_step = image_request.img2imgStartStep(steps, j.strength);
             break :blk e.m.generateImage(gpa, j.prompt, w, h, j.seed, steps, gen, sp);
         },
-        .edit => return edit(e, &j, sp),
+        .edit => return edit(e, &j, loras, sp),
     } catch |err| return if (err == error.Cancelled) job.client_left else job.failure(err, "generation failed");
     return finish(e, img);
 }
@@ -129,7 +135,7 @@ fn canvasRefusal(req: *const abi.Request, w: u32, h: u32) ?Verdict {
 
 /// The edit output follows the LAST condition image; its working set (references + target) is checked against the
 /// GPU's live headroom, and the prefix cache rides only where it fits too.
-fn edit(e: *Engine, j: *const image_request.Job, sp: anytype) Verdict {
+fn edit(e: *Engine, j: *const image_request.Job, loras: ?*Schedule, sp: anytype) Verdict {
     var refs: [config.edit_ref_cap][]const u8 = undefined;
     refs[0] = j.image.?;
     for (j.refs, 1..) |r, i| refs[i] = r;
@@ -160,6 +166,7 @@ fn edit(e: *Engine, j: *const image_request.Job, sp: anytype) Verdict {
         .ref_resolution = j.ref_resolution,
         .transparent = j.transparent,
         .prefix_cache = cache,
+        .loras = loras,
     }, sp) catch |err| return if (err == error.Cancelled) job.client_left else job.failure(err, "generation failed");
     return finish(e, img);
 }
@@ -316,6 +323,7 @@ fn fixtureForZ(a: std.mem.Allocator, comptime z_ch: u64) !sdk.fixture.Fixture {
 const testing = std.testing;
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack;
 const golden = @import("../../sdk/testing/golden.zig");
+const parity = @import("../../sdk/testing/parity.zig");
 
 test "qwen_image: a job on the tiny pack is a 256x256 PNG, RGBA on request; an edit without the tower is refused" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -370,4 +378,34 @@ test "qwen_image: live preview emits one JPEG per denoise step when opted in" {
     var pack = try MediaPack(@This()).openFixture(arena.allocator(), try fixtureForZ(arena.allocator(), 64));
     defer pack.close();
     try pack.expectLivePreview(pack.fx.body);
+}
+
+test "qwen_image: an adapter with a start step runs from that step only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLoraStarts(arena.allocator(), "transformer_blocks.0.attn.to_k", 64);
+}
+
+test "qwen_image: an adapter that joins at a later start drops the text K/V cached without it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack(@This()).open(a);
+    defer pack.close();
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    const path = try pack.writeAdapter(a, "transformer_blocks.0.attn.to_k", 64);
+    try testing.expect(setLoras(pack.engine, .of(&.{.{ .path = .of(path), .scale = 1 }})).isOk());
+    var out: [2]mlx.mlx_array = undefined;
+    for (&out, [_]bool{ true, false }) |*o, cached| {
+        var sched = e.loras.schedule(&.{1}).?;
+        o.* = try e.m.generateImage(gpa, "a red cat", 256, 256, 3, 3, .{ .guidance_scale = 2.5, .negative_prompt = "blurry", .prefix_cache = cached, .loras = &sched }, null);
+    }
+    defer for (out) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    const diff = try parity.maxAbsDiffF32(out[0], out[1], pack.stream);
+    errdefer std.debug.print("cached vs uncached: {d}\n", .{diff});
+    try testing.expect(diff < 1e-3);
 }

@@ -30,6 +30,8 @@ pub const Opts = struct {
     /// Real CFG (the undistilled base klein); 1.0 runs one forward per step.
     guidance_scale: f32 = 1.0,
     negative_prompt: []const u8 = "",
+    /// `lora_start_steps`: which adapters run at each step; null = all, on every step.
+    loras: ?*flux.Schedule = null,
 };
 
 pub const Engine = struct {
@@ -116,7 +118,7 @@ pub const Engine = struct {
         const pos = try self.tokenizeFixed(allocator, prompt);
         defer allocator.free(pos.ids);
         defer allocator.free(pos.mask);
-        var fopts = flux.GenOpts{ .cond_gain = opts.cond_gain, .cond_weights = opts.cond_weights, .guidance_scale = opts.guidance_scale };
+        var fopts = flux.GenOpts{ .cond_gain = opts.cond_gain, .cond_weights = opts.cond_weights, .guidance_scale = opts.guidance_scale, .loras = opts.loras };
         var init_lat: ?mlx.mlx_array = null;
         defer if (init_lat) |l| {
             _ = mlx.mlx_array_free(l);

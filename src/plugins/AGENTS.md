@@ -90,6 +90,7 @@ Media backends:
 - **A video response is ONE JSON body**: `video_out.MAX_RGB_BYTES` bills the DELIVERED frames, chained windows included.
 - **Canvas**: `recommendedResolution(totalGB:)` per Mac, capped by `autoCanvasCapPixels`; two-stage denoises at HALF; `maxFramePayloadBytes` is a TRANSPORT limit. A decoder whose positions normalize over the EXTENT always tiles past its trained size: a tile is not a slice of an untiled pass (H3 `fitsSingleTile`).
 - **LoRAs are STACKED, one grammar across image, LTX and H3** (`lora_paths` + `lora_scales`, `gen.parseLoraFields`): summed at forward, never merged. Resident backends reconcile through `setLoras`.
+- **A backend that sets `lora_start_steps` calls `Schedule.enter` at each step and drops what it cached under the old adapters** (Krea's text fusion, Qwen-Image's prefix cache), then `reattach`es the stack however the job ends. Guard: `MediaPack.expectLoraStarts`.
 - **Media DiT linears run int8 on NAX and the copy REPLACES the packed weights** (LOSSY; `--w8a8` / `--no-w8a8`, on by default only with NAX + 64 GiB): free each block's packed arrays as it converts (`Weights.dropBlock`), bill `w8a8.residentBytes`. Bar per engine: `w8a8.agreement`. `zig build test` runs with it OFF.
 - **ANE media offload is opt-in and lossy** (`--ane-image`, `--ane-video`, `--ane-audio`): rules in `docs/reference.md` "ANE prefill rules".
 - **LoRA alpha lives wherever the exporter put it** (`lora.fileAlphaScale`; per-module tensor WINS); test with `tests/lora_noise.py` + `tests/test_real_loras.sh`.

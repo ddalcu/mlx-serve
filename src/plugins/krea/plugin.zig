@@ -28,6 +28,7 @@ pub const table = abi.MediaTable{
     .unload = &unload,
     .set_loras = &setLoras,
     .step = &step,
+    .lora_start_steps = true,
     .encode = &encode,
 };
 
@@ -107,11 +108,15 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const w = image_request.clamp16(j.req_w);
     const h = image_request.clamp16(j.req_h);
     const steps = if (j.steps != 0) j.steps else d.steps;
+    if (j.loraStartRefusal(req, steps)) |v| return v;
+    var sched = e.loras.schedule(j.loraStarts());
+    defer if (sched != null) e.loras.reattach(e.dit());
     var opts: krea.GenOpts = .{
         .cond_gain = j.cond_gain,
         .cond_weights = j.condWeights(),
         .guidance_scale = j.guidance_scale,
         .negative_prompt = j.negative_prompt,
+        .loras = if (sched) |*l| l else null,
     };
     // Variation shares the output's latent grid: the source is cover-cropped to it, never stretched.
     const init = if (j.mode == .variation)
@@ -408,4 +413,12 @@ test "krea: live preview emits one JPEG per denoise step when opted in" {
     var pack = try MediaPack(@This()).open(arena.allocator());
     defer pack.close();
     try pack.expectLivePreview(pack.fx.body);
+}
+
+test "krea: an adapter with a start step runs from that step only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    try pack.expectLoraStarts(arena.allocator(), "txtfusion.layerwise_blocks.0.attn.wq", 64);
 }

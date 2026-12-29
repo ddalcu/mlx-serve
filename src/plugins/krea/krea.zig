@@ -19,6 +19,7 @@ const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const png = @import("../../sdk/media/png.zig");
 const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
+const Schedule = @import("../../sdk/media/lora_set.zig").Schedule;
 const ane = @import("../../sdk/ane/offload.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
@@ -1509,9 +1510,12 @@ pub const GenOpts = struct {
     /// Real CFG, `uncond + scale·(cond − uncond)` against `negative_prompt`; 1.0 runs one forward per step.
     guidance_scale: f32 = 1.0,
     negative_prompt: []const u8 = "",
+    /// `lora_start_steps`: which adapters run at each step; null = all, on every step.
+    loras: ?*Schedule = null,
 };
 
-const TextCond = struct { fused: Array, cos: Array, sin: Array, mask: ?Array };
+/// `ctx` and `txt_mask` are `fused`'s inputs, kept for adapters that join mid-schedule.
+const TextCond = struct { ctx: Array, txt_mask: ?Array, fused: Array, cos: Array, sin: Array, mask: ?Array };
 
 pub const Engine = struct {
     allocator: std.mem.Allocator,
@@ -1608,6 +1612,8 @@ pub const Engine = struct {
         const rope = try buildRope(g, allocator, pos, valid.len, self.dit.cfg.theta);
         const txt_mask: ?Array = if (trim) null else try outerMask(g, valid[0..txtlen]);
         return .{
+            .ctx = ctx,
+            .txt_mask = txt_mask,
             .fused = try self.dit.textFusion(g, ctx, txt_mask),
             .cos = rope.cos,
             .sin = rope.sin,
@@ -1634,10 +1640,13 @@ pub const Engine = struct {
         const w_ = lat_w / cfg.patch;
         const img_len = h_ * w_;
 
+        const start_step: u32 = @min(opts.start_step, steps - 1);
+        if (opts.loras) |l| _ = l.enter(start_step, &self.dit, attachLora);
+
         // 1. the prompt's (and with CFG the negative prompt's) text stream, RoPE and mask
         var stage_t0 = std.Io.Timestamp.now(self.dit.io, .awake);
-        const cond = try self.textCond(&g, allocator, ids, mask, opts, h_, w_);
-        const uncond: ?TextCond = if (opts.guidance_scale != 1.0) blk: {
+        var cond = try self.textCond(&g, allocator, ids, mask, opts, h_, w_);
+        var uncond: ?TextCond = if (opts.guidance_scale != 1.0) blk: {
             const neg = try self.buildPromptIds(allocator, opts.negative_prompt);
             defer allocator.free(neg.ids);
             defer allocator.free(neg.mask);
@@ -1656,7 +1665,6 @@ pub const Engine = struct {
         // 3. schedule + denoise
         const ts = try computeTimesteps(allocator, img_len, steps);
         defer allocator.free(ts);
-        const start_step: u32 = @min(opts.start_step, steps - 1);
 
         // img2img: VAE-encode the source, mix x = (1-t)·z0 + t·noise at the
         // start timestep (flow-match scale_noise).
@@ -1671,6 +1679,11 @@ pub const Engine = struct {
         const run_steps = steps - start_step;
         for (start_step..steps) |i| {
             if (progress) |p| if (p.boundary()) return error.Cancelled;
+            // The text fusion takes adapters too.
+            if (opts.loras) |l| if (l.enter(i, &self.dit, attachLora)) {
+                cond.fused = try self.dit.textFusion(&g, cond.ctx, cond.txt_mask);
+                if (uncond) |*u| u.fused = try self.dit.textFusion(&g, u.ctx, u.txt_mask);
+            };
             var sg = g.scope();
             defer sg.deinit();
             const tc: f32 = @floatCast(ts[i]);

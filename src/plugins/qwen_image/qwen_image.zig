@@ -32,6 +32,7 @@ const mage_flow = @import("../mage_flow/mage_flow.zig");
 const qwen_image_edit = @import("edit.zig");
 const model_discovery = @import("../../sdk/weights/resident.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
+const Schedule = @import("../../sdk/media/lora_set.zig").Schedule;
 
 const Weights = model_mod.Weights;
 const S = mlx.mlx_stream;
@@ -489,8 +490,15 @@ const PrefixCache = struct {
         return init(a, n_layers, &geo.ropeGeometry(), s);
     }
 
-    fn deinit(self: *PrefixCache) void {
+    /// Forgets the prefix: the next forward computes and keeps it again.
+    fn reset(self: *PrefixCache) void {
         for (self.layers) |*kv| if (kv.*) |*pair| pair.deinit();
+        @memset(self.layers, null);
+        self.ready = false;
+    }
+
+    fn deinit(self: *PrefixCache) void {
+        self.reset();
         self.allocator.free(self.layers);
         self.image_geo.deinit();
     }
@@ -2038,6 +2046,10 @@ pub const GenOpts = struct {
     /// `negative_prompt` (blank = the reference's empty-prompt encode).
     guidance_scale: f32 = 1.0,
     negative_prompt: []const u8 = "",
+    /// Reuse the first step's text K/V.
+    prefix_cache: bool = true,
+    /// `lora_start_steps`: which adapters run at each step; null = all, on every step.
+    loras: ?*Schedule = null,
 };
 
 pub fn cfgActive(opts: GenOpts) bool {
@@ -2060,6 +2072,8 @@ pub const EditOpts = struct {
     ref_resolution: u32 = EDIT_REF_RESOLUTION,
     /// Keep the VAE's native alpha channel in the output (RGBA edit, e.g. background removal).
     transparent: bool = false,
+    /// `lora_start_steps`: which adapters run at each step; null = all, on every step.
+    loras: ?*Schedule = null,
 };
 
 /// diffusers calculate_dimensions: source aspect at output_resolution², round() each side.
@@ -2310,13 +2324,17 @@ pub const Engine = struct {
         const run = n_steps - start;
         {
             // Request-local lifetime also covers cancellation and failed forwards.
-            const use_prefix_cache = run > 1;
+            const use_prefix_cache = run > 1 and opts.prefix_cache;
             var pos_cache: ?PrefixCache = if (use_prefix_cache) try PrefixCache.init(allocator, self.dit.blocks.len, &geo, s) else null;
             defer if (pos_cache) |*c| c.deinit();
             var neg_cache: ?PrefixCache = if (use_prefix_cache and neg_geo != null) try PrefixCache.init(allocator, self.dit.blocks.len, &neg_geo.?, s) else null;
             defer if (neg_cache) |*c| c.deinit();
             for (start..n_steps) |i| {
                 if (progress) |p| if (p.boundary()) return error.Cancelled;
+                if (opts.loras) |l| if (l.enter(i, &self.dit, Dit.attachLora)) {
+                    if (pos_cache) |*c| c.reset();
+                    if (neg_cache) |*c| c.reset();
+                };
                 var v = try self.dit.forwardCached(img, cond.pos, sigmas[i], &geo, if (pos_cache) |*c| c else null);
                 defer free(v);
                 if (cond.neg) |neg| {
@@ -2544,6 +2562,10 @@ pub const Engine = struct {
             });
             for (0..n_steps) |i| {
                 if (progress) |p| if (p.boundary()) return error.Cancelled;
+                if (opts.loras) |l| if (l.enter(i, &self.dit, Dit.attachLora)) {
+                    if (cache) |*c| c.reset();
+                    if (neg_cache) |*c| c.reset();
+                };
                 const model_input = if (use_cache and cache.?.ready) try contig(target, s) else try concat(&.{ ref_latents, target }, 1, s);
                 defer free(model_input);
                 var v = try self.dit.forwardEditCached(model_input, cond.hidden, mask_pos, sigmas[i], &geo, if (cache) |*c| c else null);

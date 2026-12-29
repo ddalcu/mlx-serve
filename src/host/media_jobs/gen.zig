@@ -249,6 +249,7 @@ pub fn openaiEditFormToJson(allocator: std.mem.Allocator, body: []const u8, cont
     var size: ?[]const u8 = null;
     var lora_paths: ?[]const u8 = null;
     var lora_scales: ?[]const u8 = null;
+    var lora_start_steps: ?[]const u8 = null;
     var lora_path: ?[]const u8 = null;
     var lora_scale: ?[]const u8 = null;
     var ref_resolution: ?[]const u8 = null;
@@ -296,6 +297,8 @@ pub fn openaiEditFormToJson(allocator: std.mem.Allocator, body: []const u8, cont
             if (part.data.len != 0) lora_paths = part.data;
         } else if (std.mem.eql(u8, part.name, "lora_scales")) {
             if (part.data.len != 0) lora_scales = part.data;
+        } else if (std.mem.eql(u8, part.name, "lora_start_steps")) {
+            if (part.data.len != 0) lora_start_steps = part.data;
         } else if (std.mem.eql(u8, part.name, "lora_path")) {
             if (part.data.len != 0) lora_path = part.data;
         } else if (std.mem.eql(u8, part.name, "lora_scale")) {
@@ -333,6 +336,10 @@ pub fn openaiEditFormToJson(allocator: std.mem.Allocator, body: []const u8, cont
     }
     if (lora_scales) |v| {
         try out.appendSlice(allocator, ",\"lora_scales\":");
+        try out.appendSlice(allocator, v);
+    }
+    if (lora_start_steps) |v| {
+        try out.appendSlice(allocator, ",\"lora_start_steps\":");
         try out.appendSlice(allocator, v);
     }
     if (lora_path) |v| {
@@ -865,7 +872,7 @@ test "stepsRequest: omitted takes the default, the range is checked before the c
 }
 
 /// `key` is in the body with a value other than `null` (clients send null for an unset field).
-fn jsonFieldSet(body: []const u8, key: []const u8) bool {
+pub fn jsonFieldSet(body: []const u8, key: []const u8) bool {
     var key_pat_buf: [64]u8 = undefined;
     const key_pat = std.fmt.bufPrint(&key_pat_buf, "\"{s}\"", .{key}) catch return false;
     const ki = std.mem.indexOf(u8, body, key_pat) orelse return false;
@@ -1250,6 +1257,7 @@ test "openaiEditFormToJson: OpenAI multipart becomes our edit request" {
     const lora = "--X\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\np\r\n" ++
         "--X\r\nContent-Disposition: form-data; name=\"lora_paths\"\r\n\r\n[\"/l/a.safetensors\"]\r\n" ++
         "--X\r\nContent-Disposition: form-data; name=\"lora_scales\"\r\n\r\n[0.8]\r\n" ++
+        "--X\r\nContent-Disposition: form-data; name=\"lora_start_steps\"\r\n\r\n[1]\r\n" ++
         "--X\r\nContent-Disposition: form-data; name=\"image\"\r\n\r\nAAA\r\n--X--\r\n";
     const j4 = try openaiEditFormToJson(a, lora, CT);
     defer a.free(j4);
@@ -1257,6 +1265,7 @@ test "openaiEditFormToJson: OpenAI multipart becomes our edit request" {
     defer p4.deinit();
     try testing.expectEqualStrings("/l/a.safetensors", p4.value.object.get("lora_paths").?.array.items[0].string);
     try testing.expectEqual(@as(f64, 0.8), p4.value.object.get("lora_scales").?.array.items[0].float);
+    try testing.expectEqual(@as(i64, 1), p4.value.object.get("lora_start_steps").?.array.items[0].integer);
 
     // ref_resolution (the qwen speed knob) rides through the form too.
     const rr = "--X\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\np\r\n" ++

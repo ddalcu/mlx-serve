@@ -13,6 +13,7 @@ const sse = @import("../../sdk/media/progress.zig");
 const preview = @import("../../sdk/media/preview.zig");
 const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
+pub const Schedule = @import("../../sdk/media/lora_set.zig").Schedule;
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const gemm_fp8 = @import("../../sdk/blocks/linear/gemm_mxfp8_cuda.zig");
 const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
@@ -1384,6 +1385,8 @@ pub const GenOpts = struct {
     /// positive `enc` so both forwards share `img_ids`/`txt_ids`.
     guidance_scale: f32 = 1.0,
     neg_enc: ?mlx.mlx_array = null,
+    /// `lora_start_steps`: which adapters run at each step; null = all, on every step.
+    loras: ?*Schedule = null,
 };
 
 /// Stage 1 alone: the prompt encoded (and rebalanced), MATERIALIZED and owned by the caller. The eval matters: a
@@ -1480,6 +1483,7 @@ pub fn generateFromCondWithOpts(dit: *Dit, vae: *Vae, enc_owned: mlx.mlx_array, 
     const run_steps = steps - start_step;
     for (start_step..steps) |t| {
         if (progress) |p| if (p.boundary()) return error.Cancelled;
+        if (opts.loras) |l| _ = l.enter(t, dit, attachLora);
         var sg = g.scope();
         defer sg.deinit();
         const cond = try ditVelocity(&sg, dit, latents, enc, sched.ts[t], img_ids, txt_ids, ref_tokens, all_ids, @intCast(nlat));
