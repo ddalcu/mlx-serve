@@ -900,6 +900,7 @@ A plugin's opaque per-slot state beside the KV cache, under the RAM prefix cache
 | `import_arrays` | `*const fn (m: *anyopaque, ids: Span(u32), header: Str, arrays: Span(AuxTensor), out: *Handle) callconv(.c) Verdict` |  | Borrows all inputs; validates every name/shape/dtype before allocating destination state. Success returns an evaluated, independent snapshot with growth headroom; failure frees partial state and leaves out null. |
 | `import_plan_details` | `?*const fn (m: *anyopaque, header: Str, out: *AuxImportPlan) callconv(.c) Verdict` | `null` |  |
 | `settings_key` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | A hash of this loaded instance's settings that change the bytes it caches, beyond the engine's own (a numerics lever, the arm the load chose). Hosts refuse a peer's entry when it differs; null contributes nothing. |
+| `held_bytes` | `?*const fn (m: *anyopaque, snap: Handle) callconv(.c) u64` | `null` | What `snap` adds to the memory of the states kept now, for a plugin whose states share buffers: a shared one counts in one of them, and in none while a slot runs in it (`CacheHooks.state_bytes` counts it then). It moves as states come, go and are restored, so the host asks again. Null: `bytes`. |
 
 ### `CacheHooks` (extern struct)
 

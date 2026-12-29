@@ -3031,7 +3031,10 @@ pub const HotPrefixCache = struct {
         var info: plugin_abi.AuxSnapshotInfo = .{};
         if (!plugin_driver.auxDescribe(binding.xfm, snapshot, &info).isOk()) return .declined;
         if (info.n != ids.len or info.prefix_key != prefix_key or !std.mem.eql(u32, info.ids.slice(), ids)) return .declined;
-        var aux_bytes = plugin_driver.auxBytes(binding.xfm, snapshot);
+        // It may answer for rows that one here did until now.
+        self.rebill();
+        const whole = plugin_driver.auxBytes(binding.xfm, snapshot);
+        var aux_bytes = plugin_driver.auxHeldBytes(binding.xfm, snapshot) orelse whole;
         var mirror_id: u64 = 0;
         if (binding.peer) |p| {
             if (tail_from != 0 or media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
@@ -3046,9 +3049,9 @@ pub const HotPrefixCache = struct {
         if (aux_bytes > std.math.maxInt(u64) - self.current_kv_bytes) return .declined;
         // A state over the budget is kept whole or lost: with an SSD tier to write it to, it is held past the budget
         // until the writer has it, so the next turn restores instead of prefilling the conversation cold.
-        const over = self.max_kv_bytes > 0 and aux_bytes > self.max_kv_bytes;
+        const over = self.max_kv_bytes > 0 and @max(aux_bytes, whole) > self.max_kv_bytes;
         if (over and (tail_from > 0 or !self.moduleExportable(ids.len))) {
-            self.logModuleDecline(ids.len, aux_bytes, if (self.squeezed_from > 0) "larger than the budget free memory allows" else "larger than the budget, raise --prefix-cache-mem");
+            self.logModuleDecline(ids.len, @max(aux_bytes, whole), if (self.squeezed_from > 0) "larger than the budget free memory allows" else "larger than the budget, raise --prefix-cache-mem");
             return .declined;
         }
         const eff_media = spansBelow(media, ids.len);
@@ -5271,8 +5274,8 @@ pub const HotPrefixCache = struct {
         const had_ssm = evicted.ssm_checkpoints != null;
         const ssm_mb = @as(f64, @floatFromInt(evicted.ssm_bytes)) / (1024.0 * 1024.0);
         const key = evicted.cache_key;
-        const billed = evicted.kv_bytes;
-        self.current_kv_bytes -|= billed;
+        const held = self.current_kv_bytes;
+        self.current_kv_bytes -|= evicted.kv_bytes;
         var live_before: usize = 0;
         _ = mlx.mlx_get_active_memory(&live_before);
         const parked_before = self.parkedBytes();
@@ -5280,6 +5283,8 @@ pub const HotPrefixCache = struct {
         var live_after: usize = 0;
         _ = mlx.mlx_get_active_memory(&live_after);
         const freed_live: u64 = @as(u64, live_before) -| @as(u64, live_after);
+        self.rebill();
+        const billed = held -| self.current_kv_bytes;
         self.evicted_billed_bytes +|= billed;
         self.evicted_live_bytes +|= freed_live;
         log.debug("  [hot-cache] eviction ({s}) returned {d} MB live of {d} MB billed, {d} MB parked for the SSD tier; since load {d} of {d} MB\n", .{
@@ -5295,6 +5300,20 @@ pub const HotPrefixCache = struct {
                 reason, key, tokens_len, kv_mb,
             });
         }
+    }
+
+    /// Asks the plugins again what their states take: of states that share buffers one answers for them, and none while a
+    /// slot runs in them. Before the figures are used, and once a state left.
+    pub fn rebill(self: *HotPrefixCache) void {
+        for (self.entries.items) |*e| {
+            const m = if (e.module) |*m| m else continue;
+            m.aux_bytes = plugin_driver.auxHeldBytes(m.binding.xfm, m.snapshot) orelse continue;
+            self.current_kv_bytes = self.current_kv_bytes - e.kv_bytes + m.aux_bytes;
+            e.kv_bytes = m.aux_bytes;
+        }
+        for ([_]*?PendingDiskFlush{ &self.finishing_disk, &self.pending_disk }) |holder| if (holder.*) |*p| if (p.module) |*m| {
+            m.aux_bytes = plugin_driver.auxHeldBytes(m.binding.xfm, m.snapshot) orelse m.aux_bytes;
+        };
     }
 
     /// Bytes the cache currently holds resident. A hint for the connection thread's admission
@@ -5582,6 +5601,7 @@ pub const HotPrefixCache = struct {
         protect_restored: bool,
     ) EvictionReport {
         var report = EvictionReport{};
+        self.rebill();
         while (!fits(ctx)) {
             // Accounting bytes are what the entry was billed; live bytes are what the allocator got back.
             const live_before = system.memoryNow().active;
@@ -13966,6 +13986,7 @@ const ModuleFake = struct {
         bytes: u64 = 40,
         frees: usize = 0,
         capacity: u64 = 0,
+        chat: ?*const Chat = null,
 
         fn put(self: *Snap, cache: *HotPrefixCache, binding: ModuleBinding, media: []const MediaSpan) !ModuleCommitStatus {
             return self.putSession(cache, binding, media, 0);
@@ -13980,6 +14001,8 @@ const ModuleFake = struct {
         }
     };
     const Rows = struct { start: usize, key: u64 };
+    /// Rows that several states hold together, and whether a request runs in them.
+    const Chat = struct { rows: u64, live: bool = false, snaps: []const *const Snap = &.{} };
 
     fn get(m: *anyopaque) *ModuleFake {
         return @ptrCast(@alignCast(m));
@@ -14056,7 +14079,18 @@ const ModuleFake = struct {
     fn bytes(m: *anyopaque, snap: plugin_abi.Handle) callconv(.c) u64 {
         const s = snapOf(snap);
         std.debug.assert(s.owner == get(m) and s.frees == 0);
-        return s.bytes;
+        return s.bytes + if (s.chat) |c| c.rows else 0;
+    }
+    /// The longest state still here answers for the chat's rows.
+    fn heldBytes(m: *anyopaque, snap: plugin_abi.Handle) callconv(.c) u64 {
+        const s = snapOf(snap);
+        std.debug.assert(s.owner == get(m) and s.frees == 0);
+        const c = s.chat orelse return s.bytes;
+        var payer: ?*const Snap = null;
+        if (!c.live) for (c.snaps) |x| if (x.frees == 0 and (payer == null or x.ids.len > payer.?.ids.len)) {
+            payer = x;
+        };
+        return s.bytes + if (payer == s) c.rows else 0;
     }
     /// Cuts at even lengths, as a plugin whose state closes every two tokens would.
     fn slice(m: *anyopaque, snap: plugin_abi.Handle, len: u64, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
@@ -14119,6 +14153,7 @@ const ModuleFake = struct {
         .import_plan = &importPlan,
         .export_arrays = &exportArrays,
         .import_arrays = &importArrays,
+        .held_bytes = &heldBytes,
     };
     const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
     const weights: plugin_abi.WeightHooks = .{};
@@ -14761,6 +14796,44 @@ test "HotPrefixCache module: alternating conversations remain resumable within c
     try testing.expectEqual(@as(usize, 2), cache.findModuleMatch(binding, &.{ 8, 9, 10 }, false, &.{}, null, kv_quant.KVQuantConfig.dense).?.n);
     cache.invalidateAll("test end");
     for (snaps) |s| try testing.expectEqual(@as(usize, 1), s.frees);
+}
+
+test "HotPrefixCache module: rows a chat's states share are billed once, to one still here, and to none while a request runs in them" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    // Room for the rows once.
+    var cache = HotPrefixCache.initWithMem(testing.allocator, 8, 200);
+    defer cache.deinit();
+    const ids = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    var chat: ModuleFake.Chat = .{ .rows = 100 };
+    var snaps: [3]ModuleFake.Snap = undefined;
+    var all: [3]*const ModuleFake.Snap = undefined;
+    for (&snaps, &all, 1..) |*s, *to, i| {
+        s.* = .{ .owner = &fake, .ids = ids[0 .. 2 * i], .key = 7, .bytes = 10, .chat = &chat };
+        to.* = s;
+        chat.snaps = all[0..i];
+        _ = try s.put(&cache, binding, &.{});
+        try testing.expectEqual(i, cache.entryCount());
+        try testing.expectEqual(100 + 10 * i, cache.current_kv_bytes);
+    }
+    // The request's own bill has them now.
+    for ([_]bool{ true, false }, [_]u64{ 30, 130 }) |live, held| {
+        chat.live = live;
+        cache.rebill();
+        try testing.expectEqual(held, cache.current_kv_bytes);
+    }
+    // The one they were billed to leaves, and the next answers for them: that gave back 10 of its 110.
+    for ([_]u64{ 120, 110, 0 }, [_]u64{ 10, 20, 130 }) |held, gone| {
+        cache.evictAt(cache.entries.items.len - 1, "test");
+        try testing.expectEqual(held, cache.current_kv_bytes);
+        try testing.expectEqual(gone, cache.evicted_billed_bytes);
+    }
+    // One whose rows alone are over the budget is not kept, though a request pays for them today.
+    const long: ModuleFake.Chat = .{ .rows = 300, .live = true };
+    var big: ModuleFake.Snap = .{ .owner = &fake, .ids = &ids, .key = 7, .bytes = 10, .chat = &long };
+    try testing.expect((try big.put(&cache, binding, &.{})) == .declined);
 }
 
 test "HotPrefixCache module: replacement count byte invalidation and deinit free once" {
