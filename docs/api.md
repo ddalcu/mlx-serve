@@ -180,7 +180,7 @@ Without the draft the model runs on MLX. When Splash would fit this Mac's memory
 - `POST /v1/video/generations` — LTX-Video 2.3 / 2.5 or MiniMax-H3; base64 `rgb8` frames plus `pcm_s16le` audio, mux on your side. LTX 2.5 takes `"decoder": "diffusion"` for its sharper diffusion decoder; long H3 clips chain via `chain_windows`. Opt-in `"preview": true` on `"stream": true` attaches a Latent2RGB JPEG to each denoise `progress` event (`preview_frames`, `preview_max_side`)
 - `POST /v1/3d/generations` — Hunyuan3D-2.1, TRELLIS.2, Pixal3D, Idol and FLiTo (image to 3D Gaussian splat `KHR_gaussian_splatting` / disc mesh or vertex-colored SDF mesh), base64 GLB
 - `POST /v1/load-model`, `POST /v1/unload-model` — load a discovered model (or one by absolute path), free one now; `"default": true` makes the loaded model the serving default without a restart, and `"if_idle": true` on unload returns 409 `model_busy` instead of waiting on or evicting a busy or loading model; unloading the last model that transcribes also unloads the idle forced aligner and diarizer
-- `POST /v1/models/rescan` — pick up models downloaded while the server runs (the app calls it after every download)
+- `POST /v1/models/rescan` — pick up downloads and drop inactive discovered models whose paths have disappeared (the app calls it after every download)
 - `POST /tokenize`, `POST /detokenize`, `GET /props` — tokenizer round-trip and llama.cpp-style server props
 - `GET /metrics`, `GET /metrics.json` — Prometheus + JSON (needs `--metrics`)
 - `POST /v1/audio/motion` — speech to facial and head motion ([below](#live-motion))

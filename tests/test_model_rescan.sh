@@ -1,12 +1,6 @@
 #!/bin/bash
-# Guard: POST /v1/models/rescan absorbs models downloaded AFTER boot.
-#
-# Discovery walks the --model-dir roots ONCE at startup, so a model the app's
-# Model Browser pulls while the server runs was invisible to /v1/models (and
-# to the app's media pickers, which read it) until a restart. The rescan
-# endpoint re-walks the roots and registers new dirs as unloaded stubs —
-# add-only, idempotent, and it must never disturb existing entries.
-#
+# Guard: POST /v1/models/rescan adds new stubs and drops missing ones.
+
 # FULLY HERMETIC: an empty --model-dir boots headless in seconds; the "new
 # model" is a fake dir (config.json + a stub safetensors) — stubs never load
 # weights, so nothing real is needed.
@@ -87,6 +81,19 @@ check "the stub advertises its media capability" \
 RESCAN=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/models/rescan")
 check "second rescan adds nothing (got $RESCAN)" \
     "$(echo "$RESCAN" | grep -q '"added":0' && echo 1 || echo 0)"
+
+# Moving an unloaded model outside the scan roots removes its catalog row.
+mv "$ROOT_DIR/org/late-model" "$HOME_DIR/"
+RESCAN=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/models/rescan")
+check "removal keeps the added count at zero (got $RESCAN)" \
+    "$([ "$RESCAN" = '{"added":0}' ] && echo 1 || echo 0)"
+MODELS=$(curl -s "http://127.0.0.1:$PORT/v1/models")
+check "the missing model disappears from /v1/models" \
+    "$(echo "$MODELS" | grep -q '"org/late-model"' && echo 0 || echo 1)"
+mv "$HOME_DIR/late-model" "$ROOT_DIR/org/"
+RESCAN=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/models/rescan")
+check "restoring the model registers it again (got $RESCAN)" \
+    "$([ "$RESCAN" = '{"added":1}' ] && echo 1 || echo 0)"
 
 # An INCOMPLETE media pack (media model_type, required marker missing — an
 # in-flight download or a turbo-lora fragment) stays invisible to rescan, and

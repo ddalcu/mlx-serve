@@ -178,7 +178,9 @@ const RespConn = struct {
             } else if (n < 0 and std.c._errno().* == @backingInt(std.c.E.INTR)) {
                 continue;
             } else if (n < 0 and std.c._errno().* == @backingInt(std.c.E.AGAIN)) {
-                try waitFd(self.fd, std.posix.POLL.OUT, deadline_ms);
+                // A peer that closes during the wait refused the data, as one that closed before `send` did.
+                waitFd(self.fd, std.posix.POLL.OUT, deadline_ms) catch |err|
+                    return if (err == error.ReadFailed) error.WriteFailed else err;
             } else {
                 return error.WriteFailed;
             }
@@ -1070,6 +1072,9 @@ test "valkey_tier: a value past the server's limit is dropped, not an outage" {
         fn run(fd: c_int) void {
             var buf: [64]u8 = undefined;
             _ = std.c.read(fd, &buf, buf.len);
+            // Long enough that the client has filled the socket and waits in `poll`.
+            const ts = std.c.timespec{ .sec = 0, .nsec = 200 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&ts, null);
             _ = std.c.close(fd);
         }
     };
