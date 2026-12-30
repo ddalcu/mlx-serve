@@ -20,6 +20,17 @@ Supports `messages`, `max_tokens`, `temperature`, `top_p`, `top_k`, `stream`, `s
 
 `"suppress_cjk": true` keeps every token that writes CJK (Han, kana, Hangul, CJK punctuation, fullwidth forms) out of sampling, drafts included, on `/v1/messages`, `/v1/responses` and `/v1/completions` too. A non-boolean is a 400, `null` leaves it off, and a model whose engine samples elsewhere (GGUF, Neural Engine) refuses it by name.
 
+### Tool input previews
+
+With `"stream":true,"tool_previews":true`, a native DeepSeek DSML call can preview a declared `type:"string"` parameter before it closes. These optional `choices[0].delta` fields are for display only:
+
+```json
+{"tool_preview":{"type":"tool-input-start","index":0,"name":"write_note","parameter":"text"}}
+{"tool_preview":{"type":"tool-input-delta","index":0,"parameter":"text","text":"First line\n"}}
+```
+
+Reset the draft for that call index and parameter on each start, then append decoded `text` fragments. The standard `delta.tool_calls` contain the full, corrected calls: replace drafts, never append them or execute previews. Discard unmatched drafts at finish and clear all drafts on cancellation, error or disconnect. Clients must also handle calls without previews.
+
 ### Directional ablation
 
 With `--ablation-profiles <dir>` and `--ablation-key-file <path>`, `/v1/chat/completions` and `/v1/completions` take

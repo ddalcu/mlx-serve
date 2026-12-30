@@ -417,6 +417,7 @@ pub fn handleChatCompletions(
     // `return_progress`: opt in to prompt_progress frames on the streaming
     // chat arm only; every other surface ignores the field.
     const return_progress = if (root.get("return_progress")) |v| v == .bool and v.bool else false;
+    const tool_previews = if (root.get("tool_previews")) |v| v == .bool and v.bool else false;
     if (export_mode and cache_transfer.speechAsked(root)) {
         try sendErrorResponse(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", "Cache export does not support speech output", 422);
         return;
@@ -992,7 +993,8 @@ pub fn handleChatCompletions(
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else if (is_stream) {
-        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, include_usage, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, return_progress) catch |err| {
+        const preview_tools = if (tool_previews and has_tools) root.get("tools") else null;
+        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, include_usage, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, return_progress, preview_tools) catch |err| {
             logStreamError(err);
             // One mapping with the non-streaming arm: an HTTP status before the SSE head, an SSE `error` event after.
             sendGenerationError(allocator, stream, err, .openai) catch {};

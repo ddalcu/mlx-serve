@@ -16,6 +16,7 @@ const DeltaFields = struct {
     content: ?[]const u8,
     reasoning_content: ?[]const u8 = null,
     tool_calls_json: ?[]const u8 = null,
+    tool_preview: ?@import("../chat/tools/dsml_preview.zig").Event = null,
 };
 
 /// Per-choice fields that sit BESIDE `delta`, not inside it. Defaulted so a
@@ -69,6 +70,21 @@ fn writeSSEChunk(
         if (need_comma) try w.writeByte(',');
         try w.writeAll("\"reasoning_content\":");
         try writeJsonString(w, reasoning);
+        need_comma = true;
+    }
+
+    if (delta.tool_preview) |p| {
+        if (need_comma) try w.writeByte(',');
+        try w.print("\"tool_preview\":{{\"index\":{d},\"parameter\":", .{p.index});
+        try writeJsonString(w, p.parameter);
+        if (p.text) |text| {
+            try w.writeAll(",\"type\":\"tool-input-delta\",\"text\":");
+            try writeJsonString(w, text);
+        } else {
+            try w.writeAll(",\"type\":\"tool-input-start\",\"name\":");
+            try writeJsonString(w, p.name);
+        }
+        try w.writeByte('}');
         need_comma = true;
     }
 

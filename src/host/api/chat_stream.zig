@@ -193,6 +193,18 @@ fn emitPrefillProgress(
     );
 }
 
+const Preview = @import("../chat/tools/dsml_preview.zig").Preview;
+
+fn emitPreviews(allocator: std.mem.Allocator, stream: *Conn, chat_id: i64, model_name: []const u8, gate: *const chat_mod.ReasoningGate, preview: *Preview, tools: std.json.Value, parallel: bool) !void {
+    if (gate.dialect != .bare_think and gate.dialect != .suffixed_think) return;
+    if (gate.isAtomic()) {
+        if (gate.atomicInThink()) return;
+    } else if (gate.prompt_opened_think and !gate.think_closed) return;
+    while (preview.next(gate.text_buf.items, tools, parallel)) |event| {
+        try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .tool_preview = event }, null, null, null, .{});
+    }
+}
+
 pub fn handleStreamingGeneration(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -235,6 +247,7 @@ pub fn handleStreamingGeneration(
     /// Render `prompt_progress` frames from the request's cell while prefilling;
     /// false disables the whole path.
     return_progress: bool,
+    preview_tools: ?std.json.Value,
 ) !void {
     var timer = Stopwatch.init(stream.io);
     // Vision array ownership: held by this handler on entry, transfers to
@@ -369,6 +382,7 @@ pub fn handleStreamingGeneration(
         .reasoning_budget = reasoning_budget,
     });
     defer gate.deinit(allocator);
+    var preview: Preview = .{};
     var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
     defer if (delivery) |*d| d.deinit(allocator);
     var extra_reasoning_tokens: usize = 0;
@@ -442,13 +456,20 @@ pub fn handleStreamingGeneration(
                 try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = r }, null, null, null, .{});
                 extra_reasoning_tokens += countTextTokens(allocator, lm, tok, r);
             },
-            .thought_closed => {},
+            .thought_closed => preview = .{},
             .budget_exhausted => log.info("  reasoning budget exhausted ({d}/{d} tokens)\n", .{ gate.thinkTokens(), reasoning_budget }),
             .lps_sent => |s| lps.sent(s.bytes, s.carry),
             .lps_drop_pending => lps.dropPending(),
             .lps_skip_to_content => |sk| lps.skipToOffset(sk.tail_len, sk.off_in_tail),
             .content => |c| try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = c }, null, null, null, .{ .logprobs_json = try lps.take() }),
         };
+
+        if (preview_tools) |tools| {
+            emitPreviews(allocator, stream, chat_id, model_name, &gate, &preview, tools, allow_parallel_tools) catch |err| {
+                running.?.stream.cancel();
+                return err;
+            };
+        }
 
         // Every branch above may have written NOTHING (tool-call detection and
         // unclosed thinking blocks buffer silently, sometimes for minutes on a
@@ -644,6 +665,33 @@ fn sendStreamTail(
 }
 
 // ── tests ──
+
+test "DSML preview: gated SSE before close excludes thought and split stop bytes" {
+    const a = testing.allocator;
+    const raw = try capture(a, struct {
+        fn run(conn: *Conn, al: std.mem.Allocator) !void {
+            const tools = try std.json.parseFromSlice(std.json.Value, al,
+                \\[{"function":{"name":"write_note","parameters":{"properties":{"text":{"type":"string"}}}}}]
+            , .{});
+            defer tools.deinit();
+            var gate = chat_mod.ReasoningGate.init(.{ .dialect = .bare_think, .atomic = .{ .closer = 2 }, .prompt_opened_think = true, .enable_thinking = true, .gated = true, .has_tools = true });
+            defer gate.deinit(al);
+            var preview: Preview = .{};
+            const open = "<｜DSML｜ calls><｜DSML｜ invoke name=\"write_note\"><｜DSML｜ parameter name=\"text\" string=\"true\">";
+            for ([_][]const u8{ open ++ "secret", "</think>", open ++ "hello \"雪\"\nST", "OPignored" }, 1..) |part, id| {
+                _ = try gate.step(al, @intCast(id), part, &.{"STOP"}, 0);
+                try emitPreviews(al, conn, 1, "m", &gate, &preview, tools.value, true);
+            }
+            try testing.expect(gate.stopped);
+        }
+    }.run, .{a});
+    defer a.free(raw);
+    try testing.expectEqual(2, std.mem.count(u8, raw, "\"tool_preview\""));
+    try testing.expect(std.mem.indexOf(u8, raw, "\"type\":\"tool-input-start\",\"name\":\"write_note\"") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "\"type\":\"tool-input-delta\",\"text\":\"hello \\\"雪\\\"\\n\"") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "secret") == null);
+    try testing.expect(std.mem.indexOf(u8, raw, "\"tool_calls\"") == null);
+}
 
 test "a streamed turn's result keeps the prompt-cache hit and timings the slot measured" {
     const t = std.testing;
