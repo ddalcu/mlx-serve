@@ -74,10 +74,33 @@ enum ModelSettingsApply {
         modelType == "inkling2_loop"
     }
 
-    /// Whether the MLX-only rows (KV cache, expert streaming, speculation, prefill, config overrides, GLP) apply:
+    /// Whether the MLX-only rows (KV cache, expert streaming, prefill, config overrides, GLP) apply:
     /// not on a GGUF's engines, nor on Sushi or Splash, which manage their own KV and speculation.
     static func mlxRows(isGguf: Bool, engine: ServerEngine?, isStq: Bool) -> Bool {
         !isGguf && (engine.map { $0 != .sushi && $0 != .splash } ?? !isStq)
+    }
+
+    /// GGUF settings use the file key, but automatic drafter discovery runs in the registered folder.
+    static func speculationDirectory(for path: String, local: LocalModel?, live: ModelInfo?, models: [LocalModel],
+                                     settings: ModelSettingsFile, engineChoice: String?) -> String? {
+        guard local?.kind != .drafter else { return nil }
+        if !path.hasSuffix(".gguf"), local?.quantFile == nil {
+            return mlxRows(isGguf: false, engine: live?.engine, isStq: local?.isStq == true) ? path : nil
+        }
+        // An unloaded server row reports what MLX can claim, before a forced embedded engine takes precedence.
+        guard live?.engine == .mlxGguf, engineChoice == nil || engineChoice == "mlx",
+              let local, local.name == live?.name, GgufQuant.shardCount(forName: (path as NSString).lastPathComponent) == nil,
+              !models.contains(where: { $0.name == local.name && $0.path != path })
+        else { return nil }
+        let dir = (path as NSString).deletingLastPathComponent
+        // lookupPack prefers the folder's entry over the file, so a shadowed edit would have no effect.
+        return settings.override(for: dir) == nil ? dir : nil
+    }
+
+    static func writeSocket(_ socket: DrafterSocket, into o: inout ModelOverride, isGguf: Bool, gemPath: String?) {
+        let mtp = o.mtp
+        socket.write(into: &o, gemPath: gemPath)
+        if isGguf { o.mtp = mtp }
     }
 
     /// The packs whose plugin declares `Caps.glp` (`qwen4_exp` and `deepseek_v41`).
@@ -166,6 +189,11 @@ struct ModelSettingsSheet: View {
         ModelSettingsApply.mlxRows(isGguf: isGguf, engine: live?.engine, isStq: local?.isStq == true)
     }
 
+    private var speculationDir: String? {
+        ModelSettingsApply.speculationDirectory(for: request.path, local: local, live: live, models: appState.localModels,
+                                                 settings: settingsFile, engineChoice: override.engineChoice)
+    }
+
     private var engineChoices: [String] {
         ModelSettingsApply.engineChoices(engines: live?.engines ?? [], stored: override.engineChoice)
     }
@@ -190,7 +218,7 @@ struct ModelSettingsSheet: View {
     }
 
     private var rows: (mtp: Bool, acceptance: Bool) {
-        if !mlxRows { return (false, false) }
+        if !mlxRows || local?.kind == .drafter { return (false, false) }
         return ModelSettingsApply.mtpRows(available: mtpAvailable, mtp: override.mtp, dflash: bindsDflash)
     }
 
@@ -217,7 +245,7 @@ struct ModelSettingsSheet: View {
         if hasInt8PrefillRoute || hasQwen4Prefill { n += 1 }
         if hasLoopCdRoute { n += 1 }
         if !engineChoices.isEmpty { n += 1 }
-        if mlxRows { n += 2 + (specLine == nil ? 0 : 1) }
+        if speculationDir != nil { n += 2 + (specLine == nil ? 0 : 1) }
         if rows.acceptance { n += 2 }
         if live?.loaded == true { n += 1 }
         if mlxRows { n += 2 } // the config_overrides box and its explainer
@@ -388,9 +416,9 @@ struct ModelSettingsSheet: View {
                 if let expertPlan {
                     ExpertStreamingSection(setting: $override.streamExperts, plan: expertPlan)
                 }
-                if mlxRows {
+                if let speculationDir {
                     Section("Speculation") {
-                        SpeculationSocketRow(socket: $socket, repoId: repoId, modelDir: request.path,
+                        SpeculationSocketRow(socket: $socket, repoId: repoId, isGguf: isGguf, modelDir: speculationDir,
                                              packDrafter: packDrafter, modelGB: modelGB, mtpAvailable: rows.mtp)
                         if let specLine {
                             Text(specLine).font(.app(.caption)).foregroundStyle(.secondary)
@@ -597,9 +625,9 @@ struct ModelSettingsSheet: View {
             initialOverride = override
             configText = override.configOverrides ?? ""
             inheritedGeneration = (try? GenerationDefaultsFile.load()) ?? .init()
-            packDrafter = DrafterGems.packDrafterFolder(modelDir: request.path)
-            let gems = SpeculationSocketRow.gems(repoId: repoId, packDrafter: packDrafter, mtpAvailable: rows.mtp,
-                                                 listing: downloads.packListings[repoId])
+            if let speculationDir { packDrafter = DrafterGems.packDrafterFolder(modelDir: speculationDir) }
+            let gems = SpeculationSocketRow.gems(repoId: repoId, isGguf: isGguf, packDrafter: packDrafter,
+                                                 mtpAvailable: rows.mtp, listing: downloads.packListings[repoId])
             socket = DrafterSocket.read(override, gems: gems) { downloads.gemPath($0, modelDir: request.path) }
             initialSocket = socket
             modelGB = Self.weightsGB(in: request.path)
@@ -612,9 +640,9 @@ struct ModelSettingsSheet: View {
         defer { busy = false }
         if socket != initialSocket {
             let gemPath: String? = if case .gem(let g) = socket { downloads.gemPath(g, modelDir: request.path) } else { nil }
-            socket.write(into: &override, gemPath: gemPath)
+            ModelSettingsApply.writeSocket(socket, into: &override, isGguf: isGguf, gemPath: gemPath)
         }
-        if bindsDflash { override.mtpAcceptance = nil; override.mtpGreedyTail = nil }
+        if !isGguf && bindsDflash { override.mtpAcceptance = nil; override.mtpGreedyTail = nil }
         var file = ModelSettingsFile.load()
         file.set(override, for: request.path)
         do {
@@ -650,6 +678,7 @@ struct SpeculationSocketRow: View {
     @Binding var socket: DrafterSocket
     @EnvironmentObject var downloads: DownloadManager
     let repoId: String
+    let isGguf: Bool
     let modelDir: String
     let packDrafter: String?
     let modelGB: Double
@@ -657,11 +686,14 @@ struct SpeculationSocketRow: View {
     @State private var removing: DrafterGem?
 
     private var gems: [DrafterGem] {
-        Self.gems(repoId: repoId, packDrafter: packDrafter, mtpAvailable: mtpAvailable, listing: downloads.packListings[repoId])
+        Self.gems(repoId: repoId, isGguf: isGguf, packDrafter: packDrafter, mtpAvailable: mtpAvailable, listing: downloads.packListings[repoId])
     }
 
-    static func gems(repoId: String, packDrafter: String?, mtpAvailable: Bool, listing: [String: Int64]?) -> [DrafterGem] {
-        DrafterGems.gems(forRepoId: repoId, packFiles: listing, localDrafter: packDrafter != nil,
+    static func gems(repoId: String, isGguf: Bool, packDrafter: String?, mtpAvailable: Bool, listing: [String: Int64]?) -> [DrafterGem] {
+        // A GGUF's folder can be shared and its weight is outside the safetensors budget.
+        // Automatic and Empty leave its sidecar on disk, without offering downloads or deletion.
+        guard !isGguf else { return [] }
+        return DrafterGems.gems(forRepoId: repoId, packFiles: listing, localDrafter: packDrafter != nil,
                          packDrafterFolder: packDrafter ?? DrafterGems.packFolder, mtpAvailable: mtpAvailable)
     }
 
@@ -678,7 +710,7 @@ struct SpeculationSocketRow: View {
                     }
                 }
             } else {
-                Menu(Self.label(socket)) {
+                Menu(Self.label(socket, localFolder: isGguf ? packDrafter : nil)) {
                     Button("Automatic") { choose(.automatic) }
                     Button("Empty") { choose(.empty) }
                     if !gems.isEmpty { Divider() }
@@ -699,9 +731,9 @@ struct SpeculationSocketRow: View {
         }
     }
 
-    static func label(_ s: DrafterSocket) -> String {
+    static func label(_ s: DrafterSocket, localFolder: String? = nil) -> String {
         switch s {
-        case .automatic: "Automatic"
+        case .automatic: localFolder.map { "Automatic · \($0)" } ?? "Automatic"
         case .empty: "Empty"
         case .gem(let g): g.label
         case .custom(let p): (p as NSString).lastPathComponent
