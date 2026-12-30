@@ -203,9 +203,10 @@ pub const Grammar = struct {
         return g;
     }
 
-    /// A canonical reasoning boundary can precede the root with JSON whitespace.
-    pub fn allowLeadingSeparator(self: *Grammar) void {
-        self.leading_separator = true;
+    /// Continue whitespace only if it began in the boundary token.
+    /// An empty suffix leaves the next token constrained to a JSON start.
+    pub fn allowLeadingSeparator(self: *Grammar, suffix: []const u8) void {
+        self.leading_separator = suffix.len != 0 and isWs(suffix[0]);
     }
 
     pub fn deinit(self: *Grammar) void {
@@ -1673,6 +1674,7 @@ test "impossible alternatives are masked while viable alternatives keep their ty
             .value = "true",
             .blocked = "{\"",
         },
+        .{ .schema = "{\"type\":[\"null\",\"object\"],\"additionalProperties\":false,\"minProperties\":4294967296}", .blocked = "{" },
         .{ .schema = "{\"type\":[\"null\",\"array\"],\"minItems\":1,\"items\":{\"enum\":[]}}", .blocked = "[" },
         .{
             .schema =

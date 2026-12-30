@@ -566,12 +566,10 @@ fn writeJsonString(arena: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), s
 }
 
 fn propertyBound(obj: std.json.ObjectMap, key: []const u8) ParseError!?u32 {
-    const v = obj.get(key) orelse return null;
-    return switch (v) {
-        .integer => |i| std.math.cast(u32, i) orelse error.InvalidSchema,
-        .float => |f| if (f >= 0 and f <= std.math.maxInt(u32) and @trunc(f) == f) @intFromFloat(f) else error.InvalidSchema,
-        else => error.InvalidSchema,
-    };
+    const bound = readF64(obj, key) orelse return if (obj.contains(key)) error.InvalidSchema else null;
+    if (bound < 0 or @trunc(bound) != bound) return error.InvalidSchema;
+    // Above the key-count limit a minimum is impossible and a maximum imposes no restriction.
+    return @intFromFloat(@min(bound, std.math.maxInt(u32)));
 }
 
 fn readU32(obj: std.json.ObjectMap, key: []const u8) ?u32 {

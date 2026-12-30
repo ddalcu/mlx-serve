@@ -30,6 +30,7 @@ test "schema check: schemas the grammar rejects get a named message, valid ones 
 
 test "schema check accepts viable values and alternatives" {
     for ([_][]const u8{
+        "{\"type\":\"object\",\"additionalProperties\":false,\"maxProperties\":4294967296}",
         \\{"type":["null","object"],"properties":{},"additionalProperties":false,"minProperties":1}
         ,
         \\{"anyOf":[{"type":"object","properties":{},"additionalProperties":false,"minProperties":1},{"type":"boolean"}]}
@@ -55,6 +56,7 @@ test "schema check reports invalid schemas and unsupported alternatives" {
     const invalid = "JSON schema is invalid (InvalidSchema)";
     const unsupported = "JSON schema cannot be enforced (UnsupportedConstruct): an unknown type, tuple items or another construct the grammar does not support";
     for ([_]struct { raw: []const u8, expected: []const u8 = invalid }{
+        .{ .raw = "{\"type\":\"object\",\"additionalProperties\":false,\"maxProperties\":4294967296.5}" },
         .{ .raw = "{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}" },
         .{ .raw = "{\"type\":\"object\",\"properties\":{\"child\":{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}},\"required\":[\"child\"],\"additionalProperties\":false}" },
         .{ .raw = "{\"type\":\"object\",\"properties\":{\"child\":{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}},\"minProperties\":1,\"additionalProperties\":false}" },

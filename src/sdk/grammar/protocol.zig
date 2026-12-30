@@ -748,7 +748,7 @@ fn acceptsSuffix(grammar: *json_grammar.Grammar, suffix: []const u8) !bool {
     const snap = try grammar.snapshot();
     defer grammar.discardSnapshot(snap);
     defer grammar.restoreFrom(snap) catch unreachable; // original stack capacity is retained
-    grammar.allowLeadingSeparator();
+    grammar.allowLeadingSeparator(suffix);
     for (suffix) |c| if (!try grammar.acceptByteFast(c)) return false;
     return true;
 }
@@ -1088,6 +1088,16 @@ test "reasoning: close recognized across split ordinary tokens and by atomic id"
     var state3 = State.initPromptOpened();
     const atomic = observeReasoningToken(&proto, &state3, Vocab.close_atomic, null).?;
     try testing.expectEqualStrings("", atomic);
+
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"object\"}");
+    defer schema.deinit();
+    var grammar = try json_grammar.Grammar.init(testing.allocator, &schema);
+    defer grammar.deinit();
+    for ([_][]const u8{ closed, atomic }) |suffix| {
+        grammar.allowLeadingSeparator(suffix);
+        const allowed = try grammar.allowedBytes();
+        try testing.expect(allowed.contains('{') and !allowed.contains(' ') and !allowed.contains('\n'));
+    }
 }
 
 test "reasoning: a token that completes the close carries a validated payload suffix" {
@@ -1887,7 +1897,7 @@ test "reasoning close admits a bounded separator before JSON" {
 
     const separator = observeProtocolToken(&proto, &state, 3, words[3]).?;
     try testing.expectEqual(Phase.json_body, state.phase);
-    grammar.allowLeadingSeparator();
+    grammar.allowLeadingSeparator(separator);
     for (separator) |byte| try testing.expect(try grammar.acceptByte(byte));
     for ("\n{\"x\":1}") |byte| try testing.expect(try grammar.acceptByte(byte));
     try testing.expect(grammar.isComplete());
