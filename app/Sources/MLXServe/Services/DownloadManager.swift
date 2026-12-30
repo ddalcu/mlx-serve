@@ -377,6 +377,7 @@ class DownloadManager: ObservableObject {
     /// dir without it, so the app must not hand it that dir by path.
     nonisolated static func requiredMediaMarker(modelType: String) -> String? {
         switch modelType {
+        case "dots_tts": return "source.json"
         case "AudioVideo": return "connector.safetensors"
         case "minimax_h3", "minimax_h3_image": return "transformer.safetensors"
         case "minimax_music3": return "vocoder.safetensors"

@@ -777,6 +777,11 @@ and they are listed because they made that work possible.
   * mlx-lm's `mlx_lm/models/inkling2` (MIT, ml-explore/mlx-lm#2086), the
     reference and parity oracle for `inkling2_loop`, its image tower and its
     processor.
+  * studio-dots-ai/dots.tts and its dots-studio/dots.tts.edit checkpoint
+    (Apache-2.0), xiaozealer/speech-mlx (MIT),
+    sb1992/dots-tts-mlx (Apache-2.0) and the Qwen2 model in ml-explore/mlx-lm
+    (MIT), references for the dots_tts_edit plugin's speech editor, CAM++
+    speaker encoder, patch transformer, flow solver and AudioVAE.
   * inclusionAI's Ming-3.0-tts modeling code and Blaizzy/mlx-audio (MIT), the
     references for the `ming_tts` plugin's model, task and text frontend ports.
   * hexgrad/misaki (Apache-2.0), whose pronunciation dictionaries are fetched

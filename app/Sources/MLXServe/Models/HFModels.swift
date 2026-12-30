@@ -96,6 +96,7 @@ private let mediaModelTypeExactValues: Set<String> = [
     "qwen3_tts", "dense", "AudioVideo", "acestep", "acemusic", "minimax_h3", "minimax_h3_image", "minimax_music3", "kokoro",
     "mageflow", "stable_audio3", "clef", "d1", "yue2", "heartmula", "nemotron_diarization", "trellis2", "pixal3d",
     "idol", "flito", "bailingmm_moe_v2_lite", "gradium_phonon_tts", "supertonic", "stella_gnm_motion",
+    "dots_tts",
 ]
 
 /// `dense` is a generic `model_type`: the server's ming_tts claims it only beside `ditar_config` and
@@ -133,7 +134,7 @@ func isDecisionModelType(_ modelType: String) -> Bool {
 /// pane's Audio section via `AudioModelPreset.allIncludingVoiceOnly`, so this
 /// hides nothing the user needs; it only keeps the Discover door shut.
 func discoverableMediaModelType(_ modelType: String) -> Bool {
-    !["kokoro", "supertonic"].contains(modelType) && isMediaModelType(modelType)
+    !["kokoro", "supertonic", "dots_tts"].contains(modelType) && isMediaModelType(modelType)
 }
 
 /// Which create pane a media checkpoint belongs to.
@@ -164,6 +165,8 @@ enum MediaModality: CaseIterable {
     /// The pane of the local pack at `path`: what the server says of it when it lists the pack (an outside
     /// plugin's packs included), else the app's own map of `modelType` (no server, or an older one).
     static func of(modelType: String, path: String, rows: [ModelInfo]) -> MediaModality? {
+        // Editing needs a source recording in addition to the voice reference.
+        if modelType == "dots_tts" { return nil }
         if let served = ModelSettingsApply.row(for: path, in: rows)?.modality { return MediaModality(served: served) }
         return MediaModality(modelType: modelType)
     }
