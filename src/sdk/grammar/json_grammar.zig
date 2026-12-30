@@ -71,15 +71,25 @@ fn isWs(b: u8) bool {
 
 // ── Frame state types ─────────────────────────────────────────────────────────
 
-const StringPhase = enum { content, after_backslash, unicode_hex };
-
 const StringState = struct {
-    /// Characters typed: the unit `minLength`/`maxLength` count.
+    /// Only complete Unicode scalars count toward minLength/maxLength.
     chars: u32 = 0,
-    /// Continuation bytes the character being typed still needs.
-    pending: u2 = 0,
-    phase: StringPhase = .content,
-    hex_remaining: u3 = 0,
+    scalar: StringScalar = .{},
+};
+
+const StringScalar = struct {
+    // Two UTF-16 escapes are the longest encoding of one scalar.
+    bytes: [12]u8 = undefined,
+    len: u4 = 0,
+
+    fn push(self: *StringScalar, byte: u8) ?ScalarPrefix {
+        if (self.len == self.bytes.len) return null;
+        self.bytes[self.len] = byte;
+        const next_len = self.len + 1;
+        const prefix = scalarPrefix(self.bytes[0..next_len]) orelse return null;
+        self.len = if (prefix.complete) 0 else next_len;
+        return prefix;
+    }
 };
 
 const NumberPhase = enum {
@@ -119,9 +129,7 @@ const ObjectState = struct {
     key_first: usize = 0,
     key_end: usize = 0,
     key_len: usize = 0,
-    /// The encoded bytes of just the scalar in flight (two UTF-16 escapes at most).
-    key_scalar: [12]u8 = undefined,
-    key_scalar_len: u4 = 0,
+    key_scalar: StringScalar = .{},
     /// Resolved during `:` handling: index of property whose value we're about to read,
     /// or null for an additional-property (free-form key).
     current_prop: ?u32 = null,
@@ -220,10 +228,8 @@ pub const Grammar = struct {
         };
     }
 
-    /// Characters still admissible in the string body the next byte lands in
-    /// (content phase, no escape in flight): `maxLength` minus what was typed,
-    /// or `maxInt` when unbounded. Null in every other state, and while the last
-    /// character `maxLength` admits is still arriving.
+    /// Remaining scalar capacity at a string body boundary, or maxInt when
+    /// unbounded. Tokens must be walked while a scalar is in flight.
     pub fn stringBodyRoom(self: *const Grammar) ?u32 {
         if (self.dead) return null;
         const frame = self.topConst();
@@ -231,9 +237,8 @@ pub const Grammar = struct {
             .in_string => |st| st,
             else => return null,
         };
-        if (s.phase != .content) return null;
+        if (s.scalar.len != 0) return null;
         const max = frame.schema.str_max_len orelse return std.math.maxInt(u32);
-        if (s.pending > 0 and s.chars >= max) return null;
         return max -| s.chars;
     }
 
@@ -526,67 +531,19 @@ fn stepString(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     var s = g.top().sub.in_string;
     const schema = g.top().schema;
 
-    switch (s.phase) {
-        .content => {
-            const full = if (schema.str_max_len) |max| s.chars >= max else false;
-            if (byte == '"') {
-                // At maxLength the character in flight finishes before the string closes.
-                if (full and s.pending > 0) return .reject;
-                if (schema.str_min_len) |min| if (s.chars < min) return .reject;
-                try popAccepted(g);
-                return .consumed;
-            }
-            if (byte == '\\') {
-                // Every escape adds one to the length: at maxLength none can
-                // finish and the mask would come back empty. `"` is the way out.
-                if (full) return .reject;
-                s.phase = .after_backslash;
-                g.top().sub = .{ .in_string = s };
-                return .consumed;
-            }
-            if (byte < 0x20) return .reject;
-            const continuation = byte & 0xC0 == 0x80;
-            if (full and !(continuation and s.pending > 0)) return .reject;
-            if (continuation) {
-                s.pending -|= 1;
-            } else {
-                s.chars += 1;
-                s.pending = @intCast((std.unicode.utf8ByteSequenceLength(byte) catch 1) - 1);
-            }
-            g.top().sub = .{ .in_string = s };
+    if (s.scalar.len == 0) {
+        if (byte == '"') {
+            if (schema.str_min_len) |min| if (s.chars < min) return .reject;
+            try popAccepted(g);
             return .consumed;
-        },
-        .after_backslash => {
-            switch (byte) {
-                '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => {
-                    if (schema.str_max_len) |max| if (s.chars >= max) return .reject;
-                    s.chars += 1;
-                    s.phase = .content;
-                    g.top().sub = .{ .in_string = s };
-                    return .consumed;
-                },
-                'u' => {
-                    s.phase = .unicode_hex;
-                    s.hex_remaining = 4;
-                    g.top().sub = .{ .in_string = s };
-                    return .consumed;
-                },
-                else => return .reject,
-            }
-        },
-        .unicode_hex => {
-            const ok = (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f') or (byte >= 'A' and byte <= 'F');
-            if (!ok) return .reject;
-            s.hex_remaining -= 1;
-            if (s.hex_remaining == 0) {
-                if (schema.str_max_len) |max| if (s.chars >= max) return .reject;
-                s.chars += 1;
-                s.phase = .content;
-            }
-            g.top().sub = .{ .in_string = s };
-            return .consumed;
-        },
+        }
+        if (schema.str_max_len) |max| if (s.chars >= max) return .reject;
     }
+
+    const scalar = s.scalar.push(byte) orelse return .reject;
+    s.chars +|= @intFromBool(scalar.complete);
+    g.top().sub = .{ .in_string = s };
+    return .consumed;
 }
 
 // ── number ────────────────────────────────────────────────────────────────────
@@ -771,7 +728,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             o.key_first = 0;
             o.key_end = schema.obj_properties.len;
             o.key_len = 0;
-            o.key_scalar_len = 0;
+            o.key_scalar = .{};
             g.top().sub = .{ .in_object = o };
             return .consumed;
         },
@@ -779,7 +736,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             const seen = seenOf(g, o);
             const exact = exactProperty(schema, o);
             const forbidden = if (exact) |index| schema.obj_properties[index].schema.impossible else false;
-            if (byte == '"' and o.key_scalar_len == 0) {
+            if (byte == '"' and o.key_scalar.len == 0) {
                 if (forbidden) return .reject;
                 o.current_prop = if (exact) |index|
                     if (selectableProperty(schema.obj_properties[index], seen, required_only, index)) @intCast(index) else null
@@ -841,10 +798,7 @@ fn selectableProperty(prop: schema_mod.Property, seen: Seen, required_only: bool
 }
 
 fn extendKey(schema: *const Node, o: *ObjectState, seen: Seen, required_only: bool, free_extension: bool, byte: u8) bool {
-    if (o.key_scalar_len == o.key_scalar.len) return false;
-    o.key_scalar[o.key_scalar_len] = byte;
-    o.key_scalar_len += 1;
-    const scalar = keyScalar(o.key_scalar[0..o.key_scalar_len]) orelse return false;
+    const scalar = o.key_scalar.push(byte) orelse return false;
     if (free_extension and !scalar.complete) return true;
 
     var first = o.key_end;
@@ -866,7 +820,6 @@ fn extendKey(schema: *const Node, o: *ObjectState, seen: Seen, required_only: bo
         o.key_first = first;
         o.key_end = end;
         o.key_len += std.unicode.utf8CodepointSequenceLength(@intCast(scalar.first.?.lo)) catch unreachable;
-        o.key_scalar_len = 0;
     }
     return true;
 }
@@ -890,29 +843,29 @@ const ScalarRange = struct {
     }
 };
 
-const KeyScalar = struct {
+const ScalarPrefix = struct {
     first: ?ScalarRange,
     second: ?ScalarRange = null,
     complete: bool = false,
 
-    fn single(codepoint: u32) KeyScalar {
+    fn single(codepoint: u32) ScalarPrefix {
         return .{ .first = .{ .lo = codepoint, .hi = codepoint }, .complete = true };
     }
 
-    fn contains(scalar: KeyScalar, codepoint: u32) bool {
+    fn contains(scalar: ScalarPrefix, codepoint: u32) bool {
         if (scalar.first) |range| if (range.contains(codepoint)) return true;
         if (scalar.second) |range| if (range.contains(codepoint)) return true;
         return false;
     }
 };
 
-/// The possible decoded scalars after the bytes of one character. Restricting
-/// incomplete escapes to matching names prevents opening a dead key prefix.
-fn keyScalar(bytes: []const u8) ?KeyScalar {
+/// Possible decoded scalars after this prefix. Escape and UTF-8 validity
+/// belong here so keys and values agree at token boundaries.
+fn scalarPrefix(bytes: []const u8) ?ScalarPrefix {
     const first = bytes[0];
-    if (first == '\\') return escapedKeyScalar(bytes);
+    if (first == '\\') return escapedScalarPrefix(bytes);
     if (first < 0x20) return null;
-    if (first < 0x80) return KeyScalar.single(first);
+    if (first < 0x80) return ScalarPrefix.single(first);
 
     const n = std.unicode.utf8ByteSequenceLength(first) catch return null;
     if (bytes.len > n or first < 0xC2 or first > 0xF4) return null;
@@ -932,15 +885,15 @@ fn keyScalar(bytes: []const u8) ?KeyScalar {
     return .{ .first = range, .complete = bytes.len == n };
 }
 
-fn escapedKeyScalar(bytes: []const u8) ?KeyScalar {
+fn escapedScalarPrefix(bytes: []const u8) ?ScalarPrefix {
     if (bytes.len == 1) return .{ .first = .{ .lo = 0, .hi = 0x10FFFF } };
     if (bytes[1] != 'u') return switch (bytes[1]) {
-        '"', '\\', '/' => KeyScalar.single(bytes[1]),
-        'b' => KeyScalar.single(0x08),
-        'f' => KeyScalar.single(0x0C),
-        'n' => KeyScalar.single('\n'),
-        'r' => KeyScalar.single('\r'),
-        't' => KeyScalar.single('\t'),
+        '"', '\\', '/' => ScalarPrefix.single(bytes[1]),
+        'b' => ScalarPrefix.single(0x08),
+        'f' => ScalarPrefix.single(0x0C),
+        'n' => ScalarPrefix.single('\n'),
+        'r' => ScalarPrefix.single('\r'),
+        't' => ScalarPrefix.single('\t'),
         else => null,
     };
     if (bytes.len == 2) return .{ .first = .{ .lo = 0, .hi = 0x10FFFF } };
@@ -949,7 +902,7 @@ fn escapedKeyScalar(bytes: []const u8) ?KeyScalar {
     if (bytes.len > 6 and (bytes[6] != '\\' or (bytes.len > 7 and bytes[7] != 'u'))) return null;
 
     const bmp = unit.intersect(0, 0xD7FF) orelse unit.intersect(0xE000, 0xFFFF);
-    if (bytes.len == 6 and bmp != null) return KeyScalar.single(unit.lo);
+    if (bytes.len == 6 and bmp != null) return ScalarPrefix.single(unit.lo);
 
     var supplementary: ?ScalarRange = null;
     if (unit.intersect(0xD800, 0xDBFF)) |high| {
@@ -963,7 +916,7 @@ fn escapedKeyScalar(bytes: []const u8) ?KeyScalar {
         };
     }
     if (bmp == null and supplementary == null) return null;
-    if (bytes.len == 12) return KeyScalar.single(supplementary.?.lo);
+    if (bytes.len == 12) return ScalarPrefix.single(supplementary.?.lo);
     return .{ .first = bmp, .second = supplementary };
 }
 
@@ -1929,4 +1882,59 @@ test "escaped aliases cannot repeat a closed property" {
     try testing.expect(mask.contains('2'));
     try feed(&g, "2\":false}");
     try testing.expect(g.isComplete());
+}
+
+test "string length bounds count raw and surrogate-escaped scalars alike" {
+    var max_one = try parseSchema(testing.allocator, "{\"type\":[\"null\",\"string\"],\"maxLength\":1}");
+    defer max_one.deinit();
+    var min_two = try parseSchema(testing.allocator, "{\"type\":[\"null\",\"string\"],\"minLength\":2}");
+    defer min_two.deinit();
+
+    for ([_][]const u8{ "\"😀", "\"\\uD83D\\uDE00" }) |prefix| {
+        var short = try Grammar.init(testing.allocator, &max_one);
+        defer short.deinit();
+        try feed(&short, prefix);
+        const full = try short.allowedBytes();
+        try testing.expect(full.contains('"'));
+        try testing.expect(!full.contains('\\'));
+        try testing.expect(!full.contains('x'));
+        try feed(&short, "\"");
+        try testing.expect(short.isComplete());
+
+        var long = try Grammar.init(testing.allocator, &min_two);
+        defer long.deinit();
+        try feed(&long, prefix);
+        try testing.expect(!(try long.allowedBytes()).contains('"'));
+        try testing.expect(!try long.acceptByte('"'));
+        try feed(&long, "x\"");
+        try testing.expect(long.isComplete());
+    }
+}
+
+test "string masks wait for a complete scalar and require legal continuations" {
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":1}");
+    defer schema.deinit();
+    for ([_]struct { prefix: []const u8, rejected: []const u8, accepted: u8 }{
+        .{ .prefix = "\"", .rejected = "\x80\xc0\xf5", .accepted = '\\' },
+        .{ .prefix = "\"\\", .rejected = "qx", .accepted = 'u' },
+        .{ .prefix = "\"\\uD", .rejected = "cF", .accepted = '8' },
+        .{ .prefix = "\"\\uD83D", .rejected = "\"x", .accepted = '\\' },
+        .{ .prefix = "\"\\uD83D\\", .rejected = "\"n", .accepted = 'u' },
+        .{ .prefix = "\"\\uD83D\\uD", .rejected = "8B", .accepted = 'E' },
+        .{ .prefix = "\"\\uD83D\\uDE0", .rejected = "\"G", .accepted = '0' },
+        .{ .prefix = "\"\xf0", .rejected = "\"\\\x8f", .accepted = 0x9f },
+        .{ .prefix = "\"\xed", .rejected = "\"\xa0", .accepted = 0x9f },
+        .{ .prefix = "\"\xf4", .rejected = "\x90x", .accepted = 0x8f },
+    }) |case| {
+        var g = try Grammar.init(testing.allocator, &schema);
+        defer g.deinit();
+        try feed(&g, case.prefix);
+        const mask = try g.allowedBytes();
+        for (case.rejected) |byte| {
+            try testing.expect(!mask.contains(byte));
+            try testing.expect(!try g.acceptByte(byte));
+        }
+        try testing.expect(mask.contains(case.accepted));
+        try testing.expect(try g.acceptByte(case.accepted));
+    }
 }
