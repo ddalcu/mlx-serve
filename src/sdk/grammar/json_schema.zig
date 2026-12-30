@@ -42,6 +42,7 @@ pub const Property = struct {
 
 pub const Node = struct {
     kind: Kind,
+    impossible: bool = false,
 
     // string
     str_min_len: ?u32 = null,
@@ -61,6 +62,7 @@ pub const Node = struct {
     // object
     obj_properties: []const Property = &.{}, // sorted alphabetically by name
     obj_additional: bool = false,
+    obj_has_impossible_property: bool = false,
     obj_min_properties: u32 = 0,
     obj_max_properties: u32 = std.math.maxInt(u32),
     obj_required_count: u32 = 0,
@@ -105,6 +107,7 @@ pub fn parse(gpa: std.mem.Allocator, value: std.json.Value) ParseError!Schema {
     var ctx: Ctx = .{ .arena = schema.arena.allocator(), .root = value };
     // The root is the `#` ref, so a recursive ref back to it lands on this node.
     schema.root = try parseRef(&ctx, "#");
+    if (ctx.has_impossible_object) try excludeImpossibleBranches(gpa, ctx.arena, schema.root);
     return schema;
 }
 
@@ -112,7 +115,118 @@ const Ctx = struct {
     arena: std.mem.Allocator,
     root: std.json.Value,
     refs: std.StringHashMapUnmanaged(*Node) = .empty,
+    has_impossible_object: bool = false,
 };
+
+/// Analyze only schemas with a known cardinality contradiction. Waiting until
+/// refs are resolved keeps a recursive placeholder from counting as an option.
+fn excludeImpossibleBranches(gpa: std.mem.Allocator, arena: std.mem.Allocator, root: *const Node) ParseError!void {
+    var nodes: std.ArrayList(*Node) = .empty;
+    defer nodes.deinit(gpa);
+    var visited: std.AutoHashMapUnmanaged(*const Node, void) = .empty;
+    defer visited.deinit(gpa);
+    try enqueueNode(gpa, &nodes, &visited, root);
+    var i: usize = 0;
+    while (i < nodes.items.len) : (i += 1) {
+        const node = nodes.items[i];
+        node.impossible = true;
+        switch (node.kind) {
+            .array => if (node.arr_items) |child| try enqueueNode(gpa, &nodes, &visited, child),
+            .object => for (node.obj_properties) |prop| try enqueueNode(gpa, &nodes, &visited, prop.schema),
+            .any_of => for (node.any_of_options) |option| try enqueueNode(gpa, &nodes, &visited, option),
+            else => {},
+        }
+    }
+
+    // A recursive branch earns viability when it can reach a finite value.
+    var changed = true;
+    while (changed) {
+        changed = false;
+        var j = nodes.items.len;
+        while (j > 0) {
+            j -= 1;
+            const node = nodes.items[j];
+            if (!node.impossible or !hasValue(node)) continue;
+            node.impossible = false;
+            changed = true;
+        }
+    }
+    if (root.impossible) return error.InvalidSchema;
+
+    for (nodes.items) |node| {
+        if (node.impossible) continue;
+        switch (node.kind) {
+            .array => if (node.arr_items) |child| {
+                if (child.impossible) node.arr_max_items = 0;
+            },
+            .object => {
+                var viable: u32 = 0;
+                for (node.obj_properties) |prop| viable += @intFromBool(!prop.schema.impossible);
+                node.obj_has_impossible_property = viable != node.obj_properties.len;
+                if (!node.obj_additional) node.obj_max_properties = @min(node.obj_max_properties, viable);
+            },
+            .any_of => {
+                var viable: usize = 0;
+                for (node.any_of_options) |option| viable += @intFromBool(!option.impossible);
+                if (viable == node.any_of_options.len) continue;
+                // Ref slots can share an options slice.
+                const options = try arena.alloc(*const Node, viable);
+                var j: usize = 0;
+                for (node.any_of_options) |option| {
+                    if (option.impossible) continue;
+                    options[j] = option;
+                    j += 1;
+                }
+                node.any_of_options = options;
+            },
+            else => {},
+        }
+    }
+    // A single surviving branch needs no union fallback. Viable single-option
+    // chains cannot cycle: they had to reach a finite value above.
+    for (nodes.items) |node| {
+        if (node.impossible or node.kind != .any_of or node.any_of_options.len != 1) continue;
+        var target = node.any_of_options[0];
+        while (target.kind == .any_of and target.any_of_options.len == 1) target = target.any_of_options[0];
+        node.* = target.*;
+    }
+}
+
+fn enqueueNode(
+    gpa: std.mem.Allocator,
+    nodes: *std.ArrayList(*Node),
+    visited: *std.AutoHashMapUnmanaged(*const Node, void),
+    node: *const Node,
+) std.mem.Allocator.Error!void {
+    const entry = try visited.getOrPut(gpa, node);
+    if (!entry.found_existing) try nodes.append(gpa, @constCast(node));
+}
+
+fn hasValue(node: *const Node) bool {
+    switch (node.kind) {
+        .array => {
+            const min = node.arr_min_items orelse 0;
+            return min == 0 or (min <= (node.arr_max_items orelse std.math.maxInt(u32)) and
+                (node.arr_items == null or !node.arr_items.?.impossible));
+        },
+        .object => {
+            if (node.obj_min_properties > node.obj_max_properties or
+                node.obj_required_count > node.obj_max_properties) return false;
+            var viable: usize = 0;
+            for (node.obj_properties) |prop| {
+                if (!prop.schema.impossible) {
+                    viable += 1;
+                } else if (prop.required) return false;
+            }
+            return node.obj_additional or viable >= node.obj_min_properties;
+        },
+        .any_of => {
+            for (node.any_of_options) |option| if (!option.impossible) return true;
+            return false;
+        },
+        else => return true,
+    }
+}
 
 /// The slot is memoised before its target parses, so a recursive ref points
 /// back at it; the grammar only follows a child when it descends into it.
@@ -292,7 +406,7 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
         for (props) |prop| required_count += @intFromBool(prop.required);
         const min = if (additional) 0 else (try propertyBound(obj, "minProperties")) orelse 0;
         const max = if (additional) std.math.maxInt(u32) else (try propertyBound(obj, "maxProperties")) orelse std.math.maxInt(u32);
-        if (min > max or min > props.len or required_count > max) return error.InvalidSchema;
+        if (min > max or min > props.len or required_count > max) ctx.has_impossible_object = true;
         node.* = .{
             .kind = .object,
             .obj_properties = props,

@@ -767,8 +767,11 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             return .consumed;
         },
         .in_key => {
+            const exclude_names = schema.obj_additional and schema.obj_has_impossible_property;
             if (byte == '"') {
-                const matched = matchPropertyName(schema, o.key_buf[0..o.key_len], seenOf(g, o), required_only);
+                const key = o.key_buf[0..o.key_len];
+                if (exclude_names and impossibleKey(schema, key)) return .reject;
+                const matched = matchPropertyName(schema, key, seenOf(g, o), required_only);
                 if (matched.matched_index == null and !schema.obj_additional) return .reject;
                 o.current_prop = matched.matched_index;
                 o.phase = .after_key;
@@ -783,6 +786,8 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             if (o.key_len >= o.key_buf.len) return .reject;
             o.key_buf[o.key_len] = byte;
             o.key_len += 1;
+            // A forbidden name at capacity has no room left to become an extra key.
+            if (exclude_names and o.key_len == o.key_buf.len and impossibleKey(schema, &o.key_buf)) return .reject;
             g.top().sub = .{ .in_object = o };
             return .consumed;
         },
@@ -827,15 +832,43 @@ const PropertyMatchResult = struct {
 
 fn matchPropertyName(schema: *const Node, name: []const u8, seen: Seen, required_only: bool) PropertyMatchResult {
     for (schema.obj_properties, 0..) |p, i| {
-        if (seen.has(i) or (required_only and !p.required)) continue;
+        if (p.schema.impossible or seen.has(i) or (required_only and !p.required)) continue;
         if (std.mem.eql(u8, p.name, name)) return .{ .matched_index = @intCast(i) };
     }
     return .{ .matched_index = null };
 }
 
+// Additional keys are free-form, but a declared impossible name cannot be
+// made selectable by spelling it with a JSON escape.
+fn impossibleKey(schema: *const Node, key: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, key, '\\') == null) return matchesImpossibleName(schema, key);
+
+    var quoted: [@sizeOf(@FieldType(ObjectState, "key_buf")) + 2]u8 = undefined;
+    quoted[0] = '"';
+    @memcpy(quoted[1..][0..key.len], key);
+    quoted[key.len + 1] = '"';
+    var scratch: [2 * quoted.len]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const arena = fixed.allocator();
+    var scanner = std.json.Scanner.initCompleteInput(arena, quoted[0 .. key.len + 2]);
+    defer scanner.deinit();
+    const token = scanner.nextAlloc(arena, .alloc_if_needed) catch return false;
+    return switch (token) {
+        .string, .allocated_string => |name| matchesImpossibleName(schema, name),
+        else => false,
+    };
+}
+
+fn matchesImpossibleName(schema: *const Node, key: []const u8) bool {
+    for (schema.obj_properties) |prop| {
+        if (prop.schema.impossible and std.mem.eql(u8, prop.name, key)) return true;
+    }
+    return false;
+}
+
 fn keyByteMatchesProperty(schema: *const Node, prefix: []const u8, seen: Seen, required_only: bool, byte: u8) bool {
     for (schema.obj_properties, 0..) |p, i| {
-        if (seen.has(i) or (required_only and !p.required)) continue;
+        if (p.schema.impossible or seen.has(i) or (required_only and !p.required)) continue;
         if (p.name.len <= prefix.len) continue;
         if (!std.mem.startsWith(u8, p.name, prefix)) continue;
         if (p.name[prefix.len] == byte) return true;
@@ -1588,4 +1621,121 @@ test "disjoint union masks types and preserves nested constraints" {
             try testing.expectError(error.GrammarRejected, feed(&g, value));
         }
     }
+}
+
+test "impossible object alternatives are masked while viable alternatives keep their types" {
+    const cases = [_]struct { schema: []const u8, value: []const u8 }{
+        .{
+            .schema =
+            \\{"type":["null","object"],"properties":{},"additionalProperties":false,"minProperties":1}
+            ,
+            .value = "null",
+        },
+        .{
+            .schema =
+            \\{"anyOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"boolean"},{"type":"array","minItems":1,"items":{"type":"integer"}}]}
+            ,
+            .value = "[1]",
+        },
+        .{
+            .schema =
+            \\{"oneOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"boolean"}]}
+            ,
+            .value = "true",
+        },
+    };
+    for (cases) |case| {
+        var schema = try parseSchema(testing.allocator, case.schema);
+        defer schema.deinit();
+        var g = try Grammar.init(testing.allocator, &schema);
+        defer g.deinit();
+        try testing.expect(!(try g.allowedBytes()).contains('{'));
+        try testing.expect(!(try g.allowedBytes()).contains('"'));
+        try feed(&g, case.value);
+        try testing.expect(g.isComplete());
+    }
+}
+
+test "an impossible optional property cannot consume a closed object's key budget" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","additionalProperties":false,"minProperties":1,"properties":{
+        \\ "bad":{"type":"object","additionalProperties":false,"minProperties":1},
+        \\ "ok":{"type":"boolean"}}}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{");
+    try testing.expect(!try g.acceptByte('}'));
+    try feed(&g, "\"");
+    try testing.expect(!try g.acceptByte('b'));
+    try feed(&g, "ok\":true");
+    try testing.expect(!(try g.allowedBytes()).contains(','));
+    try feed(&g, "}");
+    try testing.expect(g.isComplete());
+}
+
+test "an impossible open-object property cannot be emitted as an extra key" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","additionalProperties":true,"properties":{"bad":{"type":"object","additionalProperties":false,"minProperties":1}}}
+    );
+    defer schema.deinit();
+    for ([_][]const u8{ "{\"bad", "{\"\\u0062ad" }) |key| {
+        var g = try Grammar.init(testing.allocator, &schema);
+        defer g.deinit();
+        try feed(&g, key);
+        try testing.expect(!(try g.allowedBytes()).contains('"'));
+        try feed(&g, "-extra\":true}");
+        try testing.expect(g.isComplete());
+    }
+}
+
+test "a forbidden open-object key can still diverge at capacity" {
+    const capacity = @sizeOf(@FieldType(ObjectState, "key_buf"));
+    const name: [capacity]u8 = @splat('b');
+    const raw = try std.fmt.allocPrint(testing.allocator,
+        \\{{"type":"object","additionalProperties":true,"properties":{{"{s}":{{"type":"object","additionalProperties":false,"minProperties":1}}}}}}
+    , .{&name});
+    defer testing.allocator.free(raw);
+    var schema = try parseSchema(testing.allocator, raw);
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{\"");
+    try feed(&g, name[0 .. capacity - 1]);
+    const mask = try g.allowedBytes();
+    try testing.expect(!mask.contains('b'));
+    try testing.expect(mask.contains('x'));
+    try feed(&g, "x\":true}");
+    try testing.expect(g.isComplete());
+}
+
+test "an array with impossible items can only be empty" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"array","items":{"type":"object","additionalProperties":false,"minProperties":1}}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "[");
+    try testing.expect(!(try g.allowedBytes()).contains('{'));
+    try feed(&g, "]");
+    try testing.expect(g.isComplete());
+}
+
+test "pruning across shared recursive refs preserves viable values at every depth" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"$defs":{"Choice":{"anyOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"null"}]}},
+        \\ "type":"object","additionalProperties":false,"required":["a","b"],
+        \\ "properties":{"a":{"$ref":"#/$defs/Choice"},"b":{"$ref":"#/$defs/Choice"},"child":{"$ref":"#"}}}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{\"a\":");
+    try testing.expect(!try g.acceptByte('{'));
+    try feed(&g, "null,\"b\":");
+    try testing.expect(!try g.acceptByte('{'));
+    try feed(&g, "null,\"child\":{\"a\":null,\"b\":null}}");
+    try testing.expect(g.isComplete());
 }
