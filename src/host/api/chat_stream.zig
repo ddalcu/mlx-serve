@@ -678,6 +678,15 @@ test "DSML preview: gated SSE before close excludes thought and split stop bytes
             defer gate.deinit(al);
             var preview: Preview = .{};
             const open = "<｜DSML｜ calls><｜DSML｜ invoke name=\"write_note\"><｜DSML｜ parameter name=\"text\" string=\"true\">";
+            {
+                var text_gate = chat_mod.ReasoningGate.init(.{ .dialect = .bare_think, .enable_thinking = true, .gated = true, .has_tools = true });
+                defer text_gate.deinit(al);
+                var hidden: Preview = .{};
+                for ([_][]const u8{ "[TH", "INK]", open, "secret" }) |part| {
+                    _ = try text_gate.step(al, 1, part, &.{}, 0);
+                    try emitPreviews(al, conn, 1, "m", &text_gate, &hidden, tools.value, true);
+                }
+            }
             for ([_][]const u8{ open ++ "secret", "</think>", open ++ "hello \"雪\"\nST", "OPignored" }, 1..) |part, id| {
                 _ = try gate.step(al, @intCast(id), part, &.{"STOP"}, 0);
                 try emitPreviews(al, conn, 1, "m", &gate, &preview, tools.value, true);

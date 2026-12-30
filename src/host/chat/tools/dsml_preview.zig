@@ -1,3 +1,5 @@
+//! Provisional string fields from the committed DSML stream.
+
 const std = @import("std");
 const declaresString = @import("schema.zig").declaresString;
 
@@ -40,7 +42,8 @@ pub const Preview = struct {
                     if (self.state == .value) return null;
                     continue;
                 },
-                .preamble => self.pos = std.mem.indexOfScalarPos(u8, buf, self.pos, '<') orelse buf.len,
+                // Never skip a possible [THINK] or <think> opener to reach a call.
+                .preamble => self.pos = std.mem.indexOfAnyPos(u8, buf, self.pos, "<[") orelse buf.len,
                 else => while (self.pos < buf.len and std.ascii.isWhitespace(buf[self.pos])) {
                     self.pos += 1;
                 },
@@ -110,9 +113,13 @@ pub const Preview = struct {
                     }
                 }
             }
-            const len = std.unicode.utf8ByteSequenceLength(tail[0]) catch 1;
-            if (tail.len < len) break;
-            self.pos += len;
+            if (tail[0] < 0x80) {
+                self.pos += 1;
+                continue;
+            }
+            const seq = @import("../../../sdk/util/json_text.zig").utf8Next(buf, self.pos);
+            if (!seq.valid and seq.end == buf.len and tail.len < (std.unicode.utf8ByteSequenceLength(tail[0]) catch 1)) break;
+            self.pos = seq.end;
         }
         return self.pos;
     }
@@ -158,6 +165,16 @@ test "DSML preview: readable before close, every byte split, canonical last dupl
     try t.expectEqualStrings("{\"text\":\"corrected\"}", calls[0].arguments);
     const cut = (try @import("parse.zig").parseToolCalls(arena.allocator(), prefix)).?;
     try t.expectEqualStrings("{}", cut[0].arguments);
+}
+
+test "DSML preview: a broken UTF-8 sequence cannot swallow the next delimiter" {
+    const doc = try std.json.parseFromSlice(std.json.Value, t.allocator, fixture, .{});
+    defer doc.deinit();
+    const raw = opener ++ field ++ "note\xc2" ++ close ++ "<｜DSML｜ parameter name=\"n\" string=\"false\">42" ++ close ++ ending;
+    var p: Preview = .{};
+    try t.expect(p.next(raw, doc.value, true).?.text == null);
+    try t.expectEqualStrings("note\xc2", p.next(raw, doc.value, true).?.text.?);
+    try t.expect(p.next(raw, doc.value, true) == null);
 }
 
 test "DSML preview: schema, malformed tags, empty strings and parallel clamp" {
