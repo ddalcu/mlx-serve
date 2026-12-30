@@ -326,7 +326,7 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
         var why: abi.Verdict = undefined;
         const json = dir.readFile("config.json", &cfg, &why) orelse return 0;
         if (!declaresTask(std.heap.page_allocator, json, "fl2va")) return 0;
-        const base = billLoad(dir, m) +| drivingBytes(c.frames, c.windows, c.width, c.height);
+        const base = billLoad(dir, m) +| c.prompt_bytes * ROW_BYTES +| drivingBytes(c.frames, c.windows, c.width, c.height);
         const history = historyRows(c.width, c.height, c.frames, c.windows);
         if (history == 0) return base;
         const held = historyHeldBytes(c.width, c.height, c.frames, c.windows);
@@ -411,7 +411,23 @@ pub fn plan(in: PlanIn) Plan {
     };
 }
 
-const EncodeCanvas = struct { windows: u32 = 1, driving: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
+// Count decoded UTF-8 bytes as a conservative token bound, without copying media.
+fn promptBytes(sc: *std.json.Scanner) ?u64 {
+    var n: u64 = 0;
+    while (true) {
+        switch (sc.next() catch return null) {
+            .string => |part| return n + part.len,
+            .partial_string => |part| n += part.len,
+            .partial_string_escaped_1 => n += 1,
+            .partial_string_escaped_2 => n += 2,
+            .partial_string_escaped_3 => n += 3,
+            .partial_string_escaped_4 => n += 4,
+            else => return null,
+        }
+    }
+}
+
+const EncodeCanvas = struct { windows: u32 = 1, prompt_bytes: u64 = 0, driving: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
 
 /// Read the requested encode geometry without copying uploaded media.
 fn encodeCanvas(body: []const u8) ?EncodeCanvas {
@@ -420,6 +436,7 @@ fn encodeCanvas(body: []const u8) ?EncodeCanvas {
     var sc = std.json.Scanner.initCompleteInput(fba.allocator(), body);
     if ((sc.next() catch return null) != .object_begin) return null;
     var c: EncodeCanvas = .{};
+    var longest: u64 = 0;
     var has_init = false;
     while (true) {
         const key = switch (sc.next() catch return null) {
@@ -436,9 +453,21 @@ fn encodeCanvas(body: []const u8) ?EncodeCanvas {
             continue;
         }
         if (std.mem.eql(u8, key, "driving_audio")) c.driving = (sc.peekNextTokenType() catch return null) != .null;
+        if (std.mem.eql(u8, key, "chain_prompts") and (sc.peekNextTokenType() catch return null) == .array_begin) {
+            _ = sc.next() catch return null;
+            while ((sc.peekNextTokenType() catch return null) != .array_end)
+                longest = @max(longest, promptBytes(&sc) orelse return null);
+            _ = sc.next() catch return null;
+            continue;
+        }
+        if (std.mem.eql(u8, key, "prompt") and (sc.peekNextTokenType() catch return null) == .string) {
+            c.prompt_bytes = promptBytes(&sc) orelse return null;
+            continue;
+        }
         if (std.mem.eql(u8, key, "init_video")) has_init = (sc.peekNextTokenType() catch return null) != .null;
         sc.skipValue() catch return null;
     }
+    if (c.driving and c.windows > 1 and longest > 0) c.prompt_bytes = longest;
     return if (has_init or c.driving) c else null;
 }
 
@@ -828,6 +857,9 @@ test "minimax_h3 driving_audio: admission prices the stereo encoder only on FL2V
     const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"fl2va\"]}" }} };
     const d = mem.packDir();
     const small = billRequest(&d, &.{}, .of("{\"driving_audio\":\"AAAA\",\"num_frames\":56}"));
+    try std.testing.expectEqual(small + 3 * ROW_BYTES, billRequest(&d, &.{}, .of("{\"driving_audio\":\"AAAA\",\"prompt\":\"a\\nb\",\"num_frames\":56}")));
+    const list = encodeCanvas("{\"chain_prompts\":[\"short\",\"last\\nline\"],\"prompt\":\"unused fallback\",\"chain_windows\":2,\"driving_audio\":\"AAAA\"}").?;
+    try std.testing.expectEqual(9, list.prompt_bytes);
     const large = billRequest(&d, &.{}, .of("{\"num_frames\":124,\"driving_audio\":\"AAAA\"}"));
     const chain = billRequest(&d, &.{}, .of("{\"num_frames\":124,\"driving_audio\":\"AAAA\",\"chain_windows\":3,\"width\":1024,\"height\":576}"));
     try std.testing.expectEqual(0, historyRows(1024, 576, 5, 3));
