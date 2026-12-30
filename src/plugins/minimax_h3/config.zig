@@ -312,7 +312,7 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
         var why: abi.Verdict = undefined;
         const json = dir.readFile("config.json", &cfg, &why) orelse return 0;
         if (!declaresTask(std.heap.page_allocator, json, "fl2va")) return 0;
-        return billLoad(dir, m) + drivingBytes(c.frames);
+        return billLoad(dir, m) +| drivingBytes(c.frames) +| c.prompt_bytes * ROW_BYTES;
     }
     const held = encodeHeldBytes(c.width, c.height, h3.temporalShape(c.frames).frame_count);
     const vae = dir.fileBytes("video_vae.safetensors");
@@ -391,7 +391,23 @@ pub fn plan(in: PlanIn) Plan {
     };
 }
 
-const EncodeCanvas = struct { driving: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
+// Count decoded UTF-8 bytes as a conservative token bound, without copying media.
+fn promptBytes(sc: *std.json.Scanner) ?u64 {
+    var n: u64 = 0;
+    while (true) {
+        switch (sc.next() catch return null) {
+            .string => |part| return n + part.len,
+            .partial_string => |part| n += part.len,
+            .partial_string_escaped_1 => n += 1,
+            .partial_string_escaped_2 => n += 2,
+            .partial_string_escaped_3 => n += 3,
+            .partial_string_escaped_4 => n += 4,
+            else => return null,
+        }
+    }
+}
+
+const EncodeCanvas = struct { prompt_bytes: u64 = 0, driving: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
 
 /// Read the requested encode geometry without copying uploaded media.
 fn encodeCanvas(body: []const u8) ?EncodeCanvas {
@@ -416,6 +432,10 @@ fn encodeCanvas(body: []const u8) ?EncodeCanvas {
             continue;
         }
         if (std.mem.eql(u8, key, "driving_audio")) c.driving = (sc.peekNextTokenType() catch return null) != .null;
+        if (std.mem.eql(u8, key, "prompt") and (sc.peekNextTokenType() catch return null) == .string) {
+            c.prompt_bytes = promptBytes(&sc) orelse return null;
+            continue;
+        }
         if (std.mem.eql(u8, key, "init_video")) has_init = (sc.peekNextTokenType() catch return null) != .null;
         sc.skipValue() catch return null;
     }
@@ -808,6 +828,7 @@ test "minimax_h3 driving_audio: admission prices the stereo encoder only on FL2V
     const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"fl2va\"]}" }} };
     const d = mem.packDir();
     const small = billRequest(&d, &.{}, .of("{\"driving_audio\":\"AAAA\",\"num_frames\":56}"));
+    try std.testing.expectEqual(small + 3 * ROW_BYTES, billRequest(&d, &.{}, .of("{\"driving_audio\":\"AAAA\",\"prompt\":\"a\\nb\",\"num_frames\":56}")));
     const large = billRequest(&d, &.{}, .of("{\"num_frames\":124,\"driving_audio\":\"AAAA\"}"));
     try std.testing.expect(small >= 2 * 74400 * 64 * 4 and large > small);
     const avatar: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"refa2v\"]}" }} };

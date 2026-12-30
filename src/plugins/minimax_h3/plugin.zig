@@ -769,7 +769,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         const budget = input.cost(shape.frame_count, preview_only, e.geometry.dit);
         break :blk .{ budget.rows, budget.bytes };
     } else blk: {
-        const n = config.worstChainRows(width, height, shape.frame_count, @intCast(kfs.n), has_last_kf, chain_windows, e.supports_refs, ref_rows, has_audio_vae);
+        var n = config.worstChainRows(width, height, shape.frame_count, @intCast(kfs.n), has_last_kf, chain_windows, e.supports_refs, ref_rows, has_audio_vae);
+        if (driven) n += prompt.len;
         break :blk .{ n, config.activationBytes(n, bcast_row) + if (driven) config.drivingBytes(shape.frame_count) else 0 };
     };
     const mem = memNow(req);
@@ -1727,6 +1728,21 @@ test "minimax_h3 driving_audio: FL2VA validates before encoding and releases bot
     defer pack.close();
     const frames = try testFrames(a, 1, 32, 32);
     const body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"width\":32,\"height\":32,\"num_frames\":5,\"first_frame_image\":{s},\"last_frame_image\":{s},\"driving_audio\":\"{s}\"}}", .{ frames[1 .. frames.len - 1], frames[1 .. frames.len - 1], try testWav(a, 6667) });
+    const long_body = try std.mem.replaceOwned(u8, a, body, "\"x\"", "\"" ++ ("a" ** 32768) ++ "\"");
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = noRoom() };
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+    const dir = pack.mem.packDir();
+    const req: abi.Request = .{ .body = .of(long_body), .machine = &m, .dir = &dir, .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
+    const Quiet = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    try testing.expect(v.code == .too_large);
+    try testing.expect(std.mem.indexOf(u8, buf[0..len], try std.fmt.allocPrint(a, "for {d} sequence rows", .{config.requestRows(32, 32, 5, 2) + 32768})) != null);
     try pack.expectLeaves(body, &.{}, "Encoding audio", 0);
     inline for (.{
         .{ "!!!!", "WAV" }, .{ "QUJD", "WAV" }, .{ try testWav(a, 0), "WAV" }, .{ try testWav(a, 7468), "duration" },
