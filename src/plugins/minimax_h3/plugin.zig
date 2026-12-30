@@ -1848,7 +1848,7 @@ test "minimax_h3 driving_audio: FL2VA validates before encoding and releases bot
     defer pack.close();
     const frames = try testFrames(a, 1, 32, 32);
     const body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"width\":32,\"height\":32,\"num_frames\":5,\"first_frame_image\":{s},\"last_frame_image\":{s},\"driving_audio\":\"{s}\"}}", .{ frames[1 .. frames.len - 1], frames[1 .. frames.len - 1], try testWav(a, 6667) });
-    const long_body = try std.mem.replaceOwned(u8, a, body, "\"x\"", "\"" ++ ("a" ** 32768) ++ "\"");
+    const long_body = try std.mem.replaceOwned(u8, a, body, "\"x\"", "\"" ++ @as([32768]u8, @splat('a')) ++ "\"");
     const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = noRoom() };
     var buf: [512]u8 = undefined;
     var len: usize = 0;
