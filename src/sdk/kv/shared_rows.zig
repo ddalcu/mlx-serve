@@ -26,7 +26,6 @@ pub const Rows = struct {
         return .{ .at = try Buffer.first(buf, s, used, use), .used = used, .width = @intCast(mlx.getShape(buf)[1]), .dtype = mlx.mlx_array_dtype(buf) };
     }
 
-    /// A second holder of the rows in use.
     pub fn hold(self: *const Rows, use: Use) !Rows {
         if (use == .live and !self.whole()) return error.RowsLost;
         var out = self.*;
@@ -72,7 +71,6 @@ pub const Rows = struct {
         return own.of;
     }
 
-    /// The rows in use in a new buffer of `cap`.
     fn grown(self: *const Rows, cap: usize, s: S) !A {
         var zeros = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(zeros);
@@ -168,7 +166,6 @@ const Buffer = struct {
     copied: usize = 0,
     source: ?*Buffer = null,
 
-    /// A buffer that takes `buf`, and its first holder.
     fn first(buf: A, s: S, used: usize, use: Rows.Use) !*Holder {
         const b = try gpa.create(Buffer);
         errdefer gpa.destroy(b);
@@ -328,14 +325,19 @@ const Lab = struct {
         return .{ .s = mlx.mlx_default_cpu_stream_new(), .base = system.memoryNow().active, .cache = cache };
     }
 
+    /// Waits for its last step: the next test's `base` must not hold that one's buffers.
     fn deinit(l: *const Lab) void {
         var was: usize = 0;
+        _ = mlx.mlx_synchronize(l.s);
         _ = mlx.mlx_set_cache_limit(&was, l.cache);
         _ = mlx.mlx_stream_free(l.s);
     }
 
-    /// What MLX holds beside what it held before. The stream's own thread lets a step's inputs go just behind the step.
-    fn expectHeld(l: *const Lab, want: u64) !void {
+    /// MLX holds buffers of these sizes beside what it held before, and nothing else. Metal and CUDA give whole pages. The
+    /// stream's own thread lets a step's inputs go just behind the step.
+    fn expectHeld(l: *const Lab, sizes: []const u64) !void {
+        var want: u64 = 0;
+        for (sizes) |n| want += std.mem.alignForward(u64, n, if (mlx.noGpuBackend()) 1 else 16384);
         for (0..200) |_| {
             _ = mlx.mlx_synchronize(l.s);
             if (system.memoryNow().active - l.base == want) return;
@@ -348,7 +350,6 @@ const Lab = struct {
         return .{ .width = width, .dtype = .float32 };
     }
 
-    /// Writes rows with `ids`, evaluated.
     fn write(l: *const Lab, r: *Rows, ids: []const f32) !void {
         const all = try testing.allocator.alloc([width]f32, ids.len);
         defer testing.allocator.free(all);
@@ -378,7 +379,7 @@ test "shared rows: MLX holds a chat's rows once for all its states, twice while 
     var prompt = try live.hold(.kept);
     for (0..30) |k| try l.write(&live, Lab.count[4000 + 50 * k ..][0..50]);
     var answer = try live.hold(.kept);
-    try l.expectHeld(live.bytes());
+    try l.expectHeld(&.{live.bytes()});
     try testing.expect(live.bytes() <= 5500 * Lab.width * 4 * 5 / 4);
     try testing.expectEqual([3]u64{ live.bytes(), 0, 0 }, [_]u64{ live.billed(), prompt.billed(), answer.billed() });
     live.deinit();
@@ -387,17 +388,17 @@ test "shared rows: MLX holds a chat's rows once for all its states, twice while 
     var turn = try answer.hold(.live);
     try testing.expectEqual(answer.bytes(), turn.capacity() * Lab.width * 4);
     try l.write(&turn, Lab.count[5500..5510]);
-    try l.expectHeld(answer.bytes());
+    try l.expectHeld(&.{answer.bytes()});
     var aside = try prompt.hold(.live);
     try testing.expectEqual(0, aside.capacity());
     try l.write(&aside, Lab.count[4000..4200]);
-    try l.expectHeld(answer.bytes() + aside.bytes());
+    try l.expectHeld(&.{ answer.bytes(), aside.bytes() });
     for ([_]*const Rows{ &prompt, &answer, &turn, &aside }) |r| try l.expect(r, Lab.count[0..r.used]);
     for ([_]*Rows{ &aside, &turn, &prompt }) |r| r.deinit();
-    try l.expectHeld(answer.billed());
+    try l.expectHeld(&.{answer.billed()});
     try l.expect(&answer, Lab.count[0..answer.used]);
     answer.deinit();
-    try l.expectHeld(0);
+    try l.expectHeld(&.{});
 }
 
 test "shared rows: states left in a buffer move into the copy that holds their rows, and out of one far too long" {
@@ -411,9 +412,9 @@ test "shared rows: states left in a buffer move into the copy that holds their r
     // The next turn goes on from the prompt, its answer rendered otherwise.
     var turn = try prompt.hold(.live);
     try l.write(&turn, Lab.count[3000..10000]);
-    try l.expectHeld(old.bytes() + turn.bytes());
+    try l.expectHeld(&.{ old.bytes(), turn.bytes() });
     old.deinit();
-    try l.expectHeld(turn.bytes());
+    try l.expectHeld(&.{turn.bytes()});
     try testing.expectEqual(prompt.array().ctx, turn.array().ctx);
     // A question beside the prompt is saved and cut to its start: the prompt cannot move into that.
     var aside = try prompt.hold(.live);
@@ -423,7 +424,7 @@ test "shared rows: states left in a buffer move into the copy that holds their r
     aside.deinit();
     part.cut(100);
     turn.deinit();
-    try l.expectHeld((3000 + 100) * Lab.width * 4);
+    try l.expectHeld(&.{ 3000 * Lab.width * 4, 100 * Lab.width * 4 });
     for ([_]*const Rows{ &part, &prompt }) |x| try l.expect(x, Lab.count[0..x.used]);
 }
 
@@ -503,9 +504,9 @@ test "shared rows: any order of writes, rollbacks, cuts, forks and ends leaves e
             try l.write(&o.r, new[0..n]);
             try o.ids.appendSlice(testing.allocator, new[0..n]);
         }
-        var billed: u64 = 0;
-        for (all.items) |*o| billed += o.r.billed();
-        try l.expectHeld(billed);
+        var billed: [12]u64 = undefined;
+        for (all.items, billed[0..all.items.len]) |*o, *n| n.* = o.r.billed();
+        try l.expectHeld(billed[0..all.items.len]);
         if (step % 25 == 0) for (all.items) |*o| try l.expect(&o.r, o.ids.items);
     }
     for (all.items) |*o| {
@@ -513,5 +514,5 @@ test "shared rows: any order of writes, rollbacks, cuts, forks and ends leaves e
         o.r.deinit();
         o.ids.deinit(testing.allocator);
     }
-    try l.expectHeld(0);
+    try l.expectHeld(&.{});
 }
