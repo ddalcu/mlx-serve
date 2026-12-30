@@ -7,7 +7,12 @@ export type Feed = { counters: Numbers; gauges: Numbers; histograms: Record<stri
 export type Sample = { t: number; p: number | null; m: string | null; c: Numbers; };
 export type Row = { key: string; model: string; client: string; phase: string; startT: number; endT: number | null; lastT: number; ctx: number | null; cached: number | null; generated: number | null; };
 export type Doc = { samples: Sample[]; rows: Row[]; };
-export type LiveSample = { t: number; live: number | null; pre: number | null; req: number | null; };
+/** `c`: the same answer's counters. */
+export type LiveSample = { t: number; live: number | null; pre: number | null; req: number | null; c?: Numbers; };
+/** Tokens over some time: all of them, those drafts wrote, and the drafts offered. */
+type Words = { decoded: number | null; kept: number | null; offered: number | null };
+/** `share`: the part of the tokens drafts wrote, 0 to 1; `round`: tokens a decode step; `accepted`: drafts kept, %. */
+export type DraftFigures = { share: number | null; round: number | null; accepted: number | null };
 const HISTORY_KEYS = [
   "requests_success_total",
   "requests_failed_total",
@@ -16,6 +21,9 @@ const HISTORY_KEYS = [
   "prompt_tokens_total",
   "prefill_tokens_total",
   "generation_tokens_total",
+  "generation_tokens_decoded_total",
+  "draft_tokens_kept_total",
+  "draft_tokens_offered_total",
   "prefix_cache_queries_total",
   "prefix_cache_hits_total",
   "prefix_cache_tokens_total",
@@ -89,6 +97,21 @@ function rateSeries(samples: Sample[], key: string, from: number, to: number, n:
   }
   return sums.map((v, i) => (cut[i] || !time[i] ? null : v / time[i]));
 }
+/** A step says one token of the model's own, so the steps are the tokens drafts did not write. */
+function draftFigures({ decoded, kept, offered }: Words): DraftFigures {
+  // An engine that tells its drafts only at a request's end can report more of them than this time decoded.
+  const drafted = decoded === null || kept === null ? null : Math.min(kept, decoded);
+  return {
+    share: decoded && drafted !== null ? drafted / decoded : null,
+    round: decoded && drafted !== null && decoded > drafted ? decoded / (decoded - drafted) : null,
+    accepted: offered && kept !== null ? (100 * kept) / offered : null,
+  };
+}
+/** The figures of each bucket, over the same buckets as the speed. */
+function draftSeries(samples: Sample[], from: number, to: number, n: number): DraftFigures[] {
+  const [decoded, kept, offered] = ["generation_tokens_decoded_total", "draft_tokens_kept_total", "draft_tokens_offered_total"].map((k) => rateSeries(samples, k, from, to, n)) as [Numbers[string][], Numbers[string][], Numbers[string][]];
+  return decoded.map((d, i) => draftFigures({ decoded: d, kept: kept[i]!, offered: offered[i]! }));
+}
 function totals(samples: Sample[], from: number, to: number, byModel: boolean = false) {
    const out: Record<string, Numbers> = Object.create(null);
   for (const { a, b } of pairs(samples, from, to)) {
@@ -114,12 +137,16 @@ function liveRates(samples: LiveSample[], d: Feed, now: number) {
     g = d.gauges,
     live = g.generation_tokens_live ?? c.generation_tokens_total ?? null,
     pre = g.prefill_tokens_live ?? null;
-  const rate = (window: number, key: 'live' | 'pre' | 'req', value: number | null) => {
+  const start = (window: number) => {
     let first = samples[0];
     for (const s of samples) {
       if (now - s.t >= window) first = s;
       else break;
     }
+    return first;
+  };
+  const rate = (window: number, key: 'live' | 'pre' | 'req', value: number | null) => {
+    const first = start(window);
     return !first ||
       value == null ||
       first[key] == null ||
@@ -129,8 +156,15 @@ function liveRates(samples: LiveSample[], d: Feed, now: number) {
       ? null
       : (value - first[key]) / ((now - first.t) / 1000);
   };
+  // Over the speed's own seconds. Counters of one answer against those of another: no clock is needed.
+  const first = start(4000),
+    grown = (key: string) => {
+      const a = first?.c?.[key], b = c[key];
+      return a == null || b == null || b < a || now - first!.t > GAP ? null : b - a;
+    };
   const sum = d.histograms.prefill_time_seconds?.sum;
   return {
+    drafts: draftFigures({ decoded: grown("generation_tokens_decoded_total"), kept: grown("draft_tokens_kept_total"), offered: grown("draft_tokens_offered_total") }),
     decode: g.requests_running === 0 ? 0 : rate(4000, "live", live),
     prefill: pre === 0 ? 0 : rate(30000, "pre", pre),
     requests: rate(60000, "req", c.requests_success_total),
@@ -366,4 +400,4 @@ class HistoryStorage {
   }
 }
 
-export { HISTORY_KEYS, number, emptyDoc, makeSample, resetBetween, rateSeries, windowTotals, modelTotals, liveRates, trackRequests, rangeRows, mergeDocs, HistoryStorage };
+export { HISTORY_KEYS, number, emptyDoc, makeSample, resetBetween, rateSeries, draftFigures, draftSeries, windowTotals, modelTotals, liveRates, trackRequests, rangeRows, mergeDocs, HistoryStorage };

@@ -573,6 +573,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         return DrafterStepResult{
             .tokens = tokens,
             .accepted_tokens = m,
+            .drafts = .{ .offered = m, .source = if (chain.lookup) .copy else .drafter },
         };
     }
 
@@ -679,6 +680,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     return DrafterStepResult{
         .tokens = tokens,
         .accepted_tokens = accepted,
+        .drafts = .{ .offered = m, .source = if (chain.lookup) .copy else .drafter },
     };
 }
 

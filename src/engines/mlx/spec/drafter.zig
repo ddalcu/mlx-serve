@@ -8,6 +8,7 @@ const ssmSnapshot = transformer_mod.ssmSnapshot;
 const ssmSnapshotDeinit = transformer_mod.ssmSnapshotDeinit;
 const ssmRestore = transformer_mod.ssmRestore;
 const CommittedArgmax = @import("verify.zig").CommittedArgmax;
+const Drafts = @import("../../../host/metrics/metrics.zig").Drafts;
 const Generator = @import("../generate/generator.zig").Generator;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
@@ -30,6 +31,8 @@ pub const DrafterStepResult = struct {
     tokens: []const u32,
     /// Number of *drafted* tokens accepted (excludes always-accepted t1).
     accepted_tokens: u32,
+    /// The drafts the step verified; a step that sets none counts as plain.
+    drafts: Drafts = .{},
 };
 
 /// Drafter-assisted decode step. Mirrors `nextPld` but the draft comes
@@ -417,6 +420,7 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         return DrafterStepResult{
             .tokens = tokens,
             .accepted_tokens = m,
+            .drafts = .{ .offered = m },
         };
     }
 
@@ -470,6 +474,7 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
     return DrafterStepResult{
         .tokens = tokens,
         .accepted_tokens = accepted,
+        .drafts = .{ .offered = m },
     };
 }
 

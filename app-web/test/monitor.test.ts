@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { liveRates, makeSample, mergeDocs, modelTotals, rangeRows, rateSeries, trackRequests, windowTotals } from "../src/lib/core/monitor-history";
+import { draftFigures, draftSeries, liveRates, makeSample, mergeDocs, modelTotals, rangeRows, rateSeries, trackRequests, windowTotals } from "../src/lib/core/monitor-history";
 
 const feed = (n: number, gauges: Record<string, number> = {}) =>
   ({
@@ -18,6 +18,7 @@ describe("live rates", () => {
       prefill: 50,
       requests: 10,
       averagePrefill: 50,
+      drafts: { share: null, round: null, accepted: null },
       live: 100,
       pre: 300,
     });
@@ -49,6 +50,41 @@ describe("live rates", () => {
     expect(liveRates(before, feed(30), 1000).decode).toBeNull();
     expect(liveRates(before, feed(30), 302000).decode).toBeNull();
     expect(liveRates([], feed(30), 2000).decode).toBeNull();
+  });
+});
+
+describe("what drafts wrote", () => {
+  const none = { share: null, round: null, accepted: null };
+  it("is a share of the tokens, tokens a step and a share of the drafts; nothing written or offered is unknown, not 0", () => {
+    expect(draftFigures({ decoded: 200, kept: 120, offered: 160 })).toEqual({ share: 0.6, round: 2.5, accepted: 75 });
+    // A model without drafts says one token a step.
+    expect(draftFigures({ decoded: 200, kept: 0, offered: 0 })).toEqual({ share: 0, round: 1, accepted: null });
+    expect(draftFigures({ decoded: 0, kept: 0, offered: 0 })).toEqual(none);
+    expect(draftFigures({ decoded: null, kept: null, offered: null })).toEqual(none);
+    // An engine that tells its drafts at a request's end: never more than all the tokens.
+    expect(draftFigures({ decoded: 50, kept: 400, offered: 800 })).toEqual({ share: 1, round: null, accepted: 50 });
+  });
+
+  const at = (decoded: number, kept: number, offered: number) => {
+    const d = feed(decoded) as { counters: Record<string, number> };
+    Object.assign(d.counters, { generation_tokens_decoded_total: decoded, draft_tokens_kept_total: kept, draft_tokens_offered_total: offered });
+    return d as never;
+  };
+  const live = (t: number, decoded: number, kept: number, offered: number) => ({ t, live: decoded, pre: 0, req: 0, c: (at(decoded, kept, offered) as { counters: Record<string, number> }).counters });
+
+  it("live: over the speed's own four seconds, unknown over a restart and on a fresh page", () => {
+    // One second of new code between prose: the window leaves out what came before it.
+    const polls = [live(0, 0, 0, 0), live(1000, 1000, 100, 500), live(2000, 1500, 400, 800), live(3000, 2000, 700, 1100), live(4000, 2500, 1000, 1400)];
+    expect(liveRates(polls, at(3000, 1300, 1700), 5000).drafts).toEqual({ share: 0.6, round: 2.5, accepted: 100 });
+    expect(liveRates(polls, at(10, 2, 3), 5000).drafts).toEqual(none);
+    expect(liveRates([], at(3000, 1300, 1700), 5000).drafts).toEqual(none);
+  });
+
+  it("in the history: bucket by bucket, unknown where it was not told", () => {
+    const old = sample(0, 0);
+    delete old.c.draft_tokens_kept_total;
+    const samples = [old, ...[[1000, 100, 0, 0], [2000, 200, 60, 80], [3000, 200, 60, 80], [4000, 300, 60, 80]].map(([t, d, k, o]) => makeSample(t!, at(d!, k!, o!)))];
+    expect(draftSeries(samples, 0, 4000, 4)).toEqual([none, { share: 0.6, round: 2.5, accepted: 75 }, none, { share: 0, round: 1, accepted: null }]);
   });
 });
 

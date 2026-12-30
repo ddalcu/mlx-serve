@@ -77,6 +77,7 @@ pub const Req = struct {
                 .kind = .tokens,
                 .tokens = abi.span(u32, toks[0..n]),
                 .logprobs = if (r.logprobs > 0) abi.span(abi.Logprob, lps[0..n]) else .{},
+                .stats = &r.stats,
             };
             action = r.sink.event(r.sink.ctx, r.id, &ev);
             r.emitted += @intCast(n);
@@ -254,6 +255,8 @@ const Seen = struct {
     n_events: usize = 0,
     n_tokens: usize = 0,
     reason: Reason = .stop,
+    /// The rounds told with the last tokens.
+    rounds: u64 = 0,
     stop_on_tokens: bool = false,
 
     fn sink(s: *Seen) abi.Sink {
@@ -269,11 +272,12 @@ const Seen = struct {
             s.n_tokens += 1;
         }
         if (ev.kind == .finished) s.reason = ev.reason;
+        if (ev.kind == .tokens) s.rounds = if (ev.stats) |st| st.rounds else 0;
         return if (ev.kind == .tokens and s.stop_on_tokens) .stop else .go;
     }
 };
 
-test "book: a round stops at EOS unemitted, and never passes max_tokens" {
+test "book: a round stops at EOS unemitted, never passes max_tokens and carries the totals so far" {
     var b: Book = .{ .gpa = testing.allocator, .max_waiting = 4 };
     defer b.deinit();
     var seen: Seen = .{};
@@ -290,7 +294,9 @@ test "book: a round stops at EOS unemitted, and never passes max_tokens" {
     const r2 = b.add(.{}, 2, &.{ .prompt = abi.span(u32, &.{1}), .max_tokens = 3 }, seen2.sink(), &v).?;
     _ = b.next(false);
     _ = r2.prefilled(0);
+    r2.stats.rounds = 1;
     try testing.expectEqual(@as(?Reason, null), r2.commit(&.{ 4, 5 }, &.{}));
+    try testing.expectEqual(@as(u64, 1), seen2.rounds);
     try testing.expectEqual(@as(?Reason, .length), r2.commit(&.{ 6, 7 }, &.{}));
     b.done(r2, .length, "");
     try testing.expectEqualSlices(u32, &.{ 4, 5, 6 }, seen2.tokens[0..seen2.n_tokens]);

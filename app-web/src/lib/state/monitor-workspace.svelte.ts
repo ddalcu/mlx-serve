@@ -19,8 +19,8 @@ import type { Server } from "../core/servers";
 import { N } from "../i18n/i18n";
 import type { Connection } from "./connection.svelte";
 
-type LiveChartPoint = { t: number; decode: number | null; prefill: number | null };
 type Rates = ReturnType<typeof liveRates>;
+type LiveChartPoint = { t: number } & Pick<Rates, "decode" | "prefill" | "drafts">;
 
 export const RANGES: [string, number][] = [
   [N("Live"), 60000],
@@ -130,9 +130,9 @@ export class MonitorWorkspace {
     const reset = !!last && resetBetween(last, sample);
     if (reset || (last && now - last.t > 300000)) this.#live = [];
     const rates = liveRates(this.#live, feed, now);
-    this.#live.push({ t: now, live: rates.live, pre: rates.pre, req: feed.counters.requests_success_total ?? null });
+    this.#live.push({ t: now, live: rates.live, pre: rates.pre, req: feed.counters.requests_success_total ?? null, c: feed.counters });
     this.#live = this.#live.filter((s) => now - s.t <= 120000);
-    this.liveChart = [...this.liveChart, { t: sample.t, decode: rates.decode, prefill: rates.prefill }].filter((s) => now - s.t <= 60000);
+    this.liveChart = [...this.liveChart, { t: sample.t, decode: rates.decode, prefill: rates.prefill, drafts: rates.drafts }].filter((s) => now - s.t <= 60000);
     this.doc = mergeDocs({ ...this.doc, rows: trackRequests(this.doc.rows, feed.sessions, now, reset) }, { samples: [sample], rows: [] }, now);
     this.rates = rates;
     this.feed = feed;

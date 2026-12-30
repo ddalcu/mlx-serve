@@ -252,7 +252,7 @@ pub fn dflashTreeRound(
         self.dflashTraceRoundEnd(accepted);
         self.dflash_gap_watch = io_util.Stopwatch.init(self.timer.io);
     }
-    return DrafterStepResult{ .tokens = tokens, .accepted_tokens = accepted };
+    return DrafterStepResult{ .tokens = tokens, .accepted_tokens = accepted, .drafts = .{ .offered = @intCast(w - 1), .source = if (copy.len > 0) .copy else .drafter } };
 }
 
 /// Walk the target's predicted tokens down the verified tree from row 0,

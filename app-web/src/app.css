@@ -3011,6 +3011,39 @@ body[data-workspace="chat"] .session-entry .nav-row.active {
   stroke: var(--separator);
   stroke-width: 1;
 }
+/* The surface's own line keeps the two parts apart. */
+.metric-spark :is(.spark-own, .spark-drafts) {
+  stroke: var(--surface-bar);
+}
+.spark-own {
+  --part: color-mix(in srgb, var(--accent) 65%, var(--surface-bar));
+}
+.spark-drafts {
+  --part: color-mix(in srgb, var(--accent) 30%, var(--surface-bar));
+}
+.metric-spark :is(.spark-own, .spark-drafts) {
+  fill: var(--part);
+}
+.chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--annotation);
+}
+.chart-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border-radius: 2px;
+  background: var(--part);
+}
+.chart-legend b {
+  color: var(--text-primary);
+  font-weight: 500;
+}
 .monitor-notes {
   margin-top: 24px;
   font-size: var(--annotation);

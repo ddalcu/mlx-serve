@@ -69,7 +69,7 @@ src/engines/mlx/commit.zig	slot.cancelled_prefill = .{};	the cancelled-prefill c
 src/engines/mlx/generate/init.zig	cancelled_checkpoint_sink	a cancelled prefill hands its stride checkpoints to the sink
 src/engines/mlx/slot.zig	cancelled_prefill.deinit()	Slot.deinit frees unconsumed cancelled-prefill salvage
 # Decode, generator clock, grammar.
-src/engines/mlx/decode.zig	publishSpeculativeBlock(sch, slot, gen, result.?.tokens);	every speculative block publishes through the one per-token accounting loop
+src/engines/mlx/decode.zig	publishSpeculativeBlock(sch, slot, gen, result.?.tokens, result.?.drafts);	every speculative block publishes through the one per-token accounting loop
 src/engines/mlx/decode.zig	groupKeepCount(	the batched group is capped by padding waste before dispatch
 src/engines/mlx/decode.zig	noteSerial(sch, s, .pad_waste)	a slot the padding cap drops still ticks, serially
 src/engines/mlx/generate/generator.zig	self.step += n;	advanceStep is the one step mover (the cache-clear cadence's clock)

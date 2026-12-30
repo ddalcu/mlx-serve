@@ -11,6 +11,7 @@ const refusal = @import("../../../host/engines/refusal.zig");
 const request_mod = @import("../../../sdk/request/request.zig");
 const finish = @import("../finish.zig");
 const Slot = @import("../slot.zig").Slot;
+const Words = @import("../../../host/metrics/metrics.zig").Words;
 const SubmitParams = @import("../scheduler/params.zig").SubmitParams;
 
 /// What the request asks that the engine does not declare (`abi.Caps` field name), or null when it serves it.
@@ -126,11 +127,12 @@ fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Actio
         .tokens => {
             const lps = abi.items(abi.Logprob, ev.logprobs);
             for (abi.items(u32, ev.tokens), 0..) |t, i| {
-                slot.pushTokenWithLogprob(t, if (i < lps.len) logprob(slot.allocator, lps[i]) else null);
+                slot.push(t, if (i < lps.len) logprob(slot.allocator, lps[i]) else null);
                 if (t != 0) slot.was_pad_only = false;
                 slot.completion_tokens += 1;
             }
             _ = s.gauges.generated.fetchAdd(ev.tokens.len, .monotonic);
+            if (ev.stats) |st| countWords(slot, st);
         },
         .finished => {
             finished(s, slot, ev);
@@ -138,6 +140,18 @@ fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Actio
         },
     }
     return if (slot.cancelled.load(.acquire)) .stop else .go;
+}
+
+/// Tells the words sent since the last call apart by the engine's totals: a round's kept drafts leave first, its own
+/// word after them, and what no round explains came from plain steps.
+fn countWords(slot: *Slot, totals: *const abi.Stats) void {
+    const seen = &slot.engine_counted;
+    const words = slot.completion_tokens - (seen.rounds + seen.plain + seen.kept);
+    const kept = @min(totals.accepted -| seen.kept, words);
+    const rounds = @min(totals.rounds -| seen.rounds, words - kept);
+    const n: Words = .{ .rounds = rounds, .plain = words - kept - rounds, .offered = totals.drafted -| seen.offered, .kept = kept };
+    inline for (@typeInfo(Words).@"struct".field_names) |f| @field(seen, f) += @field(n, f);
+    slot.countWords(.drafter, n);
 }
 
 /// A logprob entry as the MLX path publishes it; its top list is the slot's to free.
@@ -157,6 +171,7 @@ fn finished(s: *Served, slot: *Slot, ev: *const abi.Event) void {
         slot.decode_ns = st.decode_ns;
         logSpec(s.kind, st);
     }
+    countWords(slot, ev.stats orelse &.{});
     const reason: []const u8 = if (slot.cancelled.load(.acquire)) "cancelled" else switch (ev.reason) {
         .stop => "stop",
         .length => "length",
@@ -299,4 +314,53 @@ test "submit: the engine's events land in the slot from its thread — prefilled
     try testing.expectEqual(@as(u64, 1), row.requests.load());
     try testing.expectEqual(@as(u64, 3), row.prompt_tokens.load());
     try testing.expectEqual(@as(u64, 5), row.generation_tokens.load());
+}
+
+// Bar: an engine's totals tell the drafted words from its own: with each round where it sends them (llama.cpp, the Neural
+// Engine: drafts first, the round's own word after them or with the next event), at the end where it does not; one that
+// fails without totals said its words in plain steps.
+test "onEvent: the metrics tell an engine's drafted words from its own by its totals" {
+    const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
+    const MeteredReader = @import("../../../testing/metered_reader.zig").MeteredReader;
+    const Said = struct { words: u32, totals: ?[3]u64 = null, kept: u64, rounds: u64, plain: u64 };
+    for ([_]struct { said: []const Said, end: ?[3]u64, sums: [4]u64 }{
+        // Totals: rounds, drafted, accepted. Sums: rounds, plain, offered, kept.
+        .{ .said = &.{
+            .{ .words = 1, .totals = .{ 0, 0, 0 }, .kept = 0, .rounds = 0, .plain = 1 },
+            .{ .words = 2, .totals = .{ 1, 3, 2 }, .kept = 2, .rounds = 0, .plain = 1 },
+            .{ .words = 1, .totals = .{ 1, 3, 2 }, .kept = 2, .rounds = 1, .plain = 1 },
+            .{ .words = 1, .totals = .{ 2, 6, 2 }, .kept = 2, .rounds = 2, .plain = 1 },
+            .{ .words = 4, .totals = .{ 3, 9, 5 }, .kept = 5, .rounds = 3, .plain = 1 },
+            .{ .words = 1, .totals = .{ 3, 9, 5 }, .kept = 5, .rounds = 3, .plain = 2 },
+        }, .end = .{ 3, 9, 5 }, .sums = .{ 3, 2, 9, 5 } },
+        .{ .said = &.{.{ .words = 9, .kept = 0, .rounds = 0, .plain = 0 }}, .end = .{ 3, 12, 5 }, .sums = .{ 3, 1, 12, 5 } },
+        .{ .said = &.{.{ .words = 4, .kept = 0, .rounds = 0, .plain = 0 }}, .end = null, .sums = .{ 0, 4, 0, 0 } },
+    }) |c| {
+        var progress: @import("../../../host/registry/load_progress.zig").Progress = .{};
+        var gauges: served_mod.Gauges = .{};
+        var reader: MeteredReader = .{};
+        var s: Served = .{ .gpa = testing.allocator, .kind = .llama, .table = undefined, .handle = undefined, .info = undefined, .host = undefined, .progress = &progress, .gauges = &gauges, .metrics = &reader.m };
+        var lm: LoadedModel = undefined;
+        lm.engine = &s;
+        lm.transformer = null;
+        lm.prefix_cache = null;
+        lm.id = "m";
+        var cfg: @import("../../../sdk/config/model.zig").ModelConfig = .{};
+        const slot = try Slot.init(testing.allocator, testing.io, &cfg, .{ .model = &lm, .prompt_ids = &.{5}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 99 }, .dense);
+        defer slot.deinit();
+        reader.attach(slot);
+        slot.state = .decoding;
+        _ = slot.in_pass.fetchAdd(1, .acq_rel);
+        const ids: [9]u32 = @splat(7);
+        for (c.said) |said| {
+            const st: ?abi.Stats = if (said.totals) |x| .{ .rounds = x[0], .drafted = x[1], .accepted = x[2] } else null;
+            _ = onEvent(slot, 0, &.{ .kind = .tokens, .tokens = abi.span(u32, ids[0..said.words]), .stats = if (st) |*x| x else null });
+            try testing.expectEqual([3]u64{ said.kept, said.rounds, said.plain }, [3]u64{ reader.kept(.drafter), reader.steps(.round), reader.steps(.plain) });
+            if (st != null) try reader.expectAllTold();
+        }
+        const st: ?abi.Stats = if (c.end) |x| .{ .rounds = x[0], .drafted = x[1], .accepted = x[2] } else null;
+        _ = onEvent(slot, 0, &.{ .kind = .finished, .reason = if (st == null) .failed else .stop, .stats = if (st) |*x| x else null });
+        try testing.expectEqual(c.sums, [4]u64{ reader.steps(.round), reader.steps(.plain), reader.offered(.drafter), reader.kept(.drafter) });
+        try reader.expectAllTold();
+    }
 }

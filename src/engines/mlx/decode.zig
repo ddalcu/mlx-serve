@@ -379,7 +379,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
             return;
         }
         defer slot.allocator.free(result.?.tokens);
-        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
+        publishSpeculativeBlock(sch, slot, gen, result.?.tokens, result.?.drafts);
         return;
     }
     if (tick_mode == .mtp) {
@@ -395,7 +395,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
             return;
         }
         defer slot.allocator.free(result.?.tokens);
-        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
+        publishSpeculativeBlock(sch, slot, gen, result.?.tokens, result.?.drafts);
         return;
     }
 
@@ -406,7 +406,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
             return;
         }
         defer slot.allocator.free(result.?.tokens);
-        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
+        publishSpeculativeBlock(sch, slot, gen, result.?.tokens, result.?.drafts);
         return;
     }
 
@@ -417,7 +417,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
             return;
         }
         defer slot.allocator.free(result.?.tokens);
-        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
+        publishSpeculativeBlock(sch, slot, gen, result.?.tokens, result.?.drafts);
         return;
     }
 
@@ -428,7 +428,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
             return;
         }
         defer slot.allocator.free(result.?.tokens);
-        publishSpeculativeBlock(sch, slot, gen, result.?.tokens);
+        publishSpeculativeBlock(sch, slot, gen, result.?.tokens, result.?.drafts);
         return;
     }
 

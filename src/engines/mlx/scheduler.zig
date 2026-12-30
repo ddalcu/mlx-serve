@@ -609,6 +609,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     const eff_kv_quant = params.kv_quant_config orelse slot_config.kv_quant_override orelse self.kv_quant_config;
     const slot = try Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
     errdefer slot.deinit();
+    slot.metrics = self.metrics;
     if (wait and params.model.engine == null and params.prefix_cache == null) {
         if (self.valkey_tier) |vt| vt.stageBeforeQueue(self, slot);
     }

@@ -84,6 +84,59 @@ describe("Monitoring pane", () => {
     expect(chart.querySelectorAll("path").length).toBe(2);
   });
 
+  describe("a model with drafts", () => {
+    // One answer a second: all tokens decoded so far, those drafts wrote, the drafts offered. Prose, then new code, then an idle second.
+    const told = [[0, 0, 0], [520, 230, 610], [1030, 460, 1220], [1545, 690, 1840], [2430, 1320, 2660], [3320, 1960, 3470], [3320, 1960, 3470]];
+    const run = async () => {
+      const ui = await mountApp({ hash: "#monitoring" });
+      vi.useFakeTimers({ toFake: ["Date"] });
+      told.forEach(([decoded, kept, offered], s) => {
+        vi.setSystemTime(START + s * 1000);
+        const f = feed(s);
+        Object.assign(f.counters, { generation_tokens_total: decoded, generation_tokens_decoded_total: decoded, draft_tokens_kept_total: kept, draft_tokens_offered_total: offered });
+        ui.app.monitor.accept({ ...f, gauges: { ...f.gauges, generation_tokens_live: decoded! } });
+      });
+      flushSync();
+      return ui;
+    };
+    const ids = () => ui!.qa(".monitor-chart .metric-spark").map((c) => c.id.replace("chart-", ""));
+    const value = (id: string) => text(ui!.q(`#chart-value-${id}`)).replace(/^.* · /, "");
+
+    it("shows its own tokens and the drafted ones stacked, and beside them tokens a round and the drafts kept", async () => {
+      ui = await run();
+      expect(ids()).toEqual(["decode", "round", "accepted", "prefill", "requests", "errors"]);
+      expect(["round", "accepted"].map((id) => text(ui!.q(`#chart-label-${id}`)))).toEqual(["Tokens a round", "Drafts kept, %"]);
+      // Seconds 2 to 6: 2290 tokens, 1500 of them drafted, of 2250 offered.
+      expect(value("decode")).toBe("572.5");
+      expect([text(ui.q("#chart-decode-own")), text(ui.q("#chart-decode-drafts"))]).toEqual(["197.5", "375 · 66%"]);
+      expect([value("round"), value("accepted")]).toEqual(["2.9", "66.67"]);
+      const chart = ui.q("#chart-decode")!;
+      expect(chart.querySelectorAll("path").length).toBe(4);
+      expect(chart.getAttribute("aria-label")).toMatch(/· 572\.5 Model's own 197\.5 From drafts 375 · 66%$/);
+      // Three seconds back, over seconds 0 to 3: prose.
+      for (let i = 0; i < 3; i++) chart.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+      flushSync();
+      expect([value("decode"), text(ui.q("#chart-decode-own")), text(ui.q("#chart-decode-drafts"))]).toEqual(["515", "285", "230 · 45%"]);
+    });
+
+    it("splits the longer ranges the same way", async () => {
+      ui = await run();
+      await ui.click(ui.qa<HTMLButtonElement>(".monitor-range button")[1]!);
+      expect(ids()).toEqual(["decode", "round", "accepted", "prefill", "requests", "errors"]);
+      expect([value("decode"), text(ui.q("#chart-decode-own")), text(ui.q("#chart-decode-drafts"))]).toEqual(["553.33", "226.67", "326.67 · 59%"]);
+      expect([value("round"), value("accepted")]).toEqual(["2.44", "56.48"]);
+    });
+
+    it("a model without them shows nothing of it, in any range", async () => {
+      const ui = await monitoring();
+      for (const button of ui.qa<HTMLButtonElement>(".monitor-range button")) {
+        await ui.click(button);
+        expect(ids()).toEqual(["decode", "prefill", "requests", "errors"]);
+        expect(ui.q(".chart-legend")).toBeNull();
+      }
+    });
+  });
+
   it("switches the window and relabels the charts", async () => {
     const ui = await monitoring();
     const buttons = ui.qa<HTMLButtonElement>(".monitor-range button");

@@ -93,6 +93,6 @@ fn runGroupTickInner(sch: *Scheduler, group: []*Slot) !void {
     try dspark.nativeGroupRound(gens[0..n], allocs[0..n], results[0..n]);
     for (live[0..n], gens[0..n], results[0..n]) |slot, gen, r| {
         defer slot.allocator.free(r.tokens);
-        publishSpeculativeBlock(sch, slot, gen, r.tokens);
+        publishSpeculativeBlock(sch, slot, gen, r.tokens, r.drafts);
     }
 }

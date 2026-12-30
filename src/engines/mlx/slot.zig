@@ -162,6 +162,10 @@ pub const Slot = struct {
     state: SlotState,
     /// The host's stream (`SubmitParams.sink`): every token and the terminator also go out as `abi.Event`s.
     sink: ?abi.Sink = null,
+    /// The server's counters (`countWords`); null with `--metrics` off.
+    metrics: ?*metrics_mod.Metrics = null,
+    /// What of the running totals of an engine beside MLX is in the counters (`runtime/offload.zig`).
+    engine_counted: metrics_mod.Words = .{},
     /// A constraint span published before the token that carries it rides that token's event.
     sink_constraint: ?[2]u32 = null,
 
@@ -525,8 +529,29 @@ pub const Slot = struct {
         self.pushTokenWithLogprob(t, null);
     }
 
+    /// `push` of a plain step's one token.
+    pub fn pushTokenWithLogprob(self: *Slot, t: u32, lp: ?generate_mod.LogprobResult) void {
+        self.push(t, lp);
+        self.countStep(.{}, 1);
+    }
+
+    /// A decode step's words have left, `sent` of them: the model's own first, then the drafts it kept. Called before
+    /// the request ends, so a reader that has its last word finds it counted.
+    pub fn countStep(self: *const Slot, drafts: metrics_mod.Drafts, sent: usize) void {
+        if (sent == 0) return;
+        const kept = sent - 1;
+        const offered = @max(drafts.offered, kept);
+        self.countWords(drafts.source, .{ .rounds = @intFromBool(offered > 0), .plain = @intFromBool(offered == 0), .offered = offered, .kept = kept });
+    }
+
+    /// Only a request with a stream is in the decoded total (`stream.zig`), so only its words are told apart.
+    pub fn countWords(self: *const Slot, source: metrics_mod.Drafts.Source, n: metrics_mod.Words) void {
+        if (self.sink == null) return;
+        if (self.metrics) |m| m.addWords(source, n);
+    }
+
     /// Publish one token and, when the request asked for logprobs, the entry
-    /// describing it — in ONE critical section.
+    /// describing it — in ONE critical section. The caller counts its step (`countStep`).
     ///
     /// Both must move under `out_mu` together. The streaming path reads entry
     /// i as soon as it is handed token i, so an append outside the lock races
@@ -536,11 +561,12 @@ pub const Slot = struct {
     /// buffer at completion and is blind to both, which is why the streaming
     /// gap survived: it is invisible to output-equality tests AND to llmprobe,
     /// which probes logprobs non-streaming only.
-    pub fn pushTokenWithLogprob(self: *Slot, t: u32, lp: ?generate_mod.LogprobResult) void {
+    pub fn push(self: *Slot, t: u32, lp: ?generate_mod.LogprobResult) void {
         // The prefill's token went out early (`publishFirstToken`): the decoder's own push of it is swallowed.
         if (self.early_first) |e| {
             self.early_first = null;
             if (e == t and lp == null) return;
+            self.countStep(.{}, 1); // no decoder's step will hold it
         }
         // A request with a stream reads it there alone: the event carries the token and a copy of its logprob.
         if (self.sink != null) {
@@ -682,6 +708,7 @@ pub const Slot = struct {
 
     fn emitFinished(self: *Slot, reason: @FieldType(abi.Event, "reason"), failure: ?[]const u8) void {
         const sk = self.sink orelse return;
+        if (self.early_first != null) self.countStep(.{}, 1); // the request ends before the step that would hold it
         self.sink = null;
         const st: abi.Stats = .{ .prefill_ns = self.prefill_ns, .decode_ns = self.decode_ns };
         const ev: abi.Event = .{
@@ -864,4 +891,28 @@ test "a request's X-Cache-Group salts its prefix-cache variant; two groups never
     const shared = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer shared.deinit();
     try testing.expectEqual(@as(u64, 9) ^ 77 ^ glp.cache_variant, shared.cache_variant);
+}
+
+// Bar: the prefill's word goes out before the step that commits it; it counts once, in that step or, when none comes,
+// by itself.
+test "a word sent early counts in the step that commits it, or in one of its own" {
+    const testing = std.testing;
+    var model: model_registry_mod.LoadedModel = undefined;
+    model.transformer = null;
+    model.prefix_cache = null;
+    const cfg: ModelConfig = .{};
+    for ([_]struct { then: ?u32, words: u64 }{ .{ .then = 7, .words = 1 }, .{ .then = 8, .words = 2 }, .{ .then = null, .words = 1 } }) |c| {
+        var reader: @import("../../testing/metered_reader.zig").MeteredReader = .{};
+        const slot = try Slot.init(testing.allocator, testing.io, &cfg, .{ .model = &model, .prompt_ids = &.{5}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 9 }, .dense);
+        defer slot.deinit();
+        reader.attach(slot);
+        slot.push(7, null);
+        slot.early_first = 7;
+        try testing.expectEqual(@as(u64, 0), reader.steps(.plain));
+        if (c.then) |t| slot.pushToken(t);
+        slot.markFinished("cancelled");
+        try testing.expectEqual(c.words, reader.decoded());
+        try testing.expectEqual(c.words, reader.steps(.plain));
+        try reader.expectAllTold();
+    }
 }

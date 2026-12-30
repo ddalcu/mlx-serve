@@ -88,6 +88,11 @@ decoded() {
     curl -fsS "$BASE/metrics.json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["counters"]["generation_tokens_decoded_total"])'
 }
 
+# Decoded tokens that are neither a step's own nor a kept draft.
+untold() {
+    curl -fsS "$BASE/metrics.json" | python3 -c 'import json, sys; m = json.load(sys.stdin); print(m["counters"]["generation_tokens_decoded_total"] - sum(m["decode_steps"].values()) - sum(m["draft_tokens_kept"].values()))'
+}
+
 BASELINE=$(settled)
 echo "baseline (success cancelled failed rejected): $BASELINE"
 read -r S0 C0 F0 R0 <<< "$BASELINE"
@@ -119,6 +124,7 @@ D2=$(decoded)
 check "tokens from the dropped stream remain counted ($D1 -> $D2)" \
     "$([ "$D2" -gt "$D1" ] && echo 1 || echo 0)"
 check "cancelled +1" "$([ "$C2" = "$((C1 + 1))" ] && echo 1 || echo 0)"
+check "decode steps and kept drafts add up to the decoded counter" "$([ "$(untold)" = 0 ] && echo 1 || echo 0)"
 check "success, failed, rejected unchanged" \
     "$([ "$S2" = "$S1" ] && [ "$F2" = "$F1" ] && [ "$R2" = "$R1" ] && echo 1 || echo 0)"
 
