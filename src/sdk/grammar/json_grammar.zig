@@ -1617,6 +1617,9 @@ test "schema masks preserve viable completions" {
         \\ "bad":{"type":"object","additionalProperties":false,"minProperties":1},
         \\ "ok":{"type":"boolean"}}}
     ;
+    const impossible_open =
+        \\{"type":"object","additionalProperties":true,"properties":{"bad":{"type":"object","additionalProperties":false,"minProperties":1}}}
+    ;
     for ([_]struct {
         schema: []const u8,
         prefix: []const u8 = "",
@@ -1624,27 +1627,9 @@ test "schema masks preserve viable completions" {
         allowed: []const u8 = "",
         suffix: []const u8 = "null",
     }{
-        .{
-            .schema =
-            \\{"type":["null","object"],"properties":{},"additionalProperties":false,"minProperties":1}
-            ,
-            .suffix = "null",
-            .blocked = "{\"",
-        },
-        .{
-            .schema =
-            \\{"anyOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"boolean"},{"type":"array","minItems":1,"items":{"type":"integer"}}]}
-            ,
-            .suffix = "[1]",
-            .blocked = "{\"",
-        },
-        .{
-            .schema =
-            \\{"oneOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"boolean"}]}
-            ,
-            .suffix = "true",
-            .blocked = "{\"",
-        },
+        .{ .schema = "{\"type\":[\"null\",\"object\"],\"properties\":{},\"additionalProperties\":false,\"minProperties\":1}", .blocked = "{\"" },
+        .{ .schema = "{\"anyOf\":[{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1},{\"type\":\"boolean\"},{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"integer\"}}]}", .blocked = "{\"", .suffix = "[1]" },
+        .{ .schema = "{\"oneOf\":[{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1},{\"type\":\"boolean\"}]}", .blocked = "{\"", .suffix = "true" },
         .{ .schema = "{\"type\":[\"null\",\"object\"],\"additionalProperties\":false,\"minProperties\":4294967296}", .blocked = "{" },
         .{ .schema = "{\"type\":[\"null\",\"array\"],\"minItems\":1,\"items\":{\"enum\":[]}}", .blocked = "[" },
         .{
@@ -1680,6 +1665,8 @@ test "schema masks preserve viable completions" {
         .{ .schema = impossible_optional, .prefix = "{", .blocked = "}", .suffix = "\"ok\":true}" },
         .{ .schema = impossible_optional, .prefix = "{\"", .blocked = "b", .suffix = "ok\":true}" },
         .{ .schema = impossible_optional, .prefix = "{\"ok\":true", .blocked = ",", .suffix = "}" },
+        .{ .schema = impossible_open, .prefix = "{\"bad", .blocked = "\"", .suffix = "-extra\":true}" },
+        .{ .schema = impossible_open, .prefix = "{\"\\u0062ad", .blocked = "\"", .suffix = "-extra\":true}" },
     }) |case| {
         var schema = try parseSchema(testing.allocator, case.schema);
         defer schema.deinit();
@@ -1693,21 +1680,6 @@ test "schema masks preserve viable completions" {
         }
         for (case.allowed) |byte| try testing.expect(mask.contains(byte));
         try feed(&g, case.suffix);
-        try testing.expect(g.isComplete());
-    }
-}
-
-test "an impossible open-object property cannot be emitted as an extra key" {
-    var schema = try parseSchema(testing.allocator,
-        \\{"type":"object","additionalProperties":true,"properties":{"bad":{"type":"object","additionalProperties":false,"minProperties":1}}}
-    );
-    defer schema.deinit();
-    for ([_][]const u8{ "{\"bad", "{\"\\u0062ad" }) |key| {
-        var g = try Grammar.init(testing.allocator, &schema);
-        defer g.deinit();
-        try feed(&g, key);
-        try testing.expect(!(try g.allowedBytes()).contains('"'));
-        try feed(&g, "-extra\":true}");
         try testing.expect(g.isComplete());
     }
 }
