@@ -169,3 +169,7 @@ test "enginesFor: a safetensors pack runs on MLX; an unreadable GGUF path is cla
     try t.expect(enginesFor(io, t.allocator, gguf, "gguf", false).eql(Engines.empty));
     try t.expect(enginesFor(io, t.allocator, gguf, "gguf", true).eql(Engines.initOne(.mlx)));
 }
+
+test "voxcpm2 is advertised as speech" {
+    try std.testing.expectEqualStrings("speech", modalityName(std.testing.io, "", "voxcpm2") orelse "");
+}

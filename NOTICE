@@ -777,6 +777,8 @@ and they are listed because they made that work possible.
   * mlx-lm's `mlx_lm/models/inkling2` (MIT, ml-explore/mlx-lm#2086), the
     reference and parity oracle for `inkling2_loop`, its image tower and its
     processor.
+  * OpenBMB/VoxCPM2 (Apache-2.0) and Blaizzy/mlx-audio (MIT), the reference
+    for the VoxCPM2 speech architecture, causal audio VAE and parity oracle.
   * inclusionAI's Ming-3.0-tts modeling code and Blaizzy/mlx-audio (MIT), the
     references for the `ming_tts` plugin's model, task and text frontend ports.
   * hexgrad/misaki (Apache-2.0), whose pronunciation dictionaries are fetched

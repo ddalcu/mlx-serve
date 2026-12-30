@@ -134,6 +134,20 @@ One server hosts every modality through the model registry. A backend is a plugi
 - **Downloads** (app): a `MediaBundle` is a primary pack plus the repos it depends on; `FileSelection` limits each download to the files the engine reads. Everything lands in `~/.mlx-serve/models`, with no Hugging Face cache lookup on either side.
 - Guards: `tests/test_unified_gen.sh` (headless, load by path, generate, unload, coexistence) and one script per backend (`tests/test_*_gen.sh`, `tests/test_*_3d.sh`).
 
+### VoxCPM2 speech (`POST /v1/audio/speech`)
+
+Load a local `mlx-community/VoxCPM2-bf16` snapshot. Send `input` and optionally `instructions` for delivery, `ref_audio` for voice identity, or both.
+The reference is a base64-encoded mono or stereo WAV up to 30 seconds. VoxCPM2 needs no transcript.
+The combined prompt fits 1,024 positions, including the audio prefix. The result is a 48 kHz mono WAV, or its headerless PCM16 samples with `response_format: "pcm"`.
+With `stream: true`, the server reports progress over SSE and includes the WAV in the final event.
+
+```json
+{"input":"This is a quiet moment.","instructions":"softly, with a smile","seed":73}
+```
+
+`seed` defaults to 0. `max_tokens` caps acoustic patches at 160 ms each (1–600, default 600).
+`steps` sets Euler iterations per patch (2–32, default 10). Named voices, transcripts and continuation prompts are unsupported.
+
 ### Image requests (`POST /v1/images/generations`)
 
 Parsed once for every backend (`sdk/media/image_request.zig`); a backend's `Spec` says what it serves.
