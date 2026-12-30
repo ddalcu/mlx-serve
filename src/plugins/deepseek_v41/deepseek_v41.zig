@@ -9085,8 +9085,8 @@ fn rollbackVerify(m: *Dsv41Model, st: *State, keep_n: usize) !void {
     const end = v.n0 + keep_n;
     for (st.layers, 0..) |*ls, li| {
         const r = m.ratio(li);
-        if (ls.comp) |*rows| rows.used = v.comp_used[li] + (end / r - v.n0 / r);
-        if (ls.idx_k) |*rows| rows.used = v.idx_used[li] + (end / r - v.n0 / r);
+        if (ls.comp) |*rows| rows.used = @min(rows.used, v.comp_used[li] + (end / r - v.n0 / r));
+        if (ls.idx_k) |*rows| rows.used = @min(rows.used, v.idx_used[li] + (end / r - v.n0 / r));
         if (r > 1 and v.pend_kv[li].ctx != null) {
             const first = v.n0 - v.n0 % r; // position of pend_kv[li] row 0
             const lo = end - end % r - first;
