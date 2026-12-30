@@ -186,7 +186,7 @@ fn propsSettingsFor(io: std.Io, lm: *LoadedModel) PropsSettings {
     if (engine == .ane) out.kv_quant = "off";
     if (engine == .splash) {
         out.drafter = "dflash";
-        out.kv_quant = "8";
+        out.kv_quant = served_mod.splashKvName(lm.config.?.kv_quant_override);
     }
     return out;
 }
@@ -764,6 +764,26 @@ test "embeddedEngineSettings: an engine-backed model reports only the levers its
 
     try testing.expect(embeddedEngineSettings(base, .mlx, false).decode_attn_quant);
     try testing.expectEqual(@as(f32, 0.5), embeddedEngineSettings(base, .mlx, false).prefill_decode_share);
+}
+
+test "/props: Splash reports the active KV format" {
+    const a = testing.allocator;
+    const KV = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
+    const fake = @import("../../testing/fake_engine.zig").own_thread;
+    var config: model_mod.ModelConfig = .{ .model_type = "qwen4_moe" };
+    var lm = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "", .state = .ready, .config = &config, .refcount = std.atomic.Value(u32).init(0) });
+    var gauges: served_mod.Gauges = .{};
+    const splash = try served_mod.Served.openTable(a, .splash, &fake, .{ .model_dir = lm.path }, &lm.load_progress, &gauges, null);
+    defer splash.close();
+    lm.engine = splash;
+    for ([_]?KV{ null, KV.dense, KV.affine(4), KV.affine(8), KV.symI8() }, [_][]const u8{ "8", "off", "4", "8", "8" }) |kv, expected| {
+        config.kv_quant_override = kv;
+        const frag = try settingsPropsJson(a, propsSettingsFor(testing.io, &lm));
+        defer a.free(frag);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, frag[",\"settings\":".len..], .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(expected, parsed.value.object.get("kv_quant").?.string);
+    }
 }
 
 test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
