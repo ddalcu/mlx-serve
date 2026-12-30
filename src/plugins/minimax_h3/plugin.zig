@@ -151,6 +151,12 @@ fn stepsIn(b: *const job.Body, default: u32, lo: u32, hi: u32) ?u32 {
     return if (n < lo or n > hi) null else @intCast(n);
 }
 
+fn validDimension(b: *const job.Body, key: []const u8) bool {
+    if (b.get(key) == null) return true;
+    const value = b.uint(key) orelse return false;
+    return value != 0 and value <= std.math.maxInt(u32);
+}
+
 fn u32Field(b: *const job.Body, key: []const u8, default: u32) u32 {
     return @intCast(@min(b.uint(key) orelse default, std.math.maxInt(u32)));
 }
@@ -660,7 +666,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         if (dir.fileBytes("audio_vae.safetensors") == 0) return bad("'driving_audio' requires audio_vae.safetensors");
         if (@import("cluster.zig").hooks().serves) |serves| if (serves(e.model_dir)) return bad("'driving_audio' does not support distributed generation");
         inline for (.{ "width", "height", "num_frames" }) |key| {
-            if (fieldSet(&b, key) and (b.uint(key) orelse 0) == 0) return bad("'driving_audio' requires a positive integer for '" ++ key ++ "'");
+            if (!validDimension(&b, key)) return bad("'driving_audio' requires a positive integer for '" ++ key ++ "'");
         }
         inline for (.{ "fast", "turbo" }) |key| {
             if (b.get(key)) |v| if (v != .bool) return bad("'driving_audio' requires a boolean for '" ++ key ++ "'");
@@ -2076,4 +2082,11 @@ test "minimax_h3 driving_audio: sinc impulses land in both overlapping windows a
             }
         }
     }
+}
+
+test "minimax_h3 explicit media dimensions must fit a positive u32" {
+    var b = job.Body.parse(testing.allocator, "{\"n\":null,\"f\":2.5,\"v\":5,\"z\":0,\"large\":4294967296}").?;
+    defer b.deinit();
+    try testing.expect(validDimension(&b, "v") and validDimension(&b, "omitted"));
+    for ([_][]const u8{ "n", "f", "z", "large" }) |key| try testing.expect(!validDimension(&b, key));
 }

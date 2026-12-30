@@ -9917,7 +9917,7 @@ test "minimax_h3 staged MLX conditioning and first update match the Python oracl
     const moments = fx.get("moments") orelse return error.MissingFixtureTensor;
     var parts: [2]mlx.mlx_array = undefined;
     for (&parts, 0..) |*part, i| {
-        const sample = try vae_mod.stagedPosterior(&g, moments, .anchor, i);
+        const sample = try @import("vae.zig").stagedPosterior(&g, moments, .anchor, i);
         part.* = try g.adopt(try patchifyVideo(sample, s));
     }
     const anchors = try g.concat(&parts, 0);
