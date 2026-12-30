@@ -3032,9 +3032,10 @@ pub const HotPrefixCache = struct {
         if (!plugin_driver.auxDescribe(binding.xfm, snapshot, &info).isOk()) return .declined;
         if (info.n != ids.len or info.prefix_key != prefix_key or !std.mem.eql(u32, info.ids.slice(), ids)) return .declined;
         // It may answer for rows that one here did until now.
-        self.rebill();
+        _ = self.recount();
         const whole = plugin_driver.auxBytes(binding.xfm, snapshot);
-        var aux_bytes = plugin_driver.auxHeldBytes(binding.xfm, snapshot) orelse whole;
+        // The other ranks of a group tell their bytes at the save only, so its state is billed whole and stays so.
+        var aux_bytes = if (binding.peer != null) whole else plugin_driver.auxHeldBytes(binding.xfm, snapshot) orelse whole;
         var mirror_id: u64 = 0;
         if (binding.peer) |p| {
             if (tail_from != 0 or media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
@@ -5283,7 +5284,7 @@ pub const HotPrefixCache = struct {
         var live_after: usize = 0;
         _ = mlx.mlx_get_active_memory(&live_after);
         const freed_live: u64 = @as(u64, live_before) -| @as(u64, live_after);
-        self.rebill();
+        _ = self.recount();
         const billed = held -| self.current_kv_bytes;
         self.evicted_billed_bytes +|= billed;
         self.evicted_live_bytes +|= freed_live;
@@ -5303,17 +5304,29 @@ pub const HotPrefixCache = struct {
     }
 
     /// Asks the plugins again what their states take: of states that share buffers one answers for them, and none while a
-    /// slot runs in them. Before the figures are used, and once a state left.
-    pub fn rebill(self: *HotPrefixCache) void {
+    /// slot runs in them. Before the figures are used, and once a state left. False where no state's bill can move.
+    pub fn recount(self: *HotPrefixCache) bool {
+        var moves = false;
         for (self.entries.items) |*e| {
             const m = if (e.module) |*m| m else continue;
+            if (m.mirror_id != 0) continue;
             m.aux_bytes = plugin_driver.auxHeldBytes(m.binding.xfm, m.snapshot) orelse continue;
+            moves = true;
             self.current_kv_bytes = self.current_kv_bytes - e.kv_bytes + m.aux_bytes;
             e.kv_bytes = m.aux_bytes;
         }
         for ([_]*?PendingDiskFlush{ &self.finishing_disk, &self.pending_disk }) |holder| if (holder.*) |*p| if (p.module) |*m| {
             m.aux_bytes = plugin_driver.auxHeldBytes(m.binding.xfm, m.snapshot) orelse m.aux_bytes;
         };
+        return moves;
+    }
+
+    /// `recount`, then back into the budget: room was made without the rows a request ran in, and once it ends a state here
+    /// answers for them. What the SSD tier is still to write stays until then.
+    pub fn rebill(self: *HotPrefixCache) void {
+        if (!self.recount() or self.max_kv_bytes == 0) return;
+        while (self.residentBytes() > self.max_kv_bytes)
+            self.evictCapacityAt(self.lruIndexWithFilter(null, null, true, true, null) orelse return, "byte budget", .memory_pressure);
     }
 
     /// Bytes the cache currently holds resident. A hint for the connection thread's admission
@@ -5601,7 +5614,7 @@ pub const HotPrefixCache = struct {
         protect_restored: bool,
     ) EvictionReport {
         var report = EvictionReport{};
-        self.rebill();
+        _ = self.recount();
         while (!fits(ctx)) {
             // Accounting bytes are what the entry was billed; live bytes are what the allocator got back.
             const live_before = system.memoryNow().active;
@@ -13976,6 +13989,8 @@ const ModuleFake = struct {
     /// Where a restore from disk runs out of memory.
     starve: enum { none, import, begin } = .none,
     imported: Snap = undefined,
+    /// Slot i runs in the rows of chat i - 1.
+    chats: []Chat = &.{},
 
     const starved_msg = "[metal::malloc] Unable to allocate 8589934592 bytes.";
 
@@ -14086,11 +14101,11 @@ const ModuleFake = struct {
         const s = snapOf(snap);
         std.debug.assert(s.owner == get(m) and s.frees == 0);
         const c = s.chat orelse return s.bytes;
-        var payer: ?*const Snap = null;
-        if (!c.live) for (c.snaps) |x| if (x.frees == 0 and (payer == null or x.ids.len > payer.?.ids.len)) {
-            payer = x;
-        };
-        return s.bytes + if (payer == s) c.rows else 0;
+        for (c.snaps) |x| if (x.frees == 0 and x.ids.len > s.ids.len) return s.bytes;
+        return s.bytes + if (c.live) 0 else c.rows;
+    }
+    fn releaseSlot(m: *anyopaque, slot: u32) callconv(.c) void {
+        get(m).chats[slot - 1].live = false;
     }
     /// Cuts at even lengths, as a plugin whose state closes every two tokens would.
     fn slice(m: *anyopaque, snap: plugin_abi.Handle, len: u64, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
@@ -14168,6 +14183,7 @@ const ModuleFake = struct {
         .forward = undefined,
         .cache = &cache_hooks,
         .weights = &weights,
+        .release_slot = &releaseSlot,
     };
 
     fn bind(self: *ModuleFake, bound: *plugin_driver.Bound, xfm: *transformer_mod.Transformer) ModuleBinding {
@@ -14803,8 +14819,12 @@ test "HotPrefixCache module: rows a chat's states share are billed once, to one 
     var bound: plugin_driver.Bound = undefined;
     var xfm: transformer_mod.Transformer = undefined;
     const binding = fake.bind(&bound, &xfm);
-    var cache = HotPrefixCache.initWithMem(testing.allocator, 8, 200); // room for the rows once
-    defer cache.deinit();
+    const budget = @import("budget.zig");
+    var server: budget.TwoModels = .{};
+    try server.init(0);
+    defer server.deinit();
+    const cache = server.model[0].prefix_cache.?;
+    cache.max_kv_bytes = 200; // room for the rows once
     const ids = [_]u32{ 1, 2, 3, 4, 5, 6 };
     var chat: ModuleFake.Chat = .{ .rows = 100 };
     var snaps: [3]ModuleFake.Snap = undefined;
@@ -14813,25 +14833,33 @@ test "HotPrefixCache module: rows a chat's states share are billed once, to one 
         s.* = .{ .owner = &fake, .ids = ids[0 .. 2 * i], .key = 7, .bytes = 10, .chat = &chat };
         to.* = s;
         chat.snaps = all[0..i];
-        _ = try s.put(&cache, binding, &.{});
+        _ = try s.put(cache, binding, &.{});
         try testing.expectEqual(i, cache.entryCount());
         try testing.expectEqual(100 + 10 * i, cache.current_kv_bytes);
     }
     for ([_]bool{ true, false }, [_]u64{ 30, 130 }) |live, held| { // a running request's own bill has them
         chat.live = live;
-        cache.rebill();
+        budget.publishHotCacheResidency(&server.sch);
         try testing.expectEqual(held, cache.current_kv_bytes);
     }
     // The one they were billed to leaves, and the next answers for them: that gave back 10 of its 110.
-    for ([_]u64{ 120, 110, 0 }, [_]u64{ 10, 20, 130 }) |held, gone| {
-        cache.evictAt(cache.entries.items.len - 1, "test");
-        try testing.expectEqual(held, cache.current_kv_bytes);
-        try testing.expectEqual(gone, cache.evicted_billed_bytes);
-    }
+    cache.evictAt(2, "test");
+    try testing.expectEqual([2]u64{ 120, 10 }, [_]u64{ cache.current_kv_bytes, cache.evicted_billed_bytes });
+    // Whoever makes room asks first: a request runs in them again, and then no longer.
+    chat.live = true;
+    const OneLeft = struct {
+        fn fits(hc: ?*anyopaque) bool {
+            return @as(*HotPrefixCache, @ptrCast(@alignCast(hc.?))).entryCount() == 1;
+        }
+    };
+    try testing.expectEqual(10, cache.evictLruToAdmit(0, cache, &OneLeft.fits, false).accounted_bytes);
+    chat.live = false;
+    _ = budget.yieldCaches(&server.sch, 100, null);
+    try testing.expectEqual(130, cache.evicted_billed_bytes);
     // One whose rows alone are over the budget is not kept, though a request pays for them today.
     const long: ModuleFake.Chat = .{ .rows = 300, .live = true };
     var big: ModuleFake.Snap = .{ .owner = &fake, .ids = &ids, .key = 7, .bytes = 10, .chat = &long };
-    try testing.expect((try big.put(&cache, binding, &.{})) == .declined);
+    try testing.expect((try big.put(cache, binding, &.{})) == .declined);
 }
 
 test "HotPrefixCache module: replacement count byte invalidation and deinit free once" {
@@ -15374,6 +15402,46 @@ const ModuleDiskTest = struct {
         hc.disk.?.pollModuleWrites();
     }
 };
+
+test "HotPrefixCache module: requests that end leave the cache within its budget, but for states the SSD tier is still to write" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const cpu = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var chats: [4]ModuleFake.Chat = @splat(.{ .rows = 150, .live = true });
+    var fake: ModuleFake = .{ .chats = &chats };
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var served: @import("../plugin/config.zig").Binding = .{ .table = &ModuleFake.table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    xfm.config.plugin = &served;
+    var hc = try ModuleDiskTest.init(&tmp, 8);
+    defer hc.deinit();
+    hc.max_kv_bytes = 200;
+    var slot: @import("../slot.zig").Slot = undefined;
+    var model: std.meta.Child(@TypeOf(slot.model)) = undefined;
+    model.transformer = &xfm;
+    slot.model = &model;
+    slot.prefix_cache = &hc;
+    slot.legacy_gen = null;
+    var ids: [4][513]u32 = undefined;
+    var snaps: [4]ModuleFake.Snap = undefined;
+    for (&chats, &ids, &snaps, 1..) |*chat, *all, *snap, i| {
+        all.* = ModuleDiskTest.ids(@intCast(1000 * i));
+        snap.* = ModuleDiskTest.snap(&fake, all[0..512]);
+        snap.chat = chat;
+        _ = try snap.put(&hc, binding, &.{});
+        if (i == 2) try ModuleDiskTest.finish(&hc, cpu);
+    }
+    for (1..5) |i| {
+        slot.ctx = .{ .cache = undefined, .moe_seq_offset = undefined, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null, .plugin_slot = @intCast(i) };
+        @import("../finish.zig").releasePluginSlot(&slot);
+    }
+    try testing.expectEqual([2]u64{ 2, 380 }, [_]u64{ hc.entryCount(), hc.residentBytes() });
+    try ModuleDiskTest.finish(&hc, cpu);
+    hc.rebill();
+    try testing.expectEqual([2]u64{ 1, 190 }, [_]u64{ hc.entryCount(), hc.residentBytes() });
+}
 
 fn testArcModuleTrace(budget: u64) !struct { hot_in_ram: bool, shutdown_bytes: u64 } {
     var tmp = testing.tmpDir(.{ .iterate = true });

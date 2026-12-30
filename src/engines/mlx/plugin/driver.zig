@@ -3128,6 +3128,10 @@ const AuxFake = struct {
         f.calls += 1;
         return f.resident;
     }
+    /// As if a request ran in the snapshot's rows.
+    fn heldBytes(_: *anyopaque, _: abi.Handle) callconv(.c) u64 {
+        return 7;
+    }
     fn free(m: *anyopaque, snap: abi.Handle) callconv(.c) void {
         const f = get(m);
         std.debug.assert(snap == m);
@@ -3192,6 +3196,7 @@ const AuxFake = struct {
         .import_plan = &importPlan,
         .export_arrays = &exportArrays,
         .import_arrays = &importArrays,
+        .held_bytes = &heldBytes,
     };
     const weights: abi.WeightHooks = .{};
 
@@ -4105,7 +4110,11 @@ test "tensor prefix restores one generation on every rank between another's step
     try r.step(&.{2}, &.{2}, &.{15});
     // The snapshot is of the generation that ends, whichever stepped last. 2 has not passed its boundary.
     try t.expect(!try r.commit(&b));
+    // Billed whole, for the fullest rank, and still so later: a worker's bytes come with the save only.
+    r.models[0].resident = 8192;
     try t.expect(try r.commit(&a));
+    hc.rebill();
+    try t.expectEqual(8192, hc.residentBytes());
     for (r.models) |m| try t.expectEqual(1, m.slot);
     settle.release(&r.xs[0], &a.ctx);
     try r.step(&.{2}, &.{3}, &.{16});
@@ -4305,14 +4314,10 @@ test "plugin aux: a table that ends at import_plan_details binds, with no settin
         fn settingsKey(_: *anyopaque) callconv(.c) u64 {
             return 99;
         }
-        fn heldBytes(_: *anyopaque, _: abi.Handle) callconv(.c) u64 {
-            return 7;
-        }
     };
     var fake: AuxFake = .{ .on = true };
     var hooks = AuxFake.hooks;
     hooks.settings_key = &Key.settingsKey;
-    hooks.held_bytes = &Key.heldBytes;
     const cache: abi.CacheHooks = .{ .aux = &hooks };
     const table = AuxFake.table(&cache);
     var bound: Bound = .{ .table = &table, .model = &fake };

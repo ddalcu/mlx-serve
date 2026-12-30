@@ -348,7 +348,7 @@ pub fn yieldCaches(sch: *Scheduler, missing: u64, keep: ?*const Slot) u64 {
     if (missing == 0) return 0;
     var buf: [64]ModelCache = undefined;
     const caches = readyCaches(sch, if (keep) |s| s.prefix_cache else null, &buf);
-    for (caches) |c| c.hc.rebill();
+    for (caches) |c| _ = c.hc.recount();
     markInUse(sch, caches, keep);
     defer for (caches) |c| c.hc.clearHolds();
     var leaving: u64 = 0;
