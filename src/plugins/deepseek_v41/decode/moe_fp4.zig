@@ -101,12 +101,14 @@ pub fn runUp(sc: *dsv41.Scope, kern: Kernels, rows: usize, k: usize, n: usize, t
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
-/// Output columns a down threadgroup takes: the fewest whose lanes split a row's K / 32 units evenly (32 / NC lanes a
-/// column), else 8; null where N or the combine's lanes (NC x hc) do not fit.
+/// Output columns a down threadgroup takes: prefer <= 4 columns when K >= 512 so mxfp4 loads coalesce full 128-byte
+/// cache lines (8+ lanes per column) even when K / 32 is an odd multiple of 4 (e.g. w = 1152 -> 36 units), otherwise the
+/// fewest whose lanes split K / 32 evenly, else 8; null where N or the combine's lanes (NC x hc) do not fit.
 pub fn downCols(k: usize, n: usize, hc: usize) ?usize {
     const units = k / 32;
     const nc: usize = for ([_]usize{ 1, 2, 4, 8 }) |c| {
         if (units % (32 / c) == 0) break c;
+        if (c == 4 and units >= 16 and n % 4 == 0 and 4 * hc <= 32) break 4;
     } else 8;
     if (n % nc != 0 or nc * hc > 32) return null;
     return nc;
@@ -116,6 +118,15 @@ pub fn downCols(k: usize, n: usize, hc: usize) ?usize {
 /// `act` `[R, k + 1, K]` (what `moeUp` makes). Null where the kernel does not serve the call: the down bank is not
 /// mxfp4 group 32, the shared is not mxfp8, the stream is not bf16, or K is not a multiple of 32.
 pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, idx: A, x1: A, sp: *const dsv41.Split) !?A {
+    return moeDownOpt(sc, kern, ly, act, idx, x1, sp, false);
+}
+
+/// Same as `moeDown`, but skips loading `x1`/`post`/`comb` and the hc expand math (requires `hc == 1`, e.g. `moeFused`).
+pub fn moeDownNoExpand(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, idx: A, x1: A, sp: *const dsv41.Split) !?A {
+    return moeDownOpt(sc, kern, ly, act, idx, x1, sp, true);
+}
+
+fn moeDownOpt(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, idx: A, x1: A, sp: *const dsv41.Split, no_expand: bool) !?A {
     if (!mlx.streamIsGpu(sc.s)) return null;
     const down = if (ly.experts.views) |v| &v[1] else &ly.experts.down;
     const shared = &ly.shared[2];
@@ -125,6 +136,7 @@ pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, 
     const N = dims(x1, 2);
     const hc = dims(x1, 1);
     const topk = dims(idx, 1);
+    if (no_expand and hc != 1) return null;
     if (R < 1 or R > max_rows or dims(act, 1) != topk + 1 or dims(x1, 0) != R or dims(idx, 0) != R or topk < 1 or topk > 16 or hc < 1 or hc > 32) return null;
     if (K == 0 or K % 32 != 0 or sp.post.ctx == null or sp.comb.ctx == null) return null;
     if (down.qp.mode != .mxfp4 or down.qp.bits != 4 or down.qp.group_size != 32 or down.s.ctx == null or down.b.ctx != null) return null;
@@ -135,11 +147,15 @@ pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, 
     if (mlx.getShape(down.w).len != 3 or mlx.getShape(down.s).len != 3 or dims(down.w, 1) != N or dims(down.w, 2) != K / 8 or dims(down.s, 1) != N or dims(down.s, 2) != K / 32) return null;
     if (mlx.getShape(shared.w).len != 2 or mlx.getShape(shared.s).len != 2 or dims(shared.w, 0) != N or dims(shared.w, 1) != K / 4 or dims(shared.s, 0) != N or dims(shared.s, 1) != K / 32) return null;
     const nc = downCols(K, N, hc) orelse return null;
-    return try runDown(sc, kern, R, K, N, hc, nc, topk, act, down.w, down.s, shared.w, shared.s, idx, x1, sp.post, sp.comb);
+    return try runDownOpt(sc, kern, R, K, N, hc, nc, topk, act, down.w, down.s, shared.w, shared.s, idx, x1, sp.post, sp.comb, no_expand);
 }
 
 /// The down launch over arrays already checked, `nc` from `downCols`.
 pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc: usize, nc: usize, topk: usize, act: A, w: A, scales: A, sw: A, sscales: A, idx: A, x1: A, post: A, comb: A) !A {
+    return runDownOpt(sc, kern, R, K, N, hc, nc, topk, act, w, scales, sw, sscales, idx, x1, post, comb, false);
+}
+
+fn runDownOpt(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc: usize, nc: usize, topk: usize, act: A, w: A, scales: A, sw: A, sscales: A, idx: A, x1: A, post: A, comb: A, no_expand: bool) !A {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const shape = [_]c_int{ ci(R), ci(hc), ci(N) };
@@ -147,7 +163,8 @@ pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc
     const tg = 32 * (topk + 1);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N / nc * tg), ci(R), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
-    inline for (.{ .{ "K", K }, .{ "N", N }, .{ "TOPK", topk }, .{ "HC", hc }, .{ "NC", nc } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+    inline for (.{ .{ "R", R }, .{ "K", K }, .{ "N", N }, .{ "TOPK", topk }, .{ "HC", hc }, .{ "NC", nc } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NO_EXPAND", no_expand));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
     const ins = [_]A{ act, w, scales, sw, sscales, idx, x1, post, comb };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
@@ -447,11 +464,13 @@ const DownK = struct {
         const tg = 32 * (TOPK + 1);
         var g = metal.Geometry{ .grid = .{ ci(s.n / nc * tg), ci(s.rows), 1 }, .tg = .{ tg, 1, 1 } };
         g.out(&.{ ci(s.rows), HC, ci(s.n) }, adt);
+        g.int("R", s.rows);
         g.int("K", s.k);
         g.int("N", s.n);
         g.int("TOPK", TOPK);
         g.int("HC", HC);
         g.int("NC", nc);
+        g.flag("NO_EXPAND", false);
         g.dtype("T", adt);
         return g;
     }
@@ -1113,7 +1132,7 @@ const DownCtx = struct {
         const b = c.b;
         const s = b.sdn[i % bench_copies];
         const nc = downCols(b.w, bench_hidden, b.hc).?;
-        c.prev = try runDown(c.sc, b.kern, 1, b.w, bench_hidden, b.hc, nc, TOPK, try FpBench.dep(c.sc, b.act0, c.prev, b.zero), b.dw, b.ds, s[0], s[1], b.ids[i % bench_steps], b.x1, b.post, b.comb);
+        c.prev = try runDownOpt(c.sc, b.kern, 1, b.w, bench_hidden, b.hc, nc, TOPK, try FpBench.dep(c.sc, b.act0, c.prev, b.zero), b.dw, b.ds, s[0], s[1], b.ids[i % bench_steps], b.x1, b.post, b.comb, b.hc == 1);
         return c.prev;
     }
 };
@@ -1238,5 +1257,37 @@ test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, th
             c_us = @min(c_us, try moe_up.deviceUs(&ctx[1], bench_steps) - dep_us);
         }
         std.debug.print("[dec-ubench] moe_fp4 rows R={d} (rank 0 of 2, 384 experts; dependency op {d:.1} us taken off, first launches {d:.0} ms): launches {d:.1} us, routed chain {d:.1} us ({d:.2}x)\n", .{ rows, dep_us, first_ms, f_us, c_us, c_us / f_us });
+        if (rows >= 2 and rows <= 6) {
+            var oidx: [bench_steps]A = undefined;
+            var owts: [bench_steps]A = undefined;
+            for (&oidx, &owts) |*i, *w| {
+                var ids: [max_rows * TOPK]u32 = undefined;
+                var ws: [max_rows * TOPK]f32 = undefined;
+                // Realistic speculative-verify overlap: half of each row's picks come from a hot 12-expert pool.
+                for (0..rows) |rr| {
+                    const rslice = ids[rr * TOPK ..][0..TOPK];
+                    for (rslice, 0..) |*e, j| {
+                        while (true) {
+                            e.* = if (j < 3) prng.random().uintLessThan(u32, 12) else prng.random().uintLessThan(u32, 384);
+                            if (std.mem.indexOfScalar(u32, rslice[0..j], e.*) == null) break;
+                        }
+                        ws[rr * TOPK + j] = 0.05 + 0.3 * prng.random().float(f32);
+                    }
+                }
+                i.* = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), TOPK }, 2, .uint32));
+                w.* = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), TOPK }, 2, .float32));
+            }
+            var octx: [2]RowsCtx = .{
+                .{ .sc = &sc, .m = m, .ly = ly, .what = .launches, .h = h, .zero = zero, .idx = &oidx, .wts = &owts, .prev = h },
+                .{ .sc = &sc, .m = m, .ly = ly, .what = .chain, .h = h, .zero = zero, .idx = &oidx, .wts = &owts, .prev = h },
+            };
+            var of_us: f64 = std.math.inf(f64);
+            var oc_us: f64 = std.math.inf(f64);
+            for (0..3) |_| {
+                of_us = @min(of_us, try moe_up.deviceUs(&octx[0], bench_steps) - dep_us);
+                oc_us = @min(oc_us, try moe_up.deviceUs(&octx[1], bench_steps) - dep_us);
+            }
+            std.debug.print("[dec-ubench] moe_fp4 rows R={d} overlap-pool12: launches {d:.1} us, routed chain {d:.1} us ({d:.2}x)\n", .{ rows, of_us, oc_us, oc_us / of_us });
+        }
     }
 }

@@ -136,9 +136,9 @@ if constexpr (NAX) {
     const threadgroup bfloat* xr = (const threadgroup bfloat*)xs + (live ? fm : 0) * K;
     const uint k0 = f4 * 16 + chunk * 64;
     if (idx && IBITS != 0) {
-      dsv41_nax_affine<IBITS, IGS, K, SPLIT, R>(acc, w_i, (const device bfloat*)s_i, b_i, xr, col + fm, k0, live);
+      dsv41_nax_affine<IBITS, IGS, K, SPLIT, R>(acc, w_i, (const device bfloat*)s_i, b_i, xr, col + fm, k0, live, ushort(lane));
     } else if (!idx && BITS != 0) {
-      dsv41_nax_affine<BITS, GS, K, SPLIT, R>(acc, w_q, (const device bfloat*)s_q, b_q, xr, col + fm, k0, live);
+      dsv41_nax_affine<BITS, GS, K, SPLIT, R>(acc, w_q, (const device bfloat*)s_q, b_q, xr, col + fm, k0, live, ushort(lane));
     } else {
       dsv41_nax_rows rows;
       for (int i = 0; i < 4; ++i) {
@@ -147,7 +147,7 @@ if constexpr (NAX) {
         rows.s[i] = (idx ? (const device uchar*)s_i : (const device uchar*)s_q) + row * (K / 32) + (f4 >> 1) + chunk * 2;
       }
       dsv41_nax_mxfp8<K / (64 * SPLIT), 4 * SPLIT, 2 * SPLIT, 8 * SPLIT, false>(acc, rows, dsv41_nax_head(rows),
-          (const threadgroup uint4*)xs + (live ? fm : 0) * (K / 8) + f4 * 2 + 8 * chunk, live);
+          (const threadgroup uint4*)xs + (live ? fm : 0) * (K / 8) + f4 * 2 + 8 * chunk, live, ushort(lane));
     }
     if (live && chunk == 1) {
       for (int i = 0; i < 8; ++i)
@@ -202,6 +202,10 @@ if constexpr (UI > 0) {
     float acc[PI][R];
     if constexpr (IBITS != 0) {
       dsv41_wqb_affine<IBITS, IGS, R, PI>(w_i, (const device bfloat*)s_i, b_i, xs, lane, n_base, acc);
+#if DSV41_SIMD_MAT
+    } else if constexpr (R <= 2) {
+      dsv41_wqb_stream_dots<R, PI>((const device uint4*)w_i + n_base * 80, (const device uchar*)s_i + n_base * 40, xs, lane, acc);
+#endif
     } else {
       dsv41_wqb_w<PI> wi;
       dsv41_wqb_load<PI>(wi, (const device uint4*)w_i + n_base * 80, (const device uchar*)s_i + n_base * 40, lane);
@@ -240,9 +244,38 @@ if constexpr (UI > 0) {
   }
 }
 
-// wq_b: rope the last RD of each head; the next unit's rows are read while this one's are multiplied.
+// wq_b: rope the last RD of each head; non-NAX drops double-buffered prefetch to halve live registers.
 const int i_q = int(tg) >= UI ? int(tg) : int(tg) + ((UI - int(tg) + int(G) - 1) / int(G)) * int(G);
 if (i_q < UI + UQ) {
+#if DSV41_SIMD_MAT
+  for (int i = i_q; i < UI + UQ; i += G) {
+    const int n_base = (i - UI) * RQ + int(sg) * 2;
+    float acc[1][R];
+    if constexpr (BITS != 0) {
+      dsv41_wqb_affine<BITS, GS, R, 1>(w_q, (const device bfloat*)s_q, b_q, xs, lane, n_base, acc);
+    } else if constexpr (R <= 2) {
+      dsv41_wqb_stream_dots<R, 1>((const device uint4*)w_q + n_base * 80, (const device uchar*)s_q + n_base * 40, xs, lane, acc);
+    } else {
+      dsv41_wqb_w<1> wq;
+      dsv41_wqb_load<1>(wq, (const device uint4*)w_q + n_base * 80, (const device uchar*)s_q + n_base * 40, lane);
+      dsv41_wqb_dots<R, 1>(wq, xs, lane, acc);
+    }
+    float vr = 0.0f;
+    for (int r = 0; r < R; ++r) {
+      const float t = float(T(dsv41_wqb_sum16(acc[0][r])));
+      if (int(j) == r) vr = t;
+    }
+    const int c = n_base % D;
+    if (c >= D - RD) {
+      const float o = metal::simd_shuffle_xor(vr, 16);
+      const float theta = float(pos[metal::min(int(j), R - 1)]) * (1.0f / periods[(c - (D - RD)) / 2]);
+      const float cs = metal::fast::cos(theta), sn = metal::fast::sin(theta);
+      const float x1 = h == 0 ? vr : o, x2 = h == 0 ? o : vr;
+      vr = float(T(h == 0 ? x1 * cs - x2 * sn : x1 * sn + x2 * cs));
+    }
+    if (int(j) < R) q[int(j) * NQ + n_base + int(h)] = T(vr);
+  }
+#else
   dsv41_wqb_w<1> wq;
   const int n_first = (i_q - UI) * RQ + int(sg) * 2;
   if constexpr (BITS == 0) dsv41_wqb_load<1>(wq, (const device uint4*)w_q + n_first * 80, (const device uchar*)s_q + n_first * 40, lane);
@@ -276,4 +309,5 @@ if (i_q < UI + UQ) {
     if (int(j) < R) q[int(j) * NQ + n_base + int(h)] = T(vr);
     if (BITS == 0 && more) wq = nx;
   }
+#endif
 }

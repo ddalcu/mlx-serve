@@ -36,7 +36,9 @@ pub fn key(flash: flash_attn.Mode, tp_sum: TpSum, trunk_bits: u32) u64 {
     var h = std.hash.Wyhash.init(0x6473_7634_315f_6e75);
     std.hash.autoHash(&h, resolved(flash, tp_sum));
     if (trunk_bits != 0) std.hash.autoHash(&h, trunk_bits);
-    if (hcf.mixNaxDevice() and !dsv41.exactWanted().on) h.update(hcf.prefill_key);
+    if (!dsv41.exactWanted().on) {
+        if (hcf.mixNaxDevice()) h.update(hcf.prefill_key) else if (hcf.mixSimdDevice()) h.update(hcf.mix_simd_key);
+    }
     return h.final();
 }
 
@@ -151,5 +153,5 @@ test "dsv41 numerics: exact mode bypasses the split-weight prompt mix" {
     const normal = key(.off, .none, 0);
     const on = env.override(.MLX_SERVE_DSV41_EXACT, "1");
     defer on.restore();
-    try testing.expectEqual(hcf.mixNaxDevice(), normal != key(.off, .none, 0));
+    try testing.expectEqual(hcf.mixNaxDevice() or hcf.mixSimdDevice(), normal != key(.off, .none, 0));
 }

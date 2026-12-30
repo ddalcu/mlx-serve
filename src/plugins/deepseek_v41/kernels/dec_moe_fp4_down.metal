@@ -1,9 +1,11 @@
-// dec_moe_fp4_down: the routed (mxfp4) and shared (mxfp8) down projections of one decode row, the combine and the hc
-// expand into the next stream. A threadgroup is NC adjacent output columns of one row r: simdgroup j < TOPK is the row's
-// j-th pick, simdgroup TOPK the shared expert; lane l sums column l % NC over units l / NC, + 32 / NC... (the columns'
-// rows are adjacent in the bank). The slot sums are added in that order and rounded to T where `hcExpand` reads y.
-const uint d0 = threadgroup_position_in_grid.x * NC;
-const uint r = threadgroup_position_in_grid.y;
+// dec_moe_fp4_down: routed (mxfp4) and shared (mxfp8) down projections, combine, and optional hc expand (`!NO_EXPAND`).
+// A threadgroup takes NC adjacent output columns of row r (simdgroup j < TOPK: j-th pick, TOPK: shared expert), cycling
+// rows across 64-group column tiles when R > 1 so shared and repeated routed weights stay cache-resident.
+constexpr uint GCOLS = uint(N / NC);
+constexpr uint TILE = (R > 1 && GCOLS >= 128u && GCOLS % 64u == 0u) ? 64u : GCOLS;
+const uint lin = R > 1 ? (threadgroup_position_in_grid.y * GCOLS + threadgroup_position_in_grid.x) : 0u;
+const uint r = R > 1 ? ((lin / TILE) % uint(R)) : threadgroup_position_in_grid.y;
+const uint d0 = (R > 1 ? ((lin / (TILE * uint(R))) * TILE + (lin % TILE)) : threadgroup_position_in_grid.x) * uint(NC);
 const uint sgi = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint c = lane % NC;
@@ -24,8 +26,12 @@ if (sgi == 0 && lane < uint(NC * HC)) {
   const uint d = d0 + cc;
   float s = 0.0f;
   for (int j = 0; j <= TOPK; ++j) s += part[cc * (TOPK + 1) + j];
-  const float y = float(T(s));
-  float a = 0.0f;
-  for (int j = 0; j < HC; ++j) a = metal::fma(comb[(r * HC + j) * HC + h], float(res[(r * HC + j) * N + d]), a);
-  out[(r * HC + h) * N + d] = T(metal::fma(post[r * HC + h], y, a));
+  if constexpr (NO_EXPAND) {
+    out[r * N + d] = T(s);
+  } else {
+    const float y = float(T(s));
+    float a = 0.0f;
+    for (int j = 0; j < HC; ++j) a = metal::fma(comb[(r * HC + j) * HC + h], float(res[(r * HC + j) * N + d]), a);
+    out[(r * HC + h) * N + d] = T(metal::fma(post[r * HC + h], y, a));
+  }
 }

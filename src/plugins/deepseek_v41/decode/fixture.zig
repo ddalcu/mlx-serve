@@ -626,12 +626,12 @@ test "dsv41 dec batch: 1, 2, 5 and 16 states at their own positions decode the l
     const fx = try Fixture.initCedRank(gpa, 2, 8);
     defer fx.deinit();
     const m = fx.m;
-    // The load builds the batch's launches on a NAX GPU only. Each call below runs once without them (a launch a
-    // state) and once with them, built here where the load has none, so the bits are checked on every GPU.
-    try std.testing.expectEqual(device.naxAvailable(), m.dec_batch != null);
-    const batch = m.dec_batch orelse try dsv41.DecBatch.build();
+    // The load builds the batch's launches on every GPU; `batch.attn` stays NAX-only. Each call below runs once
+    // without `m.dec_batch` (a launch a state) and once with it, so the bits are checked on every GPU.
+    try std.testing.expect(m.dec_batch != null);
+    const batch = m.dec_batch.?;
     defer m.dec_batch = batch;
-    try std.testing.expectEqual(device.naxAvailable(), batch.attn != null and m.dec.attn != null);
+    try std.testing.expectEqual(@import("attn.zig").matAvailable(), batch.attn != null and m.dec.attn != null);
     // Each state's prompt length. Some end inside the 128-row window and some past it. One is too short for a
     // compressed row, some have fewer than 512 of them, and some have 512 picks at both ratios.
     const lens = [16]usize{ 5, 200, 1100, 40, 131, 600, 1030, 17, 300, 1200, 1, 129, 1050, 90, 520, 1024 };
@@ -1385,18 +1385,18 @@ pub const Group = struct {
 /// What rank 0 hands the other ranks in order (its `tp_step` and `tp_pipe` hooks), for them to replay, and the state
 /// they last stepped as distributed.zig keeps it (`TpLive`).
 const Ops = struct {
-    const Step = struct { ids: []u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64 };
+    const Step = struct { ids: []u32, p0: usize, snap: bool, all: bool, verify: bool, encode: bool, gen: u64 };
     const Arm = struct { gen: u64, wire: ?abl.Wire };
     const Batch = struct { gens: [2]u64, p0s: [2]usize, ids: [2][1]u32 };
     const Op = union(enum) { step: Step, pipe, arm: Arm, batch: Batch };
     var list: std.ArrayList(Op) = .empty;
     var live: ?struct { gen: u64, n: usize } = null;
 
-    fn step(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64, images: ?A) anyerror!void {
+    fn step(ids: []const u32, p0: usize, snap: bool, all: bool, verify: bool, encode: bool, gen: u64, images: ?A) anyerror!void {
         if (images != null) return error.TestUnexpectedResult;
         const own = try std.testing.allocator.dupe(u32, ids);
         errdefer std.testing.allocator.free(own);
-        try list.append(std.testing.allocator, .{ .step = .{ .ids = own, .p0 = p0, .snap = snap, .all = all, .verify = verify, .gen = gen } });
+        try list.append(std.testing.allocator, .{ .step = .{ .ids = own, .p0 = p0, .snap = snap, .all = all, .verify = verify, .encode = encode, .gen = gen } });
         live = if (verify) null else .{ .gen = gen, .n = p0 + ids.len };
     }
 
@@ -1589,7 +1589,7 @@ fn followDecode(m: *dsv41.Dsv41Model) !void {
     var parked: dsv41.Parked = .init(gpa);
     defer dsv41.dropParked(&parked);
     for (Ops.list.items) |op| switch (op) {
-        .step => |s| try dsv41.tpWorkerStep(m, gpa, &parked, s.gen, s.ids, s.p0, s.snap, @as(dsv41.Want, if (s.all) .all else .last), s.verify, null),
+        .step => |s| try dsv41.tpWorkerStep(m, gpa, &parked, s.gen, s.ids, s.p0, s.snap, @as(dsv41.Want, if (s.encode) .encode else if (s.all) .all else .last), s.verify, null),
         .pipe => try dsv41.tpWorkerPipe(m, gpa),
         .arm => |a| try dsv41.tpWorkerArm(m, a.gen, if (a.wire) |*w| w else null),
         .batch => |b| try dsv41.tpWorkerBatch(m, gpa, &parked, &b.gens, &b.p0s, &.{ &b.ids[0], &b.ids[1] }, false),

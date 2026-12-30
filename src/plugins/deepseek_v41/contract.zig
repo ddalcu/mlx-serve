@@ -510,6 +510,66 @@ const MoeAct = struct {
     }
 };
 
+const MoePerm = struct {
+    pub const Params = struct {};
+
+    pub fn count(_: Params, s: Shape) usize {
+        return 4 * s.rows * s.k;
+    }
+
+    pub fn elemCount(s: Shape) usize {
+        return s.rows * s.k;
+    }
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        const total = s.rows * s.k;
+        if (total == 0 or s.n == 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci((total + 255) / 256 * 256), 1, 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ci(total)}, .uint32);
+        g.out(&.{ci(total)}, .uint32);
+        g.out(&.{ci(total)}, .uint32);
+        g.out(&.{ci(total)}, .float32);
+        g.int("K", s.k);
+        g.int("N", total);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const total = k.shape.rows * k.shape.k;
+        const order = try k.add(.uint32, &.{total});
+        const flat = try k.add(.uint32, &.{total});
+        const wts = try k.add(.float32, &.{total});
+        for (order, 0..) |*v, i| v.* = @floatFromInt(i);
+        const perm = try k.scratch().alloc(f64, total);
+        defer k.scratch().free(perm);
+        @memcpy(perm, order);
+        rng.shuffle(f64, perm);
+        @memcpy(order, perm);
+        for (flat) |*v| v.* = @floatFromInt(rng.uintLessThan(usize, k.shape.n));
+        kit.uniform(rng, wts, -2, 2);
+        switch (f) {
+            .random, .stress => {},
+            .nonfinite => kit.plantRows(wts, k.shape.rows, k.shape.k),
+        }
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
+        const total = k.shape.rows * k.shape.k;
+        const K = k.shape.k;
+        @memset(mag, 0);
+        const ord = k.in(0);
+        const fl = k.in(1);
+        const wt = k.in(2);
+        for (0..total) |i| {
+            const src: usize = @intFromFloat(ord[i]);
+            out[src] = @floatFromInt(i);
+            out[total + i] = @floatFromInt(src / K);
+            out[2 * total + i] = fl[src];
+            out[3 * total + i] = wt[src];
+        }
+    }
+};
+
 const MoeCombine = struct {
     pub const Params = struct { k: usize = TOPK };
 
@@ -670,11 +730,18 @@ const HcSplit = struct {
 };
 
 const HcMix = struct {
-    pub const Params = struct { tg: usize = 1024, cols: usize = 6, nax: bool = false };
+    pub const Params = struct { tg: usize = 1024, cols: usize = 6, nax: bool = false, simd: bool = false };
     const R = 4;
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or MIX % p.cols != 0) return null;
+        if (p.simd) {
+            if (s.n != DIM or s.k != HC * DIM) return null;
+            const tg = hcf.mix_simd_threads;
+            var g = metal.Geometry{ .grid = .{ ci((s.rows + hcf.mix_simd_rows - 1) / hcf.mix_simd_rows * tg), 1, 1 }, .tg = .{ tg, 1, 1 } };
+            g.out(&.{ ci(s.rows), MIX }, .float32);
+            return g;
+        }
         if (p.nax) {
             if (s.n != DIM or s.k != HC * DIM) return null;
             const tg = hcf.mix_nax_threads;
@@ -1198,7 +1265,7 @@ pub const RopeTail = struct {
         g.out(&.{ ci(s.rows), ci(s.n), ci(s.k) }, p.ot);
         g.int("RD", RD);
         g.int("ROW", s.n * s.k);
-        g.int("QK", @intFromEnum(p.qk));
+        g.int("QK", @backingInt(p.qk));
         g.dtype("T", act);
         g.dtype("OT", p.ot);
         return g;
@@ -1383,6 +1450,7 @@ const HcMixNorm = struct {
         m.cfg.dsv4_hc_sinkhorn_iters = ITERS;
         m.hc_tg = k.p.tg;
         m.hc_mix_nax_kernel = null;
+        m.hc_mix_simd_kernel = null;
         m.hc_mix_kernel = try v41.buildKernel("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "");
         defer _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_kernel);
         m.hc_norm_kernel = try v41.buildKernel("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "");
@@ -1655,10 +1723,10 @@ const GemvTwin = struct {
 // ── prompt/gate_gemm.zig: the wide router's f32 logits as MLX's fused NAX GEMM over the stored types ──
 
 const GateGemm = struct {
-    pub const Params = struct {};
-    const t = ggemm.tile;
+    pub const Params = struct { simd: bool = false };
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const t = if (p.simd) ggemm.simd_tile else ggemm.tile;
         if (s.rows == 0 or s.n == 0 or s.k == 0 or !ggemm.mlxRegular(@intCast(s.rows), @intCast(s.n), @intCast(s.k))) return null;
         const swz: usize = @as(usize, 1) << @intCast(t.swz);
         const tiles_m = (s.rows + t.bm - 1) / t.bm;
@@ -1713,6 +1781,14 @@ const GateGemm = struct {
         const w = try sc.astype(k.args[1], .float32);
         return k.rig.bytesOf(&.{try sc.matmul(try sc.astype(k.args[0], .float32), try sc.transpose(w, &.{ 1, 0 }))});
     }
+};
+
+const GateGemmSimd = struct {
+    pub const Params = GateGemm.Params;
+    pub const geometry = GateGemm.geometry;
+    pub const fill = GateGemm.fill;
+    pub const count = GateGemm.count;
+    pub const compute = GateGemm.compute;
 };
 
 // ── prompt/flash_attn.zig: a wide span's attention as one kernel, an online softmax over blocks of 128 keys ──
@@ -3346,7 +3422,7 @@ const AttnSoftmax = struct {
 /// [0, wp + L)) then its picks (absent below 0); window [wp + L, HD], compressed rows [nc, HD], picks [L, K]
 /// (a 9-int `meta` stands in at K = 0), meta (wp, W, wp + L, K, H, HD, p0, L, o_groups).
 const Gathered = struct {
-    pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, grouped: bool = false, og: usize = 8 };
+    pub const Params = struct { wp: usize = 100, nc: usize = 700, p0: usize = 40, grouped: bool = false, og: usize = 8, simd: bool = false };
 
     fn ok(s: Shape) bool {
         return s.rows > 0 and s.n == HEADS and s.k % 64 == 0 and WINDOW + s.k <= 1024;
@@ -3488,7 +3564,7 @@ const AttnQkT = struct {
         var args: [5]A = undefined;
         args[0] = try r2.input(act, k.ins[0].dims[0..3], qr);
         for (args[1..], k.ins[1..5]) |*x, in| x.* = try r2.input(in.dt, in.dims[0..in.nd], in.v);
-        try r2.launch(&qk_l, AttnQk.geometry(.{}, k.shape).?, &args);
+        try r2.launch(if (k.p.simd) &qk_simd_l else &qk_l, AttnQk.geometry(.{ .simd = k.p.simd }, k.shape).?, &args);
         return k.arena.allocator().dupe(u8, r2.outputBytes());
     }
 };
@@ -3562,7 +3638,8 @@ const AttnPv = struct {
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (!Gathered.ok(s) or (p.grouped and s.n % p.og != 0)) return null;
-        var g = metal.Geometry{ .grid = .{ HD / 128 * 128, ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
+        const dt: usize = if (p.simd) 64 else 128;
+        var g = metal.Geometry{ .grid = .{ ci(HD / dt * 128), ci(s.rows), 1 }, .tg = .{ 128, 1, 1 } };
         if (p.grouped) g.out(&.{ ci(p.og), ci(s.rows), ci(s.n / p.og * HD) }, act) else g.out(&.{ ci(s.rows), ci(s.n), HD }, act);
         g.int("HS", s.n / 4);
         g.int("GROUPED", @intFromBool(p.grouped));
@@ -4387,6 +4464,7 @@ const topk_l = launch("dsv41_topk", &.{"x"}, &.{"out"}, v41.TOPK_SOURCE, v41.TOP
 const split_l = launch("dsv41_hc_split", &.{ "z", "eps" }, &.{ "pre", "post", "comb" }, v41.HC_SPLIT_SOURCE, "", 0, 1024, false);
 const mix_l = launch("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "", 4 * (4 * 6 + 4) * 32, 1024, true);
 const mix_nax_l = metal.Launch{ .name = "dsv41_hc_mix_nax", .inputs = mix_l.inputs, .outputs = mix_l.outputs, .source = hcf.mix_nax_source, .header = v41.MPP_HEADER, .tg_bytes = 4 * 16 * (MIX + 1) * (hcf.mix_nax_threads / 32), .offline = false, .min_gen = 17 };
+const mix_simd_l = metal.Launch{ .name = "dsv41_hc_mix_simd", .inputs = mix_l.inputs, .outputs = mix_l.outputs, .source = hcf.mix_simd_source, .header = ggemm.simd_header, .tg_bytes = @max(4 * (4 * MIX * 20 + 16 * 8 * 20), 4 * (4 * hcf.mix_simd_rows * MIX + 4 * hcf.mix_simd_rows)), .offline = false, .min_gen = 15 };
 const norm_l = launch("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "", 4 * 32, 1024, true);
 const stage_l = launch("dsv41_hc_stage", hc_stage_ins, &.{ "h_out", "z" }, v41.HC_STAGE_SOURCE, "", 2 * 4 * 32, 1024, true);
 const stage_x_l = launch("dsv41_hc_stage_x", hc_stage_x_ins, &.{ "h_out", "z", "x1" }, v41.HC_STAGE_X_SOURCE, "", 2 * 4 * 32, 1024, true);
@@ -4395,16 +4473,20 @@ const tile_l = launch("dsv41_index_tile", &.{ "q", "keys", "w", "meta", "wsc" },
 const idx_nax_l = metal.Launch{ .name = "dsv41_index_nax", .inputs = &.{ "q", "keys", "w", "meta", "wsc" }, .outputs = &.{"scores"}, .source = v41.IDX_NAX_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = v41.idxNaxGeom(1, 1, IHD).bn * IHD * 2, .offline = false, .min_gen = 17 };
 const idx_nax_wide_l = metal.Launch{ .name = "dsv41_index_nax_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 2 * 32 * IHD * 2, .offline = false, .min_gen = 17 };
 const idx_nax_wide_gather_l = metal.Launch{ .name = "dsv41_index_nax_wide_gather", .inputs = &v41.IDX_GATHER_INS, .outputs = &.{"scores"}, .source = v41.IDX_NAX_WIDE_GATHER_SOURCE, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const idx_simd_wide_l = metal.Launch{ .name = "dsv41_index_simd_wide", .inputs = &v41.IDX_INS, .outputs = &.{"scores"}, .source = v41.IDX_SIMD_WIDE_SOURCE, .header = "", .tg_bytes = 32 * IHD * 2 + 8 * 64 * 4, .offline = false, .min_gen = 15 };
+const idx_simd_wide_gather_l = metal.Launch{ .name = "dsv41_index_simd_wide_gather", .inputs = &v41.IDX_GATHER_INS, .outputs = &.{"scores"}, .source = v41.IDX_SIMD_WIDE_GATHER_SOURCE, .header = "", .tg_bytes = 8 * 64 * 2 + 8 * 64 * 4, .offline = false, .min_gen = 15 };
 pub const rope_l = launch("dsv41_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, v41.ROPE_TAIL_SOURCE, v41.FP8_HEADER, 0, 1024, false);
 const expand_into_l = launch("dsv41_hc_expand_into", &.{ "x", "res", "post", "comb", "dst", "after" }, &.{"carrier"}, sx1.expand_into_source, "", 0, 704, false);
 const expand_norm_l = launch("dsv41_hc_expand_norm", &.{ "y", "res", "post", "comb", "cpre", "w", "eps" }, &.{ "h_out", "x1" }, hcf.expand_norm_source, hcf.expand_norm_fresh_header, 4 * 32, 1024, true);
 const expand_norm_into_l = launch("dsv41_hc_expand_norm_into", &.{ "y", "res", "post", "comb", "cpre", "w", "eps", "dst", "after" }, &.{ "h_out", "carrier" }, hcf.expand_norm_source, hcf.expand_norm_into_header, 4 * 32, 1024, true);
 const gate_gemm_l = metal.Launch{ .name = "dsv41_gate_gemm", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.body, .header = ggemm.header, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const gate_gemm_simd_l = metal.Launch{ .name = "dsv41_gate_gemm_simd", .inputs = &.{ "a", "b" }, .outputs = &.{"y"}, .source = ggemm.simd_body, .header = ggemm.simd_header, .tg_bytes = 4 * (ggemm.simd_tile.bm + ggemm.simd_tile.bn) * (ggemm.simd_tile.bk + 4), .offline = false, .min_gen = 15 };
 const markov_step_l = launch("dsv41_markov_step", &.{ "lg", "emb", "mh", "t1", "pin" }, &.{ "pout", "row" }, markov.step_source, markov.header, 4 * (2 * 8 + 1), 1024, false);
 const markov_final_l = launch("dsv41_markov_final", &.{ "parts", "t1", "hout", "emb", "cw" }, &.{ "toks", "conf" }, markov.final_source, markov.header, 4 * (3 * 16 + 1), 1024, false);
 const flash_l = metal.Launch{ .name = "dsv41_attn_flash", .inputs = &v41.GatherAttn.FLASH_INS, .outputs = &.{"o"}, .source = fa.source, .header = @import("decode/attn.zig").HEADER, .tg_bytes = 4 * 2 * 128 + 4 * 2 * 4 * 4 * 16 + 2 * 4 * 8 * 256, .offline = false, .min_gen = 17 };
 const gather_served: []const Shape = &.{ .{ .rows = 3, .n = HEADS, .k = 512 }, .{ .rows = 2, .n = HEADS, .k = 0 }, .{ .rows = 5, .n = HEADS, .k = 128 } };
 const qk_t_l = metal.Launch{ .name = "dsv41_attn_qk_t", .inputs = &.{ "q", "kw", "comp", "picks", "meta", "qt" }, .outputs = &.{"s"}, .source = qtail.attn_qk_t_source, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
+const qk_t_simd_l = metal.Launch{ .name = "dsv41_attn_qk_t_simd", .inputs = qk_t_l.inputs, .outputs = qk_t_l.outputs, .source = v41.ATTN_QK_T_SIMD_SOURCE, .header = v41.SIMD_MAT_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 15 };
 const mix_norm_l = launch("dsv41_hc_mix_norm", &.{ "x", "fn", "scale", "base", "eps", "cpre", "w", "w2" }, &.{ "z", "h_out", "h2" }, hcf.mix_norm_source, "", 4 * (4 * 6 + 4) * 32, 1024, true);
 const rope_only_l = launch("dsv41_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "", 0, 1024, false);
 const kv_l = launch("dsv41_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, v41.KV_ROW_SOURCE, v41.FP8_HEADER, 4 * (32 + 1024), 1024, false);
@@ -4419,8 +4501,10 @@ const kv_rows_l = launch("dsv41_kv_rows", kv_l.inputs, kv_l.outputs, v41.KV_ROWS
 const merge_rows_l = launch("dsv41_attn_merge_rows", merge_l.inputs, merge_l.outputs, v41.ATTN_MERGE_ROWS_SOURCE, v41.UNROPE_HEADER, 0, 928, false);
 const softmax_l = launch("dsv41_attn_softmax", &.{ "lw", "lc", "topk", "sink", "meta", "scal" }, &.{ "pw", "pc" }, v41.ATTN_SOFTMAX_SOURCE, "", 0, 928, false);
 const qk_l = metal.Launch{ .name = "dsv41_attn_qk", .inputs = &.{ "q", "kw", "comp", "picks", "meta" }, .outputs = &.{"s"}, .source = v41.ATTN_QK_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
+const qk_simd_l = metal.Launch{ .name = "dsv41_attn_qk_simd", .inputs = qk_l.inputs, .outputs = qk_l.outputs, .source = v41.ATTN_QK_SIMD_SOURCE, .header = v41.SIMD_MAT_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 15 };
 const sm_l = metal.Launch{ .name = "dsv41_attn_sm", .inputs = &.{ "s", "picks", "sink", "meta", "scal" }, .outputs = &.{"p"}, .source = v41.ATTN_SM_SOURCE, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const pv_l = metal.Launch{ .name = "dsv41_attn_pv", .inputs = &.{ "p", "kw", "comp", "picks", "meta", "periods" }, .outputs = &.{"o"}, .source = v41.ATTN_PV_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 32 * 128 * 2, .offline = false, .min_gen = 17 };
+const pv64_simd_l = metal.Launch{ .name = "dsv41_attn_pv64_simd", .inputs = pv_l.inputs, .outputs = pv_l.outputs, .source = v41.ATTN_PV64_SIMD_SOURCE, .header = v41.SIMD_MAT_HEADER, .tg_bytes = 2 * 32 * 64 * 2, .offline = false, .min_gen = 15 };
 const gu_l = launch("dsv41_moe_gu", moe_gu_ins, &.{"out"}, v41.MOE_GU_SOURCE, v41.MOE_HEADER, 0, 1024, false);
 
 /// The GGUF decode MoE kernels at a routed type, as `gguf.pluginKernel` builds them.
@@ -4433,6 +4517,7 @@ fn GgufMoe(comptime ty: gguf_quants.GgmlType) type {
 const dn_l = launch("dsv41_moe_dn", moe_dn_ins, &.{"out"}, v41.MOE_DN_SOURCE, v41.MOE_HEADER, 0, 928, false);
 const act_l = launch("dsv41_moe_act", &.{ "y", "wts", "lim" }, &.{"out"}, v41.MOE_ACT_SOURCE, "", 0, 1024, false);
 const combine_l = launch("dsv41_moe_combine", &.{ "dn", "inv", "sh" }, &.{"out"}, v41.MOE_COMBINE_SOURCE, "", 0, 1024, false);
+const perm_l = launch("dsv41_moe_perm", &v41.MOE_PERM_INS, &v41.MOE_PERM_OUTS, v41.MOE_PERM_SOURCE, "", 0, 1024, false);
 
 pub const relu_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN q . k dot scores as 0: metal::max(dot, 0) drops NaN where relu (the reference, torch) propagates it" };
 pub const quant_nan: spec.Nan = .{ .stated = "classes as float64 gives them; quantized entries within the quantizer's envelope of their bounds" };
@@ -4666,6 +4751,15 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{ .size = 16 }, .{}, .{} },
         .served = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 256, .n = DIM, .k = HC * DIM } },
     });
+    try kit.add(set, HcMix, &mix_simd_l, .{ .simd = true }, .{
+        .name = "dsv41 hc_mix_simd (M3+ simdgroup_matrix wide mixes)",
+        .accum = .f32,
+        .depth = depthK,
+        .ops = 4,
+        .out = .f32,
+        .tiles = .{ .{ .size = 32 }, .{}, .{} },
+        .served = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 256, .n = DIM, .k = HC * DIM } },
+    });
     try kit.add(set, HcNorm, &norm_l, .{}, .{
         .name = "dsv41 hc_norm (split + normed collapse)",
         .accum = .f32,
@@ -4745,6 +4839,22 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{ .size = 8, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 8 }, .{} },
         .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 200, .k = IHD }, .{ .rows = 9, .n = 65, .k = IHD } },
         .nax = true,
+    });
+    try kit.add(set, IdxNaxWide, &idx_simd_wide_l, .{}, .{
+        .name = "dsv41 idx_simd_wide (wide indexer, M3+ 8x8 simdgroup_matrix)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{ .size = 24, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 1 }, .{} },
+        .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 256, .k = IHD }, .{ .rows = 25, .n = 33, .k = IHD }, .{ .rows = 48, .n = 200, .k = IHD } },
+    });
+    try kit.add(set, IdxNaxWideGather, &idx_simd_wide_gather_l, .{}, .{
+        .name = "dsv41 idx_simd_wide_gather (wide candidate-block gather, M3+ 8x8 simdgroup_matrix)",
+        .accum = .f32,
+        .depth = depthIdx,
+        .out = .f32,
+        .tiles = .{ .{ .size = 8, .step = 1, .min = 1 }, .{ .size = 32, .step = 1, .min = 8 }, .{} },
+        .served = &.{ .{ .rows = 17, .n = 300, .k = IHD }, .{ .rows = 24, .n = 200, .k = IHD }, .{ .rows = 9, .n = 65, .k = IHD } },
     });
     const rope_served: []const Shape = &.{ .{ .rows = 1, .n = 8, .k = HD }, .{ .rows = REGION, .n = 8, .k = HD } };
     try kit.add(set, RopeTail, &rope_l, .{ .qk = .none, .off = 3001 }, .{
@@ -4887,6 +4997,13 @@ pub fn register(set: *kc.Set) !void {
         .nax = true,
         .served = gather_served,
     });
+    try kit.add(set, AttnQk, &qk_simd_l, .{ .simd = true }, .{
+        .name = "dsv41 attn_qk_simd (prompt width, M3+ simdgroup_matrix)",
+        .accum = .f32,
+        .depth = depthHd,
+        .out = .f32,
+        .served = gather_served,
+    });
     try kit.add(set, AttnSm, &sm_l, .{}, .{
         .name = "dsv41 attn_sm (masked softmax, sink)",
         .accum = .f32,
@@ -4911,6 +5028,22 @@ pub fn register(set: *kc.Set) !void {
         .ops = 4,
         .out = .bf16,
         .nax = true,
+        .served = gather_served,
+        .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" },
+    });
+    try kit.add(set, AttnPv, &pv64_simd_l, .{ .simd = true }, .{
+        .name = "dsv41 attn_pv64_simd (prompt width, M3+ simdgroup_matrix)",
+        .accum = .f32,
+        .depth = depthGather,
+        .out = .bf16,
+        .served = gather_served,
+    });
+    try kit.add(set, AttnPv, &pv64_simd_l, .{ .grouped = true, .simd = true }, .{
+        .name = "dsv41 attn_pv64_simd grouped (inverse rope, wo_a layout)",
+        .accum = .f32,
+        .depth = depthGather,
+        .ops = 4,
+        .out = .bf16,
         .served = gather_served,
         .sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "the rotation after the sums rounds in f32; the plain arm proves the sums" },
     });
@@ -4982,6 +5115,20 @@ pub fn register(set: *kc.Set) !void {
         .out = .bf16,
         .served = &.{ .{ .rows = 17, .n = DIM, .k = TOPK }, .{ .rows = 64, .n = 256, .k = TOPK } },
     });
+    try kit.add(set, MoePerm, &perm_l, .{}, .{
+        .name = "dsv41 moe_perm (prefill permutation invert + sorted route gather)",
+        .accum = .none,
+        .depth = depthOne,
+        .ops = 0,
+        .out = .f32,
+        .outs = &.{
+            .{ .elem = .u32, .count = MoePerm.elemCount },
+            .{ .elem = .u32, .count = MoePerm.elemCount },
+            .{ .elem = .u32, .count = MoePerm.elemCount },
+            .{ .elem = .f32, .count = MoePerm.elemCount },
+        },
+        .served = &.{ .{ .rows = 17, .n = 384, .k = 6 }, .{ .rows = 64, .n = 384, .k = TOPK } },
+    });
 }
 
 // ── tests ──
@@ -5029,6 +5176,7 @@ const Shell = struct {
         m.dense_f32x_kernel = try b("dsv41_dense_f32x", &.{ "x", "w" }, &.{"out"}, v41.DENSE_F32X_SOURCE, "");
         m.route_kernel = try b("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, v41.ROUTE_SOURCE, "");
         m.hc_mix_nax_kernel = null;
+        m.hc_mix_simd_kernel = null;
         m.hc_mix_kernel = try b("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "");
         m.hc_norm_kernel = try b("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "");
         m.hc_stage_kernel = try b("dsv41_hc_stage", &v41.HC_STAGE_INS, &v41.HC_STAGE_OUTS, v41.HC_STAGE_SOURCE, "");
@@ -5043,10 +5191,14 @@ const Shell = struct {
         m.moe_dn_kernel = try b("dsv41_moe_dn", &v41.MOE_DN_INS, &.{"out"}, v41.MOE_DN_SOURCE, v41.MOE_HEADER);
         m.moe_act_kernel = try b("dsv41_moe_act", &v41.MOE_ACT_INS, &.{"out"}, v41.MOE_ACT_SOURCE, "");
         m.moe_combine_kernel = try b("dsv41_moe_combine", &v41.MOE_COMBINE_INS, &.{"out"}, v41.MOE_COMBINE_SOURCE, "");
+        m.moe_perm_kernel = try b("dsv41_moe_perm", &v41.MOE_PERM_INS, &v41.MOE_PERM_OUTS, v41.MOE_PERM_SOURCE, "");
         const use_nax = device.naxAvailable();
+        const use_simd_idx = !use_nax and device.deviceGeneration().gen >= 15 and mlx.metalKernelsAvailable();
         m.idx_nax_kernel = if (use_nax) try v41.buildIdxNaxKernel() else null;
         m.idx_nax_wide_kernel = if (use_nax) try v41.buildIdxNaxWideKernel() else null;
         m.idx_nax_wide_gather_kernel = if (use_nax) try v41.buildIdxNaxWideGatherKernel() else null;
+        m.idx_simd_wide_kernel = if (use_simd_idx) try v41.buildIdxSimdWideKernel() else null;
+        m.idx_simd_wide_gather_kernel = if (use_simd_idx) try v41.buildIdxSimdWideGatherKernel() else null;
         return .{ .m = m };
     }
 
@@ -5055,6 +5207,9 @@ const Shell = struct {
         if (m.idx_nax_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         if (m.idx_nax_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_simd_wide_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.idx_simd_wide_gather_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        if (m.moe_perm_kernel) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         for ([_]mlx.mlx_fast_metal_kernel{ m.attn_dec_kernel, m.attn_split_kernel, m.attn_merge_kernel, m.idx_score_kernel, m.idx_tile_kernel, m.gate_kernel, m.topk_kernel, m.dense_f32x_kernel, m.route_kernel, m.hc_mix_kernel, m.hc_norm_kernel, m.hc_stage_kernel, m.hc_stage_x_kernel, m.hc_split_kernel, m.rope_kernel, m.rope_tail_only_kernel, m.kv_row_kernel, m.engram_kernel, m.engram_abl_kernel, m.moe_gu_kernel, m.moe_dn_kernel, m.moe_act_kernel, m.moe_combine_kernel }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
@@ -5169,6 +5324,13 @@ fn registerStreamed(set: *kc.Set) !void {
         .replaces = "astype f32, MLX's matmul (its regular NAX kernel)",
         .served = &.{ .{ .rows = 256, .n = 384, .k = 512 }, .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 } },
     });
+    try kit.add(set, GateGemmSimd, &gate_gemm_simd_l, .{ .simd = true }, .{
+        .name = "dsv41 gate_gemm_simd (M3+ simdgroup_matrix widening f32 router)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .f32,
+        .served = &.{ .{ .rows = 256, .n = 384, .k = 512 }, .{ .rows = 100, .n = 384, .k = 768 }, .{ .rows = 77, .n = 200, .k = 300 } },
+    });
     try kit.add(set, AttnQkT, &qk_t_l, .{}, .{
         .name = "dsv41 attn_qk_t (prompt width, the heads and their roped tail)",
         .accum = .f32,
@@ -5176,6 +5338,14 @@ fn registerStreamed(set: *kc.Set) !void {
         .out = .f32,
         .nax = true,
         .replaces = "attn_qk over the whole roped heads",
+        .served = gather_served,
+    });
+    try kit.add(set, AttnQkT, &qk_t_simd_l, .{ .simd = true }, .{
+        .name = "dsv41 attn_qk_t_simd (prompt width, M3+ simdgroup_matrix roped tail)",
+        .accum = .f32,
+        .depth = depthHd,
+        .out = .f32,
+        .replaces = "attn_qk_simd over the whole roped heads",
         .served = gather_served,
     });
     const expand_served: []const Shape = &.{ .{ .rows = 17, .n = DIM, .k = HC }, .{ .rows = 64, .n = DIM, .k = HC } };
@@ -5359,6 +5529,11 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const y = (try ggemm.router(m.s, r.c.args[0], r.c.args[1], true)).?;
         defer _ = mlx.mlx_array_free(y);
         try Expect.same(r.c, r.bytes, &.{y});
+    } else if (@import("../../mlx/device.zig").deviceGeneration().gen >= 15) {
+        const r = try ours(GateGemmSimd, a, &gate_gemm_simd_l, .{ .simd = true }, .{ .rows = 100, .n = 384, .k = 768 });
+        const y = (try ggemm.router(m.s, r.c.args[0], r.c.args[1], false)).?;
+        defer _ = mlx.mlx_array_free(y);
+        try Expect.same(r.c, r.bytes, &.{y});
     }
     // The flash kernel as the model launches it (`flashLaunch`, grouped).
     if (@import("../../mlx/device.zig").naxAvailable()) inline for (.{ true, false }) |qt| {
@@ -5493,6 +5668,34 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         defer {
             _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_nax_kernel.?);
             m.hc_mix_nax_kernel = null;
+            m.hc_mix_simd_kernel = null;
+        }
+        try Expect.same(r.c, r.bytes, &.{try v41.hcMixWide(&sc, m, r.c.args[0], &hc, r.c.args[4])});
+    }
+    if (hcf.mixSimdDevice()) {
+        const rows = 257;
+        const r = try ours(HcMix, a, &mix_simd_l, .{ .simd = true }, .{ .rows = rows, .n = DIM, .k = HC * DIM });
+        var truth: [rows * MIX]f64 = undefined;
+        var mag: [rows * MIX]f64 = undefined;
+        try r.c.reference(&truth, &mag);
+        var peak: f64 = 0;
+        var worst: f64 = 0;
+        for (truth, 0..) |v, i| {
+            const got = spec.read(.f32, r.bytes, i);
+            try std.testing.expect(std.math.isFinite(got));
+            peak = @max(peak, @abs(v));
+            worst = @max(worst, @abs(v - got));
+        }
+        try std.testing.expect(worst <= 2e-6 * peak);
+        const hc: v41.Hc = .{ .fn_w = r.c.args[1], .scale = r.c.args[2], .base = r.c.args[3] };
+        m.trace = null;
+        m.stream_tap = null;
+        m.ablation = null;
+        m.hc_mix_nax_kernel = null;
+        m.hc_mix_simd_kernel = try v41.buildHcMixSimd();
+        defer {
+            _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_simd_kernel.?);
+            m.hc_mix_simd_kernel = null;
         }
         try Expect.same(r.c, r.bytes, &.{try v41.hcMixWide(&sc, m, r.c.args[0], &hc, r.c.args[4])});
     }
@@ -5562,6 +5765,14 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     if (m.idx_nax_wide_gather_kernel != null) {
         const r = try ours(IdxNaxWideGather, a, &idx_nax_wide_gather_l, .{}, .{ .rows = 18, .n = 300, .k = IHD });
         try Expect.same(r.c, r.bytes, &.{try v41.indexScoresWideGatherNax(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]), r.c.args[5], IdxNaxWideGather.bs)});
+    }
+    if (m.idx_simd_wide_kernel != null) {
+        const r = try ours(IdxNaxWide, a, &idx_simd_wide_l, .{}, .{ .rows = 25, .n = 200, .k = IHD });
+        try Expect.same(r.c, r.bytes, &.{try v41.indexScoresWideSimd(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]))});
+    }
+    if (m.idx_simd_wide_gather_kernel != null) {
+        const r = try ours(IdxNaxWideGather, a, &idx_simd_wide_gather_l, .{}, .{ .rows = 18, .n = 300, .k = IHD });
+        try Expect.same(r.c, r.bytes, &.{try v41.indexScoresWideGatherSimd(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], @floatCast(r.c.in(4)[0]), @intFromFloat(r.c.in(3)[0]), @intFromFloat(r.c.in(3)[1]), r.c.args[5], IdxNaxWideGather.bs)});
     }
     {
         const r = try ours(Engram, a, &engram_l, .{}, .{ .rows = 2, .n = HC, .k = DIM });
@@ -5636,5 +5847,10 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
     {
         const r = try ours(MoeCombine, a, &combine_l, .{}, .{ .rows = 3, .n = 256, .k = TOPK });
         try Expect.same(r.c, r.bytes, &.{try v41.flatKernel(&sc, m.moe_combine_kernel, r.c.args[0..3], &.{ 3, 256 }, act, 3 * 256, &.{ .{ .name = "D", .v = 256 }, .{ .name = "K", .v = TOPK } })});
+    }
+    {
+        const r = try ours(MoePerm, a, &perm_l, .{}, .{ .rows = 5, .n = 64, .k = 6 });
+        const pm = try v41.moePerm(&sc, m.moe_perm_kernel.?, r.c.args[0], r.c.args[1], r.c.args[2], 5 * 6, 6);
+        try Expect.same(r.c, r.bytes, &.{ pm.inv, pm.rows, pm.sidx, pm.w_sorted });
     }
 }

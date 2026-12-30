@@ -45,7 +45,6 @@ const intree = @import("../plugin/intree.zig");
 const abi = @import("../../../abi/plugin.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 
-
 /// Which DSpark accept rule (if any) the dsv4 chokepoint may arm for a
 /// request. Pure over its inputs so every arm is unit-testable.
 pub const DsparkArm = enum { off, greedy, stochastic };
@@ -621,7 +620,7 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     const found = idx.copyAfter(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)), mtp_lookup.STRONG_SUFFIX);
     const longest = dsparkCopyLen(found, self.max_tokens -| self.completion_tokens -| 1, dsv41_mod.copyBlock(mdl));
     if (longest == 0) return null;
-    const n = sizedCopyLen(self, dsv41_mod.singleCopyDrafts(mdl, longest), found.?.suffix, dsv41_mod.fusedVerify(mdl));
+    const n = sizedCopyLen(self, dsv41_mod.singleCopyDrafts(mdl, longest, found.?.suffix), found.?.suffix, dsv41_mod.fusedVerify(mdl));
     if (n == 0) return null;
     const ids = try allocator.alloc(u32, n + 1);
     ids[0] = t1;
@@ -644,9 +643,10 @@ fn verifyCosts(flash: bool, plain_ms: f32) dflash_policy.Costs {
     return if (flash) dsv41_mod.fusedVerifyCosts(base, plain_ms) else base;
 }
 
-fn stageCosts(flash: bool, plain_ms: f32) dflash_policy.Costs {
+fn stageCosts(mdl: ?*const dsv41_mod.Dsv41Model, flash: bool, plain_ms: f32) dflash_policy.Costs {
     const base = dflash_policy.priorCosts(plain_ms);
-    return if (flash) dsv41_mod.fusedStageCosts(base, plain_ms) else base;
+    if (!flash) return base;
+    return if (mdl) |m| dsv41_mod.realizedStageCosts(m, base, plain_ms) else dsv41_mod.fusedStageCosts(base, plain_ms);
 }
 
 /// The copied drafts worth verifying: each priced at the copy's measured survival (`CopyStats`) against the verify
@@ -726,7 +726,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     if (pol.pin_rows > 0) {
         d.len = @min(d.len, pol.pin_rows - 1);
     } else {
-        const costs = stageCosts(dsv41_mod.fusedVerify(mdl), pol.plain.ms);
+        const costs = stageCosts(mdl, dsv41_mod.fusedVerify(mdl), pol.plain.ms);
         d.len = dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, tail, &costs);
     }
     // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).
@@ -1213,7 +1213,6 @@ test "keyed DSpark (GPU): k-row verify draws equal k sequential 1-row draws over
     try testing.expectEqual(@as(usize, 0), flips);
 }
 
-
 test "native speculation: shared DSpark environment policy" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
     defer saved.restore();
@@ -1254,7 +1253,6 @@ test "dsv4: nextPld on a chokepoint-disabled generator stays serial (DSV4_MINI)"
     const path = std.mem.span(path_z);
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-
 
     // Never read by the Generator (stored only) — see the field comment.
     var tok_dummy: Tokenizer = undefined;
@@ -1435,7 +1433,6 @@ test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit 
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 
-
     // Never read by the Generator (stored only) — see the field comment.
     var tok_dummy: Tokenizer = undefined;
 
@@ -1522,11 +1519,11 @@ test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit 
 test "dspark stage costs share the draft across prefixes and leave copies and portable prices alone" {
     const plain = 13.25;
     const copy = verifyCosts(true, plain);
-    const stage = stageCosts(true, plain);
+    const stage = stageCosts(null, true, plain);
     for (stage[1..], copy[1..]) |total, verify| try testing.expectApproxEqAbs(verify + 0.18 * plain, total, 0.001);
     try testing.expectEqual(@as(u32, 1), dflash_policy.chooseRows(&.{0.24}, &copy).rows);
     try testing.expectEqual(@as(u32, 2), dflash_policy.chooseRows(&.{0.24}, &stage).rows);
-    try testing.expectEqual(verifyCosts(false, plain), stageCosts(false, plain));
+    try testing.expectEqual(verifyCosts(false, plain), stageCosts(null, false, plain));
 }
 
 test "dsparkVerifyDrafts: V4.1 buys the sixth row for both a confident draft and a strong copy" {

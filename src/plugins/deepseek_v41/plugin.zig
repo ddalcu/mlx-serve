@@ -286,6 +286,17 @@ pub fn tapDir(setting: []const u8) ?[]const u8 {
     return setting;
 }
 
+fn initModelShell(m: *Model, c: *const config.Config, caps: abi.Caps, s: mlx.mlx_stream) void {
+    m.* = .{
+        .cfg = c.*,
+        .weights = undefined,
+        .mdl = undefined,
+        .vision_dir = null,
+        .caps = caps,
+        .s = s,
+    };
+}
+
 fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const io = std.Io.Threaded.global_single_threaded.io();
     const c = config.of(ctx.parsed);
@@ -293,7 +304,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const start = bill_mod.reading();
     const m = try gpa.create(Model);
     errdefer gpa.destroy(m);
-    m.cfg = c.*;
+    initModelShell(m, c, ctx.parsed.caps, s);
     // The driver's map never holds the vision tower (the engine's encoder reads it and hands its rows to `forward`).
     const taken = if (ctx.weights) |w| Resident.take(w) else null;
     // the tower left on disk, read for each image (`media.tower`).
@@ -302,8 +313,6 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     errdefer m.weights.deinit();
     // The worker's layers when the driver's load planned a Thunderbolt pair.
     const pair: ?dsv41.Pair = if (ctx.pair_remote.count > 0) .{ .lo = ctx.pair_remote.first, .hi = ctx.pair_remote.first + ctx.pair_remote.count, .worker = false } else null;
-    m.s = s;
-    m.caps = ctx.parsed.caps;
     // The weights the pack stores in an outside quant plugin's format load and run through it.
     const quant = try outside.Format.open(gpa, ctx.dir, ctx.model_dir.slice(), m.weights.source(), s, ctx.host);
     defer if (quant) |q| q.close();
@@ -325,15 +334,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.
     if (m.mdl.dspark) |*w| if (!m.mdl.draft_shard) try @import("spec/markov.zig").warm(m.mdl.s, w.markov_embed, w.markov_head, w.conf, m.mdl.act, m.mdl.ds_block, m.mdl.cfg.hidden_size, true);
-    m.bank = null;
-    m.bank_streams = false;
     m.flash_mode = flash_attn.ps().mode;
-    m.owner = 0;
-    m.parked = .empty;
-    m.idle = null;
-    m.tap_dir = null;
     m.tap_mode = tap_mode;
-    m.probe = null;
     // Calibration (`MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`): stream at configured layers, written owner-only.
     // A Thunderbolt pair's leader is fine: it records the layers it runs and the sidecar names their runs (the worker runs
     // the module directly and records nothing). A tensor split is not: it holds a shard of each layer's stream, which
@@ -1220,6 +1222,18 @@ test "deepseek_v41 probe: paired final site n_layers is remote when pair ends at
     const all_remote: dsv41.Pair = .{ .lo = 0, .hi = 8, .worker = false };
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 0));
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 8));
+}
+
+test "deepseek_v41 model shell: dirty heap allocations zero tp_snaps and bank_context" {
+    var raw: [@sizeOf(Model)]u8 align(@alignOf(Model)) = @splat(0x7a);
+    const m: *Model = @ptrCast(&raw);
+    const cfg: config.Config = .{ .model_type = "deepseek_v41" };
+    initModelShell(m, &cfg, .{}, .{ .ctx = null });
+    try std.testing.expectEqual(@as(u64, 0), m.tp_snaps);
+    try std.testing.expectEqual(@as(u64, 0), m.bank_context);
+    try std.testing.expectEqual(@as(u32, 0), m.owner);
+    try std.testing.expect(m.idle == null);
+    try std.testing.expect(m.vision_dir == null);
 }
 
 test {

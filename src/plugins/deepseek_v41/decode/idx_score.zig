@@ -26,13 +26,20 @@ fn dim(x: A, axis: usize) usize {
 // ── the kernels ──────────────────────────────────────────────────────────────
 
 /// Scores `[R, nb]` (or `[R, 8 cand slots]`): sum over the 32 heads of weight * relu(q_h . key_n), `-inf` past the
-/// keys a row sees ((p0 + r + 1) / ratio) and for padded candidate blocks. 16 keys a NAX op.
+/// keys a row sees ((p0 + r + 1) / ratio) and for padded candidate blocks. 16 keys a NAX op (or 8x8 simdgroup_matrix on M3+).
 pub const SCORE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_idx_score.metal");
+pub const SIMD_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_idx_score_simd.metal");
 const MPP_HEADER = kernelSource("kernels/common/mpp_tensor_ops.metal");
 pub const SCORE_HEADER = "#define GATHER 0\n" ++ MPP_HEADER;
 pub const GATHER_HEADER = "#define GATHER 1\n" ++ MPP_HEADER;
+pub const SIMD_SCORE_HEADER = "#define GATHER 0\n";
+pub const SIMD_GATHER_HEADER = "#define GATHER 1\n";
 pub const SCORE_INS = [_][*:0]const u8{ "q", "keys", "w", "meta", "wsc" };
 pub const GATHER_INS = SCORE_INS ++ [_][*:0]const u8{"cand"};
+
+pub fn scoresDevice() bool {
+    return nax.naxAvailable() or nax.deviceGeneration().gen >= 15;
+}
 
 /// The pool step: the groups a step completes at a KV source (pooled at ratio 2), their comp rows and, as this
 /// source owns index keys, their index keys; ratio 2 also hands back the open group's row.
@@ -57,10 +64,11 @@ pub const Kernels = struct {
 
 pub fn build() !Kernels {
     const b = dsv41.buildKernel;
+    const use_nax = nax.naxAvailable();
     var k: Kernels = undefined;
-    k.score = try b("dsv41_dec_idx_score", &SCORE_INS, &.{"scores"}, SCORE_SOURCE, SCORE_HEADER);
+    k.score = try b("dsv41_dec_idx_score", &SCORE_INS, &.{"scores"}, if (use_nax) SCORE_SOURCE else SIMD_SOURCE, if (use_nax) SCORE_HEADER else SIMD_SCORE_HEADER);
     errdefer _ = mlx.mlx_fast_metal_kernel_free(k.score);
-    k.gather = try b("dsv41_dec_idx_gather", &GATHER_INS, &.{"scores"}, SCORE_SOURCE, GATHER_HEADER);
+    k.gather = try b("dsv41_dec_idx_gather", &GATHER_INS, &.{"scores"}, if (use_nax) SCORE_SOURCE else SIMD_SOURCE, if (use_nax) GATHER_HEADER else SIMD_GATHER_HEADER);
     errdefer _ = mlx.mlx_fast_metal_kernel_free(k.gather);
     k.pool2 = try b("dsv41_dec_idx_pool2", &POOL2_INS, &POOL2_OUTS, POOL_SOURCE, POOL2_HEADER);
     errdefer _ = mlx.mlx_fast_metal_kernel_free(k.pool2);
@@ -90,7 +98,7 @@ fn ranges(rows: usize, ncols: usize) usize {
 /// result is gathered: `[R, 8 n]`, slot s the key `cand[r][s / 8] * 8 + s % 8`. Null: declined (not NAX, QAT off,
 /// shapes or dtypes outside the kernel's).
 pub fn scores(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, q: A, w: A, keys: A, p0: usize, ratio: usize, cand: ?A) !?A {
-    if (!mlx.streamIsGpu(sc.s) or !nax.naxAvailable() or m.qat_off) return null;
+    if (!mlx.streamIsGpu(sc.s) or !scoresDevice() or m.qat_off or m.exact.on) return null;
     const rows = dim(q, 0);
     if (rows == 0 or rows > decode.max_rows or ratio == 0) return null;
     const qdt = mlx.mlx_array_dtype(q);
@@ -220,8 +228,11 @@ const Shape = kit.Shape;
 const Fill = kit.Fill;
 const Sum = kit.Sum;
 
+const simd_tg_bytes = 32 * 128 * 2 + 4 * 2 * 64 * 4 + 4 * 64 * 2;
 const score_l = metal.Launch{ .name = "dsv41_dec_idx_score", .inputs = &SCORE_INS, .outputs = &.{"scores"}, .source = SCORE_SOURCE, .header = SCORE_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
 const gather_l = metal.Launch{ .name = "dsv41_dec_idx_gather", .inputs = &GATHER_INS, .outputs = &.{"scores"}, .source = SCORE_SOURCE, .header = GATHER_HEADER, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const score_simd_l = metal.Launch{ .name = "dsv41_dec_idx_score_simd", .inputs = &SCORE_INS, .outputs = &.{"scores"}, .source = SIMD_SOURCE, .header = SIMD_SCORE_HEADER, .tg_bytes = simd_tg_bytes, .offline = false, .min_gen = 15 };
+const gather_simd_l = metal.Launch{ .name = "dsv41_dec_idx_gather_simd", .inputs = &GATHER_INS, .outputs = &.{"scores"}, .source = SIMD_SOURCE, .header = SIMD_GATHER_HEADER, .tg_bytes = simd_tg_bytes, .offline = false, .min_gen = 15 };
 const pool2_l = metal.Launch{ .name = "dsv41_dec_idx_pool2", .inputs = &POOL2_INS, .outputs = &POOL2_OUTS, .source = POOL_SOURCE, .header = POOL2_HEADER, .tg_bytes = pool_tg_bytes, .m1 = 1024, .m2 = 1024 };
 const pool1_l = metal.Launch{ .name = "dsv41_dec_idx_pool1", .inputs = &POOL1_INS, .outputs = &POOL1_OUTS, .source = POOL_SOURCE, .header = POOL1_HEADER, .tg_bytes = pool_tg_bytes, .m1 = 1024, .m2 = 1024 };
 
@@ -476,6 +487,22 @@ pub fn register(set: *kc.Set) !void {
         .nax = true,
         .known = c41.relu_nan,
     });
+    try kit.add(set, ScoreCase, &score_simd_l, .{}, .{
+        .name = "dsv41 dec idx_score (simdgroup_matrix scores, every key)",
+        .accum = .f32,
+        .depth = depthScore,
+        .out = .f32,
+        .tiles = tiles,
+        .served = scored,
+    });
+    try kit.add(set, ScoreCase, &gather_simd_l, .{ .gather = true }, .{
+        .name = "dsv41 dec idx_score (simdgroup_matrix scores, candidate blocks)",
+        .accum = .f32,
+        .depth = depthScore,
+        .out = .f32,
+        .tiles = tiles,
+        .served = &.{ .{ .rows = 6, .n = 600, .k = channels }, .{ .rows = 2, .n = 1030, .k = channels } },
+    });
     const pool_chain = "the compress chain (pool, rms, wk, rms, rope + QAT)";
     try kit.add(set, PoolCase, &pool2_l, .{ .pooling = true }, .{
         .name = "dsv41 dec idx_score pool (ratio 2: pairs of rows, index keys)",
@@ -706,7 +733,7 @@ fn pickDiffs(gpa: std.mem.Allocator, x: []const f32, y: []const f32, mag: []cons
 }
 
 test "dsv41 dec idx_score: the scores equal today's within f32 reassociation, full and gathered, R = 1..6" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !nax.naxAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !scoresDevice() or mlx.virtualGpu()) return error.SkipZigTest;
     const fx = try fixture.Fixture.init(testing.allocator, .{ .ctx = 1030 });
     defer fx.deinit();
     var k = try build();
@@ -826,8 +853,10 @@ test "dsv41 dec idx_score: the declared launches are the shipped wrappers', byte
     defer k.deinit();
     var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
-    if (nax.naxAvailable()) for ([_]bool{ false, true }) |gather| {
-        var c = kit.Case(ScoreCase).init(gpa, if (gather) &gather_l else &score_l, .{ .gather = gather });
+    if (scoresDevice()) for ([_]bool{ false, true }) |gather| {
+        const use_nax = nax.naxAvailable();
+        const lspec = if (gather) (if (use_nax) &gather_l else &gather_simd_l) else (if (use_nax) &score_l else &score_simd_l);
+        var c = kit.Case(ScoreCase).init(gpa, lspec, .{ .gather = gather });
         defer c.deinit();
         try testing.expect(try c.prepare(.{ .rows = 3, .n = 600, .k = channels }, .random, 7));
         try c.run();
@@ -872,9 +901,10 @@ const Twins = struct {
 
     fn init() !Twins {
         const b = dsv41.buildKernel;
+        const use_nax = nax.naxAvailable();
         return .{
-            .score = try b("dsv41_dec_idx_score_dep", &(SCORE_INS ++ dep_in), &.{"scores"}, SCORE_SOURCE, SCORE_HEADER),
-            .gather = try b("dsv41_dec_idx_gather_dep", &(GATHER_INS ++ dep_in), &.{"scores"}, SCORE_SOURCE, GATHER_HEADER),
+            .score = try b("dsv41_dec_idx_score_dep", &(SCORE_INS ++ dep_in), &.{"scores"}, if (use_nax) SCORE_SOURCE else SIMD_SOURCE, if (use_nax) SCORE_HEADER else SIMD_SCORE_HEADER),
+            .gather = try b("dsv41_dec_idx_gather_dep", &(GATHER_INS ++ dep_in), &.{"scores"}, if (use_nax) SCORE_SOURCE else SIMD_SOURCE, if (use_nax) GATHER_HEADER else SIMD_GATHER_HEADER),
             .scalar = try b("dsv41_index_scores_dep", &(dsv41.IDX_INS ++ dep_in), &.{"scores"}, dsv41.IDX_SCORE_SOURCE, ""),
             .pool2 = try b("dsv41_dec_idx_pool2_dep", &(POOL2_INS ++ dep_in), &POOL2_OUTS, POOL_SOURCE, POOL2_HEADER),
             .pool1 = try b("dsv41_dec_idx_pool1_dep", &(POOL1_INS ++ dep_in), &POOL1_OUTS, POOL_SOURCE, POOL1_HEADER),
@@ -1150,7 +1180,7 @@ fn evalUsRewound(gpa: std.mem.Allocator, s: mlx.mlx_stream, b: PoolBench, ls: *d
 }
 
 test "dsv41 dec idx_score: ubench" {
-    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !nax.naxAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !scoresDevice() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     var twins = try Twins.init();
     defer twins.deinit();
