@@ -375,10 +375,14 @@ fn readerLoop(st: *State) void {
                 st.mu.lockUncancelable(st.io);
                 const sink_opt: ?abi.Sink = if (st.active.getPtr(s.request_id)) |r| blk: {
                     r.started = true;
+                    // Its progress counts the matched tokens too, which nobody reads.
+                    r.progress_reported = s.matched_prompt_tokens;
                     break :blk r.sink;
                 } else null;
                 st.mu.unlock(st.io);
                 if (sink_opt) |sink| {
+                    // This `prefilled` comes before the prompt is read: the progress after it is what counts.
+                    if (st.host.progress) |pf| pf(st.host.ctx, .prefill_done, 0);
                     const out_ev: abi.Event = .{ .kind = .prefilled, .cached = s.matched_prompt_tokens };
                     if (sink.event(sink.ctx, s.request_id, &out_ev) == .stop) sendControl(st, .cancel, s.request_id);
                 }
@@ -979,7 +983,16 @@ const Fake = struct {
     mu: std.Io.Mutex = .init,
     finished: std.ArrayList(struct { id: u64, reason: abi.Reason }) = .empty,
     tokens: std.ArrayList(u32) = .empty,
+    /// Prompt tokens reported as read, and at `prefilled` the matched ones, negated.
+    prompt: std.ArrayList(i64) = .empty,
 
+    fn hostProgress(ctx: *anyopaque, what: abi.Progress, n: i64) callconv(.c) void {
+        if (what != .prefill_done) return;
+        const f: *Fake = @ptrCast(@alignCast(ctx));
+        f.mu.lockUncancelable(testing.io);
+        defer f.mu.unlock(testing.io);
+        f.prompt.append(testing.allocator, n) catch {};
+    }
     fn hostLog(_: *anyopaque, _: u8, _: abi.Str) callconv(.c) void {}
     fn hostWake(_: *anyopaque) callconv(.c) void {}
 
@@ -990,6 +1003,7 @@ const Fake = struct {
         switch (ev.kind) {
             .tokens => f.tokens.appendSlice(testing.allocator, abi.items(u32, ev.tokens)) catch {},
             .finished => f.finished.append(testing.allocator, .{ .id = id, .reason = ev.reason }) catch {},
+            .prefilled => f.prompt.append(testing.allocator, -@as(i64, ev.cached)) catch {},
             else => {},
         }
         return .go;
@@ -1019,6 +1033,7 @@ const Fake = struct {
         if (f.handle) |h| close(h);
         f.finished.deinit(testing.allocator);
         f.tokens.deinit(testing.allocator);
+        f.prompt.deinit(testing.allocator);
         f.arena.deinit();
         f.tmp.cleanup();
     }
@@ -1070,6 +1085,19 @@ test "splash process: a request runs to its tokens and one terminator" {
     try testing.expect(f.request(1, &.{ 1, 2, 3 }, &.{7}).isOk());
     try f.waitFinished(1);
     try testing.expectEqualSlices(u32, &.{ 11, 12 }, f.tokens.items);
+}
+
+// Bar: only what Splash reads is reported, and the host knows that reports come before the prompt counts as read.
+test "splash process: a prompt's progress leaves out the matched tokens and is announced first" {
+    var f: Fake = undefined;
+    try f.init("{\"matched\":100,\"progress\":[100,160,200]}");
+    defer f.deinit();
+    f.host.ctx = &f;
+    f.host.progress = Fake.hostProgress;
+    try f.open_(0, 0, TEST_LIMITS);
+    try testing.expect(f.request(1, &.{ 1, 2, 3 }, &.{}).isOk());
+    try f.waitFinished(1);
+    try testing.expectEqualSlices(i64, &.{ 0, -100, 60, 40 }, f.prompt.items);
 }
 
 test "splash process: the engine bills what Splash reports it holds, known once open" {

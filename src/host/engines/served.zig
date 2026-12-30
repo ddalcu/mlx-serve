@@ -362,8 +362,8 @@ fn hostProgress(ctx: *anyopaque, what: abi.Progress, n: i64) callconv(.c) void {
         .prefill_todo => _ = s.gauges.prefill_todo.fetchAdd(delta, .monotonic),
         .prefill_done => {
             _ = s.gauges.prefill_done.fetchAdd(delta, .monotonic);
-            // What an engine takes back when a prefill ends was read all the same.
-            if (n > 0) if (s.metrics) |m| {
+            // What an engine takes back when a prefill ends was read all the same. A 0 says that reports will come.
+            if (n >= 0) if (s.metrics) |m| {
                 s.reports_prefill.store(true, .monotonic);
                 m.prefillEnded(null, delta);
             };
@@ -382,10 +382,11 @@ test "an engine's prefill progress counts as read, and stays read when the engin
     s.gauges = &gauges;
     s.metrics = &m;
     s.reports_prefill = .init(false);
+    hostProgress(&s, .prefill_done, 0);
+    try testing.expect(s.reports_prefill.load(.monotonic));
     for ([_]i64{ 512, 88, -600, 40 }) |n| hostProgress(&s, .prefill_done, n);
     try testing.expectEqual(@as(u64, 40), gauges.prefill_done.load(.monotonic));
     try testing.expectEqual(@as(u64, 640), m.prefill_tokens_ended.load());
-    try testing.expect(s.reports_prefill.load(.monotonic));
 }
 
 test "aneWanted: the model's setting wins over --ane" {
