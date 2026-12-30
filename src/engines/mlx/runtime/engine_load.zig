@@ -240,7 +240,8 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     };
     defer gpa.free(cfg);
 
-    const roots = @import("../../../host/http/server.zig").launch().modelRoots();
+    const launch = @import("../../../host/http/server.zig").launch();
+    const roots = launch.modelRoots();
     const pick = served_mod.splashPick(sch.io, gpa, params.model_dir, cfg, .{
         .setting = params.config.splash_override,
         .launch_on = params.splash,
@@ -326,7 +327,7 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     const spec: Served.Spec = .{
         .model_dir = params.model_dir,
         .model_type = params.config.model_type,
-        .max_concurrent = @max(sch.queue_cap, 4),
+        .max_concurrent = served_mod.splashRequests(launch.max_concurrent, sch.queue_cap),
         .settings_json = settings,
         .config_json = cfg,
         .memory_budget = served_mod.splashBudget(if (skip_preflight) 0 else avail, sch.registry.max_resident_mem, sch.registry.current_resident_bytes),

@@ -165,6 +165,12 @@ pub fn splashBudget(avail: u64, cap: u64, resident: u64) u64 {
     return if (avail == 0) room else @min(avail, room);
 }
 
+/// How many requests Splash runs at once, the others waiting inside it: `--max-concurrent` as given (null = not),
+/// else all the host may hand over.
+pub fn splashRequests(asked: ?u32, queue_cap: u32) u32 {
+    return @max(asked orelse queue_cap, 1);
+}
+
 /// Splash's `--kv-format` for a model's own `kv_quant`: "" (Splash's default, INT8) when it sets none, null when
 /// `family` has no KV that narrow.
 pub fn splashKvFormat(family: splash_families.Family, setting: ?KVQuantConfig) ?[]const u8 {
@@ -541,6 +547,12 @@ test "splashBudget: what the OS grants, within what --max-resident-mem leaves" {
     try testing.expectEqual(@as(u64, 60), splashBudget(0, 90, 30));
     // Nothing left still bounds it: 0 would mean unbounded.
     try testing.expectEqual(@as(u64, 1), splashBudget(100, 30, 50));
+}
+
+test "splashRequests: --max-concurrent as given, else everything the host may hand over" {
+    try testing.expectEqual(@as(u32, 4), splashRequests(4, 4 + 32));
+    try testing.expectEqual(@as(u32, 1), splashRequests(1, 1 + 32));
+    try testing.expectEqual(@as(u32, 33), splashRequests(null, 33));
 }
 
 test "a model's own kv_quant and int8_prefill pick Splash's KV and activations; unset leaves Splash's defaults" {
