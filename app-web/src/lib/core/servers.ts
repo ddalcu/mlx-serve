@@ -2,10 +2,7 @@ import { t } from "../i18n/i18n";
 import { newId } from "./id";
 
 import { Client, normalizeBaseUrl, record } from "./client";
-import { parseModels } from "./models";
 import type { ClientOptions } from "./client";
-import type { RequestOptions } from "./client";
-import type { Model } from "./models";
 export type Server = { id: string; url: string; name: string; apiKey?: string; rememberKey: boolean; };
 
 export type StorageAdapter = { getItem(key: string): string | null; setItem(key: string, value: string): void; };
@@ -14,7 +11,6 @@ class ServerStore {
   onRequestFinished: (id: string, path: string, method: string) => void = (): void => {};
   private storage: StorageAdapter | undefined;
   private entries: Server[] = [];
-  private catalogues = (new Map() as Map<string, Model[]>);
   constructor(storage?: StorageAdapter) {
     this.storage = storage;
     try {
@@ -86,12 +82,10 @@ class ServerStore {
       ...patch,
       ...(patch.url ? { url: normalizeBaseUrl(patch.url) } : {}),
     };
-    this.catalogues.delete(id);
     this.save();
   }
   remove(id: string) {
     this.entries = this.entries.filter((s) => s.id !== id);
-    this.catalogues.delete(id);
     this.save();
   }
   export(): string {
@@ -112,19 +106,6 @@ class ServerStore {
         options.onRequestFinished?.(path, method);
       },
     });
-  }
-  health(id: string, options: ClientOptions = {}) {
-    return this.client(id, options).json("/health", options);
-  }
-  async models(id: string, options: ClientOptions & RequestOptions = {}) {
-    const models = parseModels(
-      await this.client(id, options).json("/v1/models", options),
-    );
-    this.catalogues.set(id, models);
-    return models;
-  }
-  catalogue(id: string) {
-    return structuredClone(this.catalogues.get(id) ?? []);
   }
 }
 
