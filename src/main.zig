@@ -252,6 +252,8 @@ fn printUsage(io: std.Io) void {
         \\                        one blocks) and caps how many decoders a long
         \\                        prefill admits a newcomer beside (default: 1).
         \\                        Concurrent requests batch-decode either way.
+        \\                        On Splash: how many run at once (1-64), when
+        \\                        given; the others wait for one to finish.
         \\  --pld-draft-len <n> Max draft tokens per PLD step (default: 5).
         \\  --pld-key-len <n>   N-gram match key length for PLD (default: 3).
         \\  --drafter <dir>     Path to an assistant drafter checkpoint —
@@ -1404,6 +1406,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--max-concurrent") and i + 1 < args.len) {
             i += 1;
             server_mod.max_concurrent = std.fmt.parseInt(u32, args[i], 10) catch 1;
+            server_mod.launch().max_concurrent = server_mod.max_concurrent;
         } else if (std.mem.eql(u8, args[i], "--model-dir") and i + 1 < args.len) {
             // REPEATABLE. A user's library can live in more than one place (the
             // app's download folder, an external drive, an LM Studio tree), and
