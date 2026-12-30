@@ -1620,11 +1620,14 @@ test "schema masks preserve viable completions" {
     const impossible_open =
         \\{"type":"object","additionalProperties":true,"properties":{"bad":{"type":"object","additionalProperties":false,"minProperties":1}}}
     ;
+    const max_one = "{\"type\":[\"null\",\"string\"],\"maxLength\":1}";
+    const min_two = "{\"type\":[\"null\",\"string\"],\"minLength\":2}";
     for ([_]struct {
         schema: []const u8,
         prefix: []const u8 = "",
-        blocked: []const u8,
+        blocked: []const u8 = "",
         allowed: []const u8 = "",
+        rejected: ?[]const u8 = null, // Defaults to the blocked bytes.
         suffix: []const u8 = "null",
     }{
         .{ .schema = "{\"type\":[\"null\",\"object\"],\"properties\":{},\"additionalProperties\":false,\"minProperties\":1}", .blocked = "{\"" },
@@ -1667,18 +1670,43 @@ test "schema masks preserve viable completions" {
         .{ .schema = impossible_optional, .prefix = "{\"ok\":true", .blocked = ",", .suffix = "}" },
         .{ .schema = impossible_open, .prefix = "{\"bad", .blocked = "\"", .suffix = "-extra\":true}" },
         .{ .schema = impossible_open, .prefix = "{\"\\u0062ad", .blocked = "\"", .suffix = "-extra\":true}" },
+        .{
+            .schema = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}}",
+            .prefix = "[",
+            .blocked = "{",
+            .rejected = "",
+            .suffix = "]",
+        },
+        .{
+            .schema = "{\"type\":\"object\",\"properties\":{\"a\\\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\\\"b\"],\"additionalProperties\":true}",
+            .prefix = "{\"a\\u0022b\":",
+            .rejected = "0",
+            .suffix = "true,\"extra\\\"key\":null}",
+        },
+        .{
+            .schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"}},\"additionalProperties\":false}",
+            .prefix = "{\"\\u0061\":true,\"\\u006",
+            .blocked = "1",
+            .allowed = "2",
+            .rejected = "",
+            .suffix = "2\":false}",
+        },
+        .{ .schema = max_one, .prefix = "\"😀", .blocked = "\\x", .allowed = "\"", .rejected = "", .suffix = "\"" },
+        .{ .schema = min_two, .prefix = "\"😀", .blocked = "\"", .suffix = "x\"" },
+        .{ .schema = max_one, .prefix = "\"\\uD83D\\uDE00", .blocked = "\\x", .allowed = "\"", .rejected = "", .suffix = "\"" },
+        .{ .schema = min_two, .prefix = "\"\\uD83D\\uDE00", .blocked = "\"", .suffix = "x\"" },
     }) |case| {
         var schema = try parseSchema(testing.allocator, case.schema);
         defer schema.deinit();
         var g = try Grammar.init(testing.allocator, &schema);
         defer g.deinit();
         try feed(&g, case.prefix);
-        const mask = try g.allowedBytes();
-        for (case.blocked) |byte| {
-            try testing.expect(!mask.contains(byte));
-            try testing.expect(!try g.acceptByte(byte));
+        if (case.blocked.len != 0 or case.allowed.len != 0) {
+            const mask = try g.allowedBytes();
+            for (case.blocked) |byte| try testing.expect(!mask.contains(byte));
+            for (case.allowed) |byte| try testing.expect(mask.contains(byte));
         }
-        for (case.allowed) |byte| try testing.expect(mask.contains(byte));
+        for (case.rejected orelse case.blocked) |byte| try testing.expect(!try g.acceptByte(byte));
         try feed(&g, case.suffix);
         try testing.expect(g.isComplete());
     }
@@ -1702,19 +1730,6 @@ test "a forbidden open-object key can still diverge at capacity" {
     try testing.expect(!mask.contains('"'));
     try testing.expect(mask.contains('x'));
     try feed(&g, "x\":true}");
-    try testing.expect(g.isComplete());
-}
-
-test "an array with impossible items can only be empty" {
-    var schema = try parseSchema(testing.allocator,
-        \\{"type":"array","items":{"type":"object","additionalProperties":false,"minProperties":1}}
-    );
-    defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
-    defer g.deinit();
-    try feed(&g, "[");
-    try testing.expect(!(try g.allowedBytes()).contains('{'));
-    try feed(&g, "]");
     try testing.expect(g.isComplete());
 }
 
@@ -1787,61 +1802,6 @@ fn expectPrefixMask(schema: *const schema_mod.Schema, prefix: []const u8, reject
     }
     try testing.expect(mask.contains(accepted));
     try testing.expect(try g.acceptByte(accepted));
-}
-
-test "escaped open keys resolve to their declared schemas" {
-    var schema = try parseSchema(testing.allocator,
-        \\{"type":"object","properties":{"a\"b":{"type":"boolean"}},"required":["a\"b"],"additionalProperties":true}
-    );
-    defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
-    defer g.deinit();
-    try feed(&g, "{\"a\\u0022b\":");
-    try testing.expect(!try g.acceptByte('0'));
-    try feed(&g, "true,\"extra\\\"key\":null}");
-    try testing.expect(g.isComplete());
-}
-
-test "escaped aliases cannot repeat a closed property" {
-    var schema = try parseSchema(testing.allocator,
-        \\{"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"boolean"}},"additionalProperties":false}
-    );
-    defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
-    defer g.deinit();
-    try feed(&g, "{\"\\u0061\":true,\"\\u006");
-    const mask = try g.allowedBytes();
-    try testing.expect(!mask.contains('1'));
-    try testing.expect(mask.contains('2'));
-    try feed(&g, "2\":false}");
-    try testing.expect(g.isComplete());
-}
-
-test "string length bounds count raw and surrogate-escaped scalars alike" {
-    var max_one = try parseSchema(testing.allocator, "{\"type\":[\"null\",\"string\"],\"maxLength\":1}");
-    defer max_one.deinit();
-    var min_two = try parseSchema(testing.allocator, "{\"type\":[\"null\",\"string\"],\"minLength\":2}");
-    defer min_two.deinit();
-
-    for ([_][]const u8{ "\"😀", "\"\\uD83D\\uDE00" }) |prefix| {
-        var short = try Grammar.init(testing.allocator, &max_one);
-        defer short.deinit();
-        try feed(&short, prefix);
-        const full = try short.allowedBytes();
-        try testing.expect(full.contains('"'));
-        try testing.expect(!full.contains('\\'));
-        try testing.expect(!full.contains('x'));
-        try feed(&short, "\"");
-        try testing.expect(short.isComplete());
-
-        var long = try Grammar.init(testing.allocator, &min_two);
-        defer long.deinit();
-        try feed(&long, prefix);
-        try testing.expect(!(try long.allowedBytes()).contains('"'));
-        try testing.expect(!try long.acceptByte('"'));
-        try feed(&long, "x\"");
-        try testing.expect(long.isComplete());
-    }
 }
 
 test "string masks wait for a complete scalar and require legal continuations" {
