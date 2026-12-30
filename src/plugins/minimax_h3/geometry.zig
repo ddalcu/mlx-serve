@@ -40,7 +40,7 @@ pub fn encodeLiftBytes(total_ram: u64, headroom: u64) u64 {
 /// The whole-clip f32 copies an encode holds beside its passes: the pixels, the encoder's input and its padded clips.
 pub fn encodeClipBytes(width: u32, height: u32, frames: u32) u64 {
     const padded: u64 = (@as(u64, frames) + VAE_CLIP - 1) / VAE_CLIP * VAE_CLIP;
-    return 4 * padded * width * height * 3 * 4;
+    return 4 * padded *| width *| height *| 3 *| 4;
 }
 
 /// Snap UP to the model's 17k+5 grid. 40 -> 56, 200 -> 209, 363 -> 379.
