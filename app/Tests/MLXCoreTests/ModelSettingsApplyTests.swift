@@ -146,6 +146,23 @@ final class ModelSettingsApplyTests: XCTestCase {
             models: [model], settings: .init(), engineChoice: nil))
     }
 
+    func testSpeculationStatusNamesOnlyCustomDrafters() {
+        func status(_ meta: [String: Any], loaded: Bool = true) -> String? {
+            let live = APIClient.parseModelInfo(["id": "m", "loaded": loaded, "meta": meta])
+            return ModelSettingsApply.speculationStatus(live)
+        }
+        XCTAssertNil(ModelSettingsApply.speculationStatus(nil))
+        XCTAssertNil(status(["drafter_loaded": true], loaded: false))
+        XCTAssertEqual(status(["drafter_loaded": true, "drafter_path": "/m/drafter", "spec_exact": false]),
+                       "Loaded: drafter, not byte-exact")
+        XCTAssertEqual(status(["drafter_loaded": true, "drafter_path": "/m/custom", "spec_exact": true, "mtp_loaded": true]),
+                       "Loaded: drafter custom, byte-exact")
+        XCTAssertEqual(status(["drafter_loaded": true]), "Loaded: drafter")
+        XCTAssertEqual(status(["drafter_loaded": true, "drafter_path": ""]), "Loaded: drafter")
+        XCTAssertEqual(status(["mtp_loaded": true, "spec_exact": true]), "Loaded: MTP head, byte-exact")
+        XCTAssertEqual(status([:]), "Loaded without speculation")
+    }
+
     func testStqPackParsesFromConfig() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

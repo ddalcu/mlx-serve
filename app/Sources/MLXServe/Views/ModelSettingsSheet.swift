@@ -109,6 +109,19 @@ enum ModelSettingsApply {
         if isGguf { o.mtp = mtp }
     }
 
+    /// What the server actually loaded, and whether drafts are byte-exact.
+    static func speculationStatus(_ live: ModelInfo?) -> String? {
+        guard let live, live.loaded else { return nil }
+        let exact = live.specExact.map { $0 ? ", byte-exact" : ", not byte-exact" } ?? ""
+        if live.drafterLoaded {
+            let name = live.drafterPath.map { ($0 as NSString).lastPathComponent } ?? ""
+            let suffix = name.isEmpty || name == DrafterGems.packFolder ? "" : " \(name)"
+            return "Loaded: drafter\(suffix)\(exact)"
+        }
+        if live.mtpLoaded { return "Loaded: MTP head\(exact)" }
+        return "Loaded without speculation"
+    }
+
     /// The packs whose plugin declares `Caps.glp` (`qwen4_exp` and `deepseek_v41`).
     /// Keep equal to their `model_types`, and add a plugin here when it gains `Caps.glp`.
     static func hasGlpRoute(modelType: String?) -> Bool {
@@ -240,15 +253,7 @@ struct ModelSettingsSheet: View {
         appState.localModels.first { $0.path == request.path }?.name ?? (request.path as NSString).lastPathComponent
     }
 
-
-    /// What the server actually loaded, and whether drafts are byte-exact.
-    private var specLine: String? {
-        guard let live, live.loaded else { return nil }
-        let exact = live.specExact.map { $0 ? ", byte-exact" : ", not byte-exact" } ?? ""
-        if live.drafterLoaded { return "Loaded: drafter \((live.drafterPath.map { ($0 as NSString).lastPathComponent }) ?? "")\(exact)" }
-        if live.mtpLoaded { return "Loaded: MTP head\(exact)" }
-        return "Loaded without speculation"
-    }
+    private var specLine: String? { ModelSettingsApply.speculationStatus(live) }
 
     private var formHeight: CGFloat {
         var n = mlxRows ? 3 : 2
