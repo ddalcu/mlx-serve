@@ -1622,12 +1622,12 @@ test "schema masks preserve viable completions" {
     ;
     const max_one = "{\"type\":[\"null\",\"string\"],\"maxLength\":1}";
     const min_two = "{\"type\":[\"null\",\"string\"],\"minLength\":2}";
+    const at_capacity: [max_free_key_bytes]u8 = @splat('b');
     for ([_]struct {
         schema: []const u8,
         prefix: []const u8 = "",
-        blocked: []const u8 = "",
+        blocked: []const u8,
         allowed: []const u8 = "",
-        rejected: ?[]const u8 = null, // Defaults to the blocked bytes.
         suffix: []const u8 = "null",
     }{
         .{ .schema = "{\"type\":[\"null\",\"object\"],\"properties\":{},\"additionalProperties\":false,\"minProperties\":1}", .blocked = "{\"" },
@@ -1674,13 +1674,12 @@ test "schema masks preserve viable completions" {
             .schema = "{\"type\":\"array\",\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}}",
             .prefix = "[",
             .blocked = "{",
-            .rejected = "",
             .suffix = "]",
         },
         .{
             .schema = "{\"type\":\"object\",\"properties\":{\"a\\\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\\\"b\"],\"additionalProperties\":true}",
             .prefix = "{\"a\\u0022b\":",
-            .rejected = "0",
+            .blocked = "0",
             .suffix = "true,\"extra\\\"key\":null}",
         },
         .{
@@ -1688,49 +1687,35 @@ test "schema masks preserve viable completions" {
             .prefix = "{\"\\u0061\":true,\"\\u006",
             .blocked = "1",
             .allowed = "2",
-            .rejected = "",
             .suffix = "2\":false}",
         },
-        .{ .schema = max_one, .prefix = "\"😀", .blocked = "\\x", .allowed = "\"", .rejected = "", .suffix = "\"" },
+        .{ .schema = max_one, .prefix = "\"😀", .blocked = "\\x", .allowed = "\"", .suffix = "\"" },
         .{ .schema = min_two, .prefix = "\"😀", .blocked = "\"", .suffix = "x\"" },
-        .{ .schema = max_one, .prefix = "\"\\uD83D\\uDE00", .blocked = "\\x", .allowed = "\"", .rejected = "", .suffix = "\"" },
+        .{ .schema = max_one, .prefix = "\"\\uD83D\\uDE00", .blocked = "\\x", .allowed = "\"", .suffix = "\"" },
         .{ .schema = min_two, .prefix = "\"\\uD83D\\uDE00", .blocked = "\"", .suffix = "x\"" },
+        .{
+            .schema = "{\"type\":\"object\",\"additionalProperties\":true,\"properties\":{\"" ++ at_capacity ++
+                "\":{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}}}",
+            .prefix = "{\"" ++ at_capacity,
+            .blocked = "\"",
+            .allowed = "x",
+            .suffix = "x\":true}",
+        },
     }) |case| {
         var schema = try parseSchema(testing.allocator, case.schema);
         defer schema.deinit();
         var g = try Grammar.init(testing.allocator, &schema);
         defer g.deinit();
         try feed(&g, case.prefix);
-        if (case.blocked.len != 0 or case.allowed.len != 0) {
-            const mask = try g.allowedBytes();
-            for (case.blocked) |byte| try testing.expect(!mask.contains(byte));
-            for (case.allowed) |byte| try testing.expect(mask.contains(byte));
+        const mask = try g.allowedBytes();
+        for (case.blocked) |byte| {
+            try testing.expect(!mask.contains(byte));
+            try testing.expect(!try g.acceptByte(byte));
         }
-        for (case.rejected orelse case.blocked) |byte| try testing.expect(!try g.acceptByte(byte));
+        for (case.allowed) |byte| try testing.expect(mask.contains(byte));
         try feed(&g, case.suffix);
         try testing.expect(g.isComplete());
     }
-}
-
-test "a forbidden open-object key can still diverge at capacity" {
-    const capacity = max_free_key_bytes;
-    const name: [capacity]u8 = @splat('b');
-    const raw = try std.fmt.allocPrint(testing.allocator,
-        \\{{"type":"object","additionalProperties":true,"properties":{{"{s}":{{"type":"object","additionalProperties":false,"minProperties":1}}}}}}
-    , .{&name});
-    defer testing.allocator.free(raw);
-    var schema = try parseSchema(testing.allocator, raw);
-    defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
-    defer g.deinit();
-    try feed(&g, "{\"");
-    try feed(&g, name[0 .. capacity - 1]);
-    try feed(&g, "b");
-    const mask = try g.allowedBytes();
-    try testing.expect(!mask.contains('"'));
-    try testing.expect(mask.contains('x'));
-    try feed(&g, "x\":true}");
-    try testing.expect(g.isComplete());
 }
 
 test "pruning across shared recursive refs preserves viable values at every depth" {
