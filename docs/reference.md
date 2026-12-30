@@ -109,11 +109,20 @@ What a plugin's `AGENTS.md` leaves out: checkpoint layout, preprocessing contrac
 
 ### MiniMax-H3 (`minimax_h3`)
 
-For recorded dialogue on standard FL2VA, send `first_frame_image`, optional `last_frame_image` and `driving_audio` (base64 WAV) to `POST /v1/video/generations`. Use one local window, `turbo: false` and a pack with the audio VAE. The recording stays fixed during generation. Omit `init_video` and LoRAs.
+For recorded dialogue on standard FL2VA, send `first_frame_image`, optional `last_frame_image` and `driving_audio` (base64 WAV) to `POST /v1/video/generations`. Use local generation, `turbo: false` and a pack with the audio VAE. The recording stays fixed during generation. Omit `init_video` and LoRAs.
 
-Set `num_frames` for the recording at 24 fps. The model rounds up to 5, 22, 39, … frames. Duration must fall between the requested and rounded lengths, with 25 ms tolerance. A 5 s recording with `num_frames: 120` returns 124 frames and 165,333 stereo samples per channel. For an exact 5 s export, keep 120 frames and 160,000 samples per channel from `audio_data` (base64 interleaved PCM16LE at 32 kHz).
+For one window, set `num_frames` for the recording at 24 fps. The model rounds up to 5, 22, 39, … frames. Duration must fall between the requested and rounded lengths, with 25 ms tolerance. A 5 s recording with `num_frames: 120` returns 124 frames and 165,333 stereo samples per channel. For an exact 5 s export, keep 120 frames and 160,000 samples per channel from `audio_data` (base64 interleaved PCM16LE at 32 kHz).
 
-Use mono or stereo PCM16, PCM24 or float32 WAV at 8–384 kHz. The limit is 32 MiB after base64 encoding and 15 s after rounding the video length. Mono is duplicated, other rates are linearly resampled and the tail is trimmed or padded with silence.
+Use mono or stereo PCM16, PCM24 or float32 WAV at 8–384 kHz. The limit is 32 MiB after base64 encoding and 15 s of delivered video. Mono is duplicated, other rates are linearly resampled and the tail is trimmed or padded with silence.
+
+For longer recordings, send one WAV and keep `num_frames` **per window**. Supply `chain_total_frames` for exact delivery at 24 fps. The server drops the shared frame at each join and trims only the last window. The recording must match the delivery length within 25 ms.
+
+| Duration | `num_frames` | `chain_windows` | `chain_total_frames` | Output samples per channel |
+|---|---:|---:|---:|---:|
+| 10 s | 124 | 2 | 240 | 320,000 |
+| 15 s | 124 | 3 | 360 | 480,000 |
+
+A driven chain supports two or three windows of at most 124 frames each. The total must include at least one new frame from the final window. At 124 frames per window, the starts are 0, 123 and 246. For these trimmed shots omit `last_frame_image`. It is only available when the whole last window is delivered. By default `prompt` applies throughout. To change the text between windows, also send `chain_prompts` with one nonempty string per window. The raw RGB cap applies to the entire response.
 
 - Position coordinates are normalized by area on each axis, so the aspect ratio moves every one: raw indices give the wrong framing. RoPE covers 96 of the 128 head dims.
 - Video and audio have their own sigma shifts (12 and 3). The audio velocity is scaled by the ratio of the two clocks so both integrate on the video schedule; with Turbo it steps by the exact audio difference (`audioStepFactor`).

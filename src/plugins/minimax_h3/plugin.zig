@@ -205,20 +205,31 @@ fn wav32kStereo(b64: []const u8) ![]f32 {
 }
 
 const Drive = struct {
-    wave: A,
+    stereo: []f32,
     pcm: []u8,
 
+    // The overlap belongs to both encodes. Round the absolute position once, never accumulate hop lengths.
+    fn window(self: Drive, index: u32, shape: h3.TemporalShape) !A {
+        const start = frameSamples(index * (shape.frame_count - 1));
+        const end = @min(self.stereo.len / 2, start + frameSamples(shape.frame_count), self.pcm.len / 4);
+        return planarStereo(self.stereo[@min(start, end) * 2 .. end * 2], h3.audio_mod.outputSamples(shape.audio_t), false);
+    }
+
     fn deinit(self: Drive) void {
-        _ = mlx.mlx_array_free(self.wave);
+        gpa.free(self.stereo);
         gpa.free(self.pcm);
     }
 };
 
-fn drivingTrack(b64: []const u8, requested: u32, shape: h3.TemporalShape) !Drive {
+fn frameSamples(frames: u32) usize {
+    return (@as(usize, frames) * h3.audio_mod.SAMPLE_RATE + h3.FPS / 2) / h3.FPS;
+}
+
+fn drivingTrack(b64: []const u8, requested: u32, delivered: u32) !Drive {
     const rate = h3.audio_mod.SAMPLE_RATE;
     const hop = h3.audio_mod.HOP_LENGTH;
-    const want = (@as(usize, shape.frame_count) * rate + h3.FPS / 2) / h3.FPS;
-    const minimum = (@as(usize, requested) * rate + h3.FPS / 2) / h3.FPS;
+    const want = frameSamples(delivered);
+    const minimum = frameSamples(requested);
     const bytes = try job.base64Decode(gpa, b64);
     defer gpa.free(bytes);
     const dec = try wav.decodeComplete(gpa, bytes);
@@ -233,7 +244,7 @@ fn drivingTrack(b64: []const u8, requested: u32, shape: h3.TemporalShape) !Drive
     const stereo = try wav.toStereoInterleaved(gpa, dec.pcm, dec.channels);
     defer gpa.free(stereo);
     const pcm = try wav.resampleLinear(gpa, stereo, 2, dec.sample_rate, rate);
-    defer gpa.free(pcm);
+    errdefer gpa.free(pcm);
 
     // Mux to picture duration. Only the encoder input ends on a whole 25 ms hop.
     const out = try gpa.alloc(u8, want * 4);
@@ -241,7 +252,7 @@ fn drivingTrack(b64: []const u8, requested: u32, shape: h3.TemporalShape) !Drive
     @memset(out, 0);
     const samples = pcm[0..@min(pcm.len, want * 2)];
     for (samples, 0..) |x, i| std.mem.writeInt(i16, out[2 * i ..][0..2], @intFromFloat(@min(32767, @round(x * 32768))), .little);
-    return .{ .pcm = out, .wave = try planarStereo(samples, h3.audio_mod.outputSamples(shape.audio_t), false) };
+    return .{ .pcm = out, .stereo = pcm };
 }
 
 /// `[2, L]` f32 from interleaved stereo: the channels ride the batch axis.
@@ -604,7 +615,10 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         if (!e.supports_fl2va or e.supports_refs or e.geometry.two_time != null or e.pdd != null) return bad("'driving_audio' requires standard FL2VA or Realita");
         if (turbo or e.lora_n != 0) return bad("'driving_audio' does not support turbo or LoRAs");
         if (fieldSet(&b, "init_video") or fieldSet(&b, "init_step")) return bad("'driving_audio' cannot be combined with init_video or init_step");
-        if (fieldSet(&b, "chain_windows") and b.uint("chain_windows") != 1) return bad("'driving_audio' requires chain_windows 1");
+        if (fieldSet(&b, "chain_windows")) {
+            const windows = b.uint("chain_windows") orelse 0;
+            if (windows < 1 or windows > 3) return bad("'driving_audio' requires chain_windows 1-3");
+        }
         if (dir.fileBytes("audio_vae.safetensors") == 0) return bad("'driving_audio' requires audio_vae.safetensors");
         if (@import("cluster.zig").hooks().serves) |serves| if (serves(e.model_dir)) return bad("'driving_audio' does not support distributed generation");
         inline for (.{ "width", "height", "num_frames" }) |key| {
@@ -676,7 +690,31 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
 
     // Snapped to the model's own ladder, and said so: a silently different length drifts the client's audio mux.
     const shape = h3.temporalShape(requested_frames);
-    const delivered = h3.chainDeliveredFrames(chain_windows, shape.frame_count);
+    const capacity = h3.chainDeliveredFrames(chain_windows, shape.frame_count);
+    const chained = driven and chain_windows > 1;
+    if (!chained and (fieldSet(&b, "chain_total_frames") or fieldSet(&b, "chain_prompts")))
+        return bad("'chain_total_frames' and 'chain_prompts' require 'driving_audio' and multiple windows");
+    var delivered = capacity;
+    var prompts: [3][]const u8 = undefined;
+    var prompt_count: usize = 0;
+    if (chained) {
+        if (shape.frame_count > 124) return bad("'driving_audio' supports at most 124 frames per chained window");
+        const total = b.uint("chain_total_frames") orelse return bad("'driving_audio' with chain_windows > 1 requires 'chain_total_frames'");
+        if (total <= h3.chainDeliveredFrames(chain_windows - 1, shape.frame_count) or total > capacity)
+            return bad("'chain_total_frames' must reach the final window and fit the chain");
+        delivered = @intCast(total);
+        if (delivered != capacity and fieldSet(&b, "last_frame_image"))
+            return bad("'last_frame_image' would be trimmed by 'chain_total_frames'");
+        if (fieldSet(&b, "chain_prompts")) {
+            const list = b.get("chain_prompts").?;
+            if (list != .array or list.array.items.len != chain_windows) return bad("'chain_prompts' needs one prompt per window");
+            for (list.array.items) |item| {
+                if (item != .string or std.mem.trim(u8, item.string, " \r\n\t").len == 0) return bad("'chain_prompts' needs nonempty strings");
+                prompts[prompt_count] = item.string;
+                prompt_count += 1;
+            }
+        }
+    }
     const rgb = video_out.rgbBytes(delivered, width, height);
     if (rgb > video_out.MAX_RGB_BYTES) return req.refuseFmt(.unsupported, video_out.TOO_LARGE, video_out.TOO_LARGE_FMT, .{ delivered, width, height, rgb / (1024 * 1024), video_out.MAX_RGB_BYTES / (1024 * 1024) });
 
@@ -684,9 +722,9 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     defer if (drive) |d| d.deinit();
     if (driven) {
         const encoded = b.str("driving_audio") orelse return bad("'driving_audio' must be a base64 WAV");
-        if (encoded.len > 32 << 20 or shape.frame_count > 15 * h3.FPS) return bad("'driving_audio' exceeds 32 MiB base64 or 15 seconds of video");
-        drive = drivingTrack(encoded, requested_frames, shape) catch |err| return switch (err) {
-            error.Duration => bad("'driving_audio' duration must match num_frames at 24 fps (within 25 ms, allowing frame ladder padding)"),
+        if (encoded.len > 32 << 20 or delivered > 15 * h3.FPS) return bad("'driving_audio' exceeds 32 MiB base64 or 15 seconds of video");
+        drive = drivingTrack(encoded, if (chained) delivered else requested_frames, delivered) catch |err| return switch (err) {
+            error.Duration => bad("'driving_audio' duration must match num_frames or chain_total_frames at 24 fps (within 25 ms, allowing frame ladder padding)"),
             error.OutOfMemory => job.failure(err, "out of memory"),
             else => bad("'driving_audio' must be a nonempty mono or stereo PCM16/PCM24/float32 base64 WAV"),
         };
@@ -769,8 +807,13 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         const budget = input.cost(shape.frame_count, preview_only, e.geometry.dit);
         break :blk .{ budget.rows, budget.bytes };
     } else blk: {
-        const n = config.worstChainRows(width, height, shape.frame_count, @intCast(kfs.n), has_last_kf, chain_windows, e.supports_refs, ref_rows, has_audio_vae);
-        break :blk .{ n, config.activationBytes(n, bcast_row) + if (driven) config.drivingBytes(shape.frame_count) else 0 };
+        var n = config.worstChainRows(width, height, shape.frame_count, @intCast(kfs.n), has_last_kf, chain_windows, e.supports_refs, ref_rows, has_audio_vae);
+        if (chained) {
+            var longest: usize = if (prompt_count == 0) prompt.len else 0;
+            for (prompts[0..prompt_count]) |text| longest = @max(longest, text.len);
+            n += longest;
+        }
+        break :blk .{ n, config.activationBytes(n, bcast_row) + if (driven) config.drivingBytes(shape.frame_count, chain_windows, width, height) else 0 };
     };
     const mem = memNow(req);
     const vae_file = dir.fileBytes("video_vae.safetensors");
@@ -834,26 +877,33 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const limit = e.resident.liftLimit(plan);
     defer limit.restore();
     const io = std.Io.Threaded.global_single_threaded.io();
-    const fixed = if (drive) |d| blk: {
-        const p = job.progressOf(progress);
-        p.emit("Encoding audio", 0, steps);
-        if (p.boundary()) return job.client_left;
-        const path = paths.audio_vae orelse return bad("'driving_audio' requires audio_vae.safetensors");
-        const warm = if (plan.resident != null and e.resident.audio_vae != null) &e.resident else null;
-        break :blk h3.encodeTargetAudio(gpa, path, warm, d.wave, shape.audio_t, e.geometry.dit.audio_latents_dim, s) catch |err| switch (err) {
-            error.MissingMiniMaxH3AudioWeight => return bad("'driving_audio' needs a complete audio_vae.safetensors with encoder weights"),
-            else => return job.failure(err, "MiniMax-H3 driving_audio encode failed"),
-        };
-    } else null;
-    defer if (fixed) |x| {
+    var fixed: [3]A = undefined;
+    var encoded_count: usize = 0;
+    defer for (fixed[0..encoded_count]) |x| {
         _ = mlx.mlx_array_free(x);
     };
-    if (driven) {
-        _ = mlx.mlx_clear_cache();
-        if (job.progressOf(progress).boundary()) return job.client_left;
+    if (drive) |d| {
+        const p = job.progressOf(progress);
+        p.emit("Encoding audio", 0, steps * chain_windows);
+        const path = paths.audio_vae orelse return bad("'driving_audio' requires audio_vae.safetensors");
+        for (0..chain_windows) |i| {
+            if (p.boundary()) return job.client_left;
+            const wave = d.window(@intCast(i), shape) catch |err| return job.failure(err, "MiniMax-H3 audio preparation failed");
+            defer _ = mlx.mlx_array_free(wave);
+            const warm = if (plan.resident != null and e.resident.audio_vae != null) &e.resident else null;
+            fixed[i] = h3.encodeTargetAudio(gpa, path, warm, wave, shape.audio_t, e.geometry.dit.audio_latents_dim, s) catch |err| switch (err) {
+                error.MissingMiniMaxH3AudioWeight => return bad("'driving_audio' needs a complete audio_vae.safetensors with encoder weights"),
+                else => return job.failure(err, "MiniMax-H3 driving_audio encode failed"),
+            };
+            encoded_count += 1;
+            _ = mlx.mlx_clear_cache();
+        }
+        if (p.boundary()) return job.client_left;
     }
     var res = h3.generate(gpa, io, paths, .{
-        .fixed_audio_rows = fixed,
+        .fixed_audio_rows = fixed[0..encoded_count],
+        .chain_prompts = prompts[0..prompt_count],
+        .chain_total_frames = if (chained) delivered else null,
         .condition_key = if (e.realita and plan.resident != null) @import("realita_cache.zig").conditionKey(
             b.get("ref_images").?.array.items[0].string,
             if (task == .refa2va) b.get("ref_audios").?.array.items[0].string else "",
@@ -1772,6 +1822,12 @@ test "minimax_h3 driving_audio: fixed rows survive full and cached steps indepen
             return true;
         }
     };
+    var chain: h3.GenRequest = .{ .geometry = e.geometry, .prompt = "x", .width = 64, .height = 64, .frames = 5, .steps = 4, .fixed_audio_rows = &.{ rows, rows }, .chain_windows = 2, .chain_total_frames = 10 };
+    const stop: @import("../../sdk/media/progress.zig").Progress = .{ .ctx = e, .cb = Gone.report, .cancelled_cb = Gone.cancelled, .yields = false };
+    try testing.expectError(error.UnsupportedDrivingAudio, h3.generate(a, testing.io, paths, chain, stop, pack.stream));
+    chain.chain_total_frames = 9;
+    chain.chain_prompts = &.{"first"};
+    try testing.expectError(error.UnsupportedDrivingAudio, h3.generate(a, testing.io, paths, chain, stop, pack.stream));
     try testing.expectError(error.Cancelled, h3.generate(a, testing.io, paths, .{
         .geometry = e.geometry,
         .prompt = "x",
@@ -1779,7 +1835,7 @@ test "minimax_h3 driving_audio: fixed rows survive full and cached steps indepen
         .height = 64,
         .frames = 5,
         .steps = 4,
-        .fixed_audio_rows = rows,
+        .fixed_audio_rows = &.{rows},
         .resident = &e.resident,
     }, .{ .ctx = e, .cb = Gone.report, .cancelled_cb = Gone.cancelled, .yields = false }, pack.stream));
     try testing.expect(e.resident.dit == null and e.resident.te == null);
@@ -1792,7 +1848,7 @@ test "minimax_h3 driving_audio: fixed rows survive full and cached steps indepen
             .height = 64,
             .frames = 5,
             .seed = seed,
-            .fixed_audio_rows = rows,
+            .fixed_audio_rows = &.{rows},
             .speed = .{ .step_cache = if (seed == 1) 0 else 1e9, .bcast_k = 0 },
         }, null, pack.stream);
         defer res.deinit();
@@ -1813,18 +1869,55 @@ test "minimax_h3 driving_audio: mono to stereo, picture length vs latent hops an
     const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
     const enc = std.base64.standard.Encoder;
     const shape = h3.temporalShape(120);
-    const drive = try drivingTrack(enc.encode(b64, bytes), 120, shape);
+    const drive = try drivingTrack(enc.encode(b64, bytes), 120, shape.frame_count);
     defer drive.deinit();
-    try testing.expectEqualSlices(c_int, &.{ 2, 165600 }, mlx.getShape(drive.wave));
+    const wave = try drive.window(0, shape);
+    defer _ = mlx.mlx_array_free(wave);
+    try testing.expectEqualSlices(c_int, &.{ 2, 165600 }, mlx.getShape(wave));
     try testing.expectEqual(165333 * 4, drive.pcm.len);
     try testing.expectEqualSlices(u8, &.{ 0, 64, 0, 64 }, drive.pcm[0..4]);
     try testing.expect(std.mem.allEqual(u8, drive.pcm[160000 * 4 ..], 0));
     std.mem.writeInt(u16, bytes[22..24], 3, .little);
-    try testing.expectError(error.BadWav, drivingTrack(enc.encode(b64, bytes), 120, shape));
+    try testing.expectError(error.BadWav, drivingTrack(enc.encode(b64, bytes), 120, shape.frame_count));
     std.mem.writeInt(u16, bytes[22..24], 1, .little);
     std.mem.writeInt(u16, bytes[20..22], 3, .little);
     std.mem.writeInt(u16, bytes[34..36], 32, .little);
     std.mem.writeInt(u32, bytes[24..28], 12000, .little);
     std.mem.writeInt(u32, bytes[44..48], 0x7fc00000, .little);
-    try testing.expectError(error.BadWav, drivingTrack(enc.encode(b64, bytes), 120, shape));
+    try testing.expectError(error.BadWav, drivingTrack(enc.encode(b64, bytes), 120, shape.frame_count));
+}
+
+test "minimax_h3 driving_audio: two and three windows accept exact shot lengths before loading" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fx = try EncoderPackRoot.conformanceFixture(a);
+    fx.files = try std.mem.concat(a, sdk.fixture.File, &.{ fx.files, &.{.{ .name = "audio_vae.safetensors", .bytes = "unused" }} });
+    var pack = try MediaPack.openFixture(a, fx);
+    defer pack.close();
+    const frames = try testFrames(a, 1, 32, 32);
+    for ([_]u32{ 2, 3 }) |n| {
+        const body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"width\":32,\"height\":32,\"num_frames\":124,\"chain_windows\":{d},\"chain_total_frames\":{d},\"first_frame_image\":{s},\"driving_audio\":\"{s}\"}}", .{ n, n * 120, frames[1 .. frames.len - 1], try testWav(a, n * 160000) });
+        try pack.expectLeaves(body, &.{}, "Encoding audio", 0);
+    }
+}
+
+test "minimax_h3 driving_audio: shared-frame offsets and padding use the master clock" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const shape = h3.temporalShape(124);
+    const drive = try drivingTrack(try testWav(arena.allocator(), 480000), 360, 360);
+    defer drive.deinit();
+    try testing.expectEqual(480000 * 4, drive.pcm.len);
+    for ([_]usize{ 0, 164000, 328000 }, 0..) |start, i| {
+        const wave = try drive.window(@intCast(i), shape);
+        defer _ = mlx.mlx_array_free(wave);
+        const data = mlx.mlx_array_data_float32(wave).?[0 .. 2 * 165600];
+        const count = @min(165333, 480000 - start);
+        for (0..2) |ch| {
+            const plane = data[ch * 165600 ..][0..165600];
+            for (0..count) |j| if (plane[j] != drive.stereo[2 * (start + j) + ch]) return error.BadWindow;
+            try testing.expect(std.mem.allEqual(f32, plane[count..], 0));
+        }
+    }
 }

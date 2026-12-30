@@ -3824,8 +3824,10 @@ pub const RefMedia = struct {
 
 pub const GenRequest = struct {
     driving_audio: ?mlx.mlx_array = null,
-    /// FL2VA target [2*T,C], borrowed. The caller keeps the original waveform for muxing.
-    fixed_audio_rows: ?mlx.mlx_array = null,
+    /// One borrowed FL2VA target [2*T,C] per window. Playback stays on the recording clock.
+    fixed_audio_rows: []const mlx.mlx_array = &.{},
+    chain_prompts: []const []const u8 = &.{},
+    chain_total_frames: ?u32 = null,
     motions: []const []const u8 = &.{},
     motion_starts: []const u32 = &.{0},
     condition_key: ?[32]u8 = null,
@@ -4352,9 +4354,17 @@ pub fn generate(
     defer if (req.resident) |r| {
         r.in_use = false;
     };
-    if (req.fixed_audio_rows) |rows| {
-        if (req.init != null or req.chain_windows != 1 or req.pdd != null or req.geometry.two_time != null or req.turbo or req.motions.len != 0 or req.supports_refs) return error.UnsupportedDrivingAudio;
-        if (!std.mem.eql(c_int, mlx.getShape(rows), &.{ @intCast(2 * temporalShape(req.frames).audio_t), @intCast(req.geometry.dit.audio_latents_dim) })) return error.BadAudioShape;
+    if (req.chain_total_frames != null or req.chain_prompts.len != 0) {
+        if (req.chain_windows < 2 or req.fixed_audio_rows.len == 0) return error.UnsupportedDrivingAudio;
+        if (req.chain_prompts.len != 0 and req.chain_prompts.len != req.chain_windows) return error.UnsupportedDrivingAudio;
+        const frames = temporalShape(req.frames).frame_count;
+        if (req.chain_total_frames) |total| {
+            if (total <= chainDeliveredFrames(req.chain_windows - 1, frames) or total > chainDeliveredFrames(req.chain_windows, frames)) return error.UnsupportedDrivingAudio;
+        }
+    }
+    if (req.fixed_audio_rows.len != 0) {
+        if (req.init != null or req.chain_windows != req.fixed_audio_rows.len or req.pdd != null or req.geometry.two_time != null or req.turbo or req.motions.len != 0 or req.supports_refs) return error.UnsupportedDrivingAudio;
+        for (req.fixed_audio_rows) |rows| if (!std.mem.eql(c_int, mlx.getShape(rows), &.{ @intCast(2 * temporalShape(req.frames).audio_t), @intCast(req.geometry.dit.audio_latents_dim) })) return error.BadAudioShape;
     }
     // Audio rows left at pure noise would run from init_step with a mid-schedule audio timestep.
     if (req.init) |ic| if (ic.waveform == null and paths.audio_vae != null) return error.InitClipNoSoundtrack;
@@ -4722,7 +4732,7 @@ fn generateOne(
         });
     }
 
-    const fixed = req.fixed_audio_rows != null;
+    const fixed = req.fixed_audio_rows.len != 0;
     if (progress) |p| p.emit("Encoding prompt", 0, req.steps);
 
     // ── 2. presentation: "<Picture i>: " + vision block per keyframe, then the
@@ -4876,7 +4886,7 @@ fn generateOne(
     const vpatch: c_int = @intCast(req.geometry.dit.videoPatchDim());
     var video_x = try randomNormal(&[_]c_int{ n_video_rows, vpatch }, req.seed, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(video_x);
-    var audio_x = if (req.fixed_audio_rows) |rows| try astype(rows, .float32, s) else try randomNormal(&[_]c_int{ n_audio_rows, @intCast(req.geometry.dit.audio_latents_dim) }, req.seed +% 1, mlx.mlx_dtype.float32, s);
+    var audio_x = if (fixed) try astype(req.fixed_audio_rows[0], .float32, s) else try randomNormal(&[_]c_int{ n_audio_rows, @intCast(req.geometry.dit.audio_latents_dim) }, req.seed +% 1, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(audio_x);
 
     const max_t: f64 = if (req.pdd) |p| p.max_t else 1.0;
@@ -5518,6 +5528,7 @@ const ChainProgress = struct {
             .ctx = self,
             .cb = cb,
             .cancelled_cb = cancelledCb,
+            .yields = self.inner.yields,
             .preview_cb = if (self.inner.preview_cb != null) previewCb else null,
             .preview_opts = self.inner.preview_opts,
         };
@@ -5601,6 +5612,11 @@ fn generateChain(
 
         var wreq = req;
         wreq.chain_windows = 1;
+        if (req.fixed_audio_rows.len > 0) {
+            if (progress) |p| if (p.boundary()) return error.Cancelled;
+            wreq.fixed_audio_rows = req.fixed_audio_rows[w..][0..1];
+            if (req.chain_prompts.len != 0) wreq.prompt = req.chain_prompts[w];
+        }
         // Window 0 must reproduce the single-window generation exactly (same
         // seed); later windows shift by 2 because generateOne draws seed and
         // seed+1 (video/audio).
@@ -5675,7 +5691,11 @@ fn generateChain(
             rp = null;
             break :blk p;
         } else blk: {
-            const sl = try sliceFrames(rp.?, 1, rframes, s);
+            const end = if (w + 1 == n and req.chain_total_frames != null)
+                rframes - @as(c_int, @intCast(chainDeliveredFrames(n, res.frame_count) - req.chain_total_frames.?))
+            else
+                rframes;
+            const sl = try sliceFrames(rp.?, 1, end, s);
             errdefer _ = mlx.mlx_array_free(sl);
             try mlx.check(mlx.mlx_array_eval(sl));
             _ = mlx.mlx_array_free(rp.?);
@@ -5712,7 +5732,7 @@ fn generateChain(
     _ = mlx.mlx_clear_cache();
 
     const pshape = mlx.getShape(joined);
-    log.info("[minimax-h3] chain joined: {d} windows -> {d} frames, audio {s}\n", .{ n, pshape[2], if (audio_joined != null) "cross-faded" else "absent" });
+    log.info("[minimax-h3] chain joined: {d} windows -> {d} frames, audio {s}\n", .{ n, pshape[2], if (req.fixed_audio_rows.len != 0) "recorded" else if (audio_joined != null) "cross-faded" else "absent" });
     return .{
         .pixels = joined,
         .audio_latent = final_latent orelse return error.ChainNoWindows,

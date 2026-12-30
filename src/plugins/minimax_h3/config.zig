@@ -301,8 +301,10 @@ pub fn billedEncodeLift(video_vae: u64, held: u64, m: *const abi.Machine) u64 {
 }
 
 /// Stereo f32 encoder, six full-rate 64-channel buffers plus the upload and PCM copies.
-pub fn drivingBytes(frames: u32) u64 {
-    return (128 << 20) + @as(u64, h3.temporalShape(frames).audio_t) * 800 * 2 * 64 * 4 * 6;
+pub fn drivingBytes(frames: u32, windows: u32, width: u32, height: u32) u64 {
+    // During the join, the retained float planes and their contiguous replacement coexist.
+    const join = if (windows > 1) @as(u64, @min(windows, 3)) * @min(h3.temporalShape(frames).frame_count, 124) *| width *| height *| 3 *| 8 else 0;
+    return join +| ((128 << 20) + @as(u64, h3.temporalShape(frames).audio_t) * 800 * 2 * 64 * 4 * 6);
 }
 
 pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
@@ -312,7 +314,7 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
         var why: abi.Verdict = undefined;
         const json = dir.readFile("config.json", &cfg, &why) orelse return 0;
         if (!declaresTask(std.heap.page_allocator, json, "fl2va")) return 0;
-        return billLoad(dir, m) + drivingBytes(c.frames);
+        return billLoad(dir, m) +| drivingBytes(c.frames, c.windows, c.width, c.height);
     }
     const held = encodeHeldBytes(c.width, c.height, h3.temporalShape(c.frames).frame_count);
     const vae = dir.fileBytes("video_vae.safetensors");
@@ -391,7 +393,7 @@ pub fn plan(in: PlanIn) Plan {
     };
 }
 
-const EncodeCanvas = struct { driving: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
+const EncodeCanvas = struct { windows: u32 = 1, driving: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
 
 /// Read the requested encode geometry without copying uploaded media.
 fn encodeCanvas(body: []const u8) ?EncodeCanvas {
@@ -406,7 +408,7 @@ fn encodeCanvas(body: []const u8) ?EncodeCanvas {
             .string => |k| k,
             else => break,
         };
-        const field: ?*u32 = if (std.mem.eql(u8, key, "width")) &c.width else if (std.mem.eql(u8, key, "height")) &c.height else if (std.mem.eql(u8, key, "num_frames")) &c.frames else null;
+        const field: ?*u32 = if (std.mem.eql(u8, key, "width")) &c.width else if (std.mem.eql(u8, key, "height")) &c.height else if (std.mem.eql(u8, key, "num_frames")) &c.frames else if (std.mem.eql(u8, key, "chain_windows")) &c.windows else null;
         if (field) |f| {
             switch (sc.next() catch return null) {
                 .number => |n| f.* = std.fmt.parseInt(u32, n, 10) catch f.*,
@@ -809,6 +811,8 @@ test "minimax_h3 driving_audio: admission prices the stereo encoder only on FL2V
     const d = mem.packDir();
     const small = billRequest(&d, &.{}, .of("{\"driving_audio\":\"AAAA\",\"num_frames\":56}"));
     const large = billRequest(&d, &.{}, .of("{\"num_frames\":124,\"driving_audio\":\"AAAA\"}"));
+    const chain = billRequest(&d, &.{}, .of("{\"num_frames\":124,\"driving_audio\":\"AAAA\",\"chain_windows\":3,\"width\":1024,\"height\":576}"));
+    try std.testing.expect(chain >= large + 360 * 1024 * 576 * 3 * 4);
     try std.testing.expect(small >= 2 * 74400 * 64 * 4 and large > small);
     const avatar: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"refa2v\"]}" }} };
     const realita = avatar.packDir();

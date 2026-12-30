@@ -273,15 +273,17 @@ def events(r):
         if line.startswith(b"data: "):
             yield json.loads(line[6:])
 
-before = log.stat().st_size
-with post(stream=True) as r:
-    assert any(e.get("stage") == "Generating" and e["step"] == 1 for e in events(r))
-for _ in range(120):
-    if b"job cancelled: the client left" in log.read_bytes()[before:]:
-        break
-    time.sleep(1)
-else:
+def disconnect(stage, step, **extra):
+    before = log.stat().st_size
+    with post(stream=True, **extra) as r:
+        assert any(e.get("stage") == stage and e["step"] == step for e in events(r))
+    for _ in range(120):
+        if b"job cancelled: the client left" in log.read_bytes()[before:]:
+            return
+        time.sleep(1)
     raise AssertionError("H3 ignored the disconnect")
+
+disconnect("Generating", 1)
 with post(stream=True) as r:
     d = next(e for e in events(r) if e["type"] == "complete")
 assert (d["format"], d["frames"], d["width"], d["height"], d["fps"]) == ("rgb8", 5, 256, 256, 24)
@@ -299,6 +301,34 @@ assert base64.b64decode(other["audio_data"]) == struct.pack("<hh", 8192, 8192) *
 pixels = base64.b64decode(other["data"])
 assert len(pixels) == 5 * 256 * 256 * 3 and pixels != base64.b64decode(d["data"])
 print("PASS: changing only the recording changes RGB and returns padded 24 kHz mono as 32 kHz stereo")
+
+# Only the last window hears the changed samples. Neither join may move or crossfade the master.
+chain = dict(chain_windows=3, chain_total_frames=12, last_frame_image=None,
+             chain_prompts=["two fields", "they move", "they stop"])
+for change in [dict(chain_total_frames=9), dict(chain_total_frames=14), dict(chain_prompts=["one"]),
+               dict(chain_prompts=["one", " ", "three"]), dict(last_frame_image=image)]:
+    with post(**{**chain, **change}) as r:
+        assert r.status == 400 and b"chain_" in r.read(512)
+disconnect("Window 2/3: Generating", 3, **chain, driving_audio=recording(bytes(16000 * 4)))
+
+def take(tail):
+    track = bytes(12000 * 4) + struct.pack("<hh", tail, -tail) * 4000
+    with post(**chain, driving_audio=recording(track), stream=True) as r:
+        seen = set()
+        for event in events(r):
+            if event["type"] == "complete":
+                assert seen == {1, 2, 3} and event["frames"] == 12
+                assert base64.b64decode(event["audio_data"]) == track
+                rgb = base64.b64decode(event["data"])
+                assert len(rgb) == 12 * 256 * 256 * 3
+                return rgb
+            if event.get("stage", "").endswith(": Generating"):
+                seen.add(int(event["stage"].split()[1].split("/")[0]))
+    raise AssertionError("chain had no completion")
+quiet, loud = take(0), take(16000)
+join = 9 * 256 * 256 * 3
+assert quiet[:join] == loud[:join] and quiet[join:] != loud[join:]
+print("PASS: driven three-window trim, prompts, exact PCM and isolated last-window change")
 PY
 [ $? -eq 0 ] || rc=1
 python3 -c "import json,sys;json.dump({'prompt':'a static abstract scene of two solid color fields','num_frames':5,'width':256,'height':256,'steps':12,'seed':3,'fast':False,'first_frame_image':sys.argv[1]}, open('/tmp/test_h3_fl2va_req.json','w'))" "$B64"
