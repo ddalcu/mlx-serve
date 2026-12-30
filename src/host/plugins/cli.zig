@@ -16,7 +16,7 @@ const model_abi = @import("../../abi/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const engine_abi = @import("../../abi/engine.zig");
 const sdk_plugin = @import("../../sdk/plugin.zig");
-const json_text = @import("../../sdk/util/json_text.zig");
+const OutsideBlocks = @import("../../sdk/quant/block.zig").OutsideBlocks;
 const FsPackDir = @import("../registry/pack_dir.zig").FsPackDir;
 
 const Allocator = std.mem.Allocator;
@@ -327,11 +327,8 @@ fn checkQuantPack(a: Allocator, t: *const quant_abi.QuantTable, cfg: []const u8,
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const aa = arena.allocator();
-    const root = json_text.parseValue(aa, cfg) catch return error.NotClaimed;
-    if (root != .object) return error.NotClaimed;
-    for ([_][]const u8{ "quantization_config", "quantization" }) |key| {
-        const value = root.object.get(key) orelse continue;
-        const block = try std.json.Stringify.valueAlloc(aa, value, .{});
+    var blocks = OutsideBlocks.init(aa, cfg) orelse return error.NotClaimed;
+    while (try blocks.next(aa)) |block| {
         const claim = t.claims(.of(block), .of(cfg));
         if (claim == .no) continue;
         const v = t.validate(.of(block), .of(cfg), pd);

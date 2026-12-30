@@ -183,6 +183,10 @@ test "kit examples: a quant plugin's pack is claimed and validated" {
     try inst.tmp.dir.writeFile(testing.io, .{ .sub_path = "quant-pack/config.json", .data = good });
     try testing.expectEqualStrings("claimed (by_type), validated the quantization block", try cli.checkPack(testing.io, a, p, pack));
 
+    const fallback = "{\"quantization_config\":{\"mode\":\"other\"},\"quantization\":{\"mode\":\"_example_quant\",\"bits\":4,\"group_size\":64}}";
+    try inst.tmp.dir.writeFile(testing.io, .{ .sub_path = "quant-pack/config.json", .data = fallback });
+    try testing.expectEqualStrings("claimed (by_type), validated the quantization block", try cli.checkPack(testing.io, a, p, pack));
+
     const invalid = "{\"model_type\":\"deepseek_v41\",\"quantization_config\":{\"mode\":\"_example_quant\",\"bits\":3,\"group_size\":64}}";
     try inst.tmp.dir.writeFile(testing.io, .{ .sub_path = "quant-pack/config.json", .data = invalid });
     try testing.expectError(error.ValidateRefused, cli.checkPack(testing.io, a, p, pack));
