@@ -19,6 +19,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
 const io_util = @import("../../sdk/util/io_util.zig");
 const nowMs = io_util.nowMs;
+const Stopwatch = io_util.Stopwatch;
 const testing = std.testing;
 const http_server = @import("../http/server.zig");
 
@@ -173,6 +174,7 @@ pub fn handleAnthropicStreaming(
     /// tokenize_ns from the parent handler, for the `timings` extension on message_delta.
     tokenize_ns: u64,
 ) !void {
+    var timer = Stopwatch.init(stream.io);
     // Vision-array ownership: held by this handler on entry, transfers to
     // the slot on submit (slot.deinit frees). Nulled before transfer.
     var ve_local = vision_embeddings;
@@ -479,10 +481,11 @@ pub fn handleAnthropicStreaming(
         try sendAnthropicEvent(stream, "message_stop", "{\"type\":\"message_stop\"}");
     }
 
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
     var perf_buf: [160]u8 = undefined;
     const perf = formatPerfBracket(&perf_buf, ts.prompt_tokens, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns);
-    log.info("  <- {d}+{d} tokens streamed [{s}] [{s}]\n", .{
-        total_prompt, ts.completion_tokens, perf, stop_reason,
+    log.info("  <- {d}+{d} tokens streamed ({d}ms) [{s}] [{s}]\n", .{
+        total_prompt, ts.completion_tokens, elapsed_ms, perf, stop_reason,
     });
 }
 
