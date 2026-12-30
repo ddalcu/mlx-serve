@@ -226,7 +226,7 @@ fn planarSized(pcm: []const f32, driving_frames: ?usize) !A {
 }
 
 /// Every `stride`-th frame at `th`x`tw`: `[1,3,T,H,W]` for the VAE (`cat_axis` 2) or `[n,3,H,W]` for the tower (0).
-fn videoFrames(frames: []const []u8, th: u32, tw: u32, stride: u32, cat_axis: c_int, s: mlx.mlx_stream) !?A {
+fn videoFrames(frames: []const []u8, th: u32, tw: u32, stride: u32, cat_axis: c_int, s: mlx.mlx_stream, progress: ?*const abi.Progress) !?A {
     var g = ops.Graph.init(gpa, s);
     defer g.deinit();
     var parts: std.ArrayList(A) = .empty;
@@ -235,6 +235,7 @@ fn videoFrames(frames: []const []u8, th: u32, tw: u32, stride: u32, cat_axis: c_
     while (i < frames.len) : (i += stride) {
         const f = g.adopt(pm1Frame(frames[i], th, tw, .bfloat16, s) orelse return null) catch return null;
         try parts.append(gpa, if (cat_axis == 2) f else try g.reshape(f, &.{ 1, 3, @intCast(th), @intCast(tw) }));
+        if (progress) |p| if (p.boundary(p.ctx)) return error.Cancelled;
     }
     if (parts.items.len == 0) return null;
     return g.escape(try g.concat(parts.items, cat_axis));
@@ -342,8 +343,8 @@ fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u3
             .video => {
                 const fr = videos.items[r.src_index];
                 const vfit = h3.h3v.fitCanvas(r.canvas.h, r.canvas.w);
-                media.pixels = try videoFrames(fr[0..r.frames], r.canvas.h, r.canvas.w, 1, 2, s) orelse return badRefVideo(req, r.src_index);
-                media.vision = try videoFrames(fr[0..r.frames], vfit.h, vfit.w, h3.qwenFrameStride(), 0, s) orelse return badRefVideo(req, r.src_index);
+                media.pixels = try videoFrames(fr[0..r.frames], r.canvas.h, r.canvas.w, 1, 2, s, null) orelse return badRefVideo(req, r.src_index);
+                media.vision = try videoFrames(fr[0..r.frames], vfit.h, vfit.w, h3.qwenFrameStride(), 0, s, null) orelse return badRefVideo(req, r.src_index);
                 if (tracks.items[r.src_index]) |pcm| media.waveform = try planar(pcm);
             },
             .audio => media.waveform = try planar(audios.items[r.src_index]),
@@ -369,6 +370,7 @@ const InitNeeds = struct {
     pdd: bool,
     chain_windows: u32,
     audio_vae: bool,
+    progress: ?*const abi.Progress = null,
 };
 
 /// The decoded `init_video`, owned until `deinit`.
@@ -477,9 +479,10 @@ fn initClip(req: *const abi.Request, b: *const job.Body, need: InitNeeds, s: mlx
         const sz = image_pixels.nativeSize(dst.*) orelse return req.refuseFmt(.unsupported, "an 'init_video' frame could not be decoded (PNG/JPEG expected)", "could not decode 'init_video'.frames[{d}] (PNG/JPEG expected)", .{i});
         if (sz.w != need.width or sz.h != need.height)
             return req.refuseFmt(.unsupported, "an 'init_video' frame is not the request's width x height", "'init_video'.frames[{d}] is {d}x{d}; every frame must be exactly {d}x{d} (the request's width x height)", .{ i, sz.w, sz.h, need.width, need.height });
+        if (need.progress) |p| if (p.boundary(p.ctx)) return error.Cancelled;
     }
 
-    out.pixels = try videoFrames(frames, need.height, need.width, 1, 2, s) orelse
+    out.pixels = try videoFrames(frames, need.height, need.width, 1, 2, s, need.progress) orelse
         return bad("an 'init_video' frame could not be decoded (PNG/JPEG expected)");
     return null;
 }
@@ -687,7 +690,11 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .pdd = student,
         .chain_windows = chain_windows,
         .audio_vae = dir.fileBytes("audio_vae.safetensors") > 0,
-    }, s, &init) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
+        .progress = if (b.flag("video_to_audio")) progress else null,
+    }, s, &init) catch |err| return switch (err) {
+        error.Cancelled => job.client_left,
+        else => job.failure(err, "MiniMax-H3 generation failed"),
+    }) |v| return v;
     if (init.freeze_video) {
         // FL2VA also conditions on the first picture at the usual keyframe timestep.
         const first = h3.sliceFrames(init.pixels.?, 0, 1, s) catch |err| return job.failure(err, "could not extract the first frame");
@@ -1740,4 +1747,38 @@ test "minimax_h3 video_to_audio caps decoded input separately from the response"
     try testing.expect(fitsSoundtrack(source, 207));
     try testing.expect(!fitsSoundtrack(video_out.rgbBytes(124, 4096, 2304), 207));
     try testing.expect(!fitsSoundtrack(source, std.math.maxInt(u32)));
+}
+
+test "minimax_h3 video_to_audio stops during frame upload, image decode and encoding before denoising" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fx = try EncoderPackRoot.conformanceFixture(a);
+    fx.files = try std.mem.concat(a, sdk.fixture.File, &.{ fx.files, &.{.{ .name = "audio_vae.safetensors", .bytes = "unused" }} });
+    var pack = try MediaPack.openFixture(a, fx);
+    defer pack.close();
+    const body = try std.fmt.allocPrint(a, "{{\"prompt\":\"wind\",\"video_to_audio\":true,\"width\":32,\"height\":32,\"num_frames\":5,\"steps\":2,\"init_video\":{{\"frames\":{s}}}}}", .{try testFrames(a, 5, 32, 32)});
+    const Client = struct {
+        remaining: u32,
+        reported: bool = false,
+        fn report(ctx: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {
+            const c: *@This() = @ptrCast(@alignCast(ctx.?));
+            c.reported = true;
+        }
+        fn boundary(ctx: ?*anyopaque) callconv(.c) bool {
+            const c: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (c.remaining == 0) return true;
+            c.remaining -= 1;
+            return false;
+        }
+    };
+    for ([_]u32{ 1, 6 }) |n| {
+        var client = Client{ .remaining = n };
+        const outcome = try pack.runWithProgress(body, &.{}, &.{ .ctx = &client, .report = Client.report, .boundary = Client.boundary });
+        try testing.expect(outcome == .refused and !client.reported);
+        try testing.expectEqualStrings("the client left", outcome.refused.why.slice());
+    }
+    try pack.expectLeaves(body, &.{}, "Encoding first frame", 0);
+    try pack.expectLeaves(body, &.{}, "Encoding source video", 0);
+    try pack.expectLeaves(body, &.{}, "Encoding prompt", 0);
 }

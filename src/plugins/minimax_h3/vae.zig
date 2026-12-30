@@ -36,6 +36,7 @@ const MfLinear = @import("../mage_flow/mage_flow.zig").MfLinear;
 const geometry = @import("geometry.zig");
 pub const DecCfg = geometry.DecCfg;
 const preview = @import("../../sdk/media/preview.zig");
+const Progress = @import("../../sdk/media/progress.zig").Progress;
 
 const Weights = model_mod.Weights;
 const S = mlx.mlx_stream;
@@ -1881,6 +1882,10 @@ pub const Encoder = struct {
     /// count to 17k+5 gets exactly `5k+2` latent frames back. MLX's pool is
     /// lifted to `pool_lift` while it runs (`config.plan` sizes it).
     pub fn encodeVideo(self: *const Encoder, pixels: mlx.mlx_array, pool_lift: u64, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+        return self.encodeVideoProgress(pixels, pool_lift, alloc, s, null);
+    }
+
+    pub fn encodeVideoProgress(self: *const Encoder, pixels: mlx.mlx_array, pool_lift: u64, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
         const lift = pool.Cap.raise(pool_lift);
         defer lift.restore();
         const pshp = mlx.getShape(pixels);
@@ -1891,9 +1896,9 @@ pub const Encoder = struct {
         defer _ = mlx.mlx_array_free(nthwc);
 
         const moments = if (pt == 1)
-            try self.adaptiveEncode(nthwc, ph, pw, alloc, s)
+            try self.adaptiveEncode(nthwc, ph, pw, alloc, s, progress)
         else
-            try self.encodeTemporal(nthwc, pt, ph, pw, alloc, s);
+            try self.encodeTemporal(nthwc, pt, ph, pw, alloc, s, progress);
         defer _ = mlx.mlx_array_free(moments);
 
         // mean = first 24 channels; normalize by the latent statistics.
@@ -1919,7 +1924,7 @@ pub const Encoder = struct {
         if (pshp[2] != 1) return error.NotAnImage;
         const nthwc = try encoderInput(pixels, s);
         defer _ = mlx.mlx_array_free(nthwc);
-        return self.adaptiveEncode(nthwc, @intCast(pshp[3]), @intCast(pshp[4]), alloc, s);
+        return self.adaptiveEncode(nthwc, @intCast(pshp[3]), @intCast(pshp[4]), alloc, s, null);
     }
 
     /// `(z - latents_mean) / latents_std` per channel, [1, 24, T, H, W].
@@ -1960,16 +1965,19 @@ pub const Encoder = struct {
     }
 
     /// Single pass or spatially tiled, per the reference's `_adaptive_encode`.
-    fn adaptiveEncode(self: *const Encoder, x: mlx.mlx_array, ph: u32, pw: u32, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
-        if (fitsSingleTile(ph) and fitsSingleTile(pw)) return self.encodeMoments(x, s);
-        return self.encodeTiled(x, alloc, s);
+    fn adaptiveEncode(self: *const Encoder, x: mlx.mlx_array, ph: u32, pw: u32, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
+        if (!fitsSingleTile(ph) or !fitsSingleTile(pw)) return self.encodeTiled(x, alloc, s, progress);
+        const moments = try self.encodeMoments(x, s);
+        errdefer _ = mlx.mlx_array_free(moments);
+        if (progress) |p| if (p.boundary()) return error.Cancelled;
+        return moments;
     }
 
     /// The reference's `encode_temporal`. The 17-frame clip is what the VAE was
     /// TRAINED on, so encoding a long video in one pass is not an optimization
     /// that was skipped — it is a different (wrong) computation. The tail is
     /// repeat-padded with the LAST frame, never zero-padded or truncated.
-    fn encodeTemporal(self: *const Encoder, x: mlx.mlx_array, pt: u32, ph: u32, pw: u32, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+    fn encodeTemporal(self: *const Encoder, x: mlx.mlx_array, pt: u32, ph: u32, pw: u32, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
         var padded = try contig(x, s);
         defer _ = mlx.mlx_array_free(padded);
         const rem = pt % CLIP_LENGTH;
@@ -1999,7 +2007,7 @@ pub const Encoder = struct {
             const lo: c_int = @intCast(i * CLIP_LENGTH);
             const clip = try sliceAxis(padded, 1, lo, lo + @as(c_int, @intCast(CLIP_LENGTH)), s);
             defer _ = mlx.mlx_array_free(clip);
-            outs[i] = try self.adaptiveEncode(clip, ph, pw, alloc, s);
+            outs[i] = try self.adaptiveEncode(clip, ph, pw, alloc, s, progress);
             built += 1;
         }
         const cat = if (chunks == 1) try contig(outs[0], s) else try concat(outs, 2, s);
@@ -2012,7 +2020,7 @@ pub const Encoder = struct {
 
     /// Reference `tiled_encode`: encode raw pixel tiles, blend each against its
     /// RAW up/left neighbour at LATENT granularity, trim, assemble.
-    fn encodeTiled(self: *const Encoder, nhwc: mlx.mlx_array, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+    fn encodeTiled(self: *const Encoder, nhwc: mlx.mlx_array, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
         const shp = mlx.getShape(nhwc);
         const ph: u32 = @intCast(shp[2]);
         const pw: u32 = @intCast(shp[3]);
@@ -2038,6 +2046,7 @@ pub const Encoder = struct {
                 defer _ = mlx.mlx_array_free(tile);
                 raw[i * nx + j] = try self.encodeMoments(tile, s);
                 built += 1;
+                if (progress) |p| if (p.boundary()) return error.Cancelled;
             }
         }
 
