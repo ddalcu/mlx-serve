@@ -68,8 +68,7 @@ const Mono = struct { samples: []const f32, rate: u32 };
 
 /// Arena-backed. Downmix before computing a new sampling grid.
 fn downmix(a: std.mem.Allocator, bytes: []const u8) !Mono {
-    const audio = try wav.decode(a, bytes);
-    if (audio.pcm.len % audio.channels != 0) return error.BadWav;
+    const audio = try wav.decodeComplete(a, bytes);
     const n = audio.pcm.len / audio.channels;
     if (n > config.max_seconds * audio.sample_rate or n * 16000 < 720 * audio.sample_rate) return error.InvalidDuration;
     const mono = audio.pcm[0..n];
@@ -220,6 +219,30 @@ test "voice_assessment: stereo is averaged before resampling, and clips outside 
     const too_long = try a.alloc(f32, config.max_seconds * 16000 + 1);
     @memset(too_long, 0);
     try testing.expectError(error.InvalidDuration, prepare(a, try wav.encodePcm16Mono(a, too_long, 16000), null));
+}
+
+test "voice_assessment: stereo downmix and conversion preserve phase across worker blocks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u32{ 16000, 24000, 32000, 44100, 48000 }) |rate| {
+        const stereo = try a.alloc(f32, 2 * (rate / 5));
+        for (0..stereo.len / 2) |i| {
+            const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(rate));
+            const tone: f32 = @floatCast(0.5 * @sin(2 * std.math.pi * 440 * t));
+            stereo[2 * i] = tone;
+            stereo[2 * i + 1] = if (i < rate / 10) -tone else 0;
+        }
+        const bytes = try wav.encodePcm16(a, stereo, rate, 2);
+        try testing.expectError(error.BadWav, prepare(a, bytes[0 .. bytes.len - 4], null));
+        const mono = try prepare(a, bytes, null);
+        try testing.expectEqual(3200, mono.len);
+        for (mono[100..1500]) |x| try testing.expectApproxEqAbs(@as(f32, 0), x, 1e-4);
+        for (mono[1700..3100], 1700..) |x, i| {
+            const expected = 0.25 * @sin(2 * std.math.pi * 440 * @as(f64, @floatFromInt(i)) / 16000);
+            try testing.expectApproxEqAbs(expected, @as(f64, x), 1e-4);
+        }
+    }
 }
 
 test "voice_assessment: finite scores keep model order, invalid network output never serializes" {

@@ -240,9 +240,9 @@ Add `&motion_model=<id>` for the listener's motion from a [motion model](#live-m
 |---|---|
 | `zealerx/campplus-mlx` | `embedding`, an array of 192 floats. Normalize each vector to unit length for cosine similarity. |
 | `zealerx/emotion2vec_plus_large-mlx` | `scores`, the probabilities for the nine labels in the pack, including `中立/neutral` and `<unk>`. |
-| `zealerx/UTMOS22-strong-mlx` | `mos`, the predicted mean opinion score on a 1–5 scale. |
+| `zealerx/UTMOS22-strong-mlx` | `mos`, the raw predicted mean opinion score on a 1–5 scale, without clipping. |
 
-Send a WAV of 45 ms to 30 seconds, encoded as 16-bit or 24-bit PCM or float32, with up to
+Send a complete RIFF/WAVE file of 45 ms to 30 seconds, encoded as 16-bit or 24-bit PCM or float32, with up to
 32 MiB of base64. The server averages channels and resamples to 16 kHz. Use mono 16 kHz
 for reproducible comparisons across resamplers. Streaming is unsupported.
 

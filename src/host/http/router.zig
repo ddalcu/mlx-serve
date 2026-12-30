@@ -2068,10 +2068,23 @@ test "behind a reverse proxy on this machine a client is not local: --api-key is
     }
 }
 
-test "voice_assessment: no clip or a streaming request is refused before a model load" {
+test "voice_assessment: missing, truncated and streaming requests are refused before a model load" {
     const path = "/v1/audio/assessments";
-    const header = "UklGRsQFAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YaAFAAAA";
-    for ([_][]const u8{ "{}", "{\"audio\":false}", "{\"audio\":\"\"}", "{\"audio\":\"YQ==\"}", "{\"audio\":\"" ++ header ++ "\",\"stream\":true}" }) |body|
-        try std.testing.expect(bodyRejectReason(std.testing.allocator, path, body) != null);
-    try std.testing.expect(bodyRejectReason(std.testing.allocator, path, "{\"audio\":\"" ++ header ++ "\"}") == null);
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "{}", "{\"audio\":false}", "{\"audio\":\"\"}", "{\"audio\":\"YQ==\"}" }) |body|
+        try std.testing.expect(bodyRejectReason(a, path, body) != null);
+    const pcm: [720]f32 = @splat(0);
+    const wav = try @import("../../sdk/media/wav.zig").encodePcm16Mono(a, &pcm, 16000);
+    defer a.free(wav);
+    const enc = std.base64.standard.Encoder;
+    const buf = try a.alloc(u8, enc.calcSize(wav.len));
+    defer a.free(buf);
+    for ([_]usize{ wav.len, wav.len - 1, wav.len - 2 }) |len| {
+        const audio = enc.encode(buf[0..enc.calcSize(len)], wav[0..len]);
+        for ([_]bool{ false, true }) |stream| {
+            const body = try std.json.Stringify.valueAlloc(a, .{ .audio = audio, .stream = stream }, .{});
+            defer a.free(body);
+            try std.testing.expectEqual(stream or len != wav.len, bodyRejectReason(a, path, body) != null);
+        }
+    }
 }

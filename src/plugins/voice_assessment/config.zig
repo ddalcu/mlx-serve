@@ -67,7 +67,9 @@ pub const max_seconds = 30;
 /// Above the resident weights: 30 s makes 96k x 512 float samples at the first convolution,
 /// and up to 16 x 1510 x 1510 attention biases in the encoder.
 pub fn billRequest(dir: *const abi.PackDir, _: *const abi.Machine, _: abi.Str) callconv(.c) u64 {
-    return if (identify(dir) == .campplus) 1 << 30 else 2 << 30;
+    const kind = identify(dir) orelse return 0;
+    const scratch: u64 = if (kind == .campplus) 1 << 30 else 2 << 30;
+    return dir.fileBytes(kind.file()) +| scratch;
 }
 
 test "voice_assessment: a config and only its own completed sidecar claim a pack" {
@@ -84,7 +86,9 @@ test "voice_assessment: a config and only its own completed sidecar claim a pack
             const mem: fixtures.MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = item.cfg }, .{ .name = other.kind.file(), .bytes = "weights" } } };
             const dir = mem.packDir();
             try std.testing.expectEqual(if (item.kind == other.kind) item.kind else null, identify(&dir));
-            if (item.kind == other.kind) try std.testing.expect(billRequest(&dir, &.{}, .of("{}")) >= 1 << 30);
+            const scratch: u64 = if (item.kind == .campplus) 1 << 30 else 2 << 30;
+            const peak = if (item.kind == other.kind) scratch + "weights".len else 0;
+            try std.testing.expectEqual(peak, billRequest(&dir, &.{}, .of("{}")));
         }
     }
 }
@@ -97,5 +101,5 @@ test "voice_assessment: unrelated CAM++ file cannot reduce a transformer bill" {
     } };
     const dir = mem.packDir();
     try std.testing.expectEqual(Kind.utmos, identify(&dir));
-    try std.testing.expectEqual(@as(u64, 2 << 30), billRequest(&dir, &.{}, .of("{}")));
+    try std.testing.expectEqual(@as(u64, (2 << 30) + "utmos".len), billRequest(&dir, &.{}, .of("{}")));
 }

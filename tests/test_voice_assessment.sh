@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise each available speech-mlx pack with its release weights and frozen reference scores.
-# Set SPEECH_MLX_PYTHON to the speech-mlx interpreter to add multi-segment and odd/even reference checks.
+# Set SPEECH_MLX_PYTHON to the speech-mlx interpreter to add multi-segment, odd/even and multirate stereo checks.
 # MLX_SERVE_MODEL_ROOTS=<directory containing zealerx/...> ./tests/test_voice_assessment.sh [port]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -85,13 +85,14 @@ def unpack(result, key, reference):
 
 # One second of deterministic broadband PCM at a rate that exercises the HQ resampler.
 audio = clip(24000)
+truncated = base64.b64encode(base64.b64decode(audio)[:-2]).decode()
 oracle = json.loads(pathlib.Path("src/plugins/voice_assessment/fixtures/assessments.json").read_text())
 for f in sorted(pathlib.Path(folder).iterdir()):
     name = "zealerx/" + f.name
     row = rows()[name]
     assert row["modality"] == "assessment", row
     req = {"model": name}
-    for bad in ({}, {"audio": "bad!"}, {"audio": "b29wcw=="}, {"audio": audio, "stream": True}):
+    for bad in ({}, {"audio": "bad!"}, {"audio": "b29wcw=="}, {"audio": truncated}, {"audio": audio, "stream": True}):
         assert "error" in post(dict(req, **bad), expected=400)
     assert rows()[name]["state"] == "unloaded", "invalid requests must not trigger a model load"
     key = {"campplus-mlx": "campplus", "emotion2vec_plus_large-mlx": "emotion2vec",
@@ -104,13 +105,22 @@ for f in sorted(pathlib.Path(folder).iterdir()):
     extended_scores = []
     for case in json.loads(pathlib.Path(extended).read_text()):
         ref = case[key]
-        predicted = unpack(post(dict(req, audio=clip(case["samples"], 16000))), key, ref)
+        rate = case.get("rate", 16000)
+        sample = case.get("audio") or clip(case["samples"], rate)
+        predicted = unpack(post(dict(req, audio=sample)), key, ref)
         expected = list(ref.values()) if key == "emotion2vec" else ref
         delta = max(abs(x - y) for x, y in zip(predicted, expected))
-        assert delta < 0.002, (name, case["samples"], delta)
-        print(f"PASS: {name} {case['samples']} samples, max error {delta:.7g}")
+        assert delta < 0.002, (name, rate, case["samples"], delta)
+        if key == "campplus":
+            dot = sum(a * b for a, b in zip(predicted, expected))
+            cosine = dot / (math.hypot(*predicted) * math.hypot(*expected))
+            assert cosine > 0.999, (name, rate, cosine)
         if key == "emotion2vec":
-            extended_scores.append((ref, dict(zip(ref, predicted))))
+            scores = dict(zip(ref, predicted))
+            assert max(scores, key=scores.get) == max(ref, key=ref.get), (rate, ref, scores)
+            if rate == 16000:
+                extended_scores.append((ref, scores))
+        print(f"PASS: {name} {case['samples']} samples at {rate} Hz, max error {delta:.7g}")
     if extended_scores:
         def change(scores, baseline):
             diffs = {k: v - baseline[k] for k, v in scores.items() if k.split("/")[-1] not in ("other", "<unk>")}
