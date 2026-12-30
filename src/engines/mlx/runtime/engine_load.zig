@@ -312,9 +312,16 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
         14 << 30
     else
         0;
+    const kv_format = served_mod.splashKvFormat(fam, params.config.kv_quant_override) orelse blk: {
+        log.warn("[splash] {s}: {s} has no 4-bit KV on Splash; keeping INT8\n", .{ params.model_dir, fam.name() });
+        params.config.kv_quant_override = null; // so the row reports what is held
+        break :blk "";
+    };
     const settings = try std.json.Stringify.valueAlloc(gpa, splash_engine.Settings{
         .drafter = draft_path,
         .search_roots = roots,
+        .kv_format = kv_format,
+        .activations = served_mod.splashActivations(params.config.int8_prefill_override),
         .ple_memory_bytes = ple_mem,
         .load_vision = params.load_vision,
     }, .{});

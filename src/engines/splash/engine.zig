@@ -16,7 +16,7 @@ pub const Settings = struct {
     drafter: ?[]const u8 = null,
     /// Model discovery directories searched for a family's DFlash2 draft beside `~/.mlx-serve/drafters/`.
     search_roots: []const []const u8 = &.{},
-    /// Optional `--kv-format` override (`"int8"`, `"bf16"`, `"nvfp4"`). Empty = Splash default (`int8`).
+    /// Optional `--kv-format` override (`"int8"`, `"bf16"`, `"nvfp4"`, `"q4_gs32_zpf16"`). Empty = Splash default (`int8`).
     kv_format: []const u8 = "",
     /// Optional `--activations` override (`"auto"` or `"bf16"`). Empty = Splash default (`auto`).
     activations: []const u8 = "",
@@ -1100,6 +1100,24 @@ test "splash process: it gets the decided context, the memory budget and no secr
         if (std.mem.eql(u8, name, "HOME")) home = true;
     }
     try testing.expect(home);
+}
+
+test "splash process: it gets the KV format and activations a model's settings chose, none by default" {
+    for ([_]bool{ false, true }) |chosen| {
+        var f: Fake = undefined;
+        try f.init("{}");
+        defer f.deinit();
+        var o = try std.json.parseFromSliceLeaky(Settings, f.arena.allocator(), f.settings, .{});
+        if (chosen) {
+            o.kv_format = "bf16";
+            o.activations = "bf16";
+        }
+        f.settings = try std.json.Stringify.valueAlloc(f.arena.allocator(), o, .{});
+        try f.open_(0, 0, TEST_LIMITS);
+        const line = try std.mem.join(f.arena.allocator(), " ", (try f.seen()).argv);
+        try testing.expectEqual(chosen, std.mem.endsWith(u8, line, "--kv-format bf16 --activations bf16"));
+        try testing.expectEqual(chosen, std.mem.indexOf(u8, line, "--kv-format") != null);
+    }
 }
 
 test "splash process: kept state is salted by the request's salt, not its workload key" {

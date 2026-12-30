@@ -51,6 +51,8 @@ curl http://localhost:11234/v1/responses \
 
 在 M3 及更新机型且 macOS 26.4+ 上，受支持系列（Qwen4-35B、Qwen3.8-27B、Qwen3.6-35B、Qwen3.5-122B、Muse-Glimmer 1.5）的模型，如果磁盘上有它的 DFlash2 草稿模型，就运行在 Splash 上。Splash 会用指明功能名称的 400 拒绝以下请求：JSON 模式与 JSON schema（`response_format`、Ollama `format`）、强制 `tool_choice`、`logprobs`、视频与音频输入，以及嵌入。要使用这些功能，请让模型运行在 MLX 上：在应用的模型设置中选择 `MLX (GPU)`（`model-settings.json` 中的 `"engine": "mlx"`），或用 `--no-splash` 启动服务器。
 
+模型自己的两项设置可以用 Splash 的速度换取精度，在该模型下次加载时生效。`"kv_quant": "off"` 让 KV 缓存保持 BF16，内存是默认 INT8 的两倍（`"4"` 为 4 位，仅限 Qwen4-35B 与 Muse-Glimmer 1.5）；该模型在 `/v1/models` 中的行用 `meta.kv_quant` 给出实际格式。`"int8_prefill": false` 让 M5 及更新机型在读取提示词时不再把激活值舍入为 INT8。启动参数 `--kv-quant` 对 Splash 无效。
+
 没有草稿模型时，模型运行在 MLX 上。如果加上草稿后 Splash 装得进这台 Mac 的内存（加载前检查会计入整个模型包和草稿，因此 Qwen4-35B oQ4e 需要 64 GB 的 Mac），那么对 Qwen4-35B、Qwen3.8-27B、Qwen3.6-35B 和 Muse-Glimmer 1.5，加载时日志会给出 `mlx-serve pull` 命令和草稿模型的许可证，该模型在 `/v1/models` 中的行带有 `splash_draft`（`repo`、`license`、`bytes`），应用会提示下载。不会擅自下载任何东西。草稿模型采用 Apache 2.0；Muse-Glimmer 的还受 Meta 的 Muse Glimmer 使用政策约束。
 
 ## Ollama API

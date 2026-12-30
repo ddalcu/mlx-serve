@@ -20,6 +20,7 @@
 - **Requests sent together** no longer fail or break each other's replies.
 - **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
 - **Sushi and engine plugins** count against `--max-resident-mem` too: loading one unloads idle models first instead of running out of GPU memory.
+- **A model's own `kv_quant` and `int8_prefill` settings now reach Splash**, which always used its INT8 defaults: `"kv_quant": "off"` keeps a BF16 KV cache and `"int8_prefill": false` reads prompts without INT8 rounding.
 - **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
 - **Chat model pickers no longer offer Qwen3-Embedding** and other MLX embedding packs, whether or not the server is running; they stay in My Models (#983).
 - **The app** counts tokens while a model thinks, and voice mode, the Models list and long replies hold up the window less.

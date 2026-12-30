@@ -408,7 +408,7 @@ pub fn renderModelEntry(
             if (mtp_loaded) "true" else "false",
             if (mtp_loaded or peekStubMeta(io, entry.path).has_mtp) "true" else "false",
             if (config.rowExactDecode()) "true" else "false",
-            if (entry.engine != null and entry.engine.?.kind == .splash) "8" else configuredKvQuantFor(config).wireName(),
+            if (entry.engine != null and entry.engine.?.kind == .splash) served.splashKvName(config.kv_quant_override) else configuredKvQuantFor(config).wireName(),
             gen_temp_str,
             gen_top_p_str,
             gen_top_k_str,
@@ -1896,6 +1896,12 @@ test "a model on an engine without a grammar or tool gate advertises neither" {
     const json = try renderModelEntry(a, io, &ready, null);
     defer a.free(json);
     try expectUnstructured(a, json);
+    // The row says what KV Splash holds: INT8, or what the model's own setting asked for.
+    try testing.expect(std.mem.indexOf(u8, json, "\"kv_quant\":\"8\"") != null);
+    config.kv_quant_override = .dense;
+    const bf16 = try renderModelEntry(a, io, &ready, null);
+    defer a.free(bf16);
+    try testing.expect(std.mem.indexOf(u8, bf16, "\"kv_quant\":\"off\"") != null);
 }
 
 test "an unloaded pack Splash would take advertises neither structured output nor a tool gate" {
