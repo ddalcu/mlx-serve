@@ -753,7 +753,10 @@ struct SearchFilesHandler: ToolHandler {
 // MARK: - List Files
 
 struct ListFilesHandler: ToolHandler {
+    static let defaultMaxVisited = 20_000
+
     var gate = FileToolSandboxGate()
+    var maxVisited = ListFilesHandler.defaultMaxVisited
 
     func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
         try gate.check(workingDirectory: workingDirectory)
@@ -768,6 +771,7 @@ struct ListFilesHandler: ToolHandler {
         }
 
         var entries: [String] = []
+        var hitVisitedLimit = false
 
         if recursive {
             guard let enumerator = fm.enumerator(atPath: fullPath) else {
@@ -775,9 +779,22 @@ struct ListFilesHandler: ToolHandler {
             }
             // If pattern has no path separators (e.g. "*.swift"), match filename only
             let matchFilenameOnly = pattern != nil && !pattern!.contains("/")
+            var visited = 0
             while let item = enumerator.nextObject() as? String {
+                try Task.checkCancellation()
+                visited += 1
+                if visited > maxVisited {
+                    hitVisitedLimit = true
+                    break
+                }
+                let name = (item as NSString).lastPathComponent
+                let isDir = (enumerator.fileAttributes?[.type] as? FileAttributeType) == .typeDirectory
+                if isDir && (name.hasPrefix(".") || FileSearcher.prunedDirectories.contains(name)) {
+                    enumerator.skipDescendants()
+                    continue
+                }
                 if let pattern {
-                    let target = matchFilenameOnly ? (item as NSString).lastPathComponent : item
+                    let target = matchFilenameOnly ? name : item
                     if matchesGlob(target, pattern: pattern) {
                         entries.append(item)
                     }
@@ -801,11 +818,20 @@ struct ListFilesHandler: ToolHandler {
         }
 
         if entries.isEmpty {
-            return "No files found in \(path)" + (pattern != nil ? " matching '\(pattern!)'" : "")
+            let matchNote = pattern != nil ? " matching '\(pattern!)'" : ""
+            let limitNote = hitVisitedLimit
+                ? " (stopped after scanning \(maxVisited) entries — narrow path or pattern)"
+                : ""
+            return "No files found in \(path)" + matchNote + limitNote
         }
         let result = entries.joined(separator: "\n")
-        let suffix = entries.count >= 200 ? "\n[... truncated at 200 entries]" : ""
-        return result + suffix
+        if entries.count >= 200 {
+            return result + "\n[... truncated at 200 entries]"
+        }
+        if hitVisitedLimit {
+            return result + "\n[... stopped after scanning \(maxVisited) entries — narrow path or pattern]"
+        }
+        return result
     }
 
     /// Simple glob matching supporting * and ** wildcards. Shared with

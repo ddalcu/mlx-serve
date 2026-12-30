@@ -219,6 +219,10 @@ final class ToolCallDisplayTests: XCTestCase {
         XCTAssertEqual(ToolCallDisplay.resultHeadline(
             toolName: "listFiles", result: entries + "\n[... truncated at 200 entries]"),
                        "200+ files found")
+        XCTAssertEqual(ToolCallDisplay.resultHeadline(
+            toolName: "listFiles",
+            result: "a.webp\n[... stopped after scanning 20000 entries — narrow path or pattern]"),
+                       "1+ files found")
         XCTAssertEqual(ToolCallDisplay.resultHeadline(toolName: "listFiles", result: "a.txt\nb.txt"),
                        "2 files found")
         XCTAssertEqual(ToolCallDisplay.resultHeadline(toolName: "listFiles",
