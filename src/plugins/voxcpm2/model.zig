@@ -18,7 +18,28 @@ const G = ops.Graph;
 pub const Options = struct { seed: u64 = 0, max_tokens: u32 = 600, steps: usize = 10 };
 
 const Hidden = struct { lm: A, res: A };
-const Sequence = struct { mu: A, patches: A };
+const Sequence = struct { mu: A, patches: A, truncated: bool };
+
+const Prompt = struct {
+    tokens: [1024]u32 = @splat(0),
+    flags: [1024]bool = @splat(false),
+    len: usize,
+
+    fn make(ids: []const u32, refs: usize) !Prompt {
+        const prefix = if (refs == 0) 0 else refs + 2;
+        const n = prefix + ids.len + 1;
+        if (n > 1024) return error.PromptTooLong;
+        var p = Prompt{ .len = n };
+        if (refs > 0) {
+            p.tokens[0] = 103;
+            @memset(p.flags[1 .. 1 + refs], true);
+            p.tokens[1 + refs] = 104;
+        }
+        @memcpy(p.tokens[prefix..][0..ids.len], ids);
+        p.tokens[n - 1] = 101;
+        return p;
+    }
+};
 
 pub const Network = struct {
     embed: Projection,
@@ -103,23 +124,13 @@ pub const Network = struct {
         var g = parent.scope();
         defer g.deinit();
         const refs: usize = if (reference) |x| @intCast(ops.shape(x)[0]) else 0;
-        const prefix = if (refs == 0) 0 else refs + 2;
-        const n = prefix + ids.len + 1;
-        if (n > 1024) return error.PromptTooLong;
-        var tokens: [1024]u32 = @splat(0);
-        var flags: [1024]bool = @splat(false);
-        if (refs > 0) {
-            tokens[0] = 103;
-            @memset(flags[1 .. 1 + refs], true);
-            tokens[1 + refs] = 104;
-        }
-        @memcpy(tokens[prefix..][0..ids.len], ids);
-        tokens[n - 1] = 101;
-        const text = try self.embed.lookup(&g, try g.fromSlice(u32, tokens[0..n], &.{ 1, @intCast(n) }));
+        const prompt = try Prompt.make(ids, refs);
+        const n = prompt.len;
+        const text = try self.embed.lookup(&g, try g.fromSlice(u32, prompt.tokens[0..n], &.{ 1, @intCast(n) }));
         // Keep the encoder batch identical to mlx-audio. Omitting masked rows
         // changes BF16 GEMM rounding in the audio rows consumed by the LM.
         const zeros = try g.zeros(ops.shape(text), .bfloat16);
-        const mask = try g.fromSlice(bool, flags[0..n], &.{ 1, @intCast(n), 1 });
+        const mask = try g.fromSlice(bool, prompt.flags[0..n], &.{ 1, @intCast(n), 1 });
         const audio = if (reference) |x| try g.where(mask, try self.encodePatches(&g, try g.padAxis(x, 0, 1, @intCast(ids.len + 2))), zeros) else zeros;
         return self.advance(parent, base, res, try g.where(mask, audio, text), audio, mask);
     }
@@ -205,8 +216,13 @@ pub const Model = struct {
             try ops.evalMany(&.{ patch, stop });
             patches[i] = try g.keep(patch);
             previous = patches[i];
-            if (i + 1 == opt.max_tokens or (i > 2 and mlx.mlx_array_data_uint32(stop).?[0] == 1)) {
-                return .{ .mu = mu0, .patches = try parent.keep(try g.concat(patches[0 .. i + 1], 0)) };
+            const eos = i > 2 and mlx.mlx_array_data_uint32(stop).?[0] == 1;
+            if (eos or i + 1 == opt.max_tokens) {
+                return .{
+                    .mu = mu0,
+                    .patches = try parent.keep(try g.concat(patches[0 .. i + 1], 0)),
+                    .truncated = !eos,
+                };
             }
             const embed = try net.encodePatches(&step, patch);
             h = try net.advance(&g, &lm, &res, embed, embed, null);
@@ -224,4 +240,15 @@ fn multiHan(s: []const u8) bool {
         if (cp < 0x4e00 or cp > 0x9fff) return false;
     }
     return true;
+}
+
+test "voxcpm2: the reference mask excludes both markers and the final prompt token" {
+    const ids = [_]u32{ 11, 12 };
+    const with_ref = try Prompt.make(&ids, 2);
+    try std.testing.expectEqualSlices(u32, &.{ 103, 0, 0, 104, 11, 12, 101 }, with_ref.tokens[0..with_ref.len]);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true, false, false, false, false }, with_ref.flags[0..with_ref.len]);
+    const plain = try Prompt.make(&ids, 0);
+    try std.testing.expectEqualSlices(u32, &.{ 11, 12, 101 }, plain.tokens[0..plain.len]);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false }, plain.flags[0..plain.len]);
+    try std.testing.expectError(error.PromptTooLong, Prompt.make(&ids, 1020));
 }

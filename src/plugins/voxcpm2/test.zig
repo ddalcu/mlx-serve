@@ -39,6 +39,9 @@ test "voxcpm2: interruption inside encoder, solver and decoder releases the next
     const b64 = std.base64.standard.Encoder;
     const ref = b64.encode(try a.alloc(u8, b64.calcSize(bytes.len)), bytes);
     const clone = try std.json.Stringify.valueAlloc(a, .{ .input = "hello", .ref_audio = ref, .max_tokens = 1 }, .{});
+    const short_ref = b64.encode(try a.alloc(u8, b64.calcSize(bytes.len - 2)), bytes[0 .. bytes.len - 2]);
+    const clipped = try std.json.Stringify.valueAlloc(a, .{ .input = "hello", .ref_audio = short_ref, .max_tokens = 1 }, .{});
+    try t.expect((try pack.run(clipped)) == .refused);
     // One initial poll and two encoder windows precede the LM prefill.
     try pack.expectLeaves(clone, &.{}, "Encoding", 1);
     try pack.expectLeaves(clone, &.{}, "Encoding", 2);
@@ -82,7 +85,7 @@ fn floats(g: *ops.Graph, x: ops.Array) ![]const f32 {
 
 fn compare(g: *ops.Graph, w: *const weights.Weights, name: []const u8, got: ops.Array, bar: f64) !void {
     const actual = try floats(g, got);
-    const expected = try floats(g, w.get(name).?);
+    const expected = try floats(g, w.get(name) orelse return error.RegenerateVoxOracle);
     try t.expectEqual(expected.len, actual.len);
     var dot: f64 = 0;
     var xx: f64 = 0;
@@ -122,11 +125,22 @@ test "voxcpm2: mlx-audio reference, directed cloning and seeded autoregressive p
     const reference = try m.net.vae.encode(&g, pcm, null);
     try compare(&g, &oracle, "reference", reference, 0.99999);
     const seq = try m.generate(&g, ids, reference, .{ .seed = 73, .max_tokens = 3 }, null);
+    try t.expect(seq.truncated);
     try compare(&g, &oracle, "mu", seq.mu, 0.999);
     try compare(&g, &oracle, "patches", seq.patches, 0.999);
     try compare(&g, &oracle, "audio", try m.net.vae.decode(&g, seq.patches, null), 0.995);
     const repeated = try g.concat(&(@as([6]ops.Array, @splat(seq.patches))), 0);
     try compare(&g, &oracle, "long_audio", try m.net.vae.decode(&g, repeated, null), 0.995);
+    for ([_]i32{ 1, 15, 16, 17 }) |length| {
+        var scope = g.scope();
+        defer scope.deinit();
+        const patches = try scope.sliceAxis(repeated, 0, 0, length);
+        const audio = try m.net.vae.decode(&scope, patches, null);
+        const actual = try floats(&scope, audio);
+        try t.expectEqual(@as(usize, @intCast(length * 7680 + 8)), actual.len);
+        const name = try std.fmt.allocPrint(a, "tail_{d}", .{length});
+        try compare(&scope, &oracle, name, audio, 0.995);
+    }
 
     const long_pcm = try @import("resample.zig").resample(a, try floats(&g, oracle.get("long_samples").?), 24000);
     try t.expect(long_pcm.len > 16 * 2560);
@@ -135,6 +149,7 @@ test "voxcpm2: mlx-audio reference, directed cloning and seeded autoregressive p
     const full = try m.generate(&g, ids, long_ref, .{ .seed = 73 }, null);
     const count = ops.shape(full.patches)[0];
     try t.expect(count >= 4 and count < 600);
+    try t.expect(!full.truncated);
     try t.expectEqual(ops.shape(oracle.get("natural_patches").?)[0], count);
     try compare(&g, &oracle, "natural_patches", full.patches, 0.999);
     try compare(&g, &oracle, "natural_audio", try m.net.vae.decode(&g, full.patches, null), 0.995);

@@ -107,10 +107,10 @@ fn step(ptr: *anyopaque, req: *const abi.Request, progress: *const abi.Progress)
 }
 
 fn reference(a: std.mem.Allocator, bytes: []const u8) ![]const f32 {
-    const clip = try wav.decode(a, bytes);
+    const clip = try wav.decodeComplete(a, bytes);
     if ((clip.channels != 1 and clip.channels != 2) or clip.sample_rate < 8000 or clip.sample_rate > 192000) return error.BadWav;
     const n = clip.pcm.len / clip.channels;
-    if (clip.pcm.len % clip.channels != 0 or n == 0 or n > clip.sample_rate * 30) return error.BadWav;
+    if (n == 0 or n > clip.sample_rate * 30) return error.BadWav;
     for (clip.pcm) |v| if (!std.math.isFinite(v) or @abs(v) > 16) return error.BadWav;
     if (clip.channels == 2) for (0..n) |i| {
         clip.pcm[i] = (clip.pcm[2 * i] + clip.pcm[2 * i + 1]) * 0.5;
@@ -131,7 +131,9 @@ fn synthesize(m: *const model.Model, ids: []const u32, samples: ?[]const f32, op
     const data = mlx.mlx_array_data_float32(audio) orelse return error.MissingAudio;
     const pcm = data[0..mlx.mlx_array_size(audio)];
     for (pcm) |x| if (!std.math.isFinite(x)) return error.NonFiniteAudio;
-    return wav.encodePcm16Mono(gpa, pcm, 48000);
+    const bytes = try wav.encodePcm16Mono(gpa, pcm, 48000);
+    if (seq.truncated) @import("../../sdk/media/progress.zig").markTruncated(progress);
+    return bytes;
 }
 
 fn encode(ptr: *anyopaque, out: *abi.Str) callconv(.c) Verdict {

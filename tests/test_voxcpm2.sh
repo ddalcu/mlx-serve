@@ -29,11 +29,13 @@ import wave
 url = sys.argv[1] + '/v1/audio/speech'
 
 
-def post(status=200, **body):
+def post(status=200, capped=False, **body):
     request = urllib.request.Request(url, data=json.dumps(body).encode(), headers={'Content-Type':'application/json'})
     try:
         with urllib.request.urlopen(request, timeout=300) as response:
             code, data = response.status, response.read()
+            if not body.get("stream"):
+                assert response.headers.get("X-Audio-Truncated") == ("true" if capped else None)
     except urllib.error.HTTPError as e:
         code, data = e.code, e.read()
     assert code == status, (code, data[:220])
@@ -63,17 +65,30 @@ clone = dict(input="This is a quiet moment.", instructions="softly, with a smile
              seed=93, max_tokens=600, response_format="wav")
 take = post(**clone)
 pcm = check(take)
-assert take == post(**clone)
+other = base64.b64encode(take).decode("ascii")
+assert take != post(**dict(clone, ref_audio=other))
+assert take == post(**clone), "A/B/A reference state leaked across requests"
+cut = dict(clone, max_tokens=1)
+short = post(capped=True, **cut)
+assert post(capped=True, **dict(cut, response_format="pcm")) == short[44:]
+stream = post(**dict(cut, stream=True))
+events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith(b"data: {")]
+assert events[-1]["type"] == "complete" and events[-1]["truncated"] is True
+assert base64.b64decode(events[-1]["data"]) == short
+n = len(pcm) // (7680 * 2)
+assert take == post(**dict(clone, max_tokens=n)), "a natural stop exactly at the cap takes precedence"
 assert pcm == post(**dict(clone, response_format="pcm"))
 stream = post(**dict(clone, stream=True))
 events = [json.loads(line[6:]) for line in stream.splitlines() if line.startswith(b"data: {")]
 assert events[-1]["type"] == "complete" and base64.b64decode(events[-1]["data"]) == take
+assert "truncated" not in events[-1]
 assert take != post(**dict(clone, seed=94))
 assert take != post(**dict(clone, instructions="angry and loud"))
 assert take != post(**{k:v for k,v in clone.items() if k != 'ref_audio'})
 print("PASS: 48 kHz WAV, reference and direction each condition the voice, repeatable seeds")
 
-for key, value in (("voice", "alloy"), ("instructions", []), ("ref_text", "hello"),
+truncated = base64.b64encode(mono.getvalue()[:-2]).decode("ascii")
+for key, value in (("ref_audio", truncated), ("voice", "alloy"), ("instructions", []), ("ref_text", "hello"),
                    ("ref_audio", "!"), ("ref_audio", "UklG"), ("max_tokens", 601),
                    ("seed", -1), ("steps", 1), ("response_format", "mp3")):
     bad = post(400, input="Hi", **{key: value})

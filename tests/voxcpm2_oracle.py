@@ -40,6 +40,9 @@ with tempfile.TemporaryDirectory() as folder:
 data["patches"] = mx.concatenate(patches, axis=0)
 long_patches = mx.concatenate(patches * 6, axis=1)
 data["long_audio"] = model.audio_vae.decode(long_patches).flatten()
+for length in (1, 15, 16, 17):
+    data[f"tail_{length}"] = model.audio_vae.decode(long_patches[:, :4 * length, :]).flatten()
+
 # Cross the 16-patch encode boundary with a partial final patch, then let the stop head end the take.
 long_samples = (np.sin(np.arange(72013) * (2 * np.pi * 220 / 24000)) * 6000).astype(np.int16)
 data["long_samples"] = mx.array(long_samples.astype(np.float32) / 32768)

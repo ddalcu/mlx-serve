@@ -172,7 +172,9 @@ pub const Vae = struct {
             x = try self.mix.apply(&g, x, 1, 1);
             for (&self.up, config.dec_rates) |*block, r| x = try block.apply(&g, x, true, r);
             x = try g.tanh(try self.output.apply(&g, try snake(&g, x, self.alpha), 1, 1));
-            const stop = if (end == count) ops.shape(x)[1] else @as(c_int, @intCast((end - from) * dec_patch));
+            const complete: c_int = @intCast((end - from) * dec_patch);
+            if (ops.shape(x)[1] != complete + 8) return error.InvalidDecoderLength;
+            const stop = if (end == count) complete + 8 else complete;
             x = try g.sliceAxis(x, 1, @intCast((start - from) * dec_patch), stop);
             try ops.eval(x);
             try outputs.append(parent.a, try parent.keep(x));

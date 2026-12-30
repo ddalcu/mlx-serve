@@ -137,7 +137,7 @@ One server hosts every modality through the model registry. A backend is a plugi
 ### VoxCPM2 speech (`POST /v1/audio/speech`)
 
 Load a local `mlx-community/VoxCPM2-bf16` snapshot. Send `input` and optionally `instructions` for delivery, `ref_audio` for voice identity, or both.
-The reference is a base64-encoded mono or stereo WAV up to 30 seconds. VoxCPM2 needs no transcript.
+The reference is a complete base64-encoded mono or stereo WAV up to 30 seconds. VoxCPM2 needs no transcript.
 The combined prompt is limited to 1,024 positions. The tokenized text and optional parenthesized direction
 share this budget with one audio start token. A recording also uses two delimiters and one position for each
 160 ms of reference audio, rounded up. The text and direction together can occupy at most 8,192 UTF-8 bytes.
@@ -149,6 +149,8 @@ With `stream: true`, the server reports progress over SSE and includes the WAV i
 ```
 
 `seed` defaults to 0. `max_tokens` caps acoustic patches at 160 ms each (1–600, default 600).
+If that limit cuts off speech, the server sets `X-Audio-Truncated: true` on WAV and PCM responses or `"truncated": true` on the final SSE event.
+A natural stop on the last allowed patch counts as complete.
 `steps` sets Euler iterations per patch (2–32, default 10). Named voices, transcripts and continuation prompts are unsupported.
 
 ### Image requests (`POST /v1/images/generations`)
