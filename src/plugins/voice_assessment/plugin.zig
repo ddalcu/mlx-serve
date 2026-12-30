@@ -2,6 +2,7 @@
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
 const sdk = @import("../../sdk/root.zig");
+const offload = @import("../../sdk/media/progress.zig").offload;
 const job = @import("../../sdk/media/job.zig");
 const wav = @import("../../sdk/media/wav.zig");
 const campplus = @import("../../sdk/media/campplus.zig");
@@ -63,8 +64,10 @@ fn unload(ep: *anyopaque) callconv(.c) void {
     gpa.destroy(e);
 }
 
+const Mono = struct { samples: []const f32, rate: u32 };
+
 /// Arena-backed. Downmix before computing a new sampling grid.
-fn prepare(a: std.mem.Allocator, bytes: []const u8) ![]const f32 {
+fn downmix(a: std.mem.Allocator, bytes: []const u8) !Mono {
     const audio = try wav.decode(a, bytes);
     if (audio.pcm.len % audio.channels != 0) return error.BadWav;
     const n = audio.pcm.len / audio.channels;
@@ -78,7 +81,14 @@ fn prepare(a: std.mem.Allocator, bytes: []const u8) ![]const f32 {
         }
         v.* = @floatCast(sum / @as(f64, @floatFromInt(audio.channels)));
     }
-    return if (audio.sample_rate == 16000) mono else @import("resample.zig").mono16k(a, mono, audio.sample_rate);
+    return .{ .samples = mono, .rate = audio.sample_rate };
+}
+
+fn prepare(a: std.mem.Allocator, bytes: []const u8, progress: ?*const abi.Progress) ![]const f32 {
+    const mono = try offload(downmix, .{ a, bytes });
+    if (progress) |p| if (p.boundary(p.ctx)) return error.Cancelled;
+    if (mono.rate == 16000) return mono.samples;
+    return @import("resample.zig").mono16k(a, mono.samples, mono.rate, progress);
 }
 
 fn resultJson(a: std.mem.Allocator, kind: config.Kind, values: []const f32) ![]u8 {
@@ -121,10 +131,14 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const body = job.Body.parse(a, req.body.slice()) orelse return Verdict.refuse(.unsupported, "expected a JSON object");
+    progress.report(progress.ctx, .of("prepare"), 0, 1);
+    if (progress.boundary(progress.ctx)) return job.client_left;
+    const body = offload(job.Body.parse, .{ a, req.body.slice() }) orelse return Verdict.refuse(.unsupported, "expected a JSON object");
     if (@import("../../sdk/media/assessment_request.zig").reject(body.parsed.value.object)) |why| return Verdict.named(.unsupported, why);
-    const bytes = job.base64Decode(a, body.str("audio").?) catch |err| return if (err == error.OutOfMemory) job.failure(err, "audio allocation failed") else Verdict.refuse(.unsupported, "invalid base64 'audio'");
-    const pcm = prepare(a, bytes) catch |err| return switch (err) {
+    const bytes = offload(job.base64Decode, .{ a, body.str("audio").? }) catch |err| return if (err == error.OutOfMemory) job.failure(err, "audio allocation failed") else Verdict.refuse(.unsupported, "invalid base64 'audio'");
+    if (progress.boundary(progress.ctx)) return job.client_left;
+    const pcm = prepare(a, bytes, progress) catch |err| return switch (err) {
+        error.Cancelled => job.client_left,
         error.OutOfMemory => job.failure(err, "audio allocation failed"),
         error.InvalidDuration => Verdict.refuse(.unsupported, "assessment audio must be 45 ms to 30 s"),
         else => Verdict.refuse(.unsupported, "invalid WAV in 'audio' (expected 16/24-bit PCM or float32)"),
@@ -199,13 +213,13 @@ test "voice_assessment: stereo is averaged before resampling, and clips outside 
     const a = arena.allocator();
     var samples: [4800]f32 = undefined;
     for (&samples, 0..) |*s, i| s.* = if (i % 2 == 0) 0.75 else -0.25;
-    const mono = try prepare(a, try wav.encodePcm16(a, &samples, 24000, 2));
+    const mono = try prepare(a, try wav.encodePcm16(a, &samples, 24000, 2), null);
     try testing.expectEqual(@as(usize, 1600), mono.len);
     try testing.expectApproxEqAbs(@as(f32, 0.25), mono[800], 0.001);
-    try testing.expectError(error.InvalidDuration, prepare(a, try wav.encodePcm16Mono(a, samples[0..719], 16000)));
+    try testing.expectError(error.InvalidDuration, prepare(a, try wav.encodePcm16Mono(a, samples[0..719], 16000), null));
     const too_long = try a.alloc(f32, config.max_seconds * 16000 + 1);
     @memset(too_long, 0);
-    try testing.expectError(error.InvalidDuration, prepare(a, try wav.encodePcm16Mono(a, too_long, 16000)));
+    try testing.expectError(error.InvalidDuration, prepare(a, try wav.encodePcm16Mono(a, too_long, 16000), null));
 }
 
 test "voice_assessment: finite scores keep model order, invalid network output never serializes" {
@@ -223,4 +237,54 @@ test "voice_assessment: a missing or extra output is rejected before serializati
     try testing.expectError(error.InvalidOutput, resultJson(a, .campplus, &.{0}));
     try testing.expectError(error.InvalidOutput, resultJson(a, .utmos, &.{}));
     try testing.expectError(error.InvalidOutput, resultJson(a, .emotion2vec, &.{ 1, 2 }));
+}
+
+test "voice_assessment: cancellation before work and during preparation skips inference" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+    try pack.expectLeaves(pack.fx.body, &.{}, "prepare", 0);
+    const x = try a.alloc(f32, 24000);
+    @memset(x, 0.5);
+    const bytes = try wav.encodePcm16Mono(a, x, 24000);
+    const encoder = std.base64.standard.Encoder;
+    const audio = encoder.encode(try a.alloc(u8, encoder.calcSize(bytes.len)), bytes);
+    const body = try std.json.Stringify.valueAlloc(a, .{ .audio = audio }, .{});
+    try pack.expectLeaves(body, &.{}, "prepare", 4);
+}
+
+test "voice_assessment: real transformer and recurrent passes stop after evaluated work" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const root = std.mem.span(std.c.getenv("VOICE_ASSESSMENT_MODELS") orelse return error.SkipZigTest);
+    const Client = struct {
+        stage: []const u8,
+        seen: bool = false,
+        fn report(ctx: ?*anyopaque, name: abi.Str, _: u32, _: u32) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.seen = std.mem.eql(u8, self.stage, name.slice());
+        }
+        fn poll(ctx: ?*anyopaque) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.seen;
+        }
+    };
+    const stream = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(stream);
+    var x: [48000]f32 = undefined;
+    for (&x, 0..) |*s, i| s.* = 0.25 * @sin(@as(f32, @floatFromInt(i)) * 0.15);
+    for ([_]config.Kind{ .emotion2vec, .utmos }, [_][]const u8{ "emotion2vec_plus_large-mlx", "UTMOS22-strong-mlx" }) |kind, name| {
+        const path = try std.fs.path.join(gpa, &.{ root, "zealerx", name });
+        defer gpa.free(path);
+        var e = Engine{ .kind = kind, .tensors = try weights.loadWeightsFile(gpa, path, kind.file()), .stream = stream, .owns_stream = false };
+        defer e.tensors.deinit();
+        for ([_][]const u8{ "transformer", "recurrent" }) |stage| {
+            if (kind == .emotion2vec and std.mem.eql(u8, stage, "recurrent")) continue;
+            var client = Client{ .stage = stage };
+            const p = abi.Progress{ .ctx = &client, .report = Client.report, .boundary = Client.poll };
+            try testing.expectError(error.Cancelled, run(&e, &x, &p));
+            try testing.expect(client.seen);
+        }
+    }
 }

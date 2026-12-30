@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Exercise each available speech-mlx pack with its release weights and frozen reference scores.
+# Set SPEECH_MLX_PYTHON to the speech-mlx interpreter to add multi-segment and odd/even reference checks.
 # MLX_SERVE_MODEL_ROOTS=<directory containing zealerx/...> ./tests/test_voice_assessment.sh [port]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -28,15 +29,24 @@ for name in campplus-mlx emotion2vec_plus_large-mlx UTMOS22-strong-mlx; do
     done
 done
 [[ -n "$(ls -A "$TMP/models/zealerx")" ]] || exit 0
+if [[ -n "${SPEECH_MLX_PYTHON:-}" && "$(ls -1 "$TMP/models/zealerx" | wc -l)" -eq 3 ]]; then
+    "$SPEECH_MLX_PYTHON" tests/dump_voice_assessment_fixture.py "$TMP/models" --extended > "$TMP/extended.json"
+else
+    echo 'SKIP: extended speech-mlx comparisons need SPEECH_MLX_PYTHON and all three packs'
+    echo '[]' > "$TMP/extended.json"
+fi
 HOME="$TMP/home" "$BIN" --model-dir "$TMP/models" --serve --port "$PORT" --log-file off >"$TMP/server.log" 2>&1 &
 PID=$!
 trap 'tail -40 "$TMP/server.log"' ERR
 srv_wait_health "$BASE" 180 0.5 "$PID"
-python3 - "$BASE" "$TMP/models/zealerx" <<'PY'
+python3 - "$BASE" "$TMP/models/zealerx" "$TMP/extended.json" <<'PY'
 import base64, io, json, math, pathlib, struct, sys, urllib.error, urllib.request, wave
 
-base, folder = sys.argv[1:]
+base, folder, extended = sys.argv[1:]
 route = "/v1/audio/assessments"
+with urllib.request.urlopen(base + "/") as r:
+    assert route.encode() in r.read(), "assessment endpoint missing from the served console"
+
 def post(payload, path=route, expected=200):
     request = urllib.request.Request(base + path, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -52,10 +62,10 @@ def rows():
     with urllib.request.urlopen(base + "/v1/models") as r:
         return {v["id"]: v for v in json.load(r)["data"]}
 
-def clip(count):
+def clip(count, rate=24000):
     buf = io.BytesIO()
     with wave.open(buf, "wb") as stream:
-        stream.setparams((1, 2, 24000, 0, "NONE", "NONE"))
+        stream.setparams((1, 2, rate, 0, "NONE", "NONE"))
         samples = [((i * 44243) ^ (i * i * 17)) % 32768 - 16384 for i in range(count)]
         stream.writeframes(struct.pack(f"<{count}h", *samples))
     return base64.b64encode(buf.getvalue()).decode()
@@ -91,6 +101,30 @@ for f in sorted(pathlib.Path(folder).iterdir()):
     want = list(reference.values()) if key == "emotion2vec" else reference
     error = max(abs(x - y) for x, y in zip(got, want))
     assert error < 0.002, (name, error)
+    extended_scores = []
+    for case in json.loads(pathlib.Path(extended).read_text()):
+        ref = case[key]
+        predicted = unpack(post(dict(req, audio=clip(case["samples"], 16000))), key, ref)
+        expected = list(ref.values()) if key == "emotion2vec" else ref
+        delta = max(abs(x - y) for x, y in zip(predicted, expected))
+        assert delta < 0.002, (name, case["samples"], delta)
+        print(f"PASS: {name} {case['samples']} samples, max error {delta:.7g}")
+        if key == "emotion2vec":
+            extended_scores.append((ref, dict(zip(ref, predicted))))
+    if extended_scores:
+        def change(scores, baseline):
+            diffs = {k: v - baseline[k] for k, v in scores.items() if k.split("/")[-1] not in ("other", "<unk>")}
+            return max(diffs, key=diffs.get) if max(diffs.values()) > .05 else None
+        baseline, native = extended_scores[0]
+        repeat = post(dict(req, audio=clip(16000, 16000)))["scores"]
+        extended_scores[0] = (baseline, repeat)
+        # The repeated and shortened clips bracket the caller's change threshold.
+        decisions = set()
+        for expected, scores in extended_scores:
+            label = change(expected, baseline)
+            assert change(scores, native) == label
+            decisions.add(label is not None)
+        assert decisions == {True, False}, decisions
     assert "assessment" in rows()[name]["capabilities"]
     assert "error" in post(dict(req, input="test"), path="/v1/audio/speech", expected=400)
     assert "error" in post(dict(req, audio=clip(1079)), expected=400)

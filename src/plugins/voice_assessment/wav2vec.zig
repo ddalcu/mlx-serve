@@ -143,6 +143,7 @@ fn encode(parent: *G, p: Params, audio: Array, emotion: bool, progress: ?*const 
         x = try g.keep(y);
         if (i % 4 == 3) {
             try ops.eval(x);
+            if (progress) |cb| cb.report(cb.ctx, .of("transformer"), @intCast(i + 1), 12);
             try boundary(progress);
         }
     }
@@ -185,6 +186,7 @@ fn quality(g: *G, p: Params, features: Array, progress: ?*const Progress) !Array
         o.* = h;
         if (i % 64 == 63) {
             try ops.evalMany(outputs[i - 63 .. i + 1]);
+            if (progress) |cb| cb.report(cb.ctx, .of("recurrent"), @intCast(i + 1), @intCast(frames));
             try boundary(progress);
         }
     }
