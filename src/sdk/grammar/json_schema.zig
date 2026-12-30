@@ -333,7 +333,9 @@ fn parseNode(ctx: *Ctx, value: std.json.Value) ParseError!*const Node {
         var options = try arena.alloc(*const Node, type_val.array.items.len);
         for (type_val.array.items, 0..) |t, i| {
             if (t != .string) return error.InvalidSchema;
-            // Synthesize a single-type schema by cloning `obj` minus the `type` array.
+            for (type_val.array.items[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.string, t.string)) return error.InvalidSchema;
+            }
             options[i] = try parseSingleType(ctx, obj, t.string);
         }
         const node = try arena.create(Node);
@@ -638,6 +640,15 @@ test "anyOf becomes any_of node" {
     try testing.expectEqual(@as(usize, 2), s.root.any_of_options.len);
     try testing.expectEqual(Kind.string, s.root.any_of_options[0].kind);
     try testing.expectEqual(Kind.null_, s.root.any_of_options[1].kind);
+}
+
+test "type names must be unique even when their JSON values overlap" {
+    try testing.expectError(error.InvalidSchema, parseStr(testing.allocator, "{\"type\":[\"object\",\"null\",\"object\"]}"));
+    try testing.expectError(error.UnsupportedConstruct, parseStr(testing.allocator, "{\"type\":[\"null\",\"unknown\"]}"));
+    var s = try parseStr(testing.allocator, "{\"type\":[\"number\",\"integer\"]}");
+    defer s.deinit();
+    try testing.expectEqual(Kind.number, s.root.any_of_options[0].kind);
+    try testing.expectEqual(Kind.integer, s.root.any_of_options[1].kind);
 }
 
 test "type as array compiles to any_of" {
