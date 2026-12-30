@@ -33,6 +33,29 @@ final class DownloadManagerReadyTests: XCTestCase {
         }
     }
 
+    func testDiscoverRequiresCompleteVoxCPM2Weights() throws {
+        let repo = "other/narrator"
+        var model = HFModel(id: repo, downloads: 1, likes: 1, lastModified: nil,
+                            tags: ["mlx"], safetensors: nil, pipelineTag: "text-to-speech")
+        model.config = HFConfigMeta(modelType: "voxcpm2")
+        model.mediaStructureVerified = true
+        let dir = URL(fileURLWithPath: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repo))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try Data(#"{"model_type":"voxcpm2"}"#.utf8).write(to: dir.appendingPathComponent("config.json"))
+        try Data("{}".utf8).write(to: dir.appendingPathComponent("tokenizer.json"))
+        let weight = Data(repeating: 1, count: 1_100_000)
+        try weight.write(to: dir.appendingPathComponent("model-00001-of-00002.safetensors"))
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        XCTAssertFalse(manager.isReady(model))
+        manager.downloads[repo] = DownloadManager.DownloadState(status: .downloading)
+        let last = dir.appendingPathComponent("model-00002-of-00002.safetensors")
+        try Data().write(to: last)
+        XCTAssertFalse(manager.isReady(model))
+        try weight.write(to: last)
+        manager.downloads[repo]?.status = .completed
+        XCTAssertTrue(manager.isReady(model))
+    }
+
     func testQwen4TiktokenPackIsReady() throws {
         try writePack(extraFiles: ["tiktoken.model", "tokenizer_config.json"])
         let manager = DownloadManager(modelsRoot: tempRoot)

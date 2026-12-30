@@ -86,9 +86,10 @@ struct MediaComponent: Equatable {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return false }
         let files = Set(entries.filter { name in
+            let path = (dir as NSString).appendingPathComponent(name)
             var directory: ObjCBool = false
-            return fm.fileExists(atPath: (dir as NSString).appendingPathComponent(name), isDirectory: &directory)
-                && !directory.boolValue
+            guard fm.fileExists(atPath: path, isDirectory: &directory), !directory.boolValue else { return false }
+            return !name.hasSuffix(".safetensors") || DownloadManager.resolvedFileSize(path) > 0
         })
         let index = Self.weightIndices.first(where: files.contains)
             .flatMap { fm.contents(atPath: (dir as NSString).appendingPathComponent($0)) }
