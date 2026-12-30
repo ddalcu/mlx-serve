@@ -27,6 +27,29 @@ test "voxcpm2: one acoustic patch is 160 ms of mono audio, repeatable and cancel
     try pack.expectLeaves(body, &.{}, "Generating", 0);
 }
 
+test "voxcpm2: interruption inside encoder, solver and decoder releases the next request" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try media_pack.MediaPack(plugin).open(a);
+    defer pack.close();
+    const samples = try a.alloc(f32, 3 * 16000);
+    @memset(samples, 0.1);
+    const bytes = try wav.encodePcm16Mono(a, samples, 16000);
+    const b64 = std.base64.standard.Encoder;
+    const ref = b64.encode(try a.alloc(u8, b64.calcSize(bytes.len)), bytes);
+    const clone = try std.json.Stringify.valueAlloc(a, .{ .input = "hello", .ref_audio = ref, .max_tokens = 1 }, .{});
+    // One initial poll and two encoder windows precede the LM prefill.
+    try pack.expectLeaves(clone, &.{}, "Encoding", 1);
+    try pack.expectLeaves(clone, &.{}, "Encoding", 2);
+    const body =
+        \\{"input":"hello","max_tokens":1,"steps":10,"seed":7}
+    ;
+    try pack.expectLeaves(body, &.{}, "Generating", 1);
+    try pack.expectLeaves(body, &.{}, "Decoding", 0);
+    try t.expect((try pack.run(body)) == .ok);
+}
+
 test "voxcpm2: never substitute an unconditioned voice on bad requests" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -104,6 +127,17 @@ test "voxcpm2: mlx-audio reference, directed cloning and seeded autoregressive p
     try compare(&g, &oracle, "audio", try m.net.vae.decode(&g, seq.patches, null), 0.995);
     const repeated = try g.concat(&(@as([6]ops.Array, @splat(seq.patches))), 0);
     try compare(&g, &oracle, "long_audio", try m.net.vae.decode(&g, repeated, null), 0.995);
+
+    const long_pcm = try @import("resample.zig").resample(a, try floats(&g, oracle.get("long_samples").?), 24000);
+    try t.expect(long_pcm.len > 16 * 2560);
+    const long_ref = try m.net.vae.encode(&g, long_pcm, null);
+    try compare(&g, &oracle, "long_reference", long_ref, 0.99999);
+    const full = try m.generate(&g, ids, long_ref, .{ .seed = 73 }, null);
+    const count = ops.shape(full.patches)[0];
+    try t.expect(count >= 4 and count < 600);
+    try t.expectEqual(ops.shape(oracle.get("natural_patches").?)[0], count);
+    try compare(&g, &oracle, "natural_patches", full.patches, 0.999);
+    try compare(&g, &oracle, "natural_audio", try m.net.vae.decode(&g, full.patches, null), 0.995);
 }
 
 test "voxcpm2: reject incompatible model layouts before accessing tensors" {

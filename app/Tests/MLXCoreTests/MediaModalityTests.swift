@@ -77,6 +77,8 @@ final class MediaModalityParityTests: XCTestCase {
         XCTAssertFalse(DownloadManager.holdsCompleteMediaPack(dir.path))
         try Data("{}".utf8).write(to: dir.appendingPathComponent("tokenizer.json"))
         XCTAssertTrue(DownloadManager.holdsCompleteMediaPack(dir.path))
+        try fm.removeItem(at: dir.appendingPathComponent("model.safetensors"))
+        XCTAssertFalse(DownloadManager.holdsCompleteMediaPack(dir.path))
     }
 
     func testChatArchitecturesStillDoNotReadAsMedia() {

@@ -403,6 +403,13 @@ class DownloadManager: ObservableObject {
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         guard let mt = cfg?["model_type"] as? String ?? markerModelType(inDir: dir),
               let marker = requiredMediaMarker(modelType: mt) else { return true }
+        if mt == "voxcpm2" {
+            let path = URL(fileURLWithPath: dir)
+            let repo = PackSource.read(dir: dir)?.repo ?? path.deletingLastPathComponent().lastPathComponent + "/" + path.lastPathComponent
+            guard let component = CustomMediaModels.bundle(arch: mt, repoId: repo)?.components.first else { return false }
+            return component.readyMarkers.allSatisfy { fm.fileExists(atPath: path.appendingPathComponent($0).path) }
+                && component.weightsOnDisk(in: dir)
+        }
         return fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker))
     }
 
@@ -1534,8 +1541,14 @@ class DownloadManager: ObservableObject {
     private var readyCache: [String: (ready: Bool, at: Date)] = [:]
     private static let readyCacheSeconds: TimeInterval = 3
 
+    func hasManagedWeights(_ comp: MediaComponent) -> Bool {
+        comp.requiresModelWeights && remembered("managed|" + comp.repo) {
+            existingModelDir(for: comp.repo) != nil
+        }
+    }
+
     func componentReady(_ comp: MediaComponent) -> Bool {
-        remembered(comp.repo + "|" + comp.readyMarkers.joined(separator: ",")) {
+        remembered(comp.repo + "|" + String(comp.requiresModelWeights) + "|" + comp.readyMarkers.joined(separator: ",")) {
             Self.componentReady(comp, roots: readRoots)
         }
     }
@@ -1572,6 +1585,7 @@ class DownloadManager: ObservableObject {
         if comp.readyMarkers.contains("model.safetensors.index.json"), missingIndexedShards(inDir: dir) != false {
             return false
         }
+        if comp.requiresModelWeights { return comp.weightsOnDisk(in: dir) }
         return hasSafetensorsRecursive(dir)
     }
 

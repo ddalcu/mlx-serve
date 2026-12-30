@@ -17,6 +17,62 @@ final class CustomMediaModelsTests: XCTestCase {
                   lanPeer: lan, modality: modality)
     }
 
+    func testVoxCPM2WeightLayouts() throws {
+        let repo = "other/narrator"
+        let component = try XCTUnwrap(CustomMediaModels.bundle(arch: "voxcpm2", repoId: repo)).components[0]
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let dir = root.appendingPathComponent(repo)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func write(_ path: String, _ data: String = "test") throws {
+            try Data(data.utf8).write(to: dir.appendingPathComponent(path))
+        }
+        func remove(_ path: String) throws { try FileManager.default.removeItem(at: dir.appendingPathComponent(path)) }
+        func ready() -> Bool { DownloadManager.componentReady(component, modelsRoot: root.path) }
+        for name in ["config.json", "tokenizer.json"] { try write(name) }
+        XCTAssertFalse(ready())
+        try write("model.safetensors")
+        XCTAssertTrue(ready())
+        let index = "model.safetensors.index.json"
+        try write(index, #"{"weight_map":{"a":"part-a.safetensors","b":"part-b.safetensors"}}"#)
+        try write("part-a.safetensors")
+        XCTAssertFalse(ready(), "A stray monolith cannot mask an incomplete index")
+        try write("part-b.safetensors")
+        XCTAssertTrue(ready())
+        try write(index, #"{"weight_map":{}}"#)
+        XCTAssertFalse(ready())
+        for name in [index, "part-a.safetensors", "part-b.safetensors", "model.safetensors"] { try remove(name) }
+        try write("model-00001-of-00002.safetensors")
+        XCTAssertFalse(ready())
+        try write("model-00002-of-00002.safetensors")
+        XCTAssertTrue(ready())
+    }
+
+    func testVoxCPM2DiscoverAndLocalCloning() throws {
+        let repo = "mlx-community/VoxCPM2-bf16"
+        let component = try XCTUnwrap(CustomMediaModels.bundle(arch: "voxcpm2", repoId: repo)).components[0]
+        let files = ["config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
+                     "model.safetensors.index.json", "model-00001.safetensors", "model-00002.safetensors"]
+        let tree = files.map { HFSearchService.TreeFileEntry(path: $0, size: 10) }
+        let map = Data(#"{"weight_map":{"a":"model-00001.safetensors","b":"model-00002.safetensors"}}"#.utf8)
+        XCTAssertTrue(HFSearchService.mediaStructureSatisfied(component: component, files: tree, index: map))
+        for missing in ["config.json", "tokenizer.json", "model-00002.safetensors"] {
+            let partial = tree.filter { $0.path != missing }
+            XCTAssertFalse(HFSearchService.mediaStructureSatisfied(component: component, files: partial, index: map))
+        }
+        let entries = files.map { ["path": $0, "type": "file"] }
+        XCTAssertEqual(DownloadManager.selectNeededFiles(from: entries, selection: component.selection).map { $0.0 }, files)
+        let local = info("local/narrator", arch: "voxcpm2", caps: ["audio"], modality: "speech")
+        let custom = try XCTUnwrap(CustomMediaModels.audioPresets(from: [local]).first)
+        XCTAssertTrue(VoiceGenInputs.showsReference(custom))
+        XCTAssertTrue(custom.supportsDirection)
+        XCTAssertEqual(custom.repo, local.name)
+        var settings = AudioGenSettings()
+        settings.modelId = "lan:\(local.name)@studio"
+        let peer = info("\(local.name)@studio", arch: "voxcpm2", caps: ["audio"], lan: "studio", modality: "speech")
+        XCTAssertTrue(settings.resolvedModel(models: [peer]).supportsDirection)
+    }
+
     func testLocalPhononPacksAppearOnceAndRestoreTheirOwnBundle() throws {
         let ids = ["gradium/phonon-40m-en", "gradium/phonon-40m-multilingual"]
         let models = (ids + [AudioModelPreset.phonon31M.repo]).map {

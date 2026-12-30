@@ -138,7 +138,10 @@ One server hosts every modality through the model registry. A backend is a plugi
 
 Load a local `mlx-community/VoxCPM2-bf16` snapshot. Send `input` and optionally `instructions` for delivery, `ref_audio` for voice identity, or both.
 The reference is a base64-encoded mono or stereo WAV up to 30 seconds. VoxCPM2 needs no transcript.
-The combined prompt fits 1,024 positions, including the audio prefix. The result is a 48 kHz mono WAV, or its headerless PCM16 samples with `response_format: "pcm"`.
+The combined prompt is limited to 1,024 positions. The tokenized text and optional parenthesized direction
+share this budget with one audio start token. A recording also uses two delimiters and one position for each
+160 ms of reference audio, rounded up. The text and direction together can occupy at most 8,192 UTF-8 bytes.
+The result is a 48 kHz mono WAV, or its headerless PCM16 samples with `response_format: "pcm"`.
 With `stream: true`, the server reports progress over SSE and includes the WAV in the final event.
 
 ```json

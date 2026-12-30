@@ -58,7 +58,7 @@ final class VoiceCloneModelResolutionTests: XCTestCase {
 
     func testOnlyKnownCloningFamiliesCanServeDiscoveredPacks() {
         let plain = AudioModelPreset.customSpeech(id: "ext/plain-tts")
-        for family in [AudioModelPreset.qwen3TTS06B8bit, .mingTTS8bit] {
+        for family in [AudioModelPreset.qwen3TTS06B8bit, .mingTTS8bit, .voxcpm2] {
             let custom = family.asCustom(id: "local/converted")
             let selected = VoiceCloneMenuModel.resolvedCloneModel(
                 configured: plain, customs: [plain, .supertonic, custom],

@@ -167,7 +167,11 @@ enum VoiceCloneMenuModel {
         let configured = AudioGenSettings.load().resolvedModel(models: models)
         let customs = CustomMediaModels.audioPresets(from: models)
         return resolvedCloneModel(configured: configured, customs: customs) { preset in
-            guard bundleOnDisk(preset) || ServerManager.hasLocalModel(preset.id, in: models) else { return false }
+            if !bundleOnDisk(preset) {
+                if preset.bundle.components[0].requiresModelWeights,
+                   DownloadManager.existingModelDir(roots: ModelRoots.readRoots(), repoId: preset.repo) != nil { return false }
+                guard ServerManager.hasLocalModel(preset.id, in: models) else { return false }
+            }
             // Qwen3-TTS CustomVoice and VoiceDesign packs cannot use reference audio.
             return preset.backend != .qwen3 || VoicePack.read(preset.repo)?.canClone != false
         }

@@ -22,7 +22,7 @@ patches = []
 
 
 def sample(**kwargs):
-    if not patches:
+    if "mu" not in data:
         data["mu"] = kwargs["mu"]
     patch = original_sample(**kwargs)
     patches.append(patch.transpose(0, 2, 1))
@@ -40,6 +40,18 @@ with tempfile.TemporaryDirectory() as folder:
 data["patches"] = mx.concatenate(patches, axis=0)
 long_patches = mx.concatenate(patches * 6, axis=1)
 data["long_audio"] = model.audio_vae.decode(long_patches).flatten()
+# Cross the 16-patch encode boundary with a partial final patch, then let the stop head end the take.
+long_samples = (np.sin(np.arange(72013) * (2 * np.pi * 220 / 24000)) * 6000).astype(np.int16)
+data["long_samples"] = mx.array(long_samples.astype(np.float32) / 32768)
+patches.clear()
+with tempfile.TemporaryDirectory() as folder:
+    path = str(Path(folder) / "long-reference.wav")
+    wavfile.write(path, 24000, long_samples)
+    data["long_reference"] = model._encode_wav(path)
+    mx.random.seed(73)
+    data["natural_audio"] = next(model.generate(text, instruct=direction, ref_audio=path, max_tokens=600)).audio
+assert 4 <= len(patches) < 600, "stop head did not end the take"
+data["natural_patches"] = mx.concatenate(patches, axis=0)
 mx.save_safetensors(sys.argv[1], {k: v if k == "ids" else v.astype(mx.float32) for k, v in data.items()})
 print({k: v.shape for k, v in data.items()})
 print(data["ids"])
