@@ -106,7 +106,7 @@ pub fn parse(gpa: std.mem.Allocator, value: std.json.Value) ParseError!Schema {
     var ctx: Ctx = .{ .arena = schema.arena.allocator(), .root = value };
     // The root is the `#` ref, so a recursive ref back to it lands on this node.
     schema.root = try parseRef(&ctx, "#");
-    if (ctx.has_impossible_bounds) try excludeImpossibleBranches(gpa, ctx.arena, schema.root);
+    if (ctx.needs_viability_check) try excludeImpossibleBranches(gpa, ctx.arena, schema.root);
     return schema;
 }
 
@@ -114,10 +114,10 @@ const Ctx = struct {
     arena: std.mem.Allocator,
     root: std.json.Value,
     refs: std.StringHashMapUnmanaged(*Node) = .empty,
-    has_impossible_bounds: bool = false,
+    needs_viability_check: bool = false,
 };
 
-/// Analyze only schemas with a known length or cardinality contradiction. Waiting until
+/// Only contradictions and recursive references need a viability check. Waiting until
 /// refs are resolved keeps a recursive placeholder from counting as an option.
 fn excludeImpossibleBranches(gpa: std.mem.Allocator, arena: std.mem.Allocator, root: *const Node) ParseError!void {
     var nodes: std.ArrayList(*Node) = .empty;
@@ -203,6 +203,7 @@ fn enqueueNode(
 
 fn hasValue(node: *const Node) bool {
     switch (node.kind) {
+        .enum_ => return node.enum_values.len != 0,
         .string => return !contradictoryBounds(node.str_min_len, node.str_max_len),
         .array => {
             const min = node.arr_min_items orelse 0;
@@ -231,7 +232,11 @@ fn hasValue(node: *const Node) bool {
 /// The slot is memoised before its target parses, so a recursive ref points
 /// back at it; the grammar only follows a child when it descends into it.
 fn parseRef(ctx: *Ctx, ref: []const u8) ParseError!*const Node {
-    if (ctx.refs.get(ref)) |slot| return slot;
+    if (ctx.refs.get(ref)) |slot| {
+        // A reference to an unfinished slot may have no finite expansion.
+        if (slot.impossible) ctx.needs_viability_check = true;
+        return slot;
+    }
     var target = resolvePointer(ctx.root, ref) orelse return anyLeaf(ctx.arena);
     var hops: u8 = 0;
     while (target == .object) : (hops += 1) {
@@ -241,7 +246,7 @@ fn parseRef(ctx: *Ctx, ref: []const u8) ParseError!*const Node {
         target = resolvePointer(ctx.root, next.string) orelse return anyLeaf(ctx.arena);
     }
     const slot = try ctx.arena.create(Node);
-    slot.* = .{ .kind = .any };
+    slot.* = .{ .kind = .any, .impossible = true };
     try ctx.refs.put(ctx.arena, ref, slot);
     slot.* = (try parseNode(ctx, target)).*;
     return slot;
@@ -305,6 +310,7 @@ fn parseNode(ctx: *Ctx, value: std.json.Value) ParseError!*const Node {
     }
     if (obj.get("enum")) |v| {
         if (v != .array) return error.InvalidSchema;
+        if (v.array.items.len == 0) ctx.needs_viability_check = true;
         const node = try arena.create(Node);
         node.* = .{
             .kind = .enum_,
@@ -320,6 +326,7 @@ fn parseNode(ctx: *Ctx, value: std.json.Value) ParseError!*const Node {
     };
 
     if (type_val == .array) {
+        if (type_val.array.items.len == 0) return error.InvalidSchema;
         var options = try arena.alloc(*const Node, type_val.array.items.len);
         for (type_val.array.items, 0..) |t, i| {
             if (t != .string) return error.InvalidSchema;
@@ -406,7 +413,7 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
         for (props) |prop| required_count += @intFromBool(prop.required);
         const min = if (additional) 0 else (try propertyBound(obj, "minProperties")) orelse 0;
         const max = if (additional) std.math.maxInt(u32) else (try propertyBound(obj, "maxProperties")) orelse std.math.maxInt(u32);
-        if (min > max or min > props.len or required_count > max) ctx.has_impossible_bounds = true;
+        if (min > max or min > props.len or required_count > max) ctx.needs_viability_check = true;
         node.* = .{
             .kind = .object,
             .obj_properties = props,
@@ -419,7 +426,7 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
         return error.UnsupportedConstruct;
     }
 
-    ctx.has_impossible_bounds = ctx.has_impossible_bounds or switch (node.kind) {
+    ctx.needs_viability_check = ctx.needs_viability_check or switch (node.kind) {
         .string => contradictoryBounds(node.str_min_len, node.str_max_len),
         .array => contradictoryBounds(node.arr_min_items, node.arr_max_items),
         else => false,
@@ -632,6 +639,7 @@ test "anyOf becomes any_of node" {
 }
 
 test "type as array compiles to any_of" {
+    try testing.expectError(error.InvalidSchema, parseStr(testing.allocator, "{\"type\":[]}"));
     var s = try parseStr(testing.allocator,
         \\{"type":["string","null"]}
     );

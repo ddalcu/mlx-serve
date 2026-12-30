@@ -1791,8 +1791,16 @@ test "pruning across shared recursive refs preserves viable values at every dept
     try testing.expect(g.isComplete());
 }
 
-test "contradictory string and array alternatives cannot open a value" {
+test "impossible alternatives cannot open a value" {
     for ([_]struct { schema: []const u8, opener: u8 }{
+        .{ .schema = "{\"type\":[\"null\",\"array\"],\"minItems\":1,\"items\":{\"enum\":[]}}", .opener = '[' },
+        .{
+            .schema =
+            \\{"$defs":{"R":{"type":"object","properties":{"x":{"$ref":"#/$defs/R"}},"required":["x"]}},
+            \\ "anyOf":[{"type":"null"},{"$ref":"#/$defs/R"}]}
+            ,
+            .opener = '{',
+        },
         .{ .schema = "{\"type\":[\"null\",\"string\"],\"minLength\":1,\"maxLength\":0}", .opener = '"' },
         .{ .schema = "{\"type\":[\"null\",\"array\"],\"minItems\":1,\"maxItems\":0}", .opener = '[' },
         .{ .schema = "{\"anyOf\":[{\"type\":\"string\",\"minLength\":3,\"maxLength\":1},{\"type\":\"null\"}]}", .opener = '"' },
