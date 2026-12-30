@@ -417,6 +417,15 @@ fn canAcceptFreeWhitespace(frame: *const Frame) bool {
 fn stepExpectValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     const schema = g.top().schema;
     return switch (schema.kind) {
+        .enum_ => try startEnum(g, byte),
+        .any => try startFreeValue(g, byte),
+        .any_of => try startUnion(g, schema.any_of_options, byte),
+        else => try startTypedValue(g, schema.kind, byte),
+    };
+}
+
+fn startTypedValue(g: *Grammar, kind: Kind, byte: u8) std.mem.Allocator.Error!StepResult {
+    return switch (kind) {
         .null_ => try startKeyword(g, byte, "null"),
         .boolean => switch (byte) {
             't' => try startKeyword(g, byte, "true"),
@@ -427,77 +436,45 @@ fn stepExpectValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         .string => startString(g, byte),
         .array => startArray(g, byte),
         .object => startObject(g, byte),
-        .enum_ => try startEnum(g, byte),
-        .any => try startFreeValue(g, byte),
-        .any_of => try startUnion(g, schema.any_of_options, byte),
+        .any, .enum_, .any_of => unreachable,
     };
 }
 
-const ValueType = enum(u3) {
-    null_,
-    boolean,
-    number,
-    string,
-    array,
-    object,
-
-    fn fromKind(kind: Kind) ?ValueType {
-        return switch (kind) {
-            .null_ => .null_,
-            .boolean => .boolean,
-            .integer, .number => .number,
-            .string => .string,
-            .array => .array,
-            .object => .object,
-            .any, .enum_, .any_of => null,
-        };
-    }
-
-    fn fromByte(byte: u8) ?ValueType {
-        return switch (byte) {
-            'n' => .null_,
-            't', 'f' => .boolean,
-            '-', '0'...'9' => .number,
-            '"' => .string,
-            '[' => .array,
-            '{' => .object,
-            else => null,
-        };
-    }
-};
+fn openerKind(byte: u8) ?Kind {
+    return switch (byte) {
+        'n' => .null_,
+        't', 'f' => .boolean,
+        '-', '0'...'9' => .number,
+        '"' => .string,
+        '[' => .array,
+        '{' => .object,
+        else => null,
+    };
+}
 
 fn startUnion(g: *Grammar, options: []const *const Node, byte: u8) std.mem.Allocator.Error!StepResult {
-    const requested = ValueType.fromByte(byte) orelse return .reject;
-    var seen: u8 = 0;
+    const requested = openerKind(byte) orelse return .reject;
+    var seen: std.EnumSet(Kind) = .empty;
     var selected: ?*const Node = null;
     for (options) |option| {
-        const kind = ValueType.fromKind(option.kind) orelse return startFreeValue(g, byte);
-        const bit = @as(u8, 1) << @backingInt(kind);
+        const kind: Kind = switch (option.kind) {
+            .integer => .number,
+            .any, .enum_, .any_of => return startFreeValue(g, byte),
+            else => option.kind,
+        };
         // A shared opener would need parallel grammar states.
-        if (seen & bit != 0) return startFreeValue(g, byte);
-        seen |= bit;
+        if (seen.contains(kind)) return startFreeValue(g, byte);
+        seen.insert(kind);
         if (kind == requested) selected = option;
     }
-    g.top().schema = selected orelse return .reject;
-    return stepExpectValue(g, byte);
+    const branch = selected orelse return .reject;
+    g.top().schema = branch;
+    return startTypedValue(g, branch.kind, byte);
 }
 
 fn startFreeValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     g.top().schema = anyNode();
-    return startAnyValue(g, byte);
-}
-
-fn startAnyValue(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
-    return switch (byte) {
-        '"' => startString(g, byte),
-        '{' => startObject(g, byte),
-        '[' => startArray(g, byte),
-        't' => try startKeyword(g, byte, "true"),
-        'f' => try startKeyword(g, byte, "false"),
-        'n' => try startKeyword(g, byte, "null"),
-        '-', '0'...'9' => startNumber(g, byte),
-        else => .reject,
-    };
+    return startTypedValue(g, openerKind(byte) orelse return .reject, byte);
 }
 
 // ── keyword (true/false/null) ─────────────────────────────────────────────────
@@ -1673,34 +1650,48 @@ test "disjoint union masks types and preserves nested constraints" {
     }
 }
 
-test "impossible object alternatives are masked while viable alternatives keep their types" {
-    const cases = [_]struct { schema: []const u8, value: []const u8 }{
+test "impossible alternatives are masked while viable alternatives keep their types" {
+    for ([_]struct { schema: []const u8, blocked: []const u8, value: []const u8 = "null" }{
         .{
             .schema =
             \\{"type":["null","object"],"properties":{},"additionalProperties":false,"minProperties":1}
             ,
             .value = "null",
+            .blocked = "{\"",
         },
         .{
             .schema =
             \\{"anyOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"boolean"},{"type":"array","minItems":1,"items":{"type":"integer"}}]}
             ,
             .value = "[1]",
+            .blocked = "{\"",
         },
         .{
             .schema =
             \\{"oneOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"boolean"}]}
             ,
             .value = "true",
+            .blocked = "{\"",
         },
-    };
-    for (cases) |case| {
+        .{ .schema = "{\"type\":[\"null\",\"array\"],\"minItems\":1,\"items\":{\"enum\":[]}}", .blocked = "[" },
+        .{
+            .schema =
+            \\{"$defs":{"R":{"type":"object","properties":{"x":{"$ref":"#/$defs/R"}},"required":["x"]}},
+            \\ "anyOf":[{"type":"null"},{"$ref":"#/$defs/R"}]}
+            ,
+            .blocked = "{",
+        },
+        .{ .schema = "{\"type\":[\"null\",\"string\"],\"minLength\":1,\"maxLength\":0}", .blocked = "\"" },
+        .{ .schema = "{\"type\":[\"null\",\"array\"],\"minItems\":1,\"maxItems\":0}", .blocked = "[" },
+        .{ .schema = "{\"anyOf\":[{\"type\":\"string\",\"minLength\":3,\"maxLength\":1},{\"type\":\"null\"}]}", .blocked = "\"" },
+        .{ .schema = "{\"oneOf\":[{\"type\":\"array\",\"minItems\":3,\"maxItems\":1},{\"type\":\"null\"}]}", .blocked = "[" },
+    }) |case| {
         var schema = try parseSchema(testing.allocator, case.schema);
         defer schema.deinit();
         var g = try Grammar.init(testing.allocator, &schema);
         defer g.deinit();
-        try testing.expect(!(try g.allowedBytes()).contains('{'));
-        try testing.expect(!(try g.allowedBytes()).contains('"'));
+        const mask = try g.allowedBytes();
+        for (case.blocked) |byte| try testing.expect(!mask.contains(byte));
         try feed(&g, case.value);
         try testing.expect(g.isComplete());
     }
@@ -1791,31 +1782,6 @@ test "pruning across shared recursive refs preserves viable values at every dept
     try testing.expect(g.isComplete());
 }
 
-test "impossible alternatives cannot open a value" {
-    for ([_]struct { schema: []const u8, opener: u8 }{
-        .{ .schema = "{\"type\":[\"null\",\"array\"],\"minItems\":1,\"items\":{\"enum\":[]}}", .opener = '[' },
-        .{
-            .schema =
-            \\{"$defs":{"R":{"type":"object","properties":{"x":{"$ref":"#/$defs/R"}},"required":["x"]}},
-            \\ "anyOf":[{"type":"null"},{"$ref":"#/$defs/R"}]}
-            ,
-            .opener = '{',
-        },
-        .{ .schema = "{\"type\":[\"null\",\"string\"],\"minLength\":1,\"maxLength\":0}", .opener = '"' },
-        .{ .schema = "{\"type\":[\"null\",\"array\"],\"minItems\":1,\"maxItems\":0}", .opener = '[' },
-        .{ .schema = "{\"anyOf\":[{\"type\":\"string\",\"minLength\":3,\"maxLength\":1},{\"type\":\"null\"}]}", .opener = '"' },
-        .{ .schema = "{\"oneOf\":[{\"type\":\"array\",\"minItems\":3,\"maxItems\":1},{\"type\":\"null\"}]}", .opener = '[' },
-    }) |case| {
-        var schema = try parseSchema(testing.allocator, case.schema);
-        defer schema.deinit();
-        var g = try Grammar.init(testing.allocator, &schema);
-        defer g.deinit();
-        try testing.expect(!(try g.allowedBytes()).contains(case.opener));
-        try feed(&g, "null");
-        try testing.expect(g.isComplete());
-    }
-}
-
 test "closed property masks accept every prefix of each valid escape spelling" {
     var schema = try parseSchema(testing.allocator,
         \\{"type":["null","object"],"properties":{"a\"\\/é😀\n":{"type":"boolean"}},"additionalProperties":false,"minProperties":1}
@@ -1844,24 +1810,30 @@ test "closed property masks reject malformed or mismatched escape prefixes" {
         \\{"type":"object","properties":{"a\"b":{"type":"boolean"},"a😀":{"type":"boolean"},"aé":{"type":"boolean"}},"additionalProperties":false,"minProperties":1}
     );
     defer schema.deinit();
-    for ([_]struct { prefix: []const u8, bad: u8, good: u8 }{
-        .{ .prefix = "{\"a\\", .bad = 'q', .good = '"' },
-        .{ .prefix = "{\"a\\u", .bad = 'z', .good = 'D' },
-        .{ .prefix = "{\"a\\u00", .bad = 'f', .good = '2' },
-        .{ .prefix = "{\"a\\uD", .bad = 'E', .good = '8' },
-        .{ .prefix = "{\"a\\uD83D", .bad = '"', .good = '\\' },
-        .{ .prefix = "{\"a\\uD83D\\uD", .bad = '8', .good = 'E' },
-        .{ .prefix = "{\"a\xf0", .bad = 0x80, .good = 0x9f },
+    for ([_]struct { prefix: []const u8, rejected: []const u8, accepted: u8 }{
+        .{ .prefix = "{\"a\\", .rejected = "q", .accepted = '"' },
+        .{ .prefix = "{\"a\\u", .rejected = "z", .accepted = 'D' },
+        .{ .prefix = "{\"a\\u00", .rejected = "f", .accepted = '2' },
+        .{ .prefix = "{\"a\\uD", .rejected = "E", .accepted = '8' },
+        .{ .prefix = "{\"a\\uD83D", .rejected = "\"", .accepted = '\\' },
+        .{ .prefix = "{\"a\\uD83D\\uD", .rejected = "8", .accepted = 'E' },
+        .{ .prefix = "{\"a\xf0", .rejected = "\x80", .accepted = 0x9f },
     }) |case| {
-        var g = try Grammar.init(testing.allocator, &schema);
-        defer g.deinit();
-        try feed(&g, case.prefix);
-        const mask = try g.allowedBytes();
-        try testing.expect(!mask.contains(case.bad));
-        try testing.expect(mask.contains(case.good));
-        try testing.expect(!try g.acceptByte(case.bad));
-        try testing.expect(try g.acceptByte(case.good));
+        try expectPrefixMask(&schema, case.prefix, case.rejected, case.accepted);
     }
+}
+
+fn expectPrefixMask(schema: *const schema_mod.Schema, prefix: []const u8, rejected: []const u8, accepted: u8) !void {
+    var g = try Grammar.init(testing.allocator, schema);
+    defer g.deinit();
+    try feed(&g, prefix);
+    const mask = try g.allowedBytes();
+    for (rejected) |byte| {
+        try testing.expect(!mask.contains(byte));
+        try testing.expect(!try g.acceptByte(byte));
+    }
+    try testing.expect(mask.contains(accepted));
+    try testing.expect(try g.acceptByte(accepted));
 }
 
 test "escaped open keys resolve to their declared schemas" {
@@ -1934,15 +1906,6 @@ test "string masks wait for a complete scalar and require legal continuations" {
         .{ .prefix = "\"\xed", .rejected = "\"\xa0", .accepted = 0x9f },
         .{ .prefix = "\"\xf4", .rejected = "\x90x", .accepted = 0x8f },
     }) |case| {
-        var g = try Grammar.init(testing.allocator, &schema);
-        defer g.deinit();
-        try feed(&g, case.prefix);
-        const mask = try g.allowedBytes();
-        for (case.rejected) |byte| {
-            try testing.expect(!mask.contains(byte));
-            try testing.expect(!try g.acceptByte(byte));
-        }
-        try testing.expect(mask.contains(case.accepted));
-        try testing.expect(try g.acceptByte(case.accepted));
+        try expectPrefixMask(&schema, case.prefix, case.rejected, case.accepted);
     }
 }

@@ -28,55 +28,14 @@ test "schema check: schemas the grammar rejects get a named message, valid ones 
     try std.testing.expect((try check("{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\"}},\"required\":[\"a\"]}")) == null);
 }
 
-test "schema check accepts null when an object in a type list is impossible" {
-    try std.testing.expectEqual(null, try check(
+test "schema check accepts viable values and alternatives" {
+    for ([_][]const u8{
         \\{"type":["null","object"],"properties":{},"additionalProperties":false,"minProperties":1}
-    ));
-}
-
-test "schema check accepts a viable anyOf sibling of an impossible object" {
-    try std.testing.expectEqual(null, try check(
+        ,
         \\{"anyOf":[{"type":"object","properties":{},"additionalProperties":false,"minProperties":1},{"type":"boolean"}]}
-    ));
-}
-
-test "schema check accepts omission of an impossible optional property" {
-    try std.testing.expectEqual(null, try check(
+        ,
         \\{"type":"object","properties":{"optional":{"type":"object","properties":{},"additionalProperties":false,"minProperties":1}},"additionalProperties":false}
-    ));
-}
-
-test "schema check rejects schemas with no remaining value" {
-    for ([_][]const u8{
-        \\{"type":"object","additionalProperties":false,"minProperties":1}
         ,
-        \\{"type":"object","properties":{"child":{"type":"object","additionalProperties":false,"minProperties":1}},"required":["child"],"additionalProperties":false}
-        ,
-        \\{"type":"object","properties":{"child":{"type":"object","additionalProperties":false,"minProperties":1}},"minProperties":1,"additionalProperties":false}
-        ,
-        \\{"anyOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"object","additionalProperties":false,"minProperties":2}]}
-        ,
-        \\{"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,"minProperties":1}}
-        ,
-        \\{"anyOf":[{"$ref":"#"},{"type":"object","additionalProperties":false,"minProperties":1}]}
-        ,
-    }) |raw| try std.testing.expectEqualStrings("JSON schema is invalid (InvalidSchema)", (try check(raw)) orelse return error.TestExpectedError);
-}
-
-test "schema check still rejects malformed or unsupported alternatives" {
-    try std.testing.expectEqualStrings("JSON schema is invalid (InvalidSchema)", (try check(
-        \\{"type":["null","object"],"additionalProperties":false,"minProperties":-1}
-    )) orelse return error.TestExpectedError);
-    try std.testing.expectEqualStrings("JSON schema is invalid (InvalidSchema)", (try check(
-        \\{"type":"object","properties":{"child":{"type":"object","additionalProperties":false,"maxProperties":"1"}},"additionalProperties":false}
-    )) orelse return error.TestExpectedError);
-    try std.testing.expectEqualStrings("JSON schema cannot be enforced (UnsupportedConstruct): an unknown type, tuple items or another construct the grammar does not support", (try check(
-        \\{"anyOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"bool"}]}
-    )) orelse return error.TestExpectedError);
-}
-
-test "schema check keeps viable siblings and optional properties with contradictory length bounds" {
-    for ([_][]const u8{
         \\{"type":["null","string"],"minLength":1,"maxLength":0}
         ,
         \\{"type":["null","array"],"minItems":1,"maxItems":0}
@@ -92,17 +51,26 @@ test "schema check keeps viable siblings and optional properties with contradict
     }) |raw| try std.testing.expectEqual(null, try check(raw));
 }
 
-test "schema check rejects sole and required properties with contradictory length bounds" {
-    for ([_][]const u8{
-        \\{"type":"string","minLength":1,"maxLength":0}
-        ,
-        \\{"type":"array","minItems":1,"maxItems":0}
-        ,
-        \\{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":0}},"required":["text"],"additionalProperties":false}
-        ,
-        \\{"type":"object","properties":{"list":{"type":"array","minItems":1,"maxItems":0}},"required":["list"],"additionalProperties":true}
-        ,
-        \\{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":0}},"minProperties":1,"additionalProperties":false}
-        ,
-    }) |raw| try std.testing.expectEqualStrings("JSON schema is invalid (InvalidSchema)", (try check(raw)) orelse return error.TestExpectedError);
+test "schema check reports invalid schemas and unsupported alternatives" {
+    const invalid = "JSON schema is invalid (InvalidSchema)";
+    const unsupported = "JSON schema cannot be enforced (UnsupportedConstruct): an unknown type, tuple items or another construct the grammar does not support";
+    for ([_]struct { raw: []const u8, expected: []const u8 = invalid }{
+        .{ .raw = "{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}" },
+        .{ .raw = "{\"type\":\"object\",\"properties\":{\"child\":{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}},\"required\":[\"child\"],\"additionalProperties\":false}" },
+        .{ .raw = "{\"type\":\"object\",\"properties\":{\"child\":{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}},\"minProperties\":1,\"additionalProperties\":false}" },
+        .{ .raw = "{\"anyOf\":[{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1},{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":2}]}" },
+        .{ .raw = "{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}}" },
+        .{ .raw = "{\"anyOf\":[{\"$ref\":\"#\"},{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1}]}" },
+        .{ .raw = "{\"type\":[\"null\",\"object\"],\"additionalProperties\":false,\"minProperties\":-1}" },
+        .{ .raw = "{\"type\":\"object\",\"properties\":{\"child\":{\"type\":\"object\",\"additionalProperties\":false,\"maxProperties\":\"1\"}},\"additionalProperties\":false}" },
+        .{ .raw = "{\"type\":\"string\",\"minLength\":1,\"maxLength\":0}" },
+        .{ .raw = "{\"type\":\"array\",\"minItems\":1,\"maxItems\":0}" },
+        .{ .raw = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":0}},\"required\":[\"text\"],\"additionalProperties\":false}" },
+        .{ .raw = "{\"type\":\"object\",\"properties\":{\"list\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":0}},\"required\":[\"list\"],\"additionalProperties\":true}" },
+        .{ .raw = "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":0}},\"minProperties\":1,\"additionalProperties\":false}" },
+        .{ .raw = "{\"anyOf\":[{\"type\":\"object\",\"additionalProperties\":false,\"minProperties\":1},{\"type\":\"bool\"}]}", .expected = unsupported },
+    }) |case| {
+        const actual = (try check(case.raw)) orelse return error.TestExpectedError;
+        try std.testing.expectEqualStrings(case.expected, actual);
+    }
 }
