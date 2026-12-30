@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MLXCore
 
@@ -86,6 +87,15 @@ final class DownloadManagerReadyTests: XCTestCase {
                             tags: ["mlx"], safetensors: nil, pipelineTag: "text-to-speech")
         model.config = HFConfigMeta(modelType: "fish_drama3")
         model.mediaStructureVerified = true
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let preset = AudioModelPreset.drama3.asCustom(id: repo)
+        let pane = MediaModelChooser.pane(
+            all: AudioModelPreset.all, onThisMac: [preset], capability: "speech",
+            selected: .constant(preset), lanModel: .constant(nil),
+            capabilityOf: { _ in "" }, resolveCustom: { _ in nil }, bundleOf: { $0.bundle },
+            downloads: manager, onDownloadFinished: {}, persist: {})
+        XCTAssertTrue(pane.isDownloaded(preset), "A server-discovered external pack is available")
+        manager.downloads = [:]  // Invalidate the external lookup before creating a managed pack.
         let dir = URL(fileURLWithPath: DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repo))
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try Data(#"{"model_type":"fish_drama3"}"#.utf8).write(to: dir.appendingPathComponent("config.json"))
@@ -93,8 +103,8 @@ final class DownloadManagerReadyTests: XCTestCase {
         let weight = Data(repeating: 1, count: 1_100_000)
         try weight.write(to: dir.appendingPathComponent("codec.safetensors"))
         try weight.write(to: dir.appendingPathComponent("model-00001-of-00002.safetensors"))
-        let manager = DownloadManager(modelsRoot: tempRoot)
         XCTAssertFalse(manager.isReady(model))
+        XCTAssertFalse(pane.isDownloaded(preset))
         manager.downloads[repo] = DownloadManager.DownloadState(status: .downloading)
         let last = dir.appendingPathComponent("model-00002-of-00002.safetensors")
         try Data().write(to: last)
@@ -102,6 +112,7 @@ final class DownloadManagerReadyTests: XCTestCase {
         try weight.write(to: last)
         manager.downloads[repo]?.status = .completed
         XCTAssertTrue(manager.isReady(model))
+        XCTAssertTrue(pane.isDownloaded(preset))
     }
 
     func testADeletedQuantShowsAtOnce() throws {
