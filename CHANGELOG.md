@@ -33,6 +33,7 @@
 - **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
 - **A warm-up that a busy server cut short runs again at the next load**, instead of never.
 - **A style LoRA can start after the first step**: `lora_start_steps` on Krea 2, Qwen-Image, FLUX.2 and MOSS-Image keeps the base model's composition and applies the style from the step you name.
+- **A streamed chat or `/v1/messages` reply logs how long it took**: its `<- N+M tokens streamed (Nms)` line carries the time, as a streamed `/v1/completions` reply's already did.
 
 ### Before you upgrade
 
