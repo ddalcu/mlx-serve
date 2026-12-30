@@ -134,6 +134,8 @@ fn printUsage(io: std.Io) void {
         \\                      HuggingFace "org/repo")
         \\  pull <model>        Download a model into ~/.mlx-serve/models
         \\  list                Show downloaded models
+        \\  gnm-fit <pack> <width> <height>
+        \\                      macOS: fit one RGB24 portrait for the Avatar editor
         \\  serve               Start the server over ~/.mlx-serve/models
         \\                      (every pulled model loads on demand by name)
         \\  worker              Lend this Mac to another Mac's --dist host:
@@ -742,7 +744,14 @@ pub fn main(init: std.process.Init) !void {
     var repl_after_serve = false;
     if (args.len >= 2 and args[1].len > 0 and args[1][0] != '-') {
         const cmd = args[1];
-        if (std.mem.eql(u8, cmd, "pull")) {
+        if (std.mem.eql(u8, cmd, "gnm-fit") and @import("builtin").os.tag == .macos) {
+            env.set(.MLX_ENABLE_TF32, "0");
+            @import("plugins/gnm/fit.zig").run(io, args[2..]) catch |err| {
+                log.err("gnm-fit failed: {t}\n", .{err});
+                std.process.exit(1);
+            };
+            return;
+        } else if (std.mem.eql(u8, cmd, "pull")) {
             if (args.len < 3) {
                 log.err("usage: mlx-serve pull <model>\n", .{});
                 std.process.exit(1);
@@ -811,7 +820,7 @@ pub fn main(init: std.process.Init) !void {
             try launch_mod.cmdLaunch(allocator, io, args[2..]);
             return;
         } else {
-            log.err("unknown command '{s}' (expected run, pull, list, launch, serve, plugin, worker, dist-probe, or dist-cut)\n", .{cmd});
+            log.err("unknown command '{s}' (expected run, pull, list, launch, serve, plugin, gnm-fit, worker, dist-probe, or dist-cut)\n", .{cmd});
             std.process.exit(1);
         }
     }

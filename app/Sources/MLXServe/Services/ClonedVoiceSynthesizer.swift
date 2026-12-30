@@ -48,6 +48,7 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
 
     private let system: any SpeechSynthesizing
     private let voice: () -> NeuralVoice?
+    var sessionVoice: NeuralVoice?
     /// The active agent's own Apple voice, re-read per utterance; nil keeps `voiceIdentifier`.
     private let systemVoice: () -> String?
     private let synthesizeClone: CloneSynth
@@ -65,7 +66,13 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
     private var texts: [(String, NeuralVoice)] = []
     /// Synthesized audio — or the fallback text of a failed synthesis —
     /// awaiting playback in submit order (pipeline stage 2).
-    private enum Utterance { case clone(Data), stream(String), fallback(String) }
+    private enum Utterance { case clone(Data, String), stream(String), fallback(String) }
+    private var currentText: String?
+    private var samplePlayback: ((String) -> SpeechCue?)?
+    var speechCue: SpeechCue? {
+        if let currentText, let cue = samplePlayback?(currentText) { return cue }
+        return system.speechCue
+    }
     private var playQueue: [Utterance] = []
     private var synthPumping = false
     private var playPumping = false
@@ -129,6 +136,7 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
             unloadClone: { await tts.unload() },
             prewarmClone: { sel in await tts.prewarm(voice: sel) }
         )
+        samplePlayback = { text in player.cue(text) ?? pcm.cue(text) }
         streamPhonon = { text in
             var started = false
             let wav = await tts.synthesize(text: text, voice: .phonon) { frame in
@@ -153,7 +161,7 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
     /// voice needs nothing — and failure is fine: the first sentence simply
     /// pays what it always paid.
     func prewarm() {
-        guard let prewarmClone, case let sel? = voice(), case .clone = sel else { return }
+        guard let prewarmClone, let sel = sessionVoice ?? voice(), case .clone = sel else { return }
         Task { await prewarmClone(sel) }
     }
 
@@ -162,7 +170,7 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
     func enqueue(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        guard let sel = voice() else {
+        guard let sel = sessionVoice ?? voice() else {
             // No neural voice → system, in the active agent's own voice when it picked one.
             system.voiceIdentifier = systemVoice() ?? voiceIdentifier
             system.enqueue(trimmed)
@@ -173,6 +181,7 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
     }
 
     func stop() {
+        currentText = nil
         generation += 1
         texts.removeAll()
         playQueue.removeAll()
@@ -212,7 +221,7 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
                 }
                 let audio = await self.synthesizeClone(text, sel)
                 guard self.generation == gen else { return }
-                self.playQueue.append(audio.map { .clone($0) } ?? .fallback(text))
+                self.playQueue.append(audio.map { .clone($0, text) } ?? .fallback(text))
                 self.pumpPlay()
             }
             guard let self, self.generation == gen else { return }
@@ -231,13 +240,16 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
             while let self, self.generation == gen, !self.playQueue.isEmpty {
                 switch self.playQueue.removeFirst() {
                 case .stream(let text):
+                    self.currentText = text
                     let played = await self.streamPhonon?(text)
                     if self.generation == gen, played != true { await self.speakViaSystem(text) }
-                case .clone(let audio):
+                case .clone(let audio, let text):
+                    self.currentText = text
                     await self.playClone(audio)
                 case .fallback(let text):
                     await self.speakViaSystem(text)
                 }
+                if self.generation == gen { self.currentText = nil }
             }
             guard let self, self.generation == gen else { return }
             self.playPumping = false
@@ -449,6 +461,16 @@ private final class SpeechPCMPlayer {
     private var engine: AVAudioEngine?
     private var node: AVAudioPlayerNode?
     private var queued = 0
+    private var levels = [Float]()
+    private var energy: Float = 0
+    private var samplesInWindow = 0
+    func cue(_ text: String) -> SpeechCue? {
+        guard let node, let t = node.lastRenderTime, let clock = node.playerTime(forNodeTime: t) else { return nil }
+        let i = Int(clock.sampleTime) / 480
+        guard levels.indices.contains(i) else { return nil }
+        let duration = max(1, max(levels.count, text.count * 3))
+        return SpeechCue(text: text, progress: Float(i)/Float(duration), level: levels[i])
+    }
     private var waiter: CheckedContinuation<Void, Never>?
 
     func enqueue(_ data: Data) -> Bool {
@@ -459,7 +481,15 @@ private final class SpeechPCMPlayer {
         buffer.frameLength = count
         data.withUnsafeBytes { raw in
             for i in 0..<Int(count) {
-                samples[i] = Float(raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)) / 32768
+                let sample = Float(raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)) / 32768
+                samples[i] = sample
+                energy += sample * sample
+                samplesInWindow += 1
+                if samplesInWindow == 480 {
+                    levels.append(min(1, sqrt(energy / 480) * 7))
+                    samplesInWindow = 0
+                    energy = 0
+                }
             }
         }
         if node == nil {
@@ -496,6 +526,9 @@ private final class SpeechPCMPlayer {
         engine?.stop()
         engine = nil
         queued = 0
+        levels.removeAll(keepingCapacity: true)
+        samplesInWindow = 0
+        energy = 0
         finish()
     }
 
@@ -509,6 +542,14 @@ private final class SpeechPCMPlayer {
 final class VoiceClonePlayer: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
     private var continuation: CheckedContinuation<Void, Never>?
+
+    func cue(_ text: String) -> SpeechCue? {
+        guard let p = player, p.isPlaying, p.duration > 0 else { return nil }
+        if !p.isMeteringEnabled { p.isMeteringEnabled = true }
+        p.updateMeters()
+        let level = min(1, max(0, (p.averagePower(forChannel: 0) + 47) / 34))
+        return SpeechCue(text: text, progress: Float(p.currentTime / p.duration), level: level)
+    }
 
     func play(_ data: Data) async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in

@@ -52,7 +52,22 @@ struct Model3DGenView: View {
     var body: some View {
         // No window-sized floor — see ImageGenView: pages shrink their
         // preview side, they don't overflow the detail column.
-        readyView
+        VStack(spacing: 0) {
+            Picker("3D mode", selection: $service.avatarMode) {
+                Text("Generate 3D").tag(false)
+                Text("Avatar").tag(true)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 300)
+            .padding(.vertical, 10)
+            Divider()
+            if service.avatarMode {
+                GNMEditorView(editor: service.avatar)
+            } else {
+                readyView
+            }
+        }
         .onAppear {
             if !didHydrate {
                 hydrating = true
@@ -944,8 +959,13 @@ enum GLBMeshLoader {
 
         let material = SCNMaterial()
         material.lightingModel = .physicallyBased
+        material.isDoubleSided = materials[index]["doubleSided"] as? Bool ?? false
         if let albedo = textureImage(pbr["baseColorTexture"] as? [String: Any]) {
             material.diffuse.contents = albedo
+        }
+        if let slot = materials[index]["normalTexture"] as? [String: Any], let normal = textureImage(slot) {
+            material.normal.contents = normal
+            material.normal.intensity = CGFloat(slot["scale"] as? Double ?? 1.0)
         }
         if let mr = textureImage(pbr["metallicRoughnessTexture"] as? [String: Any]) {
             // glTF packs G = roughness, B = metallic.

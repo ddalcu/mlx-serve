@@ -23,6 +23,8 @@ export fn msv_test_process_init() void {
 }
 
 test {
+    _ = @import("plugins/gnm/crop.zig");
+    _ = @import("plugins/gnm/rotation.zig");
     _ = @import("test_process.zig");
     _ = @import("plugins/stable_audio3/plugin.zig");
     _ = @import("host/media_jobs/plugin/flip_test.zig");

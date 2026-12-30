@@ -74,6 +74,7 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
     private var voicedSeconds: TimeInterval = 0
 
     private let transcribe: @MainActor ([Float]) async -> String?
+    var sessionModel: String?
     private let ready: @MainActor () -> Bool
     private var speaking = false
     private var speechStartedAt = Date()
@@ -95,7 +96,8 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
 
     func preflight() async -> VoicePreflight.Snapshot {
         VoicePreflight.Snapshot(micAuthorized: await AudioRecorder.requestPermission(),
-                                asrReady: VoicePreflight.asrReady(wantsWords: wantsWords?() ?? true, onDisk: ready()))
+                                asrReady: VoicePreflight.asrReady(wantsWords: wantsWords?() ?? true,
+                                    onDisk: sessionModel.map { FileManager.default.fileExists(atPath: $0) } ?? ready()))
     }
 
     /// Returns before the mic is open; a mic that cannot open is reported through `onError`.
@@ -199,8 +201,10 @@ final class ServerSpeechRecognizer: SpeechRecognizing {
         }
         transcribing = true
         let gen = generation
-        Task { [weak self, transcribe] in
-            let text = await transcribe(pcm)
+        Task { [weak self, transcribe, sessionModel] in
+            let text: String?
+            if let sessionModel { text = await VoiceASR.transcribe(pcm, using: sessionModel) }
+            else { text = await transcribe(pcm) }
             guard let self, gen == self.generation else { return }
             self.transcribing = false
             if let text {

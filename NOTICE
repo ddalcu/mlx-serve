@@ -14,6 +14,16 @@ Apache License, Version 2.0
 ================================================================================
 
 --------------------------------------------------------------------------------
+Google GNM v4
+https://github.com/google/gnm
+Copyright 2026 Google LLC
+Licensed under the Apache License, Version 2.0.
+
+The portrait fitting code in src/plugins/gnm adapts the GNM iterative detector,
+ROI and camera calculations to Zig. The model weights, LiteRT runtime and
+Stella rig are supplied separately by the user.
+
+--------------------------------------------------------------------------------
 Splash
 https://github.com/incoai/splash
 Copyright incoai / Splash contributors

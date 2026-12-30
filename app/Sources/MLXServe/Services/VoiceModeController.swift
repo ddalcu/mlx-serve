@@ -132,11 +132,16 @@ final class VoiceModeController: ObservableObject {
 
     private let recognizer: any SpeechRecognizing
     private let synthesizer: any SpeechSynthesizing
+    var speechCue: SpeechCue? { state == .speaking ? synthesizer.speechCue : nil }
     private let loadingCue: any LoadingCue
     private let chime: WakeChime
     /// Whether the chat model hears the recording itself (`ModelInfo.speaks`): it gets the utterance's audio, and
     /// the chosen voice reads its answer like any other model's. Asked per turn.
     var modelSpeaks: (() -> Bool)?
+    private var transcriptionModel: String? {
+        didSet { (recognizer as? ServerSpeechRecognizer)?.sessionModel = transcriptionModel }
+    }
+    private var sendsAudio: Bool { transcriptionModel == nil && modelSpeaks?() == true }
     /// The chat window's tab folder index (mini RAG), as a typed turn there gets it.
     var turnDocumentIndex: ((UUID) -> DocumentIndex?)?
     /// The chat window's voice: every utterance is a turn (no wake word, no spoken agent switch), always in the
@@ -389,7 +394,7 @@ final class VoiceModeController: ObservableObject {
         // wake word always needs words.
         recognizer.wantsWords = { [weak self] in
             guard let self, self.chatMode else { return true }
-            return self.modelSpeaks?() != true
+            return !self.sendsAudio
         }
         recognizer.onSpeechStarted = { [weak self] in self?.handleSpeechStarted() }
         recognizer.onFinalTranscript = { [weak self] t in self?.handleFinalTranscript(t) }
@@ -403,10 +408,13 @@ final class VoiceModeController: ObservableObject {
     /// Authorize, open the mic and enter the listening state. Returns false if the pre-flight
     /// fails; a mic that then cannot open is reported through the recognizer's `onError`.
     /// `session`: the conversation to talk into (the chat window's tab); nil routes like the tray.
-    func begin(session: UUID? = nil) async -> Bool {
+    func begin(session: UUID? = nil, transcription: String? = nil, speech: NeuralVoice? = nil) async -> Bool {
+        transcriptionModel = transcription
+        defer { if !isActive { transcriptionModel = nil } }
         // Non-invasive pre-flight: the mic and the speech model; if one is missing, surface a precise notice in the
         // panel instead of opening a dead mic. No modal.
         let snapshot = await recognizer.preflight()
+        guard !Task.isCancelled else { return false }
         if let issue = VoicePreflight.firstIssue(snapshot) {
             setupIssue = issue
             send(.failed(VoicePreflight.shortMessage(for: issue)))
@@ -419,6 +427,7 @@ final class VoiceModeController: ObservableObject {
         // tab, or the tray agent's own thread. The orb/toggle render only in
         // this session's tab from here on.
         boundSessionId = session ?? turnContext?().sessionId
+        (synthesizer as? ClonedVoiceSynthesizer)?.sessionVoice = speech
         // Fire-and-forget: pre-embed a clone reference clip NOW so the first
         // spoken sentence starts from a warm speaker-embedding cache
         // (docs/qwentts-cache.md — the only lever for the first sentence).
@@ -442,6 +451,8 @@ final class VoiceModeController: ObservableObject {
         send(.stop)
         recognizer.stop()
         synthesizer.shutdown()   // stop + release the clone TTS model, if loaded
+        transcriptionModel = nil
+        (synthesizer as? ClonedVoiceSynthesizer)?.sessionVoice = nil
         resetTurn()
         level = 0
         isMuted = false
@@ -556,7 +567,7 @@ final class VoiceModeController: ObservableObject {
         // A model that hears gets the utterance itself (tone and all), tools or not; its text answer is read below.
         var audio: [ChatAudio]? = nil
         var userText = text
-        if modelSpeaks?() == true, !pcm.isEmpty {
+        if sendsAudio, !pcm.isEmpty {
             audio = [ChatAudio(name: "voice.wav", pcm: pcm.withUnsafeBufferPointer { Data(buffer: $0) })]
             userText = ""
         }

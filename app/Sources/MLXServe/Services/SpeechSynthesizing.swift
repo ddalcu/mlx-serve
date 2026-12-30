@@ -8,6 +8,8 @@ import AVFoundation
 protocol SpeechSynthesizing: AnyObject {
     /// True while at least one utterance is queued or being spoken.
     var isSpeaking: Bool { get }
+    /// A preview samples this clock only while a face is on screen.
+    var speechCue: SpeechCue? { get }
     /// The `AVSpeechSynthesisVoice` identifier to speak with; nil = system default.
     var voiceIdentifier: String? { get set }
     /// Fired (on the main actor) when the last queued utterance finishes and the
@@ -30,6 +32,7 @@ protocol SpeechSynthesizing: AnyObject {
 }
 
 extension SpeechSynthesizing {
+    var speechCue: SpeechCue? { nil }
     func shutdown() { stop() }
     func prewarm() {}
 }
@@ -60,6 +63,13 @@ final class SystemSpeechSynthesizer: NSObject, SpeechSynthesizing {
         return s
     }
     private var pending = 0
+    private var word: (String, NSRange, TimeInterval)?
+    var speechCue: SpeechCue? {
+        guard isSpeaking, let (text, range, start) = word else { return nil }
+        let phase = Float(ProcessInfo.processInfo.systemUptime - start) / max(0.11, Float(range.length) * 0.065)
+        let progress = (Float(range.location) + Float(range.length) * min(1, phase)) / Float(max(1, text.utf16.count))
+        return SpeechCue(text: text, progress: progress, level: phase < 1 ? 0.26 + 0.55 * sin(.pi * phase) : 0)
+    }
 
     /// Optional explicit voice; nil → the system default for the user's language.
     var voice: AVSpeechSynthesisVoice?
@@ -89,17 +99,27 @@ final class SystemSpeechSynthesizer: NSObject, SpeechSynthesizing {
 
     func stop() {
         pending = 0
+        word = nil
         synthStorage?.stopSpeaking(at: .immediate)
     }
 
     private func finishedOne() {
         guard pending > 0 else { return }
+        word = nil
         pending -= 1
         if pending == 0 { onQueueDrained?() }
     }
 }
 
 extension SystemSpeechSynthesizer: AVSpeechSynthesizerDelegate {
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, willSpeakRangeOfSpeechString range: NSRange,
+                                       utterance: AVSpeechUtterance) {
+        let text = utterance.speechString
+        Task { @MainActor in
+            if self.pending > 0 { self.word = (text, range, ProcessInfo.processInfo.systemUptime) }
+        }
+    }
+
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in self.finishedOne() }

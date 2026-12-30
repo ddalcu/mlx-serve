@@ -41,6 +41,7 @@ final class VoiceModeControllerTests: XCTestCase {
     }
 
     final class FakeSynth: SpeechSynthesizing {
+        var speechCue: SpeechCue?
         private(set) var enqueued: [String] = []
         private(set) var stopCount = 0
         private var pending = 0
@@ -171,6 +172,19 @@ final class VoiceModeControllerTests: XCTestCase {
     }
 
     // MARK: Tests
+
+    func testAvatarFollowsPlaybackOnlyUntilInterruption() async {
+        let (controller, mic, speech, _, _) = makeRunnable()
+        await beginAndSubmit(controller, mic)
+        XCTAssertNil(controller.speechCue)
+        controller.observeAssistant(messageId: "reply", content: "Hello there!", generating: false)
+        XCTAssertNil(controller.speechCue, "Queuing text should not start facial motion.")
+        speech.speechCue = SpeechCue(text: "Hello there!", progress: 0.25, level: 0.8)
+        XCTAssertEqual(controller.speechCue?.level, 0.8)
+        controller.bargeIn()
+        XCTAssertNil(controller.speechCue)
+        controller.end()
+    }
 
     func testBeginOpensListeningAndStartsMic() async {
         let (c, rec, _) = make()
@@ -303,6 +317,25 @@ final class VoiceModeControllerTests: XCTestCase {
     }
 
     // MARK: Chat-window voice (its own instance: no wake word, the tray yields the mic)
+
+    func testSessionSpeechSelectionStopsWithAvatar() async {
+        let rec = FakeRecognizer()
+        let synth = ClonedVoiceSynthesizer(system: FakeSynth(), voice: { nil },
+            synthesizeClone: { _, _ in nil }, playClone: { _ in })
+        let controller = VoiceModeController(recognizer: rec, synthesizer: synth,
+            loadingCue: FakeCue(), chime: FakeWakeChime(), chatMode: true)
+        controller.modelSpeaks = { true }
+        _ = await controller.begin(session: UUID(), transcription: "/test/asr", speech: .kokoro(voice: "af_heart"))
+        XCTAssertEqual(rec.wantsWords?(), true)
+        XCTAssertEqual(synth.sessionVoice, .kokoro(voice: "af_heart"))
+        controller.end()
+        XCTAssertNil(synth.sessionVoice)
+        XCTAssertEqual(rec.wantsWords?(), false)
+        rec.authorized = false
+        _ = await controller.begin(session: UUID(), transcription: "/test/asr", speech: .phonon)
+        XCTAssertNil(synth.sessionVoice)
+        XCTAssertEqual(rec.wantsWords?(), false)
+    }
 
     func testChatVoiceNeedsNoWakeWord() async {
         let rec = FakeRecognizer(); let runner = FakeRunner()

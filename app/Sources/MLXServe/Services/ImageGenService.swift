@@ -27,7 +27,7 @@ final class ImageGenService: ObservableObject {
     private let api = APIClient()
     private var generationSeq = 0
     private(set) var lastRequest: ImageGenRequest?
-    private let imagesRoot: String
+    let imagesRoot: String
 
     private func setPhase(_ p: Phase, for gen: Int) {
         guard gen == generationSeq else { return }
@@ -191,16 +191,16 @@ final class ImageGenService: ObservableObject {
     /// (`phase`/`task`/`recent`) — so an agent generation never hijacks the Image
     /// window. Honors the request's `keepResident` like the interactive path.
     /// `onProgress` drives the chat's own meter.
-    func generateForAgent(_ request: ImageGenRequest, server: ServerManager,
+    func generateForAgent(_ request: ImageGenRequest, server: ServerManager, outputURL: URL? = nil,
                           onProgress: ((MediaGenProgress) -> Void)? = nil) async throws -> String {
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw GenError.emptyPrompt
         }
-        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
+        guard request.lanModelId != nil || server.resolveModelDir(request.model.repo) != nil else {
             throw GenError.notDownloaded(request.model.name)
         }
 
-        let outputPath = Self.makeOutputPath(prompt: request.prompt)
+        let outputPath = outputURL?.path ?? Self.makeOutputPath(prompt: request.prompt, root: imagesRoot)
         let seedToSend = request.seed >= 0 ? request.seed : Int.random(in: 0...0xFFFF_FFFF)
         let keep = request.keepResident
         let steps = request.steps

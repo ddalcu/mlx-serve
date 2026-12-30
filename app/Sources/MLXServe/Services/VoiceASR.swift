@@ -17,8 +17,8 @@ enum VoiceASR {
     static var ready: Bool { app.flatMap { modelPath($0.localModels, engine: $0.serverOptions.transcribeEngine) } != nil }
 
     /// What `pcm` (16 kHz mono) says; nil for no words, no speech model, or a failed request.
-    static func transcribe(_ pcm: [Float]) async -> String? {
-        guard let app, let model = modelPath(app.localModels, engine: app.serverOptions.transcribeEngine), !pcm.isEmpty else { return nil }
+    static func transcribe(_ pcm: [Float], using selected: String? = nil) async -> String? {
+        guard let app, let model = selected ?? modelPath(app.localModels, engine: app.serverOptions.transcribeEngine), !pcm.isEmpty else { return nil }
         let wav = AudioReference.wavData(fromMonoFloat: pcm, sampleRate: UtteranceAudio.sampleRate)
         let server = app.server.baseURL
         guard let data = try? await TrayTranscript.post(wav, model: model, server: server, format: "json") else { return nil }

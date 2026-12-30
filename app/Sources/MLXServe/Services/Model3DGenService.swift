@@ -20,6 +20,8 @@ final class Model3DGenService: ObservableObject {
         case failed(String)
     }
 
+    let avatar = GNMEditor()
+    @Published var avatarMode = false
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var recent: [String] = []  // recent output paths, newest first
     @Published private(set) var log: [String] = []
