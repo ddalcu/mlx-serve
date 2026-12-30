@@ -14,7 +14,7 @@ pub const PackDir = common.PackDir;
 
 pub const version: u32 = 1;
 
-pub const Modality = enum(u8) { image, audio, video, mesh, decision, diarization, motion };
+pub const Modality = enum(u8) { image, audio, video, mesh, decision, diarization, motion, assessment };
 
 /// The audio routes a pack serves.
 pub const Routes = extern struct {
@@ -208,7 +208,7 @@ pub const MediaTable = extern struct {
     step: *const fn (e: *anyopaque, req: *const Request, progress: *const Progress) callconv(.c) Verdict,
     /// The last job's result, in memory the plugin owns until its next `step` or `unload`: image = PNG, audio = WAV,
     /// mesh = GLB, video = the response's JSON members (`"frames":…,"data":"…"`, no braces), decision = the response
-    /// JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers], motion = the
+    /// JSON, assessment = JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers], motion = the
     /// frame rate, the first frame's index and the frame count (u32 little-endian) then f32 [frames][dimensions].
     encode: *const fn (e: *anyopaque, out: *Str) callconv(.c) Verdict,
     /// Several queued jobs in one pass (cross-request merging): `out[i]` is job i's verdict, `results[i]` its result

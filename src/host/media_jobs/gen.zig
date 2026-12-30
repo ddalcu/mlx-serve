@@ -44,6 +44,7 @@ pub const GenRoute = enum {
     video,
     mesh,
     decisions,
+    assessment,
 
     pub fn modality(self: GenRoute) Modality {
         return switch (self) {
@@ -52,6 +53,7 @@ pub const GenRoute = enum {
             .video => .video,
             .mesh => .mesh,
             .decisions => .decision,
+            .assessment => .assessment,
         };
     }
 };
@@ -1512,7 +1514,7 @@ test "parseSize parses WxH and rejects garbage" {
 }
 
 test "Modality.modelType round-trips through modalityFromType" {
-    for ([_]Modality{ .image, .audio, .video, .mesh, .decision, .diarization, .motion }) |m| {
+    for ([_]Modality{ .image, .audio, .video, .mesh, .decision, .diarization, .motion, .assessment }) |m| {
         try testing.expectEqual(m, modalityFromType(m.modelType()).?);
     }
 }

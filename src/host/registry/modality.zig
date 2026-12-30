@@ -19,6 +19,7 @@ pub const Modality = enum {
     diarization,
     /// Speech-driven facial and head motion (`/v1/audio/motion`).
     motion,
+    assessment,
 
     pub fn capability(self: Modality) []const u8 {
         return switch (self) {
@@ -29,6 +30,7 @@ pub const Modality = enum {
             .decision => "decisions",
             .diarization => "diarization",
             .motion => "motion",
+            .assessment => "assessment",
         };
     }
 
@@ -44,6 +46,7 @@ pub const Modality = enum {
             .decision => "d1",
             .diarization => "nemotron_diarization",
             .motion => "stella_gnm_motion",
+            .assessment => "voice_assessment",
         };
     }
 };

@@ -152,6 +152,7 @@ pub fn maxRequestBytesFor(target: []const u8) usize {
     const path = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
     if (isRoute(path, "/v1/cache/import")) return max_cache_transfer_body_bytes + 16 * 1024;
     if (cache_rdma.isRdmaPath(path)) return 1024 * 1024;
+    if (isRoute(path, "/v1/audio/assessments")) return 33 * 1024 * 1024;
     for ([_][]const u8{ "/v1/images/", "/v1/video/", "/v1/audio/", "/v1/3d/" }) |p|
         if (std.mem.startsWith(u8, path, p)) return max_media_request_bytes;
     if (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone")) return max_decision_request_bytes;
@@ -629,7 +630,7 @@ pub fn handleConnection(
     }
     // A body its handler can only refuse must not load a model to earn that 400 (a client's probe
     // reloaded the 70 GB default its user had just unloaded). Parsed only when a load would follow.
-    if (text_gen and !isResident(registry, stream.io, requested_model_id)) {
+    if ((text_gen or isRoute(path, "/v1/audio/assessments")) and !isResident(registry, stream.io, requested_model_id)) {
         if (bodyRejectReason(allocator, path, request_body)) |reason| {
             log.warn("{s} {s} -> 400 ({s}, no model loaded)\n", .{ method, path, reason });
             if (isRoute(path, "/v1/messages")) {
@@ -786,6 +787,8 @@ pub fn handleConnection(
         try handleTranscriptions(allocator, stream, request[header_end + 4 .. total_read], ct, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/motion")) {
         try motion_api.handle(allocator, stream, raw_path, request_body, scheduler, lm);
+    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/assessments")) {
+        try handleGen(allocator, stream, request_body, lm, .assessment);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/speech")) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
@@ -886,6 +889,7 @@ fn bodyRejectReason(allocator: std.mem.Allocator, path: []const u8, body: []cons
         if (std.mem.eql(u8, path, "/v1/chat/completions")) chat_completions_api.messagesRejectReason
         else if (std.mem.eql(u8, path, "/v1/messages")) anthropic_api.messagesRejectReason
         else if (std.mem.eql(u8, path, "/v1/completions")) completions_api.promptRejectReason
+        else if (std.mem.eql(u8, path, "/v1/audio/assessments")) @import("../../sdk/media/assessment_request.zig").reject
         else return null;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return "Invalid JSON in request body";
     defer parsed.deinit();
@@ -2062,4 +2066,12 @@ test "behind a reverse proxy on this machine a client is not local: --api-key is
         var status: [16]u8 = undefined;
         try std.testing.expect(std.mem.startsWith(u8, head, try std.fmt.bufPrint(&status, "HTTP/1.1 {s} ", .{case.status})));
     }
+}
+
+test "voice_assessment: no clip or a streaming request is refused before a model load" {
+    const path = "/v1/audio/assessments";
+    const header = "UklGRsQFAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YaAFAAAA";
+    for ([_][]const u8{ "{}", "{\"audio\":false}", "{\"audio\":\"\"}", "{\"audio\":\"YQ==\"}", "{\"audio\":\"" ++ header ++ "\",\"stream\":true}" }) |body|
+        try std.testing.expect(bodyRejectReason(std.testing.allocator, path, body) != null);
+    try std.testing.expect(bodyRejectReason(std.testing.allocator, path, "{\"audio\":\"" ++ header ++ "\"}") == null);
 }
