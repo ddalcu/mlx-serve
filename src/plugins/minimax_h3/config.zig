@@ -391,20 +391,28 @@ pub fn plan(in: PlanIn) Plan {
     };
 }
 
-// Count decoded UTF-8 bytes as a conservative token bound, without copying media.
-fn promptBytes(sc: *std.json.Scanner) ?u64 {
-    var n: u64 = 0;
+// Consume every fragment of an escaped key even when it is too long to be a known field.
+// For a prompt only the decoded UTF-8 length matters, as a conservative token bound.
+fn stringBytes(sc: *std.json.Scanner, buf: []u8) ?usize {
+    var n: usize = 0;
     while (true) {
-        switch (sc.next() catch return null) {
-            .string => |part| return n + part.len,
-            .partial_string => |part| n += part.len,
-            .partial_string_escaped_1 => n += 1,
-            .partial_string_escaped_2 => n += 2,
-            .partial_string_escaped_3 => n += 3,
-            .partial_string_escaped_4 => n += 4,
+        const token = sc.next() catch return null;
+        const part: []const u8 = switch (token) {
+            .string, .partial_string => |s| s,
+            .partial_string_escaped_1 => &token.partial_string_escaped_1,
+            .partial_string_escaped_2 => &token.partial_string_escaped_2,
+            .partial_string_escaped_3 => &token.partial_string_escaped_3,
+            .partial_string_escaped_4 => &token.partial_string_escaped_4,
             else => return null,
-        }
+        };
+        if (n + part.len <= buf.len) @memcpy(buf[n..][0..part.len], part);
+        n += part.len;
+        if (token == .string) return n;
     }
+}
+
+fn promptBytes(sc: *std.json.Scanner) ?u64 {
+    return stringBytes(sc, &.{}) orelse return null;
 }
 
 const EncodeCanvas = struct { prompt_bytes: u64 = 0, driving: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
@@ -417,18 +425,16 @@ fn encodeCanvas(body: []const u8) ?EncodeCanvas {
     if ((sc.next() catch return null) != .object_begin) return null;
     var c: EncodeCanvas = .{};
     var has_init = false;
-    while (true) {
-        const key = switch (sc.next() catch return null) {
-            .string => |k| k,
-            else => break,
-        };
+    var key_buf: [16]u8 = undefined;
+    while ((sc.peekNextTokenType() catch return null) != .object_end) {
+        const len = stringBytes(&sc, &key_buf) orelse return null;
+        const key = if (len <= key_buf.len) key_buf[0..len] else "";
         const field: ?*u32 = if (std.mem.eql(u8, key, "width")) &c.width else if (std.mem.eql(u8, key, "height")) &c.height else if (std.mem.eql(u8, key, "num_frames")) &c.frames else null;
         if (field) |f| {
-            switch (sc.next() catch return null) {
-                .number => |n| f.* = std.fmt.parseInt(u32, n, 10) catch f.*,
-                .array_begin, .object_begin => return null,
-                else => {},
-            }
+            if ((sc.peekNextTokenType() catch return null) == .number) {
+                const token = sc.next() catch return null;
+                if (token == .number) f.* = std.fmt.parseInt(u32, token.number, 10) catch f.*;
+            } else sc.skipValue() catch return null;
             continue;
         }
         if (std.mem.eql(u8, key, "driving_audio")) c.driving = (sc.peekNextTokenType() catch return null) != .null;
@@ -835,4 +841,18 @@ test "minimax_h3 driving_audio: admission prices the stereo encoder only on FL2V
     const realita = avatar.packDir();
     try std.testing.expectEqual(0, billRequest(&realita, &.{}, .of("{\"driving_audio\":\"AAAA\"}")));
     try std.testing.expectEqual(0, billRequest(&d, &.{}, .of("{\"driving_audio\":null}")));
+}
+
+test "minimax_h3 driving_audio: escaped field names cannot bypass admission" {
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"fl2va\"]}" }} };
+    const d = mem.packDir();
+    const normal =
+        \\{"driving_audio":"AAAA","num_frames":56,"prompt":"aа😀"}
+    ;
+    const escaped = "{\"" ++ ("\\u0061" ** 300) ++ "\":0," ++
+        \\"driving_\u0061udio":"AAAA","num_fr\u0061mes":56,"\u0070rompt":"a\u0430\ud83d\ude00"}
+    ;
+    const expected = billRequest(&d, &.{}, .of(normal));
+    try std.testing.expect(expected > 7 * ROW_BYTES);
+    try std.testing.expectEqual(expected, billRequest(&d, &.{}, .of(escaped)));
 }
