@@ -214,6 +214,9 @@ A model whose table declares `SpeechHooks` (LFM3-Audio, LFM3-Omni) answers in sp
 - **`/v1/audio/speech`**: `input`, `voice`, `response_format` `wav|pcm`; the TTS recipe, `<|audio_start|>` prefilled.
   `stream: true` sends each 4-frame chunk as the codec decodes it (`api/speech_stream.zig` `Live`): with `pcm`, a
   chunked `audio/pcm` body; with `wav`, SSE `audio` events and then `complete` with the whole WAV.
+- Speech plugins can mark a take that exhausted a generation limit in any chunk. Buffered WAV and PCM responses
+  then carry `X-Audio-Truncated: true` and SSE includes `"truncated":true` in the final `complete` event.
+  Live PCM logs the limit on the server because its headers have already been sent.
 - **`/v1/audio/transcriptions`** on such a model: the ASR recipe (`Perform ASR in <Language>.` from `language`);
   `prompt` is a named 400 (the recipe is the prompt).
 - **App**: voice transcribes every utterance with Qwen3-ASR on our server (`VoiceASR`, no Apple dictation; missing =
