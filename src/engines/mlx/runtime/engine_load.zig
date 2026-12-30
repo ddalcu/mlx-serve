@@ -312,15 +312,11 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
         14 << 30
     else
         0;
-    const kv_format = served_mod.splashKvFormat(fam, params.config.kv_quant_override) orelse blk: {
-        log.warn("[splash] {s}: {s} has no 4-bit KV on Splash; keeping INT8\n", .{ params.model_dir, fam.name() });
-        params.config.kv_quant_override = null; // so the row reports what is held
-        break :blk "";
-    };
+    const kv_format = served_mod.splashKvFormat(fam, params.config.kv_quant_override);
     const settings = try std.json.Stringify.valueAlloc(gpa, splash_engine.Settings{
         .drafter = draft_path,
         .search_roots = roots,
-        .kv_format = kv_format,
+        .kv_format = kv_format orelse "",
         .activations = served_mod.splashActivations(params.config.int8_prefill_override),
         .ple_memory_bytes = ple_mem,
         .load_vision = params.load_vision,
@@ -347,6 +343,11 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     };
     errdefer s.close();
     const owned_draft = try gpa.dupe(u8, draft_path);
+    // A failed automatic open leaves the original KV choice to MLX.
+    if (kv_format == null) {
+        log.warn("[splash] {s}: {s} has no 4-bit KV on Splash; keeping INT8\n", .{ params.model_dir, fam.name() });
+        params.config.kv_quant_override = null;
+    }
     install(sch, params, s, owned_draft);
     return true;
 }
@@ -422,6 +423,47 @@ fn install(sch: *Scheduler, params: anytype, s: *Served, drafter_path: []const u
     sch.registry.mutex.lockUncancelable(sch.io);
     sch.registry.markReadyLocked(entry, s.residentBytes());
     sch.registry.mutex.unlock(sch.io);
+}
+
+test "a Splash context refusal leaves the model's 4-bit KV choice to MLX" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const families = @import("../../splash/families.zig");
+    const device = &families.process.get().device;
+    const saved = device.load(.acquire);
+    defer device.store(saved, .release);
+    device.store(.served, .release);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"qwen3_5","hidden_size":5120,"num_hidden_layers":64,"vocab_size":248320}
+    });
+    try tmp.dir.createDirPath(io, "drafter");
+    try tmp.dir.writeFile(io, .{ .sub_path = "drafter/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "drafter/model.safetensors", .data = "x" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
+    sch.registry = reg;
+    sch.queue_cap = 33;
+    // Refuse before the engine starts, even on a Mac with the real binary installed.
+    const kv = @import("../../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig.affine(4);
+    var config: ModelConfig = .{ .model_type = "qwen3_5", .kv_quant_override = kv, .ctx_override = families.Family.qwen38_27b.maxContext() + 1 };
+    const params: scheduler_mod.LoadParams = .{
+        .registry = reg,
+        .entry = try reg.registerStub("cold", path, 0),
+        .model_dir = path,
+        .config = &config,
+        .tok = undefined,
+        .chat_config = undefined,
+    };
+    try testing.expect(!try splashOpen(&sch, params));
+    try testing.expectEqual(kv, config.kv_quant_override orelse return error.MissingKvOverride);
+    config.splash_override = true;
+    try testing.expectError(error.ContextUnservable, splashOpen(&sch, params));
 }
 
 test "a GGUF stub decides what llama.cpp will open: its own 8192, not the header's trained window" {
