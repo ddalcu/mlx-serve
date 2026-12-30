@@ -380,6 +380,7 @@ class DownloadManager: ObservableObject {
         case "AudioVideo": return "connector.safetensors"
         case "minimax_h3", "minimax_h3_image": return "transformer.safetensors"
         case "minimax_music3": return "vocoder.safetensors"
+        case "voxcpm2": return "tokenizer.json"
         case "yue2": return "vae.safetensors"
         case "heartmula": return "codec.safetensors"
         case "acemusic": return "dit/weights.safetensors"
