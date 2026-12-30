@@ -578,8 +578,16 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     } else if (fieldSet(&b, "driving_audio") or fieldSet(&b, "motion_prompt")) return bad("'driving_audio' and 'motion_prompt' require a Realita pack");
     const student = e.realita or e.pdd != null;
     const two_time = if (e.geometry.two_time) |*tt| tt else null;
+    if (b.get("soundtrack_mlx_noise") != null and !b.flag("video_to_audio"))
+        return bad("'soundtrack_mlx_noise' requires 'video_to_audio'");
     if (b.flag("video_to_audio")) {
-        inline for (.{ "fast", "turbo" }) |key| {
+        inline for (.{ "width", "height", "num_frames" }) |key| {
+            if (b.get(key) != null) {
+                const n = b.uint(key) orelse 0;
+                if (n == 0 or n > std.math.maxInt(u32)) return bad("'video_to_audio' requires a positive integer for '" ++ key ++ "'");
+            }
+        }
+        inline for (.{ "fast", "turbo", "soundtrack_mlx_noise" }) |key| {
             if (b.get(key)) |v| if (v != .bool) return bad("'video_to_audio' requires a boolean for '" ++ key ++ "'");
         }
         if (fieldSet(&b, "chain_windows") and b.uint("chain_windows") != 1) return bad("'video_to_audio' requires chain_windows 1");
@@ -834,6 +842,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .frames = requested_frames,
         .steps = steps,
         .seed = seed,
+        .staged_noise = b.flag("soundtrack_mlx_noise"),
         .speed = speed,
         .turbo = turbo,
         .pdd = e.pdd,
@@ -869,7 +878,10 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
 fn encodeResult(res: *const h3.GenResult, audio_only: bool, s: mlx.mlx_stream) ![]u8 {
     var pcm: ?[]u8 = null;
     defer if (pcm) |p| gpa.free(p);
-    if (res.audio) |wave| pcm = try h3.audioToPcm16(gpa, wave, s);
+    if (res.audio) |wave| {
+        if (audio_only) try h3.checkSoundtrackShape(mlx.getShape(wave), res.frame_count);
+        pcm = try h3.audioToPcm16(gpa, wave, s);
+    }
     const audio: ?video_out.Audio = if (pcm) |p| .{ .sample_rate = @import("audio.zig").SAMPLE_RATE, .channels = 2, .pcm16 = p } else null;
     if (audio_only) return video_out.soundtrack(gpa, audio orelse return error.MissingAudio);
     const rgb = try h3.pixelsToRgb8(gpa, res, s);
@@ -1735,6 +1747,14 @@ test "minimax_h3 video_to_audio requires explicit single-window options of the r
         .{ "\"turbo\":\"true\"", "turbo" },
         .{ "\"chain_windows\":\"1\"", "chain_windows" },
         .{ "\"chain_windows\":2", "chain_windows" },
+        .{ "\"num_frames\":0", "num_frames" },
+        .{ "\"num_frames\":\"5\"", "num_frames" },
+        .{ "\"width\":false", "width" },
+        .{ "\"width\":-1", "width" },
+        .{ "\"width\":4294967296", "width" },
+        .{ "\"height\":null", "height" },
+        .{ "\"height\":64.5", "height" },
+        .{ "\"soundtrack_mlx_noise\":1", "soundtrack_mlx_noise" },
     }) |case| {
         const out = try pack.run("{\"prompt\":\"wind\",\"video_to_audio\":true," ++ case[0] ++ "}");
         try testing.expect(out == .refused and std.mem.indexOf(u8, out.refused.why.slice(), case[1]) != null);

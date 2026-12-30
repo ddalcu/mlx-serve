@@ -5762,6 +5762,11 @@ fn pixelBytes(allocator: std.mem.Allocator, pixels: mlx.mlx_array, s: S) ![]u8 {
     return allocator.dupe(u8, raw[0..n]);
 }
 
+pub fn checkSoundtrackShape(shape: []const c_int, frames: u32) !void {
+    const count = audio_mod.outputSamples(geometry.temporalShape(frames).audio_t);
+    if (shape.len != 2 or shape[0] != 2 or shape[1] != count) return error.BadSoundtrackShape;
+}
+
 /// Stereo [2, L] f32 -> interleaved little-endian 16-bit PCM. Caller owns.
 pub fn audioToPcm16(allocator: std.mem.Allocator, wave: mlx.mlx_array, s: S) ![]u8 {
     const t = try transpose(wave, &[_]c_int{ 1, 0 }, s);
@@ -5773,9 +5778,14 @@ pub fn audioToPcm16(allocator: std.mem.Allocator, wave: mlx.mlx_array, s: S) ![]
     try mlx.check(mlx.mlx_array_eval(f));
     const n: usize = @intCast(mlx.mlx_array_size(f));
     const raw = mlx.mlx_array_data_float32(f) orelse return error.NoAudioData;
-    const out = try allocator.alloc(u8, n * 2);
+    return pcm16Bytes(allocator, raw[0..n]);
+}
+
+fn pcm16Bytes(allocator: std.mem.Allocator, raw: []const f32) ![]u8 {
+    const out = try allocator.alloc(u8, raw.len * 2);
     errdefer allocator.free(out);
-    for (0..n) |i| {
+    for (0..raw.len) |i| {
+        if (!std.math.isFinite(raw[i])) return error.NonfiniteAudio;
         // The vocoder already clamps to [-1,1]; clamp again so a future change
         // upstream cannot wrap a sample to the opposite rail.
         const v = std.math.clamp(raw[i], -1.0, 1.0);
@@ -9700,4 +9710,17 @@ test "minimax h3: frozen picture follows every interval of the independent audio
             try testing.expectEqual(video[i + 1] - video[i], audioAdvance(false, false, video[i], video[i + 1], 12, 3));
         }
     }
+}
+
+test "minimax_h3 soundtrack requires complete stereo hops and finite samples before conversion" {
+    try checkSoundtrackShape(&.{ 2, 74400 }, 56);
+    try checkSoundtrackShape(&.{ 2, 165600 }, 124);
+    for ([_][]const c_int{ &.{74400}, &.{ 1, 74400 }, &.{ 2, 74399 }, &.{ 2, 74401 } }) |shape|
+        try std.testing.expectError(error.BadSoundtrackShape, checkSoundtrackShape(shape, 56));
+    const a = std.testing.allocator;
+    for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |value|
+        try std.testing.expectError(error.NonfiniteAudio, pcm16Bytes(a, &.{ 0, value }));
+    const pcm = try pcm16Bytes(a, &.{ -2, 2 });
+    defer a.free(pcm);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 128, 255, 127 }, pcm);
 }
