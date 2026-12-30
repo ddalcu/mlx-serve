@@ -99,7 +99,6 @@ classes the composed chain treats differently):
 - YuE2 `Kv.init` keeps a second reference to the zero K/V buffers in the caller, so the first in-place write per layer
   cannot reuse them: about one extra KV cache per phase (x2 with CFG).
 - MLX's CPU `gather_mm` hangs on f16 inputs: any CPU-stream test over dense f16 MoE experts deadlocks.
-- The 3D load gate can admit a third model beside two residents it should have counted.
 - The hybrid prefix cache's auto `--prefix-cache-mem` default is still a fixed cap, not sized from the machine (#330).
 - A media DiT with a runtime LoRA pays `deltaSum` per adapted linear on FLUX, Krea and LTX (H3 moved to `lora.addTo`).
 - `muse_glimmer` loads with a transient peak ~4.8 GB above the pre-refactor engine's (35.8 vs 31.0 GB on the 8-bit

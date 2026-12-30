@@ -57,8 +57,8 @@ const modelDiskBytes = @import("runtime/preflight.zig").modelDiskBytes;
 const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDiskBytes;
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
 const committedTextBytes = @import("runtime/preflight.zig").committedTextBytes;
-const availForLoad = @import("runtime/preflight.zig").availForLoad;
-const memInsufficientForLoad = @import("runtime/preflight.zig").memInsufficientForLoad;
+const tryAvailForLoad = @import("runtime/preflight.zig").tryAvailForLoad;
+const memInsufficientForRoom = @import("runtime/preflight.zig").memInsufficientForRoom;
 const declineAccel = @import("runtime/preflight.zig").declineAccel;
 const mtpSidecarDiskBytes = @import("runtime/preflight.zig").mtpSidecarDiskBytes;
 const mtpCoarseBytes = @import("runtime/preflight.zig").mtpCoarseBytes;
@@ -138,55 +138,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     else
         null;
     defer if (in_dir_drafter) |p| sch.allocator.free(p);
-    makeRoomInRam(sch, params.entry.id, model_bytes);
-    const live_before = mlxActiveBytes();
-    if (!scheduler_mod.globals().skip_mem_preflight) {
-        const gb = 1024.0 * 1024.0 * 1024.0;
-        const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
-        const drafter_bytes: u64 = if (sidecar.len == 0 or dflash_mod.probeIsDspine2(sch.io, sch.allocator, sidecar)) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
-        const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
-        const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
-        const avail_bytes = availForLoad(sch.registry, sch.io, weights_bytes);
-        log.info("[preflight] weights ~{d:.2} GB, available {d:.2} GB\n", .{
-            @as(f64, @floatFromInt(model_bytes)) / gb,
-            @as(f64, @floatFromInt(avail_bytes)) / gb,
-        });
-        if (drafter_bytes > 0) log.info("[preflight] drafter ~{d:.2} GB at {s}\n", .{ @as(f64, @floatFromInt(drafter_bytes)) / gb, sidecar });
-        if (mtp_bytes > 0) log.info("[preflight] mtp sidecar ~{d:.2} GB\n", .{@as(f64, @floatFromInt(mtp_bytes)) / gb});
-        if (coarse_bytes > 0) log.info("[preflight] mtp coarse head ~{d:.2} GB\n", .{@as(f64, @floatFromInt(coarse_bytes)) / gb});
-        switch (preflightVerdict(model_bytes, drafter_bytes, avail_bytes, in_dir_drafter != null)) {
-            .fits => {},
-            .drop_drafter => {
-                log.warn("[dflash] sidecar at {s} skipped: model + drafter need ~{d:.1} GB free, {d:.1} GB available; the model loads without it\n", .{
-                    sidecar,
-                    @as(f64, @floatFromInt(loadRequirementBytes(weights_bytes))) / gb,
-                    @as(f64, @floatFromInt(avail_bytes)) / gb,
-                });
-                sch.allocator.free(in_dir_drafter.?);
-                in_dir_drafter = null;
-            },
-            .refuse => {
-                const need = loadRequirementBytes(weights_bytes);
-                const ram = if (status.getProcAvailableMemBytes() > 0) status.getProcAvailableMemBytes() else status.getLoadAvailableMemBytes();
-                if (wiredLimitAdviceMb(need, loadGpuLimit(), ram, status.getTotalMemBytes())) |mb| {
-                    log.err("Insufficient memory to load model: Metal's working-set limit (iogpu.wired_limit_mb) holds {d:.1} GB, the load needs ~{d:.1} GB ({d:.1} GB of weights plus warmup headroom); RAM holds it. Raise the limit and retry: sudo sysctl iogpu.wired_limit_mb={d}\n", .{
-                        @as(f64, @floatFromInt(loadGpuLimit())) / gb,
-                        @as(f64, @floatFromInt(need)) / gb,
-                        @as(f64, @floatFromInt(weights_bytes)) / gb,
-                        mb,
-                    });
-                    return error.InsufficientMemory;
-                }
-                log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.\n", .{
-                    @as(f64, @floatFromInt(loadRequirementBytes(weights_bytes))) / gb,
-                    @as(f64, @floatFromInt(weights_bytes)) / gb,
-                    if (drafter_bytes > 0) " and drafter" else "",
-                    @as(f64, @floatFromInt(avail_bytes)) / gb,
-                });
-                return error.InsufficientMemory;
-            },
-        }
-    }
+    const live_before = try preflightTextLoad(sch, params, model_bytes, chosen_drafter, &in_dir_drafter);
 
     {
         const sidecar = chosen_drafter orelse in_dir_drafter orelse "";
@@ -1041,8 +993,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // and preflight (zero means no disk estimate), plus a GPU-resident n-gram table.
     const bytes_resident = committedTextBytes(model_bytes, params.config) + pleTableBill(sch.io, params.config, model_bytes);
 
-    const bytes_live = mlxActiveBytes() -| live_before;
-
     // Set borrowed views for scheduler-internal code (and `current_model`
     // for ensureLoaded → request handlers in Phase C).
     sch.current_model = entry;
@@ -1058,6 +1008,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     // `--warmup-full`: ready only once it has served its own first requests, so whoever asks next measures the model,
     // not its compiles. Otherwise it is ready now and owes a short warm-up for when the server is idle.
+    const before_warm = mlxActiveBytes();
     const chat = ModelRegistry.chatCapable(entry);
     if (params.warmup_full) {
         if (warm_marker) |marker| {
@@ -1068,12 +1019,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         warm_requests.timeRounds(sch, entry);
     }
     // Everything the load serves itself has run: what follows is served to whoever asks.
+    const before_ready = mlxActiveBytes();
     if (entry.transformer) |xfm| plugin_driver.ready(xfm);
+    const after_ready = mlxActiveBytes();
 
     if (sch.valkey_tier != null and !mirrored) {
         entry.remote_cache_meta = @import("cache/valkey_tier.zig").modelMetaForLoad(entry);
     }
 
+    const bytes_live = finishBytesLive(live_before, before_warm, before_ready, after_ready);
     sch.registry.mutex.lockUncancelable(sch.io);
     entry.bytes_live = bytes_live;
     sch.registry.markReadyLocked(entry, bytes_resident);
@@ -1088,6 +1042,63 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 }
 
+fn finishBytesLive(live_before: u64, before_warm: u64, before_ready: u64, after_ready: u64) u64 {
+    return ((before_warm -| live_before) +| after_ready) -| before_ready;
+}
+
+fn preflightTextLoad(sch: *Scheduler, params: anytype, model_bytes: u64, chosen_drafter: ?[]const u8, in_dir_drafter: *?[]u8) !u64 {
+    const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter.* orelse "";
+    const drafter_bytes: u64 = if (sidecar.len == 0 or dflash_mod.probeIsDspine2(sch.io, sch.allocator, sidecar)) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
+    const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
+    makeRoomInRam(sch, params.entry.id, model_bytes + (if (in_dir_drafter.* != null) 0 else drafter_bytes) + mtp_bytes + coarse_bytes);
+    if (!scheduler_mod.globals().skip_mem_preflight) {
+        const gb = 1024.0 * 1024.0 * 1024.0;
+        const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
+        const room = tryAvailForLoad(sch.registry, sch.io, weights_bytes);
+        const avail_bytes = room orelse 0;
+        log.info("[preflight] weights ~{d:.2} GB, available {d:.2} GB\n", .{
+            @as(f64, @floatFromInt(model_bytes)) / gb,
+            @as(f64, @floatFromInt(avail_bytes)) / gb,
+        });
+        if (drafter_bytes > 0) log.info("[preflight] drafter ~{d:.2} GB at {s}\n", .{ @as(f64, @floatFromInt(drafter_bytes)) / gb, sidecar });
+        if (mtp_bytes > 0) log.info("[preflight] mtp sidecar ~{d:.2} GB\n", .{@as(f64, @floatFromInt(mtp_bytes)) / gb});
+        if (coarse_bytes > 0) log.info("[preflight] mtp coarse head ~{d:.2} GB\n", .{@as(f64, @floatFromInt(coarse_bytes)) / gb});
+        switch (preflightVerdict(model_bytes + mtp_bytes + coarse_bytes, drafter_bytes, room, in_dir_drafter.* != null)) {
+            .fits => {},
+            .drop_drafter => {
+                log.warn("[dflash] sidecar at {s} skipped: model + drafter need ~{d:.1} GB free, {d:.1} GB available; the model loads without it\n", .{
+                    sidecar,
+                    @as(f64, @floatFromInt(loadRequirementBytes(weights_bytes))) / gb,
+                    @as(f64, @floatFromInt(avail_bytes)) / gb,
+                });
+                sch.allocator.free(in_dir_drafter.*.?);
+                in_dir_drafter.* = null;
+            },
+            .refuse => {
+                const need = loadRequirementBytes(weights_bytes);
+                const ram = if (status.getProcAvailableMemBytes() > 0) status.getProcAvailableMemBytes() else status.getLoadAvailableMemBytes();
+                if (if (mlxActiveBytes() == 0) wiredLimitAdviceMb(need, loadGpuLimit(), ram, status.getTotalMemBytes()) else null) |mb| {
+                    log.err("Insufficient memory to load model: Metal's working-set limit (iogpu.wired_limit_mb) holds {d:.1} GB, the load needs ~{d:.1} GB ({d:.1} GB of weights plus warmup headroom); RAM holds it. Raise the limit and retry: sudo sysctl iogpu.wired_limit_mb={d}\n", .{
+                        @as(f64, @floatFromInt(loadGpuLimit())) / gb,
+                        @as(f64, @floatFromInt(need)) / gb,
+                        @as(f64, @floatFromInt(weights_bytes)) / gb,
+                        mb,
+                    });
+                    return error.InsufficientMemory;
+                }
+                log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.\n", .{
+                    @as(f64, @floatFromInt(loadRequirementBytes(weights_bytes))) / gb,
+                    @as(f64, @floatFromInt(weights_bytes)) / gb,
+                    if (drafter_bytes > 0) " and drafter" else "",
+                    @as(f64, @floatFromInt(avail_bytes)) / gb,
+                });
+                return error.InsufficientMemory;
+            },
+        }
+    }
+    return mlxActiveBytes();
+}
+
 /// `billed` where it fits as memory stands, with the MTP terms, else the bill without the plugin's accelerators
 /// (`declineAccel`); before anything reads the bill. Nothing is unloaded here: the preflight makes room for the bill
 /// this returns, so an idle model never leaves for an optional speed-up. An optional drafter is the preflight's to drop.
@@ -1099,7 +1110,7 @@ fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
     if (scheduler_mod.globals().skip_mem_preflight) return billed;
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
     const with = billed + mtp_bytes + coarse_bytes;
-    if (!memInsufficientForLoad(with, availForLoad(sch.registry, sch.io, with))) return billed;
+    if (!memInsufficientForRoom(with, tryAvailForLoad(sch.registry, sch.io, with))) return billed;
     return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
 }
 
@@ -1659,4 +1670,125 @@ test "initPrefixDisk: a second tier on a held root is refused, so the holder res
     try mlx.check(mlx.mlx_array_eval(f32s));
     try testing.expectEqual(@as(f32, 1), mlx.mlx_array_data_float32(f32s).?[0]);
     try testing.expect(second == null);
+}
+
+// Bar: MLX text preflight evicts idle models for mandatory sidecars, samples live_before after opportunistic releases, and isolates bytes_live from warmup drains.
+test "3D load gate: MLX preflight evicts for mandatory sidecars and samples live_before after opportunistic releases" {
+    if (mlx.cudaAvailable()) return;
+    const GiB: u64 = 1 << 30;
+    const system = @import("../../sdk/util/system.zig");
+    const TwoModels = @import("cache/budget.zig").TwoModels;
+    const saved_skip = scheduler_mod.globals().skip_mem_preflight;
+    defer scheduler_mod.globals().skip_mem_preflight = saved_skip;
+    scheduler_mod.globals().skip_mem_preflight = false;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sidecar_bytes = try testing.allocator.alloc(u8, 1024);
+    defer testing.allocator.free(sidecar_bytes);
+    @memset(sidecar_bytes, 0);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "drafter.safetensors", .data = sidecar_bytes });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(testing.io, &pbuf)];
+
+    // Subcase 1: prompt KV cache yields 32 MiB during tryAvailForLoad -> returned live_before must match post-yield mlxActiveBytes().
+    if (!mlx.noGpuBackend()) {
+        const MIB: u64 = 1 << 20;
+        const http_server = @import("../../host/http/server.zig");
+        const saved_sch = http_server.launch().global_scheduler;
+        defer http_server.launch().global_scheduler = saved_sch;
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        http_server.launch().global_scheduler = &t.sch;
+        for (t.model) |m| m.refcount.store(1, .release);
+        try t.save(1, 1000, 32, 20_000);
+        publishHotCacheResidency(&t.sch);
+        const before_yield = mlxActiveBytes();
+        system.memoryOverrides().* = .{
+            .device_working_set = before_yield + loadRequirementBytes(64 * MIB) - 20 * MIB,
+            .load_available = 1 << 50,
+        };
+        var config: model_mod.ModelConfig = .{};
+        const params = .{ .config = &config, .model_dir = dir, .mtp_enabled = false, .entry = .{ .id = @as([]const u8, "new") } };
+        var in_dir: ?[]u8 = null;
+        const base = try preflightTextLoad(&t.sch, params, 64 * MIB, null, &in_dir);
+        try testing.expect(mlxActiveBytes() < before_yield);
+        try testing.expectEqual(mlxActiveBytes(), base);
+    }
+
+    // Subcase 2: mandatory MTP coarse head pushes total bill past free GPU room (`11 GiB` model fits, `+ coarse` does not) -> evicts idle model.
+    {
+        const saved_unload = model_registry_mod.generations().last_unload;
+        defer model_registry_mod.generations().last_unload = saved_unload;
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        t.model[0].refcount.store(1, .release);
+        t.model[1].bytes_resident = 10 * GiB;
+        t.model[1].bytes_live = 10 * GiB;
+        t.model[1].last_used_ns = 1;
+        t.sch.registry.current_resident_bytes = 10 * GiB;
+        const FakeMedia = struct {
+            var handle: u8 = 0;
+            fn unload(_: *anyopaque) callconv(.c) void {
+                system.memoryOverrides().mlx.?.active -= 10 * (1 << 30);
+            }
+            const table: @import("../../abi/media.zig").MediaTable = .{
+                .name = .of("fake"),
+                .claims = undefined,
+                .required_file = .{},
+                .modality = .image,
+                .caps = undefined,
+                .bill_load = undefined,
+                .bill_request = undefined,
+                .load = undefined,
+                .unload = &unload,
+                .step = undefined,
+                .encode = undefined,
+            };
+        };
+        const plugin_engine = @import("../../host/media_jobs/plugin/engine.zig");
+        const fake_eng = try testing.allocator.create(plugin_engine.Engine);
+        var fake_dir = try std.Io.Dir.openDirAbsolute(testing.io, dir, .{});
+        fake_eng.* = .{
+            .allocator = testing.allocator,
+            .io = testing.io,
+            .table = &FakeMedia.table,
+            .handle = &FakeMedia.handle,
+            .dir = fake_dir,
+            .fs = .{ .io = testing.io, .root = fake_dir },
+            .pack = undefined,
+        };
+        t.model[1].media_plugin = fake_eng;
+        errdefer if (t.model[1].media_plugin != null) {
+            fake_dir.close(testing.io);
+            testing.allocator.destroy(fake_eng);
+            t.model[1].media_plugin = null;
+        };
+        const room_before = loadRequirementBytes(11 * GiB) + (64 << 20);
+        system.memoryOverrides().* = .{
+            .device_working_set = 32 * GiB,
+            .mlx = .{ .active = 32 * GiB - room_before, .pool = 0 },
+            .load_available = 64 * GiB,
+        };
+        var config: model_mod.ModelConfig = .{ .mtp_override = true, .vocab_size = 157_184, .hidden_size = 4096 };
+        const header = "{\"mtp.fc.weight\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4]}}";
+        var st_buf: [8 + header.len + 4]u8 = undefined;
+        std.mem.writeInt(u64, st_buf[0..8], header.len, .little);
+        @memcpy(st_buf[8 .. 8 + header.len], header);
+        @memset(st_buf[8 + header.len ..], 0);
+        try tmp.dir.createDirPath(testing.io, "mtp");
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "mtp/weights.safetensors", .data = &st_buf });
+        const params = .{ .config = &config, .model_dir = dir, .mtp_enabled = true, .entry = .{ .id = @as([]const u8, "new") } };
+        var in_dir: ?[]u8 = null;
+        t.model[1].refcount.store(1, .release);
+        try testing.expectError(error.InsufficientMemory, preflightTextLoad(&t.sch, params, 11 * GiB, null, &in_dir));
+        t.model[1].refcount.store(0, .release);
+        _ = try preflightTextLoad(&t.sch, params, 11 * GiB, null, &in_dir);
+        try testing.expectEqual(model_registry_mod.LoadState.unloaded, t.model[1].state);
+    }
+
+    // Subcase 3: warmup_full drains 16 GiB from another model (`before_warm = 120 -> before_ready = 104`), then plugin ready adds 2 GiB (`106`) -> bytes_live is 22 GiB.
+    try testing.expectEqual(22 * GiB, finishBytesLive(100 * GiB, 120 * GiB, 104 * GiB, 106 * GiB));
 }

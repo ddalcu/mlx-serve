@@ -69,6 +69,7 @@ pub fn freeMlx(self: *LoadedModel) void {
 /// later listing/reload, and by `Scheduler.deinit`.
 pub fn unloadResident(self: *LoadedModel) void {
     // A Thunderbolt pair's model unloads on both Macs; its next load plans again.
+    const released = registry.ModelRegistry.unloadBytesFreed(self);
     if (distributed.serves(self.path)) distributed.release();
     self.closeEngine();
     if (self.media_plugin) |e| {
@@ -83,7 +84,7 @@ pub fn unloadResident(self: *LoadedModel) void {
         self.drafter_path = "";
     }
     self.drafter_block_size = 0;
-    if (self.bytes_resident > 0) registry.generations().last_unload.record(registry.monotonicMs(), self.bytes_resident);
+    if (released > 0) registry.generations().last_unload.record(registry.monotonicMs(), released);
     self.bytes_resident = 0;
     self.bytes_live = 0;
 }

@@ -8,6 +8,7 @@ const w8a8 = @import("../../../sdk/blocks/dit/w8a8.zig");
 const mxfp8 = @import("../../../sdk/blocks/linear/mxfp8_cuda.zig");
 const ane = @import("../../../sdk/ane/offload.zig");
 const log = @import("../../../sdk/util/log.zig");
+const system = @import("../../../sdk/util/system.zig");
 const served = @import("served.zig");
 const low_mem = @import("../low_mem.zig");
 const status = @import("../../status.zig");
@@ -19,7 +20,7 @@ pub const MediaTable = abi.MediaTable;
 /// The launch and machine facts a bill reads.
 pub fn machine() abi.Machine {
     return .{
-        .gpu_working_set = mlx.maxRecommendedWorkingSet(),
+        .gpu_working_set = system.deviceWorkingSet(),
         .w8a8 = w8a8.w8a8State().enabled and w8a8.nax(),
         .ane_image = ane.aneState().media_offload.image,
         .ane_video = ane.aneState().media_offload.video,
