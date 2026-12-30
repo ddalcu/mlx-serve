@@ -140,6 +140,7 @@ fn keepIdle(m: *Model, k: Kept) void {
         dsv41.tpFree(m.mdl, old.gen);
     }
     m.idle = k;
+    for (k.st.layers) |*l| for ([_]*?dsv41.Rows{ &l.comp, &l.idx_k }) |rows| if (rows.*) |*r| r.rest();
 }
 
 /// Makes `slot`'s state the module's. A slot new here claims an unclaimed state (the prompt `resumePrompt` just

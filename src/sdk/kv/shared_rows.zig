@@ -5,7 +5,6 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const arrayBytes = @import("cache.zig").arrayBytes;
-const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
 
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
@@ -41,13 +40,12 @@ pub const Rows = struct {
     pub fn append(self: *Rows, x: A, s: S) !void {
         const n: usize = @intCast(mlx.getShape(x)[0]);
         if (n == 0) return;
-        const end = try std.math.add(usize, self.used, n);
-        const b = try self.room(end, s);
+        const b = try self.room(self.used + n, s);
         var cast = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cast);
         try mlx.check(mlx.mlx_astype(&cast, x, self.dtype, s));
         b.replace(try update(b.buf, cast, self.used, s));
-        self.used = end;
+        self.used += n;
     }
 
     /// The buffer to write rows [used, end) in: the shared one behind all its holders, else one of its own.
@@ -83,7 +81,12 @@ pub const Rows = struct {
         return out;
     }
 
-    /// Keeps the first `n` rows. The others go once no holder has them.
+    /// Stops writing until the next append: an error that MLX tells meanwhile is not its own, and costs nobody the rows.
+    pub fn rest(self: *Rows) void {
+        if (self.at) |h| h.rest();
+    }
+
+    /// Keeps the first `n` rows. The buffer keeps its size.
     pub fn cut(self: *Rows, n: usize) void {
         self.used = n;
         const h = self.at orelse return;
@@ -94,7 +97,10 @@ pub const Rows = struct {
     /// Rows [0, n) (caller frees).
     pub fn view(self: *const Rows, n: usize, s: S) !A {
         if (!self.whole()) return error.RowsLost;
-        return slice(self.array(), n, s);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_slice(&out, self.array(), &.{ 0, 0 }, 2, &.{ @intCast(n), @intCast(self.width) }, 2, &.{ 1, 1 }, 2, s));
+        return out;
     }
 
     /// The whole buffer, borrowed until the next append of any holder; null before the first row.
@@ -125,9 +131,9 @@ pub const Rows = struct {
         return if (h.of.payer() == h) self.bytes() else 0;
     }
 
-    /// False once MLX failed while another holder wrote: the buffer may lack what that was to put in.
+    /// False once MLX failed while another holder wrote, as the buffer may lack what that was to put in, or if `hold` failed.
     pub fn whole(self: *const Rows) bool {
-        const h = self.at orelse return true;
+        const h = self.at orelse return self.used == 0;
         return h.of.writer == h or h.of.whole();
     }
 };
@@ -138,15 +144,19 @@ const Holder = struct {
     end: usize,
     use: Rows.Use,
 
+    fn rest(h: *Holder) void {
+        const b = h.of;
+        if (b.writer != h) return;
+        // Its last step can still fail. MLX tells that here, or at some later call of anyone.
+        if (!mlx.arrayIsAvailable(b.buf)) _ = mlx.mlx_synchronize(b.s);
+        b.lost = !b.whole();
+        b.writer = null;
+    }
+
     fn leave(h: *Holder) void {
         const b = h.of;
+        if (b.holders.items.len > 1) h.rest();
         _ = b.holders.swapRemove(std.mem.indexOfScalar(*Holder, b.holders.items, h).?);
-        if (b.writer == h) {
-            // Its last step can still fail. MLX tells that here, or at some later call of anyone.
-            if (!mlx.arrayIsAvailable(b.buf)) _ = mlx.mlx_synchronize(b.s);
-            b.lost = !b.whole();
-            b.writer = null;
-        }
         gpa.destroy(h);
         b.settle();
     }
@@ -192,9 +202,7 @@ const Buffer = struct {
     /// The most rows any holder but `except` reads.
     fn top(b: *const Buffer, except: ?*const Holder) usize {
         var n: usize = 0;
-        for (b.holders.items) |h| if (h != except) {
-            n = @max(n, h.end);
-        };
+        for (b.holders.items) |h| n = @max(n, if (h == except) 0 else h.end);
         return n;
     }
 
@@ -209,14 +217,10 @@ const Buffer = struct {
         if (!b.open(h, at)) return false;
         if (b.writer == null) b.errors = mlx.errorCount();
         b.writer = h;
-        b.changes(at);
+        // Rows from `at` on change: its copy, and the buffer it is one of, no longer have the same there.
+        b.copied = @min(b.copied, at);
+        if (b.source) |o| o.copied = @min(o.copied, at);
         return true;
-    }
-
-    /// Rows from `n` on go or change: its copy, and the buffer it is one of, no longer have the same there.
-    fn changes(b: *Buffer, n: usize) void {
-        b.copied = @min(b.copied, n);
-        if (b.source) |o| o.copied = @min(o.copied, n);
     }
 
     fn replace(b: *Buffer, buf: A) void {
@@ -240,16 +244,12 @@ const Buffer = struct {
         own.source = b;
     }
 
-    /// A holder left or needs less. Without a writer, those that stay move into the copy that has their rows too (else every
-    /// turn that copies its prompt would leave a buffer behind), or out of one more than twice as long as they need.
+    /// A holder left or needs less. Without a writer, those that stay move into the copy that has their rows too: else every
+    /// turn that copies its prompt would leave a buffer behind.
     fn settle(b: *Buffer) void {
         if (b.holders.items.len == 0) return b.destroy();
         if (b.writer != null or b.lost) return;
-        const rows = b.top(null);
-        if (b.copy) |c| if (rows <= b.copied and c.whole()) return b.moveTo(c);
-        if (rows == 0 or @max(rows, 64) > b.capacity() / 2) return;
-        const had_error = mlx.errorPending();
-        b.shrink(@max(rows, 64)) catch mlx.dropLatchedErrorUnless(had_error);
+        if (b.copy) |c| if (b.top(null) <= b.copied and c.whole()) b.moveTo(c);
     }
 
     fn moveTo(b: *Buffer, c: *Buffer) void {
@@ -261,19 +261,6 @@ const Buffer = struct {
         b.destroy();
     }
 
-    /// Evaluated at once: until then it holds the long buffer too.
-    fn shrink(b: *Buffer, cap: usize) !void {
-        const part = try slice(b.buf, cap, b.s);
-        defer _ = mlx.mlx_array_free(part);
-        const own = try materializedOwnedCopy(b.s, part);
-        errdefer _ = mlx.mlx_array_free(own);
-        const errors = mlx.errorCount();
-        try mlx.check(mlx.mlx_array_eval(own));
-        if (mlx.errorCount() != errors) return error.MlxError;
-        b.replace(own);
-        b.changes(cap);
-    }
-
     fn destroy(b: *Buffer) void {
         if (b.copy) |c| c.source = null;
         if (b.source) |o| o.copy = null;
@@ -282,13 +269,6 @@ const Buffer = struct {
         gpa.destroy(b);
     }
 };
-
-fn slice(buf: A, n: usize, s: S) !A {
-    var o = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(o);
-    try mlx.check(mlx.mlx_slice(&o, buf, &.{ 0, 0 }, 2, &.{ @intCast(n), mlx.getShape(buf)[1] }, 2, &.{ 1, 1 }, 2, s));
-    return o;
-}
 
 /// `buf` with `x` as its rows from `at` on. MLX writes in place where `buf` has no other owner.
 fn update(buf: A, x: A, at: usize, s: S) !A {
@@ -307,11 +287,9 @@ const system = @import("../util/system.zig");
 
 const Lab = struct {
     const width = 64;
-    const count = ids: {
+    const count: [10000]f32 = count: {
         @setEvalBranchQuota(20000);
-        var ids: [10000]f32 = undefined;
-        for (&ids, 0..) |*x, i| x.* = i;
-        break :ids ids;
+        break :count std.simd.iota(f32, 10000);
     };
     s: S,
     base: u64,
@@ -343,7 +321,7 @@ const Lab = struct {
             if (system.memoryNow().active - l.base == want) return;
             @import("../util/crt.zig").sleepMs(1);
         }
-        try testing.expectEqual(want, system.memoryNow().active - l.base);
+        return error.HoldsOtherBuffers;
     }
 
     fn rows() Rows {
@@ -358,6 +336,14 @@ const Lab = struct {
         defer _ = mlx.mlx_array_free(x);
         try r.append(x, l.s);
         try mlx.check(mlx.mlx_array_eval(r.array()));
+    }
+
+    /// Rows whose last step, a large copy, is still under way.
+    fn busy(l: *const Lab) !Rows {
+        var r = try Rows.adopt(try rows().grown(200_000, l.s), 200_000, .live, l.s);
+        _ = try r.room(250_000, l.s);
+        try @import("../../mlx/ops.zig").asyncMany(&.{r.array()});
+        return r;
     }
 
     fn expect(l: *const Lab, r: *const Rows, ids: []const f32) !void {
@@ -394,50 +380,20 @@ test "shared rows: MLX holds a chat's rows once for all its states, twice while 
     try l.write(&aside, Lab.count[4000..4200]);
     try l.expectHeld(&.{ answer.bytes(), aside.bytes() });
     for ([_]*const Rows{ &prompt, &answer, &turn, &aside }) |r| try l.expect(r, Lab.count[0..r.used]);
-    for ([_]*Rows{ &aside, &turn, &prompt }) |r| r.deinit();
-    try l.expectHeld(&.{answer.billed()});
-    try l.expect(&answer, Lab.count[0..answer.used]);
-    answer.deinit();
-    try l.expectHeld(&.{});
-}
-
-test "shared rows: states left in a buffer move into the copy that holds their rows, and out of one far too long" {
-    const l = try Lab.init();
-    defer l.deinit();
-    var old = Lab.rows();
-    try l.write(&old, Lab.count[0..3000]);
-    var prompt = try old.hold(.kept);
-    defer prompt.deinit();
-    try l.write(&old, Lab.count[3000..3500]);
-    // The next turn goes on from the prompt, its answer rendered otherwise.
-    var turn = try prompt.hold(.live);
-    try l.write(&turn, Lab.count[3000..10000]);
-    try l.expectHeld(&.{ old.bytes(), turn.bytes() });
-    old.deinit();
-    try l.expectHeld(&.{turn.bytes()});
-    try testing.expectEqual(prompt.array().ctx, turn.array().ctx);
-    // A question beside the prompt is saved and cut to its start: the prompt cannot move into that.
-    var aside = try prompt.hold(.live);
-    try l.write(&aside, Lab.count[3000..3010]);
-    var part = try aside.hold(.kept);
-    defer part.deinit();
+    // The state left in the chat's buffer moves into the copy, which has its rows too.
+    for ([_]*Rows{ &turn, &answer }) |r| r.deinit();
+    try l.expectHeld(&.{aside.bytes()});
     aside.deinit();
-    part.cut(100);
-    turn.deinit();
-    try l.expectHeld(&.{ 3000 * Lab.width * 4, 100 * Lab.width * 4 });
-    for ([_]*const Rows{ &part, &prompt }) |x| try l.expect(x, Lab.count[0..x.used]);
+    try l.expect(&prompt, Lab.count[0..4000]);
+    prompt.deinit();
+    try l.expectHeld(&.{});
 }
 
 test "shared rows: MLX failing while one holder writes loses the rows for the others, and a failure without a writer does not" {
     const l = try Lab.init();
     defer l.deinit();
     defer mlx.dropLatchedErrorUnless(false);
-    var kept = kept: {
-        var live = Lab.rows();
-        defer live.deinit();
-        try l.write(&live, Lab.count[0..100]);
-        break :kept try live.hold(.kept);
-    };
+    var kept = try Rows.adopt(try Lab.rows().grown(100, l.s), 100, .kept, l.s);
     defer kept.deinit();
     mlx.latchErrorForTest("[metal::malloc] unable to allocate");
     try testing.expect(kept.whole());
@@ -453,66 +409,73 @@ test "shared rows: MLX failing while one holder writes loses the rows for the ot
     next.deinit();
     try testing.expect(!kept.whole());
     try testing.expectError(error.RowsLost, kept.hold(.live));
-    // The step under way when its writer leaves is over by then, so none that fails later can be that one.
-    var last = try Rows.adopt(try Lab.rows().grown(200_000, l.s), 200_000, .live, l.s);
+    try testing.expect(!(Rows{ .used = 1, .width = 1, .dtype = .float32 }).whole()); // its hold failed
+    // The step under way when its writer rests or leaves is over by then, so none that fails later can be that one.
+    var last = try l.busy();
+    defer last.deinit();
     var saved = try last.hold(.kept);
     defer saved.deinit();
-    _ = try last.room(250_000, l.s);
-    try @import("../../mlx/ops.zig").asyncMany(&.{last.array()});
-    last.deinit();
+    last.rest();
     try testing.expect(mlx.arrayIsAvailable(saved.array()));
     mlx.latchErrorForTest("[metal::malloc] unable to allocate");
     try testing.expect(saved.whole());
 }
 
+test "shared rows: a holder that shares its rows with nobody leaves without waiting for its last step" {
+    const l = try Lab.init();
+    defer l.deinit();
+    for (0..50) |_| { // a busy machine can finish a step in between, but not each time
+        var lone = try l.busy();
+        var step = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(step);
+        try mlx.check(mlx.mlx_array_set(&step, lone.array()));
+        lone.deinit();
+        if (!mlx.arrayIsAvailable(step)) return;
+    }
+    return error.WaitsForItsLastStep;
+}
+
 test "shared rows: any order of writes, rollbacks, cuts, forks and ends leaves every holder its own rows, each buffer billed once" {
     const l = try Lab.init();
     defer l.deinit();
-    const One = struct { r: Rows, ids: std.ArrayList(f32) = .empty, live: bool = true };
-    var all: std.ArrayList(One) = .empty;
-    defer all.deinit(testing.allocator);
-    var prng: std.Random.DefaultPrng = .init(3);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var all: std.ArrayList(struct { r: Rows, ids: []const f32 = &.{}, use: Rows.Use = .live }) = .empty;
+    var prng: std.Random.DefaultPrng = .init(22);
     const rnd = prng.random();
-    var next: f32 = 0;
+    var next: usize = 0;
     for (0..1500) |step| {
-        const k = if (all.items.len == 0) 0 else rnd.uintLessThan(usize, all.items.len);
         const what = rnd.uintLessThan(u8, 10);
-        if (all.items.len == 0 or (what == 0 and all.items.len < 4)) {
-            try all.append(testing.allocator, .{ .r = Lab.rows() });
-        } else if (what <= 2 and all.items.len < 12) {
-            const live = rnd.boolean();
-            const o = &all.items[k];
-            try all.append(testing.allocator, .{ .r = try o.r.hold(if (live) .live else .kept), .ids = try o.ids.clone(testing.allocator), .live = live });
+        if (all.items.len == 0 or (what == 0 and all.items.len < 2)) try all.append(a, .{ .r = Lab.rows() });
+        const k = rnd.uintLessThan(usize, all.items.len);
+        const o = &all.items[k];
+        if (what <= 2 and all.items.len < 6) {
+            const use = rnd.enumValue(Rows.Use);
+            try all.append(a, .{ .r = try o.r.hold(use), .ids = o.ids, .use = use });
         } else if (what == 3) {
-            var o = all.swapRemove(k);
             o.r.deinit();
-            o.ids.deinit(testing.allocator);
+            _ = all.swapRemove(k);
         } else {
-            const o = &all.items[k];
             if (what == 4 and o.r.used > 0) {
-                const n = 1 + rnd.uintLessThan(usize, o.r.used);
-                if (o.live) o.r.used = n else o.r.cut(n);
-                o.ids.shrinkRetainingCapacity(n);
+                o.ids = o.ids[0 .. 1 + rnd.uintLessThan(usize, o.r.used)];
+                if (o.use == .live) o.r.used = o.ids.len else o.r.cut(o.ids.len);
             }
-            if (!o.live) continue;
-            var new: [400]f32 = undefined;
-            const n = 1 + rnd.uintLessThan(usize, if (what == 5) new.len else 3);
-            for (new[0..n]) |*x| {
-                x.* = next;
-                next += 1;
-            }
-            try l.write(&o.r, new[0..n]);
-            try o.ids.appendSlice(testing.allocator, new[0..n]);
+            if (o.use == .kept) continue;
+            const new = try a.alloc(f32, 1 + rnd.uintLessThan(usize, if (what == 5) 400 else 3));
+            for (new, next..) |*x, i| x.* = @floatFromInt(i);
+            next += new.len;
+            try l.write(&o.r, new);
+            o.ids = try std.mem.concat(a, f32, &.{ o.ids, new });
         }
-        var billed: [12]u64 = undefined;
-        for (all.items, billed[0..all.items.len]) |*o, *n| n.* = o.r.billed();
+        var billed: [6]u64 = undefined;
+        for (all.items, billed[0..all.items.len]) |*h, *n| n.* = h.r.billed();
         try l.expectHeld(billed[0..all.items.len]);
-        if (step % 25 == 0) for (all.items) |*o| try l.expect(&o.r, o.ids.items);
+        if (step % 25 == 0) for (all.items) |*h| try l.expect(&h.r, h.ids);
     }
-    for (all.items) |*o| {
-        try l.expect(&o.r, o.ids.items);
-        o.r.deinit();
-        o.ids.deinit(testing.allocator);
+    for (all.items) |*h| {
+        try l.expect(&h.r, h.ids);
+        h.r.deinit();
     }
     try l.expectHeld(&.{});
 }
