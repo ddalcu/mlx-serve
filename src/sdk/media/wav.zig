@@ -122,9 +122,19 @@ pub const Decoded = struct {
 /// 32-bit IEEE float, including WAVE_FORMAT_EXTENSIBLE — and the `data`
 /// chunk (scanning past extra chunks like `LIST`). Returns interleaved f32.
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
+    return decodeWav(allocator, bytes, false);
+}
+
+/// A recording to be returned to the caller must not silently lose a partial frame or chunk.
+pub fn decodeComplete(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
+    return decodeWav(allocator, bytes, true);
+}
+
+fn decodeWav(allocator: std.mem.Allocator, bytes: []const u8, strict: bool) !Decoded {
     if (bytes.len < 44 or !std.mem.eql(u8, bytes[0..4], "RIFF") or !std.mem.eql(u8, bytes[8..12], "WAVE"))
         return error.BadWav;
 
+    if (strict and std.mem.readInt(u32, bytes[4..8], .little) != bytes.len - 8) return error.BadWav;
     var format: u16 = 0;
     var channels: u16 = 0;
     var sample_rate: u32 = 0;
@@ -136,28 +146,40 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) !Decoded {
         const cid = bytes[pos .. pos + 4];
         const csize: usize = std.mem.readInt(u32, bytes[pos + 4 ..][0..4], .little);
         const body_start = pos + 8;
+        if (strict and csize > bytes.len - body_start) return error.BadWav;
         const body_end = @min(body_start + csize, bytes.len);
-        if (std.mem.eql(u8, cid, "fmt ") and body_end - body_start >= 16) {
+        const fmt = std.mem.eql(u8, cid, "fmt ");
+        if (strict and fmt and (channels != 0 or csize < 16)) return error.BadWav;
+        if (fmt and body_end - body_start >= 16) {
             const f = bytes[body_start..body_end];
             format = std.mem.readInt(u16, f[0..2], .little);
             channels = std.mem.readInt(u16, f[2..4], .little);
+            if (strict and channels == 0) return error.BadWav;
             sample_rate = std.mem.readInt(u32, f[4..8], .little);
             bits = std.mem.readInt(u16, f[14..16], .little);
-            // WAVE_FORMAT_EXTENSIBLE: the effective codec is the sub-format
-            // GUID's leading u16 (offset 24 into the fmt body).
+            // PCM and IEEE float share the KSDATAFORMAT subtype GUID suffix.
+            if (strict and format == 0xfffe) {
+                if (f.len < 40 or @as(usize, std.mem.readInt(u16, f[16..18], .little)) + 18 != f.len or
+                    std.mem.readInt(u16, f[18..20], .little) > bits or
+                    !std.mem.eql(u8, f[26..40], "\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"))
+                    return error.BadWav;
+            }
             if (format == 0xFFFE and f.len >= 26) {
                 format = std.mem.readInt(u16, f[24..26], .little);
             }
         } else if (std.mem.eql(u8, cid, "data")) {
+            if (strict and data != null) return error.BadWav;
             data = bytes[body_start..body_end];
         }
         pos = body_end + (csize & 1); // chunks are word-aligned
     }
 
+    if (strict and pos < bytes.len) return error.BadWav;
     const payload = data orelse return error.NoDataChunk;
     // Telephony to hi-res: callers resample to the model's rate, so a made-up rate is a made-up allocation.
     if (channels == 0 or sample_rate < 8000 or sample_rate > 384000) return error.BadWav;
 
+    if (strict and (bits < 8 or payload.len % (@as(usize, channels) * (bits / 8)) != 0)) return error.BadWav;
     const pcm: []f32 = switch (format) {
         1 => switch (bits) {
             16 => blk: {
@@ -472,4 +494,67 @@ test "toStereoInterleaved duplicates mono, keeps stereo, drops extra channels" {
     const st3 = try toStereoInterleaved(a, &five_one, 6);
     defer a.free(st3);
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 7, 8 }, st3);
+}
+
+test "driving_audio complete WAV rejects truncated data, split stereo frames and unsupported codecs" {
+    const a = std.testing.allocator;
+    const bytes = try encodePcm16(a, &.{ 0, 1, -1, 0 }, 32000, 2);
+    defer a.free(bytes);
+    try std.testing.expectError(error.BadWav, decodeComplete(a, bytes[0 .. bytes.len - 1]));
+    writeU32LE(bytes[40..44], 6);
+    try std.testing.expectError(error.BadWav, decodeComplete(a, bytes));
+    writeU32LE(bytes[40..44], 8);
+    writeU16LE(bytes[20..22], 7);
+    try std.testing.expectError(error.UnsupportedWavFormat, decodeComplete(a, bytes));
+}
+
+test "driving_audio complete WAV rejects ambiguous or unfinished chunks" {
+    const a = std.testing.allocator;
+    const wav = try encodePcm16Mono(a, &.{0.5}, 24000);
+    defer a.free(wav);
+    for ([_][]const u8{ wav[36..], wav[12..36], "LIST" }) |tail| {
+        const bytes = try std.mem.concat(a, u8, &.{ wav, tail });
+        defer a.free(bytes);
+        writeU32LE(bytes[4..8], @intCast(bytes.len - 8));
+        try std.testing.expectError(error.BadWav, decodeComplete(a, bytes));
+        const legacy = try decode(a, bytes);
+        defer a.free(legacy.pcm);
+    }
+}
+
+test "driving_audio extensible WAV requires the complete declared extension and codec GUID" {
+    const a = std.testing.allocator;
+    for ([_]u16{ 1, 3 }) |codec| {
+        var w = [_]u8{0} ** 72;
+        @memcpy(w[0..4], "RIFF");
+        writeU32LE(w[4..8], 64);
+        @memcpy(w[8..16], "WAVEfmt ");
+        writeU32LE(w[16..20], 40);
+        writeU16LE(w[20..22], 0xfffe);
+        writeU16LE(w[22..24], 1);
+        writeU32LE(w[24..28], 32000);
+        const bits: u16 = if (codec == 1) 16 else 32;
+        writeU32LE(w[28..32], 32000 * @as(u32, bits / 8));
+        writeU16LE(w[32..34], bits / 8);
+        writeU16LE(w[34..36], bits);
+        writeU16LE(w[36..38], 22);
+        writeU16LE(w[38..40], bits);
+        writeU16LE(w[44..46], codec);
+        @memcpy(w[50..60], "\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71");
+        @memcpy(w[60..64], "data");
+        writeU32LE(w[64..68], 4);
+        const ok = try decodeComplete(a, &w);
+        defer a.free(ok.pcm);
+        try std.testing.expectEqual(32 / bits, ok.pcm.len);
+        w[59] ^= 1;
+        try std.testing.expectError(error.BadWav, decodeComplete(a, &w));
+        w[59] ^= 1;
+        writeU16LE(w[36..38], 21);
+        try std.testing.expectError(error.BadWav, decodeComplete(a, &w));
+        writeU16LE(w[36..38], 22);
+        writeU32LE(w[16..20], 26);
+        writeU32LE(w[4..8], 50);
+        @memcpy(w[46..58], w[60..72]);
+        try std.testing.expectError(error.BadWav, decodeComplete(a, w[0..58]));
+    }
 }
