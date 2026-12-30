@@ -215,8 +215,9 @@ pub fn embedWithProgress(parent: *G, weights: *const Weights, wav16k: []const f3
     defer graph.deinit();
     const g = &graph;
     const net = try (Reader(*const Weights){ .pack = weights, .layout = layout, .graph = g }).bind();
-    const fb = try kaldi.fbank(g.a, wav16k);
+    const fb = try @import("progress.zig").offload(kaldi.fbank, .{ g.a, wav16k });
     defer g.a.free(fb);
+    if (progress) |p| if (p.boundary(p.ctx)) return error.Cancelled;
     const feats = try g.fromSlice(f32, fb, &.{ 1, @intCast(fb.len / kaldi.NUM_MELS), kaldi.NUM_MELS });
     const centered = try g.sub(feats, try g.mean(feats, 1, true));
     const zero = try g.scalar(0, .float32);

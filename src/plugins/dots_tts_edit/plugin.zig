@@ -51,11 +51,39 @@ const Request = struct {
     max_frames: u32 = 500,
     steps: i32 = 32,
 
+    // Typed JSON decoding also accepts byte arrays as strings and quoted integers.
+    // Read only scalar tokens, preserving the seed's full unsigned range.
+    fn parse(a: Allocator, bytes: Text) !Request {
+        var sc = std.json.Scanner.initCompleteInput(a, bytes);
+        defer sc.deinit();
+        if (try sc.next() != .object_begin) return error.UnexpectedToken;
+        var fields: std.json.ObjectMap = .empty;
+        while (true) {
+            const name = switch (try sc.nextAlloc(a, .alloc_always)) {
+                .object_end => break,
+                .allocated_string => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            if (fields.contains(name)) return error.DuplicateField;
+            const numeric = std.mem.eql(u8, name, "steps") or std.mem.eql(u8, name, "max_frames") or std.mem.eql(u8, name, "seed");
+            const value: std.json.Value = switch (try sc.nextAllocMax(a, .alloc_always, bytes.len)) {
+                .allocated_number => |s| if (numeric and std.json.isNumberFormattedLikeAnInteger(s)) .{ .number_string = s } else return error.UnexpectedToken,
+                .allocated_string => |s| if (!numeric) .{ .string = s } else return error.UnexpectedToken,
+                .true => .{ .bool = true },
+                .false => .{ .bool = false },
+                else => return error.UnexpectedToken,
+            };
+            try fields.put(a, name, value);
+        }
+        if (try sc.next() != .end_of_document) return error.UnexpectedToken;
+        return std.json.parseFromValueLeaky(Request, a, .{ .object = fields }, .{});
+    }
+
     fn validate(r: Request, a: Allocator) !Text {
         if (!std.mem.eql(u8, r.response_format, "wav") and !std.mem.eql(u8, r.response_format, "pcm")) return error.InvalidFormat;
         if (!std.mem.eql(u8, r.voice, "default")) return error.InvalidVoice;
         if (r.max_frames == 0 or r.max_frames > 500 or r.steps < 1 or r.steps > 64) return error.InvalidSettings;
-        if (r.input.len > 3200 or r.instructions.len > 4096 or std.mem.trim(u8, r.input, " \r\n\t").len == 0 or
+        if (r.input.len > 3200 or r.instructions.len > 4096 or input.trim(r.input).len == 0 or
             std.mem.find(u8, r.input, "<|") != null or std.mem.find(u8, r.instructions, "<|") != null) return error.InvalidInstruction;
         return input.target(a, r.instructions);
     }
@@ -126,8 +154,8 @@ const Engine = struct {
 
     fn run(e: *Engine, a: Allocator, r: Request, p: *const abi.Progress, oracle: ?*const resident.Weights) ![]u8 {
         const target = try r.validate(a);
-        const src = try recording(a, r.source_audio);
-        const ref = try recording(a, r.ref_audio);
+        const src = try offload(recording, .{ a, r.source_audio });
+        const ref = try offload(recording, .{ a, r.ref_audio });
         const m = &e.core;
         var root = e.graph.scope();
         defer root.deinit();
@@ -155,7 +183,7 @@ const Engine = struct {
         const emb = try m.patch(g, &state, lat, p);
         try check(g, oracle, "patch_emb", emb);
         // Only source spans enter the prompt. The LM consumes one re-encoded patch per target span.
-        const before = try e.text(a, g, &.{ "[原文本]", std.mem.trim(u8, r.input, " \r\n\t"), "[原语音]", "<|audio_gen_start|>" });
+        const before = try e.text(a, g, &.{ "[原文本]", input.trim(r.input), "[原语音]", "<|audio_gen_start|>" });
         const after = try e.text(a, g, &.{ "<|audio_gen_end|>", "[编辑指令]", r.instructions, "[编辑文本]", target, "[编辑后语音]", "<|audio_gen_start|>" });
         const hidden = try m.language(g, &state, try g.concat(&.{ before, emb, after }, 1), p);
         try weights.poll(p, hidden);
@@ -237,7 +265,7 @@ fn step(ptr: *anyopaque, req: *const abi.Request, p: *const abi.Progress) callco
     var pool = std.heap.ArenaAllocator.init(heap);
     defer pool.deinit();
     const a = pool.allocator();
-    const r = std.json.parseFromSliceLeaky(Request, a, req.body.slice(), .{}) catch
+    const r = offload(Request.parse, .{ a, req.body.slice() }) catch
         return .refuse(.unsupported, "dots_tts_edit requires input, instructions, source_audio and ref_audio; check field names and types");
     e.bytes = e.run(a, r, p, null) catch |err| return switch (err) {
         error.InvalidAudio => .refuse(.unsupported, "source_audio and ref_audio must be base64 mono WAVs, 24 or 48 kHz, 0.1 to 40 seconds"),
@@ -310,11 +338,28 @@ test "dots_tts_edit two seeded patches and waveform match speech-mlx" {
     const fx = std.mem.span(std.c.getenv("DOTS_EDIT_FIXTURE") orelse return error.SkipZigTest);
     var fs = try @import("../../sdk/util/pack_dir.zig").FsPackDir.open(std.testing.io, dir);
     defer fs.close();
-    var ref = try resident.loadWeightsFile(heap, fx, "oracle.safetensors");
-    defer ref.deinit();
     var e: Engine = undefined;
     try e.init(dir, &fs.packDir(), mlx.gpuStream());
     defer e.close();
+    try expectEdit(&e, fx, "oracle.safetensors", "Hello!", "happy", 2);
+}
+
+test "dots_tts_edit matches speech-mlx through natural stopping in English and Russian" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("DOTS_EDIT_MODEL") orelse return error.SkipZigTest);
+    const fx = std.mem.span(std.c.getenv("DOTS_EDIT_NATURAL") orelse return error.SkipZigTest);
+    var fs = try @import("../../sdk/util/pack_dir.zig").FsPackDir.open(std.testing.io, dir);
+    defer fs.close();
+    var e: Engine = undefined;
+    try e.init(dir, &fs.packDir(), mlx.gpuStream());
+    defer e.close();
+    try expectEdit(&e, fx, "english.safetensors", "Hello!", "happy", 500);
+    try expectEdit(&e, fx, "russian.safetensors", "Привет!", "sad", 500);
+}
+
+fn expectEdit(e: *Engine, fx: Text, file: Text, transcript: Text, mood: Text, limit: u32) !void {
+    var ref = try resident.loadWeightsFile(heap, fx, file);
+    defer ref.deinit();
     var pool = std.heap.ArenaAllocator.init(heap);
     defer pool.deinit();
     const a = pool.allocator();
@@ -331,14 +376,21 @@ test "dots_tts_edit two seeded patches and waveform match speech-mlx" {
         fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
     };
     const out = try e.run(a, .{
-        .input = "Hello!",
-        .instructions = "<emo type=\"happy\" level=\"2\">Hello!</emo>",
+        .input = transcript,
+        .instructions = try std.fmt.allocPrint(a, "<emo type=\"{s}\" level=\"2\">{s}</emo>", .{ mood, transcript }),
         .seed = 123,
-        .max_frames = 2,
+        .max_frames = limit,
         .source_audio = try Test.clip(a, ref.get("source").?),
         .ref_audio = try Test.clip(a, ref.get("speaker").?),
     }, &.{ .ctx = null, .boundary = Test.boundary, .report = Test.report }, &ref);
     defer heap.free(out);
+    const rendered = try wav.decode(a, out);
+    try std.testing.expectEqual(mlx.mlx_array_size(ref.get("waveform").?), rendered.pcm.len);
+    if (limit == 500) {
+        const source = mlx.mlx_array_size(ref.get("prepared").?) / input.samples_per_patch;
+        const generated = rendered.pcm.len / input.samples_per_patch;
+        try std.testing.expect(generated > 2 and generated + source < 500);
+    }
 }
 
 test "dots_tts_edit rejects control tokens in markup attributes" {
@@ -346,4 +398,26 @@ test "dots_tts_edit rejects control tokens in markup attributes" {
     defer pool.deinit();
     const r = Request{ .input = "hi", .instructions = "<del <|audio_gen_span|>hi</del>ok", .ref_audio = "x", .source_audio = "x" };
     try std.testing.expectError(error.InvalidInstruction, r.validate(pool.allocator()));
+}
+
+test "dots_tts_edit enforces JSON types before synthesis without narrowing u64 seeds" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const prefix =
+        \\{"input":"hi","instructions":"hey","source_audio":"x","ref_audio":"x",
+    ;
+    const good = try Request.parse(a, prefix ++ "\"seed\":18446744073709551615}");
+    try std.testing.expectEqual(std.math.maxInt(u64), good.seed);
+    for ([_]Text{
+        prefix ++ "\"response_format\":[112,99,109]}",
+        prefix ++ "\"voice\":[100,101,102,97,117,108,116]}",
+        prefix ++ "\"steps\":\"32\"}",
+        prefix ++ "\"max_frames\":\"1\"}",
+        prefix ++ "\"seed\":\"123\"}",
+        prefix ++ "\"stream\":1}",
+        prefix ++ "\"model\":null}",
+        \\{"input":[65],"instructions":"hey","source_audio":"x","ref_audio":"x"}
+        ,
+    }) |bad| try std.testing.expectError(error.UnexpectedToken, Request.parse(a, bad));
 }

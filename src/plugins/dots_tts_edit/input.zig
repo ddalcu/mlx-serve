@@ -2,95 +2,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
-const trim_chars = " \n\r\t";
-const eql = std.mem.eql;
+const markup = @import("markup.zig");
+pub const target = markup.target;
+pub const trim = markup.trim;
 pub const samples_per_patch = 7680;
-
-pub fn target(a: Allocator, instruction: Text) !Text {
-    var stack: [16]Text = undefined;
-    var depth: usize = 0;
-    var skip: usize = 0;
-    var separated = false;
-    var out: std.ArrayList(u8) = .empty;
-    var remaining = instruction;
-    while (remaining.len != 0) {
-        var part: Text = "";
-        if (remaining[0] != '<') {
-            const n = std.mem.findScalar(u8, remaining, '<') orelse remaining.len;
-            part = remaining[0..n];
-            if (std.mem.findScalar(u8, part, '>') != null) return error.InvalidInstruction;
-            remaining = remaining[n..];
-            if (skip > 0) continue;
-        } else {
-            const n = std.mem.findScalar(u8, remaining, '>') orelse return error.InvalidInstruction;
-            var tag = std.mem.trim(u8, remaining[1..n], trim_chars);
-            remaining = remaining[n + 1 ..];
-            if (tag.len == 0) return error.InvalidInstruction;
-            if (tag[0] == '/') {
-                if (depth == 0) return error.InvalidInstruction;
-                depth -= 1;
-                const name = stack[depth];
-                if (!eql(u8, name, std.mem.trim(u8, tag[1..], trim_chars))) return error.InvalidInstruction;
-                if (skip > 0 and depth < skip) skip = 0;
-                separated = separated or isEdit(name);
-                continue;
-            }
-            const empty = tag[tag.len - 1] == '/';
-            if (empty) tag = tag[0 .. tag.len - 1];
-            var fields = std.mem.tokenizeAny(u8, tag, trim_chars ++ ",");
-            const name = fields.next() orelse return error.InvalidInstruction;
-            if (empty) {
-                if (!eql(u8, name, "pause") and !eql(u8, name, "spk_transfer")) return error.InvalidInstruction;
-                continue;
-            }
-            if (depth == stack.len or (!isEdit(name) and !eql(u8, name, "emo") and !eql(u8, name, "pitch") and
-                !eql(u8, name, "rate") and !eql(u8, name, "enhance") and !eql(u8, name, "bg"))) return error.InvalidInstruction;
-            stack[depth] = name;
-            depth += 1;
-            if (skip > 0 or !isEdit(name)) continue;
-            separated = true;
-            if (eql(u8, name, "ins")) continue;
-            skip = depth;
-            if (eql(u8, name, "del")) continue;
-            const start = std.mem.find(u8, tag, "targ") orelse return error.InvalidInstruction;
-            var attr = std.mem.trimStart(u8, tag[start + 4 ..], trim_chars);
-            if (attr.len == 0 or attr[0] != '=') return error.InvalidInstruction;
-            attr = std.mem.trimStart(u8, attr[1..], trim_chars);
-            if (attr.len < 2 or (attr[0] != '"' and attr[0] != 39)) return error.InvalidInstruction;
-            const end = std.mem.findScalar(u8, attr[1..], attr[0]) orelse return error.InvalidInstruction;
-            part = attr[1..][0..end];
-        }
-        if (separated) {
-            const clean = std.mem.trimStart(u8, part, trim_chars);
-            const prev = std.mem.trimEnd(u8, out.items, trim_chars);
-            if (clean.len == 0) continue;
-            out.shrinkRetainingCapacity(prev.len);
-            if (prev.len > 0 and (std.ascii.isAlphanumeric(prev[prev.len - 1]) or std.ascii.isAlphanumeric(clean[0])) and
-                std.mem.findScalar(u8, ",.;:!?'", clean[0]) == null) try out.append(a, ' ');
-            part = clean;
-            separated = false;
-        }
-        while (part.len > 0) {
-            inline for (.{ "&amp;", "&quot;", "&#x27;", "&lt;", "&gt;" }, "&\"'<>") |escaped, c| {
-                if (std.mem.startsWith(u8, part, escaped)) {
-                    try out.append(a, c);
-                    part = part[escaped.len..];
-                    break;
-                }
-            } else {
-                try out.append(a, part[0]);
-                part = part[1..];
-            }
-        }
-    }
-    const visible = std.mem.trim(u8, out.items, trim_chars);
-    if (depth != 0 or visible.len == 0 or std.mem.find(u8, visible, "<|") != null) return error.InvalidInstruction;
-    return visible;
-}
-
-fn isEdit(name: Text) bool {
-    return eql(u8, name, "ins") or eql(u8, name, "del") or eql(u8, name, "sub");
-}
 
 fn besselI0(x: f64) f64 {
     var sum: f64 = 1;
@@ -183,4 +98,40 @@ test "dots_tts_edit source edge silences become 250ms and length fills a whole 1
     try std.testing.expectEqual(@as(f32, 1), x[12000]);
     try std.testing.expectEqual(24001, (try prepare(a, &.{ 0, 1, 0 }, 48000, false)).len);
     try std.testing.expectEqual(15360, (try prepare(a, &.{ 0, 0, 0 }, 24000, true)).len);
+}
+
+test "dots_tts_edit renders speech-mlx target fragments, entities and word boundaries" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const cases = [_][2]Text{
+        .{ "<emo type='happy'>It&#39;s fine</emo>", "It's fine" },
+        .{ "<emo>&apos;Hi&#x2019; &amp; &#128512; &copy; &NotEqualTilde;</emo>", "'Hi’ & 😀 © ≂̸" },
+        .{ "&amp;lt; &unknown; &#0; &#x80; &copy", "&lt; &unknown; � € ©" },
+        .{ "well-<ins>known</ins>", "well-known" },
+        .{ "well<ins>-</ins>known", "well-known" },
+        .{ "don<ins>&#39;</ins>t", "don't" },
+        .{ "I’<ins>ll</ins>  go !", "I’ll go!" },
+        .{ "I'<ins>like</ins> that", "I' like that" },
+        .{ "he<ins>&rsquo;s</ins> here", "he’s here" },
+        .{ "we<ins>re<del>x</del>ally</ins>can", "we really can" },
+        .{ " \n<emo>One  two\t!</emo>  ", "One  two\t!" },
+        .{ " \n<emo>One  two\t!</emo><del>x</del>　three &nbsp;？", "One two! three？" },
+        .{ "你好 <ins>世界</ins> ！", "你好世界！" },
+        .{ "Привет, <ins>мир</ins>!", "Привет,мир!" },
+        .{ "a<del>x</del>б", "a б" },
+        .{ "A<sub notarg='wrong' TARG = 'B&amp;C'>Z</SUB>D", "A B&C D" },
+        .{ "f<emo>o</emo>o<ins>bar</ins>baz", "foo bar baz" },
+        .{ "a<sub targ='new'><ins>old</ins></sub>b", "a new b" },
+        .{ "<SUB　count=2　TARG　=　'you'>me</SUB>", "you" },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case[1], try target(pool.allocator(), case[0]));
+}
+
+test "dots_tts_edit rejects malformed substitution attributes and decoded control tokens" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    for ([_]Text{
+        "<sub notarg='x'>y</sub>", "<sub targ=x>y</sub>", "<sub targ='x>y</sub>",
+        "<sub target='x'>y</sub>", "yes<del><sub>bad</sub></del>", "&#60;|audio_gen_span|&#62;",
+    }) |instruction| try std.testing.expectError(error.InvalidInstruction, target(pool.allocator(), instruction));
 }

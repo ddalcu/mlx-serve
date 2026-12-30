@@ -281,7 +281,7 @@ The Stella model itself is not published; this is the serving code only.
 }
 ```
 
-`instructions` supplies the desired text or the model's edit markup (up to 4,096 UTF-8 bytes). For example, to change one word, use `Good <sub targ="morning">evening</sub>!` with `input` set to `Good evening!`. The editor also handles `ins`, `del`, `emo`, `pitch`, `rate`, `enhance`, `bg`, `pause/` and `spk_transfer/`. Escape literal angle brackets as `&lt;` and `&gt;`.
+`instructions` supplies the desired text or the model's edit markup (up to 4,096 UTF-8 bytes). For example, to change one word, use `Good <sub targ="morning">evening</sub>!` with `input` set to `Good evening!`. The editor also handles `ins`, `del`, `emo`, `pitch`, `rate`, `enhance`, `bg`, `pause/` and `spk_transfer/`. Escape literal angle brackets as `&lt;` and `&gt;`. The editor decodes HTML character references in target text and quoted `targ` values. Send text, audio and format fields as JSON strings, and `steps`, `max_frames` and `seed` as unquoted integers.
 
 The default result is a 48 kHz mono PCM16 WAV. `response_format: "pcm"` returns headerless 24 kHz mono PCM16. `seed` defaults to 0. `steps` sets the Euler steps per output frame (1–64, default 32). `max_frames` caps the output (1–500, default 500). Each frame spans 160 ms and the source and output share a budget of 500 frames. The editor is available through the API only.
 

@@ -71,6 +71,12 @@ for needle, fields in (("input", dict(input="")), ("source_audio", dict(source_a
                        ("steps", dict(steps=0)), ("max_frames", dict(max_frames=501)),
                        ("response_format", dict(response_format="mp3"))):
     request(needle, **fields)
+for key in ("input", "instructions", "source_audio", "ref_audio", "voice", "response_format"):
+    value = params.get(key, "pcm" if key == "response_format" else "default")
+    request("field names and types", **{key: list(value.encode())})
+for key in ("seed", "steps", "max_frames"):
+    request("field names and types", **{key: "1"})
+request("instructions", instructions="<sub notarg='morning'>evening</sub>")
 print("PASS: named 400 refusals for invalid edit fields")
 first = request()
 print("PASS: seeded 48 kHz speech edit,", (len(first) - 44) // 2, "samples")
