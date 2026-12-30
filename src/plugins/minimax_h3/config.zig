@@ -826,16 +826,16 @@ test "h3 plan: stock 768x448 REF2VA image+video request bills user refs on singl
 test "minimax_h3 video_to_audio prices prompt rows without counting uploaded frames" {
     const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{} };
     const d = mem.packDir();
-    const body = "{\"prompt\":\"" ++ ("x" ** 32768) ++ "\",\"width\":32,\"height\":32,\"num_frames\":5,\"init_video\":{\"frames\":[]},\"video_to_audio\":true}";
+    const body = "{\"prompt\":\"" ++ @as([32768]u8, @splat('x')) ++ "\",\"width\":32,\"height\":32,\"num_frames\":5,\"init_video\":{\"frames\":[]},\"video_to_audio\":true}";
     try std.testing.expect(billRequest(&d, &.{}, .of(body)) >= 32768 * ROW_BYTES);
 }
 
 test "minimax_h3 video_to_audio: escaped names and oversized unknown keys keep the full bill" {
     const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{} };
     const d = mem.packDir();
-    const escaped = "{\"" ++ ("\\u0061" ** 300) ++ "\":0," ++
+    const escaped = "{\"" ++ @as([1800]u8, @bitCast(@as([300][6]u8, @splat("\\u0061".*)))) ++ "\":0," ++
         \\"init_\u0076ideo":{"frames":[]},"video_to_\u0061udio":true,"width":32,"height":32,"num_frames":5,
-    ++ "\"\\u0070rompt\":\"" ++ ("x" ** 32768) ++ "\"}";
+    ++ "\"\\u0070rompt\":\"" ++ @as([32768]u8, @splat('x')) ++ "\"}";
     try std.testing.expect(billRequest(&d, &.{}, .of(escaped)) >= 32768 * ROW_BYTES);
 }
 

@@ -308,7 +308,7 @@ import base64, json, struct, sys, urllib.request, zlib
 def chunk(tag, payload):
     return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload))
 
-def generate(reverse, staged=False):
+def generate(reverse, staged=False, count=5):
     frames = []
     for t in range(5):
         row = b"".join(bytes((x * 4, t * 50, 255 - x * 4)) for x in range(64))
@@ -317,8 +317,9 @@ def generate(reverse, staged=False):
         png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0))
                + chunk(b"IDAT", zlib.compress((b"\0" + row) * 64)) + chunk(b"IEND", b""))
         frames.append(base64.b64encode(png).decode())
+    frames.extend([frames[-1]] * (count - len(frames)))
     body = dict(prompt="overall_soundscape: soft wind.", seed=27, steps=2, width=64, height=64,
-                num_frames=5, video_to_audio=True, soundtrack_mlx_noise=staged, init_video=dict(frames=frames))
+                num_frames=count, video_to_audio=True, soundtrack_mlx_noise=staged, init_video=dict(frames=frames))
     req = urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/v1/video/generations",
                                  json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=900) as reply:
@@ -326,13 +327,16 @@ def generate(reverse, staged=False):
     assert not {"data", "frames", "height", "width", "fps", "format"}.intersection(out), "unexpected video payload"
     assert (out["audio_format"], out["audio_sample_rate"], out["audio_channels"]) == ("pcm_s16le", 32000, 2)
     pcm = base64.b64decode(out["audio_data"])
-    assert any(pcm) and len(pcm) == round(5 * 40 / 24) * 800 * 4
+    assert any(pcm) and len(pcm) == round(count * 40 / 24) * 800 * 4
     return pcm
 
 baseline = generate(False)
 assert baseline != generate(True), "audio ignored the source"
 staged = generate(False, staged=True)
 assert staged != baseline and staged == generate(False, staged=True), "staged noise did not replay"
+for count in (124, 243, 362):
+    generate(False, count=count)
+    print(f"PASS: video_to_audio {count} padded frames")
 print("PASS: video_to_audio returned only stereo audio conditioned on the picture")
 PY
 fi

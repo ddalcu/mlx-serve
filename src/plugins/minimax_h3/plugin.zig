@@ -413,7 +413,7 @@ fn fitSoundtrack(pcm: []const f32, want: usize) !?[]f32 {
 
 // The decoder holds source frames locally. Only the stereo PCM16 leaves the server.
 fn fitsSoundtrack(source_rgb: u64, latent_t: u32) bool {
-    return source_rgb <= 1 << 30 and @as(u64, latent_t) * h3.audio_mod.HOP_LENGTH * 4 <= 1 << 20;
+    return source_rgb <= 1 << 30 and latent_t <= h3.temporalShape(15 * h3.FPS).audio_t;
 }
 
 /// `init_video` + `init_step` (video-to-video) decoded into `out`; a clip the run cannot start from is a named
@@ -665,7 +665,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const rgb = video_out.rgbBytes(delivered, width, height);
     if (b.flag("video_to_audio")) {
         if (!fitsSoundtrack(rgb, shape.audio_t))
-            return bad("'video_to_audio' exceeds 1 GiB decoded RGB or 1 MiB stereo PCM16");
+            return bad("'video_to_audio' exceeds 1 GiB decoded RGB or 15 seconds of audio on the padded frame grid");
     } else if (rgb > video_out.MAX_RGB_BYTES) return req.refuseFmt(.unsupported, video_out.TOO_LARGE, video_out.TOO_LARGE_FMT, .{ delivered, width, height, rgb / (1024 * 1024), video_out.MAX_RGB_BYTES / (1024 * 1024) });
 
     const s = e.stream;
@@ -1762,6 +1762,15 @@ test "minimax_h3 video_to_audio requires explicit single-window options of the r
         const out = try pack.run("{\"prompt\":\"wind\",\"video_to_audio\":true," ++ case[0] ++ "}");
         try testing.expect(out == .refused and std.mem.indexOf(u8, out.refused.why.slice(), case[1]) != null);
     }
+}
+
+test "minimax_h3 video_to_audio admits full 5, 10 and 15 second soundtracks" {
+    for ([_]u32{ 120, 240, 360 }) |frames| {
+        const shape = h3.temporalShape(frames);
+        try testing.expect(fitsSoundtrack(video_out.rgbBytes(shape.frame_count, 1024, 576), shape.audio_t));
+    }
+    try testing.expect(!fitsSoundtrack(1, h3.temporalShape(363).audio_t));
+    try testing.expect(!fitsSoundtrack((1 << 30) + 1, 207));
 }
 
 test "minimax_h3 video_to_audio caps decoded input separately from the response" {
