@@ -20,6 +20,9 @@ pub const VAE_RATIO: u32 = 16;
 pub const VAE_RATIO_T: u32 = 4;
 /// The video VAE works in 17-frame clips and 256-px spatial tiles; the encoder's widest activation is 128 f32 channels.
 pub const VAE_CLIP: u32 = 17;
+pub const HISTORY_T: u32 = (VAE_CLIP + VAE_RATIO_T - 1) / VAE_RATIO_T;
+// Include the shared frame in the recorded context. Eighteen frames span exactly thirty hops.
+pub const HISTORY_AUDIO_T: u32 = @divExact((VAE_CLIP + 1) * AUDIO_LATENT_FPS, FPS);
 pub const VAE_TILE: u32 = 256;
 const ENC_WIDE_BYTES: u64 = 128 * 4;
 /// Copies of that widest activation one encoder tile pass holds at its peak. A smaller tile holds less, so the full

@@ -215,6 +215,13 @@ const Drive = struct {
         return planarStereo(self.stereo[@min(start, end) * 2 .. end * 2], h3.audio_mod.outputSamples(shape.audio_t), false);
     }
 
+    fn history(self: Drive, index: u32, shape: h3.TemporalShape) !A {
+        const start = frameSamples(index * (shape.frame_count - 1) - h3.geometry.VAE_CLIP);
+        const count = h3.audio_mod.outputSamples(h3.geometry.HISTORY_AUDIO_T);
+        const end = @min(self.stereo.len / 2, start + count, self.pcm.len / 4);
+        return planarStereo(self.stereo[@min(start, end) * 2 .. end * 2], count, false);
+    }
+
     fn deinit(self: Drive) void {
         gpa.free(self.stereo);
         gpa.free(self.pcm);
@@ -692,6 +699,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const shape = h3.temporalShape(requested_frames);
     const capacity = h3.chainDeliveredFrames(chain_windows, shape.frame_count);
     const chained = driven and chain_windows > 1;
+    const history_rows = if (chained) config.historyRows(width, height, shape.frame_count, chain_windows) else 0;
     if (!chained and (fieldSet(&b, "chain_total_frames") or fieldSet(&b, "chain_prompts")))
         return bad("'chain_total_frames' and 'chain_prompts' require 'driving_audio' and multiple windows");
     var delivered = capacity;
@@ -811,13 +819,16 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         if (chained) {
             var longest: usize = if (prompt_count == 0) prompt.len else 0;
             for (prompts[0..prompt_count]) |text| longest = @max(longest, text.len);
-            n += longest;
+            n += longest + history_rows;
         }
         break :blk .{ n, config.activationBytes(n, bcast_row) + if (driven) config.drivingBytes(shape.frame_count, chain_windows, width, height) else 0 };
     };
     const mem = memNow(req);
     const vae_file = dir.fileBytes("video_vae.safetensors");
-    const encode_held = config.requestEncodeHeld(width, height, shape.frame_count, init.pixels != null, chain_windows, e.supports_refs, ref_rows);
+    const encode_held = if (history_rows != 0)
+        config.historyHeldBytes(width, height, shape.frame_count, chain_windows)
+    else
+        config.requestEncodeHeld(width, height, shape.frame_count, init.pixels != null, chain_windows, e.supports_refs, ref_rows);
     const plan = e.resident.plan(.{
         .streaming = e.realita,
         .sizes = .{
@@ -839,13 +850,16 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .weights_page = mlx.weightsPage(),
         .activations = activations,
         .encode_held = encode_held,
-        .init = init.pixels != null,
+        .init = init.pixels != null or history_rows != 0,
         .billed_lift = config.billedEncodeLift(vae_file, encode_held, &e.machine),
     });
     if (plan.refused) |r| {
         const gb = 1024.0 * 1024.0 * 1024.0;
         return switch (r.what) {
-            .encode => req.refuseFmt(.too_large, "the 'init_video' encode does not fit in memory", "the 'init_video' encode needs ~{d:.1} GB (the video VAE and its 256-px tile passes) but {d:.1} GB is available", .{ @as(f64, @floatFromInt(r.need)) / gb, @as(f64, @floatFromInt(r.avail)) / gb }),
+            .encode => if (history_rows != 0)
+                Verdict.refuse(.too_large, "the 'driving_audio' chain history encode does not fit in memory")
+            else
+                req.refuseFmt(.too_large, "the 'init_video' encode does not fit in memory", "the 'init_video' encode needs ~{d:.1} GB (the video VAE and its 256-px tile passes) but {d:.1} GB is available", .{ @as(f64, @floatFromInt(r.need)) / gb, @as(f64, @floatFromInt(r.avail)) / gb }),
             .canvas => canvas: {
                 if (e.realita) break :canvas req.refuseFmt(.too_large, "Realita needs more memory", "Realita {d}x{d} x {d} frames needs ~{d:.1} GB but {d:.1} GB is available. Streaming keeps both video and audio codecs loaded. Use a smaller canvas or free memory.", .{
                     width, height, shape.frame_count, @as(f64, @floatFromInt(r.need)) / gb, @as(f64, @floatFromInt(r.avail)) / gb,
@@ -878,6 +892,11 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     defer limit.restore();
     const io = std.Io.Threaded.global_single_threaded.io();
     var fixed: [3]A = undefined;
+    var history: [2]A = undefined;
+    var history_count: usize = 0;
+    defer for (history[0..history_count]) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
     var encoded_count: usize = 0;
     defer for (fixed[0..encoded_count]) |x| {
         _ = mlx.mlx_array_free(x);
@@ -897,11 +916,20 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             };
             encoded_count += 1;
             _ = mlx.mlx_clear_cache();
+            if (i > 0 and history_rows != 0) {
+                if (p.boundary()) return job.client_left;
+                const tail = d.history(@intCast(i), shape) catch |err| return job.failure(err, "MiniMax-H3 audio history preparation failed");
+                defer _ = mlx.mlx_array_free(tail);
+                history[history_count] = h3.encodeTargetAudio(gpa, path, warm, tail, h3.geometry.HISTORY_AUDIO_T, e.geometry.dit.audio_latents_dim, s) catch |err| return job.failure(err, "MiniMax-H3 audio history encode failed");
+                history_count += 1;
+                _ = mlx.mlx_clear_cache();
+            }
         }
         if (p.boundary()) return job.client_left;
     }
     var res = h3.generate(gpa, io, paths, .{
         .fixed_audio_rows = fixed[0..encoded_count],
+        .history_audio_rows = history[0..history_count],
         .chain_prompts = prompts[0..prompt_count],
         .chain_total_frames = if (chained) delivered else null,
         .condition_key = if (e.realita and plan.resident != null) @import("realita_cache.zig").conditionKey(
@@ -955,15 +983,15 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const members = if (preview_only)
         std.fmt.allocPrint(gpa, "\"frames\":{d},\"height\":{d},\"width\":{d},\"fps\":{d},\"format\":\"jpeg\"", .{ res.frame_count, height, width, h3.FPS }) catch return job.failure(error.OutOfMemory, "out of memory")
     else
-        encodeResult(&res, if (drive) |d| d.pcm else null, s) catch |err| return job.failure(err, "MiniMax-H3 generation failed");
+        encodeResult(&res, if (drive) |d| d.pcm else null, s, progress) catch |err| return if (err == error.Cancelled) job.client_left else job.failure(err, "MiniMax-H3 generation failed");
     gpa.free(e.result);
     e.result = members;
     return .ok;
 }
 
 /// [1,3,F,H,W] in [-1,1] as RGB8 frames, and the soundtrack as PCM16 when the pack has an audio VAE.
-fn encodeResult(res: *const h3.GenResult, soundtrack: ?[]const u8, s: mlx.mlx_stream) ![]u8 {
-    const rgb = try h3.pixelsToRgb8(gpa, res, s);
+fn encodeResult(res: *const h3.GenResult, soundtrack: ?[]const u8, s: mlx.mlx_stream, progress: *const abi.Progress) ![]u8 {
+    const rgb = try h3.pixelsToRgb8Progress(gpa, res, s, job.progressOf(progress));
     defer gpa.free(rgb);
     var pcm: ?[]u8 = null;
     defer if (pcm) |p| gpa.free(p);
@@ -1828,6 +1856,12 @@ test "minimax_h3 driving_audio: fixed rows survive full and cached steps indepen
     chain.chain_total_frames = 9;
     chain.chain_prompts = &.{"first"};
     try testing.expectError(error.UnsupportedDrivingAudio, h3.generate(a, testing.io, paths, chain, stop, pack.stream));
+    chain.chain_prompts = &.{};
+    chain.frames = 22;
+    chain.chain_total_frames = 42;
+    try testing.expectError(error.UnsupportedDrivingAudio, h3.generate(a, testing.io, paths, chain, stop, pack.stream));
+    chain.history_audio_rows = &.{rows};
+    try testing.expectError(error.BadAudioShape, h3.generate(a, testing.io, paths, chain, stop, pack.stream));
     try testing.expectError(error.Cancelled, h3.generate(a, testing.io, paths, .{
         .geometry = e.geometry,
         .prompt = "x",
@@ -1897,7 +1931,7 @@ test "minimax_h3 driving_audio: two and three windows accept exact shot lengths 
     defer pack.close();
     const frames = try testFrames(a, 1, 32, 32);
     for ([_]u32{ 2, 3 }) |n| {
-        const body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"width\":32,\"height\":32,\"num_frames\":124,\"chain_windows\":{d},\"chain_total_frames\":{d},\"first_frame_image\":{s},\"driving_audio\":\"{s}\"}}", .{ n, n * 120, frames[1 .. frames.len - 1], try testWav(a, n * 160000) });
+        const body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"width\":1024,\"height\":576,\"num_frames\":124,\"chain_windows\":{d},\"chain_total_frames\":{d},\"first_frame_image\":{s},\"driving_audio\":\"{s}\"}}", .{ n, n * 120, frames[1 .. frames.len - 1], try testWav(a, n * 160000) });
         try pack.expectLeaves(body, &.{}, "Encoding audio", 0);
     }
 }
@@ -1910,6 +1944,16 @@ test "minimax_h3 driving_audio: shared-frame offsets and padding use the master 
     defer drive.deinit();
     try testing.expectEqual(480000 * 4, drive.pcm.len);
     for ([_]usize{ 0, 164000, 328000 }, 0..) |start, i| {
+        if (i > 0) {
+            const history = try drive.history(@intCast(i), shape);
+            defer _ = mlx.mlx_array_free(history);
+            try testing.expectEqualSlices(c_int, &.{ 2, 24000 }, mlx.getShape(history));
+            const samples = mlx.mlx_array_data_float32(history).?[0..48000];
+            const first = start - 22667;
+            for (0..2) |ch| for (0..24000) |j| {
+                try testing.expectEqual(drive.stereo[2 * (first + j) + ch], samples[ch * 24000 + j]);
+            };
+        }
         const wave = try drive.window(@intCast(i), shape);
         defer _ = mlx.mlx_array_free(wave);
         const data = mlx.mlx_array_data_float32(wave).?[0 .. 2 * 165600];

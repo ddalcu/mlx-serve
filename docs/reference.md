@@ -115,12 +115,14 @@ For one window, set `num_frames` for the recording at 24 fps. The model rounds u
 
 Use mono or stereo PCM16, PCM24 or float32 WAV at 8–384 kHz. The limit is 32 MiB after base64 encoding and 15 s of delivered video. Mono is duplicated, other rates are linearly resampled and the tail is trimmed or padded with silence.
 
-For longer recordings, send one WAV and keep `num_frames` **per window**. Supply `chain_total_frames` for exact delivery at 24 fps. The server drops the shared frame at each join and trims only the last window. The recording must match the delivery length within 25 ms.
+For the longer recordings below, set **`width: 1024` and `height: 576`** explicitly. The default 1344×768 can exceed the raw RGB response limit. Send one WAV and keep `num_frames` **per window**. Supply `chain_total_frames` for exact delivery at 24 fps. The server drops the shared frame at each join and trims only the last window. The recording must match the delivery length within 25 ms.
 
 | Duration | `num_frames` | `chain_windows` | `chain_total_frames` | Output samples per channel |
 |---|---:|---:|---:|---:|
 | 10 s | 124 | 2 | 240 | 320,000 |
 | 15 s | 124 | 3 | 360 | 480,000 |
+
+Each recorded window uses the original seed plus its zero-based index. From the second window onward, the model sees the shared keyframe, the 17 pictures before it and their sound through the shared frame. Five-frame windows only carry the still. Colour matching fades over the next 24 pictures or the remaining window if shorter. The response preserves the continuous recording without a crossfade.
 
 A driven chain supports two or three windows of at most 124 frames each. The total must include at least one new frame from the final window. At 124 frames per window, the starts are 0, 123 and 246. For these trimmed shots omit `last_frame_image`. It is only available when the whole last window is delivered. By default `prompt` applies throughout. To change the text between windows, also send `chain_prompts` with one nonempty string per window. The raw RGB cap applies to the entire response.
 

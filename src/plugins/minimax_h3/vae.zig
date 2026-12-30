@@ -36,6 +36,7 @@ const MfLinear = @import("../mage_flow/mage_flow.zig").MfLinear;
 const geometry = @import("geometry.zig");
 pub const DecCfg = geometry.DecCfg;
 const preview = @import("../../sdk/media/preview.zig");
+const Progress = @import("../../sdk/media/progress.zig").Progress;
 
 const Weights = model_mod.Weights;
 const S = mlx.mlx_stream;
@@ -55,7 +56,7 @@ pub const TILE_SIZE: u32 = geometry.VAE_TILE;
 /// (-clip_length) % ratio_t = 3 — frames shaved off the front of each decode.
 pub const FRAME_PRE_PADDING: u32 = (VAE_RATIO_T - (CLIP_LENGTH % VAE_RATIO_T)) % VAE_RATIO_T;
 /// ceil(clip_length / ratio_t) = 5 latent tokens per chunk.
-pub const TOKENS_CHUNK_SIZE: u32 = (CLIP_LENGTH + VAE_RATIO_T - 1) / VAE_RATIO_T;
+pub const TOKENS_CHUNK_SIZE: u32 = geometry.HISTORY_T;
 /// (-token_drop) % tokens_chunk_size = 2.
 pub const TOKEN_OVERLAP: u32 = (TOKENS_CHUNK_SIZE - (TOKEN_DROP % TOKENS_CHUNK_SIZE)) % TOKENS_CHUNK_SIZE;
 /// max(overlap * ratio_t - pre_padding, 0) = 5 cross-faded frames.
@@ -1902,6 +1903,23 @@ pub const Encoder = struct {
         return self.normalize(mean24, s);
     }
 
+    /// A complete history clip keeps all five latents. Only padded target windows drop the tail.
+    pub fn encodeHistory(self: *const Encoder, pixels: mlx.mlx_array, pool_lift: u64, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
+        const lift = pool.Cap.raise(pool_lift);
+        defer lift.restore();
+        var g = ops.Graph.init(alloc, s);
+        defer g.deinit();
+        const shape = mlx.getShape(pixels);
+        if (shape[2] != CLIP_LENGTH) return error.RefLatentDepthMismatch;
+        const x = try g.adopt(try encoderInput(pixels, s));
+        const moments = try g.adopt(if (fitsSingleTile(@intCast(shape[3])) and fitsSingleTile(@intCast(shape[4])))
+            try self.encodeMoments(x, s)
+        else
+            try self.encodeTiled(x, alloc, s, progress));
+        if (mlx.getShape(moments)[2] != TOKENS_CHUNK_SIZE) return error.RefLatentDepthMismatch;
+        return self.normalize(try samplePosterior(&g, moments, 42), s);
+    }
+
     /// Realita fixes the posterior draw independently of the diffusion seed.
     pub fn encodeRealitaPortrait(self: *const Encoder, pixels: mlx.mlx_array, pool_lift: u64, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
         const lift = pool.Cap.raise(pool_lift);
@@ -1962,7 +1980,7 @@ pub const Encoder = struct {
     /// Single pass or spatially tiled, per the reference's `_adaptive_encode`.
     fn adaptiveEncode(self: *const Encoder, x: mlx.mlx_array, ph: u32, pw: u32, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
         if (fitsSingleTile(ph) and fitsSingleTile(pw)) return self.encodeMoments(x, s);
-        return self.encodeTiled(x, alloc, s);
+        return self.encodeTiled(x, alloc, s, null);
     }
 
     /// The reference's `encode_temporal`. The 17-frame clip is what the VAE was
@@ -2012,7 +2030,7 @@ pub const Encoder = struct {
 
     /// Reference `tiled_encode`: encode raw pixel tiles, blend each against its
     /// RAW up/left neighbour at LATENT granularity, trim, assemble.
-    fn encodeTiled(self: *const Encoder, nhwc: mlx.mlx_array, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+    fn encodeTiled(self: *const Encoder, nhwc: mlx.mlx_array, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
         const shp = mlx.getShape(nhwc);
         const ph: u32 = @intCast(shp[2]);
         const pw: u32 = @intCast(shp[3]);
@@ -2038,6 +2056,7 @@ pub const Encoder = struct {
                 defer _ = mlx.mlx_array_free(tile);
                 raw[i * nx + j] = try self.encodeMoments(tile, s);
                 built += 1;
+                if (progress) |p| if (p.boundary()) return error.Cancelled;
             }
         }
 

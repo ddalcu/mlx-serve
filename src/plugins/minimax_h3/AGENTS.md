@@ -33,6 +33,7 @@ Only the VAE input fits whole 800-sample hops. The sampler holds the target audi
 With driven `chain_windows` 2 or 3, set `chain_total_frames` to the recording length. Each window snaps to at most
 124 frames. Optional `chain_prompts` replaces the prompt per window. The shared frame belongs to both encodes.
 Slice the master by absolute frame position. Never crossfade it. Refuse a last keyframe if the tail is trimmed.
+Recorded chains carry a complete 17-frame clip before the shared still when available. Keep all five video latents and include the still in the 30-hop audio history. Colour-match only the delivered RGB.
 `init_video` (`{frames, audio}`, frames exactly `width`x`height` and the snapped count) + `init_step` k in [1, steps-1]:
 the target starts at `(1-σ_k)·x0 + σ_k·noise` (audio at its own clock's σ) and steps k..steps-1 run; PDD and chains refuse.
 No `audio` = a silent clip (a zero soundtrack noised like a real one); to keep the original sound, send it, and a

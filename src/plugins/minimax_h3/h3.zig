@@ -598,6 +598,22 @@ pub const PackedLayout = struct {
         frame_count: u32,
         refs: []const RefBlock,
     ) !PackedLayout {
+        return initWithHistory(allocator, text_len, latent_t, latent_h, latent_w, audio_t, keyframes, frame_count, refs, false);
+    }
+
+    fn initWithHistory(
+        allocator: std.mem.Allocator,
+        text_len: u32,
+        latent_t: u32,
+        latent_h: u32,
+        latent_w: u32,
+        audio_t: u32,
+        keyframes: []const KeyframeAnchor,
+        frame_count: u32,
+        refs: []const RefBlock,
+        history: bool,
+    ) !PackedLayout {
+        std.debug.assert(!history or refs.len == 0);
         const area = @sqrt(@as(f64, @floatFromInt(latent_h)) * @as(f64, @floatFromInt(latent_w)));
         const h_axis = try axisFromSqrtArea(allocator, latent_h, PATCH_H, area);
         defer allocator.free(h_axis);
@@ -611,9 +627,9 @@ pub const PackedLayout = struct {
 
         // Reference rows, counted before anything is allocated so the row
         // budgets cannot disagree with what the loop below writes.
-        var ref_img_rows: u32 = 0;
-        var ref_audio_rows: u32 = 0;
-        var ref_segments: u32 = 0;
+        var ref_img_rows: u32 = if (history) geometry.HISTORY_T * frame_rows else 0;
+        var ref_audio_rows: u32 = if (history) 2 * geometry.HISTORY_AUDIO_T else 0;
+        var ref_segments: u32 = if (history) 2 else 0;
         for (refs) |b| {
             switch (b.kind) {
                 .image => {
@@ -662,6 +678,17 @@ pub const PackedLayout = struct {
         // The cursor the target streams share. Without refs it stays at
         // text_len; the ref2va branch advances it per reference block.
         var cursor: f64 = @floatFromInt(text_len);
+        const history_origin = cursor;
+        if (history) {
+            try segments.append(allocator, .{ .start = row, .end = row + ref_img_rows, .kind = .cond });
+            for (0..geometry.HISTORY_T) |i| {
+                writeFrameGrid(position_ids, row, cursor, h_axis, w_axis);
+                cursor += videoTSpan(i);
+                row += frame_rows;
+            }
+            @memset(img_update[0..ref_img_rows], false);
+            img_row = ref_img_rows;
+        }
 
         // Keyframes pack before the references but sit on the TARGET timeline,
         // which starts after every reference block's span.
@@ -696,6 +723,14 @@ pub const PackedLayout = struct {
         // position space and the model conditions on a smear.
         const target_w_low = w_axis[0];
         const target_w_high = w_axis[w_axis.len - 1];
+        if (history) {
+            // The boundary belongs to both audio encodes. Only the picture advances the clock.
+            try segments.append(allocator, .{ .start = row, .end = row + ref_audio_rows, .kind = .ref_audio });
+            writeAudioGrid(position_ids, row, history_origin, geometry.HISTORY_AUDIO_T, target_w_low, target_w_high);
+            @memset(audio_update[0..ref_audio_rows], false);
+            audio_row = ref_audio_rows;
+            row += ref_audio_rows;
+        }
         for (refs) |b| {
             switch (b.kind) {
                 .image => {
@@ -3826,6 +3861,9 @@ pub const GenRequest = struct {
     driving_audio: ?mlx.mlx_array = null,
     /// One borrowed FL2VA target [2*T,C] per window. Playback stays on the recording clock.
     fixed_audio_rows: []const mlx.mlx_array = &.{},
+    /// Borrowed history rows for windows 1..N-1, and the preceding clip during generateOne.
+    history_audio_rows: []const mlx.mlx_array = &.{},
+    history_pixels: ?mlx.mlx_array = null,
     chain_prompts: []const []const u8 = &.{},
     chain_total_frames: ?u32 = null,
     motions: []const []const u8 = &.{},
@@ -4159,6 +4197,7 @@ pub const GenPaths = struct {
 };
 
 pub const GenResult = struct {
+    colour_seams: [2]?ColourSeam = .{ null, null },
     /// [1, 3, frames, H, W] in [-1, 1].
     pixels: mlx.mlx_array,
     /// Video latent [1, 24, latent_t, lat_h, lat_w] (normalized) for single-window runs.
@@ -4354,6 +4393,7 @@ pub fn generate(
     defer if (req.resident) |r| {
         r.in_use = false;
     };
+    if (req.history_pixels != null or (req.history_audio_rows.len != 0 and req.fixed_audio_rows.len == 0)) return error.UnsupportedDrivingAudio;
     if (req.chain_total_frames != null or req.chain_prompts.len != 0) {
         if (req.chain_windows < 2 or req.fixed_audio_rows.len == 0) return error.UnsupportedDrivingAudio;
         if (req.chain_prompts.len != 0 and req.chain_prompts.len != req.chain_windows) return error.UnsupportedDrivingAudio;
@@ -4364,6 +4404,12 @@ pub fn generate(
     }
     if (req.fixed_audio_rows.len != 0) {
         if (req.init != null or req.chain_windows != req.fixed_audio_rows.len or req.pdd != null or req.geometry.two_time != null or req.turbo or req.motions.len != 0 or req.supports_refs) return error.UnsupportedDrivingAudio;
+        const frames = temporalShape(req.frames).frame_count;
+        if (req.chain_windows > 3 or (req.chain_windows > 1 and (frames > 124 or req.chain_total_frames == null))) return error.UnsupportedDrivingAudio;
+        if ((req.chain_total_frames orelse frames) > 15 * FPS or req.refs.len != 0) return error.UnsupportedDrivingAudio;
+        const histories = if (frames > geometry.VAE_CLIP) req.chain_windows - 1 else 0;
+        if (req.history_audio_rows.len != histories) return error.UnsupportedDrivingAudio;
+        for (req.history_audio_rows) |rows| if (!std.mem.eql(c_int, mlx.getShape(rows), &.{ 2 * geometry.HISTORY_AUDIO_T, @intCast(req.geometry.dit.audio_latents_dim) })) return error.BadAudioShape;
         for (req.fixed_audio_rows) |rows| if (!std.mem.eql(c_int, mlx.getShape(rows), &.{ @intCast(2 * temporalShape(req.frames).audio_t), @intCast(req.geometry.dit.audio_latents_dim) })) return error.BadAudioShape;
     }
     // Audio rows left at pure noise would run from init_step with a mid-schedule audio timestep.
@@ -4543,7 +4589,7 @@ fn generateOne(
     //
     // Both cond streams are built in SEGMENT order, because that is the order
     // `PackedLayout` fills its `img_update` / `audio_update` false rows in and
-    // the forward drops the concatenation straight into them: keyframe conds,
+    // the forward drops the concatenation straight into them: history, keyframes,
     // then each reference block, then the target. A cond row assembled in
     // REQUEST order instead lands on the wrong reference and the model
     // conditions on a smear with nothing to report it.
@@ -4593,6 +4639,19 @@ fn generateOne(
             if (needs_visual) {
                 vw0 = try model_mod.loadWeightsSingleFile(allocator, paths.vae);
                 enc = try vae_mod.Encoder.load(allocator, &vw0.?, s);
+            }
+            if (req.history_pixels) |px| {
+                if (progress) |p| {
+                    p.emit("Encoding history", 0, 0);
+                    if (p.boundary()) return error.Cancelled;
+                }
+                const lat = try enc.?.encodeHistory(px, req.encode_lift, allocator, s, progress);
+                defer _ = mlx.mlx_array_free(lat);
+                try rows_list.ensureUnusedCapacity(allocator, 1);
+                rows_list.appendAssumeCapacity(try patchifyVideo(lat, s));
+                audio_cond_rows = try contig(req.history_audio_rows[0], s);
+                log.info("[minimax-h3] chain history: {d} frames, {d} stereo hops\n", .{ geometry.VAE_CLIP, geometry.HISTORY_AUDIO_T });
+                if (progress) |p| if (p.boundary()) return error.Cancelled;
             }
             for (req.keyframes, 0..) |kf, ki| {
                 anchors_buf[ki] = kf.anchor;
@@ -4874,7 +4933,7 @@ fn generateOne(
     }
 
     // ── 4. DiT sampling ──
-    var layout = try PackedLayout.initFull(allocator, te_len, shape.latent_t, lat_h, lat_w, shape.audio_t, anchors, shape.frame_count, ref_blocks);
+    var layout = try PackedLayout.initWithHistory(allocator, te_len, shape.latent_t, lat_h, lat_w, shape.audio_t, anchors, shape.frame_count, ref_blocks, req.history_pixels != null);
     defer layout.deinit();
     // BORROWED from `enc`, which outlives the layout. Empty for a pure t2va
     // prompt; non-empty makes the text segment split into modality runs.
@@ -5148,9 +5207,7 @@ fn generateOne(
             defer if (cond_rows != null) {
                 _ = mlx.mlx_array_free(video_in);
             };
-            // Same contract on the AUDIO stream, which only ref2va exercises:
-            // the reference audio rows sit at `~audio_update`, ahead of the
-            // target's.
+            // Reference or history audio precedes the target's rows.
             const audio_in = if (audio_cond_rows) |cr|
                 try concat(&[_]mlx.mlx_array{ cr, audio_x }, 0, s)
             else
@@ -5535,14 +5592,22 @@ const ChainProgress = struct {
     }
 };
 
-/// N single-window generations chained by fl2va keyframes: window N's last
-/// decoded frame is VAE-encoded as window N+1's `.first` keyframe (the
-/// ordinary conditioning path), the duplicate frame is dropped at the join and
-/// the pieces butt-join in pixel space with a one-frame equal-power audio
-/// cross-fade. The user's own `.first` keyframe applies to window 0, their
-/// `.last` to the final window. v1 reloads the staged pipeline per window —
-/// the whole validated single-window path runs byte-for-byte unchanged, at the
-/// cost of the TE/DiT load time once per window.
+fn chainSeed(seed: u64, window: usize, recorded: bool) u64 {
+    // Only generated sound consumes a second noise seed.
+    return seed +% @as(u64, @intCast(window)) *% @as(u64, if (recorded) 1 else 2);
+}
+
+/// The staged runner hands decoded RGB8 to both encodes, before colour matching.
+fn recordedFrames(a: std.mem.Allocator, pixels: mlx.mlx_array, lo: c_int, hi: c_int, s: S) !mlx.mlx_array {
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const frames = try g.adopt(try sliceFrames(pixels, lo, hi, s));
+    const scaled = try g.mulScalar(try g.addScalar(try g.astype(frames, .float32), 1), 127.5);
+    const rgb = try g.astype(try g.addScalar(scaled, 0.5), .uint8);
+    return g.escape(try g.addScalar(try g.mulScalar(try g.astype(rgb, .float32), 1.0 / 127.5), -1));
+}
+
+/// Keep the raw handoff for conditioning. Colour matching is a delivery edit after all windows are generated.
 fn generateChain(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -5581,6 +5646,12 @@ fn generateChain(
     defer if (prev_last) |x| {
         _ = mlx.mlx_array_free(x);
     };
+    var history: ?mlx.mlx_array = null;
+    defer if (history) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    var seams: [2]?ColourSeam = .{ null, null };
+    const recorded = req.fixed_audio_rows.len > 0;
     var prev_cont: ?RefMedia = null;
     defer if (prev_cont) |*c| c.deinit();
 
@@ -5612,15 +5683,14 @@ fn generateChain(
 
         var wreq = req;
         wreq.chain_windows = 1;
-        if (req.fixed_audio_rows.len > 0) {
+        if (recorded) {
             if (progress) |p| if (p.boundary()) return error.Cancelled;
             wreq.fixed_audio_rows = req.fixed_audio_rows[w..][0..1];
+            wreq.history_pixels = history;
+            wreq.history_audio_rows = if (history != null) req.history_audio_rows[w - 1 ..][0..1] else &.{};
             if (req.chain_prompts.len != 0) wreq.prompt = req.chain_prompts[w];
         }
-        // Window 0 must reproduce the single-window generation exactly (same
-        // seed); later windows shift by 2 because generateOne draws seed and
-        // seed+1 (video/audio).
-        wreq.seed = req.seed +% 2 * @as(u64, @intCast(w));
+        wreq.seed = chainSeed(req.seed, w, recorded);
         wreq.keyframes = kfs[0..nk];
         wreq.refs = if (req.supports_refs and w > 0) blk: {
             refs_buf[req.refs.len] = prev_cont.?;
@@ -5659,17 +5729,35 @@ fn generateChain(
             };
         } else have_audio = false;
 
+        if (history) |x| {
+            _ = mlx.mlx_array_free(x);
+            history = null;
+        }
+        if (recorded and w > 0) {
+            const first = try sliceFrames(rp.?, 0, 1, s);
+            defer _ = mlx.mlx_array_free(first);
+            const rgb = try pixelBytes(allocator, first, s);
+            defer allocator.free(rgb);
+            seams[w - 1] = .{ .frame = w * (res.frame_count - 1), .window = res.frame_count, .source = channelStats(rgb) };
+        }
         if (w + 1 < n) {
             if (req.supports_refs) {
                 const next_cont = try buildRefContinuation(allocator, req.refs, &res, req.width, req.height, paths.audio_vae != null, s);
                 if (prev_cont) |*c| c.deinit();
                 prev_cont = next_cont;
             } else {
-                const next_last = try sliceFrames(rp.?, rframes - 1, rframes, s);
+                const next_last = if (recorded)
+                    try recordedFrames(allocator, rp.?, rframes - 1, rframes, s)
+                else
+                    try sliceFrames(rp.?, rframes - 1, rframes, s);
                 errdefer _ = mlx.mlx_array_free(next_last);
                 try mlx.check(mlx.mlx_array_eval(next_last));
                 if (prev_last) |x| _ = mlx.mlx_array_free(x);
                 prev_last = next_last;
+            }
+            if (req.history_audio_rows.len != 0) {
+                history = try recordedFrames(allocator, rp.?, rframes - 1 - @as(c_int, geometry.VAE_CLIP), rframes - 1, s);
+                try mlx.check(mlx.mlx_array_eval(history.?));
             }
         }
         if (rv) |x| {
@@ -5735,6 +5823,7 @@ fn generateChain(
     log.info("[minimax-h3] chain joined: {d} windows -> {d} frames, audio {s}\n", .{ n, pshape[2], if (req.fixed_audio_rows.len != 0) "recorded" else if (audio_joined != null) "cross-faded" else "absent" });
     return .{
         .pixels = joined,
+        .colour_seams = seams,
         .audio_latent = final_latent orelse return error.ChainNoWindows,
         .audio = audio_joined,
         .frame_count = @intCast(pshape[2]),
@@ -5745,9 +5834,62 @@ fn generateChain(
 
 // ── Output conversion ───────────────────────────────────────────────────────
 
+const ChannelStats = struct { mean: [3]f64, deviation: [3]f64 };
+
+fn channelStats(frame: []const u8) ChannelStats {
+    var sums: [3]u64 = @splat(0);
+    var squares: [3]u64 = @splat(0);
+    for (frame, 0..) |v, i| {
+        sums[i % 3] += v;
+        squares[i % 3] += @as(u64, v) * v;
+    }
+    const n: f64 = @floatFromInt(frame.len / 3);
+    var stats: ChannelStats = undefined;
+    for (0..3) |c| {
+        const mean = @as(f64, @floatFromInt(sums[c])) / n;
+        stats.mean[c] = mean;
+        stats.deviation[c] = @sqrt(@max(0, @as(f64, @floatFromInt(squares[c])) / n - mean * mean));
+    }
+    return stats;
+}
+
+const ColourSeam = struct {
+    frame: usize,
+    window: usize,
+    source: ChannelStats,
+
+    fn apply(self: ColourSeam, rgb: []u8, stride: usize, progress: ?gen_sse.Progress) !void {
+        const target = channelStats(rgb[self.frame * stride ..][0..stride]);
+        // Fade on the original window clock even if the client trims the tail.
+        const span = @min(24, self.window - 1);
+        const delivered = @min(span, rgb.len / stride - self.frame - 1);
+        for (1..delivered + 1) |k| {
+            if (progress) |p| if (p.boundary()) return error.Cancelled;
+            const weight = 1 - @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(span + 1));
+            var lut: [3][256]u8 = undefined;
+            for (0..3) |c| {
+                const gain = std.math.clamp((target.deviation[c] + 0.001) / (self.source.deviation[c] + 0.001), 0.8, 1.25);
+                const offset = target.mean[c] - self.source.mean[c] * gain;
+                for (&lut[c], 0..) |*out, v| {
+                    const x = @as(f64, @floatFromInt(v)) * (1 + (gain - 1) * weight) + offset * weight;
+                    out.* = @intFromFloat(std.math.clamp(x + 0.5, 0, 255));
+                }
+            }
+            for (rgb[(self.frame + k) * stride ..][0..stride], 0..) |*v, i| v.* = lut[i % 3][v.*];
+        }
+    }
+};
+
 /// [1,3,F,H,W] in [-1,1] -> tightly packed [F,H,W,3] u8. Caller owns.
 pub fn pixelsToRgb8(allocator: std.mem.Allocator, res: *const GenResult, s: S) ![]u8 {
-    return pixelBytes(allocator, res.pixels, s);
+    return pixelsToRgb8Progress(allocator, res, s, null);
+}
+
+pub fn pixelsToRgb8Progress(allocator: std.mem.Allocator, res: *const GenResult, s: S, progress: ?gen_sse.Progress) ![]u8 {
+    const rgb = try pixelBytes(allocator, res.pixels, s);
+    errdefer allocator.free(rgb);
+    for (res.colour_seams) |seam| if (seam) |m| try m.apply(rgb, @as(usize, res.width) * res.height * 3, progress);
+    return rgb;
 }
 
 fn pixelBytes(allocator: std.mem.Allocator, pixels: mlx.mlx_array, s: S) ![]u8 {
@@ -9699,4 +9841,48 @@ test "minimax_h3 driving_audio: keyframes and clean audio use separate clocks in
             try testing.expectEqual(VISUAL_COND_TIMESTEP, ts[global.timestepRow(seg)].t);
         };
     }
+}
+
+test "minimax_h3 driving_audio: history precedes keyframes and overlaps one frame of fixed audio" {
+    const a = testing.allocator;
+    var l = try PackedLayout.initWithHistory(a, 4, 7, 4, 4, 37, &.{.first}, 22, &.{}, true);
+    defer l.deinit();
+    try testing.expectEqual(4 + 20 + 4 + 60 + 74 + 28, l.seq_len);
+    try testing.expect(std.mem.allEqual(bool, l.img_update[0..24], false));
+    try testing.expect(std.mem.allEqual(bool, l.img_update[24..], true));
+    try testing.expect(std.mem.allEqual(bool, l.audio_update[0..60], false));
+    try testing.expect(std.mem.allEqual(bool, l.audio_update[60..], true));
+    for ([_]u32{ 0, 1, 5, 9, 13 }, 0..) |f, i| {
+        try testing.expectApproxEqAbs(4 + @as(f64, @floatFromInt(f)) * FRAME_RESCALE, l.position_ids[3 * (4 + i * 4)], 1e-10);
+    }
+    for ([_]u32{ 24, l.audioSegment().start, l.videoSegment().start }) |row| {
+        try testing.expectApproxEqAbs(4 + 17 * FRAME_RESCALE, l.position_ids[3 * row], 1e-10);
+    }
+    for ([_]u32{ 28, 58 }) |row| {
+        try testing.expectEqual(4.0, l.position_ids[3 * row]);
+        try testing.expectEqual(33.0, l.position_ids[3 * (row + 29)]);
+    }
+    try testing.expectEqual(45, chainSeed(43, 2, true));
+    try testing.expectEqual(47, chainSeed(43, 2, false));
+}
+
+test "minimax_h3 driving_audio: colour easing grades only the first 24 new frames" {
+    const ref = [_]u8{ 125, 75, 100 };
+    const rendered = [_]u8{ 100, 100, 100 };
+    var rgb = rendered ** 26;
+    @memcpy(rgb[0..3], &ref);
+    const seam = ColourSeam{ .frame = 0, .window = 124, .source = channelStats(&rendered) };
+    try seam.apply(&rgb, 3, null);
+    try testing.expectEqualSlices(u8, &ref, rgb[0..3]);
+    try testing.expectEqualSlices(u8, &.{ 124, 76, 100 }, rgb[3..6]);
+    try testing.expectEqualSlices(u8, &.{ 101, 99, 100 }, rgb[72..75]);
+    try testing.expectEqualSlices(u8, &rendered, rgb[75..]);
+}
+
+test "minimax_h3 driving_audio: seam contrast is bounded before easing a trimmed window" {
+    const src = [_]u8{ 90, 50, 90, 110, 150, 110 };
+    var rgb = [_]u8{ 50, 90, 90, 150, 110, 110, 0, 0, 0, 200, 200, 200 };
+    const seam = ColourSeam{ .frame = 0, .window = 124, .source = channelStats(&src) };
+    try seam.apply(&rgb, 6, null);
+    try testing.expectEqualSlices(u8, &.{ 0, 19, 0, 224, 181, 200 }, rgb[6..]);
 }

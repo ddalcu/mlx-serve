@@ -311,9 +311,10 @@ for change in [dict(chain_total_frames=9), dict(chain_total_frames=14), dict(cha
         assert r.status == 400 and b"chain_" in r.read(512)
 disconnect("Window 2/3: Generating", 3, **chain, driving_audio=recording(bytes(16000 * 4)))
 
-def take(tail):
+def take(tail, last_prompt="they stop"):
     track = bytes(12000 * 4) + struct.pack("<hh", tail, -tail) * 4000
-    with post(**chain, driving_audio=recording(track), stream=True) as r:
+    prompts = chain["chain_prompts"][:-1] + [last_prompt]
+    with post(**{**chain, "chain_prompts": prompts}, driving_audio=recording(track), stream=True) as r:
         seen = set()
         for event in events(r):
             if event["type"] == "complete":
@@ -328,7 +329,22 @@ def take(tail):
 quiet, loud = take(0), take(16000)
 join = 9 * 256 * 256 * 3
 assert quiet[:join] == loud[:join] and quiet[join:] != loud[join:]
-print("PASS: driven three-window trim, prompts, exact PCM and isolated last-window change")
+changed = take(0, "the entire scene fills with bright red spinning circles")
+assert quiet[:join] == changed[:join] and quiet[join:] != changed[join:]
+print("PASS: driven three-window trim, exact PCM and isolated last-window audio and prompt changes")
+
+# Exercise the full 17-frame conditioning path on a small canvas.
+track = struct.pack("<hh", 111, -333) * 56000
+disconnect("Window 2/2: Encoding history", 0, num_frames=22, chain_windows=2,
+           chain_total_frames=42, last_frame_image=None, driving_audio=recording(track))
+before = log.stat().st_size
+with post(num_frames=22, chain_windows=2, chain_total_frames=42, last_frame_image=None,
+          driving_audio=recording(track)) as r:
+    assert r.status == 200, (r.status, r.read(512))
+    continued = json.load(r)
+assert continued["frames"] == 42 and base64.b64decode(continued["audio_data"]) == track
+assert b"chain history: 17 frames, 30 stereo hops" in log.read_bytes()[before:]
+print("PASS: recorded handoff carries video and audio history")
 PY
 [ $? -eq 0 ] || rc=1
 python3 -c "import json,sys;json.dump({'prompt':'a static abstract scene of two solid color fields','num_frames':5,'width':256,'height':256,'steps':12,'seed':3,'fast':False,'first_frame_image':sys.argv[1]}, open('/tmp/test_h3_fl2va_req.json','w'))" "$B64"

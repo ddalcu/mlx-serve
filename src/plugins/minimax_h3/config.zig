@@ -300,6 +300,18 @@ pub fn billedEncodeLift(video_vae: u64, held: u64, m: *const abi.Machine) u64 {
     return encodeLift(std.math.maxInt(u64), m.ram_total, room, video_vae + held);
 }
 
+pub fn historyRows(width: u32, height: u32, frames: u32, windows: u32) u64 {
+    if (windows <= 1 or h3.temporalShape(frames).frame_count <= h3.VAE_CLIP) return 0;
+    return h3.HISTORY_T * h3.gridRows(width, height) + 2 * h3.HISTORY_AUDIO_T;
+}
+
+/// History is encoded while the preceding windows are still live.
+pub fn historyHeldBytes(width: u32, height: u32, frames: u32, windows: u32) u64 {
+    const pixels = @as(u64, width) * height;
+    const copies = 4 * h3.VAE_CLIP + @as(u64, @min(windows -| 1, 2)) * @min(h3.temporalShape(frames).frame_count, 124);
+    return h3.encodePassBytes() +| (pixels *| copies *| 3 *| 4);
+}
+
 /// Stereo f32 encoder, six full-rate 64-channel buffers plus the upload and PCM copies.
 pub fn drivingBytes(frames: u32, windows: u32, width: u32, height: u32) u64 {
     // During the join, the retained float planes and their contiguous replacement coexist.
@@ -314,7 +326,13 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
         var why: abi.Verdict = undefined;
         const json = dir.readFile("config.json", &cfg, &why) orelse return 0;
         if (!declaresTask(std.heap.page_allocator, json, "fl2va")) return 0;
-        return billLoad(dir, m) +| drivingBytes(c.frames, c.windows, c.width, c.height);
+        const base = billLoad(dir, m) +| drivingBytes(c.frames, c.windows, c.width, c.height);
+        const history = historyRows(c.width, c.height, c.frames, c.windows);
+        if (history == 0) return base;
+        const held = historyHeldBytes(c.width, c.height, c.frames, c.windows);
+        const vae_bytes = dir.fileBytes("video_vae.safetensors");
+        if (held > std.math.maxInt(u64) - vae_bytes) return std.math.maxInt(u64);
+        return @max(base +| history *| ROW_BYTES, vae_bytes +| held +| billedEncodeLift(vae_bytes, held, m));
     }
     const held = encodeHeldBytes(c.width, c.height, h3.temporalShape(c.frames).frame_count);
     const vae = dir.fileBytes("video_vae.safetensors");
@@ -812,6 +830,10 @@ test "minimax_h3 driving_audio: admission prices the stereo encoder only on FL2V
     const small = billRequest(&d, &.{}, .of("{\"driving_audio\":\"AAAA\",\"num_frames\":56}"));
     const large = billRequest(&d, &.{}, .of("{\"num_frames\":124,\"driving_audio\":\"AAAA\"}"));
     const chain = billRequest(&d, &.{}, .of("{\"num_frames\":124,\"driving_audio\":\"AAAA\",\"chain_windows\":3,\"width\":1024,\"height\":576}"));
+    try std.testing.expectEqual(0, historyRows(1024, 576, 5, 3));
+    try std.testing.expectEqual(0, historyRows(1024, 576, 124, 1));
+    try std.testing.expectEqual(5 * 576 + 60, historyRows(1024, 576, 124, 3));
+    try std.testing.expect(chain >= encodeHeldBytes(1024, 576, 17) + 2 * 124 * 1024 * 576 * 3 * 4);
     try std.testing.expect(chain >= large + 360 * 1024 * 576 * 3 * 4);
     try std.testing.expect(small >= 2 * 74400 * 64 * 4 and large > small);
     const avatar: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = "{\"tasks\":[\"refa2v\"]}" }} };
