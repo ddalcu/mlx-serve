@@ -83,7 +83,9 @@ pub const Rows = struct {
 
     /// Stops writing until the next append: an error that MLX tells meanwhile is not its own, and costs nobody the rows.
     pub fn rest(self: *Rows) void {
-        if (self.at) |h| h.rest();
+        const h = self.at orelse return;
+        h.end = self.used;
+        h.rest();
     }
 
     /// Keeps the first `n` rows. The buffer keeps its size.
@@ -442,7 +444,7 @@ test "shared rows: any order of writes, rollbacks, cuts, forks and ends leaves e
     defer arena.deinit();
     const a = arena.allocator();
     var all: std.ArrayList(struct { r: Rows, ids: []const f32 = &.{}, use: Rows.Use = .live }) = .empty;
-    var prng: std.Random.DefaultPrng = .init(22);
+    var prng: std.Random.DefaultPrng = .init(55);
     const rnd = prng.random();
     var next: usize = 0;
     for (0..1500) |step| {
@@ -456,7 +458,7 @@ test "shared rows: any order of writes, rollbacks, cuts, forks and ends leaves e
         } else if (what == 3) {
             o.r.deinit();
             _ = all.swapRemove(k);
-        } else {
+        } else if (what == 9) o.r.rest() else {
             if (what == 4 and o.r.used > 0) {
                 o.ids = o.ids[0 .. 1 + rnd.uintLessThan(usize, o.r.used)];
                 if (o.use == .live) o.r.used = o.ids.len else o.r.cut(o.ids.len);
