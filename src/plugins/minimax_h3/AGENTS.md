@@ -30,6 +30,7 @@ Use one local window without Turbo, LoRAs or `init_video`. Send a mono/stereo PC
 duration at 24 fps, with 25 ms tolerance. The response carries the recording as stereo PCM16 at 32 kHz,
 linearly resampled and trimmed or zero-padded at the end to round(frames × 32000 / 24) samples per channel.
 Only the VAE input fits whole 800-sample hops. The sampler holds the target audio rows at clean time throughout.
+`driving_audio_sinc` filters only VAE input. `driving_mlx_noise` samples anchor posteriors in NTHWC order and draws video noise in NCTHW before packing. Both are opt-in booleans specific to standard recorded FL2VA.
 `init_video` (`{frames, audio}`, frames exactly `width`x`height` and the snapped count) + `init_step` k in [1, steps-1]:
 the target starts at `(1-σ_k)·x0 + σ_k·noise` (audio at its own clock's σ) and steps k..steps-1 run; PDD and chains refuse.
 No `audio` = a silent clip (a zero soundtrack noised like a real one); to keep the original sound, send it, and a

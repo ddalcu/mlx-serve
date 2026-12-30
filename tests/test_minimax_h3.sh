@@ -261,6 +261,10 @@ def post(**extra):
         c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
     return c.getresponse()
 
+for key in ["driving_audio_sinc", "driving_mlx_noise"]:
+    with post(**{key: "true"}) as r:
+        assert r.status == 400 and key.encode() in r.read(512)
+
 for extra in [dict(driving_audio="QUJD"), dict(num_frames=22), dict(chain_windows=2),
               dict(init_video={"frames": [image] * 5}, init_step=1), dict(turbo=True, steps=4)]:
     with post(**extra) as r:
@@ -299,6 +303,13 @@ assert base64.b64decode(other["audio_data"]) == struct.pack("<hh", 8192, 8192) *
 pixels = base64.b64decode(other["data"])
 assert len(pixels) == 5 * 256 * 256 * 3 and pixels != base64.b64decode(d["data"])
 print("PASS: changing only the recording changes RGB and returns padded 24 kHz mono as 32 kHz stereo")
+
+with post(driving_audio=mono, driving_mlx_noise=True, driving_audio_sinc=True) as r:
+    assert r.status == 200, (r.status, r.read(512))
+    staged = json.load(r)
+assert staged["audio_data"] == other["audio_data"]
+assert base64.b64decode(staged["data"]) != pixels
+print("PASS: staged MLX conditioning changes RGB while preserving the recording")
 PY
 [ $? -eq 0 ] || rc=1
 python3 -c "import json,sys;json.dump({'prompt':'a static abstract scene of two solid color fields','num_frames':5,'width':256,'height':256,'steps':12,'seed':3,'fast':False,'first_frame_image':sys.argv[1]}, open('/tmp/test_h3_fl2va_req.json','w'))" "$B64"
