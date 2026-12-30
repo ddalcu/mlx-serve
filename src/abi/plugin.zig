@@ -1353,8 +1353,8 @@ pub const NativeDrafter = extern struct {
     /// stands at `f.positions[0]`), `f.accept_cap` the most drafts to keep. The model drafts, verifies, keeps the
     /// drafts its own argmax agrees with (under `f.suppress_mask`), rewinds its state to them and writes `out.round`.
     step: *const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict,
-    /// The first half of a round the engine accepts itself (a sampled request): the model drafts from `t1` and verifies
-    /// the block, leaving the verify open. A `verify` while one is open discards the open one. `out.round.tokens[0..n]` are the verified rows' ids (`t1` first) and
+    /// The first half of a round the engine accepts itself (a sampled request, or one with a word mask of its own, which
+    /// may be greedy): the model drafts from `t1` and verifies the block, leaving the verify open. A `verify` while one is open discards the open one. `out.round.tokens[0..n]` are the verified rows' ids (`t1` first) and
     /// `out.logits` their logits `[n, vocab]` (f32). Needs `finish`.
     verify: ?*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict = null,
     /// The second half: keeps `t1` and the first `accepted` drafts of the open verify, rewinds the state to them and

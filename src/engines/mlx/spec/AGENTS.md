@@ -61,5 +61,5 @@ PLD (prompt lookup), the Gemma drafter, DFlash / DSpark, MTP, native plugin draf
 ## Native groups
 
 - **Slots of a served drafter draft and verify as ONE group round** (`native_group.zig`, `dspark_group.zig`): each accepts under its own sampling and is charged its own draft share and rows, not the round's wall time. `MLX_SERVE_NATIVE_GROUPS=0` runs them one by one.
-- **A drafter with `NativeDrafter.step_group` runs the whole round itself**; the engine falls back to `verify_group` when it answers `unsupported`.
+- **A drafter with `NativeDrafter.step_group` runs the whole round itself**; the engine falls back to `verify_group` when it answers `unsupported`, and for a request with a mask of its own (`suppress_cjk`): the plugin knows only the model's.
 - **A drafter's copy is looked up even where a round may not run** (`copyAhead` over the committed tail), else a policy that stopped drafting never copies a repeated file.

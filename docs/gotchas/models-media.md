@@ -259,8 +259,9 @@ Defect: PLD's greedy verify compared each draft with the raw argmax, so a masked
 committed. Fix: it reads `verifyArgmax` like every other block decoder. `suppress_cjk` takes the same chokepoint with a
 second mask (reserved plus every token that writes CJK, `installCjkMask`); a lane group whose rows differ stacks
 per-row masks `[N,1,V]` (`GroupMask`, `mtp.maskRows`); the host refuses the field by name where the generator's sampler
-does not draw (`Facts.suppress_cjk`). Guard: `tests/test_suppress_cjk.sh`, the `cjkBytes`, `fillCjkMask` and
-`GroupMask` tests.
+does not draw (`Facts.suppress_cjk`). A round a plugin runs whole (`NativeDrafter.step`, `step_group`) knows only the
+model's mask, so a request with its own takes `verify` + `finish`. Guard: `tests/test_suppress_cjk.sh`, the `cjkBytes`,
+`fillCjkMask`, `GroupMask` and `a request keeps a word mask of its own` tests.
 
 ### The degenerate-tail loop guard needs a long-period tier
 Defect: a two-sentence 58-token cycle repeated 26 times passed the period-≤8 scan. Fix: `isDegenerateTailLoopRange`
