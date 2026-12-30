@@ -9887,7 +9887,7 @@ test "minimax_h3 driving_audio: history precedes keyframes and overlaps one fram
 test "minimax_h3 driving_audio: colour easing grades only the first 24 new frames" {
     const ref = [_]u8{ 125, 75, 100 };
     const rendered = [_]u8{ 100, 100, 100 };
-    var rgb = rendered ** 26;
+    var rgb: [26 * rendered.len]u8 = @splat(100);
     @memcpy(rgb[0..3], &ref);
     const seam = ColourSeam{ .frame = 0, .window = 124, .source = channelStats(&rendered) };
     try seam.apply(&rgb, 3, null);
