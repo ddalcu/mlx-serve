@@ -268,7 +268,7 @@ The Stella model itself is not published; this is the serving code only.
 
 ### dots.tts.edit speech editing
 
-`POST /v1/audio/speech` with `zealerx/dots.tts.edit-mlx` edits a recording. Supply the original words as `input` (up to 3,200 UTF-8 bytes), the recording as `source_audio`, and the speaker reference as `ref_audio`. You can use the same clip for both. Each clip must be a base64-encoded mono WAV at 24 or 48 kHz lasting 0.1 to 40 seconds. The speaker encoder uses up to 10 seconds of the prepared reference.
+`POST /v1/audio/speech` with `zealerx/dots.tts.edit-mlx` edits a recording. Supply the original words as `input` (up to 3,200 UTF-8 bytes), the recording as `source_audio`, and the speaker reference as `ref_audio`. You can use the same clip for both. Each clip must be a base64-encoded mono WAV at 24 or 48 kHz lasting 0.1 to 40 seconds. Both WAVs must be complete. The speaker encoder uses up to 10 seconds of the prepared reference. Speaker guidance stays on for emotion, enhancement and background edits.
 
 ```json
 {
@@ -284,6 +284,8 @@ The Stella model itself is not published; this is the serving code only.
 `instructions` supplies the desired text or the model's edit markup (up to 4,096 UTF-8 bytes). For example, to change one word, use `Good <sub targ="morning">evening</sub>!` with `input` set to `Good evening!`. The editor also handles `ins`, `del`, `emo`, `pitch`, `rate`, `enhance`, `bg`, `pause/` and `spk_transfer/`. Escape literal angle brackets as `&lt;` and `&gt;`. The editor decodes HTML character references in target text and quoted `targ` values. Send text, audio and format fields as JSON strings, and `steps`, `max_frames` and `seed` as unquoted integers.
 
 The default result is a 48 kHz mono PCM16 WAV. `response_format: "pcm"` returns headerless 24 kHz mono PCM16. `seed` defaults to 0. `steps` sets the Euler steps per output frame (1–64, default 32). `max_frames` caps the output (1–500, default 500). Each frame spans 160 ms and the source and output share a budget of 500 frames. The editor is available through the API only.
+
+When either frame limit cuts off the edit, the response includes `X-Audio-Truncated: true` on WAV and PCM or `"truncated": true` in the final SSE event. The audio still contains the last generated patch. A natural stop on that patch counts as complete.
 
 ### Ming-3.0-tts speech
 

@@ -92,12 +92,25 @@ const Request = struct {
 fn recording(a: Allocator, encoded: Text) !wav.Decoded {
     if (encoded.len > 11000000) return error.InvalidAudio;
     const bytes = job.base64Decode(a, encoded) catch return error.InvalidAudio;
-    const clip = wav.decode(a, bytes) catch return error.InvalidAudio;
+    const clip = wav.decodeComplete(a, bytes) catch return error.InvalidAudio;
     if (clip.channels != 1 or (clip.sample_rate != 24000 and clip.sample_rate != 48000) or
         clip.pcm.len < clip.sample_rate / 10 or clip.pcm.len > clip.sample_rate * 40) return error.InvalidAudio;
     for (clip.pcm) |v| if (!std.math.isFinite(v) or @abs(v) > 8) return error.InvalidAudio;
     return clip;
 }
+
+const EditBudget = struct {
+    limit: usize,
+
+    fn init(max_frames: u32, source_samples: usize) EditBudget {
+        return .{ .limit = @min(max_frames, 500 - source_samples / input.samples_per_patch) };
+    }
+
+    fn after(self: EditBudget, count: usize, stop: bool) enum { more, complete, truncated } {
+        if (stop) return .complete;
+        return if (count == self.limit) .truncated else .more;
+    }
+};
 
 const Engine = struct {
     arena: std.heap.ArenaAllocator,
@@ -191,11 +204,12 @@ const Engine = struct {
         const n = ops.shape(hidden)[1];
         var h = try g.sliceAxis(hidden, 1, n - 1, n);
         var history = try m.history(g, null, null, h);
-        const limit = @min(r.max_frames, 500 - pcm.len / input.samples_per_patch);
-        const patches = try a.alloc(A, limit);
+        const budget = EditBudget.init(r.max_frames, pcm.len);
+        const patches = try a.alloc(A, budget.limit);
         var count: usize = 0;
-        while (count < limit) {
-            p.report(p.ctx, .of("edit"), @intCast(count), @intCast(limit));
+        var truncated = false;
+        while (count < budget.limit) {
+            p.report(p.ctx, .of("edit"), @intCast(count), @intCast(budget.limit));
             var step_graph = g.scope();
             defer step_graph.deinit();
             const stop = try m.stop(&step_graph, h);
@@ -204,7 +218,14 @@ const Engine = struct {
             const denorm = try g.add(try step_graph.mul(patch, e.stats.stddev), e.stats.mean);
             patches[count] = denorm;
             count += 1;
-            if (stop or count == limit) break;
+            switch (budget.after(count, stop)) {
+                .more => {},
+                .complete => break,
+                .truncated => {
+                    truncated = true;
+                    break;
+                },
+            }
             const next = try m.language(&step_graph, &state, try m.patch(&step_graph, &state, denorm, p), p);
             const next_history = try m.history(&step_graph, history, patch, next);
             try weights.poll(p, next_history);
@@ -224,8 +245,12 @@ const Engine = struct {
         const out = (mlx.mlx_array_data_float32(result) orelse return error.NoData)[0..mlx.mlx_array_size(result)];
         if (out.len != count * input.samples_per_patch) return error.InvalidEditLength;
         for (out) |v| if (!std.math.isFinite(v)) return error.NonfiniteAudio;
-        if (std.mem.eql(u8, r.response_format, "pcm")) return wav.encodePcm16Mono(heap, try wav.resampleSinc(a, out, 48000, 24000), 24000);
-        return wav.encodePcm16Mono(heap, out, 48000);
+        const bytes = if (std.mem.eql(u8, r.response_format, "pcm"))
+            try wav.encodePcm16Mono(heap, try wav.resampleSinc(a, out, 48000, 24000), 24000)
+        else
+            try wav.encodePcm16Mono(heap, out, 48000);
+        if (truncated) @import("../../sdk/media/progress.zig").markTruncated(p);
+        return bytes;
     }
 };
 
@@ -373,8 +398,12 @@ fn expectEdit(e: *Engine, fx: Text, file: Text, transcript: Text, mood: Text, li
         fn boundary(_: ?*anyopaque) callconv(.c) bool {
             return false;
         }
-        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn report(ctx: ?*anyopaque, stage: abi.Str, _: u32, _: u32) callconv(.c) void {
+            const capped: *bool = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, stage.slice(), @import("../../sdk/media/progress.zig").truncated_stage)) capped.* = true;
+        }
     };
+    var truncated = false;
     const out = try e.run(a, .{
         .input = transcript,
         .instructions = try std.fmt.allocPrint(a, "<emo type=\"{s}\" level=\"2\">{s}</emo>", .{ mood, transcript }),
@@ -382,8 +411,9 @@ fn expectEdit(e: *Engine, fx: Text, file: Text, transcript: Text, mood: Text, li
         .max_frames = limit,
         .source_audio = try Test.clip(a, ref.get("source").?),
         .ref_audio = try Test.clip(a, ref.get("speaker").?),
-    }, &.{ .ctx = null, .boundary = Test.boundary, .report = Test.report }, &ref);
+    }, &.{ .ctx = &truncated, .boundary = Test.boundary, .report = Test.report }, &ref);
     defer heap.free(out);
+    try std.testing.expectEqual(limit == 2, truncated);
     const rendered = try wav.decode(a, out);
     try std.testing.expectEqual(mlx.mlx_array_size(ref.get("waveform").?), rendered.pcm.len);
     if (limit == 500) {
@@ -420,4 +450,44 @@ test "dots_tts_edit enforces JSON types before synthesis without narrowing u64 s
         \\{"input":[65],"instructions":"hey","source_audio":"x","ref_audio":"x"}
         ,
     }) |bad| try std.testing.expectError(error.UnexpectedToken, Request.parse(a, bad));
+}
+
+test "dots_tts_edit requires complete source and speaker WAVs" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const a = pool.allocator();
+    const pcm: [4800]f32 = @splat(0.125);
+    const bytes = try wav.encodePcm16Mono(a, &pcm, 24000);
+    const enc = std.base64.standard.Encoder;
+    const short = bytes[0 .. bytes.len - 2];
+    const b64 = enc.encode(try a.alloc(u8, enc.calcSize(short.len)), short);
+    try std.testing.expectError(error.InvalidAudio, recording(a, b64));
+}
+
+test "dots_tts_edit distinguishes a learned stop on the last patch from either frame cap" {
+    const user = EditBudget.init(2, 3 * input.samples_per_patch);
+    try std.testing.expectEqual(2, user.limit);
+    try std.testing.expectEqual(.more, user.after(1, false));
+    try std.testing.expectEqual(.complete, user.after(1, true));
+    try std.testing.expectEqual(.complete, user.after(2, true));
+    try std.testing.expectEqual(.truncated, user.after(2, false));
+    const context = EditBudget.init(500, 123 * input.samples_per_patch);
+    try std.testing.expectEqual(377, context.limit);
+    try std.testing.expectEqual(.truncated, context.after(377, false));
+    try std.testing.expectEqual(.complete, context.after(377, true));
+}
+
+test "dots_tts_edit preserves surrounding words and raw instructions for local edits" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    for ([_][2]Text{
+        .{ "Please close the <sub targ='red'>blue</sub> door quietly.", "Please close the red door quietly." },
+        .{ "Please close the <del>blue</del> door quietly.", "Please close the door quietly." },
+        .{ "Please close the <emo type='happy'>blue</emo> door quietly.", "Please close the blue door quietly." },
+        .{ "Please close the <bg>blue</bg> door quietly.", "Please close the blue door quietly." },
+    }) |case| {
+        const req = Request{ .input = "Please close the blue door quietly.", .instructions = case[0], .source_audio = "src", .ref_audio = "speaker" };
+        try std.testing.expectEqualStrings(case[1], try req.validate(pool.allocator()));
+        try std.testing.expectEqualStrings(case[0], req.instructions);
+    }
 }

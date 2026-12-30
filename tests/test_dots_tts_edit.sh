@@ -43,7 +43,7 @@ def audio(name):
 params = dict(model=model, input="Hello!", instructions='<emo type="happy" level="2">Hello!</emo>',
               source_audio=audio("source"), ref_audio=audio("speaker"), seed=123, max_frames=12)
 
-def request(error=None, **fields):
+def request(error=None, capped=None, **fields):
     body = dict(params, **fields)
     req = urllib.request.Request(base + "/v1/audio/speech", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -51,6 +51,12 @@ def request(error=None, **fields):
         with urllib.request.urlopen(req, timeout=600) as res:
             assert not error, ("unexpected success", error)
             data = res.read()
+            if capped is not None:
+                assert res.headers.get("X-Audio-Truncated") == ("true" if capped else None)
+            if body.get("stream"):
+                events = [json.loads(row[6:]) for row in data.splitlines() if row.startswith(b"data: {")]
+                assert events[-1]["type"] == "complete" and events[-1]["truncated"] is True
+                return base64.b64decode(events[-1]["data"])
             if body.get("response_format") == "pcm":
                 assert res.headers.get_content_type() == "audio/pcm"
                 assert len(data) == 7680 and not data.startswith(b"RIFF")
@@ -71,6 +77,9 @@ for needle, fields in (("input", dict(input="")), ("source_audio", dict(source_a
                        ("steps", dict(steps=0)), ("max_frames", dict(max_frames=501)),
                        ("response_format", dict(response_format="mp3"))):
     request(needle, **fields)
+for key in ("source_audio", "ref_audio"):
+    truncated = base64.b64encode(base64.b64decode(params[key])[:-2]).decode()
+    request(key, **{key: truncated})
 for key in ("input", "instructions", "source_audio", "ref_audio", "voice", "response_format"):
     value = params.get(key, "pcm" if key == "response_format" else "default")
     request("field names and types", **{key: list(value.encode())})
@@ -81,10 +90,22 @@ print("PASS: named 400 refusals for invalid edit fields")
 first = request()
 print("PASS: seeded 48 kHz speech edit,", (len(first) - 44) // 2, "samples")
 short = dict(max_frames=2, steps=4)
-a = request(**short)
+a = request(capped=True, **short)
+assert request(**short, stream=True) == a
 assert request(**short) == a
 assert request(**short, ref_audio=params["source_audio"]) != a
 assert request(**short, instructions="Goodbye!") != a
-request(max_frames=1, steps=4, response_format="pcm")
+request(capped=True, max_frames=1, steps=4, response_format="pcm")
 print("PASS: deterministic seed, speaker and instruction conditioning, 24 kHz PCM")
 PY
+
+if [[ -n "${DOTS_EDIT_ASR:-}" && -n "${DOTS_EDIT_CAM:-}" && -n "${SPEECH_MLX_PYTHON:-}" ]]; then
+    [[ -d "$DOTS_EDIT_ASR" && -d "$DOTS_EDIT_CAM" ]] || { echo "Missing local ASR or CAM++ pack"; exit 1; }
+    python3 tests/dots_edit_preservation.py collect "$TMP" "$BASE"
+    srv_stop "$SRV"
+    trap 'rm -rf "$TMP"' EXIT
+    "$SPEECH_MLX_PYTHON" tests/dots_edit_preservation.py reference "$TMP" "$MODEL"
+    "$SPEECH_MLX_PYTHON" tests/dots_edit_preservation.py compare "$TMP"
+else
+    echo "SKIP: paired edits need DOTS_EDIT_ASR, DOTS_EDIT_CAM and SPEECH_MLX_PYTHON"
+fi
