@@ -31,6 +31,28 @@ pub fn blocksOf(a: std.mem.Allocator, config_json: []const u8) ![]Block {
     return out.items;
 }
 
+/// Outside plugins try quantization_config first, then quantization, and never expert_quant.
+/// Keep the second block unencoded when the first one wins.
+pub const OutsideBlocks = struct {
+    config: std.json.ObjectMap,
+    index: usize = 0,
+
+    pub fn init(arena: std.mem.Allocator, config_json: []const u8) ?OutsideBlocks {
+        return .{ .config = parseObject(arena, config_json) orelse return null };
+    }
+
+    pub fn next(self: *OutsideBlocks, a: std.mem.Allocator) !?[]u8 {
+        const names = [_][]const u8{ "quantization_config", "quantization" };
+        while (self.index < names.len) {
+            const name = names[self.index];
+            self.index += 1;
+            const value = self.config.get(name) orelse continue;
+            return try std.json.Stringify.valueAlloc(a, value, .{});
+        }
+        return null;
+    }
+};
+
 /// The (bits, group size, mode) a block declares model-wide; each weight still resolves from its own geometry.
 pub const Declared = struct { bits: u32 = 0, group_size: u32 = 64, mode: []const u8 = "affine" };
 
