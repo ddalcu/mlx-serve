@@ -117,7 +117,7 @@ fn queueFor(io: std.Io, id: []const u8) !?*Queue {
     defer reg.mutex.unlock(io);
     if (server.model_queues.get(id)) |q| return q;
     const entry = reg.peekLocked(id) orelse return null;
-    const model = settings.ModelPath{ .path = entry.path, .real = entry.real_path };
+    const model = entry.settingsNames();
     if (cache.requestLimit(io, model) == null) return null;
     const q = try reg.allocator.create(Queue);
     errdefer reg.allocator.destroy(q);
@@ -188,7 +188,7 @@ pub fn renderPrometheus(io: std.Io, out: *std.Io.Writer) !void {
         var it = reg.entries.valueIterator();
         while (it.next()) |ptr| {
             const entry = ptr.*;
-            if (cache.requestLimit(io, .{ .path = entry.path, .real = entry.real_path }) == null) continue;
+            if (cache.requestLimit(io, entry.settingsNames()) == null) continue;
             const counts = if (server.model_queues.get(entry.id)) |q| q.snapshot(io) else Queue.Counts{};
             try rows.append(reg.allocator, .{ .id = entry.id, .counts = counts });
         }
@@ -342,6 +342,50 @@ test "model queue: metrics cover only configured models and escape their names" 
         \\mlx_serve:model_requests_rejected_total{model="org/\"a\\b"} 5
         ,
     }) |line| try testing.expect(std.mem.indexOf(u8, out.written(), line) != null);
+}
+
+test "model queue: a limit set for a --model GGUF's file holds on the folder discovery lists it by, loaded or not" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const models = @import("../api/models.zig");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "models/org/pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/pack/m.gguf", .data = "GGUF" });
+    try tmp.dir.symLink(io, "models/org/pack", "alias", .{ .is_directory = true });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const models_root = try std.fs.path.join(a, &.{ root, "models" });
+    defer a.free(models_root);
+    const file = try std.fs.path.join(a, &.{ models_root, "org/pack/m.gguf" });
+    defer a.free(file);
+    const alias = try std.fs.path.join(a, &.{ root, "alias" });
+    defer a.free(alias);
+    const json = try std.fmt.allocPrint(a, "{{\"{s}\": {{\"max_concurrent\": 2, \"alias\": \"mine\"}}}}", .{file});
+    defer a.free(json);
+    const saved = try Test.install(json);
+    defer Test.restore(saved);
+    for ([_][]const u8{ file, std.fs.path.dirname(file).?, alias }) |named| {
+        const reg = try ModelRegistry.init(a, io, try @import("../registry/discovery.zig").discoverModelsMany(io, a, &.{models_root}), 1, 0, null);
+        defer reg.deinit();
+        const old = server.global_registry;
+        server.global_registry = reg;
+        defer server.global_registry = old;
+        const entry = try reg.entryForFile("m", named, file, 4);
+        try testing.expectEqualStrings("org/pack", entry.id);
+        for ([_]@TypeOf(entry.state){ .ready, .unloaded }) |state| {
+            defer deinit(a);
+            entry.state = state;
+            const q = try Test.queue(entry.id);
+            try testing.expectEqual(@as(u32, 2), cache.requestLimit(io, q.model).?.max_concurrent);
+        }
+        try models.refreshStubs(a, io, reg);
+        const row = try models.renderModelEntry(a, io, entry, null);
+        defer a.free(row);
+        try testing.expect(std.mem.indexOf(u8, row, "\"max_concurrent\":2,") != null);
+        var name: [64]u8 = undefined;
+        try testing.expectEqualStrings("mine", cache.aliasForPath(io, entry.settingsNames(), &name).?);
+    }
 }
 
 test "model queue: SIGTERM refuses an immediately available slot" {

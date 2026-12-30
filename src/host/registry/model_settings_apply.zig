@@ -32,6 +32,19 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     o.chat_template_kwargs = null;
 }
 
+/// Moves what `applyModelSettings` and the context's owner put on a GGUF's stub onto the config and template read from
+/// the file itself.
+pub fn moveModelSettings(from: *ModelConfig, from_chat: *ChatConfig, to: *ModelConfig, to_chat: *ChatConfig) void {
+    @setEvalBranchQuota(20_000);
+    inline for (@typeInfo(ModelConfig).@"struct".field_names) |name| {
+        if (comptime std.mem.endsWith(u8, name, "_override") or std.mem.eql(u8, name, "settings_key") or std.mem.eql(u8, name, "served"))
+            @field(to, name) = @field(from, name);
+    }
+    from.drafter_override = null;
+    to_chat.chat_template_kwargs = from_chat.chat_template_kwargs;
+    from_chat.chat_template_kwargs = null;
+}
+
 /// The model's whole settings entry as one hash: every field, so a setting added later joins the load key.
 /// `keep_resident` and `prefix_cache_mem` are left out: they apply to a loaded model too, and the served context is
 /// decided without them.
@@ -78,4 +91,24 @@ test "applyModelSettings: a saved sym8gs16 reaches the load only where its Metal
     applyModelSettings(&cfg, &cc, &o, true);
     const metal = @import("../../mlx/ffi.zig").metalKernelsAvailable();
     try testing.expectEqual(metal, cfg.kv_quant_override != null);
+}
+
+test "moveModelSettings: every setting reaches the new config, and only it frees them" {
+    var cc = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    var to_cc = cc;
+    var stub = ModelConfig{};
+    var o = model_settings.Override{ .ctx_size = 4096, .engine = .splash, .drafter = try testing.allocator.dupe(u8, "/d"), .chat_template_kwargs = try testing.allocator.dupe(u8, "{}") };
+    applyModelSettings(&stub, &cc, &o, true);
+    const key = stub.settings_key;
+    var to = ModelConfig{ .hidden_size = 6656 };
+    moveModelSettings(&stub, &cc, &to, &to_cc);
+    stub.deinit(testing.allocator);
+    defer to.deinit(testing.allocator);
+    defer testing.allocator.free(to_cc.chat_template_kwargs.?);
+    try testing.expect(cc.chat_template_kwargs == null and stub.drafter_override == null);
+    try testing.expectEqual(@as(u32, 4096), to.ctx_override);
+    try testing.expectEqual(@as(?bool, true), to.splash_override);
+    try testing.expectEqualStrings("/d", to.drafter_override.?);
+    try testing.expectEqual(key, to.settings_key);
+    try testing.expectEqual(@as(u32, 6656), to.hidden_size);
 }

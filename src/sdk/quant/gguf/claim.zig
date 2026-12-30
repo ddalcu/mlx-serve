@@ -62,6 +62,30 @@ pub fn sidecar(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
     };
 }
 
+/// The config.json the GGUF at `path` stands in for, whichever engine serves it. Caller frees.
+pub fn derivedConfig(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var f = try gguf.gguf.File.open(allocator, path);
+    defer f.deinit();
+    return gguf.meta.configJson(allocator, &f);
+}
+
+/// Writes the model dir's JSON files the GGUF at `path` stands in for into `dir`.
+pub fn writeSidecars(io: std.Io, allocator: std.mem.Allocator, path: []const u8, dir: std.Io.Dir) !void {
+    var f = try gguf.gguf.File.open(allocator, path);
+    defer f.deinit();
+    for (std.enums.values(Sidecar)) |which| {
+        const json: []u8 = switch (which) {
+            .config => try gguf.meta.configJson(allocator, &f),
+            .tokenizer => try gguf.meta.tokenizerJson(allocator, &f),
+            .tokenizer_config => try gguf.meta.tokenizerConfigJson(allocator, &f),
+            .generation_config => try gguf.meta.generationConfigJson(allocator, &f) orelse continue,
+        };
+        defer allocator.free(json);
+        var name: [64]u8 = undefined;
+        try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}.json", .{@tagName(which)}), .data = json });
+    }
+}
+
 /// The set's config.json; a DeepSeek-V4.1 set's carries the DSpark keys of the stage bundle and the tower of the
 /// vision GGUF beside it.
 fn configJson(io: std.Io, allocator: std.mem.Allocator, f: *const gguf.gguf.File, path: []const u8) ![]u8 {

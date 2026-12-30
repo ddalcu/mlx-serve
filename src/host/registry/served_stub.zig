@@ -44,7 +44,7 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
     if (loader.engineFor(std.fs.path.basename(path))) |p| {
         const t: *const abi.Engine = @ptrCast(@alignCast(p.manifest.table));
         in.runtime = .outside;
-        in.runtime_limit = engineAnswer(t, path, asked);
+        in.runtime_limit = engineAnswer(t, path, "", asked);
     } else if (@import("../engines/sushi.zig").serves(path)) {
         in.runtime = .outside;
         // Sushi 2.0 has no grammar sampler or forced tool gate. An open model reports its own caps.
@@ -56,9 +56,19 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
         var info = engine_pick.readFromFile(io, a, file) catch return null;
         defer info.deinit(a);
         in.model_max = info.context_length;
-        in.runtime = .llama;
         structured = false;
-        in.runtime_limit = if (served.table(.llama)) |t| engineAnswer(t, file, owner.decide(in).manualTokens()) else null;
+        const cfg = served.ggufConfig(a, file) catch return null;
+        defer a.free(cfg);
+        const pick = served.splashPick(io, a, file, cfg, served.launchSplashAsk(path, ov));
+        const t = if (pick == .takes) blk: {
+            a.free(pick.takes.draft);
+            in.runtime = .outside;
+            break :blk served.table(.splash);
+        } else blk: {
+            in.runtime = .llama;
+            break :blk served.table(.llama);
+        };
+        in.runtime_limit = if (t) |e| engineAnswer(e, file, cfg, owner.decide(in).manualTokens()) else null;
     } else {
         const sm = stub_cache.stubMeta(io, a, path);
         if (!sm.found) return null;
@@ -69,11 +79,11 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
         var v: abi.Verdict = .{};
         if (takes_splash) {
             in.runtime = .outside;
-            in.runtime_limit = engineAnswer(splash, path, owner.decide(in).manualTokens());
+            in.runtime_limit = engineAnswer(splash, path, "", owner.decide(in).manualTokens());
             structured = false;
         } else if ((ov.aneChoice() orelse launch_cfg.ane) and ane.probe(abi.span(u8, path), .{}, &v)) {
             in.runtime = .ane;
-            in.runtime_limit = engineAnswer(ane, path, owner.decide(in).manualTokens());
+            in.runtime_limit = engineAnswer(ane, path, "", owner.decide(in).manualTokens());
             structured = false;
         } else if (sm.streamed or (sm.experts_stream and ov.stream_experts != null)) {
             in.runtime = .mlx_bank;
@@ -84,10 +94,10 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
 }
 
 /// What engine table `t` says it would open at `dir` for the asked context; null = it answers only once open.
-fn engineAnswer(t: *const abi.Engine, dir: []const u8, asked: u32) ?u32 {
+fn engineAnswer(t: *const abi.Engine, dir: []const u8, config_json: []const u8, asked: u32) ?u32 {
     const f = t.contextFor() orelse return null;
     var host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
-    const o: abi.Open = .{ .model_dir = abi.span(u8, dir), .model_type = .{}, .config_json = .{}, .context = asked, .max_concurrent = 1, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
+    const o: abi.Open = .{ .model_dir = abi.span(u8, dir), .model_type = .{}, .config_json = abi.span(u8, config_json), .context = asked, .max_concurrent = 1, .memory_budget = 0, .settings_json = .{}, .options_json = .{}, .host = &host };
     var n: u32 = 0;
     return if (f(&o, &n).code == .ok) n else null;
 }
@@ -103,11 +113,17 @@ const Cache = struct {
 var shared: Cache = .{};
 
 /// What a prediction reads, as one number: the pack dir's entries, the settings, the launch flags and the Splash pick.
-fn fingerprint(io: std.Io, path: []const u8, gguf: bool, settings_key: u64, takes_splash: bool) ?u64 {
+fn fingerprint(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, ov: *const model_settings.Override, takes_splash: bool) ?u64 {
     var h = std.hash.Wyhash.init(@intFromBool(gguf));
+    const settings_key = settingsKey(ov.*);
     h.update(std.mem.asBytes(&settings_key));
     // A draft in another model root can appear or disappear without touching the pack.
     h.update(std.mem.asBytes(&takes_splash));
+    if (gguf) {
+        // `predict` makes a GGUF's pick, from its header: the drafts it would find stand for it here.
+        const drafts = @import("../../engines/splash/families.zig").draftsStamp(io, a, path, served.launchDrafter(path, ov.drafter), @import("../http/server.zig").launch().modelRoots());
+        h.update(std.mem.asBytes(&drafts));
+    }
     if (stub_cache.stampOf(io, path)) |dir_stamp| h.update(std.mem.asBytes(&dir_stamp)) else {
         // A `.gguf` registered as a file.
         const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
@@ -122,7 +138,7 @@ fn fingerprint(io: std.Io, path: []const u8, gguf: bool, settings_key: u64, take
 /// reads files and engine headers.
 /// `ov`: the model's settings entry, as the load will read it.
 pub fn refresh(io: std.Io, scratch: std.mem.Allocator, path: []const u8, gguf: bool, ov: *const model_settings.Override, takes_splash: bool) void {
-    const fp = fingerprint(io, path, gguf, settingsKey(ov.*), takes_splash);
+    const fp = fingerprint(io, scratch, path, gguf, ov, takes_splash);
     if (fp) |f| if (peek(io, path)) |kept| if (kept.fingerprint == f) return;
     var row = predict(io, scratch, path, gguf, ov, takes_splash) orelse return;
     row.fingerprint = fp orelse 0;

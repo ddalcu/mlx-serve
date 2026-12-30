@@ -438,7 +438,7 @@ pub const SettingOutcome = union(enum) { none, selected: Selected, refused: []co
 /// without a key: the server's operator wrote it, and it may share the prefix cache. A refusal's message lands in
 /// `msg_buf`.
 pub fn resolveSetting(io: std.Io, lm: *LoadedModel, msg_buf: []u8) SettingOutcome {
-    const entry = request_model.g_model_aliases.ablationSetting(io, .{ .path = lm.path, .real = lm.real_path });
+    const entry = request_model.g_model_aliases.ablationSetting(io, lm.settingsNames());
     if (entry == .none) return .none;
     return settingFor(&entry, if (http_server.g_ablation) |*g| g else null, servedFor(io, lm), msg_buf);
 }
