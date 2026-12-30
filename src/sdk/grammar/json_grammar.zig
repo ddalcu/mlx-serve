@@ -106,6 +106,8 @@ const ObjectPhase = enum {
     after_value,
 };
 
+const max_free_key_bytes = 256;
+
 const ObjectState = struct {
     phase: ObjectPhase,
     /// Properties already named: the first 64 here, the rest in `Grammar.seen` from `seen_at`.
@@ -113,9 +115,13 @@ const ObjectState = struct {
     seen_at: u32,
     seen_count: u32 = 0,
     required_left: u32,
-    /// Buffered key being typed.
-    key_buf: [256]u8 = undefined,
-    key_len: u32 = 0,
+    /// Half-open range of property names sharing the decoded key prefix.
+    key_first: usize = 0,
+    key_end: usize = 0,
+    key_len: usize = 0,
+    /// The encoded bytes of just the scalar in flight (two UTF-16 escapes at most).
+    key_scalar: [12]u8 = undefined,
+    key_scalar_len: u4 = 0,
     /// Resolved during `:` handling: index of property whose value we're about to read,
     /// or null for an additional-property (free-form key).
     current_prop: ?u32 = null,
@@ -762,32 +768,31 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
             if (phase == .expect_first_key_or_close and byte == '}') return closeObject(g, o);
             if (byte != '"' or !can_add_key) return .reject;
             o.phase = .in_key;
+            o.key_first = 0;
+            o.key_end = schema.obj_properties.len;
             o.key_len = 0;
+            o.key_scalar_len = 0;
             g.top().sub = .{ .in_object = o };
             return .consumed;
         },
         .in_key => {
-            const exclude_names = schema.obj_additional and schema.obj_has_impossible_property;
-            if (byte == '"') {
-                const key = o.key_buf[0..o.key_len];
-                if (exclude_names and impossibleKey(schema, key)) return .reject;
-                const matched = matchPropertyName(schema, key, seenOf(g, o), required_only);
-                if (matched.matched_index == null and !schema.obj_additional) return .reject;
-                o.current_prop = matched.matched_index;
+            const seen = seenOf(g, o);
+            const exact = exactProperty(schema, o);
+            const forbidden = if (exact) |index| schema.obj_properties[index].schema.impossible else false;
+            if (byte == '"' and o.key_scalar_len == 0) {
+                if (forbidden) return .reject;
+                o.current_prop = if (exact) |index|
+                    if (selectableProperty(schema.obj_properties[index], seen, required_only, index)) @intCast(index) else null
+                else
+                    null;
+                if (o.current_prop == null and !schema.obj_additional) return .reject;
                 o.phase = .after_key;
-                g.top().sub = .{ .in_object = o };
-                return .consumed;
+            } else {
+                // At the free-key limit an exact forbidden name must still be
+                // able to diverge. Declared names are bounded by the schema.
+                const free_extension = schema.obj_additional and (o.key_len < max_free_key_bytes or forbidden);
+                if (!extendKey(schema, &o, seen, required_only, free_extension, byte)) return .reject;
             }
-            if (byte < 0x20) return .reject;
-            // Any byte may extend the key if (a) it could match an unseen property's
-            // next char OR (b) additionalProperties is allowed (free-form key).
-            const matches_property = keyByteMatchesProperty(schema, o.key_buf[0..o.key_len], seenOf(g, o), required_only, byte);
-            if (!matches_property and !schema.obj_additional) return .reject;
-            if (o.key_len >= o.key_buf.len) return .reject;
-            o.key_buf[o.key_len] = byte;
-            o.key_len += 1;
-            // A forbidden name at capacity has no room left to become an extra key.
-            if (exclude_names and o.key_len == o.key_buf.len and impossibleKey(schema, &o.key_buf)) return .reject;
             g.top().sub = .{ .in_object = o };
             return .consumed;
         },
@@ -826,54 +831,146 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
     }
 }
 
-const PropertyMatchResult = struct {
-    matched_index: ?u32,
+fn exactProperty(schema: *const Node, o: ObjectState) ?usize {
+    if (o.key_first == o.key_end or schema.obj_properties[o.key_first].name.len != o.key_len) return null;
+    return o.key_first;
+}
+
+fn selectableProperty(prop: schema_mod.Property, seen: Seen, required_only: bool, index: usize) bool {
+    return !prop.schema.impossible and !seen.has(index) and (!required_only or prop.required);
+}
+
+fn extendKey(schema: *const Node, o: *ObjectState, seen: Seen, required_only: bool, free_extension: bool, byte: u8) bool {
+    if (o.key_scalar_len == o.key_scalar.len) return false;
+    o.key_scalar[o.key_scalar_len] = byte;
+    o.key_scalar_len += 1;
+    const scalar = keyScalar(o.key_scalar[0..o.key_scalar_len]) orelse return false;
+    if (free_extension and !scalar.complete) return true;
+
+    var first = o.key_end;
+    var end = o.key_end;
+    var selectable = false;
+    for (o.key_first..o.key_end) |index| {
+        const prop = schema.obj_properties[index];
+        if (prop.name.len == o.key_len) continue;
+        const tail = prop.name[o.key_len..];
+        const n = std.unicode.utf8ByteSequenceLength(tail[0]) catch unreachable;
+        const codepoint = std.unicode.utf8Decode(tail[0..n]) catch unreachable;
+        if (!scalar.contains(codepoint)) continue;
+        first = @min(first, index);
+        end = index + 1;
+        if (selectableProperty(prop, seen, required_only, index)) selectable = true;
+    }
+    if (!free_extension and !selectable) return false;
+    if (scalar.complete) {
+        o.key_first = first;
+        o.key_end = end;
+        o.key_len += std.unicode.utf8CodepointSequenceLength(@intCast(scalar.first.?.lo)) catch unreachable;
+        o.key_scalar_len = 0;
+    }
+    return true;
+}
+
+const ScalarRange = struct {
+    lo: u32,
+    hi: u32,
+
+    fn intersect(range: ScalarRange, lo: u32, hi: u32) ?ScalarRange {
+        const result: ScalarRange = .{ .lo = @max(range.lo, lo), .hi = @min(range.hi, hi) };
+        return if (result.lo <= result.hi) result else null;
+    }
+
+    fn contains(range: ScalarRange, codepoint: u32) bool {
+        return range.lo <= codepoint and codepoint <= range.hi;
+    }
+
+    fn prefix(value: u32, remaining_bits: u5) ScalarRange {
+        const lo = value << remaining_bits;
+        return .{ .lo = lo, .hi = lo | ((@as(u32, 1) << remaining_bits) - 1) };
+    }
 };
 
-fn matchPropertyName(schema: *const Node, name: []const u8, seen: Seen, required_only: bool) PropertyMatchResult {
-    for (schema.obj_properties, 0..) |p, i| {
-        if (p.schema.impossible or seen.has(i) or (required_only and !p.required)) continue;
-        if (std.mem.eql(u8, p.name, name)) return .{ .matched_index = @intCast(i) };
+const KeyScalar = struct {
+    first: ?ScalarRange,
+    second: ?ScalarRange = null,
+    complete: bool = false,
+
+    fn single(codepoint: u32) KeyScalar {
+        return .{ .first = .{ .lo = codepoint, .hi = codepoint }, .complete = true };
     }
-    return .{ .matched_index = null };
-}
 
-// Additional keys are free-form, but a declared impossible name cannot be
-// made selectable by spelling it with a JSON escape.
-fn impossibleKey(schema: *const Node, key: []const u8) bool {
-    if (std.mem.indexOfScalar(u8, key, '\\') == null) return matchesImpossibleName(schema, key);
+    fn contains(scalar: KeyScalar, codepoint: u32) bool {
+        if (scalar.first) |range| if (range.contains(codepoint)) return true;
+        if (scalar.second) |range| if (range.contains(codepoint)) return true;
+        return false;
+    }
+};
 
-    var quoted: [@sizeOf(@FieldType(ObjectState, "key_buf")) + 2]u8 = undefined;
-    quoted[0] = '"';
-    @memcpy(quoted[1..][0..key.len], key);
-    quoted[key.len + 1] = '"';
-    var scratch: [2 * quoted.len]u8 = undefined;
-    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    const arena = fixed.allocator();
-    var scanner = std.json.Scanner.initCompleteInput(arena, quoted[0 .. key.len + 2]);
-    defer scanner.deinit();
-    const token = scanner.nextAlloc(arena, .alloc_if_needed) catch return false;
-    return switch (token) {
-        .string, .allocated_string => |name| matchesImpossibleName(schema, name),
-        else => false,
+/// The possible decoded scalars after the bytes of one character. Restricting
+/// incomplete escapes to matching names prevents opening a dead key prefix.
+fn keyScalar(bytes: []const u8) ?KeyScalar {
+    const first = bytes[0];
+    if (first == '\\') return escapedKeyScalar(bytes);
+    if (first < 0x20) return null;
+    if (first < 0x80) return KeyScalar.single(first);
+
+    const n = std.unicode.utf8ByteSequenceLength(first) catch return null;
+    if (bytes.len > n or first < 0xC2 or first > 0xF4) return null;
+    var prefix: u32 = first & (@as(u8, 0x7F) >> @as(u3, @intCast(n)));
+    for (bytes[1..]) |byte| {
+        if (byte & 0xC0 != 0x80) return null;
+        prefix = (prefix << 6) | (byte & 0x3F);
+    }
+    const lo: u32 = switch (n) {
+        2 => 0x80,
+        3 => 0x800,
+        4 => 0x10000,
+        else => unreachable,
     };
+    const hi: u32 = if (first == 0xED) 0xD7FF else 0x10FFFF;
+    const range = ScalarRange.prefix(prefix, @intCast(6 * (n - bytes.len))).intersect(lo, hi) orelse return null;
+    return .{ .first = range, .complete = bytes.len == n };
 }
 
-fn matchesImpossibleName(schema: *const Node, key: []const u8) bool {
-    for (schema.obj_properties) |prop| {
-        if (prop.schema.impossible and std.mem.eql(u8, prop.name, key)) return true;
+fn escapedKeyScalar(bytes: []const u8) ?KeyScalar {
+    if (bytes.len == 1) return .{ .first = .{ .lo = 0, .hi = 0x10FFFF } };
+    if (bytes[1] != 'u') return switch (bytes[1]) {
+        '"', '\\', '/' => KeyScalar.single(bytes[1]),
+        'b' => KeyScalar.single(0x08),
+        'f' => KeyScalar.single(0x0C),
+        'n' => KeyScalar.single('\n'),
+        'r' => KeyScalar.single('\r'),
+        't' => KeyScalar.single('\t'),
+        else => null,
+    };
+    if (bytes.len == 2) return .{ .first = .{ .lo = 0, .hi = 0x10FFFF } };
+
+    const unit = hexUnitPrefix(bytes[2..@min(bytes.len, 6)]) orelse return null;
+    if (bytes.len > 6 and (bytes[6] != '\\' or (bytes.len > 7 and bytes[7] != 'u'))) return null;
+
+    const bmp = unit.intersect(0, 0xD7FF) orelse unit.intersect(0xE000, 0xFFFF);
+    if (bytes.len == 6 and bmp != null) return KeyScalar.single(unit.lo);
+
+    var supplementary: ?ScalarRange = null;
+    if (unit.intersect(0xD800, 0xDBFF)) |high| {
+        const low = if (bytes.len <= 8)
+            ScalarRange{ .lo = 0xDC00, .hi = 0xDFFF }
+        else
+            (hexUnitPrefix(bytes[8..]) orelse return null).intersect(0xDC00, 0xDFFF) orelse return null;
+        supplementary = .{
+            .lo = 0x10000 + ((high.lo - 0xD800) << 10) + low.lo - 0xDC00,
+            .hi = 0x10000 + ((high.hi - 0xD800) << 10) + low.hi - 0xDC00,
+        };
     }
-    return false;
+    if (bmp == null and supplementary == null) return null;
+    if (bytes.len == 12) return KeyScalar.single(supplementary.?.lo);
+    return .{ .first = bmp, .second = supplementary };
 }
 
-fn keyByteMatchesProperty(schema: *const Node, prefix: []const u8, seen: Seen, required_only: bool, byte: u8) bool {
-    for (schema.obj_properties, 0..) |p, i| {
-        if (p.schema.impossible or seen.has(i) or (required_only and !p.required)) continue;
-        if (p.name.len <= prefix.len) continue;
-        if (!std.mem.startsWith(u8, p.name, prefix)) continue;
-        if (p.name[prefix.len] == byte) return true;
-    }
-    return false;
+fn hexUnitPrefix(digits: []const u8) ?ScalarRange {
+    var unit: u32 = 0;
+    for (digits) |digit| unit = (unit << 4) | (std.fmt.charToDigit(digit, 16) catch return null);
+    return ScalarRange.prefix(unit, @intCast(4 * (4 - digits.len)));
 }
 
 // ── array ─────────────────────────────────────────────────────────────────────
@@ -1691,7 +1788,7 @@ test "an impossible open-object property cannot be emitted as an extra key" {
 }
 
 test "a forbidden open-object key can still diverge at capacity" {
-    const capacity = @sizeOf(@FieldType(ObjectState, "key_buf"));
+    const capacity = max_free_key_bytes;
     const name: [capacity]u8 = @splat('b');
     const raw = try std.fmt.allocPrint(testing.allocator,
         \\{{"type":"object","additionalProperties":true,"properties":{{"{s}":{{"type":"object","additionalProperties":false,"minProperties":1}}}}}}
@@ -1703,8 +1800,9 @@ test "a forbidden open-object key can still diverge at capacity" {
     defer g.deinit();
     try feed(&g, "{\"");
     try feed(&g, name[0 .. capacity - 1]);
+    try feed(&g, "b");
     const mask = try g.allowedBytes();
-    try testing.expect(!mask.contains('b'));
+    try testing.expect(!mask.contains('"'));
     try testing.expect(mask.contains('x'));
     try feed(&g, "x\":true}");
     try testing.expect(g.isComplete());
@@ -1737,5 +1835,98 @@ test "pruning across shared recursive refs preserves viable values at every dept
     try feed(&g, "null,\"b\":");
     try testing.expect(!try g.acceptByte('{'));
     try feed(&g, "null,\"child\":{\"a\":null,\"b\":null}}");
+    try testing.expect(g.isComplete());
+}
+
+test "contradictory string and array alternatives cannot open a value" {
+    for ([_]struct { schema: []const u8, opener: u8 }{
+        .{ .schema = "{\"type\":[\"null\",\"string\"],\"minLength\":1,\"maxLength\":0}", .opener = '"' },
+        .{ .schema = "{\"type\":[\"null\",\"array\"],\"minItems\":1,\"maxItems\":0}", .opener = '[' },
+        .{ .schema = "{\"anyOf\":[{\"type\":\"string\",\"minLength\":3,\"maxLength\":1},{\"type\":\"null\"}]}", .opener = '"' },
+        .{ .schema = "{\"oneOf\":[{\"type\":\"array\",\"minItems\":3,\"maxItems\":1},{\"type\":\"null\"}]}", .opener = '[' },
+    }) |case| {
+        var schema = try parseSchema(testing.allocator, case.schema);
+        defer schema.deinit();
+        var g = try Grammar.init(testing.allocator, &schema);
+        defer g.deinit();
+        try testing.expect(!(try g.allowedBytes()).contains(case.opener));
+        try feed(&g, "null");
+        try testing.expect(g.isComplete());
+    }
+}
+
+test "closed property masks accept every prefix of each valid escape spelling" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":["null","object"],"properties":{"a\"\\/é😀\n":{"type":"boolean"}},"additionalProperties":false,"minProperties":1}
+    );
+    defer schema.deinit();
+    for ([_][]const u8{
+        \\{"a\"\\\/é😀\n":true}
+        ,
+        \\{"a\u0022\u005C/\u00E9\uD83d\uDE00\u000a":false}
+        ,
+        \\{"a\"\\/\u00e9\uD83D\uDe00\n":true}
+        ,
+    }) |value| {
+        var g = try Grammar.init(testing.allocator, &schema);
+        defer g.deinit();
+        for (value) |byte| {
+            try testing.expect((try g.allowedBytes()).contains(byte));
+            try testing.expect(try g.acceptByte(byte));
+        }
+        try testing.expect(g.isComplete());
+    }
+}
+
+test "closed property masks reject malformed or mismatched escape prefixes" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"a\"b":{"type":"boolean"},"a😀":{"type":"boolean"},"aé":{"type":"boolean"}},"additionalProperties":false,"minProperties":1}
+    );
+    defer schema.deinit();
+    for ([_]struct { prefix: []const u8, bad: u8, good: u8 }{
+        .{ .prefix = "{\"a\\", .bad = 'q', .good = '"' },
+        .{ .prefix = "{\"a\\u", .bad = 'z', .good = 'D' },
+        .{ .prefix = "{\"a\\u00", .bad = 'f', .good = '2' },
+        .{ .prefix = "{\"a\\uD", .bad = 'E', .good = '8' },
+        .{ .prefix = "{\"a\\uD83D", .bad = '"', .good = '\\' },
+        .{ .prefix = "{\"a\\uD83D\\uD", .bad = '8', .good = 'E' },
+        .{ .prefix = "{\"a\xf0", .bad = 0x80, .good = 0x9f },
+    }) |case| {
+        var g = try Grammar.init(testing.allocator, &schema);
+        defer g.deinit();
+        try feed(&g, case.prefix);
+        const mask = try g.allowedBytes();
+        try testing.expect(!mask.contains(case.bad));
+        try testing.expect(mask.contains(case.good));
+        try testing.expect(!try g.acceptByte(case.bad));
+        try testing.expect(try g.acceptByte(case.good));
+    }
+}
+
+test "escaped open keys resolve to their declared schemas" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"a\"b":{"type":"boolean"}},"required":["a\"b"],"additionalProperties":true}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{\"a\\u0022b\":");
+    try testing.expect(!try g.acceptByte('0'));
+    try feed(&g, "true,\"extra\\\"key\":null}");
+    try testing.expect(g.isComplete());
+}
+
+test "escaped aliases cannot repeat a closed property" {
+    var schema = try parseSchema(testing.allocator,
+        \\{"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"boolean"}},"additionalProperties":false}
+    );
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    try feed(&g, "{\"\\u0061\":true,\"\\u006");
+    const mask = try g.allowedBytes();
+    try testing.expect(!mask.contains('1'));
+    try testing.expect(mask.contains('2'));
+    try feed(&g, "2\":false}");
     try testing.expect(g.isComplete());
 }

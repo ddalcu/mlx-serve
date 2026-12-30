@@ -74,3 +74,35 @@ test "schema check still rejects malformed or unsupported alternatives" {
         \\{"anyOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"bool"}]}
     )) orelse return error.TestExpectedError);
 }
+
+test "schema check keeps viable siblings and optional properties with contradictory length bounds" {
+    for ([_][]const u8{
+        \\{"type":["null","string"],"minLength":1,"maxLength":0}
+        ,
+        \\{"type":["null","array"],"minItems":1,"maxItems":0}
+        ,
+        \\{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":0},"list":{"type":"array","minItems":1,"maxItems":0}},"additionalProperties":false}
+        ,
+        \\{"type":"string","minLength":0,"maxLength":0}
+        ,
+        \\{"type":"array","minItems":0,"maxItems":0}
+        ,
+        \\{"type":["null","object"],"properties":{"a\"b":{"type":"boolean"}},"additionalProperties":false,"minProperties":1}
+        ,
+    }) |raw| try std.testing.expectEqual(null, try check(raw));
+}
+
+test "schema check rejects sole and required properties with contradictory length bounds" {
+    for ([_][]const u8{
+        \\{"type":"string","minLength":1,"maxLength":0}
+        ,
+        \\{"type":"array","minItems":1,"maxItems":0}
+        ,
+        \\{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":0}},"required":["text"],"additionalProperties":false}
+        ,
+        \\{"type":"object","properties":{"list":{"type":"array","minItems":1,"maxItems":0}},"required":["list"],"additionalProperties":true}
+        ,
+        \\{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":0}},"minProperties":1,"additionalProperties":false}
+        ,
+    }) |raw| try std.testing.expectEqualStrings("JSON schema is invalid (InvalidSchema)", (try check(raw)) orelse return error.TestExpectedError);
+}

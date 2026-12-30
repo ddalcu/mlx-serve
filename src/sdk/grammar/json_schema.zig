@@ -62,7 +62,6 @@ pub const Node = struct {
     // object
     obj_properties: []const Property = &.{}, // sorted alphabetically by name
     obj_additional: bool = false,
-    obj_has_impossible_property: bool = false,
     obj_min_properties: u32 = 0,
     obj_max_properties: u32 = std.math.maxInt(u32),
     obj_required_count: u32 = 0,
@@ -107,7 +106,7 @@ pub fn parse(gpa: std.mem.Allocator, value: std.json.Value) ParseError!Schema {
     var ctx: Ctx = .{ .arena = schema.arena.allocator(), .root = value };
     // The root is the `#` ref, so a recursive ref back to it lands on this node.
     schema.root = try parseRef(&ctx, "#");
-    if (ctx.has_impossible_object) try excludeImpossibleBranches(gpa, ctx.arena, schema.root);
+    if (ctx.has_impossible_bounds) try excludeImpossibleBranches(gpa, ctx.arena, schema.root);
     return schema;
 }
 
@@ -115,10 +114,10 @@ const Ctx = struct {
     arena: std.mem.Allocator,
     root: std.json.Value,
     refs: std.StringHashMapUnmanaged(*Node) = .empty,
-    has_impossible_object: bool = false,
+    has_impossible_bounds: bool = false,
 };
 
-/// Analyze only schemas with a known cardinality contradiction. Waiting until
+/// Analyze only schemas with a known length or cardinality contradiction. Waiting until
 /// refs are resolved keeps a recursive placeholder from counting as an option.
 fn excludeImpossibleBranches(gpa: std.mem.Allocator, arena: std.mem.Allocator, root: *const Node) ParseError!void {
     var nodes: std.ArrayList(*Node) = .empty;
@@ -160,10 +159,10 @@ fn excludeImpossibleBranches(gpa: std.mem.Allocator, arena: std.mem.Allocator, r
                 if (child.impossible) node.arr_max_items = 0;
             },
             .object => {
+                if (node.obj_additional) continue;
                 var viable: u32 = 0;
                 for (node.obj_properties) |prop| viable += @intFromBool(!prop.schema.impossible);
-                node.obj_has_impossible_property = viable != node.obj_properties.len;
-                if (!node.obj_additional) node.obj_max_properties = @min(node.obj_max_properties, viable);
+                node.obj_max_properties = @min(node.obj_max_properties, viable);
             },
             .any_of => {
                 var viable: usize = 0;
@@ -204,10 +203,11 @@ fn enqueueNode(
 
 fn hasValue(node: *const Node) bool {
     switch (node.kind) {
+        .string => return !contradictoryBounds(node.str_min_len, node.str_max_len),
         .array => {
             const min = node.arr_min_items orelse 0;
-            return min == 0 or (min <= (node.arr_max_items orelse std.math.maxInt(u32)) and
-                (node.arr_items == null or !node.arr_items.?.impossible));
+            if (contradictoryBounds(node.arr_min_items, node.arr_max_items)) return false;
+            return min == 0 or (node.arr_items == null or !node.arr_items.?.impossible);
         },
         .object => {
             if (node.obj_min_properties > node.obj_max_properties or
@@ -406,7 +406,7 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
         for (props) |prop| required_count += @intFromBool(prop.required);
         const min = if (additional) 0 else (try propertyBound(obj, "minProperties")) orelse 0;
         const max = if (additional) std.math.maxInt(u32) else (try propertyBound(obj, "maxProperties")) orelse std.math.maxInt(u32);
-        if (min > max or min > props.len or required_count > max) ctx.has_impossible_object = true;
+        if (min > max or min > props.len or required_count > max) ctx.has_impossible_bounds = true;
         node.* = .{
             .kind = .object,
             .obj_properties = props,
@@ -419,7 +419,16 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
         return error.UnsupportedConstruct;
     }
 
+    ctx.has_impossible_bounds = ctx.has_impossible_bounds or switch (node.kind) {
+        .string => contradictoryBounds(node.str_min_len, node.str_max_len),
+        .array => contradictoryBounds(node.arr_min_items, node.arr_max_items),
+        else => false,
+    };
     return node;
+}
+
+fn contradictoryBounds(min: ?u32, max: ?u32) bool {
+    return (min orelse 0) > (max orelse std.math.maxInt(u32));
 }
 
 fn parseProperties(
