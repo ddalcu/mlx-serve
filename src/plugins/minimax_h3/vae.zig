@@ -367,6 +367,17 @@ const DecBlockW = struct {
 /// `mean + exp(0.5 * clamp(logvar, -30, 20)) * eps` over [1, 48, ...] moments, rounded through f16 like the
 /// release: f32 [1, 24, ...], owned by `g`.
 pub fn samplePosterior(g: *ops.Graph, moments: mlx.mlx_array, seed: u64) !mlx.mlx_array {
+    return posterior(g, moments, seed, null, 0);
+}
+
+const PosteriorLayout = enum { anchor, history };
+
+/// Staged keyframes draw in NTHWC order. The history encoder has already converted its moments to NCTHW.
+pub fn stagedPosterior(g: *ops.Graph, moments: mlx.mlx_array, layout: PosteriorLayout, index: usize) !mlx.mlx_array {
+    return posterior(g, moments, 42, layout, index);
+}
+
+fn posterior(g: *ops.Graph, moments: mlx.mlx_array, seed: u64, layout: ?PosteriorLayout, index: usize) !mlx.mlx_array {
     var sg = g.scope();
     defer sg.deinit();
     const half = @divExact(ops.shape(moments)[1], 2);
@@ -374,7 +385,16 @@ pub fn samplePosterior(g: *ops.Graph, moments: mlx.mlx_array, seed: u64) !mlx.ml
     const logvar = try sg.sliceAxis(moments, 1, half, 2 * half);
     const lv = try sg.call(mlx.mlx_clip, .{ logvar, try sg.scalar(-30, .float32), try sg.scalar(20, .float32) });
     const sd = try sg.exp(try sg.mul(lv, try sg.scalar(0.5, .float32)));
-    const eps = try sg.adopt(try h3.randomNormal(ops.shape(mean), seed, mlx.mlx_dtype.float32, sg.s));
+    const dims = ops.shape(mean);
+    const rng = @import("staged_noise.zig");
+    const eps = if (layout) |order| switch (order) {
+        .anchor => blk: {
+            const shape = [_]c_int{ dims[0], dims[2], dims[3], dims[4], dims[1] };
+            const noise = try sg.adopt(try rng.normal(&shape, seed, index, sg.s));
+            break :blk try sg.transpose(noise, &.{ 0, 4, 1, 2, 3 });
+        },
+        .history => try sg.adopt(try rng.normal(dims, seed, index, sg.s)),
+    } else try sg.adopt(try h3.randomNormal(dims, seed, mlx.mlx_dtype.float32, sg.s));
     const z = try sg.add(mean, try sg.mul(sd, eps));
     return g.keep(try sg.astype(try sg.astype(z, .float16), .float32));
 }
@@ -1907,6 +1927,15 @@ pub const Encoder = struct {
         return self.normalize(mean24, s);
     }
 
+    pub fn encodeStagedAnchor(self: *const Encoder, pixels: mlx.mlx_array, index: usize, pool_lift: u64, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
+        const lift = pool.Cap.raise(pool_lift);
+        defer lift.restore();
+        var g = ops.Graph.init(alloc, s);
+        defer g.deinit();
+        const moments = try g.adopt(try self.imageMomentsProgress(pixels, alloc, s, progress));
+        return self.normalize(try stagedPosterior(&g, moments, .anchor, index), s);
+    }
+
     /// Realita fixes the posterior draw independently of the diffusion seed.
     pub fn encodeRealitaPortrait(self: *const Encoder, pixels: mlx.mlx_array, pool_lift: u64, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
         const lift = pool.Cap.raise(pool_lift);
@@ -1920,11 +1949,15 @@ pub const Encoder = struct {
     /// One image's posterior moments (`pixels` [1,3,1,H,W] in [-1, 1]) -> [1, 48, 1, H/16, W/16] f32: mean, then
     /// log-variance, un-normalized — for a caller that samples the posterior instead of taking its mean.
     pub fn imageMoments(self: *const Encoder, pixels: mlx.mlx_array, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+        return self.imageMomentsProgress(pixels, alloc, s, null);
+    }
+
+    fn imageMomentsProgress(self: *const Encoder, pixels: mlx.mlx_array, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
         const pshp = mlx.getShape(pixels);
         if (pshp[2] != 1) return error.NotAnImage;
         const nthwc = try encoderInput(pixels, s);
         defer _ = mlx.mlx_array_free(nthwc);
-        return self.adaptiveEncode(nthwc, @intCast(pshp[3]), @intCast(pshp[4]), alloc, s, null);
+        return self.adaptiveEncode(nthwc, @intCast(pshp[3]), @intCast(pshp[4]), alloc, s, progress);
     }
 
     /// `(z - latents_mean) / latents_std` per channel, [1, 24, T, H, W].

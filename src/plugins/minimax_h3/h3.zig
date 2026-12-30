@@ -54,6 +54,7 @@ const gen_sse = @import("../../sdk/media/progress.zig");
 pub const h3v = @import("vision.zig");
 pub const audio_mod = @import("audio.zig");
 const ops = @import("../../mlx/ops.zig");
+const staged_rng = @import("staged_noise.zig");
 const qwen3_te = @import("../../sdk/blocks/text_encoders/qwen3.zig");
 const rope_blk = @import("../../sdk/blocks/dit/rope.zig");
 const timestep_blk = @import("../../sdk/blocks/dit/timestep.zig");
@@ -3827,6 +3828,7 @@ pub const RefMedia = struct {
 };
 
 pub const GenRequest = struct {
+    staged_noise: bool = false,
     driving_audio: ?mlx.mlx_array = null,
     motions: []const []const u8 = &.{},
     motion_starts: []const u32 = &.{0},
@@ -4201,6 +4203,31 @@ const LapClock = struct {
         return d / 1_000_000;
     }
 };
+
+fn stagedVideoNoise(channels: u32, t: u32, h: u32, w: u32, seed: u64, s: S) !mlx.mlx_array {
+    // One draw for the concatenated conditions precedes the video, which is drawn before packing.
+    const raw = try staged_rng.normal(&.{ 1, @intCast(channels), @intCast(t), @intCast(h), @intCast(w) }, seed, 1, s);
+    defer _ = mlx.mlx_array_free(raw);
+    return patchifyVideo(raw, s);
+}
+
+fn conditionRows(cat: mlx.mlx_array, seed: u64, use_staged: bool, s: S) !mlx.mlx_array {
+    const noise = if (use_staged)
+        try staged_rng.normal(mlx.getShape(cat), seed, 0, s)
+    else
+        try randomNormal(mlx.getShape(cat), seed, .float32, s);
+    defer _ = mlx.mlx_array_free(noise);
+    const t: f32 = @floatCast(VISUAL_COND_TIMESTEP);
+    const aug = try scalarLike(t, cat, s);
+    defer _ = mlx.mlx_array_free(aug);
+    const one_m = try scalarLike(if (use_staged) 1 - t else @floatCast(1.0 - VISUAL_COND_TIMESTEP), cat, s);
+    defer _ = mlx.mlx_array_free(one_m);
+    const ra = try mulA(cat, aug, s);
+    defer _ = mlx.mlx_array_free(ra);
+    const na = try mulA(noise, one_m, s);
+    defer _ = mlx.mlx_array_free(na);
+    return addA(ra, na, s);
+}
 
 pub fn randomNormal(shape: []const c_int, seed: u64, dt: mlx.mlx_dtype, s: S) !mlx.mlx_array {
     var key = mlx.mlx_array_new();
@@ -4582,7 +4609,10 @@ fn generateOne(
             for (req.keyframes, 0..) |kf, ki| {
                 anchors_buf[ki] = kf.anchor;
                 if (source_progress) |p| p.emit("Encoding first frame", 0, req.steps);
-                const lat = try enc.?.encodeVideoProgress(kf.pixels, req.encode_lift, allocator, s, source_progress);
+                const lat = if (req.staged_noise)
+                    try enc.?.encodeStagedAnchor(kf.pixels, ki, req.encode_lift, allocator, s, source_progress)
+                else
+                    try enc.?.encodeVideoProgress(kf.pixels, req.encode_lift, allocator, s, source_progress);
                 defer _ = mlx.mlx_array_free(lat);
                 try rows_list.append(allocator, try patchifyVideo(lat, s));
             }
@@ -4641,22 +4671,7 @@ fn generateOne(
         if (rows_list.items.len > 0) {
             const cat = if (rows_list.items.len == 1) try contig(rows_list.items[0], s) else try concat(rows_list.items, 0, s);
             defer _ = mlx.mlx_array_free(cat);
-            // Condition noise augmentation: r = aug*r + (1-aug)*noise, aug
-            // 0.999, CONSTANT for the whole generation (the reference restarts
-            // the same RNG stream every forward, which is the same thing). mlx
-            // RNG, not torch's — seeds are not portable across implementations,
-            // the same class as the initial latents.
-            const noise = try randomNormal(mlx.getShape(cat), req.seed, mlx.mlx_dtype.float32, s);
-            defer _ = mlx.mlx_array_free(noise);
-            const aug = try scalarLike(@floatCast(VISUAL_COND_TIMESTEP), cat, s);
-            defer _ = mlx.mlx_array_free(aug);
-            const one_m = try scalarLike(@floatCast(1.0 - VISUAL_COND_TIMESTEP), cat, s);
-            defer _ = mlx.mlx_array_free(one_m);
-            const ra = try mulA(cat, aug, s);
-            defer _ = mlx.mlx_array_free(ra);
-            const na2 = try mulA(noise, one_m, s);
-            defer _ = mlx.mlx_array_free(na2);
-            cond_rows = try addA(ra, na2, s);
+            cond_rows = try conditionRows(cat, req.seed, req.staged_noise, s);
             try mlx.check(mlx.mlx_array_eval(cond_rows.?));
         }
         _ = mlx.mlx_clear_cache();
@@ -4877,9 +4892,16 @@ fn generateOne(
     const n_audio_rows: c_int = @intCast(shape.audio_t * 2);
 
     const vpatch: c_int = @intCast(req.geometry.dit.videoPatchDim());
-    var video_x = try randomNormal(&[_]c_int{ n_video_rows, vpatch }, req.seed, mlx.mlx_dtype.float32, s);
+    var video_x = if (req.staged_noise)
+        try stagedVideoNoise(req.geometry.dit.latents_dim, shape.latent_t, lat_h, lat_w, req.seed, s)
+    else
+        try randomNormal(&[_]c_int{ n_video_rows, vpatch }, req.seed, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(video_x);
-    var audio_x = try randomNormal(&[_]c_int{ n_audio_rows, @intCast(req.geometry.dit.audio_latents_dim) }, req.seed +% 1, mlx.mlx_dtype.float32, s);
+    const audio_shape = [_]c_int{ n_audio_rows, @intCast(req.geometry.dit.audio_latents_dim) };
+    var audio_x = if (req.staged_noise)
+        try staged_rng.normal(&audio_shape, req.seed, 2, s)
+    else
+        try randomNormal(&audio_shape, req.seed +% 1, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(audio_x);
 
     const max_t: f64 = if (req.pdd) |p| p.max_t else 1.0;
@@ -9723,4 +9745,34 @@ test "minimax_h3 soundtrack requires complete stereo hops and finite samples bef
     const pcm = try pcm16Bytes(a, &.{ -2, 2 });
     defer a.free(pcm);
     try std.testing.expectEqualSlices(u8, &.{ 1, 128, 255, 127 }, pcm);
+}
+
+test "minimax_h3 staged MLX conditioning and first update match the Python oracle" {
+    const path = envStr("MINIMAX_H3_NOISE_FIXTURE") orelse return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    var fx = try model_mod.loadWeightsSingleFile(a, path);
+    defer fx.deinit();
+    const moments = fx.get("moments") orelse return error.MissingFixtureTensor;
+    var parts: [2]mlx.mlx_array = undefined;
+    for (&parts, 0..) |*part, i| {
+        const sample = try vae_mod.stagedPosterior(&g, moments, .anchor, i);
+        part.* = try g.adopt(try patchifyVideo(sample, s));
+    }
+    const anchors = try g.concat(&parts, 0);
+    try expectClose(anchors, fx.get("anchors") orelse return error.MissingFixtureTensor, 0.0001, s);
+    const condition = try g.adopt(try conditionRows(anchors, 37, true, s));
+    try expectClose(condition, fx.get("condition") orelse return error.MissingFixtureTensor, 0.0001, s);
+    const video = try g.adopt(try stagedVideoNoise(24, 2, 2, 2, 37, s));
+    try expectClose(video, fx.get("video") orelse return error.MissingFixtureTensor, 1e-5, s);
+    const audio = try g.adopt(try staged_rng.normal(&.{ 16, 32 }, 37, 2, s));
+    try expectClose(audio, fx.get("audio") orelse return error.MissingFixtureTensor, 1e-5, s);
+    const sigmas = try sigmaSchedule(a, 15, SIGMA_SHIFT_VIDEO);
+    defer a.free(sigmas);
+    // The DiT negates the prediction before the sampler multiplies by delta sigma.
+    const first = try g.add(video, try g.mulScalar(anchors, @floatCast(sigmas[0] - sigmas[1])));
+    try expectClose(first, fx.get("first") orelse return error.MissingFixtureTensor, 1e-5, s);
 }
