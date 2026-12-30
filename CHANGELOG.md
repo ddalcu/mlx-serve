@@ -32,6 +32,7 @@
 - **Sushi packs** now download with their optional looped-reasoning adapter.
 - **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
 - **A warm-up that a busy server cut short runs again at the next load**, instead of never.
+- **A streamed chat or `/v1/messages` reply logs how long it took**: its `<- N+M tokens streamed (Nms)` line carries the time, as a streamed `/v1/completions` reply's already did.
 - **A plugin with its own cache on several Macs** keeps the end of the last answer too, so the next turn of a chat no longer reads that answer again. When a Mac runs short of memory, kept answers leave before kept prompts.
 
 ### Before you upgrade
