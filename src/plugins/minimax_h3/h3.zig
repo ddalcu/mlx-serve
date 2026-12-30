@@ -3956,6 +3956,11 @@ pub fn audioStepFactor(turbo: bool, sigma_cur: f64, sigma_next: f64, shift_v: f6
     return (sa_n - sa_c) / timeShiftSlope(@max(sigma_cur, 1e-6), shift_v, shift_a);
 }
 
+// A fixed picture has its own audio scheduler even on a non-distilled checkpoint.
+fn audioAdvance(distilled: bool, frozen: bool, cur: f64, next: f64, video: f64, audio: f64) f64 {
+    return audioStepFactor(distilled or frozen, cur, next, video, audio);
+}
+
 /// The slope the step cache divides a forward's audio velocity by: the one that forward was scaled
 /// by, read on the unit clock.
 pub fn cachedAudioSlope(sigma: f64, max_t: f64, shift_v: f64, shift_a: f64) f64 {
@@ -5175,7 +5180,7 @@ fn generateOne(
                 _ = mlx.mlx_array_free(video_x);
                 video_x = nv;
             }
-            const da = try scalarLike(@floatCast(max_t * audioStepFactor(distilled, unit, sigmas[i + 1] / max_t, req.shift_video, req.shift_audio)), out.audio, s);
+            const da = try scalarLike(@floatCast(max_t * audioAdvance(distilled, frozen, unit, sigmas[i + 1] / max_t, req.shift_video, req.shift_audio)), out.audio, s);
             defer _ = mlx.mlx_array_free(da);
             const stepa = try mulA(out.audio, da, s);
             defer _ = mlx.mlx_array_free(stepa);
@@ -9670,5 +9675,20 @@ test "minimax_h3 video_to_audio pins only the picture in the modulation table" {
         try testing.expectEqual(1.0, ts[plan.timestepRow(l.videoSegment())].t);
         try testing.expectEqual(1.0 - sigma, ts[plan.timestepRow(l.segments[0])].t);
         try testing.expectEqual(1.0 - timeShiftSigma(sigma, 12, 3), ts[plan.timestepRow(l.audioSegment())].t);
+    }
+}
+
+test "minimax h3: frozen picture follows every interval of the independent audio clock" {
+    const a = std.testing.allocator;
+    for ([_]u32{ 2, 4, 30 }) |steps| {
+        const video = try sigmaSchedule(a, steps, 12);
+        defer a.free(video);
+        const audio = try sigmaSchedule(a, steps, 3);
+        defer a.free(audio);
+        for (0..steps) |i| {
+            const factor = audioAdvance(false, true, video[i], video[i + 1], 12, 3);
+            try testing.expectApproxEqAbs(audio[i + 1] - audio[i], factor * timeShiftSlope(video[i], 12, 3), 1e-12);
+            try testing.expectEqual(video[i + 1] - video[i], audioAdvance(false, false, video[i], video[i + 1], 12, 3));
+        }
     }
 }

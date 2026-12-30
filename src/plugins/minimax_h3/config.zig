@@ -307,7 +307,8 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
     const c = initCanvas(body.slice()) orelse return 0;
     const held = encodeHeldBytes(c.width, c.height, h3.temporalShape(c.frames).frame_count);
     const vae = dir.fileBytes("video_vae.safetensors");
-    return @max(billLoad(dir, m), vae + held + billedEncodeLift(vae, held, m));
+    const text = if (c.frozen) c.prompt_bytes * ROW_BYTES else 0;
+    return @max(billLoad(dir, m) +| text, vae + held + billedEncodeLift(vae, held, m));
 }
 
 /// The pack's file sizes a plan prices.
@@ -382,7 +383,23 @@ pub fn plan(in: PlanIn) Plan {
     };
 }
 
-const InitCanvas = struct { width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
+// Count decoded UTF-8 bytes as a conservative token bound, without copying media.
+fn promptBytes(sc: *std.json.Scanner) ?u64 {
+    var n: u64 = 0;
+    while (true) {
+        switch (sc.next() catch return null) {
+            .string => |part| return n + part.len,
+            .partial_string => |part| n += part.len,
+            .partial_string_escaped_1 => n += 1,
+            .partial_string_escaped_2 => n += 2,
+            .partial_string_escaped_3 => n += 3,
+            .partial_string_escaped_4 => n += 4,
+            else => return null,
+        }
+    }
+}
+
+const InitCanvas = struct { prompt_bytes: u64 = 0, frozen: bool = false, width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
 
 /// The canvas of a body that carries `init_video`, read without copying its frames; null without one.
 fn initCanvas(body: []const u8) ?InitCanvas {
@@ -406,6 +423,11 @@ fn initCanvas(body: []const u8) ?InitCanvas {
             }
             continue;
         }
+        if (std.mem.eql(u8, key, "prompt") and (sc.peekNextTokenType() catch return null) == .string) {
+            c.prompt_bytes = promptBytes(&sc) orelse return null;
+            continue;
+        }
+        if (std.mem.eql(u8, key, "video_to_audio")) c.frozen = (sc.peekNextTokenType() catch return null) == .true;
         if (std.mem.eql(u8, key, "init_video")) has_init = (sc.peekNextTokenType() catch return null) != .null;
         sc.skipValue() catch return null;
     }
@@ -792,4 +814,11 @@ test "h3 plan: stock 768x448 REF2VA image+video request bills user refs on singl
     const chained_rows = worstChainRows(768, 448, 124, 0, false, 2, true, &refs, true);
     try std.testing.expectEqual(single_rows + 2426, chained_rows);
     try std.testing.expectEqual(single_held, requestEncodeHeld(768, 448, 124, false, 2, true, &refs));
+}
+
+test "minimax_h3 video_to_audio prices prompt rows without counting uploaded frames" {
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{} };
+    const d = mem.packDir();
+    const body = "{\"prompt\":\"" ++ ("x" ** 32768) ++ "\",\"width\":32,\"height\":32,\"num_frames\":5,\"init_video\":{\"frames\":[]},\"video_to_audio\":true}";
+    try std.testing.expect(billRequest(&d, &.{}, .of(body)) >= 32768 * ROW_BYTES);
 }
