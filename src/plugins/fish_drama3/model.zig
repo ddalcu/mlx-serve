@@ -89,6 +89,10 @@ const KV = struct {
         if (self.v.ctx != null) _ = mlx.mlx_array_free(self.v);
     }
 
+    fn retain(self: KV, g: *Graph) KV {
+        return .{ .k = g.escape(self.k), .v = g.escape(self.v) };
+    }
+
     fn append(self: *KV, g: *Graph, k: A, v: A) !void {
         const keys = if (self.k.ctx == null) k else try g.concat(&.{ self.k, k }, 2);
         const values = if (self.v.ctx == null) v else try g.concat(&.{ self.v, v }, 2);
@@ -194,6 +198,39 @@ const Cache = struct {
     fn deinit(self: *Cache) void {
         self.base.deinit();
         for (&self.layers) |*kv| kv.deinit();
+    }
+};
+
+// Shared within one prompt plan only. All continuations begin with the same user opener,
+// including the lookahead label of the final system row.
+pub const Prefix = struct {
+    base: ?trunk.Cache.Snapshot = null,
+    layers: [13]KV = @splat(.{}),
+    oversized: bool = false,
+
+    pub fn deinit(self: *Prefix) void {
+        if (self.base) |*snap| snap.deinit();
+        for (&self.layers) |*kv| kv.deinit();
+    }
+
+    fn save(self: *Prefix, g: *Graph, cache: *const Cache) !void {
+        const bytes = @import("../../sdk/kv/cache.zig").arrayBytes;
+        var snap = try cache.base.snapshot();
+        var total = snap.kv.bytes();
+        for (snap.states) |state| total += bytes(state.conv) + bytes(state.ssm);
+        for (cache.layers) |kv| total += bytes(kv.k) + bytes(kv.v);
+        if (total > @import("config.zig").prefix_budget) {
+            snap.deinit();
+            self.oversized = true;
+            return;
+        }
+        self.base = snap;
+        for (&self.layers, cache.layers) |*dst, kv| dst.* = kv.retain(g);
+    }
+
+    fn restore(self: *const Prefix, g: *Graph, cache: *Cache) !void {
+        try cache.base.restore(&self.base.?);
+        for (&cache.layers, self.layers) |*dst, kv| dst.* = kv.retain(g);
     }
 };
 
@@ -340,14 +377,19 @@ pub const Model = struct {
         return g.concat(&codes, 1);
     }
 
-    pub fn generate(m: *Model, a: Allocator, prompt: @import("prompt.zig").Prompt, rng: *Sampler, limit: usize, sink: anytype) ![][10]i32 {
+    pub fn generate(m: *Model, a: Allocator, prompt: @import("prompt.zig").Prompt, rng: *Sampler, limit: usize, sink: anytype, prefix: ?*Prefix) ![][10]i32 {
         const rows = prompt.frames;
         const p = sink.p;
         var cache: Cache = .{ .base = try trunk.Cache.init(m.w.allocator, m.base.parsed.shell.num_hidden_layers) };
         defer cache.deinit();
         var root = Graph.init(m.w.allocator, m.base.s);
         defer root.deinit();
-        _ = try m.prefill(&root, &cache, rows, 0, prompt.system_rows, p);
+        if (prefix != null and prefix.?.base != null) {
+            try prefix.?.restore(&root, &cache);
+        } else {
+            _ = try m.prefill(&root, &cache, rows, 0, prompt.system_rows, p);
+            if (prefix) |saved| if (!saved.oversized) try saved.save(&root, &cache);
+        }
         const first = try m.prefill(&root, &cache, rows, prompt.system_rows, rows.len, p);
         const codes = try a.alloc([10]i32, limit);
         var count: usize = 0;
@@ -386,6 +428,8 @@ pub const Model = struct {
                 try sink.send(codes[sent..ready]);
                 sent = ready;
             }
+        } else {
+            @import("../../sdk/media/progress.zig").markTruncated(p);
         }
         if (count > sent) try sink.send(codes[sent..count]);
         return codes[0..count];
@@ -453,6 +497,10 @@ test "fish_drama3 teacher-forced backbone and audio heads match mlx-audio" {
     const built = try @import("prompt.zig").build(aa, &tok, &.{}, &.{}, "The garden stays open until sunset.");
     try std.testing.expectEqualSlices([11]i32, rows[0..n], built.frames);
     _ = try m.prefill(&g, &cache, built.frames, 0, built.system_rows, null);
+    var prefix: Prefix = .{};
+    defer prefix.deinit();
+    try prefix.save(&g, &cache);
+    try std.testing.expect(prefix.base != null);
     var h = try m.prefill(&g, &cache, built.frames, built.system_rows, n, null);
     var frame = rows[n - 1];
     inline for (0..4) |index| {
@@ -481,6 +529,17 @@ test "fish_drama3 teacher-forced backbone and audio heads match mlx-audio" {
         }
         frame = next;
         if (index < 3) h = try m.forward(&g, &cache.base, &.{frame});
+    }
+
+    // The first continuation must not have written into the saved backbone or tower.
+    var replay: Cache = .{ .base = try trunk.Cache.init(a, c.text_config.num_hidden_layers) };
+    defer replay.deinit();
+    try prefix.restore(&g, &replay);
+    const again = try m.prefill(&g, &replay, built.frames, built.system_rows, n, null);
+    try compare(&g, "restored hidden", again, ref.get("hidden0").?);
+    for (replay.layers, prefix.layers) |current, saved| {
+        try std.testing.expectEqual(@as(i32, @intCast(built.system_rows)), ops.shape(saved.k)[2]);
+        try std.testing.expectEqual(@as(i32, @intCast(n - 1)), ops.shape(current.k)[2]);
     }
 
     var codes: [263][10]i32 = undefined;

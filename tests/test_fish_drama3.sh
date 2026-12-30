@@ -92,7 +92,23 @@ assert samples == wav_samples(take)
 assert abs(len(raw) // 2 - round(samples * 24000 / 44100)) <= 1, (len(raw), samples)
 print("PASS: chunked 24 kHz PCM, matching SSE frames and complete 44.1 kHz WAV")
 
+with request(input=line, seed=3, max_frames=1) as res:
+    assert res.headers["X-Audio-Truncated"] == "true"
+    assert wav_samples(res.read()) == 2048
+with request(input=line, stream=True, seed=3, max_frames=1) as res:
+    final, = [event for row in res if row.startswith(b"data: {")
+              for event in [json.loads(row[6:])] if event["type"] == "complete"]
+    assert final["truncated"] is True
+print("PASS: frame limit is visible on buffered and SSE responses")
+
 for fields, needle in (
+    (dict(input="...", ref_audio=ref, ref_text=line), "input"),
+    (dict(input="<|speaker:12|> …", ref_audio=ref, ref_text=line), "input"),
+    (dict(ref_audio=base64.b64encode(take[:-2]).decode(), ref_text=line), "ref"),
+    (dict(response_format=[112, 99, 109]), "type"),
+    (dict(response_format=[112, 99, 109], stream=True), "type"),
+    (dict(response_format="pcm", stream=True, top_k="4"), "type"),
+    (dict(response_format="wav", stream=True, references=[dict(audio=ref, text=[65])]), "type"),
     (dict(voice="alloy"), "voice"),
     (dict(input="<|speaker:16|> Hello."), "speaker"),
     (dict(ref_text=line), "ref"),

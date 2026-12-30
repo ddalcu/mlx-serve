@@ -54,6 +54,20 @@ pub fn validate(s: Text) !void {
     }
 }
 
+// A clone with only punctuation can recite its reference. Cues such as [laughs] are valid.
+pub fn requireContent(s: Text) !void {
+    var it = (try std.unicode.Utf8View.init(s)).iterator();
+    while (it.i < s.len) {
+        if (speakerTag(s[it.i..])) |tag| {
+            it.i += tag.len;
+            continue;
+        }
+        const cp = it.nextCodepoint().?;
+        if (unicode.isLetter(cp) or unicode.isDigit(cp)) return;
+    }
+    return error.EmptyText;
+}
+
 fn tagged(a: Allocator, s: Text, reference: bool) !Text {
     try validate(s);
     const body = trimmed(s);
@@ -210,6 +224,7 @@ const Pieces = struct {
     a: Allocator,
     out: *List,
     text: Text,
+    budget: usize,
     start: usize = 0,
     end: usize = 0,
 
@@ -220,13 +235,13 @@ const Pieces = struct {
     }
 
     fn append(p: *Pieces, n: usize) !void {
-        if (p.end + n - p.start > limit) try p.flush();
+        if (p.end + n - p.start > p.budget) try p.flush();
         p.end += n;
     }
 
     fn freeText(p: *Pieces, s: Text, depth: u8) !void {
         if (s.len == 0) return;
-        if (depth > 0 and s.len <= limit) return p.append(s.len);
+        if (depth > 0 and s.len <= p.budget) return p.append(s.len);
         var it = std.unicode.Utf8View.initUnchecked(s).iterator();
         var cut: usize = 0;
         var prev: u21 = 0;
@@ -234,7 +249,7 @@ const Pieces = struct {
             const i = it.i;
             const cp = it.nextCodepoint().?;
             if (depth == 3) {
-                if (it.i - cut > limit) {
+                if (it.i - cut > p.budget) {
                     try p.append(i - cut);
                     cut = i;
                 }
@@ -294,9 +309,9 @@ fn protected(s: Text, ends: *const EndTags) ?usize {
     return null;
 }
 
-fn byLength(a: Allocator, out: *List, s: Text) !void {
+fn byLength(a: Allocator, out: *List, s: Text, budget: usize) !void {
     if (trimmed(s).len == 0) return;
-    if (s.len <= limit) return out.append(a, s);
+    if (s.len <= budget) return out.append(a, s);
     // An unmatched opening tag should not rescan the whole suffix for a close.
     var ends: EndTags = .empty;
     defer ends.deinit(a);
@@ -306,7 +321,7 @@ fn byLength(a: Allocator, out: *List, s: Text) !void {
         const end = std.mem.findAnyPos(u8, s, at, "<>") orelse break;
         if (s[end] == '>') try ends.put(a, s[at..end], s.len - i);
     }
-    var p: Pieces = .{ .a = a, .out = out, .text = s };
+    var p: Pieces = .{ .a = a, .out = out, .text = s, .budget = budget };
     var pos: usize = 0;
     while (std.mem.findAnyPos(u8, s, pos, "[<")) |i| {
         const n = protected(s[i..], &ends) orelse {
@@ -327,11 +342,10 @@ pub fn split(a: Allocator, text: Text) ![]const Text {
     const s = try flatten(a, text);
     var chunks: List = .empty;
     if (std.mem.find(u8, s, speaker_prefix) == null) {
-        try byLength(a, &chunks, s);
+        try byLength(a, &chunks, s, limit);
         return chunks.items;
     }
     var speakers: u16 = 0;
-    var size: usize = 0;
     var chunk: std.ArrayList(u8) = .empty;
     var parts: List = .empty;
     var tag: Text = default_speaker;
@@ -339,26 +353,24 @@ pub fn split(a: Allocator, text: Text) ![]const Text {
     while (true) {
         const end = std.mem.findPos(u8, s, pos, speaker_prefix) orelse s.len;
         parts.clearRetainingCapacity();
-        try byLength(a, &parts, s[pos..end]);
+        try byLength(a, &parts, s[pos..end], limit - tag.len - 1);
         const id = try std.fmt.parseInt(u4, tag[speaker_prefix.len .. tag.len - 2], 10);
         const mask = @as(u16, 1) << id;
         for (parts.items) |piece| {
             const n = tag.len + 1 + piece.len;
-            if (size != 0 and (size + n > limit or @popCount(speakers | mask) > 3)) {
+            if (chunk.items.len != 0 and (chunk.items.len + 1 + n > limit or @popCount(speakers | mask) > 3)) {
                 try chunks.append(a, try chunk.toOwnedSlice(a));
                 speakers = 0;
-                size = 0;
             }
-            if (size != 0) try chunk.append(a, '\n');
+            if (chunk.items.len != 0) try chunk.append(a, '\n');
             try chunk.print(a, "{s} {s}", .{ tag, piece });
-            size += n;
             speakers |= mask;
         }
         if (end == s.len) break;
         tag = speakerTag(s[end..]) orelse return error.InvalidSpeaker;
         pos = end + tag.len;
     }
-    if (size != 0) try chunks.append(a, chunk.items);
+    if (chunk.items.len != 0) try chunks.append(a, chunk.items);
     if (chunks.items.len == 0) return error.EmptyText;
     return chunks.items;
 }
@@ -408,8 +420,8 @@ test "fish_drama3 prompt preserves cue boundaries, decimals, UTF-8, and speaker 
     const word = std.mem.asBytes(&chars);
     const prefix: [295]u8 = @splat('a');
     const long = try split(a, try std.mem.concat(a, u8, &.{ "<|speaker:15|>", word }));
-    try testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ "<|speaker:15|> ", word[0..300] }), long[0]);
-    try testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ "<|speaker:15|> ", word[300..] }), long[1]);
+    try testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ "<|speaker:15|> ", word[0..285] }), long[0]);
+    try testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ "<|speaker:15|> ", word[285..] }), long[1]);
     for ([_]Text{ "[please. whisper]", "<style>say. this</style>", "<|a.b|>", "3.14159" }) |cue| {
         const parts = try split(a, try std.mem.concat(a, u8, &.{ &prefix, ". ", cue }));
         try testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ &prefix, "." }), parts[0]);
@@ -463,4 +475,30 @@ test "fish_drama3 prompt keeps long speaker directions and unicode named spans i
     try testing.expectEqualStrings(cue, chunks[1]);
     try testing.expectEqualStrings("Good night.", chunks[2]);
     try testing.expectError(error.EmptyText, split(a, "<|speaker:4|> \u{3000}"));
+}
+
+test "fish_drama3 tagged chunks charge the separator and keep protected spans intact" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const word: [136]u8 = @splat('x');
+    const first = try std.mem.concat(a, u8, &.{ "<|speaker:0|>", &word });
+    const second = try std.mem.concat(a, u8, &.{ "<|speaker:1|>", &word });
+    const both = try std.mem.concat(a, u8, &.{ first, second });
+    const exact = try split(a, both[0 .. both.len - 1]);
+    try testing.expectEqual(@as(usize, 1), exact.len);
+    try testing.expectEqual(@as(usize, 300), exact[0].len);
+    const over = try split(a, both);
+    try testing.expectEqual(@as(usize, 2), over.len);
+    const direction: [300]u8 = @splat('x');
+    const cue = try std.mem.concat(a, u8, &.{ "[", &direction, "]" });
+    const kept = try split(a, try std.mem.concat(a, u8, &.{ "<|speaker:15|>", cue }));
+    try testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ "<|speaker:15|> ", cue }), kept[0]);
+}
+
+test "fish_drama3 cloned turns require spoken content or a cue beyond the speaker tag" {
+    for ([_]Text{ "...", " …！？", "<|speaker:10|> ...", "<|speaker:0|>\n<|speaker:1|>!" }) |s|
+        try testing.expectError(error.EmptyText, requireContent(s));
+    for ([_]Text{ "[laughs]", "<|speaker:15|> [叹气]", "你好。", "…déjà", "٥" }) |s|
+        try requireContent(s);
 }

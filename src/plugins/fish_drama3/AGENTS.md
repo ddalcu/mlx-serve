@@ -7,6 +7,9 @@ Owns `fish_drama3` MLX speech packs with a Qwen3.5-MoE backbone, a temporal code
 
 - Validate the entire prompt plan before the first progress report. Reports commit HTTP headers, and an empty take can leave either history slot pointing to an older chunk.
 
+- A reusable prefix ends at the system boundary and includes the fixed first user label as lookahead. Retain the recurrent, attention and temporal caches together within a single request.
+- Tagged turns charge the speaker tag, space and joining newline against 300 UTF-8 bytes. This deliberately differs from mlx-audio at the limit. Protected cue spans stay intact.
+
 ## Parity
 
 Repeat with the mixed and BF16 packs. Set `DRAMA3_MODEL` to a local pack, `DRAMA3_FIXTURE` to a fresh scratch .safetensors path and `DRAMA3_CODEC_FIXTURE` to a scratch directory. With mlx-audio in the oracle environment:

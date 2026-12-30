@@ -3,6 +3,7 @@ const std = @import("std");
 const abi = @import("../../abi/media.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const job = @import("../../sdk/media/job.zig");
+const media_progress = @import("../../sdk/media/progress.zig");
 const wav = @import("../../sdk/media/wav.zig");
 pub const config = @import("config.zig");
 pub const plugin = config.plugin;
@@ -98,6 +99,34 @@ const Request = struct {
     ref_text: ?Text = null,
     references: []const Reference = &.{},
 
+    // Typed decoding coerces byte arrays to strings and quoted numbers to integers.
+    fn parse(temp: Allocator, bytes: Text) !Request {
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, temp, bytes, .{ .parse_numbers = false });
+        if (root != .object) return error.UnexpectedToken;
+        const fields = @typeInfo(Request).@"struct";
+        inline for (fields.field_names, fields.field_types) |name, T| {
+            if (root.object.get(name)) |value| {
+                const valid = switch (T) {
+                    Text, ?Text => value == .string,
+                    bool => value == .bool,
+                    f32 => value == .number_string,
+                    u64, usize, i32 => value == .number_string and std.json.isNumberFormattedLikeAnInteger(value.number_string),
+                    []const Reference => blk: {
+                        if (value != .array) return error.UnexpectedToken;
+                        for (value.array.items) |item| {
+                            if (item != .object) return error.UnexpectedToken;
+                            for (item.object.values()) |field| if (field != .string) return error.UnexpectedToken;
+                        }
+                        break :blk true;
+                    },
+                    else => @compileError("unhandled Drama request field"),
+                };
+                if (!valid) return error.UnexpectedToken;
+            }
+        }
+        return std.json.parseFromValueLeaky(Request, temp, root, .{});
+    }
+
     fn validate(r: Request) !void {
         if (r.input != null and r.text != null) return error.DuplicateInput;
         const input = r.input orelse r.text orelse return error.EmptyText;
@@ -112,22 +141,57 @@ const Request = struct {
     }
 };
 
-fn reference(temp: Allocator, ref: Reference) ![]f32 {
-    if (ref.text.len > 4096) return error.TranscriptTooLong;
-    if (ref.audio.len == 0) return error.InvalidReferences;
-    try prompt.validate(ref.text);
-    const bytes = job.base64Decode(temp, ref.audio) catch return error.InvalidAudio;
-    const clip = wav.decode(temp, bytes) catch return error.InvalidAudio;
-    const n = clip.pcm.len / clip.channels;
-    if (n == 0 or n > 30 * clip.sample_rate or clip.pcm.len % clip.channels != 0) return error.InvalidAudio;
-    const mono = try temp.alloc(f32, n);
+fn poll(p: ?*const abi.Progress) !void {
+    if (p) |cb| if (cb.boundary(cb.ctx)) return error.Cancelled;
+}
+
+fn downmix(clip: wav.Decoded) ![]const f32 {
+    const mono = clip.pcm[0 .. clip.pcm.len / clip.channels];
     for (mono, 0..) |*y, i| {
         var sum: f32 = 0;
         for (clip.pcm[i * clip.channels ..][0..clip.channels]) |v| sum += v;
         if (!std.math.isFinite(sum)) return error.InvalidAudio;
         y.* = sum / @as(f32, @floatFromInt(clip.channels));
     }
-    return wav.resampleSinc(temp, mono, clip.sample_rate, 44100);
+    return mono;
+}
+
+// Align each block to a whole filter period. The widest supported 384 kHz input needs 53 taps on either side.
+fn resample(temp: Allocator, mono: []const f32, rate: u32, p: ?*const abi.Progress) ![]f32 {
+    const period = rate / std.math.gcd(rate, 44100);
+    const overlap = ((64 + period - 1) / period) * period;
+    const out = try temp.alloc(f32, (mono.len * 44100 + rate - 1) / rate);
+    errdefer temp.free(out);
+    var start: usize = 0;
+    while (start < mono.len) : (start += rate) {
+        const from = start -| overlap;
+        const to = @min(start + rate + overlap, mono.len);
+        const block = try media_progress.offload(wav.resampleSinc, .{ a, mono[from..to], rate, 44100 });
+        defer a.free(block);
+        const skip = (start - from) * 44100 / rate;
+        const at = start / rate * 44100;
+        const n = @min(44100, out.len - at);
+        @memcpy(out[at..][0..n], block[skip..][0..n]);
+        try poll(p);
+    }
+    return out;
+}
+
+fn reference(temp: Allocator, ref: Reference, remaining: usize, p: ?*const abi.Progress) ![]f32 {
+    if (ref.text.len > 4096) return error.TranscriptTooLong;
+    if (ref.audio.len == 0) return error.InvalidReferences;
+    try prompt.validate(ref.text);
+    const bytes = media_progress.offload(job.base64Decode, .{ a, ref.audio }) catch return error.InvalidAudio;
+    defer a.free(bytes);
+    try poll(p);
+    const clip = media_progress.offload(wav.decodeComplete, .{ a, bytes }) catch return error.InvalidAudio;
+    defer a.free(clip.pcm);
+    try poll(p);
+    const n = clip.pcm.len / clip.channels;
+    if (n == 0 or n > 30 * clip.sample_rate or n * 44100 > remaining * clip.sample_rate) return error.InvalidAudio;
+    const mono = try media_progress.offload(downmix, .{clip});
+    try poll(p);
+    return resample(temp, mono, clip.sample_rate, p);
 }
 
 const Output = struct {
@@ -187,13 +251,13 @@ fn speak(e: *Engine, temp: Allocator, r: Request, p: *const abi.Progress) ![]u8 
     if (chunks.len > 256) return error.InputTooLong;
     const one = [_]Reference{.{ .audio = r.ref_audio orelse "", .text = r.ref_text orelse "" }};
     const refs = if (r.ref_audio != null) &one else r.references;
+    if (refs.len != 0) for (chunks) |chunk| try prompt.requireContent(chunk);
     var voices: [16]prompt.Turn = undefined;
     var clips: [16][]f32 = undefined;
     var total: usize = 0;
     for (refs, 0..) |ref, i| {
-        clips[i] = try reference(temp, ref);
+        clips[i] = try reference(temp, ref, 120 * 44100 - total, p);
         total += clips[i].len;
-        if (total > 120 * 44100) return error.InvalidAudio;
     }
     for (refs, 0..) |ref, i| voices[i] = .{ .text = ref.text, .codes = try e.dac.encode(temp, clips[i], p) };
     var sink = Output{ .p = p, .dac = &e.dac, .raw = std.mem.eql(u8, r.response_format, "pcm") };
@@ -202,13 +266,15 @@ fn speak(e: *Engine, temp: Allocator, r: Request, p: *const abi.Progress) ![]u8 
     const plan = try prompt.prepare(temp, &e.tok, voices[0..refs.len], chunks, r.max_frames, p);
     var history: [2]prompt.Completed = undefined;
     var turns: usize = 0;
+    var prefix: model.Prefix = .{};
+    defer prefix.deinit();
     var rng = model.Sampler{ .seed = r.seed, .temperature = r.temperature, .top_p = r.top_p, .top_k = r.top_k };
     for (0..chunks.len) |i| {
         var pool = std.heap.ArenaAllocator.init(a);
         defer pool.deinit();
         const built = try plan.assemble(pool.allocator(), history[0..turns], i);
         if (i == 0) p.report(p.ctx, .{}, 0, 0);
-        const codes = try e.lm.generate(temp, built, &rng, r.max_frames, &sink);
+        const codes = try e.lm.generate(temp, built, &rng, r.max_frames, &sink, if (chunks.len > 1) &prefix else null);
         if (codes.len > 0) {
             history[@min(turns, 1)] = .{ .index = i, .codes = codes };
             turns = @min(turns + 1, 2);
@@ -232,7 +298,7 @@ fn step(ptr: *anyopaque, req: *const abi.Request, p: *const abi.Progress) callco
     var pool = std.heap.ArenaAllocator.init(a);
     defer pool.deinit();
     const temp = pool.allocator();
-    const r = std.json.parseFromSliceLeaky(Request, temp, req.body.slice(), .{}) catch return .refuse(.unsupported, "fish_drama3: unknown field or invalid field type");
+    const r = media_progress.offload(Request.parse, .{ temp, req.body.slice() }) catch return .refuse(.unsupported, "fish_drama3: unknown field or invalid field type");
     e.bytes = speak(e, temp, r, p) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
         error.InvalidVoice => .refuse(.unsupported, "voice must be default, use speaker tags or reference clips"),
@@ -282,5 +348,92 @@ test "fish_drama3 serves a mono WAV and refuses unpaired references" {
 
 test "fish_drama3 names an oversized reference transcript before reading the clip" {
     const text: [4097]u8 = @splat(97);
-    try std.testing.expectError(error.TranscriptTooLong, reference(std.testing.allocator, .{ .audio = "bad", .text = &text }));
+    try std.testing.expectError(error.TranscriptTooLong, reference(std.testing.allocator, .{ .audio = "bad", .text = &text }, 120 * 44100, null));
+}
+
+test "fish_drama3 rejects JSON coercion and preserves every seed bit" {
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const temp = pool.allocator();
+    const valid = try Request.parse(temp,
+        \\{"input":"Hi","seed":18446744073709551615,"temperature":1.25,"stream":false,"references":[{"audio":"a","text":"t"}]}
+    );
+    try std.testing.expectEqual(std.math.maxInt(u64), valid.seed);
+    try std.testing.expectEqualStrings("t", valid.references[0].text);
+    for ([_]Text{
+        \\{"input":[65]}
+        ,
+        \\{"response_format":[112,99,109],"stream":true}
+        ,
+        \\{"seed":"4"}
+        ,
+        \\{"top_p":"0.8"}
+        ,
+        \\{"max_frames":1.0}
+        ,
+        \\{"stream":"true"}
+        ,
+        \\{"references":[{"text":[65],"audio":"a"}]}
+        ,
+        \\{"references":[{"text":"t","audio":[65]}]}
+        ,
+    }) |body| try std.testing.expectError(error.UnexpectedToken, Request.parse(temp, body));
+}
+
+test "fish_drama3 reference resampling matches one pass across boundaries and polls before completion" {
+    const Leave = struct {
+        fn ignore(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn cancel(_: ?*anyopaque) callconv(.c) bool {
+            return true;
+        }
+    };
+    const temp = std.testing.allocator;
+    const samples = try temp.alloc(f32, 96005);
+    defer temp.free(samples);
+    for (samples, 0..) |*sample, i| sample.* = @as(f32, @floatFromInt(i % 37)) / 37;
+    const expected = try wav.resampleSinc(temp, samples, 48000, 44100);
+    defer temp.free(expected);
+    const converted = try resample(temp, samples, 48000, null);
+    defer temp.free(converted);
+    try std.testing.expectEqualSlices(f32, expected, converted);
+    const p = abi.Progress{ .ctx = null, .report = Leave.ignore, .boundary = Leave.cancel };
+    try std.testing.expectError(error.Cancelled, resample(temp, samples, 48000, &p));
+}
+
+test "fish_drama3 restoring a voice prefix leaves codes and random draws unchanged" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const Sink = struct {
+        p: *const abi.Progress,
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+        pub fn interval(_: *@This()) usize {
+            return 32;
+        }
+        pub fn progress(_: *@This()) void {}
+        pub fn send(_: *@This(), _: []const [10]i32) !void {}
+    };
+    var pool = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer pool.deinit();
+    const temp = pool.allocator();
+    var pack = try @import("../../sdk/testing/media_pack.zig").MediaPack(@This()).open(temp);
+    defer pack.close();
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    var prefix: model.Prefix = .{};
+    defer prefix.deinit();
+    var sink: Sink = .{ .p = &.{ .ctx = null, .report = Sink.report, .boundary = Sink.boundary } };
+    var cached: model.Sampler = .{ .seed = 1 };
+    var cold = cached;
+    const refs = [_]prompt.Turn{.{ .text = "Hi", .codes = &.{.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }} }};
+    const plan = try prompt.prepare(temp, &e.tok, &refs, &.{ "Hello", "Goodbye" }, 2, null);
+    for (0..2) |i| {
+        const built = try plan.assemble(temp, &.{}, i);
+        const baseline = try e.lm.generate(temp, built, &cold, 2, &sink, null);
+        const reused = try e.lm.generate(temp, built, &cached, 2, &sink, &prefix);
+        try std.testing.expect(prefix.base != null);
+        try std.testing.expect(baseline.len != 0);
+        try std.testing.expectEqualSlices([10]i32, baseline, reused);
+        try std.testing.expectEqual(cold.seed, cached.seed);
+    }
 }

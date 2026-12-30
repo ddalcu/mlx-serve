@@ -23,9 +23,11 @@ pub fn billLoad(dir: *const abi.PackDir, _: *const abi.Machine) callconv(.c) u64
     return bill.safetensorsIn(dir, "");
 }
 
+pub const prefix_budget: u64 = 512 << 20;
+
 pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, _: abi.Str) callconv(.c) u64 {
-    // Bounded prefix and decode caches, codec windows and buffered audio.
-    return billLoad(dir, m) + (8 << 30);
+    // Appending the next turn can privatize the entire retained system prefix.
+    return billLoad(dir, m) +| (8 << 30) +| prefix_budget;
 }
 
 pub const Config = struct {
@@ -108,4 +110,13 @@ test "fish_drama3 refuses a different rotary layout and mixed MLP layers" {
         const bad = try std.mem.replaceOwned(u8, a, json, "\"text_config\":{", try std.mem.concat(a, u8, &.{ "\"text_config\":{", field }));
         try std.testing.expectError(error.InvalidDramaConfig, Config.parse(a, bad));
     }
+}
+
+test "fish_drama3 reserves the retained system prefix alongside active generation" {
+    const mem: @import("../../sdk/testing/fixture.zig").MemDir = .{ .files = &.{
+        .{ .name = "model.safetensors", .bytes = "model" },
+        .{ .name = "codec.safetensors", .bytes = "codec" },
+    } };
+    const dir = mem.packDir();
+    try std.testing.expectEqual(10 + (@as(u64, 8) << 30) + prefix_budget, billRequest(&dir, &.{}, .of("{}")));
 }
