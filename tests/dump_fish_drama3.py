@@ -43,4 +43,8 @@ model._prefill(prompt, cache, 0, system)
 hidden = model._prefill(prompt, cache, system, len(prompt))
 result["context"] = prompt
 result["conditioned"] = model.semantic_head(hidden[:, 0]).astype(mx.float32)
+# Three independent reference segments, including a transcript completed by the caller.
+bank = [(f"<|speaker:{i}|> {words}", codes[:, i:i+3])
+        for i, words in enumerate(("Ready.", "Here we are.", "Good evening."))]
+result["bank"], _ = model.build_frames(bank, [], "<|speaker:2|> [very happy, slow] Hello!")
 mx.save_safetensors(sys.argv[2], result)

@@ -15,6 +15,8 @@ struct PackUpdate: Equatable {
 struct PackSource: Codable, Equatable {
     var repo: String
     var subfolder: String? = nil
+    /// A converter may number its shards without an index or a count in the filenames.
+    var numberedShards: Int? = nil
 
     static let fileName = ".mlx-serve-source.json"
 

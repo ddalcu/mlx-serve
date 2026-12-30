@@ -390,8 +390,16 @@ class HFSearchService: ObservableObject {
                     var verified: Bool? = nil
                     if let arch = model.mediaFamilyModelType,
                        let bundle = CustomMediaModels.bundle(arch: arch, repoId: model.id) {
-                        verified = Self.mediaStructureSatisfied(
-                            markers: bundle.components[0].readyMarkers, files: entries)
+                        let component = bundle.components[0]
+                        var index: Data?
+                        if component.requiresModelWeights,
+                           let name = MediaComponent.weightIndices.first(where: { name in entries.contains { $0.path == name } }),
+                           let url = DownloadManager.hubURL("/\(model.id)/resolve/main/\(name)", environment: env),
+                           let (data, response) = try? await DownloadSession.shared.data(for: DownloadManager.hfApiRequest(url, environment: env)),
+                           (response as? HTTPURLResponse)?.statusCode == 200 {
+                            index = data
+                        }
+                        verified = Self.mediaStructureSatisfied(component: component, files: entries, index: index)
                     }
                     // Native Mistral repositories may have only params.json and no architecture tag.
                     var probedModelType: String? = nil
@@ -459,6 +467,13 @@ class HFSearchService: ObservableObject {
         // button. Once verified either way, never refetched.
         if model.isServedMediaRepo { return model.mediaStructureVerified == nil }
         return (model.estimatedSizeBytes == 0 || model.sizeIsPricedFromName) && model.isCompatible
+    }
+
+    nonisolated static func mediaStructureSatisfied(component: MediaComponent, files: [TreeFileEntry], index: Data? = nil) -> Bool {
+        guard mediaStructureSatisfied(markers: component.readyMarkers, files: files) else { return false }
+        guard component.requiresModelWeights else { return true }
+        let names = Set(files.map(\.path))
+        return component.weightsPresent(files: names, index: index, numberedShards: MediaComponent.numberedShardCount(names))
     }
 
     /// Marker check against a repo TREE: a marker names a file (exact path)

@@ -127,8 +127,10 @@ enum VoiceGenInputs {
     /// downloaded bundle on disk, or a local model discovered by `/v1/models`
     /// (including external plugins with custom directory layouts).
     static func isReady(model: AudioModelPreset, lanModel: String?,
-                        bundleReady: Bool, serverModels: [ModelInfo]) -> Bool {
-        lanModel != nil || bundleReady || ServerManager.hasLocalModel(model.id, in: serverModels)
+                        bundleReady: Bool, serverModels: [ModelInfo], managed: Bool = false) -> Bool {
+        if lanModel != nil || bundleReady { return true }
+        if managed && model.bundle.components[0].requiresModelWeights { return false }
+        return ServerManager.hasLocalModel(model.id, in: serverModels)
     }
 }
 
@@ -397,7 +399,8 @@ struct VoiceGenView: View {
             model: model,
             lanModel: lanModel,
             bundleReady: downloads.bundleReady(model.bundle),
-            serverModels: server.allModels)
+            serverModels: server.allModels,
+            managed: downloads.hasManagedWeights(model.bundle.components[0]))
     }
 
     /// Best-per-capability up front, everything else behind "Other Models", and

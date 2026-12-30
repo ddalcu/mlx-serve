@@ -266,7 +266,9 @@ curl http://localhost:8080/v1/audio/speech -H 'Content-Type: application/json' \
 - `seed` defaults to 0, `temperature` to 1 (0–2), `top_p` to 0.9 (above 0 through 1) and `top_k` to 4097 (1–4097).
   `max_frames` caps each chunk at 1–1024 frames, default 1024. A frame lasts 2048 samples. Long scripts split automatically
   and carry the first and most recent completed chunks as history. Limits are 50,000 input bytes, 256 chunks and 16,384
-  prompt rows per chunk including references and history.
+  prompt rows per chunk including references and history. Before streaming, the server checks every chunk
+  and reserves up to `max_frames` rows for each possible history turn. Reduce `max_frames` or shorten the
+  references or script if this check returns HTTP 400.
 
 ### Phonon speech
 

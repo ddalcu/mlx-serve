@@ -63,6 +63,17 @@ speech(input="<|speaker:0|> Hello!\n<|speaker:1|> [laughs] Hello again!",
        seed=3, max_frames=96)
 print("PASS: reference clip with transcript and two-speaker dialogue")
 
+# Isolate the conditioned speaker. Only the third recording changes between takes.
+third = speech(input=line, seed=5, max_frames=96)
+bank = [dict(text=f"<|speaker:{i}|> {line}", audio=base64.b64encode(clip).decode())
+        for i, clip in enumerate((take, other, third))]
+directed = dict(input="<|speaker:2|> [very happy, slow] Come back tomorrow.", max_frames=400)
+takes = [speech(**directed, references=bank, seed=seed) for seed in (3, 4, 5)]
+assert len(set(takes)) == 3
+changed = [*bank[:2], dict(bank[2], audio=ref)]
+assert speech(**directed, references=changed, seed=3) != takes[0]
+print("PASS: ordered three-speaker bank and isolated third reference at fixed seed")
+
 with request(**options, stream=True, response_format="pcm") as res:
     assert res.chunked and res.headers.get_content_type() == "audio/pcm", res.headers
     raw = res.read()
@@ -87,6 +98,8 @@ for fields, needle in (
     (dict(ref_text=line), "ref"),
     (dict(ref_audio=ref, ref_text="x" * 4097), "4096"),
     (dict(input="[" + "qz" * 20000 + "]", stream=True, response_format="pcm"), "16384"),
+    (dict(input="Hello. [" + "qz" * 20000 + "]", stream=True, response_format="pcm"), "16384"),
+    (dict(input="Hello. [" + "qz" * 20000 + "]", stream=True, response_format="wav"), "16384"),
     (dict(ref_audio=ref), "ref"),
     (dict(ref_audio="!!", ref_text=line), "ref"),
     (dict(references=[dict(audio="AAAA", text=line)]), "ref"),
@@ -101,6 +114,7 @@ for fields, needle in (
         with urllib.request.urlopen(req, timeout=60) as res:
             raise AssertionError(("unexpected success", fields.keys(), res.status))
     except urllib.error.HTTPError as e:
+        assert e.headers.get_content_type() == "application/json", e.headers
         message = json.load(e)["error"]["message"]
         assert e.code == 400 and needle in message.lower(), (e.code, message)
 print("PASS: named 400 errors")

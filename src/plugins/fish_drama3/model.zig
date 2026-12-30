@@ -497,6 +497,15 @@ test "fish_drama3 teacher-forced backbone and audio heads match mlx-audio" {
     _ = try m.prefill(&g, &fresh, clone.frames, 0, clone.system_rows, null);
     h = try m.prefill(&g, &fresh, clone.frames, clone.system_rows, clone.frames.len, null);
     try compare(&g, "conditioned", try m.head.apply(&g, h), ref.get("conditioned").?);
+    const bank = try @import("prompt.zig").build(aa, &tok, &.{
+        .{ .text = "<|speaker:0|> Ready.", .codes = codes[0..3] },
+        .{ .text = "<|speaker:1|> Here we are.", .codes = codes[1..4] },
+        .{ .text = "<|speaker:2|> Good evening.", .codes = codes[2..5] },
+    }, &.{}, "<|speaker:2|> [very happy, slow] Hello!");
+    const oracle = ref.get("bank").?;
+    try ops.eval(oracle);
+    const bank_rows: [*]const [11]i32 = @ptrCast(mlx.mlx_array_data_int32(oracle).?);
+    try std.testing.expectEqualSlices([11]i32, bank_rows[0..@intCast(ops.shape(oracle)[0])], bank.frames);
 }
 
 test "fish_drama3 rejects integer scales and unquantized packed weights" {

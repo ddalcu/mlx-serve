@@ -98,8 +98,43 @@ const Builder = struct {
     }
 };
 
-/// Uses the request arena. Each audio row begins with its semantic token followed by the ten codec indices.
-pub fn build(a: Allocator, tok: *const Tokenizer, refs: []const Turn, history: []const Turn, target: Text) !Prompt {
+// A chunk may produce no codes. Any two earlier chunks can become the pinned and latest turns.
+const Budget = struct {
+    largest: usize = 0,
+    second: usize = 0,
+
+    fn include(b: *Budget, system: usize, target: usize, close: usize, max_frames: usize) !void {
+        if (system + target + b.largest + b.second > 16384) return error.PromptTooLong;
+        const turn = target + max_frames + close;
+        b.second = @max(b.second, @min(turn, b.largest));
+        b.largest = @max(b.largest, turn);
+    }
+};
+
+const Rows = []const [11]i32;
+pub const Completed = struct { index: usize, codes: []const [10]i32 };
+
+pub const Plan = struct {
+    tok: *const Tokenizer,
+    system: Rows,
+    turns: []Rows,
+    close: Rows,
+
+    pub fn assemble(plan: Plan, a: Allocator, history: []const Completed, index: usize) !Prompt {
+        var b: Builder = .{ .a = a, .tok = plan.tok };
+        try b.rows.appendSlice(a, plan.system);
+        for (history) |turn| {
+            try b.rows.appendSlice(a, plan.turns[turn.index]);
+            try b.audio(turn.codes);
+            try b.rows.appendSlice(a, plan.close);
+        }
+        try b.rows.appendSlice(a, plan.turns[index]);
+        return .{ .frames = b.rows.items, .system_rows = plan.system.len };
+    }
+};
+
+/// Tokenize every segment once before the first progress report commits stream headers.
+pub fn prepare(a: Allocator, tok: *const Tokenizer, refs: []const Turn, chunks: []const Text, max_frames: usize, progress: ?*const @import("../../abi/media.zig").Progress) !Plan {
     var b: Builder = .{ .a = a, .tok = tok };
     try b.text("<|im_start|>system\n");
     try b.text(if (refs.len == 0) "convert the provided text to speech" else "convert the provided text to speech reference to the following:");
@@ -108,14 +143,35 @@ pub fn build(a: Allocator, tok: *const Tokenizer, refs: []const Turn, history: [
         try b.audio(ref.codes);
     }
     try b.text("<|im_end|>\n");
-    const system_rows = b.rows.items.len;
-    for (history) |turn| {
-        try b.turn(turn.text);
-        try b.audio(turn.codes);
-        try b.text("<|im_end|>\n");
+    const system = b.rows.items;
+    b.rows = .empty;
+    try b.text("<|im_end|>\n");
+    const close = b.rows.items;
+    const turns = try a.alloc(Rows, chunks.len);
+    var budget: Budget = .{};
+    for (chunks, turns) |text, *rows| {
+        b.rows = .empty;
+        try b.turn(text);
+        rows.* = b.rows.items;
+        try budget.include(system.len, rows.len, close.len, max_frames);
+        if (progress) |p| if (p.boundary(p.ctx)) return error.Cancelled;
     }
-    try b.turn(target);
-    return .{ .frames = b.rows.items, .system_rows = system_rows };
+    return .{ .tok = tok, .system = system, .turns = turns, .close = close };
+}
+
+/// Build a single teacher-forced prompt for the parity fixtures.
+pub fn build(a: Allocator, tok: *const Tokenizer, refs: []const Turn, history: []const Turn, target: Text) !Prompt {
+    const chunks = try a.alloc(Text, history.len + 1);
+    const prior = try a.alloc(Completed, history.len);
+    var max_frames: usize = 0;
+    for (history, 0..) |turn, i| {
+        chunks[i] = turn.text;
+        prior[i] = .{ .index = i, .codes = turn.codes };
+        max_frames = @max(max_frames, turn.codes.len);
+    }
+    chunks[history.len] = target;
+    const plan = try prepare(a, tok, refs, chunks, max_frames, null);
+    return plan.assemble(a, prior, history.len);
 }
 
 fn flatten(a: Allocator, s: Text) !Text {
@@ -317,6 +373,18 @@ pub fn tinyTokenizer(a: Allocator) !Text {
 }
 
 const testing = std.testing;
+
+test "fish_drama3 preflight reserves both nonempty turns even across skipped chunks" {
+    var budget = Budget{};
+    try budget.include(100, 400, 2, 1024);
+    try budget.include(100, 5000, 2, 1024);
+    try budget.include(100, 1, 2, 1024);
+    // A silent middle chunk leaves the two larger turns in history.
+    const room = 16384 - 100 - (400 + 5000 + 2 * (2 + 1024));
+    var exact = budget;
+    try exact.include(100, room, 2, 1024);
+    try testing.expectError(error.PromptTooLong, budget.include(100, room + 1, 2, 1024));
+}
 
 test "fish_drama3 prompt rejects role injection and noncanonical speaker numbers" {
     try validate("<|speaker:15|>[laughs] Hey!");

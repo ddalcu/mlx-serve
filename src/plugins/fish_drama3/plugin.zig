@@ -199,18 +199,18 @@ fn speak(e: *Engine, temp: Allocator, r: Request, p: *const abi.Progress) ![]u8 
     var sink = Output{ .p = p, .dac = &e.dac, .raw = std.mem.eql(u8, r.response_format, "pcm") };
     defer sink.stream.deinit();
     defer sink.samples.deinit(a);
-    var history: [2]prompt.Turn = undefined;
+    const plan = try prompt.prepare(temp, &e.tok, voices[0..refs.len], chunks, r.max_frames, p);
+    var history: [2]prompt.Completed = undefined;
     var turns: usize = 0;
     var rng = model.Sampler{ .seed = r.seed, .temperature = r.temperature, .top_p = r.top_p, .top_k = r.top_k };
-    for (chunks, 0..) |chunk, i| {
+    for (0..chunks.len) |i| {
         var pool = std.heap.ArenaAllocator.init(a);
         defer pool.deinit();
-        const built = try prompt.build(pool.allocator(), &e.tok, voices[0..refs.len], history[0..turns], chunk);
-        if (built.frames.len > 16384) return error.PromptTooLong;
+        const built = try plan.assemble(pool.allocator(), history[0..turns], i);
         if (i == 0) p.report(p.ctx, .{}, 0, 0);
         const codes = try e.lm.generate(temp, built, &rng, r.max_frames, &sink);
         if (codes.len > 0) {
-            history[@min(turns, 1)] = .{ .text = chunk, .codes = codes };
+            history[@min(turns, 1)] = .{ .index = i, .codes = codes };
             turns = @min(turns + 1, 2);
         }
     }

@@ -402,6 +402,13 @@ class DownloadManager: ObservableObject {
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         guard let mt = cfg?["model_type"] as? String ?? markerModelType(inDir: dir),
               let marker = requiredMediaMarker(modelType: mt) else { return true }
+        if mt == "fish_drama3" {
+            let path = URL(fileURLWithPath: dir)
+            let repo = PackSource.read(dir: dir)?.repo ?? path.deletingLastPathComponent().lastPathComponent + "/" + path.lastPathComponent
+            guard let component = CustomMediaModels.bundle(arch: mt, repoId: repo)?.components.first else { return false }
+            return component.readyMarkers.allSatisfy { fm.fileExists(atPath: path.appendingPathComponent($0).path) }
+                && component.weightsOnDisk(in: dir)
+        }
         return fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker))
     }
 
@@ -911,7 +918,12 @@ class DownloadManager: ObservableObject {
             }
             try FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
             // Written first, so an interrupted folder still names what it is a download of.
-            if destDirOverride == nil { PackSource(repo: repoId, subfolder: selection.subfolder).write(dir: destDir) }
+            if destDirOverride == nil {
+                let paths = Set(neededFiles.map { selection.localPath(forRemote: $0.0) })
+                let count = indexFile == nil && paths.contains("codec.safetensors")
+                    ? MediaComponent.numberedShardCount(paths) : nil
+                PackSource(repo: repoId, subfolder: selection.subfolder, numberedShards: count).write(dir: destDir)
+            }
 
             let totalSize = neededFiles.reduce(Int64(0)) { $0 + $1.1 }
             let remainingSize = Self.remainingBytesToDownload(
@@ -1533,8 +1545,14 @@ class DownloadManager: ObservableObject {
     private var readyCache: [String: (ready: Bool, at: Date)] = [:]
     private static let readyCacheSeconds: TimeInterval = 3
 
+    func hasManagedWeights(_ comp: MediaComponent) -> Bool {
+        comp.requiresModelWeights && remembered("managed|" + comp.repo) {
+            existingModelDir(for: comp.repo) != nil
+        }
+    }
+
     func componentReady(_ comp: MediaComponent) -> Bool {
-        remembered(comp.repo + "|" + comp.readyMarkers.joined(separator: ",")) {
+        remembered(comp.repo + "|" + String(comp.requiresModelWeights) + "|" + comp.readyMarkers.joined(separator: ",")) {
             Self.componentReady(comp, roots: readRoots)
         }
     }
@@ -1571,6 +1589,7 @@ class DownloadManager: ObservableObject {
         if comp.readyMarkers.contains("model.safetensors.index.json"), missingIndexedShards(inDir: dir) != false {
             return false
         }
+        if comp.requiresModelWeights { return comp.weightsOnDisk(in: dir) }
         return hasSafetensorsRecursive(dir)
     }
 
