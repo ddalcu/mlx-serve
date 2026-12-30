@@ -4672,7 +4672,7 @@ fn generateOne(
                     p.emit("Encoding history", 0, 0);
                     if (p.boundary()) return error.Cancelled;
                 }
-                const lat = try enc.?.encodeHistory(px, req.encode_lift, allocator, s, progress);
+                const lat = try enc.?.encodeHistory(px, req.encode_lift, allocator, s, progress, req.staged_noise);
                 defer _ = mlx.mlx_array_free(lat);
                 try rows_list.ensureUnusedCapacity(allocator, 1);
                 rows_list.appendAssumeCapacity(try patchifyVideo(lat, s));
@@ -4683,7 +4683,7 @@ fn generateOne(
             for (req.keyframes, 0..) |kf, ki| {
                 anchors_buf[ki] = kf.anchor;
                 const lat = if (req.staged_noise)
-                    try enc.?.encodeStagedAnchor(kf.pixels, ki, req.encode_lift, allocator, s)
+                    try enc.?.encodeStagedAnchor(kf.pixels, ki, req.encode_lift, allocator, s, progress)
                 else
                     try enc.?.encodeImage(kf.pixels, req.encode_lift, allocator, s);
                 defer _ = mlx.mlx_array_free(lat);
@@ -9922,6 +9922,10 @@ test "minimax_h3 staged MLX conditioning and first update match the Python oracl
     }
     const anchors = try g.concat(&parts, 0);
     try expectClose(anchors, fx.get("anchors") orelse return error.MissingFixtureTensor, 0.0001, s);
+    const clip = try g.concat(&.{ moments, moments, moments, moments, moments }, 2);
+    const history = try @import("vae.zig").stagedPosterior(&g, clip, .history, 0);
+    const packed_history = try g.adopt(try patchifyVideo(history, s));
+    try expectClose(packed_history, fx.get("history") orelse return error.MissingFixtureTensor, 0.0001, s);
     const condition = try g.adopt(try conditionRows(anchors, 37, true, s));
     try expectClose(condition, fx.get("condition") orelse return error.MissingFixtureTensor, 0.0001, s);
     const video = try g.adopt(try stagedVideoNoise(24, 2, 2, 2, 37, s));

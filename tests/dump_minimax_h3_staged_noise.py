@@ -12,6 +12,8 @@ import sys
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
+from minimax_h3_mlx.conditioning import encode_video_rows
 from PIL import Image
 from minimax_h3_mlx.packing import KEYFRAME_NOISE_AUG, patchify_video_latents
 from minimax_h3_mlx.pipeline import encode_keyframe_rows
@@ -28,6 +30,8 @@ def dump(path):
         _encode_clip=lambda _: moments,
     )
     anchors = encode_keyframe_rows(vae, [Image.new("RGB", (32, 32))] * 2, 32, 32, patch)
+    vae._encode_clip = lambda _: mx.repeat(moments, 5, axis=1)
+    history = encode_video_rows(vae, np.zeros((17, 32, 32, 3), np.uint8), patch, sample=True)
     sched = MiniMaxH3Scheduler(shift=12)
     sched.set_timesteps(16)
     mx.random.seed(37)
@@ -37,7 +41,7 @@ def dump(path):
     first = sched.step(anchors, float(sched.timesteps[0].item()), video)
     mx.save_safetensors(path, dict(moments=moments.transpose(0, 4, 1, 2, 3),
                                    anchors=anchors, condition=condition, video=video,
-                                   audio=audio, first=first))
+                                   audio=audio, first=first, history=history))
 
 
 if __name__ == "__main__":

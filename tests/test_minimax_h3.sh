@@ -356,6 +356,14 @@ with post(num_frames=22, chain_windows=2, chain_total_frames=42, last_frame_imag
 assert continued["frames"] == 42 and base64.b64decode(continued["audio_data"]) == track
 assert b"chain history: 17 frames, 30 stereo hops" in log.read_bytes()[before:]
 print("PASS: recorded handoff carries video and audio history")
+
+with post(num_frames=22, chain_windows=2, chain_total_frames=42, last_frame_image=None,
+          driving_audio=recording(track), driving_mlx_noise=True) as r:
+    assert r.status == 200, (r.status, r.read(512))
+    trial = json.load(r)
+assert trial["frames"] == 42 and base64.b64decode(trial["audio_data"]) == track
+assert trial["data"] != continued["data"]
+print("PASS: staged posterior and noise preserve the master through a recorded join")
 PY
 [ $? -eq 0 ] || rc=1
 python3 -c "import json,sys;json.dump({'prompt':'a static abstract scene of two solid color fields','num_frames':5,'width':256,'height':256,'steps':12,'seed':3,'fast':False,'first_frame_image':sys.argv[1]}, open('/tmp/test_h3_fl2va_req.json','w'))" "$B64"

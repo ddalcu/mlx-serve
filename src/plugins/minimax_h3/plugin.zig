@@ -2045,3 +2045,35 @@ test "minimax_h3 driving_audio: sinc attenuates aliases without changing the mux
         }
     }
 }
+
+test "minimax_h3 driving_audio: sinc impulses land in both overlapping windows and the carried history" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const shape = h3.temporalShape(124);
+    for ([_]u32{ 2, 3 }) |n| {
+        const samples = try a.alloc(f32, n * 240000);
+        @memset(samples, 0);
+        for (1..n) |i| samples[i * 246000] = 1;
+        const bytes = try wav.encodePcm16Mono(a, samples, 48000);
+        const enc = std.base64.standard.Encoder;
+        const data = enc.encode(try a.alloc(u8, enc.calcSize(bytes.len)), bytes);
+        const drive = try drivingTrack(data, n * 120, n * 120, true);
+        defer drive.deinit();
+        try testing.expectEqual(n * 160000 * 4, drive.pcm.len);
+        for (1..n) |i| {
+            const prev = try drive.window(@intCast(i - 1), shape);
+            defer _ = mlx.mlx_array_free(prev);
+            const next = try drive.window(@intCast(i), shape);
+            defer _ = mlx.mlx_array_free(next);
+            const history = try drive.history(@intCast(i), shape);
+            defer _ = mlx.mlx_array_free(history);
+            for (0..2) |ch| {
+                const x = mlx.mlx_array_data_float32(next).?[ch * 165600];
+                try testing.expect(x > 0.6);
+                try testing.expectEqual(x, mlx.mlx_array_data_float32(prev).?[ch * 165600 + 164000]);
+                try testing.expectEqual(x, mlx.mlx_array_data_float32(history).?[ch * 24000 + 22667]);
+            }
+        }
+    }
+}

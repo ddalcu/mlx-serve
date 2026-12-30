@@ -1912,7 +1912,7 @@ pub const Encoder = struct {
         defer _ = mlx.mlx_array_free(nthwc);
 
         const moments = if (pt == 1)
-            try self.adaptiveEncode(nthwc, ph, pw, alloc, s)
+            try self.adaptiveEncode(nthwc, ph, pw, alloc, s, null)
         else
             try self.encodeTemporal(nthwc, pt, ph, pw, alloc, s);
         defer _ = mlx.mlx_array_free(moments);
@@ -1924,7 +1924,7 @@ pub const Encoder = struct {
     }
 
     /// A complete history clip keeps all five latents. Only padded target windows drop the tail.
-    pub fn encodeHistory(self: *const Encoder, pixels: mlx.mlx_array, pool_lift: u64, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
+    pub fn encodeHistory(self: *const Encoder, pixels: mlx.mlx_array, pool_lift: u64, alloc: std.mem.Allocator, s: S, progress: ?Progress, staged: bool) !mlx.mlx_array {
         const lift = pool.Cap.raise(pool_lift);
         defer lift.restore();
         var g = ops.Graph.init(alloc, s);
@@ -1937,15 +1937,16 @@ pub const Encoder = struct {
         else
             try self.encodeTiled(x, alloc, s, progress));
         if (mlx.getShape(moments)[2] != TOKENS_CHUNK_SIZE) return error.RefLatentDepthMismatch;
-        return self.normalize(try samplePosterior(&g, moments, 42), s);
+        const latents = if (staged) try stagedPosterior(&g, moments, .history, 0) else try samplePosterior(&g, moments, 42);
+        return self.normalize(latents, s);
     }
 
-    pub fn encodeStagedAnchor(self: *const Encoder, pixels: mlx.mlx_array, index: usize, pool_lift: u64, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+    pub fn encodeStagedAnchor(self: *const Encoder, pixels: mlx.mlx_array, index: usize, pool_lift: u64, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
         const lift = pool.Cap.raise(pool_lift);
         defer lift.restore();
         var g = ops.Graph.init(alloc, s);
         defer g.deinit();
-        const moments = try g.adopt(try self.imageMoments(pixels, alloc, s));
+        const moments = try g.adopt(try self.imageMomentsProgress(pixels, alloc, s, progress));
         return self.normalize(try stagedPosterior(&g, moments, .anchor, index), s);
     }
 
@@ -1962,11 +1963,15 @@ pub const Encoder = struct {
     /// One image's posterior moments (`pixels` [1,3,1,H,W] in [-1, 1]) -> [1, 48, 1, H/16, W/16] f32: mean, then
     /// log-variance, un-normalized — for a caller that samples the posterior instead of taking its mean.
     pub fn imageMoments(self: *const Encoder, pixels: mlx.mlx_array, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+        return self.imageMomentsProgress(pixels, alloc, s, null);
+    }
+
+    fn imageMomentsProgress(self: *const Encoder, pixels: mlx.mlx_array, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
         const pshp = mlx.getShape(pixels);
         if (pshp[2] != 1) return error.NotAnImage;
         const nthwc = try encoderInput(pixels, s);
         defer _ = mlx.mlx_array_free(nthwc);
-        return self.adaptiveEncode(nthwc, @intCast(pshp[3]), @intCast(pshp[4]), alloc, s);
+        return self.adaptiveEncode(nthwc, @intCast(pshp[3]), @intCast(pshp[4]), alloc, s, progress);
     }
 
     /// `(z - latents_mean) / latents_std` per channel, [1, 24, T, H, W].
@@ -2007,9 +2012,12 @@ pub const Encoder = struct {
     }
 
     /// Single pass or spatially tiled, per the reference's `_adaptive_encode`.
-    fn adaptiveEncode(self: *const Encoder, x: mlx.mlx_array, ph: u32, pw: u32, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
-        if (fitsSingleTile(ph) and fitsSingleTile(pw)) return self.encodeMoments(x, s);
-        return self.encodeTiled(x, alloc, s, null);
+    fn adaptiveEncode(self: *const Encoder, x: mlx.mlx_array, ph: u32, pw: u32, alloc: std.mem.Allocator, s: S, progress: ?Progress) !mlx.mlx_array {
+        if (!fitsSingleTile(ph) or !fitsSingleTile(pw)) return self.encodeTiled(x, alloc, s, progress);
+        const moments = try self.encodeMoments(x, s);
+        errdefer _ = mlx.mlx_array_free(moments);
+        if (progress) |p| if (p.boundary()) return error.Cancelled;
+        return moments;
     }
 
     /// The reference's `encode_temporal`. The 17-frame clip is what the VAE was
@@ -2046,7 +2054,7 @@ pub const Encoder = struct {
             const lo: c_int = @intCast(i * CLIP_LENGTH);
             const clip = try sliceAxis(padded, 1, lo, lo + @as(c_int, @intCast(CLIP_LENGTH)), s);
             defer _ = mlx.mlx_array_free(clip);
-            outs[i] = try self.adaptiveEncode(clip, ph, pw, alloc, s);
+            outs[i] = try self.adaptiveEncode(clip, ph, pw, alloc, s, null);
             built += 1;
         }
         const cat = if (chunks == 1) try contig(outs[0], s) else try concat(outs, 2, s);
