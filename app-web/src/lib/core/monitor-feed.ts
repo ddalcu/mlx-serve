@@ -12,6 +12,8 @@ const GAUGES = [
   "process_start_time_seconds",
   "generation_tokens_live",
   "prefill_tokens_live",
+  "prefill_tokens_forwarded",
+  "live_sampled_ms",
   "prefill_tokens_expected",
   "requests_prefilling",
   "mlx_active_bytes",

@@ -130,9 +130,9 @@ export class MonitorWorkspace {
     const reset = !!last && resetBetween(last, sample);
     if (reset || (last && now - last.t > 300000)) this.#live = [];
     const rates = liveRates(this.#live, feed, now);
-    this.#live.push({ t: now, live: rates.live, pre: rates.pre, req: feed.counters.requests_success_total ?? null });
+    this.#live.push({ t: now, at: feed.gauges.live_sampled_ms ?? null, live: rates.live, pre: rates.pre, req: feed.counters.requests_success_total ?? null });
     this.#live = this.#live.filter((s) => now - s.t <= 120000);
-    this.liveChart = [...this.liveChart, { t: sample.t, decode: rates.decode, prefill: rates.prefill }].filter((s) => now - s.t <= 60000);
+    this.liveChart = [...this.liveChart, { t: sample.t, decode: rates.decode, prefill: rates.prefill }].filter((s) => now - s.t <= 64000);
     this.doc = mergeDocs({ ...this.doc, rows: trackRequests(this.doc.rows, feed.sessions, now, reset) }, { samples: [sample], rows: [] }, now);
     this.rates = rates;
     this.feed = feed;

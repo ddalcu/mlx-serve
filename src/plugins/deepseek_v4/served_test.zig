@@ -302,6 +302,8 @@ test "deepseek_v41 served: a prefill admitted at a chunk boundary leaves the out
     try testing.expectEqual(@as(u64, 1), h.sch.requests_prefilling.load(.monotonic));
     try testing.expectEqual(@as(u64, 4096), h.sch.inflight_prefill_tokens.load(.monotonic));
     try testing.expectEqual(@as(u64, 8192), h.sch.inflight_prefill_expected.load(.monotonic));
+    // What the guest read is counted beside the outer prefill's progress.
+    try testing.expectEqual(@as(u64, 4096 + 8), metrics_mod.forwardedPrefillTokens(&m, &h.sch.inflight_prefill_tokens));
 }
 
 test "deepseek_v41 served: an ablated request restores and commits only entries of its own profile and strength" {

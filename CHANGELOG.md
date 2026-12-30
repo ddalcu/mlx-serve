@@ -33,6 +33,7 @@
 - **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
 - **A warm-up that a busy server cut short runs again at the next load**, instead of never.
 - **A streamed chat or `/v1/messages` reply logs how long it took**: its `<- N+M tokens streamed (Nms)` line carries the time, as a streamed `/v1/completions` reply's already did.
+- **The Monitoring page shows prompt speed for prompts read in one go** instead of 0 tok/s, and its live charts no longer break up when one update comes late.
 
 ### Before you upgrade
 

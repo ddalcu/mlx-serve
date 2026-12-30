@@ -518,10 +518,10 @@ pub fn serve(
     mlx_engine.api().install_admission_hooks(true);
     defer mlx_engine.api().install_admission_hooks(false);
 
-    // Gauge sampler: samples instantaneous system + queue state every 2 s and
-    // writes the metrics gauges. Only runs when --metrics is on. Trivial cost
-    // (a few non-blocking syscalls + one brief queue_mu lock per 2 s); never on
-    // the per-token decode path.
+    // Gauge sampler: writes the metrics gauges, the live ones every second and
+    // the system state every 2 s. Only runs when --metrics is on. Trivial cost
+    // (one brief queue_mu lock a second, a few non-blocking syscalls per 2 s);
+    // never on the per-token decode path.
     // LIFO defer ordering: `stop` is registered AFTER `join` so it runs FIRST
     // (setting the flag), letting the thread exit before join() blocks. Do NOT
     // gate on scheduler.shutdown here — deinit() (which sets that flag) is the
@@ -818,12 +818,9 @@ const GaugeSamplerCtx = struct {
     stop: *std.atomic.Value(bool),
 };
 
-/// Sample instantaneous system/queue state into the gauges. Non-blocking
-/// syscalls plus a brief scheduler-counter lock. Called by the sampler thread.
-/// The live-token gauge reads the scheduler's `inflight_generated_tokens`
-/// aggregate (published once per decode tick) — it NEVER touches per-slot
-/// fields off-thread, so the inference path stays lock-free per token.
-fn sampleGauges(ctx: GaugeSamplerCtx) void {
+/// Sample instantaneous system state into the gauges: non-blocking syscalls and the memory owners' published bytes.
+/// Called by the sampler thread.
+fn sampleSystemGauges(ctx: GaugeSamplerCtx) void {
     // System gauges (non-blocking syscalls).
     ctx.metrics.gpu_utilization_pct.set(@as(u64, metrics.getGpuPct()));
     ctx.metrics.memory_mb.set(@as(u64, metrics.getAppMemFootprintMb()));
@@ -852,7 +849,12 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
     ctx.metrics.ane_layers.set(eg.ane_layers);
     // qwen4 n-gram table warm (F8) — same lock-free published-atomic pattern.
     ctx.metrics.ngram_warm_bytes.set(eg.ngram_warm_bytes);
+}
 
+/// Sample the queue depth and the live token gauges: a brief scheduler-counter lock and atomics the inference
+/// thread publishes, no syscall. It NEVER touches per-slot fields off-thread, so the inference path stays
+/// lock-free per token.
+fn sampleLiveGauges(ctx: GaugeSamplerCtx) void {
     // Request queue depth — brief lock to read two scheduler counters only.
     ctx.scheduler.queue_mu.lockUncancelable(ctx.scheduler.io);
     const running = @as(u64, ctx.scheduler.in_flight);
@@ -874,6 +876,7 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
     // Requests on the engines beside MLX count apart: the GPU's prefill stores its absolute progress.
     ctx.metrics.prefill_tokens_live.set(ctx.scheduler.inflight_prefill_tokens.load(.monotonic) + ctx.scheduler.engine_gauges.prefill_done.load(.monotonic));
     ctx.metrics.prefill_tokens_expected.set(ctx.scheduler.inflight_prefill_expected.load(.monotonic) + ctx.scheduler.engine_gauges.prefill_todo.load(.monotonic));
+    ctx.metrics.prefill_tokens_forwarded.set(instr.forwardedPrefillTokens(ctx.metrics, &ctx.scheduler.inflight_prefill_tokens));
     ctx.metrics.requests_prefilling.set(ctx.scheduler.requests_prefilling.load(.monotonic) + ctx.scheduler.engine_gauges.prefilling.load(.monotonic));
     ctx.metrics.live_sampled_ms.set(@intCast(crt.monotonicMs()));
 }
@@ -941,21 +944,18 @@ fn idleEvictLoop(ctx: IdleEvictCtx) void {
 }
 
 fn gaugeSamplerLoop(ctx: GaugeSamplerCtx) void {
-    // Wake every 500 ms to check the stop flag; sample system state once per
-    // 2-second interval. The 2 s cadence is what makes generation_tokens_live a
-    // real-time tok/s source — the panel windows over a few of these samples.
+    // Wake every 500 ms to check the stop flag. The live gauges follow the dashboard's one poll a second; the
+    // system state costs syscalls and moves slowly.
     // `crt.sleepMs`: this thread has no Io handle.
-    const SAMPLE_INTERVAL_TICKS: u64 = 4; // 4 × 500 ms = 2 s
-    // Sample once immediately so the panel / Grafana show real values from the
+    const LIVE_TICKS: u64 = 2; // 1 s
+    const SYSTEM_TICKS: u64 = 4; // 2 s
+    // Tick 0 samples both, so the panel / Grafana show real values from the
     // first scrape instead of zeros for the first interval.
-    sampleGauges(ctx);
     var tick: u64 = 0;
-    while (!ctx.stop.load(.monotonic)) {
+    while (!ctx.stop.load(.monotonic)) : (tick += 1) {
+        if (tick % SYSTEM_TICKS == 0) sampleSystemGauges(ctx);
+        if (tick % LIVE_TICKS == 0) sampleLiveGauges(ctx);
         crt.sleepMs(500);
-        tick += 1;
-        if (tick < SAMPLE_INTERVAL_TICKS) continue;
-        tick = 0;
-        sampleGauges(ctx);
     }
 }
 

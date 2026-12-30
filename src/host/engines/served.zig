@@ -184,6 +184,8 @@ pub const Served = struct {
     progress: *load_progress.Progress,
     gauges: *Gauges,
     metrics: ?*metrics_mod.Metrics,
+    /// It has reported a prefill's progress; one that never does is counted when a prompt is read (`onEvent`).
+    reports_prefill: std.atomic.Value(bool) = .init(false),
 
     pub const Spec = struct {
         model_dir: []const u8,
@@ -358,13 +360,33 @@ fn hostProgress(ctx: *anyopaque, what: abi.Progress, n: i64) callconv(.c) void {
         .load_done => s.progress.add(delta),
         .load_slow => s.progress.compiling.store(true, .monotonic),
         .prefill_todo => _ = s.gauges.prefill_todo.fetchAdd(delta, .monotonic),
-        .prefill_done => _ = s.gauges.prefill_done.fetchAdd(delta, .monotonic),
+        .prefill_done => {
+            _ = s.gauges.prefill_done.fetchAdd(delta, .monotonic);
+            // What an engine takes back when a prefill ends was read all the same.
+            if (n > 0) if (s.metrics) |m| {
+                s.reports_prefill.store(true, .monotonic);
+                m.prefillEnded(null, delta);
+            };
+        },
     }
 }
 
 // ── tests ──
 
 const testing = std.testing;
+
+test "an engine's prefill progress counts as read, and stays read when the engine takes it back" {
+    var m = metrics_mod.Metrics.init();
+    var gauges: Gauges = .{};
+    var s: Served = undefined;
+    s.gauges = &gauges;
+    s.metrics = &m;
+    s.reports_prefill = .init(false);
+    for ([_]i64{ 512, 88, -600, 40 }) |n| hostProgress(&s, .prefill_done, n);
+    try testing.expectEqual(@as(u64, 40), gauges.prefill_done.load(.monotonic));
+    try testing.expectEqual(@as(u64, 640), m.prefill_tokens_ended.load());
+    try testing.expect(s.reports_prefill.load(.monotonic));
+}
 
 test "aneWanted: the model's setting wins over --ane" {
     const Cfg = struct { ane_override: ?bool };

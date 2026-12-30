@@ -97,9 +97,10 @@ describe("MonitorWorkspace", () => {
 
   it("polls a server that has metrics and shows its models", async () => {
     const api = mockApi();
-    api.state.metrics = { counters: { requests_success_total: 3 }, gauges: { requests_running: 0 }, sessions: [] };
+    api.state.metrics = { counters: { requests_success_total: 3 }, gauges: { requests_running: 0, prefill_tokens_forwarded: 8, live_sampled_ms: 5 }, sessions: [] };
     ui = await mountApp({ api });
     await vi.waitFor(() => expect(home().feed?.counters.requests_success_total).toBe(3));
+    expect(home().feed?.gauges).toMatchObject({ prefill_tokens_forwarded: 8, live_sampled_ms: 5 });
     expect(home().status).toBe("");
     await vi.waitFor(() => expect(home().models?.map((m) => m.id)).toEqual(["m/chat", "m/other"]));
   });

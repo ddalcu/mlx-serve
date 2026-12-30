@@ -348,12 +348,13 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     }
     // The progress gauges are the outer prefill's while a request admitted at its boundary runs.
     const publish_progress = observe and sch.boundary_depth == 0;
-    defer if (observe) {
+    defer if (sch.metrics) |m| {
         _ = sch.requests_prefilling.fetchSub(1, .monotonic);
-        if (publish_progress) {
-            sch.inflight_prefill_tokens.store(0, .monotonic);
-            sch.inflight_prefill_expected.store(0, .monotonic);
-        }
+        m.prefillEnded(
+            if (publish_progress) &sch.inflight_prefill_tokens else null,
+            if (slot.state == .decoding) slot.prompt_tokens - slot.cached_tokens else null,
+        );
+        if (publish_progress) sch.inflight_prefill_expected.store(0, .monotonic);
     };
 
     const sampling = slot.sampling;
@@ -1314,7 +1315,14 @@ test "a prompt takes the room of another model's old prompts, the oldest first, 
             try testing.expect(t.model[1].state == .ready);
             _ = scheduler_mod.loop.drainSideQueues(&t.sch);
         }
+        // What a prefill had read when it ended early stays counted.
+        var m = @import("../../host/metrics/metrics.zig").Metrics.init();
+        t.sch.metrics = &m;
+        defer t.sch.metrics = null;
+        t.sch.inflight_prefill_tokens = .init(4096);
         try testing.expectError(if (c.fits) error.Cancelled else error.PrefillDoesNotFit, runPrefill(&t.sch, slot));
+        try testing.expectEqual(@as(u64, 0), t.sch.inflight_prefill_tokens.load(.monotonic));
+        try testing.expectEqual(@as(u64, 4096), m.prefill_tokens_ended.load());
         if (c.b) |b| try t.expectHeld(1, b) else try testing.expect(t.model[1].state == .unloaded);
         try t.expectHeld(0, c.a);
     };
