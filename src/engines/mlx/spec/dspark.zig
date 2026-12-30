@@ -642,8 +642,11 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
 }
 
 fn singleCopyLen(self: *Generator, st: *const dsv41_mod.State, longest: usize, limit: usize, suffix: u32, flash: bool) usize {
-    // Only a full copy amortizes leaving fused verify on M5 Ultra. The cost ladder doesn't price context length.
-    if (longest == spec_rounds.MAX_DRAFTS and limit < longest and !self.dspark_stochastic and st.n < 64 * 1024) {
+    // The ladder prices sustained throughput. Stay fused when the budget can't fit two full rounds, including t1.
+    const remaining = self.max_tokens -| self.completion_tokens;
+    if (longest == spec_rounds.MAX_DRAFTS and limit < longest and !self.dspark_stochastic and
+        remaining >= 2 * spec_rounds.MAX_ROWS and st.n < 64 * 1024)
+    {
         const gpu = device.device();
         if (gpu.gen == 17 and gpu.dies == 2 and gpu.nax) {
             const priced = sizedCopyLen(self, longest, suffix, flash);
@@ -1729,7 +1732,13 @@ test "DSpark: only a full, profitable greedy copy can leave fused verify at shor
     gen.dspark_pol = dsparkPolicy(dflash_policy.PlainCost.seeded, 0);
     var st: dsv41_mod.State = .{ .gpa = testing.allocator, .layers = &.{}, .n = 65535 };
     const stats = &gen.dspark_pol.?.copy;
-    for (0..8) |_| stats.observe(20, 5, 5);
+    for (0..3) |_| stats.observe(20, 5, 5);
+    gen.max_tokens = 64;
+    gen.completion_tokens = 34;
+    try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
+    gen.completion_tokens = 33;
+    try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
+    gen.completion_tokens = 32;
     try testing.expectEqual(15, singleCopyLen(&gen, &st, 15, 5, 20, true));
     st.n += 1;
     try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
