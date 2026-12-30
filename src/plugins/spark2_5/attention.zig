@@ -159,7 +159,7 @@ pub const Attention = struct {
         const kv_shape = [_]c_int{ n, s, geo.kv_heads, geo.head_dim };
         const k_rope = try da.ropeDyn(g, try g.transpose(try g.reshape(try w.k.forward(g, x), &kv_shape), &perm), geo, offsets);
         const v_t = try g.transpose(try g.reshape(try w.v.forward(g, x), &kv_shape), &perm);
-        try kv.appendRows(c, k_rope, v_t, w.window);
+        try kv.appendRows(c, k_rope, v_t, slot_reads.appendSpan(w.window, geo.head_dim, s));
 
         var views: [MAX_SLOTS]abi.KvView = undefined;
         var dense: [MAX_SLOTS]DenseKVView = undefined;
@@ -172,7 +172,9 @@ pub const Attention = struct {
             dense[i] = kv.dense(views[i]);
             packed_reads[i] = views[i].packed_reads;
         }
-        const attn = if (batched.batchedAttnPerSlot(dense[0..got]))
+        const attn = if (w.window > 0 and s > 1)
+            try slot_reads.perSlotBanded(c, q_rope, dense[0..got], packed_reads[0..got], s, geo.scale, w.window, false)
+        else if (batched.batchedAttnPerSlot(dense[0..got]))
             try slot_reads.perSlot(g, q_rope, dense[0..got], packed_reads[0..got], s, geo.scale)
         else
             try slot_reads.stacked(g, q_rope, dense[0..got], s, geo.scale);

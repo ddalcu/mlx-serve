@@ -164,19 +164,21 @@ pub fn rearmDsparkAfterCompany(self: *Generator) void {
 /// fallback.
 pub fn checkDflashRuntimeGate(self: *Generator) void {
     if (self.spec_disabled_runtime or self.dflash_pol != null) return;
+    const grouped = self.dflash_group.total();
+    const attempted = self.dflash_attempted - grouped.rounds;
+    const accepted = self.dflash_accepted_tokens - grouped.accepted;
     if (!dflashGateShouldDisable(
-        self.dflash_attempted,
-        self.dflash_accepted_tokens,
+        attempted,
+        accepted,
         self.dflash_min_accepted_per_round,
     )) return;
     // The table's own measure outranks the calibrated bar: a round emitting
     // tokens cheaper than the plain step it would yield to stays on.
     if (self.xfm.round_cost.roundBeatsSerial(self.dflash_block_size -| 1, self.mtpKvLen()) == true) return;
-    const avg = @as(f32, @floatFromInt(self.dflash_accepted_tokens)) /
-        @as(f32, @floatFromInt(self.dflash_attempted));
+    const avg = @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(attempted));
     log.info(
         "  dflash=disabled (runtime yield {d:.2} accepted/round < {d:.2} after {d} attempts)\n",
-        .{ avg, self.dflash_min_accepted_per_round, self.dflash_attempted },
+        .{ avg, self.dflash_min_accepted_per_round, attempted },
     );
     self.spec_disabled_runtime = true;
 }

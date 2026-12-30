@@ -334,7 +334,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
                     .{ try dynRows(g, f[1], geo.kv_heads, n, s, geo.head_dim), try g.transpose(try g.reshape(own_v, &.{ n, s, geo.kv_heads, geo.head_dim }), &perm) }
                 else
                     try ownKv(w, c, n, own_k, own_v, DynRoper{ .geo = geo, .offsets = offsets });
-                try kv.appendRows(c, kvs[0], kvs[1], windowOf(w));
+                try kv.appendRows(c, kvs[0], kvs[1], slot_reads.appendSpan(windowOf(w), geo.head_dim, s));
             }
 
             var views: [MAX_SLOTS]abi.KvView = undefined;
@@ -350,7 +350,9 @@ pub fn DecoderAttention(comptime opts: Options) type {
             }
             // A spoken frame must retain the solo reduction order even for
             // short prompts. Padding to a neighbour's length can change its codes.
-            const attn = if (w.q.independent_rows or batched.batchedAttnPerSlot(dense[0..got]))
+            const attn = if (windowOf(w) > 0 and s > 1)
+                try slot_reads.perSlotBanded(c, q_rope, dense[0..got], packed_reads[0..got], s, geo.scale, windowOf(w), w.fit_causal)
+            else if (w.q.independent_rows or batched.batchedAttnPerSlot(dense[0..got]))
                 try slot_reads.perSlot(g, q_rope, dense[0..got], packed_reads[0..got], s, geo.scale)
             else
                 try slot_reads.stacked(g, q_rope, dense[0..got], s, geo.scale);

@@ -5,6 +5,7 @@ const plugin_driver = @import("../plugin/driver.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
+const CaptureLayers = @import("../forward_ctx.zig").CaptureLayers;
 const Transformer = @import("../transformer.zig").Transformer;
 
 pub var per_slot_attn_logged: bool = false;
@@ -73,6 +74,11 @@ pub fn forwardMoeBatchedVerify(
     }
     const b = self.plugin orelse return error.BatchedDecodeUnsupported;
     return plugin_driver.forwardBatchedVerify(self, b, token_arr, ctxs, rope_offsets, hidden_last, hidden_all);
+}
+
+pub fn forwardBatchedCapture(self: *Transformer, token_arr: mlx.mlx_array, ctxs: []const *ForwardCtx, rope_offsets: []const u32, layers: CaptureLayers) !mlx.mlx_array {
+    const b = self.plugin orelse return error.BatchedDecodeUnsupported;
+    return plugin_driver.forwardBatchedCapture(self, b, token_arr, ctxs, rope_offsets, layers);
 }
 
 /// Row `i` of `[N, S, V]` logits as an owned `[1, S, V]` array, for every row.

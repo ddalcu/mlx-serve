@@ -22,6 +22,7 @@ const mtpCrowdThresholdFor = @import("spec/mtp_groups.zig").mtpCrowdThresholdFor
 const SpecTickMode = @import("spec/wiring.zig").SpecTickMode;
 const dspark_group = @import("spec/dspark_group.zig");
 const native_group = @import("spec/native_group.zig");
+const dflash_group = @import("spec/dflash_group.zig");
 const plugin_driver = @import("plugin/driver.zig");
 const slotSpecMode = @import("spec/wiring.zig").slotSpecMode;
 const prefillAdmitted = @import("step.zig").prefillAdmitted;
@@ -99,7 +100,7 @@ pub fn specYieldTick(active: []const *Slot) void {
         if (s.model.transformer) |t| if (native_group.slotGroupable(s) and company.others + 1 > plugin_driver.nativeGroupWidth(t)) {
             company.dspark = false;
         };
-        const yields = yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark);
+        const yields = !dflash_group.keepsCompany(active, s) and yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark);
         if (gen.spec_disabled_runtime) {
             // A `.company` yield answered an overlap, not the request: once the slot stops
             // yielding (solo, below the crowd, or few enough for a group round) it re-arms, a

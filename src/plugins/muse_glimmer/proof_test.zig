@@ -13,6 +13,13 @@ const model = @import("../../sdk/config/model.zig");
 const fixture = @import("../../sdk/bases/proof/fixture.zig");
 const ops = @import("../../mlx/ops.zig");
 const dflash_mod = @import("../../engines/mlx/spec/dflash/dflash.zig");
+const dflash_group = @import("../../engines/mlx/spec/dflash_group.zig");
+const dflash_group_plan = @import("../../engines/mlx/spec/dflash_group_plan.zig");
+const mlx = @import("../../mlx/ffi.zig");
+const proof = @import("../../engines/mlx/plugin/proof.zig");
+const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
+const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
+const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const Generator = @import("../../engines/mlx/generate/generator.zig").Generator;
 const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
@@ -162,6 +169,217 @@ test "muse_glimmer plugin: a DFlash drafter reads the bare table and head and em
     try b.expectDone();
     // Recorded from the legacy forward, whose drafted stream the plugin's matched.
     try both.expectDflashRecorded(&b.xfm, "applegpu_g17d", &.{ 19, 30, 58, 1, 30, 122, 46, 83, 60, 116, 119, 107, 60, 3, 32, 126 }, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+}
+
+const TinyFix = dflash_mod.TinyFix;
+const WINDOW = 4;
+const LAYERS = 4;
+const CAPTURED = [_]u32{ 0, 2 };
+const ROUNDS = 6;
+const TAIL = ROUNDS * dflash_group_plan.VERIFY_ROWS / 2;
+
+fn writeTinyTrunk(comptime quantized: bool, comptime window: u32) fn (std.Io, std.Io.Dir, []const u8, mlx.mlx_stream) anyerror!void {
+    return struct {
+        fn write(io: std.Io, dir: std.Io.Dir, dir_path: []const u8, _: mlx.mlx_stream) anyerror!void {
+            const a = testing.allocator;
+            const narrow = try std.mem.replaceOwned(u8, a, configJson(true, quantized), "\"hidden_size\":128", "\"hidden_size\":64");
+            defer a.free(narrow);
+            const small = try std.mem.replaceOwned(u8, a, narrow, "\"vocab_size\":256", "\"vocab_size\":128");
+            defer a.free(small);
+            const json = try std.mem.replaceOwned(u8, a, small, "\"sliding_window\":4", std.fmt.comptimePrint("\"sliding_window\":{d}", .{window}));
+            defer a.free(json);
+            try dir.writeFile(io, .{ .sub_path = "config.json", .data = json });
+            var p = fixture.Pack.init(0x3e60);
+            defer p.deinit();
+            try writePackAt(&p, "model.language_model", quantized, TinyFix.HIDDEN, TinyFix.VOCAB);
+            try p.save(dir_path);
+        }
+    }.write;
+}
+
+test "muse_glimmer plugin: grouped DFlash requests below, at and past the sliding window each answer their serial stream" {
+    var b: dflash_group.Bench = undefined;
+    try b.openOn(dflash_group.WIDE, writeTinyTrunk(true, WINDOW));
+    defer b.close();
+    const m: *plugin.Loaded = @ptrCast(@alignCast(b.xfm.plugin.?.model));
+    try testing.expectEqual(@as(u32, WINDOW), m.base.weights.layers[0].mixer.inner.window);
+    for (dflash_group.COMPANIES) |prompts| try dflash_group.expectGroupedIsSerial(&b, prompts);
+    try dflash_group.expectOwnPrefixes(&b, .{ 5, 0, 1, 2 });
+    try dflash_group.expectOwnPrefixes(&b, .{ 5, 5, 5, 5 });
+}
+
+const Read = struct {
+    logits: []f32,
+    caps: [CAPTURED.len][]f32,
+
+    fn deinit(r: *Read) void {
+        testing.allocator.free(r.logits);
+        for (r.caps) |c| testing.allocator.free(c);
+    }
+
+    fn row(r: *const Read, k: usize) [1 + CAPTURED.len][]const f32 {
+        return .{ r.logits[k * TinyFix.VOCAB ..][0..TinyFix.VOCAB], r.caps[0][k * TinyFix.HIDDEN ..][0..TinyFix.HIDDEN], r.caps[1][k * TinyFix.HIDDEN ..][0..TinyFix.HIDDEN] };
+    }
+};
+
+fn verifyRows(x: *Transformer, ids: []const i32, ctxs: []const *ForwardCtx) !Read {
+    const a = testing.allocator;
+    var g = ops.Graph.init(a, x.s);
+    defer g.deinit();
+    const rows: c_int = @intCast(ids.len / ctxs.len);
+    const input = try g.fromSlice(i32, ids, &.{ @intCast(ctxs.len), rows });
+    var caps: [CAPTURED.len]mlx.mlx_array = undefined;
+    for (&caps) |*c| c.* = mlx.mlx_array_new();
+    defer for (caps) |c| {
+        _ = mlx.mlx_array_free(c);
+    };
+    var layers: CaptureLayers = .{ .ids = &CAPTURED, .out = &caps };
+    const logits = if (ctxs.len == 1) one: {
+        ctxs[0].capture_layers = &layers;
+        defer ctxs[0].capture_layers = null;
+        break :one try x.forwardWith(ctxs[0], input);
+    } else many: {
+        var offsets: [dflash_group_plan.MAX_LANES]u32 = undefined;
+        for (ctxs, offsets[0..ctxs.len]) |c, *o| o.* = @intCast(c.cache.step);
+        break :many try x.forwardBatchedCapture(input, ctxs, offsets[0..ctxs.len], layers);
+    };
+    defer _ = mlx.mlx_array_free(logits);
+    const l = try TinyFix.readF32(logits, a, x.s);
+    errdefer a.free(l);
+    const first = try TinyFix.readF32(caps[0], a, x.s);
+    errdefer a.free(first);
+    return .{ .logits = l, .caps = .{ first, try TinyFix.readF32(caps[1], a, x.s) } };
+}
+
+fn prefill(x: *Transformer, slot: *proof.Slot, ids: []const i32) !void {
+    var r = try verifyRows(x, ids, &.{&slot.ctx});
+    r.deinit();
+}
+
+const Serial = struct {
+    reads: [TAIL]Read = undefined,
+    n: usize = 0,
+
+    fn run(self: *Serial, x: *Transformer, ids: []const i32) !void {
+        var slot: proof.Slot = undefined;
+        try slot.init(LAYERS);
+        defer slot.deinit();
+        const prompt = ids.len - TAIL;
+        try prefill(x, &slot, ids[0..prompt]);
+        for (ids[prompt..], &self.reads) |*id, *r| {
+            r.* = try verifyRows(x, id[0..1], &.{&slot.ctx});
+            self.n += 1;
+        }
+    }
+
+    fn deinit(self: *Serial) void {
+        for (self.reads[0..self.n]) |*r| r.deinit();
+    }
+};
+
+fn relErr(got: []const f32, want: []const f32) !f64 {
+    var diff: f64 = 0;
+    var ref: f64 = 0;
+    for (got, want) |x, y| {
+        try testing.expect(std.math.isFinite(x) and std.math.isFinite(y));
+        diff += (@as(f64, x) - y) * (@as(f64, x) - y);
+        ref += @as(f64, y) * y;
+    }
+    try testing.expect(ref > 0);
+    return @sqrt(diff / ref);
+}
+
+fn worstOf(got: *const Read, k: usize, want: *const Read, j: usize) !f64 {
+    var worst: f64 = 0;
+    for (got.row(k), want.row(j)) |g, w| worst = @max(worst, try relErr(g, w));
+    return worst;
+}
+
+const TOLERANCE = 0.03;
+
+fn expectVerifyIsSerial(x: *Transformer, prompts: []const usize, equal: bool) !void {
+    const a = testing.allocator;
+    const n = prompts.len;
+    const rows: usize = dflash_group_plan.widthFor(n, 16, false).?.drafts + 1;
+    var ids: [dflash_group_plan.MAX_LANES][]i32 = undefined;
+    var serial: [dflash_group_plan.MAX_LANES]Serial = @splat(.{});
+    var slots: [dflash_group_plan.MAX_LANES]proof.Slot = undefined;
+    var ctxs: [dflash_group_plan.MAX_LANES]*ForwardCtx = undefined;
+    var opened: usize = 0;
+    defer for (ids[0..opened], serial[0..opened], slots[0..opened]) |t, *r, *s| {
+        s.deinit();
+        r.deinit();
+        a.free(t);
+    };
+    for (prompts, 0..) |len, i| {
+        ids[i] = try a.alloc(i32, len + TAIL);
+        errdefer a.free(ids[i]);
+        try slots[i].init(LAYERS);
+        opened += 1;
+        var rnd = std.Random.DefaultPrng.init(if (equal) 1 else 1 + i);
+        for (ids[i]) |*t| t.* = rnd.random().intRangeLessThan(i32, 0, TinyFix.VOCAB);
+        try serial[i].run(x, ids[i]);
+        try prefill(x, &slots[i], ids[i][0..len]);
+        ctxs[i] = &slots[i].ctx;
+    }
+    var done: [dflash_group_plan.MAX_LANES]usize = @splat(0);
+    for (0..ROUNDS) |round| {
+        var input: [dflash_group_plan.VERIFY_ROWS]i32 = undefined;
+        var commits: [dflash_group_plan.MAX_LANES]usize = undefined;
+        for (prompts, 0..) |len, i| {
+            commits[i] = 1 + (3 * round + i) % rows;
+            for (input[i * rows ..][0..rows], ids[i][len + done[i] ..][0..rows], 0..) |*t, id, k| t.* = if (k < commits[i]) id else id ^ 1;
+        }
+        var got = try verifyRows(x, input[0 .. n * rows], ctxs[0..n]);
+        defer got.deinit();
+        for (prompts, 0..) |len, i| {
+            for (0..commits[i]) |k| {
+                const err = try worstOf(&got, i * rows + k, &serial[i].reads[done[i] + k], 0);
+                if (err >= TOLERANCE) {
+                    std.debug.print("lanes={d} lane={d} prompt={d} round={d} row={d}: rel err {d:.4}\n", .{ n, i, len, round, k, err });
+                    return error.TestGroupedVerifyIsNotSerial;
+                }
+            }
+            done[i] += commits[i];
+            try slots[i].kv.truncate(len + done[i], x.s);
+            try testing.expectEqual(len + done[i], slots[i].kv.step);
+        }
+    }
+    for (prompts, slots[0..n]) |len, *s| {
+        if (len > sliding_ring.rows(WINDOW)) try testing.expect(s.kv.entries[0].base > 0);
+    }
+}
+
+test "muse_glimmer plugin: every kept row of a grouped verify reads what its serial step reads, across the window, rollbacks and a turned ring" {
+    const past_ring = KVCache.nextCapacity(0, sliding_ring.rows(WINDOW) + sliding_ring.drop_align) - 4;
+    inline for (.{ true, false }) |quantized| {
+        var b: dflash_group.Bench = undefined;
+        try b.openOn(dflash_group.WIDE, writeTinyTrunk(quantized, WINDOW));
+        defer b.close();
+        for ([_][]const usize{ &.{ 2, 9 }, &.{ 1, past_ring }, &.{ 3, 4, 5 }, &.{ 2, 5, 40, past_ring } }) |prompts| try expectVerifyIsSerial(&b.xfm, prompts, false);
+        for ([_][]const usize{ &.{ 2, 2 }, &.{ 9, 9, 9 }, &.{ 4, 4, 4, 4 } }) |prompts| try expectVerifyIsSerial(&b.xfm, prompts, true);
+    }
+}
+
+test "muse_glimmer plugin: one key more in the window moves serial steps, on average, by more than the grouped bar allows" {
+    var near: dflash_group.Bench = undefined;
+    try near.openOn(dflash_group.WIDE, writeTinyTrunk(true, WINDOW));
+    defer near.close();
+    var far: dflash_group.Bench = undefined;
+    try far.openOn(dflash_group.WIDE, writeTinyTrunk(true, WINDOW + 1));
+    defer far.close();
+    var ids: [9 + TAIL]i32 = undefined;
+    var rnd = std.Random.DefaultPrng.init(1);
+    for (&ids) |*t| t.* = rnd.random().intRangeLessThan(i32, 0, TinyFix.VOCAB);
+    var want: Serial = .{};
+    defer want.deinit();
+    try want.run(&near.xfm, &ids);
+    var other: Serial = .{};
+    defer other.deinit();
+    try other.run(&far.xfm, &ids);
+    var moved: f64 = 0;
+    for (&want.reads, &other.reads) |*w, *o| moved += try worstOf(o, 0, w, 0);
+    try testing.expect(moved / TAIL > 2 * TOLERANCE);
 }
 
 /// A pack with its vision tower declared and image id 250.

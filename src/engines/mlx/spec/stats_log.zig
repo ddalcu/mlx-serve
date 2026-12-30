@@ -136,7 +136,8 @@ pub fn logSpecStats(self: *const Generator) void {
         const avg_per_round: f64 = @as(f64, @floatFromInt(self.dflash_accepted_tokens)) /
             @as(f64, @floatFromInt(@max(self.dflash_attempted, 1)));
         const drafts_per_round: u32 = if (self.dflash_block_size >= 1) self.dflash_block_size - 1 else 0;
-        const drafts_proposed: u64 = self.dflash_attempted * @as(u64, drafts_per_round);
+        const grouped = self.dflash_group.total();
+        const drafts_proposed: u64 = (self.dflash_attempted - grouped.rounds) * @as(u64, drafts_per_round) + grouped.drafted;
         const per_draft_pct: f64 = if (drafts_proposed > 0)
             100.0 * @as(f64, @floatFromInt(self.dflash_accepted_tokens)) /
                 @as(f64, @floatFromInt(drafts_proposed))
@@ -170,6 +171,16 @@ pub fn logSpecStats(self: *const Generator) void {
                 self.dflash_stats.formatRows(&rows_buf),
             },
         );
+        for (self.dflash_group.by_lanes, 0..) |w, n| if (w.rounds > 0) log.info("  [spec-stats] dflash_group lanes={d} rounds={d} drafts={d} accepts={d} tokens_per_round={d:.2} draft_ms={d:.2} round_ms={d:.2} left={}\n", .{
+            n,
+            w.rounds,
+            w.drafted,
+            w.accepted,
+            w.tokensPerRound(),
+            w.draftMsPerRound(),
+            w.msPerRound(),
+            self.dflash_group.lost,
+        });
         return;
     }
     if (self.drafter != null and self.drafter_attempted > 0) {

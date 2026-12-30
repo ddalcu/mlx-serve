@@ -53,6 +53,7 @@ const MtpCacheRef = @import("../spec/mtp_head_ref.zig").MtpCacheRef;
 const MtpHeadRef = @import("../spec/mtp_head_ref.zig").MtpHeadRef;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
 const PenaltyCounts = @import("../sampling/filters.zig").PenaltyCounts;
+const dflash_group_plan = @import("../spec/dflash_group_plan.zig");
 const SpecDisableReason = @import("prefill_chunk.zig").SpecDisableReason;
 const SsmLag = @import("pipeline.zig").SsmLag;
 const StallClock = @import("../../../sdk/request/stops.zig").StallClock;
@@ -241,6 +242,7 @@ pub const Generator = struct {
     dflash_round_width: u32 = 0,
     /// Stats: count of nextDflash calls that ran a verify forward.
     dflash_attempted: u64 = 0,
+    dflash_group: dflash_group_plan.Stats = .{},
     /// Round policy (`dflash_policy.zig`); null = the fixed block and the sticky yield gate.
     dflash_pol: ?DflashPol = null,
     /// Stats: rounds drafted from the context (no assistant forward), the tokens they proposed and the ones kept.
@@ -806,6 +808,10 @@ pub const Generator = struct {
     pub const nextDflash = @import("../spec/dflash.zig").nextDflash;
     const VerifyIn = @import("../spec/dflash.zig").VerifyIn;
     pub const dflashVerify = @import("../spec/dflash.zig").dflashVerify;
+    pub const dflashAcceptGraph = @import("../spec/dflash.zig").dflashAcceptGraph;
+    pub const dflashDecide = @import("../spec/dflash.zig").dflashDecide;
+    pub const dflashCommitTokens = @import("../spec/dflash.zig").dflashCommitTokens;
+    pub const dflashSamplingMode = @import("../spec/dflash.zig").dflashSamplingMode;
     const DFLASH_COPY_MAX = @import("../spec/dflash.zig").DFLASH_COPY_MAX;
     pub const dflashCopyRound = @import("../spec/dflash.zig").dflashCopyRound;
     const DFLASH_PENDING_MAX = @import("../spec/dflash.zig").DFLASH_PENDING_MAX;
