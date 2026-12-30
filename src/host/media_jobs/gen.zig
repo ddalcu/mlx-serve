@@ -548,6 +548,12 @@ pub fn sendAudioFrame(allocator: std.mem.Allocator, conn: *Conn, want_sse: bool,
 
 /// `extra` is a JSON fragment (`,"key":value`) spliced into the streaming `complete` event.
 pub fn sendWavWith(allocator: std.mem.Allocator, conn: *Conn, wav: []const u8, want_stream: bool, extra: []const u8) !void {
+    return sendAudioResult(allocator, conn, wav, false, want_stream, extra, false);
+}
+
+pub fn sendAudioResult(allocator: std.mem.Allocator, conn: *Conn, bytes: []const u8, pcm: bool, want_stream: bool, extra: []const u8, truncated: bool) !void {
+    if (pcm) return sendBytes(conn, allocator, "audio/pcm", bytes, truncated);
+    const wav = bytes;
     if (want_stream) {
         const b64_len = std.base64.standard.Encoder.calcSize(wav.len);
         const b64 = try allocator.alloc(u8, b64_len);
@@ -556,6 +562,7 @@ pub fn sendWavWith(allocator: std.mem.Allocator, conn: *Conn, wav: []const u8, w
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(allocator);
         try out.appendSlice(allocator, "data: {\"type\":\"complete\",\"format\":\"wav\"");
+        if (truncated) try out.appendSlice(allocator, ",\"truncated\":true");
         try out.appendSlice(allocator, extra);
         try out.appendSlice(allocator, ",\"data\":\"");
         try out.appendSlice(allocator, b64);
@@ -563,12 +570,7 @@ pub fn sendWavWith(allocator: std.mem.Allocator, conn: *Conn, wav: []const u8, w
         try conn.writeAll(out.items);
         return;
     }
-    return sendBytes(conn, allocator, "audio/wav", wav);
-}
-
-/// `response_format: "pcm"`: a WAV's samples (its `data` chunk) with no header, as `audio/pcm`.
-pub fn sendPcm(allocator: std.mem.Allocator, conn: *Conn, samples: []const u8) !void {
-    return sendBytes(conn, allocator, "audio/pcm", samples);
+    return sendBytes(conn, allocator, "audio/wav", wav, truncated);
 }
 
 /// A result given as JSON members (`"frames":…`): the body `{"created":0,…}`, or the SSE `complete` event.
@@ -763,11 +765,12 @@ fn sendJsonPieces(conn: *Conn, allocator: std.mem.Allocator, pieces: []const []c
     try conn.writeAll(pieces[pieces.len - 1]);
 }
 
-fn sendBytes(conn: *Conn, allocator: std.mem.Allocator, content_type: []const u8, payload: []const u8) !void {
+fn sendBytes(conn: *Conn, allocator: std.mem.Allocator, content_type: []const u8, payload: []const u8, truncated: bool) !void {
     var hdr: std.ArrayList(u8) = .empty;
     defer hdr.deinit(allocator);
     try hdr.appendSlice(allocator, "HTTP/1.1 200 OK\r\nContent-Type: ");
     try hdr.appendSlice(allocator, content_type);
+    if (truncated) try hdr.appendSlice(allocator, "\r\nX-Audio-Truncated: true");
     try hdr.appendSlice(allocator, "\r\nContent-Length: ");
     var num: [20]u8 = undefined;
     const ns = std.fmt.bufPrint(&num, "{d}", .{payload.len}) catch unreachable;
