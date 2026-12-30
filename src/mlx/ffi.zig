@@ -383,6 +383,7 @@ pub const mlx_distributed_group = extern struct { ctx: ?*anyopaque = null };
 pub extern "c" fn mlx_distributed_group_new() mlx_distributed_group;
 pub extern "c" fn mlx_distributed_is_available(bk: ?[*:0]const u8) bool;
 pub extern "c" fn mlx_distributed_init(res: *mlx_distributed_group, strict: bool, bk: ?[*:0]const u8) c_int;
+pub extern "c" fn mlx_distributed_clear_backends() c_int;
 pub extern "c" fn mlx_distributed_group_free(group: mlx_distributed_group) c_int;
 pub extern "c" fn mlx_distributed_group_get_rank(res: *c_int, group: mlx_distributed_group) c_int;
 pub extern "c" fn mlx_distributed_group_get_size(res: *c_int, group: mlx_distributed_group) c_int;

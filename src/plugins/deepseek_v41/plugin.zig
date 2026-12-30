@@ -301,7 +301,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     m.weights = taken orelse try dsv41.loadPack(io, gpa, ctx.model_dir.slice(), c.dsv41_vision and !lazy_tower);
     errdefer m.weights.deinit();
     // The worker's layers when the driver's load planned a Thunderbolt pair.
-    const pair: ?dsv41.Pair = if (ctx.pair_remote.count > 0) .{ .lo = ctx.pair_remote.first, .hi = ctx.pair_remote.first + ctx.pair_remote.count, .worker = false } else null;
+    const pair: ?dsv41.Pair = if (ctx.pair_remote.count > 0) .{ .lo = ctx.pair_remote.first, .hi = ctx.pair_remote.first + ctx.pair_remote.count, .worker = false, .second = ctx.secondRemote() } else null;
     m.s = s;
     m.caps = ctx.parsed.caps;
     // The weights the pack stores in an outside quant plugin's format load and run through it.
@@ -772,7 +772,7 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, ro
 }
 
 fn probeLayerOnRemotePair(pr: dsv41.Pair, n_layers: usize, site: usize) bool {
-    return site >= pr.lo and (site < pr.hi or (site == n_layers and pr.hi == n_layers));
+    return if (site == n_layers and n_layers > 0) !pr.holds(n_layers - 1) else !pr.holds(site);
 }
 
 pub fn scoreTapProbe(p: *const ablation.probe.LinearProbe, tap: *const ablation.StreamTap) !ablation.probe.Score {

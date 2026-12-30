@@ -86,6 +86,30 @@ fn Format(comptime mx: bool) type {
             fds: []io.UncachedFd,
             /// The routed experts' bytes in the pack.
             expert_bytes: u64,
+            first_layer: u32 = 0,
+
+            /// Keep exactly the worker's contiguous trunk layers. Each routed call uses the
+            /// checkpoint's layer number, while the slot store is indexed from zero.
+            fn workerRows(b: *Bank, lo: u32, hi: u32, budget: u64) !?u32 {
+                if (lo >= hi) return error.StreamedWorkerRange;
+                var first: usize = 0;
+                while (first < b.layers.len and layerNumber(b.layers[first].prefix) < lo) : (first += 1) {}
+                const end = first + (hi - lo);
+                if (end > b.layers.len) return error.StreamedWorkerRange;
+                for (b.layers[first..end], lo..) |layer, li|
+                    if (layerNumber(layer.prefix) != li) return error.StreamedWorkerRange;
+                if (end < b.layers.len and layerNumber(b.layers[end].prefix) < hi) return error.StreamedWorkerRange;
+                b.first_layer = lo;
+                b.layers = b.layers[first..end];
+                var row_bytes: u64 = 0;
+                for (b.layers) |layer| row_bytes += layer.logical_bytes;
+                if (row_bytes == 0) return error.StreamedPackShape;
+                b.expert_bytes = row_bytes * b.n_experts;
+                if (b.expert_bytes <= budget) return null;
+                const rows = (budget -| b.slotBytes(0, false)) / row_bytes;
+                if (rows == 0) return error.StreamedWorkerBudget;
+                return @intCast(rows);
+            }
 
             /// The layers of a scan in this format; the bank owns the scan's arena and shards from here.
             fn of(sc: *Scan) !Bank {
@@ -115,7 +139,7 @@ fn Format(comptime mx: bool) type {
 
             /// The routed layer whose tensors sit under `prefix` (e.g. `language_model.model.layers.3.mlp`).
             pub fn layerOf(b: *const Bank, prefix: []const u8) ?u32 {
-                for (b.layers, 0..) |l, i| if (std.mem.eql(u8, l.prefix, prefix)) return @intCast(i);
+                for (b.layers, b.first_layer..) |l, i| if (std.mem.eql(u8, l.prefix, prefix)) return @intCast(i);
                 return null;
             }
 
@@ -271,9 +295,18 @@ fn Format(comptime mx: bool) type {
                 try self.waitAndConvert(layer, p);
             }
 
+            // Layer numbers in the checkpoint are global, the worker's slot table starts at zero.
+            fn localLayer(self: *const Source, global: u32) !u32 {
+                if (global < self.bank.first_layer) return error.StreamedWorkerRange;
+                const local = global - self.bank.first_layer;
+                if (local >= self.bank.layers.len) return error.StreamedWorkerRange;
+                return local;
+            }
+
             /// Issue async SSD reads for `layer`'s next distinct expert group into the spare transient window
             /// while the currently fetched group (`self.cur`) stays pinned for GPU execution.
-            pub fn prefetch(self: *Source, layer: u32, ids: []const u16) !void {
+            pub fn prefetch(self: *Source, global: u32, ids: []const u16) !void {
+                const layer = try self.localLayer(global);
                 if (ids.len == 0 or ids.len > S.max_route_ids) return;
                 for (ids) |e| if (e >= self.bank.n_experts) return error.StreamedExpertId;
                 try self.cancelPending();
@@ -288,7 +321,8 @@ fn Format(comptime mx: bool) type {
             /// host. The previous call's slots are released first (`ids` came from an eval that consumed them). `scores`
             /// carries optional next-layer router logits (`rows x n_experts` f32) to prefetch predicted non-resident
             /// experts while GPU runs.
-            pub fn fetch(self: *Source, layer: u32, ids: []const u16, scores: []const f32) !Fetched {
+            pub fn fetch(self: *Source, global_layer: u32, ids: []const u16, scores: []const f32) !Fetched {
+                const layer = try self.localLayer(global_layer);
                 if (ids.len > max_call_ids) return error.StreamedCallTooWide;
                 try self.releaseCur();
                 var distinct: [S.max_route_ids]u16 = undefined;
@@ -363,6 +397,12 @@ pub const AnyBank = union(enum) {
             inline else => |*x| x.deinit(),
         }
     }
+
+    pub fn workerRows(self: *AnyBank, lo: u32, hi: u32, budget: u64) !?u32 {
+        return switch (self.*) {
+            inline else => |*b| b.workerRows(lo, hi, budget),
+        };
+    }
 };
 
 /// The stream over a pack's routed experts in their format.
@@ -372,7 +412,24 @@ pub const AnySource = union(enum) {
 
     /// The pack in `dir` with `rows` slot rows per layer (null: every expert), slot arrays on `s`.
     pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, enable_lookahead: bool, double_buffer: bool) !AnySource {
-        return switch (try AnyBank.open(a, dir)) {
+        return fromBank(a, try AnyBank.open(a, dir), s, rows, enable_lookahead, double_buffer);
+    }
+
+    /// Null if the assigned routed weights fit resident. Use the normal loader in that case.
+    pub fn openWorker(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, lo: u32, hi: u32, budget: u64) !?AnySource {
+        var bank = try AnyBank.open(a, dir);
+        const rows = bank.workerRows(lo, hi, budget) catch |err| {
+            bank.deinit();
+            return err;
+        } orelse {
+            bank.deinit();
+            return null;
+        };
+        return try fromBank(a, bank, s, rows, false, false);
+    }
+
+    fn fromBank(a: std.mem.Allocator, bank: AnyBank, s: mlx.mlx_stream, rows: ?u32, enable_lookahead: bool, double_buffer: bool) !AnySource {
+        return switch (bank) {
             .affine => |b| .{ .affine = try Affine.Source.open(a, b, s, rows, enable_lookahead, double_buffer) },
             .mxfp4 => |b| .{ .mxfp4 = try Mxfp4.Source.open(a, b, s, rows, enable_lookahead, double_buffer) },
         };
@@ -616,7 +673,7 @@ fn layerNumber(prefix: []const u8) u64 {
 }
 
 /// Routed pairs a call takes at most.
-pub const max_call_ids: usize = 1 << 14;
+pub const max_call_ids = @import("../routed.zig").max_call_ids;
 
 /// One call's slots: per routed pair its bank (`expert.BankKind` order) and row, and each bank's arrays. Valid until
 /// the next `fetch`.

@@ -555,6 +555,14 @@ pub const LoadCtx = extern struct {
     /// The pack as it lies on disk leaves the served context bound by memory, under what the model is configured for:
     /// a load that can trade speed for resident bytes should. Read through `memoryBound()`.
     memory_bound: bool = false,
+    /// DeepSeek-V4.1 host layers assigned to its second pipeline worker.
+    pair_remote_second: LayerSpan = .{},
+
+    pub fn secondRemote(c: *const LoadCtx) ?[2]usize {
+        if (c.size < @offsetOf(LoadCtx, "pair_remote_second") + @sizeOf(LayerSpan)) return null;
+        const span = c.pair_remote_second;
+        return if (span.count > 0) .{ span.first, span.first + span.count } else null;
+    }
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -674,6 +682,17 @@ test "abi plugin: the served context reads absent past an older host's LoadCtx, 
     // An older plugin on this host leaves the grant as the host set it; the host reads it only under the cap.
     try std.testing.expect(!(Caps{}).served_context);
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ContextGrant));
+}
+
+test "abi plugin: only a host with a second worker supplies a second remote span" {
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed };
+    try std.testing.expect(c.secondRemote() == null);
+    c.pair_remote_second = .{ .first = 20, .count = 20 };
+    try std.testing.expectEqual([2]usize{ 20, 40 }, c.secondRemote().?);
+    c.size = @offsetOf(LoadCtx, "pair_remote_second");
+    try std.testing.expect(c.secondRemote() == null);
 }
 
 test "abi plugin: memory_bound reads false past an older host's LoadCtx" {

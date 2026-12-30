@@ -77,6 +77,19 @@ pub const Streamed = struct {
         return .{ .src = try Pack.open(a, dir, s, rows, enable_lookahead, double_buffer) };
     }
 
+    pub fn forWorker(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, lo: u32, hi: u32, budget: u64) !?Streamed {
+        if (comptime !built) return error.StreamedWeightsUnsupported;
+        if (!mlx.streamIsGpu(s)) return error.StreamedNeedsGpuStream;
+        return .{ .src = try Pack.openWorker(a, dir, s, lo, hi, budget) orelse return null };
+    }
+
+    pub fn workerBytes(self: *const Streamed) struct { experts: u64, cache: u64, rows: u32 } {
+        if (comptime !built) unreachable;
+        return switch (self.src) {
+            inline else => |x| .{ .experts = x.bank.expert_bytes, .cache = x.bank.slotBytes(x.rows[0], false), .rows = x.rows[0] },
+        };
+    }
+
     /// The load's pack with its routed experts (`n_experts` a layer) streamed when its settings ask for it
     /// (`stream_experts`); null = they stay in memory. Each layer binds through `moe.bindStreamed`.
     pub fn forLoad(a: std.mem.Allocator, ctx: *const plugin_abi.LoadCtx, n_experts: u32, s: mlx.mlx_stream) !?Streamed {
