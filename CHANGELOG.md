@@ -19,8 +19,10 @@
 - **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, a required call (`tool_choice`) to NemoChonk or Mistral no longer arrives with empty arguments, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
 - **Requests sent together** no longer fail or break each other's replies.
 - **A new request no longer waits for memory** that an already read prompt has given back.
+- **`--max-concurrent` now limits Splash too**: with `--max-concurrent 4`, Splash runs 4 requests at once instead of 36; without the flag nothing changes.
 - **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
 - **Sushi and engine plugins** count against `--max-resident-mem` too: loading one unloads idle models first instead of running out of GPU memory.
+- **A model's own `kv_quant` and `int8_prefill` settings now reach Splash**. `"kv_quant": "off"` keeps a BF16 KV cache and `"int8_prefill": false` requests BF16 activations. On Muse-Glimmer 1.5, the Neural Engine still uses INT8 for its share of the feed-forward network.
 - **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
 - **Chat model pickers no longer offer Qwen3-Embedding** and other MLX embedding packs, whether or not the server is running; they stay in My Models (#983).
 - **The app** counts tokens while a model thinks, and voice mode, the Models list and long replies hold up the window less.
@@ -33,6 +35,7 @@
 - **Sushi packs** now download with their optional looped-reasoning adapter.
 - **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
 - **A warm-up that a busy server cut short runs again at the next load**, instead of never.
+- **A streamed chat or `/v1/messages` reply logs how long it took**: its `<- N+M tokens streamed (Nms)` line carries the time, as a streamed `/v1/completions` reply's already did.
 
 ### Before you upgrade
 
