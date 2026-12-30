@@ -1389,6 +1389,7 @@ test "speech frame limits survive later chunks and never change buffered samples
     const wav = try wav_mod.encodePcm16Mono(a, &.{ 0, 0.5 }, 24000);
     defer a.free(wav);
     Fake.result = wav;
+    defer Fake.result = "";
     for ([_][]const u8{ "{\"cap_hit\":true}", "{\"cap_hit\":true,\"response_format\":\"pcm\"}" }, 0..) |body, i| {
         const got = try capture(a, audioRoute, .{ a, body, e });
         defer a.free(got);
