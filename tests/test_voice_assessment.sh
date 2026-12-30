@@ -24,7 +24,8 @@ for name in campplus-mlx emotion2vec_plus_large-mlx UTMOS22-strong-mlx; do
         continue
     fi
     mkdir -p "$TMP/models/zealerx/$name"
-    for file in "$folder/config.json" "$folder"/*.safetensors; do
+    # speech-mlx reads each weight file's matching JSON network description.
+    for file in "$folder"/*.json "$folder"/*.safetensors; do
         ln -s "$file" "$TMP/models/zealerx/$name/"
     done
 done
