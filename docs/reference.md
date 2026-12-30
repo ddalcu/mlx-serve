@@ -126,6 +126,8 @@ Each recorded window uses the original seed plus its zero-based index. From the 
 
 A driven chain supports two or three windows of at most 124 frames each. The total must include at least one new frame from the final window. At 124 frames per window, the starts are 0, 123 and 246. For these trimmed shots omit `last_frame_image`. It is only available when the whole last window is delivered. By default `prompt` applies throughout. To change the text between windows, also send `chain_prompts` with one nonempty string per window. The raw RGB cap applies to the entire response.
 
+Two optional booleans let recorded FL2VA requests compare conditioning methods. Both default to false. `driving_audio_sinc` applies a band-limited filter to the encoder input while keeping the returned PCM identical. `driving_mlx_noise` samples the keyframe posterior from seed 42 and follows MLX Python's draw order for conditioning and video. Use a fixed request seed and `fast: false`, changing one field at a time. The fixture command in `tests/dump_minimax_h3_staged_noise.py` compares packed anchors, noise and the first update using fixed moments and model velocity.
+
 - Position coordinates are normalized by area on each axis, so the aspect ratio moves every one: raw indices give the wrong framing. RoPE covers 96 of the 128 head dims.
 - Video and audio have their own sigma shifts (12 and 3). The audio velocity is scaled by the ratio of the two clocks so both integrate on the video schedule; with Turbo it steps by the exact audio difference (`audioStepFactor`).
 - The visual VAE is a transformer whose positions normalize over the extent it is given, so a tile is not a slice of an untiled pass. Its 5-token chunks with 2 of overlap are trained in.

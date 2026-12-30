@@ -232,7 +232,27 @@ fn frameSamples(frames: u32) usize {
     return (@as(usize, frames) * h3.audio_mod.SAMPLE_RATE + h3.FPS / 2) / h3.FPS;
 }
 
-fn drivingTrack(b64: []const u8, requested: u32, delivered: u32) !Drive {
+/// Filter the complete track before selecting VAE windows so every overlap shares the same filter phase.
+fn sincStereo(input: []const f32, channels: u16, rate: u32) ![]f32 {
+    const plane = try gpa.alloc(f32, input.len / channels);
+    defer gpa.free(plane);
+    const target = h3.audio_mod.SAMPLE_RATE;
+    const n = (plane.len * target + rate - 1) / rate;
+    const result = try gpa.alloc(f32, 2 * n);
+    errdefer gpa.free(result);
+    for (0..channels) |ch| {
+        for (plane, 0..) |*v, i| v.* = input[i * channels + ch];
+        const filtered = try wav.resampleSinc(gpa, plane, rate, target);
+        defer gpa.free(filtered);
+        for (filtered, 0..) |v, i| {
+            result[i * 2 + ch] = v;
+            if (channels == 1) result[i * 2 + 1] = v;
+        }
+    }
+    return result;
+}
+
+fn drivingTrack(b64: []const u8, requested: u32, delivered: u32, sinc: bool) !Drive {
     const rate = h3.audio_mod.SAMPLE_RATE;
     const hop = h3.audio_mod.HOP_LENGTH;
     const want = frameSamples(delivered);
@@ -248,9 +268,11 @@ fn drivingTrack(b64: []const u8, requested: u32, delivered: u32) !Drive {
         if (!std.math.isFinite(sample.*)) return error.BadWav;
         sample.* = std.math.clamp(sample.*, -1, 1);
     }
-    const stereo = try wav.toStereoInterleaved(gpa, dec.pcm, dec.channels);
-    defer gpa.free(stereo);
-    const pcm = try wav.resampleLinear(gpa, stereo, 2, dec.sample_rate, rate);
+    const pcm = blk: {
+        const stereo = try wav.toStereoInterleaved(gpa, dec.pcm, dec.channels);
+        defer gpa.free(stereo);
+        break :blk try wav.resampleLinear(gpa, stereo, 2, dec.sample_rate, rate);
+    };
     errdefer gpa.free(pcm);
 
     // Mux to picture duration. Only the encoder input ends on a whole 25 ms hop.
@@ -259,7 +281,10 @@ fn drivingTrack(b64: []const u8, requested: u32, delivered: u32) !Drive {
     @memset(out, 0);
     const samples = pcm[0..@min(pcm.len, want * 2)];
     for (samples, 0..) |x, i| std.mem.writeInt(i16, out[2 * i ..][0..2], @intFromFloat(@min(32767, @round(x * 32768))), .little);
-    return .{ .pcm = out, .stereo = pcm };
+    if (!sinc or dec.sample_rate == rate) return .{ .pcm = out, .stereo = pcm };
+    const filtered = try sincStereo(dec.pcm, dec.channels, dec.sample_rate);
+    gpa.free(pcm);
+    return .{ .pcm = out, .stereo = filtered };
 }
 
 /// `[2, L]` f32 from interleaved stereo: the channels ride the batch axis.
@@ -618,6 +643,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         if (fieldSet(&b, "motion_prompt") and (motion == null or std.mem.trim(u8, motion.?, " \t\n\r").len == 0)) return bad("'motion_prompt' must be a nonempty string");
     } else if (fieldSet(&b, "motion_prompt")) return bad("'motion_prompt' requires a Realita pack");
     const driven = !e.realita and fieldSet(&b, "driving_audio");
+    inline for (.{ "driving_audio_sinc", "driving_mlx_noise" }) |key| {
+        if (b.get(key)) |v| {
+            if (!driven) return bad("'" ++ key ++ "' requires FL2VA driving_audio");
+            if (v != .bool) return bad("'" ++ key ++ "' must be a boolean");
+        }
+    }
     if (driven) {
         if (!e.supports_fl2va or e.supports_refs or e.geometry.two_time != null or e.pdd != null) return bad("'driving_audio' requires standard FL2VA or Realita");
         if (turbo or e.lora_n != 0) return bad("'driving_audio' does not support turbo or LoRAs");
@@ -731,11 +762,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     if (driven) {
         const encoded = b.str("driving_audio") orelse return bad("'driving_audio' must be a base64 WAV");
         if (encoded.len > 32 << 20 or delivered > 15 * h3.FPS) return bad("'driving_audio' exceeds 32 MiB base64 or 15 seconds of video");
-        drive = drivingTrack(encoded, if (chained) delivered else requested_frames, delivered) catch |err| return switch (err) {
+        drive = @import("../../sdk/media/progress.zig").offload(drivingTrack, .{ encoded, if (chained) delivered else requested_frames, delivered, b.flag("driving_audio_sinc") }) catch |err| return switch (err) {
             error.Duration => bad("'driving_audio' duration must match num_frames or chain_total_frames at 24 fps (within 25 ms, allowing frame ladder padding)"),
             error.OutOfMemory => job.failure(err, "out of memory"),
             else => bad("'driving_audio' must be a nonempty mono or stereo PCM16/PCM24/float32 base64 WAV"),
         };
+        if (job.progressOf(progress).boundary()) return job.client_left;
     }
     if (driven) {
         if ((b.str("first_frame_image") orelse @as([]const u8, "")).len == 0) return bad("'driving_audio' requires first_frame_image on FL2VA");
@@ -948,6 +980,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .encode_lift = plan.lift,
         .prompt = prompt,
         .driving_audio = driving,
+        .staged_noise = b.flag("driving_mlx_noise"),
         .preview_only = preview_only,
         .fast_decode = if (e.realita) fast orelse true else speed.bcast_k != 0,
         .motions = motions,
@@ -1204,6 +1237,10 @@ test "minimax_h3 plugin: a seeded clip on the tiny pack is deterministic JSON me
     inline for (.{
         .{ "{}", "missing 'prompt'" },
         .{ "{\"prompt\":\"x\",\"driving_audio\":\"AAAA\"}", "'driving_audio' requires audio_vae.safetensors" },
+        .{ "{\"prompt\":\"x\",\"driving_audio_sinc\":true}", "'driving_audio_sinc' requires FL2VA driving_audio" },
+        .{ "{\"prompt\":\"x\",\"driving_mlx_noise\":false}", "'driving_mlx_noise' requires FL2VA driving_audio" },
+        .{ "{\"prompt\":\"x\",\"driving_audio\":\"AAAA\",\"driving_audio_sinc\":1}", "'driving_audio_sinc' must be a boolean" },
+        .{ "{\"prompt\":\"x\",\"driving_audio\":\"AAAA\",\"driving_mlx_noise\":\"true\"}", "'driving_mlx_noise' must be a boolean" },
         .{ "{\"prompt\":\"x\",\"width\":70}", "width and height must be multiples of 32" },
         .{ "{\"prompt\":\"x\",\"steps\":0}", "'steps' must be in [1,100]" },
         .{ "{\"prompt\":\"x\",\"chain_windows\":7}", "chain_windows must be 1-6" },
@@ -1918,7 +1955,7 @@ test "minimax_h3 driving_audio: mono to stereo, picture length vs latent hops an
     const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
     const enc = std.base64.standard.Encoder;
     const shape = h3.temporalShape(120);
-    const drive = try drivingTrack(enc.encode(b64, bytes), 120, shape.frame_count);
+    const drive = try drivingTrack(enc.encode(b64, bytes), 120, shape.frame_count, false);
     defer drive.deinit();
     const wave = try drive.window(0, shape);
     defer _ = mlx.mlx_array_free(wave);
@@ -1927,13 +1964,13 @@ test "minimax_h3 driving_audio: mono to stereo, picture length vs latent hops an
     try testing.expectEqualSlices(u8, &.{ 0, 64, 0, 64 }, drive.pcm[0..4]);
     try testing.expect(std.mem.allEqual(u8, drive.pcm[160000 * 4 ..], 0));
     std.mem.writeInt(u16, bytes[22..24], 3, .little);
-    try testing.expectError(error.BadWav, drivingTrack(enc.encode(b64, bytes), 120, shape.frame_count));
+    try testing.expectError(error.BadWav, drivingTrack(enc.encode(b64, bytes), 120, shape.frame_count, true));
     std.mem.writeInt(u16, bytes[22..24], 1, .little);
     std.mem.writeInt(u16, bytes[20..22], 3, .little);
     std.mem.writeInt(u16, bytes[34..36], 32, .little);
     std.mem.writeInt(u32, bytes[24..28], 12000, .little);
     std.mem.writeInt(u32, bytes[44..48], 0x7fc00000, .little);
-    try testing.expectError(error.BadWav, drivingTrack(enc.encode(b64, bytes), 120, shape.frame_count));
+    try testing.expectError(error.BadWav, drivingTrack(enc.encode(b64, bytes), 120, shape.frame_count, true));
 }
 
 test "minimax_h3 driving_audio: two and three windows accept exact shot lengths before loading" {
@@ -1955,7 +1992,7 @@ test "minimax_h3 driving_audio: shared-frame offsets and padding use the master 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const shape = h3.temporalShape(124);
-    const drive = try drivingTrack(try testWav(arena.allocator(), 480000), 360, 360);
+    const drive = try drivingTrack(try testWav(arena.allocator(), 480000), 360, 360, false);
     defer drive.deinit();
     try testing.expectEqual(480000 * 4, drive.pcm.len);
     for ([_]usize{ 0, 164000, 328000 }, 0..) |start, i| {
@@ -1977,6 +2014,34 @@ test "minimax_h3 driving_audio: shared-frame offsets and padding use the master 
             const plane = data[ch * 165600 ..][0..165600];
             for (0..count) |j| if (plane[j] != drive.stereo[2 * (start + j) + ch]) return error.BadWindow;
             try testing.expect(std.mem.allEqual(f32, plane[count..], 0));
+        }
+    }
+}
+
+test "minimax_h3 driving_audio: sinc attenuates aliases without changing the mux track" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u32{ 24000, 44100, 48000, 96000 }) |rate| {
+        const frames: usize = rate / 5;
+        const x = try a.alloc(f32, 2 * frames);
+        for (0..frames) |i| {
+            const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(rate));
+            x[2 * i] = @floatCast(0.5 * @sin(2.0 * std.math.pi * 20000 * t));
+            x[2 * i + 1] = 0.25;
+        }
+        const bytes = try wav.encodePcm16(a, x, rate, 2);
+        const enc = std.base64.standard.Encoder;
+        const data = enc.encode(try a.alloc(u8, enc.calcSize(bytes.len)), bytes);
+        const plain = try drivingTrack(data, 5, 5, false);
+        defer plain.deinit();
+        const filtered = try drivingTrack(data, 5, 5, true);
+        defer filtered.deinit();
+        try testing.expectEqualSlices(u8, plain.pcm, filtered.pcm);
+        try testing.expectEqual(2 * 6400, filtered.stereo.len);
+        for (64..6336) |i| {
+            try testing.expectApproxEqAbs(@as(f32, 0.25), filtered.stereo[2 * i + 1], 0.001);
+            if (rate >= 44100) try testing.expect(@abs(filtered.stereo[2 * i]) < 0.04);
         }
     }
 }

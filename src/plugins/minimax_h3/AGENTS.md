@@ -30,6 +30,7 @@ Use local windows without Turbo, LoRAs or `init_video`. Send a mono/stereo PCM16
 duration at 24 fps, with 25 ms tolerance. The response carries the recording as stereo PCM16 at 32 kHz,
 linearly resampled and trimmed or zero-padded at the end to round(frames × 32000 / 24) samples per channel.
 Only the VAE input fits whole 800-sample hops. The sampler holds the target audio rows at clean time throughout.
+`driving_audio_sinc` filters only VAE input. `driving_mlx_noise` samples anchor posteriors in NTHWC order and draws video noise in NCTHW before packing. Both are opt-in booleans specific to standard recorded FL2VA.
 With driven `chain_windows` 2 or 3, set `chain_total_frames` to the recording length. Each window snaps to at most
 124 frames. Optional `chain_prompts` replaces the prompt per window. The shared frame belongs to both encodes.
 Slice the master by absolute frame position. Never crossfade it. Refuse a last keyframe if the tail is trimmed.
