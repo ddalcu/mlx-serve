@@ -97,6 +97,12 @@ enum ModelSettingsApply {
         return settings.override(for: dir) == nil ? dir : nil
     }
 
+    /// The live row or the requested engine can change while the settings sheet is open.
+    static func socketEdit(_ socket: DrafterSocket, initial: DrafterSocket, isGguf: Bool, directory: String?) -> DrafterSocket? {
+        guard socket != initial, !isGguf || directory != nil else { return nil }
+        return socket
+    }
+
     static func writeSocket(_ socket: DrafterSocket, into o: inout ModelOverride, isGguf: Bool, gemPath: String?) {
         let mtp = o.mtp
         socket.write(into: &o, gemPath: gemPath)
@@ -136,15 +142,19 @@ struct ModelSettingsSheet: View {
     @State private var socket: DrafterSocket = .automatic
     @State private var initialSocket: DrafterSocket = .automatic
     @State private var modelGB: Double = 0
-    /// The pack's own drafter folder, read once (`DrafterGems.packDrafterFolder`).
+    /// The pack's drafter folder follows the eligible model directory.
     @State private var packDrafter: String?
 
     private var live: ModelInfo? {
         ModelSettingsApply.row(for: request.path, name: local?.name, in: server.allModels)
     }
 
+    private var socketEdit: DrafterSocket? {
+        ModelSettingsApply.socketEdit(socket, initial: initialSocket, isGguf: isGguf, directory: speculationDir)
+    }
+
     private var plan: ModelSettingsApply.Plan {
-        if !override.changesLoad(from: initialOverride) && socket == initialSocket { return .saveOnly }
+        if !override.changesLoad(from: initialOverride) && socketEdit == nil { return .saveOnly }
         return ModelSettingsApply.plan(serverRunning: server.status == .running,
                                 loaded: live?.loaded ?? false,
                                 isStartupModel: server.currentModelPath == request.path,
@@ -632,25 +642,30 @@ struct ModelSettingsSheet: View {
             initialSocket = socket
             modelGB = Self.weightsGB(in: request.path)
         }
+        .onChange(of: speculationDir) { _, directory in
+            if isGguf { packDrafter = directory.flatMap { DrafterGems.packDrafterFolder(modelDir: $0) } }
+        }
         .task { await downloads.checkPackUpdate(repoId: repoId, dir: request.path, force: true) }
     }
 
     private func save() async {
         busy = true
         defer { busy = false }
-        if socket != initialSocket {
+        var saved = override
+        if let socket = socketEdit {
             let gemPath: String? = if case .gem(let g) = socket { downloads.gemPath(g, modelDir: request.path) } else { nil }
-            ModelSettingsApply.writeSocket(socket, into: &override, isGguf: isGguf, gemPath: gemPath)
+            ModelSettingsApply.writeSocket(socket, into: &saved, isGguf: isGguf, gemPath: gemPath)
         }
-        if !isGguf && bindsDflash { override.mtpAcceptance = nil; override.mtpGreedyTail = nil }
+        if !isGguf && bindsDflash { saved.mtpAcceptance = nil; saved.mtpGreedyTail = nil }
         var file = ModelSettingsFile.load()
-        file.set(override, for: request.path)
+        file.set(saved, for: request.path)
         do {
             try file.save()
         } catch {
             self.error = "Could not write model-settings.json: \(error.localizedDescription)"
             return
         }
+        override = saved
         let plan = plan
         reloading = plan == .reload
         defer { reloading = false }

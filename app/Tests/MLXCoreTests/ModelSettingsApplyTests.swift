@@ -97,6 +97,48 @@ final class ModelSettingsApplyTests: XCTestCase {
         XCTAssertNil(directory("mlx-gguf"))
     }
 
+    func testHiddenGgufDrafterEditDoesNotChangeTheSavedModel() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let draft = dir.appendingPathComponent("drafter")
+        try FileManager.default.createDirectory(at: draft, withIntermediateDirectories: true)
+        try #"{"block_size":8,"mask_token_id":7,"target_layer_ids":[1]}"#.write(
+            to: draft.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        let model = LocalModel(id: "q", name: "org/q", path: dir.path + "/q.gguf", sizeFormatted: "",
+                               modelType: "gguf", source: .lmStudio, kind: .base, quantFile: "q.gguf")
+        let native = APIClient.parseModelInfo(["id": model.name, "loaded": true, "meta": ["engine": "mlx-gguf"]])
+        var saved = ModelOverride()
+        saved.drafter = "/custom"
+        saved.mtp = false
+        let initial = DrafterSocket.read(saved, gems: []) { _ in nil }
+        var edit = saved
+        func directory(_ row: ModelInfo?) -> String? {
+            ModelSettingsApply.speculationDirectory(for: model.path, local: model, live: row, models: [model],
+                settings: .init(), engineChoice: edit.engineChoice)
+        }
+        func pending(_ row: ModelInfo?) -> DrafterSocket? {
+            ModelSettingsApply.socketEdit(.empty, initial: initial, isGguf: true, directory: directory(row))
+        }
+        XCTAssertNil(directory(nil))
+        XCTAssertEqual(pending(native), .empty)
+        XCTAssertNil(pending(nil))
+        edit.engineChoice = "llama"
+        XCTAssertNil(directory(native))
+        XCTAssertNil(pending(native))
+        if let change = pending(native) {
+            ModelSettingsApply.writeSocket(change, into: &edit, isGguf: true, gemPath: nil)
+        }
+        XCTAssertEqual(edit.drafter, saved.drafter)
+        XCTAssertTrue(edit.changesLoad(from: saved))
+        edit.engineChoice = nil
+        XCTAssertFalse(edit.changesLoad(from: saved))
+        let restored = try XCTUnwrap(directory(native))
+        XCTAssertEqual(DrafterGems.packDrafterFolder(modelDir: restored), "drafter")
+        ModelSettingsApply.writeSocket(try XCTUnwrap(pending(native)), into: &edit, isGguf: true, gemPath: nil)
+        XCTAssertEqual(edit.drafter, "off")
+        XCTAssertEqual(edit.mtp, false)
+    }
+
     func testDrafterCannotPickItsOwnDrafter() {
         let model = LocalModel(id: "m", name: "org/m", path: "/models/org/m", sizeFormatted: "",
                                modelType: "muse_glimmer_assistant", source: .lmStudio, kind: .drafter)
