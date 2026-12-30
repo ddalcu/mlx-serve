@@ -197,6 +197,27 @@ test "muse_glimmer plugin: a served vision pack's tower (nested under model.) lo
     try testing.expect(tower.map.contains("model.vision_tower.ln_pre.weight") and tower.map.contains("model.vision_projection.weight"));
 }
 
+test "muse_glimmer plugin: an HF-native pack (text under language_model.model.*) loads through the prefix probe" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var p = fixture.Pack.init(0x3e63);
+    defer p.deinit();
+    try writePack(&p, "language_model.model", false);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = configJson(false, false) });
+    var path_buf: [512]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try p.save(dir);
+    var cfg = try model.parseConfig(io, a, dir);
+    defer cfg.deinit(a);
+    try testing.expect(cfg.plugin != null);
+    var tower = model.Weights.init(a);
+    defer tower.deinit();
+    var x = try driver.loadWith(io, a, &cfg, dir, fixture.stream(), &tower);
+    defer x.deinit();
+}
+
 test "muse_glimmer plugin: under a launch override it serves through the plugin, the override in the engine config and its parse" {
     model.setConfigOverrides("{\"rms_norm_eps\":3e-5,\"max_position_embeddings\":8192}");
     defer model.setConfigOverrides(null);
