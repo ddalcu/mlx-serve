@@ -713,7 +713,7 @@ fn stepObject(g: *Grammar, byte: u8) std.mem.Allocator.Error!StepResult {
         .in_key => {
             const seen = seenOf(g, o);
             const exact = exactProperty(schema, o);
-            const forbidden = if (exact) |index| schema.obj_properties[index].schema.impossible else false;
+            const forbidden = if (exact) |index| seen.has(index) or schema.obj_properties[index].schema.impossible else false;
             if (byte == '"' and o.key_scalar.len == 0) {
                 if (forbidden) return .reject;
                 o.current_prop = if (exact) |index|
@@ -1620,6 +1620,7 @@ test "schema masks preserve viable completions" {
     const impossible_open =
         \\{"type":"object","additionalProperties":true,"properties":{"bad":{"type":"object","additionalProperties":false,"minProperties":1}}}
     ;
+    const escaped_open = "{\"type\":\"object\",\"properties\":{\"a\\\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\\\"b\"],\"additionalProperties\":true}";
     const max_one = "{\"type\":[\"null\",\"string\"],\"maxLength\":1}";
     const min_two = "{\"type\":[\"null\",\"string\"],\"minLength\":2}";
     const at_capacity: [max_free_key_bytes]u8 = @splat('b');
@@ -1676,12 +1677,9 @@ test "schema masks preserve viable completions" {
             .blocked = "{",
             .suffix = "]",
         },
-        .{
-            .schema = "{\"type\":\"object\",\"properties\":{\"a\\\"b\":{\"type\":\"boolean\"}},\"required\":[\"a\\\"b\"],\"additionalProperties\":true}",
-            .prefix = "{\"a\\u0022b\":",
-            .blocked = "0",
-            .suffix = "true,\"extra\\\"key\":null}",
-        },
+        .{ .schema = escaped_open, .prefix = "{\"a\\u0022b\":", .blocked = "0", .suffix = "true,\"extra\\\"key\":null}" },
+        .{ .schema = escaped_open, .prefix = "{\"a\\u0022b\":true,\"a\\u0022b", .blocked = "\"", .allowed = "x", .suffix = "x\":1}" },
+        .{ .schema = escaped_open, .prefix = "{\"a\\\"b\":true,\"a\\u0022b", .blocked = "\"", .allowed = "x", .suffix = "x\":1}" },
         .{
             .schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"boolean\"},\"b\":{\"type\":\"boolean\"}},\"additionalProperties\":false}",
             .prefix = "{\"\\u0061\":true,\"\\u006",
