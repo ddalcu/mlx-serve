@@ -525,7 +525,7 @@ test "driving_audio complete WAV rejects ambiguous or unfinished chunks" {
 test "driving_audio extensible WAV requires the complete declared extension and codec GUID" {
     const a = std.testing.allocator;
     for ([_]u16{ 1, 3 }) |codec| {
-        var w = [_]u8{0} ** 72;
+        var w: [72]u8 = @splat(0);
         @memcpy(w[0..4], "RIFF");
         writeU32LE(w[4..8], 64);
         @memcpy(w[8..16], "WAVEfmt ");
