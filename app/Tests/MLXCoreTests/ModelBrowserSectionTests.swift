@@ -113,6 +113,13 @@ final class ModelBrowserSectionTests: XCTestCase {
         XCTAssertEqual(ModelRowAction.resolve(isCompatible: true, isReady: false, status: .completed, hasPartial: false), .onDisk)
     }
 
+    func testCompletedTransferCannotOverrideMissingModelWeights() {
+        XCTAssertEqual(ModelRowAction.resolve(isCompatible: true, isReady: false, status: .completed,
+                                              hasPartial: true, requiresModelWeights: true), .notDownloaded(resumable: true))
+        XCTAssertEqual(ModelRowAction.resolve(isCompatible: true, isReady: true, status: .completed,
+                                              hasPartial: false, requiresModelWeights: true), .onDisk)
+    }
+
     func testDownloadingCarriesItsProgress() {
         XCTAssertEqual(
             ModelRowAction.resolve(isCompatible: true, isReady: false, status: .downloading, hasPartial: false, progress: 0.62),

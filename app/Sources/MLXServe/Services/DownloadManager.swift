@@ -796,6 +796,16 @@ class DownloadManager: ObservableObject {
         remembered(repoId) { readyOnDisk(repoId) }
     }
 
+    /// Discover has the family information needed to distinguish checkpoint shards from sidecars.
+    func isReady(_ model: HFModel) -> Bool {
+        if let arch = model.mediaFamilyModelType,
+           let bundle = CustomMediaModels.bundle(arch: arch, repoId: model.id),
+           bundle.components.first?.requiresModelWeights == true {
+            return bundleReady(bundle)
+        }
+        return isReady(model.id)
+    }
+
     private func readyOnDisk(_ repoId: String) -> Bool {
         guard let modelDir = existingModelDir(for: repoId) else { return false }
         let fm = FileManager.default
