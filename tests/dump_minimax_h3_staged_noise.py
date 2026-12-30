@@ -19,6 +19,7 @@ from minimax_h3_mlx.scheduler import MiniMaxH3Scheduler
 
 
 def dump(path):
+    mx.set_default_device(mx.cpu)
     patch = (1, 2, 2)
     # Distinct spatial sites catch a mistaken channels-first posterior draw.
     mean = mx.arange(96, dtype=mx.float32).reshape(1, 1, 2, 2, 24) / 256
