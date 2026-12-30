@@ -106,7 +106,7 @@ pub fn advance(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *
     defer allocator.free(spans);
     for (inputs.items, spans) |b, *s| s.* = .of(b);
 
-    var job = Job.init(allocator, conn, body, model_id, t.modality != .decision and !(shape.live and shape.pcm));
+    var job = Job.init(allocator, conn, body, model_id, t.modality != .decision and t.modality != .assessment and !(shape.live and shape.pcm));
     job.sink.live = shape.live;
     job.wire(engine.machine());
     job.req.inputs = .of(spans);
@@ -464,7 +464,7 @@ const Job = struct {
     /// The table's name, for a job whose `finish` callback sees only the job.
     name: abi.Str = .{},
 
-    /// `streams`: the modality answers `"stream": true` with SSE (decisions never do).
+    /// `streams`: the modality answers `"stream": true` with SSE (decisions and assessments never do).
     fn init(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, model_id: []const u8, streams: bool) Job {
         return .{
             .allocator = allocator,
@@ -527,7 +527,7 @@ const Job = struct {
             .image => gen.sendPngResult(self.allocator, conn, bytes, stream),
             .mesh => gen.sendGlbResult(self.allocator, conn, bytes, stream),
             .video => gen.sendJsonMembers(self.allocator, conn, bytes, stream),
-            .decision => gen.sendBytesJson(conn, self.allocator, bytes),
+            .decision, .assessment => gen.sendBytesJson(conn, self.allocator, bytes),
             // Neither runs as a generation job: `diarize` serves the transcription companion, `api/audio/motion.zig` motion.
             .diarization, .motion => unreachable,
         };

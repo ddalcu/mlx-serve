@@ -35,6 +35,7 @@ Each row has `id` (like `org/name`), `capabilities`, `state` (`ready`,
 | `chat` | `POST /v1/chat/completions` (also `/v1/messages`, `/v1/responses`) | chat.md |
 | `embeddings` | `POST /v1/embeddings` | chat.md |
 | `image` | `POST /v1/images/generations`, `POST /v1/images/edits` | media.md |
+| `assessment` | `POST /v1/audio/assessments` (speaker embedding, emotion scores or speech quality) | media.md |
 | `audio` without `music` or `sound` | `POST /v1/audio/speech` (TTS) | media.md |
 | `music` | `POST /v1/audio/music-generations` | media.md |
 | `sound` | `POST /v1/audio/sound-generations` (sound effects) | media.md |

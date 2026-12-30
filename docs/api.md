@@ -183,11 +183,12 @@ Without the draft the model runs on MLX. When Splash would fit this Mac's memory
 - `POST /v1/models/rescan` — pick up downloads and drop inactive discovered models whose paths have disappeared (the app calls it after every download)
 - `POST /tokenize`, `POST /detokenize`, `GET /props` — tokenizer round-trip and llama.cpp-style server props
 - `GET /metrics`, `GET /metrics.json` — Prometheus + JSON (needs `--metrics`)
+- `POST /v1/audio/assessments` — [speaker embeddings, emotion scores or voice quality](#audio-assessments)
 - `POST /v1/audio/motion` — speech to facial and head motion ([below](#live-motion))
 - `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` — fetch / delete stored responses
 - `POST /v1/cache/export`, `POST /v1/cache/import`, `GET /v1/cache/rdma/info`, `POST /v1/cache/rdma/{offer,accept,pull,quiesce}`, `DELETE /v1/cache/rdma/offer/{id}` — opt-in peer KV-cache transfer ([below](#kv-cache-transfer))
 
-Every media endpoint takes `"stream": true` for SSE progress ending in a base64 `complete` payload. Image and video streams also accept `"preview": true` for a cheap JPEG on each denoise step (off by default; cached-velocity H3 video steps stay preview-less, and Mage-Flow image packs carry no Latent2RGB table). Media LoRAs use one grammar everywhere: `lora_paths` + `lora_scales`, up to 8, stacked. The paths are files on the server's disk, so only a client on the server's own machine may send them; from anyone else (LAN sharing, `--api-key`) a request carrying them is a 403.
+Media generation endpoints take `"stream": true` for SSE progress ending in a base64 `complete` payload. Image and video streams also accept `"preview": true` for a cheap JPEG on each denoise step (off by default; cached-velocity H3 video steps stay preview-less, and Mage-Flow image packs carry no Latent2RGB table). Media LoRAs use one grammar everywhere: `lora_paths` + `lora_scales`, up to 8, stacked. The paths are files on the server's disk, so only a client on the server's own machine may send them; from anyone else (LAN sharing, `--api-key`) a request carrying them is a 403.
 
 ### Qwen3-TTS voice cloning
 
@@ -225,6 +226,25 @@ Connect a WebSocket to `/v1/audio/conversation?model=mlx-community/Qwen3-ASR-0.6
 The WebSocket handles input, speech detection and transcription. The client owns the conversation history, response requests, cancellation and playback. The file transcription API is unchanged.
 
 Add `&motion_model=<id>` for the listener's motion from a [motion model](#live-motion): the playback reference is the face's own voice, the microphone its partner's. Outside a reply the server sends binary messages about every 200 ms: u32 `0x4D4F0000 | flags` (flag bit 0: these frames start a new timeline), u32 frame count `K`, then `K × D` f32, all little-endian (`D` as [below](#live-motion)). The timeline restarts after `speech.started` and `response.stop`. A failure sends `{"type":"error","source":"motion",...}` and the conversation goes on; a motion model that cannot load turns motion off until the next connection. Recognition, chat, speech and motion are four models: start the server with `--max-resident-models 4` or more, or one is unloaded and loaded again each turn.
+
+### Audio assessments
+
+`POST /v1/audio/assessments` accepts one clip and one model. Select an installed model with the
+`assessment` capability in `/v1/models`. The response is a single JSON object.
+
+```json
+{"model":"zealerx/campplus-mlx","audio":"<base64 WAV>"}
+```
+
+| Model | Result |
+|---|---|
+| `zealerx/campplus-mlx` | `embedding`, an array of 192 floats. Normalize each vector to unit length for cosine similarity. |
+| `zealerx/emotion2vec_plus_large-mlx` | `scores`, the probabilities for the nine labels in the pack, including `中立/neutral` and `<unk>`. |
+| `zealerx/UTMOS22-strong-mlx` | `mos`, the raw predicted mean opinion score on a 1–5 scale, without clipping. |
+
+Send a complete RIFF/WAVE file of 45 ms to 30 seconds, encoded as 16-bit or 24-bit PCM or float32, with up to
+32 MiB of base64. The server averages channels and resamples to 16 kHz. Use mono 16 kHz
+for reproducible comparisons across resamplers. Streaming is unsupported.
 
 ### Live motion
 

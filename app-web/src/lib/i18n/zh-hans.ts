@@ -885,8 +885,8 @@ const ZH: Record<string, string> = {
   "Quality passes": "质量步数",
   "Quick start": "快速开始",
   "Qwen3-ASR speech to text · WAV in, OpenAI form": "Qwen3-ASR 语音转文字 · 输入 WAV，OpenAI 表单",
-  "Qwen3-TTS (zero-shot voice cloning) or Kokoro (54 blendable voices) · WAV":
-    "Qwen3-TTS（零样本语音克隆）或 Kokoro（54 种可混合音色）· WAV",
+  "Speech synthesis and voice cloning · WAV":
+    "语音合成与声音克隆 · WAV",
   Random: "随机",
   "Re-read providers.json and re-probe now":
     "重新读取 providers.json 并立即重新探测",
@@ -1062,6 +1062,7 @@ const ZH: Record<string, string> = {
   "Sparkling fantasy energy swirl, mystical shimmer, rising magical burst":
     "闪耀的奇幻能量旋涡，神秘微光，逐渐升起的魔法爆发",
   Speaking: "朗读中",
+  "Speaker, emotion or quality": "说话人、情感或音质",
   "Speech & sound": "语音与声音",
   "Speech failed.": "语音生成失败。",
   "Speech model": "语音模型",

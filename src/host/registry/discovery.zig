@@ -229,6 +229,7 @@ pub const ModelKind = enum {
     decision,
     diarization,
     motion,
+    assessment,
     embed,
     drafter,
     unsupported,
@@ -244,6 +245,7 @@ pub const ModelKind = enum {
             .decision => "decision",
             .diarization => "diarizer",
             .motion => "motion",
+            .assessment => "assessment",
             .embed => "embed",
             .drafter => "drafter",
             .unsupported => "unsupported",
@@ -261,6 +263,7 @@ pub const ModelKind = enum {
             .decision => "a typed-decision model (use /v1/decisions)",
             .diarization => "a speaker diarizer (it labels the speakers of /v1/audio/transcriptions with response_format=diarized_json)",
             .motion => "a speech-driven motion model (use /v1/audio/motion)",
+            .assessment => "an audio assessment model (use /v1/audio/assessments)",
             .embed => "an embedding encoder (use /v1/embeddings)",
             .drafter => "a speculative-decoding drafter sidecar, not a standalone model (load it via --drafter beside a Gemma 4 target)",
             .unsupported => "an architecture mlx-serve does not support",
@@ -276,6 +279,7 @@ pub const ModelKind = enum {
             .mesh => "/v1/3d/generations",
             .decision => "/v1/decisions",
             .motion => "/v1/audio/motion",
+            .assessment => "/v1/audio/assessments",
             else => null,
         };
     }
@@ -293,6 +297,7 @@ fn modelKindFromType(model_type: []const u8) ModelKind {
         .decision => .decision,
         .diarization => .diarization,
         .motion => .motion,
+        .assessment => .assessment,
     };
     if (std.mem.endsWith(u8, model_type, "_assistant")) return .drafter;
     if (std.mem.eql(u8, model_type, "gguf")) return .chat;
@@ -2698,4 +2703,32 @@ test "discovery refuses ignored quant blocks by name and preserves supported pac
     var res = try discoverModelsInDir(io, a, tmp.dir, root_path);
     defer res.deinit();
     try testing.expectEqual(accepted.len, res.models.len);
+}
+
+test "voice_assessment: the marker identifies an assessment pack and its endpoint" {
+    const kind = modelKindFromType("voice_assessment");
+    try testing.expectEqualStrings("assessment", kind.label());
+    try testing.expectEqualStrings("/v1/audio/assessments", kind.genEndpoint().?);
+}
+
+test "voice_assessment: downloaded speech-mlx packs need their own final file but no model_type" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "zealerx/campplus-mlx", "zealerx/unfinished" }) |folder| {
+        try tmp.dir.createDirPath(io, folder);
+        var buf: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{
+            .sub_path = try std.fmt.bufPrint(&buf, "{s}/config.json", .{folder}),
+            .data = "{\"source\":{\"repo\":\"funasr/campplus\"},\"format\":1}",
+        });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "zealerx/campplus-mlx/campplus.safetensors", .data = "pack" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "zealerx/unfinished/utmos.safetensors", .data = "wrong" });
+    var result = try discoverModelsInDir(io, testing.allocator, tmp.dir, "/root");
+    defer result.deinit();
+    try testing.expectEqual(1, result.models.len);
+    try testing.expectEqualStrings("zealerx/campplus-mlx", result.models[0].id);
+    try testing.expectEqualStrings("voice_assessment", result.models[0].model_type);
+    try testing.expectEqual(4, result.models[0].bytes_on_disk);
 }

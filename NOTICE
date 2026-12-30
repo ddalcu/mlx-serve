@@ -14,6 +14,15 @@ Apache License, Version 2.0
 ================================================================================
 
 --------------------------------------------------------------------------------
+dots-tts-mlx
+https://github.com/sb1992/dots-tts-mlx
+Shraey Bhatia and contributors
+Licensed under the Apache License, Version 2.0.
+
+The Dots CAM++ checkpoint layout and batch-normalization folding in
+`src/sdk/media/campplus.zig` follow dots-tts-mlx's speaker loader.
+
+--------------------------------------------------------------------------------
 Splash
 https://github.com/incoai/splash
 Copyright incoai / Splash contributors
@@ -334,6 +343,16 @@ with NAF's license beside them.
 ================================================================================
 MIT License
 ================================================================================
+
+--------------------------------------------------------------------------------
+speech-mlx
+https://github.com/xiaozealer/speech-mlx
+Copyright (c) 2026 Zile Xiao
+Licensed under the MIT License (the permission and warranty terms in LICENSE).
+
+`src/plugins/voice_assessment/wav2vec.zig` adapts the emotion2vec and UTMOS
+inference code and `src/sdk/media/campplus.zig` follows the Dots Edit
+variance floor. Model weights are distributed separately.
 
 --------------------------------------------------------------------------------
 Svelte 5.57.2

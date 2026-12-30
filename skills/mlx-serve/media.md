@@ -3,10 +3,10 @@
 All take a JSON body with `"model": "<id>"` (pick it from `/v1/models` by
 capability) and answer JSON, except speech/music/sound which answer raw WAV bytes
 when not streaming. Binary inputs and outputs are base64 strings. Omit a field
-to get the model's default. Unknown fields are ignored; a field the loaded model
-cannot honor is a 400 that names it.
+to get the model's default. Generation endpoints ignore unknown fields. A field
+the loaded model cannot honor is a 400 that names it.
 
-## Streaming (every media endpoint)
+## Streaming generation jobs
 
 Add `"stream": true` for long jobs. The response is SSE, one JSON object per
 `data:` line:
@@ -94,6 +94,19 @@ For models with `audio` but not `music` capability.
 
 Response: raw `audio/wav` bytes (or SSE `complete` with base64 `data`). Kokoro is
 fast enough for on-demand lines; still cache every line you can.
+
+## Voice assessment with `POST /v1/audio/assessments`
+
+Send one `assessment` model and a base64 WAV (45 ms to 30 s). Send only
+`model` and `audio`. Streaming is unavailable and unknown fields return 400.
+
+```json
+{"model":"zealerx/campplus-mlx","audio":"<base64 WAV>"}
+```
+
+CAM++ returns a 192-value `embedding` for cosine comparisons. Emotion2vec+
+Large returns `scores` by label and UTMOS22 Strong returns a scalar `mos`.
+Request each model separately to combine these results.
 
 ## Music: `POST /v1/audio/music-generations`
 
