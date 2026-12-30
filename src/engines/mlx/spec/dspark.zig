@@ -642,15 +642,17 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
 }
 
 fn singleCopyLen(self: *Generator, st: *const dsv41_mod.State, longest: usize, limit: usize, suffix: u32, flash: bool) usize {
-    // The ladder prices sustained throughput. Stay fused when the budget can't fit two full rounds, including t1.
-    const remaining = self.max_tokens -| self.completion_tokens;
-    if (longest == spec_rounds.MAX_DRAFTS and limit < longest and !self.dspark_stochastic and
-        remaining >= 2 * spec_rounds.MAX_ROWS and st.n < 64 * 1024)
-    {
+    if (longest == spec_rounds.MAX_DRAFTS and limit < longest and !self.dspark_stochastic and st.n < 64 * 1024) {
         const gpu = device.device();
         if (gpu.gen == 17 and gpu.dies == 2 and gpu.nax) {
-            const priced = sizedCopyLen(self, longest, suffix, flash);
-            return if (priced == longest) priced else @min(priced, limit);
+            // Three 16-row verifies span eight fused rounds. For a shorter tail, widen only if
+            // the extra four rows beyond two fused rounds also cover the last partial round.
+            const remaining = self.max_tokens - self.completion_tokens;
+            const fused = limit + 1;
+            if (remaining >= 3 * spec_rounds.MAX_ROWS or (remaining - 1) % fused < spec_rounds.MAX_ROWS % fused) {
+                const priced = sizedCopyLen(self, longest, suffix, flash);
+                return if (priced == longest) priced else @min(priced, limit);
+            }
         }
     }
     return sizedCopyLen(self, limit, suffix, flash);
@@ -1734,11 +1736,12 @@ test "DSpark: only a full, profitable greedy copy can leave fused verify at shor
     const stats = &gen.dspark_pol.?.copy;
     for (0..3) |_| stats.observe(20, 5, 5);
     gen.max_tokens = 64;
-    gen.completion_tokens = 34;
-    try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
-    gen.completion_tokens = 33;
-    try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
-    gen.completion_tokens = 32;
+    for (16..48) |left| {
+        gen.completion_tokens = @intCast(64 - left);
+        const displaced = (try std.math.divCeil(usize, left, 6)) - (try std.math.divCeil(usize, left - 16, 6));
+        try testing.expectEqual(@as(usize, if (displaced == 3) 15 else 5), singleCopyLen(&gen, &st, 15, 5, 20, true));
+    }
+    gen.completion_tokens = 0;
     try testing.expectEqual(15, singleCopyLen(&gen, &st, 15, 5, 20, true));
     st.n += 1;
     try testing.expectEqual(5, singleCopyLen(&gen, &st, 15, 5, 20, true));
