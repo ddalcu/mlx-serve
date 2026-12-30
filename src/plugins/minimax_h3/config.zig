@@ -849,7 +849,7 @@ test "minimax_h3 driving_audio: escaped field names cannot bypass admission" {
     const normal =
         \\{"driving_audio":"AAAA","num_frames":56,"prompt":"aа😀"}
     ;
-    const escaped = "{\"" ++ ("\\u0061" ** 300) ++ "\":0," ++
+    const escaped = "{\"" ++ @as([1800]u8, @bitCast(@as([300][6]u8, @splat("\\u0061".*)))) ++ "\":0," ++
         \\"driving_\u0061udio":"AAAA","num_fr\u0061mes":56,"\u0070rompt":"a\u0430\ud83d\ude00"}
     ;
     const expected = billRequest(&d, &.{}, .of(normal));
