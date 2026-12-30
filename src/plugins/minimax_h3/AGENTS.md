@@ -28,6 +28,8 @@ A two-time pack samples only its trained step counts (`two_time.sigma_grids`), d
 the target starts at `(1-σ_k)·x0 + σ_k·noise` (audio at its own clock's σ) and steps k..steps-1 run; PDD and chains refuse.
 No `audio` = a silent clip (a zero soundtrack noised like a real one); to keep the original sound, send it, and a
 client that wants it bit-for-bit muxes it back over the output.
+`video_to_audio: true` with `init_video.frames` on base FL2VA anchors frame zero and holds the clean clip at t=1. Text keeps the video clock,
+audio starts from noise and only its rows step. Omit the video decoder and return just the soundtrack.
 `cfg_scale`/`stg_scale`/`pipeline` are ignored, not refused (the app sends them for every video backend).
 
 ## Rules

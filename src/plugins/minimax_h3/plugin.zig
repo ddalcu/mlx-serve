@@ -48,6 +48,7 @@ const Engine = struct {
     geometry: h3.Geometry,
     /// The REF2VA partition (the pack's declared tasks; its files are the FL2VA ones).
     supports_refs: bool,
+    supports_fl2va: bool,
     realita: bool,
     /// A pack declaring ref2va without t2va (FastH3 Omni) needs an image or video reference on every request.
     supports_t2va: bool,
@@ -98,6 +99,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         .machine = if (ctx.machine) |m| m.* else .{},
         .geometry = geometry,
         .realita = realita,
+        .supports_fl2va = config.declaresTask(gpa, cfg, "fl2va"),
         .supports_refs = realita or config.declaresTask(gpa, cfg, "ref2va"),
         .supports_t2va = config.declaresTask(gpa, cfg, "t2va"),
         .pdd = pdd,
@@ -374,6 +376,7 @@ const InitMedia = struct {
     pixels: ?A = null,
     waveform: ?A = null,
     silent: bool = false,
+    freeze_video: bool = false,
     step: u32 = 0,
 
     fn deinit(m: *InitMedia) void {
@@ -383,7 +386,7 @@ const InitMedia = struct {
 
     fn clip(m: *const InitMedia) ?h3.InitClip {
         const px = m.pixels orelse return null;
-        return .{ .pixels = px, .waveform = m.waveform, .silent = m.silent, .step = m.step };
+        return .{ .pixels = px, .waveform = m.waveform, .silent = m.silent, .step = m.step, .freeze_video = m.freeze_video };
     }
 };
 
@@ -405,16 +408,27 @@ fn fitSoundtrack(pcm: []const f32, want: usize) !?[]f32 {
 fn initClip(req: *const abi.Request, b: *const job.Body, need: InitNeeds, s: mlx.mlx_stream, out: *InitMedia) !?Verdict {
     const has_clip = fieldSet(b, "init_video");
     const has_step = fieldSet(b, "init_step");
+    if (b.get("video_to_audio")) |v| if (v != .bool) return bad("'video_to_audio' must be a boolean");
+    const frozen = b.flag("video_to_audio");
+    if (frozen) {
+        if (!has_clip) return bad("'video_to_audio' needs 'init_video' with source frames");
+        if (has_step) return bad("'video_to_audio' starts audio from noise; omit 'init_step'");
+        if (!need.audio_vae) return bad("'video_to_audio' requires the pack's audio VAE");
+    }
     if (!has_clip and !has_step) return null;
-    if (!has_step) return bad("'init_video' needs 'init_step': the step of the schedule to start from (1 to steps-1; lower keeps less of the clip)");
+    if (!has_step and !frozen) return bad("'init_video' needs 'init_step': the step of the schedule to start from (1 to steps-1; lower keeps less of the clip)");
     if (!has_clip) return bad("'init_step' needs 'init_video': the clip to start from ({\"frames\":[…],\"audio\":\"…\"})");
     if (need.pdd) return bad("'init_video' is not supported on a PDD student pack (FastH3 Omni): its fused heads run a fixed schedule from pure noise — load a REF2VA, FL2VA or Flash pack");
     if (need.chain_windows > 1) return bad("'init_video' cannot ride chained windows: send it with 'chain_windows' 1");
 
-    const sv = b.get("init_step").?;
-    if (need.steps < 2) return req.refuseFmt(.unsupported, "'init_step' needs a run of at least 2 steps", "'init_step' needs a run of at least 2 steps; this run has {d}", .{need.steps});
-    const k: i64 = if (sv == .integer) sv.integer else return req.refuseFmt(.unsupported, "'init_step' must be an integer", "'init_step' must be an integer in [1, {d}] for this {d}-step run", .{ need.steps - 1, need.steps });
-    if (k < 1 or k >= need.steps) return req.refuseFmt(.unsupported, "'init_step' is outside [1, steps-1]", "'init_step' must be in [1, {d}] for this {d}-step run; got {d}", .{ need.steps - 1, need.steps, k });
+    if (!frozen) {
+        const sv = b.get("init_step").?;
+        if (need.steps < 2) return req.refuseFmt(.unsupported, "'init_step' needs a run of at least 2 steps", "'init_step' needs a run of at least 2 steps; this run has {d}", .{need.steps});
+        const k: i64 = if (sv == .integer) sv.integer else return req.refuseFmt(.unsupported, "'init_step' must be an integer", "'init_step' must be an integer in [1, {d}] for this {d}-step run", .{ need.steps - 1, need.steps });
+        if (k < 1 or k >= need.steps) return req.refuseFmt(.unsupported, "'init_step' is outside [1, steps-1]", "'init_step' must be in [1, {d}] for this {d}-step run; got {d}", .{ need.steps - 1, need.steps, k });
+        out.step = @intCast(k);
+    }
+    out.freeze_video = frozen;
 
     const v = b.get("init_video").?;
     if (v != .object) return bad("'init_video' must be an object {\"frames\":[base64 PNG/JPEG…],\"audio\":\"<base64 WAV>\"}");
@@ -429,6 +443,7 @@ fn initClip(req: *const abi.Request, b: *const job.Body, need: InitNeeds, s: mlx
     const want: usize = @as(usize, need.audio_t) * @import("audio.zig").HOP_LENGTH;
     const au: std.json.Value = v.object.get("audio") orelse .null;
     if (au != .null) {
+        if (frozen) return bad("'video_to_audio' generates a new soundtrack; omit 'init_video.audio'");
         if (au != .string) return bad("'init_video'.audio must be a base64 WAV string");
         if (!need.audio_vae) return bad("'init_video'.audio needs the pack's audio VAE (audio_vae.safetensors), which this pack does not ship");
         const pcm = wav32kStereo(au.string) catch return bad("'init_video'.audio must be a PCM16/PCM24/float32 WAV");
@@ -438,7 +453,7 @@ fn initClip(req: *const abi.Request, b: *const job.Body, need: InitNeeds, s: mlx
         defer gpa.free(fitted);
         if (pcm.len / 2 != want) log.info("[video] minimax-h3 init_video soundtrack fitted from {d} to {d} samples\n", .{ pcm.len / 2, want });
         out.waveform = try planar(fitted);
-    } else if (need.audio_vae) {
+    } else if (need.audio_vae and !frozen) {
         const silence = try gpa.alloc(f32, want * 2);
         defer gpa.free(silence);
         @memset(silence, 0);
@@ -461,7 +476,6 @@ fn initClip(req: *const abi.Request, b: *const job.Body, need: InitNeeds, s: mlx
 
     out.pixels = try videoFrames(frames, need.height, need.width, 1, 2, s) orelse
         return bad("an 'init_video' frame could not be decoded (PNG/JPEG expected)");
-    out.step = @intCast(k);
     return null;
 }
 
@@ -556,6 +570,18 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     } else if (fieldSet(&b, "driving_audio") or fieldSet(&b, "motion_prompt")) return bad("'driving_audio' and 'motion_prompt' require a Realita pack");
     const student = e.realita or e.pdd != null;
     const two_time = if (e.geometry.two_time) |*tt| tt else null;
+    if (b.flag("video_to_audio")) {
+        inline for (.{ "fast", "turbo" }) |key| {
+            if (b.get(key)) |v| if (v != .bool) return bad("'video_to_audio' requires a boolean for '" ++ key ++ "'");
+        }
+        if (fieldSet(&b, "chain_windows") and b.uint("chain_windows") != 1) return bad("'video_to_audio' requires chain_windows 1");
+        if (!e.supports_fl2va or student or two_time != null or e.supports_refs or turbo or e.lora_n != 0)
+            return bad("'video_to_audio' requires a base FL2VA pack without adapters");
+        inline for (.{ "first_frame_image", "last_frame_image", "ref_images", "ref_videos", "ref_audios", "driving_audio" }) |key| {
+            if (fieldSet(&b, key)) return bad("'video_to_audio' does not support '" ++ key ++ "'");
+        }
+        if (b.flag("fast")) return bad("'video_to_audio' requires full audio steps; omit 'fast' or set it to false");
+    }
     if (turbo and (student or two_time != null)) return bad("'turbo' is the base model's few-step adapter — this pack is already a distilled student and runs its own trained steps");
     if (two_time != null and e.lora_n > 0) return bad("'lora_paths' targets the base model's blocks — a two-time pack has dropped and factored some of them");
     if (turbo and dir.fileBytes("turbo_lora.safetensors") == 0) return bad("this pack has no turbo_lora.safetensors — download minimax_h3_turbo_4step_ema_ckpt850.safetensors from hf.co/larryvrh/MiniMax-H3-Turbo-Lora (Apache-2.0) into the model folder as turbo_lora.safetensors");
@@ -654,6 +680,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .chain_windows = chain_windows,
         .audio_vae = dir.fileBytes("audio_vae.safetensors") > 0,
     }, s, &init) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
+    if (init.freeze_video) {
+        // FL2VA also conditions on the first picture at the usual keyframe timestep.
+        const first = h3.sliceFrames(init.pixels.?, 0, 1, s) catch |err| return job.failure(err, "could not extract the first frame");
+        kfs.buf[0] = .{ .anchor = .first, .pixels = first };
+        kfs.n = 1;
+    }
     if (init.pixels != null) log.info("[video] minimax-h3 init_video decoded from the request in {d} ms (base64 + image decode)\n", .{
         @as(u64, @intCast(init_t0.untilNow(std.Io.Threaded.global_single_threaded.io(), .boot).nanoseconds)) / 1_000_000,
     });
@@ -662,7 +694,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     // here, before any stage loads, since a Metal OOM mid-step is uncatchable.
     const distilled = turbo or student or two_time != null;
     const fast: ?bool = if (b.get("fast")) |v| (if (v == .bool) v.bool else null) else null;
-    const speed = h3.resolveSpeed(fast, distilled);
+    const speed = h3.resolveSpeed(if (init.freeze_video) false else fast, distilled);
     const bcast_row: u64 = if (speed.bcast_k > 0) @as(u64, e.geometry.dit.num_layers) * e.geometry.dit.hidden_size * 2 else 0;
     var ref_rows_buf: [h3.MAX_REF_TOTAL]config.RefRowItem = undefined;
     for (refs.items, 0..) |m, ri| ref_rows_buf[ri] = .{
@@ -811,20 +843,21 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const members = if (preview_only)
         std.fmt.allocPrint(gpa, "\"frames\":{d},\"height\":{d},\"width\":{d},\"fps\":{d},\"format\":\"jpeg\"", .{ res.frame_count, height, width, h3.FPS }) catch return job.failure(error.OutOfMemory, "out of memory")
     else
-        encodeResult(&res, s) catch |err| return job.failure(err, "MiniMax-H3 generation failed");
+        encodeResult(&res, init.freeze_video, s) catch |err| return job.failure(err, "MiniMax-H3 generation failed");
     gpa.free(e.result);
     e.result = members;
     return .ok;
 }
 
 /// [1,3,F,H,W] in [-1,1] as RGB8 frames, and the soundtrack as PCM16 when the pack has an audio VAE.
-fn encodeResult(res: *const h3.GenResult, s: mlx.mlx_stream) ![]u8 {
-    const rgb = try h3.pixelsToRgb8(gpa, res, s);
-    defer gpa.free(rgb);
+fn encodeResult(res: *const h3.GenResult, audio_only: bool, s: mlx.mlx_stream) ![]u8 {
     var pcm: ?[]u8 = null;
     defer if (pcm) |p| gpa.free(p);
     if (res.audio) |wave| pcm = try h3.audioToPcm16(gpa, wave, s);
     const audio: ?video_out.Audio = if (pcm) |p| .{ .sample_rate = @import("audio.zig").SAMPLE_RATE, .channels = 2, .pcm16 = p } else null;
+    if (audio_only) return video_out.soundtrack(gpa, audio orelse return error.MissingAudio);
+    const rgb = try h3.pixelsToRgb8(gpa, res, s);
+    defer gpa.free(rgb);
     return video_out.members(gpa, res.frame_count, res.height, res.width, h3.FPS, rgb, audio);
 }
 
@@ -1620,5 +1653,74 @@ test "minimax_h3 plugin: Realita requires a portrait, driving WAV and a supporte
         const outcome = try pack.run(c[0]);
         try testing.expect(outcome == .refused);
         try testing.expect(std.mem.indexOf(u8, outcome.refused.why.slice(), c[1]) != null);
+    }
+}
+
+test "minimax_h3 video_to_audio needs only source pictures and starts audio from noise" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const m: abi.Machine = .{};
+    const req: abi.Request = .{ .body = .of("{}"), .machine = &m };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const base: InitNeeds = .{ .width = 64, .height = 64, .frame_count = 5, .requested_frames = 5, .audio_t = 12, .steps = 2, .pdd = false, .chain_windows = 1, .audio_vae = true };
+    var silent = base;
+    silent.audio_vae = false;
+    const five = try testFrames(a, 5, 64, 64);
+    const good = try std.fmt.allocPrint(a, "{{\"video_to_audio\":true,\"init_video\":{{\"frames\":{s}}}}}", .{five});
+    const cases = [_]struct { body: []const u8, need: InitNeeds = base, needle: []const u8 }{
+        .{ .body = "{\"video_to_audio\":true}", .needle = "init_video" },
+        .{ .body = "{\"video_to_audio\":1}", .needle = "boolean" },
+        .{ .body = "{\"video_to_audio\":true,\"init_video\":{},\"init_step\":1}", .needle = "init_step" },
+        .{ .body = good, .need = silent, .needle = "audio VAE" },
+        .{ .body = try std.fmt.allocPrint(a, "{{\"video_to_audio\":true,\"init_video\":{{\"frames\":{s},\"audio\":\"x\"}}}}", .{five}), .needle = "soundtrack" },
+    };
+    for (cases) |c| {
+        var b = job.Body.parse(a, c.body).?;
+        defer b.deinit();
+        var out: InitMedia = .{};
+        defer out.deinit();
+        const v = (try initClip(&req, &b, c.need, s, &out)) orelse return error.ExpectedRejection;
+        try testing.expect(std.mem.indexOf(u8, v.why.slice(), c.needle) != null);
+    }
+    var b = job.Body.parse(a, good).?;
+    defer b.deinit();
+    var out: InitMedia = .{};
+    defer out.deinit();
+    try testing.expect((try initClip(&req, &b, base, s, &out)) == null);
+    const clip = out.clip().?;
+    try testing.expect(clip.freeze_video and clip.step == 0 and clip.waveform == null);
+}
+
+test "minimax_h3 video_to_audio requires explicit FL2VA support before loading the clip" {
+    const TextOnly = struct {
+        pub const plugin = config.plugin;
+        pub const table = @import("plugin.zig").table;
+        pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+            return refTasksFixture(a, false, "\"tasks\":[\"t2va\"]");
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try @import("../../sdk/testing/media_pack.zig").MediaPack(TextOnly).open(arena.allocator());
+    defer pack.close();
+    const out = try pack.run("{\"prompt\":\"wind\",\"video_to_audio\":true,\"init_video\":{}}");
+    try testing.expect(out == .refused and std.mem.indexOf(u8, out.refused.why.slice(), "base FL2VA") != null);
+}
+
+test "minimax_h3 video_to_audio requires explicit single-window options of the right type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try @import("../../sdk/testing/media_pack.zig").MediaPack(@This()).open(arena.allocator());
+    defer pack.close();
+    inline for (.{
+        .{ "\"fast\":1", "fast" },
+        .{ "\"turbo\":\"true\"", "turbo" },
+        .{ "\"chain_windows\":\"1\"", "chain_windows" },
+        .{ "\"chain_windows\":2", "chain_windows" },
+    }) |case| {
+        const out = try pack.run("{\"prompt\":\"wind\",\"video_to_audio\":true," ++ case[0] ++ "}");
+        try testing.expect(out == .refused and std.mem.indexOf(u8, out.refused.why.slice(), case[1]) != null);
     }
 }

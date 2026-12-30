@@ -109,6 +109,12 @@ What a plugin's `AGENTS.md` leaves out: checkpoint layout, preprocessing contrac
 
 ### MiniMax-H3 (`minimax_h3`)
 
+To generate a soundtrack on a base FL2VA pack, send `video_to_audio: true` to `/v1/video/generations` with a prompt,
+width, height, `num_frames` and `init_video.frames` (base64 PNG or JPEG at that size, exactly 17k+5 frames).
+The response carries only a 32 kHz stereo soundtrack in the usual `audio_*` fields. The client keeps the picture and
+mixes the track. This uses one window and all
+denoising steps. Omit `init_step`, input audio, keyframes, references, adapters and acceleration options.
+
 - Position coordinates are normalized by area on each axis, so the aspect ratio moves every one: raw indices give the wrong framing. RoPE covers 96 of the 128 head dims.
 - Video and audio have their own sigma shifts (12 and 3). The audio velocity is scaled by the ratio of the two clocks so both integrate on the video schedule; with Turbo it steps by the exact audio difference (`audioStepFactor`).
 - The visual VAE is a transformer whose positions normalize over the extent it is given, so a tile is not a slice of an untiled pass. Its 5-token chunks with 2 of overlap are trained in.
