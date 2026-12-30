@@ -112,8 +112,10 @@ What a plugin's `AGENTS.md` leaves out: checkpoint layout, preprocessing contrac
 To generate a soundtrack on a base FL2VA pack, send `video_to_audio: true` to `/v1/video/generations` with a prompt,
 width, height, `num_frames` and `init_video.frames` (base64 PNG or JPEG at that size, exactly 17k+5 frames).
 The response carries only a 32 kHz stereo soundtrack in the usual `audio_*` fields. The client keeps the picture and
-mixes the track. Repeat the last picture to reach the next supported count (120 → 124), then trim the bed to the
-original duration at 24 fps. Use one window, up to 1 GiB of decoded RGB and 1 MiB of PCM16. Admission also prices
+mixes the track. Repeat the last picture to reach the next supported count (120 → 124). Verify exactly
+`round(padded_frames × 40 / 24) × 800` stereo sample frames, then trim or zero-pad to `round(original_frames × 32000 / 24)`.
+Set `soundtrack_mlx_noise: true` only to compare staged MLX anchor and noise draws. It leaves the source video fixed.
+Use one window, up to 1 GiB of decoded RGB and 1 MiB of PCM16. Admission also prices
 one row per UTF-8 prompt byte. Frozen video uses every denoising step and the exact audio clock.
 Omit `init_step`, input audio, keyframes, references, adapters and acceleration options.
 
