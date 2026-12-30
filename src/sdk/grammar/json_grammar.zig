@@ -1585,49 +1585,6 @@ test "an object that declares no properties accepts any keys" {
     try testing.expectError(error.GrammarRejected, feed(&closed, "{\"other\""));
 }
 
-test "bounded closed objects reserve the last key for required properties" {
-    var schema = try parseSchema(testing.allocator,
-        \\{"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"boolean"}},"required":["b"],"minProperties":1,"maxProperties":1,"additionalProperties":false}
-    );
-    defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
-    defer g.deinit();
-    try feed(&g, "{\"");
-    const mask = try g.allowedBytes();
-    try testing.expect(!mask.contains('a'));
-    try testing.expect(mask.contains('b'));
-    try feed(&g, "b\":true");
-    try testing.expect(!(try g.allowedBytes()).contains(','));
-    try feed(&g, "}");
-    try testing.expect(g.isComplete());
-}
-
-test "closed object with a lower bound cannot close early" {
-    var schema = try parseSchema(testing.allocator,
-        \\{"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"boolean"}},"minProperties":2,"additionalProperties":false}
-    );
-    defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
-    defer g.deinit();
-    try feed(&g, "{\"a\":true");
-    try testing.expect(!(try g.allowedBytes()).contains('}'));
-    try feed(&g, ",\"b\":false}");
-    try testing.expect(g.isComplete());
-}
-
-test "closed empty object cannot start a key" {
-    var schema = try parseSchema(testing.allocator,
-        \\{"type":"object","additionalProperties":false}
-    );
-    defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
-    defer g.deinit();
-    try feed(&g, "{");
-    try testing.expect(!(try g.allowedBytes()).contains('"'));
-    try feed(&g, "}");
-    try testing.expect(g.isComplete());
-}
-
 test "disjoint union masks types and preserves nested constraints" {
     for ([_][]const u8{
         \\{"anyOf":[{"type":"null"},{"type":"object","properties":{"item":{"type":["array","string"],"minItems":1,"minLength":1,"items":{"type":"integer"}}},"required":["item"],"additionalProperties":false}]}
@@ -1651,27 +1608,41 @@ test "disjoint union masks types and preserves nested constraints" {
     }
 }
 
-test "impossible alternatives are masked while viable alternatives keep their types" {
-    for ([_]struct { schema: []const u8, blocked: []const u8, value: []const u8 = "null" }{
+test "schema masks preserve viable completions" {
+    const bounded_required =
+        \\{"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"boolean"}},"required":["b"],"minProperties":1,"maxProperties":1,"additionalProperties":false}
+    ;
+    const impossible_optional =
+        \\{"type":"object","additionalProperties":false,"minProperties":1,"properties":{
+        \\ "bad":{"type":"object","additionalProperties":false,"minProperties":1},
+        \\ "ok":{"type":"boolean"}}}
+    ;
+    for ([_]struct {
+        schema: []const u8,
+        prefix: []const u8 = "",
+        blocked: []const u8,
+        allowed: []const u8 = "",
+        suffix: []const u8 = "null",
+    }{
         .{
             .schema =
             \\{"type":["null","object"],"properties":{},"additionalProperties":false,"minProperties":1}
             ,
-            .value = "null",
+            .suffix = "null",
             .blocked = "{\"",
         },
         .{
             .schema =
             \\{"anyOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"boolean"},{"type":"array","minItems":1,"items":{"type":"integer"}}]}
             ,
-            .value = "[1]",
+            .suffix = "[1]",
             .blocked = "{\"",
         },
         .{
             .schema =
             \\{"oneOf":[{"type":"object","additionalProperties":false,"minProperties":1},{"type":"boolean"}]}
             ,
-            .value = "true",
+            .suffix = "true",
             .blocked = "{\"",
         },
         .{ .schema = "{\"type\":[\"null\",\"object\"],\"additionalProperties\":false,\"minProperties\":4294967296}", .blocked = "{" },
@@ -1687,35 +1658,43 @@ test "impossible alternatives are masked while viable alternatives keep their ty
         .{ .schema = "{\"type\":[\"null\",\"array\"],\"minItems\":1,\"maxItems\":0}", .blocked = "[" },
         .{ .schema = "{\"anyOf\":[{\"type\":\"string\",\"minLength\":3,\"maxLength\":1},{\"type\":\"null\"}]}", .blocked = "\"" },
         .{ .schema = "{\"oneOf\":[{\"type\":\"array\",\"minItems\":3,\"maxItems\":1},{\"type\":\"null\"}]}", .blocked = "[" },
+        .{ .schema = "{\"type\":[\"null\",\"object\"],\"properties\":{},\"required\":[\"x\"],\"additionalProperties\":false}", .blocked = "{\"" },
+        .{ .schema = "{\"type\":[\"null\",\"object\"],\"required\":[\"x\"],\"additionalProperties\":false}", .blocked = "{\"" },
+        .{
+            .schema =
+            \\{"type":["null","object"],"properties":{"present":{"type":"null"},"spare":{"type":"null"}},"required":["present","missing"],"additionalProperties":false}
+            ,
+            .blocked = "{",
+        },
+        .{ .schema = bounded_required, .prefix = "{\"", .blocked = "a", .allowed = "b", .suffix = "b\":true}" },
+        .{ .schema = bounded_required, .prefix = "{\"b\":true", .blocked = ",", .suffix = "}" },
+        .{
+            .schema =
+            \\{"type":"object","properties":{"a":{"type":"boolean"},"b":{"type":"boolean"}},"minProperties":2,"additionalProperties":false}
+            ,
+            .prefix = "{\"a\":true",
+            .blocked = "}",
+            .suffix = ",\"b\":false}",
+        },
+        .{ .schema = "{\"type\":\"object\",\"additionalProperties\":false}", .prefix = "{", .blocked = "\"", .suffix = "}" },
+        .{ .schema = impossible_optional, .prefix = "{", .blocked = "}", .suffix = "\"ok\":true}" },
+        .{ .schema = impossible_optional, .prefix = "{\"", .blocked = "b", .suffix = "ok\":true}" },
+        .{ .schema = impossible_optional, .prefix = "{\"ok\":true", .blocked = ",", .suffix = "}" },
     }) |case| {
         var schema = try parseSchema(testing.allocator, case.schema);
         defer schema.deinit();
         var g = try Grammar.init(testing.allocator, &schema);
         defer g.deinit();
+        try feed(&g, case.prefix);
         const mask = try g.allowedBytes();
-        for (case.blocked) |byte| try testing.expect(!mask.contains(byte));
-        try feed(&g, case.value);
+        for (case.blocked) |byte| {
+            try testing.expect(!mask.contains(byte));
+            try testing.expect(!try g.acceptByte(byte));
+        }
+        for (case.allowed) |byte| try testing.expect(mask.contains(byte));
+        try feed(&g, case.suffix);
         try testing.expect(g.isComplete());
     }
-}
-
-test "an impossible optional property cannot consume a closed object's key budget" {
-    var schema = try parseSchema(testing.allocator,
-        \\{"type":"object","additionalProperties":false,"minProperties":1,"properties":{
-        \\ "bad":{"type":"object","additionalProperties":false,"minProperties":1},
-        \\ "ok":{"type":"boolean"}}}
-    );
-    defer schema.deinit();
-    var g = try Grammar.init(testing.allocator, &schema);
-    defer g.deinit();
-    try feed(&g, "{");
-    try testing.expect(!try g.acceptByte('}'));
-    try feed(&g, "\"");
-    try testing.expect(!try g.acceptByte('b'));
-    try feed(&g, "ok\":true");
-    try testing.expect(!(try g.allowedBytes()).contains(','));
-    try feed(&g, "}");
-    try testing.expect(g.isComplete());
 }
 
 test "an impossible open-object property cannot be emitted as an extra key" {

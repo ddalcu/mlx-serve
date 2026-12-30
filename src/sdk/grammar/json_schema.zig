@@ -214,12 +214,15 @@ fn hasValue(node: *const Node) bool {
             if (node.obj_min_properties > node.obj_max_properties or
                 node.obj_required_count > node.obj_max_properties) return false;
             var viable: usize = 0;
+            var viable_required: usize = 0;
             for (node.obj_properties) |prop| {
                 if (!prop.schema.impossible) {
                     viable += 1;
+                    viable_required += @intFromBool(prop.required);
                 } else if (prop.required) return false;
             }
-            return node.obj_additional or viable >= node.obj_min_properties;
+            return viable_required == node.obj_required_count and
+                (node.obj_additional or viable >= node.obj_min_properties);
         },
         .any_of => {
             for (node.any_of_options) |option| if (!option.impossible) return true;
@@ -397,23 +400,34 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8) ParseError
             .arr_max_items = readU32(obj, "maxItems"),
         };
     } else if (std.mem.eql(u8, t, "object")) {
-        const props = if (obj.get("properties")) |pv|
-            try parseProperties(ctx, pv, obj.get("required"))
-        else
-            &[_]Property{};
+        const properties = obj.get("properties");
         // additionalProperties defaults to `false` (OpenAI strict semantics). A bare
         // `{"type":"object"}` is the exception: closed, it could only ever be `{}`.
-        var additional = obj.get("properties") == null;
+        var additional = properties == null;
         if (obj.get("additionalProperties")) |ap| {
             // `additionalProperties: <schema>` would constrain extra keys; we don't
             // model that yet, so treat any non-bool form as "allow any extra".
             additional = ap != .bool or ap.bool;
         }
-        var required_count: u32 = 0;
-        for (props) |prop| required_count += @intFromBool(prop.required);
+        var required: std.StringHashMapUnmanaged(void) = .empty;
+        if (properties != null or !additional) {
+            if (obj.get("required")) |r| {
+                if (r != .array) return error.InvalidSchema;
+                for (r.array.items) |item| {
+                    if (item != .string) return error.InvalidSchema;
+                    try required.put(arena, item.string, {});
+                }
+            }
+        }
+        const props = if (properties) |pv| try parseProperties(ctx, pv, required) else &[_]Property{};
+        var declared_required: u32 = 0;
+        for (props) |prop| declared_required += @intFromBool(prop.required);
+        // A closed branch cannot supply a required name outside its properties.
+        const required_count: u32 = if (additional) declared_required else @intCast(required.count());
         const min = if (additional) 0 else (try propertyBound(obj, "minProperties")) orelse 0;
         const max = if (additional) std.math.maxInt(u32) else (try propertyBound(obj, "maxProperties")) orelse std.math.maxInt(u32);
-        if (min > max or min > props.len or required_count > max) ctx.needs_viability_check = true;
+        if (min > max or min > props.len or required_count > max or
+            required_count != declared_required) ctx.needs_viability_check = true;
         node.* = .{
             .kind = .object,
             .obj_properties = props,
@@ -441,21 +455,11 @@ fn contradictoryBounds(min: ?u32, max: ?u32) bool {
 fn parseProperties(
     ctx: *Ctx,
     properties: std.json.Value,
-    required: ?std.json.Value,
+    required: std.StringHashMapUnmanaged(void),
 ) ParseError![]Property {
     const arena = ctx.arena;
     if (properties != .object) return error.InvalidSchema;
     const map = properties.object;
-
-    // Build required set
-    var req_set: std.StringHashMapUnmanaged(void) = .empty;
-    if (required) |r| {
-        if (r != .array) return error.InvalidSchema;
-        for (r.array.items) |item| {
-            if (item != .string) return error.InvalidSchema;
-            try req_set.put(arena, item.string, {});
-        }
-    }
 
     var props = try arena.alloc(Property, map.count());
     var i: usize = 0;
@@ -466,7 +470,7 @@ fn parseProperties(
         props[i] = .{
             .name = name_owned,
             .schema = child,
-            .required = req_set.contains(name_owned),
+            .required = required.contains(name_owned),
         };
     }
     // Sort alphabetically — keeps prefix-matching deterministic regardless of
