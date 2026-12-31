@@ -1703,14 +1703,14 @@ pub const DflashCtx = struct {
 
 // ── Forward helpers ──
 
-inline fn rmsNormFn(x: mlx.mlx_array, w: mlx.mlx_array, eps: f32, s: mlx.mlx_stream) !mlx.mlx_array {
+pub inline fn rmsNormFn(x: mlx.mlx_array, w: mlx.mlx_array, eps: f32, s: mlx.mlx_stream) !mlx.mlx_array {
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_fast_rms_norm(&out, x, w, eps, s));
     return out;
 }
 
 /// silu(gate) * up.
-fn swiglu(gate: mlx.mlx_array, up: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn swiglu(gate: mlx.mlx_array, up: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     var sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sig);
     try mlx.check(mlx.mlx_sigmoid(&sig, gate, s));
@@ -1724,7 +1724,7 @@ fn swiglu(gate: mlx.mlx_array, up: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_ar
 
 /// Reshape a projected Q/K tensor to heads, apply per-head RMS norm, transpose
 /// to `[B, heads, L, hd]`, and optionally apply RoPE at `rope_offset`.
-fn finishHeads(
+pub fn finishHeads(
     proj: mlx.mlx_array,
     norm_w: mlx.mlx_array,
     n_heads: u32,
@@ -1793,7 +1793,7 @@ fn projectHeads(
 /// "bidirectional sliding" reduces to a back-window over context plus full
 /// visibility inside the block whenever `q_len <= window`). Full layers see
 /// everything → null.
-fn buildBlockMask(
+pub fn buildBlockMask(
     layer_type: LayerType,
     base_pos: usize,
     ctx_len: usize,
@@ -2113,7 +2113,7 @@ fn convFinish(
 }
 
 /// `base_kernel[half]` → `[ksize, H]`.
-fn baseKernelHalf(base_kernel: mlx.mlx_array, half: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn baseKernelHalf(base_kernel: mlx.mlx_array, half: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
     const bsh = mlx.getShape(base_kernel); // [2, ksize, H]
     var cut = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cut);
@@ -2602,12 +2602,24 @@ pub fn selectPath(
 ) !SelectedPath {
     var lat = try lattice(allocator, sel, top_k, blk_hidden, draft_logits, anchor_id, s);
     defer lat.deinit(allocator);
+    return tracePath(allocator, .{ .m = lat.m, .k = lat.k, .cands = lat.cands, .unary = lat.unary, .e0 = lat.e0, .e = lat.e }, temperature, rand);
+}
+
+pub const LatticeView = struct {
+    m: usize,
+    k: usize,
+    cands: []const i32,
+    unary: []const f32,
+    e0: []const f32,
+    e: []const f32,
+};
+
+pub fn tracePath(allocator: std.mem.Allocator, lat: LatticeView, temperature: f32, rand: std.Random) !SelectedPath {
     const m = lat.m;
     const k = lat.k;
     const cand_data = lat.cands;
     const unary_data = lat.unary;
     const e0_data = lat.e0;
-    const e_data: ?[]const f32 = if (lat.e.len > 0) lat.e else null;
 
     const stochastic = temperature > 0;
     var out = SelectedPath{
@@ -2634,7 +2646,7 @@ pub fn selectPath(
     while (t < m) : (t += 1) {
         const scores = scores_buf[0..k];
         for (scores, 0..) |*sc, j| {
-            const edge = if (t == 0) e0_data[j] else e_data.?[(t - 1) * k * k + prev_idx * k + j];
+            const edge = if (t == 0) e0_data[j] else lat.e[(t - 1) * k * k + prev_idx * k + j];
             sc.* = unary_data[t * k + j] + edge;
         }
         var choice: usize = 0;
@@ -2913,7 +2925,7 @@ pub fn appendContext(
 
 /// A copy of `x` in `like`'s dtype. An f16 trunk (Hadamard packs) feeding a
 /// bf16 drafter otherwise promotes every drafter op to f32, off the row lanes.
-fn toDrafterDtype(x: mlx.mlx_array, like: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn toDrafterDtype(x: mlx.mlx_array, like: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     const dt = mlx.mlx_array_dtype(like);
@@ -2948,7 +2960,7 @@ pub fn encodeContext(model: *const DflashModel, captures: []const mlx.mlx_array)
 }
 
 /// V path on an already-projected tensor: reshape + transpose, no norm, no RoPE.
-fn finishHeadsNoNorm(
+pub fn finishHeadsNoNorm(
     proj: mlx.mlx_array,
     n_heads: u32,
     head_dim: u32,
@@ -3186,6 +3198,10 @@ pub fn forwardBlock(
 // ── Tests ──
 
 const testing = std.testing;
+
+test {
+    _ = @import("lanes.zig");
+}
 
 const MUSE_ASSISTANT_CONFIG_JSON =
     \\{

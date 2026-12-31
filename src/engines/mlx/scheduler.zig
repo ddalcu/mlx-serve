@@ -169,6 +169,8 @@ test {
     _ = @import("scheduler/params.zig");
     _ = @import("slot.zig");
     _ = @import("spec/dflash_gate.zig");
+    _ = @import("spec/dflash_group.zig");
+    _ = @import("spec/dflash_group_plan.zig");
     _ = @import("spec/mtp_groups.zig");
     _ = @import("spec/wiring.zig");
     _ = @import("step.zig");

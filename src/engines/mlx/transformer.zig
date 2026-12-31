@@ -563,6 +563,7 @@ pub const Transformer = struct {
     // engines/mlx/batched/layered.zig
     pub const forwardMoeBatchedDecode = @import("batched/layered.zig").forwardMoeBatchedDecode;
     pub const forwardMoeBatchedVerify = @import("batched/layered.zig").forwardMoeBatchedVerify;
+    pub const forwardBatchedCapture = @import("batched/layered.zig").forwardBatchedCapture;
     pub const forwardBatchedDecode = @import("batched/layered.zig").forwardBatchedDecode;
     pub const sliceBatchRows = @import("batched/layered.zig").sliceBatchRows;
     pub const flushDeferredPle = @import("plugin/settle.zig").flush;

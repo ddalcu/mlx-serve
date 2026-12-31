@@ -36,6 +36,7 @@
 - **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
 - **A warm-up that a busy server cut short runs again at the next load**, instead of never.
 - **A streamed chat or `/v1/messages` reply logs how long it took**: its `<- N+M tokens streamed (Nms)` line carries the time, as a streamed `/v1/completions` reply's already did.
+- **Two to four chats on a dense model with a DFlash drafter now draft together** (Muse-Glimmer on the MLX engine) instead of taking turns or giving up drafting.
 
 ### Before you upgrade
 

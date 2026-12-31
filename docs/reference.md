@@ -492,9 +492,11 @@ A small assistant transformer drafts `block_size - 1` tokens in one forward, con
 5. **Verify**: the standard invariant, and this forward's captures are the next round's context.
 6. **Partial accept**: an offset-only `cache.truncate`; the captures are cut to the accepted rows, with no second forward.
 
+**A shared round** (`dflash_group.zig`): 2 to 4 requests of one dense model draft in one assistant forward (`dflash/lanes.zig`) and verify as 2x8, 3x5 or 4x4 rows of one trunk forward. Each accepts, rolls back and commits on its own. Three or four that keep too few tokens a round go back to plain batched decode (`dflash_group_plan.loses`).
+
 **Width**: the block is the verify width, and a verify forward's cost is a step function of it. Without a wide verify lane (`wideVerifyLaneAvailable`) the block is capped at `NO_WIDE_LANE_BLOCK_CAP`; an explicit `--draft-block-size` clamps against the config only. A draft-only head (`DEFAULT_DRAFT_HEAD_BITS`) is off: at that width it costs more acceptance than it saves in bytes.
 
-**Diagnosis**: `[spec-stats] mode=dflash`; `MLX_SERVE_DIAG=dflash-trace` attributes a round, with eval barriers that change its timing. Oracle: `tests/dump_dflash_fixtures.py`, `DFLASH_FIXTURES`.
+**Diagnosis**: `[spec-stats] mode=dflash`, and `dflash_group lanes=N` for shared rounds; `MLX_SERVE_DIAG=dflash-trace` attributes a round, with eval barriers that change its timing. Oracle: `tests/dump_dflash_fixtures.py`, `DFLASH_FIXTURES`.
 
 ### Exact draft trees on NAX (dense 27B, DFlash2)
 

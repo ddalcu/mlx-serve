@@ -296,8 +296,9 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // guard is unaffected.
     // A row-exact trunk samples with the serial sampler's keys: drafts
     // drawn with the verify row's key, rows kept only while they match.
-    const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
-    const stochastic = self.sampling.temperature > 0.01 and !serial;
+    const mode = self.dflashSamplingMode();
+    const serial = mode.serial;
+    const stochastic = mode.stochastic;
     // Prefix snapshots keep assistant K/V without the LiLiCorr anchor, and a `.company`
     // re-arm starts on an empty window. A plain round supplies a fresh committed row for
     // the next draft in both cases.
@@ -667,6 +668,160 @@ pub const VerifyIn = struct {
     draft_q: mlx.mlx_array,
 };
 
+pub const AcceptIn = struct {
+    logits: mlx.mlx_array,
+    draft_ids: mlx.mlx_array,
+    draft_q: mlx.mlx_array = .{ .ctx = null },
+    sel_path: ?*const dflash_mod.SelectedPath,
+    m: u32,
+    m_draft: u32,
+    serial: bool,
+    stochastic: bool,
+};
+
+pub const Accept = union(enum) {
+    sampled: MtpBatchedGraph,
+    picked: CommittedArgmax,
+
+    pub fn deinit(self: *Accept) void {
+        switch (self.*) {
+            inline else => |*x| x.deinit(),
+        }
+    }
+
+    pub fn appendEvalArrays(self: *const Accept, vec: mlx.mlx_vector_array) void {
+        switch (self.*) {
+            .sampled => |bg| {
+                _ = mlx.mlx_vector_array_append_value(vec, bg.accept_p);
+                if (bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, bg.accept_q);
+                _ = mlx.mlx_vector_array_append_value(vec, bg.corr_samples);
+            },
+            .picked => |p| _ = mlx.mlx_vector_array_append_value(vec, p.lazy()),
+        }
+    }
+};
+
+pub const Decision = struct { accepted: u32, next: u32 };
+
+pub fn dflashAcceptGraph(self: *Generator, allocator: std.mem.Allocator, r: AcceptIn) !Accept {
+    const s = self.xfm.s;
+    const m = r.m;
+    // Committed entries: masked like every other block decoder's.
+    if (!r.stochastic) return .{ .picked = if (r.serial)
+        try self.verifySerialSamples(r.logits, 1 + m)
+    else
+        try verifyArgmax(r.logits, self.sampling.suppress_mask, s) };
+
+    const probs_all = try probsAllPositions(r.logits, self.sampling, s);
+    defer _ = mlx.mlx_array_free(probs_all);
+
+    const draft_arrs = try allocator.alloc(mlx.mlx_array, m);
+    var draft_arrs_n: usize = 0;
+    defer {
+        for (draft_arrs[0..draft_arrs_n]) |arr| _ = mlx.mlx_array_free(arr);
+        allocator.free(draft_arrs);
+    }
+    var draft_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(draft_flat);
+    try mlx.check(mlx.mlx_reshape(&draft_flat, r.draft_ids, &[_]c_int{@intCast(m)}, 1, s));
+    for (draft_arrs, 0..) |*slot, idx| {
+        slot.* = mlx.mlx_array_new();
+        draft_arrs_n = idx + 1;
+        const idx_c: c_int = @intCast(idx);
+        try mlx.check(mlx.mlx_slice(slot, draft_flat, &[_]c_int{idx_c}, 1, &[_]c_int{idx_c + 1}, 1, &[_]c_int{1}, 1, s));
+    }
+
+    var q_rows: ?[]mlx.mlx_array = null;
+    var q_rows_n: usize = 0;
+    defer if (q_rows) |rows| {
+        for (rows[0..q_rows_n]) |arr| _ = mlx.mlx_array_free(arr);
+        allocator.free(rows);
+    };
+    if (r.draft_q.ctx != null or r.sel_path != null) {
+        const rows = try allocator.alloc(mlx.mlx_array, m);
+        q_rows = rows;
+        for (rows, 0..) |*slot, idx| {
+            slot.* = if (r.draft_q.ctx != null)
+                try sliceProbRow(r.draft_q, @intCast(idx), s)
+            else
+                try selectorQRow(r.sel_path.?, idx, r.m_draft, mlx.getShape(r.logits)[2], s);
+            q_rows_n = idx + 1;
+        }
+    }
+
+    return .{ .sampled = try mtpBatchedAcceptGraph(
+        probs_all,
+        draft_arrs,
+        if (q_rows) |rows| rows else null,
+        m,
+        self.nextDraw(),
+        s,
+    ) };
+}
+
+pub fn dflashDecide(self: *Generator, accept: *Accept, t1: u32, drafts: []const u32, serial: bool) !Decision {
+    const m = drafts.len;
+    var accepted: u32 = 0;
+    switch (accept.*) {
+        .sampled => |*bg| {
+            try mlx.check(mlx.mlx_array_eval(bg.accept_p));
+            const p_data = mlx.mlx_array_data_float32(bg.accept_p) orelse return error.MlxArrayDataNull;
+            var q_data: ?[]const f32 = null;
+            if (bg.accept_q.ctx != null) {
+                try mlx.check(mlx.mlx_array_eval(bg.accept_q));
+                const q_ptr = mlx.mlx_array_data_float32(bg.accept_q) orelse return error.MlxArrayDataNull;
+                q_data = q_ptr[0..m];
+            }
+            accepted = mtp_acceptance.exactPrefix(p_data[0..m], q_data, null, &self.prng);
+        },
+        .picked => |*p| {
+            try mlx.check(mlx.mlx_array_eval(p.lazy()));
+            const picked = try p.ids(1 + m);
+            while (accepted < m and @as(u32, @intCast(picked[accepted])) == drafts[accepted]) accepted += 1;
+        },
+    }
+
+    // A speculative verify may accept the whole block even when only a
+    // few output positions remain. Cap the accepted prefix BEFORE cache
+    // and assistant-context commit so every representation of the turn —
+    // returned tokens, generated_ids, usage, KV and DFlash context — ends
+    // at exactly max_tokens.
+    accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
+    const cut = self.draftCut(t1, drafts[0..accepted]);
+    if (cut) |i| accepted = @intCast(i);
+    if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
+    if (cut != null) return .{ .accepted = accepted, .next = drafts[accepted] };
+
+    switch (accept.*) {
+        .sampled => |*bg| {
+            try mlx.check(mlx.mlx_array_eval(bg.corr_samples));
+            const corr = mlx.mlx_array_data_int32(bg.corr_samples) orelse return error.MlxArrayDataNull;
+            return .{ .accepted = accepted, .next = @intCast(corr[accepted]) };
+        },
+        .picked => |*p| return .{ .accepted = accepted, .next = @intCast((try p.ids(1 + m))[accepted]) },
+    }
+}
+
+pub fn dflashCommitTokens(self: *Generator, allocator: std.mem.Allocator, t1: u32, drafts: []const u32, d: Decision) ![]u32 {
+    const tokens = try allocator.alloc(u32, 1 + d.accepted);
+    errdefer allocator.free(tokens);
+    tokens[0] = t1;
+    @memcpy(tokens[1..], drafts[0..d.accepted]);
+    try self.generated_ids.appendSlice(allocator, tokens);
+    self.dflash_accepted_tokens += d.accepted;
+    self.next_token_id = d.next;
+    self.advanceStep(@intCast(tokens.len));
+    self.dflash_stats.record(@intCast(drafts.len), d.accepted);
+    return tokens;
+}
+
+pub const SamplingMode = struct { serial: bool, stochastic: bool };
+
+pub fn dflashSamplingMode(self: *const Generator) SamplingMode {
+    const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
+    return .{ .serial = serial, .stochastic = self.sampling.temperature > 0.01 and !serial };
+}
+
 /// Phases 2-4 of a DFlash round: verify `[t1, drafts]` with the layer taps, accept, roll back and commit.
 pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn) !DrafterStepResult {
     const xfm = self.xfm;
@@ -747,65 +902,17 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     }
 
     // ── Phase 3: decide the longest accepted prefix ──
-    const vl_shape = mlx.getShape(verify_logits);
-    var batched_accept: ?MtpBatchedGraph = null;
-    defer if (batched_accept) |*bg| bg.deinit();
-    if (stochastic) {
-        const probs_all = try probsAllPositions(verify_logits, self.sampling, s);
-        defer _ = mlx.mlx_array_free(probs_all);
-
-        const draft_arrs = try allocator.alloc(mlx.mlx_array, m);
-        var draft_arrs_n: usize = 0;
-        defer {
-            for (draft_arrs[0..draft_arrs_n]) |arr| _ = mlx.mlx_array_free(arr);
-            allocator.free(draft_arrs);
-        }
-        var draft_flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(draft_flat);
-        try mlx.check(mlx.mlx_reshape(&draft_flat, draft_ids, &[_]c_int{@intCast(m)}, 1, s));
-        for (draft_arrs, 0..) |*slot, idx| {
-            slot.* = mlx.mlx_array_new();
-            draft_arrs_n = idx + 1;
-            const idx_c: c_int = @intCast(idx);
-            try mlx.check(mlx.mlx_slice(slot, draft_flat, &[_]c_int{idx_c}, 1, &[_]c_int{idx_c + 1}, 1, &[_]c_int{1}, 1, s));
-        }
-
-        var q_rows: ?[]mlx.mlx_array = null;
-        var q_rows_n: usize = 0;
-        defer if (q_rows) |rows| {
-            for (rows[0..q_rows_n]) |arr| _ = mlx.mlx_array_free(arr);
-            allocator.free(rows);
-        };
-        if (draft_q.ctx != null or sel_path != null) {
-            const rows = try allocator.alloc(mlx.mlx_array, m);
-            q_rows = rows;
-            for (rows, 0..) |*slot, idx| {
-                slot.* = if (draft_q.ctx != null)
-                    try sliceProbRow(draft_q, @intCast(idx), s)
-                else
-                    try selectorQRow(sel_path.?, idx, m_draft, vl_shape[2], s);
-                q_rows_n = idx + 1;
-            }
-        }
-
-        batched_accept = try mtpBatchedAcceptGraph(
-            probs_all,
-            draft_arrs,
-            if (q_rows) |rows| rows else null,
-            m,
-            self.nextDraw(),
-            s,
-        );
-    }
-    // Committed entries: masked like every other block decoder's.
-    var verify_argmax: CommittedArgmax = .{};
-    defer verify_argmax.deinit();
-    if (!stochastic) {
-        verify_argmax = if (serial)
-            try self.verifySerialSamples(verify_logits, 1 + m)
-        else
-            try verifyArgmax(verify_logits, self.sampling.suppress_mask, s);
-    }
+    var accept = try self.dflashAcceptGraph(allocator, .{
+        .logits = verify_logits,
+        .draft_ids = draft_ids,
+        .draft_q = draft_q,
+        .sel_path = sel_path,
+        .m = m,
+        .m_draft = m_draft,
+        .serial = serial,
+        .stochastic = stochastic,
+    });
+    defer accept.deinit();
     _ = mlx.mlx_array_free(verify_logits);
     verify_logits = .{ .ctx = null };
 
@@ -826,13 +933,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         _ = mlx.mlx_vector_array_append_value(eval_vec, draft_ids);
         if (pre_append) dctx.appendEvalArrays(eval_vec);
-        if (batched_accept) |*bg| {
-            _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_p);
-            if (bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_q);
-            _ = mlx.mlx_vector_array_append_value(eval_vec, bg.corr_samples);
-        } else {
-            _ = mlx.mlx_vector_array_append_value(eval_vec, verify_argmax.lazy());
-        }
+        accept.appendEvalArrays(eval_vec);
         try mlx.check(mlx.mlx_async_eval(eval_vec));
     }
     var drafts = try allocator.alloc(u32, m);
@@ -851,53 +952,8 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         @memcpy(verify_ids[1..], drafts[0..m]);
         try xfm.settleDeferredPle(&self.ctx, verify_ids);
     }
-    if (!stochastic) try mlx.check(mlx.mlx_array_eval(verify_argmax.lazy()));
-
-    var accepted: u32 = 0;
-    if (batched_accept) |*bg| {
-        try mlx.check(mlx.mlx_array_eval(bg.accept_p));
-        const p_data = mlx.mlx_array_data_float32(bg.accept_p) orelse return error.MlxArrayDataNull;
-        var q_data: ?[]const f32 = null;
-        if (bg.accept_q.ctx != null) {
-            try mlx.check(mlx.mlx_array_eval(bg.accept_q));
-            const q_ptr = mlx.mlx_array_data_float32(bg.accept_q) orelse return error.MlxArrayDataNull;
-            q_data = q_ptr[0..m];
-        }
-        accepted = mtp_acceptance.exactPrefix(p_data[0..m], q_data, null, &self.prng);
-    } else {
-        const argmax_data = try verify_argmax.ids(1 + m);
-        var k: u32 = 0;
-        while (k < m) : (k += 1) {
-            if (@as(u32, @intCast(argmax_data[k])) != drafts[k]) break;
-            accepted += 1;
-        }
-    }
-
-    // A speculative verify may accept the whole block even when only a
-    // few output positions remain. Cap the accepted prefix BEFORE cache
-    // and assistant-context commit so every representation of the turn —
-    // returned tokens, generated_ids, usage, KV and DFlash context — ends
-    // at exactly max_tokens.
-    accepted = capAcceptedForTokenBudget(
-        accepted,
-        self.completion_tokens,
-        self.max_tokens,
-    );
-    const cut = self.draftCut(t1, drafts[0..accepted]);
-    if (cut) |i| accepted = @intCast(i);
-    if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
-
-    const next_pending: u32 = blk: {
-        if (cut != null) break :blk drafts[accepted];
-        if (batched_accept) |*bg| {
-            try mlx.check(mlx.mlx_array_eval(bg.corr_samples));
-            const corr_data = mlx.mlx_array_data_int32(bg.corr_samples) orelse return error.MlxArrayDataNull;
-            break :blk @intCast(corr_data[accepted]);
-        } else {
-            const argmax_data = try verify_argmax.ids(1 + m);
-            break :blk @intCast(argmax_data[accepted]);
-        }
-    };
+    const decision = try self.dflashDecide(&accept, t1, drafts, serial);
+    const accepted = decision.accepted;
 
     if (tracing) {
         self.dflash_trace.add(.accept, ph.read());
@@ -979,17 +1035,8 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         }
     }
 
-    const tokens = try allocator.alloc(u32, n_commit);
-    tokens[0] = t1;
-    for (drafts[0..accepted], 0..) |d, idx| tokens[1 + idx] = d;
-    try self.generated_ids.append(allocator, t1);
-    for (drafts[0..accepted]) |d| try self.generated_ids.append(allocator, d);
+    const tokens = try self.dflashCommitTokens(allocator, t1, drafts, decision);
     allocator.free(drafts);
-
-    self.dflash_accepted_tokens += accepted;
-    self.next_token_id = next_pending;
-    self.advanceStep(@intCast(n_commit));
-    self.dflash_stats.record(m, accepted);
     if (self.dflash_pol) |*pol| {
         dflashLazyObserve(pol, m, m_draft, accepted);
         if (sel_path) |sp| {

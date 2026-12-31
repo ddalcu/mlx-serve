@@ -32,6 +32,7 @@ const mtpCrowdThresholdFor = @import("spec/mtp_groups.zig").mtpCrowdThresholdFor
 const runMtpGroups = @import("spec/mtp_groups.zig").runMtpGroups;
 const dspark_group = @import("spec/dspark_group.zig");
 const native_group = @import("spec/native_group.zig");
+const dflash_group = @import("spec/dflash_group.zig");
 const SpecTickMode = @import("spec/wiring.zig").SpecTickMode;
 const specTickMode = @import("spec/wiring.zig").specTickMode;
 const plannerOutputClock = @import("spec/wiring.zig").plannerOutputClock;
@@ -159,6 +160,8 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var ds_n: usize = 0;
     var nat_buf: [MAX_BATCH_GROUP]*Slot = undefined;
     var nat_n: usize = 0;
+    var dfl_buf: [MAX_BATCH_GROUP]*Slot = undefined;
+    var dfl_n: usize = 0;
     for (active, 0..) |s, at| {
         const why = @import("scheduler.zig").batchVerdict(sch, s);
         if (why == .ok and batchable_n < batchable_buf.len) {
@@ -175,6 +178,9 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         } else if (why == .spec_active and native_group.slotGroupable(s) and nat_n < nat_buf.len) {
             nat_buf[nat_n] = s;
             nat_n += 1;
+        } else if (why == .spec_active and dflash_group.slotGroupable(s) and dfl_n < dfl_buf.len) {
+            dfl_buf[dfl_n] = s;
+            dfl_n += 1;
         } else {
             // legacy single-slot for spec / grammar / overflow
             if (why == .speech) {
@@ -229,8 +235,9 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     try runMtpGroups(sch, mtp_buf[0..mtp_group_n]);
     try dspark_group.runDsparkGroups(sch, ds_buf[0..ds_n]);
     try native_group.runNativeGroups(sch, nat_buf[0..nat_n]);
+    const dflash_lanes = try dflash_group.runDflashGroups(sch, dfl_buf[0..dfl_n]);
     if (batchable_n == 0) {
-        if (sch.metrics) |m| m.batched_group_size.set(0);
+        if (sch.metrics) |m| m.batched_group_size.set(dflash_lanes);
         return;
     }
 

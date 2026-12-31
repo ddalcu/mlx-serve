@@ -6,7 +6,10 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const da = @import("decoder_attention.zig");
+const sliding = @import("sliding.zig");
+const attn256 = @import("../../blocks/attention/attn256.zig");
 const batched = @import("../../blocks/attention/batched.zig");
+const Ctx = @import("../block.zig").Ctx;
 const DenseKVView = @import("../../blocks/attention/kv_view.zig").DenseKVView;
 
 const Array = ops.Array;
@@ -22,6 +25,34 @@ pub fn perSlot(parent: *Graph, q: Array, views: []const DenseKVView, packed_read
     defer t.deinit();
     const g = &t;
     return parent.keep(try g.adopt(try batched.perSlotAttn(g.s, .{ .ctx = q.ctx }, views, packed_reads, seq, scale)));
+}
+
+pub fn appendSpan(window: u32, head_dim: c_int, seq: c_int) u32 {
+    return if (seq > 1) sliding.view(window, head_dim, seq, seq).span else window;
+}
+
+pub fn perSlotBanded(c: *const Ctx, q: Array, views: []const DenseKVView, packed_reads: []const bool, seq: c_int, scale: f32, window: u32, fit_causal: bool) !Array {
+    var t = c.g.scope();
+    defer t.deinit();
+    const g = &t;
+    const band: c_int = @intCast(window);
+    const q_sh = ops.shape(q);
+    var outs: [MAX_SLOTS]Array = undefined;
+    for (views, 0..) |dv, i| {
+        const at: c_int = @intCast(i);
+        const q_i = try g.slice(q, &.{ at, 0, 0, 0 }, &.{ at + 1, q_sh[1], q_sh[2], q_sh[3] });
+        const kv_len = ops.shape(if (dv.k.ctx != null) dv.k else dv.k_triple_q)[2];
+        if (!da.banded(window, fit_causal, true, kv_len)) {
+            outs[i] = try perSlot(g, q_i, views[i .. i + 1], packed_reads[i .. i + 1], seq, scale);
+            continue;
+        }
+        var held = dv;
+        defer if (!dv.owned and held.owned) held.deinit();
+        const kv = try held.dense(g.s);
+        outs[i] = (try da.own(g, try attn256.fusedSdpa256Prefill(g.s, q_i, kv.k, kv.v, scale, band))) orelse
+            try sdpaRaw(g, q_i, kv.k, kv.v, scale, "array", try sliding.bandOnce(c, seq, kv_len, band), false);
+    }
+    return c.g.keep(try g.concat(outs[0..views.len], 0));
 }
 
 /// Every slot's view padded to the longest and stacked, one array-masked read (`stackedBatchedAttn`).

@@ -34,6 +34,7 @@ const mrope = @import("../../../sdk/vision/mrope.zig");
 const mropeContext = @import("../methods/mrope.zig").mropeContext;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
+const CaptureLayers = @import("../forward_ctx.zig").CaptureLayers;
 const MAX_BATCH_ROWS = @import("../batched/layered.zig").MAX_BATCH_ROWS;
 const EMBED_MAX_BATCH = @import("../embed/pooling.zig").EMBED_MAX_BATCH;
 const settle = @import("settle.zig");
@@ -2816,6 +2817,42 @@ pub fn forwardBatchedEmbeds(xfm: *Transformer, b: *Bound, next_tokens: []const u
 /// position, each recurrent row's state captured for the slot's own rollback; logits `[N, S, vocab]`, the final-normed
 /// hidden at every row (`hidden_all` `[N, S, hidden]`) and at the last (`hidden_last` `[N, 1, hidden]`).
 pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_last: *Array, hidden_all: *Array) !Array {
+    const out = try runBatchedVerify(xfm, b, token_arr, ctxs, rope_offsets, null);
+    const hidden: Array = .{ .ctx = out.hidden.ctx };
+    defer _ = mlx.mlx_array_free(hidden);
+    const logits: Array = .{ .ctx = out.logits.ctx };
+    defer _ = mlx.mlx_array_free(logits);
+    const nc: c_int = @intCast(ctxs.len);
+    const width: c_int = mlx.getShape(token_arr)[1];
+    try mlx.check(mlx.mlx_reshape(hidden_all, hidden, &[_]c_int{ nc, width, -1 }, 3, xfm.s));
+    const h = mlx.getShape(hidden_all.*)[2];
+    try mlx.check(mlx.mlx_slice(hidden_last, hidden_all.*, &[_]c_int{ 0, width - 1, 0 }, 3, &[_]c_int{ nc, width, h }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
+    var shaped = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ nc, width, -1 }, 3, xfm.s));
+    return shaped;
+}
+
+pub fn capturesBatchedVerify(xfm: *const Transformer) bool {
+    const b = xfm.plugin orelse return false;
+    if (b.dist_peer != null or b.positions != .kv_step) return false;
+    const caps = (xfm.config.plugin orelse return false).parsed.caps;
+    return caps.batches_decode and caps.dflash_capture and !caps.moe and !caps.owns_decode_state;
+}
+
+pub fn forwardBatchedCapture(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs: []const *ForwardCtx, rope_offsets: []const u32, layers: CaptureLayers) !Array {
+    if (!capturesBatchedVerify(xfm)) return error.PluginForwardUnsupported;
+    const out = try runBatchedVerify(xfm, b, token_arr, ctxs, rope_offsets, layers);
+    const logits: Array = .{ .ctx = out.logits.ctx };
+    defer _ = mlx.mlx_array_free(logits);
+    var shaped = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(shaped);
+    try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ @intCast(ctxs.len), mlx.getShape(token_arr)[1], -1 }, 3, xfm.s));
+    return shaped;
+}
+
+const max_batched_captures = 64;
+
+fn runBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs: []const *ForwardCtx, rope_offsets: []const u32, layers: ?CaptureLayers) !abi.ForwardOut {
     const n = ctxs.len;
     const width: c_int = mlx.getShape(token_arr)[1];
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
@@ -2833,6 +2870,11 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         positions[i] = ropePosition(c, rope_offsets[i], false);
         slot_ids[i] = settle.slotId(b, c);
     }
+    const layer_ids: []const u32 = if (layers) |l| l.ids else &.{};
+    if (layer_ids.len > max_batched_captures) return error.PluginForwardUnsupported;
+    var capture_buf: [max_batched_captures]abi.Array = undefined;
+    const captured = capture_buf[0..layer_ids.len];
+    @memset(captured, .{});
     const mg = try bindMerged(xfm, ctxs);
     defer if (mg) |m| m.deinit(xfm);
     var ablated: Ablated = .{};
@@ -2843,13 +2885,14 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
     const f: abi.Forward = .{
         .mode = .batched_rows,
         .logits = .all_rows,
-        .want_hidden = true,
+        .want_hidden = layers == null,
         .row_exact = xfm.config.dflash_bound,
         .rows = @intCast(width),
         .tokens = .{},
         .ids = .{ .ctx = token_arr.ctx },
         .slots = .of(slot_ids[0..n]),
         .positions = .of(positions[0..n]),
+        .capture_layers = .of(layer_ids),
         .defer_host = settle.defersHost(xfm),
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
@@ -2857,30 +2900,25 @@ pub fn forwardBatchedVerify(xfm: *Transformer, b: *Bound, token_arr: Array, ctxs
         .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
+    if (layers != null) out.captured = &capture_buf;
     intree.enterBatch(ctxs);
     const v = b.table.forward(b.model, &f, &out);
     intree.leaveBatch();
     if (!v.isOk()) {
-        freeOut(&out, &.{});
+        freeOut(&out, captured);
         log.err("[plugin] {s}: batched verify failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.PluginForwardFailed;
     }
+    errdefer freeOut(&out, captured);
     if (mg) |m| try m.finish(xfm, ctxs, true);
-    settleTick(xfm, ctxs, f.defer_host, out.owed) catch |e| {
-        freeOut(&out, &.{});
-        return e;
+    try settleTick(xfm, ctxs, f.defer_host, out.owed);
+    for (captured) |x| if (x.ctx == null) return error.PluginForwardUnsupported;
+    if (layers) |l| for (l.out, captured) |*dst, x| {
+        _ = mlx.mlx_array_free(dst.*);
+        dst.* = .{ .ctx = x.ctx };
     };
-    const hidden: Array = .{ .ctx = out.hidden.ctx };
-    defer _ = mlx.mlx_array_free(hidden);
-    const logits: Array = .{ .ctx = out.logits.ctx };
-    defer _ = mlx.mlx_array_free(logits);
-    const nc: c_int = @intCast(n);
-    try mlx.check(mlx.mlx_reshape(hidden_all, hidden, &[_]c_int{ nc, width, -1 }, 3, xfm.s));
-    const h = mlx.getShape(hidden_all.*)[2];
-    try mlx.check(mlx.mlx_slice(hidden_last, hidden_all.*, &[_]c_int{ 0, width - 1, 0 }, 3, &[_]c_int{ nc, width, h }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
-    var shaped = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ nc, width, -1 }, 3, xfm.s));
-    return shaped;
+    out.captured = null;
+    return out;
 }
 
 /// A batched tick on a GDN-cadence trunk keeps its slots' recurrent state merged across ticks (`PersistentSsmGroup`,

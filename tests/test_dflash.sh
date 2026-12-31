@@ -394,6 +394,17 @@ else
     bad "a DFlash slot that gains company yields to the batched group" "$(grep -c 'mode=dflash' "$LOG") dflash requests, no company yield logged"
 fi
 
+# [11c] Two requests that both draft on a dense batching trunk share one verify, and neither yields.
+if grep -q '"model_type": *"muse_glimmer' "$MODEL/config.json"; then
+    MARK=$(wc -l < "$LOG")
+    gen "Write a Python class for an LRU cache with tests." 200 ", \"enable_drafter\": true" > /dev/null & g1=$!
+    gen "Write a Python class for a binary heap with tests." 200 ", \"enable_drafter\": true" > /dev/null & g2=$!
+    wait "$g1" "$g2"
+    SHARED=$(tail -n +"$((MARK + 1))" "$LOG" | grep -c 'spec-stats\] dflash_group lanes=2 rounds=[1-9]' || true)
+    YIELDS=$(tail -n +"$((MARK + 1))" "$LOG" | grep -c "dflash=disabled (company" || true)
+    if [ "$SHARED" -eq 2 ] && [ "$YIELDS" -eq 0 ]; then ok "two DFlash requests share grouped rounds"; else bad "two DFlash requests share grouped rounds" "shared=$SHARED yields=$YIELDS"; fi
+fi
+
 # [12] The assistant context also survives the SSD tier (v4 spec sidecar):
 # same prompt across a SERVER RESTART with --prefix-cache-disk must restore
 # the trunk from disk AND the dflash context beside it — a disk hit used to

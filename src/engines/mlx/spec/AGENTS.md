@@ -19,7 +19,7 @@ PLD (prompt lookup), the Gemma drafter, DFlash / DSpark, MTP, native plugin draf
 - **Gates read DISPATCH, not armed flags** (`slotTicksRegular`, `specTickMode`): a guard that shapes init options does not bind dispatch.
 - **Per-arch exclusions read ONE predicate** (`ownsModuleDecodeState()`, `specInitWiring`); "module-owned" is a property of the STATE, so only the slot driving a module-owned head is exclusive (`slotExclusiveDecode`).
 - **A drafter in the pack is a load-time dependency** (`resolveInDirDrafter`): `--drafter` wins, `--no-drafter` opts out, discovery refuses `*_assistant` standalone. `--no-mtp` gates an in-checkpoint head too.
-- **A slot's DFlash yields to batched decode when it has company** (`specYieldTick`, `modelCompany`; a dense or PLD slot only from `mtpCrowdThresholdFor`) and re-arms once alone.
+- **A slot's DFlash yields to batched decode when it has company** (`specYieldTick`, `modelCompany`; a dense or PLD slot only from `mtpCrowdThresholdFor`) and re-arms once alone. Two to four slots of one dense model share a round instead (`dflash_group.keepsCompany`), unless one of them cannot join.
 
 ## Repeatable output
 
