@@ -1817,7 +1817,9 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     private func runSpeechTool(_ args: [String: String],
                                onProgress: @escaping (MediaGenProgress) -> Void) async throws -> String {
         let s = AudioGenSettings.load()
-        let model = s.resolvedModel(models: appState.server.allModels)
+        let model = s.resolvedModel(models: appState.server.allModels) {
+            appState.downloads.bundleReady($0.bundle) || appState.server.hasLocalModel($0.id)
+        }
         let lanId = LanPick.lanId(s.modelId)
         if let notice = notDownloadedNotice(repo: model.repo, name: model.name,
                                             approxGB: String(format: "%.1f", model.approxDownloadGB),

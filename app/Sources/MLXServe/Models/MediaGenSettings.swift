@@ -228,7 +228,8 @@ extension ImageGenSettings {
 // MARK: - Audio
 
 struct AudioGenSettings: Codable, Equatable {
-    var modelId: String = AudioModelPreset.qwen3TTS06B8bit.id
+    /// Empty until the user picks a model.
+    var modelId: String = ""
     var keepResident: Bool = false
     /// The DRAFT, not just the knobs: the pane unmounts on every navigation,
     /// so without these a trip to Chat for a copy-paste wiped the text and
@@ -254,6 +255,14 @@ struct AudioGenSettings: Codable, Equatable {
 
 extension AudioGenSettings {
     var resolvedModel: AudioModelPreset { resolvedModel(models: []) }
+
+    /// What to speak with: the pick, or with none made and the default not on disk, a pack that is.
+    func resolvedModel(models: [ModelInfo], isDownloaded: (AudioModelPreset) -> Bool) -> AudioModelPreset {
+        let preset = resolvedModel(models: models)
+        guard modelId.isEmpty, !isDownloaded(preset) else { return preset }
+        return (AudioModelPreset.allIncludingVoiceOnly + CustomMediaModels.audioPresets(from: models))
+            .first(where: isDownloaded) ?? preset
+    }
 
     func resolvedModel(models: [ModelInfo]) -> AudioModelPreset {
         if let local = AudioModelPreset.allIncludingVoiceOnly.first(where: { $0.id == modelId }) { return local }

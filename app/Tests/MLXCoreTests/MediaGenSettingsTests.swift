@@ -266,6 +266,16 @@ final class MediaGenSettingsTests: XCTestCase {
         XCTAssertEqual(s.resolvedModel.id, AudioModelPreset.qwen3TTS06B8bit.id)
     }
 
+    func testAnUntouchedVoiceModelOpensOnOneThatIsDownloaded() {
+        let onlyKokoro: (AudioModelPreset) -> Bool = { $0 == .kokoro82M }
+        var s = AudioGenSettings()
+        XCTAssertEqual(s.resolvedModel(models: [], isDownloaded: onlyKokoro), .kokoro82M)
+        XCTAssertEqual(s.resolvedModel(models: [], isDownloaded: { _ in false }), .qwen3TTS06B8bit)
+        s.modelId = AudioModelPreset.qwen3TTS06B8bit.id
+        XCTAssertEqual(s.resolvedModel(models: [], isDownloaded: onlyKokoro), .qwen3TTS06B8bit,
+                       "a pick wins even when it is not downloaded")
+    }
+
     func testVideoUnknownModelAndResolutionFallBack() {
         var s = VideoGenSettings()
         s.modelId = "nope/nope"

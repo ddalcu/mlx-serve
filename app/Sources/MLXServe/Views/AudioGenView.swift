@@ -153,6 +153,8 @@ struct VoiceGenView: View {
     @State private var phononError: String?
     /// Selected network model's routing id (`<model>@<peer>`); nil = local.
     @State private var lanModel: String? = nil
+    /// Only a pick from the chooser is saved as the model.
+    @State private var modelPicked = false
     @State private var refAudioURL: URL? = nil
 
     @State private var refError: String? = nil
@@ -199,7 +201,7 @@ struct VoiceGenView: View {
         .onChange(of: server.allModels.map(\.name)) { _, _ in
             let s = AudioGenSettings.load()
             guard lanModel == nil, model.id != s.modelId else { return }
-            let resolved = s.resolvedModel(models: server.allModels)
+            let resolved = openingModel(s)
             if resolved.id != model.id {
                 hydrating = true
                 model = resolved
@@ -442,7 +444,10 @@ struct VoiceGenView: View {
             bundleOf: { $0.bundle },
             downloads: downloads,
             onDownloadFinished: { appState.refreshModels() },
-            persist: persist,
+            persist: {
+                modelPicked = true
+                persist()
+            },
             accessory: keepResidentToggle)
         .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
     }
@@ -681,9 +686,16 @@ struct VoiceGenView: View {
 
     // MARK: - Sticky settings
 
+    private func openingModel(_ s: AudioGenSettings) -> AudioModelPreset {
+        s.resolvedModel(models: server.allModels) {
+            downloads.bundleReady($0.bundle) || server.hasLocalModel($0.id)
+        }
+    }
+
     private func hydrate() {
         let s = AudioGenSettings.load()
-        model = s.resolvedModel(models: server.allModels)
+        modelPicked = !s.modelId.isEmpty
+        model = openingModel(s)
         lanModel = LanPick.lanId(s.modelId)
         keepResident = s.keepResident
         text = s.text
@@ -695,7 +707,7 @@ struct VoiceGenView: View {
     /// blob, so a single `onChange` persists all of it.
     private var stickySnapshot: AudioGenSettings {
         var s = AudioGenSettings()
-        s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
+        s.modelId = modelPicked ? LanPick.persisted(lanModel: lanModel, presetId: model.id) : ""
         s.keepResident = keepResident
         s.text = text
         s.refAudioPath = refAudioURL?.path
