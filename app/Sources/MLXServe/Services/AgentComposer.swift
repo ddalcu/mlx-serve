@@ -34,14 +34,30 @@ enum AgentComposer {
         for entries in groups.values {
             let local = entries.first { $0.provider == nil && $0.lanPeer == nil }
             let provider = entries.first { $0.provider != nil }
-            if let chosen = local ?? provider ?? entries.first, chosen.servesChat { choices.append(chosen) }
+            guard var chosen = local ?? provider ?? entries.first, chosen.servesChat else { continue }
+            // A provider list may report only chat. The same peer's discovery
+            // record also advertises its vision input capability.
+            if let peer = chosen.provider, entries.contains(where: {
+                $0.provider == nil && $0.lanPeer == peer && $0.servesChat && $0.supportsVision
+            }) { chosen.supportsVision = true }
+            choices.append(chosen)
         }
         return choices.sorted { $0.name < $1.name }
     }
 
+    nonisolated static func resolveWriter(_ id: String, in choices: [ModelInfo]) -> ModelInfo? {
+        if let exact = choices.first(where: { $0.name == id }) { return exact }
+        // Older catalogs saved the basename. Never cross peers or guess a namespace.
+        guard !id.contains("/"), let at = id.lastIndex(of: "@") else { return nil }
+        let peer = String(id[id.index(after: at)...])
+        guard !peer.isEmpty else { return nil }
+        let matches = choices.filter { $0.lanPeer == peer && $0.name.hasSuffix("/" + id) }
+        return matches.count == 1 ? matches.first : nil
+    }
+
     static func target(server: ServerManager, selectedPath: String, modelId: String?) throws -> Target {
         if let modelId {
-            guard let info = writerModels(server.allModels).first(where: { $0.name == modelId }) else {
+            guard let info = resolveWriter(modelId, in: writerModels(server.allModels)) else {
                 throw ComposerError.modelUnavailable(modelId)
             }
             return Target(modelId: info.name, info: info, usesChatSelection: false)

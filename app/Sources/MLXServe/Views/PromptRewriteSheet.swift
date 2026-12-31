@@ -182,6 +182,9 @@ struct PromptRewriteSheet: View {
                 let target = try AgentComposer.target(server: appState.server,
                                                       selectedPath: appState.selectedModelPath,
                                                       modelId: writerId)
+                if writerId != nil, let resolved = target.info?.name {
+                    writerModelId = resolved
+                }
                 let sees = !req.images.isEmpty && AgentComposer.seesImages(appState: appState, model: target.info)
                 guard req.images.isEmpty || sees else {
                     error = "Choose a vision model so the prompt writer can analyze your image."
@@ -190,7 +193,7 @@ struct PromptRewriteSheet: View {
                 for try await event in AgentComposer.events(userText: req.user(seeingImage: sees), systemPrompt: req.system,
                                                             images: req.images,
                                                             appState: appState, maxTokens: req.maxTokens,
-                                                            reasoningEffort: req.reasoningEffort, modelId: writerId) {
+                                                            reasoningEffort: req.reasoningEffort, modelId: target.usesChatSelection ? nil : target.modelId) {
                     if Task.isCancelled { return }
                     progress.apply(event)
                     if case .content = event { text = progress.text }

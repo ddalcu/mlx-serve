@@ -111,6 +111,20 @@ final class StoryboardTests: XCTestCase {
         return r
     }
 
+    func testAllShotsRetainHostStyleAndStrength() {
+        var request = base
+        request.lanModelId = "video@chud"
+        let path = "file:///models/loras/style.safetensors"
+        request.loras = [LoraAdapter(path: path, scale: 0.5)]
+        for index in 0..<16 {
+            let shot = Storyboard.shotRequest(base: request, prompt: "orbit", frames: 25,
+                                              index: index, count: 16, previousLastFrame: nil)
+            XCTAssertEqual(shot.lanModelId, request.lanModelId)
+            XCTAssertEqual(shot.loras.map(\.path), [path])
+            XCTAssertEqual(shot.loras.map(\.scale), [0.5])
+        }
+    }
+
     /// Shot 0 opens on the user's first frame, later shots on the previous shot's last frame;
     /// only the final shot lands on the user's last frame.
     func testShotsHandOffTheirLastFrameAndOnlyTheEndLandsOnTheUsersLastFrame() {

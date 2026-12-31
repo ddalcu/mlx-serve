@@ -210,7 +210,10 @@ struct VideoGenView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     modelSection
                     promptSection
-                    if storyboardOn { storyboardSection }
+                    if storyboardOn {
+                        storyboardSection
+                        if model.supportsLoRA { loraSection }
+                    }
                     mediaInputsSection
                     clipSizeSection
                     qualitySection
@@ -2199,7 +2202,7 @@ struct VideoGenView: View {
                 .font(.app(.caption))
                 .help("On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the shot taking form, but flat and soft compared with the finished clip, which is decoded by the VAE. Off (default): no preview. It is not free — every step solves for the clean latent and copies the previewed frame to the CPU.")
 
-            if model.supportsLoRA { loraSection }
+            if !storyboardOn && model.supportsLoRA { loraSection }
         }
     }
 
@@ -2208,6 +2211,9 @@ struct VideoGenView: View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
             Text("Style LoRAs").font(.app(.headline).weight(.semibold))
+            if storyboardOn {
+                Text("Applies to every shot.").font(.app(.caption)).foregroundStyle(.secondary)
+            }
             ForEach(Array(loras.enumerated()), id: \.element.id) { index, _ in
                 LoraAdapterRow(lora: $loras[index]) {
                     loras.remove(at: index)
@@ -2220,7 +2226,10 @@ struct VideoGenView: View {
             // cap there is nothing to offer, so it goes.
             if loras.count < maxLoras {
                 LoraAddWell(directory: server.loraDirectory(modelID: lanModel, capability: "video"),
-                            action: chooseLora) { loras.append(LoraAdapter(path: $0)) }
+                            action: chooseLora) { path in
+                    loras.append(LoraAdapter(path: path))
+                    persist()
+                }
             }
         }
     }

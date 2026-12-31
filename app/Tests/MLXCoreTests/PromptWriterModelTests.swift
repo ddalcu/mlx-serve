@@ -11,10 +11,28 @@ final class PromptWriterModelTests: XCTestCase {
         XCTAssertEqual(AgentComposer.writerModels(server.allModels).count, 1)
         let remote = try AgentComposer.target(server: server, selectedPath: "", modelId: "writer@chud")
         XCTAssertEqual(remote.info?.provider, "chud")
-        XCTAssertFalse(remote.info?.supportsVision ?? true)
+        XCTAssertTrue(remote.info?.supportsVision == true)
         let local = APIClient.parseModelInfo(["id": "writer@chud", "capabilities": ["chat"], "meta": ["architecture": "local-chat"]])
         server.allModels.append(local)
         XCTAssertEqual(try AgentComposer.target(server: server, selectedPath: "", modelId: "writer@chud").info?.architecture, "local-chat")
+    }
+
+    func testSavedShortWriterResolvesOnlyOnSamePeerAndWithoutAmbiguity() throws {
+        let server = ServerManager()
+        func writer(_ name: String, _ peer: String) -> ModelInfo {
+            APIClient.parseModelInfo(["id": name + "@" + peer, "lan_peer": peer, "capabilities": ["chat"]])
+        }
+        server.allModels = [writer("org/writer", "other")]
+        func resolve() throws -> String? {
+            try AgentComposer.target(server: server, selectedPath: "", modelId: "writer@chud").modelId
+        }
+        XCTAssertThrowsError(try resolve())
+        server.allModels.append(writer("org/writer", "chud"))
+        XCTAssertEqual(try resolve(), "org/writer@chud")
+        server.allModels.append(writer("another/writer", "chud"))
+        XCTAssertThrowsError(try resolve())
+        server.allModels.append(writer("writer", "chud"))
+        XCTAssertEqual(try resolve(), "writer@chud")
     }
 
     func testProviderMediaRowShadowsLANWriterWithSameID() {
