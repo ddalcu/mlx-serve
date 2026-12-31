@@ -43,6 +43,11 @@ final class ComposerInputTests: XCTestCase {
 
     // MARK: - ComposerKey.onReturn (send vs newline vs swallow)
 
+    func testReturnKeepsTheDraftWhileNothingCanAnswer() {
+        XCTAssertEqual(ComposerKey.onReturn(shift: false, isIdle: true, canSend: false), .ignore)
+        XCTAssertEqual(ComposerKey.onReturn(shift: true, isIdle: true, canSend: false), .newline)
+    }
+
     func testShiftReturnAlwaysInsertsNewline() {
         XCTAssertEqual(ComposerKey.onReturn(shift: true, isIdle: true), .newline)
         XCTAssertEqual(ComposerKey.onReturn(shift: true, isIdle: false), .newline)

@@ -3263,6 +3263,7 @@ struct ChatDetailView: View {
                           measuredHeight: $composerHeight,
                           isIdle: composerState == .idle,
                           canSteer: true,
+                          canSend: canAnswer,
                           onMarkedTextChanged: { composerHasMarkedText = $0 },
                           onSend: { sendMessage() },
                           // Escape stops the reply being written. Handled here
@@ -3281,7 +3282,6 @@ struct ChatDetailView: View {
                           onKeyCommand: { handleSlashKey($0) })
             .frame(height: max(ChatMetrics.composerMinHeight, composerHeight))
             .padding(.horizontal, ComposerTextMetrics.fieldHorizontalPadding)
-            .disabled(!canAnswer)
             // The placeholder stands in for the first character you type, so it
             // has to sit exactly where that character lands — which is three
             // insets in, not one (`ComposerTextMetrics`). It was a literal 9
@@ -6935,10 +6935,12 @@ enum ComposerKey {
     /// mid-composition Return outranks every other arm. `canSteer`: a busy
     /// chat steers instead of sending; the edit bubble leaves it false.
     static func onReturn(shift: Bool, isIdle: Bool, canSteer: Bool = false,
-                         hasMarkedText: Bool = false) -> ComposerReturnAction {
+                         hasMarkedText: Bool = false,
+                         canSend: Bool = true) -> ComposerReturnAction {
         if hasMarkedText { return .confirmMarkedText }
         if shift { return .newline }
-        if isIdle { return .send }
+        // Nothing to send to yet: keep the draft where it is.
+        if isIdle { return canSend ? .send : .ignore }
         return canSteer ? .steer : .ignore
     }
 
@@ -6993,6 +6995,8 @@ struct GrowingTextEditor: NSViewRepresentable {
     var maxLines: Int = 15
     var isIdle: Bool
     var canSteer: Bool = false
+    /// False while nothing can answer: Return keeps the draft instead of sending.
+    var canSend: Bool = true
     /// Fires when the input method starts or stops holding marked text in
     /// the field. `text` never carries an unconfirmed string and
     /// `textDidChange` waits for the commit, so the binding is blind here.
@@ -7157,7 +7161,8 @@ struct GrowingTextEditor: NSViewRepresentable {
             let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
             switch ComposerKey.onReturn(shift: shift, isIdle: parent.isIdle,
                                         canSteer: parent.canSteer,
-                                        hasMarkedText: marked) {
+                                        hasMarkedText: marked,
+                                        canSend: parent.canSend) {
             case .newline:
                 textView.insertNewlineIgnoringFieldEditor(self)
                 return true
