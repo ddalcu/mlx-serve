@@ -330,6 +330,10 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b'{"object":"list","data":[]}')
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.endswith("/load-model"):
+            time.sleep(2)
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(b'{"model":{"id":"pinned"}}'); return
         if not self.path.endswith("/chat/completions"):
             self.send_response(404); self.end_headers(); return
         with open(log, "a") as f: f.write(json.dumps(json.loads(body)) + "\n")
