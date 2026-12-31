@@ -2690,3 +2690,26 @@
 "DeepSeek's newest frontier model, packed to 2.7 bits per weight for the Sushi engine so its weights stay in memory on a Mac with 256 GB, for top-tier reasoning, coding and agent work. A 400 GB download, about half of it a lookup table read from disk as it runs. Text only: no image input on this engine yet." = "DeepSeek의 최신 프런티어 모델을 Sushi 엔진용 2.7비트로 압축해 256 GB Mac에서 가중치가 메모리에 상주합니다. 최상급 추론, 코딩, 에이전트 작업용입니다. 다운로드 400 GB 중 약 절반은 실행 중 디스크에서 읽는 조회 테이블입니다. 텍스트 전용으로, 이 엔진에서는 아직 이미지를 입력할 수 없습니다.";
 "The full weights, for 512 GB" = "전체 가중치, 512 GB용";
 "DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek의 최신 프런티어 모델을 압축 없이 출시된 그대로 제공합니다. 이 앱이 낼 수 있는 가장 좋은 답변입니다. 약 290 GB가 메모리에 상주하고 다운로드는 512 GB이므로, 512 GB 메모리와 빠른 내장 SSD를 갖춘 Mac이 필요합니다.";
+
+/* Long job notifications */
+"Image ready" = "이미지 준비 완료";
+"Video ready" = "동영상 준비 완료";
+"Song ready" = "노래 준비 완료";
+"Sound ready" = "효과음 준비 완료";
+"Speech ready" = "음성 준비 완료";
+"3D model ready" = "3D 모델 준비 완료";
+"Couldn't make the image" = "이미지를 만들지 못했습니다";
+"Couldn't make the video" = "동영상을 만들지 못했습니다";
+"Couldn't make the song" = "노래를 만들지 못했습니다";
+"Couldn't make the sound" = "효과음을 만들지 못했습니다";
+"Couldn't make the speech" = "음성을 만들지 못했습니다";
+"Couldn't make the 3D model" = "3D 모델을 만들지 못했습니다";
+"%@ is ready to use" = "%@을(를) 사용할 수 있습니다";
+"%@ didn't finish downloading" = "%@ 다운로드를 마치지 못했습니다";
+"%lld min" = "%lld분";
+"%lld h %lld min" = "%lld시간 %lld분";
+"Don't show these again" = "다시 표시하지 않기";
+"Tell me when a long creation finishes" = "오래 걸린 생성이 끝나면 알려주기";
+"Tell me when a long download finishes" = "오래 걸린 다운로드가 끝나면 알려주기";
+"A notification when a video, image, song, sound, speech or 3D model that took a while is done or fails, and the app is in the background." = "앱이 백그라운드에 있을 때, 오래 걸린 동영상, 이미지, 노래, 효과음, 음성 또는 3D 모델 생성이 끝나거나 실패하면 알림을 보냅니다.";
+"A notification when a long model download is done or fails, and the app is in the background." = "앱이 백그라운드에 있을 때, 오래 걸린 모델 다운로드가 끝나거나 실패하면 알림을 보냅니다.";

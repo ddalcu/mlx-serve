@@ -20,7 +20,17 @@ final class Model3DGenService: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var phase: Phase = .idle {
+        didSet {
+            switch phase {
+            case .running: longJob.running()
+            case .completed(let path): longJob.ended(.model3d, file: path)
+            case .failed(let message): longJob.ended(.model3d, failure: message)
+            case .idle: longJob.reset()
+            }
+        }
+    }
+    private var longJob = LongJob()
     @Published private(set) var recent: [String] = []  // recent output paths, newest first
     @Published private(set) var log: [String] = []
 

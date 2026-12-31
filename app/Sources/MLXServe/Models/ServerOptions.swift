@@ -362,6 +362,9 @@ struct ServerOptions: Codable, Equatable {
     /// ON = a server that exits on its own while serving is relaunched with its own arguments, with backoff
     /// (`CrashRestartPolicy`), before the crash alert shows. App-level, like `quitKeepsRunning`.
     var restartOnCrash: Bool = false
+    /// Notifications for long generations and downloads (`JobNotification`). App-level.
+    var notifyCreations: Bool = true
+    var notifyDownloads: Bool = true
 
     // MARK: Voice clone (app-level — NOT a server-launch flag, NOT per-request)
     /// Absolute path to the normalized voice-clone reference clip (24 kHz mono
@@ -1184,6 +1187,8 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .toolsOnlyWhenAsked) { toolsOnlyWhenAsked = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .quitKeepsRunning) { quitKeepsRunning = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .restartOnCrash) { restartOnCrash = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .notifyCreations) { notifyCreations = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .notifyDownloads) { notifyDownloads = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .voiceClonePath) { voiceClonePath = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .voiceCloneEnabled) { voiceCloneEnabled = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .voiceCloneLabel) { voiceCloneLabel = v }

@@ -2161,6 +2161,22 @@ private struct ServerSectionContent: View {
                 .toggleStyle(.switch).font(.app(.body))
         }
         SettingsRow(
+            title: "Tell me when a long creation finishes",
+            explainer: "A notification when a video, image, song, sound, speech or 3D model that took a while is done or fails, and the app is in the background."
+        ) {
+            Toggle("", isOn: $appState.serverOptions.notifyCreations)
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
+        }
+        SettingsRow(
+            title: "Tell me when a long download finishes",
+            explainer: "A notification when a long model download is done or fails, and the app is in the background."
+        ) {
+            Toggle("", isOn: $appState.serverOptions.notifyDownloads)
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
+        }
+        SettingsRow(
             title: "Preload the model when the server starts",
             explainer: "Load your model when the server starts instead of at your first message."
         ) {

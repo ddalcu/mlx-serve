@@ -19,7 +19,17 @@ final class AudioGenService: ObservableObject {
         case failed(String)
     }
 
-    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var phase: Phase = .idle {
+        didSet {
+            switch phase {
+            case .running: longJob.running()
+            case .completed(let path): longJob.ended(.speech, file: path)
+            case .failed(let message): longJob.ended(.speech, failure: message)
+            case .idle: longJob.reset()
+            }
+        }
+    }
+    private var longJob = LongJob()
     @Published private(set) var recent: [String] = []
     @Published private(set) var log: [String] = []
 
@@ -50,6 +60,7 @@ final class AudioGenService: ObservableObject {
         }
 
         task?.cancel()
+        longJob.prompt = request.text
         phase = .running(step: 0, total: 3, message: L10n.text("Loading model…"))
         log = []
 

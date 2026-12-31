@@ -60,6 +60,7 @@ struct SettingsBackup: Codable {
 
     private static let portableKeys: Set<String> = [
         "noVision", "toolAutocorrect", "quitKeepsRunning", "restartOnCrash",
+        "notifyCreations", "notifyDownloads",
         "enablePLD", "enableMTP", "enableDSpark", "anePrefill", "aneImage", "aneVideo", "aneAudio",
         "w8a8", "batchedDecode", "hotPrefixCacheEnabled", "enableSplash", "mlxGguf", "voiceSilenceTimeout", "thinkingSound",
         "ctxSize", "pldDraftLen", "pldKeyLen", "mtpDepth", "aneSlots", "maxConcurrent",
