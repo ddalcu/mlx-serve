@@ -1441,7 +1441,7 @@ fn ditLayerFast(
 /// Full DiT forward: xt [1,T,64] f32 + context [1,T,128] f32 → velocity
 /// [1,T,64] f32. `cross` carries the per-generation cross K/V; `t_r − t = 0`
 /// at inference so time_embed_r always sees 0.0 (its MLP output is nonzero).
-fn ditForward(e: *const Engine, allocator: std.mem.Allocator, xt_f32: mlx.mlx_array, t_val: f32, ctx_f32: mlx.mlx_array, cross: *const CrossKv, s: S) !mlx.mlx_array {
+fn ditForward(e: *const Engine, allocator: std.mem.Allocator, xt_f32: mlx.mlx_array, t_val: f32, ctx_f32: mlx.mlx_array, cross: *const CrossKv, progress: ?sse.Progress, s: S) !mlx.mlx_array {
     var arena_inst = std.heap.ArenaAllocator.init(allocator);
     defer arena_inst.deinit();
     const a = arena_inst.allocator();
@@ -1525,6 +1525,15 @@ fn ditForward(e: *const Engine, allocator: std.mem.Allocator, xt_f32: mlx.mlx_ar
                 _ = mlx.mlx_eval(v);
             } else {
                 _ = mlx.mlx_array_eval(h);
+            }
+            // The first pass can fault in several GiB of decoder weights. Give
+            // chat a turn at the existing syncs within a step, without emitting
+            // extra progress events. The step loop handles the final group.
+            if (progress) |p| {
+                if (li + 1 < cfg.layers and p.boundary()) {
+                    _ = mlx.mlx_array_free(h);
+                    return error.Cancelled;
+                }
             }
         }
         _ = arena_inst.reset(.retain_capacity);
@@ -2906,7 +2915,7 @@ pub const Engine = struct {
                 log.info("[acestep] cover: switching to text2music conditioning at step {d}/{d}\n", .{ step - start_step, remaining });
             }
             const t_curr = sched[step];
-            const vt = try ditForward(self, allocator, xt, t_curr, cur_ctx, cur_cross, s);
+            const vt = try ditForward(self, allocator, xt, t_curr, cur_ctx, cur_cross, progress, s);
             defer _ = mlx.mlx_array_free(vt);
 
             const step_size = if (step == NUM_STEPS - 1) t_curr else t_curr - sched[step + 1];
@@ -3399,7 +3408,7 @@ test "acestep oracle: DiT velocity matches reference" {
     const ctx = try concat2(src_f, ones_a, 2, s);
     defer _ = mlx.mlx_array_free(ctx);
 
-    const v1 = try ditForward(e, a, noise, 1.0, ctx, &cross, s);
+    const v1 = try ditForward(e, a, noise, 1.0, ctx, &cross, null, s);
     defer _ = mlx.mlx_array_free(v1);
     const corr = try arrayCosine(v1, ref, s);
     std.debug.print("[acestep-dit] corr={d:.6}\n", .{corr});
@@ -3455,7 +3464,7 @@ test "acestep oracle: e2e denoise matches reference" {
     timestepSchedule(&sched, SHIFT);
     for (0..NUM_STEPS) |step| {
         const t_curr = sched[step];
-        const vt = try ditForward(e, a, xt, t_curr, ctx, &cross, s);
+        const vt = try ditForward(e, a, xt, t_curr, ctx, &cross, null, s);
         defer _ = mlx.mlx_array_free(vt);
         const step_size = if (step == NUM_STEPS - 1) t_curr else t_curr - sched[step + 1];
         const dv = try mulScalar(vt, step_size, s);
@@ -3754,7 +3763,7 @@ test "acestep oracle: cover DiT velocity matches reference" {
     defer _ = mlx.mlx_array_free(det);
     const ctx = try e.contextLatents(det, s);
     defer _ = mlx.mlx_array_free(ctx);
-    const v1 = try ditForward(e, a, noise, 1.0, ctx, &cross, s);
+    const v1 = try ditForward(e, a, noise, 1.0, ctx, &cross, null, s);
     defer _ = mlx.mlx_array_free(v1);
     const corr = try arrayCosine(v1, ref, s);
     std.debug.print("[acestep-cover-dit] corr={d:.6}\n", .{corr});
@@ -3824,7 +3833,7 @@ test "acestep oracle: cover e2e denoise matches reference" {
     timestepSchedule(&sched, SHIFT);
     for (0..NUM_STEPS) |step| {
         const t_curr = sched[step];
-        const vt = try ditForward(e, a, xt, t_curr, ctx, &cross, s);
+        const vt = try ditForward(e, a, xt, t_curr, ctx, &cross, null, s);
         defer _ = mlx.mlx_array_free(vt);
         const step_size = if (step == NUM_STEPS - 1) t_curr else t_curr - sched[step + 1];
         const dv = try mulScalar(vt, step_size, s);
@@ -3878,7 +3887,7 @@ fn aceProbe(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, resident: *
     defer _ = mlx.mlx_array_free(xt);
     const ctx = try w8a8.randn(&.{ 1, 300, 128 }, 2, .float32, s);
     defer _ = mlx.mlx_array_free(ctx);
-    const v = try ditForward(e, a, xt, 0.5, ctx, &cross, s);
+    const v = try ditForward(e, a, xt, 0.5, ctx, &cross, null, s);
     defer _ = mlx.mlx_array_free(v);
     var out = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_astype(&out, v, .float32, s));
