@@ -50,6 +50,7 @@ if ! curl -sf -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
 fi
 
 FAILURES=0
+SKIPS=0
 for SURFACE in chat messages responses; do
     echo "── surface: $SURFACE ──"
     set +e
@@ -60,12 +61,16 @@ for SURFACE in chat messages responses; do
     echo "$OUT" | sed 's/^/  /'
     case $RC in
         0) echo -e "  ${GREEN}PASS${NC} $SURFACE" ;;
-        2) echo -e "  ${YELLOW}SKIP${NC} $SURFACE (generation too short to exercise the buffer)" ;;
+        2) SKIPS=$((SKIPS + 1)); echo -e "  ${YELLOW}SKIP${NC} $SURFACE (generation too short to exercise the buffer)" ;;
         *) echo -e "  ${RED}FAIL${NC} $SURFACE"; FAILURES=$((FAILURES + 1)) ;;
     esac
 done
 
 echo
+if [ "$FAILURES" -eq 0 ] && [ "$SKIPS" -gt 0 ]; then
+    echo -e "${YELLOW}SKIP${NC} $SKIPS surface(s) too fast to measure, $((3 - SKIPS)) passed"
+    exit 0
+fi
 if [ $FAILURES -eq 0 ]; then
     echo -e "${GREEN}ALL PASS${NC} — no streaming surface goes silent during a buffered tool call"
     exit 0

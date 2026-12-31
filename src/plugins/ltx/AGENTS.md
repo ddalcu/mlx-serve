@@ -22,6 +22,8 @@ LTX-2.5 DiffVAE decoder (`"decoder":"diffusion"`).
 - DiffVAE: constructor args are not its config; the sampler contract is MEASURED (x0, 1 step, timesteps x1000). NATTEN
   shifts its window inward at an edge (`naWindowStart`), never clamp-and-mask. Tile budget is a per-request memory
   decision (`tileTokensForMemory`).
+- DiffVAE tile recovery needs evaluated shared features and noise. Keep the previous accumulator alive until the
+  blended update evaluates successfully. Only a fresh Metal `InnocentVictim` failure can trigger a replay.
 - 4-bit affine on a video DiT is a QUALITY setting (the 8-bit mirror is the reference).
 - The 2.3 text encoder lives OUTSIDE the pack (`LTX_GEMMA_DIR`, else the shared `mlx-community/gemma-3-12b-it-4bit`
   download): the bill reads it from the filesystem and the engine resolves it at load.

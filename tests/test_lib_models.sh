@@ -64,6 +64,45 @@ ok "skips a present pack past the budget" "$(MAX_MODEL_GB=0 find_fitting_model o
 ok "first fitting candidate wins"         "$(MAX_MODEL_GB=1 find_fitting_model org/none org/big org/small)" "$TMP/b/org/big"
 MAX_MODEL_GB=0 find_fitting_model org/small >/dev/null; ok "nothing fits returns 1" "$?" "1"
 
+# Sparse files consume little disk but their full logical size is charged at load.
+mkdir -p "$TMP/a/org/sparse" "$TMP/b/org/sparse" "$TMP/a/org/partial" "$TMP/b/org/partial"
+python3 - "$TMP/a/org/sparse/model.safetensors" <<'PY'
+import sys
+with open(sys.argv[1], "wb") as f:
+    f.truncate(2**30 + 1)
+PY
+ln -s "$TMP/a/org/sparse/model.safetensors" "$TMP/a/org/partial/ngram_table.bin"
+printf x > "$TMP/b/org/sparse/model.safetensors"
+printf x > "$TMP/a/org/partial/model.safetensors.partial"
+printf x > "$TMP/b/org/partial/model.safetensors"
+ok "logical size, rounded up" "$(model_gb "$TMP/a/org/sparse")" "2"
+ok "the root n-gram table stays outside the budget" "$(model_gb "$TMP/a/org/partial")" "1"
+MAX_MODEL_GB=1 model_fits "$TMP/a/org/sparse"; ok "sparse file past cap" "$?" "1"
+ok "a later copy can fit" "$(MAX_MODEL_GB=1 find_fitting_model org/sparse)" "$TMP/b/org/sparse"
+mkdir -p "$TMP/a/org/gguf" "$TMP/b/org/gguf"
+for file in mmproj.gguf imatrix-f16.gguf foo-MTP-Q8.gguf DSpark-support.gguf foo-tokenizer.gguf foo-Vision.gguf; do
+    printf x > "$TMP/a/org/gguf/$file"
+done
+printf x > "$TMP/b/org/gguf/Llama-Vision-Instruct-Q4.gguf"
+ok "GGUF sidecars alone cannot shadow a model" "$(MAX_MODEL_GB=1 find_fitting_model org/gguf)" "$TMP/b/org/gguf"
+MAX_MODEL_GB=1 model_fits "$TMP/a/org/gguf/mmproj.gguf"; ok "explicit projector is not a model" "$?" "1"
+printf x > "$TMP/a/org/gguf/model-MTPack-Q8.gguf"
+ok "GGUF model beside sidecars fits" "$(MAX_MODEL_GB=1 find_fitting_model org/gguf)" "$TMP/a/org/gguf"
+mkdir -p "$TMP/a/org/stub" "$TMP/b/org/stub"
+printf '{}' > "$TMP/a/org/stub/config.json"
+printf x > "$TMP/b/org/stub/model.safetensors"
+ok "config alone cannot shadow weights" "$(MAX_MODEL_GB=1 find_fitting_model org/stub)" "$TMP/b/org/stub"
+touch "$TMP/a/org/stub/model.safetensors"
+ok "empty shard cannot shadow weights" "$(MAX_MODEL_GB=1 find_fitting_model org/stub 2>/dev/null)" "$TMP/b/org/stub"
+ok "unfinished copy does not hide a complete one" "$(MAX_MODEL_GB=1 find_fitting_model org/partial)" "$TMP/b/org/partial"
+MAX_MODEL_GB=1 model_fits "$TMP/b/org/small"; ok "empty copy never fits" "$?" "1"
+printf x > "$TMP/a/org/small/.pull-incomplete"
+MAX_MODEL_GB=1 model_fits "$TMP/a/org/small"; ok "unfinished pull never fits" "$?" "1"
+
+MAX_MODEL_GB=1 model_fits ""; ok "empty path never fits" "$?" "1"
+ln -s "$TMP/absent" "$TMP/b/org/small/model.safetensors"
+MAX_MODEL_GB=1 model_fits "$TMP/b/org/small" 2>/dev/null; ok "unreadable size never fits" "$?" "1"
+
 echo "── a script whose model is not on the box SKIPs ──"
 # Under set -e, VAR=$(find_model ...) exits the script on a miss before its own SKIP line runs.
 for s in integration_test test_late_system_fold_warning test_lfm3 test_mid_system_cache test_pld_equivalence \
@@ -76,9 +115,16 @@ done
 
 echo "── a matrix whose only model never boots FAILs ──"
 # RAN counts the models that came up, so a boot failure on the only model read as "nothing on this box": exit 0.
-mkdir -p "$TMP/boot/mlx-community/gemma-4-e4b-it-4bit"
+# A rejected copy in the first root must not hide the second. No real listeners or HTTP calls.
+rel=mlx-community/gemma-4-e4b-it-4bit
+mkdir -p "$TMP/empty/$rel" "$TMP/boot/$rel" "$TMP/bin"
+printf x > "$TMP/boot/$rel/model.safetensors"
+for cmd in lsof curl; do
+    printf '#!/bin/sh\nexit 1\n' > "$TMP/bin/$cmd"
+    chmod +x "$TMP/bin/$cmd"
+done
 for s in test_format_matrix test_tool_matrix_small; do
-    MLX_SERVE_MODEL_ROOTS="$TMP/boot" BINARY=/usr/bin/false PORT=11391 MAX_MODEL_GB=1 \
+    PATH="$TMP/bin:$PATH" MLX_SERVE_MODEL_ROOTS="$TMP/empty:$TMP/boot" BINARY=/usr/bin/false PORT=11391 MAX_MODEL_GB=1 \
         bash "$(dirname "$0")/$s.sh" >/dev/null 2>&1 </dev/null
     ok "$s: a model that never boots fails the run" "$?" "1"
 done

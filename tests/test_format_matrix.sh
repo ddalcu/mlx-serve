@@ -147,16 +147,13 @@ run_model() {
 
     local rel="$path" cands
     IFS=',' read -r -a cands <<< "$rel"
-    if ! path=$(find_model "${cands[@]}"); then
-        echo -e "${YELLOW}SKIP${NC}: $rel not on any model root"
-        return 0
-    fi
-    if ! model_fits "$path"; then
-        echo -e "${YELLOW}SKIP${NC}: $(model_gb "$path") GB > $(max_model_gb) GB budget"
+    if ! path=$(find_fitting_model "${cands[@]}"); then
+        echo -e "${YELLOW}SKIP${NC}: no available $rel within $(max_model_gb) GB"
         return 0
     fi
 
-    local log="/tmp/test_format_matrix_$logical.log"
+    local log
+    log=$(mktemp) || { check "[$logical] create log" 0; return 1; }
     srv_preclean "$PORT"
     sleep 1
     "$BINARY" --model "$path" --serve --port "$PORT" --ctx-size 8192 \

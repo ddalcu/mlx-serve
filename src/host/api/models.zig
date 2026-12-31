@@ -59,6 +59,15 @@ const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking
 const generation = @import("generation_settings.zig");
 const sampling = @import("sampling.zig");
 
+/// True when a loaded MLX entry (`engine == null`) was opened from a GGUF
+/// (`--mlx-gguf`). Most GGUF loaders set `quant_mode == .gguf`, while Qwen4
+/// GGUF repacks into affine weights (`quant_mode == .affine`) and is still a
+/// GGUF by path / arch hint.
+fn isLoadedMlxGguf(engine: ?EngineKind, quant_mode: model_mod.QuantMode, path: []const u8, arch_hint: []const u8, launch_mlx_gguf: bool) bool {
+    if (engine != null) return false;
+    return launch_mlx_gguf or quant_mode == .gguf or std.mem.endsWith(u8, path, ".gguf") or std.mem.eql(u8, arch_hint, "gguf");
+}
+
 /// Which backend serves this entry — surfaced as `meta.engine` in /v1/models
 /// so the app's engine-aware Settings UI never has to INFER it from
 /// `architecture`. "gguf" = an unloaded GGUF stub (llama.cpp unless
@@ -328,7 +337,16 @@ pub fn renderModelEntry(
         // registry's arch hint (the pack's real model_type), never the stub
         // config's modality marker ("flux2" for every image backend).
         const arch_label: []const u8 = if (entry.arch_hint.len > 0) entry.arch_hint else config.model_type;
-        const facts = try row_facts.forEntry(allocator, io, entry, arch_label, if (has_chat) ctx_len else null, config.quant_mode == .gguf);
+        const loaded_engine = entry.engineKind();
+        // Sushi reads raw Mistral params.json itself. The host's legacy config lacks
+        // its block geometry, which discovery already got from the model plugin.
+        const pack_meta = peekStubMeta(io, entry.path);
+        const sushi_blocks = loaded_engine == .sushi and pack_meta.served_pack and
+            std.mem.eql(u8, arch_label, "mistral_large5") and pack_meta.hidden_size > 0 and pack_meta.num_hidden_layers > 0;
+        // HY4.1 declares n_routed_experts, which the legacy config does not count.
+        const is_moe = config.isMoe() or (loaded_engine == .sushi and pack_meta.is_moe);
+        const is_mlx_gguf = isLoadedMlxGguf(loaded_engine, config.quant_mode, entry.path, entry.arch_hint, entry.launch_mlx_gguf);
+        const facts = try row_facts.forEntry(allocator, io, entry, arch_label, if (has_chat) ctx_len else null, is_mlx_gguf);
         defer allocator.free(facts);
         const served_id: []const u8 = id_override orelse (if (entry.id.len > 0) entry.id else config.model_type);
         const model_id_json = try jsonEscape(allocator, served_id);
@@ -393,22 +411,22 @@ pub fn renderModelEntry(
             speech_part,
             facts,
             arch_label,
-            modelEngineName(if (entry.engine) |e| e.kind else null, entry.config != null and entry.config.?.quant_mode == .gguf, entry.path, entry.arch_hint),
+            modelEngineName(loaded_engine, is_mlx_gguf, entry.path, entry.arch_hint),
             config.vocab_size,
-            config.hidden_size,
-            config.num_hidden_layers,
+            if (sushi_blocks) pack_meta.hidden_size else config.hidden_size,
+            if (sushi_blocks) pack_meta.num_hidden_layers else config.num_hidden_layers,
             quantizationJson(&quant_buf, config.quant_bits),
             ctx_str,
             limits orelse ctx_meta_part,
             config.max_position_embeddings,
             embed_limit_str,
-            if (config.isMoe()) "true" else "false",
+            if (is_moe) "true" else "false",
             if (drafter_loaded) "true" else "false",
             drafter_path_json,
             if (mtp_loaded) "true" else "false",
-            if (mtp_loaded or peekStubMeta(io, entry.path).has_mtp) "true" else "false",
+            if (mtp_loaded or pack_meta.has_mtp) "true" else "false",
             if (config.rowExactDecode()) "true" else "false",
-            if (entry.engine != null and entry.engine.?.kind == .splash) "8" else configuredKvQuantFor(config).wireName(),
+            if (entry.engine != null and entry.engine.?.kind == .splash) served.splashKvName(config.kv_quant_override) else configuredKvQuantFor(config).wireName(),
             gen_temp_str,
             gen_top_p_str,
             gen_top_k_str,
@@ -1882,6 +1900,49 @@ fn expectUnstructured(a: std.mem.Allocator, json: []const u8) !void {
         for (names.items) |n| try testing.expect(!std.mem.eql(u8, n, gone));
 }
 
+test "Sushi NemoChonk and HY4.1 keep their pack dimensions and MoE flag when ready" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const Case = struct { arch: []const u8, file: []const u8, data: []const u8, blocks: u32 };
+    for ([_]Case{
+        .{ .arch = "mistral_large5", .file = "params.json", .data = @embedFile("../../fixtures/model-configs/nemochonk.json"), .blocks = 40 },
+        .{ .arch = "hy_v4_flash", .file = "config.json", .blocks = 42, .data =
+        \\{"model_type":"hy_v4_flash","text_config":{"model_type":"hy_v4_flash","hidden_size":3072,"num_hidden_layers":42,"n_routed_experts":512,"num_experts_per_tok":16,"vocab_size":120832}}
+        },
+    }) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = c.file, .data = c.data });
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = buf[0..try tmp.dir.realPath(io, &buf)];
+        const stub = stubMeta(io, a, path);
+        try testing.expect(stub.found and stub.is_moe);
+        try testing.expectEqual(@as(u32, 3072), stub.hidden_size);
+        try testing.expectEqual(c.blocks, stub.num_hidden_layers);
+        var config = try model_mod.parseConfigLegacy(io, a, path);
+        defer config.deinit(a);
+        var table = @import("../../testing/fake_engine.zig").own_thread;
+        var engine: served.Served = undefined;
+        engine.table = &table;
+        engine.kind = .sushi;
+        engine.info.caps = .{ .batches = true };
+        var chat_config = chat_mod.ChatConfig{ .chat_template = "{{ messages }}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+        var entry = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = path, .arch_hint = c.arch, .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0), .engine = &engine });
+        const reads = @import("../registry/stub_cache.zig").readCount;
+        const before = reads(io);
+        const json = try renderModelEntry(a, io, &entry, null);
+        defer a.free(json);
+        try testing.expectEqual(before, reads(io));
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        const meta = parsed.value.object.get("meta").?.object;
+        try testing.expectEqualStrings("sushi", meta.get("engine").?.string);
+        try testing.expectEqual(@as(i64, 3072), meta.get("hidden_size").?.integer);
+        try testing.expectEqual(@as(i64, c.blocks), meta.get("num_layers").?.integer);
+        try testing.expect(meta.get("is_moe").?.bool);
+    }
+}
+
 test "a model on an engine without a grammar or tool gate advertises neither" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1895,6 +1956,44 @@ test "a model on an engine without a grammar or tool gate advertises neither" {
     var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0), .engine = &splash });
     const json = try renderModelEntry(a, io, &ready, null);
     defer a.free(json);
+    try expectUnstructured(a, json);
+    // The row says what KV Splash holds: INT8, or what the model's own setting asked for.
+    try testing.expect(std.mem.indexOf(u8, json, "\"kv_quant\":\"8\"") != null);
+    config.kv_quant_override = .dense;
+    const bf16 = try renderModelEntry(a, io, &ready, null);
+    defer a.free(bf16);
+    try testing.expect(std.mem.indexOf(u8, bf16, "\"kv_quant\":\"off\"") != null);
+}
+
+test "an unloaded Sushi pack offers tools without forced calls or structured output" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const state = @import("../engines/sushi.zig").process.get();
+    state.mu.lock();
+    const saved_tried = state.tried;
+    const saved_table = state.table;
+    state.tried = true;
+    state.table = &@import("../../testing/fake_engine.zig").own_thread;
+    state.mu.unlock();
+    defer {
+        state.mu.lock();
+        state.tried = saved_tried;
+        state.table = saved_table;
+        state.mu.unlock();
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"a_new_type\",\"expert_quant\":{\"format\":\"stq\"},\"x\":\"fake\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "{{ messages }}" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const stub = try reg.registerStubWithArch("m", path, 0, "a_new_type");
+    try refreshStubs(a, io, reg);
+    const json = try renderModelEntry(a, io, stub, null);
+    defer a.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "\"engine\":\"sushi\"") != null);
     try expectUnstructured(a, json);
 }
 
@@ -1957,6 +2056,40 @@ test "modelEngineName: native dsv4 reports mlx, embedded engines report themselv
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/x.gguf", ""));
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/dir", "gguf"));
     try testing.expectEqualStrings("mlx", modelEngineName(null, false, "/m/gemma-4-12b", "gemma4"));
+}
+
+test "isLoadedMlxGguf: a ready external folder retains its launch route without changing architecture" {
+    const a = testing.allocator;
+    var config = model_mod.ModelConfig{ .model_type = "qwen4_exp", .quant_mode = .affine };
+    var chat = chat_mod.ChatConfig{ .chat_template = "t", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var entry = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "pack", .state = .ready, .config = &config, .chat_config = &chat, .refcount = std.atomic.Value(u32).init(0) });
+    entry.mlx_gguf_claim = true; // A capability probe alone is not the launch route.
+    for ([_]bool{ false, true }) |launched| {
+        entry.launch_mlx_gguf = launched;
+        const row = try renderModelEntry(a, testing.io, &entry, null);
+        defer a.free(row);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+        defer parsed.deinit();
+        const meta = parsed.value.object.get("meta").?.object;
+        try testing.expectEqualStrings(if (launched) "mlx-gguf" else "mlx", meta.get("engine").?.string);
+        try testing.expectEqualStrings("qwen4_exp", meta.get("architecture").?.string);
+    }
+}
+
+test "isLoadedMlxGguf: affine-repacked GGUF (qwen4_exp) on MLX still reports mlx-gguf" {
+    // Loaded on MLX with quant_mode == .affine (e.g. Qwen4 GGUF).
+    try testing.expect(isLoadedMlxGguf(null, .affine, "/m/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", "gguf", false));
+    try testing.expect(isLoadedMlxGguf(null, .affine, "/m/Qwen4-35B-A3B-GGUF", "gguf", false));
+    try testing.expectEqualStrings(
+        "mlx-gguf",
+        modelEngineName(null, isLoadedMlxGguf(null, .affine, "/m/Qwen4-35B-A3B-UD-Q8_K_XL.gguf", "gguf", false), "/m/Qwen4-35B-A3B-UD-Q8_K_XL.gguf", "gguf"),
+    );
+    // A forced llama reload takes precedence over the original MLX launch.
+    try testing.expect(!isLoadedMlxGguf(.llama, .affine, "/m/pack", "", true));
+    // Loaded on llama.cpp: never mlx-gguf.
+    try testing.expect(!isLoadedMlxGguf(.llama, .affine, "/m/Qwen4-35B-A3B-UD-Q8_K_XL.gguf", "gguf", false));
+    // Native MLX safetensors dir: never mlx-gguf.
+    try testing.expect(!isLoadedMlxGguf(null, .affine, "/m/Qwen3.8-27B-MLX-Serve-6bit", "qwen3_5", false));
 }
 
 test "supported_parameters: a loaded chat row lists tools and, when it thinks, reasoning_effort; an encoder row omits it" {
