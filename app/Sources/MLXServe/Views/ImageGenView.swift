@@ -164,7 +164,7 @@ struct ImageGenView: View {
             Text(L10n.text(ramWarningMessage)).font(.app(.body))
         }
         .sheet(isPresented: $showEnhance) {
-            PromptRewriteSheet(title: "Rewrite image prompt", request: { _ in PromptRewriter.image(text: prompt, editing: isEditing, groups: model.promptExamples(editing: isEditing), denseText: model.rendersDenseText, mossCanvas: model.variant == .mossImage ? .init(width: effectiveSize.width, height: effectiveSize.height) : nil, detailedCaption: model.variant == .minimaxH3Image, source: isEditing ? initImageURL.flatMap { try? Data(contentsOf: $0) } : nil) }, onApply: { prompt = $0 })
+            PromptRewriteSheet(title: "Rewrite image prompt", source: prompt, request: { _ in PromptRewriter.image(text: prompt, editing: isEditing, groups: model.promptExamples(editing: isEditing), denseText: model.rendersDenseText, mossCanvas: model.variant == .mossImage ? .init(width: effectiveSize.width, height: effectiveSize.height) : nil, detailedCaption: model.variant == .minimaxH3Image, source: isEditing ? initImageURL.flatMap { try? Data(contentsOf: $0) } : nil) }, onApply: { prompt = $0 })
                 .environmentObject(appState)
         }
     }
@@ -784,7 +784,10 @@ struct ImageGenView: View {
             // The way in is the well itself, and it comes back under the last
             // adapter so adding a second one needs no separate control. At the
             // cap there is nothing to offer, so it goes.
-            if loras.count < maxLoras { LoraAddWell(action: chooseLora) }
+            if loras.count < maxLoras {
+                LoraAddWell(directory: server.loraDirectory(modelID: lanModel, capability: "image"),
+                            action: chooseLora) { loras.append(LoraAdapter(path: $0)) }
+            }
         }
     }
 
@@ -1053,7 +1056,7 @@ struct ImageGenView: View {
         showAdvanced = s.showAdvanced
         livePreview = s.livePreview
         // A file may have moved since last session — drop stale entries.
-        loras.removeAll { !FileManager.default.fileExists(atPath: $0.path) }
+        loras.removeAll { !$0.path.hasPrefix("file:///") && !FileManager.default.fileExists(atPath: $0.path) }
         let images = ImageDraftImages.restore(sourcePath: s.sourcePath, refPaths: s.refPaths,
                                               exists: { FileManager.default.fileExists(atPath: $0) })
         initImageURL = images.source
@@ -1161,7 +1164,7 @@ struct ImageGenView: View {
 
         let total = RAMChecker.totalGB
         let needed = model.approxRAMGB
-        if total < needed {
+        if RAMChecker.exceedsLocalMemory(requiredGB: needed, totalGB: total, isRemote: req.lanModelId != nil) {
             ramWarningMessage = "This model needs about \(needed) GB of RAM, but your Mac has \(total) GB total. It may run very slowly or fail. Continue?"
             pendingRequest = req
             showRAMWarning = true

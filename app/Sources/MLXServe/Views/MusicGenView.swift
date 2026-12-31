@@ -158,6 +158,7 @@ struct MusicGenView: View {
         .sheet(item: $rewriteKind) { kind in
             PromptRewriteSheet(
                 title: kind == .style ? "Rewrite style prompt" : "Rewrite lyrics",
+                source: kind == .style ? prompt : lyrics,
                 request: { _ in MusicPromptRewriter.request(
                     kind, text: kind == .style ? prompt : lyrics, family: model.family,
                     other: kind == .style ? lyrics : prompt,

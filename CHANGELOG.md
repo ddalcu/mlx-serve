@@ -14,6 +14,7 @@
 
 ### Fixes
 
+- **Network media generation** works when a LAN peer shares a name with a text provider, and the native app can choose a separate local or network prompt writer without applying the client's RAM limit to remote models.
 - **Security:** other websites can no longer use your server, saved provider keys cannot be spent from the network, and unattended agent runs stay inside their working folder. On Linux the server no longer looks for libraries in the folder you start it from.
 - **Qwen4 packs converted with mlx-vlm** that leave the n-gram table unquantized (BF16) now load instead of failing with `EmbeddedPleMissing`.
 - **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, a required call (`tool_choice`) to NemoChonk or Mistral no longer arrives with empty arguments, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.

@@ -444,6 +444,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 }
 
 struct ModelInfo: Equatable {
+    var loraDirectory: String? = nil
     // This request alias shares the same weights and takes no extra resident model slot.
     var glpID: String? = nil
     var name: String

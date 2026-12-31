@@ -87,6 +87,14 @@ enum AttachmentStore {
         bitmap(from: image)?.representation(using: .png, properties: [:])
     }
 
+    /// Media uploads keep native server formats and convert Mac-only formats
+    /// to full-resolution PNG so keyframes and vision prompts stay lossless.
+    static func serverImageData(_ data: Data) -> Data? {
+        if sniffedExt(for: data) != nil { return data }
+        guard let image = NSImage(data: data) else { return nil }
+        return pngData(from: image)
+    }
+
     /// The encoding for a picture whose own format the server cannot read.
     ///
     /// JPEG, because what lands here is overwhelmingly a photo: HEIC is the

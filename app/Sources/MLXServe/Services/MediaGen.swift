@@ -2907,6 +2907,7 @@ struct VideoGenRequest {
     /// (an x0 solve and a host copy of the previewed frames, per step), so the
     /// absent field keeps meaning "no previews" for every other client too.
     var livePreview: Bool = false
+    var disableAudio = false
 }
 
 /// ref2va references already encoded for the wire. Kept apart from
@@ -3098,6 +3099,10 @@ struct Model3DGenRequest {
 // MARK: - RAM checks
 
 enum RAMChecker {
+    static func exceedsLocalMemory(requiredGB: Int, totalGB: Int, isRemote: Bool) -> Bool {
+        !isRemote && requiredGB > totalGB
+    }
+
     /// Total physical memory in GB. Used for the rough "do you have enough
     /// RAM for this model" gate shown before generation starts.
     static var totalGB: Int {

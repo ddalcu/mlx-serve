@@ -22,7 +22,7 @@ final class VideoGenA2VWiringTests: XCTestCase {
         // transcode — whose failure is a hard error — on one that generates
         // its own soundtrack (MiniMax-H3).
         XCTAssertTrue(
-            source.contains("audioPath: model.supportsAudioInput ? audioURL?.path : nil"),
+            source.contains("audioPath: !disableAudio && model.supportsAudioInput ? audioURL?.path : nil"),
             "VideoGenView must pass the attached clip into VideoGenRequest.audioPath (gated on supportsAudioInput) — otherwise a2vid silently degrades to generated audio, or a stale clip hard-errors an H3 generate"
         )
     }

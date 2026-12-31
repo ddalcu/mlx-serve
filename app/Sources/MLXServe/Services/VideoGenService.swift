@@ -136,8 +136,8 @@ final class VideoGenService: ObservableObject {
         let steps = request.steps
         let keep = request.keepResident
         let firstFramePath = request.firstFrameImagePath
-        let lastFramePath = request.lastFrameImagePath
-        let audioPath = request.audioPath
+        let lastFramePath = request.model.supportsLastFrame ? request.lastFrameImagePath : nil
+        let audioPath = request.disableAudio ? nil : request.audioPath
 
         task = Task {
             var loadedId: String? = nil
@@ -152,18 +152,14 @@ final class VideoGenService: ObservableObject {
                 // main actor (the file can be multi-MB; reading it synchronously in
                 // generate() blocked the UI). The server VAE-encodes it and pins it
                 // as the clean first frame. Mirrors AudioGenService's `ref_audio`.
-                let firstFrameB64: String? = await Task.detached(priority: .userInitiated) {
-                    firstFramePath.flatMap { path in
-                        (try? Data(contentsOf: URL(fileURLWithPath: path)))?.base64EncodedString()
-                    }
+                let firstFrameB64 = try await Task.detached(priority: .userInitiated) {
+                    try Self.keyframeToBase64(path: firstFramePath)
                 }.value
                 // The last-frame anchor reads the same way. Both keyframes are
                 // ordinary image files; the server owns the per-anchor resize
                 // policy (first stretches, last center-covers).
-                let lastFrameB64: String? = await Task.detached(priority: .userInitiated) {
-                    lastFramePath.flatMap { path in
-                        (try? Data(contentsOf: URL(fileURLWithPath: path)))?.base64EncodedString()
-                    }
+                let lastFrameB64 = try await Task.detached(priority: .userInitiated) {
+                    try Self.keyframeToBase64(path: lastFramePath)
                 }.value
                 // Audio-to-video: transcode the clip to a PCM16 WAV off-main
                 // (AVFoundation decode of an mp3/m4a can take a moment). A
@@ -215,7 +211,7 @@ final class VideoGenService: ObservableObject {
                         width: frames.width, height: frames.height,
                         fps: outFps, to: URL(fileURLWithPath: outputPath),
                         audioPCM: frames.audioPCM, audioSampleRate: frames.audioSampleRate,
-                        audioChannels: frames.audioChannels)
+                        audioChannels: frames.audioChannels, disableAudio: request.disableAudio)
                     // The mp4 is the primary artifact. Match audio/music generation:
                     // a sidecar failure must not discard a successfully encoded clip.
                     try? VideoGenService.writeSettingsSidecar(settings, forVideo: outputPath)
@@ -324,9 +320,9 @@ final class VideoGenService: ObservableObject {
     private func renderShot(_ req: VideoGenRequest, model: String, index i: Int, in dir: URL, port: UInt16,
                             gen: Int, label: String, peer: String? = nil,
                             onStep: ((Int, Int) -> Void)? = nil) async throws -> (mp4: URL, last: URL) {
-        let (first, last) = await Task.detached(priority: .userInitiated) {
-            (req.firstFrameImagePath.flatMap(Self.imageFileToBase64),
-             req.lastFrameImagePath.flatMap(Self.imageFileToBase64))
+        let (first, last) = try await Task.detached(priority: .userInitiated) {
+            (try Self.keyframeToBase64(path: req.firstFrameImagePath),
+             try Self.keyframeToBase64(path: req.model.supportsLastFrame ? req.lastFrameImagePath : nil))
         }.value
         let body = Self.requestBody(model: model, prompt: req.prompt, request: req,
                                     firstFrameB64: first, lastFrameB64: last)
@@ -344,7 +340,7 @@ final class VideoGenService: ObservableObject {
                 width: frames.width, height: frames.height,
                 fps: outFps, to: url,
                 audioPCM: frames.audioPCM, audioSampleRate: frames.audioSampleRate,
-                audioChannels: frames.audioChannels)
+                audioChannels: frames.audioChannels, disableAudio: req.disableAudio)
             guard let data = VideoGenService.lastFramePNG(frames) else {
                 throw MediaGenError.server(L10n.text("Couldn't save the shot's last frame."))
             }
@@ -699,7 +695,7 @@ final class VideoGenService: ObservableObject {
                     width: frames.width, height: frames.height,
                     fps: outFps, to: URL(fileURLWithPath: outputPath),
                     audioPCM: frames.audioPCM, audioSampleRate: frames.audioSampleRate,
-                    audioChannels: frames.audioChannels)
+                    audioChannels: frames.audioChannels, disableAudio: request.disableAudio)
                 try? VideoGenService.writeSettingsSidecar(settings, forVideo: outputPath)
             }.value
             await releaseIfNeeded()
@@ -787,14 +783,14 @@ final class VideoGenService: ObservableObject {
         // DROPS its guidance values — one-stage's cfg 1.0 would run stage 1
         // unguided; omitting the fields lets the server apply the reference
         // two-stage defaults (cfg 3.0 video / 7.0 audio).
-        let hasAudio = (audioB64?.isEmpty == false)
+        let hasAudio = !request.disableAudio && (audioB64?.isEmpty == false)
         var dropGuidance = false
         if hasAudio, request.mode == .oneStage {
             pipeline = "two_stage"
             dropGuidance = true
         }
         var body: [String: Any] = [
-            "model": model, "prompt": prompt, "num_frames": request.numFrames,
+            "model": model, "prompt": request.disableAudio ? prompt + "\n" + PromptRewriter.silenceRule : prompt, "num_frames": request.numFrames,
             "height": request.height, "width": request.width, "steps": request.steps,
             "seed": request.seed,
         ]
@@ -866,11 +862,11 @@ final class VideoGenService: ObservableObject {
                     // Omitted rather than null: the soundtrack is a field on
                     // the clip it belongs to, and "absent" is the only way to
                     // say a clip is silent.
-                    if let a = v.audio, !a.isEmpty { o["audio"] = a }
+                    if !request.disableAudio, let a = v.audio, !a.isEmpty { o["audio"] = a }
                     return o
                 }
             }
-            if !refs.audios.isEmpty { body["ref_audios"] = refs.audios }
+            if !request.disableAudio, !refs.audios.isEmpty { body["ref_audios"] = refs.audios }
             // `match` is the server's default; only an opt-out is stated.
             if request.refImageSize != .match { body["ref_image_size"] = request.refImageSize.rawValue }
         }
@@ -921,7 +917,7 @@ final class VideoGenService: ObservableObject {
             lines.append("output_fps: \(outputFps)")
         }
 
-        let hasAudio = request.model.supportsAudioInput &&
+        let hasAudio = !request.disableAudio && request.model.supportsAudioInput &&
             request.audioPath?.isEmpty == false
         let upgradedForAudio = hasAudio && request.mode == .oneStage
         if request.model.supportsPipelineModes {
@@ -988,6 +984,7 @@ final class VideoGenService: ObservableObject {
             lines.append("reference_image_size: \(request.refImageSize.rawValue)")
         }
 
+        if request.disableAudio { lines.append("disable_audio: true") }
         var out = lines.joined(separator: "\n")
         out += "\n\n# Prompt\n" + request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         return out + "\n"
@@ -1086,11 +1083,20 @@ final class VideoGenService: ObservableObject {
         return (0..<count).map { Double($0) / Double(fps) }
     }
 
-    /// Read an image file straight through as base64 — the server decodes
-    /// PNG/JPEG and resizes to the canvas it picked, so re-encoding here would
-    /// only lose detail the `max` sizing mode exists to keep.
+    /// Keep server-readable bytes intact; the picker also accepts Mac-only
+    /// formats such as HEIC and TIFF, which need a lossless PNG conversion.
     nonisolated static func imageFileToBase64(path: String) -> String? {
-        (try? Data(contentsOf: URL(fileURLWithPath: path)))?.base64EncodedString()
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let encoded = AttachmentStore.serverImageData(data) else { return nil }
+        return encoded.base64EncodedString()
+    }
+
+    nonisolated static func keyframeToBase64(path: String?) throws -> String? {
+        guard let path else { return nil }
+        guard let encoded = imageFileToBase64(path: path) else {
+            throw MediaGenError.server(L10n.text("Couldn't read a keyframe image. Choose a readable image file."))
+        }
+        return encoded
     }
 
     /// Pull a reference clip apart into base64 JPEG frames at 24 fps plus its
@@ -1141,7 +1147,7 @@ final class VideoGenService: ObservableObject {
             guard let v = await videoFileToRefPayload(path: p, maxFrames: request.numFrames) else { return nil }
             out.videos.append(v)
         }
-        for p in request.refAudioPaths {
+        for p in request.refAudioPaths where !request.disableAudio {
             guard let b64 = audioFileToWavBase64(path: p) else { return nil }
             out.audios.append(b64)
         }
@@ -1351,7 +1357,7 @@ final class VideoGenService: ObservableObject {
 
     /// Mux raw RGB frames (+ optional stereo PCM) → h264/aac mp4 via AVAssetWriter.
     nonisolated static func writeMP4(rgb: Data, frames: Int, width: Int, height: Int, fps: Int, to url: URL,
-                                     audioPCM: Data? = nil, audioSampleRate: Int = 16000, audioChannels: Int = 2) throws {
+                                     audioPCM: Data? = nil, audioSampleRate: Int = 16000, audioChannels: Int = 2, disableAudio: Bool = false) throws {
         try? FileManager.default.removeItem(at: url)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let settings: [String: Any] = [
@@ -1375,7 +1381,7 @@ final class VideoGenService: ObservableObject {
         // the audio input ENTIRELY — never divide by zero in appendAudio, never
         // create a starved sibling input the video loop would wedge on.
         var audioInput: AVAssetWriterInput? = nil
-        if let pcm = audioPCM, !pcm.isEmpty, audioChannels > 0, audioSampleRate > 0 {
+        if !disableAudio, let pcm = audioPCM, !pcm.isEmpty, audioChannels > 0, audioSampleRate > 0 {
             // No explicit bitrate: at 16 kHz the AAC encoder rejects high rates
             // (e.g. 128 kbps → -12651 "encoding parameters not supported"); let it
             // pick a valid rate for the sample rate/channel count.

@@ -977,3 +977,13 @@ and only a per-request `[hot-cache] skipped oversized entry` line said so. Fix: 
 through the one parser in `cli.zig` that `--prefix-cache-mem`, `--prefix-cache-disk` and `--max-resident-mem` share; a
 product past `u64` is `InvalidSize`, not a wrap. Guards: `parseSizeArg: a number without a unit is GB`, `parseSizeArg: a
 malformed or overflowing size is refused`.
+
+## A provider name can shadow LAN media models
+
+A text provider and a LAN peer both named `chud` give their models the same
+`@chud` suffix. Provider-first dispatch sent image and video requests to the
+chat-only provider and returned a 400 even though the LAN model was listed.
+Chat and explicitly advertised provider media retain provider priority. Other surfaces use the explicitly advertised
+LAN model when present; provider-only ids retain their named refusal.
+Guards: the router's provider/LAN collision unit test and
+`tests/test_provider_lan_collision.py` against a configured running server.

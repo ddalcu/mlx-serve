@@ -104,6 +104,7 @@ struct VideoGenView: View {
     @State private var bestQuality: Bool = false
     @State private var diffusionDecoder: Bool = false
     /// Per-step latent previews on the SSE stream (issue #208).
+    @State private var disableAudio = false
     @State private var livePreview: Bool = false
     /// Turbo distillation LoRA (H3 fl2va): 4-step sampling, recipe off.
     @State private var turbo: Bool = false
@@ -209,7 +210,10 @@ struct VideoGenView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     modelSection
                     promptSection
-                    if storyboardOn { storyboardSection }
+                    if storyboardOn {
+                        storyboardSection
+                        if model.supportsLoRA { loraSection }
+                    }
                     mediaInputsSection
                     clipSizeSection
                     qualitySection
@@ -250,12 +254,12 @@ struct VideoGenView: View {
                 title: storyboardOn ? "Write storyboard" : "Rewrite video prompt", clip: enhanceLength,
                 source: prompt,
                 request: { seconds in
-                    let firstFrame = firstFrameImageURL.flatMap { try? Data(contentsOf: $0) }
+                    let firstFrame = try firstFrameImageURL.map { try Data(contentsOf: $0) }
                     return plansStoryboard(seconds)
                         ? PromptRewriter.storyboard(idea: prompt, format: model.promptFormat, totalSeconds: seconds,
-                                                    shotSeconds: Storyboard.plannedRange(shotSeconds), firstFrame: firstFrame)
+                                                    shotSeconds: Storyboard.plannedRange(shotSeconds), firstFrame: firstFrame, disableAudio: disableAudio)
                         : PromptRewriter.video(text: prompt, format: model.promptFormat, seconds: seconds,
-                                               firstFrame: firstFrame,
+                                               firstFrame: firstFrame, disableAudio: disableAudio,
                                                references: model.supportsReferences ? refImageURLs.compactMap { try? Data(contentsOf: $0) } : [])
                 },
                 onApplyClip: { seconds in
@@ -885,6 +889,7 @@ struct VideoGenView: View {
     /// The rungs a shot can use: this canvas's ladder, no longer than fits this Mac.
     private var shotLadder: [Int] {
         let opts = model.frameOptions(width: effectiveSize.width, height: effectiveSize.height)
+        if lanModel != nil { return opts }
         let cap = RAMChecker.safeFrameCap(model: model, width: effectiveSize.width, height: effectiveSize.height,
                                           available: RAMChecker.totalGB, fast: effectiveFast)
         let fits = opts.filter { $0 <= cap }
@@ -1297,6 +1302,7 @@ struct VideoGenView: View {
 
     /// guess.
     private var frameRAMWarning: String? {
+        guard lanModel == nil else { return nil }
         let total = RAMChecker.totalGB
         let cap = RAMChecker.safeFrameCap(
             model: model,
@@ -2189,11 +2195,14 @@ struct VideoGenView: View {
                     // toggle that could not change anything is a dead control.
                     .disabled(turboEngaged)
             }
+            Toggle("Disable audio", isOn: $disableAudio)
+                .toggleStyle(.checkbox)
+                .help("Request a silent video and save the MP4 without an audio track.")
             Toggle("Show live preview while generating (~1% slower)", isOn: $livePreview)
                 .font(.app(.caption))
                 .help("On: each denoising step sends a small still built by projecting the latent straight to RGB — enough to see the shot taking form, but flat and soft compared with the finished clip, which is decoded by the VAE. Off (default): no preview. It is not free — every step solves for the clean latent and copies the previewed frame to the CPU.")
 
-            if model.supportsLoRA { loraSection }
+            if !storyboardOn && model.supportsLoRA { loraSection }
         }
     }
 
@@ -2202,6 +2211,9 @@ struct VideoGenView: View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
             Text("Style LoRAs").font(.app(.headline).weight(.semibold))
+            if storyboardOn {
+                Text("Applies to every shot.").font(.app(.caption)).foregroundStyle(.secondary)
+            }
             ForEach(Array(loras.enumerated()), id: \.element.id) { index, _ in
                 LoraAdapterRow(lora: $loras[index]) {
                     loras.remove(at: index)
@@ -2212,7 +2224,13 @@ struct VideoGenView: View {
             // The way in is the well itself, and it comes back under the last
             // adapter so adding a second one needs no separate control. At the
             // cap there is nothing to offer, so it goes.
-            if loras.count < maxLoras { LoraAddWell(action: chooseLora) }
+            if loras.count < maxLoras {
+                LoraAddWell(directory: server.loraDirectory(modelID: lanModel, capability: "video"),
+                            action: chooseLora) { path in
+                    loras.append(LoraAdapter(path: path))
+                    persist()
+                }
+            }
         }
     }
 
@@ -2557,6 +2575,7 @@ struct VideoGenView: View {
         chainWindows = model.supportsChainedWindows ? min(6, max(1, s.chainWindows)) : 1
         seed = s.seed
         keepResident = s.keepResident
+        disableAudio = s.disableAudio
         livePreview = s.livePreview
         bestQuality = s.bestQuality
         // The pair could be stored together by a build that only disabled the
@@ -2566,7 +2585,7 @@ struct VideoGenView: View {
         promptHeight = PromptEditorHeight.clamp(s.promptHeight)
         loras = s.loras
         // A LoRA file may have moved since last session — drop stale entries.
-        loras.removeAll { !FileManager.default.fileExists(atPath: $0.path) }
+        loras.removeAll { !$0.path.hasPrefix("file:///") && !FileManager.default.fileExists(atPath: $0.path) }
         clampFramesToRAM()
 
         // The draft. Files come back only if they are still there. Anchors and
@@ -2636,6 +2655,7 @@ struct VideoGenView: View {
         s.chainWindows = chainWindows
         s.seed = seed
         s.keepResident = keepResident
+        s.disableAudio = disableAudio
         s.livePreview = livePreview
         s.bestQuality = bestQuality
         s.diffusionDecoder = diffusionDecoder
@@ -2752,7 +2772,7 @@ struct VideoGenView: View {
             // Belt-and-braces with the requestBody gate: a clip must never
             // reach the transcode (whose failure is a hard error) on a
             // backend that generates its own soundtrack.
-            audioPath: model.supportsAudioInput ? audioURL?.path : nil,
+            audioPath: !disableAudio && model.supportsAudioInput ? audioURL?.path : nil,
             keepResident: keepResident,
             bestQuality: bestQuality,
             // Belt-and-braces with the requestBody gate: the toggle's state
@@ -2773,15 +2793,15 @@ struct VideoGenView: View {
             // failure is a hard error) on a pack that cannot use them.
             refImagePaths: model.supportsReferences ? refImageURLs.map(\.path) : [],
             refVideoPaths: model.supportsReferences ? refVideoURLs.map(\.path) : [],
-            refAudioPaths: model.supportsReferences ? refAudioURLs.map(\.path) : [],
+            refAudioPaths: !disableAudio && model.supportsReferences ? refAudioURLs.map(\.path) : [],
             refImageSize: refImageSize,
-            livePreview: livePreview
+            livePreview: livePreview, disableAudio: disableAudio
         )
         persist()
 
         let total = RAMChecker.totalGB
         let needed = model.approxRAMGB
-        if total < needed {
+        if RAMChecker.exceedsLocalMemory(requiredGB: needed, totalGB: total, isRemote: req.lanModelId != nil) {
             ramWarningMessage = "This model needs about \(needed) GB of RAM, but your Mac has \(total) GB total. It may run very slowly or fail. Continue?"
             pendingRequest = req
             showRAMWarning = true

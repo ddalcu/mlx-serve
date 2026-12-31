@@ -1,25 +1,69 @@
 import Foundation
 
-/// One-shot completions against whichever model is currently answering chat.
-/// Used by the Agents window to turn a description into a system prompt.
-///
-/// It exists because every other generation path in the app streams into a
-/// visible chat bubble, and writing an agent's prompt must not create a
-/// conversation. It routes exactly the way `ChatTurnEngine`'s plain path does —
-/// same `APIClient`, same port, same `chatModelId`, same headless hot-load — so
-/// an agent is written by the model that will run it.
+/// One-shot completions without a chat conversation. Agent writing follows
+/// the chat selection; media prompt rewriting may name its own text model.
 @MainActor
 enum AgentComposer {
 
     enum ComposerError: LocalizedError {
         case noModel
+        case modelUnavailable(String)
+        case invalidImage
 
         var errorDescription: String? {
             switch self {
             case .noModel:
                 return "No chat model is running yet — start the server (or pick a model) and try again."
+            case .modelUnavailable(let id):
+                return "Prompt writer \(id) is unavailable. Choose an available text model and try again."
+            case .invalidImage:
+                return "Couldn't read an image for the prompt writer. Choose a readable image file."
             }
         }
+    }
+
+    struct Target {
+        let modelId: String?
+        let info: ModelInfo?
+        let usesChatSelection: Bool
+    }
+
+    nonisolated static func writerModels(_ models: [ModelInfo]) -> [ModelInfo] {
+        let groups: [String: [ModelInfo]] = Dictionary(grouping: models, by: { $0.name })
+        var choices: [ModelInfo] = []
+        for entries in groups.values {
+            let local = entries.first { $0.provider == nil && $0.lanPeer == nil }
+            let provider = entries.first { $0.provider != nil }
+            guard var chosen = local ?? provider ?? entries.first, chosen.servesChat else { continue }
+            // A provider list may report only chat. The same peer's discovery
+            // record also advertises its vision input capability.
+            if let peer = chosen.provider, entries.contains(where: {
+                $0.provider == nil && $0.lanPeer == peer && $0.servesChat && $0.supportsVision
+            }) { chosen.supportsVision = true }
+            choices.append(chosen)
+        }
+        return choices.sorted { $0.name < $1.name }
+    }
+
+    nonisolated static func resolveWriter(_ id: String, in choices: [ModelInfo]) -> ModelInfo? {
+        if let exact = choices.first(where: { $0.name == id }) { return exact }
+        // Older catalogs saved the basename. Never cross peers or guess a namespace.
+        guard !id.contains("/"), let at = id.lastIndex(of: "@") else { return nil }
+        let peer = String(id[id.index(after: at)...])
+        guard !peer.isEmpty else { return nil }
+        let matches = choices.filter { $0.lanPeer == peer && $0.name.hasSuffix("/" + id) }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    static func target(server: ServerManager, selectedPath: String, modelId: String?) throws -> Target {
+        if let modelId {
+            guard let info = resolveWriter(modelId, in: writerModels(server.allModels)) else {
+                throw ComposerError.modelUnavailable(modelId)
+            }
+            return Target(modelId: info.name, info: info, usesChatSelection: false)
+        }
+        return Target(modelId: server.chatRequestModelId(selectedPath: selectedPath),
+                      info: server.chatModelInfo, usesChatSelection: true)
     }
 
     /// Run one prompt to completion and return the whole reply.
@@ -48,30 +92,46 @@ enum AgentComposer {
 
     /// Whether the model that will answer can see a picture: the resident
     /// chat model's live capabilities, else the picked model's config.
-    static func seesImages(appState: AppState) -> Bool {
-        appState.server.chatModelInfo?.supportsVision
+    static func seesImages(appState: AppState, model: ModelInfo? = nil) -> Bool {
+        model?.supportsVision ?? appState.server.chatModelInfo?.supportsVision
             ?? appState.localModels.first { $0.path == appState.selectedModelPath }?.hasVision
             ?? false
     }
 
     /// Same request, every stage as it arrives. `image` rides the user turn.
     static func events(userText: String, systemPrompt: String, images: [Data] = [], appState: AppState,
-                       maxTokens: Int = 512, reasoningEffort: String? = nil) -> AsyncThrowingStream<Event, Error> {
+                       maxTokens: Int = 512, reasoningEffort: String? = nil,
+                       modelId: String? = nil) -> AsyncThrowingStream<Event, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
                     let server = appState.server
                     guard server.status == .running else { throw ComposerError.noModel }
                     let path = appState.selectedModelPath
-                    if server.chatLoadNeeded(selectedModelPath: path) {
-                        continuation.yield(.loading((path as NSString).lastPathComponent))
+                    var target = try Self.target(server: server, selectedPath: path, modelId: modelId)
+                    let imageData = try await Task.detached(priority: .userInitiated) {
+                        try images.map { data -> Data in
+                            guard let encoded = AttachmentStore.serverImageData(data) else {
+                                throw ComposerError.invalidImage
+                            }
+                            return encoded
+                        }
+                    }.value
+                    try Task.checkCancellation()
+                    if target.usesChatSelection {
+                        if server.chatLoadNeeded(selectedModelPath: path) {
+                            continuation.yield(.loading((path as NSString).lastPathComponent))
+                        }
+                        await server.ensureDefaultChatModel(selectedModelPath: path)
+                        target = try Self.target(server: server, selectedPath: path, modelId: nil)
+                    } else if target.info?.loaded == false {
+                        continuation.yield(.loading(target.info?.lanDisplayName ?? modelId ?? ""))
                     }
-                    await server.ensureDefaultChatModel(selectedModelPath: path)
                     continuation.yield(.sent)
-                    let user: Any = images.isEmpty ? userText
-                        : MultimodalContent.build(text: userText, images: images.map { ChatImage(data: $0) },
+                    let user: Any = imageData.isEmpty ? userText
+                        : MultimodalContent.build(text: userText, images: imageData.map { ChatImage(data: $0) },
                                                   serverPreprocess: MultimodalContent.wantsServerPreprocess(
-                                                      architecture: server.chatModelInfo?.architecture ?? ""))
+                                                      architecture: target.info?.architecture ?? ""))
                     let messages: [[String: Any]] = [
                         ["role": "system", "content": systemPrompt],
                         ["role": "user", "content": user],
@@ -84,7 +144,7 @@ enum AgentComposer {
                         enableThinking: reasoningEffort != nil,
                         reasoningEffort: reasoningEffort,
                         defaults: APIClient.RequestDefaults.from(appState.serverOptions),
-                        modelId: server.chatRequestModelId(selectedPath: path))
+                        modelId: target.modelId)
                     for try await event in stream {
                         switch event {
                         case .content(let delta): continuation.yield(.content(delta))

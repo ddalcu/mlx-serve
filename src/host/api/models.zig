@@ -392,10 +392,12 @@ pub fn renderModelEntry(
             null;
         defer if (extra_meta) |meta| allocator.free(meta);
 
+        const identity = try modelIdentity(allocator, model_id_json);
+        defer allocator.free(identity);
         return std.fmt.allocPrint(allocator,
             \\{{"id":{s},"object":"model","created":{d},"owned_by":"mlx-serve","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"context_length":{s},"max_model_len":{s},"batched_decode":{s},"capabilities":{s},"input_modalities":{s}{s}{s},"meta":{{"architecture":"{s}","engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{s},"context_length":{s},{s}"model_max_tokens":{d},"embedding_max_length":{s},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"spec_exact":{s},"kv_quant":"{s}","gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s}{s}}}}}
         , .{
-            model_id_json,
+            identity,
             nowSecs(io),
             entry.bytes_resident,
             bytes_on_disk_str,
@@ -604,9 +606,20 @@ pub fn renderModelEntry(
 
     const id_json = try jsonEscape(allocator, id_override orelse entry.id);
     defer allocator.free(id_json);
+    const identity = try modelIdentity(allocator, id_json);
+    defer allocator.free(identity);
     return std.fmt.allocPrint(allocator,
         \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}{s}"bytes_on_disk":{s}}}}}
-    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, params.items, mods_part, stub_speech, facts, limit_meta, arch_part, engine_part, dims_part, bytes_on_disk_str });
+    , .{ identity, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, params.items, mods_part, stub_speech, facts, limit_meta, arch_part, engine_part, dims_part, bytes_on_disk_str });
+}
+
+fn modelIdentity(a: std.mem.Allocator, id: []const u8) ![]const u8 {
+    const raw = @import("../../env.zig").get(.MLX_SERVE_LORA_DIR) orelse return a.dupe(u8, id);
+    const path = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+    if (path.len == 0 or path[0] != '/') return a.dupe(u8, id);
+    const dir = try jsonEscape(a, path);
+    defer a.free(dir);
+    return std.fmt.allocPrint(a, "{s},\"lora_dir\":{s}", .{ id, dir });
 }
 
 pub fn handleModels(
