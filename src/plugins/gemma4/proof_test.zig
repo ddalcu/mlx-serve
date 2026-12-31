@@ -395,15 +395,14 @@ test "gemma4 plugin: sliding layers keep a ring of window + slack rows, and a ri
 
 // ── the Gemma 4 assistant drafter on the served trunk ──
 
-/// A two-layer `gemma4_assistant` (sliding, full) over a trunk of width `H`: hidden 64, the trunk's head widths and
-/// vocabulary, bf16, written to `dir`.
-fn writeDrafter(dir: std.testing.TmpDir, path: []const u8) !void {
+/// Two bf16 assistant layers (sliding, then `second`) with hidden size 64 and the trunk's head widths and vocabulary.
+fn writeDrafter(dir: std.testing.TmpDir, path: []const u8, comptime second: drafter_mod.LayerType) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     try dir.dir.writeFile(io, .{ .sub_path = "config.json", .data =
         \\{"model_type":"gemma4_assistant","backbone_hidden_size":128,"tie_word_embeddings":true,
         \\"text_config":{"hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":2,
         \\"head_dim":256,"global_head_dim":512,"sliding_window":4,"vocab_size":256,"rms_norm_eps":1e-6,
-        \\"layer_types":["sliding_attention","full_attention"],
+    ++ "\"layer_types\":[\"sliding_attention\",\"" ++ @tagName(second) ++ "\"]," ++
         \\"rope_parameters":{"full_attention":{"rope_theta":1000000.0,"rope_type":"proportional","partial_rotary_factor":0.25},
         \\"sliding_attention":{"rope_theta":10000.0}}}}
     });
@@ -415,7 +414,7 @@ fn writeDrafter(dir: std.testing.TmpDir, path: []const u8) !void {
     try d.weight("pre_projection", 64, 2 * H, false);
     try d.weight("post_projection", H, 64, false);
     for (0..2) |i| {
-        const hd: c_int = if (i == 1) 512 else 256;
+        const hd: c_int = if (i == 1 and second == .full_attention) 512 else 256;
         const L = struct {
             fn at(b: []u8, li: usize, leaf: []const u8) ![]const u8 {
                 return std.fmt.bufPrint(b, "model.layers.{d}.{s}", .{ li, leaf });
@@ -478,7 +477,7 @@ fn expectDrafter(b: *proof.Both) !void {
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    try writeDrafter(tmp, dir);
+    try writeDrafter(tmp, dir, .full_attention);
     var tokens: [2]std.ArrayList(u32) = .{ .empty, .empty };
     var accepted: [2]std.ArrayList(u32) = .{ .empty, .empty };
     var logits: [2]std.ArrayList(mlx.mlx_array) = .{ .empty, .empty };
@@ -530,7 +529,7 @@ test "gemma4 plugin: the assistant drafter reads a window-sized cache view as it
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    try writeDrafter(tmp, dir);
+    try writeDrafter(tmp, dir, .full_attention);
     var dm = try drafter_mod.loadDrafter(io, a, fixture.stream(), dir);
     defer dm.deinit();
     try dm.bind(&b.xfm);
@@ -568,6 +567,11 @@ test "gemma4 plugin: the assistant drafter reads a window-sized cache view as it
 
 test "gemma4 plugin: a drafter round rolls its rejected drafts back without a second KV buffer" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try expectDrafterRollback(.full_attention);
+    try expectDrafterRollback(.sliding_attention);
+}
+
+fn expectDrafterRollback(comptime second: drafter_mod.LayerType) !void {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var p = fixture.Pack.init(0x9e50);
@@ -582,7 +586,7 @@ test "gemma4 plugin: a drafter round rolls its rejected drafts back without a se
     defer tmp.cleanup();
     var buf: [512]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    try writeDrafter(tmp, dir);
+    try writeDrafter(tmp, dir, second);
     var dm = try drafter_mod.loadDrafter(io, a, fixture.stream(), dir);
     defer dm.deinit();
     try dm.bind(&b.xfm);
@@ -623,12 +627,12 @@ test "gemma4 plugin: a drafter round rolls its rejected drafts back without a se
         gen.ctx.cache.evalState();
         var held: usize = 0;
         var peak: usize = 0;
-        _ = mlx.mlx_get_active_memory(&held);
-        _ = mlx.mlx_reset_peak_memory();
+        try mlx.check(mlx.mlx_get_active_memory(&held));
+        try mlx.check(mlx.mlx_reset_peak_memory());
         const res = (try gen.nextDrafter(a)) orelse break;
         defer a.free(res.tokens);
         gen.ctx.cache.evalState();
-        _ = mlx.mlx_get_peak_memory(&peak);
+        try mlx.check(mlx.mlx_get_peak_memory(&peak));
         if (drafting) {
             least = @min(least, peak -| held);
             rejected = rejected or res.accepted_tokens < 3;
@@ -636,8 +640,10 @@ test "gemma4 plugin: a drafter round rolls its rejected drafts back without a se
         try drafted.appendSlice(a, res.tokens);
     }
     try testing.expect(rejected);
-    // MLX copies a buffer the GPU is still reading, so a round may; under a held snapshot every round does.
-    try testing.expect(least < buffer_bytes);
+    // The full-attention assistant also reads layer 2. Metal may still be reading its buffer when
+    // verification writes it. Isolate rollback with a sliding-only assistant on the same trunk:
+    // a held snapshot would still force layer 2 to copy on every round.
+    if (second == .sliding_attention) try testing.expect(least < buffer_bytes);
     const n = @min(plain.items.len, drafted.items.len);
     try testing.expect(n >= 16);
     try testing.expectEqualSlices(u32, plain.items[0..n], drafted.items[0..n]);

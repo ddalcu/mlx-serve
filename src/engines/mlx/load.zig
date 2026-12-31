@@ -805,7 +805,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     var warm_marker_buf: [1280]u8 = undefined;
     var warm_marker: ?[:0]const u8 = null;
     var verify_rows: u32 = 0;
-    if (params.warmup_eager) {
+    // The first warmup pass is a single-token decode. Embedding plugins
+    // accept prefill only and would reject the call before doing any work.
+    if (params.warmup_eager and @import("../../abi/plugin.zig").declaresMode(params.config.caps(), .decode)) {
         params.entry.load_progress.begin(.warming_up, 0, io_util.nowMsMonotonic(sch.io));
         const warmup_start = std.Io.Timestamp.now(sch.io, .awake);
         // The widest block a round verifies on this load: a sidecar's, the head's depth, or a lookup's draft.

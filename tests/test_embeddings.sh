@@ -78,6 +78,8 @@ ok = (r['object'] == 'list' and len(d) == 1 and d[0]['index'] == 0
       and r['usage']['prompt_tokens'] > 0)
 print(1 if ok else 0)")
 check "single input: list shape, unit-norm vector, usage tokens" "$SINGLE_OK"
+check "encoder load does not attempt a decode warmup" \
+    "$(awk '/forward mode not declared|Warmup failed \(PluginForwardFailed\)/ { failed=1 } END { print failed ? 0 : 1 }' /tmp/test_embeddings_server.log)"
 
 # --- 2 + 3. batched == singles, order preserved, > EMBED_MAX_BATCH ---
 python3 - "$BASE" > /tmp/test_embeddings_batch.out <<'EOF'

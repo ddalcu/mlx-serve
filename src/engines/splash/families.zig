@@ -308,19 +308,54 @@ pub fn matchDir(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8,
     return matchConfigObject(parsed.object);
 }
 
-fn isValidDraftDir(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) bool {
-    const cfg = std.fs.path.join(allocator, &.{ dir, "config.json" }) catch return false;
-    defer allocator.free(cfg);
-    const st = std.Io.Dir.cwd().statFile(io, cfg, .{}) catch return false;
-    if (st.kind != .file) return false;
-    // Must contain at least one .safetensors weight shard.
+fn draftFilePresent(io: std.Io, d: std.Io.Dir, name: []const u8) bool {
+    // HF snapshots link the config and weights to blobs outside the snapshot.
+    const st = d.statFile(io, name, .{}) catch return false;
+    return st.kind == .file and st.size > 0;
+}
+
+fn isValidDraftDir(io: std.Io, dir: []const u8) bool {
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return false;
     defer d.close(io);
+    if (!draftFilePresent(io, d, "config.json")) return false;
+
+    // An interrupted local copy must not shadow a complete draft on another root.
+    // The app can finish a CLI pull without removing its marker, or refetch a file in place.
+    var weights = false;
     var it = d.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (std.mem.endsWith(u8, entry.name, ".safetensors")) return true;
+    entries: while (it.next(io) catch return false) |entry| {
+        if (std.mem.cutSuffix(u8, entry.name, ".partial")) |final| {
+            if (!draftFilePresent(io, d, final)) return false;
+        } else if (std.mem.cutSuffix(u8, entry.name, ".safetensors")) |stem| {
+            if (!draftFilePresent(io, d, entry.name)) return false;
+            weights = true;
+            const of = std.mem.lastIndexOf(u8, stem, "-of-") orelse continue;
+            const sep = std.mem.lastIndexOfScalar(u8, stem[0..of], '-') orelse continue;
+            const digits = stem[sep + 1 .. of];
+            const count = stem[of + "-of-".len ..];
+            if (digits.len == 0 or count.len == 0) continue;
+            for (digits) |c| if (!std.ascii.isDigit(c)) continue :entries;
+            for (count) |c| if (!std.ascii.isDigit(c)) continue :entries;
+            const index = std.fmt.parseInt(usize, digits, 10) catch return false;
+            const total = std.fmt.parseInt(usize, count, 10) catch return false;
+            if (index == 0 or index > total) return false;
+            if (total == 1) continue;
+
+            // Each shard needs its own successor, with the last wrapping to the first.
+            // This checks each set independently without looping up to a file's claimed total.
+            const next = if (index == total) 1 else index + 1;
+            const prefix = stem[0 .. sep + 1];
+            const tail = entry.name[of..];
+            var buf: [std.fs.max_name_bytes]u8 = undefined;
+            const sibling = std.fmt.bufPrint(&buf, "{[0]s}{[1]d:0>[2]}{[3]s}", .{ prefix, next, digits.len, tail }) catch return false;
+            if (draftFilePresent(io, d, sibling)) continue;
+            // Unpadded sets like 1-of-12 wrap from two digits back to one.
+            if (index != total or digits[0] == '0' or digits.len == 1) return false;
+            const first = std.fmt.bufPrint(&buf, "{s}1{s}", .{ prefix, tail }) catch return false;
+            if (!draftFilePresent(io, d, first)) return false;
+        }
     }
-    return false;
+    return weights;
 }
 
 /// Locates a DFlash2 draft directory for `family` on disk:
@@ -341,14 +376,14 @@ pub fn findDraft(
     if (explicit_drafter) |d| {
         if (std.mem.eql(u8, d, "off")) return null;
         if (d.len > 0 and !std.mem.eql(u8, d, "auto")) {
-            if (isValidDraftDir(io, allocator, d)) return allocator.dupe(u8, d) catch null;
+            if (isValidDraftDir(io, d)) return allocator.dupe(u8, d) catch null;
             return null;
         }
     }
     // In-dir `drafter/`
     if (model_dir.len > 0) {
         if (std.fs.path.join(allocator, &.{ model_dir, "drafter" })) |p| {
-            if (isValidDraftDir(io, allocator, p)) return p;
+            if (isValidDraftDir(io, p)) return p;
             allocator.free(p);
         } else |_| {}
     }
@@ -357,11 +392,11 @@ pub fn findDraft(
         // ~/.mlx-serve/drafters/<org>/<repo>
         if (home_slice.len > 0) {
             if (std.fs.path.join(allocator, &.{ home_slice, ".mlx-serve", "drafters", repo })) |p| {
-                if (isValidDraftDir(io, allocator, p)) return p;
+                if (isValidDraftDir(io, p)) return p;
                 allocator.free(p);
             } else |_| {}
             if (std.fs.path.join(allocator, &.{ home_slice, ".mlx-serve", "models", repo })) |p| {
-                if (isValidDraftDir(io, allocator, p)) return p;
+                if (isValidDraftDir(io, p)) return p;
                 allocator.free(p);
             } else |_| {}
         }
@@ -369,7 +404,7 @@ pub fn findDraft(
         for (search_roots) |root| {
             if (root.len == 0) continue;
             if (std.fs.path.join(allocator, &.{ root, repo })) |p| {
-                if (isValidDraftDir(io, allocator, p)) return p;
+                if (isValidDraftDir(io, p)) return p;
                 allocator.free(p);
             } else |_| {}
         }
@@ -400,7 +435,7 @@ fn findInHfCache(io: std.Io, allocator: std.mem.Allocator, home: []const u8, rep
     while (it.next(io) catch null) |entry| {
         if (entry.kind != .directory and entry.kind != .sym_link) continue;
         const p = std.fs.path.join(allocator, &.{ snaps, entry.name }) catch continue;
-        if (isValidDraftDir(io, allocator, p)) return p;
+        if (isValidDraftDir(io, p)) return p;
         allocator.free(p);
     }
     return null;
@@ -851,6 +886,86 @@ test "families: a draft is offered only where one was seen loading, from the rep
         try testing.expect(o.bytes > 100 << 20 and std.mem.startsWith(u8, o.license, "Apache 2.0"));
     };
     for ([_]Family{ .qwen38_flash_next, .qwen35_122b, .inkling2_mini, .flint }) |f| try testing.expect(f.draftOffer() == null);
+}
+
+test "families: a half-pulled NemoChonk draft does not hide a complete copy on another root" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = "tlwu/NemoChonk-Nano-95B-A7B-DFlash2";
+    try tmp.dir.createDirPath(io, "model/drafter");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/drafter/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/drafter/.pull-incomplete", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/drafter/model-00001-of-00002.safetensors", .data = "a" });
+    try tmp.dir.createDirPath(io, "roots/" ++ repo);
+    try tmp.dir.writeFile(io, .{ .sub_path = "roots/" ++ repo ++ "/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "roots/" ++ repo ++ "/model.safetensors", .data = "x" });
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const model = try std.fs.path.join(a, &.{ base, "model" });
+    const local = try std.fs.path.join(a, &.{ model, "drafter" });
+    const roots = try std.fs.path.join(a, &.{ base, "roots" });
+    const found = findDraft(io, a, .nemochonk_95b, model, null, &.{roots}) orelse return error.DraftNotFound;
+    try testing.expect(std.mem.endsWith(u8, found, repo));
+    try testing.expect(findDraft(io, a, .nemochonk_95b, model, local, &.{roots}) == null);
+
+    // Completed by the app, with the marker still present.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model/drafter/model-00002-of-00002.safetensors", .data = "b" });
+    try testing.expectEqualStrings(local, findDraft(io, a, .nemochonk_95b, model, null, &.{roots}) orelse return error.DraftNotFound);
+}
+
+test "families: a NemoChonk draft needs nonempty files and accepts snapshot links" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "" });
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try tmp.dir.deleteFile(io, "model.safetensors");
+    try tmp.dir.symLink(io, "blob", "model.safetensors", .{});
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "blob", .data = "x" });
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra.safetensors.partial", .data = "y" });
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra.safetensors", .data = "y" });
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "" });
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+    try tmp.dir.createDirPath(io, "folder.safetensors");
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+}
+
+test "families: unrelated numbered files cannot complete a NemoChonk draft" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00002.safetensors", .data = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other-00001-of-00002.safetensors", .data = "b" });
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try tmp.dir.deleteFile(io, "other-00001-of-00002.safetensors");
+    try tmp.dir.writeFile(io, .{ .sub_path = "other-00001-of-00001.safetensors", .data = "b" });
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00002-of-00002.safetensors", .data = "c" });
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) != null);
+    try tmp.dir.deleteFile(io, "model-00001-of-00002.safetensors");
+    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
 }
 
 test "families: findDraft respects off, explicit path, and search roots; createAssembly round-trips" {
