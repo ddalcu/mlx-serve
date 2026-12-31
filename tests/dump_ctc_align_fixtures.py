@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Oracle for src/plugins/nemotron_transcribe/ctc_align.zig: NVIDIA's own aligner on synthetic CTC output.
 
-  python3 tests/dump_ctc_align_fixtures.py <NeMo Speech checkout>   (needs numpy, scipy, torch)
+  python3 tests/dump_ctc_align_fixtures.py                         # ctc_confidence.json (numpy, torch)
+  python3 tests/dump_ctc_align_fixtures.py <NeMo Speech checkout>  # also ctc_align.json (adds scipy)
 
 Loads nemo/collections/speechlm2/parts/ctc_timestamp_utils.py with its NeMo imports stubbed (only the numpy/torch
 alignment code runs), builds seeded scenarios (speaker streams, CTC log-probabilities with noise, Sortformer
@@ -166,7 +167,32 @@ def run(module, record):
     return aligner.align_prepared(prepared)[0]
 
 
+def confidence_fixture():
+    log_probs = torch.tensor([
+        [0.28, 0.24, 0.24, 0.24],
+        [0.03, 0.92, 0.03, 0.02],
+        [0.02, 0.67, 0.06, 0.25],
+        [0.07, 0.09, 0.78, 0.06],
+        [0.91, 0.02, 0.05, 0.02],
+        [0.0001, 0.0002, 0.9996, 0.0001],
+        [0.12, 0.16, 0.28, 0.44],
+        [0.06, 0.56, 0.27, 0.11],
+        [0.72, 0.09, 0.06, 0.13],
+    ], dtype=torch.float64).log()
+    # Nonblank frames and their labels on the forced path for [1, 2], [2], [3, 1].
+    words = [([1, 2, 3], [1, 1, 2]), ([5], [2]), ([6, 7], [3, 1])]
+    posterior = [log_probs[frames, labels].mean().exp().item() for frames, labels in words]
+    return dict(log_probs=log_probs.tolist(), posterior=posterior)
+
+
 def main():
+    fixtures = Path(__file__).resolve().parent.parent / "src/plugins/nemotron_transcribe/fixtures"
+    fixtures.mkdir(exist_ok=True)
+    dest = fixtures / "ctc_confidence.json"
+    dest.write_text(json.dumps(confidence_fixture(), indent=2) + "\n")
+    print("wrote", dest, dest.stat().st_size, "bytes")
+    if len(sys.argv) == 1:
+        return
     nemo_root = Path(sys.argv[1])
     module = load_module(nemo_root)
     cases = []
@@ -203,8 +229,7 @@ def main():
             )
         )
         print(name, len(flat), "words", result["speaker_tag_to_sortformer_column"], result["word_timestamp_refinement"])
-    dest = Path(__file__).resolve().parent.parent / "src/plugins/nemotron_transcribe/fixtures/ctc_align.json"
-    dest.parent.mkdir(exist_ok=True)
+    dest = fixtures / "ctc_align.json"
     dest.write_text(json.dumps(dict(params=PARAMS, cases=cases)))
     print("wrote", dest, dest.stat().st_size, "bytes")
 

@@ -1,4 +1,5 @@
 const int K = xq_shape[1];
+int n0 = int(threadgroup_position_in_grid.x) * BN;
 #ifdef W8A8_EXPERT
 const uint t = threadgroup_position_in_grid.y;
 if (t >= tile_count[0]) return;
@@ -11,9 +12,17 @@ ws += offset;
 #else
 const int M = xq_shape[0];
 const int N = wq_shape[0];
-const int m0 = int(threadgroup_position_in_grid.y) * BM;
+int m0 = int(threadgroup_position_in_grid.y) * BM;
+if (GROUPED) {
+  // Walk down four row tiles before moving across columns. The last group can be shorter.
+  const uint row = threadgroup_position_in_grid.y;
+  const uint base = row & ~3u;
+  const uint height = min(4u, (uint(M) + BM - 1) / BM - base);
+  const uint slot = (row - base) * ((uint(N) + BN - 1) / BN) + threadgroup_position_in_grid.x;
+  m0 = int(base + slot % height) * BM;
+  n0 = int(slot / height) * BN;
+}
 #endif
-const int n0 = int(threadgroup_position_in_grid.x) * BN;
 constexpr auto desc = matmul2d_descriptor(BM, BN, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
 matmul2d<desc, execution_simdgroups<4>> op;
 // Each tile's tensors start at its own rows (64-bit offsets): a whole-matrix tensor indexes in int and wraps past 2^31.

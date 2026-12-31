@@ -2,7 +2,7 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const w8 = @import("../../sdk/blocks/dit/w8a8.zig");
-const Mode = w8.Qwen4Mode;
+pub const Mode = w8.Qwen4Mode;
 const A = mlx.mlx_array;
 const Trunk = @import("trunk.zig").Trunk;
 const Config = @import("config.zig").Config;

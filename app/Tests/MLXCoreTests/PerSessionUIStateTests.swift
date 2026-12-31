@@ -47,6 +47,48 @@ final class PerSessionUIStateTests: XCTestCase {
         XCTAssertTrue(store.allowsAll(b), "B is untouched by A's re-arm")
     }
 
+    // MARK: - Pending approvals belong to the chat that asked
+
+    @MainActor
+    func testApprovalsQueueAndGrantPerChat() async {
+        let approvals = ToolApprovals()
+        let a = UUID(); let b = UUID()
+        let call = APIClient.ToolCall(id: "1", name: "shell", arguments: [:], rawArguments: "{}")
+        func ask(_ session: UUID, waiting: Int) async -> Task<Bool, Never> {
+            let task = Task { await approvals.request(call, for: session) }
+            for _ in 0..<1_000 where approvals.pending.count < waiting { await Task.yield() }
+            XCTAssertEqual(approvals.pending.count, waiting)
+            return task
+        }
+
+        let first = await ask(a, waiting: 1)
+        let second = await ask(b, waiting: 2)
+        XCTAssertEqual(approvals.pending.map(\.sessionId), [a, b], "a later chat queues behind the first")
+
+        approvals.resolve(approvals.pending[0].id, .allow, allowAll: true)
+        let allowed = await first.value
+        XCTAssertTrue(allowed)
+        XCTAssertEqual(approvals.pending.map(\.sessionId), [b], "answering A leaves B's question up")
+        let again = Task { await approvals.request(call, for: a) }
+        for _ in 0..<100 { await Task.yield() }
+        approvals.withdraw(a)   // refuses it, had it queued instead of passing
+        let granted = await again.value
+        XCTAssertTrue(granted, "A was granted all tools")
+
+        approvals.withdraw(b)   // B's turn was stopped
+        let withdrawn = await second.value
+        XCTAssertFalse(withdrawn)
+        XCTAssertTrue(approvals.pending.isEmpty)
+
+        let third = await ask(b, waiting: 1)   // B was never granted
+        approvals.withdraw(b)
+        _ = await third.value
+        approvals.rearm(a)
+        let fourth = await ask(a, waiting: 1)
+        approvals.withdraw(a)
+        _ = await fourth.value
+    }
+
     // MARK: - Stop / generating indicator scoped per chat
 
     func testComposerIdleWhenNothingGenerating() {

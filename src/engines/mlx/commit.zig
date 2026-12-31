@@ -176,6 +176,79 @@ fn commitCancelledModule(sch: *Scheduler, slot: *Slot, xfm: *transformer_mod.Tra
     publishHotCacheResidency(sch);
 }
 
+/// A module slot's captured prompt boundary, committed: what the snapshot describes, without anything generated after
+/// it. Null when the slot holds none; a zero entry when the cache declined it.
+pub fn commitModuleBoundary(slot: *Slot, prompt: []const u32, id: u32, binding: prefix_cache_mod.ModuleBinding, hc: *prefix_cache_mod.HotPrefixCache) ?prefix_cache_mod.ModuleBoundary {
+    const xfm = binding.xfm;
+    const snap = plugin_driver.auxSnapshot(xfm, id) orelse return null;
+    var info: plugin_abi.AuxSnapshotInfo = .{};
+    if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or
+        (binding.peer != null and xfm.plugin.?.host_prefix == null and info.n != prompt.len - 1) or
+        info.n == 0 or info.n != info.ids.len or info.n > prompt.len or
+        !std.mem.eql(u32, info.ids.slice(), prompt[0..@intCast(info.n)]) or mlx.errorPending())
+    {
+        plugin_driver.auxFree(xfm, snap);
+        return null;
+    }
+    var from = binding;
+    from.slot = id;
+    const outer = hc.saver;
+    hc.saver = @intFromPtr(slot);
+    defer hc.saver = outer;
+    const st = hc.commitModule(from, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
+        log.warn("[hot-cache] module commit failed: {s}\n", .{@errorName(err)});
+        return null;
+    };
+    return if (st == .ok) .{ .seq = st.ok.seq, .entry_id = st.ok.entry_id, .disk_id = st.ok.disk_id } else .{};
+}
+
+/// The requests looked at: the next to run. All of a long line would compare gigabytes of tokens under `queue_mu`.
+const AWAITED_MAX = 8;
+
+/// Marks the entries of `slot`'s cache that the next requests in line go on from, before `slot` makes room there. A
+/// mark stands until the next look. Images are not looked at: their entries are not matched by token alone.
+pub fn noteAwaited(sch: *Scheduler, slot: *const Slot) void {
+    lookAhead(sch, slot.prefix_cache orelse return, slot);
+}
+
+/// `noteAwaited` in any model's cache `hc`. With no prompt asking for room, what they go on from stays instead.
+pub fn lookAhead(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache, asks: ?*const Slot) void {
+    if (asks != null) hc.clearAwaited();
+    var place: u32 = 0;
+    var looked: u32 = 0;
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    for ([_][]const *Slot{ sch.prefilling[sch.prefilling_from..sch.n_prefilling], sch.pending.items }) |line| for (line) |s| {
+        place += 1;
+        if (s == asks or s.prefix_cache != hc or (asks != null and (s.media.len > 0 or s.vision_embeddings != null))) continue;
+        const lookup = s.cacheLookup() orelse continue;
+        if (looked == AWAITED_MAX) return;
+        looked += 1;
+        if (asks != null) hc.awaitEntry(lookup, place) else hc.markWaiting(lookup);
+    };
+}
+
+/// The prompt boundary goes to the cache as soon as the prompt is read: a request with the same prompt that waits
+/// behind this one restores it instead of reading it again. `commitSlotIfApplicable` adds the decode end.
+pub fn commitPromptBoundary(sch: *Scheduler, slot: *Slot) void {
+    const hc = slot.prefix_cache orelse return;
+    const gen = if (slot.legacy_gen) |*g| g else return;
+    const binding = prefix_cache_mod.ModuleBinding.forVariant(slot.model.transformer orelse return, slot.cache_variant) orelse return;
+    if (slot.error_code != null or mlx.errorPending()) return;
+    if (binding.peer != null and !slot.tensorPrefixEligible()) return;
+    // The host's snapshot shares the live KV, so the next append copies it. Without room for both, the prompt is kept
+    // when its answer ends.
+    if (binding.xfm.plugin.?.host_prefix != null) if (@import("scheduler.zig").prefill_admission_fits) |fits| if (slot.model.config) |cfg| {
+        if (!fits(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, 0, 0, false, slot.enable_mtp)) return;
+    };
+    noteAwaited(sch, slot);
+    slot.module_boundary = commitModuleBoundary(slot, slot.full_prompt, gen.ctx.plugin_slot, binding, hc);
+    if (slot.module_boundary) |b| {
+        hc.holdModuleBoundary(b, true);
+        publishHotCacheResidency(sch);
+    }
+}
+
 /// Whether a finished slot is eligible to commit to the hot prefix cache.
 /// Shared by `commitSlotIfApplicable` and `batching/tick.zig`'s same-tick commit selection so both agree.
 pub fn commitSlotEligible(slot: *const Slot) bool {
@@ -184,6 +257,19 @@ pub fn commitSlotEligible(slot: *const Slot) bool {
         if (commitDeclinesPadOnly(g.generated_ids.items.len, slot.was_pad_only)) return false;
     }
     return true;
+}
+
+/// What an ended slot leaves in the cache: its commit when `commit`. An all-pad answer says the prompt's state is
+/// bad, so what was committed while the prompt was read goes again, whether the slot commits, was not picked to or failed.
+pub fn settleSlotCache(sch: *Scheduler, slot: *Slot, commit: bool) void {
+    if (slot.legacy_gen) |*g| for ([_]?prefix_cache_mod.ModuleBoundary{ slot.module_start, slot.module_boundary }) |saved| {
+        const b = saved orelse continue;
+        if (commitDeclinesPadOnly(g.generated_ids.items.len, slot.was_pad_only))
+            slot.prefix_cache.?.dropModuleBoundary(b, "its answer was all padding")
+        else
+            slot.prefix_cache.?.holdModuleBoundary(b, false);
+    };
+    if (commit) commitSlotIfApplicable(sch, slot);
 }
 
 /// Phase A6: commit a successfully completed slot's KV cache to the hot
@@ -198,30 +284,33 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     // `finishSlot` can be reached on an EOS the failing forward itself produced, before the
     // tick wrapper reads the latch: an unread latch means the KV under this commit may be garbage.
     if (mlx.errorPending()) return;
+    hc.saver = @intFromPtr(slot);
+    defer hc.saver = null;
+    noteAwaited(sch, slot);
     if (slot.model.transformer) |xfm| if (prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant)) |binding| {
-        if (slot.cancelled.load(.acquire)) return commitCancelledModule(sch, slot, xfm, binding, hc);
-        const gen = if (slot.legacy_gen) |*g| g else return;
-        if (commitDeclinesPadOnly(gen.generated_ids.items.len, slot.was_pad_only)) return;
-        const snap = plugin_driver.auxSnapshot(xfm, gen.ctx.plugin_slot) orelse return;
-        var info: plugin_abi.AuxSnapshotInfo = .{};
-        if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or
-            info.n == 0 or info.n != info.ids.len or info.n > slot.full_prompt.len or
-            !std.mem.eql(u32, info.ids.slice(), slot.full_prompt[0..@intCast(info.n)]) or mlx.errorPending())
-        {
-            plugin_driver.auxFree(xfm, snap);
+        if (slot.cancelled.load(.acquire)) {
+            if (binding.peer == null) commitCancelledModule(sch, slot, xfm, binding, hc);
             return;
         }
-        // The snapshot describes its own forwarded prompt boundary, excluding the generated tail.
-        const boundary = hc.commitModule(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
-            log.warn("[hot-cache] module commit failed: {s}\n", .{@errorName(err)});
-            return;
-        };
-        commitModuleDecodeEnd(sch, slot, gen, binding, hc, if (boundary == .ok) boundary.ok.seq else 0);
+        if (binding.peer != null and !slot.tensorPrefixEligible()) return;
+        const gen = if (slot.legacy_gen) |*g| g else return;
+        if (commitDeclinesPadOnly(gen.generated_ids.items.len, slot.was_pad_only)) return;
+        const boundary = slot.module_boundary orelse commitModuleBoundary(slot, slot.full_prompt, gen.ctx.plugin_slot, binding, hc) orelse return;
+        if (binding.peer == null) commitModuleDecodeEnd(sch, slot, gen, binding, hc, boundary.seq);
         publishHotCacheResidency(sch);
+        if (binding.peer == null and boundary.entry_id != 0) {
+            if (sch.valkey_tier) |vt| {
+                for (hc.entries.items) |*e| {
+                    if (e.id == boundary.entry_id) {
+                        const n = @min(if (e.module) |m| m.n else e.tokens.len, slot.full_prompt.len);
+                        vt.onSlotCommitted(sch, slot, slot.full_prompt[0..n]);
+                        break;
+                    }
+                }
+            }
+        }
         return;
     };
-    // The KV cache keys no variant: a slot that ran one leaves nothing there.
-    if (slot.cache_variant != 0) return;
     const gen_ptr = if (slot.legacy_gen) |*g| g else {
         // A Generator-less slot whose cache is non-empty is a prefill the
         // client disconnected from mid-chunk-loop: initWithOptions threw
@@ -356,9 +445,12 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     };
     hc.tagSession(total_tokens, slot.session);
     publishHotCacheResidency(sch);
-    // The decline paths already log their reason inside the cache; a silent
-    // `_ =` here is fine — this caller has no commit-shaped log to lie about.
-    _ = finish_st;
+    switch (finish_st) {
+        .ok => |kept| if (sch.valkey_tier) |vt| {
+            vt.onSlotCommitted(sch, slot, total_tokens[0..@min(kept, total_tokens.len)]);
+        },
+        else => {},
+    }
 }
 
 /// Logical committed length for a cancelled-prefill commit: the tokens
@@ -475,113 +567,136 @@ test "decode-end checkpoint: taken only where the live state is the committed pr
     try testing.expect(!decodeEndCheckpointWanted(1000, 1200, 1200, 1200));
 }
 
-test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpark stop, and length turns" {
-    const DecodeEndFake = struct {
-        const Self = @This();
-        const Snap = struct {
-            owner: *Self,
-            ids: []u32,
-            whole: bool = true,
-        };
-        allocator: std.mem.Allocator,
-        state_len: usize = 0,
-        last_ids: ?[]u32 = null,
+/// A scheduler with what a commit publishes to, and no cache of its own.
+pub fn cacheScheduler(a: std.mem.Allocator) Scheduler {
+    var sch: Scheduler = undefined;
+    sch.allocator = a;
+    sch.io = testing.io;
+    sch.hot_prefix_cache = null;
+    sch.valkey_tier = null;
+    sch.metrics = null;
+    sch.digest_mu = .init;
+    sch.hot_cache_digests = &.{};
+    sch.digest_residency = 0;
+    sch.resident_hot_cache_bytes = .init(0);
+    sch.reclaimable_hot_cache_bytes = .init(0);
+    sch.hot_cache_parked_bytes = .init(0);
+    sch.hot_cache_checked_out_bytes = .init(0);
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    sch.prefilling_from = 0;
+    sch.n_prefilling = 0;
+    return sch;
+}
 
-        fn get(m: *anyopaque) *Self {
-            return @ptrCast(@alignCast(m));
-        }
-        fn snapOf(h: plugin_abi.Handle) *Snap {
-            return @ptrCast(@alignCast(h.?));
-        }
-        fn on(_: *anyopaque) callconv(.c) bool {
-            return true;
-        }
-        fn bytes(_: *anyopaque, h: plugin_abi.Handle) callconv(.c) u64 {
-            return @as(u64, snapOf(h).ids.len) * 8;
-        }
-        fn describe(_: *anyopaque, h: plugin_abi.Handle, out: *plugin_abi.AuxSnapshotInfo) callconv(.c) plugin_abi.Verdict {
-            const s = snapOf(h);
-            out.* = .{ .n = s.ids.len, .ids = .of(s.ids), .prefix_key = 0x1234 };
-            return .ok;
-        }
-        fn prefixKey(_: *anyopaque, ids: plugin_abi.Span(u32), _: plugin_abi.Array, out: *u64) callconv(.c) plugin_abi.Verdict {
-            _ = ids;
-            out.* = 0x1234;
-            return .ok;
-        }
-        fn beginPrompt(m: *anyopaque, _: u32, prompt: plugin_abi.Span(u32), _: plugin_abi.Array, restored_at: u64, _: bool) callconv(.c) plugin_abi.Verdict {
-            const f = get(m);
-            if (restored_at != f.state_len or restored_at >= prompt.len) return plugin_abi.Verdict.refuse(.failed, "pos mismatch");
-            if (f.last_ids) |old| f.allocator.free(old);
-            f.last_ids = f.allocator.dupe(u32, prompt.slice()[0..restored_at]) catch return plugin_abi.Verdict.refuse(.failed, "oom");
-            return .ok;
-        }
-        fn snapshot(m: *anyopaque, _: u32, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
-            const f = get(m);
-            const s = f.allocator.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
-            s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, f.last_ids.?) catch return plugin_abi.Verdict.refuse(.failed, "oom"), .whole = true };
-            out.* = s;
-            return .ok;
-        }
-        fn slice(m: *anyopaque, h: plugin_abi.Handle, len: u64, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
-            const f = get(m);
-            const src = snapOf(h);
-            const n = @min(src.ids.len, @as(usize, @intCast(len)));
-            if (n == 0) return plugin_abi.Verdict.refuse(.unsupported, "empty");
-            const s = f.allocator.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
-            s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, src.ids[0..n]) catch return plugin_abi.Verdict.refuse(.failed, "oom"), .whole = false };
-            out.* = s;
-            return .ok;
-        }
-        fn free(_: *anyopaque, h: plugin_abi.Handle) callconv(.c) void {
-            const s = snapOf(h);
-            const a = s.owner.allocator;
-            a.free(s.ids);
-            a.destroy(s);
-        }
-        fn restoreAt(_: *anyopaque, _: u32, _: plugin_abi.Handle, _: u64) callconv(.c) plugin_abi.Verdict {
-            return .ok;
-        }
-        fn exportArrays(_: *anyopaque, h: plugin_abi.Handle, out: *plugin_abi.AuxExport) callconv(.c) plugin_abi.Verdict {
-            if (!snapOf(h).whole) return plugin_abi.Verdict.refuse(.failed, "Dsv41SnapshotSliced");
-            out.tensor_len = 0;
-            out.names_len = 0;
-            out.header_len = 0;
-            return .ok;
-        }
-        const hooks: plugin_abi.AuxHooks = .{
-            .reserve = undefined,
-            .commit = undefined,
-            .snapshot = &snapshot,
-            .restore_at = &restoreAt,
-            .slice = &slice,
-            .handoff = undefined,
-            .free = &free,
-            .bytes = &bytes,
-            .enabled = &on,
-            .describe = &describe,
-            .prefix_key = &prefixKey,
-            .begin_prompt = &beginPrompt,
-            .import_plan = undefined,
-            .export_arrays = &exportArrays,
-            .import_arrays = undefined,
-        };
-        const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
-        const weights: plugin_abi.WeightHooks = .{};
-        const table: plugin_abi.ModelTable = .{
-            .name = .of("decode_end_fake"),
-            .claims = undefined,
-            .parse = undefined,
-            .free_parsed = undefined,
-            .bill = undefined,
-            .load = undefined,
-            .unload = undefined,
-            .forward = undefined,
-            .cache = &cache_hooks,
-            .weights = &weights,
-        };
+/// A module whose snapshot is the ids it was last handed.
+const DecodeEndFake = struct {
+    const Self = @This();
+    const Snap = struct {
+        owner: *Self,
+        ids: []u32,
+        whole: bool = true,
     };
+    allocator: std.mem.Allocator,
+    state_len: usize = 0,
+    last_ids: ?[]u32 = null,
 
+    fn get(m: *anyopaque) *Self {
+        return @ptrCast(@alignCast(m));
+    }
+    fn snapOf(h: plugin_abi.Handle) *Snap {
+        return @ptrCast(@alignCast(h.?));
+    }
+    fn on(_: *anyopaque) callconv(.c) bool {
+        return true;
+    }
+    fn bytes(_: *anyopaque, h: plugin_abi.Handle) callconv(.c) u64 {
+        return @as(u64, snapOf(h).ids.len) * 8;
+    }
+    fn describe(_: *anyopaque, h: plugin_abi.Handle, out: *plugin_abi.AuxSnapshotInfo) callconv(.c) plugin_abi.Verdict {
+        const s = snapOf(h);
+        out.* = .{ .n = s.ids.len, .ids = .of(s.ids), .prefix_key = 0x1234 };
+        return .ok;
+    }
+    fn prefixKey(_: *anyopaque, ids: plugin_abi.Span(u32), _: plugin_abi.Array, out: *u64) callconv(.c) plugin_abi.Verdict {
+        _ = ids;
+        out.* = 0x1234;
+        return .ok;
+    }
+    fn beginPrompt(m: *anyopaque, _: u32, prompt: plugin_abi.Span(u32), _: plugin_abi.Array, restored_at: u64, _: bool) callconv(.c) plugin_abi.Verdict {
+        const f = get(m);
+        if (restored_at != f.state_len or restored_at >= prompt.len) return plugin_abi.Verdict.refuse(.failed, "pos mismatch");
+        if (f.last_ids) |old| f.allocator.free(old);
+        f.last_ids = f.allocator.dupe(u32, prompt.slice()[0..restored_at]) catch return plugin_abi.Verdict.refuse(.failed, "oom");
+        return .ok;
+    }
+    fn snapshot(m: *anyopaque, _: u32, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+        const f = get(m);
+        const s = f.allocator.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
+        s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, f.last_ids.?) catch return plugin_abi.Verdict.refuse(.failed, "oom"), .whole = true };
+        out.* = s;
+        return .ok;
+    }
+    fn slice(m: *anyopaque, h: plugin_abi.Handle, len: u64, out: *plugin_abi.Handle) callconv(.c) plugin_abi.Verdict {
+        const f = get(m);
+        const src = snapOf(h);
+        const n = @min(src.ids.len, @as(usize, @intCast(len)));
+        if (n == 0) return plugin_abi.Verdict.refuse(.unsupported, "empty");
+        const s = f.allocator.create(Snap) catch return plugin_abi.Verdict.refuse(.failed, "oom");
+        s.* = .{ .owner = f, .ids = f.allocator.dupe(u32, src.ids[0..n]) catch return plugin_abi.Verdict.refuse(.failed, "oom"), .whole = false };
+        out.* = s;
+        return .ok;
+    }
+    fn free(_: *anyopaque, h: plugin_abi.Handle) callconv(.c) void {
+        const s = snapOf(h);
+        const a = s.owner.allocator;
+        a.free(s.ids);
+        a.destroy(s);
+    }
+    fn restoreAt(_: *anyopaque, _: u32, _: plugin_abi.Handle, _: u64) callconv(.c) plugin_abi.Verdict {
+        return .ok;
+    }
+    fn exportArrays(_: *anyopaque, h: plugin_abi.Handle, out: *plugin_abi.AuxExport) callconv(.c) plugin_abi.Verdict {
+        if (!snapOf(h).whole) return plugin_abi.Verdict.refuse(.failed, "Dsv41SnapshotSliced");
+        out.tensor_len = 0;
+        out.names_len = 0;
+        out.header_len = 0;
+        return .ok;
+    }
+    const hooks: plugin_abi.AuxHooks = .{
+        .reserve = undefined,
+        .commit = undefined,
+        .snapshot = &snapshot,
+        .restore_at = &restoreAt,
+        .slice = &slice,
+        .handoff = undefined,
+        .free = &free,
+        .bytes = &bytes,
+        .enabled = &on,
+        .describe = &describe,
+        .prefix_key = &prefixKey,
+        .begin_prompt = &beginPrompt,
+        .import_plan = undefined,
+        .export_arrays = &exportArrays,
+        .import_arrays = undefined,
+    };
+    const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
+    const weights: plugin_abi.WeightHooks = .{};
+    const table: plugin_abi.ModelTable = .{
+        .name = .of("decode_end_fake"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = &cache_hooks,
+        .weights = &weights,
+    };
+};
+
+test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpark stop, and length turns" {
     var prompt = [_]u32{ 1, 2, 3, 4 };
     const eos = [_]u32{99};
     const next_turn = [_]u32{ 1, 2, 3, 4, 10, 11, 99, 77, 78 };
@@ -673,6 +788,138 @@ test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpa
         const tail_snap = entry.module.?.snapshot.?;
         var exp: plugin_abi.AuxExport = .{};
         try testing.expect(plugin_driver.auxExportArrays(binding.xfm, tail_snap, &exp).isOk());
+    }
+}
+
+test "commitPromptBoundary: a prompt is in the cache before its answer, and leaves it with an all-pad one" {
+    const a = testing.allocator;
+    var prompt = [_]u32{ 1, 2, 3, 4 };
+    const next_turn = [_]u32{ 1, 2, 3, 4, 10, 11, 77 };
+    for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |case| {
+        const pad_only, const failed = case;
+        var fake: DecodeEndFake = .{ .allocator = a, .last_ids = try a.dupe(u32, prompt[0..3]) };
+        defer a.free(fake.last_ids.?);
+        var bound: plugin_driver.Bound = .{ .table = &DecodeEndFake.table, .model = &fake };
+        var xfm: transformer_mod.Transformer = undefined;
+        xfm.plugin = &bound;
+        const binding = prefix_cache_mod.ModuleBinding.init(&xfm).?;
+        var hc = prefix_cache_mod.HotPrefixCache.init(a, 4);
+        defer hc.deinit();
+        var sch = cacheScheduler(a);
+        var lm: std.meta.Child(@FieldType(Slot, "model")) = undefined;
+        lm.transformer = &xfm;
+        var slot: Slot = undefined;
+        slot.model = &lm;
+        slot.prefix_cache = &hc;
+        slot.module_boundary = null;
+        slot.module_start = null;
+        slot.error_code = null;
+        slot.cancelled = .init(false);
+        slot.was_pad_only = true;
+        slot.cache_variant = 0;
+        slot.full_prompt = &prompt;
+        slot.vision_embeddings = null;
+        slot.media = &.{};
+        slot.has_tools = false;
+        slot.cache.config = .dense;
+        slot.cache_key = 1;
+        slot.session = 1;
+        slot.legacy_gen = @as(Generator, undefined);
+        const gen = &slot.legacy_gen.?;
+        gen.penalty_counts = .{};
+        gen.generated_ids = .empty;
+        defer gen.generated_ids.deinit(a);
+        gen.unforwarded_tail = 0;
+        gen.forwarded_stop_len = 0;
+        gen.ctx.plugin_slot = 1;
+
+        commitPromptBoundary(&sch, &slot);
+        const waiting = hc.findWholeModuleMatch(binding, &prompt, false, &.{}, null, .dense) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 3), waiting.n);
+        try testing.expect(hc.entries.items[0].module.?.answering);
+        try testing.expectEqual(@intFromPtr(&slot), hc.entries.items[0].saved_by);
+
+        try gen.generated_ids.appendSlice(a, &.{ 10, 11 });
+        slot.was_pad_only = pad_only;
+        slot.error_code = if (failed) "MlxError" else null;
+        fake.state_len = 6;
+        // The same-tick selection picks no all-pad slot.
+        settleSlotCache(&sch, &slot, !pad_only);
+        const prompt_hit = hc.findWholeModuleMatch(binding, &prompt, false, &.{}, null, .dense);
+        const turn_hit = hc.findWholeModuleMatch(binding, &next_turn, false, &.{}, null, .dense);
+        try testing.expectEqual(pad_only, prompt_hit == null);
+        try testing.expectEqual(pad_only, turn_hit == null);
+        if (pad_only) continue;
+        try testing.expectEqual(waiting.entry_id, prompt_hit.?.entry_id);
+        try testing.expectEqual(@as(usize, 6), turn_hit.?.n);
+        for (hc.entries.items) |e| try testing.expect(!e.module.?.answering);
+    }
+}
+
+test "commitPromptBoundary: a saved prompt that a request in line goes on from leaves last" {
+    const a = testing.allocator;
+    var prompts = [_][4]u32{ .{ 1, 2, 3, 4 }, .{ 5, 6, 7, 8 }, .{ 9, 10, 11, 12 } };
+    var turns = [_][6]u32{ .{ 1, 2, 3, 4, 20, 21 }, .{ 5, 6, 7, 8, 20, 21 } };
+    const Case = enum { none, first, both, skips, cancelled, prefilling, far };
+    for (std.enums.values(Case)) |case| {
+        var fake: DecodeEndFake = .{ .allocator = a };
+        var bound: plugin_driver.Bound = .{ .table = &DecodeEndFake.table, .model = &fake };
+        var xfm: transformer_mod.Transformer = undefined;
+        xfm.plugin = &bound;
+        const binding = prefix_cache_mod.ModuleBinding.init(&xfm).?;
+        var hc = prefix_cache_mod.HotPrefixCache.init(a, 2);
+        defer hc.deinit();
+        var sch = cacheScheduler(a);
+        defer sch.pending.deinit(a);
+        var lm: std.meta.Child(@FieldType(Slot, "model")) = undefined;
+        lm.transformer = &xfm;
+        var slots: [5]Slot = undefined;
+        for (&slots, 0..) |*slot, i| {
+            slot.model = &lm;
+            slot.prefix_cache = &hc;
+            slot.module_boundary = null;
+            slot.error_code = null;
+            slot.cancelled = .init(false);
+            slot.skip_prefix_cache = false;
+            slot.cache_variant = 0;
+            slot.full_prompt = if (i < 3) &prompts[i] else &turns[i - 3];
+            slot.vision_embeddings = null;
+            slot.media = &.{};
+            slot.ssm_entries = null;
+            slot.has_tools = false;
+            slot.cache.config = .dense;
+            slot.cache_key = 1;
+            slot.session = 0;
+            slot.legacy_gen = @as(Generator, undefined);
+            slot.legacy_gen.?.ctx.plugin_slot = 1;
+        }
+        for (slots[0..3], 0..) |*slot, i| {
+            // The third prompt is saved while the next turns of the others wait.
+            if (i == 2) switch (case) {
+                .none => {},
+                .prefilling => {
+                    sch.prefilling[0] = &slots[3];
+                    sch.n_prefilling = 1;
+                },
+                else => {
+                    slots[4].full_prompt = if (case == .far) &prompts[2] else &turns[1];
+                    if (case == .far) for (0..AWAITED_MAX) |_| try sch.pending.append(a, &slots[4]);
+                    slots[3].skip_prefix_cache = case == .skips;
+                    slots[3].cancelled = .init(case == .cancelled);
+                    try sch.pending.append(a, &slots[3]);
+                    if (case == .both) try sch.pending.append(a, &slots[4]);
+                },
+            };
+            fake.last_ids = slot.full_prompt[0..3];
+            commitPromptBoundary(&sch, slot);
+            // Its answer ended.
+            if (slot.module_boundary) |b| hc.holdModuleBoundary(b, false);
+        }
+        const kept = for (prompts[0..2], 0..) |*p, i| {
+            if (hc.findWholeModuleMatch(binding, p, false, &.{}, null, .dense) != null) break i;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, if (case == .first or case == .both or case == .prefilling) 0 else 1), kept);
+        try testing.expect(hc.findWholeModuleMatch(binding, &prompts[2], false, &.{}, null, .dense) != null);
     }
 }
 
@@ -810,18 +1057,7 @@ test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and
             var hc = prefix_cache_mod.HotPrefixCache.init(alloc, 4);
             defer hc.deinit();
 
-            var sch: Scheduler = undefined;
-            sch.allocator = alloc;
-            sch.io = testing.io;
-            sch.hot_prefix_cache = null;
-            sch.metrics = null;
-            sch.digest_mu = .init;
-            sch.hot_cache_digests = &.{};
-            sch.digest_residency = 0;
-            sch.resident_hot_cache_bytes = .init(0);
-            sch.reclaimable_hot_cache_bytes = .init(0);
-            sch.hot_cache_parked_bytes = .init(0);
-            sch.hot_cache_checked_out_bytes = .init(0);
+            var sch = cacheScheduler(alloc);
 
             var prompt = [_]u32{ 1, 2, 3, 4 };
             var trunk_kv = try transformer_mod.KVCache.init(alloc, 1);
@@ -885,6 +1121,8 @@ test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and
             slot.allocator = alloc;
             slot.model = &lm;
             slot.prefix_cache = &hc;
+            slot.module_boundary = null;
+            slot.module_start = null;
             slot.error_code = null;
             slot.was_pad_only = false;
             slot.cache_variant = 0;
@@ -909,6 +1147,7 @@ test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and
             try testing.expect(!mlx.errorPending());
             commitSlotIfApplicable(&sch, &slot);
             try testing.expect(!mlx.errorPending());
+            try testing.expectEqual(@intFromPtr(&slot), hc.entries.items[0].saved_by);
             try testing.expectEqual(@as(usize, 1), fake.calls);
             try testing.expectEqual(@as(u32, 2), fake.last_rows);
             try testing.expectEqual(@as(u32, 4), fake.last_pos);
@@ -927,4 +1166,63 @@ test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and
 
     try runCase(a, s, false);
     try runCase(a, s, true);
+}
+
+// A cache variant's KV, in RAM or on SSD, serves that variant's requests and no other's.
+test "commitSlotIfApplicable: a variant's KV is reused under that variant only" {
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path: [512]u8 = undefined;
+    const base = path[0..try tmp.dir.realPath(testing.io, &path)];
+
+    var prompt: [600]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(i + 1);
+    var lm: @import("../../host/registry/registry.zig").LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    var cfg: @import("../../sdk/config/model.zig").ModelConfig = .{};
+    cfg.num_hidden_layers = 1;
+    var sch = cacheScheduler(a);
+    // A group's hash fills all 64 bits.
+    const group: u64 = 0xfedc_ba98_7654_3210;
+    const cases = [_]struct { group: u64, adapter: u64, hit: bool }{
+        .{ .group = 0, .adapter = 0, .hit = false },
+        .{ .group = group + 1, .adapter = 0, .hit = false },
+        .{ .group = 0, .adapter = 9, .hit = false },
+        .{ .group = group, .adapter = 0, .hit = true },
+    };
+    // The second boot starts with an empty RAM cache and reads the SSD tier.
+    for (0..2) |boot| {
+        var hc = prefix_cache_mod.HotPrefixCache.init(a, 4);
+        defer hc.deinit();
+        hc.ssd_first = true;
+        hc.disk = try @import("cache/ssd/disk_tier.zig").DiskTier.init(a, testing.io, base, "fp-variant", 0, 128);
+        lm.prefix_cache = &hc;
+        var params: @import("scheduler/params.zig").SubmitParams = .{ .model = &lm, .prompt_ids = &prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1, .cache_group = group };
+        if (boot == 0) {
+            const slot = try Slot.init(a, testing.io, &cfg, params, .dense);
+            defer slot.deinit();
+            var k = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(k);
+            try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 1, prompt.len, 4 }, 4, .float32, s));
+            var view = try slot.cache.update(0, k, k, s, 0);
+            view.deinit();
+            slot.cancelled_prefill.forwarded = prompt.len;
+            commitSlotIfApplicable(&sch, slot);
+            hc.flushPendingDisk(s);
+        }
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        for (cases) |c| {
+            params.cache_group = c.group;
+            params.adapter_id = c.adapter;
+            const slot = try Slot.init(a, testing.io, &cfg, params, .dense);
+            defer slot.deinit();
+            // Admission's estimate of what is left to read keys the RAM entry the same way.
+            if (boot == 0) try testing.expectEqual(c.hit, @import("prefill_interleave.zig").slotUncachedTail(slot) < prompt.len);
+            const restored = try hc.lookupAndRestore(&slot.cache, &slot.moe_seq_offset, null, s, &prompt, false, &.{}, null, null);
+            try testing.expectEqual(c.hit, restored.matched > 0);
+        }
+    }
 }

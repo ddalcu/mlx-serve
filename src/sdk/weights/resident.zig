@@ -55,6 +55,8 @@ pub const Resident = struct {
 pub const Weights = struct {
     map: std.StringHashMap(mlx.mlx_array),
     allocator: std.mem.Allocator,
+    /// Borrows the loaded keys in `map` until the tensor split.
+    tensor_parts: std.StringHashMapUnmanaged(@import("shard.zig").Shard) = .empty,
     /// Int8 copies of block linears that replace their packed arrays (`--w8a8`); only the media
     /// DiTs that read through a name-keyed map fill it.
     w8: @import("../blocks/dit/w8a8.zig").Overlay = .{},
@@ -67,6 +69,7 @@ pub const Weights = struct {
     }
 
     pub fn deinit(self: *Weights) void {
+        self.tensor_parts.deinit(self.allocator);
         var it = self.map.iterator();
         while (it.next()) |entry| {
             _ = mlx.mlx_array_free(entry.value_ptr.*);
@@ -132,6 +135,7 @@ pub const Weights = struct {
     /// Drop `name` and free its array (a loader that copied it elsewhere lets the original go).
     pub fn remove(self: *Weights, name: []const u8) void {
         const kv = self.map.fetchRemove(name) orelse return;
+        _ = self.tensor_parts.remove(name);
         _ = mlx.mlx_array_free(kv.value);
         self.allocator.free(kv.key);
     }

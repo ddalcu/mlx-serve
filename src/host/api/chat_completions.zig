@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const ablation = @import("ablation.zig");
+const request_ablation = @import("../../sdk/request/ablation.zig");
 const schema_check = @import("schema_check.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
@@ -37,9 +38,13 @@ const mtpCapable = @import("request_options.zig").mtpCapable;
 const admitMtpForCtx = @import("request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const messageReasoningFromObj = @import("../chat/reasoning/request.zig").messageReasoningFromObj;
-const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
+const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
+const splitNonStreamResponse = @import("../chat/reasoning/request.zig").splitNonStreamResponse;
+const StopWatch = @import("../chat/reasoning/request.zig").StopWatch;
+pub const splitConstrainedResponse = @import("../chat/reasoning/request.zig").splitConstrainedResponse;
 const armThinkBound = @import("../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../chat/reasoning/request.zig").armToolForce;
+const armToolNameWindow = @import("../chat/reasoning/request.zig").armToolNameWindow;
 const resolveReasoningProtocol = @import("../chat/reasoning/request.zig").resolveReasoningProtocol;
 const omittedMaxTokensDefault = @import("sampling.zig").omittedMaxTokensDefault;
 const launchMaxTokensDefault = @import("sampling.zig").launchMaxTokensDefault;
@@ -52,8 +57,7 @@ const requestEosSlice = @import("sampling.zig").requestEosSlice;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const finishDetailsField = @import("../chat/tools/pipeline.zig").finishDetailsField;
-const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
-const toolParseText = @import("../chat/tools/pipeline.zig").toolParseText;
+const parseToolCallsFromSplit = @import("../chat/tools/pipeline.zig").parseToolCallsFromSplit;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const logStreamError = @import("../http/errors.zig").logStreamError;
 const sendGenerationError = @import("../http/errors.zig").sendGenerationError;
@@ -71,11 +75,11 @@ const schemaMasksThinking = @import("../chat/reasoning/request.zig").schemaMasks
 const continueFinalMessageRequested = @import("request_text.zig").continueFinalMessageRequested;
 const continuationRejectReason = @import("request_text.zig").continuationRejectReason;
 const joinedTextParts = @import("request_text.zig").joinedTextParts;
+const partLines = @import("request_text.zig").partLines;
 const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const nChoicesRejectReason = @import("completions.zig").nChoicesRejectReason;
 const requestPld = @import("request_options.zig").requestPld;
-const answerStopCut = @import("../chat/stops.zig").answerStopCut;
 const visibleToolPreamble = @import("../chat/stops.zig").visibleToolPreamble;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
@@ -103,11 +107,13 @@ const formatLogprobsObject = @import("logprobs.zig").formatLogprobsObject;
 const parseKvQuantOverride = @import("sampling.zig").parseKvQuantOverride;
 const MropeData = @import("../media/encode.zig").MropeData;
 const MultimodalPrompt = @import("../media/encode.zig").MultimodalPrompt;
+const lmAcceptsMedia = @import("../media/encode.zig").lmAcceptsMedia;
 const prepareMultimodalPrompt = @import("../media/encode.zig").prepareMultimodalPrompt;
 const multimodalFailure = @import("../media/encode.zig").multimodalFailure;
 const parseAudioInput = @import("../media/encode.zig").parseAudioInput;
 const AUDIO_DECODE_REJECT = @import("../media/request_media.zig").AUDIO_DECODE_REJECT;
-const visionPreprocFromConfig = @import("../media/prepare.zig").visionPreprocFromConfig;
+const visionPreprocFor = @import("../media/prepare.zig").visionPreprocFor;
+const abi = @import("../../abi/engine.zig");
 const RequestMedia = @import("../media/request_media.zig").RequestMedia;
 const appendImageUrlContent = @import("../media/request_media.zig").appendImageUrlContent;
 const IMAGE_DECODE_REJECT = @import("../media/request_media.zig").IMAGE_DECODE_REJECT;
@@ -161,7 +167,7 @@ pub fn handleChatCompletions(
     const root = parsed.value.object;
     if (ablation.forRequest(stream, root, lm)) |r| {
         log.warn("POST /v1/chat/completions -> {d} (ablation)\n", .{r.code});
-        try sendErrorResponse(allocator, stream, r.status, if (r.code == 401) "authentication_error" else "invalid_request_error", r.msg, r.code);
+        try sendErrorResponse(allocator, stream, r.status, r.errorType(), r.msg, r.code);
         return;
     }
     var suppress_cjk = false;
@@ -209,6 +215,7 @@ pub fn handleChatCompletions(
         content_allocs.deinit(allocator);
     }
 
+    const part_sep = chat_config.partSeparator();
     for (messages_val.array.items) |msg_val| {
         // A non-object array element (e.g. `messages:[1,2,3]`) would panic on
         // `.object`. Skip it rather than crash — consistent with how malformed
@@ -229,8 +236,10 @@ pub fn handleChatCompletions(
                 const img_slot = try media.openImages();
                 const vid_slot = try media.openVideos();
                 const aud_slot = try media.openAudio();
+                var lines: usize = 0;
                 for (arr.items) |part| {
                     if (part != .object) continue;
+                    lines += partLines(part, &.{"text"}, part_sep);
                     const ptype = part.object.get("type") orelse continue;
                     if (ptype != .string) continue;
                     if (export_mode and (std.mem.eql(u8, ptype.string, "image_url") or std.mem.eql(u8, ptype.string, "video_url") or std.mem.eql(u8, ptype.string, "input_audio"))) {
@@ -242,7 +251,9 @@ pub fn handleChatCompletions(
                             image_decode_failed = true;
                             continue;
                         };
-                        if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFromConfig(config))) image_decode_failed = true;
+                        const n = media.images(img_slot).items.len;
+                        if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFor(lm, config), &media.budget)) image_decode_failed = true;
+                        for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
                     } else if (std.mem.eql(u8, ptype.string, "video_url")) {
                         // A video is, on the wire, an ordered array of already-
                         // decoded frame images — no video codec exists anywhere
@@ -258,7 +269,7 @@ pub fn handleChatCompletions(
                             if (f == .string) frame_urls.append(allocator, f.string) catch continue;
                         }
                         const before = media.videos(vid_slot).items.len;
-                        appendVideoUrlContent(allocator, media.videos(vid_slot), frame_urls.items, visionPreprocFromConfig(config));
+                        appendVideoUrlContent(allocator, media.videos(vid_slot), frame_urls.items, visionPreprocFor(lm, config), &media.budget);
                         // The rate the client sampled the frames at (a plugin tower's timestamps read it).
                         if (vid_obj.object.get("fps")) |f| if (media.videos(vid_slot).items.len > before) {
                             const rate: f64 = switch (f) {
@@ -286,7 +297,7 @@ pub fn handleChatCompletions(
                 msg_images = media.imagesSlice(img_slot);
                 msg_videos = media.videosSlice(vid_slot);
                 msg_audio = media.audioSlice(aud_slot);
-                const joined = try joinedTextParts(allocator, arr.items);
+                const joined = try joinedTextParts(allocator, arr.items, part_sep);
                 if (joined.owned) try content_allocs.append(allocator, joined.text);
                 break :blk joined.text;
             },
@@ -369,6 +380,11 @@ pub fn handleChatCompletions(
         });
     }
 
+    if (media.budget.refusal) |why| {
+        log.warn("POST /v1/chat/completions -> 400 ({s})\n", .{why});
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
+        return;
+    }
     if (image_decode_failed) {
         log.warn("POST /v1/chat/completions -> 400 (undecodable image)\n", .{});
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", IMAGE_DECODE_REJECT, 400);
@@ -633,6 +649,7 @@ pub fn handleChatCompletions(
         switch (kq.scheme) {
             .off => log.info("  kv-quant override: off (per-request)\n", .{}),
             .affine => log.info("  kv-quant override: affine {d}-bit (per-request)\n", .{kq.bits}),
+            .sym_i8 => log.info("  kv-quant override: sym_i8 {d}-bit (gs={d}, per-request)\n", .{ kq.bits, kq.group_size }),
         }
     }
     const kv_attn_explicit = parseKvAttnExplicit(root);
@@ -734,8 +751,8 @@ pub fn handleChatCompletions(
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
         return;
     };
-    if (lm.vision_encoder == null) {
-        if (mediaRejectReason(messages.items, continue_final)) |reason| {
+    if (!lmAcceptsMedia(lm)) {
+        if (mediaRejectReason(messages.items, continue_final, lm.engineKind())) |reason| {
             log.warn("POST /v1/chat/completions -> 400 ({s})\n", .{reason});
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
             return;
@@ -801,14 +818,14 @@ pub fn handleChatCompletions(
             prompt_ids_raw,
             has_tools,
             kv_quant_override,
-            if (stream.ablation) |a| a.key else 0,
+            request_ablation.cacheVariant(stream),
             cache_key,
             stream.cache_deadline_ms,
         );
     }
     var mm: MultimodalPrompt = .{};
     defer mm.deinit(allocator);
-    if (lm.vision_encoder != null) {
+    if (lmAcceptsMedia(lm)) {
         mm = prepareMultimodalPrompt(allocator, lm, config, messages.items, &prompt_ids_raw) catch |err| {
             allocator.free(prompt_ids_raw);
             const f = multimodalFailure(err);
@@ -952,6 +969,10 @@ pub fn handleChatCompletions(
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);
     if (tool_force) |*tf| sampling.tool_force = tf;
+    var name_arena = std.heap.ArenaAllocator.init(allocator);
+    defer name_arena.deinit();
+    var tool_window = armToolNameWindow(allocator, name_arena.allocator(), stream.io, lm, tok, if (has_tools) tools_json else null, &.{});
+    if (tool_window) |*w| sampling.tool_window = w;
     // One token per tick: no draft round can carry the turn past the forced opener.
     if (tool_force != null) {
         enable_pld = false;
@@ -966,18 +987,18 @@ pub fn handleChatCompletions(
     const sub_mrope = mm.mrope;
     mm.mrope = .{}; // ownership transferred to the sub-handler → slot
     if (is_stream and speech_ask != null) {
-        speech_stream.handle(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, model_name, include_usage, if (has_tools) tools_json else null, allow_parallel_tools, sub_ve, mm.media, cache_key, sub_mrope, tokenize_ns) catch |err| {
+        speech_stream.handle(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, model_name, include_usage, if (has_tools) tools_json else null, allow_parallel_tools, sub_ve, mm.media, mm.engine_media, cache_key, sub_mrope, tokenize_ns) catch |err| {
             logStreamError(err);
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else if (is_stream) {
-        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, include_usage, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, return_progress) catch |err| {
+        handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, include_usage, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, return_progress) catch |err| {
             logStreamError(err);
             // One mapping with the non-streaming arm: an HTTP status before the SSE head, an SSE `error` event after.
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else {
-        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, speech_ask) catch |err| {
+        handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, speech_ask) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };
@@ -1051,21 +1072,6 @@ pub fn emitConstrainedResponses(a: std.mem.Allocator, stream: *Conn, seq: *u64, 
     }
 }
 
-pub fn splitConstrainedResponse(allocator: std.mem.Allocator, routed: *?rp_mod.Delivery, sampling: request_mod.SamplingParams, text: []const u8, payload_byte: ?usize, keep_markup: bool, opened: bool) !chat_mod.ThinkSplit {
-    if (sampling.constraint) |c| {
-        if (c.proto) |p| {
-            routed.* = rp_mod.Delivery.init(p);
-            const d = &routed.*.?;
-            d.payload_byte = payload_byte;
-            try d.feed(allocator, text);
-            try d.finish(allocator);
-            const reasoning = std.mem.trim(u8, d.reasoning.items, "\n ");
-            return .{ .reasoning_content = if (reasoning.len == 0) null else reasoning, .content = d.content.items };
-        }
-    }
-    return if (keep_markup) chat_mod.splitThinkBlockKeepingMarkup(text, true, opened) else chat_mod.splitThinkBlock(text, true, opened);
-}
-
 fn handleNonStreamingGeneration(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -1093,6 +1099,7 @@ fn handleNonStreamingGeneration(
     allow_batch_mtp: bool,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     cache_key: u64,
     mrope: MropeData,
     /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
@@ -1131,8 +1138,18 @@ fn handleNonStreamingGeneration(
         ve_local = null;
         break :blk v;
     };
+    // Template-opened think block (Qwen 3.5/3.6): unclosed output is reasoning.
+    // Not ANDed with enable_thinking: generated reasoning is always DELIVERED,
+    // never paid-for-and-dropped — thinking-off is enforced on the PROMPT side
+    // (chat.noThinkTailSuffix commits the channel), so any reasoning that
+    // still shows up here is real work the client gets to see.
+    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto or speech != null);
     // Propagates to `handleChatCompletions`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, logprobs_n, false, kv_quant_override, kv_attn_explicit, if (speech != null) .{} else null, stream);
+    var watch = StopWatch.forChat(stop_sequences, rp, enable_thinking, has_tools, sampling);
+    defer watch.deinit(allocator);
+    // A spoken reply's frames are not its text.
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, engine_media, cache_key, mrope, logprobs_n, false, kv_quant_override, kv_attn_explicit, if (speech != null) .{ .speech = .{} } else if (rp.atomic.active()) .token_ids else .text, if (speech != null) null else &watch, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
     defer if (result.logprobs) |lps| {
@@ -1142,31 +1159,12 @@ fn handleNonStreamingGeneration(
     defer if (result.audio_samples) |x| allocator.free(x);
     defer if (result.audio_codes) |x| allocator.free(x);
 
-    // Template-opened think block (Qwen 3.5/3.6): unclosed output is reasoning.
-    // Not ANDed with enable_thinking: generated reasoning is always DELIVERED,
-    // never paid-for-and-dropped — thinking-off is enforced on the PROMPT side
-    // (chat.noThinkTailSuffix commits the channel), so any reasoning that
-    // still shows up here is real work the client gets to see.
-    const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
-    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), result.logprobs != null, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, has_tools, !has_tools);
+    defer resp_split.deinit(allocator);
 
-    var final_text: []const u8 = result.text;
+    const final_text: []const u8 = resp_split.final_text;
     var finish_reason = result.finish_reason;
-    if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto)) |cut| {
-        final_text = result.text[0..cut.index];
-        finish_reason = "stop";
-    }
-
-    // Merge re-opened mid-text thought channels into the leading block so the
-    // split/parse below never leaks raw tags (Gemma 12B re-opens channels
-    // mid-turn). A span-routed constrained response skips this: its payload
-    // is authoritative and marker text inside it is DATA.
-    var normalized_text: ?[]u8 = null;
-    defer if (normalized_text) |n| allocator.free(n);
-    if (sampling.constraint == null or sampling.constraint.?.proto == null) {
-        normalized_text = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text);
-        if (normalized_text) |n| final_text = n;
-    }
+    if (resp_split.matched_stop != null) finish_reason = "stop";
 
     // Apply reasoning budget: truncate reasoning by token count
     // For non-streaming, we truncate after generation since we can't interrupt mid-generation
@@ -1175,8 +1173,7 @@ fn handleNonStreamingGeneration(
     defer if (budget_reasoning_allocated) allocator.free(budget_truncated_reasoning.?);
 
     if (enable_thinking and reasoning_budget >= 0) {
-        const think_split = if (has_tools) chat_mod.splitThinkBlock(final_text, true, opens_think) else chat_mod.splitThinkBlockKeepingMarkup(final_text, true, opens_think);
-        if (think_split.reasoning_content) |reasoning| {
+        if (resp_split.split.reasoning_content) |reasoning| {
             // Count tokens in reasoning by encoding it
             const reasoning_ids = try tok.encode(allocator, reasoning);
             defer allocator.free(reasoning_ids);
@@ -1194,10 +1191,10 @@ fn handleNonStreamingGeneration(
 
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
 
-    // Check for tool calls in the output
+    // Check for tool calls in the separated answer (reasoning already split once above).
     if (has_tools and shouldParseToolCalls(result.finish_details)) {
         log.debug("  checking {d} bytes of generated text for tool calls\n", .{final_text.len});
-        const found_calls = try parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think), tools_json, allow_parallel_tools);
+        const found_calls = try parseToolCallsFromSplit(allocator, resp_split, rp.dialect, rp.opens_think, tools_json, allow_parallel_tools);
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -1233,9 +1230,7 @@ fn handleNonStreamingGeneration(
             }
             try tc_buf.appendSlice(allocator, "]");
 
-            // Reasoning is delivered whenever the model produced it — the
-            // request's thinking flag shaped the prompt, not the delivery.
-            const tc_think_split = chat_mod.splitThinkBlock(final_text, true, opens_think);
+            const tc_think_split = resp_split.split;
             var tc_reasoning_json: []const u8 = "";
             var tc_reasoning_allocated = false;
             {
@@ -1276,12 +1271,7 @@ fn handleNonStreamingGeneration(
         result.prompt_tokens, result.completion_tokens, elapsed_ms, perf, finish_reason,
     });
 
-    // Split thinking content from response. Always the think-capable split:
-    // whatever reasoning was generated ships as reasoning_content, never
-    // stripped (tokens we discarded still counted against tok/s).
-    var routed: ?rp_mod.Delivery = null;
-    defer if (routed) |*d| d.deinit(allocator);
-    const think_split = try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, !has_tools, opens_think);
+    const think_split = resp_split.split;
     const content_text = think_split.content;
 
     const escaped = jsonEscapeOrEmpty(allocator, content_text);
@@ -1295,7 +1285,7 @@ fn handleNonStreamingGeneration(
     var logprobs_allocated = false;
     if (result.logprobs) |lps| {
         const n = @min(result.token_ids.len, lps.len);
-        const r = contentTokenRange(allocator, tok, result.token_ids[0..n], final_text, content_text);
+        const r = resp_split.content_token_range orelse contentTokenRange(allocator, tok, result.token_ids[0..n], final_text, content_text);
         const a = @min(r.start, n);
         const b = @min(@max(r.end, a), n);
         logprobs_json = try formatLogprobsObject(allocator, tok, result.token_ids[a..b], lps[a..b]);

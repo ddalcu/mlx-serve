@@ -1,5 +1,8 @@
 <!-- See CONTRIBUTING.md#pr-descriptions. Aim for ten lines of prose plus evidence. -->
 
+## AI model
+<!-- Model and effort that wrote this PR, e.g. Claude Opus 5.5, max. Write "none" if written by hand. -->
+
 ## Problem
 <!-- What did someone try to do, and what went wrong? Link the issue if applicable. -->
 

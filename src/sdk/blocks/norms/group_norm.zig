@@ -3,7 +3,7 @@
 //!   one mean), f32 affine, cast to `out`. FLUX.2 VAE (bf16), Hunyuan3D paint VAE and UNet (f16).
 //! - `groupNormAxes`: statistics over (H·W, C/G) as two axes in the input dtype, affine in it.
 //!   MOSS-Image's f32 VAE; mage_flow's VAE is the same after its f32 cast.
-//! - `groupNormSilu`: `groupNormFlat` then SiLU in three passes on the GPU (opt-in: the FLUX.2 VAE encoder).
+//! - `groupNormSilu`: `groupNormFlat` then SiLU in three passes on the GPU (opt-in: the FLUX.2 VAE encoder; its decoder on CUDA).
 //! ltx and minimax_h3 normalize 5-D video per (frame, group) and pixal3d nests its means:
 //! different reductions, kept in their backends.
 
@@ -11,6 +11,7 @@ const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
+const cuda = @import("../cuda_launch.zig");
 
 const Graph = ops.Graph;
 const Array = ops.Array;
@@ -36,6 +37,8 @@ pub const STATS_SOURCE = kernelSource("kernels/norms/group_norm_stats.metal");
 pub const SILU_SOURCE = kernelSource("kernels/norms/group_norm_silu.metal");
 /// Pixels per threadgroup of the statistics pass.
 pub const PIX: c_int = 1024;
+pub const stats_cuda: cuda.Kernel = .{ .name = "msv_group_norm_stats", .body = kernelSource("kernels/norms/group_norm_stats.cu"), .inputs = &.{ "X", "PV" }, .outputs = &.{"OP"} };
+pub const silu_cuda: cuda.Kernel = .{ .name = "msv_group_norm_silu", .body = kernelSource("kernels/norms/group_norm_silu.cu"), .inputs = &.{ "X", "ST", "W", "BI" }, .outputs = &.{"O"} };
 var stats_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var silu_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -44,8 +47,10 @@ var silu_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// `out` before its SiLU). x `[B, H, W, C]` f16, bf16 or f32, C / groups a multiple of 4, C at most 1024; null where
 /// the shape or stream is outside the kernels.
 pub fn groupNormSilu(parent: *Graph, x: Array, w: Array, b: Array, groups: c_int, eps: f32, out: Dtype) !?Array {
-    if (!mlx.streamIsGpu(parent.s)) return null;
+    const on_cuda = cuda.enabled(parent.s);
+    if (!on_cuda and !mlx.streamIsGpu(parent.s)) return null;
     const dt = ops.dtype(x);
+    if (on_cuda and (dt != .bfloat16 or out != .bfloat16)) return null; // the .cu kernels' one signature
     if (dt != .float16 and dt != .bfloat16 and dt != .float32) return null;
     if (out != .float16 and out != .bfloat16 and out != .float32) return null;
     const sh = ops.shape(x);
@@ -72,6 +77,7 @@ pub fn groupNormSilu(parent: *Graph, x: Array, w: Array, b: Array, groups: c_int
 pub fn statsPass(g: *Graph, x: Array, pv: Array, groups: c_int) !Array {
     const sh = ops.shape(x);
     const nch = @divTrunc(sh[1] * sh[2] + PIX - 1, PIX);
+    if (cuda.enabled(g.s)) return (try cuda.launchGraph(g, stats_cuda, .{ x, pv }, .{.{ .shape = &.{ sh[0], nch, groups, 2 }, .dtype = .float32 }}, .{ nch * 256, sh[0], 1 }, .{ 256, 1, 1 }, &.{ .{ "GROUPS", groups }, .{ "PIX", PIX } }, "[vae] fused GroupNorm + SiLU engaged\n", .{}))[0];
     if (stats_kernel == null) stats_kernel = try newKernel("msv_group_norm_stats", &.{ "X", "PV" }, &.{"OP"}, STATS_SOURCE);
     return launch(g, stats_kernel.?, &.{ x, pv }, &.{ sh[0], nch, groups, 2 }, .float32, .{ nch * 256, sh[0] }, 256, &.{ .{ "T", .{ .dtype = ops.dtype(x) } }, .{ "GROUPS", .{ .int = groups } }, .{ "PIX", .{ .int = PIX } } });
 }
@@ -79,6 +85,10 @@ pub fn statsPass(g: *Graph, x: Array, pv: Array, groups: c_int) !Array {
 /// Pass 2 (`SILU_SOURCE`): silu((x - mean) * rstd * w + b) from `st` `[B, groups, 2]` f32, `w` and `b` f32.
 pub fn siluPass(g: *Graph, x: Array, st: Array, w: Array, b: Array, groups: c_int, out: Dtype) !Array {
     const sh = ops.shape(x);
+    if (cuda.enabled(g.s)) {
+        const threads: c_int = @intCast(std.mem.alignForward(usize, mlx.mlx_array_size(x) / 4, 256));
+        return (try cuda.launchGraph(g, silu_cuda, .{ x, st, w, b }, .{.{ .shape = sh, .dtype = out }}, .{ threads, 1, 1 }, .{ 256, 1, 1 }, &.{.{ "GROUPS", groups }}, "[vae] GroupNorm + SiLU second pass engaged\n", .{}))[0];
+    }
     if (silu_kernel == null) silu_kernel = try newKernel("msv_group_norm_silu", &.{ "X", "ST", "W", "BI" }, &.{"O"}, SILU_SOURCE);
     const total: c_int = @intCast(mlx.mlx_array_size(x));
     return launch(g, silu_kernel.?, &.{ x, st, w, b }, sh, out, .{ @divExact(total, 4), 1 }, 256, &.{ .{ "T", .{ .dtype = ops.dtype(x) } }, .{ "OT", .{ .dtype = out } }, .{ "GROUPS", .{ .int = groups } } });
@@ -344,7 +354,9 @@ test "group norm silu: the fused passes match silu(groupNormFlat) to the output'
     for ([_]struct { c: c_int, dt: Dtype, out: Dtype, bar: f32 }{
         .{ .c = 128, .dt = .bfloat16, .out = .bfloat16, .bar = 4e-3 },
         .{ .c = 512, .dt = .float32, .out = .float32, .bar = 2e-6 },
+        .{ .c = 512, .dt = .bfloat16, .out = .bfloat16, .bar = 4e-3 },
     }, 0..) |case, i| {
+        if (mlx.cudaAvailable() and case.dt != .bfloat16) continue; // declined there
         const x = try g.addScalar(try kit.randn(&g, &.{ 2, 37, 29, case.c }, 100 + i, case.dt, 2), 30);
         const w = try kit.randn(&g, &.{case.c}, 110 + i, case.dt, 1);
         const b = try kit.randn(&g, &.{case.c}, 120 + i, case.dt, 1);

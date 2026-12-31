@@ -418,6 +418,52 @@ final class GgufQuantTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir))
     }
 
+    // MARK: - Split quants that have no folder of their own
+
+    private let rootShards = ["m-Q4_K_M-00001-of-00002.gguf", "m-Q4_K_M-00002-of-00002.gguf"]
+
+    private func names(in dir: String) -> Set<String> {
+        Set((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
+    }
+
+    func testDeletingASplitQuantKeepsWhatSharesItsFolder() throws {
+        let others = ["m-Q8_0-00001-of-00002.gguf", "m-Q8_0-00002-of-00002.gguf", "m-Q2_K.gguf",
+                      "m-Q6_K.gguf.partial", "notes.txt"]
+        // The deleted quant stopped mid-way through its second shard.
+        let unfinished = [rootShards[1] + ".partial", rootShards[1] + ".partial.parts"]
+        let dir = try makeGgufRepo("acme/m-GGUF", files: others + unfinished + [rootShards[0]])
+
+        XCTAssertTrue(DownloadManager.removeGgufQuant(
+            at: (dir as NSString).appendingPathComponent(rootShards[0]), roots: [tempRoot]))
+        XCTAssertEqual(names(in: dir), Set(others))
+    }
+
+    func testDeletingAReposOnlySplitQuantKeepsTheAuthorsOtherModels() throws {
+        let dir = try makeGgufRepo("acme/m-GGUF", files: rootShards)
+        let other = try makeGgufRepo("acme/other-mlx", files: ["config.json", "model.safetensors"])
+
+        XCTAssertTrue(DownloadManager.removeGgufQuant(
+            at: (dir as NSString).appendingPathComponent(rootShards[0]), roots: [tempRoot]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir))
+        XCTAssertEqual(names(in: other), ["config.json", "model.safetensors"])
+    }
+
+    func testDeletingASplitQuantLyingInAScanRootNeverTakesTheRootOrItsParent() throws {
+        // Nested so a climb above the root stays inside this test's own folder.
+        let home = (tempRoot as NSString).appendingPathComponent("home")
+        let root = (home as NSString).appendingPathComponent("library")
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        try Data("mine".utf8).write(to: URL(fileURLWithPath: (home as NSString).appendingPathComponent("keep.txt")))
+        for name in rootShards {
+            try Data(count: 2_000_000).write(to: URL(fileURLWithPath: (root as NSString).appendingPathComponent(name)))
+        }
+
+        XCTAssertTrue(DownloadManager.removeGgufQuant(
+            at: (root as NSString).appendingPathComponent(rootShards[0]), roots: [root]))
+        XCTAssertEqual(names(in: home), ["keep.txt", "library"])
+        XCTAssertEqual(names(in: root), [])
+    }
+
     // MARK: - Discover menu
 
     func testQuantMenuSplitsOnDiskFromAvailable() {

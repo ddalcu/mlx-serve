@@ -2,13 +2,13 @@ const int bb = int(threadgroup_position_in_grid.z) / NSPLIT;
 const int jsp = int(threadgroup_position_in_grid.z) - bb * NSPLIT;
 const int s = int(threadgroup_position_in_grid.x);
 const int hk = int(threadgroup_position_in_grid.y);
-const int qL = 1;
 const int Hq = meta[0];
 const int Hk = meta[1];
 const int gqa = Hq / Hk;
 const int KB = meta[2];
-const int kL = meta[3 + 2 * bb];
-const long cap = meta[4 + 2 * bb];
+const int qL = meta[3];
+const int kL = meta[4 + 2 * bb];
+const long cap = meta[5 + 2 * bb];
 const device auto* kq =
     bb == 1 ? kq1 : bb == 2 ? kq2 : bb == 3 ? kq3 :
     bb == 4 ? kq4 : bb == 5 ? kq5 : bb == 6 ? kq6 : bb == 7 ? kq7 :

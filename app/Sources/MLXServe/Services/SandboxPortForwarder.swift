@@ -212,7 +212,7 @@ final class SandboxPortForwarder: @unchecked Sendable {
 
     /// Bidirectional byte pump between an accepted host connection and a fresh
     /// connection into the guest. Either side closing/erroring tears down both.
-    private static func relay(client: NWConnection, to host: NWEndpoint.Host, port: NWEndpoint.Port, on queue: DispatchQueue) {
+    fileprivate static func relay(client: NWConnection, to host: NWEndpoint.Host, port: NWEndpoint.Port, on queue: DispatchQueue) {
         let upstream = NWConnection(host: host, port: port, using: .tcp)
         client.start(queue: queue)
         upstream.start(queue: queue)
@@ -233,4 +233,166 @@ final class SandboxPortForwarder: @unchecked Sendable {
             pump(from: src, to: dst)
         }
     }
+}
+
+// MARK: - Guest → this Mac
+
+/// The guest dials this Mac at the NAT gateway, where a server bound to this Mac only is not
+/// listening. This listens there and forwards to loopback, answering that one guest.
+/// The guest reports its own address, so only a VM bridge is ever listened on.
+/// A BSD socket, because `NWListener` refuses a port the server already holds on another address.
+final class SandboxHostRelay: @unchecked Sendable {
+    struct Interface: Equatable {
+        var name: String
+        var address: String
+        var netmask: String
+    }
+
+    struct Route: Equatable {
+        var address: String
+        var port: UInt16
+        var guest: String
+        var target: String
+        var targetPort: UInt16
+    }
+
+    private let queue = DispatchQueue(label: "mlxserve.sandbox.hostrelay")
+    private var route: Route?                    // guarded by `queue`
+    /// A BSD socket: `NWListener` refuses a port that another process holds on any address,
+    /// and the server holds this one on loopback.
+    private var listener: DispatchSourceRead?    // guarded by `queue`
+
+    deinit { listener?.cancel() }
+
+    /// This Mac's address on the guest's subnet. vmnet's bridges are `bridge100` and up
+    /// (`bridge0` is the Thunderbolt Bridge).
+    static func gateway(forGuest guest: String, among interfaces: [Interface]) -> String? {
+        func bytes(_ ip: String) -> [UInt8]? { IPv4Address(ip).map { [UInt8]($0.rawValue) } }
+        guard let g = bytes(guest) else { return nil }
+        return interfaces.first { i in
+            guard i.name.hasPrefix("bridge1"), let a = bytes(i.address), let m = bytes(i.netmask),
+                  m != [0, 0, 0, 0] else { return false }
+            return zip(zip(a, g), m).allSatisfy { $0.0 & $1 == $0.1 & $1 }
+        }?.address
+    }
+
+    static func route(guest: String, serverPort: UInt16,
+                      interfaces: [Interface] = hostInterfaces()) -> Route? {
+        gateway(forGuest: guest, among: interfaces).map {
+            Route(address: $0, port: serverPort, guest: guest, target: "127.0.0.1", targetPort: serverPort)
+        }
+    }
+
+    static func hostInterfaces() -> [Interface] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return [] }
+        defer { freeifaddrs(head) }
+        // A netmask's sockaddr may be cut short of its zero bytes.
+        func dotted(_ sa: UnsafeMutablePointer<sockaddr>) -> String {
+            (4..<8).map { $0 < Int(sa.pointee.sa_len) ? String(UnsafeRawPointer(sa).load(fromByteOffset: $0, as: UInt8.self)) : "0" }
+                .joined(separator: ".")
+        }
+        return sequence(first: first, next: { $0.pointee.ifa_next }).compactMap { p in
+            guard let addr = p.pointee.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
+                  let mask = p.pointee.ifa_netmask else { return nil }
+            return Interface(name: String(cString: p.pointee.ifa_name), address: dotted(addr), netmask: dotted(mask))
+        }
+    }
+
+    /// Opens, moves or closes the listener to match `next`; a failed one is retried on the next call.
+    func update(_ next: Route?) {
+        queue.sync {
+            guard next != route else { return }
+            listener?.cancel()
+            listener = nil
+            route = nil
+            guard let next else { return }
+            guard let fd = Self.socket(to: next.address, next.port, listening: true) else {
+                NSLog("[sandbox] the guest cannot reach the server at \(next.address):\(next.port): \(String(cString: strerror(errno)))")
+                return
+            }
+            let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+            source.setEventHandler { Self.accept(on: fd, next) }
+            source.setCancelHandler { close(fd) }
+            source.resume()
+            listener = source
+            route = next
+        }
+    }
+
+    /// A TCP socket listening on `address:port`, or connected to it.
+    private static func socket(to address: String, _ port: UInt16, listening: Bool) -> Int32? {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        hints.ai_flags = AI_NUMERICHOST
+        var found: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(address, String(port), &hints, &found) == 0, let info = found else { return nil }
+        defer { freeaddrinfo(found) }
+        let fd = Darwin.socket(info.pointee.ai_family, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        let ok: Bool
+        if listening {
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, socklen_t(MemoryLayout<Int32>.size))
+            ok = bind(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 && listen(fd, 16) == 0
+                && fcntl(fd, F_SETFL, O_NONBLOCK) == 0
+        } else {
+            ok = connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0
+        }
+        if ok { return fd }
+        let why = errno
+        close(fd)
+        errno = why
+        return nil
+    }
+
+    private static func accept(on listener: Int32, _ route: Route) {
+        var peer = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let client = withUnsafeMutablePointer(to: &peer) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(listener, $0, &length) }
+        }
+        guard client >= 0 else { return }
+        // Anyone who can route to the gateway address is not the guest.
+        guard IPv4Address(Data(bytes: &peer.sin_addr, count: 4))?.rawValue == IPv4Address(route.guest)?.rawValue,
+              let server = socket(to: route.target, route.targetPort, listening: false) else {
+            close(client)
+            return
+        }
+        _ = fcntl(client, F_SETFL, 0) // accepted sockets inherit the listener's O_NONBLOCK
+        var on: Int32 = 1
+        setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        pump(client, server)
+    }
+
+    /// Copies both ways until either side closes, then drops both.
+    private static func pump(_ a: Int32, _ b: Int32) {
+        let both = DispatchGroup()
+        for (source, sink) in [(a, b), (b, a)] {
+            both.enter()
+            Thread.detachNewThread {
+                var buffer = [UInt8](repeating: 0, count: 64 << 10)
+                copy: while true {
+                    let count = read(source, &buffer, buffer.count)
+                    guard count > 0 else { break }
+                    var sent = 0
+                    while sent < count {
+                        let n = buffer.withUnsafeBytes { write(sink, $0.baseAddress! + sent, count - sent) }
+                        guard n > 0 else { break copy }
+                        sent += n
+                    }
+                }
+                shutdown(a, SHUT_RDWR)
+                shutdown(b, SHUT_RDWR)
+                both.leave()
+            }
+        }
+        both.notify(queue: .global()) {
+            close(a)
+            close(b)
+        }
+    }
+
+    func stop() { update(nil) }
 }

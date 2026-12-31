@@ -24,9 +24,17 @@ final class AgentVoiceOverrideTests: XCTestCase {
             .clone(clipPath: "/c.wav"))
     }
 
-    /// Settings offers Qwen3-TTS, Kokoro and LFM3 only; Kokoro is the default, and a saved system voice becomes it.
+    @MainActor func testPhononVoice() throws {
+        let options = options { $0.voiceEngine = .phonon }
+        XCTAssertEqual(ActiveAgentVoice.neuralVoice(agent: nil, options: options), .phonon)
+        let body = VoiceCloneTTS.requestBody(model: "phonon", text: "Hello", voice: .phonon)
+        XCTAssertEqual(body["voice"] as? String, "default")
+        XCTAssertNil(body["ref_audio"])
+        XCTAssertEqual(try JSONDecoder().decode(AgentVoice.self, from: JSONEncoder().encode(AgentVoice.phonon)), .phonon)
+    }
+
     func testSettingsOfferNoSystemVoiceAndASavedOneBecomesKokoro() throws {
-        XCTAssertEqual(VoiceEngine.selectable, [.clone, .kokoro, .lfm3])
+        XCTAssertEqual(VoiceEngine.selectable, [.clone, .kokoro, .lfm3, .phonon, .customTTS])
         XCTAssertEqual(ServerOptions().voiceEngine, .kokoro)
         let saved = try JSONDecoder().decode(ServerOptions.self, from: Data(#"{"voiceEngine":"system"}"#.utf8))
         XCTAssertEqual(saved.voiceEngine, .kokoro)
@@ -77,5 +85,28 @@ final class AgentVoiceOverrideTests: XCTestCase {
         XCTAssertEqual(ActiveAgentVoice.current, .kokoro("af_nicole"))
         ActiveAgentVoice.set(nil)
         XCTAssertNil(ActiveAgentVoice.current)
+    }
+}
+
+extension AgentVoiceOverrideTests {
+    @MainActor
+    func testCustomSpeechUsesSavedSettingsAndAgentOverride() throws {
+        let saved = Data(#"{"voiceEngine":"custom","customVoice":{"model":"local/mine","voice":" ryan ","instructions":"calm","language":"English","seed":0}}"#.utf8)
+        let options = try JSONDecoder().decode(ServerOptions.self, from: saved)
+        let restored = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(options))
+        let selection = try XCTUnwrap(ActiveAgentVoice.neuralVoice(agent: nil, options: restored))
+        for sentence in ["One.", "Two."] {
+            let body = VoiceCloneTTS.requestBody(model: "local/mine", text: sentence, voice: selection)
+            XCTAssertEqual(body as NSDictionary, ["model": "local/mine", "input": sentence,
+                "voice": "ryan", "instructions": "calm", "language": "English", "seed": 0])
+        }
+        let data = Data(#"{"engine":"custom","custom":{"model":"local/other","voice":"  ","instructions":"","language":" "}}"#.utf8)
+        let agent = try JSONDecoder().decode(AgentVoice.self, from: data)
+        let persona = Agent(name: "Reader", systemPrompt: "", voice: agent)
+        let decoded = try JSONDecoder().decode(Agent.self, from: JSONEncoder().encode(persona))
+        let override = try XCTUnwrap(ActiveAgentVoice.neuralVoice(agent: decoded.resolvedVoice, options: restored))
+        XCTAssertEqual(override.id, "local/other")
+        XCTAssertEqual(VoiceCloneTTS.requestBody(model: override.id, text: "Hi", voice: override) as NSDictionary,
+                       ["model": "local/other", "input": "Hi"])
     }
 }

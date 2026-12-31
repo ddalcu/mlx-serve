@@ -6,45 +6,12 @@
 
 const std = @import("std");
 const chat_mod = @import("../../chat/chat.zig");
+const appendJsonString = @import("../../../sdk/util/json_text.zig").appendJsonString;
+const jsonEscape = @import("../format.zig").jsonEscape;
+const request_text = @import("../request_text.zig");
+const MediaBudget = @import("../../media/request_media.zig").MediaBudget;
 
-// ─── small json helpers (intentionally duplicated from server.zig to avoid
-// ─── a circular import; identical behavior) ──────────────────────────────
-
-/// Escape into a JSON string literal. Every string here is built from model
-/// bytes, and a token is a BPE fragment — see the same chokepoint in server.zig.
-pub fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    if (!std.unicode.utf8ValidateSlice(input)) {
-        const clean = try chat_mod.utf8Sanitize(allocator, input);
-        defer allocator.free(clean);
-        return jsonEscapeValid(allocator, clean);
-    }
-    return jsonEscapeValid(allocator, input);
-}
-
-fn jsonEscapeValid(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    var buf = std.ArrayList(u8).empty;
-    errdefer buf.deinit(allocator);
-    try buf.append(allocator, '"');
-    for (input) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            0x08 => try buf.appendSlice(allocator, "\\b"),
-            0x0C => try buf.appendSlice(allocator, "\\f"),
-            0...0x07, 0x0B, 0x0E...0x1F => {
-                var hex_buf: [8]u8 = undefined;
-                const s = try std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{c});
-                try buf.appendSlice(allocator, s);
-            },
-            else => try buf.append(allocator, c),
-        }
-    }
-    try buf.append(allocator, '"');
-    return try buf.toOwnedSlice(allocator);
-}
+// ─── small json helpers ──────────────────────────────────────────────────
 
 pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: std.json.Value) !void {
     switch (value) {
@@ -57,14 +24,11 @@ pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8),
         },
         .float => |f| {
             var n: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&n, "{d}", .{f}) catch "0";
+            const s = std.fmt.bufPrint(&n, "{d}", .{f}) catch
+                std.fmt.bufPrint(&n, "{e}", .{f}) catch unreachable;
             try buf.appendSlice(allocator, s);
         },
-        .string => |s| {
-            const e = try jsonEscape(allocator, s);
-            defer allocator.free(e);
-            try buf.appendSlice(allocator, e);
-        },
+        .string => |s| try appendJsonString(allocator, buf, s),
         .array => |arr| {
             try buf.append(allocator, '[');
             for (arr.items, 0..) |item, i| {
@@ -80,9 +44,7 @@ pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8),
             while (iter.next()) |entry| {
                 if (!first) try buf.append(allocator, ',');
                 first = false;
-                const ek = try jsonEscape(allocator, entry.key_ptr.*);
-                defer allocator.free(ek);
-                try buf.appendSlice(allocator, ek);
+                try appendJsonString(allocator, buf, entry.key_ptr.*);
                 try buf.append(allocator, ':');
                 try serializeJsonValue(allocator, buf, entry.value_ptr.*);
             }
@@ -181,14 +143,14 @@ pub fn parseResponseFormatAlias(rf_val: ?std.json.Value) TextFormat {
     return .{ .kind = t, .schema_value = schema };
 }
 
-pub fn inputContainsFunctionCallOutput(input_val: std.json.Value) bool {
-    if (input_val != .array) return false;
-    for (input_val.array.items) |item| {
-        if (item != .object) continue;
-        const t_val = item.object.get("type") orelse continue;
-        if (t_val == .string and std.mem.eql(u8, t_val.string, "function_call_output")) return true;
-    }
-    return false;
+pub fn isToolOutput(t: []const u8) bool {
+    return std.mem.eql(u8, t, "function_call_output") or std.mem.eql(u8, t, "custom_tool_call_output");
+}
+
+pub fn isCustomPatch(obj: std.json.ObjectMap) bool {
+    const kind = obj.get("type") orelse return false;
+    const name = obj.get("name") orelse return false;
+    return kind == .string and std.mem.eql(u8, kind.string, "custom") and name == .string and std.mem.eql(u8, name.string, "apply_patch");
 }
 
 // ─── tools: Responses (flat) → OpenAI (nested) ───────────────────────────
@@ -213,6 +175,7 @@ const CollisionList = std.ArrayList(CollisionEntry);
 pub const NamespaceAliases = struct {
     aliases: std.StringHashMap(NamespaceEntry),
     collisions: CollisionList,
+    custom_patch: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) NamespaceAliases {
         return .{
@@ -278,16 +241,16 @@ fn appendNestedFunctionTool(
     name: []const u8,
 ) !void {
     const desc = if (tool.get("description")) |v| (if (v == .string) v.string else "") else "";
-    const esc_n = try jsonEscape(allocator, name);
-    defer allocator.free(esc_n);
-    const esc_d = try jsonEscape(allocator, desc);
-    defer allocator.free(esc_d);
     try buf.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
-    try buf.appendSlice(allocator, esc_n);
+    try appendJsonString(allocator, buf, name);
     try buf.appendSlice(allocator, ",\"description\":");
-    try buf.appendSlice(allocator, esc_d);
+    try appendJsonString(allocator, buf, desc);
     try buf.appendSlice(allocator, ",\"parameters\":");
-    if (tool.get("parameters")) |params_val| {
+    if (isCustomPatch(tool)) {
+        try buf.appendSlice(allocator,
+            \\{"type":"object","properties":{"input":{"type":"string","description":"Raw apply_patch text from *** Begin Patch through *** End Patch, with real line breaks. No shell wrapper."}},"required":["input"],"additionalProperties":false}
+        );
+    } else if (tool.get("parameters")) |params_val| {
         try serializeJsonValue(allocator, buf, params_val);
     } else {
         try buf.appendSlice(allocator, "{}");
@@ -327,6 +290,7 @@ pub fn buildToolsJson(
     defer taken.deinit();
     var child_counts = std.StringHashMap(u32).init(allocator);
     defer child_counts.deinit();
+    var custom_patch = false;
     for (tools_array.items) |tool_val| {
         if (tool_val != .object) continue;
         const tool = tool_val.object;
@@ -345,11 +309,16 @@ pub fn buildToolsJson(
             }
             continue;
         }
+        if (isCustomPatch(tool)) custom_patch = true;
         if (!std.mem.eql(u8, t, "function")) continue;
         if (tool.get("name")) |v| if (v == .string and v.string.len > 0) {
             _ = try taken.put(v.string, {});
         };
     }
+
+    // A flat function of the same name keeps its original argument schema.
+    aliases_ref.custom_patch = custom_patch and !taken.contains("apply_patch");
+    if (aliases_ref.custom_patch) try taken.put("apply_patch", {});
 
     try buf.append(allocator, '[');
     var emitted: usize = 0;
@@ -421,8 +390,10 @@ pub fn buildToolsJson(
             continue;
         }
 
-        // Only function tools are supported locally (web_search/file_search/computer_use are not)
-        if (!std.mem.eql(u8, t, "function")) continue;
+        if (isCustomPatch(tool)) {
+            if (!aliases_ref.custom_patch or !custom_patch) continue;
+            custom_patch = false;
+        } else if (!std.mem.eql(u8, t, "function")) continue;
         const name = if (tool.get("name")) |v| (if (v == .string) v.string else "") else "";
 
         if (emitted > 0) try buf.append(allocator, ',');
@@ -500,7 +471,17 @@ pub fn appendReasoningItem(
     try buf.appendSlice(allocator, "}]}");
 }
 
-pub fn appendFunctionCallItem(
+pub const CallKind = enum {
+    function_call,
+    custom_tool_call,
+
+    pub fn field(kind: CallKind) []const u8 {
+        return if (kind == .custom_tool_call) "input" else "arguments";
+    }
+};
+
+pub fn appendCallItem(
+    kind: CallKind,
     allocator: std.mem.Allocator,
     buf: *std.ArrayList(u8),
     item_id: []const u8,
@@ -517,7 +498,7 @@ pub fn appendFunctionCallItem(
     defer allocator.free(esc_name);
     const esc_args = try jsonEscape(allocator, arguments_json);
     defer allocator.free(esc_args);
-    try buf.appendSlice(allocator, "{\"type\":\"function_call\",\"id\":");
+    try buf.print(allocator, "{{\"type\":\"{s}\",\"id\":", .{@tagName(kind)});
     try buf.appendSlice(allocator, esc_id);
     try buf.appendSlice(allocator, ",\"call_id\":");
     try buf.appendSlice(allocator, esc_call);
@@ -529,7 +510,7 @@ pub fn appendFunctionCallItem(
         try buf.appendSlice(allocator, ",\"namespace\":");
         try buf.appendSlice(allocator, esc_ns);
     }
-    try buf.appendSlice(allocator, ",\"arguments\":");
+    try buf.print(allocator, ",\"{s}\":", .{kind.field()});
     try buf.appendSlice(allocator, esc_args);
     try buf.appendSlice(allocator, ",\"status\":\"completed\"}");
 }
@@ -547,6 +528,10 @@ pub const ParsedInput = struct {
     owned_images: std.ArrayList([]chat_mod.ImageData),
     allocator: std.mem.Allocator,
     image_decode_failed: bool = false,
+    media_budget: MediaBudget,
+    has_current_tool_output: bool = false,
+    /// The join of one item's text parts (`ChatConfig.partSeparator`).
+    part_sep: []const u8,
 
     pub fn deinit(self: *ParsedInput) void {
         for (self.owned_strings.items) |s| self.allocator.free(s);
@@ -564,7 +549,7 @@ pub const ParsedInput = struct {
 
 /// Decode a single image_url string into preprocessed pixels. Provided as a
 /// callback because the actual decoder lives in `server.zig` (uses stb_image
-/// + libwebp). Returns whether it appended anything; a false is recorded as
+/// + the WebP decoder). Returns whether it appended anything; a false is recorded as
 /// `image_decode_failed` so the surface can refuse the request by name.
 /// Appends one entry per tower call an `image_url` expands into — usually one,
 /// but LFM2-VL splits a large source into tiles plus a thumbnail. Appending
@@ -574,6 +559,7 @@ pub const ImageUrlDecoder = *const fn (
     list: *std.ArrayList(chat_mod.ImageData),
     url: []const u8,
     vp: chat_mod.VisionPreproc,
+    budget: *MediaBudget,
 ) bool;
 
 /// Translate a Responses `input` value (string or array of input items) into
@@ -593,12 +579,15 @@ pub fn parseInput(
     namespace_aliases: ?*const NamespaceAliases,
     image_decoder: ?ImageUrlDecoder,
     vp: chat_mod.VisionPreproc,
+    part_sep: []const u8,
 ) !ParsedInput {
     var pi: ParsedInput = .{
+        .part_sep = part_sep,
         .messages = std.ArrayList(chat_mod.Message).empty,
         .owned_strings = std.ArrayList([]const u8).empty,
         .owned_tool_calls = std.ArrayList([]chat_mod.ToolCall).empty,
         .owned_images = std.ArrayList([]chat_mod.ImageData).empty,
+        .media_budget = .init(),
         .allocator = allocator,
     };
     errdefer pi.deinit();
@@ -611,12 +600,19 @@ pub fn parseInput(
         });
     }
 
+    // Stored histories use the model-facing function name even for custom patches.
+    var pending_patches = std.StringHashMap(void).init(allocator);
+    defer pending_patches.deinit();
     if (previous_messages) |prev| {
         var leading = true;
         for (prev) |m| {
             const is_system = std.mem.eql(u8, m.role, "system");
             if (!is_system) leading = false;
             if (fresh_instructions != null and leading and is_system) continue;
+            if (m.tool_calls) |calls| for (calls) |call| {
+                if (std.mem.eql(u8, call.name, "apply_patch")) try pending_patches.put(call.id, {});
+            };
+            if (m.tool_call_id) |id| _ = pending_patches.remove(id);
             try pi.messages.append(allocator, m);
         }
     }
@@ -626,10 +622,10 @@ pub fn parseInput(
             try pi.messages.append(allocator, .{ .role = "user", .content = s });
         },
         .array => |arr| {
-            var reasoning_turn: ?usize = null;
+            var turn: ?usize = null;
             for (arr.items) |item| {
                 if (item != .object) {
-                    reasoning_turn = null;
+                    turn = null;
                     continue;
                 }
                 const obj = item.object;
@@ -637,25 +633,35 @@ pub fn parseInput(
                 const t_val = obj.get("type") orelse {
                     // Bare {role, content} (some clients omit "type":"message")
                     try appendMessageItem(allocator, &pi, obj, image_decoder, vp);
-                    try joinReasoningTurn(allocator, &pi, &reasoning_turn, before);
+                    try joinAssistantTurn(allocator, &pi, &turn, before);
                     continue;
                 };
                 if (t_val != .string) {
-                    reasoning_turn = null;
+                    turn = null;
                     continue;
                 }
                 const t = t_val.string;
-                if (!std.mem.eql(u8, t, "message") and !std.mem.eql(u8, t, "function_call")) reasoning_turn = null;
+                const is_call = std.mem.eql(u8, t, "function_call") or std.mem.eql(u8, t, "custom_tool_call");
+                // A dropped reasoning item leaves the turn open.
+                if (!std.mem.eql(u8, t, "message") and !std.mem.eql(u8, t, "reasoning") and !is_call) turn = null;
                 if (std.mem.eql(u8, t, "message")) {
                     try appendMessageItem(allocator, &pi, obj, image_decoder, vp);
-                    try joinReasoningTurn(allocator, &pi, &reasoning_turn, before);
-                } else if (std.mem.eql(u8, t, "function_call")) {
+                    try joinAssistantTurn(allocator, &pi, &turn, before);
+                } else if (is_call) {
                     try appendFunctionCallInputItem(allocator, &pi, obj, namespace_aliases);
-                    try joinReasoningTurn(allocator, &pi, &reasoning_turn, before);
-                } else if (std.mem.eql(u8, t, "function_call_output")) {
+                    if (pi.messages.items.len > before and std.mem.eql(u8, t, "custom_tool_call")) {
+                        try pending_patches.put(pi.messages.items[before].tool_calls.?[0].id, {});
+                    }
+                    try joinAssistantTurn(allocator, &pi, &turn, before);
+                } else if (isToolOutput(t)) {
+                    if (std.mem.eql(u8, t, "custom_tool_call_output")) {
+                        const id = obj.get("call_id") orelse continue;
+                        if (id != .string or !pending_patches.remove(id.string)) continue;
+                    }
                     try appendFunctionCallOutputItem(allocator, &pi, obj, image_decoder, vp);
+                    pi.has_current_tool_output = true;
                 } else if (std.mem.eql(u8, t, "reasoning")) {
-                    if (try appendReasoningInputItem(allocator, &pi, obj)) reasoning_turn = pi.messages.items.len - 1;
+                    if (try appendReasoningInputItem(allocator, &pi, obj)) turn = pi.messages.items.len - 1;
                 } else if (std.mem.eql(u8, t, "compaction")) {
                     appendCompactionInputItem(allocator, &pi, obj) catch {};
                 } else {
@@ -727,27 +733,26 @@ fn appendReasoningInputItem(
     return true;
 }
 
-// A Responses reasoning item and the following text/calls belong to one
-// assistant turn. Keep parallel calls together, but never cross tool/user
-// boundaries or collapse separate nonempty assistant messages.
-fn joinReasoningTurn(
+// One model turn arrives as separate items (reasoning, text, each call), so
+// consecutive assistant items are one turn. Two nonempty texts stay two turns.
+fn joinAssistantTurn(
     allocator: std.mem.Allocator,
     pi: *ParsedInput,
     turn: *?usize,
     before: usize,
 ) !void {
-    const index = turn.* orelse return;
-    if (pi.messages.items.len != before + 1) {
+    if (pi.messages.items.len != before + 1 or !std.mem.eql(u8, pi.messages.items[before].role, "assistant")) {
         turn.* = null;
         return;
     }
     const next = pi.messages.items[before];
+    const index = turn.* orelse {
+        turn.* = before;
+        return;
+    };
     const target = &pi.messages.items[index];
-    if (!std.mem.eql(u8, next.role, "assistant") or
-        (target.content.len > 0 and next.content.len > 0) or
-        (target.images != null and next.images != null))
-    {
-        turn.* = null;
+    if ((target.content.len > 0 and next.content.len > 0) or (target.images != null and next.images != null)) {
+        turn.* = before;
         return;
     }
     if (next.tool_calls) |calls| {
@@ -769,24 +774,21 @@ fn joinReasoningTurn(
     pi.messages.items.len = before;
 }
 
+const text_kinds = [_][]const u8{ "input_text", "text", "output_text" };
+
 /// Join the text parts (`input_text`/`text`/`output_text`) of a Responses
-/// content array into `dest` in order, newline-separated; empty parts are
+/// content array into `dest` in order, joined by `sep`; empty parts are
 /// skipped, matching the `joinedTextParts` convention in server.zig.
 fn appendTextParts(
     allocator: std.mem.Allocator,
     dest: *std.ArrayList(u8),
     parts: []const std.json.Value,
+    sep: []const u8,
 ) !void {
     for (parts) |part| {
-        if (part != .object) continue;
-        const pt_val = part.object.get("type") orelse continue;
-        if (pt_val != .string) continue;
-        const pt = pt_val.string;
-        if (!std.mem.eql(u8, pt, "input_text") and !std.mem.eql(u8, pt, "text") and !std.mem.eql(u8, pt, "output_text")) continue;
-        const tx = part.object.get("text") orelse continue;
-        if (tx != .string or tx.string.len == 0) continue;
-        if (dest.items.len > 0) try dest.append(allocator, '\n');
-        try dest.appendSlice(allocator, tx.string);
+        const text = request_text.partText(part, &text_kinds) orelse continue;
+        if (dest.items.len > 0) try dest.appendSlice(allocator, sep);
+        try dest.appendSlice(allocator, text);
     }
 }
 
@@ -803,7 +805,9 @@ fn appendImageParts(
         for (image_list.items) |img| allocator.free(img.pixels);
         image_list.deinit(allocator);
     }
+    var lines: usize = 0;
     for (parts) |part| {
+        lines += request_text.partLines(part, &text_kinds, pi.part_sep);
         if (part != .object) continue;
         const pt_val = part.object.get("type") orelse continue;
         if (pt_val != .string) continue;
@@ -814,9 +818,11 @@ fn appendImageParts(
             .object => |io| if (io.get("url")) |u| (if (u == .string) u.string else continue) else continue,
             else => continue,
         };
-        if (image_decoder) |dec| if (!dec(allocator, &image_list, url, vp)) {
+        const n = image_list.items.len;
+        if (image_decoder) |dec| if (!dec(allocator, &image_list, url, vp, &pi.media_budget)) {
             pi.image_decode_failed = true;
         };
+        for (image_list.items[n..]) |*img| img.text_lines = lines;
     }
     if (image_list.items.len == 0) {
         image_list.deinit(allocator);
@@ -851,7 +857,7 @@ fn appendMessageItem(
         .array => |arr| {
             var text_parts = std.ArrayList(u8).empty;
             defer text_parts.deinit(allocator);
-            try appendTextParts(allocator, &text_parts, arr.items);
+            try appendTextParts(allocator, &text_parts, arr.items, pi.part_sep);
             if (text_parts.items.len > 0) {
                 const owned = try allocator.dupe(u8, text_parts.items);
                 try pi.owned_strings.append(allocator, owned);
@@ -878,7 +884,14 @@ fn appendFunctionCallInputItem(
 ) !void {
     const call_id = if (obj.get("call_id")) |v| (if (v == .string) v.string else "") else "";
     var name: []const u8 = if (obj.get("name")) |v| (if (v == .string) v.string else "") else "";
-    const args = if (obj.get("arguments")) |v| (if (v == .string) v.string else "{}") else "{}";
+    const args = if (std.mem.eql(u8, obj.get("type").?.string, "custom_tool_call")) blk: {
+        const input = obj.get("input") orelse return;
+        if (call_id.len == 0 or input != .string or !std.mem.eql(u8, name, "apply_patch")) return;
+        const owned = try std.json.Stringify.valueAlloc(allocator, .{ .input = input.string }, .{});
+        errdefer allocator.free(owned);
+        try pi.owned_strings.append(allocator, owned);
+        break :blk owned;
+    } else if (obj.get("arguments")) |v| (if (v == .string) v.string else "{}") else "{}";
 
     // A namespaced echo (`name`=child + `namespace`=declared namespace) is
     // rendered as the name the current turn declares. The declared name is
@@ -919,7 +932,7 @@ fn appendFunctionCallOutputItem(
             .array => |arr| {
                 var parts = std.ArrayList(u8).empty;
                 defer parts.deinit(allocator);
-                try appendTextParts(allocator, &parts, arr.items);
+                try appendTextParts(allocator, &parts, arr.items, pi.part_sep);
                 if (parts.items.len > 0) {
                     const owned = try allocator.dupe(u8, parts.items);
                     try pi.owned_strings.append(allocator, owned);
@@ -1042,14 +1055,21 @@ pub fn parseToolChoice(allocator: std.mem.Allocator, choice_val: ?std.json.Value
         .string => |s| {
             if (std.mem.eql(u8, s, "none")) return .{ .include_tools = false, .instruction = null };
             if (std.mem.eql(u8, s, "required")) {
-                const forced = chat_mod.narrowForced(.any, tools);
+                // A namespace is a container. The model must choose one of its expanded members.
+                var forced = chat_mod.narrowForced(.any, tools);
+                if (forced == .name) {
+                    const tool = tools.?.array.items[0].object;
+                    if (tool.get("type")) |kind| {
+                        if (kind == .string and std.mem.eql(u8, kind.string, "namespace")) forced = .any;
+                    }
+                }
                 return .{ .include_tools = true, .instruction = try chat_mod.toolChoiceInstruction(allocator, forced), .forced = forced };
             }
             return .{ .include_tools = true, .instruction = null }; // "auto" default
         },
         .object => |obj| {
             const t = if (obj.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
-            if (!std.mem.eql(u8, t, "function")) return .{ .include_tools = true, .instruction = null };
+            if (!std.mem.eql(u8, t, "function") and !isCustomPatch(obj)) return .{ .include_tools = true, .instruction = null };
             const name = if (obj.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
             if (name.len == 0) return .{ .include_tools = true, .instruction = null };
             const forced: chat_mod.ForcedTool = .{ .name = name };
@@ -1262,7 +1282,7 @@ test "parseResponseFormatAlias default is text" {
     try testing.expect(tf.schema_value == null);
 }
 
-test "inputContainsFunctionCallOutput detects tool result items" {
+test "parseInput detects current tool result items" {
     const json =
         \\[
         \\  {"type":"message","role":"user","content":"hi"},
@@ -1271,8 +1291,55 @@ test "inputContainsFunctionCallOutput detects tool result items" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
-    try testing.expect(inputContainsFunctionCallOutput(parsed.value));
-    try testing.expect(!inputContainsFunctionCallOutput(.{ .string = "hi" }));
+    var first = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
+    defer first.deinit();
+    try testing.expect(first.has_current_tool_output);
+    var next = try parseInput(testing.allocator, .{ .string = "hi" }, null, first.messages.items, null, null, .{}, "\n");
+    defer next.deinit();
+    try testing.expect(!next.has_current_tool_output);
+}
+
+test "serializeJsonValue writes nested keys and strings without scratch allocations" {
+    const json =
+        \\{"a\"b":["x\\y",{"line\nbreak":"\u0008\u000c\u001b café"}]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    var storage: [json.len]u8 = undefined;
+    var buf = std.ArrayList(u8).initBuffer(&storage);
+    try serializeJsonValue(testing.failing_allocator, &buf, parsed.value);
+    try testing.expectEqualStrings(json, buf.items);
+}
+
+test "serializeJsonValue preserves tool schema bounds outside the decimal buffer" {
+    const schema = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"minimum":1e-40,"maximum":1e40}
+    , .{});
+    defer schema.deinit();
+
+    var storage: [128]u8 = undefined;
+    var buf = std.ArrayList(u8).initBuffer(&storage);
+    try serializeJsonValue(testing.failing_allocator, &buf, schema.value);
+    const Bounds = struct { minimum: f64, maximum: f64 };
+    const parsed = try std.json.parseFromSlice(Bounds, testing.allocator, buf.items, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(f64, 1e-40), parsed.value.minimum);
+    try testing.expectEqual(@as(f64, 1e40), parsed.value.maximum);
+}
+
+test "appendNestedFunctionTool escapes the name and description in the output buffer" {
+    const tool = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"description":"use \"x\"\n","parameters":{"required":["x"]}}
+    , .{});
+    defer tool.deinit();
+    const want =
+        \\{"type":"function","function":{"name":"a\\b","description":"use \"x\"\n","parameters":{"required":["x"]}}}
+    ;
+    var storage: [want.len]u8 = undefined;
+    var buf = std.ArrayList(u8).initBuffer(&storage);
+    try appendNestedFunctionTool(testing.failing_allocator, &buf, tool.value.object, "a\\b");
+    try testing.expectEqualStrings(want, buf.items);
 }
 
 test "buildToolsJson nests Responses-shape into OpenAI-shape" {
@@ -1497,7 +1564,7 @@ test "parseInput rewrites a namespaced function_call echo to its declared wire n
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{}, "\n");
     defer pi.deinit();
     // History must echo the name the model was shown this turn (the wire name),
     // so the next call spells the declared name — not the bare child name.
@@ -1520,7 +1587,7 @@ test "parseInput rewrites a colliding echo to its suffixed declared name" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{}, "\n");
     defer pi.deinit();
     // The bare join belongs to the FLAT tool; the member's declared name is
     // the suffixed one, so the echo must carry `..._2`.
@@ -1543,7 +1610,7 @@ test "parseInput resolves an echo declared past a multi-suffix collision" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{}, "\n");
     defer pi.deinit();
     // Flat holds base and _2, so the member's declared name is the _3 suffix;
     // the echo must resolve to it, not stop at the absent _2.
@@ -1571,10 +1638,10 @@ test "parseInput resolves echoes of two groups that share one join" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqualStrings("a__b__c", pi.messages.items[0].tool_calls.?[0].name);
-    try testing.expectEqualStrings("a__b__c_2", pi.messages.items[1].tool_calls.?[0].name);
+    try testing.expectEqualStrings("a__b__c_2", pi.messages.items[0].tool_calls.?[1].name);
 }
 
 test "buildToolsJson with null aliases still emits wire names and leaks nothing" {
@@ -1593,18 +1660,18 @@ test "buildToolsJson with null aliases still emits wire names and leaks nothing"
 test "appendFunctionCallItem serializes namespace only when set" {
     var set_buf = std.ArrayList(u8).empty;
     defer set_buf.deinit(testing.allocator);
-    try appendFunctionCallItem(testing.allocator, &set_buf, "fc_1", "call_1", "get_weather", "{}", "mcp__demo__");
+    try appendCallItem(.function_call, testing.allocator, &set_buf, "fc_1", "call_1", "get_weather", "{}", "mcp__demo__");
     try testing.expect(std.mem.indexOf(u8, set_buf.items, "\"name\":\"get_weather\",\"namespace\":\"mcp__demo__\"") != null);
 
     var flat_buf = std.ArrayList(u8).empty;
     defer flat_buf.deinit(testing.allocator);
-    try appendFunctionCallItem(testing.allocator, &flat_buf, "fc_2", "call_2", "get_weather", "{}", null);
+    try appendCallItem(.function_call, testing.allocator, &flat_buf, "fc_2", "call_2", "get_weather", "{}", null);
     try testing.expect(std.mem.indexOf(u8, flat_buf.items, "namespace") == null);
 }
 
 test "parseInput string becomes single user message" {
     const v: std.json.Value = .{ .string = "hello" };
-    var pi = try parseInput(testing.allocator, v, null, null, null, null, .{});
+    var pi = try parseInput(testing.allocator, v, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 1), pi.messages.items.len);
     try testing.expectEqualStrings("user", pi.messages.items[0].role);
@@ -1616,18 +1683,18 @@ test "parseInput reads a developer item as the system turn" {
         \\[{"role":"developer","content":"You are S."},{"role":"user","content":"hi"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
     try testing.expectEqualStrings("system", pi.messages.items[0].role);
     try testing.expectEqualStrings("You are S.", pi.messages.items[0].content);
 }
 
-fn testRejectingDecoder(_: std.mem.Allocator, _: *std.ArrayList(chat_mod.ImageData), _: []const u8, _: chat_mod.VisionPreproc) bool {
+fn testRejectingDecoder(_: std.mem.Allocator, _: *std.ArrayList(chat_mod.ImageData), _: []const u8, _: chat_mod.VisionPreproc, _: *MediaBudget) bool {
     return false;
 }
 
-fn testAcceptingDecoder(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), _: []const u8, _: chat_mod.VisionPreproc) bool {
+fn testAcceptingDecoder(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), _: []const u8, _: chat_mod.VisionPreproc, _: *MediaBudget) bool {
     const px = allocator.alloc(u8, 4) catch return false;
     list.append(allocator, .{ .pixels = px, .width = 1, .height = 1 }) catch {
         allocator.free(px);
@@ -1642,7 +1709,7 @@ test "parseInput keeps a function_call_output input_image" {
         \\[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"Read image file [image/png]"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{});
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{}, "\n");
     defer pi.deinit();
     try std.testing.expect(!pi.image_decode_failed);
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items.len);
@@ -1660,7 +1727,7 @@ test "parseInput keeps a user message input_image" {
         \\[{"role":"user","content":[{"type":"input_text","text":"what is this"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{});
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{}, "\n");
     defer pi.deinit();
     try std.testing.expect(!pi.image_decode_failed);
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items.len);
@@ -1669,13 +1736,56 @@ test "parseInput keeps a user message input_image" {
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items[0].images.?.len);
 }
 
+test "parseInput: an image keeps its place between the text parts, as DeepSeek's encoder renders it" {
+    const allocator = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\[{"role":"user","content":[{"type":"input_text","text":"Before:"},{"type":"input_image","image_url":"data:,"},{"type":"input_image","file_id":"skipped"},{"type":"input_text","text":"After:\ncropped"},{"type":"input_image","image_url":"data:,"},{"type":"input_image","image_url":"data:,"},{"type":"input_text","text":"What changed?"}]},
+        \\ {"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:,"},{"type":"input_text","text":"page 1"},{"type":"input_image","image_url":"data:,"}]}]
+    , .{});
+    defer parsed.deinit();
+    const cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = allocator, .image_placeholder = "<｜deepseek_image｜>" };
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{}, cfg.partSeparator());
+    defer pi.deinit();
+    const json = try chat_mod.serializeMessagesJsonFor(allocator, pi.messages.items, .null_literal, &cfg);
+    defer allocator.free(json);
+    const out = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer out.deinit();
+    const msgs = out.value.array.items;
+    try std.testing.expectEqual(@as(usize, 2), msgs.len);
+    try std.testing.expectEqualStrings("<｜deepseek_image｜>\n\npage 1\n\n<｜deepseek_image｜>", msgs[1].object.get("content").?.string);
+    // The same parts through the release's encoding.py (tests/dsv41_template_ab.py).
+    const cases = try std.json.parseFromSlice(std.json.Value, allocator, @embedFile("../../../fixtures/dsv41_template_cases.json"), .{});
+    defer cases.deinit();
+    const prompt = try std.mem.concat(allocator, u8, &.{ "<｜begin▁of▁sentence｜><｜User｜>", msgs[0].object.get("content").?.string, "<｜Assistant｜></think>" });
+    defer allocator.free(prompt);
+    for (cases.value.array.items) |c| {
+        if (std.mem.eql(u8, c.object.get("label").?.string, "images between text/chat"))
+            return std.testing.expectEqualStrings(c.object.get("expected").?.string, prompt);
+    }
+    return error.CaseMissing;
+}
+
+test "parseInput: DeepSeek-V4.1 joins a message's parts with blank lines, as its encoder does" {
+    const allocator = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\[{"role":"user","content":[{"type":"input_text","text":"first"},{"type":"input_text","text":"second\n"},{"type":"input_image","image_url":"data:,"},{"type":"input_text","text":"third"}]}]
+    , .{});
+    defer parsed.deinit();
+    const cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = allocator, .image_placeholder = "<IMG>" };
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{}, cfg.partSeparator());
+    defer pi.deinit();
+    const json = try chat_mod.serializeMessagesJsonFor(allocator, pi.messages.items, .null_literal, &cfg);
+    defer allocator.free(json);
+    try std.testing.expectEqualStrings("[{\"role\":\"user\",\"content\":\"first\\n\\nsecond\\n\\n\\n<IMG>\\n\\nthird\"}]", json);
+}
+
 test "parseInput records a function_call_output image the decoder could not read" {
     const allocator = std.testing.allocator;
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
         \\[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"http://example.invalid/x.png"}]}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, null, null, null, testRejectingDecoder, .{});
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testRejectingDecoder, .{}, "\n");
     defer pi.deinit();
     try std.testing.expect(pi.image_decode_failed);
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items.len);
@@ -1687,7 +1797,7 @@ test "parseInput records an input_image the decoder could not read" {
         \\[{"role":"user","content":[{"type":"input_text","text":"what is this"},{"type":"input_image","image_url":"http://example.invalid/x.png"}]}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, null, null, null, testRejectingDecoder, .{});
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testRejectingDecoder, .{}, "\n");
     defer pi.deinit();
     try std.testing.expect(pi.image_decode_failed);
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items.len);
@@ -1695,7 +1805,7 @@ test "parseInput records an input_image the decoder could not read" {
 
 test "parseInput with instructions prepends system" {
     const v: std.json.Value = .{ .string = "hi" };
-    var pi = try parseInput(testing.allocator, v, "You are a pirate", null, null, null, .{});
+    var pi = try parseInput(testing.allocator, v, "You are a pirate", null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
     try testing.expectEqualStrings("system", pi.messages.items[0].role);
@@ -1709,7 +1819,7 @@ test "mid-system: fresh Responses instructions retain historical late notes" {
         .{ .role = "system", .content = "historical note" },
         .{ .role = "assistant", .content = "answer" },
     };
-    var pi = try parseInput(testing.allocator, .{ .string = "next" }, "new instructions", &prev, null, null, .{});
+    var pi = try parseInput(testing.allocator, .{ .string = "next" }, "new instructions", &prev, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 5), pi.messages.items.len);
     try testing.expectEqualStrings("new instructions", pi.messages.items[0].content);
@@ -1723,7 +1833,7 @@ test "parseInput replaces stored system when fresh instructions are provided" {
         .{ .role = "user", .content = "first" },
         .{ .role = "assistant", .content = "answer" },
     };
-    var pi = try parseInput(testing.allocator, v, "new instructions", &prev, null, null, .{});
+    var pi = try parseInput(testing.allocator, v, "new instructions", &prev, null, null, .{}, "\n");
     defer pi.deinit();
 
     try testing.expectEqual(@as(usize, 4), pi.messages.items.len);
@@ -1743,7 +1853,7 @@ test "parseInput preserves late system messages for template-aware rendering" {
         \\  {"role":"system","content":"runtime note"}, {"role":"user","content":"next"} ]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, "stable instructions", null, null, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, "stable instructions", null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 5), pi.messages.items.len);
     try testing.expectEqualStrings("stable instructions", pi.messages.items[0].content);
@@ -1757,7 +1867,7 @@ test "parseInput folds a non-leading system into the leading one" {
         \\[{"role":"system","content":"mid"},{"role":"user","content":"hi"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, "You are S.", null, null, null, .{});
+    var pi = try parseInput(allocator, parsed.value, "You are S.", null, null, null, .{}, "\n");
     defer pi.deinit();
     // Qwen's own template raises on a system that is not first, so a second
     // system must fold into the leading one instead of reaching the render.
@@ -1780,7 +1890,7 @@ test "parseInput function_call + function_call_output round-trip" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 3), pi.messages.items.len);
     try testing.expectEqualStrings("user", pi.messages.items[0].role);
@@ -1800,7 +1910,7 @@ test "parseInput joins content-parts function_call_output in order" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 1), pi.messages.items.len);
     try testing.expectEqualStrings("tool", pi.messages.items[0].role);
@@ -1824,7 +1934,7 @@ test "compaction blob round-trips through encode + parseInput" {
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input_json, .{});
     defer parsed.deinit();
 
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
 
     try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
@@ -1845,7 +1955,7 @@ test "compaction with malformed envelope is silently skipped" {
     for (inputs) |body| {
         const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
         defer parsed.deinit();
-        var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{});
+        var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
         defer pi.deinit();
         try testing.expectEqual(@as(usize, 0), pi.messages.items.len);
     }
@@ -1868,7 +1978,7 @@ test "parseToolChoice none drops tools, required emits instruction" {
     }
 }
 
-fn makeTestStored(gpa: std.mem.Allocator, id: []const u8) !*StoredResponse {
+pub fn makeTestStored(gpa: std.mem.Allocator, id: []const u8) !*StoredResponse {
     const sr = try gpa.create(StoredResponse);
     var arena = std.heap.ArenaAllocator.init(gpa);
     sr.* = .{
@@ -1964,7 +2074,7 @@ test "reasoning replay: parallel calls match the Qwen template" {
         \\ {"role":"user","content":"continue"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     const calls = [_]chat_mod.ToolCall{
         .{ .id = "c1", .name = "lookup", .arguments = "{\"id\":1}" },
@@ -1995,7 +2105,7 @@ test "reasoning replay: reasoning-only history stays before the next user" {
         \\ {"role":"assistant","content":"answer"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     const expected = [_]chat_mod.Message{
         .{ .role = "user", .content = "first" },
@@ -2025,7 +2135,7 @@ test "reasoning replay: an opaque or malformed reasoning item is dropped, the re
         defer a.free(json);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
         defer parsed.deinit();
-        var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+        var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
         defer pi.deinit();
         try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
         try testing.expectEqualStrings("hello", pi.messages.items[1].content);
@@ -2042,7 +2152,7 @@ test "reasoning replay: emitted plaintext round trips without changing bytes" {
     try buffer.append(a, ']');
     const parsed = try std.json.parseFromSlice(std.json.Value, a, buffer.items, .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 1), pi.messages.items.len);
     try testing.expectEqualStrings("line one\nline \"two\"\n", pi.messages.items[0].reasoning_content.?);
@@ -2055,7 +2165,7 @@ test "reasoning replay: native history null content retains plaintext summary" {
         \\ {"role":"assistant","content":"answer"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 1), pi.messages.items.len);
     try testing.expectEqualStrings("native retained thought", pi.messages.items[0].reasoning_content.?);
@@ -2069,7 +2179,7 @@ test "reasoning replay: explicit plaintext content takes precedence over summary
         \\ {"role":"assistant","content":"answer"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 1), pi.messages.items.len);
     try testing.expectEqualStrings("full reasoning", pi.messages.items[0].reasoning_content.?);
@@ -2088,7 +2198,7 @@ test "reasoning replay: empty and consecutive reasoning never cross a boundary" 
         \\ {"role":"assistant","content":"final"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 6), pi.messages.items.len);
     try testing.expectEqualStrings("", pi.messages.items[1].reasoning_content.?);
@@ -2138,4 +2248,114 @@ test "makeId: 144-bit CSPRNG body as base64url, no clock or counter" {
         run = if (c >= '0' and c <= '9') run + 1 else 0;
         try testing.expect(run < 13);
     }
+}
+
+test "custom apply_patch is offered and replayed as a string input" {
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"tools":[{"type":"custom","name":"apply_patch","description":"Edit files"}],
+        \\ "input":[{"type":"custom_tool_call","name":"apply_patch","call_id":"c","input":"a\nb"},
+        \\          {"type":"custom_tool_call_output","call_id":"c","output":"ok"}]}
+    , .{});
+    defer parsed.deinit();
+    const tools = try buildToolsJson(a, parsed.value.object.get("tools").?.array, null);
+    defer a.free(tools);
+    const defs = try std.json.parseFromSlice(std.json.Value, a, tools, .{});
+    defer defs.deinit();
+    try testing.expectEqual(1, defs.value.array.items.len);
+    const def = defs.value.array.items[0].object.get("function").?.object;
+    try testing.expectEqualStrings("apply_patch", def.get("name").?.string);
+    try testing.expect(def.get("parameters").?.object.get("properties").?.object.contains("input"));
+    const input = parsed.value.object.get("input").?;
+    var pi = try parseInput(a, input, null, null, null, null, .{}, "\n");
+    defer pi.deinit();
+    try testing.expectEqual(2, pi.messages.items.len);
+    try testing.expectEqualStrings("{\"input\":\"a\\nb\"}", pi.messages.items[0].tool_calls.?[0].arguments);
+    try testing.expectEqualStrings("c", pi.messages.items[1].tool_call_id.?);
+    try testing.expectEqualStrings("ok", pi.messages.items[1].content);
+}
+
+test "custom apply_patch does not shadow a function or a namespace member" {
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":"custom","name":"apply_patch"},{"type":"function","name":"apply_patch","parameters":{"type":"object","properties":{"diff":{"type":"string"}}}},{"type":"custom","name":"unrelated"}]
+    , .{});
+    defer parsed.deinit();
+    var aliases = NamespaceAliases.init(a);
+    defer freeNamespaceAliases(a, &aliases);
+    const tools = try buildToolsJson(a, parsed.value.array, &aliases);
+    defer a.free(tools);
+    try testing.expect(!aliases.custom_patch);
+    const defs = try std.json.parseFromSlice(std.json.Value, a, tools, .{});
+    defer defs.deinit();
+    try testing.expectEqual(1, defs.value.array.items.len);
+    try testing.expect(defs.value.array.items[0].object.get("function").?.object.get("parameters").?.object.get("properties").?.object.contains("diff"));
+    const ns = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":"namespace","name":"demo","tools":[{"type":"function","name":"apply_patch"}]},{"type":"custom","name":"apply_patch"}]
+    , .{});
+    defer ns.deinit();
+    const names = try buildToolsJson(a, ns.value.array, &aliases);
+    defer a.free(names);
+    try testing.expect(aliases.custom_patch);
+    try testing.expect(splitNamespaceToolName(&aliases, "apply_patch") == null);
+    try testing.expectEqualStrings("demo", splitNamespaceToolName(&aliases, "demo__apply_patch").?.namespace);
+}
+
+test "required tool choice never forces a namespace container as a function" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\[{"type":"namespace","name":"mcp__demo__","tools":[{"type":"function","name":"get_weather"}]}]
+    , .{});
+    defer parsed.deinit();
+    const tc = try parseToolChoice(testing.allocator, .{ .string = "required" }, parsed.value);
+    defer if (tc.instruction) |ins| testing.allocator.free(ins);
+    try testing.expect(tc.forced.? == .any);
+}
+
+test "custom apply_patch keeps only paired results across turns" {
+    const a = testing.allocator;
+    const history = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":"custom_tool_call","name":"other","call_id":"x","input":"other"},
+        \\ {"type":"custom_tool_call","name":"apply_patch","call_id":"p","input":"patch"},
+        \\ {"type":"custom_tool_call_output","call_id":"x","output":"unrelated"}]
+    , .{});
+    defer history.deinit();
+    var first = try parseInput(a, history.value, null, null, null, null, .{}, "\n");
+    defer first.deinit();
+    try testing.expectEqual(1, first.messages.items.len);
+    try testing.expect(!first.has_current_tool_output);
+    const next = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"type":"custom_tool_call_output","call_id":"missing","output":"orphan"},
+        \\ {"type":"custom_tool_call_output","call_id":"p","output":"applied"}]
+    , .{});
+    defer next.deinit();
+    var second = try parseInput(a, next.value, null, first.messages.items, null, null, .{}, "\n");
+    defer second.deinit();
+    try testing.expectEqual(2, second.messages.items.len);
+    try testing.expect(second.has_current_tool_output);
+    try testing.expectEqualStrings("applied", second.messages.items[1].content);
+}
+
+test "parseInput: a turn's message and parallel calls are one assistant turn" {
+    const a = testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\[{"role":"user","content":"compare"},
+        \\ {"role":"assistant","content":[{"type":"output_text","text":"checking both"}]},
+        \\ {"type":"function_call","call_id":"c1","name":"lookup","arguments":"{\"id\":1}"},
+        \\ {"type":"function_call","call_id":"c2","name":"lookup","arguments":"{\"id\":2}"},
+        \\ {"type":"function_call_output","call_id":"c1","output":"first"},
+        \\ {"type":"function_call_output","call_id":"c2","output":"second"},
+        \\ {"type":"function_call","call_id":"c3","name":"lookup","arguments":"{}"},
+        \\ {"type":"function_call","call_id":"c4","name":"lookup","arguments":"{}"}]
+    , .{});
+    defer parsed.deinit();
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
+    defer pi.deinit();
+    const roles = [_][]const u8{ "user", "assistant", "tool", "tool", "assistant" };
+    try testing.expectEqual(roles.len, pi.messages.items.len);
+    for (roles, pi.messages.items) |role, m| try testing.expectEqualStrings(role, m.role);
+    const turn = pi.messages.items[1];
+    try testing.expectEqualStrings("checking both", turn.content);
+    try testing.expectEqual(@as(usize, 2), turn.tool_calls.?.len);
+    try testing.expectEqualStrings("c2", turn.tool_calls.?[1].id);
+    try testing.expectEqual(@as(usize, 2), pi.messages.items[4].tool_calls.?.len);
 }

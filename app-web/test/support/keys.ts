@@ -50,13 +50,18 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
-/** Every marked key in app source (the dictionary itself and tests excluded). */
+/** Every marked key in app source (the dictionary itself and tests excluded), plus route descriptions generated from `src/host/http/routes.zig`. */
 export function appKeys(root: string): Map<string, string> {
   const keys = new Map<string, string>();
   for (const file of sourceFiles(root)) {
     if (file.endsWith("zh-hans.ts")) continue;
     const found = file.endsWith(".svelte") ? svelteKeys(readFileSync(file, "utf8")) : file.endsWith(".ts") ? typescriptKeys(readFileSync(file, "utf8"), file) : [];
     for (const key of found) if (!keys.has(key)) keys.set(key, file);
+  }
+  const routesFile = join(root, "lib/core/routes.json");
+  const routes = JSON.parse(readFileSync(routesFile, "utf8")) as Array<{ description: string }>;
+  for (const r of routes) {
+    if (!keys.has(r.description)) keys.set(r.description, routesFile);
   }
   return keys;
 }

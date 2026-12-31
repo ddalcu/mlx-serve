@@ -43,6 +43,8 @@ pub const log = @import("sdk/util/log.zig");
 pub const startup_work = @import("sdk/util/startup_work.zig");
 /// The op scope over mlx-c (`mlx/scope.zig`): a forward's intermediates kept in the scope and freed together.
 pub const mlx_scope = @import("mlx/scope.zig");
+/// Compiled kernels kept by config (`mlx/kernel_cache.zig`): one build per shape a plugin's own kernel serves.
+pub const mlx_kernel_cache = @import("mlx/kernel_cache.zig");
 /// What the machine has and how loaded it is (`sdk/util/system.zig`): memory, memory pressure, CPU and GPU load, GPU
 /// cores.
 pub const system = @import("sdk/util/system.zig");
@@ -58,6 +60,13 @@ pub const streamed = @import("sdk/weights/streamed.zig");
 /// Register a quant layout of your own (`foreign.register`) so the blocks' `qmatmul` and expert matmul read it.
 pub const foreign = @import("sdk/quant/foreign.zig");
 
+/// The rotated-basis (Hadamard) runtime for packs whose codes live in a rotated basis (Prism-style): the
+/// `hadamard_block` Metal butterfly (`transform`), the per-weight signs `Registry`, and `kernelBlock`.
+/// A pack ships `<linear>.signs` beside the weight; the plugin rotates linear inputs with `transform`
+/// (one launch per shared input) and quantizes rotated rows offline. Exported here, not via `sdk`,
+/// because the transform is MLX-backed and `sdk/root.zig` must stay MLX-free for `config.zig` imports.
+pub const hadamard = @import("sdk/quant/hadamard/rht.zig");
+
 /// The language-model bases' blocks a model plugin's own forward composes (`sdk/bases/blocks/`: the routed MLP, the
 /// gated-delta layer and its conv and state, the compiled-graph helpers), the bases' eval cadence (`run`), and the
 /// KDA-hybrid base (`kda_hybrid`: GLM-5.3-Flash's and Ling 3.0's trunk, KDA layer, slots and table glue).
@@ -68,6 +77,8 @@ pub const bases = struct {
     /// Another model plugin's trunk run by this plugin (`Trunk.parseVia`: the host's table for the pack).
     pub const trunk = @import("sdk/bases/trunk.zig");
     pub const kda_hybrid = @import("sdk/bases/kda_hybrid/kda_hybrid.zig");
+    /// A tensor rank's cuts and the sums that join them (`Tp.fromLoadCtx`).
+    pub const tp = @import("sdk/bases/tp.zig");
     pub const blocks = struct {
         pub const compiled = @import("sdk/bases/blocks/compiled.zig");
         pub const conv1d = @import("sdk/bases/blocks/conv1d.zig");
@@ -82,8 +93,9 @@ pub const bases = struct {
         pub const sliding = @import("sdk/bases/blocks/sliding.zig");
     };
 };
-/// The prompt pass's memory bill a model plugin reports in `Bill.prefill_bytes`.
+/// Media load estimates and the prompt pass's memory bill a model plugin reports in `Bill.prefill_bytes`.
 pub const bill = struct {
+    pub const media = @import("sdk/media/bill.zig");
     pub const prefill = @import("sdk/bill/prefill.zig");
 };
 /// A model plugin's side of an outside quant plugin's pack: its stored projections, resident experts and the bank's fit.
@@ -106,6 +118,7 @@ pub const quant = struct {
     pub const params = @import("sdk/quant/params.zig");
     /// The weight layouts (`Weight.layout`).
     pub const layout = @import("sdk/quant/layout.zig");
+    pub const fp4 = @import("sdk/quant/fp4.zig");
     pub const outside = @import("sdk/quant/outside.zig");
     pub const gguf = struct {
         pub const root = @import("sdk/quant/gguf/root.zig");
@@ -117,6 +130,7 @@ pub const quant = struct {
     };
 };
 pub const weights = struct {
+    pub const pack_index = @import("sdk/weights/pack_index.zig");
     pub const resident = @import("sdk/weights/resident.zig");
     pub const load = @import("sdk/weights/load.zig");
     pub const lora = @import("sdk/weights/lora.zig");
@@ -129,6 +143,10 @@ pub const config = struct {
     pub const rope_scaling = @import("sdk/config/rope_scaling.zig");
     pub const sliding_ring = @import("sdk/config/sliding_ring.zig");
 };
+pub const decision = struct {
+    pub const json = @import("sdk/decision/json.zig");
+    pub const trunk = @import("sdk/decision/trunk.zig");
+};
 pub const tokenizer = @import("sdk/tokenizer/tokenizer.zig");
 pub const spec = struct {
     pub const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
@@ -136,7 +154,9 @@ pub const spec = struct {
     pub const rounds = @import("sdk/spec/rounds.zig");
 };
 pub const vision = struct {
+    pub const mrope = @import("sdk/vision/mrope.zig");
     pub const qwen_vision = @import("sdk/vision/qwen_vision.zig");
+    pub const splice = @import("sdk/vision/splice.zig");
 };
 /// The kernel contract (`sdk/testing/kernel_contract/REGISTERING.md`): a plugin registers its own kernels' specs and runs
 /// the gates in its own test step.
@@ -144,6 +164,12 @@ pub const testing = struct {
     pub const kernel_contract = @import("sdk/testing/kernel_contract/root.zig");
     /// The reference comparisons the blocks' and plugins' parity tests share.
     pub const parity = @import("sdk/testing/parity.zig");
+    /// Every rank of a tensor group in one process (`MockGroup`), for a plugin that cuts its model across one.
+    pub const tensor_group = @import("sdk/bases/tp_test.zig");
+    /// A pack staged and loaded through a plugin's own table (`Loaded`, `Pack`), and the caches a test hands it.
+    pub const conformance = @import("sdk/testing/conformance.zig");
+    pub const cache_ops = @import("sdk/kv/cache_ops.zig");
+    pub const kv_cache = @import("sdk/kv/cache.zig");
     /// A pack's `config.json` through a plugin's own parse, for a test that runs a module on a pack from disk.
     pub const pack_config = @import("sdk/testing/pack_config.zig");
 };
@@ -228,6 +254,7 @@ pub const blocks = struct {
         pub const gates = @import("sdk/blocks/attention/gates.zig");
         pub const kv_quant = @import("sdk/blocks/attention/kv_quant.zig");
         pub const kv_quant_attn = @import("sdk/blocks/attention/kv_quant_attn.zig");
+        pub const kv_quant_sym8_attn = @import("sdk/blocks/attention/kv_quant_sym8_attn.zig");
         pub const kv_view = @import("sdk/blocks/attention/kv_view.zig");
         pub const lane_attn = @import("sdk/blocks/attention/lane_attn.zig");
         pub const masks = @import("sdk/blocks/attention/masks.zig");

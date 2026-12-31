@@ -55,4 +55,15 @@ final class VoiceCloneModelResolutionTests: XCTestCase {
         XCTAssertFalse(none)
         XCTAssertTrue(some)
     }
+
+    func testOnlyKnownCloningFamiliesCanServeDiscoveredPacks() {
+        let plain = AudioModelPreset.customSpeech(id: "ext/plain-tts")
+        for family in [AudioModelPreset.qwen3TTS06B8bit, .mingTTS8bit] {
+            let custom = family.asCustom(id: "local/converted")
+            let selected = VoiceCloneMenuModel.resolvedCloneModel(
+                configured: plain, customs: [plain, .supertonic, custom],
+                isDownloaded: { [plain.id, AudioModelPreset.supertonic.id, custom.id].contains($0.id) })
+            XCTAssertEqual(selected?.id, custom.id)
+        }
+    }
 }

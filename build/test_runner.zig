@@ -61,6 +61,7 @@ fn belongsToSuite(name: []const u8, media_plugins: []const u8) Suite {
         std.mem.startsWith(u8, name, "sdk.media.") or
         std.mem.startsWith(u8, name, "sdk.mesh.") or
         std.mem.startsWith(u8, name, "sdk.decision.") or
+        std.mem.startsWith(u8, name, "sdk.vision.dinov2.") or
         std.mem.startsWith(u8, name, "sdk.vision.dinov3.") or
         std.mem.startsWith(u8, name, "sdk.bases.dit.") or
         std.mem.startsWith(u8, name, "sdk.blocks.dit.linear.") or

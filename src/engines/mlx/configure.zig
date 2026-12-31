@@ -83,9 +83,9 @@ pub fn clusterJson(gpa: std.mem.Allocator) ?[]u8 {
 
 /// The launch flags that set the engine's own globals.
 pub fn apply(f: *const host.Flags) void {
-    scheduler_mod.no_vision_global = f.no_vision;
+    scheduler_mod.globals().no_vision = f.no_vision;
     sleep_inhibit.setEnabled(f.prevent_sleep);
-    scheduler_mod.skip_mem_preflight = f.skip_mem_preflight;
+    scheduler_mod.globals().skip_mem_preflight = f.skip_mem_preflight;
     ple_gpu_mod.pleGpu().mode = switch (f.ple_gpu) {
         .auto => ple_gpu_mod.Mode.auto,
         .on => ple_gpu_mod.Mode.on,
@@ -116,6 +116,8 @@ test "configure: the n-gram gather follows the launch choice both ways and defau
     try testing.expectEqual(host.PleGpuChoice.auto, (host.Flags{}).ple_gpu);
     const was = ple_gpu_mod.pleGpu().mode;
     defer ple_gpu_mod.pleGpu().mode = was;
+    const cli = generate_mod.prefillCli().*;
+    defer generate_mod.prefillCli().* = cli; // `apply` writes CUDA's chunk cap into it
     ple_gpu_mod.pleGpu().mode = .off;
     apply(&host.Flags{});
     try testing.expectEqual(ple_gpu_mod.Mode.auto, ple_gpu_mod.pleGpu().mode);

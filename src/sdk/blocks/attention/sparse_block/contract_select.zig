@@ -20,6 +20,8 @@ const SENTINEL: i32 = std.math.maxInt(i32);
 const G: usize = @intCast(select.QSA_SELECT_SPLIT_G);
 /// Flash Next's block budget: 2048 keys at ratio 4.
 const KB = 512;
+/// NemoChonk's `dsa_topk`.
+const DSA_K = 2048;
 /// The slice kernel's threadgroup (the wrapper's unforced width).
 const SLICE_TG = 512;
 
@@ -75,7 +77,7 @@ const Select = struct {
         const k: c_int = @intCast(shape.k);
         const nax = naxAvailable();
         const tg: c_int = switch (self.mode) {
-            .single => select.qsaSelectTgForSheet(rows, nb, nax),
+            .single => select.qsaSelectTgForSheet(rows, nb, k, nax),
             .local => SLICE_TG,
             .merge => select.QSA_SELECT_TG_DEFAULT,
         };
@@ -85,7 +87,7 @@ const Select = struct {
         g.int("TGS", tg);
         g.int("K", k);
         g.int("DIGITS", select.qsaSelectDigitBits(rows));
-        g.int("COMPACT", if (self.mode == .single) select.qsaSelectCompactFor(rows, nb, nax) else 0);
+        g.int("COMPACT", if (self.mode == .single) select.qsaSelectCompactFor(rows, nb, k, nax) else 0);
         return g;
     }
 
@@ -233,7 +235,8 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{ .size = 16 }, .{ .size = 1024, .min = KB + 1 }, .{ .size = KB } },
         // Decode just past the budget and below the split floor, a verify step, standard 11-bit
         // prefill (COMPACT=0), and long-context prefill (nb >= 40960, COMPACT=1 at both 512 and 256 threads).
-        .served = &.{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 1, .n = 20000, .k = KB }, .{ .rows = 8, .n = 4096, .k = KB }, .{ .rows = 8, .n = 28604, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 256, .n = 40960, .k = KB }, .{ .rows = 1024, .n = 40960, .k = KB } },
+        // Then, at NemoChonk's K, a prompt's last rows and a full tile: 1024, 512 and 256 threads.
+        .served = &.{ .{ .rows = 1, .n = 700, .k = KB }, .{ .rows = 1, .n = 20000, .k = KB }, .{ .rows = 8, .n = 4096, .k = KB }, .{ .rows = 8, .n = 28604, .k = KB }, .{ .rows = 64, .n = 2048, .k = KB }, .{ .rows = 256, .n = 40960, .k = KB }, .{ .rows = 1024, .n = 40960, .k = KB }, .{ .rows = 32, .n = 9001, .k = DSA_K }, .{ .rows = 64, .n = 24576, .k = DSA_K }, .{ .rows = 512, .n = 24576, .k = DSA_K } },
     }, null);
     // The split pair at decode widths past `QSA_SELECT_SPLIT_MIN_NB`.
     const split: []const Shape = &.{ .{ .rows = 1, .n = 24576, .k = KB }, .{ .rows = 15, .n = 65536, .k = KB } };

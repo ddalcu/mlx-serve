@@ -37,6 +37,7 @@ const parseCtrlToolCalls = @import("ctrl_tags.zig").parseCtrlToolCalls;
 const parseMistralToolCalls = @import("mistral_args.zig").parseMistralToolCalls;
 const findNextTopLevelMistralOpen = @import("mistral_args.zig").findNextTopLevelMistralOpen;
 const CTRL_TOOL_OPEN = @import("../reasoning/think_tags.zig").CTRL_TOOL_OPEN;
+const namedInSentence = @import("markup_trim.zig").namedInSentence;
 const FUNCTION_CALLS_TAG = @import("invoke.zig").FUNCTION_CALLS_TAG;
 
 fn hasOpenerBefore(haystack: []const u8, limit: ?usize, needles: []const []const u8) bool {
@@ -135,6 +136,11 @@ fn parseNonMistralTagDialects(
         // `<toolkit>` or `<toolbar>`; advance past `<tool` and keep scanning.
         const next = effective_text[after_tool];
         if (next != '>' and next != ' ' and next != '\t' and next != '\n' and next != '_' and next != '|') {
+            search_pos = after_tool;
+            continue;
+        }
+        // A tag a sentence only names heads no call.
+        if (namedInSentence(effective_text[search_pos + rel ..])) {
             search_pos = after_tool;
             continue;
         }
@@ -540,14 +546,33 @@ fn parseNonMistralTagDialects(
     }
 }
 
-/// Parse tool calls from model output text.
+/// Whether `head` leaves the object after it inside a sentence. A call starts its
+/// line or is glued to a marker (`<|python_tag|>{`), never after a space or a quote.
+fn midSentence(head: []const u8) bool {
+    const line_at = if (std.mem.lastIndexOfScalar(u8, head, '\n')) |nl| nl + 1 else 0;
+    const lead = std.mem.trimEnd(u8, std.mem.trimStart(u8, head[line_at..], " \t\r[`"), "[");
+    return lead.len > 0 and std.mem.indexOfScalar(u8, " \t`\"'", lead[lead.len - 1]) != null;
+}
+
+/// Parse tool calls from model output text, stripping a leading think block if present.
 pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
+    return parseToolCallsInner(allocator, text, true);
+}
+
+/// Parse tool calls from post-think content whose reasoning block was already stripped.
+pub fn parseToolCallsFromContent(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
+    return parseToolCallsInner(allocator, text, false);
+}
+
+fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_think: bool) !?[]ParsedToolCall {
     // Strip thinking blocks if present
     var effective_text = text;
-    if (indexOfChannelCloseTag(text, 0)) |end| {
-        effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
-    } else if (indexOfThinkCloseTag(text, 0)) |close| {
-        effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+    if (strip_think) {
+        if (indexOfChannelCloseTag(text, 0)) |end| {
+            effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
+        } else if (indexOfThinkCloseTag(text, 0)) |close| {
+            effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+        }
     }
 
     var calls = std.ArrayList(ParsedToolCall).empty;
@@ -603,7 +628,7 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
             }
         }
         if (calls.items.len == 0) {
-            if (std.mem.indexOf(u8, trimmed, "{")) |brace_pos| {
+            if (std.mem.indexOf(u8, trimmed, "{")) |brace_pos| if (!midSentence(trimmed[0..brace_pos])) {
                 const json_start = trimmed[brace_pos..];
                 // Snap the first balanced object so trailing garbage can't poison
                 // the parse — models without a trained tool format (Gemma 3) emit
@@ -612,7 +637,7 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
                 if (tryParseJsonToolCall(allocator, json_body)) |tc| {
                     try calls.append(allocator, tc);
                 }
-            }
+            };
         }
         // Everything appended in this block was inferred from BARE JSON — no
         // tag syntax anywhere. Mark provenance so the request chokepoint
@@ -852,7 +877,7 @@ test "parseToolCalls marks raw-JSON fallback calls as inferred, tag calls as exp
     }
     // Bare raw-JSON object → inferred (flat shape included).
     {
-        const calls = (try parseToolCalls(allocator, "prefix text {\"name\": \"George Washington\", \"num\": 1, \"party\": \"None\"} suffix")).?;
+        const calls = (try parseToolCalls(allocator, "prefix text\n{\"name\": \"George Washington\", \"num\": 1, \"party\": \"None\"} suffix")).?;
         defer {
             for (calls) |tc| {
                 allocator.free(tc.name);
@@ -1506,5 +1531,25 @@ test "parseToolCalls: a Gemma <channel|> inside a hermes parameter value is payl
         try testing.expectEqual(@as(usize, 1), calls.len);
         try testing.expectEqualStrings("Edit", calls[0].name);
         try testing.expect(std.mem.indexOf(u8, calls[0].arguments, "<channel|>") != null);
+    }
+}
+
+test "parseToolCallsFromContent: literal </think> or <channel|> after a tool call does not drop the call" {
+    const allocator = testing.allocator;
+    const call = "<tool_call>\n<function=Read>\n<parameter=path>\nAGENTS.md\n</parameter>\n</function>\n</tool_call>";
+    for ([_][]const u8{
+        call ++ "\nCloses with </think>.",
+        call ++ "\nGemma closes with <channel|>.",
+    }) |text| {
+        const calls = (try parseToolCallsFromContent(allocator, text)) orelse return error.ExpectedToolCall;
+        defer {
+            for (calls) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(calls);
+        }
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("Read", calls[0].name);
     }
 }

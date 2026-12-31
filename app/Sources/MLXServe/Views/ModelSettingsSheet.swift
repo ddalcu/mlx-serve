@@ -11,12 +11,13 @@ struct ModelSettingsRequest: Identifiable {
 /// Per-model context / KV quant / MTP (issue #269). Writes the server's
 /// `model-settings.json`, then applies it per `ModelSettingsApply.plan`.
 enum ModelSettingsApply {
-    enum Plan { case saveOnly, reload, restart }
+    enum Plan { case saveOnly, refresh, reload, restart }
 
     /// The startup model restarts the server: a hot unload + load re-bills
     /// it under `--max-resident-mem`, which the launch load never paid.
-    static func plan(serverRunning: Bool, loaded: Bool, isStartupModel: Bool) -> Plan {
-        guard serverRunning, loaded else { return .saveOnly }
+    static func plan(serverRunning: Bool, loaded: Bool, isStartupModel: Bool, glpChanged: Bool = false) -> Plan {
+        guard serverRunning else { return .saveOnly }
+        guard loaded else { return glpChanged ? .refresh : .saveOnly }
         return isStartupModel ? .restart : .reload
     }
 
@@ -30,7 +31,10 @@ enum ModelSettingsApply {
     /// The running server's row for the model at `path` (its id is the path's org/repo tail, or `name` when `path`
     /// resolved a symlink whose target folder has another basename).
     static func row(for path: String, name: String? = nil, in models: [ModelInfo]) -> ModelInfo? {
-        models.first { path.hasSuffix("/" + $0.name) || $0.name == path || (name != nil && $0.name == name) }
+        // `NSString` path calls return UTF-16 strings, several times slower to compare.
+        var path = path
+        path.makeContiguousUTF8()
+        return models.first { path.hasSuffix("/" + $0.name) || $0.name == path || (name != nil && $0.name == name) }
     }
 
     /// The engine picker's choices: Automatic ("") and what the server says can
@@ -48,6 +52,8 @@ enum ModelSettingsApply {
         case "mlx": return "MLX (GPU)"
         case "ane": return "Neural Engine"
         case "llama": return "llama.cpp"
+        case "splash": return "Splash (Metal 4)"
+        case "sushi": return "Sushi"
         default: return engine
         }
     }
@@ -68,10 +74,52 @@ enum ModelSettingsApply {
         modelType == "inkling2_loop"
     }
 
-    /// Whether the MLX-only rows (KV cache, expert streaming, speculation, prefill, config overrides, GLP) apply:
-    /// not on a GGUF's engines, nor on Sushi, which takes only the context, template and sampling.
+    /// Whether the MLX-only rows (KV cache, expert streaming, prefill, config overrides, GLP) apply:
+    /// not on a GGUF's engines, nor on Sushi or Splash, which manage their own KV and speculation.
     static func mlxRows(isGguf: Bool, engine: ServerEngine?, isStq: Bool) -> Bool {
-        !isGguf && (engine.map { $0 != .sushi } ?? !isStq)
+        !isGguf && (engine.map { $0 != .sushi && $0 != .splash } ?? !isStq)
+    }
+
+    /// GGUF settings use the file key, but automatic drafter discovery runs in the registered folder.
+    static func speculationDirectory(for path: String, local: LocalModel?, live: ModelInfo?, models: [LocalModel],
+                                     settings: ModelSettingsFile, engineChoice: String?) -> String? {
+        guard local?.kind != .drafter else { return nil }
+        if !path.hasSuffix(".gguf"), local?.quantFile == nil {
+            return mlxRows(isGguf: false, engine: live?.engine, isStq: local?.isStq == true) ? path : nil
+        }
+        // An unloaded server row reports what MLX can claim, before a forced embedded engine takes precedence.
+        guard live?.engine == .mlxGguf, engineChoice == nil || engineChoice == "mlx",
+              let local, local.name == live?.name, GgufQuant.shardCount(forName: (path as NSString).lastPathComponent) == nil,
+              !models.contains(where: { $0.name == local.name && $0.path != path })
+        else { return nil }
+        let dir = (path as NSString).deletingLastPathComponent
+        // lookupPack prefers the folder's entry over the file, so a shadowed edit would have no effect.
+        return settings.override(for: dir) == nil ? dir : nil
+    }
+
+    /// The live row or the requested engine can change while the settings sheet is open.
+    static func socketEdit(_ socket: DrafterSocket, initial: DrafterSocket, isGguf: Bool, directory: String?) -> DrafterSocket? {
+        guard socket != initial, !isGguf || directory != nil else { return nil }
+        return socket
+    }
+
+    static func writeSocket(_ socket: DrafterSocket, into o: inout ModelOverride, isGguf: Bool, gemPath: String?) {
+        let mtp = o.mtp
+        socket.write(into: &o, gemPath: gemPath)
+        if isGguf { o.mtp = mtp }
+    }
+
+    /// What the server actually loaded, and whether drafts are byte-exact.
+    static func speculationStatus(_ live: ModelInfo?) -> String? {
+        guard let live, live.loaded else { return nil }
+        let exact = live.specExact.map { $0 ? ", byte-exact" : ", not byte-exact" } ?? ""
+        if live.drafterLoaded {
+            let name = live.drafterPath.map { ($0 as NSString).lastPathComponent } ?? ""
+            let suffix = name.isEmpty || name == DrafterGems.packFolder ? "" : " \(name)"
+            return "Loaded: drafter\(suffix)\(exact)"
+        }
+        if live.mtpLoaded { return "Loaded: MTP head\(exact)" }
+        return "Loaded without speculation"
     }
 
     /// The packs whose plugin declares `Caps.glp` (`qwen4_exp` and `deepseek_v41`).
@@ -97,6 +145,7 @@ struct ModelSettingsSheet: View {
     @State private var addingCustom = false
     @State private var customKey = ""
     @State private var customValue = ""
+    @State private var showGenerationDefaults = false
     /// The `config_overrides` box, as typed; `override.configOverrides` only takes it while it is valid.
     @State private var configText = ""
     @State private var busy = false
@@ -106,18 +155,23 @@ struct ModelSettingsSheet: View {
     @State private var socket: DrafterSocket = .automatic
     @State private var initialSocket: DrafterSocket = .automatic
     @State private var modelGB: Double = 0
-    /// The pack's own drafter folder, read once (`DrafterGems.packDrafterFolder`).
+    /// The pack's drafter folder follows the eligible model directory.
     @State private var packDrafter: String?
 
     private var live: ModelInfo? {
         ModelSettingsApply.row(for: request.path, name: local?.name, in: server.allModels)
     }
 
+    private var socketEdit: DrafterSocket? {
+        ModelSettingsApply.socketEdit(socket, initial: initialSocket, isGguf: isGguf, directory: speculationDir)
+    }
+
     private var plan: ModelSettingsApply.Plan {
-        if !override.changesLoad(from: initialOverride) && socket == initialSocket { return .saveOnly }
+        if !override.changesLoad(from: initialOverride) && socketEdit == nil { return .saveOnly }
         return ModelSettingsApply.plan(serverRunning: server.status == .running,
                                 loaded: live?.loaded ?? false,
-                                isStartupModel: server.currentModelPath == request.path)
+                                isStartupModel: server.currentModelPath == request.path,
+                                glpChanged: override.glpPath != initialOverride.glpPath || override.glpEnabled != initialOverride.glpEnabled)
     }
 
     /// Why the typed alias cannot be saved, if it cannot.
@@ -127,7 +181,7 @@ struct ModelSettingsSheet: View {
         if let other = settingsFile.pathUsingAlias(a, except: request.path) {
             return "\"\(a)\" is already the alias of \((other as NSString).lastPathComponent)."
         }
-        if server.allModels.contains(where: { $0.name == a && $0.name != live?.name }) {
+        if server.allModels.contains(where: { $0.glpID == a || ($0.name == a && $0.name != live?.name) }) {
             return "\"\(a)\" is already the id of another model."
         }
         return nil
@@ -158,6 +212,11 @@ struct ModelSettingsSheet: View {
         ModelSettingsApply.mlxRows(isGguf: isGguf, engine: live?.engine, isStq: local?.isStq == true)
     }
 
+    private var speculationDir: String? {
+        ModelSettingsApply.speculationDirectory(for: request.path, local: local, live: live, models: appState.localModels,
+                                                 settings: settingsFile, engineChoice: override.engineChoice)
+    }
+
     private var engineChoices: [String] {
         ModelSettingsApply.engineChoices(engines: live?.engines ?? [], stored: override.engineChoice)
     }
@@ -167,10 +226,10 @@ struct ModelSettingsSheet: View {
     private var hasQwen4Prefill: Bool {
         mlxRows && local?.supportsQwen4Prefill == true && AnePrefillAdvice.liveIsM5Family
     }
-    private var hasInt8PrefillRoute: Bool { ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
+    private var hasInt8PrefillRoute: Bool { mlxRows && ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
-    private var hasLoopCdRoute: Bool { ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
+    private var hasLoopCdRoute: Bool { mlxRows && ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
 
     /// An engine beside MLX applies no GLP vector and refuses the load that arms one.
     private var hasGlp: Bool { mlxRows && ModelSettingsApply.hasGlpRoute(modelType: modelType) }
@@ -182,7 +241,7 @@ struct ModelSettingsSheet: View {
     }
 
     private var rows: (mtp: Bool, acceptance: Bool) {
-        if !mlxRows { return (false, false) }
+        if !mlxRows || local?.kind == .drafter { return (false, false) }
         return ModelSettingsApply.mtpRows(available: mtpAvailable, mtp: override.mtp, dflash: bindsDflash)
     }
 
@@ -194,28 +253,20 @@ struct ModelSettingsSheet: View {
         appState.localModels.first { $0.path == request.path }?.name ?? (request.path as NSString).lastPathComponent
     }
 
-
-    /// What the server actually loaded, and whether drafts are byte-exact.
-    private var specLine: String? {
-        guard let live, live.loaded else { return nil }
-        let exact = live.specExact.map { $0 ? ", byte-exact" : ", not byte-exact" } ?? ""
-        if live.drafterLoaded { return "Loaded: drafter \((live.drafterPath.map { ($0 as NSString).lastPathComponent }) ?? "")\(exact)" }
-        if live.mtpLoaded { return "Loaded: MTP head\(exact)" }
-        return "Loaded without speculation"
-    }
+    private var specLine: String? { ModelSettingsApply.speculationStatus(live) }
 
     private var formHeight: CGFloat {
         var n = mlxRows ? 3 : 2
         if hasInt8PrefillRoute || hasQwen4Prefill { n += 1 }
         if hasLoopCdRoute { n += 1 }
         if !engineChoices.isEmpty { n += 1 }
-        if mlxRows { n += 2 + (specLine == nil ? 0 : 1) }
+        if speculationDir != nil { n += 2 + (specLine == nil ? 0 : 1) }
         if rows.acceptance { n += 2 }
         if live?.loaded == true { n += 1 }
         if mlxRows { n += 2 } // the config_overrides box and its explainer
         if !isGguf { n += 2 + override.templateKwargs.count + (addingCustom ? 1 : 0) }
         if hasGlp { n += 3 }
-        return min(650, CGFloat(44 * n + 50 + 10 * 72))
+        return min(650, CGFloat(44 * n + 50 + (showGenerationDefaults ? 10 * 72 : 44)))
     }
 
     @ViewBuilder
@@ -283,7 +334,7 @@ struct ModelSettingsSheet: View {
 
     private var footnote: String {
         switch plan {
-        case .saveOnly: return "Generation defaults apply to the next request. Load settings apply when the model loads."
+        case .saveOnly, .refresh: return "Generation defaults apply to the next request. Load settings apply when the model loads."
         case .reload: return "Applied when the model loads; the resident model is reloaded now."
         case .restart: return "Applied when the model loads; the server is restarted now."
         }
@@ -380,9 +431,9 @@ struct ModelSettingsSheet: View {
                 if let expertPlan {
                     ExpertStreamingSection(setting: $override.streamExperts, plan: expertPlan)
                 }
-                if mlxRows {
+                if let speculationDir {
                     Section("Speculation") {
-                        SpeculationSocketRow(socket: $socket, repoId: repoId, modelDir: request.path,
+                        SpeculationSocketRow(socket: $socket, repoId: repoId, isGguf: isGguf, modelDir: speculationDir,
                                              packDrafter: packDrafter, modelGB: modelGB, mtpAvailable: rows.mtp)
                         if let specLine {
                             Text(specLine).font(.app(.caption)).foregroundStyle(.secondary)
@@ -436,7 +487,7 @@ struct ModelSettingsSheet: View {
                         Text(ModelSettingsApply.engineLabel(e)).font(.app(.body)).tag(e)
                     }
                 }
-                .help("What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes).")
+                .help("What serves this model; Automatic leaves it to the server. Splash runs supported models on Metal 4 with DFlash2; Neural Engine leaves the GPU free (text only; first load compiles for minutes).")
                 }
                 if mlxRows {
                     Section {
@@ -472,16 +523,30 @@ struct ModelSettingsSheet: View {
                 if hasGlp {
                     glpSection
                 }
-                Section("Generation defaults") {
-                    if override.extra["generation_defaults"] != nil {
-                        Text("The stored generation policy contains invalid or unsupported fields. It is preserved; correct model-settings.json before editing it here.")
-                            .font(.app(.caption)).foregroundStyle(.orange)
+                Section {
+                    DisclosureGroup(isExpanded: $showGenerationDefaults) {
+                        if override.extra["generation_defaults"] != nil {
+                            Text("The stored generation policy contains invalid or unsupported fields. It is preserved; correct model-settings.json before editing it here.")
+                                .font(.app(.caption)).foregroundStyle(.orange)
+                        }
+                        GenerationDefaultsRows(profile: $override.generationDefaults, inheritance: "Global",
+                                               inherited: inheritedGeneration)
+                            .disabled(override.extra["generation_defaults"] != nil)
+                        Text("Applies to the next request without reloading. Model rules replace global values and their client-override policy.")
+                            .font(.app(.caption)).foregroundStyle(.secondary)
+                    } label: {
+                        HStack {
+                            Text("Generation defaults").font(.app(.body))
+                            Spacer()
+                            if override.extra["generation_defaults"] != nil {
+                                Text("Invalid").font(.app(.caption)).foregroundStyle(.orange)
+                            } else if !override.generationDefaults.rules.isEmpty {
+                                let count = override.generationDefaults.rules.count
+                                Text(L10n.format(count == 1 ? "%lld rule" : "%lld rules", Int64(count)))
+                                    .font(.app(.caption)).foregroundStyle(.tint)
+                            }
+                        }
                     }
-                    GenerationDefaultsRows(profile: $override.generationDefaults, inheritance: "Global",
-                                           inherited: inheritedGeneration)
-                        .disabled(override.extra["generation_defaults"] != nil)
-                    Text("Applies to the next request without reloading. Model rules replace global values and their client-override policy.")
-                        .font(.app(.caption)).foregroundStyle(.secondary)
                 }
                 if !isGguf {
                     Section {
@@ -575,12 +640,15 @@ struct ModelSettingsSheet: View {
             initialOverride = override
             configText = override.configOverrides ?? ""
             inheritedGeneration = (try? GenerationDefaultsFile.load()) ?? .init()
-            packDrafter = DrafterGems.packDrafterFolder(modelDir: request.path)
-            let gems = SpeculationSocketRow.gems(repoId: repoId, packDrafter: packDrafter, mtpAvailable: rows.mtp,
-                                                 listing: downloads.packListings[repoId])
+            if let speculationDir { packDrafter = DrafterGems.packDrafterFolder(modelDir: speculationDir) }
+            let gems = SpeculationSocketRow.gems(repoId: repoId, isGguf: isGguf, packDrafter: packDrafter,
+                                                 mtpAvailable: rows.mtp, listing: downloads.packListings[repoId])
             socket = DrafterSocket.read(override, gems: gems) { downloads.gemPath($0, modelDir: request.path) }
             initialSocket = socket
             modelGB = Self.weightsGB(in: request.path)
+        }
+        .onChange(of: speculationDir) { _, directory in
+            if isGguf { packDrafter = directory.flatMap { DrafterGems.packDrafterFolder(modelDir: $0) } }
         }
         .task { await downloads.checkPackUpdate(repoId: repoId, dir: request.path, force: true) }
     }
@@ -588,35 +656,29 @@ struct ModelSettingsSheet: View {
     private func save() async {
         busy = true
         defer { busy = false }
-        if socket != initialSocket {
+        var saved = override
+        if let socket = socketEdit {
             let gemPath: String? = if case .gem(let g) = socket { downloads.gemPath(g, modelDir: request.path) } else { nil }
-            socket.write(into: &override, gemPath: gemPath)
+            ModelSettingsApply.writeSocket(socket, into: &saved, isGguf: isGguf, gemPath: gemPath)
         }
-        if bindsDflash { override.mtpAcceptance = nil; override.mtpGreedyTail = nil }
+        if !isGguf && bindsDflash { saved.mtpAcceptance = nil; saved.mtpGreedyTail = nil }
         var file = ModelSettingsFile.load()
-        file.set(override, for: request.path)
+        file.set(saved, for: request.path)
         do {
             try file.save()
         } catch {
             self.error = "Could not write model-settings.json: \(error.localizedDescription)"
             return
         }
-        switch plan {
-        case .saveOnly:
-            break
-        case .restart:
-            server.stop()
-            server.start(modelPath: appState.selectedModelPath, options: appState.serverOptions)
-        case .reload:
-            reloading = true
-            defer { reloading = false }
-            do {
-                try await server.unloadModel(id: live!.name)
-                _ = try await server.loadModel(id: request.path, setDefault: request.path == appState.selectedModelPath)
-            } catch {
-                self.error = "Saved, but the reload failed: \(error.localizedDescription)"
-                return
-            }
+        override = saved
+        let plan = plan
+        reloading = plan == .reload
+        defer { reloading = false }
+        do {
+            try await appState.apply(plan, resident: live?.name ?? "", path: request.path)
+        } catch {
+            self.error = "Saved, but the reload failed: \(error.localizedDescription)"
+            return
         }
         dismiss()
     }
@@ -636,6 +698,7 @@ struct SpeculationSocketRow: View {
     @Binding var socket: DrafterSocket
     @EnvironmentObject var downloads: DownloadManager
     let repoId: String
+    let isGguf: Bool
     let modelDir: String
     let packDrafter: String?
     let modelGB: Double
@@ -643,11 +706,14 @@ struct SpeculationSocketRow: View {
     @State private var removing: DrafterGem?
 
     private var gems: [DrafterGem] {
-        Self.gems(repoId: repoId, packDrafter: packDrafter, mtpAvailable: mtpAvailable, listing: downloads.packListings[repoId])
+        Self.gems(repoId: repoId, isGguf: isGguf, packDrafter: packDrafter, mtpAvailable: mtpAvailable, listing: downloads.packListings[repoId])
     }
 
-    static func gems(repoId: String, packDrafter: String?, mtpAvailable: Bool, listing: [String: Int64]?) -> [DrafterGem] {
-        DrafterGems.gems(forRepoId: repoId, packFiles: listing, localDrafter: packDrafter != nil,
+    static func gems(repoId: String, isGguf: Bool, packDrafter: String?, mtpAvailable: Bool, listing: [String: Int64]?) -> [DrafterGem] {
+        // A GGUF's folder can be shared and its weight is outside the safetensors budget.
+        // Automatic and Empty leave its sidecar on disk, without offering downloads or deletion.
+        guard !isGguf else { return [] }
+        return DrafterGems.gems(forRepoId: repoId, packFiles: listing, localDrafter: packDrafter != nil,
                          packDrafterFolder: packDrafter ?? DrafterGems.packFolder, mtpAvailable: mtpAvailable)
     }
 
@@ -664,7 +730,7 @@ struct SpeculationSocketRow: View {
                     }
                 }
             } else {
-                Menu(Self.label(socket)) {
+                Menu(Self.label(socket, localFolder: isGguf ? packDrafter : nil)) {
                     Button("Automatic") { choose(.automatic) }
                     Button("Empty") { choose(.empty) }
                     if !gems.isEmpty { Divider() }
@@ -685,9 +751,9 @@ struct SpeculationSocketRow: View {
         }
     }
 
-    static func label(_ s: DrafterSocket) -> String {
+    static func label(_ s: DrafterSocket, localFolder: String? = nil) -> String {
         switch s {
-        case .automatic: "Automatic"
+        case .automatic: localFolder.map { "Automatic · \($0)" } ?? "Automatic"
         case .empty: "Empty"
         case .gem(let g): g.label
         case .custom(let p): (p as NSString).lastPathComponent

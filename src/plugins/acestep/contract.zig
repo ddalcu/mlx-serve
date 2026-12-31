@@ -951,7 +951,7 @@ pub fn register(set: *kc.Set) !void {
 const testing = std.testing;
 
 test "kernel contract acestep: gates 1-4 pass on all 8 kernels" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();

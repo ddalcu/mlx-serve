@@ -5,9 +5,8 @@
 //!   - llama.cpp's CUDA release (scripts/fetch-llama.sh) instead of Metal; no ANE;
 //!   - no IOKit/Metal frameworks, no metallib fingerprint (round_cost mixes
 //!     exe bytes only when git_sha is empty, and mixMlxArtifacts no-ops
-//!     without dyld);
-//!   - system libwebp instead of Homebrew.
-//! Windows reuses this graph without libwebp or Bonjour (src/windows_stubs.c), linking the
+//!     without dyld).
+//! Windows reuses this graph without Bonjour (src/windows_stubs.c), linking the
 //! MSVC-built mlx + mlx-c staged in lib/mlx-win/{include,lib} and llama.cpp's release DLLs.
 //! `-Dunits` compiles the host, the MLX engine and the plugin groups as parallel objects, as on macOS
 //! (`macos.addServer`).
@@ -25,14 +24,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // CI passes -Dstrip: without debug info LLVM has less to emit, and the PR gate's binary is never shipped.
     const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from the mlx-serve executable");
 
-    const version = b.option([]const u8, "version", "Version string") orelse config.readAppVersion(b) orelse "0.0.0-dev";
+    const version = config.Version.resolve(b);
     if (!windows and builtin.os.tag == .linux) {
-        _ = @import("kit.zig").add(b, version, optimize, &.{});
+        _ = @import("kit.zig").add(b, version.release, optimize, &.{});
     }
     const mlx_c_version = b.option([]const u8, "mlx-c-version", "Pinned mlx-c version") orelse config.readMlxcPin(b) orelse "unknown";
 
     const build_options = b.addOptions();
-    build_options.addOption([]const u8, "version", version);
+    build_options.addOption([]const u8, "version", version.release);
     build_options.addOption(i32, "wire_id", config.readWireId(b));
     build_options.addOption(bool, "mas", false);
     build_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
@@ -88,15 +87,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         }
         libs.addMlxLib(b, mod);
         libs.addLlamaLib(b, mod);
-        // ELF has no @loader_path: the Mach-O rpaths emitted above are inert here,
-        // so the loader never finds libmlxc.so. Mirror them in $ORIGIN form.
+        // ELF has no @loader_path: $ORIGIN is the binary's own directory, two levels below the root as
+        // zig-out/bin and three as .zig-cache/o/<hash>.
         for ([_][]const u8{ "mlx/lib", "llama/lib" }) |dir| {
             mod.addRPath(.{ .cwd_relative = b.fmt("$ORIGIN/../../lib/{s}", .{dir}) });
             mod.addRPath(.{ .cwd_relative = b.fmt("$ORIGIN/../../../lib/{s}", .{dir}) });
         }
-
-        // System libwebp for the vision pipeline (pkg-config resolves -lwebp).
-        mod.linkSystemLibrary("webp", .{});
 
         // Bonjour/mDNS peer discovery (src/host/lan/lan.zig) via Avahi's dns_sd compat lib
         // (Arch: avahi ships /usr/lib/libdns_sd.so; Debian: libavahi-compat-libdnssd-dev).
@@ -104,6 +100,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         slot.* = mod;
     }
 
+    version.addDisplay(b, mods[0]);
     const exe = b.addExecutable(.{
         .name = "mlx-serve",
         .root_module = mods[0],
@@ -114,6 +111,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // on every run and runs `ldd` on cold builds.
     if (!windows) {
         exe.linker_allow_shlib_undefined = true;
+        // Zig would add each library directory as an rpath as given, relative to the caller's directory. The test
+        // binary keeps those: it is never shipped, and a cache outside the tree has no $ORIGIN path to the libraries.
+        exe.each_lib_rpath = false;
         exportPluginSymbols(b, exe);
     }
     const units_step = b.step("units", "Compile every unit (-Dunits: host, engine, plugin groups) without linking");
@@ -145,6 +145,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Rerun every time when filtered, as on macOS (env-gated tests).
     if (test_filter != null) run_unit_tests.has_side_effects = true;
     test_step.dependOn(&run_unit_tests.step);
+    libs.addWebpTests(b, target, optimize, test_step, test_filter);
 }
 
 /// Expose plugin imports without interposing the executable's C++ runtime on other libraries.
@@ -200,8 +201,7 @@ fn unitModule(
     root: []const u8,
 ) *std.Build.Module {
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = optimize, .strip = strip, .link_libcpp = true });
-    var it = exe_mod.import_table.iterator();
-    while (it.next()) |e| m.addImport(e.key_ptr.*, if (e.value_ptr.* == exe_mod) m else e.value_ptr.*);
+    config.copyUnitImports(m, exe_mod, root);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     if (target.result.os.tag != .windows) libs.addMlxLib(b, m);
     return m;

@@ -21,15 +21,44 @@ pub const CopyStats = spec_rounds.CopyStats;
 /// GLM-5.3-Flash verify ladder on an M5 Ultra at 1k context (ms by rows, linear between).
 const LADDER = [_][2]f32{ .{ 1, 17.7 }, .{ 2, 25.5 }, .{ 3, 29.6 }, .{ 4, 33.6 }, .{ 5, 36.8 }, .{ 6, 42.4 }, .{ 7, 44.8 }, .{ 8, 47.9 }, .{ 9, 51.1 }, .{ 12, 60.5 }, .{ 16, 69.1 } };
 
+/// NemoChonk-Nano-95B-A7B (MXFP4 routed experts + BF16 dense trunk) verify ladder on M5 Max 128 GB
+/// at kv=0, measured with tests/fwd_ubench.sh (ms by rows, linear between; 1.00x..1.71x across 1..16 rows).
+const NEMOCHONK_LADDER = [_][2]f32{
+    .{ 1, 24.83 }, .{ 2, 27.20 }, .{ 3, 29.10 }, .{ 4, 30.87 },
+    .{ 5, 32.00 }, .{ 6, 32.90 }, .{ 7, 33.60 }, .{ 8, 34.25 },
+    .{ 9, 34.80 }, .{ 12, 36.44 }, .{ 16, 42.45 },
+};
+
+pub const VerifyLadder = enum {
+    glm,
+    nemochonk,
+
+    pub fn priorPlainMs(self: VerifyLadder) f32 {
+        return self.points()[0][1];
+    }
+
+    pub fn points(self: VerifyLadder) []const [2]f32 {
+        return switch (self) {
+            .glm => &LADDER,
+            .nemochonk => &NEMOCHONK_LADDER,
+        };
+    }
+};
+
 /// The ladder scaled so one row costs `plain_ms`: a faster or slower machine moves it whole.
 pub fn priorCosts(plain_ms: f32) Costs {
+    return priorCostsFor(.glm, plain_ms);
+}
+
+pub fn priorCostsFor(ladder: VerifyLadder, plain_ms: f32) Costs {
+    const pts = ladder.points();
     var out: Costs = undefined;
     out[0] = 0;
-    const scale = plain_ms / LADDER[0][1];
+    const scale = plain_ms / pts[0][1];
     for (1..MAX_ROWS + 1) |r| {
         const rows: f32 = @floatFromInt(r);
-        var ms: f32 = LADDER[LADDER.len - 1][1];
-        for (LADDER[0 .. LADDER.len - 1], LADDER[1..]) |lo, hi| {
+        var ms: f32 = pts[pts.len - 1][1];
+        for (pts[0 .. pts.len - 1], pts[1..]) |lo, hi| {
             if (rows <= hi[0]) {
                 ms = lo[1] + (hi[1] - lo[1]) * (rows - lo[0]) / (hi[0] - lo[0]);
                 break;
@@ -55,7 +84,11 @@ pub const PlainCost = struct {
     replace_prior: bool = false,
 
     /// DSpark's: finite prior until measured, then learned from the first three plain rounds on this machine.
-    pub const seeded: PlainCost = .{ .ms = PRIOR_PLAIN_MS, .seed = 3, .replace_prior = true };
+    pub const seeded: PlainCost = seededFor(PRIOR_PLAIN_MS);
+
+    pub fn seededFor(prior_ms: f32) PlainCost {
+        return .{ .ms = prior_ms, .seed = 3, .replace_prior = true };
+    }
 
     pub fn sample(self: *PlainCost, ms: f32) void {
         if (!std.math.isFinite(ms) or ms <= 0) return;
@@ -73,7 +106,11 @@ pub const PlainCost = struct {
 /// Verify rows (t1 included) for a copy of up to `avail` drafts: each priced at this match's survival
 /// against the verify ladder scaled to `plain_ms`.
 pub fn copyRowsFor(copy: *const CopyStats, suffix: u32, avail: usize, plain_ms: f32) u32 {
-    const costs = priorCosts(plain_ms);
+    return copyRowsForLadder(.glm, copy, suffix, avail, plain_ms);
+}
+
+pub fn copyRowsForLadder(ladder: VerifyLadder, copy: *const CopyStats, suffix: u32, avail: usize, plain_ms: f32) u32 {
+    const costs = priorCostsFor(ladder, plain_ms);
     return spec_rounds.copyChoice(copy, suffix, avail, &costs).rows;
 }
 /// Whether this round drafts at all. Drafting costs a forward whether or not its rows are kept, so
@@ -83,11 +120,19 @@ pub const Drafting = struct {
     /// Longest stretch of plain rounds between two probes.
     const MAX_PERIOD: u32 = 32;
     const ALPHA: f32 = 0.3;
+    const LONG_ALPHA: f32 = 0.05;
 
     /// Averages over drafted rounds of the plain-round ms their tokens replaced and of the ms they took:
     /// the ratio weighs a round by its time, where a mean of per-round ratios swings on every short miss.
     gain: f32 = 0,
     wall: f32 = 0,
+    /// A verify of the whole block costs the same whatever it keeps, so only `gain` swings, in bursts: a short window
+    /// reads below break-even more often than the rounds do. Those rounds are also averaged over about 20 (`long_*`,
+    /// a running mean until then), and drafting stays on while either average pays.
+    whole_block: bool = false,
+    long_gain: f32 = 0,
+    long_wall: f32 = 0,
+    rounds: u32 = 0,
     /// Plain rounds still owed before the next draft.
     owed: u32 = 0,
     /// Plain rounds the next losing round will owe.
@@ -116,6 +161,13 @@ pub const Drafting = struct {
     /// A drafted round: `gain` = the ms of plain rounds its tokens would have cost, `took` = what it took. A stall (a
     /// kernel's first compile, a foreign GPU job) is not what a round costs, as for `PlainCost`.
     pub fn record(self: *Drafting, gain: f32, took: f32) void {
+        self.recordAgainst(gain, took, 0);
+    }
+
+    /// `record` for a drafter whose probe costs more as the context grows: `MAX_PERIOD` bounds the probes' share of the
+    /// run only while a lost probe costs about one plain round, so one that loses k of them (`plain_ms` each) owes k
+    /// times the plain rounds. `plain_ms` 0 leaves the schedule by rounds alone.
+    pub fn recordAgainst(self: *Drafting, gain: f32, took: f32, plain_ms: f32) void {
         const wall = @min(took, STALL * if (self.wall > 0) self.wall else if (gain > 0) gain else PRIOR_PLAIN_MS);
         if (self.wall <= 0) {
             self.gain = gain;
@@ -124,13 +176,27 @@ pub const Drafting = struct {
             self.gain += ALPHA * (gain - self.gain);
             self.wall += ALPHA * (wall - self.wall);
         }
-        if (self.gain >= self.wall) {
+        var pays = self.gain >= self.wall;
+        if (self.whole_block) {
+            self.rounds +|= 1;
+            const alpha = @max(LONG_ALPHA, 1 / @as(f32, @floatFromInt(self.rounds)));
+            self.long_gain += alpha * (gain - self.long_gain);
+            self.long_wall += alpha * (wall - self.long_wall);
+            pays = pays or self.long_gain >= self.long_wall;
+        }
+        if (pays) {
             self.owed = 0;
             self.period = @max(1, self.period / 2);
         } else {
-            self.owed = self.period;
+            self.owed = self.period * lostRounds(self.wall - self.gain, plain_ms);
             self.period = @min(self.period * 2, MAX_PERIOD);
         }
+    }
+
+    /// How many plain rounds a loss of `loss_ms` is worth, at least one and at most `MAX_PERIOD`.
+    fn lostRounds(loss_ms: f32, plain_ms: f32) u32 {
+        if (!(plain_ms > 0) or !std.math.isFinite(loss_ms)) return 1;
+        return @intFromFloat(std.math.clamp(@ceil(loss_ms / plain_ms), 1, @as(f32, MAX_PERIOD)));
     }
 
     /// A round another backoff decided (a DSpark group's) counted in this one's stats; its own debt is left as it was.
@@ -314,6 +380,16 @@ test "priorCosts: scaled to the measured plain step, never cheaper for more rows
     // A faster machine's plain step moves the whole ladder with it.
     const half = priorCosts(8.85);
     try testing.expectApproxEqAbs(c[8] / 2, half[8], 1e-3);
+
+    // NemoChonk's flatter MoE verify ladder stays monotonic and prices wide verify cheaply enough for R >= 8 at p = 0.78.
+    const nc = priorCostsFor(.nemochonk, 24.83);
+    try testing.expectApproxEqAbs(@as(f32, 24.83), nc[1], 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 36.44), nc[12], 1e-2);
+    try testing.expectApproxEqAbs(@as(f32, 42.45), nc[16], 1e-2);
+    var nr: u32 = 2;
+    while (nr <= MAX_ROWS) : (nr += 1) try testing.expect(nc[nr] >= nc[nr - 1]);
+    const p78: [15]f32 = @splat(0.78);
+    try testing.expect(chooseRows(&p78, &nc).rows >= 8);
 }
 
 test "chooseRows: a plain round when nothing pays, the whole chain when everything does" {
@@ -464,6 +540,23 @@ test "Drafting: a losing draft owes plain rounds, doubling to a cap; a winning p
     try testing.expect(d.probes > 0 and d.skipped > 0);
 }
 
+test "Drafting.recordAgainst: a probe that loses eight plain rounds waits eight times as long, up to eight times the cap" {
+    // Probes that buy 40 ms of plain rounds for 200 ms, against a 20 ms plain round: 8 plain rounds lost each.
+    var d = Drafting{ .gain = 40, .wall = 200 };
+    d.recordAgainst(40, 200, 20);
+    try testing.expectEqual(@as(u32, 8), d.owed);
+    var guard: u32 = 0;
+    while (guard < 12) : (guard += 1) {
+        while (!d.shouldDraft()) {}
+        d.recordAgainst(40, 200, 20);
+    }
+    try testing.expectEqual(8 * Drafting.MAX_PERIOD, d.owed);
+    // A probe that loses less than a plain round keeps the plain schedule.
+    var cheap = Drafting{};
+    cheap.recordAgainst(7, 10, 20);
+    try testing.expectEqual(@as(u32, 1), cheap.owed);
+}
+
 test "Drafting: a thin win with scattered misses keeps drafting, because the rounds are weighed by their time" {
     var d = Drafting{};
     // 1.6x on average, a quarter of the rounds below break-even: the mean of the ratios would dip under 1.
@@ -483,6 +576,46 @@ test "Drafting: one failed round among winners does not stop drafting" {
     try testing.expect(d.shouldDraft());
     d.record(6, 10);
     try testing.expect(d.shouldDraft());
+}
+
+/// `slots` rounds of a verify that takes 68.6 ms against a 37.7 ms plain round, drafted rounds keeping `toks` in turn.
+fn wholeBlockStretch(d: *Drafting, toks: []const u32, slots: usize) void {
+    var next: usize = 0;
+    for (0..slots) |_| {
+        if (!d.shouldDraft()) continue;
+        d.record(@as(f32, @floatFromInt(toks[next % toks.len])) * 37.7, 68.6);
+        next += 1;
+    }
+}
+
+test "Drafting.whole_block: bursty rounds that pay 15% keep drafting where a short window skips a quarter of them" {
+    const toks = [_]u32{ 1, 2, 1, 1, 5, 1, 2, 3, 1, 1, 6, 1, 2, 1, 4, 1, 2, 1, 5, 2 };
+    var short: Drafting = .{};
+    var whole: Drafting = .{ .whole_block = true };
+    wholeBlockStretch(&short, &toks, 200);
+    wholeBlockStretch(&whole, &toks, 200);
+    try testing.expect(short.skipped >= 40);
+    try testing.expect(whole.skipped <= 20);
+}
+
+test "Drafting.whole_block: rounds that keep one token still back off to the longest wait" {
+    var d: Drafting = .{ .whole_block = true };
+    wholeBlockStretch(&d, &.{1}, 300);
+    try testing.expect(d.skipped >= 280);
+    try testing.expectEqual(Drafting.MAX_PERIOD, d.period);
+}
+
+test "Drafting.whole_block: after the same rounds it owes no more plain rounds than the short window" {
+    const toks = [_]u32{ 1, 1, 2, 1, 5, 1, 3, 1, 1, 9, 2, 1, 1, 14, 1, 2 };
+    var short: Drafting = .{};
+    var whole: Drafting = .{ .whole_block = true };
+    for (0..200) |i| {
+        const gain = @as(f32, @floatFromInt(toks[(i * 7) % toks.len])) * 37.7;
+        short.record(gain, 68.6);
+        whole.record(gain, 68.6);
+        try testing.expect(whole.owed <= short.owed);
+        try testing.expect(whole.period <= short.period);
+    }
 }
 
 test "PositionStats: conditional acceptance counts only the positions a round reached" {

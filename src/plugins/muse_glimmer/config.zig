@@ -8,6 +8,7 @@ const sdk = @import("../../sdk/root.zig");
 const generation = @import("../../sdk/config/generation.zig");
 const quant_config = @import("../../sdk/config/quantization_config.zig");
 const llama = @import("../llama/config.zig");
+const sliding_ring = @import("../../sdk/config/sliding_ring.zig");
 
 const field = llama.field;
 const int = llama.int;
@@ -72,7 +73,9 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     const root = doc.object;
     const mt = field(root, "model_type") orelse return unsupported("no model_type");
     if (mt != .string or !(std.mem.eql(u8, mt.string, "muse_glimmer") or std.mem.eql(u8, mt.string, "muse_glimmer_text"))) return unsupported("another model_type");
-    if (quant_config.foreign(root)) return unsupported("a quantization_config naming a quant_method");
+    // Meta's packed INT4 is the one foreign layout served: the load repacks it into affine triples.
+    const packed_q4 = quant_config.packedQ4(root);
+    if (quant_config.foreign(root) and !packed_q4) return unsupported("a quantization_config naming a quant_method");
     for (foreign_keys) |k| if (llama.set(root, k)) return unsupported("a key this plugin does not model");
     const tc = field(root, "text_config");
     if (tc != null and tc.? != .object) return unsupported("text_config");
@@ -129,12 +132,14 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
 
     // A vision tower loads into the engine's map beside the plugin (`driver.loadWith`); its rows splice at `image`.
-    var p: abi.Parsed = .{ .caps = .{ .batches_decode = true, .dflash_capture = true, .images = field(root, "vision_config") != null } };
+    var p: abi.Parsed = .{ .caps = .{ .batches_decode = true, .dflash_capture = true, .dflash_policy = true, .dflash_whole_block = true, .images = field(root, "vision_config") != null } };
     // Media rows splice at the root's image id, as the legacy read it.
     for ([_][]const u8{ "image_token_id", "image_token_index" }) |k| if (p.placeholder_ids.image == 0) if (int(field(root, k))) |id| {
         p.placeholder_ids.image = @intCast(id);
     };
     p.chat = .{ .thinking_default = .on_with_tools, .reasoning_dialect = .muse, .reasoning_round_trip = .drop_prior_turns };
+    // The sliding layers keep a ring, not every row: the hot cache bills and sizes an entry for it.
+    p.cache.sliding_ring = sliding_ring.rows(c.sliding_window);
     const s = &p.shell;
     s.* = .{
         .vocab_size = c.vocab_size,
@@ -149,7 +154,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
     llama.readShell(cfg, root, s) catch return unsupported("a token id or the context out of range");
     for (terminators) |t| if (std.mem.indexOfScalar(u32, s.eos[0..s.eos_count], t) == null) generation.addEos(s, t);
-    c.quant = llama.readQuant(root) catch return unsupported("the quantization block");
+    c.quant = if (packed_q4) .{ .bits = 4, .group_size = 128, .mode = .affine } else llama.readQuant(root) catch return unsupported("the quantization block");
+    if (packed_q4) p.weights.quant_layout = abi.Str.of(quant_config.packed_q4_method);
     s.quant = c.quant;
     if (!stub) generation.apply(dir, s);
 
@@ -212,10 +218,38 @@ test "muse_glimmer config: NoPE full layers, one theta for every roped layer, th
     try testing.expectEqual(abi.ThinkingDefault.on_with_tools, p.chat.thinking_default);
 }
 
+test "muse_glimmer config: the sliding layers declare a ring of window + slack rows" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(muse, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expectEqual(sliding_ring.rows(2048), p.cache.sliding_ring);
+}
+
+test "muse_glimmer config: DFlash rounds follow the round policy with the whole block, not the sticky yield gate" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(muse, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expect(p.caps.dflash_capture and p.caps.dflash_policy and p.caps.dflash_whole_block);
+}
+
 test "muse_glimmer config: a pack with its vision tower parses with images in its caps" {
     const json = "{\"vision_config\":{\"model_type\":\"muse_glimmer_vision\"}," ++ muse[1..];
     var p: abi.Parsed = .{};
     try testing.expect(parseJson(json, &p).isOk());
     defer freeParsed(&p);
     try testing.expect(p.caps.images);
+}
+
+test "muse_glimmer config: Meta's packed INT4 parses as affine 4-bit and asks for the repack; another method declines" {
+    const block = "\"quantization_config\":{\"quant_method\":\"fractional_q4\",\"format\":\"packed\",\"bits\":4,\"group_size\":256}";
+    const json = "{" ++ block ++ "," ++ muse[1 .. muse.len - ",\"quantization\":{\"group_size\":64,\"bits\":8}}".len] ++ "}";
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(json, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expectEqual(@as(u8, 4), p.shell.quant.bits);
+    try testing.expectEqual(@as(u32, 128), p.shell.quant.group_size);
+    try testing.expectEqualStrings("fractional_q4", p.weights.quant_layout.slice());
+
+    var q: abi.Parsed = .{};
+    try testing.expect(!parseJson("{\"quantization_config\":{\"quant_method\":\"fp8\"}," ++ muse[1..], &q).isOk());
 }

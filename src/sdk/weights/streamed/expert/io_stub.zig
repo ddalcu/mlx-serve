@@ -38,6 +38,9 @@ pub const q3ld = struct {
     pub fn q3ld_spec_step_lens(_: i32, _: i64, _: i64, _: i32, _: ?[*]const i64, _: ?[*]const i64) i32 {
         return -1;
     }
+    pub fn q3ld_spec_step_scatter(_: i64, _: i32, _: i32, _: ?[*]const i32, _: ?[*]const i64, _: ?[*]const i64, _: ?[*]const i64) i32 {
+        return -1;
+    }
     pub fn q3ld_spec_state(_: *[io.spec_state_w * io.max_spec]i64) i32 {
         return -1;
     }

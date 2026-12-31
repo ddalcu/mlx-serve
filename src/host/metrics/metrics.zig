@@ -17,6 +17,7 @@
 //! per-model table's CLAIM of a row, taken the first time a model id is seen.
 
 const std = @import("std");
+const log = @import("../../sdk/util/log.zig");
 
 // ---------------------------------------------------------------------------
 // Histogram bounds (comptime constants shared by Metrics.init)
@@ -548,11 +549,10 @@ pub const Client = enum {
     }
 };
 
-var request_counter = std.atomic.Value(u64).init(0);
 
 /// Process-wide request id: monotonic, never 0.
 pub fn nextRequestId() u64 {
-    return request_counter.fetchAdd(1, .monotonic) + 1;
+    return log.nextRequestId();
 }
 
 /// One live request's context occupancy, published by the inference thread.

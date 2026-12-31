@@ -1,4 +1,4 @@
-//! MoE prefill over fp expert banks (nvfp4, mxfp8) on MLX's CUDA backend: the sorted gather GEMM,
+//! MoE prefill over fp expert banks (nvfp4, mxfp4, mxfp8) on MLX's CUDA backend: the sorted gather GEMM,
 //! gate+up+SwiGLU in one launch, and the weighted top-k sum. Weights stream through registers four
 //! 128-wide K stages ahead, each warp load reading 64+ contiguous bytes of a row (32-byte row pieces,
 //! as `qmm_sm80` reads them, run at half the DRAM bandwidth); the CTA turns each stage into a bf16
@@ -10,7 +10,7 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 
-pub const Format = enum(c_int) { mxfp8 = 1, nvfp4 = 3 };
+pub const Format = enum(c_int) { mxfp8 = 1, mxfp4 = 2, nvfp4 = 3 };
 
 const BM = 64;
 const BN = 128;
@@ -20,7 +20,7 @@ const STAGES = 2;
 const PREFETCH = 4;
 pub const THREADS = 256;
 
-fn sharedBytes() c_int {
+pub fn sharedBytes() c_int {
     return STAGES * BM * BK * 2 + BN * BK * 2 + 1024;
 }
 
@@ -42,13 +42,13 @@ fn mlxTakesExpertPath(rows: c_int, experts: c_int) bool {
     return rows >= 16 and experts > 0 and @divTrunc(rows, experts) >= 4;
 }
 
-var kernels: [2]?mlx.mlx_fast_cuda_kernel = .{ null, null };
+var kernels: std.EnumArray(Format, ?mlx.mlx_fast_cuda_kernel) = .initFill(null);
 var engaged = false;
 /// Gathers served (the tests assert the path engaged).
 pub var served: u64 = 0;
 
 fn kernelFor(fmt: Format) !mlx.mlx_fast_cuda_kernel {
-    const slot = &kernels[if (fmt == .mxfp8) 0 else 1];
+    const slot = kernels.getPtr(fmt);
     if (slot.*) |k| return k;
     const ins = [_][*:0]const u8{ "x", "w", "s", "inds" };
     const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
@@ -56,7 +56,9 @@ fn kernelFor(fmt: Format) !mlx.mlx_fast_cuda_kernel {
     const outs = [_][*:0]const u8{"y"};
     const out_vec = mlx.mlx_vector_string_new_data(&outs, 1);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const name: [*:0]const u8 = if (fmt == .mxfp8) "msv_moe_prefill_mxfp8" else "msv_moe_prefill_nvfp4";
+    const name: [*:0]const u8 = switch (fmt) {
+        inline else => |f| "msv_moe_prefill_" ++ @tagName(f),
+    };
     const k = mlx.mlx_fast_cuda_kernel_new(name, in_vec, out_vec, SOURCE, HEADER, true, sharedBytes());
     if (k.ctx == null) return error.CudaKernelCreateFailed;
     slot.* = k;
@@ -225,7 +227,7 @@ pub var gu_served: u64 = 0;
 /// [E, I, K*bits/32] uint32 with uint8 scales, `gscale` [E] or null. Returns act [R, I], or null
 /// outside the kernel's envelope.
 pub fn gateUp(s: mlx.mlx_stream, x: mlx.mlx_array, rows: mlx.mlx_array, inds: mlx.mlx_array, gw: mlx.mlx_array, gsc: mlx.mlx_array, uw: mlx.mlx_array, usc: mlx.mlx_array, gscale: ?mlx.mlx_array, fmt: Format) !?mlx.mlx_array {
-    if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(s)) return null;
+    if (fmt == .mxfp4 or !mlx.cudaAvailable() or !mlx.streamOnGpuDevice(s)) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(inds) != .uint32 or mlx.mlx_array_dtype(rows) != .uint32) return null;
     if (gscale) |g| if (mlx.mlx_array_dtype(g) != .bfloat16) return null;
     inline for (.{ gw, uw }) |b| if (mlx.mlx_array_dtype(b) != .uint32) return null;
@@ -405,6 +407,40 @@ test "moe_prefill_cuda: the sorted expert GEMM is bit-identical to gather_qmm (n
         try mlx.check(mlx.mlx_array_item_bool(&same, eq));
         if (!same) std.debug.print("moe_prefill_cuda {s} K={d} N={d} rows={d}: differs from gather_qmm\n", .{ cs.mode, cs.k, cs.n, cs.rows });
         try testing.expect(same);
+    }
+}
+
+test "moe_prefill_cuda: MXFP4 sorted up and down gathers match gather_qmm bit for bit" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const ops = @import("../../../mlx/ops.zig");
+    const s = mlx.gpuStream();
+    const E = 512;
+    for ([_]c_int{ 768, 4096 }, [_]c_int{ 4096, 768 }) |k, n| {
+        var g = ops.Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const key = try g.call(mlx.mlx_random_key, .{42});
+        const words = @divExact(k, 8);
+        const codes = try g.call(mlx.mlx_random_bits, .{ &[_]c_int{ E, n, words }, 3, 4, key });
+        const scales = try g.call(mlx.mlx_random_randint, .{ try g.scalar(118, .uint8), try g.scalar(128, .uint8), &[_]c_int{ E, n, @divExact(k, 32) }, 3, .uint8, key });
+        // Isolate one E2M1 unit per extreme scale so 254 stays finite and 1 is visible, plus a zero block.
+        const unit = try g.fromSlice(u32, &.{ 2, 2, 2, 0 }, &.{ 1, 4, 1 });
+        const exps = try g.astype(try g.fromSlice(u32, &.{ 1, 127, 254, 0 }, &.{ 1, 4, 1 }), .uint8);
+        const w = try g.sliceUpdate(codes, try g.padAxis(unit, 2, 3, words - 4), &.{ 0, 0, 0 }, &.{ 1, 4, words });
+        const sc = try g.sliceUpdate(scales, exps, &.{ 0, 0, 0 }, &.{ 1, 4, 1 });
+        for ([_]c_int{ 2048, 20480 }) |rows| {
+            var t = g.scope();
+            defer t.deinit();
+            const x = try t.call(mlx.mlx_random_normal, .{ &[_]c_int{ rows, 1, k }, 3, .bfloat16, 0, 0.125, key });
+            const ids = try t.repeat(try t.arange(0, E, 1, .uint32), @divExact(rows, E), 0);
+            var got = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got);
+            const before = served;
+            try @import("experts.zig").gatherExpertMm(&got, x, w, sc, .{}, .{}, ids, 4, 32, .mxfp4, true, s);
+            try testing.expectEqual(before + 1, served);
+            const none = mlx.mlx_array{};
+            const want = try t.call(mlx.mlx_gather_qmm, .{ x, w, sc, none, none, ids, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(4), "mxfp4", none, true });
+            try testing.expect(try @import("../../testing/parity.zig").bf16BitEqual(got, want, s));
+        }
     }
 }
 
@@ -603,6 +639,24 @@ test "moe_prefill_cuda: below 4 rows per expert MLX's gather takes its mat-vec, 
         defer _ = mlx.mlx_array_free(inds);
         try testing.expect((try sortedGather(s, x, w, sc, inds, .nvfp4)) == null);
         try testing.expect((try gateUp(s, x, inds, inds, w, sc, w, sc, null, .nvfp4)) == null);
+    }
+}
+
+test "moe_prefill_cuda: MXFP4 declines below either row threshold and rejects group 16" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var g = @import("../../../mlx/ops.zig").Graph.init(testing.allocator, s);
+    defer g.deinit();
+    for ([_]struct { rows: c_int, experts: c_int, group: c_int }{
+        .{ .rows = 15, .experts = 3, .group = 32 },
+        .{ .rows = 2047, .experts = 512, .group = 32 },
+        .{ .rows = 16, .experts = 4, .group = 16 },
+    }) |cs| {
+        const x = try g.zeros(&.{ cs.rows, 1, 128 }, .bfloat16);
+        const ids = try g.zeros(&.{cs.rows}, .uint32);
+        const w = try g.zeros(&.{ cs.experts, 128, 16 }, .uint32);
+        const sc = try g.zeros(&.{ cs.experts, 128, @divExact(128, cs.group) }, .uint8);
+        try testing.expect((try sortedGather(s, x, w, sc, ids, .mxfp4)) == null);
     }
 }
 

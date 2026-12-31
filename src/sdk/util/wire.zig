@@ -54,7 +54,14 @@ pub const Link = struct {
         recv_op: *const fn (ctx: *const anyopaque, src: u32) anyerror!Msg,
         send_now: *const fn (ctx: *const anyopaque, x: mlx.mlx_array, dst: u32) anyerror!void,
         recv_now: *const fn (ctx: *const anyopaque, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) anyerror!mlx.mlx_array,
+        /// `drop`.
+        drop: ?*const fn (ctx: *const anyopaque) void = null,
     };
+
+    /// Rank 0: ends every worker, for a job that failed where no message reaches them.
+    pub fn drop(self: *const Link) void {
+        if (self.vt.drop) |f| f(self.ctx);
+    }
 
     /// A control message to rank `dst`.
     pub fn sendOp(self: *const Link, m: Msg, dst: u32) !void {

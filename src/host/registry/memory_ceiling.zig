@@ -172,7 +172,10 @@ pub fn staticGpuMemoryCeiling() u64 {
 /// binds it) less the OS reserve. Never a live reading, so the number holds across reloads and beside other apps;
 /// the request-time memory guard handles pressure.
 pub fn contextCeiling() u64 {
-    return staticGpuMemoryCeiling() -| metrics.osReserveBytes(metrics.getTotalMemBytes(), mlx.weightsInDeviceMemory());
+    // A discrete GPU's working set is its own memory, on native Linux too (where weights page from host RAM and
+    // `weightsInDeviceMemory` is false): the host's OS reserve does not come out of it.
+    const device_pool = mlx.cudaAvailable() and !mlx.cudaIntegrated();
+    return staticGpuMemoryCeiling() -| metrics.osReserveBytes(metrics.getTotalMemBytes(), device_pool);
 }
 
 /// Diagnostic: `MLX_SERVE_GPU_CEILING_MB=N` lowers the working-set limit every bill reads (absent or 0 = the
@@ -438,6 +441,20 @@ test "a forced ceiling above this Mac's Metal working set plans with the Mac's" 
     try t.expectEqual(112 * GiB, staticGpuMemoryCeiling());
     overrides().static_ceiling = 80 * GiB; // below it, the forced value stands
     try t.expectEqual(80 * GiB, deviceWorkingSet());
+}
+
+test "a discrete GPU's context ceiling takes no host-RAM reserve" {
+    if (!mlx.cudaAvailable() or mlx.cudaIntegrated()) return error.SkipZigTest;
+    const t = std.testing;
+    const saved = overrides().*;
+    const saved_reserve = system.osReserveOverride().*;
+    defer {
+        overrides().* = saved;
+        system.osReserveOverride().* = saved_reserve;
+    }
+    overrides().static_ceiling = null;
+    system.osReserveOverride().* = null;
+    try t.expectEqual(staticGpuMemoryCeiling(), contextCeiling());
 }
 
 test "workingSetFor: the smaller of the forced ceiling and the device's; an unknown device keeps the forced value" {

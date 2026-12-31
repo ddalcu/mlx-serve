@@ -113,7 +113,7 @@ pub const Trunk = struct {
         gpa.free(t.layers);
     }
 
-    /// `x` `[1, n, hidden]` at positions `offset..` through every layer and the final norm.
+    /// `x` `[batch, n, hidden]` at positions `offset..` through every layer and the final norm.
     pub fn forward(t: *const Trunk, g: *Graph, x0: Array, offset: c_int) !Array {
         const n: c_int = ops.shape(x0)[1];
         const mask: ops.Mask = switch (t.mask) {
@@ -132,7 +132,9 @@ pub const Trunk = struct {
             if (L.post_operator_norm.ctx != null) mixed = try lg.rmsNorm(mixed, L.post_operator_norm, t.eps);
             const mid = try lg.add(x, mixed);
             const f = try lg.rmsNorm(mid, L.ffn_norm, t.eps);
-            var ff = try L.w2.forward(&lg, try lg.mul(try lg.silu(try L.w1.forward(&lg, f)), try L.w3.forward(&lg, f)));
+            const gate = try project(&lg, &L.w1, f);
+            const up = try project(&lg, &L.w3, f);
+            var ff = try project(&lg, &L.w2, try lg.mul(try lg.silu(gate), up));
             if (L.post_ffn_norm.ctx != null) ff = try lg.rmsNorm(ff, L.post_ffn_norm, t.eps);
             x = try g.keep(try lg.add(mid, ff));
         }
@@ -161,17 +163,36 @@ fn convLayer(g: *Graph, c: *const ConvLayer, x: Array, h: c_int) !Array {
 }
 
 fn attnLayer(g: *Graph, a: *const Attn, x: Array, mask: ops.Mask, theta: f32, offset: c_int, eps: f32) !Array {
+    const batch = ops.shape(x)[0];
     const n = ops.shape(x)[1];
     const hd = a.head_dim;
     const perm = [_]c_int{ 0, 2, 1, 3 };
-    const q = try g.transpose(try g.rmsNorm(try g.reshape(try a.q.forward(g, x), &.{ 1, n, -1, hd }), a.q_norm, eps), &perm);
-    const k = try g.transpose(try g.rmsNorm(try g.reshape(try a.k.forward(g, x), &.{ 1, n, -1, hd }), a.k_norm, eps), &perm);
-    const v = try g.transpose(try g.reshape(try a.v.forward(g, x), &.{ 1, n, -1, hd }), &perm);
+    const q = try g.transpose(try g.rmsNorm(try g.reshape(try project(g, &a.q, x), &.{ batch, n, -1, hd }), a.q_norm, eps), &perm);
+    const k = try g.transpose(try g.rmsNorm(try g.reshape(try project(g, &a.k, x), &.{ batch, n, -1, hd }), a.k_norm, eps), &perm);
+    const v = try g.transpose(try g.reshape(try project(g, &a.v, x), &.{ batch, n, -1, hd }), &perm);
     const o = try g.sdpa(try g.rope(q, hd, theta, offset), try g.rope(k, hd, theta, offset), v, 1.0 / @sqrt(@as(f32, @floatFromInt(hd))), mask);
     var rows = try g.transpose(o, &perm);
     // LFM3's per-head sigmoid gate on the attention output, before o_proj.
-    if (a.gate.w.ctx != null) rows = try g.mul(rows, try g.expandDims(try g.sigmoid(try a.gate.forward(g, x)), 3));
-    return a.o.forward(g, try g.reshape(rows, &.{ 1, n, -1 }));
+    if (a.gate.w.ctx != null) rows = try g.mul(rows, try g.expandDims(try g.sigmoid(try project(g, &a.gate, x)), 3));
+    return project(g, &a.o, try g.reshape(rows, &.{ batch, n, -1 }));
+}
+
+// Flattening speakers into the codebook axis changes MLX's reduction order.
+// Separate their rows by one stride and broadcast the same dense weight.
+fn project(g: *Graph, l: *const Linear, x: Array) !Array {
+    const sh = ops.shape(x);
+    if (sh[0] == 1) return l.forward(g, x);
+    if (l.s.ctx != null or l.ext != null or l.bias.ctx != null or l.lora_count != 0 or l.rotatesInput()) {
+        var parts: [abi.SpeechHooks.max_frames]Array = undefined;
+        const batch: usize = @intCast(sh[0]);
+        for (parts[0..batch], 0..) |*part, i| {
+            const at: c_int = @intCast(i);
+            part.* = try l.forward(g, try g.sliceAxis(x, 0, at, at + 1));
+        }
+        return g.concat(parts[0..batch], 0);
+    }
+    const spaced = try g.sliceAxis(try g.padAxis(x, 1, 0, 1), 1, 0, sh[1]);
+    return g.matmul(spaced, try g.expandDims(l.w, 0));
 }
 
 fn lin(r: *reader.Reader, owned: *reader.Owned, base: []const u8, in_dim: u32) !Linear {

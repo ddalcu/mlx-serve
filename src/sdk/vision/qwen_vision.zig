@@ -80,6 +80,12 @@ pub fn smartResizeImage(height: u32, width: u32, factor: u32, min_pixels: u32, m
     return .{ .h = @intFromFloat(h_bar), .w = @intFromFloat(w_bar) };
 }
 
+/// The reference processor refuses a picture past 200:1 before it resizes: the min-pixel upscale of a
+/// thinner one has no bound.
+pub fn tooThin(height: u32, width: u32) bool {
+    return @max(height, width) > 200 * @as(u64, @min(height, width));
+}
+
 /// Convenience wrapper using the Qwen3VL processor defaults.
 pub fn smartResizeDefault(height: u32, width: u32) Resized {
     return smartResizeImage(height, width, FACTOR, MIN_PIXELS, MAX_PIXELS);
@@ -1781,7 +1787,7 @@ test "qwen forwardVideo == per-group forward()+concat (self-consistency)" {
     // each group and concatenating — the exact operation forwardVideo performs
     // internally, so any slicing/indexing bug in the wrapper shows up here.
     const a = std.testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
 
     const mkArr = struct {
         fn f(shape: []const c_int, val_base: f32) mlx.mlx_array {

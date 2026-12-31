@@ -206,6 +206,14 @@ pub fn nextPld(
         }
     }
 
+    // A forced commit (a tool call's name window) leaves its last token in the cache with the successor's logits
+    // pending: drain to the entry invariant below, or this round forwards that token twice.
+    if (self.has_pending_logits) switch (try self.drainPipelineForSpec(allocator)) {
+        .drained => |t| return PldStepResult{ .tokens = try allocator.dupe(u32, &.{t}), .accepted_tokens = 0, .used_lookup = false },
+        .stopped => return null,
+        .already_clean, .stay_disabled => unreachable, // pending logits always drain
+    };
+
     if (try self.checkStop()) return null; // t1 is this block's first emit: stop before drafting
 
     const xfm = self.xfm;
@@ -437,6 +445,10 @@ pub fn nextPld(
                 accepted += 1;
             }
             accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
+            if (self.draftCut(t1, draft[0..accepted])) |cut| {
+                accepted = @intCast(cut);
+                break :blk draft[cut];
+            }
             full_accept = accepted == m;
 
             const probs = try probsAtLastPos(per_pos_logits[accepted], self.sampling, s);
@@ -458,9 +470,10 @@ pub fn nextPld(
             }
             try mlx.check(mlx.mlx_array_eval(picked.lazy()));
             const greedy_ids = try picked.ids(1 + m);
-            const matched = matchGreedyVerifyIds(greedy_ids, draft, self.completion_tokens, self.max_tokens);
+            // Matching stops before the round's cut: the target's own token there is the next pending one.
+            const matched = matchGreedyVerifyIds(greedy_ids, draft[0 .. self.draftCut(t1, draft) orelse m], self.completion_tokens, self.max_tokens);
             accepted = matched.accepted;
-            full_accept = matched.full_accept;
+            full_accept = accepted == m;
             if (!need_row_sample) {
                 self.noteSampleDraw();
                 break :blk matched.next_token;
@@ -654,6 +667,94 @@ test "pldRollbackStrategy: picks pure_attn_truncate, gdn_truncate, or snapshot a
     try t.expectEqual(PldRollback.gdn_truncate, pldRollbackStrategyFor(false, false, &cfg, true, &ctx));
 }
 
+test "pld greedy verify stops at a tool-call opener and leaves it pending" {
+    const t = std.testing;
+    var w: @import("../../../sdk/request/name_window.zig").NameWindow = .{ .opener_id = 7, .nodes = &.{}, .token_bytes = undefined, .mask = &.{} };
+    var gen: Generator = undefined;
+    gen.sampling = .{};
+    const draft = [_]u32{ 3, 7, 11, 2 };
+    const ids = [_]i32{ 3, 7, 11, 2, 9 };
+    try t.expectEqual(@as(?usize, null), gen.toolOpenerCut(&draft));
+    gen.sampling.tool_window = &w;
+    const got = matchGreedyVerifyIds(&ids, draft[0 .. gen.toolOpenerCut(&draft) orelse draft.len], 0, 100);
+    try t.expectEqual(@as(u32, 1), got.accepted);
+    try t.expectEqual(@as(u32, 7), got.next_token);
+}
+
+test "nextPld: a round after a forced commit publishes the pending token and never forwards it again" {
+    // Bar: a name window's release leaves its last token in the cache; a round that drafts from it feeds it twice.
+    const t = std.testing;
+    const plugin_cfg = @import("../plugin/config.zig");
+    const clock = @import("../../../sdk/testing/clock.zig");
+    const io_util = @import("../../../sdk/util/io_util.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    // `forward` is undefined: a round that runs the model here crashes the test.
+    const table: plugin_abi.ModelTable = .{
+        .name = .of("pld_fake"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = undefined,
+        .cache = undefined,
+        .weights = undefined,
+        .spec = null,
+    };
+    var binding = plugin_cfg.Binding{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = undefined };
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.s = s;
+    xfm.plugin = &bound;
+    xfm.config = .{ .plugin = &binding };
+    xfm.ssm_entries = null;
+    xfm.moe_seq_offset = 0;
+    xfm.vision_embeddings = null;
+
+    const eos = [_]u32{2};
+    const logits_shape = [_]c_int{ 1, 1, 4 };
+    var logits_buf = [_]f32{ 0, 0, 1, 0 };
+    var gen: Generator = undefined;
+    gen.penalty_counts = .{};
+    gen.xfm = &xfm;
+    gen.ctx = xfm.defaultCtx();
+    gen.done = false;
+    gen.pld_enabled = true;
+    gen.spec_disabled_runtime = false;
+    gen.prompt_ids_owned = &.{};
+    gen.recall = null;
+    gen.sampling = .{ .temperature = 0 };
+    gen.logprobs_n = 0;
+    gen.step = 1;
+    gen.max_tokens = 10;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    var clk = clock.Frozen.init(t.io);
+    gen.timer = io_util.Stopwatch.init(clk.io());
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(t.allocator);
+    gen.eos_token_ids = &eos;
+    gen.consecutive_pad = 0;
+    // `commitForcedTokens`'s exit: token 3 is in the cache, unpublished, with its successor's logits pending.
+    gen.next_token_id = 3;
+    gen.has_pending_token = false;
+    gen.has_pending_logits = true;
+    gen.pending_logits = mlx.mlx_array_new_data(&logits_buf, &logits_shape, 3, .float32);
+    defer if (gen.has_pending_logits) {
+        _ = mlx.mlx_array_free(gen.pending_logits);
+    };
+    gen.forwarded_stop = .{ 0, 0 };
+    gen.forwarded_stop_len = 0;
+
+    const r = (try nextPld(&gen, t.allocator, 4, 2)).?;
+    defer t.allocator.free(r.tokens);
+    try t.expectEqualSlices(u32, &.{3}, r.tokens);
+    try t.expectEqual(@as(u32, 2), gen.next_token_id);
+    try t.expect(!gen.has_pending_logits and !gen.has_pending_token and !gen.done);
+}
+
 test "pld collective greedy verify matches per-row argmax acceptance and correction token" {
     // Bar: collective verifyArgmax over [1, 1+m, V] matches per-row argmax across full, partial, and zero accepts.
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -829,4 +930,50 @@ test "pld truncate rollback matches snapshot restore bit-for-bit on dense and kv
     var ssm_ok: bool = false;
     try mlx.check(mlx.mlx_array_item_bool(&ssm_ok, ssm_all));
     try t.expect(ssm_ok);
+}
+
+// Bar: under a split thinking temperature a round keeps nothing past the thinking closer: it stays pending, so what
+// follows it is sampled at the answer temperature.
+test "pld: a round stops at the thinking closer under a split thinking temperature" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.gpuStream();
+    const model_mod = @import("../../../sdk/config/model.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    try @import("dflash/dflash.zig").TinyFix.writeTrunk(io, tmp.dir, path, s);
+    var config = try model_mod.parseConfig(io, a, path);
+    defer config.deinit(a);
+    var tok: @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+
+    var greedy: [6]u32 = undefined;
+    {
+        var xfm = try plugin_driver.load(io, a, &config, path, mlx.gpuStream()); // the transformer frees its stream
+        defer xfm.deinit();
+        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, greedy.len, .{ .temperature = 0.0 }, &.{}, .{ .skip_lazy_preforward = true });
+        defer gen.deinit(a);
+        for (&greedy) |*id| id.* = (try gen.next(a)) orelse return error.TestUnexpectedStop;
+    }
+
+    var xfm = try plugin_driver.load(io, a, &config, path, mlx.gpuStream());
+    defer xfm.deinit();
+    const closer = greedy[1];
+    var bound: @import("../../../sdk/request/forced.zig").ThinkBound = .{ .budget = std.math.maxInt(u32), .opener_id = null, .closer_id = closer, .forced = &.{}, .in_think = true };
+    // The thought decodes greedily and the lookup holds its continuation, so the round drafts exactly that.
+    var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, 16, .{ .temperature = 0.9, .thinking_temperature = 0.0, .think_bound = &bound, .seed = 1 }, &.{}, .{
+        .pld_enabled = true,
+        .lookup_prompt = &greedy,
+        .skip_lazy_preforward = true,
+    });
+    defer gen.deinit(a);
+    const res = (try gen.nextPld(a, 4, 1)) orelse return error.TestUnexpectedStop;
+    defer a.free(res.tokens);
+    try t.expectEqual(@as(u64, 1), gen.pld_attempted);
+    try t.expectEqualSlices(u32, greedy[0..1], res.tokens);
+    try t.expectEqual(closer, gen.next_token_id);
 }

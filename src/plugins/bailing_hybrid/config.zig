@@ -120,7 +120,7 @@ fn limitList(cfg: std.json.ObjectMap, key: []const u8, out: *[128]u8) ParseError
 /// Ling 3.0's `Parsed` facts beside the shell.
 fn lingFacts(c: *const Config, p: *abi.Parsed) void {
     // `--lora` (bailing_hybrid/lora.zig) on a resident pack; a streaming (EXL3) pack's projections run outside MLX.
-    p.caps = .{ .moe = c.num_experts > 0, .dflash_capture = true, .experts_stream = c.num_experts > 0, .lora = !c.streamed_bank };
+    p.caps = .{ .moe = c.num_experts > 0, .dflash_capture = true, .experts_stream = c.num_experts > 0, .experts_stream_prefetch = c.num_experts > 0, .lora = !c.streamed_bank };
     if (c.streamed_bank) {
         family.bankFacts(p);
         // The outside plugin's head computes a prompt row as the whole prompt's call does

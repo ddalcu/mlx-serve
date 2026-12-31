@@ -46,8 +46,8 @@ pub const Engine = struct {
     low_mem: bool,
 
     /// Every array of the engine lives and runs on `s`. `low_mem` (the host's policy, `Machine.low_mem`) loads the
-    /// encoder per request and frees it after the prompt (~0.1-0.3 s per image, ~1.8 GB lower peak).
-    pub fn loadOn(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: mlx.mlx_stream, low_mem: bool) !Engine {
+    /// encoder per request and frees it after the prompt (~0.1-0.3 s per image, ~1.8 GB lower peak). `fp8`: `config.fp8`.
+    pub fn loadOn(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: mlx.mlx_stream, low_mem: bool, fp8: bool) !Engine {
         var self: Engine = undefined;
         self.io = io;
         self.allocator = allocator;
@@ -62,7 +62,7 @@ pub const Engine = struct {
             self.te = try flux.loadTextEncoder(io, allocator, self.s, model_dir);
         }
         errdefer if (self.te) |*t| t.deinit();
-        self.dit = try flux.loadDit(io, allocator, self.s, model_dir);
+        self.dit = try flux.loadDit(io, allocator, self.s, model_dir, fp8);
         errdefer self.dit.deinit();
         self.vae = try flux.loadVae(io, allocator, self.s, model_dir);
         errdefer self.vae.deinit();

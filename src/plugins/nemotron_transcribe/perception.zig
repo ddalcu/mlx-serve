@@ -434,10 +434,8 @@ pub const Tower = struct {
         return (try t.pass(pcm, .{ .speakers = true })).speakers;
     }
 
-    /// The transcript's `units` (its words in spoken order, `<spk:N>` turn tags among them) timed over `pcm` by the CTC
-    /// head: per unit a start and an end in ms and the Sortformer column of its speaker (`NO_SPEAKER` for none), 3 u32
-    /// each; a tag's entry is zeros. `activity` is the clip's `[frames][speakers]` 10 ms speaker probabilities (empty:
-    /// no speaker information). gpa-owned.
+    /// One triple per unit (start and end in ms, speaker column or NO_SPEAKER), then confidences in thousandths.
+    /// Turn tags have zeros in both parts. `activity` holds 10 ms speaker probabilities or is empty. gpa-owned.
     pub fn wordTimes(t: *const Tower, pcm: []const f32, units: []const []const u8, activity: []const f32, speakers: u32) ![]u32 {
         const ctc = &(t.ctc orelse return error.NoCtcHead);
         const tok = &(ctc.tok orelse return error.NoAlignmentTokenizer);
@@ -461,17 +459,19 @@ pub const Tower = struct {
         }
         const timed = try t.alignTokens(pcm, words[0..n], activity, speakers);
         defer gpa.free(timed);
-        const out = try gpa.alloc(u32, 3 * units.len);
+        const out = try gpa.alloc(u32, 4 * units.len);
         errdefer gpa.free(out);
-        for (of_unit, 0..) |wi, i| {
+        for (of_unit, out[3 * units.len ..], 0..) |wi, *confidence, i| {
             if (wi < 0) {
                 @memset(out[3 * i ..][0..3], 0);
+                confidence.* = 0;
                 continue;
             }
             const x = timed[@intCast(wi)];
             out[3 * i] = @intFromFloat(@round(x.start * 1000));
             out[3 * i + 1] = @intFromFloat(@round(x.end * 1000));
             out[3 * i + 2] = if (x.speaker < 0) NO_SPEAKER else @intCast(x.speaker);
+            confidence.* = @intFromFloat(@round(x.confidence * 1000));
         }
         return out;
     }

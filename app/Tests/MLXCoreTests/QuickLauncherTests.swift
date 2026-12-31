@@ -63,6 +63,8 @@ final class QuickLauncherTests: XCTestCase {
         for tool in rejected {
             XCTAssertFalse(QuickLauncherLogic.isToolApproved(tool), "Expected \(tool) to be rejected")
         }
+        XCTAssertFalse(QuickLauncherLogic.isToolApproved("browse", arguments: ["action": "click"]))
+        XCTAssertFalse(QuickLauncherLogic.isToolApproved("browse", arguments: ["action": "executeJS"]))
     }
 
     // MARK: Submit decision

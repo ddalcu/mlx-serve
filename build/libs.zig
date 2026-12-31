@@ -48,8 +48,8 @@ pub const Embedded = struct {
     }
 };
 
-/// Static C extern modules (`@import("stb")`, `@import("webp")`),
-/// avoiding `addTranslateC` invocations on every graph.
+/// The image decoders the engine imports by name: stb's static C externs (`@import("stb")`, no `addTranslateC` on
+/// every graph) and the pure-Zig WebP decoder (`@import("webp")`).
 pub const CModules = struct {
     stb: *std.Build.Module,
     webp: *std.Build.Module,
@@ -57,10 +57,28 @@ pub const CModules = struct {
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) CModules {
         return .{
             .stb = b.createModule(.{ .root_source_file = b.path("src/ffi/stb.zig"), .target = target, .optimize = optimize }),
-            .webp = b.createModule(.{ .root_source_file = b.path("src/ffi/webp.zig"), .target = target, .optimize = optimize }),
+            .webp = webpModule(b, target, optimize),
         };
     }
 };
+
+/// ReleaseSafe outside Debug: the decoder parses untrusted request bytes, so its bounds and overflow checks stay on in
+/// a ReleaseFast server.
+fn webpModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/sdk/media/webp/root.zig"),
+        .target = target,
+        .optimize = if (optimize == .debug) .debug else .safe,
+    });
+}
+
+/// The WebP decoder's own tests (its module is not reached by the unit-test roots). A `-Dtest-filter` runs them whole
+/// when it names the decoder (`webp`, `sdk.media`), and skips them otherwise.
+pub fn addWebpTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, step: *std.Build.Step, filter: ?[]const u8) void {
+    if (filter) |f| if (std.mem.indexOf(u8, "sdk.media.webp", f) == null) return;
+    const tests = b.addTest(.{ .name = "test-webp", .root_module = webpModule(b, target, optimize) });
+    step.dependOn(&b.addRunArtifact(tests).step);
+}
 
 /// ANE prefill offload sources (lib/ane): the private-framework bridge and
 /// the per-layer MLP program builder, both ARC objc. Runtime-probed —
@@ -127,7 +145,8 @@ pub fn addLlamaLib(b: *std.Build, module: *std.Build.Module) void {
     // root). dyld tries every LC_RPATH entry in order and silently skips
     // ones that don't resolve, so listing both depths here is safe — each
     // binary finds its own and ignores the other.
-    if (os != .windows) {
+    // Mach-O only: an ELF loader reads "@loader_path/..." as a directory relative to the caller's.
+    if (os.isDarwin()) {
         module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/llama/lib" });
         module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/llama/lib" });
     }
@@ -160,8 +179,10 @@ pub fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
     // stays relocatable across machines. Two entries for the same reason —
     // the installed exe and the `zig build test` binary sit at different
     // depths under the build root.
-    module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/mlx/lib" });
-    module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
+    if (module.resolved_target.?.result.os.tag.isDarwin()) {
+        module.addRPath(.{ .cwd_relative = "@loader_path/../../lib/mlx/lib" });
+        module.addRPath(.{ .cwd_relative = "@loader_path/../../../lib/mlx/lib" });
+    }
 }
 
 /// The expert stream's C side (`src/sdk/weights/streamed/csrc/`, absorbed from davidtai/mlx-stream): the read pool

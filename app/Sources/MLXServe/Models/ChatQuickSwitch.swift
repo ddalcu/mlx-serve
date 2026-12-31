@@ -179,11 +179,7 @@ enum ChatQuickSwitch {
 enum ContinueReply {
     static func isEligible(_ messages: [ChatMessage],
                            serverRunning: Bool,
-                           busy: Bool,
-                           /// Apple's on-device model answers a prompt and
-                           /// cannot extend a reply already written.
-                           apple: Bool = false) -> Bool {
-        guard !apple else { return false }
+                           busy: Bool) -> Bool {
         guard serverRunning, !busy, let last = messages.last else { return false }
         guard last.role == .assistant else { return false }
         // Already being written.

@@ -22,17 +22,33 @@ struct OverrideBadge: Equatable, Identifiable {
 enum ModelOverrideBadges {
     static let maxVisible = 2
 
+    /// Short chip label for an engine key (`model-settings.json` / `meta.engine`).
+    static func engineBadgeText(_ engine: String) -> String {
+        switch engine {
+        case "llama": return "llama.cpp"
+        case "splash": return "Splash"
+        case "sushi": return "Sushi"
+        default: return engine.uppercased()
+        }
+    }
+
     /// `socket` is the speculation the server will dispatch (`DrafterGems.badge`),
     /// which shows without any override: a pack's own MTP head is not a setting.
     /// `engines` is what the running server says can serve the model (nil or empty:
     /// unknown); a stored engine outside it is not in effect and shows no badge.
+    /// `loadedEngine` is the active `meta.engine` when loaded, so non-MLX engines
+    /// (Splash, ANE, Sushi) show a chip even in Automatic mode.
     static func badges(_ o: ModelOverride, modelType: String, engines: [String]?, socket: SocketBadge,
-                       qwen4: Bool = false, loadedPrefill: Qwen4Prefill? = nil) -> [OverrideBadge] {
+                       qwen4: Bool = false, loadedPrefill: Qwen4Prefill? = nil,
+                       loadedEngine: String? = nil) -> [OverrideBadge] {
         var out: [OverrideBadge] = []
 
         if let e = o.engineChoice, engines.map({ $0.isEmpty || $0.contains(e) }) ?? true {
-            out.append(OverrideBadge(kind: .engine, text: e == "llama" ? "llama.cpp" : e.uppercased(),
+            out.append(OverrideBadge(kind: .engine, text: engineBadgeText(e),
                                      help: "Engine: " + ModelSettingsApply.engineLabel(e)))
+        } else if let active = loadedEngine, ["splash", "ane", "sushi"].contains(active) {
+            out.append(OverrideBadge(kind: .engine, text: engineBadgeText(active),
+                                     help: "Engine: " + ModelSettingsApply.engineLabel(active) + " (active)"))
         } else if ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType), let on = o.int8Prefill,
                   on != ModelSettingsApply.int8PrefillByDefault(modelType: modelType) {
             out.append(on ? OverrideBadge(kind: .engine, text: "Int8", help: "Engine: lossy int8 prefill", lossy: true)
@@ -61,7 +77,7 @@ enum ModelOverrideBadges {
         }
 
         if o.kvQuant != nil || o.ctxSize != nil {
-            let kv = o.kvQuant.map { $0 == .off ? "KV off" : "KV \($0.rawValue)-bit" }
+            let kv = o.kvQuant.map { "KV \($0 == .off ? "off" : $0.label)" }
             let ctx = o.ctxSize.map(contextLabel)
             let text = [kv, kv == nil ? ctx.map { "\($0) ctx" } : ctx].compactMap { $0 }.joined(separator: " · ")
             var help = [String]()

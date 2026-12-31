@@ -15,8 +15,9 @@ A pack has no root config.json: `pipeline.json` names it; Pixal3D keeps that nam
 | `config.zig` | MLX-free: claims (`kind`, shared with Pixal3D), the load bill, the per-resolution request bill |
 | `plugin.zig` | the media table: views, the body's fields (`parseOpts`, shared with Pixal3D), the refusals, the tiny pack |
 | `pipeline.zig` | the stages (`generateVoxels` = GPU half, `meshToGlb` = CPU half), image prep, export axes |
-| `trellis2.zig` | the flow DiT, sampler, sparse-structure decoder |
-| `sparse.zig` | voxel sets, the submanifold conv, the SC-VAE decoder and its `Plan` |
+| `trellis2.zig` | the flow DiT and sampler |
+| `../../sdk/mesh/ss_decoder.zig` | the sparse-structure conv3d decoder |
+| `../../sdk/mesh/sparse.zig` | voxel sets, the submanifold conv, the SC-VAE decoder and its `Plan` |
 | `mesh.zig` / `remesh.zig` | dual grid, cleanup, the volume sample and texels / the sign-free narrow-band remesh |
 
 ## Rules
@@ -60,7 +61,7 @@ A pack has no root config.json: `pipeline.json` names it; Pixal3D keeps that nam
 
 - The golden covers the GPU half; the CPU half (no sdk change) is covered by its hermetic tests.
 
-## The row from the root architecture table
+## Model facts
 
 microsoft/TRELLIS.2-4B (MIT): a `pipeline.json`-only pack (`pack_claims`), `.mesh` modality, always textured. Gated
 DINOv3 rides in the pack; no background remover (RMBG-2.0 is non-commercial), a cutout's alpha is the subject.

@@ -41,6 +41,8 @@ test {
     _ = @import("sdk/blocks/ssm/mamba2_decode.zig");
     _ = @import("sdk/blocks/hc/hc_decode2_test.zig");
     _ = @import("sdk/blocks/linear/qmatmul_test.zig");
+    _ = @import("sdk/blocks/linear/gemm_bf16_cuda.zig");
+    _ = @import("sdk/blocks/linear/gemm_mxfp8_cuda.zig");
     _ = @import("sdk/blocks/linear/qmv_rows_test.zig");
     _ = @import("sdk/blocks/linear/verify_projection_test.zig");
     _ = @import("sdk/blocks/linear/verify_qmm_test.zig");
@@ -100,10 +102,13 @@ test {
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");
+    _ = @import("host/plugin_ane_motion_test.zig");
     _ = @import("sdk/util/os_mutex.zig");
     _ = @import("sdk/util/crt.zig");
     _ = @import("sdk/util/large_page_allocator.zig");
     _ = @import("sdk/util/rtfmt.zig");
+    _ = @import("sdk/util/valkey_url.zig");
+    _ = @import("engines/mlx/cache/valkey_tier.zig");
     _ = @import("env.zig");
     _ = @import("sdk/util/win_io.zig");
     _ = @import("sdk/quant/gguf/claim.zig");
@@ -143,6 +148,9 @@ test {
     _ = @import("engines/llama/engine.zig");
     _ = @import("host/engines/served.zig");
     _ = @import("host/engines/sushi.zig");
+    _ = @import("engines/splash/protocol.zig");
+    _ = @import("engines/splash/families.zig");
+    _ = @import("engines/splash/engine.zig");
     _ = @import("engines/mlx/runtime/offload.zig");
     _ = @import("host/engines/stream.zig");
     _ = @import("host/engines/refusal.zig");
@@ -169,6 +177,8 @@ test {
     _ = @import("engines/mlx/spec/mtp_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_lookup.zig");
     _ = @import("host/http/server.zig");
+    _ = @import("host/http/routes.zig");
+    _ = @import("host/api/openapi.zig");
     _ = @import("host/api/cache_rdma.zig");
     _ = @import("engines/mlx/admission/admit.zig");
     _ = @import("engines/mlx/admission/bills.zig");
@@ -182,6 +192,7 @@ test {
     _ = @import("host/api/generation_settings.zig");
     _ = @import("sdk/config/model.zig");
     _ = @import("engines/mlx/generate.zig");
+    _ = @import("engines/mlx/prefill_interleave_rearm_test.zig");
     _ = @import("engines/mlx/transformer.zig");
     _ = @import("engines/mlx/vision_encoder.zig");
     _ = @import("sdk/vision/qwen_vision.zig");
@@ -192,10 +203,11 @@ test {
     _ = @import("plugins/deepseek_v41/vision.zig");
     _ = @import("plugins/qwen3_5/minicpm_vision.zig");
     _ = @import("plugins/qwen3_5/minicpm_canvas.zig");
-    _ = @import("plugins/qwen3_asr/audio_tower.zig");
+    _ = @import("plugins/qwen3_asr/audio_tower_test.zig");
     _ = @import("plugins/qwen3_asr/forced_align.zig");
     _ = @import("plugins/nemotron_diarization/diarization.zig");
     _ = @import("host/api/audio/transcription.zig");
+    _ = @import("host/api/audio/motion.zig");
     _ = @import("host/api/speech.zig");
     _ = @import("sdk/vision/mrope.zig");
     _ = @import("engines/ane/engine.zig");
@@ -349,6 +361,7 @@ test {
     _ = @import("sdk/weights/lora.zig");
     _ = @import("sdk/weights/glp.zig");
     _ = @import("sdk/weights/load.zig");
+    _ = @import("sdk/weights/dist_cut.zig");
     _ = @import("sdk/ane/offload.zig");
     _ = @import("engines/ane/dflash.zig");
     _ = @import("engines/ane/lm.zig");
@@ -366,6 +379,7 @@ test {
     _ = @import("plugins/minimax_h3/vsa.zig");
     _ = @import("plugins/minimax_h3/cluster.zig");
     _ = @import("engines/mlx/cluster/distributed.zig");
+    _ = @import("engines/mlx/cluster/overlap_test.zig");
     _ = @import("plugins/minimax_h3/vision.zig");
     _ = @import("plugins/minimax_h3/vae.zig");
     _ = @import("plugins/minimax_h3/audio.zig");
@@ -387,8 +401,10 @@ test {
     _ = @import("host/media_jobs/plugin/http.zig");
     _ = @import("plugins/yue2/yue2.zig");
     _ = @import("sdk/bases/dit.zig");
-    _ = @import("plugins/trellis2/sparse.zig");
+    _ = @import("sdk/mesh/sparse.zig");
+    _ = @import("sdk/mesh/ss_decoder.zig");
     _ = @import("plugins/trellis2/trellis2.zig");
+    _ = @import("sdk/vision/dinov2.zig");
     _ = @import("sdk/vision/dinov3.zig");
     _ = @import("plugins/trellis2/mesh.zig");
     _ = @import("plugins/trellis2/remesh.zig");

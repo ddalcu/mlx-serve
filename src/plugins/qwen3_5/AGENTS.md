@@ -5,10 +5,9 @@ Owns `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text` (Qwen3.5 / 3.6
 run by the engine). `qwen3_next` reuses this plugin's load and forward (`plugins/qwen3_next`).
 
 - Forward: `Decoder(TableEmbed, RmsNorm, Either(Gdn, GatedAttention), GatedMlp | Moe, AddNorm, LmHead)`; GDN state
-  through `CacheOps.state`. Bit-equal to the layered forward through the table (`proof_test.zig`: dense / MoE,
-  4-bit / bf16, cold + warm chunks, decode, captured verify rows, every recurrent state and capture) and to the GDN
-  batched driver (two slots: decode, verify rows, decode). `served_test.zig` proves the table through the engine's
-  plugin driver over the legacy ModelConfig: steps, partial-accept rollbacks, the lookup loop, batched ticks and a
+  through `CacheOps.state`. Proofs, bit-equal to frozen tapes (`proof_test.zig`: dense / MoE, 4-bit / bf16, cold + warm
+  chunks, decode, captured verify rows, every recurrent state and capture, two batched slots). `served_test.zig` proves
+  the table through the engine's plugin driver: steps, partial-accept rollbacks, the lookup loop, batched ticks and a
   batched verify, an image prompt on the M-RoPE table across a chunk boundary.
 - `Forward.bidirectional`: a prompt from an empty cache whose gated-attention layers read every row (GDN stays causal),
   for decision readouts an outside plugin runs through `Host.model_claimant` (`bidirectional_test.zig`, kit `_trunk_probe`).
@@ -24,17 +23,16 @@ run by the engine). `qwen3_next` reuses this plugin's load and forward (`plugins
   loader, its forward the sidecar arm's over the plugin's embedding and the head cache behind `cache_ops`; a MoE
   trunk's head runs its experts through the plugin's MoE block (no one-expert views, routing op by op, the shared gate
   as loaded, as the arm's `MoeMlpWeights`). The readout reads the trunk head `trunk_weight` lends. `mtp_test.zig`
-  proves dense, qwen3_5_moe and qwen3_next heads through the driver against the legacy arm (history, merged and
+  proves dense, qwen3_5_moe and qwen3_next heads through the driver (history, merged and
   every-row steps, draft picks, a pinned-depth round loop).
-- DFlash (`trunk_weight` + `dflash_capture`, every layout). With a drafter bound an affine dense trunk runs the
-  `.mma` row-exact lane (`sdk/bases/blocks/row_exact.zig`, set at load where every projection fits): projections,
-  joined groups at every lane width, attention through `lane_attn`/`row_attn`. `served_test.zig` proves it against
-  the legacy `rowExactDecode` and a verify row against serial decode, bit for bit (`exact_drafted`). A dense trunk
-  (bf16 too, as legacy) declares `spec_tree` (DFlash2 draft trees: tree-masked attention on per-depth RoPE, the GDN
-  tree recurrence, the round's input state + prework left for the engine's commit); the `.mma` lane tiles its
-  projections in place when a drafter binds (`SpecHooks.tile_lanes`). Both proven against the legacy trunk (and
-  serial decode along each row's ancestors) in `served_test.zig`. bf16 and MoE
-  trunks take DFlash without `exact_drafted` (a bf16 matmul's bits follow its row count; legacy claimed them).
+- DFlash (`trunk_weight` + `dflash_capture`, every layout). With a drafter bound an affine dense trunk runs the `.mma`
+  row-exact lane (`sdk/bases/blocks/row_exact.zig`, set at load where every projection fits): projections, joined groups
+  at every lane width, attention through `lane_attn`/`row_attn`. `served_test.zig` proves a verify row against serial
+  decode, bit for bit (`exact_drafted`). A dense trunk (bf16 too) declares `spec_tree` (DFlash2 draft trees: tree-masked
+  attention on per-depth RoPE, the GDN tree recurrence, the round's input state + prework left for the engine's commit);
+  the `.mma` lane tiles its projections in place when a drafter binds (`SpecHooks.tile_lanes`). Both are proven against
+  serial decode along each row's ancestors in `served_test.zig`. bf16 and MoE trunks take DFlash without `exact_drafted`
+  (a bf16 matmul's bits follow its row count).
 - `--lora` (`sdk/weights/lora.zig`: PEFT or mlx-lm, the `qwen3_5` module table, `textRef`): `attachLora(Base, ...)`
   serves the launch's one adapter unfused on a dense trunk (affine, mxfp4/nvfp4/mxfp8, bf16, or Prism) in the trunk's
   activation dtype; `--lora-module` is refused by name (these refs are fixed at load). `Caps.lora` is set for dense
@@ -47,15 +45,15 @@ run by the engine). `qwen3_next` reuses this plugin's load and forward (`plugins
   `mlp_only_layers`, pooling, `quantization_config.quant_method` / `expert_quant` / `modules` (ModelOpt, EXL3; Hadamard
   outside `prism_hadamard_qwen35`),
   2-bit group-128.
-- ANE prefill (`Caps.ane_prefill`, not Qwen3-Next or Prism): `WeightHooks.layer_weight` lends each dense MLP and
-  joined q|k|v / z to the engine's build; a prompt chunk's `Forward.offload` takes them at the legacy seams
-  (`GatedMlp`, the GDN projections). `ane_test.zig` proves the build's inputs and the seam against the legacy shell.
+- ANE prefill (`Caps.ane_prefill`, not Qwen3-Next or Prism): `WeightHooks.layer_weight` lends each dense MLP and joined
+  q|k|v / z to the engine's build; a prompt chunk's `Forward.offload` takes them at its seams (`GatedMlp`, the GDN
+  projections). `ane_test.zig` proves the build's inputs and the seam.
 - Not carried by the blocks (so not declared): grouped-verify `projected` slices. The `int8_prefill` setting (LOSSY, default on here)
   reaches a tiled dense trunk through `lane_qmm.setInt8Prefill` (4/6/8-bit; 5-bit declines by name, widths off a multiple of 64 take the fp prefill).
 - Prism packs (`plugins/prism_hadamard_qwen35`) are this plugin's dense trunk with `Config.hadamard_block`: the `.prism`
   body (`Prism` base), one `rht.Registry` per model, f16 activations, an f32 GDN state.
 
-## Rules (from root AGENTS.md)
+## Rules
 - Every qwen3.5/3.6/3.8 checkpoint is hd 256: read the CHECKPOINT before porting an hd-128 kernel.
 - A GDN trunk's `KVCache.step` is 0 forever: batched rope offsets read the slot's `moe_seq_offset`, which the batched
   tick ADVANCES. Bar: `test_batched_equivalence.sh`.

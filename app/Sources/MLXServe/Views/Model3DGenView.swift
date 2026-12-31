@@ -78,7 +78,8 @@ struct Model3DGenView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     modelSection
                     photoSection
-                    advancedSection
+                    // FLiTo takes nothing but the photo and the seed.
+                    if model.family != .flito { advancedSection }
                     // Generate stands apart from the settings it acts on.
                     actionRow.padding(.top, 14)
                 }
@@ -207,6 +208,7 @@ struct Model3DGenView: View {
                 case .hunyuan3d: hunyuanControls
                 case .trellis2, .pixal3d: cascadeControls
                 case .idol: splatControls
+                case .flito: EmptyView()
                 }
                 // The request has always carried a seed and the service drew a
                 // random one per run, so a mesh you liked could never be made
@@ -404,7 +406,7 @@ struct Model3DGenView: View {
                 Text(URL(fileURLWithPath: path).lastPathComponent)
                     .font(.app(.caption)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
-                if model.family == .idol {
+                if model.family.makesSplats {
                     Button { exportPLY(path) } label: { Image(systemName: "square.and.arrow.up") }
                         .buttonStyle(.borderless).help("Save as .ply, the format splat viewers open")
                 }

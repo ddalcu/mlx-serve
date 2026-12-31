@@ -19,6 +19,7 @@
 //! here; only the thin curl/spawn wrappers need a live network.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const env = @import("../../env.zig");
 const build_options = @import("build_options");
 const ollama = @import("../api/ollama/translate.zig");
@@ -26,6 +27,8 @@ const model_discovery = @import("../registry/discovery.zig");
 const served_media = @import("../media_jobs/plugin/served.zig");
 const log = @import("../../sdk/util/log.zig");
 const hub = @import("../../sdk/util/hub.zig");
+const providers = @import("../api/providers.zig");
+const curl_auth = @import("../curl_auth.zig");
 
 // ── Unparsed-argument reporting ─────────────────────────────────────────
 
@@ -64,6 +67,28 @@ pub fn classifyUnparsedArg(arg: []const u8, is_last: bool) ArgReject {
     if (is_flag and std.mem.indexOfScalar(u8, arg, '=') != null) return .equals_form;
     if (is_flag and is_last) return .missing_value;
     return .unknown;
+}
+
+/// A size flag's value: `<n>KB|MB|GB` (all upper or all lower case, powers of 1024), `<n>B` for bytes, `off` = 0.
+/// A bare number is GB, so `10` is a usable cap and never ten bytes, which no cache entry fits under.
+pub fn parseSizeArg(s: []const u8) !u64 {
+    if (std.mem.eql(u8, s, "off")) return 0;
+    var end: usize = s.len;
+    var mult: u64 = 1 << 30;
+    if (std.mem.endsWith(u8, s, "GB") or std.mem.endsWith(u8, s, "gb")) {
+        end -= 2;
+    } else if (std.mem.endsWith(u8, s, "MB") or std.mem.endsWith(u8, s, "mb")) {
+        end -= 2;
+        mult = 1 << 20;
+    } else if (std.mem.endsWith(u8, s, "KB") or std.mem.endsWith(u8, s, "kb")) {
+        end -= 2;
+        mult = 1 << 10;
+    } else if (std.mem.endsWith(u8, s, "B") or std.mem.endsWith(u8, s, "b")) {
+        end -= 1;
+        mult = 1;
+    }
+    const n = std.fmt.parseInt(u64, s[0..end], 10) catch return error.InvalidSize;
+    return std.math.mul(u64, n, mult) catch error.InvalidSize;
 }
 
 // ── Alias table ─────────────────────────────────────────────────────────
@@ -129,7 +154,7 @@ pub const Resolved = struct {
 ///   "gemma4" / "gemma4:12b"           (alias table)
 ///   "org/repo" / "org/repo:tag"       (direct, tag stripped)
 ///   "hf.co/org/repo", "huggingface.co/org/repo"
-/// Returns null for unknown alias-shaped names (no '/').
+/// Returns null for unknown alias-shaped names (no '/') and for a '/' name that is not a repo id.
 pub fn resolveShortName(name: []const u8) ?Resolved {
     var n = name;
     for ([_][]const u8{ "hf.co/", "huggingface.co/", "https://huggingface.co/" }) |prefix| {
@@ -142,6 +167,7 @@ pub fn resolveShortName(name: []const u8) ?Resolved {
     n = ollama.stripTag(n);
     if (n.len == 0) return null;
     if (std.mem.indexOfScalar(u8, n, '/') != null) {
+        if (!isRepoId(n)) return null;
         // Direct org/repo reference; a tag picks a GGUF quant.
         const tag = if (tagged.len > n.len) tagged[n.len + 1 ..] else "";
         return .{ .repo = n, .quant = if (std.mem.eql(u8, tag, "latest")) "" else tag };
@@ -164,6 +190,17 @@ pub fn resolveShortName(name: []const u8) ?Resolved {
         }
     }
     return null;
+}
+
+/// Exactly `org/repo` in the Hub's name alphabet: the id becomes a path under the models root and part of a URL.
+fn isRepoId(id: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, id, '/');
+    var count: usize = 0;
+    while (parts.next()) |part| : (count += 1) {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+        for (part) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
+    }
+    return count == 2;
 }
 
 /// `~/.mlx-serve/models/<org>/<repo>` — the single models root shared with
@@ -283,7 +320,7 @@ pub fn isTorchShadowBin(path: []const u8) bool {
 
 pub fn shouldDownload(path: []const u8) bool {
     if (std.mem.indexOfScalar(u8, path, '/')) |_| {
-        const sidecar_dirs = [_][]const u8{ "mtp/", "drafter/", "g2p/", "speech_tokenizer/", "engram/", "tensors/", "audio_tokenizer/" };
+        const sidecar_dirs = [_][]const u8{ "mtp/", "drafter/", "g2p/", "speech_tokenizer/", "engram/", "tensors/", "audio_tokenizer/", "loop/" };
         for (sidecar_dirs) |d| {
             if (std.mem.startsWith(u8, path, d)) break;
         } else return false;
@@ -293,6 +330,8 @@ pub fn shouldDownload(path: []const u8) bool {
 
 /// The name filter alone: a media pack keeps what passes it at any depth.
 fn shouldDownloadFile(path: []const u8) bool {
+    // `.mistral5-stq` marks a Sushi Mistral 5 pack (same exception as the app's `selectNeededFiles`).
+    if (std.mem.eql(u8, path, ".mistral5-stq")) return true;
     if (path.len == 0 or path[0] == '.') return false;
     const skip_exact = [_][]const u8{ "README.md", "LICENSE", "LICENSE.txt", "USE_POLICY.md" };
     for (skip_exact) |s| {
@@ -317,31 +356,38 @@ pub const Reporter = struct {
     /// One human-readable status line per call (no trailing newline).
     reportFn: *const fn (impl: *anyopaque, line: []const u8) void,
 
+    /// Whether whoever asked for the pull went away, which ends it.
+    goneFn: ?*const fn (impl: *anyopaque) bool = null,
+
     pub fn say(self: Reporter, comptime fmt: []const u8, args: anytype) void {
         var buf: [512]u8 = undefined;
         const line = std.fmt.bufPrint(&buf, fmt, args) catch return;
         self.reportFn(self.impl, line);
     }
+
+    /// The name `providers.pollRead` probes while it waits on curl.
+    pub fn peerClosed(self: Reporter) bool {
+        return if (self.goneFn) |f| f(self.impl) else false;
+    }
 };
 
-/// Appends the shared curl argv prefix; returns the owned Authorization
-/// header string when HF_TOKEN is set (caller frees).
-fn curlBaseArgs(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator) !?[]u8 {
+/// Appends the shared curl argv prefix; returns the Authorization header when HF_TOKEN is set
+/// (caller `deinit`s it once curl has exited).
+fn curlBaseArgs(list: *std.ArrayList([]const u8), allocator: std.mem.Allocator) !?curl_auth.AuthHeader {
     try list.appendSlice(allocator, &.{ "curl", "-fL", "--retry", "3", "--retry-delay", "2" });
-    if (env.get(.HF_TOKEN)) |tok| {
-        const header = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{std.mem.span(tok)});
-        try list.appendSlice(allocator, &.{ "-H", header });
-        return header;
-    }
-    return null;
+    const tok = env.get(.HF_TOKEN) orelse return null;
+    const auth = try curl_auth.AuthHeader.init(allocator, std.mem.span(tok));
+    errdefer auth.deinit(allocator);
+    try list.appendSlice(allocator, &.{ "-H", auth.arg });
+    return auth;
 }
 
 /// GET a small HTTPS document (the tree listing) via curl; returns stdout.
 fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
-    const header_storage = try curlBaseArgs(&argv, allocator);
-    defer if (header_storage) |h| allocator.free(h);
+    const auth = try curlBaseArgs(&argv, allocator);
+    defer if (auth) |a| a.deinit(allocator);
     try argv.appendSlice(allocator, &.{ "-s", url });
     const result = std.process.run(allocator, io, .{
         .argv = argv.items,
@@ -361,14 +407,20 @@ fn curlFetch(allocator: std.mem.Allocator, io: std.Io, url: []const u8) ![]u8 {
 /// Download one file to `<dest_dir>/<file>` via curl (`-C -` resume onto a
 /// .partial, atomic rename on success). `show_progress` inherits stderr so
 /// the terminal gets curl's progress bar; the server-side pull passes false.
-fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_path: []const u8, show_progress: bool) !void {
+/// `size` (0 = the listing gave none) is what the finished file must weigh.
+fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_path: []const u8, size: u64, reporter: Reporter, show_progress: bool) !void {
     const partial = try std.fmt.allocPrint(allocator, "{s}.partial", .{dest_path});
     defer allocator.free(partial);
+    // The app writes its `.partial` at several offsets and keeps them in this sidecar: a resume from the
+    // file's length would leave the holes, and the size check would pass.
+    const parts = try std.fmt.allocPrint(allocator, "{s}.parts", .{partial});
+    defer allocator.free(parts);
+    if (std.Io.Dir.cwd().statFile(io, parts, .{})) |_| return error.PartialFromApp else |_| {}
 
     var argv = std.ArrayList([]const u8).empty;
     defer argv.deinit(allocator);
-    const header_storage = try curlBaseArgs(&argv, allocator);
-    defer if (header_storage) |h| allocator.free(h);
+    const auth = try curlBaseArgs(&argv, allocator);
+    defer if (auth) |a| a.deinit(allocator);
     try argv.appendSlice(allocator, &.{ "--create-dirs", "-C", "-", "-o", partial });
     if (show_progress) {
         try argv.append(allocator, "--progress-bar");
@@ -380,13 +432,28 @@ fn curlDownload(allocator: std.mem.Allocator, io: std.Io, url: []const u8, dest_
     var child = std.process.spawn(io, .{
         .argv = argv.items,
         .stdin = .ignore,
-        .stdout = .ignore,
+        .stdout = .pipe,
         .stderr = if (show_progress) .inherit else .ignore,
     }) catch return error.DownloadFailed;
+    defer child.kill(io);
+    // The body goes to `-o`, so the pipe only ends when curl does, and the wait notices a client that left.
+    var buf: [256]u8 = undefined;
+    while ((providers.pollRead(child.stdout.?, &buf, reporter) catch |err| return switch (err) {
+        error.ClientGone => error.PullCancelled,
+        else => error.DownloadFailed,
+    }) > 0) {}
     const term = child.wait(io) catch return error.DownloadFailed;
     switch (term) {
         .exited => |code| if (code != 0) return error.DownloadFailed,
         else => return error.DownloadFailed,
+    }
+    // A wrong length is not a resumable prefix (other bytes than listed): it goes, so the next pull starts over.
+    if (size > 0) {
+        const st = std.Io.Dir.cwd().statFile(io, partial, .{}) catch return error.DownloadFailed;
+        if (st.size != size) {
+            std.Io.Dir.cwd().deleteFile(io, partial) catch {};
+            return error.DownloadFailed;
+        }
     }
     std.Io.Dir.renameAbsolute(partial, dest_path, io) catch return error.DownloadFailed;
 }
@@ -400,13 +467,18 @@ fn fileSizeAt(io: std.Io, dir_path: []const u8, rel: []const u8) ?u64 {
     return st.size;
 }
 
+const PULL_MARKER = model_discovery.PULL_MARKER;
+/// Held locked by the one pull writing a directory: two curls resuming one `.partial` interleave their bytes.
+/// Never deleted, so every pull locks the same file.
+const PULL_LOCK = ".pull.lock";
+
 /// True when the model directory already holds a COMPLETE, loadable
 /// checkpoint. "config.json exists" is NOT enough: an interrupted `pull`
 /// (Ctrl-C mid-weights) leaves config.json + *.partial, and treating that
 /// as present skipped the resume and fed a weightless dir to the loader
 /// (live SIGSEGV — see tests/test_partial_download.sh). Complete means: no
 /// .partial leftovers anywhere (top level or one subdir deep, e.g.
-/// mtp/weights.safetensors.partial), plus config.json AND at least one
+/// mtp/weights.safetensors.partial) and no unfinished pull, plus config.json AND at least one
 /// .safetensors for MLX dirs — or any .gguf, which is self-contained.
 pub fn modelPresent(io: std.Io, dir_path: []const u8) bool {
     if (dir_path.len == 0 or !std.fs.path.isAbsolute(dir_path)) return false;
@@ -423,7 +495,7 @@ fn modelPresentInDir(io: std.Io, dir: std.Io.Dir) bool {
     while (it.next(io) catch null) |entry| {
         switch (entry.kind) {
             .file => {
-                if (std.mem.endsWith(u8, entry.name, ".partial")) return false;
+                if (std.mem.endsWith(u8, entry.name, ".partial") or std.mem.eql(u8, entry.name, PULL_MARKER)) return false;
                 if (std.mem.eql(u8, entry.name, "config.json") or std.mem.eql(u8, entry.name, "params.json")) has_config = true;
                 if (std.mem.endsWith(u8, entry.name, ".safetensors")) has_safetensors = true;
                 if (std.mem.endsWith(u8, entry.name, ".gguf")) has_gguf = true;
@@ -498,9 +570,24 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
     }
     reporter.say("{d} files, {d} MB total", .{ wanted, total_bytes / (1024 * 1024) });
 
+    var dest = try std.Io.Dir.cwd().createDirPathOpen(io, dest_dir, .{});
+    defer dest.close(io);
+    // A filesystem without file locks (some network mounts) pulls unlocked rather than not at all.
+    const lock: ?std.Io.File = dest.createFile(io, PULL_LOCK, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.FileLocksUnsupported => null,
+        error.WouldBlock => {
+            reporter.say("error: {s} is already being pulled", .{resolved.repo});
+            return error.PullInFlight;
+        },
+        else => return err,
+    };
+    defer if (lock) |l| l.close(io);
+    try dest.writeFile(io, .{ .sub_path = PULL_MARKER, .data = "" });
+
     var idx: usize = 0;
     for (files) |f| {
         if (!wantedFile(r, f.path, media)) continue;
+        if (reporter.peerClosed()) return error.PullCancelled;
         idx += 1;
         const dest_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, f.path });
         defer allocator.free(dest_path);
@@ -515,11 +602,16 @@ pub fn pullRepo(allocator: std.mem.Allocator, io: std.Io, resolved: Resolved, de
         reporter.say("[{d}/{d}] pulling {s} ({d} MB)", .{ idx, wanted, f.path, f.size / (1024 * 1024) });
         const url = try std.fmt.allocPrint(allocator, "{s}/{s}/resolve/main/{s}", .{ hub.base(), resolved.repo, f.path });
         defer allocator.free(url);
-        curlDownload(allocator, io, url, dest_path, show_progress) catch {
-            reporter.say("error: download failed for {s} (partial kept — rerun to resume)", .{f.path});
+        curlDownload(allocator, io, url, dest_path, f.size, reporter, show_progress) catch |err| {
+            switch (err) {
+                error.PullCancelled => return err,
+                error.PartialFromApp => reporter.say("error: the app has an unfinished download of {s}: finish it there, or delete {s}.partial and {s}.partial.parts", .{ f.path, f.path, f.path }),
+                else => reporter.say("error: download failed for {s} (rerun to resume)", .{f.path}),
+            }
             return error.PullFailed;
         };
     }
+    try dest.deleteFile(io, PULL_MARKER);
     reporter.say("success: {s} ready", .{resolved.repo});
 }
 
@@ -780,6 +872,8 @@ fn printModelRow(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, di
     defer if (abs) |a| allocator.free(a);
     const kind_label: []const u8 = blk: {
         const a = abs orelse break :blk "?";
+        // As discovery decides it, so `list` never offers what `/v1/models` leaves out.
+        if (!model_discovery.isGgufModelPath(io, a) and model_discovery.halfPulled(io, dir.*)) break :blk "incomplete";
         const kind = model_discovery.classifyModelPath(io, allocator, a) orelse break :blk "?";
         break :blk kind.label();
     };
@@ -1026,6 +1120,26 @@ fn streamOneTurn(allocator: std.mem.Allocator, io: std.Io, url: []const u8, body
 
 const testing = std.testing;
 
+test "cli: HF_TOKEN reaches the Hub without appearing in curl's argv" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var upstream: curl_auth.TestUpstream = .{
+        .token = "hf_argv_probe_93c1",
+        .reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    };
+    var held = env.override(.HF_TOKEN, "hf_argv_probe_93c1");
+    defer held.restore();
+    try upstream.start();
+    var url: [64]u8 = undefined;
+    const body = curlFetch(a, std.testing.io, try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/tree", .{upstream.port}));
+    upstream.join();
+    defer if (body) |b| a.free(b) else |_| {};
+    try std.testing.expectEqualStrings("ok", try body);
+    try std.testing.expectEqual(1, upstream.authorized);
+    try std.testing.expectEqual(1, upstream.seen);
+    try std.testing.expectEqual(0, upstream.listed);
+}
+
 test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
     // Bare alias picks the family default.
     try testing.expectEqualStrings("mlx-community/gemma-4-e4b-it-4bit", resolveShortName("gemma4").?.repo);
@@ -1050,6 +1164,19 @@ test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
     try testing.expect(resolveShortName("gemma4:nosuchtag") == null);
 }
 
+test "cli: a direct repo id is exactly org/repo, so it cannot leave the models root or bend the Hub URL" {
+    // The id is joined onto ~/.mlx-serve/models and spliced into the listing URL.
+    for ([_][]const u8{
+        "../../api/models/org/repo", "org/repo/../../../x", "x/..",       "./x",         "org/.",
+        "/abs/path",                 "org//repo",           "org/repo/",  "org/repo?x",  "org/repo#x",
+        "org/re%2e",                 "org/a\\..\\..",       "hf.co/../x", "a/b/c",       "hf.co/org",
+    }) |bad| try testing.expect(resolveShortName(bad) == null);
+    // Dots, dashes and underscores are part of real names; a tag still picks a quant.
+    const r = resolveShortName("Qwen-x/Qwen3.6-27B_GGUF:Q4_K_M").?;
+    try testing.expectEqualStrings("Qwen-x/Qwen3.6-27B_GGUF", r.repo);
+    try testing.expectEqualStrings("Q4_K_M", r.quant);
+}
+
 test "cli: modelDestPath layout" {
     const allocator = testing.allocator;
     const p = try modelDestPath(allocator, "/Users/x", "org/repo");
@@ -1067,7 +1194,11 @@ test "cli: shouldDownload chat-default selection" {
     try testing.expect(shouldDownload("drafter/model.safetensors"));
     // A model that speaks (LFM3-Audio, Omni): its speech codec.
     try testing.expect(shouldDownload("audio_tokenizer/model.safetensors"));
+    // A Sushi pack bakes its looped-reasoning adapter in `loop/`; its card art stays out.
+    try testing.expect(shouldDownload("loop/loop_adapter_mlx.safetensors"));
+    try testing.expect(!shouldDownload("assets/decode.png"));
     try testing.expect(!shouldDownload(".gitattributes"));
+    try testing.expect(shouldDownload(".mistral5-stq")); // a Sushi Mistral 5 pack's marker
     try testing.expect(!shouldDownload("README.md"));
     try testing.expect(!shouldDownload("assets/demo.png"));
     try testing.expect(!shouldDownload("banner.png"));
@@ -1454,6 +1585,28 @@ test "cli: list shows a split quant in its quant folder, and an org of split rep
     }
 }
 
+test "cli: list marks a half-pulled checkpoint incomplete, not a GGUF with one quant cut" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "org/cut");
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/cut/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/cut/model.safetensors.partial", .data = "x" });
+    try tmp.dir.createDirPath(io, "org/gguf");
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/gguf/m-Q4_K_M.gguf", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/gguf/m-Q8_0.gguf.partial", .data = "x" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try testing.expectEqual(@as(usize, 2), try listTree(io, testing.allocator, &w, &tmp.dir, root));
+    var lines = std.mem.tokenizeScalar(u8, w.buffered(), '\n');
+    while (lines.next()) |line| {
+        try testing.expectEqual(std.mem.startsWith(u8, line, "org/cut "), std.mem.indexOf(u8, line, "incomplete") != null);
+    }
+}
+
 test "ggufGroup: split parts group together, quants apart, mmproj never" {
     try testing.expectEqualStrings("M-Q4_K_M", ggufGroup("M-Q4_K_M.gguf").?);
     try testing.expectEqualStrings("Q8_0/M-Q8_0", ggufGroup("Q8_0/M-Q8_0-00001-of-00003.gguf").?);
@@ -1500,6 +1653,26 @@ test "absolutizeModelPath: absolute wins; relatives fold off the cwd" {
     try testing.expectEqualStrings("/cwd/a/b", try absolutizeModelPath(a, "/cwd", "a/./b"));
 }
 
+test "parseSizeArg: a number without a unit is GB" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    try testing.expectEqual(10 * gib, try parseSizeArg("10"));
+    try testing.expectEqual(10 * gib, try parseSizeArg("10GB"));
+    try testing.expectEqual(10 * gib, try parseSizeArg("10gb"));
+    try testing.expectEqual(@as(u64, 512 * 1024 * 1024), try parseSizeArg("512MB"));
+    try testing.expectEqual(@as(u64, 4096 * 1024), try parseSizeArg("4096kb"));
+    try testing.expectEqual(@as(u64, 4096), try parseSizeArg("4096B"));
+    try testing.expectEqual(@as(u64, 0), try parseSizeArg("0"));
+    try testing.expectEqual(@as(u64, 0), try parseSizeArg("off"));
+}
+
+test "parseSizeArg: a malformed or overflowing size is refused" {
+    for ([_][]const u8{ "", "B", "GB", "ten", "1.5GB", "-1", "10 GB", "10G" }) |bad|
+        try testing.expectError(error.InvalidSize, parseSizeArg(bad));
+    try testing.expectEqual(@as(u64, 0xFFFFFFFFC0000000), try parseSizeArg("17179869183GB"));
+    try testing.expectError(error.InvalidSize, parseSizeArg("17179869184GB"));
+    try testing.expectError(error.InvalidSize, parseSizeArg("18446744073709551615"));
+}
+
 test "pickMtpSidecar: the head quantized like the trunk, else the smallest" {
     var p1 = "MTP/mtp-M-BF16.gguf".*;
     var p2 = "MTP/mtp-M-Q4_K_M.gguf".*;
@@ -1508,4 +1681,274 @@ test "pickMtpSidecar: the head quantized like the trunk, else the smallest" {
     try testing.expectEqualStrings("MTP/mtp-M-Q8_0.gguf", pickMtpSidecar(&files, "Q8_0/M-Q8_0"));
     try testing.expectEqualStrings("MTP/mtp-M-Q4_K_M.gguf", pickMtpSidecar(&files, "M-UD-IQ1_M"));
     try testing.expectEqualStrings("", pickMtpSidecar(files[0..0], "M-Q4_K_M"));
+}
+
+const no_fake_hub = builtin.os.tag == .windows or build_options.mas;
+
+/// A hub on loopback serving `org/repo`: config.json and two 4-byte shards.
+const FakeHub = struct {
+    listener: std.c.fd_t,
+    port: u16,
+    /// How the second shard goes wrong. `stall`: headers, then nothing for 8 s.
+    second: enum { ok, missing, short, stall } = .ok,
+    stalls: std.atomic.Value(u32) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn listen() !FakeHub {
+        const lst = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
+        var sa: std.posix.sockaddr.in = .{ .port = 0, .addr = @bitCast([4]u8{ 127, 0, 0, 1 }) };
+        var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
+        if (lst < 0 or std.c.bind(lst, @ptrCast(&sa), len) != 0 or std.c.listen(lst, 8) != 0 or
+            std.c.getsockname(lst, @ptrCast(&sa), &len) != 0) return error.Sock;
+        return .{ .listener = lst, .port = std.mem.bigToNative(u16, sa.port) };
+    }
+
+    fn run(self: *FakeHub) void {
+        var held: [8]std.c.fd_t = undefined;
+        var n_held: usize = 0;
+        var held_ms: u32 = 0;
+        defer for (held[0..n_held]) |fd| {
+            _ = std.c.close(fd);
+        };
+        while (!self.stop.load(.acquire)) {
+            var fds = [_]std.posix.pollfd{.{ .fd = self.listener, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&fds, 20) catch return;
+            if (n_held > 0) {
+                held_ms += 20;
+                if (held_ms > 8000) {
+                    for (held[0..n_held]) |fd| _ = std.c.close(fd);
+                    n_held = 0;
+                }
+            }
+            if (ready == 0) continue;
+            const c = std.c.accept(self.listener, null, null);
+            if (c < 0) continue;
+            var req: [2048]u8 = undefined;
+            var got: usize = 0;
+            while (got < req.len and std.mem.indexOf(u8, req[0..got], "\r\n\r\n") == null) {
+                const n = std.c.read(c, req[got..].ptr, req.len - got);
+                if (n <= 0) break;
+                got += @intCast(n);
+            }
+            const second = std.mem.indexOf(u8, req[0..got], "-00002-of-") != null;
+            if (second and self.second == .stall and n_held < held.len) {
+                const head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+                _ = std.c.write(c, head.ptr, head.len);
+                held[n_held] = c;
+                n_held += 1;
+                held_ms = 0;
+                _ = self.stalls.fetchAdd(1, .release);
+                continue;
+            }
+            defer _ = std.c.close(c);
+            const body: ?[]const u8 = if (std.mem.indexOf(u8, req[0..got], "/api/models/") != null)
+                \\[{"type":"file","path":"config.json","size":2},
+                \\ {"type":"file","path":"model-00001-of-00002.safetensors","size":4},
+                \\ {"type":"file","path":"model-00002-of-00002.safetensors","size":4}]
+            else if (std.mem.indexOf(u8, req[0..got], "/config.json") != null)
+                "{}"
+            else if (!second)
+                "AAAA"
+            else switch (self.second) {
+                .missing => null,
+                .short => "BBB",
+                else => "BBBB",
+            };
+            var out: [512]u8 = undefined;
+            const range = "\r\nRange: bytes=";
+            const from: usize = if (std.mem.indexOf(u8, req[0..got], range)) |at|
+                std.fmt.parseInt(usize, std.mem.sliceTo(req[at + range.len .. got], '-'), 10) catch 0
+            else
+                0;
+            const reply = if (body) |b| if (from > 0 and from < b.len)
+                std.fmt.bufPrint(&out, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{d}/{d}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ from, b.len - 1, b.len, b.len - from, b[from..] }) catch return
+            else
+                std.fmt.bufPrint(&out, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ b.len, b }) catch return
+            else
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            _ = std.c.write(c, reply.ptr, reply.len);
+        }
+    }
+};
+
+const PullCtx = struct {
+    hub: *const FakeHub,
+    dest: []const u8,
+    /// Hang up once the second shard stalls.
+    leave_on_stall: bool = false,
+    leave: std.atomic.Value(bool) = .init(false),
+    failed: ?anyerror = null,
+
+    fn report(_: *anyopaque, _: []const u8) void {}
+
+    fn gone(impl: *anyopaque) bool {
+        const self: *PullCtx = @ptrCast(@alignCast(impl));
+        return self.leave.load(.acquire) or (self.leave_on_stall and self.hub.stalls.load(.acquire) > 0);
+    }
+
+    fn pull(self: *PullCtx) void {
+        self.failed = null;
+        pullRepo(testing.allocator, testing.io, resolveShortName("org/repo").?, self.dest, .{ .impl = self, .reportFn = &report, .goneFn = &gone }, false) catch |err| {
+            self.failed = err;
+        };
+    }
+};
+
+/// Points `HF_ENDPOINT` at `hub_` and serves it while `body` runs.
+fn withFakeHub(hub_: *FakeHub, comptime body: fn (*FakeHub, []const u8) anyerror!void) !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const dest = try std.fmt.allocPrint(testing.allocator, "{s}/org/repo", .{root});
+    defer testing.allocator.free(dest);
+    var url_buf: [48]u8 = undefined;
+    const url = try std.fmt.bufPrintSentinel(&url_buf, "http://127.0.0.1:{d}", .{hub_.port}, 0);
+    const saved = env.override(.HF_ENDPOINT, url.ptr);
+    defer saved.restore();
+    const server = try std.Thread.spawn(.{}, FakeHub.run, .{hub_});
+    defer {
+        hub_.stop.store(true, .release);
+        server.join();
+    }
+    try body(hub_, dest);
+}
+
+test "cli: a pull that fails between files leaves the model not present until a pull finishes" {
+    if (no_fake_hub) return error.SkipZigTest;
+    var hub_ = try FakeHub.listen();
+    defer _ = std.c.close(hub_.listener);
+    hub_.second = .missing;
+    try withFakeHub(&hub_, struct {
+        fn body(h: *FakeHub, dest: []const u8) !void {
+            var ctx = PullCtx{ .hub = h, .dest = dest };
+            ctx.pull();
+            try testing.expectEqual(@as(?anyerror, error.PullFailed), ctx.failed);
+            // config.json and the first shard are there, and no `.partial`.
+            try testing.expectEqual(@as(?u64, 4), fileSizeAt(testing.io, dest, "model-00001-of-00002.safetensors"));
+            try testing.expect(!modelPresent(testing.io, dest));
+            h.second = .ok;
+            ctx.pull();
+            try testing.expectEqual(@as(?anyerror, null), ctx.failed);
+            try testing.expect(modelPresent(testing.io, dest));
+        }
+    }.body);
+}
+
+test "cli: a file shorter than the listing says is never renamed into place" {
+    if (no_fake_hub) return error.SkipZigTest;
+    var hub_ = try FakeHub.listen();
+    defer _ = std.c.close(hub_.listener);
+    hub_.second = .short;
+    try withFakeHub(&hub_, struct {
+        fn body(h: *FakeHub, dest: []const u8) !void {
+            var ctx = PullCtx{ .hub = h, .dest = dest };
+            ctx.pull();
+            try testing.expectEqual(@as(?anyerror, error.PullFailed), ctx.failed);
+            try testing.expectEqual(@as(?u64, null), fileSizeAt(testing.io, dest, "model-00002-of-00002.safetensors"));
+            try testing.expectEqual(@as(?u64, null), fileSizeAt(testing.io, dest, "model-00002-of-00002.safetensors.partial"));
+            h.second = .ok;
+            ctx.pull();
+            try testing.expectEqual(@as(?anyerror, null), ctx.failed);
+        }
+    }.body);
+}
+
+test "cli: a second pull of a directory being pulled is refused" {
+    if (no_fake_hub) return error.SkipZigTest;
+    var hub_ = try FakeHub.listen();
+    defer _ = std.c.close(hub_.listener);
+    hub_.second = .stall;
+    try withFakeHub(&hub_, struct {
+        fn body(h: *FakeHub, dest: []const u8) !void {
+            var first = PullCtx{ .hub = h, .dest = dest };
+            const t1 = try std.Thread.spawn(.{}, PullCtx.pull, .{&first});
+            defer {
+                first.leave.store(true, .release);
+                t1.join();
+            }
+            var waited: u32 = 0;
+            while (h.stalls.load(.acquire) == 0) : (waited += 10) {
+                try testing.expect(waited < 8000);
+                testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+            var second = PullCtx{ .hub = h, .dest = dest };
+            second.pull();
+            try testing.expectEqual(@as(?anyerror, error.PullInFlight), second.failed);
+        }
+    }.body);
+}
+
+test "cli: a partial the app wrote in chunks is not resumed by its length" {
+    if (no_fake_hub) return error.SkipZigTest;
+    var hub_ = try FakeHub.listen();
+    defer _ = std.c.close(hub_.listener);
+    try withFakeHub(&hub_, struct {
+        fn body(h: *FakeHub, dest: []const u8) !void {
+            // The app's later chunk landed and its first did not: a hole where a resume would keep it.
+            var dir = try std.Io.Dir.cwd().createDirPathOpen(testing.io, dest, .{});
+            defer dir.close(testing.io);
+            try dir.writeFile(testing.io, .{ .sub_path = "model-00002-of-00002.safetensors.partial", .data = "\x00\x00" });
+            try dir.writeFile(testing.io, .{ .sub_path = "model-00002-of-00002.safetensors.partial.parts", .data = "{}" });
+            var ctx = PullCtx{ .hub = h, .dest = dest };
+            ctx.pull();
+            try testing.expectEqual(@as(?u64, null), fileSizeAt(testing.io, dest, "model-00002-of-00002.safetensors"));
+            try testing.expectEqual(@as(?anyerror, error.PullFailed), ctx.failed);
+            // Both stay for the app to finish.
+            try testing.expectEqual(@as(?u64, 2), fileSizeAt(testing.io, dest, "model-00002-of-00002.safetensors.partial"));
+            try testing.expectEqual(@as(?u64, 2), fileSizeAt(testing.io, dest, "model-00002-of-00002.safetensors.partial.parts"));
+        }
+    }.body);
+}
+
+test "cli: a pull whose client hung up kills curl" {
+    if (no_fake_hub) return error.SkipZigTest;
+    var hub_ = try FakeHub.listen();
+    defer _ = std.c.close(hub_.listener);
+    hub_.second = .stall;
+    try withFakeHub(&hub_, struct {
+        fn body(h: *FakeHub, dest: []const u8) !void {
+            var ctx = PullCtx{ .hub = h, .dest = dest, .leave_on_stall = true };
+            const started = std.Io.Timestamp.now(testing.io, .awake);
+            ctx.pull();
+            try testing.expectEqual(@as(?anyerror, error.PullCancelled), ctx.failed);
+            // Long before the hub lets the stalled transfer go.
+            try testing.expect(started.durationTo(.now(testing.io, .awake)).toMilliseconds() < 6000);
+            try testing.expect(!modelPresent(testing.io, dest));
+        }
+    }.body);
+}
+
+test "cli: POST /api/pull stops downloading when the client hangs up" {
+    if (no_fake_hub) return error.SkipZigTest;
+    var hub_ = try FakeHub.listen();
+    defer _ = std.c.close(hub_.listener);
+    hub_.second = .stall;
+    try withFakeHub(&hub_, struct {
+        fn body(h: *FakeHub, dest: []const u8) !void {
+            const root = try std.fmt.allocPrintSentinel(testing.allocator, "{s}", .{dest[0 .. dest.len - "/org/repo".len]}, 0);
+            defer testing.allocator.free(root);
+            const saved = env.override(.HOME, root.ptr);
+            defer saved.restore();
+            var sv: [2]std.c.fd_t = undefined;
+            try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+            // A real client is another process: curl must not inherit its end, or it never reads as closed.
+            try testing.expectEqual(@as(c_int, 0), std.c.fcntl(sv[1], std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)));
+            var conn: @import("../http/conn.zig").Conn = undefined;
+            conn.init(.{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, testing.io);
+            defer conn.close();
+            const client = try std.Thread.spawn(.{}, struct {
+                fn hangUp(hub_ref: *FakeHub, fd: std.c.fd_t) void {
+                    var waited: u32 = 0;
+                    while (hub_ref.stalls.load(.acquire) == 0 and waited < 8000) : (waited += 10)
+                        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+                    _ = std.c.close(fd);
+                }
+            }.hangUp, .{ h, sv[1] });
+            defer client.join();
+            const started = std.Io.Timestamp.now(testing.io, .awake);
+            try @import("../api/ollama_routes.zig").handleOllamaPull(testing.allocator, &conn, "{\"model\":\"org/repo\"}");
+            try testing.expect(started.durationTo(.now(testing.io, .awake)).toMilliseconds() < 6000);
+        }
+    }.body);
 }

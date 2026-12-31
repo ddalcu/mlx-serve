@@ -49,6 +49,120 @@ final class ModelSettingsApplyTests: XCTestCase {
         XCTAssertFalse(ModelSettingsApply.mlxRows(isGguf: true, engine: nil, isStq: false))
     }
 
+    /// Only native MLX GGUF can use the pack's own drafter, and its settings stay on the quant.
+    func testGgufSpeculationUsesTheServingEngineAndPackDirectory() {
+        let repo = "org/Muse-Glimmer-1.5-30B"
+        let dir = "/models/" + repo
+        func quant(_ name: String) -> LocalModel {
+            LocalModel(id: name, name: repo, path: dir + "/" + name, sizeFormatted: "", modelType: "gguf",
+                       source: .lmStudio, kind: .base, quantFile: (name as NSString).lastPathComponent)
+        }
+        let model = quant("Q4.gguf")
+        var settings = ModelSettingsFile()
+        func directory(_ engine: String?, loaded: Bool = true, choice: String? = nil, siblings: [LocalModel] = []) -> String? {
+            let rows = engine.map { [APIClient.parseModelInfo(["id": repo, "loaded": loaded, "meta": ["engine": $0]])] } ?? []
+            let live = ModelSettingsApply.row(for: model.path, name: model.name, in: rows)
+            return ModelSettingsApply.speculationDirectory(for: model.path, local: model, live: live,
+                models: [model] + siblings, settings: settings, engineChoice: choice)
+        }
+        XCTAssertEqual(directory("mlx-gguf"), dir)
+        XCTAssertTrue(SpeculationSocketRow.gems(repoId: repo, isGguf: true, packDrafter: "drafter",
+                                                mtpAvailable: false, listing: nil).isEmpty)
+        XCTAssertEqual(SpeculationSocketRow.label(.automatic, localFolder: "drafter"), "Automatic · drafter")
+        XCTAssertEqual(SpeculationSocketRow.label(.empty, localFolder: "drafter"), "Empty")
+        XCTAssertEqual(directory("mlx-gguf", loaded: false), dir)
+        XCTAssertNil(directory("mlx-gguf", loaded: false, choice: "llama"))
+        for engine in ["mlx", "gguf", "llama", "splash", "sushi", "plugin", "ane", "", nil] {
+            XCTAssertNil(directory(engine))
+        }
+        XCTAssertNil(directory("mlx-gguf", siblings: [quant("Q8.gguf")]))
+        let split = quant("Q4/file-00001-of-00002.gguf")
+        let live = APIClient.parseModelInfo(["id": repo, "meta": ["engine": "mlx-gguf"]])
+        XCTAssertNil(ModelSettingsApply.speculationDirectory(for: split.path, local: split, live: live,
+            models: [split], settings: settings, engineChoice: nil))
+        var off = ModelOverride()
+        off.mtp = true
+        ModelSettingsApply.writeSocket(.empty, into: &off, isGguf: true, gemPath: nil)
+        XCTAssertEqual(off.mtp, true)
+        settings.set(off, for: model.path)
+        XCTAssertEqual(settings.override(for: model.path)?.drafter, "off")
+        var custom = ModelOverride()
+        custom.drafter = "/saved/custom"
+        XCTAssertEqual(DrafterSocket.read(custom, gems: []) { _ in nil }, .custom("/saved/custom"))
+        XCTAssertEqual(directory("mlx-gguf"), dir)
+        ModelSettingsApply.writeSocket(.automatic, into: &off, isGguf: true, gemPath: nil)
+        XCTAssertNil(off.drafter)
+        XCTAssertEqual(off.mtp, true)
+        settings.set(off, for: dir)
+        XCTAssertNil(directory("mlx-gguf"))
+    }
+
+    func testHiddenGgufDrafterEditDoesNotChangeTheSavedModel() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let draft = dir.appendingPathComponent("drafter")
+        try FileManager.default.createDirectory(at: draft, withIntermediateDirectories: true)
+        try #"{"block_size":8,"mask_token_id":7,"target_layer_ids":[1]}"#.write(
+            to: draft.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        let model = LocalModel(id: "q", name: "org/q", path: dir.path + "/q.gguf", sizeFormatted: "",
+                               modelType: "gguf", source: .lmStudio, kind: .base, quantFile: "q.gguf")
+        let native = APIClient.parseModelInfo(["id": model.name, "loaded": true, "meta": ["engine": "mlx-gguf"]])
+        var saved = ModelOverride()
+        saved.drafter = "/custom"
+        saved.mtp = false
+        let initial = DrafterSocket.read(saved, gems: []) { _ in nil }
+        var edit = saved
+        func directory(_ row: ModelInfo?) -> String? {
+            ModelSettingsApply.speculationDirectory(for: model.path, local: model, live: row, models: [model],
+                settings: .init(), engineChoice: edit.engineChoice)
+        }
+        func pending(_ row: ModelInfo?) -> DrafterSocket? {
+            ModelSettingsApply.socketEdit(.empty, initial: initial, isGguf: true, directory: directory(row))
+        }
+        XCTAssertNil(directory(nil))
+        XCTAssertEqual(pending(native), .empty)
+        XCTAssertNil(pending(nil))
+        edit.engineChoice = "llama"
+        XCTAssertNil(directory(native))
+        XCTAssertNil(pending(native))
+        if let change = pending(native) {
+            ModelSettingsApply.writeSocket(change, into: &edit, isGguf: true, gemPath: nil)
+        }
+        XCTAssertEqual(edit.drafter, saved.drafter)
+        XCTAssertTrue(edit.changesLoad(from: saved))
+        edit.engineChoice = nil
+        XCTAssertFalse(edit.changesLoad(from: saved))
+        let restored = try XCTUnwrap(directory(native))
+        XCTAssertEqual(DrafterGems.packDrafterFolder(modelDir: restored), "drafter")
+        ModelSettingsApply.writeSocket(try XCTUnwrap(pending(native)), into: &edit, isGguf: true, gemPath: nil)
+        XCTAssertEqual(edit.drafter, "off")
+        XCTAssertEqual(edit.mtp, false)
+    }
+
+    func testDrafterCannotPickItsOwnDrafter() {
+        let model = LocalModel(id: "m", name: "org/m", path: "/models/org/m", sizeFormatted: "",
+                               modelType: "muse_glimmer_assistant", source: .lmStudio, kind: .drafter)
+        XCTAssertNil(ModelSettingsApply.speculationDirectory(for: model.path, local: model, live: nil,
+            models: [model], settings: .init(), engineChoice: nil))
+    }
+
+    func testSpeculationStatusNamesOnlyCustomDrafters() {
+        func status(_ meta: [String: Any], loaded: Bool = true) -> String? {
+            let live = APIClient.parseModelInfo(["id": "m", "loaded": loaded, "meta": meta])
+            return ModelSettingsApply.speculationStatus(live)
+        }
+        XCTAssertNil(ModelSettingsApply.speculationStatus(nil))
+        XCTAssertNil(status(["drafter_loaded": true], loaded: false))
+        XCTAssertEqual(status(["drafter_loaded": true, "drafter_path": "/m/drafter", "spec_exact": false]),
+                       "Loaded: drafter, not byte-exact")
+        XCTAssertEqual(status(["drafter_loaded": true, "drafter_path": "/m/custom", "spec_exact": true, "mtp_loaded": true]),
+                       "Loaded: drafter custom, byte-exact")
+        XCTAssertEqual(status(["drafter_loaded": true]), "Loaded: drafter")
+        XCTAssertEqual(status(["drafter_loaded": true, "drafter_path": ""]), "Loaded: drafter")
+        XCTAssertEqual(status(["mtp_loaded": true, "spec_exact": true]), "Loaded: MTP head, byte-exact")
+        XCTAssertEqual(status([:]), "Loaded without speculation")
+    }
+
     func testStqPackParsesFromConfig() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -102,6 +216,9 @@ final class ModelSettingsMtpRowsTests: XCTestCase {
 final class ModelSettingsEngineRowTests: XCTestCase {
     func testThePickerOffersAutomaticAndTheRowsEngines() {
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "ane"], stored: nil), ["", "mlx", "ane"])
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "splash"], stored: nil), ["", "mlx", "splash"])
+        XCTAssertEqual(ModelSettingsApply.engineLabel("splash"), "Splash (Metal 4)")
+        XCTAssertFalse(ModelSettingsApply.mlxRows(isGguf: false, engine: .splash, isStq: false))
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx"], stored: nil), [], "one engine is no choice")
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: [], stored: nil), [], "an older server lists none")
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx"], stored: "ane"), ["", "mlx", "ane"],

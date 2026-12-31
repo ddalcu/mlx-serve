@@ -167,6 +167,9 @@ pub fn dflashTreeRound(
     var path_rows: [MAX_W]u32 = undefined;
     var accepted: u32 = walkTree(parents[0..w], toks[0..w], ids[0..w], self.eos_token_ids, &path_rows);
     accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
+    var path: [MAX_W]u32 = undefined;
+    for (path_rows[1 .. 1 + accepted], path[0..accepted]) |row, *tok| tok.* = @intCast(toks[row]);
+    if (self.draftCut(t1, path[0..accepted])) |cut| accepted = @intCast(cut);
     const next_pending: u32 = @intCast(ids[path_rows[accepted]]);
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
     // A copy that keeps nothing four rounds running pauses the copies.

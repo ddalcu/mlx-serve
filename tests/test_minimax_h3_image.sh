@@ -3,7 +3,8 @@
 # preflight's NUMBER (the text encoder stage binds the 4-bit pack, never the ~37 GB sum), named 400s (a step count, a
 # side past 6272, a bad `min_generation_area`), a seeded text-to-image PNG at the requested size that is a picture (no
 # seams on the 16-px latent grid), a small request generated on the minimum-area canvas and resized back (logged), and
-# an edit of that image that keeps its size, counts one reference and is a picture too.
+# an edit of that image that keeps its size, counts one reference and is a picture too, and a repeated request that
+# loads nothing.
 #
 #   H3_IMAGE_MODEL=<dir> ./tests/test_minimax_h3_image.sh [port]   # default ddalcu/MiniMax-H3-Image-MLX-Serve-4bit; SKIP without
 #
@@ -28,11 +29,11 @@ trap 'srv_stop "$SRV"' EXIT
 srv_wait_health "http://127.0.0.1:$PORT" 180 1 "$SRV" || { echo "FAIL: server did not start"; tail -8 "$LOG"; exit 1; }
 rc=0
 
-# [1] capability + staged preflight: max(TE 15.8, DiT 18.7 shedding AdaLN, VAE 2.3), not their sum.
+# [1] capability + staged preflight: max(TE 15.8, DiT 18.7 shedding AdaLN or its FP8 copies, VAE 2.3), not their sum.
 curl -s "http://127.0.0.1:$PORT/v1/models" | grep -q '"image"' \
   && echo "PASS: /v1/models advertises image" || { echo "FAIL: /v1/models missing image capability"; rc=1; }
 PEAK=$(grep -m1 "media peak" "$LOG" | sed -E 's/.*media peak ~([0-9.]+) GB.*/\1/')
-if [ -n "$PEAK" ] && python3 -c "import sys; sys.exit(0 if 12.0 < float('$PEAK') < 20.0 else 1)"; then
+if [ -n "$PEAK" ] && python3 -c "import sys; sys.exit(0 if 12.0 < float('$PEAK') < 24.0 else 1)"; then
   echo "PASS: media preflight billed the biggest stage (~$PEAK GB)"
 else
   echo "FAIL: media preflight peak '$PEAK' GB is not the staged bill"; rc=1
@@ -92,7 +93,7 @@ PY
 }
 
 # [2] named 400s, before any stage loads.
-for c in '{"prompt":"x","steps":4}|omit '"'"'steps'"'"'' '{"prompt":"x","size":"8000x512"}|6272' '{"prompt":"x","min_generation_area":5}|min_generation_area'; do
+for c in '{"prompt":"x","steps":4}|omit '"'"'steps'"'"'' '{"prompt":"x","size":"8000x512"}|6272' '{"prompt":"x","min_generation_area":5}|min_generation_area' '{"prompt":"x","lora_paths":["relative.safetensors"]}|lora_paths'; do
   body=${c%%|*}; needle=${c#*|}
   r=$(post "$body" "$OUT/none.png")
   case "$r" in ("ERR 400"*"$needle"*) echo "PASS: $body -> named 400";; (*) echo "FAIL: $body -> $r"; rc=1;; esac
@@ -158,6 +159,67 @@ then
 else
   echo "FAIL: live SSE preview check (http=$code)"; rc=1
 fi
+
+# [7] runtime LoRA: wrong-arch adapter refuses by name; matching adapter attaches to trunk + AdaLN and moves the output.
+python3 - "$OUT/h3_lora.safetensors" "$OUT/foreign_lora.safetensors" <<'PY'
+import json, struct, sys
+
+def write_st(path, specs):
+    hdr, chunks, off = {}, [], 0
+    for name, shape, val in specs:
+        n = 1
+        for d in shape: n *= d
+        # BF16: top 16 bits of IEEE-754 f32.
+        bf16 = struct.pack("<H", struct.unpack("<I", struct.pack("<f", val))[0] >> 16)
+        data = bf16 * n
+        hdr[name] = {"dtype": "BF16", "shape": list(shape), "data_offsets": [off, off + len(data)]}
+        chunks.append(data)
+        off += len(data)
+    hb = json.dumps(hdr, separators=(",", ":")).encode()
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(hb)))
+        f.write(hb)
+        for c in chunks: f.write(c)
+
+write_st(sys.argv[1], [
+    ("diffusion_model.blocks.0.attn.out_proj.lora_A.weight", (4, 7168), 0.02),
+    ("diffusion_model.blocks.0.attn.out_proj.lora_B.weight", (5376, 4), 0.02),
+    ("diffusion_model.blocks.0.adaln_proj.linear.lora_A.weight", (4, 2688), 0.02),
+    ("diffusion_model.blocks.0.adaln_proj.linear.lora_B.weight", (96768, 4), 0.02),
+    ("lora_unet_token_refiner_blocks_0_mlp_fc1.lora_down.weight", (4, 5376), 0.02),
+    ("lora_unet_token_refiner_blocks_0_mlp_fc1.lora_up.weight", (28672, 4), 0.02),
+])
+write_st(sys.argv[2], [
+    ("transformer_blocks.0.attn.to_q.lora_A.weight", (4, 5376), 0.02),
+    ("transformer_blocks.0.attn.to_q.lora_B.weight", (5376, 4), 0.02),
+])
+PY
+r=$(post "{\"prompt\":\"a red bicycle leaning against a blue door, morning light\",\"size\":\"512x384\",\"seed\":7,\"min_generation_area\":196608,\"lora_paths\":[\"$OUT/foreign_lora.safetensors\"],\"lora_scales\":[1.0]}" "$OUT/lora_bad.png")
+case "$r" in
+  ("ERR 400"*"no modules matching"*) echo "PASS: wrong-architecture LoRA -> named 400";;
+  (*) echo "FAIL: wrong-architecture LoRA -> $r"; rc=1;;
+esac
+d0=$(post "{\"prompt\":\"a red bicycle leaning against a blue door, morning light\",\"size\":\"512x384\",\"seed\":7,\"min_generation_area\":196608,\"lora_paths\":[\"$OUT/h3_lora.safetensors\"],\"lora_scales\":[0.0]}" "$OUT/lora_s0.png")
+d1=$(post "{\"prompt\":\"a red bicycle leaning against a blue door, morning light\",\"size\":\"512x384\",\"seed\":7,\"min_generation_area\":196608,\"lora_paths\":[\"$OUT/h3_lora.safetensors\"],\"lora_scales\":[1.0]}" "$OUT/lora_s1.png")
+if [ "$d0" = "512x384" ] && [ "$d1" = "512x384" ] && ! cmp -s "$OUT/lora_s0.png" "$OUT/lora_s1.png" && grep -q "3/259 modules" "$LOG"; then
+  echo "PASS: runtime LoRA attached (3/259 modules) and moved output vs scale 0"
+else
+  echo "FAIL: runtime LoRA check (d0=$d0 d1=$d1)"; rc=1
+fi
+
+# [8] the same request twice in a row draws the same picture; on CUDA the second loads neither the text encoder nor the DiT.
+B='{"prompt":"a lighthouse on a cliff","size":"512x384","seed":3,"min_generation_area":196608}'
+k1=$(post "$B" "$OUT/keep1.png")
+n=$(grep -c "resident hit" "$LOG")
+k2=$(post "$B" "$OUT/keep2.png")
+hits=$(($(grep -c "resident hit" "$LOG") - n))
+# RAM, and on a card of its own the GPU memory too.
+free=$({ grep -o 'available [0-9]*' "$LOG" | head -1; grep -o 'on the GPU, [0-9]*' "$LOG" | head -1; } | tr -dc '0-9\n' | sort -n | head -1)
+if [ "$k1$k2" != 512x384512x384 ] || ! cmp -s "$OUT/keep1.png" "$OUT/keep2.png"; then echo "FAIL: a request failed or the second drew another picture ($k1, $k2)"; rc=1
+elif [ "$(uname)" = Darwin ]; then [ $hits = 0 ] && echo "PASS: a Mac frees every stage, same picture" || { echo "FAIL: a Mac kept the model"; rc=1; }
+elif [ "${free:-0}" -lt 60 ]; then echo "SKIP: the set, a request and the margin need up to 60 GB free, ${free:-?} GB were"
+elif [ $hits = 2 ]; then echo "PASS: the second request hit the text encoder and the DiT, same picture"
+else echo "FAIL: the second request loaded the model again"; rc=1; fi
 
 echo "outputs: $OUT"
 exit $rc

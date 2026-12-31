@@ -5,7 +5,7 @@ import { defineConfig } from "vitest/config";
 // `npm run dev` / `npm run preview` forward the API to a running mlx-serve.
 const target = process.env.MLX_SERVE_URL ?? "http://127.0.0.1:11234";
 const proxy = Object.fromEntries(
-  ["/v1", "/api", "/props", "/health", "/metrics", "/tokenize", "/detokenize"].map((p) => [p, target]),
+  ["/v1", "/api", "/props", "/health", "/metrics", "/openapi.json", "/tokenize", "/detokenize"].map((p) => [p, target]),
 );
 
 export default defineConfig({

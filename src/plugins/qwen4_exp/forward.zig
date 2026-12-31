@@ -30,6 +30,12 @@ const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const testing = @import("../../engines/mlx/kv/cache.zig").testing;
 const glp = @import("glp.zig");
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
+const CheckpointSink = @import("../../sdk/kv/cache_ops.zig").CheckpointSink;
+const MoeMlpWeights = @import("../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
+const routed_weights = @import("../../sdk/weights/routed.zig");
+const SSMCacheEntrySnapshot = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntrySnapshot;
+const ssmSnapshotDeinit = @import("../../engines/mlx/ssm/entry.zig").ssmSnapshotDeinit;
+const snapshotSsmLayer = @import("../../engines/mlx/ssm/checkpoint.zig").snapshotSsmLayer;
 const ssmFreeSpecCapture = @import("../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
 const ssmRollbackFromCapture = @import("../../engines/mlx/ssm/entry.zig").ssmRollbackFromCapture;
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
@@ -37,6 +43,7 @@ const ssmLiveAux = @import("../../engines/mlx/ssm/group.zig").ssmLiveAux;
 const Trunk = @import("trunk.zig").Trunk;
 const attn256RandBf16 = @import("../../sdk/blocks/attention/attn256.zig").attn256RandBf16;
 const verifyLmHeadProjection = @import("../../sdk/blocks/linear/verify_projection.zig").verifyLmHeadProjection;
+const lora = @import("../../sdk/weights/lora.zig");
 const moeRouterFusedEnabled = @import("../../sdk/blocks/moe/router_kernel.zig").moeRouterFusedEnabled;
 const endMropeChunk = @import("../../engines/mlx/methods/mrope.zig").endMropeChunk;
 const qwen4Standin = @import("../../sdk/diag/standin.zig").qwen4Standin;
@@ -312,15 +319,28 @@ pub fn forwardQwen4VerifyRows(
         var joined = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(joined);
         try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
-        if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |logits| {
-            // The block stays published for the accept side; `out_logits`
-            // are views of it either way.
-            self.verify_joined_logits = logits;
+        if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |raw| {
+            // The `--lora` head delta is per row of the joined input, applied before the per-slot
+            // slices so every verify reads the same adjusted logits.
+            const logits = if (self.lm_head_lora.at.ctx == null) raw else blk: {
+                errdefer _ = mlx.mlx_array_free(raw);
+                const adapted = try lora.addTo(raw, joined, &.{self.lm_head_lora}, self.s);
+                _ = mlx.mlx_array_free(raw);
+                break :blk adapted;
+            };
+            var published = false;
+            errdefer if (!published) {
+                _ = mlx.mlx_array_free(logits);
+            };
             var offset: c_int = 0;
             for (rows[0..initialized], 0..) |row, i| {
                 try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, offset, 0 }, 3, &.{ 1, offset + row.seq, mlx.getShape(logits)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
                 offset += row.seq;
             }
+            // Publish only after every view slice succeeds so an error never strands `logits` on the trunk.
+            if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
+            self.verify_joined_logits = logits;
+            published = true;
             verify_projection.mtp_verify_lmhead_rows_calls +%= 1;
             const Once = struct {
                 var logged = false;
@@ -515,6 +535,9 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     }
 
     try self.hcFlush(&h, 1, total, &pending);
+    // Grouped cold prefill returns lazy `capture_hidden*` slices before the tail chunk runs; materialize and settle
+    // streamed expert slots now so a following chunk's `fetch()` cannot overwrite still-unevaluated slot buffers.
+    if (self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{h});
     var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
     for (ctxs, 0..) |ctx, i| {
         ctx.moe_seq_offset.* += @intCast(seqs[i]);
@@ -561,6 +584,11 @@ const CadenceAction = enum { skip, submit, wait };
 fn verifyLadder(seq: c_int, verify: bool, captures: bool, dual_nax: bool) u32 {
     if (!dual_nax or !verify or seq < 2 or seq > 8) return 0;
     return if (captures) 0 else 8;
+}
+
+// CUDA has no NAX tile and an MTP round's verify always carries captures, so only the row count gates the ladder.
+fn cudaVerifyLadder(seq: c_int, verify: bool) u32 {
+    return if (verify and seq >= 2 and seq <= 8) 4 else 0;
 }
 
 fn prefillCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, dual_nax: bool) CadenceAction {
@@ -669,7 +697,12 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
         (!@import("builtin").is_test or verify_projection.single_verify_test_features[@backingInt(verify_projection.SingleVerifyFeature.solo)]);
     const ladder = if (is_prefill)
-        verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo)
+        (if (ctx.batch_slots != null and seq_len <= 8)
+            self.decode_async_ladder_qwen4
+        else if (mlx.cudaAvailable())
+            cudaVerifyLadder(seq_len, ctx.spec_verify)
+        else
+            verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo))
     else if (ctx.batch_slots != null)
         self.decode_async_ladder_qwen4
     else
@@ -677,91 +710,35 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     self.solo_decode = solo and (!is_prefill or ladder != 0);
     defer self.solo_decode = false;
     var ladder_blocked = false;
-    for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
-        const li: u32 = @intCast(layer_idx);
-        const lw = &ml[layer_idx];
-        const entry = &entries[layer_idx];
-
-        if (lw.ple) |*pw| {
-            try self.hcFlush(&h, batch, seq_len, &pending);
-            const add = try self.pleForward(ctx, h, token_ids, pw, entry, layer_idx, batch, seq_len);
-            defer _ = mlx.mlx_array_free(add);
-            var h_ple = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_add(&h_ple, h, add, self.s));
-            _ = mlx.mlx_array_free(h);
-            h = h_ple;
-            try prof.lap(h, .ple);
+    {
+        var h_one = [_]mlx.mlx_array{h};
+        var id_one = [_]mlx.mlx_array{token_ids};
+        var pending_one = [_]?HcPending{pending};
+        const len_one = [_]c_int{seq_len};
+        const rel_one = [_]c_int{0};
+        const abs_one = [_]u64{@intCast(offset)};
+        const gen_one = [_]u64{self.fwd_gen};
+        var pre2_mixed_one = [_]mlx.mlx_array{.{ .ctx = null }};
+        var pre2_inj_one = [_]mlx.mlx_array{.{ .ctx = null }};
+        defer {
+            h = h_one[0];
+            pending = pending_one[0];
+            if (pre2_mixed_one[0].ctx != null) _ = mlx.mlx_array_free(pre2_mixed_one[0]);
+            if (pre2_inj_one[0].ctx != null) _ = mlx.mlx_array_free(pre2_inj_one[0]);
         }
-
-        const si = qwen4Standin();
-        var pre: HcRead = if (si.hc) try self.hcReadStandin(h, batch, seq_len) else try self.hcReadPending(&h, &lw.hc_attn.?, batch, seq_len, &pending);
-        defer pre.deinit();
-        if (self.config.dflash_bound) if (ctx.capture_layers) |cl| {
-            for (cl.ids, cl.out) |cid, *slot| {
-                if (cid + 1 == li) _ = mlx.mlx_array_set(slot, pre.mixed);
-            }
-        };
-        try prof.lap(pre.mixed, .hc_read);
-        const attn_out = switch (lw.attn) {
-            .linear => |la| if (si.gdn) try standinRef(pre.mixed) else try self.gatedDeltaNet(pre.mixed, &la, entry, layer_idx, batch, seq_len, is_prefill),
-            .full => |fa| if (si.attn) try standinRef(pre.mixed) else try self.qwen4AttnWith(ctx, pre.mixed, &fa, entry, li, @intCast(offset), 0, batch, seq_len, is_prefill),
-        };
-        defer _ = mlx.mlx_array_free(attn_out);
-        try prof.lap(attn_out, if (lw.attn == .linear) .gdn else .attn);
-        if (layer_idx == 3) if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_out, attn_out);
-        if (layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
-            Qwen4Trace.set(&tr.mixed_attn, pre.mixed);
-            Qwen4Trace.set(&tr.inj_attn, pre.inj);
-            Qwen4Trace.set(&tr.attn_out, attn_out);
-        };
-        if (si.hc) h = try self.hcWrite(h, attn_out, pre.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
-        if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
-        try prof.lap(h, .hc_write);
-
-        var pre2: HcRead = if (si.hc) try self.hcReadStandin(h, batch, seq_len) else try self.hcReadPending(&h, &lw.hc_mlp.?, batch, seq_len, &pending);
-        defer pre2.deinit();
-        try prof.lap(pre2.mixed, .hc_read);
-        const mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
-            .moe => |*mw| if (self.tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw) else try self.moeMLP(pre2.mixed, mw),
-            .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
-        };
-        defer _ = mlx.mlx_array_free(mlp_out);
-        try prof.lap(mlp_out, .mlp);
-        if (layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
-            Qwen4Trace.set(&tr.mixed_mlp, pre2.mixed);
-            Qwen4Trace.set(&tr.inj_mlp, pre2.inj);
-            Qwen4Trace.set(&tr.mlp_out, mlp_out);
-        };
-        if (si.hc) h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
-        if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
-        try glp.steer(self, layer_idx, &h, batch, seq_len, &pending);
-        try prof.lap(h, .hc_write);
-        prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
-        if (ladder != 0 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
-            // A host-filled PLE leaf reads as zeros until `flushDeferredPle`, so fill it before the first early
-            // eval; while its ids are still a lazy sample, skip the ladder for this forward rather than sync.
-            if (ctx.ple_pending) |pp| if (!pp.gpu) {
-                var ids_avail = false;
-                if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else ladder_blocked = true;
-            };
-            // `mlp_out` rides along: the HC write that folds it into `h` is deferred to the next read.
-            if (!ladder_blocked) submitLadder(&.{ h, mlp_out }, ladder);
-        }
-
-        if (!self.config.dflash_bound) if (ctx.capture_layers) |cl| {
-            for (cl.ids, cl.out) |cid, *slot| {
-                if (cid == li) {
-                    try self.hcFlush(&h, batch, seq_len, &pending);
-                    _ = mlx.mlx_array_set(slot, h);
-                }
-            }
-        };
-        if (is_prefill) switch (prefillCheckpoint(seq_len, layer_idx + 1, layerCap(cfg.num_hidden_layers), eval_cadence, dual_nax)) {
-            .skip => {},
-            .submit => try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(h, ctx.ssm_entries, true),
-            .wait => try evalCadencePoint(h, ctx.ssm_entries),
-        };
-        dt.layer(h, layer_idx);
+        try runQwen4LayerPass(self, ctx, &h_one, &id_one, &pending_one, &len_one, &rel_one, &abs_one, &gen_one, .{
+            .entries = entries,
+            .is_prefill = is_prefill,
+            .eval_cadence = eval_cadence,
+            .dual_nax = dual_nax,
+            .ladder = ladder,
+            .ladder_blocked = &ladder_blocked,
+            .batch = batch,
+            .prof = &prof,
+            .dt = &dt,
+            .pre2_mixed = &pre2_mixed_one,
+            .pre2_inj = &pre2_inj_one,
+        });
     }
 
     if (stream_in != null or self.dist_peer != null) try self.hcFlush(&h, batch, seq_len, &pending);
@@ -814,6 +791,540 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const logits = try self.lmHeadProject(final);
     _ = mlx.mlx_array_free(final);
     return logits;
+}
+
+const LayerPassOpts = struct {
+    entries: []SSMCacheEntry,
+    is_prefill: bool,
+    layer_major: bool = false,
+    eval_cadence: u32,
+    super_start: u64 = 0,
+    super_len: u64 = 0,
+    dual_nax: bool = false,
+    ladder: u32 = 0,
+    ladder_blocked: *bool,
+    batch: c_int = 1,
+    prof: ?*Qwen4FwdProf = null,
+    dt: ?*mlx.DtypeTrace = null,
+    progress: ?*std.atomic.Value(u64) = null,
+    cp_for_chunk: []const ?usize = &.{},
+    cp_snaps: []const []SSMCacheEntrySnapshot = &.{},
+    pre2_mixed: []mlx.mlx_array,
+    pre2_inj: []mlx.mlx_array,
+};
+
+/// Reads experts `0..min(max_call_experts, num_experts)` of a streamed layer ahead of its attention. Returns the source
+/// when a read was queued, for the caller to settle on an early error.
+fn prefetchGroup0(self: *const Trunk, mw: *const MoeMlpWeights, num_experts: usize) !?routed_weights.Routed {
+    const sm = (try self.streamedMoeOf(mw)) orelse return null;
+    const st = sm.streamed orelse return null;
+    const pf = st.routed.prefetch_fn orelse return null;
+    const k0: usize = @min(routed_weights.max_call_experts, num_experts);
+    var g0: [routed_weights.max_call_experts]u16 = undefined;
+    for (0..k0) |ei| g0[ei] = @intCast(ei);
+    try pf(st.routed.ctx, st.layer, g0[0..k0]).get();
+    return st.routed;
+}
+
+/// Single shared layer loop for both chunked (`nc == 1`) and layer-major multi-chunk (`nc >= 1`) forwards.
+/// Stateful ops (`PLE`, `GDN`, `QSA`) execute sequentially per chunk; the stateless MLP runs once per layer across
+/// all chunks concatenated so streamed experts are read from SSD once per super-chunk.
+fn runQwen4LayerPass(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    h_chunks: []mlx.mlx_array,
+    id_chunks: []const mlx.mlx_array,
+    pending_chunks: []?HcPending,
+    lens: []const c_int,
+    rel_starts: []const c_int,
+    abs_starts: []const u64,
+    gens: []const u64,
+    opts: LayerPassOpts,
+) !void {
+    const cfg = &self.config;
+    const ml = self.moe_layers;
+    const nc = h_chunks.len;
+    const n_layers = layerCap(cfg.num_hidden_layers);
+    const si = qwen4Standin();
+    const multi = opts.layer_major;
+    const concat_chunks = nc > 1;
+    for (0..n_layers) |layer_idx| {
+        if (ctx.cancel_flag) |cf| if (cf.load(.acquire)) return error.Cancelled;
+        const li: u32 = @intCast(layer_idx);
+        const lw = &ml[layer_idx];
+        const entry = &opts.entries[layer_idx];
+
+        // Overlap group 0's SSD reads with PLE/GDN/QSA.
+        var prefetched_routed: ?routed_weights.Routed = null;
+        errdefer if (prefetched_routed) |sr| sr.settle() catch {};
+        if (opts.super_len >= LAYER_MAJOR_PREFETCH_MIN_TOKS and lw.mlp == .moe) {
+            prefetched_routed = try prefetchGroup0(self, &lw.mlp.moe, cfg.num_experts);
+        }
+
+        for (0..nc) |ci| {
+            const len_c = lens[ci];
+            const is_prefill_c = if (multi) len_c > 1 else opts.is_prefill;
+            if (multi) {
+                self.fwd_gen = gens[ci];
+                ctx.moe_seq_offset.* = @intCast(abs_starts[ci]);
+            }
+            if (lw.ple) |*pw| {
+                try self.hcFlush(&h_chunks[ci], opts.batch, len_c, &pending_chunks[ci]);
+                const add = try self.pleForward(ctx, h_chunks[ci], id_chunks[ci], pw, entry, layer_idx, opts.batch, len_c);
+                defer _ = mlx.mlx_array_free(add);
+                var h_ple = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_add(&h_ple, h_chunks[ci], add, self.s));
+                _ = mlx.mlx_array_free(h_chunks[ci]);
+                h_chunks[ci] = h_ple;
+                if (opts.prof) |pr| try pr.lap(h_chunks[ci], .ple);
+            }
+
+            var pre: HcRead = if (!multi and si.hc)
+                try self.hcReadStandin(h_chunks[ci], opts.batch, len_c)
+            else
+                try self.hcReadPending(&h_chunks[ci], &lw.hc_attn.?, opts.batch, len_c, &pending_chunks[ci]);
+            defer pre.deinit();
+            if (!multi and self.config.dflash_bound) if (ctx.capture_layers) |cl| {
+                for (cl.ids, cl.out) |cid, *slot| {
+                    if (cid + 1 == li) _ = mlx.mlx_array_set(slot, pre.mixed);
+                }
+            };
+            if (opts.prof) |pr| try pr.lap(pre.mixed, .hc_read);
+            const attn_out = switch (lw.attn) {
+                .linear => |la| if (!multi and si.gdn) try standinRef(pre.mixed) else try self.gatedDeltaNet(pre.mixed, &la, entry, layer_idx, opts.batch, len_c, is_prefill_c),
+                .full => |fa| if (!multi and si.attn) try standinRef(pre.mixed) else try self.qwen4AttnWith(ctx, pre.mixed, &fa, entry, li, @intCast(abs_starts[ci]), 0, opts.batch, len_c, is_prefill_c),
+            };
+            defer _ = mlx.mlx_array_free(attn_out);
+            if (opts.prof) |pr| try pr.lap(attn_out, if (lw.attn == .linear) .gdn else .attn);
+            if (!multi) {
+                if (layer_idx == 3) if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_out, attn_out);
+                if (layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
+                    Qwen4Trace.set(&tr.mixed_attn, pre.mixed);
+                    Qwen4Trace.set(&tr.inj_attn, pre.inj);
+                    Qwen4Trace.set(&tr.attn_out, attn_out);
+                };
+            }
+            if (!multi and si.hc) {
+                h_chunks[ci] = try self.hcWrite(h_chunks[ci], attn_out, pre.inj, opts.batch, len_c);
+            } else {
+                try self.hcWriteOrDefer(&h_chunks[ci], attn_out, pre.inj, opts.batch, len_c, lw.hc_mlp.?.inject_flat, &pending_chunks[ci]);
+            }
+            if (opts.prof) |pr| {
+                if (pr.timing) try self.hcFlush(&h_chunks[ci], opts.batch, len_c, &pending_chunks[ci]);
+                try pr.lap(h_chunks[ci], .hc_write);
+            }
+            if (ci < opts.cp_for_chunk.len) if (opts.cp_for_chunk[ci]) |cp_idx| {
+                opts.cp_snaps[cp_idx][layer_idx] = try snapshotSsmLayer(self.s, entry, @intCast(abs_starts[ci] + @as(u64, @intCast(len_c))));
+            };
+
+            const pre2: HcRead = if (!multi and si.hc)
+                try self.hcReadStandin(h_chunks[ci], opts.batch, len_c)
+            else
+                try self.hcReadPending(&h_chunks[ci], &lw.hc_mlp.?, opts.batch, len_c, &pending_chunks[ci]);
+            opts.pre2_mixed[ci] = pre2.mixed;
+            opts.pre2_inj[ci] = pre2.inj;
+            if (opts.prof) |pr| try pr.lap(pre2.mixed, .hc_read);
+            // Commit each full-attention (QSA) chunk separately so macOS's GPU watchdog never sees multiple wide
+            // QSA passes batched in one command buffer, and QSA temporaries release before the next chunk runs.
+            if (concat_chunks and lw.attn == .full) {
+                const ev = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(ev);
+                _ = mlx.mlx_vector_array_append_value(ev, h_chunks[ci]);
+                _ = mlx.mlx_vector_array_append_value(ev, pre2.mixed);
+                _ = mlx.mlx_vector_array_append_value(ev, pre2.inj);
+                try mlx.check(mlx.mlx_eval(ev));
+            }
+        }
+
+        const all_mixed = if (!concat_chunks) opts.pre2_mixed[0] else try concatTokens(self.s, opts.pre2_mixed[0..nc]);
+        defer if (concat_chunks) {
+            _ = mlx.mlx_array_free(all_mixed);
+        };
+        const all_mlp = if (!multi and si.mlp) try standinRef(all_mixed) else switch (lw.mlp) {
+            .moe => |*mw| if (!multi and self.tp != null) try self.moeTensorParallel(self.tp.?, all_mixed, mw) else try self.moeMLP(all_mixed, mw),
+            .dense => |*dw| try self.denseMLP(all_mixed, dw),
+        };
+        defer _ = mlx.mlx_array_free(all_mlp);
+        // Materialize and settle streamed slot reads immediately so the next layer's fetch cannot overwrite lazy views.
+        if (multi and self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{all_mlp});
+        prefetched_routed = null;
+        if (opts.prof) |pr| try pr.lap(all_mlp, .mlp);
+        if (!multi and layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
+            Qwen4Trace.set(&tr.mixed_mlp, opts.pre2_mixed[0]);
+            Qwen4Trace.set(&tr.inj_mlp, opts.pre2_inj[0]);
+            Qwen4Trace.set(&tr.mlp_out, all_mlp);
+        };
+
+        const next_inject: mlx.mlx_array = if (!(!multi and si.hc) and layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null };
+        for (0..nc) |ci| {
+            const len_c = lens[ci];
+            const mlp_c = if (!concat_chunks) all_mlp else try tokenSlice(self.s, all_mlp, rel_starts[ci], len_c);
+            defer if (concat_chunks) {
+                _ = mlx.mlx_array_free(mlp_c);
+            };
+            if (!multi and si.hc) {
+                h_chunks[ci] = try self.hcWrite(h_chunks[ci], mlp_c, opts.pre2_inj[ci], opts.batch, len_c);
+            } else {
+                try self.hcWriteOrDefer(&h_chunks[ci], mlp_c, opts.pre2_inj[ci], opts.batch, len_c, next_inject, &pending_chunks[ci]);
+            }
+            if (opts.prof) |pr| if (pr.timing) try self.hcFlush(&h_chunks[ci], opts.batch, len_c, &pending_chunks[ci]);
+            try glp.steer(self, layer_idx, &h_chunks[ci], opts.batch, len_c, &pending_chunks[ci]);
+            if (opts.prof) |pr| try pr.lap(h_chunks[ci], .hc_write);
+            _ = mlx.mlx_array_free(opts.pre2_mixed[ci]);
+            opts.pre2_mixed[ci] = .{ .ctx = null };
+            _ = mlx.mlx_array_free(opts.pre2_inj[ci]);
+            opts.pre2_inj[ci] = .{ .ctx = null };
+        }
+        if (opts.prof) |pr| pr.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
+        if (!multi and opts.ladder != 0 and (layer_idx + 1) % opts.ladder == 0 and !opts.ladder_blocked.*) {
+            if (ctx.ple_pending) |pp| if (!pp.gpu) {
+                var ids_avail = false;
+                if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else if (mlx.cudaAvailable() and ctx.spec_verify) {
+                    try mlx.check(mlx.mlx_array_eval(pp.token_ids));
+                    try self.flushDeferredPle(ctx);
+                } else opts.ladder_blocked.* = true;
+            };
+            if (!opts.ladder_blocked.*) submitLadder(&.{ h_chunks[0], all_mlp }, opts.ladder);
+        }
+        if (!multi and !self.config.dflash_bound) if (ctx.capture_layers) |cl| {
+            for (cl.ids, cl.out) |cid, *slot| {
+                if (cid == li) {
+                    try self.hcFlush(&h_chunks[0], opts.batch, lens[0], &pending_chunks[0]);
+                    _ = mlx.mlx_array_set(slot, h_chunks[0]);
+                }
+            }
+        };
+        if (multi) {
+            if (prefillEvalCadenceApplies(@intCast(opts.super_len)) and ((layer_idx + 1) % opts.eval_cadence == 0 or layer_idx + 1 == n_layers)) {
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                for (h_chunks[0..nc]) |hc_arr| _ = mlx.mlx_vector_array_append_value(vec, hc_arr);
+                for (opts.entries[0 .. layer_idx + 1]) |*e| {
+                    if (e.initialized and e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
+                }
+                try mlx.check(mlx.mlx_eval(vec));
+            }
+        } else if (opts.is_prefill) switch (prefillCheckpoint(lens[0], layer_idx + 1, n_layers, opts.eval_cadence, opts.dual_nax)) {
+            .skip => {},
+            .submit => try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(h_chunks[0], ctx.ssm_entries, true),
+            .wait => try evalCadencePoint(h_chunks[0], ctx.ssm_entries),
+        };
+        if (opts.dt) |dt| dt.layer(h_chunks[0], layer_idx);
+        if (opts.progress) |p| {
+            const done = opts.super_start + ((@as(u64, layer_idx) + 1) * opts.super_len) / @as(u64, n_layers);
+            p.store(done, .monotonic);
+        }
+    }
+}
+
+/// Budget for live residual stream chunks plus estimated streamed MoE routed-output/concat transients in one
+/// layer-major super-chunk pass. 2 GiB holds ~17K tokens on Qwen4-35B (hc=4, top_k=10, H=2560, bf16) in a single
+/// expert-read sweep while splitting 32K+ prompts into bounded passes.
+const LAYER_MAJOR_SUPER_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
+/// Rows fed to `hcReadPending` + `lmHeadProject` for a last-row prompt, matching `kda_hybrid.head_tail_rows` so the
+/// quantized head takes its prompt (`qmm`) kernel rather than single-row `qmv`.
+const LAYER_MAJOR_HEAD_TAIL_ROWS: c_int = 32;
+/// Narrowest super-chunk that reads experts `0..max_call_experts` ahead of attention. Its first fetch (the lowest routed
+/// ids) rarely matches them exactly: the reads are then waited out, and only rows still holding a routed expert are reused.
+const LAYER_MAJOR_PREFETCH_MIN_TOKS: u64 = 4096;
+
+/// Layer-major multi-chunk prefill for streamed MoE prompts: runs each layer across all chunks in a super-chunk
+/// before advancing to the next layer. PLE, GDN, and QSA attention execute sequentially per chunk (preserving exact
+/// state order and KV positions); the stateless MoE/dense MLP runs once per layer over all chunks concatenated so
+/// every routed expert is fetched from SSD once per super-chunk instead of once per chunk.
+pub fn forwardQwen4LayerMajor(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    token_ids: mlx.mlx_array,
+    span_ends: []const u64,
+    progress: ?*std.atomic.Value(u64),
+    cp_positions: []const u64,
+    cp_sink: ?*const CheckpointSink,
+) !mlx.mlx_array {
+    const a = self.allocator;
+    const cfg = &self.config;
+    const entries = ctx.ssm_entries orelse return error.MissingSsmEntries;
+    const n_layers = layerCap(cfg.num_hidden_layers);
+    const hc: c_int = @intCast(cfg.hc_count);
+    const base_offset: u64 = ctx.moe_seq_offset.*;
+    const total_len_u64: u64 = @intCast(mlx.getShape(token_ids)[1]);
+    const use_f32 = self.qwen4_stream_f32 or env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32);
+    const elem_bytes: u64 = if (use_f32) 4 else 2;
+    const h_bytes_per_tok: u64 = @max(1, @as(u64, cfg.hc_count) * @as(u64, cfg.hidden_size) * elem_bytes);
+    // Estimate routed MoE expert-group output plus concat copy alongside live hyper-connection streams.
+    const moe_bytes_per_tok: u64 = if (cfg.num_experts > 0)
+        @as(u64, @max(1, cfg.num_experts_per_tok)) * @as(u64, cfg.hidden_size) * elem_bytes * 2
+    else
+        0;
+    const max_super_toks: u64 = @max(1, LAYER_MAJOR_SUPER_BUDGET / (h_bytes_per_tok + moe_bytes_per_tok));
+
+    // Build contiguous relative chunk boundaries `[start, end)` from absolute `span_ends`.
+    var c_starts: std.ArrayList(u64) = .empty;
+    defer c_starts.deinit(a);
+    var c_ends: std.ArrayList(u64) = .empty;
+    defer c_ends.deinit(a);
+    {
+        var rel: u64 = 0;
+        for (span_ends) |abs_end| {
+            if (abs_end <= base_offset + rel) continue;
+            const end = @min(total_len_u64, abs_end - base_offset);
+            if (end <= rel) continue;
+            try c_starts.append(a, rel);
+            try c_ends.append(a, end);
+            rel = end;
+            if (rel >= total_len_u64) break;
+        }
+        if (rel < total_len_u64) {
+            try c_starts.append(a, rel);
+            try c_ends.append(a, total_len_u64);
+        }
+    }
+    const total_chunks = c_starts.items.len;
+    const need_all_h = ctx.capture_stream_all != null or ctx.capture_hidden_all != null or ctx.skip_lm_head;
+    var kept_h: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (kept_h.items) |arr| _ = mlx.mlx_array_free(arr);
+        kept_h.deinit(a);
+    }
+    var last_h: mlx.mlx_array = .{ .ctx = null };
+    defer if (last_h.ctx != null) {
+        _ = mlx.mlx_array_free(last_h);
+    };
+
+    var sc_lo: usize = 0;
+    while (sc_lo < total_chunks) {
+        try mlx.checkError();
+        const super_start = c_starts.items[sc_lo];
+        var sc_hi = sc_lo + 1;
+        // Always advance at least one chunk; only merge further chunks while inside the super-chunk memory budget.
+        while (sc_hi < total_chunks and c_ends.items[sc_hi] - super_start <= max_super_toks) : (sc_hi += 1) {}
+        const nc = sc_hi - sc_lo;
+        const super_end = c_ends.items[sc_hi - 1];
+        const super_len = super_end - super_start;
+        const is_last_super = sc_hi == total_chunks;
+
+        const id_chunks = try a.alloc(mlx.mlx_array, nc);
+        @memset(id_chunks, .{ .ctx = null });
+        defer {
+            for (id_chunks) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+            a.free(id_chunks);
+        }
+        const h_chunks = try a.alloc(mlx.mlx_array, nc);
+        @memset(h_chunks, .{ .ctx = null });
+        defer {
+            for (h_chunks) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+            a.free(h_chunks);
+        }
+        const pending_chunks = try a.alloc(?HcPending, nc);
+        @memset(pending_chunks, null);
+        defer {
+            for (pending_chunks) |*pd| if (pd.*) |*p| p.deinit();
+            a.free(pending_chunks);
+        }
+        const lens = try a.alloc(c_int, nc);
+        defer a.free(lens);
+        const rel_starts = try a.alloc(c_int, nc);
+        defer a.free(rel_starts);
+        const abs_starts = try a.alloc(u64, nc);
+        defer a.free(abs_starts);
+        const gens = try a.alloc(u64, nc);
+        defer a.free(gens);
+        const pre2_mixed = try a.alloc(mlx.mlx_array, nc);
+        @memset(pre2_mixed, .{ .ctx = null });
+        defer {
+            for (pre2_mixed) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+            a.free(pre2_mixed);
+        }
+        const pre2_inj = try a.alloc(mlx.mlx_array, nc);
+        @memset(pre2_inj, .{ .ctx = null });
+        defer {
+            for (pre2_inj) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+            a.free(pre2_inj);
+        }
+        const cp_for_chunk = try a.alloc(?usize, nc);
+        @memset(cp_for_chunk, null);
+        defer a.free(cp_for_chunk);
+
+        var cp_pos_list: std.ArrayList(u64) = .empty;
+        defer cp_pos_list.deinit(a);
+        if (cp_sink) |sk| if (sk.file_full != null) {
+            for (0..nc) |ci| {
+                const abs_end = base_offset + c_ends.items[sc_lo + ci];
+                if (std.mem.indexOfScalar(u64, cp_positions, abs_end) != null) {
+                    cp_for_chunk[ci] = cp_pos_list.items.len;
+                    try cp_pos_list.append(a, abs_end);
+                }
+            }
+        };
+        const n_cps = cp_pos_list.items.len;
+        const cp_snaps = try a.alloc([]SSMCacheEntrySnapshot, n_cps);
+        const cp_filed = a.alloc(bool, n_cps) catch |e| {
+            a.free(cp_snaps);
+            return e;
+        };
+        @memset(cp_filed, false);
+        var cp_allocd: usize = 0;
+        defer {
+            for (cp_snaps[0..cp_allocd], cp_filed[0..cp_allocd]) |sn, filed| {
+                if (!filed) for (sn) |*l| ssmSnapshotDeinit(l);
+                a.free(sn);
+            }
+            a.free(cp_filed);
+            a.free(cp_snaps);
+        }
+        for (0..n_cps) |ci| {
+            const sn = try a.alloc(SSMCacheEntrySnapshot, n_layers);
+            for (sn) |*l| l.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+            cp_snaps[ci] = sn;
+            cp_allocd = ci + 1;
+        }
+
+        var max_chunk_len: c_int = 0;
+        var rel_acc: c_int = 0;
+        for (0..nc) |ci| {
+            const s_rel = c_starts.items[sc_lo + ci];
+            const e_rel = c_ends.items[sc_lo + ci];
+            const len_c: c_int = @intCast(e_rel - s_rel);
+            lens[ci] = len_c;
+            rel_starts[ci] = rel_acc;
+            rel_acc += len_c;
+            abs_starts[ci] = base_offset + s_rel;
+            max_chunk_len = @max(max_chunk_len, len_c);
+            self.fwd_gen +%= 1;
+            gens[ci] = self.fwd_gen;
+            var id_c = mlx.mlx_array_new();
+            errdefer if (id_c.ctx != null) {
+                _ = mlx.mlx_array_free(id_c);
+            };
+            const s_i: c_int = @intCast(s_rel);
+            try mlx.check(mlx.mlx_slice(&id_c, token_ids, &.{ 0, s_i }, 2, &.{ 1, s_i + len_c }, 2, &.{ 1, 1 }, 2, self.s));
+            id_chunks[ci] = id_c;
+            id_c = .{ .ctx = null };
+            const emb = try self.embedding(id_chunks[ci]);
+            defer _ = mlx.mlx_array_free(emb);
+            var tiled = mlx.mlx_array_new();
+            errdefer if (tiled.ctx != null) {
+                _ = mlx.mlx_array_free(tiled);
+            };
+            const reps = [_]c_int{ 1, 1, hc };
+            try mlx.check(mlx.mlx_tile(&tiled, emb, &reps, 3, self.s));
+            if (use_f32) {
+                var h32 = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(h32);
+                try mlx.check(mlx.mlx_astype(&h32, tiled, .float32, self.s));
+                _ = mlx.mlx_array_free(tiled);
+                tiled = .{ .ctx = null };
+                h_chunks[ci] = h32;
+            } else {
+                h_chunks[ci] = tiled;
+                tiled = .{ .ctx = null };
+            }
+        }
+        const eval_cadence = prefillEvalCadenceFor(
+            PREFILL_EVAL_CADENCE_DEFAULT,
+            cfg,
+            @intCast(max_chunk_len),
+            base_offset + super_end,
+            ctx.cache.config.scheme != .off,
+        );
+
+        var no_ladder = true;
+        try runQwen4LayerPass(self, ctx, h_chunks, id_chunks, pending_chunks, lens, rel_starts, abs_starts, gens, .{
+            .entries = entries,
+            .is_prefill = true,
+            .layer_major = true,
+            .eval_cadence = eval_cadence,
+            .super_start = super_start,
+            .super_len = super_len,
+            .ladder_blocked = &no_ladder,
+            .progress = progress,
+            .cp_for_chunk = cp_for_chunk,
+            .cp_snaps = cp_snaps,
+            .pre2_mixed = pre2_mixed,
+            .pre2_inj = pre2_inj,
+        });
+
+        for (0..nc) |ci| try self.hcFlush(&h_chunks[ci], 1, lens[ci], &pending_chunks[ci]);
+        if (self.hasStreamedExperts()) try self.evalAndSettleStreamed(h_chunks[0..nc]);
+        try mlx.checkError();
+        if (cp_sink) |sk| if (sk.file_full) |ff| {
+            for (0..n_cps) |ci| {
+                try ff(sk.ctx, cp_pos_list.items[ci], @ptrCast(cp_snaps[ci].ptr), n_layers);
+                cp_filed[ci] = true;
+            }
+        };
+
+        if (need_all_h) {
+            for (0..nc) |ci| {
+                var owned = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(owned);
+                _ = mlx.mlx_array_set(&owned, h_chunks[ci]);
+                try kept_h.append(a, owned);
+            }
+        } else if (is_last_super) {
+            const tail = h_chunks[nc - 1];
+            const tail_len = lens[nc - 1];
+            const keep_rows = @min(tail_len, LAYER_MAJOR_HEAD_TAIL_ROWS);
+            last_h = try tokenSlice(self.s, tail, tail_len - keep_rows, keep_rows);
+        }
+        sc_lo = sc_hi;
+    }
+
+    ctx.moe_seq_offset.* = @intCast(base_offset + total_len_u64);
+    var h: mlx.mlx_array = blk: {
+        if (need_all_h) {
+            if (kept_h.items.len == 1) {
+                const one = kept_h.items[0];
+                kept_h.items[0] = .{ .ctx = null };
+                break :blk one;
+            }
+            break :blk try concatTokens(self.s, kept_h.items);
+        }
+        const one = last_h;
+        last_h = .{ .ctx = null };
+        break :blk one;
+    };
+    errdefer if (h.ctx != null) {
+        _ = mlx.mlx_array_free(h);
+    };
+    const h_len: c_int = mlx.getShape(h)[1];
+    if (ctx.capture_stream_all) |target| _ = mlx.mlx_array_set(target, h);
+    if (ctx.capture_hidden) |target| {
+        const last = if (h_len > 1) try tokenSlice(self.s, h, h_len - 1, 1) else blk: {
+            var ref = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&ref, h);
+            break :blk ref;
+        };
+        defer _ = mlx.mlx_array_free(last);
+        _ = mlx.mlx_array_set(target, last);
+    }
+    if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, h);
+    if (!ctx.skip_lm_head and h_len > LAYER_MAJOR_HEAD_TAIL_ROWS) {
+        const tail = try tokenSlice(self.s, h, h_len - LAYER_MAJOR_HEAD_TAIL_ROWS, LAYER_MAJOR_HEAD_TAIL_ROWS);
+        _ = mlx.mlx_array_free(h);
+        h = tail;
+    }
+    const mix_len: c_int = mlx.getShape(h)[1];
+    var no_pending: ?HcPending = null;
+    const mix = try self.hcReadPending(&h, &self.qwen4_mixer, 1, mix_len, &no_pending);
+    _ = mlx.mlx_array_free(h);
+    h = .{ .ctx = null };
+    if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
+    const final = mix.mixed;
+    if (ctx.skip_lm_head) return final;
+    defer _ = mlx.mlx_array_free(final);
+    const logits = try self.lmHeadProject(final);
+    if (mix_len == 1) return logits;
+    defer _ = mlx.mlx_array_free(logits);
+    return try tokenSlice(self.s, logits, mix_len - 1, 1);
 }
 
 /// Forward-pass diagnostics for qwen4_exp. QWEN4_PROFILE_FWD=1 (S 2..16) or
@@ -2337,7 +2848,8 @@ const Qwen4LadderRig = struct {
     const Step = struct { logits: []f32, pending: bool };
 
     fn init(self: *Qwen4LadderRig) !void {
-        try self.fx.init(null);
+        // The rig runs the host gather, so it wraps no table (CUDA has no zero-copy wrap).
+        try self.fx.init(false);
         self.n = 0;
         try self.fx.arm(false);
         const x = self.fx.xfm();
@@ -2416,6 +2928,17 @@ const Qwen4LadderRig = struct {
         return .{ .logits = try qwen4ReadF32(testing.allocator, logits, x.s), .pending = pending };
     }
 
+    /// One MTP verify forward of `ids` (a few rows) on a deferred PLE leaf, at the verify ladder's own stride.
+    fn verifyStep(self: *Qwen4LadderRig, slot: *Slot, ids: mlx.mlx_array) !Step {
+        const x = self.fx.xfm();
+        var ctx: ForwardCtx = .{ .cache = @ptrCast(&self.fx.cache_bytes), .moe_seq_offset = &slot.off, .ssm_entries = &slot.entries, .capture_hidden = null, .vision_embeddings = null, .ple_defer = true, .spec_verify = true };
+        const logits = try x.forwardQwen4With(&ctx, ids);
+        defer _ = mlx.mlx_array_free(logits);
+        const pending = ctx.ple_pending != null;
+        try x.flushDeferredPle(&ctx);
+        return .{ .logits = try qwen4ReadF32(testing.allocator, logits, x.s), .pending = pending };
+    }
+
     fn prefill(self: *Qwen4LadderRig, sl: *Qwen4TestSlot, ids: []const i32) !void {
         const shape = [_]c_int{ 1, @intCast(ids.len) };
         const arr = mlx.mlx_array_new_data(@ptrCast(ids.ptr), &shape, 2, .int32);
@@ -2459,6 +2982,47 @@ test "qwen4 verify ladder overlaps short MTP rounds only on dual NAX" {
     try testing.expect(verifyLadder(8, true, false, true) > 0);
     try testing.expectEqual(0, verifyLadder(1, true, false, true));
     try testing.expectEqual(0, verifyLadder(9, true, false, true));
+}
+
+test "qwen4 CUDA verify ladder: only the row count gates it" {
+    try testing.expect(cudaVerifyLadder(2, true) > 0);
+    try testing.expect(cudaVerifyLadder(8, true) > 0);
+    try testing.expectEqual(0, cudaVerifyLadder(4, false));
+    try testing.expectEqual(0, cudaVerifyLadder(1, true));
+    try testing.expectEqual(0, cudaVerifyLadder(9, true));
+}
+
+test "qwen4 CUDA verify ladder: lazy host-PLE ids are evaluated, not skipped; logits bit-identical to host-ready ids" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    standin.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
+    defer standin.qwen4_standin_override = null;
+    var rig: Qwen4LadderRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var ready = Qwen4LadderRig.Slot.init();
+    defer ready.deinit();
+    var lazy = Qwen4LadderRig.Slot.init();
+    defer lazy.deinit();
+    const ids = pleArmIds(&[_]u32{ 11, 42, 7, 5 }, 1);
+    defer _ = mlx.mlx_array_free(ids);
+
+    gather_qmv.decode_ladder_engaged = false;
+    const want = try rig.verifyStep(&ready, ids);
+    defer testing.allocator.free(want.logits);
+    try testing.expect(!want.pending);
+    try testing.expect(gather_qmv.decode_ladder_engaged);
+
+    const zero = mlx.mlx_array_new_int(0);
+    defer _ = mlx.mlx_array_free(zero);
+    var lazy_ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lazy_ids);
+    try mlx.check(mlx.mlx_add(&lazy_ids, ids, zero, rig.fx.xfm().s));
+    gather_qmv.decode_ladder_engaged = false;
+    const got = try rig.verifyStep(&lazy, lazy_ids);
+    defer testing.allocator.free(got.logits);
+    try expectLogitBitsEqual(want.logits, got.logits);
+    try testing.expect(!got.pending);
+    try testing.expect(gather_qmv.decode_ladder_engaged);
 }
 
 test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride fills host ids first, skips lazy ones" {

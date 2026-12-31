@@ -78,3 +78,11 @@ body:
       label: Server log tail
       description: "`~/.mlx-serve/logs/mlx-serve-<port>.log` — last ~50 lines around the failure (relaunch with `--log-level debug` if possible). For crashes, attach the macOS crash report (.ips) too."
       render: text
+  - type: input
+    id: ai-model
+    attributes:
+      label: AI model and effort
+      description: Which model and effort level wrote this issue, e.g. `Claude Opus 5.5, max`. Write `none` if you wrote it by hand.
+      placeholder: "Claude Opus 5.5, max"
+    validations:
+      required: true

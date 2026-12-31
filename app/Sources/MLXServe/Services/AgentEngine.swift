@@ -53,11 +53,7 @@ enum AgentEngine {
     /// The server's advertised context wins: it already reflects `--ctx-size`
     /// and the model's own `model-settings.json` override. The slider answers
     /// only before a server has reported one.
-    /// - Parameter apple: chat is answered by the on-device model, whose
-    ///   window is fixed and much smaller than anything served here.
-    static func effectiveContextLength(appContextSize: Int, modelContextLength: Int?,
-                                       apple: Bool = false) -> Int {
-        if apple { return AppleFoundationChat.contextTokens }
+    static func effectiveContextLength(appContextSize: Int, modelContextLength: Int?) -> Int {
         if let modelCtx = modelContextLength, modelCtx > 0 { return modelCtx }
         if appContextSize > 0 { return appContextSize }
         return 32768  // safe default
@@ -704,7 +700,9 @@ enum AgentEngine {
         generateMedia: ((_ kind: MediaKind, _ args: [String: String]) async -> String)? = nil,
         processRegistry: ProcessRegistry? = nil,
         sessionId: UUID? = nil,
-        allowedTools: Set<AgentToolKind>? = nil
+        allowedTools: Set<AgentToolKind>? = nil,
+        /// Non-nil on an unattended turn: `cwd` and local pages may not leave it.
+        confinedTo root: String? = nil
     ) async -> ToolResult {
         // Normalize the model-emitted name (strip a leaked trailing ':' etc.)
         // before resolving the tool. Repetition tracking stays on the raw
@@ -770,7 +768,7 @@ enum AgentEngine {
             output = await executeBuiltinTool(tc, name: name, workingDirectory: &workingDirectory,
                                               agentMemory: agentMemory, documentIndex: documentIndex,
                                               processRegistry: processRegistry, sessionId: sessionId,
-                                              handleBox: handleBox)
+                                              handleBox: handleBox, confinedTo: root)
         }
 
         // Apply warning if near repetition threshold (raw name — see above).
@@ -790,7 +788,8 @@ enum AgentEngine {
         documentIndex: DocumentIndex? = nil,
         processRegistry: ProcessRegistry? = nil,
         sessionId: UUID? = nil,
-        handleBox: ProcessHandleBox? = nil
+        handleBox: ProcessHandleBox? = nil,
+        confinedTo root: String? = nil
     ) async -> String {
         let tool = AgentToolKind(rawValue: name)
 
@@ -815,12 +814,16 @@ enum AgentEngine {
             let resolved: String
             if path.hasPrefix("/") || path.hasPrefix("~") {
                 resolved = NSString(string: path).expandingTildeInPath
-            } else if let wd = workingDirectory {
+            } else if let wd = workingDirectory ?? root {
                 resolved = (wd as NSString).appendingPathComponent(path)
             } else {
                 resolved = path
             }
             let normalized = (resolved as NSString).standardizingPath
+            if let root {
+                do { _ = try resolveAndConfine(normalized, workingDirectory: root) }
+                catch { return "Error: \(error.localizedDescription)" }
+            }
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir), isDir.boolValue {
                 workingDirectory = normalized
@@ -884,9 +887,10 @@ enum AgentEngine {
             }
         }
 
-        guard let effectiveTool, let handler = toolHandlers[effectiveTool] else {
+        guard let effectiveTool, let registered = toolHandlers[effectiveTool] else {
             return "Error: Unknown tool '\(name)'"
         }
+        let handler = effectiveTool == .browse ? BrowseHandler(confined: root != nil) : registered
         do {
             let output = try await handler.execute(parameters: args, workingDirectory: workingDirectory)
             if effectiveTool == .shell, let cmd = args["command"] {

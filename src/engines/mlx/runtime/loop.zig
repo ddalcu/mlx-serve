@@ -10,17 +10,21 @@ const testing = std.testing;
 
 const reviseHotCacheBudgets = @import("../scheduler.zig").reviseHotCacheBudgets;
 const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
-const commitSlotIfApplicable = @import("../commit.zig").commitSlotIfApplicable;
-const recordSlotCleanup = @import("../finish.zig").recordSlotCleanup;
-const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
+const settleSlotCache = @import("../commit.zig").settleSlotCache;
+const releasePromise = @import("../admission/pending.zig").releasePromise;
+const finish_mod = @import("../finish.zig");
+const recordSlotCleanup = finish_mod.recordSlotCleanup;
+const releasePluginSlot = finish_mod.releasePluginSlot;
 const publishHotCacheResidency = @import("../cache/budget.zig").publishHotCacheResidency;
 const doLoadOnInferenceThread = @import("../load.zig").doLoadOnInferenceThread;
 const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").loadErrorName;
 const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
 const EmbedRequest = @import("../media_encode.zig").EmbedRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
+const takeOldestLocked = @import("../media_encode.zig").takeOldestLocked;
 const runEmbedRequest = @import("../media_encode.zig").runEmbedRequest;
 const Scheduler = @import("../scheduler.zig").Scheduler;
+const Transformer = @import("../transformer.zig").Transformer;
 const MAX_BATCH_GROUP = @import("../scheduler.zig").MAX_BATCH_GROUP;
 const Slot = @import("../slot.zig").Slot;
 const chatPass = @import("../step.zig").chatPass;
@@ -30,7 +34,6 @@ const runUnloadRequest = @import("load_requests.zig").runUnloadRequest;
 const LoadRequest = @import("../../../host/gpu_thread/requests.zig").LoadRequest;
 const GenRequest = @import("../../../host/gpu_thread/requests.zig").GenRequest;
 const MAX_MERGED_WEIGHT = @import("../../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
-const takeMergeable = @import("../../../host/gpu_thread/requests.zig").takeMergeable;
 const UnloadRequest = @import("../../../host/gpu_thread/requests.zig").UnloadRequest;
 const CacheExportRequest = @import("../../../host/gpu_thread/requests.zig").CacheExportRequest;
 const CacheImportRequest = @import("../../../host/gpu_thread/requests.zig").CacheImportRequest;
@@ -39,6 +42,8 @@ const ThreadCtx = @import("thread.zig").ThreadCtx;
 const signalStarted = @import("thread.zig").signalStarted;
 const recordLoadError = @import("thread.zig").recordLoadError;
 const runGenRequests = @import("media_runner.zig").runGenRequests;
+const takeGenBatchLocked = @import("media_runner.zig").takeGenBatchLocked;
+const runQueuedLive = @import("media_runner.zig").runQueuedLive;
 
 pub fn hasWorkPendingLocked(sch: *const Scheduler) bool {
     return sch.pending.items.len > 0 or
@@ -84,6 +89,8 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         _ = sch.registry.tryBeginLoadLocked(params.entry);
         sch.registry.mutex.unlock(sch.io);
         if (doLoadOnInferenceThread(sch, params)) |_| {
+            // A media boot bypasses both the transformer loader and runLoadRequest.
+            if (params.entry.media_plugin != null) _ = mlx.applyWiredPolicy();
             log.info("Model ready (loaded on inference thread).\n", .{});
             signalStarted(sch);
         } else |err| {
@@ -110,6 +117,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         var gen_batch: [MAX_MERGED_WEIGHT]*GenRequest = undefined;
         var gen_n: usize = 0;
         var unload_req: ?*UnloadRequest = null;
+        runQueuedLive(sch);
         {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
@@ -119,22 +127,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
             if (sch.unload_queue.items.len > 0) {
                 unload_req = sch.unload_queue.orderedRemove(0);
             }
-            if (sch.gen_queue.items.len > 0) {
-                gen_batch[0] = sch.gen_queue.orderedRemove(0);
-                gen_n = takeMergeable(&sch.gen_queue, &gen_batch, 1);
-                const window_us = if (gen_batch[0].merge) |m| m.window_us else 0;
-                if (window_us > 0 and gen_n < gen_batch.len) {
-                    const deadline = (std.Io.Timeout{ .duration = .{
-                        .raw = .fromMicroseconds(window_us),
-                        .clock = .awake,
-                    } }).toDeadline(sch.io);
-                    while (!sch.shutdown.load(.acquire)) {
-                        sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, deadline) catch break;
-                        gen_n = takeMergeable(&sch.gen_queue, &gen_batch, gen_n);
-                    }
-                    gen_n = takeMergeable(&sch.gen_queue, &gen_batch, gen_n);
-                }
-            }
+            gen_n = takeGenBatchLocked(sch, &gen_batch);
         }
         _ = drainSideQueues(sch);
         if (load_req) |req| runLoadRequest(sch, req);
@@ -178,14 +171,8 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             cleanup_batch[cleanup_n] = sch.cleanup_queue.orderedRemove(0);
             cleanup_n += 1;
         }
-        while (vision_n < vision_batch.len and sch.vision_queue.items.len > 0) {
-            vision_batch[vision_n] = sch.vision_queue.orderedRemove(0);
-            vision_n += 1;
-        }
-        while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0) {
-            embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
-            embed_n += 1;
-        }
+        vision_n = takeOldestLocked(VisionEncodeRequest, &sch.vision_queue, &vision_batch);
+        embed_n = takeOldestLocked(EmbedRequest, &sch.embed_queue, &embed_batch);
         while (export_n < export_batch.len and sch.cache_export_queue.items.len > 0) {
             export_batch[export_n] = sch.cache_export_queue.orderedRemove(0);
             export_n += 1;
@@ -195,7 +182,11 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             import_n += 1;
         }
     }
-    for (cleanup_batch[0..cleanup_n]) |s| {
+    var cleanup_xfms: [MAX_BATCH_GROUP]?*const Transformer = undefined;
+    for (cleanup_batch[0..cleanup_n], 0..) |s, i| {
+        cleanup_xfms[i] = s.model.transformer;
+        // `complete()` can take a slot off `decoding` before the cull that gives its promise back.
+        releasePromise(sch, s);
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
         // and its committed KV (prompt + every emitted token) would die
@@ -204,11 +195,12 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // empty all decline) — then flush what was committed to the
         // SSD tier, since no finishSlot will. Normally-finished slots
         // arrive here with `finished` already set (finishSlot committed
-        // them) and skip; errored slots decline via the error guard.
+        // them) and skip; an errored slot commits nothing.
         // Runs on the inference thread — the sole mlx caller — which is
         // what makes the refcount-sharing snapshot legal here.
-        if (s.cancelled.load(.acquire) and !s.finished and s.error_code == null) {
-            commitSlotIfApplicable(sch, s);
+        const commits = s.cancelled.load(.acquire) and s.error_code == null;
+        if (!s.finished) settleSlotCache(sch, s, commits);
+        if (!s.finished and commits) {
             if (s.prefix_cache) |hc| {
                 if (s.model.transformer) |xf| hc.flushPendingDisk(xf.s);
             }
@@ -217,14 +209,22 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // Second slot-end path (a decode-phase cancel never reaches finishSlot); the
         // record must not outlive the bytes `s.deinit()` frees.
         if (s.prefix_cache) |hc| hc.releaseCheckout(@intFromPtr(s), "slot cleanup");
+        if (s.prefix_cache) |hc| for (hc.entries.items) |*e| if (e.saved_by == @intFromPtr(s)) {
+            e.saved_by = null;
+        };
         releasePluginSlot(s);
         if (s.model.transformer) |xfm| if (xfm.qwen4Trunk()) |t| t.resetQsaPooledRope();
         s.deinit();
     }
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
+        // Sample after `s.deinit()` so cancelling a group's final live slot drops its warm pool first.
+        var warm_ssm_pool = false;
+        for (cleanup_xfms[0..cleanup_n]) |xfm| {
+            warm_ssm_pool = warm_ssm_pool or finish_mod.keepsWarmPool(xfm);
+        }
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        _ = mlx.mlx_clear_cache();
+        if (finish_mod.returnsPoolOnCleanup(warm_ssm_pool)) _ = mlx.mlx_clear_cache();
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);
@@ -234,3 +234,76 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
 }
 
 // ── tests ──
+
+test "a request that is over gives back its own memory promise and no other" {
+    const TwoModels = @import("../cache/budget.zig").TwoModels;
+    const scheduler_mod = @import("../scheduler.zig");
+    const slotHoldsForMemory = @import("../admission/pending.zig").slotHoldsForMemory;
+    const GB: u64 = 1 << 30;
+    const Bill = struct {
+        // Two fit side by side with the margin, a third does not.
+        fn numbers(_: *const @import("../../../sdk/config/model.zig").ModelConfig, _: usize, _: u32, _: @import("../transformer.zig").KVQuantConfig, _: bool) [2]u64 {
+            return .{ 10 * GB, 25 * GB };
+        }
+    };
+    const numbers_before = scheduler_mod.globals().prefill_admission_numbers;
+    defer scheduler_mod.globals().prefill_admission_numbers = numbers_before;
+    scheduler_mod.globals().prefill_admission_numbers = &Bill.numbers;
+    const How = enum { ended, client_left, cleaned_late };
+    for ([_]How{ .ended, .client_left, .cleaned_late }) |how| {
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        var xfm = try @import("../modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], @import("../../../mlx/ffi.zig").mlx_default_cpu_stream_new());
+        defer xfm.deinit();
+        t.model[0].transformer = &xfm;
+        defer t.model[0].transformer = null;
+        const sch = &t.sch;
+        sch.allocator = testing.allocator;
+        sch.queue_cond = .init;
+        sch.submit_cond = .init;
+        sch.in_flight = 3;
+        sch.gen_reserve_bytes = 0;
+        sch.promise_ledger = .{};
+        if (how != .cleaned_late) {
+            const long = try t.request(0, &.{1}); // `deinit` frees what is still in a list
+            try testing.expect(!slotHoldsForMemory(sch, long));
+            try sch.decoding.append(testing.allocator, long);
+        }
+        const short = try t.request(0, &.{2});
+        try testing.expect(!slotHoldsForMemory(sch, short));
+        if (how == .cleaned_late) {
+            // `complete()` unlists it and waits for the pass that has it: the next request finds nobody live.
+            const alone = try t.request(0, &.{4});
+            short.in_pass = .init(1);
+            try sch.decoding.append(testing.allocator, short);
+            const reader = try std.Thread.spawn(.{}, scheduler_mod.complete, .{ sch, short });
+            var listed: usize = 1;
+            while (listed > 0) {
+                std.Thread.yield() catch {};
+                sch.queue_mu.lockUncancelable(sch.io);
+                defer sch.queue_mu.unlock(sch.io);
+                listed = sch.decoding.items.len;
+            }
+            const early = drainSideQueues(sch);
+            const held = slotHoldsForMemory(sch, alone);
+            sch.decoding.appendAssumeCapacity(alone);
+            _ = short.in_pass.fetchSub(1, .acq_rel);
+            reader.join();
+            try testing.expect(!early and !held);
+            try testing.expect(drainSideQueues(sch));
+            try testing.expectEqual(alone.memory_promised, sch.promise_ledger.promised);
+            continue;
+        }
+        try sch.decoding.append(testing.allocator, short);
+        const next = try t.request(0, &.{3});
+        try sch.pending.append(testing.allocator, next);
+        try testing.expect(slotHoldsForMemory(sch, next));
+        // Its connection thread is faster than the pass that would have culled it.
+        short.finished = how == .ended;
+        scheduler_mod.complete(sch, short);
+        try testing.expect(drainSideQueues(sch));
+        try testing.expect(!slotHoldsForMemory(sch, next));
+        try testing.expectEqual(20 * GB, sch.promise_ledger.promised);
+    }
+}

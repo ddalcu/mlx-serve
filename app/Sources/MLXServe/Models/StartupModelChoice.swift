@@ -99,9 +99,9 @@ enum StartupModelChoice {
     /// The chat pick a launch that LOADS a model sets: that model, so the chat
     /// talks to what the server just loaded instead of a remembered older pick
     /// that would load a second model on the first message. nil = keep the pick:
-    /// a headless start, or a chat answered elsewhere (LAN, provider, on-device).
-    static func chatPickAfterLaunch(plan: Launch, lanChatModelId: String?, apple: Bool) -> String? {
-        guard let path = plan.modelPath, lanChatModelId == nil, !apple else { return nil }
+    /// a headless start, or a chat answered elsewhere (LAN, provider).
+    static func chatPickAfterLaunch(plan: Launch, lanChatModelId: String?) -> String? {
+        guard let path = plan.modelPath, lanChatModelId == nil else { return nil }
         return path
     }
 

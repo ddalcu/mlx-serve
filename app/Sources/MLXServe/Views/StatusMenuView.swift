@@ -96,13 +96,12 @@ private struct ClaudeShape: Shape {
 /// section's membership, ordering, and help text stay unit-testable. Kept in
 /// sync with `GenExperimentTests`.
 enum GenExperiment: String, CaseIterable, Identifiable {
-    case templates, image, video, audio, model3d
+    case image, video, audio, model3d
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
-        case .templates: "sparkles.rectangle.stack"
         case .image: "photo.on.rectangle.angled"
         case .video: "film.stack"
         case .audio: "waveform"
@@ -112,7 +111,6 @@ enum GenExperiment: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .templates: "Quick Create"
         case .image: "Image"
         case .video: "Video"
         case .audio: "Audio"
@@ -123,7 +121,6 @@ enum GenExperiment: String, CaseIterable, Identifiable {
     /// Tooltip for the tile.
     var help: String {
         switch self {
-        case .templates: "One-tap videos, pictures and songs starring your people and pets"
         case .image: "Image Generation (FLUX.2 / Krea-2)"
         case .video: "Video Generation (LTX-Video 2.3)"
         case .audio: "Audio Generation — voice cloning & music"
@@ -144,6 +141,88 @@ func trayHasNoUsableModels(_ localModels: [LocalModel], lanChatModelCount: Int =
     lanChatModelCount == 0 && !localModels.contains { $0.isChatPickable }
 }
 
+/// The tray's model menu, its own view so it is rebuilt only when a model or the pick changes: the tray's body
+/// re-runs on every streamed batch, open or closed, and a row costs a search of the server's list.
+///
+/// The one tray picker drives BOTH selections: a local model path (the
+/// existing `selectedModelPath` flow: launch/hot-switch) or a LAN model
+/// ("lan:<id>@<peer>" tags — recorded on the ServerManager and carried by
+/// every chat request; the local server proxies it to the hosting Mac).
+/// Picking a local model always clears the LAN choice.
+/// Tag semantics live in `ChatModelSelection`, shared with the chat window's
+/// toolbar picker — two copies is how one surface silently stops honouring a
+/// LAN selection.
+struct TrayModelPicker: View, Equatable {
+    let models: [LocalModel]
+    let served: [ModelInfo]
+    let selection: String
+    let pick: (String) -> Void
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.selection == b.selection && a.models == b.models && a.served == b.served
+    }
+
+    var body: some View {
+        // macOS .menu Pickers key the checkmark by item TITLE — two
+        // same-named rows (one GGUF, one MLX) both rendered selected.
+        // Suffix duplicated names with the engine tag so titles stay unique.
+        let dupNames = LocalModel.duplicateNames(in: models)
+        let lanChat = served.filter { $0.lanAdvertises("chat") }
+        return Picker("Model", selection: Binding(get: { selection }, set: pick)) {
+            localModelSection("MLX-Serve Models", models: models.filter { $0.source == .mlxServe }, dupNames: dupNames)
+            localModelSection(LocalModelSource.lmStudio.sectionTitle, models: models.filter { $0.source == .lmStudio }, dupNames: dupNames)
+            localModelSection(LocalModelSource.mtplx.sectionTitle, models: models.filter { $0.source == .mtplx }, dupNames: dupNames)
+            localModelSection(LocalModelSource.osaurus.sectionTitle, models: models.filter { $0.source == .osaurus }, dupNames: dupNames)
+            localModelSection("Hugging Face Cache", models: models.filter { $0.source == .huggingFace }, dupNames: dupNames)
+            localModelSection("Custom Folder", models: models.filter { $0.source == .custom }, dupNames: dupNames)
+            // Chat models other Macs share on this network (server running with
+            // LAN discovery on). Tags are "lan:"-prefixed so they can't collide
+            // with paths.
+            lanModelSection(ModelPalette.networkSection, models: lanChat.filter { $0.provider == nil })
+            lanModelSection(ModelPalette.providersSection, models: lanChat.filter { $0.provider != nil })
+        }
+        .labelsHidden()
+        .pickerStyle(.menu).font(.app(.body))
+    }
+
+    @ViewBuilder
+    private func localModelSection(_ title: String, models: [LocalModel], dupNames: Set<String>) -> some View {
+        if !models.isEmpty {
+            Section(L10n.text(title)) {
+                ForEach(models) { model in
+                    let label = modelPickerLabel(model, dupNames: dupNames)
+                    Text(L10n.text(label)).font(.app(.body)).tag(model.path)
+                    if let variant = model.glpVariant(in: served) {
+                        Text(verbatim: label + "+glp").font(.app(.body)).tag(variant.tag)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func lanModelSection(_ title: String, models: [ModelInfo]) -> some View {
+        if !models.isEmpty {
+            Section(L10n.text(title)) {
+                ForEach(models, id: \.name) { m in
+                    Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:\(m.name)")
+                }
+            }
+        }
+    }
+
+    private func modelPickerLabel(_ model: LocalModel, dupNames: Set<String>) -> String {
+        // `displayLabel`, not `name`: a GGUF repo ships several quants and each
+        // is its own row here, so the row has to say WHICH quant it loads
+        // ("unsloth/Qwen3.5-4B-GGUF · Q4_K_M") — sibling quants share a name.
+        var label = model.displayLabel
+        if dupNames.contains(label) {
+            label += " · \(model.engine.shortLabel)"
+        }
+        return label
+    }
+}
+
 struct StatusMenuView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var server: ServerManager
@@ -162,7 +241,6 @@ struct StatusMenuView: View {
     let openVideoGen: () -> Void
     let openAudioGen: () -> Void
     let openModel3DGen: () -> Void
-    var openTemplates: () -> Void = {}
     let openSettings: () -> Void
     let openServerLog: () -> Void
     var openModelSettings: () -> Void = {}
@@ -273,7 +351,7 @@ struct StatusMenuView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
-                        .disabled(appState.selectedModelPath.isEmpty || server.lanChatModelId != nil || appState.useAppleModel)
+                        .disabled(appState.selectedModelPath.isEmpty || server.lanChatModelId != nil)
                         .help("Model Settings for the selected model (context, KV cache, MTP)")
                     }
                     serverControls
@@ -298,55 +376,10 @@ struct StatusMenuView: View {
     /// media/drafter downloads has a non-empty `localModels` but nothing the
     /// picker can actually offer, which used to render a broken empty dropdown
     /// instead of the "No models yet" message.
-    @ViewBuilder
-    private func localModelSection(_ title: String, models: [LocalModel], dupNames: Set<String>) -> some View {
-        if !models.isEmpty {
-            Section(L10n.text(title)) {
-                ForEach(models) { model in
-                    Text(L10n.text(modelPickerLabel(model, dupNames: dupNames))).font(.app(.body)).tag(model.path)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func lanModelSection(_ title: String, models: [ModelInfo]) -> some View {
-        if !models.isEmpty {
-            Section(L10n.text(title)) {
-                ForEach(models, id: \.name) { m in
-                    Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:\(m.name)")
-                }
-            }
-        }
-    }
-
     private var modelPicker: some View {
-        let pickable = appState.localModels.filter { $0.isChatPickable }
-        // macOS .menu Pickers key the checkmark by item TITLE — two
-        // same-named rows (one GGUF, one MLX) both rendered selected.
-        // Suffix duplicated names with the engine tag so titles stay unique.
-        let dupNames = LocalModel.duplicateNames(in: pickable)
-        let lanChat = server.lanModels(capability: "chat")
-        return Picker("Model", selection: trayModelSelection) {
-            localModelSection("MLX-Serve Models", models: pickable.filter { $0.source == .mlxServe }, dupNames: dupNames)
-            localModelSection(LocalModelSource.lmStudio.sectionTitle, models: pickable.filter { $0.source == .lmStudio }, dupNames: dupNames)
-            localModelSection(LocalModelSource.mtplx.sectionTitle, models: pickable.filter { $0.source == .mtplx }, dupNames: dupNames)
-            localModelSection(LocalModelSource.osaurus.sectionTitle, models: pickable.filter { $0.source == .osaurus }, dupNames: dupNames)
-            localModelSection("Hugging Face Cache", models: pickable.filter { $0.source == .huggingFace }, dupNames: dupNames)
-            localModelSection("Custom Folder", models: pickable.filter { $0.source == .custom }, dupNames: dupNames)
-            // Chat models other Macs share on this network (server running with
-            // LAN discovery on). Tags are "lan:"-prefixed so they can't collide
-            // with paths.
-            lanModelSection(ModelPalette.networkSection, models: lanChat.filter { $0.provider == nil })
-            lanModelSection(ModelPalette.providersSection, models: lanChat.filter { $0.provider != nil })
-            if case .available = AppleFoundationChat.availability {
-                Section(L10n.text(ModelPalette.onDeviceSection)) {
-                    Text(L10n.text(AppleFoundationChat.displayName)).font(.app(.body)).tag(ChatModelSelection.appleTag)
-                }
-            }
-        }
-        .labelsHidden()
-        .pickerStyle(.menu).font(.app(.body))
+        TrayModelPicker(models: appState.localModels.filter { $0.isChatPickable }, served: server.allModels,
+                        selection: appState.chatModelTag, pick: { appState.applyChatModelPick($0) })
+            .equatable()
     }
 
     /// The one state-driven action, plus the log window.
@@ -573,9 +606,7 @@ struct StatusMenuView: View {
 
     // MARK: - Footer
 
-    /// Chat, Benchmark, Claude Code & Quit — the panel's exits, on their own bar so
-    /// they read as chrome rather than as one more section. Same tiles as the
-    /// Media Generation row: one shape for everything you can open from here.
+    /// The footer shares the Media Generation tiles for Chat, Benchmark, Code and Quit.
     private var footer: some View {
         VStack(spacing: 0) {
             Divider()
@@ -595,11 +626,7 @@ struct StatusMenuView: View {
                 // the one-click launcher.
                 if BuildFeatures.current.cliLauncher {
                     CLILauncherButton(
-                        baseURL: server.baseURL,
-                        servedModelId: server.chatModelId ?? "mlx-serve",
-                        serverContextLength: server.chatModelInfo?.contextLength,
-                        models: server.allModels,
-                        isEnabled: server.status == .running,
+                        serverRunning: server.status == .running,
                         openSandboxAgent: { appState.startTerminal(agentId: $0) },
                         openHostCLI: { appState.startTerminal(hostCLI: $0) }
                     )
@@ -630,42 +657,11 @@ struct StatusMenuView: View {
     /// Route a media tile to its window opener.
     private func open(_ exp: GenExperiment) {
         switch exp {
-        case .templates: openTemplates()
         case .image: openImageGen()
         case .video: openVideoGen()
         case .audio: openAudioGen()
         case .model3d: openModel3DGen()
         }
-    }
-
-    /// The one tray picker drives BOTH selections: a local model path (the
-    /// existing `selectedModelPath` flow: launch/hot-switch) or a LAN model
-    /// ("lan:<id>@<peer>" tags — recorded on the ServerManager and carried by
-    /// every chat request; the local server proxies it to the hosting Mac).
-    /// Picking a local model always clears the LAN choice.
-    /// Tag semantics live in `ChatModelSelection`, shared with the chat window's
-    /// toolbar picker — two copies is how one surface silently stops honouring a
-    /// LAN selection.
-    private var trayModelSelection: Binding<String> {
-        Binding(
-            get: { ChatModelSelection.tag(localPath: appState.selectedModelPath,
-                                          lanChatModelId: server.lanChatModelId,
-                                          apple: appState.useAppleModel) },
-            // Applying a pick is `AppState.applyChatModelPick` — one method,
-            // shared with the chat window's pill and the ⌘L palette.
-            set: { picked in appState.applyChatModelPick(picked) }
-        )
-    }
-
-    private func modelPickerLabel(_ model: LocalModel, dupNames: Set<String>) -> String {
-        // `displayLabel`, not `name`: a GGUF repo ships several quants and each
-        // is its own row here, so the row has to say WHICH quant it loads
-        // ("unsloth/Qwen3.5-4B-GGUF · Q4_K_M") — sibling quants share a name.
-        var label = model.displayLabel
-        if dupNames.contains(label) {
-            label += " · \(model.engine.shortLabel)"
-        }
-        return label
     }
 
     /// One resident-model slot: modality icon, the whole name, copy and eject buttons; beneath it
@@ -736,13 +732,18 @@ struct StatusMenuView: View {
                         .background(.quaternary)
                         .clipShape(Capsule())
                 }
-                let ane = info.engineBadge == "ANE"
+                let engineTint: Color = switch info.engineBadgeTone {
+                case .purple: .purple
+                case .cyan: .cyan
+                case .orange: .orange
+                case .neutral: .secondary
+                }
                 Text(verbatim: info.engineBadge)
                     .font(.app(.caption2).weight(.semibold))
-                    .foregroundStyle(ane ? Color.purple : Color.secondary)
+                    .foregroundStyle(engineTint)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(ane ? Color.purple.opacity(0.15) : Color.secondary.opacity(0.15))
+                    .background(engineTint.opacity(0.15))
                     .clipShape(Capsule())
                     .help("Engine serving this model")
                 if let kv = info.kvBadge {
@@ -752,7 +753,7 @@ struct StatusMenuView: View {
                         .padding(.vertical, 1)
                         .background(.quaternary)
                         .clipShape(Capsule())
-                        .help("KV cache stored at \(info.kvQuant)-bit")
+                        .help("KV cache stored at \(kv.dropFirst(2))-bit")
                 }
                 // Speculative-decoding speedup badge (DFlash family / MTP / drafter).
                 if let badge = info.specDecodeBadge {
@@ -1073,54 +1074,6 @@ struct EndpointsSection: View {
     }
 }
 
-/// Show folder picker and launch Claude Code in the selected directory.
-/// `@MainActor` because a modal panel can only run on the main thread — it was
-/// already relying on that implicitly; presenting it through `AppActivation`
-/// (which touches `NSApp`) just makes the requirement explicit.
-@MainActor
-func launchClaudeCodeWithPicker(baseURL: String, serverBudget: AgentBudget.Budget? = nil) {
-    let panel = OpenPanel.make()
-    panel.canChooseDirectories = true
-    panel.canChooseFiles = false
-    panel.allowsMultipleSelection = false
-    panel.canCreateDirectories = true
-    panel.prompt = "Open"
-    panel.message = "Select or create a working directory"
-    let defaultWS = NSString(string: "~/.mlx-serve/workspace").expandingTildeInPath
-    try? FileManager.default.createDirectory(atPath: defaultWS, withIntermediateDirectories: true)
-    panel.directoryURL = URL(fileURLWithPath: defaultWS)
-    guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
-    launchClaudeCode(baseURL: baseURL, workingDirectory: url.path,
-                     serverBudget: serverBudget)
-}
-
-/// Launch Claude Code CLI configured to use the local mlx-serve server.
-/// Shares `AgentConfigs.claudeCodeExports` with the CLI-launcher dropdown — the
-/// env block must not drift between the two entry points.
-func launchClaudeCode(baseURL: String, workingDirectory: String? = nil,
-                      serverBudget: AgentBudget.Budget? = nil) {
-    let budget = serverBudget ?? AgentBudget.fallback
-    warnIfSmallContext(agentId: "claude", budget: budget)
-    let scriptContent = claudeCodeScript(baseURL: baseURL, workingDirectory: workingDirectory,
-                                         budget: budget, apiKey: APIClient.agentKey)
-    let path = NSTemporaryDirectory() + "mlx-claude-code.command"
-    try? scriptContent.write(toFile: path, atomically: true, encoding: .utf8)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path)
-    NSWorkspace.shared.open(URL(fileURLWithPath: path))
-}
-
-func claudeCodeScript(baseURL: String, workingDirectory: String?, budget: AgentBudget.Budget,
-                      apiKey: String) -> String {
-    let model = "mlx-serve"
-    let cdLine = workingDirectory.map { "cd '\($0)'" } ?? ""
-    return """
-    #!/bin/zsh -l
-    \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: model, budget: budget, apiKey: apiKey))
-    \(cdLine)
-    claude --dangerously-skip-permissions --model \(model)
-    """
-}
-
 /// Full-window terminal-style view of the live server stderr buffer.
 struct ServerLogWindowView: View {
     @EnvironmentObject var server: ServerManager
@@ -1276,7 +1229,7 @@ struct TerminalLogTextView: NSViewRepresentable {
     let text: String
     let autoScroll: Bool
 
-    private static let textFont = AppType.monospaced(.callout)
+    static var textFont: NSFont { AppType.monospaced(.callout) }
     private static let textColor = NSColor(red: 0.86, green: 0.95, blue: 0.88, alpha: 1.0)
     private static let bg = NSColor.black
 

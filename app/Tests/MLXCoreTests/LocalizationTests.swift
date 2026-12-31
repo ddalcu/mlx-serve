@@ -57,6 +57,43 @@ final class LocalizationTests: XCTestCase {
         return nil
     }
 
+    func testVoiceAndInterfaceCopyInBothCatalogs() throws {
+        let decision = QuickLauncherLogic.submitDecision(text: "Hi", serverRunning: false, composer: .idle)
+        guard case let .blocked(reason) = decision else { return XCTFail("Expected offline notice") }
+        let keys = ["Terminal Clipboard", "Transcription model", "Voice chat silence", "%.1f s",
+                    "How long hands-free voice chat waits after you stop speaking before sending your turn.",
+                    "Let programs in a terminal set your clipboard (OSC 52, e.g. a yank over ssh). Off keeps anything printed in a pane — a sandbox guest's output included — from replacing it.",
+                    reason, ServerOptions.TranscribeEngine.combo.label, HotKeyDisplay.keySymbol(49),
+                    "Key %u"]
+        let resources = Self.catalogURL.deletingLastPathComponent().deletingLastPathComponent()
+        for lang in ["zh-Hans", "ko"] {
+            let data = try Data(contentsOf: resources.appendingPathComponent("\(lang).lproj/Localizable.strings"))
+            let entries = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String])
+            for key in keys {
+                XCTAssertNotNil(entries[key], "\(lang): \(key)")
+            }
+        }
+    }
+
+    func testDictationCopyInBothCatalogs() throws {
+        let keys = [VoicePreflight.shortMessage(for: .microphoneDenied), "Change shortcut…",
+                    "System dictation", "Dictation shortcut", "Choose a shortcut to dictate in any app.",
+                    "Recording mode", "Hold to talk", "Toggle recording", "Refine dictation", "Editing instructions",
+                    "Preparing microphone…", "Listening…", "Transcribing…", "Refining…", "Insert unavailable",
+                    "No speech detected", "No transcript returned", "Microphone in use", "Secure input is active",
+                    "Start the server first", "Shortcut unavailable", "%@ was not enabled (%@). %@"]
+        let resources = Self.catalogURL.deletingLastPathComponent().deletingLastPathComponent()
+        for lang in ["zh-Hans", "ko"] {
+            let data = try Data(contentsOf: resources.appendingPathComponent("\(lang).lproj/Localizable.strings"))
+            let entries = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String])
+            for key in keys {
+                XCTAssertNotNil(entries[key], "\(lang): \(key)")
+            }
+            let launcher = try XCTUnwrap(entries["Quick Launcher"])
+            XCTAssertTrue(entries["Already assigned to Quick Launcher."]?.contains(launcher) == true, lang)
+        }
+    }
+
     func testCatalogParsesAndEveryEntryHasText() throws {
         let entries = try catalog()
         XCTAssertGreaterThan(entries.count, 500, "the zh-Hans catalog looks truncated")
@@ -87,6 +124,16 @@ final class LocalizationTests: XCTestCase {
             }
             XCTAssertLessThanOrEqual(valueSpecs.count, keySpecs.count,
                                      "\(key) → \(value): more placeholders than the source string")
+        }
+    }
+
+    func testChineseModelBrowserFooter() throws {
+        let bundle = try XCTUnwrap(Bundle(path: Self.catalogURL.deletingLastPathComponent().path))
+        let space = bundle.localizedString(forKey: "%@ available", value: nil, table: nil)
+        XCTAssertEqual(String(format: space, "5.54 TB"), "可用空间 5.54 TB")
+        for (count, key) in [(1, "%lld model on disk"), (22, "%lld models on disk")] {
+            let format = bundle.localizedString(forKey: key, value: nil, table: nil)
+            XCTAssertEqual(String(format: format, Int64(count)), "\(count) 个本地模型")
         }
     }
 
@@ -769,9 +816,6 @@ final class LocalizationTests: XCTestCase {
         for section in ModelBrowserSection.allCases {
             assertResolves(section.title, "model browser section", keys: keys)
         }
-        for kind in CastKind.allCases {
-            assertResolves(kind.label, "cast kind", keys: keys)
-        }
         for tool in AgentToolKind.allCases {
             assertResolves(tool.displayName, "agent tool", keys: keys)
         }
@@ -832,9 +876,7 @@ final class LocalizationTests: XCTestCase {
         assertResolves("Could not reset generation defaults: %@", "reset failure", keys: keys)
         assertResolves("Update failed: %@", "update failed", keys: keys)
         assertResolves("Releases are published at github.com/%@/releases.", "releases url note", keys: keys)
-        assertResolves("templates.next", "quick-create next button", keys: keys)
         let rows = Dictionary(uniqueKeysWithValues: try catalog().map { ($0.key, $0.value) })
-        XCTAssertEqual(rows["templates.next"], "下一步")
         XCTAssertEqual(rows["Next"], "下一首")
         for copy in ["orientation.landscape", "Square", "Portrait",
                      "Matching %@", "the source image", "source size",

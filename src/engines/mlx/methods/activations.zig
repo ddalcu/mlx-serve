@@ -94,18 +94,19 @@ pub fn reluSquared(self: *const Transformer, x: mlx.mlx_array) !mlx.mlx_array {
 
 pub fn geluTanhTable(self: *const Transformer, dt: mlx.mlx_dtype) !?mlx.mlx_array {
     const slot: usize = if (dt == .bfloat16) 0 else 1;
-    if (fused_activations.gelu_tanh_tables[slot]) |t| return t;
-    if (fused_activations.gelu_tanh_declined[slot]) return null;
+    const dev: usize = @intFromBool(mlx.streamOnGpuDevice(self.s));
+    if (fused_activations.gelu_tanh_tables[dev][slot]) |t| return t;
+    if (fused_activations.gelu_tanh_declined[dev][slot]) return null;
     const vals = try all16BitPatterns(self.s, dt, std.heap.c_allocator);
     defer _ = mlx.mlx_array_free(vals);
     const table = try self.gelu(vals);
     if (mlx.mlx_array_dtype(table) != dt) {
         _ = mlx.mlx_array_free(table);
-        fused_activations.gelu_tanh_declined[slot] = true;
+        fused_activations.gelu_tanh_declined[dev][slot] = true;
         return null;
     }
     try mlx.check(mlx.mlx_array_eval(table));
-    fused_activations.gelu_tanh_tables[slot] = table;
+    fused_activations.gelu_tanh_tables[dev][slot] = table;
     return table;
 }
 

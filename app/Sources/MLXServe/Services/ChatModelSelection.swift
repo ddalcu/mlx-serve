@@ -12,24 +12,20 @@ import Foundation
 /// two different kinds of row: a local checkpoint (its path) and a model shared
 /// by another Mac (its `id@peer`, prefixed so it can never collide with a path).
 enum ChatModelSelection {
+    static let glpPrefix = "glp:"
 
     enum Action: Equatable {
         case selectLan(String)
         case selectLocal(String)
-        /// Apple's on-device model — no path, no peer, no server.
-        case selectApple
+        case selectGLP(String)
     }
 
     private static let lanPrefix = "lan:"
-    /// Prefixed like the LAN rows so a local folder named "apple" still loads
-    /// locally.
-    static let appleTag = "apple:foundation"
 
     /// The tag the picker should show as selected. A LAN model wins: the local
     /// `selectedModelPath` is still set underneath while chatting over the
     /// network, and ticking it would point at a model that isn't answering.
-    static func tag(localPath: String, lanChatModelId: String?, apple: Bool = false) -> String {
-        if apple { return appleTag }
+    static func tag(localPath: String, lanChatModelId: String?) -> String {
         if let lanChatModelId { return lanPrefix + lanChatModelId }
         return localPath
     }
@@ -37,14 +33,14 @@ enum ChatModelSelection {
     /// Decode a picked tag. Only the PREFIX marks a network row, so a local
     /// folder whose path happens to contain "lan:" still loads locally.
     static func action(for tag: String) -> Action {
-        if tag == appleTag { return .selectApple }
+        if tag.hasPrefix(glpPrefix) { return .selectGLP(String(tag.dropFirst(glpPrefix.count))) }
         guard tag.hasPrefix(lanPrefix) else { return .selectLocal(tag) }
         return .selectLan(String(tag.dropFirst(lanPrefix.count)))
     }
 
     /// Whether a local load is shown: always in the tray, beside the composer only while the chat is local.
-    static func showsLocalLoadProgress(lanChatModelId: String?, apple: Bool, chatTargetOnly: Bool) -> Bool {
-        !chatTargetOnly || (lanChatModelId == nil && !apple)
+    static func showsLocalLoadProgress(lanChatModelId: String?, chatTargetOnly: Bool) -> Bool {
+        !chatTargetOnly || lanChatModelId == nil
     }
 
     /// Shown when this Mac has nothing picked and nothing is answering.
@@ -71,14 +67,10 @@ enum ChatModelSelection {
     /// pick, beside a green dot — while the menu's checkmark has already moved.
     /// An in-flight load therefore names its OWN model and reports loading.
     static func pillState(lanChatModelId: String?,
-                          apple: Bool = false,
                           residentName: String?,
                           loadingPath: String?,
                           selectedPath: String,
                           models: [LocalModel]) -> ChatModelPillState {
-        // The on-device model loads nothing and needs no server, so it wins
-        // the pill outright — same reason a LAN pick does.
-        if apple { return ChatModelPillState(name: AppleFoundationChat.displayName, isLoading: false) }
         // A LAN model is answering from another Mac and loads nothing here, so
         // it is never in flight — see `tag`, same reason it wins there.
         if let lanChatModelId, !lanChatModelId.isEmpty {
@@ -185,4 +177,22 @@ enum ChatServerStartControl: Equatable {
     var isRed: Bool { self == .start }
 
     var isEnabled: Bool { self == .start }
+}
+
+struct GLPVariant: Equatable {
+    let path: String
+    let id: String
+    var tag: String { ChatModelSelection.glpPrefix + path }
+
+    // The GLP vector can become invalid during loading. Never credit the base model's score to the variant.
+    func benchmarkID(resident: ModelInfo) -> String? {
+        resident.glpID == id ? id : nil
+    }
+}
+
+extension LocalModel {
+    func glpVariant(in models: [ModelInfo]) -> GLPVariant? {
+        guard let id = ModelSettingsApply.row(for: path, name: name, in: models)?.glpID else { return nil }
+        return GLPVariant(path: path, id: id)
+    }
 }

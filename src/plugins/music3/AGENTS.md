@@ -47,6 +47,6 @@ a non-text2music `task`) are named refusals. The assembled prompt is capped at 5
 - `conformanceFixture`: one layer per stage at 32 over the real vocabulary layout, 4-bit head, vocoder 16 → 4.
 - Reference oracles: `tests/dump_music3_fixtures.py` → `MUSIC3_*` env-gated tests in `music3.zig`.
 
-## Rules (moved from the root AGENTS.md)
+## Rules
 
 - **Music3 is NOT an ACE-Step variant** (timestep TOKEN, reversed SwiGLU, alpha-only Snake, hardcoded DiT RoPE). Probe laps (`MLX_SERVE_DIAG=music3-cost-probe`) before bandwidth arithmetic.

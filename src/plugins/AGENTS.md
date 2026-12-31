@@ -1,8 +1,10 @@
 # plugins/ — what every plugin owes
 
-Shared rules for configs, tokenizers, weights, quant, vision, media and parity. A model's own rules: its folder's `AGENTS.md`. Stories: `docs/gotchas/models-media.md`.
+Shared rules for configs, tokenizers, weights, quant, vision, media and parity. Kernels: `src/sdk/AGENTS.md`. A model's own rules: its folder's `AGENTS.md`. Stories: `docs/gotchas/models-media.md`.
 
 ## Rules
+
+- Call `Request.refuseFmt` only when returning a refusal. It writes the host's message immediately and overrides any later error.
 
 Configs, templates, tokenizers:
 - **Config JSON is untrusted**: use the checked readers in `model.zig`; optional nulls retain defaults, explicit disable sentinels and guarded skips remain valid, and unsafe narrowing or dimensions return named errors.
@@ -26,7 +28,7 @@ Weights, quant, loading:
 - **A quant triple can straddle two shards** (mlx-lm shards by size: a `.biases` in shard 2, its `.weight` in shard 1):
   per-shard load logic never takes a lone leaf for a duplicate (`shardCarries`). Guard: `loadWeights keeps a quant
   triple the shards split, with no key duplicated`.
-- **Tree, prefix and axis order are CONVERTER choices — probe** (`resolveWeightPrefix`, `lagunaRouterBase`, `resolveVisionPrefix` + `patchProjLayout`). A family's geometry comes from the CHECKPOINT once a second size exists (FLUX klein 4B/9B).
+- **Tree, prefix and axis order are CONVERTER choices — probe** (`resolveWeightPrefix`, `resolveVisionPrefix` + `patchProjLayout`). A family's geometry comes from the CHECKPOINT once a second size exists (FLUX klein 4B/9B).
 - **Quant resolves PER WEIGHT** (`computeQuantParams`; scales dtype decides fp8 vs affine; overrides can hide inside the fp family, `fpParamsFromGeometry`); affine bits outside {2,3,4,5,6,8} rejected at PARSE; no engine hardcodes a width (`affineParamsFromGeometry`, scan-pinned). A table or projection loaded WITHOUT its input width (hint 0, config gs) reads another group size: Gemma 4 E4B mixed 4/6-bit declares gs 32, stores gs 64 (`tests/test_gemma4_mixed_quant.sh`).
 - **An MoE plugin streams its experts with two SDK calls and one cap** (`Streamed.forLoad`, `moe.bindStreamed`,
   `Caps.experts_stream`): conformance serves its fixture streamed vs in memory (1e-3 of the top logit, one slot and 16
@@ -43,11 +45,13 @@ Weights, quant, loading:
 - **A `model_type` a plugin claims is also listed in `engines/mlx/plugin/served.zig`**: the claimant lookup asks that
   list first, so an unlisted type is refused as `PluginDeclinedNoLegacy` with no reason logged, while fixture tests
   (which skip it) pass. Guard: `plugin claimant: every type a registered model plugin claims is served`.
+- **A pack its plugin declines is refused by name** (`PluginDeclinedNoLegacy`): there is no second forward behind the
+  plugins. The proof tapes in `fixtures/` are frozen; a change there is a change in served output.
 - **A claim checks what the model reads IN PLACE too** (`gguf.Arch.readsInPlace`): a tensor the loader skips is not
   type-checked by `serves`, so a DeepSeek-V4.1 set with a Q5_K Engram table passed the claim though its reader
   refuses it at load (`EngramTableGeometry`); a decline hands the set to llama.cpp. Guard: `unsupportedReason: a
   DeepSeek-V4.1 set's Q6_K head ...`.
-- **Dense checkpoints**: scales absence PER-TENSOR (`getLayerScaleOpt`); dense contracted weights owe `maybeTransposeForBf16` — never depthwise conv or SSM state.
+- **Dense checkpoints**: scales absence PER-TENSOR (`getLayerScaleOrEmptyOpt`); dense contracted weights owe `maybeTransposeForBf16` — never depthwise conv or SSM state.
 - **ModelOpt's NVFP4 `weight_scale_2` is amax / (448 x 6); MLX's nvfp4 `global_scale` is the amax** (`modelopt_pack.dequantDense`): passed through raw, every weight shrank 2688x and the vision tower saw a blank image.
 - **A pack runs in its reference's numerics** (`actDtype`, `LoadOpts.keep_f16`; Bonsai 2 f16 + f32 GDN state; qwen4 f32 GDN state + gate, `MLX_SERVE_GDN_STATE_F32=0` = bf16); constants take the activation dtype. Guard: `test_hadamard_fidelity.sh`.
 - **`Scope.mulS` / `addS` / `scalar` make a 0-d f32 array: on an f16/bf16 activation the result PROMOTES to f32** (DINOv3's
@@ -62,6 +66,7 @@ Weights, quant, loading:
 - **The `--no-vision` drop list is a GLOBAL prefix filter**: a tower loads through `loadWeightsWithVision`, never `loadWeights`.
 
 Vision:
+- A model with a `vision_config` but no vision weights serves with vision off.
 - **`x-mlx-pixels` is a GEMMA format** (`wantsServerPreprocess`; server refuses when `vp.mode != .gemma`); `VisionEncoder.forward` returns named errors.
 - **A MiniCPM-V image is SEVERAL encoder calls** (thumbnail + crops, `tile_*` on `ImageData`) laid out as `<image_id>N</image_id><image>…</image><slice>…</slice>` rows; the canvas M-RoPE table is built from the EXPANDED ids (`minicpm_canvas.canvasPositions`), so a changed placeholder run shifts every crop silently. Guard: the `MiniCPM-V 4.7` test in server.zig.
 - **A placeholder id the splice mask does not name never reaches the prompt** (`spliceVisionRows` takes `video_token_id`; an id of 0 is UNSET, never token 0: audio-only Qwen3-ASR heard silence); a chunked splice resumes its ROW INDEX (#197, `vision_splice_offset`, `tests/test_vision_chunked_prefill.sh`); every generative forward arm splices vision (scan-pinned).
@@ -73,6 +78,7 @@ Vision:
 - **Nemotron omni's native MTP config requires a final vision LayerNorm BEFORE pixel shuffle**, even if a conversion omitted MTP weights; projector quantization is per linear. Guards: Super RADIO reference fixtures and format corpus.
 
 Media backends:
+- **Every long loop of a job polls `Progress.boundary`, not only the denoise** (decode windows, tiles and stages, text windows), after its work is evaluated: a loop without it runs to its end for a client that left. Guard: a `MediaPack.expectLeaves` test per loop.
 - **A condition works only as TRAINING fed it**: `instrumental` as TEXT (`[Instrumental]`; + lyrics = NAMED 400, `instrumentalConflicts`); Stable Audio 3 `seconds_total` as whole seconds >= 1 (`trainedSeconds`; a fraction is noise, reference too).
 - **xatlas segments one connected surface on ONE thread** (`uvwrap.parametrizeParallel`: median-split regions as `faceMaterialData` = one chart group per core; 1M faces 424 s → 3.4 s). Hunyuan paint keeps `parametrize`.
 - **A plugin whose load moves to a GPU stream runs its kernels in the conformance suite** even though the suite hands it a
@@ -81,7 +87,11 @@ Media backends:
 - **A full-resolution f32 VAE stage is BANDED, exact because everything but its 3x3 convs is per-pixel** (`qwen_image.Stage.banded` + `Conv.forwardStrips`); MLX's peak counter does not see the whole-stage peak. Bar = the fixture oracle with bands forced.
 - **A kernel wrapper that templates on ONE input's dtype casts the others to it** (`int8_attn.attention`: a LoRA-adapted `v_proj` arrives f32 beside bf16 q/k and was read as bf16 = noise). Guard: `int8 attention reads a v wider than q`.
 - **A pinned library's op TRANSIENT is invisible to residency bills** (#321, #424): `conv3dDepthChunked` windows decoder convs; H3 `encodeMoments` EVALS per tile pass. Diff conv DISPATCH per mlx bump.
-- **Canvas**: `recommendedResolution(totalGB:)` per Mac, capped by `autoCanvasCapPixels`; two-stage denoises at HALF; `maxFramePayloadBytes` is a TRANSPORT limit. A tiled decoder whose positions normalize over the EXTENT refuses (`error.TilingUnsupported`).
+- **A video response is ONE JSON body**: `video_out.MAX_RGB_BYTES` bills the DELIVERED frames, chained windows included.
+- **Canvas**: `recommendedResolution(totalGB:)` per Mac, capped by `autoCanvasCapPixels`; two-stage denoises at HALF; `maxFramePayloadBytes` is a TRANSPORT limit. A decoder whose positions normalize over the EXTENT always tiles past its trained size: a tile is not a slice of an untiled pass (H3 `fitsSingleTile`).
+- **LoRAs are STACKED, one grammar across image, LTX and H3** (`lora_paths` + `lora_scales`, `gen.parseLoraFields`): summed at forward, never merged. Resident backends reconcile through `setLoras`.
+- **Media DiT linears run int8 on NAX and the copy REPLACES the packed weights** (LOSSY; `--w8a8` / `--no-w8a8`, on by default only with NAX + 64 GiB): free each block's packed arrays as it converts (`Weights.dropBlock`), bill `w8a8.residentBytes`. Bar per engine: `w8a8.agreement`. `zig build test` runs with it OFF.
+- **ANE media offload is opt-in and lossy** (`--ane-image`, `--ane-video`, `--ane-audio`): rules in `docs/reference.md` "ANE prefill rules".
 - **LoRA alpha lives wherever the exporter put it** (`lora.fileAlphaScale`; per-module tensor WINS); test with `tests/lora_noise.py` + `tests/test_real_loras.sh`.
 - **A reference-image editor keeps its input's geometry** (`resolveEditTargetSize`); a few-step distilled model can REQUIRE bf16 (MageFlow Turbo: `roundBf16`, `scalarLike`).
 - **Latent→RGB previews are GENERATED fits per latent SPACE** (#208, `tests/dump_latent_rgb_factors.py`; `LTXAV` ≠ `LTXV`).

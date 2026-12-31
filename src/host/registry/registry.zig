@@ -155,6 +155,12 @@ pub const ReasoningMarker = struct {
 };
 
 pub const LoadedModel = struct {
+    pub const RemoteCacheMeta = struct {
+        layout_key: u64,
+        settings_key: u64,
+        module_owned: bool,
+    };
+
     allocator: std.mem.Allocator,
 
     /// Identifier exposed via `/v1/models` and the request `model` field.
@@ -174,6 +180,8 @@ pub const LoadedModel = struct {
     config_digest_state: std.atomic.Value(u8) = .init(0),
     /// This load's `cache/pack_identity.zig` job, started when the load completes (`doLoadOnInferenceThread`).
     pack_identity: ?*@import("../../engines/mlx/cache/pack_identity.zig").Job = null,
+    /// Namespace keys for `valkey_tier`, captured at load before the entry is marked ready.
+    remote_cache_meta: ?RemoteCacheMeta = null,
     /// Approximate weight bytes on disk (sum of *.safetensors). Used for
     /// pre-load eviction estimates so we don't oversubscribe wired memory.
     bytes_on_disk: ?u64,
@@ -182,6 +190,9 @@ pub const LoadedModel = struct {
     /// arch-derived capabilities — e.g. "bert" → embeddings — while the
     /// entry is still an `.unloaded` stub.
     arch_hint: []const u8,
+
+    discovered: bool = false,
+    retired_next: ?*LoadedModel = null,
 
     // ── Mlx-allocating state. Non-null iff state == .ready (or transitioning
     //    out of .ready via eviction). Owned by this entry; freed in deinit.
@@ -258,6 +269,8 @@ pub const LoadedModel = struct {
     served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
     /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits); answered once, like the claim.
     engines: ?u8 = null,
+    /// The DFlash2 draft that would move this pack to Splash (`models.refreshStubs`).
+    splash_offer: ?@import("../engines/served.zig").DraftOffer = null,
 
     /// A media pack served through its plugin table (`media_jobs/plugin/served.zig`), whatever its modality. When
     /// non-null the MLX/llama fields stay null; freed FIRST in deinit/unloadResident (it owns the bulk of the GPU
@@ -279,6 +292,14 @@ pub const LoadedModel = struct {
     /// `refreshKeepResident`: no automatic eviction (caps, idle sweep, RAM preflight) picks this model once `.ready`; an
     /// explicit unload still does.
     keep_resident: bool = false,
+    /// The model-settings.json version the last load attempt started under: a failed load is tried again once the file
+    /// changes, as the setting that refused it may be fixed.
+    settings_seen: u32 = 0,
+    /// `followCacheSettings`' place in the edits of `prefix_cache_mem`. Inference thread only.
+    cache_mem_seen: u32 = 0,
+    /// The `.gguf` its folder serves, the other name the settings file may have for it. Each load looks it up, so that
+    /// following an edit resolves no path. Owned.
+    gguf_file: ?model_settings.ModelPath = null,
     /// Number of in-flight callers holding a borrowed pointer. Incremented
     /// by `ensureLoaded`, decremented by `release`. Eviction is blocked
     /// while refcount > 0. Atomic so the inference thread can observe it
@@ -299,8 +320,15 @@ pub const LoadedModel = struct {
     /// summed at load time. Zero for non-`.ready` entries.
     bytes_resident: u64,
     /// MLX bytes the load added, measured at ready: above `bytes_resident` when the model fills its own cache
-    /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees.
+    /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees. A media model's are
+    /// measured on CUDA only, and again after each job (`noteMediaBytes`).
     bytes_live: u64 = 0,
+    /// Bytes of this model's old prompts that can leave for other work, as the inference thread last published them.
+    cache_leaves: std.atomic.Value(u64) = .init(0),
+    /// This load fits under the cap only once old prompts leave (`planEvictionsLocked`), which its own thread does.
+    load_yields: bool = false,
+    /// Set by the load gate for a second engine's pack bigger than the memory cap: the cap never refuses it.
+    load_streams: bool = false,
     /// Estimated bytes reserved against `ModelRegistry.reserved_bytes` while
     /// this entry is mid-load (`.loading`). Lets concurrent loaders see this
     /// pending allocation in the budget gate so two loads can't both pass and
@@ -373,6 +401,11 @@ pub const LoadedModel = struct {
         return self.engine != null;
     }
 
+    /// The engine beside MLX serving it; null on MLX.
+    pub fn engineKind(self: *const LoadedModel) ?@import("../engines/served.zig").Kind {
+        return if (self.engine) |e| e.kind else null;
+    }
+
     /// Its engine renders its own chat prompt (`Caps.owns_template`): a continuation has nowhere to go.
     pub fn engineOwnsTemplate(self: *const LoadedModel) bool {
         const e = self.engine orelse return false;
@@ -424,6 +457,12 @@ pub const LoadedModel = struct {
         self.allocator.free(self.id);
         self.allocator.free(self.path);
         if (self.real_path.len > 0) self.allocator.free(self.real_path);
+        self.setGgufFile(null);
+    }
+
+    pub fn setGgufFile(self: *LoadedModel, file: ?model_settings.ModelPath) void {
+        if (self.gguf_file) |f| f.deinit(self.allocator);
+        self.gguf_file = file;
     }
 
     /// Free tokenizer-dependent CPU state (`token_bytes`, `reasoning_markers`,
@@ -486,7 +525,6 @@ pub const LoadedModel = struct {
             self.config = null;
         }
     }
-
 };
 
 /// Snapshot of a single entry, returned by `ModelRegistry.snapshot` for
@@ -542,6 +580,10 @@ pub const ModelRegistry = struct {
     /// guaranteed; snapshot sorts by `last_used_ns` desc for stable output.
     entries: std.StringHashMap(*LoadedModel),
 
+    // Requests can borrow entry pointers and ids until shutdown.
+    retired: ?*LoadedModel = null,
+    rescan_mutex: std.Io.Mutex = .init,
+
     /// Default model id used when a request doesn't specify `model` (or
     /// specifies the literal "mlx-serve"). Borrowed from the corresponding
     /// entry's `id`; valid for the registry's lifetime.
@@ -559,8 +601,8 @@ pub const ModelRegistry = struct {
     /// refcount == 0 whose `last_used_ms` is older than this window. Read
     /// there, not here — the registry only carries the setting.
     idle_evict_secs: ?u32,
-    /// The model-settings.json the request path keeps (`server.zig` sets it), for `refreshKeepResident`; null = a pin
-    /// changes only at a load.
+    /// The model-settings.json the request path keeps (`server.zig` sets it), for `refreshKeepResident` and to retry a
+    /// failed load after an edit; null = a pin changes only at a load, a failure stays until a rescan.
     pin_settings: ?*model_settings.Cache = null,
 
     mutex: std.Io.Mutex,
@@ -628,7 +670,8 @@ pub const ModelRegistry = struct {
         if (discovery) |d| {
             errdefer self.deinitInternal();
             for (d.models) |m| {
-                _ = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+                const stub = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+                stub.discovered = true;
             }
         }
 
@@ -651,6 +694,12 @@ pub const ModelRegistry = struct {
             self.allocator.destroy(entry);
         }
         self.entries.deinit();
+        while (self.retired) |entry| {
+            self.retired = entry.retired_next;
+            entry.deinit();
+            self.allocator.destroy(entry);
+        }
+
         if (self.discovery) |*d| d.deinit();
     }
 
@@ -742,7 +791,7 @@ pub const ModelRegistry = struct {
         if (base.len == 0) return error.InvalidModelPath;
         const stem = if (std.mem.endsWith(u8, base, ".gguf") and base.len > ".gguf".len) base[0 .. base.len - ".gguf".len] else base;
         var hub_buf: [256]u8 = undefined;
-        const reg_id = id orelse hubCacheRepoId(&hub_buf, trimmed) orelse stem;
+        const reg_id = id orelse model_mod.hubCacheRepoId(&hub_buf, trimmed) orelse stem;
 
         // Fast path: already registered (discovered, --model, or a previous
         // register-by-path). No filesystem touch.
@@ -822,17 +871,44 @@ pub const ModelRegistry = struct {
         return null;
     }
 
-    /// Re-run discovery over the roots the server booted with and absorb NEW
-    /// dirs as `.unloaded` stubs (`POST /v1/models/rescan` — the Model
-    /// Browser downloads models while the server runs, and a boot-only scan
-    /// can't see them). An id or path already registered wins (first-wins,
-    /// like boot) and live entries are never re-pointed or removed; a failed
-    /// load still found on disk goes back to `.unloaded` so the next load
-    /// re-reads its dir. Returns the number of stubs added. No roots (a
-    /// `--model`-only server) rescans nothing.
+    fn canRetireLocked(self: *ModelRegistry, entry: *LoadedModel) bool {
+        return entry.discovered and (entry.state == .unloaded or entry.state == .error_state) and
+            entry.refcount.load(.acquire) == 0 and
+            (self.default_promoted or !std.mem.eql(u8, self.default_id, entry.id));
+    }
+
+    /// Check paths outside the registry lock and keep entries on ambiguous filesystem errors.
+    fn missingStubs(self: *ModelRegistry, candidates: *std.ArrayList(*LoadedModel)) !void {
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            var it = self.entries.valueIterator();
+            while (it.next()) |entry| {
+                if (self.canRetireLocked(entry.*)) try candidates.append(self.allocator, entry.*);
+            }
+        }
+        var missing: usize = 0;
+        for (candidates.items) |entry| {
+            std.Io.Dir.cwd().access(self.io, entry.path, .{}) catch |err| {
+                if (err == error.FileNotFound) {
+                    candidates.items[missing] = entry;
+                    missing += 1;
+                }
+            };
+        }
+        candidates.shrinkRetainingCapacity(missing);
+    }
+
+    /// Refresh the discovery roots, retiring missing inactive stubs and adding new ones.
+    /// The return value counts additions only.
     pub fn rescan(self: *ModelRegistry) !u32 {
         const roots = if (self.discovery) |d| d.roots else &.{};
         if (roots.len == 0) return 0;
+        self.rescan_mutex.lockUncancelable(self.io);
+        defer self.rescan_mutex.unlock(self.io);
+        var missing: std.ArrayList(*LoadedModel) = .empty;
+        defer missing.deinit(self.allocator);
+        try self.missingStubs(&missing);
         var found = try model_discovery.discoverModelsMany(self.io, self.allocator, roots);
         defer found.deinit();
         // Resolved before the lock: a registered spelling of the folder may differ.
@@ -846,6 +922,17 @@ pub const ModelRegistry = struct {
         var cleared: u32 = 0;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        for (missing.items) |entry| {
+            if (!self.canRetireLocked(entry)) continue;
+            if (std.mem.eql(u8, self.default_id, entry.id)) {
+                self.default_id = "";
+                self.default_promoted = false;
+            }
+            _ = self.entries.remove(entry.id);
+            entry.retired_next = self.retired;
+            self.retired = entry;
+            _ = self.generation.fetchAdd(1, .monotonic);
+        }
         for (found.models, reals) |m, real| {
             if (self.entries.get(m.id)) |e| {
                 if (e.state == .error_state and std.mem.eql(u8, e.path, m.path)) {
@@ -856,7 +943,8 @@ pub const ModelRegistry = struct {
                 continue;
             }
             if (self.findDirLocked(m.path, real) != null) continue;
-            _ = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+            const stub = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+            stub.discovered = true;
             added += 1;
         }
         if (cleared > 0) log.info("[registry] rescan cleared {d} failed load(s)\n", .{cleared});
@@ -892,13 +980,17 @@ pub const ModelRegistry = struct {
     /// set. The returned pointer is borrowed; valid for the registry's
     /// lifetime.
     pub fn resolveEntry(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.resolveEntryLocked(id_or_empty);
+    }
+
+    fn resolveEntryLocked(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
         const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "mlx-serve"))
             self.default_id
         else
             id_or_empty;
         if (id.len == 0) return error.NoDefaultModel;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
         return self.entries.get(id) orelse error.UnknownModelId;
     }
 
@@ -913,17 +1005,13 @@ pub const ModelRegistry = struct {
     ///
     /// Caller MUST call `release(lm)` once done with the returned pointer.
     pub fn ensureLoaded(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
-        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "mlx-serve"))
-            self.default_id
-        else
-            id_or_empty;
-
-        if (id.len == 0) return error.NoDefaultModel;
-
+        const settings: u32 = if (self.pin_settings) |s| blk: {
+            s.refreshNow(io_util.local(self.io)); // outside `mutex`: it reads the file
+            break :blk s.version();
+        } else 0;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-
-        const entry = self.entries.get(id) orelse return error.UnknownModelId;
+        const entry = try self.resolveEntryLocked(id_or_empty);
 
         while (true) {
             switch (entry.state) {
@@ -935,8 +1023,14 @@ pub const ModelRegistry = struct {
                     self.state_cond.waitUncancelable(self.io, &self.mutex);
                     continue;
                 },
-                .error_state => return loadErrorFromName(entry.error_name),
-                .unloaded => return error.NotLoaded,
+                .error_state => {
+                    if (entry.settings_seen == settings) return loadErrorFromName(entry.error_name);
+                    self.markUnloadedLocked(entry);
+                },
+                .unloaded => {
+                    entry.settings_seen = settings;
+                    return error.NotLoaded;
+                },
             }
         }
     }
@@ -1024,6 +1118,22 @@ pub const ModelRegistry = struct {
     /// is billed like any model's.
     fn takesSlot(entry: *const LoadedModel) bool {
         return !model_discovery.isTranscriptionCompanion(entry.arch_hint);
+    }
+
+    /// A ready companion nobody holds or pins, once no ready model that transcribes with one is left:
+    /// taking no slot, nothing else would free it. Nemotron Transcribe times and diarizes itself. Caller holds `mutex`.
+    pub fn pickOrphanCompanionLocked(self: *ModelRegistry) ?*LoadedModel {
+        var orphan: ?*LoadedModel = null;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if (entry.state != .ready) continue;
+            if (takesSlot(entry)) {
+                const cfg = entry.config orelse continue;
+                if (cfg.qwen_audio != null or cfg.speech() != null) return null;
+            } else if (entry.refcount.load(.acquire) == 0 and !entry.keep_resident) orphan = entry;
+        }
+        return orphan;
     }
 
     /// Resident and loading entries that take a slot, `exclude_id` aside.
@@ -1157,6 +1267,7 @@ pub const ModelRegistry = struct {
     pub fn markReadyLocked(self: *ModelRegistry, entry: *LoadedModel, bytes_resident: u64) void {
         _ = generations().load.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry); // pending estimate → actual residency
+        entry.cache_leaves.store(0, .monotonic);
         entry.bytes_resident = bytes_resident;
         generations().last_unload.consume(bytes_resident);
         entry.state = .ready;
@@ -1188,10 +1299,10 @@ pub const ModelRegistry = struct {
 
     /// Can this READY entry serve chat/completions? Media models (image/
     /// audio/video/mesh — identified by model_type, so no engine pointers
-    /// are needed), embedding encoders and audio-tower trunks cannot.
+    /// are needed), embedding models and audio-tower trunks cannot.
     pub fn chatCapable(entry: *const LoadedModel) bool {
         const cfg = entry.config orelse return false;
-        if (cfg.is_encoder_only or cfg.qwen_audio != null) return false;
+        if (cfg.hasEmbeddingCapability() or cfg.qwen_audio != null) return false;
         if (model_discovery.isMediaModelType(cfg.model_type)) return false;
         return true;
     }
@@ -1237,26 +1348,38 @@ pub const ModelRegistry = struct {
     /// too small) — in which case any victims marked here are rolled back so
     /// the registry is left untouched. Caller holds `mutex` and must drain each
     /// returned victim's refcount, then hand them to the load request to free.
+    /// Old prompts of all models count as free and go before any model; the loading entry's `load_yields` says the
+    /// plan needs them.
     pub fn planEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, live_bytes: u64) ?usize {
         var n: usize = 0;
         var freed: u64 = 0;
         // Live bytes a victim gives back: its weights and its hot prefix cache.
         var freed_live: u64 = 0;
         var freed_slots: u32 = 0;
-        const loading_slot: u32 = if (self.entries.get(exclude_id)) |e| @intFromBool(takesSlot(e)) else 1;
+        const loading = self.entries.get(exclude_id);
+        const loading_slot: u32 = if (loading) |e| @intFromBool(takesSlot(e)) else 1;
+        var prompts = self.cacheLeavesLocked();
         while (true) {
             // Resident-after-plan = current minus what these victims free, plus
             // every in-flight reservation (including this load's own estimate).
-            const projected_mem = @max(self.current_resident_bytes -| freed, live_bytes -| freed_live) + self.reserved_bytes;
+            const kept_live = live_bytes -| freed_live;
+            const projected_mem = @max(self.current_resident_bytes -| freed, kept_live -| prompts) + self.reserved_bytes;
             // Slots: .ready+.evicting now and every other load in flight, minus the
             // victims we'll drop, plus this load (currently `.loading`, becomes resident).
             const projected_count = self.countSlotsLocked(exclude_id) - freed_slots + loading_slot;
             const mem_ok = self.max_resident_mem == 0 or projected_mem <= self.max_resident_mem;
             const count_ok = projected_count <= self.max_resident_models;
-            if (mem_ok and count_ok) return n;
+            if (mem_ok and count_ok) {
+                if (loading) |e| e.load_yields = self.max_resident_mem != 0 and kept_live + self.reserved_bytes > self.max_resident_mem;
+                return n;
+            }
 
             // Over the model cap alone, only a model that takes a slot frees one.
             const victim = self.pickLruEvictable(exclude_id, mem_ok) orelse {
+                if (count_ok) if (loading) |e| if (e.load_streams) {
+                    e.load_yields = false;
+                    return n; // every idle model is out, and a streaming load goes on
+                };
                 // Can't satisfy the caps — roll back every marking we made.
                 for (out[0..n]) |v| self.unmarkEvictingLocked(v);
                 return null;
@@ -1268,10 +1391,21 @@ pub const ModelRegistry = struct {
             self.markEvictingLocked(victim); // now `.evicting` → pickLru won't repick
             freed += victim.bytes_resident;
             freed_live += liveBytesFreed(victim);
+            prompts -|= victim.cache_leaves.load(.monotonic);
             freed_slots += @intFromBool(takesSlot(victim));
             out[n] = victim;
             n += 1;
         }
+    }
+
+    /// Bytes old prompts of all ready models give back. Caller holds `mutex`.
+    pub fn cacheLeavesLocked(self: *ModelRegistry) u64 {
+        var bytes: u64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.*.state == .ready) {
+            bytes +|= e.*.cache_leaves.load(.monotonic);
+        };
+        return bytes;
     }
 
     /// `planEvictionsLocked`, but a plan that only fails for a model already on its way out waits for
@@ -1287,29 +1421,36 @@ pub const ModelRegistry = struct {
 
     /// Re-reads `keep_resident` for every resident model, so pinning or unpinning a loaded model applies at the next
     /// eviction decision instead of its next load. The file is read outside `mutex`, the pins are set under it.
+    /// The engine calls this too, so the host's `Io` is rebuilt here before the file's errors are compared.
     pub fn refreshKeepResident(self: *ModelRegistry) void {
         const cache = self.pin_settings orelse return;
         if (cache.alloc == null) return; // not read yet: an empty file would unpin every model
-        var ready: [64]*LoadedModel = undefined;
+        var ready_buf: [64]*LoadedModel = undefined;
         var pins: [64]bool = undefined;
-        var n: usize = 0;
-        self.mutex.lockUncancelable(self.io);
-        var it = self.entries.valueIterator();
-        while (it.next()) |e| if (e.*.state == .ready and n < ready.len) {
-            ready[n] = e.*;
-            n += 1;
-        };
-        self.mutex.unlock(self.io);
-        for (ready[0..n], pins[0..n]) |e, *pin| {
-            var o = cache.overrideFor(self.io, self.allocator, e.path);
+        const ready = self.readyModels(&ready_buf);
+        for (ready, pins[0..ready.len]) |e, *pin| {
+            var o = cache.overrideFor(io_util.local(self.io), self.allocator, e.path);
             defer o.deinit(self.allocator);
             pin.* = o.keep_resident orelse false;
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        for (ready[0..n], pins[0..n]) |e, pin| if (e.state == .ready) {
+        for (ready, pins[0..ready.len]) |e, pin| if (e.state == .ready) {
             e.keep_resident = pin;
         };
+    }
+
+    /// The models that are `.ready` now, as many as `buf` holds. Takes `mutex`.
+    pub fn readyModels(self: *ModelRegistry, buf: []*LoadedModel) []*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var n: usize = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.*.state == .ready and n < buf.len) {
+            buf[n] = e.*;
+            n += 1;
+        };
+        return buf[0..n];
     }
 
     /// An idle model the caps' planner would have picked but `keep_resident` holds, for a refusal to name.
@@ -1348,6 +1489,51 @@ pub const ModelRegistry = struct {
 
     fn liveBytesFreed(v: *const LoadedModel) u64 {
         return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
+    }
+
+    /// `lm`'s media job, or its load, moved MLX's active memory from `before` to `after`.
+    pub fn noteMediaBytes(self: *ModelRegistry, io: std.Io, lm: *LoadedModel, before: u64, after: u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        // The job may have released another model's set: never less than what this one keeps.
+        lm.bytes_live = @max((lm.bytes_live +| after) -| before, keptSetBytes(lm) orelse 0);
+        self.dropReleasedSetsLocked(lm);
+    }
+
+    /// Frees every media model's idle kept set but the one at plugin handle `keep`; returns the bytes released.
+    pub fn releaseMediaSets(self: *ModelRegistry, io: std.Io, keep: ?*const anyopaque) u64 {
+        const freed = gen_mod.releaseMediaResidency(keep);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.dropReleasedSetsLocked(null);
+        return freed;
+    }
+
+    /// A set can go outside its own model's job, where no measure sees it. `measured` keeps its measure: a load that
+    /// failed can leave bytes without a set.
+    fn dropReleasedSetsLocked(self: *ModelRegistry, measured: ?*const LoadedModel) void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.* != measured and keptSetBytes(e.*) == 0) {
+            e.*.bytes_live = 0;
+        };
+    }
+
+    /// Null for a model whose engine keeps no set. Inference thread only, like every change to a set.
+    fn keptSetBytes(lm: *const LoadedModel) ?u64 {
+        return gen_mod.residentSetBytes((lm.media_plugin orelse return null).handle);
+    }
+
+    /// MLX bytes reserved for the loaded models beside `job`. A lazy load's own measure can miss most of its weights.
+    pub fn bytesBeside(self: *ModelRegistry, io: std.Io, job: *const LoadedModel) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var bytes: u64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
+            if (e.* == job or e.*.servesGguf()) continue;
+            if (e.*.state == .ready or e.*.state == .evicting) bytes +|= liveBytesFreed(e.*);
+        }
+        return bytes;
     }
 
     /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
@@ -1410,12 +1596,15 @@ pub const ModelRegistry = struct {
     /// Merge note: this arm came from the branch's
     /// `scheduler.loadErrorFor`, which this function replaced — the name-based
     /// half survived the refactor, the second name did not.
-    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, DistWorkerNotJoined, GpuTimeout } {
+    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, DistWorkerNotJoined, GpuTimeout, GpuContextLost, UnsupportedQuantMode, UnsupportedQuantBits } {
         if (name) |n| {
+            if (std.mem.eql(u8, n, "GpuContextLost")) return error.GpuContextLost;
             if (std.mem.eql(u8, n, "GpuTimeout")) return error.GpuTimeout;
             if (std.mem.eql(u8, n, "InsufficientMemory")) return error.InsufficientMemory;
             if (std.mem.eql(u8, n, "OutOfMemory")) return error.InsufficientMemory;
             if (std.mem.eql(u8, n, "DistWorkerNotJoined")) return error.DistWorkerNotJoined;
+            if (std.mem.eql(u8, n, "UnsupportedQuantMode")) return error.UnsupportedQuantMode;
+            if (std.mem.eql(u8, n, "UnsupportedQuantBits")) return error.UnsupportedQuantBits;
         }
         return error.LoadFailed;
     }
@@ -1431,6 +1620,10 @@ pub const ModelRegistry = struct {
         try std.testing.expectEqual(error.DistWorkerNotJoined, loadErrorFromName("DistWorkerNotJoined"));
         // So does a GPU timeout: the load is retried once memory settles.
         try std.testing.expectEqual(error.GpuTimeout, loadErrorFromName("GpuTimeout"));
+        // And a lost GPU context surfaces its own 503 instead of a generic load failure.
+        try std.testing.expectEqual(error.GpuContextLost, loadErrorFromName("GpuContextLost"));
+        try std.testing.expectEqual(error.UnsupportedQuantMode, loadErrorFromName("UnsupportedQuantMode"));
+        try std.testing.expectEqual(error.UnsupportedQuantBits, loadErrorFromName("UnsupportedQuantBits"));
         // Everything else stays a load failure — guessing a diagnosis is worse
         // than reporting the honest generic one.
         try std.testing.expectEqual(error.LoadFailed, loadErrorFromName("FileNotFound"));
@@ -1471,14 +1664,9 @@ pub const ModelRegistry = struct {
     /// route to the default), or null when the entry isn't in `.error_state`.
     /// Caller frees. Feeds the HTTP "Model load failed: <name>" message (#144).
     pub fn loadErrorNameDupe(self: *ModelRegistry, alloc: std.mem.Allocator, id_or_empty: []const u8) ?[]u8 {
-        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "mlx-serve"))
-            self.default_id
-        else
-            id_or_empty;
-        if (id.len == 0) return null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const entry = self.entries.get(id) orelse return null;
+        const entry = self.resolveEntryLocked(id_or_empty) catch return null;
         if (entry.state != .error_state) return null;
         const name = entry.error_name orelse return null;
         return alloc.dupe(u8, name) catch null;
@@ -1542,26 +1730,6 @@ fn makeReadyStub(reg: *ModelRegistry, id: []const u8, bytes: u64) !*LoadedModel 
     defer reg.mutex.unlock(reg.io);
     reg.markReadyLocked(stub, bytes);
     return stub;
-}
-
-/// `<org>/<repo>` for a Hugging Face hub-cache snapshot (`…/models--<org>--<repo>/snapshots/<40-hex commit>`), else
-/// null: the folder's own name there is the commit, which `/v1/models` would list as the model's id.
-fn hubCacheRepoId(buf: []u8, path: []const u8) ?[]const u8 {
-    const commit = std.fs.path.basename(path);
-    if (commit.len != 40) return null;
-    for (commit) |c| if (!std.ascii.isHex(c)) return null;
-    const snapshots = std.fs.path.dirname(path) orelse return null;
-    if (!std.mem.eql(u8, std.fs.path.basename(snapshots), "snapshots")) return null;
-    const repo_dir = std.fs.path.basename(std.fs.path.dirname(snapshots) orelse return null);
-    const prefix = "models--";
-    if (!std.mem.startsWith(u8, repo_dir, prefix) or repo_dir.len == prefix.len) return null;
-    const name = repo_dir[prefix.len..];
-    if (name.len > buf.len) return null;
-    @memcpy(buf[0..name.len], name);
-    const sep = std.mem.indexOf(u8, name, "--") orelse return buf[0..name.len];
-    buf[sep] = '/';
-    @memmove(buf[sep + 1 .. name.len - 1], name[sep + 2 ..]);
-    return buf[0 .. name.len - 1];
 }
 
 test "ModelRegistry: init/deinit empty" {
@@ -1783,10 +1951,10 @@ test "ModelRegistry: a Hugging Face hub-cache snapshot registers under its repo 
 
     var id_buf: [256]u8 = undefined;
     // No org; a folder that is not a commit, or not under `snapshots`, keeps its own name.
-    try testing.expectEqualStrings("gpt2", hubCacheRepoId(&id_buf, "/c/hub/models--gpt2/snapshots/ed79daeb7c1adab095e5079c4552ae678398eb8f").?);
-    try testing.expect(hubCacheRepoId(&id_buf, "/c/hub/models--a--b/snapshots/main") == null);
-    try testing.expect(hubCacheRepoId(&id_buf, "/m/models--a--b/ed79daeb7c1adab095e5079c4552ae678398eb8f") == null);
-    try testing.expect(hubCacheRepoId(&id_buf, "/m/a/snapshots/ed79daeb7c1adab095e5079c4552ae678398eb8f") == null);
+    try testing.expectEqualStrings("gpt2", model_mod.hubCacheRepoId(&id_buf, "/c/hub/models--gpt2/snapshots/ed79daeb7c1adab095e5079c4552ae678398eb8f").?);
+    try testing.expect(model_mod.hubCacheRepoId(&id_buf, "/c/hub/models--a--b/snapshots/main") == null);
+    try testing.expect(model_mod.hubCacheRepoId(&id_buf, "/m/models--a--b/ed79daeb7c1adab095e5079c4552ae678398eb8f") == null);
+    try testing.expect(model_mod.hubCacheRepoId(&id_buf, "/m/a/snapshots/ed79daeb7c1adab095e5079c4552ae678398eb8f") == null);
 }
 
 test "LoadedModel: a reload frees the CPU state the previous load left behind" {
@@ -2070,6 +2238,30 @@ test "ModelRegistry: ensureLoaded reports error_state" {
     try testing.expectEqualStrings("MissingVisionWeights", stub.error_name.?);
 }
 
+test "ModelRegistry: a failed load is tried again once model-settings.json changes" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fs.path.join(testing.allocator, &.{ buf[0..try tmp.dir.realPath(io, &buf)], "model-settings.json" });
+    defer testing.allocator.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"/m\": {\"ctx_size\": 1000000}}" });
+    var cache: model_settings.Cache = .{ .path = path, .alloc = testing.allocator, .recheck_ms = 0 };
+    defer cache.deinit();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 3, 0, null);
+    defer reg.deinit();
+    reg.pin_settings = &cache;
+    const stub = try reg.registerStub("m", "/m", 1024);
+    try testing.expectError(error.NotLoaded, reg.ensureLoaded("m")); // the attempt the load below belongs to
+    reg.mutex.lockUncancelable(io);
+    reg.markErrorLocked(stub, "ContextUnservable");
+    reg.mutex.unlock(io);
+    try testing.expectError(error.LoadFailed, reg.ensureLoaded("m"));
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"/m\": {\"ctx_size\": 4096}}" });
+    try testing.expectError(error.NotLoaded, reg.ensureLoaded("m"));
+    try testing.expectEqual(LoadState.unloaded, stub.state);
+}
+
 test "ModelRegistry: memory-refused loads keep their identity, other failures expose their name" {
     var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 3, 0, null);
     defer reg.deinit();
@@ -2317,6 +2509,25 @@ test "planEvictions: an idle victim's prefix cache counts as freed live memory (
     try testing.expectEqualStrings("a", buf[0].id);
 }
 
+test "bytesBeside counts every other loaded model at its bill or its measure, whichever is larger" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 4, 100, null);
+    defer reg.deinit();
+    const job = try makeReadyStub(reg, "job", 40);
+    try testing.expectEqual(@as(u64, 0), reg.bytesBeside(io, job));
+    const lazy = try makeReadyStub(reg, "lazy", 15);
+    lazy.bytes_live = 7;
+    const cache = try makeReadyStub(reg, "cache", 10);
+    reg.noteMediaBytes(io, cache, 20, 40);
+    reg.noteMediaBytes(io, cache, 60, 58);
+    try testing.expectEqual(@as(u64, 15 + 18), reg.bytesBeside(io, job));
+    // A model on its way out holds its memory until the inference thread unloads it.
+    reg.mutex.lockUncancelable(io);
+    reg.markEvictingLocked(lazy);
+    reg.mutex.unlock(io);
+    try testing.expectEqual(@as(u64, 15 + 18), reg.bytesBeside(io, job));
+}
+
 test "planEvictions: a victim frees the live bytes its load measured, not just its bill (#1064)" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var reg = try ModelRegistry.init(testing.allocator, io, null, 3, 100, null);
@@ -2559,6 +2770,17 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     reg.mutex.unlock(reg.io);
     try testing.expectEqualStrings("", reg.default_id);
 
+    // Nor a decoder embedder (Qwen3-Embedding): its pooling contract says what it is for.
+    const emb = try reg.registerStub("emb", "/m/emb", 64);
+    var emb_cfg = model_mod.ModelConfig{};
+    emb_cfg.model_type = "qwen3";
+    emb_cfg.pooling_mode = .last_token;
+    emb.config = &emb_cfg;
+    reg.mutex.lockUncancelable(reg.io);
+    reg.markReadyLocked(emb, 64);
+    reg.mutex.unlock(reg.io);
+    try testing.expectEqualStrings("", reg.default_id);
+
     // Nor a qwen3 trunk behind an audio tower (Qwen3-ASR, its forced aligner).
     const asr = try reg.registerStub("asr", "/m/asr", 64);
     var asr_cfg = model_mod.ModelConfig{};
@@ -2606,12 +2828,13 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     // registry deinit tries to free entry-owned configs.
     mesh.config = null;
     bge.config = null;
+    emb.config = null;
     asr.config = null;
     chat.config = null;
     chat2.config = null;
 }
 
-test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, idempotent)" {
+test "ModelRegistry: rescan adds new stubs and removes missing ones" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2627,9 +2850,10 @@ test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, id
     const discovery = try model_discovery.discoverModelsMany(io, testing.allocator, &.{root});
     var reg = try ModelRegistry.init(testing.allocator, io, discovery, 3, 0, null);
     defer reg.deinit();
-    try testing.expect(reg.peek("org/first") != null);
+    const first = reg.peek("org/first") orelse return error.TestExpectedResult;
 
-    // A second model lands on disk AFTER boot (the Model Browser download).
+    try tmp.dir.deleteTree(io, "org/first");
+
     try tmp.dir.createDirPath(io, "org/second");
     try tmp.dir.writeFile(io, .{ .sub_path = "org/second/config.json", .data = "{\"model_type\":\"minimax_h3\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "org/second/transformer.safetensors", .data = "0123" });
@@ -2638,9 +2862,24 @@ test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, id
     const stub = reg.peek("org/second") orelse return error.TestExpectedResult;
     try testing.expectEqualStrings("minimax_h3", stub.arch_hint);
     try testing.expectEqual(LoadState.unloaded, stub.state);
-    // Idempotent: nothing new on disk, nothing added, the boot entry untouched.
+    try testing.expect(reg.peek("org/first") == null);
+    try testing.expectEqualStrings("org/first", first.id);
     try testing.expectEqual(@as(u32, 0), try reg.rescan());
-    try testing.expect(reg.peek("org/first") != null);
+    try testing.expectEqual(stub, reg.peek("org/second").?);
+
+    const manual = try reg.registerStub("manual", "/path/to/manual", null);
+    try reg.setDefault(stub.id);
+    try tmp.dir.deleteTree(io, "org/second");
+    try testing.expectEqual(@as(u32, 0), try reg.rescan());
+    try testing.expectEqual(stub, try reg.resolveEntry(""));
+    try testing.expectEqual(manual, reg.peek("manual").?);
+
+    try reg.setDefault(manual.id);
+    const generation = reg.generation.load(.monotonic);
+    try testing.expectEqual(@as(u32, 0), try reg.rescan());
+    try testing.expect(reg.peek(stub.id) == null);
+    try testing.expect(reg.generation.load(.monotonic) > generation);
+    try testing.expectError(error.UnknownModelId, reg.resolveEntry(stub.id));
 }
 
 test "ModelRegistry: rescan adds no second entry for a folder registered through a symlink" {
@@ -2841,4 +3080,33 @@ test "keep_resident: pinning and unpinning a resident model applies without a re
         for (buf[0..n]) |v| reg.markUnloadedLocked(v);
         try testing.expectEqual(@as(usize, 2), n);
     }
+}
+
+test "model queue: a default promoted during lock contention is visible to lookup and acquisition" {
+    const Promote = struct {
+        var registry: *ModelRegistry = undefined;
+
+        fn onWait(_: ?*anyopaque, _: *const u32, _: u32) void {
+            registry.default_id = registry.peekLocked("new").?.id;
+            registry.mutex.unlock(testing.io);
+        }
+    };
+    var io = testing.io;
+    var vt = io.vtable.*;
+    vt.futexWaitUncancelable = Promote.onWait;
+    io.vtable = &vt;
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
+    defer reg.deinit();
+    Promote.registry = reg;
+    (try reg.registerStub("old", "/old", 1)).state = .ready;
+    const new = try reg.registerStub("new", "/new", 1);
+    new.state = .ready;
+    try reg.setDefault("old");
+    reg.mutex.lockUncancelable(io);
+    try testing.expectEqual(new, try reg.resolveEntry(""));
+    try reg.setDefault("old");
+    reg.mutex.lockUncancelable(io);
+    const held = try reg.ensureLoaded("mlx-serve");
+    defer reg.release(held);
+    try testing.expectEqual(new, held);
 }

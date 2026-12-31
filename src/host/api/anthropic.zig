@@ -34,9 +34,9 @@ const dsv4DraftStages = @import("request_options.zig").dsv4DraftStages;
 const mtpCapable = @import("request_options.zig").mtpCapable;
 const admitMtpForCtx = @import("request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
-const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
 const armThinkBound = @import("../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../chat/reasoning/request.zig").armToolForce;
+const armToolNameWindow = @import("../chat/reasoning/request.zig").armToolNameWindow;
 const resolveReasoningProtocol = @import("../chat/reasoning/request.zig").resolveReasoningProtocol;
 const launchMaxTokensDefault = @import("sampling.zig").launchMaxTokensDefault;
 const parseRequestSeed = @import("sampling.zig").parseRequestSeed;
@@ -46,7 +46,7 @@ const MAX_TOKENS_DESC_LEN = @import("sampling.zig").MAX_TOKENS_DESC_LEN;
 const describeMaxTokens = @import("sampling.zig").describeMaxTokens;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
-const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const parseToolCallsFromSplit = @import("../chat/tools/pipeline.zig").parseToolCallsFromSplit;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const logStreamError = @import("../http/errors.zig").logStreamError;
 const sendGenerationError = @import("../http/errors.zig").sendGenerationError;
@@ -60,15 +60,17 @@ const reasoningEffortFromWord = @import("../chat/reasoning/request.zig").reasoni
 const parseAnthropicOutputConfig = @import("../chat/reasoning/request.zig").parseAnthropicOutputConfig;
 const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking;
 const schemaMasksThinking = @import("../chat/reasoning/request.zig").schemaMasksThinking;
+const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
+const splitNonStreamResponse = @import("../chat/reasoning/request.zig").splitNonStreamResponse;
+const StopWatch = @import("../chat/reasoning/request.zig").StopWatch;
 const continuationRejectReason = @import("request_text.zig").continuationRejectReason;
 const joinedTextParts = @import("request_text.zig").joinedTextParts;
+const partLines = @import("request_text.zig").partLines;
 const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const requestPld = @import("request_options.zig").requestPld;
-const answerStopCut = @import("../chat/stops.zig").answerStopCut;
 const visibleToolPreamble = @import("../chat/stops.zig").visibleToolPreamble;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
-const splitConstrainedResponse = @import("chat_completions.zig").splitConstrainedResponse;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("request_options.zig").requestHasCompany;
 const requestSpecModes = @import("request_options.zig").requestSpecModes;
@@ -85,9 +87,11 @@ const jsonEscape = @import("format.zig").jsonEscape;
 const parseKvQuantOverride = @import("sampling.zig").parseKvQuantOverride;
 const MropeData = @import("../media/encode.zig").MropeData;
 const MultimodalPrompt = @import("../media/encode.zig").MultimodalPrompt;
+const lmAcceptsMedia = @import("../media/encode.zig").lmAcceptsMedia;
 const prepareMultimodalPrompt = @import("../media/encode.zig").prepareMultimodalPrompt;
 const multimodalFailure = @import("../media/encode.zig").multimodalFailure;
-const visionPreprocFromConfig = @import("../media/prepare.zig").visionPreprocFromConfig;
+const visionPreprocFor = @import("../media/prepare.zig").visionPreprocFor;
+const abi = @import("../../abi/engine.zig");
 const RequestMedia = @import("../media/request_media.zig").RequestMedia;
 const appendAnthropicImageBlock = @import("../media/request_media.zig").appendAnthropicImageBlock;
 const IMAGE_DECODE_REJECT = @import("../media/request_media.zig").IMAGE_DECODE_REJECT;
@@ -157,53 +161,6 @@ pub fn anthropicRunFinish(client_gone: bool, stopped: bool, engine_finish: []con
     return engine_finish;
 }
 
-/// Serialize a std.json.Value to JSON text, appending to buf.
-fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: std.json.Value) !void {
-    switch (value) {
-        .null => try buf.appendSlice(allocator, "null"),
-        .bool => |b| try buf.appendSlice(allocator, if (b) "true" else "false"),
-        .integer => |i| {
-            var num_buf: [24]u8 = undefined;
-            const s = std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch "0";
-            try buf.appendSlice(allocator, s);
-        },
-        .float => |f| {
-            var num_buf: [32]u8 = undefined;
-            const s = std.fmt.bufPrint(&num_buf, "{d}", .{f}) catch "0";
-            try buf.appendSlice(allocator, s);
-        },
-        .string => |s| {
-            const escaped = try jsonEscape(allocator, s);
-            defer allocator.free(escaped);
-            try buf.appendSlice(allocator, escaped);
-        },
-        .array => |arr| {
-            try buf.append(allocator, '[');
-            for (arr.items, 0..) |item, idx| {
-                if (idx > 0) try buf.append(allocator, ',');
-                try serializeJsonValue(allocator, buf, item);
-            }
-            try buf.append(allocator, ']');
-        },
-        .object => |obj| {
-            try buf.append(allocator, '{');
-            var iter = obj.iterator();
-            var first = true;
-            while (iter.next()) |entry| {
-                if (!first) try buf.append(allocator, ',');
-                first = false;
-                const ek = try jsonEscape(allocator, entry.key_ptr.*);
-                defer allocator.free(ek);
-                try buf.appendSlice(allocator, ek);
-                try buf.append(allocator, ':');
-                try serializeJsonValue(allocator, buf, entry.value_ptr.*);
-            }
-            try buf.append(allocator, '}');
-        },
-        .number_string => |s| try buf.appendSlice(allocator, s),
-    }
-}
-
 /// Convert Anthropic tools format to OpenAI tools format for chat template compatibility.
 fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Array) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
@@ -225,7 +182,7 @@ fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.Arra
         try buf.appendSlice(allocator, esc_d);
         try buf.appendSlice(allocator, ",\"parameters\":");
         if (tool.get("input_schema")) |schema_val| {
-            try serializeJsonValue(allocator, &buf, schema_val);
+            try responses_mod.serializeJsonValue(allocator, &buf, schema_val);
         } else {
             try buf.appendSlice(allocator, "{}");
         }
@@ -251,6 +208,7 @@ pub fn handleAnthropicMessages(
     // transformer; the only gate below uses `config.has_hybrid_layers`.
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;
+    const part_sep = chat_config.partSeparator();
     const config = lm.config.?;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
         log.warn("POST /v1/messages -> 400 (invalid JSON)\n", .{});
@@ -272,6 +230,10 @@ pub fn handleAnthropicMessages(
     if (parseSuppressCjk(root, lm, &suppress_cjk)) |msg| {
         log.warn("POST /v1/messages -> 400 ({s})\n", .{msg});
         try sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
+        return;
+    }
+    if (ablation.forModelSetting(stream, lm)) |r| {
+        try sendAnthropicError(allocator, stream, "api_error", r.msg, r.code);
         return;
     }
 
@@ -328,7 +290,7 @@ pub fn handleAnthropicMessages(
         const sys_text: []const u8 = switch (sys_val) {
             .string => |s| s,
             .array => |arr| blk: {
-                const joined = try joinedTextParts(allocator, arr.items);
+                const joined = try joinedTextParts(allocator, arr.items, part_sep);
                 if (joined.owned) try content_allocs.append(allocator, joined.text);
                 break :blk joined.text;
             },
@@ -366,12 +328,16 @@ pub fn handleAnthropicMessages(
                         if (block.object.get("content")) |rc| switch (rc) {
                             .string => |s| result_text = s,
                             .array => |result_arr| {
-                                const joined = try joinedTextParts(allocator, result_arr.items);
+                                const joined = try joinedTextParts(allocator, result_arr.items, part_sep);
                                 if (joined.owned) try content_allocs.append(allocator, joined.text);
                                 result_text = joined.text;
                                 // Claude Code's Read tool returns an image as a block here.
+                                var lines: usize = 0;
                                 for (result_arr.items) |part| {
-                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config))) image_decode_failed = true;
+                                    lines += partLines(part, &.{"text"}, part_sep);
+                                    const n = media.images(result_imgs).items.len;
+                                    if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFor(lm, config), &media.budget)) image_decode_failed = true;
+                                    for (media.images(result_imgs).items[n..]) |*img| img.text_lines = lines;
                                 }
                             },
                             else => {},
@@ -384,18 +350,22 @@ pub fn handleAnthropicMessages(
                     var msg_text = std.ArrayList(u8).empty;
                     defer msg_text.deinit(allocator);
                     const img_slot = try media.openImages();
+                    var lines: usize = 0;
                     for (arr.items) |block| {
                         if (block != .object) continue;
+                        lines += partLines(block, &.{"text"}, part_sep);
+                        const n = media.images(img_slot).items.len;
                         const btype = if (block.object.get("type")) |t| (if (t == .string) t.string else "") else "";
                         if (std.mem.eql(u8, btype, "text")) {
                             const text = if (block.object.get("text")) |t| (if (t == .string) t.string else "") else "";
                             if (text.len > 0) {
-                                if (msg_text.items.len > 0) try msg_text.append(allocator, '\n');
+                                if (msg_text.items.len > 0) try msg_text.appendSlice(allocator, part_sep);
                                 try msg_text.appendSlice(allocator, text);
                             }
-                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config))) {
+                        } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFor(lm, config), &media.budget)) {
                             image_decode_failed = true;
                         }
+                        for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
                     }
                     if (msg_text.items.len > 0 or media.images(img_slot).items.len > 0) {
                         const owned_text = if (msg_text.items.len > 0) blk: {
@@ -440,7 +410,7 @@ pub fn handleAnthropicMessages(
                             // Serialize input object to JSON string
                             var args_buf = std.ArrayList(u8).empty;
                             if (block.object.get("input")) |input_val| {
-                                try serializeJsonValue(allocator, &args_buf, input_val);
+                                try responses_mod.serializeJsonValue(allocator, &args_buf, input_val);
                             } else {
                                 try args_buf.appendSlice(allocator, "{}");
                             }
@@ -489,7 +459,7 @@ pub fn handleAnthropicMessages(
             const sys_text: []const u8 = if (content_val) |cv| switch (cv) {
                 .string => |s| s,
                 .array => |arr| blk: {
-                    const joined = try joinedTextParts(allocator, arr.items);
+                    const joined = try joinedTextParts(allocator, arr.items, part_sep);
                     if (joined.owned) try content_allocs.append(allocator, joined.text);
                     break :blk joined.text;
                 },
@@ -503,6 +473,11 @@ pub fn handleAnthropicMessages(
 
     if (try chat_mod.foldSystemMessages(allocator, &messages, true)) |joined| try content_allocs.append(allocator, joined);
 
+    if (media.budget.refusal) |why| {
+        log.warn("POST /v1/messages -> 400 ({s})\n", .{why});
+        try sendAnthropicError(allocator, stream, "invalid_request_error", why, 400);
+        return;
+    }
     if (image_decode_failed) {
         log.warn("POST /v1/messages -> 400 (undecodable image)\n", .{});
         try sendAnthropicError(allocator, stream, "invalid_request_error", IMAGE_DECODE_REJECT, 400);
@@ -692,8 +667,8 @@ pub fn handleAnthropicMessages(
     // endpoint has always given.
     const continue_final = chat_mod.continuationRequested(messages.items) and
         continuationRejectReason(lm.engineOwnsTemplate()) == null;
-    if (lm.vision_encoder == null) {
-        if (mediaRejectReason(messages.items, continue_final)) |reason| {
+    if (!lmAcceptsMedia(lm)) {
+        if (mediaRejectReason(messages.items, continue_final, lm.engineKind())) |reason| {
             log.warn("POST /v1/messages -> 400 ({s})\n", .{reason});
             try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
             return;
@@ -748,7 +723,7 @@ pub fn handleAnthropicMessages(
     const cache_key = requestCacheKey(root);
     var mm: MultimodalPrompt = .{};
     defer mm.deinit(allocator);
-    if (lm.vision_encoder != null) {
+    if (lmAcceptsMedia(lm)) {
         mm = prepareMultimodalPrompt(allocator, lm, config, messages.items, &prompt_ids_raw) catch |err| {
             allocator.free(prompt_ids_raw);
             const f = multimodalFailure(err);
@@ -862,6 +837,10 @@ pub fn handleAnthropicMessages(
     var tool_force = armToolForce(allocator, lm, tok, prompt_ids, forced_tool);
     defer if (tool_force) |tf| allocator.free(tf.forced);
     if (tool_force) |*tf| sampling.tool_force = tf;
+    var name_arena = std.heap.ArenaAllocator.init(allocator);
+    defer name_arena.deinit();
+    var tool_window = armToolNameWindow(allocator, name_arena.allocator(), stream.io, lm, tok, if (has_tools) tools_json else null, &.{});
+    if (tool_window) |*w| sampling.tool_window = w;
     // One token per tick: no draft round can carry the turn past the forced opener.
     if (tool_force != null) {
         enable_pld = false;
@@ -875,12 +854,14 @@ pub fn handleAnthropicMessages(
     const sub_mrope = mm.mrope;
     mm.mrope = .{}; // ownership transferred to the sub-handler → slot
     if (is_stream) {
-        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
+        const tools = root.get("tools");
+        const definitions = if (has_tools and tools != null and tools.? == .array) tools.?.array.items else &.{};
+        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, definitions, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
             logStreamError(err);
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
     } else {
-        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
+        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, sub_mrope, cache_key, kv_quant_override, kv_attn_explicit, tokenize_ns) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
@@ -914,6 +895,7 @@ fn handleAnthropicNonStreaming(
     allow_batch_mtp: bool,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     mrope: MropeData,
     cache_key: u64,
     /// Wave 1.A: per-request KV-quant override.
@@ -951,33 +933,21 @@ fn handleAnthropicNonStreaming(
     // M-RoPE: Anthropic path uses scalar-RoPE fallback for now (faithful M-RoPE
     // wired for /v1/chat/completions; see computeQwenMrope). Qwen image requests
     // still decode correctly — M-RoPE refines spatial grounding only.
+    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
     // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, null, stream);
+    var watch = StopWatch.forChat(stop_sequences, rp, enable_thinking, has_tools, sampling);
+    defer watch.deinit(allocator);
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, engine_media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, &watch, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
 
-    // Apply stop sequences; remember WHICH one matched (Anthropic reports it
+    // Apply stop sequences & split thinking; remember WHICH stop matched (Anthropic reports it
     // as stop_reason "stop_sequence" + the echoed `stop_sequence` field).
-    var final_text: []const u8 = result.text;
-    var matched_stop_seq: ?[]const u8 = null;
-    const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
-    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
-    if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto)) |cut| {
-        final_text = result.text[0..cut.index];
-        matched_stop_seq = cut.matched;
-    }
+    var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), false, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, has_tools, !has_tools);
+    defer resp_split.deinit(allocator);
+    const matched_stop_seq = resp_split.matched_stop;
     var finish_reason = try anthropicRunFinish(false, matched_stop_seq != null, result.finish_reason);
-
-    // Merge re-opened mid-text thought channels into the leading block so the
-    // split/parse below never leaks raw tags (Gemma 12B re-opens channels
-    // mid-turn). A span-routed constrained response skips this: its payload
-    // is authoritative and marker text inside it is DATA.
-    var normalized_text: ?[]u8 = null;
-    defer if (normalized_text) |n| allocator.free(n);
-    if (sampling.constraint == null or sampling.constraint.?.proto == null) {
-        normalized_text = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text);
-        if (normalized_text) |n| final_text = n;
-    }
 
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
 
@@ -988,26 +958,11 @@ fn handleAnthropicNonStreaming(
 
     var block_count: u32 = 0;
 
-    // Thinking block.
-    //
-    // The split/strip here KEEP unparsed tool markup: unlike every other
-    // surface, this path reassigns `final_text` from the result and hands it
-    // to parseToolCallsForRequest below. Cutting the markup first would make a
-    // real call unparseable. The visible text block is cut at emission instead
-    // (`chat_mod.trimLeakedToolMarkup`), which is where the leak matters.
-    // Reasoning the model generated is always delivered as a thinking block —
-    // the request's thinking flag shaped the prompt, never the delivery.
-    var routed: ?rp_mod.Delivery = null;
-    defer if (routed) |*d| d.deinit(allocator);
+    // Thinking block (visible split trims leaked tool markup when tools are active).
     var thinking_tokens: u32 = 0;
+    const think_split = resp_split.split;
     {
-        const think_split = try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, true, opens_think);
-        // Reasoning is never fed back to the parser, so it is cut here.
-        const split_reasoning: ?[]const u8 = if (think_split.reasoning_content) |r| blk: {
-            const t = if (has_tools) chat_mod.trimLeakedToolMarkup(r) else r;
-            break :blk if (t.len > 0) t else null;
-        } else null;
-        if (split_reasoning) |reasoning| {
+        if (think_split.reasoning_content) |reasoning| {
             // The whole thought: output_tokens bills it even when the budget cuts the block below.
             thinking_tokens = countTextTokens(allocator, lm, tok, reasoning);
             // Apply budget truncation
@@ -1032,12 +987,12 @@ fn handleAnthropicNonStreaming(
             try content.appendSlice(allocator, thinking_block);
             block_count += 1;
         }
-        final_text = think_split.content;
     }
+    const final_text: []const u8 = think_split.content;
 
-    // Check for tool calls
+    // Check for tool calls through the shared dialect-aware chokepoint.
     if (has_tools and shouldParseToolCalls(result.finish_details)) {
-        const found_calls = try parseToolCallsForRequest(allocator, final_text, tools_json, allow_parallel_tools);
+        const found_calls = try parseToolCallsFromSplit(allocator, resp_split, rp.dialect, rp.opens_think, tools_json, allow_parallel_tools);
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -1054,7 +1009,7 @@ fn handleAnthropicNonStreaming(
             });
 
             // The same pre-markup text the stream flushes as a text delta.
-            const tu_preamble = visibleToolPreamble(chat_mod.trimLeakedToolMarkup(final_text));
+            const tu_preamble = visibleToolPreamble(final_text);
             if (tu_preamble.len > 0) {
                 if (block_count > 0) try content.append(allocator, ',');
                 const esc_pre = try jsonEscape(allocator, tu_preamble);
@@ -1083,10 +1038,9 @@ fn handleAnthropicNonStreaming(
             }
             finish_reason = toolCallFinishReason(finish_reason);
         } else {
-            // No tool calls — emit text block. Nothing parsed, so any tool
-            // markup still in here is unparsed wreckage: cut it at emission.
+            // No tool calls — emit text block (visible split already trimmed leaked tool markup).
             if (block_count > 0) try content.append(allocator, ',');
-            const esc_text = try jsonEscape(allocator, if (routed != null) final_text else chat_mod.trimLeakedToolMarkup(final_text));
+            const esc_text = try jsonEscape(allocator, final_text);
             defer allocator.free(esc_text);
             const text_block = try std.fmt.allocPrint(allocator,
                 \\{{"type":"text","text":{s}}}
@@ -1097,7 +1051,7 @@ fn handleAnthropicNonStreaming(
     } else {
         // No tools — emit text block
         if (block_count > 0) try content.append(allocator, ',');
-        const esc_text = try jsonEscape(allocator, if (routed != null or !has_tools) final_text else chat_mod.trimLeakedToolMarkup(final_text));
+        const esc_text = try jsonEscape(allocator, final_text);
         defer allocator.free(esc_text);
         const text_block = try std.fmt.allocPrint(allocator,
             \\{{"type":"text","text":{s}}}
@@ -1186,4 +1140,14 @@ test "anthropicRunFinish: a slot aborted under a connected client is a shutdown,
     try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, true, "abort"));
     try std.testing.expectEqualStrings("stop", try anthropicRunFinish(false, false, "stop"));
     try std.testing.expectEqualStrings("length", try anthropicRunFinish(false, false, "length"));
+}
+
+test "buildOpenAIToolsJson keeps schema bounds outside the decimal buffer" {
+    const tools = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\[{"name":"measure","input_schema":{"minimum":1e-40,"maximum":1e40}}]
+    , .{});
+    defer tools.deinit();
+    const out = try buildOpenAIToolsJson(std.testing.allocator, tools.value.array);
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "{\"minimum\":1e-40,\"maximum\":1e40}") != null);
 }

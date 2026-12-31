@@ -12,6 +12,8 @@ enum InterfacePrefKey {
     static let appearanceMode = "appearanceMode"
     static let accentColor = "accentColorName"
     static let textSize = "chatTextSize"
+    /// `InterfaceTextSize`: every size on the `AppType` ladder, outside the chat transcript.
+    static let interfaceTextSize = "interfaceTextSize"
     static let compactMode = "compactMode"
     static let chatColumn = "chatColumnWidth"
     /// Default `TerminalTheme` id for new sandbox terminals; a session can
@@ -31,11 +33,13 @@ enum InterfacePrefKey {
     static let languageApplied = "interfaceLanguageApplied"
     /// How the Voice, Music and Sound tabs draw the player (`AudioPlayerStyle`).
     static let audioPlayerStyle = "audioPlayerStyle"
+    /// Show the 3D Model row under Create in the sidebar (off by default).
+    static let sidebarShow3D = "sidebarShow3D"
 }
 
 /// The look of the player and the history in the Voice, Music and Sound tabs.
 /// Both run the same player and AI Radio; only the drawing differs.
-enum AudioPlayerStyle: String, CaseIterable, Identifiable {
+enum AudioPlayerStyle: String, CaseIterable, Identifiable, Codable {
     case modern, mlxAmp
     var id: String { rawValue }
     /// What the setting's menu shows. MLX-Amp is a name and stays as written.
@@ -53,7 +57,7 @@ enum AudioPlayerStyle: String, CaseIterable, Identifiable {
 /// How wide a conversation reads: fixed points, so resizing the window spends
 /// the margins rather than reflowing the text; a window narrower than the
 /// setting wraps to the window.
-enum ChatColumnWidth: String, CaseIterable, Identifiable {
+enum ChatColumnWidth: String, CaseIterable, Identifiable, Codable {
     case narrow, medium, wide
     var id: String { rawValue }
     var label: String {
@@ -96,7 +100,7 @@ enum ChatColumnWidth: String, CaseIterable, Identifiable {
     }
 }
 
-enum AppAppearanceMode: String, CaseIterable, Identifiable {
+enum AppAppearanceMode: String, CaseIterable, Identifiable, Codable {
     case system, light, dark
     var id: String { rawValue }
     var label: String {
@@ -187,7 +191,7 @@ struct AppLanguageChoice: Identifiable, Hashable {
     }
 }
 
-enum ChatTextSize: String, CaseIterable, Identifiable {
+enum ChatTextSize: String, CaseIterable, Identifiable, Codable {
     case small, medium, large, xlarge
     var id: String { rawValue }
     var label: String {
@@ -222,7 +226,50 @@ enum ChatTextSize: String, CaseIterable, Identifiable {
     }
 }
 
-enum AppAccentColor: String, CaseIterable, Identifiable {
+/// The rest of the app's text, as `ChatTextSize` is the transcript's: one factor over the
+/// `AppType` ladder, so every step moves together and keeps its rank.
+enum InterfaceTextSize: String, CaseIterable, Identifiable, Codable {
+    case small, medium, large, xlarge
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .small: return "Small"
+        case .medium: return "Default"
+        case .large: return "Large"
+        case .xlarge: return "Extra Large"
+        }
+    }
+    var factor: CGFloat {
+        switch self {
+        case .small: return 0.92
+        case .medium: return 1
+        case .large: return 1.12
+        case .xlarge: return 1.25
+        }
+    }
+}
+
+/// The live interface size. Observable, so a view whose body asks `Font.app` for a size redraws
+/// the moment it changes: no relaunch, and no window rebuilt.
+@Observable
+final class InterfaceTextScale {
+    static let shared = InterfaceTextScale()
+
+    @ObservationIgnored private let defaults: UserDefaults
+    var size: InterfaceTextSize {
+        didSet { defaults.set(size.rawValue, forKey: InterfacePrefKey.interfaceTextSize) }
+    }
+
+    /// A column width, in points at the default size, that holds text drawn at this one.
+    func width(_ points: CGFloat) -> CGFloat { (points * size.factor).rounded() }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        size = InterfaceTextSize(rawValue: defaults.string(forKey: InterfacePrefKey.interfaceTextSize) ?? "") ?? .medium
+    }
+}
+
+enum AppAccentColor: String, CaseIterable, Identifiable, Codable {
     case system, blue, purple, pink, red, orange, yellow, green, graphite
     var id: String { rawValue }
     var label: String { self == .system ? "System" : rawValue.capitalized }

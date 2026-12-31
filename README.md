@@ -50,7 +50,7 @@ mlx-serve pull gemma4:26b     # download only, resumable
 mlx-serve serve               # serve everything you downloaded; models load when asked for
 ```
 
-The server listens on `http://localhost:11234`. Point any OpenAI, Anthropic or Ollama client at it, or open that address in a browser for the built-in web console.
+The server listens on `http://localhost:11234`. Point any OpenAI, Anthropic or Ollama client at it, or open that address in a browser for the built-in web console. It answers this Mac only: to reach it from another device or a container, start it with `--host 0.0.0.0` (in the app: Settings ▸ Server ▸ Host).
 
 ### iPhone
 
@@ -75,12 +75,15 @@ The app suggests a first model for your Mac's memory:
 
 | Memory | Suggested model |
 |---|---|
-| 16 GB | Gemma 4 E4B |
-| 18–24 GB | Gemma 4 12B |
-| 32 GB | Qwen 3.8 27B |
-| 36 GB | Qwen 3.8 27B 6-bit |
-| 48–64 GB | Qwen 3.8 27B 8-bit |
-| 96 GB and up | Qwen3.8-Flash-Next (125B, about 6B active per token) |
+| 8 GB | LFM3 1.7B |
+| 16 GB | Bonsai 2 27B |
+| 24 GB | Qwen4 35B-A3B (Sushi STQ) |
+| 32 GB | Muse Glimmer 1.5 30B (INT4) |
+| 36–48 GB | Mistral 5 Nano (Sushi STQ), or Muse Glimmer 1.5 30B (INT4) |
+| 64 GB | Qwen4 35B-A3B 8-bit |
+| 96–192 GB | Mistral 5 Nano (MXFP4 + 8-bit) |
+| 256 GB | DeepSeek-V4.1-Flash (Sushi STQ) |
+| 512 GB | DeepSeek-V4.1-Flash, lossless |
 | 128 GB | Also GLM-5.3-Flash and DeepSeek-V4.1-Flash, their experts streamed from the SSD |
 | 256 GB | Also GLM-5.3-Flash in memory (NVIDIA's FP4 pack) |
 
@@ -136,7 +139,7 @@ Thank you also to everyone who sends code, reports and ideas. The [contributors 
 
 ## Acknowledgements
 
-mlx-serve builds on [MLX](https://github.com/ml-explore/mlx), [mlx-c](https://github.com/ml-explore/mlx-c), [mlx-lm](https://github.com/ml-explore/mlx-lm), [llama.cpp](https://github.com/ggerganov/llama.cpp), [antirez/ds4](https://github.com/antirez/ds4), [mlx-stream](https://github.com/davidtai/mlx-stream), [Sushi](https://github.com/beamivalice/sushi), [nlohmann/json](https://github.com/nlohmann/json), [stb_image](https://github.com/nothings/stb), [libwebp](https://chromium.googlesource.com/webm/libwebp), [Hugging Face tokenizers](https://github.com/huggingface/tokenizers) and [Zig](https://ziglang.org). It runs the open models their authors published, and the app uses the [Anthropic](https://github.com/anthropics/swift-sdk) and [MCP](https://github.com/modelcontextprotocol/swift-sdk) Swift SDKs.
+mlx-serve builds on [MLX](https://github.com/ml-explore/mlx), [mlx-c](https://github.com/ml-explore/mlx-c), [mlx-lm](https://github.com/ml-explore/mlx-lm), [llama.cpp](https://github.com/ggerganov/llama.cpp), [antirez/ds4](https://github.com/antirez/ds4), [mlx-stream](https://github.com/davidtai/mlx-stream), [Sushi](https://github.com/beamivalice/sushi), [nlohmann/json](https://github.com/nlohmann/json), [stb_image](https://github.com/nothings/stb), [Hugging Face tokenizers](https://github.com/huggingface/tokenizers) and [Zig](https://ziglang.org). It runs the open models their authors published, and the app uses the [Anthropic](https://github.com/anthropics/swift-sdk) and [MCP](https://github.com/modelcontextprotocol/swift-sdk) Swift SDKs.
 
 Licenses and required notices are in [NOTICE](NOTICE). If we missed you, please open a PR.
 

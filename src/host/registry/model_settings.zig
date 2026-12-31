@@ -12,10 +12,12 @@ const generation = @import("../api/generation_settings.zig");
 const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
 const streamed = @import("../../sdk/weights/streamed.zig");
 const gguf_files = @import("../../sdk/quant/gguf/files.zig");
+const ablation_field = @import("../../sdk/request/ablation.zig");
+const parseSizeArg = @import("../cli/cli.zig").parseSizeArg;
 
 /// What can serve a model; the per-model `engine` setting (Model Settings' engine picker) and each
 /// `/v1/models` row's `engines` use these names. No setting leaves the choice to the server.
-pub const Engine = enum { mlx, ane, llama };
+pub const Engine = enum { mlx, ane, llama, splash };
 pub const Qwen4Mode = @import("../../sdk/blocks/dit/w8a8.zig").Qwen4Mode;
 
 pub const Override = struct {
@@ -51,9 +53,11 @@ pub const Override = struct {
     glp: ?[]const u8 = null,
     /// Never picked by automatic eviction once loaded (resident caps, idle sweep, RAM preflight).
     keep_resident: ?bool = null,
+    /// The hot prefix cache's byte budget; null = `--prefix-cache-mem`.
+    prefix_cache_mem: ?u64 = null,
 
     pub fn isEmpty(o: Override) bool {
-        return o.keep_resident == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
+        return o.keep_resident == null and o.prefix_cache_mem == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
             o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
     }
 
@@ -61,8 +65,16 @@ pub const Override = struct {
     pub fn aneChoice(o: Override) ?bool {
         return switch (o.engine orelse return o.ane) {
             .ane => true,
-            .mlx => false,
+            .mlx, .splash => false,
             .llama => o.ane,
+        };
+    }
+
+    /// Whether the model runs on Splash: `true` for `"splash"`, `false` when another engine is pinned, null for auto.
+    pub fn splashChoice(o: Override) ?bool {
+        return switch (o.engine orelse return null) {
+            .splash => true,
+            .mlx, .ane, .llama => false,
         };
     }
 
@@ -70,7 +82,7 @@ pub const Override = struct {
     pub fn ggufEngine(o: Override) ?engine_pick.Engine {
         return switch (o.engine orelse return null) {
             .llama => .llama,
-            .mlx, .ane => null,
+            .mlx, .ane, .splash => null,
         };
     }
 
@@ -90,7 +102,38 @@ pub const Override = struct {
 
 /// A registered model as the request path names it: the path it was registered at and the
 /// real path the registry resolved then ("" when it could not), so a lookup does no I/O.
-pub const ModelPath = struct { path: []const u8, real: []const u8 = "" };
+pub const ModelPath = struct {
+    path: []const u8,
+    real: []const u8 = "",
+
+    pub fn deinit(self: ModelPath, alloc: std.mem.Allocator) void {
+        alloc.free(self.path);
+        alloc.free(self.real);
+    }
+};
+
+pub const RequestLimit = struct {
+    max_concurrent: u32,
+    queue: u32,
+    queue_timeout_s: u32,
+
+    fn fromValue(v: std.json.Value) ?RequestLimit {
+        if (v != .object) return null;
+        const max = uint(v.object.get("max_concurrent")) orelse return null;
+        if (max == 0) return null;
+        const timeout = uint(v.object.get("queue_timeout_s")) orelse 0;
+        return .{
+            .max_concurrent = max,
+            .queue = uint(v.object.get("queue")) orelse max *| 4,
+            .queue_timeout_s = if (timeout > 0) timeout else 120,
+        };
+    }
+
+    fn uint(value: ?std.json.Value) ?u32 {
+        const v = value orelse return null;
+        return if (v == .integer) std.math.cast(u32, v.integer) else null;
+    }
+};
 
 pub const Settings = struct {
     parsed: ?std.json.Parsed(std.json.Value) = null,
@@ -148,6 +191,25 @@ pub const Settings = struct {
         if (g.object.get("enabled")) |on| if (on == .bool and !on.bool) return null;
         const path = g.object.get("path") orelse return null;
         return if (path == .string) path.string else null;
+    }
+
+    fn hasRequestLimits(self: *const Settings) bool {
+        const root = self.rootObject() orelse return false;
+        for (root.values()) |v| if (RequestLimit.fromValue(v) != null) return true;
+        return false;
+    }
+
+    fn namesCacheMem(self: *const Settings) bool {
+        const root = self.rootObject() orelse return false;
+        for (root.values()) |v| if (v == .object and v.object.contains("prefix_cache_mem")) return true;
+        return false;
+    }
+
+    /// The `prefix_cache_mem` of the entry `lookupPack` finds, null when nothing names one.
+    fn cacheMem(self: *const Settings, model: ModelPath, gguf: ?ModelPath) error{ InvalidEntry, InvalidSize }!?u64 {
+        const e = self.entry(self.keyOf(model)) orelse self.entry(self.keyOf(gguf orelse return null)) orelse return null;
+        if (e != .object) return error.InvalidEntry;
+        return cacheMemValue(e.object.get("prefix_cache_mem") orelse return null);
     }
 
     /// The valid alias set for `model_path`, borrowed from the parsed file.
@@ -221,6 +283,14 @@ fn ctxSizeValue(c: std.json.Value) u32 {
     };
 }
 
+fn cacheMemValue(v: std.json.Value) error{InvalidSize}!?u64 {
+    return switch (v) {
+        .null => null,
+        .string => |s| try parseSizeArg(s),
+        else => error.InvalidSize,
+    };
+}
+
 fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
     const obj = switch (v) {
         .object => |o| o,
@@ -260,6 +330,7 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
         .bool => |b| o.keep_resident = b,
         else => {},
     };
+    if (obj.get("prefix_cache_mem")) |m| o.prefix_cache_mem = cacheMemValue(m) catch null;
     if (obj.get("stream_experts")) |se| o.stream_experts = streamed.Setting.of(se);
     if (obj.get("engine")) |e| if (e == .string) {
         o.engine = std.meta.stringToEnum(Engine, e.string);
@@ -309,15 +380,26 @@ pub fn parse(alloc: std.mem.Allocator, body: []const u8) !Settings {
 
 /// Missing file = empty. Unreadable or malformed = empty, logged.
 pub fn load(alloc: std.mem.Allocator, io: std.Io, path: []const u8) Settings {
-    const body = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err| {
-        if (err != error.FileNotFound) log.warn("[model-settings] {s}: unreadable ({s}), ignored\n", .{ path, @errorName(err) });
+    return read(alloc, io, path) catch |err| {
+        log.warn("[model-settings] {s}: unreadable ({s}), ignored\n", .{ path, @errorName(err) });
         return .{};
     };
+}
+
+/// `load`, with an unreadable file as the error.
+fn read(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !Settings {
+    const body = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err|
+        return if (err == error.FileNotFound) .{} else err;
     defer alloc.free(body);
-    return parse(alloc, body) catch |err| {
+    var s = parse(alloc, body) catch |err| {
         log.warn("[model-settings] {s}: malformed ({s}), ignored\n", .{ path, @errorName(err) });
         return .{};
     };
+    if (s.rootObject() == null) {
+        log.warn("[model-settings] {s}: malformed (not an object), ignored\n", .{path});
+        s.deinit();
+    }
+    return s;
 }
 
 pub fn defaultPath(buf: []u8) []const u8 {
@@ -330,6 +412,56 @@ pub fn homeFile(buf: []u8, name: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}/.mlx-serve/{s}", .{ home, name }) catch "";
 }
 
+/// A model's `ablation` setting as the request path reads it: the profile name copied out of the parse (the next
+/// refresh frees that), or why an entry that is there cannot be read.
+pub const AblationSetting = union(enum) {
+    none,
+    set: Set,
+    malformed: Msg,
+
+    pub const Set = struct {
+        name_buf: [128]u8 = undefined,
+        name_len: usize = 0,
+        strength: f32 = 1,
+        /// Null is `isolated`. Only a setting may choose `shared` (`ablation.Prefix`): the operator owns the file.
+        prefix: ?ablation_field.Prefix = null,
+
+        pub fn field(self: *const Set) ablation_field.Field {
+            return .{ .profile = self.name_buf[0..self.name_len], .strength = self.strength, .prefix = self.prefix };
+        }
+    };
+
+    pub const Msg = struct {
+        buf: [160]u8 = undefined,
+        len: usize = 0,
+
+        pub fn text(self: *const Msg) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    /// A setting's `ablation` object: what a request names (`profile`, `strength`) plus `prefix_cache`.
+    pub fn fromJson(v: std.json.Value) AblationSetting {
+        var tmp: [96]u8 = undefined;
+        const why: []const u8 = switch (ablation_field.parseField(v, &tmp, .{ .prefix_cache = true })) {
+            .ok => |f| if (f.profile.len <= (Set{}).name_buf.len) {
+                var set: Set = .{ .strength = f.strength, .prefix = f.prefix, .name_len = f.profile.len };
+                @memcpy(set.name_buf[0..f.profile.len], f.profile);
+                return .{ .set = set };
+            } else "ablation.profile is too long",
+            .bad => |m| m,
+        };
+        return malformedOf(why);
+    }
+
+    fn malformedOf(why: []const u8) AblationSetting {
+        var msg: Msg = .{};
+        msg.len = @min(why.len, msg.buf.len);
+        @memcpy(msg.buf[0..msg.len], why[0..msg.len]);
+        return .{ .malformed = msg };
+    }
+};
+
 /// The parsed file kept for the request path: re-stats at most once per
 /// `recheck_ms` and re-parses only when size, mtime or inode moved (the app
 /// saves atomically, so a save is a new inode).
@@ -341,7 +473,14 @@ pub const Cache = struct {
     mutex: std.Io.Mutex = .init,
     settings: Settings = .{},
     stamp: ?Stamp = null,
-    checked_ms: ?i64 = null,
+    /// The file is there and cannot be read (logged): what it said last stands, and the next look tries again.
+    unreadable: bool = false,
+    /// Counts the versions of the file taken over.
+    parses: u32 = 0,
+    checked_ms: std.atomic.Value(i64) = .init(-1),
+    has_request_limits: std.atomic.Value(bool) = .init(false),
+    /// The file has named a `prefix_cache_mem`. Never cleared: taking the key back is an edit to follow too.
+    names_cache_mem: std.atomic.Value(bool) = .init(false),
 
     const Stamp = struct { size: u64, mtime: i96, inode: u64 };
 
@@ -374,6 +513,13 @@ pub const Cache = struct {
         return copyInto(buf, self.settings.glpPath(self.settings.keyOf(model)));
     }
 
+    pub fn requestLimit(self: *Cache, io: std.Io, model: ModelPath) ?RequestLimit {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        return RequestLimit.fromValue(self.settings.entry(self.settings.keyOf(model)) orelse return null);
+    }
+
     /// The `ctx_size` pinned for `model`, 0 when none: the window a load
     /// will enforce (`served_context.zig` decides with it), for a row that must
     /// advertise it before the model is resident.
@@ -392,6 +538,24 @@ pub const Cache = struct {
         return lookupPack(&self.settings, alloc, io, model_path);
     }
 
+    pub const CacheMemEdit = struct { bytes: ?u64 };
+
+    /// A loaded model's `prefix_cache_mem` when the file changed since `seen` (`parses`), under the names its load
+    /// remembered, so no path is resolved here. Null keeps what the caller has: nothing new, a malformed file or a value
+    /// that is no size (both logged).
+    pub fn cacheMemEdit(self: *Cache, io: std.Io, model: ModelPath, gguf: ?ModelPath, seen: *u32) ?CacheMemEdit {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        if (seen.* == self.parses) return null;
+        seen.* = self.parses;
+        if (self.settings.parsed == null and self.stamp != null) return null;
+        return .{ .bytes = self.settings.cacheMem(model, gguf) catch |err| {
+            log.warn("[model-settings] {s}: prefix_cache_mem not applied ({s}), the loaded model keeps its budget; a size reads \"24GB\"\n", .{ model.path, @errorName(err) });
+            return null;
+        } };
+    }
+
     /// The generation rules of `model`'s entry; null reads the whole file as one
     /// profile (`generation-settings.json`). Read per request, so an edit applies to the next one.
     pub fn generationDefaults(self: *Cache, io: std.Io, model: ?ModelPath) generation.Profile {
@@ -407,30 +571,64 @@ pub const Cache = struct {
         return if (e == .object) generationProfile(e.object) else .{};
     }
 
-    /// Re-read the file if it changed; lookups call it, and a caller that must
-    /// not do I/O later (under another lock) can call it first.
-    pub fn refreshNow(self: *Cache, io: std.Io) void {
+    /// `model`'s `ablation` setting (`api/ablation.zig` resolves it), under its path or the registry's real path for a
+    /// symlinked folder (`keyOf`). Read per request, so an edit applies to the next one.
+    pub fn ablationSetting(self: *Cache, io: std.Io, model: ModelPath) AblationSetting {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.refresh(io);
+        const e = self.settings.entry(self.settings.keyOf(model)) orelse return .none;
+        if (e != .object) return .none;
+        const v = e.object.get("ablation") orelse return .none;
+        return if (v == .null) .none else AblationSetting.fromJson(v);
+    }
+
+    /// `parses`, for a caller holding another lock.
+    pub fn version(self: *const Cache) u32 {
+        return @atomicLoad(u32, &self.parses, .acquire);
+    }
+
+    /// Re-read the file if it changed; lookups call it, and a caller that must
+    /// not do I/O later (under another lock) can call it first.
+    pub fn refreshNow(self: *Cache, io: std.Io) void {
+        if (self.fresh(std.Io.Timestamp.now(io, .boot).toMilliseconds())) return;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+    }
+
+    fn fresh(self: *const Cache, now: i64) bool {
+        const checked = self.checked_ms.load(.acquire);
+        return checked >= 0 and now - checked < self.recheck_ms;
     }
 
     fn refresh(self: *Cache, io: std.Io) void {
         const alloc = self.alloc orelse return;
         if (self.path.len == 0) return;
         const now = std.Io.Timestamp.now(io, .boot).toMilliseconds();
-        if (self.checked_ms) |c| if (now - c < self.recheck_ms) return;
-        self.checked_ms = now;
+        if (self.fresh(now)) return;
+        // Lock-free readers must see the new limits before they see this check.
+        defer self.checked_ms.store(now, .release);
         const stamp: ?Stamp = if (std.Io.Dir.cwd().statFile(io, self.path, .{})) |st|
             .{ .size = st.size, .mtime = st.mtime.nanoseconds, .inode = @intCast(st.inode) }
-        else |_|
-            null;
-        if (std.meta.eql(stamp, self.stamp)) return;
+        else |err| if (err == error.FileNotFound) null else return self.keepLast(err);
+        const changed = !std.meta.eql(stamp, self.stamp);
+        const next: Settings = if (changed) read(alloc, io, self.path) catch |err| return self.keepLast(err) else .{};
+        self.unreadable = false;
+        if (!changed) return;
         self.stamp = stamp;
+        _ = @atomicRmw(u32, &self.parses, .Add, 1, .release);
         self.settings.deinit();
-        self.settings = load(alloc, io, self.path);
+        self.settings = next;
+        self.has_request_limits.store(self.settings.hasRequestLimits(), .release);
+        if (self.settings.namesCacheMem()) self.names_cache_mem.store(true, .release);
         if (self.settings.duplicateAlias()) |d|
             log.warn("[model-settings] alias \"{s}\" claimed by {s} and {s}; the lower path wins\n", .{ d.alias, d.a, d.b });
+    }
+
+    fn keepLast(self: *Cache, err: anyerror) void {
+        if (!self.unreadable) log.warn("[model-settings] {s}: unreadable ({s}), its last version stands\n", .{ self.path, @errorName(err) });
+        self.unreadable = true;
     }
 
     fn copyInto(buf: []u8, s: ?[]const u8) ?[]const u8 {
@@ -460,11 +658,18 @@ pub fn lookupPack(s: *const Settings, alloc: std.mem.Allocator, io: std.Io, mode
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const real = buf[0 .. std.Io.Dir.realPathFileAbsolute(io, model_path, &buf) catch return .{}];
     if (s.entry(real) != null) return s.lookup(alloc, real);
-    if (std.mem.endsWith(u8, model_path, ".gguf")) return .{};
-    const file = gguf_files.resolveGgufFile(io, alloc, model_path) catch return .{};
-    defer alloc.free(file);
-    if (s.entry(file) != null) return s.lookup(alloc, file);
-    return s.lookup(alloc, buf[0 .. std.Io.Dir.realPathFileAbsolute(io, file, &buf) catch return .{}]);
+    const file = ggufOf(alloc, io, model_path) orelse return .{};
+    defer file.deinit(alloc);
+    return s.lookup(alloc, s.keyOf(file));
+}
+
+/// The `.gguf` a pack registered by its folder serves; null for any other model. The caller owns it.
+pub fn ggufOf(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) ?ModelPath {
+    if (std.mem.endsWith(u8, model_path, ".gguf")) return null;
+    const file = gguf_files.resolveGgufFile(io, alloc, model_path) catch return null;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real = buf[0 .. std.Io.Dir.realPathFileAbsolute(io, file, &buf) catch 0];
+    return .{ .path = file, .real = alloc.dupe(u8, real) catch "" };
 }
 
 /// The one call load sites make: read the default file, look the model up, log
@@ -484,7 +689,8 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         };
     };
     var rows_buf: [16]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s} keep_resident={s}\n", .{
+    var mem_buf: [24]u8 = undefined;
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s} keep_resident={s} prefix_cache_mem={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -504,6 +710,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.config_overrides orelse "none",
         o.loopcd orelse "off",
         if (o.keep_resident orelse false) "on" else "off",
+        if (o.prefix_cache_mem) |b| std.fmt.bufPrint(&mem_buf, "{d}MB", .{b >> 20}) catch "set" else "default",
     });
     return o;
 }
@@ -552,6 +759,20 @@ test "glpPath: a saved vector's path unless switched off; none for a malformed o
     defer s.deinit();
     try std.testing.expectEqualStrings("/v/a.gguf", s.glpPath("/m/a/").?);
     for ([_][]const u8{ "/m/b", "/m/c", "/m/d", "/m/e", "/m/none" }) |m| try std.testing.expect(s.glpPath(m) == null);
+}
+
+test "model_settings: sym8gs16 aliases parse to sym_i8 while numeric/string 8 stays affine" {
+    var s = try parse(std.testing.allocator,
+        \\{"/m/s1": {"kv_quant": "sym8gs16"}, "/m/s2": {"kv_quant": "sym8"}, "/m/s3": {"kv_quant": "sym_i8"}, "/m/a8": {"kv_quant": "8"}}
+    );
+    defer s.deinit();
+    const t = std.testing.allocator;
+    for ([_][]const u8{ "/m/s1", "/m/s2", "/m/s3" }) |p| {
+        const got = s.lookup(t, p).kv_quant.?;
+        try std.testing.expectEqual(kv_quant.KVQuantConfig.symI8(), got);
+        try std.testing.expectEqualStrings("sym8gs16", got.wireName());
+    }
+    try std.testing.expectEqual(kv_quant.KVQuantConfig.affine(8), s.lookup(t, "/m/a8").kv_quant.?);
 }
 
 test "ctxSize: the pin; 0 for absent, zero, non-integer, over-u32, or a non-object entry" {
@@ -647,6 +868,34 @@ test "model_settings: the request-path lookups read a model's stored real path, 
     try std.testing.expectEqual(@as(u32, 3), c.generationDefaults(io, linked).resolve(u32, .max_tokens, 32, 0));
     try std.testing.expectEqual(@as(u32, 8192), c.ctxSizeFor(io, .{ .path = "/link/own", .real = "/vol/own" }));
     try std.testing.expectEqual(@as(u32, 0), c.ctxSizeFor(io, .{ .path = "/models/t/unresolved" }));
+}
+
+test "model_settings: a model's ablation setting is read per request, its name copied, a bad one named" {
+    const t = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = rbuf[0..try tmp.dir.realPath(io, &rbuf)];
+    const path = try std.fs.path.join(t, &.{ root, "model-settings.json" });
+    defer t.free(path);
+    var c: Cache = .{ .path = path, .alloc = t, .recheck_ms = 0 };
+    defer c.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data =
+        \\{"/m/a": {"ablation": {"profile": "pc1", "strength": 0.5, "prefix_cache": "shared"}},
+        \\ "/m/b": {"ablation": null}, "/m/c": {"ablation": {"strength": 1}}, "/m/d": {"alias": "d"}}
+    });
+    const a = c.ablationSetting(io, .{ .path = "/m/a/" });
+    try std.testing.expectEqualStrings("pc1", a.set.field().profile);
+    try std.testing.expectEqual(@as(f32, 0.5), a.set.strength);
+    try std.testing.expectEqual(@as(?ablation_field.Prefix, .shared), a.set.prefix);
+    // A model registered through a symlink: the app keys the entry by its real path.
+    try std.testing.expectEqualStrings("pc1", c.ablationSetting(io, .{ .path = "/m/link", .real = "/m/a" }).set.field().profile);
+    try std.testing.expect(c.ablationSetting(io, .{ .path = "/m/b" }) == .none);
+    try std.testing.expect(c.ablationSetting(io, .{ .path = "/m/d" }) == .none);
+    try std.testing.expect(c.ablationSetting(io, .{ .path = "/m/none" }) == .none);
+    const bad = c.ablationSetting(io, .{ .path = "/m/c" });
+    try std.testing.expect(std.mem.indexOf(u8, bad.malformed.text(), "profile is required") != null);
 }
 
 test "model_settings: entry is the model's raw object, keys the Override does not read included" {
@@ -780,6 +1029,12 @@ test "model_settings: engine names an engine; it outranks the ane switch and for
     try std.testing.expect(s.lookup(t, "/m/e").isEmpty());
     try std.testing.expect(s.lookup(t, "/m/f").isEmpty());
     try std.testing.expectEqual(@as(?bool, true), s.lookup(t, "/m/g").aneChoice());
+    try std.testing.expectEqual(@as(?bool, null), s.lookup(t, "/m/g").splashChoice());
+    try std.testing.expectEqual(@as(?bool, false), s.lookup(t, "/m/b").splashChoice());
+    var sp = try parse(std.testing.allocator, "{\"\\/m\\/s\": {\"engine\": \"splash\"}}");
+    defer sp.deinit();
+    try std.testing.expectEqual(@as(?bool, true), sp.lookup(t, "/m/s").splashChoice());
+    try std.testing.expectEqual(@as(?bool, false), sp.lookup(t, "/m/s").aneChoice());
 }
 
 test "qwen4 W8A8 settings select a per-model mode" {
@@ -921,6 +1176,55 @@ test "model_settings: the alias cache rereads the file only after it changes, at
     try std.testing.expect(c.aliasForPath(io, .{ .path = "/m/a" }, &buf) == null);
 }
 
+test "model_settings: prefix_cache_mem is read once per edit; only a missing file or key takes it back" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fs.path.join(t.allocator, &.{ dir_buf[0..try tmp.dir.realPath(io, &dir_buf)], "model-settings.json" });
+    defer t.allocator.free(path);
+    var c: Cache = .{ .path = path, .alloc = t.allocator, .recheck_ms = 0 };
+    defer c.deinit();
+    var seen: u32 = 0;
+    // As a load remembers a GGUF folder reached through a symlink.
+    const model: ModelPath = .{ .path = "/m/a", .real = "/real/a" };
+    const gguf: ModelPath = .{ .path = "/m/a/q.gguf", .real = "/real/a/q.gguf" };
+    try t.expectEqual(null, c.cacheMemEdit(io, model, gguf, &seen));
+    // `mem` null: the budget stays. Every file differs from the one before in length, whatever the clock's step.
+    const Case = struct { file: []const u8, mem: ?Cache.CacheMemEdit = null };
+    for ([_]Case{
+        .{ .file = "{\"/m/a\": {\"prefix_cache_mem\": \"24GB\"}}", .mem = .{ .bytes = 24 << 30 } },
+        .{ .file = "{\"/m/a\": {\"prefix_cache_mem\": \"off\"}}", .mem = .{ .bytes = 0 } },
+        .{ .file = "{\"/m/a\": {\"prefix_cache_mem\": \"a lot\"}}" },
+        .{ .file = "{\"/m/a\": {\"prefix_cache_mem\": 24}}" },
+        .{ .file = "{\"/m/a\": \"mistake\"}" },
+        .{ .file = "{\"/m/a\": {\"prefix_cache_mem\"" },
+        .{ .file = "[]" },
+        .{ .file = "{\"/m/a\": {\"ctx_size\": 8192}}", .mem = .{ .bytes = null } },
+        .{ .file = "{\"/real/a\": {\"prefix_cache_mem\": \"1GB\"}}", .mem = .{ .bytes = 1 << 30 } },
+        .{ .file = "{\"/real/a/q.gguf\": {\"prefix_cache_mem\": \"2GB\"}}", .mem = .{ .bytes = 2 << 30 } },
+        .{ .file = "{\"/m/b\": {\"prefix_cache_mem\": \"4GB\"}}", .mem = .{ .bytes = null } },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = case.file });
+        try t.expectEqual(case.mem, c.cacheMemEdit(io, model, gguf, &seen));
+        try t.expectEqual(null, c.cacheMemEdit(io, model, gguf, &seen));
+    }
+    // A stat or a read that fails says nothing, and the same version is read once it can be.
+    try tmp.dir.deleteFile(io, "model-settings.json");
+    try tmp.dir.symLink(io, "model-settings.json", "model-settings.json", .{});
+    try t.expectEqual(null, c.cacheMemEdit(io, model, gguf, &seen));
+    try tmp.dir.deleteFile(io, "model-settings.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"/m/a\": {\"prefix_cache_mem\": \"16GB\"}}" });
+    c.alloc = t.failing_allocator;
+    try t.expectEqual(null, c.cacheMemEdit(io, model, gguf, &seen));
+    c.alloc = t.allocator;
+    try t.expectEqual(Cache.CacheMemEdit{ .bytes = 16 << 30 }, c.cacheMemEdit(io, model, gguf, &seen).?);
+    // A missing file is a setting taken back.
+    try tmp.dir.deleteFile(io, "model-settings.json");
+    try t.expectEqual(Cache.CacheMemEdit{ .bytes = null }, c.cacheMemEdit(io, model, gguf, &seen).?);
+}
+
 test "model_settings: a GLP vector survives lookup and deinit" {
     var s = try parse(std.testing.allocator,
         \\{"/m/a": {"glp": {"path": "/tmp/v.gguf", "alpha": 1.5}}}
@@ -947,4 +1251,28 @@ test "model_settings: an alias two models claim is named with both paths" {
     );
     defer one.deinit();
     try std.testing.expect(one.duplicateAlias() == null);
+}
+
+test "model queue: the registered path wins, defaults are bounded and only a positive integer limits requests" {
+    const io = std.testing.io;
+    var c: Cache = .{ .path = "", .settings = try parse(std.testing.allocator,
+        \\{"/m/speech/":{"max_concurrent":16},"/link":{"max_concurrent":2,"queue":0,"queue_timeout_s":3},
+        \\ "/bad":{"max_concurrent":1,"queue":-1,"queue_timeout_s":0},
+        \\ "/zero":{"max_concurrent":0},"/big":{"max_concurrent":4294967296},"/text":{"max_concurrent":"2"},
+        \\ "/partial":{"queue":8,"queue_timeout_s":5}}
+    ) };
+    defer c.deinit();
+    const defaults = c.requestLimit(io, .{ .path = "/alias", .real = "/m/speech" }) orelse return error.MissingDefaultLimit;
+    try std.testing.expectEqual(16, defaults.max_concurrent);
+    try std.testing.expectEqual(64, defaults.queue);
+    try std.testing.expectEqual(120, defaults.queue_timeout_s);
+    const explicit = c.requestLimit(io, .{ .path = "/link", .real = "/m/speech" }).?;
+    try std.testing.expectEqual(2, explicit.max_concurrent);
+    try std.testing.expectEqual(0, explicit.queue);
+    try std.testing.expectEqual(3, explicit.queue_timeout_s);
+    const bad = c.requestLimit(io, .{ .path = "/bad" }).?;
+    try std.testing.expectEqual(4, bad.queue);
+    try std.testing.expectEqual(120, bad.queue_timeout_s);
+    for ([_][]const u8{ "/zero", "/text", "/big", "/partial", "/absent" }) |path|
+        try std.testing.expectEqual(null, c.requestLimit(io, .{ .path = path }));
 }

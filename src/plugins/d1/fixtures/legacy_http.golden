@@ -1,41 +1,36 @@
-== decision 0 458 3d0fdfb4f0a3a2b021714d7b5eb372d6cc887e84ac8230aa043e9bbda9f37923
+== decision 0 426 d32fbf2ccbb7360679319f9d6fc5c89f02bb282c44202734bba4ee8507425351
 HTTP/1.1 200 OK
 Content-Type: application/json
 Content-Length: 335
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"model":"m","answers":{"tone":{"type":"choice","choice":"calm","confidence":0.7873,"probabilities":{"calm":0.7873,"angry":0.2127}},"urgency":{"type":"score","score":0.6397,"confidence":0.4628,"probabilities":{"0":0.4628,"1":0.4348,"2":0.1025},"legend":{"0":"low","1":"mid","2":"high"}}},"usage":{"input_tokens":207,"output_tokens":0}}
-== decision 1 179 94ca910d610bd97049e9e19576ed029d5efcb97599afbb32272ded83d52e1bc5
+== decision 1 147 b4c8f0886482945f56910eda394e915824acbbe9a744c7cdca72dbeb05f8fee5
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 54
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"request body is not valid JSON"}}
-== decision 2 183 cc9c9987aef7199c0ed2c87f3089ba3ff6127435cde8d03d68be4492014a6c45
+== decision 2 151 1b5c3e069ace07efb899491bc57391b84170c268413c2ce3f8ff7796d7182fea
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 58
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"request body must be a JSON object"}}
-== decision 3 164 e6c37f0e16fbd5ab2f0246890c1fcdf47201502d597ed29a81f4186e48f3a0a0
+== decision 3 132 d4e5a5e26cfd0a53bb52af99de61922aa3d4b981211a24fb4e070cee19305371
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 39
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"missing 'state'"}}
-== decision 4 201 8697ade103b39ca7c648d34034c9a39a48cde5f8e8912294755b63071ddba908
+== decision 4 169 278d38d2629e7e37b9fb30c0c89d5349e80b583dd0654c82c4c4af4ad611726c
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 76
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"\"type\" must be one of: choice, score, noul, number"}}
 == row 685 ceb6f9faaeb697360a378986816eaca63111c11105e586d9ed23d5b954832d74

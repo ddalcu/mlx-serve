@@ -8,11 +8,11 @@ published repo as is (`ACE-Music/ACE-Music-V1-Flash`), claimed by its root `conf
 "ace-music-v1-flash"`); the LM is quantized to 4-bit at load.
 
 ## Files
-- `plugin.zig`: the media table (the music job, named refusals, WAV out) and the tiny conformance pack.
+- `plugin.zig`: the media table (the music job, named refusals, WAV out, `extras` ABC score) and the tiny conformance pack.
 - `config.zig`: claims (marker, or `model_type: acemusic`), caps, bills. MLX-free.
 - `engine.zig`: loads the three parts on the GPU stream and runs LM stages -> DiT -> decoder -> `output.zig`.
-- `stages.zig`: the reference's prompt bytes, plan parsing (a YAML subset), the duration rules, the device sampler
-  (`GpuDraw`), the plan/music stage driver and the drafted rounds. Pure parts carry unit tests.
+- `stages.zig`: the reference's prompt bytes, plan parsing (a YAML subset), ABC score prefix/header helpers, the duration
+  rules, the device sampler (`GpuDraw`), the plan/score/music stage driver and the drafted rounds. Pure parts carry unit tests.
 - `drafter.zig`: the pack's DSpark drafter (`drafter/`, 5 Qwen3 layers over LM taps, a Markov head), 4-bit at load.
 - `lm.zig`: the looped LM: `lm/loop/config.json` `layout` [pre, core, post] with the core run `depth` times
   (orthogonal injection), one cache per visit, a head restricted to the music rows in the music stage.
@@ -27,8 +27,11 @@ published repo as is (`ACE-Music/ACE-Music-V1-Flash`), claimed by its root `conf
 ## Request contract
 `prompt` (required), `lyrics`, `instrumental`, `vocal_language` ("en"), `bpm` [30, 300], `keyscale`,
 `timesignature`, `duration_seconds` [5, 600] (omit it and the model picks, at least 30 s), `steps` [1, 100], `seed`
-(42). `task` other than `text2music`, `src_audio`, `ref_audio`, `cover_strength`, `cover_noise_strength` and
-`track_classes` are named refusals.
+(42), `task` (`text2music` | `cover`), `use_abc` (`bool`, plan an ABC score on `text2music`), `abc` (validated ABC
+score for `task: "cover"` only; refused under `text2music`, capped at 32 KiB / 8192 tokens, must not contain `</abc>`
+or `<|im_end|>`). `complete`, `src_audio`, `ref_audio`, `cover_strength`, `cover_noise_strength` and `track_classes`
+are named refusals. Streamed `complete` carries `,"abc":"..."` via `MediaTable.extras` whenever a score was planned or
+used.
 
 ## Rules
 - Given fields are FORCED into the plan, as the reference does: the plan is cut at the first given field's line and

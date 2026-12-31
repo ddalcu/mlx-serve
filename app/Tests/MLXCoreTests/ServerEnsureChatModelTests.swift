@@ -52,11 +52,9 @@ final class ServerEnsureChatModelTests: XCTestCase {
 
     func testComposerLoadProgressFollowsTheChatTargetWhileTheTrayShowsEveryLoad() {
         for remote in [nil, "qwen@studio"] as [String?] {
-            for apple in [false, true] {
-                XCTAssertEqual(ChatModelSelection.showsLocalLoadProgress(lanChatModelId: remote, apple: apple, chatTargetOnly: true),
-                               remote == nil && !apple)
-                XCTAssertTrue(ChatModelSelection.showsLocalLoadProgress(lanChatModelId: remote, apple: apple, chatTargetOnly: false))
-            }
+            XCTAssertEqual(ChatModelSelection.showsLocalLoadProgress(lanChatModelId: remote, chatTargetOnly: true),
+                           remote == nil)
+            XCTAssertTrue(ChatModelSelection.showsLocalLoadProgress(lanChatModelId: remote, chatTargetOnly: false))
         }
     }
 }

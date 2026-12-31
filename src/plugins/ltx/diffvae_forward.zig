@@ -23,6 +23,7 @@ const na = @import("diffvae_kernel.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const status = @import("../../sdk/util/system.zig");
 const env = @import("../../env.zig");
+const Progress = ltx.Progress;
 
 const S = mlx.mlx_stream;
 
@@ -865,6 +866,8 @@ pub const Options = struct {
     /// 0 → `tileTokenBudget()`.
     tile_tokens: u64 = 0,
     sampler: Sampler = Sampler.default,
+    /// Polled between stages and tiles: a client that left ends the decode (`error.Cancelled`).
+    progress: ?Progress = null,
 };
 
 /// Decode an LTX latent `[1,128,T,H,W]` (BCFHW) to pixels `[1,3,F,H*32,W*32]`
@@ -953,6 +956,7 @@ pub fn decode(
         x = nx;
         _ = mlx.mlx_array_eval(x);
         _ = mlx.mlx_clear_cache();
+        if (opts.progress) |p| if (p.boundary()) return error.Cancelled;
     }
     const feat_s4 = x; // alias — `x`'s defer above is its one owner
 
@@ -995,6 +999,7 @@ pub fn decode(
     for (t_tiles) |tt| {
         for (h_tiles) |ht| {
             for (w_tiles) |wt| {
+                if (opts.progress) |p| if (p.boundary()) return error.Cancelled;
                 const is_origin = tt.start == 0;
                 const pad_trailing = tt.end == s4[0];
                 const t_hi: c_int = if (pad_trailing) @intCast(s4_total) else @intCast(tt.end);
@@ -1662,4 +1667,36 @@ test "the sampler contract is the measured one, not the reference's class defaul
     const ts = geom.timesteps(Sampler.default.num_steps, &buf);
     try testing.expectEqual(@as(usize, 1), ts.len);
     try testing.expectApproxEqAbs(@as(f32, 1.0), ts[0], 1e-6);
+}
+
+//   LTX_DIFFVAE_MODEL = a pack dir holding vae_diffusion_decoder.safetensors
+test "diffvae decode: a client that left stops it between tiles" {
+    const dir = std.mem.span(std.c.getenv("LTX_DIFFVAE_MODEL") orelse return error.SkipZigTest);
+    const alloc = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const cpu_s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu_s);
+    const path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir, FILE_NAME }, 0);
+    defer alloc.free(path);
+    var comp = try load(alloc, path, cpu_s);
+    defer comp.deinit();
+    const latent = try randomNormal(&.{ 1, 128, 3, 8, 8 }, 3, s);
+    defer _ = mlx.mlx_array_free(latent);
+    const lat_bf = try astype(latent, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(lat_bf);
+
+    const Client = struct {
+        polls: u32 = 0,
+        fn emit(_: *anyopaque, _: []const u8, _: u32, _: u32) void {}
+        fn left(ctx: *anyopaque) bool {
+            const c: *@This() = @ptrCast(@alignCast(ctx));
+            c.polls += 1;
+            return c.polls == 5; // after the three stages and the first tile
+        }
+    };
+    var client: Client = .{};
+    const progress: Progress = .{ .ctx = &client, .cb = Client.emit, .cancelled_cb = Client.left };
+    try testing.expectError(error.Cancelled, decode(alloc, &comp, geom.production, lat_bf, .{ .tile_tokens = 20_000, .progress = progress }, s));
+    try testing.expectEqual(5, client.polls);
 }

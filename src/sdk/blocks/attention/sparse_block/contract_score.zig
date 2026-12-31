@@ -259,7 +259,7 @@ pub fn register(set: *kc.Set) !void {
 // ── tests ──
 
 test "kernel contract sparse_block: qsa_score narrow passes all 4 device gates, catches control, matches wrapper" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();

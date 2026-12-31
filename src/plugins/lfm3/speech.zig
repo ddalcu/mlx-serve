@@ -12,6 +12,7 @@ const gpa = std.heap.c_allocator;
 
 pub const hooks: abi.SpeechHooks = .{
     .frame = &frame,
+    .frames = &frames,
     .frame_rows = &frameRows,
     .codec_open = &codecOpen,
     .codec_push = &codecPush,
@@ -27,20 +28,15 @@ fn failed(e: anyerror) abi.Verdict {
 }
 
 fn frame(m: *anyopaque, hidden: abi.Array, how: *const abi.SpeechSampling, history: abi.Span(u32), out: [*]u32) callconv(.c) abi.Verdict {
+    return frames(m, .of(&.{.{ .hidden = hidden, .how = how.*, .history = history, .out = out }}));
+}
+
+fn frames(m: *anyopaque, rows: abi.Span(abi.SpeechFrame)) callconv(.c) abi.Verdict {
     const l = loaded(m);
     if (l.depth == null) return abi.Verdict.refuse(.unsupported, "this pack ships no depth decoder");
     const d = &l.depth.?;
-    var order_buf: [depth.max_codebooks]u32 = undefined;
-    const order = if (how.order.len == d.codebooks) how.order.slice() else depth.randomOrder(order_buf[0..d.codebooks], how.key);
-    const codes = out[0..d.codebooks];
-    d.frame(.{ .ctx = hidden.ctx }, .{
-        .temperature = how.temperature,
-        .top_k = how.top_k,
-        .repetition_penalty = how.repetition_penalty,
-        .order = order,
-        .key = how.key,
-    }, history.slice(), codes) catch |e| return failed(e);
-    _ = depth.normalizeEos(codes, d.eos);
+    d.frames(rows.slice()) catch |e| return failed(e);
+    for (rows.slice()) |r| _ = depth.normalizeEos(r.out[0..d.codebooks], d.eos);
     return .{};
 }
 

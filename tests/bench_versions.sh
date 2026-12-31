@@ -1,7 +1,7 @@
 #!/bin/bash
 # bench_versions.sh — the SAME engine, two builds: the shipped app binary (`shipped`) vs the working-tree build (`dev`),
 # same models and flags, llmprobe --bench-only measuring both (tests/bench.sh owns the release record). Arms are named
-# by BUILD (both report one --version); the CSV header records the binaries' mtimes. A model's two arms run back to
+# by build since releases can match. The CSV header records the binaries' mtimes. A model's two arms run back to
 # back and the first arm alternates by row (a ratio is honest only within a session). Short-context cells are expected
 # to tie: read the rung columns.
 #

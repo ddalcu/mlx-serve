@@ -81,7 +81,7 @@ fn shortlistChunkWidth(v: usize, m: usize) usize {
 /// full-row `mlx_argsort_axis` is a multi-block merge sort over the whole
 /// vocabulary — and so are `mlx_topk` and `mlx_argpartition`, which mlx routes to
 /// that same sort, so neither of those buys a shortlist.
-fn topRanksDescending(
+pub fn topRanksDescending(
     vals: *mlx.mlx_array,
     ids: *mlx.mlx_array,
     logits: mlx.mlx_array,
@@ -374,12 +374,16 @@ pub const PenaltyCounts = struct {
         self.counted = ids.len;
         if (ids.len > 0) self.last_id = ids[ids.len - 1];
         if (fresh.len == 0) return;
-        const idx = try a.alloc(i32, fresh.len);
-        defer a.free(idx);
-        const cv = try a.alloc(f32, fresh.len);
-        defer a.free(cv);
-        const sv = try a.alloc(f32, fresh.len);
-        defer a.free(sv);
+        // A decode step counts an id or a few: the three columns fit on the stack and map no page.
+        var backing: [32 * 3 * @sizeOf(f32)]u8 align(@alignOf(f32)) = undefined;
+        var scratch: std.heap.BufferFirstAllocator = .init(&backing, a);
+        const tmp = scratch.allocator();
+        const idx = try tmp.alloc(i32, fresh.len);
+        defer tmp.free(idx);
+        const cv = try tmp.alloc(f32, fresh.len);
+        defer tmp.free(cv);
+        const sv = try tmp.alloc(f32, fresh.len);
+        defer tmp.free(sv);
         var k: usize = 0;
         for (fresh) |id| if (id < vocab_size) {
             self.counts[id] += 1;
@@ -888,6 +892,7 @@ test "sampler ranks break ties by the lowest original index" {
 }
 
 test "applyTopP keeps the exact nucleus on a bf16 vocab row" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest; // the CPU's f32 mass drifts by tens of columns
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
     const v: usize = 248320;

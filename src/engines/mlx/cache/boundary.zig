@@ -17,6 +17,8 @@ pub fn id(prefix_key: u64, tokens: []const u32, media: []const MediaSpan, has_to
     }
     h.update(&.{ @intFromBool(has_tools), @intFromEnum(quant.scheme), quant.bits });
     h.update(std.mem.asBytes(&quant.group_size));
+    // Session tips name plain boundaries on disk: their ids stay as they are.
+    if (quant.variant != 0) h.update(std.mem.asBytes(&quant.variant));
     return h.final();
 }
 
@@ -36,5 +38,6 @@ test "boundary id: equal-length prompts under one key differ, and a key, a lengt
     try std.testing.expect(with_first != id(0, &.{ 1, 2, 3, 4 }, &moved, false, dense));
     try std.testing.expect(a != id(0, &.{ 1, 2, 3, 4 }, &.{}, true, dense));
     try std.testing.expect(a != id(0, &.{ 1, 2, 3, 4 }, &.{}, false, KVQuantConfig.affine(8)));
+    try std.testing.expect(a != id(0, &.{ 1, 2, 3, 4 }, &.{}, false, .{ .scheme = .off, .bits = 0, .group_size = 0, .variant = 9 }));
     try std.testing.expect(id(0, &.{ 1, 2, 3, 4 }, &.{}, false, KVQuantConfig.affine(4)) != id(0, &.{ 1, 2, 3, 4 }, &.{}, false, KVQuantConfig.affine(8)));
 }

@@ -38,6 +38,8 @@ enum DrafterGems {
     static let qwen38DFlash2Repo = "z-lab/Qwen3.8-27B-DFlash2"
     static let glmDFlash2Repo = "incoai/GLM-5.3-Flash-DFlash2"
     static let museAssistantRepo = "meta-models/Muse-Glimmer-30B-assistant"
+    /// Meta's DFlash2 assistant for the 1.5 trunk; the 1.0 assistant above drafts the 1.0 trunk.
+    static let muse15AssistantRepo = "meta-models/Muse-Glimmer-1.5-30B-assistant"
     /// Separate-repo DSpark drafters, by the base-name prefix of the model they draft for.
     static let dsparkRepos: [String: (repo: String, sizeGB: Double)] = [
         "lfm2.5-2.6b": ("LiquidAI/LFM2.5-2.6B-DSpark", 0.66),
@@ -69,6 +71,8 @@ enum DrafterGems {
             out.append(DrafterGem(kind: .packDrafter, repo: repoId, subfolder: packDrafterFolder, sizeGB: packGB))
         } else if base.contains("glm-5.3-flash") {
             out.append(DrafterGem(kind: .dflash2, repo: glmDFlash2Repo, subfolder: nil, sizeGB: 2.34))
+        } else if base.contains("muse-glimmer-1.5") {
+            out.append(DrafterGem(kind: .museAssistant, repo: muse15AssistantRepo, subfolder: nil, sizeGB: 5.54))
         } else if base.contains("muse-glimmer") {
             out.append(DrafterGem(kind: .museAssistant, repo: museAssistantRepo, subfolder: nil, sizeGB: 5.11))
         } else if let gem = dsparkRepos.first(where: { base.hasPrefix($0.key) })?.value {
@@ -131,6 +135,12 @@ struct SocketBadge: Equatable {
 }
 
 extension DrafterGems {
+    /// Match src/sdk/spec/dflash_contract.zig even when the sidecar declares its target's model_type.
+    static func hasDflashContract(_ root: [String: Any]) -> Bool {
+        let nested = root["dflash_config"] as? [String: Any]
+        return ["block_size", "mask_token_id", "target_layer_ids"].allSatisfy { nested?[$0] != nil || root[$0] != nil }
+    }
+
     /// The stone a drafter `config.json` declares, read like `dflash.zig`: the
     /// contract triple nested-first, a Markov head is DSpark, a selector or
     /// dynamic convs DFlash2; a Gemma assistant is the one non-DFlash drafter.
@@ -138,7 +148,7 @@ extension DrafterGems {
         if (root["model_type"] as? String)?.hasSuffix("_assistant") == true { return .ruby }
         let nested = root["dflash_config"] as? [String: Any] ?? [:]
         func get(_ k: String) -> Any? { nested[k] ?? root[k] }
-        guard get("block_size") != nil, get("mask_token_id") != nil, get("target_layer_ids") != nil else { return nil }
+        guard hasDflashContract(root) else { return nil }
         let archs = root["architectures"] as? [String] ?? []
         if root["markov_rank"] != nil || get("projector_type") as? String == "dspark" || archs.contains(where: { $0.contains("DSpark") }) {
             return .amethyst

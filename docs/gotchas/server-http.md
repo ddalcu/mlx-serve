@@ -34,6 +34,15 @@ never saw. Cause: the parser skipped any part whose `image_url` was not an objec
 too. Fix: `imageUrlOfPart` reads the object and string forms; any other shape is the named decode 400, on chat and
 embeddings. Guard: its unit test + `tests/test_api_edges.sh`.
 
+### Every image of a message came before its text
+
+Defect: with "Anna:", an image, "Bert:", an image, a question about Bert's image was answered about Anna's, on every
+vision model and every chat API. Cause: the parsers joined the text parts and attached the images beside them without a
+position, so the serializer put all images first. Fix: `ImageData.text_lines` counts the text lines ahead of an image,
+and both serializers cut the text there; lines, because control-token markers move byte offsets. Text the host puts in
+front of a message moves the count (`imagesAfter`). Guard: `media: an image keeps its place...` over every vision
+template, against jinja2.
+
 ### Only the latest turn's images reached the model
 Defect: pi reading pages 1-3 saw page 3 only (Flash invented a SKU, the 27B OCR'd the screenshots with tesseract);
 images in an Anthropic `tool_result` never reached the model. Cause: only the active turn's media was encoded, spliced
@@ -127,6 +136,13 @@ past `MAX_JSON_DEPTH` (4096). Guard: `jsonNestingDepth: brackets inside strings 
 
 ## Streams and sockets
 
+### An idle WebSocket can block a model unload
+
+An unconditional unload waited for a Responses socket's model reference. An HTTP caller held
+the permit while it waited for eviction, and the next socket turn needed that permit. Keep
+the ID chosen at upgrade, then acquire the permit and the model in that order on each turn.
+`tests/test_model_queue_ws.py` requires both HTTP calls and the next turn to finish on the same socket.
+
 ### Liveness is a property of the socket, not the generator
 Defect: a pi session lost two 5-minute `write` calls to undici's 300 s `bodyTimeout` (`TypeError: terminated`). Cause:
 the keepalive fired only while waiting for the first token; a buffered tool call wrote nothing for minutes. Fix:
@@ -164,6 +180,11 @@ first step; the whole job on a backend that never polls), and a job whose client
 encoded and wrote its result to nothing. Cause: the peer was probed only at the plugin's step boundaries. Fix: `plugin/http.zig` `handle` probes the
 peer before the job starts and again after `step`, before `encode`. Guard: `plugin arm: a job whose client left
 never runs from the queue…`, `tests/test_media_cancel_queued.sh`.
+
+### A decode loop that never polled
+Defect: a media job whose client left during its decode ran every remaining window, stage or block (Stable Audio 3,
+Kokoro's text windows, the sparse mesh decoder, LTX's two VAEs); the check after `step` only spared the encode. Fix:
+each loop calls `Progress.boundary` like the denoise loops. Guard: `…a client that left stops…` in those plugins.
 
 ### The streaming think gate was O(buffer) per token
 Defect: four full-buffer scans per token over an unclosed thought (48 µs/token at 113 KB, growing). Fix: `ThinkScan`
@@ -344,9 +365,10 @@ exit".
 
 ### The disk bill and the shard index (#274)
 Defect: unreferenced shards doubled a pack's bill; later a re-sharded Hub repo with a stale index failed
-`NoWeightFiles`. Fix: `indexShardSet` bills only named shards, and returns null (all shards count) when none it names
-exists. Guard: `modelDiskBytes bills only the shards the index names`, `loadWeights ignores an index that names no
-shard on disk`.
+`NoWeightFiles`, or `NoWeightSource` when a plugin's `keepsAny` read the empty owner map as "keeps nothing". Fix:
+`indexShardSet` bills only named shards, and returns null (all shards count) when none it names exists; `keepsAny` then
+says yes. Guard: `modelDiskBytes bills only the shards the index names`, `loadWeights ignores an index that names no
+shard on disk`, `a stale shard index cannot suppress resident weights`.
 
 ## Memory bills and admission
 
@@ -746,8 +768,8 @@ Guards: `an unloaded catalog row exposes the trained context`, `tests/test_gguf_
 ### MiniMax-H3 admitted a canvas it could not hold (#764)
 Defect: a 1536x672 x 124f run died in an uncatchable Metal OOM on its first step; every request printed the same peak.
 Fix: `h3RequestRows` x per-row bytes (+ the fast recipe's per-block attention cache) bills each request before any
-stage loads, prices the resident set too, and `handleVideoH3` refuses the staged plan by name; on CUDA the DiT bills
-to RAM. Guard: `h3 request bill`, `h3CanvasBill`.
+stage loads, prices the resident set too, and `handleVideoH3` refuses the staged plan by name; where weights page
+(`mlx.weightsPage`) the DiT bills to RAM. Guard: `h3 request bill`, `h3CanvasBill`.
 
 ### A loop-stop inside the thought ended the agent's turn
 Defect: Flash Next looping `?!?!` in its thought was cut with `stop` and no tool call; omp stopped. Fix:
@@ -946,3 +968,12 @@ answers 503 `warming` while it is held. A warm-up starts only while the server i
 with or without a request of its own: a server busy from the moment it was ready would answer `warming` for good.
 Guards: `/health answers warming while start-up work is owed...`, `a warm-up owed after the load holds the start-up
 count...`, `a warm-up the server never leaves idle gives way...`, the qwen4 n-gram warm test.
+
+### A bare `--prefix-cache-mem 10` was ten bytes, and the hot cache kept nothing
+
+Defect: an agent session re-read its whole context on every step (`cached_tokens` 0 on every request) because the app's
+cache field held `10`. Cause: `parseSizeArg` read a bare number as bytes, so the budget was 0.00 MB, below any one entry,
+and only a per-request `[hot-cache] skipped oversized entry` line said so. Fix: a bare number is GB (`10B` is bytes),
+through the one parser in `cli.zig` that `--prefix-cache-mem`, `--prefix-cache-disk` and `--max-resident-mem` share; a
+product past `u64` is `InvalidSize`, not a wrap. Guards: `parseSizeArg: a number without a unit is GB`, `parseSizeArg: a
+malformed or overflowing size is refused`.

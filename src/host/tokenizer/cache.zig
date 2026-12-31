@@ -17,6 +17,8 @@
 //!     - enable_thinking flag
 //!     - reasoning_effort string (dsv4 templates render it)
 //!     - chat_template_kwargs (model's, request's merged over them)
+//! A chat that grew by a turn misses that key: `start` then gives the ids of
+//! the longest equal start of an earlier chat's text, cut behind a special token.
 //! Image-bearing messages are intentionally excluded — the vision pipeline
 //! re-injects per-request token positions and any cache hit there would
 //! point at stale token IDs.
@@ -27,6 +29,7 @@
 
 const std = @import("std");
 const chat_mod = @import("../chat/chat.zig");
+const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 
 pub const TokenizeCache = struct {
     allocator: std.mem.Allocator,
@@ -45,7 +48,16 @@ pub const TokenizeCache = struct {
     pub const Entry = struct {
         key: u64,
         tokens: []u32,
+        /// The rendered chat and its borders; empty for an engine's own tokenizer.
+        text: []u8,
+        borders: []Tokenizer.Border,
         last_used: u64,
+
+        fn free(self: *Entry, allocator: std.mem.Allocator) void {
+            allocator.free(self.tokens);
+            allocator.free(self.text);
+            allocator.free(self.borders);
+        }
     };
 
     pub fn init(allocator: std.mem.Allocator, capacity: u32) TokenizeCache {
@@ -53,7 +65,7 @@ pub const TokenizeCache = struct {
     }
 
     pub fn deinit(self: *TokenizeCache) void {
-        for (self.entries.items) |*e| self.allocator.free(e.tokens);
+        for (self.entries.items) |*e| e.free(self.allocator);
         self.entries.deinit(self.allocator);
     }
 
@@ -126,10 +138,28 @@ pub const TokenizeCache = struct {
         return null;
     }
 
-    /// Insert `tokens` under `key`, evicting the LRU entry if at capacity.
-    /// The cache makes its own copy of `tokens` — caller retains ownership
-    /// of the input slice.
-    pub fn put(self: *TokenizeCache, io: std.Io, key: u64, tokens: []const u32) !void {
+    /// Fills the empty `out` with the ids and borders `text` shares with an entry, up to the last border whose
+    /// `reach` bytes behind it (`Tokenizer.borderReach`) are the same too. Leaves it empty when there is none.
+    pub fn start(self: *TokenizeCache, io: std.Io, allocator: std.mem.Allocator, text: []const u8, reach: usize, out: *Tokenizer.Encoded) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var best: []const Tokenizer.Border = &.{};
+        var tokens: []const u32 = &.{};
+        for (self.entries.items) |*e| {
+            const same = std.mem.findDiff(u8, e.text, text) orelse text.len;
+            var n = e.borders.len;
+            while (n > 0 and e.borders[n - 1].text + reach > same) n -= 1;
+            if (n == 0 or (best.len > 0 and best[best.len - 1].text >= e.borders[n - 1].text)) continue;
+            best = e.borders[0..n];
+            tokens = e.tokens[0..e.borders[n - 1].ids];
+        }
+        try out.ids.appendSlice(allocator, tokens);
+        try out.borders.appendSlice(allocator, best);
+    }
+
+    /// Insert a chat's text and `encoded` under `key`, evicting the LRU entry if
+    /// at capacity. The cache makes its own copies.
+    pub fn put(self: *TokenizeCache, io: std.Io, key: u64, text: []const u8, encoded: *const Tokenizer.Encoded) !void {
         if (self.capacity == 0) return;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -142,8 +172,14 @@ pub const TokenizeCache = struct {
                 return;
             }
         }
-        const owned = try self.allocator.dupe(u32, tokens);
+        const owned = try self.allocator.dupe(u32, encoded.ids.items);
         errdefer self.allocator.free(owned);
+        const owned_text = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(owned_text);
+        const borders = try self.allocator.dupe(Tokenizer.Border, encoded.borders.items);
+        errdefer self.allocator.free(borders);
+        self.counter += 1;
+        const entry: Entry = .{ .key = key, .tokens = owned, .text = owned_text, .borders = borders, .last_used = self.counter };
         if (self.entries.items.len >= self.capacity) {
             // Evict LRU. We always have ≥ 1 entry here because capacity ≥ 1.
             var lru_idx: usize = 0;
@@ -154,15 +190,9 @@ pub const TokenizeCache = struct {
                     lru_idx = i;
                 }
             }
-            self.allocator.free(self.entries.items[lru_idx].tokens);
-            self.entries.items[lru_idx] = .{ .key = key, .tokens = owned, .last_used = blk: {
-                self.counter += 1;
-                break :blk self.counter;
-            } };
-        } else {
-            self.counter += 1;
-            try self.entries.append(self.allocator, .{ .key = key, .tokens = owned, .last_used = self.counter });
-        }
+            self.entries.items[lru_idx].free(self.allocator);
+            self.entries.items[lru_idx] = entry;
+        } else try self.entries.append(self.allocator, entry);
     }
 };
 
@@ -252,14 +282,14 @@ test "TokenizeCache get/put + LRU eviction" {
 
     var c = TokenizeCache.init(std.testing.allocator, 2);
     defer c.deinit();
-    const a = [_]u32{ 1, 2, 3 };
-    const b = [_]u32{ 4, 5, 6 };
-    const cc = [_]u32{ 7, 8, 9 };
-    try c.put(io, 0xA, &a);
-    try c.put(io, 0xB, &b);
+    var a = [_]u32{ 1, 2, 3 };
+    var b = [_]u32{ 4, 5, 6 };
+    var cc = [_]u32{ 7, 8, 9 };
+    try c.put(io, 0xA, "", &.{ .ids = .fromOwnedSlice(&a) });
+    try c.put(io, 0xB, "", &.{ .ids = .fromOwnedSlice(&b) });
     // touch A so B is LRU
     if (try c.get(io, 0xA, std.testing.allocator)) |got| std.testing.allocator.free(got);
-    try c.put(io, 0xC, &cc);
+    try c.put(io, 0xC, "", &.{ .ids = .fromOwnedSlice(&cc) });
     // B evicted, A and C present
     try std.testing.expectEqual(@as(usize, 2), c.entries.items.len);
     const got_a = try c.get(io, 0xA, std.testing.allocator) orelse return error.TestExpectedHit;

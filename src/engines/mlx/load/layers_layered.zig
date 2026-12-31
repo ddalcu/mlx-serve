@@ -447,6 +447,12 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             } };
             {
                 const mw = &lw.mlp.moe;
+                const rows = mlx.getShape(mw.router_w)[0];
+                const usable = @min(mlx.getShape(mw.switch_gate_w)[0], config.num_experts);
+                if (rows > usable) {
+                    log.err("[load] {s}.layers.{d}.mlp.gate.weight scores {d} experts, the layer can use {d}\n", .{ prefix, li, rows, usable });
+                    return error.RouterRowsPastExperts;
+                }
                 try maybeTransposeForBf16(&mw.router_w, mw.router_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.switch_gate_w, mw.switch_gate_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.switch_up_w, mw.switch_up_s, &owned_bf16, allocator, s);
@@ -472,8 +478,10 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                         mw.shared_gate_vec = vec;
                     }
                 }
-                const Bk = moe_affine4.Bank;
-                mw.bank_views = try moe_affine4.bindViews(Bk{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bk{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bk{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, &owned_bf16, allocator, s);
+                if (config.stream_experts_override == null) {
+                    const Bk = moe_affine4.Bank;
+                    mw.bank_views = try moe_affine4.bindViews(Bk{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bk{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bk{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, &owned_bf16, allocator, s);
+                }
             }
         } else {
             lw.mlp = .{ .dense = .{

@@ -136,6 +136,15 @@ pub const HotCacheDigest = struct {
     fingerprint: u64,
     len: u32,
     kv_bytes: u64,
+    restorable_len: u32 = 0,
+    prefix_hash: u64 = 0,
+    variant: u64 = 0,
+    has_tools: bool = false,
+    quant: KVQuantConfig = .dense,
+    /// The cache the entry is in, compared only, never read.
+    cache: ?*const handles.HotPrefixCache = null,
+    /// When set, no entry: what this model's cache holds beyond what other models' work can count on.
+    rest_of: ?u64 = null,
 };
 
 /// One per server. Created by the engine (`mlx.start`), which spawns the GPU thread that drains these queues.
@@ -198,6 +207,7 @@ pub const Scheduler = struct {
     /// `--ane-prefill`, retained for cold loads (same class as `mtp_enabled`).
     ane_prefill: bool,
     ane: bool,
+    splash: bool = true,
     ane_slots: u32,
     ane_chunk_resolver: ?*const fn (*ModelConfig) u32,
     ane_headroom_resolver: ?*const fn (*const ModelConfig, u32) u64,
@@ -223,6 +233,7 @@ pub const Scheduler = struct {
     /// current model's cache (or null when the cache isn't applicable for
     /// the model, e.g. hybrid SSM archs).
     hot_prefix_cache: ?*handles.HotPrefixCache,
+    valkey_tier: ?*handles.ValkeyTier = null,
     /// Resident hot-cache bytes, published for the connection thread: `hot_prefix_cache` is
     /// inference-thread state, freed on every model switch, so the guard reads this number
     /// and never the pointer.
@@ -253,6 +264,8 @@ pub const Scheduler = struct {
     /// is charged its part before `finishSlot` records and publishes its decode time.
     decode_tick: ?io_util.Stopwatch = null,
     memory_pressure: PressureGauge = .{},
+    /// When `followCacheSettings` last looked at model-settings.json.
+    cache_settings_ms: i64 = 0,
     promise_ledger: PromiseLedger = .{},
     /// Inference thread only. Greater than 0 while a prefill started at a chunk boundary runs: it may
     /// tick decoders at its own boundaries but never admits.
@@ -318,6 +331,8 @@ pub const Scheduler = struct {
     /// A long gen stalls chat decode for its duration; accepted tradeoff
     /// (single GPU, gen is the user's foreground action).
     gen_queue: std.ArrayList(*GenRequest),
+    /// When a live job last ran (`io_util.nowMsMonotonic`): a prefill narrows while a live stream is active.
+    live_gen_ms: i64 = 0,
     /// Pending model-unload jobs. Conn threads post here via `unloadModel`
     /// after marking the entry `.evicting` + draining its refcount; the
     /// inference thread frees the mlx state (stream-bound, like cleanup).
@@ -482,4 +497,57 @@ test "memory pressure gauge: critical applies on its second reading, warning and
     try expectEqual(@as(?Move, .eased), g.observe(1, 62_000));
     try expectEqual(@as(u2, 0), g.level);
     try std.testing.expect(!g.settling());
+}
+
+test "unloading the last model that transcribes frees the idle aligner and diarizer it loaded" {
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const t = std.testing;
+    const io = t.io;
+    var reg = try ModelRegistry.init(t.allocator, io, null, 4, 0, null);
+    defer reg.deinit();
+    var asr_cfg = ModelConfig{};
+    asr_cfg.qwen_audio = .{};
+    var chat_cfg = ModelConfig{};
+    const ids = [_][]const u8{ "asr", "asr2", "chat", "aligner", "diarizer" };
+    const archs = [_][]const u8{ "qwen3_asr", "qwen3_asr", "qwen3", "qwen3_forced_aligner", "nemotron_diarization" };
+    var e: [ids.len]*LoadedModel = undefined;
+    for (ids, archs, &e) |id, arch, *slot| {
+        slot.* = try reg.registerStubWithArch(id, id, 10, arch);
+        if (std.mem.eql(u8, arch, "qwen3_asr")) slot.*.config = &asr_cfg;
+        if (std.mem.eql(u8, id, "chat")) slot.*.config = &chat_cfg;
+        reg.mutex.lockUncancelable(io);
+        reg.markReadyLocked(slot.*, 10);
+        reg.mutex.unlock(io);
+    }
+    // Stack configs: detach before the registry frees what it owns.
+    defer for (e) |m| {
+        m.config = null;
+    };
+    const asr, const asr2, const chat, const aligner, const diarizer = e;
+
+    var stub = try cpu_state.buildGgufStubCpuState(t.allocator, .llama, 0);
+    defer cpu_state.freeCpuState(t.allocator, &stub);
+    const sch = try mlx_engine.start(t.allocator, io, .{
+        .registry = reg,
+        .entry = chat,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .warmup_eager = false,
+    }, 1);
+    defer sch.deinit();
+
+    // Another ASR model still resident keeps them.
+    try sch.unloadModel(asr.id);
+    try t.expectEqual(model_registry_mod.LoadState.ready, aligner.state);
+    try t.expectEqual(model_registry_mod.LoadState.ready, diarizer.state);
+    // The last one frees them, except one a request still holds; a chat model never keeps them.
+    _ = diarizer.refcount.fetchAdd(1, .acq_rel);
+    try sch.unloadModel(asr2.id);
+    _ = diarizer.refcount.fetchSub(1, .acq_rel);
+    try t.expectEqual(model_registry_mod.LoadState.unloaded, aligner.state);
+    try t.expectEqual(model_registry_mod.LoadState.ready, diarizer.state);
+    try t.expectEqual(model_registry_mod.LoadState.ready, chat.state);
 }

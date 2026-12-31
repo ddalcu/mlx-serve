@@ -1,6 +1,16 @@
 import XCTest
 @testable import MLXCore
 
+@MainActor
+func waitUntil(_ timeout: TimeInterval, _ what: String,
+               _ condition: () -> Bool) async throws {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() {
+        if Date() > deadline { XCTFail("timed out waiting for \(what)"); return }
+        try await Task.sleep(nanoseconds: 50_000_000)
+    }
+}
+
 /// The Tools switch and Stop through the REAL turn engine, against a scripted
 /// OpenAI-compatible server. Opt-in (`MLX_SERVE_LIVE_TOOLS_GATE=1`) and only
 /// under a redirected home (`CFFIXED_USER_HOME`), because `AppState` reads and
@@ -33,7 +43,7 @@ final class ToolsToggleLiveTests: XCTestCase {
     // MARK: - Harness
 
     /// Replies in order: `["tool": name, "args": [...], "delay": s]` or `["content": text]`.
-    private func startServer(script: [[String: Any]]) throws -> UInt16 {
+    func startServer(script: [[String: Any]]) throws -> UInt16 {
         let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("fake-\(UUID().uuidString)")
         try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         let scriptPath = (dir as NSString).appendingPathComponent("script.json")
@@ -46,6 +56,7 @@ final class ToolsToggleLiveTests: XCTestCase {
         let out = Pipe()
         p.standardOutput = out
         try p.run()
+        server?.terminate()   // a test that starts twice owns only the last
         server = p
         let line = String(data: out.fileHandleForReading.availableData, encoding: .utf8) ?? ""
         return try XCTUnwrap(UInt16(line.trimmingCharacters(in: .whitespacesAndNewlines)), "fake server port: \(line)")
@@ -61,7 +72,7 @@ final class ToolsToggleLiveTests: XCTestCase {
         }
     }
 
-    private func makeSession(appState: AppState, dir: String) -> UUID {
+    func makeSession(appState: AppState, dir: String) -> UUID {
         var s = ChatSession(title: "tools gate")
         s.workingDirectory = dir
         appState.chatSessions.append(s)
@@ -74,21 +85,12 @@ final class ToolsToggleLiveTests: XCTestCase {
             autoApprove: false, workingDirectory: dir)))
     }
 
-    private func waitUntil(_ timeout: TimeInterval, _ what: String,
-                           _ condition: () -> Bool) async throws {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() {
-            if Date() > deadline { XCTFail("timed out waiting for \(what)"); return }
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-    }
-
-    private func toolOutputs(_ appState: AppState, _ id: UUID) -> [String] {
+    func toolOutputs(_ appState: AppState, _ id: UUID) -> [String] {
         let msgs = appState.chatSessions.first { $0.id == id }?.messages ?? []
         return msgs.filter { $0.toolCallId != nil }.map(\.content)
     }
 
-    private func workspace() throws -> (dir: String, victim: String) {
+    func workspace() throws -> (dir: String, victim: String) {
         let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("ws-\(UUID().uuidString)")
         let victim = (dir as NSString).appendingPathComponent("test-folder")
         try FileManager.default.createDirectory(atPath: victim, withIntermediateDirectories: true)
@@ -166,13 +168,36 @@ final class ToolsToggleLiveTests: XCTestCase {
         XCTAssertTrue(offered[3].isEmpty, "the resumed turn runs with Tools off: \(offered[3])")
     }
 
+    /// A quit or a crash between rounds keeps the calls already made: what they changed stays changed.
+    func testAToolRoundIsOnDiskBeforeTheNextReply() async throws {
+        let (dir, _) = try workspace()
+        let port = try startServer(script: [
+            ["tool": "shell", "args": ["command": "echo round-one"]],
+            ["content": "done", "delay": 3],
+        ])
+        let appState = AppState(startServerAtLaunch: false)
+        appState.server.port = port
+        appState.server.status = .running   // the fake answers in its place
+        let id = makeSession(appState: appState, dir: dir)
+
+        appState.chatEngine.runTurn(sessionId: id, userText: "say round-one", images: nil, videos: nil, audio: nil,
+                                    config: config(tools: true, mcp: false, dir: dir), approval: { _ in true })
+        try await waitUntil(20, "the second request") { requestCount() == 2 }
+
+        let disk = try ChatStore(path: ChatStore.defaultPath, legacyHistoryPath: nil, legacySidebar: nil).load()
+        let saved = disk.first { $0.id == id }?.messages ?? []
+        XCTAssertTrue(saved.contains { $0.toolCallId != nil && $0.content.contains("round-one") },
+                      "\(saved.map(\.content))")
+        appState.chatEngine.stop(sessionId: id)
+    }
+
     // MARK: - Stop
 
     private func messages(_ appState: AppState, _ id: UUID) -> [ChatMessage] {
         appState.chatSessions.first { $0.id == id }?.messages ?? []
     }
 
-    private func requestCount() -> Int {
+    func requestCount() -> Int {
         ((try? String(contentsOfFile: requestLog, encoding: .utf8)) ?? "").split(separator: "\n").count
     }
 

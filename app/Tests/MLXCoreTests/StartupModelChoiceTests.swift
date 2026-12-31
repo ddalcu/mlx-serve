@@ -236,18 +236,16 @@ final class StartupModelChoiceTests: XCTestCase {
 
     func testALaunchThatLoadsAModelMakesItTheChatPick() {
         XCTAssertEqual(StartupModelChoice.chatPickAfterLaunch(plan: .load(path: "/m/inkling"),
-                                                              lanChatModelId: nil, apple: false),
+                                                              lanChatModelId: nil),
                        "/m/inkling")
     }
 
     func testAHeadlessLaunchKeepsTheChatPick() {
-        XCTAssertNil(StartupModelChoice.chatPickAfterLaunch(plan: .headless, lanChatModelId: nil, apple: false))
+        XCTAssertNil(StartupModelChoice.chatPickAfterLaunch(plan: .headless, lanChatModelId: nil))
     }
 
     func testAChatAnsweredElsewhereKeepsItsPick() {
         XCTAssertNil(StartupModelChoice.chatPickAfterLaunch(plan: .load(path: "/m/inkling"),
-                                                            lanChatModelId: "qwen@studio", apple: false))
-        XCTAssertNil(StartupModelChoice.chatPickAfterLaunch(plan: .load(path: "/m/inkling"),
-                                                            lanChatModelId: nil, apple: true))
+                                                            lanChatModelId: "qwen@studio"))
     }
 }

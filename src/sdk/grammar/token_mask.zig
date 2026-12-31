@@ -9,7 +9,7 @@
 //! -----------
 //! A step probes only tokens whose first two bytes the grammar can accept
 //! (`by_first_single` / `by_first_multi` + `second_off` under `allowedBytes`),
-//! and inside a string body every quote-free token is admitted without a walk.
+//! and at scalar boundaries quote-free tokens with complete UTF-8 skip the walk.
 //! Probed buckets pack their token bytes contiguously into `probe_bytes` in
 //! walk order so probing streams linearly instead of chasing `bytes[id]`.
 //! The naive full-vocab walk cost up to a second per generated token on a 248k
@@ -24,7 +24,8 @@ pub const Grammar = grammar_mod.Grammar;
 /// Plain JSON-string token entry stored in `TokenBytes.string_plain` (SoA).
 pub const PlainToken = struct {
     id: u32,
-    len: u32,
+    /// Unicode scalars this complete UTF-8 token adds.
+    chars: u32,
 };
 
 /// Probed token entry stored in `TokenBytes.string_other` and
@@ -57,11 +58,11 @@ pub const TokenBytes = struct {
     /// `by_first_multi[b]` slice `second_off[b][c]..second_off[b][c + 1]` is the
     /// run of multi-byte tokens with second byte `c` inside bucket `b`.
     second_off: [256][SECOND_BYTES + 1]u32,
-    /// Probe-able tokens legal anywhere in a JSON string body: no quote,
-    /// backslash or control byte, stored in a SoA layout with precomputed byte lengths.
+    /// Complete UTF-8 tokens without quotes, backslashes or controls,
+    /// indexed with precomputed scalar counts.
     string_plain: std.MultiArrayList(PlainToken).Slice,
-    /// Maximum `len` across all entries in `string_plain` (0 when empty).
-    max_plain_len: u32,
+    /// Maximum `chars` across all entries in `string_plain` (0 when empty).
+    max_plain_chars: u32,
     /// The remaining probe-able tokens, walked individually inside a string,
     /// stored in a SoA layout indexing into `probe_bytes`.
     string_other: std.MultiArrayList(ProbeToken).Slice,
@@ -77,7 +78,7 @@ pub const TokenBytes = struct {
             .by_first_multi = @splat(.empty),
             .second_off = @splat(@splat(0)),
             .string_plain = .empty,
-            .max_plain_len = 0,
+            .max_plain_chars = 0,
             .string_other = .empty,
             .arena = arena,
         };
@@ -132,7 +133,7 @@ pub const TokenBytes = struct {
         if (n_other > 0) try other.setCapacity(a, n_other);
 
         var single_fill: [256]usize = @splat(0);
-        var max_plain_len: u32 = 0;
+        var max_plain_chars: u32 = 0;
         var probe_cursor: u32 = 0;
 
         for (bytes, 0..) |maybe, id| {
@@ -150,10 +151,10 @@ pub const TokenBytes = struct {
                 multi_lists[first_byte].items(.id)[pos] = id32;
             }
             if (isStringPlain(b)) {
-                const tok_len = std.math.cast(u32, b.len) orelse return error.OutOfMemory;
-                std.debug.assert(tok_len > 0);
-                plain.appendAssumeCapacity(.{ .id = id32, .len = tok_len });
-                if (tok_len > max_plain_len) max_plain_len = tok_len;
+                var chars: u32 = 0;
+                for (b) |c| chars += @intFromBool(c & 0xC0 != 0x80);
+                plain.appendAssumeCapacity(.{ .id = id32, .chars = chars });
+                if (chars > max_plain_chars) max_plain_chars = chars;
             } else {
                 const tok_len: u32 = @intCast(b.len);
                 @memcpy(probe_buf[probe_cursor..][0..b.len], b);
@@ -184,7 +185,7 @@ pub const TokenBytes = struct {
 
         self.probe_bytes = probe_buf;
         self.string_plain = plain.slice();
-        self.max_plain_len = max_plain_len;
+        self.max_plain_chars = max_plain_chars;
         self.string_other = other.slice();
         return self;
     }
@@ -205,7 +206,7 @@ fn probeable(maybe: ?[]const u8, id: usize, eos_id: ?u32) ?[]const u8 {
 
 fn isStringPlain(b: []const u8) bool {
     for (b) |c| if (c == '"' or c == '\\' or c < 0x20) return false;
-    return true;
+    return std.unicode.utf8ValidateSlice(b);
 }
 
 pub const BuildError = error{OutOfMemory};
@@ -305,13 +306,13 @@ pub fn buildMask(
     var probed: u32 = 0;
     if (grammar.stringBodyRoom()) |room| {
         const ids = token_bytes.string_plain.items(.id);
-        if (room >= token_bytes.max_plain_len) {
+        if (room >= token_bytes.max_plain_chars) {
             for (ids) |id| mask[id] = true;
             count += @intCast(ids.len);
         } else if (room > 0) {
-            const lens = token_bytes.string_plain.items(.len);
-            for (ids, lens) |id, tok_len| {
-                const ok = tok_len <= room;
+            const chars = token_bytes.string_plain.items(.chars);
+            for (ids, chars) |id, n| {
+                const ok = n <= room;
                 mask[id] = ok;
                 count += @intFromBool(ok);
             }
@@ -627,7 +628,7 @@ test "buildMask: a step walks only tokens that can start in the current state" {
 test "TokenBytes SoA layout and bounded/unbounded/edge-bucket parity with bruteMask" {
     const a = testing.allocator;
 
-    // 1. Verify probe_bytes layout, second_off monotonicity, and max_plain_len on syntheticVocab.
+    // 1. Verify probe_bytes layout, second_off monotonicity, and max_plain_chars on syntheticVocab.
     {
         var arena = std.heap.ArenaAllocator.init(a);
         const vocab = try syntheticVocab(arena.allocator());
@@ -635,11 +636,13 @@ test "TokenBytes SoA layout and bounded/unbounded/edge-bucket parity with bruteM
         defer tb.deinit();
 
         var expected_max: u32 = 0;
-        for (tb.string_plain.items(.id), tb.string_plain.items(.len)) |id, len| {
-            try testing.expectEqual(@as(u32, @intCast(tb.bytes[id].?.len)), len);
-            expected_max = @max(expected_max, len);
+        for (tb.string_plain.items(.id), tb.string_plain.items(.chars)) |id, chars| {
+            var n: u32 = 0;
+            for (tb.bytes[id].?) |c| n += @intFromBool(c & 0xC0 != 0x80);
+            try testing.expectEqual(n, chars);
+            expected_max = @max(expected_max, chars);
         }
-        try testing.expectEqual(expected_max, tb.max_plain_len);
+        try testing.expectEqual(expected_max, tb.max_plain_chars);
 
         var cursor: u32 = 0;
         for (tb.string_other.items(.id), tb.string_other.items(.off), tb.string_other.items(.len)) |id, off, len| {
@@ -661,12 +664,12 @@ test "TokenBytes SoA layout and bounded/unbounded/edge-bucket parity with bruteM
         }
         try testing.expectEqual(tb.probe_bytes.len, @as(usize, cursor));
 
-        // 2. Bounded maxLength room crossing max_plain_len boundary matches bruteMask.
+        // 2. Bounded maxLength room crossing max_plain_chars boundary matches bruteMask.
         const fast = try a.alloc(bool, vocab.len);
         defer a.free(fast);
         const brute = try a.alloc(bool, vocab.len);
         defer a.free(brute);
-        for ([_]u32{ 1, 2, tb.max_plain_len, tb.max_plain_len + 2 }) |max_len| {
+        for ([_]u32{ 1, 2, tb.max_plain_chars, tb.max_plain_chars + 2 }) |max_len| {
             var buf: [64]u8 = undefined;
             const src = try std.fmt.bufPrint(&buf, "{{\"type\":\"string\",\"maxLength\":{d}}}", .{max_len});
             var schema = try parseSchema(a, src);
@@ -705,5 +708,77 @@ test "TokenBytes SoA layout and bounded/unbounded/edge-bucket parity with bruteM
             try testing.expectEqualSlices(bool, &brute, &fast);
             try testing.expect(try g.acceptByte(byte));
         }
+    }
+}
+
+test "buildMask: maxLength counts characters, a byte-split one included" {
+    var schema = try parseSchema(testing.allocator, "{\"type\":\"string\",\"maxLength\":3}");
+    defer schema.deinit();
+    var g = try Grammar.init(testing.allocator, &schema);
+    defer g.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    const a = arena.allocator();
+    // 0 "ab" + a lead byte, 1 the rest of that character, 2 a quote, 3 three characters, 4 "x", 5 EOS
+    const vocab = [_]?[]const u8{
+        try a.dupe(u8, "ab\xe6"),
+        try a.dupe(u8, "\x97\xa5"),
+        try a.dupe(u8, "\""),
+        try a.dupe(u8, "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"),
+        try a.dupe(u8, "x"),
+        try a.dupe(u8, "</s>"),
+    };
+    var tb = try TokenBytes.init(arena, &vocab, 5);
+    defer tb.deinit();
+    var mask: [vocab.len]bool = undefined;
+    _ = try g.acceptByte('"');
+    _ = try buildMask(&g, &tb, &mask);
+    try testing.expect(mask[3]);
+    for ("ab\xe6") |b| try testing.expect(try g.acceptByte(b));
+    _ = try buildMask(&g, &tb, &mask);
+    try testing.expectEqualSlices(bool, &.{ false, true, false, false, false, false }, &mask);
+    // The third character is complete: only the quote is left, a stray continuation byte included.
+    for ("\x97\xa5") |b| try testing.expect(try g.acceptByte(b));
+    _ = try buildMask(&g, &tb, &mask);
+    try testing.expectEqualSlices(bool, &.{ false, false, true, false, false, false }, &mask);
+}
+
+test "buildMask: raw and escaped scalar tokens respect length and split boundaries" {
+    const a = testing.allocator;
+    var schema = try parseSchema(a, "{\"type\":[\"null\",\"string\"],\"minLength\":1,\"maxLength\":1}");
+    defer schema.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    const pieces = [_]?[]const u8{
+        "x",
+        "😀",
+        "\\uD83D\\uDE00",
+        "\\uD83D",
+        "\\uDE00",
+        "\"",
+        "\xf0",
+        "\x9f\x98\x80",
+        "\xed\xa0\x80",
+        "\\uD83D\\n",
+        "\\n",
+        "x\xf0",
+    };
+    const vocab = try arena.allocator().dupe(?[]const u8, &pieces);
+    var tb = try TokenBytes.init(arena, vocab, null);
+    defer tb.deinit();
+
+    for ([_]struct { prefix: []const u8, expected: [pieces.len]bool }{
+        .{ .prefix = "\"", .expected = .{ true, true, true, true, false, false, true, false, false, false, true, false } },
+        .{ .prefix = "\"\xf0", .expected = .{ false, false, false, false, false, false, false, true, false, false, false, false } },
+        .{ .prefix = "\"\\uD83D", .expected = .{ false, false, false, false, true, false, false, false, false, false, false, false } },
+        .{ .prefix = "\"\\uD83D\\uDE00", .expected = .{ false, false, false, false, false, true, false, false, false, false, false, false } },
+    }) |case| {
+        var g = try Grammar.init(a, &schema);
+        defer g.deinit();
+        for (case.prefix) |byte| try testing.expect(try g.acceptByte(byte));
+        var fast: [pieces.len]bool = undefined;
+        var brute: [pieces.len]bool = undefined;
+        _ = try buildMask(&g, &tb, &fast);
+        try bruteMask(&g, &tb, &brute);
+        try testing.expectEqualSlices(bool, &case.expected, &brute);
+        try testing.expectEqualSlices(bool, &case.expected, &fast);
     }
 }

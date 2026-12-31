@@ -65,7 +65,7 @@ side-by-side real Buttons, no gesture on the container.
 
 ### A legacy `.alert(item:)` on an ancestor shadows a descendant's alert
 Defect: the close confirmation never appeared though its binding was set. Cause: legacy alerts on an ancestor swallow
-a descendant's. Fix: one presentation path per window. Guard: `testSandboxWindowHasExactlyOneAlertPresentationPath`.
+a descendant's. Fix: one presentation path per window.
 
 ## Engines, tasks, voice
 
@@ -127,8 +127,9 @@ is staged and checked by every packager.
 Defect: (design traps) only the VM-owning process can open vsock, so TUIs ride dropbear baked into the image over a
 dedicated forwarder. Without a devpts mount every PTY session dies while tty-less ssh works; the general forwarder
 must skip port 22; the guest reaches the host via the per-boot NAT gateway (configs sed'd at boot, with the real API
-key: guest traffic is not loopback); every re-pull changes dropbear's host key at the same port, so known_hosts is
-app-owned and reset per boot.
+key: a `0.0.0.0` server sees a non-loopback peer; a server bound to this Mac only is reached through
+`SandboxHostRelay`); every re-pull changes dropbear's host key at the same port, so known_hosts is app-owned and
+reset per boot.
 
 ### Sandbox terminals: an unmount is a SIGTERM; configure agents from their save path
 Defect: switching to the Activity tab killed a live pi session; hermes ignored a config written from its docs. Cause:
@@ -309,7 +310,10 @@ last announcement scoped to the chat; ⌃ shortcuts steal keys from embedded ter
 ### One checkbox started a server and loaded 26 GB (#214)
 Defect: "Auto-start on launch" loaded the selected checkpoint at every login and made it the registry default. Fix:
 `StartupModelChoice.launch` (`.doNothing`/`.headless`/`.load`): auto-start alone is headless; "Load a model at start"
-is a separate opt-in with its own mode key. Guard: `StartupModelChoiceTests`.
+is a separate opt-in with its own mode key. A later library refresh could still load a replacement when the
+saved pick disappeared, because selection repair ran the same observer as a manual switch. Persist the repair
+without switching the server, and never retry a failed switch against a different pick.
+Guards: `StartupModelChoiceTests`, `ModelSelectionReconcileTests`.
 
 ### The transcript rendered blank until the mouse moved
 Defect: after a chat switch or a large height change the transcript showed white space and filled in from the bottom
@@ -460,15 +464,6 @@ encoder returned no decoder configuration." Cause: `encode-video.ts` configured 
 when it drops every frame, no chunk carries the `decoderConfig`. Fix: the default `quality` mode, which drops none.
 Guard: `openShotEncoder` "keeps every frame…" in `app-web/test/shot-encoder.test.ts`.
 
-## Burned-in captions came out white, or a fifth too bright (2026-11-19)
-
-Defect: the Templates captioner returned a solid white video for a 256x448 test clip, and on a real 544x960 H3 clip
-every frame came out about 19% brighter than the source. Cause: `AVVideoCompositionCoreAnimationTool` renders
-canvases of 320x576 and below as white, and composites an untagged clip in a different colour space (tagging the
-composition Rec. 709 did not change it). Fix: `CaptionBurner` composites the caption images per frame in
-`videoComposition(with:applyingCIFiltersWithHandler:)`, which keeps the source's colours at every size. Guard:
-`CaptionBurnerTests.testBurnDrawsTheCaptionAndKeepsTheAudio` measures the frame outside the caption against the source.
-
 ## The sandbox guest lost files whose names differ only in case (#1409)
 
 Hermes failed to install in the Agent Sandbox: `Too many levels of symbolic links` on
@@ -479,3 +474,28 @@ ncurses stores those trees as `4e/` and `6e/` for this reason). Fix: the rootfs 
 bundle the app mounts hidden at `~/.mlx-serve/sandbox/rootfs` (`CaseSensitiveVolume`); an existing guest moves onto it
 once, Reset detaches it before deleting. Guard: `CaseSensitiveVolumeTests` (the same tree fails on the host disk and
 holds on the volume).
+
+## The model picker drew the wrong models after a search (2026-12-18)
+Defect: typing "chonk" in the ⌘L picker listed DeepSeek and Qwen rows and hid NemoChonk packs, while the row count was
+right. Cause: each row carried `.id(entry.index)` for `scrollTo` beside `ForEach(id: \.row.id)`; the lazy stack kept the
+views it had built for indexes 0-3 of the unfiltered list and drew them for the filtered rows at those indexes. Fix:
+the row's tag is its only identity and `scrollTo` takes the tag. Guard: a `!.id(entry.index)` pin in
+`scripts/lint_pins.txt`.
+
+## ⌘R, ⌘V and Return acted on a chat that was not on screen (2026-12-27)
+Defect: after switching chats, ⌘R regenerated the previous one and a pasted folder was attached to the first chat the
+window had shown; Return on a failed terminal row retried another row. Cause: the views are reused, a
+`.keyboardShortcut` button keeps the action it was last enabled with, and an `NSEvent` monitor added in `onAppear`
+keeps that `self`, so both held an old `sessionId`. Fix: `.id` the button by its input and register the monitor again
+on each switch. Guards: `AgentApprovalLiveTests` (opt-in, needs a real window).
+
+## Reply text and file bodies went missing from a stream
+Defect: parts of a reply, or of a tool call's arguments, were silently missing. Cause: `bytes.lines` also splits on
+U+2028, U+2029 and U+0085, which the server's JSON carries raw, so a `data:` line broke in two and neither half
+parsed. Fix: `bytes.sseLines` ends a line at LF or CRLF only. Guard: `SSELinesTests`.
+
+## A stuck web page hung the agent turn past its timeouts, and Stop
+Defect: a page that never answered hung the turn; the 25 s and 30 s timeouts never fired and Stop did nothing. Cause:
+each raced a continuation child against a timer in a task group, and a group returns only once every child has. Fix:
+`firstResult(within:orTimeout:of:)` returns on the first of the result, the deadline and a cancel. Guard:
+`BrowserPublishedStateTests.testStopReturnsFromAPageThatNeverAnswers`.

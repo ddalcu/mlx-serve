@@ -26,6 +26,7 @@ const dflash_policy = @import("../spec/dflash/policy.zig");
 const group_cost = @import("../spec/mtp_group_cost.zig");
 const group_planner = @import("../spec/mtp_group_planner.zig");
 const ane_mod = @import("../../../sdk/ane/offload.zig");
+const finish_mod = @import("../finish.zig");
 const recall_mod = @import("../spec/recall.zig");
 
 const Transformer = transformer_mod.Transformer;
@@ -182,6 +183,9 @@ pub const Generator = struct {
     /// chokepoint when the request samples (temp ≥ 0.01, top_k ≠ 1) and the
     /// stochastic arm isn't env-killed; meaningless unless `dspark_enabled`.
     dspark_stochastic: bool = false,
+    /// A DSpark round's stop ids when it must leave more than the eos ids pending (`dsparkStopIds`). Null =
+    /// `eos_token_ids`.
+    dspark_stops: ?[]u32 = null,
     /// The stochastic arm's typical pair (`dspark.Rule.typical`, LOSSY: the request's `mtp_acceptance`, or a served
     /// drafter's `default_typical`), null for the exact rule. Copied drafts keep the exact rule whatever it is
     /// (`dspark.draftRule`).
@@ -268,7 +272,8 @@ pub const Generator = struct {
     dflash_copy_misses: u8 = 0,
     dflash_copy_silent: u8 = 0,
     /// Emitted tokens past the KV cache: the last one, when the budget ended on
-    /// a token the previous verify already decided. Commits key on the rest.
+    /// a token the previous verify already decided, or when a constrained row of a
+    /// batched tick sampled it (its next step forwards it). Commits key on the rest.
     unforwarded_tail: u32 = 0,
     /// A plain pipelined step forwards the stop token and one lookahead before it sees the stop,
     /// and recurrent state cannot be rewound: the state at the last two such steps, shared by
@@ -589,7 +594,7 @@ pub const Generator = struct {
         self.completion_tokens += n;
         self.step += n;
         if (shouldClearAllocatorCache(self.step, self.last_cache_clear_step, CACHE_CLEAR_INTERVAL)) {
-            _ = mlx.mlx_clear_cache();
+            if (!finish_mod.keepsWarmPool(self.xfm)) _ = mlx.mlx_clear_cache();
             self.last_cache_clear_step = self.step;
         }
     }
@@ -663,6 +668,7 @@ pub const Generator = struct {
             _ = mlx.mlx_array_free(self.last_hidden);
             self.has_last_hidden = false;
         }
+        if (self.dspark_stops) |st| allocator.free(st);
         if (self.speech) |st| {
             st.deinit();
             st.a.destroy(st);
@@ -770,12 +776,14 @@ pub const Generator = struct {
     pub const drainPipelineForBatch = @import("pipeline.zig").drainPipelineForBatch;
     pub const noteSampleDraw = @import("pipeline.zig").noteSampleDraw;
     pub const sampleLazy = @import("pipeline.zig").sampleLazy;
+    pub const penalizedLogits = @import("pipeline.zig").penalizedLogits;
     pub const upcomingToken = @import("pipeline.zig").upcomingToken;
     pub const resolvePendingToken = @import("pipeline.zig").resolvePendingToken;
     const DrainResult = @import("pipeline.zig").DrainResult;
     pub const drainPipelineForSpec = @import("pipeline.zig").drainPipelineForSpec;
     pub const ForcedCommit = @import("pipeline.zig").ForcedCommit;
     pub const commitForcedTokens = @import("pipeline.zig").commitForcedTokens;
+    pub const seedPendingLogits = @import("pipeline.zig").seedPendingLogits;
     pub const PldStepResult = @import("../spec/pld.zig").PldStepResult;
     pub const nextDspark = @import("../spec/dspark.zig").nextDspark;
     pub const dsparkCopyStep = @import("../spec/dspark.zig").dsparkCopyStep;
@@ -810,6 +818,7 @@ pub const Generator = struct {
     pub const dflashFlushPending = @import("../spec/dflash.zig").dflashFlushPending;
     pub const dflashContextLen = @import("../spec/dflash.zig").dflashContextLen;
     pub const dflashSettle = @import("../spec/dflash.zig").dflashSettle;
+    pub const rearmDflashAfterCompany = @import("../spec/dflash.zig").rearmDflashAfterCompany;
     pub const dflashRecordDrafted = @import("../spec/dflash.zig").dflashRecordDrafted;
     pub const dflashMtpFallbackActive = @import("../spec/dflash.zig").dflashMtpFallbackActive;
     pub const dflashDrainMtpToDflash = @import("../spec/dflash.zig").dflashDrainMtpToDflash;
@@ -825,6 +834,7 @@ pub const Generator = struct {
     const dflashTreeNodes = @import("../spec/dflash_tree.zig").dflashTreeNodes;
     pub const dflashTreeRound = @import("../spec/dflash_tree.zig").dflashTreeRound;
     pub const yieldSpecToCompany = @import("../spec/gates.zig").yieldSpecToCompany;
+    pub const rearmDsparkAfterCompany = @import("../spec/gates.zig").rearmDsparkAfterCompany;
     pub const checkDflashRuntimeGate = @import("../spec/gates.zig").checkDflashRuntimeGate;
     pub const checkDrafterRuntimeGate = @import("../spec/gates.zig").checkDrafterRuntimeGate;
     pub const MtpHistStash = @import("../spec/mtp/chain.zig").MtpHistStash;
@@ -889,6 +899,8 @@ pub const Generator = struct {
     pub const mtpGroupPreDraft = @import("../spec/mtp/serial.zig").mtpGroupPreDraft;
     pub const mtpSerialMayResume = @import("../spec/mtp/serial.zig").mtpSerialMayResume;
     pub const mtpResumeAfterForced = @import("../spec/mtp/serial.zig").mtpResumeAfterForced;
+    pub const mtpSpanJoinsHistory = @import("../spec/mtp/serial.zig").mtpSpanJoinsHistory;
+    pub const mtpJoinHistory = @import("../spec/mtp/serial.zig").mtpJoinHistory;
     pub const mtpDetachHead = @import("../spec/mtp/serial.zig").mtpDetachHead;
     pub const mtpApplyStash = @import("../spec/mtp/serial.zig").mtpApplyStash;
     const mtpSerialOneToken = @import("../spec/mtp/serial.zig").mtpSerialOneToken;
@@ -1090,6 +1102,12 @@ pub const Generator = struct {
     pub const nextChoiceStep = @import("step.zig").nextChoiceStep;
     pub const nextConstrained = @import("step.zig").nextConstrained;
     pub const nextConstrainedToken = @import("step.zig").nextConstrainedToken;
+    pub const constrainedMask = @import("step.zig").constrainedMask;
+    pub const acceptConstrained = @import("step.zig").acceptConstrained;
+    pub const constrainedRowLogits = @import("step.zig").constrainedRowLogits;
+    pub const commitConstrainedRow = @import("step.zig").commitConstrainedRow;
+    pub const drainConstrainedForBatch = @import("step.zig").drainConstrainedForBatch;
+    pub const forwardOwed = @import("step.zig").forwardOwed;
     pub const checkStop = @import("step.zig").checkStop;
     pub const startAsyncForward = @import("step.zig").startAsyncForward;
 
@@ -1130,6 +1148,26 @@ pub const Generator = struct {
         return tb.phaseChangeIndex(pending, drafts);
     }
 
+    /// A DSpark round's stop ids: the eos ids, plus what else it must leave pending (`dsparkStopIds`).
+    pub fn dsparkStops(self: *const Generator) []const u32 {
+        return self.dspark_stops orelse self.eos_token_ids;
+    }
+
+    /// Where every speculative round after `t1` stops keeping drafts: the first that flips a split thinking
+    /// temperature or opens a tool call under a name window. That draft stays pending, so what follows it is
+    /// sampled by the rules it switches on.
+    pub fn draftCut(self: *const Generator, t1: u32, drafts: []const u32) ?usize {
+        const end = self.thinkingTempBoundary(t1, drafts);
+        return self.toolOpenerCut(drafts[0 .. end orelse drafts.len]) orelse end;
+    }
+
+    /// The first of a round's accepted drafts that opens a tool call under a name window: the round stops there
+    /// with the opener pending, so the window samples what follows it (`toolNameTick`).
+    pub fn toolOpenerCut(self: *const Generator, drafts: []const u32) ?usize {
+        const w = self.sampling.tool_window orelse return null;
+        return std.mem.indexOfScalar(u32, drafts, w.opener_id);
+    }
+
     /// Whether `pending` flips `in_think` under an active split thinking temperature.
     pub fn thinkingTempChangesOn(self: *const Generator, pending: u32) bool {
         const tt = self.sampling.thinking_temperature orelse return false;
@@ -1165,6 +1203,13 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
     gen.syncThinkingTemperature();
     try testing.expectApproxEqAbs(@as(f32, 0.9), gen.sampling.temperature, 1e-6);
     try testing.expectEqual(@as(?usize, 1), gen.thinkingTempBoundary(5, &.{ 6, CLOSE, 7, 8 }));
+    // A round stops at whichever comes first, the closer or a tool-call opener.
+    var window: @import("../../../sdk/request/name_window.zig").NameWindow = .{ .opener_id = 7, .nodes = &.{}, .token_bytes = undefined, .mask = &.{} };
+    gen.sampling.tool_window = &window;
+    try testing.expectEqual(@as(?usize, 1), gen.draftCut(5, &.{ 6, CLOSE, 7, 8 }));
+    try testing.expectEqual(@as(?usize, 0), gen.draftCut(5, &.{ 7, CLOSE, 8 }));
+    try testing.expectEqual(@as(?usize, null), gen.draftCut(5, &.{ 6, 8 }));
+    gen.sampling.tool_window = null;
     try testing.expect(!gen.thinkingTempChangesOn(5));
     try testing.expect(gen.thinkingTempChangesOn(CLOSE));
 

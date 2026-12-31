@@ -1,8 +1,9 @@
 # moss_image — MOSS-Image (OpenMOSS-Team/MOSS-Image-SFT / -Base, Apache-2.0)
 
 Text to image: Qwen3.5-9B encoder (final hidden state, no head), 5B single-stream DiT (dim 3072, 24 heads, 42
-layers), FLUX.2's small VAE decoder in f32. Port of the release's `pipeline_moss_image.py`; detail in
-`docs/reference.md` "MOSS-Image".
+layers), FLUX.2's small VAE decoder in f32. Port of the release's `pipeline_moss_image.py`. A prompt is
+prose, a tag list or a layout JSON (`summary` + `items` with `abs_centralized` `yxyx` boxes); the app's Enhance writes
+that JSON (`MossLayout`, a port of the authors' `compile_prompt.py`).
 
 ## Files
 
@@ -25,7 +26,9 @@ layers), FLUX.2's small VAE decoder in f32. Port of the release's `pipeline_moss
 - Text to image only: an `image` (variation) or `mode:"edit"` is a named 400 (`caps` declares neither).
 - The VAE runs in f32; each up block's graph is released BEFORE its eval (holding it pinned every full-resolution
   intermediate: 25.5 GiB at 1024²).
-- `--w8a8` leaves this DiT packed (the loaders do not convert it; `converts = false` in the bill).
+- `--w8a8` leaves this DiT packed (the loaders do not convert it; `converts = false` in the bill). With FP8 tensor cores
+  (`config.fp8`, LOSSY, `--no-w8a8` off) the block linears load as MXFP8 and a block runs FP8 end to end (`blockFp8`); a
+  linear with an adapter sends its block to the op chain.
 - Bill: weights + `genTransientBytes(1024, 1024)` at load; the job refuses by name a canvas whose transient
   (`genTransientBytes(w, h)`: 1.5 MiB per latent token, at least a full prompt's 3 GiB) is past live headroom.
 

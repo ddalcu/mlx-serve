@@ -46,16 +46,40 @@ fn moeVerifyRowsEnabled() bool {
     return moe_verify_rows_override orelse true;
 }
 
-/// The CUDA fused MoE decode's format for these banks, or null where it declines: one fp mode on
-/// every bank, at most 16 rows, plain SiLU, and no per-expert bias, up scale or clamp.
-pub fn moeCudaFormat(rows: c_int, gate: QuantMode, up: QuantMode, down: QuantMode, silu: bool, has_bias: bool, has_up_scale: bool, clamped: bool) ?@import("moe_cuda.zig").Format {
-    if (rows < 1 or rows > 16 or !silu or has_bias or has_up_scale or clamped) return null;
-    if (gate != up or gate != down) return null;
-    return switch (gate) {
+const QuantParams = @import("../../quant/params.zig").QuantParams;
+const cuda = @import("moe_cuda.zig");
+
+fn declineFormat(q: QuantParams, comptime reason: []const u8) ?cuda.Format {
+    const Once = struct {
+        const message = "[moe] CUDA fused decode declined {s} {d}-bit g{d}: " ++ reason ++ "\n";
+        var groups: std.EnumArray(QuantMode, [9]?u32) = .initFill(@splat(null));
+    };
+    const group = &Once.groups.getPtr(q.mode)[@min(q.bits, 8)];
+    if (group.* != q.group_size) {
+        group.* = q.group_size;
+        log.info(Once.message, .{ @tagName(q.mode), q.bits, q.group_size });
+    }
+    return null;
+}
+
+/// Projection biases are separate from affine quantization offsets, which are part of the bank.
+pub fn moeCudaFormat(rows: c_int, gate: QuantParams, up: QuantParams, down: QuantParams, silu: bool, has_bias: bool, has_up_scale: bool, clamped: bool) ?cuda.Format {
+    if (rows < 1 or rows > 16) return null;
+    if (!silu or has_bias or has_up_scale or clamped) return declineFormat(gate, "requires plain SwiGLU without expert bias or up scale");
+    for ([_]QuantParams{ up, down }) |q| {
+        if (q.mode != gate.mode) return declineFormat(q, "mixed expert formats");
+    }
+    return switch (gate.mode) {
         .nvfp4 => .nvfp4,
         .mxfp4 => .mxfp4,
         .mxfp8 => .mxfp8,
-        else => null,
+        .affine => blk: {
+            for ([_]QuantParams{ gate, up, down }) |q| {
+                if (!cuda.affineWidth(q.bits, q.group_size)) return declineFormat(q, "requires 4-bit groups of 32, 64 or 128");
+            }
+            break :blk .affine4;
+        },
+        .gguf => declineFormat(gate, "raw GGUF blocks"),
     };
 }
 
@@ -222,6 +246,7 @@ test "moe decode dispatch: single-slot verify widths take the rows arm when enab
 }
 
 test "gatherQmvGateUpRows accepts N=8 K=10" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     moe_rows_fused_override = true;
     defer moe_rows_fused_override = null;
@@ -267,6 +292,7 @@ test "gatherQmvGateUpRows accepts N=8 K=10" {
 }
 
 test "moe rows fused: N=1 is byte-identical to the single-row kernel" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x51F0);
     const rnd = prng.random();
@@ -330,6 +356,7 @@ test "moe rows fused: N=1 is byte-identical to the single-row kernel" {
 }
 
 test "moe rows fused: N=8 K=10 gate/up and down/reduce match N solo calls" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xC0DE);
     const rnd = prng.random();
@@ -352,6 +379,7 @@ test "moe rows fused: N=8 K=10 gate/up and down/reduce match N solo calls" {
 
 // Bar: the rows kernel at a second down width equals the single-row kernel at that width, never the first width's.
 test "moe rows fused: a second down width at the same rows, top-k and N runs its own width" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xC0DF);
     moe_rows_fused_override = true;
@@ -414,7 +442,7 @@ fn moeRowsFusedCase(s: mlx.mlx_stream, rnd: std.Random, E: c_int, hid: c_int, in
 }
 
 test "moe rows fused nvfp4: verify rows with per-expert gate scales match fp32 truth" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x4E5F);
     const rnd = prng.random();
@@ -556,6 +584,7 @@ test "moe rows fused nvfp4: verify rows with per-expert gate scales match fp32 t
 }
 
 test "moe rows fused: rows match solo calls at 8 and at 16 lanes per down row" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x1A4E);
     const rnd = prng.random();

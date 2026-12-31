@@ -10,6 +10,8 @@ struct ModelPaletteRow: Identifiable, Equatable {
     let tag: String
     /// The readable name (`ModelDisplayName`), same as the pill shows.
     let title: String
+    /// The repo's author, which the title drops; "" when the folder has none.
+    let author: String
     /// The line under it: quant, size, engine, or the Mac it lives on.
     let detail: String
     /// Group heading — a `LocalModelSource` title, or `networkSection`.
@@ -17,8 +19,25 @@ struct ModelPaletteRow: Identifiable, Equatable {
     /// Everything a query is matched against, lowercased once at build time.
     /// Deliberately NOT the filesystem path (see `ModelPalette.filtered`).
     let searchText: String
+    /// Local filesystem path for models stored on this Mac (nil for LAN / provider rows),
+    /// so the palette can open per-model settings and highlight models with saved overrides.
+    var localPath: String? = nil
 
     var id: String { tag }
+}
+
+/// One grouped section of filtered palette rows, built in a single O(N) pass so
+/// hovering a row never re-scans or re-filters the library.
+struct ModelPaletteSection: Identifiable, Equatable {
+    struct Entry: Identifiable, Equatable {
+        let index: Int
+        let row: ModelPaletteRow
+        var id: String { row.id }
+    }
+
+    let section: String
+    let entries: [Entry]
+    var id: String { section }
 }
 
 /// The ⌘L model switcher: which models this chat can be pointed at, filtered by
@@ -34,8 +53,6 @@ enum ModelPalette {
     static let networkSection = "On Your Network"
     /// Heading for configured upstream providers (Settings ▸ Providers).
     static let providersSection = "Providers"
-    /// Heading for Apple's on-device model — neither local checkpoint nor peer.
-    static let onDeviceSection = "On-Device"
 
     static func remoteSection(for m: ModelInfo) -> String {
         m.provider == nil ? networkSection : providersSection
@@ -43,8 +60,7 @@ enum ModelPalette {
 
     // MARK: - Rows
 
-    static func rows(appleAvailable: Bool = false,
-                     local: [LocalModel], lan: [ModelInfo]) -> [ModelPaletteRow] {
+    static func rows(local: [LocalModel], lan: [ModelInfo], served: [ModelInfo] = []) -> [ModelPaletteRow] {
         let pickable = local.filter(\.isChatPickable)
         // The pill's own duplicate rule: two rows reading identically make the
         // list a coin flip, so a shared label earns its engine in the detail.
@@ -53,19 +69,22 @@ enum ModelPalette {
 
         for source in LocalModelSource.allCases {
             for model in pickable where model.source == source {
-                out.append(row(for: model, section: source.sectionTitle,
-                               needsEngine: dupNames.contains(model.displayLabel)))
+                let needsEngine = dupNames.contains(model.displayLabel)
+                out.append(row(for: model, section: source.sectionTitle, needsEngine: needsEngine))
+                if let variant = model.glpVariant(in: served) {
+                    out.append(row(for: model, section: source.sectionTitle,
+                                   needsEngine: needsEngine, variant: variant))
+                }
             }
         }
         for peer in lan where peer.lanAdvertises("chat") {
             out.append(row(forLan: peer))
         }
-        if appleAvailable { out.append(appleRow) }
         return out
     }
 
     private static func row(for model: LocalModel, section: String,
-                            needsEngine: Bool) -> ModelPaletteRow {
+                            needsEngine: Bool, variant: GLPVariant? = nil) -> ModelPaletteRow {
         var detail: [String] = []
         // A GGUF repo is a shelf: the quant IS which model this row loads, so
         // it comes first.
@@ -77,10 +96,11 @@ enum ModelPalette {
         detail.append(model.sizeFormatted)
         if needsEngine { detail.append(model.engine.shortLabel) }
 
-        let title = ModelDisplayName.pretty(model.name)
+        let title = ModelDisplayName.pretty(model.name) + (variant == nil ? "" : "+glp")
         return ModelPaletteRow(
-            tag: ChatModelSelection.tag(localPath: model.path, lanChatModelId: nil),
+            tag: variant?.tag ?? model.path,
             title: title,
+            author: ModelDisplayName.author(model.name),
             detail: detail.joined(separator: " · "),
             section: section,
             // The repo id rides along: "e4b", "4bit" and "mlx-community" are
@@ -90,15 +110,8 @@ enum ModelPalette {
             // of them" failure as matching the path — and "MLX-Serve Models"
             // shares a word with most of the ids under it.
             searchText: [title, model.name, detail.joined(separator: " ")]
-                .joined(separator: " ").lowercased())
-    }
-
-    private static var appleRow: ModelPaletteRow {
-        ModelPaletteRow(tag: ChatModelSelection.appleTag,
-                        title: AppleFoundationChat.displayName,
-                        detail: "On this Mac, no server",
-                        section: onDeviceSection,
-                        searchText: "apple intelligence on-device foundation models")
+                .joined(separator: " ").lowercased(),
+            localPath: model.path)
     }
 
     private static func row(forLan peer: ModelInfo) -> ModelPaletteRow {
@@ -108,10 +121,19 @@ enum ModelPalette {
         return ModelPaletteRow(
             tag: ChatModelSelection.tag(localPath: "", lanChatModelId: peer.name),
             title: title,
+            author: ModelDisplayName.author(peer.name),
             detail: detail,
             section: remoteSection(for: peer),
             searchText: [title, peer.name, host]
                 .joined(separator: " ").lowercased())
+    }
+
+    /// A section's heading as drawn: the custom folder names its path, since
+    /// "Custom Folder" alone does not say which one.
+    static func heading(_ section: String, customFolder: String?) -> String {
+        let title = L10n.text(section)
+        guard section == LocalModelSource.custom.sectionTitle, let customFolder else { return title }
+        return "\(title) (\((customFolder as NSString).abbreviatingWithTildeInPath))"
     }
 
     // MARK: - Filtering
@@ -128,6 +150,17 @@ enum ModelPalette {
         let words = query.lowercased().split(whereSeparator: \.isWhitespace)
         guard !words.isEmpty else { return rows }
         return rows.filter { row in words.allSatisfy { row.searchText.contains($0) } }
+    }
+
+    /// Groups `matches` by section in one O(N) pass, preserving flat list indices for keyboard navigation.
+    static func grouped(_ matches: [ModelPaletteRow]) -> [ModelPaletteSection] {
+        var order: [String] = []
+        var buckets: [String: [ModelPaletteSection.Entry]] = [:]
+        for (i, row) in matches.enumerated() {
+            if buckets[row.section] == nil { order.append(row.section) }
+            buckets[row.section, default: []].append(.init(index: i, row: row))
+        }
+        return order.map { ModelPaletteSection(section: $0, entries: buckets[$0] ?? []) }
     }
 
     // MARK: - Selection

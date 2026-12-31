@@ -4,6 +4,7 @@
 #   NEMOTRON_TRANSCRIBE_MODEL=/path/to/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-MLX-Serve-8bit ./tests/test_nemotron_transcribe.sh
 #   (pack from scripts/convert_nemotron_transcribe.py; default: the first pack found on disk)
 #
+#   [0] the unloaded stub: transcription and chat
 #   [1] /v1/models: audio input and transcription     [5] chat input_audio: a spoken question's transcript
 #   [2] /v1/audio/transcriptions hears macOS `say`    [6] speech translation
 #   [3] a long clip across the 40 s window            [7] named 400s: language + prompt, a non-WAV file
@@ -42,10 +43,26 @@ say_wav Samantha "$SCRATCH/a.wav" "Hello, how are you doing today? I wanted to a
 say_wav Daniel "$SCRATCH/b.wav" "I am fine thank you. The meeting is at three in the afternoon."
 ffmpeg -y -loglevel error -i "$SCRATCH/a.wav" -i "$SCRATCH/b.wav" -filter_complex "[0:a][1:a]concat=n=2:v=0:a=1" "$SCRATCH/two.wav"
 
+STUB_PID="" SERVER_PID=""
+cleanup() { srv_stop "$STUB_PID"; srv_stop "$SERVER_PID"; rm -rf "$SCRATCH"; }
+trap cleanup EXIT
+
+# [0] Before it loads, its discovery stub lists transcription beside chat, as the loaded row does.
+mkdir -p "$SCRATCH/models" "$SCRATCH/stub-home"
+ln -s "$MODEL" "$SCRATCH/models/$(basename "$MODEL")"
+HOME="$SCRATCH/stub-home" "$BIN" --serve --model-dir "$SCRATCH/models" --host 127.0.0.1 --port "$PORT" > "$SCRATCH/stub.log" 2>&1 &
+STUB_PID=$!
+srv_wait_health "$BASE" 60 0.5 "$STUB_PID" || { echo "FAIL: stub server did not come up"; tail -20 "$SCRATCH/stub.log"; exit 1; }
+curl -s "$BASE/v1/models" | python3 -I -c "
+import json, sys
+row = [m for m in json.load(sys.stdin)['data'] if not m.get('loaded')][0]
+caps = row.get('capabilities') or []
+assert 'transcription' in caps and 'chat' in caps, row
+print('PASS [0] unloaded stub:', caps)" || { echo "FAIL [0] unloaded stub lacks transcription or chat"; exit 1; }
+srv_stop "$STUB_PID"; STUB_PID=""
+
 HOME="$SCRATCH" "$BIN" --model "$MODEL" --serve --host 127.0.0.1 --port "$PORT" --log-level debug > "$LOG" 2>&1 &
 SERVER_PID=$!
-cleanup() { srv_stop "$SERVER_PID"; rm -rf "$SCRATCH"; }
-trap cleanup EXIT
 srv_wait_health "$BASE" 600 0.5 "$SERVER_PID" || { echo "FAIL: server did not come up"; tail -20 "$LOG"; exit 1; }
 
 # A pack converted without the CTC head (mlx-audio's) transcribes but cannot time words.
@@ -136,12 +153,14 @@ mono = all(w["start"] <= w["end"] and (i == 0 or words[i - 1]["start"] <= w["sta
 fox = [w for w in words if w["word"].lower().strip(".,") == "fox"]
 ok("[9] verbose_json times every word, in order, inside the clip", st == 200 and len(words) >= 12 and mono and words[-1]["end"] < 12
    and fox and 0.4 < fox[0]["start"] < 2.0, (st, words[:6], words[-3:]))
+ok("[9a] the CTC head scores each timed word", words and all(0 <= w.get("confidence", -1) <= 1 for w in words), words[:4])
 ok("[9b] srt answers with its own times", transcribe("en", response_format="srt")[0] == 200)
 
 import wave
 with wave.open(f"{scratch}/a.wav") as w: first_len = w.getnframes() / w.getframerate()
-st, r = transcribe("two", response_format="diarized_json")
+st, r = transcribe("two", response_format="diarized_json", **{"timestamp_granularities[]": "word"})
 segs = r.get("segments", []) if st == 200 else []
+timed = r.get("words", []) if st == 200 else []
 speakers = {s.get("speaker") for s in segs} - {None}
 ok("[10] diarized_json hears two voices without a companion model", st == 200 and len(speakers) >= 2, (st, r if st != 200 else sorted(map(str, speakers))))
 ok("[10b] speaker turns carry no <spk:> tags in their text", st == 200 and not any("<spk" in s["text"] for s in segs), segs[:3])
@@ -150,7 +169,8 @@ after = {s["speaker"] for s in segs if s["start"] >= first_len - 0.3}
 ok("[10c] the first voice speaks until its clip ends, the second after", len(before) == 1 and len(after) == 1 and before != after, (first_len, [(s["speaker"], round(s["start"], 2), round(s["end"], 2)) for s in segs]))
 st, r = transcribe("two", response_format="verbose_json", **{"timestamp_granularities[]": "word"})
 words = r.get("words", []) if st == 200 else []
-ok("[10d] words are timed across both clips, in order", len(words) > 20 and all(words[i]["start"] <= words[i + 1]["start"] + 0.001 for i in range(len(words) - 1)) and words[-1]["end"] > first_len, (st, words[-3:]))
+ok("[10d] every diarized word has acoustic confidence", len(timed) > 20 and all(0 <= w.get("confidence", -1) <= 1 for w in timed), timed[:4])
+ok("[10e] words are timed across both clips, in order", len(words) > 20 and all(words[i]["start"] <= words[i + 1]["start"] + 0.001 for i in range(len(words) - 1)) and words[-1]["end"] > first_len, (st, words[-3:]))
 
 sys.exit(1 if fails else 0)
 PY

@@ -8,6 +8,8 @@ import AppKit
 /// buttons resume it with the user's choice.
 struct ToolApprovalRequest: Identifiable {
     let id = UUID()
+    /// The chat that asked; nil for voice, which shows its own card.
+    var sessionId: UUID? = nil
     let toolName: String
     let arguments: [String: String]
     /// Raw JSON arguments — used when `arguments` is the post-parse dict but
@@ -24,10 +26,11 @@ enum ToolApprovalChoice {
 
 /// Sheet body. Renders the tool name, a pretty-printed argument block, and
 /// three buttons. Allow / Deny resume the continuation with that choice;
-/// Always Allow flips a per-session flag (in the parent view) and resumes
-/// with `.allow`.
+/// Always Allow also flips the asking chat's allow-all flag.
 struct ToolApprovalSheet: View {
     let request: ToolApprovalRequest
+    /// Which chat is asking: the sheet can come up over another one.
+    var chatTitle: String? = nil
     let onAllow: () -> Void
     let onDeny: () -> Void
     let onAllowAll: () -> Void
@@ -73,6 +76,12 @@ struct ToolApprovalSheet: View {
                     Text(L10n.text(headline))
                         .font(.app(.subheadline))
                         .foregroundStyle(.secondary)
+                    if let chatTitle {
+                        Label(chatTitle, systemImage: "bubble.left")
+                            .font(.app(.caption))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer()
             }
@@ -148,6 +157,28 @@ struct ToolApprovalSheet: View {
         }
         .padding(20)
         .frame(width: 520)
+    }
+}
+
+/// The window's approval sheet, over whichever pane is up: the chat that asked
+/// may not be on screen.
+private struct ToolApprovalPresenter: ViewModifier {
+    @ObservedObject var approvals: ToolApprovals
+    let chatTitle: (UUID?) -> String?
+
+    func body(content: Content) -> some View {
+        // Only an answer removes a request, so a dismissal writes nothing back.
+        let first = Binding(get: { approvals.pending.first }, set: { _ in })
+        content.sheet(item: first) { req in
+            ToolApprovalSheet(request: req,
+                              chatTitle: chatTitle(req.sessionId),
+                              onAllow: { approvals.resolve(req.id, .allow) },
+                              onDeny: { approvals.resolve(req.id, .deny) },
+                              onAllowAll: { approvals.resolve(req.id, .allow, allowAll: true) })
+                // The next request can take over an open sheet, whose buttons
+                // would keep this one's actions.
+                .id(req.id)
+        }
     }
 }
 
@@ -457,18 +488,20 @@ struct ChatView: View {
                 standardSplitView
             }
         }
-        // ⌘L, on the WINDOW rather than on one split: the picker has to open
-        // over Tasks and Agents too, which are the other `NavigationSplitView`.
-        // Environment injected AT the sheet — a sheet inherits none.
-        .sheet(isPresented: $appState.modelPalettePresented) {
-            ModelPaletteSheet()
-                .environmentObject(appState)
-                .environmentObject(server)
-        }
         // Reads one object, handed over explicitly: no environment to forget at the sheet.
         .sheet(isPresented: $appState.usageDashboardPresented) {
             UsageDashboardSheet(usage: server.usage)
         }
+        // Typed turns only: voice approves inline next to its orb (and in the tray).
+        .modifier(ToolApprovalPresenter(approvals: appState.chatEngine.approvals,
+                                        chatTitle: approvalChatTitle))
+    }
+
+    private func approvalChatTitle(_ id: UUID?) -> String? {
+        guard let session = appState.chatSessions.first(where: { $0.id == id }) else { return nil }
+        let title = ChatSessionTitle.display(title: session.title,
+                                             agentName: appState.agents.agent(id: session.agentId)?.name)
+        return ChatSessionTitle.isPlaceholder(title) ? L10n.text(title) : title
     }
 
     /// The three-column modes (Tasks, Agents), in ONE split view.
@@ -594,7 +627,6 @@ struct ChatView: View {
     @ViewBuilder
     private func createPane(_ experiment: GenExperiment) -> some View {
         switch experiment {
-        case .templates: TemplatesPane(run: appState.templates, cast: appState.cast)
         case .image:   ImageGenView().environmentObject(appState.imageGen)
         case .video:   VideoGenView().environmentObject(appState.videoGen)
         case .audio:   AudioGenView()
@@ -910,6 +942,8 @@ struct SidebarClearBandBottomKey: PreferenceKey {
 }
 
 struct ChatSidebar: View {
+    @AppStorage(InterfacePrefKey.sidebarShow3D) private var sidebarShow3D = false
+
     private enum GroupSheet: Identifiable {
         case create(Set<UUID>)
         case rename(UUID, String)
@@ -956,9 +990,7 @@ struct ChatSidebar: View {
     /// alone by shift itself so dragging a range up and down keeps re-ranging
     /// from the same origin instead of walking away from it.
     @State private var selectionAnchor: UUID?
-    /// Scans for installed agent CLIs — the Code Launcher row renders the tray's
-    /// shared menu body, which needs it.
-    @StateObject private var cliDetector = CLILauncher()
+    private let cliDetector = CLILauncher.shared
     /// Holding ⌘ numbers the conversation rows. A modifier held down is STATE,
     /// which SwiftUI does not report outside a hovered view — see the monitor.
     @StateObject private var modifiers = ModifierKeyMonitor()
@@ -1264,7 +1296,7 @@ struct ChatSidebar: View {
             // `mediaItems`, so the three surfaces cannot drift). Each row is
             // the mode switch for its generator page, exactly like Models.
             sectionHeader("Create")
-            ForEach(ChatEmptyState.sidebarCreateItems) { item in
+            ForEach(ChatEmptyState.sidebarCreateItems(include3D: sidebarShow3D)) { item in
                 if case .create(let experiment) = item.action {
                     destinationRow(item.title, icon: item.systemImage,
                                    selected: appState.chatWorkspace.experiment == experiment) {
@@ -1584,10 +1616,7 @@ struct ChatSidebar: View {
                 Divider()
                 CLILauncherMenuItems(
                     detector: cliDetector,
-                    baseURL: appState.server.baseURL,
-                    servedModelId: appState.server.chatModelId ?? "mlx-serve",
-                    serverContextLength: appState.server.chatModelInfo?.contextLength,
-                    models: appState.server.allModels,
+                    serverRunning: appState.server.status == .running,
                     openSandboxAgent: { appState.startTerminal(agentId: $0, group: group) },
                     openHostCLI: { appState.startTerminal(hostCLI: $0, group: group) })
             }
@@ -2080,11 +2109,6 @@ struct ChatDetailView: View {
     @State private var pendingVideos: [ChatVideo] = []
     @State private var pendingAudio: [ChatAudio] = []
     @StateObject private var recorder = AudioRecorder()
-    // Tool-approval gate state. `pendingApproval` is set right before each
-    // tool call when Agent mode is on; the sheet at the bottom of `body`
-    // observes it and resumes `approvalContinuation` with the user's choice.
-    @State private var pendingApproval: ToolApprovalRequest?
-    @State private var toolAllowList = SessionToolAllowList()
     // Plain Bool (not @FocusState): the composer is an NSTextView wrapper, so
     // AppKit first-responder is the source of truth and GrowingTextEditor mirrors
     // it back into this flag. The Cmd+V attach monitor reads it; on-appear and
@@ -2207,8 +2231,7 @@ struct ChatDetailView: View {
             isExternalBridge: isExternalBridgeSession,
             telegramThinking: tg.enableThinking, telegramAgent: tg.agentMode, telegramMCP: tg.useMCP,
             inAppThinking: enableThinking, inAppAgent: isAgentMode, inAppMCP: mcpMode,
-            agentLock: agentModeLock,
-            apple: appState.useAppleModel)
+            agentLock: agentModeLock)
     }
 
     /// What this tab's agent decided about Think / Tools / MCP, nil with no agent.
@@ -2233,9 +2256,7 @@ struct ChatDetailView: View {
     @ViewBuilder private var serverStartControl: some View {
         let control = ChatServerStartControl.resolve(
             status: server.status,
-            // Nothing to start for the on-device model — it needs no server.
-            hasStartableModel: !appState.useAppleModel
-                && (!appState.selectedModelPath.isEmpty || server.lanChatModelId != nil)
+            hasStartableModel: !appState.selectedModelPath.isEmpty || server.lanChatModelId != nil
         )
         if control != .hidden {
             Button {
@@ -2346,21 +2367,15 @@ struct ChatDetailView: View {
     /// as the tool menu's "not in <agent>'s capabilities" rows.
     @ViewBuilder
     private func lockedModeMenu(_ agentName: String) -> some View {
-        if agentName == AppleFoundationChat.displayName {
-            // Not an agent, and nothing to edit: the on-device model simply
-            // does not have these.
-            Text(L10n.format("Not available on %@", AppleFoundationChat.displayName))
-        } else {
-            Text(L10n.format("Set by %@", agentName))
-            Button {
-                // ON that agent — the window otherwise opens on whoever sorts
-                // first, which is the wrong one every time you got here from a
-                // card that just named a different name.
-                guard let id = activeAgent?.id else { return }
-                appState.openAgentSettings(id, using: openWindow)
-            } label: { Text("Edit Agent…")
-                .font(.app(.body)) }
-        }
+        Text(L10n.format("Set by %@", agentName))
+        Button {
+            // ON that agent — the window otherwise opens on whoever sorts
+            // first, which is the wrong one every time you got here from a
+            // card that just named a different name.
+            guard let id = activeAgent?.id else { return }
+            appState.openAgentSettings(id, using: openWindow)
+        } label: { Text("Edit Agent…")
+            .font(.app(.body)) }
     }
 
     /// One brain: CLICK flips thinking, secondary-click picks the reasoning
@@ -2457,10 +2472,7 @@ struct ChatDetailView: View {
         // Re-arm the approval gate every time the user re-enters Agent mode.
         // "Always allow this session" decays here — for THIS tab only; other
         // tabs keep their decision.
-        if !on {
-            toolAllowList.rearm(sessionId)
-            chatEngine.revokeTools(sessionId: sessionId)
-        }
+        if !on { chatEngine.revokeTools(sessionId: sessionId) }
     }
 
     // MARK: Per-chat tool switches
@@ -2473,13 +2485,7 @@ struct ChatDetailView: View {
 
     /// What the tab's agent permits at all; everything when there's no agent.
     private var agentAllowedTools: Set<AgentToolKind> {
-        let fromAgent = activeAgent.map { $0.capabilities.resolvedTools() } ?? Set(AgentToolKind.allCases)
-        // The on-device model's 4k window cannot hold the rest of the tool
-        // definitions; `AgentResolution` clamps the turn, this keeps the menu
-        // from offering what the clamp would drop.
-        return appState.useAppleModel
-            ? fromAgent.intersection(AppleFoundationChat.allowedTools)
-            : fromAgent
+        activeAgent.map { $0.capabilities.resolvedTools() } ?? Set(AgentToolKind.allCases)
     }
 
     private var disabledToolSet: Set<AgentToolKind> {
@@ -2505,11 +2511,8 @@ struct ChatDetailView: View {
     /// turn the loop off.
     @ViewBuilder
     private var toolMenuContent: some View {
-        if appState.useAppleModel {
-            Text("\(AppleFoundationChat.displayName): browse and search only — its \(AppleFoundationChat.contextTokens)-token window has no room for the rest.").font(.app(.body))
-        }
         ForEach(AgentToolGroup.allCases, id: \.self) { group in
-            let tools = group.tools.filter { !appState.useAppleModel || AppleFoundationChat.allowedTools.contains($0) }
+            let tools = group.tools
             if !tools.isEmpty {
             Section(L10n.text(group.title)) {
                 ForEach(tools, id: \.self) { tool in
@@ -2714,6 +2717,7 @@ struct ChatDetailView: View {
         return MessageBubble(
             message: m,
             sources: sourcesFor(m),
+            liveTokens: m.isStreaming ? chatEngine.liveCompletionTokens(for: sessionId) : 0,
             onIncreaseContext: {
                 let path = appState.selectedModelPath
                 let has = ModelSettingsFile.load().override(for: path)?.hasSettings ?? false
@@ -2974,6 +2978,9 @@ struct ChatDetailView: View {
                 .disabled(!canRegenerate)
                 .frame(width: 0, height: 0)
                 .opacity(0)
+                // A shortcut keeps the action it was last enabled with, and
+                // this view is reused across chats.
+                .id(sessionId)
         )
         .onDrop(of: [.image, .pdf, .audio, .movie, .fileURL], isTargeted: nil) { providers in
             for provider in providers {
@@ -3094,31 +3101,13 @@ struct ChatDetailView: View {
             MCPMarketplaceView()
                 .environmentObject(mcpManager)
         }
-        // Typed-turn approvals only. Voice turns approve through the
-        // controller's own `pendingApproval`, rendered inline next to the orb
-        // (and in the tray) — never through this sheet.
-        .sheet(item: $pendingApproval) { req in
-            ToolApprovalSheet(request: req,
-                              onAllow: { resolveApproval(.allow) },
-                              onDeny: { resolveApproval(.deny) },
-                              onAllowAll: { resolveApproval(.allow, allowAll: true) })
-        }
         .onAppear {
             inputFocused = true
             syncTogglesFromSession()
             restoreAttachedFolderIfNeeded()
             recoverSteeringNoteIfIdle()
             applyScroll(.transcriptShown)
-            // Cmd+V into the focused chat input: if the clipboard holds an image,
-            // PDF, or folder, attach it (same as the attach button / drag-drop)
-            // and swallow the paste; plain text still pastes into the field.
-            pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-                guard inputFocused,
-                      event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                      event.charactersIgnoringModifiers == "v"
-                else { return event }
-                return pasteAttachmentsFromClipboard() ? nil : event
-            }
+            watchPaste()
         }
         .onDisappear {
             // Generation lives on the app-level engine now — closing the chat
@@ -3221,12 +3210,11 @@ struct ChatDetailView: View {
         }
         .onChange(of: sessionId) { _, _ in
             // The view is reused across tabs, so reload the toolbar toggles from
-            // the newly-visible session. The allow-list is NOT reset here — it's
-            // keyed by session id, so each tab keeps its own decision across
-            // switches (a session re-arms only when its Agent toggle goes off).
+            // the newly-visible session.
             syncTogglesFromSession()
             restoreAttachedFolderIfNeeded()
             recoverSteeringNoteIfIdle()
+            watchPaste()
             // Scroll state is per-view, and the view is reused across tabs — so
             // without this, leaving one chat scrolled up opened the next one
             // unpinned at whatever offset the previous conversation's content
@@ -3460,6 +3448,20 @@ struct ChatDetailView: View {
     }
 
     // MARK: - Paste-to-attach
+
+    /// Cmd+V into the focused chat input: if the clipboard holds an image, PDF,
+    /// or folder, attach it and swallow the paste; plain text still pastes. The
+    /// monitor keeps the chat it was registered for, so a switch registers anew.
+    private func watchPaste() {
+        if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard inputFocused,
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  event.charactersIgnoringModifiers == "v"
+            else { return event }
+            return pasteAttachmentsFromClipboard() ? nil : event
+        }
+    }
 
     /// Route the current clipboard to the same pending-attachment lists as the
     /// attach button (image / PDF / audio) and the folder picker (mini-RAG).
@@ -3864,8 +3866,7 @@ struct ChatDetailView: View {
         if let last = messages.last(where: { $0.promptTokens != nil && $0.promptTokens! > 0 }) {
             let ctxLen = AgentEngine.effectiveContextLength(
                 appContextSize: appState.contextSize,
-                modelContextLength: server.chatModelInfo?.contextLength,
-                apple: appState.useAppleModel
+                modelContextLength: server.chatModelInfo?.contextLength
             )
             return (promptTokens: last.promptTokens!, completionTokens: last.completionTokens ?? 0, contextLength: ctxLen)
         }
@@ -3901,8 +3902,7 @@ struct ChatDetailView: View {
             liveTokens: composerState == .generatingHere ? chatEngine.liveCompletionTokens(for: sessionId) : 0,
             contextLength: usage?.contextLength
                 ?? AgentEngine.effectiveContextLength(appContextSize: appState.contextSize,
-                                                      modelContextLength: server.chatModelInfo?.contextLength,
-                                                      apple: appState.useAppleModel),
+                                                      modelContextLength: server.chatModelInfo?.contextLength),
             overflow: lastOverflowNotice)
     }
 
@@ -3945,16 +3945,6 @@ struct ChatDetailView: View {
     }
 
     // MARK: - Voice Mode
-
-    /// Resume the pending tool-approval continuation with the user's choice.
-    /// Drives the text-chat approval sheet (the in-window orb and tray panel
-    /// resolve their own approvals through the controller).
-    private func resolveApproval(_ choice: ToolApprovalChoice, allowAll: Bool = false) {
-        guard let req = pendingApproval else { return }
-        if allowAll { toolAllowList.allowAll(sessionId) }
-        req.continuation.resume(returning: choice)
-        pendingApproval = nil
-    }
 
     /// Start hands-free voice from the composer toggle. The controller is
     /// app-level; the toggle already ended any voice running elsewhere (the
@@ -4098,7 +4088,7 @@ struct ChatDetailView: View {
         chatEngine.runTurn(sessionId: sessionId, userText: text,
                            images: attachedImages, videos: attachedVideos, audio: attachedAudio,
                            config: buildTurnConfig(),
-                           approval: { await requestToolApproval($0) })
+                           approval: chatEngine.approvals.gate(for: sessionId))
         // Your own message always wins: sending from halfway up the history used
         // to leave you exactly there, because auto-follow was off and nothing
         // else scrolled.
@@ -4124,14 +4114,8 @@ struct ChatDetailView: View {
             resolved, documentIndex: appState.documentIndexes[sessionId])
     }
 
-    /// Whether this chat can answer at all. Apple's on-device model needs no
-    /// server, so "the server is down" is not the same question as "nothing
-    /// can answer" — every composer gate asks THIS, or the composer locks on a
-    /// model that was ready to reply.
-    private var canAnswer: Bool {
-        ChatTurnEngine.canRunTurn(serverRunning: server.status == .running,
-                                  apple: appState.useAppleModel)
-    }
+    /// Whether this chat can answer at all — every composer gate asks this.
+    private var canAnswer: Bool { server.status == .running }
 
     /// Cmd+R — regenerate the last reply. Mirrors the footer's Regenerate
     /// button; both funnel through `ChatTurnEngine.regenerate`, which drops
@@ -4201,7 +4185,7 @@ struct ChatDetailView: View {
     private func regenerateLastResponse() {
         guard canRegenerate else { return }
         chatEngine.regenerate(sessionId: sessionId, config: buildTurnConfig(),
-                               approval: { await requestToolApproval($0) })
+                               approval: chatEngine.approvals.gate(for: sessionId))
         // Same rule as a fresh send: the reply you just asked for is the thing
         // to be looking at, wherever in the history the request came from.
         applyScroll(.userSentMessage)
@@ -4225,34 +4209,11 @@ struct ChatDetailView: View {
         chatEngine.runTurn(sessionId: sessionId, userText: trimmed,
                            images: images, videos: videos, audio: audio,
                            config: buildTurnConfig(),
-                           approval: { await requestToolApproval($0) })
+                           approval: chatEngine.approvals.gate(for: sessionId))
         // An edit is started from wherever that message sits, which is by
         // definition not the bottom — follow the resend down to it.
         applyScroll(.userSentMessage)
     }
-
-    /// Ask the user to approve a single tool call. Returns true on Allow /
-    /// Always Allow, false on Deny. Bypassed entirely when this session is on
-    /// the allow-list. Bounces to the main actor (state mutations + sheet
-    /// presentation) and suspends on a checked continuation until the sheet
-    /// resumes it.
-    @MainActor
-    private func requestToolApproval(_ tc: APIClient.ToolCall) async -> Bool {
-        // Read-only search over a folder the user explicitly attached — never
-        // worth an approval interruption (docs-only mode has no other tools).
-        if tc.name == "searchDocuments" { return true }
-        if toolAllowList.allowsAll(sessionId) { return true }
-        let choice: ToolApprovalChoice = await withCheckedContinuation { (cont: CheckedContinuation<ToolApprovalChoice, Never>) in
-            pendingApproval = ToolApprovalRequest(
-                toolName: tc.name,
-                arguments: tc.arguments,
-                rawArguments: tc.rawArguments,
-                continuation: cont
-            )
-        }
-        return choice == .allow
-    }
-
 }
 
 // MARK: - Context Monitor
@@ -4501,7 +4462,7 @@ enum StreamingLines {
 /// what it draws.
 extension MessageBubble: Equatable {
     static func == (a: MessageBubble, b: MessageBubble) -> Bool {
-        a.message == b.message && a.sources == b.sources
+        a.message == b.message && a.sources == b.sources && a.liveTokens == b.liveTokens
             && (a.onDelete == nil) == (b.onDelete == nil)
             && (a.onEdit == nil) == (b.onEdit == nil)
             && (a.onRegenerate == nil) == (b.onRegenerate == nil)
@@ -4517,6 +4478,8 @@ struct MessageBubble: View {
     /// didn't search, which is the normal case — the chip only exists when
     /// there is provenance to show.
     var sources: [WebSource] = []
+    /// Tokens this reply has streamed so far; 0 once it is finished.
+    var liveTokens: Int = 0
     /// Opens Settings at the context control, for the overflow card's button.
     /// Defaults to a no-op so surfaces that only DISPLAY a transcript (the task
     /// run viewer) don't have to route an action they have no window for.
@@ -4601,7 +4564,10 @@ struct MessageBubble: View {
                     HStack(spacing: 6) {
                         Image(systemName: "brain")
                             .symbolEffect(.pulse, isActive: isThinkingNow)
-                        Text(L10n.text(ThinkingDuration.label(seconds: isThinkingNow ? nil : message.thinkingSeconds)))
+                        Text(verbatim: isThinkingNow
+                             ? ThinkingDuration.liveLabel(tokens: liveTokens)
+                             : L10n.text(ThinkingDuration.label(seconds: message.thinkingSeconds)))
+                            .monospacedDigit()
                         Spacer(minLength: 8)
                         Image(systemName: "chevron.right")
                             .rotationEffect(.degrees(thinkingExpanded ? 90 : 0))
@@ -5285,14 +5251,12 @@ struct ChatModeToggles: Equatable {
     static func resolve(isExternalBridge: Bool,
                         telegramThinking: Bool, telegramAgent: Bool, telegramMCP: Bool,
                         inAppThinking: Bool, inAppAgent: Bool, inAppMCP: Bool,
-                        agentLock: AgentModeLock? = nil,
-                        /// Chat is answered by Apple's on-device model.
-                        apple: Bool = false) -> ChatModeToggles {
+                        agentLock: AgentModeLock? = nil) -> ChatModeToggles {
         let base = isExternalBridge
             ? ChatModeToggles(thinking: telegramThinking, agent: telegramAgent, mcp: telegramMCP)
             : ChatModeToggles(thinking: inAppThinking, agent: inAppAgent, mcp: inAppMCP)
-        guard let lock = agentLock else { return applyingApple(base, apple: apple) }
-        return applyingApple(ChatModeToggles(
+        guard let lock = agentLock else { return base }
+        return ChatModeToggles(
             // Thinking is the one an agent may leave unset, and `AgentResolution`
             // falls back to the surface's own value there — so locking it anyway
             // would take away a control nobody is deciding for you.
@@ -5301,21 +5265,7 @@ struct ChatModeToggles: Equatable {
             mcp: lock.mcp,
             thinkingLockedBy: lock.thinking == nil ? nil : lock.name,
             toolsLockedBy: lock.name,
-            mcpLockedBy: lock.name), apple: apple)
-    }
-
-    /// The on-device model has no thinking mode at all, and its 4k window has
-    /// no room for MCP's tool definitions — so both read locked, with it named
-    /// as the owner. The tool LOOP still switches; the tool SET is clamped in
-    /// `AgentResolution`, which is where capabilities are decided.
-    private static func applyingApple(_ t: ChatModeToggles, apple: Bool) -> ChatModeToggles {
-        guard apple else { return t }
-        var out = t
-        out.thinking = false
-        out.thinkingLockedBy = AppleFoundationChat.displayName
-        out.mcp = false
-        out.mcpLockedBy = AppleFoundationChat.displayName
-        return out
+            mcpLockedBy: lock.name)
     }
 }
 
@@ -6124,6 +6074,15 @@ struct MarkdownText: View {
         return built
     }
 
+    /// Rendered blocks (paragraphs, headings, list items, tables, quotes, rules, code).
+    /// Caching every settled block avoids O(N²) inline markdown + LaTeX re-parsing on each
+    /// streaming flush while keeping one `NSTextView` so selections survive streaming.
+    private static let blockCache: NSCache<NSString, NSAttributedString> = {
+        let c = NSCache<NSString, NSAttributedString>()
+        c.countLimit = 1024
+        return c
+    }()
+
     private static func buildAttributedString(
         for source: String,
         theme: LaTeXTheme
@@ -6137,10 +6096,31 @@ struct MarkdownText: View {
             return false
         }
 
+        let fontSize = ChatMetrics.transcriptFontSize
+        let codeFontSize = ChatMetrics.transcriptCodeFontSize
+        let compact = ChatMetrics.compactMode
+
         for (idx, block) in blocks.enumerated() {
             // Items are their own blocks and carry their own newline; the
             // spacer only opens and closes the list.
             if idx > 0, !(isItem(idx) && isItem(idx - 1)) { result.append(blockSpacer()) }
+            let blockKey: NSString
+            switch block {
+            case .table, .quote, .thematicBreak:
+                // Include `idx`: each text table/quote is its own NSTextTable identity.
+                blockKey = "\(idx)\u{0}\(theme.rawValue)\u{0}\(fontSize)\u{0}\(compact)\u{0}\(block)" as NSString
+            case .listItem:
+                blockKey = "li\u{0}\(isItem(idx + 1))\u{0}\(theme.rawValue)\u{0}\(fontSize)\u{0}\(compact)\u{0}\(block)" as NSString
+            case .code:
+                blockKey = "cd\u{0}\(theme.rawValue)\u{0}\(codeFontSize)\u{0}\(compact)\u{0}\(block)" as NSString
+            case .paragraph, .heading, .xmlBlock:
+                blockKey = "bl\u{0}\(theme.rawValue)\u{0}\(fontSize)\u{0}\(compact)\u{0}\(block)" as NSString
+            }
+            if let hit = blockCache.object(forKey: blockKey) {
+                result.append(hit)
+                continue
+            }
+            let start = result.length
             switch block {
             case .paragraph(let text):
                 // Leading + a real gap after each paragraph (single-newline
@@ -6283,6 +6263,8 @@ struct MarkdownText: View {
                 result.append(NSAttributedString(string: content, attributes: attrs))
 
             }
+            blockCache.setObject(result.attributedSubstring(from: NSRange(location: start, length: result.length - start)),
+                                 forKey: blockKey)
         }
         return result
     }
@@ -6717,18 +6699,35 @@ fileprivate struct SelectableMarkdownNSText: NSViewRepresentable {
             .underlineStyle: NSUnderlineStyle.single.rawValue,
             .cursor: NSCursor.pointingHand,
         ]
-        tv.textStorage?.setAttributedString(attributed)
+        tv.show(attributed)
         return tv
     }
 
     func updateNSView(_ nsView: IntrinsicTextView, context: Context) {
-        // Only mutate the storage if the assistant's content actually changed.
-        // Streaming chunks call updateNSView many times per second; an unconditional
-        // replace would interrupt an active selection on every frame.
-        if nsView.textStorage?.isEqual(to: attributed) == false {
-            nsView.textStorage?.setAttributedString(attributed)
-            nsView.invalidateIntrinsicContentSize()
+        nsView.show(attributed)
+    }
+}
+
+extension NSAttributedString {
+    /// Where the first paragraph `new` changes begins. A rebuilt text table counts
+    /// as changed from its first cell, because its cells must share one object.
+    fileprivate func unchangedPrefix(of new: NSAttributedString) -> Int {
+        func blocks(_ attributes: [Key: Any]) -> [NSTextBlock] {
+            (attributes[.paragraphStyle] as? NSParagraphStyle)?.textBlocks ?? []
         }
+        let limit = min(length, new.length)
+        var same = 0
+        while same < limit {
+            var here = NSRange(), there = NSRange()
+            let old = attributes(at: same, effectiveRange: &here)
+            let next = new.attributes(at: same, effectiveRange: &there)
+            guard (old as NSDictionary).isEqual(to: next), blocks(old).elementsEqual(blocks(next), by: ===) else { break }
+            same = min(NSMaxRange(here), NSMaxRange(there), limit)
+        }
+        let a = string as NSString, b = new.string as NSString
+        var i = 0
+        while i < same, a.character(at: i) == b.character(at: i) { i += 1 }
+        return a.paragraphRange(for: NSRange(location: i, length: 0)).location
     }
 }
 
@@ -6772,6 +6771,21 @@ fileprivate final class IntrinsicTextView: NSTextView {
     /// several times per pass — so the answer is cached until something that can
     /// actually change it happens.
     private var cachedHeight: CGFloat?
+
+    /// What `show` was last given; the storage itself substitutes fonts.
+    private var shown = NSAttributedString()
+
+    /// Replaces from the first changed paragraph, so a streaming reply lays out only
+    /// its end and a selection above it stays.
+    func show(_ attributed: NSAttributedString) {
+        guard let textStorage, attributed !== shown, !attributed.isEqual(to: shown) else { return }
+        let keep = shown.unchangedPrefix(of: attributed)
+        textStorage.replaceCharacters(
+            in: NSRange(location: keep, length: textStorage.length - keep),
+            with: attributed.attributedSubstring(from: NSRange(location: keep, length: attributed.length - keep)))
+        shown = attributed
+        invalidateIntrinsicContentSize()
+    }
 
     override var intrinsicContentSize: NSSize {
         if let cachedHeight { return NSSize(width: NSView.noIntrinsicMetric, height: cachedHeight) }

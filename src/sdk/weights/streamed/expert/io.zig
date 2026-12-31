@@ -38,6 +38,7 @@ const c = if (builtin.os.tag == .macos) struct {
     pub extern fn q3ld_withdraw(first: i64) c_int;
     pub extern fn q3ld_spec_step_len(fd: i32, file_size: i64, cur: i64, n: i32, bases: ?[*]const i64, len: i64) i32;
     pub extern fn q3ld_spec_step_lens(fd: i32, file_size: i64, cur: i64, n: i32, bases: ?[*]const i64, lens: ?[*]const i64) i32;
+    pub extern fn q3ld_spec_step_scatter(cur: i64, n: i32, nc: i32, fds: ?[*]const i32, sizes: ?[*]const i64, offsets: ?[*]const i64, lens: ?[*]const i64) i32;
     pub extern fn q3ld_spec_state(out: *[spec_state_w * max_spec]i64) i32;
     pub extern fn q3ld_seq() i64;
     pub extern fn q3ld_wait(seen: i64, timeout_ns: i64) i64;
@@ -280,10 +281,10 @@ pub fn slotBytes(record_bytes: u64, page: u64) u64 {
 }
 
 /// The host bytes `Pool.start` maps and allocates for `opt` (a bill's read pool term): each worker's staging buffer,
-/// the speculative slots, and each ticket's result words, log word and published flag.
+/// the speculative slots and per-thread bounce buffers, and each ticket's result words, log word and published flag.
 pub fn poolBytes(opt: Options, page: u64) u64 {
     var n = @as(u64, opt.workers) * opt.staging_bytes + @as(u64, opt.tickets) * (res_w * @sizeOf(i64) + @sizeOf(i64) + @sizeOf(bool));
-    if (opt.spec) |s| n += @as(u64, s.slots) * slotBytes(s.record_bytes, page);
+    if (opt.spec) |s| n += @as(u64, s.slots) * slotBytes(s.record_bytes, page) + @as(u64, s.threads) * opt.staging_bytes;
     return n;
 }
 
@@ -668,7 +669,7 @@ pub fn Records(comptime components: usize, comptime gate_up: usize) type {
         pub const Part = struct { fd: UncachedFd, offset: u64 };
 
         /// `submit` for records whose parts are not contiguous: part `c` of record `i` read from `parts[i][c]`. The
-        /// tickets are `submit`'s; no speculative or pre-read class serves them.
+        /// tickets are `submit`'s; claims matching scatter speculative records when the speculative class is configured.
         pub fn submitScatter(pool: *Pool, parts: []const [components]Part, rows: []const Rows, lens: *const Rows) !u32 {
             const n = rows.len;
             if (n == 0 or n > max_items or parts.len != n) return error.InvalidJob;
@@ -689,6 +690,37 @@ pub fn Records(comptime components: usize, comptime gate_up: usize) type {
             const first = pool.claimTickets(0, pool.demand_tickets, &pool.next_ticket, @intCast(2 * n));
             try submitted(pool, first, @intCast(2 * n), c.q3ld_submit_scatter(@intCast(n), gate_up, components - gate_up, &fds, &sizes, &offsets, &row_ptrs, &lens_i, first), &pool.next_ticket);
             return first;
+        }
+
+        /// A scatter layer call's speculative step: settles every unclaimed record tagged <= `cur`, then queues up to
+        /// `parts.len` scatter records of `components` parts tagged `cur + 1`. Returns newly queued count.
+        pub fn specStepScatter(cur: i64, parts: []const [components]Part, lens: *const Rows) !u32 {
+            const n = parts.len;
+            if (n > max_spec) return error.SpecRefused;
+            if (n == 0) {
+                const rc = c.q3ld_spec_step_scatter(cur, 0, components, null, null, null, null);
+                if (rc < 0) return error.SpecRefused;
+                return @intCast(rc);
+            }
+            var fds: [max_spec * components]i32 = undefined;
+            var sizes: [max_spec * components]i64 = undefined;
+            var offsets: [max_spec * components]i64 = undefined;
+            for (parts, 0..) |rec, i| {
+                for (rec, 0..) |p, k| {
+                    if (p.fd.size > std.math.maxInt(i64) or p.offset > std.math.maxInt(i64)) return error.SpecRefused;
+                    fds[i * components + k] = p.fd.fd;
+                    sizes[i * components + k] = @intCast(p.fd.size);
+                    offsets[i * components + k] = @intCast(p.offset);
+                }
+            }
+            var lens_i: [components]i64 = undefined;
+            for (lens.*, &lens_i) |l, *li| {
+                if (l > std.math.maxInt(i64)) return error.SpecRefused;
+                li.* = @intCast(l);
+            }
+            const rc = c.q3ld_spec_step_scatter(cur, @intCast(n), components, &fds, &sizes, &offsets, &lens_i);
+            if (rc < 0) return error.SpecRefused;
+            return @intCast(rc);
         }
 
         fn submitOn(pool: *Pool, lo: u32, hi: u32, next: *u32, fd: UncachedFd, gu_offsets: []const u64, down_offsets: []const u64, rows: []const Rows, lens: *const Rows) !u32 {

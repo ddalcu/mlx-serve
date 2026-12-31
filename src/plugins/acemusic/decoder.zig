@@ -803,7 +803,7 @@ test "acemusic decoder: overlap-add of windowed frames gives the signal back, ce
 }
 
 test "acemusic decoder: the flipped-kernel convolution is the plain one" {
-    var g = Graph.init(testing.allocator, mlx.mlx_default_gpu_stream_new());
+    var g = Graph.init(testing.allocator, mlx.gpuStream());
     defer g.deinit();
     var xs: [1 * 6 * 5 * 4]f32 = undefined;
     var ws: [3 * 3 * 3 * 4]f32 = undefined;

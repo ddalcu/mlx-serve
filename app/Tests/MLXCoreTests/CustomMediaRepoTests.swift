@@ -159,9 +159,10 @@ final class CustomMediaRepoTests: XCTestCase {
         // LTX customs still pull the Gemma text-encoder dependency.
         let ltx = CustomMediaModels.bundle(arch: "AudioVideo", repoId: "someone/ltx-pack")!
         XCTAssertEqual(ltx.dependencyRepos, [MediaBundle.ltxGemmaRepo])
-        // Non-media archs and Kokoro synthesize nothing.
+        let kokoro = CustomMediaModels.bundle(arch: "kokoro", repoId: "x/y")
+        XCTAssertEqual(kokoro?.primaryRepo, "x/y")
+        // Non-media archs synthesize nothing.
         XCTAssertNil(CustomMediaModels.bundle(arch: "gemma4", repoId: "x/y"))
-        XCTAssertNil(CustomMediaModels.bundle(arch: "kokoro", repoId: "x/y"))
     }
 
     func testSearchURLAsksForTheConfigBlock() {

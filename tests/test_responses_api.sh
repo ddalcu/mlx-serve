@@ -186,7 +186,7 @@ RESULT=$(curl -sf "$BASE/v1/responses" \
   -d '{
     "model":"mlx-serve",
     "input":"Do not call any tools. Reply with a JSON object whose answer is beach.",
-    "tools":[{"type":"function","name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],
+    "tools":[{"type":"function","name":"measure","parameters":{"type":"object","properties":{"value":{"type":"number","minimum":1e-40,"maximum":1e40}},"required":["value"]}}],
     "text":{"format":{"type":"json_schema","name":"direct_answer","schema":{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}}},
     "max_output_tokens":96,
     "temperature":0
@@ -196,6 +196,8 @@ OK_OPTIONAL_SCHEMA=$(echo "$RESULT" | python3 -c "
 import sys, json
 try:
     r = json.loads(sys.stdin.read())
+    value = r['tools'][0]['parameters']['properties']['value']
+    assert (value['minimum'], value['maximum']) == (1e-40, 1e40), f'changed tool bounds: {value}'
     fc = next((it for it in r['output'] if it['type'] == 'function_call'), None)
     assert fc is None, 'unexpected function_call output item'
     msg = next((it for it in r['output'] if it['type'] == 'message'), None)
@@ -209,6 +211,46 @@ except Exception as e:
     print(f'fail:{e}')
 " 2>/dev/null)
 run_test "optional tools with json_schema direct answer" "$( [ "$OK_OPTIONAL_SCHEMA" = ok ] && echo PASS || echo FAIL )" "$OK_OPTIONAL_SCHEMA"
+echo ""
+
+# ── Test 4d: a call to an undeclared tool reaches the client, as on chat completions ──
+echo "--- Test 4d: undeclared tool call passes through ---"
+OK_UNDECLARED=$(python3 - "$BASE" <<'PY'
+import json, sys, urllib.request
+
+fn = {"name": "execute", "description": "Run a script. A script may use read_file({path}).",
+      "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}
+ask = 'Call the tool read_file with path "notes.txt" now. Use exactly the tool name read_file. /no_think'
+
+def post(path, **body):
+    body = {"model": "mlx-serve", "temperature": 0, **body}
+    req = urllib.request.Request(sys.argv[1] + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=120).read().decode()
+
+def calls(response):
+    return [(o["name"], json.loads(o["arguments"])) for o in response["output"] if o["type"] == "function_call"]
+
+chat = json.loads(post("/v1/chat/completions", max_tokens=256, messages=[{"role": "user", "content": ask}],
+                       tools=[{"type": "function", "function": fn}]))
+want = [(c["function"]["name"], json.loads(c["function"]["arguments"]))
+        for c in chat["choices"][0]["message"].get("tool_calls") or []]
+req = {"max_output_tokens": 256, "input": ask, "tools": [{"type": "function", **fn}]}
+plain = calls(json.loads(post("/v1/responses", **req)))
+events = [json.loads(l[6:]) for l in post("/v1/responses", stream=True, **req).splitlines() if l.startswith("data: {")]
+streamed = calls(events[-1]["response"])
+if not want or want[0][0] != "read_file":
+    print("skip")
+elif plain == want and streamed == want:
+    print("ok")
+else:
+    print(f"fail: chat {want}, responses {plain}, streamed {streamed}")
+PY
+)
+if [ "$OK_UNDECLARED" = skip ]; then
+    echo "  SKIP: this model did not call the undeclared tool on chat completions"
+else
+    run_test "undeclared tool call passes through" "$( [ "$OK_UNDECLARED" = ok ] && echo PASS || echo FAIL )" "$OK_UNDECLARED"
+fi
 echo ""
 
 # ── Test 5: previous_response_id + function_call_output round-trip ──

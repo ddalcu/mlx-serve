@@ -35,6 +35,8 @@ struct MusicGenView: View {
     @State private var plan: MusicPlan = .full
     @State private var score: String = ""
     @State private var scoreHeight: Double = 120
+    /// ACE-Music: plan an intermediate ABC score before rendering.
+    @State private var useAbc: Bool = false
     /// Open by default — see MusicGenSettings.showAdvanced.
     @State private var showAdvanced: Bool = true
     @StateObject private var library = MusicPromptLibrary()
@@ -115,6 +117,7 @@ struct MusicGenView: View {
         .onChange(of: model) { _, m in
             guard !hydrating else { return }
             durationSeconds = min(max(durationSeconds, m.durationRange.lowerBound), m.durationRange.upperBound)
+            if !m.availableTasks.contains(task) { task = .text2music }
             persist()
         }
         // Everything the pane shows is sticky, the typed draft included — it
@@ -175,11 +178,12 @@ struct MusicGenView: View {
                 // how long a track may be — so it is read first.
                 VStack(alignment: .leading, spacing: 14) {
                     modelSection
-                    if model.supportsSourceAudio { modeSection }
+                    if model.availableTasks.count > 1 { modeSection }
                     if sourceTask { sourceSection }
                     promptSection
                     lyricsSection
                     if model.supportsScore { scoreSection }
+                    if model.supportsAceMusicScore && task == .cover { aceMusicScoreSection }
                     if model.supportsReferenceAudio { referenceSection }
                     // No Duration in a source task: the clip is the length, and
                     // the Source well already says how long that is.
@@ -358,6 +362,37 @@ struct MusicGenView: View {
         }
     }
 
+    @ViewBuilder
+    private func abcScoreEditor(placeholder: String) -> some View {
+        ZStack(alignment: .topLeading) {
+            TextEditor(text: $score)
+                .font(.app(.caption).monospaced())
+                .frame(height: scoreHeight)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3), lineWidth: 0.5)
+                )
+            if score.isEmpty {
+                Text(L10n.text(placeholder))
+                    .font(.app(.body))
+                    .foregroundStyle(.secondary.opacity(0.6))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 8)
+                    .clearOfEditorScroller()
+                    .allowsHitTesting(false)
+            }
+        }
+        EditorResizeHandle(height: $scoreHeight, onCommit: {}, help: "Drag to resize the score box.")
+        HStack(spacing: 8) {
+            Button { if let last = service.lastScore { score = last } } label: {
+                Text("Use last score").font(.app(.caption))
+            }
+            .disabled(service.lastScore == nil)
+            .help("Fills the box with the score the last song was rendered from, so you can change it and render again.")
+            Button { score = "" } label: { Text("Clear").font(.app(.caption)) }
+                .disabled(score.isEmpty)
+        }
+    }
+
     /// YuE2 writes a score (ABC notation) before it sings. The plan decides
     /// whether it does; the text box lets you render your own — a cover from a
     /// transcribed melody, or the last song's score with the chords changed.
@@ -372,34 +407,18 @@ struct MusicGenView: View {
             .labelsHidden().pickerStyle(.segmented)
             Text(L10n.text(plan.hint)).font(.app(.caption2)).foregroundStyle(.secondary)
             if plan != .off {
-                ZStack(alignment: .topLeading) {
-                    TextEditor(text: $score)
-                        .font(.system(.caption, design: .monospaced))
-                        .frame(height: scoreHeight)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3), lineWidth: 0.5)
-                        )
-                    if score.isEmpty {
-                        Text("Leave empty and the model writes the score. Paste ABC notation to render your own.")
-                            .font(.app(.body))
-                            .foregroundStyle(.secondary.opacity(0.6))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 8)
-                            .clearOfEditorScroller()
-                            .allowsHitTesting(false)
-                    }
-                }
-                EditorResizeHandle(height: $scoreHeight, onCommit: {}, help: "Drag to resize the score box.")
-                HStack(spacing: 8) {
-                    Button { if let last = service.lastScore { score = last } } label: {
-                        Text("Use last score").font(.app(.caption))
-                    }
-                    .disabled(service.lastScore == nil)
-                    .help("Fills the box with the score the last song was rendered from, so you can change it and render again.")
-                    Button { score = "" } label: { Text("Clear").font(.app(.caption)) }
-                        .disabled(score.isEmpty)
-                }
+                abcScoreEditor(placeholder: "Leave empty and the model writes the score. Paste ABC notation to render your own.")
             }
+        }
+    }
+
+    /// ACE-Music symbolic Cover: conditions the song on a pasted or reused ABC score.
+    private var aceMusicScoreSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("ABC score").font(.app(.headline).weight(.semibold))
+            abcScoreEditor(placeholder: "Paste ABC notation (needs a K: header and at least one bar), or click Use last score.")
+            Text("Tempo, key and time signature default from the score headers unless overridden in Advanced options.")
+                .font(.app(.caption2)).foregroundStyle(.secondary)
         }
     }
 
@@ -415,29 +434,37 @@ struct MusicGenView: View {
     /// with source-audio tasks, so elsewhere the sticky value is inert.
     private var sourceTask: Bool { model.supportsSourceAudio && task.needsSource }
 
+    private var modeHint: String {
+        switch task {
+        case .cover:
+            return model.supportsAceMusicScore
+                ? "Renders a new arrangement from an ABC score: melody and harmony follow the score while the prompt and lyrics decide the style."
+                : "Re-sings an existing track in the style you describe: melody and structure stay, the caption and lyrics decide the rest."
+        case .complete:
+            return "Builds an arrangement around a vocal stem (or any part): pick the instruments to add, or leave them all off to let the model decide."
+        case .text2music:
+            return "A new track from the style prompt and lyrics."
+        }
+    }
+
     /// What the track is made from. Cover keeps the source's melody and
     /// structure under a new caption; Vocal to BGM arranges around a vocal
-    /// stem. Both take their length from the clip, so Duration disappears.
+    /// stem. Source-audio tasks take their length from the clip, so Duration disappears.
     private var modeSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             SegmentedOrMenu(Picker("", selection: $task) {
                 // The Cover segment declares a missing tokenizer in its OWN
                 // label, so the reason is readable before the mode is even
                 // selected — the whole point of #269.
-                ForEach(MusicTask.allCases, id: \.self) { t in
-                    Text(L10n.text(CoverWeightsFetch.modeLabel(t, decision: t == .cover ? coverWeights : .ready))).tag(t)
+                ForEach(model.availableTasks, id: \.self) { t in
+                    let decision: CoverWeightsFetch.Decision = (model.supportsSourceAudio && t == .cover) ? coverWeights : .ready
+                    Text(L10n.text(CoverWeightsFetch.modeLabel(t, decision: decision))).tag(t)
                 }
             }
             .labelsHidden())
-            Text(L10n.text(
-                 task == .cover
-                 ? "Re-sings an existing track in the style you describe: melody and structure stay, the caption and lyrics decide the rest."
-                 : (task == .complete
-                    ? "Builds an arrangement around a vocal stem (or any part): pick the instruments to add, or leave them all off to let the model decide."
-                    : "A new track from the style prompt and lyrics.")
-))
+            Text(L10n.text(modeHint))
                 .font(.app(.caption2)).foregroundStyle(.secondary)
-            coverWeightsNotice
+            if model.supportsSourceAudio { coverWeightsNotice }
         }
     }
 
@@ -948,6 +975,16 @@ struct MusicGenView: View {
                 Text("Tempo and key are written into the style prompt for this model — it has no separate fields for them.")
                     .font(.app(.caption2)).foregroundStyle(.secondary)
             }
+            if model.supportsAceMusicScore && task == .text2music {
+                VStack(alignment: .leading, spacing: 2) {
+                    Toggle(isOn: $useAbc) {
+                        Text("Plan ABC score before rendering").font(.app(.caption))
+                    }
+                    .toggleStyle(.checkbox)
+                    Text("Writes an intermediate ABC score and saves it beside the WAV so you can edit and re-render in Cover mode.")
+                        .font(.app(.caption2)).foregroundStyle(.secondary)
+                }
+            }
             Text("Same seed + prompt reproduces the track.")
                 .font(.app(.caption2)).foregroundStyle(.secondary)
         }
@@ -1020,6 +1057,8 @@ struct MusicGenView: View {
                           || !MusicGenRequest.lyricsSatisfied(model: model, lyrics: lyrics,
                                                               instrumental: instrumental)
                           || (sourceTask && srcAudioURL == nil)
+                          || (model.supportsAceMusicScore && task == .cover
+                              && score.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                           || (lanModel == nil && !downloads.bundleReady(model.bundle)))
             }
         }
@@ -1102,12 +1141,13 @@ struct MusicGenView: View {
         instrumental = s.instrumental
         plan = s.plan
         score = s.score
+        useAbc = s.useAbc
         showAdvanced = s.showAdvanced
         prompt = s.prompt
         lyrics = s.lyrics
         lyricsHeight = PromptEditorHeight.clamp(s.lyricsHeight)
         refAudioURL = s.refAudioPath.flatMap { FileManager.default.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil }
-        task = s.task
+        task = model.availableTasks.contains(s.task) ? s.task : .text2music
         srcAudioURL = s.srcAudioPath.flatMap { FileManager.default.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil }
         srcSeconds = srcAudioURL.flatMap { SourceTrackLength.seconds(ofWavAt: $0) }
         coverStrength = s.coverStrength
@@ -1135,6 +1175,7 @@ struct MusicGenView: View {
         s.instrumental = instrumental
         s.plan = plan
         s.score = score
+        s.useAbc = useAbc
         s.showAdvanced = showAdvanced
         s.prompt = prompt
         s.lyrics = lyrics
@@ -1262,6 +1303,7 @@ struct MusicGenView: View {
             keepResident: keepResident,
             plan: plan,
             score: score,
+            useAbc: useAbc,
             refAudioPath: refAudioURL?.path,
             task: task,
             srcAudioPath: srcAudioURL?.path,

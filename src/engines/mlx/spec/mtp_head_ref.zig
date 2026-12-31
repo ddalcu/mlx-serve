@@ -31,8 +31,8 @@ pub const MAX_ROUND_DRAFTS: usize = @max(mtp_mod.MAX_DEPTH, mtp_lookup.MAX_DRAFT
 
 pub const MtpHeadRef = union(enum) {
     qwen: *mtp_mod.MtpModel,
-    /// qwen4_exp: the head and its history live on the plugin's trunk module
-    /// (`qwen4_mtp`, module-owned ⇒ single-flight); row r of the history is
+    /// qwen4_exp: weights live on the plugin's trunk module (`qwen4_mtp`) and
+    /// per-request history swaps in via `Qwen4MtpState`; row r of the history is
     /// (pre-mixer stream at position r, token r+1), query position r+1.
     qwen4: *Qwen4Trunk,
     /// A served model's head (`SpecHooks.head`); its cache is a one-layer `KVCache` (`MtpCacheRef.qwen`).
@@ -325,6 +325,8 @@ pub const MtpCacheRef = union(enum) {
         kv: KVCache,
         ssm: []SSMCacheEntry,
         next_head: u32 = 0,
+        /// How far the trunk is ahead of the history (`bindTrunk`): a tensor group's head step names its hidden rows by it.
+        trunk_ahead: i64 = 0,
 
         pub fn init(allocator: std.mem.Allocator, heads: u32) !PluginRef {
             var cache = try KVCache.init(allocator, heads);
@@ -421,6 +423,11 @@ pub const MtpCacheRef = union(enum) {
                 break :blk r.t;
             },
         };
+    }
+
+    /// The next history row pairs with the trunk's hidden row at `at`, the ones after it with the rows that follow.
+    pub fn bindTrunk(self: *MtpCacheRef, at: usize) void {
+        if (self.* == .plugin) self.plugin.trunk_ahead = @as(i64, @intCast(at)) - @as(i64, @intCast(self.plugin.kv.seqLen(0)));
     }
 
     pub fn truncate(self: *MtpCacheRef, len: usize, s: mlx.mlx_stream) !void {

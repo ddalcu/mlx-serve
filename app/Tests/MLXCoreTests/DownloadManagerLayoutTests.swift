@@ -110,6 +110,20 @@ final class DownloadManagerLayoutTests: XCTestCase {
         XCTAssertTrue(paths.contains("audio_tokenizer/config.json"))
     }
 
+    /// The files of the two recommended Sushi packs the engine reads, as their repos list them.
+    func testSelectNeededFilesTakesASushiPackWholeButItsCardArt() {
+        let qwen = ["config.json", "layer-0.safetensors", "mtp-0.safetensors", "ngram-00000.safetensors",
+                    "trunk-stq.safetensors", "tokenizer.json", "chat_template.jinja",
+                    "loop/loop_adapter_mlx.json", "loop/loop_adapter_mlx.safetensors"]
+        let nano = [".mistral5-stq", "params.json", "tekken.json", "consolidated-00001-of-00031.safetensors",
+                    "consolidated.safetensors.index.json", "expert_usage.json", "tune-manifest.json"]
+        for pack in [qwen, nano] {
+            let listing = (pack + ["assets/decode.png", ".gitattributes", "README.md"])
+                .map { ["path": $0, "type": "file", "size": 10] as [String: Any] }
+            XCTAssertEqual(Set(DownloadManager.selectNeededFiles(from: listing).map { $0.0 }), Set(pack))
+        }
+    }
+
     func testSelectNeededFilesIncludesMtpSidecarSkipsOtherNestedDirs() {
         let entries: [[String: Any]] = [
             ["path": "config.json", "type": "file", "size": 100],
@@ -1090,5 +1104,89 @@ final class HuggingFaceRootTests: XCTestCase {
         XCTAssertEqual(merged["HF_HOME"], "/from/process",
                        "a launch that DOES carry the var is authoritative")
         XCTAssertEqual(merged["HF_TOKEN"], "shell")
+    }
+
+    /// Directory scan caching skips recursive directorySize + JSON parsing for settled folders
+    /// while invalidating on file/config edits and bypassing folders with `.partial` files.
+    func testMakeLocalModelsCacheInvalidatesOnChangesAndBypassesPartials() throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("acme/cached-model")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let cfgPath = (dir as NSString).appendingPathComponent("config.json")
+        let shardPath = (dir as NSString).appendingPathComponent("model.safetensors")
+        try #"{"model_type":"qwen3"}"#.write(toFile: cfgPath, atomically: true, encoding: .utf8)
+        try Data(count: 2_000_000).write(to: URL(fileURLWithPath: shardPath))
+
+        let first = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached-model", idKey: "acme/cached-model", source: .mlxServe)
+        let second = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached-model", idKey: "acme/cached-model", source: .mlxServe)
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(first.first?.modelType, "qwen3")
+
+        // Adding a `.partial` file bypasses cache and picks up growing bytes immediately.
+        let partialPath = (dir as NSString).appendingPathComponent("model-00002.safetensors.partial")
+        try Data(count: 100_000).write(to: URL(fileURLWithPath: partialPath))
+        let partial1 = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached-model", idKey: "acme/cached-model", source: .mlxServe)
+        XCTAssertEqual(partial1.first?.defect, .interruptedDownload)
+        try Data(count: 500_000).write(to: URL(fileURLWithPath: partialPath))
+        let partial2 = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached-model", idKey: "acme/cached-model", source: .mlxServe)
+        XCTAssertGreaterThan(partial2.first?.sizeBytes ?? 0, partial1.first?.sizeBytes ?? 0)
+
+        // Removing partial + modifying config.json invalidates settled cache cleanly.
+        try FileManager.default.removeItem(atPath: partialPath)
+        try #"{"model_type":"qwen4_moe"}"#.write(toFile: cfgPath, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: cfgPath)
+        let updated = DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached-model", idKey: "acme/cached-model", source: .mlxServe)
+        XCTAssertEqual(updated.first?.modelType, "qwen4_moe")
+        XCTAssertNil(updated.first?.defect)
+    }
+
+    private func scan(_ dir: String) -> LocalModel? {
+        DownloadManager.makeLocalModels(atDir: dir, displayName: "acme/cached", idKey: "acme/cached", source: .mlxServe).first
+    }
+
+    /// The last shard of a split quant lands by a rename inside the quant's subfolder.
+    func testAShardLandingInASubfolderEndsTheInterruptedState() throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("acme/split-gguf")
+        let quant = (dir as NSString).appendingPathComponent("Q4")
+        try FileManager.default.createDirectory(atPath: quant, withIntermediateDirectories: true)
+        let first = (quant as NSString).appendingPathComponent("m-00001-of-00002.gguf")
+        let second = (quant as NSString).appendingPathComponent("m-00002-of-00002.gguf")
+        try Data(count: 2_000_000).write(to: URL(fileURLWithPath: first))
+        try Data(count: 2_000_000).write(to: URL(fileURLWithPath: second + ".partial"))
+        XCTAssertEqual(scan(dir)?.defect, .interruptedDownload)
+
+        try FileManager.default.moveItem(atPath: second + ".partial", toPath: second)
+
+        XCTAssertNotNil(scan(dir))
+        XCTAssertNil(scan(dir)?.defect)
+    }
+
+    func testWeightsArrivingInASubfolderAreSeen() throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("acme/pack")
+        let sub = (dir as NSString).appendingPathComponent("transformer")
+        try FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+        try "{}".write(toFile: (dir as NSString).appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(scan(dir)?.defect, .missingWeights)
+
+        try Data(count: 2_000_000).write(to: URL(fileURLWithPath: (sub as NSString).appendingPathComponent("model.safetensors")))
+
+        XCTAssertNil(scan(dir)?.defect)
+    }
+
+    /// A file growing under its own name leaves the folder's own mtime and entry count alone.
+    func testAFileGrowingInPlaceIsSeen() throws {
+        let dir = (tempRoot as NSString).appendingPathComponent("acme/growing")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try "{}".write(toFile: (dir as NSString).appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        let shard = (dir as NSString).appendingPathComponent("model.safetensors")
+        try Data(count: 10).write(to: URL(fileURLWithPath: shard))
+        XCTAssertEqual(scan(dir)?.defect, .missingWeights)
+
+        let handle = try XCTUnwrap(FileHandle(forWritingAtPath: shard))
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(count: 2_000_000))
+        try handle.close()
+
+        XCTAssertNil(scan(dir)?.defect)
+        XCTAssertGreaterThan(scan(dir)?.sizeBytes ?? 0, 2_000_000)
     }
 }
