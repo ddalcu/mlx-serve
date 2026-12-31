@@ -3108,11 +3108,16 @@ struct ChatDetailView: View {
             inputFocused = true
             syncTogglesFromSession()
             restoreAttachedFolderIfNeeded()
+            restoreDraft()
             recoverSteeringNoteIfIdle()
             applyScroll(.transcriptShown)
             watchPaste()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            stashDraft(for: sessionId)
+        }
         .onDisappear {
+            stashDraft(for: sessionId)
             // Generation lives on the app-level engine now — closing the chat
             // window must NOT cancel an in-flight turn (the voice assistant may
             // be driving it with no window open). Only tear down this view's
@@ -3176,6 +3181,12 @@ struct ChatDetailView: View {
             guard !isExternalBridgeSession,
                   let idx = appState.chatSessions.firstIndex(where: { $0.id == sessionId }) else { return }
             appState.chatSessions[idx].useMCP = newValue
+        }
+        // Ahead of the handlers below, which put a steering note into the field:
+        // it must land on the incoming chat's draft, not the outgoing one's.
+        .onChange(of: sessionId) { old, _ in
+            stashDraft(for: old)
+            restoreDraft()
         }
         .onChange(of: composerState) { _, state in
             if state == .idle {
@@ -4001,6 +4012,24 @@ struct ChatDetailView: View {
         proceedSend()
     }
 
+    // MARK: - Drafts
+
+    private func stashDraft(for id: UUID) {
+        // A chat that was just deleted takes its draft with it.
+        guard appState.chatSessions.contains(where: { $0.id == id }) else { return }
+        appState.composerDrafts.stash(ComposerDraft(text: inputText, images: pendingImages, docs: pendingDocs,
+                                                    videos: pendingVideos, audio: pendingAudio), for: id)
+    }
+
+    private func restoreDraft() {
+        let draft = appState.composerDrafts.draft(for: sessionId)
+        inputText = draft.text
+        pendingImages = draft.images
+        pendingDocs = draft.docs
+        pendingVideos = draft.videos
+        pendingAudio = draft.audio
+    }
+
     // MARK: - Steering notes
 
     private var steeringNote: String? { chatEngine.steering.note(for: sessionId) }
@@ -4084,6 +4113,7 @@ struct ChatDetailView: View {
                            reasoningEffort: reasoningEffort, mcp: mcpMode).record()
         }
         inputText = ""
+        appState.composerDrafts.forget([sessionId])
         if !pdfText.isEmpty {
             text = text.isEmpty ? pdfText : pdfText + "\n\n" + text
         }
