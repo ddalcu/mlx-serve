@@ -33,7 +33,7 @@ fn toolParametersFor(tools: std.json.Value, name: []const u8) ?std.json.ObjectMa
     return null;
 }
 
-fn toolPropertiesFor(tools: std.json.Value, name: []const u8) ?std.json.ObjectMap {
+pub fn toolPropertiesFor(tools: std.json.Value, name: []const u8) ?std.json.ObjectMap {
     const params = toolParametersFor(tools, name) orelse return null;
     const props = params.get("properties") orelse return null;
     if (props != .object) return null;

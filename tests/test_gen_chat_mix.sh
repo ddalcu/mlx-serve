@@ -36,7 +36,10 @@ if [ -n "$MESH" ] && [ ! -f "$MESH/paint/config.json" ]; then MESH=""; fi
 MODELS=("$CHAT" "$IMAGE" "$TTS" "$MUSIC")
 [ -z "$MESH" ] || MODELS+=("$MESH")
 total=0
-for m in "${MODELS[@]}"; do total=$((total + $(model_gb "$m"))); done
+for m in "${MODELS[@]}"; do
+    gb=$(model_gb "$m") && [ "$gb" -gt 0 ] || { echo "SKIP: missing or unreadable pack size for $m"; exit 0; }
+    total=$((total + gb))
+done
 [ "$total" -le "$(max_model_gb)" ] || { echo "SKIP: the set is ${total} GB, this box admits $(max_model_gb) GB"; exit 0; }
 
 [ "$(uname)" = Darwin ] || { echo "SKIP: chat does not interleave with media jobs on CUDA"; exit 0; }

@@ -191,6 +191,9 @@ pub const LoadedModel = struct {
     /// entry is still an `.unloaded` stub.
     arch_hint: []const u8,
 
+    discovered: bool = false,
+    retired_next: ?*LoadedModel = null,
+
     // ── Mlx-allocating state. Non-null iff state == .ready (or transitioning
     //    out of .ready via eviction). Owned by this entry; freed in deinit.
 
@@ -261,11 +264,15 @@ pub const LoadedModel = struct {
     /// Whether src/sdk/quant/gguf would claim this (unloaded) entry; answered
     /// once, on the first `/v1/models` render.
     mlx_gguf_claim: ?bool = null,
+    /// The startup MLX route for --model, including a GGUF folder registered outside discovery.
+    launch_mlx_gguf: bool = false,
     /// The served context (`served_context.zig`, its one writer): decided at load, kept across eviction so a reload
     /// under the same key serves the same number.
     served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
-    /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits); answered once, like the claim.
+    /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits), cached until the Splash pick changes.
     engines: ?u8 = null,
+    /// Whether a load would take Splash at the last refresh, even if the draft lives outside this pack.
+    splash_takes: bool = false,
     /// The DFlash2 draft that would move this pack to Splash (`models.refreshStubs`).
     splash_offer: ?@import("../engines/served.zig").DraftOffer = null,
 
@@ -522,7 +529,6 @@ pub const LoadedModel = struct {
             self.config = null;
         }
     }
-
 };
 
 /// Snapshot of a single entry, returned by `ModelRegistry.snapshot` for
@@ -577,6 +583,10 @@ pub const ModelRegistry = struct {
     /// are heap-allocated and owned by the registry. Iteration order isn't
     /// guaranteed; snapshot sorts by `last_used_ns` desc for stable output.
     entries: std.StringHashMap(*LoadedModel),
+
+    // Requests can borrow entry pointers and ids until shutdown.
+    retired: ?*LoadedModel = null,
+    rescan_mutex: std.Io.Mutex = .init,
 
     /// Default model id used when a request doesn't specify `model` (or
     /// specifies the literal "mlx-serve"). Borrowed from the corresponding
@@ -664,7 +674,8 @@ pub const ModelRegistry = struct {
         if (discovery) |d| {
             errdefer self.deinitInternal();
             for (d.models) |m| {
-                _ = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+                const stub = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+                stub.discovered = true;
             }
         }
 
@@ -687,6 +698,12 @@ pub const ModelRegistry = struct {
             self.allocator.destroy(entry);
         }
         self.entries.deinit();
+        while (self.retired) |entry| {
+            self.retired = entry.retired_next;
+            entry.deinit();
+            self.allocator.destroy(entry);
+        }
+
         if (self.discovery) |*d| d.deinit();
     }
 
@@ -746,6 +763,19 @@ pub const ModelRegistry = struct {
         try self.entries.putNoClobber(stub.id, stub);
         _ = self.generation.fetchAdd(1, .monotonic);
         return stub;
+    }
+
+    /// A direct --model launch should keep an existing discovery entry. When
+    /// only an external engine knows the pack, the legacy config used by the
+    /// host may say "unknown" even though discovery knows its architecture.
+    pub fn entryForDir(self: *ModelRegistry, id: []const u8, path: []const u8, external_engine: bool) !*LoadedModel {
+        if (self.peek(id)) |e| return e;
+        if (self.peekByPath(path)) |e| return e;
+        if (!external_engine) return self.registerStub(id, path, null);
+        const probe = model_discovery.probeModelDir(self.io, self.allocator, path) catch
+            return self.registerStub(id, path, null);
+        defer self.allocator.free(probe.model_type);
+        return self.registerStubWithArch(id, path, null, probe.model_type);
     }
 
     /// The entry a `--model` GGUF file boots as: the discovered entry that serves it (its folder, when the folder picks
@@ -858,17 +888,44 @@ pub const ModelRegistry = struct {
         return null;
     }
 
-    /// Re-run discovery over the roots the server booted with and absorb NEW
-    /// dirs as `.unloaded` stubs (`POST /v1/models/rescan` — the Model
-    /// Browser downloads models while the server runs, and a boot-only scan
-    /// can't see them). An id or path already registered wins (first-wins,
-    /// like boot) and live entries are never re-pointed or removed; a failed
-    /// load still found on disk goes back to `.unloaded` so the next load
-    /// re-reads its dir. Returns the number of stubs added. No roots (a
-    /// `--model`-only server) rescans nothing.
+    fn canRetireLocked(self: *ModelRegistry, entry: *LoadedModel) bool {
+        return entry.discovered and (entry.state == .unloaded or entry.state == .error_state) and
+            entry.refcount.load(.acquire) == 0 and
+            (self.default_promoted or !std.mem.eql(u8, self.default_id, entry.id));
+    }
+
+    /// Check paths outside the registry lock and keep entries on ambiguous filesystem errors.
+    fn missingStubs(self: *ModelRegistry, candidates: *std.ArrayList(*LoadedModel)) !void {
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            var it = self.entries.valueIterator();
+            while (it.next()) |entry| {
+                if (self.canRetireLocked(entry.*)) try candidates.append(self.allocator, entry.*);
+            }
+        }
+        var missing: usize = 0;
+        for (candidates.items) |entry| {
+            std.Io.Dir.cwd().access(self.io, entry.path, .{}) catch |err| {
+                if (err == error.FileNotFound) {
+                    candidates.items[missing] = entry;
+                    missing += 1;
+                }
+            };
+        }
+        candidates.shrinkRetainingCapacity(missing);
+    }
+
+    /// Refresh the discovery roots, retiring missing inactive stubs and adding new ones.
+    /// The return value counts additions only.
     pub fn rescan(self: *ModelRegistry) !u32 {
         const roots = if (self.discovery) |d| d.roots else &.{};
         if (roots.len == 0) return 0;
+        self.rescan_mutex.lockUncancelable(self.io);
+        defer self.rescan_mutex.unlock(self.io);
+        var missing: std.ArrayList(*LoadedModel) = .empty;
+        defer missing.deinit(self.allocator);
+        try self.missingStubs(&missing);
         var found = try model_discovery.discoverModelsMany(self.io, self.allocator, roots);
         defer found.deinit();
         // Resolved before the lock: a registered spelling of the folder may differ.
@@ -882,6 +939,17 @@ pub const ModelRegistry = struct {
         var cleared: u32 = 0;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        for (missing.items) |entry| {
+            if (!self.canRetireLocked(entry)) continue;
+            if (std.mem.eql(u8, self.default_id, entry.id)) {
+                self.default_id = "";
+                self.default_promoted = false;
+            }
+            _ = self.entries.remove(entry.id);
+            entry.retired_next = self.retired;
+            self.retired = entry;
+            _ = self.generation.fetchAdd(1, .monotonic);
+        }
         for (found.models, reals) |m, real| {
             if (self.entries.get(m.id)) |e| {
                 if (e.state == .error_state and std.mem.eql(u8, e.path, m.path)) {
@@ -892,7 +960,8 @@ pub const ModelRegistry = struct {
                 continue;
             }
             if (self.findDirLocked(m.path, real) != null) continue;
-            _ = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+            const stub = try self.registerStubWithArch(m.id, m.path, m.bytes_on_disk, m.model_type);
+            stub.discovered = true;
             added += 1;
         }
         if (cleared > 0) log.info("[registry] rescan cleared {d} failed load(s)\n", .{cleared});
@@ -1725,6 +1794,23 @@ test "ModelRegistry: registerStubWithArch keeps the discovery arch hint" {
     // Plain registerStub keeps an empty hint (no arch known).
     const plain = try reg.registerStub("foo", "/path/to/foo", 1024);
     try testing.expectEqualStrings("", plain.arch_hint);
+}
+
+test "ModelRegistry: direct engine launch preserves raw params architecture and reuses discovery" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 3, 0, null);
+    defer reg.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = @embedFile("../../fixtures/model-configs/nemochonk.json") });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    const direct = try reg.entryForDir("nemo", path, true);
+    try testing.expectEqualStrings("mistral_large5", direct.arch_hint);
+    try testing.expectEqual(direct, try reg.entryForDir("org/nemo", path, true));
+    try testing.expectEqual(direct, try reg.entryForDir("nemo", path, false));
+    const fallback = try reg.entryForDir("unknown", "/nonexistent/engine-model", true);
+    try testing.expectEqualStrings("", fallback.arch_hint);
 }
 
 test "ModelRegistry: registerByPath reuses an existing id without touching the filesystem" {
@@ -2782,7 +2868,7 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     chat2.config = null;
 }
 
-test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, idempotent)" {
+test "ModelRegistry: rescan adds new stubs and removes missing ones" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2798,9 +2884,10 @@ test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, id
     const discovery = try model_discovery.discoverModelsMany(io, testing.allocator, &.{root});
     var reg = try ModelRegistry.init(testing.allocator, io, discovery, 3, 0, null);
     defer reg.deinit();
-    try testing.expect(reg.peek("org/first") != null);
+    const first = reg.peek("org/first") orelse return error.TestExpectedResult;
 
-    // A second model lands on disk AFTER boot (the Model Browser download).
+    try tmp.dir.deleteTree(io, "org/first");
+
     try tmp.dir.createDirPath(io, "org/second");
     try tmp.dir.writeFile(io, .{ .sub_path = "org/second/config.json", .data = "{\"model_type\":\"minimax_h3\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "org/second/transformer.safetensors", .data = "0123" });
@@ -2809,9 +2896,24 @@ test "ModelRegistry: rescan absorbs newly downloaded dirs as stubs (add-only, id
     const stub = reg.peek("org/second") orelse return error.TestExpectedResult;
     try testing.expectEqualStrings("minimax_h3", stub.arch_hint);
     try testing.expectEqual(LoadState.unloaded, stub.state);
-    // Idempotent: nothing new on disk, nothing added, the boot entry untouched.
+    try testing.expect(reg.peek("org/first") == null);
+    try testing.expectEqualStrings("org/first", first.id);
     try testing.expectEqual(@as(u32, 0), try reg.rescan());
-    try testing.expect(reg.peek("org/first") != null);
+    try testing.expectEqual(stub, reg.peek("org/second").?);
+
+    const manual = try reg.registerStub("manual", "/path/to/manual", null);
+    try reg.setDefault(stub.id);
+    try tmp.dir.deleteTree(io, "org/second");
+    try testing.expectEqual(@as(u32, 0), try reg.rescan());
+    try testing.expectEqual(stub, try reg.resolveEntry(""));
+    try testing.expectEqual(manual, reg.peek("manual").?);
+
+    try reg.setDefault(manual.id);
+    const generation = reg.generation.load(.monotonic);
+    try testing.expectEqual(@as(u32, 0), try reg.rescan());
+    try testing.expect(reg.peek(stub.id) == null);
+    try testing.expect(reg.generation.load(.monotonic) > generation);
+    try testing.expectError(error.UnknownModelId, reg.resolveEntry(stub.id));
 }
 
 test "ModelRegistry: rescan adds no second entry for a folder registered through a symlink" {

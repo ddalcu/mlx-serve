@@ -222,6 +222,12 @@ struct ChatImage: Identifiable, Codable, Equatable {
 
 enum ThinkingDuration {
 
+    /// While it runs: the reply's token count so far. Shown from the second
+    /// token, so there is no singular to spell.
+    static func liveLabel(tokens: Int) -> String {
+        tokens > 1 ? L10n.format("Thinking · %lld tokens", tokens) : L10n.text("Thinking")
+    }
+
     /// "Thinking" until measured, then "Thinking took 2 minutes 7 seconds".
     static func label(seconds: Double?) -> String {
         guard let seconds, seconds >= 1 else { return "Thinking" }
@@ -437,7 +443,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     }
 }
 
-struct ModelInfo {
+struct ModelInfo: Equatable {
     // This request alias shares the same weights and takes no extra resident model slot.
     var glpID: String? = nil
     var name: String
@@ -598,24 +604,10 @@ struct ModelInfo {
         return "\(name[name.startIndex..<at]) · \(name[name.index(after: at)...])"
     }
 
-    /// Which backend serves this model — drives the engine-aware Settings UI
-    /// so toggles that don't apply (e.g. MLX `--kv-quant` on a GGUF target)
-    /// are hidden instead of silently no-op'ing. The server's own
-    /// `meta.engine` report wins; the `architecture` inference is the legacy
-    /// fallback for servers that pre-date the field.
+    /// The server's engine report wins over architecture inference on older servers.
     var engine: ServerEngine {
-        switch engineName {
-        case "mlx": return .mlx
-        case "mlx-gguf": return .mlxGguf
-        case "llama", "gguf": return .llama
-        case "sushi": return .sushi
-        case "splash": return .splash
-        default: break // pre-field server or unknown future value → infer
-        }
-        switch architecture {
-        case "gguf": return .llama
-        default: return .mlx
-        }
+        if let reported = ServerEngine(rawValue: engineName) { return reported }
+        return engineName == "gguf" || architecture == "gguf" ? .llama : .mlx
     }
 
     /// Short "speedup active" badge for the tray under the model name, or nil
@@ -630,20 +622,7 @@ struct ModelInfo {
     }
 
     /// The engine serving it, for the tray's badge.
-    var engineBadge: String {
-        switch engineName {
-        case "ane": return "ANE"
-        case "plugin": return "Plugin"
-        default: break
-        }
-        switch engine {
-        case .mlx: return "MLX"
-        case .llama: return "GGUF"
-        case .mlxGguf: return "MLX GGUF"
-        case .sushi: return "Sushi"
-        case .splash: return "Splash"
-        }
-    }
+    var engineBadge: String { engine == .llama ? "GGUF" : engine.badge }
 
     /// Accent color category shared by tray and My Models engine chips.
     enum EngineBadgeTone: Equatable { case neutral, purple, cyan, orange }
@@ -656,8 +635,6 @@ struct ModelInfo {
         default: return .neutral
         }
     }
-
-    var engineBadgeTone: EngineBadgeTone { Self.engineBadgeTone(for: engineBadge) }
 
     /// "KV4" / "KV8" while this model stores a quantized KV cache.
     var kvBadge: String? {
@@ -716,28 +693,35 @@ enum ModelSlotKind {
     }
 }
 
-/// Which embedded engine is serving the active model. The mlx-serve binary
-/// picks this at load time based on the model file/dir layout (`.gguf` →
-/// llama.cpp; `.safetensors` dir → MLX), so the Swift app reads
-/// `ModelInfo.engine` to decide which knobs are relevant. The Settings UI
-/// uses this to show MLX-only sections (PLD/drafter/KV-quant) only when
-/// they actually do something, and to surface a GGUF-specific section
-/// (--llama-kv-quant / --llama-cache-entries) when llama.cpp is active.
+/// Engines reported in /v1/models and named in Settings.
 enum ServerEngine: String, CaseIterable {
     /// MLX safetensors path (default).
     case mlx
     /// Embedded llama.cpp engine (any `.gguf`).
     case llama
     /// A `.gguf` served on the MLX path by lib/mlx-serve-gguf (`--mlx-gguf`).
-    case mlxGguf
+    case mlxGguf = "mlx-gguf"
     /// An STQ pack on Sushi's bundled engine: context, template and sampling apply; no MLX knob does.
     case sushi
     /// Splash's bundled Metal 4 + DFlash2 engine on M3+ / macOS 26.4+.
     case splash
+    case ane
+    case plugin
 
-    /// The MLX forward, whatever the weights' container: MLX-only knobs
-    /// (spec decode, kv-quant, prefix cache) apply here.
-    var isMlxPath: Bool { self == .mlx || self == .mlxGguf }
+    static let mlxPaths: [Self] = [.mlx, .mlxGguf]
+    var isMlxPath: Bool { Self.mlxPaths.contains(self) }
+
+    var badge: String {
+        switch self {
+        case .mlx: return "MLX"
+        case .mlxGguf: return "MLX GGUF"
+        case .llama: return "llama.cpp"
+        case .sushi: return "Sushi"
+        case .splash: return "Splash"
+        case .ane: return "ANE"
+        case .plugin: return "Plugin"
+        }
+    }
 }
 
 /// The `/props` "batching" object: does the loaded model share one decode
@@ -1119,6 +1103,9 @@ struct LocalModel: Identifiable, Hashable {
     /// What the running server serves this pack as (its row's `modality`; nil for a language model). An outside
     /// plugin's decision pack names only the trunk it rides in config.json, so the scan alone reads it as chat.
     var servedModality: String? = nil
+    /// Serves `/v1/embeddings` and no chat (`DownloadManager.servesEmbeddings`). Not set for `bert` and
+    /// `embedding_gemma2`, which `isChatPickable` excludes by type instead.
+    var servesEmbeddings: Bool = false
 
     /// A typed-decision pack: a built-in family by its type, or one the server serves as `decisions`.
     var isDecisionPack: Bool { isDecisionModelType(modelType) || servedModality == "decisions" }
@@ -1128,6 +1115,7 @@ struct LocalModel: Identifiable, Hashable {
 
     var isSupportedArchitecture: Bool {
         supportedModelTypes.contains(modelType) || isMediaModelType(mediaModelType)
+            || (modelType == "hy_v4_flash" && isStq)
             || OutsidePlugins.served.chat.contains(modelType) || OutsidePlugins.served.media.contains(modelType)
     }
 
@@ -1176,7 +1164,7 @@ struct LocalModel: Identifiable, Hashable {
     var isChatPickable: Bool {
         guard isUsable else { return false }
         return kind == .base && isSupportedArchitecture && modelType != "bert" && modelType != "embedding_gemma2" && modelType != "qwen3_asr" && modelType != "qwen3_forced_aligner" && !isMediaModelType(modelType)
-            && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil
+            && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil && !servesEmbeddings
     }
 
     /// `models` with what the server serves each one as, from its rows.

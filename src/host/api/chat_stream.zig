@@ -21,6 +21,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
 const io_util = @import("../../sdk/util/io_util.zig");
 const nowMs = io_util.nowMs;
+const Stopwatch = io_util.Stopwatch;
 const testing = std.testing;
 const http_server = @import("../http/server.zig");
 
@@ -235,6 +236,7 @@ pub fn handleStreamingGeneration(
     /// false disables the whole path.
     return_progress: bool,
 ) !void {
+    var timer = Stopwatch.init(stream.io);
     // Vision array ownership: held by this handler on entry, transfers to
     // the slot on submit (slot.deinit frees). Nulled before transfer so
     // the early-return defer is a no-op.
@@ -552,12 +554,13 @@ pub fn handleStreamingGeneration(
         try sendStreamTail(allocator, stream, chat_id, model_name, .{ .reason = finish_reason, .details = ts.finish_details }, try lps.take(), usage, if (timings_obj.len > 0) timings_obj else null);
     }
 
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
     // Per-slot timings come from the scheduler (ts.prefill_ns / ts.decode_ns,
     // populated in finalize); the bracket reports compute + any prefix reuse.
     var perf_buf: [160]u8 = undefined;
     const perf = formatPerfBracket(&perf_buf, ts.prompt_tokens, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns);
-    log.info("  <- {d}+{d} tokens streamed [{s}] [{s}]\n", .{
-        total_prompt, ts.completion_tokens, perf, finish_reason,
+    log.info("  <- {d}+{d} tokens streamed ({d}ms) [{s}] [{s}]\n", .{
+        total_prompt, ts.completion_tokens, elapsed_ms, perf, finish_reason,
     });
 }
 

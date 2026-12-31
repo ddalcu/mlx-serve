@@ -141,6 +141,109 @@ func trayHasNoUsableModels(_ localModels: [LocalModel], lanChatModelCount: Int =
     lanChatModelCount == 0 && !localModels.contains { $0.isChatPickable }
 }
 
+/// The tray's model menu, its own view so it is rebuilt only when a model or the pick changes: the tray's body
+/// re-runs on every streamed batch, open or closed, and a row costs a search of the server's list.
+///
+/// The one tray picker drives BOTH selections: a local model path (the
+/// existing `selectedModelPath` flow: launch/hot-switch) or a LAN model
+/// ("lan:<id>@<peer>" tags — recorded on the ServerManager and carried by
+/// every chat request; the local server proxies it to the hosting Mac).
+/// Picking a local model always clears the LAN choice.
+/// Tag semantics live in `ChatModelSelection`, shared with the chat window's
+/// toolbar picker — two copies is how one surface silently stops honouring a
+/// LAN selection.
+struct TrayModelPicker: View, Equatable {
+    let models: [LocalModel]
+    let served: [ModelInfo]
+    let selection: String
+    let pick: (String) -> Void
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.selection == b.selection && a.models == b.models && a.served == b.served
+    }
+
+    var body: some View {
+        // macOS .menu Pickers key the checkmark by item TITLE — two
+        // same-named rows (one GGUF, one MLX) both rendered selected.
+        // Suffix duplicated names with the engine tag so titles stay unique.
+        let dupNames = LocalModel.duplicateNames(in: models)
+        let lanChat = served.filter { $0.lanAdvertises("chat") }
+        return Picker("Model", selection: Binding(get: { selection }, set: pick)) {
+            localModelSection("MLX-Serve Models", models: models.filter { $0.source == .mlxServe }, dupNames: dupNames)
+            localModelSection(LocalModelSource.lmStudio.sectionTitle, models: models.filter { $0.source == .lmStudio }, dupNames: dupNames)
+            localModelSection(LocalModelSource.mtplx.sectionTitle, models: models.filter { $0.source == .mtplx }, dupNames: dupNames)
+            localModelSection(LocalModelSource.osaurus.sectionTitle, models: models.filter { $0.source == .osaurus }, dupNames: dupNames)
+            localModelSection("Hugging Face Cache", models: models.filter { $0.source == .huggingFace }, dupNames: dupNames)
+            localModelSection("Custom Folder", models: models.filter { $0.source == .custom }, dupNames: dupNames)
+            // Chat models other Macs share on this network (server running with
+            // LAN discovery on). Tags are "lan:"-prefixed so they can't collide
+            // with paths.
+            lanModelSection(ModelPalette.networkSection, models: lanChat.filter { $0.provider == nil })
+            lanModelSection(ModelPalette.providersSection, models: lanChat.filter { $0.provider != nil })
+        }
+        .labelsHidden()
+        .pickerStyle(.menu).font(.app(.body))
+    }
+
+    @ViewBuilder
+    private func localModelSection(_ title: String, models: [LocalModel], dupNames: Set<String>) -> some View {
+        if !models.isEmpty {
+            Section(L10n.text(title)) {
+                ForEach(models) { model in
+                    let label = modelPickerLabel(model, dupNames: dupNames)
+                    Text(L10n.text(label)).font(.app(.body)).tag(model.path)
+                    if let variant = model.glpVariant(in: served) {
+                        Text(verbatim: label + "+glp").font(.app(.body)).tag(variant.tag)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func lanModelSection(_ title: String, models: [ModelInfo]) -> some View {
+        if !models.isEmpty {
+            Section(L10n.text(title)) {
+                ForEach(models, id: \.name) { m in
+                    Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:\(m.name)")
+                }
+            }
+        }
+    }
+
+    private func modelPickerLabel(_ model: LocalModel, dupNames: Set<String>) -> String {
+        // `displayLabel`, not `name`: a GGUF repo ships several quants and each
+        // is its own row here, so the row has to say WHICH quant it loads
+        // ("unsloth/Qwen3.5-4B-GGUF · Q4_K_M") — sibling quants share a name.
+        var label = model.displayLabel
+        if dupNames.contains(label) {
+            label += " · \(model.engine.shortLabel)"
+        }
+        return label
+    }
+}
+
+struct EngineBadge: View {
+    let text: String
+
+    var body: some View {
+        let tint: Color = switch ModelInfo.engineBadgeTone(for: text) {
+        case .purple: .purple
+        case .cyan: .cyan
+        case .orange: .orange
+        case .neutral: .secondary
+        }
+        Text(verbatim: text)
+            .font(.app(.caption2).weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(tint.opacity(0.15))
+            .clipShape(Capsule())
+            .fixedSize()
+    }
+}
+
 struct StatusMenuView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var server: ServerManager
@@ -294,54 +397,10 @@ struct StatusMenuView: View {
     /// media/drafter downloads has a non-empty `localModels` but nothing the
     /// picker can actually offer, which used to render a broken empty dropdown
     /// instead of the "No models yet" message.
-    @ViewBuilder
-    private func localModelSection(_ title: String, models: [LocalModel], dupNames: Set<String>) -> some View {
-        if !models.isEmpty {
-            Section(L10n.text(title)) {
-                ForEach(models) { model in
-                    let label = modelPickerLabel(model, dupNames: dupNames)
-                    Text(L10n.text(label)).font(.app(.body)).tag(model.path)
-                    if let variant = model.glpVariant(in: server.allModels) {
-                        Text(verbatim: label + "+glp").font(.app(.body)).tag(variant.tag)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func lanModelSection(_ title: String, models: [ModelInfo]) -> some View {
-        if !models.isEmpty {
-            Section(L10n.text(title)) {
-                ForEach(models, id: \.name) { m in
-                    Text(L10n.text(m.lanDisplayName)).font(.app(.body)).tag("lan:\(m.name)")
-                }
-            }
-        }
-    }
-
     private var modelPicker: some View {
-        let pickable = appState.localModels.filter { $0.isChatPickable }
-        // macOS .menu Pickers key the checkmark by item TITLE — two
-        // same-named rows (one GGUF, one MLX) both rendered selected.
-        // Suffix duplicated names with the engine tag so titles stay unique.
-        let dupNames = LocalModel.duplicateNames(in: pickable)
-        let lanChat = server.lanModels(capability: "chat")
-        return Picker("Model", selection: trayModelSelection) {
-            localModelSection("MLX-Serve Models", models: pickable.filter { $0.source == .mlxServe }, dupNames: dupNames)
-            localModelSection(LocalModelSource.lmStudio.sectionTitle, models: pickable.filter { $0.source == .lmStudio }, dupNames: dupNames)
-            localModelSection(LocalModelSource.mtplx.sectionTitle, models: pickable.filter { $0.source == .mtplx }, dupNames: dupNames)
-            localModelSection(LocalModelSource.osaurus.sectionTitle, models: pickable.filter { $0.source == .osaurus }, dupNames: dupNames)
-            localModelSection("Hugging Face Cache", models: pickable.filter { $0.source == .huggingFace }, dupNames: dupNames)
-            localModelSection("Custom Folder", models: pickable.filter { $0.source == .custom }, dupNames: dupNames)
-            // Chat models other Macs share on this network (server running with
-            // LAN discovery on). Tags are "lan:"-prefixed so they can't collide
-            // with paths.
-            lanModelSection(ModelPalette.networkSection, models: lanChat.filter { $0.provider == nil })
-            lanModelSection(ModelPalette.providersSection, models: lanChat.filter { $0.provider != nil })
-        }
-        .labelsHidden()
-        .pickerStyle(.menu).font(.app(.body))
+        TrayModelPicker(models: appState.localModels.filter { $0.isChatPickable }, served: server.allModels,
+                        selection: appState.chatModelTag, pick: { appState.applyChatModelPick($0) })
+            .equatable()
     }
 
     /// The one state-driven action, plus the log window.
@@ -626,34 +685,6 @@ struct StatusMenuView: View {
         }
     }
 
-    /// The one tray picker drives BOTH selections: a local model path (the
-    /// existing `selectedModelPath` flow: launch/hot-switch) or a LAN model
-    /// ("lan:<id>@<peer>" tags — recorded on the ServerManager and carried by
-    /// every chat request; the local server proxies it to the hosting Mac).
-    /// Picking a local model always clears the LAN choice.
-    /// Tag semantics live in `ChatModelSelection`, shared with the chat window's
-    /// toolbar picker — two copies is how one surface silently stops honouring a
-    /// LAN selection.
-    private var trayModelSelection: Binding<String> {
-        Binding(
-            get: { appState.chatModelTag },
-            // Applying a pick is `AppState.applyChatModelPick` — one method,
-            // shared with the chat window's pill and the ⌘L palette.
-            set: { picked in appState.applyChatModelPick(picked) }
-        )
-    }
-
-    private func modelPickerLabel(_ model: LocalModel, dupNames: Set<String>) -> String {
-        // `displayLabel`, not `name`: a GGUF repo ships several quants and each
-        // is its own row here, so the row has to say WHICH quant it loads
-        // ("unsloth/Qwen3.5-4B-GGUF · Q4_K_M") — sibling quants share a name.
-        var label = model.displayLabel
-        if dupNames.contains(label) {
-            label += " · \(model.engine.shortLabel)"
-        }
-        return label
-    }
-
     /// One resident-model slot: modality icon, the whole name, copy and eject buttons; beneath it
     /// the badges (quant, engine, KV, spec-decode) and the resident size.
     @ViewBuilder
@@ -722,19 +753,7 @@ struct StatusMenuView: View {
                         .background(.quaternary)
                         .clipShape(Capsule())
                 }
-                let engineTint: Color = switch info.engineBadgeTone {
-                case .purple: .purple
-                case .cyan: .cyan
-                case .orange: .orange
-                case .neutral: .secondary
-                }
-                Text(verbatim: info.engineBadge)
-                    .font(.app(.caption2).weight(.semibold))
-                    .foregroundStyle(engineTint)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(engineTint.opacity(0.15))
-                    .clipShape(Capsule())
+                EngineBadge(text: info.engineBadge)
                     .help("Engine serving this model")
                 if let kv = info.kvBadge {
                     Text(kv)

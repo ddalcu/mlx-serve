@@ -180,6 +180,7 @@
               }}
             />
           </div>
+          <p class="field-note error-message" role="alert">{ws.sourceError}</p>
           <p class="field-note">
             {#if !ws.refs.length}
               {p.edit

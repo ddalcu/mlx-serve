@@ -19,16 +19,24 @@
 - **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, a required call (`tool_choice`) to NemoChonk or Mistral no longer arrives with empty arguments, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
 - **d1-3B decisions read pictures**: `images` on `/v1/decisions` now work on LiquidAI's d1-3B (bf16, fp16 and 8-bit), as they do on d1-2B. On both, a picture over 64 megapixels or thinner than 200:1 is refused, as is a request over 128 megapixels in all.
 - **Requests sent together** no longer fail or break each other's replies.
+- **`--max-concurrent` now limits Splash too**: with `--max-concurrent 4`, Splash runs 4 requests at once instead of 36; without the flag nothing changes.
 - **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
 - **Sushi and engine plugins** count against `--max-resident-mem` too: loading one unloads idle models first instead of running out of GPU memory.
+- **A model's own `kv_quant` and `int8_prefill` settings now reach Splash**. `"kv_quant": "off"` keeps a BF16 KV cache and `"int8_prefill": false` requests BF16 activations. On Muse-Glimmer 1.5, the Neural Engine still uses INT8 for its share of the feed-forward network.
 - **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
+- **Chat model pickers no longer offer Qwen3-Embedding** and other MLX embedding packs, whether or not the server is running; they stay in My Models (#983).
+- **The app** counts tokens while a model thinks, and voice mode, the Models list and long replies hold up the window less.
 - **Plugins** built for an earlier release are offered a rebuild after the update instead of showing a loader error.
 - **Downloads** no longer leave corrupt or half-installed models, and cancelling one keeps the models you already had.
 - **NVIDIA and Linux:** faster music generation (lossy MXFP8 by default on RTX 50 cards; `--no-w8a8` turns it off), no VRAM lost to a host-RAM reserve, compiled kernels survive a reboot, and long prompts no longer fail with `--kv-quant 4` or `8`.
 - **Homebrew:** STQ packs find their engine instead of failing to load.
 - **Every model Sushi supports now runs on it without an update here**: the server asks the bundled Sushi engine which packs it serves instead of keeping its own list, which adds Mistral 5 (NemoChonk) STQ packs. Packs MLX already serves stay on MLX.
+- **NemoChonk Nano runs on Splash**, pictures included, when its DFlash2 draft (`tlwu/NemoChonk-Nano-95B-A7B-DFlash2`) is on disk; the bundled Splash is now 1.9.3.
 - **New recommended models for every Mac**, the same list on the welcome screen, the first-run card and the Recommended tab: Qwen4 (Sushi) from 24 GB, Mistral 5 Nano from 36 GB and DeepSeek-V4.1-Flash on 256 and 512 GB. A model that does not fit your Mac is no longer suggested first.
 - **Sushi packs** now download with their optional looped-reasoning adapter.
+- **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
+- **A warm-up that a busy server cut short runs again at the next load**, instead of never.
+- **A streamed chat or `/v1/messages` reply logs how long it took**: its `<- N+M tokens streamed (Nms)` line carries the time, as a streamed `/v1/completions` reply's already did.
 
 ### Before you upgrade
 

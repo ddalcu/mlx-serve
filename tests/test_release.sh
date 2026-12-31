@@ -24,6 +24,18 @@ source "$ROOT/release.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 DISPATCH_LOG="$TMP/dispatched.log"
 
+# 2027-01-01 01:00 UTC is still December in the release workflow's time zone.
+year_boundary() (
+  export TZ=UTC
+  gh() { echo 0; }
+  date() {
+    if [ "$(uname -s)" = Darwin ]; then command date -r 1798765200 "$@"
+    else command date -d @1798765200 "$@"; fi
+  }
+  computed_release_version
+)
+ok "dispatch month follows New York across New Year" "$(year_boundary)" "26.12.1"
+
 # Stub the two externals so the gate can be exercised offline:
 #  - computed_release_version → whatever the test pins via FAKE_COMPUTED
 #  - gh → record the dispatch instead of calling GitHub

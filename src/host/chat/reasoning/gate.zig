@@ -792,7 +792,12 @@ pub const ReasoningGate = struct {
         try self.token_lens.append(allocator, token_text.len);
 
         const buf = self.text_buf.items;
-        if (self.toolHeld(buf)) return;
+        if (self.toolHeld(buf)) {
+            // A call sketched inside Muse's opening private thought cannot be the real call.
+            // Split that thought at its own boundary so its ATEM marker stops holding later updates.
+            if (self.dialect != .muse or self.think_closed or self.content_started or
+                !@import("muse.zig").closesPrivatePlan(buf)) return;
+        }
 
         const is_bare = isBareThinkDialect(self.dialect);
         switch (streamThinkGateScan(buf, self.enable_thinking, self.think_closed, self.prompt_opened_think, &self.think_scan)) {
@@ -1125,6 +1130,74 @@ fn collectGateText(
         .closed = closed,
         .budget_hit = budget_hit,
     };
+}
+
+test "ReasoningGate: Muse commentary streams before a tool without exposing the call" {
+    const a = testing.allocator;
+    // The actual call can follow a copy sketched in the private planning segment.
+    const sketch = "<atem:function_calls><atem:invoke name=\"draft\"></atem:invoke></atem:function_calls>";
+    for ([_][]const u8{ "Private plan.", "Private plan.\n" ++ sketch }) |thought| {
+        var g = ReasoningGate.init(.{ .dialect = .muse, .enable_thinking = true, .split_thinking = true, .gated = true, .has_tools = true });
+        defer g.deinit(a);
+        const out = try collectGateText(a, &g, &.{
+            .{ 1, " to=self" },
+            .{ 2, "<|message|>" },
+            .{ 3, thought },
+            .{ 4, "<|eom|>" },
+            .{ 5, "<|start|>" },
+            .{ 6, "assistant to=comm" },
+            .{ 7, "entary" },
+            .{ 8, "<|message|>" },
+            .{ 9, "Checking" },
+            .{ 10, " the forecast." },
+            .{ 11, "<|eom|>" },
+            .{ 12, "<|start|>" },
+            .{ 13, "assistant to=forecast" },
+            .{ 14, "<|message|>" },
+            .{ 15, "<atem:function_calls><atem:invoke name=\"forecast\">" },
+            .{ 16, "<atem:parameter name=\"city\">Paris</atem:parameter></atem:invoke></atem:function_calls>" },
+        }, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("Private plan.", out.reasoning);
+        try testing.expectEqualStrings("Checking the forecast.", out.content);
+        const plan = try g.toolParsePlan(a);
+        defer plan.deinit(a);
+        const calls = (try @import("../tools/pipeline.zig").parseToolCallsFromPlan(a, plan, .muse, false, null, true)) orelse return error.ExpectedCall;
+        defer {
+            for (calls) |call| {
+                a.free(call.name);
+                a.free(call.arguments);
+            }
+            a.free(calls);
+        }
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("forecast", calls[0].name);
+        try testing.expectEqualStrings("{\"city\":\"Paris\"}", calls[0].arguments);
+    }
+}
+
+test "ReasoningGate: Muse commentary leaves a later user answer visible" {
+    const a = testing.allocator;
+    const update = " to=commentary<|message|>Checking.<|eom|>";
+    const answer = "<|start|>assistant to=user<|message|>Finished.";
+    try testing.expectEqualStrings("Finished.", splitThinkBlockFor(update ++ answer, true, false, .muse).content);
+    var g = ReasoningGate.init(.{ .dialect = .muse, .enable_thinking = true, .split_thinking = true, .gated = true, .has_tools = true });
+    defer g.deinit(a);
+    const out = try collectGateText(a, &g, &.{
+        .{ 1, " to=commentary" },
+        .{ 2, "<|message|>" },
+        .{ 3, "Checking." },
+        .{ 4, "<|eom|>" },
+        .{ 5, "<|start|>" },
+        .{ 6, "assistant to=user" },
+        .{ 7, "<|message|>" },
+        .{ 8, "Finished." },
+    }, &.{});
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    try testing.expectEqualStrings("", out.reasoning);
+    try testing.expectEqualStrings("Checking.Finished.", out.content);
 }
 
 test "ReasoningGate atomic: lead_ws, tool-markup trim, budget=0, trailing newline, stops, and post-close closer" {
