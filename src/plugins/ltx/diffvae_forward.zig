@@ -220,13 +220,14 @@ pub fn load(allocator: std.mem.Allocator, path: [:0]const u8, load_s: S) !ltx.Co
         const key = e.key_ptr.*;
         const arr = e.value_ptr.*;
         if (!std.mem.endsWith(u8, key, ".weight") or mlx.mlx_array_ndim(arr) != 2) {
-            _ = mlx.mlx_array_eval(arr);
+            try mlx.check(mlx.mlx_array_eval(arr));
             continue;
         }
         const t = try transposeTo(arr, &[_]c_int{ 1, 0 }, load_s);
         defer _ = mlx.mlx_array_free(t);
         const c = try contig(t, load_s);
-        _ = mlx.mlx_array_eval(c);
+        errdefer _ = mlx.mlx_array_free(c);
+        try mlx.check(mlx.mlx_array_eval(c));
         _ = mlx.mlx_array_free(arr);
         e.value_ptr.* = c;
         transposed += 1;
@@ -332,8 +333,9 @@ const Ctx = struct {
             const prod = try mulArr(act, u, self.s);
             defer _ = mlx.mlx_array_free(prod);
             var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_matmul(&out, prod, w_down, self.s));
-            _ = mlx.mlx_array_eval(out);
+            try mlx.check(mlx.mlx_array_eval(out));
             try owned.append(self.alloc, out);
             _ = mlx.mlx_vector_array_append_value(vec, out);
         }
@@ -628,7 +630,7 @@ fn detStage(c: Ctx, x_in: mlx.mlx_array, stage: u32, drop_leading_frame: bool) !
         const nx = try naBlock(c, x, stage, @intCast(b), spec.kernel, rope);
         _ = mlx.mlx_array_free(x);
         x = nx;
-        _ = mlx.mlx_array_eval(x);
+        try mlx.check(mlx.mlx_array_eval(x));
     }
     return upsample(c, x, stage, drop_leading_frame);
 }
@@ -743,7 +745,7 @@ fn diffStep(c: Ctx, ctx_vol: mlx.mlx_array, x_t: mlx.mlx_array, t: f32, rope: Ro
         const nx = try diffBlock(c, x, ctx_vol, @intCast(b), mod, rope);
         _ = mlx.mlx_array_free(x);
         x = nx;
-        _ = mlx.mlx_array_eval(x);
+        try mlx.check(mlx.mlx_array_eval(x));
     }
     var nb: [256]u8 = undefined;
     const nk = std.fmt.bufPrint(&nb, "{s}.norm_out.weight", .{PREFIX}) catch return error.DiffVaeKeyTooLong;
@@ -954,7 +956,7 @@ pub fn decode(
         const nx = try detStage(c, x, @intCast(i), true);
         _ = mlx.mlx_array_free(x);
         x = nx;
-        _ = mlx.mlx_array_eval(x);
+        try mlx.check(mlx.mlx_array_eval(x));
         _ = mlx.mlx_clear_cache();
         if (opts.progress) |p| if (p.boundary()) return error.Cancelled;
     }
@@ -962,7 +964,6 @@ pub fn decode(
 
     // Content extent on the stage-4 grid (the ghost frames sit past it).
     const s4 = geom.stage4FromLatent(cfg, work_latent, true);
-    const s4_total: u32 = @intCast(mlx.getShape(feat_s4)[1]);
     const scale = geom.stage4PixelScale(cfg);
 
     // Noise for the WHOLE target, sliced per tile — independent per-tile noise
@@ -977,6 +978,8 @@ pub fn decode(
     };
     const noise = try randomNormal(&noise_shape, opts.seed, s);
     defer _ = mlx.mlx_array_free(noise);
+    // A discarded tile must never be the first writer of shared noise.
+    try mlx.check(mlx.mlx_array_eval(noise));
 
     const plan = planTiles(cfg, s4, if (opts.tile_tokens > 0) opts.tile_tokens else tileTokenBudget());
     var tbuf: [MAX_TILES_PER_AXIS]geom.Interval = undefined;
@@ -996,25 +999,24 @@ pub fn decode(
         _ = mlx.mlx_array_free(a);
     };
 
+    var retried = false;
+    var tile_index: usize = 0;
     for (t_tiles) |tt| {
         for (h_tiles) |ht| {
             for (w_tiles) |wt| {
-                if (opts.progress) |p| if (p.boundary()) return error.Cancelled;
-                const is_origin = tt.start == 0;
-                const pad_trailing = tt.end == s4[0];
-                const t_hi: c_int = if (pad_trailing) @intCast(s4_total) else @intCast(tt.end);
-                const feat = try sliceTile(feat_s4, .{ @intCast(tt.start), @intCast(ht.start), @intCast(wt.start) }, .{ t_hi, @intCast(ht.end), @intCast(wt.end) }, s);
-                defer _ = mlx.mlx_array_free(feat);
-
-                const tile_px = try decodeTile(c, feat, noise, tt, ht, wt, is_origin, pad_trailing, c_opts);
-                defer _ = mlx.mlx_array_free(tile_px);
-
-                if (n_tiles == 1) {
-                    accum = try astype(tile_px, .float32, s);
-                } else {
-                    const weighted = try applyTileWeights(allocator, tile_px, tt, ht, wt, s);
-                    defer _ = mlx.mlx_array_free(weighted);
-                    accum = try blendInto(accum, weighted, tt, ht, wt, work_px, cfg, s);
+                tile_index += 1;
+                while (true) {
+                    if (opts.progress) |p| if (p.boundary()) return error.Cancelled;
+                    if (mlx.errorPending()) return error.MlxError;
+                    const next = renderTile(c, feat_s4, noise, .{ tt, ht, wt }, if (n_tiles > 1) work_px else null, accum, c_opts) catch |err| {
+                        if (err != error.MlxError or !try recoverTile(s, retried)) return err;
+                        retried = true;
+                        log.warn("[diffvae] GPU reset discarded tile {d}/{d}, retrying once\n", .{ tile_index, n_tiles });
+                        continue;
+                    };
+                    if (accum) |prev| _ = mlx.mlx_array_free(prev);
+                    accum = next;
+                    break;
                 }
                 _ = mlx.mlx_clear_cache();
             }
@@ -1035,8 +1037,9 @@ pub fn decode(
     const t = try transposeTo(pixels, &[_]c_int{ 0, 4, 1, 2, 3 }, s);
     defer _ = mlx.mlx_array_free(t);
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_contiguous(&out, t, false, s));
-    _ = mlx.mlx_array_eval(out);
+    try mlx.check(mlx.mlx_array_eval(out));
     _ = mlx.mlx_clear_cache();
     return out;
 }
@@ -1059,6 +1062,36 @@ fn sliceTile(x: mlx.mlx_array, lo: [3]c_int, hi: [3]c_int, s: S) !mlx.mlx_array 
     defer _ = mlx.mlx_array_free(sliced);
     try mlx.check(mlx.mlx_slice(&sliced, x, &start, 5, &stop, 5, &str, 5, s));
     return contig(sliced, s);
+}
+
+const discarded_buffer = "kIOGPUCommandBufferCallbackErrorInnocentVictim";
+
+fn recoverTile(s: S, retried: bool) !bool {
+    if (mlx.gpuContextLost() or !mlx.takeErrorIf(discarded_buffer)) return false;
+    // Drain the same eval's remaining command buffers. A different fault must survive.
+    if (mlx.mlx_synchronize(s) != 0 and !mlx.takeErrorIf(discarded_buffer)) return false;
+    if (mlx.gpuContextLost()) return false;
+    if (retried) return error.DiffVaeGpuReset;
+    return true;
+}
+
+fn renderTile(c: Ctx, feat_s4: mlx.mlx_array, noise: mlx.mlx_array, region: [3]geom.Interval, canvas: ?[3]u32, accum: ?mlx.mlx_array, opts: Options) !mlx.mlx_array {
+    const tt, const ht, const wt = region;
+    const trailing = tt.out_end == mlx.getShape(noise)[1];
+    const t_hi: c_int = if (trailing) mlx.getShape(feat_s4)[1] else @intCast(tt.end);
+    const feat = try sliceTile(feat_s4, .{ @intCast(tt.start), @intCast(ht.start), @intCast(wt.start) }, .{ t_hi, @intCast(ht.end), @intCast(wt.end) }, c.s);
+    defer _ = mlx.mlx_array_free(feat);
+    const pixels = try decodeTile(c, feat, noise, tt, ht, wt, tt.start == 0, trailing, opts);
+    defer _ = mlx.mlx_array_free(pixels);
+    if (canvas) |work_px| {
+        const weighted = try applyTileWeights(c.alloc, pixels, tt, ht, wt, c.s);
+        defer _ = mlx.mlx_array_free(weighted);
+        return blendInto(accum, weighted, tt, ht, wt, work_px, c.cfg, c.s);
+    }
+    const out = try astype(pixels, .float32, c.s);
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
 }
 
 /// Stage 4 + the diffusion loop on one stage-4 feature tile, returning pixels
@@ -1087,7 +1120,7 @@ fn decodeTile(
         _ = mlx.mlx_array_free(ctx_vol);
         ctx_vol = packed_ctx;
     }
-    _ = mlx.mlx_array_eval(ctx_vol);
+    try mlx.check(mlx.mlx_array_eval(ctx_vol));
     _ = mlx.mlx_clear_cache();
 
     const csh = mlx.getShape(ctx_vol);
@@ -1153,7 +1186,7 @@ fn decodeTile(
             _ = mlx.mlx_array_free(x_t);
             x_t = nx;
         }
-        _ = mlx.mlx_array_eval(x_t);
+        try mlx.check(mlx.mlx_array_eval(x_t));
         _ = mlx.mlx_clear_cache();
     }
     return unpatchify(x_t, c.cfg.patch_size, s);
@@ -1175,9 +1208,10 @@ fn applyTileWeights(
     for (0..3) |a| {
         if (mlx.getShape(x)[a + 1] != want[a]) {
             const cropped = try sliceAxis(x, a + 1, 0, want[a], s);
+            defer _ = mlx.mlx_array_free(cropped);
+            const packed_crop = try contig(cropped, s);
             _ = mlx.mlx_array_free(x);
-            x = try contig(cropped, s);
-            _ = mlx.mlx_array_free(cropped);
+            x = packed_crop;
         }
     }
     const ivs = [3]geom.Interval{ tt, ht, wt };
@@ -1214,8 +1248,12 @@ fn blendInto(
         defer _ = mlx.mlx_array_free(zero);
         const shape = [_]c_int{ 1, @intCast(work_px[0]), @intCast(work_px[1]), @intCast(work_px[2]), @intCast(cfg.out_channels) };
         var z = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(z);
         try mlx.check(mlx.mlx_full(&z, &shape, shape.len, zero, .float32, s));
         break :blk z;
+    };
+    defer if (accum == null) {
+        _ = mlx.mlx_array_free(buf);
     };
     const sh = mlx.getShape(buf);
     const start = [_]c_int{ 0, @intCast(tt.out_start), @intCast(ht.out_start), @intCast(wt.out_start), 0 };
@@ -1227,9 +1265,10 @@ fn blendInto(
     const summed = try addArr(cur, tile, s);
     defer _ = mlx.mlx_array_free(summed);
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_slice_update(&out, buf, summed, &start, 5, &stop, 5, &str, 5, s));
-    _ = mlx.mlx_array_free(buf);
-    _ = mlx.mlx_array_eval(out);
+    // Keep the previous accumulator live so MLX cannot donate it to a failed update.
+    try mlx.check(mlx.mlx_array_eval(out));
     return out;
 }
 
@@ -1255,6 +1294,80 @@ fn cropContent(x: mlx.mlx_array, content_px: [3]u32, h_before: u32, w_before: u3
 // ── tests ────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "ltx diffvae recovery: only one discarded command buffer can trigger replay" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var buf: [512]u8 = undefined;
+    _ = mlx.takeError(&buf);
+    defer _ = mlx.takeError(&buf);
+    mlx.latchErrorForTest("kIOGPUCommandBufferCallbackErrorInnocentVictim");
+    try testing.expect(try recoverTile(s, false));
+    try testing.expect(!mlx.errorPending());
+    mlx.latchErrorForTest("kIOGPUCommandBufferCallbackErrorInnocentVictim");
+    try testing.expectError(error.DiffVaeGpuReset, recoverTile(s, true));
+    mlx.latchErrorForTest("[METAL] Insufficient Memory");
+    try testing.expect(!try recoverTile(s, false));
+    try testing.expect(mlx.latchedErrorIs(mlx.mlxErrorIsMemory));
+}
+
+test "ltx diffvae recovery: a failed blend leaves the prior pixels intact" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const iv = geom.Interval{ .start = 0, .end = 1, .out_start = 0, .out_end = 1 };
+    const rgb = [_]f32{ 1, 2, 3 };
+    const tile = mlx.mlx_array_new_data(&rgb, &.{ 1, 1, 1, 1, 3 }, 5, .float32);
+    defer _ = mlx.mlx_array_free(tile);
+    const prior = try blendInto(null, tile, iv, iv, iv, .{ 1, 1, 1 }, geom.production, s);
+    defer _ = mlx.mlx_array_free(prior);
+    mlx.fault.arm(4); // slice, add, update, eval
+    defer mlx.fault.disarm();
+    try testing.expectError(error.MlxError, blendInto(prior, tile, iv, iv, iv, .{ 1, 1, 1 }, geom.production, s));
+    try testing.expectEqualSlices(f32, &rgb, mlx.mlx_array_data_float32(prior).?[0..3]);
+}
+
+test "ltx diffvae recovery: replaying a discarded second tile is byte exact" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("LTX_DIFFVAE_MODEL") orelse return error.SkipZigTest);
+    const alloc = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const cpu_s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu_s);
+    const path = try std.fmt.allocPrintSentinel(alloc, "{s}/{s}", .{ dir, FILE_NAME }, 0);
+    defer alloc.free(path);
+    var comp = try load(alloc, path, cpu_s);
+    defer comp.deinit();
+    const latent = try randomNormal(&.{ 1, 128, 3, 8, 8 }, 3, s);
+    defer _ = mlx.mlx_array_free(latent);
+    var opts = Options{ .seed = 5, .tile_tokens = 60_000 };
+    const clean = try decode(alloc, &comp, geom.production, latent, opts, s);
+    defer _ = mlx.mlx_array_free(clean);
+
+    const Interrupt = struct {
+        polls: usize = 0,
+        fn emit(_: *anyopaque, _: []const u8, _: u32, _: u32) void {}
+        fn poll(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.polls += 1;
+            if (self.polls == 5) mlx.armLatchingFaultWithForTest(1, "[METAL] Discarded (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)");
+            return false;
+        }
+    };
+    var interrupt: Interrupt = .{};
+    opts.progress = .{ .ctx = &interrupt, .cb = Interrupt.emit, .cancelled_cb = Interrupt.poll };
+    defer mlx.armLatchingFaultForTest(0);
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale);
+    defer _ = mlx.takeError(&stale);
+    const recovered = try decode(alloc, &comp, geom.production, latent, opts, s);
+    defer _ = mlx.mlx_array_free(recovered);
+    try testing.expect(mlx.latchingFaultFiredForTest());
+    try testing.expect(!mlx.errorPending());
+    try testing.expectEqualSlices(c_int, mlx.getShape(clean), mlx.getShape(recovered));
+    const n = mlx.mlx_array_size(clean);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(mlx.mlx_array_data_float32(clean).?[0..n]), std.mem.sliceAsBytes(mlx.mlx_array_data_float32(recovered).?[0..n]));
+}
 
 test "the tile plan cuts only until one tile's diffusion volume fits" {
     // 768x512x97: 2.38M stage-5 tokens, one tile, no seams to blend.
