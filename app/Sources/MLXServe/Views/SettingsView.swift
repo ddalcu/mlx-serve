@@ -930,7 +930,7 @@ private struct ModelFoldersSectionContent: View {
                 Text(unavailable
                      ? L10n.format("That folder isn't reachable right now, so downloads are going to %@ instead.", ModelRoots.builtInRoot)
                      : L10n.text(Self.defaultExplainer))
-                    .font(.app(.caption2))
+                    .font(.app(.explainer))
                     .foregroundStyle(unavailable ? .orange : .secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1001,7 +1001,7 @@ private struct ModelFoldersSectionContent: View {
                     }
                 }
                 Text(L10n.text(Self.explainer))
-                    .font(.app(.caption2))
+                    .font(.app(.explainer))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1044,7 +1044,7 @@ private struct LanSharingSectionContent: View {
             VStack(alignment: .leading, spacing: 4) {
                 Label("Over your network", systemImage: "network").font(.app(.headline)).padding(.top, 8)
                 Text("Any machine on your network, Mac or Linux, can take whole jobs: a chat, a picture, a storyboard shot. It works over Wi-Fi or Ethernet, and each machine works on its own.")
-                    .font(.app(.caption)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
         if let m = meta["lanShareEnabled"] {
@@ -1097,7 +1097,7 @@ private struct LanSharingSectionContent: View {
         SearchableRow(searchText: ["Privacy", Self.privacyNote],
                       separatorGap: nil) {
             Text(L10n.text(Self.privacyNote))
-                .font(.app(.caption))
+                .font(.app(.explainer))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 4)
@@ -1180,7 +1180,7 @@ private struct ThunderboltClusterSectionContent: View {
             VStack(alignment: .leading, spacing: 4) {
                 Label("Thunderbolt pair", systemImage: "bolt.horizontal.fill").font(.app(.headline)).padding(.top, 12)
                 Text("Two Macs joined by a Thunderbolt 5 cable work on the same job together: one video made faster, or a chat model too big for one Mac. Only the two Macs on the cable take part.")
-                    .font(.app(.caption)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
         SearchableRow(searchText: ["Pair", "Join", "Thunderbolt"], separatorGap: nil) {
@@ -1237,7 +1237,7 @@ private struct ThunderboltClusterSectionContent: View {
             case .off:
                 status(L10n.text("Thunderbolt pairing is turned off on this Mac."), "bolt.slash", .secondary)
                 Text("To turn it on, on both Macs: shut down, then hold the power button until Options appears and open it. Choose Utilities ▸ Terminal, type rdma_ctl enable, press Return, and restart.")
-                    .font(.app(.caption2)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             case .noCable:
                 if unplugged.isEmpty {
                     status(L10n.text("Connect the other Mac to this one with a Thunderbolt 5 cable."), "cable.connector", .secondary)
@@ -1268,7 +1268,7 @@ private struct ThunderboltClusterSectionContent: View {
                     leadControls
                 }
                 Text("The first time, macOS asks for your password to set up the cable. It stays set up after restarts.")
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
             case .reconnect(let role):
                 status(L10n.text("Paired, but the cable needs setting up again after a restart."), "arrow.triangle.2.circlepath", .orange)
                 Button { pairing { await ThunderboltPairing.reconnect(role, appState: appState, ports: ports) } } label: {
@@ -1323,7 +1323,7 @@ private struct ThunderboltClusterSectionContent: View {
         let models = pairable
         if models.isEmpty {
             Text("A pair runs MiniMax-H3 (video), or Qwen3.8-Flash-Next or DeepSeek-V4.1 (chat). Download one on both Macs to use it.")
-                .font(.app(.caption)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         } else {
             HStack(spacing: 8) {
                 Text("Use the pair for").font(.app(.caption))
@@ -1348,7 +1348,7 @@ private struct ThunderboltClusterSectionContent: View {
                 .buttonStyle(.link)
             }
             Text("This Mac leads and restarts its server; then click Join on the other Mac. Both need the same model.")
-                .font(.app(.caption2)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .font(.app(.explainer)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -1883,7 +1883,7 @@ private struct ProvidersSectionContent: View {
                 Text(L10n.text(saveError)).font(.app(.caption)).foregroundStyle(.red)
             }
             Text(L10n.text("Keys are stored in plain text in ~/.mlx-serve/providers.json. Prefer an environment variable name for a shared machine. Provider models are never shared over the LAN."))
-                .font(.app(.caption))
+                .font(.app(.explainer))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -2208,7 +2208,7 @@ private struct ServerSectionContent: View {
 
                 if appState.startupModelMode == .lastUsed {
                     Text(L10n.text("Resolved each time the app starts, so it keeps up as you switch models."))
-                        .font(.app(.caption2))
+                        .font(.app(.explainer))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.trailing)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2482,7 +2482,7 @@ private struct ContextSizeRow: View {
                     }
                 }
                 Text(L10n.text(ContextSizeDisplay.helpText))
-                    .font(.app(.caption2))
+                    .font(.app(.explainer))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -2558,7 +2558,7 @@ private struct SpecDecodeSectionContent: View {
         let pldUsable = appState.serverOptions.enablePLD && !drafterActive
 
         Text(L10n.text("Drafters are chosen per model: Model Settings, Speculation."))
-            .font(.app(.caption2))
+            .font(.app(.explainer))
             .foregroundStyle(.secondary)
         if let m = meta["enablePLD"] {
             let explainer = drafterActive
@@ -3115,7 +3115,7 @@ private struct EngineGroup<Content: View>: View {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name).font(.app(.headline))
-                    Text(L10n.text(blurb)).font(.app(.caption2)).foregroundStyle(.secondary)
+                    Text(L10n.text(blurb)).font(.app(.explainer)).foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 18) { content }
             }
@@ -3318,7 +3318,7 @@ private struct WakePhraseSectionContent: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 220)
                 Text(L10n.text(Self.explainer))
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
             }
         }
     }
@@ -3606,7 +3606,7 @@ private struct VoiceCloneSectionContent: View {
             .labelsHidden()
             .pickerStyle(.menu)
             Text(L10n.text(Self.engineExplainer(appState.serverOptions.voiceEngine)))
-                .font(.app(.caption2)).foregroundStyle(.secondary)
+                .font(.app(.explainer)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
         // Stop a preview when the engine changes — otherwise a Kokoro sample
@@ -3653,7 +3653,7 @@ private struct VoiceCloneSectionContent: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(L10n.text("Voices blend: type several separated by commas (af_bella,af_sky) to make a new one."))
-                .font(.app(.caption2)).foregroundStyle(.secondary)
+                .font(.app(.explainer)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let e = previewer.error {
                 Text(L10n.text(e)).font(.app(.caption)).foregroundStyle(.orange)
@@ -3756,7 +3756,7 @@ private struct VoiceCloneSectionContent: View {
             }
             .font(.app(.caption))
             Text(L10n.text(Self.explainer))
-                .font(.app(.caption2)).foregroundStyle(.secondary)
+                .font(.app(.explainer)).foregroundStyle(.secondary)
             if let voiceError {
                 Text(L10n.text(voiceError)).font(.app(.caption)).foregroundStyle(.red)
             }
@@ -4056,7 +4056,7 @@ private struct MessagingSectionContent: View {
                     }
                 }
                 Text(L10n.text(Self.lockExplainer))
-                    .font(.app(.caption2))
+                    .font(.app(.explainer))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -4072,11 +4072,11 @@ private struct MessagingSectionContent: View {
                 Text("Setup")
                     .font(.app(.caption).weight(.semibold))
                 Text("1. In Telegram, open @BotFather and send /newbot.")
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
                 Text("2. Copy the token it gives you and paste it above.")
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
                 Text("3. Turn on “Enable Telegram bot”, then send your bot the pairing code above to lock it to your chat.")
-                    .font(.app(.caption2)).foregroundStyle(.secondary)
+                    .font(.app(.explainer)).foregroundStyle(.secondary)
                 Link("Open @BotFather ↗", destination: URL(string: "https://t.me/botfather")!)
                     .font(.app(.caption2))
             }
