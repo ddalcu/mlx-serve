@@ -3876,21 +3876,23 @@ pub fn upsampleLatentX2(comp: *const Component, alloc: std.mem.Allocator, latent
     const tr = try transposeTo(latent_bcfhw, &[_]c_int{ 0, 2, 3, 4, 1 }, s);
     defer _ = mlx.mlx_array_free(tr);
     var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_contiguous(&x, tr, false, s));
 
     { // initial conv + norm + SiLU
         const c = try upConv3d(comp, alloc, x, "initial_conv", .{}, s);
         defer _ = mlx.mlx_array_free(c);
         const n = try upGroupNorm(comp, alloc, c, "initial_norm", .{}, s);
+        defer _ = mlx.mlx_array_free(n);
+        const nx = try silu(n, s);
         _ = mlx.mlx_array_free(x);
-        x = try silu(n, s);
-        _ = mlx.mlx_array_free(n);
+        x = nx;
     }
     for (0..4) |blk| {
         const nx = try upResBlock(comp, alloc, x, "res_blocks", @intCast(blk), s);
         _ = mlx.mlx_array_free(x);
         x = nx;
-        _ = mlx.mlx_array_eval(x);
+        try mlx.check(mlx.mlx_array_eval(x));
     }
     { // per-frame conv2d (upsampler.0) + PixelShuffle2D(2)
         const sh = mlx.getShape(x); // [1,F,H,W,C]
@@ -3914,13 +3916,13 @@ pub fn upsampleLatentX2(comp: *const Component, alloc: std.mem.Allocator, latent
         _ = mlx.mlx_array_free(x);
         x = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_reshape(&x, ps, &[_]c_int{ 1, F, H * 2, W * 2, C }, 5, s));
-        _ = mlx.mlx_array_eval(x);
+        try mlx.check(mlx.mlx_array_eval(x));
     }
     for (0..4) |blk| {
         const nx = try upResBlock(comp, alloc, x, "post_upsample_res_blocks", @intCast(blk), s);
         _ = mlx.mlx_array_free(x);
         x = nx;
-        _ = mlx.mlx_array_eval(x);
+        try mlx.check(mlx.mlx_array_eval(x));
     }
     { // final conv
         const c = try upConv3d(comp, alloc, x, "final_conv", .{}, s);
@@ -3929,11 +3931,39 @@ pub fn upsampleLatentX2(comp: *const Component, alloc: std.mem.Allocator, latent
     }
     // BFHWC → BCFHW
     const tb = try transposeTo(x, &[_]c_int{ 0, 4, 1, 2, 3 }, s);
-    _ = mlx.mlx_array_free(x);
     defer _ = mlx.mlx_array_free(tb);
     var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_contiguous(&out, tb, false, s));
     return out;
+}
+
+test "LTX upsampler releases its latent when the first weight is missing" {
+    if (comptime !@import("builtin").os.tag.isDarwin()) return error.SkipZigTest;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var comp = Component{ .map = std.StringHashMap(mlx.mlx_array).init(testing.allocator), .allocator = testing.allocator };
+    defer comp.deinit();
+
+    // A leaked contiguous array keeps the lazy transpose and its input alive.
+    // Watch the input's final release without relying on global memory counters.
+    const Probe = struct {
+        fn release(payload: ?*anyopaque) callconv(.c) void {
+            const flag: *bool = @ptrCast(payload.?);
+            flag.* = true;
+        }
+    };
+    var released = false;
+    const mem = try std.posix.mmap(null, 128 * 8 * 8 * @sizeOf(f32), .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(mem);
+    const shape = [_]c_int{ 1, 128, 1, 8, 8 };
+    {
+        const input = mlx.mlx_array_new_data_managed_payload(mem.ptr, &shape, 5, .float32, &released, Probe.release);
+        defer _ = mlx.mlx_array_free(input);
+        if (released or @intFromPtr(mlx.mlx_array_data_float32(input)) != @intFromPtr(mem.ptr)) return error.SkipZigTest;
+        try testing.expectError(error.MissingUpsamplerWeight, upsampleLatentX2(&comp, testing.allocator, input, s));
+    }
+    try testing.expect(released);
 }
 
 /// Per-channel latent (de)normalization using the VAE ENCODER's statistics

@@ -1140,6 +1140,7 @@ fn decodeTile(
         defer _ = mlx.mlx_array_free(sl);
         try mlx.check(mlx.mlx_slice(&sl, noise, &start, 5, &stop, 5, &str, 5, s));
         var grown = try padRepeatLast(sl, 1, frames, s);
+        defer _ = mlx.mlx_array_free(grown);
         if (mlx.getShape(grown)[2] != csh[2]) {
             const r = try padSymmetric(grown, 2, csh[2], s);
             _ = mlx.mlx_array_free(grown);
@@ -1150,9 +1151,7 @@ fn decodeTile(
             _ = mlx.mlx_array_free(grown);
             grown = r.arr;
         }
-        const cg = try contig(grown, s);
-        _ = mlx.mlx_array_free(grown);
-        break :blk cg;
+        break :blk try contig(grown, s);
     };
     defer _ = mlx.mlx_array_free(x_t);
 
