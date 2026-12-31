@@ -2949,6 +2949,7 @@
 "%lld not checked" = "%lld 个未检查";
 "%lld model is up to date." = "%lld 个模型已是最新。";
 "%lld models are up to date." = "%lld 个模型已是最新。";
+"No models were checked." = "未检查任何模型。";
 "Not found on Hugging Face:" = "在 Hugging Face 上未找到：";
 "Not checked" = "未检查";
 "Not checked:" = "未检查：";

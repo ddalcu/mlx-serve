@@ -874,6 +874,7 @@ final class LocalizationTests: XCTestCase {
                 }
             }
         }
+        assertResolves(PackUpdateCheck.noUpdatesMessage([:], models: []), "pack nothing checked", keys: keys)
         for (files, replaces) in [(1, 0), (2, 1), (2, 2)] {
             let m = LocalModel(id: "org/MdL", name: "MdL", path: "/tmp/m",
                                sizeFormatted: "1 GB", modelType: "mlx", source: .mlxServe, kind: .base)

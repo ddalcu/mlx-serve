@@ -1389,7 +1389,7 @@ class DownloadManager: ObservableObject {
         startUpdate(check) { [weak self] in
             onFinish()
             guard let self, self.downloads[check.repo]?.status == .completed else { return }
-            self.updateChecks[model.id] = nil
+            self.updateChecks[model.id]?.result = .upToDate
             self.packUpdates[model.name] = nil
         }
     }

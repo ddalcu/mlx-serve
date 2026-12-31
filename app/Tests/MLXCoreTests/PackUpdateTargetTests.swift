@@ -92,6 +92,18 @@ final class PackUpdateTargetTests: XCTestCase {
         XCTAssertEqual(PackUpdateCheck.summary([.upToDate]), "All up to date")
     }
 
+    func testNoUpdatesStillSaysSomethingWhenNothingWasChecked() {
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage([:], models: []), "No models were checked.")
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage([:], models: [model()]), "No models were checked.")
+    }
+
+    func testTheFooterCountsOnlyModelsThatStillExist() {
+        let kept = model("org/kept"), deleted = model("org/deleted")
+        let checks = [kept.id: UpdateCheck(result: .upToDate), deleted.id: UpdateCheck(result: .localCopy)]
+        XCTAssertEqual(PackUpdateCheck.summary(checks, models: [kept]), "All up to date")
+        XCTAssertNil(PackUpdateCheck.summary(checks, models: []))
+    }
+
     func testAddedAndReplacedFilesAreCountedApart() throws {
         let dir = try tempDir()
         try Data(count: 10).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("config.json")))

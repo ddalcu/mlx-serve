@@ -909,8 +909,8 @@ private struct MyModelsPane: View {
                     .buttonStyle(.link)
                     .font(.app(.caption))
                     .help("Compare every model with its Hugging Face repo")
-                    if !downloads.updateChecks.isEmpty {
-                        Text(verbatim: PackUpdateCheck.summary(downloads.updateChecks.values.map(\.result)))
+                    if let line = PackUpdateCheck.summary(downloads.updateChecks, models: appState.localModels) {
+                        Text(verbatim: line)
                             .font(.app(.caption))
                             .foregroundStyle(.secondary)
                     }

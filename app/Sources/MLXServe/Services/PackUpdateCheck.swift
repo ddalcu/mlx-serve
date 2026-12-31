@@ -174,11 +174,12 @@ enum PackUpdateCheck {
         }
         let count = current == 0 ? nil
             : L10n.format(current == 1 ? "%lld model is up to date." : "%lld models are up to date.", Int64(current))
-        return [count,
+        let message = [count,
                 section(L10n.text("Not found on Hugging Face:"), missing),
                 section(L10n.text("Not checked:"), skipped),
                 section(L10n.text("Couldn't check. Try again later:"), failed)]
             .compactMap { $0 }.joined(separator: "\n\n")
+        return message.isEmpty ? L10n.text("No models were checked.") : message
     }
 
     /// "2 updates, 9 up to date, 4 not on Hugging Face, 3 not checked" for the My Models footer.
@@ -201,6 +202,11 @@ enum PackUpdateCheck {
         if counts[3] > 0 { parts.append(L10n.format("%lld not checked", Int64(counts[3]))) }
         if counts[4] > 0 { parts.append(L10n.format("%lld failed", Int64(counts[4]))) }
         return parts.joined(separator: ", ")
+    }
+
+    static func summary(_ checks: [String: UpdateCheck], models: [LocalModel]) -> String? {
+        let results = models.compactMap { checks[$0.id]?.result }
+        return results.isEmpty ? nil : summary(results)
     }
 
     /// A listing's HTTP status and the wanted files, judged against `dir`.

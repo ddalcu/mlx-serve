@@ -63,6 +63,24 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertTrue(manager.isReady(repoId))
     }
 
+    func testAnAppliedUpdateIsCountedAsUpToDate() async throws {
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.fixtureFiles())
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        let model = LocalModel(id: "mlxServe:\(repoId)", name: repoId, path: dir, sizeFormatted: "1 GB",
+                               modelType: "qwen3", source: .mlxServe, kind: .base)
+        let check = UpdateCheck(result: .update(PackUpdate(files: 1, bytes: 1)), repo: repoId, dir: dir,
+                                selection: .chat(drafter: false))
+        manager.updateChecks[model.id] = check
+
+        let finished = expectation(description: "update finished")
+        manager.applyUpdate(check, for: model) { finished.fulfill() }
+        await fulfillment(of: [finished], timeout: 30)
+
+        XCTAssertEqual(manager.downloads[repoId]?.status, .completed)
+        XCTAssertEqual(manager.updateChecks[model.id]?.result, .upToDate)
+    }
+
     func testTheProgressBarOnlyEverMovesForward() async throws {
         // Every bar in the app used to render the CURRENT FILE's fraction, so a
         // repo of N files ran 0→100% N times and people read the resets as a
