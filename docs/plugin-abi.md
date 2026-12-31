@@ -1350,6 +1350,18 @@ Each speaker has its own cancellation and completion. The result is valid only d
 | `ctx` | `*anyopaque` |  |  |
 | `finish` | `*const fn (*anyopaque, Verdict, Str) callconv(.c) void` |  |  |
 
+### `SpeechInfo` (extern struct)
+
+What a speech pack can be asked for. The plugin names each choice through the callbacks; a name is read during the call.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(SpeechInfo)` |  |
+| `ctx` | `*anyopaque` |  |  |
+| `voice` | `*const fn (ctx: *anyopaque, name: Str) callconv(.c) void` |  | One value of the request's `voice`, the pack's default first when it has one. |
+| `language` | `*const fn (ctx: *anyopaque, name: Str) callconv(.c) void` |  | One value of the request's `language`, honored with any of the voices. |
+| `clones` | `bool` | `false` | Speaks in the voice of a clip (`ref_audio`). |
+
 ### `MediaTable` (extern struct)
 
 A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps` and the bills never reach MLX.
@@ -1376,6 +1388,7 @@ A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps
 | `speech_batch` | `?*const fn (*anyopaque, Span(SpeechJob)) callconv(.c) void` | `null` | Advance up to max_speakers WAV jobs on one model. Optional tail. |
 | `speech_join_bytes` | `?*const fn (*const anyopaque, body: Str) callconv(.c) u64` | `null` | What this request takes joining a running `speech_batch`, in bytes; 0 = it runs on its own. Asked before choosing the frame scheduler: read-only, no MLX calls. |
 | `beside` | `?*const fn (e: *anyopaque, req: *const Request, progress: *const Progress, ctx: *anyopaque, finish: *const fn (ctx: *anyopaque, v: Verdict, result: Str) callconv(.c) void) callconv(.c) bool` | `null` | Runs one job on the calling thread, beside the inference thread, without MLX: no call, no array, no error latch, and no file read through it. Any thread, many at once. `finish` is called exactly once, before the return, with the verdict and `encode`'s result (empty when the audio went through `progress.pcm`), valid only during that call. False = the job needs the inference thread; nothing was started and `finish` was not called. |
+| `speech_info` | `?*const fn (dir: *const PackDir, out: *SpeechInfo) callconv(.c) void` | `null` | A speech pack's voices, languages and cloning, which its `/v1/models` row lists. Read from the pack's small files or a safetensors header, never a weight, without MLX. Null: the row lists none of them. |
 
 ## `quant.zig`
 

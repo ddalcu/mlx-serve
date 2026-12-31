@@ -262,7 +262,7 @@ final class CustomMediaModelsTests: XCTestCase {
     func testUnknownSpeechBackendNeverReceivesReferenceAudio() throws {
         let row = info("ext/custom", arch: "plugin_tts", caps: ["audio", "voice_cloning", "cloning"], modality: "speech")
         let model = try XCTUnwrap(CustomMediaModels.audioPresets(from: [row]).first)
-        XCTAssertFalse(VoiceGenInputs.showsReference(model))
+        XCTAssertFalse(SpeechChoices(model, lanModel: nil, rows: []).clones)
         XCTAssertNil(AudioGenRequest.clonableReference(.init(model: model, text: "hi", refAudioPath: "/tmp/old.wav")))
         XCTAssertNil(VoiceCloneMenuModel.resolvedCloneModel(configured: model, customs: [model],
                                                            isDownloaded: { $0.id == model.id }))

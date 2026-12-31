@@ -1,7 +1,8 @@
 //! The `/v1/models` row fields clients used to derive for themselves: `agent_budget` (what an agent CLI declares,
 //! `launch/budget.zig`), `modality` (which create pane a media pack opens in), `engines` (what can serve the pack:
 //! the Model Settings engine picker's choices), `plugin` (the outside plugin serving it, a badge) and `stream_experts`
-//! (the expert bank the Model Settings RAM split draws). The same fields on a ready row and an unloaded stub.
+//! (the expert bank the Model Settings RAM split draws), and a media speech pack's `voices`, `languages` and
+//! `voice_cloning`. The same fields on a ready row and an unloaded stub.
 
 const std = @import("std");
 const abi = @import("../../abi/engine.zig");
@@ -100,6 +101,9 @@ pub fn forEntry(allocator: std.mem.Allocator, io: std.Io, entry: anytype, model_
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try write(allocator, &out, chat_ctx, modalityName(io, entry.path, model_type), set, outside.servingName(io, entry.path), stub_cache.peek(io, entry.path).expert_bank, entry.splash_offer);
+    const speech = try stub_cache.speech(io, allocator, entry.path);
+    defer allocator.free(speech);
+    try out.appendSlice(allocator, speech);
     return out.toOwnedSlice(allocator);
 }
 

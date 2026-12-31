@@ -20,6 +20,7 @@ pub const table = abi.MediaTable{
     .unload = unload,
     .step = step,
     .encode = encode,
+    .speech_info = config.speechInfo,
 };
 const a = std.heap.c_allocator;
 const Verdict = abi.Verdict;
@@ -49,7 +50,7 @@ const Progress = struct {
     }
 };
 fn language(code: []const u8) ?[]const u8 {
-    var langs = std.mem.tokenizeScalar(u8, "ar bg cs da de el en es et fi fr hi hr hu id it ja ko lt lv nl pl pt ro ru sk sl sv tr uk vi", ' ');
+    var langs = std.mem.tokenizeScalar(u8, config.languages, ' ');
     while (langs.next()) |lang| if (std.ascii.eqlIgnoreCase(code, lang)) return lang;
     return null;
 }

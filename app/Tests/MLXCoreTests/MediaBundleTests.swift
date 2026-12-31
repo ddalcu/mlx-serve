@@ -541,7 +541,7 @@ final class MediaBundleTests: XCTestCase {
             var settings = AudioGenSettings()
             settings.modelId = preset.id
             XCTAssertEqual(settings.resolvedModel, preset)
-            XCTAssertFalse(VoiceGenInputs.showsReference(preset))
+            XCTAssertFalse(SpeechChoices(preset, lanModel: nil, rows: []).clones)
             XCTAssertFalse(preset.capabilityLabel.contains("cloning"))
         }
     }

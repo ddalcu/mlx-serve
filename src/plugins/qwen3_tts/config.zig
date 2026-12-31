@@ -5,6 +5,7 @@ const std = @import("std");
 const abi = @import("../../abi/media.zig");
 const sdk = @import("../../sdk/root.zig");
 const bill = @import("../../sdk/media/bill.zig");
+const pack_claims = @import("../../sdk/media/pack_claims.zig");
 
 pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .name = "qwen3_tts",
@@ -25,6 +26,61 @@ pub const required_file = "";
 pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     _ = dir;
     out.* = .{ .routes = .{ .speech = true } };
+}
+
+/// `tts_model_type`: what sets the voice (a reference clip, a built-in speaker, a description).
+pub const Kind = enum { base, custom_voice, voice_design };
+
+pub const default_codec_vocab = 3072;
+/// The most names read from one of the talker's tables, and the longest.
+pub const max_names = 32;
+pub const max_name_len = 24;
+
+/// The names one of `talker_config`'s tables (`spk_id`, `codec_language_id`) gives to codec ids inside the
+/// vocabulary, less the dialects: those are their speaker's own, not a request's to name.
+pub const CodecNames = struct {
+    it: std.json.ObjectMap.Iterator,
+    vocab: i64,
+    left: usize = max_names,
+
+    pub fn of(talker: std.json.ObjectMap, table_name: []const u8, vocab: i64) ?CodecNames {
+        const t = talker.get(table_name) orelse return null;
+        return if (t == .object) .{ .it = t.object.iterator(), .vocab = vocab } else null;
+    }
+
+    pub fn next(self: *CodecNames) ?struct { name: []const u8, id: i32 } {
+        while (self.left > 0) {
+            const kv = self.it.next() orelse return null;
+            const name = kv.key_ptr.*;
+            const id = kv.value_ptr.*;
+            if (id != .integer or id.integer < 0 or id.integer >= self.vocab or name.len > max_name_len) continue;
+            if (std.mem.indexOf(u8, name, "dialect") != null) continue;
+            self.left -= 1;
+            return .{ .name = name, .id = @intCast(id.integer) };
+        }
+        return null;
+    }
+};
+
+pub fn speechInfo(dir: *const abi.PackDir, out: *abi.SpeechInfo) callconv(.c) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const v = pack_claims.readJson(arena.allocator(), dir, "config.json") orelse return;
+    const type_name = pack_claims.path(v, &.{"tts_model_type"}) orelse std.json.Value.null;
+    const kind = if (type_name == .string) std.meta.stringToEnum(Kind, type_name.string) orelse .base else .base;
+    out.clones = kind == .base and pack_claims.shardsName(dir, "", "speaker_encoder.fc.weight");
+    const talker = pack_claims.path(v, &.{"talker_config"}) orelse return;
+    if (talker != .object) return;
+    const size = talker.object.get("vocab_size") orelse std.json.Value.null;
+    const vocab = if (size == .integer) size.integer else default_codec_vocab;
+    if (kind == .custom_voice) if (CodecNames.of(talker.object, "spk_id", vocab)) |speakers| {
+        var names = speakers;
+        while (names.next()) |n| out.voice(out.ctx, .of(n.name));
+    };
+    if (CodecNames.of(talker.object, "codec_language_id", vocab)) |languages| {
+        var names = languages;
+        while (names.next()) |n| out.language(out.ctx, .of(n.name));
+    }
 }
 
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {

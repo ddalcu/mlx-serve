@@ -15,6 +15,7 @@
 //! - Input arrives NFC: `plugin.zig` normalizes `input` and `ref_text` (`sdk/tokenizer/nfc.zig`).
 
 const std = @import("std");
+const config = @import("config.zig");
 const number_words = @import("../../sdk/media/number_words.zig");
 
 pub const Cp = u21;
@@ -52,42 +53,8 @@ pub const DIALECT_VALUES = [_][]const u8{ "chuanyu dialect", "cantonese" };
 pub const BASIC_SPEED = [_][]const u8{ "慢速", "中速", "快速" };
 pub const BASIC_LEVEL = [_][]const u8{ "低", "中", "高" };
 pub const MULTILINGUAL = [_][2][]const u8{ .{ "ja", "Japanese" }, .{ "ko", "Korean" }, .{ "de", "German" }, .{ "fr", "French" }, .{ "es", "Spanish" } };
-pub const EN_VOICES = [_][]const u8{ "US_Emma", "UK_George", "UK_Charlotte" };
-pub const ZH_VOICES = [_][]const u8{
-    "灵小安",
-    "灵语汐",
-    "灵小萌",
-    "灵小柔",
-    "灵小雅",
-    "花小呗",
-    "灵韵",
-    "妩媚妲己",
-    "灵婉",
-    "灵小月",
-    "灵朵儿",
-    "灵小锋",
-    "灵小川",
-    "灵小甄",
-    "灵小知",
-    "灵小惠",
-    "灵小晴",
-    "灵小琪",
-    "灵梦",
-    "灵恬",
-    "灵小汐",
-    "灵小棠",
-    "灵小梨",
-    "灵小芸",
-    "灵空",
-    "灵宇",
-    "灵朗",
-    "灵楷",
-    "灵旭",
-    "灵江",
-    "悲伤女声",
-    "皮六",
-    "悟空",
-};
+const EN_VOICES = config.EN_VOICES;
+const ZH_VOICES = config.ZH_VOICES;
 
 pub const VOICE_HINT = "built-in voices: US_Emma, UK_George, UK_Charlotte, or a Chinese name such as 灵小柔";
 

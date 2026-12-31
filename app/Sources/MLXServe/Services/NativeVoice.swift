@@ -96,9 +96,9 @@ enum LFM3Voice {
         return nil
     }
 
-    /// The voices to offer: the first row that lists any (every LFM3 pack lists the same), else just `current`.
+    /// The voices to offer: the first speaking chat model's (every LFM3 pack lists the same), else just `current`.
     nonisolated static func voices(_ rows: [ModelInfo], current: String) -> [String] {
-        rows.first { !$0.voices.isEmpty }?.voices ?? [current]
+        rows.first { $0.speaks && !$0.voices.isEmpty }?.voices ?? [current]
     }
 
     /// `british-english-male` → "British English (male)".

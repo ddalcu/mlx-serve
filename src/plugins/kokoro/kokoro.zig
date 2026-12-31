@@ -1873,7 +1873,7 @@ fn curveConv(comp: *const ltx.Component, buf: []u8, prefix: []const u8, curve: m
 // Model
 // ════════════════════════════════════════════════════════════════════════
 
-pub const DEFAULT_VOICE = "af_heart";
+pub const DEFAULT_VOICE = @import("config.zig").default_voice;
 
 /// Evaluate and copy an array's f32 contents to host memory.
 fn copyToHost(a: std.mem.Allocator, arr: mlx.mlx_array, s: S) ![]f32 {

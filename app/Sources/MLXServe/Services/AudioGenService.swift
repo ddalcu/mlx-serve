@@ -87,8 +87,10 @@ final class AudioGenService: ObservableObject {
                 // a growing frame count (total=0 → indeterminate bar); the
                 // `complete` event carries the WAV as base64.
                 var wav: Data? = nil
+                let choices = SpeechChoices(request.model, lanModel: request.lanModelId, rows: server.allModels)
                 let reqJson = Self.requestBody(
-                    modelName: modelId, text: text, speed: request.speed, refAudioB64: refB64, voice: request.voice)
+                    modelName: modelId, text: text, speed: request.speed, refAudioB64: refB64,
+                    voice: request.voice ?? choices.voice(nil), language: request.language)
                 for try await ev in api.streamGeneration(
                     port: port, path: "/v1/audio/speech",
                     json: reqJson) {
@@ -167,8 +169,10 @@ final class AudioGenService: ObservableObject {
             let refB64: String? = AudioGenRequest.clonableReference(request).flatMap { ref in
                 (try? Data(contentsOf: URL(fileURLWithPath: ref)))?.base64EncodedString()
             }
+            let choices = SpeechChoices(request.model, lanModel: request.lanModelId, rows: server.allModels)
             let reqJson = Self.requestBody(
-                modelName: modelId, text: request.text, speed: request.speed, refAudioB64: refB64, voice: request.voice)
+                modelName: modelId, text: request.text, speed: request.speed, refAudioB64: refB64,
+                voice: request.voice ?? choices.voice(nil), language: request.language)
             for try await ev in api.streamGeneration(
                 port: port, path: "/v1/audio/speech", json: reqJson) {
                 switch MediaSSE.classify(ev) {
@@ -228,10 +232,12 @@ final class AudioGenService: ObservableObject {
     /// The `/v1/audio/speech` request body. Static + pure so tests pin the
     /// wire contract: model, text, speed, and the optional reference clip.
     nonisolated static func requestBody(modelName: String, text: String, speed: Double,
-                                        refAudioB64: String?, voice: String? = nil) -> [String: Any] {
+                                        refAudioB64: String?, voice: String? = nil,
+                                        language: String? = nil) -> [String: Any] {
         var json: [String: Any] = ["model": modelName, "input": text, "speed": speed]
         if let voice { json["voice"] = voice }
         else if let refAudioB64 { json["ref_audio"] = refAudioB64 }
+        if let language { json["language"] = language }
         return json
     }
 
@@ -242,6 +248,7 @@ final class AudioGenService: ObservableObject {
             "speed: \(String(format: "%.2f", request.speed))",
         ]
         if let voice = request.voice { lines.append("voice: \(voice)") }
+        if let language = request.language { lines.append("language: \(language)") }
         if let ref = AudioGenRequest.clonableReference(request) {
             lines.append("reference_voice: \((ref as NSString).lastPathComponent)")
         }

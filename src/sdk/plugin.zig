@@ -184,7 +184,7 @@ fn stubMediaEncode(_: *anyopaque, _: *common.Str) callconv(.c) common.Verdict {
     return common.Verdict.refuse(.unsupported, "config-only test stub");
 }
 
-/// Exports config-only `MediaTable`s (`claims`, `caps`, `bill_*`, `modality`, `required_file` from `config.zig`;
+/// Exports config-only `MediaTable`s (`claims`, `caps`, `bill_*`, `speechInfo`, `modality`, `required_file` from `config.zig`;
 /// load/step/encode stubbed) so a split test binary resolves `externEntries` without compiling those plugins' bodies.
 pub fn exportMediaConfigStubs(comptime configs: []const type) void {
     inline for (configs) |C| {
@@ -201,6 +201,7 @@ pub fn exportMediaConfigStubs(comptime configs: []const type) void {
                 .unload = &stubMediaUnload,
                 .step = &stubMediaStep,
                 .encode = &stubMediaEncode,
+                .speech_info = if (@hasDecl(C, "speechInfo")) &C.speechInfo else null,
             };
         };
         @export(&S.table, .{ .name = common.exportName(C.plugin.name, media_abi.version) });

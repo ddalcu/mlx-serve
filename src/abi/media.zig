@@ -183,6 +183,19 @@ pub const SpeechJob = extern struct {
 
 pub const max_speakers = 8;
 
+/// What a speech pack can be asked for. The plugin names each choice through the callbacks; a name is read during
+/// the call.
+pub const SpeechInfo = extern struct {
+    size: u32 = @sizeOf(SpeechInfo),
+    ctx: *anyopaque,
+    /// One value of the request's `voice`, the pack's default first when it has one.
+    voice: *const fn (ctx: *anyopaque, name: Str) callconv(.c) void,
+    /// One value of the request's `language`, honored with any of the voices.
+    language: *const fn (ctx: *anyopaque, name: Str) callconv(.c) void,
+    /// Speaks in the voice of a clip (`ref_audio`).
+    clones: bool = false,
+};
+
 /// A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps` and the bills never reach MLX.
 pub const MediaTable = extern struct {
     size: u32 = @sizeOf(MediaTable),
@@ -230,6 +243,9 @@ pub const MediaTable = extern struct {
     /// the verdict and `encode`'s result (empty when the audio went through `progress.pcm`), valid only during that
     /// call. False = the job needs the inference thread; nothing was started and `finish` was not called.
     beside: ?*const fn (e: *anyopaque, req: *const Request, progress: *const Progress, ctx: *anyopaque, finish: *const fn (ctx: *anyopaque, v: Verdict, result: Str) callconv(.c) void) callconv(.c) bool = null,
+    /// A speech pack's voices, languages and cloning, which its `/v1/models` row lists. Read from the pack's small
+    /// files or a safetensors header, never a weight, without MLX. Null: the row lists none of them.
+    speech_info: ?*const fn (dir: *const PackDir, out: *SpeechInfo) callconv(.c) void = null,
     pub const min_size = @offsetOf(MediaTable, "pcm_tick");
 };
 
@@ -242,7 +258,7 @@ test "abi media: every struct opens with its size" {
         const v: T = .{};
         try testing.expectEqual(@as(u32, @sizeOf(T)), v.size);
     }
-    inline for (.{ Routes, MediaCaps, Machine, LoadCtx, Lora, Message, Request, PreviewOpts, PreviewFrame, Progress, SpeechJob, MediaTable }) |T|
+    inline for (.{ Routes, MediaCaps, Machine, LoadCtx, Lora, Message, Request, PreviewOpts, PreviewFrame, Progress, SpeechJob, SpeechInfo, MediaTable }) |T|
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
 }
 

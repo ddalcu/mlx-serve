@@ -141,7 +141,11 @@ enum CustomMediaModels {
     }
 
     static func audioPreset(for id: String, from models: [ModelInfo]) -> AudioModelPreset? {
-        entry(for: id, in: models).flatMap { audioFamily(for: $0) }?.asCustom(id: id)
+        guard let info = entry(for: id, in: models), var preset = audioFamily(for: info)?.asCustom(id: id) else { return nil }
+        // The family template describes a pack that clones; a CustomVoice one does not.
+        if preset.supportsCloning, info.clonesVoice == false { preset.description = "Speech synthesis model." }
+        preset.clones = info.clonesVoice
+        return preset
     }
 
     static func musicPreset(for id: String, from models: [ModelInfo]) -> MusicModelPreset? {

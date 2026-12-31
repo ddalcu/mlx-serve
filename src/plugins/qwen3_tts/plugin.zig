@@ -28,6 +28,7 @@ pub const table = abi.MediaTable{
     .encode = &encode,
     .speech_batch = speechBatch,
     .speech_join_bytes = joinBytes,
+    .speech_info = config.speechInfo,
 };
 
 const gpa = std.heap.c_allocator;

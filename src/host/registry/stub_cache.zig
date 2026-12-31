@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const discovery = @import("discovery.zig");
+const served_media = @import("../media_jobs/plugin/served.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const StubMeta = discovery.StubMeta;
 
@@ -13,11 +14,14 @@ pub const Cache = struct {
     /// Answers that went to the files.
     reads: u64 = 0,
 
-    const Row = struct { stamp: u64, meta: StubMeta };
+    const Row = struct { stamp: u64, meta: StubMeta, speech: []u8 };
 
     pub fn deinit(self: *Cache) void {
-        var it = self.rows.keyIterator();
-        while (it.next()) |k| self.gpa.free(k.*);
+        var it = self.rows.iterator();
+        while (it.next()) |e| {
+            self.gpa.free(e.key_ptr.*);
+            self.gpa.free(e.value_ptr.speech);
+        }
         self.rows.deinit(self.gpa);
     }
 
@@ -27,6 +31,13 @@ pub const Cache = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         return if (self.rows.get(abs_path)) |row| row.meta else .{};
+    }
+
+    /// The kept speech members of the row at `abs_path` (`served.speechJson`), under `peek`'s rules. Caller frees.
+    pub fn speech(self: *Cache, io: std.Io, a: std.mem.Allocator, abs_path: []const u8) ![]u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return a.dupe(u8, if (self.rows.get(abs_path)) |row| row.speech else "");
     }
 
     /// `scratch` serves one read's parses.
@@ -39,15 +50,23 @@ pub const Cache = struct {
         }
         // Stamped before the read: a file changed in between leaves a stale stamp, and the next call reads again.
         const meta = discovery.readStubMeta(io, scratch, abs_path);
+        const said = served_media.speechJsonAt(io, self.gpa, abs_path) catch return meta;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.reads += 1;
         if (self.rows.getPtr(abs_path)) |row| {
-            row.* = .{ .stamp = stamp, .meta = meta };
+            self.gpa.free(row.speech);
+            row.* = .{ .stamp = stamp, .meta = meta, .speech = said };
             return meta;
         }
-        const key = self.gpa.dupe(u8, abs_path) catch return meta;
-        self.rows.put(self.gpa, key, .{ .stamp = stamp, .meta = meta }) catch self.gpa.free(key);
+        const key = self.gpa.dupe(u8, abs_path) catch {
+            self.gpa.free(said);
+            return meta;
+        };
+        self.rows.put(self.gpa, key, .{ .stamp = stamp, .meta = meta, .speech = said }) catch {
+            self.gpa.free(key);
+            self.gpa.free(said);
+        };
         return meta;
     }
 };
@@ -90,6 +109,10 @@ pub fn stubMeta(io: std.Io, scratch: std.mem.Allocator, abs_path: []const u8) St
 
 pub fn peek(io: std.Io, abs_path: []const u8) StubMeta {
     return shared.peek(io, abs_path);
+}
+
+pub fn speech(io: std.Io, a: std.mem.Allocator, abs_path: []const u8) ![]u8 {
+    return shared.speech(io, a, abs_path);
 }
 
 /// An unloaded row serves embeddings: its files say so, or the load path's name rule

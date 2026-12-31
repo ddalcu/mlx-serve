@@ -23,6 +23,7 @@ pub const table = abi.MediaTable{
     .unload = &unload,
     .step = &step,
     .encode = &encode,
+    .speech_info = config.speechInfo,
 };
 
 const gpa = std.heap.c_allocator;

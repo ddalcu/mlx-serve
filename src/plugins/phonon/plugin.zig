@@ -20,6 +20,7 @@ pub const table = abi.MediaTable{
     .step = step,
     .encode = encode,
     .beside = beside,
+    .speech_info = config.speechInfo,
 };
 const a = std.heap.c_allocator;
 const Verdict = abi.Verdict;

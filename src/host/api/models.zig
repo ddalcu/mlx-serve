@@ -1566,6 +1566,30 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     try testing.expectEqualStrings("mlx", engines[0].string);
 }
 
+test "a media speech model's row lists its voices, languages and cloning, loaded or not, from what the refresh read" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen3_tts\",\"tts_model_type\":\"custom_voice\",\"talker_config\":{\"spk_id\":{\"ryan\":1},\"codec_language_id\":{\"english\":2}}}" });
+    var root_buf: [512]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStubWithArch("tts", root, 0, "qwen3_tts");
+    try refreshStubs(a, io, reg);
+    try tmp.dir.deleteFile(io, "config.json");
+
+    const row = try renderModelEntry(a, io, entry, null);
+    defer a.free(row);
+    const facts = try row_facts.forEntry(a, io, entry, "qwen3_tts", null, false); // a loaded row's own call
+    defer a.free(facts);
+    for ([_][]const u8{ row, facts }) |json|
+        try testing.expect(std.mem.indexOf(u8, json, ",\"voices\":[\"ryan\"],\"languages\":[\"english\"],\"voice_cloning\":false") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+    defer parsed.deinit();
+}
+
 // The bar: the stub advertises the ctx_size pin a load serves at, not the native max.
 test "an unloaded stub with a ctx_size pin advertises the pin; model_max_tokens stays native" {
     const a = testing.allocator;
