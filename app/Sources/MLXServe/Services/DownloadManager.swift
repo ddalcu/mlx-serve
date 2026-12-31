@@ -24,7 +24,17 @@ class DownloadManager: ObservableObject {
 
     /// In-flight `download`/`downloadGguf` tasks keyed by repoId, so the
     /// Cancel button can interrupt them. Removed in the wrapper's `defer`.
-    private var activeTasks: [String: Task<Void, Never>] = [:]
+    private var activeTasks: [String: Task<Void, Never>] = [:] {
+        didSet {
+            guard landedSinceNotify, activeTasks.count < oldValue.count else { return }
+            landedSinceNotify = false
+            onModelsLanded?()
+        }
+    }
+
+    /// Fires once when a transfer task ends with files landed (a multi-part bundle is one task).
+    var onModelsLanded: (() -> Void)?
+    private var landedSinceNotify = false
 
     struct DownloadState: Equatable {
         /// Fraction of the WHOLE transfer: bytes banked across every file
@@ -1016,6 +1026,7 @@ class DownloadManager: ObservableObject {
 
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete",
                                                fileIndex: neededFiles.count, fileCount: neededFiles.count)
+            landedSinceNotify = true
             bundleFetches[repoId] = nil
         } catch {
             // User-cancelled? Skip the .failed row + alert — `start()`'s
@@ -1964,6 +1975,7 @@ class DownloadManager: ObservableObject {
             }
 
             downloads[repoId] = DownloadState(progress: 1.0, status: .completed, statusText: "Complete", fileIndex: shards.count, fileCount: shards.count)
+            landedSinceNotify = true
         } catch {
             if Task.isCancelled { return }
             let message = error.localizedDescription

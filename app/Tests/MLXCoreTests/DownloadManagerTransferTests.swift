@@ -1,4 +1,5 @@
 import Combine
+import AppKit
 import XCTest
 @testable import MLXCore
 
@@ -1041,5 +1042,70 @@ final class HuggingFaceStubProtocol: URLProtocol {
         guard let start = Int(parts.first ?? ""), start < size else { return nil }
         let end = parts.count > 1 ? (Int(parts[1]) ?? size - 1) : size - 1
         return (start, min(end, size - 1))
+    }
+}
+
+/// The running server only scans at boot, so every finished transfer has to say so, once.
+@MainActor
+final class DownloadLandedNotificationTests: XCTestCase {
+    private var tempRoot: String!
+    private var savedSession: URLSession!
+
+    override func setUpWithError() throws {
+        tempRoot = NSTemporaryDirectory() + "mlx-serve-landed-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: tempRoot, withIntermediateDirectories: true)
+        savedSession = DownloadSession.shared
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HuggingFaceStubProtocol.self]
+        DownloadSession.shared = URLSession(configuration: config)
+        let files = [("config.json", Data(#"{"model_type":"llama"}"#.utf8)),
+                     ("model.safetensors", Data(count: 1024))]
+        HuggingFaceStubProtocol.serve(repos: ["acme/one": files, "acme/two": files])
+    }
+
+    override func tearDownWithError() throws {
+        DownloadSession.shared.invalidateAndCancel()
+        DownloadSession.shared = savedSession
+        HuggingFaceStubProtocol.reset()
+        try? FileManager.default.removeItem(atPath: tempRoot)
+    }
+
+    func testATwoPartBundleNotifiesOnce() async {
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+        let parts = ["acme/one", "acme/two"].map {
+            MediaComponent(repo: $0, selection: .chatDefault, readyMarkers: ["config.json"])
+        }
+        let bundle = MediaBundle(id: "pair", displayName: "Pair", components: parts, sizeEstimateGB: 0)
+
+        await withCheckedContinuation { done in manager.startBundle(bundle) { done.resume() } }
+
+        XCTAssertEqual(manager.downloads["acme/two"]?.status, .completed)
+        XCTAssertEqual(notified, 1)
+    }
+
+    func testAPlainDownloadNotifiesAndAFailedOneDoesNot() async {
+        /// The real alert is modal: it would wait for a click.
+        final class QuietDownloadManager: DownloadManager {
+            var failures: [String] = []
+            override func presentFailureAlert(repoId: String, message: String) { failures.append(repoId) }
+        }
+        let manager = QuietDownloadManager(modelsRoot: tempRoot)
+        var notified = 0
+        manager.onModelsLanded = { notified += 1 }
+
+        await withCheckedContinuation { done in manager.start(repoId: "acme/one") { done.resume() } }
+        XCTAssertEqual(notified, 1)
+
+        await withCheckedContinuation { done in manager.start(repoId: "acme/missing") { done.resume() } }
+        XCTAssertEqual(manager.downloads["acme/missing"]?.status, .failed)
+        XCTAssertEqual(manager.failures, ["acme/missing"])
+        XCTAssertEqual(notified, 1)
+    }
+
+    func testTheAppListensForLandedDownloads() {
+        _ = NSApplication.shared  // AppState reads NSApp
+        XCTAssertNotNil(AppState(startServerAtLaunch: false).downloads.onModelsLanded)
     }
 }
