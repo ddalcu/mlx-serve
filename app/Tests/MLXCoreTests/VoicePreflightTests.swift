@@ -24,4 +24,16 @@ final class VoicePreflightTests: XCTestCase {
         let mic = try? XCTUnwrap(VoicePreflight.settingsURLString(for: .microphoneDenied))
         XCTAssertTrue(mic?.contains("Privacy_Microphone") == true)
     }
+
+    func testAVoiceThatIsNotOnDiskIsNamedWithTheDownloadThatBringsIt() {
+        func missing(_ v: NeuralVoice?, onDisk: Bool = false) -> VoicePreflight.MissingVoice? {
+            VoicePreflight.missingVoice(v, cloneModel: .kokoro82M) { _ in onDisk }
+        }
+        XCTAssertEqual(missing(.kokoro(voice: "af_heart"))?.bundle, AudioModelPreset.kokoro82M.bundle)
+        XCTAssertEqual(missing(.phonon)?.bundle, AudioModelPreset.phonon31M.bundle)
+        XCTAssertEqual(missing(.clone(clipPath: "/a.wav"))?.bundle, AudioModelPreset.qwen3TTS06B8bit.bundle)
+        XCTAssertEqual(missing(.lfm3(voice: "x"))?.repo, LFM3Voice.repo)
+        XCTAssertNil(missing(.kokoro(voice: "af_heart"), onDisk: true))
+        XCTAssertNil(missing(nil), "the system voice needs no pack")
+    }
 }
