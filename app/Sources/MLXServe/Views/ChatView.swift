@@ -976,6 +976,7 @@ struct ChatSidebar: View {
     /// server and the agent store, so a badge reading `appState.downloads`
     /// never repainted while a transfer started, progressed or finished.
     @EnvironmentObject var downloads: DownloadManager
+    @EnvironmentObject var scheduler: TaskScheduler
     /// Sandbox terminals share the Chats section with the conversations.
     @EnvironmentObject var terminals: TerminalSessionStore
     @Environment(\.openWindow) private var openWindow
@@ -1318,7 +1319,8 @@ struct ChatSidebar: View {
             agentsRow
                 .padding(.top, 10)
             destinationRow("Tasks", icon: "clock.badge.checkmark",
-                           selected: appState.chatWorkspace.isTasks) {
+                           selected: appState.chatWorkspace.isTasks,
+                           badge: scheduler.waitingTaskCount) {
                 appState.chatWorkspace.isTasks ? appState.showConversation() : appState.showTasks()
             }
             // No "Chats" heading here: the list carries its own section
