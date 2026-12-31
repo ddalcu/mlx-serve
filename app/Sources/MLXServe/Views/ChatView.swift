@@ -7,7 +7,8 @@ import AppKit
 /// `continuation` while the SwiftUI sheet shows the request; the sheet's
 /// buttons resume it with the user's choice.
 struct ToolApprovalRequest: Identifiable {
-    let id = UUID()
+    var id = UUID()
+    var allowsAlways = true
     /// The chat that asked; nil for voice, which shows its own card.
     var sessionId: UUID? = nil
     let toolName: String
@@ -140,10 +141,12 @@ struct ToolApprovalSheet: View {
 
                 Spacer()
 
-                Button {
-                    onAllowAll()
-                } label: {
-                    Text("Allow all tools this session").font(.app(.body)).frame(minWidth: 180)
+                if request.allowsAlways {
+                    Button {
+                        onAllowAll()
+                    } label: {
+                        Text("Allow all tools this session").font(.app(.body)).frame(minWidth: 180)
+                    }
                 }
 
                 Button {

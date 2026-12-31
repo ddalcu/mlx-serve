@@ -97,7 +97,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p.name(), .plugin, @ptrCast(@alignCast(p.manifest.table)));
     // A pack Sushi serves is Sushi's.
     if (@import("../../host/engines/sushi.zig").serves(params.model_dir)) return engines_load.loadOutside(sch, params, "sushi", .sushi, engines_served.table(.sushi) orelse return error.EngineUnavailable);
-    // Splash Metal 4 + DFlash2 engine for its 8 families on M3+ / macOS 26.4+ (`--no-splash` or model `engine=mlx` opts out).
+    // Splash Metal 4 + DFlash2 engine for its 9 families on M3+ / macOS 26.4+ (`--no-splash` or model `engine=mlx` opts out).
     if (params.gguf == null and try engines_load.splashOpen(sch, params)) return;
     const ane_declined = if (@hasField(Inner, "ane_declined")) params.ane_declined else false;
     if (params.gguf == null and engines_served.aneWanted(params.config, params.ane) and !ane_declined and engines_load.aneAdmit(sch, params) and try engines_load.aneOpen(sch, params)) return;
@@ -805,7 +805,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     var warm_marker_buf: [1280]u8 = undefined;
     var warm_marker: ?[:0]const u8 = null;
     var verify_rows: u32 = 0;
-    if (params.warmup_eager) {
+    // The first warmup pass is a single-token decode. Embedding plugins
+    // accept prefill only and would reject the call before doing any work.
+    if (params.warmup_eager and @import("../../abi/plugin.zig").declaresMode(params.config.caps(), .decode)) {
         params.entry.load_progress.begin(.warming_up, 0, io_util.nowMsMonotonic(sch.io));
         const warmup_start = std.Io.Timestamp.now(sch.io, .awake);
         // The widest block a round verifies on this load: a sidecar's, the head's depth, or a lookup's draft.

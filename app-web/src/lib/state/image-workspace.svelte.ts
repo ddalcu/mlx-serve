@@ -22,6 +22,7 @@ export class ImageWorkspace {
   d = $state(imageDefaults(undefined));
   refs = $state<Reference[]>([]);
   error = $state("");
+  sourceError = $state("");
   draftError = $state("");
   ready = $state(false);
   attaching = $state(false);
@@ -140,6 +141,7 @@ export class ImageWorkspace {
       this.c.phase = "idle";
       this.c.message = "";
       this.error = "";
+      this.sourceError = "";
       this.draftError = "";
       this.ready = false;
       void this.init();
@@ -154,6 +156,7 @@ export class ImageWorkspace {
     this.d = { ...imageDefaults(m), prompt: this.d.prompt, seed: this.d.seed, advanced: this.d.advanced };
     this.adoptSource();
     this.error = "";
+    this.sourceError = "";
   }
 
   /** A single edit source sets the canvas to its own size. */
@@ -168,6 +171,7 @@ export class ImageWorkspace {
     }
   }
   removeRef(index: number) {
+    this.sourceError = "";
     if (!this.editing) this.refs = [];
     else this.refs.splice(index, 1);
     this.adoptSource();
@@ -179,19 +183,21 @@ export class ImageWorkspace {
     const epoch = this.#epoch,
       room = (this.editing ? 4 : 1) - this.refs.length;
     if (files.length > room) {
-      this.error = t("Choose at most %@ more image(s).", [Math.max(room, 0)]);
+      this.sourceError = t("Choose at most %@ more image(s).", [Math.max(room, 0)]);
       return;
     }
     this.attaching = true;
+    this.sourceError = "";
     try {
       const added: Reference[] = [];
-      for (const f of files) added.push(await imageReference(f, f.name));
+      // The browser can empty a drop's FileList as soon as the handler returns.
+      for (const f of [...files]) added.push(await imageReference(f, f.name));
       if (epoch !== this.#epoch) return;
       this.refs.push(...added);
       this.adoptSource();
       this.error = "";
     } catch (e) {
-      if (epoch === this.#epoch) this.error = e instanceof Error ? e.message : t("Could not read the image.");
+      if (epoch === this.#epoch) this.sourceError = e instanceof Error ? e.message : t("Could not read the image.");
     } finally {
       this.attaching = false;
     }
@@ -225,6 +231,7 @@ export class ImageWorkspace {
       const reference = await imageReference(this.c.result.blob, this.filename);
       if (epoch !== this.#epoch) return;
       this.refs = [reference];
+      this.sourceError = "";
       this.d.mode = this.profile?.edit ? "edit" : "variation";
       this.adoptSource();
       return true;

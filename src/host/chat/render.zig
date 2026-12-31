@@ -245,7 +245,9 @@ pub fn hasExtraSystemMessages(messages: []const Message) bool {
 pub fn qwenLateSystemTemplate(allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
     const templates = [_]struct { source: []const u8, content: []const u8 }{
         .{ .source = @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), .content = "render_content(message.content, false, true)|trim" },
+        .{ .source = @embedFile("../../fixtures/qwen38_27b_chat_template_generation_tags.jinja"), .content = "render_content(message.content, false, true)|trim" },
         .{ .source = @embedFile("../../fixtures/qwen38_chat_template.jinja"), .content = "content" },
+        .{ .source = @embedFile("../../fixtures/qwen38_chat_template_generation_tags.jinja"), .content = "content" },
     };
     const branch =
         \\{%- if message.role == "system" %}
@@ -2179,7 +2181,9 @@ test "mid-system: unknown Qwen revisions consolidate without rewriting the templ
     };
     for ([_][]const u8{
         @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"),
+        @embedFile("../../fixtures/qwen38_27b_chat_template_generation_tags.jinja"),
         @embedFile("../../fixtures/qwen38_chat_template.jinja"),
+        @embedFile("../../fixtures/qwen38_chat_template_generation_tags.jinja"),
     }) |tpl| {
         const revised = try std.mem.concat(a, u8, &.{ tpl, "{{- 'revision marker' }}" });
         defer a.free(revised);
@@ -2263,6 +2267,38 @@ test "mid-system: pinned Qwen extension preserves native tool reasoning and medi
                         try testing.expectEqualStrings(native, rendered);
                     }
                 }
+            }
+        }
+    }
+}
+
+test "mid-system: both revisions of each Qwen3.8 template render a conversation to the same bytes" {
+    const a = testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}]";
+    const calls = [_]ToolCall{.{ .id = "call_1", .name = "lookup", .arguments = "{\"index\":3}" }};
+    const late = [_]Message{
+        .{ .role = "system", .content = "stable" },
+        .{ .role = "user", .content = "question" },
+        .{ .role = "system", .content = "note one" },
+        .{ .role = "assistant", .content = "checking", .reasoning_content = "thought", .tool_calls = &calls },
+        .{ .role = "tool", .content = "result", .tool_call_id = "call_1" },
+        .{ .role = "system", .content = "note two" },
+        .{ .role = "system", .content = "note three" },
+    };
+    const none = [_]Message{ late[1], late[3], late[4], .{ .role = "assistant", .content = "answer" }, late[1] };
+    for ([_]?[]const u8{ null, "{\"preserve_thinking\":false}" }) |kwargs| {
+        for ([_][]const Message{ late[0..3], &late, late[1..], &none }) |messages| {
+            for ([_][2][]const u8{
+                .{ @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), @embedFile("../../fixtures/qwen38_27b_chat_template_generation_tags.jinja") },
+                .{ @embedFile("../../fixtures/qwen38_chat_template.jinja"), @embedFile("../../fixtures/qwen38_chat_template_generation_tags.jinja") },
+            }) |revisions| {
+                var out: [2][]const u8 = undefined;
+                for (revisions, &out) |tpl, *o| {
+                    const config = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a, .chat_template_kwargs = kwargs };
+                    o.* = try renderChatTemplate(a, messages, &config, tools, null, true, "low", false);
+                }
+                defer for (out) |o| a.free(o);
+                try testing.expectEqualStrings(out[0], out[1]);
             }
         }
     }

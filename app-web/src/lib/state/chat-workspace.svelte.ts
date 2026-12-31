@@ -1,4 +1,5 @@
 import { audioRequest } from "../core/media";
+import { checkImageFile, loadImage } from "../core/image-reference";
 import type { Library } from "../core/library";
 import type { StorageAdapter } from "../core/servers";
 import { t } from "../i18n/i18n";
@@ -19,22 +20,12 @@ export type ChatDeps = {
   recognition?: () => RecognitionConstructor | undefined;
 };
 
-const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
-
 const readDataUrl = (file: File) =>
   new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
     reader.onerror = () => reject(new Error(t("Could not read image.")));
     reader.readAsDataURL(file);
-  });
-
-const checkImage = (url: string) =>
-  new Promise<void>((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => (img.naturalWidth * img.naturalHeight > 40_000_000 ? reject(new Error(t("Image is too large (40 megapixels maximum)."))) : resolve());
-    img.onerror = () => reject(new Error(t("Could not decode image.")));
-    img.src = url;
   });
 
 function browserRecognition(): RecognitionConstructor | undefined {
@@ -246,9 +237,9 @@ export class ChatWorkspace {
       if (this.images.length + files.length > 4) throw new Error(t("Attach up to four images per message."));
       const pending: string[] = [];
       for (const file of files) {
-        if (!IMAGE_TYPES.includes(file.type) || file.size > 10 * 1024 * 1024) throw new Error(t("Use PNG, JPEG or WebP images up to 10 MB each."));
+        checkImageFile(file);
         const url = await readDataUrl(file);
-        await checkImage(url);
+        await loadImage(url);
         pending.push(url);
       }
       if (this.c.active.id !== sessionId) return;

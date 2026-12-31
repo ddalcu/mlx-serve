@@ -39,9 +39,9 @@ struct VoiceOrbView: View {
                 // window-level approval sheet belongs to typed chat turns.
                 if let req = controller.pendingApproval {
                     ToolApprovalSheet(request: req,
-                                      onAllow: { controller.resolve(.allow) },
-                                      onDeny: { controller.resolve(.deny) },
-                                      onAllowAll: { controller.resolve(.allow, allowAll: true) })
+                                      onAllow: { controller.resolve(.allow, requestID: req.id) },
+                                      onDeny: { controller.resolve(.deny, requestID: req.id) },
+                                      onAllowAll: { controller.resolve(.allow, allowAll: true, requestID: req.id) })
                         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
                 }
             }

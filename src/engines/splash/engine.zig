@@ -16,7 +16,7 @@ pub const Settings = struct {
     drafter: ?[]const u8 = null,
     /// Model discovery directories searched for a family's DFlash2 draft beside `~/.mlx-serve/drafters/`.
     search_roots: []const []const u8 = &.{},
-    /// Optional `--kv-format` override (`"int8"`, `"bf16"`, `"nvfp4"`). Empty = Splash default (`int8`).
+    /// Optional `--kv-format` override (`"int8"`, `"bf16"`, `"nvfp4"`, `"q4_gs32_zpf16"`). Empty = Splash default (`int8`).
     kv_format: []const u8 = "",
     /// Optional `--activations` override (`"auto"` or `"bf16"`). Empty = Splash default (`auto`).
     activations: []const u8 = "",
@@ -49,7 +49,7 @@ pub const table: abi.Engine = .{
     .alive = alive,
 };
 
-/// Fast probe (no per-model subprocess): macOS M3+/26.4+ with staged `splash`, matching one of Splash's 8 families,
+/// Fast probe (no per-model subprocess): macOS M3+/26.4+ with staged `splash`, matching one of Splash's 9 families,
 /// supported quantization, and a DFlash2 draft on disk (in `~/.mlx-serve/drafters/`, model dirs, or HF cache).
 pub fn probe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callconv(.c) bool {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -666,7 +666,7 @@ fn openBinary(bin: []const u8, o: *const abi.Open, info: *abi.Info, out: *abi.Ve
 
     info.* = .{
         .name = abi.span(u8, "splash"),
-        .version = abi.span(u8, "1.9.2"),
+        .version = abi.span(u8, "1.9.3"),
         .caps = st.caps,
         .threading = .own_thread,
         .context_window = r.max_context,
@@ -787,7 +787,10 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
         for (span_pixels) |px| gpa.free(px);
         gpa.free(span_pixels);
     };
+    var own_prompt: []u32 = &.{};
+    defer gpa.free(own_prompt);
     if (media_items.len > 0) {
+        own_prompt = gpa.dupe(u32, prompt) catch return abi.Verdict.refuse(.failed, "OutOfMemory");
         spans = gpa.alloc(proto.ImageSpan, media_items.len) catch return abi.Verdict.refuse(.failed, "OutOfMemory");
         span_pixels = gpa.alloc([]u8, media_items.len) catch return abi.Verdict.refuse(.failed, "OutOfMemory");
         @memset(span_pixels, &.{});
@@ -796,6 +799,7 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
             const prep = families.prepareVisionImage(gpa, st.family, abi.items(u8, m.data), m.height, m.width) catch
                 return abi.Verdict.refuse(.failed, "Splash failed to prepare image pixels");
             span_pixels[idx] = prep.pixels;
+            if (prep.geom.row_ends) markRowEnds(own_prompt, m.at, prep.geom);
             spans[idx] = .{
                 .offset = m.at,
                 .tokens = prep.geom.tokens,
@@ -849,7 +853,7 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
         .absolute_deadline_unix_micros = now_us + budget_us,
         .remaining_deadline_micros = budget_us,
         .max_output_tokens = @max(r.max_tokens, 1),
-        .prompt_tokens = prompt,
+        .prompt_tokens = if (media_items.len > 0) own_prompt else prompt,
         .image_spans = spans,
         .temperature = temp,
         .top_p = top_p,
@@ -888,7 +892,19 @@ fn mediaRows(h: *anyopaque, m: *const abi.Media) callconv(.c) u32 {
     const st = stateOf(h);
     if (!st.caps.images or m.kind != .image) return 0;
     const g = families.visionGeometry(st.family, m.height, m.width) orelse return 0;
-    return g.tokens;
+    return g.tokens + @intFromBool(g.row_ends);
+}
+
+/// Mistral's `[IMG_BREAK]` and `[IMG_END]`, which close an image's rows and its last one.
+const IMG_BREAK: u32 = 12;
+const IMG_END: u32 = 13;
+
+/// Puts the row ends into the run of image tokens the host expanded from `mediaRows` at `at`.
+fn markRowEnds(prompt: []u32, at: u32, g: families.VisionGeom) void {
+    const row = g.grid_w / 2 + 1;
+    const run = prompt[at..][0 .. g.tokens + 1];
+    var end = row - 1;
+    while (end < run.len) : (end += row) run[end] = if (end + 1 == run.len) IMG_END else IMG_BREAK;
 }
 
 fn cancel(h: *anyopaque, id: u64) callconv(.c) void {
@@ -942,6 +958,17 @@ test "splash: mediaRows reports family-specific merged tokens when vision is act
     try testing.expectEqual(@as(u32, 0), mediaRows(&st, &m));
 }
 
+
+test "splash: a NemoChonk image's rows end in break tokens and its last one in the end token" {
+    var st: State = undefined;
+    st.family = .nemochonk_95b;
+    st.caps = .{ .images = true };
+    const m: abi.Media = .{ .kind = .image, .at = 1, .width = 84, .height = 56, .data = .{}, .hash = 0 };
+    try testing.expectEqual(@as(u32, 8), mediaRows(&st, &m));
+    var prompt = [_]u32{ 1, 10, 10, 10, 10, 10, 10, 10, 10, 2 };
+    markRowEnds(&prompt, 1, families.visionGeometry(.nemochonk_95b, 56, 84).?);
+    try testing.expectEqualSlices(u32, &.{ 1, 10, 10, 10, 12, 10, 10, 10, 13, 2 }, &prompt);
+}
 
 test "splash: trimAtEos strips trailing and mid-batch EOS tokens and respects ignore_eos" {
     const eos = [_]u32{ 248044, 248046 };
@@ -1082,7 +1109,7 @@ test "splash process: the engine bills what Splash reports it holds, known once 
     try testing.expectEqual(@as(u64, 123456), m.active);
 }
 
-test "splash process: it gets the decided context, the memory budget and no secrets" {
+test "splash process: it gets the decided context, the memory budget, the request limit and no secrets" {
     const env = @import("../../env.zig");
     var saved = env.override(.HF_TOKEN, "hf_secret");
     defer saved.restore();
@@ -1094,12 +1121,32 @@ test "splash process: it gets the decided context, the memory budget and no secr
     try testing.expectEqualStrings("serve-native", s.argv[0]);
     try testing.expectEqualStrings("32768", s.argv[2]);
     try testing.expectEqualStrings("9000000000", s.argv[3]);
+    try testing.expectEqualStrings("--max-concurrent-requests", s.argv[4]);
+    try testing.expectEqualStrings("4", s.argv[5]);
     var home = false;
     for (s.env) |name| {
         try testing.expect(!std.mem.eql(u8, name, "HF_TOKEN"));
         if (std.mem.eql(u8, name, "HOME")) home = true;
     }
     try testing.expect(home);
+}
+
+test "splash process: it gets the KV format and activations a model's settings chose, none by default" {
+    for ([_]bool{ false, true }) |chosen| {
+        var f: Fake = undefined;
+        try f.init("{}");
+        defer f.deinit();
+        var o = try std.json.parseFromSliceLeaky(Settings, f.arena.allocator(), f.settings, .{});
+        if (chosen) {
+            o.kv_format = "bf16";
+            o.activations = "bf16";
+        }
+        f.settings = try std.json.Stringify.valueAlloc(f.arena.allocator(), o, .{});
+        try f.open_(0, 0, TEST_LIMITS);
+        const line = try std.mem.join(f.arena.allocator(), " ", (try f.seen()).argv);
+        try testing.expectEqual(chosen, std.mem.endsWith(u8, line, "--kv-format bf16 --activations bf16"));
+        try testing.expectEqual(chosen, std.mem.indexOf(u8, line, "--kv-format") != null);
+    }
 }
 
 test "splash process: kept state is salted by the request's salt, not its workload key" {

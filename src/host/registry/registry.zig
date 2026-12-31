@@ -264,11 +264,15 @@ pub const LoadedModel = struct {
     /// Whether src/sdk/quant/gguf would claim this (unloaded) entry; answered
     /// once, on the first `/v1/models` render.
     mlx_gguf_claim: ?bool = null,
+    /// The startup MLX route for --model, including a GGUF folder registered outside discovery.
+    launch_mlx_gguf: bool = false,
     /// The served context (`served_context.zig`, its one writer): decided at load, kept across eviction so a reload
     /// under the same key serves the same number.
     served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
-    /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits); answered once, like the claim.
+    /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits), cached until the Splash pick changes.
     engines: ?u8 = null,
+    /// Whether a load would take Splash at the last refresh, even if the draft lives outside this pack.
+    splash_takes: bool = false,
     /// The DFlash2 draft that would move this pack to Splash (`models.refreshStubs`).
     splash_offer: ?@import("../engines/served.zig").DraftOffer = null,
 
@@ -759,6 +763,19 @@ pub const ModelRegistry = struct {
         try self.entries.putNoClobber(stub.id, stub);
         _ = self.generation.fetchAdd(1, .monotonic);
         return stub;
+    }
+
+    /// A direct --model launch should keep an existing discovery entry. When
+    /// only an external engine knows the pack, the legacy config used by the
+    /// host may say "unknown" even though discovery knows its architecture.
+    pub fn entryForDir(self: *ModelRegistry, id: []const u8, path: []const u8, external_engine: bool) !*LoadedModel {
+        if (self.peek(id)) |e| return e;
+        if (self.peekByPath(path)) |e| return e;
+        if (!external_engine) return self.registerStub(id, path, null);
+        const probe = model_discovery.probeModelDir(self.io, self.allocator, path) catch
+            return self.registerStub(id, path, null);
+        defer self.allocator.free(probe.model_type);
+        return self.registerStubWithArch(id, path, null, probe.model_type);
     }
 
     /// The entry a `--model` GGUF file boots as: the discovered entry that serves it (its folder, when the folder picks
@@ -1777,6 +1794,23 @@ test "ModelRegistry: registerStubWithArch keeps the discovery arch hint" {
     // Plain registerStub keeps an empty hint (no arch known).
     const plain = try reg.registerStub("foo", "/path/to/foo", 1024);
     try testing.expectEqualStrings("", plain.arch_hint);
+}
+
+test "ModelRegistry: direct engine launch preserves raw params architecture and reuses discovery" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 3, 0, null);
+    defer reg.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = @embedFile("../../fixtures/model-configs/nemochonk.json") });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(io, &buf)];
+    const direct = try reg.entryForDir("nemo", path, true);
+    try testing.expectEqualStrings("mistral_large5", direct.arch_hint);
+    try testing.expectEqual(direct, try reg.entryForDir("org/nemo", path, true));
+    try testing.expectEqual(direct, try reg.entryForDir("nemo", path, false));
+    const fallback = try reg.entryForDir("unknown", "/nonexistent/engine-model", true);
+    try testing.expectEqualStrings("", fallback.arch_hint);
 }
 
 test "ModelRegistry: registerByPath reuses an existing id without touching the filesystem" {

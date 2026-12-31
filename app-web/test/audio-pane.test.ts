@@ -79,14 +79,68 @@ describe("Audio pane", () => {
     expect(posts(api)[0]).toMatchObject({ path: "/v1/audio/music-generations", body: { model: "m/ace", prompt: "upbeat synthwave", duration_seconds: 60, seed: 3, response_format: "wav", stream: true } });
     // The finished song goes on the Modern deck, titled from its prompt, and into today's history.
     await vi.waitFor(() => expect(ui.app.audio.player.loaded?.prompt).toBe("upbeat synthwave"));
+    await vi.waitFor(() => expect(ui.app.audio.player.active).toBe(true));
     expect(ui.q("#audio-result")).toBeNull();
     expect(text(ui.q("#modern-deck .modern-title"))).toBe("Upbeat synthwave");
+    await vi.waitFor(() => expect(ui.app.audio.player.known(ui.app.audio.player.loaded)?.seconds).toBeGreaterThan(0));
+    expect(ui.q<HTMLInputElement>("#modern-deck .modern-seek-input")!.disabled).toBe(false);
     expect(text(ui.q("#modern-deck .modern-detail"))).toContain("ace");
     await vi.waitFor(() => expect(text(ui.q("#music-history"))).toContain("Today"));
     expect(text(ui.q("#music-history .modern-row"))).toContain("Upbeat synthwave");
     // The playlist key hides the history.
     await ui.click(ui.q<HTMLButtonElement>("#modern-deck [aria-label=Playlist]")!);
     expect(ui.q("#music-history")).toBeNull();
+  });
+
+  it("leaving Music during playlist refresh prevents late autoplay", async () => {
+    const { ui } = await audioPane();
+    await tab("Music");
+    const ws = ui.app.audio;
+    await ui.type("#audio-prompt", "radio check");
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const refresh = vi.spyOn(ws.player, "refresh").mockImplementationOnce(() => gate);
+    const run = ws.generate();
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalled());
+    ws.leave();
+    release();
+    await run;
+    expect(ws.player.active).toBe(false);
+  });
+
+  it("keeps a song that finishes after leaving, without starting it in another pane", async () => {
+    const { ui } = await audioPane();
+    await tab("Music");
+    await ui.type("#audio-prompt", "late result");
+    const ws = ui.app.audio;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const request = ws.c.request;
+    ws.c.request = async (...args) => {
+      await gate;
+      return request(...args);
+    };
+    const run = ws.generate();
+    ws.leave();
+    release();
+    await run;
+    expect(ws.c.phase).toBe("completed");
+    expect(ws.player.active).toBe(false);
+  });
+
+  it("removes the previous server's loaded track after switching servers", async () => {
+    const { ui } = await audioPane();
+    await tab("Music");
+    await ui.type("#audio-prompt", "private to server one");
+    const ws = ui.app.audio;
+    await ws.generate();
+    expect(ws.player.loaded?.prompt).toBe("private to server one");
+    const connection = ui.app.connection;
+    connection.select(connection.add({ name: "Other", url: "http://127.0.0.1:1" }));
+    ws.connectionChanged();
+    expect(ws.player.active).toBe(false);
+    expect(ws.player.loaded).toBeNull();
+    expect(ws.player.tracks).toHaveLength(0);
   });
 
   it("keeps the MLX-Amp look one setting away", async () => {
@@ -157,6 +211,32 @@ describe("Audio pane", () => {
     expect(ui.q("input[name=duration]")).not.toBeNull();
   });
 
+  it("a cancelled radio request cannot clear the next station's progress", async () => {
+    const { ui } = await audioPane([speechModel, musicModel]);
+    await tab("Music");
+    const { c, radio } = ui.app.audio;
+    const finish: (() => void)[] = [];
+    c.request = async (_client, _path, _body, options) => {
+      options?.onProgress?.({ step: 1, total: 4 });
+      await new Promise<void>((resolve) => finish.push(resolve));
+      return { blob: new Blob(), elapsedMs: 1, wireBytes: 1 };
+    };
+    try {
+      radio.start("old");
+      await vi.waitFor(() => expect(finish).toHaveLength(1));
+      radio.stop();
+      radio.start("new");
+      await vi.waitFor(() => expect(finish).toHaveLength(2));
+      expect(radio.progress).toBe(0.25);
+      finish[0]!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(radio.progress).toBe(0.25);
+    } finally {
+      radio.stop();
+      finish.forEach((resolve) => resolve());
+    }
+  });
+
   it("AI Radio writes each track's prompt with the chat model, plays it, and locks the form until stopped", async () => {
     const { ui, api } = await audioPane();
     await tab("Music");
@@ -170,6 +250,7 @@ describe("Audio pane", () => {
     expect(chat.body.messages[1].content).toContain("mellow lo-fi for coding");
     expect(posts(api)[0]!.body).toMatchObject({ instrumental: true });
     await vi.waitFor(() => expect(ui.app.audio.player.loaded?.prompt).toBe("dusty lo-fi, warm Rhodes, soft drums"));
+    await vi.waitFor(() => expect(ui.app.audio.player.active).toBe(true));
     // The deck's keys that pick a track lock while the radio plays; the strip says what it is doing.
     expect(ui.q<HTMLButtonElement>("#modern-deck [aria-label=Shuffle]")!.disabled).toBe(true);
     expect(ui.q("#deck-radio-strip")).not.toBeNull();

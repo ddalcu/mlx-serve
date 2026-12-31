@@ -83,6 +83,7 @@ fn parseNonMistralTagDialects(
     effective_text: []const u8,
     text_limit: ?usize,
     eff_limit: ?usize,
+    tools_json: ?[]const u8,
     calls: *std.ArrayList(ParsedToolCall),
 ) !void {
     // Inkling (inkling_mm_model): `NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`.
@@ -91,7 +92,7 @@ fn parseNonMistralTagDialects(
     }
     // Muse-Glimmer ATEM (`<atem:invoke name="X">`): runs on full text (channel headers).
     if (calls.items.len == 0 and (text_limit == null or hasInvokeWithNameBefore(text, text_limit, ATEM_INVOKE.invoke))) {
-        try parseInvokeToolCalls(allocator, text, calls, ATEM_INVOKE);
+        try parseInvokeToolCalls(allocator, text, calls, ATEM_INVOKE, tools_json);
     }
     // gpt_oss / harmony (`to=functions.NAME<|channel|>commentary…<|message|>`).
     if (calls.items.len == 0 and (text_limit == null or hasOpenerBefore(text, text_limit, &.{ HARMONY_CHANNEL_TAG, "to=functions." }))) {
@@ -542,7 +543,7 @@ fn parseNonMistralTagDialects(
     // Anthropic's `<invoke>` is another family's dialect, so it runs after every native one:
     // inside one of their parameter values it is payload, never the call.
     if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{FUNCTION_CALLS_TAG}) or hasInvokeWithNameBefore(effective_text, eff_limit, BARE_INVOKE.invoke))) {
-        try parseInvokeToolCalls(allocator, effective_text, calls, BARE_INVOKE);
+        try parseInvokeToolCalls(allocator, effective_text, calls, BARE_INVOKE, null);
     }
 }
 
@@ -556,15 +557,16 @@ fn midSentence(head: []const u8) bool {
 
 /// Parse tool calls from model output text, stripping a leading think block if present.
 pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
-    return parseToolCallsInner(allocator, text, true);
+    return parseToolCallsWithSchema(allocator, text, true, null);
 }
 
 /// Parse tool calls from post-think content whose reasoning block was already stripped.
 pub fn parseToolCallsFromContent(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
-    return parseToolCallsInner(allocator, text, false);
+    return parseToolCallsWithSchema(allocator, text, false, null);
 }
 
-fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_think: bool) !?[]ParsedToolCall {
+/// A schema can disambiguate raw text from a JSON container before the ATEM parser normalizes it.
+pub fn parseToolCallsWithSchema(allocator: std.mem.Allocator, text: []const u8, strip_think: bool, tools_json: ?[]const u8) !?[]ParsedToolCall {
     // Strip thinking blocks if present
     var effective_text = text;
     if (strip_think) {
@@ -594,11 +596,11 @@ fn parseToolCallsInner(allocator: std.mem.Allocator, text: []const u8, strip_thi
     // When no top-level `[TOOL_CALLS]` exists, run all non-Mistral tag dialects directly.
     if (findNextTopLevelMistralOpen(effective_text, 0)) |mistral_pos| {
         const eff_offset = @intFromPtr(effective_text.ptr) - @intFromPtr(text.ptr);
-        try parseNonMistralTagDialects(allocator, text, effective_text, eff_offset + mistral_pos, mistral_pos, &calls);
+        try parseNonMistralTagDialects(allocator, text, effective_text, eff_offset + mistral_pos, mistral_pos, tools_json, &calls);
         if (calls.items.len == 0) try parseMistralToolCalls(allocator, effective_text, &calls);
-        if (calls.items.len == 0) try parseNonMistralTagDialects(allocator, text, effective_text, null, null, &calls);
+        if (calls.items.len == 0) try parseNonMistralTagDialects(allocator, text, effective_text, null, null, tools_json, &calls);
     } else {
-        try parseNonMistralTagDialects(allocator, text, effective_text, null, null, &calls);
+        try parseNonMistralTagDialects(allocator, text, effective_text, null, null, tools_json, &calls);
     }
 
     // If no <tool_call> tags, try to find raw JSON tool call(s). Never on

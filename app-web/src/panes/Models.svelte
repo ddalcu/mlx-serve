@@ -12,7 +12,7 @@
 <section class="models-screen">
   <div class="section-bar">
     <span class="selected-chip"><Icon name="layers" />{t("My Models")}</span>
-    <button id="refresh-models" onclick={() => void connection.refresh()}><Icon name="refresh-cw" />{t("Refresh")}</button>
+    <button id="refresh-models" onclick={() => void connection.refresh(true)}><Icon name="refresh-cw" />{t("Refresh")}</button>
   </div>
   <div class="catalogue-content">
     <h1>{t("Models")}</h1>

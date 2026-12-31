@@ -172,6 +172,30 @@ test "kit examples: the model plugin's fixture written as a pack is one it claim
     try testing.expectError(error.NotClaimed, cli.checkPack(testing.io, a, inst.set.plugins.items[2], pack));
 }
 
+test "kit examples: a quant plugin's pack is claimed and validated" {
+    var inst = try Installed.init();
+    defer inst.deinit();
+    const a = inst.arena.allocator();
+    const p = inst.set.plugins.items[3];
+    const pack = try inst.path("quant-pack");
+    try inst.tmp.dir.createDirPath(testing.io, "quant-pack");
+    const good = "{\"model_type\":\"deepseek_v41\",\"quantization_config\":{\"mode\":\"_example_quant\",\"bits\":4,\"group_size\":64}}";
+    try inst.tmp.dir.writeFile(testing.io, .{ .sub_path = "quant-pack/config.json", .data = good });
+    try testing.expectEqualStrings("claimed (by_type), validated the quantization block", try cli.checkPack(testing.io, a, p, pack));
+
+    const fallback = "{\"quantization_config\":{\"mode\":\"other\"},\"quantization\":{\"mode\":\"_example_quant\",\"bits\":4,\"group_size\":64}}";
+    try inst.tmp.dir.writeFile(testing.io, .{ .sub_path = "quant-pack/config.json", .data = fallback });
+    try testing.expectEqualStrings("claimed (by_type), validated the quantization block", try cli.checkPack(testing.io, a, p, pack));
+
+    const invalid = "{\"model_type\":\"deepseek_v41\",\"quantization_config\":{\"mode\":\"_example_quant\",\"bits\":3,\"group_size\":64}}";
+    try inst.tmp.dir.writeFile(testing.io, .{ .sub_path = "quant-pack/config.json", .data = invalid });
+    try testing.expectError(error.ValidateRefused, cli.checkPack(testing.io, a, p, pack));
+
+    const other = "{\"model_type\":\"deepseek_v41\",\"quantization_config\":{\"mode\":\"other\",\"bits\":4,\"group_size\":64}}";
+    try inst.tmp.dir.writeFile(testing.io, .{ .sub_path = "quant-pack/config.json", .data = other });
+    try testing.expectError(error.NotClaimed, cli.checkPack(testing.io, a, p, pack));
+}
+
 test "kit examples: a plugin with no fixture is told apart from one failing the suite, and its pack still checks" {
     var inst = try Installed.init();
     defer inst.deinit();
