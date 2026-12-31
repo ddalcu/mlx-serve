@@ -81,7 +81,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--prefix-cache-entries N` | 自动 | 共享前缀 KV cache 的条目上限 |
 | `--prefix-cache-mem N{KB,MB,GB}` | `2 GB` | 共享前缀 KV cache 的内存上限 |
 | `--prefix-cache-disk N{MB,GB}` | 关闭 | SSD 层级：前缀能跨重启存活（11K Token 的重启 TTFT 从 5.9 s 降到 0.7 s） |
-| `--no-splash` | Splash 开启 | 让 MLX 模型留在 MLX 上。默认情况下，在 M3 及更新机型且 macOS 26.4+ 上，受支持且磁盘上有 DFlash2 草稿模型的模型运行在 [Splash](api.md#splash-与-mlx) 上 |
+| `--no-splash` | Splash 开启 | 让 MLX 模型留在 MLX 上、GGUF 留在 llama.cpp 上。默认情况下，在 M3 及更新机型且 macOS 26.4+ 上，受支持且磁盘上有 DFlash2 草稿模型的模型运行在 [Splash](api.md#splash-与-mlx) 上 |
 | `--metrics` | 关闭 | Prometheus `/metrics` + `/` 上的实时仪表盘面板 |
 | `--api-key KEY` | 无 | 要求非 localhost 请求携带令牌（localhost 保持开放）；它不会开放端口，开放端口用 `--host` |
 | `--api-key-file PATH` | 无 | 从文件读取密钥（适合 root/系统守护进程，密钥不出现在 argv 或环境变量中）：文件必须是服务器用户拥有的普通文件，权限 0600，去除首尾空白后非空且不超过 4095 字节；文件不合格则启动失败。`--api-key`、`--api-key-env`、`--api-key-file` 只能给一个 |

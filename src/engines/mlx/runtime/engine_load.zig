@@ -30,6 +30,8 @@ const glp_mod = @import("../../../sdk/weights/glp.zig");
 const lora_mod = @import("../../../sdk/weights/lora.zig");
 const distributed = @import("../cluster/distributed.zig");
 const owner = @import("../../../host/registry/served_context.zig");
+const cpu_state = @import("../../../host/registry/cpu_state.zig");
+const moveModelSettings = @import("../../../host/registry/model_settings_apply.zig").moveModelSettings;
 const gguf_pick = @import("../../../sdk/quant/gguf/engine_pick.zig");
 const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
 
@@ -37,19 +39,23 @@ const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
 /// open at it, confirm, install, ready.
 pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     const kind = served_mod.fromGguf(route.engine);
+    return loadGgufOn(sch, params, route, kind, served_mod.table(kind) orelse return error.EngineUnavailable);
+}
+
+/// `loadGguf` on `kind`'s table `t`.
+fn loadGgufOn(sch: *Scheduler, params: anytype, route: GgufRoute, kind: Kind, t: *const abi.Engine) !void {
     const settings = try std.json.Stringify.valueAlloc(sch.allocator, params.llama, .{});
     defer sch.allocator.free(settings);
     var info = gguf_pick.readFromFile(sch.io, sch.allocator, route.path) catch gguf_pick.Info{};
     defer info.deinit(sch.allocator);
     const trained = info.context_length;
     const spec: Served.Spec = .{ .model_dir = route.path, .max_concurrent = sch.queue_cap, .settings_json = settings };
-    const t = served_mod.table(kind) orelse return error.EngineUnavailable;
     var at = spec;
     at.context = try decideEngineContext(params, t, spec, trained, .llama);
     const host = served_mod.loadHost(sch);
     const o: abi.Open = .{ .model_dir = .of(route.path), .model_type = .{}, .config_json = .{}, .context = at.context, .max_concurrent = sch.queue_cap, .memory_budget = 0, .settings_json = .of(settings), .options_json = .{}, .host = &host };
     try admitBill(sch, params, "llama.cpp", route.path, t, &o, gguf_files.ggufBytes(sch.io, route.path));
-    const s = try Served.open(sch.allocator, kind, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
+    const s = try Served.openTable(sch.allocator, kind, t, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
     try confirmEngineContext(params, s);
     adoptGguf(params.config, &info, s.info.vocab_size, s.info.context_window);
@@ -225,26 +231,33 @@ pub fn aneBytes(gpa: std.mem.Allocator, dir: []const u8, slots: u32) ?u64 {
 }
 
 /// Try to open `params.model_dir` on Splash (Metal 4 + DFlash2).
-/// Returns `true` when Splash opened and installed the model, `false` to fall back to MLX (auto mode).
+/// Returns `true` when Splash opened and installed the model, `false` to fall back (auto mode): to MLX, a GGUF to llama.cpp.
 /// When the user explicitly pinned `"engine": "splash"`, failures return an error instead of silently falling back.
 pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     // Splash is a macOS binary: elsewhere the setting means nothing.
     if (comptime builtin.os.tag != .macos) return false;
+    return splashOpenOn(sch, params, served_mod.table(.splash).?);
+}
+
+/// `splashOpen` on Splash's table `t`.
+fn splashOpenOn(sch: *Scheduler, params: anytype, t: *const abi.Engine) !bool {
     const explicit = params.config.splash_override == true;
     const gpa = sch.allocator;
-    const cfg_path = try std.fs.path.join(gpa, &.{ params.model_dir, "config.json" });
+    const dir = if (params.gguf) |route| route.path else params.model_dir;
+    const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(cfg_path);
-    const cfg = std.Io.Dir.cwd().readFileAlloc(sch.io, cfg_path, gpa, .limited(4 << 20)) catch |err| {
-        log.debug("[splash] skip {s}: read config.json failed ({s})\n", .{ params.model_dir, @errorName(err) });
+    const cfg = if (params.gguf != null) try served_mod.ggufConfig(gpa, dir) else std.Io.Dir.cwd().readFileAlloc(sch.io, cfg_path, gpa, .limited(4 << 20)) catch |err| {
+        log.debug("[splash] skip {s}: read config.json failed ({s})\n", .{ dir, @errorName(err) });
         return false;
     };
     defer gpa.free(cfg);
 
     const launch = @import("../../../host/http/server.zig").launch();
     const roots = launch.modelRoots();
-    const pick = served_mod.splashPick(sch.io, gpa, params.model_dir, cfg, .{
+    const pick = served_mod.splashPick(sch.io, gpa, dir, cfg, .{
         .setting = params.config.splash_override,
         .launch_on = params.splash,
+        .ggufs_on = launch.splash_ggufs,
         .ane = served_mod.aneWanted(params.config, params.ane),
         .drafter = drafterFor(params.no_drafter, params.drafter_dir, params.config.drafter_override),
         .roots = roots,
@@ -253,20 +266,23 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
         .takes => |p| .{ p.family, p.draft },
         .needs_draft => |family| {
             var note: [1024]u8 = undefined;
-            const offer = served_mod.fittingOffer(sch.io, family, params.model_dir, served_mod.splashCapacity(sch.registry.max_resident_mem));
+            const offer = served_mod.fittingOffer(sch.io, family, dir, served_mod.splashCapacity(sch.registry.max_resident_mem));
             if (explicit) {
-                log.err("[splash] {s}: no matching DFlash2 draft on disk{s}{s}\n", .{ params.model_dir, if (offer != null) "; mlx-serve pull " else "", if (offer) |o| o.repo else "" });
+                log.err("[splash] {s}: no matching DFlash2 draft on disk{s}{s}\n", .{ dir, if (offer != null) "; mlx-serve pull " else "", if (offer) |o| o.repo else "" });
                 return error.EngineProbeRefused;
             }
-            if (offer) |o| log.warn("{s}\n", .{served_mod.missingDraftNote(&note, params.model_dir, o)});
+            if (offer) |o| log.warn("{s}\n", .{served_mod.missingDraftNote(&note, dir, o)});
             return false;
         },
         .declines => |why| {
             if (explicit) {
-                log.err("[splash] {s}: {s}\n", .{ params.model_dir, why });
+                log.err("[splash] {s}: {s}\n", .{ dir, why });
                 return error.EngineProbeRefused;
             }
-            log.debug("[splash] skip {s}: {s}\n", .{ params.model_dir, why });
+            if (params.gguf != null and params.drafter_dir.len > 0)
+                log.warn("[splash] {s}: serving on llama.cpp, which ignores --drafter ({s})\n", .{ dir, why })
+            else
+                log.debug("[splash] skip {s}: {s}\n", .{ dir, why });
             return false;
         },
     };
@@ -279,7 +295,7 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     defer gpa.free(pre_settings);
     const host = served_mod.loadHost(sch);
     const bill_open: abi.Open = .{
-        .model_dir = .of(params.model_dir),
+        .model_dir = .of(dir),
         .model_type = .of(params.config.model_type),
         .config_json = .of(cfg),
         .context = 0,
@@ -290,7 +306,6 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
         .host = &host,
     };
     var need: u64 = 0;
-    const t = served_mod.table(.splash).?;
     if (t.load_bytes(&bill_open, &need).code != .ok) {
         if (explicit) return error.EngineProbeRefused;
         return false;
@@ -300,7 +315,7 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     const avail = availForLoad(sch.registry, sch.io, need);
     if (!skip_preflight and memInsufficientForLoad(need, avail)) {
         log.warn("[splash] {s} needs ~{d:.1} GB, {d:.1} GB available\n", .{
-            params.model_dir,
+            dir,
             @as(f64, @floatFromInt(loadRequirementBytes(need))) / 1_073_741_824.0,
             @as(f64, @floatFromInt(avail)) / 1_073_741_824.0,
         });
@@ -325,29 +340,52 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     defer gpa.free(settings);
 
     const spec: Served.Spec = .{
-        .model_dir = params.model_dir,
+        .model_dir = dir,
         .model_type = params.config.model_type,
         .max_concurrent = served_mod.splashRequests(launch.max_concurrent, sch.queue_cap),
         .settings_json = settings,
         .config_json = cfg,
         .memory_budget = served_mod.splashBudget(if (skip_preflight) 0 else avail, sch.registry.max_resident_mem, sch.registry.current_resident_bytes),
     };
+    // A GGUF's stub makes way for its own tokenizer and template, which Splash leaves to the host.
+    var state: ?cpu_state.CpuState = if (params.gguf != null) cpu_state.ggufTextCpuState(gpa, sch.io, dir) catch |err| {
+        log.warn("[splash] {s}: its header makes no tokenizer or config ({s})\n", .{ dir, @errorName(err) });
+        if (explicit) return err;
+        return false;
+    } else null;
+    defer if (state) |*st| cpu_state.freeCpuState(gpa, st);
+    // A GGUF's trained window bounds it as on llama.cpp, and as its unloaded row said (`served_stub.predict`).
+    const model_max = if (params.gguf != null) trained: {
+        var info = gguf_pick.readFromFile(sch.io, gpa, dir) catch |err| {
+            log.warn("[splash] {s}: its header cannot be read ({s})\n", .{ dir, @errorName(err) });
+            if (explicit) return err;
+            return false;
+        };
+        defer info.deinit(gpa);
+        break :trained info.context_length;
+    } else fam.maxContext();
     // What the MLX path gets back when this one gives the pack up.
     const served_prior = params.entry.served;
     const config_prior = params.config.served;
-    const s = openSplash(sch, params, t, spec, fam.maxContext()) catch |err| {
+    const s = openSplash(sch, params, t, spec, model_max) catch |err| {
         if (explicit) return err;
-        log.warn("[splash] {s} failed to open ({s}); serving on MLX\n", .{ params.model_dir, @errorName(err) });
+        log.warn("[splash] {s} failed to open ({s}); serving on {s}\n", .{ dir, @errorName(err), served_mod.splashElse(dir) });
         params.entry.served = served_prior;
         params.config.served = config_prior;
         return false;
     };
     errdefer s.close();
     const owned_draft = try gpa.dupe(u8, draft_path);
-    // A failed automatic open leaves the original KV choice to MLX.
+    // A failed automatic open leaves the original KV choice to the engine that takes over.
     if (kv_format == null) {
-        log.warn("[splash] {s}: {s} has no 4-bit KV on Splash; keeping INT8\n", .{ params.model_dir, fam.name() });
+        log.warn("[splash] {s}: {s} has no 4-bit KV on Splash; keeping INT8\n", .{ dir, fam.name() });
         params.config.kv_quant_override = null;
+    }
+    if (state) |st| {
+        moveModelSettings(params.config, params.chat_config, st.config, st.chat_config);
+        std.mem.swap(ModelConfig, params.config, st.config);
+        std.mem.swap(tokenizer_mod.Tokenizer, params.tok, st.tok);
+        std.mem.swap(chat_mod.ChatConfig, params.chat_config, st.chat_config);
     }
     install(sch, params, s, owned_draft);
     return true;
@@ -357,7 +395,7 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
 fn openSplash(sch: *Scheduler, params: anytype, t: *const abi.Engine, spec: Served.Spec, model_max: u32) !*Served {
     var at = spec;
     at.context = openContext(.splash, try decideEngineContext(params, t, spec, model_max, .outside), params.entry.served.source);
-    const s = try Served.open(sch.allocator, .splash, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
+    const s = try Served.openTable(sch.allocator, .splash, t, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
     try confirmEngineContext(params, s);
     return s;
@@ -465,6 +503,493 @@ test "a Splash context refusal leaves the model's 4-bit KV choice to MLX" {
     try testing.expectEqual(kv, config.kv_quant_override orelse return error.MissingKvOverride);
     config.splash_override = true;
     try testing.expectError(error.ContextUnservable, splashOpen(&sch, params));
+}
+
+/// Splash's or llama.cpp's table with its runtime left out: `open` keeps what it was asked, or fails as an engine that
+/// cannot start.
+const FakeOpen = struct {
+    const fake = @import("../../../testing/fake_engine.zig").own_thread;
+    var fails = false;
+    /// The context asked for (0 = the engine's own); null = never opened.
+    var asked: ?u32 = null;
+    var bf4 = false;
+
+    fn splash() abi.Engine {
+        var t = served_mod.table(.splash).?.*;
+        inline for (.{ "close", "status", "memory", "trim", "alive" }) |f| @field(t, f) = @field(fake, f);
+        t.open = openSplashed;
+        return t;
+    }
+
+    fn llama() !abi.Engine {
+        var t = fake;
+        t.context_for = (served_mod.table(.llama) orelse return error.SkipZigTest).context_for;
+        t.open = openLlama;
+        return t;
+    }
+
+    fn openSplashed(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
+        bf4 = std.mem.indexOf(u8, abi.items(u8, o.settings_json), "\"q4_gs32_zpf16\"") != null;
+        if (!fails) return opened(o, info, out, 1_048_576);
+        out.* = abi.Verdict.refuse(.failed, "planted");
+        return null;
+    }
+
+    fn openLlama(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
+        return opened(o, info, out, 8192);
+    }
+
+    fn opened(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict, own: u32) ?*anyopaque {
+        asked = o.context;
+        const h = fake.open(o, info, out);
+        info.context_window = if (o.context > 0) o.context else own;
+        return h;
+    }
+};
+
+/// A Muse-Glimmer GGUF trained for `trained` tokens beside its draft, on a Mac with Splash and memory to spare.
+const MuseGguf = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+    device: @TypeOf(@import("../../splash/families.zig").process.get().device.raw),
+    memory: system.MemoryOverrides,
+
+    const families = @import("../../splash/families.zig");
+    const system = @import("../../../sdk/util/system.zig");
+    /// Its folder in `tmp`, where a scan of `models` finds it as `org/pack`.
+    const pack = "models/org/pack";
+
+    fn init(a: std.mem.Allocator, trained: u32) !MuseGguf {
+        const io = std.testing.io;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        // The family is read off the size of the vocabulary too.
+        const tokens = try arena.allocator().alloc([]const u8, 202_048);
+        const types = try arena.allocator().alloc(u32, tokens.len);
+        for (tokens, types, 0..) |*t, *ty, i| {
+            t.* = if (i < 5) ([_][]const u8{ "h", "i", "hi", "<|begin|>", "<|end|>" })[i] else try std.fmt.allocPrint(arena.allocator(), "t{d}", .{i});
+            ty.* = if (i == 3 or i == 4) 3 else 1;
+        }
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, pack ++ "/drafter");
+        try tmp.dir.writeFile(io, .{ .sub_path = pack ++ "/m.gguf", .data = try @import("../../../testing/muse_gguf.zig").build(arena.allocator(), trained, tokens, types) });
+        try tmp.dir.writeFile(io, .{ .sub_path = pack ++ "/drafter/config.json", .data = "{}" });
+        try tmp.dir.writeFile(io, .{ .sub_path = pack ++ "/drafter/model.safetensors", .data = "x" });
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+        const path = try std.fs.path.join(a, &.{ dir, pack, "m.gguf" });
+        const memory = system.memoryOverrides().*;
+        system.memoryOverrides().load_available = 1 << 40;
+        system.memoryOverrides().device_working_set = 1 << 40;
+        return .{ .tmp = tmp, .path = path, .device = families.process.get().device.swap(.served, .acq_rel), .memory = memory };
+    }
+
+    fn deinit(self: *MuseGguf, a: std.mem.Allocator) void {
+        system.memoryOverrides().* = self.memory;
+        families.process.get().device.store(self.device, .release);
+        a.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
+fn testScheduler(a: std.mem.Allocator, reg: *@import("../../../host/registry/registry.zig").ModelRegistry) Scheduler {
+    var sch = @import("../commit.zig").cacheScheduler(a);
+    sch.registry = reg;
+    sch.queue_cap = 33;
+    sch.engine_gauges = .{};
+    return sch;
+}
+
+const ContextCase = struct {
+    launch: u32 = 0,
+    setting: ?u32 = null,
+    /// What the row shows before the load and the entry holds after it; null = refused.
+    tokens: ?u32,
+    source: owner.Source = .model_setting,
+    /// What the engine is asked to open at; 0 = its own.
+    asked: u32 = 0,
+};
+
+/// Each case on a fresh entry: the unloaded row, then the load through Splash's turn and, where it passes, llama.cpp's.
+fn expectContexts(trained: u32, kind: Kind, cases: []const ContextCase) !void {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const served_stub = @import("../../../host/registry/served_stub.zig");
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    var gguf = try MuseGguf.init(a, trained);
+    defer gguf.deinit(a);
+    const launch_ctx = &@import("../../../host/http/server.zig").serverState().server_config.max_context_size;
+    const saved = launch_ctx.*;
+    defer launch_ctx.* = saved;
+    FakeOpen.fails = false;
+    for (cases) |c| {
+        launch_ctx.* = c.launch;
+        FakeOpen.asked = null;
+        var ov: @import("../../../host/registry/model_settings.zig").Override = .{ .ctx_size = c.setting };
+        const row = served_stub.predict(io, a, gguf.path, true, &ov, false).?;
+        try testing.expectEqual(c.tokens, row.record.advertised());
+        try testing.expectEqual(@as(owner.Runtime, if (kind == .splash) .outside else .llama), row.record.runtime);
+        try testing.expectEqual(trained, row.record.model_max);
+
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+        defer reg.deinit();
+        var sch = testScheduler(a, reg);
+        var stub = try cpu_state.buildGgufStubCpuState(a, .llama, c.launch);
+        var ours = true;
+        defer if (ours) cpu_state.freeCpuState(a, &stub);
+        @import("../../../host/registry/model_settings_apply.zig").applyModelSettings(stub.config, stub.chat_config, &ov, true);
+        const route: GgufRoute = .{ .path = gguf.path, .engine = .llama };
+        const params: scheduler_mod.LoadParams = .{
+            .registry = reg,
+            .entry = try reg.registerStub("m", gguf.path, 0),
+            .model_dir = gguf.path,
+            .config = stub.config,
+            .tok = stub.tok,
+            .chat_config = stub.chat_config,
+            .gguf = route,
+        };
+        if (kind == .llama or c.tokens == null) {
+            // Pinned to Splash, the refusal is the load's own error.
+            stub.config.splash_override = true;
+            try testing.expectError(if (kind == .llama) error.EngineProbeRefused else error.ContextUnservable, splashOpenOn(&sch, params, &splash));
+            stub.config.splash_override = null;
+            try testing.expect(!try splashOpenOn(&sch, params, &splash));
+            try testing.expectEqual(@as(?u32, null), FakeOpen.asked);
+        }
+        if (c.tokens == null) {
+            try testing.expectEqual(owner.State.unservable, row.record.state);
+            try testing.expectError(error.ContextUnservable, loadGgufOn(&sch, params, route, .llama, &llama));
+            try testing.expectEqual(@as(?u32, null), FakeOpen.asked);
+            continue;
+        }
+        if (kind == .splash) try testing.expect(try splashOpenOn(&sch, params, &splash)) else try loadGgufOn(&sch, params, route, .llama, &llama);
+        ours = false; // the registry's now
+        try testing.expectEqual(kind, params.entry.engine.?.kind);
+        try testing.expectEqual(@as(?u32, c.asked), FakeOpen.asked);
+        try testing.expectEqual(c.source, row.record.source);
+        try testing.expectEqual(c.source, params.entry.served.source);
+        // The row goes on showing the load's own record.
+        try testing.expectEqual(params.entry.served.key, row.key);
+        try testing.expectEqual(c.tokens, served_stub.shown(&params.entry.served, row).advertised());
+        try testing.expectEqual(trained, params.entry.config.?.max_position_embeddings);
+    }
+}
+
+test "a Muse GGUF of Splash's native context: the load serves what its row said before it" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    try expectContexts(1_048_576, .splash, &.{
+        .{ .tokens = 1_048_576, .source = .model_max },
+        .{ .launch = 262_144, .tokens = 262_144, .source = .launch_flag, .asked = 262_144 },
+        .{ .launch = 2_000_000, .tokens = 1_048_576, .source = .launch_flag_clamped, .asked = 1_048_576 },
+        .{ .launch = 262_144, .setting = 65_536, .tokens = 65_536, .asked = 65_536 },
+        .{ .setting = 2_000_000, .tokens = null },
+    });
+}
+
+test "a Muse GGUF of another context, which Splash refuses, is llama.cpp's before the load and after" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    try expectContexts(131_072, .llama, &.{
+        .{ .tokens = 8192, .source = .runtime },
+        .{ .launch = 262_144, .tokens = 131_072, .source = .launch_flag_clamped, .asked = 131_072 },
+        .{ .launch = 262_144, .setting = 65_536, .tokens = 65_536, .asked = 65_536 },
+        .{ .setting = 262_144, .tokens = null },
+    });
+}
+
+test "a GGUF's engine setting outranks --mlx-gguf: Splash or llama.cpp takes the file, before the load and at it" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const http = @import("../../../host/http/server.zig");
+    const models = @import("../../../host/api/models.zig");
+    const model_settings = @import("../../../host/registry/model_settings.zig");
+    const settings = &@import("../../../host/api/request_model.zig").g_model_aliases.settings;
+    const claims = &@import("../../../sdk/quant/gguf/claim.zig").claimState().enabled;
+    const splash = FakeOpen.splash();
+    const saved = .{ claims.*, http.launch().splash_ggufs, settings.* };
+    defer claims.*, http.launch().splash_ggufs, settings.* = saved;
+    // What main sets for `--mlx-gguf`.
+    claims.*, http.launch().splash_ggufs = .{ true, false };
+    FakeOpen.fails = false;
+    const Case = struct { trained: u32 = 1_048_576, engine: ?model_settings.Engine, on: enum { splash, refused, llama, mlx }, tokens: ?u32 = null };
+    for ([_]Case{
+        .{ .engine = .splash, .on = .splash, .tokens = 1_048_576 },
+        .{ .engine = .splash, .trained = 131_072, .on = .refused, .tokens = 8192 },
+        .{ .engine = .llama, .on = .llama, .tokens = 8192 },
+        .{ .engine = .mlx, .on = .mlx },
+        .{ .engine = null, .on = .mlx },
+    }) |c| {
+        var gguf = try MuseGguf.init(a, c.trained);
+        defer gguf.deinit(a);
+        const file = if (c.engine) |e| try std.fmt.allocPrint(a, "{{\"{s}\": {{\"engine\": \"{s}\"}}}}", .{ gguf.path, @tagName(e) }) else try a.dupe(u8, "{}");
+        defer a.free(file);
+        settings.* = try model_settings.parse(a, file);
+        defer settings.deinit();
+        var ov = settings.lookup(a, gguf.path);
+        defer ov.deinit(a);
+
+        // The claim startup routes by, then the state a load on request builds by it.
+        const claimed = cpu_state.mlxGgufPath(io, a, gguf.path, ov.ggufChoice());
+        defer if (claimed) |p| a.free(p);
+        try testing.expectEqual(c.on == .mlx, claimed != null);
+        var state = try cpu_state.preloadCpuState(a, io, gguf.path, 0, ov.ggufChoice());
+        defer if (state.gguf) |g| a.free(g.path);
+        var ours = true;
+        defer if (ours) cpu_state.freeCpuState(a, &state);
+        try testing.expectEqual(c.on == .mlx, state.gguf == null);
+        try testing.expectEqual(c.on != .mlx, std.mem.eql(u8, state.config.model_type, "gguf"));
+        @import("../../../host/registry/model_settings_apply.zig").applyModelSettings(state.config, state.chat_config, &ov, true);
+
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStubWithArch("m", gguf.path, 0, "gguf");
+        // The second listing knows the claim the first one's render made.
+        for (0..2) |_| {
+            try models.refreshStubs(a, io, reg);
+            const row = try models.renderModelEntry(a, io, entry, null);
+            defer a.free(row);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+            defer parsed.deinit();
+            try testing.expectEqualStrings(if (c.on == .mlx) "mlx-gguf" else "gguf", parsed.value.object.get("meta").?.object.get("engine").?.string);
+            if (c.tokens) |n| try testing.expectEqual(@as(i64, n), parsed.value.object.get("context_length").?.integer);
+        }
+
+        var sch = testScheduler(a, reg);
+        const params: scheduler_mod.LoadParams = .{ .registry = reg, .entry = entry, .model_dir = gguf.path, .config = state.config, .tok = state.tok, .chat_config = state.chat_config, .gguf = state.gguf };
+        FakeOpen.asked = null;
+        switch (c.on) {
+            .refused => try testing.expectError(error.EngineProbeRefused, splashOpenOn(&sch, params, &splash)),
+            .llama, .mlx => try testing.expect(!try splashOpenOn(&sch, params, &splash)),
+            .splash => {
+                try testing.expect(try splashOpenOn(&sch, params, &splash));
+                ours = false; // the registry's now
+                try testing.expectEqual(Kind.splash, entry.engine.?.kind);
+            },
+        }
+        try testing.expectEqual(c.on == .splash, FakeOpen.asked != null);
+    }
+}
+
+test "a --model GGUF's engine setting still serves it once unloaded, over --mlx-gguf, discovered under another name or not" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const http = @import("../../../host/http/server.zig");
+    const models = @import("../../../host/api/models.zig");
+    const model_settings = @import("../../../host/registry/model_settings.zig");
+    const settings = &@import("../../../host/api/request_model.zig").g_model_aliases.settings;
+    const claims = &@import("../../../sdk/quant/gguf/claim.zig").claimState().enabled;
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    const saved = .{ claims.*, http.launch().splash_ggufs, settings.* };
+    defer claims.*, http.launch().splash_ggufs, settings.* = saved;
+    claims.*, http.launch().splash_ggufs = .{ true, false };
+    FakeOpen.fails = false;
+    var gguf = try MuseGguf.init(a, 1_048_576);
+    defer gguf.deinit(a);
+    const folder = std.fs.path.dirname(gguf.path).?;
+    const slashed = try std.fmt.allocPrint(a, "{s}/", .{folder});
+    defer a.free(slashed);
+    const root = folder[0 .. folder.len - MuseGguf.pack.len - 1];
+    const models_root = try std.fs.path.join(a, &.{ root, "models" });
+    defer a.free(models_root);
+    try gguf.tmp.dir.symLink(io, MuseGguf.pack, "alias", .{ .is_directory = true });
+    const alias = try std.fs.path.join(a, &.{ root, "alias" });
+    defer a.free(alias);
+    try gguf.tmp.dir.symLink(io, gguf.path, "alias.gguf", .{});
+    const file_alias = try std.fs.path.join(a, &.{ root, "alias.gguf" });
+    defer a.free(file_alias);
+    for ([_]struct { named: []const u8, key: []const u8, engine: Kind = .splash, tokens: i64 = 1_048_576, discovered: bool = false }{
+        .{ .named = slashed, .key = folder },
+        .{ .named = slashed, .key = folder, .engine = .llama, .tokens = 8192 },
+        // The app keys a GGUF by its file.
+        .{ .named = slashed, .key = gguf.path },
+        // `--model-dir` lists the pack by its real folder, which has no setting.
+        .{ .named = alias, .key = alias, .discovered = true },
+        .{ .named = alias, .key = alias, .engine = .llama, .tokens = 8192, .discovered = true },
+        .{ .named = gguf.path, .key = gguf.path, .discovered = true },
+        .{ .named = file_alias, .key = file_alias, .discovered = true },
+        .{ .named = file_alias, .key = gguf.path, .engine = .llama, .tokens = 8192, .discovered = true },
+    }) |c| {
+        const file = try std.fmt.allocPrint(a, "{{\"{s}\": {{\"engine\": \"{s}\"}}}}", .{ c.key, @tagName(c.engine) });
+        defer a.free(file);
+        settings.* = try model_settings.parse(a, file);
+        defer settings.deinit();
+        const found = if (c.discovered) try @import("../../../host/registry/discovery.zig").discoverModelsMany(io, a, &.{models_root}) else null;
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, found, 1, 0, null);
+        defer reg.deinit();
+        const file_named = try @import("../../../sdk/quant/gguf/files.zig").resolveGgufFile(io, a, c.named);
+        defer a.free(file_named);
+        const entry = try reg.entryForFile("m", c.named, file_named, 4);
+        try testing.expectEqual(@as(usize, 1), reg.entries.count());
+        try testing.expectEqualStrings(if (c.discovered) "org/pack" else "m", entry.id);
+        try testing.expectEqualStrings(folder, entry.path);
+        var sch = testScheduler(a, reg);
+        // The boot's load, then the one after the unload.
+        for (0..2) |_| {
+            var ov = model_settings.lookupModel(settings, a, io, entry.settingsNames());
+            defer ov.deinit(a);
+            var state = try cpu_state.preloadCpuState(a, io, entry.path, 0, ov.ggufChoice());
+            var ours = true;
+            defer if (ours) cpu_state.freeCpuState(a, &state);
+            const route = state.gguf orelse return error.ClaimedByMlx;
+            defer a.free(route.path);
+            try testing.expectEqualStrings(gguf.path, route.path);
+            @import("../../../host/registry/model_settings_apply.zig").applyModelSettings(state.config, state.chat_config, &ov, true);
+            const params: scheduler_mod.LoadParams = .{ .registry = reg, .entry = entry, .model_dir = entry.path, .config = state.config, .tok = state.tok, .chat_config = state.chat_config, .gguf = route };
+            entry.state = .loading;
+            const on_splash = try splashOpenOn(&sch, params, &splash);
+            if (!on_splash) try loadGgufOn(&sch, params, route, .llama, &llama);
+            ours = false; // the registry's now
+            try testing.expectEqual(c.engine, entry.engine.?.kind);
+
+            entry.unloadResident();
+            reg.mutex.lockUncancelable(io);
+            reg.markUnloadedLocked(entry);
+            reg.mutex.unlock(io);
+            for (0..2) |_| {
+                try models.refreshStubs(a, io, reg);
+                const row = try models.renderModelEntry(a, io, entry, null);
+                defer a.free(row);
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+                defer parsed.deinit();
+                const meta = parsed.value.object.get("meta").?.object;
+                try testing.expectEqualStrings("gguf", meta.get("engine").?.string);
+                try testing.expectEqualStrings("gguf", meta.get("architecture").?.string);
+                try testing.expectEqual(@as(i64, 1_048_576), meta.get("model_max_tokens").?.integer);
+                try testing.expectEqual(c.tokens, parsed.value.object.get("context_length").?.integer);
+            }
+        }
+    }
+}
+
+test "an unloaded GGUF's row follows its draft, beside the file or not: an empty file is none, then complete, then gone" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const models = @import("../../../host/api/models.zig");
+    const env_mod = @import("../../../env.zig");
+    if (served_mod.table(.llama) == null) return error.SkipZigTest;
+    for ([_][]const u8{ MuseGguf.pack ++ "/drafter", "home/.mlx-serve/drafters/meta-models/Muse-Glimmer-1.5-30B-assistant" }) |at| {
+        var gguf = try MuseGguf.init(a, 1_048_576);
+        defer gguf.deinit(a);
+        const dir = gguf.tmp.dir;
+        const folder = std.fs.path.dirname(gguf.path).?;
+        const home = try std.fmt.allocPrintSentinel(a, "{s}/home", .{folder[0 .. folder.len - MuseGguf.pack.len - 1]}, 0);
+        defer a.free(home);
+        const at_home = env_mod.override(.HOME, home.ptr);
+        defer at_home.restore();
+        const hub = env_mod.override(.HF_HUB_CACHE, home.ptr);
+        defer hub.restore();
+        try dir.deleteTree(io, MuseGguf.pack ++ "/drafter");
+        try dir.createDirPath(io, at);
+        var draft = try dir.openDir(io, at, .{});
+        defer draft.close(io);
+        try draft.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStubWithArch("m", gguf.path, 0, "gguf");
+        // Written in place: neither the GGUF nor a folder's list of names changes.
+        for ([_]?[]const u8{ "", "x", "", "x", null, "x" }, 0..) |weights, i| {
+            if (weights) |w| try draft.writeFile(io, .{ .sub_path = "model.safetensors", .data = w }) else try draft.deleteFile(io, "model.safetensors");
+            errdefer std.debug.print("{s}, step {d}\n", .{ at, i });
+            try models.refreshStubs(a, io, reg);
+            const row = try models.renderModelEntry(a, io, entry, null);
+            defer a.free(row);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+            defer parsed.deinit();
+            const complete = weights != null and weights.?.len > 0;
+            try testing.expectEqual(@as(i64, if (complete) 1_048_576 else 8192), parsed.value.object.get("context_length").?.integer);
+        }
+    }
+}
+
+test "openSplash: a model maximum under Splash's own limit bounds the open" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, testing.io, null, 3, 0, null);
+    defer reg.deinit();
+    var sch = testScheduler(a, reg);
+    const splash = FakeOpen.splash();
+    FakeOpen.fails = false;
+    const spec: Served.Spec = .{ .model_dir = "/m.gguf", .config_json = "{\"model_type\":\"qwen3_5\",\"hidden_size\":5120,\"num_hidden_layers\":64,\"vocab_size\":248320}" };
+    const launch_ctx = &@import("../../../host/http/server.zig").serverState().server_config.max_context_size;
+    const saved = launch_ctx.*;
+    defer launch_ctx.* = saved;
+    for ([_][]const u8{ "auto", "flag", "setting" }, [_]u32{ 0, 262_144, 0 }, [_]u32{ 0, 0, 262_144 }) |id, launch, setting| {
+        launch_ctx.* = launch;
+        FakeOpen.asked = null;
+        var config: ModelConfig = .{ .ctx_override = setting };
+        const params = .{ .entry = try reg.registerStub(id, "/m.gguf", 0), .config = &config };
+        if (setting > 0) {
+            try testing.expectError(error.ContextUnservable, openSplash(&sch, params, &splash, spec, 131_072));
+            try testing.expectEqual(@as(?u32, null), FakeOpen.asked);
+            continue;
+        }
+        const s = try openSplash(&sch, params, &splash, spec, 131_072);
+        defer s.close();
+        try testing.expectEqual(@as(?u32, 131_072), FakeOpen.asked);
+        try testing.expectEqual(@as(?u32, 131_072), params.entry.served.advertised());
+    }
+}
+
+test "a GGUF's reported KV is its engine's: Splash's by the model's setting, llama.cpp's own once Splash fails" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const KV = @import("../../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    var gguf = try MuseGguf.init(a, 1_048_576);
+    defer gguf.deinit(a);
+    const llama_kv = &@import("../../../host/http/server.zig").llama_settings.kv_quant;
+    const saved = llama_kv.*;
+    defer llama_kv.* = saved;
+    // The startup load's params and a load on request.
+    inline for (.{ scheduler_mod.LoadParams, scheduler_mod.LoadRequest }) |Params| {
+        for ([_]struct { fails: bool, llama: @TypeOf(saved) = .off, want: []const u8 }{
+            .{ .fails = false, .llama = .q8, .want = "4" },
+            .{ .fails = true, .want = "off" },
+            .{ .fails = true, .llama = .q8, .want = "q8" },
+        }) |c| {
+            FakeOpen.fails = c.fails;
+            llama_kv.* = c.llama;
+            const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+            defer reg.deinit();
+            var sch = testScheduler(a, reg);
+            var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+            var ours = true;
+            defer if (ours) cpu_state.freeCpuState(a, &stub);
+            var ov: @import("../../../host/registry/model_settings.zig").Override = .{ .kv_quant = .affine(4) };
+            @import("../../../host/registry/model_settings_apply.zig").applyModelSettings(stub.config, stub.chat_config, &ov, true);
+            const entry = try reg.registerStub("m", gguf.path, 0);
+            const route: GgufRoute = .{ .path = gguf.path, .engine = .llama };
+            var params: Params = if (Params == scheduler_mod.LoadParams)
+                .{ .registry = reg, .entry = entry, .model_dir = gguf.path, .config = stub.config, .tok = stub.tok, .chat_config = stub.chat_config, .gguf = route }
+            else
+                .{ .allocator = a, .entry = entry, .model_dir = gguf.path, .config = stub.config, .tok = stub.tok, .chat_config = stub.chat_config, .gguf = route };
+            try testing.expectEqual(!c.fails, try splashOpenOn(&sch, &params, &splash));
+            try testing.expect(FakeOpen.bf4);
+            if (c.fails) try loadGgufOn(&sch, &params, route, .llama, &llama);
+            ours = false; // the registry's now
+            const row = try @import("../../../host/api/models.zig").renderModelEntry(a, io, entry, null);
+            defer a.free(row);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+            defer parsed.deinit();
+            try testing.expectEqualStrings(c.want, parsed.value.object.get("meta").?.object.get("kv_quant").?.string);
+            try testing.expectEqualStrings(c.want, @import("../../../host/api/props.zig").mlxPropsSettings(entry).kv_quant);
+            // The next load asks Splash for it again.
+            try testing.expectEqual(@as(?KV, .affine(4)), entry.config.?.kv_quant_override);
+        }
+    }
 }
 
 test "a GGUF stub decides what llama.cpp will open: its own 8192, not the header's trained window" {

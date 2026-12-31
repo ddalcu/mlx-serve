@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const abi = @import("../../abi/engine.zig");
+const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const log = @import("../../sdk/util/log.zig");
 const proto = @import("protocol.zig");
 const families = @import("families.zig");
@@ -70,8 +71,9 @@ pub fn probe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callco
     return true;
 }
 
-/// The weight bytes a load of `dir` bills (`loadBytes`).
+/// The weight bytes a load of `dir` (a pack folder or a `.gguf`) bills (`loadBytes`).
 pub fn dirSafetensorsBytes(io: std.Io, dir: []const u8) u64 {
+    if (families.isGguf(dir)) return gguf_files.ggufBytes(io, dir);
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return 0;
     defer d.close(io);
     var total: u64 = 0;
@@ -574,7 +576,7 @@ fn openBinary(bin: []const u8, o: *const abi.Open, info: *abi.Info, out: *abi.Ve
 
     const model_name = std.fs.path.basename(dir);
     const want_vision = s.load_vision and families.hasVisionWeights(io, gpa, fam, dir, cfg);
-    const asm_dir = families.createAssembly(io, gpa, model_name, dir, draft, want_vision) catch {
+    const asm_dir = families.createAssembly(io, gpa, model_name, dir, cfg, draft, want_vision) catch {
         out.* = abi.Verdict.refuse(.failed, "failed to create Splash assembly directory");
         return null;
     };

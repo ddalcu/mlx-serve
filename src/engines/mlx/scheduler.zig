@@ -924,9 +924,9 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // CPU-only pre-load: parse config / load tokenizer / load chat
     // config. Cheap (~tens of ms); kept outside the mutex so other
     // requests on other models stay unblocked (`preloadFailed`).
-    var settings = model_settings.overrideFor(self.allocator, self.io, entry.path);
+    var settings = model_settings.overrideFor(self.allocator, self.io, entry.settingsNames());
     defer settings.deinit(self.allocator);
-    const cpu_state = preloadCpuState(self.allocator, self.io, entry.path, settings.ctx_size orelse self.gguf_ctx_size, settings.ggufEngine()) catch |err| return preloadFailed(self, entry, err);
+    const cpu_state = preloadCpuState(self.allocator, self.io, entry.path, settings.ctx_size orelse self.gguf_ctx_size, settings.ggufChoice()) catch |err| return preloadFailed(self, entry, err);
     // Ownership: on success transfers to the entry inside the
     // inference thread's `doLoadOnInferenceThread`; on any error from
     // here on, free them ourselves before returning.

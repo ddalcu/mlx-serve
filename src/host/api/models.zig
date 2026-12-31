@@ -40,7 +40,6 @@ const row_facts = @import("model_row_facts.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
 const ALLOW_HEADERS = @import("../http/respond.zig").ALLOW_HEADERS;
-const configuredKvQuantFor = @import("../http/server.zig").configuredKvQuantFor;
 const parseModelFromBody = @import("request_model.zig").parseModelFromBody;
 const resolveRequestModelId = @import("request_model.zig").resolveRequestModelId;
 const embedEffectiveLimit = @import("embeddings.zig").embedEffectiveLimit;
@@ -249,7 +248,7 @@ pub fn renderModelEntry(
     id_override: ?[]const u8,
 ) ![]u8 {
     var limit_buf: [40]u8 = undefined;
-    const limit_meta = if (request_model.g_model_aliases.requestLimit(io, .{ .path = entry.path, .real = entry.real_path })) |limit|
+    const limit_meta = if (request_model.g_model_aliases.requestLimit(io, entry.settingsNames())) |limit|
         try std.fmt.bufPrint(&limit_buf, "\"max_concurrent\":{d},", .{limit.max_concurrent})
     else
         "";
@@ -426,7 +425,7 @@ pub fn renderModelEntry(
             if (mtp_loaded) "true" else "false",
             if (mtp_loaded or pack_meta.has_mtp) "true" else "false",
             if (config.rowExactDecode()) "true" else "false",
-            if (entry.engine != null and entry.engine.?.kind == .splash) served.splashKvName(config.kv_quant_override) else configuredKvQuantFor(config).wireName(),
+            served.kvName(if (entry.engine) |e| e.kind else .mlx, config),
             gen_temp_str,
             gen_top_p_str,
             gen_top_k_str,
@@ -571,7 +570,7 @@ pub fn renderModelEntry(
     // MLX GGUF engine would claim the file, else "gguf" (llama.cpp)
     // for GGUF paths/stubs, "mlx" for everything else.
     const engine_part = try std.fmt.allocPrint(allocator, "\"engine\":\"{s}\",", .{
-        modelEngineName(null, mlxGgufClaims(io, entry), entry.path, entry.arch_hint),
+        modelEngineName(null, !entry.gguf_off_mlx and mlxGgufClaims(io, entry), entry.path, entry.arch_hint),
     });
     defer allocator.free(engine_part);
 
@@ -669,7 +668,7 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
             if (entries_buf.items.len > 0) try entries_buf.append(allocator, ',');
             const json = try renderModelEntry(allocator, io, entry, null);
             defer allocator.free(json);
-            try appendAliasedRow(allocator, &entries_buf, json, request_model.g_model_aliases.aliasForPath(io, .{ .path = entry.path, .real = entry.real_path }, &alias_buf));
+            try appendAliasedRow(allocator, &entries_buf, json, request_model.g_model_aliases.aliasForPath(io, entry.settingsNames(), &alias_buf));
             try appendLoraAliasRows(allocator, &entries_buf, entry, io);
             try appendGlpRow(allocator, &entries_buf, entry, io);
         }
@@ -707,7 +706,7 @@ pub fn refreshStubs(allocator: std.mem.Allocator, io: std.Io, registry: *ModelRe
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Pack = struct { id: []const u8, path: []const u8, gguf: bool, ready: bool, splash: served.SplashStatus = .{} };
+    const Pack = struct { id: []const u8, path: []const u8, names: model_settings_mod.ModelPath, gguf: bool, claimed: bool, off_mlx: bool = false, ready: bool, splash: served.SplashStatus = .{} };
     var packs = std.ArrayList(Pack).empty;
     {
         registry.mutex.lockUncancelable(io);
@@ -716,14 +715,18 @@ pub fn refreshStubs(allocator: std.mem.Allocator, io: std.Io, registry: *ModelRe
         while (it.next()) |e| try packs.append(a, .{
             .id = try a.dupe(u8, e.*.id),
             .path = try a.dupe(u8, e.*.path),
-            .gguf = std.mem.eql(u8, e.*.arch_hint, "gguf") and !(e.*.mlx_gguf_claim orelse false),
+            .names = try e.*.settingsNames().dupe(a),
+            .gguf = std.mem.eql(u8, e.*.arch_hint, "gguf"),
+            .claimed = e.*.mlx_gguf_claim orelse false,
             .ready = e.*.state == .ready,
         });
     }
     for (packs.items) |*p| {
         _ = stubMeta(io, a, p.path);
-        var ov = request_model.g_model_aliases.overrideFor(io, a, p.path);
+        var ov = request_model.g_model_aliases.overrideFor(io, a, p.names);
         defer ov.deinit(a);
+        p.off_mlx = ov.ggufChoice().off_mlx;
+        if (p.claimed and !p.off_mlx) p.gguf = false;
         if (!p.gguf) p.splash = served.splashStatus(io, a, p.path, served.launchSplashAsk(p.path, &ov), served.splashCapacity(registry.max_resident_mem));
         if (!p.ready) served_stub.refresh(io, a, p.path, p.gguf, &ov, p.splash.takes);
     }
@@ -734,6 +737,7 @@ pub fn refreshStubs(allocator: std.mem.Allocator, io: std.Io, registry: *ModelRe
         if (e.splash_takes != p.splash.takes) e.engines = null;
         e.splash_takes = p.splash.takes;
         e.splash_offer = p.splash.offer;
+        e.gguf_off_mlx = p.off_mlx;
     };
 }
 

@@ -6,12 +6,14 @@ const std = @import("std");
 const build_options = @import("build_options");
 const abi = @import("../../abi/engine.zig");
 const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
+const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const load_progress = @import("../registry/load_progress.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const log = @import("../../sdk/util/log.zig");
 const glp = @import("../../sdk/weights/glp.zig");
 const lora = @import("../../sdk/weights/lora.zig");
 const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
+const ModelConfig = @import("../../sdk/config/model.zig").ModelConfig;
 const splash_families = @import("../../engines/splash/families.zig");
 const splash_engine = @import("../../engines/splash/engine.zig");
 const preflight = @import("../../engines/mlx/runtime/preflight.zig");
@@ -65,6 +67,8 @@ pub const SplashAsk = struct {
     setting: ?bool,
     /// Off under `--no-splash`.
     launch_on: bool,
+    /// Off under `--engine llama` and `--mlx-gguf`, which name another engine for GGUFs.
+    ggufs_on: bool = true,
     /// The pack asks for the Neural Engine.
     ane: bool,
     /// The drafter the launch or Model Settings chose: "" = none, null = find one.
@@ -87,12 +91,14 @@ pub const SplashPick = union(enum) {
 pub const DraftOffer = splash_families.DraftOffer;
 
 /// One rule for the load and for `/v1/models`. Automatic mode also leaves to MLX (or the Neural Engine) what
-/// Splash lacks: `--ane`, a cluster, GLP and LoRA.
+/// Splash lacks: `--ane`, a cluster, GLP and LoRA. `dir` is a pack folder, or a `.gguf` with its `ggufConfig`.
 pub fn splashPick(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, config_json: []const u8, ask: SplashAsk) SplashPick {
+    const gguf = splash_families.isGguf(dir);
     if (ask.setting == false) return .{ .declines = "its engine setting names another engine" };
     if (ask.setting == null) {
         if (!ask.launch_on) return .{ .declines = "--no-splash" };
-        if (ask.ane) return .{ .declines = "the pack asks for the Neural Engine" };
+        if (gguf and !ask.ggufs_on) return .{ .declines = "the launch names another engine for GGUFs" };
+        if (ask.ane and !gguf) return .{ .declines = "the pack asks for the Neural Engine" };
         if (distributed.isActive()) return .{ .declines = "a cluster is active" };
         if (glp.launchFor(dir)) |armed| {
             glp.releaseVector(armed.vector);
@@ -102,10 +108,20 @@ pub fn splashPick(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, config_js
     }
     if (ask.drafter) |d| if (d.len == 0) return .{ .declines = "Splash needs a DFlash2 draft and the drafter is off" };
     const family = splash_families.matchDir(io, gpa, dir, config_json) orelse return .{ .declines = "Splash does not serve this architecture or quantization" };
+    // Automatic mode moves only the GGUFs seen loading there; the engine setting tries any family.
+    if (gguf and ask.setting == null and family != .muse_glimmer_30b) return .{ .declines = "only Muse-Glimmer GGUFs run on Splash without the engine setting" };
+    if (gguf and !splash_families.opensGgufContext(gpa, family, config_json)) return .{ .declines = "Splash opens only Muse-Glimmer GGUFs trained for 1048576 tokens" };
+    if (gguf and gguf_files.splitSet(std.fs.path.basename(dir)) != null) return .{ .declines = "Splash opens single-file GGUFs only" };
     if (!ask.available(io, gpa)) return .{ .declines = "Splash needs macOS 26.4+ on an M3 or later and its bundled binary" };
     const draft = splash_families.findDraft(io, gpa, family, dir, ask.drafter, ask.roots) orelse
         return if (ask.drafter == null) .{ .needs_draft = family } else .{ .declines = "no matching DFlash2 draft on disk" };
     return .{ .takes = .{ .family = family, .draft = draft } };
+}
+
+/// What `splashPick` reads a `.gguf` by, whose folder has no `config.json`; "{}", which no family matches, when its header
+/// derives none.
+pub fn ggufConfig(gpa: std.mem.Allocator, path: []const u8) ![]u8 {
+    return @import("../../sdk/quant/gguf/claim.zig").derivedConfig(gpa, path) catch gpa.dupe(u8, "{}");
 }
 
 /// The ask a load of `dir` makes on this launch with the model's settings `ov`.
@@ -114,6 +130,7 @@ pub fn launchSplashAsk(dir: []const u8, ov: *const model_settings.Override) Spla
     return .{
         .setting = ov.splashChoice(),
         .launch_on = l.splash,
+        .ggufs_on = l.splash_ggufs,
         .ane = ov.aneChoice() orelse l.ane,
         .drafter = launchDrafter(dir, ov.drafter),
         .roots = l.modelRoots(),
@@ -156,10 +173,15 @@ pub fn splashStatus(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, ask: Sp
     }
 }
 
-/// The one line a load logs when only the missing draft keeps the pack on MLX.
+/// The engine that serves what Splash gives up.
+pub fn splashElse(dir: []const u8) []const u8 {
+    return if (splash_families.isGguf(dir)) "llama.cpp" else "MLX";
+}
+
+/// The one line a load logs when only the missing draft keeps the pack off Splash.
 pub fn missingDraftNote(buf: []u8, dir: []const u8, offer: DraftOffer) []const u8 {
-    return std.fmt.bufPrint(buf, "[splash] {s}: using MLX, not Splash: its DFlash2 draft is not on disk. For Splash run `mlx-serve pull {s}` ({d:.1} GB) and load the model again. Draft license: {s}", .{
-        dir, offer.repo, @as(f64, @floatFromInt(offer.bytes)) / 1e9, offer.license,
+    return std.fmt.bufPrint(buf, "[splash] {s}: using {s}, not Splash: its DFlash2 draft is not on disk. For Splash run `mlx-serve pull {s}` ({d:.1} GB) and load the model again. Draft license: {s}", .{
+        dir, splashElse(dir), offer.repo, @as(f64, @floatFromInt(offer.bytes)) / 1e9, offer.license,
     }) catch "[splash] using MLX: the DFlash2 draft is not on disk";
 }
 
@@ -205,6 +227,18 @@ pub fn splashActivations(setting: ?bool) []const u8 {
 pub fn splashKvName(setting: ?KVQuantConfig) []const u8 {
     const kv = setting orelse return "8";
     return if (kv.bits == 8) "8" else kv.wireName();
+}
+
+/// `kv_quant` of a loaded model in `/v1/models` and `/props`: what the engine serving it holds. llama.cpp takes only
+/// `--llama-kv-quant` and the Neural Engine is dense, whatever the model's own setting asks of another engine.
+pub fn kvName(kind: Kind, config: *const ModelConfig) []const u8 {
+    const http = @import("../http/server.zig");
+    return switch (kind) {
+        .splash => splashKvName(config.kv_quant_override),
+        .llama => @tagName(http.llama_settings.kv_quant),
+        .ane => "off",
+        .mlx, .sushi, .plugin => http.configuredKvQuantFor(config).wireName(),
+    };
 }
 
 /// What the host's metrics sum across the engines beside MLX: requests not yet prefilled, their prompt tokens
@@ -484,6 +518,72 @@ test "splashPick: a setting pins it; automatic mode yields to what Splash lacks"
     try testing.expect(splashPick(io, testing.allocator, model, cfg, auto) == .declines);
 }
 
+test "splashPick: automatic mode takes a Muse GGUF, unless the launch names another engine for GGUFs" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "drafter");
+    try tmp.dir.writeFile(io, .{ .sub_path = "drafter/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "drafter/model.safetensors", .data = "x" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(testing.allocator, &.{ base, "m.gguf" });
+    defer testing.allocator.free(path);
+    const muse_sizes = "\"model_type\":\"muse_glimmer_text\",\"hidden_size\":6656,\"num_hidden_layers\":52,\"vocab_size\":202048";
+    const muse = "{" ++ muse_sizes ++ ",\"max_position_embeddings\":1048576,\"quantization\":{\"mode\":\"gguf\"}}";
+    const nested = "{\"text_config\":" ++ muse ++ ",\"quantization\":{\"mode\":\"gguf\"}}";
+    const short = "{" ++ muse_sizes ++ ",\"max_position_embeddings\":131072,\"quantization\":{\"mode\":\"gguf\"}}";
+    const unstated = "{" ++ muse_sizes ++ ",\"quantization\":{\"mode\":\"gguf\"}}";
+    const qwen = "{\"text_config\":{\"model_type\":\"qwen3_5_text\",\"hidden_size\":5120,\"num_hidden_layers\":64,\"vocab_size\":248320},\"quantization\":{\"mode\":\"gguf\"}}";
+    const Can = struct {
+        fn yes(_: std.Io, _: std.mem.Allocator) bool {
+            return true;
+        }
+    };
+    const auto: SplashAsk = .{ .setting = null, .launch_on = true, .ane = false, .drafter = null, .available = Can.yes };
+    var ane = auto;
+    ane.ane = true;
+    var no_splash = auto;
+    no_splash.launch_on = false;
+    var llama_launch = auto;
+    llama_launch.ggufs_on = false;
+    var llama_setting = auto;
+    llama_setting.setting = false;
+    var pinned = llama_launch;
+    pinned.setting = true;
+    for ([_]struct { cfg: []const u8, ask: SplashAsk, takes: bool }{
+        .{ .cfg = muse, .ask = auto, .takes = true },
+        // The Neural Engine serves no GGUF.
+        .{ .cfg = muse, .ask = ane, .takes = true },
+        .{ .cfg = muse, .ask = no_splash, .takes = false },
+        .{ .cfg = muse, .ask = llama_launch, .takes = false },
+        .{ .cfg = muse, .ask = llama_setting, .takes = false },
+        .{ .cfg = muse, .ask = pinned, .takes = true },
+        .{ .cfg = nested, .ask = auto, .takes = true },
+        // Splash opens a Muse-Glimmer of its native context alone, asked for by name or not.
+        .{ .cfg = short, .ask = auto, .takes = false },
+        .{ .cfg = short, .ask = pinned, .takes = false },
+        .{ .cfg = unstated, .ask = pinned, .takes = false },
+        .{ .cfg = qwen, .ask = auto, .takes = false },
+        .{ .cfg = qwen, .ask = pinned, .takes = true },
+        .{ .cfg = "{}", .ask = pinned, .takes = false },
+    }) |c| switch (splashPick(io, testing.allocator, path, c.cfg, c.ask)) {
+        .takes => |t| {
+            testing.allocator.free(t.draft);
+            try testing.expect(c.takes);
+        },
+        .needs_draft, .declines => try testing.expect(!c.takes),
+    };
+    // Splash opens one file, so a split set stays with llama.cpp, even when the setting names Splash.
+    const shard = try std.fs.path.join(testing.allocator, &.{ base, "m-00001-of-00002.gguf" });
+    defer testing.allocator.free(shard);
+    try testing.expect(splashPick(io, testing.allocator, shard, muse, pinned) == .declines);
+    // What no arch reads is no family's, never an error.
+    const none = try ggufConfig(testing.allocator, path);
+    defer testing.allocator.free(none);
+    try testing.expectEqualStrings("{}", none);
+}
+
 test "splashOffer: only a pack that lacks nothing but its draft is offered one" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -585,6 +685,20 @@ test "a model's own kv_quant and int8_prefill pick Splash's KV and activations; 
     try testing.expectEqualStrings("", splashActivations(null));
     try testing.expectEqualStrings("bf16", splashActivations(false));
     try testing.expectEqualStrings("auto", splashActivations(true));
+}
+
+test "kvName: each engine's own KV, never a setting it did not take" {
+    const llama = &@import("../http/server.zig").llama_settings.kv_quant;
+    const saved = llama.*;
+    defer llama.* = saved;
+    var config: ModelConfig = .{ .kv_quant_override = .affine(4) };
+    for ([_]@TypeOf(saved){ .off, .q8, .q4 }, [_][]const u8{ "off", "q8", "q4" }) |kv, want| {
+        llama.* = kv;
+        try testing.expectEqualStrings(want, kvName(.llama, &config));
+        try testing.expectEqualStrings("4", kvName(.splash, &config));
+        try testing.expectEqualStrings("4", kvName(.mlx, &config));
+        try testing.expectEqualStrings("off", kvName(.ane, &config));
+    }
 }
 
 test "openTable: the memory budget reaches the engine" {

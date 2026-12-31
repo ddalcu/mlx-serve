@@ -223,7 +223,7 @@ pub fn quantizationSupported(root: std.json.ObjectMap) bool {
         if (q == .null) return true;
         if (q != .object) return false;
         if (getStr(q.object, "mode")) |m| {
-            if (!std.mem.eql(u8, m, "affine") and !std.mem.eql(u8, m, "mxfp4") and !std.mem.eql(u8, m, "mxfp8") and !std.mem.eql(u8, m, "nvfp4"))
+            if (!std.mem.eql(u8, m, "affine") and !std.mem.eql(u8, m, "mxfp4") and !std.mem.eql(u8, m, "mxfp8") and !std.mem.eql(u8, m, "nvfp4") and !std.mem.eql(u8, m, "gguf"))
                 return false;
         }
         return true;
@@ -302,10 +302,24 @@ pub fn matchDir(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8,
         const path = std.fs.path.join(a, &.{ model_dir, "config.json" }) catch return null;
         break :blk std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20)) catch return null;
     };
-    const safe = json_text.quoteNonFiniteIfNeeded(a, raw) catch return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, safe, .{}) catch return null;
-    if (parsed != .object) return null;
-    return matchConfigObject(parsed.object);
+    return matchConfigObject(parseConfig(a, raw) orelse return null);
+}
+
+fn parseConfig(arena: std.mem.Allocator, raw: []const u8) ?std.json.ObjectMap {
+    const safe = json_text.quoteNonFiniteIfNeeded(arena, raw) catch return null;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, safe, .{}) catch return null;
+    return if (parsed == .object) parsed.object else null;
+}
+
+/// Whether Splash opens a GGUF of `family` trained for the context its derived `config_json` states. Splash compares a
+/// Muse-Glimmer's with its own (`nativeContextTokens`, runtime/model/MuseGlimmer.hpp) and refuses any other.
+pub fn opensGgufContext(allocator: std.mem.Allocator, family: Family, config_json: []const u8) bool {
+    if (family != .muse_glimmer_30b) return true;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const root = parseConfig(arena.allocator(), config_json) orelse return false;
+    const text = if (root.get("text_config")) |t| (if (t == .object) t.object else root) else root;
+    return getInt(text, "max_position_embeddings") == @as(i64, family.maxContext());
 }
 
 fn draftFilePresent(io: std.Io, d: std.Io.Dir, name: []const u8) bool {
@@ -360,7 +374,7 @@ fn isValidDraftDir(io: std.Io, dir: []const u8) bool {
 
 /// Locates a DFlash2 draft directory for `family` on disk:
 /// 1. Explicit `explicit_drafter` (returns null immediately if `"off"`).
-/// 2. `<model_dir>/drafter/`.
+/// 2. `drafter/` in the model's folder (a `.gguf`'s is the one it lies in).
 /// 3. `~/.mlx-serve/drafters/<repo>`.
 /// 4. Extra model search roots (`<root>/<repo>`), e.g. `--model-dir` folders.
 /// 5. Hugging Face Hub cache (`models--<org>--<repo>/snapshots/<entry>`).
@@ -381,8 +395,9 @@ pub fn findDraft(
         }
     }
     // In-dir `drafter/`
-    if (model_dir.len > 0) {
-        if (std.fs.path.join(allocator, &.{ model_dir, "drafter" })) |p| {
+    const in_dir = if (isGguf(model_dir)) std.fs.path.dirname(model_dir) orelse "." else model_dir;
+    if (in_dir.len > 0) {
+        if (std.fs.path.join(allocator, &.{ in_dir, "drafter" })) |p| {
             if (isValidDraftDir(io, p)) return p;
             allocator.free(p);
         } else |_| {}
@@ -412,6 +427,18 @@ pub fn findDraft(
         if (findInHfCache(io, allocator, home_slice, repo)) |p| return p;
     }
     return null;
+}
+
+/// Which draft of each family `findDraft` finds for the pack at `model_dir`, as one number.
+pub fn draftsStamp(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, explicit_drafter: ?[]const u8, search_roots: []const []const u8) u64 {
+    var h = std.hash.Wyhash.init(0);
+    for (std.enums.values(Family)) |family| {
+        const draft = findDraft(io, allocator, family, model_dir, explicit_drafter, search_roots);
+        defer if (draft) |d| allocator.free(d);
+        h.update(draft orelse "-");
+        h.update("\n");
+    }
+    return h.final();
 }
 
 fn findInHfCache(io: std.Io, allocator: std.mem.Allocator, home: []const u8, repo: []const u8) ?[]u8 {
@@ -758,7 +785,7 @@ pub fn hasVisionWeights(io: std.Io, allocator: std.mem.Allocator, family: Family
 
 /// A new directory under `$TMPDIR` only this user can enter. Creation is exclusive, so a directory someone
 /// else made is never used. Caller frees the path.
-fn createPrivateDir(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
+pub fn createPrivateDir(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
     const tmp = std.mem.trimEnd(u8, if (env.get(.TMPDIR)) |t| std.mem.span(t) else "/tmp", "/");
     const private: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
     for (0..1000) |_| {
@@ -779,13 +806,20 @@ fn createPrivateDir(io: std.Io, allocator: std.mem.Allocator) ![]u8 {
     return error.PathAlreadyExists;
 }
 
+/// Whether the model is one `.gguf` file, not a pack folder.
+pub fn isGguf(model_path: []const u8) bool {
+    return std.mem.endsWith(u8, model_path, ".gguf");
+}
+
 /// Creates a zero-copy Splash assembly directory holding `model.json` plus symlinks for `config.json`,
 /// `target/`, `draft/`, and (when `vision` is true) `vision/`. Caller cleans up via `removeAssembly`.
+/// A `.gguf` has no `config.json` to link: `config_json`, derived from its header, is written instead.
 pub fn createAssembly(
     io: std.Io,
     allocator: std.mem.Allocator,
     model_name: []const u8,
     model_path: []const u8,
+    config_json: []const u8,
     draft_path: []const u8,
     vision: bool,
 ) ![]u8 {
@@ -799,8 +833,7 @@ pub fn createAssembly(
     errdefer allocator.free(dir_path);
     errdefer cwd.deleteTree(io, dir_path) catch {};
 
-    const cfg_src = try std.fs.path.join(allocator, &.{ model_dir, "config.json" });
-    defer allocator.free(cfg_src);
+    const gguf = isGguf(model_path);
     const cfg_dst = try std.fs.path.join(allocator, &.{ dir_path, "config.json" });
     defer allocator.free(cfg_dst);
     const target_dst = try std.fs.path.join(allocator, &.{ dir_path, "target" });
@@ -808,8 +841,23 @@ pub fn createAssembly(
     const draft_dst = try std.fs.path.join(allocator, &.{ dir_path, "draft" });
     defer allocator.free(draft_dst);
 
-    try cwd.symLink(io, cfg_src, cfg_dst, .{});
-    try cwd.symLink(io, model_dir, target_dst, .{ .is_directory = true });
+    if (gguf) {
+        // Splash reads sizes from `text_config` alone; some archs' derived config is flat.
+        const flat = std.mem.indexOf(u8, config_json, "\"text_config\"") == null;
+        const cfg = try std.mem.concat(allocator, u8, if (flat) &.{ "{\"text_config\":", config_json, "}" } else &.{config_json});
+        defer allocator.free(cfg);
+        try cwd.writeFile(io, .{ .sub_path = cfg_dst, .data = cfg });
+        // Splash reads every `.gguf` in `target/`; the file's own folder may hold other quants.
+        const file_dst = try std.fs.path.join(allocator, &.{ target_dst, std.fs.path.basename(model_path) });
+        defer allocator.free(file_dst);
+        try cwd.createDir(io, target_dst, .default_dir);
+        try cwd.symLink(io, model_dir, file_dst, .{});
+    } else {
+        const cfg_src = try std.fs.path.join(allocator, &.{ model_dir, "config.json" });
+        defer allocator.free(cfg_src);
+        try cwd.symLink(io, cfg_src, cfg_dst, .{});
+        try cwd.symLink(io, model_dir, target_dst, .{ .is_directory = true });
+    }
     try cwd.symLink(io, draft_dir, draft_dst, .{ .is_directory = true });
     if (vision) {
         const vision_dst = try std.fs.path.join(allocator, &.{ dir_path, "vision" });
@@ -820,7 +868,7 @@ pub fn createAssembly(
     const manifest = try std.json.Stringify.valueAlloc(allocator, .{
         .version = @as(u32, 1),
         .model = model_name,
-        .target_format = "mlx-affine",
+        .target_format = if (gguf) "gguf" else "mlx-affine",
         .vision_format = if (vision) "safetensors" else "none",
     }, .{});
     defer allocator.free(manifest);
@@ -872,6 +920,10 @@ test "families: matches Qwen4-35B, Qwen3.8-27B, Muse-Glimmer and rejects STQ / u
     // bitsandbytes declined.
     try testing.expectEqual(@as(?Family, null), matchConfigObject(try parseObj(a,
         \\{"model_type":"qwen3_5","quantization_config":{"quant_method":"bitsandbytes"},"text_config":{"model_type":"qwen3_5_text","hidden_size":5120,"num_hidden_layers":64,"vocab_size":248320}}
+    )));
+    // A GGUF's config, as its header derives it.
+    try testing.expectEqual(@as(?Family, .muse_glimmer_30b), matchConfigObject(try parseObj(a,
+        \\{"model_type":"muse_glimmer_text","hidden_size":6656,"num_hidden_layers":52,"vocab_size":202048,"quantization":{"group_size":32,"bits":4,"mode":"gguf"}}
     )));
     // Wrong size declined.
     try testing.expectEqual(@as(?Family, null), matchConfigObject(try parseObj(a,
@@ -993,7 +1045,7 @@ test "families: findDraft respects off, explicit path, and search roots; createA
     try testing.expect(std.mem.endsWith(u8, found, "incoai/Qwen4-35B-A3B-DFlash2"));
 
     // Assembly creation and cleanup (text-only).
-    const asm_dir = try createAssembly(io, testing.allocator, "test/qwen4", model_dir, found, false);
+    const asm_dir = try createAssembly(io, testing.allocator, "test/qwen4", model_dir, "", found, false);
     defer {
         removeAssembly(io, asm_dir);
         testing.allocator.free(asm_dir);
@@ -1006,7 +1058,7 @@ test "families: findDraft respects off, explicit path, and search roots; createA
     try testing.expect(std.mem.indexOf(u8, mbytes, "\"vision_format\":\"none\"") != null);
 
     // Assembly with vision enabled links vision/ and declares safetensors.
-    const asm_vis = try createAssembly(io, testing.allocator, "test/qwen4-vl", model_dir, found, true);
+    const asm_vis = try createAssembly(io, testing.allocator, "test/qwen4-vl", model_dir, "", found, true);
     defer {
         removeAssembly(io, asm_vis);
         testing.allocator.free(asm_vis);
@@ -1131,7 +1183,7 @@ test "families: the assembly is a private dir under TMPDIR whose links resolve, 
     defer testing.allocator.free(model_dir);
     const draft_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/draft", .{tmp.sub_path});
     defer testing.allocator.free(draft_dir);
-    const asm_dir = try createAssembly(io, testing.allocator, "m", model_dir, draft_dir, true);
+    const asm_dir = try createAssembly(io, testing.allocator, "m", model_dir, "", draft_dir, true);
     defer {
         removeAssembly(io, asm_dir);
         testing.allocator.free(asm_dir);
@@ -1147,6 +1199,34 @@ test "families: the assembly is a private dir under TMPDIR whose links resolve, 
     removeAssembly(io, asm_dir);
     _ = try tmp.dir.statFile(io, "model/config.json", .{});
     _ = try tmp.dir.statFile(io, "draft/config.json", .{});
+}
+
+test "families: a GGUF's assembly holds the file alone and the config its header states" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "draft");
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = "GGUF" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "another.gguf", .data = "GGUF" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const file = try std.fs.path.join(testing.allocator, &.{ base, "m.gguf" });
+    defer testing.allocator.free(file);
+    const draft = try std.fs.path.join(testing.allocator, &.{ base, "draft" });
+    defer testing.allocator.free(draft);
+    const asm_dir = try createAssembly(io, testing.allocator, "m.gguf", file, "{\"model_type\":\"muse_glimmer_text\"}", draft, false);
+    defer {
+        removeAssembly(io, asm_dir);
+        testing.allocator.free(asm_dir);
+    }
+    var dir = try std.Io.Dir.cwd().openDir(io, asm_dir, .{});
+    defer dir.close(io);
+    var small: [256]u8 = undefined;
+    try testing.expectEqualStrings("{\"text_config\":{\"model_type\":\"muse_glimmer_text\"}}", try dir.readFile(io, "config.json", &small));
+    try testing.expect(std.mem.indexOf(u8, try dir.readFile(io, "model.json", &small), "\"target_format\":\"gguf\"") != null);
+    _ = try dir.statFile(io, "target/m.gguf", .{});
+    try testing.expectError(error.FileNotFound, dir.statFile(io, "target/another.gguf", .{}));
 }
 
 test "families: device-check answers by its exit and is given up on when it hangs" {

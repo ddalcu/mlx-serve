@@ -53,6 +53,8 @@ curl http://localhost:11234/v1/responses \
 
 模型自己的两项设置可以用 Splash 的速度换取精度，在该模型下次加载时生效。`"kv_quant": "off"` 让 KV 缓存保持 BF16，内存是默认 INT8 的两倍（`"4"` 为 4 位，仅限 Qwen4-35B 与 Muse-Glimmer 1.5）。该模型在 `/v1/models` 中的行用 `meta.kv_quant` 给出实际格式。`"int8_prefill": false` 请求 Splash 使用 BF16 激活值。在 Muse-Glimmer 1.5 上，神经网络引擎（ANE）负责的那部分前馈网络运算仍使用 INT8。启动参数 `--kv-quant` 对 Splash 无效。
 
+Muse-Glimmer 1.5 的 `.gguf` 同样运行在 Splash 上（用 `--drafter` 指定草稿模型，或磁盘上已有），前提是文件标明的上下文为该模型原生的 1,048,576 个 Token；其他值会被 Splash 拒绝。在自动模式下，Splash 拒绝或未能打开文件时，会回退到 llama.cpp。如果模型设置明确指定 Splash，则会报告该失败。模型设置优先于启动参数的默认值。使用 `--mlx-gguf` 时，受支持的文件可以运行在 MLX 上。`--engine llama` 或 `"engine": "llama"` 让文件留在 llama.cpp 上，`--no-splash` 让它不使用 Splash。llama.cpp 会接受 `response_format`，但不会强制执行：如需 JSON 模式或 schema，请让文件运行在 MLX 上。llama.cpp 的 KV 格式由 `--llama-kv-quant` 决定，而不是模型的 `kv_quant`；`meta.kv_quant` 报告的也是前者。其他系列的 GGUF 使用 llama.cpp，除非模型设置为 `"engine": "splash"`。
+
 没有草稿模型时，模型运行在 MLX 上。如果加上草稿后 Splash 装得进这台 Mac 的内存（加载前检查会计入整个模型包和草稿，因此 Qwen4-35B oQ4e 需要 64 GB 的 Mac），那么对 Qwen4-35B、Qwen3.8-27B、Qwen3.6-35B 和 Muse-Glimmer 1.5，加载时日志会给出 `mlx-serve pull` 命令和草稿模型的许可证，该模型在 `/v1/models` 中的行带有 `splash_draft`（`repo`、`license`、`bytes`），应用会提示下载。不会擅自下载任何东西。草稿模型采用 Apache 2.0；Muse-Glimmer 的还受 Meta 的 Muse Glimmer 使用政策约束。NemoChonk Nano 的草稿模型（`tlwu/NemoChonk-Nano-95B-A7B-DFlash2`）采用 Mistral 自己的许可证，不会提示下载，需自行拉取。MLX 无法加载这个草稿模型，因此要在 MLX 上运行该模型，还要去掉指向它的 `--drafter`；如果同时使用 `--no-splash` 和该 `--drafter`，加载会以 `DflashTargetLayerOutOfRange` 中止。
 
 ## Ollama API

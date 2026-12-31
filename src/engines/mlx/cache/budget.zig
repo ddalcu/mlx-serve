@@ -109,7 +109,7 @@ fn followCacheSettingsAt(sch: *Scheduler, now_ms: i64) ?u32 {
     for (sch.registry.readyModels(&buf)) |entry| {
         const hc = entry.prefix_cache orelse continue;
         const config = entry.config orelse continue;
-        const edit = file.cacheMemEdit(sch.io, .{ .path = entry.path, .real = entry.real_path }, entry.gguf_file, &entry.cache_mem_seen) orelse continue;
+        const edit = file.cacheMemEdit(sch.io, entry.settingsNames(), entry.gguf_file, &entry.cache_mem_seen) orelse continue;
         if (std.meta.eql(config.prefix_cache_mem_override, edit.bytes)) continue;
         config.prefix_cache_mem_override = edit.bytes;
         const published = hot_cache_plan.resolvedPrefixCacheMem();
