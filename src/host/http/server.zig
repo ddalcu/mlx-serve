@@ -360,6 +360,10 @@ pub const PREFIX_CACHE_MEM_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
 /// for at most this long after the signal. 0 turns it off.
 pub var shutdown_persist_secs: u32 = 45;
 
+/// `--asr-chunk-secs`: about how long a piece of a timed transcription is, at most what the aligner times.
+pub var asr_chunk_secs: u32 = ASR_CHUNK_MAX_SECS;
+pub const ASR_CHUNK_MAX_SECS = @import("../api/audio/transcription.zig").ALIGN_MAX_SECONDS;
+
 /// Phase 1 (performance-plan): SSM/conv state snapshot stride during prefill,
 /// in tokens. Non-zero values enable multi-turn warm reuse on hybrid SSM
 /// architectures (Qwen3.5/3.6 GatedDeltaNet, Nemotron-H Mamba2, LFM2.5

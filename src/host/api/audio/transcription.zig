@@ -107,10 +107,10 @@ pub fn languageBit(name: []const u8) u32 {
 pub const ALIGN_MAX_SECONDS = 180;
 
 /// Ends of the pieces `pcm` is cut into, each about `max` samples: the cut
-/// sits in the quietest 100 ms within 5 s either side of its limit (the
-/// reference's `split_audio_into_chunks`). The last end is `pcm.len`.
+/// sits in the quietest 100 ms within 5 s (half of a `max` under 10 s) either
+/// side of its limit (the reference's `split_audio_into_chunks`). The last end is `pcm.len`.
 pub fn splitPoints(a: std.mem.Allocator, pcm: []const f32, max: usize) ![]usize {
-    const expand: usize = 5 * SAMPLE_RATE;
+    const expand: usize = @min(5 * SAMPLE_RATE, max / 2);
     const win: usize = SAMPLE_RATE / 10;
     var ends = std.ArrayList(usize).empty;
     errdefer ends.deinit(a);
@@ -519,6 +519,14 @@ test "splitPoints cuts in the quietest stretch near each limit and tiles the cli
     const one = try splitPoints(a, pcm[0 .. 5 * SAMPLE_RATE], 10 * SAMPLE_RATE);
     defer a.free(one);
     try testing.expectEqualSlices(usize, &.{5 * SAMPLE_RATE}, one);
+    // A limit under 10 s still cuts near itself, not again in the silence the piece starts in.
+    const short = try splitPoints(a, pcm, 4 * SAMPLE_RATE);
+    defer a.free(short);
+    var start: usize = 0;
+    for (short[0 .. short.len - 1]) |end| {
+        try testing.expect(end - start >= 2 * SAMPLE_RATE and end - start <= 6 * SAMPLE_RATE);
+        start = end;
+    }
 }
 
 test "Timeline renders verbose_json, srt and vtt from timed pieces" {

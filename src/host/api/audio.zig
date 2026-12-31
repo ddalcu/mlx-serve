@@ -125,7 +125,7 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
     const who: ?transcription_mod.Activity = if (speaker_probs) |p| .{ .probs = p, .speakers = speakers } else null;
 
     const times_words = aligner != null or (own and transcription_mod.timed(form.format));
-    const piece_seconds: usize = if (times_words) transcription_mod.ALIGN_MAX_SECONDS else TRANSCRIPTION_MAX_SECONDS;
+    const piece_seconds: usize = if (times_words) http_server.asr_chunk_secs else TRANSCRIPTION_MAX_SECONDS;
     const ends = try transcription_mod.splitPoints(allocator, pcm, piece_seconds * transcription_mod.SAMPLE_RATE);
     defer allocator.free(ends);
 
