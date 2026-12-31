@@ -1943,9 +1943,13 @@ pub fn main(init: std.process.Init) !void {
         config_storage.deinit(allocator);
         allocator.destroy(config_storage);
     };
-    config_storage.* = if (@import("host/plugins/loader.zig").engineServes(model_dir)) try model_mod.parseConfigLegacy(io, allocator, model_dir) else try model_mod.parseConfig(io, allocator, model_dir);
+    const external_engine = @import("host/plugins/loader.zig").engineServes(model_dir);
+    config_storage.* = if (external_engine) try model_mod.parseConfigLegacy(io, allocator, model_dir) else try model_mod.parseConfig(io, allocator, model_dir);
     const config = config_storage;
-    log.info("Model: {s} ({d} layers, {d}-dim, head_dim={d}, {d}h/{d}kv, {d}-bit {s} quant)\n", .{
+    if (external_engine) {
+        // Legacy defaults can differ from the geometry the engine reads from the pack.
+        log.info("Model: {s} (external engine)\n", .{dirBasename(model_dir)});
+    } else log.info("Model: {s} ({d} layers, {d}-dim, head_dim={d}, {d}h/{d}kv, {d}-bit {s} quant)\n", .{
         config.model_type,
         config.num_hidden_layers,
         config.hidden_size,
@@ -2043,18 +2047,9 @@ pub fn main(init: std.process.Init) !void {
         );
         defer registry.deinit();
 
-        // Register the loaded model. Use the pre-registered discovery entry
-        // when available (so id/path/bytes_on_disk are consistent across
-        // /v1/models listings); otherwise create a fresh stub.
-        const entry = if (registry.peek(model_id)) |e|
-            e
-        else if (registry.peekByPath(model_dir)) |e|
-            // Discovered under an org/name id whose basename differs from
-            // model_id — reuse it, never register the same path twice.
-            e
-        else
-            try registry.registerStub(model_id, model_dir, null);
+        const entry = try registry.entryForDir(model_id, model_dir, external_engine);
         try registry.setDefault(entry.id);
+        entry.launch_mlx_gguf = mlx_gguf_path != null;
         entry.keep_resident = keep_resident; // before serve: no other thread reads the entry yet
 
         // Ownership-transfer defer: registry takes ownership of

@@ -555,8 +555,17 @@ pub const LoadCtx = extern struct {
     /// The pack as it lies on disk leaves the served context bound by memory, under what the model is configured for:
     /// a load that can trade speed for resident bytes should. Read through `memoryBound()`.
     memory_bound: bool = false,
+    /// The host can decline an optional head file before the plugin reads its weights. Relative to the pack root.
+    head_ctx: ?*anyopaque = null,
+    admit_head: ?*const fn (ctx: ?*anyopaque, rel: Str) callconv(.c) bool = null,
     /// DeepSeek-V4.1 host layers assigned to its second pipeline worker.
     pair_remote_second: LayerSpan = .{},
+
+    pub fn admitHead(c: *const LoadCtx, rel: []const u8) bool {
+        if (c.size < @offsetOf(LoadCtx, "admit_head") + @sizeOf(@TypeOf(c.admit_head))) return true;
+        const admit = c.admit_head orelse return true;
+        return admit(c.head_ctx, .of(rel));
+    }
 
     pub fn secondRemote(c: *const LoadCtx) ?[2]usize {
         if (c.size < @offsetOf(LoadCtx, "pair_remote_second") + @sizeOf(LayerSpan)) return null;
@@ -684,15 +693,34 @@ test "abi plugin: the served context reads absent past an older host's LoadCtx, 
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ContextGrant));
 }
 
+test "abi plugin: an MTP sidecar is admitted by default past an older LoadCtx" {
+    const T = struct {
+        fn admit(_: ?*anyopaque, rel: Str) callconv(.c) bool {
+            return !std.mem.eql(u8, rel.slice(), "mtp.safetensors");
+        }
+    };
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed };
+    try testing.expect(c.admitHead("mtp.safetensors"));
+    c.admit_head = &T.admit;
+    try testing.expect(!c.admitHead("mtp.safetensors"));
+    c.size = @offsetOf(LoadCtx, "head_ctx");
+    try testing.expect(c.admitHead("mtp.safetensors"));
+}
+
 test "abi plugin: only a host with a second worker supplies a second remote span" {
     const dir: PackDir = undefined;
     const parsed: Parsed = .{};
     var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed };
-    try std.testing.expect(c.secondRemote() == null);
+    try testing.expect(c.secondRemote() == null);
     c.pair_remote_second = .{ .first = 20, .count = 20 };
-    try std.testing.expectEqual([2]usize{ 20, 40 }, c.secondRemote().?);
-    c.size = @offsetOf(LoadCtx, "pair_remote_second");
-    try std.testing.expect(c.secondRemote() == null);
+    try testing.expectEqual([2]usize{ 20, 40 }, c.secondRemote().?);
+    // A host with the head admission hook can still predate the second worker.
+    c.size = @offsetOf(LoadCtx, "admit_head") + @sizeOf(@TypeOf(c.admit_head));
+    try testing.expect(c.secondRemote() == null);
+    c.size = @offsetOf(LoadCtx, "pair_remote_second") + @sizeOf(LayerSpan) - 1;
+    try testing.expect(c.secondRemote() == null);
 }
 
 test "abi plugin: memory_bound reads false past an older host's LoadCtx" {

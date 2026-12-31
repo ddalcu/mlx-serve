@@ -80,6 +80,8 @@ final class VoiceModeController: ObservableObject {
     /// A tool call awaiting the user's decision (agent mode, auto-approve off).
     /// Surfaced in the tray panel and the in-window orb; resolved via `resolve(_:)`.
     @Published var pendingApproval: ToolApprovalRequest?
+    // A chat can outlive its voice session and keep asking for tools after a restart.
+    private var approvalTurn: UUID?
 
     /// Voices offered in the picker (best quality first) and the chosen one.
     @Published private(set) var availableVoices: [VoiceOption] = []
@@ -438,7 +440,7 @@ final class VoiceModeController: ObservableObject {
     func end() {
         // Don't strand a suspended approval continuation — deny it so the agent
         // loop can unwind cleanly instead of hanging on an awaited continuation.
-        if pendingApproval != nil { resolve(.deny) }
+        invalidateApproval()
         send(.stop)
         recognizer.stop()
         synthesizer.shutdown()   // stop + release the clone TTS model, if loaded
@@ -482,6 +484,7 @@ final class VoiceModeController: ObservableObject {
         // state already `.listening`, `observeAssistant` no-ops there instead of
         // flushing one last sentence into a synthesizer we're about to silence.
         send(.bargeIn)
+        invalidateApproval()
         // Scoped to the VOICE conversation's turn: with the multi-turn engine,
         // a global stop() here would also kill unrelated chat tabs mid-stream.
         if let sid = boundSessionId {
@@ -537,6 +540,7 @@ final class VoiceModeController: ObservableObject {
     /// Agent, thinking, and MCP all come from the voice-scoped toggles.
     private func submitTurn(_ text: String, pcm: [Float] = []) {
         guard let runner, let ctx = turnContext?() else { return }
+        invalidateApproval()
         boundSessionId = ctx.sessionId
         // Mark the transcript's current trailing answer as heard BEFORE the
         // engine publishes anything: the stale republish at turn start (turn
@@ -552,7 +556,10 @@ final class VoiceModeController: ObservableObject {
             mcpEnabled: mcpMode,
             thinkingEnabled: enableThinking,
             workingDirectory: ctx.workingDirectory)
-        let config = ChatTurnEngine.TurnConfig.from(resolved, voiceStyle: true, documentIndex: turnDocumentIndex?(ctx.sessionId))
+        var config = ChatTurnEngine.TurnConfig.from(resolved, voiceStyle: true, documentIndex: turnDocumentIndex?(ctx.sessionId))
+        // The engine's auto-approve path skips the closure entirely. Even a
+        // hands-free turn must still belong to the active voice session.
+        config.autoApprove = false
         // A model that hears gets the utterance itself (tone and all), tools or not; its text answer is read below.
         var audio: [ChatAudio]? = nil
         var userText = text
@@ -562,33 +569,48 @@ final class VoiceModeController: ObservableObject {
         }
         // Words were skipped for a model that heard, and it no longer does: nothing to send.
         guard audio != nil || !userText.isEmpty else { send(.turnFinished); startListening(); return }
+        let turn = UUID()
+        approvalTurn = turn
         runner.runTurn(sessionId: ctx.sessionId, userText: userText, images: nil, videos: nil, audio: audio,
-                       config: config, approval: { [weak self] tc in
-            await self?.approvalDecision(for: tc) ?? false
+                       config: config, approval: { [weak self, ask = resolved.asksEveryTime, auto = resolved.autoApprove] tc in
+            guard !Task.isCancelled, let self, self.isActive, self.approvalTurn == turn,
+                  self.boundSessionId == ctx.sessionId else { return false }
+            if auto && !ask { return true }
+            let allowed = await self.approvalDecision(for: tc, askEveryTime: ask)
+            return allowed && self.approvalTurn == turn && self.boundSessionId == ctx.sessionId
         })
     }
 
-    /// The agent loop's approval gate. Auto-approves while `autoApproveTools` is
-    /// on (hands-free); otherwise surfaces a `pendingApproval` and suspends until
-    /// the panel/orb calls `resolve(_:)`.
-    func approvalDecision(for tc: APIClient.ToolCall) async -> Bool {
-        if autoApproveTools { return true }
-        let choice: ToolApprovalChoice = await withCheckedContinuation { cont in
-            pendingApproval = ToolApprovalRequest(
-                toolName: tc.name,
-                arguments: tc.arguments,
-                rawArguments: tc.rawArguments,
-                continuation: cont
-            )
+    private func invalidateApproval() {
+        approvalTurn = nil
+        resolve(.deny)
+    }
+
+    /// An agent's explicit prompt requirement wins over any earlier hands-free choice.
+    func approvalDecision(for tc: APIClient.ToolCall, askEveryTime: Bool = false) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if !askEveryTime && autoApproveTools { return true }
+        guard pendingApproval == nil else { return false }
+        let id = UUID()
+        let choice: ToolApprovalChoice = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                pendingApproval = ToolApprovalRequest(
+                    id: id, allowsAlways: !askEveryTime, toolName: tc.name,
+                    arguments: tc.arguments, rawArguments: tc.rawArguments, continuation: cont)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resolve(.deny, requestID: id)
+            }
         }
-        return choice == .allow
+        return choice == .allow && !Task.isCancelled
     }
 
     /// Resume a pending approval with the user's choice. `allowAll` flips
     /// `autoApproveTools` so the rest of the hands-free turn doesn't block again.
-    func resolve(_ choice: ToolApprovalChoice, allowAll: Bool = false) {
-        guard let req = pendingApproval else { return }
-        if allowAll { autoApproveTools = true }
+    func resolve(_ choice: ToolApprovalChoice, allowAll: Bool = false, requestID: UUID? = nil) {
+        guard let req = pendingApproval, requestID == nil || requestID == req.id else { return }
+        if allowAll && req.allowsAlways && choice == .allow { autoApproveTools = true }
         req.continuation.resume(returning: choice)
         pendingApproval = nil
     }

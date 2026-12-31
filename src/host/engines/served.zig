@@ -135,13 +135,25 @@ pub fn splashCapacity(resident_cap: u64) u64 {
 
 /// The draft `/v1/models` offers for the pack at `dir`: Splash would take it with that draft on disk.
 pub fn splashOffer(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, ask: SplashAsk, capacity: u64) ?DraftOffer {
-    if (!ask.available(io, gpa)) return null; // spares a Mac without Splash the config read
+    return splashStatus(io, gpa, dir, ask, capacity).offer;
+}
+
+pub const SplashStatus = struct {
+    takes: bool = false,
+    offer: ?DraftOffer = null,
+};
+
+/// One draft search answers both the load prediction and the download offer. A pack can have neither.
+pub fn splashStatus(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, ask: SplashAsk, capacity: u64) SplashStatus {
+    if (!ask.available(io, gpa)) return .{}; // spares a Mac without Splash the config read
     switch (splashPick(io, gpa, dir, "", ask)) {
-        .needs_draft => |family| return fittingOffer(io, family, dir, capacity),
-        .takes => |t| gpa.free(t.draft),
-        .declines => {},
+        .needs_draft => |family| return .{ .offer = fittingOffer(io, family, dir, capacity) },
+        .takes => |t| {
+            gpa.free(t.draft);
+            return .{ .takes = true };
+        },
+        .declines => return .{},
     }
-    return null;
 }
 
 /// The one line a load logs when only the missing draft keeps the pack on MLX.

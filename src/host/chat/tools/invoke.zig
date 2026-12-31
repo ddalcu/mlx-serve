@@ -106,8 +106,10 @@ pub fn parseHarmonyToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
     }
 }
 
-pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), comptime d: InvokeDialect) !void {
-    var pos: usize = 0;
+pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), comptime d: InvokeDialect, tools_json: ?[]const u8) !void {
+    var pos = std.mem.indexOf(u8, text, d.invoke) orelse return;
+    const tools = if (tools_json) |json| std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch null else null;
+    defer if (tools) |parsed| parsed.deinit();
     while (std.mem.indexOfPos(u8, text, pos, d.invoke)) |inv| {
         const after_tag = inv + d.invoke.len;
         const seg = text[after_tag..];
@@ -142,7 +144,8 @@ pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, call
                 pos = after_tag;
                 continue;
             }
-            args_json = try invokeParamsToJson(allocator, body_all[0..body_end], d);
+            const props = if (tools) |parsed| @import("schema.zig").toolPropertiesFor(parsed.value, name_slice) else null;
+            args_json = try invokeParamsToJson(allocator, body_all[0..body_end], d, props);
             pos = if (body_end < body_all.len)
                 after_tag + te + 1 + body_end + d.invoke_close.len
             else
@@ -159,13 +162,32 @@ pub fn parseInvokeToolCalls(allocator: std.mem.Allocator, text: []const u8, call
     }
 }
 
+/// A text field can contain an entire JSON file. Preserve the bytes before
+/// parsing normalizes whitespace or numbers. A union admitting containers
+/// must retain the existing typed interpretation.
+fn textField(props: ?std.json.ObjectMap, name: []const u8) bool {
+    const prop = (props orelse return false).get(name) orelse return false;
+    if (prop != .object) return false;
+    const ty = prop.object.get("type") orelse return false;
+    if (ty == .string) return std.mem.eql(u8, ty.string, "string");
+    if (ty != .array) return false;
+    var text = false;
+    for (ty.array.items) |item| {
+        if (item != .string) return false;
+        if (std.mem.eql(u8, item.string, "null")) continue;
+        if (!std.mem.eql(u8, item.string, "string")) return false;
+        text = true;
+    }
+    return text;
+}
+
 /// Assemble `<atem:parameter name="k">v</atem:parameter>` runs into a JSON
 /// object string. A value that parses as COMPLETE JSON keeps its spelled type
 /// (bare `<invoke>`: only true/false/null/numbers, as in Hermes XML); everything
 /// else is a raw string, exact bytes. Keys are escaped + deduped
 /// (last wins) via ObjectMap+Stringify, so emitted arguments are ALWAYS valid
 /// JSON. Returns null when no complete parameter was found.
-fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d: InvokeDialect) !?[]const u8 {
+fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d: InvokeDialect, props: ?std.json.ObjectMap) !?[]const u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -186,7 +208,9 @@ fn invokeParamsToJson(allocator: std.mem.Allocator, body: []const u8, comptime d
         // dropped.
         const vend_rel = std.mem.indexOf(u8, body[vstart..], d.param_close) orelse break;
         const raw = body[vstart .. vstart + vend_rel];
-        const typed = d.json_values or isJsonLiteral(std.mem.trim(u8, raw, " \t\r\n"));
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        const container = trimmed.len > 0 and (trimmed[0] == '[' or trimmed[0] == '{');
+        const typed = if (d.json_values) !(container and textField(props, pname)) else isJsonLiteral(trimmed);
         const v: std.json.Value = if (!typed) .{ .string = raw } else std.json.parseFromSliceLeaky(std.json.Value, aa, raw, .{}) catch
             std.json.Value{ .string = raw };
         try map.put(aa, pname, v);

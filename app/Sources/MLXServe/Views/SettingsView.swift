@@ -29,22 +29,12 @@ struct SettingsView: View {
 
     private var filtering: Bool { !SettingsSearch.tokens(searchQuery).isEmpty }
 
-    /// Categories the form actually renders for the active engine — the sidebar
-    /// must never offer a section that isn't there.
     private var categories: [SettingsCategory] {
-        SettingsCategory.visible(engine: server.modelInfo?.engine,
-                                 selfUpdate: BuildFeatures.current.selfUpdate)
+        SettingsCategory.visible(selfUpdate: BuildFeatures.current.selfUpdate)
     }
 
     var body: some View {
-        shell
-        .navigationTitle("Settings")
-        // An engine switch can retire the selected category (load a GGUF model
-        // while "MLX Performance" is selected) — fall back to All rather than
-        // leave a blank pane.
-        .onChange(of: categories) { _, visible in
-            selection = SettingsSelection.reconciled(selection, visible: visible)
-        }
+        shell.navigationTitle("Settings")
     }
 
     /// This only ever renders inside the chat window's detail column
@@ -78,6 +68,19 @@ struct SettingsView: View {
                 // ways to narrow, and letting them stack strands the user on an
                 // empty pane with a stale query they can't see.
                 searchQuery = ""
+            }
+            let loaded = Set(server.residentModels.map(\.engine))
+            if !loaded.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Loaded engines").font(.app(.caption)).foregroundStyle(.secondary)
+                    FlowLayout(spacing: 4, rowSpacing: 4) {
+                        ForEach(ServerEngine.allCases.filter(loaded.contains), id: \.self) { engine in
+                            EngineBadge(text: engine.badge)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
             }
         }
     }
@@ -132,7 +135,7 @@ struct SettingsView: View {
             category: .memory,
             subtitle: "How much memory models and caches may use; restart the server to apply changes."
         ) {
-            MemorySectionContent(showMLX: server.modelInfo?.engine.isMlxPath ?? true)
+            MemorySectionContent()
         }
         SettingsSection(
             category: .lanSharing,
@@ -148,11 +151,31 @@ struct SettingsView: View {
         ) {
             ProvidersSectionContent()
         }
-        // Engine-aware sections. Each panel is hidden when its
-        // controls don't apply to the active engine — flipping
-        // `--kv-quant` on a GGUF model silently no-ops, so we'd
-        // rather not show that picker at all than mislead.
-        EngineAwareSections()
+        SettingsSection(
+            category: .specDecode,
+            subtitle: "Guess ahead to speed up replies on supported models."
+        ) {
+            SpecDecodeSectionContent()
+        }
+        SettingsSection(
+            category: .performance,
+            subtitle: "Control request handling, batching and caching. Restart the server to apply changes."
+        ) {
+            CommonPerformanceSectionContent()
+            PerformanceSectionContent()
+        }
+        SettingsSection(
+            category: .neuralEngine,
+            subtitle: "Use the Apple Neural Engine alongside the GPU, at the cost of extra memory and disk; restart the server to apply changes."
+        ) {
+            NeuralEngineSectionContent()
+        }
+        SettingsSection(
+            category: .engines,
+            subtitle: "Choose how to run supported models. Restart the server to apply changes."
+        ) {
+            EnginesSectionContent()
+        }
         SettingsSection(
             category: .requestDefaults,
             subtitle: "Defaults for every request, such as temperature, used from the next message on."
@@ -247,9 +270,6 @@ struct SettingsView: View {
 
 // MARK: - Sidebar
 
-/// Category filter for the form: "All Settings" plus one row per section that
-/// the active engine actually renders. Icons are SF Symbols — free with the OS,
-/// no assets.
 private struct SettingsSidebar: View {
     let categories: [SettingsCategory]
     @Binding var selection: SettingsSelection
@@ -301,8 +321,7 @@ extension EnvironmentValues {
     }
 }
 
-/// The sidebar's category filter, pushed down so each `SettingsSection` — and
-/// `EngineAwareSections`, which builds its own — can decide whether it renders.
+/// The sidebar selection determines which sections render.
 private struct SettingsSelectionKey: EnvironmentKey {
     static let defaultValue: SettingsSelection = .all
 }
@@ -327,6 +346,7 @@ private struct SettingsVisibleRowCountKey: PreferenceKey {
 /// text the row renders, so what you read is what you can search for.
 struct SearchableRow<Content: View>: View {
     let searchText: [String]
+    var engines: [ServerEngine] = []
     /// Gap the row sits in, for the hairline drawn above it — the card's
     /// own by default, so the next row someone adds has its line without
     /// asking. A row inside a sub-stack of its own passes that stack's
@@ -338,7 +358,7 @@ struct SearchableRow<Content: View>: View {
     @Environment(\.settingsSearchQuery) private var query
 
     var body: some View {
-        if SettingsSearch.matches(query: query, in: searchText) {
+        if SettingsSearch.matches(query: query, in: searchText, engines: engines) {
             separated.preference(key: SettingsVisibleRowCountKey.self, value: 1)
         }
     }
@@ -621,91 +641,6 @@ private struct RestartBanner: View {
     }
 }
 
-// MARK: - Engine-aware section composer
-
-/// Renders the engine-specific section set for the active model:
-///   - MLX target:   Common Performance + MLX Performance + MLX Spec Decode
-///   - GGUF / DSV4:  Common Performance
-///   Engines (every engine's own flags) always renders.
-///   - No model yet: All sections shown (so users can pre-tune before
-///                   loading); a banner clarifies that some controls only
-///                   apply once a matching engine is loaded.
-private struct EngineAwareSections: View {
-    @EnvironmentObject var server: ServerManager
-    @Environment(\.settingsSearchQuery) private var query
-    @Environment(\.settingsSelection) private var selection
-
-    /// Resolved engine for routing UI decisions. Nil when no model has
-    /// loaded yet (server stopped or first start in progress) — that
-    /// case shows all sections so users can pre-tune.
-    private var engine: ServerEngine? { server.modelInfo?.engine }
-
-    var body: some View {
-        // Engine-specific sections. Show all when no model is loaded so
-        // the user can pre-tune; otherwise show only the matching set.
-        let showMLX = engine?.isMlxPath ?? true
-
-        if showMLX {
-            SettingsSection(
-                category: .specDecode,
-                subtitle: "Ways to make replies faster by guessing ahead, for MLX models only."
-            ) {
-                SpecDecodeSectionContent()
-            }
-        }
-
-        // ONE Performance section. The universal rows always apply; the MLX-only
-        // ones (continuous batching, attention requant, SSD prefix cache) join
-        // them when an MLX model is serving — on GGUF/DSV4 they'd silently no-op,
-        // so they stay hidden rather than lie.
-        SettingsSection(
-            category: .performance,
-            subtitle: showMLX
-                ? "Continuous batching, decode attention requant, and the SSD prefix cache. Server-launch flags — restart to apply."
-                : "Tunables that apply regardless of engine. Server-launch flags — restart to apply."
-        ) {
-            CommonPerformanceSectionContent()
-            if showMLX {
-                PerformanceSectionContent()
-            }
-        }
-
-        // Unconditional: the media offloads apply to generation models, which
-        // are not the text engine the gates above key on.
-        SettingsSection(
-            category: .neuralEngine,
-            subtitle: "Use the Apple Neural Engine alongside the GPU, at the cost of extra memory and disk; restart the server to apply changes."
-        ) {
-            NeuralEngineSectionContent()
-        }
-
-        // Always on screen: these rows configure engines that are NOT loaded
-        // yet, so gating them on the active engine hid the way to opt into
-        // the next one.
-        SettingsSection(
-            category: .engines,
-            subtitle: "Settings for the engines that run .gguf files; restart the server to apply changes."
-        ) {
-            EnginesSectionContent()
-        }
-
-        // The pre-tune banner explains why EVERY engine section is on screen —
-        // meaningless once the sidebar has narrowed to one of them.
-        if engine == nil, selection == .all, SettingsSearch.tokens(query).isEmpty {
-            HStack(spacing: 8) {
-                Image(systemName: "info.circle")
-                    .foregroundStyle(.secondary)
-                Text(L10n.text("No model loaded yet — every section is shown so you can pre-tune. Once a model is active, sections that don't apply will hide automatically."))
-                    .font(.app(.caption2))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(.horizontal, 4)
-            .padding(.bottom, 24)
-        }
-    }
-}
-
 // MARK: - Section frame
 
 /// Space between two rows of a settings card, and the card's own inset. The
@@ -732,7 +667,7 @@ private struct SettingsSection<Content: View>: View {
     /// Both filter decisions (what query the rows see, whether to hide the
     /// chrome) live in the pure, tested `SettingsSearch.SectionFilter`.
     private var filter: SettingsSearch.SectionFilter {
-        SettingsSearch.section(query: query, title: title)
+        SettingsSearch.section(query: query, title: title, engines: category.applicableEngines)
     }
 
     @ViewBuilder
@@ -759,8 +694,11 @@ private struct SettingsSection<Content: View>: View {
         VStack(alignment: .leading, spacing: collapsed ? 0 : 12) {
             if !collapsed {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.text(title))
-                        .font(.app(.title3).weight(.semibold))
+                    HStack(spacing: 6) {
+                        Text(L10n.text(title))
+                            .font(.app(.title3).weight(.semibold))
+                        SettingsEngineBadges(engines: category.applicableEngines)
+                    }
                     Text(L10n.text(subtitle))
                         .font(.app(.caption))
                         .foregroundStyle(.secondary)
@@ -795,6 +733,21 @@ private struct SettingsSection<Content: View>: View {
 
 // MARK: - One row helper
 
+private struct SettingsEngineBadges: View {
+    let engines: [ServerEngine]
+
+    var body: some View {
+        if !engines.isEmpty {
+            HStack(spacing: 4) {
+                ForEach(engines, id: \.self) { engine in
+                    EngineBadge(text: engine.badge)
+                }
+            }
+            .help("Engines that use this setting")
+        }
+    }
+}
+
 private struct SettingsRow<Control: View>: View {
     let title: String
     let explainer: String
@@ -808,6 +761,7 @@ private struct SettingsRow<Control: View>: View {
     /// The setting's memory/disk cost; orange and bold while it is switched on.
     var cost: String? = nil
     var costActive: Bool = false
+    var engines: [ServerEngine] = []
     /// A row drawn inside a card's own sub-stack passes that stack's spacing
     /// instead; nil leaves the line off (a row that draws its own).
     var separatorGap: CGFloat? = SettingsCardMetrics.gap
@@ -815,24 +769,28 @@ private struct SettingsRow<Control: View>: View {
 
     var body: some View {
         SearchableRow(searchText: [title, explainer] + [cost].compactMap { $0 },
-                      separatorGap: separatorGap) {
+                      engines: engines, separatorGap: separatorGap) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
-                    HStack(spacing: 6) {
-                        Text(L10n.text(title))
-                            .font(.app(.rowTitle))
-                        if isDirty {
-                            Image(systemName: "arrow.clockwise.circle.fill")
-                                .font(.app(.caption))
-                                .foregroundStyle(.orange)
-                                .help("Restart the server to apply this change")
+                    if engines.isEmpty {
+                        rowTitle
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 6) {
+                                rowTitle
+                                SettingsEngineBadges(engines: engines)
+                            }
+                            VStack(alignment: .leading, spacing: 4) {
+                                rowTitle
+                                SettingsEngineBadges(engines: engines)
+                            }
                         }
                     }
                     Spacer(minLength: 12)
                     control
                         .frame(maxWidth: 280, alignment: .trailing)
                 }
-            Text(L10n.text(explainer))
+                Text(L10n.text(explainer))
                     .font(.app(.explainer))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -845,6 +803,26 @@ private struct SettingsRow<Control: View>: View {
                 }
             }
         }
+    }
+
+    private var rowTitle: some View {
+        HStack(spacing: 6) {
+            Text(L10n.text(title)).font(.app(.rowTitle))
+            if isDirty {
+                Image(systemName: "arrow.clockwise.circle.fill")
+                    .font(.app(.caption))
+                    .foregroundStyle(.orange)
+                    .help("Restart the server to apply this change")
+            }
+        }
+    }
+}
+
+private extension SettingsRow {
+    init(_ field: ServerOptionField, explainer: String? = nil, isDirty: Bool, costActive: Bool = false,
+         @ViewBuilder control: () -> Control) {
+        self.init(title: field.title, explainer: explainer ?? field.explainer, isDirty: isDirty,
+                  cost: field.cost, costActive: costActive, engines: field.engines, control: control)
     }
 }
 
@@ -2576,7 +2554,7 @@ private struct SpecDecodeSectionContent: View {
         // (`drafter > PLD > regular` in src/host/http/server.zig). When drafter is on
         // we lock the PLD toggles down so users can't accidentally enable a
         // setting that would never apply.
-        let drafterActive = server.chatModelInfo?.drafterLoaded ?? false
+        let drafterActive = server.residentChatModel.map { $0.engine.isMlxPath && $0.drafterLoaded } ?? false
         let pldUsable = appState.serverOptions.enablePLD && !drafterActive
 
         Text(L10n.text("Drafters are chosen per model: Model Settings, Speculation."))
@@ -2766,17 +2744,13 @@ private struct PerformanceSectionContent: View {
         let opts = $appState.serverOptions
 
         if let m = meta["maxConcurrent"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.maxConcurrent)
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.maxConcurrent)) {
                 VStack(alignment: .trailing, spacing: 4) {
                     Stepper(value: opts.maxConcurrent, in: ServerOptions.concurrentRequestRange) {
-                        Text("\(appState.serverOptions.maxConcurrent)")
+                        Text(appState.serverOptions.concurrentRequestLimit.map(String.init) ?? L10n.text("Default"))
                             .font(.app(.body).monospacedDigit())
                     }
-                    if let b = server.batching, appState.serverOptions.batchedDecode {
+                    if server.residentChatModel?.engine.isMlxPath == true, let b = server.batching, appState.serverOptions.batchedDecode {
                         Text(L10n.text(b.label))
                             .font(.app(.caption))
                             .foregroundStyle(b.supported ? .secondary : Color.orange)
@@ -2785,22 +2759,14 @@ private struct PerformanceSectionContent: View {
             }
         }
         if let m = meta["batchedDecode"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.batchedDecode)
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.batchedDecode)) {
                 Toggle("", isOn: opts.batchedDecode)
                     .labelsHidden()
                     .toggleStyle(.switch).font(.app(.body))
             }
         }
         if let m = meta["decodeAttnQuant"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.decodeAttnQuantChoice)
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.decodeAttnQuantChoice)) {
                 // Tri-state under a binary toggle: untouched (nil) RENDERS as
                 // the server default (on); touching it stores an explicit
                 // choice — which is exactly what the positive flag form means
@@ -2814,25 +2780,18 @@ private struct PerformanceSectionContent: View {
             }
         }
         if let m = meta["enablePrefixCacheDisk"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.enablePrefixCacheDisk)
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.enablePrefixCacheDisk)) {
                 Toggle("", isOn: opts.enablePrefixCacheDisk)
                     .labelsHidden()
                     .toggleStyle(.switch).font(.app(.body))
             }
         }
-        if let m = meta["prefixCacheDisk"], appState.serverOptions.enablePrefixCacheDisk {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.prefixCacheDisk)
-            ) {
+        if let m = meta["prefixCacheDisk"] {
+            SettingsRow(m, isDirty: dirty.dirty(\.prefixCacheDisk)) {
                 TextField("", text: opts.prefixCacheDisk, prompt: Text("10GB"))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 110)
+                    .disabled(!appState.serverOptions.enablePrefixCacheDisk)
             }
         }
     }
@@ -2840,11 +2799,7 @@ private struct PerformanceSectionContent: View {
 
 // MARK: - Memory section
 
-/// Every engine memory knob in one place. The resident-model limits, the OS
-/// reserve and the preflight apply to every engine; the KV and prefix-cache rows
-/// and the n-gram table are MLX-only and hide when a GGUF/DSV4 model is serving.
 private struct MemorySectionContent: View {
-    let showMLX: Bool
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var server: ServerManager
 
@@ -2857,11 +2812,7 @@ private struct MemorySectionContent: View {
         let opts = $appState.serverOptions
 
         if let m = meta["maxResidentMemGB"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.maxResidentMemGB)
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.maxResidentMemGB)) {
                 let gb = appState.serverOptions.maxResidentMemGB
                 snappingSlider(
                     presets: ServerOptions.residentMemPresets(
@@ -2873,11 +2824,7 @@ private struct MemorySectionContent: View {
             }
         }
         if let m = meta["maxResidentModels"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.maxResidentModels)
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.maxResidentModels)) {
                 Stepper(value: opts.maxResidentModels, in: ServerOptions.maxResidentModelsRange) {
                     Text("\(appState.serverOptions.maxResidentModels)")
                         .font(.app(.body).monospacedDigit())
@@ -2885,11 +2832,7 @@ private struct MemorySectionContent: View {
             }
         }
         if let m = meta["idleEvictSecs"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.idleEvictSecs)
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.idleEvictSecs)) {
                 let secs = appState.serverOptions.idleEvictSecs
                 snappingSlider(
                     presets: ServerOptions.idleEvictPresets,
@@ -2900,22 +2843,14 @@ private struct MemorySectionContent: View {
             }
         }
         if let m = meta["skipMemPreflight"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.skipMemPreflight)
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.skipMemPreflight)) {
                 Toggle("", isOn: opts.skipMemPreflight)
                     .labelsHidden()
                     .toggleStyle(.switch).font(.app(.body))
             }
         }
         if let m = meta["osReserveGiB"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.osReserveGiB)
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.osReserveGiB)) {
                 let auto = ServerOptions.autoOsReserveGiB(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory)
                 Picker("", selection: opts.osReserveGiB) {
                     Text("Auto (\(auto.formatted(.number.precision(.fractionLength(0...1)))) GB)")
@@ -2929,92 +2864,65 @@ private struct MemorySectionContent: View {
                 .font(.app(.body))
             }
         }
-        if showMLX {
-            if let m = meta["kvQuant"] {
-                SettingsRow(
-                    title: m.title,
-                    explainer: m.explainer,
-                    isDirty: dirty.dirty(\.kvQuant)
-                ) {
-                    Picker("", selection: opts.kvQuant) {
-                        ForEach(ServerOptions.KVQuant.allCases) { q in
-                            Text(L10n.text(q.label)).font(.app(.body)).tag(q)
-                        }
+        if let m = meta["kvQuant"] {
+            SettingsRow(m, isDirty: dirty.dirty(\.kvQuant)) {
+                Picker("", selection: opts.kvQuant) {
+                    ForEach(ServerOptions.KVQuant.allCases) { q in
+                        Text(L10n.text(q.label)).font(.app(.body)).tag(q)
                     }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .font(.app(.body))
+            }
+        }
+        if let m = meta["hotPrefixCacheEnabled"] {
+            SettingsRow(m, isDirty: dirty.dirty(\.hotPrefixCacheEnabled)) {
+                Toggle("", isOn: opts.hotPrefixCacheEnabled)
                     .labelsHidden()
-                    .pickerStyle(.menu)
-                    .font(.app(.body))
-                }
+                    .toggleStyle(.switch).font(.app(.body))
             }
-            if let m = meta["hotPrefixCacheEnabled"] {
-                SettingsRow(
-                    title: m.title,
-                    explainer: m.explainer,
-                    isDirty: dirty.dirty(\.hotPrefixCacheEnabled)
-                ) {
-                    Toggle("", isOn: opts.hotPrefixCacheEnabled)
-                        .labelsHidden()
-                        .toggleStyle(.switch).font(.app(.body))
+        }
+        if let m = meta["prefixCacheEntries"] {
+            // Surface the RAM clamp so a 16 GB Mac user who sets, say, 8 sees
+            // that the launcher will actually pass 1 (and why).
+            let ram = ProcessInfo.processInfo.physicalMemory
+            let set = appState.serverOptions.prefixCacheEntries
+            let effective = ServerOptions.ramCappedPrefixCacheEntries(set, physicalMemoryBytes: ram)
+            let capNote = appState.serverOptions.hotPrefixCacheEnabled && effective < set
+                ? "  ·  This Mac (\(MemoryInfo.format(Int64(ram)))) launches with \(effective) to keep cache memory bounded."
+                : ""
+            SettingsRow(m, explainer: m.explainer + capNote, isDirty: dirty.dirty(\.prefixCacheEntries)) {
+                Stepper(value: opts.prefixCacheEntries, in: ServerOptions.prefixEntryRange) {
+                    Text("\(appState.serverOptions.prefixCacheEntries)")
+                        .font(.app(.body).monospacedDigit())
                 }
+                .disabled(!appState.serverOptions.hotPrefixCacheEnabled)
             }
-            if let m = meta["prefixCacheEntries"], appState.serverOptions.hotPrefixCacheEnabled {
-                // Surface the RAM clamp so a 16 GB Mac user who sets, say, 8 sees
-                // that the launcher will actually pass 1 (and why).
-                let ram = ProcessInfo.processInfo.physicalMemory
-                let set = appState.serverOptions.prefixCacheEntries
-                let effective = ServerOptions.ramCappedPrefixCacheEntries(set, physicalMemoryBytes: ram)
-                let capNote = effective < set
-                    ? "  ·  This Mac (\(MemoryInfo.format(Int64(ram)))) launches with \(effective) to keep cache memory bounded."
-                    : ""
-                SettingsRow(
-                    title: m.title,
-                    explainer: m.explainer + capNote,
-                    isDirty: dirty.dirty(\.prefixCacheEntries)
-                ) {
-                    Stepper(value: opts.prefixCacheEntries, in: ServerOptions.prefixEntryRange) {
-                        Text("\(appState.serverOptions.prefixCacheEntries)")
-                            .font(.app(.body).monospacedDigit())
-                    }
-                }
+        }
+        if let m = meta["prefixCacheMem"] {
+            SettingsRow(m, isDirty: dirty.dirty(\.prefixCacheMem)) {
+                TextField("", text: opts.prefixCacheMem, prompt: Text("Auto"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 110)
+                    .disabled(!appState.serverOptions.hotPrefixCacheEnabled)
             }
-            if let m = meta["prefixCacheMem"], appState.serverOptions.hotPrefixCacheEnabled {
-                SettingsRow(
-                    title: m.title,
-                    explainer: m.explainer,
-                    isDirty: dirty.dirty(\.prefixCacheMem)
-                ) {
-                    TextField("", text: opts.prefixCacheMem, prompt: Text("Auto"))
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 110)
+        }
+        if let m = meta["pleGather"] {
+            SettingsRow(m, isDirty: dirty.dirty(\.pleGather), costActive: appState.serverOptions.pleGather == .gpu) {
+                Picker(m.title, selection: opts.pleGather) {
+                    Text("Auto").tag(PleGather.auto)
+                    Text(verbatim: "GPU").tag(PleGather.gpu)
+                    Text("Host").tag(PleGather.host)
                 }
-            }
-            if let m = meta["pleGather"] {
-                SettingsRow(
-                    title: m.title,
-                    explainer: m.explainer,
-                    isDirty: dirty.dirty(\.pleGather),
-                    cost: m.cost,
-                    costActive: appState.serverOptions.pleGather == .gpu
-                ) {
-                    Picker(m.title, selection: opts.pleGather) {
-                        Text("Auto").tag(PleGather.auto)
-                        Text(verbatim: "GPU").tag(PleGather.gpu)
-                        Text("Host").tag(PleGather.host)
-                    }
-                    .labelsHidden().pickerStyle(.segmented).font(.app(.body))
-                }
+                .labelsHidden().pickerStyle(.segmented).font(.app(.body))
             }
         }
     }
 }
 
-// MARK: - Common-engine performance section
+// MARK: - Neural Engine
 
-/// Knobs that apply to every backend (MLX / llama.cpp). Today this
-/// is just the chat-template tokenize cache — the warm-path tokenize
-/// stripper that brought a 1813-token Gemma 4 repeat from 240 ms to
-/// 0.002 ms. Reorg-friendly: anything we add later that crosses engines
-/// (e.g. shared HTTP timeout overrides) lands here.
 private struct NeuralEngineSectionContent: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var server: ServerManager
@@ -3028,13 +2936,7 @@ private struct NeuralEngineSectionContent: View {
         let opts = $appState.serverOptions
 
         if let m = meta["anePrefill"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.anePrefill),
-                cost: m.cost,
-                costActive: appState.serverOptions.anePrefill
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.anePrefill), costActive: appState.serverOptions.anePrefill) {
                 // The switch works everywhere (the server declines by name
                 // where it can't run), so the per-Mac caution rides beside
                 // it rather than gating it — a hidden or disabled switch on
@@ -3054,30 +2956,27 @@ private struct NeuralEngineSectionContent: View {
             }
         }
         if let m = meta["w8a8"], AnePrefillAdvice.liveIsM5Family { // inert without NAX: hidden off the M5 family
-            SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.w8a8)) {
+            SettingsRow(m, isDirty: dirty.dirty(\.w8a8)) {
                 Toggle("", isOn: opts.w8a8).labelsHidden().toggleStyle(.switch).font(.app(.body))
             }
         }
         if let m = meta["aneImage"] {
-            SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.aneImage),
-                        cost: m.cost, costActive: appState.serverOptions.aneImage) {
+            SettingsRow(m, isDirty: dirty.dirty(\.aneImage), costActive: appState.serverOptions.aneImage) {
                 Toggle("", isOn: opts.aneImage).labelsHidden().toggleStyle(.switch).font(.app(.body))
             }
         }
         if let m = meta["aneVideo"] {
-            SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.aneVideo),
-                        cost: m.cost, costActive: appState.serverOptions.aneVideo) {
+            SettingsRow(m, isDirty: dirty.dirty(\.aneVideo), costActive: appState.serverOptions.aneVideo) {
                 Toggle("", isOn: opts.aneVideo).labelsHidden().toggleStyle(.switch).font(.app(.body))
             }
         }
         if let m = meta["aneAudio"] {
-            SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.aneAudio),
-                        cost: m.cost, costActive: appState.serverOptions.aneAudio) {
+            SettingsRow(m, isDirty: dirty.dirty(\.aneAudio), costActive: appState.serverOptions.aneAudio) {
                 Toggle("", isOn: opts.aneAudio).labelsHidden().toggleStyle(.switch).font(.app(.body))
             }
         }
         if let m = meta["aneSlots"] {
-            SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.aneSlots)) {
+            SettingsRow(m, isDirty: dirty.dirty(\.aneSlots)) {
                 Stepper(value: opts.aneSlots, in: ServerOptions.aneSlotsRange) {
                     Text("\(appState.serverOptions.aneSlots)")
                         .font(.app(.body).monospacedDigit())
@@ -3099,11 +2998,7 @@ private struct CommonPerformanceSectionContent: View {
     var body: some View {
         let opts = $appState.serverOptions
         if let m = meta["tokenizeCacheEntries"] {
-            SettingsRow(
-                title: m.title,
-                explainer: m.explainer,
-                isDirty: dirty.dirty(\.tokenizeCacheEntries)
-            ) {
+            SettingsRow(m, isDirty: dirty.dirty(\.tokenizeCacheEntries)) {
                 Stepper(value: opts.tokenizeCacheEntries, in: ServerOptions.tokenizeCacheEntriesRange) {
                     Text("\(appState.serverOptions.tokenizeCacheEntries)")
                         .font(.app(.body).monospacedDigit())
@@ -3111,7 +3006,7 @@ private struct CommonPerformanceSectionContent: View {
             }
         }
         if let m = meta["prefillChunk"] {
-            SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.prefillChunk)) {
+            SettingsRow(m, isDirty: dirty.dirty(\.prefillChunk)) {
                 Picker("", selection: opts.prefillChunk) {
                     Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
                     ForEach(ServerOptions.prefillChunkPresets, id: \.self) { n in
@@ -3126,7 +3021,7 @@ private struct CommonPerformanceSectionContent: View {
     }
 }
 
-// MARK: - GGUF (llama.cpp) performance section
+// MARK: - Engines
 
 /// Every embedded engine's launch flags, grouped by engine.
 private struct EnginesSectionContent: View {
@@ -3145,7 +3040,7 @@ private struct EnginesSectionContent: View {
         let opts = $appState.serverOptions
         EngineGroup(name: "Splash", blurb: "Metal 4 + DFlash2 engine for Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, and Flint on M3+ (macOS 26.4+).", boxed: grouped) {
             if let m = meta["enableSplash"] {
-                SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.enableSplash)) {
+                SettingsRow(m, isDirty: dirty.dirty(\.enableSplash)) {
                     Toggle("", isOn: opts.enableSplash)
                         .labelsHidden()
                         .toggleStyle(.switch).font(.app(.body))
@@ -3154,7 +3049,7 @@ private struct EnginesSectionContent: View {
         }
         EngineGroup(name: "mlx-serve-gguf", blurb: "GGUF files on MLX itself. Experimental.", boxed: grouped) {
             if let m = meta["mlxGguf"] {
-                SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.mlxGguf)) {
+                SettingsRow(m, isDirty: dirty.dirty(\.mlxGguf)) {
                     Toggle("", isOn: opts.mlxGguf)
                         .labelsHidden()
                         .toggleStyle(.switch).font(.app(.body))
@@ -3163,7 +3058,7 @@ private struct EnginesSectionContent: View {
         }
         EngineGroup(name: "llama.cpp", blurb: "Serves every other .gguf file. Its own kernels and KV layout, so the MLX rows do not apply.", boxed: grouped) {
             if let m = meta["llamaKvQuant"] {
-                SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaKvQuant)) {
+                SettingsRow(m, isDirty: dirty.dirty(\.llamaKvQuant)) {
                     Picker("", selection: opts.llamaKvQuant) {
                         ForEach(ServerOptions.LlamaKVQuant.allCases) { q in
                             Text(L10n.text(q.label)).font(.app(.body)).tag(q)
@@ -3175,7 +3070,7 @@ private struct EnginesSectionContent: View {
                 }
             }
             if let m = meta["llamaCacheEntries"] {
-                SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaCacheEntries)) {
+                SettingsRow(m, isDirty: dirty.dirty(\.llamaCacheEntries)) {
                     Stepper(value: opts.llamaCacheEntries, in: ServerOptions.llamaCacheEntriesRange) {
                         Text("\(appState.serverOptions.llamaCacheEntries)")
                             .font(.app(.body).monospacedDigit())
@@ -3183,7 +3078,7 @@ private struct EnginesSectionContent: View {
                 }
             }
             if let m = meta["llamaMtpDrafts"] {
-                SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaMtpDrafts)) {
+                SettingsRow(m, isDirty: dirty.dirty(\.llamaMtpDrafts)) {
                     Stepper(value: opts.llamaMtpDrafts, in: ServerOptions.llamaMtpDraftsRange) {
                         Text(appState.serverOptions.llamaMtpDrafts == 0 ? L10n.text("Off") : "\(appState.serverOptions.llamaMtpDrafts)")
                             .font(.app(.body).monospacedDigit())
@@ -3191,7 +3086,7 @@ private struct EnginesSectionContent: View {
                 }
             }
             if let m = meta["llamaUbatch"] {
-                SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.llamaUbatch)) {
+                SettingsRow(m, isDirty: dirty.dirty(\.llamaUbatch)) {
                     Picker("", selection: opts.llamaUbatch) {
                         Text(L10n.text("Default (512)")).font(.app(.body)).tag(0)
                         ForEach(ServerOptions.llamaUbatchPresets, id: \.self) { n in

@@ -110,14 +110,32 @@ final class DownloadManagerLayoutTests: XCTestCase {
         XCTAssertTrue(paths.contains("audio_tokenizer/config.json"))
     }
 
-    /// The files of the two recommended Sushi packs the engine reads, as their repos list them.
+    func testOnlyPackedHyFlashIsChatPickable() throws {
+        let raw = #"{"model_type":"hy_v4_flash"}"#
+        let packed = #"{"model_type":"hy_v4_flash","expert_quant":{"format":"stq","k":2.5}}"#
+        for (name, config) in [("raw", raw), ("packed", packed)] {
+            let dir = URL(fileURLWithPath: tempRoot).appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try config.write(to: dir.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+            try Data(count: 2_000_000).write(to: dir.appendingPathComponent("model-globals.safetensors"))
+            let model = try XCTUnwrap(DownloadManager.makeLocalModels(
+                atDir: dir.path, displayName: name, idKey: name, source: .mlxServe).first)
+            XCTAssertEqual(model.isSupportedArchitecture, name == "packed")
+            XCTAssertEqual(model.isChatPickable, name == "packed")
+        }
+    }
+
+    /// Representative files from the Sushi packs, as their repos list them.
     func testSelectNeededFilesTakesASushiPackWholeButItsCardArt() {
         let qwen = ["config.json", "layer-0.safetensors", "mtp-0.safetensors", "ngram-00000.safetensors",
                     "trunk-stq.safetensors", "tokenizer.json", "chat_template.jinja",
                     "loop/loop_adapter_mlx.json", "loop/loop_adapter_mlx.safetensors"]
         let nano = [".mistral5-stq", "params.json", "tekken.json", "consolidated-00001-of-00031.safetensors",
                     "consolidated.safetensors.index.json", "expert_usage.json", "tune-manifest.json"]
-        for pack in [qwen, nano] {
+        let hy = ["config.json", "model.safetensors.index.json", "model-globals.safetensors", "model-dfly.safetensors",
+                  "model-layer-01.safetensors", "model-trunk-00.safetensors", "engram-layer-31.safetensors",
+                  "processor_config.json", "tokenizer_config.json", "tokenizer.json", "chat_template.jinja"]
+        for pack in [qwen, nano, hy] {
             let listing = (pack + ["assets/decode.png", ".gitattributes", "README.md"])
                 .map { ["path": $0, "type": "file", "size": 10] as [String: Any] }
             XCTAssertEqual(Set(DownloadManager.selectNeededFiles(from: listing).map { $0.0 }), Set(pack))

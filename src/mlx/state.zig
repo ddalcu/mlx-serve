@@ -40,6 +40,15 @@ pub fn mlxCacheLimitFromEnv(raw: ?[]const u8, total_ram: u64) u64 {
     return mlxCacheLimitBytes(total_ram);
 }
 
+fn liveCacheLimit() u64 {
+    const cap = mlxCacheLimitFromEnv(env.span(.MLX_SERVE_CACHE_LIMIT), metrics.getTotalMemBytes());
+    // A CUDA build can have no visible devices. Setting the cap initializes its
+    // allocator and exits via mlx-c before even --version or the test runner.
+    // cudaAvailable checks the backend, noGpuBackend checks device 0.
+    if (cap != 0 and @import("builtin").os.tag == .linux and mlx.cudaAvailable() and mlx.noGpuBackend()) return 0;
+    return cap;
+}
+
 /// Impure wrapper: apply the cap to the live MLX allocator. Called ONCE from
 /// `main()`, above every subcommand branch — not per serve path, because a
 /// hand-rolled per-path config is exactly how `runHeadlessServe` (the mode the
@@ -48,7 +57,7 @@ pub fn mlxCacheLimitFromEnv(raw: ?[]const u8, total_ram: u64) u64 {
 /// Never RAISES a tighter existing cap: `scheduler.runGenRequests` drops the pool
 /// to 1 GB on small-RAM machines during media gen, and iOS boots at 384 MB.
 pub fn applyMlxCacheLimit() void {
-    const cap = mlxCacheLimitFromEnv(env.span(.MLX_SERVE_CACHE_LIMIT), metrics.getTotalMemBytes());
+    const cap = liveCacheLimit();
     if (cap == 0) return;
     var prev: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev, @intCast(cap));
@@ -99,10 +108,10 @@ test "mlxCacheLimitFromEnv: explicit bytes win, 0 disables, garbage falls throug
 }
 
 test "the test process runs under the server's MLX buffer-pool cap" {
-    const cap = mlxCacheLimitFromEnv(env.span(.MLX_SERVE_CACHE_LIMIT), metrics.getTotalMemBytes());
+    const cap = liveCacheLimit();
     if (cap == 0) return error.SkipZigTest;
     var now: usize = 0;
-    _ = mlx.mlx_set_cache_limit(&now, cap);
+    try mlx.check(mlx.mlx_set_cache_limit(&now, cap));
     defer _ = mlx.mlx_set_cache_limit(&now, now);
     try testing.expect(now <= cap);
 }
