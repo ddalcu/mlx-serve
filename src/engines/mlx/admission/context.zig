@@ -339,9 +339,9 @@ test "the re-decided served context never shrinks under a lower measured residen
     cfg.num_hidden_layers = 42;
     cfg.num_key_value_heads = 2;
     cfg.head_dim = 256;
-    // 32G billed against 64G: an 8G reserve cap sits under this fixture's 8.2G 8192-reserve but
-    // over its 4.4G 4096-reserve, so the first decide pins 4096.
-    cfg.resident_bill = 32 << 30;
+    // 56G billed against 64G leaves room for the narrowest chunk only, so the pin has rungs to climb under
+    // CUDA's cap too.
+    cfg.resident_bill = 56 << 30;
     const pinned1 = pinPrefillChunk(&cfg);
     const limit1 = memoryLimitAt(&cfg, pinned1);
     // The post-weights re-decide: the measured delta halves the resident, so the pin widens —

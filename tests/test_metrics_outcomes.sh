@@ -7,6 +7,8 @@
 #  3. A prompt over the context size
 #     (refused before a slot exists) -> requests_rejected_total  +1, nothing else moves.
 #  4. A 404 and a malformed body     -> no counter moves.
+#  5. A non-streamed reply cut at
+#     its stop string                -> requests_success_total   +1, nothing else moves.
 #
 # Usage: ./tests/test_metrics_outcomes.sh [model_dir] [port]
 #   Starts its own server. Default model: Gemma 4 E4B 8-bit.
@@ -138,6 +140,16 @@ curl -s -o /dev/null "$BASE/v1/chat/completions" -H 'Content-Type: application/j
 read -r S4 C4 F4 R4 <<< "$(settled)"
 check "404 and malformed body move no counter" \
     "$([ "$S4 $C4 $F4 $R4" = "$S3 $C3 $F3 $R3" ] && echo 1 || echo 0)"
+
+echo ""
+echo "── 5. non-streamed reply cut at its stop string ──"
+curl -s -o /dev/null "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+    -d '{"messages":[{"role":"user","content":"Count from 1 to 100, comma separated, numbers only."}],"max_tokens":400,"stop":["12"],"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}'
+wait_for 1 $((S4 + 1))
+read -r S5 C5 F5 R5 <<< "$(settled)"
+check "success +1" "$([ "$S5" = "$((S4 + 1))" ] && echo 1 || echo 0)"
+check "cancelled, failed, rejected unchanged" \
+    "$([ "$C5" = "$C4" ] && [ "$F5" = "$F4" ] && [ "$R5" = "$R4" ] && echo 1 || echo 0)"
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

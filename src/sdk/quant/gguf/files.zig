@@ -88,6 +88,18 @@ fn setBytes(io: std.Io, dir: std.Io.Dir, first: []const u8) u64 {
     return bytes;
 }
 
+/// What the GGUF at `path` weighs: that file, or its whole split set when it is a first shard.
+pub fn ggufBytes(io: std.Io, path: []const u8) u64 {
+    const name = std.fs.path.basename(path);
+    if (splitSet(name) != null) {
+        var dir = std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{ .iterate = true }) catch return 0;
+        defer dir.close(io);
+        return setBytes(io, dir, name);
+    }
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return 0;
+    return st.size;
+}
+
 /// A quant folder (`<repo>/Q6_K_XL/`, the layout the app downloads a split quant into) holds one COMPLETE split
 /// set and nothing else but in-flight `.partial` files; returns its first shard's name (in `buf`), else null.
 /// The app's `shardSubfolderShards` + `isComplete` is the same rule, so both list the same models.

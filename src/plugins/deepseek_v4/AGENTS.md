@@ -11,12 +11,11 @@ Packs: `ddalcu/DeepSeek-V4-Flash-MLX-Serve` (0731+, our layout). `config.zig` is
 - `config.zig`: MLX-free claims + parse into `Parsed` + the family `Config` (ModelConfig's field names, so
   `model_config.zig`'s `toModelConfig` is mechanical while the module still reads ModelConfig).
 - `bill.zig`: per-token KV, attended keys, the arch's own prefill term (`dsv4PrefillMemoryNeeded`).
-- `deepseek_v4.zig`: the model. The legacy seam is deleted: a pack the plugin declines is refused by name at parse
-  (`served.legacy_removed`), e.g. mlx-community's DeepSeek-V4-Flash-4bit, the withdrawn preview (MTP layers, no
-  `dspark_*`). `fixtures/real/`: released configs, the preview and mlx-community's 0731 pack.
+- `deepseek_v4.zig`: the model. Declined by name at parse: mlx-community's DeepSeek-V4-Flash-4bit, the withdrawn preview
+  (MTP layers, no `dspark_*`). `fixtures/real/`: released configs, the preview and mlx-community's 0731 pack.
 - `fixture.zig` (shared with V4.1): tiny random packs, DSpark stages on request; `proof_test.zig`: the table against
-  the legacy seam's recorded values (also V4.1's); `served_test.zig`: the driver's shell through `forwardWith` and
-  the generator's DSpark rounds, against tapes (both plugins). `fixtures/`: the tapes (`fixtures/MANIFEST.md`).
+  recorded values (also V4.1's); `served_test.zig`: the driver's shell through `forwardWith` and the generator's DSpark
+  rounds, against tapes (both plugins). `fixtures/`: the tapes (`fixtures/MANIFEST.md`).
 - `contract.zig`: the kernel contract registrations of `kernels/*.metal`.
 
 ## Facts the table declares
@@ -26,13 +25,13 @@ Packs: `ddalcu/DeepSeek-V4-Flash-MLX-Serve` (0731+, our layout). `config.zig` is
 - Thinking default OFF; effort vocabulary `dsv4`; DSML tools on OUR byte-pinned template (template_family).
 - Missing generation_config = the wild 1.0/1.0 signature: V4 serves the reference temperature 0.6.
 
-## P8 debt (`engines/mlx/plugin/intree.zig`, section deepseek)
+## ABI debt (`engines/mlx/plugin/intree.zig`, section deepseek)
 - Weights come from the driver's map (`intree.takeWeights`); DSpark rounds (`spec/dspark.zig`, `generate/init.zig`)
   and `dsparkStages` reach the module through `intree.dsv4`. The ABI-clean replacement needs a native block drafter
   in `SpecHooks`: a round (committed token, accept cap) -> accepted tokens, next token, new position, with the
   module's own rewind; the stochastic arm's filtered-probs accept under the request's seed; the block width.
 
-## Rules (moved from root AGENTS.md)
+## Rules
 - Serial, spec off but DSpark, single-flight; DSML tools, OUR byte-pinned templates; prefix cache OFF (supported
   architectures row).
 - A transcribed chat template is worth what it is PINNED against; whitespace is a token-level contract

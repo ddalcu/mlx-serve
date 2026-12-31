@@ -422,8 +422,10 @@ test "nemochonk forward: an eval boundary releases earlier blocks' activations" 
     var tokens: [T]u32 = undefined;
     for (&tokens, 0..) |*tok, i| tok.* = @intCast((i * 17 + 3) % V);
 
-    // Pass 0 warms (kernels compile, pages land); pass 1 measures each arm's peak live bytes
-    // over the whole prefill. A forward that keeps every activation of a chunk pinned by a live
+    // Pass 0 warms (kernels compile, pages land); passes 1-3 measure each arm's peak live bytes
+    // over the whole prefill and keep the largest. With nothing evaluated mid-forward, MLX frees
+    // intermediates as command buffers finish while it still encodes the rest, so that arm's peak
+    // falls when encoding is slow (a busy CPU): one sample read 37 MiB where a quiet run reads 100+. A forward that keeps every activation of a chunk pinned by a live
     // handle peaks at the sum over its blocks however often it evaluates; one that releases at
     // each boundary peaks at the working set it has not yet handed on.
     // Freed-but-cached buffers still count as active, so the allocator cache stays off while
@@ -433,10 +435,10 @@ test "nemochonk forward: an eval boundary releases earlier blocks' activations" 
     defer _ = mlx.mlx_set_cache_limit(&prev_cache, prev_cache);
     var peaks: [2]usize = .{ 0, 0 };
     var base: usize = 0;
-    for ([_]u32{ 0, 1 }) |pass| {
+    for ([_]u32{ 0, 1, 2, 3 }) |pass| {
         for ([_]u32{ 0, 1 }) |ai| {
-            if (pass == 1) _ = mlx.mlx_reset_peak_memory();
-            const slot: u32 = 40 + ai * 2 + pass;
+            if (pass > 0) _ = mlx.mlx_reset_peak_memory();
+            const slot: u32 = 40 + ai * 4 + pass;
             var c = try test_cache.TestCache.init(a, m.cfg.num_blocks);
             defer c.deinit();
             var out: abi.ForwardOut = .{};
@@ -457,9 +459,11 @@ test "nemochonk forward: an eval boundary releases earlier blocks' activations" 
                 _ = mlx.mlx_clear_cache();
                 _ = mlx.mlx_get_active_memory(&base);
             }
-            if (pass == 1) {
+            if (pass > 0) {
                 _ = mlx.mlx_synchronize(mlx.gpuStream());
-                _ = mlx.mlx_get_peak_memory(&peaks[ai]);
+                var peak: usize = 0;
+                _ = mlx.mlx_get_peak_memory(&peak);
+                peaks[ai] = @max(peaks[ai], peak);
                 _ = mlx.mlx_clear_cache();
             }
         }
@@ -918,7 +922,7 @@ fn verifyParityFixture(dir_path: []const u8, label: []const u8) !void {
     var sc = Scope.init(testing.allocator, s);
     defer sc.deinit();
     const ids_arr = try sc.keep(mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{ 1, @intCast(tokens.len) }, 2, .uint32));
-    const h_full = try plugin_mod.forwardRows(&sc, m, ids_arr, ops, &.{c_full.handle()}, &.{0}, 0, .{}, 0, false, &trace);
+    const h_full = try plugin_mod.forwardRows(&sc, m, ids_arr, ops, &.{c_full.handle()}, &.{0}, 0, .{}, 0, false, .{}, &trace);
     const got_hidden = try readF32Slice(a, h_full, s);
 
     for (0..nb) |bi| {
@@ -1939,7 +1943,7 @@ fn reorderGdp(a: std.mem.Allocator, b: []const u8, rows: usize, heads: usize, kh
 /// MTP head named as the mlx-lm packs on Hugging Face name it (`mtp.layer.*`).
 fn mlxLmFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
     var raw = try plugin_mod.fixtureTensors(a);
-    if (mtp) try addRawMtp(&raw);
+    if (mtp) try plugin_mod.addFixtureMtp(&raw, false, .random);
     var t = Tensors.init(a, 0);
     const H = 2;
     const KHH = 3;
@@ -2009,7 +2013,7 @@ fn mlxLmFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
     if (mtp) {
         inline for (.{ .{ "mtp_linear.weight", "mtp.linear.weight" }, .{ "mtp_norm_e.weight", "mtp.norm_e.weight" }, .{ "mtp_norm_h.weight", "mtp.norm_h.weight" }, .{ "mtp_norm.weight", "mtp.out_norm.weight" } }) |n|
             try ren(&t, &raw, n[0], n[1]);
-        inline for (mtp_layer_names) |n| try ren(&t, &raw, "mtp_layers.0." ++ n[0], "mtp.layer." ++ n[1]);
+        inline for (plugin_mod.fixture_mtp_names) |n| try ren(&t, &raw, "mtp_layers.0." ++ n[0], "mtp.layer." ++ n[1]);
         inline for (.{ "w1", "w2" }) |p| {
             var parts: [E][]const u8 = undefined;
             for (&parts, 0..) |*part, e| part.* = try rawF32(&raw, try std.fmt.allocPrint(a, "mtp_layers.0.experts.{d}." ++ p ++ ".weight", .{e}));
@@ -2019,7 +2023,7 @@ fn mlxLmFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
     }
 
     return .{ .files = try a.dupe(sdk_fixture.File, &.{
-        .{ .name = "config.json", .bytes = if (mtp) mtp_config ++ layout_cfg[1..] else layout_cfg },
+        .{ .name = "config.json", .bytes = if (mtp) plugin_mod.fixture_mtp_config ++ layout_cfg[1..] else layout_cfg },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },
     }) };
 }
@@ -2071,9 +2075,9 @@ fn putOqDsaMoe(a: std.mem.Allocator, t: *Tensors, raw: *const Tensors, comptime 
     }
 }
 
-/// `mtp_config` for the head an oQ pack stores: no shortcut pre-norm tensor.
+/// `fixture_mtp_config` for the head an oQ pack stores: no shortcut pre-norm tensor.
 fn mtpConfigNoShortcut(a: std.mem.Allocator) ![]u8 {
-    return std.mem.replaceOwned(u8, a, mtp_config, "\"shortcut_moe\":true", "\"shortcut_moe\":false");
+    return std.mem.replaceOwned(u8, a, plugin_mod.fixture_mtp_config, "\"shortcut_moe\":true", "\"shortcut_moe\":false");
 }
 
 /// The conformance pack as oMLX's oQ export (`omlx/patches/mistral_large5/oq.py`) writes it: `language_model.` names,
@@ -2081,7 +2085,7 @@ fn mtpConfigNoShortcut(a: std.mem.Allocator) ![]u8 {
 /// in release order; with `mtp`, plus the head as `language_model.mtp.*`.
 fn oqFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
     var raw = try plugin_mod.fixtureTensors(a);
-    if (mtp) try addRawMtp(&raw);
+    if (mtp) try plugin_mod.addFixtureMtp(&raw, false, .random);
     var t = Tensors.init(a, 0);
     const put = oqPut;
     const b0 = "language_model.model.layers.0.";
@@ -2126,49 +2130,6 @@ fn oqFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
         .{ .name = "config.json", .bytes = if (mtp) try std.mem.concat(a, u8, &.{ try mtpConfigNoShortcut(a), layout_cfg[1..] }) else layout_cfg },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },
     }) };
-}
-
-const mtp_config =
-    \\{"mtp":{"n_layers":1,"depth":3,"norm_strategy":"megatron","is_moe":true,"shortcut_moe":true,"nope":"nope",
-    \\"dsa":{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":null}},
-;
-
-/// The MTP layer's tensors, consolidated name -> mlx-lm name (experts aside).
-const mtp_layer_names = .{
-    .{ "attention_norm.weight", "input_layernorm.weight" },
-    .{ "attention.wq.weight", "self_attn.q_proj.weight" },
-    .{ "attention.wk.weight", "self_attn.k_proj.weight" },
-    .{ "attention.wv.weight", "self_attn.v_proj.weight" },
-    .{ "attention.wo.weight", "self_attn.o_proj.weight" },
-    .{ "attention.indexer.q_input_norm.weight", "self_attn.indexer.q_input_norm.weight" },
-    .{ "attention.indexer.q_input_norm.bias", "self_attn.indexer.q_input_norm.bias" },
-    .{ "attention.indexer.k_norm.weight", "self_attn.indexer.k_norm.weight" },
-    .{ "attention.indexer.k_norm.bias", "self_attn.indexer.k_norm.bias" },
-    .{ "attention.indexer.wq_b.weight", "self_attn.indexer.wq_b.weight" },
-    .{ "attention.indexer.wk.weight", "self_attn.indexer.wk.weight" },
-    .{ "attention.indexer.weights_proj.weight", "self_attn.indexer.weights_proj.weight" },
-    .{ "ffn_norm.weight", "post_attention_layernorm.weight" },
-    .{ "shortcut_moe_pre_norm.weight", "shortcut_pre_norm.weight" },
-    .{ "gate.weight", "mlp.gate.weight" },
-    .{ "router_biases", "mlp.router_biases" },
-    .{ "routed_expert_down_proj.weight", "mlp.routed_expert_down_proj.weight" },
-    .{ "routed_expert_norm.weight", "mlp.routed_expert_norm.weight" },
-    .{ "routed_expert_up_proj.weight", "mlp.routed_expert_up_proj.weight" },
-    .{ "shared_experts.w1.weight", "mlp.shared_experts.w1.weight" },
-    .{ "shared_experts.w2.weight", "mlp.shared_experts.w2.weight" },
-};
-
-/// A consolidated MTP head on the fixture: its layer reuses block 1's weights, its projection and norms are its own.
-fn addRawMtp(t: *Tensors) !void {
-    try t.rand("mtp_linear.weight", .{}, &.{ 64, 128 }, .F32, 0.1);
-    try t.rand("mtp_norm_e.weight", .{}, &.{64}, .F32, 0.3);
-    try t.rand("mtp_norm_h.weight", .{}, &.{64}, .F32, 0.3);
-    try t.rand("mtp_norm.weight", .{}, &.{64}, .F32, 0.3);
-    inline for (mtp_layer_names) |n| try t.alias("mtp_layers.0." ++ n[0], .{}, "layers.2." ++ n[0]);
-    for (0..4) |e| inline for (.{ "w1", "w2" }) |p| {
-        var src_buf: [64]u8 = undefined;
-        try t.alias("mtp_layers.0.experts.{d}." ++ p ++ ".weight", .{e}, try std.fmt.bufPrint(&src_buf, "layers.2.experts.{d}." ++ p ++ ".weight", .{e}));
-    };
 }
 
 /// The MTP head's normed output for `ids` over a fixed `hidden_in`, from a pack opened with its weights.
@@ -2218,13 +2179,7 @@ test "nemochonk mlx-lm layout: an MTP head named `mtp.layer.*` drafts as the con
     defer arena.deinit();
     const a = arena.allocator();
 
-    var raw = try plugin_mod.fixtureTensors(a);
-    try addRawMtp(&raw);
-    const ref_fx: sdk_fixture.Fixture = .{ .files = try a.dupe(sdk_fixture.File, &.{
-        .{ .name = "config.json", .bytes = try std.mem.concat(a, u8, &.{ mtp_config, (try plugin_mod.fixtureConfig(a, 1))[1..] }) },
-        .{ .name = "model.safetensors", .bytes = try raw.bytes() },
-    }) };
-    var ref = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, ref_fx);
+    var ref = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, try plugin_mod.fixtureMtp(a, .dense, .random));
     defer ref.close();
     var mlx_lm = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, try mlxLmFixture(a, true));
     defer mlx_lm.close();
@@ -2237,19 +2192,30 @@ test "nemochonk mlx-lm layout: an MTP head named `mtp.layer.*` drafts as the con
 }
 
 fn prefillLogits(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, tokens: []const u32) ![]f32 {
+    return stepOutputs(a, model, nblocks, .prefill, tokens, null);
+}
+
+fn stepOutputs(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.Mode, tokens: []const u32, hidden: ?*[]f32) ![]f32 {
+    return stepOutputsWith(a, model, nblocks, mode, tokens, .{}, hidden);
+}
+
+fn stepOutputsWith(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.Mode, tokens: []const u32, media: Array, hidden: ?*[]f32) ![]f32 {
     var c = try test_cache.TestCache.init(a, nblocks);
     defer c.deinit();
     var out: abi.ForwardOut = .{};
     try testing.expect(plugin_mod.table.forward(model, &.{
-        .mode = .prefill,
+        .mode = mode,
         .logits = .all_rows,
+        .want_hidden = hidden != null,
         .rows = @intCast(tokens.len),
         .tokens = .of(tokens),
         .slots = .of(&.{1}),
         .positions = .of(&.{0}),
         .caches = .of(&.{c.handle()}),
+        .media = .{ .ctx = media.ctx },
         .cache_ops = &test_cache.ops,
     }, &out).isOk());
+    if (hidden) |dst| dst.* = try conformance.consumeF32(a, out.hidden);
     return conformance.consumeF32(a, out.logits);
 }
 
@@ -2286,7 +2252,7 @@ test "nemochonk oQ layout: an MTP head named `language_model.mtp.*` drafts as th
     const a = arena.allocator();
 
     var raw = try plugin_mod.fixtureTensors(a);
-    try addRawMtp(&raw);
+    try plugin_mod.addFixtureMtp(&raw, false, .random);
     const ref_fx: sdk_fixture.Fixture = .{ .files = try a.dupe(sdk_fixture.File, &.{
         .{ .name = "config.json", .bytes = try std.mem.concat(a, u8, &.{ try mtpConfigNoShortcut(a), (try plugin_mod.fixtureConfig(a, 1))[1..] }) },
         .{ .name = "model.safetensors", .bytes = try raw.bytes() },
@@ -2570,7 +2536,7 @@ test "nemochonk batched verify: ragged histories roll back independently before 
     }
 }
 
-test "nemochonk unified 24-slot batched decode matches serial decode across GDP, DSA, and MoE" {
+fn batchedDecodeMatchesSerial(comptime slots: usize) !void {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2579,7 +2545,6 @@ test "nemochonk unified 24-slot batched decode matches serial decode across GDP,
     defer pack.close();
     const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
 
-    const slots = 24;
     var caches: [slots]test_cache.TestCache = undefined;
     var handles: [slots]abi.Handle = undefined;
     var positions: [slots]u32 = undefined;
@@ -2650,6 +2615,14 @@ test "nemochonk unified 24-slot batched decode matches serial decode across GDP,
             for (want_hidden, got_hidden[i * want_hidden.len ..][0..want_hidden.len]) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4);
         }
     }
+}
+
+test "nemochonk unified 24-slot batched decode matches serial decode across GDP, DSA, and MoE" {
+    try batchedDecodeMatchesSerial(24);
+}
+
+test "nemochonk unified 48-slot batched decode matches serial past 32 rows" {
+    try batchedDecodeMatchesSerial(48);
 }
 
 test "nemochonk MTP lanes past 8 (n=9) match independent drafts and validate lane contracts" {
@@ -2977,6 +2950,11 @@ test "nemochonk vision: Pixtral peak memory stays bounded as layers repeat" {
     var prev_cache: usize = 0;
     try mlx.check(mlx.mlx_set_cache_limit(&prev_cache, 0));
     defer _ = mlx.mlx_set_cache_limit(&prev_cache, prev_cache);
+    // Over its memory limit MLX waits for the GPU after each command buffer. Under it, up to ten run behind the encoder
+    // and hold their buffers, and the peak follows the GPU's pace.
+    var prev_limit: usize = 0;
+    try mlx.check(mlx.mlx_set_memory_limit(&prev_limit, 0));
+    defer _ = mlx.mlx_set_memory_limit(&prev_limit, prev_limit);
     var peaks: [2]usize = undefined;
     for ([_]usize{ 4, layers.len }, &peaks) |depth, *peak| {
         tower.layers = layers[0..depth];
@@ -3020,13 +2998,290 @@ test "nemochonk CUDA: dense SDPA rows stay aligned after a five-way DSA projecti
         const cfg: config.Config = .{ .num_attention_heads = @intCast(heads), .dsa_index_heads = @intCast(idx) };
         var picks = [_]?Array{ null, null };
         var parts: [2]Array = undefined;
-        const out = try @import("dsa.zig").forward(&sc, &cfg, .{ .mixer = .dsa, .dsa_sharing = .full }, &w, x, &test_cache.ops, &.{ left.handle(), right.handle() }, 0, &.{ 0, 0 }, &picks, &parts);
+        const out = try @import("dsa.zig").forward(&sc, &cfg, .{ .mixer = .dsa, .dsa_sharing = .full }, &w, x, &test_cache.ops, &.{ left.handle(), right.handle() }, 0, &.{ 0, 0 }, &picks, &parts, false);
         for ([_]Array{ left.layers[0].v, right.layers[0].v }) |v| {
             try mlx.check(mlx.mlx_array_eval(v));
             try testing.expectEqual(0, (mlx.mlx_array_strides(v)[2] * mlx.mlx_array_itemsize(v)) % 16);
         }
         try mlx.check(mlx.mlx_array_eval(out));
     }
+}
+
+const MockGroup = @import("../../sdk/bases/tp_test.zig").MockGroup;
+
+fn tensorPack(a: std.mem.Allocator, comptime format: plugin_mod.FixtureFormat) !conformance.Loaded {
+    return conformance.Loaded.open(testing.io, a, "nemochonk", &plugin_mod.table, try plugin_mod.fixtureWith(a, 1, format));
+}
+
+fn tensorLoad(pack: *const conformance.Loaded, ops: *const abi.DistOps, fused: ?[]const u8) !*plugin_mod.Model {
+    var res = Resident.adopt(try loadWeightsOpt(testing.io, testing.allocator, pack.staged.path, .{}));
+    defer res.deinit();
+    if (fused) |key| try res.weights.put(key, mlx.mlx_array_new_int(1));
+    if (config.of(&pack.parsed).vision) |v| {
+        const d: c_int = @intCast(v.hidden_size);
+        const h: c_int = @intCast(config.of(&pack.parsed).hidden_size);
+        const Key = struct { []const u8, []const c_int };
+        for ([_]Key{
+            .{ "vision_encoder.patch_conv.weight", &.{ d, 3, 1, 1 } },
+            .{ "vision_encoder.ln_pre.weight", &.{d} },
+            .{ "pre_mm_projector_norm.weight", &.{d} },
+            .{ "patch_merger.merging_layer.weight", &.{ d, 4 * d } },
+            .{ "vision_language_adapter.w_in.weight", &.{ h, d } },
+            .{ "vision_language_adapter.w_out.weight", &.{ h, h } },
+        }) |key| {
+            var x = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_ones(&x, key[1].ptr, key[1].len, .float32, pack.stream));
+            try res.weights.put(key[0], x);
+        }
+    }
+    var ctx: abi.LoadCtx = .{ .model_dir = .of(pack.staged.path), .dir = &pack.staged.dir, .parsed = &pack.parsed, .stream_kind = .cpu };
+    ctx.stream.ctx = pack.stream.ctx;
+    ctx.weights = &res.source();
+    ctx.dist = ops;
+    return plugin_mod.loadModel(&ctx);
+}
+
+fn expectContiguousRows(a: Array, s: mlx.mlx_stream) !void {
+    try mlx.check(mlx.mlx_array_eval(a));
+    const shape = mlx.getShape(a);
+    const strides = mlx.mlx_array_strides(a);
+    var stride: usize = 1;
+    var i = shape.len;
+    while (i > 0) {
+        i -= 1;
+        if (shape[i] > 1) try testing.expectEqual(stride, strides[i]);
+        stride *= @intCast(shape[i]);
+    }
+
+    // A row-contiguous read must reuse the cut's buffer.
+    var rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rows);
+    try mlx.check(mlx.mlx_contiguous(&rows, a, false, s));
+    try mlx.check(mlx.mlx_array_eval(rows));
+    const data = mlx.mlx_array_data_uint8(a) orelse return error.NoData;
+    try testing.expectEqual(data, mlx.mlx_array_data_uint8(rows) orelse return error.NoData);
+}
+
+test "nemochonk tensor: every weight slice matches the whole pack bit for bit at 2 and 4 ranks" {
+    try expectTensorSlices(.mxfp4);
+    try expectTensorSlices(.bf16_mxfp4);
+}
+
+fn expectTensorSlices(comptime format: plugin_mod.FixtureFormat) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try tensorPack(arena.allocator(), format);
+    defer pack.close();
+    const ref: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    const a = ref.w.blocks[0];
+    const b = ref.w.blocks[1];
+    const g = a.mixer.gdp;
+    const e = b.ffn.moe;
+    for ([_]u32{ 2, 4 }) |n| {
+        var group: MockGroup = undefined;
+        group.init(n, pack.stream);
+        defer group.deinit();
+        for (0..n) |r| {
+            const m = try tensorLoad(&pack, &group.distOps(@intCast(r)), null);
+            defer plugin_mod.table.unload(m);
+            var sc = Scope.init(testing.allocator, pack.stream);
+            defer sc.deinit();
+            const x = m.w.blocks[0];
+            const y = m.w.blocks[1];
+            const h = x.mixer.gdp;
+            const f = y.ffn.moe;
+            for ([_]Array{ f.w1.w, f.w1.s, f.w2.w, f.w2.s }) |bank|
+                try expectContiguousRows(bank, pack.stream);
+            // Linear.partial reads the stored [out, in] rows through the transpose.
+            for ([_]Array{ h.wo.w, y.mixer.dsa.wo.w, x.ffn.dense.w2.w, f.shared.?.w2.w }) |w|
+                try expectContiguousRows(try sc.transpose(w, &.{ 1, 0 }), pack.stream);
+            const widths = [_]c_int{ 128, 384, 192, 64, 4, 12 }; // q, k, v, gate, decay, beta
+            const Cut = struct { Array, Array, usize, []const c_int };
+            for ([_]Cut{
+                .{ a.ffn.dense.w1.w, x.ffn.dense.w1.w, 1, &.{} },                .{ a.ffn.dense.w2.w, x.ffn.dense.w2.w, 0, &.{} },
+                .{ e.shared.?.w1.w, f.shared.?.w1.w, 1, &.{} },                  .{ e.shared.?.w2.w, f.shared.?.w2.w, 0, &.{} },
+                .{ e.w1.w, f.w1.w, 1, &.{} },                                    .{ e.w1.s, f.w1.s, 1, &.{} },
+                .{ e.w2.w, f.w2.w, 2, &.{} },                                    .{ e.w2.s, f.w2.s, 2, &.{} },
+                .{ g.in_proj.w, h.in_proj.w, 1, &widths },                       .{ g.conv_w_f32, h.conv_w_f32, 0, widths[0..3] },
+                .{ g.exp_a, h.exp_a, 0, &.{} },                                  .{ g.dt_bias, h.dt_bias, 0, &.{} },
+                .{ g.o_norm_f32, h.o_norm_f32, 2, &.{} },                        .{ g.wo.w, h.wo.w, 0, &.{} },
+                .{ b.mixer.dsa.qkv_proj.w, y.mixer.dsa.qkv_proj.w, 1, &.{128} }, .{ b.mixer.dsa.wo.w, y.mixer.dsa.wo.w, 0, &.{} },
+                .{ ref.w.lm_head.w, m.w.lm_head.w, 0, &.{} },
+            }) |cut| {
+                const whole, const local, const axis, const parts = cut;
+                const end = mlx.getShape(whole)[axis];
+                var start: c_int = 0;
+                var slices: [7]Array = undefined;
+                const spans: []const c_int = if (parts.len == 0) &.{end} else parts;
+                for (spans, 0..) |width, i| {
+                    const len = @divExact(width, @as(c_int, @intCast(n)));
+                    const lo = start + len * @as(c_int, @intCast(r));
+                    slices[i] = try sc.slice(whole, axis, lo, lo + len);
+                    start += width;
+                }
+                if (start < end) slices[spans.len] = try sc.slice(whole, axis, start, end);
+                try @import("../../mlx/ops.zig").expectBitEqual(local, try sc.concat(slices[0 .. spans.len + @intFromBool(start < end)], @intCast(axis)));
+            }
+            try testing.expect((plugin_mod.table.dist orelse return error.MissingTensorSupport).supportsTensor(&pack.parsed, n));
+        }
+    }
+}
+
+fn tensorStep(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n: u32, comptime ids: []const u32) ![2][]f32 {
+    return tensorStepWith(a, pack, n, ids, .{});
+}
+
+fn tensorStepWith(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n: u32, comptime ids: []const u32, media: Array) ![2][]f32 {
+    try testing.expect(plugin_mod.table.dist != null);
+    const Step = struct {
+        fn run(group: *MockGroup, rank: u32, model: *plugin_mod.Model, alloc: std.mem.Allocator, rows: Array, result: *[2][]f32) void {
+            if (!group.enter(rank)) return;
+            defer group.leave(rank);
+            const saved = model.s;
+            model.s = mlx.mlx_default_cpu_stream_new();
+            defer model.s = saved;
+            defer _ = mlx.mlx_stream_free(model.s);
+            result[0] = stepOutputsWith(alloc, model, model.cfg.num_blocks, if (ids.len == 1) .decode else .prefill, ids, rows, &result[1]) catch return group.abort();
+        }
+    };
+    var group: MockGroup = undefined;
+    group.init(n, pack.stream);
+    defer group.deinit();
+    var models: [n]?*plugin_mod.Model = @splat(null);
+    defer for (models) |m| {
+        if (m) |ptr| plugin_mod.table.unload(ptr);
+    };
+    for (&models, 0..) |*m, r| m.* = try tensorLoad(pack, &group.distOps(@intCast(r)), null);
+    var outputs: [n][2][]f32 = undefined;
+    var threads: [n]std.Thread = undefined;
+    for (models, 0..) |m, r| {
+        threads[r] = std.Thread.spawn(.{}, Step.run, .{ &group, @as(u32, @intCast(r)), m.?, a, media, &outputs[r] }) catch |err| {
+            group.abort();
+            for (threads[0..r]) |th| th.join();
+            return err;
+        };
+    }
+    for (threads) |th| th.join();
+    try testing.expect(!group.aborted.load(.acquire));
+    try testing.expectEqual(5, group.collectives.load(.acquire));
+    for (outputs[0], 0..) |first, i| {
+        for (outputs[1..]) |out| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(first), std.mem.sliceAsBytes(out[i]));
+    }
+    return outputs[0];
+}
+
+test "nemochonk tensor: four ranks agree bit for bit and match one device" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try tensorPack(a, .mxfp4);
+    defer pack.close();
+    const ids = &[_]u32{ 3, 17, 5, 42, 9 };
+    var want: [2][]f32 = undefined;
+    want[0] = try stepOutputs(a, pack.model, config.of(&pack.parsed).num_blocks, .prefill, ids, &want[1]);
+    for (try tensorStep(a, &pack, 4, ids), want) |first, whole| {
+        const stats = try cosineAndMaxDiff(first, whole);
+        try testing.expect(stats.max_diff <= 1e-4 and stats.rel_l2 <= 1e-6);
+    }
+}
+
+test "nemochonk tensor: rank zero alone loads the image tower, and image rows give every rank one device's output" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try tensorPack(a, .mxfp4);
+    defer pack.close();
+    const ids = &[_]u32{ 3, 10, 10, 42, 9 };
+    const vision: config.VisionConfig = .{ .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .patch_size = 1 };
+    const whole: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    whole.cfg.vision = vision;
+    @constCast(config.of(&pack.parsed)).vision = vision;
+
+    var group: MockGroup = undefined;
+    group.init(2, pack.stream);
+    defer group.deinit();
+    for (0..2) |r| {
+        const m = try tensorLoad(&pack, &group.distOps(@intCast(r)), null);
+        defer plugin_mod.table.unload(m);
+        try testing.expectEqual(r == 0, m.vision != null);
+    }
+
+    var values: [2 * 64]f32 = undefined;
+    for (&values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.2 - 0.5;
+    const rows = mlx.mlx_array_new_data(&values, &.{ 1, 2, 64 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(rows);
+    var want: [2][]f32 = undefined;
+    want[0] = try stepOutputsWith(a, whole, whole.cfg.num_blocks, .prefill, ids, rows, &want[1]);
+    inline for (.{ 2, 4 }) |n| for (try tensorStepWith(a, &pack, n, ids, rows), want) |first, one| {
+        const stats = try cosineAndMaxDiff(first, one);
+        try testing.expect(stats.max_diff <= 1e-4 and stats.rel_l2 <= 1e-6);
+    };
+    const text = try stepOutputs(a, whole, whole.cfg.num_blocks, .prefill, ids, null);
+    try testing.expect((try cosineAndMaxDiff(text, want[0])).max_diff > 1e-2);
+}
+
+test "nemochonk tensor: BF16 decode rounds after summing 2 and 4 ranks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try tensorPack(a, .bf16_mxfp4);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    try testing.expectEqual(.bfloat16, m.w.act_dtype);
+    const ids = &@as([17]u32, @splat(3));
+    var want: []f32 = undefined;
+    _ = try stepOutputs(a, pack.model, m.cfg.num_blocks, .decode, ids[0..1], &want);
+    // The first causal row of a wide prompt keeps the single-device projection bytes.
+    var prompt: []f32 = undefined;
+    _ = try stepOutputs(a, pack.model, m.cfg.num_blocks, .prefill, ids, &prompt);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(prompt[0..want.len]), std.mem.sliceAsBytes(want));
+
+    inline for (.{ 1, 16 }) |rows| {
+        const pair = (try tensorStep(a, &pack, 2, ids[0..rows]))[1];
+        const quad = (try tensorStep(a, &pack, 4, ids[0..rows]))[1];
+        inline for (.{ pair, quad }, .{ 2, 4 }) |hidden, n| {
+            var equal: usize = 0;
+            var max_ulp: u32 = 0;
+            for (hidden[0..want.len], want) |x, y| {
+                const xb: i32 = @bitCast(x);
+                const yb: i32 = @bitCast(y);
+                try testing.expect((xb ^ yb) >= 0);
+                equal += @intFromBool(xb == yb);
+                max_ulp = @max(max_ulp, @abs((xb >> 16) - (yb >> 16)));
+            }
+            errdefer std.debug.print("{d} rows, {d} ranks: {d}/{d} equal, max {d} BF16 ulp\n", .{ rows, n, equal, want.len, max_ulp });
+            try testing.expect(equal * 4 >= want.len * 3);
+            try testing.expect(max_ulp <= 8);
+        }
+        // Changing only the rank count reorders F32 sums, including the routed experts.
+        var same: usize = 0;
+        for (pair, quad) |x, y| same += @intFromBool(x == y);
+        try testing.expect(same * 10 >= pair.len * 9);
+    }
+}
+
+test "nemochonk tensor: refuse uneven and fused cuts and keep experts dense under memory pressure" {
+    const dist = plugin_mod.table.dist orelse return error.MissingTensorSupport;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try tensorPack(arena.allocator(), .mxfp4);
+    defer pack.close();
+    for ([_]u32{ 1, 3, 9 }) |n| try testing.expect(!dist.supportsTensor(&pack.parsed, n));
+    try testing.expect(!dist.supportsPipeline(&pack.parsed, 2));
+    var group: MockGroup = undefined;
+    group.init(4, pack.stream);
+    defer group.deinit();
+    var ops = group.distOps(0);
+    ops.world_size = 3;
+    try testing.expectError(error.DistShardUneven, tensorLoad(&pack, &ops, null));
+    ops.world_size = 4;
+    for ([_][]const u8{ "layers.0.self_attn.wqkv_gate.weight", "layers.2.self_attn.qkv_proj.weight" }) |key|
+        try testing.expectError(error.DistFusedPackUnsupported, tensorLoad(&pack, &ops, key));
+    var ctx: abi.LoadCtx = .{ .model_dir = .{}, .dir = &pack.staged.dir, .parsed = &pack.parsed, .memory_bound = true };
+    try testing.expect(weights_mod.shouldCompact(&ctx, .bfloat16));
+    ctx.dist = &ops;
+    try testing.expect(!weights_mod.shouldCompact(&ctx, .bfloat16));
 }
 
 test "nemochonk CUDA: direct BF16 head matches F32 logits and declines matrix products" {
@@ -3072,5 +3327,99 @@ test "nemochonk CUDA: direct BF16 head matches F32 logits and declines matrix pr
                 try testing.expect(try project(&sc, x, try sc.transpose(wt, &.{ 1, 0 })) == null);
             }
         }
+    }
+}
+
+test "nemochonk capture_layers: returns post-block wide-residual readouts across eval boundaries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var pack = try conformance.Pack(plugin_mod).open(a);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+
+    try testing.expect(pack.parsed.caps.dflash_capture);
+    try testing.expect(pack.parsed.caps.dflash_policy);
+    try testing.expect(pack.parsed.caps.dflash_flat_verify);
+
+    const last_block: u32 = @intCast(m.cfg.num_blocks - 1);
+    const mid_block: u32 = last_block / 2;
+    const cap_ids = [_]u32{ 0, mid_block, last_block };
+    const toks = [_]u32{ 1, 5, 9, 12 };
+
+    // Run 1: eval_every = 2 (crosses eval boundaries while preserving captured tensors).
+    var cap_out = [_]abi.Array{ .{}, .{}, .{} };
+    var c1 = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c1.deinit();
+    var out1: abi.ForwardOut = .{ .captured = &cap_out };
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .last_row,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .slots = .of(&.{1}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{c1.handle()}),
+        .capture_layers = .of(&cap_ids),
+        .cache_ops = &test_cache.ops,
+        .eval_every = 2,
+    }, &out1).isOk());
+    defer {
+        if (out1.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out1.logits.ctx });
+    }
+
+    // Run 2: eval_every = 0 (single graph) must match Run 1 on both logits and captures.
+    var cap_ref = [_]abi.Array{ .{}, .{}, .{} };
+    var c2 = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c2.deinit();
+    var out2: abi.ForwardOut = .{ .captured = &cap_ref };
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .last_row,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .slots = .of(&.{2}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{c2.handle()}),
+        .capture_layers = .of(&cap_ids),
+        .cache_ops = &test_cache.ops,
+        .eval_every = 0,
+    }, &out2).isOk());
+    defer {
+        if (out2.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out2.logits.ctx });
+    }
+
+    for (cap_out, cap_ref) |got, ref| {
+        try testing.expect(got.ctx != null);
+        try testing.expect(ref.ctx != null);
+        const got_arr: Array = .{ .ctx = got.ctx };
+        try testing.expectEqualSlices(c_int, &.{ 1, @intCast(toks.len), @intCast(m.cfg.hidden_size) }, mlx.getShape(got_arr));
+        const got_f = try conformance.consumeF32(a, got);
+        const ref_f = try conformance.consumeF32(a, ref);
+        try testing.expectEqual(ref_f.len, got_f.len);
+        for (got_f, ref_f) |g, r| try testing.expectApproxEqAbs(r, g, 1e-4);
+    }
+
+    // Verify prompt_drops_logits (.none) skips logits allocation while still capturing layers.
+    var cap_none = [_]abi.Array{ .{}, .{}, .{} };
+    var c3 = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c3.deinit();
+    var out3: abi.ForwardOut = .{ .captured = &cap_none };
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .none,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .slots = .of(&.{3}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{c3.handle()}),
+        .capture_layers = .of(&cap_ids),
+        .cache_ops = &test_cache.ops,
+    }, &out3).isOk());
+    try testing.expect(out3.logits.ctx == null);
+    for (cap_none) |c| {
+        try testing.expect(c.ctx != null);
+        _ = mlx.mlx_array_free(.{ .ctx = c.ctx });
     }
 }

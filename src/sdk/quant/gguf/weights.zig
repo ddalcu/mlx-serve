@@ -14,6 +14,14 @@ const Arch = arch_mod.Arch;
 
 pub const WeightMap = std.StringHashMap(mlx.mlx_array);
 
+/// Transient load buffers at or above 64 MiB use `page_allocator` so `free` returns pages
+/// directly to the OS instead of retaining large slabs in the process allocator's freelist.
+const page_threshold: usize = 64 * 1024 * 1024;
+
+fn scratchAlloc(fallback: std.mem.Allocator, bytes: usize) std.mem.Allocator {
+    return if (bytes >= page_threshold) std.heap.page_allocator else fallback;
+}
+
 /// Fills `out` (keys owned by `allocator`, the contract of mlx-serve's Weights).
 pub fn load(allocator: std.mem.Allocator, f: *const gguf.File, out: *WeightMap, s: mlx.mlx_stream) !void {
     const arch = try Arch.read(f);
@@ -46,11 +54,12 @@ fn loadTensor(allocator: std.mem.Allocator, f: *const gguf.File, key: []const u8
     if (mapped.name.len == 0) return;
     var t = tensor;
     var m = mapped;
-    const uncached = try f.readUncached(allocator, key);
-    defer if (uncached) |r| allocator.free(r.buf);
+    const scratch = scratchAlloc(allocator, t.data.len);
+    const uncached = try f.readUncached(scratch, key);
+    defer if (uncached) |r| scratch.free(r.buf);
     if (uncached) |r| t.data = r.data;
-    const interleaved = if (m.transform == .interleave_gate_up) try interleaveGateUp(allocator, t) else null;
-    defer if (interleaved) |b| allocator.free(b);
+    const interleaved = if (m.transform == .interleave_gate_up) try interleaveGateUp(scratch, t) else null;
+    defer if (interleaved) |b| scratch.free(b);
     if (interleaved) |b| {
         t.data = b;
         m.transform = .none;
@@ -70,8 +79,9 @@ fn loadFused(allocator: std.mem.Allocator, f: *const gguf.File, key: []const u8,
     const blk = arch_mod.splitLayer(key, hp.base.n_layers) orelse return false;
     const pair = arch_mod.qwen4exp.fused(blk.leaf, hp) orelse return false;
     if (tensor.n_dims != 2 or tensor.dims[1] <= pair.a_rows) return error.BadShape;
-    const uncached = try f.readUncached(allocator, key);
-    defer if (uncached) |r| allocator.free(r.buf);
+    const scratch = scratchAlloc(allocator, tensor.data.len);
+    const uncached = try f.readUncached(scratch, key);
+    defer if (uncached) |r| scratch.free(r.buf);
     const data = if (uncached) |r| r.data else tensor.data;
     var whole = tensor;
     whole.data = data;
@@ -159,10 +169,12 @@ fn loadNvfp4(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapp
     if (mapped.transform != .none or !arch_mod.nvfp4Loads(mapped, t.n_dims)) return false;
     const in: usize = @intCast(t.dims[0]);
     const n_blocks: usize = @intCast(t.elems() / 64);
-    const w = try allocator.alloc(u32, n_blocks * 8);
-    defer allocator.free(w);
-    const sc = try allocator.alloc(u8, n_blocks * 4);
-    defer allocator.free(sc);
+    const w_alloc = scratchAlloc(allocator, n_blocks * 8 * @sizeOf(u32));
+    const w = try w_alloc.alloc(u32, n_blocks * 8);
+    defer w_alloc.free(w);
+    const sc_alloc = scratchAlloc(allocator, n_blocks * 4);
+    const sc = try sc_alloc.alloc(u8, n_blocks * 4);
+    defer sc_alloc.free(sc);
     const codes = std.mem.sliceAsBytes(w);
     for (0..n_blocks) |b| {
         const blk = t.data[b * 36 ..][0..36];
@@ -222,11 +234,13 @@ pub fn loadInklingDspark(allocator: std.mem.Allocator, f: *const gguf.File, hp: 
         // The trunk's own embed_norm, copied for llama.cpp's standalone drafter.
         if (std.mem.eql(u8, key, "token_embd_norm.weight")) continue;
         var t = e.value_ptr.*;
-        const uncached = try f.readUncached(allocator, key);
-        defer if (uncached) |r| allocator.free(r.buf);
+        const scratch = scratchAlloc(allocator, t.data.len);
+        const uncached = try f.readUncached(scratch, key);
+        defer if (uncached) |r| scratch.free(r.buf);
         if (uncached) |r| t.data = r.data;
-        const v = try floatValues(allocator, t);
-        defer allocator.free(v);
+        const val_alloc = scratchAlloc(allocator, @as(usize, @intCast(t.elems())) * @sizeOf(f32));
+        const v = try floatValues(val_alloc, t);
+        defer val_alloc.free(v);
         const cols: usize = @intCast(t.dims[0]);
         if (ink.Dspark.ctxMixRow(key, ds.layers)) |row| {
             if (v.len != taps) return error.BadShape;
@@ -249,8 +263,9 @@ pub fn loadInklingDspark(allocator: std.mem.Allocator, f: *const gguf.File, hp: 
         const rows = v.len / cols;
         if (rows > hp.vocab) return error.BadShape;
         const vocab: usize = hp.vocab;
-        const padded = try allocator.alloc(f32, vocab * cols);
-        defer allocator.free(padded);
+        const pad_alloc = scratchAlloc(allocator, vocab * cols * @sizeOf(f32));
+        const padded = try pad_alloc.alloc(f32, vocab * cols);
+        defer pad_alloc.free(padded);
         @memset(padded, 0);
         if (std.mem.endsWith(u8, name, "fold.weight")) {
             // `[vocab, rank]` as the drafter's `[rank, vocab]`.
@@ -547,11 +562,13 @@ fn requantHead(out: *WeightMap, name: []const u8, t: gguf.Tensor, bits: u32, s: 
 /// A small quantized tensor as bf16 (`[rows, in]`, an expert bank `[experts, rows, in]`), through the reference dequant.
 fn dequantized(allocator: std.mem.Allocator, t: gguf.Tensor) !mlx.mlx_array {
     const n: usize = @intCast(t.elems());
-    const f = try allocator.alloc(f32, n);
-    defer allocator.free(f);
+    const f_alloc = scratchAlloc(allocator, n * @sizeOf(f32));
+    const f = try f_alloc.alloc(f32, n);
+    defer f_alloc.free(f);
     try @import("quants.zig").dequantize(t.ty, t.data, f);
-    const h = try allocator.alloc(u16, n);
-    defer allocator.free(h);
+    const h_alloc = scratchAlloc(allocator, n * @sizeOf(u16));
+    const h = try h_alloc.alloc(u16, n);
+    defer h_alloc.free(h);
     affine.bf16Slice(f, h);
     var shape: [4]c_int = undefined;
     for (0..t.n_dims) |i| shape[i] = @intCast(t.dims[t.n_dims - 1 - i]);
@@ -650,15 +667,18 @@ fn loadAffine(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Map
     const in: usize = @intCast(t.dims[0]);
     const rows: usize = @intCast(t.elems() / t.dims[0]);
     const row_bytes = in / t.ty.blockElems() * t.ty.blockBytes();
+    const w_len = rows * in * bits / 32;
+    const g_len = rows * in / affine.groupOf(t.ty);
+    const u_alloc = scratchAlloc(allocator, t.data.len);
     var src = t.data;
     var untiled: []u8 = &.{};
-    defer allocator.free(untiled);
+    defer u_alloc.free(untiled);
     switch (mapped.transform) {
         .none => {},
         .untile_rows => |u| {
             // Rows are whole blocks, so moving a row moves its bytes and nothing else.
             if (t.n_dims != 2 or u.start + hp.nv * u.unit != rows) return error.BadShape;
-            untiled = try allocator.alloc(u8, t.data.len);
+            untiled = try u_alloc.alloc(u8, t.data.len);
             untile(untiled, t.data, u.start * row_bytes, u.unit * row_bytes, hp);
             src = untiled;
         },
@@ -666,6 +686,14 @@ fn loadAffine(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Map
         .tiled_input => if (t.n_dims != 2 or hp.dv % affine.groupOf(t.ty) != 0 or in != hp.nv * hp.dv) return false,
         else => return false,
     }
+    const w_alloc = scratchAlloc(allocator, w_len * @sizeOf(u32));
+    const words = try w_alloc.alloc(u32, w_len);
+    defer w_alloc.free(words);
+    const g_alloc = scratchAlloc(allocator, g_len * @sizeOf(u16));
+    const scales = try g_alloc.alloc(u16, g_len);
+    defer g_alloc.free(scales);
+    const biases = try g_alloc.alloc(u16, g_len);
+    defer g_alloc.free(biases);
     const job: AffineJob = .{
         .ty = t.ty,
         .bits = bits,
@@ -674,13 +702,10 @@ fn loadAffine(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Map
         .src = src,
         .tiled = mapped.transform == .tiled_input,
         .hp = hp,
-        .w = try allocator.alloc(u32, rows * in * bits / 32),
-        .sc = try allocator.alloc(u16, rows * in / affine.groupOf(t.ty)),
-        .bi = try allocator.alloc(u16, rows * in / affine.groupOf(t.ty)),
+        .w = words,
+        .sc = scales,
+        .bi = biases,
     };
-    defer allocator.free(job.w);
-    defer allocator.free(job.sc);
-    defer allocator.free(job.bi);
     // Large tensors (expert banks) decode on several threads, rows split evenly.
     const n_threads: usize = if (rows * in < 1 << 22) 1 else @min(16, std.Thread.getCpuCount() catch 1);
     var threads: [16]?std.Thread = @splat(null);
@@ -718,10 +743,12 @@ fn loadMxfp4(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.Mapp
     if (t.ty != .mxfp4 or mapped.transform != .none or !std.mem.endsWith(u8, mapped.name, ".weight") or t.n_dims < 2 or t.n_dims > 3) return false;
     const in: usize = @intCast(t.dims[0]);
     const n_blocks: usize = @intCast(t.elems() / 32);
-    const w = try allocator.alloc(u32, n_blocks * 4);
-    defer allocator.free(w);
-    const sc = try allocator.alloc(u8, n_blocks);
-    defer allocator.free(sc);
+    const w_alloc = scratchAlloc(allocator, n_blocks * 4 * @sizeOf(u32));
+    const w = try w_alloc.alloc(u32, n_blocks * 4);
+    defer w_alloc.free(w);
+    const sc_alloc = scratchAlloc(allocator, n_blocks);
+    const sc = try sc_alloc.alloc(u8, n_blocks);
+    defer sc_alloc.free(sc);
     const codes = std.mem.sliceAsBytes(w);
     affine.repackMxfp4(t.data[0 .. n_blocks * 17], codes, sc);
     var shape: [3]c_int = undefined;
@@ -848,8 +875,9 @@ fn loadQuantized(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.
                 const at = std.mem.indexOf(u8, mapped.name, ".gate_proj.") orelse return error.UnsupportedTensor;
                 if (rows % 2 != 0) return error.BadShape;
                 const half = rows / 2;
-                const tmp = try allocator.alloc(u8, experts * half * rb);
-                defer allocator.free(tmp);
+                const tmp_alloc = scratchAlloc(allocator, experts * half * rb);
+                const tmp = try tmp_alloc.alloc(u8, experts * half * rb);
+                defer tmp_alloc.free(tmp);
                 for (0..2) |k| {
                     for (0..experts) |e| @memcpy(tmp[e * half * rb ..][0 .. half * rb], t.data[(e * rows + k * half) * rb ..][0 .. half * rb]);
                     var name_buf: [160]u8 = undefined;
@@ -873,8 +901,9 @@ fn loadQuantized(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.
         if (rows != 2 * nv) return error.BadShape;
         const marker = ".in_proj_ba.";
         const at = std.mem.indexOf(u8, mapped.name, marker) orelse return error.UnsupportedTensor;
-        const tmp = try allocator.alloc(u8, nv * row_bytes);
-        defer allocator.free(tmp);
+        const tmp_alloc = scratchAlloc(allocator, nv * row_bytes);
+        const tmp = try tmp_alloc.alloc(u8, nv * row_bytes);
+        defer tmp_alloc.free(tmp);
         for ([_][]const u8{ ".in_proj_b.", ".in_proj_a." }, 0..) |half_name, half| {
             for (0..g.nk) |k| for (0..g.r) |j| {
                 const src = (k * 2 * g.r + half * g.r + j) * row_bytes;
@@ -898,14 +927,16 @@ fn loadQuantized(allocator: std.mem.Allocator, t: gguf.Tensor, mapped: arch_mod.
         .untile_rows => |u| blk: {
             // Rows are whole blocks, so moving a row moves its bytes and nothing else.
             if (u.start + hp.nv * u.unit != rows) return error.BadShape;
-            const tmp = try allocator.alloc(u8, t.data.len);
-            defer allocator.free(tmp);
+            const tmp_alloc = scratchAlloc(allocator, t.data.len);
+            const tmp = try tmp_alloc.alloc(u8, t.data.len);
+            defer tmp_alloc.free(tmp);
             untile(tmp, t.data, u.start * row_bytes, u.unit * row_bytes, hp);
             break :blk try packedRows(allocator, t.ty, tmp, &shape, s);
         },
         .rope_rows => |hd| blk: {
-            const tmp = try allocator.alloc(u8, t.data.len);
-            defer allocator.free(tmp);
+            const tmp_alloc = scratchAlloc(allocator, t.data.len);
+            const tmp = try tmp_alloc.alloc(u8, t.data.len);
+            defer tmp_alloc.free(tmp);
             try unpermuteRope(tmp, t.data, row_bytes, hd);
             break :blk try packedRows(allocator, t.ty, tmp, &shape, s);
         },
@@ -940,8 +971,10 @@ fn packedRows(allocator: std.mem.Allocator, ty: @import("quants.zig").GgmlType, 
     const in = row_bytes / ty.blockBytes() * ty.blockElems();
     if (!kernels.isSplit(ty, in)) return mlx.mlx_array_new_data(bytes.ptr, shape.ptr, @intCast(shape.len), .uint8);
     const rows = bytes.len / row_bytes;
-    const tmp = try allocator.alloc(u8, rows * kernels.rowBytes(ty, in));
-    defer allocator.free(tmp);
+    const tmp_bytes = rows * kernels.rowBytes(ty, in);
+    const tmp_alloc = scratchAlloc(allocator, tmp_bytes);
+    const tmp = try tmp_alloc.alloc(u8, tmp_bytes);
+    defer tmp_alloc.free(tmp);
     kernels.packRows(ty, in, tmp, bytes);
     var padded: [3]c_int = undefined;
     @memcpy(padded[0..shape.len], shape);
@@ -993,8 +1026,9 @@ fn loadFloat(allocator: std.mem.Allocator, t: gguf.Tensor, transform: arch_mod.T
         },
         .minus_one, .neg_log => blk: {
             if (t.ty != .f32) return error.UnsupportedTensor;
-            const tmp = try allocator.alloc(f32, t.elems());
-            defer allocator.free(tmp);
+            const tmp_alloc = scratchAlloc(allocator, t.data.len);
+            const tmp = try tmp_alloc.alloc(f32, t.elems());
+            defer tmp_alloc.free(tmp);
             for (tmp, std.mem.bytesAsSlice(f32, t.data)) |*o, v| o.* = if (transform == .neg_log) @log(-v) else v - 1;
             const flat = [_]c_int{@intCast(t.elems())};
             break :blk mlx.mlx_array_new_data(tmp.ptr, if (transform == .neg_log) &flat else shape.ptr, if (transform == .neg_log) 1 else @intCast(shape.len), dtype);
@@ -1002,8 +1036,9 @@ fn loadFloat(allocator: std.mem.Allocator, t: gguf.Tensor, transform: arch_mod.T
         .flatten => mlx.mlx_array_new_data(t.data.ptr, &[_]c_int{@intCast(t.elems())}, 1, dtype),
         .rope_rows => |hd| blk: {
             if (t.n_dims != 2) return error.BadShape;
-            const tmp = try allocator.alignedAlloc(u8, .@"4", t.data.len);
-            defer allocator.free(tmp);
+            const tmp_alloc = scratchAlloc(allocator, t.data.len);
+            const tmp = try tmp_alloc.alignedAlloc(u8, .@"4", t.data.len);
+            defer tmp_alloc.free(tmp);
             try unpermuteRope(tmp, t.data, t.data.len / @as(usize, @intCast(t.dims[1])), hd);
             break :blk mlx.mlx_array_new_data(tmp.ptr, shape.ptr, @intCast(shape.len), dtype);
         },
@@ -1013,8 +1048,9 @@ fn loadFloat(allocator: std.mem.Allocator, t: gguf.Tensor, transform: arch_mod.T
             if (t.n_dims != 2) return error.BadShape;
             const cols: usize = @intCast(t.dims[0]);
             const rows: usize = @intCast(t.dims[1]);
-            const tmp = try allocator.alignedAlloc(u8, .@"4", t.data.len);
-            defer allocator.free(tmp);
+            const tmp_alloc = scratchAlloc(allocator, t.data.len);
+            const tmp = try tmp_alloc.alignedAlloc(u8, .@"4", t.data.len);
+            defer tmp_alloc.free(tmp);
             for (0..rows) |r| for (0..cols) |c| {
                 const k = if (transform == .static_conv) cols - 1 - c else c;
                 @memcpy(tmp[(k * rows + r) * elem ..][0..elem], t.data[(r * cols + c) * elem ..][0..elem]);
@@ -1023,8 +1059,9 @@ fn loadFloat(allocator: std.mem.Allocator, t: gguf.Tensor, transform: arch_mod.T
         },
         // Un-tiling only moves bytes, so it works the same on any float type.
         .untile_rows, .untile_vec, .a_log, .conv1d, .tiled_input => blk: {
-            const tmp = try allocator.alignedAlloc(u8, .@"4", t.data.len);
-            defer allocator.free(tmp);
+            const tmp_alloc = scratchAlloc(allocator, t.data.len);
+            const tmp = try tmp_alloc.alignedAlloc(u8, .@"4", t.data.len);
+            defer tmp_alloc.free(tmp);
             const row: usize = if (t.n_dims == 2) @intCast(t.dims[0]) else 1;
             switch (transform) {
                 .untile_rows => |u| {
@@ -1710,5 +1747,104 @@ test "real model loads into a weight map (a real GGUF, env-gated)" {
             try std.testing.expectEqual(@as(c_int, @intCast(hp.n_experts)), mlx.getShape(map.get("model.language_model.layers.0.mlp.experts.gate_up_proj.weight").?)[0]);
             try std.testing.expectEqualSlices(c_int, &.{@intCast(hp.n_experts)}, mlx.getShape(map.get("model.language_model.layers.0.mlp.experts.down_proj.expert_scale").?));
         },
+    }
+}
+
+test "scratchAlloc routes >= 64 MiB transient buffers to page_allocator and keeps small ones on fallback" {
+    const Counting = struct {
+        backing: std.mem.Allocator,
+        max_alloc: usize = 0,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.max_alloc = @max(self.max_alloc, len);
+            return self.backing.vtable.alloc(self.backing.ptr, len, alignment, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.vtable.resize(self.backing.ptr, memory, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.vtable.remap(self.backing.ptr, memory, alignment, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.vtable.free(self.backing.ptr, memory, alignment, ret_addr);
+        }
+    };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    // Bar: threshold boundary selects page_allocator at >= 64 MiB and fallback below.
+    {
+        var cnt: Counting = .{ .backing = std.testing.allocator };
+        const a = cnt.allocator();
+        try std.testing.expect(scratchAlloc(a, page_threshold - 1).vtable == a.vtable);
+        try std.testing.expect(scratchAlloc(a, page_threshold).vtable == std.heap.page_allocator.vtable);
+    }
+    // Bar: >= 64 MiB Q4_K words buffer bypasses fallback while its smaller 8 MiB scales/biases stay on fallback.
+    {
+        var cnt: Counting = .{ .backing = std.testing.allocator };
+        const a = cnt.allocator();
+        const rows: usize = 32768;
+        const in: usize = 4096;
+        const raw = try std.heap.page_allocator.alloc(u8, rows * (in / 256) * 144);
+        defer std.heap.page_allocator.free(raw);
+        @memset(raw, 0);
+        const t: gguf.Tensor = .{ .dims = .{ in, rows, 1, 1 }, .n_dims = 2, .ty = .q4_k, .data = raw };
+        var map: WeightMap = .init(a);
+        defer {
+            var it = map.iterator();
+            while (it.next()) |e| {
+                a.free(e.key_ptr.*);
+                _ = mlx.mlx_array_free(e.value_ptr.*);
+            }
+            map.deinit();
+        }
+        const ok = try loadAffine(a, t, .{ .name = "model.embed_tokens.weight", .transform = .none }, std.mem.zeroes(qwen35.Hparams), &map, null);
+        try std.testing.expect(ok);
+        try std.testing.expect(cnt.max_alloc < page_threshold);
+        try std.testing.expect(cnt.max_alloc >= rows * in / affine.groupOf(.q4_k) * @sizeOf(u16));
+    }
+    // Bar: < 64 MiB Q4_K transcode keeps its words buffer on the fallback allocator.
+    {
+        var cnt: Counting = .{ .backing = std.testing.allocator };
+        const a = cnt.allocator();
+        const rows: usize = 8;
+        const in: usize = 256;
+        const raw = try std.testing.allocator.alloc(u8, rows * 144);
+        defer std.testing.allocator.free(raw);
+        @memset(raw, 0);
+        const t: gguf.Tensor = .{ .dims = .{ in, rows, 1, 1 }, .n_dims = 2, .ty = .q4_k, .data = raw };
+        var map: WeightMap = .init(a);
+        defer {
+            var it = map.iterator();
+            while (it.next()) |e| {
+                a.free(e.key_ptr.*);
+                _ = mlx.mlx_array_free(e.value_ptr.*);
+            }
+            map.deinit();
+        }
+        const ok = try loadAffine(a, t, .{ .name = "model.small.weight", .transform = .none }, std.mem.zeroes(qwen35.Hparams), &map, null);
+        try std.testing.expect(ok);
+        try std.testing.expect(cnt.max_alloc >= rows * in * 4 / 8);
+    }
+    // Bar: >= 64 MiB split-row repacking in packedRows bypasses the fallback allocator.
+    {
+        var cnt: Counting = .{ .backing = std.testing.allocator };
+        const a = cnt.allocator();
+        const rows: usize = 21000;
+        const in: usize = 4096;
+        try std.testing.expect(kernels.isSplit(.q6_k, in));
+        const row_bytes = (in / 256) * 210;
+        const raw = try std.heap.page_allocator.alloc(u8, rows * row_bytes);
+        defer std.heap.page_allocator.free(raw);
+        @memset(raw, 0);
+        const shape = [_]c_int{ @intCast(rows), @intCast(row_bytes) };
+        const arr = try packedRows(a, .q6_k, raw, &shape, s);
+        defer _ = mlx.mlx_array_free(arr);
+        try std.testing.expectEqual(@as(usize, 0), cnt.max_alloc);
     }
 }

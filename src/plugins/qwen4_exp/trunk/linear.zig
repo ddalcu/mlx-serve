@@ -11,6 +11,7 @@ const fp8_rows = @import("../../../sdk/quant/fp8_rows.zig");
 const mlx_gguf = @import("../../../sdk/quant/gguf/root.zig");
 const decode_attn_quant = @import("../../../sdk/blocks/attention/decode_attn_quant.zig");
 const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
+const lora = @import("../../../sdk/weights/lora.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const ForwardCtx = @import("../../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const DenseMlpWeights = @import("../../../sdk/blocks/mlp/dense.zig").DenseMlpWeights;
@@ -49,15 +50,18 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
 
 /// The logits projection: a dense bf16 head is `[vocab, hidden]`, projected through a transposed view.
 pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
-    if (self.outsideLinear(self.lm_head_w)) |ext| return ext.matmul(x, self.s);
-    if (self.lm_head_s.ctx == null) {
+    const y = if (self.outsideLinear(self.lm_head_w)) |ext|
+        try ext.matmul(x, self.s)
+    else if (self.lm_head_s.ctx == null) blk: {
         const wt = try transposeBf16Weight(self.lm_head_w, self.s);
         defer _ = mlx.mlx_array_free(wt);
         var result = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_matmul(&result, x, wt, self.s));
-        return result;
-    }
-    return self.qmatmul(x, self.lm_head_w, self.lm_head_s, self.lm_head_b);
+        break :blk result;
+    } else try self.qmatmul(x, self.lm_head_w, self.lm_head_s, self.lm_head_b);
+    if (self.lm_head_lora.at.ctx == null) return y;
+    defer _ = mlx.mlx_array_free(y);
+    return lora.addTo(y, x, &.{self.lm_head_lora}, self.s);
 }
 
 /// Per-weight (bits, group_size, mode), cached by the scales array; `in_dim` pins an override's geometry.
@@ -99,7 +103,13 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
     if (virtual_rows == 1 and self.outsideLinear(if (lm_head) self.lm_head_w else w) == null) {
         const qp = self.quantParamsHinted(w, sc, lastDim(x));
         if (qp.mode == .affine) {
-            if (try msvQmvRows(self.s, x, w, sc, bi, qp.bits, qp.group_size)) |y| return y;
+            if (try msvQmvRows(self.s, x, w, sc, bi, qp.bits, qp.group_size)) |y| {
+                if (lm_head and self.lm_head_lora.at.ctx != null) {
+                    defer _ = mlx.mlx_array_free(y);
+                    return lora.addTo(y, x, &.{self.lm_head_lora}, self.s);
+                }
+                return y;
+            }
         }
     }
     return if (lm_head) self.lmHeadProject(x) else self.qmatmul(x, w, sc, bi);

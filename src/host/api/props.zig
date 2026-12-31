@@ -9,6 +9,8 @@ const model_mod = @import("../../sdk/config/model.zig");
 const scheduler_mod = @import("../gpu_thread/scheduler.zig");
 const mlx_engine = @import("../engines/mlx.zig");
 const model_registry_mod = @import("../registry/registry.zig");
+const cpu_state = @import("../registry/cpu_state.zig");
+const served_mod = @import("../engines/served.zig");
 const metrics = @import("../status.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const build_options = @import("build_options");
@@ -177,11 +179,15 @@ fn embeddedEngineSettings(st: PropsSettings, engine: PropsEngine, engine_mtp: bo
 
 fn propsSettingsFor(io: std.Io, lm: *LoadedModel) PropsSettings {
     const engine: PropsEngine = if (lm.engine) |e| e.kind else .mlx;
-    // The Neural Engine drafts with a DFlash drafter, not an MTP head.
-    const engine_mtp = if (lm.engine) |e| e.kind != .ane and e.caps().drafts else false;
+    // The Neural Engine and Splash draft with DFlash, not an MTP head.
+    const engine_mtp = if (lm.engine) |e| e.kind != .ane and e.kind != .splash and e.caps().drafts else false;
     const gen = sampling.requestProfile(io, lm);
     var out = embeddedEngineSettings(mlxPropsSettingsWithProfile(lm, gen), engine, engine_mtp);
     if (engine == .ane) out.kv_quant = "off";
+    if (engine == .splash) {
+        out.drafter = "dflash";
+        out.kv_quant = served_mod.splashKvName(lm.config.?.kv_quant_override);
+    }
     return out;
 }
 
@@ -258,7 +264,7 @@ pub fn mlxPropsSettingsWithProfile(lm: *LoadedModel, gen: generation_settings.Pr
     const mp = mlx_engine.modelProps(lm);
     var out = noModelPropsSettings(gen);
     out.engine = "mlx";
-    out.kv_quant = if (engineIs(lm, .llama)) @tagName(http_server.llama_settings.kv_quant) else if (kv.isQuant()) (if (kv.bits == 4) "4" else "8") else "off";
+    out.kv_quant = if (engineIs(lm, .llama)) @tagName(http_server.llama_settings.kv_quant) else kv.wireName();
     out.decode_attn_quant = mp.decode_attn_quant;
     out.mtp_loaded = mp.mtp_loaded;
     out.mtp_default_on = defaultEnableMtp(lm.mtp != null, dsv4DraftStages(lm));
@@ -389,6 +395,11 @@ pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8
     return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"alpha\":{d:.4}}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], a.alpha });
 }
 
+fn propsSafeContext(lm: *const LoadedModel, config: *const model_mod.ModelConfig, ctx_len: u32) u32 {
+    if (lm.servesGguf()) return ctx_len;
+    return computeMaxSafeContext(config);
+}
+
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
     const ctx_len = getEffectiveContextLength(config);
@@ -397,7 +408,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     } else try std.fmt.allocPrint(allocator, "0", .{});
     defer allocator.free(ctx_str);
 
-    const safe_ctx = computeMaxSafeContext(config);
+    const safe_ctx = propsSafeContext(lm, config, ctx_len);
 
     // Query memory usage: mlx's allocator counters, or a GGUF engine's own figure.
     var active_mem: usize = 0;
@@ -755,6 +766,26 @@ test "embeddedEngineSettings: an engine-backed model reports only the levers its
     try testing.expectEqual(@as(f32, 0.5), embeddedEngineSettings(base, .mlx, false).prefill_decode_share);
 }
 
+test "/props: Splash reports the active KV format" {
+    const a = testing.allocator;
+    const KV = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
+    const fake = @import("../../testing/fake_engine.zig").own_thread;
+    var config: model_mod.ModelConfig = .{ .model_type = "qwen4_moe" };
+    var lm = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "", .state = .ready, .config = &config, .refcount = std.atomic.Value(u32).init(0) });
+    var gauges: served_mod.Gauges = .{};
+    const splash = try served_mod.Served.openTable(a, .splash, &fake, .{ .model_dir = lm.path }, &lm.load_progress, &gauges, null);
+    defer splash.close();
+    lm.engine = splash;
+    for ([_]?KV{ null, KV.dense, KV.affine(4), KV.affine(8), KV.symI8() }, [_][]const u8{ "8", "off", "4", "8", "8" }) |kv, expected| {
+        config.kv_quant_override = kv;
+        const frag = try settingsPropsJson(a, propsSettingsFor(testing.io, &lm));
+        defer a.free(frag);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, frag[",\"settings\":".len..], .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(expected, parsed.value.object.get("kv_quant").?.string);
+    }
+}
+
 test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
     const none = try ngramWarmPropsJson(testing.allocator, 0, 0, 0);
     defer testing.allocator.free(none);
@@ -975,4 +1006,16 @@ test "mlxPropsSettingsWithProfile overrides no-model defaults with loaded model 
     try testing.expectApproxEqAbs(@as(f32, 0.5), loaded.sampling_defaults.thinking_temperature.?, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 0.85), loaded.sampling_defaults.top_p.?, 1e-4);
     try testing.expectEqual(@as(?u32, 30), loaded.sampling_defaults.top_k);
+}
+
+test "/props: a GGUF's safe context is the window llama.cpp opened, not MLX's KV estimate off a header without head_dim" {
+    // Bar: heads known, head_dim 0 (Gemma 4) made MLX's estimate fall back to 1024.
+    const a = testing.allocator;
+    var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 8192);
+    defer cpu_state.freeCpuState(a, &stub);
+    stub.config.num_attention_heads = 8;
+    var served: served_mod.Served = undefined;
+    served.kind = .llama;
+    const lm = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .config = stub.config, .engine = &served, .refcount = std.atomic.Value(u32).init(0) });
+    try testing.expectEqual(@as(u32, 8192), propsSafeContext(&lm, stub.config, 8192));
 }

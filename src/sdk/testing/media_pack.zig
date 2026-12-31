@@ -132,6 +132,35 @@ pub fn MediaPack(comptime M: type) type {
             return self.runWithProgress(body, inputs, &progress);
         }
 
+        /// The client leaves `polls` boundary checks after `stage` is first reported ("" is the report that opens the
+        /// response): the job must end as its leaving, having reported nothing past `stage`.
+        pub fn expectLeaves(self: *@This(), body: []const u8, inputs: []const media_abi.Str, stage: []const u8, polls: u32) !void {
+            const Client = struct {
+                stage: []const u8,
+                polls: u32,
+                seen: bool = false,
+                gone: bool = false,
+                reports_after: u32 = 0,
+                fn report(ctx: ?*anyopaque, name: media_abi.Str, _: u32, _: u32) callconv(.c) void {
+                    const c: *@This() = @ptrCast(@alignCast(ctx.?));
+                    if (c.seen) c.reports_after += 1;
+                    if (std.mem.eql(u8, name.slice(), c.stage)) c.seen = true;
+                }
+                fn boundary(ctx: ?*anyopaque) callconv(.c) bool {
+                    const c: *@This() = @ptrCast(@alignCast(ctx.?));
+                    if (!c.seen or c.gone) return c.gone;
+                    if (c.polls == 0) c.gone = true else c.polls -= 1;
+                    return c.gone;
+                }
+            };
+            var client: Client = .{ .stage = stage, .polls = polls };
+            const progress: media_abi.Progress = .{ .ctx = &client, .report = Client.report, .boundary = Client.boundary };
+            const outcome = try self.runWithProgress(body, inputs, &progress);
+            try testing.expect(outcome == .refused);
+            try testing.expectEqualStrings("the client left", outcome.refused.why.slice());
+            try testing.expectEqual(0, client.reports_after);
+        }
+
         /// Opt-in per-step preview contract: enabled produces valid JPEGs on every Generating step; disabled emits none.
         pub fn expectLivePreview(self: *@This(), body: []const u8) !void {
             var cap_on = PreviewCapture{ .a = testing.allocator };
@@ -150,11 +179,19 @@ pub fn MediaPack(comptime M: type) type {
             try testing.expectEqual(cap_on.count, cap_off.plain_count);
         }
 
-        fn runWithProgress(self: *@This(), body: []const u8, inputs: []const media_abi.Str, progress: *const media_abi.Progress) !Outcome {
+        pub fn runWithProgress(self: *@This(), body: []const u8, inputs: []const media_abi.Str, progress: *const media_abi.Progress) !Outcome {
             const dir = self.mem.packDir();
-            const req: media_abi.Request = .{ .body = .of(body), .inputs = .{ .ptr = inputs.ptr, .len = inputs.len }, .dir = &dir };
+            var message: [256]u8 = undefined;
+            var len: usize = 0;
+            const req: media_abi.Request = .{
+                .body = .of(body),
+                .inputs = .{ .ptr = inputs.ptr, .len = inputs.len },
+                .dir = &dir,
+                .message = .{ .ptr = &message, .cap = message.len, .len = &len },
+            };
             const v = M.table.step(self.engine, &req, progress);
             if (!v.isOk()) return .{ .refused = v };
+            try testing.expectEqualStrings("", message[0..len]);
             var out: media_abi.Str = .{};
             const e = M.table.encode(self.engine, &out);
             if (!e.isOk()) return .{ .refused = e };

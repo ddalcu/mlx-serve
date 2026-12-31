@@ -27,8 +27,10 @@ const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMembe
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const qwen4 = @import("plugin.zig");
 const streamed = @import("../../sdk/weights/streamed.zig");
+const routed = @import("../../sdk/weights/routed.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const fixture = @import("fixture.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
 
 const testing = std.testing;
@@ -47,10 +49,19 @@ const Pair = struct {
     }
 
     fn openWith(precision: fixture.Precision, seed: u64, opts: fixture.Opts) !*Pair {
-        return openStreamed(precision, seed, opts, null);
+        return openInner(precision, seed, opts, null, null);
+    }
+
+    /// `openWith`, under the launch's `--lora` = `adapter_dir`.
+    fn openAdapted(precision: fixture.Precision, seed: u64, adapter_dir: []const u8) !*Pair {
+        return openInner(precision, seed, .{}, adapter_dir, null);
     }
 
     fn openStreamed(precision: fixture.Precision, seed: u64, opts: fixture.Opts, stream_setting: ?streamed.Setting) !*Pair {
+        return openInner(precision, seed, opts, null, stream_setting);
+    }
+
+    fn openInner(precision: fixture.Precision, seed: u64, opts: fixture.Opts, adapter: ?[]const u8, stream_setting: ?streamed.Setting) !*Pair {
         const a = testing.allocator;
         const io = testing.io;
         var arena = std.heap.ArenaAllocator.init(a);
@@ -65,6 +76,7 @@ const Pair = struct {
         p.scfg = try model.parseConfig(io, a, p.dir());
         if (p.scfg.plugin == null) return error.NotServed;
         errdefer p.scfg.deinit(a);
+        if (adapter) |ad| lora.setLaunch(p.dir(), .{ .path = ad }, &.{});
         p.scfg.stream_experts_override = stream_setting;
         p.served = try driver.load(io, a, &p.scfg, p.dir(), mlx.gpuStream());
         errdefer p.served.deinit();
@@ -731,8 +743,8 @@ test "qwen4_exp glp: a vector at alpha 0 is the stock model bit for bit, every l
     defer armed.deinit(x);
     armed.ctx.glp = true;
     const ids = [_]i32{ 3, 17, 42, 99, 7, 50 };
-    var s_cap: [8]Array = undefined;
-    var a_cap: [8]Array = undefined;
+    var s_cap: [8]Array = @splat(.{ .ctx = null });
+    var a_cap: [8]Array = @splat(.{ .ctx = null });
     defer freeCaps(s_cap[0..n]);
     defer freeCaps(a_cap[0..n]);
     var stock_run: Run = .{};
@@ -1187,6 +1199,234 @@ test "qwen4_exp served: a quantized pack with dense BF16 attention loads and dec
     for (run.tokens) |t| try testing.expect(t < fixture.vocab);
 }
 
+test "qwen4_exp served: --lora on lm_head — a zero B keeps every logit, a real delta is scale*(x.A).B, and the verify and draft paths read it" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    defer lora.setLaunch("", null, &.{});
+
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const adapter_dir = dirbuf[0..try adir.dir.realPath(testing.io, &dirbuf)];
+
+    // Bare logits; the pack declares the arm.
+    var bare: std.ArrayList(f32) = .empty;
+    defer bare.deinit(a);
+    {
+        const p = try Pair.open(.q4, 43);
+        defer p.close();
+        try testing.expect(p.scfg.plugin.?.parsed.caps.lora);
+        try testing.expectEqual(@as(u32, 64), p.scfg.hidden_size);
+        try testing.expectEqual(@as(u32, 128), p.scfg.vocab_size);
+        try lmHeadLogits(p, &bare);
+    }
+
+    // B = 0: attaches and adds exactly nothing.
+    try writeAdapter(adir.dir, adapter_dir, "lm_head", 64, 128, true);
+    var zero: std.ArrayList(f32) = .empty;
+    defer zero.deinit(a);
+    {
+        const p = try Pair.openAdapted(.q4, 43, adapter_dir);
+        defer p.close();
+        try lmHeadLogits(p, &zero);
+    }
+    try testing.expectEqualSlices(f32, bare.items, zero.items);
+
+    // A real adapter moves the logits; an adapter naming a trunk projection refuses the load.
+    try writeAdapter(adir.dir, adapter_dir, "lm_head", 64, 128, false);
+    const p = try Pair.openAdapted(.q4, 43, adapter_dir);
+    defer p.close();
+    var real: std.ArrayList(f32) = .empty;
+    defer real.deinit(a);
+    try lmHeadLogits(p, &real);
+    try testing.expect(!std.mem.eql(f32, bare.items, real.items));
+
+    const trunk = intree.inner(&p.served) orelse return error.NoInnerTrunk;
+    try expectHeadDelta(trunk, adapter_dir);
+    try expectVerifyDelta(p, trunk);
+
+    try writeAdapter(adir.dir, adapter_dir, "model.layers.0.mlp.gate_proj", 64, 64, false);
+    if (Pair.openAdapted(.q4, 43, adapter_dir)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+/// Prompt chunk then two decode steps on `p`'s shell: every step's logits as f32, appended to `out`.
+fn lmHeadLogits(p: *Pair, out: *std.ArrayList(f32)) !void {
+    const a = testing.allocator;
+    const x = &p.served;
+    var slot: Slot = undefined;
+    try slot.init(p.scfg.num_hidden_layers);
+    defer slot.deinit(x);
+    for ([_][]const i32{ &.{ 4, 8, 15 }, &.{88}, &.{12} }) |step| {
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        const y = try g.astype(try g.adopt(try x.forwardWith(&slot.ctx, try tokens(&g, step))), .float32);
+        try mlx.check(mlx.mlx_array_eval(y));
+        const n: usize = @intCast(mlx.mlx_array_size(y));
+        try out.appendSlice(a, mlx.mlx_array_data_float32(y).?[0..n]);
+    }
+}
+
+/// A rank-4, alpha-8 (net scale 2) PEFT adapter on `module` (the release's own key spelling,
+/// `base_model.model.<module>.lora_{A,B}.weight`), A random, B zero or random.
+fn writeAdapter(tmp: std.Io.Dir, dir: []const u8, module: []const u8, in: c_int, out: c_int, zero_b: bool) !void {
+    const a = testing.allocator;
+    const r = 4;
+    var prng = std.Random.DefaultPrng.init(0x1a04);
+    const map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    for ([_][2]c_int{ .{ r, in }, .{ out, r } }, [_][]const u8{ "lora_A.weight", "lora_B.weight" }) |sh, suffix| {
+        const buf = try a.alloc(f32, @intCast(sh[0] * sh[1]));
+        defer a.free(buf);
+        const zero = zero_b and std.mem.eql(u8, suffix, "lora_B.weight");
+        for (buf) |*v| v.* = if (zero) 0 else prng.random().floatNorm(f32) * 0.15;
+        const arr = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
+        defer _ = mlx.mlx_array_free(arr);
+        const key = try std.fmt.allocPrintSentinel(a, "base_model.model.{s}.{s}", .{ module, suffix }, 0);
+        defer a.free(key);
+        try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
+    }
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/adapter_model.safetensors", .{dir}, 0);
+    defer a.free(file);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
+    const leaf = if (std.mem.lastIndexOfScalar(u8, module, '.')) |i| module[i + 1 ..] else module;
+    const cfg = try std.fmt.allocPrint(a, "{{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"{s}\"]}}", .{leaf});
+    defer a.free(cfg);
+    try tmp.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = cfg });
+}
+
+/// The attached ref adds exactly `scale*(x.A).B` on the direct head and on the draft's row-projection
+/// path, the delta read back from the adapter file itself.
+fn expectHeadDelta(trunk: anytype, adapter_dir: []const u8) !void {
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    var xbuf: [3 * 64]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x33);
+    for (&xbuf) |*v| v.* = prng.random().floatNorm(f32) * 0.5;
+    const x = try g.astype(try g.adopt(mlx.mlx_array_new_data(&xbuf, &[_]c_int{ 1, 3, 64 }, 3, .float32)), .bfloat16);
+
+    const adapted = try trunk.lmHeadProject(x);
+    defer _ = mlx.mlx_array_free(adapted);
+    const saved = trunk.lm_head_lora;
+    trunk.lm_head_lora = lora.no_ref;
+    const bare = try trunk.lmHeadProject(x);
+    defer _ = mlx.mlx_array_free(bare);
+    trunk.lm_head_lora = saved;
+
+    // The draft's single-row path ([1,1,64] → the quant row kernel) takes the same delta.
+    const xrow = try g.sliceAxis(x, 1, 0, 1);
+    const row_adapted = try trunk.mtpProjectionRows(xrow, trunk.lm_head_w, trunk.lm_head_s, trunk.lm_head_b, true);
+    defer _ = mlx.mlx_array_free(row_adapted);
+    trunk.lm_head_lora = lora.no_ref;
+    const row_bare = try trunk.mtpProjectionRows(xrow, trunk.lm_head_w, trunk.lm_head_s, trunk.lm_head_b, true);
+    defer _ = mlx.mlx_array_free(row_bare);
+    trunk.lm_head_lora = saved;
+
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/adapter_model.safetensors", .{adapter_dir}, 0);
+    defer a.free(file);
+    var tensors = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tensors);
+    var meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const ls = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(ls);
+    try mlx.check(mlx.mlx_load_safetensors(&tensors, &meta, file.ptr, ls));
+    var ab = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ab);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&ab, tensors, "base_model.model.lm_head.lora_A.weight"));
+    var bb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bb);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&bb, tensors, "base_model.model.lm_head.lora_B.weight"));
+
+    // want = 2.0 * (x.A^T).B^T over the bf16 x, in f32.
+    const x32 = try g.astype(x, .float32);
+    const a32 = try g.astype(try g.adopt(try copyArr(ab)), .float32);
+    const b32 = try g.astype(try g.adopt(try copyArr(bb)), .float32);
+    const xa = try g.matmul(x32, try g.transpose(a32, &.{ 1, 0 }));
+    const want = try g.mulScalar(try g.matmul(xa, try g.transpose(b32, &.{ 1, 0 })), 2.0);
+    const want_row = try g.sliceAxis(want, 1, 0, 1);
+    try expectDelta(try g.sub(try g.adopt(try copyArr(adapted)), try g.adopt(try copyArr(bare))), want);
+    try expectDelta(try g.sub(try g.adopt(try copyArr(row_adapted)), try g.adopt(try copyArr(row_bare))), want_row);
+}
+
+fn copyArr(v: mlx.mlx_array) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_set(&out, v));
+    return out;
+}
+
+/// `got` ≈ `want` within the bf16 rounding of the base output and of the sum.
+fn expectDelta(got: mlx.mlx_array, want: mlx.mlx_array) !void {
+    const s = mlx.gpuStream();
+    var d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(d);
+    try mlx.check(mlx.mlx_astype(&d, got, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(d));
+    try mlx.check(mlx.mlx_array_eval(want));
+    const n: usize = @intCast(mlx.mlx_array_size(want));
+    const gv = mlx.mlx_array_data_float32(d).?[0..n];
+    const wv = mlx.mlx_array_data_float32(want).?[0..n];
+    var peak: f32 = 0;
+    for (wv) |w| peak = @max(peak, @abs(w));
+    try testing.expect(peak > 0.05);
+    for (gv, wv) |gv_, wv_| try testing.expectApproxEqAbs(wv_, gv_, 0.02 + 0.05 * @abs(wv_));
+}
+
+/// The verify path (forwardRowAxisVerify) reads the same delta: the fixture's small head always
+/// takes the per-row lmHeadProject fallback — the joined kernel needs the real 248320-vocab shape —
+/// but the adjusted logits still differ from a ref-cleared verify on an identical ctx.
+fn expectVerifyDelta(p: *Pair, trunk: anytype) !void {
+    const a = testing.allocator;
+    const x = &p.served;
+    var slots: [2]Slot = undefined;
+    for (&slots) |*slot| try slot.init(p.scfg.num_hidden_layers);
+    defer for (&slots) |*slot| {
+        slot.deinit(x);
+    };
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const prompt = try tokens(&g, &.{ 4, 8, 15, 16 });
+    const rows = try tokens(&g, &.{ 77, 3 });
+    var ctxs: [2]*ForwardCtx = .{ &slots[0].ctx, &slots[1].ctx };
+    var pre: [2]Array = undefined;
+    try trunk.forwardQwen4PrefillRows(&.{ prompt, prompt }, &ctxs, &pre);
+    defer for (pre) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    slots[0].off = 4;
+    slots[1].off = 4;
+
+    var vout: [1]Array = undefined;
+    var vlast: [1]Array = undefined;
+    var vall: [1]Array = undefined;
+    try trunk.forwardRowAxisVerify(&.{rows}, ctxs[0..1], &vout, &vlast, &vall, null, null);
+    defer {
+        for (vout) |v| _ = mlx.mlx_array_free(v);
+        for (vlast) |v| _ = mlx.mlx_array_free(v);
+        for (vall) |v| _ = mlx.mlx_array_free(v);
+    }
+
+    const saved = trunk.lm_head_lora;
+    trunk.lm_head_lora = lora.no_ref;
+    var vout2: [1]Array = undefined;
+    var vlast2: [1]Array = undefined;
+    var vall2: [1]Array = undefined;
+    try trunk.forwardRowAxisVerify(&.{rows}, ctxs[1..2], &vout2, &vlast2, &vall2, null, null);
+    trunk.lm_head_lora = saved;
+    defer {
+        for (vout2) |v| _ = mlx.mlx_array_free(v);
+        for (vlast2) |v| _ = mlx.mlx_array_free(v);
+        for (vall2) |v| _ = mlx.mlx_array_free(v);
+    }
+
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    try testing.expect((try maxDiff(vout[0], vout2[0], mlx.gpuStream())) > 0.001);
+}
+
 test "qwen4_exp served: stream_experts matches resident across greedy, MTP, grouped prefill, batched decode and verify with evictions" {
     // Bar: 3 of 4 slot rows/layer forces evictions yet matches resident bit-for-bit across all forward arms.
     if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
@@ -1314,6 +1554,175 @@ test "qwen4_exp served: stream_experts matches resident across greedy, MTP, grou
     const m: *qwen4.Model = @ptrCast(@alignCast(live.served.plugin.?.model));
     const st = m.experts.?.src.stats();
     try testing.expect(st.expert_cache_evictions > 0 and st.expert_cache_hits > 0);
+}
+
+test "qwen4_exp served: forwardQwen4LayerMajor matches chunked forwardQwen4With across logits, hidden and SSM state" {
+    // Bar: multi-chunk layer-major prefill reproduces chunked forwardQwen4With logits, hidden_all, and SSM/PLE/QSA state.
+    if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    // Only one streamed expert reader may be open at a time: run `ref` first, close it, then run `lm`.
+    const prompt = [_]i32{ 4, 8, 15, 16, 23, 42, 9, 10, 11, 12, 7, 1, 2, 3, 5, 6 };
+    const spans = [_]u64{ 4, 8, 12, 15, 16 };
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+
+    var ref_logits: Array = .{ .ctx = null };
+    defer if (ref_logits.ctx != null) {
+        _ = mlx.mlx_array_free(ref_logits);
+    };
+    var ref_h_all: Array = .{ .ctx = null };
+    defer if (ref_h_all.ctx != null) {
+        _ = mlx.mlx_array_free(ref_h_all);
+    };
+    var ref_off: usize = 0;
+    const n_layers: usize = 4;
+    var ref_inited: [n_layers]bool = undefined;
+    var ref_ple_valid: [n_layers]bool = undefined;
+    var ref_ple_prev: [n_layers]@FieldType(SSMCacheEntry, "ple_prev") = undefined;
+    var ref_conv: [n_layers]Array = @splat(.{ .ctx = null });
+    var ref_ssm: [n_layers]Array = @splat(.{ .ctx = null });
+    var ref_aux: [n_layers]Array = @splat(.{ .ctx = null });
+    defer for (0..n_layers) |i| {
+        if (ref_conv[i].ctx != null) _ = mlx.mlx_array_free(ref_conv[i]);
+        if (ref_ssm[i].ctx != null) _ = mlx.mlx_array_free(ref_ssm[i]);
+        if (ref_aux[i].ctx != null) _ = mlx.mlx_array_free(ref_aux[i]);
+    };
+
+    {
+        const ref = try Pair.openStreamed(.q4, 43, .{ .sign_head = true }, .{ .rows = 3 });
+        defer ref.close();
+        try testing.expectEqual(n_layers, ref.scfg.num_hidden_layers);
+        var ref_slot: Slot = undefined;
+        try ref_slot.init(ref.scfg.num_hidden_layers);
+        defer ref_slot.deinit(&ref.served);
+
+        var ref_hidden_parts: [spans.len]Array = undefined;
+        var pos: usize = 0;
+        for (spans, 0..) |end_u64, ci| {
+            const end: usize = @intCast(end_u64);
+            const chunk = try tokens(&g, prompt[pos..end]);
+            var h_all = mlx.mlx_array_new();
+            ref_slot.ctx.capture_hidden_all = &h_all;
+            defer ref_slot.ctx.capture_hidden_all = null;
+            const out_l = try ref.served.qwen4Trunk().?.forwardQwen4With(&ref_slot.ctx, chunk);
+            if (ref.served.qwen4Trunk().?.hasStreamedExperts()) try ref.served.qwen4Trunk().?.evalAndSettleStreamed(&.{ out_l, h_all });
+            ref_hidden_parts[ci] = h_all;
+            if (ci + 1 == spans.len) {
+                ref_logits = out_l;
+            } else {
+                _ = mlx.mlx_array_free(out_l);
+            }
+            pos = end;
+        }
+        defer for (ref_hidden_parts) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        const ref_h_vec = mlx.mlx_vector_array_new_data(&ref_hidden_parts, ref_hidden_parts.len);
+        defer _ = mlx.mlx_vector_array_free(ref_h_vec);
+        var joined = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&joined, ref_h_vec, 1, mlx.gpuStream()));
+        try mlx.check(mlx.mlx_array_eval(joined));
+        ref_h_all = joined;
+        ref_off = ref_slot.off;
+        for (ref_slot.ssm, 0..) |re, i| {
+            ref_inited[i] = re.initialized;
+            ref_ple_valid[i] = re.ple_prev_valid;
+            ref_ple_prev[i] = re.ple_prev;
+            if (re.conv_state.ctx != null) {
+                var c = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&c, re.conv_state));
+                try mlx.check(mlx.mlx_array_eval(c));
+                ref_conv[i] = c;
+            }
+            if (re.ssm_state.ctx != null) {
+                var c = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&c, re.ssm_state));
+                try mlx.check(mlx.mlx_array_eval(c));
+                ref_ssm[i] = c;
+            }
+            if (re.aux_state.ctx != null) {
+                var c = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&c, re.aux_state));
+                try mlx.check(mlx.mlx_array_eval(c));
+                ref_aux[i] = c;
+            }
+        }
+    }
+
+    const lm = try Pair.openStreamed(.q4, 43, .{ .sign_head = true }, .{ .rows = 3 });
+    defer lm.close();
+    var lm_slot: Slot = undefined;
+    try lm_slot.init(lm.scfg.num_hidden_layers);
+    defer lm_slot.deinit(&lm.served);
+
+    const full_ids = try tokens(&g, &prompt);
+    var lm_h_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lm_h_all);
+    lm_slot.ctx.capture_hidden_all = &lm_h_all;
+    defer lm_slot.ctx.capture_hidden_all = null;
+    const lm_logits = try lm.served.qwen4Trunk().?.forwardQwen4LayerMajor(&lm_slot.ctx, full_ids, &spans, null, &.{}, null);
+    defer _ = mlx.mlx_array_free(lm_logits);
+    if (lm.served.qwen4Trunk().?.hasStreamedExperts()) try lm.served.qwen4Trunk().?.evalAndSettleStreamed(&.{ lm_logits, lm_h_all });
+
+    try testing.expectEqual(ref_off, lm_slot.off);
+    // Layer-major runs MoE once across all tokens (wider matmul/group reduction than per-chunk), so allow bf16
+    // rounding (hidden states reach 0.055 apart on NAX) with exact position and PLE history.
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const logits_d = try maxDiff(lm_logits, ref_logits, mlx.gpuStream());
+    const h_all_d = try maxDiff(lm_h_all, ref_h_all, mlx.gpuStream());
+    try testing.expect(logits_d <= 0.005);
+    try testing.expect(h_all_d <= 0.1);
+    for (lm_slot.ssm, 0..) |le, i| {
+        try testing.expectEqual(ref_inited[i], le.initialized);
+        try testing.expectEqual(ref_ple_valid[i], le.ple_prev_valid);
+        try testing.expectEqualSlices(u32, &ref_ple_prev[i], &le.ple_prev);
+        if (ref_conv[i].ctx != null) try testing.expect((try maxDiff(le.conv_state, ref_conv[i], mlx.gpuStream())) <= 0.02);
+        if (ref_ssm[i].ctx != null) try testing.expect((try maxDiff(le.ssm_state, ref_ssm[i], mlx.gpuStream())) <= 0.02);
+        if (ref_aux[i].ctx != null) try testing.expect((try maxDiff(le.aux_state, ref_aux[i], mlx.gpuStream())) <= 0.02);
+    }
+
+    // Cooperative cancel between layers returns error.Cancelled cleanly without advancing the offset.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const saved_off = lm_slot.off;
+    lm_slot.ctx.cancel_flag = &cancel;
+    defer lm_slot.ctx.cancel_flag = null;
+    try testing.expectError(error.Cancelled, lm.served.qwen4Trunk().?.forwardQwen4LayerMajor(&lm_slot.ctx, full_ids, &spans, null, &.{}, null));
+    try testing.expectEqual(saved_off, lm_slot.off);
+}
+
+test "qwen4_exp served: a wide layer-major prefill reads experts ahead of each streamed layer" {
+    // Bar: a 4096-token super-chunk queues every layer's low expert ids once, before that layer's fetch; 4095 queues none.
+    if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const Spy = struct {
+        var calls: usize = 0;
+        var wrong: usize = 0;
+        fn prefetch(_: *anyopaque, layer: u32, ids: []const u16) routed.Ret(void) {
+            if (layer != calls or !std.mem.eql(u16, ids, &.{ 0, 1, 2, 3 })) wrong += 1;
+            calls += 1;
+            return .of({});
+        }
+    };
+    const lm = try Pair.openStreamed(.q4, 43, .{ .sign_head = true }, .{ .rows = 3 });
+    defer lm.close();
+    const x = lm.served.qwen4Trunk().?;
+    // The tiny bank is too narrow for the source's own prefetch, so the spy stands where it would.
+    for (x.streamed_moes) |*m| m.*.?.streamed.?.routed.prefetch_fn = Spy.prefetch;
+
+    var prompt: [4096]i32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(2 + i % 100);
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    for ([_]u64{ 4095, 4096 }, [_]usize{ 0, 4 }) |len, want| {
+        var slot: Slot = undefined;
+        try slot.init(lm.scfg.num_hidden_layers);
+        defer slot.deinit(&lm.served);
+        const ids = try tokens(&g, prompt[0..@intCast(len)]);
+        const logits = try x.forwardQwen4LayerMajor(&slot.ctx, ids, &.{ 2048, len }, null, &.{}, null);
+        defer _ = mlx.mlx_array_free(logits);
+        try x.evalAndSettleStreamed(&.{logits});
+        try testing.expectEqual(want, Spy.calls);
+    }
+    try testing.expectEqual(@as(usize, 0), Spy.wrong);
 }
 
 test "qwen4_exp served: load refuses stream_experts on a tensor split" {

@@ -3,7 +3,7 @@
 # presence penalties change a looping reply without logprobs, the same bytes as with them, streamed or not, and under
 # a json_schema; frequency_penalty (OpenAI's additive one) is read on chat and /v1/completions. Engagement from the
 # log: the plain request runs `[spec-stats] mode=pld`, the penalized one none, and a penalized request beside a plain
-# one keeps its solo bytes (`[batched] slot serial: penalty`).
+# one rides the batched decode (no `[batched] slot serial: penalty`) and keeps its solo bytes.
 #
 #   PENALTY_TEST_MODEL=<dir> ./tests/test_repeat_penalty.sh [port]   # default Qwen3.5-0.8B-MLX-4bit; SKIP without
 #
@@ -90,6 +90,8 @@ ts = [threading.Thread(target=lambda: duo.__setitem__("plain", chat("Tell a long
 for t in ts: t.start()
 for t in ts: t.join()
 ck("a penalized request beside a plain one keeps its solo bytes", duo.get("pen") == chat(repeat_penalty=2.0, max_tokens=240))
+ck("a penalized request beside a plain one batches, never serial for its penalty",
+   "[batched] slot serial: penalty" not in open(LOG, errors="replace").read())
 
 def completion(**extra):
     body = {"prompt": "apple apple apple apple apple apple", "temperature": 0, "max_tokens": 40, **extra}

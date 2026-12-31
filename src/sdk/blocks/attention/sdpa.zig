@@ -51,20 +51,29 @@ fn sdpaSplitEnabled() bool {
     return sdpa_split_override orelse true;
 }
 
-/// One engagement log per width (2..15): the first engagement is usually the
+/// One engagement log per width (2..16): the first engagement is usually the
 /// warmup's own short prefill — a per-width line is what witnesses the split
 /// at REAL verify shapes in an A/B arm's log.
-var sdpa_split_logged: [16]bool = @splat(false);
+var sdpa_split_logged: [17]bool = @splat(false);
+
+/// hd 128 verify blocks split only at the measured geometry: gqa 16 over at least 2 KV heads, past the key count where
+/// the extra dispatches stop costing more than the K/V re-reads they save (one KV head moves that point past 4K on M4).
+const HD128_SPLIT_MIN_GQA: c_int = 16;
+const HD128_SPLIT_MIN_KV_HEADS: c_int = 2;
+const HD128_SPLIT_MIN_KEYS: c_int = 2048;
 
 /// Rows per group that MLX's vector sdpa kernel serves for this geometry, or
 /// null when one call already takes the fast path (or no split can help).
 /// The vector kernel serves q_len <= 8 with q_len * gqa <= 32 at hd
 /// {64, 96, 128, 256}; q_len > 8 runs MLX's fused full kernel except at hd
 /// 256, where MLX takes its unfused fallback unless NAX force-fuses it.
-/// Engages at hd 256 only until other head dims are measured.
-fn causalSplitGroupRows(q_len: c_int, gqa: c_int, head_dim: c_int) ?c_int {
+/// Engages at hd 256, and at hd 128 for 9..16-row blocks in 8-row groups, where MLX's fused full kernel re-reads K/V
+/// once per query head (`HD128_SPLIT_*`).
+fn causalSplitGroupRows(q_len: c_int, kv_len: c_int, kv_heads: c_int, gqa: c_int, head_dim: c_int) ?c_int {
     const vector_hd = head_dim == 64 or head_dim == 96 or head_dim == 128 or head_dim == 256;
     if (!vector_hd or gqa < 1) return null;
+    if (head_dim == 128 and q_len > 8 and q_len <= 16 and gqa >= HD128_SPLIT_MIN_GQA and
+        kv_heads >= HD128_SPLIT_MIN_KV_HEADS and kv_len >= HD128_SPLIT_MIN_KEYS) return 8;
     if (q_len < 2 or q_len >= FUSED256_MIN_Q_LEN) return null;
     const fits_vector = q_len <= 8 and q_len * gqa <= 32;
     if (fits_vector) return null;
@@ -105,7 +114,7 @@ pub fn splitCausalSdpa(
     const qL = qs[2];
     const kL = ks[2];
     const gqa = @divTrunc(qs[1], ks[1]);
-    const group = causalSplitGroupRows(qL, gqa, hd) orelse return null;
+    const group = causalSplitGroupRows(qL, kL, ks[1], gqa, hd) orelse return null;
     // Fallback-only: where the caller's single call force-fuses onto MLX's
     // NAX kernel (hd 256, qL > 8), that one dispatch beats any split.
     if (sdpaForceFusedFor(naxSdpaPreferred(), qL, kL, hd)) return null;

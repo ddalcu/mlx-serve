@@ -19,8 +19,25 @@ struct ModelPaletteRow: Identifiable, Equatable {
     /// Everything a query is matched against, lowercased once at build time.
     /// Deliberately NOT the filesystem path (see `ModelPalette.filtered`).
     let searchText: String
+    /// Local filesystem path for models stored on this Mac (nil for LAN / provider rows),
+    /// so the palette can open per-model settings and highlight models with saved overrides.
+    var localPath: String? = nil
 
     var id: String { tag }
+}
+
+/// One grouped section of filtered palette rows, built in a single O(N) pass so
+/// hovering a row never re-scans or re-filters the library.
+struct ModelPaletteSection: Identifiable, Equatable {
+    struct Entry: Identifiable, Equatable {
+        let index: Int
+        let row: ModelPaletteRow
+        var id: String { row.id }
+    }
+
+    let section: String
+    let entries: [Entry]
+    var id: String { section }
 }
 
 /// The ⌘L model switcher: which models this chat can be pointed at, filtered by
@@ -43,7 +60,7 @@ enum ModelPalette {
 
     // MARK: - Rows
 
-    static func rows(local: [LocalModel], lan: [ModelInfo]) -> [ModelPaletteRow] {
+    static func rows(local: [LocalModel], lan: [ModelInfo], served: [ModelInfo] = []) -> [ModelPaletteRow] {
         let pickable = local.filter(\.isChatPickable)
         // The pill's own duplicate rule: two rows reading identically make the
         // list a coin flip, so a shared label earns its engine in the detail.
@@ -52,8 +69,12 @@ enum ModelPalette {
 
         for source in LocalModelSource.allCases {
             for model in pickable where model.source == source {
-                out.append(row(for: model, section: source.sectionTitle,
-                               needsEngine: dupNames.contains(model.displayLabel)))
+                let needsEngine = dupNames.contains(model.displayLabel)
+                out.append(row(for: model, section: source.sectionTitle, needsEngine: needsEngine))
+                if let variant = model.glpVariant(in: served) {
+                    out.append(row(for: model, section: source.sectionTitle,
+                                   needsEngine: needsEngine, variant: variant))
+                }
             }
         }
         for peer in lan where peer.lanAdvertises("chat") {
@@ -63,7 +84,7 @@ enum ModelPalette {
     }
 
     private static func row(for model: LocalModel, section: String,
-                            needsEngine: Bool) -> ModelPaletteRow {
+                            needsEngine: Bool, variant: GLPVariant? = nil) -> ModelPaletteRow {
         var detail: [String] = []
         // A GGUF repo is a shelf: the quant IS which model this row loads, so
         // it comes first.
@@ -75,9 +96,9 @@ enum ModelPalette {
         detail.append(model.sizeFormatted)
         if needsEngine { detail.append(model.engine.shortLabel) }
 
-        let title = ModelDisplayName.pretty(model.name)
+        let title = ModelDisplayName.pretty(model.name) + (variant == nil ? "" : "+glp")
         return ModelPaletteRow(
-            tag: ChatModelSelection.tag(localPath: model.path, lanChatModelId: nil),
+            tag: variant?.tag ?? model.path,
             title: title,
             author: ModelDisplayName.author(model.name),
             detail: detail.joined(separator: " · "),
@@ -89,7 +110,8 @@ enum ModelPalette {
             // of them" failure as matching the path — and "MLX-Serve Models"
             // shares a word with most of the ids under it.
             searchText: [title, model.name, detail.joined(separator: " ")]
-                .joined(separator: " ").lowercased())
+                .joined(separator: " ").lowercased(),
+            localPath: model.path)
     }
 
     private static func row(forLan peer: ModelInfo) -> ModelPaletteRow {
@@ -128,6 +150,17 @@ enum ModelPalette {
         let words = query.lowercased().split(whereSeparator: \.isWhitespace)
         guard !words.isEmpty else { return rows }
         return rows.filter { row in words.allSatisfy { row.searchText.contains($0) } }
+    }
+
+    /// Groups `matches` by section in one O(N) pass, preserving flat list indices for keyboard navigation.
+    static func grouped(_ matches: [ModelPaletteRow]) -> [ModelPaletteSection] {
+        var order: [String] = []
+        var buckets: [String: [ModelPaletteSection.Entry]] = [:]
+        for (i, row) in matches.enumerated() {
+            if buckets[row.section] == nil { order.append(row.section) }
+            buckets[row.section, default: []].append(.init(index: i, row: row))
+        }
+        return order.map { ModelPaletteSection(section: $0, entries: buckets[$0] ?? []) }
     }
 
     // MARK: - Selection

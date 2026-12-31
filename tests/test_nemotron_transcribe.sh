@@ -4,6 +4,7 @@
 #   NEMOTRON_TRANSCRIBE_MODEL=/path/to/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-MLX-Serve-8bit ./tests/test_nemotron_transcribe.sh
 #   (pack from scripts/convert_nemotron_transcribe.py; default: the first pack found on disk)
 #
+#   [0] the unloaded stub: transcription and chat
 #   [1] /v1/models: audio input and transcription     [5] chat input_audio: a spoken question's transcript
 #   [2] /v1/audio/transcriptions hears macOS `say`    [6] speech translation
 #   [3] a long clip across the 40 s window            [7] named 400s: language + prompt, a non-WAV file
@@ -42,10 +43,26 @@ say_wav Samantha "$SCRATCH/a.wav" "Hello, how are you doing today? I wanted to a
 say_wav Daniel "$SCRATCH/b.wav" "I am fine thank you. The meeting is at three in the afternoon."
 ffmpeg -y -loglevel error -i "$SCRATCH/a.wav" -i "$SCRATCH/b.wav" -filter_complex "[0:a][1:a]concat=n=2:v=0:a=1" "$SCRATCH/two.wav"
 
+STUB_PID="" SERVER_PID=""
+cleanup() { srv_stop "$STUB_PID"; srv_stop "$SERVER_PID"; rm -rf "$SCRATCH"; }
+trap cleanup EXIT
+
+# [0] Before it loads, its discovery stub lists transcription beside chat, as the loaded row does.
+mkdir -p "$SCRATCH/models" "$SCRATCH/stub-home"
+ln -s "$MODEL" "$SCRATCH/models/$(basename "$MODEL")"
+HOME="$SCRATCH/stub-home" "$BIN" --serve --model-dir "$SCRATCH/models" --host 127.0.0.1 --port "$PORT" > "$SCRATCH/stub.log" 2>&1 &
+STUB_PID=$!
+srv_wait_health "$BASE" 60 0.5 "$STUB_PID" || { echo "FAIL: stub server did not come up"; tail -20 "$SCRATCH/stub.log"; exit 1; }
+curl -s "$BASE/v1/models" | python3 -I -c "
+import json, sys
+row = [m for m in json.load(sys.stdin)['data'] if not m.get('loaded')][0]
+caps = row.get('capabilities') or []
+assert 'transcription' in caps and 'chat' in caps, row
+print('PASS [0] unloaded stub:', caps)" || { echo "FAIL [0] unloaded stub lacks transcription or chat"; exit 1; }
+srv_stop "$STUB_PID"; STUB_PID=""
+
 HOME="$SCRATCH" "$BIN" --model "$MODEL" --serve --host 127.0.0.1 --port "$PORT" --log-level debug > "$LOG" 2>&1 &
 SERVER_PID=$!
-cleanup() { srv_stop "$SERVER_PID"; rm -rf "$SCRATCH"; }
-trap cleanup EXIT
 srv_wait_health "$BASE" 600 0.5 "$SERVER_PID" || { echo "FAIL: server did not come up"; tail -20 "$LOG"; exit 1; }
 
 # A pack converted without the CTC head (mlx-audio's) transcribes but cannot time words.

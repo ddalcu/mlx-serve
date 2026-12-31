@@ -4,7 +4,6 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const system = @import("../../../sdk/util/system.zig");
 const ple_gpu = @import("../../../plugins/qwen4_exp/ple_gpu.zig");
-const gen_mod = @import("../../../host/media_jobs/gen.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const plugin_driver = @import("../plugin/driver.zig");
@@ -17,6 +16,10 @@ const mlx_gguf = @import("../../../sdk/quant/gguf/claim.zig");
 const status = @import("../../../host/status.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
+const weights_load = @import("../../../sdk/weights/load.zig");
+const cold_load = @import("cold_load.zig");
+const http_server = @import("../../../host/http/server.zig");
+const cache_budget = @import("../cache/budget.zig");
 const defaultKvBits = @import("../admission/bills.zig").defaultKvBits;
 const wholeFileBytes = @import("../../../sdk/weights/dist_cut.zig").wholeFileBytes;
 const testing = std.testing;
@@ -59,8 +62,8 @@ pub fn gateEstimateBytes(media_peak: u64, bytes_on_disk: ?u64, num_hidden_layers
     return base + @min(base / 10, TEXT_GATE_MARGIN_CAP_BYTES);
 }
 
-/// Where a media peak lives. Unified memory holds it in one pool. CUDA keeps file-loaded
-/// weights in managed memory backed by host RAM and the engine's working buffers on the GPU,
+/// Where a media peak lives. Unified memory holds it in one pool. Where file-loaded weights page
+/// to host RAM (`mlx.weightsPage`) the engine's working buffers are on the GPU,
 /// so there the weights (capped by the peak: a staged pack never holds its whole sum) are
 /// RAM's and only the rest of the peak is the GPU's.
 pub fn mediaBill(peak: u64, weights_on_disk: u64, weights_page: bool) struct { ram: u64, gpu: u64 } {
@@ -145,6 +148,12 @@ pub fn residentModelDiskBytes(allocator: std.mem.Allocator, io: std.Io, model_di
 const GroupShare = struct {
     group: @import("../cluster/distributed.zig").Group,
     avail: []const u64,
+
+    fn bytes(gs: ?GroupShare, dir: []const u8, config: *const model_mod.ModelConfig, whole: ?u64) !?u64 {
+        const dist = @import("../cluster/distributed.zig");
+        if (gs) |g| return dist.shareForRanks(g.group, config, whole, g.avail);
+        return dist.hostShare(dir, config, whole);
+    }
 };
 
 fn residentModelDiskBytesCore(
@@ -179,18 +188,29 @@ fn residentModelDiskBytesCore(
             }
         };
     }
+    // Let an exact rank bill read the headers once, before wholeFileBytes would read them for the fallback.
+    if (config.stream_experts_override == null and dist.pluginHasDist(config)) {
+        if (try GroupShare.bytes(group_share, model_dir, config, null)) |bytes| return bytes;
+    }
     const shards = try shardResidentBytes(allocator, io, model_dir, config);
-    const whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
-    return if (group_share) |gs| dist.shareForRanks(gs.group, config, whole, gs.avail) else dist.hostShare(model_dir, config, whole);
+    var whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
+    // The repack doubles a packed pack's per-256 scales and offsets: 4 more bytes per 128 bytes of codes.
+    if (config.packedQ4()) whole +|= shards / 32;
+    return (try GroupShare.bytes(group_share, model_dir, config, whole)).?;
 }
 
 fn baseShardBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
     var shards = modelDiskBytes(io, model_dir);
+    // Plugins declaring `resident_bytes` own vision accounting so they never double-subtract.
+    const plugin_bills = if (config.plugin) |b| b.table.weights.resident_bytes != null else false;
+    if (!plugin_bills and !cold_load.coldLoadVision(config.has_vision)) {
+        shards -|= weights_load.visionWeightBytes(io, allocator, model_dir);
+    }
     if (config.stream_experts_override) |st| {
         const b = config.plugin orelse return streamRefused();
         if (!b.parsed.caps.experts_stream) return streamRefused();
         // The routed experts stay on disk; their slot rows are resident.
-        const s = try streamed.Streamed.packBytes(allocator, model_dir, st);
+        const s = try streamed.Streamed.packBytes(allocator, model_dir, st, b.parsed.caps.experts_stream_prefetch);
         shards = shards -| s.experts +| s.slots;
     }
     return shards;
@@ -241,19 +261,16 @@ pub fn declineAccel(allocator: std.mem.Allocator, io: std.Io, model_dir: []const
     return lean;
 }
 
-/// What a cold load's eviction gate bills: an MLX text pack its validated weights, an engine beside MLX nothing (it
-/// bills its own load when it opens, `loadOutside`), anything else its size on disk.
-pub const GateBill = enum { mlx_text, engine, disk };
+/// What a cold load's eviction gate bills: an MLX text pack its validated weights, anything else its size on disk.
+pub fn residentGateBytes(validated: ?u64, discovered: ?u64, mlx_text: bool) ?u64 {
+    if (!mlx_text) return discovered;
+    if (validated) |bytes| if (bytes > 0) return bytes;
+    return discovered orelse 0;
+}
 
-pub fn residentGateBytes(validated: ?u64, discovered: ?u64, bill: GateBill) ?u64 {
-    switch (bill) {
-        .disk => return discovered,
-        .engine => return 0,
-        .mlx_text => {
-            if (validated) |bytes| if (bytes > 0) return bytes;
-            return discovered orelse 0;
-        },
-    }
+/// An engine beside MLX is billed its pack on disk, less the n-gram table, which it reads from there.
+pub fn enginePackBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) u64 {
+    return modelDiskBytes(io, model_dir) -| weights_load.embeddedTableBytes(io, allocator, model_dir);
 }
 
 pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig) u64 {
@@ -271,11 +288,20 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 /// `gpu_limit` = Metal's working-set limit (0 = unknown): a lowered `iogpu.wired_limit_mb` makes
 /// it bind below free RAM, and weights past it OOM in warmup instead of refusing by name.
 /// Memory a load of `need` bytes can use. A resident media cache is opportunistic, so a load that
-/// would be refused makes it let go first and the figure is read again.
-pub fn availForLoad(io: std.Io, need: u64) u64 {
+/// would be refused makes it let go first and the figure is read again; then old prompts. A tensor worker has no registry.
+pub fn availForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
+    const avail = availBesidePrompts(registry, io, need);
+    const want = loadRequirementBytes(need);
+    if (registry == null or !memInsufficientForLoad(need, avail) or (loadGpuLimit() > 0 and want > loadGpuLimit())) return avail;
+    const sch = http_server.launch().global_scheduler orelse return avail;
+    return if (cache_budget.yieldForLoad(sch, want - avail) > 0) availBesidePrompts(registry, io, need) else avail;
+}
+
+/// `availForLoad` with the old prompts kept.
+fn availBesidePrompts(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
     var avail = loadAvail(io);
     if (memInsufficientForLoad(need, avail)) {
-        const released = gen_mod.releaseMediaResidency();
+        const released = if (registry) |r| r.releaseMediaSets(io, null) else 0;
         if (released > 0) {
             model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
             avail = loadAvail(io);
@@ -294,7 +320,7 @@ fn waitForUnload(need: u64, avail: u64, mark: model_registry_mod.UnloadMark, now
     return !memInsufficientForLoad(need, avail +| mark.bytes);
 }
 
-fn loadAvail(_: std.Io) u64 {
+pub fn loadAvail(_: std.Io) u64 {
     return effectiveAvailableBytes(status.getLoadAvailableMemBytes(), status.getProcAvailableMemBytes(), loadGpuLimit());
 }
 
@@ -342,6 +368,8 @@ fn effectiveAvailableBytes(host_avail: u64, proc_avail: u64, gpu_limit: u64) u64
     return if (gpu_limit > 0) @min(avail, gpu_limit) else avail;
 }
 
+/// Would loading `weights_bytes` beside `avail_bytes` free risk a Metal OOM? An unknown figure (0) never blocks a load.
+/// The headroom is lean on purpose: `avail_bytes` under-counts what macOS reclaims once MLX allocates.
 pub fn memInsufficientForLoad(weights_bytes: u64, avail_bytes: u64) bool {
     if (weights_bytes == 0 or avail_bytes == 0) return false;
     // Headroom over the weights for warmup buffers + a baseline KV cache (see
@@ -402,7 +430,7 @@ pub fn preflightVerdict(weights_bytes: u64, drafter_bytes: u64, avail_bytes: u64
 pub fn loadRequirementBytes(weights_bytes: u64) u64 {
     const HEADROOM_CAP: u64 = 6 * 1024 * 1024 * 1024;
     const headroom: u64 = @min(weights_bytes / 8, HEADROOM_CAP) + 1024 * 1024 * 1024;
-    return weights_bytes + headroom;
+    return weights_bytes +| headroom;
 }
 
 /// The `iogpu.wired_limit_mb` that admits a load needing `need` bytes when Metal's working-set limit (`gpu_limit`)
@@ -493,18 +521,13 @@ test "residentModelDiskBytes: a ModelOpt pack is billed its decoded expert banks
 
 test "GGUF and unavailable media peak retain discovery bytes at the eviction gate" {
     const GB: u64 = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(null, 100 * GB, .disk));
-    try std.testing.expectEqual(110 * GB, gateEstimateBytes(0, residentGateBytes(null, 100 * GB, .disk), 48, 2560));
-    try std.testing.expectEqual(24 * GB, gateEstimateBytes(24 * GB, residentGateBytes(null, 100 * GB, .disk), 0, 0));
-    try std.testing.expectEqual(@as(?u64, 70 * GB), residentGateBytes(70 * GB, 100 * GB, .mlx_text));
-    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(0, 100 * GB, .mlx_text));
-    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(0, null, .mlx_text));
-    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 0, .disk));
-}
-
-test "an engine beside MLX is not billed its pack's disk size at the eviction gate" {
-    const GB: u64 = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 373 * GB, .engine));
+    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(null, 100 * GB, false));
+    try std.testing.expectEqual(110 * GB, gateEstimateBytes(0, residentGateBytes(null, 100 * GB, false), 48, 2560));
+    try std.testing.expectEqual(24 * GB, gateEstimateBytes(24 * GB, residentGateBytes(null, 100 * GB, false), 0, 0));
+    try std.testing.expectEqual(@as(?u64, 70 * GB), residentGateBytes(70 * GB, 100 * GB, true));
+    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(0, 100 * GB, true));
+    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(0, null, true));
+    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 0, false));
 }
 
 test "a text pack's gate margin stops growing with its weights" {
@@ -548,6 +571,44 @@ test "residentModelDiskBytes: a served pack is billed by its plugin's resident_b
     try std.testing.expectEqual(snapshot + snapshot / 10, gateEstimateBytes(0, snapshot, config.num_hidden_layers, config.hidden_size));
     config.mtp_override = false;
     try std.testing.expectError(error.ResidentBytesRefused, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+}
+
+test "residentModelDiskBytes subtracts vision payload when --no-vision or !has_vision, unless plugin owns resident_bytes" {
+    const io = std.testing.io;
+    const scheduler_mod = @import("../scheduler.zig");
+    const saved = scheduler_mod.globals().no_vision;
+    defer scheduler_mod.globals().no_vision = saved;
+    scheduler_mod.globals().no_vision = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const header = "{\"model.embed_tokens.weight\":{\"data_offsets\":[0,4]},\"vision_tower.ln_pre.weight\":{\"data_offsets\":[4,20]}}";
+    var shard_buf: [8 + header.len + 20]u8 = @splat(0);
+    std.mem.writeInt(u64, shard_buf[0..8], header.len, .little);
+    @memcpy(shard_buf[8..][0..header.len], header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &shard_buf });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var cfg: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .has_vision = true };
+    try std.testing.expectEqual(@as(u64, shard_buf.len), try residentModelDiskBytes(std.testing.allocator, io, dir, &cfg));
+    scheduler_mod.globals().no_vision = true;
+    const no_vis = try residentModelDiskBytes(std.testing.allocator, io, dir, &cfg);
+    try std.testing.expectEqual(@as(u64, shard_buf.len - 16), no_vis);
+    // An in-dir drafter that would be dropped under the full bill fits once vision bytes are deducted.
+    try std.testing.expectEqual(PreflightVerdict.drop_drafter, preflightVerdict(shard_buf.len, 16, loadRequirementBytes(no_vis + 16), true));
+    try std.testing.expectEqual(PreflightVerdict.fits, preflightVerdict(no_vis, 16, loadRequirementBytes(no_vis + 16), true));
+    // A plugin owning `resident_bytes` receives raw shards so it never double-subtracts vision bytes.
+    const T = struct {
+        fn echo(_: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
+            out.* = shards;
+            return .ok;
+        }
+    };
+    const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &.{ .resident_bytes = &T.echo } };
+    var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
+    cfg.plugin = &binding;
+    try std.testing.expectEqual(@as(u64, shard_buf.len), try residentModelDiskBytes(std.testing.allocator, io, dir, &cfg));
 }
 
 test "declineAccel: a plugin's resident_bytes bills its accelerators, and a load that declines them bills it without" {
@@ -668,6 +729,11 @@ test "settledAvail: a refused reading waits while freed memory still reaches the
     var fits = Seq{ .vals = &.{0} };
     try std.testing.expectEqual(200 * GB, settledAvail(10 * GB, 200 * GB, &fits, Seq.measure, Seq.pause));
     try std.testing.expectEqual(@as(usize, 0), fits.i);
+}
+
+test "loadRequirementBytes: a bill past every Mac's memory is refused, not wrapped" {
+    try std.testing.expectEqual(std.math.maxInt(u64), loadRequirementBytes(std.math.maxInt(u64)));
+    try std.testing.expect(memInsufficientForLoad(std.math.maxInt(u64) - 1, 512 << 30));
 }
 
 test "waitForUnload: only a load an unload just freed room for waits" {
@@ -904,12 +970,26 @@ test "availForLoad: only a load that would be refused makes media residency let 
     overrides.load_available = 64 << 30;
     var held = @import("../../../plugins/minimax_h3/h3.zig").Resident.init(std.testing.allocator);
     held.bytes = 1000;
+    held.owner = &held;
     @import("../../../plugins/minimax_h3/h3.zig").registerResident(&held);
     defer @import("../../../plugins/minimax_h3/h3.zig").unregisterResident(&held);
-    _ = availForLoad(testing.io, 1); // fits anywhere: the cache stays
+    var engine: @import("../../../host/media_jobs/plugin/engine.zig").Engine = undefined;
+    engine.handle = &held;
+    const registry = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
+    defer registry.deinit();
+    const video = try registry.registerStub("video", "video", 0);
+    video.media_plugin = &engine;
+    defer video.media_plugin = null;
+    registry.noteMediaBytes(testing.io, video, 0, 1000);
+    _ = availForLoad(registry, testing.io, 1); // fits anywhere: the cache stays
     try std.testing.expectEqual(@as(u64, 1000), held.bytes);
-    _ = availForLoad(testing.io, 1 << 50); // can never fit: the cache is released before the refusal
+    try std.testing.expectEqual(@as(u64, 1000), video.bytes_live);
+    _ = availForLoad(registry, testing.io, 1 << 50); // can never fit: the cache is released before the refusal
     try std.testing.expectEqual(@as(u64, 0), held.bytes);
+    // The next job reads the set again and counts it once.
+    held.bytes = 1000;
+    registry.noteMediaBytes(testing.io, video, 0, 1000);
+    try std.testing.expectEqual(@as(u64, 1000), video.bytes_live);
 }
 
 test "a refusal right after a two-model eviction waits for the memory to come back" {
@@ -936,12 +1016,12 @@ test "residentModelDiskBytes: with stream_experts a pack whose plugin streams th
     config.plugin = &binding;
     try std.testing.expectError(error.StreamExpertsUnsupported, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
     binding.parsed.caps.experts_stream = true;
-    const b = try streamed.Streamed.packBytes(std.testing.allocator, dir, .{ .rows = 2 });
+    const b = try streamed.Streamed.packBytes(std.testing.allocator, dir, .{ .rows = 2 }, false);
     try std.testing.expectEqual(modelDiskBytes(io, dir) - b.experts + b.slots, try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
     // A plugin's adapted config names no expert count: the bank's own sizes the rows.
     config.num_experts = 0;
     config.stream_experts_override = .on;
-    const on = try streamed.Streamed.packBytes(std.testing.allocator, dir, .on);
+    const on = try streamed.Streamed.packBytes(std.testing.allocator, dir, .on, false);
     try std.testing.expect(on.slots > 0);
     try std.testing.expectEqual(modelDiskBytes(io, dir) - on.experts + on.slots, try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
     config.stream_experts_override = null;

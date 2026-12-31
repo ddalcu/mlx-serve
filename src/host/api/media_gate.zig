@@ -1,6 +1,8 @@
 //! TextGenTarget, media/text-gen reject reasons, dropMedia
 
 const std = @import("std");
+const engines_served = @import("../engines/served.zig");
+const refusal = @import("../engines/refusal.zig");
 const chat_mod = @import("../chat/chat.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const model_registry_mod = @import("../registry/registry.zig");
@@ -14,7 +16,8 @@ const PluginEngine = @import("../media_jobs/plugin/engine.zig").Engine;
 /// from a LoadedModel by `textGenTargetOf`; kept as plain facts so the
 /// decision is hermetically testable.
 pub const TextGenTarget = struct {
-    is_encoder_only: bool = false,
+    /// An embedding model, encoder or pooled decoder: what its chat would return is noise.
+    embeds_only: bool = false,
     arch_hint: []const u8 = "",
     has_image_engine: bool = false,
     has_audio_engine: bool = false,
@@ -42,7 +45,7 @@ pub const TextGenTarget = struct {
 /// house). Older and tool-result media are dropped from the render instead
 /// (`dropMedia`), so a session that switched models, or an agent's image read,
 /// does not wedge every later turn.
-pub fn mediaRejectReason(messages: []const chat_mod.Message, continue_final: bool) ?[]const u8 {
+pub fn mediaRejectReason(messages: []const chat_mod.Message, continue_final: bool, engine: ?engines_served.Kind) ?[]const u8 {
     var i = messages.len;
     // A continuation's trailing assistant prefix belongs to the latest turn.
     if (continue_final and i > 0) i -= 1;
@@ -51,8 +54,15 @@ pub fn mediaRejectReason(messages: []const chat_mod.Message, continue_final: boo
         const m = messages[i];
         if (std.mem.eql(u8, m.role, "assistant")) break;
         if (!std.mem.eql(u8, m.role, "user")) continue;
-        if (m.images != null or m.videos != null) return "This model is serving without its vision tower (--no-vision, no vision weights, or on the Neural Engine); image/video content is not supported";
-        if (m.audio != null) return "This model is serving without its audio embedder; input_audio content is not supported";
+        const splash = engine == .splash;
+        if (m.images != null or m.videos != null) return if (splash)
+            "This model runs on Splash, which serves it without a vision tower. " ++ refusal.splash_to_mlx
+        else
+            "This model is serving without its vision tower (--no-vision, no vision weights, or on the Neural Engine); image/video content is not supported";
+        if (m.audio != null) return if (splash)
+            "This model runs on Splash, which does not serve audio input. " ++ refusal.splash_to_mlx
+        else
+            "This model is serving without its audio embedder; input_audio content is not supported";
     }
     return null;
 }
@@ -92,7 +102,7 @@ pub fn imageUrlOfPart(part: std.json.ObjectMap) ?[]const u8 {
 }
 
 pub fn textGenRejectReason(t: TextGenTarget) ?[]const u8 {
-    if (t.is_encoder_only) return "Encoder-only models do not support text generation. Use /v1/embeddings instead.";
+    if (t.embeds_only) return "Embedding models do not support text generation. Use /v1/embeddings instead.";
     if (std.mem.eql(u8, t.arch_hint, "qwen3_forced_aligner")) return "This is a forced aligner: it times the words of a transcript and serves no request itself. Target a Qwen3-ASR model on /v1/audio/transcriptions; verbose_json, srt and vtt use the aligner.";
     const modality: ?media_mod.Modality = blk: {
         if (t.has_image_engine) break :blk .image;
@@ -109,6 +119,7 @@ pub fn textGenRejectReason(t: TextGenTarget) ?[]const u8 {
         .mesh => "This is a 3D generation model; it cannot serve chat/text requests. Use POST /v1/3d/generations instead.",
         .decision => "This is a typed-decision model; it cannot serve chat/text requests. Use POST /v1/decisions instead.",
         .diarization => "This is a speaker diarizer: it labels the speakers of a transcript and serves no request itself. Target a Qwen3-ASR model on /v1/audio/transcriptions with response_format=diarized_json.",
+        .motion => "This is a motion model; it cannot serve chat/text requests. Use POST /v1/audio/motion instead.",
     };
     if (!t.has_text_lm) return "This model cannot serve text generation (no language model resident).";
     return null;
@@ -120,7 +131,7 @@ pub fn textGenTargetOf(lm: *LoadedModel) TextGenTarget {
     // `text_gen_reject` is the authoritative barrier either way.
     const cpu_state_stable = lm.state != .loading;
     return .{
-        .is_encoder_only = cpu_state_stable and lm.config != null and lm.config.?.is_encoder_only,
+        .embeds_only = cpu_state_stable and lm.config != null and lm.config.?.hasEmbeddingCapability(),
         .arch_hint = lm.arch_hint,
         .has_image_engine = PluginEngine.serves(lm.media_plugin, media_mod.Modality.image),
         .has_audio_engine = PluginEngine.serves(lm.media_plugin, media_mod.Modality.audio),
@@ -135,7 +146,7 @@ pub fn textGenTargetOf(lm: *LoadedModel) TextGenTarget {
 
 test "textGenTargetOf: reads config unless the entry is mid-load" {
     // Bar: a `.loading` entry's retained CPU state can be freed off-mutex, so
-    // the encoder-only flag must not come from `config` in that state.
+    // the embedding flag must not come from `config` in that state.
     const io = std.Io.Threaded.global_single_threaded.io();
     var reg = try model_registry_mod.ModelRegistry.init(std.testing.allocator, io, null, 3, 0, null);
     defer reg.deinit();
@@ -151,31 +162,61 @@ test "textGenTargetOf: reads config unless the entry is mid-load" {
 
     // Resident, and retained across an unload: the pre-load 400 still fires.
     e.state = .ready;
-    try std.testing.expect(textGenTargetOf(e).is_encoder_only);
+    try std.testing.expect(textGenTargetOf(e).embeds_only);
     e.state = .unloaded;
-    try std.testing.expect(textGenTargetOf(e).is_encoder_only);
+    try std.testing.expect(textGenTargetOf(e).embeds_only);
     try std.testing.expect(textGenRejectReason(textGenTargetOf(e)) != null);
 
     // Mid-load: no config read at all, so the route falls through to
     // `ensureLoaded` and the authoritative post-load check.
     e.state = .loading;
-    try std.testing.expect(!textGenTargetOf(e).is_encoder_only);
+    try std.testing.expect(!textGenTargetOf(e).embeds_only);
     try std.testing.expect(textGenRejectReason(textGenTargetOf(e)) == null);
+}
+
+test "textGenRejectReason: a decoder embedder is sent to /v1/embeddings" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try model_registry_mod.ModelRegistry.init(std.testing.allocator, io, null, 3, 0, null);
+    defer reg.deinit();
+    const e = try reg.registerStubWithArch("m", "/path/to/m", 1024, "");
+
+    var cfg = model_mod.ModelConfig{};
+    cfg.model_type = "qwen3";
+    cfg.pooling_mode = .last_token;
+    e.config = &cfg;
+    defer {
+        e.config = null;
+        e.state = .unloaded;
+    }
+    e.state = .ready;
+    const reason = textGenRejectReason(textGenTargetOf(e)) orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, reason, "/v1/embeddings") != null);
 }
 
 test "mediaRejectReason: media on a tower-less model is refused by name, text passes" {
     const t = std.testing;
     const text = [_]chat_mod.Message{.{ .role = "user", .content = "hi" }};
-    try t.expect(mediaRejectReason(&text, false) == null);
+    try t.expect(mediaRejectReason(&text, false, null) == null);
     const img = [_]chat_mod.Message{ .{ .role = "user", .content = "hi" }, .{ .role = "user", .content = "look", .images = &[_]chat_mod.ImageData{} } };
-    try t.expect(std.mem.indexOf(u8, mediaRejectReason(&img, false).?, "vision tower") != null);
+    try t.expect(std.mem.indexOf(u8, mediaRejectReason(&img, false, null).?, "vision tower") != null);
     const aud = [_]chat_mod.Message{.{ .role = "user", .content = "listen", .audio = &[_]chat_mod.AudioData{} }};
-    try t.expect(std.mem.indexOf(u8, mediaRejectReason(&aud, false).?, "audio") != null);
+    try t.expect(std.mem.indexOf(u8, mediaRejectReason(&aud, false, null).?, "audio") != null);
     const history = [_]chat_mod.Message{ img[1], .{ .role = "assistant", .content = "a house" }, .{ .role = "user", .content = "thanks" } };
-    try t.expect(mediaRejectReason(&history, false) == null);
+    try t.expect(mediaRejectReason(&history, false, null) == null);
     // A continuation's trailing assistant prefix is not the turn boundary.
     const prefill = [_]chat_mod.Message{ img[1], .{ .role = "assistant", .content = "It shows" } };
-    try t.expect(mediaRejectReason(&prefill, true) != null);
+    try t.expect(mediaRejectReason(&prefill, true, null) != null);
+}
+
+test "mediaRejectReason: a Splash model says how to use MLX instead" {
+    const t = std.testing;
+    const img = [_]chat_mod.Message{.{ .role = "user", .content = "look", .images = &[_]chat_mod.ImageData{} }};
+    const aud = [_]chat_mod.Message{.{ .role = "user", .content = "listen", .audio = &[_]chat_mod.AudioData{} }};
+    for ([_][]const chat_mod.Message{ &img, &aud }) |messages| {
+        const reason = mediaRejectReason(messages, false, .splash).?;
+        try t.expect(std.mem.indexOf(u8, reason, "Splash") != null);
+        try t.expect(std.mem.indexOf(u8, reason, "--no-splash") != null);
+    }
 }
 
 test "imageUrlOfPart: the object and bare-string shapes name the URL, any other shape is refused" {
@@ -239,9 +280,8 @@ test "textGenRejectReason: media + encoder models rejected, chat models pass (SI
     try std.testing.expect(std.mem.indexOf(u8, textGenRejectReason(.{ .arch_hint = "AudioVideo" }).?, "/v1/video/generations") != null);
     try std.testing.expect(std.mem.indexOf(u8, textGenRejectReason(.{ .has_mesh_engine = true }).?, "/v1/3d/generations") != null);
 
-    // Encoder-only keeps its dedicated message (pre-existing guard, now
-    // routed through the same decision).
-    try std.testing.expect(std.mem.indexOf(u8, textGenRejectReason(.{ .is_encoder_only = true }).?, "/v1/embeddings") != null);
+    // An embedding model names its own route.
+    try std.testing.expect(std.mem.indexOf(u8, textGenRejectReason(.{ .embeds_only = true }).?, "/v1/embeddings") != null);
     // The forced aligner serves nothing itself: it points at the ASR that uses it.
     try std.testing.expect(std.mem.indexOf(u8, textGenRejectReason(.{ .arch_hint = "qwen3_forced_aligner" }).?, "Qwen3-ASR") != null);
 

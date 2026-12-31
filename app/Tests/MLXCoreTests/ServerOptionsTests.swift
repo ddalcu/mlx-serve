@@ -6,6 +6,13 @@ import XCTest
 /// A wrong arg here would silently launch the server with the wrong config,
 /// so we lock down the contract.
 final class ServerOptionsTests: XCTestCase {
+    func testSymmetricKvQuantReachesTheServerFlag() {
+        var o = ServerOptions()
+        o.kvQuant = .sym8
+        let args = o.toCLIArgs()
+        XCTAssertEqual(args.firstIndex(of: "--kv-quant").map { args[$0 + 1] }, "sym8gs16")
+    }
+
     func testDefaultsProduceCanonicalArgs() {
         let opts = ServerOptions()
         let args = opts.toCLIArgs()
@@ -13,7 +20,7 @@ final class ServerOptionsTests: XCTestCase {
         // Always present.
         XCTAssertEqual(args.first, "--serve")
         XCTAssertTrue(contains(args, flag: "--port", value: "11234"))
-        XCTAssertTrue(contains(args, flag: "--host", value: "0.0.0.0"))
+        XCTAssertTrue(contains(args, flag: "--host", value: "127.0.0.1"))
         XCTAssertTrue(contains(args, flag: "--log-level", value: "info"))
         // Default `ctxSize == 0` means "Auto" — server picks the memory-bounded
         // safe ceiling at startup. The CLI flag is omitted entirely in that
@@ -67,11 +74,16 @@ final class ServerOptionsTests: XCTestCase {
         XCTAssertEqual(d.apiKey, "")                  // server.zig g_api_key (null = open)
         XCTAssertEqual(d.apiKeyStrict, false)         // server.zig g_api_key_strict
         XCTAssertEqual(d.enablePrefixCacheDisk, false) // server.zig prefix_cache_disk_bytes (0 = off)
+        XCTAssertEqual(d.enableRecall, false)         // mlx.zig Flags.recall
+        XCTAssertEqual(d.recallGiB, 0.0625)           // recall.zig cap_bytes (64 MiB)
+        XCTAssertEqual(d.recallShared, false)         // mlx.zig Flags.recall_shared
+        XCTAssertEqual(d.batchedDecode, true)         // main.zig no_batched_decode = false
 
         // Corollary: with defaults matching the server, a fresh launch omits
         // every match-default flag (each guard fires only on a real change).
         let args = d.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
         for flag in ["--ctx-size", "--timeout", "--no-vision", "--max-concurrent",
+                     "--no-batched-decode", "--recall", "--recall-gib", "--recall-shared",
                      "--kv-quant", "--prefix-cache-mem", "--tokenize-cache-entries",
                      "--llama-kv-quant", "--llama-cache-entries", "--skip-mem-preflight",
                      "--mlx-gguf", "--top-k", "--drafter"] {
@@ -304,6 +316,54 @@ final class ServerOptionsTests: XCTestCase {
                                flag: "--prefix-cache-mem", value: "2GB"))
     }
 
+    func testServerListensOnThisMacOnlyUnlessSomethingOpensIt() {
+        var o = ServerOptions()
+        func bound() -> String {
+            let args = o.toCLIArgs()
+            return args[args.firstIndex(of: "--host")! + 1]
+        }
+        o.host = "  "
+        XCTAssertEqual(bound(), "127.0.0.1")
+        o.apiKey = "secret"
+        XCTAssertEqual(bound(), "127.0.0.1", "a key does not open the port")
+        o.host = "0.0.0.0"
+        XCTAssertEqual(bound(), "0.0.0.0")
+
+        // Sharing models needs the network; a switch with nothing to share does not.
+        o.host = "127.0.0.1"
+        o.lanShareEnabled = true
+        o.lanShareAll = false
+        XCTAssertEqual(bound(), "127.0.0.1")
+        o.lanSharedModels = ["org/model"]
+        XCTAssertEqual(bound(), "0.0.0.0")
+        o.host = "192.168.1.20"
+        XCTAssertEqual(bound(), "192.168.1.20")
+        o.host = "localhost"
+        o.lanSharedModels = []
+        o.lanShareAll = true
+        XCTAssertEqual(bound(), "0.0.0.0")
+        o.lanShareEnabled = false
+        o.lanDiscoverEnabled = true
+        XCTAssertEqual(bound(), "localhost")
+    }
+
+    /// Every launch saved the old default, so it moves to this Mac once; a later "0.0.0.0" stays.
+    func testLegacyHostDefaultMovesToThisMacOnce() throws {
+        let defaults = UserDefaults(suiteName: "HostDefaultMigration.\(UUID().uuidString)")!
+        var opts = try JSONDecoder().decode(ServerOptions.self, from: Data(#"{"host":"0.0.0.0"}"#.utf8))
+        opts.migrateLegacyHostDefault(defaults)
+        XCTAssertEqual(opts.host, "127.0.0.1")
+
+        opts.host = "0.0.0.0"
+        opts.migrateLegacyHostDefault(defaults)
+        XCTAssertEqual(opts.host, "0.0.0.0")
+
+        var specific = ServerOptions()
+        specific.host = "192.168.1.20"
+        specific.migrateLegacyHostDefault(UserDefaults(suiteName: "HostDefaultMigration.\(UUID().uuidString)")!)
+        XCTAssertEqual(specific.host, "192.168.1.20")
+    }
+
     func testHighConcurrencySettingsSurviveReloadAndLaunch() throws {
         var opts = ServerOptions()
         opts.maxConcurrent = ServerOptions.concurrentRequestRange.upperBound
@@ -414,6 +474,19 @@ final class ServerOptionsTests: XCTestCase {
         var keyless = ServerOptions()
         keyless.apiKeyStrict = true
         XCTAssertTrue(ServerOptions().serverLaunchEquals(keyless), "strict without a key changes no launch")
+    }
+
+    func testAllowedOriginsArePassedOnlyWhenSetAndPersist() throws {
+        var o = ServerOptions()
+        o.allowOrigins = "  "
+        XCTAssertFalse(o.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--allow-origins"))
+        o.allowOrigins = " app://obsidian.md, https://a.example "
+        let args = o.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        let value = args.firstIndex(of: "--allow-origins").map { args[$0 + 1] }
+        XCTAssertEqual(value, "app://obsidian.md, https://a.example")
+        XCTAssertFalse(ServerOptions().serverLaunchEquals(o), "a new list needs a restart")
+        let stored = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(o))
+        XCTAssertEqual(stored.allowOrigins, o.allowOrigins)
     }
 
     func testServerLaunchEqualsCoversNewFields() {
@@ -579,7 +652,11 @@ extension ServerOptionsTests {
         o.enablePLD = false
         o.pldDraftLen = 7
         o.pldKeyLen = 4
+        o.enableRecall = true
+        o.recallGiB = 1
+        o.recallShared = true
         o.maxConcurrent = 4
+        o.batchedDecode = false
         o.aneSlots = 3
         o.kvQuant = .int8
         o.hotPrefixCacheEnabled = false
@@ -716,6 +793,25 @@ extension ServerOptionsTests {
         var opts = ServerOptions()
         opts.mlxGguf = true
         XCTAssertTrue(opts.toCLIArgs().contains("--mlx-gguf"))
+    }
+
+    func testSplashDefaultsOnAndEmitsNoSplashWhenOff() throws {
+        // Mirrors main.zig `launch().splash = true`: default omits the flag; turning off emits `--no-splash`.
+        XCTAssertTrue(ServerOptions().enableSplash)
+        XCTAssertFalse(ServerOptions().toCLIArgs().contains("--no-splash"))
+        var opts = ServerOptions()
+        opts.enableSplash = false
+        XCTAssertTrue(opts.toCLIArgs().contains("--no-splash"))
+        let data = try JSONEncoder().encode(opts)
+        let decoded = try JSONDecoder().decode(ServerOptions.self, from: data)
+        XCTAssertFalse(decoded.enableSplash)
+
+        let info = ModelInfo(name: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", quantBits: 4, layers: 40,
+                             hiddenSize: 2048, vocabSize: 248320, contextLength: 1048576,
+                             modelMaxTokens: 1048576, engineName: "splash")
+        XCTAssertEqual(info.engine, .splash)
+        XCTAssertEqual(info.engineBadge, "Splash")
+        XCTAssertFalse(ServerEngine.splash.isMlxPath)
     }
 
     func testAStaleSsdStreamingKeyStillDecodes() throws {
@@ -933,6 +1029,39 @@ extension ServerOptionsTests {
         XCTAssertEqual(back.wakePhrase, "hey jarvis")
     }
 
+    func testVoiceSilenceTimeoutSurvivesSettingsRoundTrip() throws {
+        let legacy = try JSONDecoder().decode(ServerOptions.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacy.voiceSilenceTimeout, 1.1)
+        var options = legacy
+        options.voiceSilenceTimeout = 2.5
+        let saved = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(options))
+        XCTAssertEqual(saved.voiceSilenceTimeout, 2.5)
+        XCTAssertEqual(saved.transcriptAutoStopMinutes, 10)
+        XCTAssertTrue(legacy.serverLaunchEquals(saved))
+    }
+
+    func testVoiceSilenceTimeoutStaysWithinSliderRange() throws {
+        for (input, expected) in [(0, 0.5), (60, 5.0)] {
+            let data = Data(#"{"voiceSilenceTimeout":\#(input)}"#.utf8)
+            XCTAssertEqual(try JSONDecoder().decode(ServerOptions.self, from: data).voiceSilenceTimeout, expected)
+        }
+    }
+
+    func testThinkingSoundDefaultsDecodesTolerantlyAndNeedsNoRestart() throws {
+        let defaults = ServerOptions()
+        XCTAssertTrue(defaults.thinkingSound)
+
+        let legacy = try JSONDecoder().decode(ServerOptions.self, from: Data("{}".utf8))
+        XCTAssertTrue(legacy.thinkingSound)
+
+        var muted = defaults
+        muted.thinkingSound = false
+        let back = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(muted))
+        XCTAssertFalse(back.thinkingSound)
+        XCTAssertTrue(defaults.serverLaunchEquals(muted))
+        XCTAssertEqual(muted.toCLIArgs(), defaults.toCLIArgs())
+    }
+
     // MARK: - LAN sharing flags
 
     /// Everything LAN defaults OFF: a default launch must stay flag-free
@@ -1123,5 +1252,85 @@ extension ServerOptionsTests {
         XCTAssertEqual(ServerOptions.idleEvictLabel(1800), "30 min")
         XCTAssertEqual(ServerOptions.idleEvictLabel(3600), "1 hr")
         XCTAssertEqual(ServerOptions.idleEvictLabel(7200), "2 hr")
+    }
+
+    /// Bar: --recall-* flags imply --recall server-side, so sub-options never emit or dirty launch while Recall is off.
+    func testRecallFlagsEmitOnlyWhenRecallIsEnabled() throws {
+        var opts = ServerOptions()
+        opts.recallGiB = 1
+        opts.recallShared = true
+        let offArgs = opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        XCTAssertFalse(offArgs.contains("--recall"))
+        XCTAssertFalse(offArgs.contains("--recall-gib"))
+        XCTAssertFalse(offArgs.contains("--recall-shared"))
+        XCTAssertTrue(ServerOptions().serverLaunchEquals(opts))
+
+        opts.enableRecall = true
+        opts.recallGiB = ServerOptions.defaultRecallGiB
+        opts.recallShared = false
+        let baseOnArgs = opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        XCTAssertTrue(baseOnArgs.contains("--recall"))
+        XCTAssertFalse(baseOnArgs.contains("--recall-gib"))
+        XCTAssertFalse(baseOnArgs.contains("--recall-shared"))
+        XCTAssertFalse(ServerOptions().serverLaunchEquals(opts))
+
+        opts.recallGiB = 0.25
+        opts.recallShared = true
+        let customArgs = opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        XCTAssertTrue(customArgs.contains("--recall"))
+        XCTAssertTrue(contains(customArgs, flag: "--recall-gib", value: "0.25"))
+        XCTAssertTrue(customArgs.contains("--recall-shared"))
+
+        opts.recallGiB = 2
+        XCTAssertTrue(contains(opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB),
+                               flag: "--recall-gib", value: "2"))
+
+        // Out-of-range stored values must never trap or pass a flag that main.zig exits(1) on.
+        for raw in ["-1", "0", "1e-7", "1e20"] {
+            let malformed = try JSONDecoder().decode(
+                ServerOptions.self, from: Data("{\"enableRecall\":true,\"recallGiB\":\(raw)}".utf8))
+            XCTAssertEqual(malformed.recallGiB, ServerOptions.defaultRecallGiB, "raw: \(raw)")
+            XCTAssertFalse(malformed.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--recall-gib"))
+        }
+    }
+
+    /// Bar: presets ascend, cover the 64 MiB default, format humanly, and expose metadata with the disk-record disclosure.
+    func testRecallPresetsLabelsAndMetadata() throws {
+        let presets = ServerOptions.recallGiBPresets
+        XCTAssertTrue(presets.contains(ServerOptions.defaultRecallGiB))
+        XCTAssertEqual(presets, presets.sorted())
+        XCTAssertEqual(ServerOptions.recallGiBLabel(0.0625), "64 MB")
+        XCTAssertEqual(ServerOptions.recallGiBLabel(0.5), "512 MB")
+        XCTAssertEqual(ServerOptions.recallGiBLabel(2), "2 GB")
+        XCTAssertTrue(ServerOptions.recallGiBChoices(including: 0.75).contains(0.75))
+
+        for key in ["enableRecall", "recallGiB", "recallShared"] {
+            let field = try XCTUnwrap(ServerOptions.serverFlagFields[key], key)
+            XCTAssertFalse(field.title.isEmpty)
+            XCTAssertFalse(field.explainer.isEmpty)
+            XCTAssertTrue(field.needsRestart)
+        }
+        let cost = try XCTUnwrap(ServerOptions.serverFlagFields["enableRecall"]?.cost)
+        XCTAssertTrue(cost.lowercased().contains("prompt") && cost.lowercased().contains("token"))
+    }
+
+    /// Bar: batchedDecode defaults on (flag omitted), emits --no-batched-decode when off, and decodes legacy blobs on.
+    func testBatchedDecodeEmitsOptOutAndTriggersRestart() throws {
+        let base = ServerOptions()
+        XCTAssertTrue(base.batchedDecode)
+        XCTAssertFalse(base.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--no-batched-decode"))
+
+        var serial = base
+        serial.batchedDecode = false
+        XCTAssertTrue(serial.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--no-batched-decode"))
+        XCTAssertFalse(base.serverLaunchEquals(serial))
+
+        let legacy = try JSONDecoder().decode(ServerOptions.self, from: Data("{}".utf8))
+        XCTAssertTrue(legacy.batchedDecode)
+
+        let field = try XCTUnwrap(ServerOptions.serverFlagFields["batchedDecode"])
+        XCTAssertFalse(field.title.isEmpty)
+        XCTAssertFalse(field.explainer.isEmpty)
+        XCTAssertTrue(field.needsRestart)
     }
 }

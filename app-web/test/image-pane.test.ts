@@ -5,7 +5,10 @@ import { chatModel, imageModel, kreaModel, mockApi, PNG_1X1 } from "./support/mo
 import { mountApp } from "./support/mount";
 
 let ui: Awaited<ReturnType<typeof mountApp>> | undefined;
-afterEach(() => ui?.unmount());
+afterEach(() => {
+  ui?.unmount();
+  vi.restoreAllMocks();
+});
 const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, " ").trim() ?? "";
 
 async function imagePane(models: object[] = [imageModel, chatModel]) {
@@ -21,6 +24,83 @@ const saved = () => [...ui!.library.items.values()].filter((i) => i.type === "im
 const posts = (api: ReturnType<typeof mockApi>) => api.requests.filter((r) => r.path === "/v1/images/generations");
 
 describe("Image pane", () => {
+  it("a failed LAN poll keeps the same server's model menu and edit controls until an authoritative response", async () => {
+    const { ui, api } = await imagePane();
+    const poll = async (status: number) => {
+      vi.stubGlobal("fetch", (input: string, init: RequestInit) => {
+        if (!input.endsWith("/v1/models")) return api.fetch(input, init);
+        if (!status) throw new TypeError("Disconnected");
+        return Response.json({ data: [] }, { status });
+      });
+      await ui.app.connection.refresh();
+      flushSync();
+    };
+    for (const status of [0, 503]) {
+      await poll(status);
+      expect(ui.app.connection.status).toBe("error");
+      expect(text(ui.q("#image-model-menu"))).toContain(imageModel.id);
+      expect(ui.q("#image-choose")).not.toBeNull();
+    }
+    await poll(403);
+    expect(ui.q("#image-choose")).toBeNull();
+    vi.stubGlobal("fetch", api.fetch);
+    await ui.app.connection.refresh();
+    await poll(200);
+    expect(ui.q("#image-choose")).toBeNull();
+  });
+
+  function mockImages(width: number, height: number) {
+    vi.stubGlobal("createImageBitmap", undefined);
+    vi.stubGlobal("Image", class {
+      naturalWidth = width;
+      naturalHeight = height;
+      onload?: () => void;
+      set src(_: string) { queueMicrotask(() => this.onload?.()); }
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+    return vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64," + PNG_1X1);
+  }
+
+  it("fits a photo whose decoded PNG exceeds the draft limit, keeping its aspect ratio", async () => {
+    const { ui } = await imagePane();
+    mockImages(4032, 3024).mockReturnValueOnce("data:image/png;base64," + "A".repeat(15 * 1024 * 1024));
+    await ui.app.image.attach([new File(["photo"], "photo.jpg", { type: "image/jpeg" })]);
+    expect(ui.app.image.sourceError).toBe("");
+    const [ref] = ui.app.image.refs;
+    expect(ref.base64).toBe(PNG_1X1);
+    expect(ref.width).toBeLessThan(4032);
+    expect(ref.width / ref.height).toBeCloseTo(4 / 3);
+  });
+
+  it("accepts picked and dropped images without createImageBitmap, including a PNG without a MIME type", async () => {
+    const { ui, api } = await imagePane();
+    mockImages(512, 384);
+    const input = ui.q<HTMLInputElement>("#image-files")!;
+    const click = vi.spyOn(input, "click");
+    await ui.click("#image-choose");
+    expect(click).toHaveBeenCalledOnce();
+    const png = Uint8Array.from(atob(PNG_1X1), (c) => c.charCodeAt(0));
+    Object.defineProperty(input, "files", { value: [new File([png], "pick.png", { type: "image/png" })] });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(ui.app.image.attaching).toBe(false));
+    const files = [new File([png], "drop.PNG"), new File([png], "second.png", { type: "image/png" })];
+    ui.q("#image-sources")!.dispatchEvent(Object.assign(new Event("drop", { bubbles: true }), { dataTransfer: { files } }));
+    files.length = 0;
+    await vi.waitFor(() => expect(ui.app.image.attaching).toBe(false));
+    expect(ui.qa<HTMLImageElement>(".image-ref img").map((i) => i.alt)).toEqual(["pick.png", "drop.PNG", "second.png"]);
+    await ui.type("#image-prompt", "make it winter");
+    await ui.click(generate());
+    await vi.waitFor(() => expect(ui.q("#image-result")).not.toBeNull());
+    expect(posts(api)[0].body).toMatchObject({ mode: "edit", image: PNG_1X1, ref_images: [PNG_1X1, PNG_1X1] });
+  });
+
+  it("shows a rejected file beside the upload controls", async () => {
+    const { ui } = await imagePane();
+    await ui.app.image.attach([new File(["text"], "note.txt", { type: "text/plain" })]);
+    flushSync();
+    expect(text(ui.q("#image-sources"))).toContain("Choose a PNG, JPEG or WebP image.");
+  });
+
   it("opens on the loaded-or-first image model with its own defaults, and Generate waits for a prompt", async () => {
     const { ui } = await imagePane();
     expect(ui.app.image.d.model).toBe("m/flux");

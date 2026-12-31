@@ -418,12 +418,25 @@ fn rawBytes(a: mlx.mlx_array) ?[*]const u8 {
     };
 }
 
+/// Whether a failed restore says nothing about the files, so the record stays. With `had_error` another
+/// call's message holds the latch and this one's cannot be read. Ask while the latch still stands.
+pub fn restoreFailurePassing(err: anyerror, had_error: bool) bool {
+    return err == error.OutOfMemory or err == error.DiskCacheRestoreDeferred or had_error or mlx.latchedErrorIsPassing();
+}
+
+/// Callers invalidate the entry on `MlxError`, so a passing failure leaves under another name.
+fn restoreError(err: anyerror, had_error: bool) anyerror {
+    return if (err == error.MlxError and restoreFailurePassing(err, had_error)) error.DiskCacheRestoreDeferred else err;
+}
+
 pub const DiskTier = struct {
     allocator: std.mem.Allocator,
     blob_allocator: std.mem.Allocator,
     io: std.Io,
     /// Absolute root for this model's entries (`<base>/<fingerprint>`). Owned.
     root: []u8,
+    /// `lockRoot`'s file, when this tier owns its root against other processes.
+    root_lock: ?std.Io.File = null,
     /// Byte budget across all entries. 0 = unbounded.
     max_bytes: u64,
     chunk_tokens: u32,
@@ -538,6 +551,19 @@ pub const DiskTier = struct {
     pub const ModuleCandidate = struct { id: u64, n: u32, prefix_key: u64 };
     pub const ModuleCancellation = enum { memory_pressure, unload, invalidation, shutdown_expiry, holder_exhaustion, superseded };
     const PendingModuleFile = struct { id: u64, path: []u8, bytes: []u8, meta: bool };
+
+    /// One process per root: two scans hand out the same entry ids and delete each other's unfinished records.
+    /// Take it before `init` scans; `root_lock` holds it until `deinit`, and the kernel no longer than the process.
+    pub fn lockRoot(allocator: std.mem.Allocator, io: std.Io, base_dir: []const u8, fingerprint: []const u8) !std.Io.File {
+        if (base_dir.len == 0 or !std.fs.path.isAbsolute(base_dir)) return error.BadDiskCacheDir;
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}/lock", .{ base_dir, fingerprint });
+        defer allocator.free(path);
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+        return std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.WouldBlock => error.DiskCacheInUse,
+            else => err,
+        };
+    }
 
     /// Create the tier rooted at `<base>/<fingerprint>` and scan whatever
     /// already exists there. Crash leftovers (no meta.json) are deleted.
@@ -973,15 +999,22 @@ pub const DiskTier = struct {
         const idx = self.moduleIndex(id) orelse return error.DiskCacheModuleMissing;
         const e = &self.entries.items[idx];
         if (e.poisoned or e.module.?.state != .committed) return error.DiskCacheModuleMissing;
-        errdefer self.retireModuleEntry(e, .failed, "module import read failed");
-        try self.validateModuleFiles(e);
+        self.validateModuleFiles(e) catch |err| return self.failModuleRead(e, err, had_error);
         var list = std.ArrayList(NamedTensor).empty;
         errdefer self.freeNamed(&list);
         const cpu = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(cpu);
-        for (e.module.?.manifest.part_bytes, 0..) |_, part| try self.loadModulePart(e, @intCast(part), &list, cpu);
+        for (e.module.?.manifest.part_bytes, 0..) |_, part| {
+            self.loadModulePart(e, @intCast(part), &list, cpu) catch |err| return self.failModuleRead(e, err, had_error);
+        }
         e.last_used = self.bump();
         return list;
+    }
+
+    fn failModuleRead(self: *DiskTier, e: *IndexEntry, err: anyerror, had_error: bool) anyerror {
+        const named = restoreError(err, had_error);
+        if (!restoreFailurePassing(named, had_error)) self.retireModuleEntry(e, .failed, "module import read failed");
+        return named;
     }
 
     fn loadModulePart(self: *DiskTier, e: *const IndexEntry, part: u32, list: *std.ArrayList(NamedTensor), cpu: mlx.mlx_stream) !void {
@@ -1333,6 +1366,8 @@ pub const DiskTier = struct {
         }
         self.entries.deinit(self.allocator);
         self.allocator.free(self.root);
+        // Last: the writer has drained.
+        if (self.root_lock) |f| f.close(self.io);
     }
 
     /// Free everything an IndexEntry owns. Every removal path (deinit,
@@ -1372,11 +1407,12 @@ pub const DiskTier = struct {
     }
 
     /// Sweep other models' fingerprints under the same base: strays always, LRU once they
-    /// collectively exceed one budget's worth. SSD-first only.
+    /// collectively exceed one budget's worth. Every tier sweeps: nothing else removes a root
+    /// whose weights, settings or model are gone.
     pub fn sweepSiblings(self: *DiskTier) void {
-        if (!self.ssd_first) return;
         const base = self.base_dir orelse return;
-        self.refreshDiskBudget();
+        if (self.max_bytes == 0) return;
+        if (self.ssd_first) self.refreshDiskBudget();
         sweepBase(self.allocator, self.io, base, self.root, self.max_bytes);
     }
 
@@ -1497,7 +1533,7 @@ pub const DiskTier = struct {
         // This entry's staged chunks must be on disk before the readback.
         self.drainEntry(self.entries.items[idx].id);
         const e = &self.entries.items[idx];
-        try self.restoreKvInto(cache, e, limit, s);
+        self.restoreKvInto(cache, e, limit, s) catch |err| return restoreError(err, had_error);
         e.last_used = self.bump();
         // Bump meta.json mtime so cross-restart LRU sees the use.
         self.writeMeta(e.*) catch {};
@@ -1527,7 +1563,7 @@ pub const DiskTier = struct {
         if (std.mem.indexOfScalar(u32, e.ssm_positions, cp_pos) == null) return error.DiskCacheNoCheckpoint;
         // Load the checkpoint FIRST (transient, no side effects on the live
         // state) so a corrupt/missing file fails before the cache is touched.
-        var cp = try self.loadSsmFile(e.id, cp_pos, ssm_entries.len);
+        var cp = self.loadSsmFile(e.id, cp_pos, ssm_entries.len) catch |err| return restoreError(err, had_error);
         defer cp.deinit(self.allocator);
         const want_rows = DiskTier.qsaHistoryRowsOf(&cp);
         // The overlay is owed unless the pooled bank is on THIS checkpoint: every checkpoint
@@ -1571,9 +1607,9 @@ pub const DiskTier = struct {
             if (qsa_overlay) |*q| q.deinit(self.allocator);
             qsa_overlay = .{ .pos = 0, .layers = try self.allocator.alloc(transformer_mod.SSMCacheEntrySnapshot, 0) };
         }
-        try self.restoreKvInto(cache, e, cp_pos, s);
+        self.restoreKvInto(cache, e, cp_pos, s) catch |err| return restoreError(err, had_error);
         errdefer cache.truncate(0, s) catch {};
-        try transformer_mod.restoreSsmCheckpoint(ssm_entries, &cp);
+        transformer_mod.restoreSsmCheckpoint(ssm_entries, &cp) catch |err| return restoreError(err, had_error);
         errdefer {
             for (ssm_entries) |*ent| {
                 _ = mlx.mlx_array_free(ent.conv_state);
@@ -1586,7 +1622,7 @@ pub const DiskTier = struct {
             }
         }
         if (qsa_overlay) |*qsa_cp| {
-            try transformer_mod.applyQsaHistoryAt(ssm_entries, qsa_cp, cp_pos, s, true);
+            transformer_mod.applyQsaHistoryAt(ssm_entries, qsa_cp, cp_pos, s, true) catch |err| return restoreError(err, had_error);
         }
         e.last_used = self.bump();
         self.writeMeta(e.*) catch {};
@@ -1652,10 +1688,10 @@ pub const DiskTier = struct {
         const load_s = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(load_s);
 
-        const kinds: []const []const u8 = if (quant.scheme == .off)
-            &.{ "k", "v" }
-        else
-            &.{ "k", "v", "ks", "kb", "vs", "vb" };
+        const kinds: []const []const u8 = kvKinds(quant.scheme);
+        if (quant.scheme == .sym_i8 and (quant.bits != 8 or quant.group_size != kv_quant.sym_i8_group_size)) {
+            return error.DiskCacheCorruptChunk;
+        }
 
         // Each chunk writes into one preallocated destination per layer (`slice_update` donates it in
         // place), so a restore never holds every chunk next to a concatenated copy.
@@ -1736,6 +1772,7 @@ pub const DiskTier = struct {
                         try mlx.check(rc);
                         arr = sliced;
                     }
+                    if (!validateKvTensorLayout(quant, ki, arr)) return error.DiskCacheCorruptChunk;
                     const slot = &dst_bufs[li * kinds.len + ki];
                     const arr_shape = mlx.getShape(arr);
                     const dst_start = [_]c_int{ 0, 0, @intCast(write_off), 0 };
@@ -1790,19 +1827,33 @@ pub const DiskTier = struct {
             _ = mlx.mlx_array_free(dst.values);
             dst.values = dst_bufs[base + 1];
             dst_bufs[base + 1] = .{ .ctx = null };
-            if (quant.scheme != .off) {
-                _ = mlx.mlx_array_free(dst.keys_scales);
-                dst.keys_scales = dst_bufs[base + 2];
-                dst_bufs[base + 2] = .{ .ctx = null };
-                _ = mlx.mlx_array_free(dst.keys_biases);
-                dst.keys_biases = dst_bufs[base + 3];
-                dst_bufs[base + 3] = .{ .ctx = null };
-                _ = mlx.mlx_array_free(dst.values_scales);
-                dst.values_scales = dst_bufs[base + 4];
-                dst_bufs[base + 4] = .{ .ctx = null };
-                _ = mlx.mlx_array_free(dst.values_biases);
-                dst.values_biases = dst_bufs[base + 5];
-                dst_bufs[base + 5] = .{ .ctx = null };
+            switch (quant.scheme) {
+                .off => {},
+                .sym_i8 => {
+                    _ = mlx.mlx_array_free(dst.keys_scales);
+                    dst.keys_scales = dst_bufs[base + 2];
+                    dst_bufs[base + 2] = .{ .ctx = null };
+                    _ = mlx.mlx_array_free(dst.values_scales);
+                    dst.values_scales = dst_bufs[base + 3];
+                    dst_bufs[base + 3] = .{ .ctx = null };
+                    if (!validateSym8LayerWidths(dst.keys, dst.keys_scales, dst.values, dst.values_scales, quant.group_size)) {
+                        return error.DiskCacheCorruptChunk;
+                    }
+                },
+                .affine => {
+                    _ = mlx.mlx_array_free(dst.keys_scales);
+                    dst.keys_scales = dst_bufs[base + 2];
+                    dst_bufs[base + 2] = .{ .ctx = null };
+                    _ = mlx.mlx_array_free(dst.keys_biases);
+                    dst.keys_biases = dst_bufs[base + 3];
+                    dst_bufs[base + 3] = .{ .ctx = null };
+                    _ = mlx.mlx_array_free(dst.values_scales);
+                    dst.values_scales = dst_bufs[base + 4];
+                    dst_bufs[base + 4] = .{ .ctx = null };
+                    _ = mlx.mlx_array_free(dst.values_biases);
+                    dst.values_biases = dst_bufs[base + 5];
+                    dst_bufs[base + 5] = .{ .ctx = null };
+                },
             }
             dst.offset = limit;
             dst.initialized = true;
@@ -2548,16 +2599,17 @@ pub const DiskTier = struct {
     fn insertSpecTensors(self: *DiskTier, map: mlx.mlx_map_string_to_array, prefix: []const u8, sc: SpecCommit, s: mlx.mlx_stream) !SpecMeta {
         if (sc.step == 0) return error.DiskCacheEmptyEntry;
         const limit: u32 = @intCast(sc.step);
-        const affine = sc.config.scheme != .off;
+        const is_quant = sc.config.isQuant();
+        const has_biases = sc.config.hasBiases();
         for (sc.entries, 0..) |*entry, li| {
             if (!entry.initialized) continue;
             try self.insertSpecSlice(map, prefix, li, "k", try splitRows(entry.prefix_keys, entry.keys, @intCast(entry.prefix_len), 0, limit, s));
             try self.insertSpecSlice(map, prefix, li, "v", try splitRows(entry.prefix_values, entry.values, @intCast(entry.prefix_len), 0, limit, s));
-            if (affine) {
+            if (is_quant) {
                 try self.insertSpecSlice(map, prefix, li, "ks", try sliceRows(entry.keys_scales, 0, limit, s));
-                try self.insertSpecSlice(map, prefix, li, "kb", try sliceRows(entry.keys_biases, 0, limit, s));
+                if (has_biases) try self.insertSpecSlice(map, prefix, li, "kb", try sliceRows(entry.keys_biases, 0, limit, s));
                 try self.insertSpecSlice(map, prefix, li, "vs", try sliceRows(entry.values_scales, 0, limit, s));
-                try self.insertSpecSlice(map, prefix, li, "vb", try sliceRows(entry.values_biases, 0, limit, s));
+                if (has_biases) try self.insertSpecSlice(map, prefix, li, "vb", try sliceRows(entry.values_biases, 0, limit, s));
             }
         }
         // v5 head half: the QSA raw-key history and pooled bank go in whole.
@@ -2673,10 +2725,10 @@ pub const DiskTier = struct {
             .dflash => "d",
             .mtp => "m",
         };
-        const kinds: []const []const u8 = if (meta.quant.scheme == .off)
-            &.{ "k", "v" }
-        else
-            &.{ "k", "v", "ks", "kb", "vs", "vb" };
+        const kinds: []const []const u8 = kvKinds(meta.quant.scheme);
+        if (meta.quant.scheme == .sym_i8 and (meta.quant.bits != 8 or meta.quant.group_size != kv_quant.sym_i8_group_size)) {
+            return null;
+        }
 
         const entries = self.allocator.alloc(transformer_mod.KVCacheEntry, expected_layers) catch return null;
         for (entries) |*en| en.* = transformer_mod.newEmptyKVEntry();
@@ -2701,34 +2753,65 @@ pub const DiskTier = struct {
                     ok = false; // partial layer = corrupt
                     break :outer;
                 }
-                // transfer the +1 handed by _get, replacing the empty handle
-                switch (ki) {
-                    0 => {
-                        _ = mlx.mlx_array_free(en.keys);
-                        en.keys = arr;
-                    },
-                    1 => {
-                        _ = mlx.mlx_array_free(en.values);
-                        en.values = arr;
-                    },
-                    2 => {
-                        _ = mlx.mlx_array_free(en.keys_scales);
-                        en.keys_scales = arr;
-                    },
-                    3 => {
-                        _ = mlx.mlx_array_free(en.keys_biases);
-                        en.keys_biases = arr;
-                    },
-                    4 => {
-                        _ = mlx.mlx_array_free(en.values_scales);
-                        en.values_scales = arr;
-                    },
-                    5 => {
-                        _ = mlx.mlx_array_free(en.values_biases);
-                        en.values_biases = arr;
-                    },
-                    else => unreachable,
+                if (!validateKvTensorLayout(meta.quant, ki, arr)) {
+                    _ = mlx.mlx_array_free(arr);
+                    ok = false;
+                    break :outer;
                 }
+                // transfer the +1 handed by _get, replacing the empty handle
+                if (meta.quant.scheme == .sym_i8) {
+                    switch (ki) {
+                        0 => {
+                            _ = mlx.mlx_array_free(en.keys);
+                            en.keys = arr;
+                        },
+                        1 => {
+                            _ = mlx.mlx_array_free(en.values);
+                            en.values = arr;
+                        },
+                        2 => {
+                            _ = mlx.mlx_array_free(en.keys_scales);
+                            en.keys_scales = arr;
+                        },
+                        3 => {
+                            _ = mlx.mlx_array_free(en.values_scales);
+                            en.values_scales = arr;
+                        },
+                        else => unreachable,
+                    }
+                } else {
+                    switch (ki) {
+                        0 => {
+                            _ = mlx.mlx_array_free(en.keys);
+                            en.keys = arr;
+                        },
+                        1 => {
+                            _ = mlx.mlx_array_free(en.values);
+                            en.values = arr;
+                        },
+                        2 => {
+                            _ = mlx.mlx_array_free(en.keys_scales);
+                            en.keys_scales = arr;
+                        },
+                        3 => {
+                            _ = mlx.mlx_array_free(en.keys_biases);
+                            en.keys_biases = arr;
+                        },
+                        4 => {
+                            _ = mlx.mlx_array_free(en.values_scales);
+                            en.values_scales = arr;
+                        },
+                        5 => {
+                            _ = mlx.mlx_array_free(en.values_biases);
+                            en.values_biases = arr;
+                        },
+                        else => unreachable,
+                    }
+                }
+            }
+            if (meta.quant.scheme == .sym_i8 and !validateSym8LayerWidths(en.keys, en.keys_scales, en.values, en.values_scales, meta.quant.group_size)) {
+                ok = false;
+                break :outer;
             }
             en.offset = meta.step;
             en.initialized = true;
@@ -2747,11 +2830,13 @@ pub const DiskTier = struct {
                 if (!en.initialized) continue;
                 _ = mlx.mlx_vector_array_append_value(vec, en.keys);
                 _ = mlx.mlx_vector_array_append_value(vec, en.values);
-                if (meta.quant.scheme != .off) {
+                if (meta.quant.isQuant()) {
                     _ = mlx.mlx_vector_array_append_value(vec, en.keys_scales);
-                    _ = mlx.mlx_vector_array_append_value(vec, en.keys_biases);
                     _ = mlx.mlx_vector_array_append_value(vec, en.values_scales);
-                    _ = mlx.mlx_vector_array_append_value(vec, en.values_biases);
+                    if (meta.quant.hasBiases()) {
+                        _ = mlx.mlx_vector_array_append_value(vec, en.keys_biases);
+                        _ = mlx.mlx_vector_array_append_value(vec, en.values_biases);
+                    }
                 }
                 count += 1;
             }
@@ -2874,7 +2959,8 @@ pub const DiskTier = struct {
         var list = std.ArrayList(NamedTensor).empty;
         defer self.freeNamed(&list);
 
-        const affine = config.scheme != .off;
+        const is_quant = config.isQuant();
+        const has_biases = config.hasBiases();
         for (kv_entries, 0..) |*entry, li| {
             if (!entry.initialized) continue;
             if (entry.keep > 0 and !with_rings) continue;
@@ -2883,11 +2969,11 @@ pub const DiskTier = struct {
             const r1: u32 = c1 - @as(u32, @intCast(entry.base));
             try self.appendSlice(&list, li, "k", try splitRows(entry.prefix_keys, entry.keys, @intCast(entry.prefix_len), r0, r1, s));
             try self.appendSlice(&list, li, "v", try splitRows(entry.prefix_values, entry.values, @intCast(entry.prefix_len), r0, r1, s));
-            if (affine) {
+            if (is_quant) {
                 try self.appendSlice(&list, li, "ks", try sliceRows(entry.keys_scales, r0, r1, s));
-                try self.appendSlice(&list, li, "kb", try sliceRows(entry.keys_biases, r0, r1, s));
+                if (has_biases) try self.appendSlice(&list, li, "kb", try sliceRows(entry.keys_biases, r0, r1, s));
                 try self.appendSlice(&list, li, "vs", try sliceRows(entry.values_scales, r0, r1, s));
-                try self.appendSlice(&list, li, "vb", try sliceRows(entry.values_biases, r0, r1, s));
+                if (has_biases) try self.appendSlice(&list, li, "vb", try sliceRows(entry.values_biases, r0, r1, s));
             }
         }
 
@@ -3808,6 +3894,8 @@ pub const DiskTier = struct {
     /// downgrade discard the whole tier. v6 = inherited chunks, v5 = the MTP head's QSA half.
     fn metaVersionFor(e: IndexEntry) u8 {
         if (e.kind == .module) return 10;
+        // v12 = a cache variant's rows: an older reader would serve them to any request.
+        if (e.quant.variant != 0) return 12;
         // v11 = ring layers missing from the chunks before `ring.from`: an older reader would restore them short.
         if (e.ring != null) return 11;
         // v9 = media-keyed identity: an older reader must NOT load these into
@@ -3852,6 +3940,8 @@ pub const DiskTier = struct {
             try out.print(a, "{{\"pos\":{d},\"bytes\":{d}}}", .{ pos, sz });
         }
         try out.appendSlice(a, "]");
+        // Signed decimal, as media keys below: the reader yields a signed integer.
+        if (e.quant.variant != 0) try out.print(a, ",\"variant\":{d}", .{@as(i64, @bitCast(e.quant.variant))});
         if (e.qsa_history_rows > 0 or e.qsa_history_bytes > 0) {
             try out.print(a, ",\"qsa_history\":{{\"bytes\":{d},\"rows\":{d},\"inherited\":{}}}", .{
                 e.qsa_history_bytes,
@@ -4004,15 +4094,23 @@ pub const DiskTier = struct {
 
     fn moduleQuant(m: module_record.Envelope) !kv_quant.KVQuantConfig {
         const scheme = std.meta.stringToEnum(kv_quant.Scheme, m.scheme) orelse return error.BadModuleHeader;
-        if (scheme == .off) {
-            const dense = kv_quant.KVQuantConfig.dense;
-            if (m.bits != dense.bits or m.group_size != dense.group_size) return error.BadModuleHeader;
-            return dense;
-        }
-        if (scheme != .affine or (m.bits != 4 and m.bits != 8) or m.group_size == 0) return error.BadModuleHeader;
-        var quant = kv_quant.KVQuantConfig.affine(m.bits);
-        quant.group_size = m.group_size;
-        return quant;
+        return switch (scheme) {
+            .off => blk: {
+                const dense = kv_quant.KVQuantConfig.dense;
+                if (m.bits != dense.bits or m.group_size != dense.group_size) return error.BadModuleHeader;
+                break :blk dense;
+            },
+            .affine => blk: {
+                if ((m.bits != 4 and m.bits != 8) or m.group_size == 0) return error.BadModuleHeader;
+                var quant = kv_quant.KVQuantConfig.affine(m.bits);
+                quant.group_size = m.group_size;
+                break :blk quant;
+            },
+            .sym_i8 => blk: {
+                if (m.bits != 8 or m.group_size != kv_quant.sym_i8_group_size) return error.BadModuleHeader;
+                break :blk kv_quant.KVQuantConfig.symI8();
+            },
+        };
     }
 
     fn loadEntry(self: *DiskTier, id: u64) ?LoadedEntry {
@@ -4037,8 +4135,8 @@ pub const DiskTier = struct {
         // v9 adds media spans (meta "media"). A v9 entry read by an older binary
         // fails that binary's gate and is dropped — the honest outcome for
         // media-keyed rows, never a token-only restore past a placeholder.
-        if (version < 2 or version > 11) return null;
-        const ring: ?RingMeta = if (version == 11) (parseRingMeta(obj) orelse return null) else null;
+        if (version < 2 or version > 12) return null;
+        const ring: ?RingMeta = if (version == 11 or obj.contains("ring")) (parseRingMeta(obj) orelse return null) else null;
         // v6: the leading `inherited_chunks` chunk files are hard links into a donor's.
         const inherited_rec: u64 = jsonU64(obj, "inherited_chunks") orelse 0;
         var kv_len = jsonU64(obj, "kv_len") orelse return null;
@@ -4054,7 +4152,8 @@ pub const DiskTier = struct {
         if (chunk_tokens != self.chunk_tokens) return null;
         if (kv_len == 0 or kv_len > n_tokens) return null;
 
-        const quant = manifestQuant(obj) orelse return null;
+        var quant = manifestQuant(obj) orelse return null;
+        if (version == 12) quant.variant = @bitCast(jsonInt(i64, obj, "variant") orelse return null);
 
         const n_chunks: u64 = (kv_len + chunk_tokens - 1) / chunk_tokens;
         if (chunk_bytes_v.array.items.len != n_chunks) return null;
@@ -4306,8 +4405,8 @@ pub const DiskTier = struct {
 /// the stale KV (GC'd by the disk budget eventually; different fingerprint
 /// dirs never mix). 16 hex chars of XxHash64.
 /// Root-wide LRU sweep across sibling model fingerprints (never `keep_root`, which the tier's
-/// own `scan` owns), oldest first until they fit `sibling_budget`, plus index-less strays that
-/// are old enough to be crash leftovers. Best effort.
+/// own `scan` owns, nor a root a server holds), oldest first until they fit `sibling_budget`, plus
+/// index-less strays that are old enough to be crash leftovers. Best effort.
 pub fn sweepBase(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -4333,6 +4432,9 @@ pub fn sweepBase(
         const fp_abs = std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, fp.name }) catch continue;
         defer allocator.free(fp_abs);
         if (std.mem.eql(u8, fp_abs, keep_root)) continue; // the live tier owns its own
+        // Another loaded model's (or server's) live root: its owner keeps it to its own budget.
+        const lock = DiskTier.lockRoot(allocator, io, base_dir, fp.name) catch continue;
+        lock.close(io);
 
         var fpd = std.Io.Dir.openDirAbsolute(io, fp_abs, .{ .iterate = true }) catch continue;
         defer fpd.close(io);
@@ -4360,22 +4462,29 @@ pub fn sweepBase(
             };
             // A `.tmp` older than the same bar is a crash leftover of the writer's tmp+rename.
             reapStaleTmp(io, e_abs);
-            const bytes = dirBytes(io, e_abs);
-            total += bytes;
-            victims.append(allocator, .{ .path = e_abs, .bytes = bytes, .mtime = st.mtime.nanoseconds }) catch {
+            victims.append(allocator, .{ .path = e_abs, .bytes = 0, .mtime = st.mtime.nanoseconds }) catch {
                 allocator.free(e_abs);
             };
         }
     }
 
     if (strays > 0) log.info("  [disk-cache] swept {d} stray entry directories under {s}\n", .{ strays, base_dir });
-    if (total <= sibling_budget) return;
-
     std.mem.sort(Victim, victims.items, {}, struct {
         fn lt(_: void, a: Victim, b: Victim) bool {
             return a.mtime < b.mtime;
         }
     }.lt);
+    // Chunk share hard-links one file into several entries: it is billed once, to the newest, the last one
+    // whose removal frees it.
+    var seen = Inodes.init(allocator);
+    defer seen.deinit();
+    var i = victims.items.len;
+    while (i > 0) {
+        i -= 1;
+        victims.items[i].bytes = dirBytes(io, victims.items[i].path, &seen);
+        total += victims.items[i].bytes;
+    }
+    if (total <= sibling_budget) return;
     var freed: u64 = 0;
     for (victims.items) |v| {
         if (total -| freed <= sibling_budget) break;
@@ -4424,7 +4533,10 @@ fn reapStaleTmp(io: std.Io, dir_abs: []const u8) void {
 }
 
 /// Total bytes of the regular files directly inside `dir_abs`.
-fn dirBytes(io: std.Io, dir_abs: []const u8) u64 {
+const Inodes = std.AutoHashMap(std.Io.File.INode, void);
+
+/// Bytes of the files directly in `dir_abs`, less those `seen` already holds.
+fn dirBytes(io: std.Io, dir_abs: []const u8, seen: ?*Inodes) u64 {
     var d = std.Io.Dir.openDirAbsolute(io, dir_abs, .{ .iterate = true }) catch return 0;
     defer d.close(io);
     var total: u64 = 0;
@@ -4432,6 +4544,7 @@ fn dirBytes(io: std.Io, dir_abs: []const u8) u64 {
     while (it.next(io) catch null) |dent| {
         if (dent.kind != .file) continue;
         const st = d.statFile(io, dent.name, .{}) catch continue;
+        if (seen) |s| if ((s.fetchPut(st.inode, {}) catch null) != null) continue;
         total += st.size;
     }
     return total;
@@ -4455,6 +4568,11 @@ pub fn modelFingerprint(allocator: std.mem.Allocator, io: std.Io, model_dir: []c
 /// (`ModelConfig.cacheLayoutNamespace`). A layout that changes what the stored
 /// K/V mean gets a versioned marker, so an old SSD root is never restored into
 /// it; null keeps the historical fingerprint.
+///
+/// The weight shards' (name, size, mtime) stats ride in the fingerprint too, so a hot
+/// weight reload under the same path — an RL loop rewriting its checkpoint in place —
+/// rolls the root instead of restoring K/V computed by the previous weights (the LoRA
+/// namespace's `hashAdapter` makes the same promise for a retrained adapter).
 pub fn modelFingerprintWithLayout(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -4472,6 +4590,7 @@ pub fn modelFingerprintWithLayout(
         const mt: i128 = st.mtime.nanoseconds;
         h.update(std.mem.asBytes(&mt));
     }
+    try hashWeightFiles(allocator, io, model_dir, &h);
     if (model.getConfigOverrides()) |raw| h.update(raw);
     // A per-model `config_overrides` re-shapes the same geometry (a rope scaling, a window), so it rolls the root:
     // keys stored under another rope mean something else. It is the document the LOAD parsed, not a fresh read of
@@ -4541,6 +4660,45 @@ fn statFile(io: std.Io, abs_path: []const u8) ?std.Io.File.Stat {
     return f.stat(io) catch null;
 }
 
+/// The file kinds whose bytes decide the K/V: sharded or single-file weight sets.
+fn isWeightFileName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".safetensors") or
+        std.mem.endsWith(u8, name, ".gguf") or
+        std.mem.endsWith(u8, name, ".npz") or
+        std.mem.endsWith(u8, name, ".bin");
+}
+
+/// Fold every weight file's (name, size, mtime) in `model_dir`'s top level into `h`,
+/// sorted by name so the digest does not depend on directory iteration order. A dir that
+/// cannot be scanned contributes nothing — its load would fail before the cache is asked.
+fn hashWeightFiles(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, h: *std.hash.XxHash64) !void {
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var names = std.ArrayList([]const u8).empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file or !isWeightFileName(entry.name)) continue;
+        try names.append(allocator, try allocator.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    h.update("\x00mlx-serve-weights\x00");
+    for (names.items) |name| {
+        h.update(name);
+        const st = dir.statFile(io, name, .{}) catch continue;
+        h.update(std.mem.asBytes(&st.size));
+        const mt: i128 = st.mtime.nanoseconds;
+        h.update(std.mem.asBytes(&mt));
+    }
+}
+
 fn fileSize(io: std.Io, abs_path: []const u8) ?u64 {
     const st = statFile(io, abs_path) orelse return null;
     return st.size;
@@ -4588,20 +4746,60 @@ fn jsonInt(comptime T: type, obj: std.json.ObjectMap, key: []const u8) ?T {
     return std.math.cast(T, v.integer);
 }
 
+/// Tensor key suffixes persisted per layer for each KV quantization scheme.
+fn kvKinds(scheme: kv_quant.Scheme) []const []const u8 {
+    return switch (scheme) {
+        .off => &.{ "k", "v" },
+        .sym_i8 => &.{ "k", "v", "ks", "vs" },
+        .affine => &.{ "k", "v", "ks", "kb", "vs", "vb" },
+    };
+}
+
+/// Strict dtype and width validation for restored `.sym_i8` tensors.
+fn validateKvTensorLayout(quant: kv_quant.KVQuantConfig, ki: usize, arr: mlx.mlx_array) bool {
+    if (quant.scheme != .sym_i8) return true;
+    if (quant.bits != 8 or quant.group_size != kv_quant.sym_i8_group_size) return false;
+    const shape = mlx.getShape(arr);
+    if (shape.len != 4 or shape[3] <= 0) return false;
+    const dt = mlx.mlx_array_dtype(arr);
+    return switch (ki) {
+        0, 1 => dt == .uint32 and @rem(kv_quant.unpackedDim(shape[3], 8), @as(c_int, @intCast(quant.group_size))) == 0,
+        2, 3 => dt == .float16,
+        else => false,
+    };
+}
+
+fn validateSym8LayerWidths(k: mlx.mlx_array, ks: mlx.mlx_array, v: mlx.mlx_array, vs: mlx.mlx_array, group_size: u32) bool {
+    const gs: c_int = @intCast(group_size);
+    const k_dim = kv_quant.unpackedDim(mlx.getShape(k)[3], 8);
+    const v_dim = kv_quant.unpackedDim(mlx.getShape(v)[3], 8);
+    if (k_dim <= 0 or v_dim <= 0 or @rem(k_dim, gs) != 0 or @rem(v_dim, gs) != 0) return false;
+    return mlx.getShape(ks)[3] == @divExact(k_dim, gs) and mlx.getShape(vs)[3] == @divExact(v_dim, gs);
+}
+
 /// The KV quant config a manifest describes, or null when it is not one this build can hold.
 fn manifestQuant(obj: std.json.ObjectMap) ?kv_quant.KVQuantConfig {
     const scheme_v = obj.get("scheme") orelse return null;
     if (scheme_v != .string) return null;
     const scheme = std.meta.stringToEnum(kv_quant.Scheme, scheme_v.string) orelse return null;
-    if (scheme == .off) return kv_quant.KVQuantConfig.dense;
-    if (scheme != .affine) return null;
-    const bits = jsonInt(u8, obj, "bits") orelse return null;
-    if (bits != 4 and bits != 8) return null;
-    const gs = jsonInt(u32, obj, "group_size") orelse return null;
-    if (gs == 0) return null;
-    var q = kv_quant.KVQuantConfig.affine(bits);
-    q.group_size = gs;
-    return q;
+    return switch (scheme) {
+        .off => kv_quant.KVQuantConfig.dense,
+        .affine => blk: {
+            const bits = jsonInt(u8, obj, "bits") orelse return null;
+            if (bits != 4 and bits != 8) return null;
+            const gs = jsonInt(u32, obj, "group_size") orelse return null;
+            if (gs == 0) return null;
+            var q = kv_quant.KVQuantConfig.affine(bits);
+            q.group_size = gs;
+            break :blk q;
+        },
+        .sym_i8 => blk: {
+            const bits = jsonInt(u8, obj, "bits") orelse return null;
+            const gs = jsonInt(u32, obj, "group_size") orelse return null;
+            if (bits != 8 or gs != kv_quant.sym_i8_group_size) return null;
+            break :blk kv_quant.KVQuantConfig.symI8();
+        },
+    };
 }
 
 fn writeSpecMetaJson(a: std.mem.Allocator, w: *std.ArrayList(u8), name: []const u8, sm: SpecMeta) !void {
@@ -6729,6 +6927,51 @@ test "modelFingerprint: stable per path, rolls with config.json changes" {
     try testing.expectError(error.BadModelDir, modelFingerprint(testing.allocator, io, "rel/path"));
 }
 
+// Bar: a checkpoint rewritten in place under the same path (an RL trainer's hot
+// weight reload) rolls the SSD root, so entries the old weights computed can
+// never restore into the new weights — while a re-read of untouched files keeps it.
+test "modelFingerprint: rolls when a weight shard is rewritten in place" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    try tmp.dir.createDirPath(io, "model-a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/config.json", .data = "{\"model_type\":\"x\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/model-00001-of-00002.safetensors", .data = "aaaa" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/model-00002-of-00002.safetensors", .data = "bbbb" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/tokenizer.json", .data = "{}" });
+    const dir_a = try std.fmt.allocPrint(testing.allocator, "{s}/model-a", .{base});
+    defer testing.allocator.free(dir_a);
+
+    const fp1 = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp1);
+    // An untouched set keeps its root, and a non-weight file is not the weights.
+    const fp_again = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp_again);
+    try testing.expectEqualStrings(fp1, fp_again);
+    std.Io.sleep(io, .fromMilliseconds(20), .real) catch {};
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/tokenizer.json", .data = "{\"x\":1}" });
+    const fp_tok = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp_tok);
+    try testing.expectEqualStrings(fp1, fp_tok);
+
+    // A new checkpoint at the same path — same config, same shard names, new bytes.
+    std.Io.sleep(io, .fromMilliseconds(20), .real) catch {};
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/model-00002-of-00002.safetensors", .data = "cccc" });
+    const fp2 = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp2);
+    try testing.expect(!std.mem.eql(u8, fp1, fp2));
+
+    // A GGUF set reloads the same way.
+    std.Io.sleep(io, .fromMilliseconds(20), .real) catch {};
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/pack.gguf", .data = "zz" });
+    const fp3 = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp3);
+    try testing.expect(!std.mem.eql(u8, fp2, fp3));
+}
+
 // Bar: a Nemotron-H SSD root written before its keys became NoPE is never
 // restored, and every other arch keeps its existing root.
 test "modelFingerprint: the Nemotron-H NoPE layout gets its own SSD root" {
@@ -8050,6 +8293,30 @@ test "DiskTier: the root-wide sweep drops strays and never touches the live tier
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-sibling/e1/meta.json", .{}));
     try testing.expect(tmp.dir.statFile(io, "fp-live/e1/c000000.safetensors", .{}) catch null != null);
     try testing.expect(tmp.dir.statFile(io, "fp-inflight/e3/c000000.safetensors", .{}) catch null != null);
+}
+
+test "DiskTier: the root-wide sweep bills a hard-linked chunk once" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    for ([_][]const u8{ "fp-other/e1", "fp-other/e2" }) |dir| try tmp.dir.createDirPath(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fp-other/e1/meta.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fp-other/e2/meta.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fp-other/e1/c000000.safetensors", .data = &@as([4096]u8, @splat(1)) });
+    try tmp.dir.hardLink("fp-other/e1/c000000.safetensors", tmp.dir, "fp-other/e2/c000000.safetensors", io, .{});
+    const keep = try std.fmt.allocPrint(testing.allocator, "{s}/fp-live", .{base});
+    defer testing.allocator.free(keep);
+
+    // 4 KB on disk under a 6 KB budget.
+    sweepBase(testing.allocator, io, base, keep, 6000);
+    _ = try tmp.dir.statFile(io, "fp-other/e1/meta.json", .{});
+    _ = try tmp.dir.statFile(io, "fp-other/e2/meta.json", .{});
+
+    sweepBase(testing.allocator, io, base, keep, 100);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-other/e1/meta.json", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-other/e2/meta.json", .{}));
 }
 
 test "DiskTier: SSM retention spacing is priced against the tier, not just capped" {
@@ -9532,7 +9799,7 @@ test "DiskTier: in-place commits keep an entry's bytes equal to the files it own
             var d = try std.Io.Dir.openDirAbsolute(t.io, dir, .{});
             defer d.close(t.io);
             const meta = try d.statFile(t.io, "meta.json", .{});
-            return dirBytes(t.io, dir) - meta.size;
+            return dirBytes(t.io, dir, null) - meta.size;
         }
     };
 
@@ -10526,4 +10793,82 @@ test "SSD spec sidecar: corrupt spec.safetensors returns null without leaking ML
     const loaded = tier.loadSpecSnap(0, .mtp, 1, kv_quant.KVQuantConfig.dense);
     try testing.expect(loaded == null);
     try testing.expect(!mlx.errorPending());
+}
+
+test "DiskTier manifestQuant: accepts sym_i8 gs=16 and rejects mismatched bits/group_size" {
+    const parseQ = struct {
+        fn run(json: []const u8) !?kv_quant.KVQuantConfig {
+            var p = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+            defer p.deinit();
+            return manifestQuant(p.value.object);
+        }
+    }.run;
+    try testing.expectEqual(@as(?kv_quant.KVQuantConfig, kv_quant.KVQuantConfig.symI8()), try parseQ(
+        \\{"scheme":"sym_i8","bits":8,"group_size":16}
+    ));
+    try testing.expectEqual(@as(?kv_quant.KVQuantConfig, null), try parseQ(
+        \\{"scheme":"sym_i8","bits":8,"group_size":64}
+    ));
+    try testing.expectEqual(@as(?kv_quant.KVQuantConfig, null), try parseQ(
+        \\{"scheme":"sym_i8","bits":4,"group_size":16}
+    ));
+    try testing.expectEqual(@as(?kv_quant.KVQuantConfig, kv_quant.KVQuantConfig.affine(8)), try parseQ(
+        \\{"scheme":"affine","bits":8,"group_size":64}
+    ));
+}
+
+test "DiskTier sym_i8: persists and restores 4-tensor chunks (k, v, ks, vs) without biases" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-sym8", 0, 256);
+    defer tier.deinit();
+    tier.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+
+    const cfg = kv_quant.KVQuantConfig.symI8();
+    var src_cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer src_cache.deinit();
+    const shape = [_]c_int{ 1, 2, 512, 64 };
+    var k = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k);
+    var v = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_ones(&k, &shape, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&v, &shape, 4, .bfloat16, s));
+    {
+        var dv = try src_cache.update(0, k, v, s, 0);
+        dv.deinit();
+    }
+    var tokens: [512]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 1);
+    const outcome = try tier.appendCommit(src_cache.entries, src_cache.step, cfg, &tokens, false, null, s);
+    try testing.expectEqual(PersistOutcome.persisted, outcome);
+
+    // Fresh scan from disk recovers sym_i8 entry and isolates it from affine(8) / dense.
+    var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-sym8", 0, 256);
+    defer tier2.deinit();
+    try testing.expect(tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.affine(8), &.{}) == null);
+    try testing.expect(tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, &.{}) == null);
+    const m = tier2.bestMatch(&tokens, false, cfg, &.{}).?;
+    try testing.expectEqual(@as(u32, 512), m.usable);
+
+    var dst_cache = try KVCache.initWithConfig(testing.allocator, 1, cfg);
+    defer dst_cache.deinit();
+    _ = try tier2.restoreInto(&dst_cache, m.idx, s);
+    try testing.expectEqual(@as(usize, 512), dst_cache.step);
+    try testing.expect(dst_cache.entries[0].initialized);
+    try testing.expect(dst_cache.entries[0].keys_biases.ctx == null);
+    try testing.expect(dst_cache.entries[0].values_biases.ctx == null);
+    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(dst_cache.entries[0].keys));
+    try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(dst_cache.entries[0].keys_scales));
+    var dv = try dst_cache.denseView(0, s);
+    defer dv.deinit();
+    try testing.expect(dv.isSym8());
+    try mlx.check(mlx.mlx_array_eval(dv.k));
+    try mlx.check(mlx.mlx_array_eval(dv.v));
 }

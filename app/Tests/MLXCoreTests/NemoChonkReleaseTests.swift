@@ -28,21 +28,37 @@ final class NemoChonkReleaseTests: XCTestCase {
 
     func testTheDownloadFetchesTheConsolidatedLayout() {
         let paths = ["params.json", "tekken.json", "consolidated.safetensors.index.json",
-                     "consolidated-00001-of-00004.safetensors", "README.md", "LICENSE.md"]
+                     "consolidated-00001-of-00004.safetensors", "README.md", "LICENSE.md",
+                     ".mistral5-stq", ".gitattributes"]
         let picked = DownloadManager.selectNeededFiles(from: paths.map { ["path": $0, "type": "file", "size": 1] })
         XCTAssertEqual(Set(picked.map(\.0)), ["params.json", "tekken.json", "consolidated.safetensors.index.json",
-                                             "consolidated-00001-of-00004.safetensors"])
+                                             "consolidated-00001-of-00004.safetensors", ".mistral5-stq"])
     }
 
-    func testThePickIsMistralsReleaseForA96GBMac() {
-        let p = RecommendedModelPick.nemochonkNano
-        XCTAssertEqual(p.repoId, "mistralai/NemoChonk-Nano-95B-A7B-Preview")
-        XCTAssertEqual(p.quantLabel, "FP8 + MXFP4")
+    /// Sushi's Mistral 5 pack has no config.json either: its `sushi_mistral5_pack` block says whose it is.
+    func testASushiPackWithoutConfigJsonReadsAsSushis() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("sushi-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let raw = #"{"hybrid_layer_pattern": "M-M*E", "gdp": {}}"#
+        let packed = #"{"hybrid_layer_pattern": "M-M*E", "gdp": {}, "sushi_mistral5_pack": {"format": "mistral5_stq_v1"}}"#
+        for (name, params) in [("Raw", raw), ("Packed", packed)] {
+            let d = root.appendingPathComponent("org/\(name)")
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            try params.write(to: d.appendingPathComponent("params.json"), atomically: true, encoding: .utf8)
+        }
+        let stq = DownloadManager.mlxServeModels(inRoots: [root.path]).filter(\.isStq)
+        XCTAssertEqual(stq.map { ($0.path as NSString).lastPathComponent }, ["Packed"])
+    }
+
+    func testTheNanoPicksAreOfferedWhereTheyFit() {
+        XCTAssertEqual(RecommendedModelPick.nemochonkNanoStq.quantLabel, "Sushi-STQ 2 bpw")
         XCTAssertTrue(supportedModelTypes.contains("mistral_large5"))
         let mac = { (gb: Double) in
-            SystemMemoryInfo(totalBytes: UInt64(gb * 1_073_741_824), usableBytes: UInt64(gb * 0.84 * 1_073_741_824))
+            SystemMemoryInfo(totalBytes: UInt64(gb * 1_073_741_824), usableBytes: UInt64(gb * 0.75 * 1_073_741_824))
         }
-        XCTAssertTrue(p.meetsSystemRequirements(memory: mac(96)))
-        XCTAssertFalse(p.meetsSystemRequirements(memory: mac(64)))
+        XCTAssertTrue(RecommendedModelPick.nemochonkNanoStq.meetsSystemRequirements(memory: mac(36)))
+        XCTAssertFalse(RecommendedModelPick.nemochonkNanoStq.meetsSystemRequirements(memory: mac(32)))
+        XCTAssertTrue(RecommendedModelPick.nemochonkNanoMxfp4.meetsSystemRequirements(memory: mac(96)))
+        XCTAssertFalse(RecommendedModelPick.nemochonkNanoMxfp4.meetsSystemRequirements(memory: mac(64)))
     }
 }

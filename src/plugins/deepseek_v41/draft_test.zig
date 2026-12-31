@@ -9,6 +9,7 @@ const iou = @import("../../sdk/util/io_util.zig");
 const decode = @import("decode/decode.zig");
 const fixture = @import("decode/fixture.zig");
 const dsv41 = @import("deepseek_v41.zig");
+const abl = @import("ablation.zig");
 const device = @import("../../mlx/device.zig");
 
 const A = mlx.mlx_array;
@@ -65,6 +66,7 @@ const Sent = struct {
     var t1s: [dsv41.region_rows]u32 = undefined;
     var n: usize = 0;
     var sends: usize = 0;
+    var workers: []const *fixture.Fixture = &.{};
 
     fn send(gens_: []const u64, p0s_: []const usize, t1s_: []const u32) anyerror!void {
         n = gens_.len;
@@ -72,6 +74,10 @@ const Sent = struct {
         @memcpy(p0s[0..n], p0s_);
         @memcpy(t1s[0..n], t1s_);
         sends += 1;
+    }
+
+    fn arm(gen: u64, wire: ?*const abl.Wire) anyerror!void {
+        for (workers) |fx| try dsv41.tpWorkerArm(fx.m, gen, wire);
     }
 };
 
@@ -266,6 +272,48 @@ test "dsv41 draft shard: four ranks draft the unsharded draft's ids, one state a
     }
 }
 
+test "dsv41 draft shard: ranks draft an ablated state's ids and confidences as one ablated model does" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var ms = try Models.init(gpa, .{});
+    defer ms.deinit();
+    const whole = ms.whole;
+    const lead = ms.rank[0];
+    for ([_]*fixture.Fixture{ whole, lead }) |fx| fx.m.ds_want_conf = true;
+    // Along the noise token's embedding and another's: it turns the input of every drafted position.
+    const dim = whole.m.cfg.hidden_size;
+    const embed = try dsv41.hostF32(whole.m.embed.w);
+    defer gpa.free(embed);
+    const noise = embed[whole.m.cfg.dsv4_dspark_noise_token_id * dim ..][0..dim];
+    for (noise, embed[17 * dim ..][0..dim]) |*x, y| x.* += y;
+    const dir = fixture.unitDir(noise);
+    defer _ = mlx.mlx_array_free(dir);
+    var parked: [ranks]dsv41.Parked = undefined;
+    for (&parked) |*p| p.* = .init(gpa);
+    defer for (&parked) |*p| p.deinit();
+    const t1s = [_]u32{7};
+    var plain: [1]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(whole.m, gpa, &.{whole.state()}, &.{0}, &t1s, false, &plain);
+    defer freeDrafts(gpa, &plain);
+    for ([_]*fixture.Fixture{ whole, lead }) |fx| try abl.stateArm(fx.state(), fixture.ablationSpec(dir), dim, fx.m.s);
+    var want: [1]dsv41.DsparkDraft = undefined;
+    try dsv41.dsparkDraftBatched(whole.m, gpa, &.{whole.state()}, &.{0}, &t1s, false, &want);
+    defer freeDrafts(gpa, &want);
+    try testing.expect(!std.mem.eql(u32, plain[0].ids, want[0].ids));
+    Sent.workers = ms.rank[1..];
+    dsv41.clusterHooks().tp_arm = &Sent.arm;
+    defer {
+        dsv41.clusterHooks().tp_arm = null;
+        Sent.workers = &.{};
+    }
+    var states: [ranks][]const *dsv41.State = @splat(&.{});
+    states[0] = &.{lead.state()};
+    var got: [1]dsv41.DsparkDraft = undefined;
+    try groupDraft(gpa, &ms, states, &parked, &.{lead.m.state_gen}, &t1s, &got);
+    defer freeDrafts(gpa, &got);
+    try expectSameIds(&want, &got);
+}
+
 test "dsv41 draft shard: what a snapshot read from disk sends is the same on rank 0 and a worker, the DSpark windows included" {
     if (gpuUnavailable()) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -297,6 +345,64 @@ test "dsv41 draft shard: a sharded draft refuses to copy logits and a state othe
     var other = try dsv41.initState(fx.m, gpa);
     defer other.deinit();
     try testing.expectError(error.Dsv41TpStateNotLive, dsv41.dsparkDraft(fx.m, gpa, &other, 1));
+}
+
+test "dsv41 tensor: a step rank 0 fails once it is sent fails the group, a refusal before that does not" {
+    if (gpuUnavailable()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const Link = struct {
+        var sent: u32 = 0;
+        var failed: u32 = 0;
+        fn lost(_: A) anyerror!A {
+            return error.DistLinkLost;
+        }
+        fn draft(_: []const u64, _: []const usize, _: []const u32) anyerror!void {
+            sent += 1;
+        }
+        fn step(_: []const u32, _: usize, _: bool, _: bool, _: bool, _: u64, _: ?A) anyerror!void {
+            sent += 1;
+        }
+        fn batch(_: []const u64, _: []const usize, _: []const []const u32, _: bool) anyerror!void {
+            return error.DistLinkLost;
+        }
+        fn stranded() void {
+            failed += 1;
+        }
+    };
+    const hooks = dsv41.clusterHooks();
+    const saved = hooks.*;
+    defer hooks.* = saved;
+    hooks.tp_sum = &Link.lost;
+    hooks.tp_gather = &Link.lost;
+    hooks.tp_draft = &Link.draft;
+    hooks.tp_step = &Link.step;
+    hooks.tp_batch = &Link.batch;
+    hooks.tp_failed = &Link.stranded;
+
+    const fx = try fixture.Fixture.initDraft(gpa, .{ .experts = 4, .vocab = 4096, .ctx = 8, .act = .float32, .tp = .{ .rank = 0, .size = ranks } });
+    defer fx.deinit();
+    var other = try dsv41.initState(fx.m, gpa);
+    defer other.deinit();
+    try testing.expectError(error.Dsv41TpStateNotLive, dsv41.dsparkDraft(fx.m, gpa, &other, 1));
+    try testing.expectError(error.Dsv41TpStateNotLive, dsv41.extend(fx.m, gpa, &other, &.{5}, .last));
+    try testing.expectEqual(0, Link.failed);
+
+    try testing.expectError(error.DistLinkLost, dsv41.dsparkDraft(fx.m, gpa, fx.state(), 1));
+    try testing.expectEqual(1, Link.failed);
+
+    if (dsv41.extend(fx.m, gpa, fx.state(), &.{5}, .last)) |logits| {
+        _ = mlx.mlx_array_free(logits);
+        return error.TestExpectedError;
+    } else |_| {}
+    try testing.expectEqual(2, Link.sent);
+    try testing.expectEqual(2, Link.failed);
+
+    // A batch refuses a pair's host, so it is cleared here; the send itself fails partway.
+    const pair = fx.m.pair;
+    fx.m.pair = null;
+    defer fx.m.pair = pair;
+    try testing.expectError(error.DistLinkLost, dsv41.extendBatched(fx.m, gpa, &.{fx.state()}, &.{fx.m.state_gen}, &.{&.{5}}, false));
+    try testing.expectEqual(3, Link.failed);
 }
 
 fn nowUs() i64 {

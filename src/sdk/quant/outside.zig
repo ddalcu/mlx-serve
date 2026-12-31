@@ -9,7 +9,9 @@ const Host = @import("../../abi/host.zig").Host;
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
 const routed_mod = @import("../weights/routed.zig");
-const json_text = @import("../util/json_text.zig");
+const OutsideBlocks = @import("block.zig").OutsideBlocks;
+const pack_dir = @import("../util/pack_dir.zig");
+const host_process = @import("../host_process.zig");
 
 const max_tables = 16;
 const Tables = struct { items: [max_tables]*const abi.QuantTable = undefined, n: usize = 0 };
@@ -69,11 +71,8 @@ fn claimed(a: std.mem.Allocator, config_json: []const u8, host: ?*const Host) !?
     if (!reaches(host)) return null;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const aa = arena.allocator();
-    const root = json_text.parseValue(aa, config_json) catch return null;
-    if (root != .object) return null;
-    for ([_][]const u8{ "quantization_config", "quantization" }) |key| {
-        const block = try std.json.Stringify.valueAlloc(a, root.object.get(key) orelse continue, .{});
+    var blocks = OutsideBlocks.init(arena.allocator(), config_json) orelse return null;
+    while (try blocks.next(a)) |block| {
         if (claimantVia(host, block, config_json)) |t| return .{ .t = t, .block = block };
         a.free(block);
     }
@@ -244,6 +243,30 @@ pub const Format = struct {
         if (!v.isOk() and std.mem.eql(u8, v.why.slice(), "MissingWeight")) return null;
         try check(f.t, v);
         return .{ .t = f.t, .w = w };
+    }
+};
+
+/// The pack at `model_dir` (absolute) and the format of the table that claims it (`quant`, null: none does), opened
+/// over the process's host table. The format reads the pack through `dir`, so this must not move while it is open.
+pub const PackFormat = struct {
+    pack: pack_dir.FsPackDir,
+    dir: common.PackDir,
+    quant: ?*Format,
+
+    pub fn open(self: *PackFormat, a: std.mem.Allocator, io: std.Io, model_dir: []const u8, source: abi.Source, s: mlx.mlx_stream) !void {
+        self.pack = try pack_dir.FsPackDir.open(io, model_dir);
+        errdefer self.pack.close();
+        self.dir = self.pack.packDir();
+        const host = host_process.process() catch |e| blk: {
+            log.warn("outside quant: no host table ({s}), so no outside table can claim {s}\n", .{ @errorName(e), model_dir });
+            break :blk null;
+        };
+        self.quant = try Format.open(a, &self.dir, model_dir, source, s, host);
+    }
+
+    pub fn close(self: *PackFormat) void {
+        if (self.quant) |q| q.close();
+        self.pack.close();
     }
 };
 

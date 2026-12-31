@@ -224,7 +224,7 @@ pub fn fusedAddRmsNorm(
 // Bar: the fused residual add + next norm is BIT-EQUAL to add -> fast rms_norm,
 // on the plain arm and on the MoE-combine arm (with and without a shared expert).
 test "add_norm: plain and MoE-combine arms match the composed ops" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const R: c_int = 3;
     const D: c_int = 2688;
@@ -336,7 +336,7 @@ test "fused residual norm chain is bit-identical to the composed ops in every st
     // Bar: pre-norm / scale / post-norm on and off in all eight combinations,
     // aligned and ragged widths, rows 1 and 3, bf16 and f32, byte for byte
     // against rms_norm -> add -> multiply -> rms_norm as separate MLX ops.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5EA3);
@@ -426,6 +426,7 @@ test "fused residual norm chain is bit-identical to the composed ops in every st
 test "fused residual norm chain: two normed branches, combine norm and both post-norms" {
     // The Gemma MoE tail shape: res = (a + wc*rms(w1*rms(b1) + w2*rms(b2))) * s,
     // out = wp*rms(res), out2 = wp2*rms(res); byte for byte against the ops.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x2B2B);
@@ -515,7 +516,7 @@ test "fused residual+RMSNorm is bit-identical to mlx_add + mlx_fast_rms_norm" {
     // 512), the ragged tail (2050 — not a multiple of 4), and a non-power-of-2
     // axis (5120) where `acc / axis_size` could differ if a compiler turned the
     // divide into a reciprocal multiply.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x0DDBA11);

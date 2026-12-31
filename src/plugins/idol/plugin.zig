@@ -10,7 +10,7 @@ const job = @import("../../sdk/media/job.zig");
 const mesh_request = @import("../../sdk/media/mesh_request.zig");
 const t2_plugin = @import("../trellis2/plugin.zig");
 const idol = @import("idol.zig");
-const splat = @import("splat.zig");
+const splat = @import("../../sdk/mesh/splat.zig");
 const image = @import("image.zig");
 pub const config = @import("config.zig");
 

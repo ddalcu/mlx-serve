@@ -31,7 +31,27 @@ describe("Models pane", () => {
     expect(use()).toEqual(["Use", "Selected"]);
   });
 
-  it("Refresh asks the server again", async () => {
+  it("Refresh finds an image pack added since boot without loading it or rescanning on polls", async () => {
+    const api = mockApi([chatModel]);
+    const fetch = api.fetch;
+    api.fetch = (async (input, init) => {
+      if (String(input).endsWith("/v1/models/rescan") && init?.method === "POST") {
+        api.models.push(imageModel);
+        return Response.json({ added: 1 });
+      }
+      return fetch(input, init);
+    }) as typeof fetch;
+    ui = await mountApp({ hash: "#models", api });
+    await ui.app.connection.refresh();
+    expect(rows()).toHaveLength(1);
+    await ui.click("#refresh-models");
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    ui.app.go("image");
+    await vi.waitFor(() => expect(text(ui!.q("#image-model-menu"))).toContain(imageModel.id));
+    expect(api.requests.some((r) => r.path === "/v1/load-model")).toBe(false);
+  });
+
+  it("Refresh still asks for the list on servers without a rescan route", async () => {
     const api = mockApi([chatModel]);
     ui = await mountApp({ hash: "#models", api });
     const asked = () => api.requests.filter((r) => r.path === "/v1/models").length;

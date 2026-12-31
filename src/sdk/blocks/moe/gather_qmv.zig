@@ -525,6 +525,7 @@ test "fused gate+up+SwiGLU expert kernel is bit-identical to the split gatherQmv
     // Fusing them may not change a single rounding: each accumulator is still
     // rounded to T before the activation, and the activation is still the
     // table. Covers both dequant arithmetics and both live top-K widths.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x6A7E0FF5);
@@ -685,7 +686,7 @@ test "gatherQmv is no worse than stock gather_qmm vs fp32 dequant ground truth" 
     // bf16 in different orders, so exact agreement is not a real invariant).
     // Covers BOTH input layouts: the shared-x gate/up projection and the
     // per-expert-x down projection.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x9E3779B9);
@@ -825,7 +826,7 @@ test "gatherQmv nvfp4 is no worse than stock gather_qmm vs fp32 dequant ground t
     //
     // NVFP4 is bits=4 / group_size=16 by definition: packed-u32 e2m1 weights,
     // uint8 e4m3 scales, NO biases.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5BD1E995);

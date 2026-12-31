@@ -110,6 +110,9 @@ need `Caps` bits and engine hooks that a plain decoder does not. Start from the 
 read `src/plugins/<similar family>/AGENTS.md` in the repo and consider
 [recipes/add-a-model.md](recipes/add-a-model.md).
 
+On a tensor group (`ModelTable.dist`) a plugin with `MediaHooks` gets media only with `Caps.tensor_media`: see `DistHooks`
+in [plugin-abi.md](plugin-abi.md#disthooks-extern-struct).
+
 ## 4. Check, then run on the real pack
 
 ```

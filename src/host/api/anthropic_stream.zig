@@ -2,6 +2,7 @@
 
 const auth = @import("../http/auth.zig");
 const std = @import("std");
+const abi = @import("../../abi/engine.zig");
 const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
@@ -18,6 +19,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
 const io_util = @import("../../sdk/util/io_util.zig");
 const nowMs = io_util.nowMs;
+const Stopwatch = io_util.Stopwatch;
 const testing = std.testing;
 const http_server = @import("../http/server.zig");
 
@@ -29,7 +31,6 @@ const Utf8Carry = @import("tokenize.zig").Utf8Carry;
 const countTextTokens = @import("tokenize.zig").countTextTokens;
 const GateEvent = @import("../chat/reasoning/gate.zig").Event;
 const promptOpensMuseHeader = @import("../chat/reasoning/request.zig").promptOpensMuseHeader;
-const reasoningDialect = @import("../chat/reasoning/request.zig").reasoningDialect;
 const ReasoningPolicy = @import("../chat/reasoning/request.zig").ReasoningPolicy;
 const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
@@ -151,6 +152,7 @@ pub fn handleAnthropicStreaming(
     /// OpenAI-shape tools JSON (for bare-args tool-call inference); null when
     /// the request defined no tools.
     tools_json: ?[]const u8,
+    definitions: []const std.json.Value,
     /// false = client set parallel_tool_calls:false (Anthropic:
     /// tool_choice.disable_parallel_tool_use) — at most one call per response.
     allow_parallel_tools: bool,
@@ -163,6 +165,7 @@ pub fn handleAnthropicStreaming(
     allow_batch_mtp: bool,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     mrope: MropeData,
     cache_key: u64,
     /// Wave 1.A: per-request KV-quant override.
@@ -171,6 +174,7 @@ pub fn handleAnthropicStreaming(
     /// tokenize_ns from the parent handler, for the `timings` extension on message_delta.
     tokenize_ns: u64,
 ) !void {
+    var timer = Stopwatch.init(stream.io);
     // Vision-array ownership: held by this handler on entry, transfers to
     // the slot on submit (slot.deinit frees). Nulled before transfer.
     var ve_local = vision_embeddings;
@@ -223,9 +227,12 @@ pub fn handleAnthropicStreaming(
         .logprobs_n = 0,
         .vision_embeddings = slot_ve_anth,
         .media = media,
+        .engine_media = engine_media,
         .cache_key = cache_key,
+        .cache_group = stream.cache_group,
         .client = stream.client,
         .priority = stream.priority,
+        .ablation = stream.ablation,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,
@@ -260,16 +267,23 @@ pub fn handleAnthropicStreaming(
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
     const dialect = rp.dialect;
-    const gated_stream = has_tools or (sampling.constraint == null and reasoningDialect(config) == .harmony);
+    const gated_stream = has_tools or (sampling.constraint == null and dialect == .harmony);
     var gate = initAnthropicReasoningGate(rp, enable_thinking, constrained_proto, gated_stream, has_tools, promptOpensMuseHeader(allocator, lm, tok, prompt_ids), reasoning_budget);
     defer gate.deinit(allocator);
     var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
     defer if (delivery) |*d| d.deinit(allocator);
+    var early: EagerInput = .{ .default_on = has_tools and env.on(.MLX_SERVE_EAGER_TOOL_INPUT) };
+    defer early.deinit(allocator);
+    const eager = for (definitions) |tool| {
+        if (EagerInput.enabled(tool, early.default_on)) break true;
+    } else false;
     var extra_think_tokens: u32 = 0;
 
     var raw_buf = std.ArrayList(u8).empty;
     defer raw_buf.deinit(allocator);
-    var utf8_carry: Utf8Carry = .{};
+    var reply: log.ReplyTap = .{};
+    defer reply.flush(allocator);
+    var utf8_carry: Utf8Carry = .{ .strip_lead_space = !constrained_proto };
     var client_gone = false;
 
     while (true) {
@@ -312,6 +326,8 @@ pub fn handleAnthropicStreaming(
             }
             break :blk dec.text;
         } else try gate.takeHeldStopInto(allocator, &raw_buf);
+        // A tool stream logs its raw text before the parse.
+        if (!gated_stream) reply.add(allocator, token_text);
 
         if (delivery) |*d| {
             const fed = try gate.feedStopOnly(allocator, token_text, stop_sequences);
@@ -334,6 +350,12 @@ pub fn handleAnthropicStreaming(
             tok,
             &extra_think_tokens,
         );
+
+        if (eager and !thinking_block_open and !text_block_open and !gate.atomicInThink() and
+            (!rp.opens_think or gate.think_closed or gate.atomic.active()))
+        {
+            try early.feed(allocator, stream, block_index, definitions, gate.text_buf.items);
+        }
 
         // See the chat-completions loop: a buffered tool call / thinking block
         // emits no events at all, so liveness must be driven off socket
@@ -385,15 +407,19 @@ pub fn handleAnthropicStreaming(
             try parseToolCallsFromPlan(allocator, tool_plan, dialect, rp.opens_think and !gate.think_closed, tools_json, allow_parallel_tools)
         else
             null;
-        if (found_calls) |tool_calls| {
-            defer {
-                for (tool_calls) |tc| {
-                    allocator.free(tc.name);
-                    allocator.free(tc.arguments);
-                }
-                allocator.free(tool_calls);
+        defer if (found_calls) |tool_calls| {
+            for (tool_calls) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
             }
-
+            allocator.free(tool_calls);
+        };
+        if (early.name != null) {
+            const first = if (found_calls) |calls| (if (calls.len > 0) calls[0] else null) else null;
+            if (!try early.finish(allocator, stream, block_index, first)) return;
+            block_index += 1;
+        }
+        if (found_calls) |tool_calls| {
             // Close any open text block FIRST, at its own index, before thinking or tool_use blocks.
             if (text_block_open) {
                 try sendBlockStop(stream, block_index);
@@ -408,7 +434,8 @@ pub fn handleAnthropicStreaming(
             }
             try endAnthropicThinking(allocator, stream, &block_index, &thinking_block_open);
 
-            for (tool_calls) |tc| {
+            const remaining = if (early.name != null) tool_calls[1..] else tool_calls;
+            for (remaining) |tc| {
                 const tc_id = try responses_mod.makeId(stream.io, allocator, "toolu");
                 defer allocator.free(tc_id);
                 try sendToolUseStart(allocator, stream, block_index, tc_id, tc.name);
@@ -454,10 +481,11 @@ pub fn handleAnthropicStreaming(
         try sendAnthropicEvent(stream, "message_stop", "{\"type\":\"message_stop\"}");
     }
 
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
     var perf_buf: [160]u8 = undefined;
     const perf = formatPerfBracket(&perf_buf, ts.prompt_tokens, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns);
-    log.info("  <- {d}+{d} tokens streamed [{s}] [{s}]\n", .{
-        total_prompt, ts.completion_tokens, perf, stop_reason,
+    log.info("  <- {d}+{d} tokens streamed ({d}ms) [{s}] [{s}]\n", .{
+        total_prompt, ts.completion_tokens, elapsed_ms, perf, stop_reason,
     });
 }
 
@@ -524,6 +552,106 @@ fn sendAnthropicBlockDelta(
     writeAnthropicBlockDelta(&out.writer, index, delta_type, field_name, value) catch return error.OutOfMemory;
     try sendAnthropicEvent(stream, "content_block_delta", out.written());
 }
+
+const EagerInput = struct {
+    default_on: bool = false,
+    name: ?[]const u8 = null,
+    sent: std.ArrayList(u8) = .empty,
+    offset: usize = 0,
+    next: usize = 192,
+
+    fn deinit(self: *@This(), a: std.mem.Allocator) void {
+        self.sent.deinit(a);
+    }
+
+    fn finish(self: *@This(), a: std.mem.Allocator, conn: *Conn, index: u32, first: ?chat_mod.ParsedToolCall) !bool {
+        if (first) |call| {
+            if (std.mem.eql(u8, self.name.?, call.name) and std.mem.startsWith(u8, call.arguments, self.sent.items)) {
+                try sendInputJsonDelta(a, conn, index, call.arguments[self.sent.items.len..]);
+                try sendBlockStop(conn, index);
+                return true;
+            }
+        }
+        // Sent fragments cannot be taken back: never close the block on arguments the parser did not confirm.
+        try sendAnthropicEvent(conn, "error",
+            \\{"type":"error","error":{"type":"api_error","message":"Streamed tool input could not be confirmed. Retry without eager input streaming."}}
+        );
+        return false;
+    }
+
+    fn enabled(tool: std.json.Value, default: bool) bool {
+        if (tool != .object) return false;
+        const flag = tool.object.get("eager_input_streaming") orelse return default;
+        return flag == .bool and flag.bool;
+    }
+
+    fn stringKey(tool: std.json.Value, key: []const u8) bool {
+        var v = tool;
+        for ([_][]const u8{ "input_schema", "properties", key, "type" }) |field| {
+            if (v != .object) return false;
+            v = v.object.get(field) orelse return false;
+        }
+        return v == .string and std.mem.eql(u8, v.string, "string");
+    }
+
+    fn feed(self: *@This(), a: std.mem.Allocator, conn: *Conn, index: u32, tools: []const std.json.Value, buf: []const u8) !void {
+        if (buf.len < self.next) return;
+        self.next = buf.len + 128;
+        // Hold back a closing tag split across tokens and its CRLF, and never cut a UTF-8 character.
+        var end = buf.len - 16;
+        while (end > 0 and buf[end] & 0xc0 == 0x80) end -= 1;
+        if (self.name != null) {
+            if (std.mem.indexOf(u8, buf[self.offset..], "</parameter>") != null) {
+                self.next = std.math.maxInt(usize);
+                return;
+            }
+            const escaped = try jsonEscape(a, buf[self.offset..end]);
+            defer a.free(escaped);
+            const delta = escaped[1 .. escaped.len - 1];
+            try self.sent.appendSlice(a, delta);
+            try sendInputJsonDelta(a, conn, index, delta);
+            self.offset = end;
+            return;
+        }
+
+        // Only a bounded prefix of a leading canonical call is probed; all else keeps the whole-buffer parse.
+        const text = std.mem.trimStart(u8, buf[0..end], " \r\n\t");
+        if (buf.len > 4096 or !std.mem.startsWith(u8, text, "<tool_call>") or
+            std.mem.indexOf(u8, text, "</function>") != null or std.mem.indexOf(u8, text, "</tool_call>") != null)
+        {
+            self.next = std.math.maxInt(usize);
+            return;
+        }
+        const fn_tag = std.mem.trimStart(u8, text["<tool_call>".len..], " \r\n\t");
+        if (!std.mem.startsWith(u8, fn_tag, "<function=")) return;
+        const param = "<parameter=";
+        const pos = std.mem.lastIndexOf(u8, fn_tag, param) orelse return;
+        const key_start = pos + param.len;
+        const gt = std.mem.indexOfScalarPos(u8, fn_tag, key_start, '>') orelse return;
+        if (fn_tag.len - gt < 96 or std.mem.indexOf(u8, buf[end - fn_tag.len + gt ..], "</parameter>") != null) return;
+        // Close the tags so the one parser reads the arguments so far; the `x` keeps a final newline in the value.
+        const probe = try std.mem.concat(a, u8, &.{ fn_tag, "x</parameter></function>" });
+        defer a.free(probe);
+        const call = @import("../chat/tools/hermes.zig").parseHermesToolCall(a, probe) orelse return;
+        defer a.free(call.name);
+        defer a.free(call.arguments);
+        if (!std.mem.endsWith(u8, call.arguments, "x\"}")) return;
+        for (tools) |tool| {
+            if (tool != .object) continue;
+            const name = tool.object.get("name") orelse continue;
+            if (name != .string or !std.mem.eql(u8, name.string, call.name)) continue;
+            if (!enabled(tool, self.default_on) or !stringKey(tool, fn_tag[key_start..gt])) return;
+            self.name = name.string;
+            self.offset = end;
+            try self.sent.appendSlice(a, call.arguments[0 .. call.arguments.len - 3]);
+            const id = try responses_mod.makeId(conn.io, a, "toolu");
+            defer a.free(id);
+            try sendToolUseStart(a, conn, index, id, call.name);
+            try sendInputJsonDelta(a, conn, index, self.sent.items);
+            return;
+        }
+    }
+};
 
 fn sendInputJsonDelta(allocator: std.mem.Allocator, stream: *Conn, index: u32, json: []const u8) !void {
     try sendAnthropicBlockDelta(allocator, stream, index, "input_json_delta", "partial_json", json);
@@ -925,5 +1053,56 @@ test "Anthropic streaming: EOS tail flush handles unconsumed opener and re-opene
         try testing.expect(std.mem.indexOf(u8, raw, "\"thinking\":\"Second.\"") != null);
         try testing.expect(std.mem.indexOf(u8, raw, "\"index\":0") != null);
         try testing.expect(std.mem.indexOf(u8, raw, "\"index\":1") != null);
+    }
+}
+
+test "Anthropic eager input streams a long string before the closing parameter" {
+    const a = testing.allocator;
+    const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
+    const drive = struct {
+        fn run(conn: *Conn, al: std.mem.Allocator) !void {
+            const tool = try std.json.parseFromSlice(std.json.Value, al,
+                \\{"name":"Write","eager_input_streaming":true,"input_schema":{"properties":{"content":{"type":"string"}}}}
+            , .{});
+            defer tool.deinit();
+            const pad: [320]u8 = @splat('a');
+            const start = "<tool_call>\n<function=Write>\n<parameter=path>test</parameter>\n<parameter=content>\n" ++ "中\n" ++ pad;
+            var early: EagerInput = .{};
+            defer early.deinit(al);
+            try early.feed(al, conn, 2, &.{tool.value}, start);
+            try early.feed(al, conn, 2, &.{tool.value}, start ++ pad ++ "</par");
+        }
+    }.run;
+    const wire = try capture(a, drive, .{a});
+    defer a.free(wire);
+    try testing.expectEqual(1, std.mem.count(u8, wire, "event: content_block_start"));
+    try testing.expectEqual(2, std.mem.count(u8, wire, "input_json_delta"));
+    try testing.expect(std.mem.indexOf(u8, wire, "</par") == null);
+    try testing.expect(std.mem.indexOf(u8, wire, "event: content_block_stop") == null);
+}
+
+test "Anthropic eager input rejects missing, renamed or repaired calls without completing a block" {
+    const a = testing.allocator;
+    const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
+    const drive = struct {
+        fn run(conn: *Conn, al: std.mem.Allocator, call: ?chat_mod.ParsedToolCall) !void {
+            var early: EagerInput = .{ .name = "Write" };
+            defer early.deinit(al);
+            try early.sent.appendSlice(al, "{\"content\":\"abc");
+            try sendToolUseStart(al, conn, 0, "toolu_test", "Write");
+            try sendInputJsonDelta(al, conn, 0, early.sent.items);
+            try testing.expect(!try early.finish(al, conn, 0, call));
+        }
+    }.run;
+    for ([_]?chat_mod.ParsedToolCall{
+        null,
+        .{ .name = "Read", .arguments = "{\"content\":\"abcd\"}" },
+        .{ .name = "Write", .arguments = "{}" },
+    }) |call| {
+        const wire = try capture(a, drive, .{ a, call });
+        defer a.free(wire);
+        try testing.expect(std.mem.indexOf(u8, wire, "event: error") != null);
+        try testing.expect(std.mem.indexOf(u8, wire, "event: content_block_stop") == null);
+        try testing.expectEqual(1, std.mem.count(u8, wire, "input_json_delta"));
     }
 }

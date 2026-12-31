@@ -155,3 +155,24 @@ test "crt: write, reopen to append, read back, rename over an existing file" {
     try std.testing.expectEqual(@as(isize, 2), pread(fd, &buf, 2, 3));
     try std.testing.expectEqualStrings("de", buf[0..2]);
 }
+
+pub const WallClock = struct { hour: u32, minute: u32, second: u32, ms: u32 };
+
+const SystemTime = extern struct { year: u16, month: u16, weekday: u16, day: u16, hour: u16, minute: u16, second: u16, ms: u16 };
+extern "kernel32" fn GetLocalTime(t: *SystemTime) callconv(.winapi) void;
+const Tm = extern struct { sec: c_int, min: c_int, hour: c_int, mday: c_int, mon: c_int, year: c_int, wday: c_int, yday: c_int, isdst: c_int, gmtoff: c_long, zone: ?[*:0]const u8 };
+extern "c" fn localtime_r(t: *const std.c.time_t, out: *Tm) ?*Tm;
+
+/// Local time of day.
+pub fn wallClock() WallClock {
+    if (is_windows) {
+        var t: SystemTime = undefined;
+        GetLocalTime(&t);
+        return .{ .hour = t.hour, .minute = t.minute, .second = t.second, .ms = t.ms };
+    }
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.REALTIME, &ts);
+    var tm = std.mem.zeroes(Tm);
+    _ = localtime_r(&ts.sec, &tm);
+    return .{ .hour = @intCast(tm.hour), .minute = @intCast(tm.min), .second = @intCast(tm.sec), .ms = @intCast(@divTrunc(ts.nsec, std.time.ns_per_ms)) };
+}

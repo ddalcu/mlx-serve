@@ -371,7 +371,7 @@ test "balancedSlotChunk splits evenly within max_slots" {
 }
 
 test "qsaRingAppendSlots matches per-slot slice+concat bit-for-bit across 1..24 slots" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
     const s = mlx.gpuStream();
     const prev = qsa_batched_indexer_slots_override;
@@ -431,7 +431,7 @@ test "qsaRingAppendSlots matches per-slot slice+concat bit-for-bit across 1..24 
 }
 
 test "qsaScoreSlots + qsaSelectTopBlocks matches per-slot composed scores across seeds and shapes" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
     const s = mlx.gpuStream();
     const prev = qsa_batched_indexer_slots_override;

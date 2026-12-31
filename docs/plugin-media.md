@@ -1,6 +1,6 @@
 # Write a media plugin
 
-A media plugin adds an image, audio, video, 3D, decision or diarization backend. The host runs the job queue, progress,
+A media plugin adds an image, audio, video, 3D, decision, diarization or motion backend. The host runs the job queue, progress,
 previews and the HTTP endpoints; you supply the claim, the bills and the job itself. Contract: `src/abi/media.zig`.
 Overview: [plugins.md](plugins.md). The model-plugin walkthrough ([plugin-model.md](plugin-model.md)) covers the kit,
 install and test flow; this page covers what differs.
@@ -19,7 +19,7 @@ The scaffold is a sine-tone generator: one `gain` weight, a WAV out. Replace the
 |---|---|
 | `claims` | `kit.sdk.mediaClaimsByType(&model_types)`, or by marker for a configless pack (`model_index.json`, `pipeline.json`) |
 | `required_file` | A pack with this file missing is invisible until it lands (incomplete downloads) |
-| `modality` | `image`, `audio`, `video`, `mesh`, `decision` or `diarization`; decides the endpoint and the app flow |
+| `modality` | `image`, `audio`, `video`, `mesh`, `decision`, `diarization` or `motion`; decides the endpoint and the app flow |
 | `caps` | What this pack supports, read from the pack with no MLX (img2img, edit, CFG, LoRA, audio `routes`) |
 | `bill_load`, `bill_request` | Bytes the load and each request will allocate, as upper bounds you measured |
 | `load` / `unload` | Build and free the engine; return a `Verdict` that refuses by name |
@@ -48,6 +48,10 @@ if (progress.boundary(progress.ctx)) return error.ClientLeft;       // chat runs
   own table: `kit.bases.trunk.Trunk.parseVia(io, a, dir, ctx.host, "{}")` asks `Host.model_claimant` for it, then
   `load` and `forward` (`.bidirectional = true` reads the prompt both ways). Load the tokenizer with `kit.tokenizer`.
   A host older than the member answers `error.HostHasNoModelClaimant`; refuse the load by that name.
+- For a Qwen4 trunk, call the returned table's `load` with `weights = null` to let it load the pack.
+  In that load's `settings_json`, `host_ple: true` keeps the table on the host and `int8_prefill: false` declines extra
+  W8A8 banks. Omit both to follow the server settings. For images, pass contiguous host-readable int32 `[3, rows]` axes
+  in `Forward.mrope` at offset zero (prefill only, release before reuse with `release_slot`).
 
 ## Check and try it
 

@@ -58,4 +58,18 @@ final class ServerManagerStopTests: XCTestCase {
         let elapsed = await waited.value
         XCTAssertLessThan(elapsed, 2, "a waiter that outlives a stopped start holds the model pill's spinner for the whole timeout")
     }
+
+    /// A cancelled wait must end, not spin on the main actor until the deadline.
+    func testCancellingTheWaitForRunningEndsIt() async {
+        let server = ServerManager()
+        server.status = .starting
+        let waited = Task { @MainActor in try await server.waitUntilRunning(timeout: 3) }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let began = Date()
+        waited.cancel()
+        let outcome = await waited.result
+        XCTAssertLessThan(Date().timeIntervalSince(began), 1)
+        guard case .failure(let error) = outcome else { return XCTFail("the server never came up") }
+        XCTAssertTrue(error is CancellationError, "\(error)")
+    }
 }

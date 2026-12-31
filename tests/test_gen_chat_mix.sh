@@ -45,7 +45,7 @@ TMP=$(mktemp -d)
 LOG="$TMP/server.log"
 mkdir -p "$TMP/home"
 # The default cap of 3 resident models would evict the set into churn mid-mix.
-HOME="$TMP/home" "$BIN" --serve --port "$PORT" --log-level debug --max-resident-models "${#MODELS[@]}" >"$LOG" 2>&1 &
+HOME="$TMP/home" "$BIN" --serve --port "$PORT" --log-level debug --no-splash --max-resident-models "${#MODELS[@]}" >"$LOG" 2>&1 &
 SRV=$!
 trap 'kill $(jobs -p) 2>/dev/null; wait $SRV 2>/dev/null' EXIT
 srv_wait_health "http://127.0.0.1:$PORT" 60 1 "$SRV" || kill -0 "$SRV" 2>/dev/null || { echo "FAIL: server did not start"; tail -5 "$LOG"; exit 1; }

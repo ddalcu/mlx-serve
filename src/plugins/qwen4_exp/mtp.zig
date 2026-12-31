@@ -327,6 +327,9 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
             }
         }
     }
+    // A pruned trunk's `num_experts` can be smaller than the head it ships: the head's router rows replace it, so only
+    // the head's bank bounds them.
+    if (weights.get(try std.fmt.bufPrint(&kw_buf, "{s}.layers.0.mlp.gate.weight", .{mtp_prefix}))) |router| mcfg.num_experts = @intCast(mlx.getShape(router)[0]);
     const ml = try initMoeLayers(allocator, mcfg, weights, name_buf, s);
     var owned: std.ArrayList(mlx.mlx_array) = .empty;
     errdefer owned.deinit(allocator);
@@ -1513,6 +1516,10 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) bool {
     const m = &(self.qwen4_mtp orelse return false);
     if (m.rerank_tried) return m.rerank != null;
     m.rerank_tried = true;
+    // The coarse head rescales rows of lm_head_w gathered directly — an
+    // attached lm_head LoRA never reaches it (forward.zig applies the
+    // adapter in lmHeadProject only). Keep the full adapted readout.
+    if (self.lm_head_lora.at.ctx != null) return false;
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .awake);
     const bits: u32 = @import("config.zig").QWEN4_DRAFT_HEAD_BITS;
@@ -2708,6 +2715,11 @@ test "qwen4 MTP head KV: the head cache is rebuilt under the scheme it is handed
     try xfm.qwen4MtpApplyKvQuant(trunk);
     try t.expectEqual(trunk.scheme, xfm.qwen4_mtp.?.cache.config.scheme);
     try t.expectEqual(trunk.bits, xfm.qwen4_mtp.?.cache.config.bits);
+    const sym8 = kv_quant.KVQuantConfig.symI8();
+    try xfm.qwen4MtpApplyKvQuant(sym8);
+    try t.expectEqual(kv_quant.Scheme.sym_i8, xfm.qwen4_mtp.?.cache.config.scheme);
+    try t.expectEqual(@as(u8, 8), xfm.qwen4_mtp.?.cache.config.bits);
+    try t.expectEqual(@as(u32, 16), xfm.qwen4_mtp.?.cache.config.group_size);
 }
 
 test "qwen4 MTP head: quantized KV rollback + re-append matches dense draft ids (QWEN4_TEST_MODEL)" {

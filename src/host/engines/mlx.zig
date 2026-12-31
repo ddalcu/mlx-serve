@@ -33,6 +33,8 @@ pub const Api = struct {
     submit: *const fn (*Scheduler, *const params.SubmitParams, *?*Slot) Err,
     complete: *const fn (*Scheduler, *Slot) void,
     cancel: *const fn (*Slot) void,
+    /// `cancel` for a reply that already ends at a stop string.
+    cancel_at_stop: *const fn (*Slot) void,
     // ── models
     ensure_loaded: *const fn (*Scheduler, []const u8, *?*LoadedModel) Err,
     release: *const fn (*Scheduler, *LoadedModel) void,
@@ -111,7 +113,7 @@ pub const Offline = struct {
 };
 
 /// What discovery reads of a served pack: the stub parse's shell and caps.
-pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, speaks: bool = false };
+pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, speaks: bool = false, thinking_default: abi_plugin.ThinkingDefault = .unset };
 
 /// What the host reads about a loaded MLX model.
 pub const Facts = struct {

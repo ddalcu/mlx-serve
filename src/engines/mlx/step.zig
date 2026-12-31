@@ -22,17 +22,21 @@ const reclaimSqueezedCache = @import("cache/budget.zig").reclaimSqueezedCache;
 const flushOwedDiskSlices = @import("cache/budget.zig").flushOwedDiskSlices;
 const noteIdle = @import("cache/budget.zig").noteIdle;
 const followMemoryPressure = @import("cache/budget.zig").followMemoryPressure;
+const followCacheSettings = @import("cache/budget.zig").followCacheSettings;
 const holdsSleepWhileParked = @import("cache/budget.zig").holdsSleepWhileParked;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
 const finishSlot = @import("finish.zig").finishSlot;
+const commitPromptBoundary = @import("commit.zig").commitPromptBoundary;
 const runPrefill = @import("prefill.zig").runPrefill;
 const sumInflightGeneratedTokens = @import("prefill.zig").sumInflightGeneratedTokens;
 const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
 const specYieldTick = @import("prefill_interleave.zig").specYieldTick;
 const orderByTail = @import("prefill_interleave.zig").orderByTail;
 const emptySlotCache = @import("prefill_interleave.zig").emptySlotCache;
-const slotUncachedTail = @import("prefill_interleave.zig").slotUncachedTail;
+const resetRestoredSlot = @import("prefill_interleave.zig").resetRestoredSlot;
+const slotJoinTail = @import("prefill_interleave.zig").slotJoinTail;
 const interleaveDecodeTick = @import("prefill_interleave.zig").interleaveDecodeTick;
+const joinTickOwed = @import("prefill_interleave.zig").joinTickOwed;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const promiseMaterialized = @import("scheduler/params.zig").promiseMaterialized;
 const Slot = @import("slot.zig").Slot;
@@ -49,13 +53,14 @@ fn waitForDiskRetryLocked(sch: *Scheduler, ms: u32) void {
     sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .boot } }) catch {};
 }
 
-/// Caller holds queue_mu. Idle: follow memory pressure and land owed SSD slices before parking, so a later commit
-/// rarely finds one. While a cache can follow the pressure level, park only until its next reading.
+/// Caller holds queue_mu. Idle: follow the cache settings and memory pressure and land owed SSD slices before parking,
+/// so a later commit rarely finds one. While a cache can follow either, park only until its next reading.
 fn waitForWorkLocked(sch: *Scheduler) void {
     var disk_owed = true;
     while (!hasWorkPendingLocked(sch) and !sch.shutdown.load(.acquire)) {
         sch.queue_mu.unlock(sch.io);
-        const wake_ms = followMemoryPressure(sch);
+        const settings_ms = followCacheSettings(sch);
+        const wake_ms = followMemoryPressure(sch) orelse settings_ms;
         const flushed: prefix_cache_mod.FlushResult = if (disk_owed) flushOwedDiskSlices(sch) else .done;
         if (flushed == .done) noteIdle(sch);
         sch.queue_mu.lockUncancelable(sch.io);
@@ -106,7 +111,21 @@ pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     return outcome;
 }
 
+fn settlePrefillFailure(slot: *Slot, cause: anyerror) anyerror {
+    if (!@import("../../mlx/ffi.zig").errorPending()) {
+        // The group has already drained its own failure. A solo retry can fail independently.
+        if (prefill_rows.forSlot(slot)) |g| if (g.failed) |e| if (e == cause) return cause;
+        switch (cause) {
+            error.PrefillHeldForMemory, error.BoundaryTailTooLarge, error.QsaHistoryGap => return cause,
+            else => {},
+        }
+    }
+    return prefill_rows.drainFailure(cause);
+}
+
 fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
+    const scope = log.beginRequest(slot.request_id, false);
+    defer log.endRequest(scope);
     if (slot.cancelled.load(.acquire)) {
         // finishSlot (not raw markFinished) so the metrics sink
         // counts the cancellation; safe pre-prefill — commit
@@ -118,7 +137,9 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     var prefill_sw = io_util.Stopwatch.init(sch.io);
     var qsa_gap_retried = false;
     prefill: while (true) {
-        runPrefill(sch, slot) catch |err| {
+        const pending = @import("../../mlx/ffi.zig").errorPending();
+        runPrefill(sch, slot) catch |cause| {
+            const err = if (pending) cause else settlePrefillFailure(slot, cause);
             if (err == error.Cancelled) {
                 log.info("[scheduler] prefill aborted: client disconnected\n", .{});
                 finishSlot(sch, slot, "cancelled");
@@ -126,7 +147,7 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
             }
             if (err == error.BoundaryTailTooLarge) return .tail_too_large;
             if (err == error.PrefillHeldForMemory) {
-                emptySlotCache(slot);
+                resetRestoredSlot(slot, "held for memory");
                 if (slot.legacy_gen) |*g| {
                     g.deinit(slot.allocator);
                     slot.legacy_gen = null;
@@ -167,6 +188,7 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     // here rather than derived by subtraction in finishSlot, so a
     // slot that finishes mid-tick can't skew it (metrics TTFT fix).
     slot.first_token_ns = @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds);
+    commitPromptBoundary(sch, slot);
     sch.queue_mu.lockUncancelable(sch.io);
     sch.decoding.append(sch.allocator, slot) catch |err| {
         sch.queue_mu.unlock(sch.io);
@@ -179,6 +201,16 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
 
 /// A slot held this long stops what would start beside it: the live set drains and it runs.
 const HELD_DRAIN_AFTER_NS: u64 = 10 * std.time.ns_per_s;
+
+/// The head of `pending` that may be admitted: it ends at a slot held past the bound, so nothing newer starts.
+/// A media job's reserve does not drain, so its chat runs on. Caller holds `queue_mu`.
+pub fn admissiblePending(sch: *Scheduler) []*Slot {
+    if (sch.gen_reserve_bytes == 0) for (sch.pending.items, 1..) |s, end| {
+        const sw = s.held_sw orelse continue;
+        if (sw.read() >= HELD_DRAIN_AFTER_NS and !s.cancelled.load(.acquire)) return sch.pending.items[0..end];
+    };
+    return sch.pending.items;
+}
 
 /// Prefills an admitted batch in order; each slot holds `in_pass` and is listed in `sch.prefilling`.
 /// A slot held for memory goes back to `pending` and the rest are still tried: each is billed on its
@@ -241,6 +273,10 @@ const BatchRun = struct {
     next: usize = 0,
     n_held: usize = 0,
     ran: bool = false,
+    tick: *const fn (*Scheduler) u64 = interleaveDecodeTick,
+    /// The last tick between two of this batch's slots (null: none yet), and what has prefilled since.
+    tick_ns: ?u64 = null,
+    joined_ns: u64 = 0,
 
     fn resume_(p: *anyopaque) void {
         @as(*BatchRun, @ptrCast(@alignCast(p))).go();
@@ -266,8 +302,9 @@ const BatchRun = struct {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
         // Past the slots this pass held back, which head `pending`.
-        const from = @min(run.n_held, sch.pending.items.len);
-        const i = for (sch.pending.items[from..], from..) |s, i| {
+        const waiting = admissiblePending(sch);
+        const from = @min(run.n_held, waiting.len);
+        const i = for (waiting[from..], from..) |s, i| {
             if (run.joins(sch, run.buf[0], s, &run.group_tokens, run.n_group)) break i;
         } else return false;
         const slot = sch.pending.orderedRemove(i);
@@ -300,8 +337,14 @@ const BatchRun = struct {
         // that just started decoding — a single-chunk prefill exposes
         // no chunk-boundary yield, so without this every slot's first
         // token waits for the LAST slot's prefill (the TTFT
-        // staircase collapse). A batched prefill's members forward together instead.
-        if (pi > 0 and pi >= run.n_group) _ = interleaveDecodeTick(sch);
+        // staircase collapse). A batched prefill's members forward together instead,
+        // and prompts with little left to read join several at a time.
+        if (pi > 0 and pi >= run.n_group and joinTickOwed(prefillDecodeShare(), run.tick_ns, run.joined_ns, slot)) {
+            run.tick_ns = run.tick(sch);
+            run.joined_ns = 0;
+        }
+        var sw = io_util.Stopwatch.init(sch.io);
+        defer run.joined_ns +|= sw.read();
         switch (run.prefill(sch, slot)) {
             .held => {
                 if (slot.held_sw == null) slot.held_sw = io_util.Stopwatch.init(sch.io);
@@ -335,20 +378,26 @@ const BatchRun = struct {
 /// decode and finish early waves instead of overcommitting memory across 64 cold prompts).
 const COLD_PREFILL_TICK_CAP: usize = 16;
 
-/// How many pending candidates this tick may admit into `to_prefill`: up to `MAX_BATCH_ROWS`
-/// for short-suffix batched-prefill groups fitting within `GROUP_MAX_TOKENS`, capped at
-/// `COLD_PREFILL_TICK_CAP` (16) otherwise so cold long prompts stay wave-paced.
-fn tickAdmitCap(facts: []const prefill_rows.Fact) usize {
-    var order: [MAX_BATCH_ROWS]usize = undefined;
+/// What this tick admits from `pending`. A batched-prefill group led by the queue's head is admitted alone (`cap` =
+/// its size, its pending indices in `order[0..cap]`), so the live decoders tick before the next wave forms from what
+/// is left: one forward per wave instead of a group plus a serial rest. Otherwise up to `COLD_PREFILL_TICK_CAP` in
+/// queue order, so a head that cannot group is never passed over and cold long prompts stay wave-paced.
+const TickAdmit = struct { cap: usize, group: bool };
+
+fn tickAdmitCap(facts: []const prefill_rows.Fact, order: []usize) TickAdmit {
     const n = @min(facts.len, MAX_BATCH_ROWS);
     const group_n = prefill_rows.groupOrder(facts[0..n], order[0..n]);
-    return @min(n, @max(COLD_PREFILL_TICK_CAP, group_n));
+    if (group_n >= prefill_rows.GROUP_MIN_ROWS and order[0] == 0) return .{ .cap = group_n, .group = true };
+    return .{ .cap = @min(n, COLD_PREFILL_TICK_CAP), .group = false };
 }
 
 pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 1. Wait for work. Drain pending slots into a local list under lock,
     //    run prefills outside the lock.
-    if (mode == .main) _ = followMemoryPressure(sch);
+    if (mode == .main) {
+        _ = followCacheSettings(sch);
+        _ = followMemoryPressure(sch);
+    }
     var ran = mode == .yield and drainSideQueues(sch);
     var to_prefill: [MAX_BATCH_ROWS]*Slot = undefined;
     var n_prefill: usize = 0;
@@ -386,12 +435,14 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         }
         var cand_buf: [MAX_BATCH_ROWS]AdmitCand = undefined;
         var cand_facts: [MAX_BATCH_ROWS]prefill_rows.Fact = undefined;
-        const n_cands = @min(sch.pending.items.len, cand_buf.len);
-        for (sch.pending.items[0..n_cands], 0..) |s, i| {
+        const waiting = admissiblePending(sch);
+        const n_cands = @min(waiting.len, cand_buf.len);
+        for (waiting[0..n_cands], 0..) |s, i| {
             cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotSingleFlight(sch.no_batched_decode, s) };
             cand_facts[i] = prefill_rows.factOf(s, sch.no_batched_decode);
         }
-        const admit_cap = tickAdmitCap(cand_facts[0..n_cands]);
+        var group_order: [MAX_BATCH_ROWS]usize = undefined;
+        const admit = tickAdmitCap(cand_facts[0..n_cands], &group_order);
         var admit_idx: [to_prefill.len]usize = undefined;
         var n_admit: usize = 0;
         if (warm_requests.liveSlot(sch)) |warm| {
@@ -404,7 +455,16 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             }
         } else {
             n_admit = admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx);
-            n_admit = @min(n_admit, admit_cap);
+            if (admit.group) {
+                // Only the group's own rows: an ineligible slot queued between them waits for the next tick.
+                var kept: usize = 0;
+                for (admit_idx[0..n_admit]) |idx| {
+                    if (std.mem.indexOfScalar(usize, group_order[0..admit.cap], idx) == null) continue;
+                    admit_idx[kept] = idx;
+                    kept += 1;
+                }
+                n_admit = kept;
+            } else n_admit = @min(n_admit, admit.cap);
         }
         for (admit_idx[0..n_admit]) |idx| {
             to_prefill[n_prefill] = sch.pending.items[idx];
@@ -435,7 +495,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     if (n_prefill > 1 and prefillDecodeShare() > 0) {
         var tails: [to_prefill.len]usize = undefined;
         var order: [to_prefill.len]usize = undefined;
-        for (to_prefill[0..n_prefill], 0..) |s, i| tails[i] = slotUncachedTail(s);
+        for (to_prefill[0..n_prefill], 0..) |s, i| tails[i] = slotJoinTail(s);
         orderByTail(tails[0..n_prefill], order[0..n_prefill]);
         var sorted: [to_prefill.len]*Slot = undefined;
         for (order[0..n_prefill], 0..) |src, i| sorted[i] = to_prefill[src];
@@ -511,8 +571,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     // 5. Cull finished / errored / cancelled from `decoding`. The slot
     //    still belongs to its connection thread until that thread calls
     //    `complete`; we just stop touching it.
-    // A slot cancelled here by the engine (SIGTERM's `cancelAllInFlight`) tells its stream, whose reader waits on
-    // the stream, not the slot; a client's cancel reached the stream first. Sent past `queue_mu` (the stream locks).
+    // A cancelled slot finishes like any other, so its cache settles, and past `queue_mu` (the stream locks). One the
+    // engine cancelled (SIGTERM's `cancelAllInFlight`) tells its stream, whose reader waits on the stream, not the slot.
     var cancelled: [64]*Slot = undefined;
     var n_cancelled: usize = 0;
     const module_bytes = @import("cache/budget.zig").moduleStateBytes(sch);
@@ -542,11 +602,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
         }
         publishLiveKvResidency(sch, null, module_bytes);
     }
-    for (cancelled[0..n_cancelled]) |s| {
-        @import("finish.zig").releasePluginSlot(s);
-        s.markFinished("cancelled");
-    }
-    if (n_cancelled > 0) @import("cache/budget.zig").publishHotCacheResidency(sch);
+    for (cancelled[0..n_cancelled]) |s| finishSlot(sch, s, "cancelled");
     return if (ran) .ran else .idle;
 }
 
@@ -731,6 +787,104 @@ test "a pass that empties the decode list publishes zero in-flight generated tok
     try testing.expectEqual(@as(u64, 0), sch.inflight_generated_tokens.load(.monotonic));
 }
 
+test "a failed solo prefill leaves no MLX error for the next decode" {
+    const ffi = @import("../../mlx/ffi.zig");
+    const abi = @import("../../abi/plugin.zig");
+    const Fault = struct {
+        called: bool = false,
+        delayed: bool,
+
+        fn forward(m: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const fault: *@This() = @ptrCast(m);
+            fault.called = f.prefill;
+            const oom = "[METAL] Command buffer execution failed: Insufficient Memory.";
+            if (fault.delayed) ffi.armLatchingFaultWithForTest(1, oom) else ffi.latchErrorForTest(oom);
+            return .refuse(.failed, "solo forward failed");
+        }
+    };
+    const table: abi.ModelTable = .{
+        .name = .of("solo_fault"),
+        .claims = undefined,
+        .parse = undefined,
+        .free_parsed = undefined,
+        .bill = undefined,
+        .load = undefined,
+        .unload = undefined,
+        .forward = &Fault.forward,
+        .cache = &.{},
+        .weights = &.{},
+    };
+    for ([_]bool{ false, true }) |delayed| {
+        if (delayed and ffi.noGpuBackend()) continue;
+        var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
+        var served: @import("../../sdk/config/served_context.zig").ServedContext = .{ .state = .decided, .tokens = 128 };
+        var t: @import("cache/budget.zig").TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        t.sch.promise_ledger = .{};
+        t.sch.gen_reserve_bytes = 0;
+        t.sch.live_gen_ms = 0;
+        t.sch.no_batched_decode = false;
+        t.cfg[0] = .{ .model_type = "solo_fault", .num_hidden_layers = 1, .plugin = &binding, .served = &served };
+        var xfm = try @import("modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], ffi.mlx_default_cpu_stream_new());
+        defer xfm.deinit();
+        var fault: Fault = .{ .delayed = delayed };
+        var bound: @import("plugin/driver.zig").Bound = .{ .table = &table, .model = &fault };
+        xfm.plugin = &bound;
+        defer xfm.plugin = null;
+        var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(testing.allocator, .byte_level_bpe);
+        defer tok.deinit();
+        t.model[0].transformer = &xfm;
+        defer t.model[0].transformer = null;
+        t.model[0].tokenizer = &tok;
+        defer t.model[0].tokenizer = null;
+        const slot = try t.request(0, &.{ 1, 2, 3 });
+        defer slot.deinit();
+        slot.prefix_cache = null;
+        slot.in_pass.store(1, .release);
+        defer _ = slot.in_pass.fetchSub(1, .acq_rel);
+        ffi.resetFaultChunkForTest();
+        defer ffi.resetFaultChunkForTest();
+        defer ffi.armLatchingFaultForTest(0);
+        slot.boundary_max_tail = 1;
+        ffi.latchErrorForTest("earlier decode failure");
+        try testing.expectEqual(AdmitOutcome.tail_too_large, prefillAdmitted(&t.sch, slot));
+        try testing.expectError(error.MlxFailure, ffi.checkErrorDecode());
+        slot.boundary_max_tail = null;
+        try testing.expectEqual(AdmitOutcome.errored, prefillAdmitted(&t.sch, slot));
+        try testing.expect(fault.called);
+        if (delayed) try testing.expect(ffi.latchingFaultFiredForTest());
+        try ffi.checkErrorDecode();
+        try testing.expectEqualStrings("OutOfMemory", slot.error_code orelse return error.MissingSlotError);
+    }
+}
+
+test "a failed prefill drains cancellation after submission" {
+    try expectLatePrefillError(error.Cancelled);
+}
+
+test "a failed module prefill drains an error reported after the call returns" {
+    try expectLatePrefillError(error.EngineFailed);
+}
+
+fn expectLatePrefillError(cause: anyerror) !void {
+    const ffi = @import("../../mlx/ffi.zig");
+    if (ffi.noGpuBackend()) return error.SkipZigTest;
+    var slot: Slot = undefined;
+    ffi.resetFaultChunkForTest();
+    defer ffi.resetFaultChunkForTest();
+    defer ffi.armLatchingFaultForTest(0);
+    try testing.expectEqual(cause, settlePrefillFailure(&slot, cause));
+    ffi.armLatchingFaultWithForTest(1, "[METAL] Command buffer execution failed: Insufficient Memory.");
+    for ([_]anyerror{ error.PrefillHeldForMemory, error.BoundaryTailTooLarge, error.QsaHistoryGap }) |control| {
+        try testing.expectEqual(control, settlePrefillFailure(&slot, control));
+    }
+    try testing.expect(!ffi.latchingFaultFiredForTest());
+    try testing.expectEqual(error.OutOfMemory, settlePrefillFailure(&slot, cause));
+    try testing.expect(ffi.latchingFaultFiredForTest());
+    try ffi.checkErrorDecode();
+}
+
 test "a slot held for memory does not hold back the rest of its batch" {
     // Bar: a held warm request goes back to `pending`; the slot behind it that fits is still prefilled.
     const Stub = struct {
@@ -773,6 +927,78 @@ test "a slot held for memory does not hold back the rest of its batch" {
     try expectSlots(&.{ warm_a, warm_c, queued }, sch.pending.items);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
     try testing.expectEqual(@as(usize, 0), sch.n_prefilling);
+}
+
+test "a request held after checking its cache entry out gives the entry back" {
+    const mlx = @import("../../mlx/ffi.zig");
+    const TwoModels = @import("cache/budget.zig").TwoModels;
+    const admit = @import("admission/admit.zig");
+    admit.installSchedulerHooks(true);
+    defer admit.installSchedulerHooks(false);
+    var tok = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer.initEmptyForTests(testing.allocator, .byte_level_bpe);
+    defer tok.deinit();
+    var t: TwoModels = .{};
+    try t.init(1);
+    defer t.deinit();
+    var xfm = try @import("modules/shell.zig").moduleShell(testing.allocator, t.cfg[0], mlx.mlx_default_cpu_stream_new());
+    defer xfm.deinit();
+    t.model[0].transformer = &xfm;
+    defer t.model[0].transformer = null;
+    t.model[0].tokenizer = &tok;
+    defer t.model[0].tokenizer = null;
+    try t.save(0, 3000, 8, 20_000);
+    // Another model's request is over but not freed by the loop yet: this one is held until it is.
+    try t.sch.cleanup_queue.append(testing.allocator, try t.request(1, &.{1}));
+    const ids = TwoModels.prompt(4096, 100_000);
+    const slot = try t.request(0, &ids);
+    defer slot.deinit();
+    t.leaveFree(admit.prefillAdmissionBill(&t.cfg[0], ids.len, 16, .dense, null, .{}).needed - 90 * TwoModels.MIB);
+    // The restore gave the slot its entry (`checkoutRestored`) before admission held it.
+    const entries = &t.model[0].prefix_cache.?.entries;
+    entries.items[0].checked_out_by = @intFromPtr(slot);
+    try testing.expectEqual(AdmitOutcome.held, prefillAdmitted(&t.sch, slot));
+    try testing.expectEqual(@as(?usize, null), entries.items[0].checked_out_by);
+}
+
+test "requests with little to read join between two ticks while the decoders keep their share" {
+    const Stub = struct {
+        var ticks: usize = 0;
+        var tick_ns: u64 = 0;
+        fn tick(_: *Scheduler) u64 {
+            ticks += 1;
+            return tick_ns;
+        }
+        fn prefill(sch: *Scheduler, _: *Slot) AdmitOutcome {
+            std.Io.sleep(sch.io, .fromMilliseconds(1), .awake) catch {};
+            return .decoding;
+        }
+    };
+    const scheduler_mod = @import("server_root").mlx_scheduler;
+    const share = scheduler_mod.prefill_decode_share;
+    defer scheduler_mod.prefill_decode_share = share;
+    var prompt: [65]u32 = @splat(7);
+    var entry: @import("../../host/registry/registry.zig").LoadedModel = undefined;
+    entry.transformer = null;
+    var slots: [6]Slot = undefined;
+    var batch: [slots.len]*Slot = undefined;
+    // A prefill of 1 ms or more owes a tick of 0.1 ms, never one of an hour. The fifth prompt is one token too long to join.
+    for ([_]f32{ 0.25, 0.25, 0, 0 }, [_]u64{ std.time.ns_per_hour, std.time.ns_per_ms / 10, std.time.ns_per_hour, std.time.ns_per_ms / 10 }, [_]usize{ 2, 5, 2, 5 }) |s_live, tick_ns, want| {
+        scheduler_mod.prefill_decode_share = s_live;
+        for (&slots, &batch, 0..) |*s, *b, i| {
+            s.model = &entry;
+            s.full_prompt = prompt[0..if (i == 4) 65 else 64];
+            s.skip_prefix_cache = true;
+            s.in_pass = .init(1);
+            b.* = s;
+        }
+        var sch: Scheduler = undefined;
+        recruitTestScheduler(&sch, &batch);
+        Stub.ticks = 0;
+        Stub.tick_ns = tick_ns;
+        var run: BatchRun = .{ .sch = &sch, .buf = &batch, .len = batch.len, .prefill = Stub.prefill, .joins = joinsNone, .drain_after_ns = HELD_DRAIN_AFTER_NS, .n_group = 0, .end = batch.len, .tick = Stub.tick };
+        run.go();
+        try testing.expectEqual(want, Stub.ticks);
+    }
 }
 
 test "a batched prefill's members all reach the joint forward before any finishes, the rest after" {
@@ -856,9 +1082,35 @@ fn recruitTestScheduler(sch: *Scheduler, batch: []*Slot) void {
     sch.queue_mu = .init;
     sch.pending = .empty;
     sch.decoding = .empty;
+    sch.gen_reserve_bytes = 0;
     @memcpy(sch.prefilling[0..batch.len], batch);
     sch.prefilling_from = 0;
     sch.n_prefilling = batch.len;
+}
+
+test "a batched prefill takes nothing queued behind a slot held beyond the bound" {
+    // Bar: the held slot does not join (too long to group), and the joinable one behind it is not taken past it.
+    RecruitStub.reset();
+    var slots: [3]Slot = undefined;
+    for (&slots) |*s| {
+        s.in_pass = .init(0);
+        s.held_sw = null;
+        s.cancelled = .init(false);
+    }
+    slots[1].held_sw = io_util.Stopwatch.init(testing.io);
+    slots[1].held_sw.?.started_at.nanoseconds -= 60 * std.time.ns_per_s;
+    RecruitStub.other = &slots[1];
+    var buf: [16]*Slot = undefined;
+    buf[0] = &slots[0];
+    _ = slots[0].in_pass.fetchAdd(1, .acq_rel);
+    var sch: Scheduler = undefined;
+    recruitTestScheduler(&sch, buf[0..1]);
+    defer sch.pending.deinit(testing.allocator);
+    try sch.pending.appendSlice(testing.allocator, &.{ &slots[1], &slots[2] });
+
+    _ = prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1);
+    try expectSlots(&.{&slots[0]}, RecruitStub.started[0..RecruitStub.n_started]);
+    try expectSlots(&.{ &slots[1], &slots[2] }, sch.pending.items);
 }
 
 test "a lone request takes the requests queued behind it into its batched prefill, as one group of four" {
@@ -1028,15 +1280,32 @@ test "a slot held past the bound runs although small requests keep arriving" {
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
 }
 
-test "tickAdmitCap: cold long prompts cap at 16 per wave while short suffixes admit up to MAX_BATCH_ROWS" {
+test "tickAdmitCap: a group led by the queue's head is admitted alone, anything else in queue order" {
+    var order: [MAX_BATCH_ROWS]usize = undefined;
     const cold: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = false, .tail = 2200 });
-    try testing.expectEqual(COLD_PREFILL_TICK_CAP, tickAdmitCap(&cold));
+    try testing.expectEqual(TickAdmit{ .cap = COLD_PREFILL_TICK_CAP, .group = false }, tickAdmitCap(&cold, &order));
 
-    const long_eligible: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = prefill_rows.GROUP_MAX_TAIL });
-    try testing.expectEqual(COLD_PREFILL_TICK_CAP, tickAdmitCap(&long_eligible));
+    // 16 distinct ~900-token prompts: the first wave fills the token budget, the rest wait for the next tick.
+    const burst: [16]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 900 });
+    const wave = tickAdmitCap(&burst, &order);
+    try testing.expect(wave.group);
+    try testing.expectEqual(prefill_rows.GROUP_MAX_TOKENS / 900, wave.cap);
 
-    const short_suffix: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
-    try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), tickAdmitCap(&short_suffix));
+    // Ineligible slots between the group's rows are not its members.
+    var mixed: [6]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
+    mixed[1].eligible = false;
+    const m = tickAdmitCap(&mixed, &order);
+    try testing.expectEqual(TickAdmit{ .cap = 5, .group = true }, m);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(usize, order[0..m.cap], 1));
+
+    // A head that cannot group is admitted in queue order, not passed over by the group behind it.
+    var blocked: [6]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
+    blocked[0].eligible = false;
+    try testing.expectEqual(TickAdmit{ .cap = 6, .group = false }, tickAdmitCap(&blocked, &order));
+
+    // Two eligible rows are below GROUP_MIN_ROWS: the cold path.
+    const pair: [2]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
+    try testing.expect(!tickAdmitCap(&pair, &order).group);
 }
 
 test "prefillBatch: driving more rows than memory fits requeues excess slots instead of refusing" {

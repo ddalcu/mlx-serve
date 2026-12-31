@@ -23,7 +23,7 @@ const L = @import("layers.zig");
 const den = @import("denoiser.zig");
 const dec = @import("decoders.zig");
 const img = @import("image.zig");
-const birefnet = @import("birefnet.zig");
+const birefnet = @import("../../sdk/vision/birefnet.zig");
 const config = @import("config.zig");
 
 const A = mlx.mlx_array;
@@ -410,7 +410,7 @@ test "idol: decode_camera reads a direction, an inverse distance and a half widt
 
 const env = @import("../../env.zig");
 const t2 = @import("../trellis2/trellis2.zig");
-const splat = @import("splat.zig");
+const splat = @import("../../sdk/mesh/splat.zig");
 const glue = @import("glue.zig");
 
 fn envDir(comptime name: []const u8) ![]const u8 {

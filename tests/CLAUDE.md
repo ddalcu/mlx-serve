@@ -66,12 +66,13 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_model_queue_ws.py` **R** unconditional unload with an idle Responses socket and competing HTTP admission on a private capped text model
 - `test_index_page.sh` **H** console at GET / · `test_route_404_no_load.sh` unknown path loads nothing · `test_model_fallback_log.sh` unknown model id logged + counted · `test_unregistered_model_400.sh` a media 400 after a fallback names the unregistered id
 - `test_request_log_privacy.sh` request text stays out of the default-level log (stderr and `--log-file`)
+- `test_streamed_log_timing.sh` a streamed reply's done line carries `(Nms)` on chat, messages and completions (`--log-file`)
 - `test_headless_spec_flags.sh` **H** headless honours spec flags, 404 before resolution
 - `test_providers.sh` **H** upstream providers via stubs · `test_launch_cmd.sh` `mlx-serve launch <agent>`
 - `test_launch_script.sh` **H** GET /launch · `test_website_agent_install.sh` **H** website/agent.sh
 - `test_run_quiet.sh` **H** REPL greeting has no discovery noise · `test_partial_download.sh` **H** interrupted pull resumes
 - `test_hf_endpoint.sh` **H** `pull` through `HF_ENDPOINT` (a stub hub): files land, the token rides to it, a non-URL is ignored
-- `test_pull_registers_org_id.sh` **H** `/api/pull org/name` id · `test_lan_share.sh`, `test_lan_peer_key.sh` two servers over LAN
+- `test_pull_registers_org_id.sh` **H** `/api/pull org/name` id · `test_lan_share.sh`, `test_lan_peer_key.sh` two servers over LAN · `test_default_bind.sh` **H** loopback only unless `--host`/`--lan-share`
 
 **Tool calling, thinking, sampling, formats**
 - `test_tool_args.sh`, `test_tool_parsing.sh`, `test_tool_call_parse.sh` argument parsing · `test_tool_response.sh` Gemma 4 round trip
@@ -115,6 +116,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_first_token_early.sh` prefill token streams first · `test_stream_keepalive.sh` (+ `stream_keepalive_probe.py`) socket liveness
 - `test_disconnect_cancel.sh`, `test_stop_latency.sh`, `test_cancel_commit.sh`, `test_cancel_mid_tick.sh` cancellation
 - `test_shutdown_midstream.sh` SIGTERM mid-stream · `test_connection_thread_reaping.sh` thread stacks reclaimed
+- `test_batched_prefill_error.py` **R** a grouped MLX failure leaves a live stream and the next request intact
 - `test_mlx_error_recovery.sh` an MLX fault costs one request · `test_sleep_inhibit.sh` power assertions
 - `test_multiclient_stress.sh` agents + chats + TTS + image on one server · `test_soak_24h.sh` 4-way soak
 
@@ -132,7 +134,8 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 **KV and prefix cache**
 - `test_kv_cache_poison.sh` pad-only gens · `test_kv_cache_sliding_window.sh` sliding reuse
 - `test_kv_quant_equivalence.sh`, `test_kv_quant_per_request.sh`, `test_kv_quant_fused_equivalence.sh` quantized KV · `measure_fused_kv.sh`
-- `test_prefix_cache_{hot,mem,disk,disabled,workloads,budget_revisit,pressure}.sh` RAM + SSD tiers · `test_prefix_inherit_qsa.sh`
+- `test_prefix_cache_{hot,mem,disk,disabled,workloads,budget_revisit,pressure,valkey}.sh` RAM + SSD + remote Valkey tiers · `test_prefix_inherit_qsa.sh`
+- `test_tensor_prefix.sh` two distinct RAM prompt hits against a running tensor plugin group, then one beside a cold prompt, then three prompts with one long start
 - `test_cache_reuses_generated_tokens.sh`, `test_hybrid_reuse_equivalence.sh`, `test_mid_system_cache.sh` reuse across turns · `test_late_system_fold_warning.sh` one fold warning per template
 - `test_tokenize_cache.sh`, `test_tokenize_ms_present.sh` tokenize cache · `diff_restore_dump.py` diff restore dumps
 
@@ -162,7 +165,8 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_qwen_vision_parity.sh`, `test_qwen_preprocessing_parity.sh` Qwen3-VL vs mlx-vlm · `test_muse_vision.sh` · `test_lfm2_vision.sh`
 - `test_dense_vision.sh` · `test_vision_moe_regression.sh` · `test_gemma4_unified_vision.sh`, `test_gemma4_unified_audio.sh`
 - `test_vision_chunked_prefill.sh` · `test_vision_prefix_cache.sh` · `test_multi_image_history.sh` · `test_decode_end_media_reuse.sh`
-- `test_embeddings.sh` /v1/embeddings · `test_transcriptions.sh` ASR + aligner + diarization
+- `test_tensor_plugin_media.sh` images on a plugin a tensor group serves: rows on every rank (NemoChonk Nano), or the named 400
+- `test_embeddings.sh` /v1/embeddings · `test_embed_boundary.sh` **E** an embed posted mid-prefill runs at the next chunk boundary · `test_transcriptions.sh` ASR + aligner + diarization
 - `test_lfm3.sh` **E** LFM3 text/VL/Audio/Omni: tools, images, speech out (chat audio, stream, TTS, ASR round trip)
 - `test_nemotron_transcribe.sh` **E** Nemotron 3.5 Transcribe: transcription, long clip, chat `input_audio`, translation, speaker tags, word times, `diarized_json` turn boundaries
 - `dump_ctc_align_fixtures.py` NVIDIA's aligner on seeded scenarios → `src/plugins/nemotron_transcribe/fixtures/ctc_align.json` (user-run; needs a NeMo Speech checkout, numpy, scipy, torch)
@@ -174,8 +178,9 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_multi_lora.sh` stacked LoRAs · `test_real_loras.sh` Hub LoRAs (+ `lora_noise.py`) · `test_media_gen_memory.sh` · `test_media_eviction_gate.sh` **H**
 - `test_video_gen.sh` LTX · `test_video_preview.sh` (part **H**) · `test_minimax_h3.sh`, `test_h3_resident.sh`, `test_fasth3_omni.sh`, `test_hyperflow_h3_flash.sh` H3 · `test_minimax_h3_image.sh` H3-Image
 - `test_tts.sh`, `test_tts_quant.sh`, `test_tts_clone_cache.sh`, `test_tts_language.sh` Qwen3-TTS · `test_kokoro_tts.sh`
+- `test_stella_motion.mjs` **R** motion chunks over HTTP and the conversation socket's listener, with latency
 - `test_music_gen.sh` ACE-Step · `test_music3_gen.sh` · `test_yue2_gen.sh` · `test_heartmula_gen.sh` · `test_sound_gen.sh` Stable Audio 3
-- `test_3d_gen.sh`, `test_3d_paint.sh` Hunyuan3D · `test_trellis2_3d.sh` · `test_pixal3d_3d.sh` · `test_idol_3d.sh` · `film_skill.test.mjs` **H**
+- `test_3d_gen.sh`, `test_3d_paint.sh` Hunyuan3D · `test_trellis2_3d.sh` · `test_pixal3d_3d.sh` · `test_idol_3d.sh` · `test_flito_3d.sh` · `film_skill.test.mjs` **H**
 
 **Static and release guards** (all **H**)
 - `test_build_env_reaches_tests.sh` a shell variable reaches `zig build test` on a cached configuration
@@ -192,7 +197,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `MLX_SERVE_DIAG=vqmm-fn-ubench zig build test -Doptimize=ReleaseFast -Dtest-filter="Flash Next shapes µbench"` verify-lane prices
 
 **Converters, pack tools, calibration** (user-run; the header names inputs and the bar)
-- `convert_{acestep_weights,dsv4_weights,hunyuan3d_weights,hunyuan3d_paint_weights,idol_weights,inkling2,kokoro_weights,mageflow_weights,ming_image_weights,minicpmv4_7,minimax_h3_weights,moss_image_weights,nemotron_lilicorr,nemotron_transcribe,qwen38_flash_next,qwen38_iq,qwen_image21_weights,trellis2_pixal3d,yue2}.py`
+- `convert_{acestep_weights,dsv4_weights,flito_weights,hunyuan3d_weights,hunyuan3d_paint_weights,idol_weights,inkling2,kokoro_weights,mageflow_weights,ming_image_weights,minicpmv4_7,minimax_h3_weights,moss_image_weights,nemotron_lilicorr,nemotron_transcribe,qwen38_flash_next,qwen38_iq,qwen_image21_weights,trellis2_pixal3d,yue2}.py`
 - `fetch_convert_dsv4_0731.py`, `fetch_convert_minimax_h3_ref2va.py` disk-safe fetch+convert · `graft_qwen_image21_vision.py`
 - `requant_qwen4_pack.py`, `restandardize_qwen38_pack.py` repack in place · `verify_nemotron_lilicorr.py`
 - `test_convert_{inkling2,minicpmv4_7,minimax_h3_image,minimax_h3_omni,nemotron_lilicorr,qwen38_flash_next_bf16}.py` **H** converter checks (mlx or torch)
@@ -201,11 +206,11 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 
 **Reference oracles** (write fixtures for env-gated Zig parity tests; each header names its test)
 - `dump_*_fixtures.py` / `dump_*_fixture.py`, one per port: acestep, csf32, d1 (+ set), dflash, dflash2, dsv41 (+ token map, vision),
-  embeddinggemma (+ 2, 2 media), flint, glm5_next (+ vision), h3_vsa, hunyuan3d (+ paint), idol, inkling2_dflash2, kokoro, krea,
+  embeddinggemma (+ 2, 2 media), flint, flito, glm5_next (+ vision), h3_vsa, hunyuan3d (+ paint), idol, inkling2_dflash2, kokoro, krea,
   laguna, latent_rgb_factors, lfm2_vision, lilicorr, ltx (audio, audio encoder, diffvae, upsampler, vae
   encoder), mageflow (dit, e2e, edit e2e, te, te edit, vae, vae encoder, vit), ming_image, minicpmv4_7_vision, minimax_h3
   (+ layout, vision, vision tower, vae encoder, audio encoder, flash), moss_image, muse_vision, music3, nemotron_diarization,
-  pixal3d, qwen3_aligner, qwen3_asr, qwen3_embedding, qwen3_tts (voice), qwen4_dense, qwen4_exp, qwen4_yarn, qwen_image21, radio (full, vision),
+  pixal3d, qwen3_aligner, qwen3_asr, qwen3_embedding, qwen3_tts (voice, icl), qwen4_dense, qwen4_exp, qwen4_yarn, qwen_image21, radio (full, vision),
   stable_audio, tokenizer_parity, trellis2, yue2, heartmula
 - `build_qwen_preprocess_fixture.py`, `build_qwen_vision_fixture.py` Qwen3-VL fixtures · `dsv4_mlx_ref.py` MLX reference
 - `jinja_conformance_ref.py` (+ `jinja_conformance_constructs.jsonl`) Python Jinja2 references for the `jinja conformance` test: every fixture template and the construct corpus

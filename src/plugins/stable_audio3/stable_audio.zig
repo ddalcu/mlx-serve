@@ -789,7 +789,7 @@ pub const Engine = struct {
 
     /// latents [1, T, 256] → patches [1, T·16, 512] through the reference's
     /// window plan (`decodePlan`).
-    pub fn decode(self: *Engine, parent: *Graph, latents: A) !A {
+    pub fn decode(self: *Engine, parent: *Graph, latents: A, progress: ?sse.Progress) !A {
         const t_lat: u32 = @intCast(ops.shape(latents)[1]);
         var g = parent.scope();
         defer g.deinit();
@@ -805,6 +805,7 @@ pub const Engine = struct {
         const pieces = try g.a.alloc(A, groups);
         defer g.a.free(pieces);
         for (pieces, 0..) |*piece, gi| {
+            if (progress) |p| if (p.boundary()) return error.Cancelled;
             const wins = plan[gi * DEC_BATCH ..][0..@min(DEC_BATCH, plan.len - gi * DEC_BATCH)];
             var gs = g.scope();
             defer gs.deinit();
@@ -854,7 +855,7 @@ pub const Engine = struct {
         const lat = try self.sample(&g, cond, t_lat, req.steps, req.seed, progress);
         const t_dit = clock.read();
         if (progress) |p| p.emit("decode", 0, 1);
-        const patches = try self.decode(&g, lat);
+        const patches = try self.decode(&g, lat, progress);
         const samples: usize = @intFromFloat(@round(@as(f64, req.seconds) * SAMPLE_RATE));
         const pcm = try unpatch(self.allocator, self.s, patches, samples);
         defer self.allocator.free(pcm);
@@ -1080,7 +1081,7 @@ test "sa3: a 30 s sample + decode holds no more than two steps' working set" {
     _ = mlx.mlx_get_active_memory(&base);
     _ = mlx.mlx_reset_peak_memory();
     const lat = try e.sample(&g, cond, latentCount(30), DEFAULT_STEPS, 1, null);
-    _ = try e.decode(&g, lat);
+    _ = try e.decode(&g, lat, null);
     var peak: usize = 0;
     _ = mlx.mlx_get_peak_memory(&peak);
     std.debug.print("[sa3] 30 s working set {d} MB\n", .{(peak -| base) >> 20});
@@ -1123,7 +1124,7 @@ test "sa3 oracle: one DiT velocity, the seeded 8-step sample and the SAME-S deco
     const lat = try e.sample(&g, cond, t_lat, DEFAULT_STEPS, 42, null);
     const c_lat = try cosineTo(try g.transpose(lat, &.{ 0, 2, 1 }), latr, e.s);
 
-    const patches = try e.decode(&g, try latentsFromRef(&g, latr));
+    const patches = try e.decode(&g, try latentsFromRef(&g, latr), null);
     const c_dec = try cosineTo(try g.transpose(patches, &.{ 0, 2, 1 }), patchr, e.s);
     std.debug.print("[sa3 oracle] dit cos={d:.6} sample cos={d:.6} decode cos={d:.6}\n", .{ c_dit, c_lat, c_dec });
     try testing.expect(c_dit > 0.999);
@@ -1693,7 +1694,7 @@ test "sa3 Graph port: load-time derivations and every forward are bit-identical 
     // share one batched call, so the matmul tiles differ from the per-window ones: agreement, not bits.
     for ([_]c_int{ 3, 14, 40 }) |n| {
         const z = try fx.rand(&.{ 1, n, LATENT }, .float32, 1);
-        const got = try e.decode(&g, z);
+        const got = try e.decode(&g, z, null);
         const want = try sc.keep(try legacy.decode(e, z));
         try testing.expectEqualSlices(c_int, ops.shape(want), ops.shape(got));
         const ag = try w8a8.agreement(got, want, e.s);

@@ -37,7 +37,7 @@ on:
 
 concurrency:
   group: linux-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   APT_PACKAGES: cmake liblapacke-dev libopenblas-dev libavahi-compat-libdnssd-dev
@@ -77,6 +77,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      # `cuda (x64)` saves this on main.
+      - name: Restore Zig toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: .zig-toolchain
+          key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
       - run: ./scripts/fetch-zig.sh
       - run: bash tests/test_plugin_trust_linux.sh
 
@@ -207,9 +213,17 @@ jobs:
           WARM: ${{ steps.warm.outputs.warm }}
         run: |
           bin=zig-out/bin/mlx-serve
-          rpaths=$(readelf -d "$bin" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*Library r\(un\)\?path: \[\(.*\)\]/\3/p' | tr ':' '\n')
+          rpath=$(readelf -d "$bin" | sed -n 's/.*(\(RPATH\|RUNPATH\)).*Library r\(un\)\?path: \[\(.*\)\]/\3/p')
           for d in lib/mlx/lib lib/llama/lib; do
-            echo "$rpaths" | grep -Fq "/$d" || { echo "missing RUNPATH for $d" >&2; exit 1; }
+            echo "$rpath" | tr ':' '\n' | grep -Fq "/$d" || { echo "missing RUNPATH for $d" >&2; exit 1; }
+          done
+          # The loader takes a relative or empty entry from the caller's directory, which could then supply libraries.
+          IFS=: read -ra entries <<< "$rpath:"
+          for e in "${entries[@]}"; do
+            case $e in
+              '$ORIGIN'/* | /*) ;;
+              *) echo "relative or empty RUNPATH entry: '$e'" >&2; exit 1 ;;
+            esac
           done
           needed=$(readelf -d "$bin" | sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p')
           echo "$needed"

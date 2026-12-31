@@ -20,7 +20,7 @@ const uvwrap = @import("../../sdk/mesh/uvwrap.zig");
 const texinpaint = @import("../../sdk/mesh/texinpaint.zig");
 const qvis = @import("../../sdk/vision/qwen_vision.zig");
 const t2 = @import("trellis2.zig");
-const sp = @import("sparse.zig");
+const sp = @import("../../sdk/mesh/sparse.zig");
 const dino = @import("../../sdk/vision/dinov3.zig");
 const tmesh = @import("mesh.zig");
 const remesh = @import("remesh.zig");
@@ -372,6 +372,7 @@ pub const Engine = struct {
         defer sc.deinit();
         const lr = try self.denormalize(&sc, lr_norm, self.shape_norm);
         if (prog) |p| p.emit("trellis-upsample", 0, 1);
+        dec.dec.progress = prog;
         try dec.dec.upsample(&sc, lr, &plan);
         if (prog) |p| p.emit("trellis-upsample", 1, 1);
         return alloc.dupe(i32, plan.levels.items[plan.levels.items.len - 1].coords);
@@ -426,6 +427,7 @@ pub const Engine = struct {
         var sc = Scope.init(alloc, self.s);
         defer sc.deinit();
         const z = try self.denormalize(&sc, shape.norm, self.shape_norm);
+        dec.dec.progress = prog;
         const raw = try hostF32(&sc, try dec.dec.decode(&sc, z, &plan));
         if (prog) |p| p.emit("trellis-shape-decode", 1, 1);
         return .{ .plan = plan, .raw = try alloc.dupe(f32, raw) };
@@ -444,6 +446,7 @@ pub const Engine = struct {
         var sc = Scope.init(alloc, self.s);
         defer sc.deinit();
         const z = try self.denormalize(&sc, norm, self.tex_norm);
+        dec.dec.progress = prog;
         const raw = try hostF32(&sc, try dec.dec.decodeGuided(&sc, z, plan));
         const out = try alloc.dupe(f32, raw);
         for (out) |*v| v.* = v.* * 0.5 + 0.5;

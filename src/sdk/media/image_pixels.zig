@@ -31,6 +31,13 @@ pub const Rgba = struct {
     }
 };
 
+/// Whether any RGBA8 pixel is not fully opaque (alpha < 255).
+pub fn hasRealAlpha(rgba: []const u8) bool {
+    var i: usize = 3;
+    while (i < rgba.len) : (i += 4) if (rgba[i] < 255) return true;
+    return false;
+}
+
 /// PNG/JPEG bytes → owned RGBA8 (the mesh backends' input); null when the bytes do not decode.
 pub fn decodeRgba(allocator: std.mem.Allocator, encoded: []const u8) ?Rgba {
     var w: c_int = 0;
@@ -204,4 +211,11 @@ test "image pixels: a PNG round-trips through decode and encode at its own size"
     try testing.expect(rgba.w == 2 and rgba.h == 2);
     try testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255, 0, 255, 0, 255 }, rgba.pix[0..8]);
     try testing.expect(decodeRgba(a, "not an image") == null);
+}
+
+test "image pixels: hasRealAlpha detects any pixel with alpha < 255" {
+    try testing.expect(!hasRealAlpha(&.{}));
+    try testing.expect(!hasRealAlpha(&.{ 10, 20, 30, 255, 40, 50, 60, 255 }));
+    try testing.expect(hasRealAlpha(&.{ 10, 20, 30, 255, 40, 50, 60, 254 }));
+    try testing.expect(hasRealAlpha(&.{ 0, 0, 0, 0 }));
 }

@@ -3,16 +3,18 @@
 //! g from a splitmix64 hash: a function of the row's own logits and its position only, so a verify row
 //! draws the token the serial step draws, and a draft over the head's logits shares that noise.
 const std = @import("std");
-const kernelSource = @import("../../../mlx/kernels.zig").source;
+const kernels = @import("../../../mlx/kernels.zig");
+const kernelSource = kernels.source;
 const mlx = @import("../../../mlx/ffi.zig");
 
 /// Most candidates a row sorts; tokens within NEAR (in logits / T) of the max are gathered directly.
 const CANDIDATES = 1024;
 const NEAR: f32 = 20.0;
 
-const HEADER = kernelSource("kernels/sampling/keyed_sample_header.metal");
-
-const SOURCE = kernelSource("kernels/sampling/keyed_sample.metal");
+// The launch is 1024 threads: M1/M2 would otherwise compile a pipeline capped below that on register pressure and
+// fail it at eval (`kernels.tg1024_header`).
+const HEADER = kernelSource("kernels/sampling/keyed_sample_header.metal") ++ "\n" ++ kernels.tg1024_header;
+const SOURCE = kernelSource("kernels/sampling/keyed_sample.metal") ++ kernels.tg1024_tail;
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
 const CfgKey = struct { rows: c_int, vocab: c_int };

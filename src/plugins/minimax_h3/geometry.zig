@@ -6,8 +6,9 @@ const env = @import("../../env.zig");
 const pool_rule = @import("../../sdk/media/pool.zig");
 
 pub const FPS: u32 = 24;
-/// A request's canvas side and `num_frames` when it names none.
-pub const DEFAULT_SIDE: u32 = 256;
+/// A request's canvas when it names none: the trained 1344x768 (the largest
+/// landscape under the 768x1344 area cap).
+pub const DEFAULT_CANVAS: Canvas = .{ .w = 1344, .h = 768 };
 pub const DEFAULT_FRAMES: u32 = 56;
 pub const AUDIO_LATENT_FPS: u32 = 40;
 /// Spatial compression: VAE 16x, then the DiT's 2x2 patch → 32x effective.
@@ -292,6 +293,8 @@ pub const DecCfg = struct {
     rope_axes: u32 = 3,
     num_register_tokens: u32 = 4,
     eps: f32 = 1e-5,
+    /// The blocks multiply and attend in bf16, whatever the stream's dtype.
+    bf16_blocks: bool = false,
 
     /// MiniMax-H3-Image's 2D ViT decoder (`AutoencoderKLMiniMaxH3Image`).
     pub const image: DecCfg = .{ .layers = 24, .heads = 16, .head_dim = 64, .patch_size_t = 1, .rope_dim_ratio = 0.5, .rope_axes = 2 };

@@ -32,6 +32,8 @@ Yes — LAN Sharing, off by default. Turn on sharing where the models live (Sett
 
 All work — anything that talks the OpenAI chat-completions or Anthropic Messages wire protocol does. mlx-serve also implements the newer OpenAI Responses API (`/v1/responses`) for clients that want stateful chains via `previous_response_id`, plus a WebSocket transport on the same endpoint.
 
+A client in a container or on another machine needs the server started with `--host 0.0.0.0` (in the app: Settings ▸ Server ▸ Host). A browser app served from another origin also needs it listed: `--allow-origins` (in the app: "Allowed web origins").
+
 ## Can mlx-serve run DeepSeek V4 Flash locally?
 
 Yes, on 128 GB+ Apple Silicon Macs. Open the MLX-Serve Model Browser, pick DeepSeek-V4-Flash, hit Download. Since v26.7.12 the safetensors build runs on our own MLX engine rather than through GGUF: 284B with 13B active, 1M context, chat, thinking, tool calls and streaming, about 30 tok/s serial decode on an M4 Max and roughly twice that with DSpark (`--dspark`, the checkpoint's own draft stages). Agent mode and MCP tools work on DSV4 too. It needs the 0731 release of the checkpoint; the earlier preview is turned away at load.
@@ -68,7 +70,7 @@ If your test gate needs exact-string matches, run it with this recipe. Making th
 
 ## Where does my data go?
 
-Nowhere off your machines. Everything runs locally — no analytics, no telemetry, no cloud calls. The HTTP server listens on your local network interface by default (`--host 0.0.0.0`) so your own devices can reach it; set `--host 127.0.0.1` to make it strictly local, or `--api-key` to gate every non-localhost request. With LAN Sharing on, prompts sent to a shared model travel only across your local network to the Mac hosting that model. Open source under MIT.
+Nowhere off your machines. Everything runs locally — no analytics, no telemetry, no cloud calls. The HTTP server answers this machine only by default; to reach it from your other devices, start it with `--host 0.0.0.0` (in the app: Settings ▸ Server ▸ Host) and set `--api-key` to gate every non-localhost request. With LAN Sharing on, prompts sent to a shared model travel only across your local network to the Mac hosting that model. Open source under MIT.
 
 ## How do I update?
 

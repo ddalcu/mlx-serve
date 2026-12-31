@@ -18,6 +18,15 @@ final class AudioSettingsSidecarTests: XCTestCase {
         XCTAssertEqual(AudioGenService.sidecarPath(forWav: "/a/clip.wav"), "/a/clip.txt")
     }
 
+    func testBuiltInVoiceIsSentAndRecordedWithoutAReferenceClip() {
+        let req = AudioGenRequest(model: .kokoro82M, text: "hello", voice: "af_bella")
+        let body = AudioGenService.requestBody(modelName: req.model.repo, text: req.text, speed: req.speed,
+                                               refAudioB64: "stale", voice: req.voice)
+        XCTAssertEqual(body["voice"] as? String, "af_bella")
+        XCTAssertNil(body["ref_audio"])
+        XCTAssertTrue(AudioGenService.settingsText(req, modelName: req.model.name).contains("voice: af_bella"))
+    }
+
     func testVoiceSidecarOmitsAbsentReference() {
         let req = AudioGenRequest(model: .qwen3TTS06B8bit, text: "hi")
         let txt = AudioGenService.settingsText(req, modelName: "m")

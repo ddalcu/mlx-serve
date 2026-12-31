@@ -26,8 +26,27 @@ final class ModelOverrideBadgesTests: XCTestCase {
         XCTAssertEqual(badges(o).map(\.text), ["ANE"], "with no server row the stored choice shows")
         o.engineChoice = "llama"
         XCTAssertEqual(badges(o, engines: ["llama"]).map(\.text), ["llama.cpp"])
+        o.engineChoice = "splash"
+        XCTAssertEqual(badges(o, engines: ["mlx", "splash"]).map(\.text), ["Splash"])
         o.engineChoice = nil
         XCTAssertEqual(badges(o, engines: ["mlx", "ane"]), [])
+    }
+
+    func testLoadedNonMlxEngineShowsActiveChipAndDistinctTone() {
+        let splash = ModelOverrideBadges.badges(ModelOverride(), modelType: "qwen4_moe", engines: ["mlx", "splash"], socket: none, loadedEngine: "splash")
+        XCTAssertEqual(splash.map(\.text), ["Splash"])
+        XCTAssertTrue(splash[0].help.contains("active"))
+
+        let sushi = ModelOverrideBadges.badges(ModelOverride(), modelType: "qwen4_moe", engines: ["mlx"], socket: none, loadedEngine: "sushi")
+        XCTAssertEqual(sushi.map(\.text), ["Sushi"])
+
+        let mlx = ModelOverrideBadges.badges(ModelOverride(), modelType: "qwen4_moe", engines: ["mlx"], socket: none, loadedEngine: "mlx")
+        XCTAssertEqual(mlx, [])
+
+        XCTAssertEqual(ModelInfo.engineBadgeTone(for: "ANE"), .purple)
+        XCTAssertEqual(ModelInfo.engineBadgeTone(for: "Splash"), .cyan)
+        XCTAssertEqual(ModelInfo.engineBadgeTone(for: "Sushi"), .orange)
+        XCTAssertEqual(ModelInfo.engineBadgeTone(for: "MLX"), .neutral)
     }
 
     func testInt8PrefillIsLossyAndOnlyWhereTheEngineHasTheRoute() {
@@ -66,6 +85,8 @@ final class ModelOverrideBadgesTests: XCTestCase {
         XCTAssertEqual(badges(o).map(\.text), ["KV 4-bit"])
         o.kvQuant = .off
         XCTAssertEqual(badges(o).map(\.text), ["KV off"])
+        o.kvQuant = .sym8
+        XCTAssertEqual(badges(o).map(\.text), ["KV 8-bit symmetric"])
         o.kvQuant = nil
         o.ctxSize = 100_000
         XCTAssertEqual(badges(o).map(\.text), ["100k ctx"])

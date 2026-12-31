@@ -27,6 +27,7 @@ const stb = @import("stb");
 const qvis = @import("../../sdk/vision/qwen_vision.zig");
 const sse = @import("../../sdk/media/progress.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const ops = @import("../../mlx/ops.zig");
 const graph_call = @import("../../sdk/media/graph_call.zig").call;
@@ -506,6 +507,8 @@ pub const MfLinear = struct {
     group_size: u32 = 0,
     /// The int8 copy that REPLACES `w`/`scales`/`biases` (`--w8a8`), built by `toW8a8`.
     w8: ?w8a8.Weight = null,
+    /// The MXFP8 copy that replaces them on CUDA, built by `toMxfp8`.
+    mx8: ?mxfp8.Weight = null,
 
     /// `in_features` is the module's input dim, known at every call site from
     /// `Config`; it is what makes the packed geometry solvable.
@@ -558,6 +561,7 @@ pub const MfLinear = struct {
 
     pub fn deinit(self: *MfLinear) void {
         if (self.w8) |*q| q.deinit();
+        if (self.mx8) |*q| q.deinit();
         _ = mlx.mlx_array_free(self.w);
         if (self.quantized) {
             _ = mlx.mlx_array_free(self.scales);
@@ -572,8 +576,8 @@ pub const MfLinear = struct {
         // dense path keeps the exact arithmetic the bf16 fixtures were pinned on.
         const xc = try astype(x, self.dtype, s);
         defer _ = mlx.mlx_array_free(xc);
-        if (self.w8) |*q| {
-            const y = try w8a8.forward(xc, q, s);
+        if (self.w8 != null or self.mx8 != null) {
+            const y = if (self.w8) |*q| try w8a8.forward(xc, q, s) else try mxfp8.forward(xc, &self.mx8.?, s);
             const b = bias orelse return y;
             defer _ = mlx.mlx_array_free(y);
             return addA(y, b, s);
@@ -603,12 +607,18 @@ pub const MfLinear = struct {
 
     pub fn outFeatures(self: *const MfLinear) u32 {
         if (self.w8) |q| return @intCast(q.n);
+        if (self.mx8) |q| return @intCast(mlx.getShape(q.w)[0]);
         return @intCast(if (self.quantized) mlx.getShape(self.w)[0] else mlx.getShape(self.w)[1]);
     }
 
     /// Replace the weights with their int8 copy when the route takes this shape.
     pub fn toW8a8(self: *MfLinear, s: S) !void {
         self.w8 = try w8a8.takeLinear(&self.w, &self.scales, &self.biases, self.bits, self.group_size, s);
+    }
+
+    /// Replace the weights with their MXFP8 copy when the CUDA route takes this shape.
+    pub fn toMxfp8(self: *MfLinear, s: S) !void {
+        self.mx8 = try mxfp8.takeLinear(&self.w, &self.scales, &self.biases, self.bits, self.group_size, s);
     }
 
     /// The wide-M dequant+GEMM route; null when the call must stay on qmm.
@@ -4475,7 +4485,7 @@ test "Engine.loadOn errors cleanly on a config-only checkpoint (no weights)" {
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_len = try tmp.dir.realPath(io, &root_buf);
     // Config parses; the component weight files are absent → a clean error, no crash.
-    if (Engine.loadOn(io, a, root_buf[0..root_len], mlx.mlx_default_gpu_stream_new())) |eng| {
+    if (Engine.loadOn(io, a, root_buf[0..root_len], mlx.gpuStream())) |eng| {
         eng.deinit();
         try testing.expect(false); // should not have loaded
     } else |_| {}
@@ -4573,7 +4583,7 @@ fn retainedBytes(
     // `once` and watching it go red. Drain before every reading.
     const drain = struct {
         fn run() !void {
-            const st = mlx.mlx_default_gpu_stream_new();
+            const st = mlx.gpuStream();
             defer _ = mlx.mlx_stream_free(st);
             try mlx.check(mlx.mlx_synchronize(st));
         }
@@ -4593,7 +4603,7 @@ fn retainedBytes(
 }
 
 test "MfLinear wide-M dq-gemm: engages and is no worse than qmm vs fp32 ground truth" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     const rows: c_int = 2048;
     const in_f: c_int = 1024;
     const out_f: c_int = 384;
@@ -4675,7 +4685,7 @@ test "MfLinear wide-M dq-gemm: engages and is no worse than qmm vs fp32 ground t
 
 test "materializing helpers hand back every array they take" {
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
 
     // 16 KB of source, big enough that a retained slice is unmistakable
     // against allocator noise, reshaped 3-D or 4-D per helper.
@@ -4701,7 +4711,7 @@ test "materializing helpers hand back every array they take" {
 }
 
 test "packLatents/unpackLatents round-trip is identity" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     // A tiny NCHW latent [1,3,2,2] with distinct values.
     var buf: [12]f32 = undefined;
     for (0..12) |i| buf[i] = @floatFromInt(i);
@@ -4758,7 +4768,7 @@ fn maxAbsDiff(a: mlx.mlx_array, b: mlx.mlx_array, s: S) !f32 {
 }
 
 test "MfLinear: quantized load infers bits/group_size and matches dequant+matmul" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 
@@ -4830,7 +4840,7 @@ test "MfLinear: quantized load infers bits/group_size and matches dequant+matmul
 }
 
 test "MfLinear: dense load is byte-for-byte the old pre-transposed path" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 
@@ -4882,7 +4892,7 @@ test "MfLinear: dense load is byte-for-byte the old pre-transposed path" {
 }
 
 test "MfLinear: bias is applied in the compute dtype on both paths" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 
@@ -4947,7 +4957,7 @@ test "MfLinear: bias is applied in the compute dtype on both paths" {
 }
 
 test "dequantizeAffine is the exact affine roundtrip" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 
@@ -4994,7 +5004,7 @@ test "dequantizeAffine is the exact affine roundtrip" {
 }
 
 test "VisionTower pos_embed dequantizes a packed table to the dense shape" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 
@@ -5109,7 +5119,7 @@ test "VisionTower pos_embed dequantizes a packed table to the dense shape" {
 }
 
 test "TextEncoder dequantizes a packed embed table at the LM's hidden width" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
 

@@ -1,32 +1,52 @@
-//! The decoded Gaussians as files: the standard 3D Gaussian Splatting `.ply` (what every splat viewer opens) and a
-//! glTF binary with the ratified `KHR_gaussian_splatting` extension on one POINTS primitive, the form the 3D
-//! endpoint returns. The PLY turns the model's z-up object the way the reference's `save_ply` does (what splat viewers
-//! expect: their +y points down); the GLB into glTF's y-up. The GLB carries a `COLOR_0` too, so a viewer without the extension still draws the object as a coloured point cloud.
+//! Decoded 3D Gaussians as files: the standard 3D Gaussian Splatting `.ply` (what every splat viewer opens), a
+//! glTF binary with the ratified `KHR_gaussian_splatting` extension on one POINTS primitive (what the 3D endpoint
+//! returns), and a solid disc-mesh GLB any viewer draws opaque. The PLY turns the model's z-up object the way the
+//! reference's `save_ply` does (their +y points down); the GLB turns it into glTF's y-up. The splat GLB also carries
+//! `COLOR_0` so a viewer without the extension draws a coloured point cloud.
 
 const std = @import("std");
-const dec = @import("decoders.zig");
-const png = @import("../../sdk/media/png.zig");
+const png = @import("../media/png.zig");
 
-const Splats = dec.Splats;
 const SH0: f32 = 0.28209479177387814;
 const EPS: f32 = 1e-6;
 
-const Axes = enum {
+/// Decoded Gaussians, activated: the object is z-up inside [-0.5, 0.5]^3.
+pub const Splats = struct {
+    n: usize,
+    xyz: []f32,
+    /// Degree-0 SH colour coefficients.
+    dc: []f32,
+    /// Standard deviations per axis.
+    scale: []f32,
+    /// Unit quaternions (w, x, y, z).
+    rot: []f32,
+    opacity: []f32,
+
+    pub fn deinit(self: *Splats, gpa: std.mem.Allocator) void {
+        gpa.free(self.xyz);
+        gpa.free(self.dc);
+        gpa.free(self.scale);
+        gpa.free(self.rot);
+        gpa.free(self.opacity);
+    }
+};
+
+pub const Axes = enum {
     /// The reference's `save_ply`: +90 degrees about x, (x, y, z) -> (x, -z, y).
     ply,
     /// glTF's y-up: -90 degrees about x, (x, y, z) -> (x, z, -y).
     gltf,
 };
 
-fn turn(comptime axes: Axes, x: f32, y: f32, z: f32) [3]f32 {
+pub fn turn(comptime axes: Axes, x: f32, y: f32, z: f32) [3]f32 {
     return switch (axes) {
         .ply => .{ x, -z, y },
         .gltf => .{ x, z, -y },
     };
 }
 
-/// `q` (w, x, y, z) premultiplied by the turn about x, (w, x, y, z) again.
-fn turnRot(comptime axes: Axes, q: []const f32) [4]f32 {
+/// `q` (w, x, y, z) premultiplied by the turn about x, returning (w, x, y, z).
+pub fn turnRot(comptime axes: Axes, q: []const f32) [4]f32 {
     const h: f32 = @sqrt(0.5);
     return switch (axes) {
         .ply => .{ h * q[0] - h * q[1], h * q[1] + h * q[0], h * q[2] - h * q[3], h * q[3] + h * q[2] },
@@ -114,7 +134,7 @@ pub fn writeGlb(gpa: std.mem.Allocator, s: *const Splats) ![]u8 {
 
     var json: std.ArrayList(u8) = .empty;
     defer json.deinit(gpa);
-    try json.print(gpa, "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"mlx-serve idol\"}}," ++
+    try json.print(gpa, "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"mlx-serve\"}}," ++
         "\"extensionsUsed\":[\"KHR_gaussian_splatting\"],\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}]," ++
         "\"meshes\":[{{\"primitives\":[{{\"mode\":0,\"attributes\":{{\"POSITION\":0,\"COLOR_0\":5," ++
         "\"KHR_gaussian_splatting:ROTATION\":1,\"KHR_gaussian_splatting:SCALE\":2,\"KHR_gaussian_splatting:OPACITY\":3," ++
@@ -130,26 +150,7 @@ pub fn writeGlb(gpa: std.mem.Allocator, s: *const Splats) ![]u8 {
         "{{\"bufferView\":4,\"componentType\":5126,\"count\":{d},\"type\":\"VEC3\"}}," ++
         "{{\"bufferView\":5,\"componentType\":5121,\"normalized\":true,\"count\":{d},\"type\":\"VEC4\"}}]}}", .{ n, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], n, n, n, n, n });
     try pad4(&json, gpa, ' ');
-
-    const total: u32 = @intCast(12 + 8 + json.items.len + 8 + bin.items.len);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.ensureTotalCapacity(gpa, total);
-    const w32 = struct {
-        fn put(l: *std.ArrayList(u8), v: u32) void {
-            l.appendSliceAssumeCapacity(std.mem.asBytes(&std.mem.nativeToLittle(u32, v)));
-        }
-    }.put;
-    w32(&out, 0x46546C67);
-    w32(&out, 2);
-    w32(&out, total);
-    w32(&out, @intCast(json.items.len));
-    w32(&out, 0x4E4F534A);
-    out.appendSliceAssumeCapacity(json.items);
-    w32(&out, @intCast(bin.items.len));
-    w32(&out, 0x004E4942);
-    out.appendSliceAssumeCapacity(bin.items);
-    return out.toOwnedSlice(gpa);
+    return container(gpa, json.items, bin.items);
 }
 
 /// Gaussians fainter than this are left out of the disc mesh.
@@ -235,7 +236,7 @@ pub fn writeDiscGlb(gpa: std.mem.Allocator, s: *const Splats) ![]u8 {
 
     var json: std.ArrayList(u8) = .empty;
     defer json.deinit(gpa);
-    try json.print(gpa, "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"mlx-serve idol\"}},\"extensionsUsed\":[\"KHR_materials_unlit\"]," ++
+    try json.print(gpa, "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"mlx-serve\"}},\"extensionsUsed\":[\"KHR_materials_unlit\"]," ++
         "\"scene\":0,\"scenes\":[{{\"nodes\":[0]}}],\"nodes\":[{{\"mesh\":0}}]," ++
         "\"meshes\":[{{\"primitives\":[{{\"mode\":4,\"attributes\":{{\"POSITION\":0,\"TEXCOORD_0\":1}},\"indices\":2,\"material\":0}}]}}]," ++
         "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}},\"metallicFactor\":0,\"roughnessFactor\":1}}," ++
@@ -287,7 +288,7 @@ fn tiny(gpa: std.mem.Allocator) !Splats {
     return s;
 }
 
-test "idol splat: the ply is a 3DGS file turned as the reference turns it, scale and opacity in their raw form" {
+test "sdk splat: the ply is a 3DGS file turned as the reference turns it, scale and opacity in their raw form" {
     var s = try tiny(testing.allocator);
     defer s.deinit(testing.allocator);
     const ply = try writePly(testing.allocator, &s);
@@ -306,7 +307,7 @@ test "idol splat: the ply is a 3DGS file turned as the reference turns it, scale
     try testing.expectApproxEqAbs(@sqrt(@as(f32, 0.5)), row[14], 1e-6);
 }
 
-test "idol splat: the glb is a well-formed container with the splat extension and every accessor in range" {
+test "sdk splat: the glb is a well-formed container with the splat extension and every accessor in range" {
     var s = try tiny(testing.allocator);
     defer s.deinit(testing.allocator);
     const glb = try writeGlb(testing.allocator, &s);
@@ -326,7 +327,7 @@ test "idol splat: the glb is a well-formed container with the splat extension an
     }
 }
 
-test "idol splat: the glb turns the model's up (+z) to glTF's +y, and a rotation with it" {
+test "sdk splat: the glb turns the model's up (+z) to glTF's +y, and a rotation with it" {
     var s = try tiny(testing.allocator);
     defer s.deinit(testing.allocator);
     const glb = try writeGlb(testing.allocator, &s);
@@ -344,7 +345,7 @@ test "idol splat: the glb turns the model's up (+z) to glTF's +y, and a rotation
     try testing.expectApproxEqAbs(-@sqrt(@as(f32, 0.5)), q[1], 1e-6);
 }
 
-test "idol splat: the disc glb is a triangle mesh with one atlas texel per kept Gaussian and nothing faint" {
+test "sdk splat: the disc glb is a triangle mesh with one atlas texel per kept Gaussian and nothing faint" {
     var s = try tiny(testing.allocator);
     defer s.deinit(testing.allocator);
     s.opacity[1] = 0.01; // below the cutoff: left out

@@ -105,6 +105,8 @@ struct TerminalPane: View {
                         Button { apply(fix, to: session.id) } label: { Text(L10n.text(fix.title))
                             .font(.app(.body)) }
                             .keyboardShortcut(.defaultAction)
+                            // The pane is reused across rows; see ⌘R in ChatView.
+                            .id(session.id)
                     }
                     Button { terminals.retry(session.id) } label: { Text("Retry")
                         .font(.app(.body)) }

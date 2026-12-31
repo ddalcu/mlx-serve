@@ -52,6 +52,50 @@ fn guardSpentTick(sch: *Scheduler, s: *Slot) !bool {
     };
 }
 
+const max_frames = @import("../../abi/plugin.zig").SpeechHooks.max_frames;
+var speech_group_peak = [2]usize{ 1, 1 };
+
+/// Group speakers at the same kind of step. Text and audio have different inputs.
+/// Each slot still emits its own samples and advances its own codec.
+fn prepareSpeechSteps(active: []*Slot) void {
+    const first = active[0].legacy_gen.?.speech.?;
+    if (first.prepared != null or first.hooks.framesOf() == null) return;
+    const frames = first.machine.wantsFrame();
+    var group: [max_frames]*Generator = undefined;
+    var owners: [max_frames]*Slot = undefined;
+    var count: usize = 0;
+    for (active) |slot| {
+        const gen = if (slot.legacy_gen) |*g| g else continue;
+        const st = gen.speech orelse continue;
+        if (st.model != first.model or st.hooks != first.hooks or st.prepared != null or
+            st.machine.wantsFrame() != frames or slot.state == .errored or slot.cancelled.load(.acquire)) continue;
+        owners[count] = slot;
+        group[count] = gen;
+        count += 1;
+        if (count == group.len) break;
+    }
+    if (count < 2) return;
+    // The forward can already have advanced some caches. Never retry these
+    // rows or propagate their failure to the rest of the scheduler tick.
+    var failure: ?anyerror = null;
+    @import("generate/speech.zig").State.prepare(group[0..count]) catch |err| {
+        failure = err;
+    };
+    if (mlx.errorPending()) mlx.checkErrorDecode() catch |err| {
+        failure = err;
+    };
+    if (failure) |err| {
+        log.err("[speech] grouped step failed for {d} speakers ({s})\n", .{ count, @errorName(err) });
+        for (owners[0..count]) |slot| slot.markError(@errorName(err));
+        return;
+    }
+    const peak = &speech_group_peak[@intFromBool(frames)];
+    if (count > peak.* and first.prepared != null) {
+        log.info("[speech] new peak for batched {s} prediction (speakers={d}, shared forward={})\n", .{ if (frames) "frame" else "text", count, first.prepared.?.forwarded });
+        peak.* = count;
+    }
+}
+
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     keep_awake.tick(sch.io, active.len);
     if (active.len == 0) return;
@@ -100,8 +144,8 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
 
     // active.len >= 2 (or force_batched at len==1): split into batchable +
     // non-batchable. Batchable slots share one `forwardBatchedDecode` call.
-    // Non-batchable (slots running PLD/drafter or grammar-constrained) fall
-    // back to legacy single-slot decode this tick.
+    // Non-batchable (slots running PLD/drafter, or a grammar still in its
+    // reasoning phase) fall back to legacy single-slot decode this tick.
     //
     // Plan 05 Phase D: batched decode requires all participating slots to
     // share a transformer. We partition `batchable` by `slot.model` and
@@ -115,7 +159,7 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var ds_n: usize = 0;
     var nat_buf: [MAX_BATCH_GROUP]*Slot = undefined;
     var nat_n: usize = 0;
-    for (active) |s| {
+    for (active, 0..) |s, at| {
         const why = @import("scheduler.zig").batchVerdict(sch, s);
         if (why == .ok and batchable_n < batchable_buf.len) {
             // A row runs the serial step's per-tick guards first: the loop cut, the reasoning budget, a forced tool call.
@@ -133,6 +177,11 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
             nat_n += 1;
         } else {
             // legacy single-slot for spec / grammar / overflow
+            if (why == .speech) {
+                if (s.state == .errored) continue;
+                if (!sch.no_batched_decode and at + 1 < active.len) prepareSpeechSteps(active[at..]);
+                if (s.state == .errored) continue;
+            }
             noteSerial(sch, s, why);
             try runSingleDecodeTick(sch, s);
         }
@@ -280,7 +329,11 @@ pub fn runSingleDecodeTick(sch: *Scheduler, slot: *Slot) !void {
         slot.markError(@errorName(mlx_err));
         return;
     };
-    if (inner_err) |e| return e;
+    if (inner_err) |e| {
+        if (slot.legacy_gen == null or slot.legacy_gen.?.speech == null) return e;
+        log.err("[speech] speaker step failed ({s})\n", .{@errorName(e)});
+        slot.markError(@errorName(e));
+    }
 }
 
 fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
@@ -404,18 +457,20 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
             gen.last_logprob = null;
         }
     }
-    // Publish the reasoning→payload boundary (if this is the token that
-    // carries it) BEFORE the token itself, so a streaming reader handed token
-    // i already sees its span.
-    if (gen.takeConstraintSpan()) |span| {
-        slot.publishConstraintSpan(span.token_index, span.byte_offset);
-    }
-    slot.pushTokenWithLogprob(t, lp_take);
-    if (t != 0) slot.was_pad_only = false;
-    slot.completion_tokens = gen.completion_tokens;
+    publishDecoded(slot, gen, t, lp_take);
     if (gen.done or slot.completion_tokens >= slot.max_tokens) {
         finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
     }
+}
+
+/// Publishes a decoded token as every decode path must: the reasoning→payload boundary first when this token carries
+/// it, so a streaming reader handed token i already sees its span (a constrained payload's content is cut by it), then
+/// the token with its logprob entry.
+pub fn publishDecoded(slot: *Slot, gen: *Generator, t: u32, lp: ?generate_mod.LogprobResult) void {
+    if (gen.takeConstraintSpan()) |span| slot.publishConstraintSpan(span.token_index, span.byte_offset);
+    slot.pushTokenWithLogprob(t, lp);
+    if (t != 0) slot.was_pad_only = false;
+    slot.completion_tokens = gen.completion_tokens;
 }
 
 // ── tests ──
@@ -489,6 +544,69 @@ test "a failed solo MTP round fails only its own request" {
 
 test "a GPU memory failure in a solo MTP round still reaches its request as OutOfMemory" {
     try expectSoloMtpRoundFailure("[malloc] Unable to allocate 8589934592 bytes.", "OutOfMemory");
+}
+
+test "speech failures leave unrelated speakers running in the same tick" {
+    const abi = @import("../../abi/plugin.zig");
+    const speech = @import("generate/speech.zig");
+    const Fake = struct {
+        fn batch(_: *anyopaque, _: abi.Span(abi.SpeechFrame)) callconv(.c) abi.Verdict {
+            return .refuse(.failed, "test batch failure");
+        }
+        fn single(_: *anyopaque, _: abi.Array, _: *const abi.SpeechSampling, _: abi.Span(u32), _: [*]u32) callconv(.c) abi.Verdict {
+            return .refuse(.failed, "test single failure");
+        }
+        const hooks: abi.SpeechHooks = .{ .frame = single, .frames = batch, .frame_rows = undefined, .codec_open = undefined, .codec_push = undefined, .codec_close = undefined };
+    };
+    var model: model_registry_mod.LoadedModel = undefined;
+    model.engine = null;
+    model.transformer = null;
+    model.prefix_cache = null;
+    var cfg: @import("../../sdk/config/model.zig").ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var xfm: Transformer = undefined;
+    xfm.allocator = testing.allocator;
+    xfm.s = .{ .ctx = null };
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.force_batched = false;
+    sch.no_batched_decode = false;
+    sch.metrics = null;
+    sch.inflight_generated_tokens = .init(0);
+    var active: [3]*Slot = undefined;
+    var states: [3]speech.State = undefined;
+    var count: usize = 0;
+    defer for (active[0..count], states[0..count]) |s, *st| {
+        st.text_window.deinit(st.a);
+        s.legacy_gen = null;
+        s.deinit();
+    };
+    for (&active, &states) |*ptr, *st| {
+        const s = try Slot.init(testing.allocator, testing.io, &cfg, .{ .model = &model, .prompt_ids = &.{7}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 12 }, .dense);
+        ptr.* = s;
+        count += 1;
+        st.* = .{ .a = testing.allocator, .hooks = &Fake.hooks, .model = &model, .machine = speech.Machine.init(.{ .codebooks = 1 }, 7, .audio), .how = .{}, .order = &.{}, .mask = .{ .ctx = null } };
+        s.serial_reason_logged = true;
+        var gen: Generator = undefined;
+        gen.xfm = &xfm;
+        gen.speech = st;
+        gen.last_hidden = .{ .ctx = null };
+        gen.step = 0;
+        gen.completion_tokens = 0;
+        gen.last_cache_clear_step = 0;
+        gen.max_tokens = 12;
+        gen.mtp_planner_owned = false;
+        s.legacy_gen = gen;
+    }
+    // The middle caller has a word ready. Only the outer two share a failing frame step.
+    states[1].machine.mode = .text;
+    states[1].prepared = .{ .slot = .{ .text = .{ .token = 54, .eos = false } }, .forwarded = true };
+    try runDecodeTick(&sch, &active);
+    for ([_]usize{ 0, 2 }) |i| try testing.expectEqualStrings("SpeechHookFailed", active[i].error_code.?);
+    try testing.expect(active[1].error_code == null and active[1].completion_tokens == 1);
+    states[1].machine.mode = .audio;
+    try runDecodeTick(&sch, active[1..2]);
+    try testing.expectEqualStrings("SpeechHookFailed", active[1].error_code.?);
 }
 
 test "a batched row whose per-tick guard fails errors alone and the tick returns" {

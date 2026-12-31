@@ -11,7 +11,7 @@ const queryDecoded = @import("../api/request_model.zig").queryDecoded;
 const renderModelsBody = @import("../api/models.zig").renderModelsBody;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const apiKeyGateApplies = @import("../http/auth.zig").apiKeyGateApplies;
-const peerIsLoopback = @import("../http/auth.zig").peerIsLoopback;
+const peerIsThisMachine = @import("../http/auth.zig").peerIsThisMachine;
 const findHeaderValueCI = @import("../http/auth.zig").findHeaderValueCI;
 const queryParamValue = @import("../http/auth.zig").queryParamValue;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
@@ -20,7 +20,7 @@ const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 /// coding agent for this server and starts it (`curl -fsSL … | sh`, from the
 /// console's Code Launcher). The agent targets the host the request reached.
 pub fn handleLaunchScript(allocator: std.mem.Allocator, stream: *Conn, raw_path: []const u8, raw_headers: []const u8, lan_filtered: bool) !void {
-    if (launchRefusal(apiKeyGateApplies(http_server.g_api_key != null, http_server.g_api_key_strict, peerIsLoopback(stream)))) |reason|
+    if (launchRefusal(apiKeyGateApplies(http_server.g_api_key != null, http_server.g_api_key_strict, peerIsThisMachine(stream)))) |reason|
         return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
     const kind = launch_mod.AgentKind.fromName(queryParamValue(raw_path, "agent") orelse "");
     if (kind == null or !launch_mod.webLaunchable(kind.?))
@@ -90,4 +90,26 @@ test "launchBaseUrl: the console's own base keeps its scheme and path prefix, an
 test "launchRefusal: under --api-key a gated request is refused by name, a loopback one is served" {
     try testing.expect(launchRefusal(true) != null);
     try testing.expect(launchRefusal(false) == null);
+}
+
+test "handleLaunchScript: a client behind a same-host proxy gets no placeholder-key script from an --api-key server" {
+    const prev = http_server.g_api_key;
+    defer http_server.g_api_key = prev;
+    http_server.g_api_key = "s";
+    for ([_]bool{ false, true }) |forwarded| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, testing.io);
+        conn.forwarded = forwarded;
+        defer conn.close();
+        defer _ = std.c.close(sv[1]);
+        try handleLaunchScript(testing.allocator, &conn, "/launch?agent=none", "", false);
+        try conn.flush();
+        var buf: [1024]u8 = undefined;
+        const n: usize = @intCast(@max(std.c.recv(sv[1], &buf, buf.len, std.c.MSG.DONTWAIT), 0));
+        // This machine gets past the key check, as far as the agent name.
+        const want = if (forwarded) "does not carry this server's --api-key" else "agent must be one of";
+        try testing.expect(std.mem.indexOf(u8, buf[0..n], want) != null);
+    }
 }

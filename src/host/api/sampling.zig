@@ -280,7 +280,8 @@ fn parseJsonFloat(root: std.json.ObjectMap, key: []const u8, default: f32, min: 
 /// the scheduler). Returns `KVQuantConfig.dense` for "off"/0.
 pub fn parseKvQuantOverride(root: std.json.ObjectMap) ?kv_quant_mod.KVQuantConfig {
     const v = root.get("kv_quant") orelse return null;
-    return kv_quant_mod.KVQuantConfig.fromJsonValue(v);
+    const asked = kv_quant_mod.KVQuantConfig.fromJsonValue(v) orelse return null;
+    return asked.servable("request kv_quant");
 }
 
 // ── Vision Processing ──
@@ -674,4 +675,11 @@ test "a request integer from a client is clamped, never blindly @intCast" {
     try t.expectEqual(@as(i32, std.math.minInt(i32)), clampJsonI32(-(1 << 40)));
     try t.expectEqual(@as(i32, -1), clampJsonI32(-1));
     try t.expectEqual(@as(i32, 1024), clampJsonI32(1024));
+}
+
+test "parseKvQuantOverride: sym8gs16 is taken only where its Metal kernels run" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"kv_quant\": \"sym8\"}", .{});
+    defer parsed.deinit();
+    const metal = @import("../../mlx/ffi.zig").metalKernelsAvailable();
+    try testing.expectEqual(metal, parseKvQuantOverride(parsed.value.object) != null);
 }

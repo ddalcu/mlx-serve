@@ -497,6 +497,68 @@ fn contentRangeFromSpans(full_content: []const u8, visible: []const u8, spans: [
     return .{ .start = s, .end = @max(tok_end, s) };
 }
 
+fn replyGate(rp: ReasoningPolicy, enable_thinking: bool, has_tools: bool) chat_mod.ReasoningGate {
+    return chat_mod.ReasoningGate.init(.{
+        .dialect = rp.dialect,
+        .atomic = rp.atomic,
+        .enable_thinking = enable_thinking,
+        .prompt_opened_think = rp.opens_think,
+        .split_thinking = rp.split_thinking,
+        .has_tools = has_tools,
+        .hold_content = true,
+        .keep_reasoning_buf = true,
+        .keep_raw_buf = true,
+    });
+}
+
+/// Reads a non-streamed reply as it decodes, by the rule that later cuts it, so the request ends on its stop string
+/// instead of decoding what the reply drops.
+pub const StopWatch = struct {
+    stops: []const []const u8,
+    /// An atomic-think reply is read by its splitter's gate; every other reply as text.
+    gate: ?chat_mod.ReasoningGate = null,
+    /// `answerStopCut`'s flag for a chat reply; null cuts the raw text (`/v1/completions`).
+    opened_by_template: ?bool = null,
+    text_rule: stops_mod.StopStream = .{},
+    carry: Utf8Carry = .{},
+    text: std.ArrayList(u8) = .empty,
+    piece: std.ArrayList(u8) = .empty,
+    sent: std.ArrayList(u8) = .empty,
+
+    /// The watch for a reply `splitNonStreamResponse` will split.
+    pub fn forChat(stops: []const []const u8, rp: ReasoningPolicy, enable_thinking: bool, has_tools: bool, sampling: request_mod.SamplingParams) StopWatch {
+        const constrained = sampling.constraint != null and sampling.constraint.?.proto != null;
+        return .{
+            .stops = stops,
+            .gate = if (rp.atomic.active()) replyGate(rp, enable_thinking, has_tools) else null,
+            .opened_by_template = rp.opens_think and !constrained,
+            .text_rule = .{ .thinking = rp.split_thinking, .dialect = rp.dialect },
+            .carry = .{ .strip_lead_space = !constrained },
+        };
+    }
+
+    pub fn deinit(self: *StopWatch, a: std.mem.Allocator) void {
+        if (self.gate) |*g| g.deinit(a);
+        self.text_rule.deinit(a);
+        self.text.deinit(a);
+        self.piece.deinit(a);
+        self.sent.deinit(a);
+    }
+
+    /// Takes the reply's next token; true once a stop string has ended the reply.
+    pub fn push(self: *StopWatch, a: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, id: u32) !bool {
+        if (self.stops.len == 0) return false;
+        const drop = if (self.gate) |*g| g.dropsCarryBefore(id) else false;
+        const piece = (try self.carry.decodeAppend(a, lm, tok, id, drop, &self.piece)).text;
+        if (self.gate) |*g| {
+            if (piece.len == 0) g.noteCarryToken() else _ = try g.step(a, id, piece, self.stops, self.carry.len);
+            return g.stopped;
+        }
+        if (piece.len == 0) return false;
+        return (try self.text_rule.feedInto(a, &self.text, piece, self.stops, self.opened_by_template, &self.sent)).stop != null;
+    }
+};
+
 /// Unified non-streaming response split shared across chat, Anthropic, and Responses.
 /// When `rp.atomic.active()`, replays `emitted_ids` through the same `ReasoningGate` used by
 /// streaming so stream/non-stream parity holds by construction.
@@ -516,20 +578,10 @@ pub fn splitNonStreamResponse(
     keep_markup: bool,
 ) !SplitResponse {
     if (rp.atomic.active()) {
-        var gate = chat_mod.ReasoningGate.init(.{
-            .dialect = rp.dialect,
-            .atomic = rp.atomic,
-            .enable_thinking = enable_thinking,
-            .prompt_opened_think = rp.opens_think,
-            .split_thinking = rp.split_thinking,
-            .has_tools = has_tools,
-            .hold_content = true,
-            .keep_reasoning_buf = true,
-            .keep_raw_buf = true,
-        });
+        var gate = replyGate(rp, enable_thinking, has_tools);
         defer gate.deinit(allocator);
 
-        var carry: Utf8Carry = .{};
+        var carry: Utf8Carry = .{ .strip_lead_space = sampling.constraint == null or sampling.constraint.?.proto == null };
         var tok_raw: std.ArrayList(u8) = .empty;
         defer tok_raw.deinit(allocator);
         var spans: std.ArrayList(ContentByteSpan) = .empty;
@@ -629,14 +681,26 @@ pub fn armToolForce(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const 
     return .{ .closer_id = closer, .forced = forced, .opener_at = head, .in_think = opened };
 }
 
+/// Arm the tool-call name window over the declared names (`NameWindow`), or null off the MLX engine or the XML
+/// dialect, or when the opener is not one atomic token. Built in `arena`, which outlives generation; `gpa` builds the
+/// model's token-byte table on first use.
+pub fn armToolNameWindow(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, lm: *LoadedModel, tok: *const Tokenizer, tools_json: ?[]const u8, aliases: []const []const u8) ?request_mod.NameWindow {
+    const tj = tools_json orelse return null;
+    if (lm.transformer == null) return null;
+    const cc = lm.chat_config orelse return null;
+    const spellings = (chat_mod.nameWindowSpellings(arena, cc.chat_template, tj, aliases) catch return null) orelse return null;
+    const opener = atomicTokenId(arena, tok, chat_mod.NAME_WINDOW_OPENER) orelse return null;
+    const tb = lm.grammarTokenBytes(gpa, io) catch return null;
+    return request_mod.NameWindow.init(arena, opener, spellings, tb) catch null;
+}
+
 /// The reasoning channels the model's plugin declares (`ChatFacts.reasoning_dialect`); unset off the plugin path.
 pub fn reasoningDialect(c: *const ModelConfig) abi.ReasoningDialect {
     return if (c.plugin) |b| b.parsed.chat.reasoning_dialect else .unset;
 }
 
 pub fn promptOpensMuseHeader(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32) bool {
-    const c = lm.config orelse return false;
-    if (reasoningDialect(c) != .muse or prompt_ids.len == 0) return false;
+    if (modelSplitDialect(lm) != .muse or prompt_ids.len == 0) return false;
     const n = @min(prompt_ids.len, 8);
     const tail = decodeTokens(allocator, lm, tok, prompt_ids[prompt_ids.len - n ..], false) catch return false;
     defer allocator.free(tail);
@@ -1205,6 +1269,51 @@ test "an absent reasoning budget arms an unreachable bound, a set one keeps its 
     try std.testing.expectEqual(@as(u32, 2048), thinkBoundBudget(2048));
 }
 
+// Bar: a non-streamed reply ends at the token completing its stop string, split or not, never on a stop it reasoned.
+test "StopWatch: a split stop ends the reply at its last token, not one spelled in the reasoning" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for (tok.byte_to_unicode, 0..) |cp, byte| {
+        var buf: [4]u8 = undefined;
+        const text = try a.dupe(u8, buf[0..try std.unicode.utf8Encode(cp, &buf)]);
+        try tok.vocab.put(text, @intCast(byte));
+        try tok.id_to_token.put(@intCast(byte), text);
+        try tok.unicode_to_byte.put(cp, @intCast(byte));
+    }
+    const OPEN: u32 = 1000;
+    const CLOSE: u32 = 1001;
+    for ([_]struct { id: u32, text: []const u8 }{ .{ .id = OPEN, .text = "<think>" }, .{ .id = CLOSE, .text = "</think>" } }) |e| {
+        const dup = try a.dupe(u8, e.text);
+        try tok.id_to_token.put(e.id, dup);
+        try tok.special_tokens.put(dup, e.id);
+    }
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+
+    const thinking: ReasoningPolicy = .{ .dialect = .bare_think, .opens_think = true, .split_thinking = true, .atomic = .{} };
+    var atomic = thinking;
+    atomic.atomic = .{ .opener = OPEN, .closer = CLOSE };
+    const Case = struct { stop: []const u8, ids: []const u32, rp: ?ReasoningPolicy, at: usize };
+    const paris = [_]u32{ 'P', 'a', 'r', 'i', 's' };
+    const spelled = paris ++ [_]u32{ '<', '/', 't', 'h', 'i', 'n', 'k', '>' } ++ paris ++ [_]u32{'!'};
+    const special = paris ++ [_]u32{CLOSE} ++ paris ++ [_]u32{'!'};
+    for ([_]Case{
+        .{ .stop = "\n\n", .ids = &.{ 'a', '\n', '\n', 'b' }, .rp = null, .at = 2 },
+        .{ .stop = "é", .ids = &.{ 'a', 0xc3, 0xa9, 'b' }, .rp = null, .at = 2 },
+        .{ .stop = "Paris", .ids = &spelled, .rp = thinking, .at = 17 },
+        .{ .stop = "Paris", .ids = &special, .rp = atomic, .at = 10 },
+    }) |c| {
+        const stops = [_][]const u8{c.stop};
+        var watch: StopWatch = if (c.rp) |rp| .forChat(&stops, rp, true, false, .{}) else .{ .stops = &stops };
+        defer watch.deinit(a);
+        const at = for (c.ids, 0..) |id, i| {
+            if (try watch.push(a, &lm, &tok, id)) break i;
+        } else c.ids.len;
+        try std.testing.expectEqual(c.at, at);
+    }
+}
+
 test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, doubled/mid closers, logprob range, and loop trim" {
     const a = std.testing.allocator;
     var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
@@ -1654,4 +1763,80 @@ test "inkling think bound: commits text channel without tools, leaves tool choic
     try addSpecial(&incomplete, a, 200099, chat_mod.BARE_THINK_CLOSER);
     try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &incomplete, &.{}, false, false) == null);
     try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &incomplete, &.{}, false, true) == null);
+}
+
+test "promptOpensMuseHeader: detects embedded GGUF Muse template without plugin" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    const putTok = struct {
+        fn put(t: *Tokenizer, al: std.mem.Allocator, id: u32, text: []const u8) !void {
+            const dup = try al.dupe(u8, text);
+            t.vocab.put(dup, id) catch |err| {
+                al.free(dup);
+                return err;
+            };
+            try t.id_to_token.put(id, dup);
+        }
+    }.put;
+    const START_ID: u32 = 200001;
+    const MSG_ID: u32 = 200002;
+    const ASSIST_ID: u32 = 10;
+    const USER_HDR_ID: u32 = 11;
+    const OTHER_ID: u32 = 12;
+    try putTok(&tok, a, START_ID, "<|start|>");
+    try putTok(&tok, a, MSG_ID, "<|message|>");
+    try putTok(&tok, a, ASSIST_ID, "assistant");
+    try putTok(&tok, a, USER_HDR_ID, " to=user");
+    try putTok(&tok, a, OTHER_ID, "<|im_start|>assistant\n");
+
+    var gguf_cfg = ModelConfig{ .model_type = "gguf", .weight_prefix = "model", .head_dim = 128 };
+    var muse_cc = chat_mod.ChatConfig{
+        .chat_template = @embedFile("../../../fixtures/muse15_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    var lm = LoadedModel{
+        .allocator = a,
+        .id = "muse-gguf-test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = &gguf_cfg,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = &muse_cc,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+
+    // Bar: a pluginless GGUF with a Muse template arms the header skip on an open `<|start|>assistant`; committed headers and other dialects do not.
+    const open_prompt = [_]u32{ START_ID, ASSIST_ID };
+    const committed_prompt = [_]u32{ START_ID, ASSIST_ID, USER_HDR_ID, MSG_ID };
+    try std.testing.expectEqual(@as(?rp_mod.Kind, .muse), modelSplitDialect(&lm));
+    try std.testing.expect(promptOpensMuseHeader(a, &lm, &tok, &open_prompt));
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &committed_prompt));
+
+    var harmony_cc = muse_cc;
+    harmony_cc.chat_template = "<|start|>assistant<|channel|>analysis<|message|>";
+    lm.chat_config = &harmony_cc;
+    try std.testing.expectEqual(@as(?rp_mod.Kind, .harmony), modelSplitDialect(&lm));
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &open_prompt));
+
+    var other_cc = muse_cc;
+    other_cc.chat_template = "<|im_start|>assistant\n<think>\n";
+    lm.chat_config = &other_cc;
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &open_prompt));
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &.{OTHER_ID}));
 }

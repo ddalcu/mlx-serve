@@ -49,7 +49,7 @@ pub fn constTableAs(table: mlx.mlx_array, want: mlx.mlx_dtype, cache: *DtypeCast
 // kernel choice or a pre-loop dtype log to show for it.
 
 test "constTableAs hands a load-time f32 table back in the activation dtype" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const vals = [_]f32{ 1.3465735, 1.3465735, 1.0, 1.0 };
     const shape = [_]c_int{4};
@@ -72,7 +72,7 @@ test "constTableAs hands a load-time f32 table back in the activation dtype" {
 }
 
 test "a constant table must not widen the activation it scales" {
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const mvals = [_]f32{ 1.3465735, 1.3465735, 1.0, 1.0 };
     const mshape = [_]c_int{4};

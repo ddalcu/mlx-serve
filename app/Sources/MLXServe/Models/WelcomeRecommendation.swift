@@ -26,10 +26,8 @@ struct WelcomeRecommendation: Equatable {
         "\(Int(gib.rounded())) GB"
     }
 
-    /// Each RAM tier is deliberately the largest pick that still leaves the
-    /// machine headroom (see `starterPick`), so "with memory to spare" is
-    /// honest for every tier.
+    /// Says "fits", not "with memory to spare": a band's first pick may be a tight one.
     static func rationale(memoryText: String) -> String {
-        L10n.format("Chosen to run smoothly on your %@ Mac, with memory to spare for everything else.", memoryText)
+        L10n.format("Chosen to fit the memory your %@ Mac can give a model.", memoryText)
     }
 }

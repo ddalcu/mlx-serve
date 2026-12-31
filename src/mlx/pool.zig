@@ -1,4 +1,4 @@
-//! MLX's buffer-pool cap, moved for one scope and put back.
+//! MLX's buffer-pool cap and its memory limit, moved for one scope and put back.
 
 const std = @import("std");
 const mlx = @import("ffi.zig");
@@ -13,6 +13,8 @@ const PoolCapState = struct {
     base_cap: usize = 0,
     base_valid: bool = false,
     persistent_raise: usize = 0,
+    /// The most a lift may set while a `Limit` scope holds another limit than MLX's own.
+    limit_reach: ?usize = null,
     /// Published lock-free so loads and media jobs know when to flush parked warm pool buffers.
     reserve_bytes: std.atomic.Value(u64) = .init(0),
 
@@ -147,6 +149,48 @@ pub const Cap = struct {
     }
 };
 
+/// MLX's memory limit, moved for one scope. Past it MLX gives up its pool at every allocation and waits for in-flight
+/// work, so it has to cover everything loaded.
+pub const Limit = struct {
+    prev: ?usize = null,
+    outermost: bool = false,
+
+    pub fn now() usize {
+        var bytes: usize = 0;
+        _ = mlx.mlx_get_memory_limit(&bytes);
+        return bytes;
+    }
+
+    /// The most a lift may set beside other models: the job's own reach, else MLX's own limit.
+    pub fn reach() usize {
+        return capState().limit_reach orelse now();
+    }
+
+    pub fn set(bytes: usize) Limit {
+        return setWithin(bytes, null);
+    }
+
+    /// `set` for a job whose lifts stay within `max`, null for MLX's own limit.
+    pub fn setWithin(bytes: usize, max: ?usize) Limit {
+        var prev: usize = 0;
+        if (mlx.mlx_set_memory_limit(&prev, bytes) != 0) return .{};
+        const st = capState();
+        defer st.limit_reach = st.limit_reach orelse max orelse prev;
+        return .{ .prev = prev, .outermost = st.limit_reach == null };
+    }
+
+    /// `set` for a job that holds more than the bill it runs under on CUDA. A higher limit stays, as does Metal's.
+    pub fn raise(bytes: usize) Limit {
+        return if (mlx.cudaAvailable() and now() < bytes) set(bytes) else .{};
+    }
+
+    pub fn restore(self: Limit) void {
+        var t: usize = 0;
+        if (self.prev) |p| _ = mlx.mlx_set_memory_limit(&t, p);
+        if (self.outermost) capState().limit_reach = null;
+    }
+};
+
 // ── tests ──
 
 const testing = std.testing;
@@ -184,6 +228,18 @@ test "pool cap: lower and raise move the cap one way only, restore puts it back"
     try testing.expectEqual(@as(usize, 8 << 30), capNow());
     tighter.restore();
     try testing.expectEqual(@as(usize, 8 << 30), capNow());
+}
+
+test "memory limit: raise moves it up only, restore puts it back, Metal keeps its own" {
+    const orig = Limit.set(4 << 30);
+    defer orig.restore();
+    const up = Limit.raise(8 << 30);
+    try testing.expectEqual(@as(usize, if (mlx.cudaAvailable()) 8 << 30 else 4 << 30), Limit.now());
+    up.restore();
+    const lower = Limit.raise(2 << 30);
+    try testing.expectEqual(@as(usize, 4 << 30), Limit.now());
+    lower.restore();
+    try testing.expectEqual(@as(usize, 4 << 30), Limit.now());
 }
 
 test "pool cap: a lift inside a small-RAM media job leaves the job's cap" {

@@ -674,8 +674,16 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .batch_pads_kv = false,
             .moe = has_moe,
             .prefix_cache = true,
+            .dflash_capture = true,
+            .dflash_policy = true,
+            .dflash_flat_verify = true,
             .images = c.vision != null,
+            .tensor_media = c.vision != null,
             .prompt_last_row = true,
+            // Prompt lookup asks the first layer for its states. Without them it replays from before the verify, which
+            // a worker cannot follow.
+            .tensor_follows_verify = c.blocks[0].mixer == .gdp,
+            .tensor_drafts = c.blocks[0].mixer == .gdp,
         },
         .placeholder_ids = .{
             .image = if (c.vision) |v| v.image_token_id else 0,
@@ -763,6 +771,34 @@ pub fn of(p: *const abi.Parsed) *const Config {
     return @ptrCast(@alignCast(p.private.?));
 }
 
+pub fn checkTensor(c: *const Config, size: u32) !void {
+    if (size < 2 or size > 8) return error.DistBadWorldSize;
+    if (c.tie_word_embeddings) return error.DistTiedHeadUnsupported;
+    if (c.quant.bits != 0) return error.DistQuantUnsupported;
+    if (c.vocab_size % size != 0) return error.DistShardUneven;
+    for (c.blocks[0..c.num_blocks]) |block| {
+        if (block.mixer == .dsa and c.num_key_value_heads != 1) return error.DistNeedsMqa;
+        const heads = if (block.mixer == .gdp) c.gdp_num_heads else c.num_attention_heads;
+        if (heads % size != 0) return error.DistShardUneven;
+        const width = switch (block.ffn) {
+            .none => continue,
+            .dense => c.intermediate_size,
+            .moe => c.moe_intermediate_size,
+        };
+        if (width % size != 0) return error.DistShardUneven;
+    }
+}
+
+/// A tensor rank loads its part of the MTP head. The host clears the layout where the group runs no head steps.
+pub fn rankHead(p: *const abi.Parsed) bool {
+    return p.caps.tensor_drafts and p.spec.mtp_layout != .none;
+}
+
+pub fn supportsTensor(p: *const abi.Parsed, size: u32) callconv(.c) bool {
+    checkTensor(of(p), size) catch return false;
+    return true;
+}
+
 /// Per-block cache layout: GDP layers keep recurrent state (`.linear`); DSA layers cache `[K, k_idx]` in `k`
 /// (`k_dim = head_dim + index_head_dim` when `.full`, else `head_dim`) and `V` in `v` (`v_dim = head_dim`), NoPE.
 pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
@@ -819,6 +855,20 @@ test "nemochonk config: sizes past what the forward can cast to c_int are refuse
     }
 }
 
+test "nemochonk config: a tensor group follows a verify only where the first layer files its states" {
+    const raw = @embedFile("../../fixtures/model-configs/nemochonk.json");
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(raw, false, &p).isOk());
+    try testing.expect(p.caps.tensor_follows_verify);
+    const pattern = try std.mem.replaceOwned(u8, testing.allocator, raw, "\"M-M-M*EM", "\"*-M-M*EM");
+    defer testing.allocator.free(pattern);
+    const dsa_first = try std.mem.replaceOwned(u8, testing.allocator, pattern, "\"sharing\": \"off,", "\"sharing\": \"full,");
+    defer testing.allocator.free(dsa_first);
+    p = .{};
+    try testing.expect(parseJson(dsa_first, false, &p).isOk());
+    try testing.expect(of(&p).blocks[0].mixer == .dsa and !p.caps.tensor_follows_verify);
+}
+
 test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers into 40 blocks" {
     const raw = @embedFile("../../fixtures/model-configs/nemochonk.json");
     const mem: fixture.MemDir = .{ .files = &.{.{ .name = "params.json", .bytes = raw }} };
@@ -848,7 +898,7 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(abi.EffortVocab.mistral, p.chat.effort_vocab);
     try testing.expectEqual(@as(f32, 0.005), p.shell.gen.min_p);
 
-    try testing.expect(p.caps.images);
+    try testing.expect(p.caps.images and p.caps.tensor_media);
     try testing.expect(p.caps.prompt_last_row);
     try testing.expectEqual(@as(u32, 10), p.placeholder_ids.image);
     const v = c.vision.?;
@@ -921,7 +971,7 @@ test "nemochonk config: Flash 422B-A24B options (residual_in_fp32, logit bias sp
     try testing.expect(parseJson(flash_ok, true, &p).isOk());
     defer freeParsed(&p);
     const c = of(&p);
-    try testing.expect(!p.caps.images);
+    try testing.expect(!p.caps.images and !p.caps.tensor_media);
     try testing.expect(c.vision == null);
     try testing.expect(c.mtp == null);
     try testing.expectEqual(abi.MtpLayout.none, p.spec.mtp_layout);

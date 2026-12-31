@@ -81,10 +81,13 @@ pub fn handleEmbeddings(
     body: []const u8,
     lm: *LoadedModel,
 ) !void {
-    // Engine-backed (GGUF) models have no MLX transformer and both embed
-    // paths forward through it: refuse by name before anything is queued.
+    // Engine-backed models have no MLX transformer and both embed paths
+    // forward through it: refuse by name before anything is queued.
     if (lm.transformer == null) {
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "This model runs on an embedded engine (GGUF); embeddings are not supported. Load an MLX embedding model instead.", null);
+        const refusal = @import("../engines/refusal.zig");
+        var buf: [320]u8 = undefined;
+        if (lm.engine) |e| refusal.refused().* = .{ .kind = e.kind, .cap = "embeddings" };
+        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", refusal.refusalMessage(&buf), null);
         return;
     }
     const tok = lm.tokenizer.?;
@@ -493,7 +496,7 @@ fn embeddingPrompt(
                 if (!can_see) return .{ .reject = EMBED_NO_VISION_REJECT };
                 const url = imageUrlOfPart(part.object) orelse return .{ .reject = IMAGE_DECODE_REJECT };
                 const slot = try media.openImages();
-                if (!appendImageUrlContent(allocator, media.images(slot), url, image_vp)) return .{ .reject = IMAGE_DECODE_REJECT };
+                if (!appendImageUrlContent(allocator, media.images(slot), url, image_vp, &media.budget)) return .{ .reject = media.budget.refusal orelse IMAGE_DECODE_REJECT };
                 try items.append(allocator, .{ .image = media.imagesSlice(slot).? });
                 try ids.append(allocator, config.image_token_id);
             } else if (std.mem.eql(u8, kind, "video_url")) {
@@ -508,8 +511,8 @@ fn embeddingPrompt(
                     try urls.append(allocator, frame.string);
                 }
                 const slot = try media.openVideos();
-                appendVideoUrlContent(allocator, media.videos(slot), urls.items, video_vp);
-                const clips = media.videosSlice(slot) orelse return .{ .reject = VIDEO_DECODE_REJECT };
+                appendVideoUrlContent(allocator, media.videos(slot), urls.items, video_vp, &media.budget);
+                const clips = media.videosSlice(slot) orelse return .{ .reject = media.budget.refusal orelse VIDEO_DECODE_REJECT };
                 try items.append(allocator, .{ .video = &clips[0] });
                 try ids.append(allocator, config.video_token_id);
             } else if (std.mem.eql(u8, kind, "input_audio") or std.mem.eql(u8, kind, "audio_url")) {

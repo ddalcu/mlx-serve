@@ -21,6 +21,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
 const io_util = @import("../../sdk/util/io_util.zig");
 const nowMs = io_util.nowMs;
+const Stopwatch = io_util.Stopwatch;
 const testing = std.testing;
 const http_server = @import("../http/server.zig");
 
@@ -32,7 +33,6 @@ const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
 const Utf8Carry = @import("tokenize.zig").Utf8Carry;
 const countTextTokens = @import("tokenize.zig").countTextTokens;
 const promptOpensMuseHeader = @import("../chat/reasoning/request.zig").promptOpensMuseHeader;
-const reasoningDialect = @import("../chat/reasoning/request.zig").reasoningDialect;
 const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
 const streamToolCallDelta = @import("../chat/tools/pipeline.zig").streamToolCallDelta;
@@ -221,6 +221,7 @@ pub fn handleStreamingGeneration(
     allow_batch_mtp: bool,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     cache_key: u64,
     mrope: MropeData,
     /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
@@ -235,6 +236,7 @@ pub fn handleStreamingGeneration(
     /// false disables the whole path.
     return_progress: bool,
 ) !void {
+    var timer = Stopwatch.init(stream.io);
     // Vision array ownership: held by this handler on entry, transfers to
     // the slot on submit (slot.deinit frees). Nulled before transfer so
     // the early-return defer is a no-op.
@@ -308,7 +310,9 @@ pub fn handleStreamingGeneration(
         .logprobs_n = logprobs_n,
         .vision_embeddings = slot_ve_s,
         .media = media,
+        .engine_media = engine_media,
         .cache_key = cache_key,
+        .cache_group = stream.cache_group,
         .session = if (@import("../http/auth.zig").sessionTagAllowed(stream)) stream.session_key else 0,
         .client = stream.client,
         .priority = stream.priority,
@@ -344,13 +348,15 @@ pub fn handleStreamingGeneration(
 
     var raw_buf = std.ArrayList(u8).empty;
     defer raw_buf.deinit(allocator);
-    var utf8_carry: Utf8Carry = .{};
+    var reply: log.ReplyTap = .{};
+    defer reply.flush(allocator);
+    var utf8_carry: Utf8Carry = .{ .strip_lead_space = !constrained_proto };
     var client_gone = false;
     // Progress-frame state: throttle spacing; rendering ends at the first token.
     var gen_started = false;
     var last_prog_ms: i64 = 0;
 
-    const gated_stream = has_tools or (sampling.constraint == null and reasoningDialect(config) == .harmony);
+    const gated_stream = has_tools or (sampling.constraint == null and dialect == .harmony);
     var gate = chat_mod.ReasoningGate.init(.{
         .dialect = dialect,
         .atomic = rp.atomic,
@@ -416,6 +422,8 @@ pub fn handleStreamingGeneration(
             }
             break :blk dec.text;
         } else try gate.takeHeldStopInto(allocator, &raw_buf);
+        // A tool stream logs its raw text before the parse.
+        if (!gated_stream) reply.add(allocator, token_text);
 
         if (delivery) |*d| {
             const fed = try gate.feedStopOnly(allocator, token_text, stop_sequences);
@@ -546,12 +554,13 @@ pub fn handleStreamingGeneration(
         try sendStreamTail(allocator, stream, chat_id, model_name, .{ .reason = finish_reason, .details = ts.finish_details }, try lps.take(), usage, if (timings_obj.len > 0) timings_obj else null);
     }
 
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
     // Per-slot timings come from the scheduler (ts.prefill_ns / ts.decode_ns,
     // populated in finalize); the bracket reports compute + any prefix reuse.
     var perf_buf: [160]u8 = undefined;
     const perf = formatPerfBracket(&perf_buf, ts.prompt_tokens, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns);
-    log.info("  <- {d}+{d} tokens streamed [{s}] [{s}]\n", .{
-        total_prompt, ts.completion_tokens, perf, finish_reason,
+    log.info("  <- {d}+{d} tokens streamed ({d}ms) [{s}] [{s}]\n", .{
+        total_prompt, ts.completion_tokens, elapsed_ms, perf, finish_reason,
     });
 }
 

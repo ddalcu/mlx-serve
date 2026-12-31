@@ -24,6 +24,8 @@ const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../../engines/mlx/transformer.zig").Transformer;
 const both = @import("../../engines/mlx/plugin/both.zig");
 const sliding_ring = @import("../../sdk/config/sliding_ring.zig");
+const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
+const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 
 const testing = std.testing;
 
@@ -160,7 +162,7 @@ test "gemma4 plugin: image rows splice bit-equal on an E-series pack (per-layer 
     try b.expectDone();
 }
 
-test "gemma4 plugin: a unified pack's image and audio rows (its encoder-free embedder's) splice bit-equal" {
+test "gemma4 plugin: a unified pack's image rows (its encoder-free embedder's) splice bit-equal" {
     var p = fixture.Pack.init(0x9e52);
     defer p.deinit();
     try writeGemma4(&p, .{}, 256, 2, true, false);
@@ -171,9 +173,43 @@ test "gemma4 plugin: a unified pack's image and audio rows (its encoder-free emb
     var b = try proof.Both.openAs(&gemma4.table, &p, json, oracle("unified"));
     defer b.close();
     try testing.expect(b.cfg.is_gemma4_unified and b.xfm.plugin != null);
+    // Audio rows: "per-layer inputs read id 0 at audio and video positions too" (the legacy forward, which recorded the
+    // tape, read their ids from the per-layer table).
     try proof.expectMedia(&b, 250);
-    try proof.expectMedia(&b, 251);
     try b.expectDone();
+}
+
+test "gemma4 plugin: per-layer inputs read id 0 at audio and video positions too" {
+    var p = fixture.Pack.init(0x9e4e);
+    defer p.deinit();
+    try writeGemma4(&p, .{}, 256, 2, true, false);
+    const vision = try withVision(e_series);
+    defer testing.allocator.free(vision);
+    const json = try std.mem.replaceOwned(u8, testing.allocator, vision, "{\"model_type\":\"gemma4\",", "{\"model_type\":\"gemma4\",\"audio_token_id\":251,\"video_token_id\":252,\"audio_config\":{\"hidden_size\":64},");
+    defer testing.allocator.free(json);
+    var b = try proof.Both.openAs(&gemma4.table, &p, json, .none);
+    defer b.close();
+    var g = ops.Graph.init(testing.allocator, b.xfm.s);
+    defer g.deinit();
+    var vals: [3 * H]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x1a6e);
+    for (&vals) |*v| v.* = prng.random().float(f32) - 0.5;
+    const rows = try g.astype(try g.fromSlice(f32, &vals, &.{ 1, 3, H }), .bfloat16);
+    // The media rows replace their placeholders' embeddings, so only the per-layer table lookup could still tell an
+    // audio position (251) from a video one (252).
+    var outs: [2]mlx.mlx_array = undefined;
+    for (&outs, [_]i32{ 251, 252 }) |*out, id| {
+        var s: proof.Slot = undefined;
+        try s.init(b.cfg.num_hidden_layers);
+        defer s.deinit();
+        s.ctx.vision_embeddings = rows;
+        out.* = try g.adopt(try b.xfm.forwardWith(&s.ctx, try fixture.tokens(&g, &.{ 2, 17, id, id, id, 42, 99, 7 })));
+    }
+    const eq = try g.call(mlx.mlx_array_equal, .{ outs[0], outs[1], false });
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    try testing.expect(same);
 }
 
 test "gemma4 plugin: a 31B-like bf16 pack (no PLE, K=V full layers, untied head) is bit-equal to the legacy forward" {
@@ -481,6 +517,132 @@ test "gemma4 plugin: the assistant drafter over a served trunk (E-series, 26B-A4
     try b.expectDone();
 }
 
+test "gemma4 plugin: the assistant drafter reads a window-sized cache view as it reads the whole cache" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var p = fixture.Pack.init(0x9e50);
+    defer p.deinit();
+    try writeGemma4(&p, .{}, 256, 2, true, false);
+    var b = try proof.Both.openAs(&gemma4.table, &p, e_series, .none);
+    defer b.close();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try writeDrafter(tmp, dir);
+    var dm = try drafter_mod.loadDrafter(io, a, fixture.stream(), dir);
+    defer dm.deinit();
+    try dm.bind(&b.xfm);
+
+    var cache = try KVCache.init(a, b.cfg.num_hidden_layers);
+    defer cache.deinit();
+    var off: usize = 0;
+    var ctx: ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var g = ops.Graph.init(a, b.xfm.s);
+    defer g.deinit();
+    // Past the window of 4, so the sliding layers' read views start behind position 0.
+    _ = try g.adopt(try b.xfm.forwardWith(&ctx, try fixture.tokens(&g, &.{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17 })));
+    var hidden = mlx.mlx_array_new();
+    _ = try g.adopt(try b.xfm.forwardWithCapture(&ctx, try fixture.tokens(&g, &.{2}), &hidden));
+    _ = try g.adopt(hidden);
+
+    var logits: [2]mlx.mlx_array = undefined;
+    for (&logits, 0..) |*out, pass| {
+        // A restored cache reads from position 0 again.
+        if (pass == 1) {
+            var snap = try cache.snapshot();
+            defer snap.deinit();
+            try cache.restore(&snap);
+        }
+        const step = try drafter_mod.step(&dm, &b.xfm, &cache, 5, hidden, @intCast(cache.step));
+        _ = try g.adopt(step.h_prev_next);
+        out.* = try g.contiguous(try g.astype(try g.adopt(step.logits), .float32));
+        try mlx.check(mlx.mlx_array_eval(out.*));
+    }
+    const n = mlx.mlx_array_size(logits[0]);
+    const windowed = mlx.mlx_array_data_float32(logits[0]).?[0..n];
+    const whole = mlx.mlx_array_data_float32(logits[1]).?[0..n];
+    for (windowed, whole) |x, y| try testing.expectApproxEqAbs(y, x, 1e-3);
+}
+
+test "gemma4 plugin: a drafter round rolls its rejected drafts back without a second KV buffer" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var p = fixture.Pack.init(0x9e50);
+    defer p.deinit();
+    try writeGemma4(&p, .{}, 256, 2, true, false);
+    // A context long enough for one layer's buffer to stand far above a round's own allocations.
+    const long = try std.mem.replaceOwned(u8, a, e_series, "\"max_position_embeddings\":4096", "\"max_position_embeddings\":16384");
+    defer a.free(long);
+    var b = try proof.Both.openAs(&gemma4.table, &p, long, .none);
+    defer b.close();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try writeDrafter(tmp, dir);
+    var dm = try drafter_mod.loadDrafter(io, a, fixture.stream(), dir);
+    defer dm.deinit();
+    try dm.bind(&b.xfm);
+
+    var tok_dummy: Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28, 99, 140 };
+
+    var plain: std.ArrayList(u32) = .empty;
+    defer plain.deinit(a);
+    {
+        var cache = try KVCache.init(a, b.cfg.num_hidden_layers);
+        defer cache.deinit();
+        var off: usize = 0;
+        const ctx: ForwardCtx = .{ .cache = &cache, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+        var gen = try Generator.initWithOptions(io, a, &b.xfm, &tok_dummy, &prompt, 24, .{ .temperature = 0.0 }, &.{}, .{ .ctx = ctx });
+        defer gen.deinit(a);
+        while (try gen.next(a)) |t| try plain.append(a, t);
+    }
+
+    b.xfm.cache.reserve(1 << 14);
+    var gen = try Generator.initWithOptions(io, a, &b.xfm, &tok_dummy, &prompt, 24, .{ .temperature = 0.0 }, &.{}, .{
+        .drafter_enabled = true,
+        .drafter = &dm,
+        .drafter_block_size = 4,
+    });
+    defer gen.deinit(a);
+    // Layer 2 is a full-attention layer with a KV buffer of its own.
+    const keys = gen.ctx.cache.entries[2].keys;
+    const buffer_bytes = mlx.mlx_array_size(keys) * mlx.mlx_array_itemsize(keys);
+    try testing.expect(buffer_bytes >= 1 << 23);
+
+    var drafted: std.ArrayList(u32) = .empty;
+    defer drafted.deinit(a);
+    var rejected = false;
+    var least: usize = std.math.maxInt(usize);
+    while (!gen.done) {
+        const drafting = !gen.spec_disabled_runtime;
+        gen.ctx.cache.evalState();
+        var held: usize = 0;
+        var peak: usize = 0;
+        _ = mlx.mlx_get_active_memory(&held);
+        _ = mlx.mlx_reset_peak_memory();
+        const res = (try gen.nextDrafter(a)) orelse break;
+        defer a.free(res.tokens);
+        gen.ctx.cache.evalState();
+        _ = mlx.mlx_get_peak_memory(&peak);
+        if (drafting) {
+            least = @min(least, peak -| held);
+            rejected = rejected or res.accepted_tokens < 3;
+        }
+        try drafted.appendSlice(a, res.tokens);
+    }
+    try testing.expect(rejected);
+    // MLX copies a buffer the GPU is still reading, so a round may; under a held snapshot every round does.
+    try testing.expect(least < buffer_bytes);
+    const n = @min(plain.items.len, drafted.items.len);
+    try testing.expect(n >= 16);
+    try testing.expectEqualSlices(u32, plain.items[0..n], drafted.items[0..n]);
+}
+
 // ── float-quantized packs ──
 
 /// `json` stored in MLX's float `mode` (a pack with no `quantization` block gets one).
@@ -640,7 +802,10 @@ test "gemma4 plugin: LTX 2.5's text encoder states over a left-padded prompt rep
     try p.save(dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense31b });
     const ids = [_]i32{ 0, 0, 0, 0, 7, 19, 42, 5, 88, 3, 61, 200 };
-    const states = try @import("../ltx/video.zig").gemmaCapture4(io, a, dir, &ids, 0, fixture.stream());
+    const ltx = @import("../ltx/video.zig");
+    var trunk = try ltx.openGemma4(io, a, dir);
+    defer trunk.close(true);
+    const states = try ltx.gemmaCapture4(&trunk, a, &ids, 0, fixture.stream());
     defer {
         for (states) |x| _ = mlx.mlx_array_free(x);
         a.free(states);
@@ -657,8 +822,8 @@ const Adapted = struct {
     dir: []u8,
     cfg: model.ModelConfig,
     xfm: Transformer,
-    tables: [2]?mlx.mlx_array,
-    declined: [2]bool,
+    tables: [2][2]?mlx.mlx_array,
+    declined: [2][2]bool,
 
     fn open(p: *fixture.Pack, json: []const u8, single: ?lora.LaunchSingle, modules: []const lora.LaunchModule) !Adapted {
         const a = testing.allocator;
@@ -685,11 +850,13 @@ const Adapted = struct {
         s.cfg.deinit(testing.allocator);
         testing.allocator.free(s.dir);
         s.tmp.cleanup();
-        for (&fused_act.gelu_tanh_tables, s.tables) |*t, before| {
-            if (t.*) |now| if (before == null) {
-                _ = mlx.mlx_array_free(now);
-            };
-            t.* = before;
+        for (&fused_act.gelu_tanh_tables, s.tables) |*row, before_row| {
+            for (row, before_row) |*t, before| {
+                if (t.*) |now| if (before == null) {
+                    _ = mlx.mlx_array_free(now);
+                };
+                t.* = before;
+            }
         }
         fused_act.gelu_tanh_declined = s.declined;
     }

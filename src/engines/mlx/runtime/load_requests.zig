@@ -3,6 +3,7 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const pool = @import("../../../mlx/pool.zig");
+const system = @import("../../../sdk/util/system.zig");
 const model_registry_mod = @import("../../../host/registry/registry.zig");
 const log = @import("../../../sdk/util/log.zig");
 const glp = @import("../../../sdk/weights/glp.zig");
@@ -49,17 +50,25 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     _ = mlx.mlx_clear_cache();
 }
 
-/// Unloads idle models, oldest first, when that lets a load of `weights` fit in RAM: as few as fit
+/// Makes a load of `weights` fit in RAM: old prompts leave first, then idle models, oldest first. As few as fit
 /// it, none when it already fits or when even all of them cannot (`planRamEvictionsLocked`). Runs
 /// past `--skip-mem-preflight` too: an idle model reloads, an overcommitted Mac kills the server.
 pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
-    const room = loadRamRoom() orelse return;
-    const need = loadRequirementBytes(weights);
+    makeRoomBeside(sch, keep_id, loadRamRoom() orelse return, loadRequirementBytes(weights));
+}
+
+fn makeRoomBeside(sch: *Scheduler, keep_id: []const u8, room: u64, need: u64) void {
+    if (need <= room) return;
     var victims: [16]*LoadedModel = undefined;
     sch.registry.refreshKeepResident();
+    publishHotCacheResidency(sch);
     sch.registry.mutex.lockUncancelable(sch.io);
-    const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room, need);
+    const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room +| sch.registry.cacheLeavesLocked(), need);
     sch.registry.mutex.unlock(sch.io);
+    // Counted, not read again: the pages of an unload reach the OS late.
+    var free = room;
+    for (victims[0..n]) |v| free +|= v.bytes_resident +| if (v.prefix_cache) |hc| hc.residentBytes() else 0;
+    defer _ = cache_budget.yieldForLoad(sch, need -| free);
     if (n == 0) return;
     log.info("[registry] {s} needs ~{d:.1} GB beside {d:.1} GB of free RAM: unloading {d} idle model(s)\n", .{
         keep_id,
@@ -68,6 +77,51 @@ pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
         n,
     });
     evictResident(sch, victims[0..n]);
+}
+
+/// Old prompts leave now for a load the cap admitted on them (`LoadedModel.load_yields`), measured again on this
+/// thread. When they give back less than their bills, idle models go too. False when even that is too little.
+fn makeRoomInCap(sch: *Scheduler, entry: *LoadedModel) bool {
+    const reg = sch.registry;
+    var victims: [16]*LoadedModel = undefined;
+    while (entry.load_yields) {
+        entry.load_yields = false;
+        reg.mutex.lockUncancelable(sch.io);
+        const reserved = reg.reserved_bytes;
+        reg.mutex.unlock(sch.io);
+        const missing = (system.memoryNow().active +| reserved) -| reg.max_resident_mem;
+        if (cache_budget.yieldForLoad(sch, missing) >= missing) return true;
+        reg.refreshKeepResident();
+        publishHotCacheResidency(sch);
+        reg.mutex.lockUncancelable(sch.io);
+        const plan = reg.planEvictionsLocked(entry.id, &victims, system.memoryNow().active);
+        reg.mutex.unlock(sch.io);
+        const n = plan orelse return false;
+        if (n == 0) return !entry.load_yields; // nothing else can go
+        evictResident(sch, victims[0..n]);
+    }
+    return true;
+}
+
+/// Unloads the least recently used model nobody holds, but `keep_id`; false when there is none. Inference thread only.
+/// A prefill cannot drain, so it is held for the loop's next drain while the model has a finished request to free.
+pub fn unloadIdle(sch: *Scheduler, keep_id: []const u8) error{PrefillHeldForMemory}!bool {
+    const reg = sch.registry;
+    reg.refreshKeepResident();
+    reg.mutex.lockUncancelable(sch.io);
+    const picked = reg.pickLruEvictable(keep_id, false);
+    if (picked) |v| reg.markEvictingLocked(v);
+    reg.mutex.unlock(sch.io);
+    const victim = picked orelse return false;
+    if (cache_budget.slotQueued(sch, victim)) {
+        reg.mutex.lockUncancelable(sch.io);
+        defer reg.mutex.unlock(sch.io);
+        reg.unmarkEvictingLocked(victim);
+        return error.PrefillHeldForMemory;
+    }
+    unloadEntry(sch, victim);
+    sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
+    return true;
 }
 
 /// Plan 05 Phase D: service a cold-load work item on the inference thread.
@@ -87,6 +141,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     // mlx_arrays — same thread-stream invariant as cleanup_queue drain.
     evictResident(sch, req.evict_entries);
     req.evict_entries = &.{};
+    if (!makeRoomInCap(sch, req.entry)) return failLoadRequest(sch, req, error.InsufficientMemory);
     // Return any parked warm SSM pool buffers to the OS before loading another model.
     if (pool.warmPoolReserveBytes() > 0) _ = mlx.mlx_clear_cache();
 
@@ -111,7 +166,10 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
         // command buffers fail after it, so they are waited out before the latch is dropped.
         mlx.drainGpu();
         const cause = loadFailureCause(err, had_error);
+        // Unwinding freed weights/transformer into MLX's cache; return them so a retry's preflight sees the room.
+        _ = mlx.mlx_clear_cache();
         mlx.dropLatchedErrorUnless(had_error);
+        if (!mlx.gpuContextLost()) _ = mlx.applyWiredPolicy();
         return failLoadRequest(sch, req, cause);
     };
     // Re-apply so `fit` capacity covers everything this load brought in
@@ -158,21 +216,31 @@ fn failLoadRequest(sch: *Scheduler, req: *LoadRequest, err: anyerror) void {
     finishLoadRequest(sch, req, loadErrorName(err));
 }
 
+/// Classifies a latched GPU failure that should abort a load or idle warm-up.
+/// A latch raised before the call (`had_error`) belongs to another caller, except sticky context loss.
+pub fn latchedLoadAbort(had_error: bool) ?error{ GpuContextLost, InsufficientMemory, GpuTimeout } {
+    if (mlx.gpuContextLost()) return error.GpuContextLost;
+    if (had_error) return null;
+    if (mlx.latchedErrorIs(mlx.mlxErrorIsMemory)) return error.InsufficientMemory;
+    if (mlx.latchedErrorIs(mlx.mlxErrorIsGpuTimeout)) return error.GpuTimeout;
+    return null;
+}
+
 /// A load whose own MLX error is a GPU out-of-memory or a GPU timeout fails for that reason, not as the
 /// bare `PluginLoadFailed` a plugin reports. A latch set before the load belongs to someone else.
 fn loadFailureCause(err: anyerror, had_error: bool) anyerror {
-    if (had_error) return err;
-    if (mlx.latchedErrorIs(mlx.mlxErrorIsMemory)) return error.InsufficientMemory;
-    if (mlx.latchedErrorIs(mlx.mlxErrorIsGpuTimeout)) return error.GpuTimeout;
-    return err;
+    return latchedLoadAbort(had_error) orelse err;
 }
 
-/// A refusal the user fixes outside the pack (free memory, start the worker Mac) or a GPU timeout leaves
-/// the entry `.unloaded`: in `.error_state` every retry would fail fast until a server restart.
-fn failureRetries(name: []const u8) bool {
+/// A refusal the user fixes outside the pack (free memory, start the worker Mac), a GPU timeout or a host short of
+/// file handles leaves the entry `.unloaded`: in `.error_state` every retry would fail fast until a server restart.
+pub fn failureRetries(name: []const u8) bool {
+    for ([_][]const u8{ "ProcessFdQuotaExceeded", "SystemFdQuotaExceeded", "SystemResources" }) |short| {
+        if (std.mem.eql(u8, name, short)) return true;
+    }
     return switch (model_registry_mod.ModelRegistry.loadErrorFromName(name)) {
         error.InsufficientMemory, error.DistWorkerNotJoined, error.GpuTimeout => true,
-        error.LoadFailed => false,
+        error.GpuContextLost, error.LoadFailed, error.UnsupportedQuantMode, error.UnsupportedQuantBits => false,
     };
 }
 
@@ -246,18 +314,25 @@ test "a load refused for memory or an absent worker Mac is retried by the next r
     try std.testing.expect(!failureRetries("MissingWeight"));
     try std.testing.expect(!failureRetries("DistWorkerMissingModel"));
     try std.testing.expect(failureRetries("GpuTimeout"));
+    try std.testing.expect(!failureRetries("GpuContextLost"));
     try std.testing.expect(!failureRetries("PluginLoadFailed"));
 }
 
 test "a load the GPU timed out or ran out of memory on fails for that reason, not as a broken pack" {
     var buf: [512]u8 = undefined;
     defer _ = mlx.takeError(&buf);
+    defer mlx.resetGpuContextLostForTest();
     // The message a busy Mac's warm reload latched, verbatim.
     mlx.latchErrorForTest("[METAL] Command buffer execution failed: Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout). at transforms.cpp:73");
     try std.testing.expectEqual(error.GpuTimeout, loadFailureCause(error.PluginLoadFailed, false));
     try std.testing.expect(failureRetries(loadErrorName(loadFailureCause(error.PluginLoadFailed, false))));
     // The same latch raised before the load is another request's: the load keeps its own error.
     try std.testing.expectEqual(error.PluginLoadFailed, loadFailureCause(error.PluginLoadFailed, true));
+    // Context loss arriving after a timeout takes precedence and never retries.
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Ignored (for causing prior/excessive GPU errors) (00000004:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored). at array.cpp:352");
+    try std.testing.expectEqual(error.GpuContextLost, loadFailureCause(error.PluginLoadFailed, false));
+    try std.testing.expect(!failureRetries(loadErrorName(loadFailureCause(error.PluginLoadFailed, false))));
+    mlx.resetGpuContextLostForTest();
     _ = mlx.takeError(&buf);
     mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory. at transforms.cpp:15");
     try std.testing.expectEqual(error.InsufficientMemory, loadFailureCause(error.PluginLoadFailed, false));
@@ -268,4 +343,91 @@ test "a load the GPU timed out or ran out of memory on fails for that reason, no
     try std.testing.expect(!failureRetries(loadErrorName(loadFailureCause(error.PluginLoadFailed, false))));
     _ = mlx.takeError(&buf);
     try std.testing.expectEqual(error.PluginLoadFailed, loadFailureCause(error.PluginLoadFailed, false));
+}
+
+const testing = std.testing;
+const TwoModels = cache_budget.TwoModels;
+const MIB = TwoModels.MIB;
+
+/// Admits a load of 8 MiB that is `short` MiB over the cap; `plan` is what the cap's plan answers.
+fn beginTestLoad(t: *TwoModels, short: u64, plan: ?usize) !*LoadedModel {
+    const est = 8 * MIB;
+    const reg = t.sch.registry;
+    const new = try reg.registerStub("new", "new", 0);
+    var victims: [4]*LoadedModel = undefined;
+    reg.mutex.lockUncancelable(t.sch.io);
+    defer reg.mutex.unlock(t.sch.io);
+    reg.max_resident_mem = system.memoryNow().active + est - short * MIB;
+    try testing.expect(reg.tryBeginLoadLocked(new));
+    reg.reserveLoadLocked(new, est);
+    try testing.expectEqual(plan, reg.planEvictionsLocked(new.id, &victims, system.memoryNow().active));
+    return new;
+}
+
+test "a load takes the room of the oldest prompts before it unloads or refuses: under the cap, in RAM and at its memory check" {
+    const bill = &scheduler_mod.globals().prefill_admission_numbers;
+    bill.* = struct {
+        fn f(_: *const @import("../../../sdk/config/model.zig").ModelConfig, ids: usize, _: u32, _: @import("../transformer.zig").KVQuantConfig, _: bool) [2]u64 {
+            return .{ ids * MIB, 0 };
+        }
+    }.f;
+    defer bill.* = null;
+    for ([_]struct { short: u64, fits: bool = true, waits: usize = 0, left: []const u32 }{
+        .{ .short = 0, .left = &.{ 1000, 2000, 3000 } },
+        .{ .short = 40, .left = &.{3000} },
+        .{ .short = 40, .waits = 50, .left = &.{3000} }, // a prompt in line keeps what it was let in on
+        .{ .short = 40, .waits = 60, .fits = false, .left = &.{ 1000, 2000, 3000 } },
+        .{ .short = 97, .fits = false, .left = &.{ 1000, 2000, 3000 } },
+    }) |c| for ([_]enum { cap, ram, check }{ .cap, .ram, .check }) |by| {
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        for (t.model) |m| m.refcount.store(@intFromBool(!c.fits), .release); // idle ones stay while prompts are enough
+        for ([_]u32{ 1000, 2000, 3000 }, [_]i64{ 30_000, 20_000, 10_000 }) |first, age| try t.save(1, first, 32, age);
+        if (c.waits > 0) try t.sch.pending.append(testing.allocator, try t.request(0, TwoModels.prompt(60, 9000)[0..c.waits]));
+        publishHotCacheResidency(&t.sch);
+        switch (by) {
+            .cap => {
+                const new = try beginTestLoad(&t, c.short, if (c.fits) 0 else null);
+                if (c.fits) try testing.expect(makeRoomInCap(&t.sch, new));
+            },
+            .ram => makeRoomBeside(&t.sch, "", MIB, (1 + c.short) * MIB),
+            .check => {
+                system.memoryOverrides().device_working_set = 1 << 50;
+                system.memoryOverrides().load_available = loadRequirementBytes(64 * MIB) - c.short * MIB;
+                _ = @import("preflight.zig").availForLoad(t.sch.registry, t.sch.io, 64 * MIB);
+            },
+        }
+        try t.expectHeld(1, c.left);
+        for (t.model) |m| try testing.expect(m.state == .ready);
+    };
+}
+
+test "a load admitted on prompts that give back less than their bills unloads idle models, and is refused without one" {
+    // The last case needs what two unloads and the prompts give together: the first model's memory is not MLX's.
+    for ([_]struct { short: u64 = 40, idle: bool, outside: bool = false }{ .{ .idle = false }, .{ .idle = true }, .{ .short = 60, .idle = true, .outside = true } }) |c| {
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        const reg = t.sch.registry;
+        t.model[0].refcount.store(@intFromBool(!c.idle), .release);
+        t.model[1].refcount.store(1, .release);
+        t.model[0].bytes_resident = 16 * MIB;
+        t.model[0].last_used_ns = 1;
+        reg.current_resident_bytes = 16 * MIB;
+        try t.save(1, 1000, 32, 20_000);
+        try t.save(1, 2000, 32, 10_000);
+        if (c.outside) {
+            const other = try reg.registerStub("other", "other", 0);
+            other.state = .ready;
+            other.bytes_resident = 64 * MIB;
+            try t.save(0, 3000, 40, 0);
+            t.model[0].prefix_cache.?.entries.items[0].checked_out_by = 1; // goes with its model only
+        } else try t.share(1);
+        const new = try beginTestLoad(&t, c.short, 0);
+        if (c.outside) reg.max_resident_mem -= 40 * MIB; // less than the plan saw
+        try testing.expectEqual(c.idle, makeRoomInCap(&t.sch, new));
+        try testing.expectEqual(c.idle, t.model[0].state == .unloaded);
+        try t.expectHeld(1, &.{});
+    }
 }

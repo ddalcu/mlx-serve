@@ -22,6 +22,13 @@ pub const VisionItem = @import("../../host/gpu_thread/requests.zig").VisionItem;
 pub const VisionEncodeRequest = @import("../../host/gpu_thread/requests.zig").VisionEncodeRequest;
 pub const EmbedRequest = @import("../../host/gpu_thread/requests.zig").EmbedRequest;
 
+/// Move up to `batch.len` requests off `queue`, oldest first; returns how many. Caller holds `queue_mu`.
+pub fn takeOldestLocked(comptime T: type, queue: *std.ArrayList(*T), batch: []*T) usize {
+    var n: usize = 0;
+    while (n < batch.len and queue.items.len > 0) : (n += 1) batch[n] = queue.orderedRemove(0);
+    return n;
+}
+
 /// Phase A4: encode one or more images on the inference thread. Mirrors the
 /// existing `processVisionImages` shape but writes the result into a request
 /// struct + signals done, so the conn thread (blocked in `encodeVision`)
@@ -30,6 +37,9 @@ pub const EmbedRequest = @import("../../host/gpu_thread/requests.zig").EmbedRequ
 /// not the scheduler's borrowed-view singleton — each LoadedModel has its
 /// own vision encoder when applicable.
 pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
+    // A failure answers through `req`: its latched MLX error must not fail the next chat step.
+    const had_error = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had_error);
     const vision_enc = req.model.vision_encoder orelse {
         finishVisionRequest(sch, req, "VisionEncoderNotLoaded");
         return;
@@ -279,6 +289,8 @@ fn finishVisionRequest(sch: *Scheduler, req: *VisionEncodeRequest, err_name: []c
 /// forward pass via `generate.computeEmbeddingsBatch(xfm, ...)`, which resets
 /// the global xfm.cache before every sub-batch, and wakes the conn thread.
 pub fn runEmbedRequest(sch: *Scheduler, req: *EmbedRequest) void {
+    const had_error = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had_error); // as `runVisionEncode`
     const xfm_ptr = req.model.transformer.?;
     // Held in a local: the request lives on the waiting thread's stack and is gone once `done` is observed.
     const vision = req.vision_embeddings;
@@ -305,6 +317,55 @@ fn finishEmbedRequest(sch: *Scheduler, req: *EmbedRequest, err_name: []const u8)
     req.error_name = req.allocator.dupe(u8, err_name) catch null;
     req.done = true;
     req.done_cond.broadcast(sch.io);
+}
+
+test "a failed embedding or vision encode drops the MLX error it latched" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const transformer_mod = @import("transformer.zig");
+    const oom = "[metal::malloc] Unable to allocate 8589934592 bytes.";
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var xfm: transformer_mod.Transformer = undefined;
+    xfm.config = .{ .model_type = "bert", .num_hidden_layers = 0 };
+    xfm.plugin = null;
+    xfm.cache = try transformer_mod.KVCache.init(a, 0);
+    defer xfm.cache.deinit();
+    xfm.ssm_entries = null;
+    xfm.moe_seq_offset = 0;
+    xfm.s = s;
+    var enc: VisionEncoder = undefined;
+    enc.s = s;
+    enc.emb_cache = .{};
+    enc.plugin_media = null;
+    enc.qwen_audio = null;
+    var unified: std.meta.Child(@TypeOf(enc.unified)) = undefined;
+    unified.ea_w = mlx.mlx_array_new();
+    enc.unified = unified;
+    var cfg: model_mod.ModelConfig = .{ .model_type = "gemma4" };
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.transformer = &xfm;
+    lm.vision_encoder = &enc;
+    lm.config = &cfg;
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    try testing.expect(!mlx.errorPending());
+
+    var embed: EmbedRequest = .{ .model = &lm, .token_seqs = &.{ &.{1}, &.{ 2, 3 } }, .allocator = a };
+    mlx.armLatchingFaultWithForTest(1, oom);
+    runEmbedRequest(&sch, &embed);
+    defer if (embed.error_name) |n| a.free(n);
+    try testing.expect(mlx.latchingFaultFiredForTest() and embed.error_name != null);
+    try testing.expect(!mlx.errorPending());
+
+    var tokens = [_]usize{0};
+    const pcm: [640]u8 align(4) = @splat(0);
+    var encode: VisionEncodeRequest = .{ .model = &lm, .items = &.{.{ .audio = &pcm }}, .item_keys = &.{7}, .item_tokens = &tokens, .allocator = a };
+    mlx.armLatchingFaultWithForTest(1, oom);
+    runVisionEncode(&sch, &encode);
+    defer if (encode.error_name) |n| a.free(n);
+    try testing.expect(mlx.latchingFaultFiredForTest() and encode.error_name != null);
+    try testing.expect(!mlx.errorPending());
 }
 
 // Bar: a transparent image's RGBA, carried behind its RGB, reaches the plugin as `rgba`; an opaque one as RGB only.

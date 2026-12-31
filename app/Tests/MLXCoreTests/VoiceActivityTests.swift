@@ -79,6 +79,46 @@ final class VoiceActivityTests: XCTestCase {
         XCTAssertFalse(VoiceActivity.shouldFinalize(silenceElapsed: 0.4, silenceTimeout: 1.1, speechElapsed: 3, maxUtterance: 30))
     }
 
+    /// The mic opens in the background, so its failure can arrive after the user has already left.
+    @MainActor
+    func testAMicErrorIsReportedOnlyToTheSessionThatOpenedIt() {
+        let recognizer = ServerSpeechRecognizer()
+        var errors: [String] = []
+        recognizer.onError = { errors.append($0) }
+        let left = recognizer.generation
+        recognizer.stop()
+        recognizer.micFailed("no device", generation: left)
+        XCTAssertEqual(errors, [])
+        recognizer.micFailed("no device", generation: recognizer.generation)
+        XCTAssertEqual(errors, ["no device"])
+    }
+
+    @MainActor
+    func testRecognizerKeepsSpeechAcrossPauseUntilConfiguredSilence() {
+        let recognizer = ServerSpeechRecognizer()
+        recognizer.wantsWords = { false }
+        recognizer.silenceTimeout = 2.5
+        var turns = 0
+        recognizer.onFinalTranscript = { _ in turns += 1 }
+
+        let start = Date(timeIntervalSinceReferenceDate: 100)
+        let speech = [Float](repeating: 0.1, count: 6_400)
+        let pause = [Float](repeating: 0, count: 32_000)
+        recognizer.noteAudio([], rms: 0, seconds: 0, at: start)
+        recognizer.noteAudio(speech, rms: 0.1, seconds: 0.4, at: start)
+        recognizer.noteAudio(pause, rms: 0, seconds: 2, at: start.addingTimeInterval(2))
+        recognizer.checkSilence(at: start.addingTimeInterval(2))
+        XCTAssertEqual(turns, 0)
+
+        let resumed = start.addingTimeInterval(2.4)
+        recognizer.noteAudio(speech, rms: 0.1, seconds: 0.4, at: resumed)
+        recognizer.checkSilence(at: resumed.addingTimeInterval(2.49))
+        XCTAssertEqual(turns, 0)
+        recognizer.checkSilence(at: resumed.addingTimeInterval(2.5))
+        XCTAssertEqual(turns, 1)
+        XCTAssertTrue(recognizer.utterancePCM.elementsEqual(speech + pause + speech))
+    }
+
     /// A room the energy VAD reads as endless speech still hands over what it heard.
     func testTheLongestUtteranceEndsItEvenMidSpeech() {
         XCTAssertTrue(VoiceActivity.shouldFinalize(silenceElapsed: 0, silenceTimeout: 1.1, speechElapsed: 30, maxUtterance: 30))

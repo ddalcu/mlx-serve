@@ -47,6 +47,7 @@ enum EngineVersions {
         case "ggml": return "ggml"
         case "llama.cpp": return "llama.cpp"
         case "gguf": return "GGUF format"
+        case "splash": return "Splash"
         default: return name
         }
     }
@@ -60,6 +61,7 @@ enum EngineVersions {
         case "ggml": return "The tensor library under the llama.cpp GGUF engine (with its short commit)."
         case "llama.cpp": return "Pinned llama.cpp release serving `.gguf` models. Ships inside the app download."
         case "gguf": return "GGUF file-format version the engine reads."
+        case "splash": return "Bundled Metal 4 + DFlash2 engine for supported models on M3+ Macs running macOS 26.4+."
         default: return ""
         }
     }

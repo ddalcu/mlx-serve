@@ -68,30 +68,32 @@ pub const Streamed = struct {
 
     /// The routed experts of the MLX pack in `dir` (`switch_mlp` stacked or one tensor per expert, affine or MXFP4),
     /// `rows` slot rows per layer (null: every expert), slot arrays on GPU stream `s` (a CPU stream would read slot
-    /// rows before their reads land).
-    pub fn openPack(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32) !Streamed {
+    /// rows before their reads land). `enable_lookahead` enables scatter next-layer lookahead for trunks that pass
+    /// `next-layer router scores`. `double_buffer` allocates a second transient window on packs wider than
+    /// `max_route_ids` so callers using `prefetch_fn` overlap next-group SSD reads behind GPU compute.
+    pub fn openPack(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, enable_lookahead: bool, double_buffer: bool) !Streamed {
         if (comptime !built) return error.StreamedWeightsUnsupported;
         if (!mlx.streamIsGpu(s)) return error.StreamedNeedsGpuStream;
-        return .{ .src = try Pack.open(a, dir, s, rows) };
+        return .{ .src = try Pack.open(a, dir, s, rows, enable_lookahead, double_buffer) };
     }
 
     /// The load's pack with its routed experts (`n_experts` a layer) streamed when its settings ask for it
     /// (`stream_experts`); null = they stay in memory. Each layer binds through `moe.bindStreamed`.
     pub fn forLoad(a: std.mem.Allocator, ctx: *const plugin_abi.LoadCtx, n_experts: u32, s: mlx.mlx_stream) !?Streamed {
         const st = Setting.parse(ctx.settings_json.slice()) orelse return null;
-        return try openPack(a, ctx.model_dir.slice(), s, st.slotRows(n_experts));
+        return try openPack(a, ctx.model_dir.slice(), s, st.slotRows(n_experts), false, ctx.parsed.caps.experts_stream_prefetch);
     }
 
     /// What streaming the MLX pack in `dir` takes off its bill and puts on it: the routed experts' bytes in the pack,
     /// and the slot rows a stream with `rows` per layer (null: every expert) holds.
     /// The pack's routed expert bytes and what `s`'s slot rows hold, at the bank's own expert count (a plugin's
     /// adapted config may name none).
-    pub fn packBytes(a: std.mem.Allocator, dir: []const u8, s: Setting) !struct { experts: u64, slots: u64 } {
+    pub fn packBytes(a: std.mem.Allocator, dir: []const u8, s: Setting, double_buffer: bool) !struct { experts: u64, slots: u64 } {
         if (comptime !built) return error.StreamedWeightsUnsupported;
         var b = try mlx_pack.AnyBank.open(a, dir);
         defer b.deinit();
         return switch (b) {
-            inline else => |x| .{ .experts = x.expert_bytes, .slots = x.slotBytes(s.slotRows(x.n_experts)) },
+            inline else => |x| .{ .experts = x.expert_bytes, .slots = x.slotBytes(s.slotRows(x.n_experts), double_buffer) },
         };
     }
 
@@ -114,12 +116,12 @@ pub const Streamed = struct {
 
     fn routedOf(comptime P: type, source: *P) Routed {
         const C = struct {
-            fn fetch(ctx: *anyopaque, layer: u32, ids: []const u16, _: []const f32) routed.Ret(Fetched) {
-                return .of(fetchOf(ctx, layer, ids));
+            fn fetch(ctx: *anyopaque, layer: u32, ids: []const u16, scores: []const f32) routed.Ret(Fetched) {
+                return .of(fetchOf(ctx, layer, ids, scores));
             }
-            fn fetchOf(ctx: *anyopaque, layer: u32, ids: []const u16) !Fetched {
+            fn fetchOf(ctx: *anyopaque, layer: u32, ids: []const u16, scores: []const f32) !Fetched {
                 const src: *P = @ptrCast(@alignCast(ctx));
-                const got = try src.fetch(layer, ids);
+                const got = try src.fetch(layer, ids, scores);
                 var banks: [3]?Banks = @splat(null);
                 for (got.banks, &banks) |b, *o| if (b) |x| {
                     o.* = .{ .gate = proj(x.gate), .up = proj(x.up), .down = proj(x.down) };
@@ -133,8 +135,19 @@ pub const Streamed = struct {
                 const src: *P = @ptrCast(@alignCast(ctx));
                 return .of(src.settle());
             }
+            fn prefetch(ctx: *anyopaque, layer: u32, ids: []const u16) routed.Ret(void) {
+                const src: *P = @ptrCast(@alignCast(ctx));
+                return .of(src.prefetch(layer, ids));
+            }
         };
-        return .{ .ctx = source, .math = .{ .trunk = C.fetch }, .settle_fn = C.settle, .decode_ids = mlx_pack.max_route_ids };
+        return .{
+            .ctx = source,
+            .math = .{ .trunk = C.fetch },
+            .settle_fn = C.settle,
+            .prefetch_fn = if (source.stream.wide_depth >= 2) C.prefetch else null,
+            .decode_ids = mlx_pack.max_route_ids,
+            .lookahead = source.stream.selector != null,
+        };
     }
 };
 

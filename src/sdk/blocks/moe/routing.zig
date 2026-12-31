@@ -1,9 +1,11 @@
 //! sdk/blocks/moe/routing.
 //! Owns MoeRouting, and 6 more.
 
+const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
 const log = @import("../../util/log.zig");
-const testing = @import("std").testing;
+const testing = std.testing;
 const RouterGate = @import("router_kernel.zig").RouterGate;
 const moeRouterTopK = @import("router_kernel.zig").moeRouterTopK;
 
@@ -13,48 +15,29 @@ const moeRouterTopK = @import("router_kernel.zig").moeRouterTopK;
 pub const MoeRouting = struct { inds: mlx.mlx_array, norm_scores: mlx.mlx_array, gate_logit: mlx.mlx_array = .{ .ctx = null } };
 
 pub fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream) !MoeRouting {
-    var neg_logits = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(neg_logits);
-    try mlx.check(mlx.mlx_negative(&neg_logits, router_logits, s));
+    var g = ops.Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const axis = ops.shape(router_logits).len - 1;
+    const ranked = try g.argpartition(try g.neg(router_logits), k - 1, -1);
+    const inds = try g.sliceAxis(ranked, axis, 0, k);
+    const probs = try g.softmax(router_logits, -1, true);
+    const top = try g.takeAlong(probs, inds, -1);
+    const sum = try routingSum(&g, top, axis, k);
+    const scores = try g.div(top, sum);
+    return .{ .inds = g.escape(inds), .norm_scores = g.escape(scores) };
+}
 
-    var partitioned = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(partitioned);
-    try mlx.check(mlx.mlx_argpartition_axis(&partitioned, neg_logits, k - 1, -1, s));
+/// Vulkan reductions accumulate in fp32. The fused routers round each addition in the weight dtype, in rank order.
+fn routingSum(g: *ops.Graph, top: mlx.mlx_array, axis: usize, k: c_int) !mlx.mlx_array {
+    if (mlx.metalKernelsAvailable() or mlx.cudaAvailable() or !mlx.streamOnGpuDevice(g.s) or ops.dtype(top) == .float32)
+        return g.sum(top, -1, true);
 
-    const p_shape = mlx.getShape(partitioned);
-    var inds = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(inds);
-    {
-        var start_arr: [4]c_int = undefined;
-        var stop_arr: [4]c_int = undefined;
-        var strides_arr: [4]c_int = undefined;
-        for (0..p_shape.len) |d| {
-            start_arr[d] = 0;
-            stop_arr[d] = if (d == p_shape.len - 1) k else p_shape[d];
-            strides_arr[d] = 1;
-        }
-        try mlx.check(mlx.mlx_slice(&inds, partitioned, &start_arr, p_shape.len, &stop_arr, p_shape.len, &strides_arr, p_shape.len, s));
+    var sum = try g.sliceAxis(top, axis, 0, 1);
+    var i: c_int = 1;
+    while (i < k) : (i += 1) {
+        sum = try g.add(sum, try g.sliceAxis(top, axis, i, i + 1));
     }
-
-    var probs = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(probs);
-    try mlx.check(mlx.mlx_softmax_axis(&probs, router_logits, -1, true, s));
-
-    var top_weights = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(top_weights);
-    try mlx.check(mlx.mlx_take_along_axis(&top_weights, probs, inds, -1, s));
-
-    var weight_sum_raw = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(weight_sum_raw);
-    try mlx.check(mlx.mlx_sum_axis(&weight_sum_raw, top_weights, -1, false, s));
-    var weight_sum = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(weight_sum);
-    try mlx.check(mlx.mlx_expand_dims(&weight_sum, weight_sum_raw, -1, s));
-    var norm_scores = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(norm_scores);
-    try mlx.check(mlx.mlx_divide(&norm_scores, top_weights, weight_sum, s));
-
-    return .{ .inds = inds, .norm_scores = norm_scores };
+    return sum;
 }
 
 /// Hy3 (hy_v3 / DeepSeek-V3-style) sigmoid routing chain — mirrors the

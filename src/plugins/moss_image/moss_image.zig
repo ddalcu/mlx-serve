@@ -35,6 +35,8 @@ const lora_mod = @import("../../sdk/weights/lora.zig");
 const dit_base = @import("../../sdk/bases/dit.zig");
 const rope_blk = @import("../../sdk/blocks/dit/rope.zig");
 const Linear = @import("../../sdk/blocks/dit/linear.zig").Linear;
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
+const gemm_fp8 = @import("../../sdk/blocks/linear/gemm_mxfp8_cuda.zig");
 const resnet_blk = @import("../../sdk/blocks/vae/resnet.zig");
 const conv_blk = @import("../../sdk/blocks/vae/conv.zig");
 const flow_match = @import("../../sdk/blocks/schedulers/flow_match.zig");
@@ -408,7 +410,7 @@ const Hooks = struct {
     pub const Layer = Block;
     pub const Model = Dit;
     pub const Input = struct { latents: A, text: A };
-    pub const Ctx = struct { mod: *const Mod, rope: *const Rope, cfg: DitConfig };
+    pub const Ctx = struct { mod: *const Mod, rope: *const Rope, cfg: DitConfig, fp8: ?Fp8Step = null };
     pub const mod: dit_base.Modulation = .folded;
 
     pub fn embed(g: *Graph, m: *const Dit, in: Input, _: Ctx) !A {
@@ -419,12 +421,11 @@ const Hooks = struct {
     pub fn layers(m: *const Dit) usize {
         return m.blocks.len;
     }
-    pub fn layer(m: *const Dit, i: usize) *const Block {
-        return &m.blocks[i];
-    }
-    pub fn mods(ctx: Ctx, _: usize) dit_base.Mods {
+    pub fn block(g: *Graph, m: *const Dit, i: usize, x: A, ctx: Ctx) !A {
+        const b = &m.blocks[i];
+        if (ctx.fp8) |f| if (try blockFp8(g, b, x, ctx, f)) |y| return y;
         const r = ctx.mod.rows;
-        return .{ .shift_a = r[0], .scale_a = r[1], .gate_a = r[2], .shift_f = r[3], .scale_f = r[4], .gate_f = r[5] };
+        return dit_base.adaLnBlock(Hooks, g, b, x, .{ .shift_a = r[0], .scale_a = r[1], .gate_a = r[2], .shift_f = r[3], .scale_f = r[4], .gate_f = r[5] }, ctx);
     }
     pub fn norm1(g: *Graph, b: *const Block, x: A) !A {
         return g.rmsNorm(x, b.norm1, EPS);
@@ -457,6 +458,43 @@ const Hooks = struct {
         return g.keep(try c.astype(try m.final_linear.forward(&c, y), .float32));
     }
 };
+
+/// What every FP8 block of a step reads: the modulation's scales without their 1 and the RoPE table, in f32.
+const Fp8Step = struct {
+    scale_a: A,
+    scale_f: A,
+    cos: A,
+    sin: A,
+
+    fn init(g: *Graph, m: *const Mod, rope: *const Rope) !Fp8Step {
+        return .{
+            .scale_a = try g.addScalar(try g.astype(m.rows[1], .float32), -1.0),
+            .scale_f = try g.addScalar(try g.astype(m.rows[4], .float32), -1.0),
+            .cos = try g.astype(rope.cos, .float32),
+            .sin = try g.astype(rope.sin, .float32),
+        };
+    }
+};
+
+/// `dit_base.adaLnBlock` in FP8 end to end. Null for a shape off that route and for a linear with a bias or an adapter.
+fn blockFp8(g: *Graph, b: *const Block, x: A, ctx: Hooks.Ctx, f: Fp8Step) !?A {
+    var w: [6]*const mxfp8.Weight = undefined;
+    for (&w, [6]*const Linear{ &b.q, &b.k, &b.v, &b.o, &b.up_gate, &b.down }, [6]*const lora_mod.Slot{ &b.lora.q, &b.lora.k, &b.lora.v, &b.lora.o, &b.lora.up_gate, &b.lora.down }) |*o, l, slot| {
+        if (l.mx8 == null or l.bias != null or slot.isActive()) return null;
+        o.* = &l.mx8.?;
+    }
+    if (ctx.cfg.headDim() != 128) return null;
+    const n: c_int = @intCast(ctx.cfg.heads);
+    const r = ctx.mod.rows;
+    return (gemm_fp8.Block{
+        .norms = .{ .{ .rms = .{ .w = b.norm1, .eps = EPS } }, .{ .rms = .{ .w = b.norm2, .eps = EPS } } },
+        .mods = .{ f.scale_a, r[0], r[2], f.scale_f, r[3], r[5] },
+        .w = w,
+        .act = .situ,
+        .heads = .{ n, n },
+        .pos = .{ .qn = try g.astype(b.q_norm, .bfloat16), .kn = try g.astype(b.k_norm, .bfloat16), .cos = f.cos, .sin = f.sin, .eps = EPS, .half = 64 },
+    }).forward(g, x);
+}
 
 pub const Dit = struct {
     allocator: std.mem.Allocator,
@@ -522,7 +560,20 @@ pub const Dit = struct {
         return self;
     }
 
+    /// The block linears as MXFP8 copies (`config.fp8`), which replace the map's arrays.
+    pub fn toMxfp8(self: *Dit) !void {
+        for (self.blocks) |*b| for ([_]*Linear{ &b.q, &b.k, &b.v, &b.o, &b.up_gate, &b.down }) |l| {
+            const sh = ops.shape(l.w);
+            const k = if (l.scales) |sc| ops.shape(sc)[1] * @as(c_int, @intCast(l.group_size)) else sh[1];
+            if (!mxfp8.eligible(@intCast(sh[0]), @intCast(k))) continue;
+            l.mx8 = if (l.scales) |sc| try mxfp8.Weight.fromAffine(l.w, sc, l.biases, l.bits, l.group_size, self.s) else try mxfp8.Weight.fromDense(l.w, self.s);
+            for ([_]A{ l.w, l.scales orelse l.w, l.biases }) |a| _ = self.w.removeArray(a);
+            l.w, l.scales, l.biases = .{ .{ .ctx = null }, null, .{ .ctx = null } };
+        };
+    }
+
     pub fn deinit(self: *Dit) void {
+        for (self.blocks) |*b| inline for (.{ &b.q, &b.k, &b.v, &b.o, &b.up_gate, &b.down }) |l| if (l.mx8) |*q| q.deinit();
         self.allocator.free(self.blocks);
         self.w.deinit();
     }
@@ -609,7 +660,7 @@ pub const Dit = struct {
     pub fn forward(self: *const Dit, latents: A, text: A, m: *const Mod, rope: *const Rope, skip: ?u32) !A {
         var g = Graph.init(self.allocator, self.s);
         defer g.deinit();
-        const ctx: Hooks.Ctx = .{ .mod = m, .rope = rope, .cfg = self.cfg };
+        const ctx: Hooks.Ctx = .{ .mod = m, .rope = rope, .cfg = self.cfg, .fp8 = if (self.blocks[0].down.mx8 != null) try Fp8Step.init(&g, m, rope) else null };
         return g.escape(try dit_base.Dit(Hooks).forward(&g, self, .{ .latents = latents, .text = text }, ctx, if (skip) |k| k else null));
     }
 };
@@ -828,7 +879,7 @@ pub const Engine = struct {
     uncond_skip: ?u32,
 
     /// Every array of the engine lives and runs on `s`.
-    pub fn loadOn(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: S) !*Engine {
+    pub fn loadOn(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: S, fp8: bool) !*Engine {
         const self = try allocator.create(Engine);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
@@ -842,6 +893,7 @@ pub const Engine = struct {
         errdefer self.tok.deinit();
         self.dit = try Dit.load(io, allocator, self.s, model_dir, self.cfg);
         errdefer self.dit.deinit();
+        if (fp8) try self.dit.toMxfp8(); // before the evaluation below, which reads the packed weights
         self.vae = try Vae.load(io, allocator, self.s, model_dir);
         errdefer self.vae.deinit();
         try self.te.load(io, allocator, model_dir, self.s);
@@ -1101,7 +1153,7 @@ test "MOSS-Image: text encoder, DiT, VAE and the whole pipeline match the refere
     const io = std.Io.Threaded.global_single_threaded.io();
     var fx = try Fixture.open(a);
     defer fx.w.deinit();
-    const eng = try Engine.loadOn(io, a, fx.model, mlx.mlx_default_gpu_stream_new());
+    const eng = try Engine.loadOn(io, a, fx.model, mlx.mlx_default_gpu_stream_new(), false);
     defer eng.deinit();
     const s = eng.s;
     var sc = Scope.init(a, s);
@@ -1169,6 +1221,58 @@ test "MOSS-Image: text encoder, DiT, VAE and the whole pipeline match the refere
     }
 }
 
+test "MOSS-Image: a CUDA FP8 block is no further from its bf16 self than the FP8 op chain" {
+    const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+    const state = w8a8.w8a8State();
+    const prev = state.cuda_fp8;
+    defer state.cuda_fp8 = prev;
+    state.cuda_fp8 = true;
+    if (!mxfp8.enabled() or mlx.cudaComputeCapability(.major) != 12) return error.SkipZigTest;
+    const randn = @import("../../sdk/blocks/dit/testkit.zig").randn;
+    var g = Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const cfg: DitConfig = .{ .dim = 512, .ffn_dim = 1536, .heads = 4, .layers = 1 };
+    var b: Block = undefined;
+    b.lora = .{};
+    inline for (.{ &b.norm1, &b.norm2, &b.q_norm, &b.k_norm }, .{ 512, 512, 128, 128 }, 1..) |w, n, seed| w.* = try randn(&g, &.{n}, seed, .bfloat16, 1);
+    var dit: Dit = undefined;
+    dit.s = g.s;
+    dit.w = Weights.init(testing.allocator);
+    defer dit.w.deinit();
+    dit.blocks = (&b)[0..1];
+    inline for (.{ &b.q, &b.k, &b.v, &b.o, &b.up_gate, &b.down }, .{ 512, 512, 512, 512, 3072, 512 }, .{ 512, 512, 512, 512, 512, 1536 }, 5..) |l, out, in, seed| {
+        l.* = .{ .w = g.escape(try randn(&g, &.{ out, in }, seed, .bfloat16, 1.0 / @sqrt(@as(f32, in)))) };
+        try dit.w.put(std.fmt.comptimePrint("{d}", .{seed}), l.w);
+    }
+    var m: Mod = undefined;
+    for (&m.rows, 11..) |*r, seed| r.* = try randn(&g, &.{ 1, 1, 512 }, seed, .bfloat16, 0.5);
+    var rope = try Rope.init(testing.allocator, cfg, 10, 13, 7, g.s);
+    defer rope.deinit();
+    const x = try randn(&g, &.{ 1, 137, 512 }, 20, .bfloat16, 1);
+    var ctx: Hooks.Ctx = .{ .mod = &m, .rope = &rope, .cfg = cfg };
+
+    const want = try Hooks.block(&g, &dit, 0, x, ctx);
+    try ops.eval(want);
+    try dit.toMxfp8();
+    try testing.expectEqual(0, dit.w.map.count());
+    defer inline for (.{ &b.q, &b.k, &b.v, &b.o, &b.up_gate, &b.down }) |l| l.mx8.?.deinit();
+    const chain = try Hooks.block(&g, &dit, 0, x, ctx);
+    ctx.fp8 = try Fp8Step.init(&g, &m, &rope);
+    const fused = (try blockFp8(&g, &b, x, ctx, ctx.fp8.?)).?;
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, ops.dtype(fused));
+    try ops.expectBitEqual(try Hooks.block(&g, &dit, 0, x, ctx), fused);
+    // An adapter at strength 0 keeps the fused bytes, any other leaves them.
+    b.lora.q.set(&.{.{ .at = x, .bt = x, .scale = 0 }});
+    try ops.expectBitEqual((try blockFp8(&g, &b, x, ctx, ctx.fp8.?)).?, fused);
+    b.lora.q.set(&.{.{ .at = x, .bt = x, .scale = 1 }});
+    try testing.expect(try blockFp8(&g, &b, x, ctx, ctx.fp8.?) == null);
+    const ours = try w8a8.agreement(fused, want, g.s);
+    const theirs = try w8a8.agreement(chain, want, g.s);
+    std.debug.print("[moss-image] FP8 block against bf16: fused cos={d:.7} rms={d:.5}, chain cos={d:.7} rms={d:.5}\n", .{ ours.cos, ours.rms_ratio, theirs.cos, theirs.rms_ratio });
+    try testing.expect(ours.cos < 0.999999 and 1 - ours.cos <= (1 - theirs.cos) * 1.05);
+    try testing.expectApproxEqAbs(theirs.rms_ratio, ours.rms_ratio, 0.002);
+}
+
 // Bar: the text encoder's hidden rows bit-equal to the legacy trunk's on the tiny pack, recorded in
 // `fixtures/text_encoder.tape`.
 test "MOSS-Image: the text encoder's served trunk is bit-equal to the engine's own trunk" {
@@ -1187,7 +1291,7 @@ test "MOSS-Image: the text encoder's served trunk is bit-equal to the engine's o
     }
     var pbuf: [512]u8 = undefined;
     const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
-    const eng = try Engine.loadOn(io, a, dir, mlx.mlx_default_gpu_stream_new());
+    const eng = try Engine.loadOn(io, a, dir, mlx.mlx_default_gpu_stream_new(), false);
     defer eng.deinit();
     const h = try eng.encodePrompt("a red cat on a chair");
     defer _ = mlx.mlx_array_free(h);

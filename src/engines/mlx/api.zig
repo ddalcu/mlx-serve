@@ -31,6 +31,7 @@ pub const table: host.Api = .{
     .submit = submit,
     .complete = complete,
     .cancel = cancel,
+    .cancel_at_stop = cancelAtStop,
     .ensure_loaded = ensureLoaded,
     .release = scheduler.release,
     .release_status = scheduler.releaseStatus,
@@ -120,6 +121,11 @@ fn complete(sch: *Scheduler, slot: *Slot) void {
 }
 
 fn cancel(slot: *Slot) void {
+    slot.cancel();
+}
+
+fn cancelAtStop(slot: *Slot) void {
+    slot.stop_matched.store(true, .release);
     slot.cancel();
 }
 
@@ -220,7 +226,7 @@ fn facts(lm: *const LoadedModel, out: *host.Facts) void {
         .has_mtp = lm.mtp != null,
         .has_transformer = lm.transformer != null,
         .module_owned = if (lm.transformer) |t| t.ownsModuleDecodeState() else false,
-        .images = if (lm.vision_encoder) |ve| ve.supportsImages() else false,
+        .images = if (lm.vision_encoder) |ve| ve.supportsImages() else if (lm.engine) |e| e.caps().images else false,
         .audio = if (lm.vision_encoder) |ve| ve.supportsAudio() else false,
         // Transcription: Qwen3-ASR's tower, or a speech model's own (its card's ASR recipe, `handleTranscriptions`).
         .hears = if (lm.vision_encoder) |ve| ve.qwen_audio != null or (ve.supportsAudio() and (lm.config.?.speech() != null or lm.config.?.isNemoSpeech())) else false,

@@ -68,7 +68,7 @@ pub fn sidecarUse(served: bool, plugin_takes_sidecar: bool, native_stages: u32) 
 
 /// Should a cold load bring up the checkpoint's vision tower?
 pub fn coldLoadVision(has_vision: bool) bool {
-    return has_vision and !scheduler_mod.no_vision_global;
+    return has_vision and !scheduler_mod.globals().no_vision;
 }
 
 // ── tests ──
@@ -110,10 +110,10 @@ test "sidecarUse: a served model that drafts natively is not reported as losing 
 }
 
 test "coldLoadVision honors the process-wide vision opt-out" {
-    scheduler_mod.no_vision_global = false;
+    scheduler_mod.globals().no_vision = false;
     try std.testing.expect(coldLoadVision(true));
     try std.testing.expect(!coldLoadVision(false));
-    scheduler_mod.no_vision_global = true;
-    defer scheduler_mod.no_vision_global = false;
+    scheduler_mod.globals().no_vision = true;
+    defer scheduler_mod.globals().no_vision = false;
     try std.testing.expect(!coldLoadVision(true));
 }

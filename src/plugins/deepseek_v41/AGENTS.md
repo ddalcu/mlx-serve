@@ -11,13 +11,12 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - `config.zig`: claims + V4.1 fields on top of `../deepseek_v4/config.zig`; `bill.zig`: compressed caches per
   token, attended keys, `dsv41_mod.prefillBytes`; a streamed bank's budget (`streamBudget`).
 - `media.zig`: decode, the release's processor (`vision.preprocess`), tower, placeholder run.
-- `deepseek_v41.zig` (model), `engram.zig`, `vision.zig`. The legacy seam is deleted: a pack the plugin declines is
-  refused by name (`load/init.zig`).
+- `deepseek_v41.zig` (model), `engram.zig`, `vision.zig`. 
 - `streamed_test.zig`: the trunk with its experts streamed from the pack (`stream_experts`) bit-equal to the in-memory banks.
 - `ablation.zig`: per-slot directional ablation (`Caps.ablation`, `Forward.ablation`) armed on the slot's `State` so
   every pass that writes the residual stream ablates, DSpark rounds and batched passes included; `MLX_SERVE_DIAG=dsv41-tap-dir=<dir>`
   arms the calibration tap (f32 `[layers + 1, rows, dim]` npy plus a `.json` sidecar apiece, dir 0700, files 0600).
-- `fixtures/`: proof tapes recorded from the legacy forward (`fixtures/MANIFEST.md`).
+- `fixtures/`: proof tapes (`fixtures/MANIFEST.md`).
 - `contract.zig`: kernel contract registrations of `kernels/*.metal`.
 - `decode/`: the fused decode kernels (`kernels/dec_*.metal`, one file a stage) a step or verify of up to `max_rows`
   rows runs through `blockFused`; `decode/fixture.zig` builds release-shape layers on random weights for their
@@ -48,8 +47,10 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   live slots in `parked`; decode and DSpark rounds batch through `extendBatched` (window, compressor and indexer per
   state, the rest over the batch on a NAX GPU: `dec_batch`) and `dsparkDraftBatched`. Each State owns its pending capture.
 - `ablation`: a request's `Forward.ablation` is armed on the slot's state (`stateArm`) and freed with it; embedding,
-  attention, FFN/MoE, Engram value and rewind replays ablate, DSpark rounds included. Pair/tensor splits refuse it;
-  a snapshot keeps its ablation and key and resumes that variant; an unkeyed ablation never continues rows.
+  attention, FFN/MoE, Engram value, rewind replays and DSpark rounds ablate; a tensor split arms every rank (`tpArm`)
+  and ablates after `tpSum`, a layer pair refuses; a snapshot resumes its variant, an unkeyed one never continues rows,
+  and a `shared` slot's rows count as plain: it continues plain state, and plain requests continue its own.
+- `engramGateAbl` fuses one unit row, read and written; a layered or Engram-less ablation runs the op chain (`abl.oneRowAt`).
 - `prefix_cache` for unpaired instances whose bank holds every expert; a streaming bank (fewer prompt or decode slot
   rows than `num_experts`, `bankStreams`) and a Thunderbolt pair keep legacy resume.
   Snapshots retain every buffer and restore whole only at their own position; the engine owns finished history. Pairs
@@ -72,6 +73,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   (distributed.zig `TpLive`, cleared by any other message), never a step a header carries (snapshot, verify, all rows).
 - Under `tp` the worker knows a state by the gen rank 0 gave it: every state rank 0 drops must reach `tpFree`, or the
   worker keeps it; a step on another state (`st != &dec_state`) is refused.
+- Under `tp` a path that hands a step over takes `errdefer tpStranded`: a failure past it leaves the other ranks in a
+  sum, and the next header's send would never return.
 - Under `tp` every aux snapshot rank 0 takes, restores, clones or frees reaches the worker by id (`tpSnap`); one taken
   outside a step (`armPrompt`) goes as `.capture` with rank 0's position, closing the worker's open verify first. The
   ranks' caches are equal (`tpStream`), so the SSD tier writes rank 0's and a disk import sends its tensors (`tpLoad`).
@@ -80,15 +83,15 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - Thinking default ON; effort vocabulary `dsv41`; DSML tools on OUR byte-pinned template.
 - Metal only: a CPU host stream loads on this thread's GPU stream; no GPU = refused by name.
 
-## P8 debt (`engines/mlx/plugin/intree.zig`, section deepseek)
+## ABI debt (`engines/mlx/plugin/intree.zig`, section deepseek)
 - Weights from the driver's map (`intree.takeWeights`; the tower stays in the engine's map, whose encoder hands the
   rows to `Forward.media`).
 - DSpark rounds, the policy's confidence (`ds_want_conf`) and `ds_block` reach the module through `intree.dsv41`
-  (rounds proven equal to the legacy shell's, greedy and seeded: `../deepseek_v4/served_test.zig`); a group round's
+  (proof, greedy and seeded: `../deepseek_v4/served_test.zig`); a group round's
   slot states through `intree.dsv41States`. ABI needed: V4's list plus the copy-step drafts, the policy's per-round
   confidence, and a round over several slots.
 
-## Rules (moved from root AGENTS.md)
+## Rules
 - V4.1 images: every span position carries `image_token_id` (without the request's rows that id is TEXT, as in the
   reference); the module splices the rows itself; image rows route by `gate.bias_vl` and get no Engram write
   (`Hash.DEAD`).
@@ -178,7 +181,7 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 - `conformanceFixture`: `fixture.v41Files` (the `tests/dump_dsv41_fixtures.py` pipe layout, 8 layers, no Engram or
   DSpark). Parse fixtures: `src/fixtures/model-configs/deepseek_v41-*.json` (configs of the two packs above).
 
-## The row from the root architecture table
+## Model facts
 
 DeepSeek-V4/V4.1 Flash, 1M ctx. Spec off but DSpark; V4 single-flight, V4.1 batches decode and DSpark rounds across slots; DSML tools, OUR byte-pinned templates. V4:
 prefix cache OFF, 0731+, our layout. V4.1: MLX packs, DSpark ON, unpaired auxiliary snapshots keyed on

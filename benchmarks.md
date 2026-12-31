@@ -9,25 +9,25 @@
 
 ## Decode tok/s by release — Apple M4 Max 128 GB
 
-| Model | 26.10.2 | 26.10.3 | 26.11.2 | 26.11.3 | 26.11.4 | 26.12.3 | speedup |
+| Model | 26.10.3 | 26.11.2 | 26.11.3 | 26.11.4 | 26.12.3 | 27.1.1 | speedup |
 |---|---|---|---|---|---|---|---|
-| Gemma 4 E4B 4b | 129 | 127 pld | 129 pld | 129 pld | 128 pld | 130 pld | +1% |
-| Gemma 4 26B-A4B 4b | · | 128 pld | · | 128 pld | 128 pld | 128 pld | 0% |
-| Qwen3.6 35B-A3B 4b (MTP) | · | 239 mtp | · | 236 mtp | · | 235 mtp | -2% |
-| Qwen3.8 27B 4b (ddalcu) | 109 dflash | 106 dflash | · | 103 dflash | · | · | -6% |
-| Qwen3.8 Flash-Next iQ-MLX 4.7bpw | · | · | 89 mtp | 88 mtp | 86 mtp | · | -3% |
+| Gemma 4 E4B 4b | 127 pld | 129 pld | 129 pld | 128 pld | 130 pld | 129 pld | +2% |
+| Gemma 4 26B-A4B 4b | 128 pld | · | 128 pld | 128 pld | 128 pld | 129 pld | +1% |
+| Qwen3.6 35B-A3B 4b (MTP) | 239 mtp | · | 236 mtp | · | 235 mtp | 247 mtp | +3% |
+| Qwen3.8 27B 4b (ddalcu) | 106 dflash | · | 103 dflash | · | · | 118 splash | +11% |
+| Qwen3.8 Flash-Next iQ-MLX 4.7bpw | · | 89 mtp | 88 mtp | 86 mtp | · | · | -3% |
 
 ## Decode tok/s by release — Apple M5 Ultra 80c 256 GB
 
-| Model | llmprobe date (ET) | Ref. decode tok/s | Ref. prefill tok/s | 26.11.1 | 26.11.2 | 26.11.3 | 26.11.4 | 26.12.2 | 26.12.3 |
+| Model | llmprobe date (ET) | Ref. decode tok/s | Ref. prefill tok/s | 26.11.2 | 26.11.3 | 26.11.4 | 26.12.2 | 26.12.3 | 27.1.1 |
 |---|---|---:|---:|---|---|---|---|---|---|
-| Gemma 4 E4B 4b | 2026-12-12 | 196.0 | 9,605 | 200 pld | 199 pld | 197 pld | 197 pld | 199 pld | 196 pld |
-| Gemma 4 26B-A4B 4b | 2026-12-12 | 184.7 | 8,810 | 184 pld | 189 pld | 184 pld | 186 pld | 188 pld | 185 pld |
-| Qwen3.6 35B-A3B 4b (MTP) | 2026-12-12 | 404.7 | 10,760 | 421 mtp | 439 mtp | 439 mtp | 436 mtp | 457 mtp | 405 mtp |
-| Qwen4 35B-A3B 8b (MTP) | 2026-12-12 | 259.0 | 10,863 | · | · | · | · | 236 mtp | 259 mtp |
-| Qwen4 35B-A3B oQ4e (MTP) | 2026-12-12 | 258.4 | 11,362 | · | · | · | · | 240 mtp | 258 mtp |
-| Qwen3.8 27B 4b (ddalcu) | 2026-12-12 | 267.6 | 2,466 | 243 dflash | 243 dflash | 244 dflash | 250 dflash | 252 dflash | 268 dflash |
-| Qwen3.8 Flash-Next iQ-MLX 4.7bpw | 2026-12-12 | 167.6 | 5,794 | 180 mtp | 168 mtp | 168 mtp | 164 mtp | 155 mtp | 168 mtp |
+| Gemma 4 E4B 4b | 2026-12-12 | 196.0 | 9,605 | 199 pld | 197 pld | 197 pld | 199 pld | 196 pld | 199 pld |
+| Gemma 4 26B-A4B 4b | 2026-12-12 | 184.7 | 8,810 | 189 pld | 184 pld | 186 pld | 188 pld | 185 pld | 190 pld |
+| Qwen3.6 35B-A3B 4b (MTP) | 2026-12-12 | 404.7 | 10,760 | 439 mtp | 439 mtp | 436 mtp | 457 mtp | 405 mtp | 429 mtp |
+| Qwen4 35B-A3B 8b (MTP) | 2026-12-12 | 259.0 | 10,863 | · | · | · | 236 mtp | 259 mtp | 282 mtp |
+| Qwen4 35B-A3B oQ4e (MTP) | 2026-12-12 | 258.4 | 11,362 | · | · | · | 240 mtp | 258 mtp | 309 mtp |
+| Qwen3.8 27B 4b (ddalcu) | 2026-12-12 | 267.6 | 2,466 | 243 dflash | 244 dflash | 250 dflash | 252 dflash | 268 dflash | 283 splash |
+| Qwen3.8 Flash-Next iQ-MLX 4.7bpw | 2026-12-12 | 167.6 | 5,794 | 168 mtp | 168 mtp | 164 mtp | 155 mtp | 168 mtp | 171 mtp |
 | Bonsai 2 27B 2b | 2026-10-07 | 90.8 | 1,741 | · | · | · | · | · | · |
 | DeepSeek V4.1 Flash 1017 iQ-MLX 3.0bpw | 2026-11-28 | 98.5 | 4,060 | · | · | · | · | · | · |
 | Gemma 3 12B 4b | 2026-10-25 | 114.1 | 3,800 | · | · | · | · | · | · |

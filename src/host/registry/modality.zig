@@ -17,6 +17,8 @@ pub const Modality = enum {
     /// Speaker diarization (Nemotron 3 Diarization): no route of its own, the
     /// speakers of a `diarized_json` transcription.
     diarization,
+    /// Speech-driven facial and head motion (`/v1/audio/motion`).
+    motion,
 
     pub fn capability(self: Modality) []const u8 {
         return switch (self) {
@@ -26,6 +28,7 @@ pub const Modality = enum {
             .mesh => "3d",
             .decision => "decisions",
             .diarization => "diarization",
+            .motion => "motion",
         };
     }
 
@@ -40,6 +43,7 @@ pub const Modality = enum {
             .mesh => "hunyuan3d_2_1",
             .decision => "d1",
             .diarization => "nemotron_diarization",
+            .motion => "stella_gnm_motion",
         };
     }
 };

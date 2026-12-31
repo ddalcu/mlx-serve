@@ -1,83 +1,73 @@
-== speech 0 222 f4f4fd78dfbc8ae43fc66a58dd941794410cc1b5cce327f31da94a333322529e
+== speech 0 190 84dbc9d0dfd17b5efd2dbe32d4e0d74a281a8f855923169c463de08b870227af
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 97
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a music generator; POST /v1/audio/music-generations"}}
-== speech 1 222 f4f4fd78dfbc8ae43fc66a58dd941794410cc1b5cce327f31da94a333322529e
+== speech 1 190 84dbc9d0dfd17b5efd2dbe32d4e0d74a281a8f855923169c463de08b870227af
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 97
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a music generator; POST /v1/audio/music-generations"}}
-== speech 2 222 f4f4fd78dfbc8ae43fc66a58dd941794410cc1b5cce327f31da94a333322529e
+== speech 2 190 84dbc9d0dfd17b5efd2dbe32d4e0d74a281a8f855923169c463de08b870227af
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 97
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a music generator; POST /v1/audio/music-generations"}}
-== speech 3 222 f4f4fd78dfbc8ae43fc66a58dd941794410cc1b5cce327f31da94a333322529e
+== speech 3 190 84dbc9d0dfd17b5efd2dbe32d4e0d74a281a8f855923169c463de08b870227af
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 97
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a music generator; POST /v1/audio/music-generations"}}
-== music 0 20642 97b49db79da3c22227b298d5cdbda6af9cafc6e75ebe47f3ef67a95f482644ba
-== music 1 28184 d1168604e8e9fe070a02d3749f4507855ee163f551cc3c6a5afb0cb968fb41d6
-== music 2 196 ad086416f060ead7d264aa75bccdfb19d0c4ea58b1e362d2619b10bc986f01c4
+== music 0 20610 90d8f644fc8b7389e859b5bc7fc3138f0535b2bdab69e6c82930829cea51319b
+== music 1 28152 c945481de48e731e9f9ae98134cba9ac926a314cd0a880ecc67444bed75f87c1
+== music 2 164 232daf68042dbfc7bbadc0de82b587c5b6daea2b801538991a6a29febaefb2c2
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 71
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"missing 'prompt' (style/genre/mood description)"}}
-== music 3 223 2f91585ff390e60ade8237b11693857647e1fa7cdbca70df98d0f95f98a0d88a
+== music 3 191 fa09a6bbc863f7ec95d64b4ed98e72b1f5f3426d0372450f3f4716a843519aef
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 98
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"'instrumental' is true but 'lyrics' is non-empty — send one or the other"}}
-== sound 0 222 f4f4fd78dfbc8ae43fc66a58dd941794410cc1b5cce327f31da94a333322529e
+== sound 0 190 84dbc9d0dfd17b5efd2dbe32d4e0d74a281a8f855923169c463de08b870227af
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 97
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a music generator; POST /v1/audio/music-generations"}}
-== sound 1 222 f4f4fd78dfbc8ae43fc66a58dd941794410cc1b5cce327f31da94a333322529e
+== sound 1 190 84dbc9d0dfd17b5efd2dbe32d4e0d74a281a8f855923169c463de08b870227af
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 97
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a music generator; POST /v1/audio/music-generations"}}
-== sound 2 222 f4f4fd78dfbc8ae43fc66a58dd941794410cc1b5cce327f31da94a333322529e
+== sound 2 190 84dbc9d0dfd17b5efd2dbe32d4e0d74a281a8f855923169c463de08b870227af
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 97
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a music generator; POST /v1/audio/music-generations"}}
-== sound 3 222 f4f4fd78dfbc8ae43fc66a58dd941794410cc1b5cce327f31da94a333322529e
+== sound 3 190 84dbc9d0dfd17b5efd2dbe32d4e0d74a281a8f855923169c463de08b870227af
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 97
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"loaded audio model is a music generator; POST /v1/audio/music-generations"}}
 == row 697 55a5ccfc103256a0a5d5e6f1de894e1957efdaf804c9d4f0b1c3f4a7b448bb11

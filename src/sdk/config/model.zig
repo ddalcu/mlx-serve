@@ -11,6 +11,8 @@ const abi = @import("../../abi/plugin.zig");
 const mlx_gguf = @import("../quant/gguf/claim.zig");
 const glm_adapt = @import("../../engines/mlx/load/glm_adapt.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
+const fractional_q4 = @import("../quant/fractional_q4.zig");
+const quant_config = @import("quantization_config.zig");
 const model_discovery = @import("../../host/registry/discovery.zig");
 const model_settings = @import("../../host/registry/model_settings.zig");
 const tokenizer_mod = @import("../tokenizer/tokenizer.zig");
@@ -94,13 +96,35 @@ pub fn parsePoolingSidecar(content: []const u8) !?PoolingMode {
     return null;
 }
 
+/// `<org>/<repo>` for a Hugging Face hub-cache snapshot (`…/models--<org>--<repo>/snapshots/<40-hex commit>`), else
+/// null: the folder's own name there is the commit, which names no model.
+pub fn hubCacheRepoId(buf: []u8, path: []const u8) ?[]const u8 {
+    const commit = std.fs.path.basename(path);
+    if (commit.len != 40) return null;
+    for (commit) |c| if (!std.ascii.isHex(c)) return null;
+    const snapshots = std.fs.path.dirname(path) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(snapshots), "snapshots")) return null;
+    const repo_dir = std.fs.path.basename(std.fs.path.dirname(snapshots) orelse return null);
+    const prefix = "models--";
+    if (!std.mem.startsWith(u8, repo_dir, prefix) or repo_dir.len == prefix.len) return null;
+    const name = repo_dir[prefix.len..];
+    if (name.len > buf.len) return null;
+    @memcpy(buf[0..name.len], name);
+    const sep = std.mem.indexOf(u8, name, "--") orelse return buf[0..name.len];
+    buf[sep] = '/';
+    @memmove(buf[sep + 1 .. name.len - 1], name[sep + 2 ..]);
+    return buf[0 .. name.len - 1];
+}
+
 /// Known-family pooling fallback for checkpoints that ship neither an explicit
 /// `pooling_mode` nor the ST sidecar (the mlx-community conversions strip it).
 /// Gated on the arch so a directory name can never flip an unrelated model:
 /// qwen3* named *embedding* → last-token (Qwen3-Embedding's contract), BERT
 /// bge-/mxbai-embed → CLS (their model cards' contract). Everything else null
-/// → the mean default.
-pub fn poolingFromDirName(dir_basename: []const u8, model_type: []const u8) ?PoolingMode {
+/// → the mean default. The name is the folder's, or the repo's for a hub-cache snapshot.
+pub fn poolingFromDirName(model_dir: []const u8, model_type: []const u8) ?PoolingMode {
+    var id_buf: [256]u8 = undefined;
+    const dir_basename = std.fs.path.basename(hubCacheRepoId(&id_buf, model_dir) orelse model_dir);
     var lower_buf: [256]u8 = undefined;
     if (dir_basename.len > lower_buf.len) return null;
     const lower = std.ascii.lowerString(&lower_buf, dir_basename);
@@ -120,20 +144,7 @@ pub const Qwen4NormConvention = enum { delta, folded };
 
 pub const Llama3Rope = @import("../blocks/rope/rope.zig").Llama3Rope;
 
-/// `thinker_config.audio_config` of a Qwen3-ASR pack (mlx-audio's `AudioEncoderConfig`).
-pub const QwenAudioConfig = struct {
-    d_model: u32 = 1024,
-    layers: u32 = 24,
-    heads: u32 = 16,
-    ffn: u32 = 4096,
-    mel_bins: u32 = 128,
-    downsample: u32 = 480,
-    /// Half a conv chunk in mel frames.
-    n_window: u32 = 50,
-    /// Attention window in mel frames.
-    n_window_infer: u32 = 800,
-    output_dim: u32 = 2048,
-};
+pub const QwenAudioConfig = @import("qwen_audio.zig").QwenAudioConfig;
 
 /// Qwen3-ForcedAligner: the trunk's head classifies each `<timestamp>` row
 /// into steps of `step_ms` (src/plugins/qwen3_asr/forced_align.zig).
@@ -309,6 +320,8 @@ pub const ModelConfig = struct {
     dist_dsv41: ?@import("../../plugins/deepseek_v41/deepseek_v41.zig").Pair = null,
     /// Tensor-parallel rank: its slice of each MoE expert (`applyShard`).
     dist_shard: ?distributed.Shard = null,
+    /// Negotiated rank-zero plugin limit. Zero keeps the worker's single shared cache.
+    dist_tensor_slots: ?u32 = null,
     partial_rotary_factor: f32 = 1.0,
     attn_output_gate: bool = false,
 
@@ -534,8 +547,13 @@ pub const ModelConfig = struct {
     lm_head_mxfp8_override: ?bool = null,
     /// The model's `ane` setting: serve it on the Neural Engine; null follows `--ane`.
     ane_override: ?bool = null,
+    /// The model's `engine` setting for Splash: `true` forces Splash, `false` disables it; null follows `--no-splash`.
+    splash_override: ?bool = null,
     /// The model's `stream_experts` setting: its routed experts read from the pack into slot rows; null = resident.
     stream_experts_override: ?@import("../weights/streamed.zig").Setting = null,
+    /// The model's `prefix_cache_mem` setting in bytes; null = `--prefix-cache-mem`. `followCacheSettings` moves it on a
+    /// loaded model, on the inference thread.
+    prefix_cache_mem_override: ?u64 = null,
     /// Dense context K/V a loaded DFlash drafter keeps per trunk token, per request. Stamped at load.
     drafter_ctx_bytes_per_token: u64 = 0,
     /// `drafter` setting: null or "auto" = the in-dir probe, "off", or a path. Owned.
@@ -1088,6 +1106,12 @@ pub const ModelConfig = struct {
         return self.has_hybrid_layers or self.full_attention_interval > 0;
     }
 
+    /// Meta's packed INT4 (the plugin names it): the load repacks it into affine triples.
+    pub fn packedQ4(self: *const ModelConfig) bool {
+        const b = self.plugin orelse return false;
+        return std.mem.eql(u8, b.parsed.weights.quant_layout.slice(), fractional_q4.method);
+    }
+
     /// Sliding layers cache a bounded ring of rows, as mlx-lm's `RotatingKVCache`, not every token:
     /// the plugin declares it (`CacheFacts.sliding_ring`).
     pub fn slidingRing(self: *const ModelConfig) bool {
@@ -1379,7 +1403,7 @@ pub const ModelConfig = struct {
 
     /// Whether this model serves /v1/embeddings meaningfully: encoder-only
     /// (BERT, EmbeddingGemma) or a decoder with a declared pooling contract
-    /// (Qwen3-Embedding). Drives capability advertising, never dispatch.
+    /// (Qwen3-Embedding). Such a model is listed as embeddings only and refuses text generation.
     pub fn hasEmbeddingCapability(self: *const ModelConfig) bool {
         return self.is_encoder_only or self.pooling_mode != null;
     }
@@ -1870,7 +1894,7 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         } else |_| {}
     }
     if (config.pooling_mode == null) {
-        if (poolingFromDirName(std.fs.path.basename(model_dir), config.model_type)) |m| {
+        if (poolingFromDirName(model_dir, config.model_type)) |m| {
             config.pooling_mode = m;
             log.info("[embed] pooling inferred from checkpoint name: {s}\n", .{@tagName(m)});
         }
@@ -2752,6 +2776,10 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         config.quant_group_size = 16;
         config.quant_mode = .nvfp4;
     }
+    if (quant_config.packedQ4(outer)) {
+        config.quant_bits = 4;
+        config.quant_group_size = fractional_q4.group_size;
+    }
 
     // EOS tokens
     if (jsonField(root, "eos_token_id")) |v| {
@@ -2865,6 +2893,12 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
     if (jsonField(root, "image_token_index")) |v| {
         if (v == .integer and config.image_token_id == 0) config.image_token_id = try jsonU32(v);
     }
+    // Raw Mistral `params.json` keeps it in the tower's block.
+    if (jsonField(root, "vision_encoder")) |ve| if (ve == .object and config.image_token_id == 0) {
+        if (jsonField(ve.object, "image_token_id")) |v| if (v == .integer) {
+            config.image_token_id = try jsonU32(v);
+        };
+    };
     if (jsonField(root, "boi_token_id")) |v| {
         if (v == .integer) config.boi_token_id = try jsonU32(v);
     }
@@ -4938,7 +4972,10 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     const keep_f16 = config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
     const plugin_dist = plugin_config.hasDist(config);
     const shard_experts = config.dist_shard != null and !plugin_dist and !config.modelopt and config.dist_span == null and config.dist_dsv41 == null;
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt, .shard_experts = shard_experts });
+    // Scope MTP skipping to non-ModelOpt Qwen4: other families load configured stages unconditionally, and ModelOpt
+    // packs can reload MTP expert banks independently of the safetensors key filter.
+    const skip_mtp = config.isQwen4() and config.mtp_override == false and !config.modelopt;
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .skip_mtp = skip_mtp, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt, .shard_experts = shard_experts });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
     // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering,
@@ -4947,6 +4984,7 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     if (config.dist_dsv41) |p| try retainPart(&weights, Dsv41Keep{ .pair = p });
     if (config.dist_shard) |sh| if (!plugin_dist and sh.rank != 0) try retainPart(&weights, TensorWorker{ .stages = sh.stages });
     if (config.modelopt) try modelopt_pack.adapt(&weights, model_dir, if (config.dist_span) |sp| sp.total else config.num_hidden_layers, config.swiglu_limit > 0.0, config.dist_span, config.dist_shard);
+    if (config.packedQ4()) try fractional_q4.adapt(&weights);
     if (config.dist_shard) |sh| if (!plugin_dist) try shardExperts(&weights, sh, config.modelopt);
     if (config.isDsv41() and !(if (config.dist_dsv41) |p| p.worker else false)) try loadDsv41Residents(io, allocator, &weights, model_dir);
     if (config.isQwen4()) {
@@ -8882,6 +8920,26 @@ test "pooling: known-family directory-name fallback" {
     try testing.expectEqual(@as(?PoolingMode, null), poolingFromDirName("embeddinggemma-300m-8bit", "gemma3_text"));
 }
 
+test "pooling: a loaded hub-cache snapshot is named by its repo, not its commit" {
+    const io = std.testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const snap = "models--mlx-community--Qwen3-Embedding-0.6B-4bit-DWQ/snapshots/0123456789abcdef0123456789abcdef01234567";
+    try tmp.dir.createDirPath(io, snap);
+    try tmp.dir.writeFile(io, .{ .sub_path = snap ++ "/config.json", .data =
+        \\{"model_type":"qwen3","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":8,"num_key_value_heads":8,
+        \\ "head_dim":8,"intermediate_size":128,"vocab_size":256,"max_position_embeddings":1024,"rms_norm_eps":1e-6,
+        \\ "rope_theta":1000000.0,"hidden_act":"silu"}
+    });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(testing.allocator, &.{ root, snap });
+    defer testing.allocator.free(path);
+    var config = try parseConfig(io, testing.allocator, path);
+    defer config.deinit(testing.allocator);
+    try testing.expectEqual(@as(?PoolingMode, .last_token), config.pooling_mode);
+}
+
 test "pooling: effectivePooling defaults to mean; encoder capability unions" {
     var config = ModelConfig{};
     try testing.expectEqual(PoolingMode.mean, config.effectivePooling());
@@ -10358,6 +10416,13 @@ test "parseConfigWith: raw Mistral 5 params.json without model_type hands off to
     try std.testing.expect(cfg.plugin != null);
 }
 
+test "parseConfigFromJson: the image token of a raw Mistral params.json, whose tower block names it" {
+    const a = std.testing.allocator;
+    var cfg = try parseConfigFromJson(a, "{\"dim\":3072,\"vocab_size\":262144,\"hybrid_layer_pattern\":\"M-\",\"gdp\":{},\"vision_encoder\":{\"image_token_id\":10}}");
+    defer cfg.deinit(a);
+    try std.testing.expectEqual(@as(u32, 10), cfg.image_token_id);
+}
+
 fn writeRankWeight(dir: std.Io.Dir, file: []const u8, comptime name: []const u8, cut: bool) !void {
     const key = "language_model." ++ name;
     const header: []const u8 = if (cut)
@@ -10464,5 +10529,77 @@ test "loadSafetensorsFile: dist-cut metadata and bytes match on cached and nocac
         const data = mlx.mlx_array_data_float32(arr) orelse return error.NoData;
         try testing.expectEqualSlices(u8, std.mem.asBytes(&[_]f32{ 3, 4 }), std.mem.sliceAsBytes(data[0..2]));
         try testing.expectError(error.InvalidTensorCut, loadSafetensorsFile(a, &w, bad, s, opts));
+    }
+}
+
+test "dist-cut --out loads only as the requested tensor rank without slicing twice" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try tmp.dir.createDirPathOpen(io, "src", .{});
+    defer src.close(io);
+    const name = "layers.0.ffn.experts.w2.weight";
+    try writeRankWeight(src, "model.safetensors", name, false);
+    const path = try tmp.dir.realPathFileAlloc(io, "src", a);
+    defer a.free(path);
+    const dst = try std.mem.concat(a, u8, &.{ path, "-rank1" });
+    defer a.free(dst);
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    try @import("../weights/dist_cut.zig").runWithWriter(io, a, &.{ path, "--out", dst, "--rank", "1", "--size", "2" }, &out.writer);
+
+    var cfg: ModelConfig = .{ .model_type = "deepseek_v41", .dist_shard = .{ .rank = 1, .size = 2 } };
+    var w = try loadModelWeights(io, a, dst, &cfg, false);
+    defer w.deinit();
+    const arr = w.get(name) orelse return error.MissingWeight;
+    try testing.expectEqualSlices(c_int, &.{ 1, 2 }, mlx.getShape(arr));
+    try mlx.check(mlx.mlx_array_eval(arr));
+    try testing.expectEqualSlices(f32, &.{ 3, 4 }, (mlx.mlx_array_data_float32(arr) orelse return error.NoData)[0..2]);
+    cfg.dist_shard.?.rank = 0;
+    try testing.expectError(error.DistTensorPartMismatch, loadModelWeights(io, a, dst, &cfg, false));
+}
+
+test "loadModelWeights skips embedded MTP weights only for non-ModelOpt Qwen4 with mtp_override false" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const header = "{\"model.embed_tokens.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"language_model.model.mtp.fc_hidden.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}";
+    var shard_buf: [8 + header.len + 8]u8 = @splat(0);
+    std.mem.writeInt(u64, shard_buf[0..8], header.len, .little);
+    @memcpy(shard_buf[8..][0..header.len], header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &shard_buf });
+    // Same index for every arm proves false skips opening the corrupt MTP-only shard while null/true attempt it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mtp-only.safetensors", .data = "NOT-SAFETENSORS" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.embed_tokens.weight\":\"model.safetensors\",\"language_model.model.mtp.fc_hidden.weight\":\"model.safetensors\",\"mtp_norm.weight\":\"mtp-only.safetensors\"}}",
+    });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var off_cfg = ModelConfig{ .model_type = "qwen4_exp", .qwen4_norm_convention = .folded, .mtp_override = false };
+    var w_off = try loadModelWeights(io, a, dir_path, &off_cfg, false);
+    defer w_off.deinit();
+    try testing.expect(w_off.get("model.embed_tokens.weight") != null);
+    try testing.expect(w_off.get("language_model.model.mtp.fc_hidden.weight") == null);
+    try testing.expect(w_off.get("mtp_norm.weight") == null);
+
+    // Null (DFlash2 fallback without --no-mtp) and explicit true both attempt to open the MTP-only shard.
+    for ([_]?bool{ null, true }) |ov| {
+        var cfg = ModelConfig{ .model_type = "qwen4_exp", .qwen4_norm_convention = .folded, .mtp_override = ov };
+        try testing.expectError(error.MlxError, loadModelWeights(io, a, dir_path, &cfg, false));
+        try testing.expect(mlx.takeErrorIf("[load_safetensors]"));
+    }
+    // Non-Qwen4 and ModelOpt retain MTP keys even when mtp_override is false.
+    for ([_]ModelConfig{
+        .{ .mtp_override = false },
+        .{ .model_type = "qwen4_exp", .qwen4_norm_convention = .folded, .modelopt = true, .mtp_override = false },
+    }) |base| {
+        var cfg = base;
+        try testing.expectError(error.MlxError, loadModelWeights(io, a, dir_path, &cfg, false));
+        try testing.expect(mlx.takeErrorIf("[load_safetensors]"));
     }
 }

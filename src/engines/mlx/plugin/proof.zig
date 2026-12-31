@@ -374,6 +374,14 @@ test "plugin load: a table that keeps none of the pack's tensors reads its own, 
         }
         fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
             lent = ctx.weights != null;
+            if (ctx.weights) |src| {
+                if (src.tensor("model.norm.weight").ctx != null) return null;
+                var own = model.loadWeightsFile(testing.allocator, ctx.model_dir.slice(), "model.safetensors") catch return null;
+                defer own.deinit();
+                var local = ctx.*;
+                local.weights = &own.source();
+                return llama.table.load(&local, out);
+            }
             out.* = abi.Verdict.refuse(.failed, "the fixture reads only its load context");
             return null;
         }
@@ -395,6 +403,19 @@ test "plugin load: a table that keeps none of the pack's tensors reads its own, 
     defer b.cfg.plugin.?.table = llama_table;
     try testing.expectError(error.PluginLoadFailed, driver.load(io, testing.allocator, &b.cfg, b.dir, fixture.stream()));
     try testing.expectEqual(@as(?bool, false), T.lent);
+
+    // A tensor worker still scans the pack, with or without a shard index.
+    b.cfg.dist_shard = .{ .rank = 1, .size = 2 };
+    const dist: abi.DistOps = .{ .rank = 1, .world_size = 2, .all_sum = undefined, .all_gather = undefined };
+    for ([_]bool{ true, false }) |indexed| {
+        if (!indexed) try b.tmp.dir.deleteFile(io, "model.safetensors.index.json");
+        var worker = try driver.loadWithDist(io, testing.allocator, &b.cfg, b.dir, mlx.mlx_default_cpu_stream_new(), &dist);
+        defer worker.deinit();
+        try mlx.checkError();
+        try testing.expectEqual(@as(?bool, true), T.lent);
+    }
+    try b.tmp.dir.deleteFile(io, "model.safetensors");
+    try testing.expectError(error.NoWeightFiles, model.loadModelWeights(io, testing.allocator, b.dir, &b.cfg, false));
 }
 
 test "plugin driver: a load is handed the kind of the stream it loads on (LoadCtx.stream_kind), GPU and CPU" {
@@ -441,8 +462,10 @@ test "plugin driver: a load is handed the kind of the stream it loads on (LoadCt
 test "plugin cache: a module-owned state's resume point and resident bytes come from the table" {
     const T = struct {
         var media_seen = false;
+        var asked: u32 = 0;
         fn resumeAt(_: *anyopaque, _: u32, prompt: abi.Span(u32), media: abi.Array) callconv(.c) u64 {
             media_seen = media.ctx != null;
+            asked += 1;
             return prompt.len; // all of it: the engine keeps the last token to forward
         }
         fn bytes(_: *anyopaque) callconv(.c) u64 {
@@ -461,10 +484,12 @@ test "plugin cache: a module-owned state's resume point and resident bytes come 
     const prompt = [_]u32{ 4, 8, 15, 16 };
     var ctx: ForwardCtx = undefined;
     ctx.plugin_slot = 0;
-    try testing.expectEqual(@as(?u64, null), driver.resumePrompt(&b.xfm, &ctx, &prompt, null));
+    try testing.expectEqual(@as(?u64, null), driver.resumePrompt(&b.xfm, &ctx, 0, &prompt, null));
     try testing.expectEqual(@as(u64, 0), driver.stateBytes(&b.xfm));
     b.xfm.plugin.?.table = &T.table;
-    try testing.expectEqual(@as(?u64, 3), driver.resumePrompt(&b.xfm, &ctx, &prompt, null));
+    try testing.expectEqual(@as(?u64, 3), driver.resumePrompt(&b.xfm, &ctx, 0, &prompt, null));
+    try testing.expectEqual(@as(?u64, null), driver.resumePrompt(&b.xfm, &ctx, 77, &prompt, null));
+    try testing.expectEqual(@as(u32, 1), T.asked);
     try testing.expect(!T.media_seen);
     try testing.expectEqual(@as(u64, 4096), driver.stateBytes(&b.xfm));
 }
@@ -1049,7 +1074,7 @@ test "plugin load: the shed hook reports what the model holds under its shards, 
 
 test "plugin forward: an ablated request hands every forward and draft round its direction, a plain one none, a plugin without the cap refuses" {
     const T = struct {
-        var seen: ?struct { rows: c_int, cols: c_int, strength: f32, key: u64, first: f32 } = null;
+        var seen: ?struct { rows: c_int, cols: c_int, strength: f32, key: u64, first: f32, dims: usize = 2, depth: u32 = 0, reads: bool = false, sites: u8 = 0, shared: u8 = 0 } = null;
         var calls: u32 = 0;
         fn note(f: *const abi.Forward) void {
             calls += 1;
@@ -1060,7 +1085,7 @@ test "plugin forward: an ablated request hands every forward and draft round its
             const d: Array = .{ .ctx = a.directions.ctx };
             _ = mlx.mlx_array_eval(d);
             const sh = ops.shape(d);
-            seen = .{ .rows = sh[0], .cols = sh[1], .strength = a.strengths.slice()[0], .key = a.keys.slice()[0], .first = mlx.mlx_array_data_float32(d).?[0] };
+            seen = .{ .rows = sh[0], .cols = sh[sh.len - 1], .strength = a.strengths.slice()[0], .key = a.keys.slice()[0], .first = mlx.mlx_array_data_float32(d).?[0], .dims = sh.len, .depth = if (a.rows.len > 0) a.rows.slice()[0] else 0, .reads = a.reads.ctx != null, .sites = if (a.sites.len > 0) a.sites.slice()[0] else 0, .shared = a.shared.slice()[0] };
         }
         fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             note(f);
@@ -1112,9 +1137,26 @@ test "plugin forward: an ablated request hands every forward and draft round its
     try testing.expectEqual(@as(f32, 0.5), seen.strength);
     try testing.expectEqual(@as(u64, 0x5eed), seen.key);
     try testing.expectEqual(@as(f32, 1), seen.first);
+    try testing.expectEqual(@as(u8, 0), seen.shared);
     T.seen = null;
+    s.ctx.ablation.?.prefix = .shared;
     _ = try driver.nativeRound(&b.xfm, &s.ctx, 9, .{ .cap = 4 });
-    try testing.expect(T.seen != null);
+    const round = T.seen orelse return error.TestExpectedAblation;
+    try testing.expect(round.key == 0x5eed and round.shared == 1);
+    try testing.expectEqual(@as(usize, 2), round.dims);
+    try testing.expect(!round.reads);
+    // A layered profile: a `[slots, rows, hidden]` table with its read rows, row count and sites.
+    const layered = try testing.allocator.alloc(f32, 2 * hidden);
+    defer testing.allocator.free(layered);
+    @memset(layered, 0);
+    layered[hidden] = 1;
+    s.ctx.ablation = .{ .direction = layered, .strength = 1, .key = 0x1a7e, .rows = 2, .read = layered, .sites = abi.ablation_site_attn };
+    _ = try g.adopt(try b.xfm.forwardWith(&s.ctx, try fixture.tokens(&g, &.{11})));
+    const deep = T.seen orelse return error.TestExpectedAblation;
+    try testing.expectEqual(@as(usize, 3), deep.dims);
+    try testing.expectEqual(@as(u32, 2), deep.depth);
+    try testing.expect(deep.reads);
+    try testing.expectEqual(abi.ablation_site_attn, deep.sites);
     s.ctx.ablation = null;
     _ = try g.adopt(try b.xfm.forwardWith(&s.ctx, try fixture.tokens(&g, &.{10})));
     try testing.expect(T.seen == null);
@@ -1146,6 +1188,7 @@ test {
     _ = @import("served.zig");
     _ = @import("proof_mtp.zig");
     _ = @import("proof_native.zig");
+    _ = @import("proof_nemochonk_verify.zig");
     _ = @import("proof_settle.zig");
     _ = @import("mlx_lm_configs_test.zig");
     _ = @import("media.zig");
@@ -1153,4 +1196,3 @@ test {
     _ = plugin_config;
     _ = driver;
 }
-

@@ -31,6 +31,8 @@ pub fn capture(a: std.mem.Allocator, comptime run: anytype, args: anytype) ![]u8
     // The job's keepalive registration outlives it here (the scheduler clears it in production): drop it with the conn.
     const r = @call(.auto, run, .{&conn} ++ args);
     media_progress.streamKeepalive().* = null;
+    // As the connection thread does once the job is done.
+    conn.flush() catch {};
     _ = std.c.close(sv[0]);
     t.join();
     _ = std.c.close(sv[1]);
@@ -61,6 +63,7 @@ pub fn captureMany(a: std.mem.Allocator, comptime n: usize, comptime run: anytyp
     }
     @call(.auto, run, .{&conns} ++ args);
     media_progress.streamKeepalive().* = null;
+    for (&conns) |*c| c.flush() catch {};
     var got: [n][]u8 = undefined;
     for (&sv, &outs, &threads, &got) |p, *o, t, *g| {
         _ = std.c.close(p[0]);

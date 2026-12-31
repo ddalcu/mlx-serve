@@ -6,10 +6,10 @@
 //! - `clampedRelu2` / `rmsNormGatedPostStrided`: fused Clamped-ReLU² and strided multi-SG gate-first RMSNormGated
 //! - `lmHeadBf16F32`: BF16-weight -> FP32-logits GEMV / small-GEMM directly on row-major `[V, K]` BF16 weights.
 //!
-//! Every entry point dispatches its Metal kernel on Apple Silicon GPU streams when geometry qualifies, and
-//! falls back to exact MLX ops on non-Metal / CPU streams or unaligned shapes.
+//! The expert activation and wide residuals also dispatch on CUDA. Unsupported streams and shapes use MLX ops.
 
 const std = @import("std");
+const fusion = @import("fusion_cuda.zig");
 const device = @import("../../mlx/device.zig");
 const KernelCfgCache = @import("../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../mlx/ffi.zig");
@@ -42,6 +42,7 @@ const MxExpertKey = struct { runs: bool, mapped: bool, rows: c_int, picks: c_int
 var gdp_conv_cfgs = KernelCfgCache(GdpConvCfgKey, 1, 8){};
 var gdp_blk_cfgs = KernelCfgCache(GdpBlkCfgKey, 1, 8){};
 var gdp_dec_cfgs = KernelCfgCache(GdpDecCfgKey, 1, 8){};
+var gdp_dec_seq_cfgs = KernelCfgCache(GdpDecCfgKey, 1, 8){};
 var wide_read_cfgs = KernelCfgCache(WideReadCfgKey, 1, 8){};
 var wide_write_cfgs = KernelCfgCache(WideWriteCfgKey, 1, 8){};
 var clamped_relu2_cfgs = KernelCfgCache(Relu2CfgKey, 1, 8){};
@@ -602,52 +603,65 @@ pub fn gdpConvSiluL2(
     return .{ .q_hat = q_hat, .k_hat = k_hat, .v_act = v_act, .new_conv = new_conv };
 }
 
-pub const GDP_HH_PRENORM_DECODE_SOURCE: [:0]const u8 =
-    \\const uint dk_idx = thread_position_in_threadgroup.x;
-    \\const uint dv_idx = thread_position_in_grid.y;
-    \\const uint h_idx  = thread_position_in_grid.z;
-    \\constexpr int N = Dk / 32;
-    \\const int T_len = q_hat_shape[1];
-    \\const size_t st_off = (size_t(h_idx) * size_t(Dv) + size_t(dv_idx)) * size_t(Dk);
-    \\float state[N];
-    \\for (int i = 0; i < N; ++i) {
-    \\  state[i] = state_in[st_off + uint(i) * 32 + dk_idx];
-    \\}
-    \\for (int t = 0; t < T_len; ++t) {
-    \\  const size_t th = size_t(t) * size_t(H) + size_t(h_idx);
-    \\  const float gd = g_decay[long(t) * g_decay_strides[1] + long(h_idx) * g_decay_strides[2]];
-    \\  for (int i = 0; i < N; ++i) state[i] *= gd;
-    \\  const size_t khh_base = th * size_t(Khh);
-    \\  for (int j = 0; j < Khh; ++j) {
-    \\    const size_t k_off = (khh_base + size_t(j)) * size_t(Dk);
-    \\    float kv[N];
-    \\    float kv_mem = 0.0f;
-    \\    for (int i = 0; i < N; ++i) {
-    \\      const float x = k_hat[k_off + uint(i) * 32 + dk_idx];
-    \\      kv[i] = x;
-    \\      kv_mem = fma(state[i], x, kv_mem);
-    \\    }
-    \\    const float v_val = v_act[(khh_base + size_t(j)) * size_t(Dv) + size_t(dv_idx)];
-    \\    const float b_val = beta[long(t) * beta_strides[1] + long(h_idx) * beta_strides[2] + long(j) * beta_strides[3]];
-    \\    const float delta = (v_val - simd_sum(kv_mem)) * b_val;
-    \\    for (int i = 0; i < N; ++i) {
-    \\      state[i] = fma(kv[i], delta, state[i]);
-    \\    }
-    \\  }
-    \\  const size_t q_off = th * size_t(Dk);
-    \\  float out = 0.0f;
-    \\  for (int i = 0; i < N; ++i) {
-    \\    out = fma(state[i], q_hat[q_off + uint(i) * 32 + dk_idx], out);
-    \\  }
-    \\  out = simd_sum(out);
-    \\  if (thread_index_in_simdgroup == 0) {
-    \\    y[th * size_t(Dv) + size_t(dv_idx)] = out;
-    \\  }
-    \\}
-    \\for (int i = 0; i < N; ++i) {
-    \\  state_out[st_off + uint(i) * 32 + dk_idx] = state[i];
-    \\}
-;
+pub fn gdpHouseholderPrenormSource(comptime capture_seq: bool) [:0]const u8 {
+    const seq_write = if (capture_seq)
+        \\  const size_t seq_off = size_t(t) * (size_t(H) * size_t(Dv) * size_t(Dk)) + st_off;
+        \\  for (int i = 0; i < N; ++i) {
+        \\    state_seq[seq_off + uint(i) * 32 + dk_idx] = state[i];
+        \\  }
+        \\
+    else
+        "";
+    return std.fmt.comptimePrint(
+        \\const uint dk_idx = thread_position_in_threadgroup.x;
+        \\const uint dv_idx = thread_position_in_grid.y;
+        \\const uint h_idx  = thread_position_in_grid.z;
+        \\constexpr int N = Dk / 32;
+        \\const int T_len = q_hat_shape[1];
+        \\const size_t st_off = (size_t(h_idx) * size_t(Dv) + size_t(dv_idx)) * size_t(Dk);
+        \\float state[N];
+        \\for (int i = 0; i < N; ++i) {{
+        \\  state[i] = state_in[st_off + uint(i) * 32 + dk_idx];
+        \\}}
+        \\for (int t = 0; t < T_len; ++t) {{
+        \\  const size_t th = size_t(t) * size_t(H) + size_t(h_idx);
+        \\  const float gd = g_decay[long(t) * g_decay_strides[1] + long(h_idx) * g_decay_strides[2]];
+        \\  for (int i = 0; i < N; ++i) state[i] *= gd;
+        \\  const size_t khh_base = th * size_t(Khh);
+        \\  for (int j = 0; j < Khh; ++j) {{
+        \\    const size_t k_off = (khh_base + size_t(j)) * size_t(Dk);
+        \\    float kv[N];
+        \\    float kv_mem = 0.0f;
+        \\    for (int i = 0; i < N; ++i) {{
+        \\      const float x = k_hat[k_off + uint(i) * 32 + dk_idx];
+        \\      kv[i] = x;
+        \\      kv_mem = fma(state[i], x, kv_mem);
+        \\    }}
+        \\    const float v_val = v_act[(khh_base + size_t(j)) * size_t(Dv) + size_t(dv_idx)];
+        \\    const float b_val = beta[long(t) * beta_strides[1] + long(h_idx) * beta_strides[2] + long(j) * beta_strides[3]];
+        \\    const float delta = (v_val - simd_sum(kv_mem)) * b_val;
+        \\    for (int i = 0; i < N; ++i) {{
+        \\      state[i] = fma(kv[i], delta, state[i]);
+        \\    }}
+        \\  }}
+        \\  const size_t q_off = th * size_t(Dk);
+        \\  float out = 0.0f;
+        \\  for (int i = 0; i < N; ++i) {{
+        \\    out = fma(state[i], q_hat[q_off + uint(i) * 32 + dk_idx], out);
+        \\  }}
+        \\  out = simd_sum(out);
+        \\  if (thread_index_in_simdgroup == 0) {{
+        \\    y[th * size_t(Dv) + size_t(dv_idx)] = out;
+        \\  }}
+        \\{s}}}
+        \\for (int i = 0; i < N; ++i) {{
+        \\  state_out[st_off + uint(i) * 32 + dk_idx] = state[i];
+        \\}}
+    , .{seq_write});
+}
+
+pub const GDP_HH_PRENORM_DECODE_SOURCE: [:0]const u8 = gdpHouseholderPrenormSource(false);
+pub const GDP_HH_PRENORM_SEQ_SOURCE: [:0]const u8 = gdpHouseholderPrenormSource(true);
 
 pub const GDP_HH_PREFILL_BLOCKED_SOURCE: [:0]const u8 =
     \\const int tid = int(thread_position_in_threadgroup.x);
@@ -773,6 +787,18 @@ fn getGdpPrenormDecodeKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
+fn getGdpPrenormSeqKernel() !mlx.mlx_fast_metal_kernel {
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel) |k| return k;
+    const in_names = [_][*:0]const u8{ "q_hat", "k_hat", "v_act", "g_decay", "beta", "state_in" };
+    const out_names = [_][*:0]const u8{ "y", "state_seq", "state_out" };
+    const k = try compileKernelEx("nemochonk_gdp_hh_prenorm_seq", &in_names, &out_names, GDP_HH_PRENORM_SEQ_SOURCE, "", false);
+    Cache.kernel = k;
+    return k;
+}
+
 fn getGdpPrefillBlockedKernel() !mlx.mlx_fast_metal_kernel {
     const Cache = struct {
         var kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -793,6 +819,7 @@ fn gdpHouseholderPrenormOps(
     g_decay: Array,
     beta: Array,
     state_in: Array,
+    capture_seq: bool,
 ) !GdpResult {
     const qsh = mlx.getShape(q_hat);
     const ksh = mlx.getShape(k_hat);
@@ -806,6 +833,8 @@ fn gdpHouseholderPrenormOps(
     var state = state_in;
     const ys = try sc.a.alloc(Array, @intCast(t_len));
     defer sc.a.free(ys);
+    const seqs = try sc.a.alloc(Array, if (capture_seq) @intCast(t_len) else 0);
+    defer sc.a.free(seqs);
 
     var t: c_int = 0;
     while (t < t_len) : (t += 1) {
@@ -829,9 +858,16 @@ fn gdpHouseholderPrenormOps(
 
         const qt = try sc.reshape(try sc.slice(q_hat, 1, t, t + 1), &.{ 1, h, dk, 1 });
         ys[@intCast(t)] = try sc.reshape(try sc.matmul(state, qt), &.{ 1, 1, h, dv });
+        if (capture_seq) seqs[@intCast(t)] = state;
     }
     const y_all = if (t_len == 1) ys[0] else try sc.concat(ys, 1);
-    return .{ .y = y_all, .state = state };
+    const seq_all: Array = if (capture_seq) blk: {
+        const vec = mlx.mlx_vector_array_new_data(seqs.ptr, seqs.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var st_seq = mlx.mlx_array_new();
+        break :blk try sc.res(mlx.mlx_stack_axis(&st_seq, vec, 0, sc.s), &st_seq);
+    } else .{};
+    return .{ .y = y_all, .state = state, .state_seq = seq_all };
 }
 
 pub fn gdpBlockRows(t_len: c_int, h: c_int, dv: c_int, dev: device.Device) c_int {
@@ -938,7 +974,73 @@ pub fn gdpHouseholderPrefill(
         const st = try sc.res(mlx.mlx_vector_array_get(&st_raw, ov, 1), &st_raw);
         return .{ .y = y, .state = st };
     }
-    return gdpHouseholderPrenormOps(sc, q_hat, k_hat, v_act, g_decay, beta, state_in);
+    return gdpHouseholderPrenormOps(sc, q_hat, k_hat, v_act, g_decay, beta, state_in, false);
+}
+
+/// Fast GDP Householder verify recurrence on pre-normalized contiguous inputs from `gdpConvSiluL2`:
+/// emits `y`, per-token rollback `state_seq` (`[T, 1, H, Dv, Dk]`), and final `state` in one cached Metal dispatch.
+pub fn gdpHouseholderPrenormSeq(
+    sc: *Scope,
+    q_hat: Array,
+    k_hat: Array,
+    v_act: Array,
+    g_decay: Array,
+    beta: Array,
+    state_in: Array,
+) !GdpResult {
+    const qsh = mlx.getShape(q_hat);
+    const ksh = mlx.getShape(k_hat);
+    const vsh = mlx.getShape(v_act);
+    const t_len = qsh[1];
+    const h = qsh[2];
+    const dk = qsh[3];
+    const khh = ksh[3];
+    const dv = vsh[4];
+
+    if (useMetal(sc.s) and dk >= 32 and @rem(dk, 32) == 0 and dk <= 128 and dv >= 1 and khh >= 1 and khh <= 4 and
+        mlx.mlx_array_dtype(q_hat) == .float32 and mlx.mlx_array_dtype(k_hat) == .float32 and
+        mlx.mlx_array_dtype(v_act) == .float32 and mlx.mlx_array_dtype(g_decay) == .float32 and
+        mlx.mlx_array_dtype(beta) == .float32 and mlx.mlx_array_dtype(state_in) == .float32)
+    {
+        const y_shape = [_]c_int{ 1, t_len, h, dv };
+        const seq_shape = [_]c_int{ t_len, 1, h, dv, dk };
+        const st_shape = [_]c_int{ 1, h, dv, dk };
+        const ins = [_]Array{ q_hat, k_hat, v_act, g_decay, beta, state_in };
+
+        const kern = try getGdpPrenormSeqKernel();
+        const cfg_key: GdpDecCfgKey = .{ .t_len = t_len, .h = h, .dk = dk, .dv = dv, .khh = khh };
+        const cfg = if (gdp_dec_seq_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+
+            const tg_y: c_int = if (@rem(dv, 4) == 0) 4 else if (@rem(dv, 2) == 0) 2 else 1;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &y_shape, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &seq_shape, 5, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &st_shape, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, dv, h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, tg_y, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dk", dk));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dv", dv));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Khh", khh));
+            gdp_dec_seq_cfgs.put(cfg_key, .{c});
+            break :blk c;
+        };
+
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+        var y_raw = mlx.mlx_array_new();
+        const y = try sc.res(mlx.mlx_vector_array_get(&y_raw, ov, 0), &y_raw);
+        var sq_raw = mlx.mlx_array_new();
+        const sq = try sc.res(mlx.mlx_vector_array_get(&sq_raw, ov, 1), &sq_raw);
+        var st_raw = mlx.mlx_array_new();
+        const st = try sc.res(mlx.mlx_vector_array_get(&st_raw, ov, 2), &st_raw);
+        return .{ .y = y, .state = st, .state_seq = sq };
+    }
+    return gdpHouseholderPrenormOps(sc, q_hat, k_hat, v_act, g_decay, beta, state_in, true);
 }
 
 // ── 1c. Fused MMA DSA Lightning Indexer & Zero-Materialization Sparse MQA Prefill ──
@@ -1054,6 +1156,31 @@ fn getDsaIndexerScoresKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
+/// Whether `dsaIndexerScores` will dispatch to its fused Metal kernel.
+pub fn dsaIndexerScoresUsesMetal(
+    sc: *Scope,
+    q_idx: Array,
+    k_full: Array,
+    k_col_offset: c_int,
+    w_idx: Array,
+) bool {
+    const qsh = mlx.getShape(q_idx);
+    const k_ndim = mlx.mlx_array_ndim(k_full);
+    const ksh = mlx.getShape(k_full);
+    const w_ndim = mlx.mlx_array_ndim(w_idx);
+    const t_len = qsh[0];
+    const h_idx = qsh[1];
+    const d_idx = qsh[2];
+    const t_all = if (k_ndim == 4) ksh[2] else ksh[0];
+    const k_cols = if (k_ndim == 4) ksh[3] else ksh[1];
+    const k_dt = mlx.mlx_array_dtype(k_full);
+    return useMetal(sc.s) and t_len > 0 and t_all > 0 and h_idx >= 1 and h_idx <= 16 and
+        d_idx >= 8 and @rem(d_idx, 8) == 0 and d_idx <= 128 and
+        (k_ndim == 2 or k_ndim == 4) and (w_ndim == 2 or w_ndim == 3) and
+        k_col_offset >= 0 and k_col_offset + d_idx <= k_cols and
+        (k_dt == .bfloat16 or k_dt == .float32);
+}
+
 /// Fused Lightning Indexer score matrix `I[t, s] = sum_h (w[t,h] * scale) * ReLU(q[t,h] . k[s])`
 /// with in-kernel causal masking (`s > offset + t -> -inf`) and zero `[T, H_idx, T_all]` intermediates.
 /// - `q_idx`: `[T, H_idx, D_idx]` bf16/f32
@@ -1080,12 +1207,7 @@ pub fn dsaIndexerScores(
     const k_cols = if (k_ndim == 4) ksh[3] else ksh[1];
     const k_dt = mlx.mlx_array_dtype(k_full);
 
-    if (useMetal(sc.s) and t_len > 0 and t_all > 0 and h_idx >= 1 and h_idx <= 16 and
-        d_idx >= 8 and @rem(d_idx, 8) == 0 and d_idx <= 128 and
-        (k_ndim == 2 or k_ndim == 4) and (w_ndim == 2 or w_ndim == 3) and
-        k_col_offset >= 0 and k_col_offset + d_idx <= k_cols and
-        (k_dt == .bfloat16 or k_dt == .float32))
-    {
+    if (dsaIndexerScoresUsesMetal(sc, q_idx, k_full, k_col_offset, w_idx)) {
         const n_ty: c_int = @divTrunc(t_len + 15, 16);
         const n_tz: c_int = @divTrunc(t_all + 31, 32);
 
@@ -1512,7 +1634,6 @@ pub fn wideReadRms(sc: *Scope, r_streams: Array, w_r: Array, norm_w: Array, eps:
     const t = sh[1];
     const s_cnt = sh[2];
     const h = sh[3];
-    const r_dt = mlx.mlx_array_dtype(r_streams);
     const out_dt = mlx.mlx_array_dtype(norm_w);
 
     if (useMetal(sc.s) and s_cnt >= 1 and s_cnt <= 16 and h >= 1 and h <= 16384 and b * t > 0) {
@@ -1546,6 +1667,13 @@ pub fn wideReadRms(sc: *Scope, r_streams: Array, w_r: Array, norm_w: Array, eps:
         return sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
     }
 
+    if (try fusion.read(sc, r_streams, w_r, norm_w, eps)) |out| return out;
+    return wideReadOps(sc, r_streams, w_r, norm_w, eps);
+}
+
+fn wideReadOps(sc: *Scope, r_streams: Array, w_r: Array, norm_w: Array, eps: f32) !Array {
+    const r_dt = mlx.mlx_array_dtype(r_streams);
+    const out_dt = mlx.mlx_array_dtype(norm_w);
     const r_f32 = if (r_dt == .float32) r_streams else try sc.astype(r_streams, .float32);
     const weighted = try sc.mul(r_f32, w_r);
     var summed = mlx.mlx_array_new();
@@ -1618,6 +1746,12 @@ pub fn wideWrite(sc: *Scope, r_streams: Array, u: Array, ret: Array, w_w: Array)
         return sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
     }
 
+    if (try fusion.write(sc, r_streams, u, ret, w_w)) |out| return out;
+    return wideWriteOps(sc, r_streams, u, ret, w_w);
+}
+
+fn wideWriteOps(sc: *Scope, r_streams: Array, u: Array, ret: Array, w_w: Array) !Array {
+    const r_dt = mlx.mlx_array_dtype(r_streams);
     const r_f32 = if (r_dt == .float32) r_streams else try sc.astype(r_streams, .float32);
     const u_f32 = if (mlx.mlx_array_dtype(u) == .float32) u else try sc.astype(u, .float32);
     var u_exp_raw = mlx.mlx_array_new();
@@ -1701,6 +1835,11 @@ pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtyp
         return sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
     }
 
+    if (try fusion.activation(sc, z, clamp_scale, out_dt)) |out| return out;
+    return clampedRelu2Ops(sc, z, clamp_scale, out_dt);
+}
+
+fn clampedRelu2Ops(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtype) !Array {
     const zf = if (mlx.mlx_array_dtype(z) == .float32) z else try sc.astype(z, .float32);
     const scaled = try sc.mulS(zf, 1.0 / clamp_scale);
     const clamped = try sc.mulS(try sc.tanh(scaled), clamp_scale);
@@ -2588,6 +2727,16 @@ test "nemochonk kernels: gdpConvSiluL2 and gdpHouseholderPrefill match exact ref
         const rs = try hostF32(a, r_ref.state, s);
         defer a.free(rs);
         try testing.expect(maxAbsDiff(gs, rs) < 1e-4);
+
+        if (T <= 16) {
+            const r_seq = try gdpHouseholderPrenormSeq(&sc, c_got.q_hat, c_got.k_hat, c_got.v_act, g, beta, state_in);
+            const r_seq_ref = try gdpHouseholder(&sc, q_c, k_c, v_c, g, beta, state_in, true);
+            const gsq = try hostF32(a, r_seq.state_seq, s);
+            defer a.free(gsq);
+            const rsq = try hostF32(a, r_seq_ref.state_seq, s);
+            defer a.free(rsq);
+            try testing.expect(maxAbsDiff(gsq, rsq) < 1e-4);
+        }
     }
 }
 
@@ -2767,4 +2916,109 @@ test "nemochonk GDP: Nano dual-die 2048 chunk spans at least 80 threadgroups" {
     try testing.expect(24 * @divExact(@as(c_int, 64), gdpBlockRows(2048, 24, 64, ultra)) >= 80);
     try testing.expectEqual(32, gdpBlockRows(4096, 24, 64, ultra));
     try testing.expectEqual(32, gdpBlockRows(2048, 24, 64, .{ .gen = 17 }));
+}
+
+test "nemochonk CUDA: the activation and residuals pin no full-size intermediates" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+
+    const z = try sc.zeros(&.{ 4, 10, 4096 }, .bfloat16);
+    const r = try sc.zeros(&.{ 1, 4, 3, 3072 }, .bfloat16);
+    const w = try sc.zeros(&.{ 1, 1, 3, 1 }, .float32);
+    const norm = try sc.zeros(&.{3072}, .bfloat16);
+    const start = sc.items.items.len;
+    const act = try clampedRelu2(&sc, z, 16, .bfloat16);
+    const x = try wideReadRms(&sc, r, w, norm, 1e-5);
+    const next = try wideWrite(&sc, r, x, w, w);
+    try mlx.check(mlx.mlx_array_eval(act));
+    try mlx.check(mlx.mlx_array_eval(next));
+
+    // The forward scope keeps each intermediate alive until the next eval boundary.
+    for (sc.items.items[start..]) |a| {
+        if (a.ctx == act.ctx or a.ctx == x.ctx or a.ctx == next.ctx) continue;
+        try testing.expect(mlx.mlx_array_size(a) < mlx.mlx_array_size(x));
+    }
+}
+
+fn expectSameBits(want: Array, got: Array) !void {
+    try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+    try testing.expectEqual(mlx.mlx_array_dtype(want), mlx.mlx_array_dtype(got));
+    try mlx.check(mlx.mlx_array_eval(want));
+    try mlx.check(mlx.mlx_array_eval(got));
+    const n = mlx.mlx_array_size(want);
+    switch (mlx.mlx_array_dtype(want)) {
+        .bfloat16 => try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(want).?[0..n], mlx.mlx_array_data_bfloat16(got).?[0..n]),
+        .float32 => try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(mlx.mlx_array_data_float32(want).?[0..n]), std.mem.sliceAsBytes(mlx.mlx_array_data_float32(got).?[0..n])),
+        else => unreachable,
+    }
+}
+
+test "nemochonk CUDA: clamped ReLU squared keeps the clamp and square rounding points" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+
+    const n = 1 << 16;
+    const words = try testing.allocator.alloc(u16, n);
+    defer testing.allocator.free(words);
+    for (words, 0..) |*w, i| w.* = @intCast(i);
+    const all = try sc.keep(mlx.mlx_array_new_data(words.ptr, &.{n}, 1, .bfloat16));
+    const tail = try randF32(testing.allocator, 42, 3 * 257, 32);
+    defer testing.allocator.free(tail);
+    const z = try sc.keep(mlx.mlx_array_new_data(tail.ptr, &.{ 1, 3, 257 }, 3, .float32));
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+        try expectSameBits(try clampedRelu2Ops(&sc, all, 16, dt), (try fusion.activation(&sc, all, 16, dt)).?);
+        try expectSameBits(try clampedRelu2Ops(&sc, z, 7, dt), (try fusion.activation(&sc, z, 7, dt)).?);
+    }
+}
+
+test "nemochonk CUDA: wide read RMS and write keep the stream order and separate products" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    {
+        var sc = Scope.init(a, s);
+        defer sc.deinit();
+        const zeros: [512]f32 = @splat(-0.0);
+        const ones: [512]f32 = @splat(1);
+        const r = try sc.keep(mlx.mlx_array_new_data(&zeros, &.{ 1, 1, 1, 512 }, 4, .float32));
+        const w = try sc.keep(mlx.mlx_array_new_data(&ones, &.{ 1, 1, 1, 1 }, 4, .float32));
+        const norm = try sc.keep(mlx.mlx_array_new_data(&ones, &.{512}, 1, .float32));
+        try expectSameBits(try wideReadOps(&sc, r, w, norm, 1e-5), try wideReadRms(&sc, r, w, norm, 1e-5));
+    }
+    for ([_]c_int{ 1, 4, 33 }) |rows| {
+        for ([_]c_int{ 512, 3072, 5632 }) |h| {
+            var sc = Scope.init(a, s);
+            defer sc.deinit();
+            const r_buf = try randF32(a, 123, @intCast(rows * 3 * h), 3);
+            defer a.free(r_buf);
+            const u_buf = try randF32(a, 456, @intCast(rows * h), 1);
+            defer a.free(u_buf);
+            const r32 = try sc.keep(mlx.mlx_array_new_data(r_buf.ptr, &.{ 1, rows, 3, h }, 4, .float32));
+            const u32_in = try sc.keep(mlx.mlx_array_new_data(u_buf.ptr, &.{ 1, rows, h }, 3, .float32));
+            const norm32 = try sc.keep(mlx.mlx_array_new_data(u_buf.ptr, &.{h}, 1, .float32));
+            const norm = try sc.astype(norm32, .bfloat16);
+            const w = try sc.keep(mlx.mlx_array_new_data(&[_]f32{ 0.31, 0.52, 0.77 }, &.{ 1, 1, 3, 1 }, 4, .float32));
+            const ret = try sc.keep(mlx.mlx_array_new_data(&[_]f32{ 0.991, 0.985, 0.998 }, &.{ 1, 1, 3, 1 }, 4, .float32));
+            for ([_]Array{ try sc.astype(r32, .bfloat16), r32 }) |r| {
+                try expectSameBits(try wideReadOps(&sc, r, w, norm, 1e-5), (try fusion.read(&sc, r, w, norm, 1e-5)).?);
+                const read32 = try fusion.read(&sc, r, w, norm32, 1e-5);
+                if (h <= 4096) {
+                    try expectSameBits(try wideReadOps(&sc, r, w, norm32, 1e-5), read32.?);
+                } else {
+                    try testing.expect(read32 == null);
+                    try expectSameBits(try wideReadOps(&sc, r, w, norm32, 1e-5), try wideReadRms(&sc, r, w, norm32, 1e-5));
+                }
+                for ([_]Array{ try sc.astype(u32_in, .bfloat16), u32_in }) |u| {
+                    try expectSameBits(try wideWriteOps(&sc, r, u, ret, w), (try fusion.write(&sc, r, u, ret, w)).?);
+                }
+            }
+        }
+    }
 }

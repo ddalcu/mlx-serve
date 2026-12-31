@@ -47,13 +47,16 @@ enum ChatEmptyState {
              tint: .brown, action: .create(.model3d)),
     ]
 
-    /// The sidebar's Create rows: the catalogue above minus 3D. A filter, never
-    /// a second list — the chips, the Tools menu and the sidebar must stay one
-    /// catalogue. 3D is deliberately absent from the column (it keeps its chip,
-    /// menu and tray routes): three everyday generators were asked for, and the
-    /// pinned destination block has a height budget.
+    /// The sidebar's Create rows: the catalogue above, with 3D off by default
+    /// and opt-in via Settings ▸ Interface (`InterfacePrefKey.sidebarShow3D`).
+    /// A filter, never a second list — the chips, the Tools menu and the
+    /// sidebar must stay one catalogue.
     static var sidebarCreateItems: [Item] {
-        mediaItems.filter { $0.action != .create(.model3d) }
+        sidebarCreateItems(include3D: false)
+    }
+
+    static func sidebarCreateItems(include3D: Bool) -> [Item] {
+        include3D ? mediaItems : mediaItems.filter { $0.action != .create(.model3d) }
     }
 
     /// The chip row. The Code Launcher is DMG-only — the MAS build can't
@@ -78,14 +81,6 @@ enum ChatEmptyState {
         }
         return items
     }
-
-    /// Windows open fine with the server stopped (they load models on
-    /// demand); only a CLI launch bakes the live server's URL into the
-    /// session it starts — the tray disables its Code button for the same
-    /// reason.
-    static func isEnabled(_ item: Item, serverRunning: Bool) -> Bool {
-        item.action == .codeLauncher ? serverRunning : true
-    }
 }
 
 // MARK: - Chip row
@@ -95,9 +90,7 @@ struct EmptyStateChipRow: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var server: ServerManager
     @Environment(\.openWindow) private var openWindow
-    /// Owned here (not by the menu content) — Menu bodies are rebuilt lazily,
-    /// which would re-init a @StateObject inside them per open.
-    @StateObject private var cliDetector = CLILauncher()
+    private let cliDetector = CLILauncher.shared
 
     var body: some View {
         HStack(spacing: 8) {
@@ -115,12 +108,9 @@ struct EmptyStateChipRow: View {
                     chipMenu(item) {
                         CLILauncherMenuItems(
                             detector: cliDetector,
-                            baseURL: server.baseURL,
-                            servedModelId: server.chatModelId ?? "mlx-serve",
-                            serverContextLength: server.chatModelInfo?.contextLength,
-                            models: server.allModels,
+                            serverRunning: server.status == .running,
                             openSandboxAgent: { appState.startTerminal(agentId: $0) },
-                    openHostCLI: { appState.startTerminal(hostCLI: $0) })
+                            openHostCLI: { appState.startTerminal(hostCLI: $0) })
                     }
                 case .models, .create, .tasks, .window:
                     Button { open(item) } label: {
@@ -138,8 +128,7 @@ struct EmptyStateChipRow: View {
     /// Shared chrome for the two dropdown chips (Create Media, Code Launcher).
     private func chipMenu<Content: View>(_ item: ChatEmptyState.Item,
                                          @ViewBuilder content: () -> Content) -> some View {
-        let enabled = ChatEmptyState.isEnabled(item, serverRunning: server.status == .running)
-        return Menu {
+        Menu {
             content()
         } label: {
             EmptyStateChipLabel(item: item, showsChevron: true)
@@ -150,9 +139,7 @@ struct EmptyStateChipRow: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .disabled(!enabled)
-        .opacity(enabled ? 1 : 0.4)
-        .help(enabled ? item.help : "Start the server to launch a coding agent")
+        .help(item.help)
     }
 
     private func open(_ item: ChatEmptyState.Item) {

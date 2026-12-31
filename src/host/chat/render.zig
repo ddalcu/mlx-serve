@@ -9,6 +9,7 @@ const testing = std.testing;
 
 const ToolCall = @import("types.zig").ToolCall;
 const ImageData = @import("types.zig").ImageData;
+const imagesAfter = @import("types.zig").imagesAfter;
 const VideoData = @import("types.zig").VideoData;
 const foldSystemMessages = @import("types.zig").foldSystemMessages;
 const Message = @import("types.zig").Message;
@@ -167,7 +168,8 @@ pub fn engineInput(
     else
         .null_literal;
     const extra_json = try serializeExtraContext(arena, chat_config, enable_thinking, effort);
-    if (hasExtraSystemMessages(effective_messages)) {
+    // DeepSeek-V4.1 (`image_placeholder`) gives every system message its own turn, a leading run too.
+    if (chat_config.image_placeholder == null and hasExtraSystemMessages(effective_messages)) {
         var prepared = std.ArrayList(Message).empty;
         try prepared.appendSlice(arena, effective_messages);
         const preserve = try templatePreservesMidSystem(arena, effective_messages, chat_config, effective_tools_json, extra_json, empty_content);
@@ -227,6 +229,7 @@ fn systemInFirstUser(a: std.mem.Allocator, messages: []const Message) !?[]const 
     const out = try a.alloc(Message, messages.len - 1);
     @memcpy(out, messages[1..]);
     out[u - 1].content = try std.mem.concat(a, u8, &.{ messages[0].content, "\n\n", messages[u].content });
+    out[u - 1].images = try imagesAfter(a, messages[u].images, 2 + std.mem.count(u8, messages[0].content, "\n"));
     return out;
 }
 
@@ -242,7 +245,9 @@ pub fn hasExtraSystemMessages(messages: []const Message) bool {
 pub fn qwenLateSystemTemplate(allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
     const templates = [_]struct { source: []const u8, content: []const u8 }{
         .{ .source = @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), .content = "render_content(message.content, false, true)|trim" },
+        .{ .source = @embedFile("../../fixtures/qwen38_27b_chat_template_generation_tags.jinja"), .content = "render_content(message.content, false, true)|trim" },
         .{ .source = @embedFile("../../fixtures/qwen38_chat_template.jinja"), .content = "content" },
+        .{ .source = @embedFile("../../fixtures/qwen38_chat_template_generation_tags.jinja"), .content = "content" },
     };
     const branch =
         \\{%- if message.role == "system" %}
@@ -538,7 +543,7 @@ pub fn synthesizeToolFallbackMessages(
             try out.append(arena, .{
                 .role = "user",
                 .content = wrapped,
-                .images = msg.images,
+                .images = try imagesAfter(arena, msg.images, 1),
                 .videos = msg.videos,
                 .audio = msg.audio,
             });
@@ -2176,7 +2181,9 @@ test "mid-system: unknown Qwen revisions consolidate without rewriting the templ
     };
     for ([_][]const u8{
         @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"),
+        @embedFile("../../fixtures/qwen38_27b_chat_template_generation_tags.jinja"),
         @embedFile("../../fixtures/qwen38_chat_template.jinja"),
+        @embedFile("../../fixtures/qwen38_chat_template_generation_tags.jinja"),
     }) |tpl| {
         const revised = try std.mem.concat(a, u8, &.{ tpl, "{{- 'revision marker' }}" });
         defer a.free(revised);
@@ -2260,6 +2267,38 @@ test "mid-system: pinned Qwen extension preserves native tool reasoning and medi
                         try testing.expectEqualStrings(native, rendered);
                     }
                 }
+            }
+        }
+    }
+}
+
+test "mid-system: both revisions of each Qwen3.8 template render a conversation to the same bytes" {
+    const a = testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}]";
+    const calls = [_]ToolCall{.{ .id = "call_1", .name = "lookup", .arguments = "{\"index\":3}" }};
+    const late = [_]Message{
+        .{ .role = "system", .content = "stable" },
+        .{ .role = "user", .content = "question" },
+        .{ .role = "system", .content = "note one" },
+        .{ .role = "assistant", .content = "checking", .reasoning_content = "thought", .tool_calls = &calls },
+        .{ .role = "tool", .content = "result", .tool_call_id = "call_1" },
+        .{ .role = "system", .content = "note two" },
+        .{ .role = "system", .content = "note three" },
+    };
+    const none = [_]Message{ late[1], late[3], late[4], .{ .role = "assistant", .content = "answer" }, late[1] };
+    for ([_]?[]const u8{ null, "{\"preserve_thinking\":false}" }) |kwargs| {
+        for ([_][]const Message{ late[0..3], &late, late[1..], &none }) |messages| {
+            for ([_][2][]const u8{
+                .{ @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), @embedFile("../../fixtures/qwen38_27b_chat_template_generation_tags.jinja") },
+                .{ @embedFile("../../fixtures/qwen38_chat_template.jinja"), @embedFile("../../fixtures/qwen38_chat_template_generation_tags.jinja") },
+            }) |revisions| {
+                var out: [2][]const u8 = undefined;
+                for (revisions, &out) |tpl, *o| {
+                    const config = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a, .chat_template_kwargs = kwargs };
+                    o.* = try renderChatTemplate(a, messages, &config, tools, null, true, "low", false);
+                }
+                defer for (out) |o| a.free(o);
+                try testing.expectEqualStrings(out[0], out[1]);
             }
         }
     }
@@ -2393,6 +2432,61 @@ test "media renders one template placeholder per item, a tool image inside its t
     }
 }
 
+test "media: an image keeps its place between the text parts in every vision template, as with jinja2" {
+    // Reference: each template through jinja2 on the parts "Anna:", image, "Bert:", image, "Who is older?".
+    const a = testing.allocator;
+    const qwen = "Anna:<|vision_start|><|image_pad|><|vision_end|>Bert:<|vision_start|><|image_pad|><|vision_end|>Who is older?<|im_end|>";
+    const glm = "Anna:<|begin_of_image|><|image|><|end_of_image|>Bert:<|begin_of_image|><|image|><|end_of_image|>Who is older?<|assistant|>";
+    const muse = "Anna:<|patch|>Bert:<|patch|>Who is older?<|eot|>";
+    const img = "<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>";
+    const inkling = "<|content_text|>Anna:" ++ img ++ "Bert:" ++ img ++ "Who is older?<|end_message|>";
+    const cases = [_][2][]const u8{
+        .{ @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), qwen },
+        .{ @embedFile("../../fixtures/qwen4_chat_template.jinja"), qwen },
+        .{ @embedFile("../../fixtures/glm5_next_chat_template.jinja"), glm },
+        .{ @embedFile("../../fixtures/glm5_next_chat_template_1015.jinja"), glm },
+        .{ @embedFile("../../fixtures/inkling_chat_template.jinja"), inkling },
+        .{ @embedFile("../../fixtures/inkling2_chat_template.jinja"), inkling },
+        .{ @embedFile("../../fixtures/lfm2_vl_chat_template.jinja"), "Anna:<image>Bert:<image>Who is older?<|im_end|>" },
+        .{ @embedFile("../../fixtures/minicpmv4_7_chat_template.jinja"), "Anna:\n<|image_pad|>\nBert:\n<|image_pad|>\nWho is older?<|im_end|>" },
+        .{ @embedFile("../../fixtures/muse_chat_template.jinja"), muse },
+        .{ @embedFile("../../fixtures/muse15_chat_template.jinja"), muse },
+    };
+    const images = [_]ImageData{ .{ .pixels = "", .width = 1, .height = 1, .text_lines = 1 }, .{ .pixels = "", .width = 1, .height = 1, .text_lines = 2 } };
+    const messages = [_]Message{.{ .role = "user", .content = "Anna:\nBert:\nWho is older?", .images = &images }};
+    for (cases) |c| {
+        const config = ChatConfig{ .chat_template = c[0], .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+        const out = try renderChatTemplate(a, &messages, &config, null, null, false, null, false);
+        defer a.free(out);
+        testing.expect(std.mem.indexOf(u8, out, c[1]) != null) catch |err| {
+            std.debug.print("{s}\n", .{out});
+            return err;
+        };
+    }
+}
+
+test "media: an image keeps its place when system text or a tool wrapper goes in front of its message" {
+    const a = testing.allocator;
+    // Rejects a system turn and names no tools.
+    const tpl = "{% for m in messages %}{% if m.role == 'system' %}{{ raise_exception('no system') }}{% endif %}[{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{{ p.text if p.type == 'text' else '<img>' }}|{% endfor %}{% endif %}]{% endfor %}";
+    const lead = ImageData{ .pixels = "", .width = 1, .height = 1 };
+    var second = lead;
+    second.text_lines = 1;
+    const images = [_]ImageData{ lead, second };
+    const calls = [_]ToolCall{.{ .id = "c1", .name = "read", .arguments = "{}" }};
+    const messages = [_]Message{
+        .{ .role = "system", .content = "Be brief.\nBe kind." },
+        .{ .role = "user", .content = "page 1\npage 2", .images = &images },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "page 1\npage 2", .tool_call_id = "c1", .images = &images },
+    };
+    const config = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    const out = try renderChatTemplate(a, &messages, &config, null, null, false, null, false);
+    defer a.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "[<img>|Be brief.\nBe kind.\n\npage 1|<img>|page 2|]"));
+    try testing.expect(std.mem.endsWith(u8, out, "[<img>|<tool_response>\npage 1|<img>|page 2\n</tool_response>|]"));
+}
+
 test "renderChatTemplate: Flint's template renders tools, tool history and reasoning byte-exact with jinja2" {
     // Reference bytes: the shipped template through jinja2 with HF's apply_chat_template settings
     // (trim_blocks, lstrip_blocks); the user text's `<think>` tags are stripped by the template itself.
@@ -2477,6 +2571,18 @@ test "chat: the embedded V4.1 template renders byte-exact with DeepSeek's encode
             return e;
         };
     }
+}
+
+test "chat: DeepSeek-V4.1 gives every system message its own turn, a leading run included" {
+    const cfg = ChatConfig{ .chat_template = @embedFile("../../fixtures/dsv41_chat_template.jinja"), .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator, .image_placeholder = "<｜deepseek_image｜>" };
+    const messages = [_]Message{
+        .{ .role = "system", .content = "You are a helpful assistant." },
+        .{ .role = "system", .content = "Today is Monday." },
+        .{ .role = "user", .content = "What day is it?" },
+    };
+    const out = try renderChatTemplate(testing.allocator, &messages, &cfg, null, null, false, null, false);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("<｜begin▁of▁sentence｜><｜System｜>You are a helpful assistant.<｜System｜>Today is Monday.<｜User｜>What day is it?<｜Assistant｜></think>", out);
 }
 
 test "chat: the embedded Nemotron Transcribe template renders byte-exact with NVIDIA's" {

@@ -9,7 +9,7 @@ const log = @import("../../sdk/util/log.zig");
 const testing = std.testing;
 
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
-const commitSlotIfApplicable = @import("commit.zig").commitSlotIfApplicable;
+const settleSlotCache = @import("commit.zig").settleSlotCache;
 const liveDecodingCount = @import("batching/verdict.zig").liveDecodingCount;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Slot = @import("slot.zig").Slot;
@@ -145,7 +145,7 @@ fn countSlot(m: *metrics_mod.Metrics, slot: anytype, outcome: metrics_mod.Outcom
     if (slot.metrics_recorded) return false;
     slot.metrics_recorded = true;
     return m.recordRequest(
-        outcome,
+        if (outcome == .cancelled and slot.stop_matched.load(.acquire)) .success else outcome,
         slot.first_token_ns,
         slot.prefill_ns,
         slot.decode_ns,
@@ -192,6 +192,8 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
 }
 
 pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, commit_cache: bool) void {
+    const scope = log.beginRequest(slot.request_id, false);
+    defer log.endRequest(scope);
     // Emit the `[spec-stats]` summary (no-op for non-speculative slots).
     // The legacy generate() path logs this itself; scheduler-driven slots
     // finalize here instead.
@@ -215,7 +217,7 @@ pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, co
         log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
     }
     if (slot.completion_tokens <= 2 and !slot.warm) logShortGen(slot, reason);
-    if (commit_cache) commitSlotIfApplicable(sch, slot);
+    settleSlotCache(sch, slot, commit_cache);
     if (slot.ssm_entries) |entries| {
         if (slot.model.transformer) |xfm| xfm.ssmGroupDrop(entries);
     }
@@ -334,6 +336,7 @@ const OutcomeStub = struct {
     error_code: ?[]const u8 = null,
     finish_reason: []const u8 = "",
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stop_matched: std.atomic.Value(bool) = .init(false),
     metrics_recorded: bool = false,
     first_token_ns: u64 = 5_000_000,
     prefill_ns: u64 = 4_000_000,
@@ -443,6 +446,14 @@ test "outcome row 7: a slot refused before its first forward is a rejection, not
     s.complete();
     recordSlotCleanup(&m, &s);
     try expectOutcomes(&m, 0, 0, 0, 1);
+}
+
+// Bar: a request cancelled because its reply ends at a stop string is a completed one.
+test "outcome row 8: a cancel at a matched stop string counts success" {
+    var m = metrics_mod.Metrics.init();
+    var s = OutcomeStub{ .stop_matched = .init(true) };
+    s.finish(&m, "cancelled");
+    try expectOutcomes(&m, 1, 0, 0, 0);
 }
 
 test "outcome row 9: metrics off does no work and leaves the slot untouched" {

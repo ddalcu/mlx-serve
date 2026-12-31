@@ -59,9 +59,10 @@ Defect: a pi session on Inkling 2 with 64 screenshots cold-prefilled ten prompts
 each diverging inside the previous answer. Cause: `respell` skipped any prompt with media, since a respelled answer
 moves every image after it; and the fallback, the previous prompt's end checkpoint, had been thinned away: the cap
 spread 16 checkpoints over the whole prompt, though a sliding ring restores nothing below its floor. Fix: `respell`
-moves each media span with the run that carries it (refused when one starts inside a respelled run; M-RoPE prompts
-stay out), and `mergeCheckpointLists` drops checkpoints below the entry's `ringFloor` before the cap thins. Guards:
-`respell: an image after a respelled answer…`, `HotPrefixCache: a sliding entry's checkpoint cap keeps…`.
+moves each media span with the run that carries it (refused when one starts inside a respelled run) and each M-RoPE
+position with its token, and `mergeCheckpointLists` drops checkpoints below the entry's `ringFloor` before the cap
+thins. Guards: `respell: an image after a respelled answer…`, `respell: an M-RoPE prompt's positions…`,
+`HotPrefixCache: a sliding entry's checkpoint cap keeps…`.
 
 ### Sliding layers keep the full buffer; the view is what is trimmed
 Defect: (design) Gemma 4 E4B's 512-token window. Fix: the buffer keeps every row, as mlx-lm's `RotatingKVCache` does;
@@ -766,6 +767,16 @@ Built-but-never-dispatched is visible only to engagement counts.
 Defect: two M5 Max testers measured -11%/-7.5% at the shipped default: NAX GPU prefill outruns the ANE seam. Fix:
 `ane.anePrefillAllowed` refuses on NAX by name (`MLX_SERVE_ANE_FORCE=1` overrides).
 
+### The LM engine: Qwen3 gave garbage, two independent bugs
+Defect: dense Qwen3 on `--ane` produced repeated or blank text at every context size; qwen3_5 looked fine. Causes:
+(1) the ANE's INT8 conv turns an input past 65504 / 16 (about 4096) into inf, and Qwen3's ungated attention grows massive
+activations (first token: MLP products of 4000-8000) so `down_proj` blew up; (2) the head after a prefill read the
+partial sum at position 0 instead of the last row (partial buffers were rank 3, indexed as rank 4, on every arch;
+the server reaches it with the prefix cache off, since a checkpoint leaves the last 8 tokens to a decode call).
+Fix: ungated MLPs carry 1/16 in the row scales from `up` to `down` (program text unchanged), partials are rank 4, and
+`Tensor.offset` asserts the index matches the rank. Guards: `dense MLP on the ANE: products past 4096 ...`,
+`prefill hands the head its last row ...`, `pack on the ANE: a prefilled prompt ...` (ANE_TEST_PACK).
+
 ## DFlash2 and MTP heads in the wild
 
 ### DFlash2 port (incoai): names, a bare `qwen3` type, a reverted seam, a prompt gate
@@ -844,6 +855,12 @@ of the need (must stay below 2.0, the worst case of a pair); the longest slots d
 Defect: `MLX_SERVE_FORCE_BATCHED=1` at one slot still has `batch == 1`, which arms decode-attn-quant and the fused
 QK-norm gates that real N>1 does not. Fix: `tests/test_batched_equivalence.sh` runs a real two-stream arm and both
 kernels log `[batched] ... engaged (slots=N)`; an arm whose curls did not overlap reports NOT-RUN.
+
+### A speculative handoff can leave an end token outside KV
+When prompt lookup yielded to plain batched decode, Gemma 4 could emit `<turn|>` and count it as output.
+The end token was already sampled, but no pending logits made the batch drain its pipeline. Check every
+unconstrained lookahead before forwarding or committing it. A constrained row forwards its last committed token.
+Guard: `batched tick stops a speculative lookahead`.
 
 ### A plain row in the batched tick skipped the serial step's per-tick guards
 Defect: a plain request decoding beside others ran a repetition loop to `max_tokens` that the same request alone had
@@ -1586,8 +1603,8 @@ prompt started cold, and a long conversation whose last message changed prefille
 Cause: a module snapshot restored only at its exact length, and the only one a request left was at its prompt's
 boundary. Fix: the plugin cuts a snapshot to a shorter prefix and rebuilds its windows by replaying the last one (the
 tech report's SWA bounded replay, `deepseek_v41.rewind`); the cache restores an entry at what the prompt shares with
-it (`restoreModuleCut`) and also commits where decode stopped (`commitModuleDecodeEnd`), an entry that only fills
-spare budget. A cut restore differs from a cold prompt as much as another prefill chunk width does. Guards:
+it (`restoreModuleCut`) and also commits where decode stopped (`commitModuleDecodeEnd`), an entry that leaves a
+full cache before its own prompt. A cut restore differs from a cold prompt as much as another prefill chunk width does. Guards:
 `deepseek_v41 aux: a snapshot sliced short of its end restores there by replaying its window`, `HotPrefixCache
 module: an entry that outruns the prompt or leaves it is restored at what the plugin cuts it to`, `tests/test_dsv41.sh`
 [7c].
@@ -1631,7 +1648,8 @@ the model is ready first and serves a short plan when the server is idle (a forw
 chat, a long prompt, that prompt with other endings), each request admitted alone so a real one never decodes
 beside it, the model never held so it stays evictable (an unload drops the warm-up first); `--warmup-full` serves
 that and a ladder of prompt sizes before ready, which a benchmark needs. A marker per plan beside Metal's cache,
-keyed on the build, the OS build and the pack, makes every later load owe nothing. macOS only. Guards:
+keyed on the build, the OS build and the pack, makes every later load owe nothing; a warm-up that gave way to
+requests writes none, so the next load serves it again. macOS only. Guards:
 `tests/test_first_request_compiles.sh` (a copy of the binary under another bundle id starts with an empty cache),
 `owed`, `nextStep`, `forget`, `an idle warm-up waits beside a real request without holding its model`.
 
@@ -1941,6 +1959,13 @@ kernels it actually dispatches to.
 **Fix/guard:** warm the EXACT kernel under test, not just the model — a warm-up whose width and type
 reach the same dispatch arm — and never report a single-trial arm. The ubenches call `rampClocks`
 and run best-of-N for the same reason.
+
+## A shared CUDA kernel ran in the dtypes of the model before it
+Defect: the MXFP8 block tests of Krea, Qwen-Image and MOSS-Image failed in a process that had run FLUX.2's, and passed
+alone; a server that loads both has the same mix-up. Cause: MLX caches a custom CUDA kernel's generated source by the
+kernel's name and template arguments, not by its pointer types, so a bf16 stream was read through the f32 build.
+Fix: `sdk/blocks/cuda_launch.zig` passes the input and output dtypes as a template argument. Guard: `cuda launch: one
+kernel over two output dtypes is two builds`.
 
 ## A GEMM that wins 4x in the ubench and nothing end-to-end
 

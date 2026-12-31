@@ -389,6 +389,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         if (slot.model != active[0].model or !slot.allow_batch_mtp) return false;
         const gen = if (slot.legacy_gen) |*g| g else return false;
         if (gen.ctx.mrope_pos != null) return false;
+        if (gen.sampling.tool_window) |w| if (w.holds(gen.generated_ids.items)) return false;
         pending_pipeline = pending_pipeline or gen.has_pending_logits or gen.has_pending_token;
         pending_draft = pending_draft or gen.mtp_pre_draft != null;
         const why = @import("../scheduler.zig").batchVerdict(sch, slot);
@@ -447,7 +448,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         // separate plain batched forward and evicting the active speculative `ssm_group`.
         if (gen.completion_tokens + 1 >= gen.max_tokens and gen.step + 1 >= gen.max_tokens and
             !gen.has_pending_logits and !gen.has_pending_token and gen.logprobs_n == 0 and
-            gen.sampling.think_bound == null and !slot.cancelled.load(.acquire))
+            gen.sampling.think_bound == null and gen.unforwarded_tail == 0 and !slot.cancelled.load(.acquire))
         {
             const emit = gen.next_token_id;
             gen.generated_ids.append(slot.allocator, emit) catch |err| {
@@ -1296,6 +1297,7 @@ test "mtpCrowdThresholdFor: Qwen4 with MTP head lifts the crowd cap while preser
         .device_working_set = 22 << 30,
         .static_ceiling = 22 << 30,
         .machine_free = .{ .request = 0, .idle = 0 },
+        .mlx = .{ .active = 0, .pool = 0 },
     };
     try testing.expectEqual(@as(usize, 2), mtpCrowdThresholdFor(&slot));
 

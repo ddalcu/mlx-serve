@@ -13,6 +13,7 @@ const testing = std.testing;
 const ImageData = @import("types.zig").ImageData;
 const VideoData = @import("types.zig").VideoData;
 const Message = @import("types.zig").Message;
+const ToolCall = @import("types.zig").ToolCall;
 const ChatConfig = @import("types.zig").ChatConfig;
 const renderChatTemplate = @import("render.zig").renderChatTemplate;
 const templateRendersToolTurn = @import("render.zig").templateRendersToolTurn;
@@ -82,6 +83,8 @@ fn dirModelType(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8)
 
 /// Mistral Tekken v15 chat prompt template for raw consolidated checkpoints (`params.json` + `tekken.json`,
 /// no `tokenizer_config.json` / `chat_template.jinja`).
+/// mistral-common allows a late system turn only after a user or system one; elsewhere the note is a user turn, so it
+/// keeps its place and the prompt before it stays reusable.
 pub const MISTRAL_V15_CHAT_TEMPLATE =
     "{{ bos_token }}" ++
     "{%- if messages and messages[0]['role'] == 'system' -%}" ++
@@ -102,8 +105,9 @@ pub const MISTRAL_V15_CHAT_TEMPLATE =
     "[MODEL_SETTINGS]{\"reasoning_effort\": \"{{ reasoning_effort }}\"}[/MODEL_SETTINGS]" ++
     "{%- endif -%}" ++
     "{%- for message in loop_messages -%}" ++
-    "{%- if message['role'] == 'user' -%}" ++
-    "[INST]" ++
+    "{%- if message['role'] in ['user', 'system'] -%}" ++
+    "{%- set system_turn = message['role'] == 'system' and (loop.first or loop.previtem['role'] in ['user', 'system']) -%}" ++
+    "{{ '[SYSTEM_PROMPT]' if system_turn else '[INST]' }}" ++
     "{%- if message['content'] is string -%}{{ message['content'] }}" ++
     "{%- elif message['content'] is not none -%}" ++
     "{%- for part in message['content'] -%}" ++
@@ -112,7 +116,7 @@ pub const MISTRAL_V15_CHAT_TEMPLATE =
     "{%- endif -%}" ++
     "{%- endfor -%}" ++
     "{%- endif -%}" ++
-    "[/INST]" ++
+    "{{ '[/SYSTEM_PROMPT]' if system_turn else '[/INST]' }}" ++
     "{%- elif message['role'] == 'assistant' -%}" ++
     "{%- if message.get('reasoning_content') -%}[THINK]{{ message['reasoning_content'] }}[/THINK]{%- endif -%}" ++
     "{%- if message.get('content') -%}{{ message['content'] }}{%- endif -%}" ++
@@ -216,6 +220,15 @@ fn sidecarPath(io: std.Io, allocator: std.mem.Allocator, tok_dir: []const u8, mo
 /// Load chat template configuration from tokenizer_config.json (or embedded family fallback when absent,
 /// e.g. raw Mistral consolidated checkpoints with `params.json` + `tekken.json`).
 pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ChatConfig {
+    return loadChatConfigWithPreparation(io, allocator, model_dir, true);
+}
+
+/// The same template selection for discovery, without compiling or executing it.
+pub fn loadChatConfigForMetadata(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ChatConfig {
+    return loadChatConfigWithPreparation(io, allocator, model_dir, false);
+}
+
+fn loadChatConfigWithPreparation(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, prepare: bool) !ChatConfig {
     const tok_dir = try tokenizerDir(io, allocator, model_dir);
     defer allocator.free(tok_dir);
     const maybe_content: ?[]u8 = (try mlx_gguf.sidecar(io, allocator, model_dir, .tokenizer_config)) orelse blk: {
@@ -244,7 +257,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         errdefer if (bos_token) |b| allocator.free(b);
         const eos_token: ?[]const u8 = if (is_mistral) try allocator.dupe(u8, "</s>") else null;
         errdefer if (eos_token) |e| allocator.free(e);
-        const renders_tool_turn: ?bool = templateRendersToolTurn(allocator, chat_template) catch null;
+        const renders_tool_turn: ?bool = if (prepare) templateRendersToolTurn(allocator, chat_template) catch null else null;
         var config: ChatConfig = .{
             .chat_template = chat_template,
             .bos_token = bos_token,
@@ -253,7 +266,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
             .allocator = allocator,
             .renders_tool_turn = renders_tool_turn,
         };
-        compileChatTemplates(allocator, chat_template, &config);
+        if (prepare) compileChatTemplates(allocator, chat_template, &config);
         return config;
     }
     const content = maybe_content.?;
@@ -262,6 +275,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
     defer parsed.deinit();
 
+    if (parsed.value != .object) return error.InvalidTokenizerConfig;
     const root = parsed.value.object;
 
     // DeepSeek's V4.1 template merges dicts with `**` (jinja.cpp cannot parse it)
@@ -313,7 +327,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
     else
         false;
 
-    const renders_tool_turn: ?bool = templateRendersToolTurn(allocator, chat_template) catch null;
+    const renders_tool_turn: ?bool = if (prepare) templateRendersToolTurn(allocator, chat_template) catch null else null;
     var config: ChatConfig = .{
         .chat_template = chat_template,
         .bos_token = bos_token,
@@ -323,7 +337,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         .renders_tool_turn = renders_tool_turn,
         .image_placeholder = if (dsv41) "<\xef\xbd\x9cdeepseek_image\xef\xbd\x9c>" else null,
     };
-    compileChatTemplates(allocator, chat_template, &config);
+    if (prepare) compileChatTemplates(allocator, chat_template, &config);
     return config;
 }
 
@@ -342,42 +356,67 @@ pub fn formatChat(
     /// Extend the trailing assistant message instead of answering after it.
     continue_final: bool,
 ) ![]u32 {
+    const rendered = try renderMarkedChat(allocator, tok, messages, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
+    defer allocator.free(rendered);
+    var out: Tokenizer.Encoded = .{};
+    defer out.deinit(allocator);
+    try encodeRenderedChat(allocator, tok, chat_config, rendered, &out);
+    return out.ids.toOwnedSlice(allocator);
+}
+
+/// `formatChat`'s text, its untrusted control tokens marked for `encodeRenderedChat`.
+pub fn renderMarkedChat(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    messages: []const Message,
+    chat_config: *const ChatConfig,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    continue_final: bool,
+) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const marked = try markUntrustedContent(arena.allocator(), tok, messages, chat_config);
-    const rendered = try renderChatTemplate(allocator, marked, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
-    defer allocator.free(rendered);
+    return renderChatTemplate(allocator, marked, chat_config, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
+}
 
-    var ids = std.ArrayList(u32).empty;
-    errdefer ids.deinit(allocator);
-
-    const body = try tok.encodeMarked(allocator, rendered);
-    defer allocator.free(body);
+/// The ids of a rendered chat. `out` is empty or what `TokenizeCache.start` found for `rendered`.
+pub fn encodeRenderedChat(allocator: std.mem.Allocator, tok: *const Tokenizer, chat_config: *const ChatConfig, rendered: []const u8, out: *Tokenizer.Encoded) !void {
+    const whole = out.ids.items.len == 0;
+    try tok.extendMarked(allocator, rendered, out);
     // A template that writes `{{ bos_token }}` itself already opens with it (Gemma 3): one BOS, as mlx-lm and HF give.
-    if (chat_config.add_bos_token) if (tok.bos_id) |bos| if (body.len == 0 or body[0] != bos) {
-        try ids.append(allocator, bos);
+    if (whole and chat_config.add_bos_token) if (tok.bos_id) |bos| if (out.ids.items.len == 0 or out.ids.items[0] != bos) {
+        try out.ids.insert(allocator, 0, bos);
+        for (out.borders.items) |*b| b.ids += 1;
     };
-    try ids.appendSlice(allocator, body);
-    log.debug("  prompt: {d} chars -> {d} tokens\n", .{ rendered.len, ids.items.len });
-
-    return ids.toOwnedSlice(allocator);
+    log.debug("  prompt: {d} chars -> {d} tokens\n", .{ rendered.len, out.ids.items.len });
 }
 
 /// A control token inside a user, system or tool turn is TEXT, never a turn marker (transformers'
-/// `sanitize_control_tokens`). Assistant turns are the model's own output, and the server writes their
-/// think tags itself (the Responses history), so they keep their specials, all but a media placeholder: only an
-/// attached item renders one, so in any turn's text, reasoning included, it is text.
+/// `sanitize_control_tokens`). An assistant turn's `content` keeps its specials (the server writes think tags
+/// there itself, the Responses history), all but a media placeholder: only an attached item renders one, so in
+/// any turn's text it is text. Its reasoning and tool arguments sit inside tags the TEMPLATE writes, so a control
+/// token spelled there is quoted text too.
 fn markUntrustedContent(arena: std.mem.Allocator, tok: *const Tokenizer, messages: []const Message, chat_config: *const ChatConfig) ![]const Message {
     const media: Tokenizer.Marks = .{ .ids = &chat_config.media_ids };
     const untrusted: Tokenizer.Marks = .{ .template = chat_config.chat_template, .ids = &chat_config.media_ids };
     var out: ?[]Message = null;
     for (messages, 0..) |m, i| {
         const content = try tok.markControlTokens(arena, m.content, if (std.mem.eql(u8, m.role, "assistant")) media else untrusted);
-        const reasoning = if (m.reasoning_content) |r| try tok.markControlTokens(arena, r, media) else null;
-        if (content == null and reasoning == null) continue;
+        const reasoning = if (m.reasoning_content) |r| try tok.markControlTokens(arena, r, untrusted) else null;
+        var calls: ?[]ToolCall = null;
+        for (m.tool_calls orelse &.{}, 0..) |tc, j| {
+            const args = try tok.markControlTokens(arena, tc.arguments, untrusted) orelse continue;
+            if (calls == null) calls = try arena.dupe(ToolCall, m.tool_calls.?);
+            calls.?[j].arguments = args;
+        }
+        if (content == null and reasoning == null and calls == null) continue;
         if (out == null) out = try arena.dupe(Message, messages);
         if (content) |c| out.?[i].content = c;
         if (reasoning) |r| out.?[i].reasoning_content = r;
+        if (calls) |c| out.?[i].tool_calls = c;
     }
     return out orelse messages;
 }
@@ -556,6 +595,23 @@ test "formatChat: a media placeholder spelled in an assistant's answer or reason
     try std.testing.expect(std.mem.indexOf(u8, text, "accent <image> for the strip") != null);
 }
 
+test "formatChat: an image keeps its place after text that spells a control token" {
+    const a = std.testing.allocator;
+    var tok = try radioTestTokenizer(a);
+    defer tok.deinit();
+    const config = ChatConfig{
+        .chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}",
+        .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .image_placeholder = "<image>", .media_ids = .{ 1000, 0, 0 },
+    };
+    const images = [_]ImageData{.{ .pixels = "", .width = 32, .height = 32, .text_lines = 3 }};
+    const ids = try formatChat(a, &tok, &.{.{ .role = "user", .content = "The <image> tag\nmarks this:\n\nWhat is it?", .images = &images }}, &config, null, null, true, null, false);
+    defer a.free(ids);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{1000}));
+    const text = try tok.decode(a, ids, false);
+    defer a.free(text);
+    try std.testing.expectEqualStrings("The <image> tag\nmarks this:\n\n<image>\n\nWhat is it?", text);
+}
+
 test "loadChatConfig: a pack whose HF tokenizer sits in tokenizer-compat/ reads its config and template there" {
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -729,6 +785,33 @@ test "loadChatConfig: raw Mistral 5 params.json without tokenizer_config.json us
     const no_think = try renderChatTemplate(allocator, &.{.{ .role = "user", .content = "Hi" }}, &cc, null, null, false, null, false);
     defer allocator.free(no_think);
     try testing.expectEqualStrings("<s>[INST]Hi[/INST]", no_think);
+}
+
+test "MISTRAL_V15_CHAT_TEMPLATE: a late system note stays where it was sent and never rewrites the prompt before it" {
+    const allocator = testing.allocator;
+    const cc = ChatConfig{ .chat_template = MISTRAL_V15_CHAT_TEMPLATE, .bos_token = "<s>", .eos_token = "</s>", .add_bos_token = false, .allocator = allocator, .renders_tool_turn = true };
+    const calls = [_]ToolCall{.{ .id = "abc123456", .name = "read", .arguments = "{}" }};
+    const msgs = [_]Message{
+        .{ .role = "system", .content = "Be concise." },
+        .{ .role = "user", .content = "Go" },
+        .{ .role = "system", .content = "note 1" },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "ok", .tool_call_id = "abc123456" },
+        .{ .role = "system", .content = "note 2" },
+        .{ .role = "system", .content = "note 3" },
+        .{ .role = "assistant", .content = "Done" },
+        .{ .role = "system", .content = "note 4" },
+        .{ .role = "user", .content = "Next" },
+    };
+    const want = "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][INST]Go[/INST][SYSTEM_PROMPT]note 1[/SYSTEM_PROMPT]" ++
+        "[TOOL_CALLS]read[ARGS]{}</s>[TOOL_RESULTS]ok[/TOOL_RESULTS][INST]note 2[/INST]" ++
+        "[SYSTEM_PROMPT]note 3[/SYSTEM_PROMPT]Done</s>[INST]note 4[/INST][INST]Next[/INST]";
+    for ([_]usize{ 2, 3, 5, 6, 7, 8, 9, 10 }) |n| {
+        const rendered = try renderChatTemplate(allocator, msgs[0..n], &cc, null, null, false, null, false);
+        defer allocator.free(rendered);
+        try testing.expectEqualStrings(want[0..rendered.len], rendered);
+        if (n == msgs.len) try testing.expectEqual(want.len, rendered.len);
+    }
 }
 
 test "MISTRAL_V15_CHAT_TEMPLATE: renders image placeholders cleanly and sanitizes literal [IMG] in user text" {

@@ -68,6 +68,8 @@ pub var g_api_key: ?[]const u8 = null;
 /// any browser page via a simple no-preflight POST) a key holder. No effect
 /// unless `--api-key` is set.
 pub var g_api_key_strict: bool = false;
+/// `--allow-origins`: comma-separated browser origins allowed beside local pages; `*` allows any.
+pub var g_allow_origins: []const u8 = "";
 
 /// `--strict-model-ids`: a `model` that names nothing registered is a 404 instead of the default model's answer.
 pub var g_strict_model_ids: bool = false;
@@ -104,30 +106,16 @@ pub var g_lan_discover: bool = false;
 /// proxied with the provider's key. Started by `serve()` beside the LAN.
 pub var g_providers: ?*providers_mod.Providers = null;
 
-/// Should boot print the open-bind warning? True only when serve mode is about
-/// to listen on a non-loopback address the user never chose: no explicit
-/// `--host` (the default is still 0.0.0.0) and no `--lan-share` (which needs
-/// the wide bind). A future release flips the default to 127.0.0.1 — at which
-/// point the host check silences this without a code change.
-pub fn shouldWarnOpenBind(host_explicit: bool, lan_share: bool, host: []const u8) bool {
-    if (host_explicit or lan_share) return false;
-    return !(std.mem.startsWith(u8, host, "127.") or
-        std.mem.eql(u8, host, "::1") or
-        std.mem.eql(u8, host, "localhost"));
+/// The bind address: `--host` when given, else this machine only; `--lan-share` needs the network.
+pub fn bindHost(explicit: ?[]const u8, lan_share: bool) []const u8 {
+    return explicit orelse if (lan_share) "0.0.0.0" else "127.0.0.1";
 }
 
-test "shouldWarnOpenBind: warn only on an UNCHOSEN non-loopback bind" {
-    // Default bind (0.0.0.0, nobody asked) → warn: a first-launch user is
-    // serving whatever network the laptop joins.
-    try std.testing.expect(shouldWarnOpenBind(false, false, "0.0.0.0"));
-    // Someone who CHOSE the bind is not nagged — explicit --host (any value)…
-    try std.testing.expect(!shouldWarnOpenBind(true, false, "0.0.0.0"));
-    // …or --lan-share, which needs the wide bind by design.
-    try std.testing.expect(!shouldWarnOpenBind(false, true, "0.0.0.0"));
-    // Loopback defaults never warn (the future 127.0.0.1 default).
-    try std.testing.expect(!shouldWarnOpenBind(false, false, "127.0.0.1"));
-    try std.testing.expect(!shouldWarnOpenBind(false, false, "localhost"));
-    try std.testing.expect(!shouldWarnOpenBind(false, false, "::1"));
+test "bindHost: this machine only unless --host or --lan-share opens it" {
+    try std.testing.expectEqualStrings("127.0.0.1", bindHost(null, false));
+    try std.testing.expectEqualStrings("0.0.0.0", bindHost(null, true));
+    try std.testing.expectEqualStrings("0.0.0.0", bindHost("0.0.0.0", false));
+    try std.testing.expectEqualStrings("127.0.0.1", bindHost("127.0.0.1", true));
 }
 
 const io_util = @import("../../sdk/util/io_util.zig");
@@ -166,7 +154,7 @@ pub const applyMlxCacheLimit = @import("../../mlx/state.zig").applyMlxCacheLimit
 pub const applyMlxInt8Pin = @import("../../mlx/state.zig").applyMlxInt8Pin;
 pub const staticGpuMemoryCeiling = @import("../registry/memory_ceiling.zig").staticGpuMemoryCeiling;
 pub const applyGpuCeilingEnv = @import("../registry/memory_ceiling.zig").applyGpuCeilingEnv;
-pub const peerIsLoopback = @import("auth.zig").peerIsLoopback;
+pub const peerIsThisMachine = @import("auth.zig").peerIsThisMachine;
 pub const visionPreprocFromConfig = @import("../media/prepare.zig").visionPreprocFromConfig;
 pub const parseImageUrlContent = @import("../media/request_media.zig").parseImageUrlContent;
 pub const decodeImageToPixels = @import("../media/decode.zig").decodeImageToPixels;
@@ -234,10 +222,27 @@ pub const Launch = struct {
     prefix_cache_mem_bytes: u64 = PREFIX_CACHE_MEM_DEFAULT,
     prefix_cache_mem_explicit: bool = false,
     prefix_cache_disk_bytes: u64 = 0,
+    prefix_cache_valkey: []const u8 = "",
+    prefix_cache_valkey_namespace: []const u8 = "",
     ssm_checkpoint_stride: u32 = 256,
     ssm_checkpoint_max: u32 = 16,
-    /// `--ane`: serve dense qwen3_5 and Qwen3 MLX packs on the Neural Engine.
+    /// `--ane`: serve dense qwen3_5, Qwen3, and muse_glimmer MLX packs on the Neural Engine.
     ane: bool = false,
+    /// Splash Metal 4 + DFlash2 engine on M3+ / macOS 26.4+ (`--no-splash` turns it off).
+    splash: bool = true,
+    /// `--max-concurrent` as given, for an engine that runs its own batch; null = not given.
+    max_concurrent: ?u32 = null,
+    /// `--drafter`, `--no-drafter` and the `--model` they belong to, as the scheduler holds them (`launchDrafter`).
+    drafter_dir: []const u8 = "",
+    no_drafter: bool = false,
+    primary_model_dir: []const u8 = "",
+    /// Registered `--model-dir` folders, also searched for Splash DFlash2 draft checkpoints.
+    model_roots_buf: [8][]const u8 = @splat(""),
+    model_roots_len: u8 = 0,
+
+    pub fn modelRoots(self: *const Launch) []const []const u8 {
+        return self.model_roots_buf[0..self.model_roots_len];
+    }
 };
 pub const launch_shared = @import("../../sdk/util/shared.zig").Shared(Launch, "launch", .{}, @This());
 pub inline fn launch() *Launch {
@@ -417,6 +422,55 @@ pub var embedding_max_length: u32 = 0;
 /// `cfg` carries all process-wide defaults (context size, timeouts, PLD
 /// defaults, reasoning budget). It's copied into the module-level
 /// `server_config` before the listen loop starts.
+/// Connections served at once, each on its own thread; past this a client is told to come back.
+pub const MAX_CONNECTIONS = 512;
+
+/// macOS starts a process with 256 descriptors, fewer than `MAX_CONNECTIONS` sockets beside the
+/// model's files.
+fn raiseFileLimit() void {
+    if (builtin.os.tag == .windows) return;
+    var limit = std.posix.getrlimit(.NOFILE) catch return;
+    const want = @min(limit.max, 4096);
+    if (limit.cur >= want) return;
+    limit.cur = want;
+    std.posix.setrlimit(.NOFILE, limit) catch |err| log.warn("could not raise the open-file limit: {}\n", .{err});
+}
+
+/// Hands an accepted connection to its own thread. mlx ops live on the scheduler's inference thread,
+/// so that thread only parses HTTP, submits the prompt and writes the tokens, and one request's I/O
+/// overlaps another's generation.
+fn startConnection(allocator: std.mem.Allocator, io: std.Io, accepted_stream: std.Io.net.Stream) void {
+    if (active_conn_threads.load(.acquire) >= MAX_CONNECTIONS) {
+        var conn: Conn = undefined;
+        conn.init(accepted_stream, io);
+        defer conn.stream.close(io);
+        conn.retry_after = true;
+        @import("errors.zig").sendErrorResponse(allocator, &conn, "503 Service Unavailable", "server_overloaded", "Too many connections; retry shortly", 503) catch {};
+        return;
+    }
+    const args = allocator.create(ConnThreadArgs) catch |err| {
+        log.err("conn thread args alloc failed: {}\n", .{err});
+        accepted_stream.close(io);
+        return;
+    };
+    args.* = .{
+        .allocator = allocator,
+        .accepted_stream = accepted_stream,
+        .io = io,
+    };
+    // Count the thread before spawning so the shutdown drain can't miss a
+    // thread that's about to start; the thread decrements on return.
+    _ = active_conn_threads.fetchAdd(1, .acq_rel);
+    const conn_thread = std.Thread.spawn(.{}, handleConnectionThread, .{args}) catch |err| {
+        log.err("spawn conn thread failed: {}\n", .{err});
+        _ = active_conn_threads.fetchSub(1, .acq_rel);
+        accepted_stream.close(io);
+        allocator.destroy(args);
+        return;
+    };
+    conn_thread.detach();
+}
+
 pub fn serve(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -440,6 +494,7 @@ pub fn serve(
     //    Transformer/vision/drafter load, JIT compile, and warmup before
     //    `Scheduler.init` returns. From this point on, mlx ops are bound
     //    to the inference thread's GPU stream.
+    raiseFileLimit();
     // Bound before the startup load, which can take minutes (a first Neural Engine compile):
     // until it ends, `StartupResponder` answers in place of the accept loop below.
     const ip_addr: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = parseIp4(host) orelse return error.InvalidHost, .port = port } };
@@ -448,6 +503,11 @@ pub fn serve(
         return err;
     };
     defer server.deinit(io);
+    // Before any other thread runs: the inference thread wakes for edits only if the file read here names a cache size.
+    request_model.g_model_aliases.alloc = load_params.registry.allocator;
+    request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
+    request_model.g_model_aliases.refreshNow(io);
+    load_params.registry.pin_settings = &request_model.g_model_aliases;
     var startup: StartupResponder = .{ .server = &server, .registry = load_params.registry, .allocator = allocator, .io = io };
     if (!load_params.no_initial_load) startup.start();
     defer startup.stop();
@@ -502,9 +562,6 @@ pub fn serve(
     global_registry = scheduler.registry;
     defer global_registry = null;
     defer @import("model_queue.zig").deinit(scheduler.registry.allocator);
-    request_model.g_model_aliases.alloc = scheduler.registry.allocator;
-    request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
-    scheduler.registry.pin_settings = &request_model.g_model_aliases;
     sampling.g_generation_settings.alloc = scheduler.registry.allocator;
     sampling.g_generation_settings.path = model_settings_mod.homeFile(&sampling.g_generation_settings_path, "generation-settings.json");
 
@@ -538,21 +595,11 @@ pub fn serve(
         }
     }
 
-    // `--max-concurrent N` is honored when the model can ride the batched
-    // decode kernel (pure-attention, no SSM/MoE/encoder). Hybrid / MoE /
-    // encoder architectures clamp to 1 — they need single-slot serial
-    // because the batched kernel doesn't model their state. DSV4 is
-    // honored (per-slot LatentKVCache landed in Plan 04 Section 4
-    // Phase A+B; Section B fix excludes DSV4 from
-    // `Scheduler.batchable` so two DSV4 slots fall through to per-slot
-    // `runSingleDecodeTick` — sequential through the inference thread,
-    // safe).
-    // `--max-concurrent` sizes the submit queue; requests decode together at
-    // any value unless `--no-batched-decode` holds each model to one. Whether
-    // concurrent requests share ONE forward is the model's answer, printed at
-    // every value so a default-1 boot does not read as "one at a time".
+    // Tensor workers also use the submit limit to bound their live caches.
     if (load_params.no_batched_decode) {
         log.info("Concurrency: --max-concurrent={d}, --no-batched-decode: one request decodes at a time\n", .{max_concurrent});
+    } else if (config.dist_tensor_slots != null and !mlx_engine.api().batches_decode(config)) {
+        log.info("Concurrency: --max-concurrent={d}, batched decode off (one live tensor slot)\n", .{max_concurrent});
     } else if (mlx_engine.api().batches_decode(config)) {
         log.info("Concurrency: --max-concurrent={d}, batched decode on\n", .{max_concurrent});
         if (launch().prefix_cache_capacity > 0 and launch().prefix_cache_capacity < max_concurrent) launch().prefix_cache_capacity = max_concurrent;
@@ -703,34 +750,7 @@ pub fn serve(
             continue;
         };
 
-        // When the scheduler is engaged AND the model is pure-attention,
-        // Spawn a per-connection thread so HTTP I/O for one request can
-        // overlap with another request's generation. mlx ops (forward
-        // passes, eval, etc.) live exclusively on the scheduler's inference
-        // thread, so the connection thread NEVER touches `xfm.s` directly —
-        // it parses HTTP, encodes the prompt, calls `scheduler.submit`,
-        // reads tokens via `slot.waitNext`, and writes the response.
-        const args = allocator.create(ConnThreadArgs) catch |err| {
-            log.err("conn thread args alloc failed: {}\n", .{err});
-            accepted_stream.close(io);
-            continue;
-        };
-        args.* = .{
-            .allocator = allocator,
-            .accepted_stream = accepted_stream,
-            .io = io,
-        };
-        // Count the thread before spawning so the shutdown drain can't miss a
-        // thread that's about to start; the thread decrements on return.
-        _ = active_conn_threads.fetchAdd(1, .acq_rel);
-        const conn_thread = std.Thread.spawn(.{}, handleConnectionThread, .{args}) catch |err| {
-            log.err("spawn conn thread failed: {}\n", .{err});
-            _ = active_conn_threads.fetchSub(1, .acq_rel);
-            accepted_stream.close(io);
-            allocator.destroy(args);
-            continue;
-        };
-        conn_thread.detach();
+        startConnection(allocator, io, accepted_stream);
     }
 
     // Shutdown ordering (prevents a SIGSEGV in Scheduler.complete): the accept
@@ -1027,4 +1047,35 @@ test "model queue: a drain timeout waits for the inference loop's persistence st
     try testing.expect(sch.shutdown.load(.acquire));
     try testing.expect(sch.inference_done.load(.acquire));
     try testing.expectEqual(1, active_conn_threads.load(.acquire));
+}
+
+test "past the connection cap a client is told to retry instead of getting a thread" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    active_conn_threads.store(MAX_CONNECTIONS, .release);
+    defer active_conn_threads.store(0, .release);
+    startConnection(testing.allocator, testing.io, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } });
+    _ = std.c.shutdown(sv[1], 1);
+    var buf: [1024]u8 = undefined;
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.recv(sv[1], buf[len..].ptr, buf.len - len, 0);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    try testing.expect(std.mem.startsWith(u8, buf[0..len], "HTTP/1.1 503 "));
+    try testing.expect(std.mem.indexOf(u8, buf[0..len], "\r\nRetry-After: ") != null);
+    try testing.expect(std.mem.indexOf(u8, buf[0..len], "Too many connections") != null);
+    try testing.expectEqual(MAX_CONNECTIONS, active_conn_threads.load(.acquire));
+}
+
+test "a server started with macOS's 256 descriptors raises its limit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const saved = try std.posix.getrlimit(.NOFILE);
+    defer std.posix.setrlimit(.NOFILE, saved) catch {};
+    try std.posix.setrlimit(.NOFILE, .{ .cur = 256, .max = saved.max });
+    raiseFileLimit();
+    try testing.expectEqual(@min(saved.max, 4096), (try std.posix.getrlimit(.NOFILE)).cur);
 }

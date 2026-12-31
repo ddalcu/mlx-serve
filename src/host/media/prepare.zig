@@ -5,11 +5,21 @@ const chat_mod = @import("../chat/chat.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const qwen_vision = @import("../../sdk/vision/qwen_vision.zig");
 const radio_vision = @import("../../plugins/nemotron_h/radio_vision.zig");
+const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const log = @import("../../sdk/util/log.zig");
 const testing = std.testing;
 
 const parseImageUrlContent = @import("request_media.zig").parseImageUrlContent;
 const decodeImageToPixels = @import("decode.zig").decodeImageToPixels;
+
+/// Derive per-request image preprocessing params for a loaded model: engines behind `abi.Engine`
+/// receive host-decoded raw RGB8 pixels (`abi.Media.data`) and resize in their own tower.
+pub fn visionPreprocFor(lm: *const LoadedModel, config: *const model_mod.ModelConfig) chat_mod.VisionPreproc {
+    if (lm.vision_encoder == null) {
+        if (lm.engine) |e| if (e.caps().images) return .{ .mode = .plugin_rgb };
+    }
+    return visionPreprocFromConfig(config);
+}
 
 /// Decode a JPEG/PNG image buffer to float32 CHW pixels, resized to target_size.
 /// Uses stb_image for decoding, then nearest-neighbor resize + CHW conversion.
@@ -195,4 +205,18 @@ test "EmbeddingGemma 2 preprocessing: images and video frames are fitted to thei
     try testing.expectEqual(.gemma_budget, video.mode);
     try testing.expectEqual(@as(u32, 140), video.max_tokens);
     try testing.expectEqual(@as(u32, 32), video.max_frames);
+}
+
+test "visionPreprocFor selects raw RGB8 (.plugin_rgb) when an embedded abi.Engine declares caps.images" {
+    const Served = @import("../engines/served.zig").Served;
+    var served: Served = undefined;
+    served.info.caps = .{ .images = true };
+    var lm: LoadedModel = undefined;
+    lm.vision_encoder = null;
+    lm.engine = &served;
+    const qwen_cfg = model_mod.ModelConfig{ .qwen_vision = true, .qv_patch = 16, .qv_merge = 2 };
+    try testing.expectEqual(.plugin_rgb, visionPreprocFor(&lm, &qwen_cfg).mode);
+
+    served.info.caps.images = false;
+    try testing.expectEqual(.qwen, visionPreprocFor(&lm, &qwen_cfg).mode);
 }

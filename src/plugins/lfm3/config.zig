@@ -18,8 +18,8 @@ pub const model_types = [_][]const u8{ "lfm3", "lfm3_vl", "lfm3_audio", "lfm3_om
 
 pub const claims = @import("../../sdk/plugin.zig").claimsByType(&model_types);
 
-/// The gated conv serves no batched rows: slots decode one at a time.
-pub const batches_decode = false;
+/// The base can advance independent convolution windows in one forward.
+pub const batches_decode = true;
 
 pub const max_layers = 128;
 
@@ -190,7 +190,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         c.speech = sp;
     }
 
-    var p: abi.Parsed = .{ .caps = .{ .batches_decode = batches_decode, .exact_resumed = true, .dflash_capture = true, .images = vl, .video = vl, .audio = c.audio != null } };
+    var p: abi.Parsed = .{ .caps = .{ .batches_decode = batches_decode and speech and c.quant.mode == .affine, .exact_resumed = true, .dflash_capture = true, .images = vl, .video = vl, .audio = c.audio != null } };
     // lfm3_audio's config names none of its ids: mlx-vlm's defaults are the tokenizer's.
     if (c.audio != null) p.placeholder_ids.audio = json.int(json.field(root, "audio_token_id")) orelse 125031;
     if (c.speech) |sp| if (sp.frame_samples != 0) {
@@ -660,6 +660,7 @@ test "lfm3 config: LFM3-Audio-2B's encoder, ids and caps; its template opens no 
     defer freeParsed(&p);
     const a = of(&p).audio.?;
     try testing.expectEqualStrings("lfm3_audio", p.shell.model_type.slice());
+    try testing.expect(p.caps.batches_decode);
     try testing.expectEqual(@as(u32, 2048), p.shell.hidden_size);
     try testing.expect(p.caps.audio and !p.caps.images);
     try testing.expectEqual(@as(u32, 125031), p.placeholder_ids.audio);

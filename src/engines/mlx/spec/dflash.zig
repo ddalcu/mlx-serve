@@ -40,6 +40,7 @@ const mtpDepthPolicy = @import("mtp/ev_plan.zig").mtpDepthPolicy;
 const probsAllPositions = @import("../sampling/spec_sampling.zig").probsAllPositions;
 const probsAtLastPos = @import("../sampling/spec_sampling.zig").probsAtLastPos;
 const sampleFromProbs = @import("../sampling/spec_sampling.zig").sampleFromProbs;
+const seedKey = @import("../sampling/lazy.zig").seedKey;
 const selectorQRow = @import("../sampling/spec_sampling.zig").selectorQRow;
 const sliceProbRow = @import("../sampling/spec_sampling.zig").sliceProbRow;
 const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
@@ -79,6 +80,8 @@ pub const DflashPol = struct {
     drafting: dflash_policy.Drafting = .{},
     /// Verify exactly this many rows (t1 included) whenever the draft has them; 0 = the policy chooses.
     pin_rows: u32 = 0,
+    /// Verify cost ladder shape for this target (`.glm` default; `.nemochonk` for flat dense+MXFP4 MoE).
+    ladder: dflash_policy.VerifyLadder = .glm,
     /// What a plain tick costs on this machine at this context, from this request's own pipelined ticks.
     /// The shared round-cost table is no source: its plain cell folds transition ticks and, once stale,
     /// takes one outlier at half weight.
@@ -295,9 +298,11 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // drawn with the verify row's key, rows kept only while they match.
     const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
     const stochastic = self.sampling.temperature > 0.01 and !serial;
-    // Prefix snapshots keep assistant K/V without the LiLiCorr anchor.
-    // A plain round supplies a fresh committed row for the next draft.
-    if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null))
+    // Prefix snapshots keep assistant K/V without the LiLiCorr anchor, and a `.company`
+    // re-arm starts on an empty window. A plain round supplies a fresh committed row for
+    // the next draft in both cases.
+    const empty_window = dctx.absLen() == dctx.base_pos and self.dflash_pending_rows == 0;
+    if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null) or empty_window)
         return try self.dflashPlainRound(allocator, t1, serial, stochastic, mtp_seed_round);
     if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
     // DFlash2 path selector: when the sidecar ships one, drafts come from
@@ -541,11 +546,12 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
                 var logq = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(logq);
                 try mlx.check(mlx.mlx_log(&logq, qrow, s));
-                const null_key = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(null_key);
+                // Keyed like every other draw, so a seeded request drafts, and so emits, the same again.
+                const key = seedKey(self.nextDraw());
+                defer _ = mlx.mlx_array_free(key);
                 var sampled = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(sampled);
-                try mlx.check(mlx.mlx_random_categorical(&sampled, logq, -1, null_key, s));
+                try mlx.check(mlx.mlx_random_categorical(&sampled, logq, -1, key, s));
                 try mlx.check(mlx.mlx_array_eval(sampled));
                 const sd = mlx.mlx_array_data_int32(sampled) orelse return error.MlxArrayDataNull;
                 prev = @intCast(sd[0]);
@@ -877,9 +883,12 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         self.completion_tokens,
         self.max_tokens,
     );
+    const cut = self.draftCut(t1, drafts[0..accepted]);
+    if (cut) |i| accepted = @intCast(i);
     if (serial) self.sampling.draw = self.generated_ids.items.len + accepted + 2;
 
     const next_pending: u32 = blk: {
+        if (cut != null) break :blk drafts[accepted];
         if (batched_accept) |*bg| {
             try mlx.check(mlx.mlx_array_eval(bg.corr_samples));
             const corr_data = mlx.mlx_array_data_int32(bg.corr_samples) orelse return error.MlxArrayDataNull;
@@ -1022,11 +1031,11 @@ pub const DFLASH_COPY_MAX: u32 = dflash_policy.MAX_DRAFTS;
 /// the record's own landing bands (the band its last proposal matched in),
 /// against this request's measured plain cost. `pol.copy` is deliberately
 /// untouched — that ladder stays trained by in-context copies alone.
-fn recordRowsFor(rd: *const recall_mod.Reader, avail: usize, plain_ms: f32) u32 {
+fn recordRowsFor(ladder: dflash_policy.VerifyLadder, rd: *const recall_mod.Reader, avail: usize, plain_ms: f32) u32 {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(avail, p.len);
     @memset(p[0..n], @floatCast(rd.landingRate()));
-    return dflash_policy.chooseRows(p[0..n], &dflash_policy.priorCosts(plain_ms)).rows;
+    return dflash_policy.chooseRows(p[0..n], &dflash_policy.priorCostsFor(ladder, plain_ms)).rows;
 }
 
 /// A round whose drafts are the context's own continuation after `t1` (an echo, an edit, a repeated block):
@@ -1036,7 +1045,7 @@ pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, 
     // A whole-block target's assistant out-drafts a short match: it takes a copy only as a quoted span.
     const min_suffix = if (self.xfm.config.caps().dflash_whole_block) mtp_lookup.STRONG_SUFFIX else mtp_lookup.MIN_SUFFIX;
     const idx = try self.mtpLookupIndex(allocator);
-    var found = idx.matchBest(t1, DFLASH_COPY_MAX);
+    var found = idx.copyAfter(t1, DFLASH_COPY_MAX, min_suffix);
     var from_record = false;
     if (found == null or found.?.draft.len == 0 or found.?.suffix < min_suffix) {
         // Recall (sdk/recall): the persistent record's continuation when the
@@ -1060,9 +1069,9 @@ pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, 
     const avail: usize = @min(f.draft.len, DFLASH_COPY_MAX, @as(usize, self.max_tokens -| self.completion_tokens -| 1));
     if (avail == 0) return null;
     const rows = pinnedRows(pol, avail) orelse if (from_record)
-        recordRowsFor(&self.recall.?, avail, pol.plain.ms)
+        recordRowsFor(pol.ladder, &self.recall.?, avail, pol.plain.ms)
     else
-        dflash_policy.copyRowsFor(&pol.copy, f.suffix, avail, pol.plain.ms);
+        dflash_policy.copyRowsForLadder(pol.ladder, &pol.copy, f.suffix, avail, pol.plain.ms);
     if (rows < 2) return null;
     const m: u32 = rows - 1;
     var ids: [dflash_policy.MAX_DRAFTS]i32 = undefined;
@@ -1330,6 +1339,32 @@ pub fn dflashSettle(self: *Generator, allocator: std.mem.Allocator, covers: usiz
     if (dctx.absLen() > covers and covers >= dctx.base_pos) try dctx.cache.truncate(covers - dctx.base_pos, self.xfm.s);
 }
 
+/// Back from the batched group after a `.company` yield (`specYieldTick` calls this once the slot
+/// stops yielding): re-arm on a FRESH assistant window. Plain rounds never extended `dflash_ctx`,
+/// so its pre-yield rows are stale by the overlap's length — a late-starting window at the live
+/// position is self-consistent (sliding-window semantics, the same rule hot-prefix reuse leans on).
+/// The first round back seeds it through `dflashPlainRound` via the empty-window gate, so the
+/// re-arm costs one plain forward and recovers drafting as captures accumulate.
+pub fn rearmDflashAfterCompany(self: *Generator, allocator: std.mem.Allocator) !void {
+    std.debug.assert(self.spec_disabled_runtime and self.spec_disable_reason == .company);
+    const model = self.dflash orelse return;
+    // Parked captures cover positions behind the fresh window — drop them.
+    for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
+    self.dflash_pending.clearRetainingCapacity();
+    self.dflash_pending_rounds = 0;
+    self.dflash_pending_rows = 0;
+    const moe_path = self.xfm.moe_layers != null or plugin_driver.positionsOf(self.xfm) == .gdn;
+    const hybrid_path = plugin_driver.positionsOf(self.xfm) == .hybrid;
+    const anchor_pos: usize = if (moe_path or hybrid_path) self.ctx.moe_seq_offset.* else self.ctx.cache.step;
+    var fresh = try dflash_mod.DflashCtx.init(allocator, model, anchor_pos);
+    errdefer fresh.deinit();
+    if (self.dflash_ctx) |*d| d.deinit();
+    self.dflash_ctx = fresh;
+    self.spec_disabled_runtime = false;
+    self.spec_disable_reason = .none;
+    log.info("  dflash=re-armed (company left; assistant window restarts at {d})\n", .{anchor_pos});
+}
+
 pub fn dflashMtpFallbackActive(self: *const Generator) bool {
     return self.dflash_pol != null and self.mtp != null and self.dflash != null and !self.dflash_mtp_retired and
         self.dflash.?.lilicorr == null and self.dflash.?.markov == null and
@@ -1380,7 +1415,7 @@ pub fn dflashRecordDrafted(self: *Generator, tokens: usize, wall_ns: u64) void {
         pol.mtp_wall / pol.mtp_tok
     else
         self.dflashPlainMs();
-    pol.drafting.record(tok * ref_ms, wall_ms);
+    pol.drafting.recordAgainst(tok * ref_ms, wall_ms, ref_ms);
 }
 
 /// ms of a plain round for this request (policy rounds only).
@@ -1406,7 +1441,7 @@ pub fn dflashLazyPlanWidth(pol: *DflashPol, m_draft: u32, plain_ms: f32) u32 {
     if (pol.pin_rows > 0) return @max(@as(u32, 1), @min(pol.pin_rows, m_draft + 1) - 1);
     var p_acc: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     pol.acc.fill(p_acc[0..m_draft]);
-    var costs = dflash_policy.priorCosts(plain_ms);
+    var costs = dflash_policy.priorCostsFor(pol.ladder, plain_ms);
     const draft_sunk: f32 = if (pol.draft.ms > 0) pol.draft.ms else DFLASH_LAZY_DRAFT_SUNK_SHARE * plain_ms;
     for (1..costs.len) |r| costs[r] += draft_sunk;
     // Once drafting is committed for this round, verify at least one draft row (R >= 2).
@@ -1441,7 +1476,7 @@ pub fn dflashPolicyRows(self: *Generator, sel: *const dflash_mod.SelectedPath, m
     const pol = &self.dflash_pol.?;
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     for (sel.conf[0..m_draft], p[0..m_draft]) |c, *out| out.* = pol.calib.probability(c);
-    var costs = dflash_policy.priorCosts(self.dflashPlainMs());
+    var costs = dflash_policy.priorCostsFor(pol.ladder, self.dflashPlainMs());
     // The assistant draft forward + head + selector is already paid on this round:
     // include the measured sunk draft time when choosing R so we maximize
     // E[tokens(R)] / (draft_ms + verify_ms(R)) instead of discarding usable drafts for R=1.
@@ -1585,6 +1620,61 @@ test "lilicorr missing restored anchor takes a plain round and recovers it" {
     try gen.dflashFlushPending(a);
     try testing.expect(gen.dflash_ctx.?.anchor.ctx != null);
     try testing.expectEqual(gen.ctx.cache.step, gen.dflash_ctx.?.absLen());
+}
+
+// Bar: a seeded sampled request repeats itself when the drafter's Markov head draws the drafts.
+test "dflash: a seeded sampled request with a Markov-head drafter repeats itself" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp_trunk = std.testing.tmpDir(.{});
+    defer tmp_trunk.cleanup();
+    var trunk_buf: [512]u8 = undefined;
+    const trunk_path = trunk_buf[0..try tmp_trunk.dir.realPath(io, &trunk_buf)];
+    try dflash_mod.TinyFix.writeTrunk(io, tmp_trunk.dir, trunk_path, s);
+    var tmp_asst = std.testing.tmpDir(.{});
+    defer tmp_asst.cleanup();
+    var asst_buf: [512]u8 = undefined;
+    const asst_path = asst_buf[0..try tmp_asst.dir.realPath(io, &asst_buf)];
+    try dflash_mod.TinyFix.writeMarkovAssistant(io, tmp_asst.dir, asst_path, s);
+
+    var config = try model_mod.parseConfig(io, allocator, trunk_path);
+    defer config.deinit(allocator);
+    var tok_dummy: Tokenizer = undefined; // never read by the Generator
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
+    const want: usize = 24;
+
+    var runs: [2][want]u32 = undefined;
+    for (&runs) |*out| {
+        var xfm = try plugin_driver.load(io, allocator, &config, trunk_path, mlx.gpuStream()); // the transformer owns its stream
+        defer xfm.deinit();
+        var dm = try dflash_mod.loadDflash(io, allocator, mlx.gpuStream(), asst_path);
+        defer dm.deinit();
+        try dm.bind(&xfm);
+        // A trunk the row-exact kernels do not cover: its rounds draft by sampling instead of coupling to the draws.
+        xfm.config.row_exact_covered = false;
+        var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, want, .{ .temperature = 1.0, .seed = 7 }, &.{}, .{
+            .dflash_enabled = true,
+            .dflash = &dm,
+            .dflash_min_accepted_per_round = 0,
+        });
+        defer gen.deinit(allocator);
+        try testing.expect(!gen.sampling.keyed);
+        var n: usize = 0;
+        while (n < want) {
+            const res = (try gen.nextDflash(allocator)) orelse break;
+            defer allocator.free(res.tokens);
+            for (res.tokens) |t| {
+                if (n < want) out[n] = t;
+                n += 1;
+            }
+        }
+        try testing.expect(n >= want);
+        try testing.expect(gen.dflash_attempted > 0);
+    }
+    try testing.expectEqualSlices(u32, &runs[0], &runs[1]);
 }
 
 test "dflash: nextDflash greedy equals serial decode, invariants exact each round" {
@@ -2221,6 +2311,179 @@ test "dflash: lazy MTP fallback inside DFlashPol preserves both cache cursors an
     try testing.expectEqual(want, emitted);
     try testing.expect(gen.dflash_attempted >= 3 and gen.dflash_plain >= 1 and gen.dflash_mtp_rounds >= 2);
     try testing.expectEqualSlices(u32, &serial, &got);
+}
+
+fn hostF32(a: std.mem.Allocator, x: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, x, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f));
+    return a.dupe(f32, mlx.mlx_array_data_float32(f).?[0..mlx.mlx_array_size(f)]);
+}
+
+test "forced span: an M-RoPE MTP head takes the window's forwards into its history and a draft model its last row, as a prefill builds them" {
+    // Bar: after the window and its release drain, spec is on and the drafter drafts as one prefilled over the reply.
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp_trunk = testing.tmpDir(.{});
+    defer tmp_trunk.cleanup();
+    var trunk_buf: [512]u8 = undefined;
+    const trunk_path = trunk_buf[0..try tmp_trunk.dir.realPath(io, &trunk_buf)];
+    try dflash_mod.TinyFix.writeTrunk(io, tmp_trunk.dir, trunk_path, s);
+    var tmp_mtp = testing.tmpDir(.{});
+    defer tmp_mtp.cleanup();
+    var mtp_buf: [512]u8 = undefined;
+    const mtp_path = mtp_buf[0..try tmp_mtp.dir.realPath(io, &mtp_buf)];
+    try writeTinyMtpForTrunk(io, tmp_mtp.dir, mtp_path, s);
+    var config = try model_mod.parseConfig(io, allocator, trunk_path);
+    defer config.deinit(allocator);
+    var xfm = try plugin_driver.load(io, allocator, &config, trunk_path, mlx.gpuStream());
+    defer xfm.deinit();
+    var mm = try mtp_mod.loadMtp(io, allocator, mlx.gpuStream(), mtp_path);
+    defer mm.deinit();
+    xfm.config.attn_output_gate = true;
+    try mm.bind(&xfm);
+    xfm.config.attn_output_gate = false;
+
+    var tok_dummy: Tokenizer = undefined;
+    const greedy = SamplingParams{ .temperature = 0.0 };
+    const opts: Generator.InitOptions = .{ .mtp_enabled = true, .mtp = .{ .qwen = &mm }, .model_has_mtp = true };
+    const Probe = struct {
+        /// The head's draft logits for `next` beside `last_hidden`, on the host.
+        fn draft(a: std.mem.Allocator, gen: *Generator, next: u32) ![]f32 {
+            const id: i32 = @intCast(next);
+            const id_arr = mlx.mlx_array_new_data(&id, &[_]c_int{1}, 1, .int32);
+            defer _ = mlx.mlx_array_free(id_arr);
+            const out = try gen.mtp.?.forward(gen.xfm, &gen.mtp_cache.?, id_arr, gen.last_hidden, @intCast(gen.mtp_cache.?.step()), .logits, null, null);
+            defer if (out.hidden_next.ctx != null) {
+                _ = mlx.mlx_array_free(out.hidden_next);
+            };
+            defer _ = mlx.mlx_array_free(out.logits);
+            return hostF32(a, out.logits, gen.xfm.s);
+        }
+        /// The head's history keys (its first layer), on the host.
+        fn keys(a: std.mem.Allocator, gen: *Generator) ![]f32 {
+            return hostF32(a, gen.mtp_cache.?.kv().?.entries[0].key_view, gen.xfm.s);
+        }
+    };
+
+    // The window's flow: seed the pending row, one forced token per tick, the release drain.
+    const mrope_table = [_]i32{ 0, 0, 0 };
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22 };
+    const forced = [_]u32{ 17, 4 };
+    var reply: std.ArrayList(u32) = .empty;
+    defer reply.deinit(allocator);
+    var next: u32 = 0;
+    var hist: usize = 0;
+    const got = blk: {
+        var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, 16, greedy, &.{}, opts);
+        defer gen.deinit(allocator);
+        // A text request's head re-seeds instead; an M-RoPE one cannot. Past its one-row table the head ropes as text.
+        try testing.expect(!gen.mtpSpanJoinsHistory());
+        gen.ctx.mrope_pos = &mrope_table;
+        gen.ctx.mrope_total = 1;
+        gen.ctx.mrope_delta = 0;
+        defer gen.ctx.mrope_pos = null;
+        try testing.expect(gen.mtpSpanJoinsHistory());
+        try testing.expect(try gen.seedPendingLogits(allocator));
+        for (forced) |f| {
+            const r = try gen.commitForcedTokens(allocator, &.{f});
+            defer allocator.free(r.emitted);
+            try testing.expect(r.synced);
+            try reply.appendSlice(allocator, r.emitted);
+        }
+        switch (try gen.drainPipelineForSpec(allocator)) {
+            .drained => |t| try reply.append(allocator, t),
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expect(!gen.spec_disabled_runtime and gen.mtp_serial_exit == .none);
+        next = gen.next_token_id;
+        hist = gen.mtpCommittedHistoryLen();
+        break :blk try Probe.draft(allocator, &gen, next);
+    };
+    defer allocator.free(got);
+    try testing.expectEqualSlices(u32, &forced, reply.items[1..]);
+
+    // `commitForcedTick`'s flow from the spec exit: the pending token and every forced one in one span.
+    var span_keys: []f32 = &.{};
+    defer allocator.free(span_keys);
+    const got_span = blk: {
+        var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, 16, greedy, &.{}, opts);
+        defer gen.deinit(allocator);
+        gen.ctx.mrope_pos = &mrope_table;
+        gen.ctx.mrope_total = 1;
+        gen.ctx.mrope_delta = 0;
+        defer gen.ctx.mrope_pos = null;
+        const r = try gen.commitForcedTokens(allocator, &forced);
+        defer allocator.free(r.emitted);
+        try testing.expect(r.synced);
+        try testing.expectEqualSlices(u32, reply.items[0..2], r.emitted);
+        try testing.expect(try gen.drainPipelineForSpec(allocator) == .drained);
+        try testing.expectEqual(next, gen.next_token_id);
+        try testing.expectEqual(hist, gen.mtpCommittedHistoryLen());
+        span_keys = try Probe.keys(allocator, &gen);
+        break :blk try Probe.draft(allocator, &gen, next);
+    };
+    defer allocator.free(got_span);
+
+    // A draft model reads only the last row's hidden: the same flow on a plain generator with one bound.
+    const Model = std.meta.Child(std.meta.Child(@TypeOf(@as(Generator, undefined).drafter)));
+    const dm = try allocator.create(Model);
+    defer allocator.destroy(dm);
+    const seeded = blk: {
+        var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, 16, greedy, &.{}, .{ .skip_lazy_preforward = true });
+        defer gen.deinit(allocator);
+        gen.drafter = dm;
+        defer gen.drafter = null;
+        gen.last_hidden = mlx.mlx_array_new();
+        gen.has_last_hidden = true;
+        try testing.expect(try gen.seedPendingLogits(allocator));
+        for (forced) |f| {
+            const r = try gen.commitForcedTokens(allocator, &.{f});
+            defer allocator.free(r.emitted);
+            try testing.expect(r.synced);
+        }
+        try testing.expect(try gen.drainPipelineForSpec(allocator) == .drained);
+        try testing.expectEqual(next, gen.next_token_id);
+        break :blk try hostF32(allocator, gen.last_hidden, s);
+    };
+    defer allocator.free(seeded);
+
+    // The same tokens as a prompt.
+    const whole = try std.mem.concat(allocator, u32, &.{ &prompt, reply.items });
+    defer allocator.free(whole);
+    var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, whole, 16, greedy, &.{}, opts);
+    defer gen.deinit(allocator);
+    try testing.expectEqual(gen.next_token_id, next);
+    try testing.expectEqual(gen.mtpCommittedHistoryLen(), hist);
+    const row = try hostF32(allocator, gen.last_hidden, s);
+    defer allocator.free(row);
+    try testing.expectEqual(row.len, seeded.len);
+    // Within bf16 drift of the prefill's last row; any other row misses by far more.
+    for (row, seeded) |w, g| try testing.expectApproxEqAbs(w, g, 0.4);
+    const want = try Probe.draft(allocator, &gen, next);
+    defer allocator.free(want);
+    const want_keys = try Probe.keys(allocator, &gen);
+    defer allocator.free(want_keys);
+    // [1, heads, rows, dim]. The span's rows, each paired with the hidden before it, match the prefill's; a row paired
+    // with its own hidden misses by far more.
+    const shape = mlx.getShape(gen.mtp_cache.?.kv().?.entries[0].key_view);
+    const heads: usize = @intCast(shape[1]);
+    const dim: usize = @intCast(shape[3]);
+    const rows = span_keys.len / (heads * dim);
+    try testing.expect(rows > prompt.len);
+    for (0..heads) |hd| for (prompt.len - 1..rows) |r| for (0..dim) |i| {
+        try testing.expectApproxEqAbs(want_keys[hd * (want_keys.len / heads) + r * dim + i], span_keys[hd * rows * dim + r * dim + i], 0.3);
+    };
+    try testing.expectEqual(want.len, got.len);
+    // Within bf16 drift of the prefilled head; a history with the window's hole misses by far more.
+    for (want, got, got_span) |w, g, g2| {
+        try testing.expectApproxEqAbs(w, g, 0.15);
+        try testing.expectApproxEqAbs(w, g2, 0.15);
+    }
 }
 
 test "dflash: a standby MTP round that trips the head's acceptance gate retires the head, and DFlash keeps probing" {

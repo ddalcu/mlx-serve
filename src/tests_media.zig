@@ -85,8 +85,10 @@ test {
     _ = @import("plugins/stable_audio3/stable_audio.zig");
     _ = @import("plugins/yue2/yue2.zig");
     _ = @import("sdk/bases/dit.zig");
-    _ = @import("plugins/trellis2/sparse.zig");
+    _ = @import("sdk/mesh/sparse.zig");
+    _ = @import("sdk/mesh/ss_decoder.zig");
     _ = @import("plugins/trellis2/trellis2.zig");
+    _ = @import("sdk/vision/dinov2.zig");
     _ = @import("sdk/vision/dinov3.zig");
     _ = @import("plugins/trellis2/mesh.zig");
     _ = @import("plugins/trellis2/remesh.zig");
@@ -100,4 +102,10 @@ test {
     _ = @import("sdk/mesh/rasterize.zig");
     _ = @import("sdk/mesh/texinpaint.zig");
     _ = @import("sdk/mesh/bake.zig");
+    _ = @import("plugins/stella_gnm_motion/frontend.zig");
+    _ = @import("plugins/stella_gnm_motion/wavlm.zig");
+    _ = @import("plugins/stella_gnm_motion/flow.zig");
+    _ = @import("plugins/stella_gnm_motion/stream.zig");
+    _ = @import("plugins/stella_gnm_motion/noise.zig");
+    _ = @import("plugins/stella_gnm_motion/ane.zig");
 }

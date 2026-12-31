@@ -231,7 +231,11 @@ pub fn hcReadFused(
 
 test "fused hyper-connection read matches the op chain per element, at every packed width and dense bf16" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    for ([_]u32{ 4, 5, 6, 8 }) |bits| for ([_]u32{ 64, 128 }) |gs| try hcFusedReadParity(bits, gs);
+    for ([_]u32{ 4, 5, 6, 8 }) |bits| {
+        // The CUDA read serves no 5- or 6-bit pack.
+        if (!mlx.metalKernelsAvailable() and (bits == 5 or bits == 6)) continue;
+        for ([_]u32{ 64, 128 }) |gs| try hcFusedReadParity(bits, gs);
+    }
     try hcFusedReadParity(16, 64);
 }
 
@@ -534,7 +538,7 @@ fn hcFusedReadParity(bits: u32, gs: u32) !void {
             _ = mlx.mlx_array_free(many.mixed);
             _ = mlx.mlx_array_free(many.inj);
         }
-        try testing.expectEqual(served_before + 1, hc_decode2.served_vec);
+        if (mlx.metalKernelsAvailable()) try testing.expectEqual(served_before + 1, hc_decode2.served_vec);
         var r: c_int = 0;
         while (r < rows) : (r += 1) {
             const st3 = [_]c_int{ 1, 1, 1 };
@@ -568,7 +572,7 @@ fn hcFusedReadParity(bits: u32, gs: u32) !void {
 }
 
 test "hc prefill: pending write, normalized streams, fused inject projection and BF16 mix across shapes" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
     const s = mlx.gpuStream();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator });
@@ -915,7 +919,7 @@ test "hc prefill: B=32 and B=64 S=1 batched decode match unfused hcGroupNorm + m
 }
 
 test "hc prefill: batched verify (B=4..33, S=2) WR=0/1 matches compiled chain and upMix past 64 rows" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
     const nax = @import("../../mlx/device.zig").naxAvailable();
     const s = mlx.gpuStream();

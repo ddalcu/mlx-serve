@@ -248,7 +248,7 @@ fn randTriple(rows: c_int, d: c_int, s: mlx.mlx_stream) ![3]mlx.mlx_array {
 }
 
 test "addNorm declines, and stays declined, when the GPU refuses the looped width's threadgroup" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     mlx.installErrorHandler();
     const s = mlx.gpuStream();
     looped_nt_override = 2048;
@@ -274,7 +274,7 @@ test "addNorm declines, and stays declined, when the GPU refuses the looped widt
 test "addNorm returns each call's own [B,S,D] layout at one row count" {
     // The bar: a 16-row verify ([1,16,D]) followed by a 16-slot batched tick ([16,1,D]) each get
     // outputs in their input's shape; a config cached by row count alone hands the second the first's.
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const eps = mlx.mlx_array_new_float(1e-6);
     defer _ = mlx.mlx_array_free(eps);
@@ -300,7 +300,7 @@ test "addNorm returns each call's own [B,S,D] layout at one row count" {
 }
 
 test "addNorm is bit-equal to add -> fast::rms_norm on both sides of MLX's looped limit" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const eps = mlx.mlx_array_new_float(1e-6);
     defer _ = mlx.mlx_array_free(eps);

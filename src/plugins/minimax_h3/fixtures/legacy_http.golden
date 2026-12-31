@@ -1,27 +1,24 @@
-== video 0 82127 ca93dde2ea2177d86eb353d126386351e338e407c6add580c7cff29351fc6e40
-== video 1 82421 857ce3be9ba5b5722cf0cad71817edbec2350d63e2ec870e450d0b3f42359f9c
-== video 2 165 2d1c9bed6f376354526f6ec31082ef8b72efc2832cd9bdc6ce7a7da3cf17fbd5
+== video 0 82095 bf4526f3f3bbd4fe9589fca4270893b4a3fc7fa88df858530ef3a8db3e010486
+== video 1 82389 a0e8cf94dc810d374cc44487a67f3aacfc1aa0aecc61d54f46448baf9fe7c801
+== video 2 133 cb755581a65b1f4ca25b7dd142856d1971f3e0706dba948fd32060679fdc1e31
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 40
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"missing 'prompt'"}}
-== video 3 189 cd4e16229a31fd12b30cdfcbe60fc890fa2122ecd6f3f5ae9e02629070265131
+== video 3 157 412d27ad074daf5b70588a9486fdfc4c251db5e9be63e34b284471613532a036
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 64
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"width and height must be multiples of 32"}}
-== video 4 258 d95f51f9b1de2a21306f479607e46b1776fa2e739315941c2da875c55881d920
+== video 4 226 a50fbc8e69dca951fcb1dc7221c756320d227e704875f619a8b34969400b2922
 HTTP/1.1 400 Error
 Content-Type: application/json
 Content-Length: 132
 Connection: close
-Access-Control-Allow-Origin: *
 
 {"error":{"message":"this MiniMax-H3 pack does not support references (it declares no 'ref2va' task) — load a REF2VA checkpoint"}}
 == row 685 491aee60f7236dae3e5770f359057d3e65c71734c0041288c66a0c4cb0aa844d

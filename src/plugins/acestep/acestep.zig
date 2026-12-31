@@ -2429,7 +2429,7 @@ pub const Engine = struct {
         self.dit_layers = &.{};
         self.vae_conv_t1 = .{ null, null, null, null, null };
         self.rope_inv_freq = .{ .ctx = null };
-        self.s = mlx.mlx_default_gpu_stream_new();
+        self.s = mlx.gpuStream();
         self.cfg = try parseCfg(allocator, try config_fields.read(io, &cfg_buf, model_dir, "config.json"));
         self.te_cfg = try parseQwenCfg(allocator, try config_fields.read(io, &cfg_buf, model_dir, "text_encoder/config.json"));
         self.low_mem = low_mem;

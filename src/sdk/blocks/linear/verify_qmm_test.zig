@@ -298,6 +298,7 @@ test "verifyQmmParityVerdict: reduction-order noise passes, a gross or systemati
 }
 
 test "verifyQmm: the plain-SIMD tiles match stock qmm at 5/6/8-bit affine too" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     // The split-K and msg tiles were 4-bit specializations by construction, so
     // every non-4-bit pack fell through to stock on the whole M1-M4 line — the
     // Qwen3.8-27B 6-bit pack (95.0% top-1 against bf16 vs the 4-bit pack's
@@ -428,6 +429,7 @@ test "mixedPlainShapeEnabled: adoption is what was MEASURED, per width and per s
 }
 
 test "verifyQmm: split-K + msg + NAX verify-width kernels match stock qmm (4-bit affine)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     // The spec-verify fast path: stock MLX qmm is tuned for M=1 (qmv) and
     // large M (steel); the 2..8-row verify shapes fall in a dead zone.
     // Port of MTPLX's split-K verify kernel family (verify_kernels.py,

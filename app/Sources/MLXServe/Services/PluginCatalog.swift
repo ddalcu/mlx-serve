@@ -139,9 +139,9 @@ enum PluginCatalog {
         return version == running ? dir : nil
     }
 
-    /// The running release's kit asset, or nil for a version no release carries (a release is digits and dots).
+    /// The running release's kit asset, or nil for a version no release carries (`X.Y.Z`, or `X.Y.Z-pre-release.N`).
     static func kitURL(version: String) -> URL? {
-        guard !version.isEmpty, version.allSatisfy({ $0.isNumber || $0 == "." }) else { return nil }
+        guard UpdateChecker.parseCalVer(version) ?? UpdateChecker.parsePreRelease(version) != nil else { return nil }
         return URL(string: "https://github.com/\(UpdateChecker.repo)/releases/download/v\(version)/mlx-serve-plugin-kit-\(version).tar.gz")
     }
 
