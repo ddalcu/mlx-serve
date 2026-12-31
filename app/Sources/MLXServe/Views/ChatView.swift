@@ -2700,7 +2700,9 @@ struct ChatDetailView: View {
                 appState.editAssistantMessage(in: sessionId, messageId: m.id, newText: newText)
             }
         }
-        let onRegenerate: (() -> Void)? = (m.role == .assistant && m.id == lastAssistantMessageId)
+        // A failure card retries only when that can help.
+        let onRegenerate: (() -> Void)? = (m.role == .assistant && m.id == lastAssistantMessageId
+                && (m.errorNotice?.offersRetry(isLatest: isLast, canRegenerate: canRegenerate) ?? true))
             ? { regenerateLastResponse() }
             : nil
         // Only the last message: a continuation streams into the END of the
@@ -4541,7 +4543,7 @@ struct MessageBubble: View {
         // A failure notice is not model output: it renders as its own card
         // across the column, never inside an assistant bubble.
         if let notice = message.errorNotice {
-            ChatErrorCard(notice: notice, onIncreaseContext: onIncreaseContext)
+            ChatErrorCard(notice: notice, onIncreaseContext: onIncreaseContext, onRetry: onRegenerate)
         } else {
             messageBody
         }

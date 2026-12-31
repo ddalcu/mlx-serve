@@ -62,6 +62,8 @@ enum APIError: LocalizedError {
     static func errorType(fromBody data: Data) -> String? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let err = obj["error"] as? [String: Any] else { return nil }
+        // The prefill memory refusal is typed as a plain bad request; its reason says what it is.
+        if err["reason"] as? String == "memory_refused" { return "insufficient_memory" }
         if let type = err["type"] as? String, !type.isEmpty { return type }
         if let code = err["code"] as? String, !code.isEmpty { return code }
         return nil
@@ -879,8 +881,7 @@ class APIClient {
             let snippet = body.trimmingCharacters(in: .whitespacesAndNewlines)
             print("[APIClient] Bad response: HTTP \(statusCode) body=\(snippet.prefix(400))")
             try? "Bad response: HTTP \(statusCode)\nBody: \(snippet)\n".write(toFile: NSString(string: "~/.mlx-serve/debug.log").expandingTildeInPath, atomically: true, encoding: .utf8)
-            let detail = snippet.isEmpty ? "" : " — \(snippet.prefix(300))"
-            continuation.finish(throwing: APIError.badStatus(code: statusCode, detail: String(detail)))
+            continuation.finish(throwing: APIError.fromHTTP(code: statusCode, body: Data(snippet.utf8)))
             return
         }
 
@@ -919,6 +920,13 @@ class APIClient {
             // Check for server-side error events
             if let error = chunk["error"] as? [String: Any],
                let message = error["message"] as? String {
+                // A memory failure ends the turn as an error, so the chat can offer a way out.
+                let type = APIError.errorType(fromBody: jsonData)
+                if MediaErrorNotice.isMemoryCode(type) {
+                    continuation.finish(throwing: APIError.badStatus(
+                        code: error["code"] as? Int ?? 503, detail: message, errorType: type))
+                    return
+                }
                 continuation.yield(.content("\n\n[Server Error: \(message)]"))
                 continuation.yield(.done)
                 continuation.finish()

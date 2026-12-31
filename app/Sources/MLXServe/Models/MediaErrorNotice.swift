@@ -159,13 +159,13 @@ struct MediaErrorNotice: Equatable {
         guard !otherModels.isEmpty else { return rawMessage }
         if otherModels.count == 1 {
             return L10n.format(
-                "Not enough memory to start generation because %@ is currently loaded in memory. Unload it to free memory and retry.",
+                "%@ is using memory. Unload it to free memory, then retry.",
                 Self.formattedLabel(for: otherModels[0])
             )
         }
         let names = otherModels.map(Self.formattedLabel(for:)).joined(separator: ", ")
         return L10n.format(
-            "Not enough memory to start generation because other models (%@) are currently loaded in memory. Unload them to free memory and retry.",
+            "Other loaded models are using memory: %@. Unload them to free memory, then retry.",
             names
         )
     }
