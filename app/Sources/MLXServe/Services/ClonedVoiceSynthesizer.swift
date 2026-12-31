@@ -19,12 +19,11 @@ import AVFoundation
 @MainActor
 /// Which neural voice an utterance should use, or nil for the system voice.
 ///
-/// Each backend accepts a different set of voice controls. A Phonon 31M
-/// request uses the checkpoint's default English speaker.
+/// Each backend accepts a different set of voice controls.
 enum NeuralVoice: Equatable, Sendable {
     case clone(clipPath: String)
     case kokoro(voice: String)
-    case phonon
+    case phonon(voice: String)
     case lfm3(voice: String)
     case customTTS(CustomVoice)
 
@@ -32,9 +31,8 @@ enum NeuralVoice: Equatable, Sendable {
     var id: String {
         switch self {
         case .customTTS(let config): return config.model
-        case .phonon: return "default"
         case .clone(let path): return path
-        case .kokoro(let v), .lfm3(let v): return v
+        case .kokoro(let v), .phonon(let v), .lfm3(let v): return v
         }
     }
 }
@@ -52,7 +50,7 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
     private let systemVoice: () -> String?
     private let synthesizeClone: CloneSynth
     private let playClone: ClonePlay
-    private var streamPhonon: ((String) async -> Bool)?
+    private var streamPhonon: ((String, NeuralVoice) async -> Bool)?
     private var playTask: Task<Void, Never>?
     /// Silence the in-flight clone clip immediately (barge-in).
     private let stopClonePlayback: () -> Void
@@ -65,7 +63,7 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
     private var texts: [(String, NeuralVoice)] = []
     /// Synthesized audio — or the fallback text of a failed synthesis —
     /// awaiting playback in submit order (pipeline stage 2).
-    private enum Utterance { case clone(Data), stream(String), fallback(String) }
+    private enum Utterance { case clone(Data), stream(String, NeuralVoice), fallback(String) }
     private var playQueue: [Utterance] = []
     private var synthPumping = false
     private var playPumping = false
@@ -129,9 +127,9 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
             unloadClone: { await tts.unload() },
             prewarmClone: { sel in await tts.prewarm(voice: sel) }
         )
-        streamPhonon = { text in
+        streamPhonon = { text, voice in
             var started = false
-            let wav = await tts.synthesize(text: text, voice: .phonon) { frame in
+            let wav = await tts.synthesize(text: text, voice: voice) { frame in
                 if pcm.enqueue(frame) { started = true }
             }
             guard !Task.isCancelled else { return true }
@@ -205,8 +203,8 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
         Task { [weak self] in
             while let self, self.generation == gen, !self.texts.isEmpty {
                 let (text, sel) = self.texts.removeFirst()
-                if sel == .phonon, self.streamPhonon != nil {
-                    self.playQueue.append(.stream(text))
+                if case .phonon = sel, self.streamPhonon != nil {
+                    self.playQueue.append(.stream(text, sel))
                     self.pumpPlay()
                     continue
                 }
@@ -230,8 +228,8 @@ final class ClonedVoiceSynthesizer: SpeechSynthesizing {
         playTask = Task { [weak self] in
             while let self, self.generation == gen, !self.playQueue.isEmpty {
                 switch self.playQueue.removeFirst() {
-                case .stream(let text):
-                    let played = await self.streamPhonon?(text)
+                case .stream(let text, let voice):
+                    let played = await self.streamPhonon?(text, voice)
                     if self.generation == gen, played != true { await self.speakViaSystem(text) }
                 case .clone(let audio):
                     await self.playClone(audio)
@@ -345,6 +343,9 @@ final class VoiceCloneTTS {
         }
         guard let dir else { return nil }
         do {
+            if case .phonon(let voice) = sel {
+                try await PhononVoiceCatalog.prepare(voice, in: URL(fileURLWithPath: dir))
+            }
             let port = try await server.ensureRunning(forGenModelDir: dir)
             if loadedModelId == nil || loadedDir != dir {
                 let info = try await server.loadModel(id: dir)

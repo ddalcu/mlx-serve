@@ -397,6 +397,8 @@ struct ServerOptions: Codable, Equatable {
     /// (`"af_bella,af_sky"`) — the reference's own convention, passed through
     /// verbatim.
     var kokoroVoice: String = "af_heart"
+    /// Which Phonon voice to speak with; "default" is the model's own.
+    var phononVoice: String = "default"
     /// Which LFM3 voice to speak with (`<language>-<female|male>`, listed on its `/v1/models` row).
     var lfm3Voice: String = "american-english-female"
     /// Wake phrase for hands-free voice mode ("hey loki" by default). Stored
@@ -1197,6 +1199,7 @@ extension ServerOptions {
         }
         if let v = try? c.decode(CustomVoice.self, forKey: .customVoice) { customVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .kokoroVoice) { kokoroVoice = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .phononVoice) { phononVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .lfm3Voice) { lfm3Voice = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .voiceSilenceTimeout) {
             voiceSilenceTimeout = min(Self.voiceSilenceRange.upperBound, max(Self.voiceSilenceRange.lowerBound, v))

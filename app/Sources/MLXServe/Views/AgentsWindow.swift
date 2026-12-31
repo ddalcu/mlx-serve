@@ -1101,8 +1101,8 @@ private struct AgentEditor: View {
         switch agent.voice {
         case .customTTS(let config):
             previewer.preview(.customTTS(config))
-        case .phonon:
-            previewer.preview("default", engine: .phonon)
+        case .phonon(let v):
+            previewer.preview(v, engine: .phonon)
         case .kokoro(let v) where !v.trimmingCharacters(in: .whitespaces).isEmpty:
             previewer.preview(v)
         case .clone(let path) where !path.isEmpty:
@@ -1197,6 +1197,7 @@ private struct AgentVoiceMenu: View {
     let cloneAvailable: Bool
     let onAddClip: () -> Void
     let onRevealClips: () -> Void
+    @State private var phononGroups: [PhononVoiceCatalog.Group] = []
 
     /// The menu alone — the "Voice" label belongs to the `AgentEditorRow` this
     /// sits in, which also owns the caption under it. A `LabeledContent` here
@@ -1215,7 +1216,16 @@ private struct AgentVoiceMenu: View {
                         }
                     }
                 }
-                choice("Phonon (English)", isOn: voice == .phonon) { voice = .phonon }
+                Menu("Phonon (English)") {
+                    choice("Default", isOn: voice == .phonon("default")) { voice = .phonon("default") }
+                    ForEach(phononGroups) { group in
+                        Menu(group.title) {
+                            ForEach(group.voices) { v in
+                                choice(v.name, isOn: voice == .phonon(v.id)) { voice = .phonon(v.id) }
+                            }
+                        }
+                    }
+                }
                 Menu("LFM3") {
                     ForEach(lfm3Voices, id: \.self) { v in
                         choice(LFM3Voice.displayName(v), isOn: voice == .lfm3(v)) { voice = .lfm3(v) }
@@ -1250,6 +1260,7 @@ private struct AgentVoiceMenu: View {
                 Text(L10n.text(label))
             }
             .fixedSize()
+            .task { phononGroups = (try? await PhononVoiceCatalog.groups(repo: AudioModelPreset.phonon31M.repo)) ?? [] }
     }
 
     /// One tickable row — a real Button so the whole row is the hit target.
@@ -1267,7 +1278,8 @@ private struct AgentVoiceMenu: View {
         case .none:
             return "App voice"
         case .customTTS: return "Custom TTS"
-        case .phonon: return "Phonon (English)"
+        case .phonon("default"): return "Phonon (English)"
+        case .phonon(let v): return phononGroups.flatMap(\.voices).first { $0.id == v }?.name ?? v
         case .kokoro(let v):
             return v.trimmingCharacters(in: .whitespaces).isEmpty
                 ? "App voice" : KokoroVoiceCatalog.displayName(for: v)

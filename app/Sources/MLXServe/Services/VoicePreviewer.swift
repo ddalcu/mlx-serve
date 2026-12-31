@@ -60,7 +60,7 @@ final class VoicePreviewer: ObservableObject {
         let voice = spec.trimmingCharacters(in: .whitespaces)
         guard !voice.isEmpty else { return }
         switch engine {
-        case .phonon: preview(.phonon)
+        case .phonon: preview(.phonon(voice: voice))
         case .lfm3: preview(.lfm3(voice: voice))
         default: preview(.kokoro(voice: voice))
         }

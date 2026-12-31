@@ -140,6 +140,47 @@ struct KokoroVoicePicker: View {
     }
 }
 
+/// Phonon's own voice ("default") and the ones its pack or catalog lists.
+struct PhononVoicePicker: View {
+    let repo: String
+    @Binding var groups: [PhononVoiceCatalog.Group]
+    @Binding var selection: String
+    @State private var error: String?
+
+    var body: some View {
+        Picker("Voice", selection: $selection) {
+            Text("Default").tag("default")
+            // A saved voice keeps its row while the list loads, or when it cannot.
+            if selection != "default", !groups.contains(where: { $0.voices.contains { $0.id == selection } }) {
+                Text(verbatim: selection).tag(selection)
+            }
+            ForEach(groups) { group in
+                Section(group.title) {
+                    ForEach(group.voices) { voice in
+                        Text(voice.name).tag(voice.id)
+                    }
+                }
+            }
+        }
+        .task(id: repo) {
+            groups = []
+            error = nil
+            do {
+                let found = try await PhononVoiceCatalog.groups(repo: repo)
+                if !Task.isCancelled { groups = found }
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
+        if let error {
+            Text(error).font(.app(.caption)).foregroundStyle(.secondary)
+        } else if !groups.isEmpty && groups.first?.id != "built-in" {
+            Text("Additional voices download on first use (~250 KB each).")
+                .font(.app(.caption)).foregroundStyle(.secondary)
+        }
+    }
+}
+
 /// Which of the Voice pane's inputs the chosen model actually takes.
 enum VoiceGenInputs {
     /// True when the selected model can generate right now: a LAN pick, a
@@ -169,7 +210,6 @@ struct VoiceGenView: View {
     @AppStorage("audioGenKokoroVoice") private var kokoroVoice = "af_heart"
     @AppStorage("audioGenPhononVoice") private var phononVoice = ""
     @State private var phononGroups: [PhononVoiceCatalog.Group] = []
-    @State private var phononError: String?
     /// The voice and language picked for each model (`AudioGenSettings`).
     @State private var voices: [String: String] = [:]
     @State private var languages: [String: String] = [:]
@@ -255,36 +295,6 @@ struct VoiceGenView: View {
         return phononVoice
     }
 
-    @ViewBuilder private var phononVoicePicker: some View {
-        Picker("Voice", selection: Binding(get: { selectedVoice ?? "" }, set: { phononVoice = $0 })) {
-            Text("Default").tag("")
-            ForEach(phononGroups) { group in
-                Section(group.title) {
-                    ForEach(group.voices) { voice in
-                        Text(voice.name).tag(voice.id)
-                    }
-                }
-            }
-        }
-        .task(id: model.repo) {
-            phononGroups = []
-            phononError = nil
-            guard let path = ServerManager.resolveModelDir(repo: model.repo) else { return }
-            do {
-                let groups = try await PhononVoiceCatalog.groups(in: URL(fileURLWithPath: path))
-                if !Task.isCancelled { phononGroups = groups }
-            } catch {
-                if !Task.isCancelled { phononError = error.localizedDescription }
-            }
-        }
-        if let phononError {
-            Text(phononError).font(.app(.caption)).foregroundStyle(.secondary)
-        } else if !phononGroups.isEmpty && phononGroups.first?.id != "built-in" {
-            Text("Additional voices download on first use (~250 KB each).")
-                .font(.app(.caption)).foregroundStyle(.secondary)
-        }
-    }
-
     private func play(_ path: String) {
         clipPlayer.play(path, once: true)
     }
@@ -306,7 +316,9 @@ struct VoiceGenView: View {
                             selection: Binding(get: { choices.voice(kokoroVoice) ?? kokoroVoice }, set: { kokoroVoice = $0 }),
                             voices: choices.voices)
                     } else if usesPhononCatalog {
-                        phononVoicePicker
+                        PhononVoicePicker(
+                            repo: model.repo, groups: $phononGroups,
+                            selection: Binding(get: { selectedVoice ?? "default" }, set: { phononVoice = $0 }))
                     } else {
                         SpeechVoicePickers(choices: choices, voice: $voices[pickKey], language: $languages[pickKey],
                                            clipSetsVoice: clipSetsVoice)

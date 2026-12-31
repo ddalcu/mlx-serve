@@ -159,6 +159,7 @@ enum SettingsReset {
                 f("customVoice") { $0.customVoice = $1.customVoice },
                 f("voiceEngine") { $0.voiceEngine = $1.voiceEngine },
                 f("kokoroVoice") { $0.kokoroVoice = $1.kokoroVoice },
+                f("phononVoice") { $0.phononVoice = $1.phononVoice },
                 f("lfm3Voice") { $0.lfm3Voice = $1.lfm3Voice },
                 f("wakePhrase") { $0.wakePhrase = $1.wakePhrase },
                 f("voiceSilenceTimeout") { $0.voiceSilenceTimeout = $1.voiceSilenceTimeout },

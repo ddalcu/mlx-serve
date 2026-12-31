@@ -209,7 +209,8 @@ enum AgentVoice: Codable, Equatable, Hashable, Sendable {
     case system(String)
     /// Kokoro voice name, or a comma-separated blend ("af_bella,af_sky").
     case kokoro(String)
-    case phonon
+    /// Phonon voice id; "default" is the model's own.
+    case phonon(String)
     /// Qwen3-TTS voice clone; the reference clip's path.
     case clone(String)
     /// An LFM3 voice id (`<language>-<female|male>`).
@@ -230,8 +231,7 @@ enum AgentVoice: Codable, Equatable, Hashable, Sendable {
     var value: String {
         switch self {
         case .customTTS(let config): return config.model
-        case .phonon: return "default"
-        case .system(let v), .kokoro(let v), .clone(let v), .lfm3(let v): return v
+        case .system(let v), .kokoro(let v), .phonon(let v), .clone(let v), .lfm3(let v): return v
         }
     }
 
@@ -239,7 +239,7 @@ enum AgentVoice: Codable, Equatable, Hashable, Sendable {
         switch engine {
         case .system: self = .system(value)
         case .kokoro: self = .kokoro(value)
-        case .phonon: self = .phonon
+        case .phonon: self = .phonon(value.isEmpty ? "default" : value)
         case .clone: self = .clone(value)
         case .customTTS: self = .customTTS(CustomVoice(model: value))
         case .lfm3: self = .lfm3(value)

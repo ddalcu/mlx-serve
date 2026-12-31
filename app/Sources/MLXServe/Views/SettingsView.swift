@@ -3528,6 +3528,7 @@ private struct VoiceCloneSectionContent: View {
     /// Built lazily against the app's server so previews reuse the resident
     /// Kokoro model instead of loading it per click.
     @StateObject private var previewer = VoicePreviewer()
+    @State private var phononGroups: [PhononVoiceCatalog.Group] = []
     @EnvironmentObject private var downloads: DownloadManager
 
     private static let explainer = "A few seconds of clear speech that answers are spoken in."
@@ -3545,7 +3546,7 @@ private struct VoiceCloneSectionContent: View {
         case .kokoro:
             return "A small, very fast model (about 17x realtime, a tenth of the memory of the cloning model) with 54 built-in voices you can blend. It can't copy your voice."
         case .phonon:
-            return "Gradium's Phonon 31M reads English aloud using its built-in voice."
+            return "Gradium's Phonon 31M reads English aloud in the voice you pick."
         case .lfm3:
             return "LiquidAI's speech model: 19 languages, a female and a male voice each. When your chat model is LFM3 Audio or Omni, that same model reads the answers, with no second model."
         }
@@ -3578,7 +3579,10 @@ private struct VoiceCloneSectionContent: View {
             let bundle = AudioModelPreset.phonon31M.bundle
             BundleDownloadBar(bundle: bundle)
             if downloads.bundleReady(bundle) {
-                Button("Preview Phonon") { previewer.preview("default", engine: .phonon) }
+                PhononVoicePicker(repo: AudioModelPreset.phonon31M.repo, groups: $phononGroups,
+                                  selection: $appState.serverOptions.phononVoice)
+                    .frame(maxWidth: 320, alignment: .leading)
+                Button("Preview Phonon") { previewer.preview(appState.serverOptions.phononVoice, engine: .phonon) }
             }
         }
         if appState.serverOptions.voiceEngine == .kokoro {
@@ -4334,7 +4338,7 @@ struct CustomVoiceFields: View {
                                 if !config.voice.isEmpty && !speakers.contains(config.voice) {
                                     Text(verbatim: config.voice).tag(config.voice)
                                 }
-                                ForEach(speakers, id: \.self) { Text(verbatim: $0).tag($0) }
+                                ForEach(speakers, id: \.self) { Text(verbatim: SpeechChoices.voiceName($0)).tag($0) }
                             }.labelsHidden()
                         }
                     }
@@ -4345,7 +4349,17 @@ struct CustomVoiceFields: View {
                     }
                     GridRow {
                         Text("Language")
-                        TextField("Language (optional)", text: $config.language)
+                        if let languages = selected?.languages, languages.count > 1 {
+                            Picker("Language", selection: $config.language) {
+                                Text("Default").tag("")
+                                if !config.language.isEmpty && !languages.contains(config.language) {
+                                    Text(verbatim: config.language).tag(config.language)
+                                }
+                                ForEach(languages, id: \.self) { Text(verbatim: SpeechChoices.languageName($0)).tag($0) }
+                            }.labelsHidden()
+                        } else {
+                            TextField("Language (optional)", text: $config.language)
+                        }
                     }
                     GridRow {
                         Text("Seed")
