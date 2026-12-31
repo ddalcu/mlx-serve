@@ -288,7 +288,7 @@ struct ModelPaletteRowView: View, Equatable {
                                     .lineLimit(1)
                             }
                             Text(L10n.text(row.title))
-                                .font(.app(.callout).weight(.medium))
+                                .font(.app(.rowTitle).weight(.medium))
                                 .lineLimit(1)
                         }
                         if !row.detail.isEmpty {

@@ -427,7 +427,7 @@ private struct RecommendedModelTableRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(pick.name)
-                            .font(.app(.callout).weight(.medium))
+                            .font(.app(.rowTitle).weight(.medium))
                         if isRecommended {
                             Text("Recommended")
                                 .font(.app(.caption2).weight(.semibold))
@@ -1148,7 +1148,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
             Button { card = ModelCardRequest(repoId: bundle.primaryRepo, title: preset.name) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L10n.text(preset.name))
-                    .font(.app(.callout).weight(.medium))
+                    .font(.app(.rowTitle).weight(.medium))
 
                 Text(L10n.text(preset.description))
                     .font(.app(.caption))
@@ -1491,7 +1491,7 @@ private struct ModelBrowserRow: View {
             Button { card = ModelCardRequest(repoId: model.id, title: model.modelName) } label: {
             VStack(alignment: .leading, spacing: 1) {
                 Text(L10n.text(model.modelName))
-                    .font(.app(.callout).weight(.medium))
+                    .font(.app(.rowTitle).weight(.medium))
                     .lineLimit(1)
                 HStack(spacing: 6) {
                     Text(L10n.text(model.author))
@@ -2167,7 +2167,7 @@ private struct LocalModelRow: View {
                 // quant suffix so two quants of one GGUF repo are two
                 // distinguishable rows) survives as the subtext below —
                 Text(L10n.text(ModelDisplayName.pretty(model.displayLabel)))
-                    .font(.app(.callout).weight(.medium))
+                    .font(.app(.rowTitle).weight(.medium))
                     .lineLimit(1)
                 // Drafter checkpoints are real, supported models — they
                 // just aren't loadable as a target on their own. Show a
@@ -2512,7 +2512,7 @@ private struct ActiveDownloadRow: View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(L10n.text(modelName))
-                    .font(.app(.callout).weight(.medium))
+                    .font(.app(.rowTitle).weight(.medium))
                     .lineLimit(1)
 
                 if state.status == .downloading || state.status == .paused, !state.statusText.isEmpty {
