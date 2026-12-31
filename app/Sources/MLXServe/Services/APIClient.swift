@@ -268,6 +268,7 @@ class APIClient {
         let supportsEmbeddings = caps.contains("embeddings")
             || (meta["architecture"] as? String) == "bert"
         return ModelInfo(
+            loraDirectory: first["lora_dir"] as? String,
             name: name,
             quantBits: meta["quantization_bits"] as? Int ?? 0,
             layers: meta["num_layers"] as? Int ?? 0,

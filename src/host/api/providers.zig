@@ -20,6 +20,41 @@ const agent_budget = @import("../launch/budget.zig");
 pub const Model = lan.PeerModel;
 pub const freeModels = lan.freePeerModels;
 
+pub const Route = enum {
+    chat,
+    image,
+    video,
+
+    pub fn fromPath(path: []const u8) ?Route {
+        const bare = path[0 .. std.mem.indexOfScalar(u8, path, '?') orelse path.len];
+        inline for (.{ Route.chat, Route.image, Route.video }) |route| {
+            if (std.mem.eql(u8, bare, comptime "/v1" ++ route.suffix())) return route;
+        }
+        return null;
+    }
+
+    pub fn suffix(route: Route) []const u8 {
+        return switch (route) {
+            .chat => "/chat/completions",
+            .image => "/images/generations",
+            .video => "/video/generations",
+        };
+    }
+
+    pub fn capability(route: Route) []const u8 {
+        return switch (route) { .chat => "chat", .image => "image", .video => "video" };
+    }
+};
+
+fn hasCapability(o: std.json.ObjectMap, capability: []const u8) bool {
+    const caps = o.get("capabilities") orelse return false;
+    if (caps != .array) return false;
+    for (caps.array.items) |cap| {
+        if (cap == .string and std.mem.eql(u8, cap.string, capability)) return true;
+    }
+    return false;
+}
+
 pub const Config = struct {
     name: []u8,
     /// Base URL with the trailing `/` trimmed; `/models` and `/chat/completions` append.
@@ -129,7 +164,7 @@ pub fn parseConfigs(alloc: std.mem.Allocator, body: []const u8, lookup: EnvLooku
     return out.toOwnedSlice(alloc);
 }
 
-fn appendEntry(alloc: std.mem.Allocator, out: *std.ArrayList(Model), id: []const u8, provider: []const u8, ctx_len: ?u64) !void {
+fn appendEntry(alloc: std.mem.Allocator, out: *std.ArrayList(Model), id: []const u8, provider: []const u8, ctx_len: ?u64, source: ?std.json.ObjectMap) !void {
     const bare = try alloc.dupe(u8, id);
     errdefer alloc.free(bare);
     var buf: std.ArrayList(u8) = .empty;
@@ -152,7 +187,20 @@ fn appendEntry(alloc: std.mem.Allocator, out: *std.ArrayList(Model), id: []const
     try js.objectField("state");
     try js.write("remote");
     try js.objectField("capabilities");
-    try js.write(&[_][]const u8{"chat"});
+    const caps = if (source) |o| o.get("capabilities") else null;
+    if (caps != null and caps.? == .array) {
+        try js.write(caps.?);
+    } else {
+        try js.write(&[_][]const u8{"chat"});
+    }
+    if (source) |o| {
+        inline for (.{ "input_modalities", "output_modalities", "modality", "lora_dir" }) |field| {
+            if (o.get(field)) |value| {
+                try js.objectField(field);
+                try js.write(value);
+            }
+        }
+    }
     var budget_buf: [256]u8 = undefined;
     try js.objectField("agent_budget");
     try js.print("{s}", .{agent_budget.json(&budget_buf, ctx_len orelse 0)});
@@ -162,10 +210,20 @@ fn appendEntry(alloc: std.mem.Allocator, out: *std.ArrayList(Model), id: []const
         try js.write(n);
         try js.objectField("max_model_len");
         try js.write(n);
+    }
+    const meta = if (source) |o| o.get("meta") else null;
+    const architecture = if (meta != null and meta.? == .object) meta.?.object.get("architecture") else null;
+    if (ctx_len != null or architecture != null) {
         try js.objectField("meta");
         try js.beginObject();
-        try js.objectField("context_length");
-        try js.write(n);
+        if (ctx_len) |n| {
+            try js.objectField("context_length");
+            try js.write(n);
+        }
+        if (architecture) |value| {
+            try js.objectField("architecture");
+            try js.write(value);
+        }
         try js.endObject();
     }
     try js.endObject();
@@ -199,7 +257,11 @@ pub fn parseModels(alloc: std.mem.Allocator, body: []const u8, provider: []const
         if (item != .object) continue;
         const id_v = item.object.get("id") orelse continue;
         if (id_v != .string or id_v.string.len == 0) continue;
-        try appendEntry(alloc, &out, id_v.string, provider, contextLengthOf(item.object));
+        if (item.object.get("capabilities")) |caps_value| {
+            if (caps_value == .array and caps_value.array.items.len > 0 and
+                !hasCapability(item.object, "chat") and !hasCapability(item.object, "image") and !hasCapability(item.object, "video")) continue;
+        }
+        try appendEntry(alloc, &out, id_v.string, provider, contextLengthOf(item.object), item.object);
     }
     return out.toOwnedSlice(alloc);
 }
@@ -213,7 +275,7 @@ pub fn declaredModels(alloc: std.mem.Allocator, ids: []const []const u8, provide
         }
         out.deinit(alloc);
     }
-    for (ids) |id| try appendEntry(alloc, &out, id, provider, null);
+    for (ids) |id| try appendEntry(alloc, &out, id, provider, null, null);
     return out.toOwnedSlice(alloc);
 }
 
@@ -280,7 +342,7 @@ fn filterDeclared(alloc: std.mem.Allocator, listed: []Model, cfg: Config) ![]Mod
             errdefer alloc.free(bare);
             const entry = try alloc.dupe(u8, m.entry_json);
             try out.append(alloc, .{ .id = bare, .entry_json = entry });
-        } else try appendEntry(alloc, &out, id, cfg.name, null);
+        } else try appendEntry(alloc, &out, id, cfg.name, null, null);
     }
     return out.toOwnedSlice(alloc);
 }
@@ -445,6 +507,27 @@ pub const Providers = struct {
         defer p.mu.unlock();
         for (p.slots) |s| if (std.mem.eql(u8, s.cfg.name, name)) return true;
         return false;
+    }
+
+    pub fn advertises(p: *Providers, id: []const u8, capability: []const u8) bool {
+        const rid = lan.splitRemoteId(id) orelse return false;
+        p.mu.lock();
+        defer p.mu.unlock();
+        for (p.slots) |slot| {
+            if (!std.mem.eql(u8, slot.cfg.name, rid.peer)) continue;
+            for (slot.rows) |row| {
+                if (!std.mem.eql(u8, row.id, rid.bare)) continue;
+                const parsed = std.json.parseFromSlice(std.json.Value, p.alloc, row.entry_json, .{}) catch return false;
+                defer parsed.deinit();
+                return parsed.value == .object and hasCapability(parsed.value.object, capability);
+            }
+        }
+        return false;
+    }
+
+    pub fn supportsMediaRoute(p: *Providers, id: []const u8, path: []const u8) bool {
+        const route = Route.fromPath(path) orelse return false;
+        return route != .chat and p.advertises(id, route.capability());
     }
 
     /// Owned upstream for a `<bare>@<name>` id whose suffix names a configured
@@ -698,13 +781,18 @@ const CURL_MAX_TIME_CHAT_S = 900;
 /// arrives, the connection closes at upstream EOF. `error.ProviderUnreachable`
 /// is returned BEFORE anything reaches `conn`; a later failure ends the stream.
 pub fn proxyChat(alloc: std.mem.Allocator, io: std.Io, up: Upstream, body: []const u8, conn: anytype) error{ProviderUnreachable}!void {
-    const url = std.fmt.allocPrint(alloc, "{s}/chat/completions", .{up.url}) catch return error.ProviderUnreachable;
+    return proxyRoute(alloc, io, up, .chat, body, conn);
+}
+
+pub fn proxyRoute(alloc: std.mem.Allocator, io: std.Io, up: Upstream, route: Route, body: []const u8, conn: anytype) error{ProviderUnreachable}!void {
+    const url = std.fmt.allocPrint(alloc, "{s}{s}", .{ up.url, route.suffix() }) catch return error.ProviderUnreachable;
     defer alloc.free(url);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(alloc);
+    const timeout: []const u8 = if (route == .chat) std.fmt.comptimePrint("{d}", .{CURL_MAX_TIME_CHAT_S}) else "86400";
     argv.appendSlice(alloc, &.{
         "curl",       "-s",                                                    "-S", "-N", "-i", "-X", "POST",
-        "--max-time", std.fmt.comptimePrint("{d}", .{CURL_MAX_TIME_CHAT_S}),
+        "--max-time", timeout,
         "-H",         "Content-Type: application/json",
         "-H",         "Accept: */*",
         "-H",         "Expect:",
@@ -1033,7 +1121,11 @@ test "providers: a failed probe keeps why: nothing listening, no such host, no a
     try t.expect(std.mem.indexOf(u8, st, "\"up\":false,\"probed\":true,\"models\":0,\"down\":\"refused\"}") != null);
 }
 
-test "providers: proxyChat relays status + content-type, streams the decoded body, swaps in the key" {
+test "providers: proxyRoute relays chat and media paths, status, content type and streaming data" {
+    inline for (.{ Route.chat, Route.image, Route.video }) |route| try checkProviderRoute(route);
+}
+
+fn checkProviderRoute(route: Route) !void {
     // A tiny HTTP/1.1 upstream on loopback: asserts the Authorization header
     // and the rewritten model, answers chunked SSE — which must reach the
     // client de-chunked under OUR head (curl decodes; forwarding the
@@ -1054,7 +1146,7 @@ test "providers: proxyChat relays status + content-type, streams the decoded bod
     const port = std.mem.bigToNative(u16, sa.port);
 
     const Upstream1 = struct {
-        fn run(l: std.posix.fd_t, seen: *std.ArrayList(u8), alloc: std.mem.Allocator) void {
+        fn run(l: std.posix.fd_t, seen: *std.ArrayList(u8), alloc: std.mem.Allocator, fail: bool) void {
             const c = std.c.accept(l, null, null);
             if (c < 0) return;
             defer _ = std.c.close(c);
@@ -1070,28 +1162,29 @@ test "providers: proxyChat relays status + content-type, streams the decoded bod
                 if (total >= head_end + 4 + want) break;
             }
             seen.appendSlice(alloc, buf[0..total]) catch {};
-            const resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++
+            const resp = if (fail) "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"error\":{}}" else "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" ++
                 "f\r\ndata: {\"a\":1}\n\n\r\n" ++ "e\r\ndata: [DONE]\n\n\r\n" ++ "0\r\n\r\n";
-            _ = std.c.write(c, resp, resp.len);
+            _ = std.c.write(c, resp.ptr, resp.len);
         }
     };
     var seen: std.ArrayList(u8) = .empty;
     defer seen.deinit(a);
-    const th = try std.Thread.spawn(.{}, Upstream1.run, .{ listener, &seen, a });
+    const th = try std.Thread.spawn(.{}, Upstream1.run, .{ listener, &seen, a, route == .video });
 
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port});
     var up = Upstream{ .url = url, .api_key = try a.dupe(u8, "secret-key"), .bare = try a.dupe(u8, "gpt") };
     defer up.deinit(a);
     var sink = TestSink{ .alloc = a };
     defer sink.buf.deinit(a);
-    try proxyChat(a, io, up, "{\"model\":\"gpt\",\"stream\":true}", &sink);
+    try proxyRoute(a, io, up, route, "{\"model\":\"gpt\",\"stream\":true}", &sink);
     th.join();
 
-    try t.expect(std.mem.indexOf(u8, seen.items, "POST /v1/chat/completions HTTP/1.1") != null);
+    var line: [128]u8 = undefined;
+    try t.expect(std.mem.indexOf(u8, seen.items, try std.fmt.bufPrint(&line, "POST /v1{s} HTTP/1.1", .{route.suffix()})) != null);
     try t.expect(std.mem.indexOf(u8, seen.items, "Authorization: Bearer secret-key") != null);
     try t.expect(std.mem.indexOf(u8, seen.items, "{\"model\":\"gpt\",\"stream\":true}") != null);
     try t.expectEqualStrings(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" ++
+        if (route == .video) "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{\"error\":{}}" else "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n" ++
             "data: {\"a\":1}\n\ndata: [DONE]\n\n",
         sink.buf.items,
     );
@@ -1140,4 +1233,44 @@ test "providers: proxyChat on a dead port is ProviderUnreachable with nothing wr
     defer sink.buf.deinit(a);
     try t.expectError(error.ProviderUnreachable, proxyChat(a, io, up, "{}", &sink));
     try t.expectEqual(@as(usize, 0), sink.buf.items.len);
+}
+
+test "providers: advertised media and vision metadata survives the provider model list" {
+    const a = t.allocator;
+    const rows = try parseModels(a,
+        \\{"data":[
+        \\ {"id":"vision","capabilities":["chat","vision"],"input_modalities":["text","image"],"meta":{"architecture":"gemma4"}},
+        \\ {"id":"picture","capabilities":["image"],"modality":"image","meta":{"architecture":"flux2"}},
+        \\ {"id":"movie","capabilities":["video"],"modality":"video","meta":{"architecture":"minimax_h3"}},
+        \\ {"id":"speech","capabilities":["audio"]},
+        \\ {"id":"legacy"}
+        \\]}
+    , "remote");
+    defer freeModels(a, rows);
+    try t.expectEqual(@as(usize, 4), rows.len);
+    const vision = try std.json.parseFromSlice(std.json.Value, a, rows[0].entry_json, .{});
+    defer vision.deinit();
+    try t.expectEqualStrings("vision", vision.value.object.get("capabilities").?.array.items[1].string);
+    try t.expectEqualStrings("image", vision.value.object.get("input_modalities").?.array.items[1].string);
+    try t.expectEqualStrings("gemma4", vision.value.object.get("meta").?.object.get("architecture").?.string);
+    const movie = try std.json.parseFromSlice(std.json.Value, a, rows[2].entry_json, .{});
+    defer movie.deinit();
+    try t.expectEqualStrings("video", movie.value.object.get("capabilities").?.array.items[0].string);
+    try t.expectEqualStrings("video", movie.value.object.get("modality").?.string);
+}
+
+test "providers: media routing requires this model's advertised capability" {
+    const a = t.allocator;
+    const rows = try parseModels(a,
+        \\{"data":[{"id":"picture","capabilities":["image"]},{"id":"movie","capabilities":["video"]},{"id":"legacy"}]}
+    , "remote");
+    defer freeModels(a, rows);
+    var slots = [_]Slot{.{ .cfg = .{ .name = @constCast("remote"), .url = @constCast("http://127.0.0.1:1/v1"), .api_key = null, .models = &.{} }, .rows = rows }};
+    var p: Providers = .{ .alloc = a, .io = t.io, .path = @constCast(""), .slots = &slots };
+    try t.expect(p.supportsMediaRoute("picture@remote", "/v1/images/generations"));
+    try t.expect(p.supportsMediaRoute("movie@remote", "/v1/video/generations"));
+    try t.expect(!p.supportsMediaRoute("picture@remote", "/v1/video/generations"));
+    try t.expect(!p.supportsMediaRoute("legacy@remote", "/v1/images/generations"));
+    try t.expect(!p.supportsMediaRoute("missing@remote", "/v1/video/generations"));
+    try t.expect(!p.supportsMediaRoute("movie@remote", "/v1/messages"));
 }

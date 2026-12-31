@@ -17,6 +17,13 @@ final class PromptWriterModelTests: XCTestCase {
         XCTAssertEqual(try AgentComposer.target(server: server, selectedPath: "", modelId: "writer@chud").info?.architecture, "local-chat")
     }
 
+    func testProviderMediaRowShadowsLANWriterWithSameID() {
+        let media = APIClient.parseModelInfo(["id": "same@remote", "provider": "remote", "capabilities": ["image"], "lora_dir": "/models/styles"])
+        let chat = APIClient.parseModelInfo(["id": "same@remote", "lan_peer": "remote", "capabilities": ["chat"]])
+        XCTAssertEqual(media.loraDirectory, "/models/styles")
+        XCTAssertTrue(AgentComposer.writerModels([chat, media]).isEmpty)
+    }
+
     func testExplicitWriterUsesRemoteVisionMetadataWithoutChangingChatSelection() throws {
         let server = ServerManager()
         let saved = server.lanChatModelId

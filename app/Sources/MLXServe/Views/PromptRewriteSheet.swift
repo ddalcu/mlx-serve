@@ -42,7 +42,7 @@ struct PromptRewriteSheet: View {
     var clip: ClipLength? = nil
     /// The text shown until Write is pressed.
     var source: String? = nil
-    let request: (Int) -> PromptRewriter.Request
+    let request: (Int) throws -> PromptRewriter.Request
     /// Called on Apply with the slider's seconds, only when it was moved.
     var onApplyClip: ((Int) -> Void)? = nil
     /// Why the text at this length cannot be applied, or nil.
@@ -61,9 +61,6 @@ struct PromptRewriteSheet: View {
     @State private var isWriting = false
     @State private var progress = RewriteProgress()
     /// Set when there is a first frame the chat model cannot see.
-    @State private var blindToFirstFrame = false
-    @State private var blindToSource = false
-    @State private var blindToReferences = false
     @State private var startedAt = Date()
     @State private var error: String? = nil
     @State private var job: Task<Void, Never>? = nil
@@ -116,15 +113,6 @@ struct PromptRewriteSheet: View {
                     .font(.app(.caption2)).foregroundStyle(.secondary)
             } else if let error = error ?? (isWriting ? nil : applyError?(text, writtenSeconds)) {
                 Text(error).font(.app(.caption)).foregroundStyle(.red)
-            } else if blindToSource {
-                Text("The prompt writer can't see images, so this was written without your picture and may get what's in it wrong. A vision model fixes that.")
-                    .font(.app(.caption)).foregroundStyle(.orange)
-            } else if blindToFirstFrame {
-                Text("The prompt writer can't see images, so this was written without your first frame and the video may cut away from it. A vision model fixes that.")
-                    .font(.app(.caption)).foregroundStyle(.orange)
-            } else if blindToReferences {
-                Text("The prompt writer can't see images, so this was written without your reference pictures and may describe them differently. A vision model fixes that.")
-                    .font(.app(.caption)).foregroundStyle(.orange)
             } else {
                 Text("Edit the result, then Apply to replace your text.")
                     .font(.app(.caption2)).foregroundStyle(.secondary)
@@ -188,18 +176,19 @@ struct PromptRewriteSheet: View {
         job = Task {
             defer { isWriting = false }
             writtenSeconds = clipSeconds
-            let req = request(clipSeconds)
             let writerId = writerModelId.isEmpty ? nil : writerModelId
             do {
+                let req = try request(clipSeconds)
                 let target = try AgentComposer.target(server: appState.server,
                                                       selectedPath: appState.selectedModelPath,
                                                       modelId: writerId)
                 let sees = !req.images.isEmpty && AgentComposer.seesImages(appState: appState, model: target.info)
-                blindToFirstFrame = req.firstFrame != nil && !req.editsFirstFrame && !sees
-                blindToSource = req.editsFirstFrame && !sees
-                blindToReferences = !req.references.isEmpty && !sees
+                guard req.images.isEmpty || sees else {
+                    error = "Choose a vision model so the prompt writer can analyze your image."
+                    return
+                }
                 for try await event in AgentComposer.events(userText: req.user(seeingImage: sees), systemPrompt: req.system,
-                                                            images: sees ? req.images : [],
+                                                            images: req.images,
                                                             appState: appState, maxTokens: req.maxTokens,
                                                             reasoningEffort: req.reasoningEffort, modelId: writerId) {
                     if Task.isCancelled { return }

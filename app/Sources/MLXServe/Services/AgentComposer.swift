@@ -29,12 +29,12 @@ enum AgentComposer {
     }
 
     nonisolated static func writerModels(_ models: [ModelInfo]) -> [ModelInfo] {
-        let groups: [String: [ModelInfo]] = Dictionary(grouping: models.filter { $0.servesChat }, by: { $0.name })
+        let groups: [String: [ModelInfo]] = Dictionary(grouping: models, by: { $0.name })
         var choices: [ModelInfo] = []
         for entries in groups.values {
             let local = entries.first { $0.provider == nil && $0.lanPeer == nil }
             let provider = entries.first { $0.provider != nil }
-            if let chosen = local ?? provider ?? entries.first { choices.append(chosen) }
+            if let chosen = local ?? provider ?? entries.first, chosen.servesChat { choices.append(chosen) }
         }
         return choices.sorted { $0.name < $1.name }
     }

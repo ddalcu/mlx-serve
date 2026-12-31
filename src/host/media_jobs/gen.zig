@@ -975,7 +975,32 @@ const LoraFieldsError = error{ TooManyLoraPaths, BadLoraPathsJson, BadLoraScales
 /// A LoRA path names a file on the server's disk, so only a client on this
 /// machine may send one: from anyone else, "missing" vs "not a LoRA" answers
 /// whether a host path exists (#540).
-pub const LORA_LOCAL_ONLY_MSG = "'lora_paths' name files on the server's disk and are accepted only from the server's own machine";
+fn hostLoraPath(a: std.mem.Allocator, url: []const u8, folder: []const u8) LoraFieldsError![]u8 {
+    const denied = error.LoraPathsLocalOnly;
+    if (!std.mem.startsWith(u8, url, "file:///") or std.mem.indexOfAny(u8, url, "?#") != null) return denied;
+    const buf = try a.dupe(u8, url[7..]);
+    defer a.free(buf);
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < buf.len) : (i += 1) {
+        if (buf[i] == '%') {
+            if (buf.len - i < 3) return denied;
+            const hi = std.fmt.charToDigit(buf[i + 1], 16) catch return denied;
+            const lo = std.fmt.charToDigit(buf[i + 2], 16) catch return denied;
+            buf[n] = hi * 16 + lo;
+            i += 2;
+        } else buf[n] = buf[i];
+        if (buf[n] < 32) return denied;
+        n += 1;
+    }
+    const path = buf[0..n];
+    if (!std.mem.startsWith(u8, path, folder) or path.len <= folder.len or path[folder.len] != '/') return denied;
+    const name = path[folder.len + 1 ..];
+    if (!std.mem.endsWith(u8, name, ".safetensors") or std.mem.indexOfAny(u8, name, "/\\") != null) return denied;
+    return a.dupe(u8, path);
+}
+
+pub const LORA_LOCAL_ONLY_MSG = "'lora_paths' name files on the server's disk and require a local client or a file URL directly inside MLX_SERVE_LORA_DIR on the server";
 
 /// Parse the LoRA fields common to image and video requests: the array form
 /// (`lora_paths` + optional `lora_scales`) or the original single-adapter
@@ -1009,7 +1034,14 @@ pub fn parseLoraFields(
         n = 1;
     }
     if (n == 0) return 0;
-    if (!local) return error.LoraPathsLocalOnly;
+    for (path_bufs[0..n]) |*path| {
+        if (local and !std.mem.startsWith(u8, path.*, "file:")) continue;
+        const folder = std.mem.trimEnd(u8, std.mem.span(env.get(.MLX_SERVE_LORA_DIR) orelse return error.LoraPathsLocalOnly), "/");
+        if (folder.len == 0 or folder[0] != '/') return error.LoraPathsLocalOnly;
+        const decoded = try hostLoraPath(allocator, path.*, folder);
+        allocator.free(path.*);
+        path.* = decoded;
+    }
 
     if (jsonFieldSet(body, "lora_scales")) {
         var sbuf: [lora_mod.MAX_LORAS]f32 = undefined;
@@ -1920,4 +1952,14 @@ test "jobFailureStatus: a memory failure is a 503, any other failure a 500" {
     mlx.latchErrorForTest("[gather] index out of range");
     try std.testing.expectEqual(@as(u16, 500), jobFailureStatus(error.MlxError));
     _ = mlx.takeError(&buf);
+}
+
+test "host LoRA URLs stay inside the explicitly shared directory" {
+    const a = std.testing.allocator;
+    const path = try hostLoraPath(a, "file:///models/a%20b.safetensors", "/models");
+    defer a.free(path);
+    try std.testing.expectEqualStrings("/models/a b.safetensors", path);
+    for ([_][]const u8{ "file:///models/..%2Fa.safetensors", "file:///models/..%5Ca.safetensors", "file:///private/a.safetensors", "file://remote/models/a.safetensors", "file:///models/a%00.safetensors" }) |url| {
+        try std.testing.expectError(error.LoraPathsLocalOnly, hostLoraPath(a, url, "/models"));
+    }
 }

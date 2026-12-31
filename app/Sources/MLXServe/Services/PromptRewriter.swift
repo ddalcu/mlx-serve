@@ -164,13 +164,15 @@ enum PromptRewriter {
         """
     }
 
-    static func video(text: String, format: VideoPromptFormat, seconds: Int, firstFrame: Data? = nil,
+    static let silenceRule = "Make a silent video. No dialogue, vocals, music, ambience or sound effects. Set any overall_soundscape and non_diegetic_music fields to N/A."
+
+    static func video(text: String, format: VideoPromptFormat, seconds: Int, firstFrame: Data? = nil, disableAudio: Bool = false,
                       references: [Data] = []) -> Request {
         let labels = H3PromptExamples.sections(for: format)
         let shape = (labels.isEmpty
             ? "Write ONE paragraph of 4-8 sentences like the examples: subject, action, camera movement, lighting, setting, sound."
             : "Write the prompt in the exact labelled format of the examples, with these labels in order, each on its own line: \(labels.joined(separator: ", ")). Keep any <Picture N>, <Video N> or <Audio N> references verbatim.")
-            + " " + speechRule(format)
+            + " " + (disableAudio ? silenceRule : speechRule(format))
         var r = request(noun: "video prompt", shape: shape,
                         examples: H3PromptExamples.examples(for: format).prefix(3).map(\.body), text: text,
                         note: "The clip is \(seconds) seconds long. Describe only what happens in that time: no more action than fits.")
@@ -184,19 +186,19 @@ enum PromptRewriter {
     /// Each shot is generated alone from the previous shot's last frame, which
     /// is why every shot restates the cast and keeps one continuous place.
     static func storyboard(idea: String, format: VideoPromptFormat, totalSeconds: Int,
-                           shotSeconds: ClosedRange<Int>, firstFrame: Data? = nil) -> Request {
+                           shotSeconds: ClosedRange<Int>, firstFrame: Data? = nil, disableAudio: Bool = false) -> Request {
         let labels = H3PromptExamples.sections(for: format)
         let shape = (labels.isEmpty
             ? "one paragraph of 4-8 sentences: subject, action, camera movement, lighting, setting, sound."
             : "the exact labelled format of the examples, with these labels in order, each on its own line: \(labels.joined(separator: ", ")).")
-            + " " + speechRule(format)
+            + " " + (disableAudio ? silenceRule : speechRule(format))
         let shots = max(1, Int((Double(totalSeconds) / Double(shotSeconds.upperBound)).rounded(.up)))
         return Request(system: """
             You plan a long video as a storyboard of shots for a generative video model. \
             Each shot is generated on its own: it starts from the last frame of the shot before it and the model sees ONLY that shot's prompt. So:
             - Describe every recurring character, outfit, place and visual style again in EVERY shot, in the same words.
             - Shots flow continuously: a shot begins exactly where the previous one ended, so move the camera or the action rather than cutting to a new scene.
-            - Keep the sound and music descriptions the same from shot to shot unless the story changes them.
+            - \(disableAudio ? silenceRule : "Keep the sound and music descriptions the same from shot to shot unless the story changes them.")
             - Give each shot one beat of action, no more than fits in its length.
             - Each shot lasts between \(shotSeconds.lowerBound) and \(shotSeconds.upperBound) seconds. Prefer long shots: every join is a seam.
             Write each shot's prompt as \(shape)

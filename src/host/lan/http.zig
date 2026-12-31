@@ -179,7 +179,8 @@ pub fn handleProviderProxy(allocator: std.mem.Allocator, stream: *Conn, prov: *p
         try sendErrorResponse(allocator, stream, "403 Forbidden", "forbidden", "Provider models are host-local; other machines need --api-key on this server", 403);
         return;
     }
-    if (!isRoute(path, "/v1/chat/completions")) {
+    const route = providers_mod.Route.fromPath(path);
+    if (route == null or (route.? != .chat and !prov.advertises(full_id, route.?.capability()))) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Provider models are served on /v1/chat/completions only", 400);
         return;
     }
@@ -190,8 +191,8 @@ pub fn handleProviderProxy(allocator: std.mem.Allocator, stream: *Conn, prov: *p
     defer up.deinit(allocator);
     const rewritten = try proxiedBody(allocator, body, raw_model, up.bare);
     defer allocator.free(rewritten);
-    log.info("[providers] proxy \"{s}\" -> {s}/chat/completions\n", .{ up.bare, up.url });
-    providers_mod.proxyChat(allocator, stream.io, up, rewritten, stream) catch {
+    log.info("[providers] proxy \"{s}\" -> {s}{s}\n", .{ up.bare, up.url, route.?.suffix() });
+    providers_mod.proxyRoute(allocator, stream.io, up, route.?, rewritten, stream) catch {
         try sendErrorResponse(allocator, stream, "502 Bad Gateway", "provider_unreachable", "Provider did not answer", 502);
     };
 }

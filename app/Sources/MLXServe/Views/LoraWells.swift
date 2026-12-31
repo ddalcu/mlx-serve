@@ -10,7 +10,17 @@ enum LoraWells {
 /// Click-only: a LoRA is picked from a file panel, and a well that accepts a
 /// drag is a promise this one does not keep.
 struct LoraAddWell: View {
+    let directory: String?
     let action: () -> Void
+    let addHostURL: (String) -> Void
+    @State private var draft = ""
+    @State private var showingURL = false
+
+    private var adapterURL: URL? {
+        guard draft.hasPrefix("file:///"), let url = URL(string: draft),
+              url.query == nil, url.fragment == nil, url.pathExtension == "safetensors" else { return nil }
+        return url
+    }
 
     var body: some View {
         Button(action: action) {
@@ -24,6 +34,32 @@ struct LoraAddWell: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        Button("Add LoRA from model host…") {
+            if let directory { draft = URL(fileURLWithPath: directory, isDirectory: true).absoluteString }
+            else { draft = "" }
+            showingURL = true
+        }
+            .popover(isPresented: $showingURL) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("LoRA file URL on the model host").font(.app(.rowTitle))
+                    Text("MLX_SERVE_LORA_DIR").font(.app(.caption))
+                    Text(directory ?? "No folder advertised by this host")
+                        .font(.app(.caption).monospaced()).textSelection(.enabled)
+                    TextField("file:///path/to/style.safetensors", text: $draft)
+                    Text("Choose a file directly inside the server’s MLX_SERVE_LORA_DIR folder.")
+                        .font(.app(.caption)).foregroundStyle(.secondary)
+                    HStack {
+                        Spacer()
+                        Button("Cancel") { showingURL = false }
+                        Button("Add") {
+                            guard let url = adapterURL else { return }
+                            addHostURL(url.absoluteString)
+                            draft = ""
+                            showingURL = false
+                        }.disabled(adapterURL == nil).keyboardShortcut(.defaultAction)
+                    }
+                }.padding().frame(width: 380)
+            }
     }
 }
 

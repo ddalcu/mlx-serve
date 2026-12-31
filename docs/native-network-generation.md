@@ -48,9 +48,12 @@ For a command-line host instead of chud's app, the equivalent is:
 4. Click **Enhance…** beside either prompt. Use **Prompt writer** to select a
    text model, including a `model · chud` entry, then **Write** or **Try again**.
    The choice is remembered independently of the chat model. Select **Use chat
-   model** to follow chat again. A vision model can also inspect the attached
-   picture; a text-only model receives the text and the sheet explains that it
-   could not see the picture.
+   model** to follow chat again. For an attached first frame, choose a vision writer. It receives
+   the picture along with your motion instructions. A text-only writer shows
+   an error before sending the request.
+5. Check **Disable audio** to request a silent clip, omit audio inputs and
+   save the MP4 without an audio track. A backend may still synthesize sound
+   internally. The checkbox persists across launches.
 
 Results are saved on yinyang. A missing selected writer is reported rather than
 silently sending the prompt to a different model. If chud requires an API key,
@@ -58,9 +61,32 @@ enter it for chud in yinyang's Cluster settings. If no network models appear,
 check sharing on chud, discovery on yinyang, server restarts, the firewall and
 whether the network blocks Bonjour. Neither Mac needs Thunderbolt clustering.
 
-If a text provider and LAN peer have the same name, chat requests keep using
-that provider. Image and video requests use the advertised LAN model instead.
+If Bonjour is unavailable, add chud as a provider using its reachable
+base URL (for example, `http://chud.local:11234/v1`). The provider must
+advertise image or video capabilities in `/v1/models`. If a provider and LAN
+peer have the same name, chat and advertised provider media use the provider.
+Otherwise an advertised LAN model handles media requests.
 This avoids the chat-only provider error without renaming either connection.
 Remote generation also leaves memory admission to chud, rather than warning
 about the model fitting in yinyang's RAM. HEIC/TIFF keyframes are converted to
 lossless PNG for upload; unreadable selected keyframes produce an error.
+
+## Use a LoRA stored on the model host
+
+Start the rebuilt server on chud with a dedicated directory of trusted adapters.
+For example, with a folder containing `style.safetensors`, run
+
+```bash
+MLX_SERVE_LORA_DIR=/Users/chud/loras ./zig-out/bin/mlx-serve --serve --lan-share all --lan-name chud
+```
+
+This publishes the directory path in model listings and lets generation clients
+use its direct .safetensors entries, including targets of links placed there.
+Only share a folder controlled by the server operator. Leave the variable unset
+to keep sharing off. Raw filesystem paths still require a local client.
+
+On a supported Image or Video model, open **Style LoRAs → Add LoRA from model
+host…**. Check the displayed directory and complete the URL, for example
+`file:///Users/chud/loras/style.safetensors`. Click **Add** and adjust the scale.
+The client never opens that file. A host that doesn't advertise a folder needs
+the updated server and the setting above.

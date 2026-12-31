@@ -784,7 +784,7 @@ struct ImageGenView: View {
             // The way in is the well itself, and it comes back under the last
             // adapter so adding a second one needs no separate control. At the
             // cap there is nothing to offer, so it goes.
-            if loras.count < maxLoras { LoraAddWell(action: chooseLora) }
+            if loras.count < maxLoras { LoraAddWell(directory: server.allModels.first { lanModel == nil ? ($0.lanPeer == nil && $0.provider == nil) : $0.name == lanModel }?.loraDirectory, action: chooseLora) { loras.append(LoraAdapter(path: $0)) } }
         }
     }
 
@@ -1053,7 +1053,7 @@ struct ImageGenView: View {
         showAdvanced = s.showAdvanced
         livePreview = s.livePreview
         // A file may have moved since last session — drop stale entries.
-        loras.removeAll { !FileManager.default.fileExists(atPath: $0.path) }
+        loras.removeAll { !$0.path.hasPrefix("file:///") && !FileManager.default.fileExists(atPath: $0.path) }
         let images = ImageDraftImages.restore(sourcePath: s.sourcePath, refPaths: s.refPaths,
                                               exists: { FileManager.default.fileExists(atPath: $0) })
         initImageURL = images.source

@@ -468,6 +468,7 @@ struct VideoGenSettings: Codable, Equatable {
     /// every step pays an x0 solve plus a host copy of the previewed frames,
     /// and the picture is a linear projection of the latent, not a decode.
     var livePreview: Bool = false
+    var disableAudio = false
     /// Height of the drag-resizable prompt editor.
     var promptHeight: Double = PromptEditorHeight.defaultHeight
     /// The size last typed into the Custom… fields, kept across preset switches
@@ -582,6 +583,7 @@ extension VideoGenSettings {
         if let v = try c.decodeIfPresent(Int.self, forKey: .stage2Steps) { stage2Steps = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .cfgAudioScale) { cfgAudioScale = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .chainWindows) { chainWindows = v }
+        disableAudio = try c.decodeIfPresent(Bool.self, forKey: .disableAudio) ?? false
         if let v = try c.decodeIfPresent(Bool.self, forKey: .livePreview) { livePreview = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .promptHeight) {
             promptHeight = PromptEditorHeight.clamp(v)

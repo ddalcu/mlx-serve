@@ -3,7 +3,7 @@
 
 Usage: python3 tests/test_provider_lan_collision.py http://127.0.0.1:21435
 Requires advertised image/video models on that peer. Requests omit the prompt
-so the peer rejects them before loading weights or running generation.
+so the peer rejects them before generation; unloaded weights may cold-load.
 """
 import json
 import sys
@@ -28,7 +28,8 @@ def main():
     _, models = request(base, "/v1/models")
     checked = set()
     for model in models["data"]:
-        if model.get("lan_peer") not in names:
+        host = model.get("provider") or model.get("lan_peer")
+        if host not in names:
             continue
         for capability, path in [("image", "/v1/images/generations"), ("video", "/v1/video/generations")]:
             if capability not in model.get("capabilities", []) or capability in checked:
@@ -38,8 +39,8 @@ def main():
             assert status == 400 and "prompt" in message.lower(), (path, status, reply)
             assert "chat/completions only" not in message, reply
             checked.add(capability)
-            print(f"PASS: {capability} reaches {model['lan_peer']} despite the provider name collision")
-    assert checked == {"image", "video"}, f"Need both image and video LAN models with a configured provider's name; checked {checked}"
+            print(f"PASS: {capability} reaches {host} via the media endpoint")
+    assert checked == {"image", "video"}, f"Need both image and video models with a configured provider's name; checked {checked}"
 
 
 if __name__ == "__main__":

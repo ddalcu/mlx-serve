@@ -2907,6 +2907,7 @@ struct VideoGenRequest {
     /// (an x0 solve and a host copy of the previewed frames, per step), so the
     /// absent field keeps meaning "no previews" for every other client too.
     var livePreview: Bool = false
+    var disableAudio = false
 }
 
 /// ref2va references already encoded for the wire. Kept apart from

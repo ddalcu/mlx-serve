@@ -185,8 +185,8 @@ fn sendKeyRefusal(stream: *Conn, method: []const u8, path: []const u8, raw_heade
 /// The login form's POST carries a key of at most 512 encoded bytes.
 const LOGIN_FORM_MAX_BYTES = 4096;
 
-fn providerTakesPrecedence(path: []const u8, lan_model_available: bool) bool {
-    return isRoute(path, "/v1/chat/completions") or !lan_model_available;
+fn providerTakesPrecedence(path: []const u8, lan_model_available: bool, advertised_media: bool) bool {
+    return isRoute(path, "/v1/chat/completions") or advertised_media or !lan_model_available;
 }
 
 /// Routes whose body is raw bytes: nothing in it is JSON to measure or to read a `model` from.
@@ -534,9 +534,13 @@ pub fn handleConnection(
     const lan_model_available = !isRoute(path, "/v1/chat/completions") and
         (if (http_server.g_lan) |lan| lan.discover and lan.lookupRemote(requested_model_id) == .found else false);
     if (!cache_internal) if (http_server.g_providers) |prov| if (lan_mod.splitRemoteId(requested_model_id)) |rid| if (prov.isProvider(rid.peer) and
-        providerTakesPrecedence(path, lan_model_available) and !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
+        providerTakesPrecedence(path, lan_model_available, prov.supportsMediaRoute(requested_model_id, path)) and !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
         if (try refuseProxiedAblation(allocator, stream, request_body)) return;
+        if (!std.mem.eql(u8, method, "POST")) {
+            try sendErrorResponse(allocator, stream, "405 Method Not Allowed", "invalid_request_error", "Provider generation requires POST", 405);
+            return;
+        }
         try handleProviderProxy(allocator, stream, prov, path, request_body, body_model, requested_model_id);
         return;
     };
@@ -2072,9 +2076,10 @@ test "behind a reverse proxy on this machine a client is not local: --api-key is
 
 test "provider and LAN name collision keeps chat on the provider and media on the peer" {
     const t = std.testing;
-    try t.expect(providerTakesPrecedence("/v1/chat/completions", true));
-    try t.expect(providerTakesPrecedence("/v1/images/generations", false));
-    try t.expect(!providerTakesPrecedence("/v1/images/generations", true));
-    try t.expect(!providerTakesPrecedence("/v1/video/generations", true));
-    try t.expect(!providerTakesPrecedence("/v1/embeddings", true));
+    try t.expect(providerTakesPrecedence("/v1/chat/completions", true, false));
+    try t.expect(providerTakesPrecedence("/v1/images/generations", false, false));
+    try t.expect(!providerTakesPrecedence("/v1/images/generations", true, false));
+    try t.expect(!providerTakesPrecedence("/v1/video/generations", true, false));
+    try t.expect(!providerTakesPrecedence("/v1/embeddings", true, false));
+    try t.expect(providerTakesPrecedence("/v1/video/generations", true, true));
 }

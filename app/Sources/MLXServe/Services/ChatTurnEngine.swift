@@ -1872,9 +1872,10 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         if let notice = notDownloadedNotice(repo: model.repo, name: model.name,
                                             approxGB: "\(model.approxFirstRunDownloadGB)",
                                             window: "Video", lanId: lanId) { return notice }
-        let req = try MediaToolArgs.video(args, model: model,
+        var req = try MediaToolArgs.video(args, model: model,
                                           saved: s.concreteResolution(for: model),
                                           keepResident: s.keepResident, lanId: lanId)
+        req.disableAudio = s.disableAudio
         let path = try await appState.videoGen.generateForAgent(req, server: appState.server,
                                                                 onProgress: onProgress)
         let seconds = Double(req.numFrames) / Double(max(req.fps, 1))
