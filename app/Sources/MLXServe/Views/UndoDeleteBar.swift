@@ -6,7 +6,8 @@ struct UndoDeleteBar: View {
     var body: some View {
         if let deleted = appState.deletedChats {
             HStack(spacing: 12) {
-                Text(L10n.text("Chat deleted."))
+                Text(deleted.ids.count == 1 ? L10n.text("Chat deleted.")
+                        : L10n.format("%@ chats deleted.", String(deleted.ids.count)))
                     .font(.app(.callout))
                 Button { appState.undoDeleteChats() } label: {
                     Text("Undo")

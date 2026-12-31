@@ -3127,3 +3127,4 @@
 "Chat deleted." = "对话已删除。";
 "You can undo this for 8 seconds." = "8 秒内可以撤销。";
 "Undo" = "撤销";
+"%@ chats deleted." = "已删除 %@ 个对话。";

@@ -1239,9 +1239,8 @@ struct ChatSidebar: View {
             .keyboardShortcut(.defaultAction)
             Button(role: .cancel) { appState.pendingChatDeletion = nil } label: { Text("Cancel")
                 .font(.app(.body)) }
-        } message: { ids in
-            Text(L10n.text(ids.count == 1 ? "You can undo this for 8 seconds." : "This can't be undone."))
-                .font(.app(.body))
+        } message: { _ in
+            Text(L10n.text("You can undo this for 8 seconds.")).font(.app(.body))
         }
         // ⌘1…⌘9. In the sidebar rather than the window's `.commands` because
         // they address THIS view's conversation list; hidden in a background so

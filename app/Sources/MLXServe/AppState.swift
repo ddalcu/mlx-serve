@@ -1293,8 +1293,6 @@ class AppState: ObservableObject {
         saveChatHistory()
         guard !deleted.sessions.isEmpty else { return }
         deletedChats = deleted
-        // Only a single chat is offered back.
-        guard ids.count == 1 else { return commitChatDeletion() }
         deletionTimer = Task { [weak self] in
             try? await Task.sleep(for: .seconds(8))
             guard !Task.isCancelled else { return }
