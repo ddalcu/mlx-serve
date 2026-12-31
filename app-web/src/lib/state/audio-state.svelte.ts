@@ -233,7 +233,7 @@ function buildAudioRequest(model: Model | undefined, d: ReturnType<typeof audioD
     ),
   };
 }
-class AudioController extends MediaRun<LibraryInput & { id?: string; elapsedMs: number }> {
+class AudioController extends MediaRun<LibraryInput & { id?: string; createdAt: number; elapsedMs: number }> {
   protected readonly busy = t("An audio request is already running.");
   protected readonly saveFailed = N("Not saved in this browser: %@. Download the audio or retry saving.");
   request: typeof audioRequest;

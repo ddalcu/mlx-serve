@@ -300,6 +300,7 @@ pub fn nextReasoningStep(self: *Generator, allocator: std.mem.Allocator, constra
         // it are the first payload bytes. The pre-sample mask validated
         // every crossing candidate's suffix. A mismatch is an internal
         // error and must never disable the constraint.
+        constraint.grammar.allowLeadingSeparator(suffix);
         for (suffix) |b| {
             const ok = try constraint.grammar.acceptByte(b);
             if (!ok) {
@@ -410,6 +411,7 @@ pub fn nextChoiceStep(self: *Generator, allocator: std.mem.Allocator, constraint
         },
         .json, .payload => {
             const payload = if (outcome == .payload) outcome.payload else token_bytes;
+            if (outcome == .payload) constraint.grammar.allowLeadingSeparator(outcome.payload);
             if (payload) |bytes| {
                 for (bytes) |b| {
                     const ok = try constraint.grammar.acceptByte(b);

@@ -338,6 +338,9 @@ struct HFModel: Identifiable, Codable {
     /// negative that hid legit downloads.
     var isSupportedArchitecture: Bool {
         if isGgufRepo || isServedMediaRepo { return true }
+        // Hy Flash requires a Sushi conversion. Generic family tags also occur on raw checkpoints.
+        let isHyFlash = config?.modelType.map { $0 == "hy_v4_flash" } ?? (tags?.contains("hy_v4_flash") == true)
+        if isHyFlash { return tags?.contains("sushi") == true && tags?.contains("stq") == true }
         if let mt = config?.modelType, supportedModelTypes.contains(mt) { return true }
         guard let tags, !tags.isEmpty else { return true }
         // HF tags every repo with its config.json model_type, so a served
@@ -604,10 +607,8 @@ struct HFModel: Identifiable, Codable {
             let hi = Int64(Double(maxB) * 1.2)
             return MemoryInfo.formatRange(lo, hi)
         }
-        let weights = estimatedSizeBytes
-        if weights == 0 { return "Unknown" }
-        let withOverhead = Int64(Double(weights) * 1.2)
-        return MemoryInfo.format(withOverhead)
+        let bytes = ramEstimateBytes
+        return bytes == 0 ? "Unknown" : MemoryInfo.format(bytes)
     }
 
     /// Single-value RAM estimate in bytes — drives sort + fitness coloring,
@@ -621,6 +622,10 @@ struct HFModel: Identifiable, Codable {
         }
         if let maxB = ggufMaxSizeBytes {
             return Int64(Double(maxB) * 1.2)
+        }
+        // Both Hy4.1 packs stream 60 GiB from SSD. Use the same resident budget as Recommended.
+        for pick in [RecommendedModelPick.hy41FlashStq225, .hy41FlashStq4] where pick.repoId == id {
+            return Int64(pick.approxRAMNeededGB * 1_073_741_824)
         }
         let weights = estimatedSizeBytes
         if weights == 0 { return 0 }

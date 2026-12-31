@@ -230,6 +230,8 @@ pub const Launch = struct {
     ane: bool = false,
     /// Splash Metal 4 + DFlash2 engine on M3+ / macOS 26.4+ (`--no-splash` turns it off).
     splash: bool = true,
+    /// `--max-concurrent` as given, for an engine that runs its own batch; null = not given.
+    max_concurrent: ?u32 = null,
     /// `--drafter`, `--no-drafter` and the `--model` they belong to, as the scheduler holds them (`launchDrafter`).
     drafter_dir: []const u8 = "",
     no_drafter: bool = false,

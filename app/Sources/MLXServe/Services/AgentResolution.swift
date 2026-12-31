@@ -52,6 +52,8 @@ struct ResolvedAgentSettings: Sendable, Equatable {
     var mcpEnabled: Bool = false
     var thinkingEnabled: Bool = false
     var autoApprove: Bool = false
+    /// Voice may remember Allow All only when the agent inherits the surface default.
+    var asksEveryTime: Bool = false
     var workingDirectory: String?
     var modelPath: String?
     var temperature: Double = 0.8
@@ -153,6 +155,7 @@ enum AgentResolution {
             mcpEnabled: agent.capabilities.mcp,
             thinkingEnabled: agent.enableThinking ?? defaults.thinkingEnabled,
             autoApprove: agent.autoApproveTools ?? defaults.autoApprove,
+            asksEveryTime: agent.autoApproveTools == false,
             workingDirectory: agent.workingDirectory ?? defaults.workingDirectory,
             modelPath: agent.modelPath ?? defaults.modelPath,
             temperature: agent.temperature ?? defaults.temperature,

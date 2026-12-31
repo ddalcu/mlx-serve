@@ -106,6 +106,9 @@ export class AmpPlayer {
   loaded = $state<Track | null>(null);
   /** A track is playing or paused. */
   active = $state(false);
+  /** Stop invalidates pending playback even when the same track stays selected. */
+  epoch = 0;
+  #refresh = 0;
   paused = $state(false);
   volume = $state(0.8);
   shuffle = $state(false);
@@ -119,8 +122,10 @@ export class AmpPlayer {
   #url = "";
   #analyser: AnalyserNode | null = null;
   #bins: Float32Array<ArrayBuffer> | null = null;
-  #info = new Map<string, WavInfo | null>();
-  #outlines = new Map<string, number[]>();
+  // Unsaved tracks can share a timestamp. Let cache entries expire with each track.
+  #info = new WeakMap<Track, WavInfo | null>();
+  #revision = $state(0);
+  #outlines = new WeakMap<Track, number[]>();
 
   constructor(library: Pick<Library, "list" | "get">, storage: StorageAdapter) {
     this.#library = library;
@@ -144,11 +149,9 @@ export class AmpPlayer {
 
   /** Re-read the playlist for `server`. */
   async refresh(server: string) {
-    try {
-      this.tracks = await this.#library.list({ server, type: "music" });
-    } catch {
-      this.tracks = [];
-    }
+    const epoch = ++this.#refresh;
+    const tracks = await this.#library.list({ server, type: "music" }).catch(() => []);
+    if (epoch === this.#refresh) this.tracks = tracks;
   }
 
   get elapsed() {
@@ -157,17 +160,17 @@ export class AmpPlayer {
 
   /** Length and format of a track, read once from its header. */
   async info(track: Track) {
-    const key = track.id ?? String(track.createdAt);
-    if (this.#info.has(key)) return this.#info.get(key)!;
-    const blob = track.blob ?? (track.id ? (await this.#library.get(track.id))?.blob : undefined);
+    const hit = this.#info.get(track);
+    if (hit !== undefined) return hit;
+    const blob = await this.blob(track);
     const info = blob ? wavInfo(await blob.slice(0, 4096).arrayBuffer(), blob.size) : null;
-    this.#info.set(key, info);
+    this.#info.set(track, info);
+    this.#revision++;
     return info;
   }
   /** The track's loudness outline for a waveform seek bar, decoded once; empty where the browser cannot decode. */
   async outline(track: Track) {
-    const key = track.id ?? String(track.createdAt);
-    const hit = this.#outlines.get(key);
+    const hit = this.#outlines.get(track);
     if (hit) return hit;
     let outline: number[] = [];
     try {
@@ -181,30 +184,33 @@ export class AmpPlayer {
     } catch {
       outline = [];
     }
-    this.#outlines.set(key, outline);
+    this.#outlines.set(track, outline);
     return outline;
   }
   /** The cached info, without reading. */
   known(track: Track | null) {
-    return track ? this.#info.get(track.id ?? String(track.createdAt)) : undefined;
+    void this.#revision;
+    return track ? this.#info.get(track) : undefined;
   }
 
   async blob(track: Track) {
     return track.blob ?? (track.id ? (await this.#library.get(track.id))?.blob : undefined);
   }
 
-  /** Play `track` from the start, replacing whatever is playing. */
-  async play(track: Track) {
+  /** Replace playback, optionally starting at a seek position in seconds. */
+  async play(track: Track, position = 0) {
     this.stop();
+    const epoch = this.epoch;
     this.loaded = track;
     this.error = "";
     const blob = await this.blob(track);
-    if (!blob || this.loaded !== track) return;
-    void this.info(track);
+    if (!blob || this.epoch !== epoch) return;
+    void this.info(this.loaded);
     const audio = (this.#audio ??= this.#element());
     URL.revokeObjectURL(this.#url);
     this.#url = URL.createObjectURL(blob);
     audio.src = this.#url;
+    if (position) audio.currentTime = position;
     audio.volume = this.volume;
     this.active = true;
     this.paused = false;
@@ -212,7 +218,7 @@ export class AmpPlayer {
     try {
       await audio.play();
     } catch {
-      if (this.loaded === track) {
+      if (this.epoch === epoch) {
         this.active = false;
         this.error = t("Playback could not start. Try Play again or download the WAV.");
       }
@@ -220,6 +226,7 @@ export class AmpPlayer {
   }
 
   stop() {
+    this.epoch++;
     this.#audio?.pause();
     if (this.#audio) this.#audio.currentTime = 0;
     this.active = false;
@@ -236,11 +243,13 @@ export class AmpPlayer {
 
   /** Jump within the loaded track, starting it if it is stopped. */
   async seek(fraction: number) {
-    const track = this.loaded,
+    const epoch = this.epoch,
+      track = this.loaded ?? this.tracks[0],
       info = track && (await this.info(track));
-    if (!track || !info) return;
-    if (!this.active) await this.play(track);
-    if (this.#audio) this.#audio.currentTime = Math.max(0, fraction * info.seconds);
+    if (!track || !info || epoch !== this.epoch) return;
+    const position = Math.max(0, fraction * info.seconds);
+    if (!this.active) await this.play(track, position);
+    else if (this.#audio) this.#audio.currentTime = position;
   }
 
   /** The track `delta` rows from `from` (default: the loaded one); a random other one when shuffling. Past either end it stops, unless `wrap`. */
@@ -266,6 +275,10 @@ export class AmpPlayer {
   /** Everything stops when the pane goes. */
   dispose() {
     this.stop();
+    this.#refresh++;
+    this.loaded = null;
+    this.tracks = [];
+    this.error = "";
     URL.revokeObjectURL(this.#url);
     this.#url = "";
   }
