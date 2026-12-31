@@ -604,7 +604,7 @@
 "Download Models" = "下载模型";
 "Download a chat model from the menu bar to run a benchmark." = "从菜单栏下载一个聊天模型来运行基准测试。";
 "Download a model below to start chatting." = "在下方下载一个模型即可开始聊天。";
-"Download a voice first — open the Audio window and grab Qwen3-TTS, then come back." = "请先下载一个音色 —— 打开音频窗口并获取 Qwen3-TTS，然后回来。";
+"Download a speech model in Models > Media, then come back." = "请在“模型 > 媒体”中下载语音模型，然后再回来。";
 "Download another" = "下载另一个";
 "Download drafter" = "下载草稿模型";
 "Download failed" = "下载失败";

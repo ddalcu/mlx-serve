@@ -132,6 +132,11 @@ struct VideoGenView: View {
     @State private var refsDroppedOnHydrate: Bool = false
     /// See `resolveSpeechPreset`.
     @State private var speechPreset: AudioModelPreset? = nil
+    /// The Voice pane's voice picks.
+    @AppStorage("audioGenKokoroVoice") private var kokoroVoice = "af_heart"
+    @AppStorage("audioGenPhononVoice") private var phononVoice = ""
+    /// The voices `speechPreset` offers, when it is a Phonon pack.
+    @State private var phononGroups: [PhononVoiceCatalog.Group] = []
 
     var body: some View {
         // No window-sized floor — see ImageGenView: pages shrink their
@@ -1813,14 +1818,28 @@ struct VideoGenView: View {
         }
     }
 
-    /// The first Qwen3-TTS on disk, in the catalogue's order — the smallest.
+    /// The first speech model on disk, in the catalogue's order: cloning ones first, smallest leading.
     /// Not the Voice pane's pick: this is a line of dialogue for a video, and
     /// the fast voice is the right default for it. Resolved on appear and
     /// after a download, not in `body`: it walks the model roots.
     private static func resolveSpeechPreset(models: [ModelInfo] = []) -> AudioModelPreset? {
-        (AudioModelPreset.all + CustomMediaModels.audioPresets(from: models)).first { preset in
+        speechPreset(models: models) { preset in
             ServerManager.resolveModelDir(repo: preset.repo) != nil
                 || ServerManager.hasLocalModel(preset.id, in: models)
+        }
+    }
+
+    static func speechPreset(models: [ModelInfo], isOnDisk: (AudioModelPreset) -> Bool) -> AudioModelPreset? {
+        (AudioModelPreset.allIncludingVoiceOnly + CustomMediaModels.audioPresets(from: models)).first(where: isOnDisk)
+    }
+
+    /// The picked built-in voice; nil leaves the model's default, as does a Phonon pick the pack does not offer.
+    static func speechVoice(for preset: AudioModelPreset, kokoro: String, phonon: String,
+                            phononGroups: [PhononVoiceCatalog.Group]) -> String? {
+        switch preset.backend {
+        case .kokoro: return kokoro
+        case .phonon: return phononGroups.contains { $0.voices.contains { $0.id == phonon } } ? phonon : nil
+        default: return nil
         }
     }
 
@@ -1888,7 +1907,11 @@ struct VideoGenView: View {
                         .buttonStyle(.bordered)
                     } else {
                         Button {
-                            tts.generate(AudioGenRequest(model: preset, text: speechText), server: server)
+                            tts.generate(AudioGenRequest(
+                                model: preset, text: speechText,
+                                voice: Self.speechVoice(for: preset, kokoro: kokoroVoice, phonon: phononVoice,
+                                                        phononGroups: phononGroups)),
+                                         server: server)
                         } label: {
                             Label(L10n.text(audioURL == nil ? "Create speech" : "Recreate speech"), systemImage: "waveform")
                                 .font(.app(.caption))
@@ -1900,7 +1923,7 @@ struct VideoGenView: View {
                 }
             }
             if speechPreset == nil {
-                Text("Download a voice first — open the Audio window and grab Qwen3-TTS, then come back.")
+                Text("Download a speech model in Models > Media, then come back.")
                     .font(.app(.caption2))
                     .foregroundStyle(.orange)
             }
@@ -1922,6 +1945,12 @@ struct VideoGenView: View {
                 // there to be spoken again.
                 attachedClipRow(leadWithDuration: true) { clearAudio() }
             }
+        }
+        .task(id: speechPreset?.repo) {
+            phononGroups = []
+            guard let preset = speechPreset, preset.backend == .phonon,
+                  let path = ServerManager.resolveModelDir(repo: preset.repo) else { return }
+            phononGroups = (try? await PhononVoiceCatalog.groups(in: URL(fileURLWithPath: path))) ?? []
         }
     }
 
