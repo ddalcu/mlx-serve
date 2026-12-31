@@ -586,10 +586,10 @@ class ServerManager: ObservableObject {
         if Self.isMemoryFailure(log) {
             let apps = RunningAppsMemory.topApps(limit: 4)
             if apps.isEmpty {
-                info = L10n.text("Not enough free memory to load the model. Quit some other apps to free memory, or turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n")
+                info = L10n.text("Not enough free memory to load the model. Quit some other apps to free memory, or turn on Settings ▸ Memory ▸ Skip memory pre-flight check, or pick a smaller model.\n\n")
             } else {
                 let freed = MemoryInfo.format(RunningAppsMemory.totalBytes(apps))
-                info = L10n.format("Not enough free memory to load the model. Using the most right now: %@ — quitting these frees about %@. You can also turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n", RunningAppsMemory.summaryLine(apps), freed)
+                info = L10n.format("Not enough free memory to load the model. Using the most right now: %@ — quitting these frees about %@. You can also turn on Settings ▸ Memory ▸ Skip memory pre-flight check, or pick a smaller model.\n\n", RunningAppsMemory.summaryLine(apps), freed)
             }
         }
         info += L10n.format("Exit code %lld. Full server log below — select & copy, or use the Copy Log button.", Int(exitCode))

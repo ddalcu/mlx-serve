@@ -3779,7 +3779,7 @@ private struct VoiceCloneSectionContent: View {
         voiceError = nil
         Task {
             guard await AudioRecorder.requestPermission() else {
-                voiceError = L10n.text("Microphone access denied. Enable it in System Settings ▸ Privacy ▸ Microphone.")
+                voiceError = L10n.text("Microphone access denied. Enable it in System Settings ▸ Privacy & Security ▸ Microphone.")
                 return
             }
             do { try formState.audioRecorder().start() }

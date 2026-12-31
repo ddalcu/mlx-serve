@@ -159,7 +159,7 @@
 "256 (balanced)" = "256（均衡）";
 "3. Turn on “Enable Telegram bot”, then send your bot the pairing code above to lock it to your chat." = "3. 打开“启用 Telegram 机器人”，然后把上面的配对码发给你的机器人，即可将它锁定到你的聊天。";
 "384 (fine)" = "384（精细）";
-"3D Generation — photo to mesh (Hunyuan3D 2.1)" = "3D 生成 —— 照片生成网格（Hunyuan3D 2.1）";
+"3D Generation — photo to mesh" = "3D 生成 —— 照片生成网格";
 "3D Model" = "3D 模型";
 "4 steps is sharp on this adapter and is the floor; more steps still help a little. If the picture shows over-sharp grain, drop the LoRA scale to 0.8-0.95; if it ghosts, raise it to 1.05-1.2." = "4 步在这个适配器上已经很锐利，是下限；更多步数仍会略有帮助。若画面出现过度锐化的颗粒，把 LoRA 强度降到 0.8-0.95；若出现残影，则提高到 1.05-1.2。";
 "4-bit (≈4× smaller KV)" = "4-bit（KV 缩小 ≈4×）";
@@ -823,7 +823,6 @@
 "Illustration" = "插画";
 "Image" = "图像";
 "Image Generation" = "图像生成";
-"Image Generation (FLUX.2 / Krea-2)" = "图像生成（FLUX.2 / Krea-2）";
 "Image detail" = "图像细节";
 "Image generation" = "图像生成";
 "Image or PDF — or a folder to ask questions about." = "图像或 PDF —— 也可以是整个文件夹，用来提问。";
@@ -1006,7 +1005,7 @@
 "Messaging" = "消息";
 "Messaging — Telegram bot" = "消息 —— Telegram 机器人";
 "Metrics panel" = "指标面板";
-"Microphone access denied. Enable it in System Settings ▸ Privacy ▸ Microphone." = "麦克风访问被拒绝。请在 系统设置 ▸ 隐私与安全性 ▸ 麦克风 中启用。";
+"Microphone access denied. Enable it in System Settings ▸ Privacy & Security ▸ Microphone." = "麦克风访问被拒绝。请在 系统设置 ▸ 隐私与安全性 ▸ 麦克风 中启用。";
 "Microphone access is off" = "麦克风访问已关闭";
 "Microphone access needed" = "需要麦克风权限";
 "Microsoft's native-resolution image EDITOR — change or compose images from one or more references plus a text instruction, in just 4 steps. Keeps the source's own resolution by default. Open (MIT)." = "微软的原生分辨率图像编辑器 —— 根据一张或多张参考图加文字指令修改或合成图像，只需 4 步。默认保持源图分辨率。开源（MIT）。";
@@ -1141,8 +1140,8 @@
 "Not an mlx-serve pack (missing converted files)" = "不是 mlx-serve 包（缺少转换后的文件）";
 "Not available in the App Store build — get the CLI from GitHub." = "App Store 版本中不可用 —— 请从 GitHub 获取 CLI。";
 "Not downloaded" = "未下载";
-"Not enough free memory to load the model. Quit some other apps to free memory, or turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n" = "可用内存不足以加载模型。请退出一些其他应用以释放内存，或打开设置 ▸ 跳过内存预检，或选择更小的模型。\n\n";
-"Not enough free memory to load the model. Using the most right now: %@ — quitting these frees about %@. You can also turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n" = "可用内存不足以加载模型。当前占用最多的是：%@ —— 退出它们可释放约 %@。你也可以打开设置 ▸ 跳过内存预检，或选择更小的模型。\n\n";
+"Not enough free memory to load the model. Quit some other apps to free memory, or turn on Settings ▸ Memory ▸ Skip memory pre-flight check, or pick a smaller model.\n\n" = "可用内存不足以加载模型。请退出一些其他应用以释放内存，或打开设置 ▸ 内存 ▸ 跳过内存预检，或选择更小的模型。\n\n";
+"Not enough free memory to load the model. Using the most right now: %@ — quitting these frees about %@. You can also turn on Settings ▸ Memory ▸ Skip memory pre-flight check, or pick a smaller model.\n\n" = "可用内存不足以加载模型。当前占用最多的是：%@ —— 退出它们可释放约 %@。你也可以打开设置 ▸ 内存 ▸ 跳过内存预检，或选择更小的模型。\n\n";
 "Not enough memory" = "内存不足";
 "Not recommended on M5-family Macs yet: their GPU's neural accelerator (NAX) cores already speed up prompt processing, so this adds memory cost for little or no gain." = "暂不建议在 M5 系列 Mac 上使用：其 GPU 的神经加速器（NAX）核心已经能加速提示词处理，因此这只会增加内存开销，收益很小甚至没有。";
 "Not recorded (run before settings capture)." = "未记录（运行早于设置采集）。";
@@ -1191,7 +1190,7 @@
 "Open Privacy Settings" = "打开隐私设置";
 "Open Server Log in a separate window (easier copy/paste)" = "在单独窗口中打开服务器日志（更便于复制/粘贴）";
 "Open Settings" = "打开设置";
-"Open Settings → Context size. A larger window needs more memory and takes effect when the server restarts." = "打开设置 → 上下文大小。窗口越大所需的内存越多，服务器重启后生效。";
+"Open Settings ▸ Server ▸ Context size. A larger window needs more memory and takes effect when the server restarts." = "打开设置 ▸ 服务器 ▸ 上下文长度。窗口越大所需的内存越多，服务器重启后生效。";
 "Open Skills Folder" = "打开技能文件夹";
 "Open Terminal" = "打开终端";
 "Open Voices Folder" = "打开音色文件夹";
@@ -1577,7 +1576,7 @@
 "Speak text" = "朗读文字";
 "Speaking…" = "正在说话…";
 "Speaking… (tap the orb to interrupt)" = "正在说话…（点按圆球可打断）";
-"Speaks with the app's voice (Settings ▸ Voice)." = "使用应用的语音（设置 ▸ 语音）。";
+"Speaks with the app's voice (Settings ▸ Voice & Transcribe)." = "使用应用的语音（设置 ▸ 语音与转写）。";
 "Speculative Decoding" = "投机解码";
 "Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own." = "投机解码草稿模型 —— 需在设置中与 Gemma 4 基础模型搭配使用，无法单独加载。";
 "Speech & sound" = "语音与声音";
@@ -1746,7 +1745,7 @@
 "This model is distilled for %@ steps; other values cost time without adding detail." = "该模型是按 %@ 步蒸馏的；其他步数只会耗时，不会增加细节。";
 "This model is distilled for %lld steps; other values cost time without adding detail." = "此模型按 %lld 步蒸馏；其他取值只会更慢而不会增加细节。";
 "This model is loaded and serving requests." = "该模型已加载并正在处理请求。";
-"This model is serving %@ of context; the ladder needs %@. Raise it in Settings ▸ Context." = "当前模型提供 %@ 的上下文；阶梯测试需要 %@。请在设置 ▸ 上下文中提高。";
+"This model is serving %@ of context; the ladder needs %@. Raise Context size in Settings ▸ Server." = "当前模型提供 %@ 的上下文；阶梯测试需要 %@。请在设置 ▸ 服务器中提高“上下文长度”。";
 "This model isn't downloaded yet — use Download above." = "此模型尚未下载 —— 请使用上方的“下载”。";
 "This model isn't downloaded yet." = "此模型尚未下载。";
 "This model samples between %lld and %lld px per side. %lld is outside that." = "此模型每边采样 %lld 到 %lld 像素。%lld 超出了这个范围。";
@@ -1830,7 +1829,6 @@
 "Varied" = "多样";
 "Video" = "视频";
 "Video Generation" = "视频生成";
-"Video Generation (LTX-Video 2.3)" = "视频生成（LTX-Video 2.3）";
 "Video generation" = "视频生成";
 "Video · %lld frames" = "视频 · %lld 帧";
 "Vietnamese" = "越南语";

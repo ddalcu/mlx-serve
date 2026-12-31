@@ -46,7 +46,7 @@ struct ChatErrorCard: View {
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(Color.primary.opacity(0.15), lineWidth: 1))
                     .padding(.top, 2)
-                    .help("Open Settings → Context size. A larger window needs more memory and takes effect when the server restarts.")
+                    .help("Open Settings ▸ Server ▸ Context size. A larger window needs more memory and takes effect when the server restarts.")
                 }
             }
             Spacer(minLength: 0)

@@ -32,7 +32,7 @@ enum APIError: LocalizedError {
             if Self.looksLikeContextOverflow(detail) {
                 return """
                 Your prompt + tool definitions are larger than the model's context window. Try one of:
-                  • Increase context size: menu bar → Settings → bump Context (needs more RAM)
+                  • Increase context size: Settings ▸ Server ▸ Context size (needs more RAM)
                   • Use a model with a larger context window
                   • Disable some MCP servers (gear icon on the MCP pill) or turn Tools off
                 """

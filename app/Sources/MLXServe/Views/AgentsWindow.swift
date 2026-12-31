@@ -1074,7 +1074,7 @@ private struct AgentEditor: View {
     /// Nil rather than a sentence when the agent has its own voice: the row's
     /// trailing control already names what will speak.
     private var voiceCaption: String? {
-        agent.voice == nil ? "Speaks with the app's voice (Settings ▸ Voice)." : nil
+        agent.voice == nil ? "Speaks with the app's voice (Settings ▸ Voice & Transcribe)." : nil
     }
 
     private var voiceActions: some View {

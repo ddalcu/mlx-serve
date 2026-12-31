@@ -49,7 +49,6 @@
 "Best for video with sound" = "사운드가 있는 비디오에 최적";
 "PLD draft length" = "PLD 드래프트 길이";
 "Preparing embeddings…" = "임베딩 준비 중…";
-"Image Generation (FLUX.2 / Krea-2)" = "이미지 생성 (FLUX.2 / Krea-2)";
 "Bot token" = "봇 토큰";
 "Copied" = "복사됨";
 "Hindi" = "힌디어";
@@ -369,7 +368,7 @@
 "384 (fine)" = "384 (세밀)";
 "Prefill chunk" = "프리필 청크";
 "%@: browse and search only — its %@-token window has no room for the rest." = "%@: 탐색 및 검색만 — %@토큰 윈도우에 나머지를 위한 공간이 없습니다.";
-"Speaks with the app's voice (Settings ▸ Voice)." = "앱의 음성으로 말합니다(설정 ▸ 음성).";
+"Speaks with the app's voice (Settings ▸ Voice & Transcribe)." = "앱의 음성으로 말합니다(설정 ▸ 음성 및 받아쓰기).";
 "The same Gemma mixture-of-experts model as above, stored with twice the numeric precision (8-bit instead of 4-bit). That means slightly more accurate, consistent answers, at roughly double the memory." = "위와 같은 Gemma 전문가 혼합(MoE) 모델을 두 배의 수치 정밀도(4비트 대신 8비트)로 저장한 버전입니다. 답변이 약간 더 정확하고 일관되지만 메모리를 약 두 배 사용합니다.";
 "Repos, issues, PRs, code search via the GitHub API" = "GitHub API를 통한 저장소, 이슈, PR, 코드 검색";
 "Web Search" = "웹 검색";
@@ -399,7 +398,7 @@
 "Describe your shot like a cinematographer — subject, action, camera movement, lighting, setting. 4–8 sentences. Put spoken lines in quotation marks, and end with the overall soundscape. Example: “A lighthouse keeper climbs a spiral staircase at dusk, oil lantern swinging…”" = "촬영 감독처럼 피사체, 동작, 카메라 움직임, 조명, 배경을 4–8문장으로 설명하세요. 대사는 따옴표로 감싸고 전체 음향 환경으로 마무리하세요. 예: “해 질 무렵 등대지기가 흔들리는 석유등을 들고 나선 계단을 오른다…”";
 "Fixed at %lld steps — this model is distilled for a %lld-step schedule, so more steps cost time without adding detail." = "%lld단계로 고정됩니다. 이 모델은 %lld단계 일정으로 증류되어, 단계를 늘려도 세부 묘사는 늘지 않고 시간만 더 걸립니다.";
 "Identity" = "정체성";
-"Not enough free memory to load the model. Using the most right now: %@ — quitting these frees about %@. You can also turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n" = "모델을 로드할 여유 메모리가 부족합니다. 현재 가장 많이 사용하는 앱: %@ — 종료하면 약 %@를 확보할 수 있습니다. 설정 ▸ 메모리 사전 검사 건너뛰기를 켜거나 더 작은 모델을 선택할 수도 있습니다.\n\n";
+"Not enough free memory to load the model. Using the most right now: %@ — quitting these frees about %@. You can also turn on Settings ▸ Memory ▸ Skip memory pre-flight check, or pick a smaller model.\n\n" = "모델을 로드할 여유 메모리가 부족합니다. 현재 가장 많이 사용하는 앱: %@ — 종료하면 약 %@를 확보할 수 있습니다. 설정 ▸ 메모리 ▸ 메모리 사전 점검 건너뛰기를 켜거나 더 작은 모델을 선택할 수도 있습니다.\n\n";
 "How closely the picture follows the attached soundtrack. LTX default: 7.0." = "첨부한 사운드트랙을 화면이 얼마나 충실히 따를지 정합니다. LTX 기본값: 7.0.";
 "The tensor library under the llama.cpp GGUF engine (with its short commit)." = "llama.cpp GGUF 엔진의 기반 텐서 라이브러리(짧은 커밋 포함).";
 "Filesystem" = "파일 시스템";
@@ -707,7 +706,7 @@
 "No tasks yet.\nTap + to create one." = "아직 작업이 없습니다.\n+를 탭하여 작업을 생성하세요.";
 "1536 × 672 (21:9 cinematic) — 2.9x slower" = "1536 × 672 (21:9 시네마틱) — 2.9배 느림";
 "Edit System Prompt" = "시스템 프롬프트 편집";
-"Not enough free memory to load the model. Quit some other apps to free memory, or turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n" = "모델을 로드할 여유 메모리가 부족합니다. 다른 앱을 종료하여 메모리를 확보하거나, 설정 ▸ 메모리 사전 검사 건너뛰기를 켜거나, 더 작은 모델을 선택하세요.\n\n";
+"Not enough free memory to load the model. Quit some other apps to free memory, or turn on Settings ▸ Memory ▸ Skip memory pre-flight check, or pick a smaller model.\n\n" = "모델을 로드할 여유 메모리가 부족합니다. 다른 앱을 종료하여 메모리를 확보하거나, 설정 ▸ 메모리 ▸ 메모리 사전 점검 건너뛰기를 켜거나, 더 작은 모델을 선택하세요.\n\n";
 "Select the image the clip should land on. The first frame sets the size; this one is fitted to it." = "클립이 끝날 이미지를 선택하세요. 크기는 첫 프레임이 정하며, 이 이미지는 그에 맞춰집니다.";
 "3. Turn on “Enable Telegram bot”, then send your bot the pairing code above to lock it to your chat." = "3. “Telegram 봇 활성화”를 켠 다음, 위의 페어링 코드를 봇에게 보내 내 채팅에 고정하세요.";
 "Open MLX Serve Folder" = "MLX Serve 폴더 열기";
@@ -819,7 +818,7 @@
 "Best for creating images" = "이미지 생성에 최적";
 "Group Name" = "그룹 이름";
 "Selected" = "선택됨";
-"This model is serving %@ of context; the ladder needs %@. Raise it in Settings ▸ Context." = "이 모델의 컨텍스트는 %@이지만 단계별 테스트에는 %@가 필요합니다. 설정 ▸ 컨텍스트에서 늘리세요.";
+"This model is serving %@ of context; the ladder needs %@. Raise Context size in Settings ▸ Server." = "이 모델의 컨텍스트는 %@이지만 단계별 테스트에는 %@가 필요합니다. 설정 ▸ 서버의 ‘컨텍스트 크기’에서 늘리세요.";
 "Cap on candidate tokens per step. 0 = follow the model's own recommendation from generation_config.json (Qwen 3.6: 20, Gemma 4: 64); explicit values override it server-wide after a restart." = "단계별 후보 토큰 수 상한. 0 = generation_config.json에 있는 모델 자체 권장값을 따릅니다(Qwen 3.6: 20, Gemma 4: 64). 값을 지정하면 다시 시작 후 서버 전체에서 이를 덮어씁니다.";
 "A fast, lightweight image generator — great for everyday text-to-image and quick edits without a huge download." = "빠르고 가벼운 이미지 생성기 — 대용량 다운로드 없이 일상적인 텍스트-이미지 생성과 빠른 편집에 적합합니다.";
 "The sharpest LTX we ship. Same model as the 4-bit pack at twice the weight precision — noticeably more detail in faces, fur and fine texture, for about the same generation time. Needs a Mac with plenty of memory." = "제공되는 LTX 중 가장 선명한 모델입니다. 4비트 팩과 같은 모델을 두 배의 가중치 정밀도로 제공하여 얼굴, 털, 미세한 질감의 디테일이 눈에 띄게 향상되며 생성 시간은 거의 같습니다. 메모리가 넉넉한 Mac이 필요합니다.";
@@ -1101,7 +1100,6 @@
 "a track" = "트랙";
 "Try a smaller resolution" = "더 작은 해상도로 시도";
 "A goal the agent runs on its own, on a schedule." = "에이전트가 일정에 따라 스스로 실행하는 목표입니다.";
-"Video Generation (LTX-Video 2.3)" = "비디오 생성 (LTX-Video 2.3)";
 "%@ context — run %lld of %lld" = "컨텍스트 %@ — %lld / %lld회 실행";
 "Requires the Docker daemon to be running locally." = "로컬에서 Docker 데몬이 실행 중이어야 합니다.";
 "Interface" = "인터페이스";
@@ -1207,7 +1205,7 @@
 "Narrow" = "좁게";
 "Not recommended on M5-family Macs yet: their GPU's neural accelerator (NAX) cores already speed up prompt processing, so this adds memory cost for little or no gain." = "아직 M5 계열 Mac에서는 권장하지 않습니다. 해당 GPU의 신경망 가속기(NAX) 코어가 이미 프롬프트 처리를 가속하므로, 메모리 비용만 늘고 이득은 거의 없습니다.";
 "Maximum RAM for the prefix cache. Accepts '2GB', '512MB', '0' (disable byte cap). Default 2GB." = "프리픽스 캐시의 최대 RAM입니다. '2GB', '512MB', '0'(바이트 한도 비활성화)을 입력할 수 있습니다. 기본값 2GB.";
-"Open Settings → Context size. A larger window needs more memory and takes effect when the server restarts." = "설정 → 컨텍스트 크기를 여세요. 창이 클수록 더 많은 메모리가 필요하며, 서버가 다시 시작될 때 적용됩니다.";
+"Open Settings ▸ Server ▸ Context size. A larger window needs more memory and takes effect when the server restarts." = "설정 ▸ 서버 ▸ 컨텍스트 크기를 여세요. 창이 클수록 더 많은 메모리가 필요하며, 서버가 다시 시작될 때 적용됩니다.";
 "Multi" = "다중";
 "no chat yet (waiting for the pairing code)" = "아직 채팅 없음(페어링 코드를 기다리는 중)";
 "Connect from your terminal:" = "터미널에서 연결:";
@@ -1251,7 +1249,7 @@
 "Memory: 7–10 GB more while MiniMax-H3 is loaded, plus up to 3.6 GB while it builds, on every request. Disk: 5–9 GB once; every resolution and frame count shares it." = "메모리: MiniMax-H3 로드 중 7–10GB 추가, 요청마다 빌드 중 최대 3.6GB. 디스크: 최초 1회 5–9GB, 모든 해상도와 프레임 수가 공유합니다.";
 "Mood / colour grade" = "분위기 / 색 보정";
 "Nature aerial" = "자연 항공 촬영";
-"3D Generation — photo to mesh (Hunyuan3D 2.1)" = "3D 생성 — 사진을 메시로 (Hunyuan3D 2.1)";
+"3D Generation — photo to mesh" = "3D 생성 — 사진을 메시로";
 "Menu bar" = "메뉴 막대";
 "Source image (optional)" = "원본 이미지(선택 사항)";
 "Re-read the server's settings" = "서버 설정 다시 읽기";
@@ -1659,7 +1657,7 @@
 "Default the chat client to send `enable_thinking: true`. Only models with reasoning support honor this." = "채팅 클라이언트가 기본적으로 `enable_thinking: true`를 보내도록 합니다. 추론을 지원하는 모델만 이를 따릅니다.";
 "Network + port mapping" = "네트워크 + 포트 매핑";
 "Audio & Music" = "오디오 및 음악";
-"Microphone access denied. Enable it in System Settings ▸ Privacy ▸ Microphone." = "마이크 접근이 거부되었습니다. 시스템 설정 ▸ 개인정보 보호 ▸ 마이크에서 허용하세요.";
+"Microphone access denied. Enable it in System Settings ▸ Privacy & Security ▸ Microphone." = "마이크 접근이 거부되었습니다. 시스템 설정 ▸ 개인정보 보호 및 보안 ▸ 마이크에서 허용하세요.";
 "Memory & Tasks" = "메모리 및 작업";
 "⚠️ No model is loaded right now. Open MLX-Serve, start a model, then message me again." = "⚠️ 현재 로드된 모델이 없습니다. MLX-Serve에서 모델을 시작한 뒤 다시 메시지를 보내 주세요.";
 "Recommended for This Mac" = "이 Mac에 권장";
