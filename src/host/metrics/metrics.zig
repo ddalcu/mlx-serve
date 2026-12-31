@@ -139,6 +139,13 @@ pub const Metrics = struct {
     model_fallback_total: Counter,
     prefix_cache_queries_total: Counter,
     prefix_cache_hits_total: Counter,
+    valkey_cache_hits_total: Counter,
+    valkey_cache_misses_total: Counter,
+    valkey_cache_stores_total: Counter,
+    valkey_cache_tokens_restored_total: Counter,
+    valkey_cache_bytes_restored_total: Counter,
+    valkey_cache_bytes_stored_total: Counter,
+    valkey_cache_errors_total: Counter,
     embedding_tokens_total: Counter,
 
     // Gauges (sampled by the background sampler thread; single writer)
@@ -202,6 +209,9 @@ pub const Metrics = struct {
     mlx_overbilled_bytes: Gauge,
     // Slots in the last batched decode group (0 = the last tick batched nothing).
     batched_group_size: Gauge,
+    valkey_cache_enabled: Gauge,
+    valkey_cache_healthy: Gauge,
+    valkey_cache_staged_bytes: Gauge,
     // Slot-ticks that decoded serial beside live company, per `BatchVerdict` reason.
     decode_serial_total: [SERIAL_REASONS.len]Counter,
     /// The success counters split by model id (`usageFor`): a row is claimed on a model's FIRST request and never moves,
@@ -236,6 +246,13 @@ pub const Metrics = struct {
             .model_fallback_total = Counter.init(),
             .prefix_cache_queries_total = Counter.init(),
             .prefix_cache_hits_total = Counter.init(),
+            .valkey_cache_hits_total = Counter.init(),
+            .valkey_cache_misses_total = Counter.init(),
+            .valkey_cache_stores_total = Counter.init(),
+            .valkey_cache_tokens_restored_total = Counter.init(),
+            .valkey_cache_bytes_restored_total = Counter.init(),
+            .valkey_cache_bytes_stored_total = Counter.init(),
+            .valkey_cache_errors_total = Counter.init(),
             .embedding_tokens_total = Counter.init(),
             .requests_running = Gauge.init(),
             .requests_waiting = Gauge.init(),
@@ -262,6 +279,9 @@ pub const Metrics = struct {
             .mlx_unattributed_bytes = Gauge.init(),
             .mlx_overbilled_bytes = Gauge.init(),
             .batched_group_size = Gauge.init(),
+            .valkey_cache_enabled = Gauge.init(),
+            .valkey_cache_healthy = Gauge.init(),
+            .valkey_cache_staged_bytes = Gauge.init(),
             .decode_serial_total = @splat(Counter.init()),
             .usage = @splat(ModelUsage.init("")),
             .usage_other = ModelUsage.init("other"),
@@ -459,6 +479,13 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeCounter(w, "mlx_serve:model_fallback_total", "Requests naming an unknown model id, routed to the default model", m.model_fallback_total.load());
     try writeCounter(w, "vllm:prefix_cache_queries_total", "Prefix cache lookup count", m.prefix_cache_queries_total.load());
     try writeCounter(w, "vllm:prefix_cache_hits_total", "Prefix cache hit count", m.prefix_cache_hits_total.load());
+    try writeCounter(w, "mlx_serve:valkey_cache_hits_total", "Remote Valkey prefix cache restores", m.valkey_cache_hits_total.load());
+    try writeCounter(w, "mlx_serve:valkey_cache_misses_total", "Remote Valkey prefix cache lookups without a match", m.valkey_cache_misses_total.load());
+    try writeCounter(w, "mlx_serve:valkey_cache_stores_total", "Prefix snapshots written to remote Valkey cache", m.valkey_cache_stores_total.load());
+    try writeCounter(w, "mlx_serve:valkey_cache_tokens_restored_total", "Prompt tokens restored from remote Valkey cache", m.valkey_cache_tokens_restored_total.load());
+    try writeCounter(w, "mlx_serve:valkey_cache_bytes_restored_total", "Snapshot bytes fetched from remote Valkey cache", m.valkey_cache_bytes_restored_total.load());
+    try writeCounter(w, "mlx_serve:valkey_cache_bytes_stored_total", "Snapshot bytes written to remote Valkey cache", m.valkey_cache_bytes_stored_total.load());
+    try writeCounter(w, "mlx_serve:valkey_cache_errors_total", "Remote Valkey prefix cache connection or protocol errors", m.valkey_cache_errors_total.load());
     try writeCounter(w, "mlx_serve:embedding_tokens_total", "Input tokens of the embedding requests answered", m.embedding_tokens_total.load());
 
     // --- Gauges ---
@@ -486,6 +513,9 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeGauge(w, "mlx_serve:mlx_unattributed_bytes", "mlx_active_bytes less the loaded weights, the prefix cache, its SSD holders and the live requests' state: memory no figure owns", m.mlx_unattributed_bytes.load());
     try writeGauge(w, "mlx_serve:mlx_overbilled_bytes", "The owners' bills past mlx_active_bytes (buffers shared between cache entries are billed by each); hides as much unattributed memory", m.mlx_overbilled_bytes.load());
     try writeGauge(w, "mlx_serve:batched_group_size", "Slots in the last batched decode group (0 when the last tick batched nothing)", m.batched_group_size.load());
+    try writeGauge(w, "mlx_serve:valkey_cache_enabled", "1 when the remote Valkey prefix-cache tier is armed, 0 otherwise", m.valkey_cache_enabled.load());
+    try writeGauge(w, "mlx_serve:valkey_cache_healthy", "1 when the remote Valkey prefix-cache tier is armed and not in backoff cooldown, 0 otherwise", m.valkey_cache_healthy.load());
+    try writeGauge(w, "mlx_serve:valkey_cache_staged_bytes", "Host bytes currently queued or in-flight for remote Valkey prefix transfers", m.valkey_cache_staged_bytes.load());
     try w.print("# HELP mlx_serve:decode_serial_total Slot-ticks that decoded serial beside other live slots, by reason\n# TYPE mlx_serve:decode_serial_total counter\n", .{});
     for (SERIAL_REASONS, 0..) |name, i| {
         if (name.len == 0) continue;
@@ -612,23 +642,15 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             "\"model_fallback_total\":{d}," ++
             "\"prefix_cache_queries_total\":{d}," ++
             "\"prefix_cache_hits_total\":{d}," ++
+            "\"valkey_cache_hits_total\":{d}," ++
+            "\"valkey_cache_misses_total\":{d}," ++
+            "\"valkey_cache_stores_total\":{d}," ++
+            "\"valkey_cache_tokens_restored_total\":{d}," ++
+            "\"valkey_cache_bytes_restored_total\":{d}," ++
+            "\"valkey_cache_bytes_stored_total\":{d}," ++
+            "\"valkey_cache_errors_total\":{d}," ++
             "\"embedding_tokens_total\":{d}" ++
-            "}},\"gauges\":{{" ++
-            "\"requests_running\":{d}," ++
-            "\"requests_waiting\":{d}," ++
-            "\"gpu_utilization_pct\":{d}," ++
-            "\"memory_mb\":{d}," ++
-            "\"process_start_time_seconds\":{d}," ++
-            "\"live_sampled_ms\":{d}," ++
-            "\"generation_tokens_live\":{d}," ++
-            "\"prefill_tokens_live\":{d}," ++
-            "\"prefill_tokens_expected\":{d}," ++
-            "\"requests_prefilling\":{d}," ++
-            "\"mlx_active_bytes\":{d}," ++
-            "\"mlx_cache_bytes\":{d}," ++
-            "\"ane_int8_bytes\":{d}," ++
-            "\"ane_layers\":{d}," ++
-            "\"ngram_warm_bytes\":{d},",
+            "}},\"gauges\":{{",
         .{
             m.prompt_tokens_total.load(),
             m.prefill_tokens_total.load(),
@@ -642,7 +664,47 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             m.model_fallback_total.load(),
             m.prefix_cache_queries_total.load(),
             m.prefix_cache_hits_total.load(),
+            m.valkey_cache_hits_total.load(),
+            m.valkey_cache_misses_total.load(),
+            m.valkey_cache_stores_total.load(),
+            m.valkey_cache_tokens_restored_total.load(),
+            m.valkey_cache_bytes_restored_total.load(),
+            m.valkey_cache_bytes_stored_total.load(),
+            m.valkey_cache_errors_total.load(),
             m.embedding_tokens_total.load(),
+        },
+    );
+    try w.print(
+        "\"requests_running\":{d}," ++
+            "\"requests_waiting\":{d}," ++
+            "\"gpu_utilization_pct\":{d}," ++
+            "\"memory_mb\":{d}," ++
+            "\"process_start_time_seconds\":{d}," ++
+            "\"live_sampled_ms\":{d}," ++
+            "\"generation_tokens_live\":{d}," ++
+            "\"prefill_tokens_live\":{d}," ++
+            "\"prefill_tokens_expected\":{d}," ++
+            "\"requests_prefilling\":{d}," ++
+            "\"mlx_active_bytes\":{d}," ++
+            "\"mlx_cache_bytes\":{d}," ++
+            "\"ane_int8_bytes\":{d}," ++
+            "\"ane_layers\":{d}," ++
+            "\"ngram_warm_bytes\":{d}," ++
+            "\"weights_live_bytes\":{d}," ++
+            "\"hot_cache_bytes\":{d}," ++
+            "\"live_kv_bytes\":{d}," ++
+            "\"hot_cache_parked_bytes\":{d}," ++
+            "\"hot_cache_checked_out_bytes\":{d}," ++
+            "\"hot_cache_evicted_billed_bytes\":{d}," ++
+            "\"hot_cache_evicted_live_bytes\":{d}," ++
+            "\"mlx_unattributed_bytes\":{d}," ++
+            "\"mlx_overbilled_bytes\":{d}," ++
+            "\"batched_group_size\":{d}," ++
+            "\"valkey_cache_enabled\":{d}," ++
+            "\"valkey_cache_healthy\":{d}," ++
+            "\"valkey_cache_staged_bytes\":{d}" ++
+            "}},\"decode_serial\":{{",
+        .{
             m.requests_running.load(),
             m.requests_waiting.load(),
             m.gpu_utilization_pct.load(),
@@ -658,21 +720,6 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             m.ane_int8_bytes.load(),
             m.ane_layers.load(),
             m.ngram_warm_bytes.load(),
-        },
-    );
-    try w.print(
-            "\"weights_live_bytes\":{d}," ++
-            "\"hot_cache_bytes\":{d}," ++
-            "\"live_kv_bytes\":{d}," ++
-            "\"hot_cache_parked_bytes\":{d}," ++
-            "\"hot_cache_checked_out_bytes\":{d}," ++
-            "\"hot_cache_evicted_billed_bytes\":{d}," ++
-            "\"hot_cache_evicted_live_bytes\":{d}," ++
-            "\"mlx_unattributed_bytes\":{d}," ++
-            "\"mlx_overbilled_bytes\":{d}," ++
-            "\"batched_group_size\":{d}" ++
-            "}},\"decode_serial\":{{",
-        .{
             m.weights_live_bytes.load(),
             m.hot_cache_bytes.load(),
             m.live_kv_bytes.load(),
@@ -683,6 +730,9 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             m.mlx_unattributed_bytes.load(),
             m.mlx_overbilled_bytes.load(),
             m.batched_group_size.load(),
+            m.valkey_cache_enabled.load(),
+            m.valkey_cache_healthy.load(),
+            m.valkey_cache_staged_bytes.load(),
         },
     );
     var first = true;
@@ -973,14 +1023,14 @@ test "prefill throughput must exclude cache-restored tokens" {
         m.prefill_tokens_total.load() + m.prefix_cache_tokens_total.load(),
     );
 
-    var buf: [16384]u8 = undefined;
+    var buf: [64 * 1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try renderPrometheus(&m, &w);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "mlx_serve:prefill_tokens_total 500") != null);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "mlx_serve:prefix_cache_tokens_total 910") != null);
 
     // The index panel polls /metrics.json and divides by `prefill_tokens_total`.
-    var jbuf: [8192]u8 = undefined;
+    var jbuf: [64 * 1024]u8 = undefined;
     var jw = std.Io.Writer.fixed(&jbuf);
     try renderJson(&m, &.{}, &jw);
     const j = jw.buffered();
@@ -999,7 +1049,7 @@ test "prefill progress is exposed live, not only at request completion" {
     m.prefill_tokens_live.set(16384);
     m.prefill_tokens_expected.set(48000);
 
-    var buf: [16384]u8 = undefined;
+    var buf: [64 * 1024]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try renderPrometheus(&m, &w);
     const out = w.buffered();
@@ -1007,7 +1057,7 @@ test "prefill progress is exposed live, not only at request completion" {
     try testing.expect(std.mem.indexOf(u8, out, "mlx_serve:prefill_tokens_live 16384") != null);
     try testing.expect(std.mem.indexOf(u8, out, "mlx_serve:prefill_tokens_expected 48000") != null);
 
-    var jbuf: [8192]u8 = undefined;
+    var jbuf: [64 * 1024]u8 = undefined;
     var jw = std.Io.Writer.fixed(&jbuf);
     try renderJson(&m, &.{}, &jw);
     try testing.expect(std.mem.indexOf(u8, jw.buffered(), "\"prefill_tokens_live\":16384") != null);
@@ -1024,12 +1074,12 @@ test "prefill progress is exposed live, not only at request completion" {
     // first 8192-token chunk (and it also covers llama.cpp, whose prefill never
     // reaches the MLX chunk loop and so never moves the token gauge).
     m.requests_prefilling.set(1);
-    var b2: [16384]u8 = undefined;
+    var b2: [64 * 1024]u8 = undefined;
     var w2 = std.Io.Writer.fixed(&b2);
     try renderPrometheus(&m, &w2);
     try testing.expect(std.mem.indexOf(u8, w2.buffered(), "mlx_serve:requests_prefilling 1") != null);
 
-    var j2: [8192]u8 = undefined;
+    var j2: [64 * 1024]u8 = undefined;
     var jw2 = std.Io.Writer.fixed(&j2);
     try renderJson(&m, &.{}, &jw2);
     try testing.expect(std.mem.indexOf(u8, jw2.buffered(), "\"requests_prefilling\":1") != null);
@@ -1589,4 +1639,43 @@ test "a model past the table's capacity folds into an other row, so the split st
     var generated: i64 = 0;
     for (rows) |r| generated += r.object.get("generation_tokens").?.integer;
     try testing.expectEqual(@as(i64, 5 * models), generated);
+}
+
+test "Valkey remote prefix-cache counters and gauges emit in JSON and Prometheus feeds" {
+    const testing = std.testing;
+    var m = Metrics.init();
+    m.valkey_cache_enabled.set(1);
+    m.valkey_cache_healthy.set(1);
+    m.valkey_cache_staged_bytes.set(4096);
+    m.valkey_cache_hits_total.add(3);
+    m.valkey_cache_misses_total.add(1);
+    m.valkey_cache_stores_total.add(2);
+    m.valkey_cache_tokens_restored_total.add(12_288);
+    m.valkey_cache_bytes_restored_total.add(52_428_800);
+    m.valkey_cache_bytes_stored_total.add(33_554_432);
+    m.valkey_cache_errors_total.add(0);
+
+    var buf: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try renderJson(&m, &.{}, &w);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf[0..w.end], .{});
+    defer parsed.deinit();
+    const counters = parsed.value.object.get("counters").?.object;
+    const gauges = parsed.value.object.get("gauges").?.object;
+    try testing.expectEqual(@as(i64, 1), gauges.get("valkey_cache_enabled").?.integer);
+    try testing.expectEqual(@as(i64, 1), gauges.get("valkey_cache_healthy").?.integer);
+    try testing.expectEqual(@as(i64, 4096), gauges.get("valkey_cache_staged_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 3), counters.get("valkey_cache_hits_total").?.integer);
+    try testing.expectEqual(@as(i64, 1), counters.get("valkey_cache_misses_total").?.integer);
+    try testing.expectEqual(@as(i64, 2), counters.get("valkey_cache_stores_total").?.integer);
+    try testing.expectEqual(@as(i64, 12_288), counters.get("valkey_cache_tokens_restored_total").?.integer);
+    try testing.expectEqual(@as(i64, 52_428_800), counters.get("valkey_cache_bytes_restored_total").?.integer);
+    try testing.expectEqual(@as(i64, 33_554_432), counters.get("valkey_cache_bytes_stored_total").?.integer);
+
+    var pbuf: [64 * 1024]u8 = undefined;
+    var pw: std.Io.Writer = .fixed(&pbuf);
+    try renderPrometheus(&m, &pw);
+    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:valkey_cache_enabled 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:valkey_cache_hits_total 3\n") != null);
+    try testing.expect(std.mem.indexOf(u8, pbuf[0..pw.end], "mlx_serve:valkey_cache_stores_total 2\n") != null);
 }

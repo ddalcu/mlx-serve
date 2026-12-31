@@ -27,10 +27,14 @@ pub fn settings(out: *host.Settings) void {
 }
 
 pub fn gauges(out: *host.Gauges) void {
+    const vk = @import("cache/valkey_tier.zig").liveGauges();
     out.* = .{
         .ane_int8_bytes = ane_mod.aneState().live_int8_bytes.load(.monotonic),
         .ane_layers = ane_mod.aneState().live_layers.load(.monotonic),
         .ngram_warm_bytes = qwen4_mod.warmBytes().live_warm_bytes.load(.monotonic),
+        .valkey_cache_enabled = vk.enabled,
+        .valkey_cache_healthy = vk.healthy,
+        .valkey_cache_staged_bytes = vk.staged_bytes,
     };
 }
 

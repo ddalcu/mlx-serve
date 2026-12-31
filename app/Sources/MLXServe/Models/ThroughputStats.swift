@@ -1,5 +1,28 @@
 import Foundation
 
+/// Live Valkey/Redis remote prefix-cache counters and gauges; nil unless `valkey_cache_enabled == 1`.
+struct ValkeyCacheStats: Equatable {
+    var healthy: Bool
+    var hits: Int64
+    var misses: Int64
+    var stores: Int64
+    var errors: Int64
+    var tokensRestored: Int64
+    var bytesRestored: Int64
+    var bytesStored: Int64
+    var stagedBytes: Int64
+
+    var lookups: Int64 {
+        let (sum, overflow) = max(0, hits).addingReportingOverflow(max(0, misses))
+        return overflow ? Int64.max : sum
+    }
+    var hitRatePercent: Int? {
+        let total = Double(max(0, hits)) + Double(max(0, misses))
+        guard total > 0 else { return nil }
+        return Int((Double(max(0, hits)) / total * 100).rounded())
+    }
+}
+
 /// Server-wide serving throughput, read from `/metrics.json` (requires the
 /// server to run with `--metrics`). Totals come from counters; the "now" rates
 /// are derived from the live gauges across two polls, because a counter only
@@ -27,6 +50,8 @@ struct ThroughputSnapshot: Equatable {
     var processStart: Int64 = 0
     /// Every model's share of the success counters since the process started, keyed by model id.
     var usage: [String: UsageCounters] = [:]
+    /// Live remote Valkey prefix-cache stats when the tier is armed; nil otherwise.
+    var valkey: ValkeyCacheStats? = nil
 
     /// How much of the prefill in flight is done, 0...1. nil when none runs or the server did not say how long it is.
     var prefillProgress: Double? {
@@ -94,6 +119,19 @@ struct ThroughputSnapshot: Equatable {
         func sum(_ name: String) -> Double {
             ((hists[name] as? [String: Any])?["sum"] as? NSNumber)?.doubleValue ?? 0
         }
+        let valkey: ValkeyCacheStats? = int(gauges, "valkey_cache_enabled") > 0
+            ? ValkeyCacheStats(
+                healthy: int(gauges, "valkey_cache_healthy") > 0,
+                hits: max(0, int(counters, "valkey_cache_hits_total")),
+                misses: max(0, int(counters, "valkey_cache_misses_total")),
+                stores: max(0, int(counters, "valkey_cache_stores_total")),
+                errors: max(0, int(counters, "valkey_cache_errors_total")),
+                tokensRestored: max(0, int(counters, "valkey_cache_tokens_restored_total")),
+                bytesRestored: max(0, int(counters, "valkey_cache_bytes_restored_total")),
+                bytesStored: max(0, int(counters, "valkey_cache_bytes_stored_total")),
+                stagedBytes: max(0, int(gauges, "valkey_cache_staged_bytes"))
+            )
+            : nil
         return ThroughputSnapshot(
             generatedTokens: int(counters, "generation_tokens_total"),
             prefillTokens: int(counters, "prefill_tokens_total"),
@@ -107,7 +145,8 @@ struct ThroughputSnapshot: Equatable {
             takenAt: now,
             liveSampledMs: (gauges["live_sampled_ms"] as? NSNumber)?.int64Value,
             processStart: int(gauges, "process_start_time_seconds"),
-            usage: usage(json["usage"] as? [[String: Any]] ?? [])
+            usage: usage(json["usage"] as? [[String: Any]] ?? []),
+            valkey: valkey
         )
     }
 

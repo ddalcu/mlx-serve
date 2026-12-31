@@ -40,6 +40,7 @@ final class SettingsSectionResetTests: XCTestCase {
         o.enableRecall = true; o.recallGiB = 2; o.recallShared = true
         o.maxConcurrent = 8; o.batchedDecode = false; o.kvQuant = .int4; o.hotPrefixCacheEnabled = false; o.prefixCacheEntries = 99
         o.prefixCacheMem = "9GB"; o.enablePrefixCacheDisk = true; o.prefixCacheDisk = "99GB"
+        o.enablePrefixCacheValkey = true; o.prefixCacheValkey = "192.168.1.50:6379"; o.prefixCacheValkeyNamespace = "studio:prod"
         o.llamaKvQuant = .q4; o.llamaCacheEntries = 9; o.llamaMtpDrafts = 0; o.llamaUbatch = 2048
         o.tokenizeCacheEntries = 9; o.prefillChunk = 16384; o.idleEvictSecs = 900
         o.defaultMaxTokens = 99; o.defaultTemperature = 1.9; o.defaultTopP = 0.1

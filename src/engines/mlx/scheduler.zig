@@ -355,6 +355,7 @@ pub fn init(
             params.prefix_cache_valkey,
             params.prefix_cache_valkey_namespace,
             params.prefix_cache_capacity,
+            params.metrics,
         );
     }
     errdefer if (self.valkey_tier) |vt| {

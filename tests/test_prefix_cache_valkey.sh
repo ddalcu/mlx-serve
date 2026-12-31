@@ -112,7 +112,7 @@ fi
 start_server() {
     : > "$LOGFILE"
     HOME="$SCRATCH_HOME" MLX_SERVE_VALKEY_PASSWORD="$VK_PASS" "$BINARY" \
-        --model "$MODEL" --serve --port "$PORT" \
+        --model "$MODEL" --serve --port "$PORT" --metrics \
         --ctx-size 8192 --no-pld --no-mtp --log-level info \
         --prefix-cache-disk off "$@" > "$LOGFILE" 2>&1 &
     SERVER_PID=$!
@@ -180,12 +180,31 @@ for _ in $(seq 1 50); do
     sleep 0.2
 done
 grep -q '\[valkey-cache\] stored' "$LOGFILE" || fail "no [valkey-cache] stored log line"
+python3 - "$BASE" <<'PY' || fail "props/metrics missing Valkey store counters"
+import json, sys, urllib.request
+props = json.load(urllib.request.urlopen(sys.argv[1] + "/props", timeout=10))
+assert props["settings"]["prefix_cache"]["valkey_enabled"] is True, props["settings"]["prefix_cache"]
+m = json.load(urllib.request.urlopen(sys.argv[1] + "/metrics.json", timeout=10))
+assert m["gauges"]["valkey_cache_enabled"] == 1, m["gauges"]
+assert m["gauges"]["valkey_cache_healthy"] == 1, m["gauges"]
+assert m["counters"]["valkey_cache_stores_total"] >= 1, m["counters"]
+assert m["counters"]["valkey_cache_bytes_stored_total"] > 0, m["counters"]
+PY
 stop_server
 
 start_server --prefix-cache-valkey "$VK_ENDPOINT" --prefix-cache-valkey-namespace "$NS"
 CONTENT2=$(fire_long)
 grep -q '\[valkey-cache\] restored' "$LOGFILE" || fail "no [valkey-cache] restored line after restart"
 [ -n "$CONTENT1" ] && [ "$CONTENT1" = "$CONTENT2" ] || fail "output diverged"
+python3 - "$BASE" <<'PY' || fail "metrics missing Valkey restore counters"
+import json, sys, urllib.request
+m = json.load(urllib.request.urlopen(sys.argv[1] + "/metrics.json", timeout=10))
+assert m["counters"]["valkey_cache_hits_total"] >= 1, m["counters"]
+assert m["counters"]["valkey_cache_tokens_restored_total"] > 0, m["counters"]
+assert m["counters"]["valkey_cache_bytes_restored_total"] > 0, m["counters"]
+prom = urllib.request.urlopen(sys.argv[1] + "/metrics", timeout=10).read().decode()
+assert "mlx_serve:valkey_cache_hits_total 1" in prom, prom
+PY
 stop_server
 
 echo "ALL PASS test_prefix_cache_valkey"

@@ -36,6 +36,7 @@ struct UsageDashboardSheet: View {
                 VStack(alignment: .leading, spacing: 26) {
                     filterRow
                     tiles
+                    if let vk = usage.live?.valkey { valkeySection(vk) }
                     activity
                     daily
                     if !usage.summary.rows.isEmpty { models }
@@ -138,6 +139,47 @@ struct UsageDashboardSheet: View {
     }
 
     // MARK: - Charts
+
+    private static func formatValkeyBytes(_ bytes: Int64) -> String {
+        let clamped = max(0, bytes)
+        if clamped > 0 {
+            let kb = max(1, Int((Double(clamped) / 1024.0).rounded()))
+            if kb < 1024 { return "\(kb) KB" }
+        }
+        return MemoryInfo.format(clamped)
+    }
+
+    private func valkeySection(_ vk: ValkeyCacheStats) -> some View {
+        let statusDetail: String = if !vk.healthy && vk.errors > 0 {
+            L10n.format("Errors: %lld", vk.errors)
+        } else if vk.stagedBytes > 0 {
+            L10n.format("In flight: %@", Self.formatValkeyBytes(vk.stagedBytes))
+        } else if vk.errors > 0 {
+            L10n.format("Errors: %lld", vk.errors)
+        } else {
+            L10n.text("Idle")
+        }
+        let restoreValue = vk.hitRatePercent.map { "\($0)%" } ?? "—"
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(L10n.text("Valkey cache")).font(.app(.rowTitle, weight: .semibold))
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 10)], spacing: 10) {
+                UsageTile(label: "Valkey status",
+                          value: vk.healthy ? L10n.text("Connected") : L10n.text("Backing off"),
+                          detail: statusDetail)
+                UsageTile(label: "Valkey restores",
+                          value: restoreValue,
+                          detail: L10n.format("%@ hits · %@ misses · %@ tokens",
+                                              ThroughputSnapshot.formatTokens(vk.hits),
+                                              ThroughputSnapshot.formatTokens(vk.misses),
+                                              UsageFormat.compact(vk.tokensRestored)))
+                UsageTile(label: "Valkey traffic",
+                          value: ThroughputSnapshot.formatTokens(vk.stores),
+                          detail: L10n.format("%@ read · %@ stored",
+                                              Self.formatValkeyBytes(vk.bytesRestored),
+                                              Self.formatValkeyBytes(vk.bytesStored)))
+            }
+        }
+    }
 
     private var activity: some View {
         VStack(alignment: .leading, spacing: 10) {

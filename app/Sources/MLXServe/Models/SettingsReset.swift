@@ -111,6 +111,9 @@ enum SettingsReset {
                 f("decodeAttnQuantChoice") { $0.decodeAttnQuantChoice = $1.decodeAttnQuantChoice },
                 f("enablePrefixCacheDisk") { $0.enablePrefixCacheDisk = $1.enablePrefixCacheDisk },
                 f("prefixCacheDisk") { $0.prefixCacheDisk = $1.prefixCacheDisk },
+                f("enablePrefixCacheValkey") { $0.enablePrefixCacheValkey = $1.enablePrefixCacheValkey },
+                f("prefixCacheValkey") { $0.prefixCacheValkey = $1.prefixCacheValkey },
+                f("prefixCacheValkeyNamespace") { $0.prefixCacheValkeyNamespace = $1.prefixCacheValkeyNamespace },
             ]
 
         case .neuralEngine:

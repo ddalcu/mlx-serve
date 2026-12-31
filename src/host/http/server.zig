@@ -854,6 +854,9 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
     ctx.metrics.ane_layers.set(eg.ane_layers);
     // qwen4 n-gram table warm (F8) — same lock-free published-atomic pattern.
     ctx.metrics.ngram_warm_bytes.set(eg.ngram_warm_bytes);
+    ctx.metrics.valkey_cache_enabled.set(eg.valkey_cache_enabled);
+    ctx.metrics.valkey_cache_healthy.set(eg.valkey_cache_healthy);
+    ctx.metrics.valkey_cache_staged_bytes.set(eg.valkey_cache_staged_bytes);
 
     // Request queue depth — brief lock to read two scheduler counters only.
     ctx.scheduler.queue_mu.lockUncancelable(ctx.scheduler.io);
