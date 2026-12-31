@@ -1043,3 +1043,31 @@ final class HuggingFaceStubProtocol: URLProtocol {
         return (start, min(end, size - 1))
     }
 }
+
+/// Models ▸ Media's speech-to-text row fetches what the tray's Transcript switch needs.
+@MainActor
+final class SpeechToTextRowTests: XCTestCase {
+    func testDownloadingTheRowLandsEveryPackTheTranscriptNeeds() async throws {
+        let root = NSTemporaryDirectory() + "mlx-serve-stt-\(UUID().uuidString)"
+        let saved = DownloadSession.shared
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HuggingFaceStubProtocol.self]
+        DownloadSession.shared = URLSession(configuration: config)
+        defer {
+            DownloadSession.shared.invalidateAndCancel()
+            DownloadSession.shared = saved
+            HuggingFaceStubProtocol.reset()
+            try? FileManager.default.removeItem(atPath: root)
+        }
+        let files = [("config.json", Data("{}".utf8)), ("model.safetensors", Data(count: 1024))]
+        let repos = TrayTranscript.requiredPacks(for: .combo).map(\.repo)
+        HuggingFaceStubProtocol.serve(repos: Dictionary(uniqueKeysWithValues: repos.map { ($0, files) }))
+        let manager = DownloadManager(modelsRoot: root)
+
+        await withCheckedContinuation { done in manager.startBundle(SpeechToTextPreset().bundle) { done.resume() } }
+
+        for repo in repos {
+            XCTAssertEqual(manager.downloads[repo]?.status, .completed, repo)
+        }
+    }
+}

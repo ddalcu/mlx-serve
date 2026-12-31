@@ -32,3 +32,17 @@ enum VoiceASR {
         return t
     }
 }
+
+/// The transcription packs as one Models ▸ Media row: the same set the tray's Transcript switch needs.
+struct SpeechToTextPreset: MediaModelPreset {
+    let id = "speech-to-text"
+    let name = "Qwen3-ASR"
+    let description = "Turns speech into text, with timestamps and speaker names."
+    let approxRAMGB = 4
+
+    var bundle: MediaBundle {
+        MediaBundle(id: id, displayName: name, components: TrayTranscript.requiredPacks(for: .combo).map {
+            MediaComponent(repo: $0.repo, selection: .chatDefault, readyMarkers: ["config.json"])
+        }, sizeEstimateGB: 2.4)
+    }
+}

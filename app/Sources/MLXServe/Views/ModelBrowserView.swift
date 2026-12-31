@@ -1042,6 +1042,15 @@ private struct MediaPane: View {
                     ForEach(AudioModelPreset.allIncludingVoiceOnly) { MediaModelRow(preset: $0, modality: .voice, memory: memory) }
                 }
                 ModelGroupSection(
+                    title: "Speech to text",
+                    subtitle: "For dictation, voice mode and tray transcripts.",
+                    systemImage: "mic",
+                    tint: .red
+                ) {
+                    // No create pane, so no Use: transcription picks the pack up once it is on disk.
+                    MediaModelRow(preset: SpeechToTextPreset(), modality: nil, memory: memory)
+                }
+                ModelGroupSection(
                     title: "Video",
                     subtitle: "Text/image-to-video, with optional audio.",
                     systemImage: "film",
@@ -1124,7 +1133,7 @@ private struct ModelGroupSection<Content: View>: View {
 /// groups by it, so the call site knows it exactly.
 private struct MediaModelRow<Preset: MediaModelPreset>: View {
     let preset: Preset
-    let modality: MediaModality
+    let modality: MediaModality?
     let memory: SystemMemoryInfo
     @EnvironmentObject var downloads: DownloadManager
     @EnvironmentObject var appState: AppState
@@ -1199,7 +1208,13 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
     private var actionControl: some View {
         if isReady {
             HStack(spacing: 6) {
-                UseMediaModelButton(modality: modality, name: preset.name)
+                if let modality {
+                    UseMediaModelButton(modality: modality, name: preset.name)
+                } else {
+                    Text("✓ On disk")
+                        .font(.app(.caption).weight(.medium))
+                        .foregroundStyle(.green)
+                }
                 Button {
                     confirmDelete = true
                 } label: {
