@@ -116,6 +116,9 @@ fn parseSettings(json: []const u8) ?std.json.Parsed(Settings) {
 
 const LiveReq = struct {
     sink: abi.Sink,
+    progress: abi.ProgressSink = .{},
+    total: u64 = 0,
+    cached: u64 = 0,
     started: bool = false,
     stopped: bool = false,
     progress_reported: u32 = 0,
@@ -163,6 +166,11 @@ const State = struct {
     exit_ms: u32,
     eos: []u32 = &.{},
     startup_buf: [192]u8 = undefined,
+
+    /// A reader borrowing a live sink holds this through its callback. A pipe failure
+    /// detaches the requests under mu, then waits here before delivering finished.
+    /// Never acquire callbacks while holding mu. Submit and cancel only need mu.
+    callbacks: std.Io.Mutex = .init,
 
     /// Guards the fields up to `reaped`.
     mu: std.Io.Mutex = .init,
@@ -288,25 +296,28 @@ fn lose(st: *State, comptime why: []const u8) void {
 }
 
 fn failAllActive(st: *State, comptime why: []const u8) void {
-    var drained: std.ArrayList(struct { id: u64, sink: abi.Sink }) = .empty;
-    defer drained.deinit(gpa);
     st.mu.lockUncancelable(st.io);
     st.unhealthy = true;
-    var it = st.active.iterator();
-    while (it.next()) |e| {
-        e.value_ptr.freeSpanPixels();
-        drained.append(gpa, .{ .id = e.key_ptr.*, .sink = e.value_ptr.sink }) catch {};
-    }
-    st.active.clearRetainingCapacity();
+    var drained = st.active;
+    st.active = .empty;
     st.outbox_cond.broadcast(st.io);
     st.mu.unlock(st.io);
+    defer drained.deinit(gpa);
+
+    st.callbacks.lockUncancelable(st.io);
+    defer st.callbacks.unlock(st.io);
 
     const ev: abi.Event = .{
         .kind = .finished,
         .reason = .failed,
         .verdict = abi.Verdict.refuse(.failed, why),
     };
-    for (drained.items) |item| _ = item.sink.event(item.sink.ctx, item.id, &ev);
+    var it = drained.iterator();
+    while (it.next()) |e| {
+        e.value_ptr.freeSpanPixels();
+        const sink = e.value_ptr.sink;
+        _ = sink.event(sink.ctx, e.key_ptr.*, &ev);
+    }
 }
 
 /// Hands `frame` (owned, freed on failure) to the writer; caller holds `mu`.
@@ -372,9 +383,12 @@ fn readerLoop(st: *State) void {
         };
         switch (ev) {
             .start => |s| {
+                st.callbacks.lockUncancelable(st.io);
+                defer st.callbacks.unlock(st.io);
                 st.mu.lockUncancelable(st.io);
                 const sink_opt: ?abi.Sink = if (st.active.getPtr(s.request_id)) |r| blk: {
                     r.started = true;
+                    r.cached = s.matched_prompt_tokens;
                     // Its progress counts the matched tokens too, which nobody reads.
                     r.progress_reported = s.matched_prompt_tokens;
                     break :blk r.sink;
@@ -388,16 +402,30 @@ fn readerLoop(st: *State) void {
                 }
             },
             .prompt_progress => |pp| {
+                st.callbacks.lockUncancelable(st.io);
+                defer st.callbacks.unlock(st.io);
                 var delta: u32 = 0;
+                var progress_sink: ?abi.ProgressSink = null;
+                var update: abi.ProgressUpdate = .{};
                 st.mu.lockUncancelable(st.io);
                 if (st.active.getPtr(pp.request_id)) |r| {
                     if (pp.processed_tokens > r.progress_reported) {
                         delta = pp.processed_tokens - r.progress_reported;
                         r.progress_reported = pp.processed_tokens;
+                        if (r.progress.event != null) {
+                            progress_sink = r.progress;
+                            update = .{
+                                .processed = @intCast(pp.processed_tokens),
+                                .total = r.total,
+                                .cached = r.cached,
+                                .elapsed_micros = pp.elapsed_micros,
+                            };
+                        }
                     }
                 }
                 st.mu.unlock(st.io);
                 if (delta > 0) {
+                    if (progress_sink) |ps| ps.event.?(ps.ctx, &update);
                     if (st.host.progress) |pf| pf(st.host.ctx, .prefill_done, @intCast(delta));
                 }
             },
@@ -414,6 +442,8 @@ fn readerLoop(st: *State) void {
                 st.mu.unlock(st.io);
             },
             .tokens => |t| {
+                st.callbacks.lockUncancelable(st.io);
+                defer st.callbacks.unlock(st.io);
                 var sink_opt: ?abi.Sink = null;
                 var trim_res: EosTrim = .{ .emit = &.{}, .hit_eos = false };
                 st.mu.lockUncancelable(st.io);
@@ -817,7 +847,12 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
         }
     }
 
-    var live: LiveReq = .{ .sink = sink, .span_pixels = span_pixels };
+    var live: LiveReq = .{
+        .sink = sink,
+        .span_pixels = span_pixels,
+        .progress = if (r.progressSink()) |ps| ps.* else .{},
+        .total = @intCast(prompt.len),
+    };
     const req_eos = abi.items(u32, r.eos);
     if (req_eos.len > 0) {
         for (req_eos) |tok| {
@@ -1117,7 +1152,7 @@ test "splash process: a request runs to its tokens and one terminator" {
 // Bar: only what Splash reads is reported, and the host knows that reports come before the prompt counts as read.
 test "splash process: a prompt's progress leaves out the matched tokens and is announced first" {
     var f: Fake = undefined;
-    try f.init("{\"matched\":100,\"progress\":[100,160,200]}");
+    try f.init("{\"matched\":100,\"progress_at\":[100,160,200]}");
     defer f.deinit();
     f.host.ctx = &f;
     f.host.progress = Fake.hostProgress;
@@ -1125,6 +1160,81 @@ test "splash process: a prompt's progress leaves out the matched tokens and is a
     try testing.expect(f.request(1, &.{ 1, 2, 3 }, &.{}).isOk());
     try f.waitFinished(1);
     try testing.expectEqualSlices(i64, &.{ 0, -100, 60, 40 }, f.prompt.items);
+}
+
+test "splash process: native prompt progress reaches the request sink" {
+    var updates: std.ArrayList(abi.ProgressUpdate) = .empty;
+    defer updates.deinit(testing.allocator);
+    var f: Fake = undefined;
+    try f.init("{\"progress\":true,\"matched\":2,\"processed\":4,\"elapsed\":1234,\"tokens\":[11]}");
+    defer f.deinit();
+    try f.open_(0, 0, TEST_LIMITS);
+    const Sink = struct {
+        fn event(ctx: ?*anyopaque, update: *const abi.ProgressUpdate) callconv(.c) void {
+            const list: *std.ArrayList(abi.ProgressUpdate) = @ptrCast(@alignCast(ctx.?));
+            list.append(testing.allocator, update.*) catch {};
+        }
+    };
+    const prompt = [_]u32{ 1, 2, 3, 4, 5 };
+    const r: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 16,
+        .progress = .{ .ctx = &updates, .event = &Sink.event },
+    };
+    try testing.expect(submit(f.handle.?, 1, &r, .{ .ctx = &f, .event = Fake.event }).isOk());
+    try f.waitFinished(1);
+    try testing.expectEqual(@as(usize, 1), updates.items.len);
+    try testing.expectEqual(@as(u64, 4), updates.items[0].processed);
+    try testing.expectEqual(@as(u64, 5), updates.items[0].total);
+    try testing.expectEqual(@as(u64, 2), updates.items[0].cached);
+    try testing.expectEqual(@as(u64, 1234), updates.items[0].elapsed_micros);
+}
+
+test "splash process: transport failure waits for a borrowed progress sink before finished" {
+    const Held = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn progress(ctx: ?*anyopaque, _: *const abi.ProgressUpdate) callconv(.c) void {
+            const held: *@This() = @ptrCast(@alignCast(ctx.?));
+            held.entered.set(testing.io);
+            held.release.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+        }
+
+        fn fail(st: *State) void {
+            failAllActive(st, "test transport failure");
+        }
+    };
+    var held: Held = .{};
+    var failure: ?std.Thread = null;
+    var f: Fake = undefined;
+    try f.init("{\"mode\":\"hold\",\"progress\":true,\"processed\":1}");
+    defer {
+        held.release.set(testing.io);
+        if (failure) |t| t.join();
+        f.deinit();
+    }
+    try f.open_(0, 0, TEST_LIMITS);
+    const h = f.handle.?;
+    const r: abi.Request = .{
+        .prompt = abi.span(u32, &.{ 1, 2, 3 }),
+        .max_tokens = 1,
+        .progress = .{ .ctx = &held, .event = &Held.progress },
+    };
+    try testing.expect(submit(h, 1, &r, .{ .ctx = &f, .event = Fake.event }).isOk());
+    try held.entered.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    cancel(h, 1);
+    failure = try std.Thread.spawn(.{}, Held.fail, .{stateOf(h)});
+    for (0..1000) |_| {
+        if (!alive(h)) break;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expect(!alive(h));
+    try testing.expectEqual(@as(usize, 0), f.finishedCount());
+    held.release.set(testing.io);
+    try f.waitFinished(1);
+    try testing.expectEqual(@as(usize, 1), f.finishedCount());
+    try testing.expectEqual(abi.Reason.failed, f.finished.items[0].reason);
 }
 
 test "splash process: the engine bills what Splash reports it holds, known once open" {

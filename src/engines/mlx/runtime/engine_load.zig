@@ -539,9 +539,7 @@ test "an outside engine's memory refusal is InsufficientMemory: the load unloads
     t.load_bytes = Table.loadBytes;
     const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer registry.deinit();
-    var sch: Scheduler = undefined;
-    sch.allocator = testing.allocator;
-    sch.io = testing.io;
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
     sch.queue_cap = 1;
     sch.registry = registry;
     var config: ModelConfig = .{ .model_type = "example" };
@@ -573,13 +571,9 @@ test "a GGUF past free memory is refused before llama.cpp opens it" {
     defer testing.allocator.free(path);
     const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer registry.deinit();
-    var sch: Scheduler = undefined;
-    sch.allocator = testing.allocator;
-    sch.io = testing.io;
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
     sch.queue_cap = 1;
     sch.registry = registry;
-    sch.hot_prefix_cache = null;
-    sch.metrics = null;
     sch.engine_gauges = .{};
     var config: ModelConfig = .{ .model_type = "gguf" };
     const params = .{
@@ -610,9 +604,7 @@ test "a bill that holds its KV takes the load headroom on the weights alone" {
     t.load_bytes = Table.loadBytes;
     const registry = try @import("../../../host/registry/registry.zig").ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer registry.deinit();
-    var sch: Scheduler = undefined;
-    sch.allocator = testing.allocator;
-    sch.io = testing.io;
+    var sch = @import("../commit.zig").cacheScheduler(testing.allocator);
     sch.registry = registry;
     const params = .{ .entry = try registry.registerStub("cold", "/nonexistent", 0) };
     var host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };

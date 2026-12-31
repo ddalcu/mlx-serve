@@ -51,6 +51,20 @@ fn needs(sampling: request_mod.SamplingParams, logprobs_n: u32, prompt_logprobs:
     };
 }
 
+fn progressEvent(ctx: ?*anyopaque, update: *const abi.ProgressUpdate) callconv(.c) void {
+    if (update.size < abi.ProgressUpdate.min_size) return;
+    const slot: *Slot = @ptrCast(@alignCast(ctx orelse return));
+    const pc = slot.progress orelse return;
+    pc.total.store(update.total, .release);
+    pc.cached.store(update.cached, .release);
+    pc.processed.store(update.processed, .release);
+    if (pc.start_ns.load(.acquire) == 0) {
+        const now: u64 = @intCast(std.Io.Timestamp.now(slot.io, .boot).nanoseconds);
+        const elapsed_ns = update.elapsed_micros *| 1000;
+        pc.start_ns.store(now -| elapsed_ns, .release);
+    }
+}
+
 /// Hands `slot` to its model's engine; the caller holds the scheduler's `queue_mu` and has put the slot on its
 /// `offloaded` list. The slot's `in_pass` is held from here to its `finished` event.
 pub fn submit(slot: *Slot, s: *Served, engine_media: []const abi.Media) !void {
@@ -88,6 +102,10 @@ pub fn submit(slot: *Slot, s: *Served, engine_media: []const abi.Media) !void {
         .tool_gate = if (sp.tool_force != null) &tool_gate else null,
         .prompt_logprobs = slot.prompt_logprobs,
         .salt = slot.cache_variant,
+        .progress = if (slot.progress != null) .{
+            .ctx = slot,
+            .event = progressEvent,
+        } else .{},
     };
     _ = slot.in_pass.fetchAdd(1, .acq_rel);
     _ = s.gauges.prefilling.fetchAdd(1, .monotonic);
@@ -121,6 +139,13 @@ fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Actio
             if (s.metrics) |m| if (!s.reports_prefill.load(.monotonic)) m.prefillEnded(null, slot.prompt_tokens -| ev.cached);
             slot.first_token_ns = @intCast(slot.request_start_ts.untilNow(slot.io, .boot).nanoseconds);
             slot.state = .decoding;
+            if (s.kind == .splash) {
+                if (slot.progress) |pc| {
+                    pc.total.store(slot.full_prompt.len, .release);
+                    pc.cached.store(ev.cached, .release);
+                    pc.processed.store(ev.cached, .release);
+                }
+            }
             slot.emitPrefilled();
         },
         .audio => slot.emitAudio(abi.items(u32, ev.codes), abi.items(f32, ev.samples), ev.sample_rate),
@@ -222,6 +247,80 @@ test "missingCap: a GGUF engine accepts a grammar and ignores it, as it always h
     // Penalties and logprobs are served where declared: no 400 for what 26.10.3 answered.
     s.kind = .llama;
     try testing.expect(missingCap(&s, .{ .prompt_ids = &.{1}, .sampling = .{ .presence_penalty = 0.5, .frequency_penalty = 0.2 }, .eos_token_ids = &.{}, .max_tokens = 1, .logprobs_n = 2, .model = undefined }) == null);
+}
+
+test "submit: offloaded prefill seeds the request progress cell" {
+    const fake = @import("../../../testing/fake_engine.zig");
+    var progress: @import("../../../host/registry/load_progress.zig").Progress = .{};
+    var gauges: served_mod.Gauges = .{};
+    var s: Served = .{ .gpa = testing.allocator, .kind = .splash, .table = &fake.own_thread, .handle = undefined, .info = undefined, .host = undefined, .progress = &progress, .gauges = &gauges, .metrics = null };
+    s.info.caps = .{};
+    var lm: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
+    lm.engine = &s;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: @import("../../../sdk/config/model.zig").ModelConfig = .{};
+    var cell: @import("../../../host/gpu_thread/params.zig").PrefillProgress = .{};
+    gauges.prefilling.store(1, .monotonic);
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, .{
+        .model = &lm,
+        .prompt_ids = &.{ 5, 6, 7 },
+        .sampling = .{ .temperature = 0 },
+        .eos_token_ids = &.{},
+        .max_tokens = 1,
+        .progress = &cell,
+    }, .dense);
+    defer slot.deinit();
+
+    const ev: abi.Event = .{ .kind = .prefilled, .cached = 2 };
+    _ = onEvent(slot, 0, &ev);
+    // A short update must neither overwrite the cached counts nor publish a start time.
+    progressEvent(slot, &.{ .size = abi.ProgressUpdate.min_size - 1, .total = 99 });
+    try testing.expectEqual(@as(u64, 3), cell.total.load(.monotonic));
+    try testing.expectEqual(@as(u64, 2), cell.cached.load(.monotonic));
+    try testing.expectEqual(@as(u64, 2), cell.processed.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), cell.start_ns.load(.acquire));
+}
+
+test "submit: offloaded progress sink publishes native updates" {
+    const fake = @import("../../../testing/fake_engine.zig");
+    const Seen = struct {
+        fn submit(_: *anyopaque, request_id: u64, r: *const abi.Request, out: abi.Sink) callconv(.c) abi.Verdict {
+            const sink = r.progressSink() orelse return abi.Verdict.refuse(.failed, "missing progress sink");
+            const update: abi.ProgressUpdate = .{ .processed = 4, .total = 7, .cached = 2, .elapsed_micros = 1234 };
+            sink.event.?(sink.ctx, &update);
+            _ = out.event(out.ctx, request_id, &.{ .kind = .finished, .reason = .cancelled });
+            return .{};
+        }
+    };
+    var table = fake.own_thread;
+    table.submit = &Seen.submit;
+    var progress: @import("../../../host/registry/load_progress.zig").Progress = .{};
+    var gauges: served_mod.Gauges = .{};
+    var s: Served = .{ .gpa = testing.allocator, .kind = .splash, .table = &table, .handle = undefined, .info = undefined, .host = undefined, .progress = &progress, .gauges = &gauges, .metrics = null };
+    s.info.caps = .{};
+    var lm: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
+    lm.engine = &s;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: @import("../../../sdk/config/model.zig").ModelConfig = .{};
+    var cell: @import("../../../host/gpu_thread/params.zig").PrefillProgress = .{};
+    const slot = try Slot.init(testing.allocator, testing.io, &cfg, .{
+        .model = &lm,
+        .prompt_ids = &.{ 1, 2, 3, 4, 5, 6, 7 },
+        .sampling = .{ .temperature = 0 },
+        .eos_token_ids = &.{},
+        .max_tokens = 1,
+        .progress = &cell,
+    }, .dense);
+    defer slot.deinit();
+
+    try submit(slot, &s, &.{});
+    try testing.expectEqual(@as(u32, 0), slot.in_pass.load(.acquire));
+    try testing.expectEqual(@as(u64, 7), cell.total.load(.monotonic));
+    try testing.expectEqual(@as(u64, 2), cell.cached.load(.monotonic));
+    try testing.expectEqual(@as(u64, 4), cell.processed.load(.monotonic));
+    try testing.expect(cell.start_ns.load(.acquire) != 0);
 }
 
 test "submit: the request carries the slot's cache variant as its salt" {

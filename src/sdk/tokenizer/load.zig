@@ -735,10 +735,24 @@ pub fn isolatedRunsFromPreTokenizer(pt: std.json.Value) IsolatedRuns {
     return runs;
 }
 
+fn isTekkenV15SplitRegex(rx: []const u8) bool {
+    // Tekken v15's combined Split regex has no contraction branch.
+    const tekken_v15 =
+        \\[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    ;
+    return std.mem.eql(u8, rx, tekken_v15);
+}
+
 fn casedStyleOf(node: std.json.Value) ?PretokStyle {
     const rx = splitRegexOf(node) orelse return null;
+
+    if (isTekkenV15SplitRegex(rx)) return .tekken;
     if (!llama3StyleFromSplitRegex(rx)) return null;
-    return if (std.mem.indexOf(u8, rx, "[\\r\\n/]") != null) .llama3 else .cased;
+
+    return if (std.mem.indexOf(u8, rx, "[\\r\\n/]") != null)
+        .llama3
+    else
+        .cased;
 }
 
 /// The cased grammar (Muse; Flint, whose digits are a Split of their own): the plain Llama-3
@@ -945,6 +959,72 @@ fn buildMiniTekkenJson(a: std.mem.Allocator) ![]u8 {
         \\]}
     );
     return buf.toOwnedSlice(a);
+}
+
+test "converted Tekken v15 tokenizer.json uses right-aligned digit groups" {
+    const a = std.testing.allocator;
+    const json =
+        \\{"pre_tokenizer":{"type":"Sequence","pretokenizers":[
+        \\  {"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},
+        \\  {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},
+        \\ "model":{"type":"BPE","ignore_merges":true,"vocab":{"1":1049,"007":5326,"G":1071,"100":2270,"7":1055,"4":1052,"090":24292,"409":31080,"0":1048},"merges":[]}}
+    ;
+    var tok = try parseTokenizerContent(std.testing.io, a, json);
+    defer tok.deinit();
+
+    const disk = try tok.encode(a, "1007G");
+    defer a.free(disk);
+    try std.testing.expectEqualSlices(u32, &.{ 1049, 5326, 1071 }, disk);
+    const gpu = try tok.encode(a, "4090");
+    defer a.free(gpu);
+    try std.testing.expectEqualSlices(u32, &.{ 1052, 24292 }, gpu);
+    try std.testing.expectEqual(PretokStyle.tekken, tok.pretok_style);
+
+    const mixed = try tok.encode(a, "1007G1047G1007");
+    defer a.free(mixed);
+    try std.testing.expectEqualSlices(u32, &.{ 1049, 5326, 1071, 1049, 1048, 1052, 1055, 1071, 1049, 5326 }, mixed);
+
+    tok.ignore_merges = false;
+    const split = try tok.encode(a, "1007G");
+    defer a.free(split);
+    try std.testing.expectEqualSlices(u32, &.{ 1049, 1048, 1048, 1055, 1071 }, split);
+}
+
+test "converted Tekken v15 honors a later individual-digits rule" {
+    const a = std.testing.allocator;
+    const json =
+        \\{"pre_tokenizer":{"type":"Sequence","pretokenizers":[
+        \\  {"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},
+        \\  {"type":"Digits","individual_digits":true},
+        \\  {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},
+        \\ "model":{"type":"BPE","ignore_merges":true,"vocab":{"1":1049,"007":5326,"G":1071,"100":2270,"7":1055,"4":1052,"090":24292,"409":31080,"0":1048},"merges":[]}}
+    ;
+    var tok = try parseTokenizerContent(std.testing.io, a, json);
+    defer tok.deinit();
+
+    try std.testing.expectEqual(PretokStyle.tekken, tok.pretok_style);
+    try std.testing.expectEqual(@as(u8, 1), tok.digit_group);
+    const ids = try tok.encode(a, "1007G");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 1049, 1048, 1048, 1055, 1071 }, ids);
+}
+
+test "converted tokenizer left-grouping negative control" {
+    const a = std.testing.allocator;
+    const json =
+        \\{"pre_tokenizer":{"type":"Sequence","pretokenizers":[
+        \\  {"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},
+        \\  {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},
+        \\ "model":{"type":"BPE","ignore_merges":true,"vocab":{"1":1049,"007":5326,"G":1071,"100":2270,"7":1055,"4":1052,"090":24292,"409":31080,"0":1048},"merges":[]}}
+    ;
+    var tok = try parseTokenizerContent(std.testing.io, a, json);
+    defer tok.deinit();
+
+    try std.testing.expectEqual(PretokStyle.gpt2, tok.pretok_style);
+    try std.testing.expectEqual(@as(u8, 3), tok.digit_group);
+    const ids = try tok.encode(a, "1007G");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 2270, 1055, 1071 }, ids);
 }
 
 test "parseTekkenContent: ID offset, rank BPE, RTL digits, specials, and round-trip" {

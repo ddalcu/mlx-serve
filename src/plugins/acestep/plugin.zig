@@ -193,6 +193,10 @@ fn encode(ep: *anyopaque, out: *abi.Str) callconv(.c) Verdict {
 /// A tiny random ACE-Step: DiT hidden 64 x 2 layers, condition encoders at 32 (one layer each), a one-layer Qwen3
 /// text encoder over a byte-level tokenizer, and an Oobleck decoder at 64 → 4 channels on the published strides.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    return fixtureWithLayers(a, 2);
+}
+
+fn fixtureWithLayers(a: std.mem.Allocator, comptime layers: usize) !sdk.fixture.Fixture {
     const T = sdk.tensors.Tensors;
     const d = 64; // DiT hidden
     const hd = 32; // head_dim (DiT and encoders)
@@ -201,7 +205,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     const ac = 64; // acoustic latent
     var t = T.init(a, 31);
     try lin(&t, "decoder.condition_embedder", d, enc, true);
-    for (0..2) |li| {
+    for (0..layers) |li| {
         inline for (.{ "self_attn", "cross_attn" }) |at| {
             try t.fill("decoder.layers.{d}." ++ at ++ "_norm.weight", .{li}, &.{d}, .BF16, 1);
             try linF(&t, "decoder.layers.{d}." ++ at ++ ".q_proj", .{li}, 2 * hd, d);
@@ -267,15 +271,16 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     try v.rand("decoder.conv2.weight", .{}, &.{ 2, 7, ch[5] }, .BF16, 0.2);
     try v.rand("decoder.conv2.bias", .{}, &.{2}, .BF16, 0.1);
 
+    const model_cfg = std.fmt.comptimePrint(
+        \\{{"model_type":"acestep","hidden_size":64,"num_hidden_layers":{d},"num_attention_heads":2,"num_key_value_heads":1,
+        \\ "head_dim":32,"intermediate_size":128,"encoder_hidden_size":32,"encoder_intermediate_size":64,
+        \\ "encoder_num_attention_heads":2,"encoder_num_key_value_heads":1,"num_lyric_encoder_hidden_layers":1,
+        \\ "num_timbre_encoder_hidden_layers":1,"text_hidden_dim":32,"audio_acoustic_hidden_dim":64,"in_channels":192,
+        \\ "patch_size":2,"sliding_window":16,"timbre_fix_frame":30,"sample_rate":48000,"vae_hop":1920}}
+    , .{layers});
     return .{
         .files = try a.dupe(sdk.fixture.File, &.{
-            .{ .name = "config.json", .bytes =
-            \\{"model_type":"acestep","hidden_size":64,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,
-            \\ "head_dim":32,"intermediate_size":128,"encoder_hidden_size":32,"encoder_intermediate_size":64,
-            \\ "encoder_num_attention_heads":2,"encoder_num_key_value_heads":1,"num_lyric_encoder_hidden_layers":1,
-            \\ "num_timbre_encoder_hidden_layers":1,"text_hidden_dim":32,"audio_acoustic_hidden_dim":64,"in_channels":192,
-            \\ "patch_size":2,"sliding_window":16,"timbre_fix_frame":30,"sample_rate":48000,"vae_hop":1920}
-            },
+            .{ .name = "config.json", .bytes = model_cfg },
             .{ .name = "model.safetensors", .bytes = try t.bytes() },
             .{ .name = "vae.safetensors", .bytes = try v.bytes() },
             .{ .name = "text_encoder/config.json", .bytes =
@@ -349,6 +354,27 @@ test "acestep plugin: a seeded song on the tiny pack is a deterministic stereo W
     try testing.expectEqualStrings("RIFF", first[0..4]);
     try testing.expectEqualSlices(u8, first, (try pack.run(pack.fx.body)).ok);
     try testing.expectEqualStrings("task \"cover\" / \"complete\" needs 'src_audio' (base64 WAV of the source track)", (try pack.run("{\"prompt\":\"p\",\"task\":\"complete\"}")).refused.why.slice());
+}
+
+test "acestep plugin: cancellation inside a diffusion step preserves seeded replay" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.openFixture(a, try fixtureWithLayers(a, 9));
+    defer pack.close();
+
+    // Layer eight ends the first evaluated group. With one poll allowed, the
+    // client must still leave before the next diffuse progress report.
+    try pack.expectLeaves(pack.fx.body, &.{}, "diffuse", 0);
+    try pack.expectLeaves(pack.fx.body, &.{}, "diffuse", 1);
+
+    // Compare this pack with and without the callback on the same device.
+    const engine: *Engine = @ptrCast(@alignCast(pack.engine));
+    var body = job.Body.parse(a, pack.fx.body).?;
+    defer body.deinit();
+    const plain = try engine.e.generateWav(gpa, parse(&body, false).ok, null);
+    defer gpa.free(plain);
+    try testing.expectEqualSlices(u8, plain, (try pack.run(pack.fx.body)).ok);
 }
 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());

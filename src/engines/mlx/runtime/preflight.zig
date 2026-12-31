@@ -321,12 +321,26 @@ fn waitForUnload(need: u64, avail: u64, mark: model_registry_mod.UnloadMark, now
 }
 
 pub fn loadAvail(_: std.Io) u64 {
+    if (comptime @import("builtin").os.tag == .macos) {
+        // Zero means unknown to every preflight caller. Even one byte refuses any known load.
+        const room = loadRamRoom() orelse return 0;
+        return @max(room, 1);
+    }
     return effectiveAvailableBytes(status.getLoadAvailableMemBytes(), status.getProcAvailableMemBytes(), loadGpuLimit());
 }
 
 /// RAM a load can still take beside everything resident (`getLoadRoomBytes`; iOS's per-process headroom
 /// already is what the process may take). Null when unreadable.
 pub fn loadRamRoom() ?u64 {
+    if (comptime @import("builtin").os.tag == .macos) {
+        // RAM already excludes wired pages. Only Metal's static limit needs the live arrays
+        // deducted, and the allocator can reuse its pool. Use the same room for idle eviction.
+        const ram = system.memoryOverrides().load_available orelse system.tryGetLoadRoomBytes();
+        const limit = loadGpuLimit();
+        if (limit == 0) return ram;
+        const gpu = limit -| mlxActiveBytes();
+        return @min(gpu, ram orelse gpu);
+    }
     const proc = status.getProcAvailableMemBytes();
     if (proc > 0) return proc;
     if (status.getLoadAvailableMemBytes() == 0) return null;
@@ -747,6 +761,55 @@ test "waitForUnload: only a load an unload just freed room for waits" {
     var taken = freed;
     taken.consume(150 * GB); // a load committed into the freed room
     try std.testing.expect(!waitForUnload(180 * GB, 66 * GB, taken, now));
+}
+
+test "Metal load room: a third pack must fit its warmup beside two busy models" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const GiB: u64 = 1 << 30;
+    const mem = system.memoryOverrides();
+    const saved = mem.*;
+    defer mem.* = saved;
+    mem.* = .{
+        .device_working_set = 64 * GiB,
+        .static_ceiling = 32 * GiB,
+        .load_available = 40 * GiB,
+        .mlx = .{ .active = 23 * GiB, .pool = 3 * GiB },
+    };
+
+    // The registry fits 8 GiB plus its 10% margin. Warmup needs 10 GiB, with only 9 left.
+    const pack = 8 * GiB;
+    try testing.expect(gateEstimateBytes(0, pack, 0, 0) <= 9 * GiB);
+    try testing.expectEqual(PreflightVerdict.refuse, preflightVerdict(pack, 0, availForLoad(null, testing.io, pack), false));
+    try testing.expectEqual(9 * GiB, loadAvail(testing.io));
+    try testing.expectEqual(@as(?u64, 9 * GiB), loadRamRoom());
+
+    // Exactly enough after 1 GiB leaves. The reusable pool does not reduce the working set again.
+    mem.mlx.?.active = 22 * GiB;
+    try testing.expectEqual(PreflightVerdict.fits, preflightVerdict(pack, 0, loadAvail(testing.io), false));
+    mem.load_available = 7 * GiB;
+    try testing.expectEqual(7 * GiB, loadAvail(testing.io));
+    mem.mlx.?.active = 33 * GiB;
+    try testing.expect(memInsufficientForLoad(pack, loadAvail(testing.io)));
+    try testing.expectEqual(@as(?u64, 0), loadRamRoom());
+}
+
+test "Metal load room: only two unknown limits bypass preflight" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const GiB: u64 = 1 << 30;
+    const mem = system.memoryOverrides();
+    const saved = mem.*;
+    defer mem.* = saved;
+    const vm = system.reading_override;
+    defer system.reading_override = vm;
+    system.reading_override = system.plantVm(0, 16384, .{ .wired = 0, .anonymous = 0, .compressor = 0, .purgeable = 0, .file = 0 });
+    mem.* = .{ .device_working_set = 10 * GiB, .mlx = .{ .active = 2 * GiB, .pool = 0 } };
+    try testing.expectEqual(8 * GiB, loadAvail(testing.io));
+    mem.device_working_set = 0;
+    try testing.expectEqual(@as(u64, 0), loadAvail(testing.io));
+    mem.load_available = 5 * GiB;
+    try testing.expectEqual(5 * GiB, loadAvail(testing.io));
+    mem.load_available = 0;
+    try testing.expect(memInsufficientForLoad(GiB, loadAvail(testing.io)));
 }
 
 test "effectiveAvailableBytes is capped by the GPU working-set limit" {
