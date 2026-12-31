@@ -947,17 +947,22 @@ const Plan = struct {
         return id;
     }
 
-    /// Sends each pipeline worker `1..size` its own contiguous `LayerSpan` from `spans`.
-    fn sendPipeline(p: Plan, link: *const Link, model_dir: []const u8, spans: []const LayerSpan) !u64 {
+    /// Sends each pipeline worker `1..size` its own contiguous `LayerSpan` from the host's plan.
+    fn sendPipeline(p: Plan, host: *Peer, model_dir: []const u8) !u64 {
         const g = cluster().group.?;
         const id = try modelIdentity(g.io, g.allocator, model_dir);
-        const name = std.fs.path.basename(model_dir);
-        for (1..link.size) |k| {
-            var kp = p;
-            kp.span = spans[k];
-            try kp.sendOne(link, @intCast(k), name, id);
-        }
+        try p.sendRuns(host, std.fs.path.basename(model_dir), id, sendOne);
         return id;
+    }
+
+    fn sendRuns(p: Plan, host: *Peer, name: []const u8, id: u64, comptime send_run: anytype) !void {
+        // A worker that got its plan can already be sending READY. Neither a retry nor STOP can meet it.
+        errdefer host.breakPipeline();
+        for (1..host.link.size) |k| {
+            var kp = p;
+            kp.span = host.spans[k];
+            try send_run(kp, &host.link, @intCast(k), name, id);
+        }
     }
 };
 
@@ -1312,6 +1317,8 @@ pub const Peer = struct {
     /// Every worker's READY, in rank order.
     pub fn awaitReady(self: *Peer) !void {
         if (self.failed) return error.DistWorkerLoadFailed;
+        // A second wait would try to read READY again from ranks that have already replied.
+        errdefer if (self.mode == .pipeline and self.link.size > 2) self.breakPipeline();
         for (1..self.link.size) |k| {
             const m = try recvMsg(&self.link, @intCast(k));
             if (m[0] != MAGIC or m[1] != 0) {
@@ -1557,8 +1564,9 @@ pub fn shutdown() void {
 fn stopWorkers(p: *Peer, group: anytype) void {
     // A worker blocked sending its reply to the plan takes no stop, so that reply is read first. One that refused or
     // left gets none: the rest leave when this server's bells close.
+    if (p.failed) return;
     if (p.planned and !p.ready) {
-        if (p.failed or cluster().lost_rank.load(.acquire) != 0) return;
+        if (cluster().lost_rank.load(.acquire) != 0) return;
         group.awaitReady() catch return;
     }
     // The stopped workers post no more receives: a later message (the model's unload) would wait forever.
@@ -1598,6 +1606,7 @@ pub fn release() void {
     p.host_calib_us = 0;
     p.link_bytes_per_us = 0;
     const released = sendEach(p.link.size, LinkRelease{ .link = &p.link });
+    if (p.mode == .pipeline and p.link.size > 2 and released != p.link.size - 1) p.breakPipeline();
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
 
@@ -1674,6 +1683,7 @@ fn dropHead(config: *const model_mod.ModelConfig) void {
 pub fn planForSlots(model_dir: []const u8, config: *const model_mod.ModelConfig, limit: u32, mtp: bool) !?Part {
     if (!serves(model_dir)) return null;
     const p = try join();
+    if (p.failed) return error.DistWorkerLoadFailed;
     if (p.planned) {
         try p.samePlannedCopy(model_dir);
         if (p.shard) |sh| if (nativeDsv41(config, p.mode)) try samePlannedStages(sh, dsv41DraftShard(cluster().group.?.io, config, model_dir));
@@ -1938,7 +1948,7 @@ fn checkJoined(g: Group) !void {
     } else {
         var mb: [64]u8 = undefined;
         const missing = missingRanks(seen, g.size, &mb);
-        log.err("[dist] {s} is served by {d} Macs and rank {s} has not joined {d} s after startup: start `mlx-serve worker --rank k --size {d}` there\n", .{ std.fs.path.basename(g.model), g.size, if (missing.len > 0) missing else "(none; the group is still forming)", g.join_timeout_s, g.size });
+        log.err("[dist] {s} is served by {d} Macs and rank {s} has not joined {d} s after startup: start `mlx-serve worker` there (mesh: --rank k --size {d}, separate links: default rank and size)\n", .{ std.fs.path.basename(g.model), g.size, if (missing.len > 0) missing else "(none; the group is still forming)", g.join_timeout_s, g.size });
     }
     return error.DistWorkerNotJoined;
 }
@@ -2039,7 +2049,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
                     log.info("[dist] pipeline: rank {d} layers {d}..{d} of {s} ({d} MiB free of {d})\n", .{ r, spans[r].start, spans[r].end, std.fs.path.basename(self.model), self.remotes[r].hello.avail_mib, self.remotes[r].hello.total_mib });
                 }
             }
-            self.plan_id = try pl.sendPipeline(&self.link, model_dir, spans);
+            self.plan_id = try pl.sendPipeline(self, model_dir);
             self.planned = true;
             return;
         },
@@ -2095,7 +2105,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
         self.remote = self.spans[1];
         self.span = .{ .start = 0, .end = n - self.spans[1].len() - self.spans[2].len(), .total = n };
         const plan_msg: Plan = .{ .mode = .pipeline, .span = self.remote.?, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
-        self.plan_id = try plan_msg.sendPipeline(&self.link, model_dir, &self.spans);
+        self.plan_id = try plan_msg.sendPipeline(self, model_dir);
         self.planned = true;
         dsv41_mod.clusterHooks().pair_exchange = dsv41Exchange(1);
         dsv41_mod.clusterHooks().second_exchange = dsv41Exchange(2);
@@ -4145,6 +4155,11 @@ pub fn parseProbeArgs(args: []const []const u8) !ProbePlan {
     }
     if (chain and (ring or soak > 0 or soak_secs > 0)) return error.InvalidArgs;
     const cfg = try parseArgs(rest[0..n_rest]);
+    // With --soak alone each pair worker expects a different width and stop protocol.
+    if (!ring and try star.parse(cfg.rank, cfg.size, cfg.coordinator, cfg.device) != null) {
+        log.err("[dist-probe] use --ring on the host and both independent workers\n", .{});
+        return error.InvalidArgs;
+    }
     const mode: ProbeMode = if (chain)
         .chain
     else if (ring)
@@ -4293,12 +4308,6 @@ fn soakRing(io: std.Io, link: *const Link, max_iters: u64, max_secs: u64, s: mlx
 pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
     preferFastSynch();
     const probe = try parseProbeArgs(args);
-    if (try star.parse(probe.cfg.rank, probe.cfg.size, probe.cfg.coordinator, probe.cfg.device) != null and
-        probe.mode != .ring and probe.mode != .ring_soak)
-    {
-        log.err("[dist-probe] use --ring for two independent worker cables\n", .{});
-        return error.InvalidArgs;
-    }
     var link = try Link.open(io, probe.cfg);
     defer link.deinit();
     const s = mlx.mlx_default_gpu_stream_new();
@@ -5070,6 +5079,36 @@ test "dist: after a failed join a load fails at once instead of ringing the work
     st.joined.store(true, .release);
     try std.testing.expectError(error.DistPeerGone, join());
     try std.testing.expectError(error.DistJoinFailed, join());
+}
+
+test "dist N-rank: direct workers cannot accept a stop after a partial plan" {
+    const Workers = struct {
+        stops: usize = 0,
+        fn load(_: Plan, _: *const Link, rank: u32, _: []const u8, _: u64) !void {
+            if (rank == 2) return error.SecondPlanLost;
+        }
+        fn awaitReady(_: *@This()) !void {
+            return error.UnexpectedWait;
+        }
+        fn send(w: *@This(), _: u32) !void {
+            w.stops += 1;
+        }
+    };
+    var p: Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 3 }, .mode = .pipeline, .model = "V41", .split = null };
+    const msg: Plan = .{ .mode = .pipeline, .span = p.span, .hidden = 32, .experts = 8 };
+    try std.testing.expectError(error.SecondPlanLost, msg.sendRuns(&p, "V41", 1, Workers.load));
+    var w: Workers = .{};
+    stopWorkers(&p, &w);
+    try std.testing.expectEqual(@as(usize, 0), w.stops);
+    try std.testing.expect(p.failed and !p.ready);
+    try std.testing.expectError(error.DistWorkerLoadFailed, p.awaitReady());
+}
+
+test "dist N-rank: direct workers need an explicit ring for soak probes" {
+    const host = [_][]const u8{ "--rank", "0", "--size", "3", "--coordinator", "10.0.0.1:5,10.0.1.1:5", "--device", "-,rdma_en1,rdma_en2" };
+    try std.testing.expectError(error.InvalidArgs, parseProbeArgs(&(host ++ .{ "--soak", "3" })));
+    try std.testing.expectEqual(ProbeMode.ring_soak, (try parseProbeArgs(&(host ++ .{ "--ring", "--soak", "3" }))).mode);
+    try std.testing.expectEqual(ProbeMode.ring, (try parseProbeArgs(&(host ++ .{"--ring"}))).mode);
 }
 
 test "dist N-rank: a partial DeepSeek reply prevents reuse of either pipeline worker" {
