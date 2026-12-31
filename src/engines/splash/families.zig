@@ -312,9 +312,9 @@ fn parseConfig(arena: std.mem.Allocator, raw: []const u8) ?std.json.ObjectMap {
 }
 
 /// Whether Splash opens a GGUF of `family` trained for the context its derived `config_json` states. Splash compares a
-/// Muse-Glimmer's with its own (`nativeContextTokens`, runtime/model/MuseGlimmer.hpp) and refuses any other.
+/// Muse-Glimmer's and a NemoChonk's with its own (`nativeContextTokens`, runtime/model/) and refuses any other.
 pub fn opensGgufContext(allocator: std.mem.Allocator, family: Family, config_json: []const u8) bool {
-    if (family != .muse_glimmer_30b) return true;
+    if (family != .muse_glimmer_30b and family != .nemochonk_95b) return true;
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const root = parseConfig(arena.allocator(), config_json) orelse return false;
@@ -328,7 +328,7 @@ fn draftFilePresent(io: std.Io, d: std.Io.Dir, name: []const u8) bool {
     return st.kind == .file and st.size > 0;
 }
 
-fn isValidDraftDir(io: std.Io, dir: []const u8) bool {
+pub fn isValidDraftDir(io: std.Io, dir: []const u8) bool {
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return false;
     defer d.close(io);
     if (!draftFilePresent(io, d, "config.json")) return false;
@@ -374,7 +374,7 @@ fn isValidDraftDir(io: std.Io, dir: []const u8) bool {
 
 /// Locates a DFlash2 draft directory for `family` on disk:
 /// 1. Explicit `explicit_drafter` (returns null immediately if `"off"`).
-/// 2. `drafter/` in the model's folder (a `.gguf`'s is the one it lies in).
+/// 2. `drafter/` in each of the model's own `folders`, in order.
 /// 3. `~/.mlx-serve/drafters/<repo>`.
 /// 4. Extra model search roots (`<root>/<repo>`), e.g. `--model-dir` folders.
 /// 5. Hugging Face Hub cache (`models--<org>--<repo>/snapshots/<entry>`).
@@ -383,7 +383,7 @@ pub fn findDraft(
     io: std.Io,
     allocator: std.mem.Allocator,
     family: Family,
-    model_dir: []const u8,
+    folders: []const []const u8,
     explicit_drafter: ?[]const u8,
     search_roots: []const []const u8,
 ) ?[]u8 {
@@ -394,13 +394,10 @@ pub fn findDraft(
             return null;
         }
     }
-    // In-dir `drafter/`
-    const in_dir = if (isGguf(model_dir)) std.fs.path.dirname(model_dir) orelse "." else model_dir;
-    if (in_dir.len > 0) {
-        if (std.fs.path.join(allocator, &.{ in_dir, "drafter" })) |p| {
-            if (isValidDraftDir(io, p)) return p;
-            allocator.free(p);
-        } else |_| {}
+    for (folders) |folder| {
+        const p = std.fs.path.join(allocator, &.{ folder, "drafter" }) catch continue;
+        if (isValidDraftDir(io, p)) return p;
+        allocator.free(p);
     }
     const home_slice: []const u8 = if (env.get(.HOME)) |h| std.mem.span(h) else "";
     for (family.draftRepos()) |repo| {
@@ -429,11 +426,23 @@ pub fn findDraft(
     return null;
 }
 
-/// Which draft of each family `findDraft` finds for the pack at `model_dir`, as one number.
-pub fn draftsStamp(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, explicit_drafter: ?[]const u8, search_roots: []const []const u8) u64 {
+/// The folder of the pack at `dir`: itself, or the one a `.gguf` lies in.
+pub fn packFolder(dir: []const u8) []const u8 {
+    return if (isGguf(dir)) std.fs.path.dirname(dir) orelse "." else dir;
+}
+
+/// Whether the `drafter/` in `folder` is a whole draft. Filling one of its files in place moves no folder's stamp.
+pub fn holdsDraft(io: std.Io, allocator: std.mem.Allocator, folder: []const u8) bool {
+    const p = std.fs.path.join(allocator, &.{ folder, "drafter" }) catch return false;
+    defer allocator.free(p);
+    return isValidDraftDir(io, p);
+}
+
+/// Which draft of each family `findDraft` would find outside a pack's own folder, as one number.
+pub fn draftsStamp(io: std.Io, allocator: std.mem.Allocator, search_roots: []const []const u8) u64 {
     var h = std.hash.Wyhash.init(0);
     for (std.enums.values(Family)) |family| {
-        const draft = findDraft(io, allocator, family, model_dir, explicit_drafter, search_roots);
+        const draft = findDraft(io, allocator, family, &.{}, null, search_roots);
         defer if (draft) |d| allocator.free(d);
         h.update(draft orelse "-");
         h.update("\n");
@@ -811,8 +820,11 @@ pub fn isGguf(model_path: []const u8) bool {
     return std.mem.endsWith(u8, model_path, ".gguf");
 }
 
+/// Where Splash reads the vision tower from: nowhere, the pack's own safetensors, or a GGUF projector.
+pub const Vision = union(enum) { none, pack, mmproj: []const u8 };
+
 /// Creates a zero-copy Splash assembly directory holding `model.json` plus symlinks for `config.json`,
-/// `target/`, `draft/`, and (when `vision` is true) `vision/`. Caller cleans up via `removeAssembly`.
+/// `target/`, `draft/`, and (unless `vision` is none) `vision/`. Caller cleans up via `removeAssembly`.
 /// A `.gguf` has no `config.json` to link: `config_json`, derived from its header, is written instead.
 pub fn createAssembly(
     io: std.Io,
@@ -821,7 +833,7 @@ pub fn createAssembly(
     model_path: []const u8,
     config_json: []const u8,
     draft_path: []const u8,
-    vision: bool,
+    vision: Vision,
 ) ![]u8 {
     const cwd = std.Io.Dir.cwd();
     // Link targets are absolute: a relative one would resolve from inside the assembly.
@@ -859,17 +871,30 @@ pub fn createAssembly(
         try cwd.symLink(io, model_dir, target_dst, .{ .is_directory = true });
     }
     try cwd.symLink(io, draft_dir, draft_dst, .{ .is_directory = true });
-    if (vision) {
-        const vision_dst = try std.fs.path.join(allocator, &.{ dir_path, "vision" });
-        defer allocator.free(vision_dst);
-        try cwd.symLink(io, model_dir, vision_dst, .{ .is_directory = true });
+    const vision_dst = try std.fs.path.join(allocator, &.{ dir_path, "vision" });
+    defer allocator.free(vision_dst);
+    switch (vision) {
+        .none => {},
+        .pack => try cwd.symLink(io, model_dir, vision_dst, .{ .is_directory = true }),
+        .mmproj => |path| {
+            const file = try cwd.realPathFileAlloc(io, path, allocator);
+            defer allocator.free(file);
+            const file_dst = try std.fs.path.join(allocator, &.{ vision_dst, "mmproj.gguf" });
+            defer allocator.free(file_dst);
+            try cwd.createDir(io, vision_dst, .default_dir);
+            try cwd.symLink(io, file, file_dst, .{});
+        },
     }
 
     const manifest = try std.json.Stringify.valueAlloc(allocator, .{
         .version = @as(u32, 1),
         .model = model_name,
         .target_format = if (gguf) "gguf" else "mlx-affine",
-        .vision_format = if (vision) "safetensors" else "none",
+        .vision_format = switch (vision) {
+            .none => "none",
+            .pack => "safetensors",
+            .mmproj => "gguf",
+        },
     }, .{});
     defer allocator.free(manifest);
     const mpath = try std.fs.path.join(allocator, &.{ dir_path, "model.json" });
@@ -961,13 +986,13 @@ test "families: a half-pulled NemoChonk draft does not hide a complete copy on a
     const model = try std.fs.path.join(a, &.{ base, "model" });
     const local = try std.fs.path.join(a, &.{ model, "drafter" });
     const roots = try std.fs.path.join(a, &.{ base, "roots" });
-    const found = findDraft(io, a, .nemochonk_95b, model, null, &.{roots}) orelse return error.DraftNotFound;
+    const found = findDraft(io, a, .nemochonk_95b, &.{model}, null, &.{roots}) orelse return error.DraftNotFound;
     try testing.expect(std.mem.endsWith(u8, found, repo));
-    try testing.expect(findDraft(io, a, .nemochonk_95b, model, local, &.{roots}) == null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{model}, local, &.{roots}) == null);
 
     // Completed by the app, with the marker still present.
     try tmp.dir.writeFile(io, .{ .sub_path = "model/drafter/model-00002-of-00002.safetensors", .data = "b" });
-    try testing.expectEqualStrings(local, findDraft(io, a, .nemochonk_95b, model, null, &.{roots}) orelse return error.DraftNotFound);
+    try testing.expectEqualStrings(local, findDraft(io, a, .nemochonk_95b, &.{model}, null, &.{roots}) orelse return error.DraftNotFound);
 }
 
 test "families: a NemoChonk draft needs nonempty files and accepts snapshot links" {
@@ -981,21 +1006,21 @@ test "families: a NemoChonk draft needs nonempty files and accepts snapshot link
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "" });
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) == null);
     try tmp.dir.deleteFile(io, "model.safetensors");
     try tmp.dir.symLink(io, "blob", "model.safetensors", .{});
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "blob", .data = "x" });
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) != null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) != null);
     try tmp.dir.writeFile(io, .{ .sub_path = "extra.safetensors.partial", .data = "y" });
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "extra.safetensors", .data = "y" });
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) != null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) != null);
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "" });
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
     try tmp.dir.createDirPath(io, "folder.safetensors");
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) == null);
 }
 
 test "families: unrelated numbered files cannot complete a NemoChonk draft" {
@@ -1010,14 +1035,14 @@ test "families: unrelated numbered files cannot complete a NemoChonk draft" {
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "model-00001-of-00002.safetensors", .data = "a" });
     try tmp.dir.writeFile(io, .{ .sub_path = "other-00001-of-00002.safetensors", .data = "b" });
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) == null);
     try tmp.dir.deleteFile(io, "other-00001-of-00002.safetensors");
     try tmp.dir.writeFile(io, .{ .sub_path = "other-00001-of-00001.safetensors", .data = "b" });
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "model-00002-of-00002.safetensors", .data = "c" });
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) != null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) != null);
     try tmp.dir.deleteFile(io, "model-00001-of-00002.safetensors");
-    try testing.expect(findDraft(io, a, .nemochonk_95b, "", dir, &.{}) == null);
+    try testing.expect(findDraft(io, a, .nemochonk_95b, &.{}, dir, &.{}) == null);
 }
 
 test "families: findDraft respects off, explicit path, and search roots; createAssembly round-trips" {
@@ -1038,14 +1063,14 @@ test "families: findDraft respects off, explicit path, and search roots; createA
     defer testing.allocator.free(roots_dir);
 
     // "off" disables draft resolution.
-    try testing.expectEqual(@as(?[]u8, null), findDraft(io, testing.allocator, .qwen4_35b, model_dir, "off", &.{roots_dir}));
+    try testing.expectEqual(@as(?[]u8, null), findDraft(io, testing.allocator, .qwen4_35b, &.{model_dir}, "off", &.{roots_dir}));
     // Finds draft in search_roots.
-    const found = findDraft(io, testing.allocator, .qwen4_35b, model_dir, null, &.{roots_dir}) orelse return error.DraftNotFound;
+    const found = findDraft(io, testing.allocator, .qwen4_35b, &.{model_dir}, null, &.{roots_dir}) orelse return error.DraftNotFound;
     defer testing.allocator.free(found);
     try testing.expect(std.mem.endsWith(u8, found, "incoai/Qwen4-35B-A3B-DFlash2"));
 
     // Assembly creation and cleanup (text-only).
-    const asm_dir = try createAssembly(io, testing.allocator, "test/qwen4", model_dir, "", found, false);
+    const asm_dir = try createAssembly(io, testing.allocator, "test/qwen4", model_dir, "", found, .none);
     defer {
         removeAssembly(io, asm_dir);
         testing.allocator.free(asm_dir);
@@ -1058,7 +1083,7 @@ test "families: findDraft respects off, explicit path, and search roots; createA
     try testing.expect(std.mem.indexOf(u8, mbytes, "\"vision_format\":\"none\"") != null);
 
     // Assembly with vision enabled links vision/ and declares safetensors.
-    const asm_vis = try createAssembly(io, testing.allocator, "test/qwen4-vl", model_dir, "", found, true);
+    const asm_vis = try createAssembly(io, testing.allocator, "test/qwen4-vl", model_dir, "", found, .pack);
     defer {
         removeAssembly(io, asm_vis);
         testing.allocator.free(asm_vis);
@@ -1183,7 +1208,7 @@ test "families: the assembly is a private dir under TMPDIR whose links resolve, 
     defer testing.allocator.free(model_dir);
     const draft_dir = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/draft", .{tmp.sub_path});
     defer testing.allocator.free(draft_dir);
-    const asm_dir = try createAssembly(io, testing.allocator, "m", model_dir, "", draft_dir, true);
+    const asm_dir = try createAssembly(io, testing.allocator, "m", model_dir, "", draft_dir, .pack);
     defer {
         removeAssembly(io, asm_dir);
         testing.allocator.free(asm_dir);
@@ -1215,7 +1240,7 @@ test "families: a GGUF's assembly holds the file alone and the config its header
     defer testing.allocator.free(file);
     const draft = try std.fs.path.join(testing.allocator, &.{ base, "draft" });
     defer testing.allocator.free(draft);
-    const asm_dir = try createAssembly(io, testing.allocator, "m.gguf", file, "{\"model_type\":\"muse_glimmer_text\"}", draft, false);
+    const asm_dir = try createAssembly(io, testing.allocator, "m.gguf", file, "{\"model_type\":\"muse_glimmer_text\"}", draft, .none);
     defer {
         removeAssembly(io, asm_dir);
         testing.allocator.free(asm_dir);
@@ -1227,6 +1252,51 @@ test "families: a GGUF's assembly holds the file alone and the config its header
     try testing.expect(std.mem.indexOf(u8, try dir.readFile(io, "model.json", &small), "\"target_format\":\"gguf\"") != null);
     _ = try dir.statFile(io, "target/m.gguf", .{});
     try testing.expectError(error.FileNotFound, dir.statFile(io, "target/another.gguf", .{}));
+    try testing.expectError(error.FileNotFound, dir.statFile(io, "vision", .{}));
+}
+
+test "families: a GGUF's projector is linked alone under the name Splash reads, and a missing one leaves no assembly" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "draft");
+    try tmp.dir.createDirPath(io, "tmpdir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = "GGUF" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mmproj-m.gguf", .data = "tower" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const tmpdir = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/tmpdir", .{base}, 0);
+    defer testing.allocator.free(tmpdir);
+    var saved = env.override(.TMPDIR, tmpdir.ptr);
+    defer saved.restore();
+    const file = try std.fs.path.join(testing.allocator, &.{ base, "m.gguf" });
+    defer testing.allocator.free(file);
+    const draft = try std.fs.path.join(testing.allocator, &.{ base, "draft" });
+    defer testing.allocator.free(draft);
+    // Relative to the working directory, as `--model ./m.gguf` finds it.
+    const tower = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/mmproj-m.gguf", .{tmp.sub_path});
+    defer testing.allocator.free(tower);
+    const cfg = "{\"text_config\":{},\"vision_config\":{}}";
+    const asm_dir = try createAssembly(io, testing.allocator, "m.gguf", file, cfg, draft, .{ .mmproj = tower });
+    {
+        defer {
+            removeAssembly(io, asm_dir);
+            testing.allocator.free(asm_dir);
+        }
+        var dir = try std.Io.Dir.cwd().openDir(io, asm_dir, .{});
+        defer dir.close(io);
+        var small: [256]u8 = undefined;
+        try testing.expectEqualStrings(cfg, try dir.readFile(io, "config.json", &small));
+        try testing.expect(std.mem.indexOf(u8, try dir.readFile(io, "model.json", &small), "\"vision_format\":\"gguf\"") != null);
+        try testing.expectEqualStrings("tower", try dir.readFile(io, "vision/mmproj.gguf", &small));
+        try testing.expectError(error.FileNotFound, dir.statFile(io, "target/mmproj-m.gguf", .{}));
+    }
+    try testing.expectError(error.FileNotFound, createAssembly(io, testing.allocator, "m.gguf", file, cfg, draft, .{ .mmproj = "/nowhere/mmproj.gguf" }));
+    var left = try tmp.dir.openDir(io, "tmpdir", .{ .iterate = true });
+    defer left.close(io);
+    var it = left.iterate();
+    try testing.expect(try it.next(io) == null);
 }
 
 test "families: device-check answers by its exit and is given up on when it hangs" {

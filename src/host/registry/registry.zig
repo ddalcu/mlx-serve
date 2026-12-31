@@ -261,9 +261,10 @@ pub const LoadedModel = struct {
     /// An engine beside MLX serving this model (llama.cpp for a GGUF, the Neural Engine for an MLX pack;
     /// `host/engines/`): the MLX fields stay null. A GGUF's tokenizer and template are the engine's.
     engine: ?*Served = null,
-    /// Whether src/sdk/quant/gguf would claim this (unloaded) entry; answered
-    /// once, on the first `/v1/models` render.
+    /// Whether src/sdk/quant/gguf would claim this (unloaded) entry, answered with `engines`.
     mlx_gguf_claim: ?bool = null,
+    /// The pack is a GGUF, whether or not its registration said so (`models.refreshStubs`).
+    gguf: bool = false,
     /// The startup MLX route for --model, including a GGUF folder registered outside discovery.
     launch_mlx_gguf: bool = false,
     /// The model's setting names an engine beside MLX for this GGUF, over that claim (`models.refreshStubs`).
@@ -271,10 +272,10 @@ pub const LoadedModel = struct {
     /// The served context (`served_context.zig`, its one writer): decided at load, kept across eviction so a reload
     /// under the same key serves the same number.
     served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
-    /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits), cached until the Splash pick changes.
+    /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits), answered again when what they read
+    /// changes (`engines_key`, `served_stub.fingerprint`).
     engines: ?u8 = null,
-    /// Whether a load would take Splash at the last refresh, even if the draft lives outside this pack.
-    splash_takes: bool = false,
+    engines_key: u64 = 0,
     /// The DFlash2 draft that would move this pack to Splash (`models.refreshStubs`).
     splash_offer: ?@import("../engines/served.zig").DraftOffer = null,
 
@@ -467,6 +468,11 @@ pub const LoadedModel = struct {
         if (self.real_path.len > 0) self.allocator.free(self.real_path);
         self.setGgufFile(null);
         if (self.boot_names) |n| n.deinit(self.allocator);
+    }
+
+    /// A GGUF by its type, its path or what `refreshStubs` found there; reads no file.
+    pub fn isGguf(self: *const LoadedModel) bool {
+        return self.gguf or std.mem.eql(u8, self.arch_hint, "gguf") or std.mem.endsWith(u8, self.path, ".gguf");
     }
 
     /// What the settings file may call this model: every lookup in it goes by this.

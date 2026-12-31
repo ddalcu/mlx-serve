@@ -246,7 +246,10 @@ fn splashOpenOn(sch: *Scheduler, params: anytype, t: *const abi.Engine) !bool {
     const dir = if (params.gguf) |route| route.path else params.model_dir;
     const cfg_path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(cfg_path);
-    const cfg = if (params.gguf != null) try served_mod.ggufConfig(gpa, dir) else std.Io.Dir.cwd().readFileAlloc(sch.io, cfg_path, gpa, .limited(4 << 20)) catch |err| {
+    // One answer for the config, the bill, the open and the unloaded row; a GGUF's `load_vision` was set without it.
+    const tower = if (params.gguf != null) served_mod.splashTower(sch.io, gpa, params.entry.settingsNames().path, params.entry.path) else null;
+    defer if (tower) |t_| gpa.free(t_);
+    const cfg = if (params.gguf != null) try served_mod.ggufConfig(gpa, dir, tower != null) else std.Io.Dir.cwd().readFileAlloc(sch.io, cfg_path, gpa, .limited(4 << 20)) catch |err| {
         log.debug("[splash] skip {s}: read config.json failed ({s})\n", .{ dir, @errorName(err) });
         return false;
     };
@@ -260,6 +263,7 @@ fn splashOpenOn(sch: *Scheduler, params: anytype, t: *const abi.Engine) !bool {
         .ggufs_on = launch.splash_ggufs,
         .ane = served_mod.aneWanted(params.config, params.ane),
         .drafter = drafterFor(params.no_drafter, params.drafter_dir, params.config.drafter_override),
+        .names = .{ .launched = params.entry.settingsNames().path, .path = params.entry.path },
         .roots = roots,
     });
     const fam, const draft_path = switch (pick) {
@@ -291,6 +295,7 @@ fn splashOpenOn(sch: *Scheduler, params: anytype, t: *const abi.Engine) !bool {
     const pre_settings = try std.json.Stringify.valueAlloc(gpa, splash_engine.Settings{
         .drafter = draft_path,
         .search_roots = roots,
+        .mmproj = tower,
     }, .{});
     defer gpa.free(pre_settings);
     const host = served_mod.loadHost(sch);
@@ -335,7 +340,8 @@ fn splashOpenOn(sch: *Scheduler, params: anytype, t: *const abi.Engine) !bool {
         .kv_format = kv_format orelse "",
         .activations = served_mod.splashActivations(params.config.int8_prefill_override),
         .ple_memory_bytes = ple_mem,
-        .load_vision = params.load_vision,
+        .load_vision = params.load_vision or tower != null,
+        .mmproj = tower,
     }, .{});
     defer gpa.free(settings);
 
@@ -348,7 +354,7 @@ fn splashOpenOn(sch: *Scheduler, params: anytype, t: *const abi.Engine) !bool {
         .memory_budget = served_mod.splashBudget(if (skip_preflight) 0 else avail, sch.registry.max_resident_mem, sch.registry.current_resident_bytes),
     };
     // A GGUF's stub makes way for its own tokenizer and template, which Splash leaves to the host.
-    var state: ?cpu_state.CpuState = if (params.gguf != null) cpu_state.ggufTextCpuState(gpa, sch.io, dir) catch |err| {
+    var state: ?cpu_state.CpuState = if (params.gguf != null) cpu_state.ggufTextCpuState(gpa, sch.io, dir, tower != null) catch |err| {
         log.warn("[splash] {s}: its header makes no tokenizer or config ({s})\n", .{ dir, @errorName(err) });
         if (explicit) return err;
         return false;
@@ -513,6 +519,16 @@ const FakeOpen = struct {
     /// The context asked for (0 = the engine's own); null = never opened.
     var asked: ?u32 = null;
     var bf4 = false;
+    /// Whether a projector was asked for.
+    var mmproj = false;
+    /// The file that projector's link in the assembly leads to; "" = the assembly has none.
+    var linked: []const u8 = "";
+    var linked_buf: [std.fs.max_path_bytes]u8 = undefined;
+    /// The draft folder it was handed.
+    var draft: []const u8 = "";
+    var draft_buf: [std.fs.max_path_bytes]u8 = undefined;
+    /// Set, the open refuses a draft whose `hidden_size` is another, as Splash does.
+    var draft_width: ?u32 = null;
 
     fn splash() abi.Engine {
         var t = served_mod.table(.splash).?.*;
@@ -530,9 +546,52 @@ const FakeOpen = struct {
 
     fn openSplashed(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
         bf4 = std.mem.indexOf(u8, abi.items(u8, o.settings_json), "\"q4_gs32_zpf16\"") != null;
-        if (!fails) return opened(o, info, out, 1_048_576);
+        mmproj = false;
+        if (std.json.parseFromSlice(splash_engine.Settings, std.testing.allocator, abi.items(u8, o.settings_json), .{})) |settings| {
+            defer settings.deinit();
+            mmproj = settings.value.load_vision and settings.value.mmproj != null;
+            linked = assembled(o, settings.value) catch "?";
+            draft = std.fmt.bufPrint(&draft_buf, "{s}", .{settings.value.drafter orelse ""}) catch "?";
+            if (draft_width) |width| if (!draftIs(settings.value.drafter, width)) {
+                out.* = abi.Verdict.refuse(.failed, "the draft is another model's");
+                return null;
+            };
+        } else |_| {}
+        if (!fails) {
+            const h = opened(o, info, out, 1_048_576);
+            info.caps.images = mmproj;
+            return h;
+        }
         out.* = abi.Verdict.refuse(.failed, "planted");
         return null;
+    }
+
+    /// What Splash would find as `vision/mmproj.gguf` under these settings.
+    fn assembled(o: *const abi.Open, s: splash_engine.Settings) ![]const u8 {
+        const families = @import("../../splash/families.zig");
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        const vision: families.Vision = if (mmproj) .{ .mmproj = s.mmproj.? } else .none;
+        const root = try families.createAssembly(io, a, "m", abi.items(u8, o.model_dir), abi.items(u8, o.config_json), s.drafter.?, vision);
+        defer {
+            families.removeAssembly(io, root);
+            a.free(root);
+        }
+        var dir = try std.Io.Dir.cwd().openDir(io, root, .{});
+        defer dir.close(io);
+        const n = dir.readLink(io, "vision/mmproj.gguf", &linked_buf) catch |err| return if (err == error.FileNotFound) "" else err;
+        return std.fs.path.basename(linked_buf[0..n]);
+    }
+
+    fn draftIs(dir: ?[]const u8, width: u32) bool {
+        const a = std.testing.allocator;
+        const path = std.fs.path.join(a, &.{ dir orelse return false, "config.json" }) catch return false;
+        defer a.free(path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(4096)) catch return false;
+        defer a.free(bytes);
+        const config = std.json.parseFromSlice(struct { hidden_size: u32 = 0 }, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+        defer config.deinit();
+        return config.value.hidden_size == width;
     }
 
     fn openLlama(o: *const abi.Open, info: *abi.Info, out: *abi.Verdict) callconv(.c) ?*anyopaque {
@@ -547,8 +606,11 @@ const FakeOpen = struct {
     }
 };
 
-/// A Muse-Glimmer GGUF trained for `trained` tokens beside its draft, on a Mac with Splash and memory to spare.
-const MuseGguf = struct {
+/// The families whose GGUFs go to Splash unasked.
+const Gguf = enum { muse, nano };
+
+/// A GGUF of `family` trained for `trained` tokens beside its draft, on a Mac with Splash and memory to spare.
+const SplashGguf = struct {
     tmp: std.testing.TmpDir,
     path: []u8,
     device: @TypeOf(@import("../../splash/families.zig").process.get().device.raw),
@@ -556,24 +618,35 @@ const MuseGguf = struct {
 
     const families = @import("../../splash/families.zig");
     const system = @import("../../../sdk/util/system.zig");
+    const nemochonk = @import("../../../sdk/quant/gguf/arch/nemochonk.zig");
+    const gguf_file = @import("../../../sdk/testing/gguf_file.zig");
     /// Its folder in `tmp`, where a scan of `models` finds it as `org/pack`.
     const pack = "models/org/pack";
 
-    fn init(a: std.mem.Allocator, trained: u32) !MuseGguf {
+    fn init(a: std.mem.Allocator, family: Gguf, trained: u32) !SplashGguf {
         const io = std.testing.io;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        // The family is read off the size of the vocabulary too.
-        const tokens = try arena.allocator().alloc([]const u8, 202_048);
-        const types = try arena.allocator().alloc(u32, tokens.len);
-        for (tokens, types, 0..) |*t, *ty, i| {
-            t.* = if (i < 5) ([_][]const u8{ "h", "i", "hi", "<|begin|>", "<|end|>" })[i] else try std.fmt.allocPrint(arena.allocator(), "t{d}", .{i});
-            ty.* = if (i == 3 or i == 4) 3 else 1;
-        }
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
         try tmp.dir.createDirPath(io, pack ++ "/drafter");
-        try tmp.dir.writeFile(io, .{ .sub_path = pack ++ "/m.gguf", .data = try @import("../../../testing/muse_gguf.zig").build(arena.allocator(), trained, tokens, types) });
+        switch (family) {
+            .muse => {
+                // The family is read off the size of the vocabulary too.
+                const tokens = try arena.allocator().alloc([]const u8, 202_048);
+                const types = try arena.allocator().alloc(u32, tokens.len);
+                for (tokens, types, 0..) |*t, *ty, i| {
+                    t.* = if (i < 5) ([_][]const u8{ "h", "i", "hi", "<|begin|>", "<|end|>" })[i] else try std.fmt.allocPrint(arena.allocator(), "t{d}", .{i});
+                    ty.* = if (i == 3 or i == 4) 3 else 1;
+                }
+                try tmp.dir.writeFile(io, .{ .sub_path = pack ++ "/m.gguf", .data = try @import("../../../testing/muse_gguf.zig").build(arena.allocator(), trained, tokens, types) });
+            },
+            .nano => {
+                var f = try nemochonk.testFile(a, trained);
+                defer f.deinit();
+                try gguf_file.write(io, a, tmp.dir, pack ++ "/m.gguf", &f);
+            },
+        }
         try tmp.dir.writeFile(io, .{ .sub_path = pack ++ "/drafter/config.json", .data = "{}" });
         try tmp.dir.writeFile(io, .{ .sub_path = pack ++ "/drafter/model.safetensors", .data = "x" });
         var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -585,7 +658,14 @@ const MuseGguf = struct {
         return .{ .tmp = tmp, .path = path, .device = families.process.get().device.swap(.served, .acq_rel), .memory = memory };
     }
 
-    fn deinit(self: *MuseGguf, a: std.mem.Allocator) void {
+    /// Its projector, in the same folder.
+    fn addTower(self: *SplashGguf, a: std.mem.Allocator) !void {
+        var f = try nemochonk.testTower(a, "Nano");
+        defer f.deinit();
+        try gguf_file.write(std.testing.io, a, self.tmp.dir, pack ++ "/mmproj-m.gguf", &f);
+    }
+
+    fn deinit(self: *SplashGguf, a: std.mem.Allocator) void {
         system.memoryOverrides().* = self.memory;
         families.process.get().device.store(self.device, .release);
         a.free(self.path);
@@ -612,14 +692,14 @@ const ContextCase = struct {
 };
 
 /// Each case on a fresh entry: the unloaded row, then the load through Splash's turn and, where it passes, llama.cpp's.
-fn expectContexts(trained: u32, kind: Kind, cases: []const ContextCase) !void {
+fn expectContexts(family: Gguf, trained: u32, kind: Kind, cases: []const ContextCase) !void {
     const testing = std.testing;
     const a = testing.allocator;
     const io = testing.io;
     const served_stub = @import("../../../host/registry/served_stub.zig");
     const splash = FakeOpen.splash();
     const llama = try FakeOpen.llama();
-    var gguf = try MuseGguf.init(a, trained);
+    var gguf = try SplashGguf.init(a, family, trained);
     defer gguf.deinit(a);
     const launch_ctx = &@import("../../../host/http/server.zig").serverState().server_config.max_context_size;
     const saved = launch_ctx.*;
@@ -629,7 +709,7 @@ fn expectContexts(trained: u32, kind: Kind, cases: []const ContextCase) !void {
         launch_ctx.* = c.launch;
         FakeOpen.asked = null;
         var ov: @import("../../../host/registry/model_settings.zig").Override = .{ .ctx_size = c.setting };
-        const row = served_stub.predict(io, a, gguf.path, true, &ov, false).?;
+        const row = served_stub.predict(io, a, "", gguf.path, true, &ov, false).?;
         try testing.expectEqual(c.tokens, row.record.advertised());
         try testing.expectEqual(@as(owner.Runtime, if (kind == .splash) .outside else .llama), row.record.runtime);
         try testing.expectEqual(trained, row.record.model_max);
@@ -678,9 +758,9 @@ fn expectContexts(trained: u32, kind: Kind, cases: []const ContextCase) !void {
     }
 }
 
-test "a Muse GGUF of Splash's native context: the load serves what its row said before it" {
+test "a GGUF of Splash's native context: the load serves what its row said before it" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    try expectContexts(1_048_576, .splash, &.{
+    for ([_]Gguf{ .muse, .nano }) |family| try expectContexts(family, 1_048_576, .splash, &.{
         .{ .tokens = 1_048_576, .source = .model_max },
         .{ .launch = 262_144, .tokens = 262_144, .source = .launch_flag, .asked = 262_144 },
         .{ .launch = 2_000_000, .tokens = 1_048_576, .source = .launch_flag_clamped, .asked = 1_048_576 },
@@ -689,9 +769,9 @@ test "a Muse GGUF of Splash's native context: the load serves what its row said 
     });
 }
 
-test "a Muse GGUF of another context, which Splash refuses, is llama.cpp's before the load and after" {
+test "a GGUF of another context, which Splash refuses, is llama.cpp's before the load and after" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    try expectContexts(131_072, .llama, &.{
+    for ([_]Gguf{ .muse, .nano }) |family| try expectContexts(family, 131_072, .llama, &.{
         .{ .tokens = 8192, .source = .runtime },
         .{ .launch = 262_144, .tokens = 131_072, .source = .launch_flag_clamped, .asked = 131_072 },
         .{ .launch = 262_144, .setting = 65_536, .tokens = 65_536, .asked = 65_536 },
@@ -701,6 +781,10 @@ test "a Muse GGUF of another context, which Splash refuses, is llama.cpp's befor
 
 test "a GGUF's engine setting outranks --mlx-gguf: Splash or llama.cpp takes the file, before the load and at it" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    for ([_]Gguf{ .muse, .nano }) |family| try expectSettingOutranks(family);
+}
+
+fn expectSettingOutranks(family: Gguf) !void {
     const testing = std.testing;
     const a = testing.allocator;
     const io = testing.io;
@@ -720,10 +804,11 @@ test "a GGUF's engine setting outranks --mlx-gguf: Splash or llama.cpp takes the
         .{ .engine = .splash, .on = .splash, .tokens = 1_048_576 },
         .{ .engine = .splash, .trained = 131_072, .on = .refused, .tokens = 8192 },
         .{ .engine = .llama, .on = .llama, .tokens = 8192 },
-        .{ .engine = .mlx, .on = .mlx },
-        .{ .engine = null, .on = .mlx },
+        // MLX has no loader for a NemoChonk GGUF: the flag names an engine for GGUFs, and llama.cpp is what is left.
+        .{ .engine = .mlx, .on = if (family == .nano) .llama else .mlx },
+        .{ .engine = null, .on = if (family == .nano) .llama else .mlx },
     }) |c| {
-        var gguf = try MuseGguf.init(a, c.trained);
+        var gguf = try SplashGguf.init(a, family, c.trained);
         defer gguf.deinit(a);
         const file = if (c.engine) |e| try std.fmt.allocPrint(a, "{{\"{s}\": {{\"engine\": \"{s}\"}}}}", .{ gguf.path, @tagName(e) }) else try a.dupe(u8, "{}");
         defer a.free(file);
@@ -754,7 +839,11 @@ test "a GGUF's engine setting outranks --mlx-gguf: Splash or llama.cpp takes the
             defer a.free(row);
             const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
             defer parsed.deinit();
-            try testing.expectEqualStrings(if (c.on == .mlx) "mlx-gguf" else "gguf", parsed.value.object.get("meta").?.object.get("engine").?.string);
+            try testing.expectEqualStrings(switch (c.on) {
+                .splash => "splash",
+                .mlx => "mlx-gguf",
+                .refused, .llama => "gguf",
+            }, parsed.value.object.get("meta").?.object.get("engine").?.string);
             if (c.tokens) |n| try testing.expectEqual(@as(i64, n), parsed.value.object.get("context_length").?.integer);
         }
 
@@ -776,6 +865,10 @@ test "a GGUF's engine setting outranks --mlx-gguf: Splash or llama.cpp takes the
 
 test "a --model GGUF's engine setting still serves it once unloaded, over --mlx-gguf, discovered under another name or not" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    for ([_]Gguf{ .muse, .nano }) |family| try expectSettingKept(family);
+}
+
+fn expectSettingKept(family: Gguf) !void {
     const testing = std.testing;
     const a = testing.allocator;
     const io = testing.io;
@@ -790,15 +883,15 @@ test "a --model GGUF's engine setting still serves it once unloaded, over --mlx-
     defer claims.*, http.launch().splash_ggufs, settings.* = saved;
     claims.*, http.launch().splash_ggufs = .{ true, false };
     FakeOpen.fails = false;
-    var gguf = try MuseGguf.init(a, 1_048_576);
+    var gguf = try SplashGguf.init(a, family, 1_048_576);
     defer gguf.deinit(a);
     const folder = std.fs.path.dirname(gguf.path).?;
     const slashed = try std.fmt.allocPrint(a, "{s}/", .{folder});
     defer a.free(slashed);
-    const root = folder[0 .. folder.len - MuseGguf.pack.len - 1];
+    const root = folder[0 .. folder.len - SplashGguf.pack.len - 1];
     const models_root = try std.fs.path.join(a, &.{ root, "models" });
     defer a.free(models_root);
-    try gguf.tmp.dir.symLink(io, MuseGguf.pack, "alias", .{ .is_directory = true });
+    try gguf.tmp.dir.symLink(io, SplashGguf.pack, "alias", .{ .is_directory = true });
     const alias = try std.fs.path.join(a, &.{ root, "alias" });
     defer a.free(alias);
     try gguf.tmp.dir.symLink(io, gguf.path, "alias.gguf", .{});
@@ -816,7 +909,7 @@ test "a --model GGUF's engine setting still serves it once unloaded, over --mlx-
         .{ .named = file_alias, .key = file_alias, .discovered = true },
         .{ .named = file_alias, .key = gguf.path, .engine = .llama, .tokens = 8192, .discovered = true },
     }) |c| {
-        const file = try std.fmt.allocPrint(a, "{{\"{s}\": {{\"engine\": \"{s}\"}}}}", .{ c.key, @tagName(c.engine) });
+        const file = try std.fmt.allocPrint(a, "{{\"{s}\": {{\"engine\": \"{s}\", \"alias\": \"chat\"}}}}", .{ c.key, @tagName(c.engine) });
         defer a.free(file);
         settings.* = try model_settings.parse(a, file);
         defer settings.deinit();
@@ -847,11 +940,13 @@ test "a --model GGUF's engine setting still serves it once unloaded, over --mlx-
             if (!on_splash) try loadGgufOn(&sch, params, route, .llama, &llama);
             ours = false; // the registry's now
             try testing.expectEqual(c.engine, entry.engine.?.kind);
+            try expectNamed(reg, entry.id);
 
             entry.unloadResident();
             reg.mutex.lockUncancelable(io);
             reg.markUnloadedLocked(entry);
             reg.mutex.unlock(io);
+            try expectNamed(reg, entry.id);
             for (0..2) |_| {
                 try models.refreshStubs(a, io, reg);
                 const row = try models.renderModelEntry(a, io, entry, null);
@@ -859,7 +954,7 @@ test "a --model GGUF's engine setting still serves it once unloaded, over --mlx-
                 const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
                 defer parsed.deinit();
                 const meta = parsed.value.object.get("meta").?.object;
-                try testing.expectEqualStrings("gguf", meta.get("engine").?.string);
+                try testing.expectEqualStrings(if (c.engine == .splash) "splash" else "gguf", meta.get("engine").?.string);
                 try testing.expectEqualStrings("gguf", meta.get("architecture").?.string);
                 try testing.expectEqual(@as(i64, 1_048_576), meta.get("model_max_tokens").?.integer);
                 try testing.expectEqual(c.tokens, parsed.value.object.get("context_length").?.integer);
@@ -868,7 +963,715 @@ test "a --model GGUF's engine setting still serves it once unloaded, over --mlx-
     }
 }
 
-test "an unloaded GGUF's row follows its draft, beside the file or not: an empty file is none, then complete, then gone" {
+/// The settings' alias names the model `id`, and a name nothing listed stays unknown (404 under `--strict-model-ids`).
+fn expectNamed(reg: *@import("../../../host/registry/registry.zig").ModelRegistry, id: []const u8) !void {
+    const request_model = @import("../../../host/api/request_model.zig");
+    const chat = "/v1/chat/completions";
+    try std.testing.expectEqualStrings(id, request_model.resolveRequestModelId(reg, &request_model.g_model_aliases, "chat", chat).id);
+    try std.testing.expect(request_model.resolveRequestModelId(reg, &request_model.g_model_aliases, "chats", chat) == .unknown_name);
+}
+
+/// What a client reads of a row's engine and images.
+const RowSays = struct {
+    engine: enum { splash, gguf },
+    /// `engines` holds Splash: its pin would load.
+    pinnable: bool = true,
+    images: bool,
+};
+
+fn expectRow(a: std.mem.Allocator, reg: *@import("../../../host/registry/registry.zig").ModelRegistry, entry: anytype, want: RowSays) !void {
+    const testing = std.testing;
+    const models = @import("../../../host/api/models.zig");
+    try models.refreshStubs(a, testing.io, reg);
+    const row = try models.renderModelEntry(a, testing.io, entry, null);
+    defer a.free(row);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try testing.expectEqualStrings(@tagName(want.engine), root.get("meta").?.object.get("engine").?.string);
+    for ([_][]const u8{ "engines", "capabilities", "input_modalities" }, [_][]const u8{ "splash", "vision", "image" }, [_]bool{ want.pinnable, want.images, want.images }) |list, item, has| {
+        var found = false;
+        for (root.get(list).?.array.items) |v| found = found or std.mem.eql(u8, v.string, item);
+        testing.expectEqual(has, found) catch |err| {
+            std.debug.print("{s} in {s}: {s}\n", .{ item, list, row });
+            return err;
+        };
+    }
+    const show = (try @import("../../../host/api/ollama_routes.zig").showJson(testing.io, a, reg, entry.id)).?;
+    defer a.free(show);
+    try testing.expectEqual(want.images, std.mem.indexOf(u8, show, "\"vision\"") != null);
+}
+
+test "a NemoChonk GGUF's projector: its row, its open and the loaded model agree, again after an eviction" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const splash = FakeOpen.splash();
+    var gguf = try SplashGguf.init(a, .nano, 1_048_576);
+    defer gguf.deinit(a);
+    // Nowhere this test does not own holds a draft.
+    const env = @import("../../../env.zig");
+    const home_z = try a.dupeSentinel(u8, std.fs.path.dirname(gguf.path).?, 0);
+    defer a.free(home_z);
+    const home = env.override(.HOME, home_z.ptr);
+    defer home.restore();
+    const hub = env.override(.HF_HUB_CACHE, home_z.ptr);
+    defer hub.restore();
+    const no_vision = &scheduler_mod.globals().no_vision;
+    const saved = no_vision.*;
+    defer no_vision.* = saved;
+
+    const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStubWithArch("m", gguf.path, 0, "gguf");
+    var sch = testScheduler(a, reg);
+    for ([_]struct { tower: bool, off: bool = false, fails: bool = false }{
+        .{ .tower = false },
+        // Beside the same trunk, whose own file did not change.
+        .{ .tower = true },
+        .{ .tower = true, .off = true },
+        .{ .tower = true, .fails = true },
+    }) |c| {
+        if (c.tower) try gguf.addTower(a);
+        no_vision.* = c.off;
+        FakeOpen.fails = c.fails;
+        const images = c.tower and !c.off;
+        try expectRow(a, reg, entry, .{ .engine = .splash, .images = images });
+
+        // A GGUF's stub never says it has a tower, so neither load site asks for one.
+        var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+        var ours = true;
+        defer if (ours) cpu_state.freeCpuState(a, &stub);
+        const params: scheduler_mod.LoadParams = .{ .registry = reg, .entry = entry, .model_dir = gguf.path, .config = stub.config, .tok = stub.tok, .chat_config = stub.chat_config, .load_vision = false, .gguf = .{ .path = gguf.path, .engine = .llama } };
+        entry.state = .loading;
+        const on_splash = try splashOpenOn(&sch, params, &splash);
+        try testing.expectEqual(images, FakeOpen.mmproj);
+        try testing.expectEqual(!c.fails, on_splash);
+        if (c.fails) {
+            // llama.cpp starts from the stub, not from half of Splash's state.
+            try testing.expectEqualStrings("gguf", stub.config.model_type);
+            try testing.expect(!stub.config.has_vision);
+            entry.state = .unloaded;
+            continue;
+        }
+        ours = false; // the registry's now
+        const config = entry.config.?;
+        try testing.expectEqual(images, config.has_vision);
+        if (images) try testing.expectEqual(@as(u32, 10), config.image_token_id);
+        try expectRow(a, reg, entry, .{ .engine = .splash, .images = images });
+        const ids = try entry.tokenizer.?.encode(a, "don't 12345");
+        defer a.free(ids);
+        try testing.expectEqualSlices(u32, &.{ 1256, 1257, 1000 + ' ', 1258, 1259 }, ids);
+
+        entry.unloadResident();
+        reg.mutex.lockUncancelable(io);
+        reg.markUnloadedLocked(entry);
+        reg.mutex.unlock(io);
+        try expectRow(a, reg, entry, .{ .engine = .splash, .images = images });
+    }
+    no_vision.* = false;
+    // The projector goes, then the draft, then the draft is back: the trunk's own file never changes.
+    try gguf.tmp.dir.deleteFile(io, SplashGguf.pack ++ "/mmproj-m.gguf");
+    try expectRow(a, reg, entry, .{ .engine = .splash, .images = false });
+    try gguf.tmp.dir.rename(SplashGguf.pack ++ "/drafter", gguf.tmp.dir, "aside", io);
+    try expectRow(a, reg, entry, .{ .engine = .gguf, .pinnable = false, .images = false });
+    try gguf.tmp.dir.rename("aside", gguf.tmp.dir, SplashGguf.pack ++ "/drafter", io);
+    try expectRow(a, reg, entry, .{ .engine = .splash, .images = false });
+}
+
+/// No draft outside `dir` is found while it holds.
+const OwnDrafts = struct {
+    dir_z: [:0]u8,
+    home: env_mod.Override(.HOME),
+    hub: env_mod.Override(.HF_HUB_CACHE),
+
+    const env_mod = @import("../../../env.zig");
+
+    fn init(a: std.mem.Allocator, dir: []const u8) !OwnDrafts {
+        const dir_z = try a.dupeSentinel(u8, dir, 0);
+        return .{ .dir_z = dir_z, .home = env_mod.override(.HOME, dir_z.ptr), .hub = env_mod.override(.HF_HUB_CACHE, dir_z.ptr) };
+    }
+
+    fn deinit(self: *OwnDrafts, a: std.mem.Allocator) void {
+        self.hub.restore();
+        self.home.restore();
+        a.free(self.dir_z);
+    }
+};
+
+/// A load of `entry` as the scheduler makes one on request (`file`: as startup does, by the launched name), then the
+/// engine it runs on.
+fn loadEntry(a: std.mem.Allocator, sch: *Scheduler, entry: anytype, file: ?[]const u8, splash: *const abi.Engine, llama: *const abi.Engine) !Kind {
+    const io = std.testing.io;
+    var ov = @import("../../../host/registry/model_settings.zig").lookupModel(&@import("../../../host/api/request_model.zig").g_model_aliases.settings, a, io, entry.settingsNames());
+    defer ov.deinit(a);
+    var state = try cpu_state.preloadCpuState(a, io, entry.path, 0, ov.ggufChoice());
+    var ours = true;
+    defer if (ours) cpu_state.freeCpuState(a, &state);
+    const found = state.gguf orelse return error.ClaimedByMlx;
+    defer a.free(found.path);
+    const route: GgufRoute = .{ .path = file orelse found.path, .engine = found.engine };
+    @import("../../../host/registry/model_settings_apply.zig").applyModelSettings(state.config, state.chat_config, &ov, true);
+    const params: scheduler_mod.LoadParams = .{ .registry = sch.registry, .entry = entry, .model_dir = entry.path, .config = state.config, .tok = state.tok, .chat_config = state.chat_config, .gguf = route };
+    entry.state = .loading;
+    if (!try splashOpenOn(sch, params, splash)) try loadGgufOn(sch, params, route, .llama, llama);
+    ours = false; // the registry's now
+    return entry.engine.?.kind;
+}
+
+fn evictEntry(reg: *@import("../../../host/registry/registry.zig").ModelRegistry, entry: anytype) void {
+    entry.unloadResident();
+    reg.mutex.lockUncancelable(std.testing.io);
+    defer reg.mutex.unlock(std.testing.io);
+    reg.markUnloadedLocked(entry);
+}
+
+test "a projector beside the launched link, or beside the file a pack links to, is the boot's, the row's and the reload's" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    FakeOpen.fails = false;
+    for ([_]enum { launched_link, linked_file }{ .launched_link, .linked_file }) |layout| {
+        errdefer std.debug.print("{t}\n", .{layout});
+        var gguf = try SplashGguf.init(a, .nano, 1_048_576);
+        defer gguf.deinit(a);
+        const folder = std.fs.path.dirname(gguf.path).?;
+        const root = folder[0 .. folder.len - SplashGguf.pack.len - 1];
+        var drafts = try OwnDrafts.init(a, folder);
+        defer drafts.deinit(a);
+        // The projector's folder is neither the pack nor the one above it.
+        try gguf.tmp.dir.createDirPath(io, "far/away");
+        const launched = switch (layout) {
+            .launched_link => path: {
+                try gguf.tmp.dir.symLink(io, "../../" ++ SplashGguf.pack ++ "/m.gguf", "far/away/launch.gguf", .{});
+                break :path try std.fs.path.join(a, &.{ root, "far/away/launch.gguf" });
+            },
+            .linked_file => path: {
+                try gguf.tmp.dir.rename(SplashGguf.pack ++ "/m.gguf", gguf.tmp.dir, "far/away/blob.gguf", io);
+                try gguf.tmp.dir.symLink(io, "../../../far/away/blob.gguf", SplashGguf.pack ++ "/m.gguf", .{});
+                break :path try a.dupe(u8, folder);
+            },
+        };
+        defer a.free(launched);
+        const models_root = try std.fs.path.join(a, &.{ root, "models" });
+        defer a.free(models_root);
+        const found = try @import("../../../host/registry/discovery.zig").discoverModelsMany(io, a, &.{models_root});
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, found, 1, 0, null);
+        defer reg.deinit();
+        const file = try @import("../../../sdk/quant/gguf/files.zig").resolveGgufFile(io, a, launched);
+        defer a.free(file);
+        const entry = try reg.entryForFile("m", launched, file, 4);
+        try testing.expectEqualStrings("org/pack", entry.id);
+        var sch = testScheduler(a, reg);
+        // Only the far projector changes between one listing and the next.
+        for ([_]bool{ false, true, false, true }, 0..) |tower, i| {
+            if (tower) {
+                var f = try SplashGguf.nemochonk.testTower(a, "Nano");
+                defer f.deinit();
+                try SplashGguf.gguf_file.write(io, a, gguf.tmp.dir, "far/away/mmproj-n.gguf", &f);
+            } else if (i > 0) try gguf.tmp.dir.deleteFile(io, "far/away/mmproj-n.gguf");
+            const row: RowSays = .{ .engine = .splash, .images = tower };
+            try expectRow(a, reg, entry, row);
+            // The boot's load by the launched name, then one on request.
+            for ([_]?[]const u8{ file, null }) |by| {
+                try testing.expectEqual(Kind.splash, try loadEntry(a, &sch, entry, by, &splash, &llama));
+                try testing.expectEqual(tower, FakeOpen.mmproj);
+                try expectRow(a, reg, entry, row);
+                evictEntry(reg, entry);
+                try expectRow(a, reg, entry, row);
+            }
+        }
+    }
+}
+
+test "a GGUF's own draft is one for the boot, the row, its engines and the reload: the launched name's, the pack's, the file's" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const model_settings = @import("../../../host/registry/model_settings.zig");
+    const settings = &@import("../../../host/api/request_model.zig").g_model_aliases.settings;
+    const saved = settings.*;
+    defer settings.* = saved;
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    FakeOpen.fails = false;
+    var gguf = try SplashGguf.init(a, .nano, 1_048_576);
+    defer gguf.deinit(a);
+    const dir = gguf.tmp.dir;
+    const folder = std.fs.path.dirname(gguf.path).?;
+    const root = folder[0 .. folder.len - SplashGguf.pack.len - 1];
+    var drafts = try OwnDrafts.init(a, folder);
+    defer drafts.deinit(a);
+    // `launch/m.gguf` leads to the pack's file, itself a link to a file named by its hash, as in a Hub cache.
+    try dir.createDirPath(io, "blobs");
+    try dir.createDirPath(io, "launch");
+    try dir.rename(SplashGguf.pack ++ "/m.gguf", dir, "blobs/abc123", io);
+    try dir.symLink(io, "../../../blobs/abc123", SplashGguf.pack ++ "/m.gguf", .{});
+    try dir.symLink(io, "../" ++ SplashGguf.pack ++ "/m.gguf", "launch/m.gguf", .{});
+    try dir.rename(SplashGguf.pack ++ "/drafter", dir, "other", io);
+    const launched = try std.fs.path.join(a, &.{ root, "launch/m.gguf" });
+    defer a.free(launched);
+    const models_root = try std.fs.path.join(a, &.{ root, "models" });
+    defer a.free(models_root);
+    const found = try @import("../../../host/registry/discovery.zig").discoverModelsMany(io, a, &.{models_root});
+    const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, found, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.entryForFile("m", launched, launched, 4);
+    try testing.expectEqualStrings(folder, entry.path);
+    var sch = testScheduler(a, reg);
+    const homes = [_][]const u8{ "launch", SplashGguf.pack, "blobs" };
+    const Case = struct { at: []const usize, want: ?[]const u8, setting: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .at = &.{}, .want = null },
+        .{ .at = &.{0}, .want = "launch/drafter" },
+        .{ .at = &.{1}, .want = SplashGguf.pack ++ "/drafter" },
+        .{ .at = &.{2}, .want = "blobs/drafter" },
+        .{ .at = &.{ 1, 2 }, .want = SplashGguf.pack ++ "/drafter" },
+        .{ .at = &.{ 0, 1 }, .want = "launch/drafter" },
+        .{ .at = &.{ 0, 1 }, .want = "other", .setting = "other" },
+        .{ .at = &.{ 0, 1 }, .want = null, .setting = "off" },
+        .{ .at = &.{ 0, 1, 2 }, .want = "launch/drafter" },
+        .{ .at = &.{}, .want = null },
+        // The real file's alone goes and comes back.
+        .{ .at = &.{2}, .want = "blobs/drafter" },
+        .{ .at = &.{}, .want = null },
+        .{ .at = &.{2}, .want = "blobs/drafter" },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        for (homes, 0..) |home, n| {
+            const at = try std.fs.path.join(a, &.{ home, "drafter" });
+            defer a.free(at);
+            try dir.deleteTree(io, at);
+            if (std.mem.indexOfScalar(usize, c.at, n) == null) continue;
+            try dir.createDirPath(io, at);
+            for ([_][]const u8{ "config.json", "model.safetensors" }) |name| {
+                const file = try std.fs.path.join(a, &.{ at, name });
+                defer a.free(file);
+                try dir.writeFile(io, .{ .sub_path = file, .data = "{}" });
+            }
+        }
+        const chosen = if (c.setting) |s| (if (std.mem.eql(u8, s, "off")) try a.dupe(u8, s) else try std.fs.path.join(a, &.{ root, s })) else null;
+        defer if (chosen) |s| a.free(s);
+        const json = if (chosen) |s| try std.fmt.allocPrint(a, "{{\"{s}\": {{\"drafter\": \"{s}\"}}}}", .{ launched, s }) else try a.dupe(u8, "{}");
+        defer a.free(json);
+        settings.* = try model_settings.parse(a, json);
+        defer settings.deinit();
+        const want = if (c.want) |w| try std.fs.path.join(a, &.{ root, w }) else try a.dupe(u8, "");
+        defer a.free(want);
+        const kind: Kind = if (c.want != null) .splash else .llama;
+        const row: RowSays = .{ .engine = if (c.want != null) .splash else .gguf, .pinnable = c.want != null, .images = false };
+        try expectRow(a, reg, entry, row);
+        // The boot's load by the launched name, then one on request.
+        for ([_]?[]const u8{ launched, null }) |by| {
+            FakeOpen.draft = "";
+            try testing.expectEqual(kind, try loadEntry(a, &sch, entry, by, &splash, &llama));
+            try testing.expectEqualStrings(want, FakeOpen.draft);
+            try testing.expectEqualStrings(want, entry.drafter_path);
+            evictEntry(reg, entry);
+            try expectRow(a, reg, entry, row);
+        }
+    }
+}
+
+test "a draft or a projector beside a pack's real file changes its row, whatever the pack and the file are named" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    FakeOpen.fails = false;
+    // The second name is DeepSeek's published head's, which only the tensors tell from a model.
+    for ([_][]const u8{ "m.gguf", "DeepSeek-V4-N-MTP-Q4.gguf" }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        var gguf = try SplashGguf.init(a, .nano, 1_048_576);
+        defer gguf.deinit(a);
+        const dir = gguf.tmp.dir;
+        const folder = std.fs.path.dirname(gguf.path).?;
+        const root = folder[0 .. folder.len - SplashGguf.pack.len - 1];
+        var drafts = try OwnDrafts.init(a, folder);
+        defer drafts.deinit(a);
+        try dir.createDirPath(io, "hub/blobs");
+        try dir.rename(SplashGguf.pack ++ "/m.gguf", dir, "hub/blobs/abc123", io);
+        try dir.rename(SplashGguf.pack ++ "/drafter", dir, "aside", io);
+        const link = try std.fs.path.join(a, &.{ SplashGguf.pack, name });
+        defer a.free(link);
+        try dir.symLink(io, "../../../hub/blobs/abc123", link, .{});
+        const models_root = try std.fs.path.join(a, &.{ root, "models" });
+        defer a.free(models_root);
+        const found = try @import("../../../host/registry/discovery.zig").discoverModelsMany(io, a, &.{models_root});
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, found, 1, 0, null);
+        defer reg.deinit();
+        const file = try std.fs.path.join(a, &.{ folder, name });
+        defer a.free(file);
+        const entry = try reg.entryForFile("m", folder, file, 4);
+        try testing.expectEqualStrings("org/pack", entry.id);
+        const want = try std.fs.path.join(a, &.{ root, "hub/blobs/drafter" });
+        defer a.free(want);
+        var sch = testScheduler(a, reg);
+        var had: struct { draft: bool = false, tower: bool = false } = .{};
+        for ([_]@TypeOf(had){ .{}, .{ .draft = true }, .{}, .{ .draft = true }, .{ .draft = true, .tower = true }, .{ .draft = true }, .{ .draft = true, .tower = true } }, 0..) |c, i| {
+            errdefer std.debug.print("step {d}\n", .{i});
+            if (c.draft and !had.draft) try dir.rename("aside", dir, "hub/blobs/drafter", io);
+            if (had.draft and !c.draft) try dir.rename("hub/blobs/drafter", dir, "aside", io);
+            if (c.tower and !had.tower) {
+                var f = try SplashGguf.nemochonk.testTower(a, "Nano");
+                defer f.deinit();
+                try SplashGguf.gguf_file.write(io, a, dir, "hub/blobs/mmproj-n.gguf", &f);
+            }
+            if (had.tower and !c.tower) try dir.deleteFile(io, "hub/blobs/mmproj-n.gguf");
+            had = c;
+            const row: RowSays = .{ .engine = if (c.draft) .splash else .gguf, .pinnable = c.draft, .images = c.tower };
+            try expectRow(a, reg, entry, row);
+            FakeOpen.draft = "";
+            try testing.expectEqual(@as(Kind, if (c.draft) .splash else .llama), try loadEntry(a, &sch, entry, null, &splash, &llama));
+            try testing.expectEqualStrings(if (c.draft) want else "", FakeOpen.draft);
+            evictEntry(reg, entry);
+            try expectRow(a, reg, entry, row);
+        }
+    }
+}
+
+test "a GGUF's row and its Splash assembly hold the same projector: one that is whole and known to be its only one" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    FakeOpen.fails = false;
+    const Tower = struct { file: []const u8, name: ?[]const u8 = "Nano", link: ?[]const u8 = null, split: bool = false };
+    for ([_]struct { towers: []const Tower, want: []const u8 }{
+        .{ .towers = &.{.{ .file = "mmproj-a.gguf", .name = null }}, .want = "mmproj-a.gguf" },
+        .{ .towers = &.{ .{ .file = "mmproj-a.gguf", .name = null }, .{ .file = "mmproj-b.gguf", .name = null } }, .want = "" },
+        .{ .towers = &.{ .{ .file = "mmproj-a.gguf", .name = "" }, .{ .file = "mmproj-b.gguf", .name = "" } }, .want = "" },
+        .{ .towers = &.{ .{ .file = "mmproj-a.gguf" }, .{ .file = "mmproj-b.gguf", .name = "Other" } }, .want = "" },
+        .{ .towers = &.{ .{ .file = "mmproj-a.gguf" }, .{ .file = "mmproj-b.gguf" } }, .want = "mmproj-a.gguf" },
+        .{ .towers = &.{ .{ .file = "mmproj-b.gguf", .name = null }, .{ .file = "mmproj-a.gguf", .link = "mmproj-b.gguf" } }, .want = "mmproj-b.gguf" },
+        .{ .towers = &.{.{ .file = "mmproj-a", .split = true }}, .want = "" },
+        .{ .towers = &.{ .{ .file = "mmproj-a", .split = true }, .{ .file = "mmproj-b.gguf", .link = "mmproj-a-00001-of-00002.gguf" } }, .want = "" },
+        // The folder above is searched when this one holds none, not when it holds two.
+        .{ .towers = &.{.{ .file = "../mmproj-up.gguf" }}, .want = "mmproj-up.gguf" },
+        .{ .towers = &.{ .{ .file = "../mmproj-up.gguf" }, .{ .file = "mmproj-a.gguf", .name = null }, .{ .file = "mmproj-b.gguf", .name = null } }, .want = "" },
+        .{ .towers = &.{ .{ .file = "../mmproj-up.gguf" }, .{ .file = "mmproj-a", .split = true } }, .want = "mmproj-up.gguf" },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var gguf = try SplashGguf.init(a, .nano, 1_048_576);
+        defer gguf.deinit(a);
+        var drafts = try OwnDrafts.init(a, std.fs.path.dirname(gguf.path).?);
+        defer drafts.deinit(a);
+        var pack = try gguf.tmp.dir.openDir(io, SplashGguf.pack, .{});
+        defer pack.close(io);
+        for (c.towers) |t| {
+            if (t.link) |to| {
+                try pack.symLink(io, to, t.file, .{});
+                continue;
+            }
+            var f = try SplashGguf.nemochonk.testTower(a, t.name orelse "");
+            defer f.deinit();
+            if (t.name == null) _ = f.kv.remove("general.name");
+            if (t.split) try SplashGguf.gguf_file.writeSplit(io, a, pack, t.file, &f) else try SplashGguf.gguf_file.write(io, a, pack, t.file, &f);
+        }
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStubWithArch("m", gguf.path, 0, "gguf");
+        var sch = testScheduler(a, reg);
+        const row: RowSays = .{ .engine = .splash, .images = c.want.len > 0 };
+        try expectRow(a, reg, entry, row);
+        try testing.expectEqual(Kind.splash, try loadEntry(a, &sch, entry, null, &splash, &llama));
+        try testing.expectEqualStrings(c.want, FakeOpen.linked);
+        try expectRow(a, reg, entry, row);
+        evictEntry(reg, entry);
+        try expectRow(a, reg, entry, row);
+    }
+}
+
+test "an evicted GGUF's row shows the context of the engine it names, once its draft goes and once it is back" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const models = @import("../../../host/api/models.zig");
+    const model_settings = @import("../../../host/registry/model_settings.zig");
+    const settings = &@import("../../../host/api/request_model.zig").g_model_aliases.settings;
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    FakeOpen.fails = false;
+    const launch_ctx = &@import("../../../host/http/server.zig").serverState().server_config.max_context_size;
+    const saved = .{ launch_ctx.*, settings.* };
+    defer launch_ctx.*, settings.* = saved;
+    for ([_]Gguf{ .muse, .nano }) |family| for ([_]struct { launch: u32, on_splash: i64, on_llama: i64 }{
+        .{ .launch = 0, .on_splash = 1_048_576, .on_llama = 8192 },
+        .{ .launch = 4096, .on_splash = 4096, .on_llama = 4096 },
+    }) |c| {
+        launch_ctx.* = c.launch;
+        var gguf = try SplashGguf.init(a, family, 1_048_576);
+        defer gguf.deinit(a);
+        var drafts = try OwnDrafts.init(a, std.fs.path.dirname(gguf.path).?);
+        defer drafts.deinit(a);
+        const file = try std.fmt.allocPrint(a, "{{\"{s}\": {{\"alias\": \"chat\", \"kv_quant\": \"8\"}}}}", .{gguf.path});
+        defer a.free(file);
+        settings.* = try model_settings.parse(a, file);
+        defer settings.deinit();
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStubWithArch("m", gguf.path, 0, "gguf");
+        var sch = testScheduler(a, reg);
+        for ([_]Kind{ .splash, .llama, .splash, .llama }, 0..) |kind, i| {
+            if (kind == .llama) try gguf.tmp.dir.rename(SplashGguf.pack ++ "/drafter", gguf.tmp.dir, "aside", io) else if (i > 0) try gguf.tmp.dir.rename("aside", gguf.tmp.dir, SplashGguf.pack ++ "/drafter", io);
+            // As the last engine left the row, then loaded, then evicted.
+            for (0..3) |step| {
+                if (step == 1) try testing.expectEqual(kind, try loadEntry(a, &sch, entry, null, &splash, &llama));
+                if (step == 2) evictEntry(reg, entry);
+                try models.refreshStubs(a, io, reg);
+                const row = try models.renderModelEntry(a, io, entry, null);
+                defer a.free(row);
+                errdefer std.debug.print("step {d}: {s}\n", .{ step, row });
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+                defer parsed.deinit();
+                const root = parsed.value.object;
+                const want = if (kind == .splash) c.on_splash else c.on_llama;
+                try testing.expectEqual(want, root.get("context_length").?.integer);
+                try testing.expectEqual(want, root.get("agent_budget").?.object.get("context").?.integer);
+            }
+            try testing.expectEqual(@import("../../../host/registry/served_stub.zig").peek(io, gguf.path).?.key, entry.served.key);
+        }
+    };
+}
+
+/// The engines a row lists.
+fn rowEngines(a: std.mem.Allocator, reg: *@import("../../../host/registry/registry.zig").ModelRegistry, entry: anytype) !@import("../../../host/api/model_row_facts.zig").Engines {
+    const models = @import("../../../host/api/models.zig");
+    const row_facts = @import("../../../host/api/model_row_facts.zig");
+    try models.refreshStubs(a, std.testing.io, reg);
+    const row = try models.renderModelEntry(a, std.testing.io, entry, null);
+    defer a.free(row);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+    defer parsed.deinit();
+    var set = row_facts.Engines.empty;
+    for (parsed.value.object.get("engines").?.array.items) |e| set.insert(std.meta.stringToEnum(row_facts.Engine, e.string).?);
+    return set;
+}
+
+test "a row's engines follow the file at its path: gone, corrupt, back, another model; a loaded one keeps its own" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    FakeOpen.fails = false;
+    const claims = &@import("../../../sdk/quant/gguf/claim.zig").claimState().enabled;
+    const settings = &@import("../../../host/api/request_model.zig").g_model_aliases.settings;
+    const model_settings = @import("../../../host/registry/model_settings.zig");
+    const saved = .{ claims.*, settings.* };
+    defer claims.*, settings.* = saved;
+    claims.* = true;
+    settings.* = try model_settings.parse(a, "{}");
+    defer settings.deinit();
+    const m = SplashGguf.pack ++ "/m.gguf";
+    for ([_][]const u8{ "gguf", "" }) |arch_hint| {
+        errdefer std.debug.print("arch hint '{s}'\n", .{arch_hint});
+        var gguf = try SplashGguf.init(a, .muse, 1_048_576);
+        defer gguf.deinit(a);
+        var drafts = try OwnDrafts.init(a, std.fs.path.dirname(gguf.path).?);
+        defer drafts.deinit(a);
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStubWithArch("m", gguf.path, 0, arch_hint);
+        // Nothing has read the file yet, and a render under the lock does not.
+        const early = try @import("../../../host/api/models.zig").renderModelEntry(a, io, entry, null);
+        defer a.free(early);
+        try testing.expect(std.mem.indexOf(u8, early, "\"engines\":[]") != null);
+        const whole = try rowEngines(a, reg, entry);
+        try testing.expect(whole.contains(.splash) and whole.contains(.mlx));
+
+        try gguf.tmp.dir.rename(m, gguf.tmp.dir, "aside.gguf", io);
+        try testing.expectEqual(0, (try rowEngines(a, reg, entry)).count());
+        try gguf.tmp.dir.writeFile(io, .{ .sub_path = m, .data = "GGUF, but no more" });
+        try testing.expectEqual(0, (try rowEngines(a, reg, entry)).count());
+        try gguf.tmp.dir.rename("aside.gguf", gguf.tmp.dir, m, io);
+        try testing.expect((try rowEngines(a, reg, entry)).eql(whole));
+        // A Nano in its place, which no MLX plugin reads.
+        try gguf.tmp.dir.rename(m, gguf.tmp.dir, "muse.gguf", io);
+        var nano = try SplashGguf.nemochonk.testFile(a, 1_048_576);
+        defer nano.deinit();
+        try SplashGguf.gguf_file.write(io, a, gguf.tmp.dir, m, &nano);
+        const other = try rowEngines(a, reg, entry);
+        try testing.expect(other.contains(.splash) and !other.contains(.mlx));
+
+        // Loaded, then its file goes: the row names the engine it runs on, until the eviction.
+        var sch = testScheduler(a, reg);
+        try testing.expectEqual(Kind.splash, try loadEntry(a, &sch, entry, null, &splash, &llama));
+        try gguf.tmp.dir.deleteFile(io, m);
+        try testing.expect((try rowEngines(a, reg, entry)).eql(.initOne(.splash)));
+        evictEntry(reg, entry);
+        try testing.expectEqual(0, (try rowEngines(a, reg, entry)).count());
+    }
+}
+
+test "a GGUF registered without its type, by its file or its folder, shows a typed one's row, and nothing once the file is gone" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const models = @import("../../../host/api/models.zig");
+    const m = SplashGguf.pack ++ "/m.gguf";
+    for ([_][]const u8{ "gguf", "" }) |arch_hint| for ([_]bool{ true, false }) |by_file| {
+        errdefer std.debug.print("arch hint '{s}', by its file {}\n", .{ arch_hint, by_file });
+        var gguf = try SplashGguf.init(a, .nano, 1_048_576);
+        defer gguf.deinit(a);
+        try gguf.addTower(a);
+        const folder = std.fs.path.dirname(gguf.path).?;
+        var drafts = try OwnDrafts.init(a, folder);
+        defer drafts.deinit(a);
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStubWithArch("m", if (by_file) gguf.path else folder, 0, arch_hint);
+        for ([_]bool{ true, false, true }) |there| {
+            if (!there) try gguf.tmp.dir.rename(m, gguf.tmp.dir, "aside", io);
+            defer if (!there) gguf.tmp.dir.rename("aside", gguf.tmp.dir, m, io) catch {};
+            try expectRow(a, reg, entry, .{ .engine = if (there) .splash else .gguf, .pinnable = there, .images = there });
+            const row = try models.renderModelEntry(a, io, entry, null);
+            defer a.free(row);
+            errdefer std.debug.print("{s}\n", .{row});
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+            defer parsed.deinit();
+            const says = parsed.value.object;
+            try testing.expectEqualStrings("gguf", says.get("meta").?.object.get("architecture").?.string);
+            try testing.expectEqual(there, says.get("engines").?.array.items.len > 0);
+            const context: ?i64 = if (says.get("context_length")) |n| (if (n == .integer) n.integer else null) else null;
+            try testing.expectEqual(if (there) @as(?i64, 1_048_576) else null, context);
+        }
+    };
+}
+
+test "a GGUF's engine pin moves its row on a registry already listed, and back" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const http = @import("../../../host/http/server.zig");
+    const model_settings = @import("../../../host/registry/model_settings.zig");
+    const settings = &@import("../../../host/api/request_model.zig").g_model_aliases.settings;
+    const claims = &@import("../../../sdk/quant/gguf/claim.zig").claimState().enabled;
+    const saved = .{ claims.*, http.launch().splash_ggufs, settings.* };
+    defer claims.*, http.launch().splash_ggufs, settings.* = saved;
+    for ([_]Gguf{ .muse, .nano }) |family| for ([_]bool{ false, true }) |mlx_gguf| {
+        claims.*, http.launch().splash_ggufs = .{ mlx_gguf, !mlx_gguf };
+        var gguf = try SplashGguf.init(a, family, 1_048_576);
+        defer gguf.deinit(a);
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStubWithArch("m", gguf.path, 0, "gguf");
+        const auto = if (!mlx_gguf) "splash" else if (family == .muse) "mlx-gguf" else "gguf";
+        for ([_]?[]const u8{ null, "llama", "splash", null, "splash", "llama", null }) |pin| {
+            const file = if (pin) |e| try std.fmt.allocPrint(a, "{{\"{s}\": {{\"engine\": \"{s}\"}}}}", .{ gguf.path, e }) else try a.dupe(u8, "{}");
+            defer a.free(file);
+            settings.* = try model_settings.parse(a, file);
+            defer settings.deinit();
+            try testing.expect((try rowEngines(a, reg, entry)).contains(.splash));
+            const row = try @import("../../../host/api/models.zig").renderModelEntry(a, io, entry, null);
+            defer a.free(row);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+            defer parsed.deinit();
+            const want = if (pin) |e| (if (std.mem.eql(u8, e, "llama")) "gguf" else e) else auto;
+            try testing.expectEqualStrings(want, parsed.value.object.get("meta").?.object.get("engine").?.string);
+        }
+    };
+}
+
+test "a draft of another family, which only Splash's open tells: a pin's load fails by name, an automatic one is llama.cpp's" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const model_settings = @import("../../../host/registry/model_settings.zig");
+    const settings = &@import("../../../host/api/request_model.zig").g_model_aliases.settings;
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    const saved = settings.*;
+    defer settings.* = saved;
+    defer FakeOpen.draft_width = null;
+    FakeOpen.fails = false;
+    FakeOpen.draft_width = 3072;
+    var gguf = try SplashGguf.init(a, .nano, 1_048_576);
+    defer gguf.deinit(a);
+    var drafts = try OwnDrafts.init(a, std.fs.path.dirname(gguf.path).?);
+    defer drafts.deinit(a);
+    for ([_]struct { width: u32, pin: bool, on: ?Kind }{
+        .{ .width = 3072, .pin = false, .on = .splash },
+        .{ .width = 2048, .pin = false, .on = .llama },
+        .{ .width = 2048, .pin = true, .on = null },
+        .{ .width = 3072, .pin = true, .on = .splash },
+    }) |c| {
+        const config = try std.fmt.allocPrint(a, "{{\"architectures\":[\"DFlash2DraftModel\"],\"hidden_size\":{d}}}", .{c.width});
+        defer a.free(config);
+        try gguf.tmp.dir.writeFile(io, .{ .sub_path = SplashGguf.pack ++ "/drafter/config.json", .data = config });
+        const file = if (c.pin) try std.fmt.allocPrint(a, "{{\"{s}\": {{\"engine\": \"splash\"}}}}", .{gguf.path}) else try a.dupe(u8, "{}");
+        defer a.free(file);
+        settings.* = try model_settings.parse(a, file);
+        defer settings.deinit();
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStubWithArch("m", gguf.path, 0, "gguf");
+        var sch = testScheduler(a, reg);
+        if (c.on) |kind| {
+            try testing.expectEqual(kind, try loadEntry(a, &sch, entry, null, &splash, &llama));
+            // llama.cpp starts from the stub, not from what Splash's try left.
+            try testing.expectEqualStrings(if (kind == .splash) "mistral_large5" else "gguf", entry.config.?.model_type);
+        } else {
+            try testing.expectError(error.EngineOpenFailed, loadEntry(a, &sch, entry, null, &splash, &llama));
+            entry.state = .unloaded;
+        }
+    }
+}
+
+test "a NemoChonk GGUF naming another tokenizer never runs on Splash with it: a pin fails by name, else it is llama.cpp's" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    const model_settings = @import("../../../host/registry/model_settings.zig");
+    const settings = &@import("../../../host/api/request_model.zig").g_model_aliases.settings;
+    const splash = FakeOpen.splash();
+    const llama = try FakeOpen.llama();
+    const saved = settings.*;
+    defer settings.* = saved;
+    FakeOpen.fails = false;
+    var gguf = try SplashGguf.init(a, .nano, 1_048_576);
+    defer gguf.deinit(a);
+    var f = try SplashGguf.nemochonk.testFile(a, 1_048_576);
+    defer f.deinit();
+    try f.kv.put(f.arena.allocator(), "tokenizer.ggml.pre", .{ .string = "qwen2" });
+    try SplashGguf.gguf_file.write(io, a, gguf.tmp.dir, SplashGguf.pack ++ "/m.gguf", &f);
+    for ([_]bool{ false, true }) |pin| {
+        const file = if (pin) try std.fmt.allocPrint(a, "{{\"{s}\": {{\"engine\": \"splash\"}}}}", .{gguf.path}) else try a.dupe(u8, "{}");
+        defer a.free(file);
+        settings.* = try model_settings.parse(a, file);
+        defer settings.deinit();
+        const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStubWithArch("m", gguf.path, 0, "gguf");
+        var sch = testScheduler(a, reg);
+        if (pin) {
+            try testing.expectError(error.EngineProbeRefused, loadEntry(a, &sch, entry, null, &splash, &llama));
+            entry.state = .unloaded;
+            try testing.expect(entry.tokenizer == null);
+        } else {
+            try testing.expectEqual(Kind.llama, try loadEntry(a, &sch, entry, null, &splash, &llama));
+            try testing.expectEqualStrings("gguf", entry.config.?.model_type);
+            try testing.expect(entry.tokenizer.?.vocab.count() < 262_144);
+        }
+    }
+}
+
+test "an unloaded GGUF's row follows its draft, beside the file, shared, named by its setting or by a relative `--drafter`: an empty file is none, then complete, then gone" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
     const a = testing.allocator;
@@ -876,22 +1679,43 @@ test "an unloaded GGUF's row follows its draft, beside the file or not: an empty
     const models = @import("../../../host/api/models.zig");
     const env_mod = @import("../../../env.zig");
     if (served_mod.table(.llama) == null) return error.SkipZigTest;
-    for ([_][]const u8{ MuseGguf.pack ++ "/drafter", "home/.mlx-serve/drafters/meta-models/Muse-Glimmer-1.5-30B-assistant" }) |at| {
-        var gguf = try MuseGguf.init(a, 1_048_576);
+    const settings = &@import("../../../host/api/request_model.zig").g_model_aliases.settings;
+    const saved = settings.*;
+    defer settings.* = saved;
+    for ([_]Gguf{ .muse, .nano }) |family| for ([_][]const u8{ SplashGguf.pack ++ "/drafter", switch (family) {
+        .muse => "home/.mlx-serve/drafters/meta-models/Muse-Glimmer-1.5-30B-assistant",
+        .nano => "home/.mlx-serve/drafters/tlwu/NemoChonk-Nano-95B-A7B-DFlash2",
+    }, "named", "launched" }) |at| {
+        var gguf = try SplashGguf.init(a, family, 1_048_576);
         defer gguf.deinit(a);
         const dir = gguf.tmp.dir;
         const folder = std.fs.path.dirname(gguf.path).?;
-        const home = try std.fmt.allocPrintSentinel(a, "{s}/home", .{folder[0 .. folder.len - MuseGguf.pack.len - 1]}, 0);
+        const home = try std.fmt.allocPrintSentinel(a, "{s}/home", .{folder[0 .. folder.len - SplashGguf.pack.len - 1]}, 0);
         defer a.free(home);
         const at_home = env_mod.override(.HOME, home.ptr);
         defer at_home.restore();
         const hub = env_mod.override(.HF_HUB_CACHE, home.ptr);
         defer hub.restore();
-        try dir.deleteTree(io, MuseGguf.pack ++ "/drafter");
+        try dir.deleteTree(io, SplashGguf.pack ++ "/drafter");
+        try dir.createDirPath(io, "home");
         try dir.createDirPath(io, at);
         var draft = try dir.openDir(io, at, .{});
         defer draft.close(io);
         try draft.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+        const by_name = std.mem.eql(u8, at, "named");
+        const json = if (by_name) try std.fmt.allocPrint(a, "{{\"{s}\": {{\"drafter\": \"{s}/../named\"}}}}", .{ gguf.path, home }) else try a.dupe(u8, "{}");
+        defer a.free(json);
+        settings.* = try @import("../../../host/registry/model_settings.zig").parse(a, json);
+        defer settings.deinit();
+        const launch = @import("../../../host/http/server.zig").launch();
+        const saved_launch = launch.*;
+        defer launch.* = saved_launch;
+        const relative = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/launched", .{gguf.tmp.sub_path});
+        defer a.free(relative);
+        if (std.mem.eql(u8, at, "launched")) {
+            launch.primary_model_dir = gguf.path;
+            launch.drafter_dir = relative;
+        }
         const reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
         defer reg.deinit();
         const entry = try reg.registerStubWithArch("m", gguf.path, 0, "gguf");
@@ -907,7 +1731,7 @@ test "an unloaded GGUF's row follows its draft, beside the file or not: an empty
             const complete = weights != null and weights.?.len > 0;
             try testing.expectEqual(@as(i64, if (complete) 1_048_576 else 8192), parsed.value.object.get("context_length").?.integer);
         }
-    }
+    };
 }
 
 test "openSplash: a model maximum under Splash's own limit bounds the open" {
@@ -948,7 +1772,7 @@ test "a GGUF's reported KV is its engine's: Splash's by the model's setting, lla
     const KV = @import("../../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
     const splash = FakeOpen.splash();
     const llama = try FakeOpen.llama();
-    var gguf = try MuseGguf.init(a, 1_048_576);
+    var gguf = try SplashGguf.init(a, .muse, 1_048_576);
     defer gguf.deinit(a);
     const llama_kv = &@import("../../../host/http/server.zig").llama_settings.kv_quant;
     const saved = llama_kv.*;

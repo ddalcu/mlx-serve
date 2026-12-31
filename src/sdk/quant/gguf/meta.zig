@@ -98,6 +98,16 @@ const TokenizerKind = struct {
             \\"ignore_merges":true,
             ,
         };
+        // Pixtral's words, with digits in threes from the right.
+        if (std.mem.eql(u8, model, "gpt2") and std.mem.eql(u8, pre, "tekken-num3")) return .{
+            .head =
+            \\"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},
+            \\"decoder":{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true},
+            ,
+            .model_fields =
+            \\"ignore_merges":true,
+            ,
+        };
         if (std.mem.eql(u8, model, "gpt2") and std.mem.eql(u8, pre, "qwen2")) return .{ .head =
         \\"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]},
         };
@@ -324,6 +334,24 @@ test "Llama 4's and Inkling 2's pre-tokenizers read as GPT-4o's, Flint's keeps i
     try std.testing.expectEqualStrings("\\p{N}{1,3}", splits[0].object.get("pattern").?.object.get("Regex").?.string);
     try std.testing.expectEqualStrings("[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+", splits[1].object.get("pattern").?.object.get("Regex").?.string);
     try std.testing.expect(TokenizerKind.ofNames("gpt2", "flint", "llama-bpe") == null);
+}
+
+test "a NemoChonk header rebuilds the tokenizer its release ships: digits in threes from the right, no contractions" {
+    const a = std.testing.allocator;
+    const nemochonk = @import("arch.zig").nemochonk;
+    var f = try nemochonk.testFile(a, 1_048_576);
+    defer f.deinit();
+    const json = try tokenizerJson(a, &f);
+    defer a.free(json);
+    var tok = try @import("../../tokenizer/load.zig").parseTokenizerContent(std.testing.io, a, json);
+    defer tok.deinit();
+    try std.testing.expectEqual(.tekken, tok.pretok_style);
+    const ids = try tok.encode(a, "<s>[INST]don't 12345[/INST][THINK]");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 1256, 1257, 1000 + ' ', 1258, 1259, 4, 34 }, ids);
+    // The MLX engine has no weights loader for it: Splash or llama.cpp.
+    var buf: [200]u8 = undefined;
+    try std.testing.expect(unsupportedReason(&f, &buf, null) != null);
 }
 
 test "Qwen4's pre-tokenizer is Qwen3.5's split with whole-word tokens ahead of the merges" {

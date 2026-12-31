@@ -94,6 +94,20 @@ pub fn renderChatTemplate(
     return base;
 }
 
+/// Whether the template itself renders a user turn with thinking on and with it off. A request it raises on gets the
+/// generic format (`renderChatTemplate`), whose turn markers are another family's.
+pub fn rendersThinkingOnAndOff(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const messages = [_]Message{.{ .role = "user", .content = "Hi" }};
+    for ([_]bool{ true, false }) |thinking| {
+        const in = try engineInput(arena, &messages, chat_config, null, null, thinking, null);
+        if (try renderJinja(arena, in.messages, chat_config, null, in.extra_json, in.empty_content) == null) return false;
+    }
+    return true;
+}
+
 /// What the engine renders for one request, after every host transform. `renderJinja` gets `messages`
 /// serialized with `empty_content`, `tools_json` and `extra_json`.
 pub const EngineInput = struct {

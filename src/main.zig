@@ -548,10 +548,11 @@ fn printUsage(io: std.Io) void {
         \\                        Safetensors models always run on the native
         \\                        MLX engine and ignore this flag. For
         \\                        GGUF: `auto` (default) serves it on llama.cpp,
-        \\                        a Muse-Glimmer 1.5 with its DFlash2 draft on
-        \\                        Splash, or on MLX under --mlx-gguf; `llama`
-        \\                        forces llama.cpp. A model's own `engine`
-        \\                        setting (Model Settings) outranks this flag.
+        \\                        a Muse-Glimmer 1.5 or NemoChonk Nano with its
+        \\                        DFlash2 draft on Splash, or on MLX under
+        \\                        --mlx-gguf; `llama` forces llama.cpp. A model's
+        \\                        own `engine` setting (Model Settings) outranks
+        \\                        this flag.
         \\  --mlx-gguf          EXPERIMENTAL: serve supported .gguf files on MLX
         \\                        itself (src/sdk/quant/gguf) instead of
         \\                        llama.cpp. Files it cannot serve fall back to

@@ -69,8 +69,8 @@ fn isLoadedMlxGguf(engine: ?EngineKind, quant_mode: model_mod.QuantMode, path: [
 
 /// Which backend serves this entry — surfaced as `meta.engine` in /v1/models
 /// so the app's engine-aware Settings UI never has to INFER it from
-/// `architecture`. "gguf" = an unloaded GGUF stub (llama.cpp unless
-/// `--mlx-gguf` claims it at load).
+/// `architecture`. "gguf" = an unloaded GGUF stub llama.cpp would serve; one
+/// `--mlx-gguf` or Splash would take names that engine.
 fn modelEngineName(engine: ?EngineKind, mlx_gguf_served: bool, path: []const u8, arch_hint: []const u8) []const u8 {
     if (engine) |k| return @tagName(k);
     if (@import("../engines/sushi.zig").serves(path)) return "sushi";
@@ -80,16 +80,17 @@ fn modelEngineName(engine: ?EngineKind, mlx_gguf_served: bool, path: []const u8,
     return "mlx";
 }
 
-/// Would src/sdk/quant/gguf claim this unloaded entry? Answered once per
-/// entry: the header read behind `servablePath` is too slow for a poll.
-fn mlxGgufClaims(io: std.Io, entry: *LoadedModel) bool {
-    if (entry.mlx_gguf_claim == null) {
-        const allocator = std.heap.page_allocator;
-        const p = mlx_gguf.servablePath(io, allocator, entry.path);
-        defer if (p) |v| allocator.free(v);
-        entry.mlx_gguf_claim = p != null;
-    }
-    return entry.mlx_gguf_claim.?;
+/// Would src/sdk/quant/gguf claim this unloaded entry? As `refreshStubs` last answered: the header read behind
+/// `servablePath` never runs under the registry lock.
+fn mlxGgufClaims(entry: *const LoadedModel) bool {
+    return entry.mlx_gguf_claim orelse false;
+}
+
+fn mlxGgufClaimsPath(io: std.Io, path: []const u8) bool {
+    const allocator = std.heap.page_allocator;
+    const p = mlx_gguf.servablePath(io, allocator, path) orelse return false;
+    allocator.free(p);
+    return true;
 }
 
 /// Render the JSON metadata fragment for one entry. For `.ready` entries
@@ -345,7 +346,7 @@ pub fn renderModelEntry(
         // HY4.1 declares n_routed_experts, which the legacy config does not count.
         const is_moe = config.isMoe() or (loaded_engine == .sushi and pack_meta.is_moe);
         const is_mlx_gguf = isLoadedMlxGguf(loaded_engine, config.quant_mode, entry.path, entry.arch_hint, entry.launch_mlx_gguf);
-        const facts = try row_facts.forEntry(allocator, io, entry, arch_label, if (has_chat) ctx_len else null, is_mlx_gguf);
+        const facts = try row_facts.forEntry(allocator, io, entry, arch_label, if (has_chat) ctx_len else null);
         defer allocator.free(facts);
         const served_id: []const u8 = id_override orelse (if (entry.id.len > 0) entry.id else config.model_type);
         const model_id_json = try jsonEscape(allocator, served_id);
@@ -471,10 +472,12 @@ pub fn renderModelEntry(
     // but the embedded llama.cpp engine always serves chat (the GGUF's own
     // template is adopted at load), so advertise the chat capability set the
     // ready path would.
-    const is_gguf_stub = std.mem.eql(u8, entry.arch_hint, "gguf");
+    const is_gguf_stub = entry.isGguf();
+    const arch: []const u8 = if (is_gguf_stub) "gguf" else entry.arch_hint;
     // The served context the owner decides for this row, kept off the lock (`served_stub`).
     const stub_row = served_stub.peek(io, entry.path);
     const structured = if (stub_row) |row| row.structured else true;
+    const stub_vision = if (is_gguf_stub) (if (stub_row) |row| row.vision else false) else sm.found and sm.has_vision;
     const stub_served: ?served_context.ServedContext = if (stub_row) |row| served_stub.shown(&entry.served, row) else null;
     const stub_context: ?u32 = if (stub_served) |r| r.advertised() else null;
     const native_context: u32 = if (stub_served) |r| r.model_max else if (sm.found) sm.max_position_embeddings else 0;
@@ -498,10 +501,10 @@ pub fn renderModelEntry(
             break :blk try std.fmt.allocPrint(allocator, ",\"capabilities\":[\"{s}\"]", .{m.capability()});
         }
         if (is_encoder_stub) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"embeddings\"]");
-        if (is_gguf_stub) break :blk try allocator.dupe(u8, if (structured)
-            ",\"capabilities\":[\"chat\",\"tool_use\",\"streaming\",\"json_schema\"]"
-        else
-            ",\"capabilities\":[\"chat\",\"tool_use\",\"streaming\"]");
+        if (is_gguf_stub) break :blk try std.fmt.allocPrint(allocator, ",\"capabilities\":[\"chat\",\"tool_use\",\"streaming\"{s}{s}]", .{
+            if (structured) ",\"json_schema\"" else "",
+            if (stub_vision) ",\"vision\"" else "",
+        });
         if (sm.found and sm.has_transcription and !sm.has_chat) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"transcription\"]");
         if (sm.found and sm.is_aligner) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"alignment\"]");
         if (!sm.found or !(sm.has_chat or sm.has_vision or stub_has_embedding)) break :blk try allocator.dupe(u8, "");
@@ -543,11 +546,11 @@ pub fn renderModelEntry(
     }
     // No number yet, no budget: an agent bakes nothing rather than a guess.
     const stub_budget: ?u64 = if (stub_chat) (if (stub_context) |n| n else null) else null;
-    const facts = try row_facts.forEntry(allocator, io, entry, entry.arch_hint, stub_budget, mlxGgufClaims(io, entry));
+    const facts = try row_facts.forEntry(allocator, io, entry, entry.arch_hint, stub_budget);
     defer allocator.free(facts);
 
     const mods_part: []const u8 = if (sm.found and (sm.has_vision or sm.has_audio or sm.has_chat) or is_gguf_stub) blk: {
-        const m = try inputModalities(allocator, sm.found and sm.has_vision, sm.found and sm.has_vision and sm.has_video, sm.found and sm.has_audio);
+        const m = try inputModalities(allocator, stub_vision, sm.found and sm.has_vision and sm.has_video, sm.found and sm.has_audio);
         defer allocator.free(m);
         break :blk try std.fmt.allocPrint(allocator, ",\"input_modalities\":{s}", .{m});
     } else try allocator.dupe(u8, "");
@@ -560,17 +563,17 @@ pub fn renderModelEntry(
     } else try allocator.dupe(u8, "");
     defer allocator.free(stub_speech);
 
-    const arch_part: []const u8 = if (entry.arch_hint.len > 0) blk: {
+    const arch_part: []const u8 = if (arch.len > 0) blk: {
         // arch_hint comes from config.json's model_type via discovery, which admits [A-Za-z0-9_.-] only.
-        break :blk try std.fmt.allocPrint(allocator, "\"architecture\":\"{s}\",", .{entry.arch_hint});
+        break :blk try std.fmt.allocPrint(allocator, "\"architecture\":\"{s}\",", .{arch});
     } else &[_]u8{};
     defer if (arch_part.len > 0) allocator.free(arch_part);
 
-    // Unloaded entries have no engine attached yet — "mlx-gguf" where the
-    // MLX GGUF engine would claim the file, else "gguf" (llama.cpp)
-    // for GGUF paths/stubs, "mlx" for everything else.
+    // Unloaded entries have no engine attached yet: "splash" where a GGUF's load goes there, "mlx-gguf" where the
+    // MLX GGUF engine would claim the file, else "gguf" (llama.cpp) for GGUF paths/stubs, "mlx" for everything else.
+    const to_splash = is_gguf_stub and stub_row != null and stub_row.?.splash;
     const engine_part = try std.fmt.allocPrint(allocator, "\"engine\":\"{s}\",", .{
-        modelEngineName(null, !entry.gguf_off_mlx and mlxGgufClaims(io, entry), entry.path, entry.arch_hint),
+        modelEngineName(if (to_splash) .splash else null, !entry.gguf_off_mlx and mlxGgufClaims(entry), entry.path, arch),
     });
     defer allocator.free(engine_part);
 
@@ -700,13 +703,13 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
     , .{ entries_buf.items, extras.items });
 }
 
-/// What the render reads of each row's pack (`StubMeta`, the served-context prediction), read OFF the registry lock:
+/// What the render reads of each row's pack (`StubMeta`, the served-context prediction, its engines), read OFF the registry lock:
 /// it parses configs and engine headers, which must never stall a load or a request holding the lock.
 pub fn refreshStubs(allocator: std.mem.Allocator, io: std.Io, registry: *ModelRegistry) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const Pack = struct { id: []const u8, path: []const u8, names: model_settings_mod.ModelPath, gguf: bool, claimed: bool, off_mlx: bool = false, ready: bool, splash: served.SplashStatus = .{} };
+    const Pack = struct { id: []const u8, path: []const u8, names: model_settings_mod.ModelPath, model_type: []const u8, typed: bool, gguf: bool, is_gguf: bool = false, claimed: ?bool, off_mlx: bool = false, ready: bool, splash: served.SplashStatus = .{}, engines: ?u8, engines_key: u64 };
     var packs = std.ArrayList(Pack).empty;
     {
         registry.mutex.lockUncancelable(io);
@@ -716,28 +719,54 @@ pub fn refreshStubs(allocator: std.mem.Allocator, io: std.Io, registry: *ModelRe
             .id = try a.dupe(u8, e.*.id),
             .path = try a.dupe(u8, e.*.path),
             .names = try e.*.settingsNames().dupe(a),
-            .gguf = std.mem.eql(u8, e.*.arch_hint, "gguf"),
-            .claimed = e.*.mlx_gguf_claim orelse false,
+            // A pack registered without its type names it once it is loaded.
+            .model_type = try a.dupe(u8, if (e.*.arch_hint.len > 0 or e.*.state != .ready) e.*.arch_hint else if (e.*.config) |c| c.model_type else ""),
+            .typed = e.*.arch_hint.len > 0,
+            .gguf = e.*.isGguf(),
+            .claimed = e.*.mlx_gguf_claim,
             .ready = e.*.state == .ready,
+            .engines = e.*.engines,
+            .engines_key = e.*.engines_key,
         });
     }
+    const drafts = @import("../../engines/splash/families.zig").draftsStamp(io, a, http_server.launch().modelRoots());
     for (packs.items) |*p| {
-        _ = stubMeta(io, a, p.path);
+        const sm = stubMeta(io, a, p.path);
+        // A folder that held a GGUF stays one with the file gone, until another pack lies there.
+        if (!p.typed) p.gguf = model_discovery.isGgufModelPath(io, p.path) or (p.gguf and !sm.found);
+        p.is_gguf = p.gguf;
         var ov = request_model.g_model_aliases.overrideFor(io, a, p.names);
         defer ov.deinit(a);
         p.off_mlx = ov.ggufChoice().off_mlx;
-        if (p.claimed and !p.off_mlx) p.gguf = false;
-        if (!p.gguf) p.splash = served.splashStatus(io, a, p.path, served.launchSplashAsk(p.path, &ov), served.splashCapacity(registry.max_resident_mem));
-        if (!p.ready) served_stub.refresh(io, a, p.path, p.gguf, &ov, p.splash.takes);
+        const ask = served.launchSplashAsk(p.names.path, p.path, &ov);
+        const capacity = served.splashCapacity(registry.max_resident_mem);
+        // An MLX pack's pick is asked on every pass. A GGUF's reads its header: its fingerprint says when to ask again.
+        if (!p.gguf) p.splash = served.splashStatus(io, a, p.path, ask, capacity);
+        const fp = served_stub.fingerprint(io, a, p.names.path, p.path, p.gguf, &ov, drafts, p.splash.takes);
+        const key = if (fp) |f| std.hash.Wyhash.hash(f, p.model_type) else 0;
+        const stale = fp == null or p.engines == null or p.engines_key != key;
+        const claimed = if (stale) mlxGgufClaimsPath(io, p.path) else p.claimed orelse false;
+        p.claimed = claimed;
+        if (p.gguf and claimed and !p.off_mlx) {
+            p.gguf = false;
+            p.splash = served.splashStatus(io, a, p.path, ask, capacity);
+        }
+        if (!p.ready) served_stub.refresh(io, a, p.names.path, p.path, p.gguf, &ov, p.splash.takes, fp);
+        if (stale) {
+            // Nothing serves a pack that is gone; a loaded one's row still names the engine it runs on.
+            p.engines = if (fp == null) 0 else row_facts.enginesFor(io, a, p.names.path, p.path, p.model_type, p.is_gguf, claimed, served.launchDrafter(p.path, ov.drafter)).bits.mask;
+            p.engines_key = key;
+        }
     }
     registry.mutex.lockUncancelable(io);
     defer registry.mutex.unlock(io);
     for (packs.items) |p| if (registry.entries.get(p.id)) |e| {
-        // Pinning uses its own settings. Re-probe the cached choices once when a draft changes the launch pick.
-        if (e.splash_takes != p.splash.takes) e.engines = null;
-        e.splash_takes = p.splash.takes;
         e.splash_offer = p.splash.offer;
         e.gguf_off_mlx = p.off_mlx;
+        e.mlx_gguf_claim = p.claimed;
+        e.gguf = p.is_gguf;
+        e.engines = p.engines;
+        e.engines_key = p.engines_key;
     };
 }
 

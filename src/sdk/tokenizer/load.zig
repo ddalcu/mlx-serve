@@ -737,6 +737,7 @@ pub fn isolatedRunsFromPreTokenizer(pt: std.json.Value) IsolatedRuns {
 
 fn casedStyleOf(node: std.json.Value) ?PretokStyle {
     const rx = splitRegexOf(node) orelse return null;
+    if (tekkenStyleFromSplitRegex(rx)) return .tekken;
     if (!llama3StyleFromSplitRegex(rx)) return null;
     return if (std.mem.indexOf(u8, rx, "[\\r\\n/]") != null) .llama3 else .cased;
 }
@@ -744,8 +745,19 @@ fn casedStyleOf(node: std.json.Value) ?PretokStyle {
 /// The cased grammar (Muse; Flint, whose digits are a Split of their own): the plain Llama-3
 /// regex (`\p{L}+`, no case classes) is the gpt2 grammar with 3-digit groups.
 pub fn llama3StyleFromSplitRegex(rx: []const u8) bool {
-    return std.mem.indexOf(u8, rx, "'s|'t|'re|'ve|'m|'ll|'d") != null and
+    return splitsContractions(rx) and
         std.mem.indexOf(u8, rx, "\\p{Lu}") != null;
+}
+
+fn splitsContractions(rx: []const u8) bool {
+    return std.mem.indexOf(u8, rx, "'s|'t|'re|'ve|'m|'ll|'d") != null;
+}
+
+/// Mistral's: cased words with no contraction group, digits in threes from the right.
+fn tekkenStyleFromSplitRegex(rx: []const u8) bool {
+    return !splitsContractions(rx) and
+        std.mem.indexOf(u8, rx, "\\p{Lu}") != null and
+        std.mem.indexOf(u8, rx, "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))") != null;
 }
 
 fn splitRegexOf(node: std.json.Value) ?[]const u8 {
@@ -1027,6 +1039,85 @@ test "loadTokenizerAny: loads tekken.json when tokenizer.json is absent" {
     defer tok.deinit();
     try std.testing.expectEqual(@as(?u32, 1), tok.bos_id);
     try std.testing.expectEqual(@as(?u32, 2), tok.eos_id);
+}
+
+test "casedStyleOf: Mistral's split is Tekken's, Muse's beside it with contractions is not" {
+    const cased = "[^\\\\r\\\\n\\\\p{L}\\\\p{N}]?[\\\\p{Lu}\\\\p{Lt}]*[\\\\p{Ll}]+";
+    for ([_][]const u8{
+        cased ++ "|\\\\p{N}{1,3}(?=(?:\\\\p{N}{3})*(?!\\\\p{N}))|\\\\p{N}{1,2}| ?[^\\\\s]+[\\\\r\\\\n/]*",
+        cased ++ "(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\\\p{N}{1,3}| ?[^\\\\s]+[\\\\r\\\\n/]*",
+        cased ++ "|\\\\p{N}{1,3}| ?[^\\\\s]+",
+        cased ++ "(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\\\p{N}{1,3}(?=(?:\\\\p{N}{3})*(?!\\\\p{N}))| ?[^\\\\s]+[\\\\r\\\\n/]*",
+    }, [_]?PretokStyle{ .tekken, .llama3, null, .llama3 }) |rx, want| {
+        const json = try std.fmt.allocPrint(std.testing.allocator, "{{\"type\":\"Split\",\"pattern\":{{\"Regex\":\"{s}\"}}}}", .{rx});
+        defer std.testing.allocator.free(json);
+        const node = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer node.deinit();
+        try std.testing.expectEqual(want, casedStyleOf(node.value));
+    }
+}
+
+test "each family's split of words and digits gives the token IDs of its reference tokenizer" {
+    // The IDs are those Hugging Face `tokenizers` gives for the same vocabulary, merges and pre-tokenizer.
+    const a = std.testing.allocator;
+    const tokens = [_][]const u8{
+        "'",    "1",  "2",   "3",  "4",   "5",   "6",     "7",  "D",  "N",   "O",    "T",     "d",  "n",  "o",   "t", "x",
+        "Ġ",
+        "12",   "23", "34",  "45", "123", "345", "12345", "'t", "on", "don", "on't", "don't", "'T", "ON", "DON",
+        "Ġ1",
+        "Ġx",
+        "ĠDON",
+        "ON'T", "67", "x67",
+    };
+    const merges = "1 2,2 3,3 4,4 5,12 3,3 45,123 45,12 345,' t,o n,d on,on 't,don 't,' T,O N,D ON,Ġ 1,Ġ x,Ġ DON,ON 'T,6 7,x 67";
+    const Case = struct { name: []const u8, pre: []const u8, ids: []const u32 };
+    for ([_]Case{
+        .{
+            .name = "Qwen",
+            .pre =
+            \\{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]}
+            ,
+            .ids = &.{ 27, 25, 17, 1, 2, 3, 4, 5, 35, 30, 34, 6, 7 },
+        },
+        .{
+            .name = "Llama 3",
+            .pre =
+            \\{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]}
+            ,
+            .ids = &.{ 27, 25, 17, 22, 21, 35, 30, 34, 37 },
+        },
+        .{
+            .name = "Mistral v3's SentencePiece",
+            .pre =
+            \\{"type":"Metaspace","replacement":"▁","prepend_scheme":"first","split":false}
+            ,
+            .ids = &.{ 17, 29, 17, 18, 20, 5, 35, 30, 34, 37 },
+        },
+        .{
+            .name = "Mistral's Tekken",
+            .pre =
+            \\{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]}
+            ,
+            .ids = &.{ 27, 25, 17, 18, 20, 5, 35, 30, 34, 37 },
+        },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.name});
+        var json: std.ArrayList(u8) = .empty;
+        defer json.deinit(a);
+        try json.print(a, "{{\"pre_tokenizer\":{s},\"model\":{{\"type\":\"BPE\",\"vocab\":{{", .{c.pre});
+        for (tokens, 0..) |t, i| try json.print(a, "{s}\"{s}\":{d}", .{ if (i > 0) "," else "", t, i });
+        try json.appendSlice(a, "},\"merges\":[");
+        var it = std.mem.splitScalar(u8, merges, ',');
+        while (it.next()) |m| try json.print(a, "{s}\"{s}\"", .{ if (m.ptr == merges.ptr) "" else ",", m });
+        try json.appendSlice(a, "]}}");
+        const spaced = if (std.mem.indexOf(u8, c.pre, "Metaspace") != null) try std.mem.replaceOwned(u8, a, json.items, "Ġ", "▁") else try a.dupe(u8, json.items);
+        defer a.free(spaced);
+        var tok = try parseTokenizerContent(std.testing.io, a, spaced);
+        defer tok.deinit();
+        const ids = try tok.encode(a, "don't 12345 DON'T x67");
+        defer a.free(ids);
+        try std.testing.expectEqualSlices(u32, c.ids, ids);
+    }
 }
 
 test "tekkenPreTokenize: RTL 3-digit grouping and no English contraction suffix" {

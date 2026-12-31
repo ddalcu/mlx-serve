@@ -211,6 +211,7 @@ pub fn logResolveGgufError(path: []const u8, err: anyerror) void {
             }
         },
         error.EmbeddingGgufFile => log.err("'{s}' is an embedding GGUF (it declares a pooling type): the GGUF engines here generate text and do not serve embeddings. Use an MLX embedding model for /v1/embeddings.\n", .{path}),
+        error.SidecarGgufFile => log.err("'{s}' is a companion file (an MTP draft head, a tokenizer or a vision tower), not a language model. Point at the language-model .gguf beside it. A split `-mtp-` set needs all its parts.\n", .{path}),
         error.NoGgufFile => log.err("'{s}' contains no .gguf files.\n", .{path}),
         else => log.err("resolveGgufFile('{s}'): {s}\n", .{ path, @errorName(err) }),
     }
@@ -376,6 +377,10 @@ pub const isMmprojGgufBasename = gguf_files.isMmprojGgufBasename;
 pub const isMtpGgufBasename = gguf_files.isMtpGgufBasename;
 
 pub const isGgufSidecarBasename = gguf_files.isGgufSidecarBasename;
+
+pub const isGgufSidecar = gguf_files.isGgufSidecar;
+
+pub const mayBeMtpHead = gguf_files.mayBeMtpHead;
 
 /// The MLX GGUF engine and the llama.cpp engine find a head the same way.
 pub const findLlamaMtpSidecar = gguf_files.findMtpSidecar;
@@ -750,7 +755,7 @@ pub fn probeModelDir(io: std.Io, allocator: std.mem.Allocator, abs_path: []const
     // A `.gguf` FILE is a model of its own: the app picks GGUF quants one file
     // at a time (a per-quant folder, a split's first shard), as `--model` does.
     if (std.mem.endsWith(u8, base, ".gguf")) {
-        if (isGgufSidecarBasename(base) or gguf_meta.fileDeclaresPooling(io, dir, base)) return error.UnsupportedArch;
+        if (gguf_files.isGgufSidecar(io, dir, base) or gguf_meta.fileDeclaresPooling(io, dir, base)) return error.UnsupportedArch;
         const st = dir.statFile(io, base, .{}) catch return error.ModelDirNotFound;
         if (st.kind != .file) return error.ModelDirNotFound;
         return .{ .model_type = try allocator.dupe(u8, "gguf"), .bytes_on_disk = @intCast(st.size) };
@@ -1935,7 +1940,8 @@ test "isGgufSidecarBasename also rejects the tokenizer sidecars" {
     // antirez/deepseek-v4-gguf, sitting beside the chat quants. Not a chat
     // model; it must never appear as a selectable quant.
     try testing.expect(isGgufSidecarBasename("DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf"));
-    try testing.expect(isGgufSidecarBasename("some-model-mtp.gguf"));
+    // The file's tensors say which this one is (`isGgufSidecar`).
+    try testing.expect(!isGgufSidecarBasename("some-model-mtp.gguf") and mayBeMtpHead("some-model-mtp.gguf"));
     // isMtpGgufBasename is the specific predicate the engine uses to FIND the
     // draft head (a subset of the sidecar filter).
     try testing.expect(isMtpGgufBasename("DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf"));

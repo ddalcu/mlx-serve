@@ -16,6 +16,7 @@ pub const flint = @import("arch/flint.zig");
 pub const muse_glimmer = @import("arch/muse_glimmer.zig");
 pub const deepseek41 = @import("arch/deepseek41.zig");
 pub const inkling2 = @import("arch/inkling2.zig");
+pub const nemochonk = @import("arch/nemochonk.zig");
 
 /// What loading has to do to a tensor's bytes. Most of them undo llama.cpp's
 /// value-head tiling of the GatedDeltaNet, see arch/qwen35.zig.
@@ -99,6 +100,7 @@ pub const Arch = union(enum) {
     muse_glimmer: muse_glimmer.Hparams,
     deepseek41: deepseek41.Hparams,
     inkling2: inkling2.Hparams,
+    nemochonk: nemochonk.Hparams,
 
     /// error.UnsupportedArch for anything not in the table.
     pub fn read(f: *const gguf.File) !Arch {
@@ -116,6 +118,7 @@ pub const Arch = union(enum) {
         if (std.mem.eql(u8, name, muse_glimmer.arch_name)) return .{ .muse_glimmer = try muse_glimmer.Hparams.read(f) };
         if (std.mem.eql(u8, name, deepseek41.arch_name)) return .{ .deepseek41 = try deepseek41.Hparams.read(f) };
         if (std.mem.eql(u8, name, inkling2.arch_name)) return .{ .inkling2 = try inkling2.Hparams.read(f) };
+        if (std.mem.eql(u8, name, nemochonk.arch_name)) return .{ .nemochonk = try nemochonk.Hparams.read(f) };
         return error.UnsupportedArch;
     }
 
@@ -135,6 +138,7 @@ pub const Arch = union(enum) {
             .muse_glimmer => |hp| muse_glimmer.configJson(allocator, hp),
             .deepseek41 => |hp| deepseek41.configJson(allocator, hp, null),
             .inkling2 => |hp| inkling2.configJson(allocator, hp, null),
+            .nemochonk => |hp| nemochonk.configJson(allocator, hp, false),
         };
     }
 
@@ -155,6 +159,7 @@ pub const Arch = union(enum) {
             .muse_glimmer => |hp| muse_glimmer.mapTensor(buf, name, hp),
             .deepseek41 => |hp| deepseek41.mapTensor(buf, name, hp),
             .inkling2 => |hp| inkling2.mapTensor(buf, name, hp),
+            .nemochonk => null, // Splash's alone
         };
     }
 
@@ -297,4 +302,5 @@ test {
     _ = muse_glimmer;
     _ = deepseek41;
     _ = inkling2;
+    _ = nemochonk;
 }

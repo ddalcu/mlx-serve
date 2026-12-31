@@ -204,6 +204,54 @@ pub fn fileDeclaresPooling(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) bo
     return declaresPooling(&rs.interface) catch false;
 }
 
+/// What one file's header says of being a language model or an MTP draft head. `trunk`: it lists block 0, as a model that
+/// carries its own head does. `head`: it marks block 0 `nextn`, or its arch is an `-assistant`, a drafter with blocks of
+/// its own. `neither`: a head that numbers its blocks past the trunk's, or one shard of a set. A header cut short
+/// after a mark is an error, not a head.
+pub const BlockZero = enum { neither, trunk, head };
+
+pub fn blockZero(r: *std.Io.Reader) Error!BlockZero {
+    const magic = takeBytes(r, 4) catch return error.Truncated;
+    if (!std.mem.eql(u8, magic, "GGUF")) return error.BadMagic;
+    const version = takeIntT(r, u32) catch return error.Truncated;
+    if (version < 2 or version > 3) return error.UnsupportedVersion;
+    const tensor_count = takeIntT(r, u64) catch return error.Truncated;
+    const kv_count = takeIntT(r, u64) catch return error.Truncated;
+    var found: BlockZero = .neither;
+    for (0..kv_count) |_| {
+        const key_len = takeIntT(r, u64) catch return error.Truncated;
+        if (key_len > MAX_KEY_LEN) return error.KeyTooLong;
+        const is_arch = std.mem.eql(u8, takeBytes(r, @intCast(key_len)) catch return error.Truncated, "general.architecture");
+        const value_type = takeIntT(r, u32) catch return error.Truncated;
+        if (is_arch and value_type == TY_STRING) {
+            const len = takeIntT(r, u64) catch return error.Truncated;
+            if (len > MAX_KEY_LEN) return error.KeyTooLong;
+            if (std.mem.endsWith(u8, takeBytes(r, @intCast(len)) catch return error.Truncated, "-assistant")) found = .head;
+        } else try skipValue(r, value_type);
+    }
+    for (0..tensor_count) |_| {
+        const name_len = takeIntT(r, u64) catch return error.Truncated;
+        if (name_len > MAX_KEY_LEN) return error.KeyTooLong;
+        const name = takeBytes(r, @intCast(name_len)) catch return error.Truncated;
+        if (std.mem.startsWith(u8, name, "blk.0.")) {
+            if (std.mem.startsWith(u8, name["blk.0.".len..], "nextn.")) found = .head;
+            if (found == .neither) found = .trunk;
+        }
+        const n_dims = takeIntT(r, u32) catch return error.Truncated;
+        r.discardAll64(@as(u64, n_dims) * 8 + 4 + 8) catch return error.Truncated; // dims, type, offset
+    }
+    return found;
+}
+
+/// `blockZero` for `sub_path` under `dir`.
+pub fn fileBlockZero(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !BlockZero {
+    var file = try dir.openFile(io, sub_path, .{});
+    defer file.close(io);
+    var rbuf: [16 * 1024]u8 = undefined;
+    var rs = file.reader(io, &rbuf);
+    return blockZero(&rs.interface);
+}
+
 /// Open the GGUF file and parse Info via the file's buffered reader.
 /// Caller owns the returned Info (call `.deinit(allocator)`).
 pub fn readFromFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !Info {

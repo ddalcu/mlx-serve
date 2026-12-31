@@ -99,15 +99,15 @@ fn preloadTextCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []co
 }
 
 /// The CPU state of the GGUF at `path` for an engine that takes the host's token ids (Splash), where llama.cpp's own
-/// tokenizer leaves the host a stub: parsed from the model dir the file stands in for.
-pub fn ggufTextCpuState(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !CpuState {
+/// tokenizer leaves the host a stub: parsed from the model dir the file stands in for. `tower`: Splash loads a projector.
+pub fn ggufTextCpuState(allocator: std.mem.Allocator, io: std.Io, path: []const u8, tower: bool) !CpuState {
     const dir_path = try splash_families.createPrivateDir(io, allocator);
     defer allocator.free(dir_path);
     defer splash_families.removeAssembly(io, dir_path);
     {
         var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
         defer dir.close(io);
-        try mlx_gguf.writeSidecars(io, allocator, path, dir);
+        try mlx_gguf.writeSidecars(io, allocator, path, tower, dir);
     }
     return preloadTextCpuState(allocator, io, dir_path);
 }
@@ -235,7 +235,7 @@ test "ggufTextCpuState: the file's own tokenizer, template and config, and nothi
     var saved = env.override(.TMPDIR, scratch.ptr);
     defer saved.restore();
 
-    var s = try ggufTextCpuState(a, io, path);
+    var s = try ggufTextCpuState(a, io, path, false);
     defer freeCpuState(a, &s);
     try std.testing.expectEqual(@as(u32, 6656), s.config.hidden_size);
     try std.testing.expectEqual(@as(u32, 4), s.config.eosTokenSlice()[0]);
@@ -247,4 +247,30 @@ test "ggufTextCpuState: the file's own tokenizer, template and config, and nothi
     defer left.close(io);
     var it = left.iterate();
     try std.testing.expect(try it.next(io) == null);
+}
+
+test "ggufTextCpuState: a NemoChonk prompt opens with one BOS, and its image tokens are known only with a projector" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var f = try @import("../../sdk/quant/gguf/arch/nemochonk.zig").testFile(a, 1_048_576);
+    defer f.deinit();
+    try @import("../../sdk/testing/gguf_file.zig").write(io, a, tmp.dir, "m.gguf", &f);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPathFile(io, "m.gguf", &buf)];
+    for ([_]bool{ false, true }) |tower| {
+        var s = try ggufTextCpuState(a, io, path, tower);
+        defer freeCpuState(a, &s);
+        try std.testing.expectEqualStrings("mistral_large5", s.config.model_type);
+        try std.testing.expectEqual(tower, s.config.has_vision);
+        try std.testing.expectEqual(@as(u32, 2), s.config.eosTokenSlice()[0]);
+        const messages = [_]chat_mod.Message{.{ .role = "user", .content = "don't 12345" }};
+        const ids = try chat_mod.formatChat(a, s.tok, &messages, s.chat_config, null, null, true, null, false);
+        defer a.free(ids);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 3 }, ids[0..2]);
+        try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalarPos(u32, ids, 1, 1));
+        try std.testing.expect(std.mem.indexOf(u32, ids, &.{ 1256, 1257, 1032, 1258, 1259 }) != null);
+    }
 }

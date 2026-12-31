@@ -27,36 +27,29 @@ pub fn modalityName(io: std.Io, path: []const u8, model_type: []const u8) ?[]con
     return "speech";
 }
 
-/// Every engine whose probe accepts the pack at `path`. A GGUF goes to the embedded engines (and to MLX where
-/// src/sdk/quant/gguf claims it, `mlx_gguf`); any other pack runs on MLX, and on the Neural Engine where this Mac
-/// has one and the pack's layout runs there.
-pub fn enginesFor(io: std.Io, allocator: std.mem.Allocator, path: []const u8, model_type: []const u8, mlx_gguf: bool) Engines {
+/// Every engine whose probe accepts the pack at `path`, none for a GGUF (`gguf`: known to be one) whose file is gone. A
+/// GGUF goes to the embedded engines (and to MLX where src/sdk/quant/gguf claims it, `mlx_gguf`); any other pack runs on
+/// MLX, and on the Neural Engine where this Mac has one and the pack's layout runs there. Splash is listed where pinning
+/// it would load with `drafter` (`served.launchDrafter`). `launched`: the name `--model` gave it, "" = no other.
+pub fn enginesFor(io: std.Io, allocator: std.mem.Allocator, launched: []const u8, path: []const u8, model_type: []const u8, gguf: bool, mlx_gguf: bool, drafter: ?[]const u8) Engines {
     var set = Engines.empty;
     // An engine plugin's model: no engine to pick from (its row names the plugin).
     if (@import("../plugins/loader.zig").engineServes(path)) return set;
     if (!std.fs.path.isAbsolute(path)) return set; // every probe opens the path absolute
-    if (discovery.isGgufModelPath(io, path)) {
+    if (gguf or discovery.isGgufModelPath(io, path)) {
         if (mlx_gguf) set.insert(.mlx);
         const file = discovery.resolveGgufFile(io, allocator, path) catch return set;
         defer allocator.free(file);
         if (served.table(.llama)) |tbl| if (accepts(tbl.probe, file)) set.insert(.llama);
+        const config = served.ggufConfig(allocator, file, false) catch return set;
+        defer allocator.free(config);
+        if (served.splashPinnable(io, allocator, .{ .launched = launched, .path = path }, file, config, drafter)) set.insert(.splash);
         return set;
     }
     set.insert(.mlx);
     if (modality.fromType(model_type) == null) {
         if (ane_rt.available() and accepts(served.table(.ane).?.probe, path)) set.insert(.ane);
-        // Listed where pinning it would load.
-        const pick = served.splashPick(io, allocator, path, "", .{
-            .setting = true,
-            .launch_on = true,
-            .ane = false,
-            .drafter = served.launchDrafter(path, null),
-            .roots = @import("../http/server.zig").launch().modelRoots(),
-        });
-        if (pick == .takes) {
-            allocator.free(pick.takes.draft);
-            set.insert(.splash);
-        }
+        if (served.splashPinnable(io, allocator, .{}, path, "", drafter)) set.insert(.splash);
     }
     return set;
 }
@@ -92,15 +85,25 @@ pub fn write(allocator: std.mem.Allocator, out: *std.ArrayList(u8), chat_ctx: ?u
     if (draft) |d| try out.print(allocator, ",\"splash_draft\":{{\"repo\":\"{s}\",\"license\":\"{s}\",\"bytes\":{d}}}", .{ d.repo, d.license, d.bytes });
 }
 
-/// The facts of one registry entry, its engines answered once (`LoadedModel.engines`). Registry mutex held.
-pub fn forEntry(allocator: std.mem.Allocator, io: std.Io, entry: anytype, model_type: []const u8, chat_ctx: ?u64, mlx_gguf: bool) ![]u8 {
-    if (entry.engines == null) entry.engines = enginesFor(io, allocator, entry.path, model_type, mlx_gguf).bits.mask;
-    var set: Engines = .{ .bits = .{ .mask = @intCast(entry.engines.?) } };
-    if (entry.engine) |eng| if (eng.kind == .splash) set.insert(.splash);
+/// The facts of one registry entry: its engines as `refreshStubs` last answered them (`LoadedModel.engines`, none before
+/// that: the probes read headers), and the one it runs on. Registry mutex held.
+pub fn forEntry(allocator: std.mem.Allocator, io: std.Io, entry: anytype, model_type: []const u8, chat_ctx: ?u64) ![]u8 {
+    var set: Engines = .{ .bits = .{ .mask = @intCast(entry.engines orelse 0) } };
+    if (entry.state == .ready) if (liveEngine(entry)) |live| set.insert(live);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try write(allocator, &out, chat_ctx, modalityName(io, entry.path, model_type), set, outside.servingName(io, entry.path), stub_cache.peek(io, entry.path).expert_bank, entry.splash_offer);
     return out.toOwnedSlice(allocator);
+}
+
+fn liveEngine(entry: anytype) ?Engine {
+    return switch ((entry.engine orelse return .mlx).kind) {
+        .splash => .splash,
+        .llama => .llama,
+        .ane => .ane,
+        .mlx => .mlx,
+        .sushi, .plugin => null, // no pin names these
+    };
 }
 
 // ── tests ──
@@ -162,10 +165,10 @@ test "enginesFor: a safetensors pack runs on MLX; an unreadable GGUF path is cla
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
     // A media pack never probes the Neural Engine.
-    try t.expect(enginesFor(io, t.allocator, dir, "flux2", false).eql(Engines.initOne(.mlx)));
+    try t.expect(enginesFor(io, t.allocator, "", dir, "flux2", false, false, null).eql(Engines.initOne(.mlx)));
     try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = "not a gguf" });
     const gguf = try std.fs.path.join(t.allocator, &.{ dir, "m.gguf" });
     defer t.allocator.free(gguf);
-    try t.expect(enginesFor(io, t.allocator, gguf, "gguf", false).eql(Engines.empty));
-    try t.expect(enginesFor(io, t.allocator, gguf, "gguf", true).eql(Engines.initOne(.mlx)));
+    try t.expect(enginesFor(io, t.allocator, "", gguf, "gguf", true, false, null).eql(Engines.empty));
+    try t.expect(enginesFor(io, t.allocator, "", gguf, "gguf", true, true, null).eql(Engines.initOne(.mlx)));
 }
