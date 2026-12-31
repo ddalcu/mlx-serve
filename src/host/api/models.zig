@@ -59,6 +59,15 @@ const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking
 const generation = @import("generation_settings.zig");
 const sampling = @import("sampling.zig");
 
+/// True when a loaded MLX entry (`engine == null`) was opened from a GGUF
+/// (`--mlx-gguf`). Most GGUF loaders set `quant_mode == .gguf`, while Qwen4
+/// GGUF repacks into affine weights (`quant_mode == .affine`) and is still a
+/// GGUF by path / arch hint.
+fn isLoadedMlxGguf(engine: ?EngineKind, quant_mode: model_mod.QuantMode, path: []const u8, arch_hint: []const u8, launch_mlx_gguf: bool) bool {
+    if (engine != null) return false;
+    return launch_mlx_gguf or quant_mode == .gguf or std.mem.endsWith(u8, path, ".gguf") or std.mem.eql(u8, arch_hint, "gguf");
+}
+
 /// Which backend serves this entry — surfaced as `meta.engine` in /v1/models
 /// so the app's engine-aware Settings UI never has to INFER it from
 /// `architecture`. "gguf" = an unloaded GGUF stub (llama.cpp unless
@@ -328,7 +337,9 @@ pub fn renderModelEntry(
         // registry's arch hint (the pack's real model_type), never the stub
         // config's modality marker ("flux2" for every image backend).
         const arch_label: []const u8 = if (entry.arch_hint.len > 0) entry.arch_hint else config.model_type;
-        const facts = try row_facts.forEntry(allocator, io, entry, arch_label, if (has_chat) ctx_len else null, config.quant_mode == .gguf);
+        const loaded_engine = entry.engineKind();
+        const is_mlx_gguf = isLoadedMlxGguf(loaded_engine, config.quant_mode, entry.path, entry.arch_hint, entry.launch_mlx_gguf);
+        const facts = try row_facts.forEntry(allocator, io, entry, arch_label, if (has_chat) ctx_len else null, is_mlx_gguf);
         defer allocator.free(facts);
         const served_id: []const u8 = id_override orelse (if (entry.id.len > 0) entry.id else config.model_type);
         const model_id_json = try jsonEscape(allocator, served_id);
@@ -393,7 +404,7 @@ pub fn renderModelEntry(
             speech_part,
             facts,
             arch_label,
-            modelEngineName(if (entry.engine) |e| e.kind else null, entry.config != null and entry.config.?.quant_mode == .gguf, entry.path, entry.arch_hint),
+            modelEngineName(loaded_engine, is_mlx_gguf, entry.path, entry.arch_hint),
             config.vocab_size,
             config.hidden_size,
             config.num_hidden_layers,
@@ -1963,6 +1974,40 @@ test "modelEngineName: native dsv4 reports mlx, embedded engines report themselv
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/x.gguf", ""));
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/dir", "gguf"));
     try testing.expectEqualStrings("mlx", modelEngineName(null, false, "/m/gemma-4-12b", "gemma4"));
+}
+
+test "isLoadedMlxGguf: a ready external folder retains its launch route without changing architecture" {
+    const a = testing.allocator;
+    var config = model_mod.ModelConfig{ .model_type = "qwen4_exp", .quant_mode = .affine };
+    var chat = chat_mod.ChatConfig{ .chat_template = "t", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var entry = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "pack", .state = .ready, .config = &config, .chat_config = &chat, .refcount = std.atomic.Value(u32).init(0) });
+    entry.mlx_gguf_claim = true; // A capability probe alone is not the launch route.
+    for ([_]bool{ false, true }) |launched| {
+        entry.launch_mlx_gguf = launched;
+        const row = try renderModelEntry(a, testing.io, &entry, null);
+        defer a.free(row);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+        defer parsed.deinit();
+        const meta = parsed.value.object.get("meta").?.object;
+        try testing.expectEqualStrings(if (launched) "mlx-gguf" else "mlx", meta.get("engine").?.string);
+        try testing.expectEqualStrings("qwen4_exp", meta.get("architecture").?.string);
+    }
+}
+
+test "isLoadedMlxGguf: affine-repacked GGUF (qwen4_exp) on MLX still reports mlx-gguf" {
+    // Loaded on MLX with quant_mode == .affine (e.g. Qwen4 GGUF).
+    try testing.expect(isLoadedMlxGguf(null, .affine, "/m/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf", "gguf", false));
+    try testing.expect(isLoadedMlxGguf(null, .affine, "/m/Qwen4-35B-A3B-GGUF", "gguf", false));
+    try testing.expectEqualStrings(
+        "mlx-gguf",
+        modelEngineName(null, isLoadedMlxGguf(null, .affine, "/m/Qwen4-35B-A3B-UD-Q8_K_XL.gguf", "gguf", false), "/m/Qwen4-35B-A3B-UD-Q8_K_XL.gguf", "gguf"),
+    );
+    // A forced llama reload takes precedence over the original MLX launch.
+    try testing.expect(!isLoadedMlxGguf(.llama, .affine, "/m/pack", "", true));
+    // Loaded on llama.cpp: never mlx-gguf.
+    try testing.expect(!isLoadedMlxGguf(.llama, .affine, "/m/Qwen4-35B-A3B-UD-Q8_K_XL.gguf", "gguf", false));
+    // Native MLX safetensors dir: never mlx-gguf.
+    try testing.expect(!isLoadedMlxGguf(null, .affine, "/m/Qwen3.8-27B-MLX-Serve-6bit", "qwen3_5", false));
 }
 
 test "supported_parameters: a loaded chat row lists tools and, when it thinks, reasoning_effort; an encoder row omits it" {

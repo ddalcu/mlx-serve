@@ -223,6 +223,27 @@ struct TrayModelPicker: View, Equatable {
     }
 }
 
+struct EngineBadge: View {
+    let text: String
+
+    var body: some View {
+        let tint: Color = switch ModelInfo.engineBadgeTone(for: text) {
+        case .purple: .purple
+        case .cyan: .cyan
+        case .orange: .orange
+        case .neutral: .secondary
+        }
+        Text(verbatim: text)
+            .font(.app(.caption2).weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(tint.opacity(0.15))
+            .clipShape(Capsule())
+            .fixedSize()
+    }
+}
+
 struct StatusMenuView: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var server: ServerManager
@@ -735,19 +756,7 @@ struct StatusMenuView: View {
                         .background(.quaternary)
                         .clipShape(Capsule())
                 }
-                let engineTint: Color = switch info.engineBadgeTone {
-                case .purple: .purple
-                case .cyan: .cyan
-                case .orange: .orange
-                case .neutral: .secondary
-                }
-                Text(verbatim: info.engineBadge)
-                    .font(.app(.caption2).weight(.semibold))
-                    .foregroundStyle(engineTint)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(engineTint.opacity(0.15))
-                    .clipShape(Capsule())
+                EngineBadge(text: info.engineBadge)
                     .help("Engine serving this model")
                 if let kv = info.kvBadge {
                     Text(kv)

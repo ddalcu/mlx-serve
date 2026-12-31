@@ -548,11 +548,7 @@ final class ServerOptionsTests: XCTestCase {
     // MARK: - Engine inference
 
     func testEngineFromArchitecture() {
-        // The Settings UI hides MLX-only sections when engine != .mlx and
-        // surfaces the GGUF section when engine == .llama. The PRIMARY
-        // discriminator is `meta.engine` as the server reports it; the
-        // `architecture` inference below is the legacy fallback for servers
-        // that pre-date the field.
+        // Older servers omit meta.engine, so GGUF falls back to the architecture.
         var info = ModelInfo(name: "x", quantBits: 4, layers: 0,
                              hiddenSize: 0, vocabSize: 0,
                              contextLength: 0, modelMaxTokens: 0,
@@ -572,6 +568,17 @@ final class ServerOptionsTests: XCTestCase {
         XCTAssertEqual(info.engine, .mlxGguf)
         XCTAssertTrue(info.engine.isMlxPath)
         XCTAssertFalse(ServerEngine.llama.isMlxPath)
+    }
+
+    func testConcurrencyLabelMatchesWhatTheAppLaunches() {
+        var options = ServerOptions()
+        XCTAssertNil(options.concurrentRequestLimit)
+        XCTAssertFalse(options.toCLIArgs().contains("--max-concurrent"))
+        for limit in [2, 64] {
+            options.maxConcurrent = limit
+            XCTAssertEqual(options.concurrentRequestLimit, limit)
+            XCTAssertTrue(contains(options.toCLIArgs(), flag: "--max-concurrent", value: String(limit)))
+        }
     }
 
     func testEngineFromServerReport() {
