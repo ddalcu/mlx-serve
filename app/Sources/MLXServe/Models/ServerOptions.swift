@@ -199,9 +199,10 @@ struct ServerOptions: Codable, Equatable {
     static let aneSlotsRange = 1...4
 
     // Performance (server-launch flags)
-    /// Sizes the queue and limits admission during prefill. Decode batches independently.
+    /// The stored minimum omits the launch flag. Splash then uses the full host queue.
     var maxConcurrent: Int = 1
     static let concurrentRequestRange = 1...64
+    var concurrentRequestLimit: Int? { maxConcurrent > 1 ? maxConcurrent : nil }
     /// `--no-batched-decode` when false: decode one request at a time per model.
     var batchedDecode: Bool = true
     /// KV-cache quantization scheme. `off` = dense bf16. `int4` / `int8` apply
@@ -862,8 +863,8 @@ struct ServerOptions: Codable, Equatable {
         }
         // Performance: only emit non-default flags so the CLI tail stays
         // readable in log lines and `ps`. Server defaults are 1 / off / auto.
-        if maxConcurrent > 1 {
-            args += ["--max-concurrent", "\(maxConcurrent)"]
+        if let concurrentRequestLimit {
+            args += ["--max-concurrent", String(concurrentRequestLimit)]
         }
         if !batchedDecode {
             args += ["--no-batched-decode"]
@@ -1258,6 +1259,8 @@ struct ServerOptionField {
     /// What turning the setting on costs in memory and disk, shown under the
     /// explainer and emphasized while the setting is on.
     var cost: String? = nil
+    /// No badge for settings shared across engines.
+    var engines: [ServerEngine] = []
 }
 
 extension ServerOptions {
@@ -1377,30 +1380,36 @@ extension ServerOptions {
             title: "Neural Engine prefill boost",
             explainer: "Read long prompts faster with the Neural Engine (little gain on M5 Macs); the server declines if this Mac can't fit it.",
             needsRestart: true,
-            cost: "Memory: about 1 GB more for a small model, up to 11 GB for a 27B. Disk: roughly as much again for its compiled copy."),
+            cost: "Memory: about 1 GB more for a small model, up to 11 GB for a 27B. Disk: roughly as much again for its compiled copy.",
+            engines: ServerEngine.mlxPaths),
         "aneImage": .init(
             title: "Neural Engine image boost",
             explainer: "Generate images faster with the Neural Engine; off by default, and the server declines if this Mac can't fit it.",
             needsRestart: true,
-            cost: "Memory: 5–7 GB more while Krea is loaded, plus up to 4 GB during the one-time build. Disk: 3.5–6.6 GB once; every image size shares it."),
+            cost: "Memory: 5–7 GB more while Krea is loaded, plus up to 4 GB during the one-time build. Disk: 3.5–6.6 GB once; every image size shares it.",
+            engines: [.mlx]),
         "aneVideo": .init(
             title: "Neural Engine video boost",
             explainer: "Generate videos faster with the Neural Engine; off by default, and the server declines if this Mac can't fit it.",
             needsRestart: true,
-            cost: "Memory: 7–10 GB more while MiniMax-H3 is loaded, plus up to 3.6 GB while it builds, on every request. Disk: 5–9 GB once; every resolution and frame count shares it."),
+            cost: "Memory: 7–10 GB more while MiniMax-H3 is loaded, plus up to 3.6 GB while it builds, on every request. Disk: 5–9 GB once; every resolution and frame count shares it.",
+            engines: [.mlx]),
         "aneAudio": .init(
             title: "Neural Engine music boost",
             explainer: "Generate music faster with the Neural Engine; off by default, and the server declines if this Mac can't fit it.",
             needsRestart: true,
-            cost: "Memory: 1.5–2 GB more while ACE-Step is loaded, plus up to 2.5 GB during the one-time build. Disk: 1–2 GB once; every song length shares it."),
+            cost: "Memory: 1.5–2 GB more while ACE-Step is loaded, plus up to 2.5 GB during the one-time build. Disk: 1–2 GB once; every song length shares it.",
+            engines: [.mlx]),
         "w8a8": .init(
             title: "Neural Accelerator int8 (M5)",
             explainer: "Faster images and video on M5 Macs, slightly lossy; off uses less memory with 4-bit models.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: [.mlx]),
         "aneSlots": .init(
             title: "Neural Engine requests at once",
             explainer: "How many requests a model on the Neural Engine answers together; they share its speed, and each adds its own memory.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: [.ane]),
         "enablePLD": .init(
             title: "Enable PLD (recommended)",
             explainer: "Speeds up replies that repeat text from the conversation, like code edits.",
@@ -1415,45 +1424,55 @@ extension ServerOptions {
             needsRestart: true),
         "maxConcurrent": .init(
             title: "Concurrent requests",
-            explainer: "Larger values let more requests queue and more short prompts start during a long prompt. Even at 1, replies can be generated together.",
-            needsRestart: true),
+            explainer: "On MLX, this controls queue size and how many requests can start during a long prompt (default 1). Splash runs up to this many requests at once (default 33, maximum 64).",
+            needsRestart: true,
+            engines: ServerEngine.mlxPaths + [.splash]),
         "batchedDecode": .init(
             title: "Batched decode",
             explainer: "Generate replies for simultaneous requests together; turn off to answer one at a time for deterministic greedy output and full single-request speculative speed.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: ServerEngine.mlxPaths),
         "decodeAttnQuant": .init(
             title: "Fast decode for bf16-attention models (recommended)",
             explainer: "Faster replies on models with unquantized attention, with slightly different wording.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: ServerEngine.mlxPaths),
         "kvQuant": .init(
             title: "KV cache quantization",
             explainer: "Uses less memory for long chats but replies about 10% slower, so leave it off if you have plenty of memory.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: ServerEngine.mlxPaths),
         "hotPrefixCacheEnabled": .init(
             title: "Hot prefix cache",
             explainer: "Keep recent conversations in memory so follow-ups start faster.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: ServerEngine.mlxPaths),
         "prefixCacheEntries": .init(
             title: "Prefix cache entries",
             explainer: "Maximum number of saved prefixes. The memory cap can limit how many fit.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: ServerEngine.mlxPaths),
         "prefixCacheMem": .init(
             title: "Prefix cache memory cap",
             explainer: "The most memory the conversation cache may use; leave blank to choose automatically.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: ServerEngine.mlxPaths),
         "pleGather": .init(
             title: "N-gram table (PLE)",
             explainer: "For Qwen3.8-Flash-Next and Qwen4 models with an n-gram table. Auto uses the GPU when there’s room for the table and a long context. GPU prioritizes the table when it fits. Host reads rows on demand.",
             needsRestart: true,
-            cost: "GPU keeps the entire table in memory. Its size depends on the model."),
+            cost: "GPU keeps the entire table in memory. Its size depends on the model.",
+            engines: ServerEngine.mlxPaths),
         "enablePrefixCacheDisk": .init(
             title: "SSD prefix cache",
             explainer: "Save conversations to disk so they pick up quickly after a restart.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: ServerEngine.mlxPaths),
         "prefixCacheDisk": .init(
             title: "SSD cache size",
             explainer: "The most disk space the SSD cache may use.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: ServerEngine.mlxPaths),
         "maxResidentMemGB": .init(
             title: "Model memory cap",
             explainer: "The most memory loaded models may use before one is unloaded.",
@@ -1477,31 +1496,38 @@ extension ServerOptions {
         "enableSplash": .init(
             title: "Use Splash engine (Metal 4 + DFlash2)",
             explainer: "Serve supported models (Qwen4, Qwen3.8, Qwen3.6, Muse Glimmer, Inkling, Flint) on Splash on M3+ Macs with macOS 26.4+. Turn off and Automatic models use MLX instead.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: [.splash]),
         "mlxGguf": .init(
             title: "Serve GGUF files on MLX (experimental)",
             explainer: "Run supported .gguf files on the MLX engine instead of llama.cpp (experimental).",
-            needsRestart: true),
+            needsRestart: true,
+            engines: [.mlxGguf]),
         "llamaKvQuant": .init(
             title: "KV cache quantization",
             explainer: "Uses less memory for llama.cpp models but replies slower, so leave it off if you have plenty of memory.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: [.llama]),
         "llamaCacheEntries": .init(
             title: "Parallel sequences",
             explainer: "How many requests llama.cpp answers at once, each with its own memory.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: [.llama]),
         "llamaMtpDrafts": .init(
             title: "MTP draft tokens",
             explainer: "How many tokens to guess ahead for GGUF models with an MTP head; 0 turns it off.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: [.llama]),
         "llamaUbatch": .init(
             title: "Prefill batch size",
             explainer: "How much of a prompt llama.cpp reads at a time; larger is faster but uses more memory.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: [.llama]),
         "prefillChunk": .init(
             title: "Prefill chunk",
             explainer: "How many prompt tokens MLX reads at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts.",
-            needsRestart: true),
+            needsRestart: true,
+            engines: ServerEngine.mlxPaths),
         "tokenizeCacheEntries": .init(
             title: "Tokenize cache entries",
             explainer: "Remember recent prompts so repeats start faster; 0 turns it off.",
