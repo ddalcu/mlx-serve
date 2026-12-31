@@ -63,6 +63,28 @@ final class TaskSchedulerHelpersTests: XCTestCase {
         XCTAssertNil(TaskScheduler.fullLastAssistantText([ChatMessage(role: .user, content: "hi")]))
     }
 
+    // MARK: - Run outcome
+
+    func testRunEndingOnAnErrorFailsAndARecoveredOneCompletes() {
+        var failure = ChatMessage(role: .assistant, content: "")
+        failure.errorNotice = ChatErrorNotice(kind: .generic, message: "HTTP 500: boom")
+        let goal = ChatMessage(role: .user, content: "go")
+
+        let failed = TaskScheduler.outcome(of: [goal, failure])
+        XCTAssertEqual(failed.status, .failed)
+        XCTAssertEqual(failed.summary, "HTTP 500: boom")
+
+        let recovered = TaskScheduler.outcome(of: [goal, failure, ChatMessage(role: .assistant, content: "done")])
+        XCTAssertEqual(recovered.status, .completed)
+        XCTAssertEqual(recovered.summary, "done")
+    }
+
+    func testRunWithNoOutputAtAllFails() {
+        let empty = TaskScheduler.outcome(of: [])
+        XCTAssertEqual(empty.status, .failed)
+        XCTAssertEqual(empty.summary, "Run produced no output.")
+    }
+
     // MARK: - Stale-run reconciliation (startup heal)
 
     func testReconcileStaleRunsFailsOrphanedRunningRuns() {

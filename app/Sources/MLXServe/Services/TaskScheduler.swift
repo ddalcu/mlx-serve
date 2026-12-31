@@ -466,10 +466,19 @@ final class TaskScheduler: ObservableObject {
 
         saveTranscript(taskId: task.id, runId: run.id, messages: messages)
         appState.chatSessions.removeAll { $0.id == sessionId }
-        run.status = messages.isEmpty ? .failed : .completed
+        (run.status, run.summary) = Self.outcome(of: messages)
         run.finishedAt = Date()
-        run.summary = Self.lastAssistantText(messages) ?? (run.status == .failed ? "Run produced no output." : nil)
         finalize(run, taskId: task.id)
+    }
+
+    /// How a run that ran to its end went. A failure is judged by the last row only,
+    /// so a run that recovered from an earlier error still completed.
+    nonisolated static func outcome(of messages: [ChatMessage]) -> (status: RunStatus, summary: String?) {
+        guard let last = messages.last else { return (.failed, "Run produced no output.") }
+        if last.errorNotice != nil || last.isLegacyFailure {
+            return (.failed, String((last.errorNotice?.message ?? last.content).prefix(280)))
+        }
+        return (.completed, lastAssistantText(messages))
     }
 
     /// The headless approval gate: auto-decide per the task's autonomy, and on

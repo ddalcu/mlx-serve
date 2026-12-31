@@ -460,7 +460,7 @@ final class TelegramBridge: ObservableObject {
         let full = TaskScheduler.fullLastAssistantText(
             appState.taskScheduler.transcript(taskId: task.id, runId: run.id))
         let text = Self.taskResultText(title: task.title, completed: run.status == .completed,
-                                       body: full ?? run.summary)
+                                       body: run.status == .failed ? run.summary : full ?? run.summary)
         Task { [weak self] in
             guard let self else { return }
             for chunk in TelegramAPI.splitForTelegram(text) {
