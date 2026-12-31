@@ -2049,6 +2049,7 @@ pub fn main(init: std.process.Init) !void {
         else
             try registry.registerStub(model_id, model_dir, null);
         try registry.setDefault(entry.id);
+        entry.launch_mlx_gguf = mlx_gguf_path != null;
         entry.keep_resident = keep_resident; // before serve: no other thread reads the entry yet
 
         // Ownership-transfer defer: registry takes ownership of

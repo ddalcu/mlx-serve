@@ -264,6 +264,8 @@ pub const LoadedModel = struct {
     /// Whether src/sdk/quant/gguf would claim this (unloaded) entry; answered
     /// once, on the first `/v1/models` render.
     mlx_gguf_claim: ?bool = null,
+    /// The startup MLX route for --model, including a GGUF folder registered outside discovery.
+    launch_mlx_gguf: bool = false,
     /// The served context (`served_context.zig`, its one writer): decided at load, kept across eviction so a reload
     /// under the same key serves the same number.
     served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
