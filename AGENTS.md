@@ -42,7 +42,7 @@ Two seams: the ENGINE interface (`abi/engine.zig`, host ↔ an engine, per reque
 
 `build.zig` lists the steps and `build/` holds each graph; `build/plugins.zig` scans `src/plugins/*/plugin.zig` into the registry and refuses a `config.zig` that reaches MLX. `*_unit.zig` / `exe.zig` are the `-Dunits` roots.
 
-**Which plugin serves a model**: `config.json`'s `model_type` goes to the first plugin whose `config.zig` claims it; each plugin's `AGENTS.md` opens with what it owns. A `*.gguf` goes to llama.cpp and wins over a stray config.json; with `--mlx-gguf` (experimental) one that `sdk/quant/gguf/claim.zig` accepts runs on the matching plugin. Media packs are claimed the same way (`MediaTable.claims`; configless ones in `sdk/media/pack_claims.zig`).
+**Which plugin serves a model**: `config.json`'s `model_type` goes to the first plugin whose `config.zig` claims it; each plugin's `AGENTS.md` opens with what it owns. A `*.gguf` goes to llama.cpp (a Muse-Glimmer 1.5 or NemoChonk Nano with its draft to Splash, `served.splashPick`) and wins over a stray config.json; with `--mlx-gguf` (experimental) one that `sdk/quant/gguf/claim.zig` accepts runs on the matching plugin. Media packs are claimed the same way (`MediaTable.claims`; configless ones in `sdk/media/pack_claims.zig`).
 
 Generation defaults for omitted fields: body > model `generation_defaults` > `~/.mlx-serve/generation-settings.json` > launch flags > model `generation_config.json` > hardcoded (1.0/1.0/off); a rule with `ignore_client` outranks the body. A missing generation_config shows as wild sampling.
 

@@ -8,6 +8,8 @@ const log = @import("../../sdk/util/log.zig");
 const model_registry_mod = @import("../registry/registry.zig");
 const model_discovery = @import("../registry/discovery.zig");
 const stubMeta = @import("../registry/stub_cache.zig").stubMeta;
+const served_stub = @import("../registry/served_stub.zig");
+const refreshStubs = @import("models.zig").refreshStubs;
 const stubServesEmbeddings = @import("../registry/stub_cache.zig").servesEmbeddings;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -138,8 +140,7 @@ fn ollamaTagEntryOf(io: std.Io, e: *LoadedModel) ollama_mod.TagEntry {
     const family: []const u8 = if (ready and e.config != null) e.config.?.model_type else (if (e.arch_hint.len > 0) e.arch_hint else "unknown");
     // arch_hint "gguf" covers unloaded discovery stubs whose PATH is a
     // directory of .gguf files (issue #59) — no engine yet, no .gguf suffix.
-    const is_gguf = e.servesGguf() or
-        std.mem.endsWith(u8, e.path, ".gguf") or std.mem.eql(u8, e.arch_hint, "gguf");
+    const is_gguf = e.servesGguf() or e.isGguf();
     var modified_ms: i64 = 0;
     // config.json mtime; .gguf entries fall back to 0 (epoch) rather than
     // paying a parent-dir walk. Guard the absolute-path precondition —
@@ -260,7 +261,8 @@ fn findShowEntry(registry: *ModelRegistry, requested: []const u8) ?*LoadedModel 
 }
 
 /// The `/api/show` body for `requested`, or null when no entry answers to it.
-fn showJson(io: std.Io, allocator: std.mem.Allocator, registry: *ModelRegistry, requested: []const u8) !?[]u8 {
+pub fn showJson(io: std.Io, allocator: std.mem.Allocator, registry: *ModelRegistry, requested: []const u8) !?[]u8 {
+    try refreshStubs(allocator, io, registry); // whether an unloaded GGUF takes images
     // A model never loaded holds no template: its files give it (no weights), read off the registry lock.
     const path: ?[]u8 = blk: {
         registry.mutex.lockUncancelable(io);
@@ -280,6 +282,7 @@ fn showJson(io: std.Io, allocator: std.mem.Allocator, registry: *ModelRegistry, 
     const e_ready = e.state != .loading;
     const template: []const u8 = if (e_ready and e.chat_config != null) e.chat_config.?.chat_template else if (on_disk) |c| c.chat_template else "";
     // An entry that is not resident has no live template or tower; its files still say what it can do.
+    const row = if (e.state != .ready) served_stub.peek(io, e.path) else null;
     const sm: model_discovery.StubMeta = if (e.state != .ready) stubMeta(io, allocator, e.path) else .{};
     // An embedding model never chats, as on `/v1/models`: a decoder embedder ships a chat template too.
     const has_embedding = if (e_ready and e.config != null) e.config.?.hasEmbeddingCapability() else stubServesEmbeddings(sm, e.path, e.arch_hint);
@@ -290,7 +293,7 @@ fn showJson(io: std.Io, allocator: std.mem.Allocator, registry: *ModelRegistry, 
         .template = template,
         .has_chat = has_chat,
         .has_tools = has_chat,
-        .has_vision = mlx_engine.facts(e).images or sm.has_vision,
+        .has_vision = mlx_engine.facts(e).images or sm.has_vision or (row != null and row.?.vision),
         .has_thinking = has_chat and (model_discovery.templateSupportsThinking(template) or sm.has_thinking),
         .has_embedding = has_embedding,
     });

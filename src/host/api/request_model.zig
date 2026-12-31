@@ -65,7 +65,13 @@ pub fn resolveRequestModelId(registry: *ModelRegistry, aliases: *model_settings_
     }
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     for ([_][]const u8{ id, untagged }) |n| {
-        if (aliases.pathForAlias(registry.io, n, &buf)) |p| if (registry.peekByPath(p)) |e| return .{ .id = e.id };
+        const p = aliases.pathForAlias(registry.io, n, &buf) orelse continue;
+        // The `--model` entry that lists the alias, before another folder holding the same file.
+        if (registry.peekLaunched(p)) |e| {
+            var listed: [128]u8 = undefined;
+            if (aliases.aliasForPath(registry.io, e.settingsNames(), &listed)) |l| if (std.mem.eql(u8, l, n)) return .{ .id = e.id };
+        }
+        if (registry.peekByPath(p)) |e| return .{ .id = e.id };
     }
     if (ollama) if (ollamaResolveRegistryId(registry.io, registry, id)) |r| return .{ .id = r };
     return .unknown_name;
@@ -90,7 +96,7 @@ pub fn glpOffered(io: std.Io, aliases: *model_settings_mod.Cache, entry: *const 
     const origin = glp.armedOrigin(entry.path);
     if (origin == .launch) return true;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = aliases.glpPathFor(io, .{ .path = entry.path, .real = entry.real_path }, &buf) orelse return false;
+    const path = aliases.glpPathFor(io, entry.settingsNames(), &buf) orelse return false;
     if (entry.state == .ready) return origin != null;
     std.Io.Dir.cwd().access(io, path, .{}) catch return false;
     return true;

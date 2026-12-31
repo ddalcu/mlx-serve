@@ -48,8 +48,9 @@ struct GgufQuant: Identifiable, Equatable, Hashable {
     /// shards fold into one entry (primary = the lowest-numbered shard, i.e.
     /// `-00001`); a non-split quant becomes a group of one with an empty
     /// `shards`. Result sorted by primary path so ordering is filesystem-stable.
-    static func groupQuants(_ paths: [String]) -> [GgufQuant] {
-        let supported = paths.filter { DownloadManager.isSupportedGguf($0) }
+    /// `checked`: the paths are files on disk that passed `isSupportedGguf(atPath:)`, which knows more than a name.
+    static func groupQuants(_ paths: [String], checked: Bool = false) -> [GgufQuant] {
+        let supported = checked ? paths : paths.filter { DownloadManager.isSupportedGguf($0) }
         var groups: [String: [String]] = [:]
         for p in supported {
             groups[shardGroupKey(p), default: []].append(p)
@@ -57,9 +58,6 @@ struct GgufQuant: Identifiable, Equatable, Hashable {
         let quants = groups.values.compactMap { shardPaths -> GgufQuant? in
             let sorted = shardPaths.sorted()
             guard let primary = sorted.first else { return nil }
-            // Sidecar primaries are already filtered above, but never let one
-            // through as a quant even if a future filename slips the filter.
-            guard DownloadManager.isSupportedGguf(primary) else { return nil }
             let split = shardCount(forName: primary) != nil
             return GgufQuant(
                 filename: primary,
@@ -254,7 +252,7 @@ enum GgufQuantMenuModel {
     /// server can load, and hiding it would strand it with no way to select
     /// or delete it.
     static func build(remote: [String], onDisk: [String]) -> Menu {
-        let onDiskComplete = GgufQuant.groupQuants(onDisk).filter { $0.isComplete }
+        let onDiskComplete = GgufQuant.groupQuants(onDisk, checked: true).filter { $0.isComplete }
         let haveComplete = Set(onDiskComplete.map(\.filename))
 
         let available = GgufQuant.groupQuants(remote)

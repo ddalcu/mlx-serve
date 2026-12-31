@@ -99,6 +99,74 @@ final class GgufQuantTests: XCTestCase {
         XCTAssertEqual(DownloadManager.downloadedGgufFiles(rootDir: tempRoot, repoId: "nobody/missing"), [])
     }
 
+    /// A GGUF header with these tensors, padded past the 1 MB stub floor.
+    private func gguf(_ tensors: [String], arch: String = "qwen35moe") -> Data {
+        var d = Data("GGUF".utf8)
+        func num<T: FixedWidthInteger>(_ v: T) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        func str(_ s: String) { num(UInt64(s.utf8.count)); d.append(contentsOf: s.utf8) }
+        num(UInt32(3)); num(UInt64(tensors.count)); num(UInt64(3))
+        str("general.architecture"); num(UInt32(8)); str(arch)
+        str("\(arch).nextn_predict_layers"); num(UInt32(4)); num(UInt32(1))
+        str("tokenizer.ggml.tokens"); num(UInt32(9)); num(UInt32(8)); num(UInt64(2)); str("a"); str("b")
+        for t in tensors { str(t); num(UInt32(2)); num(UInt64(8)); num(UInt64(8)); num(UInt32(0)); num(UInt64(0)) }
+        d.append(Data(count: 1_500_000))
+        return d
+    }
+
+    /// `-mtp-` names a whole model with its MTP head inside as well as a head alone: the tensors tell which.
+    func testMtpNamedGgufIsToldByItsTensors() throws {
+        let model = ["token_embd.weight", "blk.0.attn_q.weight", "blk.48.nextn.eh_proj.weight"]
+        let head = ["token_embd.weight", "blk.48.attn_q.weight", "blk.48.nextn.eh_proj.weight"]
+        let dir = try makeGgufRepo("org/mtp", files: [])
+        let files: [(String, Data, Bool)] = [
+            ("Q-35B-MTP-Q4_K_M.gguf", gguf(model), true),
+            ("RVN-IQ3_M-mtp.gguf", gguf(model), true),
+            ("DeepSeek-V4-Flash-MTP-IQ2.gguf", gguf(model), true),
+            ("Q-35B-MTP-Q8_0.gguf", gguf(head), false),
+            ("Q-35B-mtp.gguf", gguf(head), false),
+            ("Q-renumbered-mtp.gguf", gguf(["blk.0.attn_q.weight", "blk.0.nextn.eh_proj.weight"]), false),
+            ("DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf", gguf(["mtp.0.attn_q_a.weight"]), false),
+            ("G-4-31B-MTP-Q8_0.gguf", gguf(model, arch: "gemma4-assistant"), false),
+            ("mtp-Q-35B-Q4_K_M.gguf", gguf(model), false),
+            ("mtp.gguf", gguf(model), false),
+            ("mtp_nemochonk.gguf", gguf(model), false),
+            ("Q-cut-mtp.gguf", gguf(model).prefix(100), false),
+        ]
+        for (name, data, _) in files {
+            try data.write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
+        }
+        let want = files.filter { $0.2 }.map { $0.0 }.sorted()
+        XCTAssertEqual(DownloadManager.ggufQuantFiles(inDir: dir), want)
+        let models = DownloadManager.makeLocalModels(atDir: dir, displayName: "mtp", idKey: "mtp", source: .mlxServe)
+        XCTAssertEqual(models.map { ($0.path as NSString).lastPathComponent }.sorted(), want)
+    }
+
+    /// Block 0 in any shard makes a model, a head's mark in any shard a head; the first shard may hold no tensor.
+    func testMtpNamedSplitSetIsToldByAllItsShards() throws {
+        let block = ["blk.0.attn_q.weight"], mark = ["blk.0.nextn.eh_proj.weight"]
+        let late = ["blk.48.attn_q.weight", "blk.48.nextn.eh_proj.weight"]
+        // `listed`: the parts on disk are a quant's.
+        let sets: [(parts: [[String]?], listed: Bool)] = [
+            ([[], ["output.weight"], block], true), ([[], ["output.weight"], late], false),
+            ([block, mark], false), ([mark, block], false), ([block, ["output.weight"], mark], false),
+            ([block, late], true), ([late, block], true),
+            // An interrupted download keeps its row, and is no model yet.
+            ([block, nil], true), ([nil, late], true), ([mark, nil], false),
+        ]
+        for (i, set) in sets.enumerated() {
+            let dir = try makeGgufRepo("org/set\(i)", files: [])
+            for (n, tensors) in set.parts.enumerated() {
+                guard let tensors else { continue }
+                let name = String(format: "Q-MTP-Q4-%05d-of-%05d.gguf", n + 1, set.parts.count)
+                try gguf(tensors).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent(name)))
+            }
+            let files = DownloadManager.ggufQuantFiles(inDir: dir)
+            XCTAssertEqual(files.count, set.listed ? set.parts.compactMap { $0 }.count : 0, "set \(i)")
+            let complete = GgufQuant.groupQuants(files, checked: true).contains { $0.isComplete }
+            XCTAssertEqual(complete, set.listed && !set.parts.contains { $0 == nil }, "set \(i)")
+        }
+    }
+
     /// A GGUF folder can ship non-LLM `.gguf` SIDECARS beside the quants — the
     /// mmproj CLIP projection, and (live, in `~/.mlx-serve/models/qwen3-tts-0.6b`)
     /// a 341 MB speech-tokenizer file. Listing every non-mmproj `.gguf` as a quant

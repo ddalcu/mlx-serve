@@ -6,6 +6,8 @@
 
 - **Splash, a second engine for Apple Silicon.** On M3 and later with macOS 26.4+, Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B and Muse-Glimmer 1.5 run on Splash when their DFlash2 draft is on disk. Qwen4-35B on an M5 Ultra read a 17,000-token prompt about **1.5x faster** and counted out numbers about **1.6x faster** than on MLX; ordinary prose gains far less. Without the draft, on a Mac with the memory for it (64 GB for the recommended Qwen4-35B), the app offers to download it, showing its license, and the server logs the `mlx-serve pull` command and stays on MLX.
 - **Meta's own INT4 Muse Glimmer.** `meta-models/Muse-Glimmer-1.5-30B-INT4` now loads on both the MLX and Splash engines, and the app recommends it for 36 GB and 48 GB Macs.
+- **Muse-Glimmer 1.5 GGUFs on Splash.** With its DFlash2 draft on disk or in `--drafter`, a Muse-Glimmer 1.5 `.gguf` now runs on Splash instead of llama.cpp, which stays the fallback and ignored `--drafter`; `--engine llama` or `--no-splash` keep the old engine.
+- **NemoChonk Nano GGUFs on Splash.** A NemoChonk Nano `.gguf` with its DFlash2 draft now runs on Splash, and takes pictures when its `mmproj` file lies beside it.
 - **New speech.** Phonon and Supertonic 3 voices, a live microphone conversation API, live face, head and body motion from speech, and system-wide dictation in the app. Phonon speaks on the CPU, so 12 listeners cost a running chat about 3% of its speed instead of 14%.
 - **Photo to 3D in seconds** with FLiTo Gaussian splats (research and non-commercial use only).
 - **Share one prompt cache between machines** through Valkey or Redis (trusted networks only), size it per model while the server runs, and partition it with `X-Cache-Group`.
@@ -16,6 +18,8 @@
 
 - **Security:** other websites can no longer use your server, saved provider keys cannot be spent from the network, and unattended agent runs stay inside their working folder. On Linux the server no longer looks for libraries in the folder you start it from.
 - **Qwen4 packs converted with mlx-vlm** that leave the n-gram table unquantized (BF16) now load instead of failing with `EmbeddedPleMissing`.
+- **GGUFs that carry their own MTP head**, with names such as `...-MTP-Q4_K_M.gguf`, are listed and loaded as models instead of being taken for a draft head.
+- **NemoChonk reads numbers as it was trained to**: long numbers are split in threes from the right instead of the left, in MLX packs and GGUFs.
 - **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, a required call (`tool_choice`) to NemoChonk or Mistral no longer arrives with empty arguments, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
 - **Requests sent together** no longer fail or break each other's replies.
 - **`--max-concurrent` now limits Splash too**: with `--max-concurrent 4`, Splash runs 4 requests at once instead of 36; without the flag nothing changes.

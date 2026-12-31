@@ -171,7 +171,33 @@ class DownloadManager: ObservableObject {
         return !isGgufSidecar(filename)
     }
 
-    /// True iff a basename is a non-LLM `.gguf` companion file. Two kinds ship
+    /// `isSupportedGguf` for a file on disk, whose tensors say what a name leaves open (`mtpName`).
+    nonisolated static func isSupportedGguf(atPath path: String) -> Bool {
+        switch mtpName(path) {
+        // A set still missing a shard goes by its name, so an interrupted download keeps its row.
+        case .maybe: return GgufTrunk.isHeld(byFileAt: path) ?? true
+        case .legacy: return GgufTrunk.isHeld(byFileAt: path) ?? false
+        case .head: return false
+        case .no: return isSupportedGguf(path)
+        }
+    }
+
+    /// What a name says of an MTP draft head. `maybe`: `-mtp-` and `-mtp.` also name a whole model that carries its head.
+    /// `legacy`: DeepSeek V4's published head, spelled the same way. Mirrors the Zig `files.mtpName`.
+    enum MtpName { case no, maybe, legacy, head }
+
+    nonisolated static func mtpName(_ filename: String) -> MtpName {
+        let lower = (filename as NSString).lastPathComponent.lowercased()
+        guard lower.hasSuffix(".gguf") else { return .no }
+        // `-DSpark-` is DeepSeek 0731's replacement for its MTP head, `dspark-` Unsloth's V4.1 stage bundle, `mtp-`
+        // llama.cpp's head-only `convert --mtp` export.
+        if lower == "mtp.gguf" || ["mtp-", "mtp_", "dspark-"].contains(where: lower.hasPrefix)
+            || ["-mtp-head.", "-mtp-head-", "-dspark-", "-dspark."].contains(where: lower.contains) { return .head }
+        guard lower.contains("-mtp-") || lower.contains("-mtp.") else { return .no }
+        return lower.hasPrefix("deepseek-v4-") ? .legacy : .maybe
+    }
+
+    /// True iff a basename, all a repo listing has, tells a non-LLM `.gguf` companion file. These ship
     /// today, and NEITHER is loadable as a language model:
     ///
     /// - `mmproj-*.gguf` — the multimodal-projection sidecar (llama.cpp / ollama /
@@ -180,7 +206,7 @@ class DownloadManager: ObservableObject {
     /// - `*tokenizer*.gguf` — audio/speech tokenizers shipped beside a TTS model
     ///   (live: `qwen3-tts-tokenizer-f16.gguf`, 341 MB, sitting next to
     ///   `qwen3-tts-0.6b-f16.gguf`).
-    /// - `*-MTP-*.gguf` — the speculative-decode DRAFT HEAD (llama.cpp
+    /// - `mtp-*.gguf`, DeepSeek's `*-MTP-*.gguf` (`mtpName`) — the speculative-decode DRAFT HEAD (llama.cpp
     ///   convention; live: `DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf` in
     ///   antirez/deepseek-v4-gguf). Not loadable as a chat model — it's a
     ///   dependency of the main quant, downloaded alongside it.
@@ -193,16 +219,8 @@ class DownloadManager: ObservableObject {
     nonisolated static func isGgufSidecar(_ filename: String) -> Bool {
         let lower = (filename as NSString).lastPathComponent.lowercased()
         guard lower.hasSuffix(".gguf") else { return false }
-        // `-MTP-` / `-DSpark-` matched as delimited tokens so a chat quant
-        // whose scheme name merely contains the letters isn't caught. The
-        // DSpark support GGUF (`DeepSeek-V4-Flash-DSpark-support.gguf`) is
-        // 0731's replacement for the legacy MTP draft head — same --mtp slot
-        // server-side, never a servable chat quant.
-        return lower.hasPrefix("mmproj") || lower.contains("tokenizer")
-            || lower.hasPrefix("mtp-") // llama.cpp's head-only `convert --mtp` export
-            || lower.hasPrefix("dspark-") // Unsloth's DeepSeek-V4.1 stage bundle
-            || lower.contains("-mtp-") || lower.contains("-mtp.")
-            || lower.contains("-dspark-") || lower.contains("-dspark.")
+        let mtp = mtpName(lower)
+        return lower.hasPrefix("mmproj") || lower.contains("tokenizer") || mtp == .head || mtp == .legacy
             || lower.hasSuffix("-vision.gguf") // DeepSeek-V4.1's DS4 vision tower beside the set
     }
 
@@ -515,9 +533,9 @@ class DownloadManager: ObservableObject {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return [] }
         return entries
-            .filter { isSupportedGguf($0) }
             .filter { name in
-                resolvedFileSize((dir as NSString).appendingPathComponent(name)) >= 1_000_000
+                let path = (dir as NSString).appendingPathComponent(name)
+                return isSupportedGguf(atPath: path) && resolvedFileSize(path) >= 1_000_000
             }
             .sorted()
     }
@@ -532,8 +550,8 @@ class DownloadManager: ObservableObject {
         guard let en = fm.enumerator(atPath: dir) else { return [] }
         var out: [String] = []
         while let rel = en.nextObject() as? String {
-            guard isSupportedGguf(rel) else { continue }
             let full = (dir as NSString).appendingPathComponent(rel)
+            guard isSupportedGguf(atPath: full) else { continue }
             if resolvedFileSize(full) >= 1_000_000 { out.append(rel) }
         }
         return out.sorted()
@@ -572,7 +590,7 @@ class DownloadManager: ObservableObject {
             partials += names.filter { $0.hasSuffix(".gguf.partial") }.map { (sub as NSString).appendingPathComponent($0) }
         }
         let pending = Set(partials.map { String($0.dropLast(".partial".count)) })
-        return GgufQuant.groupQuants(committed + pending).filter { q in
+        return GgufQuant.groupQuants(committed + pending.filter { isSupportedGguf($0) }, checked: true).filter { q in
             !q.isComplete || q.allFiles.contains { pending.contains($0) }
         }
     }
@@ -595,7 +613,7 @@ class DownloadManager: ObservableObject {
             var eIsDir: ObjCBool = false
             fm.fileExists(atPath: full, isDirectory: &eIsDir)
             if eIsDir.boolValue { return nil }                                   // nested dir ⇒ not a shard folder
-            guard isSupportedGguf(e), GgufQuant.shardCount(forName: e) != nil else { return nil }
+            guard isSupportedGguf(atPath: full), GgufQuant.shardCount(forName: e) != nil else { return nil }
             if resolvedFileSize(full) >= 1_000_000 { shards.append(e) }
         }
         return shards.isEmpty ? nil : shards
@@ -800,7 +818,7 @@ class DownloadManager: ObservableObject {
         // interrupted split download must read as not-ready → resume).
         let quantPaths = Self.ggufQuantPaths(inDir: modelDir)
         if !quantPaths.isEmpty {
-            if GgufQuant.groupQuants(quantPaths).contains(where: { $0.isComplete }) { return true }
+            if GgufQuant.groupQuants(quantPaths, checked: true).contains(where: { $0.isComplete }) { return true }
             // A dir whose only quant is an incomplete split isn't ready; fall
             // through to the safetensors gate (which also fails) → false.
         }
@@ -2151,7 +2169,7 @@ class DownloadManager: ObservableObject {
         let quantPaths = ggufQuantPathsForModelDir(resolved)
         let unfinished = unfinishedGgufQuants(inDir: resolved, committed: quantPaths)
         if !quantPaths.isEmpty || !unfinished.isEmpty {
-            let complete = GgufQuant.groupQuants(quantPaths).filter { q in
+            let complete = GgufQuant.groupQuants(quantPaths, checked: true).filter { q in
                 q.isComplete && !unfinished.contains { $0.filename == q.filename }
             }
             return (complete + unfinished).compactMap { quant -> LocalModel? in

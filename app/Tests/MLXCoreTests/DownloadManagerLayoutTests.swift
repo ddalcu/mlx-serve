@@ -81,6 +81,12 @@ final class DownloadManagerLayoutTests: XCTestCase {
         // llama.cpp's head-only MTP export (`convert --mtp`), e.g. unsloth's MTP/ folder.
         XCTAssertTrue(DownloadManager.isGgufSidecar("mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf"))
         XCTAssertTrue(DownloadManager.isGgufSidecar("MTP/mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf"))
+        XCTAssertTrue(DownloadManager.isGgufSidecar("mtp_nemochonk.gguf"))
+        XCTAssertTrue(DownloadManager.isGgufSidecar("mtp.gguf"))
+        XCTAssertTrue(DownloadManager.isGgufSidecar("Q-35B-mtp-head.gguf"))
+        // A name that a model with its head inside has too: a listing offers it.
+        XCTAssertFalse(DownloadManager.isGgufSidecar("Q-35B-MTP-Q4_K_M.gguf"))
+        XCTAssertFalse(DownloadManager.isGgufSidecar("RVN-IQ3_M-mtp.gguf"))
         XCTAssertTrue(DownloadManager.isGgufSidecar("DeepSeek-V4.1-Flash-1017-Vision.gguf"))
         XCTAssertFalse(DownloadManager.isGgufSidecar("Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf"))
         // Real chat quants stay servable — including names that merely

@@ -33,7 +33,7 @@ pub fn scanLlmGguf(io: std.Io, allocator: std.mem.Allocator, dir: *std.Io.Dir, o
         if (!std.mem.endsWith(u8, entry.name, ".gguf")) continue;
         // Sidecars are never candidates. `saw_mmproj` stays mmproj-specific —
         // it only drives the "this folder holds ONLY a CLIP encoder" error text.
-        if (isGgufSidecarBasename(entry.name)) {
+        if (isGgufSidecar(io, dir.*, entry.name)) {
             if (isMmprojGgufBasename(entry.name)) scan.saw_mmproj = true;
             continue;
         }
@@ -126,6 +126,15 @@ pub fn shardFolderFirst(io: std.Io, dir: std.Io.Dir, buf: []u8) ?[]const u8 {
     return if (count == std.fmt.parseInt(usize, set.tail[4..9], 10) catch return null) f else null;
 }
 
+/// Any part of a set of two or more, `-NNNNN-of-NNNNN.gguf`, where `splitSet` knows the first alone.
+pub fn isShardBasename(basename: []const u8) bool {
+    const tail = "-00000-of-00000.gguf";
+    if (basename.len < tail.len) return false;
+    const end = basename[basename.len - tail.len ..];
+    for (end, tail) |c, t| if (if (t == '0') !std.ascii.isDigit(c) else c != t) return false;
+    return !std.mem.eql(u8, end[10..15], "00001");
+}
+
 /// `<stem>-00001-of-NNNNN.gguf` as (`<stem>-`, `-of-NNNNN.gguf`), null for any other name.
 pub fn splitSet(basename: []const u8) ?struct { stem: []const u8, tail: []const u8 } {
     const tail_len = "-of-00000.gguf".len;
@@ -180,7 +189,7 @@ pub fn isGgufModelPath(io: std.Io, path: []const u8) bool {
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
         if (!std.mem.endsWith(u8, entry.name, ".gguf")) continue;
-        if (isGgufSidecarBasename(entry.name)) continue;
+        if (isGgufSidecar(io, dir, entry.name)) continue;
         const st = dir.statFile(io, entry.name, .{}) catch continue;
         if (st.kind == .file) return true;
     }
@@ -209,12 +218,13 @@ const ShardFolders = struct {
             if (entry.kind != .directory and entry.kind != .sym_link) continue;
             if (entry.name.len == 0 or entry.name[0] == '.') continue;
             var sub = self.dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
-            const first = shardFolderFirst(io, sub, &self.buf) orelse {
+            const first = shardFolderFirst(io, sub, &self.buf);
+            if (first == null or isGgufSidecar(io, sub, first.?)) {
                 sub.close(io);
                 continue;
-            };
+            }
             self.sub = sub;
-            return .{ .name = entry.name, .sub = sub, .first = first };
+            return .{ .name = entry.name, .sub = sub, .first = first.? };
         }
         return null;
     }
@@ -233,6 +243,7 @@ const ShardFolders = struct {
 /// a file, return a dup. Errors:
 ///   error.NoGgufFile         — no .gguf files at all
 ///   error.OnlyMmprojGgufFile — directory (or path) had only mmproj sidecars
+///   error.SidecarGgufFile    — the path is another companion of a model (`isGgufSidecar`)
 ///   error.EmbeddingGgufFile  — only embedding GGUFs (or the path is one)
 ///
 /// Does NOT log on error — the caller decides whether the error is "fatal
@@ -242,6 +253,7 @@ pub fn resolveGgufFile(io: std.Io, allocator: std.mem.Allocator, path: []const u
         if (isMmprojGgufBasename(std.fs.path.basename(path))) {
             return error.OnlyMmprojGgufFile;
         }
+        if (isGgufSidecar(io, std.Io.Dir.cwd(), path)) return error.SidecarGgufFile;
         if (gguf_meta.fileDeclaresPooling(io, std.Io.Dir.cwd(), path)) return error.EmbeddingGgufFile;
         return allocator.dupe(u8, path);
     }
@@ -280,33 +292,86 @@ pub fn isMmprojGgufBasename(basename: []const u8) bool {
 }
 
 /// True if `basename` is a non-LLM `.gguf` COMPANION file rather than a
-/// language-model quant. Two kinds ship today:
+/// language-model quant, as far as a name can tell (`isGgufSidecar` reads the file). Three kinds ship today:
 ///
 ///   - `mmproj-*.gguf` / `*-Vision.gguf` — a vision tower (`isVisionGgufBasename`).
 ///   - `*tokenizer*.gguf` — audio/speech tokenizer shipped beside a TTS model
 ///     (real: `qwen3-tts-tokenizer-f16.gguf` next to `qwen3-tts-0.6b-f16.gguf`).
+///   - an MTP draft head (`isMtpGgufBasename`).
 ///
 /// `scanLlmGguf` picks the alphabetically-smallest candidate, so a folder whose
 /// tokenizer happens to sort first would otherwise be loaded AS the LLM. Mirrors
 /// the Swift `DownloadManager.isGgufSidecar` — the macOS app lists every quant
 /// in a folder as a separately selectable model, so the two must agree on which
 /// files are models or the app offers one the server can't load.
-/// True for an MTP draft-head GGUF — a speculative-decode sidecar
-/// (e.g. `DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf`). NOT loadable as a
-/// chat model: it's a dependency of the main quant, loaded beside it for a
-/// faster decode. Matched as a delimited `-MTP-` token so a real
-/// model that merely contains the letters "mtp" isn't caught.
-pub fn isMtpGgufBasename(basename: []const u8) bool {
+pub fn isGgufSidecarBasename(basename: []const u8) bool {
     if (!std.mem.endsWith(u8, basename, ".gguf")) return false;
-    // Delimited tokens only, so a chat quant whose scheme name merely
-    // contains the letters can't match. Covers the legacy MTP draft head
-    // (`…-MTP-….gguf`) AND the 0731 DSpark stage bundle
-    // (`DeepSeek-V4-Flash-DSpark-support.gguf`). Swift mirror:
-    // DownloadManager.isGgufSidecar — keep in sync.
-    return std.ascii.startsWithIgnoreCase(basename, "mtp-") or // llama.cpp convert --mtp
-        std.ascii.startsWithIgnoreCase(basename, "dspark-") or // Unsloth's DeepSeek-V4.1 stage bundle
-        asciiContainsIgnoreCase(basename, "-mtp-") or asciiContainsIgnoreCase(basename, "-mtp.") or
-        asciiContainsIgnoreCase(basename, "-dspark-") or asciiContainsIgnoreCase(basename, "-dspark.");
+    return isVisionGgufBasename(basename) or asciiContainsIgnoreCase(basename, "tokenizer") or isMtpGgufBasename(basename);
+}
+
+/// `isGgufSidecarBasename` for the file `path` under `dir`, whose tensors say what a name leaves open (`mtpName`).
+pub fn isGgufSidecar(io: std.Io, dir: std.Io.Dir, path: []const u8) bool {
+    const name = std.fs.path.basename(path);
+    return switch (mtpName(name)) {
+        .maybe, .legacy => setHoldsTrunk(io, dir, path) != true,
+        .head => true,
+        .no => isGgufSidecarBasename(name),
+    };
+}
+
+/// What a name says of an MTP draft head, a companion of the main quant that is no chat model. `maybe`: `-mtp-` and
+/// `-mtp.` also name a whole model that carries its head. `legacy`: DeepSeek V4's published head, spelled the same way.
+const MtpName = enum { no, maybe, legacy, head };
+
+fn mtpName(basename: []const u8) MtpName {
+    if (!std.mem.endsWith(u8, basename, ".gguf")) return .no;
+    for ([_][]const u8{ "mtp-", "mtp_", "dspark-" }) |head| if (std.ascii.startsWithIgnoreCase(basename, head)) return .head;
+    for ([_][]const u8{ "-mtp-head.", "-mtp-head-", "-dspark-", "-dspark." }) |head| if (asciiContainsIgnoreCase(basename, head)) return .head;
+    if (std.ascii.eqlIgnoreCase(basename, "mtp.gguf")) return .head;
+    if (!asciiContainsIgnoreCase(basename, "-mtp-") and !asciiContainsIgnoreCase(basename, "-mtp.")) return .no;
+    return if (std.ascii.startsWithIgnoreCase(basename, "deepseek-v4-")) .legacy else .maybe;
+}
+
+/// Whether a name alone, all a repo listing has, tells an MTP draft head. Swift mirror: `DownloadManager.mtpName`.
+pub fn isMtpGgufBasename(basename: []const u8) bool {
+    return switch (mtpName(basename)) {
+        .head, .legacy => true,
+        .maybe, .no => false,
+    };
+}
+
+/// Whether the name leaves open if the file is a head or a whole model.
+pub fn mayBeMtpHead(basename: []const u8) bool {
+    return mtpName(basename) == .maybe;
+}
+
+fn isMtpHead(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
+    const known = mtpName(name);
+    if (known == .no or known == .head) return known == .head;
+    // Half a set is no head. A lone file under DeepSeek's name goes by that name.
+    return !(setHoldsTrunk(io, dir, name) orelse (known == .maybe or isShardBasename(name)));
+}
+
+/// Whether the GGUF at `path`, or its whole split set, is a language model: a shard lists block 0 and none marks a head.
+/// Null when a file of it is missing or unreadable, whatever the others hold.
+fn setHoldsTrunk(io: std.Io, dir: std.Io.Dir, path: []const u8) ?bool {
+    if (!isShardBasename(path)) return (gguf_meta.fileBlockZero(io, dir, path) catch return null) == .trunk;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len > buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    const number = path.len - "00001-of-00001.gguf".len;
+    const count = std.fmt.parseInt(usize, path[path.len - "00001.gguf".len ..][0..5], 10) catch return null;
+    var trunk = false;
+    var head = false;
+    for (1..count + 1) |n| {
+        _ = std.fmt.bufPrint(buf[number..][0..5], "{d:0>5}", .{n}) catch return null;
+        switch (gguf_meta.fileBlockZero(io, dir, buf[0..path.len]) catch return null) {
+            .neither => {},
+            .trunk => trunk = true,
+            .head => head = true,
+        }
+    }
+    return trunk and !head;
 }
 
 /// Full path to an MTP draft-head GGUF for a model file, or null: the
@@ -327,7 +392,7 @@ pub fn findMtpSidecar(io: std.Io, allocator: std.mem.Allocator, model_file_path:
 
 /// The first MTP draft-head GGUF in `dir_path` by name, other than `skip`.
 pub fn firstMtpGgufIn(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, skip: []const u8) ?[]u8 {
-    return firstGgufIn(io, allocator, dir_path, skip, isMtpGgufBasename);
+    return firstGgufIn(io, allocator, dir_path, skip, isMtpHead);
 }
 
 /// True for a vision tower GGUF shipped beside a language model: an `mmproj-*` file, or the DS4 converter's `*-Vision.gguf`
@@ -338,17 +403,48 @@ pub fn isVisionGgufBasename(basename: []const u8) bool {
         (basename.len >= tail.len and std.ascii.eqlIgnoreCase(basename[basename.len - tail.len ..], tail));
 }
 
+fn isVisionGguf(_: std.Io, _: std.Io.Dir, name: []const u8) bool {
+    return isVisionGgufBasename(name);
+}
+
 /// Full path to the vision tower GGUF beside a model file, else one folder up (a repo with one folder per quant ships
 /// its mmproj beside them), or null. Caller owns the returned slice.
 pub fn findVisionSidecar(io: std.Io, allocator: std.mem.Allocator, model_file_path: []const u8) ?[]u8 {
     const dir_path = std.fs.path.dirname(model_file_path) orelse return null;
     const skip = std.fs.path.basename(model_file_path);
-    if (firstGgufIn(io, allocator, dir_path, skip, isVisionGgufBasename)) |p| return p;
-    return firstGgufIn(io, allocator, std.fs.path.dirname(dir_path) orelse return null, skip, isVisionGgufBasename);
+    if (firstGgufIn(io, allocator, dir_path, skip, isVisionGguf)) |p| return p;
+    return firstGgufIn(io, allocator, std.fs.path.dirname(dir_path) orelse return null, skip, isVisionGguf);
 }
 
-/// The first GGUF in `dir_path` by name that `kind` accepts, other than `skip`.
-fn firstGgufIn(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, skip: []const u8, comptime kind: fn ([]const u8) bool) ?[]u8 {
+/// Every vision tower GGUF in `dir_path` (the working directory when empty) but `skip`, by name, for a caller that reads
+/// their headers to choose. Caller owns the list and its paths.
+pub fn visionSidecars(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, skip: []const u8) ![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |p| allocator.free(p);
+        out.deinit(allocator);
+    }
+    var dir = std.Io.Dir.cwd().openDir(io, if (dir_path.len == 0) "." else dir_path, .{ .iterate = true }) catch return out.toOwnedSlice(allocator);
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!isVisionGgufBasename(entry.name) or std.mem.eql(u8, entry.name, skip)) continue;
+        const st = dir.statFile(io, entry.name, .{}) catch continue;
+        if (st.kind != .file) continue;
+        const path = try std.fs.path.join(allocator, &.{ dir_path, entry.name });
+        errdefer allocator.free(path);
+        try out.append(allocator, path);
+    }
+    std.mem.sort([]u8, out.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    return out.toOwnedSlice(allocator);
+}
+
+/// The first GGUF in `dir_path` by name that `kind` accepts there, other than `skip`.
+fn firstGgufIn(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, skip: []const u8, comptime kind: fn (std.Io, std.Io.Dir, []const u8) bool) ?[]u8 {
     // openDir asserts (→ ReleaseFast UB) on a non-absolute path.
     if (dir_path.len == 0 or !std.fs.path.isAbsolute(dir_path)) return null;
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return null;
@@ -357,7 +453,7 @@ fn firstGgufIn(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, s
     var best: ?[]const u8 = null;
     var it = dir.iterate();
     while (it.next(io) catch null) |entry| {
-        if (!kind(entry.name) or std.mem.eql(u8, entry.name, skip)) continue;
+        if (std.mem.eql(u8, entry.name, skip) or !kind(io, dir, entry.name)) continue;
         if (best != null and !std.mem.lessThan(u8, entry.name, best.?)) continue;
         const st = dir.statFile(io, entry.name, .{}) catch continue;
         if (st.kind != .file or entry.name.len > name_buf.len) continue;
@@ -365,13 +461,6 @@ fn firstGgufIn(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, s
         best = name_buf[0..entry.name.len];
     }
     return std.fs.path.join(allocator, &.{ dir_path, best orelse return null }) catch null;
-}
-
-pub fn isGgufSidecarBasename(basename: []const u8) bool {
-    if (!std.mem.endsWith(u8, basename, ".gguf")) return false;
-    if (isVisionGgufBasename(basename)) return true;
-    if (asciiContainsIgnoreCase(basename, "tokenizer")) return true;
-    return isMtpGgufBasename(basename);
 }
 
 pub fn asciiContainsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -412,6 +501,78 @@ test "a vision tower GGUF is a sidecar, never the model, and is found beside it"
     try std.testing.expectEqualStrings("A-1017-Vision.gguf", std.fs.path.basename(tower));
     try tmp.dir.deleteFile(io, "A-1017-Vision.gguf");
     try std.testing.expect(findVisionSidecar(io, a, model) == null);
+}
+
+test "an MTP head is a sidecar however it is spelled, and a trunk with the letters in its name stays a model" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "mtp.gguf", "MTP.gguf", "mtp_nemochonk.gguf", "mtp-NemoChonk-BF16.gguf", "N-mtp-head.gguf", "N-MTP-head-Q8_0.gguf", "DeepSeek-V4-Flash-MTP-Q4K.gguf" }) |name|
+        try std.testing.expect(isGgufSidecarBasename(name));
+    for ([_][]const u8{ "mtpro-7b-Q4_K_M.gguf", "Smtp-Assistant-Q8_0.gguf", "mtp.gguf.txt", "NemoChonk_mtp_merged.gguf", "N-MTP-Q4_K_M.gguf", "N-IQ3_M-mtp.gguf" }) |name|
+        try std.testing.expect(!isGgufSidecarBasename(name));
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "only-sidecars");
+    for ([_][]const u8{ "mtp.gguf", "mmproj-N.gguf", "N-IQ3_S.gguf", "N-IQ4_XS.gguf", "only-sidecars/mtp_n.gguf", "only-sidecars/mmproj-N.gguf" }) |name|
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const picked = try resolveGgufFile(io, a, root);
+    defer a.free(picked);
+    try std.testing.expectEqualStrings("N-IQ3_S.gguf", std.fs.path.basename(picked));
+    // A quant named by its file is the one that loads.
+    const named = try std.fs.path.join(a, &.{ root, "N-IQ4_XS.gguf" });
+    defer a.free(named);
+    const kept = try resolveGgufFile(io, a, named);
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(named, kept);
+    const sidecars = try std.fs.path.join(a, &.{ root, "only-sidecars" });
+    defer a.free(sidecars);
+    try std.testing.expect(!isGgufModelPath(io, sidecars));
+    try std.testing.expectError(error.OnlyMmprojGgufFile, resolveGgufFile(io, a, sidecars));
+}
+
+test "a sidecar named by its path is refused as in a scan; a trunk with the letters in its name is not" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    // `heads` holds nothing but heads, `mixed` a trunk beside one, `split` a set in the quant folder below it.
+    for ([_][]const u8{ "heads", "mixed", "split/Q6" }) |folder| try tmp.dir.createDirPath(io, folder);
+    const Case = struct { []const u8, ?anyerror };
+    for ([_]Case{
+        .{ "heads/mtp.gguf", error.SidecarGgufFile },
+        .{ "heads/mtp_nemochonk.gguf", error.SidecarGgufFile },
+        .{ "mixed/N-MTP-BF16.gguf", error.SidecarGgufFile },
+        .{ "mixed/mmproj-N.gguf", error.OnlyMmprojGgufFile },
+        .{ "mixed/NemoChonk_mtp_merged.gguf", null },
+        .{ "mixed/Smtp-Assistant-Q8_0.gguf", null },
+        .{ "split/mtp-N.gguf", error.SidecarGgufFile },
+        .{ "split/Q6/N-00001-of-00002.gguf", null },
+        .{ "split/Q6/N-00002-of-00002.gguf", null },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try tmp.dir.writeFile(io, .{ .sub_path = c[0], .data = "x" });
+        const path = try std.fs.path.join(a, &.{ root, c[0] });
+        defer a.free(path);
+        if (c[1]) |err| try std.testing.expectError(err, resolveGgufFile(io, a, path)) else {
+            const got = try resolveGgufFile(io, a, path);
+            defer a.free(got);
+            try std.testing.expectEqualStrings(path, got);
+        }
+    }
+    for ([_]struct { []const u8, ?[]const u8 }{ .{ "heads", null }, .{ "mixed", "NemoChonk_mtp_merged.gguf" }, .{ "split", "N-00001-of-00002.gguf" } }) |c| {
+        const folder = try std.fs.path.join(a, &.{ root, c[0] });
+        defer a.free(folder);
+        try std.testing.expectEqual(c[1] != null, isGgufModelPath(io, folder));
+        if (c[1]) |want| {
+            const got = try resolveGgufFile(io, a, folder);
+            defer a.free(got);
+            try std.testing.expectEqualStrings(want, std.fs.path.basename(got));
+        } else try std.testing.expectError(error.NoGgufFile, resolveGgufFile(io, a, folder));
+    }
 }
 
 test "a quant folder's vision tower is found one level up, as a repo ships its mmproj beside the quant folders" {
@@ -473,4 +634,159 @@ test "a quant folder holding one complete split set is the model, billed whole; 
     try std.testing.expect(std.mem.endsWith(u8, file, "/Q6_K_XL/X-Q6_K_XL-00001-of-00002.gguf"));
     try tmp.dir.deleteTree(io, "Q6_K_XL");
     try std.testing.expect(!isGgufModelPath(io, root));
+}
+
+/// Tensor names of a trunk with its MTP head inside, of a llama.cpp head-only export, and of DeepSeek's own head.
+const with_head = [_][]const u8{ "token_embd.weight", "blk.0.attn_norm.weight", "blk.0.ffn_gate_exps.weight", "blk.47.attn_q.weight", "blk.48.attn_q.weight", "blk.48.nextn.eh_proj.weight" };
+const head_only = [_][]const u8{ "token_embd.weight", "output.weight", "blk.48.attn_norm.weight", "blk.48.attn_q.weight", "blk.48.nextn.eh_proj.weight" };
+const deepseek_head = [_][]const u8{ "mtp.0.attn_q_a.weight", "mtp.0.e_proj.weight", "mtp.0.ffn_gate_exps.weight" };
+
+fn plantTensors(dir: std.Io.Dir, name: []const u8, arch: []const u8, tensors: []const []const u8) !void {
+    const a = std.testing.allocator;
+    var infos: [8]gguf_meta.TensorInfo = undefined;
+    for (tensors, infos[0..tensors.len]) |t, *info| info.* = .{ .name = t, .ggml_type = 0 };
+    const kvs = [_]gguf_meta.KV{
+        .{ .key = "general.architecture", .value = .{ .str = arch } },
+        .{ .key = "qwen35moe.nextn_predict_layers", .value = .{ .u32_v = 1 } },
+        .{ .key = "tokenizer.ggml.tokens", .value = .{ .str_array = &.{ "<unk>", "a", "b" } } },
+    };
+    const bytes = try gguf_meta.buildHeaderWithTensors(a, &kvs, infos[0..tensors.len]);
+    defer a.free(bytes);
+    try dir.writeFile(std.testing.io, .{ .sub_path = name, .data = bytes });
+}
+
+test "an `-mtp-` or `-mtp.` name is told by its tensors: a model with its head inside loads, a head alone is a companion" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const Case = struct { file: []const u8, arch: []const u8 = "qwen35moe", tensors: []const []const u8, model: bool };
+    for ([_]Case{
+        .{ .file = "Q-35B-MTP-Q4_K_M.gguf", .tensors = &with_head, .model = true },
+        .{ .file = "RVN-IQ3_M-mtp.gguf", .tensors = &with_head, .model = true },
+        .{ .file = "DeepSeek-V4-Flash-MTP-IQ2.gguf", .tensors = &with_head, .model = true },
+        .{ .file = "Q-35B-MTP-Q8_0.gguf", .tensors = &head_only, .model = false },
+        .{ .file = "Q-35B-mtp.gguf", .tensors = &head_only, .model = false },
+        .{ .file = "Q-renumbered-mtp.gguf", .tensors = &.{ "blk.0.attn_q.weight", "blk.0.nextn.eh_proj.weight" }, .model = false },
+        .{ .file = "DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf", .tensors = &deepseek_head, .model = false },
+        .{ .file = "G-4-31B-MTP-Q8_0.gguf", .arch = "gemma4-assistant", .tensors = &with_head, .model = false },
+        // A name that is a head's whatever it holds.
+        .{ .file = "mtp-Q-35B-Q4_K_M.gguf", .tensors = &with_head, .model = false },
+        .{ .file = "Q-35B-mtp-head.gguf", .tensors = &with_head, .model = false },
+        .{ .file = "mtp.gguf", .tensors = &with_head, .model = false },
+        .{ .file = "mtp_nemochonk.gguf", .tensors = &with_head, .model = false },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("{s}\n", .{c.file});
+        var folder_buf: [16]u8 = undefined;
+        const folder = try std.fmt.bufPrint(&folder_buf, "{d}", .{i});
+        try tmp.dir.createDirPath(io, folder);
+        var dir = try tmp.dir.openDir(io, folder, .{ .iterate = true });
+        defer dir.close(io);
+        try plantTensors(dir, c.file, c.arch, c.tensors);
+        const in = try std.fs.path.join(a, &.{ root, folder });
+        defer a.free(in);
+        const path = try std.fs.path.join(a, &.{ in, c.file });
+        defer a.free(path);
+        try std.testing.expectEqual(c.model, isGgufModelPath(io, in));
+        if (c.model) {
+            for ([_][]const u8{ path, in }) |named| {
+                const got = try resolveGgufFile(io, a, named);
+                defer a.free(got);
+                try std.testing.expectEqualStrings(path, got);
+            }
+        } else {
+            try std.testing.expectError(error.SidecarGgufFile, resolveGgufFile(io, a, path));
+            try std.testing.expectError(error.NoGgufFile, resolveGgufFile(io, a, in));
+        }
+        // Beside another trunk, only a head is that trunk's companion.
+        const trunk = try std.fs.path.join(a, &.{ in, "zz-trunk.gguf" });
+        defer a.free(trunk);
+        const head = findMtpSidecar(io, a, trunk);
+        defer if (head) |h| a.free(h);
+        try std.testing.expectEqual(!c.model, head != null);
+    }
+}
+
+test "a split set named `-mtp-` is told by all its shards, in any order: block 0 makes a model, a head's mark in any part a head" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const block = [_][]const u8{"blk.0.attn_q.weight"};
+    const mark = [_][]const u8{"blk.0.nextn.eh_proj.weight"};
+    const late = [_][]const u8{ "blk.48.attn_q.weight", "blk.48.nextn.eh_proj.weight" };
+    const legacy = "DeepSeek-V4-N-MTP-Q4";
+    // By its number, `lost`: the part taken away; `cut`: the part whose header ends at its last tensor's name.
+    const Case = struct { parts: []const []const []const u8, is: enum { model, head, neither }, stem: []const u8 = "Q-MTP-Q4", arch: []const u8 = "qwen35moe", lost: usize = 0, cut: usize = 0 };
+    for ([_]Case{
+        .{ .parts = &.{ &.{}, &.{"output.weight"}, &with_head }, .is = .model },
+        .{ .parts = &.{ &.{}, &.{"output.weight"}, &head_only }, .is = .head },
+        .{ .parts = &.{ &block, &mark }, .is = .head },
+        .{ .parts = &.{ &mark, &block }, .is = .head },
+        .{ .parts = &.{ &block, &.{"output.weight"}, &mark }, .is = .head },
+        .{ .parts = &.{ &block, &late }, .is = .model },
+        .{ .parts = &.{ &late, &block }, .is = .model },
+        .{ .parts = &.{ &.{"output.weight"}, &block }, .is = .head, .arch = "gemma4-assistant" },
+        .{ .parts = &.{ &block, &mark }, .is = .neither, .lost = 2 },
+        .{ .parts = &.{ &late, &block }, .is = .neither, .lost = 1 },
+        .{ .parts = &.{ &mark, &block }, .is = .neither, .lost = 2 },
+        .{ .parts = &.{ &block, &mark }, .is = .neither, .lost = 1 },
+        .{ .parts = &.{ &mark, &block }, .is = .neither, .cut = 2 },
+        .{ .parts = &.{ &block, &mark }, .is = .neither, .cut = 1 },
+        .{ .parts = &.{ &(mark ++ block), &late }, .is = .neither, .cut = 1 },
+        .{ .parts = &.{ &block, &late }, .is = .neither, .arch = "gemma4-assistant", .lost = 2 },
+        .{ .parts = &.{ &block, &late }, .is = .neither, .arch = "gemma4-assistant", .cut = 1 },
+        .{ .parts = &.{ &block, &late }, .is = .neither, .arch = "gemma4-assistant", .cut = 2 },
+        // DeepSeek's name makes a head of no half set, only of a whole one, or of a lone file nothing can read.
+        .{ .stem = legacy, .parts = &.{ &block, &late }, .is = .model },
+        .{ .stem = legacy, .parts = &.{ &deepseek_head, &.{"output.weight"} }, .is = .head },
+        .{ .stem = legacy, .parts = &.{ &block, &late }, .is = .neither, .lost = 2 },
+        .{ .stem = legacy, .parts = &.{ &late, &block }, .is = .neither, .lost = 1 },
+        .{ .stem = legacy, .parts = &.{ &block, &late }, .is = .neither, .cut = 2 },
+        .{ .stem = legacy, .parts = &.{ &late, &block }, .is = .neither, .cut = 1 },
+        .{ .stem = legacy, .parts = &.{ &mark, &block }, .is = .neither, .lost = 2 },
+        .{ .stem = legacy, .parts = &.{&deepseek_head}, .is = .head, .cut = 1 },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var buf: [64]u8 = undefined;
+        const folder = try std.fmt.bufPrint(&buf, "{d}/Q4", .{i});
+        try tmp.dir.createDirPath(io, folder);
+        var dir = try tmp.dir.openDir(io, folder, .{});
+        defer dir.close(io);
+        const in = try std.fs.path.join(a, &.{ root, folder });
+        defer a.free(in);
+        for (c.parts, 1..) |tensors, n| {
+            if (n == c.lost) continue;
+            var name_buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "{s}-{d:0>5}-of-{d:0>5}.gguf", .{ c.stem, n, c.parts.len });
+            // The first part alone names the arch, as a splitter writes it.
+            try plantTensors(dir, name, if (n == 1) c.arch else "", tensors);
+            if (n != c.cut) continue;
+            const whole = try dir.readFileAlloc(io, name, a, .limited(4096));
+            defer a.free(whole);
+            try dir.writeFile(io, .{ .sub_path = name, .data = whole[0..std.mem.lastIndexOf(u8, whole, tensors[tensors.len - 1]).?] });
+        }
+        for (1..c.parts.len + 1) |n| {
+            const part = try std.fmt.allocPrint(a, "{s}/{s}-{d:0>5}-of-{d:0>5}.gguf", .{ in, c.stem, n, c.parts.len });
+            defer a.free(part);
+            try std.testing.expectEqual(c.is != .model, isGgufSidecar(io, std.Io.Dir.cwd(), part));
+            if (c.is != .model) try std.testing.expectError(error.SidecarGgufFile, resolveGgufFile(io, a, part));
+        }
+        const repo = std.fs.path.dirname(in).?;
+        try std.testing.expectEqual(c.is == .model, isGgufModelPath(io, repo));
+        if (c.is == .model) {
+            const got = try resolveGgufFile(io, a, repo);
+            defer a.free(got);
+            try std.testing.expect(std.mem.startsWith(u8, std.fs.path.basename(got)[c.stem.len..], "-00001-of-"));
+        } else try std.testing.expectError(error.NoGgufFile, resolveGgufFile(io, a, repo));
+        const trunk = try std.fs.path.join(a, &.{ in, "zz-trunk.gguf" });
+        defer a.free(trunk);
+        const head = findMtpSidecar(io, a, trunk);
+        defer if (head) |h| a.free(h);
+        try std.testing.expectEqual(c.is == .head, head != null);
+    }
 }

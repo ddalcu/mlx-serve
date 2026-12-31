@@ -232,6 +232,8 @@ pub const Launch = struct {
     splash: bool = true,
     /// `--max-concurrent` as given, for an engine that runs its own batch; null = not given.
     max_concurrent: ?u32 = null,
+    /// Whether Splash may take GGUFs: not under `--engine llama` or `--mlx-gguf`.
+    splash_ggufs: bool = true,
     /// `--drafter`, `--no-drafter` and the `--model` they belong to, as the scheduler holds them (`launchDrafter`).
     drafter_dir: []const u8 = "",
     no_drafter: bool = false,

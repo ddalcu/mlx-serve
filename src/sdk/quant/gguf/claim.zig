@@ -9,6 +9,7 @@ const gguf = @import("root.zig");
 const log = @import("../../util/log.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const gguf_files = @import("files.zig");
+const splash_file = @import("splash_file.zig");
 
 pub const kernels = gguf.kernels;
 
@@ -60,6 +61,162 @@ pub fn sidecar(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
         .tokenizer_config => try gguf.meta.tokenizerConfigJson(allocator, &f),
         .generation_config => try gguf.meta.generationConfigJson(allocator, &f),
     };
+}
+
+/// The config.json the GGUF at `path` stands in for, whichever engine serves it; `tower`: with the vision keys of the
+/// projector `splashTower` found. Caller frees.
+pub fn derivedConfig(allocator: std.mem.Allocator, path: []const u8, tower: bool) ![]u8 {
+    var f = try gguf.gguf.File.open(allocator, path);
+    defer f.deinit();
+    return standInConfig(allocator, &f, tower);
+}
+
+fn standInConfig(allocator: std.mem.Allocator, f: *const gguf.gguf.File, tower: bool) ![]u8 {
+    const arch = try gguf.gguf_arch.Arch.read(f);
+    return if (arch == .nemochonk) gguf.gguf_arch.nemochonk.configJson(allocator, arch.nemochonk, tower) else arch.configJson(allocator);
+}
+
+/// Whether the GGUF at `path` is one file Splash's reader opens (`splash_file.check`), whatever its family.
+pub fn splashReads(io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
+    var f = try gguf.gguf.File.open(allocator, path);
+    defer f.deinit();
+    try splash_file.check(io, allocator, path, &f);
+}
+
+/// The chat template in the GGUF at `path`, null when it has none. Caller frees.
+pub fn chatTemplate(allocator: std.mem.Allocator, path: []const u8) !?[]u8 {
+    var f = try gguf.gguf.File.open(allocator, path);
+    defer f.deinit();
+    return try allocator.dupe(u8, f.getString("tokenizer.chat_template") orelse return null);
+}
+
+/// The files the model registered at `path` and launched as `launched` ("" = by no other name) goes by, each name a
+/// `.gguf` or its folder: the launched file, the registered one, then the file a link there leads to. Every load and
+/// listing searches the folders around them in this order for what belongs to the model.
+pub const ModelFiles = struct {
+    all: [3][]u8,
+
+    pub fn of(io: std.Io, allocator: std.mem.Allocator, launched: []const u8, path: []const u8) ?ModelFiles {
+        if (comptime @import("builtin").os.tag == .windows) return null;
+        const registered = ggufAt(io, allocator, path) orelse return null;
+        const real = realFile(io, allocator, registered) orelse {
+            allocator.free(registered);
+            return null;
+        };
+        const first = ggufAt(io, allocator, launched) orelse allocator.dupe(u8, registered) catch {
+            allocator.free(registered);
+            allocator.free(real);
+            return null;
+        };
+        return .{ .all = .{ first, registered, real } };
+    }
+
+    pub fn deinit(self: ModelFiles, allocator: std.mem.Allocator) void {
+        for (self.all) |f| allocator.free(f);
+    }
+};
+
+fn realFile(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const real = std.Io.Dir.cwd().realPathFileAlloc(io, path, allocator) catch return null;
+    defer allocator.free(real);
+    return allocator.dupe(u8, real) catch null;
+}
+
+/// The projector Splash loads with the model registered at `path` and launched as `launched`: one that fits, beside the
+/// first of its `ModelFiles`, else one folder up, else the same around the next. Builds
+/// of one projector, all of the same name, are the first by file name; any others are ambiguous, and none is taken. Null
+/// for an arch whose projector Splash is not given. Caller frees.
+pub fn splashTower(io: std.Io, allocator: std.mem.Allocator, launched: []const u8, path: []const u8) ?[]u8 {
+    if (comptime @import("builtin").os.tag == .windows) return null;
+    const files = ModelFiles.of(io, allocator, launched, path) orelse return null;
+    defer files.deinit(allocator);
+    {
+        var f = gguf.gguf.File.open(allocator, files.all[1]) catch return null;
+        defer f.deinit();
+        if (!std.mem.eql(u8, f.getString("general.architecture") orelse "", gguf.gguf_arch.nemochonk.arch_name)) return null;
+    }
+    for (files.all) |file| {
+        const dir = std.fs.path.dirname(file) orelse "";
+        for ([_]?[]const u8{ dir, std.fs.path.dirname(dir) }) |folder| switch (towerIn(io, allocator, folder orelse continue, std.fs.path.basename(file))) {
+            .none => {},
+            .one => |tower| return tower,
+            .ambiguous => return null,
+        };
+    }
+    return null;
+}
+
+/// The model file `name` is or, as a folder, holds.
+fn ggufAt(io: std.Io, allocator: std.mem.Allocator, name: []const u8) ?[]u8 {
+    if (!std.mem.endsWith(u8, name, ".gguf") and !std.fs.path.isAbsolute(name)) return null;
+    return gguf_files.resolveGgufFile(io, allocator, name) catch null;
+}
+
+const Tower = union(enum) { none, one: []u8, ambiguous };
+
+fn towerIn(io: std.Io, allocator: std.mem.Allocator, folder: []const u8, skip: []const u8) Tower {
+    const found = gguf_files.visionSidecars(io, allocator, folder, skip) catch return .none;
+    defer {
+        for (found) |p| allocator.free(p);
+        allocator.free(found);
+    }
+    var first: ?gguf.gguf.File = null;
+    defer if (first) |*f| f.deinit();
+    var tower: []const u8 = "";
+    for (found) |p| {
+        var f = gguf.gguf.File.open(allocator, p) catch continue;
+        fitsTower(io, allocator, p, &f) catch |err| {
+            log.debug("[gguf] {s} is not a projector Splash loads with this model ({s})\n", .{ p, @errorName(err) });
+            f.deinit();
+            continue;
+        };
+        const kept = if (first) |*k| k else {
+            first = f;
+            tower = p;
+            continue;
+        };
+        defer f.deinit();
+        if (oneProjector(kept, &f) or oneFile(io, tower, p)) continue;
+        log.warn("[gguf] ambiguous projectors {s} and {s}: images are off until one is left\n", .{ tower, p });
+        return .ambiguous;
+    }
+    return if (first != null) .{ .one = allocator.dupe(u8, tower) catch return .none } else .none;
+}
+
+fn fitsTower(io: std.Io, allocator: std.mem.Allocator, path: []const u8, f: *const gguf.gguf.File) !void {
+    try gguf.gguf_arch.nemochonk.checkTower(f);
+    try splash_file.check(io, allocator, path, f);
+}
+
+/// Two builds of one projector say so by one name; a missing name says nothing.
+fn oneProjector(a: *const gguf.gguf.File, b: *const gguf.gguf.File) bool {
+    const name = a.getString("general.name") orelse return false;
+    return name.len > 0 and std.mem.eql(u8, name, b.getString("general.name") orelse return false);
+}
+
+/// Links to one file are one file.
+fn oneFile(io: std.Io, a: []const u8, b: []const u8) bool {
+    var bufs: [2][std.fs.max_path_bytes]u8 = undefined;
+    const real_a = bufs[0][0 .. std.Io.Dir.cwd().realPathFile(io, a, &bufs[0]) catch return false];
+    const real_b = bufs[1][0 .. std.Io.Dir.cwd().realPathFile(io, b, &bufs[1]) catch return false];
+    return std.mem.eql(u8, real_a, real_b);
+}
+
+/// Writes the model dir's JSON files the GGUF at `path` stands in for into `dir` (`tower` as in `derivedConfig`).
+pub fn writeSidecars(io: std.Io, allocator: std.mem.Allocator, path: []const u8, tower: bool, dir: std.Io.Dir) !void {
+    var f = try gguf.gguf.File.open(allocator, path);
+    defer f.deinit();
+    for (std.enums.values(Sidecar)) |which| {
+        const json: []u8 = switch (which) {
+            .config => try standInConfig(allocator, &f, tower),
+            .tokenizer => try gguf.meta.tokenizerJson(allocator, &f),
+            .tokenizer_config => try gguf.meta.tokenizerConfigJson(allocator, &f),
+            .generation_config => try gguf.meta.generationConfigJson(allocator, &f) orelse continue,
+        };
+        defer allocator.free(json);
+        var name: [64]u8 = undefined;
+        try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&name, "{s}.json", .{@tagName(which)}), .data = json });
+    }
 }
 
 /// The set's config.json; a DeepSeek-V4.1 set's carries the DSpark keys of the stage bundle and the tower of the
@@ -304,7 +461,161 @@ test "a DeepSeek-V4.1 set serves images with the vision GGUF beside it from its 
     }
 }
 
+/// `nemochonk.testFile` as `name` in `dir`.
+fn writeNano(io: std.Io, dir: std.Io.Dir, name: []const u8) !void {
+    var f = try gguf.gguf_arch.nemochonk.testFile(std.testing.allocator, 1_048_576);
+    defer f.deinit();
+    try @import("../../testing/gguf_file.zig").write(io, std.testing.allocator, dir, name, &f);
+}
+
+test "splashTower: the projector that fits, beside the file before the folder above; none when two models' do" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const nemochonk = gguf.gguf_arch.nemochonk;
+    const write = @import("../../testing/gguf_file.zig").write;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "org/IQ3_S");
+    try tmp.dir.createDirPath(io, "links");
+    try writeNano(io, tmp.dir, "org/IQ3_S/nano.gguf");
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(a, &.{ root, "org/IQ3_S/nano.gguf" });
+    defer a.free(path);
+    try tmp.dir.symLink(io, path, "links/alias.gguf", .{});
+    const alias = try std.fs.path.join(a, &.{ root, "links/alias.gguf" });
+    defer a.free(alias);
+    const relative = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/org/IQ3_S/nano.gguf", .{tmp.sub_path});
+    defer a.free(relative);
+
+    var nano = try nemochonk.testTower(a, "Nano");
+    defer nano.deinit();
+    var other = try nemochonk.testTower(a, "Another Nano");
+    defer other.deinit();
+    // The tower of another model, a file that is no GGUF and a link to nothing: each sorts first, none fits.
+    var flash = try nemochonk.testTower(a, "Flash");
+    defer flash.deinit();
+    try flash.kv.put(flash.arena.allocator(), "clip.vision.projection_dim", .{ .uint = 5120 });
+    try write(io, a, tmp.dir, "org/IQ3_S/mmproj-0-flash.gguf", &flash);
+    try tmp.dir.writeFile(io, .{ .sub_path = "org/IQ3_S/mmproj-1.gguf", .data = "not a gguf" });
+    try tmp.dir.symLink(io, "/nowhere/mmproj.gguf", "org/IQ3_S/mmproj-2.gguf", .{});
+
+    const Case = struct { add: ?[]const u8, name: enum { nano, other } = .nano, want: ?[]const u8 };
+    for ([_]Case{
+        .{ .add = null, .want = null },
+        .{ .add = "org/mmproj-F16.gguf", .want = "org/mmproj-F16.gguf" },
+        // Two builds of one projector are not a choice.
+        .{ .add = "org/mmproj-BF16.gguf", .want = "org/mmproj-BF16.gguf" },
+        .{ .add = "org/IQ3_S/mmproj-near.gguf", .name = .other, .want = "org/IQ3_S/mmproj-near.gguf" },
+        .{ .add = "org/IQ3_S/mmproj-near-2.gguf", .want = null },
+    }) |c| {
+        if (c.add) |name| try write(io, a, tmp.dir, name, if (c.name == .nano) &nano else &other);
+        for ([_][]const u8{ path, alias, relative }) |model| {
+            const got = splashTower(io, a, "", model);
+            defer if (got) |g| a.free(g);
+            const want = c.want orelse {
+                try std.testing.expect(got == null);
+                continue;
+            };
+            try std.testing.expect(std.mem.endsWith(u8, got.?, want));
+        }
+    }
+    // Only an arch whose projector Splash is given asks for one.
+    try std.testing.expect(splashTower(io, a, "", "/nowhere/m.gguf") == null);
+}
+
+test "splashTower: two projectors are one only by the same name or the same file, and a split one is none" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const nemochonk = gguf.gguf_arch.nemochonk;
+    const write = @import("../../testing/gguf_file.zig").write;
+    const Name = ?[]const u8;
+    const Add = struct { file: []const u8, name: Name = "Nano", link: ?[]const u8 = null, parts: u32 = 1 };
+    for ([_]struct { adds: []const Add, want: ?[]const u8 }{
+        .{ .adds = &.{.{ .file = "mmproj-a.gguf", .name = null }}, .want = "mmproj-a.gguf" },
+        .{ .adds = &.{ .{ .file = "mmproj-a.gguf" }, .{ .file = "mmproj-b.gguf" } }, .want = "mmproj-a.gguf" },
+        .{ .adds = &.{ .{ .file = "mmproj-a.gguf" }, .{ .file = "mmproj-b.gguf", .name = "Other" } }, .want = null },
+        .{ .adds = &.{ .{ .file = "mmproj-a.gguf", .name = null }, .{ .file = "mmproj-b.gguf", .name = null } }, .want = null },
+        .{ .adds = &.{ .{ .file = "mmproj-a.gguf", .name = "" }, .{ .file = "mmproj-b.gguf", .name = "" } }, .want = null },
+        .{ .adds = &.{ .{ .file = "mmproj-a.gguf" }, .{ .file = "mmproj-b.gguf", .name = null } }, .want = null },
+        .{ .adds = &.{ .{ .file = "mmproj-a.gguf", .name = null }, .{ .file = "mmproj-b.gguf", .link = "mmproj-a.gguf" } }, .want = "mmproj-a.gguf" },
+        // Whole, the parts are this model's projector; Splash would link the first alone.
+        .{ .adds = &.{.{ .file = "mmproj-a", .parts = 2 }}, .want = null },
+        .{ .adds = &.{ .{ .file = "mmproj-a", .parts = 2 }, .{ .file = "mmproj-b.gguf" } }, .want = "mmproj-b.gguf" },
+        .{ .adds = &.{ .{ .file = "mmproj-a", .parts = 2 }, .{ .file = "mmproj-b.gguf", .link = "mmproj-a-00001-of-00002.gguf" } }, .want = null },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "org/IQ3_S");
+        try writeNano(io, tmp.dir, "org/IQ3_S/nano.gguf");
+        // The folder above has one that fits: an ambiguous folder ends the search, one with none goes on to it.
+        var above = try nemochonk.testTower(a, "Above");
+        defer above.deinit();
+        try write(io, a, tmp.dir, "org/mmproj-above.gguf", &above);
+        var pack = try tmp.dir.openDir(io, "org/IQ3_S", .{});
+        defer pack.close(io);
+        for (c.adds) |add| {
+            if (add.link) |to| {
+                try pack.symLink(io, to, add.file, .{});
+                continue;
+            }
+            var f = try nemochonk.testTower(a, add.name orelse "");
+            defer f.deinit();
+            if (add.name == null) _ = f.kv.remove("general.name");
+            if (add.parts == 1) try write(io, a, pack, add.file, &f) else try @import("../../testing/gguf_file.zig").writeSplit(io, a, pack, add.file, &f);
+        }
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = buf[0..try tmp.dir.realPath(io, &buf)];
+        const path = try std.fs.path.join(a, &.{ root, "org/IQ3_S" });
+        defer a.free(path);
+        const got = splashTower(io, a, "", path);
+        defer if (got) |g| a.free(g);
+        const ambiguous = c.want == null and c.adds[0].parts == 1;
+        const want: ?[]const u8 = c.want orelse if (ambiguous) null else "mmproj-above.gguf";
+        if (want) |w| try std.testing.expectEqualStrings(w, std.fs.path.basename(got orelse return error.NoTower)) else try std.testing.expect(got == null);
+    }
+}
+
+test "splashTower: the launched name's folders come first, whichever way the model is reached" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const nemochonk = gguf.gguf_arch.nemochonk;
+    const write = @import("../../testing/gguf_file.zig").write;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "store/blobs", "models/org/pack", "launch/here" }) |d| try tmp.dir.createDirPath(io, d);
+    try writeNano(io, tmp.dir, "store/blobs/n.gguf");
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const at = struct {
+        fn at(base: []const u8, rel: []const u8) ![]u8 {
+            return std.fs.path.join(std.testing.allocator, &.{ base, rel });
+        }
+    }.at;
+    const pack = try at(root, "models/org/pack");
+    defer a.free(pack);
+    const link = try at(root, "launch/here/n.gguf");
+    defer a.free(link);
+    try tmp.dir.symLink(io, "../../../store/blobs/n.gguf", "models/org/pack/n.gguf", .{});
+    try tmp.dir.symLink(io, "../../models/org/pack/n.gguf", "launch/here/n.gguf", .{});
+    var f = try nemochonk.testTower(a, "Nano");
+    defer f.deinit();
+    // Each lies before the ones planted so far.
+    for ([_][]const u8{ "store/mmproj-1.gguf", "store/blobs/mmproj-2.gguf", "models/org/mmproj-3.gguf", "models/org/pack/mmproj-4.gguf", "launch/mmproj-5.gguf", "launch/here/mmproj-6.gguf" }) |name| {
+        try write(io, a, tmp.dir, name, &f);
+        const got = splashTower(io, a, link, pack) orelse return error.NoTower;
+        defer a.free(got);
+        try std.testing.expect(std.mem.endsWith(u8, got, name));
+    }
+    // Registered under its own name alone, the launch's folders are nobody's.
+    const got = splashTower(io, a, "", pack) orelse return error.NoTower;
+    defer a.free(got);
+    try std.testing.expect(std.mem.endsWith(u8, got, "pack/mmproj-4.gguf"));
+}
+
 test {
     _ = gguf;
     _ = gguf_files;
+    _ = splash_file;
 }

@@ -505,7 +505,7 @@ fn modelPresentInDir(io: std.Io, dir: std.Io.Dir) bool {
                 if (st.kind != .file or st.size == 0) return false;
                 if (config) has_config = true;
                 if (weights) has_safetensors = true;
-                if (gguf and ggufGroup(entry.name) != null) has_gguf = true;
+                if (gguf and !std.ascii.startsWithIgnoreCase(entry.name, "imatrix") and !model_discovery.isGgufSidecar(io, dir, entry.name)) has_gguf = true;
             },
             .directory => {
                 // One level deep is enough for the pull layouts (mtp/ is the
@@ -705,6 +705,14 @@ fn chooseGgufGroup(allocator: std.mem.Allocator, io: std.Io, files: []const Repo
     for (groups.items, 0..) |g, i| if (quant.len == 0 or endsWithQuant(g.key, quant)) try matches.append(allocator, i);
     if (matches.items.len == 0) for (groups.items, 0..) |g, i| if (std.ascii.findIgnoreCase(g.key, quant) != null) try matches.append(allocator, i);
     if (matches.items.len == 1) return groups.items[matches.items[0]].key;
+    // `M-MTP-Q4_K_M` beside `M-Q4_K_M` may be only its draft head, which a listing cannot tell: its own tag asks for it.
+    var plain: ?[]const u8 = null;
+    var plains: usize = 0;
+    for (matches.items) |i| if (!mayBeMtpHead(groups.items[i].key)) {
+        plain = groups.items[i].key;
+        plains += 1;
+    };
+    if (plains == 1) return plain;
 
     if (quant.len > 0) reporter.say("{s} matches {d} of the repo's GGUF quants:", .{ quant, matches.items.len }) else reporter.say("this repo ships {d} GGUF quants:", .{groups.items.len});
     if (matches.items.len == 0) for (0..groups.items.len) |i| try matches.append(allocator, i);
@@ -722,6 +730,11 @@ fn chooseGgufGroup(allocator: std.mem.Allocator, io: std.Io, files: []const Repo
         const n = std.fmt.parseInt(usize, std.mem.trim(u8, line, " \t\r"), 10) catch continue;
         if (n >= 1 and n <= matches.items.len) return groups.items[matches.items[n - 1]].key;
     }
+}
+
+fn mayBeMtpHead(key: []const u8) bool {
+    var buf: [std.fs.max_name_bytes + 5]u8 = undefined;
+    return model_discovery.mayBeMtpHead(std.fmt.bufPrint(&buf, "{s}.gguf", .{std.fs.path.basename(key)}) catch return false);
 }
 
 /// `key` (a `ggufGroup`) ends with `quant` as its own `-`/`.`-delimited token.
@@ -1349,8 +1362,46 @@ test "cli: GGUF sidecars alone do not complete a pull" {
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x" });
         try testing.expect(!modelPresentInDir(io, tmp.dir));
     }
+    // The same name on a whole model with its head inside is the model.
+    const whole = try @import("../../sdk/quant/gguf/engine_pick.zig").buildHeaderWithTensors(testing.allocator, &.{}, &.{.{ .name = "blk.0.attn_q.weight", .ggml_type = 0 }});
+    defer testing.allocator.free(whole);
+    try tmp.dir.writeFile(io, .{ .sub_path = "foo-MTP-Q8.gguf", .data = whole });
+    try testing.expect(modelPresentInDir(io, tmp.dir));
+    try tmp.dir.deleteFile(io, "foo-MTP-Q8.gguf");
     try tmp.dir.writeFile(io, .{ .sub_path = "foo-Q4_K_M.gguf", .data = "x" });
     try testing.expect(modelPresentInDir(io, tmp.dir));
+}
+
+test "cli: a split GGUF under DeepSeek V4's head name completes a pull only as a whole model" {
+    const io = testing.io;
+    const a = testing.allocator;
+    const trunk = [_][]const u8{ "blk.0.attn_q.weight", "blk.48.nextn.eh_proj.weight" };
+    const head = [_][]const u8{ "mtp.0.attn_q_a.weight", "mtp.0.e_proj.weight" };
+    const names = [_][]const u8{ "DeepSeek-V4-N-MTP-Q4-00001-of-00002.gguf", "DeepSeek-V4-N-MTP-Q4-00002-of-00002.gguf" };
+    // `lost`: the part that is absent, `cut`: the part whose header ends early.
+    const Case = struct { tensors: [2][]const u8, lost: ?usize = null, cut: ?usize = null, present: bool = false };
+    for ([_]Case{
+        .{ .tensors = trunk, .present = true },
+        .{ .tensors = head },
+        .{ .tensors = trunk, .lost = 0 },
+        .{ .tensors = trunk, .lost = 1 },
+        .{ .tensors = trunk, .cut = 0 },
+        .{ .tensors = trunk, .cut = 1 },
+    }, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        for (names, c.tensors, 0..) |name, tensor, n| {
+            if (n == c.lost) continue;
+            const bytes = try @import("../../sdk/quant/gguf/engine_pick.zig").buildHeaderWithTensors(a, &.{}, &.{.{ .name = tensor, .ggml_type = 0 }});
+            defer a.free(bytes);
+            const end = if (n == c.cut) std.mem.indexOf(u8, bytes, tensor).? else bytes.len;
+            try tmp.dir.writeFile(io, .{ .sub_path = name, .data = bytes[0..end] });
+        }
+        try testing.expectEqual(c.present, modelPresentInDir(io, tmp.dir));
+    }
+    // A repo listing has only the name, and goes by it.
+    for (names) |name| try testing.expect(ggufGroup(name) == null);
 }
 
 test "cli: modelPresentInDir requires a COMPLETE checkpoint" {
@@ -1709,6 +1760,14 @@ test "chooseGgufGroup: an exact quant tag wins over a longer one; no GGUF ignore
     const files = [_]RepoFile{ .{ .path = &p1, .size = 1 }, .{ .path = &p2, .size = 1 } };
     try testing.expectEqualStrings("M-Q6_K", (try chooseGgufGroup(testing.allocator, io, &files, "q6_k", stderr_reporter)).?);
     try testing.expectEqualStrings("M-Q6_K_L", (try chooseGgufGroup(testing.allocator, io, &files, "Q6_K_L", stderr_reporter)).?);
+    // A model with its head inside is pickable, and never hides the plain quant beside it.
+    var m1 = "M-Q4_K_M.gguf".*;
+    var m2 = "M-MTP-Q4_K_M.gguf".*;
+    const both = [_]RepoFile{ .{ .path = &m2, .size = 1 }, .{ .path = &m1, .size = 1 } };
+    for ([_][2][]const u8{ .{ "", "M-Q4_K_M" }, .{ "Q4_K_M", "M-Q4_K_M" }, .{ "MTP-Q4_K_M", "M-MTP-Q4_K_M" } }) |c|
+        try testing.expectEqualStrings(c[1], (try chooseGgufGroup(testing.allocator, io, &both, c[0], stderr_reporter)).?);
+    try testing.expectEqualStrings("M-MTP-Q4_K_M", ggufGroup("M-MTP-Q4_K_M.gguf").?);
+    try testing.expectEqualStrings("", pickMtpSidecar(&both, "M-Q4_K_M"));
     var p3 = "model.safetensors".*;
     const mlx = [_]RepoFile{.{ .path = &p3, .size = 1 }};
     try testing.expect((try chooseGgufGroup(testing.allocator, io, &mlx, "8bit", stderr_reporter)) == null);

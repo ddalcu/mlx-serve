@@ -261,18 +261,21 @@ pub const LoadedModel = struct {
     /// An engine beside MLX serving this model (llama.cpp for a GGUF, the Neural Engine for an MLX pack;
     /// `host/engines/`): the MLX fields stay null. A GGUF's tokenizer and template are the engine's.
     engine: ?*Served = null,
-    /// Whether src/sdk/quant/gguf would claim this (unloaded) entry; answered
-    /// once, on the first `/v1/models` render.
+    /// Whether src/sdk/quant/gguf would claim this (unloaded) entry, answered with `engines`.
     mlx_gguf_claim: ?bool = null,
+    /// The pack is a GGUF, whether or not its registration said so (`models.refreshStubs`).
+    gguf: bool = false,
     /// The startup MLX route for --model, including a GGUF folder registered outside discovery.
     launch_mlx_gguf: bool = false,
+    /// The model's setting names an engine beside MLX for this GGUF, over that claim (`models.refreshStubs`).
+    gguf_off_mlx: bool = false,
     /// The served context (`served_context.zig`, its one writer): decided at load, kept across eviction so a reload
     /// under the same key serves the same number.
     served: @import("../../sdk/config/served_context.zig").ServedContext = .{},
-    /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits), cached until the Splash pick changes.
+    /// The engines whose probe accepts this pack (`model_row_facts.Engines` bits), answered again when what they read
+    /// changes (`engines_key`, `served_stub.fingerprint`).
     engines: ?u8 = null,
-    /// Whether a load would take Splash at the last refresh, even if the draft lives outside this pack.
-    splash_takes: bool = false,
+    engines_key: u64 = 0,
     /// The DFlash2 draft that would move this pack to Splash (`models.refreshStubs`).
     splash_offer: ?@import("../engines/served.zig").DraftOffer = null,
 
@@ -304,6 +307,8 @@ pub const LoadedModel = struct {
     /// The `.gguf` its folder serves, the other name the settings file may have for it. Each load looks it up, so that
     /// following an edit resolves no path. Owned.
     gguf_file: ?model_settings.ModelPath = null,
+    /// The names of the `--model` model, set once before any other thread reads the entry (`bootedAs`). Owned.
+    boot_names: ?model_settings.ModelPath = null,
     /// Number of in-flight callers holding a borrowed pointer. Incremented
     /// by `ensureLoaded`, decremented by `release`. Eviction is blocked
     /// while refcount > 0. Atomic so the inference thread can observe it
@@ -462,6 +467,25 @@ pub const LoadedModel = struct {
         self.allocator.free(self.path);
         if (self.real_path.len > 0) self.allocator.free(self.real_path);
         self.setGgufFile(null);
+        if (self.boot_names) |n| n.deinit(self.allocator);
+    }
+
+    /// A GGUF by its type, its path or what `refreshStubs` found there; reads no file.
+    pub fn isGguf(self: *const LoadedModel) bool {
+        return self.gguf or std.mem.eql(u8, self.arch_hint, "gguf") or std.mem.endsWith(u8, self.path, ".gguf");
+    }
+
+    /// What the settings file may call this model: every lookup in it goes by this.
+    pub fn settingsNames(self: *const LoadedModel) model_settings.ModelPath {
+        return self.boot_names orelse .{ .path = self.path, .real = self.real_path };
+    }
+
+    /// Keeps the name `--model` used: a discovered entry has another one, and the settings the boot read are found by it
+    /// again after an unload.
+    pub fn bootedAs(self: *LoadedModel, io: std.Io, named: []const u8) !void {
+        const names = try model_settings.ModelPath.ofLaunch(self.allocator, io, named, self.path);
+        if (self.boot_names) |n| n.deinit(self.allocator);
+        self.boot_names = names;
     }
 
     pub fn setGgufFile(self: *LoadedModel, file: ?model_settings.ModelPath) void {
@@ -778,14 +802,33 @@ pub const ModelRegistry = struct {
         return self.registerStubWithArch(id, path, null, probe.model_type);
     }
 
-    /// The entry a `--model` GGUF file boots as: the discovered entry that serves it (its folder, when the folder picks
-    /// this file), else a new stub under `id`, or under the file's own name when `id` is another path's.
-    pub fn entryForFile(self: *ModelRegistry, id: []const u8, path: []const u8, bytes_on_disk: ?u64) !*LoadedModel {
-        if (self.peekByPath(path)) |e| return e;
-        return self.registerStub(id, path, bytes_on_disk) catch |err| switch (err) {
-            error.DuplicateId => self.registerStub(std.fs.path.basename(path), path, bytes_on_disk),
-            else => err,
+    /// The entry the GGUF `file` of `--model` boots as: the discovered entry that serves it (its folder, when the folder
+    /// picks this file), else a new stub under `id`, or under the file's own name when `id` is another path's. `named` is
+    /// what `--model` said, the file or its folder: the new stub's path, and the entry's name in the settings. A named
+    /// file may be a symlink from elsewhere to a discovered one.
+    pub fn entryForFile(self: *ModelRegistry, id: []const u8, named: []const u8, file: []const u8, bytes_on_disk: ?u64) !*LoadedModel {
+        const path = gguf_files.trimTrailingSlash(named);
+        const known = self.peekByPath(file) orelse if (std.mem.endsWith(u8, path, ".gguf")) self.discoveredServing(file) else null;
+        const entry = known orelse self.registerStubWithArch(id, path, bytes_on_disk, "gguf") catch |err| switch (err) {
+            error.DuplicateId => try self.registerStubWithArch(std.fs.path.basename(file), path, bytes_on_disk, "gguf"),
+            else => return err,
         };
+        try entry.bootedAs(self.io, named);
+        return entry;
+    }
+
+    /// The discovered entry that serves what the symlink `file` leads to: the target's own folder, else the lowest id
+    /// whose pick leads there too. At boot only, before any other thread: it reads every GGUF folder.
+    fn discoveredServing(self: *ModelRegistry, file: []const u8) ?*LoadedModel {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (self.peekByPath(model_discovery.realPathInto(self.io, file, &buf))) |e| return e;
+        var best: ?*LoadedModel = null;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
+            if (!std.mem.eql(u8, e.*.arch_hint, "gguf") or !self.folderServes(e.*.path, file)) continue;
+            if (best == null or std.mem.lessThan(u8, e.*.id, best.?.id)) best = e.*;
+        }
+        return best;
     }
 
     /// Register-by-path (/v1/load-model with an absolute path): validate
@@ -851,8 +894,26 @@ pub const ModelRegistry = struct {
     /// Same read-only contract as `peek`. Exists so the `--model` path and
     /// register-by-path flows reuse a discovery entry even when their
     /// basename-derived id differs from the discovered `org/name` id —
-    /// two ids for one path would let the same weights load twice.
+    /// two ids for one path would let the same weights load twice. The names
+    /// `--model` gave an entry find it too, after every entry's place on disk.
     pub fn peekByPath(self: *ModelRegistry, path: []const u8) ?*LoadedModel {
+        return self.peekOnDisk(path) orelse self.peekLaunched(path);
+    }
+
+    /// The `--model` entry, when `path` is one of the names the launch gave it (`LoadedModel.boot_names`).
+    pub fn peekLaunched(self: *ModelRegistry, path: []const u8) ?*LoadedModel {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const real = model_discovery.realPathInto(self.io, path, &buf);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.*.boot_names) |n| {
+            if (model_discovery.sameDir(n.path, n.real, path, real) or model_discovery.sameDir(n.also, n.also_real, path, real)) return e.*;
+        };
+        return null;
+    }
+
+    fn peekOnDisk(self: *ModelRegistry, path: []const u8) ?*LoadedModel {
         {
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const real = model_discovery.realPathInto(self.io, path, &buf);
@@ -863,8 +924,8 @@ pub const ModelRegistry = struct {
         // A GGUF pack is registered by its folder; a client (the app) names the `.gguf` inside it, or inside its
         // quant folder. Only the file the folder serves: another quant beside it is a model of its own.
         if (std.mem.endsWith(u8, path, ".gguf")) if (std.fs.path.dirname(path)) |dir| {
-            if (self.peekByPath(dir)) |e| if (self.folderServes(e.path, path)) return e;
-            if (std.fs.path.dirname(dir)) |repo| if (self.peekByPath(repo)) |e| if (self.folderServes(e.path, path)) return e;
+            if (self.peekOnDisk(dir)) |e| if (self.folderServes(e.path, path)) return e;
+            if (std.fs.path.dirname(dir)) |repo| if (self.peekOnDisk(repo)) |e| if (self.folderServes(e.path, path)) return e;
         };
         return null;
     }
@@ -1446,7 +1507,7 @@ pub const ModelRegistry = struct {
         var pins: [64]bool = undefined;
         const ready = self.readyModels(&ready_buf);
         for (ready, pins[0..ready.len]) |e, *pin| {
-            var o = cache.overrideFor(io_util.local(self.io), self.allocator, e.path);
+            var o = cache.overrideFor(io_util.local(self.io), self.allocator, e.settingsNames());
             defer o.deinit(self.allocator);
             pin.* = o.keep_resident orelse false;
         }
@@ -3000,16 +3061,17 @@ test "ModelRegistry: a GGUF --model file joins the discovered catalog without a 
     // The file its folder serves is that folder's entry.
     const picked = try std.fs.path.join(testing.allocator, &.{ root, "org", "pack", "a.gguf" });
     defer testing.allocator.free(picked);
-    try testing.expectEqualStrings("org/pack", (try reg.entryForFile("a", picked, 4)).id);
+    try testing.expectEqualStrings("org/pack", (try reg.entryForFile("a", picked, picked, 4)).id);
     try testing.expectEqual(listed, reg.entries.count());
     try testing.expect(reg.peek("org/sibling") != null);
 
     // Another quant is a model of its own; its stem is taken by the dir `b`, so it keeps its file name.
     const other = try std.fs.path.join(testing.allocator, &.{ root, "org", "pack", "b.gguf" });
     defer testing.allocator.free(other);
-    const e = try reg.entryForFile("b", other, 4);
+    const e = try reg.entryForFile("b", other, other, 4);
     try testing.expectEqualStrings("b.gguf", e.id);
     try testing.expectEqualStrings(other, e.path);
+    try testing.expectEqualStrings("gguf", e.arch_hint);
     try testing.expectEqual(listed + 1, reg.entries.count());
 }
 

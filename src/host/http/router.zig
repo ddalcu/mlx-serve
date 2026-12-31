@@ -1364,6 +1364,34 @@ test "POST /tokenize on an evicted model reloads via ensureLoaded before touchin
     try std.testing.expect(std.mem.indexOf(u8, out, "model_load_failed") != null);
 }
 
+/// The whole answer to one POST on `route` that names `model`, as a client gets it from `handleConnection`.
+fn testAsk(route: []const u8, model: []const u8, out: []u8) ![]const u8 {
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+    var body_buf: [256]u8 = undefined;
+    const body = try std.fmt.bufPrint(&body_buf, "{{\"model\":\"{s}\",\"max_tokens\":1,\"prompt\":\"hi\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}", .{model});
+    var req_buf: [512]u8 = undefined;
+    const req = try std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ route, body.len, body });
+    _ = std.c.send(sv[1], req.ptr, req.len, 0);
+    const server = try std.Thread.spawn(.{}, struct {
+        fn run(cn: *Conn) void {
+            handleConnection(std.testing.allocator, cn) catch {};
+            cn.close();
+        }
+    }.run, .{&conn});
+    var total: usize = 0;
+    while (total < out.len) {
+        const n = std.c.recv(sv[1], out[total..].ptr, out.len - total, 0);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    _ = std.c.close(sv[1]);
+    server.join();
+    return out[0..total];
+}
+
 test "--strict-model-ids answers 404 in each API's error shape and fallback obeys the default model queue" {
     const mlx_engine = @import("../engines/mlx.zig");
     const cpu_state = @import("../registry/cpu_state.zig");
@@ -1405,29 +1433,7 @@ test "--strict-model-ids answers 404 in each API's error shape and fallback obey
 
     const ask = struct {
         fn reply(route: []const u8, out: []u8) ![]const u8 {
-            var sv: [2]std.posix.fd_t = undefined;
-            try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
-            var conn: Conn = undefined;
-            Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
-            const body = "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"prompt\":\"hi\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
-            var req_buf: [512]u8 = undefined;
-            const req = try std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ route, body.len, body });
-            _ = std.c.send(sv[1], req.ptr, req.len, 0);
-            const server = try std.Thread.spawn(.{}, struct {
-                fn run(cn: *Conn) void {
-                    handleConnection(std.testing.allocator, cn) catch {};
-                    cn.close();
-                }
-            }.run, .{&conn});
-            var total: usize = 0;
-            while (total < out.len) {
-                const n = std.c.recv(sv[1], out[total..].ptr, out.len - total, 0);
-                if (n <= 0) break;
-                total += @intCast(n);
-            }
-            _ = std.c.close(sv[1]);
-            server.join();
-            return out[0..total];
+            return testAsk(route, "gpt-4o", out);
         }
     };
     var resp: [2048]u8 = undefined;
@@ -1754,6 +1760,99 @@ test "model queue: SIGTERM interrupts a partial WebSocket frame and refuses upgr
             try late.expectReply(&.{ "HTTP/1.1 503", "server_shutting_down" });
         }
     }.check);
+}
+
+test "--strict-model-ids: a --model GGUF answers to the alias /v1/models lists, set on any name of its file, loaded or not" {
+    const mlx_engine = @import("../engines/mlx.zig");
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const discovery = @import("../registry/discovery.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    // The file is at /weights or in a second listed folder; the pack links to it, and a folder or file elsewhere to the pack.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "weights", "models/org/pack", "twin/org/pack", "twin/org/source" }) |d| try tmp.dir.createDirPath(io, d);
+    for ([_][]const u8{ "weights/m.gguf", "twin/org/source/m.gguf" }) |f| try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "GGUF" });
+    const at = struct {
+        fn path(al: std.mem.Allocator, r: []const u8, sub: []const u8) ![]const u8 {
+            return std.fs.path.join(al, &.{ r, sub });
+        }
+    }.path;
+    for ([_][2][]const u8{
+        .{ "weights/m.gguf", "models/org/pack/m.gguf" },
+        .{ "twin/org/source/m.gguf", "twin/org/pack/m.gguf" },
+        .{ "models/org/pack", "folder" },
+        .{ "twin/org/pack", "twin-folder" },
+        .{ "models/org/pack/m.gguf", "file.gguf" },
+        .{ "weights/m.gguf", "straight.gguf" },
+        .{ "twin/org/source/m.gguf", "twin.gguf" },
+    }) |l| try tmp.dir.symLink(io, try at(arena, root, l[0]), l[1], .{});
+
+    const prev = .{ http_server.global_registry, http_server.launch().global_scheduler, http_server.g_api_key, http_server.g_strict_model_ids };
+    defer http_server.global_registry, http_server.launch().global_scheduler, http_server.g_api_key, http_server.g_strict_model_ids = prev;
+    http_server.g_api_key = null;
+    http_server.g_strict_model_ids = true;
+    const Case = struct { named: []const u8, key: []const u8, roots: ?[]const u8 = null, id: []const u8 = "m" };
+    for ([_]Case{
+        .{ .named = "folder", .key = "weights/m.gguf" },
+        .{ .named = "folder", .key = "weights/m.gguf", .roots = "models", .id = "org/pack" },
+        .{ .named = "folder", .key = "folder/m.gguf", .roots = "models", .id = "org/pack" },
+        // The alias is on a file another listed folder holds: the entry that lists it answers.
+        .{ .named = "twin-folder", .key = "twin/org/source/m.gguf", .roots = "twin", .id = "org/pack" },
+        .{ .named = "file.gguf", .key = "weights/m.gguf" },
+        .{ .named = "file.gguf", .key = "weights/m.gguf", .roots = "models", .id = "org/pack" },
+        .{ .named = "file.gguf", .key = "file.gguf", .roots = "models", .id = "org/pack" },
+        .{ .named = "file.gguf", .key = "models/org/pack", .roots = "models", .id = "org/pack" },
+        .{ .named = "straight.gguf", .key = "straight.gguf", .roots = "models", .id = "org/pack" },
+        .{ .named = "twin.gguf", .key = "twin.gguf", .roots = "twin", .id = "org/source" },
+    }) |c| {
+        errdefer std.debug.print("--model {s}, alias on {s}, --model-dir {s}\n", .{ c.named, c.key, c.roots orelse "none" });
+        const found = if (c.roots) |r| try discovery.discoverModelsMany(io, a, &.{try at(arena, root, r)}) else null;
+        const listed = if (found) |f| f.models.len else 1;
+        const reg = try ModelRegistry.init(a, io, found, 3, 0, null);
+        defer reg.deinit();
+        const named = try at(arena, root, c.named);
+        const file = try discovery.resolveGgufFile(io, a, named);
+        defer a.free(file);
+        const entry = try reg.entryForFile("m", named, file, 4);
+        try std.testing.expectEqualStrings(c.id, entry.id);
+        try std.testing.expectEqual(listed, reg.entries.count());
+        // The strict 404 must not hide behind the default model.
+        const other = try reg.registerStub("other", "/nonexistent/other", 1);
+        try reg.setDefault(other.id);
+
+        var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 0);
+        defer cpu_state.freeCpuState(a, &stub);
+        const sch = try mlx_engine.start(a, io, .{ .registry = reg, .entry = entry, .config = stub.config, .tok = stub.tok, .chat_config = stub.chat_config, .model_dir = "", .no_initial_load = true, .warmup_eager = false }, 1);
+        defer sch.deinit();
+        http_server.global_registry = reg;
+        http_server.launch().global_scheduler = sch;
+
+        // No slot and no queue: the request ends at the limit of the model it reached, before a load.
+        const saved = try model_queue.Test.install(try std.fmt.allocPrint(arena, "{{\"{s}\": {{\"alias\": \"mine\", \"max_concurrent\": 1, \"queue\": 0}}}}", .{try at(arena, root, c.key)}));
+        defer model_queue.Test.restore(saved);
+        defer model_queue.deinit(a);
+        (try model_queue.Test.queue(entry.id)).counts.in_flight = 1;
+        const says = try std.fmt.allocPrint(arena, "Model {s} ", .{c.id});
+        // The loaded state has no engine behind it here, which a chat route would refuse first.
+        for ([_]@TypeOf(entry.state){ .ready, .unloaded }, [_][]const u8{ "/v1/embeddings", "/v1/chat/completions" }) |state, route| {
+            entry.state = state;
+            defer entry.state = .unloaded;
+            var name: [128]u8 = undefined;
+            try std.testing.expectEqualStrings("mine", request_model.g_model_aliases.aliasForPath(io, entry.settingsNames(), &name) orelse return error.AliasNotListed);
+            var resp: [2048]u8 = undefined;
+            const out = try testAsk(route, "mine", &resp);
+            errdefer std.debug.print("{s}: {s}\n", .{ @tagName(state), out });
+            try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 429 "));
+            try std.testing.expect(std.mem.indexOf(u8, out, says) != null);
+            try std.testing.expect(std.mem.startsWith(u8, try testAsk(route, "gpt-4o", &resp), "HTTP/1.1 404 "));
+        }
+    }
 }
 
 test "POST /v1/unload-model with if_idle refuses busy or loading models with 409 and unloads idle models" {

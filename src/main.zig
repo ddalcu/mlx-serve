@@ -548,9 +548,11 @@ fn printUsage(io: std.Io) void {
         \\                        Safetensors models always run on the native
         \\                        MLX engine and ignore this flag. For
         \\                        GGUF: `auto` (default) serves it on llama.cpp,
-        \\                        or on MLX under --mlx-gguf; `llama` forces
-        \\                        llama.cpp. A model's own `engine` setting
-        \\                        (Model Settings) outranks this flag.
+        \\                        a Muse-Glimmer 1.5 or NemoChonk Nano with its
+        \\                        DFlash2 draft on Splash, or on MLX under
+        \\                        --mlx-gguf; `llama` forces llama.cpp. A model's
+        \\                        own `engine` setting (Model Settings) outranks
+        \\                        this flag.
         \\  --mlx-gguf          EXPERIMENTAL: serve supported .gguf files on MLX
         \\                        itself (src/sdk/quant/gguf) instead of
         \\                        llama.cpp. Files it cannot serve fall back to
@@ -1789,9 +1791,11 @@ pub fn main(init: std.process.Init) !void {
     if (mlx_gguf_enabled and !mlx_gguf.kernels.backendHasKernels())
         log.warn("[gguf] --mlx-gguf needs Metal or CUDA kernels; GGUFs go to llama.cpp on this backend\n", .{});
     mlx_gguf.claimState().enabled = mlx_gguf_enabled and engine_override == null and mlx_gguf.kernels.backendHasKernels();
+    server_mod.launch().splash_ggufs = engine_override == null and !mlx_gguf_enabled;
     // The model's engine setting outranks `--engine`, as every per-model setting outranks its flag.
-    const gguf_setting = model_settings_mod.ggufEngineFor(allocator, io, model_dir);
-    const mlx_gguf_path = if (gguf_setting == null) mlx_gguf.servablePath(io, allocator, model_dir) else null;
+    var gguf_choice = model_settings_mod.ggufChoiceFor(allocator, io, model_dir);
+    if (!serve_mode and gguf_choice.engine == null) gguf_choice.off_mlx = false; // `--prompt` never runs Splash
+    const mlx_gguf_path = cpu_state_mod.mlxGgufPath(io, allocator, model_dir, gguf_choice);
     defer if (mlx_gguf_path) |p| allocator.free(p);
     if (mlx_gguf_path != null) log.info("[gguf] engine: mlx (src/sdk/quant/gguf)\n", .{});
     // Every text-gen serve path takes the PLD defaults from this ONE value —
@@ -1809,17 +1813,19 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (mlx_gguf_path == null and isGgufPath(io, model_dir)) {
-        const chosen: gguf_meta.Engine = gguf_setting orelse engine_override orelse .llama;
+        const chosen: gguf_meta.Engine = gguf_choice.engine orelse engine_override orelse .llama;
         // Refused here, where `--model` still names what the launch keyed on: llama.cpp opens the file inside it.
         const unapplied: ?[]const u8 = if (lora_single != null or lora_module_n > 0) "LoRA adapter" else if (glp_path != null) "GLP vector" else null;
         if (unapplied) |what| {
-            log.err("{s}: {s} applies no {s}; serve it on MLX (--mlx-gguf) or drop the flag\n", .{ model_dir, engines_served.displayName(engines_served.fromGguf(chosen)), what });
+            const on_splash = gguf_choice.off_mlx and gguf_choice.engine == null;
+            const way_out = if (gguf_choice.off_mlx) "change its engine setting" else "serve it on MLX (--mlx-gguf)";
+            log.err("{s}: {s} applies no {s}; {s} or drop the flag\n", .{ model_dir, engines_served.displayName(if (on_splash) .splash else engines_served.fromGguf(chosen)), what, way_out });
             std.process.exit(1);
         }
         if (serve_mode) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
-            try runGgufServe(io, allocator, model_dir, chosen, discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, if (temp_explicit) temperature else null, thinking_temp_flag, top_p_flag, top_k_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
+            try runGgufServe(io, allocator, model_dir, chosen, drafter_dir orelse "", discovery_for_registry, host, port, ctx_size, timeout, reasoning_budget, if (temp_explicit) temperature else null, thinking_temp_flag, top_p_flag, top_k_flag, max_resident_models, max_resident_mem, max_resident_mem_explicit, idle_evict_secs, kv_quant_config, cli_pld, spec_flags);
             return;
         }
         // Offline mode only runs with --prompt.
@@ -1992,7 +1998,7 @@ pub fn main(init: std.process.Init) !void {
 
     var keep_resident = false;
     {
-        var settings = model_settings_mod.overrideFor(allocator, io, model_dir);
+        var settings = model_settings_mod.overrideFor(allocator, io, .{ .path = model_dir });
         defer settings.deinit(allocator);
         keep_resident = settings.keep_resident orelse false;
         @import("host/registry/model_settings_apply.zig").applyModelSettings(config, chat_config, &settings, enable_mtp);
@@ -2042,6 +2048,7 @@ pub fn main(init: std.process.Init) !void {
         defer registry.deinit();
 
         const entry = try registry.entryForDir(model_id, model_dir, external_engine);
+        try entry.bootedAs(io, model_dir);
         try registry.setDefault(entry.id);
         entry.launch_mlx_gguf = mlx_gguf_path != null;
         entry.keep_resident = keep_resident; // before serve: no other thread reads the entry yet
@@ -2395,13 +2402,14 @@ fn parseLlamaInt(raw: []const u8, flag: []const u8, lo: u32, hi: u32) u32 {
     return v;
 }
 
-/// GGUF serve mode on llama.cpp: a stub entry (the engine owns the real tokenizer and template) handed to
-/// `Scheduler.init`, whose startup load opens the engine (`engines/mlx/runtime/engine_load.zig`).
+/// GGUF serve mode: a stub entry (llama.cpp owns the real tokenizer and template; a load on Splash reads them from
+/// the file) handed to `Scheduler.init`, whose startup load opens the engine (`engines/mlx/runtime/engine_load.zig`).
 fn runGgufServe(
     io: std.Io,
     allocator: std.mem.Allocator,
     model_dir: []const u8,
     engine: gguf_meta.Engine,
+    drafter_dir: []const u8,
     discovery: ?model_discovery.DiscoveryResult,
     host: []const u8,
     port: u16,
@@ -2420,7 +2428,7 @@ fn runGgufServe(
     pld: server_mod.PldDefaults,
     spec: SpecLoadFlags,
 ) !void {
-    var settings = model_settings_mod.overrideFor(allocator, io, model_dir);
+    var settings = model_settings_mod.overrideFor(allocator, io, .{ .path = model_dir });
     defer settings.deinit(allocator);
     const gguf_path = resolveGgufFile(io, allocator, model_dir) catch |err| {
         logResolveGgufError(model_dir, err);
@@ -2429,14 +2437,14 @@ fn runGgufServe(
     defer allocator.free(gguf_path);
     const model_ctx = settings.ctx_size orelse ctx_size;
 
-    log.info("mlx-serve {s} (llama.cpp engine, GGUF backend)\n", .{display_version});
+    log.info("mlx-serve {s} (GGUF)\n", .{display_version});
     log.info("[args] model: {s}\n", .{gguf_path});
     log.info("[args] serve: {s}:{d}, ctx-size={d}\n", .{ host, port, model_ctx });
 
     var stub = try cpu_state_mod.buildGgufStubCpuState(allocator, engine, model_ctx);
     var stub_owned_by_registry = false;
     errdefer if (!stub_owned_by_registry) cpu_state_mod.freeCpuState(allocator, &stub);
-    stub.config.ctx_override = settings.ctx_size orelse 0;
+    @import("host/registry/model_settings_apply.zig").applyModelSettings(stub.config, stub.chat_config, &settings, spec.mtp_enabled);
 
     const model_id = blk: {
         const name = dirBasename(gguf_path);
@@ -2459,7 +2467,7 @@ fn runGgufServe(
 
     // The GGUF's size: /v1/models, /props and the eviction gate read it.
     const gguf_bytes: ?u64 = if (std.Io.Dir.cwd().statFile(io, gguf_path, .{})) |st| st.size else |_| null;
-    const entry = try registry.entryForFile(model_id, gguf_path, gguf_bytes);
+    const entry = try registry.entryForFile(model_id, model_dir, gguf_path, gguf_bytes);
     try registry.setDefault(entry.id);
     entry.keep_resident = settings.keep_resident orelse false; // before serve: no other thread reads the entry yet
 
@@ -2474,9 +2482,9 @@ fn runGgufServe(
         .config = stub.config,
         .tok = stub.tok,
         .chat_config = stub.chat_config,
-        .model_dir = gguf_path,
+        .model_dir = entry.path, // as a load on request passes it: `--drafter` is this path's
         .ctx_size = ctx_size,
-        .drafter_dir = "",
+        .drafter_dir = drafter_dir,
         .load_vision = false,
         .warmup_eager = false,
         .llama = server_mod.llama_settings,

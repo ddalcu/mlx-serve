@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const abi = @import("../../abi/engine.zig");
+const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const log = @import("../../sdk/util/log.zig");
 const proto = @import("protocol.zig");
 const families = @import("families.zig");
@@ -24,6 +25,20 @@ pub const Settings = struct {
     ple_memory_bytes: u64 = 0,
     /// Whether to load the checkpoint's vision tower (matches `--no-vision`).
     load_vision: bool = true,
+    /// A GGUF's projector file; null for a pack, whose tower is in its own shards.
+    mmproj: ?[]const u8 = null,
+
+    fn vision(self: Settings, io: std.Io, family: families.Family, dir: []const u8, config_json: []const u8) families.Vision {
+        if (!self.load_vision) return .none;
+        if (self.mmproj) |path| return .{ .mmproj = path };
+        return if (families.hasVisionWeights(io, gpa, family, dir, config_json)) .pack else .none;
+    }
+
+    /// The weight bytes a load of `dir` with `draft` bills: a pack's shards hold its tower, a GGUF's is a file more.
+    fn weightBytes(self: Settings, io: std.Io, dir: []const u8, draft: []const u8) u64 {
+        const tower = if (self.mmproj) |path| (if (self.load_vision) gguf_files.ggufBytes(io, path) else 0) else 0;
+        return dirSafetensorsBytes(io, dir) + dirSafetensorsBytes(io, draft) + tower;
+    }
 };
 
 pub const table: abi.Engine = .{
@@ -62,7 +77,7 @@ pub fn probe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callco
         out.* = abi.Verdict.refuse(.unsupported, "model architecture or quantization is not served by Splash");
         return false;
     };
-    const draft = families.findDraft(io, gpa, fam, dir, null, &.{}) orelse {
+    const draft = families.findDraft(io, gpa, fam, &.{families.packFolder(dir)}, null, &.{}) orelse {
         out.* = abi.Verdict.refuse(.unsupported, "no matching DFlash2 draft found on disk for Splash");
         return false;
     };
@@ -70,8 +85,9 @@ pub fn probe(model_dir: abi.Str, config_json: abi.Str, out: *abi.Verdict) callco
     return true;
 }
 
-/// The weight bytes a load of `dir` bills (`loadBytes`).
+/// The weight bytes a load of `dir` (a pack folder or a `.gguf`) bills (`loadBytes`).
 pub fn dirSafetensorsBytes(io: std.Io, dir: []const u8) u64 {
+    if (families.isGguf(dir)) return gguf_files.ggufBytes(io, dir);
     var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return 0;
     defer d.close(io);
     var total: u64 = 0;
@@ -93,10 +109,10 @@ fn loadBytes(o: *const abi.Open, bytes: *u64) callconv(.c) abi.Verdict {
     var settings_parsed = parseSettings(abi.items(u8, o.settings_json));
     defer if (settings_parsed) |*p| p.deinit();
     const s = if (settings_parsed) |p| p.value else Settings{};
-    const draft = families.findDraft(io, gpa, fam, dir, s.drafter, s.search_roots) orelse
+    const draft = families.findDraft(io, gpa, fam, &.{families.packFolder(dir)}, s.drafter, s.search_roots) orelse
         return abi.Verdict.refuse(.unsupported, "no matching DFlash2 draft found on disk for Splash");
     defer gpa.free(draft);
-    bytes.* = dirSafetensorsBytes(io, dir) + dirSafetensorsBytes(io, draft);
+    bytes.* = s.weightBytes(io, dir, draft);
     return .{};
 }
 
@@ -536,15 +552,14 @@ fn openBinary(bin: []const u8, o: *const abi.Open, info: *abi.Info, out: *abi.Ve
     var settings_parsed = parseSettings(abi.items(u8, o.settings_json));
     defer if (settings_parsed) |*p| p.deinit();
     const s = if (settings_parsed) |p| p.value else Settings{};
-    const draft = families.findDraft(io, gpa, fam, dir, s.drafter, s.search_roots) orelse {
+    const draft = families.findDraft(io, gpa, fam, &.{families.packFolder(dir)}, s.drafter, s.search_roots) orelse {
         out.* = abi.Verdict.refuse(.unsupported, "no matching DFlash2 draft found on disk for Splash");
         return null;
     };
     defer gpa.free(draft);
 
     const model_name = std.fs.path.basename(dir);
-    const want_vision = s.load_vision and families.hasVisionWeights(io, gpa, fam, dir, cfg);
-    const asm_dir = families.createAssembly(io, gpa, model_name, dir, draft, want_vision) catch {
+    const asm_dir = families.createAssembly(io, gpa, model_name, dir, cfg, draft, s.vision(io, fam, dir, cfg)) catch {
         out.* = abi.Verdict.refuse(.failed, "failed to create Splash assembly directory");
         return null;
     };
@@ -634,7 +649,7 @@ fn openBinary(bin: []const u8, o: *const abi.Open, info: *abi.Info, out: *abi.Ve
         return null;
     };
     asm_owned = true;
-    st.resident_bytes.store(dirSafetensorsBytes(st.io, dir) + dirSafetensorsBytes(st.io, draft), .monotonic);
+    st.resident_bytes.store(s.weightBytes(st.io, dir, draft), .monotonic);
 
     // Pump stderr on its own thread while waiting for Ready so Splash never stalls on a full pipe.
     st.stderr_thread = std.Thread.spawn(.{}, stderrPump, .{st}) catch null;
@@ -948,6 +963,36 @@ test "splash: table satisfies abi.Engine version and own_thread contract" {
     try testing.expect(table.media_rows != null);
 }
 
+test "splash: a GGUF's projector is billed once and linked, neither when images are off" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "draft");
+    for ([_][]const u8{ "m.gguf", "mmproj-m.gguf", "draft/config.json", "draft/model.safetensors" }, [_]u64{ 1000, 200, 7, 30 }) |name, size| {
+        const f = try tmp.dir.createFile(io, name, .{});
+        defer f.close(io);
+        try f.setLength(io, size);
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = try std.fs.path.join(a, &.{ base, "m.gguf" });
+    const tower = try std.fs.path.join(a, &.{ base, "mmproj-m.gguf" });
+    const cfg = "{\"text_config\":{\"model_type\":\"mistral_large5\",\"hidden_size\":3072,\"num_hidden_layers\":40,\"n_routed_experts\":512,\"vocab_size\":262144},\"vision_config\":{}}";
+    var host: abi.Host = .{ .ctx = undefined, .log = undefined, .wake = undefined };
+    for ([_]?[]const u8{ null, tower, tower }, [_]bool{ true, true, false }, [_]u64{ 1030, 1230, 1030 }) |mmproj, load_vision, want| {
+        const s: Settings = .{ .drafter = try std.fs.path.join(a, &.{ base, "draft" }), .load_vision = load_vision, .mmproj = mmproj };
+        const o: abi.Open = .{ .model_dir = .of(file), .model_type = .{}, .config_json = .of(cfg), .context = 0, .max_concurrent = 1, .memory_budget = 0, .settings_json = .of(try std.json.Stringify.valueAlloc(a, s, .{})), .options_json = .{}, .host = &host };
+        var bytes: u64 = 0;
+        try testing.expect(loadBytes(&o, &bytes).isOk());
+        try testing.expectEqual(want, bytes);
+        const linked = s.vision(io, .nemochonk_95b, file, cfg);
+        if (want > 1030) try testing.expectEqualStrings(tower, linked.mmproj) else try testing.expect(linked == .none);
+    }
+}
+
 test "splash: mediaRows reports family-specific merged tokens when vision is active and 0 when disabled" {
     var st: State = undefined;
     st.family = .qwen4_35b;
@@ -968,6 +1013,13 @@ test "splash: a NemoChonk image's rows end in break tokens and its last one in t
     var prompt = [_]u32{ 1, 10, 10, 10, 10, 10, 10, 10, 10, 2 };
     markRowEnds(&prompt, 1, families.visionGeometry(.nemochonk_95b, 56, 84).?);
     try testing.expectEqualSlices(u32, &.{ 1, 10, 10, 10, 12, 10, 10, 10, 13, 2 }, &prompt);
+
+    // A portrait one after it, text between: each image's ends are its own.
+    var two = [_]u32{ 1, 10, 10, 10, 10, 10, 10, 10, 10, 7, 10, 10, 10, 10, 10, 10, 10, 10, 10, 2 };
+    try testing.expectEqual(@as(u32, 9), mediaRows(&st, &.{ .kind = .image, .at = 10, .width = 56, .height = 84, .data = .{}, .hash = 0 }));
+    markRowEnds(&two, 1, families.visionGeometry(.nemochonk_95b, 56, 84).?);
+    markRowEnds(&two, 10, families.visionGeometry(.nemochonk_95b, 84, 56).?);
+    try testing.expectEqualSlices(u32, &.{ 1, 10, 10, 10, 12, 10, 10, 10, 13, 7, 10, 10, 12, 10, 10, 12, 10, 10, 13, 2 }, &two);
 }
 
 test "splash: trimAtEos strips trailing and mid-batch EOS tokens and respects ignore_eos" {

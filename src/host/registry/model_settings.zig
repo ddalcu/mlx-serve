@@ -4,6 +4,7 @@
 //! The app edits the file; the server owns applying it. A malformed file is
 //! logged and treated as empty: a settings typo must never stop a load.
 const std = @import("std");
+const builtin = @import("builtin");
 const env = @import("../../env.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -12,6 +13,7 @@ const generation = @import("../api/generation_settings.zig");
 const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
 const streamed = @import("../../sdk/weights/streamed.zig");
 const gguf_files = @import("../../sdk/quant/gguf/files.zig");
+const discovery = @import("discovery.zig");
 const ablation_field = @import("../../sdk/request/ablation.zig");
 const parseSizeArg = @import("../cli/cli.zig").parseSizeArg;
 
@@ -19,6 +21,14 @@ const parseSizeArg = @import("../cli/cli.zig").parseSizeArg;
 /// `/v1/models` row's `engines` use these names. No setting leaves the choice to the server.
 pub const Engine = enum { mlx, ane, llama, splash };
 pub const Qwen4Mode = @import("../../sdk/blocks/dit/w8a8.zig").Qwen4Mode;
+
+/// A GGUF's engine by its model's setting.
+pub const GgufChoice = struct {
+    /// The embedded engine the setting forces.
+    engine: ?engine_pick.Engine = null,
+    /// The setting names an engine beside MLX, llama.cpp or Splash: `--mlx-gguf` does not claim the file.
+    off_mlx: bool = false,
+};
 
 pub const Override = struct {
     ctx_size: ?u32 = null,
@@ -78,11 +88,12 @@ pub const Override = struct {
         };
     }
 
-    /// The embedded engine the setting forces on a GGUF, if it names one.
-    pub fn ggufEngine(o: Override) ?engine_pick.Engine {
-        return switch (o.engine orelse return null) {
-            .llama => .llama,
-            .mlx, .ane, .splash => null,
+    /// What the setting says of a GGUF's engine.
+    pub fn ggufChoice(o: Override) GgufChoice {
+        return switch (o.engine orelse return .{}) {
+            .llama => .{ .engine = .llama, .off_mlx = true },
+            .splash => .{ .off_mlx = builtin.os.tag == .macos }, // elsewhere the setting means nothing
+            .mlx, .ane => .{},
         };
     }
 
@@ -105,10 +116,24 @@ pub const Override = struct {
 pub const ModelPath = struct {
     path: []const u8,
     real: []const u8 = "",
+    /// Its other name, asked after the first: the `.gguf` its folder serves, or the folder it was discovered by.
+    also: []const u8 = "",
+    also_real: []const u8 = "",
+
+    /// The names of the model `--model named`, whose registry entry is at `path`. The caller owns them.
+    pub fn ofLaunch(alloc: std.mem.Allocator, io: std.Io, named: []const u8, path: []const u8) !ModelPath {
+        const own = try alloc.dupe(u8, gguf_files.trimTrailingSlash(named));
+        errdefer alloc.free(own);
+        const other = ggufOf(alloc, io, own) orelse ModelPath{ .path = try alloc.dupe(u8, path), .real = discovery.realPathOrEmpty(io, alloc, path) };
+        return .{ .path = own, .real = discovery.realPathOrEmpty(io, alloc, own), .also = other.path, .also_real = other.real };
+    }
+
+    pub fn dupe(self: ModelPath, arena: std.mem.Allocator) !ModelPath {
+        return .{ .path = try arena.dupe(u8, self.path), .real = try arena.dupe(u8, self.real), .also = try arena.dupe(u8, self.also), .also_real = try arena.dupe(u8, self.also_real) };
+    }
 
     pub fn deinit(self: ModelPath, alloc: std.mem.Allocator) void {
-        alloc.free(self.path);
-        alloc.free(self.real);
+        for ([_][]const u8{ self.path, self.real, self.also, self.also_real }) |s| alloc.free(s);
     }
 };
 
@@ -160,10 +185,10 @@ pub const Settings = struct {
     }
 
     /// The spelling `m`'s entry is keyed by: its own, else its real path (the app keys a
-    /// folder reached through a symlink by the folder it resolves to).
+    /// folder reached through a symlink by the folder it resolves to), else its other name's.
     fn keyOf(self: *const Settings, m: ModelPath) []const u8 {
-        if (m.real.len == 0 or self.entry(m.path) != null) return m.path;
-        return m.real;
+        for ([_][]const u8{ m.path, m.real, m.also, m.also_real }) |name| if (name.len > 0 and self.entry(name) != null) return name;
+        return if (m.real.len == 0) m.path else m.real;
     }
 
     /// The model path whose `alias` is `name`; a name claimed twice goes to the
@@ -530,12 +555,12 @@ pub const Cache = struct {
         return self.settings.ctxSize(self.settings.keyOf(model));
     }
 
-    /// `model_path`'s whole entry, as a load reads it (`lookupPack`), from the kept file; the caller owns it.
-    pub fn overrideFor(self: *Cache, io: std.Io, alloc: std.mem.Allocator, model_path: []const u8) Override {
+    /// `model`'s whole entry, as a load reads it (`lookupModel`), from the kept file; the caller owns it.
+    pub fn overrideFor(self: *Cache, io: std.Io, alloc: std.mem.Allocator, model: ModelPath) Override {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.refresh(io);
-        return lookupPack(&self.settings, alloc, io, model_path);
+        return lookupModel(&self.settings, alloc, io, model);
     }
 
     pub const CacheMemEdit = struct { bytes: ?u64 };
@@ -639,14 +664,14 @@ pub const Cache = struct {
     }
 };
 
-/// The embedded engine `model_path`'s setting forces, read without the load log (main.zig's GGUF route).
-pub fn ggufEngineFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) ?engine_pick.Engine {
+/// `ggufChoice` of `model_path`'s setting, read without the load log (main.zig's GGUF route).
+pub fn ggufChoiceFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) GgufChoice {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     var s = load(alloc, io, defaultPath(&buf));
     defer s.deinit();
     var o = lookupPack(&s, alloc, io, model_path);
     defer o.deinit(alloc);
-    return o.ggufEngine();
+    return o.ggufChoice();
 }
 
 /// `model_path`'s entry, the one lookup a load makes: its own key, else its real path's (a folder or file reached
@@ -663,6 +688,12 @@ pub fn lookupPack(s: *const Settings, alloc: std.mem.Allocator, io: std.Io, mode
     return s.lookup(alloc, s.keyOf(file));
 }
 
+/// The entry of a registered `model` under any of its names, else as `lookupPack` finds it.
+pub fn lookupModel(s: *const Settings, alloc: std.mem.Allocator, io: std.Io, model: ModelPath) Override {
+    const key = s.keyOf(model);
+    return if (s.entry(key) != null) s.lookup(alloc, key) else lookupPack(s, alloc, io, model.path);
+}
+
 /// The `.gguf` a pack registered by its folder serves; null for any other model. The caller owns it.
 pub fn ggufOf(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) ?ModelPath {
     if (std.mem.endsWith(u8, model_path, ".gguf")) return null;
@@ -674,11 +705,12 @@ pub fn ggufOf(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) ?Mod
 
 /// The one call load sites make: read the default file, look the model up, log
 /// a hit. The caller owns the result (`Override.deinit`).
-pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8) Override {
+pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model: ModelPath) Override {
+    const model_path = model.path;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     var s = load(alloc, io, defaultPath(&buf));
     defer s.deinit();
-    var o = lookupPack(&s, alloc, io, model_path);
+    var o = lookupModel(&s, alloc, io, model);
     if (o.drafter) |d| if (std.fs.path.isAbsolute(d)) {
         var cfg_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cfg = std.fmt.bufPrint(&cfg_buf, "{s}/config.json", .{d}) catch "";
@@ -1020,11 +1052,11 @@ test "model_settings: engine names an engine; it outranks the ane switch and for
     const t = std.testing.allocator;
     const a = s.lookup(t, "/m/a");
     try std.testing.expectEqual(@as(?bool, true), a.aneChoice());
-    try std.testing.expectEqual(@as(?engine_pick.Engine, null), a.ggufEngine());
+    try std.testing.expectEqual(GgufChoice{}, a.ggufChoice());
     try std.testing.expectEqual(@as(?bool, false), s.lookup(t, "/m/b").aneChoice());
     // A removed engine's name reads as no setting.
     try std.testing.expect(s.lookup(t, "/m/c").isEmpty());
-    try std.testing.expectEqual(@as(?engine_pick.Engine, .llama), s.lookup(t, "/m/d").ggufEngine());
+    try std.testing.expectEqual(GgufChoice{ .engine = .llama, .off_mlx = true }, s.lookup(t, "/m/d").ggufChoice());
     try std.testing.expectEqual(@as(?bool, true), s.lookup(t, "/m/d").aneChoice());
     try std.testing.expect(s.lookup(t, "/m/e").isEmpty());
     try std.testing.expect(s.lookup(t, "/m/f").isEmpty());

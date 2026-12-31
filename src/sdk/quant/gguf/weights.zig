@@ -1741,6 +1741,7 @@ test "real model loads into a weight map (a real GGUF, env-gated)" {
             try std.testing.expectEqualSlices(c_int, &.{@intCast(hp.n_heads)}, mlx.getShape(map.get("model.layers.0.self_attn.softmax_offset").?));
             try std.testing.expect(map.get("model.layers.2.mlp.switch_mlp.up_proj.weight") != null);
         },
+        .nemochonk => return error.UnsupportedArch, // no weights loader
         .inkling2 => |hp| {
             const q = arch_mod.inkling2.stacked_msg_query;
             try std.testing.expectEqualSlices(c_int, &.{ @intCast(hp.core_end - hp.core_start), 4, @intCast(hp.hidden) }, mlx.getShape(map.get(q).?));

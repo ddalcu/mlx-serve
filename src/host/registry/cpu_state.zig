@@ -8,6 +8,8 @@ const chat_mod = @import("../chat/chat.zig");
 const model_discovery = @import("discovery.zig");
 const gguf_meta = @import("../../sdk/quant/gguf/engine_pick.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
+const GgufChoice = @import("model_settings.zig").GgufChoice;
+const splash_families = @import("../../engines/splash/families.zig");
 const log = @import("../../sdk/util/log.zig");
 const ModelConfig = model_mod.ModelConfig;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -29,6 +31,12 @@ pub const CpuState = struct {
     gguf: ?GgufRoute = null,
 };
 
+/// The `.gguf` MLX serves at `model_dir` (`--mlx-gguf`), null when it claims none or the model's setting `choice` names
+/// another engine. Startup and a load on request both route by it. Caller frees.
+pub fn mlxGgufPath(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, choice: GgufChoice) ?[]u8 {
+    return if (choice.off_mlx) null else mlx_gguf.servablePath(io, allocator, model_dir);
+}
+
 /// Phase D: parse config.json, tokenizer, and chat config from `model_dir`
 /// into heap pointers ready to hand off to `LoadRequest`. Mirrors the
 /// pre-load that main.zig does for the startup model in serve mode.
@@ -37,16 +45,16 @@ pub const CpuState = struct {
 /// is registered AFTER the successful init so a downstream failure doesn't
 /// call deinit on uninitialized memory. `ModelConfig.deinit` frees the config's
 /// one owned field; `allocator.destroy` alone would leak it.
-/// `gguf_engine` (the model's engine setting) forces a GGUF's embedded engine over its header and src/sdk/quant/gguf.
-pub fn preloadCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, gguf_ctx_size: u32, gguf_engine: ?gguf_meta.Engine) !CpuState {
+/// `choice` (the model's engine setting) outranks src/sdk/quant/gguf's claim on a GGUF.
+pub fn preloadCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, gguf_ctx_size: u32, choice: GgufChoice) !CpuState {
     // GGUF first — mirrors `--model` routing in main.zig, where isGgufPath
     // is checked before any config.json read ("GGUF files bypass the MLX
     // dispatch entirely"). The embedded engine owns the real tokenizer +
     // chat template, so the CPU state is a stub, like the media path below.
-    const mlx_gguf_path = if (gguf_engine == null) mlx_gguf.servablePath(io, allocator, model_dir) else null;
+    const mlx_gguf_path = mlxGgufPath(io, allocator, model_dir, choice);
     defer if (mlx_gguf_path) |p| allocator.free(p);
     if (mlx_gguf_path == null and model_discovery.isGgufModelPath(io, model_dir)) {
-        return preloadGgufCpuState(allocator, io, model_dir, gguf_ctx_size, gguf_engine);
+        return preloadGgufCpuState(allocator, io, model_dir, gguf_ctx_size, choice.engine);
     }
 
     // Media model (image/audio/video): the engine owns the real tokenizer +
@@ -88,6 +96,20 @@ fn preloadTextCpuState(allocator: std.mem.Allocator, io: std.Io, model_dir: []co
     cc.media_ids = config.mediaPlaceholderIds();
 
     return .{ .config = config, .tok = tok, .chat_config = cc };
+}
+
+/// The CPU state of the GGUF at `path` for an engine that takes the host's token ids (Splash), where llama.cpp's own
+/// tokenizer leaves the host a stub: parsed from the model dir the file stands in for. `tower`: Splash loads a projector.
+pub fn ggufTextCpuState(allocator: std.mem.Allocator, io: std.Io, path: []const u8, tower: bool) !CpuState {
+    const dir_path = try splash_families.createPrivateDir(io, allocator);
+    defer allocator.free(dir_path);
+    defer splash_families.removeAssembly(io, dir_path);
+    {
+        var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+        defer dir.close(io);
+        try mlx_gguf.writeSidecars(io, allocator, path, tower, dir);
+    }
+    return preloadTextCpuState(allocator, io, dir_path);
 }
 
 /// Frees the three CPU-state pointers. Does NOT free `s.gguf` — the
@@ -191,4 +213,64 @@ test "buildGgufStubCpuState: the stub names its model_type and leaves unknown ge
     try std.testing.expectEqual(@as(u32, 0), s.config.max_position_embeddings);
     try std.testing.expect(s.gguf == null); // the route is attached by preloadGgufCpuState
     try std.testing.expectEqual(@as(usize, 0), s.chat_config.chat_template.len);
+}
+
+test "ggufTextCpuState: the file's own tokenizer, template and config, and nothing left behind" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const env = @import("../../env.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "scratch");
+    const bytes = try @import("../../testing/muse_gguf.zig").build(a, 1048576, &.{ "h", "i", "hi", "<|begin|>", "<|end|>" }, &.{ 1, 1, 1, 3, 3 });
+    defer a.free(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.gguf", .data = bytes });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fmt.allocPrint(a, "{s}/m.gguf", .{base});
+    defer a.free(path);
+    const scratch = try std.fmt.allocPrintSentinel(a, "{s}/scratch", .{base}, 0);
+    defer a.free(scratch);
+    var saved = env.override(.TMPDIR, scratch.ptr);
+    defer saved.restore();
+
+    var s = try ggufTextCpuState(a, io, path, false);
+    defer freeCpuState(a, &s);
+    try std.testing.expectEqual(@as(u32, 6656), s.config.hidden_size);
+    try std.testing.expectEqual(@as(u32, 4), s.config.eosTokenSlice()[0]);
+    const ids = try s.tok.encode(a, "hi<|end|>");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 2, 4 }, ids);
+    try std.testing.expectEqualStrings("{{ messages[0].content }}", s.chat_config.chat_template);
+    var left = try tmp.dir.openDir(io, "scratch", .{ .iterate = true });
+    defer left.close(io);
+    var it = left.iterate();
+    try std.testing.expect(try it.next(io) == null);
+}
+
+test "ggufTextCpuState: a NemoChonk prompt opens with one BOS, and its image tokens are known only with a projector" {
+    if (comptime @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var f = try @import("../../sdk/quant/gguf/arch/nemochonk.zig").testFile(a, 1_048_576);
+    defer f.deinit();
+    try @import("../../sdk/testing/gguf_file.zig").write(io, a, tmp.dir, "m.gguf", &f);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPathFile(io, "m.gguf", &buf)];
+    for ([_]bool{ false, true }) |tower| {
+        var s = try ggufTextCpuState(a, io, path, tower);
+        defer freeCpuState(a, &s);
+        try std.testing.expectEqualStrings("mistral_large5", s.config.model_type);
+        try std.testing.expectEqual(tower, s.config.has_vision);
+        try std.testing.expectEqual(@as(u32, 2), s.config.eosTokenSlice()[0]);
+        const messages = [_]chat_mod.Message{.{ .role = "user", .content = "don't 12345" }};
+        const ids = try chat_mod.formatChat(a, s.tok, &messages, s.chat_config, null, null, true, null, false);
+        defer a.free(ids);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 3 }, ids[0..2]);
+        try std.testing.expectEqual(@as(?usize, null), std.mem.indexOfScalarPos(u32, ids, 1, 1));
+        try std.testing.expect(std.mem.indexOf(u32, ids, &.{ 1256, 1257, 1032, 1258, 1259 }) != null);
+    }
 }

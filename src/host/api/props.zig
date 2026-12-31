@@ -24,7 +24,6 @@ const Conn = @import("../http/conn.zig").Conn;
 const KvAttnMode = @import("request_options.zig").KvAttnMode;
 const defaultEnableMtp = @import("request_options.zig").defaultEnableMtp;
 const dsv4DraftStages = @import("request_options.zig").dsv4DraftStages;
-const configuredKvQuantFor = @import("../http/server.zig").configuredKvQuantFor;
 const resolvedPrefixCacheMem = @import("admission.zig").resolvedPrefixCacheMem;
 const PldDefaults = @import("request_options.zig").PldDefaults;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
@@ -183,17 +182,8 @@ fn propsSettingsFor(io: std.Io, lm: *LoadedModel) PropsSettings {
     const engine_mtp = if (lm.engine) |e| e.kind != .ane and e.kind != .splash and e.caps().drafts else false;
     const gen = sampling.requestProfile(io, lm);
     var out = embeddedEngineSettings(mlxPropsSettingsWithProfile(lm, gen), engine, engine_mtp);
-    if (engine == .ane) out.kv_quant = "off";
-    if (engine == .splash) {
-        out.drafter = "dflash";
-        out.kv_quant = served_mod.splashKvName(lm.config.?.kv_quant_override);
-    }
+    if (engine == .splash) out.drafter = "dflash";
     return out;
-}
-
-fn engineIs(lm: *const LoadedModel, kind: PropsEngine) bool {
-    const e = lm.engine orelse return false;
-    return e.kind == kind;
 }
 
 /// Effective sampling defaults for an omitted request field. The loaded arm calls
@@ -260,11 +250,10 @@ pub fn noModelPropsSettings(gen: generation_settings.Profile) PropsSettings {
 
 pub fn mlxPropsSettingsWithProfile(lm: *LoadedModel, gen: generation_settings.Profile) PropsSettings {
     const config = lm.config.?;
-    const kv = configuredKvQuantFor(config);
     const mp = mlx_engine.modelProps(lm);
     var out = noModelPropsSettings(gen);
     out.engine = "mlx";
-    out.kv_quant = if (engineIs(lm, .llama)) @tagName(http_server.llama_settings.kv_quant) else kv.wireName();
+    out.kv_quant = served_mod.kvName(if (lm.engine) |e| e.kind else .mlx, config);
     out.decode_attn_quant = mp.decode_attn_quant;
     out.mtp_loaded = mp.mtp_loaded;
     out.mtp_default_on = defaultEnableMtp(lm.mtp != null, dsv4DraftStages(lm));

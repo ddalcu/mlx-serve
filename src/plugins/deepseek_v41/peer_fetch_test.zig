@@ -262,7 +262,7 @@ test "dsv41 peer fetch: v41ServableFiles builds a servable pack with byte tokeni
     var buf: [512]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
 
-    var state = try cpu_state.preloadCpuState(testing.allocator, io, dir, 0, null);
+    var state = try cpu_state.preloadCpuState(testing.allocator, io, dir, 0, .{});
     defer cpu_state.freeCpuState(testing.allocator, &state);
     try testing.expectEqual(@as(u32, 320), state.config.vocab_size);
     try testing.expect(state.chat_config.chat_template.len > 0);
@@ -1859,7 +1859,7 @@ const LiveNode = struct {
         n.entry = try n.reg.registerStub("dsv41-tiny", dir, 1);
         try n.reg.setDefault("dsv41-tiny");
 
-        var cpu = try cpu_state.preloadCpuState(a, io, dir, 0, null);
+        var cpu = try cpu_state.preloadCpuState(a, io, dir, 0, .{});
         errdefer cpu_state.freeCpuState(a, &cpu);
 
         n.sch = try mlx_engine.start(a, io, .{

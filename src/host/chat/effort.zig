@@ -61,14 +61,41 @@ fn dsv41EffortFor(effort: ?[]const u8) []const u8 {
     return "high";
 }
 
-/// OpenAI's effort vocabulary -> Mistral v15's low|high|max (or "none" when thinking is off or explicitly "none"; default "high").
-fn mistralEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
-    if (!enable_thinking) return "none";
+/// OpenAI's effort vocabulary -> Mistral v15's low|high|max (default "high"). Thinking off, or "none", is "none", and low
+/// where the template raises on any word but its levels (a NemoChonk GGUF's).
+fn mistralEffortFor(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    const off = if (refusesNoneEffort(tpl)) "low" else "none";
+    if (!enable_thinking) return off;
     const e = effort orelse return "high";
-    if (std.mem.eql(u8, e, "none")) return "none";
+    if (std.mem.eql(u8, e, "none")) return off;
     if (std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low")) return "low";
     if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max") or std.mem.eql(u8, e, "ultra")) return "max";
     return "high";
+}
+
+/// Whether the template tests a value against a list of effort levels (`not in [...]`, or `(...)`) that leaves out 'none',
+/// in either quotes and any spacing.
+fn refusesNoneEffort(tpl: []const u8) bool {
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, tpl, at, "not")) |not| {
+        at = not + 3;
+        const in = std.mem.trimStart(u8, tpl[at..], &std.ascii.whitespace);
+        if (in.len == tpl.len - at or !std.mem.startsWith(u8, in, "in")) continue;
+        const list = std.mem.trimStart(u8, in[2..], &std.ascii.whitespace);
+        if (list.len == 0 or (list[0] != '[' and list[0] != '(')) continue;
+        const end = std.mem.indexOfScalar(u8, list, if (list[0] == '[') ']' else ')') orelse continue;
+        var levels: usize = 0;
+        var none = false;
+        var words = std.mem.tokenizeAny(u8, list[1..end], ", \t\r\n");
+        while (words.next()) |quoted| {
+            if (quoted.len < 2 or (quoted[0] != '\'' and quoted[0] != '"') or quoted[quoted.len - 1] != quoted[0]) continue;
+            const word = quoted[1 .. quoted.len - 1];
+            levels += @intFromBool(std.mem.eql(u8, word, "low") or std.mem.eql(u8, word, "high"));
+            none = none or std.mem.eql(u8, word, "none");
+        }
+        if (levels == 2 and !none) return true;
+    }
+    return false;
 }
 
 /// OpenAI's effort vocabulary -> GLM-5-Next's low|high|max (the template's default is max).
@@ -216,7 +243,7 @@ fn familyEffort(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool) ?[]
     // Before Qwen3.8's sniff: Muse 1.5 also spells 'xhigh', but its vocabulary keeps high.
     if (isMuseEffortTemplate(tpl)) return muse15EffortFor(effort, enable_thinking);
     if (isQwen38EffortTemplate(tpl)) return qwen38EffortFor(effort, enable_thinking);
-    if (std.mem.indexOf(u8, tpl, "[MODEL_SETTINGS]") != null) return mistralEffortFor(effort, enable_thinking);
+    if (std.mem.indexOf(u8, tpl, "[MODEL_SETTINGS]") != null) return mistralEffortFor(tpl, effort, enable_thinking);
     if (std.mem.indexOf(u8, tpl, "reasoning_effort in ['low', 'high']") != null) return glm5EffortFor(effort);
     if (isKolibriEffortTemplate(tpl)) return kolibriEffortFor(effort, enable_thinking);
     if (std.mem.indexOf(u8, tpl, "Thinking effort level") != null) return inklingEffortFor(tpl, effort, enable_thinking);
@@ -838,6 +865,7 @@ test "reasoningLevelsPart: every advertised value, sent back as reasoning_effort
         "{{ messages }}['xhigh', 'high', 'low', 'off']",
         "{%- set reasoning_effort_map = {} -%}<|start|>assistant to=self<|message|>",
         "{{ messages }}[MODEL_SETTINGS]",
+        @embedFile("../../fixtures/nemochonk_gguf_chat_template.jinja"),
         "reasoning_effort in ['low', 'high']",
         "{%- set _sv_reasoning_effort = reasoning_effort -%}",
         "{%- set think_tag = 'ifm|think' -%}",
@@ -871,6 +899,43 @@ test "reasoningLevelsPart: every advertised value, sent back as reasoning_effort
             if (enable) try testing.expectEqualStrings(w, rendered);
         }
     }
+}
+
+test "thinking off on a Mistral template: low where its level guard refuses none, however the guard is spelled; else none" {
+    const a = testing.allocator;
+    const render = @import("render.zig");
+    const messages = [_]Message{.{ .role = "user", .content = "Hi" }};
+    const guard = "effort not in ['low', 'high', 'max']";
+    const fixture = @embedFile("../../fixtures/nemochonk_gguf_chat_template.jinja");
+    for ([_]struct { guard: []const u8, want: []const u8 = "low", renders: bool = true }{
+        .{ .guard = guard },
+        .{ .guard = "effort not in [\"low\", \"high\", \"max\"]" },
+        .{ .guard = "effort  not  in ['low','high','max']" },
+        .{ .guard = "effort not in [ \"low\",\n 'high', \"max\" ]" },
+        .{ .guard = "effort not in ('low', 'high', 'max')" },
+        .{ .guard = "effort not in ['none', 'low', 'high', 'max']", .want = "none" },
+        // A spelling nothing here reads: the template fails by itself, which its load asks first.
+        .{ .guard = "not (effort == 'low' or effort == 'high' or effort == 'max')", .renders = false },
+    }) |c| {
+        errdefer std.debug.print("{s}\n", .{c.guard});
+        const tpl = try std.mem.replaceOwned(u8, a, fixture, guard, c.guard);
+        defer a.free(tpl);
+        try testing.expect(std.mem.indexOf(u8, tpl, c.guard) != null);
+        const cfg = ChatConfig{ .chat_template = tpl, .bos_token = "<s>", .eos_token = "</s>", .add_bos_token = false, .allocator = a };
+        try testing.expectEqual(c.renders, try render.rendersThinkingOnAndOff(a, &cfg));
+        if (!c.renders) continue;
+        for ([_]?[]const u8{ null, "none" }) |effort| for ([_]bool{ false, true }) |thinking| {
+            if (thinking and effort == null) continue;
+            const text = try render.renderChatTemplate(a, &messages, &cfg, null, null, thinking, effort, false);
+            defer a.free(text);
+            const want = try std.fmt.allocPrint(a, "<s>[MODEL_SETTINGS]{{\"reasoning_effort\": \"{s}\"}}[/MODEL_SETTINGS][INST]Hi[/INST]", .{c.want});
+            defer a.free(want);
+            try testing.expectEqualStrings(want, text);
+        };
+    }
+    // Other Mistral templates keep their own off word.
+    for ([_][]const u8{ "{{ messages }}[MODEL_SETTINGS]", "[MODEL_SETTINGS]{% if effort in ['none', 'minimal'] %}{% endif %}", "[MODEL_SETTINGS]{% if role not in ['user', 'tool'] %}{% endif %}" }) |tpl|
+        try testing.expectEqualStrings("none", mistralEffortFor(tpl, null, false));
 }
 
 test "reasoning metadata: Inkling2 numeric aliases collapse without changing request words" {
