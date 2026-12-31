@@ -582,10 +582,7 @@ private struct RecommendedModelTableRow: View {
                     .font(.app(.body)) }
                     .controlSize(.small)
                 if let error = state.error {
-                    Text(error)
-                        .font(.app(.caption2))
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
+                    DownloadFailureNote(repoId: pick.repoId, error: error)
                 }
             }
         } else {
@@ -1145,6 +1142,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
             Button { card = ModelCardRequest(repoId: bundle.primaryRepo, title: preset.name) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 Text(L10n.text(preset.name))
@@ -1169,17 +1167,15 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
                     .font(.app(.caption2).weight(.medium))
                     .foregroundStyle(.orange)
                 }
-
-                if let active, active.state.status == .failed, let error = active.state.error {
-                    Text(error)
-                        .font(.app(.caption2))
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
-                }
             }
             .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            if let active, active.state.status == .failed, let error = active.state.error {
+                DownloadFailureNote(repoId: active.repo, error: error)
+            }
+            }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             VStack(alignment: .trailing, spacing: 4) {
@@ -1706,12 +1702,17 @@ private struct ModelBrowserRow: View {
                 downloadingCell(progress: progress)
 
             case .failed(let resumable):
-                Button {
-                    startDownload()
-                } label: { Text(L10n.text(resumable ? "Resume" : "Retry"))
-                    .font(.app(.body)) }
-                .font(.app(.callout))
-                .controlSize(.small)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Button {
+                        startDownload()
+                    } label: { Text(L10n.text(resumable ? "Resume" : "Retry"))
+                        .font(.app(.body)) }
+                    .font(.app(.callout))
+                    .controlSize(.small)
+                    if let error = state?.error {
+                        DownloadFailureNote(repoId: model.id, error: error)
+                    }
+                }
 
             case .notDownloaded(let resumable):
                 Button {
@@ -2522,10 +2523,7 @@ private struct ActiveDownloadRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 } else if state.status == .failed, let error = state.error {
-                    Text(error)
-                        .font(.app(.caption))
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
+                    DownloadFailureNote(repoId: repoId, error: error)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2560,6 +2558,28 @@ private struct ActiveDownloadRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+    }
+}
+
+/// A failed transfer's whole reason, selectable, with a way to put the row away.
+private struct DownloadFailureNote: View {
+    let repoId: String
+    let error: String
+    @EnvironmentObject var downloads: DownloadManager
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 4) {
+            Text(error)
+                .font(.app(.caption2))
+                .foregroundStyle(.red)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Button { downloads.dismissFailure(repoId) } label: {
+                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
     }
 }
 

@@ -1043,3 +1043,26 @@ final class HuggingFaceStubProtocol: URLProtocol {
         return (start, min(end, size - 1))
     }
 }
+
+/// Dismissing a failed row must not cost the bytes a Resume would continue from.
+@MainActor
+final class DismissFailedDownloadTests: XCTestCase {
+    func testDismissDropsTheRowAndKeepsThePartialFile() throws {
+        let root = NSTemporaryDirectory() + "mlx-serve-dismiss-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let dir = DownloadManager.newLayoutDir(rootDir: root, repoId: "acme/broken")
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let partial = (dir as NSString).appendingPathComponent("model.safetensors.partial")
+        try Data(count: 16).write(to: URL(fileURLWithPath: partial))
+        let manager = DownloadManager(modelsRoot: root)
+        manager.downloads["acme/broken"] = .init(status: .failed, error: "HTTP 500")
+        manager.downloads["acme/running"] = .init(status: .downloading)
+
+        manager.dismissFailure("acme/broken")
+        manager.dismissFailure("acme/running")
+
+        XCTAssertNil(manager.downloads["acme/broken"])
+        XCTAssertNotNil(manager.downloads["acme/running"], "only a failed row can be dismissed")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partial))
+    }
+}

@@ -1707,6 +1707,12 @@ class DownloadManager: ObservableObject {
         }
     }
 
+    /// Put a failed row away. Unlike `cancel` it deletes nothing, so what arrived can still be resumed.
+    func dismissFailure(_ repoId: String) {
+        guard downloads[repoId]?.status == .failed else { return }
+        downloads.removeValue(forKey: repoId)
+    }
+
     /// Post-await cleanup for the start() wrappers. When the task was cancelled
     /// mid-flight, drop the (possibly `.failed`) row and wipe the whole download
     /// dir. Runs after `download()` has fully returned, so the file handle is
