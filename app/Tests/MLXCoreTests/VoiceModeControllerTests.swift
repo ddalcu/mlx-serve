@@ -304,6 +304,22 @@ final class VoiceModeControllerTests: XCTestCase {
 
     // MARK: Chat-window voice (its own instance: no wake word, the tray yields the mic)
 
+    func testChatWithMissingNemotronStartsOnlyWhenTheModelHearsAudioDirectly() async {
+        for hears in [false, true] {
+            let rec = FakeRecognizer()
+            let c = VoiceModeController(recognizer: rec, synthesizer: FakeSynth(), voices: Self.testVoices,
+                                        loadingCue: FakeCue(), chime: FakeWakeChime(), chatMode: true)
+            c.modelSpeaks = { hears }
+            let ready = VoicePreflight.asrReady(wantsWords: rec.wantsWords?() ?? true, onDisk: false)
+            rec.preflightSnapshot = .init(micAuthorized: true, asrReady: ready, engine: .nemotron)
+            let began = await c.begin()
+            XCTAssertEqual(began, hears)
+            XCTAssertEqual(c.setupIssue, hears ? nil : .nemotronMissing)
+            XCTAssertEqual(rec.startCount, hears ? 1 : 0)
+            c.end()
+        }
+    }
+
     func testChatVoiceNeedsNoWakeWord() async {
         let rec = FakeRecognizer(); let runner = FakeRunner()
         let c = VoiceModeController(recognizer: rec, synthesizer: FakeSynth(), voices: Self.testVoices,

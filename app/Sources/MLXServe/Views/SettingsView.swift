@@ -3473,8 +3473,9 @@ private struct TranscribeSectionContent: View {
     var body: some View {
         SettingsRow(title: "Transcription model", explainer: "What turns speech into words for dictation, voice mode, Telegram voice notes and tray transcripts. Nemotron 3.5 Transcribe is one model that also times words, tells speakers apart and writes the notes; it has to be on this Mac (convert NVIDIA's checkpoint with scripts/convert_nemotron_transcribe.py).") {
             Picker("", selection: $appState.serverOptions.transcribeEngine) {
-                ForEach(ServerOptions.TranscribeEngine.allCases) { engine in
+                ForEach(VoiceASR.pickerEngines(in: appState.localModels, selected: appState.serverOptions.transcribeEngine)) { engine in
                     Text(verbatim: L10n.text(engine.label)).font(.app(.body)).tag(engine)
+                        .disabled(!VoiceASR.canSelect(engine, in: appState.localModels))
                 }
             }
             .labelsHidden()
