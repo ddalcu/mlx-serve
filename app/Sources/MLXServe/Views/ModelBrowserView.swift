@@ -543,7 +543,7 @@ private struct RecommendedModelTableRow: View {
                         .foregroundStyle(.red.opacity(0.7))
                 }
                 .buttonStyle(.plain)
-                .help("Delete model")
+                .hoverCard("Delete model")
                 .alert("Delete Model", isPresented: $confirmDelete) {
                     Button(role: .cancel) {} label: { Text("Cancel")
                         .font(.app(.body)) }
@@ -574,7 +574,7 @@ private struct RecommendedModelTableRow: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Cancel download")
+                .hoverCard("Cancel download", warning: downloads.cancelWarning(pick.repoId))
             }
         } else if let state, state.status == .failed {
             VStack(alignment: .trailing, spacing: 2) {
@@ -641,6 +641,7 @@ private struct DiscoverPane: View {
                             Image(systemName: "xmark.circle.fill")
                         }
                         .buttonStyle(.plain)
+                        .hoverCard("Clear")
                         .foregroundStyle(.secondary)
                         .font(.app(.body))
                     }
@@ -800,6 +801,7 @@ private struct MyModelsPane: View {
                 if !filter.isEmpty {
                     Button { filter = "" } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.plain)
+                        .hoverCard("Clear")
                         .foregroundStyle(.secondary).font(.app(.body))
                 }
             }
@@ -1207,7 +1209,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
                         .foregroundStyle(.red.opacity(0.7))
                 }
                 .buttonStyle(.plain)
-                .help("Delete model")
+                .hoverCard("Delete model")
                 .alert("Delete Model", isPresented: $confirmDelete) {
                     Button(role: .cancel) {} label: { Text("Cancel")
                         .font(.app(.body)) }
@@ -1237,7 +1239,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Cancel download")
+                .hoverCard("Cancel download", warning: downloads.cancelWarning(bundle))
             }
         } else if active?.state.status == .failed {
             Button { startDownload() } label: { Text("Retry")
@@ -1736,6 +1738,7 @@ private struct ModelBrowserRow: View {
             // A bundle download's task is keyed by the BUNDLE id — a per-repo
             // pause or cancel would only touch state, not stop the loop.
             TransferControls(paused: false,
+                             cancelWarning: mediaBundle.map { downloads.cancelWarning($0) } ?? downloads.cancelWarning(model.id),
                              onPause: { if let b = mediaBundle { downloads.pauseBundle(b) } else { downloads.pause(model.id) } },
                              onResume: {},
                              onCancel: {
@@ -1754,7 +1757,7 @@ private struct ModelBrowserRow: View {
         }
         .buttonStyle(.plain)
         .font(.app(.callout))
-        .help("Delete model")
+        .hoverCard("Delete model")
         .alert("Delete Model", isPresented: $confirmDelete) {
             Button(role: .cancel) {} label: { Text("Cancel")
                 .font(.app(.body)) }
@@ -2306,11 +2309,13 @@ private struct LocalModelRow: View {
                     .buttonStyle(.plain)
                     .font(.app(.callout))
                     .disabled(downloads.downloads[check.repo]?.status == .downloading)
-                    .help(L10n.format(update.files == 1
-                                      ? "Update from %@: %lld file, %@"
-                                      : "Update from %@: %lld files, %@",
-                                      check.repo, Int64(update.files),
-                                      ByteCountFormatter.string(fromByteCount: update.bytes, countStyle: .file)))
+                    .hoverCard(HoverCard(
+                        title: L10n.text("Update"),
+                        body: L10n.format(update.files == 1
+                                          ? "Update from %@: %lld file, %@"
+                                          : "Update from %@: %lld files, %@",
+                                          check.repo, Int64(update.files),
+                                          ByteCountFormatter.string(fromByteCount: update.bytes, countStyle: .file))))
                 }
                 if model.isChatPickable {
                     Button { settings = settingsRequest } label: {
@@ -2319,7 +2324,7 @@ private struct LocalModelRow: View {
                     }
                     .buttonStyle(.plain)
                     .font(.app(.callout))
-                    .help(hasOverrides ? "Model settings (this model has its own context / KV settings)" : "Model settings")
+                    .hoverCard("Model settings", hasOverrides ? "Custom settings are active for this model." : "")
                 }
                 if isActivelyDownloading {
                     // The trash's slot: deleting files under a live transfer
@@ -2341,6 +2346,7 @@ private struct LocalModelRow: View {
                                 .help(live.state.statusText)
                         }
                         TransferControls(paused: false,
+                                         cancelWarning: downloads.cancelWarning(live.repoId),
                                          onPause: { downloads.pause(live.repoId) },
                                          onResume: {},
                                          onCancel: { downloads.cancel(live.repoId) })
@@ -2355,14 +2361,14 @@ private struct LocalModelRow: View {
                     }
                     .buttonStyle(.plain)
                     .font(.app(.callout))
-                    .help("Resume this download")
+                    .hoverCard("Resume this download", "Fetches only what is missing.")
                     Button { confirmDelete = true } label: {
                         Image(systemName: "trash")
                             .foregroundStyle(.red.opacity(0.7))
                     }
                     .buttonStyle(.plain)
                     .font(.app(.callout))
-                    .help("Delete this broken folder")
+                    .hoverCard("Delete this broken folder")
                 } else if ModelRowActions.showsLock(model, unlocked: unlocked) {
                     // Locked, not read-only. This slot used to hold an `Image`
                     // of an external-drive/cloud glyph nobody could read, which
@@ -2376,7 +2382,7 @@ private struct LocalModelRow: View {
                     }
                     .buttonStyle(.plain)
                     .font(.app(.callout))
-                    .help(ModelRowActions.lockHelp(model))
+                    .hoverCard("Unlock to delete", ModelRowActions.lockHelp(model))
                 } else {
                     Button {
                         confirmDelete = true
@@ -2386,9 +2392,10 @@ private struct LocalModelRow: View {
                     }
                     .buttonStyle(.plain)
                     .font(.app(.callout))
-                    .help(model.defect != nil
+                    .hoverCard(model.defect != nil
                           ? "Delete this broken folder"
-                          : (model.quantFile != nil ? "Delete this quant" : "Delete model"))
+                          : (model.quantFile != nil ? "Delete this quant" : "Delete model"),
+                               model.defect == nil && model.quantFile != nil ? "Other quants of this model stay." : "")
                 }
 
                 // Reveal in Finder — rightmost, on EVERY row. Six other panes
@@ -2401,7 +2408,7 @@ private struct LocalModelRow: View {
                 }
                 .buttonStyle(.plain)
                 .font(.app(.callout))
-                .help(ModelRowActions.revealHelp(model))
+                .hoverCard(ModelRowActions.revealHelp(model))
             }
             .frame(width: ModelBrowserMetrics.localActionsWidth, alignment: .trailing)
         }
@@ -2540,6 +2547,7 @@ private struct ActiveDownloadRow: View {
                             .foregroundStyle(.secondary)
                     }
                     TransferControls(paused: state.status == .paused,
+                                     cancelWarning: downloads.cancelWarning(repoId),
                                      onPause: { downloads.pause(repoId) },
                                      onResume: { downloads.retry(repoId: repoId) { appState.refreshModels() } },
                                      onCancel: {

@@ -461,13 +461,13 @@ struct VoiceGenView: View {
                             Spacer()
                             if clipPlayer.playingPath == url.path {
                                 Button { clipPlayer.stop() } label: { Image(systemName: "stop.circle.fill") }
-                                    .buttonStyle(.borderless).help("Stop preview")
+                                    .buttonStyle(.borderless).hoverCard("Stop preview")
                             } else {
                                 Button { play(url.path) } label: { Image(systemName: "play.circle") }
-                                    .buttonStyle(.borderless).help("Preview reference")
+                                    .buttonStyle(.borderless).hoverCard("Preview reference")
                             }
                             Button { clearReference() } label: { Image(systemName: "xmark.circle.fill") }
-                                .buttonStyle(.borderless).foregroundStyle(.secondary).help("Clear reference")
+                                .buttonStyle(.borderless).foregroundStyle(.secondary).hoverCard("Clear reference")
                         }
                     }
                 }
@@ -606,7 +606,7 @@ struct VoiceGenView: View {
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                 } label: { Image(systemName: "folder") }
-                .buttonStyle(.borderless).help("Reveal in Finder")
+                .buttonStyle(.borderless).hoverCard("Reveal in Finder")
             }
         }
         .padding(16)

@@ -91,7 +91,7 @@ struct PluginsPane: View {
             Button { Task { await manager.loadCatalog(port: server.port) } } label: {
                 Image(systemName: "arrow.clockwise")
             }
-            .help(L10n.text("Refresh"))
+            .hoverCard("Refresh")
             .disabled(manager.loadingCatalog || manager.isBusy)
             if !lists.installed.isEmpty {
                 Toggle(isOn: Binding(get: { switches.enabled }, set: { switches.enabled = $0; save() })) {

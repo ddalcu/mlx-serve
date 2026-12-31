@@ -175,7 +175,7 @@ struct Model3DGenView: View {
                         Button { photoURL = nil } label: {
                             Image(systemName: "xmark.circle.fill")
                         }
-                        .buttonStyle(.borderless).foregroundStyle(.secondary).help("Remove photo")
+                        .buttonStyle(.borderless).foregroundStyle(.secondary).hoverCard("Remove photo", "The file stays on disk.")
                     }
                 }
             } else {
@@ -402,12 +402,12 @@ struct Model3DGenView: View {
                     .lineLimit(1).truncationMode(.middle)
                 if model.family.makesSplats {
                     Button { exportPLY(path) } label: { Image(systemName: "square.and.arrow.up") }
-                        .buttonStyle(.borderless).help("Save as .ply, the format splat viewers open")
+                        .buttonStyle(.borderless).hoverCard("Save as .ply", "For viewers that support .ply files.")
                 }
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                 } label: { Image(systemName: "folder") }
-                .buttonStyle(.borderless).help("Reveal in Finder")
+                .buttonStyle(.borderless).hoverCard("Reveal in Finder")
             }
         }
         .padding(16)

@@ -70,7 +70,7 @@ struct LoraAdapterRow: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
-                .help("Remove this LoRA")
+                .hoverCard("Remove this LoRA", "The file stays on disk.")
             }
             HStack(spacing: 8) {
                 Text("Scale").font(.app(.rowTitle))

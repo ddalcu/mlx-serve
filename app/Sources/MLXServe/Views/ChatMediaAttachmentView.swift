@@ -117,7 +117,7 @@ private struct RevealInFinderButton: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Reveal in Finder")
+        .hoverCard("Reveal in Finder")
     }
 }
 
@@ -168,7 +168,7 @@ private struct ChatAudioAttachment: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(isPlaying ? "Stop" : "Play")
+                .plainLabel(isPlaying ? "Stop" : "Play")
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(L10n.text(ref.filename))

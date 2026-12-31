@@ -118,6 +118,7 @@ struct MCPMarketplaceView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .plainLabel("Close")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)

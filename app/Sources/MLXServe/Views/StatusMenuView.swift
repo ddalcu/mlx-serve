@@ -334,7 +334,7 @@ struct StatusMenuView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Settings")
+            .hoverCard("Settings", shortcut: "⌘,")
         }
         .padding(.horizontal, TrayMetrics.gutter)
         .padding(.top, 12)
@@ -373,7 +373,7 @@ struct StatusMenuView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
                         .disabled(appState.selectedModelPath.isEmpty || server.lanChatModelId != nil)
-                        .help("Model Settings for the selected model (context, KV cache, MTP)")
+                        .hoverCard("Model settings")
                     }
                     serverControls
 
@@ -423,7 +423,7 @@ struct StatusMenuView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .help("Open Server Log in a separate window (easier copy/paste)")
+                .hoverCard("Server Log", "Open the log in a separate window.")
             }
             ModelLoadProgressRow()
         }
@@ -485,7 +485,7 @@ struct StatusMenuView: View {
                         .buttonStyle(.plain)
                         .help("Open the Music tab")
                         transportButton("backward.fill", .previous, track,
-                                        help: track.radioOn ? "AI Radio picks the next track" : "Previous track")
+                                        help: "Previous track")
                         transportButton(track.playing ? "pause.fill" : "play.fill", .playPause, track,
                                         help: track.playing ? "Pause" : "Play")
                         transportButton("forward.fill", .next, track, help: "Next track")
@@ -495,10 +495,10 @@ struct StatusMenuView: View {
         }
     }
 
-    /// A locked key stays drawn, dimmed, so its tooltip can say why.
-    private func transportButton(_ icon: String, _ key: DeckKey, _ track: MusicTransport.Track, help: String) -> some View {
+    /// A locked key stays drawn, dimmed, so its hover card can say why.
+    @ViewBuilder private func transportButton(_ icon: String, _ key: DeckKey, _ track: MusicTransport.Track, help: String) -> some View {
         let locked = key.isLocked(radioOn: track.radioOn)
-        return Button { music.press(key) } label: {
+        let button = Button { music.press(key) } label: {
             Image(systemName: icon)
                 .font(.app(.body))
                 .foregroundStyle(locked ? HierarchicalShapeStyle.tertiary : .primary)
@@ -506,7 +506,11 @@ struct StatusMenuView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(L10n.text(help))
+        if key == .playPause {
+            button.plainLabel(help)
+        } else {
+            button.hoverCard(help, locked ? "AI Radio picks the next track" : "")
+        }
     }
 
     // MARK: - What's resident, and what it costs
@@ -726,7 +730,7 @@ struct StatusMenuView: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(copiedModelName == info.name ? .green : .secondary)
-                .help("Copy model name")
+                .hoverCard("Copy model name")
                 if unloadingIds.contains(info.name) {
                     ProgressView()
                         .controlSize(.mini)
@@ -740,7 +744,7 @@ struct StatusMenuView: View {
                     }
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
-                    .help("Unload from memory (the model reloads on its next use)")
+                    .hoverCard("Unload from memory", "The model reloads on its next use.")
                 }
             }
             HStack(spacing: 6) {
@@ -1078,6 +1082,7 @@ struct EndpointsSection: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(copiedEndpoint == copyKey ? .green : .secondary)
+            .plainLabel("Copy")
         }
         .padding(.vertical, 1)
     }

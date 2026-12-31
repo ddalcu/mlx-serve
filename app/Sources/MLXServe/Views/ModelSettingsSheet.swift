@@ -297,6 +297,7 @@ struct ModelSettingsSheet: View {
             }
             Button { override.templateKwargs[key] = nil } label: { Image(systemName: "xmark") }
                 .buttonStyle(.plain).foregroundStyle(.secondary).font(.app(.body))
+                .hoverCard("Remove")
         }
     }
 

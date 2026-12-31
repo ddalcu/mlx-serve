@@ -151,6 +151,7 @@ final class DownloadManagerTransferTests: XCTestCase {
         let finished = expectation(description: "download settled")
         manager.start(repoId: repoId) { finished.fulfill() }
         await fulfillment(of: [firstChunk], timeout: 10)
+        XCTAssertEqual(manager.cancelWarning(repoId), "Deletes what has downloaded so far.")
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 30)
 
@@ -174,6 +175,7 @@ final class DownloadManagerTransferTests: XCTestCase {
         let finished = expectation(description: "bundle settled")
         manager.startBundle(bundle) { finished.fulfill() }
         await fulfillment(of: [firstChunk], timeout: 10)
+        XCTAssertEqual(manager.cancelWarning(bundle), "Deletes the unfinished model. Finished ones stay.")
         manager.cancelBundle(bundle)
         await fulfillment(of: [finished], timeout: 30)
 
@@ -199,6 +201,7 @@ final class DownloadManagerTransferTests: XCTestCase {
         manager.pauseBundle(bundle)
         await fulfillment(of: [paused], timeout: 30)
 
+        XCTAssertEqual(manager.cancelWarning(repoId), "Deletes the unfinished files. Finished ones stay.")
         manager.cancel(repoId)
 
         XCTAssertNil(manager.downloads[repoId])
@@ -298,6 +301,7 @@ final class DownloadManagerTransferTests: XCTestCase {
         manager.startGguf(repoId: repoId,
                           quant: GgufQuant(filename: shards[0], label: "IQ1_M", shards: shards)) { finished.fulfill() }
         await fulfillment(of: [firstChunk], timeout: 10)
+        XCTAssertEqual(manager.cancelWarning(repoId), "Deletes what has downloaded so far.")
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 30)
 
@@ -363,6 +367,7 @@ final class DownloadManagerTransferTests: XCTestCase {
         manager.pause(repoId)
         await fulfillment(of: [paused], timeout: 30)
 
+        XCTAssertEqual(manager.cancelWarning(repoId), "Deletes the unfinished files. Finished ones stay.")
         manager.cancel(repoId)
 
         XCTAssertNil(manager.downloads[repoId])
@@ -384,6 +389,7 @@ final class DownloadManagerTransferTests: XCTestCase {
         manager.pause(repoId)
         await fulfillment(of: [paused], timeout: 30)
 
+        XCTAssertEqual(manager.cancelWarning(repoId), "Deletes what has downloaded so far.")
         manager.cancel(repoId)
 
         XCTAssertNil(manager.downloads[repoId])
@@ -617,6 +623,7 @@ final class DownloadManagerTransferTests: XCTestCase {
 
         let finished = expectation(description: "resume settled")
         manager.resume(model) { finished.fulfill() }
+        XCTAssertNil(manager.cancelWarning(repoId))
         manager.cancel(repoId)
         await fulfillment(of: [finished], timeout: 10)
 
@@ -645,6 +652,25 @@ final class DownloadManagerTransferTests: XCTestCase {
         XCTAssertTrue(Self.exists(dir, "model.safetensors"))
     }
 
+    func testCancellingAResumePausedBeforeTheTransferKeepsEveryFile() async throws {
+        let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
+        let model = try writeInterrupted(at: dir)
+        let before = Set(try FileManager.default.contentsOfDirectory(atPath: dir))
+        HuggingFaceStubProtocol.serve(repo: repoId, files: Self.resumeFiles())
+        let manager = DownloadManager(modelsRoot: tempRoot)
+        let paused = expectation(description: "paused")
+        manager.resume(model) { paused.fulfill() }
+        manager.pause(repoId)
+        await fulfillment(of: [paused], timeout: 10)
+        XCTAssertEqual(manager.downloads[repoId]?.status, .paused)
+
+        XCTAssertNil(manager.cancelWarning(repoId))
+        manager.cancel(repoId)
+
+        XCTAssertNil(manager.downloads[repoId])
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: dir)), before)
+    }
+
     func testCancellingAPausedResumeKeepsFinishedFiles() async throws {
         let dir = DownloadManager.newLayoutDir(rootDir: tempRoot, repoId: repoId)
         let model = try writeInterrupted(at: dir)
@@ -659,6 +685,7 @@ final class DownloadManagerTransferTests: XCTestCase {
         await fulfillment(of: [paused], timeout: 30)
         XCTAssertEqual(manager.downloads[repoId]?.status, .paused)
 
+        XCTAssertEqual(manager.cancelWarning(repoId), "Deletes the unfinished files. Finished ones stay.")
         manager.cancel(repoId)
 
         XCTAssertNil(manager.downloads[repoId])

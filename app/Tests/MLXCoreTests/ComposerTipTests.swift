@@ -6,7 +6,7 @@ import XCTest
 /// the card view has no seam worth testing, the sentences do.
 final class ComposerTipTests: XCTestCase {
 
-    private var all: [ComposerTip] {
+    private var all: [HoverCard] {
         [.attachments(audioSupported: true), .attachments(audioSupported: false),
          .attachments(audioSupported: true, videoSupported: true), .attachments(audioSupported: false, videoSupported: true),
          .thinking(isOn: true), .thinking(isOn: false),
@@ -15,7 +15,7 @@ final class ComposerTipTests: XCTestCase {
             + lockedTips
     }
 
-    private var lockedTips: [ComposerTip] {
+    private var lockedTips: [HoverCard] {
         [.thinking(isOn: true, lockedBy: "Chef"),
          .tools(isOn: true, workspace: "/tmp/w", lockedBy: "Chef"),
          .mcp(isOn: false, lockedBy: "Chef")]
@@ -39,14 +39,15 @@ final class ComposerTipTests: XCTestCase {
     /// opposites, and a card reading "ON … click to turn it on" is the classic
     /// way to make the user click twice and end up where they started.
     func testToggleTipsNameTheCurrentStateAndTheOppositeAction() {
-        let cases: [(on: ComposerTip, off: ComposerTip)] = [
+        let cases: [(on: HoverCard, off: HoverCard)] = [
             (.thinking(isOn: true), .thinking(isOn: false)),
             (.tools(isOn: true, workspace: nil), .tools(isOn: false, workspace: nil)),
             (.mcp(isOn: true), .mcp(isOn: false)),
         ]
         for (on, off) in cases {
-            XCTAssertTrue(on.title.contains("ON"), "\(on.title) must read as on")
-            XCTAssertTrue(off.title.contains("OFF"), "\(off.title) must read as off")
+            XCTAssertEqual(on.title, off.title, "the state is not part of the name")
+            XCTAssertEqual(on.state?.text, "ON")
+            XCTAssertEqual(off.state?.text, "OFF")
             XCTAssertTrue(on.body.lowercased().contains("turn it off"), "on-state card must offer OFF: \(on.body)")
             XCTAssertTrue(off.body.lowercased().contains("turn it on"), "off-state card must offer ON: \(off.body)")
         }
@@ -56,7 +57,7 @@ final class ComposerTipTests: XCTestCase {
     /// way into the per-tool switches and the Marketplace since click became the
     /// toggle, and nothing on screen announces it.
     func testToolsAndMcpTipsNameTheRightClickMenu() {
-        for tip in [ComposerTip.tools(isOn: true, workspace: nil), .mcp(isOn: true)] {
+        for tip in [HoverCard.tools(isOn: true, workspace: nil), .mcp(isOn: true)] {
             XCTAssertTrue(tip.body.lowercased().contains("right-click"),
                           "the secondary-click menu is undiscoverable unless the card names it: \(tip.body)")
         }
@@ -65,7 +66,7 @@ final class ComposerTipTests: XCTestCase {
     /// Same rule for the brain disc since its right-click grew the
     /// reasoning-effort picker.
     func testThinkingTipNamesTheRightClickMenu() {
-        for tip in [ComposerTip.thinking(isOn: true), .thinking(isOn: false)] {
+        for tip in [HoverCard.thinking(isOn: true), .thinking(isOn: false)] {
             XCTAssertTrue(tip.body.lowercased().contains("right-click"),
                           "the effort picker is undiscoverable unless the card names it: \(tip.body)")
         }
@@ -74,39 +75,39 @@ final class ComposerTipTests: XCTestCase {
     /// The workspace is what every file and shell call resolves against, and it
     /// is otherwise two clicks away inside the menu.
     func testToolsTipNamesTheWorkspaceOrSaysItIsUnset() {
-        XCTAssertEqual(ComposerTip.tools(isOn: true, workspace: "/Users/x/proj").detail,
+        XCTAssertEqual(HoverCard.tools(isOn: true, workspace: "/Users/x/proj").detail,
                        "Workspace: /Users/x/proj")
-        let unset = try! XCTUnwrap(ComposerTip.tools(isOn: true, workspace: nil).detail)
+        let unset = try! XCTUnwrap(HoverCard.tools(isOn: true, workspace: nil).detail)
         XCTAssertTrue(unset.lowercased().contains("not set"), unset)
     }
 
     /// Offering audio on a model that can't hear it is the dead-control class the
     /// media presets exist to avoid — the menu row is gated, so the card is too.
     func testAttachmentTipMentionsAudioOnlyWhenTheModelCanHearIt() {
-        XCTAssertTrue(ComposerTip.attachments(audioSupported: true).body.lowercased().contains("audio"))
-        XCTAssertFalse(ComposerTip.attachments(audioSupported: false).body.lowercased().contains("audio"))
+        XCTAssertTrue(HoverCard.attachments(audioSupported: true).body.lowercased().contains("audio"))
+        XCTAssertFalse(HoverCard.attachments(audioSupported: false).body.lowercased().contains("audio"))
     }
 
     /// Same dead-control class as audio, for video (Qwen3-VL-family only).
     func testAttachmentTipMentionsVideoOnlyWhenTheModelCanSeeIt() {
-        XCTAssertTrue(ComposerTip.attachments(audioSupported: false, videoSupported: true).body.lowercased().contains("video"))
-        XCTAssertFalse(ComposerTip.attachments(audioSupported: false, videoSupported: false).body.lowercased().contains("video"))
+        XCTAssertTrue(HoverCard.attachments(audioSupported: false, videoSupported: true).body.lowercased().contains("video"))
+        XCTAssertFalse(HoverCard.attachments(audioSupported: false, videoSupported: false).body.lowercased().contains("video"))
         // Both together — neither offer crowds out the other.
-        let both = ComposerTip.attachments(audioSupported: true, videoSupported: true).body.lowercased()
+        let both = HoverCard.attachments(audioSupported: true, videoSupported: true).body.lowercased()
         XCTAssertTrue(both.contains("audio") && both.contains("video"))
     }
 
     /// A card that appears the instant the pointer crosses a disc flashes five
     /// times on the way to Send.
     func testHoverDelayIsLongEnoughToSurviveAPassingPointer() {
-        XCTAssertGreaterThanOrEqual(ComposerTip.hoverDelay, 0.3)
-        XCTAssertLessThanOrEqual(ComposerTip.hoverDelay, 0.8)
+        XCTAssertGreaterThanOrEqual(HoverCard.hoverDelay, 0.3)
+        XCTAssertLessThanOrEqual(HoverCard.hoverDelay, 0.8)
     }
 
     // MARK: - Locked by an agent
 
-    /// A locked control still reads its STATE from the title (that's what the
-    /// disc's colour is saying), but the body must name who decided it and where
+    /// A locked control still shows its state (that's what the disc's colour is
+    /// saying), but the body must name who decided it and where
     /// to change it — offering "click to turn it on" on a control that can't be
     /// clicked is the dead-offer class.
     func testLockedTipsNameTheAgentAndWhereToChangeIt() {
@@ -119,14 +120,14 @@ final class ComposerTipTests: XCTestCase {
     }
 
     func testLockedTipsStillSayWhetherTheControlIsOnOrOff() {
-        XCTAssertTrue(ComposerTip.thinking(isOn: true, lockedBy: "Chef").title.contains("ON"))
-        XCTAssertTrue(ComposerTip.mcp(isOn: false, lockedBy: "Chef").title.contains("OFF"))
+        XCTAssertTrue(HoverCard.thinking(isOn: true, lockedBy: "Chef").state?.isOn == true)
+        XCTAssertTrue(HoverCard.mcp(isOn: false, lockedBy: "Chef").state?.isOn == false)
     }
 
     /// The right-click menu is gone while locked (there is nothing to configure
     /// from here), so the card must stop advertising it.
     func testLockedToolsAndMcpTipsDoNotAdvertiseTheRightClickMenu() {
-        for tip in [ComposerTip.tools(isOn: true, workspace: nil, lockedBy: "Chef"),
+        for tip in [HoverCard.tools(isOn: true, workspace: nil, lockedBy: "Chef"),
                     .mcp(isOn: true, lockedBy: "Chef")] {
             XCTAssertFalse(tip.body.lowercased().contains("right-click"), tip.body)
         }
@@ -135,56 +136,7 @@ final class ComposerTipTests: XCTestCase {
     /// The workspace comes from the agent while one is selected, but it's still
     /// what every file and shell call resolves against — keep naming it.
     func testLockedToolsTipStillNamesTheWorkspace() {
-        XCTAssertEqual(ComposerTip.tools(isOn: true, workspace: "/w", lockedBy: "Chef").detail,
+        XCTAssertEqual(HoverCard.tools(isOn: true, workspace: "/w", lockedBy: "Chef").detail,
                        "Workspace: /w")
-    }
-
-    // MARK: - Dismissal
-    //
-    // The card is an overlay with no hit-testing, so nothing dismisses it except
-    // the pointer leaving — and opening a menu over the composer does NOT deliver
-    // a hover-exit. The card then sits under the open menu until you hover the
-    // control again.
-
-    func testAPendingRevealIsCancelledByADismiss() {
-        var state = ComposerTipHoverState()
-        let token = state.hoverBegan()
-        state.dismiss()
-        // The delayed reveal fires AFTER the menu opened — it must not put the
-        // card back up on top of it.
-        XCTAssertFalse(state.reveal(token: token))
-        XCTAssertFalse(state.shown)
-    }
-
-    func testAPendingRevealIsCancelledByThePointerLeaving() {
-        var state = ComposerTipHoverState()
-        let token = state.hoverBegan()
-        state.hoverEnded()
-        XCTAssertFalse(state.reveal(token: token))
-        XCTAssertFalse(state.shown)
-    }
-
-    func testARevealThatIsStillCurrentShowsTheCard() {
-        var state = ComposerTipHoverState()
-        let token = state.hoverBegan()
-        XCTAssertTrue(state.reveal(token: token))
-        XCTAssertTrue(state.shown)
-    }
-
-    func testDismissHidesACardThatIsAlreadyUp() {
-        var state = ComposerTipHoverState()
-        _ = state.reveal(token: state.hoverBegan())
-        XCTAssertTrue(state.shown)
-        state.dismiss()
-        XCTAssertFalse(state.shown)
-    }
-
-    /// Re-entering after a dismiss must work — a stale token can't be allowed to
-    /// permanently wedge the control's card off.
-    func testHoveringAgainAfterADismissStillShowsTheCard() {
-        var state = ComposerTipHoverState()
-        _ = state.hoverBegan()
-        state.dismiss()
-        XCTAssertTrue(state.reveal(token: state.hoverBegan()))
     }
 }

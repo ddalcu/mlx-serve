@@ -215,7 +215,7 @@ struct SoundGenView: View {
                         Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) } label: {
                             Image(systemName: "folder")
                         }
-                        .buttonStyle(.borderless).help("Reveal in Finder")
+                        .buttonStyle(.borderless).hoverCard("Reveal in Finder")
                     }
                 }
                 .padding(16)

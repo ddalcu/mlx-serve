@@ -410,7 +410,7 @@ private struct SettingsSearchField: View {
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
-                .help("Clear the filter")
+                .hoverCard("Clear the filter")
             }
         }
         .padding(.horizontal, 10)
@@ -812,7 +812,7 @@ private struct SettingsRow<Control: View>: View {
                 Image(systemName: "arrow.clockwise.circle.fill")
                     .font(.app(.caption))
                     .foregroundStyle(.orange)
-                    .help("Restart the server to apply this change")
+                    .hoverCard("Restart the server to apply this change")
             }
         }
     }
@@ -1438,7 +1438,7 @@ private struct ThunderboltClusterSectionContent: View {
                             appState.serverOptions.clusterDevice = CableList.device(CableList.removing(rows, at: index))
                         } label: { Image(systemName: "minus.circle") }
                         .buttonStyle(.borderless).foregroundStyle(.secondary)
-                        .help("Remove this cable")
+                        .hoverCard("Remove this cable")
                     }
                 }
             }
@@ -1956,7 +1956,8 @@ private struct ProviderRow: View {
                     .onChange(of: entry.enabled) { _, _ in onCommit() }.font(.app(.body))
                 Button(role: .destructive, action: onDelete) { Image(systemName: "trash") }
                     .buttonStyle(.borderless)
-                    .help("Remove this provider")
+                    .hoverCard("Remove this provider",
+                               warning: entry.url.isEmpty && entry.apiKey.isEmpty ? nil : "This can't be undone.")
             }
             HStack(spacing: 8) {
                 SecureField("api key", text: $entry.apiKey, prompt: Text(L10n.text("API key")))
@@ -2458,7 +2459,7 @@ private struct ContextSizeRow: View {
                             Image(systemName: "arrow.clockwise.circle.fill")
                                 .font(.app(.caption))
                                 .foregroundStyle(.orange)
-                                .help("Restart the server to apply this change")
+                                .hoverCard("Restart the server to apply this change")
                         }
                     }
                     Spacer(minLength: 12)
@@ -3740,7 +3741,7 @@ private struct VoiceCloneSectionContent: View {
                         .font(.app(.caption)).lineLimit(1).truncationMode(.middle)
                     Button { clearVoice() } label: { Image(systemName: "xmark.circle.fill") }
                         .buttonStyle(.borderless).foregroundStyle(.secondary)
-                        .help("Remove the clip — voice mode falls back to the system voice")
+                        .hoverCard("Remove the clip", "Voice mode falls back to the system voice.")
                 } else {
                     Text(L10n.text("None — voice mode uses the system voice."))
                         .font(.app(.caption)).foregroundStyle(.secondary)

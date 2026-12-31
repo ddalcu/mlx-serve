@@ -75,9 +75,9 @@ struct VoiceToggleLook: Equatable {
     static func `for`(hears: Bool) -> VoiceToggleLook {
         hears
             ? VoiceToggleLook(symbol: "waveform.and.person.filled", onTint: .purple,
-                              help: "Voice mode — the model hears you itself, and the voice chosen in Settings reads its answer.")
+                              help: "The model hears you itself, and the voice chosen in Settings reads its answer.")
             : VoiceToggleLook(symbol: "waveform", onTint: .accentColor,
-                              help: "Voice mode — talk to the model hands-free. What you say is transcribed on this Mac and the answer spoken in your chosen voice.")
+                              help: "Talk to the model hands-free. What you say is transcribed on this Mac and the answer spoken in your chosen voice.")
     }
 }
 

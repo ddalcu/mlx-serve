@@ -448,7 +448,7 @@ private struct UsageModelTable: View {
             Text(verbatim: ThroughputSnapshot.formatTPS(c.prefillTPS))
             Button { onReset(entry.model) } label: { Image(systemName: "arrow.counterclockwise") }
                 .buttonStyle(.borderless)
-                .help(L10n.format("Reset %@…", ModelDisplayName.pretty(entry.model)))
+                .hoverCard(HoverCard(title: L10n.format("Reset %@…", ModelDisplayName.pretty(entry.model))))
         }
         .monospacedDigit()
     }

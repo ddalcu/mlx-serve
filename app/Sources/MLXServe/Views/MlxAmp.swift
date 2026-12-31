@@ -355,9 +355,12 @@ private struct MlxAmpGlyphKey: View {
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) { EmptyView() }
+        let button = Button(action: action) { EmptyView() }
             .buttonStyle(MlxAmpKeyStyle(width: width, height: height) { p, shift in draw(p, shift) })
-            .help(help)
+        switch glyph {
+        case .play, .pause, .stop: button.plainLabel(help)
+        case .prev, .next, .eject: button.hoverCard(help)
+        }
     }
 
     private func draw(_ p: Px, _ s: CGFloat) {
@@ -400,7 +403,7 @@ private struct MlxAmpTextKey: View {
                 if let led { p.rect(x - ledW + 1, y + 2, 3, 3, led ? MlxAmpStyle.lcd : MlxAmpStyle.lcdDim) }
                 p.text(text, x, y, MlxAmpStyle.ink)
             })
-            .help(help)
+            .hoverCard(HoverCard(title: L10n.text(help), state: led.map { .init(isOn: $0, color: MlxAmpStyle.lcd) }))
     }
 }
 
@@ -418,7 +421,8 @@ private struct MlxAmpRepeatKey: View {
                 p.rect(x, y + 1, 1, 5, ink); p.rect(x + 9, y + 1, 1, 2, ink)
                 p.rect(x + 7, y + 3, 5, 1, ink); p.rect(x + 8, y + 4, 3, 1, ink); p.rect(x + 9, y + 5, 1, 1, ink)
             })
-            .help("Play the next track when one ends")
+            .hoverCard(HoverCard(title: L10n.text("Repeat"), body: L10n.text("Play the next track when one ends"),
+                                 state: .init(isOn: lit, color: MlxAmpStyle.lcd)))
     }
 }
 
@@ -679,8 +683,7 @@ struct MlxAmpPlayer: View {
                     .locked(deck.isLocked(.repeatAll)).px(194, 89, 28, 15)
 
                 // AI Radio: the key starts and stops the station; the screen takes its theme.
-                MlxAmpTextKey(text: "RADIO", led: radio.isOn, width: 46, height: 15,
-                              help: radio.isOn ? "Stop AI Radio" : "Start AI Radio") {
+                MlxAmpTextKey(text: "RADIO", led: radio.isOn, width: 46, height: 15, help: "AI Radio") {
                     deck.press(.radio)
                 }.px(16, 111, 46, 15)
                 if radio.isOn {
@@ -797,11 +800,11 @@ struct MlxAmpPlaylist: View {
             Spacer(minLength: 2 * scale)
             Text(verbatim: AudioClipPlayer.info(path).map { AudioClipPlayer.clock($0.seconds) } ?? "")
             Button { AudioExport.exportAndReveal(path) } label: { Image(systemName: "arrow.down.doc") }
-                .buttonStyle(.plain).help("Export as M4A")
+                .buttonStyle(.plain).hoverCard("Export as M4A")
             Button {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
             } label: { Image(systemName: "folder") }
-                .buttonStyle(.plain).help("Reveal in Finder")
+                .buttonStyle(.plain).hoverCard("Reveal in Finder")
         }
         .font(.system(size: MlxAmpStyle.rowFont, weight: .medium))
         .foregroundStyle(playing ? MlxAmpStyle.white : MlxAmpStyle.lcd)

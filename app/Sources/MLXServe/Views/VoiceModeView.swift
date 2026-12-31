@@ -168,6 +168,9 @@ struct VoiceComposerToggle: View {
         .buttonStyle(.plain)
         .frame(width: ChatMetrics.composerControlSize, height: ChatMetrics.composerControlSize)
         .disabled(disabled)
-        .help(L10n.text(look.help) + " — " + L10n.text(ownedHere ? "ON in this chat" : controller.isActive ? "ON in another chat — click to move it here" : "OFF"))
+        .hoverCard(HoverCard(
+            title: L10n.text("Voice mode"),
+            body: L10n.text(!ownedHere && controller.isActive ? "On in another chat. Click to move it here." : look.help),
+            state: .init(isOn: ownedHere, color: look.onTint)))
     }
 }

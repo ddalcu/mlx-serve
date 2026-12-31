@@ -295,7 +295,7 @@ struct ImageGenView: View {
                                 Image(systemName: "xmark.circle.fill")
                             }
                             .buttonStyle(.borderless).foregroundStyle(.secondary)
-                            .help("Remove the source image (back to text-to-image)")
+                            .hoverCard("Remove the source image", "Back to text-to-image.")
                         }
                     }
                     if model.supportsImg2Img {
@@ -996,7 +996,7 @@ struct ImageGenView: View {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                 } label: { Image(systemName: "folder") }
                 .buttonStyle(.borderless)
-                .help("Reveal in Finder")
+                .hoverCard("Reveal in Finder")
             }
         }
         .padding(8)

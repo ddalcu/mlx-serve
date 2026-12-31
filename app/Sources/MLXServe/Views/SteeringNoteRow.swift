@@ -121,7 +121,7 @@ struct SteeringNoteRow: View {
                     .foregroundStyle(Color.accentColor)
             }
             .buttonStyle(.plain)
-            .help("Take the note back into the composer; nothing is sent while you edit")
+            .hoverCard("Edit this note", "Puts it back in the composer. Nothing is sent while you edit.")
         }
         .frame(maxWidth: ChatMetrics.userBubbleMaxWidth, alignment: .trailing)
         .frame(maxWidth: .infinity, alignment: .trailing)

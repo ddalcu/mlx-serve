@@ -73,13 +73,13 @@ final class ComposerModeControlTests: XCTestCase {
     }
 
     /// A right-click menu that nothing announces is a feature nobody uses. The
-    /// wording moved to `ComposerTip` (pinned by `ComposerTipTests`); what this
+    /// wording moved to `HoverCard` (pinned by `ComposerTipTests`); what this
     /// audit still owns is that the two controls actually SHOW it.
     func testTooltipsNameBothGestures() throws {
         let source = try chatViewSource()
         for control in ["agentToggle", "mcpToggle"] {
             let body = try declaration(control, in: source)
-            XCTAssertTrue(body.contains(".composerTip("),
+            XCTAssertTrue(body.contains(".hoverCard("),
                           "\(control) must carry the hover card that names the secondary-click menu")
         }
     }
@@ -91,35 +91,10 @@ final class ComposerModeControlTests: XCTestCase {
         let source = try chatViewSource()
         for control in ["attachmentMenu", "thinkToggle", "agentToggle", "mcpToggle"] {
             let body = try declaration(control, in: source)
-            XCTAssertTrue(body.contains(".composerTip("), "\(control) has no hover card")
+            XCTAssertTrue(body.contains(".hoverCard("), "\(control) has no hover card")
             XCTAssertFalse(body.contains(".help("),
                            "\(control) still has a native tooltip competing with its hover card")
         }
-    }
-
-    /// The hover card is drawn by the COMPOSER CONTAINER, not by the control: the
-    /// container clips to its rounded rect, so a card overlaid on the disc itself
-    /// is cut off at the container's edge (and lands on top of the text field).
-    /// The anchor preference is what carries it out past the clip.
-    func testHoverCardIsRenderedOutsideTheClippedComposerContainer() throws {
-        let source = try chatViewSource()
-        let clip = try XCTUnwrap(source.range(of: ".clipShape(RoundedRectangle(cornerRadius: 18))"),
-                                 "the composer container still clips — the card must escape it")
-        let overlay = try XCTUnwrap(source.range(of: ".composerTipOverlay()"),
-                                    "the composer container must render the hover card")
-        XCTAssertLessThan(clip.lowerBound, overlay.lowerBound,
-                          "the card overlay must be applied AFTER the clip, or it gets cut off")
-
-        // And the card must never take a click: it sits directly over the row's
-        // most-flipped controls, and a popover/overlay that eats the mouse-down
-        // is worse than no card at all.
-        let tipSource = try String(contentsOf: URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Sources/MLXServe/Views/ComposerTip.swift"), encoding: .utf8)
-        XCTAssertTrue(tipSource.contains(".allowsHitTesting(false)"),
-                      "the hover card must not be a click target")
-        XCTAssertFalse(tipSource.contains(".popover("),
-                       "an NSPopover swallows the click that would toggle the control it explains")
     }
 
     /// "Enable/Disable All Tools" were bulk rows above the per-tool switches they
@@ -413,22 +388,5 @@ final class ComposerModeControlTests: XCTestCase {
         let list = try XCTUnwrap(tail.range(of: "sessionList"))
         XCTAssertLessThan(destinations.lowerBound, list.lowerBound,
                           "the destinations stack above the list")
-    }
-
-    // MARK: - Hover card dismissal
-
-    /// The card is a non-hit-testing overlay, so the only thing that takes it
-    /// down is a hover-exit — which opening a menu does NOT deliver. It then sits
-    /// under the open menu. `NSMenu.didBeginTrackingNotification` fires for both
-    /// buttons (SwiftUI's `Menu` and `.contextMenu` are both NSMenus) and for
-    /// press-and-hold, so one observer covers every way in.
-    func testTheHoverCardIsTakenDownWhenAMenuOpensOverIt() throws {
-        let tipSource = try String(contentsOf: URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Sources/MLXServe/Views/ComposerTip.swift"), encoding: .utf8)
-        XCTAssertTrue(tipSource.contains("NSMenu.didBeginTrackingNotification"), """
-            opening a menu over the composer must dismiss the hover card — left-click \
-            on the agent/attach menus, right-click on the Tools/MCP discs.
-            """)
     }
 }

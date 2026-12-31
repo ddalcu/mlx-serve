@@ -63,6 +63,7 @@ struct BundleDownloadBar: View {
                 Text("\(a.state.percentFormatted) \(a.state.speedFormatted)")
                     .font(.app(.caption2).monospacedDigit()).foregroundStyle(.secondary)
                 TransferControls(paused: a.state.status == .paused,
+                                 cancelWarning: downloads.cancelWarning(bundle),
                                  onPause: { downloads.pauseBundle(bundle) },
                                  onResume: { downloads.startBundle(bundle) { appState.refreshModels() } },
                                  onCancel: { downloads.cancelBundle(bundle) })

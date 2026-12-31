@@ -313,7 +313,7 @@ struct ModernAudioDeck: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(L10n.text("More"))
+        .hoverCard("More")
     }
 
     // MARK: - Seek
@@ -396,14 +396,14 @@ struct ModernAudioDeck: View {
 
     /// A deck key: what it does and whether the radio locks it come from `DeckActions`.
     private func key(_ deckKey: DeckKey, _ deck: DeckActions, _ symbol: String, _ title: String, help: String? = nil,
-                     large: Bool = false, lit: Bool = false) -> some View {
+                     large: Bool = false, lit: Bool? = nil) -> some View {
         key(symbol, title, help: help, large: large, lit: lit) { deck.press(deckKey) }
             .disabled(deck.isLocked(deckKey))
     }
 
-    /// One glyph button: its title is what VoiceOver reads and, unless `help` says more, its tooltip.
+    /// One glyph button. `lit` is nil on a key that is not a switch.
     private func key(_ symbol: String, _ title: String, help: String? = nil, large: Bool = false,
-                     lit: Bool = false, action: @escaping () -> Void) -> some View {
+                     lit: Bool? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label { Text(verbatim: title) } icon: {
                 Image(systemName: symbol).font(large ? .app(.title2) : .app(.body, weight: .medium))
@@ -412,9 +412,9 @@ struct ModernAudioDeck: View {
             .frame(minWidth: 28, minHeight: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(ModernKeyStyle(lit: lit))
-        .help(help ?? title)
-        .accessibilityAddTraits(lit ? .isSelected : [])
+        .buttonStyle(ModernKeyStyle(lit: lit == true))
+        .hoverCard(HoverCard(title: title, body: help ?? "", state: lit.map { .init(isOn: $0, color: .accentColor) }))
+        .accessibilityAddTraits(lit == true ? .isSelected : [])
     }
 
     // MARK: - AI Radio
@@ -589,6 +589,6 @@ struct ModernPlaylist: View {
         }
         .buttonStyle(.borderless)
         .foregroundStyle(.secondary)
-        .help(title)
+        .hoverCard(HoverCard(title: title))
     }
 }

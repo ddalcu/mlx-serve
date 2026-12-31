@@ -9,9 +9,10 @@ struct BrowserView: View {
         VStack(spacing: 0) {
             // URL bar
             HStack(spacing: 8) {
-                navButton("chevron.left", enabled: browser.canGoBack) { browser.webView.goBack() }
-                navButton("chevron.right", enabled: browser.canGoForward) { browser.webView.goForward() }
-                navButton(browser.isLoading ? "xmark" : "arrow.clockwise", enabled: true) {
+                navButton("chevron.left", help: "Back", enabled: browser.canGoBack) { browser.webView.goBack() }
+                navButton("chevron.right", help: "Forward", enabled: browser.canGoForward) { browser.webView.goForward() }
+                navButton(browser.isLoading ? "xmark" : "arrow.clockwise",
+                          help: browser.isLoading ? "Stop" : "Refresh", enabled: true) {
                     if browser.isLoading { browser.webView.stopLoading() } else { browser.webView.reload() }
                 }
 
@@ -40,7 +41,7 @@ struct BrowserView: View {
         }
     }
 
-    private func navButton(_ symbol: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+    private func navButton(_ symbol: String, help: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.app(.title3))
@@ -49,6 +50,7 @@ struct BrowserView: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
+        .hoverCard(help)
     }
 
     private func navigateToURL() {

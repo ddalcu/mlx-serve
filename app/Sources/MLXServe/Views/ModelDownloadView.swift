@@ -52,6 +52,7 @@ struct ModelDownloadRow: View {
                                 .foregroundStyle(.secondary)
                         }
                         TransferControls(paused: state.status == .paused,
+                                         cancelWarning: downloads.cancelWarning(option.repoId),
                                          onPause: { downloads.pause(option.repoId) },
                                          onResume: startDownload,
                                          onCancel: { downloads.cancel(option.repoId) })

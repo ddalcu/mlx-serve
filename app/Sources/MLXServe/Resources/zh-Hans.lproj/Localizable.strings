@@ -330,6 +330,7 @@
 "Available to this task" = "本任务可用";
 "BEST MODELS FOR YOUR MAC" = "最适合你 Mac 的模型";
 "Back" = "返回";
+"Forward" = "前进";
 "Back to the simple switches" = "回到简单开关";
 "Be the first to share a result." = "来做第一个分享结果的人吧。";
 "Bella — American English, female" = "Bella —— 美式英语，女声";
@@ -376,6 +377,16 @@
 "Can run shell commands too. File writes still stay in the folder." = "也可以运行 shell 命令。写入文件仍限制在该文件夹内。";
 "Cancel" = "取消";
 "Cancel download" = "取消下载";
+"Deletes what has downloaded so far." = "会删除目前已下载的内容。";
+"The file stays on disk." = "文件仍会保留在磁盘上。";
+"The folder stays on disk." = "文件夹仍会保留在磁盘上。";
+"This chat stays as it is." = "当前对话保持不变。";
+"The same prompt gives a different result." = "相同的提示词会得到不同的结果。";
+"Copies everything except its wake phrase." = "复制除唤醒词以外的所有内容。";
+"Fetches only what is missing." = "只下载缺少的部分。";
+"Other quants of this model stay." = "此模型的其他量化版本会保留。";
+"Deletes the unfinished files. Finished ones stay." = "会删除未完成的文件，已完成的文件会保留。";
+"Deletes the unfinished model. Finished ones stay." = "会删除未完成的模型，已完成的模型会保留。";
 "Cancelled" = "已取消";
 "Cancelled by user." = "已被用户取消。";
 "Canny edges" = "Canny 边缘";
@@ -495,7 +506,8 @@
 "Copy model name" = "复制模型名称";
 "Engine serving this model" = "运行此模型的引擎";
 "Copy the entire log to the clipboard" = "将整个日志复制到剪贴板";
-"Copy the ssh command — opens another session into the same guest" = "复制 ssh 命令 —— 会在同一个客户机中再打开一个会话";
+"Copy the ssh command" = "复制 ssh 命令";
+"Paste it in Terminal to connect to this session." = "粘贴到终端即可连接到此会话。";
 "Copy this code block" = "复制此代码块";
 "Copy this message" = "复制这条消息";
 "Copy this reply" = "复制这条回复";
@@ -558,9 +570,11 @@
 "Delete chat" = "删除聊天";
 "Delete every benchmark run kept on this Mac?" = "删除这台 Mac 上保存的所有基准测试记录？";
 "Delete model" = "删除模型";
+"Unlock to delete" = "解锁后删除";
 "Delete run" = "删除运行";
 "Delete saved…" = "删除已保存…";
 "Delete task" = "删除任务";
+"Removes the task and its past runs." = "移除该任务及其过往运行记录。";
 "Delete the %@ build? Other quantizations of this model stay on disk." = "删除 %@ 构建版本？该模型的其他量化版本仍会保留在磁盘上。";
 "Delete the %@ quant? Other quants of this model stay on disk." = "删除 %@ 量化版本？该模型的其他量化版本仍会保留在磁盘上。";
 "Delete this agent" = "删除此 Agent";
@@ -1030,7 +1044,6 @@
 "Model" = "模型";
 "Model Details…" = "模型详情…";
 "Model Settings" = "模型设置";
-"Model Settings for the selected model (context, KV cache, MTP)" = "所选模型的模型设置（上下文、KV cache、MTP）";
 "Model Settings…" = "模型设置…";
 "Model default (in effect):" = "模型默认（生效中）：";
 "Model exceeds your Mac's RAM" = "模型超出了这台 Mac 的内存";
@@ -1041,7 +1054,7 @@
 "Model ran out of context size" = "模型已达上下文大小上限";
 "Model recommends:" = "模型建议：";
 "Model settings" = "模型设置";
-"Model settings (this model has its own context / KV settings)" = "模型设置（此模型有自己的上下文 / KV 设置）";
+"Custom settings are active for this model." = "此模型正在使用自定义设置。";
 "Model unreachable" = "模型无法访问";
 "Models" = "模型";
 "Models at %@" = "模型位于 %@";
@@ -1094,7 +1107,7 @@
 "New Task" = "新建任务";
 "New agent" = "新建 Agent";
 "New agent — start from a type, or blank" = "新建 Agent —— 可从类型开始，也可从空白开始";
-"New chat, or a coding agent in a terminal" = "新建聊天，或在终端中运行编码 Agent";
+"Or start a coding agent in a terminal." = "或在终端中启动编码 Agent。";
 "New model downloads will be saved here." = "新下载的模型会保存在这里。";
 "New task" = "新建任务";
 "Next version of this reply" = "这条回复的下一个版本";
@@ -1158,8 +1171,7 @@
 "OFF" = "关闭";
 "OK" = "好";
 "ON" = "开启";
-"ON in another chat — click to move it here" = "已在另一个聊天中开启 —— 点击移到这里";
-"ON in this chat" = "本聊天已开启";
+"On in another chat. Click to move it here." = "已在另一个聊天中开启。点击移到这里。";
 "Off" = "关闭";
 "Off (F16, libllama default)" = "关闭（F16，libllama 默认）";
 "Off (bf16)" = "关闭（bf16）";
@@ -1189,7 +1201,7 @@
 "Open Memory File" = "打开记忆文件";
 "Open Model Browser" = "打开模型浏览器";
 "Open Privacy Settings" = "打开隐私设置";
-"Open Server Log in a separate window (easier copy/paste)" = "在单独窗口中打开服务器日志（更便于复制/粘贴）";
+"Open the log in a separate window." = "在单独窗口中打开日志。";
 "Open Settings" = "打开设置";
 "Open Settings → Context size. A larger window needs more memory and takes effect when the server restarts." = "打开设置 → 上下文大小。窗口越大所需的内存越多，服务器重启后生效。";
 "Open Skills Folder" = "打开技能文件夹";
@@ -1348,7 +1360,7 @@
 "Refine steps" = "精修步数";
 "Refresh" = "刷新";
 "Regenerate" = "重新生成";
-"Regenerate this reply (⌘R)" = "重新生成这条回复（⌘R）";
+"Regenerate this reply" = "重新生成这条回复";
 "Reject" = "拒绝";
 "Release notes" = "发行说明";
 "Remaining" = "剩余";
@@ -1357,8 +1369,9 @@
 "Remove photo" = "移除照片";
 "Remove rain" = "去除雨";
 "Remove the clip" = "移除片段";
-"Remove the clip — voice mode falls back to the system voice" = "移除该片段 —— 语音模式将回退到系统音色";
-"Remove the source image (back to text-to-image)" = "移除源图（回到文生图）";
+"Voice mode falls back to the system voice." = "语音模式会改用系统语音。";
+"Remove the source image" = "移除源图";
+"Back to text-to-image." = "回到文生图。";
 "Remove this LoRA" = "移除此 LoRA";
 "Remove this provider" = "移除此提供商";
 "Remove this reference" = "移除此参考";
@@ -1614,6 +1627,7 @@
 "Steps in the second, full-resolution pass. Auto uses the reference schedule (3)." = "第二轮全分辨率渲染的步数。自动使用参考调度（3）。";
 "Stereo" = "立体声";
 "Stop" = "停止";
+"Send" = "发送";
 "Stop (%.1fs)" = "停止（%.1fs）";
 "Stop AI Radio" = "停止 AI 电台";
 "Stop Server" = "停止服务器";
@@ -1649,7 +1663,8 @@
 "System prompt and skills updated" = "系统提示词和技能已更新";
 "System voice" = "系统音色";
 "THIS MAC" = "这台 Mac";
-"Take the note back into the composer; nothing is sent while you edit" = "把备注取回输入框；编辑期间不会发送任何内容";
+"Edit this note" = "编辑这条备注";
+"Puts it back in the composer. Nothing is sent while you edit." = "把它取回输入框。编辑期间不会发送任何内容。";
 "Talking character (dialogue)" = "说话的角色（对白）";
 "Tap to interrupt" = "点击打断";
 "Task completed." = "任务已完成。";
@@ -1729,7 +1744,6 @@
 "The undistilled FLUX.2-klein 9B — more creative and varied than the fast distilled model, at the cost of many more steps (30+) and real guidance/negative-prompt control." = "未蒸馏的 FLUX.2-klein 9B —— 比快速蒸馏版更有创意、更多样，代价是步数多得多（30+），并支持真正的引导/反向提示词控制。";
 "Theme" = "主题";
 "Thinking" = "思考";
-"Thinking · %@" = "思考 · %@";
 "Thinking · %lld tokens" = "思考中 · %lld 个 Token";
 "Thinking…" = "正在思考…";
 "This Mac" = "这台 Mac";
@@ -1773,7 +1787,6 @@
 "Tool: %@" = "工具：%@";
 "Tools" = "工具";
 "Tools are confined to this path. Use an absolute path. Suggestion: ~/.mlx-serve/workspace (the default cwd for all MCP servers)." = "工具被限制在此路径内。请使用绝对路径。建议：~/.mlx-serve/workspace（所有 MCP 服务器的默认工作目录）。";
-"Tools · %@" = "工具 · %@";
 "Tools — run a tool-calling loop" = "工具 —— 运行工具调用循环";
 "Trap" = "陷阱乐";
 "Try Again" = "重试";
@@ -1795,7 +1808,8 @@
 "URL must start with http:// or https://" = "URL 必须以 http:// 或 https:// 开头";
 "Unknown" = "未知";
 "Unlimited" = "不限";
-"Unload from memory (the model reloads on its next use)" = "从内存中卸载（模型会在下次使用时重新加载）";
+"Unload from memory" = "从内存中卸载";
+"The model reloads on its next use." = "模型会在下次使用时重新加载。";
 "Unload idle models" = "卸载空闲模型";
 "Unloading — waits for any running request to finish" = "正在卸载 —— 会等待进行中的请求结束";
 "Unlock to Delete" = "解锁以删除";
@@ -2418,7 +2432,8 @@
 "Voice needs its speech model" = "语音需要它的语音识别模型";
 "Voice mode turns what you say into words on this Mac with Qwen3-ASR (about 1 GB). Download it, then enable Voice again." = "语音模式在这台 Mac 上用 Qwen3-ASR（约 1 GB）把你说的话转成文字。下载它，然后再次开启语音。";
 "Download Qwen3-ASR" = "下载 Qwen3-ASR";
-"Voice mode — talk to the model hands-free. What you say is transcribed on this Mac and the answer spoken in your chosen voice." = "语音模式 —— 免手与模型对话。你说的话在这台 Mac 上转写，回答用你选择的声音朗读。";
+"Voice mode" = "语音模式";
+"Talk to the model hands-free. What you say is transcribed on this Mac and the answer spoken in your chosen voice." = "免手与模型对话。你说的话在这台 Mac 上转写，回答用你选择的声音朗读。";
 "LFM3 (19 languages)" = "LFM3（19 种语言）";
 "LFM3 voice" = "LFM3 声音";
 "Speaking needs LFM3 Audio 2B (about 2.5 GB)." = "朗读需要 LFM3 Audio 2B（约 2.5 GB）。";
@@ -2431,7 +2446,7 @@
 "Talk to it and it answers in its own voice: native voice mode, transcription and text to speech in 19 languages, all in one small model." = "对它说话，它用自己的声音回答：原生语音模式、转写和 19 种语言的文本转语音，全在一个小模型里。";
 "Sees, hears and speaks" = "能看、能听、会说";
 "Everything at once: pictures, video and your voice in, text or its own voice out. Native voice mode in a model under 3 GB." = "一应俱全：输入图片、视频和你的声音，输出文字或它自己的声音。不到 3 GB 的模型就有原生语音模式。";
-"Voice mode — the model hears you itself, and the voice chosen in Settings reads its answer." = "语音模式 —— 模型直接听你说话，并由设置中选择的声音朗读它的回答。";
+"The model hears you itself, and the voice chosen in Settings reads its answer." = "模型直接听你说话，并由设置中选择的声音朗读它的回答。";
 "LiquidAI's speech model: 19 languages, a female and a male voice each. When your chat model is LFM3 Audio or Omni, that same model reads the answers, with no second model." = "LiquidAI 的语音模型：19 种语言，每种各有一个女声和一个男声。当你的聊天模型是 LFM3 Audio 或 Omni 时，由同一个模型朗读回答，无需第二个模型。";
 "Available" = "可用";
 "Install with an AI agent" = "用 AI 智能体安装";
@@ -2727,7 +2742,8 @@
 /* Image, LoRA, 3D, Prompt Rewrite */
 "Negative" = "负向";
 "Let the strength go below 0 for slider-style LoRAs; a negative value reverses the effect." = "允许滑块型 LoRA 的强度低于 0；负值会反转效果。";
-"Save as .ply, the format splat viewers open" = "保存为 .ply，即高斯泼溅查看器常用的格式";
+"Save as .ply" = "保存为 .ply";
+"For viewers that support .ply files." = "适用于支持 .ply 文件的查看器。";
 "Sizes this model ships with, and sizes that match the source image." = "此模型内置的尺寸，以及与原图比例匹配的尺寸。";
 "Some previously added references were not found on disk. Double-check the media identifiers in the prompt and adjust them if necessary." = "部分之前添加的参考文件在磁盘上未找到。请检查提示词中的媒体标识符并按需调整。";
 "Check the prompt and clip length, then Write." = "确认提示词和片段长度，然后点击“编写”。";
@@ -2985,7 +3001,9 @@
 "Intelligence: %lld" = "智能：%lld";
 "Speed: %lld" = "速度：%lld";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "由外部插件提供的决策模型。它不是聊天模型：它针对状态回答带类型的问题，并给出校准后的概率。";
-"Pause session (stops VM to free memory)" = "暂停会话（停止虚拟机以释放内存）";
+"Pause session" = "暂停会话";
+"Stops it for now. Open it in the sidebar to resume." = "暂时停止会话。在侧边栏中打开即可继续。";
+"Stops whatever is running in it." = "其中正在运行的内容都会停止。";
 "Pause Session" = "暂停会话";
 "Resume Session" = "恢复会话";
 "Pause & Free Memory" = "暂停并释放内存";
@@ -3011,8 +3029,10 @@
 "Writes an intermediate ABC score and saves it beside the WAV so you can edit and re-render in Cover mode." = "先生成一份中间 ABC 乐谱并保存在 WAV 旁边，方便在翻唱模式中编辑并重新渲染。";
 "Cover needs an ABC score." = "翻唱模式需要 ABC 乐谱。";
 "Agent Sandbox: the RAM its virtual machine is using." = "Agent 沙盒：其虚拟机正在使用的内存。";
-"Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "停止 Agent 沙盒。其中的终端会话会结束；下一条沙盒命令会重新启动它。";
-"Start the Agent Sandbox." = "启动 Agent 沙盒。";
+"Stop the Agent Sandbox" = "停止 Agent 沙盒";
+"The next sandboxed command starts it again." = "下一条沙盒命令会重新启动它。";
+"Ends any terminal session running in it." = "会结束其中运行的所有终端会话。";
+"Start the Agent Sandbox" = "启动 Agent 沙盒";
 "Voice chat silence" = "语音对话静音等待时间";
 "How long hands-free voice chat waits after you stop speaking before sending your turn." = "免提语音对话中，停止说话后等待多久再发送本轮内容。";
 "%.1f s" = "%.1f 秒";

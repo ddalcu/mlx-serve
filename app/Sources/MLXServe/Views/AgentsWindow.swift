@@ -431,7 +431,7 @@ private struct AgentListRow: View {
             }
             .buttonStyle(.plain)
             .disabled(!selectable)
-            .help(L10n.format("Start a chat with %@", agent.isBuiltIn ? L10n.text(agent.name) : agent.name))
+            .hoverCard(HoverCard(title: L10n.format("Start a chat with %@", agent.isBuiltIn ? L10n.text(agent.name) : agent.name)))
             .padding(.trailing, 6)
         } else if agent.isBuiltIn {
             Image(systemName: "lock")
@@ -620,14 +620,14 @@ private struct AgentEditor: View {
             Button(action: onDuplicate) {
                 Image(systemName: "plus.square.on.square")
             }
-            .help("Duplicate this agent")
+            .hoverCard("Duplicate this agent", "Copies everything except its wake phrase.")
         }
         if !readOnly {
             ToolbarItem {
                 Button(action: onDelete) {
                     Image(systemName: "trash")
                 }
-                .help("Delete this agent")
+                .hoverCard("Delete this agent")
             }
         }
     }
@@ -662,7 +662,7 @@ private struct AgentEditor: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .disabled(readOnly)
-        .help("Change the symbol")
+        .hoverCard("Change the symbol")
     }
 
     private var symbolBadge: some View {
