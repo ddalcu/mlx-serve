@@ -981,6 +981,25 @@ test "converted Tekken v15 tokenizer.json uses right-aligned digit groups" {
     try std.testing.expectEqual(PretokStyle.tekken, tok.pretok_style);
 }
 
+test "converted Tekken v15 honors a later individual-digits rule" {
+    const a = std.testing.allocator;
+    const json =
+        \\{"pre_tokenizer":{"type":"Sequence","pretokenizers":[
+        \\  {"type":"Split","pattern":{"Regex":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},
+        \\  {"type":"Digits","individual_digits":true},
+        \\  {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]},
+        \\ "model":{"type":"BPE","ignore_merges":true,"vocab":{"1":1049,"007":5326,"G":1071,"100":2270,"7":1055,"4":1052,"090":24292,"409":31080,"0":1048},"merges":[]}}
+    ;
+    var tok = try parseTokenizerContent(std.testing.io, a, json);
+    defer tok.deinit();
+
+    try std.testing.expectEqual(PretokStyle.tekken, tok.pretok_style);
+    try std.testing.expectEqual(@as(u8, 1), tok.digit_group);
+    const ids = try tok.encode(a, "1007G");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(u32, &.{ 1049, 1048, 1048, 1055, 1071 }, ids);
+}
+
 test "converted tokenizer left-grouping negative control" {
     const a = std.testing.allocator;
     const json =

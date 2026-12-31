@@ -40,7 +40,7 @@ fn styledPreTokenize(allocator: std.mem.Allocator, text: []const u8, style: Pret
         .gpt2 => gpt2PreTokenize(allocator, text, digit_group, words),
         .llama3 => casedPreTokenize(allocator, text, .llama3, words),
         .cased => casedPreTokenize(allocator, text, .cased, words),
-        .tekken => tekkenPreTokenize(allocator, text, words),
+        .tekken => tekkenPreTokenizeWithDigitGroup(allocator, text, digit_group, words),
     };
 }
 
@@ -280,6 +280,10 @@ fn tekkenMatchPunct(text: []const u8, start: usize) ?usize {
 /// Exact Tekken v15 pre-tokenizer using full Unicode General Category tables (`Lu|Lt`, `Ll`, `Lm|Lo`, `M`, `N`)
 /// and single-pass O(n) right-to-left 3-digit grouping.
 pub fn tekkenPreTokenize(allocator: std.mem.Allocator, text: []const u8, words: *std.ArrayList([]const u8)) !void {
+    return tekkenPreTokenizeWithDigitGroup(allocator, text, 3, words);
+}
+
+fn tekkenPreTokenizeWithDigitGroup(allocator: std.mem.Allocator, text: []const u8, digit_group: u8, words: *std.ArrayList([]const u8)) !void {
     var i: usize = 0;
     while (i < text.len) {
         const start = i;
@@ -297,9 +301,10 @@ pub fn tekkenPreTokenize(allocator: std.mem.Allocator, text: []const u8, words: 
                 run_end += c.len;
                 total += 1;
             }
-            const n_pieces = (total + 2) / 3;
+            const group: usize = if (digit_group == 1) 1 else 3;
+            const n_pieces = if (group == 1) total else (total + 2) / 3;
             try words.ensureUnusedCapacity(allocator, n_pieces);
-            var chunk_cps: usize = if (total % 3 == 0) 3 else total % 3;
+            var chunk_cps: usize = if (group == 1) 1 else if (total % group == 0) group else total % group;
             while (i < run_end) {
                 const piece_start = i;
                 var taken: usize = 0;
@@ -307,7 +312,7 @@ pub fn tekkenPreTokenize(allocator: std.mem.Allocator, text: []const u8, words: 
                     i += tekkenCatAt(text, i).len;
                 }
                 try words.append(allocator, try allocator.dupe(u8, text[piece_start..i]));
-                chunk_cps = 3;
+                chunk_cps = group;
             }
             continue;
         }
