@@ -344,9 +344,8 @@ pub fn apiKeyAuthorized(raw_headers: []const u8, raw_path: []const u8) bool {
     return false;
 }
 
-/// The console's login cookie: a pass the server signs with the key, so the browser never stores
-/// the key and a restart keeps the login. HttpOnly, so page scripts never read it; the browser
-/// sends it on the page load and on the console's own calls. Changing the key ends every login.
+/// The console's login cookie: a pass signed with the key, so the browser never stores the key, a
+/// restart keeps the login and changing the key ends it. HttpOnly, so page scripts never read it.
 /// SameSite=Lax: under Strict a browser withholds it when a link on another site opens the page.
 const LOGIN_COOKIE = "mlx_serve_login";
 const LOGIN_SECS = 30 * 24 * 60 * 60;
@@ -418,13 +417,13 @@ pub fn loginFormKey(method: []const u8, path: []const u8, content_type: []const 
 }
 
 /// Trade an accepted key for the cookie and send the browser to the bare page, so the key
-/// never sits in the URL (`./` keeps a reverse proxy's path prefix).
+/// never sits in the URL (`./` keeps a reverse proxy's path prefix). Drops the old cookie that held the key.
 pub fn sendLoginCookie(stream: *Conn, key: []const u8) !void {
     logHttpResponse("303 See Other", "", "");
     var pass_buf: [128]u8 = undefined;
     const pass = try loginPass(&pass_buf, key, wallSecs() + LOGIN_SECS);
     var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 303 See Other\r\nLocation: ./\r\nSet-Cookie: " ++ LOGIN_COOKIE ++ "={s}; Path=/; Max-Age={d}; HttpOnly; SameSite=Lax\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{ pass, LOGIN_SECS }) catch return error.Overflow;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 303 See Other\r\nLocation: ./\r\nSet-Cookie: " ++ LOGIN_COOKIE ++ "={s}; Path=/; Max-Age={d}; HttpOnly; SameSite=Lax\r\nSet-Cookie: mlx_serve_key=; Path=/; Max-Age=0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{ pass, LOGIN_SECS }) catch return error.Overflow;
     try stream.writeAll(hdr);
     stream.length_framed = true;
 }
@@ -590,6 +589,8 @@ test "a console login lasts 30 days, never holds the key, and ends with its date
     const set = findHeaderValueCI(head, "set-cookie").?;
     try std.testing.expect(std.mem.indexOf(u8, set, "; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax") != null);
     try std.testing.expect(std.mem.indexOf(u8, head, "a+b/c=") == null and std.mem.indexOf(u8, head, "a%2Bb%2Fc%3D") == null);
+
+    try std.testing.expect(std.mem.indexOf(u8, head, "\r\nSet-Cookie: mlx_serve_key=; Path=/; Max-Age=0\r\n") != null);
 
     // Sent back beside another cookie it authorizes; under another name, or as the key itself, it does not.
     const pass = pairValue(set, ';', LOGIN_COOKIE).?;

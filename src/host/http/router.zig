@@ -616,6 +616,11 @@ pub fn handleConnection(
         try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
         return;
     }
+    // A link on another site opens with the login cookie; it must not load a model.
+    if (!methodReachesModel(method, path, ws_mod.isUpgrade(request[0..header_end_pos]))) {
+        try sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
+        return;
+    }
     // `GET /props` is a STATUS read, and falling into `ensureLoaded` makes a
     // poll cold-load the model. With idle eviction on that is a loop: the sweep
     // hands the memory back and the next poll takes it straight again (the app's
@@ -855,6 +860,13 @@ fn isStatusRoute(method: []const u8, path: []const u8) bool {
     return std.mem.eql(u8, method, "GET") and isRoute(path, "/props");
 }
 
+/// Whether a handler past the load answers this request: POST, `GET /props` and the WebSocket upgrades.
+/// `/v1/audio/conversation` refuses a plain GET itself, before any load.
+fn methodReachesModel(method: []const u8, path: []const u8, upgrade: bool) bool {
+    if (std.mem.eql(u8, method, "POST") or isStatusRoute(method, path)) return true;
+    return std.mem.eql(u8, method, "GET") and ((upgrade and isRoute(path, "/v1/responses")) or isRoute(path, "/v1/audio/conversation"));
+}
+
 /// True for the routes textGenRejectReason protects — used for the
 /// pre-load peek so naming a media model in a chat request doesn't
 /// cold-load gigabytes just to earn its 400.
@@ -1082,6 +1094,17 @@ test "a body its handler can only refuse is refused without a model" {
     try std.testing.expect(R(a, "/api/chat", "{}") == null);
     try std.testing.expect(R(a, "/api/generate", "{}") == null);
     try std.testing.expect(R(a, "/v1/responses", "{}") == null);
+}
+
+test "a GET that no handler answers never reaches the model load" {
+    for ([_][]const u8{ "/v1/embeddings", "/v1/chat/completions", "/v1/images/generations", "/tokenize" }) |p| {
+        try std.testing.expect(methodReachesModel("POST", p, false));
+        try std.testing.expect(!methodReachesModel("GET", p, false));
+    }
+    try std.testing.expect(methodReachesModel("GET", "/props", false));
+    try std.testing.expect(methodReachesModel("GET", "/v1/responses", true));
+    try std.testing.expect(!methodReachesModel("GET", "/v1/responses", false));
+    try std.testing.expect(methodReachesModel("GET", "/v1/audio/conversation", false));
 }
 
 test "isStatusRoute: only /props reaches the shared release" {
@@ -1643,7 +1666,7 @@ test "model queue: a default named mlx-serve cannot send a queued request to a n
             try reg.setDefault("mlx-serve");
             const q = try model_queue.Test.queue("mlx-serve");
             var c: QueueClient = .{};
-            try c.open("GET /tokenize HTTP/1.1\r\n\r\n");
+            try c.open("POST /tokenize HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
             defer _ = std.c.close(c.peer);
             try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
             const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
