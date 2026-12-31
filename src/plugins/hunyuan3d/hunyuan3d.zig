@@ -962,6 +962,10 @@ pub const Dit = struct {
     /// One denoiser forward: x [B,4096,64] f16, cond [B,1370,1024] f16,
     /// sigma ∈ [0,1] (the DiT timestep IS σ) → velocity [B,4096,64] f16.
     pub fn forward(self: *Dit, x_in: mlx.mlx_array, cond: mlx.mlx_array, sigma: f32) !mlx.mlx_array {
+        return self.forwardWithProgress(x_in, cond, sigma, null);
+    }
+
+    fn forwardWithProgress(self: *Dit, x_in: mlx.mlx_array, cond: mlx.mlx_array, sigma: f32, progress: ?sse.Progress) !mlx.mlx_array {
         const s = self.s;
         const c = self.cfg;
         const B = mlx.getShape(x_in)[0];
@@ -996,6 +1000,7 @@ pub const Dit = struct {
         const x_e = try self.x_emb.forward(x_in, s); // [B,4096,2048]
         defer _ = mlx.mlx_array_free(x_e);
         var h = try concat(&[_]mlx.mlx_array{ t_tok, x_e }, 1, s); // [B,4097,2048]
+        defer _ = mlx.mlx_array_free(h);
 
         var skips: [16]mlx.mlx_array = undefined;
         var n_skips: usize = 0;
@@ -1008,8 +1013,8 @@ pub const Dit = struct {
                 // Pop LIFO; fuse: LayerNorm(Linear(cat([skip, h], -1))).
                 n_skips -= 1;
                 const skip = skips[n_skips];
+                defer _ = mlx.mlx_array_free(skip);
                 const fused_in = try concat(&[_]mlx.mlx_array{ skip, h }, 2, s);
-                _ = mlx.mlx_array_free(skip);
                 defer _ = mlx.mlx_array_free(fused_in);
                 const lin = try blk.skip.?.lin.forward(fused_in, s);
                 defer _ = mlx.mlx_array_free(lin);
@@ -1056,8 +1061,15 @@ pub const Dit = struct {
                 skips[n_skips] = cp;
                 n_skips += 1;
             }
+            // The first pass faults in the weights, including the large expert blocks.
+            // Evaluate before polling so the work actually runs between chat turns.
+            if (progress) |p| {
+                if (i % 2 == 1 and i + 1 < self.blocks.len) {
+                    try mlx.check(mlx.mlx_array_eval(h));
+                    if (p.boundary()) return error.Cancelled;
+                }
+            }
         }
-        defer _ = mlx.mlx_array_free(h);
 
         const nf = try layerNorm(h, self.final_norm_w, self.final_norm_b, s);
         defer _ = mlx.mlx_array_free(nf);
@@ -1254,7 +1266,7 @@ pub fn denoise(dit: *Dit, allocator: std.mem.Allocator, cond: mlx.mlx_array, ste
         defer _ = mlx.mlx_array_free(xh);
         const x2 = try concat(&[_]mlx.mlx_array{ xh, xh }, 0, s);
         defer _ = mlx.mlx_array_free(x2);
-        const v = try dit.forward(x2, ctx2, sigmas[i]);
+        const v = try dit.forwardWithProgress(x2, ctx2, sigmas[i], if (i == 0) progress else null);
         defer _ = mlx.mlx_array_free(v);
         const v_c0 = try sliceAxis(v, 0, 0, 1, s);
         defer _ = mlx.mlx_array_free(v_c0);

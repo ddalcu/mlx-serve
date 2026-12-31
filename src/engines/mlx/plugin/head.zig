@@ -17,6 +17,7 @@ const PluginRef = @import("../spec/mtp_head_ref.zig").MtpCacheRef.PluginRef;
 const Bound = @import("driver.zig").Bound;
 const tensorPeer = @import("driver.zig").boundPeer;
 const distributed = @import("../cluster/distributed.zig");
+const preflight = @import("../runtime/preflight.zig");
 const tensor_head = @import("../cluster/tensor_head.zig");
 
 const MtpModel = mtp_mod.MtpModel;
@@ -300,17 +301,66 @@ pub const Head = struct {
     }
 };
 
+/// The original preflight room, including any drafter still loading beside the model.
+pub const Room = struct {
+    weights: u64 = 0,
+    available: u64 = 0,
+    grafted: bool = false,
+    sidecar: bool = false,
+
+    fn reserve(self: *Room, extra: u64) bool {
+        const total = self.weights +| extra;
+        if (preflight.memInsufficientForLoad(total, self.available)) return false;
+        self.weights = total;
+        return true;
+    }
+};
+
+const Admission = struct {
+    fs: *const FsPackDir,
+    room: *Room,
+
+    fn allow(ctx: ?*anyopaque, file: abi.Str) callconv(.c) bool {
+        const self: *Admission = @ptrCast(@alignCast(ctx.?));
+        const rel = for (&mtp_mod.sidecar_rel_paths) |name| {
+            if (std.mem.eql(u8, file.slice(), name)) break name;
+        } else return false;
+        const extra = preflight.extraMtpBytes(self.fs.io, self.fs.root, rel, self.room.grafted);
+        self.room.sidecar = true;
+        return self.room.reserve(extra);
+    }
+};
+
 /// The table's own load of its head from the pack in `dir`.
 pub fn callLoad(io: std.Io, b: *const Bound, hooks: *const abi.HeadHooks, parsed: *const abi.Parsed, dir: []const u8, s: mlx.mlx_stream) !abi.Verdict {
+    var room: Room = .{};
+    return callLoadWithRoom(io, b, hooks, parsed, dir, s, &room);
+}
+
+fn callLoadWithRoom(io: std.Io, b: *const Bound, hooks: *const abi.HeadHooks, parsed: *const abi.Parsed, dir: []const u8, s: mlx.mlx_stream, room: *Room) !abi.Verdict {
     var fs = try FsPackDir.open(io, dir);
     defer fs.close();
     const pack = fs.packDir();
-    return hooks.load(b.model, &.{ .model_dir = .of(dir), .dir = &pack, .parsed = parsed, .stream = .{ .ctx = s.ctx }, .stream_kind = .of(mlx.streamIsGpu(s)) });
+    var admission: Admission = .{ .fs = &fs, .room = room };
+    return hooks.load(b.model, &.{
+        .model_dir = .of(dir),
+        .dir = &pack,
+        .parsed = parsed,
+        .stream = .{ .ctx = s.ctx },
+        .stream_kind = .of(mlx.streamIsGpu(s)),
+        .head_ctx = if (room.available != 0) &admission else null,
+        .admit_head = if (room.available != 0) &Admission.allow else null,
+    });
 }
 
 /// The served model's head, loaded (`HeadHooks.load`) and its readout built from the shell's trunk head; null when
 /// the table has none or the shell carries no trunk head (`Bound.trunk`). A failed load only turns MTP off.
 pub fn load(io: std.Io, a: std.mem.Allocator, xfm: *Transformer, model_dir: []const u8) ?*Head {
+    return loadWithRoom(io, a, xfm, model_dir, .{});
+}
+
+pub fn loadWithRoom(io: std.Io, a: std.mem.Allocator, xfm: *Transformer, model_dir: []const u8, room: Room) ?*Head {
+    var budget = room;
     const b = xfm.plugin orelse return null;
     const hooks = (b.table.spec orelse return null).head orelse return null;
     if (tensorPeer(b)) |p| if (!p.head_steps) {
@@ -330,11 +380,13 @@ pub fn load(io: std.Io, a: std.mem.Allocator, xfm: *Transformer, model_dir: []co
     // A refused head turns MTP off, never the next request: a failed read inside the load latched its error.
     const had_err = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had_err);
-    const v = callLoad(io, b, hooks, parsed, model_dir, xfm.s) catch return null;
+    const v = callLoadWithRoom(io, b, hooks, parsed, model_dir, xfm.s, &budget) catch return null;
     if (!v.isOk()) {
         // A pack that ships no head is not a failed load.
         if (std.mem.eql(u8, v.why.slice(), "MissingMtpWeight")) {
             log.debug("[plugin] {s}: no MTP head in this pack\n", .{b.table.name.slice()});
+        } else if (std.mem.eql(u8, v.why.slice(), "InsufficientMemory")) {
+            log.warn("[plugin] {s}: MTP sidecar does not fit beside the model, serving without it\n", .{b.table.name.slice()});
         } else log.warn("[plugin] {s}: MTP head failed to load ({s}) — MTP off\n", .{ b.table.name.slice(), v.why.slice() });
         return null;
     }
@@ -344,11 +396,20 @@ pub fn load(io: std.Io, a: std.mem.Allocator, xfm: *Transformer, model_dir: []co
         const key = f(b.model);
         if (key != 0) h.fingerprint = .{ .bits = key >> 16, .group_size = key & 0xffff };
     }
+    loaded = true;
     const coarse_bits = parsed.mtpCoarseBitsOf();
+    const bits: u32 = if (coarse_bits != 0) coarse_bits else mtp_mod.DRAFT_HEAD_BITS;
+    if (budget.sidecar and xfm.rht == null) {
+        const shape = mlx.getShape(xfm.lm_head_w);
+        if (shape.len == 2 and !budget.reserve(mtp_mod.rerankCoarseBytes(shape[0], @intCast(xfm.config.hidden_size), bits))) {
+            log.info("[mtp] no room for the draft readout copy, using the trunk head\n", .{});
+            return h;
+        }
+    }
     if (h.heads > 1 or coarse_bits != 0) {
         // Build only the shortlist copy priced by preflight. A refusal leaves the full trunk readout.
         if (coarse_bits != 0 or xfm.lm_head_s.ctx != null) {
-            h.rerank_coarse = mtp_mod.buildRerankCoarse(h.s, xfm, if (coarse_bits != 0) coarse_bits else mtp_mod.DRAFT_HEAD_BITS);
+            h.rerank_coarse = mtp_mod.buildRerankCoarse(h.s, xfm, bits);
         }
     } else {
         MtpModel.buildDraftHead(h, xfm) catch |err| {
@@ -356,11 +417,22 @@ pub fn load(io: std.Io, a: std.mem.Allocator, xfm: *Transformer, model_dir: []co
         };
         MtpModel.maybeBuildDraftRerank(h, xfm);
     }
-    loaded = true;
     return h;
 }
 
 pub fn destroy(h: *Head, a: std.mem.Allocator) void {
     h.deinit();
     a.destroy(h);
+}
+
+test "MTP admission: a sidecar request outside the known layouts never reaches the pack" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const fs: FsPackDir = .{ .io = t.io, .root = tmp.dir };
+    var room: Room = .{ .weights = 1, .available = 2 << 30 };
+    var admission: Admission = .{ .fs = &fs, .room = &room };
+    for ([_][]const u8{ "/mtp.safetensors", "../mtp.safetensors", "other", "mtp.safetensors\x00" }) |name|
+        try t.expect(!Admission.allow(&admission, .of(name)));
+    try t.expect(!room.sidecar);
 }

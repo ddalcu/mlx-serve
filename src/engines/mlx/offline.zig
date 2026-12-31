@@ -82,7 +82,7 @@ fn runOrErr(o: *const host.Offline) !void {
     // file or in-checkpoint tensors in the trunk shards).
     var mtp_head: ?mtp_mod.MtpModel = null;
     defer if (mtp_head) |*h| h.deinit();
-    if (enable_mtp and !served) mtp_graft.ensure(allocator, io, model_dir, config);
+    if (enable_mtp and !served) _ = mtp_graft.ensure(allocator, io, model_dir, config);
     // A served model's head is its plugin's (`SpecHooks.head`), served by the scheduler path only.
     if (served and enable_mtp) log.info("[mtp] offline mode runs a served model without its MTP head\n", .{});
     if (!served and enable_mtp and mtp_mod.hasMtpHead(io, allocator, model_dir)) {
