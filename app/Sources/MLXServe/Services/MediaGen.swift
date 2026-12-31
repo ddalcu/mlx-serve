@@ -3098,6 +3098,10 @@ struct Model3DGenRequest {
 // MARK: - RAM checks
 
 enum RAMChecker {
+    static func exceedsLocalMemory(requiredGB: Int, totalGB: Int, isRemote: Bool) -> Bool {
+        !isRemote && requiredGB > totalGB
+    }
+
     /// Total physical memory in GB. Used for the rough "do you have enough
     /// RAM for this model" gate shown before generation starts.
     static var totalGB: Int {

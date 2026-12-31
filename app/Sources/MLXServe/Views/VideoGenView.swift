@@ -885,6 +885,7 @@ struct VideoGenView: View {
     /// The rungs a shot can use: this canvas's ladder, no longer than fits this Mac.
     private var shotLadder: [Int] {
         let opts = model.frameOptions(width: effectiveSize.width, height: effectiveSize.height)
+        if lanModel != nil { return opts }
         let cap = RAMChecker.safeFrameCap(model: model, width: effectiveSize.width, height: effectiveSize.height,
                                           available: RAMChecker.totalGB, fast: effectiveFast)
         let fits = opts.filter { $0 <= cap }
@@ -1297,6 +1298,7 @@ struct VideoGenView: View {
 
     /// guess.
     private var frameRAMWarning: String? {
+        guard lanModel == nil else { return nil }
         let total = RAMChecker.totalGB
         let cap = RAMChecker.safeFrameCap(
             model: model,
@@ -2781,7 +2783,7 @@ struct VideoGenView: View {
 
         let total = RAMChecker.totalGB
         let needed = model.approxRAMGB
-        if total < needed {
+        if RAMChecker.exceedsLocalMemory(requiredGB: needed, totalGB: total, isRemote: req.lanModelId != nil) {
             ramWarningMessage = "This model needs about \(needed) GB of RAM, but your Mac has \(total) GB total. It may run very slowly or fail. Continue?"
             pendingRequest = req
             showRAMWarning = true

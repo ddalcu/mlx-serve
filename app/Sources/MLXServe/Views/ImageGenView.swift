@@ -164,7 +164,7 @@ struct ImageGenView: View {
             Text(L10n.text(ramWarningMessage)).font(.app(.body))
         }
         .sheet(isPresented: $showEnhance) {
-            PromptRewriteSheet(title: "Rewrite image prompt", request: { _ in PromptRewriter.image(text: prompt, editing: isEditing, groups: model.promptExamples(editing: isEditing), denseText: model.rendersDenseText, mossCanvas: model.variant == .mossImage ? .init(width: effectiveSize.width, height: effectiveSize.height) : nil, detailedCaption: model.variant == .minimaxH3Image, source: isEditing ? initImageURL.flatMap { try? Data(contentsOf: $0) } : nil) }, onApply: { prompt = $0 })
+            PromptRewriteSheet(title: "Rewrite image prompt", source: prompt, request: { _ in PromptRewriter.image(text: prompt, editing: isEditing, groups: model.promptExamples(editing: isEditing), denseText: model.rendersDenseText, mossCanvas: model.variant == .mossImage ? .init(width: effectiveSize.width, height: effectiveSize.height) : nil, detailedCaption: model.variant == .minimaxH3Image, source: isEditing ? initImageURL.flatMap { try? Data(contentsOf: $0) } : nil) }, onApply: { prompt = $0 })
                 .environmentObject(appState)
         }
     }
@@ -1161,7 +1161,7 @@ struct ImageGenView: View {
 
         let total = RAMChecker.totalGB
         let needed = model.approxRAMGB
-        if total < needed {
+        if RAMChecker.exceedsLocalMemory(requiredGB: needed, totalGB: total, isRemote: req.lanModelId != nil) {
             ramWarningMessage = "This model needs about \(needed) GB of RAM, but your Mac has \(total) GB total. It may run very slowly or fail. Continue?"
             pendingRequest = req
             showRAMWarning = true

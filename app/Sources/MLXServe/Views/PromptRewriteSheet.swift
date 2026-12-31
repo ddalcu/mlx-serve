@@ -18,7 +18,7 @@ struct PromptEnhanceButton: View {
         .disabled(disabled)
         // A `.plain` button over our own background does not dim itself.
         .opacity(disabled ? 0.4 : 1)
-        .help("Rewrite with the chat model")
+        .help("Choose a text model to rewrite the prompt")
     }
 }
 
@@ -40,7 +40,7 @@ struct PromptRewriteSheet: View {
 
     let title: String
     var clip: ClipLength? = nil
-    /// The text the rewrite starts from. With a clip it is shown until Write is pressed.
+    /// The text shown until Write is pressed.
     var source: String? = nil
     let request: (Int) -> PromptRewriter.Request
     /// Called on Apply with the slider's seconds, only when it was moved.
@@ -49,11 +49,12 @@ struct PromptRewriteSheet: View {
     var applyError: ((String, Int) -> String?)? = nil
     let onApply: (String) -> Void
     @EnvironmentObject var appState: AppState
+    @AppStorage("promptWriterModelId") private var writerModelId = ""
     @Environment(\.dismiss) private var dismiss
 
     @State private var text: String = ""
     @State private var clipSeconds = 0
-    /// A clip sheet waits on Write, so the input and the length can be checked first.
+    /// Wait on Write so the input, model and length can be checked first.
     @State private var started = false
     /// The length the text in the box was written for.
     @State private var writtenSeconds = 0
@@ -80,6 +81,8 @@ struct PromptRewriteSheet: View {
                     }
                 }
             }
+            PromptWriterPicker(server: appState.server, selection: $writerModelId)
+                .disabled(isWriting)
             if awaitingWrite {
                 ScrollView {
                     Text(verbatim: source ?? "")
@@ -109,18 +112,18 @@ struct PromptRewriteSheet: View {
                     }
             }
             if awaitingWrite {
-                Text("Check the prompt and clip length, then Write.")
+                Text(clip == nil ? "Choose a prompt writer, then Write." : "Check the prompt and clip length, then Write.")
                     .font(.app(.caption2)).foregroundStyle(.secondary)
             } else if let error = error ?? (isWriting ? nil : applyError?(text, writtenSeconds)) {
                 Text(error).font(.app(.caption)).foregroundStyle(.red)
             } else if blindToSource {
-                Text("Your chat model can't see images, so this was written without your picture and may get what's in it wrong. A vision chat model fixes that.")
+                Text("The prompt writer can't see images, so this was written without your picture and may get what's in it wrong. A vision model fixes that.")
                     .font(.app(.caption)).foregroundStyle(.orange)
             } else if blindToFirstFrame {
-                Text("Your chat model can't see images, so this was written without your first frame and the video may cut away from it. A vision chat model fixes that.")
+                Text("The prompt writer can't see images, so this was written without your first frame and the video may cut away from it. A vision model fixes that.")
                     .font(.app(.caption)).foregroundStyle(.orange)
             } else if blindToReferences {
-                Text("Your chat model can't see images, so this was written without your reference pictures and may describe them differently. A vision chat model fixes that.")
+                Text("The prompt writer can't see images, so this was written without your reference pictures and may describe them differently. A vision model fixes that.")
                     .font(.app(.caption)).foregroundStyle(.orange)
             } else {
                 Text("Edit the result, then Apply to replace your text.")
@@ -167,11 +170,12 @@ struct PromptRewriteSheet: View {
         }
         .padding(16)
         .frame(width: 520)
-        .onAppear { clipSeconds = clip?.initial ?? 0; if clip == nil { start() } }
+        .onAppear { clipSeconds = clip?.initial ?? 0 }
         .onDisappear { job?.cancel() }
+        .task { await appState.server.refreshModels() }
     }
 
-    private var awaitingWrite: Bool { clip != nil && !started }
+    private var awaitingWrite: Bool { !started }
 
     private func start() {
         job?.cancel()
@@ -185,15 +189,19 @@ struct PromptRewriteSheet: View {
             defer { isWriting = false }
             writtenSeconds = clipSeconds
             let req = request(clipSeconds)
-            let sees = !req.images.isEmpty && AgentComposer.seesImages(appState: appState)
-            blindToFirstFrame = req.firstFrame != nil && !req.editsFirstFrame && !sees
-            blindToSource = req.editsFirstFrame && !sees
-            blindToReferences = !req.references.isEmpty && !sees
+            let writerId = writerModelId.isEmpty ? nil : writerModelId
             do {
+                let target = try AgentComposer.target(server: appState.server,
+                                                      selectedPath: appState.selectedModelPath,
+                                                      modelId: writerId)
+                let sees = !req.images.isEmpty && AgentComposer.seesImages(appState: appState, model: target.info)
+                blindToFirstFrame = req.firstFrame != nil && !req.editsFirstFrame && !sees
+                blindToSource = req.editsFirstFrame && !sees
+                blindToReferences = !req.references.isEmpty && !sees
                 for try await event in AgentComposer.events(userText: req.user(seeingImage: sees), systemPrompt: req.system,
                                                             images: sees ? req.images : [],
                                                             appState: appState, maxTokens: req.maxTokens,
-                                                            reasoningEffort: req.reasoningEffort) {
+                                                            reasoningEffort: req.reasoningEffort, modelId: writerId) {
                     if Task.isCancelled { return }
                     progress.apply(event)
                     if case .content = event { text = progress.text }
@@ -206,6 +214,28 @@ struct PromptRewriteSheet: View {
                 self.error = error.localizedDescription
             }
         }
+    }
+}
+
+private struct PromptWriterPicker: View {
+    @ObservedObject var server: ServerManager
+    @Binding var selection: String
+
+    private var models: [ModelInfo] { AgentComposer.writerModels(server.allModels) }
+
+    var body: some View {
+        Picker(selection: $selection) {
+            Text("Use chat model").tag("")
+            ForEach(models, id: \.name) { model in
+                Text(verbatim: model.lanDisplayName).tag(model.name)
+            }
+            if !selection.isEmpty && !models.contains(where: { $0.name == selection }) {
+                Text(verbatim: selection).tag(selection)
+            }
+        } label: {
+            Text("Prompt writer").font(.app(.body))
+        }
+        .font(.app(.body))
     }
 }
 

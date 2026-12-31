@@ -136,7 +136,7 @@ final class VideoGenService: ObservableObject {
         let steps = request.steps
         let keep = request.keepResident
         let firstFramePath = request.firstFrameImagePath
-        let lastFramePath = request.lastFrameImagePath
+        let lastFramePath = request.model.supportsLastFrame ? request.lastFrameImagePath : nil
         let audioPath = request.audioPath
 
         task = Task {
@@ -152,18 +152,14 @@ final class VideoGenService: ObservableObject {
                 // main actor (the file can be multi-MB; reading it synchronously in
                 // generate() blocked the UI). The server VAE-encodes it and pins it
                 // as the clean first frame. Mirrors AudioGenService's `ref_audio`.
-                let firstFrameB64: String? = await Task.detached(priority: .userInitiated) {
-                    firstFramePath.flatMap { path in
-                        (try? Data(contentsOf: URL(fileURLWithPath: path)))?.base64EncodedString()
-                    }
+                let firstFrameB64 = try await Task.detached(priority: .userInitiated) {
+                    try Self.keyframeToBase64(path: firstFramePath)
                 }.value
                 // The last-frame anchor reads the same way. Both keyframes are
                 // ordinary image files; the server owns the per-anchor resize
                 // policy (first stretches, last center-covers).
-                let lastFrameB64: String? = await Task.detached(priority: .userInitiated) {
-                    lastFramePath.flatMap { path in
-                        (try? Data(contentsOf: URL(fileURLWithPath: path)))?.base64EncodedString()
-                    }
+                let lastFrameB64 = try await Task.detached(priority: .userInitiated) {
+                    try Self.keyframeToBase64(path: lastFramePath)
                 }.value
                 // Audio-to-video: transcode the clip to a PCM16 WAV off-main
                 // (AVFoundation decode of an mp3/m4a can take a moment). A
@@ -324,9 +320,9 @@ final class VideoGenService: ObservableObject {
     private func renderShot(_ req: VideoGenRequest, model: String, index i: Int, in dir: URL, port: UInt16,
                             gen: Int, label: String, peer: String? = nil,
                             onStep: ((Int, Int) -> Void)? = nil) async throws -> (mp4: URL, last: URL) {
-        let (first, last) = await Task.detached(priority: .userInitiated) {
-            (req.firstFrameImagePath.flatMap(Self.imageFileToBase64),
-             req.lastFrameImagePath.flatMap(Self.imageFileToBase64))
+        let (first, last) = try await Task.detached(priority: .userInitiated) {
+            (try Self.keyframeToBase64(path: req.firstFrameImagePath),
+             try Self.keyframeToBase64(path: req.model.supportsLastFrame ? req.lastFrameImagePath : nil))
         }.value
         let body = Self.requestBody(model: model, prompt: req.prompt, request: req,
                                     firstFrameB64: first, lastFrameB64: last)
@@ -1086,11 +1082,20 @@ final class VideoGenService: ObservableObject {
         return (0..<count).map { Double($0) / Double(fps) }
     }
 
-    /// Read an image file straight through as base64 — the server decodes
-    /// PNG/JPEG and resizes to the canvas it picked, so re-encoding here would
-    /// only lose detail the `max` sizing mode exists to keep.
+    /// Keep server-readable bytes intact; the picker also accepts Mac-only
+    /// formats such as HEIC and TIFF, which need a lossless PNG conversion.
     nonisolated static func imageFileToBase64(path: String) -> String? {
-        (try? Data(contentsOf: URL(fileURLWithPath: path)))?.base64EncodedString()
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let encoded = AttachmentStore.serverImageData(data) else { return nil }
+        return encoded.base64EncodedString()
+    }
+
+    nonisolated static func keyframeToBase64(path: String?) throws -> String? {
+        guard let path else { return nil }
+        guard let encoded = imageFileToBase64(path: path) else {
+            throw MediaGenError.server(L10n.text("Couldn't read a keyframe image. Choose a readable image file."))
+        }
+        return encoded
     }
 
     /// Pull a reference clip apart into base64 JPEG frames at 24 fps plus its

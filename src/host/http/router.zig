@@ -185,6 +185,10 @@ fn sendKeyRefusal(stream: *Conn, method: []const u8, path: []const u8, raw_heade
 /// The login form's POST carries a key of at most 512 encoded bytes.
 const LOGIN_FORM_MAX_BYTES = 4096;
 
+fn providerTakesPrecedence(path: []const u8, lan_model_available: bool) bool {
+    return isRoute(path, "/v1/chat/completions") or !lan_model_available;
+}
+
 /// Routes whose body is raw bytes: nothing in it is JSON to measure or to read a `model` from.
 fn isBinaryBodyRoute(path: []const u8) bool {
     return isRoute(path, "/v1/cache/import") or isRoute(path, "/v1/audio/motion");
@@ -521,14 +525,16 @@ pub fn handleConnection(
     //    registered LOCAL id containing '@' keeps winning via the peek; an
     //    offline peer is an honest 404, never a silent local-default answer.
     // ── Configured provider (`<id>@<provider>`) → proxied to its
-    //    /v1/chat/completions with the provider's key. Checked before the LAN
-    //    table: a provider is a URL the user typed, a peer is discovered.
+    //    /v1/chat/completions with the provider's key. Other surfaces use a
+    //    discovered LAN model when the provider and peer share a name.
     if (cache_internal and lan_mod.splitRemoteId(requested_model_id) != null and registry.peek(requested_model_id) == null) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Cache transfer cannot target a remote proxied model", 400);
         return;
     }
+    const lan_model_available = !isRoute(path, "/v1/chat/completions") and
+        (if (http_server.g_lan) |lan| lan.discover and lan.lookupRemote(requested_model_id) == .found else false);
     if (!cache_internal) if (http_server.g_providers) |prov| if (lan_mod.splitRemoteId(requested_model_id)) |rid| if (prov.isProvider(rid.peer) and
-        !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
+        providerTakesPrecedence(path, lan_model_available) and !isTunneledRequest(request[0..header_end_pos]) and registry.peek(requested_model_id) == null)
     {
         if (try refuseProxiedAblation(allocator, stream, request_body)) return;
         try handleProviderProxy(allocator, stream, prov, path, request_body, body_model, requested_model_id);
@@ -2062,4 +2068,13 @@ test "behind a reverse proxy on this machine a client is not local: --api-key is
         var status: [16]u8 = undefined;
         try std.testing.expect(std.mem.startsWith(u8, head, try std.fmt.bufPrint(&status, "HTTP/1.1 {s} ", .{case.status})));
     }
+}
+
+test "provider and LAN name collision keeps chat on the provider and media on the peer" {
+    const t = std.testing;
+    try t.expect(providerTakesPrecedence("/v1/chat/completions", true));
+    try t.expect(providerTakesPrecedence("/v1/images/generations", false));
+    try t.expect(!providerTakesPrecedence("/v1/images/generations", true));
+    try t.expect(!providerTakesPrecedence("/v1/video/generations", true));
+    try t.expect(!providerTakesPrecedence("/v1/embeddings", true));
 }
