@@ -1115,6 +1115,7 @@ struct LocalModel: Identifiable, Hashable {
 
     var isSupportedArchitecture: Bool {
         supportedModelTypes.contains(modelType) || isMediaModelType(mediaModelType)
+            || (modelType == "hy_v4_flash" && isStq)
             || OutsidePlugins.served.chat.contains(modelType) || OutsidePlugins.served.media.contains(modelType)
     }
 

@@ -5,8 +5,8 @@
 # The tag and the tarball's sha256 are pinned here: bump both together.
 set -euo pipefail
 
-SUSHI_TAG="v2.0.0-preview2"
-SUSHI_SHA256="14e805131137681035d591a5eaf2d560a6924bc6a5fe0cc6bdd97e4ded292a8e"
+SUSHI_TAG="v2.0.0"
+SUSHI_SHA256="4ee4dacff0fc7102850c4c641fe9422008044fa18f343a94cc9b879164ab0652"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEST="$REPO_ROOT/lib/sushi"

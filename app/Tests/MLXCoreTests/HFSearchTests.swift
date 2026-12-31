@@ -633,6 +633,29 @@ final class HFModelQuantGateTests: XCTestCase {
         XCTAssertEqual(m.incompatibleReason, "Unsupported architecture")
     }
 
+    func testHyFlashRequiresSushiSTQ() {
+        let tags = ["safetensors", "hy_v4_flash", "sushi", "stq", "hy4_flash", "hunyuan"]
+        for suffix in ["", "-2.25bpw"] {
+            let pack = mlx(id: "beamster/Hy4.1-Flash-Sushi-STQ" + suffix, tags: tags, pipeline: "image-text-to-text")
+            XCTAssertNil(pack.incompatibleReason)
+        }
+        XCTAssertFalse(mlx(id: "tencent/Hy4.1-flash", tags: ["hy_v4_flash", "hunyuan"]).isSupportedArchitecture)
+        XCTAssertFalse(mlx(id: "org/hy", tags: ["hy_v4_flash", "sushi"]).isSupportedArchitecture)
+        XCTAssertFalse(mlx(id: "org/other", tags: ["sushi", "stq"]).isSupportedArchitecture)
+        var raw = mlx(id: "org/raw", tags: nil)
+        raw.config = HFConfigMeta(modelType: "hy_v4_flash")
+        XCTAssertFalse(raw.isSupportedArchitecture)
+        var mixed = mlx(id: "org/mixed", tags: ["qwen", "sushi"])
+        mixed.config = raw.config
+        XCTAssertFalse(mixed.isSupportedArchitecture)
+        var converted = mlx(id: "org/converted", tags: ["sushi", "stq"])
+        converted.config = raw.config
+        XCTAssertTrue(converted.isSupportedArchitecture)
+        var mismatch = mlx(id: "org/other", tags: tags)
+        mismatch.config = HFConfigMeta(modelType: "unknown")
+        XCTAssertFalse(mismatch.isSupportedArchitecture)
+    }
+
     func testLagunaIsSupportedArchitecture() {
         // poolside Laguna S 2.1 (config.json model_type=laguna) is served by the
         // MLX engine — Discover rows must not flag it "Unsupported architecture".
@@ -870,6 +893,21 @@ final class HFModelQuantizationLabelTests: XCTestCase {
 // MARK: - HFModel.ramEstimate range surfacing
 
 final class HFModelRamEstimateTests: XCTestCase {
+    func testHy41DiscoverMatchesRecommendationsDespiteStreamedTables() {
+        let mac64 = SystemMemoryInfo(totalBytes: 64 << 30, usableBytes: 48 << 30)
+        for pick in [RecommendedModelPick.hy41FlashStq225, .hy41FlashStq4] {
+            var m = HFModel(id: pick.repoId, downloads: nil, likes: nil, lastModified: nil,
+                            tags: ["sushi", "stq", "hy_v4_flash"], safetensors: nil, pipelineTag: "image-text-to-text")
+            m.fallbackSizeBytes = Int64(pick.sizeGB * 1e9)
+            let resident = Int64(pick.approxRAMNeededGB * 1_073_741_824)
+            XCTAssertEqual(m.ramEstimateBytes, resident)
+            XCTAssertEqual(m.ramEstimate, MemoryInfo.format(resident))
+            XCTAssertLessThan(resident, m.estimatedSizeBytes)
+            XCTAssertEqual(RAMFitness.of(bytes: m.ramEstimateBytes, memory: mac64),
+                           pick == .hy41FlashStq225 ? .tight : .wontFit)
+        }
+    }
+
     func testRamEstimate_rangeFromGgufFields() {
         // Two quants populated → ramEstimate shows the formatted range with
         // the same ×1.2 overhead as the single-value path.
