@@ -395,6 +395,24 @@ struct HFModel: Identifiable, Codable {
         "thinkingmachines/Inkling-2-Mini",
     ]
 
+    /// A speech pack Discover does not download, and where it can be had instead.
+    enum SpeechPackHint: Equatable {
+        case inMedia(String)
+        case noInAppDownload
+    }
+
+    var speechPackHint: SpeechPackHint? {
+        guard !isCompatible else { return nil }
+        let kinds = [config?.modelType].compactMap { $0 } + (tags ?? [])
+        // Many Kokoro uploads carry no config and no "kokoro" tag, only the name.
+        let namedKokoro = pipelineTag == "text-to-speech"
+            && (id.split(separator: "/").last?.lowercased().hasPrefix("kokoro-") ?? false)
+        if kinds.contains("kokoro") || namedKokoro { return .inMedia("Kokoro") }
+        if kinds.contains("gradium_phonon_tts") { return .inMedia("Phonon") }
+        if kinds.contains("supertonic") { return .noInAppDownload }
+        return nil
+    }
+
     /// Human-readable reason why this model isn't compatible. The row renders
     /// it verbatim, so the lookup runs here. `mlx-serve` is the repo's own name.
     var incompatibleReason: String? {

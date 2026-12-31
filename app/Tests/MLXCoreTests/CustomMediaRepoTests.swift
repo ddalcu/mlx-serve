@@ -31,6 +31,25 @@ final class CustomMediaRepoTests: XCTestCase {
 
     // MARK: - Detection
 
+    func testASpeechPackDiscoverWillNotDownloadSaysWhereToGetIt() {
+        let kokoro = repo("ddalcu/Kokoro-82M-MLX-Serve", tags: ["mlx-serve", "kokoro"],
+                          pipeline: "text-to-speech", modelType: "kokoro")
+        XCTAssertEqual(kokoro.speechPackHint, .inMedia("Kokoro"))
+        XCTAssertFalse(kokoro.isCompatible, "Discover still offers no download")
+        // The most pulled uploads carry no config and no "kokoro" tag, only the name.
+        let untagged = repo("mlx-community/Kokoro-82M-bf16", tags: ["mlx", "text-to-speech"], pipeline: "text-to-speech")
+        XCTAssertEqual(untagged.speechPackHint, .inMedia("Kokoro"))
+        XCTAssertNil(repo("x/KokoroGemma-1B-it", tags: [], pipeline: "text-generation").speechPackHint)
+        let onnx = repo("Supertone/supertonic-3", tags: ["supertonic", "onnx"],
+                        pipeline: "text-to-speech", modelType: "onnx")
+        XCTAssertEqual(onnx.speechPackHint, .noInAppDownload)
+        var phonon = repo("gradium/phonon-31m-en", tags: ["gradium_phonon_tts"],
+                          pipeline: "text-to-speech", modelType: "gradium_phonon_tts")
+        phonon.mediaStructureVerified = true
+        XCTAssertNil(phonon.speechPackHint, "a downloadable row needs no hint")
+        XCTAssertNil(repo("x/whisper", tags: [], pipeline: "text-to-speech").speechPackHint)
+    }
+
     func testMediaRepoDetectedFromConfigModelTypeAndJudgedByStructure() {
         var m = repo("antocorr/MiniMax-H3-FL2VA-MLX-Serve-2bit-text-encoder",
                      tags: ["mlx", "mlx-serve"], pipeline: "text-to-video",

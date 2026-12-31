@@ -1488,6 +1488,7 @@ private struct ModelBrowserRow: View {
     var body: some View {
         HStack(spacing: ModelBrowserMetrics.columnSpacing) {
             // Model name — takes all remaining space; click opens the card.
+            VStack(alignment: .leading, spacing: 1) {
             Button { card = ModelCardRequest(repoId: model.id, title: model.modelName) } label: {
             VStack(alignment: .leading, spacing: 1) {
                 Text(L10n.text(model.modelName))
@@ -1498,7 +1499,7 @@ private struct ModelBrowserRow: View {
                         .font(.app(.caption))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
-                    if let reason = model.incompatibleReason {
+                    if model.speechPackHint == nil, let reason = model.incompatibleReason {
                         Text(L10n.text(reason))
                             .font(.app(.caption2))
                             .foregroundStyle(.red.opacity(0.8))
@@ -1509,6 +1510,8 @@ private struct ModelBrowserRow: View {
             .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            speechPackLine
+            }
             .frame(maxWidth: .infinity, alignment: .leading)
 
             // Quantization badge
@@ -1573,9 +1576,28 @@ private struct ModelBrowserRow: View {
         }
         .padding(.horizontal, ModelBrowserMetrics.rowPaddingH)
         .padding(.vertical, 6)
-        .opacity(disabled ? 0.4 : 1.0)
+        // A dimmed link reads as a dead one.
+        .opacity(disabled && model.speechPackHint == nil ? 0.4 : 1.0)
         .remoteModelContextMenu(repoId: model.id, title: model.modelName, card: $card)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
+    }
+
+    @ViewBuilder
+    private var speechPackLine: some View {
+        switch model.speechPackHint {
+        case .inMedia(let name):
+            Button { appState.showModels(.media) } label: {
+                Text(L10n.format("Get %@ in Models > Media", name)).font(.app(.caption2))
+            }
+            .buttonStyle(.link)
+        case .noInAppDownload:
+            Text(L10n.text("No in-app download. Supertonic is converted on your Mac."))
+                .font(.app(.caption2))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        case nil:
+            EmptyView()
+        }
     }
 
     private var fitnessColor: Color {
