@@ -60,6 +60,38 @@ final class PackUpdateTargetTests: XCTestCase {
         XCTAssertEqual(PackUpdateCheck.classify(status: 503, wanted: [("config.json", 1)], inDir: dir), .failed)
     }
 
+    func testNoUpdatesNamesEveryModelItCouldNotCheckAndWhy() {
+        let models = [model("org/current"), model("mine/copy"), model("org/theirs", source: .mtplx), model("org/offline")]
+        let results: [UpdateResult] = [.upToDate, .localCopy, .skipped("managed by MTPLX"), .failed]
+        let checks = Dictionary(uniqueKeysWithValues: zip(models, results).map { ($0.id, UpdateCheck(result: $1)) })
+        XCTAssertEqual(PackUpdateCheck.noUpdatesMessage(checks, models: models), """
+            1 model is up to date.
+
+            Not found on Hugging Face:
+            mine/copy
+
+            Not checked:
+            org/theirs (managed by MTPLX)
+
+            Couldn't check. Try again later:
+            org/offline
+            """)
+    }
+
+    func testALongListOfUncheckedModelsIsCutWithACount() {
+        let models = (1...7).map { model("mine/copy\($0)") }
+        let checks = Dictionary(uniqueKeysWithValues: models.map { ($0.id, UpdateCheck(result: .localCopy)) })
+        let message = PackUpdateCheck.noUpdatesMessage(checks, models: models)
+        XCTAssertTrue(message.hasSuffix("mine/copy5\nand 2 more"), message)
+        XCTAssertFalse(message.contains("up to date"), "nothing was compared")
+    }
+
+    func testTheFooterSaysHowManyAreCurrent() {
+        XCTAssertEqual(PackUpdateCheck.summary([.upToDate, .upToDate, .localCopy, .skipped("x")]),
+                       "2 up to date, 1 not on Hugging Face, 1 not checked")
+        XCTAssertEqual(PackUpdateCheck.summary([.upToDate]), "All up to date")
+    }
+
     func testAddedAndReplacedFilesAreCountedApart() throws {
         let dir = try tempDir()
         try Data(count: 10).write(to: URL(fileURLWithPath: (dir as NSString).appendingPathComponent("config.json")))

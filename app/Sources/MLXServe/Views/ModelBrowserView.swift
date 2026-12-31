@@ -938,7 +938,7 @@ private struct MyModelsPane: View {
                 }
             } message: {
                 Text(verbatim: sweepItems.isEmpty
-                     ? PackUpdateCheck.summary(downloads.updateChecks.values.map(\.result))
+                     ? PackUpdateCheck.noUpdatesMessage(downloads.updateChecks, models: appState.localModels)
                      : PackUpdateCheck.sweepMessage(sweepItems))
             }
         }
@@ -2237,6 +2237,14 @@ private struct LocalModelRow: View {
                         .padding(.horizontal, 5).padding(.vertical, 1)
                         .background(Color.secondary.opacity(0.12), in: Capsule())
                         .help("Not on Hugging Face under this name, so there is nothing to update from.")
+                }
+                if case .skipped(let why) = downloads.updateChecks[model.id]?.result {
+                    Text("Not checked")
+                        .font(.app(.caption2).weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .help(L10n.text("Not checked:") + " " + L10n.text(why))
                 }
                 if model.kind != .drafter, !model.isSupportedArchitecture {
                     Text("Unsupported")

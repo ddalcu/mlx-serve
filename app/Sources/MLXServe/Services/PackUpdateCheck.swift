@@ -154,24 +154,53 @@ enum PackUpdateCheck {
         return lines.joined(separator: "\n") + note
     }
 
-    /// "2 updates, 4 local copies, 3 skipped" for the My Models footer.
+    /// The alert body when nothing has an update: how many are current, then each model that was not compared and why.
+    static func noUpdatesMessage(_ checks: [String: UpdateCheck], models: [LocalModel]) -> String {
+        var current = 0
+        var missing: [String] = [], skipped: [String] = [], failed: [String] = []
+        for m in models {
+            switch checks[m.id]?.result {
+            case .upToDate: current += 1
+            case .localCopy: missing.append(m.displayLabel)
+            case .skipped(let why): skipped.append("\(m.displayLabel) (\(L10n.text(why)))")
+            case .failed: failed.append(m.displayLabel)
+            case .update, nil: break
+            }
+        }
+        func section(_ title: String, _ names: [String]) -> String? {
+            guard !names.isEmpty else { return nil }
+            let more = names.count > 5 ? [L10n.format("and %lld more", Int64(names.count - 5))] : []
+            return ([title] + names.prefix(5) + more).joined(separator: "\n")
+        }
+        let count = current == 0 ? nil
+            : L10n.format(current == 1 ? "%lld model is up to date." : "%lld models are up to date.", Int64(current))
+        return [count,
+                section(L10n.text("Not found on Hugging Face:"), missing),
+                section(L10n.text("Not checked:"), skipped),
+                section(L10n.text("Couldn't check. Try again later:"), failed)]
+            .compactMap { $0 }.joined(separator: "\n\n")
+    }
+
+    /// "2 updates, 9 up to date, 4 not on Hugging Face, 3 not checked" for the My Models footer.
     static func summary(_ results: [UpdateResult]) -> String {
-        var counts = [0, 0, 0, 0]
+        var counts = [0, 0, 0, 0, 0]
         for r in results {
             switch r {
             case .update: counts[0] += 1
-            case .localCopy: counts[1] += 1
-            case .skipped: counts[2] += 1
-            case .failed: counts[3] += 1
-            case .upToDate: break
+            case .upToDate: counts[1] += 1
+            case .localCopy: counts[2] += 1
+            case .skipped: counts[3] += 1
+            case .failed: counts[4] += 1
             }
         }
+        guard counts[1] < results.count else { return L10n.text("All up to date") }
         var parts: [String] = []
         if counts[0] > 0 { parts.append(L10n.format(counts[0] == 1 ? "%lld update" : "%lld updates", Int64(counts[0]))) }
-        if counts[1] > 0 { parts.append(L10n.format(counts[1] == 1 ? "%lld local copy" : "%lld local copies", Int64(counts[1]))) }
-        if counts[2] > 0 { parts.append(L10n.format("%lld skipped", Int64(counts[2]))) }
-        if counts[3] > 0 { parts.append(L10n.format("%lld failed", Int64(counts[3]))) }
-        return parts.isEmpty ? L10n.text("All up to date") : parts.joined(separator: ", ")
+        if counts[1] > 0 { parts.append(L10n.format("%lld up to date", Int64(counts[1]))) }
+        if counts[2] > 0 { parts.append(L10n.format("%lld not on Hugging Face", Int64(counts[2]))) }
+        if counts[3] > 0 { parts.append(L10n.format("%lld not checked", Int64(counts[3]))) }
+        if counts[4] > 0 { parts.append(L10n.format("%lld failed", Int64(counts[4]))) }
+        return parts.joined(separator: ", ")
     }
 
     /// A listing's HTTP status and the wanted files, judged against `dir`.
