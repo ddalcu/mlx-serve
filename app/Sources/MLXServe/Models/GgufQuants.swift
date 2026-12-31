@@ -263,6 +263,13 @@ enum GgufQuantMenuModel {
         return Menu(onDisk: onDiskComplete, available: available)
     }
 
+    /// A quant's menu title with its whole download size (every shard), or the bare label when a size is unknown.
+    static func title(_ quant: GgufQuant, sizes: [String: Int64]) -> String {
+        let parts = quant.allFiles.compactMap { sizes[$0] }.filter { $0 > 0 }
+        guard parts.count == quant.allFiles.count else { return quant.label }
+        return "\(quant.label) · \(MemoryInfo.format(parts.reduce(0, +)))"
+    }
+
     /// The menu's button title. Owning quants outranks a failed/partial transfer
     /// of a *different* quant — the row must keep reporting what you actually
     /// have, not the state of the last thing you clicked.

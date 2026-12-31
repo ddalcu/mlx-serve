@@ -1034,16 +1034,17 @@ class DownloadManager: ObservableObject {
     /// nested split shards (`<quant>/<quant>-00001-of-00002.gguf`) so
     /// `GgufQuant.groupQuants` can fold them into per-quant menu entries; the
     /// download path reassembles a sharded quant from its ordered shard list.
-    /// Sidecars (mmproj/tokenizer) are dropped. Empty on error.
-    func listGgufFiles(repoId: String) async -> [String] {
-        guard let url = Self.hubURL("/api/models/\(repoId)/tree/main?recursive=true") else { return [] }
+    /// Sidecars (mmproj/tokenizer) are dropped. Each path maps to its size in bytes;
+    /// nil when the listing could not be read.
+    func listGgufFiles(repoId: String) async -> [String: Int64]? {
+        guard let url = Self.hubURL("/api/models/\(repoId)/tree/main?recursive=true") else { return nil }
         guard let (data, response) = try? await DownloadSession.shared.data(for: Self.hfApiRequest(url)),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let files = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
-        return files
-            .compactMap { $0["path"] as? String }
-            .filter { Self.isSupportedGguf($0) }
-            .sorted()
+              let files = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
+        return files.reduce(into: [:]) { sizes, file in
+            guard let path = file["path"] as? String, Self.isSupportedGguf(path) else { return }
+            sizes[path] = (file["size"] as? NSNumber)?.int64Value ?? 0
+        }
     }
 
     /// Kick off `download(repoId:)` as a tracked, cancellable task. `onFinish`

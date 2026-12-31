@@ -1812,13 +1812,14 @@ private struct GgufQuantMenu: View {
     let state: DownloadManager.DownloadState?
     @EnvironmentObject var downloads: DownloadManager
     @EnvironmentObject var appState: AppState
-    @State private var remote: [String] = []
+    @State private var sizes: [String: Int64] = [:]
     @State private var loaded = false
+    @State private var listingFailed = false
     @State private var pendingDelete: GgufQuant?
 
     private var menu: GgufQuantMenuModel.Menu {
         GgufQuantMenuModel.build(
-            remote: remote,
+            remote: sizes.keys.sorted(),
             // Recursive paths so a sharded quant's nested shards are seen and an
             // incomplete split reads as available (resume), not on-disk.
             onDisk: downloads.downloadedGgufPaths(repoId: repoId)
@@ -1832,6 +1833,14 @@ private struct GgufQuantMenu: View {
     private func path(of quant: GgufQuant) -> String? {
         guard let dir = downloads.existingModelDir(for: repoId) else { return nil }
         return (dir as NSString).appendingPathComponent(quant.filename)
+    }
+
+    private func loadListing() async {
+        loaded = false
+        let listing = await downloads.listGgufFiles(repoId: repoId)
+        sizes = listing ?? [:]
+        listingFailed = listing == nil
+        loaded = true
     }
 
     var body: some View {
@@ -1853,7 +1862,7 @@ private struct GgufQuantMenu: View {
                             let selected = path(of: quant) == appState.selectedModelPath
                             Label(
                                 L10n.format(selected ? "%@ — in use" : "%@ — use",
-                                            L10n.text(quant.label)),
+                                            GgufQuantMenuModel.title(quant, sizes: sizes)),
                                 systemImage: selected ? "checkmark.circle.fill" : "checkmark"
                             )
                         }
@@ -1864,6 +1873,9 @@ private struct GgufQuantMenu: View {
             Section(L10n.text(m.onDisk.isEmpty ? "Choose a quant" : "Download another")) {
                 if !loaded {
                     Text("Loading quants…")
+                } else if listingFailed {
+                    Text("Couldn't load the list")
+                    Button { Task { await loadListing() } } label: { Text("Try Again").font(.app(.body)) }
                 } else if m.available.isEmpty {
                     Text(L10n.text(m.onDisk.isEmpty ? "No GGUF files found" : "Every quant is downloaded"))
                 } else {
@@ -1874,7 +1886,7 @@ private struct GgufQuantMenu: View {
                             downloads.startGguf(repoId: repoId, quant: quant) {
                                 appState.refreshModels()
                             }
-                        } label: { Text(L10n.text(quant.label))
+                        } label: { Text(verbatim: GgufQuantMenuModel.title(quant, sizes: sizes))
                             .font(.app(.body)) }
                     }
                 }
@@ -1893,8 +1905,7 @@ private struct GgufQuantMenu: View {
         }
         .task {
             guard !loaded else { return }
-            remote = await downloads.listGgufFiles(repoId: repoId)
-            loaded = true
+            await loadListing()
         }
         .alert("Delete Quant", isPresented: .init(
             get: { pendingDelete != nil },
