@@ -3039,6 +3039,8 @@
 "Instructions" = "风格指令";
 "Speaking style (optional)" = "说话风格（可选）";
 "Language (optional)" = "语言（可选）";
+"Decode share during prefill" = "预填充期间的解码占比";
+"Share of wall time (0–90%, default 25%) kept for active replies while another request reads a long prompt. Off (0%) disables narrower prefill chunks and mid-prefill admission of small requests." = "当其他请求正在读取长提示词时，为正在生成的回复保留的时间占比（0–90%，默认 25%）。关闭（0%）会停用更窄的预填充块以及预填充期间对短请求的接纳。";
 "Phonon (English)" = "Phonon（英语）";
 "Preparing voice…" = "正在准备语音…";
 "Additional voices download on first use (~250 KB each)." = "其他语音会在首次使用时下载（每个约 250 KB）。";
