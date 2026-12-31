@@ -585,7 +585,20 @@ pub fn submitNow(self: *Scheduler, params: SubmitParams) !*Slot {
     return submitWaiting(self, params, false);
 }
 
+fn idleOnlyBusyLocked(self: *Scheduler) bool {
+    return self.in_flight != 0 or self.submit_waiting != 0 or
+        self.auxiliary_work_active.load(.acquire) or self.ane_builds.load(.acquire) != 0 or
+        loop.hasWorkPendingLocked(self);
+}
+
 fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
+    if (params.idle_only) {
+        self.queue_mu.lockUncancelable(self.io);
+        defer self.queue_mu.unlock(self.io);
+        if (self.shutdown.load(.acquire)) return error.Shutdown;
+        if (idleOnlyBusyLocked(self)) return error.ModelBusy;
+    }
+
     // Construct the slot up front so we don't hold the queue mutex
     // through any allocation. Per-request `kv_quant_config` override (Wave
     // 1.A) wins over the process-level default carried on the scheduler.
@@ -609,16 +622,20 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     const eff_kv_quant = params.kv_quant_config orelse slot_config.kv_quant_override orelse self.kv_quant_config;
     const slot = try Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
     errdefer slot.deinit();
-    if (wait and params.model.engine == null and params.prefix_cache == null) {
+    if (wait and !params.idle_only and params.model.engine == null and params.prefix_cache == null) {
         if (self.valkey_tier) |vt| vt.stageBeforeQueue(self, slot);
     }
 
     self.queue_mu.lockUncancelable(self.io);
     defer self.queue_mu.unlock(self.io);
 
+    if (self.shutdown.load(.acquire)) return error.Shutdown;
+    if (params.idle_only and idleOnlyBusyLocked(self)) return error.ModelBusy;
+
     var blocked: Blocked = .{};
     defer blocked.leave(&self.submit_waiting);
     while (self.in_flight >= self.queue_cap and !self.shutdown.load(.acquire)) {
+        if (params.idle_only) return error.ModelBusy;
         if (!wait) return error.QueueFull;
         blocked.enter(&self.submit_waiting);
         self.submit_cond.waitUncancelable(self.io, &self.queue_mu);
@@ -630,6 +647,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     // then claim it (released in `complete`).
     if (params.model.sessionCapacity()) |cap| {
         while (params.model.session_claims >= cap and !self.shutdown.load(.acquire)) {
+            if (params.idle_only) return error.ModelBusy;
             if (!wait) return error.QueueFull;
             blocked.enter(&self.submit_waiting);
             self.session_cond.waitUncancelable(self.io, &self.queue_mu);
@@ -860,11 +878,16 @@ pub fn mediaPeakFor(self: *Scheduler, entry: *LoadedModel) u64 {
 /// A load refused for memory unloads one idle model, least recently used first, and tries again:
 /// a plugin sizes its own caches from what is free, so the registry gate cannot see it coming.
 pub fn ensureLoaded(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
+    return ensureLoadedWithPolicy(self, id_or_empty, false);
+}
+
+pub fn ensureLoadedWithPolicy(self: *Scheduler, id_or_empty: []const u8, no_eviction: bool) !*LoadedModel {
+    if (no_eviction) return ensureLoadedOnce(self, id_or_empty, true);
     const Retry = struct {
         sch: *Scheduler,
         id: []const u8,
         fn load(r: @This()) !*LoadedModel {
-            return ensureLoadedOnce(r.sch, r.id);
+            return ensureLoadedOnce(r.sch, r.id, false);
         }
         fn unloadOne(r: @This()) bool {
             const keep = (r.sch.registry.resolveEntry(r.id) catch return false).id;
@@ -900,13 +923,21 @@ fn preloadFailed(self: *Scheduler, entry: *LoadedModel, err: anyerror) anyerror 
     };
 }
 
-fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
+fn compatibleEmbedding(lm: *const LoadedModel) bool {
+    return lm.engine == null and if (lm.config) |cfg| cfg.hasEmbeddingCapability() else false;
+}
+
+fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, no_eviction: bool) !*LoadedModel {
     // A lost GPU context fails every MLX call: nothing is loaded or served until a restart.
     if (mlx.gpuContextLost()) return error.GpuContextLost;
     // Fast path: ready entries. registry.ensureLoaded handles waiting
     // out .loading / .evicting transitions by other callers.
     const fast_result = self.registry.ensureLoaded(id_or_empty);
     if (fast_result) |lm| {
+        if (no_eviction and !compatibleEmbedding(lm)) {
+            self.registry.releaseStatus(lm);
+            return error.NotEmbeddingModel;
+        }
         if (engineAlive(lm)) return lm;
         log.warn("[registry] {s}: its engine stopped; loading it again\n", .{lm.id});
         self.registry.releaseStatus(lm);
@@ -954,6 +985,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     const media_peak = mediaPeakFor(self, entry);
     const engine_bills = owned.gguf == null and @import("../../host/plugins/loader.zig").engineServes(entry.path);
     const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and !engine_bills;
+    if (no_eviction and (!mlx_text or !owned.config.hasEmbeddingCapability())) return error.NotEmbeddingModel;
     const validated_model_bytes: ?u64 = if (mlx_text)
         residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| return preloadFailed(self, entry, err)
     else
@@ -985,6 +1017,10 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
             }
             switch (entry.state) {
                 .ready => {
+                    if (no_eviction and !compatibleEmbedding(entry)) {
+                        self.registry.mutex.unlock(self.io);
+                        return error.NotEmbeddingModel;
+                    }
                     _ = entry.refcount.fetchAdd(1, .acq_rel);
                     self.registry.mutex.unlock(self.io);
                     return entry;
@@ -1029,7 +1065,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         // (multi-victim). On failure — every other resident model is pinned
         // by an in-flight request — roll back and surface a 503 instead of
         // loading anyway and crashing.
-        const n = self.registry.planEvictionsAfterUnloadsLocked(entry.id, &victims_buf, mlxActiveBytes) orelse {
+        const choices: []*LoadedModel = if (no_eviction) victims_buf[0..0] else victims_buf[0..];
+        const n = self.registry.planEvictionsAfterUnloadsLocked(entry.id, choices, mlxActiveBytes) orelse {
             // Name the numbers. A refusal that logs NOTHING sends the user
             // hunting for a concurrent request that does not exist: on an
             // idle server the cause is always the static cap (#126), and
@@ -1113,6 +1150,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         .ane_chunk_resolver = self.ane_chunk_resolver,
         .ane_headroom_resolver = self.ane_headroom_resolver,
         .evict_entries = victims_buf[0..n_victims],
+        .no_model_eviction = no_eviction,
         .allocator = self.allocator,
     };
     // A GGUF entry opens on its engine (issue #59: discovered/pulled GGUF dirs cold-load on demand).
@@ -1865,4 +1903,29 @@ test "encodeVision: a tensor group whose workers never get the rows refuses medi
         try testing.expectEqual(@intFromBool(!case.refused), sch.vision_queue.items.len);
         sch.vision_queue.clearRetainingCapacity();
     }
+}
+
+test "local model admission: idle-only chat refuses work owned by inference after dequeue" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("fictional", "/fictional", null);
+    var sch: Scheduler = undefined;
+    sch.io = io;
+    sch.queue_mu = .init;
+    sch.shutdown = .init(false);
+    sch.in_flight = 0;
+    sch.submit_waiting = 0;
+    sch.auxiliary_work_active = .init(true);
+    sch.ane_builds = .init(0);
+    const params: SubmitParams = .{
+        .model = entry,
+        .prompt_ids = &.{ 1, 2 },
+        .sampling = undefined,
+        .eos_token_ids = &.{3},
+        .max_tokens = 1,
+        .idle_only = true,
+    };
+    try std.testing.expectError(error.ModelBusy, submitWaiting(&sch, params, true));
 }

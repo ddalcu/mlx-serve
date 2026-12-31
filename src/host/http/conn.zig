@@ -116,6 +116,7 @@ pub const Conn = struct {
     /// running prefill's chunk boundaries with a longer uncached tail (`engines/mlx/prefill_interleave.zig`
     /// `PRIORITY_MAX_TAIL`). From another machine the header is ignored, not refused: it changes no output.
     priority: bool = false,
+    idle_only: bool = false,
     /// Set while the inference thread writes (`holdWrites`): bytes the socket does not take within
     /// `HOLD_PATIENCE_MS` wait in `held` for `flush` on the connection thread.
     hold: bool = false,

@@ -58,6 +58,7 @@ const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinis
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
 const finishDetailsField = @import("../chat/tools/pipeline.zig").finishDetailsField;
 const parseToolCallsFromSplit = @import("../chat/tools/pipeline.zig").parseToolCallsFromSplit;
+const chat_budget = @import("chat_budget.zig");
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const logStreamError = @import("../http/errors.zig").logStreamError;
 const sendGenerationError = @import("../http/errors.zig").sendGenerationError;
@@ -134,13 +135,31 @@ pub fn messagesRejectReason(root: std.json.ObjectMap) ?[]const u8 {
     return if (v != .array) "'messages' must be an array" else null;
 }
 
+pub const Operation = enum { generate, cache_export, count };
+
+fn textOnly(content: ?std.json.Value) bool {
+    switch (content orelse return true) {
+        .null, .string => return true,
+        .array => |a| {
+            for (a.items) |part| {
+                if (part != .object) return false;
+                const tag = part.object.get("type") orelse return false;
+                if (tag != .string or !std.mem.eql(u8, tag.string, "text")) return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
 pub fn handleChatCompletions(
     allocator: std.mem.Allocator,
     stream: *Conn,
     body: []const u8,
     lm: *LoadedModel,
-    export_mode: bool,
+    operation: Operation,
 ) !void {
+    const export_mode = operation == .cache_export;
     // NOTE: no `lm.transformer.?` here — this handler also serves engine-backed
     // models (GGUF/llama) whose `transformer` is null. The only MLX-specific
     // gate below reads `config.has_hybrid_layers` (valid for every model incl. the
@@ -189,6 +208,16 @@ pub fn handleChatCompletions(
         return;
     }
     const messages_val = root.get("messages").?;
+    if (operation == .count or stream.idle_only) {
+        if (cache_transfer.speechAsked(root)) {
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "This chat operation supports text only", 400);
+        }
+        for (messages_val.array.items) |message| {
+            if (message != .object or !textOnly(message.object.get("content"))) {
+                return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "This chat operation supports text only", 400);
+            }
+        }
+    }
 
     var messages = std.ArrayList(chat_mod.Message).empty;
     var image_decode_failed = false;
@@ -414,6 +443,11 @@ pub fn handleChatCompletions(
     const max_tokens_origin = maxTokensOrigin(requested_max_tokens, launchMaxTokensDefault());
 
     const is_stream = if (root.get("stream")) |v| v == .bool and v.bool else false;
+    const idle_cap: ?u32 = if (stream.idle_only)
+        chat_budget.cap(requested_max_tokens, is_stream) orelse
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Idle-only chat requires an explicit positive output cap and nonstreaming output", 400)
+    else
+        null;
     // `return_progress`: opt in to prompt_progress frames on the streaming
     // chat arm only; every other surface ignores the field.
     const return_progress = if (root.get("return_progress")) |v| v == .bool and v.bool else false;
@@ -803,6 +837,16 @@ pub fn handleChatCompletions(
         prompt_ids_raw[prompt_ids_raw.len - 1] = config.speech().?.mixed_start;
     }
     const tokenize_ns = tokenize_sw.read();
+    if (operation == .count) {
+        defer allocator.free(prompt_ids_raw);
+        const payload = try std.json.Stringify.valueAlloc(allocator, .{
+            .model = lm.id,
+            .prompt_tokens = prompt_ids_raw.len,
+            .context_tokens = getEffectiveContextLength(config),
+        }, .{});
+        defer allocator.free(payload);
+        return sendResponse(stream, "200 OK", "application/json", payload);
+    }
 
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
     log.info("POST /v1/chat/completions ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, user={d}b, tools={d}b, tool_msgs={d}) \n", .{ messages.items.len, describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, user_chars, tools_len, tool_msg_count });
@@ -850,7 +894,11 @@ pub fn handleChatCompletions(
 
     // Clamp max_tokens first: the memory guard bills the reserved generation headroom, and an
     // omitted max_tokens is the maxInt(u32)/4 sentinel.
-    const effective_max_tokens = clampMaxTokens(max_tokens, prompt_ids.len, effective_ctx);
+    const effective_max_tokens = if (idle_cap) |cap| blk: {
+        if (!chat_budget.fits(prompt_ids.len, cap, effective_ctx))
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The rendered prompt and requested output exceed the model context", 400);
+        break :blk cap;
+    } else clampMaxTokens(max_tokens, prompt_ids.len, effective_ctx);
 
     // Check if attention computation would exceed GPU memory.
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, false, kv_quant_override, lm, enable_mtp, mm.bytes(config))) return;
@@ -999,6 +1047,8 @@ pub fn handleChatCompletions(
         };
     } else {
         handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, logprobs_n, enable_thinking, surface_budget, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, mm.media, mm.engine_media, cache_key, sub_mrope, kv_quant_override, kv_attn_explicit, tokenize_ns, speech_ask) catch |err| {
+            if (stream.idle_only and err == error.ModelBusy)
+                return sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "The scheduler is busy", 409);
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .openai) catch {};
         };

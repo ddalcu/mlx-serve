@@ -139,14 +139,21 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     // Step 1: evict victims (if any) BEFORE the load, so peak GPU residency
     // never holds the old + new model at once. unloadResident() drops
     // mlx_arrays — same thread-stream invariant as cleanup_queue drain.
-    evictResident(sch, req.evict_entries);
+    if (!req.no_model_eviction) evictResident(sch, req.evict_entries);
     req.evict_entries = &.{};
-    if (!makeRoomInCap(sch, req.entry)) return failLoadRequest(sch, req, error.InsufficientMemory);
+    if (req.no_model_eviction) {
+        sch.registry.mutex.lockUncancelable(sch.io);
+        var no_victims: [0]*LoadedModel = .{};
+        const plan = sch.registry.planEvictionsLocked(req.entry.id, &no_victims, system.memoryNow().active);
+        sch.registry.mutex.unlock(sch.io);
+        if (plan == null or req.entry.load_yields)
+            return failLoadRequest(sch, req, error.InsufficientMemory);
+    } else if (!makeRoomInCap(sch, req.entry)) return failLoadRequest(sch, req, error.InsufficientMemory);
     // Return any parked warm SSM pool buffers to the OS before loading another model.
     if (pool.warmPoolReserveBytes() > 0) _ = mlx.mlx_clear_cache();
 
     // A Neural Engine build runs on its own thread while the GPU keeps serving; an engine plugin's model is its own.
-    if (req.gguf == null and !req.ane_declined and aneWanted(req.config, req.ane) and !@import("../../../host/plugins/loader.zig").engineServes(req.model_dir)) {
+    if (!req.no_model_eviction and req.gguf == null and !req.ane_declined and aneWanted(req.config, req.ane) and !@import("../../../host/plugins/loader.zig").engineServes(req.model_dir)) {
         req.entry.load_progress.start(io_util.nowMsMonotonic(sch.io));
         if (engines_load.aneAdmit(sch, req)) {
             _ = sch.ane_builds.fetchAdd(1, .acq_rel);
@@ -161,7 +168,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     // (conn thread frees pre-parsed CPU state — ownership stays on req on
     // the failure path).
     const had_error = mlx.errorPending();
-    doLoadOnInferenceThread(sch, req) catch |err| {
+    doLoadOnInferenceThread(sch, req, req.no_model_eviction) catch |err| {
         // The load's own MLX error is reported here; latched, it would fail the next request. Its eval's other
         // command buffers fail after it, so they are waited out before the latch is dropped.
         mlx.drainGpu();
@@ -430,4 +437,37 @@ test "a load admitted on prompts that give back less than their bills unloads id
         try testing.expectEqual(c.idle, t.model[0].state == .unloaded);
         try t.expectHeld(1, &.{});
     }
+}
+
+test "local model admission: no-eviction embedding load refuses before freeing a resident model" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const resident = try reg.registerStub("fictional-chat", "/fictional/chat", null);
+    const incoming = try reg.registerStub("fictional-encoder", "/fictional/encoder", null);
+    reg.mutex.lockUncancelable(io);
+    reg.markReadyLocked(resident, 1);
+    _ = reg.tryBeginLoadLocked(incoming);
+    reg.reserveLoadLocked(incoming, 1);
+    reg.mutex.unlock(io);
+    var sch: Scheduler = undefined;
+    sch.io = io;
+    sch.registry = reg;
+    var req: LoadRequest = .{
+        .entry = incoming,
+        .config = undefined,
+        .tok = undefined,
+        .chat_config = undefined,
+        .model_dir = incoming.path,
+        .allocator = a,
+        .no_model_eviction = true,
+    };
+    defer if (req.error_name) |name| a.free(name);
+    runLoadRequest(&sch, &req);
+    try std.testing.expect(req.done);
+    try std.testing.expectEqualStrings("InsufficientMemory", req.error_name.?);
+    try std.testing.expect(resident.state == .ready);
+    try std.testing.expect(incoming.state == .unloaded);
+    try std.testing.expectEqual(0, reg.reserved_bytes);
 }

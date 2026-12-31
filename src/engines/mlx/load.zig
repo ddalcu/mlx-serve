@@ -86,7 +86,7 @@ const context_mod = @import("admission/context.zig");
 /// On any error the partial state has already been freed via errdefer; the
 /// caller decides how to surface (startup → recordLoadError + signal
 /// started; on-demand → req.error_name + done broadcast).
-pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
+pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype, no_eviction: bool) !void {
     // ── An engine beside MLX: a GGUF on llama.cpp (the stub config/tok/chat_config move onto the entry),
     //    or an MLX pack on the Neural Engine. `params` is `LoadParams` (startup) or `*LoadRequest` (cold load).
     const Ty = @TypeOf(params);
@@ -138,15 +138,18 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     else
         null;
     defer if (in_dir_drafter) |p| sch.allocator.free(p);
-    makeRoomInRam(sch, params.entry.id, model_bytes);
+    if (!no_eviction) makeRoomInRam(sch, params.entry.id, model_bytes);
     const live_before = mlxActiveBytes();
-    if (!scheduler_mod.globals().skip_mem_preflight) {
+    if (no_eviction or !scheduler_mod.globals().skip_mem_preflight) {
         const gb = 1024.0 * 1024.0 * 1024.0;
         const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
         const drafter_bytes: u64 = if (sidecar.len == 0 or dflash_mod.probeIsDspine2(sch.io, sch.allocator, sidecar)) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
         const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
         const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
-        const avail_bytes = availForLoad(sch.registry, sch.io, weights_bytes);
+        const avail_bytes = if (no_eviction)
+            @import("runtime/preflight.zig").loadAvail(sch.io)
+        else
+            availForLoad(sch.registry, sch.io, weights_bytes);
         log.info("[preflight] weights ~{d:.2} GB, available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(model_bytes)) / gb,
             @as(f64, @floatFromInt(avail_bytes)) / gb,

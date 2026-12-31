@@ -36,7 +36,7 @@ pub const Api = struct {
     /// `cancel` for a reply that already ends at a stop string.
     cancel_at_stop: *const fn (*Slot) void,
     // ── models
-    ensure_loaded: *const fn (*Scheduler, []const u8, *?*LoadedModel) Err,
+    ensure_loaded: *const fn (*Scheduler, []const u8, bool, *?*LoadedModel) Err,
     release: *const fn (*Scheduler, *LoadedModel) void,
     release_status: *const fn (*Scheduler, *LoadedModel) void,
     load_error_name: *const fn (*Scheduler, std.mem.Allocator, []const u8) ?[]u8,
@@ -282,9 +282,9 @@ pub fn submit(sch: *Scheduler, p: params.SubmitParams) !*Slot {
     return out.?;
 }
 
-pub fn ensureLoaded(sch: *Scheduler, id: []const u8) !*LoadedModel {
+pub fn ensureLoaded(sch: *Scheduler, id: []const u8, no_eviction: bool) !*LoadedModel {
     var out: ?*LoadedModel = null;
-    try err_name.check(api().ensure_loaded(sch, id, &out));
+    try err_name.check(api().ensure_loaded(sch, id, no_eviction, &out));
     return out.?;
 }
 

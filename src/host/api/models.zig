@@ -882,7 +882,7 @@ pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
 /// Plan 05 Phase E: explicit cold-load. Strict on unknown ids (404 — the
 /// caller asked for a specific id, not "anything"). Routes through
 /// scheduler.ensureLoaded so eviction/back-pressure kicks in.
-pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, request_body: []const u8) !void {
+pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, request_body: []const u8, no_eviction: bool) !void {
     const scheduler = http_server.launch().global_scheduler orelse {
         try sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Scheduler not ready", 503);
         return;
@@ -917,6 +917,9 @@ pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, reques
         }
     } else |_| {
         requested_id = parseModelFromBody(request_body) orelse "";
+    }
+    if (no_eviction and (requested_id.len == 0 or make_default or std.mem.eql(u8, requested_id, "mlx-serve") or lan_mod.splitRemoteId(requested_id) != null)) {
+        return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "No-eviction loading requires a named local embedding model and default: false", 400);
     }
     // A LAN-discovered remote id: nothing to load here — the peer loads on
     // demand when the first proxied request arrives. Answer 200 with the
@@ -967,7 +970,9 @@ pub fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *Conn, reques
         .id => |id| requested_id = id,
         else => {},
     };
-    const lm = scheduler.ensureLoaded(requested_id) catch |err| {
+    const lm = scheduler.ensureLoadedWithPolicy(requested_id, no_eviction) catch |err| {
+        if (err == error.NotEmbeddingModel)
+            return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "No-eviction loading supports native MLX embedding models", 400);
         try sendEnsureLoadedError(allocator, stream, scheduler, requested_id, err);
         return;
     };

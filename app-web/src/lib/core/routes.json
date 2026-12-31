@@ -20,6 +20,7 @@
   {"method":"POST","path":"/v1/embeddings","description":"Vector embeddings (encoder-only models)"},
   {"method":"POST","path":"/v1/decisions","description":"d1 and Clef typed decisions · choice / score / noul questions over a JSON state"},
   {"method":"POST","path":"/v1/systemone","description":"Alias for /v1/decisions"},
+  {"method":"POST","path":"/v1/chat/token-count","description":"Count the rendered text-only chat prompt for a resident local model"},
   {"method":"POST","path":"/tokenize","description":"Tokenize a string"},
   {"method":"POST","path":"/detokenize","description":"Detokenize an id sequence"},
   {"method":"POST","path":"/v1/images/generations","description":"FLUX.2, Krea & Mage-Flow text-to-image · img2img + instruction edit · runtime LoRA · base64 PNG"},
