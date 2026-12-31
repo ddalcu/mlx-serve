@@ -1,5 +1,5 @@
 //! Splash family classification, DFlash2 draft lookup, binary discovery and zero-copy assembly creation.
-//! Mirrors Splash's 8 fixed families (`runtime/model/ModelDescriptor.hpp` + `install/families.py`) so `probe`
+//! Mirrors Splash's 9 fixed families (`runtime/model/ModelDescriptor.hpp` + `install/families.py`) so `probe`
 //! answers without spawning a subprocess per model.
 
 const std = @import("std");
@@ -8,6 +8,7 @@ const log = @import("../../sdk/util/log.zig");
 const env = @import("../../env.zig");
 const json_text = @import("../../sdk/util/json_text.zig");
 const qwen_vision = @import("../../sdk/vision/qwen_vision.zig");
+const area_average = @import("area_average.zig");
 
 pub const Family = enum {
     qwen4_35b,
@@ -18,6 +19,7 @@ pub const Family = enum {
     muse_glimmer_30b,
     inkling2_mini,
     flint,
+    nemochonk_95b,
 
     pub fn name(self: Family) []const u8 {
         return switch (self) {
@@ -29,12 +31,13 @@ pub const Family = enum {
             .muse_glimmer_30b => "Muse-Glimmer-1.5-30B",
             .inkling2_mini => "Inkling-2-Mini",
             .flint => "Flint",
+            .nemochonk_95b => "NemoChonk-Nano-95B-A7B",
         };
     }
 
     pub fn maxContext(self: Family) u32 {
         return switch (self) {
-            .qwen4_35b, .muse_glimmer_30b => 1_048_576,
+            .qwen4_35b, .muse_glimmer_30b, .nemochonk_95b => 1_048_576,
             .flint => 262_144,
             else => 1_010_000,
         };
@@ -51,6 +54,7 @@ pub const Family = enum {
             .muse_glimmer_30b => &.{"meta-models/Muse-Glimmer-1.5-30B-assistant"},
             .inkling2_mini => &.{"incoai/Inkling-2-Mini-DFlash2"},
             .flint => &.{"incoai/Flint-DFlash2"},
+            .nemochonk_95b => &.{"tlwu/NemoChonk-Nano-95B-A7B-DFlash2"},
         };
     }
 
@@ -63,7 +67,7 @@ pub const Family = enum {
             .qwen38_27b => .{ apache, 3_849_112_936 },
             .qwen36_35b => .{ apache, 1_052_819_737 },
             .muse_glimmer_30b => .{ "Apache 2.0 with Meta's Muse Glimmer Usage Policy: no unlawful, military or weapons use; 18+", 5_544_365_263 },
-            .qwen38_flash_next, .qwen35_122b, .inkling2_mini, .flint => return null,
+            .qwen38_flash_next, .qwen35_122b, .inkling2_mini, .flint, .nemochonk_95b => return null,
         });
         return .{ .repo = self.draftRepos()[0], .license = license, .bytes = bytes };
     }
@@ -237,7 +241,7 @@ pub fn quantizationSupported(root: std.json.ObjectMap) bool {
     return true;
 }
 
-/// Identifies which of Splash's 8 families a parsed `config.json` belongs to, or null.
+/// Identifies which of Splash's 9 families a parsed `config.json` belongs to, or null.
 pub fn matchConfigObject(root: std.json.ObjectMap) ?Family {
     if (!quantizationSupported(root)) return null;
     // DFlash / assistant checkpoints are drafters, never targets.
@@ -280,6 +284,10 @@ pub fn matchConfigObject(root: std.json.ObjectMap) ?Family {
     }
     if (std.mem.eql(u8, mt, "flint") or std.mem.eql(u8, mt, "flint_text")) {
         if (hidden == 4096 and layers == 48 and experts == 128) return .flint;
+        return null;
+    }
+    if (std.mem.eql(u8, mt, "mistral_large5")) {
+        if (hidden == 3072 and layers == 40 and getInt(text, "n_routed_experts") == 512 and vocab == 262_144) return .nemochonk_95b;
         return null;
     }
     return null;
@@ -402,6 +410,8 @@ pub const VISION_MIN_PIXELS: u64 = 65_536;
 pub const VISION_MAX_PIXELS: u64 = 4_194_304;
 pub const VISION_MAX_ASPECT: u64 = 200;
 const VISION_MERGE: u32 = 2;
+/// The longer side of the largest image NemoChonk's tower takes.
+const PIXTRAL_SIDE: u32 = 1540;
 const VISION_MAX_TOKENS: u32 = @intCast((VISION_MAX_PIXELS / (16 * 16)) / 4);
 
 pub const VisionGeom = struct {
@@ -412,8 +422,12 @@ pub const VisionGeom = struct {
     content_h: u32 = 0,
     content_w: u32 = 0,
     patch: u32,
+    /// Prompt tokens of the image, any between its rows included.
     tokens: u32,
-    filter: qwen_vision.Filter,
+    /// One more prompt token closes each row (`tokens` leaves out the last row's).
+    row_ends: bool = false,
+    /// Null: each pixel is the mean of the area it covers (`area_average.zig`).
+    filter: ?qwen_vision.Filter,
 };
 
 pub const PreparedVision = struct {
@@ -567,6 +581,30 @@ pub fn visionGeometry(family: Family, height: u32, width: u32) ?VisionGeom {
                 .filter = .bilinear,
             };
         },
+        .nemochonk_95b => {
+            const patch: u32 = 14;
+            const factor: u32 = patch * VISION_MERGE;
+            // In f64 as Splash's: dividing by the ratio, then a half to the even side.
+            const ratio = @as(f64, @floatFromInt(@max(height, width))) / PIXTRAL_SIDE;
+            const fit = struct {
+                fn tokens(side: u32, over: f64) u32 {
+                    const scaled = if (over > 1) @max(1, area_average.roundHalfEven(@as(f64, @floatFromInt(side)) / over)) else @as(f64, @floatFromInt(side));
+                    return (@as(u32, @intFromFloat(scaled)) + factor - 1) / factor;
+                }
+            }.tokens;
+            const rows = fit(height, ratio);
+            const cols = fit(width, ratio);
+            return .{
+                .target_h = rows * factor,
+                .target_w = cols * factor,
+                .grid_h = rows * VISION_MERGE,
+                .grid_w = cols * VISION_MERGE,
+                .patch = patch,
+                .tokens = rows * (cols + 1) - 1,
+                .row_ends = true,
+                .filter = null,
+            };
+        },
     }
 }
 
@@ -580,8 +618,10 @@ pub fn prepareVisionImage(allocator: std.mem.Allocator, family: Family, rgb: []c
 
     const resized: []u8 = if (geom.target_h == src_h and geom.target_w == src_w)
         try allocator.dupe(u8, src_rgb)
+    else if (geom.filter) |filter|
+        try qwen_vision.resizeInterleavedPil(allocator, src_rgb, src_h, src_w, geom.target_h, geom.target_w, 3, filter)
     else
-        try qwen_vision.resizeInterleavedPil(allocator, src_rgb, src_h, src_w, geom.target_h, geom.target_w, 3, geom.filter);
+        try area_average.resize(allocator, src_rgb, src_h, src_w, geom.target_h, geom.target_w);
 
     const canvas_h = geom.grid_h * geom.patch;
     const canvas_w = geom.grid_w * geom.patch;
@@ -783,6 +823,13 @@ test "families: matches Qwen4-35B, Qwen3.8-27B, Muse-Glimmer and rejects STQ / u
     try testing.expectEqual(@as(?Family, .muse_glimmer_30b), matchConfigObject(try parseObj(a,
         \\{"model_type":"muse_glimmer","text_config":{"model_type":"muse_glimmer_text","hidden_size":6656,"num_hidden_layers":52,"vocab_size":202048}}
     )));
+    try testing.expectEqual(@as(?Family, .nemochonk_95b), matchConfigObject(try parseObj(a,
+        \\{"model_type":"mistral_large5","text_config":{"model_type":"mistral_large5","hidden_size":3072,"num_hidden_layers":40,"n_routed_experts":512,"vocab_size":262144},"quantization":{"bits":4,"group_size":64}}
+    )));
+    // A larger model of the same model_type is not the Nano.
+    try testing.expectEqual(@as(?Family, null), matchConfigObject(try parseObj(a,
+        \\{"model_type":"mistral_large5","text_config":{"model_type":"mistral_large5","hidden_size":4096,"num_hidden_layers":48,"n_routed_experts":512,"vocab_size":262144}}
+    )));
     // Sushi STQ pack must be declined so Sushi serves it.
     try testing.expectEqual(@as(?Family, null), matchConfigObject(try parseObj(a,
         \\{"model_type":"qwen4_moe","expert_quant":{"format":"stq"},"text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":40,"num_experts":256,"vocab_size":248320}}
@@ -882,6 +929,15 @@ test "families: visionGeometry and prepareVisionImage match Splash smart_resize,
     try testing.expectEqual(@as(u32, 6), ink.grid_w);
     try testing.expectEqual(@as(u32, 6), ink.tokens);
 
+    // NemoChonk covers the image with 28-pixel tokens, one more closing each row; its longer side is at most 1540.
+    const nemo = visionGeometry(.nemochonk_95b, 487, 730).?;
+    try testing.expectEqual(@as(u32, 36), nemo.grid_h);
+    try testing.expectEqual(@as(u32, 54), nemo.grid_w);
+    try testing.expectEqual(@as(u32, 18 * 27 + 17), nemo.tokens);
+    const large = visionGeometry(.nemochonk_95b, 1540, 3080).?;
+    try testing.expectEqual(@as(u32, 1540), large.target_w);
+    try testing.expectEqual(@as(u32, 784), large.target_h);
+
     // prepareVisionImage produces exact grid_h*patch * grid_w*patch * 3 bytes and deterministic digest.
     const src = try testing.allocator.alloc(u8, 64 * 64 * 3);
     defer testing.allocator.free(src);
@@ -890,6 +946,32 @@ test "families: visionGeometry and prepareVisionImage match Splash smart_resize,
     defer testing.allocator.free(prep.pixels);
     try testing.expectEqual(@as(usize, 256 * 256 * 3), prep.pixels.len);
     try testing.expect(prep.digest_lo != 0 or prep.digest_hi != 0);
+}
+
+test "families: NemoChonk's image grid, pixels and digest are Splash 1.9.3's own" {
+    // Golden: Splash 0f6074d4's `pixtral_size`, `average` and `digest` (server/images.py) on the same RGB.
+    const a = testing.allocator;
+    for ([_]struct { h: u32, w: u32, out: [2]u32, tokens: u32, lo: u64, hi: u64, mid: [3]u8, last: [3]u8 }{
+        // 786 scales to 756.525: cut to 756 it would lose a column (a row, turned).
+        .{ .h = 1600, .w = 786, .out = .{ 1540, 784 }, .tokens = 55 * 29 - 1, .lo = 0x558b055ece91f0d1, .hi = 0x613b50b7c8ad2112, .mid = .{ 187, 110, 9 }, .last = .{ 24, 84, 10 } },
+        .{ .h = 786, .w = 1600, .out = .{ 784, 1540 }, .tokens = 28 * 56 - 1, .lo = 0x8688d3b8fbf43140, .hi = 0x438878b28d0a17f5, .mid = .{ 58, 172, 35 }, .last = .{ 250, 218, 63 } },
+        // Under 1540 an image only grows, to whole tokens.
+        .{ .h = 30, .w = 45, .out = .{ 56, 56 }, .tokens = 2 * 3 - 1, .lo = 0x8dd3ab8350dcec63, .hi = 0x7f53624d4fe6e8d8, .mid = .{ 208, 134, 72 }, .last = .{ 86, 105, 166 } },
+    }) |c| {
+        const rgb = try a.alloc(u8, @as(usize, c.h) * c.w * 3);
+        defer a.free(rgb);
+        for (0..c.h) |y| for (0..c.w) |x| for (0..3) |k| {
+            rgb[(y * c.w + x) * 3 + k] = @truncate(x * (7 + 4 * k) + y * (13 + 6 * k) + x * y / (3 + k) + 31 * k);
+        };
+        const prep = try prepareVisionImage(a, .nemochonk_95b, rgb, c.h, c.w);
+        defer a.free(prep.pixels);
+        try testing.expectEqual(c.out, [2]u32{ prep.geom.target_h, prep.geom.target_w });
+        try testing.expectEqual(c.tokens, prep.geom.tokens);
+        const mid = (@as(usize, c.out[0] / 2) * c.out[1] + c.out[1] / 2) * 3;
+        try testing.expectEqualSlices(u8, &c.mid, prep.pixels[mid..][0..3]);
+        try testing.expectEqualSlices(u8, &c.last, prep.pixels[prep.pixels.len - 3 ..]);
+        try testing.expectEqual([2]u64{ c.lo, c.hi }, [2]u64{ prep.digest_lo, prep.digest_hi });
+    }
 }
 
 test "families: a splash planted under the working directory is never the binary" {
