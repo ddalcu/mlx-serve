@@ -216,6 +216,9 @@ struct ModelPaletteSheet: View {
     private func select(_ index: Int?) {
         selection = index
         revealed = ModelPalette.tag(at: index, in: matches)
+        if let index, matches.indices.contains(index) {
+            AccessibilityNotification.Announcement(L10n.text(matches[index].title)).post()
+        }
     }
 
     private func pickSelected() {
@@ -279,6 +282,7 @@ struct ModelPaletteRowView: View, Equatable {
                         .font(.app(.callout, weight: .medium))
                         .foregroundStyle(isCurrent ? Color.accentColor : .secondary)
                         .frame(width: 16)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 1) {
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
                             if !row.author.isEmpty {
@@ -306,6 +310,7 @@ struct ModelPaletteRowView: View, Equatable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(isCurrent ? .isSelected : [])
 
             if let onOpenSettings {
                 Button(action: onOpenSettings) {

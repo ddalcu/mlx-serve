@@ -33,6 +33,11 @@ struct VoiceOrbView: View {
                 orb
                     .onTapGesture { if controller.state == .speaking { controller.bargeIn() } }
                     .help(controller.state == .speaking ? "Tap to interrupt" : statusText)
+                    .accessibilityElement()
+                    .accessibilityLabel(L10n.text("Voice assistant"))
+                    .accessibilityValue(L10n.text(statusText))
+                    .accessibilityAddTraits(controller.state == .speaking ? .isButton : [])
+                    .accessibilityAction { if controller.state == .speaking { controller.bargeIn() } }
                 caption
                 // Tool approval (agent mode, auto-approve off). Inline next to
                 // the orb: there is no sheet to host it any more, and the

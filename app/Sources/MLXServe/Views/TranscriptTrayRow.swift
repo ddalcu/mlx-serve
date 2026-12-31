@@ -454,6 +454,7 @@ struct TranscriptTrayRow: View {
                     }
                 }))
                 .labelsHidden()
+                .accessibilityLabel(L10n.text("Transcript"))
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 // Stopping always works; starting needs the server.

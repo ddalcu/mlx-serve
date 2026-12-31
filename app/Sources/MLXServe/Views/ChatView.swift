@@ -297,6 +297,10 @@ private struct AttachmentImageCell: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .onTapGesture(count: 2) { ChatImagePreview.openInPreview(image) }
                     .help("Double-click to open in Preview")
+                    .accessibilityElement()
+                    .accessibilityLabel(L10n.text("Attached image"))
+                    .accessibilityAddTraits(.isImage)
+                    .accessibilityAction { ChatImagePreview.openInPreview(image) }
             } else if !undecodable {
                 // Hold the row's height so the transcript does not jump.
                 Color.clear
@@ -1438,22 +1442,26 @@ struct ChatSidebar: View {
                 .foregroundStyle(.green)
                 .symbolEffect(.pulse.byLayer, options: .repeat(.continuous))
                 .help("Generating")
+                .accessibilityLabel(L10n.text("Generating"))
         case .tool:
             Image(systemName: "inset.filled.circle.dashed")
                 .font(.app(.subheadline))
                 .foregroundStyle(.blue)
                 .symbolEffect(.rotate.clockwise.byLayer, options: .repeat(.continuous))
                 .help("Running a tool")
+                .accessibilityLabel(L10n.text("Running a tool"))
         case .finished:
             Image(systemName: "checkmark.circle.fill")
                 .font(.app(.subheadline))
                 .foregroundStyle(Color(nsColor: .tertiaryLabelColor))
                 .help("Finished")
+                .accessibilityLabel(L10n.text("Finished"))
         case .attention:
             Image(systemName: "exclamationmark.circle.fill")
                 .font(.app(.subheadline))
                 .foregroundStyle(.orange)
                 .help("Stopped with an error")
+                .accessibilityLabel(L10n.text("Stopped with an error"))
         }
     }
 
@@ -1689,6 +1697,7 @@ struct ChatSidebar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         // Where this row sits, so the numbering can skip whatever has scrolled
         // above the list. Attached ONLY while ⌘ is down: a probe on every row is
         // a preference write per row per scroll frame, and outside this
@@ -1790,6 +1799,8 @@ struct ChatSidebar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityValue(terminalStatus(t.phase))
         .background(rowSpanProbe(t.id))
         .background(
             RoundedRectangle(cornerRadius: ChatMetrics.sidebarButtonCornerRadius)
@@ -1978,6 +1989,16 @@ struct ChatSidebar: View {
         if appState.chatWorkspace == .terminal(id) { appState.showConversation() }
         terminals.setInOwnWindow(id, true)
         AppActivation.openWindow(id: "terminalWindow", value: id, using: openWindow)
+    }
+
+    private func terminalStatus(_ phase: TerminalSessionList.Session.Phase) -> String {
+        switch phase {
+        case .preparing: return L10n.text("Starting")
+        case .live: return L10n.text("Running")
+        case .suspended: return L10n.text("Paused")
+        case .exited: return L10n.text("Ended")
+        case .failed: return L10n.text("Failed")
+        }
     }
 
     private func terminalTint(_ phase: TerminalSessionList.Session.Phase) -> Color {
@@ -4547,6 +4568,12 @@ struct MessageBubble: View {
         }
     }
 
+    /// Who said it, and what once it is finished: a streaming reply would be re-read per token.
+    static func spokenLabel(_ message: ChatMessage) -> String {
+        let who = L10n.text(message.role == .user ? "You" : "Assistant")
+        return message.isStreaming || message.content.isEmpty ? who : "\(who): \(message.content)"
+    }
+
     private var isThinkingNow: Bool {
         message.isStreaming && message.content.isEmpty
     }
@@ -4567,6 +4594,7 @@ struct MessageBubble: View {
                     HStack(spacing: 6) {
                         Image(systemName: "brain")
                             .symbolEffect(.pulse, isActive: isThinkingNow)
+                            .accessibilityHidden(true)
                         Text(verbatim: isThinkingNow
                              ? ThinkingDuration.liveLabel(tokens: liveTokens)
                              : L10n.text(ThinkingDuration.label(seconds: message.thinkingSeconds)))
@@ -4574,6 +4602,7 @@ struct MessageBubble: View {
                         Spacer(minLength: 8)
                         Image(systemName: "chevron.right")
                             .rotationEffect(.degrees(thinkingExpanded ? 90 : 0))
+                            .accessibilityHidden(true)
                     }
                     .font(.app(.caption2).weight(.medium))
                     .foregroundStyle(.secondary)
@@ -4814,6 +4843,8 @@ struct MessageBubble: View {
                      : (showsFooter ? ChatMetrics.assistantTurnBottomPadding : 0))
             .frame(maxWidth: .infinity,
                    alignment: message.role == .user ? .trailing : .leading)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(Self.spokenLabel(message))
         }
         .onAppear { longTurnExpanded = foldStore?.isExpanded(message.id) ?? false }
         // Hover must cover the transparent action row too, or it vanishes as
@@ -7045,6 +7076,7 @@ struct GrowingTextEditor: NSViewRepresentable {
         tv.textContainer?.lineFragmentPadding = ComposerTextMetrics.lineFragmentPadding
         tv.autoresizingMask = [.width]
         tv.string = text
+        tv.setAccessibilityLabel(L10n.text("Message"))
         tv.onBecomeFocus = { [weak c = context.coordinator] in c?.setFocus(true) }
         tv.onResignFocus = { [weak c = context.coordinator] in c?.setFocus(false) }
         tv.onMarkedTextChanged = { [weak c = context.coordinator] marked in c?.parent.onMarkedTextChanged(marked) }

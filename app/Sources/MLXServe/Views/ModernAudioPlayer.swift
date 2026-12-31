@@ -340,8 +340,7 @@ struct ModernAudioDeck: View {
         }
         .frame(height: 30 + ModernDrawing.clockRow)
         .help(L10n.text("Seek"))
-        .accessibilityElement()
-        .accessibilityLabel(Text(L10n.text("Seek")))
+        .seekAccessibility(player, path: empty ? "" : path, total: total)
     }
 
     // MARK: - Controls
@@ -590,5 +589,30 @@ struct ModernPlaylist: View {
         .buttonStyle(.borderless)
         .foregroundStyle(.secondary)
         .help(title)
+    }
+}
+
+extension View {
+    /// Stands a real slider in for a drawn seek bar: VoiceOver gets a name, a position and arrows.
+    func seekAccessibility(_ player: AudioClipPlayer, path: String, total: Double) -> some View {
+        accessibilityRepresentation { SeekSlider(player: player, path: path, total: total) }
+    }
+}
+
+private struct SeekSlider: View {
+    let player: AudioClipPlayer
+    let path: String
+    let total: Double
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+
+    var body: some View {
+        // `elapsed` is not published, so the position is re-read while VoiceOver is on.
+        TimelineView(.periodic(from: .now, by: voiceOver ? 1 : 3600)) { _ in
+            let now = player.loadedPath == path ? player.elapsed : 0
+            Slider(value: Binding(get: { min(now, total) }, set: { player.seek(to: $0) }),
+                   in: 0...max(total, 1), step: 5) { Text(L10n.text("Seek")) }
+                .accessibilityValue(L10n.format("%1$@ of %2$@", AudioClipPlayer.clock(now), AudioClipPlayer.clock(total)))
+                .disabled(path.isEmpty || total <= 0)
+        }
     }
 }

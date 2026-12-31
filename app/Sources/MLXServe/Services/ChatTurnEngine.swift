@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import SwiftUI
 
 /// The single source of truth for running a chat/agent turn. Both the text chat
 /// window and the hands-free voice controller submit turns through here, so the
@@ -586,6 +587,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         publishTurnState()
     }
 
+    static func turnAnnouncement(last: ChatMessage?, onScreen: Bool, voiceActive: Bool) -> String? {
+        guard onScreen, !voiceActive, let last else { return nil }
+        if let notice = last.errorNotice { return "\(L10n.text(notice.headline)). \(L10n.text(notice.detail))" }
+        return last.role == .assistant ? L10n.text("Reply ready") : nil
+    }
+
     /// End a turn from its own task's unwind. Token-gated: a superseded task
     /// presents a stale token and touches NOTHING (its successor owns the slot).
     @discardableResult
@@ -606,6 +613,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         appState.finishRevisions(in: sessionId)
         appState.saveChatHistory()
         publishTurnState()
+        // Once per turn, and only for the chat on screen; voice mode already speaks it.
+        if let words = Self.turnAnnouncement(last: session(sessionId)?.messages.last,
+                                             onScreen: appState.activeChatId == sessionId,
+                                             voiceActive: appState.voice.isActive || appState.chatVoice.isActive) {
+            AccessibilityNotification.Announcement(words).post()
+        }
         return true
     }
 

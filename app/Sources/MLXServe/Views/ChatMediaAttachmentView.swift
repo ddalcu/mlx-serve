@@ -91,6 +91,10 @@ private struct ChatImageAttachment: View {
                         NSWorkspace.shared.open(URL(fileURLWithPath: ref.path))
                     }
                     .help("Double-click to open")
+                    .accessibilityElement()
+                    .accessibilityLabel(ref.prompt.isEmpty ? ref.filename : ref.prompt)
+                    .accessibilityAddTraits(.isImage)
+                    .accessibilityAction { NSWorkspace.shared.open(URL(fileURLWithPath: ref.path)) }
             }
             // Compact tightens the caption to one line rather than dropping it.
             ChatMediaCaption(ref: ref, lines: ChatMetrics.compactMode ? 1 : 2)

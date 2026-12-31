@@ -748,7 +748,7 @@ private struct SettingsEngineBadges: View {
     }
 }
 
-private struct SettingsRow<Control: View>: View {
+struct SettingsRow<Control: View>: View {
     let title: String
     let explainer: String
     /// True when this field has been changed since the running server was
@@ -766,6 +766,7 @@ private struct SettingsRow<Control: View>: View {
     /// instead; nil leaves the line off (a row that draws its own).
     var separatorGap: CGFloat? = SettingsCardMetrics.gap
     @ViewBuilder var control: Control
+    @Namespace private var a11y
 
     var body: some View {
         SearchableRow(searchText: [title, explainer] + [cost].compactMap { $0 },
@@ -787,7 +788,9 @@ private struct SettingsRow<Control: View>: View {
                         }
                     }
                     Spacer(minLength: 12)
+                    // Names the control after the row, without renaming buttons beside it.
                     control
+                        .accessibilityLabeledPair(role: .content, id: title, in: a11y)
                         .frame(maxWidth: 280, alignment: .trailing)
                 }
                 Text(L10n.text(explainer))
@@ -808,6 +811,7 @@ private struct SettingsRow<Control: View>: View {
     private var rowTitle: some View {
         HStack(spacing: 6) {
             Text(L10n.text(title)).font(.app(.rowTitle))
+                .accessibilityLabeledPair(role: .label, id: title, in: a11y)
             if isDirty {
                 Image(systemName: "arrow.clockwise.circle.fill")
                     .font(.app(.caption))
@@ -2476,6 +2480,8 @@ private struct ContextSizeRow: View {
                             step: 1
                         )
                         .frame(width: 200)
+                        .accessibilityLabel(L10n.text("Context size"))
+                        .accessibilityValue(Self.formatTokens(appState.serverOptions.ctxSize))
                         Text(Self.formatTokens(appState.serverOptions.ctxSize))
                             .font(.app(.body).monospacedDigit())
                             .frame(minWidth: 56, alignment: .trailing)
@@ -4280,6 +4286,7 @@ private func snappingSlider(
             step: 1
         )
         .frame(width: 200)
+        .accessibilityValue(L10n.text(label))
         Text(L10n.text(label))
             .font(.app(.body).monospacedDigit())
             .frame(minWidth: 70, alignment: .trailing)

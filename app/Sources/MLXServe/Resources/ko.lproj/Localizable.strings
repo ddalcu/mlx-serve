@@ -2690,3 +2690,16 @@
 "DeepSeek's newest frontier model, packed to 2.7 bits per weight for the Sushi engine so its weights stay in memory on a Mac with 256 GB, for top-tier reasoning, coding and agent work. A 400 GB download, about half of it a lookup table read from disk as it runs. Text only: no image input on this engine yet." = "DeepSeek의 최신 프런티어 모델을 Sushi 엔진용 2.7비트로 압축해 256 GB Mac에서 가중치가 메모리에 상주합니다. 최상급 추론, 코딩, 에이전트 작업용입니다. 다운로드 400 GB 중 약 절반은 실행 중 디스크에서 읽는 조회 테이블입니다. 텍스트 전용으로, 이 엔진에서는 아직 이미지를 입력할 수 없습니다.";
 "The full weights, for 512 GB" = "전체 가중치, 512 GB용";
 "DeepSeek's newest frontier model exactly as released, with nothing squeezed: the best answers this app can give. About 290 GB stays in memory and the download is 512 GB, so it wants a Mac with 512 GB of memory and a fast internal SSD." = "DeepSeek의 최신 프런티어 모델을 압축 없이 출시된 그대로 제공합니다. 이 앱이 낼 수 있는 가장 좋은 답변입니다. 약 290 GB가 메모리에 상주하고 다운로드는 512 GB이므로, 512 GB 메모리와 빠른 내장 SSD를 갖춘 Mac이 필요합니다.";
+"Message" = "메시지";
+"Attached image" = "첨부된 이미지";
+"Voice assistant" = "음성 어시스턴트";
+"Running a tool" = "도구 실행 중";
+"Finished" = "완료";
+"Stopped with an error" = "오류로 중단됨";
+"Ended" = "종료됨";
+"Loading" = "불러오는 중";
+"Download needed" = "다운로드 필요";
+"Not loaded" = "불러오지 않음";
+"Model: %@" = "모델: %@";
+"%1$@ of %2$@" = "%2$@ 중 %1$@";
+"Reply ready" = "답변 완료";

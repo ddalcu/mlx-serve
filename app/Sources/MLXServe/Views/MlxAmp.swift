@@ -642,6 +642,7 @@ struct MlxAmpPlayer: View {
 
                 MlxAmpSlider(length: 58, fraction: player.volume) { player.volume = $0 }
                     .px(rx, 57, 58, 13).help("Volume")
+                    .accessibilityRepresentation { Slider(value: $player.volume, in: 0...1) { Text(L10n.text("Volume")) } }
                 MlxAmpTextKey(text: "PL", led: showPlaylist, width: 23, height: 12, help: "Playlist") { showPlaylist.toggle() }.px(width - 33, 58, 23, 12)
                 if case .failed = status, let onShowLog {
                     MlxAmpTextKey(text: "LOG", width: 24, height: 12, help: "Show log", action: onShowLog).px(width - 59, 58, 24, 12)
@@ -661,6 +662,7 @@ struct MlxAmpPlayer: View {
                                                          fraction: moving ? min(1, player.elapsed / total) : progressFraction,
                                                          showsThumb: moving || progressFraction > 0)
                            })
+                    .seekAccessibility(player, path: status == nil ? path : "", total: total)
                     .px(16, 72, seekWidth, 10)
 
                 // Transport.
@@ -794,6 +796,8 @@ struct MlxAmpPlaylist: View {
         return HStack(spacing: 4 * scale) {
             Text(verbatim: "\(number). \(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent)")
                 .lineLimit(1).truncationMode(.middle).help(path)
+                .accessibilityAddTraits(playing ? [.isButton, .isSelected] : .isButton)
+                .accessibilityAction { guard !locked else { return }; playing ? onStop() : onPlay(path) }
             Spacer(minLength: 2 * scale)
             Text(verbatim: AudioClipPlayer.info(path).map { AudioClipPlayer.clock($0.seconds) } ?? "")
             Button { AudioExport.exportAndReveal(path) } label: { Image(systemName: "arrow.down.doc") }

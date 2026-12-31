@@ -154,6 +154,7 @@ struct QuickLauncherTrayRow: View {
         ) {
             Toggle("", isOn: Binding(get: { appState.quickLauncherEnabled }, set: { appState.setQuickLauncherEnabled($0) }))
                 .labelsHidden()
+                .accessibilityLabel(L10n.text("Quick Launcher"))
                 .toggleStyle(.switch)
                 .controlSize(.small).font(.app(.body))
         }
