@@ -142,7 +142,7 @@ struct VideoGenView: View {
                 hydrating = true
                 hydrate()
                 didHydrate = true
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             // The service keeps `.completed` across navigation while this
             // pane unmounts, and no phase change follows: appearing is what
@@ -153,6 +153,8 @@ struct VideoGenView: View {
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: server.allModels.map(\.name)) { _, _ in adoptUsePick() }
+        .onDisappear { appState.mediaPick = nil }
         // ONE observation of the whole blob (the Music pane's mechanism):
         // anything in `stickySnapshot` is sticky by construction.
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
@@ -2520,6 +2522,16 @@ struct VideoGenView: View {
     }
 
     // MARK: - Sticky settings
+
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.video, catalog: VideoModelPreset.all, custom: {
+            CustomMediaModels.videoPreset(for: $0, from: server.allModels)
+        }) else { return }
+        lanModel = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        persist()
+    }
 
     private func hydrate() {
         let s = VideoGenSettings.load()

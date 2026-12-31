@@ -58,12 +58,14 @@ struct Model3DGenView: View {
                 hydrating = true
                 hydrate()
                 didHydrate = true
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: server.allModels.map(\.name)) { _, _ in adoptUsePick() }
+        .onDisappear { appState.mediaPick = nil }
         // ONE observation of the whole blob (the Music pane's mechanism):
         // anything in `stickySnapshot` is sticky by construction.
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
@@ -474,6 +476,16 @@ struct Model3DGenView: View {
     }
 
     // MARK: - Sticky settings
+
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.mesh, catalog: Model3DModelPreset.all, custom: {
+            CustomMediaModels.meshPreset(for: $0, from: server.allModels)
+        }) else { return }
+        lanModel = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        persist()
+    }
 
     private func hydrate() {
         let s = Model3DGenSettings.load()

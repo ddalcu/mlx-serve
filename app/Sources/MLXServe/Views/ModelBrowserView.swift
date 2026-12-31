@@ -530,7 +530,8 @@ private struct RecommendedModelTableRow: View {
                         ModelUseBadge(state: use)
                     }
                 } else if let media = usableMedia {
-                    UseMediaModelButton(modality: media.modality, name: media.model.name)
+                    UseMediaModelButton(modality: media.modality, name: media.model.name,
+                                        modelId: media.model.name, path: media.model.path)
                 } else {
                     Text("✓ On disk")
                         .font(.app(.caption).weight(.medium))
@@ -1199,7 +1200,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
     private var actionControl: some View {
         if isReady {
             HStack(spacing: 6) {
-                UseMediaModelButton(modality: modality, name: preset.name)
+                UseMediaModelButton(modality: modality, name: preset.name, modelId: bundle.primaryRepo)
                 Button {
                     confirmDelete = true
                 } label: {
@@ -1309,6 +1310,8 @@ private struct UseModelButton: View {
 private struct UseMediaModelButton: View {
     let modality: MediaModality
     let name: String
+    let modelId: String
+    var path: String? = nil
     @EnvironmentObject var appState: AppState
     @Environment(\.openWindow) private var openWindow
     @AppStorage("audioGenTab") private var audioTab: AudioGenView.Tab = .voice
@@ -1316,6 +1319,7 @@ private struct UseMediaModelButton: View {
     var body: some View {
         Button {
             if let tab = modality.audioTab { audioTab = tab }
+            appState.pickMediaModel(modality, id: modelId, path: path)
             appState.showCreate(modality.experiment)
             AppActivation.openWindow(id: "chat", using: openWindow)
         } label: { Text("Use")
@@ -1693,7 +1697,8 @@ private struct ModelBrowserRow: View {
                     } else if let decision = ModelBrowserUse.decisionModel(atPath: downloads.existingModelDir(for: model.id), in: appState.localModels) {
                         UseDecisionModelButton(path: decision.path, name: decision.name)
                     } else if let media = usableMedia {
-                        UseMediaModelButton(modality: media.modality, name: media.model.name)
+                        UseMediaModelButton(modality: media.modality, name: media.model.name,
+                                        modelId: media.model.name, path: media.model.path)
                     } else {
                         Text("✓ On disk")
                             .font(.app(.caption).weight(.medium))
@@ -2292,7 +2297,8 @@ private struct LocalModelRow: View {
                     // for a diffusion checkpoint means the text loader. It
                     // opens the pane that owns the model instead, and lets the
                     // pane load it the way it always has.
-                    UseMediaModelButton(modality: modality, name: model.name)
+                    UseMediaModelButton(modality: modality, name: model.name,
+                                        modelId: model.name, path: model.path)
                 case nil:
                     EmptyView()
                 }

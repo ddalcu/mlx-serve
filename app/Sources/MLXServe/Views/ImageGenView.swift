@@ -93,12 +93,14 @@ struct ImageGenView: View {
                 didHydrate = true
                 // Clear on the next runloop tick so the cascade of `.onChange`
                 // fired by hydration's state writes is ignored.
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: server.allModels.map(\.name)) { _, _ in adoptUsePick() }
+        .onDisappear { appState.mediaPick = nil }
         // One persistence site for every sticky control: what is captured in
         // `stickySnapshot` is sticky by construction.
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
@@ -1017,6 +1019,16 @@ struct ImageGenView: View {
     }
 
     // MARK: - Sticky settings
+
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.image, catalog: ImageModelPreset.all, custom: {
+            CustomMediaModels.imagePreset(for: $0, from: server.allModels)
+        }) else { return }
+        lanModel = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        persist()
+    }
 
     /// Seed `@State` from the last-used settings. Saved values win; quality is
     /// revalidated against the restored model so it stays in-range. Runs under

@@ -59,10 +59,12 @@ struct SoundGenView: View {
                 hydrating = true
                 hydrate()
                 didHydrate = true
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: server.allModels.map(\.name)) { _, _ in adoptUsePick() }
+        .onDisappear { appState.mediaPick = nil }
         .onChange(of: snapshot) { _, s in if !hydrating { s.save() } }
         .onChange(of: service.phase) { _, phase in
             if case .running = phase { clipPlayer.stop() }
@@ -259,6 +261,16 @@ struct SoundGenView: View {
         s.keepResident = keepResident
         s.showAdvanced = showAdvanced
         return s
+    }
+
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.sound, catalog: SoundModelPreset.all, custom: {
+            CustomMediaModels.soundPreset(for: $0, from: server.allModels)
+        }) else { return }
+        lanModel = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        snapshot.save()
     }
 
     private func hydrate() {

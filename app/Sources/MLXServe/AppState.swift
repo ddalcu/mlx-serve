@@ -576,6 +576,27 @@ class AppState: ObservableObject {
         chatWorkspace = .models(section)
     }
 
+    /// The model a "Use" click named, until its pane selects it.
+    var mediaPick: (modality: MediaModality, id: String)?
+
+    /// `path` names a pack on disk: the server's own id for it wins over the folder's name.
+    func pickMediaModel(_ modality: MediaModality, id: String, path: String? = nil) {
+        let served = path.flatMap { ModelSettingsApply.row(for: $0, in: server.allModels.filter { $0.lanPeer == nil })?.name }
+        mediaPick = (modality, served ?? id)
+    }
+
+    /// The preset `modality`'s pane should select, once. A custom checkpoint stays pending until the server lists it.
+    func takeMediaPick<P: CustomizableMediaPreset>(_ modality: MediaModality, catalog: [P],
+                                                   custom: (String) -> P?) -> P? {
+        guard let pick = mediaPick, pick.modality == modality else { return nil }
+        let id = pick.id
+        // A flat (pre org/name) folder is known by the repo's last component alone.
+        guard let preset = catalog.first(where: { $0.repo == id || (!id.contains("/") && $0.repo.hasSuffix("/" + id)) })
+                ?? custom(id) else { return nil }
+        mediaPick = nil
+        return preset
+    }
+
     /// Show a media generator — the ONE way in, same shape as `showModels()`.
     /// The four used to be four `Window` scenes; they are pages of this window
     /// now, so a request has to both pick the page and bring the window up.

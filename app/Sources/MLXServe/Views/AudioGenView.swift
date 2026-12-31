@@ -187,16 +187,20 @@ struct VoiceGenView: View {
                 hydrating = true
                 hydrate()
                 didHydrate = true
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
-        .onDisappear { stopDictation() }
+        .onDisappear {
+            stopDictation()
+            appState.mediaPick = nil
+        }
         .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
         .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
         .onChange(of: server.allModels.map(\.name)) { _, _ in
+            adoptUsePick()
             let s = AudioGenSettings.load()
             guard lanModel == nil, model.id != s.modelId else { return }
             let resolved = s.resolvedModel(models: server.allModels)
@@ -680,6 +684,16 @@ struct VoiceGenView: View {
     }
 
     // MARK: - Sticky settings
+
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.voice, catalog: AudioModelPreset.allIncludingVoiceOnly, custom: {
+            CustomMediaModels.audioPreset(for: $0, from: server.allModels)
+        }) else { return }
+        lanModel = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        persist()
+    }
 
     private func hydrate() {
         let s = AudioGenSettings.load()

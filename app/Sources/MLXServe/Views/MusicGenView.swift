@@ -107,12 +107,14 @@ struct MusicGenView: View {
                 hydrating = true
                 hydrate()
                 didHydrate = true
-                DispatchQueue.main.async { hydrating = false }
+                DispatchQueue.main.async { hydrating = false; adoptUsePick() }
             }
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
+        .onChange(of: server.allModels.map(\.name)) { _, _ in adoptUsePick() }
+        .onDisappear { appState.mediaPick = nil }
         .task(id: model) { fetchAceMusicDrafter() }
         .onChange(of: model) { _, m in
             guard !hydrating else { return }
@@ -1124,6 +1126,16 @@ struct MusicGenView: View {
     }
 
     // MARK: - Sticky settings
+
+    private func adoptUsePick() {
+        guard let preset = appState.takeMediaPick(.music, catalog: MusicModelPreset.all, custom: {
+            CustomMediaModels.musicPreset(for: $0, from: server.allModels)
+        }) else { return }
+        lanModel = nil
+        model = preset
+        // Saved here as in the chooser: picking the current preset fires no onChange.
+        persist()
+    }
 
     private func hydrate() {
         let s = MusicGenSettings.load()
