@@ -735,15 +735,24 @@ pub fn isolatedRunsFromPreTokenizer(pt: std.json.Value) IsolatedRuns {
     return runs;
 }
 
-fn casedStyleOf(node: std.json.Value) ?PretokStyle {
-    const rx = splitRegexOf(node) orelse return null;
+fn isTekkenV15SplitRegex(rx: []const u8) bool {
     // Tekken v15's combined Split regex has no contraction branch.
     const tekken_v15 =
         \\[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
     ;
-    if (std.mem.eql(u8, rx, tekken_v15)) return .tekken;
+    return std.mem.eql(u8, rx, tekken_v15);
+}
+
+fn casedStyleOf(node: std.json.Value) ?PretokStyle {
+    const rx = splitRegexOf(node) orelse return null;
+
+    if (isTekkenV15SplitRegex(rx)) return .tekken;
     if (!llama3StyleFromSplitRegex(rx)) return null;
-    return if (std.mem.indexOf(u8, rx, "[\\r\\n/]") != null) .llama3 else .cased;
+
+    return if (std.mem.indexOf(u8, rx, "[\\r\\n/]") != null)
+        .llama3
+    else
+        .cased;
 }
 
 /// The cased grammar (Muse; Flint, whose digits are a Split of their own): the plain Llama-3
