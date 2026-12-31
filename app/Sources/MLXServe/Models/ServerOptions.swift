@@ -881,7 +881,7 @@ struct ServerOptions: Codable, Equatable {
         // Empty leaves the size to the server; any value, the old "2GB" default included, is sent.
         let trimmedPrefixMem = prefixCacheMem.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedPrefixMem.isEmpty {
-            args += ["--prefix-cache-mem", trimmedPrefixMem]
+            args += ["--prefix-cache-mem", Self.restoredPrefixCacheSize(trimmedPrefixMem)]
         }
         switch pleGather {
         case .auto: break
@@ -894,7 +894,7 @@ struct ServerOptions: Codable, Equatable {
         // always-emit discipline.
         let trimmedPrefixDisk = prefixCacheDisk.trimmingCharacters(in: .whitespacesAndNewlines)
         if enablePrefixCacheDisk && !trimmedPrefixDisk.isEmpty {
-            args += ["--prefix-cache-disk", trimmedPrefixDisk]
+            args += ["--prefix-cache-disk", Self.restoredPrefixCacheSize(trimmedPrefixDisk)]
         } else {
             args += ["--prefix-cache-disk", "off"]
         }
@@ -1062,6 +1062,17 @@ extension ServerOptions {
         case osMemoryReserve
     }
 
+    /// Bare sizes used to mean bytes. Only recover values that cannot possibly
+    /// be a GiB count. The preview already saved bare GiB in this same format.
+    private static func restoredPrefixCacheSize(_ raw: String) -> String {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Zig accepts separators between digits, e.g. 17_179_869_184.
+        guard !value.hasPrefix("_"), !value.hasPrefix("+_"), !value.hasSuffix("_"),
+              let bytes = UInt64(value.filter { $0 != "_" }), bytes > (UInt64.max >> 30)
+        else { return raw }
+        return "\(bytes)B"
+    }
+
     init(from decoder: Decoder) throws {
         self.init()   // every property seeded with its default
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -1126,14 +1137,18 @@ extension ServerOptions {
             hotPrefixCacheEnabled = false
         }
         if let v = storedPrefixEntries { prefixCacheEntries = max(v, 1) }
-        if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheMem) { prefixCacheMem = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheMem) {
+            prefixCacheMem = Self.restoredPrefixCacheSize(v)
+        }
         if let value = try c.decodeIfPresent(String.self, forKey: .pleGather) {
             pleGather = PleGather(rawValue: value) ?? .auto
         } else if try decoder.container(keyedBy: LegacyPleKey.self).decodeIfPresent(Bool.self, forKey: .pleGpuHostRead) == true {
             pleGather = .host
         }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePrefixCacheDisk) { enablePrefixCacheDisk = v }
-        if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheDisk) { prefixCacheDisk = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheDisk) {
+            prefixCacheDisk = Self.restoredPrefixCacheSize(v)
+        }
         if !c.contains(.hotPrefixCacheEnabled) && storedPrefixEntries == 0 { enablePrefixCacheDisk = false }
         if let v = try c.decodeIfPresent(Int.self, forKey: .maxResidentMemGB) { maxResidentMemGB = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .maxResidentModels) { maxResidentModels = v }

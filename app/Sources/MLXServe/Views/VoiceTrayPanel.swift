@@ -218,13 +218,15 @@ struct VoiceTrayPanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 6) {
-                Button(role: .destructive) { voice.resolve(.deny) } label: {
+                Button(role: .destructive) { voice.resolve(.deny, requestID: req.id) } label: {
                     Text("Deny").font(.app(.body)).frame(maxWidth: .infinity)
                 }
-                Button { voice.resolve(.allow, allowAll: true) } label: {
-                    Text("Always").font(.app(.body)).frame(maxWidth: .infinity)
+                if req.allowsAlways {
+                    Button { voice.resolve(.allow, allowAll: true, requestID: req.id) } label: {
+                        Text("Always").font(.app(.body)).frame(maxWidth: .infinity)
+                    }
                 }
-                Button { voice.resolve(.allow) } label: {
+                Button { voice.resolve(.allow, requestID: req.id) } label: {
                     Text("Allow").font(.app(.body)).frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)

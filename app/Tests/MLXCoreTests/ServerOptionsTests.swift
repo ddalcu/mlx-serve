@@ -303,6 +303,53 @@ final class ServerOptionsTests: XCTestCase {
         }
     }
 
+    func testEditedPrefixCacheBytesBeforeSettingsReload() {
+        var opts = ServerOptions()
+        opts.prefixCacheMem = " 17179869184 "
+        opts.prefixCacheDisk = "17_179_869_185"
+        opts.enablePrefixCacheDisk = true
+        let args = opts.toCLIArgs(modelDirs: [])
+        XCTAssertTrue(contains(args, flag: "--prefix-cache-mem", value: "17179869184B"))
+        XCTAssertTrue(contains(args, flag: "--prefix-cache-disk", value: "17179869185B"))
+
+        opts.enablePrefixCacheDisk = false
+        XCTAssertTrue(contains(opts.toCLIArgs(), flag: "--prefix-cache-disk", value: "off"))
+    }
+
+    func testEditedPrefixCacheSizesKeepUnitsAndBareGB() {
+        var opts = ServerOptions()
+        opts.enablePrefixCacheDisk = true
+        for value in ["10", "17179869183", "0", "off", "512mb", "17179869184B"] {
+            opts.prefixCacheMem = value
+            opts.prefixCacheDisk = value
+            let args = opts.toCLIArgs()
+            XCTAssertTrue(contains(args, flag: "--prefix-cache-mem", value: value))
+            XCTAssertTrue(contains(args, flag: "--prefix-cache-disk", value: value))
+        }
+    }
+
+    func testStoredPrefixCacheBytesTooLargeForBareGB() throws {
+        let old = Data(#"{"prefixCacheMem":" 17179869184 ","enablePrefixCacheDisk":true,"prefixCacheDisk":"17_179_869_184"}"#.utf8)
+        let decoded = try JSONDecoder().decode(ServerOptions.self, from: old)
+        for opts in [decoded, try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(decoded))] {
+            let args = opts.toCLIArgs()
+            XCTAssertTrue(contains(args, flag: "--prefix-cache-mem", value: "17179869184B"))
+            XCTAssertTrue(contains(args, flag: "--prefix-cache-disk", value: "17179869184B"))
+        }
+    }
+
+    func testStoredPrefixCacheSizesKeepUnitsAndBareGB() throws {
+        for value in ["10", "4294967296", "17179869183", "0", "off", "512mb", "10GB", "4096B", "18446744073709551616"] {
+            var opts = ServerOptions()
+            opts.prefixCacheMem = value
+            opts.prefixCacheDisk = value
+            let saved = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(opts))
+            XCTAssertEqual(saved.prefixCacheMem, value)
+            XCTAssertEqual(saved.prefixCacheDisk, value)
+            XCTAssertTrue(contains(saved.toCLIArgs(), flag: "--prefix-cache-disk", value: "off"))
+        }
+    }
+
     /// A blob saved while "2GB" was the default migrates to Auto once; a later "2GB" stays.
     func testLegacyPrefixCacheMemDefaultMigratesToAutoOnce() throws {
         let defaults = UserDefaults(suiteName: "PrefixCacheMemMigration.\(UUID().uuidString)")!
