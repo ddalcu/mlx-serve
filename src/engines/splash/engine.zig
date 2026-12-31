@@ -116,6 +116,9 @@ fn parseSettings(json: []const u8) ?std.json.Parsed(Settings) {
 
 const LiveReq = struct {
     sink: abi.Sink,
+    progress: abi.ProgressSink = .{},
+    total: u64 = 0,
+    cached: u64 = 0,
     started: bool = false,
     stopped: bool = false,
     progress_reported: u32 = 0,
@@ -375,6 +378,7 @@ fn readerLoop(st: *State) void {
                 st.mu.lockUncancelable(st.io);
                 const sink_opt: ?abi.Sink = if (st.active.getPtr(s.request_id)) |r| blk: {
                     r.started = true;
+                    r.cached = s.matched_prompt_tokens;
                     break :blk r.sink;
                 } else null;
                 st.mu.unlock(st.io);
@@ -385,15 +389,27 @@ fn readerLoop(st: *State) void {
             },
             .prompt_progress => |pp| {
                 var delta: u32 = 0;
+                var progress_sink: ?abi.ProgressSink = null;
+                var update: abi.ProgressUpdate = .{};
                 st.mu.lockUncancelable(st.io);
                 if (st.active.getPtr(pp.request_id)) |r| {
                     if (pp.processed_tokens > r.progress_reported) {
                         delta = pp.processed_tokens - r.progress_reported;
                         r.progress_reported = pp.processed_tokens;
+                        if (r.progress.event != null) {
+                            progress_sink = r.progress;
+                            update = .{
+                                .processed = @intCast(pp.processed_tokens),
+                                .total = r.total,
+                                .cached = r.cached,
+                                .elapsed_micros = pp.elapsed_micros,
+                            };
+                        }
                     }
                 }
                 st.mu.unlock(st.io);
                 if (delta > 0) {
+                    if (progress_sink) |ps| ps.event.?(ps.ctx, &update);
                     if (st.host.progress) |pf| pf(st.host.ctx, .prefill_done, @intCast(delta));
                 }
             },
@@ -813,7 +829,12 @@ fn submit(h: *anyopaque, id: u64, r: *const abi.Request, sink: abi.Sink) callcon
         }
     }
 
-    var live: LiveReq = .{ .sink = sink, .span_pixels = span_pixels };
+    var live: LiveReq = .{
+        .sink = sink,
+        .span_pixels = span_pixels,
+        .progress = if (r.progressSink()) |ps| ps.* else .{},
+        .total = @intCast(prompt.len),
+    };
     const req_eos = abi.items(u32, r.eos);
     if (req_eos.len > 0) {
         for (req_eos) |tok| {
@@ -1097,6 +1118,34 @@ test "splash process: a request runs to its tokens and one terminator" {
     try testing.expect(f.request(1, &.{ 1, 2, 3 }, &.{7}).isOk());
     try f.waitFinished(1);
     try testing.expectEqualSlices(u32, &.{ 11, 12 }, f.tokens.items);
+}
+
+test "splash process: native prompt progress reaches the request sink" {
+    var f: Fake = undefined;
+    try f.init("{\"progress\":true,\"matched\":2,\"processed\":4,\"elapsed\":1234,\"tokens\":[11]}");
+    defer f.deinit();
+    try f.open_(0, 0, TEST_LIMITS);
+    var updates: std.ArrayList(abi.ProgressUpdate) = .empty;
+    defer updates.deinit(testing.allocator);
+    const Sink = struct {
+        fn event(ctx: ?*anyopaque, update: *const abi.ProgressUpdate) callconv(.c) void {
+            const list: *std.ArrayList(abi.ProgressUpdate) = @ptrCast(@alignCast(ctx.?));
+            list.append(testing.allocator, update.*) catch {};
+        }
+    };
+    const prompt = [_]u32{ 1, 2, 3, 4, 5 };
+    const r: abi.Request = .{
+        .prompt = abi.span(u32, &prompt),
+        .max_tokens = 16,
+        .progress = .{ .ctx = &updates, .event = &Sink.event },
+    };
+    try testing.expect(submit(f.handle.?, 1, &r, .{ .ctx = &f, .event = Fake.event }).isOk());
+    try f.waitFinished(1);
+    try testing.expectEqual(@as(usize, 1), updates.items.len);
+    try testing.expectEqual(@as(u64, 4), updates.items[0].processed);
+    try testing.expectEqual(@as(u64, 5), updates.items[0].total);
+    try testing.expectEqual(@as(u64, 2), updates.items[0].cached);
+    try testing.expectEqual(@as(u64, 1234), updates.items[0].elapsed_micros);
 }
 
 test "splash process: the engine bills what Splash reports it holds, known once open" {
