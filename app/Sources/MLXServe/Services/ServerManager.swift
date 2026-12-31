@@ -72,7 +72,22 @@ class ServerManager: ObservableObject {
     }
 
     func lanModels(capability: String) -> [ModelInfo] {
-        allModels.filter { $0.lanAdvertises(capability) }
+        var choices: [ModelInfo] = []
+        var indices: [String: Int] = [:]
+        for model in allModels where model.lanAdvertises(capability) {
+            if let index = indices[model.name] {
+                if model.provider != nil { choices[index] = model }
+            } else {
+                indices[model.name] = choices.count
+                choices.append(model)
+            }
+        }
+        return choices
+    }
+
+    func loraDirectory(modelID: String?, capability: String) -> String? {
+        guard let modelID else { return allModels.first { $0.lanPeer == nil }?.loraDirectory }
+        return lanModels(capability: capability).first { $0.name == modelID }?.loraDirectory
     }
     @Published var memoryInfo: MemoryInfo?
     /// What the server's measured spec-decode cost model resolved for the

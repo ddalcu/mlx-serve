@@ -77,7 +77,7 @@ Start the rebuilt server on chud with a dedicated directory of trusted adapters.
 For example, with a folder containing `style.safetensors`, run
 
 ```bash
-MLX_SERVE_LORA_DIR=/Users/chud/loras ./zig-out/bin/mlx-serve --serve --lan-share all --lan-name chud
+MLX_SERVE_LORA_DIR=/Users/chud/.mlx-serve/loras ./zig-out/bin/mlx-serve --serve --lan-share all --lan-name chud
 ```
 
 This publishes the directory path in model listings and lets generation clients
@@ -87,6 +87,6 @@ to keep sharing off. Raw filesystem paths still require a local client.
 
 On a supported Image or Video model, open **Style LoRAs → Add LoRA from model
 host…**. Check the displayed directory and complete the URL, for example
-`file:///Users/chud/loras/style.safetensors`. Click **Add** and adjust the scale.
+`file:///Users/chud/.mlx-serve/loras/style.safetensors`. Click **Add** and adjust the scale.
 The client never opens that file. A host that doesn't advertise a folder needs
 the updated server and the setting above.

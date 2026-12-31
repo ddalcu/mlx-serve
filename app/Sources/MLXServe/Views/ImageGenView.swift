@@ -784,7 +784,10 @@ struct ImageGenView: View {
             // The way in is the well itself, and it comes back under the last
             // adapter so adding a second one needs no separate control. At the
             // cap there is nothing to offer, so it goes.
-            if loras.count < maxLoras { LoraAddWell(directory: server.allModels.first { lanModel == nil ? ($0.lanPeer == nil && $0.provider == nil) : $0.name == lanModel }?.loraDirectory, action: chooseLora) { loras.append(LoraAdapter(path: $0)) } }
+            if loras.count < maxLoras {
+                LoraAddWell(directory: server.loraDirectory(modelID: lanModel, capability: "image"),
+                            action: chooseLora) { loras.append(LoraAdapter(path: $0)) }
+            }
         }
     }
 

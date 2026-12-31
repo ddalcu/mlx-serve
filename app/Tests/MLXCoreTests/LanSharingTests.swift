@@ -55,6 +55,10 @@ final class LanSharingTests: XCTestCase {
         XCTAssertEqual(mgr.lanModels(capability: "chat").map(\.name), ["big@studio"])
         XCTAssertEqual(mgr.lanModels(capability: "image").map(\.name), ["flux@studio"])
         XCTAssertTrue(mgr.lanModels(capability: "3d").isEmpty)
+        mgr.allModels.append(APIClient.parseModelInfo(["id": "flux@studio", "provider": "studio", "capabilities": ["image"], "lora_dir": "/shared"]))
+        let choices = mgr.lanModels(capability: "image")
+        XCTAssertEqual(choices.map(\.name), ["flux@studio"])
+        XCTAssertEqual(choices.first?.loraDirectory, "/shared")
     }
 
     /// Chat requests carry the LAN selection when set; its metadata (context
