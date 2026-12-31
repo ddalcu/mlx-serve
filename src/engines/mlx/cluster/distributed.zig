@@ -957,8 +957,8 @@ const Plan = struct {
 
     fn sendRuns(p: Plan, host: *Peer, name: []const u8, id: u64, comptime send_run: anytype) !void {
         // A worker that got its plan can already be sending READY. Neither a retry nor STOP can meet it.
-        errdefer host.breakPipeline();
         for (1..host.link.size) |k| {
+            errdefer host.breakPipeline(@intCast(k));
             var kp = p;
             kp.span = host.spans[k];
             try send_run(kp, &host.link, @intCast(k), name, id);
@@ -1206,9 +1206,10 @@ pub const Peer = struct {
     }
 
     /// A partial transfer leaves no message boundary for another step, release or stop.
-    fn breakPipeline(self: *Peer) void {
+    fn breakPipeline(self: *Peer, rank: u32) void {
         self.failed = true;
         self.ready = false;
+        _ = recordLostRank(rank);
         endByBell(&self.link);
     }
 
@@ -1233,7 +1234,6 @@ pub const Peer = struct {
             log.err("[dist] forward at {d} but the worker holds {d} tokens: its caches cannot follow this reuse\n", .{ offset, self.peer_pos });
             return error.DistPeerDiverged;
         }
-        errdefer if (self.link.second_pair != null) self.breakPipeline();
         const out: mlx.mlx_array = if (self.link.second_pair != null)
             try star.traverse(mlx.mlx_array, PipelineStep{ .peer = self, .offset = offset }, h, returns, PipelineStep.run, PipelineStep.release)
         else blk: {
@@ -1253,6 +1253,7 @@ pub const Peer = struct {
         offset: usize,
 
         fn run(self: @This(), k: u32, h: mlx.mlx_array, returns: bool) !mlx.mlx_array {
+            errdefer self.peer.breakPipeline(k);
             const sh = mlx.getShape(h);
             const dtype = mlx.mlx_array_dtype(h);
             try self.peer.sendOrdered(k, forwardHeader(sh, self.offset, dtype, returns), &.{h});
@@ -1318,8 +1319,8 @@ pub const Peer = struct {
     pub fn awaitReady(self: *Peer) !void {
         if (self.failed) return error.DistWorkerLoadFailed;
         // A second wait would try to read READY again from ranks that have already replied.
-        errdefer if (self.mode == .pipeline and self.link.size > 2) self.breakPipeline();
         for (1..self.link.size) |k| {
+            errdefer if (self.mode == .pipeline and self.link.size > 2) self.breakPipeline(@intCast(k));
             const m = try recvMsg(&self.link, @intCast(k));
             if (m[0] != MAGIC or m[1] != 0) {
                 self.failed = true;
@@ -1414,7 +1415,7 @@ const ClusterState = struct {
     /// The group is ending on purpose (`shutdown`, or a worker that read its stop in `recvMsg`): a bell that closes
     /// now is no loss.
     stopping: std.atomic.Value(bool) = .init(false),
-    /// The worker whose bell closed (0: none).
+    /// First failed exchange or closed bell (0: none). This identifies a rank, not a bad cable.
     lost_rank: std.atomic.Value(u32) = .init(0),
     /// The worker's compute time for its last step (µs), sent over the bell after each one.
     worker_us: std.atomic.Value(u32) = .init(0),
@@ -1605,8 +1606,7 @@ pub fn release() void {
     // The next load's worker gathers again (`h3_split.serveWorker`): the next job must measure beside it.
     p.host_calib_us = 0;
     p.link_bytes_per_us = 0;
-    const released = sendEach(p.link.size, LinkRelease{ .link = &p.link });
-    if (p.mode == .pipeline and p.link.size > 2 and released != p.link.size - 1) p.breakPipeline();
+    const released = sendEach(p.link.size, LinkRelease{ .peer = p });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
 
@@ -1628,9 +1628,11 @@ fn sendEach(size: u32, sender: anytype) u32 {
 }
 
 const LinkRelease = struct {
-    link: *const Link,
+    peer: *Peer,
     fn send(self: LinkRelease, rank: u32) !void {
-        return sendMsg(self.link, .{ OP_RELEASE, 0, 0, 0, 0, 0, 0, 0 }, rank);
+        if (self.peer.failed) return error.DistWorkerLeft;
+        errdefer if (self.peer.mode == .pipeline and self.peer.link.size > 2) self.peer.breakPipeline(rank);
+        try sendMsg(&self.peer.link, .{ OP_RELEASE, 0, 0, 0, 0, 0, 0, 0 }, rank);
     }
 };
 
@@ -2452,7 +2454,7 @@ fn dsv41ExchangeRank(worker_rank: u32, x: mlx.mlx_array, pre: mlx.mlx_array, p0:
     const flags = @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(verify)) << 1;
     const hdr: Msg = .{ OP_DSV41, xs[0], @intCast(p0 & 0x7fffffff), @intCast(p0 >> 31), flags, xs[1], @backingInt(mlx.mlx_array_dtype(x)), @backingInt(mlx.mlx_array_dtype(pre)) };
     self.sendOrdered(worker_rank, hdr, &.{ x, pre }) catch |err| {
-        self.breakPipeline();
+        self.breakPipeline(worker_rank);
         return err;
     };
     self.exchanges += 1;
@@ -2460,7 +2462,7 @@ fn dsv41ExchangeRank(worker_rank: u32, x: mlx.mlx_array, pre: mlx.mlx_array, p0:
 }
 
 fn receiveDsvPair(self: *Peer, rank: u32, shape: []const c_int, x_type: mlx.mlx_dtype, pre_type: mlx.mlx_dtype, comptime recv: anytype) ![2]mlx.mlx_array {
-    errdefer self.breakPipeline();
+    errdefer self.breakPipeline(rank);
     const xo = try recv(&self.link, shape, x_type, rank);
     errdefer _ = mlx.mlx_array_free(xo);
     return .{ xo, try recv(&self.link, shape[0..2], pre_type, rank) };
@@ -2804,18 +2806,28 @@ fn exitWaitsForRecv(size: u32, mode: Mode) bool {
     return size == 2 and mode != .tensor;
 }
 
+/// Return the earlier failure, if any. Closing every bell locally can wake rank 1's poll entry first.
+fn recordLostRank(rank: u32) ?u32 {
+    return cluster().lost_rank.cmpxchgStrong(0, rank, .acq_rel, .acquire);
+}
+
 /// Wait for a worker's bell to close. A partial timing report on another bell can still be pending.
 fn watchWorker(link: *const Link) void {
-    const lost = watchBells(link, &cluster().worker_us.raw);
-    if (lost == 0 or cluster().stopping.load(.acquire)) return;
-    cluster().lost_rank.store(lost, .release);
+    const closed = watchBells(link, &cluster().worker_us.raw);
+    if (closed == 0 or cluster().stopping.load(.acquire)) return;
+    const prior = recordLostRank(closed);
+    const lost = prior orelse closed;
     worker_gone.store(true, .release);
     cluster().joined.store(false, .release);
-    log.warn("[dist] worker rank {d} left; this server restarts to form the group again\n", .{lost});
+    if (prior != null) {
+        log.err("[dist] incomplete pipeline exchange with worker rank {d}, closing the group\n", .{lost});
+    } else {
+        log.warn("[dist] worker rank {d} left; this server restarts to form the group again\n", .{lost});
+    }
     // A receive from the worker, in progress or started later, never returns, and the inference thread with it: its
     // requests end by name and the process exits for the app (or a supervisor) to pair again.
-    if (exitWaitsForRecv(link.size, if (cluster().group) |g| g.mode else .pipeline)) while (cluster().recvs.load(.acquire) == 0) crt.sleepMs(100);
-    log.err("[dist] a step waits on worker rank {d}, which left; its requests end and this server exits\n", .{lost});
+    if (prior == null and exitWaitsForRecv(link.size, if (cluster().group) |g| g.mode else .pipeline)) while (cluster().recvs.load(.acquire) == 0) crt.sleepMs(100);
+    log.err("[dist] requests on worker rank {d} end and this server exits\n", .{lost});
     if (@import("../../../host/http/server.zig").launch().global_scheduler) |sch| @import("server_root").mlx_scheduler.failInFlight(sch, "DistWorkerLeft");
     crt.sleepMs(2000);
     std.process.exit(1);
@@ -5082,6 +5094,7 @@ test "dist: after a failed join a load fails at once instead of ringing the work
 }
 
 test "dist N-rank: direct workers cannot accept a stop after a partial plan" {
+    defer cluster().lost_rank.store(0, .release);
     const Workers = struct {
         stops: usize = 0,
         fn load(_: Plan, _: *const Link, rank: u32, _: []const u8, _: u64) !void {
@@ -5100,6 +5113,7 @@ test "dist N-rank: direct workers cannot accept a stop after a partial plan" {
     var w: Workers = .{};
     stopWorkers(&p, &w);
     try std.testing.expectEqual(@as(usize, 0), w.stops);
+    try std.testing.expectEqual(@as(?u32, 2), recordLostRank(1));
     try std.testing.expect(p.failed and !p.ready);
     try std.testing.expectError(error.DistWorkerLoadFailed, p.awaitReady());
 }
@@ -5112,6 +5126,7 @@ test "dist N-rank: direct workers need an explicit ring for soak probes" {
 }
 
 test "dist N-rank: a partial DeepSeek reply prevents reuse of either pipeline worker" {
+    defer cluster().lost_rank.store(0, .release);
     const Transport = struct {
         fn recv(_: *const Link, shape: []const c_int, _: mlx.mlx_dtype, rank: u32) !mlx.mlx_array {
             try std.testing.expectEqual(@as(u32, 2), rank);
@@ -5128,6 +5143,7 @@ test "dist N-rank: a partial DeepSeek reply prevents reuse of either pipeline wo
         .ready = true,
     };
     try std.testing.expectError(error.SecondTensorLost, receiveDsvPair(&p, 2, &.{ 8, 4, 32 }, .bfloat16, .float32, Transport.recv));
+    try std.testing.expectEqual(@as(?u32, 2), recordLostRank(1));
     try std.testing.expect(p.failed and !p.ready);
     try std.testing.expectError(error.DistWorkerLoadFailed, p.awaitReady());
 }
