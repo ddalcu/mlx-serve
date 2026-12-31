@@ -131,6 +131,9 @@ class AppState: ObservableObject {
     /// Sidebar selection (multi-select). Bind the sidebar List to this set so
     /// macOS-style multi-selection (Cmd/Shift click, drag) works naturally.
     @Published var sidebarSelection: Set<UUID> = []
+    /// The last delete, while it can still be undone.
+    @Published private(set) var deletedChats: DeletedChats?
+    private var deletionTimer: Task<Void, Never>?
     /// Chats waiting on the delete confirmation. It lives out here rather than
     /// in the sidebar because the File menu's ⌘⌫ has to reach it too, and two
     /// confirmations for one decision is how they start disagreeing; the
@@ -741,6 +744,7 @@ class AppState: ObservableObject {
                                                object: nil, queue: nil) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.chatEngine.stop()
+                self?.commitChatDeletion()
                 self?.saveChatHistory()
             }
         }
@@ -1263,28 +1267,15 @@ class AppState: ObservableObject {
     }
 
     /// Delete a set of sessions — the ONE deletion path, whether the sidebar's
-    /// multi-select asked or a single row did. Kill any background processes
-    /// those sessions started (otherwise they survive untracked for the rest of
-    /// the app's life), drop attached indexes and the security-scoped bookmarks
-    /// (a deleted chat must not keep durable access to folders it was granted),
-    /// then drop the session objects. If the active chat was among them, adopt
-    /// the first VISIBLE session — a hidden one is a transcript the sidebar
-    /// cannot point at.
+    /// multi-select asked or a single row did. The sessions leave at once and can
+    /// be brought back for a few seconds (`commitChatDeletion` does the rest).
+    /// If the active chat was among them, adopt the first VISIBLE session — a
+    /// hidden one is a transcript the sidebar cannot point at.
     func deleteSessions(_ ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
-        // Attachments the deleted chats own. Computed BEFORE the sessions go,
-        // and spared when a surviving chat still names the same file: a fork
-        // COPIES its messages, so two conversations can point at one picture.
-        for path in AttachmentStore.removablePaths(deleting: ids, in: chatSessions) {
-            AttachmentStore.remove(path)
-        }
-        for id in ids {
-            processRegistry.killSession(id)
-            documentIndexes[id]?.cancel()
-            documentIndexes.removeValue(forKey: id)
-            SecurityScopedBookmark.clear(name: SecurityScopedBookmark.workingFolderName(id))
-            SecurityScopedBookmark.clear(name: SecurityScopedBookmark.attachedFolderName(id))
-        }
+        // One offer at a time: the previous delete is final now.
+        commitChatDeletion()
+        let deleted = DeletedChats(ids, from: chatSessions, activeId: activeChatId)
         chatSessions.removeAll { ids.contains($0.id) }
         // Stop the in-flight turns that belonged to these sessions — otherwise
         // they ghost-run invisibly with no Stop control anywhere, and no server
@@ -1300,6 +1291,42 @@ class AppState: ObservableObject {
         // about nothing (or, worse, re-present after the deletion it asked for).
         pendingChatDeletion = nil
         saveChatHistory()
+        guard !deleted.sessions.isEmpty else { return }
+        deletedChats = deleted
+        // Only a single chat is offered back.
+        guard ids.count == 1 else { return commitChatDeletion() }
+        deletionTimer = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled else { return }
+            self?.commitChatDeletion()
+        }
+    }
+
+    func undoDeleteChats() {
+        guard let deleted = deletedChats else { return }
+        deletionTimer?.cancel()
+        deletedChats = nil
+        chatSessions = deleted.restored(into: chatSessions, groups: sidebarGroups)
+        if let active = deleted.activeId { activeChatId = active }
+        saveChatHistory()
+    }
+
+    /// Ends the offer: kill what those chats started, drop their indexes and folder
+    /// grants (a deleted chat must not keep durable access), remove their files.
+    func commitChatDeletion() {
+        guard let deleted = deletedChats else { return }
+        deletionTimer?.cancel()
+        deletedChats = nil
+        for path in deleted.removableAttachments(surviving: chatSessions) {
+            AttachmentStore.remove(path)
+        }
+        for id in deleted.ids {
+            processRegistry.killSession(id)
+            documentIndexes[id]?.cancel()
+            documentIndexes.removeValue(forKey: id)
+            SecurityScopedBookmark.clear(name: SecurityScopedBookmark.workingFolderName(id))
+            SecurityScopedBookmark.clear(name: SecurityScopedBookmark.attachedFolderName(id))
+        }
     }
 
     /// Apply a new DEFAULT agent workspace picked in Settings: persist the
@@ -1535,7 +1562,7 @@ class AppState: ObservableObject {
         // `truncateMessages` deliberately does not do this - regenerate and
         // edit-and-resend truncate and then rebuild the turn from the very same
         // `ChatImage` values, paths included.
-        for path in AttachmentStore.removablePaths(orphanedBy: dropped, in: chatSessions) {
+        for path in AttachmentStore.removablePaths(orphanedBy: dropped, in: chatSessions + (deletedChats?.sessions ?? [])) {
             AttachmentStore.remove(path)
         }
         chatSessions[sIdx].updatedAt = Date()
@@ -1551,7 +1578,7 @@ class AppState: ObservableObject {
         else { return }
         let dropped = Array(chatSessions[sIdx].messages[range])
         chatSessions[sIdx].messages.removeSubrange(range)
-        for path in AttachmentStore.removablePaths(orphanedBy: dropped, in: chatSessions) {
+        for path in AttachmentStore.removablePaths(orphanedBy: dropped, in: chatSessions + (deletedChats?.sessions ?? [])) {
             AttachmentStore.remove(path)
         }
         chatSessions[sIdx].updatedAt = Date()
