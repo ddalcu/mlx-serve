@@ -85,7 +85,7 @@ const apiKeyAuthorized = @import("auth.zig").apiKeyAuthorized;
 const encodedKeyMatches = @import("auth.zig").encodedKeyMatches;
 const cookieSafe = @import("auth.zig").cookieSafe;
 const loginFormKey = @import("auth.zig").loginFormKey;
-const sendKeyCookie = @import("auth.zig").sendKeyCookie;
+const sendLoginCookie = @import("auth.zig").sendLoginCookie;
 const wantsLoginPage = @import("auth.zig").wantsLoginPage;
 const loginPage = @import("auth.zig").loginPage;
 const loginPageHtml = @import("auth.zig").loginPageHtml;
@@ -297,14 +297,14 @@ pub fn handleConnection(
     if (!cache_internal and keyGateCovers(stream, method, path)) {
         const raw_headers = request[0..header_end_pos];
         if (loginFormKey(method, path, request_content_type, request_body)) |k| {
-            if (encodedKeyMatches(k, http_server.g_api_key.?)) return sendKeyCookie(stream, k);
+            if (encodedKeyMatches(k, http_server.g_api_key.?)) return sendLoginCookie(stream, http_server.g_api_key.?);
             return sendResponse(stream, "401 Unauthorized", "text/html; charset=utf-8", loginPageHtml("<p class=err>That key was not accepted. Try again.</p>"));
         }
         if (!apiKeyAuthorized(raw_headers, raw_path)) return sendKeyRefusal(stream, method, path, raw_headers, raw_path);
         // A page opened with `?api_key=` trades it for the cookie, so the key leaves the address bar.
         if (wantsLoginPage(method, path, raw_headers)) {
             if (queryParamValue(raw_path, "api_key") orelse queryParamValue(raw_path, "key")) |k| {
-                if (cookieSafe(k) and encodedKeyMatches(k, http_server.g_api_key.?)) return sendKeyCookie(stream, k);
+                if (cookieSafe(k) and encodedKeyMatches(k, http_server.g_api_key.?)) return sendLoginCookie(stream, http_server.g_api_key.?);
             }
         }
     }
