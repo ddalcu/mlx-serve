@@ -311,8 +311,20 @@ pub fn deviceWorkingSet() u64 {
 /// `getAvailableMemBytes` for a model load (`computeLoadAvailableBytes`). Other hosts' readings
 /// already count what their OS reclaims (Linux `MemAvailable`, Windows `ullAvailPhys`).
 pub fn getLoadAvailableMemBytes() u64 {
+    return tryGetLoadAvailableMemBytes() orelse 0;
+}
+
+/// Same as `getLoadAvailableMemBytes`, returning `null` only when the OS memory query fails (distinct from 0 bytes
+/// of remaining headroom on a tight box).
+pub fn tryGetLoadAvailableMemBytes() ?u64 {
     if (memoryOverrides().load_available) |v| return v;
-    return memoryPool(mlx.weightsInDeviceMemory(), mlx.freeDeviceMemory(), hostLoadAvailableMemBytes());
+    if (mlx.weightsInDeviceMemory()) {
+        const free = mlx.freeDeviceMemory();
+        return if (free == 0 and mlx.maxRecommendedWorkingSet() == 0) null else free;
+    }
+    if (comptime builtin.os.tag == .macos) return darwinLoadRoomBytes();
+    if (hostTotalMemBytes() == 0) return null;
+    return hostAvailableMemBytes();
 }
 
 /// RAM a new wiring or allocation can take beside everything resident: `getLoadAvailableMemBytes` less the
@@ -324,10 +336,12 @@ pub fn getLoadRoomBytes() u64 {
 /// Same as `getLoadRoomBytes`, returning `null` only when the OS memory query fails (distinct from 0 bytes
 /// of remaining headroom on a tight box).
 pub fn tryGetLoadRoomBytes() ?u64 {
+    if (memoryOverrides().load_available) |v| return v;
     if (mlx.weightsInDeviceMemory()) {
+        const ws = mlx.maxRecommendedWorkingSet();
         const free = mlx.freeDeviceMemory();
-        if (free == 0) return null;
-        return free -| osReserveBytes(mlx.maxRecommendedWorkingSet(), true);
+        if (free == 0 and ws == 0) return null;
+        return free -| osReserveBytes(ws, true);
     }
     if (comptime builtin.os.tag == .macos) return darwinLoadRoomBytes();
     const total = hostTotalMemBytes();
@@ -417,11 +431,6 @@ fn darwinLoadRoomBytes() ?u64 {
     // MLX's buffers are wired, so this figure shows a return as late as the free one. The credit follows the free
     // figure from every reader: fed this one here and the free one elsewhere, each reading would wipe the other's.
     return room +| returnedNotShown(darwinFree(v));
-}
-
-fn hostLoadAvailableMemBytes() u64 {
-    if (comptime builtin.os.tag != .macos) return hostAvailableMemBytes();
-    return darwinLoadRoomBytes() orelse 0;
 }
 
 const DarwinVm = struct { total: u64, page: u64, vm: VmStats64 };
@@ -879,4 +888,12 @@ test "prefix cache pressure: override file stays inert until set, then supplies 
             try t.expect(real == 1 or real == 2 or real == 4);
         }
     }
+}
+
+test "tryGetLoadAvailableMemBytes and tryGetLoadRoomBytes preserve an explicit zero override" {
+    const saved = memoryOverrides().*;
+    defer memoryOverrides().* = saved;
+    memoryOverrides().load_available = 0;
+    try std.testing.expectEqual(@as(?u64, 0), tryGetLoadAvailableMemBytes());
+    try std.testing.expectEqual(@as(?u64, 0), tryGetLoadRoomBytes());
 }

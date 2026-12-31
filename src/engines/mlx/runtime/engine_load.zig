@@ -20,9 +20,11 @@ const Scheduler = @import("../scheduler.zig").Scheduler;
 const scheduler_mod = @import("../scheduler.zig");
 const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
 const makeRoomInRam = @import("load_requests.zig").makeRoomInRam;
+const makeRoomInHostRam = @import("load_requests.zig").makeRoomInHostRam;
 const drafterFor = @import("cold_load.zig").drafterFor;
-const availForLoad = @import("preflight.zig").availForLoad;
-const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
+const tryAvailForLoad = @import("preflight.zig").tryAvailForLoad;
+const tryHostAvailForLoad = @import("preflight.zig").tryHostAvailForLoad;
+const memInsufficientForRoom = @import("preflight.zig").memInsufficientForRoom;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const AneSettings = @import("../../ane/engine.zig").Settings;
 const splash_engine = @import("../../splash/engine.zig");
@@ -109,14 +111,14 @@ fn admitBill(sch: *Scheduler, params: anytype, name: []const u8, path: []const u
     if (scheduler_mod.globals().skip_mem_preflight) return;
     // Native Linux with a discrete GPU: llama.cpp loads into VRAM and the reading is host RAM.
     if (weights != null and !builtin.os.tag.isDarwin() and !mlx.weightsInDeviceMemory()) return;
-    const avail = availForLoad(sch.registry, sch.io, need);
+    const room = tryAvailForLoad(sch.registry, sch.io, need);
     const required = @max(loadRequirementBytes(weights orelse need), need +| (1 << 30));
-    if (need > 0 and avail > 0 and avail < required) {
+    if (need > 0 and if (room) |avail| avail < required else false) {
         log.err("[engine] {s} needs ~{d:.1} GB for {s}, {d:.1} GB available\n", .{
             name,
             @as(f64, @floatFromInt(required)) / 1_073_741_824.0,
             path,
-            @as(f64, @floatFromInt(avail)) / 1_073_741_824.0,
+            @as(f64, @floatFromInt(room.?)) / 1_073_741_824.0,
         });
         return error.InsufficientMemory;
     }
@@ -198,14 +200,18 @@ pub fn aneAdmit(sch: *Scheduler, params: anytype) bool {
     }
     // Its own preflight: the int8 copies outweigh a 4-bit pack's shards, and the GPU arm checks those.
     const need = aneBytes(sch.allocator, params.model_dir, params.ane_slots) orelse return false;
-    makeRoomInRam(sch, params.entry.id, need);
+    return aneFitRam(sch, params.entry.id, params.model_dir, need);
+}
+
+fn aneFitRam(sch: *Scheduler, id: []const u8, model_dir: []const u8, need: u64) bool {
+    makeRoomInHostRam(sch, id, need);
     if (!scheduler_mod.globals().skip_mem_preflight) {
-        const avail = availForLoad(sch.registry, sch.io, need);
-        if (memInsufficientForLoad(need, avail)) {
+        const room = tryHostAvailForLoad(sch.registry, sch.io, need);
+        if (memInsufficientForRoom(need, room)) {
             log.warn("[ane] {s} needs ~{d:.1} GB on the Neural Engine, {d:.1} GB available; serving it on the GPU\n", .{
-                params.model_dir,
+                model_dir,
                 @as(f64, @floatFromInt(loadRequirementBytes(need))) / 1_073_741_824.0,
-                @as(f64, @floatFromInt(avail)) / 1_073_741_824.0,
+                @as(f64, @floatFromInt(room orelse 0)) / 1_073_741_824.0,
             });
             return false;
         }
@@ -297,8 +303,9 @@ pub fn splashOpen(sch: *Scheduler, params: anytype) !bool {
     }
     makeRoomInRam(sch, params.entry.id, need);
     const skip_preflight = scheduler_mod.globals().skip_mem_preflight;
-    const avail = availForLoad(sch.registry, sch.io, need);
-    if (!skip_preflight and memInsufficientForLoad(need, avail)) {
+    const room = tryAvailForLoad(sch.registry, sch.io, need);
+    const avail = room orelse 0;
+    if (!skip_preflight and memInsufficientForRoom(need, room)) {
         log.warn("[splash] {s} needs ~{d:.1} GB, {d:.1} GB available\n", .{
             params.model_dir,
             @as(f64, @floatFromInt(loadRequirementBytes(need))) / 1_073_741_824.0,
@@ -625,4 +632,51 @@ test "Sushi opens at its own window unless the model's ctx_size asks for one" {
     try std.testing.expectEqual(@as(u32, 0), openContext(.sushi, 1 << 20, .launch_flag));
     try std.testing.expectEqual(@as(u32, 65536), openContext(.sushi, 65536, .model_setting));
     try std.testing.expectEqual(@as(u32, 1 << 20), openContext(.plugin, 1 << 20, .launch_flag));
+}
+
+// Bar: Neural Engine admission checks host RAM only, neither evicting MLX GPU residents nor declining when Metal's working set is full.
+test "3D load gate: aneAdmit checks host RAM without evicting or failing on Metal working-set headroom" {
+    const testing = std.testing;
+    const GiB: u64 = 1 << 30;
+    const TwoModels = @import("../cache/budget.zig").TwoModels;
+    const system = @import("../../../sdk/util/system.zig");
+    const reg_mod = @import("../../../host/registry/registry.zig");
+    const saved_skip = scheduler_mod.globals().skip_mem_preflight;
+    defer scheduler_mod.globals().skip_mem_preflight = saved_skip;
+    scheduler_mod.globals().skip_mem_preflight = false;
+    const saved_unload = reg_mod.generations().last_unload;
+    defer reg_mod.generations().last_unload = saved_unload;
+
+    // 40 GiB host RAM free while an idle 242 GiB MLX model leaves 15 GiB of Metal working set -> ANE fits without evicting it.
+    {
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        t.model[0].bytes_resident = 242 * GiB;
+        t.model[0].bytes_live = 242 * GiB;
+        t.model[1].refcount.store(1, .release);
+        system.memoryOverrides().* = .{
+            .device_working_set = 257 * GiB,
+            .mlx = .{ .active = 242 * GiB, .pool = 0 },
+            .load_available = 40 * GiB,
+        };
+        try testing.expect(aneFitRam(&t.sch, "ane", "/ane", 15 * GiB));
+        try testing.expectEqual(reg_mod.LoadState.ready, t.model[0].state);
+    }
+
+    // Same machine with the 242 GiB MLX model busy -> ANE still admits on host RAM, and declines when host RAM itself is short.
+    {
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        for (t.model) |m| m.refcount.store(1, .release);
+        system.memoryOverrides().* = .{
+            .device_working_set = 257 * GiB,
+            .mlx = .{ .active = 242 * GiB, .pool = 0 },
+            .load_available = 40 * GiB,
+        };
+        try testing.expect(aneFitRam(&t.sch, "ane", "/ane", 15 * GiB));
+        system.memoryOverrides().load_available = 5 * GiB;
+        try testing.expect(!aneFitRam(&t.sch, "ane", "/ane", 15 * GiB));
+    }
 }

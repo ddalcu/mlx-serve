@@ -287,50 +287,98 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 /// model that fit comfortably inside the ~6.4 GB process limit.
 /// `gpu_limit` = Metal's working-set limit (0 = unknown): a lowered `iogpu.wired_limit_mb` makes
 /// it bind below free RAM, and weights past it OOM in warmup instead of refusing by name.
-/// Memory a load of `need` bytes can use. A resident media cache is opportunistic, so a load that
-/// would be refused makes it let go first and the figure is read again; then old prompts. A tensor worker has no registry.
-pub fn availForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
-    const avail = availBesidePrompts(registry, io, need);
-    const want = loadRequirementBytes(need);
-    if (registry == null or !memInsufficientForLoad(need, avail) or (loadGpuLimit() > 0 and want > loadGpuLimit())) return avail;
-    const sch = http_server.launch().global_scheduler orelse return avail;
-    return if (cache_budget.yieldForLoad(sch, want - avail) > 0) availBesidePrompts(registry, io, need) else avail;
+/// Memory a load of `need` bytes can use (`null` when the OS memory query is unavailable). A resident media cache
+/// is opportunistic, so a load that would be refused makes it let go first and the figure is read again; then old
+/// prompts. A tensor worker has no registry.
+pub fn tryAvailForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) ?u64 {
+    return tryAvailForLoadOn(registry, io, need, true);
 }
 
-/// `availForLoad` with the old prompts kept.
-fn availBesidePrompts(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
-    var avail = loadAvail(io);
-    if (memInsufficientForLoad(need, avail)) {
+/// `tryAvailForLoad` for an engine outside Metal's GPU working set (Neural Engine).
+pub fn tryHostAvailForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) ?u64 {
+    return tryAvailForLoadOn(registry, io, need, false);
+}
+
+fn tryAvailForLoadOn(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64, gpu_pool: bool) ?u64 {
+    const avail = availBesidePrompts(registry, io, need, gpu_pool);
+    const want = loadRequirementBytes(need);
+    const gpu_limit = if (gpu_pool) loadGpuLimit() else 0;
+    if (registry == null or !memInsufficientForRoom(need, avail) or (gpu_limit > 0 and want > gpu_limit)) return avail;
+    const sch = http_server.launch().global_scheduler orelse return avail;
+    return if (cache_budget.yieldForLoad(sch, want -| avail.?) > 0) availBesidePrompts(registry, io, need, gpu_pool) else avail;
+}
+
+pub fn availForLoad(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64) u64 {
+    return tryAvailForLoad(registry, io, need) orelse 0;
+}
+
+/// `tryAvailForLoadOn` with the old prompts kept.
+fn availBesidePrompts(registry: ?*model_registry_mod.ModelRegistry, io: std.Io, need: u64, gpu_pool: bool) ?u64 {
+    var room = tryLoadRoomNow(gpu_pool);
+    if (memInsufficientForRoom(need, if (room) |r| r.min() else null)) {
         const released = if (registry) |r| r.releaseMediaSets(io, null) else 0;
         if (released > 0) {
             model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
-            avail = loadAvail(io);
+            room = tryLoadRoomNow(gpu_pool);
         }
     }
-    if (!waitForUnload(need, avail, model_registry_mod.generations().last_unload, model_registry_mod.monotonicMs())) return avail;
-    return settledAvail(need, avail, io, loadAvail, pauseLoadAvail);
+    const now_room = room orelse return null;
+    if (!waitForUnload(need, now_room, model_registry_mod.generations().last_unload, model_registry_mod.monotonicMs())) return now_room.min();
+    return if (gpu_pool) settledAvail(need, now_room.min(), io, loadAvail, pauseLoadAvail) else settledAvail(need, now_room.min(), io, hostLoadAvail, pauseLoadAvail);
 }
 
 const UNLOAD_SETTLE_MS = model_registry_mod.UNLOAD_SETTLE_MS;
+const LoadRoom = model_registry_mod.LoadRoom;
 
-/// Whether a load refused at `avail` waits for memory still coming back: only right after an
-/// unload whose bytes could close the gap. Any other refusal is instant, since the wait stalls every stream.
-fn waitForUnload(need: u64, avail: u64, mark: model_registry_mod.UnloadMark, now_ms: i64) bool {
+/// Whether a load refused at `room` waits for memory still coming back: only right after an
+/// unload whose bytes could close the RAM gap while the GPU working set already fits. MLX's own
+/// active count settles synchronously, so a GPU working-set deficit fails at once without stalling streams.
+fn waitForUnload(need: u64, room: LoadRoom, mark: model_registry_mod.UnloadMark, now_ms: i64) bool {
     if (mark.bytes == 0 or now_ms - mark.at_ms > UNLOAD_SETTLE_MS) return false;
-    return !memInsufficientForLoad(need, avail +| mark.bytes);
+    if (memInsufficientForRoom(need, room.gpu)) return false;
+    return !memInsufficientForRoom(need, room.ram +| mark.bytes);
 }
 
-pub fn loadAvail(_: std.Io) u64 {
-    return effectiveAvailableBytes(status.getLoadAvailableMemBytes(), status.getProcAvailableMemBytes(), loadGpuLimit());
-}
-
-/// RAM a load can still take beside everything resident (`getLoadRoomBytes`; iOS's per-process headroom
-/// already is what the process may take). Null when unreadable.
-pub fn loadRamRoom() ?u64 {
+fn tryLoadRoomNow(gpu_pool: bool) ?LoadRoom {
     const proc = status.getProcAvailableMemBytes();
-    if (proc > 0) return proc;
-    if (status.getLoadAvailableMemBytes() == 0) return null;
-    return status.getLoadRoomBytes();
+    const ram = if (proc > 0) proc else (system.tryGetLoadAvailableMemBytes() orelse return null);
+    const gpu_limit = if (gpu_pool) loadGpuLimit() else 0;
+    return .{
+        .ram = ram,
+        .gpu = if (gpu_limit > 0) gpu_limit -| mlxActiveBytes() else std.math.maxInt(u64),
+    };
+}
+
+pub fn tryLoadAvail(_: std.Io) ?u64 {
+    return effectiveAvailableBytes(system.tryGetLoadAvailableMemBytes(), status.getProcAvailableMemBytes(), loadGpuLimit(), mlxActiveBytes());
+}
+
+pub fn loadAvail(io: std.Io) u64 {
+    return tryLoadAvail(io) orelse 0;
+}
+
+fn hostLoadAvail(_: std.Io) u64 {
+    return if (tryLoadRoomNow(false)) |r| r.ram else 0;
+}
+
+/// Host RAM and GPU working-set room a load can still take beside everything resident (`null` when unreadable).
+pub fn loadRamRoom() ?LoadRoom {
+    return loadRamRoomFor(true);
+}
+
+/// Host RAM room an engine outside Metal's GPU working set can take beside everything resident (`null` when unreadable).
+pub fn loadHostRamRoom() ?LoadRoom {
+    return loadRamRoomFor(false);
+}
+
+fn loadRamRoomFor(gpu_pool: bool) ?LoadRoom {
+    const proc = status.getProcAvailableMemBytes();
+    const ram = if (proc > 0) proc else (system.tryGetLoadRoomBytes() orelse return null);
+    const gpu_limit = if (gpu_pool) loadGpuLimit() else 0;
+    return .{
+        .ram = ram,
+        .gpu = if (gpu_limit > 0) gpu_limit -| mlxActiveBytes() else std.math.maxInt(u64),
+    };
 }
 
 fn pauseLoadAvail(io: std.Io) void {
@@ -345,7 +393,7 @@ fn settledAvail(need: u64, first: u64, ctx: anytype, comptime measure: fn (@Type
     var avail = first;
     var flat: u32 = 0;
     var reads: u32 = 0;
-    while (memInsufficientForLoad(need, avail) and flat < 20 and reads < 50) : (reads += 1) {
+    while (memInsufficientForRoom(need, avail) and flat < 20 and reads < 50) : (reads += 1) {
         pause(ctx);
         const next = measure(ctx);
         if (next > avail +| step) {
@@ -363,19 +411,24 @@ pub fn loadGpuLimit() u64 {
     return if (mlx.cudaAvailable()) 0 else memory_ceiling.deviceWorkingSet();
 }
 
-fn effectiveAvailableBytes(host_avail: u64, proc_avail: u64, gpu_limit: u64) u64 {
+fn effectiveAvailableBytes(host_avail: ?u64, proc_avail: u64, gpu_limit: u64, gpu_active: u64) ?u64 {
     const avail = if (proc_avail > 0) proc_avail else host_avail;
-    return if (gpu_limit > 0) @min(avail, gpu_limit) else avail;
+    if (gpu_limit == 0) return avail;
+    return if (avail) |r| @min(r, gpu_limit -| gpu_active) else null;
+}
+
+/// Same as `memInsufficientForLoad`, distinguishing `null` (unknown query, never blocks) from `0` (exhausted).
+pub fn memInsufficientForRoom(weights_bytes: u64, room: ?u64) bool {
+    if (weights_bytes == 0) return false;
+    const avail = room orelse return false;
+    return avail < loadRequirementBytes(weights_bytes);
 }
 
 /// Would loading `weights_bytes` beside `avail_bytes` free risk a Metal OOM? An unknown figure (0) never blocks a load.
 /// The headroom is lean on purpose: `avail_bytes` under-counts what macOS reclaims once MLX allocates.
 pub fn memInsufficientForLoad(weights_bytes: u64, avail_bytes: u64) bool {
-    if (weights_bytes == 0 or avail_bytes == 0) return false;
-    // Headroom over the weights for warmup buffers + a baseline KV cache (see
-    // `loadRequirementBytes`). `avail_bytes` (status.getAvailableMemBytes) is
-    // what the OS grants a new wiring, never total − used. --skip-mem-preflight bypasses.
-    return avail_bytes < loadRequirementBytes(weights_bytes);
+    if (avail_bytes == 0) return false;
+    return memInsufficientForRoom(weights_bytes, avail_bytes);
 }
 
 /// Bytes of the MTP head sidecar the loader will read beside `model_dir`'s shards
@@ -412,9 +465,9 @@ const PreflightVerdict = enum { fits, drop_drafter, refuse };
 
 /// The load preflight over the model AND its sidecar: a sidecar the checkpoint
 /// brought along (`drafter_optional`) is dropped before the model is refused.
-pub fn preflightVerdict(weights_bytes: u64, drafter_bytes: u64, avail_bytes: u64, drafter_optional: bool) PreflightVerdict {
-    if (!memInsufficientForLoad(weights_bytes + drafter_bytes, avail_bytes)) return .fits;
-    if (drafter_optional and drafter_bytes > 0 and !memInsufficientForLoad(weights_bytes, avail_bytes)) return .drop_drafter;
+pub fn preflightVerdict(weights_bytes: u64, drafter_bytes: u64, avail_bytes: ?u64, drafter_optional: bool) PreflightVerdict {
+    if (!memInsufficientForRoom(weights_bytes + drafter_bytes, avail_bytes)) return .fits;
+    if (drafter_optional and drafter_bytes > 0 and !memInsufficientForRoom(weights_bytes, avail_bytes)) return .drop_drafter;
     return .refuse;
 }
 
@@ -740,19 +793,20 @@ test "waitForUnload: only a load an unload just freed room for waits" {
     const GB: u64 = 1024 * 1024 * 1024;
     const now: i64 = 100_000;
     const freed: model_registry_mod.UnloadMark = .{ .at_ms = now - 500, .bytes = 150 * GB };
-    try std.testing.expect(waitForUnload(180 * GB, 66 * GB, freed, now));
-    try std.testing.expect(!waitForUnload(180 * GB, 66 * GB, .{}, now)); // no unload yet
-    try std.testing.expect(!waitForUnload(180 * GB, 66 * GB, .{ .at_ms = now - 60_000, .bytes = 150 * GB }, now)); // long settled
-    try std.testing.expect(!waitForUnload(500 * GB, 66 * GB, freed, now)); // even the freed bytes cannot fit it
+    try std.testing.expect(waitForUnload(180 * GB, .{ .ram = 66 * GB }, freed, now));
+    try std.testing.expect(!waitForUnload(180 * GB, .{ .ram = 66 * GB, .gpu = 15 * GB }, freed, now)); // GPU working set short
+    try std.testing.expect(!waitForUnload(180 * GB, .{ .ram = 66 * GB }, .{}, now)); // no unload yet
+    try std.testing.expect(!waitForUnload(180 * GB, .{ .ram = 66 * GB }, .{ .at_ms = now - 60_000, .bytes = 150 * GB }, now)); // long settled
+    try std.testing.expect(!waitForUnload(500 * GB, .{ .ram = 66 * GB }, freed, now)); // even the freed bytes cannot fit it
     var taken = freed;
     taken.consume(150 * GB); // a load committed into the freed room
-    try std.testing.expect(!waitForUnload(180 * GB, 66 * GB, taken, now));
+    try std.testing.expect(!waitForUnload(180 * GB, .{ .ram = 66 * GB }, taken, now));
 }
 
 test "effectiveAvailableBytes is capped by the GPU working-set limit" {
     const GB: u64 = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(36 * GB, effectiveAvailableBytes(98 * GB, 0, 36 * GB));
-    try std.testing.expect(memInsufficientForLoad(70 * GB, effectiveAvailableBytes(98 * GB, 0, 36 * GB)));
+    try std.testing.expectEqual(@as(?u64, 36 * GB), effectiveAvailableBytes(98 * GB, 0, 36 * GB, 0));
+    try std.testing.expect(memInsufficientForRoom(70 * GB, effectiveAvailableBytes(98 * GB, 0, 36 * GB, 0)));
     // A forced ceiling above the device (a preset for a bigger Mac) never lifts the cap past Metal's working set.
     if (mlx.cudaAvailable()) return;
     const mc = @import("../../../host/registry/memory_ceiling.zig");
@@ -764,9 +818,48 @@ test "effectiveAvailableBytes is capped by the GPU working-set limit" {
 
 test "effectiveAvailableBytes prefers the per-process jetsam headroom when present" {
     const GB: u64 = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(6 * GB, effectiveAvailableBytes(4 * GB, 6 * GB, 0)); // iOS: proc wins
-    try std.testing.expectEqual(4 * GB, effectiveAvailableBytes(4 * GB, 0, 0)); // macOS: proc query = 0 → host
-    try std.testing.expectEqual(@as(u64, 0), effectiveAvailableBytes(0, 0, 0)); // both unknown → 0 (never blocks)
+    try std.testing.expectEqual(@as(?u64, 6 * GB), effectiveAvailableBytes(4 * GB, 6 * GB, 0, 0)); // iOS: proc wins
+    try std.testing.expectEqual(@as(?u64, 4 * GB), effectiveAvailableBytes(4 * GB, 0, 0, 0)); // macOS: proc query = 0 → host
+    try std.testing.expectEqual(@as(?u64, null), effectiveAvailableBytes(null, 0, 0, 0)); // both unknown → null (never blocks)
+}
+
+test "3D load gate: loadAvail and loadRamRoom subtract live MLX residents from the GPU working-set limit" {
+    if (mlx.cudaAvailable()) return;
+    const GiB: u64 = 1 << 30;
+    const saved = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved;
+    // Two residents hold 247 GiB on a 257 GiB Metal working set while host RAM still shows 20 GiB free.
+    system.memoryOverrides().* = .{
+        .device_working_set = 257 * GiB,
+        .mlx = .{ .active = 247 * GiB, .pool = 0 },
+        .load_available = 20 * GiB,
+    };
+    try testing.expectEqual(10 * GiB, loadAvail(testing.io));
+    try testing.expectEqual(@as(?LoadRoom, .{ .ram = 20 * GiB, .gpu = 10 * GiB }), loadRamRoom());
+    try testing.expect(memInsufficientForLoad(17 * (GiB / 2), loadAvail(testing.io)));
+
+    // A recent unload never stalls preflight in settledAvail when the GPU working set itself cannot fit the load.
+    const Spy = struct {
+        var sleeps: usize = 0;
+        fn onSleep(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            sleeps += 1;
+        }
+    };
+    const saved_unload = model_registry_mod.generations().last_unload;
+    defer model_registry_mod.generations().last_unload = saved_unload;
+    model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), 15 * GiB);
+    system.memoryOverrides().* = .{
+        .device_working_set = 257 * GiB,
+        .mlx = .{ .active = 242 * GiB, .pool = 0 },
+        .load_available = 40 * GiB,
+    };
+    Spy.sleeps = 0;
+    var spy_io = testing.io;
+    var vt = spy_io.vtable.*;
+    vt.sleep = Spy.onSleep;
+    spy_io.vtable = &vt;
+    try testing.expectEqual(@as(?u64, 15 * GiB), tryAvailForLoad(null, spy_io, 20 * GiB));
+    try testing.expectEqual(@as(usize, 0), Spy.sleeps);
 }
 
 test "the preflight bills an MTP sidecar the index never names, never an in-checkpoint head twice" {
@@ -964,18 +1057,21 @@ test "memInsufficientForLoad: headroom + unknown-query guards" {
 }
 
 test "availForLoad: only a load that would be refused makes media residency let go" {
+    const h3 = @import("../../../plugins/minimax_h3/h3.zig");
     const overrides = system.memoryOverrides();
     const saved = overrides.*;
     defer overrides.* = saved;
+    const saved_unload = model_registry_mod.generations().last_unload;
+    defer model_registry_mod.generations().last_unload = saved_unload;
     overrides.load_available = 64 << 30;
-    var held = @import("../../../plugins/minimax_h3/h3.zig").Resident.init(std.testing.allocator);
+    var held = h3.Resident.init(std.testing.allocator);
     held.bytes = 1000;
     held.owner = &held;
-    @import("../../../plugins/minimax_h3/h3.zig").registerResident(&held);
-    defer @import("../../../plugins/minimax_h3/h3.zig").unregisterResident(&held);
+    h3.registerResident(&held);
+    defer h3.unregisterResident(&held);
     var engine: @import("../../../host/media_jobs/plugin/engine.zig").Engine = undefined;
     engine.handle = &held;
-    const registry = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
+    const registry = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer registry.deinit();
     const video = try registry.registerStub("video", "video", 0);
     video.media_plugin = &engine;
@@ -990,6 +1086,25 @@ test "availForLoad: only a load that would be refused makes media residency let 
     held.bytes = 1000;
     registry.noteMediaBytes(testing.io, video, 0, 1000);
     try std.testing.expectEqual(@as(u64, 1000), video.bytes_live);
+
+    // Discrete-GPU `makeRoomOnGpu` drops the opportunistic kept set before evicting an idle resident model.
+    const TwoModels = @import("../cache/budget.zig").TwoModels;
+    var t: TwoModels = .{};
+    try t.init(0);
+    defer t.deinit();
+    t.model[0].bytes_resident = 8 << 30;
+    t.model[0].bytes_live = 8 << 30;
+    t.model[1].media_plugin = &engine;
+    defer t.model[1].media_plugin = null;
+    held.bytes = 4 << 30;
+    t.sch.registry.noteMediaBytes(testing.io, t.model[1], 0, 4 << 30);
+    system.memoryOverrides().* = .{
+        .device_working_set = 24 << 30,
+        .mlx = .{ .active = 16 << 30, .pool = 0 },
+    };
+    @import("load_requests.zig").makeRoomOnGpu(&t.sch, "music", 10 << 30);
+    try std.testing.expectEqual(@as(u64, 0), held.bytes);
+    try std.testing.expectEqual(@as(u64, 0), t.model[1].bytes_live);
 }
 
 test "a refusal right after a two-model eviction waits for the memory to come back" {
@@ -997,7 +1112,7 @@ test "a refusal right after a two-model eviction waits for the memory to come ba
     var mark: model_registry_mod.UnloadMark = .{};
     mark.record(1_000, 100 * GiB);
     mark.record(1_100, 17 * GiB);
-    try std.testing.expect(waitForUnload(211 * GiB, 108 * GiB, mark, 1_200));
+    try std.testing.expect(waitForUnload(211 * GiB, .{ .ram = 108 * GiB }, mark, 1_200));
 }
 
 test "residentModelDiskBytes: with stream_experts a pack whose plugin streams them bills its residents and slot rows" {

@@ -99,7 +99,7 @@ pub const Body = struct {
 /// What the GPU can still take: Metal's working set less live MLX memory; without a GPU no limit is known.
 pub fn gpuHeadroom() u64 {
     if (mlx.noGpuBackend()) return std.math.maxInt(u64);
-    return mlx.maxRecommendedWorkingSet() -| system.memoryNow().active;
+    return system.deviceWorkingSet() -| system.memoryNow().active;
 }
 
 /// A failed job: `busy` when it ran out of memory (the machine's capacity, as chat's 503), else `failed`.
@@ -200,4 +200,16 @@ test "instrumental is a request-level rule: the flag and real lyrics are a confl
     // The flag off never conflicts, whatever the lyrics say.
     try std.testing.expect(!instrumentalConflicts(false, "[verse]\nhello"));
     try std.testing.expect(!instrumentalConflicts(false, ""));
+}
+
+test "3D load gate: gpuHeadroom honors a forced GPU ceiling and subtracts active MLX memory" {
+    if (mlx.noGpuBackend()) return;
+    const saved = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved;
+    system.memoryOverrides().* = .{
+        .device_working_set = 128 << 30,
+        .static_ceiling = 80 << 30,
+        .mlx = .{ .active = 70 << 30, .pool = 0 },
+    };
+    try testing.expectEqual(@as(u64, 10 << 30), gpuHeadroom());
 }

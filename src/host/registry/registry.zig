@@ -64,6 +64,24 @@ pub const UnloadMark = struct {
     }
 };
 
+/// Free host RAM and remaining MLX GPU working-set headroom (`maxInt(u64)` when unbounded).
+pub const LoadRoom = struct {
+    ram: u64,
+    gpu: u64 = std.math.maxInt(u64),
+
+    pub fn min(self: LoadRoom) u64 {
+        return @min(self.ram, self.gpu);
+    }
+
+    pub fn add(self: LoadRoom, d: LoadRoom) LoadRoom {
+        return .{ .ram = self.ram +| d.ram, .gpu = self.gpu +| d.gpu };
+    }
+
+    pub fn fits(self: LoadRoom, need: u64) bool {
+        return need <= self.ram and need <= self.gpu;
+    }
+};
+
 pub const monotonicMs = crt.monotonicMs;
 
 const Transformer = handles.Transformer;
@@ -321,9 +339,9 @@ pub const LoadedModel = struct {
     /// Resident GPU bytes for this entry (weights + vision + drafter),
     /// summed at load time. Zero for non-`.ready` entries.
     bytes_resident: u64,
-    /// MLX bytes the load added, measured at ready: above `bytes_resident` when the model fills its own cache
-    /// at load (a plugin's streamed-expert cache), so eviction credits what unloading frees. A media model's are
-    /// measured on CUDA only, and again after each job (`noteMediaBytes`).
+    /// MLX bytes the model currently holds: measured at ready (above `bytes_resident` when a plugin fills its own
+    /// streamed-expert cache at load) and updated after each media job (`noteMediaBytes`), so eviction credits what
+    /// unloading frees.
     bytes_live: u64 = 0,
     /// Bytes of this model's old prompts that can leave for other work, as the inference thread last published them.
     cache_leaves: std.atomic.Value(u64) = .init(0),
@@ -1357,14 +1375,16 @@ pub const ModelRegistry = struct {
         var freed: u64 = 0;
         // Live bytes a victim gives back: its weights and its hot prefix cache.
         var freed_live: u64 = 0;
+        var freed_outside: u64 = 0;
         var freed_slots: u32 = 0;
         const loading = self.entries.get(exclude_id);
         const loading_slot: u32 = if (loading) |e| @intFromBool(takesSlot(e)) else 1;
+        const outside_live = self.outsideLiveTotalLocked();
         var prompts = self.cacheLeavesLocked();
         while (true) {
             // Resident-after-plan = current minus what these victims free, plus
             // every in-flight reservation (including this load's own estimate).
-            const kept_live = live_bytes -| freed_live;
+            const kept_live = (live_bytes -| freed_live) +| (outside_live -| freed_outside);
             const projected_mem = @max(self.current_resident_bytes -| freed, kept_live -| prompts) + self.reserved_bytes;
             // Slots: .ready+.evicting now and every other load in flight, minus the
             // victims we'll drop, plus this load (currently `.loading`, becomes resident).
@@ -1392,7 +1412,8 @@ pub const ModelRegistry = struct {
             }
             self.markEvictingLocked(victim); // now `.evicting` → pickLru won't repick
             freed += victim.bytes_resident;
-            freed_live += liveBytesFreed(victim);
+            freed_live += mlxEvictLiveBytes(victim);
+            freed_outside += outsideLiveBytes(victim);
             prompts -|= victim.cache_leaves.load(.monotonic);
             freed_slots += @intFromBool(takesSlot(victim));
             out[n] = victim;
@@ -1477,20 +1498,64 @@ pub const ModelRegistry = struct {
     }
 
     /// MLX bytes the ready models hold as loaded: each load's own measure (`bytes_live`), its bill where none was
-    /// taken. The bill alone would count a host-mapped table that is not MLX memory.
+    /// taken. The bill alone would count a host-mapped table or a staged pack that is not MLX memory.
     pub fn residentLiveBytes(self: *ModelRegistry, io: std.Io) u64 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         var bytes: u64 = 0;
         var it = self.entries.valueIterator();
         while (it.next()) |e| {
-            if (e.*.state == .ready) bytes += if (e.*.bytes_live != 0) e.*.bytes_live else e.*.bytes_resident;
+            if (e.*.state == .ready) bytes += mlxHeldBytes(e.*);
         }
+        return bytes;
+    }
+
+    /// MLX bytes `v` holds in `mlxActiveBytes()`: 0 for a second engine, `bytes_live` for a media plugin (0 when
+    /// its stages load per request), and the measured load or weight bill for an MLX text or embedding model.
+    fn mlxHeldBytes(v: *const LoadedModel) u64 {
+        if (v.engine != null) return 0;
+        if (v.media_plugin != null) return v.bytes_live;
+        return if (v.bytes_live != 0) v.bytes_live else v.bytes_resident;
+    }
+
+    /// Residency bytes `v` commits outside `mlxActiveBytes()` (a staged media peak or a second engine's pack).
+    fn outsideLiveBytes(v: *const LoadedModel) u64 {
+        if (v.engine == null and v.media_plugin == null) return 0;
+        return v.bytes_resident -| mlxHeldBytes(v);
+    }
+
+    pub fn outsideLiveTotalLocked(self: *ModelRegistry) u64 {
+        var bytes: u64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.*.state == .ready or e.*.state == .evicting) {
+            bytes +|= outsideLiveBytes(e.*);
+        };
         return bytes;
     }
 
     fn liveBytesFreed(v: *const LoadedModel) u64 {
         return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
+    }
+
+    /// MLX bytes evicting `v` removes from `live_bytes`: a second engine or unwired staged media pack frees from
+    /// `outsideLiveBytes` instead, while an MLX model whose lazy weights materialized after load frees its full bill.
+    fn mlxEvictLiveBytes(v: *const LoadedModel) u64 {
+        if (v.engine != null) return 0;
+        if (v.media_plugin != null) return v.bytes_live +| mlx_engine.api().hot_cache_bytes(v);
+        return liveBytesFreed(v);
+    }
+
+    /// Wired or anonymous bytes unloading `v` returns to host RAM (0 for a staged media pack holding nothing now).
+    pub fn unloadBytesFreed(v: *const LoadedModel) u64 {
+        if (v.media_plugin != null) return v.bytes_live;
+        if (v.servesGguf()) return 0;
+        return @max(v.bytes_resident, v.bytes_live);
+    }
+
+    /// Host RAM and MLX working-set bytes unloading `v` returns (0 GPU bytes for a second engine outside MLX).
+    pub fn unloadRoomFreed(v: *const LoadedModel) LoadRoom {
+        const ram = unloadBytesFreed(v);
+        return .{ .ram = ram, .gpu = if (v.engine != null) 0 else ram };
     }
 
     /// `lm`'s media job, or its load, moved MLX's active memory from `before` to `after`.
@@ -1532,18 +1597,18 @@ pub const ModelRegistry = struct {
         var bytes: u64 = 0;
         var it = self.entries.valueIterator();
         while (it.next()) |e| {
-            if (e.* == job or e.*.servesGguf()) continue;
-            if (e.*.state == .ready or e.*.state == .evicting) bytes +|= liveBytesFreed(e.*);
+            if (e.* == job) continue;
+            if (e.*.state == .ready or e.*.state == .evicting) bytes +|= mlxEvictLiveBytes(e.*);
         }
         return bytes;
     }
 
-    /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
-    /// as make it fit, none when it already fits or when even all of them cannot. Marks each
-    /// `.evicting` into `out`. Engines serving mmapped files (llama.cpp) are skipped: their
-    /// pages already count as free. Caller holds `mutex`.
-    pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: u64, need: u64) usize {
-        if (need <= room) return 0;
+    /// Idle models a load needing `need` bytes unloads with `room` free across host RAM and the GPU
+    /// working set, oldest first: as few as make both pools fit, none when both already fit or when
+    /// even all idle models cannot satisfy both. Satisfies the GPU working set first so an MLX unload
+    /// that closes both pools spares an older non-MLX engine. Caller holds `mutex`.
+    pub fn planRamEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel, room: LoadRoom, need: u64) usize {
+        if (room.fits(need)) return 0;
         var idle: [16]*LoadedModel = undefined;
         var n_idle: usize = 0;
         var reachable = room;
@@ -1551,13 +1616,14 @@ pub const ModelRegistry = struct {
         while (it.next()) |entry_ptr| {
             const e = entry_ptr.*;
             if (e.state != .ready or e.refcount.load(.acquire) != 0 or e.keep_resident or std.mem.eql(u8, e.id, exclude_id)) continue;
-            if (e.servesGguf() or n_idle == idle.len) continue;
+            const give = unloadRoomFreed(e);
+            if ((give.ram == 0 and give.gpu == 0) or n_idle == idle.len) continue;
             if (mlx_engine.api().holds_pair(e.path)) continue;
             idle[n_idle] = e;
             n_idle += 1;
-            reachable +|= e.bytes_resident;
+            reachable = reachable.add(give);
         }
-        if (reachable < need) return 0;
+        if (!reachable.fits(need)) return 0;
         std.sort.pdq(*LoadedModel, idle[0..n_idle], {}, struct {
             fn older(_: void, a: *LoadedModel, b: *LoadedModel) bool {
                 return a.last_used_ns < b.last_used_ns;
@@ -1565,10 +1631,28 @@ pub const ModelRegistry = struct {
         }.older);
         var free = room;
         var n: usize = 0;
-        while (free < need and n < out.len) : (n += 1) {
-            self.markEvictingLocked(idle[n]);
-            out[n] = idle[n];
-            free +|= idle[n].bytes_resident;
+        for (idle[0..n_idle]) |e| {
+            if (free.gpu >= need or n == out.len) break;
+            const give = unloadRoomFreed(e);
+            if (give.gpu == 0) continue;
+            self.markEvictingLocked(e);
+            out[n] = e;
+            n += 1;
+            free = free.add(give);
+        }
+        for (idle[0..n_idle]) |e| {
+            if (free.ram >= need or n == out.len) break;
+            if (e.state == .evicting) continue;
+            const give = unloadRoomFreed(e);
+            if (give.ram == 0) continue;
+            self.markEvictingLocked(e);
+            out[n] = e;
+            n += 1;
+            free = free.add(give);
+        }
+        if (!free.fits(need)) {
+            for (out[0..n]) |v| self.unmarkEvictingLocked(v);
+            return 0;
         }
         return n;
     }
@@ -2528,6 +2612,19 @@ test "bytesBeside counts every other loaded model at its bill or its measure, wh
     reg.markEvictingLocked(lazy);
     reg.mutex.unlock(io);
     try testing.expectEqual(@as(u64, 15 + 18), reg.bytesBeside(io, job));
+    // A 0-live staged media resident and a non-MLX second engine hold nothing in mlxActiveBytes().
+    var fake_media: @import("../media_jobs/plugin/engine.zig").Engine = undefined;
+    var dummy_handle: u8 = 0;
+    fake_media.handle = &dummy_handle;
+    const staged = try makeReadyStub(reg, "staged", 23);
+    staged.media_plugin = &fake_media;
+    defer staged.media_plugin = null;
+    var fake_served: Served = undefined;
+    fake_served.kind = .ane;
+    const second = try makeReadyStub(reg, "second", 19);
+    second.engine = &fake_served;
+    defer second.engine = null;
+    try testing.expectEqual(@as(u64, 15 + 18), reg.bytesBeside(io, job));
 }
 
 test "planEvictions: a victim frees the live bytes its load measured, not just its bill (#1064)" {
@@ -2593,8 +2690,8 @@ test "RAM: idle models unload oldest first, as few as fit the load" {
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
     var buf: [16]*LoadedModel = undefined;
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 140, 140));
-    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 80, 140));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 140 }, 140));
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 80 }, 140));
     try testing.expectEqualStrings("a", buf[0].id);
     try testing.expectEqual(LoadState.evicting, buf[0].state);
     try testing.expectEqual(LoadState.ready, reg.entries.get("b").?.state);
@@ -2613,9 +2710,9 @@ test "RAM: nothing unloads when even every idle model cannot fit the load, and b
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
     var buf: [16]*LoadedModel = undefined;
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 20, 100));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 20 }, 100));
     try testing.expectEqual(LoadState.ready, b.state);
-    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, 20, 25));
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 20 }, 25));
     try testing.expectEqualStrings("b", buf[0].id);
     try testing.expectEqual(LoadState.ready, a.state);
 }
@@ -3027,7 +3124,7 @@ test "keep_resident: no resident cap, idle sweep or RAM preflight unloads a pinn
     try testing.expect(!ModelRegistry.idleEvictable(pinned, far, 900_000));
     var buf: [16]*LoadedModel = undefined;
     // RAM: only b's 40 bytes are reachable, so a load needing 80 unloads nothing.
-    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 0, 80));
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 0 }, 80));
     // Cap 1: c fits only by unloading the pinned model too, so the plan refuses and rolls back.
     try testing.expectEqual(@as(?usize, null), reg.planEvictionsLocked(c.id, &buf, 0));
     try testing.expectEqual(LoadState.ready, pinned.state);
@@ -3065,7 +3162,7 @@ test "keep_resident: pinning and unpinning a resident model applies without a re
         try testing.expectEqual(b, reg.pickLruEvictable(c.id, false).?);
         try testing.expectEqual(b, reg.pickIdleEvictable(far, 900_000).?);
         try testing.expect(!ModelRegistry.idleEvictable(a, far, 900_000));
-        try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 0, 80));
+        try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 0 }, 80));
     }
 
     // Unpinned the same way: it is the oldest idle model again.
@@ -3078,7 +3175,7 @@ test "keep_resident: pinning and unpinning a resident model applies without a re
         try testing.expectEqual(a, reg.pickLruEvictable(c.id, false).?);
         try testing.expectEqual(a, reg.pickIdleEvictable(far, 900_000).?);
         try testing.expect(ModelRegistry.idleEvictable(a, far, 900_000));
-        const n = reg.planRamEvictionsLocked(c.id, &buf, 0, 80);
+        const n = reg.planRamEvictionsLocked(c.id, &buf, .{ .ram = 0 }, 80);
         for (buf[0..n]) |v| reg.markUnloadedLocked(v);
         try testing.expectEqual(@as(usize, 2), n);
     }
@@ -3111,4 +3208,58 @@ test "model queue: a default promoted during lock contention is visible to looku
     const held = try reg.ensureLoaded("mlx-serve");
     defer reg.release(held);
     try testing.expectEqual(new, held);
+}
+
+// Bar: a staged 3D resident whose weights are not currently in MLX still counts beside a busy chat model's live KV.
+test "3D load gate: planEvictions counts a staged resident beside a busy model's live memory and never credits unwired bytes as live" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 3, 257, null);
+    defer reg.deinit();
+    var fake_media: @import("../media_jobs/plugin/engine.zig").Engine = undefined;
+    var dummy_handle: u8 = 0;
+    fake_media.handle = &dummy_handle;
+
+    const chat = try makeReadyStub(reg, "chat", 208);
+    chat.bytes_live = 208;
+    _ = chat.refcount.fetchAdd(1, .acq_rel);
+    defer chat.refcount.store(0, .release);
+
+    const staged = try makeReadyStub(reg, "trellis2", 23);
+    staged.media_plugin = &fake_media;
+    defer staged.media_plugin = null;
+    staged.bytes_live = 0; // staged 3D pack holds 0 in MLX between jobs
+
+    const third = try beginLoad(reg, "hunyuan3d", 10);
+    reg.mutex.lockUncancelable(io);
+    defer reg.mutex.unlock(io);
+    var buf: [16]*LoadedModel = undefined;
+    // 230 live (chat weights + KV) + 23 staged + 10 third = 263 > 257 -> idle staged resident must be evicted.
+    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(third.id, &buf, 230));
+    try testing.expectEqual(staged, buf[0]);
+    reg.unmarkEvictingLocked(staged);
+
+    // When chat alone holds 250 live, evicting the 0-live staged resident still leaves 250 + 10 > 257 -> refuse and roll back.
+    try testing.expectEqual(@as(?usize, null), reg.planEvictionsLocked(third.id, &buf, 250));
+    try testing.expectEqual(LoadState.ready, staged.state);
+
+    // RAM eviction skips the older 0-live staged pack and picks the live media resident that actually holds memory.
+    const image = try reg.registerStub("krea", "krea", 20);
+    reg.markReadyLocked(image, 20);
+    image.media_plugin = &fake_media;
+    defer image.media_plugin = null;
+    image.bytes_live = 20;
+    try testing.expectEqual(@as(usize, 1), reg.planRamEvictionsLocked(third.id, &buf, .{ .ram = 10 }, 25));
+    try testing.expectEqual(image, buf[0]);
+    try testing.expectEqual(LoadState.ready, staged.state);
+    reg.unmarkEvictingLocked(image);
+    reg.accountEvictedLocked(image.bytes_resident + staged.bytes_resident);
+    reg.markUnloadedLocked(image);
+    reg.markUnloadedLocked(staged);
+
+    // An idle MLX VLM whose lazy vision weights materialized after load (`0 < bytes_live < bytes_resident`) frees its full bill.
+    const vlm = try reg.registerStub("vlm", "vlm", 30);
+    reg.markReadyLocked(vlm, 30);
+    vlm.bytes_live = 22;
+    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(third.id, &buf, 272));
+    try testing.expectEqual(vlm, buf[0]);
 }

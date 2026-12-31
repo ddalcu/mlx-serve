@@ -46,12 +46,21 @@ const GenYield = struct {
     engaged: bool = false,
     streaming: bool = false,
     debt_ns: u64 = 0,
+    other_added: u64 = 0,
+    other_freed: u64 = 0,
     /// The job started inside a chat prefill's chunk boundary: that prefill is paused with its
     /// state in `sch.prefilling` and `boundary_*`, which a full `chatPass` admission would
     /// overwrite. Only the decoding streams tick; pending requests wait for the job.
     decode_only: bool = false,
 
+    fn noteOther(gy: *GenYield, before: u64, after: u64) void {
+        gy.other_added +|= after -| before;
+        gy.other_freed +|= before -| after;
+    }
+
     fn pass(gy: *GenYield) ChatPassResult {
+        const before = system.memoryNow().active;
+        defer gy.noteOther(before, system.memoryNow().active);
         const r = if (gy.decode_only)
             (if (interleaveDecodeTick(gy.sch) > 0) ChatPassResult.ran else ChatPassResult.idle)
         else
@@ -68,7 +77,9 @@ const GenYield = struct {
         // Each speaker checks cancellation here. Motion and chat get their turns
         // between groups. Serving them per speaker multiplies the interruption.
         if (gy.streaming) return;
+        const before = system.memoryNow().active;
         runQueuedLive(gy.sch);
+        gy.noteOther(before, system.memoryNow().active);
         gy.share();
     }
 
@@ -94,7 +105,9 @@ const GenYield = struct {
         const gy: *GenYield = @ptrCast(@alignCast(ctx));
         const sch = gy.sch;
         while (!done.load(.acquire)) {
+            const before = system.memoryNow().active;
             runQueuedLive(sch);
+            gy.noteOther(before, system.memoryNow().active);
             if (gy.pass() == .ran) continue;
             // Idle: park until a submission or the worker wakes us. The timeout covers a
             // submission that landed between the pass and this lock.
@@ -280,12 +293,11 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
     var mem_limit: pool.Limit = .{};
     if (gen_mem_limit) |est| {
-        releaseSetsFor(sch, req.model, est, preflight.loadAvail(sch.io));
+        releaseSetsFor(sch, req.model, est, preflight.tryLoadAvail(sch.io));
         const room = jobRoom(sch, req.model, est, pool.Limit.now());
         mem_limit = .setWithin(@intCast(room.limit()), @intCast(room.cap()));
     }
-    var active_before: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_before);
+    const active_before = system.memoryNow().active;
     if (req.stream_slot != null) {
         // The last stream still pins the model for cleanup. The original
         // request can already be gone, so only use the returned owner.
@@ -303,12 +315,11 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     const job = reqs[0];
     if (job.decision) _ = mlx.mlx_get_cache_memory(&cached);
     if (shouldClearCache(job.decision, cached) and !keepAudioPool(sch, job, pool_cap)) _ = mlx.mlx_clear_cache();
-    if (gen_mem_limit != null) sch.registry.noteMediaBytes(sch.io, job.model, active_before, system.memoryNow().active);
+    const active_after = system.memoryNow().active;
+    sch.registry.noteMediaBytes(sch.io, job.model, active_before +| gy.other_added, active_after +| gy.other_freed);
     for (reqs) |r| finishRequest(sch, r);
     // A media model's weights become resident at its first job, after its load's re-check.
-    var active_after: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_after);
-    if (active_after > active_before) scheduler_mod.reviseHotCacheBudgets(sch, false);
+    if (active_after +| gy.other_freed > active_before +| gy.other_added) scheduler_mod.reviseHotCacheBudgets(sch, false);
 }
 
 /// Old prompts leave before the job when its bill misses room. The bill counts the weights its model holds already:
@@ -365,7 +376,11 @@ fn runSpeechStreams(sch: *Scheduler, first: *GenRequest, gy: ?*GenYield) *GenReq
     var rounds: usize = 0;
     while (n != 0) {
         // Give every speaker a frame before serving the next motion chunk.
-        if (gy != null) runLiveBatch(sch, 1);
+        if (gy) |g| {
+            const before = system.memoryNow().active;
+            runLiveBatch(sch, 1);
+            g.noteOther(before, system.memoryNow().active);
+        }
         if (first_cost_known and n < limit and (original != 0 or continuous) and !sch.shutdown.load(.acquire)) {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
@@ -479,8 +494,8 @@ fn jobRoom(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, est: u
 }
 
 /// Another model's idle kept set goes when `avail` is short of what the job still needs.
-fn releaseSetsFor(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, est: u64, avail: u64) void {
-    if (!preflight.memInsufficientForLoad(est -| model.bytes_live, avail)) return;
+fn releaseSetsFor(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, est: u64, avail: ?u64) void {
+    if (!preflight.memInsufficientForRoom(est -| model.bytes_live, avail)) return;
     _ = sch.registry.releaseMediaSets(sch.io, if (model.media_plugin) |p| p.handle else null);
 }
 
@@ -988,4 +1003,48 @@ test "phonon: PCM peers alternate, fill idle slots and drain after the original 
     try testing.expectEqualStrings(first_rounds ++ "lmnopqrstuvw" ++ "mnopqrstuvw", trace.items);
     try testing.expectEqual(@as(u64, 1), sch.gen_reserve_bytes);
     try testing.expectEqualSlices(*GenRequest, &.{ &reqs[23], &reqs[24] }, sch.gen_queue.items);
+}
+
+test "3D load gate: a media job records lazy weights materialized on its first run without interleaved work's delta" {
+    const GiB: u64 = 1 << 30;
+    const saved_yield = scheduler_mod.gen_yield_enabled;
+    defer scheduler_mod.gen_yield_enabled = saved_yield;
+    scheduler_mod.gen_yield_enabled = true;
+    var t: cache_budget.TwoModels = .{};
+    try t.init(0);
+    defer t.deinit();
+    t.sch.gen_queue = .empty;
+    t.sch.shutdown = .init(false);
+    defer t.sch.gen_queue.deinit(testing.allocator);
+    var fake_table: @import("../../../abi/media.zig").MediaTable = undefined;
+    fake_table.modality = .image;
+    var fake_engine: @import("../../../host/media_jobs/plugin/engine.zig").Engine = undefined;
+    var dummy_handle: u8 = 0;
+    fake_engine.table = &fake_table;
+    fake_engine.handle = &dummy_handle;
+    const media = try t.sch.registry.registerStub("krea", "krea", 18 * GiB);
+    t.sch.registry.mutex.lockUncancelable(t.sch.io);
+    t.sch.registry.markReadyLocked(media, 18 * GiB);
+    t.sch.registry.mutex.unlock(t.sch.io);
+    media.media_plugin = &fake_engine;
+    defer media.media_plugin = null;
+
+    system.memoryOverrides().mlx = .{ .active = 200 * GiB, .pool = 0 };
+    const Job = struct {
+        fn live(_: *anyopaque) void {
+            system.memoryOverrides().mlx.?.active += 5 * GiB; // interleaved work
+        }
+        fn gen(ctx: *anyopaque) void {
+            const sch: *Scheduler = @ptrCast(@alignCast(ctx));
+            system.memoryOverrides().mlx.?.active += 18 * GiB; // lazy media weights materialize
+            var live_req: GenRequest = .{ .ctx = sch, .run = live, .model = @ptrFromInt(0x1000), .live = true };
+            sch.gen_queue.append(testing.allocator, &live_req) catch unreachable;
+            if (media_progress.genYield().*) |y| y.step(y.ctx);
+        }
+    };
+    var req: GenRequest = .{ .ctx = &t.sch, .run = Job.gen, .model = media, .peak_bytes = 18 * GiB };
+    var reqs = [_]*GenRequest{&req};
+    runGenRequests(&t.sch, &reqs);
+    try testing.expectEqual(18 * GiB, media.bytes_live);
+    try testing.expectEqual(18 * GiB, t.sch.registry.residentLiveBytes(t.sch.io));
 }

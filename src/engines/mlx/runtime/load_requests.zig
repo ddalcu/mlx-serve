@@ -21,6 +21,7 @@ const Scheduler = @import("../scheduler.zig").Scheduler;
 const LoadRequest = @import("../../../host/gpu_thread/requests.zig").LoadRequest;
 const UnloadRequest = @import("../../../host/gpu_thread/requests.zig").UnloadRequest;
 const loadRamRoom = @import("preflight.zig").loadRamRoom;
+const loadHostRamRoom = @import("preflight.zig").loadHostRamRoom;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const scheduler_mod = @import("../scheduler.zig");
 const warm_requests = @import("../warm_requests.zig");
@@ -50,30 +51,57 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
     _ = mlx.mlx_clear_cache();
 }
 
-/// Makes a load of `weights` fit in RAM: old prompts leave first, then idle models, oldest first. As few as fit
-/// it, none when it already fits or when even all of them cannot (`planRamEvictionsLocked`). Runs
-/// past `--skip-mem-preflight` too: an idle model reloads, an overcommitted Mac kills the server.
+/// Makes a load of `weights` fit in RAM and the GPU working set: old prompts leave first, then idle models,
+/// oldest first. As few as fit it, none when it already fits or when even all of them cannot
+/// (`planRamEvictionsLocked`). Runs past `--skip-mem-preflight` too: an idle model reloads, an overcommitted Mac kills the server.
 pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
+    if (weights == 0) return;
     makeRoomBeside(sch, keep_id, loadRamRoom() orelse return, loadRequirementBytes(weights));
 }
 
-fn makeRoomBeside(sch: *Scheduler, keep_id: []const u8, room: u64, need: u64) void {
-    if (need <= room) return;
+/// `makeRoomInRam` for an engine outside Metal's GPU working set (Neural Engine).
+pub fn makeRoomInHostRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
+    if (weights == 0) return;
+    makeRoomBeside(sch, keep_id, loadHostRamRoom() orelse return, loadRequirementBytes(weights));
+}
+
+/// Makes `gpu_need` bytes fit in the GPU working set when weights page to host RAM (`mlx.weightsPage()`).
+pub fn makeRoomOnGpu(sch: *Scheduler, keep_id: []const u8, gpu_need: u64) void {
+    const ws = system.deviceWorkingSet();
+    if (gpu_need == 0 or ws == 0) return;
+    var active = system.memoryNow().active;
+    if (gpu_need > ws -| active) {
+        const released = sch.registry.releaseMediaSets(sch.io, null);
+        if (released > 0) {
+            model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
+            active = system.memoryNow().active;
+        }
+    }
+    makeRoomBeside(sch, keep_id, .{ .ram = std.math.maxInt(u64), .gpu = ws -| active }, gpu_need);
+}
+
+fn makeRoomBeside(sch: *Scheduler, keep_id: []const u8, room: model_registry_mod.LoadRoom, need: u64) void {
+    var one: [1]*LoadedModel = undefined;
+    if (room.fits(need) or sch.registry.readyModels(&one).len == 0) return;
     var victims: [16]*LoadedModel = undefined;
     sch.registry.refreshKeepResident();
     publishHotCacheResidency(sch);
     sch.registry.mutex.lockUncancelable(sch.io);
-    const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room +| sch.registry.cacheLeavesLocked(), need);
+    const prompts = sch.registry.cacheLeavesLocked();
+    const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room.add(.{ .ram = prompts, .gpu = prompts }), need);
     sch.registry.mutex.unlock(sch.io);
     // Counted, not read again: the pages of an unload reach the OS late.
     var free = room;
-    for (victims[0..n]) |v| free +|= v.bytes_resident +| if (v.prefix_cache) |hc| hc.residentBytes() else 0;
-    defer _ = cache_budget.yieldForLoad(sch, need -| free);
+    for (victims[0..n]) |v| {
+        const cache = if (v.prefix_cache) |hc| hc.residentBytes() else 0;
+        free = free.add(model_registry_mod.ModelRegistry.unloadRoomFreed(v)).add(.{ .ram = cache, .gpu = cache });
+    }
+    defer _ = cache_budget.yieldForLoad(sch, need -| free.min());
     if (n == 0) return;
     log.info("[registry] {s} needs ~{d:.1} GB beside {d:.1} GB of free RAM: unloading {d} idle model(s)\n", .{
         keep_id,
         @as(f64, @floatFromInt(need)) / 1_073_741_824.0,
-        @as(f64, @floatFromInt(room)) / 1_073_741_824.0,
+        @as(f64, @floatFromInt(room.min())) / 1_073_741_824.0,
         n,
     });
     evictResident(sch, victims[0..n]);
@@ -88,8 +116,9 @@ fn makeRoomInCap(sch: *Scheduler, entry: *LoadedModel) bool {
         entry.load_yields = false;
         reg.mutex.lockUncancelable(sch.io);
         const reserved = reg.reserved_bytes;
+        const outside_live = reg.outsideLiveTotalLocked();
         reg.mutex.unlock(sch.io);
-        const missing = (system.memoryNow().active +| reserved) -| reg.max_resident_mem;
+        const missing = (system.memoryNow().active +| outside_live +| reserved) -| reg.max_resident_mem;
         if (cache_budget.yieldForLoad(sch, missing) >= missing) return true;
         reg.refreshKeepResident();
         publishHotCacheResidency(sch);
@@ -391,7 +420,7 @@ test "a load takes the room of the oldest prompts before it unloads or refuses: 
                 const new = try beginTestLoad(&t, c.short, if (c.fits) 0 else null);
                 if (c.fits) try testing.expect(makeRoomInCap(&t.sch, new));
             },
-            .ram => makeRoomBeside(&t.sch, "", MIB, (1 + c.short) * MIB),
+            .ram => makeRoomBeside(&t.sch, "", .{ .ram = MIB }, (1 + c.short) * MIB),
             .check => {
                 system.memoryOverrides().device_working_set = 1 << 50;
                 system.memoryOverrides().load_available = loadRequirementBytes(64 * MIB) - c.short * MIB;
@@ -429,5 +458,123 @@ test "a load admitted on prompts that give back less than their bills unloads id
         try testing.expectEqual(c.idle, makeRoomInCap(&t.sch, new));
         try testing.expectEqual(c.idle, t.model[0].state == .unloaded);
         try t.expectHeld(1, &.{});
+    }
+}
+
+test "3D load gate: makeRoomInCap counts a staged resident's unwired bytes when yielding old prompts" {
+    var t: TwoModels = .{};
+    try t.init(0);
+    defer t.deinit();
+    var fake_media: @import("../../../host/media_jobs/plugin/engine.zig").Engine = undefined;
+    var dummy_handle: u8 = 0;
+    fake_media.handle = &dummy_handle;
+    for (t.model) |m| m.refcount.store(1, .release);
+    try t.save(1, 1000, 32, 20_000);
+    try t.save(1, 2000, 32, 10_000);
+    publishHotCacheResidency(&t.sch);
+
+    const staged = try t.sch.registry.registerStub("trellis2", "trellis2", 0);
+    t.sch.registry.mutex.lockUncancelable(t.sch.io);
+    t.sch.registry.markReadyLocked(staged, 24 * MIB);
+    t.sch.registry.mutex.unlock(t.sch.io);
+    staged.media_plugin = &fake_media;
+    defer staged.media_plugin = null;
+    staged.refcount.store(1, .release);
+    defer staged.refcount.store(0, .release);
+
+    // `system.memoryNow().active` + `est` fits `max_resident_mem` without `staged`'s 24 MiB, so only counting
+    // `outsideLiveTotalLocked` makes `makeRoomInCap` evict the oldest cached prompt to fit all three.
+    const new = try beginTestLoad(&t, 0, 0);
+    try testing.expect(new.load_yields);
+    try testing.expect(makeRoomInCap(&t.sch, new));
+    try t.expectHeld(1, &.{2000});
+}
+
+// Bar: when only the GPU working set is tight, makeRoomInRam leaves an older non-MLX engine resident and unloads MLX residents.
+test "3D load gate: makeRoomInRam spares an older non-MLX engine when only the GPU working set is tight" {
+    if (mlx.cudaAvailable()) return;
+    const GiB: u64 = 1 << 30;
+    const Served = @import("../../../host/engines/served.zig").Served;
+    const abi = @import("../../../abi/engine.zig");
+    const saved_unload = model_registry_mod.generations().last_unload;
+    defer model_registry_mod.generations().last_unload = saved_unload;
+
+    const NoopEngine = struct {
+        var handle: u8 = 0;
+        var gauges: @import("../../../host/engines/served.zig").Gauges = .{};
+        fn close(_: *anyopaque) callconv(.c) void {}
+        var table: abi.Engine = blk: {
+            var e: abi.Engine = undefined;
+            e.close = &close;
+            break :blk e;
+        };
+        fn attach(lm: *LoadedModel) !void {
+            const s = try testing.allocator.create(Served);
+            s.* = .{
+                .gpa = testing.allocator,
+                .kind = .ane,
+                .table = &table,
+                .handle = &handle,
+                .info = undefined,
+                .host = undefined,
+                .progress = &lm.load_progress,
+                .gauges = &gauges,
+                .metrics = null,
+            };
+            lm.engine = s;
+        }
+    };
+
+    // Subcase 1: RAM already fits (40 GiB >= 24.5 GiB), GPU is short (15 GiB < 24.5 GiB), and only an ANE model is idle -> spare it.
+    {
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        for (t.model) |m| m.refcount.store(1, .release);
+        const ane = try t.sch.registry.registerStub("ane", "ane", 0);
+        t.sch.registry.mutex.lockUncancelable(t.sch.io);
+        t.sch.registry.markReadyLocked(ane, 15 * GiB);
+        t.sch.registry.mutex.unlock(t.sch.io);
+        ane.last_used_ns = 1;
+        try NoopEngine.attach(ane);
+        defer ane.closeEngine();
+
+        model_registry_mod.generations().last_unload = .{};
+        system.memoryOverrides().* = .{
+            .device_working_set = 257 * GiB,
+            .mlx = .{ .active = 242 * GiB, .pool = 0 },
+            .load_available = 40 * GiB,
+        };
+        makeRoomInRam(&t.sch, "hunyuan3d", 20 * GiB);
+        try testing.expectEqual(model_registry_mod.LoadState.ready, ane.state);
+        try testing.expectEqual(@as(u64, 0), model_registry_mod.generations().last_unload.bytes);
+    }
+
+    // Subcase 2: both RAM (10 GiB) and GPU (15 GiB) are short; unloading the newer 20 GiB MLX model satisfies both without evicting older ANE.
+    {
+        var t: TwoModels = .{};
+        try t.init(0);
+        defer t.deinit();
+        t.model[0].refcount.store(1, .release);
+        t.model[1].bytes_resident = 20 * GiB;
+        t.model[1].bytes_live = 20 * GiB;
+        t.model[1].last_used_ns = 2;
+        t.sch.registry.current_resident_bytes = 20 * GiB;
+        const ane = try t.sch.registry.registerStub("ane", "ane", 0);
+        t.sch.registry.mutex.lockUncancelable(t.sch.io);
+        t.sch.registry.markReadyLocked(ane, 15 * GiB);
+        t.sch.registry.mutex.unlock(t.sch.io);
+        ane.last_used_ns = 1;
+        try NoopEngine.attach(ane);
+        defer ane.closeEngine();
+
+        system.memoryOverrides().* = .{
+            .device_working_set = 257 * GiB,
+            .mlx = .{ .active = 242 * GiB, .pool = 0 },
+            .load_available = 10 * GiB,
+        };
+        makeRoomInRam(&t.sch, "hunyuan3d", 20 * GiB);
+        try testing.expectEqual(model_registry_mod.LoadState.ready, ane.state);
+        try testing.expectEqual(model_registry_mod.LoadState.unloaded, t.model[1].state);
     }
 }

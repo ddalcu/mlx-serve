@@ -473,7 +473,12 @@ pub fn memNow(req: *const abi.Request) Mem {
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
     const m = req.machine orelse &abi.Machine{};
-    return .{ .host_avail = m.ram_available, .total = m.ram_total, .gpu_limit = mlx.maxRecommendedWorkingSet(), .gpu_active = active };
+    return .{
+        .host_avail = m.ram_available,
+        .total = m.ram_total,
+        .gpu_limit = if (m.gpu_working_set > 0) m.gpu_working_set else mlx.maxRecommendedWorkingSet(),
+        .gpu_active = active,
+    };
 }
 
 const RealitaTask = enum { refa2v, ref2va, refa2va };
@@ -1621,4 +1626,12 @@ test "minimax_h3 plugin: Realita requires a portrait, driving WAV and a supporte
         try testing.expect(outcome == .refused);
         try testing.expect(std.mem.indexOf(u8, outcome.refused.why.slice(), c[1]) != null);
     }
+}
+
+// Bar: memNow honors a forced GPU working-set ceiling handed down on abi.Machine.
+test "3D load gate: minimax_h3 memNow honors the machine GPU working-set ceiling" {
+    const machine: abi.Machine = .{ .ram_available = 40 << 30, .ram_total = 64 << 30, .gpu_working_set = 20 << 30 };
+    const req = std.mem.zeroInit(abi.Request, .{ .machine = &machine });
+    const m = memNow(&req);
+    try testing.expectEqual(@as(u64, 20 << 30), m.gpu_limit);
 }
