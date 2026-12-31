@@ -1354,7 +1354,7 @@ private struct ThunderboltClusterSectionContent: View {
 
     private func pairLabel(_ m: LocalModel) -> String {
         let use: String = m.modelType == "minimax_h3" ? L10n.text("video") : L10n.text("chat")
-        return "\(m.name) · \(use) · \(m.sizeFormatted)"
+        return "\(m.displayLabel) · \(use) · \(m.sizeFormatted)"
     }
 
     /// Whether the model needs the pair at all, and about how much memory each Mac gives it.
@@ -1483,7 +1483,7 @@ private struct ThunderboltClusterSectionContent: View {
                 Picker("", selection: $appState.serverOptions.clusterModelPath) {
                     Text("Choose…").tag("")
                     ForEach(appState.localModels.filter { ClusterSetup.servableTypes.contains($0.modelType) }, id: \.path) { m in
-                        Text(verbatim: m.name).tag(m.path)
+                        Text(verbatim: m.displayLabel).tag(m.path)
                     }
                 }
                 .labelsHidden()
