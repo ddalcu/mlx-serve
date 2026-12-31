@@ -440,6 +440,13 @@ volumes; the tile budget is a per-request decision from free RAM (`tileTokensFor
 to 1 and a seam-crop assertion. Guard: the `Sampler` test, `tests/test_video_gen.sh` (gradient relative to the conv
 arm).
 
+### A GPU reset during DiffVAE decoding
+Metal discarded work partway through a tiled LTX decode. Unchecked evaluations let the decoder finish the remaining
+tiles before the host saw the failure. DiffVAE checks each evaluation and replays one discarded tile per decode
+from evaluated features and noise. The previous accumulator stays live until the blend succeeds so MLX cannot
+reuse its storage for a failed update. The `ltx diffvae recovery` tests check the error class, rollback and
+byte equality against an uninterrupted decode.
+
 ### MiniMax Music 3 is not an ACE-Step variant
 Defect: the obvious ACE-Step reading runs and produces plausible noise. Cause: the DiT's timestep is a prepended token
 (no AdaLN), the FF is reversed SwiGLU (`first * silu(second)`), the vocoder Snake is alpha-only, the DiT RoPE rotates
