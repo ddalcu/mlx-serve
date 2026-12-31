@@ -145,16 +145,21 @@ final class TaskScheduler: ObservableObject {
         }
     }
 
+    /// How late a timer may fire and still count as on time rather than missed.
+    nonisolated static let lateGrace: TimeInterval = 300
+
     /// On wake/launch, decide whether a task whose slot passed while the app was
     /// asleep should run once now, and what its next fire should be. Never replays
-    /// every missed interval — at most one catch-up run. Pure/testable.
-    nonisolated static func catchUpDecision(task: ScheduledTask, now: Date, calendar: Calendar)
+    /// every missed interval — at most one catch-up run. A slot no later than
+    /// `grace` runs whatever `catchUpMissed` says. Pure/testable.
+    nonisolated static func catchUpDecision(task: ScheduledTask, now: Date, calendar: Calendar,
+                                            grace: TimeInterval = 0)
         -> (runNow: Bool, nextFire: Date?) {
         guard task.enabled else { return (false, nil) }
         if let nf = task.nextFireAt, nf <= now {
             // A scheduled slot was missed while we were down.
             let next = nextFire(for: task.trigger, after: now, calendar: calendar)
-            return (task.catchUpMissed, next)
+            return (task.catchUpMissed || now.timeIntervalSince(nf) <= grace, next)
         }
         // Not missed (or never scheduled): keep the existing fire or compute a fresh one.
         let next = task.nextFireAt ?? nextFire(for: task.trigger, after: now, calendar: calendar)
@@ -194,7 +199,8 @@ final class TaskScheduler: ObservableObject {
         guard let soonest else { return }
         let delay = max(1, soonest.timeIntervalSinceNow)
         let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now() + delay)
+        // Wall clock: a `deadline` timer stops counting while the Mac sleeps.
+        t.schedule(wallDeadline: .now() + delay)
         t.setEventHandler { [weak self] in
             Task { @MainActor in self?.fireDueTasks() }
         }
@@ -207,8 +213,11 @@ final class TaskScheduler: ObservableObject {
         let cal = Calendar.current
         for i in tasks.indices where tasks[i].enabled {
             guard let nf = tasks[i].nextFireAt, nf <= now else { continue }
-            enqueue(tasks[i], reason: "scheduled")
-            tasks[i].nextFireAt = Self.nextFire(for: tasks[i].trigger, after: now, calendar: cal)
+            let decision = Self.catchUpDecision(task: tasks[i], now: now, calendar: cal, grace: Self.lateGrace)
+            if decision.runNow {
+                enqueue(tasks[i], reason: now.timeIntervalSince(nf) > Self.lateGrace ? "catch-up" : "scheduled")
+            }
+            tasks[i].nextFireAt = decision.nextFire
         }
         saveCatalog()
         armTimer()
