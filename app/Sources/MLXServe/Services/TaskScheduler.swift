@@ -35,6 +35,8 @@ final class TaskScheduler: ObservableObject {
     private var cancelledRunIds: Set<UUID> = []
     /// The approved call a resume is running, which `runEngine.stop()` cannot reach.
     private var approvedCall: Task<AgentEngine.ToolResult, Never>?
+    /// The sessions of this launch's runs, by task: the process registry files background commands under them.
+    private var runSessions: [UUID: [UUID]] = [:]
     /// Single coalescing timer armed to the soonest `nextFireAt` across enabled tasks.
     private var timer: DispatchSourceTimer?
     private var started = false
@@ -93,6 +95,12 @@ final class TaskScheduler: ObservableObject {
             activeRun = nil
             approvedCall?.cancel()
             runEngine.stop()
+        }
+        // Host only: after a sandbox restart an old guest pid can name another process.
+        for session in runSessions.removeValue(forKey: id) ?? [] {
+            for process in appState.processRegistry.list(sessionId: session) where !process.isSandboxed {
+                appState.processRegistry.kill(handle: process.handle)
+            }
         }
         saveCatalog()
         armTimer()
@@ -419,6 +427,7 @@ final class TaskScheduler: ObservableObject {
         session.agentId = task.agentId
         session.taskRunId = run.id
         appState.chatSessions.insert(session, at: 0)
+        runSessions[task.id, default: []].append(session.id)
 
         await driveRun(run: run, task: task, sessionId: session.id,
                        resolved: resolved, userText: task.goal)
@@ -446,10 +455,7 @@ final class TaskScheduler: ObservableObject {
             for await generating in runEngine.$isGenerating.values where !generating { break }
         }
 
-        guard hasTask(task.id) else {
-            appState.chatSessions.removeAll { $0.id == sessionId }
-            return
-        }
+        guard hasTask(task.id) else { return discardDeletedSession(sessionId) }
 
         let messages = appState.chatSessions.first { $0.id == sessionId }?.messages ?? []
 
@@ -527,7 +533,10 @@ final class TaskScheduler: ObservableObject {
 
     private func performResume(task: ScheduledTask, run: TaskRun,
                                pending: PendingApproval, approved: Bool) async {
-        guard hasTask(task.id) else { return }
+        // Stopped, deleted or already resumed while it waited in the queue.
+        guard hasTask(task.id), runs(for: task.id).contains(where: {
+            $0.id == run.id && $0.status == .needsApproval && $0.pendingApproval == pending
+        }) else { return }
         var run = run
         run.status = .running
         run.pendingApproval = nil
@@ -553,6 +562,7 @@ final class TaskScheduler: ObservableObject {
         session.messages = transcript(taskId: task.id, runId: run.id)
         appState.chatSessions.insert(session, at: 0)
         let sessionId = session.id
+        runSessions[task.id, default: []].append(sessionId)
 
         // Apply the user's decision to the pending tool, feeding the result back as
         // if the loop had produced it, then continue.
@@ -585,11 +595,13 @@ final class TaskScheduler: ObservableObject {
                              content: "Error: user denied this tool call. Do not retry; try a different approach or stop.")
         }
 
-        guard hasTask(task.id) else {
-            appState.chatSessions.removeAll { $0.id == sessionId }
-            return
-        }
+        guard hasTask(task.id) else { return discardDeletedSession(sessionId) }
         await driveRun(run: run, task: task, sessionId: sessionId, resolved: resolved, userText: nil)
+    }
+
+    private func discardDeletedSession(_ id: UUID) {
+        appState.processRegistry.killSession(id)
+        appState.chatSessions.removeAll { $0.id == id }
     }
 
     /// Append a tool result to a run session (display summary + tool-role message),
@@ -741,7 +753,10 @@ final class TaskScheduler: ObservableObject {
             // One-shot ("run now") tasks created by the agent clean themselves up so
             // they don't pile up as disabled entries in the Tasks list — the result
             // already went to Telegram + the desktop notification above.
-            if task.deleteAfterRun { deleteTask(taskId) }
+            if task.deleteAfterRun {
+                runSessions[taskId] = nil   // nobody asked for this: what the run left running stays up
+                deleteTask(taskId)
+            }
         }
     }
 
