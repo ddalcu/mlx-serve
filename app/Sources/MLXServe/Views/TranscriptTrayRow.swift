@@ -464,7 +464,7 @@ struct TranscriptTrayRow: View {
             } else {
                 // The progress shows in the Downloads tab, which also closes the tray.
                 Button("Download") {
-                    for repo in missing { downloads.start(repoId: repo) { appState.refreshModels(); appState.server.rescanModels() } }
+                    for repo in missing { downloads.start(repoId: repo) { appState.refreshModels() } }
                     appState.showModels(.downloads)
                 }
                 .controlSize(.small)

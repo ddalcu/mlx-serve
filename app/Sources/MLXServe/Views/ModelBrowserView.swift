@@ -1277,9 +1277,13 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
     }
 
     private func startDownload() {
-        downloads.startBundle(bundle) {
-            appState.refreshModels()
-            appState.server.rescanModels()
+        if bundle.ownsParts {
+            downloads.startModel(of: bundle) {
+                appState.refreshModels()
+                appState.server.rescanModels()
+            }
+        } else {
+            downloads.startBundle(bundle) { appState.refreshModels() }
         }
     }
 }
@@ -2378,7 +2382,7 @@ private struct LocalModelRow: View {
                         ProgressView().controlSize(.small)
                     }
                 } else if ModelRowActions.showsResume(model, downloads: downloads.downloads) {
-                    Button { downloads.resume(model) { appState.registerDownloads() } } label: {
+                    Button { downloads.resume(model) { appState.refreshModels() } } label: {
                         Image(systemName: "arrow.clockwise.circle")
                             .foregroundStyle(.tint)
                     }
@@ -2498,7 +2502,7 @@ private struct LocalModelRow: View {
                 Button { downloads.cancel(live.repoId) } label: { Text("Cancel Download")
                     .font(.app(.body)) }
             } else if ModelRowActions.showsResume(model, downloads: downloads.downloads) {
-                Button { downloads.resume(model) { appState.registerDownloads() } } label: { Text("Resume Download")
+                Button { downloads.resume(model) { appState.refreshModels() } } label: { Text("Resume Download")
                     .font(.app(.body)) }
                 Button(role: .destructive) { confirmDelete = true } label: { Text("Delete\u{2026}")
                     .font(.app(.body)) }
@@ -2570,7 +2574,7 @@ private struct ActiveDownloadRow: View {
                     }
                     TransferControls(paused: state.status == .paused,
                                      onPause: { downloads.pause(repoId) },
-                                     onResume: { downloads.retry(repoId: repoId) { appState.registerDownloads() } },
+                                     onResume: { downloads.retry(repoId: repoId) { appState.refreshModels() } },
                                      onCancel: {
                                          downloads.cancel(repoId)
                                          appState.refreshModels()
@@ -2579,7 +2583,7 @@ private struct ActiveDownloadRow: View {
                 .frame(width: 136, alignment: .trailing)
             } else if state.status == .failed {
                 Button {
-                    downloads.retry(repoId: repoId) { appState.registerDownloads() }
+                    downloads.retry(repoId: repoId) { appState.refreshModels() }
                 } label: { Text(L10n.text(downloads.hasPartialDownload(repoId) ? "Resume" : "Retry"))
                     .font(.app(.body)) }
                 .font(.app(.callout))

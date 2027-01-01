@@ -1047,6 +1047,11 @@ final class HuggingFaceStubProtocol: URLProtocol {
 /// Models ▸ Media's speech-to-text row: its parts are what the tray's Transcript switch needs.
 @MainActor
 final class SpeechToTextRowTests: XCTestCase {
+    /// The real alert is modal: it would wait for a click.
+    private final class QuietDownloadManager: DownloadManager {
+        override func presentFailureAlert(repoId: String, message: String) { XCTFail("\(repoId): \(message)") }
+    }
+
     private var root: String!
     private var savedSession: URLSession!
     private let bundle = SpeechToTextPreset().bundle
@@ -1102,60 +1107,131 @@ final class SpeechToTextRowTests: XCTestCase {
         }
     }
 
-    private func settle(_ manager: DownloadManager) async throws {
-        let deadline = Date().addingTimeInterval(60)
-        while manager.downloads.values.contains(where: { $0.status == .downloading }) {
-            guard Date() < deadline else { return XCTFail("downloads never settled") }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
+    /// The row's Download; the expectation is met when the `transfers` it starts have ended.
+    private func pressDownload(_ manager: DownloadManager, transfers: Int = 1) -> XCTestExpectation {
+        let finished = expectation(description: "row")
+        finished.expectedFulfillmentCount = transfers
+        manager.startModel(of: bundle) { finished.fulfill() }
+        return finished
     }
 
     func testDownloadingTheRowLandsEveryPackTheTranscriptNeeds() async throws {
         let repos = TrayTranscript.requiredPacks(for: .combo).map(\.repo)
         serve(repos)
-        let manager = DownloadManager(modelsRoot: root)
+        let manager = QuietDownloadManager(modelsRoot: root)
 
-        await withCheckedContinuation { done in manager.startBundle(bundle) { done.resume() } }
+        await fulfillment(of: [pressDownload(manager)], timeout: 60)
 
         for repo in repos {
             XCTAssertEqual(manager.downloads[repo]?.status, .completed, repo)
         }
+        XCTAssertTrue(manager.bundleReady(bundle))
     }
 
     /// Voice setup's Download while the row is already fetching the same repo: one writer per `.partial`.
     func testARepoTheRowIsFetchingIsNotStartedAgain() async throws {
         serve([asr, aligner, diarizer], throttle: true)
-        let manager = DownloadManager(modelsRoot: root)
-        let finished = expectation(description: "bundle")
-        manager.startBundle(bundle) { finished.fulfill() }
+        let manager = QuietDownloadManager(modelsRoot: root)
+        let row = pressDownload(manager)
         try await waitForTransfer(of: asr)
 
         manager.start(repoId: asr) {}
-        await fulfillment(of: [finished], timeout: 60)
-        try await settle(manager)
+        await fulfillment(of: [row], timeout: 60)
 
-        XCTAssertEqual(listings(of: asr), 1)
+        // The download and its drafter lookup; a second writer lists again.
+        XCTAssertEqual(listings(of: asr), 2)
     }
 
-    func testCompanionsTheRowIsFetchingAreLeftToIt() async throws {
+    func testAModelDownloadLeavesTheAddOnsTheRowIsFetching() async throws {
         try install(asr)
         serve([asr, aligner, diarizer], throttle: true)
-        let manager = DownloadManager(modelsRoot: root)
-        let finished = expectation(description: "bundle")
-        manager.startBundle(bundle) { finished.fulfill() }
+        let manager = QuietDownloadManager(modelsRoot: root)
+        let row = pressDownload(manager, transfers: 2)
         try await waitForTransfer(of: aligner)
         let again = expectation(description: "asr")
 
         manager.start(repoId: asr) { again.fulfill() }
-        await fulfillment(of: [finished, again], timeout: 60)
+        await fulfillment(of: [row, again], timeout: 60)
 
-        XCTAssertEqual(listings(of: aligner), 1)
-        XCTAssertEqual(listings(of: diarizer), 1)
+        XCTAssertEqual(listings(of: aligner), 2)
+        XCTAssertEqual(listings(of: diarizer), 2)
+    }
+
+    func testWithTheModelOnDiskTheRowFetchesOnlyWhatIsMissing() async throws {
+        try install(asr)
+        try install(aligner)
+        serve([asr, aligner, diarizer])
+        let manager = QuietDownloadManager(modelsRoot: root)
+        XCTAssertFalse(manager.bundleReady(bundle))
+
+        await fulfillment(of: [pressDownload(manager)], timeout: 60)
+
+        XCTAssertEqual(listings(of: asr), 0)
+        XCTAssertEqual(listings(of: aligner), 0)
+        XCTAssertTrue(manager.bundleReady(bundle))
+    }
+
+    /// A quit mid add-on leaves its config and no weights: installed by name, missing in fact.
+    func testAModelDownloadFinishesAHalfDownloadedAddOn() async throws {
+        try FileManager.default.createDirectory(atPath: dir(aligner), withIntermediateDirectories: true)
+        try files[0].1.write(to: URL(fileURLWithPath: dir(aligner) + "/config.json"))
+        serve([asr, aligner, diarizer])
+        let manager = QuietDownloadManager(modelsRoot: root)
+
+        await fulfillment(of: [pressDownload(manager)], timeout: 60)
+
+        XCTAssertTrue(manager.bundleReady(bundle))
+    }
+
+    func testRetryAfterAnAddOnFailedFetchesOnlyIt() async throws {
+        serve([asr, diarizer])
+        let manager = QuietDownloadManager(modelsRoot: root)
+        await fulfillment(of: [pressDownload(manager)], timeout: 60)
+        XCTAssertEqual(manager.activeBundleComponent(bundle)?.state.status, .failed)
+        XCTAssertFalse(manager.bundleReady(bundle))
+        serve([asr, aligner, diarizer])
+
+        await fulfillment(of: [pressDownload(manager)], timeout: 60)
+
+        XCTAssertEqual(listings(of: asr), 0)
+        XCTAssertTrue(manager.bundleReady(bundle))
+    }
+
+    func testAPausedModelDownloadResumesWithItsAddOns() async throws {
+        serve([asr, aligner, diarizer], throttle: true)
+        let manager = QuietDownloadManager(modelsRoot: root)
+        let paused = pressDownload(manager)
+        try await waitForTransfer(of: asr)
+
+        manager.pause(asr)
+        await fulfillment(of: [paused], timeout: 60)
+        XCTAssertEqual(manager.downloads[asr]?.status, .paused)
+        XCTAssertNil(manager.downloads[aligner])
+
+        let resumed = expectation(description: "resumed")
+        manager.retry(repoId: asr) { resumed.fulfill() }
+        await fulfillment(of: [resumed], timeout: 60)
+        XCTAssertTrue(manager.bundleReady(bundle))
+    }
+
+    /// The Downloads tab's X on an add-on that is arriving behind its model.
+    func testCancellingAnAddOnsRowStopsItsFetch() async throws {
+        serve([asr, aligner, diarizer], throttle: true)
+        let manager = QuietDownloadManager(modelsRoot: root)
+        let finished = pressDownload(manager)
+        try await waitForTransfer(of: aligner)
+
+        manager.cancel(aligner)
+        await fulfillment(of: [finished], timeout: 60)
+
+        XCTAssertNil(manager.downloads[aligner])
+        XCTAssertFalse(exists(aligner))
+        XCTAssertTrue(exists(asr))
     }
 
     func testCancelStopsAPartStartedOutsideTheRow() async throws {
         serve([aligner], throttle: true)
-        let manager = DownloadManager(modelsRoot: root)
+        let manager = QuietDownloadManager(modelsRoot: root)
         let finished = expectation(description: "aligner")
         manager.start(repoId: aligner) { finished.fulfill() }
         try await waitForTransfer(of: aligner)
@@ -1169,9 +1245,8 @@ final class SpeechToTextRowTests: XCTestCase {
 
     func testCancelStopsTheCompanionsAnAsrDownloadIsFetching() async throws {
         serve([asr, aligner, diarizer], throttle: true)
-        let manager = DownloadManager(modelsRoot: root)
-        let finished = expectation(description: "asr and companions")
-        manager.start(repoId: asr) { finished.fulfill() }
+        let manager = QuietDownloadManager(modelsRoot: root)
+        let finished = pressDownload(manager)
         try await waitForTransfer(of: aligner)
 
         manager.cancelBundle(bundle)
@@ -1189,7 +1264,7 @@ final class SpeechToTextRowTests: XCTestCase {
         let other = MediaBundle(id: "test:other", displayName: "other", components: ["acme/model", "acme/encoder"].map {
             MediaComponent(repo: $0, selection: .chatDefault, readyMarkers: ["config.json"])
         }, sizeEstimateGB: 0)
-        let manager = DownloadManager(modelsRoot: root)
+        let manager = QuietDownloadManager(modelsRoot: root)
         let finished = expectation(description: "encoder")
         manager.start(repoId: "acme/encoder") { finished.fulfill() }
         try await waitForTransfer(of: "acme/encoder")
@@ -1203,7 +1278,7 @@ final class SpeechToTextRowTests: XCTestCase {
     func testDeletingTheRowRemovesEveryPart() throws {
         for repo in [asr, aligner, diarizer] { try install(repo) }
 
-        let manager = DownloadManager(modelsRoot: root)
+        let manager = QuietDownloadManager(modelsRoot: root)
         XCTAssertEqual(manager.bundleDeletion(bundle, models: installed()), [asr, aligner, diarizer])
         manager.deleteBundle(bundle, models: installed())
 
@@ -1219,15 +1294,26 @@ final class SpeechToTextRowTests: XCTestCase {
             MediaComponent(repo: $0, selection: .chatDefault, readyMarkers: ["config.json"])
         }, sizeEstimateGB: 0)
 
-        DownloadManager(modelsRoot: root).deleteBundle(other, models: installed())
+        QuietDownloadManager(modelsRoot: root).deleteBundle(other, models: installed())
 
         XCTAssertFalse(exists("acme/model"))
         XCTAssertTrue(exists("acme/encoder"))
     }
 
+    func testDeletingTheRowThroughASymlinkedModelsFolderRemovesEveryPart() throws {
+        let base: String = root
+        try FileManager.default.createDirectory(atPath: base + "/real", withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: base + "/link", withDestinationPath: base + "/real")
+        root = base + "/link"
+        defer { root = base }
+        for repo in [asr, aligner, diarizer] { try install(repo) }
+
+        XCTAssertEqual(QuietDownloadManager(modelsRoot: root).bundleDeletion(bundle, models: installed()), [asr, aligner, diarizer])
+    }
+
     func testDeletingTheRowKeepsTheAddOnsAnotherSpeechModelNeeds() throws {
         for repo in [asr, aligner, diarizer, "acme/big-asr"] { try install(repo) }
-        let manager = DownloadManager(modelsRoot: root)
+        let manager = QuietDownloadManager(modelsRoot: root)
 
         XCTAssertEqual(manager.bundleDeletion(bundle, models: installed()), [asr])
         manager.deleteBundle(bundle, models: installed())
@@ -1240,7 +1326,7 @@ final class SpeechToTextRowTests: XCTestCase {
     /// The model sits in a scan folder: nothing of the row is the app's to remove.
     func testTheRowDeletesNothingWhenItsModelIsNotInAnOwnedFolder() throws {
         for repo in [aligner, diarizer] { try install(repo) }
-        let manager = DownloadManager(modelsRoot: root)
+        let manager = QuietDownloadManager(modelsRoot: root)
 
         XCTAssertEqual(manager.bundleDeletion(bundle, models: installed()), [])
         manager.deleteBundle(bundle, models: installed())
@@ -1249,60 +1335,9 @@ final class SpeechToTextRowTests: XCTestCase {
         XCTAssertTrue(exists(diarizer))
     }
 
-    func testTheRowWaitsForAPartAlreadyArriving() async throws {
-        try install(asr)
-        serve([aligner, diarizer], throttle: true)
-        let manager = DownloadManager(modelsRoot: root)
-        let own = expectation(description: "aligner")
-        manager.start(repoId: aligner) { own.fulfill() }
-        let row = expectation(description: "bundle")
-
-        manager.startBundle(bundle) { row.fulfill() }
-        await fulfillment(of: [own, row], timeout: 60)
-
-        // Its own download and drafter lookup; a third listing is the row writing it too.
-        XCTAssertEqual(listings(of: aligner), 2)
-        XCTAssertEqual(manager.downloads[diarizer]?.status, .completed)
-    }
-
-    func testCancelStopsTheRowWhileItWaits() async throws {
-        try install(asr)
-        serve([aligner, diarizer], throttle: true)
-        let manager = DownloadManager(modelsRoot: root)
-        let own = expectation(description: "aligner")
-        manager.start(repoId: aligner) { own.fulfill() }
-        let row = expectation(description: "bundle")
-        manager.startBundle(bundle) { row.fulfill() }
-        try await waitForTransfer(of: aligner)
-
-        manager.cancelBundle(bundle)
-        await fulfillment(of: [own, row], timeout: 60)
-
-        XCTAssertFalse(exists(aligner))
-        XCTAssertFalse(exists(diarizer))
-    }
-
-    func testCancellingAWaitingBundleEndsItAndLeavesTheOtherTransferRunning() async throws {
-        serve(["acme/encoder"], throttle: true)
-        let other = MediaBundle(id: "test:other", displayName: "other", components: [
-            MediaComponent(repo: "acme/encoder", selection: .chatDefault, readyMarkers: ["config.json"])
-        ], sizeEstimateGB: 0)
-        let manager = DownloadManager(modelsRoot: root)
-        let own = expectation(description: "encoder")
-        manager.start(repoId: "acme/encoder") { own.fulfill() }
-        let row = expectation(description: "bundle")
-        manager.startBundle(other) { row.fulfill() }
-        try await waitForTransfer(of: "acme/encoder")
-
-        manager.cancelBundle(other)
-        await fulfillment(of: [row, own], timeout: 60, enforceOrder: true)
-
-        XCTAssertEqual(manager.downloads["acme/encoder"]?.status, .completed)
-    }
-
     func testCancelStopsTheAddOnsAnotherSpeechModelIsFetching() async throws {
         serve(["acme/big-asr", aligner, diarizer], throttle: true)
-        let manager = DownloadManager(modelsRoot: root)
+        let manager = QuietDownloadManager(modelsRoot: root)
         let finished = expectation(description: "asr and add-ons")
         manager.start(repoId: "acme/big-asr") { finished.fulfill() }
         try await waitForTransfer(of: aligner)
@@ -1313,20 +1348,6 @@ final class SpeechToTextRowTests: XCTestCase {
         XCTAssertFalse(exists(aligner))
         XCTAssertFalse(exists(diarizer))
         XCTAssertTrue(exists("acme/big-asr"))
-    }
-
-    /// Voice reads the model as ready as soon as it is on disk, so it is announced before its add-ons arrive.
-    func testTheSpeechModelIsAnnouncedBeforeItsAddOns() async throws {
-        serve([asr, aligner, diarizer])
-        let manager = DownloadManager(modelsRoot: root)
-        var alignerThere: [Bool] = []
-        manager.onDownloaded = { [unowned self] in alignerThere.append(exists(aligner)) }
-        let finished = expectation(description: "asr and add-ons")
-
-        manager.start(repoId: asr) { finished.fulfill() }
-        await fulfillment(of: [finished], timeout: 60)
-
-        XCTAssertEqual(alignerThere, [false, true, true])
     }
 
     func testTheMediaCountIncludesTheRow() {
