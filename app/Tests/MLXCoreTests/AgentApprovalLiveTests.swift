@@ -338,6 +338,32 @@ extension ToolsToggleLiveTests {
         try await waitUntil(10, "the command to die") { !isRunning(pid) }
     }
 
+    func testStoppingARunKillsTheApprovedForegroundCommand() async throws {
+        let outside = try outsideFolder()
+        let shellPidPath = outside + "/shell-pid"
+        let commandPidPath = outside + "/command-pid"
+        let finishedPath = outside + "/finished"
+        let appState = app(port: try startServer(script: [[
+            "tool": "shell",
+            "args": ["command": "echo $$ > '\(shellPidPath)'; sleep 30 & echo $! > '\(commandPidPath)'; wait; touch '\(finishedPath)'"]
+        ], ["content": "this model turn must not happen"]]))
+        let (task, run) = try await pausedTask(appState)
+        appState.taskScheduler.resume(runId: run, approved: true)
+        try await waitUntil(10, "the approved command") { exists(commandPidPath) }
+        let shellPid = try XCTUnwrap(Int32(try String(contentsOfFile: shellPidPath, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)))
+        let commandPid = try XCTUnwrap(Int32(try String(contentsOfFile: commandPidPath, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)))
+        defer { ProcessRegistry.terminateTree(leader: shellPid) }
+
+        XCTAssertTrue(isRunning(commandPid), "the approved command was not running")
+        appState.taskScheduler.cancelRun(taskId: task.id, runId: run)
+        try await waitUntil(5, "the run to be cancelled") { status(appState, task) == .cancelled }
+        try await waitUntil(5, "the approved command to stop") { !isRunning(commandPid) }
+        XCTAssertFalse(exists(finishedPath), "the approved command continued after Stop")
+        XCTAssertEqual(requestCount(), 1, "stopping the run requested another model turn")
+    }
+
     func testDeletingAPausedTaskStopsItsBackgroundCommand() async throws {
         let outside = try outsideFolder()
         let appState = app(port: try startServer(script: [

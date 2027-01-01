@@ -259,6 +259,7 @@ final class TaskScheduler: ObservableObject {
     func cancelRun(taskId: UUID, runId: UUID) {
         if activeRun?.id == runId {
             cancelledRunIds.insert(runId)
+            approvedCall?.cancel()
             runEngine.stop()   // wakes driveRun's await; it finalizes as .cancelled
             return
         }
@@ -459,19 +460,7 @@ final class TaskScheduler: ObservableObject {
 
         let messages = appState.chatSessions.first { $0.id == sessionId }?.messages ?? []
 
-        // Cancelled by the user mid-run? (cancelRun set the flag + stopped the
-        // engine, which is what woke the await above.) Cancel wins over a pending
-        // approval — finalize as `.cancelled` so it isn't overwritten as completed.
-        if cancelledRunIds.remove(run.id) != nil {
-            pendingForRun[run.id] = nil
-            saveTranscript(taskId: task.id, runId: run.id, messages: messages)
-            appState.chatSessions.removeAll { $0.id == sessionId }
-            run.status = .cancelled
-            run.finishedAt = Date()
-            run.summary = Self.lastAssistantText(messages) ?? "Cancelled by user."
-            finalize(run, taskId: task.id)
-            return
-        }
+        if finishCancelledRunIfNeeded(run, task: task, sessionId: sessionId, messages: messages) { return }
 
         // Paused for approval?
         if let pending = pendingForRun[run.id] {
@@ -494,6 +483,20 @@ final class TaskScheduler: ObservableObject {
         run.finishedAt = Date()
         run.summary = Self.lastAssistantText(messages) ?? (run.status == .failed ? "Run produced no output." : nil)
         finalize(run, taskId: task.id)
+    }
+
+    private func finishCancelledRunIfNeeded(_ run: TaskRun, task: ScheduledTask,
+                                            sessionId: UUID, messages: [ChatMessage]) -> Bool {
+        guard cancelledRunIds.remove(run.id) != nil else { return false }
+        pendingForRun[run.id] = nil
+        saveTranscript(taskId: task.id, runId: run.id, messages: messages)
+        appState.chatSessions.removeAll { $0.id == sessionId }
+        var run = run
+        run.status = .cancelled
+        run.finishedAt = Date()
+        run.summary = Self.lastAssistantText(messages) ?? "Cancelled by user."
+        finalize(run, taskId: task.id)
+        return true
     }
 
     /// The headless approval gate: auto-decide per the task's autonomy, and on
@@ -597,6 +600,8 @@ final class TaskScheduler: ObservableObject {
         }
 
         guard hasTask(task.id) else { return discardDeletedSession(sessionId) }
+        let messages = appState.chatSessions.first { $0.id == sessionId }?.messages ?? []
+        if finishCancelledRunIfNeeded(run, task: task, sessionId: sessionId, messages: messages) { return }
         await driveRun(run: run, task: task, sessionId: sessionId, resolved: resolved, userText: nil)
     }
 
