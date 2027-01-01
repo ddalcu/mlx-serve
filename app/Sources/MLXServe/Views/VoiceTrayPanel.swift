@@ -295,16 +295,16 @@ struct VoiceFallbackNotice: View {
             switch voice {
             case .kokoro: return downloads.bundleReady(AudioModelPreset.kokoro82M.bundle)
             case .phonon: return downloads.bundleReady(AudioModelPreset.phonon31M.bundle)
-            case .clone:
-                return VoiceCloneMenuModel.cloneAvailable(
-                    configured: cloneModel, customs: CustomMediaModels.audioPresets(from: models)) {
-                    downloads.bundleReady($0.bundle) || appState.server.hasLocalModel($0.id)
-                }
+            case .clone: return Self.cloneReady(models: models)
             case .lfm3: return LFM3Voice.modelPath(app: appState) != nil
             case .customTTS(let config):
                 return appState.server.resolveModelDir(config.model) != nil || appState.server.hasLocalModel(config.model)
             }
         }
+    }
+
+    static func cloneReady(models: [ModelInfo], roots: [String] = ModelRoots.readRoots()) -> Bool {
+        VoiceCloneMenuModel.ttsModelDownloaded(models: models, roots: roots)
     }
 
     var body: some View {

@@ -33,7 +33,8 @@ enum VoicePreflight {
         case .kokoro: return MissingVoice(name: "Kokoro", bundle: AudioModelPreset.kokoro82M.bundle)
         case .phonon: return MissingVoice(name: "Phonon", bundle: AudioModelPreset.phonon31M.bundle)
         case .clone:
-            let preset = cloneModel.supportsCloning ? cloneModel : .qwen3TTS06B8bit
+            // A discovered pack is on disk already, so there is nothing of it to download.
+            let preset = AudioModelPreset.all.contains(cloneModel) ? cloneModel : .qwen3TTS06B8bit
             return MissingVoice(name: preset.backend == .ming ? "Ming" : "Qwen3-TTS", bundle: preset.bundle)
         case .lfm3: return MissingVoice(name: "LFM3", repo: LFM3Voice.repo)
         case .customTTS(let config): return MissingVoice(name: config.model)

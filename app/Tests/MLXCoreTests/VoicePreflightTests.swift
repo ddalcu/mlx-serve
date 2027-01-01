@@ -43,4 +43,33 @@ final class VoicePreflightTests: XCTestCase {
         XCTAssertNil(missing(.kokoro(voice: "af_heart"), onDisk: true))
         XCTAssertNil(missing(nil), "the system voice needs no pack")
     }
+
+    @MainActor
+    func testAPackThatCannotCloneDoesNotCountAsTheClonedVoice() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("VoiceNotice-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let id = "local/some-qwen3-tts"
+        let dir = root.appendingPathComponent(id)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let models = [ModelInfo(name: id, quantBits: 8, layers: 0, hiddenSize: 0, vocabSize: 0, contextLength: 0,
+                                modelMaxTokens: 0, architecture: "qwen3_tts", capabilities: ["audio"])]
+        func ready(_ type: String) throws -> Bool {
+            try Data(#"{"model_type":"qwen3_tts","tts_model_type":"\#(type)"}"#.utf8)
+                .write(to: dir.appendingPathComponent("config.json"))
+            return VoiceFallbackNotice.cloneReady(models: models, roots: [root.path])
+        }
+        XCTAssertTrue(try ready("base"))
+        XCTAssertFalse(try ready("custom_voice"))
+        XCTAssertFalse(try ready("voice_design"))
+    }
+
+    func testTheCloneDownloadOfferedIsNeverAPackAlreadyOnThisMac() {
+        let onDisk = AudioModelPreset.qwen3TTS06B8bit.asCustom(id: "local/custom-voice")
+        func offered(_ model: AudioModelPreset) -> MediaBundle? {
+            VoicePreflight.missingVoice(.clone(clipPath: "/a.wav"), cloneModel: model) { _ in false }?.bundle
+        }
+        XCTAssertEqual(offered(onDisk), AudioModelPreset.qwen3TTS06B8bit.bundle)
+        XCTAssertEqual(offered(.mingTTS8bit), AudioModelPreset.mingTTS8bit.bundle)
+    }
 }
