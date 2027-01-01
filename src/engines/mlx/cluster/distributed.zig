@@ -859,6 +859,7 @@ const Plan = struct {
     tensor_media: bool = false,
     /// Rank 0 runs with `--skip-mem-preflight`: a worker loads whatever its own check would say.
     skip_mem_preflight: bool = false,
+    ane_prefill: bool = false,
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -879,7 +880,8 @@ const Plan = struct {
     /// The plan's second message: the model's identity, then rank 0's choices for the group.
     fn idMsg(p: Plan, id: u64) Msg {
         const flags = (p.tensor_slots << 3) | (@as(u32, @intFromBool(p.skip_mem_preflight)) << 2) | (@as(u32, @intFromBool(p.tensor_media)) << 1) | @intFromBool(p.prefill_overlap);
-        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, @bitCast(flags) };
+        const head_ane: i32 = @as(i32, @intFromBool(p.head8)) | (@as(i32, @intFromBool(p.ane_prefill)) << 1);
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, head_ane, p.moe_rows, @bitCast(flags) };
     }
 
     /// `idMsg` read back into `p`: the identity it names. A cap past this build's fused MoE is refused.
@@ -889,7 +891,8 @@ const Plan = struct {
         if (idm[6] < 0 or idm[6] > dsv41_mod.tp_moe_cap) return error.DistBadMessage;
         p.stages = idm[3] != 0;
         p.sum = @intCast(idm[4]);
-        p.head8 = idm[5] != 0;
+        p.head8 = (idm[5] & 1) != 0;
+        p.ane_prefill = (idm[5] & 2) != 0;
         p.moe_rows = @intCast(idm[6]);
         p.prefill_overlap = idm[7] & 1 != 0;
         p.tensor_media = idm[7] & 2 != 0;
@@ -1973,7 +1976,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// DeepSeek-V4.1 tensor: what rank 0 tells every worker, its choices for the group as its own load makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @backingInt(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @backingInt(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()), .ane_prefill = @import("../transformer.zig").cli().ane_prefill_cli };
 }
 
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
@@ -2025,7 +2028,14 @@ fn dsv41TpSum(x: mlx.mlx_array) anyerror!mlx.mlx_array {
     const link = cluster().tp_link orelse return error.DistWorkerNotJoined;
     cluster().tp_sums += 1;
     cluster().tp_values += mlx.mlx_array_size(x);
-    return link.allSum(x);
+    const r = try link.allSum(x);
+    if (mlx.mlx_array_size(x) > 262144 and !mlx.noGpuBackend()) {
+        defer _ = mlx.mlx_array_free(r);
+        var g = @import("../../../mlx/ops.zig").Graph.init(std.heap.c_allocator, mlx.gpuStream());
+        defer g.deinit();
+        return g.escape(try @import("overlap.zig").halfHop(&g, r));
+    }
+    return r;
 }
 
 /// DeepSeek-V4.1 tensor, every rank: every rank's `x` stacked on axis 0 in rank order, lazily on this thread's CPU
@@ -2386,7 +2396,8 @@ fn noteRoundTrip(us: i64) void {
 
 /// What a worker loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group from its plan.
 fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8) dsv41_mod.InitOpts {
-    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @fromBackingInt(@intCast(pl.sum)), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
+    const ane = if (pl.ane_prefill) (if (@import("../../../sdk/host_process.zig").process() catch null) |h| @import("../../../abi/host.zig").aneOf(h) else null) else null;
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @fromBackingInt(@intCast(pl.sum)), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null, .ane = ane };
 }
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
@@ -5118,6 +5129,24 @@ test "dist: rank 0's DeepSeek-V4.1 tensor plan carries the fused MoE cap its own
     try t.expectEqual(id, try got.takeIdMsg(pl.idMsg(id)));
     try t.expect(got.moe_rows == pl.moe_rows and got.stages and got.sum == pl.sum and got.head8 == pl.head8);
     try t.expectEqual(@as(usize, pl.moe_rows), dsv41WorkerOpts(&c, got, "/m/V41").tp_moe_rows.?);
+}
+
+test "dsv41 ANE: the tensor plan preserves the ANE and head flags independently" {
+    const c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .hidden_size = 64, .num_experts = 4 };
+    const cli = @import("../transformer.zig").cli();
+    const saved = cli.ane_prefill_cli;
+    defer cli.ane_prefill_cli = saved;
+    for ([_]bool{ false, true }) |ane| {
+        cli.ane_prefill_cli = ane;
+        var plan_out = try dsv41TensorPlan(&c, false);
+        for ([_]bool{ false, true }) |head8| {
+            plan_out.head8 = head8;
+            var decoded = try Plan.parse(plan_out.msg(4));
+            _ = try decoded.takeIdMsg(plan_out.idMsg(42));
+            try std.testing.expectEqual(ane, decoded.ane_prefill);
+            try std.testing.expectEqual(head8, decoded.head8);
+        }
+    }
 }
 
 test "dist: a worker runs rank 0's fused MoE cap over its own; a cap past its launches and an older peer are refused" {

@@ -2764,14 +2764,15 @@ const HcStage = struct {
 // ── Engram's gate: sigmoid of the signed sqrt of a normalized stream-key dot, times the value, added ──
 
 /// MLX's row-reduce threads for a row of `n` (`mlxRowReduceThreads`).
-fn rowThreads(n: usize) usize {
+pub fn rowThreads(n: usize) usize {
     if (n <= 64) return 1;
     if (n <= 512) return 32;
     if (n <= 1024) return 128;
     return @min(1024, ((n + 3) / 4 + 31) / 32 * 32);
 }
 
-fn engramGateStep(h: []const f64, key: []const f64, qk: []const f64, cst: []const f64, t: []f64, sum: Sum) struct { g: f64, s: f64, rel: f64 } {
+pub const EngramGateStep = struct { g: f64, s: f64, rel: f64 };
+pub fn engramGateStep(h: []const f64, key: []const f64, qk: []const f64, cst: []const f64, t: []f64, sum: Sum) EngramGateStep {
     const D = h.len;
     var dm: f64 = 0;
     for (0..D) |c| {
@@ -5133,6 +5134,12 @@ pub fn register(set: *kc.Set) !void {
 
 // ── tests ──
 
+test {
+    _ = @import("prompt/mxfp8_simd.zig");
+    _ = @import("prompt/moe_simd.zig");
+    _ = @import("prompt/moe_amx.zig");
+}
+
 test "kernel contract dsv41: dense packing puts element i at bit i * bits" {
     var words: [3]f64 = undefined;
     const codes = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 7, 7, 7, 7, 7, 7, 7, 7 };
@@ -5177,6 +5184,11 @@ const Shell = struct {
         m.route_kernel = try b("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, v41.ROUTE_SOURCE, "");
         m.hc_mix_nax_kernel = null;
         m.hc_mix_simd_kernel = null;
+        m.trunk_int8 = null;
+        m.mxfp8_prefill_simd = null;
+        m.moe_prefill_simd = null;
+        m.moe_amx = null;
+        m.ane_trunk = null;
         m.hc_mix_kernel = try b("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "");
         m.hc_norm_kernel = try b("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "");
         m.hc_stage_kernel = try b("dsv41_hc_stage", &v41.HC_STAGE_INS, &v41.HC_STAGE_OUTS, v41.HC_STAGE_SOURCE, "");
@@ -5395,6 +5407,8 @@ fn registerStreamed(set: *kc.Set) !void {
         .nan = quant_nan,
         .served = &.{ .{ .rows = 1, .n = HEADS, .k = HD }, .{ .rows = REGION, .n = HEADS, .k = HD } },
     });
+    try @import("prompt/mxfp8_simd.zig").register(set);
+    try @import("prompt/moe_simd.zig").register(set);
 }
 
 /// A prepared case run on our launch: its output bytes (owned) and the case for the wrapper's call.

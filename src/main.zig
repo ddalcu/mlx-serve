@@ -283,10 +283,11 @@ fn printUsage(io: std.Io) void {
         \\                        context up to 256k tokens and working headroom.
         \\  --no-ple-gpu        Read n-gram PLE rows on the host instead of
         \\                        keeping the whole table resident on the GPU.
-        \\  --ane-prefill       Offload a share of each prefill chunk's dense
-        \\                        MLP rows to the Neural Engine (qwen3_5-family
-        \\                        only; int8/fp16, lossy; needs >= 96 GB RAM).
-        \\                        The share is measured per silicon.
+        \\  --ane-prefill       Offload eligible prefill work to the Neural
+        \\                        Engine (lossy). Qwen3.5-family: a measured
+        \\                        share of dense MLP rows (int8/fp16, >= 96 GB).
+        \\                        DeepSeek V4.1 tensor parallel: attention output
+        \\                        projections and shared experts (int8/fp16).
         \\  --int8-qk           Run the hd-256 prefill attention of dense Qwen
         \\                        models with int8 Q/K (NAX GPUs, lossy, wins
         \\                        from ~32k tokens).
@@ -1168,6 +1169,7 @@ pub fn main(init: std.process.Init) !void {
             // by design (int8 fp16 datapath). Eligibility + machine gates
             // are named [ane] log lines at load.
             ane_prefill = true;
+            @import("engines/mlx/transformer.zig").cli().ane_prefill_cli = true;
         } else if (std.mem.eql(u8, args[i], "--ane")) {
             server_mod.launch().ane = true;
         } else if (std.mem.eql(u8, args[i], "--ane-slots") and i + 1 < args.len) {

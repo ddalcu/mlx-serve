@@ -277,6 +277,14 @@ fn mtpSetting(settings_json: []const u8) ?bool {
     return parsed.value.mtp;
 }
 
+fn anePrefillSetting(settings_json: []const u8) bool {
+    if (settings_json.len == 0) return false;
+    const S = struct { ane_prefill: ?bool = null };
+    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    return parsed.value.ane_prefill orelse false;
+}
+
 /// The tap directory `setting` names, or null for off: `MLX_SERVE_DIAG`'s bare token reads `1` and `=0` is off, so
 /// neither names a directory (arming on one writes a prompt's stream into `./1` or `./0`), and a value at the diag
 /// buffer's width may be a truncated path, which must not decide a directory either.
@@ -328,7 +336,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         std.log.err("[glp] deepseek_v41: a GLP vector is not served on a Thunderbolt pair", .{});
         return error.GlpOnPair;
     }
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant, .ane = if (anePrefillSetting(ctx.settings_json.slice())) (if (ctx.host) |h| @import("../../abi/host.zig").aneOf(h) else null) else null });
     errdefer m.mdl.deinit();
     if (armed) |a| try dsv41_glp.arm(m.mdl, a);
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
@@ -877,7 +885,8 @@ const aux_hooks = abi.AuxHooks{
 fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
     const tp_size: usize = if (m.mdl.tp) |tp| tp.size else 0;
-    return numerics.key(m.flash_mode, numerics.tpSumFor(tp_size, m.mdl.tp_sum), m.mdl.trunk_bits);
+    const base = numerics.key(m.flash_mode, numerics.tpSumFor(tp_size, m.mdl.tp_sum), m.mdl.trunk_bits);
+    return if (m.mdl.ane_trunk != null) std.hash.Wyhash.hash(base, dsv41.ane_prefill_key) else base;
 }
 
 fn auxEnabled(mp: *anyopaque) callconv(.c) bool {
